@@ -1,5 +1,1717 @@
+## Versão final instalada: R1L 1x + R2G 2x no player do dia a dia (24/11, ~20h)
+
+- Pedro encerrou o treino após o voto 6 (empate R2G e R2F) e pediu a versão final com as de teste removidas.
+- **Instalado** em `~/.local/bin/rpv`: origem `~/dev/worktrees/rpv-dobro`, ramo `feat/dobro-proprio`, commit
+  `1821a17` (árvore limpa; rede 2x registrada em `7adf44e`), binário SHA-256
+  `7e8a80a5933fcf5f53d68eb1c05a82cd9a7704b3a9f7343108e3d02ba726b7c9`. Redes em `~/.local/share/rpv/models/`:
+  `rpv-restore2x-anime-v1.rpvnn` R2G `4a2a4620…`, `rpv-restore1x-anime-v1.rpvnn` R1L `339cd6cc…`.
+  `rpv.conf` ganhou `image-neural=auto` (rede escolhida pela varredura e pela pasta "Anime"/"Animes").
+- **Retorno:** `target/installed-before-final-r2g.8sPfRMJZ/` (binário `b406ed6f…`, conf, lançador,
+  build-info, a R2F como rede alternativa, `ROLLBACK.txt` com os comandos).
+- **A base instalada mudou:** antes era `feat/restauro2` `c24218e` + sobreposição; agora é
+  `feat/dobro-proprio` `1821a17`, que contém o mesmo player. O ramo da Interface precisa ser rebaseado
+  nela antes da próxima instalação.
+- Mudança no player (`1821a17`): com a rede 2x decidida acima de 640x480, a interpolação desliga (a 2x em
+  720p não aguenta com interpolação nenhuma a 144 e 165 Hz). 480p com 2x e 1080p com 1x mantêm a interpolação.
+  Provas e números no plano `docs/plans/2026-11-23-dobro-com-cara-de-r1l.md`, etapa 5.
+- **Removidos:** lançadores "Dobro (teste)", "R1L (teste)" e o de antialiasing SDR; prévias dobro-*, r1l-*,
+  gentle-*, e34-* em `~/.local/share/rpv/previews/` (~2,4 GB). Ficaram a "Interface (teste)" e as interface-*.
+- Anotado, não bloqueia: 720p com 2x perde ~2% das atualizações (igual ao lançador de teste aprovado no
+  uso); anime fora de pasta "Anime(s)" depende só da varredura; o aviso na tela da tecla de interpolação mostra o
+  modo escolhido mesmo quando a 2x o desliga; faixa entre 640x480 e 720p não medida (vai sem interpolação).
+
+## Rede de dobro própria no player (22/11; etapas fechadas em 23/11, textura em aberto)
+
+- Plano aprovado em 22/11:
+  [docs/plans/2026-11-22-rede-de-dobro-propria.md](docs/plans/2026-11-22-rede-de-dobro-propria.md).
+  Etapas 1 a 5 fechadas (3 em `63a6f4a`, binário `f79cc68d…`,
+  `package-s4`, `AFTER-s4.md`, com duas ressalvas que passam
+  para a 8); 6 votada duas vezes em 23/11: R2T2 7 e 5, AnimeJaNai 2 e
+  5, instalada 0 em 19 votos (4 linhas trocaram entre os votos;
+  as de parede manchada, 1 e 10, ficam com o AnimeJaNai;
+  gabarito em `rpv-dobro/target/dobro/vote-s6/key.json`);
+  7 instalada em 23/11 ~12h20: lançador "RPV — Dobro (teste)",
+  pasta `~/.local/share/rpv/previews/dobro-66b6a0eb/`, origem
+  `rpv-dobro` ramo `feat/dobro-proprio` commit `ec9307d`
+  (código `bcebf02`), binário SHA-256 `66b6a0eb0a05e121c1d9af4305386fffcb13936c6e0332615004bf7600159baf`,
+  rede 2x R2T2 `11bb08fd…`; pasta nova, nada substituído
+  (retorno: apagar a pasta e `rpv-dobro-preview.desktop`);
+  8 em 23/11 ~12h35: provada na tela isolada (`AFTER-s8.md`),
+  revisada (nada bloqueia; 1 achado para o próximo build e 3
+  notas, na seção Riscos do plano) e rodada pelo Pedro
+  (`rpv-dobro/target/dobro/measures/real-2311/`): painel
+  principal em tela cheia = 2x ligada, 2 fatias a 4,87 ms,
+  498 de 500 quadros com 3 desenhos, 1 atraso em 518. Monitor
+  de 144 Hz = 2x ligada com 4 fatias a 2,45 ms, sem
+  desistência e, na rodada 4 (~13h49, com contador), 506
+  quadros em 21 s com 0 atrasados e nenhuma atualização
+  perdida depois de 0,06 s. Rodada 3 inválida (aberta por
+  `hyprctl dispatch exec`: áudio falhou, vídeo congelou;
+  abrir sempre do shell).
+  Engasgo único de ~50 ms aos 5 s: a tela saiu da taxa
+  variável naquele instante (não é custo de fatia); havia
+  build de outro projeto rodando.
+  Textura em área lisa segue aberta (próximo trabalho,
+  receita nova, precisa de plano e sim).
+- Etapa 5 (23/11, 03h10): treinos R2T1 e R2T2 em 100000.
+  Medidor na saída em
+  `rpv-dobro/target/dobro/measures/OUTPUT-METER.md`: o nível
+  foi corrigido (pior faixa +0,07/+0,06; R2L +3,0), a textura
+  não apareceu (razão 0,70; R2L 0,77) e as duas variantes são
+  praticamente a mesma rede. Treino longo como escrito não é
+  oferecido. Conferências (03h40, mesmo relatório): a entrada
+  degradada do treino não carrega a textura da fonte (0,005 no
+  lugar certo, igual às redes), então esses pares não medem a
+  queixa. Nos 10 quadros reais (c02 a c10, todos SD, mais g01 =
+  Texhnolyze 01 aos 690 s), textura do arquivo mantida no
+  lugar: bicúbico 0,86, R2L 0,72, R2T1 0,75, R2T2 0,77; R2L
+  clareia +1,8 a +4,8 na pior faixa em 9 de 10, as variantes
+  ficam em ±0,16. R2T1 e R2T2 são a mesma imagem (0,34 nível de
+  média): o voto leva só a R2T2. Simulações em
+  `rpv-dobro/target/dobro/vote-s6/sim/int8-cpu/`; dumps do
+  motor (binário de prova da etapa 1, `RPV_NN_FRAME_MODEL`)
+  esperam a tela acender e as medidas de tela terminarem.
+- Etapas 2 e 3 (23/11, 00h55): medidas em
+  `rpv-dobro/target/dobro/measures/BEFORE.md` e `AFTER.md`.
+  720p com a rede de dobro a 142,5 Hz atrasa 36 a 39 de 598
+  quadros e nunca desliga; a 166 Hz cabe. A conferência
+  `d0c1a93` zerou os atrasos nesse caso (binário
+  `10a150cb…`, pacote `package-s2`), mas a revisão de código
+  reprovou: o encaixe é gravado em `slow` a partir de uma
+  leitura instantânea (derruba rede em uso no último quadro,
+  não volta ao sair da tela cheia, uma leitura baixa recusa o
+  arquivo, reconstrói o plano recusado a cada episódio, fica
+  calado sem desenhos conhecidos). Primeiro retrabalho
+  (`9c23eb4`, binário `f4bd14fa…`, `package-s3`) também
+  reprovado na segunda revisão (9 achados): a leitura por
+  apresentação com espera de 1 s e a cobertura do plano
+  pareado criaram defeitos novos. Segundo retrabalho em curso,
+  mais simples: desenhos calculados só de entradas estáveis
+  (taxa nominal do arquivo, refresh da tela, ritmo), sem
+  estado; caminho pareado devolvido ao que era. Entrega
+  esperada: commit novo, `package-s4`, `AFTER-s4.md`. Nada
+  instalado.
+- Estacionamento: a interpolação (plano pareado, rife2x) não
+  ganha a conferência de encaixe; fica com o orçamento próprio
+  para quatro fatias e o desligamento por atraso de sempre.
+- Decide a etapa 7 (medido 23/11, `rpv-dobro/target/dobro/measures/B1.md`):
+  imitando a tela cheia com taxa variável (saída fixa de
+  76,8 Hz, 3 desenhos em 80% dos quadros), a fatia padrão de
+  2 ms falha em 720p 2x, 576p 2x e 1080p 1x; com
+  `RPV_NN_SLICE_MS=4` os três fecham com 0 a 1 atraso. A
+  142,5 Hz, 720p 2x com 2,5 ou 3 ms: 1 atraso (2 ms: 36).
+  Proposta ao Pedro, esperando o sim: etapa nova, orçamento de
+  fatia escolhido pelo intervalo entre apresentações. Sem ela,
+  em tela cheia com VRR só 480p dobra. Falta o painel real e a
+  partida com a placa em baixo consumo. Única sessão real no
+  journal (21/11 19h03): 1x em 480p, 1 fatia, desistiu aos 50 s
+  (outra causa, não investigada).
+- Gasto de agentes desde o sim do plano, somado dos
+  transcritos até 23/11 13h: US$ 85 a 104 (A1 7 a 8,
+  laboratório 6 a 7, A2 12 a 13, primeira revisão 6 a 9, os
+  dois retrabalhos 17 a 21, segunda revisão 3 a 4, etapa 5 e
+  voto 15 a 18, etapa 8 10 a 11, revisão final 9 a 12).
+  Fase de planejamento: US$ 33 a 41.
+- Etapa 1 (22/11, 23h40): a rede de dobro R2L foi exportada
+  com forma int8 e registrada. Arquivo
+  `rpv-dobro/target/dobro/models/rpv-restore2x-anime-v1.rpvnn`,
+  SHA-256
+  `597a0c3ee7061f8c5be630498a50dcbd58b42aeb37efbfe9131420c98edebbd4`.
+  Pesos iguais bit a bit aos da rede votada; escalas int8
+  iguais às da simulação do laboratório; zero passo genérico.
+  Binário de prova `rpv-dobro/target/dobro/bin/rpv`, SHA-256
+  `e6fa53d4064f914f7abec5068d4242ffb44585eb3401d1772fc7975a3e93b2d7`,
+  pacote isolado em `rpv-dobro/target/dobro/package-s1/`
+  (configuração, cache e estado próprios). Não instalado.
+  No quadro c02, a saída da rede no motor difere da aritmética
+  votada em 0,004 nível de média (máximo 4). Não há faixa
+  cinza de borda: o cinza dos painéis era a moldura da própria
+  página. Os painéis mostram luma cerca de 4 níveis acima do
+  original no quadro inteiro, o clareamento que a etapa 4
+  corrige. Commits `950ca10`, `686e388`, `b036e37`.
+- Árvore nova `~/dev/worktrees/rpv-dobro`, branch
+  `feat/dobro-proprio`, criada em `a882062` com a sobreposição
+  do player de teste instalado commitada em `fd5bf1d`. O diff
+  contra `6dfc72d` dá `984537db…`, igual ao registrado para o
+  binário `6b06eef1`. A árvore `rpv-restauro-saturate` não foi
+  tocada.
+- Em execução por agentes Opus: (a) exportar a R2L com forma
+  int8, registrar, compilar a cópia de teste e provar a imagem
+  offscreen, em `rpv-dobro`; (b) medidor, alvos `hr-redraw-t1`
+  e `hr-redraw-t2`, configs `R2T1`/`R2T2` e fila de treino, em
+  `rpv-restauro2-lab`.
+- Etapa 4 (23/11, 00h05): alvos `anime/hr-redraw-t1` e
+  `anime/hr-redraw-t2` gerados (2,3 GB cada) e dentro dos
+  portões. O medidor reproduziu 0,51 a 3,12 e 0,71 em
+  `hr-redraw`; nos novos, pior faixa de luma 0,08 e razão de
+  detalhe fino 0,84 e 0,95. Commits `d8d288e`, `ebe6819`,
+  `60e9463`, `2e3f689` em `feat/restauro2-lab`. Pranchas em
+  `rpv-restauro2-lab/target/phase9/dobro/targets-sheet-N.png`.
+- Fila de treino armada: `rpv-restauro2-lab/target/phase9/lab/dobro-queue.sh`,
+  pid 3586905, registro `dobro-queue.log`. Treina `R2T1` e
+  depois `R2T2` só com as telas apagadas; projeção de 56 a 78
+  minutos de placa por rede.
+- Ressalva: a textura devolvida inclui resíduo de bloco de 8
+  pixels da fonte, abaixo de um nível. Medir na saída das redes
+  depois do treino (limite 1,10 no período 8).
+- Limpeza de disco (23/11, 00h31, pedido do Pedro): 19,0 GB
+  liberados de verdade (46 GB aparentes; o disco comprime os
+  quadros brutos). Saíram caches do Cargo, 151 executáveis
+  antigos, quadros brutos (`.f32 .yuv .npy .i8 .rgba`) de
+  `rpv-restauro2/target/completa-anime/motor` e
+  `r1l-source-detail`, e os 10 retornos anteriores a 20/11
+  (`rpv-restauro2/target/installed-before-{chuvisco,ampliacao,trava,corte-4k,painel,consertos,quadros,interp-padrao}`,
+  `rpv-imagem3/target/installed-before-{cadencia,altura}`);
+  as citações desses caminhos abaixo ficaram sem arquivo.
+  Inventário em `target/limpeza-2311/manifest.tsv`. Intocados:
+  árvore do Codex, `rpv-dobro`, laboratório, `phase3-8`,
+  `phase7`, `bundle`, `vectors-4b`, `s6/prefix3.codex-stage`,
+  retornos de 20/11 em diante. Pendente com o Pedro: builds e
+  brutos da árvore do Codex (cerca de 20 GB aparentes) depois
+  do voto da etapa 6.
+- Achado da conferência: o exportador do player não lia o tipo
+  `compact_qat` e o do laboratório não gravava int8; a etapa 1
+  junta os dois.
+- A rever na etapa 3: a regra `fatias <= floor(refreshes por
+  quadro)` dá 6 nos dois monitores a 23,976 fps (164,847 e
+  143,972 Hz). A regra final tem de prever o resultado medido
+  na etapa 2 em cada monitor.
+
+## Próximo
+
+Interface responsiva (aprovado em 24/11, sessão própria):
+[docs/plans/2026-11-24-interface-responsiva.md](docs/plans/2026-11-24-interface-responsiva.md),
+worktree `~/dev/worktrees/rpv-interface`, ramo
+`feat/interface-responsiva` sobre o instalado (`2a3ab9f`). Etapas 1
+(`0628c87`), 2 (`93b2ef9`), 3 (`4dc2eeb`), 4 (`5c4f67c`, quatro
+idiomas), 5 (estilos de legenda no motor, revisão corrigida em
+`36f829a`), 6 (parte de legenda nas configurações, `a1b661b`, com
+os achados da revisão corrigidos) e 7 (fechamento) fechadas. Plano
+inteiro feito; espera o Pedro usar o lançador de teste e aprovar a
+fusão no player principal. Comparação desenho × player:
+https://claude.ai/artifact/KyVZMuhGXenE74ARdFdVYV
+Instalado 24/11 (etapa 6): lançador "RPV — Interface (teste)"
+(`~/.local/share/applications/rpv-interface-preview.desktop`),
+pasta `~/.local/share/rpv/previews/interface-52821f3d/`, origem
+`rpv-interface` ramo `feat/interface-responsiva` commit `a1b661b`
+sem diff local no código, binário SHA-256
+`52821f3de715e2b97812173f78818e5fe8720decf7af440e7686c4cf4206e993`;
+modelos e `rpv.conf` levados da pasta da etapa 5. O `.desktop` não
+passa `--interp`. Retorno: apontar o `.desktop` de volta para
+`interface-e2e20fee/` (mantida, como as anteriores
+`interface-a5df1f83/`, `interface-416e8450/` e
+`interface-da22f9d4/`). Nada do player principal substituído.
+Acabamento anotado (não segura uso): a lista de estilos no teste de
+tela não mostra a linha de amostra; fonte anexada do episódio
+desenhada na face de reserva; amostra escurecida; "Clássica" fora
+do desenho; Padrão e Amarelo em negrito (desenho: normal);
+espaçamento da lista 84 px contra ~91 do desenho; vão menor entre
+Duplicar e Novo; em uma coluna, ações e Estilo um pouco mais
+espaçados e um Esc a mais; faces de fonte ficam na memória ao rolar
+a lista; risco de entrada dupla com IME; tecla de tela cheia não
+pegou no Hyprland isolado (conferir na tela real); copiar no
+Bokurano 18 dá Continuum ou Trebuchet MS, não Open Sans.
+
+Plano da rede de dobro com as 8 etapas marcadas, mas o Pedro
+REPROVOU a imagem do lançador "RPV — Dobro (teste)" no uso
+(23/11 ~12h50); ele segue no player do dia a dia ou no R1L.
+Em aberto, nesta ordem:
+
+1. Imagem borrada / textura (uma frente só). Palavras dele: a
+   imagem está "muito borrada, principalmente em resolução
+   baixa e à distância", "filtro de pintura a óleo"; confirmou
+   que foi no Bokurano 18 (720p). Diagnóstico fechado em 23/11
+   ~14h30 nas imagens reais do player
+   (`rpv-dobro/target/dobro/blur-diag/REPORT.md`,
+   `logs/measure.json`, `png/`, `strips/`):
+   - a imagem do lançador é a que foi votada (0,8 a 0,95 nível
+     de diferença média), sem clarear (-0,01 a +0,04);
+   - a R2T2 afina o traço (2,7 a 3,9 px contra 3,3 a 3,95 da
+     R1L e 4,2 a 5,1 sem rede) e tira textura de área lisa na
+     escala de quem assiste: sobra 0,75 a 0,78 na metade da
+     escala e 0,60 a 0,67 em um terço; a R1L mantém 0,97;
+   - por pixel de fonte 720p e 480p perdem igual, mas na tela
+     o 720p mostra a perda numa escala mais visível;
+   - a conclusão "é a condição de ver" saiu por eliminação;
+     nenhum teste de visão foi feito. Página de voto às cegas
+     com quadro inteiro (4 cenas do Bokurano + 3 de 480p) em
+     `blur-diag/page/`, gabarito em `blur-diag/page-key.json`.
+   VOTO ÀS CEGAS de 23/11 (quadro inteiro a um terço do
+   tamanho, 7 linhas, "1B 2C 3C 4A 5B 6B 7B"): sem rede 4
+   (b101, c05, b135, b150), R1L 2 (b094, c02), dobro 1 (c09).
+   Leitura: imagem que mantém a textura da fonte ganhou 6 de
+   7; dobro 0 de 4 no Bokurano. NÃO concluir que sem rede bate
+   a R1L (a um terço as duas diferem ~3% em textura) nem que o
+   problema é só de 720p (1 de 3 em 480p é acaso; a perda é
+   igual por pixel de fonte: é da rede). A um terço o traço
+   não conta: o voto de recorte ampliado (9 de 9) continua
+   valendo para traço. Portão daqui em diante tem duas partes:
+   quadro inteiro às cegas E recorte ampliado.
+   Candidato simulado (23/11 ~15h45, `blur-diag/CANDIDATES.md`,
+   `scripts/cand.py`, `logs/cand.json`): K2 = imagem simples +
+   máscara de traço x (dobro - simples); traço igual ao do
+   dobro em 1:1, textura 1,00 por construção (o medidor não
+   julga: a máscara não entra na área que ele conta); em /2 o
+   traço fica 4 a 21% mais largo que o do dobro no Bokurano;
+   caso fraco c05 (olho de baixo contraste, máscara em blocos).
+   Reserva: F2 em `blur-diag/cand/`. Não medido: custo na GPU,
+   máscara a partir da fonte decodificada, cintilação em
+   movimento. Segunda página às cegas publicada
+   (`blur-diag/page2/`, gabarito `blur-diag/page2-key.json`,
+   artifact 6qYane7wx62eUpF154b7Qi): linhas 1 a 8 quadro
+   inteiro (K2, R1L, sem rede; 2 e 8 são a mesma cena), 9 a 15
+   recorte 3x (K2, dobro, R1L). VOTO 2 (23/11 ~16h):
+   quadro inteiro: R1L em 6 de 8 linhas (2 empatadas com K2),
+   K2 sozinho em 1 (c09), sem rede em 1 (c05: K2 "quase, mas
+   ela engrossa muito os traços"); linhas gêmeas 2 e 8 deram
+   R1L as duas (voto consistente). Recorte: K2 em 9, 10, 12;
+   11 R1L ou K2; 13 (c05) e 14 (b094) "não dá para
+   classificar"; 15 (b135) dobro. Leitura: no recorte K2
+   segura o traço do dobro; no quadro inteiro K2 não bate a
+   R1L e tem defeito de traço grosso em c05. Causa medida: o
+   dobro não alarga o traço, escurece (c05, soma de escuro a
+   1/3: sem rede 211, R1L 218, dobro e K2 227). X2 = K2 com
+   piso `max(K2, min5x5(sem rede))`: 212, textura 1,00, borda
+   1:1 a 0,99-1,04 do dobro; em /2 a borda fica mais macia que
+   a do K2 (b135 1,23 contra 1,08). Linha 15: o dobro ganhou
+   por ter menos mancha de compressão na parede (K2 devolve as
+   manchas da fonte). Linha 14 não tinha traço no recorte.
+   Página 3 publicada (`blur-diag/page3/`, gabarito
+   `blur-diag/page3-key.json`, artifact
+   7q8xmnm1pDPqmLvKkjEwFy): 1 a 4 quadro inteiro (X2, K2,
+   R1L), 5 a 8 recorte (X2, dobro, R1L). VOTO 3 (23/11 ~16h20,
+   "1b 2b 3a 4c 5a, 6 7 8 péssimos frames"): quadro inteiro
+   K2 3 (c05, b150, c02), R1L 1 (b135), X2 0; recorte c05:
+   dobro; os outros 3 recortes sem voto. X2 descartado. Soma
+   das páginas 2 e 3 no quadro inteiro (12 linhas): R1L
+   sozinha 5, K2 sozinho 4, empate 2, sem rede 1: sem
+   vencedor na distância de assistir; b135 deu R1L nas 3
+   vezes. Atenção: "R1L" nas páginas = lançador "RPV — R1L
+   (teste)" (r1l-aa-6b06eef1), NÃO o player do dia a dia
+   (`rpv`, que não foi capturado). Pedro (23/11 ~17h): quer ampliado
+   "para melhorar a resolução só que mantendo essa linha do
+   r1l"; aprovou a rota com "manda ver". PLANO NOVO:
+   `docs/plans/2026-11-23-dobro-com-cara-de-r1l.md`, etapa 1
+   fechada (alvo T-entrada); etapa 2 medida e NÃO aprovada
+   (textura parada desde 10 mil passos; ver o plano). Em curso,
+   item 2b: captura real do piloto de 30 mil (ramo local
+   `pilot/r2e-30k`, sem instalar), página de voto `blur-diag/page4/`
+   e checagem `pilot/heldout/HELDOUT.md`. Feitos: página publicada
+   https://claude.ai/artifact/VGNrVxsAUFzmiLGb8U9wEw (chave
+   `blur-diag/page4-key.json`), esperando o voto; captura real em
+   `pilot/REAL.md`. Voto 4: quadro inteiro deu o piloto (7 de 8,
+   1 empate); ele quer traço mais delicado. Em curso: 2º piloto R2F
+   (traço escurece no máximo 4 além do arquivo, área lisa 4x no erro)
+   treinado e capturado; voto 5 (quadro inteiro, f/e/b, chave
+   `blur-diag/page5-key.json`): https://claude.ai/artifact/E2kBQoBRn3JWMGjHDXnwVp
+   Voto 5: R2F em 8 de 8. INSTALADO no lançador "RPV — Dobro (teste)"
+   (pasta `previews/dobro-18c7ddbf`, binário `18c7ddbf…`, rede `71c32c4a…`,
+   origem `rpv-dobro` `pilot/r2f-30k` 844384f; retorno: copiar
+   `rpv-dobro/target/installed-before-r2f/rpv-dobro-preview.desktop` de volta).
+   Placa usada ~1 h 12 de 2 h 20. Próximo: treino completo (etapa 3) pede sim. Treino completo
+   ainda pede sim pelos ~20 min além das 2 h 20. Piloto usou 35 min de
+   placa (cotado 20); treino completo levaria ~3 h: pede novo sim. Achado que muda tudo: o
+   caráter do R1L vem de um limitador no caminho 1x do player,
+   não da rede (`blur-diag/ROUTE-2X-R1L.md`). O lançador
+   "RPV — Dobro (teste)" fica: recebe a versão nova. Custo
+   aprovado: ~2 h 20 de placa com telas apagadas, agentes
+   US$ 30 a 47; a alternativa do plano pede novo sim.
+   Gasto de agentes do sim do plano de 22/11 até 23/11 17h:
+   US$ 108 a 131.
+   As mesmas perdas de treino não resolvem (dois alvos deram a
+   mesma rede). Ordem: simular candidatos nos dumps, mesma
+   página às cegas, só então plano com custo. Treino, shader,
+   build ou reinstalação: plano novo e sim dele.
+   O medidor de textura conta dano de compressão como textura:
+   serve de filtro, o portão é o olho dele no quadro inteiro.
+   Fable só planeja e orquestra: tudo que roda vai para agente
+   Sonnet (simples) ou Opus (código, build, prova).
+   Guardas: o reinício de 23/11 14h09 trocou a sessão Hyprland;
+   só `display_environment` de
+   `target/phase2-dpms-supervisor/manifest.json` foi atualizado
+   (histórico no próprio arquivo, cópia anterior em
+   `blur-diag/logs/manifest-before.json`). Refazer a cada reinício.
+   Gasto de agentes desde o sim do plano até 23/11 14h50:
+   US$ 94 a 115 (diagnóstico da imagem 8 a 9,5, cotado 4 a 6:
+   um agente perdido no reinício).
+2. Próximo build da `feat/dobro-proprio` (executor Opus, guarda
+   de CPU, prova curta, reinstalar por cópia e renomeação):
+   achado 1 da revisão (passo da cadência), engasgo único de
+   ~50 ms aos 5 s da abertura (investigar antes de mexer), 1x
+   construída antes da 2x a cada abertura, notas 2 a 4 da
+   revisão. Lista na seção Riscos do plano.
+3. Disco: builds da árvore do Codex e dumps crus (~20 GB) só
+   com o sim do Pedro.
+
+## Nitidez e precisão em movimento frente ao AnimeJaNai (22/11)
+
+- Em 49 quadros a 480p, corrigir largura e posição com
+  referência limpa baixou o erro rápido da R1L em 14,1%
+  em To Be Hero X e 19,6% em Gintama. Em Hero, mediu
+  4,851 contra 4,978 do AnimeJaNai. Sobre Polar, o
+  ajuste baixou o erro em 14,2% e 19,6%. A largura
+  isolada elevou a oscilação. Ainda há diferença
+  visível nos recortes. O estimador com o 480p apenas
+  acertou melhor a largura em 684 traços finos, com
+  19,7% menos erro, e piorou em 3.100 bordas largas.
+  Passaram nove testes do medidor e três do estimador.
+  As tabelas repetiram byte a byte. O guardião adiou
+  o render da reserva Spriggan duas vezes com saída
+  75. A prévia do lançador 6b06eef1 conferiu.
+  [Resultados](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/native-motion-final.1rm4qWJj/contour-factors.6Va87kDP/RESULT.md) · [Recortes](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/native-motion-final.1rm4qWJj/contour-factors.6Va87kDP/recortes.png) · [Próxima prova](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/native-motion-final.1rm4qWJj/contour-factors.6Va87kDP/NEXT.md).
+- A rede Int8 com as quatro fases do Polar manteve
+  campos uniformes e reduziu o excesso de textura da
+  rodada anterior em Texhnolyze. Nas bordas rápidas,
+  ficou 12,47% acima do erro do AnimeJaNai em Hero
+  e 4,29% abaixo em Gintama. O controle equivalente
+  só com luma foi melhor nessas duas cenas. Em Spriggan,
+  Polar obteve o menor erro. A reserva Kaiji 480p
+  cobriu 259.654 amostras espaciais de sombra e 19.512
+  amostras temporais na máscara estrita. Passaram
+  21 testes de treino, seis de métrica e 99 quadros
+  RTX. Prévia 6b06eef1 conferida. Removidos 98 arquivos
+  de bancada, 1641 MiB. Próxima prova mede quanto do
+  erro vem de contraste e quanto vem da posição do traço.
+  [Resultados](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/native-motion-final.1rm4qWJj/polar-conditioned.7cXCkqfa/RESULT.md) · [Prancha](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/native-motion-final.1rm4qWJj/polar-conditioned.7cXCkqfa/recortes.png) · [Próxima prova](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/native-motion-final.1rm4qWJj/polar-conditioned.7cXCkqfa/NEXT.md).
+- Supervisionar os dois lados do traço reduziu o erro
+  dos 128 perfis reservados em 4,9%, mas aumentou o
+  erro de largura em Hero e Gintama. O Perfil 8
+  ficou 11,83% acima do erro rápido do AnimeJaNai em
+  Hero e 7,11% abaixo em Gintama. Em Spriggan, a
+  triagem cega achou seis pares rápidos. O teste denso
+  teve 358.978 observações e o Polar saiu com menor
+  erro que todas as redes. Texhnolyze manteve excesso
+  de textura de +6,45 a +8,16 p.p. nos meios-tons.
+  Passaram 19 testes de treino, seis de medição e
+  87 quadros RTX. Pesos e imagens do controle repetiram.
+  Prévia 6b06eef1 conferiu. Retirados 91 arquivos,
+  1446 MiB. Próxima prova dá à rede acesso às fases da
+  reconstrução Polar e penaliza ganho indevido de textura.
+  [Resultados](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/native-motion-final.1rm4qWJj/stroke-profile.9fnQLAlE/RESULT.md) · [Prancha](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/native-motion-final.1rm4qWJj/stroke-profile.9fnQLAlE/recortes.png) · [Próxima prova](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/native-motion-final.1rm4qWJj/stroke-profile.9fnQLAlE/NEXT.md).
+- A reserva em mídia real processou 36 quadros na RTX.
+  Em Texhnolyze, a candidata com exemplos suaves teve
+  +9,36 e +9,73 p.p. de ganho da textura fina em
+  meios-tons frente ao Polar. O controle ficou em
+  +4,10 e +4,33 p.p. O filtro temporal estrito e a
+  faixa de sombra ficaram sem observações. Bokurano
+  teve 313.723 observações quase paradas, 118 lentas,
+  quatro médias e nenhuma rápida. Não valida movimento
+  rápido. O residual preservou diferenças de RGB no
+  teste offscreen. Três testes Rust passaram e a prévia
+  6b06eef1 conferiu. Removidos 86 temporários, 785 MiB.
+  Próxima prova treina os dois lados do traço fino e
+  seleciona mídia reservada pelo movimento da fonte
+  original antes de rodar as redes.
+  [Resultados](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/native-motion-final.1rm4qWJj/heldout-footage.cO946iTF/RESULT.md) · [Prancha](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/native-motion-final.1rm4qWJj/heldout-footage.cO946iTF/recortes.png) · [Próxima prova](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/native-motion-final.1rm4qWJj/heldout-footage.cO946iTF/NEXT.md).
+- Reforçar o treino de contorno de 2,5 para 6
+  passou nos limites de contorno, oscilação ampla,
+  cenas suaves e perda de grão nas duas variantes.
+  Com recortes suaves, o erro rápido de Hero caiu
+  de 12,46% para 9,83% acima do AnimeJaNai. Gintama
+  ficou 8,72% abaixo. As linhas ainda estão mais
+  suaves nos recortes. As duas variantes aumentaram
+  o grão correlacionado forte em 5,10–5,93 pontos
+  em área lisa. A reserva suave quantificou ganho
+  parcial dos exemplos adicionais. Passaram 16
+  testes Rust, três do medidor e 51 quadros na RTX.
+  Pesos e rasters do controle repetiram. A prévia
+  6b06eef1 conferiu. Retirados 51 renders, 667 MiB.
+  Fontes de Texhnolyze 156/162 s e Bokurano 412 s
+  conferidas para ampliar as provas sem retreino.
+  [Resultados](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/native-motion-final.1rm4qWJj/contour-grain.ucns8ZmP/RESULT.md) · [Recortes](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/native-motion-final.1rm4qWJj/contour-grain.ucns8ZmP/recortes.png) · [Próxima prova](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/native-motion-final.1rm4qWJj/contour-grain.ucns8ZmP/NEXT.md).
+- Treinar com grão de ±1/±2/±4/±8 e peso fixo
+  passou nos 16 casos sintéticos. A pior perda
+  ficou em 2,28 pontos frente ao Polar. Nas bordas
+  rápidas, a candidata oscilou 2,52% e 5,03% menos
+  que a prévia em Hero e Gintama. O erro rápido
+  ficou 12,46% acima do AnimeJaNai em Hero e
+  4,03% abaixo em Gintama. O ganho geral de Hero
+  foi 1,02%, aquém dos 3% exigidos. O contraste
+  insuficiente concentra a diferença. A próxima
+  prova fixa o treino de grão e reforça o contorno
+  com e sem 48 recortes de suavidade conhecida.
+  Outros 24 ficaram reservados. Passaram 15 testes
+  de treino, três de medição, 51 quadros na RTX
+  e replays do controle byte a byte. A prévia
+  6b06eef1 conferiu. Retirados 51 renders, 666 MiB.
+  [Resultados](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/native-motion-final.1rm4qWJj/grain-amplitudes.eBQbUQso/RESULT.md) · [Recortes](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/native-motion-final.1rm4qWJj/grain-amplitudes.eBQbUQso/recortes.png) · [Próxima prova](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/native-motion-final.1rm4qWJj/grain-amplitudes.eBQbUQso/NEXT.md).
+- Penalizar mudanças na correção sob grão de ±1/±2
+  reduziu a pior perda de textura de 33,31 para
+  8,31 pontos frente ao Polar. O limite é 5.
+  A rede forte passou em contorno geral, oscilação
+  ampla e traços suaves. Nas bordas rápidas,
+  ficou 10,04% acima do erro do AnimeJaNai em Hero
+  e 7,91% abaixo em Gintama. Os recortes ainda
+  mostram traços mais nítidos no AnimeJaNai.
+  Passaram 14 testes de treino, três do medidor,
+  51 quadros na RTX e controles byte a byte.
+  A prévia 6b06eef1 conferiu por SHA-256. Retirados
+  51 renders, 668 MiB, mantendo uma prancha.
+  Próxima prova cobre grão de ±4/±8 no treino
+  sem abrir mão da supervisão de contorno limpo.
+  [Resultados](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/native-motion-final.1rm4qWJj/paired-grain.8uCoKmV9/RESULT.md) · [Recortes](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/native-motion-final.1rm4qWJj/paired-grain.8uCoKmV9/recortes.png) · [Próxima prova](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/native-motion-final.1rm4qWJj/paired-grain.8uCoKmV9/NEXT.md).
+- Combinar 1.303 pares temporais com sorteio uniforme
+  passou nos limites de contorno, oscilação ampla e
+  bordas suaves. Hero teve +8,76% e Gintama −10,21%
+  de erro rápido frente ao AnimeJaNai. A oscilação
+  ampla caiu 4,43% e 6,83% frente à prévia. A outra
+  variante passou de 1% no traço suave de Hikaru.
+  A prova extra de grão reprovou a candidata: grão
+  independente de ±1 código junto à borda ficou
+  em 0,437 frente a 0,753 no Polar. A prévia
+  6b06eef1 conferiu. Verificamos 12 testes Rust,
+  51 quadros na RTX, controle e replay byte a byte.
+  Retirados 45 renders, 638 MiB, com uma prancha.
+  O próximo teste usa a rede combinada congelada
+  e penaliza a reação da correção a grão pequeno.
+  A reserva adicional de 72 traços suaves está
+  pronta e foi amostrada na RTX.
+  [Resultados](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/native-motion-final.1rm4qWJj/motion-balanced.0M0h8gx4/RESULT.md) · [Recortes](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/native-motion-final.1rm4qWJj/motion-balanced.0M0h8gx4/recortes.png) · [Grão](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/native-motion-final.1rm4qWJj/pooled-grain.Rl1EmAv7/deltas.tsv) · [Próximo protocolo](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/native-motion-final.1rm4qWJj/pooled-grain.Rl1EmAv7/NEXT.md) · [Traços suaves](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/native-motion-final.1rm4qWJj/known-soft-corpus.qCDJW61E/softness.tsv).
+- O treino temporal com alvos calculados dos quadros
+  limpos reduziu a oscilação ampla em 3,89% e 6,31%
+  frente à prévia usando meio alvo. Nas bordas rápidas,
+  ficou 8,39% atrás do AnimeJaNai em To Be Hero X e
+  10,16% à frente na média de Gintama. O contorno da
+  mão ainda é mais definido no AnimeJaNai. Hikaru
+  ficou 1,03% acima no melhor braço para traço suave,
+  acima do limite de 1%. Dez testes Rust, 51 quadros
+  na RTX e controle byte a byte passaram. O lançador
+  6b06eef1 conferiu. Retirados 39 renders, 607 MiB.
+  Dos 201 exemplos rápidos, 112 vieram de Summer Wars.
+  Corpus adicional pronto e com Polar amostrado na RTX.
+  Tem 675 correspondências em 34 pares de 12 títulos,
+  com 188 rápidas em oito títulos. Próxima prova
+  mantém a mistura espacial, o meio alvo e o total
+  de trajetórias sorteadas por lote. Comparar o pool
+  ampliado com uma distribuição equilibrada por
+  velocidade e cena, usando o meio alvo congelado.
+  [Resultados](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/native-motion-final.1rm4qWJj/clean-motion-loss.fIqkvxXI/RESULT.md) · [Prancha](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/native-motion-final.1rm4qWJj/clean-motion-loss.fIqkvxXI/recortes.png) · [Cobertura](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/native-motion-final.1rm4qWJj/varied-motion-corpus.soWURwkZ/coverage.tsv).
+- Dois treinos próprios com 75% de amostras H.264
+  ganharam contorno, mas perderam estabilidade nas bordas
+  rápidas e pioraram os traços suaves. O melhor em contorno
+  ficou 6,21% atrás do AnimeJaNai em To Be Hero X e 12,28%
+  à frente na média rápida de Gintama. No recorte da mão,
+  o AnimeJaNai mantém o traço mais definido. A oscilação
+  rápida cresceu 9,56% e 11,15% frente à prévia, e os
+  controles suaves pioraram 23,14% e 13,73%. Oito testes
+  Rust e 51 quadros na RTX passaram. A prévia 6b06eef1
+  conferiu. Removidos 39 renders, 610 MiB. Ficou uma
+  prancha. Próxima prova mantém os dados da rede de 50%
+  e usa a referência limpa para ensinar a correção do
+  contraste entre quadros no Polar exato.
+  [Resultados](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/native-motion-final.1rm4qWJj/broad-source.B0BQ4OP9/RESULT.md) · [Prancha](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/native-motion-final.1rm4qWJj/broad-source.B0BQ4OP9/recortes.png).
+- A supervisão do contraste na direção da borda melhorou
+  o erro geral frente à prévia em 4,23% e 9,61% com peso
+  leve. Comparada ao AnimeJaNai nas bordas rápidas, ficou
+  8,44% atrás em To Be Hero X e 9,48% à frente em
+  Gintama. A oscilação rápida subiu 1,65% e caiu 0,50%
+  frente à prévia. Hikaru suave piorou 1,77% e barrou
+  a candidata. A versão mais forte piorou a oscilação e
+  os controles suaves. A RTX processou 51 quadros, o
+  controle repetiu byte a byte e a prévia 6b06eef1 conferiu.
+  Foram removidos 39 renders, 608 MiB. A próxima prova
+  já tem 576 recortes Polar de 48 cenas e 12 títulos.
+  Comparar mais amostras H.264 com a degradação original
+  e com variação de QP e desfoque, mantendo a perda leve.
+  [Resultados](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/native-motion-final.1rm4qWJj/direction-source.4k1Vs3Gn/RESULT.md) · [Recortes de treino](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/native-motion-final.1rm4qWJj/dataset-mix.lOJUa0gr/new-crops.tsv).
+- Trocar metade das amostras espaciais da rede 5×5 por
+  recortes H.264 de 480p baixou o erro rápido em
+  4,09% e 6,90% frente à rede própria anterior.
+  Frente ao AnimeJaNai, ficou 10,66% acima em To Be
+  Hero X e 6,00% abaixo em Gintama nas bordas rápidas.
+  A oscilação rápida foi 1,93% e 5,48% menor que a
+  prévia. Hero ganhou 2,28% no geral, aquém de 3%.
+  O contraste insuficiente em bordas com direção
+  correta concentra a diferença de Hero. A próxima
+  prova prioriza esse gradiente na perda e testa
+  mais sequências independentes. Cinco testes Rust,
+  51 quadros na RTX e prévia 6b06eef1 conferidos.
+  Removidos 39 renders, 604 MiB. Uma prancha ficou.
+  [Resultados e provas](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/native-motion-final.1rm4qWJj/codec-source.Xyoi9fzf/RESULT.md).
+- Ampliar a rede própria de 5×5 para 9×9 e acrescentar
+  144 recortes de traços escuros não recuperou mais nitidez.
+  A melhor 9×9 teve 0,11% e 1,88% mais erro rápido que a
+  5×5. A 5×5 permanece com 15,37% e 0,96% mais erro de
+  contorno rápido que o AnimeJaNai e 8,72% e 13,41% menos
+  oscilação que a prévia, em To Be Hero X e Gintama.
+  Cinco testes Rust passaram. Os 51 quadros passaram pela
+  RTX e o controle 5×5 repetiu byte a byte. A prévia
+  6b06eef1 conferiu. Removidos 39 renders, 604 MiB, com
+  uma prancha preservada. Próxima prova mantém a 5×5 e
+  testa mais pares espaciais de sequências H.264 de 480p.
+  [Resultados e provas](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/native-motion-final.1rm4qWJj/wide-source.8qt8wGba/RESULT.md).
+- A rede toda treinada do zero em Rust passou na RTX sem
+  pesos reaproveitados, em cima do Polar sem rede. Nas
+  bordas rápidas, recuperou 4,11% e 9,73% frente ao Polar.
+  A oscilação rápida ficou 8,72% e 13,41% abaixo da prévia.
+  Os dois traços suaves melhoraram 31,18% e 12,43%.
+  Frente ao AnimeJaNai, ainda teve 15,37% mais erro em
+  To Be Hero X e 0,96% mais em Gintama. O teto calculado
+  com a referência limpa mostrou margem mesmo com ±6
+  códigos de correção. Próxima prova amplia o contexto
+  da rede própria e o treino de traços finos e escuros.
+  A prévia 6b06eef1 conferiu. Removidos 39 renders, cerca
+  de 602 MiB. Ficaram uma prancha e os pares de treino.
+  [Resultados e provas](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/native-motion-final.1rm4qWJj/source-trained.Rc1sKLTD/RESULT.md).
+- A saída não linear com 24 filtros treinados em Rust superou
+  o limiar de ganho geral em To Be Hero X frente à prévia com
+  3,39% menos erro de contorno. Em bordas rápidas, ficou 11,27%
+  atrás do AnimeJaNai nessa obra e 11,67% à frente pela métrica
+  de Gintama. No recorte da mão, o contorno do AnimeJaNai
+  ainda é visualmente mais definido. A oscilação rápida
+  cresceu 9,65% e 10,52% frente à prévia e a proteção extra
+  de traços suaves também falhou. Nenhuma foi instalada.
+  O tronco emprestado da prévia tem alvos de Real-ESRGAN no
+  treino histórico. Para o treino do zero, foram conferidos
+  por SHA e dimensões 576 pares de vídeo de 12 títulos e
+  96 pares de quatro títulos de validação, excluindo os
+  alvos externos. A prévia 6b06eef1 conferiu. Removidos
+  39 renders, cerca de 638 MiB. Uma prancha preservada.
+  [Resultados e provas](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/native-motion-final.1rm4qWJj/adaptive-head.9xDjihCc/RESULT.md).
+- Três cabeças de luma foram treinadas com alvo temporal
+  zero em 628 correspondências. Uma ganhou proteção extra
+  para traços suaves e outra ganhou também 36 recortes suaves
+  H.264 QP27. A proteção extra teve 5,75% menos erro de
+  contorno rápido que o AnimeJaNai em Gintama e 14,23%
+  mais em To Be Hero X. A oscilação rápida ficou abaixo
+  do AnimeJaNai nas duas obras, mas 2,06% e 4,06% acima
+  da prévia atual. Os controles suaves pioraram 6,65% e
+  2,76%. Adicionar suaves comprimidos recuperou estabilidade
+  rápida em To Be Hero X sem recuperar nitidez. As três
+  variantes ficaram na bancada e a prévia 6b06eef1 conferiu.
+  Próxima prova avalia uma cabeça não linear em Rust para
+  adaptar a correção ao tipo de traço. Removidos 39 renders
+  regeneráveis, cerca de 633 MiB de arquivos.
+  [Resultados e provas](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/native-motion-final.1rm4qWJj/steady-head.9PB68kBY/RESULT.md).
+- A cabeça por fase treinada sobre a ampliação real
+  da R1L preservou os três planos originais no tronco
+  Int8 compartilhado. A base da bancada conferiu byte
+  por byte nos 51 quadros. Com perda temporal de peso 4,
+  as bordas rápidas tiveram 7,89% menos erro que o
+  AnimeJaNai em Gintama e 14,07% mais em To Be Hero X.
+  Frente à prévia, a oscilação rápida subiu 7,35% e
+  8,54% e os controles suaves pioraram 14,98% e 6,35%.
+  As três candidatas ficaram na bancada. Com luma limpa
+  e limite de ±6 códigos, houve margem para superar o
+  comparador nos dois trechos. Próxima prova mantém o
+  tronco compartilhado e faz o residual aprender a
+  variar menos nas bordas alinhadas, com alvo temporal
+  zero e proteção explícita para traços suaves.
+  O lançamento 6b06eef1 conferiu. Removidos 39 arquivos
+  regeneráveis, 664 MiB. Uma prancha de recortes ficou.
+  [Resultados e provas](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/native-motion-final.1rm4qWJj/exact-aa-head.Q0TeLCCs/RESULT.md).
+- A R1L 2× aprendeu luma independente em quatro fases.
+  Em bordas rápidas, a candidata de detalhe teve 4,27%
+  menos erro que o AnimeJaNai em Gintama e 17,26% mais
+  erro em To Be Hero X. A oscilação rápida foi 27,47%
+  e 30,36% menor que a do AnimeJaNai, mas na medida
+  ampla em To Be Hero X subiu 5,59% frente à prévia.
+  O croma da base 2× já desviou 3,25 códigos no P95 em
+  Gintama. A reprodução com meia correção na base
+  exata do lançador preservou o croma RGB e baixou o
+  erro rápido em 1,42% e 7,62% frente à R1L, com
+  piora na oscilação e nas duas cenas suaves. As seis
+  variantes ficaram na bancada. A rede 2× passou no
+  controle Vulkan de ordem, limite e croma da própria
+  base. Os pesos repetiram byte por byte. A próxima
+  prova treina a correção por fase sobre o antialiasing
+  real do lançador, com proteção de áreas suaves e
+  penalidade em contornos alinhados entre quadros.
+  A prévia 6b06eef1 conferiu. Removidos 12 renders
+  regeneráveis, 312 MiB de arquivos.
+  [Resultados e provas](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/native-motion-final.1rm4qWJj/phase-head.FnfYJQdi/RESULT.md).
+- A perda de gradiente em áreas suaves passou nos dois
+  controles nas três variantes, revertendo a regressão
+  de 9,76% a 15,82% da variante anterior de luma 2×.
+  Treino temporal com 628 correspondências de contorno
+  em 19 cenas H.264 QP27/32, das quais 201 rápidas.
+  Com peso temporal 8, a oscilação rápida subiu 0,99%
+  e 1,56% frente ao lançador, dentro do teto de 2%.
+  O erro de contorno rápido subiu 2,26% em To Be Hero X
+  e 4,94% em Gintama. Peso 32 piorou ambos. As três
+  variantes ficaram na bancada. Cinco testes Rust, 480
+  amostras contra a rede na RTX e rechecagem quadro a
+  quadro dos controles no placar denso passaram.
+  A próxima prova mede a cabeça de luma com previsão
+  própria nas quatro fases 2×, comparando o residual
+  nulo, a R1L nativa e as duas medidas de qualidade.
+  A prévia 6b06eef1 conferiu e os 60 arquivos regeneráveis
+  de quadros foram removidos.
+  [Treino com pares alinhados](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/native-motion-final.1rm4qWJj/paired-output.juqYY8pj/RESULT.md).
+- Três variantes da camada de luma da R1L treinadas com
+  prefixo Int8 congelado, usando perda nativa, por luma 2×
+  e por luma mais gradiente 2×. O modelo de luma 2× baixou
+  o erro de contorno frente à R1L atual em 4,64% e 4,82%.
+  Nas bordas rápidas baixou 4,77% e 4,71%. Frente ao
+  AnimeJaNai, nessas bordas fica com 7,97% mais erro em
+  To Be Hero X e 6,29% menos em Gintama. A oscilação
+  subiu 6,69% e 5,81% nessa faixa frente à R1L atual e
+  o erro nos dois controles suaves subiu 15,82% e 9,76%.
+  As três candidatas reprovaram. Três testes Rust e 1.872
+  verificações da luma contra a rede Int8 passaram.
+  Foram removidos os 12 renders regeneráveis. Próxima
+  prova protege o gradiente nas cenas suaves e penaliza
+  oscilação em pares de contornos alinhados durante o treino.
+  O modelo no lançador 6b06eef1 passou no manifesto.
+  [Treino e resultados](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/native-motion-final.1rm4qWJj/output-aware.Hc7e2gM8/RESULT.md).
+- A concordância do deslocamento em regiões vizinhas passou
+  nos quatro controles H.264, retendo de 65% a 92% das
+  correspondências do ajuste anterior. Nos traços finos
+  QP32, o P95 caiu de 1,017 para 0,452 pixel nativo e os
+  cinco erros acima de um pixel desapareceram. A
+  reconstrução a partir das duas aquisições reduziu o
+  erro de contorno em apenas 0,21% e 0,58% nos recortes
+  reais aceitos, frente ao mesmo operador de um quadro.
+  Em To Be Hero X, nenhum recorte rápido passou nas duas
+  buscas. Em Gintama, passaram dois recortes rápidos com
+  +0,93% de erro. Substituir a estimativa pela trajetória
+  calculada na luma 960p limpa também ficou abaixo da
+  meta de 3%. Doze testes Rust passaram e os replays
+  conferiram. A próxima candidata deve treinar o próprio
+  modelo pela saída 2× do ampliador, com controles de
+  identidade para traços já suaves. O treino anterior da
+  última camada mediu a perda antes da ampliação.
+  A prévia do lançador continua em `6b06eef1`.
+  [Precisão e reconstrução](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/native-motion-final.1rm4qWJj/phase-agreement.ER7J413O/RESULT.md).
+- Rastreamento testado na luma da entrada 480p comprimida
+  de To Be Hero X e Gintama com os mesmos 27 marcos. Em QP27,
+  a busca nativa acertou 11/15 marcos visíveis e a busca
+  depois de bilinear acertou 8/15. Em QP32, ambas acertaram
+  10/15. A nativa encontrou o centro do rotor no salto de
+  cerca de 56 pixels. Todos os braços rejeitaram os 12 marcos
+  recém-expostos das duas mãos. O ajuste subpixel simétrico
+  reduziu de 0,14459 a 0,03678 pixel o RMSE do primeiro
+  controle com deslocamento conhecido. Com H.264, só um
+  dos quatro pares textura/QP passou os limites de 0,25
+  para RMSE e 0,50 para P95. Nos traços finos em QP32, houve
+  cinco desvios acima de um pixel, ante dois na busca de
+  origem. Nove testes Rust passaram e os replays conferiram
+  em ambos os níveis de compressão. O próximo filtro de
+  confiança deve medir concordância entre suportes vizinhos
+  e preservar a saída espacial quando a fase for incerta.
+  A prova de recuperação de nitidez com histórico ainda
+  está pendente. O pacote da prévia é `6b06eef1`.
+  [Prova em 480p comprimido](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/native-motion-final.1rm4qWJj/native-480-tracks.NImjNPZH/RESULT.md).
+- Dois eventos de oclusão anotados nos quadros originais de
+  Gintama. As cinco versões rejeitaram os 12 marcos recém-expostos.
+  Entre 15 marcos visíveis nos dois títulos, as duas buscas de
+  dois quadros acertaram 10 cada e as três de três quadros
+  acertaram 6 cada. A confirmação local com previsão de
+  velocidade constante passou no controle sintético, com
+  0/60 falsas aceitações ante 8/60, mas perdeu o centro do
+  rotor na transição de cerca de 56 pixels depois de uma
+  pausa no desenho. A busca local com a trajetória medida
+  acompanhou esse marco. Em recortes fixos, a R1L teve 6,91%
+  mais erro de contorno no rotor rápido e 49,83% menos nas
+  mãos recém-expostas, frente ao AnimeJaNai. Sete testes Rust
+  passaram e o replay dos 49 quadros produziu tabelas
+  idênticas. O rastreador foi medido sobre a referência
+  960p. Próxima prova usa a entrada degradada 480p para
+  verificar correspondências em transições com desenho
+  repetido e em oclusões de outro plano, antes de usar
+  histórico para recuperar contornos. A prévia instalada
+  segue sendo a versão `6b06eef1`.
+  [Prova de oclusões](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/native-motion-final.1rm4qWJj/occlusion-triples.p7hLTZmu/RESULT.md).
+- Medidor independente em Rust integrou a busca subpixel por
+  velocidade aos 49 quadros congelados. A grade de 4 pixels
+  mais que dobrou a cobertura, de 10,24% para 21,12% e de
+  0,77% para 1,72%. Em bordas acompanhadas a partir de
+  12 pixels por quadro, o erro de contorno da R1L ficou
+  13,38% acima do AnimeJaNai em To Be Hero X e 1,65% abaixo
+  em Gintama. A oscilação foi 28,22% e 30,06% menor.
+  Uma segunda versão, com pré-filtro só na busca, confirmou
+  a direção do resultado. Os controles simples e os replays
+  passaram. Ambas as versões aceitaram correspondências
+  falsas no controle de duas camadas com oclusão. Os números
+  de movimento são indicativos até a comparação com oclusões
+  anotadas e consistência em três quadros. Nenhuma variante
+  de restauração entrou no lançador nesta rodada.
+  [Medição de bordas rápidas](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/native-motion-final.1rm4qWJj/dense-grid4.tHjEa4F1/RESULT.md).
+- O ensaio separado de desfoque e compressão reproduziu os 49
+  quadros NV12 do QP27 byte a byte. O desfoque antes do H.264
+  respondeu por 66,66% e 83,45% do aumento do erro de contorno
+  nos dois trechos com o Polar de bancada. O ajuste de contorno
+  em Rust piorou 1,59% em To Be Hero X e melhorou 6,08% em
+  Gintama frente à R1L congelada. A oscilação subiu 14,50% e
+  18,05% e os controles suaves reprovaram. Cinco testes Rust
+  passaram. Próxima variante precisa preservar suavidade
+  intencional e passar nos contornos acompanhados em movimento
+  mais intenso antes de entrar no player.
+  [Prova separada](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/native-motion-final.1rm4qWJj/paired-phase.tuIg1UZk/RESULT.md).
+- Diagnóstico de ampliação com o binário da prévia em Hyprland
+  isolado. A luma 480p veio da referência 960p por área 2×, com o
+  croma do QP27 preservado e 98 quadros conferidos byte a byte no
+  decoder Rust. Em To Be Hero X e Gintama, o erro de contorno foi
+  2,207 e 3,607 com AA. Na mesma entrada, ligar a R1L aumentou o
+  erro em 31,20% e 36,45% e a oscilação nas bordas acompanhadas em
+  35,78% e 47,03%. O AnimeJaNai recebeu a entrada comprimida.
+  A luma limpa pula tanto o desfoque quanto o H.264 usados no
+  preparo do QP27. A prova indica margem no ampliador atual e
+  orienta a próxima variante para traços degradados, com identidade
+  para regiões intactas e teste em vários níveis de degradação.
+  A guarda offscreen voltou a ceder. As quatro capturas no player
+  passaram e o pacote instalado conferiu no manifesto.
+  [Prova da luma limpa](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/native-motion-final.1rm4qWJj/warmed-launcher.4wPvJW8Z/clean-source.okJjJb72/RESULT.md).
+- Captura de 49 quadros da cópia byte a byte de **RPV — R1L
+  (teste)** em Hyprland isolado, 480p → 960p, rede ativa e
+  zero atrasos da rede. Erro de contorno 15,61% e 4,09% acima
+  do AnimeJaNai SD em To Be Hero X e Gintama. Nos contornos
+  acompanhados, a oscilação ficou 15,73% e 20,78% abaixo.
+  Cobertura de movimento de 10,2% e 0,77%. Clipes a 1/8 da
+  velocidade original para a captura. O placar inclui a apresentação no
+  compositor. A meta de nitidez e precisão em movimento segue
+  aberta. [Prova da prévia](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/native-motion-final.1rm4qWJj/tail-profile.jSQRHwa2/RESULT.md#reprodução-com-a-prévia-do-lançador).
+- Treino da última camada da R1L instalada em Rust, com o prefixo
+  Int8 congelado. Três ajustes foram avaliados em 49 quadros de
+  dois títulos reservados. Com a perda de largura, o erro de
+  contorno subiu 2,07% em To Be Hero X e 3,11% em Gintama frente
+  à prévia. Nas bordas acompanhadas, subiu 2,03% e 4,63%.
+  Os controles suaves ficaram dentro do limite de 1%. A extração
+  reproduziu as amostras byte a byte, 14 testes Rust passaram e os
+  três modelos rodaram com a restauração ativa no motor Vulkan.
+  Os pesos da prévia continuam os mesmos. Próxima prova mede a
+  contribuição do ampliador usando a luma 480p derivada da
+  referência limpa e o croma original. A entrada está pronta.
+  A guarda offscreen adiou a renderização quando as telas voltaram.
+  [Treino e placar](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/native-motion-final.1rm4qWJj/tail-profile.jSQRHwa2/RESULT.md).
+- Correção geométrica avaliada em 49 quadros reais. Com o quadro
+  limpo escolhendo a melhor correção local em To Be Hero X, o erro
+  cai 9,6% por largura e 2,6% por posição. Com a entrada 480p,
+  ajustar largura sozinho rendeu 0,64% e 0,95% frente à R1L em
+  To Be Hero X e Gintama. O histórico de posição reduziu esses
+  ganhos. A oscilação passou no limite de 2%, mas os controles
+  suaves pioraram 1,98% e 1,47%, acima do teto de 1%. Próxima
+  prova compara a perda atual da rede com supervisão explícita
+  de largura, posição e preservação em cenas suaves reservadas.
+  [Placar e diagnóstico](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/native-motion-final.1rm4qWJj/edge-position.3EjN8yVF/RESULT.md).
+- Protótipo Rust com alinhamento estimado nos quadros 480p
+  executado nos mesmos 49 quadros. Ganho de contorno com histórico
+  de 2,81% em To Be Hero X e 9,80% em Gintama frente à R1L.
+  O quadro atual sozinho foi ligeiramente melhor nas duas cenas.
+  O histórico acrescentou 2,01% e 2,22% de amostras e foi
+  descartado no corte duro e nos dois flashes avaliados.
+  A variante reprovou por oscilação acima do limite e por piora
+  nos controles suaves, até 79,94% de erro adicional. A rota
+  seguinte estima posição e largura da borda a partir de amostras
+  de fase coerentes, com correção localizada sobre a R1L.
+  [Prova, limites e recortes](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/native-motion-final.1rm4qWJj/causal-native.EyXXexZT/RESULT.md).
+- Reforço da correção atual da R1L reprovado no motor Vulkan. O
+  erro de contorno caiu 0,19% em To Be Hero X e 0,87% em Gintama.
+  Nos controles suaves de Guin e Hikaru, subiu 6,12% e 2,13%.
+  Uma escolha ideal por ponto usando a referência limpa, com
+  reforço limitado a 3×, ainda ficou acima do AnimeJaNai em To
+  Be Hero X. Próximo ensaio em Rust com alinhamento subpixel do
+  quadro anterior da entrada 480p e rejeição de cortes e oclusões.
+  `RPV — R1L (teste)` passou no manifesto do pacote `6b06eef1`.
+  [Relatório da variante](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/native-motion-final.1rm4qWJj/coherent-r1l.xJNYbG2w/RESULT.md).
+- Comparação da R1L em 49 quadros reais concluída no motor Vulkan.
+  Pesos e opções do lançador, saída RGBA8 em 960p, leitura sem
+  compositor, com entrada NV12 decodificada em CPU e rede em Int8.
+  Frente ao AnimeJaNai, o erro de contorno ficou 17,1% e 6,9% acima
+  em To Be Hero X e Gintama. Nas bordas acompanhadas, a oscilação
+  ficou 15,4% e 19,9% abaixo. A busca ampliada cobriu 10,2% e 0,77%
+  das bordas. A guarda de GPU saiu 0, sem erros Vulkan, e 7 testes
+  Rust passaram. Priorizar contornos de To Be Hero X e verificar
+  o ganho em outra reserva, incluindo oclusões, cor, grão e cadência.
+  A execução do binário do lançador cedeu com as telas em repouso.
+  [Placar e limites](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/native-motion-final.1rm4qWJj/render-offscreen.B5HQIKEk/RESULT.md).
+- Referência de movimento real verificada em 49 quadros de To Be Hero X
+  e Gintama, com PTS originais, H.264 QP27 de 480 linhas e alvo de 960.
+  O AnimeJaNai SD reduziu o erro de contorno em 22,0% e 20,4% frente
+  ao bicúbico. Nos contornos que o alinhamento conseguiu acompanhar,
+  aumentou a oscilação do erro em 37,7% e 40,2%. Cobertura restrita
+  a 9,9% e 0,6% das amostras diagonais. A guarda da GPU passou,
+  os quatro testes do medidor passaram e as tabelas do replay
+  conferiram byte a byte. Capturar a prévia instalada nos mesmos
+  PTS e ampliar a cobertura de movimento e oclusão antes de
+  treinar ou ajustar os parâmetros em outra reserva.
+  [Relatório da referência](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/native-motion-final.1rm4qWJj/RESULT.md).
+- A captura com cópia byte a byte do lançador produziu os quadros
+  corretos de To Be Hero X em 0 e 625 ms. O dump de abertura saiu
+  antes de a rede processar quadros nas duas execuções de 0,75 s.
+  Para a comparação neural, capturar a prévia depois do aquecimento,
+  com posição e atividade da rede por quadro verificadas. A cota
+  de `/tmp` bloqueou a primeira captura. Uma cópia conferida de
+  temporários RPV para a worktree devolveu 379 MiB a `/tmp` e
+  manteve os caminhos acessíveis. O novo isolado encerrou normalmente.
+  [Prova de captura](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/native-motion-final.1rm4qWJj/installed-capture.VKatFJFq/frame-match.tsv).
+- Insumos para capturar a rede aquecida prontos. Cada clipe tem duas
+  passagens e PTS espaçados em 8× para dar tempo de capturar cada
+  quadro. As duas passagens mantêm os hashes dos 49 pacotes H.264
+  e dos quadros decodificados. A guarda de CPU passou. Capturar a
+  segunda passagem em Hyprland isolado e cruzar os horários das
+  capturas com os PTS apresentados e o registro de atividade da
+  rede. A velocidade alterada serve à captura de qualidade. Para
+  medir a cadência, usar os clipes originais.
+  [Recibo da preparação](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/native-motion-final.1rm4qWJj/warmed-launcher.4wPvJW8Z/prepare-guard.log).
+- A meta de igualar a nitidez e a precisão em movimento segue aberta.
+  No controle 480p → 960p de Guin e Hikaru, o protótipo Rust com o
+  quadro anterior corrigiu parte da oscilação. Após o alinhamento,
+  o gradiente variou 38,4% e 34,6% menos que no AnimeJaNai SD.
+  Na comparação com o contorno limpo, o erro de gradiente ainda
+  ficou 32,1% e 4,0% acima. A reconstrução acelerada reprovou
+  por mais oscilação nos dois títulos e mais erro em Hikaru.
+  Os dois replays conferiram byte a byte os 16 quadros e as tabelas.
+  [Relatório da prova](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/causal-phase-inverse.GZfmueEP/RESULT.md).
+- Reserva inicial triada na fonte para a prova seguinte. To Be Hero X
+  tem movimento articulado e um corte de câmera. Gintama tem zoom,
+  personagens com movimento independente e uma transição luminosa
+  que o detector de cortes sinalizou. Preparar cada trecho em
+  referência 960p e entrada 480p com os PTS originais e comparar
+  prévia, candidata e AnimeJaNai SD na mesma escala. Medir contorno
+  no movimento, oclusões, corte, cor, grão e cadência.
+  [Recortes e PTS](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/native-motion-screen.x4TEkU9l/RESULT.md).
+- O histórico temporal ainda é de bancada. O manifesto instalado
+  confere o pacote `r1l-aa-6b06eef1` no lançador **RPV — R1L (teste)**.
+
+## Prévia R1L com cadência de abertura corrigida (21/11, 23h32)
+
+- **Abrir com → RPV — R1L (teste)** aponta para
+  `~/.local/share/rpv/previews/r1l-aa-6b06eef1/bin/rpv`. O Gio
+  entregou o caminho do arquivo e os argumentos `--interp off
+  --image-quality --image-neural anime` com a configuração do pacote.
+  A R1L atua antes da ampliação com antialiasing. O manifesto confere o
+  binário, a configuração copiada da prévia que Pedro usava e o modelo
+  próprio `339cd6cc44efe295597481f6f69f1c7d146b758d5c9409af65a72f871bf5bc24`.
+- Origem `feat/r1l-saturate`, commit
+  `a882062a0538a3a36e4044fda20c0af3b2c99bdf`, da worktree
+  `~/dev/worktrees/rpv-restauro-saturate`. Build com a sobreposição
+  local anterior, comprovada pela igualdade do diff contra `6dfc72d`
+  antes e depois do commit. SHA do diff
+  `984537db03a4c81154f047b2298515396e255b6dea4dd96285234f9c2d79d289`.
+  SHA do executável
+  `6b06eef142be60b282a78dc16a13df1657cfd02493a290a16833e92726ee8fc8`.
+  Rollback em `target/installed-before-r1l-finish.6oDHQreL/`.
+  Para reverter, copiar o arquivo `rpv-r1l-preview.desktop` de lá
+  para um temporário no diretório de aplicações, renomear sobre a
+  entrada e atualizar o banco de desktops. O pacote anterior permanece
+  em `r1l-aa-9e65d514`.
+- A seleção fixa no fullscreen Wayland usa a frequência do modo até
+  observar uma medição coerente do driver. A calibração a frio da R1L
+  divide a fila da GPU em lotes de dois passos. Revisão independente sem
+  bloqueador. Em Hyprland isolado, 30 s com cache vazio passaram do
+  início ao fim em Texhnolyze 704×480 e Gintama 1440×1080. A rede
+  restaurou 656 e 612 quadros com zero atrasos. O verificador registrou
+  zero erros de cadência e zero intervalos perdidos nos dois testes.
+  Build release e 61 testes focados passaram. O teste de seleção cobre a
+  perda do modo nominal. Os replays de 30 s usaram frequência fixa.
+  A suíte da biblioteca do RPV registrou 453 aprovados, 19 ignorados e
+  a mesma falha preexistente na simulação de interpolação a 11,06 ms,
+  fase 5. [Suíte](target/r1l-finish.6oDHQreL/rpv-lib-v4.log).
+- As imagens de 480p compararam AA e AA + R1L no mesmo quadro.
+  A rede reforçou as bordas fortes em 10,7–11,9% nas duas cenas reais
+  medidas. O desvio de cor no percentil 95 foi de 1,41 nível RGB.
+  O teste de grão medido manteve 96,5–103% do sinal que saiu do AA.
+  Nos pares com referência de Guin e Hikaru, a R1L diminuiu o erro de
+  gradiente no alvo limpo e aumentou o erro no alvo suave. A dose e os
+  pesos continuam os do perfil aprovado.
+- Inventário de espaço em modo somente leitura. Cerca de 33 GiB livres
+  na home. Primeiro candidato com 4,8 GiB lógicos de cache Cargo
+  de depuração da worktree antiga `rpv-restauro2`. Os 123,3 GiB
+  lógicos em dumps de GPU exigem triagem de provas. O Btrfs comprime
+  a maior parte desses arquivos. [Inventário](target/r1l-finish.6oDHQreL/ESPACO.md).
+- [Recibos e comparações](target/r1l-finish.6oDHQreL/RESULT.md) ·
+  [Instalação](target/r1l-finish.6oDHQreL/INSTALLED-v4.sha256) ·
+  [Argumentos do lançador](target/r1l-finish.6oDHQreL/launch-argv.json).
+
+## Prévia R1L com antialiasing SDR no mesmo lançador (21/11, 18h30)
+
+- **Abrir com → RPV — R1L (teste)** usa
+  `~/.local/share/rpv/previews/r1l-aa-9e65d514/bin/rpv`
+  e o perfil do mesmo pacote. A R1L restaura em resolução nativa
+  antes da ampliação Polar com antialiasing SDR. O perfil liga
+  qualidade e `image-neural=anime`, com interpolação desligada.
+  A entrada explícita elimina a variável externa `RPV_MODELS_DIR`
+  para carregar o modelo do próprio pacote. O pacote contém
+  os pesos próprios R1L `339cd6cc44efe295597481f6f69f1c7d146b758d5c9409af65a72f871bf5bc24`.
+- Binário reutilizado de `feat/r1l-saturate`, commit
+  `703170d8fc78a1f5ef48d32f65a723a6fb28fc45`,
+  compilação `9e65d5148e26aa8cc537e2a25397edc9f4e74691977815779931be8cff2f7361`.
+  SHA do diff congelado de compilação `f5def85246d2a84e600ec97c6cff0aa6a1f046e3bbceac49bce688cfe5ccfb76`.
+  Gio, registro do MIME e manifesto conferidos. Backup
+  `target/installed-before-r1l-unified.8aaAFV7k/`.
+  Para reverter, restaurar o `rpv-r1l-preview.desktop` desse
+  diretório por cópia e rename e atualizar o banco de desktops.
+  A prévia que ele referencia segue em `r1l-b0700b24`.
+  [Manifesto instalado](/home/pedro/dev/active/rpv/target/r1l-unified.8aaAFV7k/INSTALLED.sha256)
+  · [Argumentos do Gio](/home/pedro/dev/active/rpv/target/r1l-unified.8aaAFV7k/launch-argv.json).
+- Testes de 30 s a 2560×1440 no Hyprland isolado com os
+  bytes e pesos instalados. Texhnolyze 704×480 restaurou
+  654 quadros. Gintama 1440×1080 restaurou 610. Zero
+  atrasos da rede em ambos. O teste de cadência passa a
+  partir de 8 s e registra irregularidades na abertura.
+  A abertura normal de Texhnolyze também carregou a R1L e
+  produziu duas capturas em reprodução. A rota de escala
+  foi conferida no código da compilação, que registra
+  a rota linear e a adoção da rede em execução. O perfil
+  deixa os filtros extras de limpeza, deband e grão
+  desligados. A paridade de cor e grão com a prévia
+  antiga ainda exige comparação de quadros no mesmo PTS.
+  [480p](</home/pedro/dev/active/rpv/target/r1l-unified.8aaAFV7k/timing-sd-final/texhnolyze_-_01_[zettai][86a66215]-ui-20261121-182840/result.json>)
+  · [1080p](/home/pedro/dev/active/rpv/target/r1l-unified.8aaAFV7k/timing-hd-final/gintama-ui-20261121-182926/result.json)
+  · [Abertura normal](/home/pedro/dev/active/rpv/target/r1l-unified.8aaAFV7k/normal-sd/verified.json).
+
+## Saturate da restauração R1L (21/11, rodada AnimeJaNai concluída)
+
+- **18h23.** Comparação com AnimeJaNai concluída. O
+  Saturate `20261121-181242-ee816cbe` fechou em `done`,
+  3/8, com reprovação numérica da hipótese de recorrência.
+  As 20 linhas históricas e os 28 artefatos determinísticos
+  conferem nos dois replays guardados. A prévia AA em 480p
+  está verificada no lançador. As redes experimentais ainda
+  perdem suavidade em alvos controlados. No próximo trabalho
+  de restauração, buscar informação adicional para distinguir
+  a origem do desfoque, pois os dois alvos de Guin entregam
+  os mesmos bytes e a seleção local falhou na reserva.
+  [Comparação visual em 2×](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/compressed-calibration/rpv-matched-2x/panel.oFrSJmWw/rpv-e-animejanai-2x.png) ·
+  [Relatório técnico](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/RESULT.md) ·
+  [Prova do limite](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/compressed-calibration/ambiguity-bound/RESULT.md).
+
+- **18h20.** Dois replays do protótipo Rust de recorrência
+  rodaram no host com a guarda. Redução de erro de 2,99%
+  em Guin e 1,02% em Hikaru e dois controles de grão
+  reprovados. A troca de dicionário melhora Hikaru.
+  O treino com inclinação em área maior chega a 34,05%
+  nos contornos coerentes de Hikaru de 35,17% do SD, com
+  excesso de halo e grão. Testes e manifestos conferidos.
+  A prévia do lançador, SHA 9e65d514, segue com AA ativo
+  nas ampliações SDR e rede desligada. O executável base
+  de `~/.local/bin/rpv` é a Completa do dia 20, SHA b406ed6.
+  [Prova de recorrência](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/optical-oracle/internal-recurrence/HOST_RESULT.md) ·
+  [Inclinação de área](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/optical-oracle/learned-delivery/contour-footprint/RESULT.md).
+  Juiz do Saturate `20261121-181242-ee816cbe` pendente.
+
+- **18h18.** Com a entrada idêntica de Guin, igualar o
+  AnimeJaNai no alvo limpo força erro de suavidade de pelo
+  menos 2,39× bicúbico na métrica original. A conclusão vem
+  da distância entre os alvos, independente do restaurador.
+  Em Hikaru o limite é permissivo. A média dentro da célula
+  2×2 explica 81% do ganho da rede própria neste controle.
+  Conservar a média 480p mantém só 4,17%/1,52% de ganho.
+  Nenhuma decomposição passou. Treino da inclinação com
+  suporte maior em curso. A rodada de recorrência teve
+  bloqueio do bus no sandbox. O host reproduziu a prova
+  vermelha com a guarda e aguarda o script completo.
+  [Limite](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/compressed-calibration/ambiguity-bound/RESULT.md) · [Média nativa](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/compressed-calibration/native-phase-split/RESULT.md) ·
+  [Treino](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/optical-oracle/learned-delivery/contour-footprint/proof.9pRvnt2T/PROTOCOL.md).
+
+- **18h16.** Medição com gradiente de contorno coerente,
+  revalidada com grão sintético, aproxima a rede própria do
+  AnimeJaNai em Hikaru (32,93%/35,17% abaixo do erro bicúbico).
+  Onde a suavidade deve ficar, ambas ficaram em 2,18× o
+  bicúbico e a prévia em 0,95×. Em Guin o par ficou em
+  3,35×/4,19×. Diagnóstico complementar, sem novo aceite.
+  Em preparação a ablação da média nativa e do detalhe
+  interno da célula 2×2, além da recorrência em curso.
+  [Prova do contorno](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/compressed-calibration/contour-score-stress/RESULT.md).
+
+- **18h13.** Treino direto de inclinação ganhou
+  0,52 e 0,04 ponto em Guin e Hikaru. A rede
+  própria ficou aquém da meta. Bordas com a
+  direção já presente e contraste atenuado
+  explicam ~95% e ~83% da vantagem líquida do
+  SD sobre a prévia. Mesmo com dose escolhida
+  usando o alvo, Hikaru alcançou 13,98% e
+  perdeu fidelidade suave. Prova em curso de
+  recorrência entre escalas do próprio quadro,
+  Saturate `20261121-181242-ee816cbe`, 18 min.
+  Os recortes na mesma escala foram conferidos.
+  [Placar por tipo de borda](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/compressed-calibration/edge-error-breakdown/RESULT.md) ·
+  [Dose](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/compressed-calibration/residual-dose/RESULT.md) ·
+  [Recortes](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/compressed-calibration/rpv-matched-2x/panel.oFrSJmWw/rpv-e-animejanai-2x.png).
+
+- **18h10.** Borda isoluminante em 480p→2×, com
+  o mesmo NV12 e a mesma quantização RGB8, deu
+  pico de luma 0,445 no RPV e 4,451 no AnimeJaNai.
+  Erro médio 0,132 contra 1,008. A borda de
+  saturação deu pico 0,450 contra 0,832. Nos
+  picos de U/V de uma das bordas, SD ficou
+  ligeiramente à frente. Capturas do lançador
+  repetiram byte a byte em Hyprland isolado.
+  Treino em Rust com alvo de gradiente entre
+  pixels adjacentes está em progresso.
+  [Borda de cor em RGB8](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/isoluminant-probe/rpv-matched-2x/RESULT.md) ·
+  [Treino de contorno](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/optical-oracle/learned-delivery/gradient-target/proof.G4kBbpLS/PROTOCOL.md).
+
+- **18h09.** A prévia instalada SHA `9e65d514…`
+  passou três capturas guardadas 704×480→1408×960,
+  replay idêntico e QP27 de Guin e Hikaru com
+  entrada byte a byte igual à do AnimeJaNai.
+  O RPV reduziu o erro de gradiente do alvo limpo
+  em 6,45%/2,92% frente ao bicúbico e o AnimeJaNai
+  em 49,98%/16,24%. No alvo suave, os erros do RPV
+  são 1,05×/1,03× e os do SD 4,66×/1,90× bicúbico.
+  O corte de preto explicou a perda de transferência
+  nas áreas lisas de Texhnolyze. A rede em bancada
+  conserva 0,80/0,90 internamente com a margem da
+  fonte. Após o mesmo recorte de saída, tanto ela
+  quanto o bicúbico ficam perto de 0,03.
+  [Lançador frente ao AnimeJaNai](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/compressed-calibration/rpv-matched-2x/RESULT.md) ·
+  [Recorte de preto](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/optical-oracle/learned-delivery/shadow-range/RESULT.md).
+
+- **18h06.** Preservação de grão no treino recuperou a
+  transferência bicúbica de dois platôs sintéticos
+  e reduziu o exagero de borda em 27–28%, com perda
+  de recuperação de 0,86/0,51 ponto. Em três cenas
+  reais, 10/12 comparações de ±1 código melhoram pelo
+  menos 25% e nenhuma piora mais de 0,005. A medida
+  das sombras de Texhnolyze motivou ablação do recorte.
+  Largura mais múltiplas escalas passa 16/16 calibração,
+  7/16 reserva e falha nas oito misturas locais da
+  reserva. O juiz aceitou o resultado negativo do
+  multiescala sozinho (`20261121-175743-9e8158f8`,
+  `done` 1/10). Nenhuma rede experimental instalada.
+  [Treino de grão](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/optical-oracle/learned-delivery/grain-consistency/RESULT.md) ·
+  [Grão em cenas](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/optical-oracle/learned-delivery/grain-on-scenes/RESULT.md) ·
+  [Reserva do detector](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/optical-oracle/context/width-and-scale/RESULT.md).
+
+- **18h04.** Treino com três desfoques, mesmos
+  quadros e iterações, reduziu o excesso de erro
+  de gradiente em entrada nítida de 57,14%/25,55%
+  a 5,53%/0,44%. Em desfoque anisotrópico a
+  recuperação caiu de 31,68%/10,24% a
+  18,87%/7,59%. Reprovado. Medida multiescala
+  passou 8/16 contra 12/16 da largura simples,
+  com 24 controles e replay conferidos. O
+  judge aguarda ler o recibo. Em treino a perda
+  de conservação da fase do grão com a mesma
+  arquitetura.
+  [Degradações variadas](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/optical-oracle/learned-delivery/degradation-diversity/RESULT.md) ·
+  [Estimativa multiescala](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/optical-oracle/context/multi-scale/HOST_RESULT.md) ·
+  [Treino de grão](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/optical-oracle/learned-delivery/grain-consistency/PROTOCOL.md).
+
+- **18h02.** Com 48 cenas, o treino Rust ganhou
+  0,49/0,72 ponto sobre 8 cenas e piorou a variação
+  por fase em 9,73%/7,24%. Mantivemos o corte e a
+  prévia. A rede estrutural direta perdeu 71% do
+  grão independente no platô e amplificou os dois
+  padrões junto à borda. Proteger a textura na base
+  aproximou seus valores da referência e tirou
+  nitidez demais. Corpus e prova conferidos, sem
+  integração. Nova calibração varia o desfoque de
+  entrega sem mudar as cenas ou as atualizações.
+  [Treino com 48 cenas](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/optical-oracle/learned-delivery/larger-corpus/RESULT.md) ·
+  [Grão e rede](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/optical-oracle/learned-delivery/grain-bypass/RESULT.md).
+
+- **18h01.** Inversão com peso menor para os desvios
+  grandes reduziu halo de +1,97/+1,26 para
+  +0,62/+1,01 ponto, com queda de ganho de gradiente
+  de 39,34%/13,41% para 34,75%/12,65%. Reprovada.
+  Aquisição de 48 cenas com SHA distinto passou.
+  Treino comparável de seis épocas e três milhões
+  de atualizações por braço e a prova de conservar o
+  grão fora do caminho do resíduo estão em execução.
+  [Inversão](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/optical-oracle/tangent-regularized/robust-observation/RESULT.md) ·
+  [Corpus](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/optical-oracle/learned-delivery/larger-corpus/proof.3vHkjfLF/SCENES.sha256) ·
+  [Prova do resíduo](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/optical-oracle/learned-delivery/grain-bypass/proof.7ipuMi0O/PROTOCOL.md).
+
+- **17h58.** A prévia RPV SHA 9e65d514 em QHD
+  reteve 70%/83% do grão conhecido junto ao traço e
+  82%/92% em áreas lisas. Em 2× nativo, 75%/87% na
+  borda contra 22%/50% no AnimeJaNai SD com a mesma
+  precisão de saída. RGB neutro exato, replays iguais,
+  quatro execuções em cada geometria. A captura no
+  RPV dos dois quadros QP27 congelados aguarda DPMS.
+  A rede Rust em oito orientações reduziu só 3,7% a
+  variação de erro entre posições. Reprovada.
+  Rodada Saturate `20261121-175743-9e8158f8` iniciada
+  para evidência de desfoque em múltiplas escalas.
+  Cota semanal observada 66%.
+  [QHD](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/rpv-grain-transfer/RESULT.md) ·
+  [Grão em 2×](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/rpv-grain-transfer/matched-2x/RESULT.md) ·
+  [Simetria](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/optical-oracle/learned-delivery/dihedral-luma/RESULT.md).
+
+- **17h53.** Rede Rust de 48 unidades teve saída inicial
+  idêntica à de 24 e ganhou só 0,18 e 0,15 ponto. O treino
+  pareado de inclinação reduziu em 4,25–4,37% a mudança
+  de erro de traço entre fases e aumentou no máximo 0,85%
+  o erro estático. A inversão em dois estágios ganhou até
+  1,75 e 0,39 ponto sobre a fixa, com halo demais em Guin.
+  Os três ensaios reprovaram. Prévia 480p conservada.
+  [Largura](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/optical-oracle/learned-delivery/width-ablation/RESULT.md) ·
+  [Treino de inclinação](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/optical-oracle/learned-delivery/phase-gradient-pair/RESULT.md) ·
+  [Inversão em duas etapas](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/optical-oracle/tangent-regularized/adaptive-tangent/RESULT.md).
+
+- **17h51.** Prova de grão do AnimeJaNai SD em 480p.
+  No sinal de pico ±1, o componente alinhado à origem
+  perto da borda ficou em 24% e 50% para as duas famílias,
+  ante 78% e 92% do bicúbico. Depois de MPEG-2 q4 ou
+  H.264 QP27, as diferenças já chegaram quase apagadas
+  nos platôs. Nas bordas, a saída reteve menos fase
+  ainda que a entrada decodificada. Duas provas
+  reproduzidas e conferidas, sem alteração no player.
+  Quatro obras adicionais no treino Rust deram +0,61
+  e +0,27 ponto no gradiente e ≈9% a mais de variação
+  por fase. A rodada de ajuste de perfil terminou
+  `done` em 2/10 com a refutação aceita pelo juiz.
+  [Grão](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/grain-transfer/RESULT.md) ·
+  [Codec](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/codec-grain-transfer/RESULT.md) ·
+  [Treino](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/optical-oracle/learned-delivery/diverse-training/RESULT.md).
+
+- **17h48.** Novas provas com o AnimeJaNai SD. Em entrada
+  480p de luma constante com mudança de matiz, a saída criou
+  desvio de até 4,46 códigos na transição. Em duas imagens com
+  quatro posições, a variação do erro de gradiente foi cerca
+  de 2× a do bicúbico. Treino Rust com perda pareada reduziu
+  a variação entre posições em 8,5% a 9,0% ante o controle,
+  com erro estático +2,3% e +0,8%. Reprovou o critério conjunto.
+  Ajuste analítico de traços passou seis controles e replay,
+  com apenas 2,18% e 1,30% de ganho. Reservas fechadas.
+  [Croma](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/isoluminant-probe/RESULT.md) ·
+  [Fase](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/phase-stability/RESULT.md) ·
+  [Perda pareada](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/optical-oracle/learned-delivery/phase-paired-loss/RESULT.md) ·
+  [Ajuste de traços](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/profile-fit/RESULT.md).
+
+- **17h43.** Mais contexto, profundidade e peso
+  de contorno no treino Rust levaram o ganho
+  QP27 a 34,39% em Guin e 11,32% em Hikaru,
+  com excursões abaixo do bicúbico. O último
+  braço ganhou 0,54 e 0,37 ponto sobre o mesmo
+  treino com peso uniforme. Hikaru ficou abaixo
+  dos 20% previstos. Ajuste analítico em execução.
+  [Perda de estrutura](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/optical-oracle/learned-delivery/structure-weighted/RESULT.md).
+
+- **17h40.** Na decomposição da mesma métrica,
+  as direções fortes concentraram 89% do erro
+  base de Guin e 42% de Hikaru. Nesse grupo,
+  AnimeJaNai ganhou 52% e 31%, modelo Rust
+  compartilhado 32% e 18%. Na área de baixo
+  contraste de Hikaru, a recuperação da
+  amplitude fina teve correlação perto de zero
+  com a referência. A inversão tangencial
+  ponderada passou os limites de halo e áreas
+  quietas, com 39% e 13% de ganho. Reprovou
+  por nitidez em Hikaru. Reservas fechadas.
+  [Textura e direção](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/compressed-calibration/gradient-coherence/RESULT.md) ·
+  [Inversão ponderada](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/optical-oracle/tangent-regularized/codec-fidelity/RESULT.md).
+
+- **17h37.** AnimeJaNai SD baixou 50,0% e
+  16,2% do erro de gradiente na mesma luma
+  H.264 de Guin e Hikaru. Com alvo suave,
+  erro foi 4,66× e 1,89× o do bicúbico.
+  Treino Rust com perda de inclinação ganhou
+  29,3% e 8,5% com aumento de erro na junção
+  das células. A rodada de pares Kino terminou
+  `done`, exclusão das oito janelas confirmada.
+  Novo saturate `20261121-173738-50211fc5`
+  testa ajuste da largura e posição do traço.
+  [Comparação H.264](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/compressed-calibration/RESULT.md) ·
+  [Perda de inclinação](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/optical-oracle/learned-delivery/grad-loss/RESULT.md) ·
+  [Ajuste de traço](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/profile-fit/BRIEF.md).
+
+- **17h36.** Treino Rust 2× com duas cabeças
+  distintas de 24 unidades e pares próprios.
+  Em QP27, modelo de entrega ganhou 23,1% de
+  gradiente em Guin e 6,7% em Hikaru, com menos
+  excursão que o bicúbico. A calibração exigia
+  20% nas duas. Modelo de preservação passou
+  nos quatro controles QP27, com roteamento
+  conhecido. Candidata segue em bancada.
+  [Treino](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/optical-oracle/learned-delivery/RESULT.md).
+
+- **17h34.** Inversão após H.264 QP27 caiu a
+  6% e 19% de ganho de gradiente contra bicúbico
+  e aumentou excursões nas duas reservas. Limitar
+  contraste reprovou na calibração. A regra Rust
+  de largura de bordas passou 12/16 na calibração
+  e confundiu quatro misturas de Hikaru com
+  desfoque global. Reservas dessa regra fechadas.
+  [H.264](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/optical-oracle/codec-stress/RESULT.md) ·
+  [Limite](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/optical-oracle/codec-stress/range-bound/RESULT.md) ·
+  [Contexto](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/optical-oracle/context/RESULT.md).
+
+- **17h32.** A inversão óptica própria com peso
+  por gradiente passou nas duas reservas com PSF
+  conhecido. MAE de borda 2,566 e 4,258, 43% e
+  31% abaixo do AnimeJaNai SD nos mesmos controles.
+  Continua na bancada, pois altera o alvo
+  intencionalmente desfocado. Robustez H.264 e PSF
+  em execução. O replay oficial em Kino ep2/3
+  saiu 0 duas vezes, 15,8 s em cada. Foram 956
+  quadros, 159 pares distintos e 3 janelas,
+  excluídas pelo protocolo.
+  [Inversão](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/optical-oracle/weighted/RESULT.md) ·
+  [Replay oficial](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/paired-releases/sequence/HOST-EXACT.md).
+
+- **17h30.** AnimeJaNai SD comparado com o RPV
+  nos mesmos três quadros 704×480. O SD deixa
+  traços finos bem mais marcados. Na volta a 480p,
+  +16–28% de gradiente nas diagonais e +40–51%
+  de microcontraste em área tranquila. Em quatro
+  controles com desfoque de entrega, 21–50% menos
+  erro de borda que bicúbico. Quando o alvo retém
+  a suavidade, erro de borda 5,4–9,9 vezes maior.
+  Capturas QHD e hashes conferidos. O lançador
+  segue com antialiasing próprio.
+  [Comparação](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/sealed.PEC81kOA/comparacao-480p.png) ·
+  [Controles](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/known.CPYsxkgm/known.tsv) · [Relatório](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/animejanai-benchmark/RESULT.md).
+
+- **17h27.** O teste reservado da nitidez seletiva de
+  Kino reprovou, 1/46 pares e 0/4 janelas. Um trecho
+  teve redução de 0,073 código de erro de borda,
+  com +0,083 de halo, acima de +0,02. Perfil do
+  lançador segue com antialiasing. O AnimeJaNai
+  3.12.0 é comparação externa. O único engine em
+  cache era HD. Compilação do SD V1 beta34 a 704×480
+  em isolamento, usando o pacote local e o TRT 11.4.
+  [Reserva](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/paired-releases/optical-transfer/contour-gate/reserve/RESULT.md).
+
+- **17h24.** Pareamento temporal fixo em Kino ep2/3
+  reproduziu 159 pares distintos em 956 quadros,
+  com 671 ambíguos. Três janelas elegíveis, duas no
+  ep2 e uma no ep3, abaixo de quatro. Corte original
+  preservado. Primeira tentativa falhou no ternário
+  awk, corrigido na cópia do host; duas aquisições
+  conferidas, com os mesmos hashes. Extensão pré-
+  registrada em ep4/5 em execução.
+  [Primeiro veredito](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/paired-releases/sequence-host-repair/host.fq1IhZX0/replay-1/decision.tsv)
+  · [Recibo](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/paired-releases/sequence-host-repair/host.fq1IhZX0/ARTIFACTS.sha256).
+
+- **17h23.** Perfil atual passou na abertura normal
+  em 2560×1440 com Regios 864×480 e Texhnolyze
+  704×480. Ambas capturas em movimento e código 0
+  ao fechar. Um pacote H.264 descartado na abertura
+  de cada vídeo. Sem mudança de instalação.
+  [Prova QHD](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/root-checks/gentle-production/codec-scope-proof/aa-only-profile/qhd-playback/RESULT.md).
+
+- **17h21.** Da V2 do AnimeJaNai, examinei distinguir
+  desfoque por ampliação anterior. O detector próprio
+  encontrou 12/12 grades inseridas cruas e 5/12
+  após H.264, por braço. O deslocamento de dois
+  pixels na grade do codec inverteu a fase do
+  falso 360p em 12/12 controles com desfoque nativo.
+  O codec também escondeu a grade em controles
+  realmente ampliados de 360p. Detector fica na
+  bancada. Quatro testes da fase e hashes conferidos.
+  [Detecção](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/native-resampling/RESULT.md)
+  · [Intervenção causal](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/native-resampling/codec-phase/RESULT.md).
+
+- **17h19.** O controle inspirado no AnimeJaNai
+  mediu 96 quadros ampliados de quatro obras. A
+  projeção anulou a média de luma antes de quantizar,
+  reduziu 32–57% do resíduo em RGB8 e reteve 54–71%
+  do ganho geométrico no H.264. Reprovou. Nos dois
+  pares naturais de Kino a nitidez com seletor de
+  gradiente passou os cinco cortes exploratórios,
+  +0,144/+0,168 código de ganho em borda com erro
+  quieto menor. Aguarda reserva. A máscara mais
+  estrita perdeu a maior parte do ganho.
+  [Ida e volta](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/native-roundtrip/RESULT.md)
+  · [Nitidez seletiva](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/paired-releases/optical-transfer/contour-gate/RESULT.md).
+
+- **17h17.** No par natural de Kino, a correção por
+  reprojeção em luma ganhou 0,136–0,158 código
+  em bordas, com cerca de +0,032 de erro quieto em
+  ambas e +0,022 de halo na segunda. Fica em bancada.
+  A pesquisa da V2 do AnimeJaNai deu o controle de
+  redimensionar a saída de volta à resolução de
+  origem. Em execução o teste equivalente com E34,
+  em Rust, medindo geometria e projeção que conserva
+  a luma média do comparador por célula.
+  [Prova natural](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/paired-releases/optical-transfer/RESULT.md)
+  · [Pesquisa do autor](https://github.com/the-database/mpv-AnimeJaNai/issues/5).
+
+- **17h15.** Duas edições SD do episódio 1 de Kino
+  no Tabi foram alinhadas sem mídia externa. Em dois
+  de três quadros a correlação de luma em tiles
+  separados foi acima de 0,997 e MAE 1,11–1,88 após
+  ajuste de ganho e nível. A janela intermediária
+  reprova. A última tem ambiguidade temporal pela
+  exposição longa. Ainda sem prova de maior nitidez
+  da edição 576p. Três controles Rust e SHA conferidos.
+  [Par natural](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/paired-releases/RESULT.md).
+  O juiz do laço de halos aceitou a refutação do
+  seletor Gentle v2 em Solo e ID no estado terminal,
+  três rodadas. O teste de cobertura natural continua.
+
+- **17h14.** A cópia byte a byte do binário abriu
+  Regios original com o perfil atual e os argumentos exatos
+  do Gio, sem as opções de tempo do ensaio anterior.
+  Capturas distintas aos 8 s e 10 s em 1920×1080,
+  pipeline linear-float com fonte 864×480 NV12 8 bits,
+  saída 0 ao fechar. Um pacote H.264 descartado na
+  abertura. Áudio virtual. A primeira medição rodou e
+  capturou os quadros, mas o assert pedia um contador que
+  só existe com `--log-timing`. A segunda passou.
+  [Abertura](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/root-checks/gentle-production/codec-scope-proof/aa-only-profile/playback.fO3LHGX5/result.json)
+  · [Captura](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/root-checks/gentle-production/codec-scope-proof/aa-only-profile/playback.fO3LHGX5/shots/regios-10s.png).
+
+- **17h12.** O oráculo de RGB8 para preto e branco
+  acromáticos a 1440p baixou no máximo 0,0000153
+  código por amostra de diagonal em quatro cortes.
+  O corte mínimo era 0,025. A prova de teto do seletor
+  Gentle v2 completou 96 pares. Mesmo no piso contínuo
+  sem arredondamento, Solo e ID ficaram em +0,004491
+  e +0,002987 contra Full, acima do teto +0,002020
+  com tolerância. Nenhuma mudança no motor.
+  [Neutros](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/neutral-gamut/RESULT.md)
+  · [Teto da máscara](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/halo-local-lobe/source-ceiling/HOST-RESULT.md).
+
+- **17h11, perfil vigente.** A mesma entrada Gio
+  Antialiasing SDR abre com `--interp off --image-quality
+  --image-neural off`. O antigo deband, cujo código
+  documenta a referência libplacebo, ficou desligado na
+  abertura junto dos demais filtros. Perfil novo isolado
+  `config-aa-only`. Binário SHA `9e65d5148e26aa8cc537e2a25397edc9f4e74691977815779931be8cff2f7361`,
+  origem `703170d8fc78a1f5ef48d32f65a723a6fb28fc45`, sem
+  recompilação. Opções confirmadas pelo Gio e revisor;
+  MKV/MP4 permanecem associados como antes. Rollback
+  `target/installed-before-aa-only-profile`. O painel pode
+  alterar opções deliberadamente enquanto o arquivo está
+  aberto.
+  [Perfil](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/root-checks/gentle-production/codec-scope-proof/aa-only-profile/RESULT.md)
+  · [Manifesto](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/root-checks/gentle-production/codec-scope-proof/aa-only-profile/install.j3clrFG0/INSTALLED.sha256).
+
+- **17h09.** A/B do binário instalado com b0700b24
+  em dois arquivos 480p, quatro processos isolados.
+  O primeiro PTS e os quadros atuais bateram com a
+  execução do lançador. A diferença média nas diagonais
+  de Regios foi 0,351 código por canal, contra 0,00077
+  no interior quieto. Em Texhnolyze foi 0,078 código
+  nas diagonais. Os grupos escuros ficaram iguais.
+  [Prova no player](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/root-checks/gentle-production/h264-viewport-transfer/launcher-matched/native-exact/binary-pair/RESULT.md)
+  · [Regios lado a lado](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/root-checks/gentle-production/h264-viewport-transfer/launcher-matched/native-exact/binary-pair/score.z3i0u7Gp/regios-context.png).
+
+- **17h08.** O filtro de nitidez por continuidade da borda
+  perdeu detalhe quieto em Guin e passou em uma obra por
+  condição. Em Kino, 81,37% dos macroblocos com resíduo
+  ficaram pelo menos três QP da média de fatias. Regios
+  e Texhnolyze ficaram em zero. A correção local de saltos
+  na grade com esse dado não atingiu o ganho mínimo em
+  nenhuma das quatro cenas CRF34, sob controle com
+  distribuição de QP deslocada. A instrumentação
+  preservou pixels e PTS nos 144 quadros ao todo.
+  [Nitidez](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/sharpness-coherence/RESULT.md)
+  · [QP nativo](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/local-quantizer/RESULT.md)
+  · [QP adaptativo](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/local-quantizer/aq-transfer/RESULT.md).
+
+- **17h04.** O parser H.264 pareou os PTS do lançador
+  em Regios e Texhnolyze originais. A dose calculada ficou
+  zero nos primeiros 60 quadros dos dois cortes, compatível
+  com a imagem idêntica mesmo com a opção deband ligada.
+  A reconstrução experimental de bordas só de croma
+  atingiu 0%–4,3% dessas amostras em quatro cortes QP27.
+  Onde houve efeito, o erro de croma caiu 2,0%–3,4%.
+  Ampliar a grade 4:2:0 em uma etapa deu ganhos até
+  0,81% e regressão de 0,44% em ID:INVADED nas bordas
+  quase isoluminantes. Ambas ficam na bancada.
+  O replay v2 dos halos completou 96 quadros. A
+  correção de arredondamento tirou a exclusão contínua
+  de Solo na v1. O oráculo quantizado continua entre
+  +0,002028 e +0,002174 em três dos quatro, acima do
+  teto +0,002. Os dois candidatos falharam em 1080p.
+  [Quantização](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/root-checks/gentle-production/h264-viewport-transfer/launcher-matched/native-exact/quantizer.t41BycXM/match.tsv)
+  · [Croma](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/isoluminant-edges/RESULT.md)
+  · [Halos v2](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/halo-local-lobe/HOST-REPLAY-v2.md).
+
+- **17h01.** O binário exato do lançador abriu os
+  originais 480p de Regios e Texhnolyze no Hyprland
+  isolado com quatro capturas a 1920×1080, dois modos
+  no mesmo PTS por título. Os dois pares RGBA8 são
+  idênticos. O quadro de abertura confirma a imagem
+  nessas condições. A atribuição cromática passou seis
+  testes, e Texhnolyze não tinha bordas saturadas naquela
+  imagem. Uma prova sintética separada em Rust reduziu
+  o erro de bordas que existem só pela diferença de cor
+  em todos os dez casos de posição conhecida. Com 0,125
+  pixel de deslocamento não informado na grade de croma
+  por eixo, o erro temporal piorou nos dez.
+  [Lançador nos originais](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/root-checks/gentle-production/h264-viewport-transfer/launcher-matched/native-exact/RESULT.md)
+  · [Prova de croma](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/isoluminant-edges/RESULT.md).
+
+- **16h57.** A guarda de CPU concluiu o replay
+  v1 de correção local de halo em 186,2 s, com
+  96 quadros e três testes. Os dois candidatos
+  mantiveram detalhe em três dos quatro cortes
+  1080p, mas excederam o limite de halo nos quatro.
+  O oráculo de dose integral passou em Nippon.
+  A margem contínua de Solo já excede o limite
+  dentro da região estudada. 1440p manteve os
+  pisos de halo abaixo do limite nos quatro cortes.
+  [Replay e manifesto](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/halo-local-lobe/HOST-REPLAY.md).
+
+- **16h55.** A reconstrução de platôs em Rust baixou
+  o erro das rampas sintéticas de 0,288–0,289 para
+  0,021–0,056 código RMS e manteve o degrau verdadeiro
+  e a linha fina. Listras intencionais e grão têm
+  regressões. Nos três cortes 10 bits com perda
+  controlada, o ganho efetivo se concentrou em Gintama
+  (0,93% a 1,35% no erro RMS global). O filtro fica
+  como experimento. O replay do primeiro lobo já
+  passou três controles e segue a transferência 1440p.
+  [Deband](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/plateau-inference/RESULT.md).
+
+- **16h52.** Na cópia do binário instalado, seis
+  imagens a 1920×1080 reproduziram o primeiro PTS de dois
+  cortes H.264. A repetição com o mesmo cache de grão em
+  todos os braços gerou os mesmos seis rasters byte a byte.
+  Frente ao antialiasing sozinho, o deband atual alterou a
+  cor em torno de 1%–2% das amostras de bordas saturadas
+  acima de duas unidades a*b* no mesmo brilho. A pilha
+  completa alterou 31%–35% dessas amostras em relação
+  ao lançador. Esses valores medem distância entre as
+  saídas. A comparação com referência HD e sequência
+  temporal segue em bancada separada.
+  [Corte de Solo Leveling](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/root-checks/gentle-production/h264-viewport-transfer/launcher-matched/runtime-score.cjwtvjZo/solo-469.png)
+  · [Corte de ID:INVADED](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/root-checks/gentle-production/h264-viewport-transfer/launcher-matched/runtime-score.cjwtvjZo/idinvaded-313.png)
+  · [Placar](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/root-checks/gentle-production/h264-viewport-transfer/launcher-matched/runtime-score.cjwtvjZo/comparison.tsv).
+
+- **16h49.** Auditoria do Gio e de `run_settings` corrigiu
+  a atribuição do perfil. O lançador real abre com antialiasing,
+  deband e rede off. A linha de comando sobrescreve os outros
+  ajustes do arquivo do perfil. Os ensaios de cadência e a
+  captura das 16h42 acrescentavam seis opções de imagem.
+  A dose leve exige dering e denoise ligados na mesma rota.
+  Comparação do binário exato com três conjuntos de opções
+  está em execução, com o mesmo PTS e dois arquivos H.264.
+  A prova de cor a brilho pareado passou os seis controles.
+  Em Texhnolyze, a distância média a*b* para o decodificado
+  caiu de 0,1432 para 0,1153 com a dose leve da bancada.
+  Em bordas saturadas H.264 QP27, a distância para a
+  referência HD aumentou de 0,0081 a 0,0257 em seis condições,
+  com menor erro de luminosidade. Quatro recortes conferidos.
+  O juiz do laço espacial anterior aceitou a prova em três
+  rodadas. Novo laço de intervenção de lobo local ativo.
+  [Cor](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/root-checks/gentle-production/color-attribution/proof.Lnq4yKv7/comparison.tsv)
+  · [Prova exata do lançador](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/root-checks/gentle-production/h264-viewport-transfer/launcher-matched/PROTOCOL.md).
+
+- **16h45.** Prova em Rust com alinhamento pelo master
+  separou bordas por velocidade. E34 reduziu o resíduo
+  temporal em todas as faixas quase paradas e nos três
+  títulos com amostra rápida suficiente (−0,121 a −0,235
+  código) contra Polar em 1440p. A dose leve em 1080p
+  melhorou nas quatro faixas quase paradas. Em movimento
+  acima de 2 px/quadro, passou de −0,029 em ID:INVADED a
+  +0,030 código em Jin-Roh, com Nippon de baixa amostragem.
+  A medida em posição fixa não captura essa diferença.
+  Seis testes Rust no total, manifestos conferidos. Uma
+  prova de cor no mesmo brilho está em execução.
+  [E34](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/root-checks/scale-e34-h264-transfer/moving-edges/proof.UqKJIjiC/comparison.tsv)
+  · [Limpeza leve](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/root-checks/gentle-production/h264-viewport-transfer/motion-compensated/proof.VdKVSEvL/comparison.tsv).
+
+- **16h43.** Captura 1920×1080 de Regios 480p durante
+  reprodução, a partir da mesma cópia da prévia. O player
+  registrou 1.658 apresentações e saiu com código 0.
+  O contador avançou de 405 para 539 durante a captura
+  e a confirmação seguinte. PNG conferido e inspecionado.
+  A imagem é de uma abertura com desfoque no desenho.
+  A auditoria temporal usa trechos alinhados distintos.
+  [Captura](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/root-checks/gentle-production/h264-viewport-transfer/playback-native-1080/visual.pSpgxWDo/regios-1080-playing.png)
+  · [Recibo](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/root-checks/gentle-production/h264-viewport-transfer/playback-native-1080/visual.pSpgxWDo/CAPTURE.sha256).
+
+- **16h41.** O laço `20261121-163038-5315f671` já
+  recebeu o replay de halo em quatro H.264 a 1080p e
+  Takt AV1 a 1440p. Os 60 quadros e 20 controles
+  conferiram. Houve pioras acima de dois códigos em
+  21–687 amostras por milhão perto de bordas nos cortes
+  H.264, e a maior região tinha 18 pixels. Os recortes
+  de ID:INVADED e Solo foram inspecionados. Uma medida
+  relativa à escala original deixa o pequeno saldo de
+  halo positivo também a 1440p. Em perfis de bordas
+  isoladas, a primeira excursão cresceu em sete de oito
+  condições, mas a oscilação de dois lobos foi pequena e
+  dependeu do material. Em dois dos três cortes de 8 bits,
+  a excursão acompanhou o dering mais leve. QP35 está
+  preparado com os 48 passos verificados no parser Rust.
+  Offscreen aguarda as telas apagarem para concluir
+  ablação em 10 bits, dither e stress QP35, nessa ordem.
+  A prévia instalada segue com o mesmo hash. Sem
+  alterações de produção desde a instalação.
+  [Placar espacial](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/halo-spatial-replay.kFAhQkQa/proof.JieZYBUL/scoreboard.tsv)
+  · [Atribuição](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/root-checks/gentle-production/h264-viewport-transfer/normal-profiles/stages.EEe86G7R/comparison.tsv)
+  · [QP35](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/root-checks/gentle-production/h264-viewport-transfer/qp35-stress/input.GDcGPKfv/encoded.tsv).
+
+- **16h36.** A cópia byte a byte da prévia instalada abriu
+  Chrome Shelled Regios 864×480 anamórfico numa janela
+  1920×1080 isolada, com a configuração do lançador.
+  Saída 0, 1.686 apresentações registradas e avanço de
+  26,943 s no arquivo durante a captura de 30 s. Plano
+  de imagem linear-float e relógio present_timing.
+  O Vulkan descartou um pacote de abertura, como na
+  tentativa anterior. A primeira imagem chegou 2,977 s
+  após seu alvo. É prova de abertura e reprodução em
+  mais um arquivo nativo. A prova de cadência continua
+  sendo a de 15h44. Fonte instalada intacta. Laço
+  espacial ainda ativo e ablação de 10 bits e dither
+  aguardam a guarda offscreen. Em paralelo, o ensaio
+  em Rust checa a sensibilidade da métrica à vizinhança
+  de referência em 1080p e 1440p.
+  [Recibo](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/root-checks/gentle-production/h264-viewport-transfer/playback-native-1080/proof.TbfLJQpE/CAPTURE.sha256).
+
+- **16h32.** A prévia instalada continua a mesma. H.264 QP27
+  conferido nos quatro títulos novos em áreas alinhadas
+  1920×1079 e 2560×1439. Em 1080p preservou detalhe útil em
+  3/4 e excedeu em todos o limite analítico de halo de 0,002
+  código. Em 1440p 2/4 úteis, 4/4 proteções iniciais e Jin-Roh
+  0,00127 px acima do limite da largura diagonal. O próximo
+  laço `20261121-163038-5315f671` mede onde esses halos
+  aparecem e se há recorrência. Prazo de 90 minutos e
+  24 rodadas. O quinto laço terminou por erro de gravação
+  do executor, após quatro rodadas, com as provas anteriores
+  preservadas. Em sete cortes 480p nativos (três obras),
+  quatro controles Rust separam uma mistura recuperável
+  de linhas alternadas e nenhum corte real mostrou esse
+  padrão. A guarda cedeu as duas rotas do quarto título na
+  ablação 1080p ao acenderem as telas. Três títulos seguem
+  para placar parcial. O teste adicional com o player 1080p
+  chegou ao preparo do Hyprland, cuja sessão temporária
+  gravou `host.pid` vazio. Sem captura nem indicação de Xid.
+  As provas completas de 15h44 continuam válidas.
+  [Placar H.264](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/root-checks/gentle-production/h264-viewport-transfer/score.aS2ZpJFW/comparison.tsv)
+  · [Diagnóstico de origem](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/root-checks/native-field-audit/proof.NNYrIiMr/decisions.tsv)
+  · [Briefing seguinte](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/halo-spatial/BRIEF.md).
+
+- **16h23.** G28 e BLEND ficaram em 1/4 ganho útil e 4/4
+  proteções em 1080p e 1440p, na reserva nova Jin-Roh,
+  Nippon Sangoku, Solo Leveling e ID:INVADED (10 bits).
+  A RTX renderizou os 288 quadros previstos. Os 12 controles
+  em Takt conferiram byte a byte. Nenhum braço AV1 avança.
+  [Placar](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/root-checks/gentle-production/av1-viewport-transfer/score.sbBniZqf/comparison.tsv).
+  Só os hunks AV1 foram revertidos nesta worktree. A comparação
+  contra o pai 6dfc72d confirma todo o diff original da
+  instalação. Os patches permanecem no recibo AV1.
+  Está em execução a auditoria independente do tratamento
+  leve H.264 exatamente na fonte instalada, sem promoção.
+  Ambas as telas seguem apagadas.
+
+- **16h16.** O candidato AV1 fica fora do lançador. Na segunda
+  medição a referência também ocupa 2560×1439, alinhada aos
+  quadros processados. Os quatro passaram nas proteções e só
+  Takt e Hero passaram no ganho útil. Inclinações +0,003101,
+  +0,000848, +0,002982, +0,003270. O corte permanece +0,003.
+  [Placar alinhado](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/root-checks/gentle-production/av1-integration/geometry-score.a3B4h6du/comparison.tsv).
+  Em 1080p, limitar extremos vizinhos ainda reprovou dois halos.
+  Um seletor com acesso ao master preservou 3/4 ganhos e 4/4
+  proteções, mas a aproximação sem master detectou menos de
+  0,5% da energia de halo nova em Takt e Gnosia. Ensaio
+  conservador por rank em curso. Monitores seguem desligados.
+  A prévia instalada permanece a qualificada de H.264/HEVC/VP9.
+
+- **16h14.** A prévia instalada continua `703170d`, SHA
+  `9e65d5148e26aa8cc537e2a25397edc9f4e74691977815779931be8cff2f7361`.
+  Novo candidato AV1 restrito a ampliação próxima de 3× nos dois eixos.
+  Em 854×480 → 1920×1080, o BLEND original falhou halo médio em
+  Takt e Gnosia. Restaurar o dering integral levou o ganho útil a
+  0/4 e a proteção a 1/4. O build corrigido é
+  `/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/root-checks/gentle-production/av1-integration/built.DzIcutGw/rpv`,
+  SHA `4ad3b046c7b3478b7311388bae44148f3b5dbc1e37f7bb96ac967dc4342c7674`.
+  Reproduziu 48 quadros 1080p do controle integral byte a byte.
+  Área de apresentação real 2560×1439, 3/4 ganho útil e 4/4
+  proteções. Dados em `/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/root-checks/gentle-production/av1-integration/geometry-score.V2BFKKJN`.
+  Revisão independente corrigiu a tolerância de 1 px na altura.
+  A guarda de tela no teste de reprodução e cadência ainda
+  retorna 75. Arquivos limpo e com grão real AV1 de 8/10 bits em
+  `media.PpBIL1KD` e `grain-media.ZzHVGXFg` na pasta da integração.
+  O último piloto temporal do Saturate passou 5 testes, 0/48
+  úteis por família e 334/576 proteções falhas. A investigação
+  segue para distinguir textura recuperável de informação perdida.
+
+- **16h03.** AV1 BLEND passou a reserva de quatro animes com
+  3/4 ganhos úteis e 4/4 proteções, em
+  `/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/root-checks/gentle-production/av1-blended-residual/reserve-score.ccLzSq03`.
+  A fonte em `feat/r1l-saturate` ainda contém o candidato em revisão
+  local de execução. O build `/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/root-checks/gentle-production/av1-integration/built.cLuh2cBV`
+  passou 99 unitários e os testes de seleção, grão real AV1 de 8/10 bits
+  e transição para a ponte opcional. 92 SPIRVs de 98 byte a byte iguais
+  ao preview atual. Há raster em andamento de seis rotas na RTX.
+  Próximas provas do player: AV1 normal na abertura e após seek,
+  grão real e cadência. As duas telas físicas seguem apagadas.
+  Preservar a prévia instalada até a prova de reprodução.
+  O quinto Saturate recebeu o piloto Rust de 576 clipes, em
+  `/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/continuation/texture-provenance/proof.GXmkRawX`, com 0/48 sucessos úteis por família.
+  O limite de meia dose também é inviável para a correção de halo
+  sintético nesses casos e está sendo revisitado.
+  Última leitura de cota às 16h02: 54% semanal usado.
+
+- **15h55.** A prévia `703170d` continua disponível no lançador.
+  Em AV1, R812/R875 protegeram 6/6 casos adicionais, com nitidez
+  útil em só Star Blazers entre os três animes reservados. A dose de
+  média/detalhe melhorou dois, mas ultrapassou halo médio em Star
+  Blazers (+0,002328 vs +0,002). Uma dose intermediária foi compilada
+  em `av1-blended-residual/build.xvmt2Vxp` e está na RTX. Nova
+  reserva independente preparada caso passe o mesmo corte.
+  O quinto Saturate `20261121-154658-bd269139` continua ativo na
+  primeira rodada com piloto original de covariância em Rust.
+  Cuidados de processo e provas em `target/r1l-saturate/HOST-RESULT.md`
+  da worktree. 53% de uso semanal às 15h53. A coalescência por byte
+  preservou todos os caminhos e recuperou cerca de 0,5 GiB.
+
+- **15h47.** Lote 4 encerrou por prazo, 25 rodadas. A preservação
+  de contraste diagonal aumentou inclinação, mas perdeu textura
+  quieta em Arion e Summer Wars e passou do erro temporal em
+  Boogiepop. Lote 5 ativo `20261121-154658-bd269139` para separar
+  ruído de textura causal, até 17h47. As duas telas apagadas
+  permitiram renderizar as duas doses AV1 de contorno mais forte.
+  O escore está em repetição com confirmação de prioridade do
+  processo de medição. A prévia instalada segue qualificada.
+
+- **15h44.** A entrada **RPV — Antialiasing SDR (teste)** agora aponta à
+  compilação `9e65d5148e26aa8cc537e2a25397edc9f4e74691977815779931be8cff2f7361` de `feat/r1l-saturate` commit
+  `703170d8fc78a1f5ef48d32f65a723a6fb28fc45` na worktree `/home/pedro/dev/worktrees/rpv-restauro-saturate`.
+  Base compilada `6dfc72d` mais diff congelado
+  `f5def85246d2a84e600ec97c6cff0aa6a1f046e3bbceac49bce688cfe5ccfb76`,
+  conferido após o commit. Rollback `/home/pedro/dev/active/rpv/target/installed-before-gentle-9e65d514`. O profile conserva a
+  rede e interpolação desligadas. RTX conferiu 48/48 quadros.
+  Em Texhnolyze e Gintama, oito cortes de cadência passaram após 1 s e 8 s,
+  com desvio na abertura. A falha do unitário de simulação RIFE reproduziu
+  na base anterior. Recibos da instalação e métricas em
+  [RESULT.md](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/RESULT.md). A pesquisa longa segue em execução.
+
+- **15h37.** A prévia instalada para teste local segue a E34, `aa19701b…`, com o título **RPV — Antialiasing SDR (teste)**. A candidata posterior restringe a limpeza leve a H.264/HEVC/VP9 do decodificador e só com interpolação em `Off`, após detectar halo em AV1. Revisão do motor fechada e 99 unitários verdes. A compilação guardada de player/RTX está em `target/r1l-saturate/root-checks/gentle-production/codec-scope-proof/built.9TgS0MxO/` na worktree. A paridade Vulkan de quatro codecs precisa das duas telas apagadas. A reprodução usa a guarda de tela acesa. Troca do lançador após qualificação. O quarto lote `20261121-135651-4e092a36` segue ativo. A faixa direcional passou em só 1/4 nos títulos AV1 independentes.
+
+- Pedro pediu uma rodada longa de pesquisa e implementação própria para nitidez, antialiasing, cor e grão. Autorizou usar a cota restante da assinatura, incluindo a reserva anterior. A execução usa o modo padrão, com 24 rodadas e teto inicial de 180 minutos.
+- `codex-saturate status 20261121-092425-d6fcade1` e `codex-saturate log 20261121-092425-d6fcade1` acompanham a unidade de usuário iniciada às 09h24. Worktree `feat/r1l-saturate` em `/home/pedro/dev/worktrees/rpv-restauro-saturate`, baseada em `31428c70fedb7b4ac7b8b75fd7ada5de334ceee6` e no diff do pacote instalado. Plano em `docs/plans/2026-11-21-r1l-restoration-saturate.md` e protocolo em `target/r1l-saturate/brief.md`, na worktree.
+- A referência da comparação é a cópia do binário instalado, SHA-256 `b0700b240fdc2cf509cbeb8288fc30ec519c83d803d41d9752ee725b47973df0`. O manifesto dos cinco artefatos congelados passou em `target/r1l-saturate/reference/FROZEN-SHA256SUMS`. A supervisão registra provas de reprodução em `target/r1l-saturate/root-checks/` e só promove candidata depois de testes comparativos e revisão independente.
+
+- **12h00.** A execução segue ativa no checkpoint 18. O [registro cronológico](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/TIMELINE.md) registra provas desde 09h25. Em [HOST-RESULT.md](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/HOST-RESULT.md) estão os resultados de nitidez, grão, cor e reprodução. O melhor ganho de contorno em 480p compõe com perdas de textura ou temporais. O ensaio novo de antialiasing reduz o erro de borda em 24/24 casos simulados derivados de 480p, com picos de halo mais altos em alguns recortes. Provas com limite local e contorno em movimento estão em fila.
+- **12h12.** A prova na RTX com 12 quadros de Gintama reduzidos a 480p encontrou erro de borda médio de 5,129 para 4,644 no filtro direcional próprio. A segunda medição detectou redução de grão (0,933 para 0,903 na razão RMS) e aumento do erro na faixa ao redor do contorno. A v3 de ganho RGB comum e a elipse compilaram e renderizaram. O recibo de Texhnolyze registrou picos de custo na escala. A comparação com mesmo temporizador, a prova de reprodução e a avaliação dos casos reservados ainda estão abertas. Nenhuma instalação foi feita nesta rodada.
+- **12h22.** A elipse com proteção dos eixos leva o erro de contorno de 5,129 para 4,815 no par de aquisição conhecida (12 quadros Gintama, 480p → 1080p). Erro de cor 0,2158 nos dois e razão RMS de textura 0,933 → 0,926. No Texhnolyze nativo a escala ainda perde detalhe dos recortes escuros. O cache de gradientes entregou 60 rasters byte a byte iguais ao shader sem cache, com tempos de escala maiores nas quatro cenas medidas. Os ensaios seguintes comparam aritmética reduzida e retorno antecipado em área plana e estendem a ampliação a Joe, Hero e Gnosia. A conferência do lançador e dos pesos passou, SHA do pacote instalado igual à v12. As duas telas físicas seguiam apagadas, então a próxima prova de ritmo do player permanece aguardando a guarda. Veja [HOST-RESULT.md](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/HOST-RESULT.md).
+- A linhagem da prévia instalada usa alvos gerados pelo Real-ESRGAN anime no treino histórico. Os novos ensaios em Rust usam os vídeos locais ou geometria construída em código. Ainda não há candidata integralmente própria que passe as provas para substituir o lançador. Texhnolyze a 156/162 s e Bokurano a 412 s seguem reservados para candidata elegível.
+- **12h24.** O ciclo `20261121-092425-d6fcade1` terminou por prazo em 180 minutos e 21 rodadas. O juiz deixou aberto o aceite geral. O ciclo `20261121-122427-c8ba8664` está ativo desde 12h24min27s, com até 24 rodadas e 180 minutos. O trabalho foca em recuperar nitidez na resolução original e salva as provas em `target/r1l-saturate/continuation/` na worktree. A leitura semanal do primeiro ciclo subiu de 14% a 31% até 12h20min59s, no último recibo disponível antes da transição. O novo lote usa a mesma assinatura. Consulte `codex-saturate status 20261121-122427-c8ba8664`.
+- **12h37.** O segundo ciclo segue ativo. A cota semanal observada está em 33%. Cor RGB8 compatível com ganho comum nos 6.397.295 pixels SDR alterados. Em Vulkan isolado, a volta antecipada manteve o custo em Gintama e Texhnolyze e baixou o passe denso de 1,34 para 1,20 ms. As primeiras provas 1× de linhas e de quadros vizinhos falharam o ganho mínimo de nitidez. O release instrumentado comprovará o despacho Polar via log e ID apresentado. As duas guardas de reprodução devolveram 75 com os monitores apagados. Novas medições de antialiasing anamórfico em 1440p em curso. O [relatório](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/HOST-RESULT.md) tem os recibos e limites.
+
+- **12h42.** O ciclo `20261121-122427-c8ba8664` saiu por limite de 900 s numa única etapa. As duas provas de Rust foram reproduzidas e arquivadas. A continuação `20261121-123952-b462b432` está ativa com uma hipótese curta por rodada. A elipse com proteção de platô reduziu o erro de borda de 11,06187 para 10,86577 em 704×480 e de 9,54268 para 9,36926 em 854×480, ambos para saída 1440p. Energia fina nas áreas quietas e pico de halo iguais. O halo médio ainda passou da referência em 0,0000425 e 0,0000119 código. Âncoras QP30 mostram potencial para restaurar alvos QP39 quando o oráculo tem a referência, mas as estimativas causais ficaram abaixo do mínimo de 0,10. [Provas](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/HOST-RESULT.md).
+
+- **12h50.** O ciclo `20261121-123952-b462b432` segue ativo. O ajuste analítico de duas bordas passou ângulos e três operadores sintéticos entre 480p e 1440p. Ganhou até 1,29 código por família ante Polar com cor neutra, halo e grão quieto iguais ao controle. Em quatro trechos reais reduzidos a 480p, dois fundos distintos ampliaram a atuação de 13 mil para 61 mil pixels, com ganho global máximo de 0,0092. Os filtros de nitidez em tamanho nativo continuam abaixo do critério. Cota semanal observada em 34%. Telas físicas apagadas na última consulta, prévia instalada intacta. [Provas e imagens](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/HOST-RESULT.md).
+
+
+- **12h56.** A inspeção dos recortes expôs faixas pretas codificadas em Joe e Hero. Refeita a medição sem as faixas, o ajuste de borda única ganhou menos de 0,002 código nos dois. A elipse com proteção dos eixos continuou ganhando entre 0,102 e 0,322 nos quatro trechos 480p derivados, com RMS temporal menor. Em fluxo contínuo H.264/HEVC, os parsers do RPV confirmaram 120 quadros com QP alternado e a transferência causal ficou abaixo de 0,011 código. Em curso a proteção contra textura periódica no shader; o teste de geometria do classificador passou. Cota semanal observada em 35%. Telas apagadas, pacote de abertura preservado. [Provas](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/HOST-RESULT.md).
+
+- **13h03.** Saturate ativo no ciclo `20261121-123952-b462b432`. A elipse E15 segue líder de ampliação, com recortes de contorno inspecionados em Gintama e Joe. Diferença local quase invisível no Texhnolyze nativo escuro. Dois vetos de periodicidade e o uso da elipse após a rede C ficaram aquém de melhora material. Primeiro estimador causal original em Rust passa 8/20 condições nativas e altera demais o controle de decodificação com prior QP30. A prova de rota Polar apresentada espera as guardas de tela; displays apagados. Cota observada em 35% no último recibo verificado. Lançador preservado. [Placar e imagens](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/HOST-RESULT.md).
+
+- **13h12.** Saturate ativo no ciclo `20261121-123952-b462b432` com 9 rodadas. A elipse própria E15 em Vulkan passa nos dois trechos novos com contorno mensurável em 480p→1440p, Boogiepop Phantom e Summer Wars, com ganhos de 0,107 e 0,130 código e erro temporal menor. Arion escuro não teve suporte para a métrica e produziu os mesmos 12 rasters que Polar. A elipse também supera no erro de contorno e temporal as rotas separáveis do RPV nos quatro pares 480p→1080p. Essas rotas ganham em halo e parte do grão. Restauração nativa por codec fica em 15/48 nas regiões de validação e mexe em parte do Gintama com seu QP real. A prova de reprodução continua aguardando telas ativas. Cota semanal observada em 36%. Lançador preservado. [Resultados e provas](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/HOST-RESULT.md).
+
+- **13h20.** O estimador por ação de um código alcançou 19/48 na validação interna e 3/12 nas condições mensuráveis de obras novas. Splines empataram no total. Estreitar a elipse melhora as diagonais artificiais e piora Gintama de 4,815 para 5,274 códigos. E15 segue a melhor no corpus de ampliação. Na resolução original, a próxima comparação mede o embaçado introduzido pelo RPV usando a imagem decodificada como controle. Telas apagadas, cota semanal observada em 37%, lançador preservado. [Recibos](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/HOST-RESULT.md).
+
+- **13h29.** Saturate ativo com 14 rodadas no terceiro lote, cota semanal observada em 38%. As pistas de bloco e crominância avançaram de 19 para 20 em 48 casos de nitidez 1× e a rede compacta própria em Rust entrou em teste. Medida de perda de largura na saída v12/C altera até 0,156% dos pixels amostrados, sem ganho suficiente. E30 perde para E15. Controle de apresentação v3 compilado e revisto, SHA de release instrumentado `4464b09c7878bfa3d8d9258949502d8fe0805d55cd2b0e0bf097dc9492dc6cbf`. As duas provas em Hyprland isolado cederam com código 75 e displays apagados. Lançador preservado. [Provas](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/HOST-RESULT.md).
+
+## R1L com antialiasing e nitidez de contorno (21/11, 09h20)
+
+- Pedro pediu corrigir o embaçado e o serrilhado, com restauração desenvolvida no RPV. A regra ficou no `AGENTS.md` do checkout principal. O motor continua em Rust e usa o shader WGSL do projeto e os mesmos pesos R1L, SHA-256 `339cd6cc44efe295597481f6f69f1c7d146b758d5c9409af65a72f871bf5bc24`.
+- **Instalado** em `~/.local/share/rpv/previews/r1l-b0700b24`. Abra pelo gerenciador de arquivos em **Abrir com → RPV — R1L (teste)**. O perfil dedicado liga `image-neural=anime` e o lançador passa `--interp off`. SHA-256 instalado `b0700b240fdc2cf509cbeb8288fc30ec519c83d803d41d9752ee725b47973df0`, build release da `feat/restauro2` em `/home/pedro/dev/worktrees/rpv-restauro2`. Commit `31428c70fedb7b4ac7b8b75fd7ada5de334ceee6`, descendente da versão instalada anterior `9144c49`. Diff adicional de construção `20b9773c919ce6a01c0dc41efc6c1c6d61a44d8d8718b5d7f3ac57726a75434d`. O recibo `target/r1l-source-detail/edge-qa/v12-install.log` confirma o manifesto, o lançador no Gio e os padrões de abertura. Volta em `/home/pedro/dev/worktrees/rpv-restauro2/target/installed-before-r1l-edges`. Restaure o `rpv-r1l-preview.desktop` desse diretório por cópia seguida de rename. A prévia anterior `r1l-04580960` está disponível.
+- **Imagem.** O antialiasing estima quanto da área do pixel é coberta por uma diagonal confirmada nos dois lados. Um ganho suave de luma age no interior dos traços que já chegam difusos e diminui com compressão forte. As novas provas em `target/r1l-source-detail/edge-qa/` na worktree reproduzem a falha de cobertura na versão anterior, um halo no canto isolado e um salto de 20 códigos em variantes intermediárias. Na final, 64 unitários e quatro regressões Vulkan passaram. O revisor conferiu a correção do halo e da transição brusca. Em quatro recortes, o contraste de borda subiu cerca de 2% em Gintama e 10–13% em Texhnolyze. Em 24 quadros reservados e recomprimidos, a versão anterior obteve 39,086 dB e erro de borda 6,289 ante 38,658 dB e 6,722 da nova. A medida cromática ficou em 1,3261 e 1,3260. Os PNGs `v12-{gintama,texhnolyze}-{0,1}.png` mostram original, prévia anterior e nova, da esquerda para a direita.
+- **Reprodução.** Nos dois trechos de 30 s, no Hyprland isolado, a R1L ficou ativa. Gintama (1440×1080 P010) restaurou 618 quadros, com um atraso da rede, troca do pipeline em 6,5 ms e pior intervalo de 13,6 ms. Texhnolyze (704×480 Planar 8) restaurou 662 quadros, com zero atraso da rede, troca em 4,7 ms e pior intervalo de 15,9 ms. O conferidor registrou 14 e 8 atualizações sem quadro novo durante a partida. A partir de 8 s, zero atualizações perdidas e zero trocas fora da cadência nos dois. Os CSVs e logs ficam em `target/r1l-source-detail/timing/v12-gintama/gintama-ui-20261121-091832` e `target/r1l-source-detail/timing/v12-texhnolyze/texhnolyze_-_01_[zettai][86a66215]-ui-20261121-091912` na worktree.
+
+- O grafo do GitNexus está atualizado para `31428c7`. O índice textual falhou em `Function.function_fts` e `Property.property_fts` com UTF-8 inválido, inclusive após a tentativa de reparo. Recibos `edge-qa/v12-gitnexus-index.log` e `edge-qa/v12-gitnexus-fts.log`.
+
+## R1L com fidelidade à fonte — prévia instalada (21/11)
+
+- **Escopo aprovado:** preservar cor, textura e traço ao restaurar, com antialiasing seletivo e redução de artefatos. Cenas reais de Gintama E01–02 (2:56) e Texhnolyze 01 (704×480). Para usar, **Abrir com → RPV — R1L (teste)**. A rede liga pelo perfil dedicado `image-neural=anime`, com `--interp off` no lançador. Nenhuma janela aberta na sessão de Pedro durante a instalação.
+- **Instalado:** `~/.local/share/rpv/previews/r1l-04580960`, SHA-256 do binário `045809601e6b96748a3dcb022ff416a0b78713e2f61046c07e14a134274ed34d`. Build release de `/home/pedro/dev/worktrees/rpv-restauro2`, `feat/restauro2`, base `c24218ecb90393d84e8ba4fc6f3f8aa0c1d75cf9`, com diff integral de construção `5a35b891cc6a500b0466d0f668d7059467ab54f8c5cf9f3a3b5154e5a6d16ebe`. Mudança local `9144c493324aadb4394b0ca4f0e828ac4a3d02a9`. O commit contém só a R1L. O peso R1L `339cd6cc…5bc24` e as mudanças locais prévias seguem no checkout. Validados SHA-256 completo, `desktop-file-validate`, Gio para MKV/MP4/WebM e os padrões de abertura (`mpv.desktop`). RPV principal verificado com SHA-256 `b406ed6f9a9a2fafe1ebf8e461b48d41fb56b06171414c01b9c481fec4604620` antes e depois. Para voltar, restaurar a cópia de `rpv-r1l-preview.desktop` em `/home/pedro/dev/worktrees/rpv-restauro2/target/installed-before-r1l-source-detail/` por cópia seguida de rename. A pasta instalada anterior `r1l-6f5c860e` segue disponível, SHA `6f5c860ebb06fedac782f581c8acd53c396d44fc2d7c5712ce19eac8761db340`. Recibo `v7-install.log`.
+- **Imagem:** `target/r1l-source-detail/` na worktree guarda as comparações. O shader final usa crominância da fonte, limita o delta neural de luma por estrutura e quantizador, aplica AA nas diagonais e usa deband suave com taps fixos. Benchmark dos modelos AnimeJaNai 3.12.0 Standard HD V3.1 Balanced e SD V1 beta (ONNX local, mesma dimensão antes da métrica). Nos 24 quadros de calibração, 43,32 contra 43,24 dB de luma. Nos 24 reservados (Joe, Hero e Texhnolyze), 39,09 contra 37,82 dB, erro no contorno 4,29 contra 4,80 e erro temporal 0,664 contra 0,679. A margem cromática favorece o AnimeJaNai por 0,008 código nos pares recomprimidos, e a R1L preserva mais cor e textura nos quatro quadros dos arquivos de Pedro. Recibos `holdout/summary.json`, `v4/pairs-results.json`, `v4-visual-metrics.json` e recortes PNG. A comparação de textura desativa dither e grão ressintetizado para medir a textura da fonte.
+- **Motor e testes:** 64 unitários do `rpv-image-vk` e quatro regressões Vulkan passaram (`v7-build.log`, `v7-gpu.log`). Cobre NV12/P010, AA de diagonais, mudança de quantizador e grão medido, e fallback idêntico ao clássico. Revisão independente sem bloqueio. A compilação de shaders da R1L ocorre no worker, sem duplicar os recursos de quadro. A v7 passou 450 testes de biblioteca e 45 do binário `rpv` (`v7-player-cpu.log`, 21 ignorados conforme o harness). A falha de `inflated_open_measurement_keeps_up_on_a_normal_card` já existe na prévia anterior (`target/r1l-codex-preview/proof/retomada-afk.NcuV1m/cpu-tests.full.log:564`), com os mesmos 11,06 ms, fase 5 e um par atrasado. É do simulador de interpolação, fora do perfil do lançador. Foi filtrada na repetição final.
+- **Reprodução no binário instalado:** Hyprland isolado a 165 Hz, 30 s por vídeo. Gintama: 619 quadros restaurados, um atraso de rede, troca do pipeline em 6,6 ms ante 448,5 ms da prévia, maior intervalo entre apresentações de 14,3 ms ante 450,1 ms. Texhnolyze: 656 quadros restaurados, um atraso de rede, troca em 4,9 ms, maior intervalo de 17,7 ms ante 435,7 ms da prévia. Nenhum fallback permanente. O conferidor registrou 15 e 3 atualizações sem quadro novo na partida. A partir de 8 s, zero perdas ou trocas fora da cadência. Pastas `timing/v7-gintama/gintama-ui-20261120-235901`, `timing/v7-texhnolyze/*-235941`, `timing/preview-gintama/*-235545` e `timing/preview-texhnolyze/*-233413`. A primeira tentativa de Texhnolyze (`*-235936`) falhou na abertura do compositor e fica como evidência inválida. A v6 intermediária também confirmou Texhnolyze em NV12.
+
 ## Travadas em 1080p com a restauração completa — em diagnóstico (18/11 16:20)
 
+- **R1L no player de teste, 20/11 às 22h06.** O checkpoint de 800 mil iterações foi exportado em 8 bits (`339cd6cc…5bc24`) e registrado com as três variantes rápidas de 24 canais de `d105802`. A candidata `6f5c860e…db340` parte da instalação `feat/restauro2` `c24218e` + diff da Completa `b785e6b7…`; pacote, `SOURCE.diff`, `SHA256SUMS` e recibos em `/home/pedro/dev/worktrees/rpv-restauro2/target/r1l-codex-preview/`. As duas mudanças do pacote, em `crates/rpv-nn/{models.sha256,variants.txt}`, estão na worktree, sem commit. **Instalação segue na versão anterior.** Em Guin Saga 14 com os filtros do Pedro, `image-neural=auto`, interpolação desligada e Hyprland isolado a 165 Hz, a R1L fez 2.907 quadros em 125 s, 7 chegaram atrasados. O conferidor reprovou com 98 atualizações sem quadro novo e uma pausa de 469,8 ms. O log registra 482,6 ms no quadro 57, logo após o plano `Restore1xAnime` entrar, com custo de 9,33 ms em 6 fatias. Com Completa pedida, o player cedeu o RIFE à restauração, mas a prova foi invalidada pela abertura de outra janela no desktop (`proof/auto-cold-interrupted-quack/`). Revisão independente confirmou que a Câmera dá identidade nova a quadros sintéticos e o agendador da rede descarta o preparo do próximo quadro decodificado quando vê essa identidade. Confirmou também que `grain_left` só é exercitado por testes: o player ainda mede o grão na fonte. Para liberar o lançador, falta fechar ritmo da entrada da rede, coexistência com Câmera e medida de grão na saída restaurada. A ativação prevista é `image-neural=auto` em `rpv.conf` para preservar os filtros de imagem do Pedro.
+  - **Recorte aquecido do mesmo CSV:** 120,196 s após os 2 s iniciais, 2 atualizações sem quadro novo, 0 trocas fora da cadência, pior intervalo de 9,660 ms; o conferidor ainda reprovou. `nn_late=7` é agregado da rodada inteira, sem decomposição por tempo. Recibo em `warm-check.log`.
+  - **Prévia pedida pelo Pedro para ver a imagem.** O item `RPV — R1L (teste)` em **Abrir com** usa `~/.local/share/applications/rpv-r1l-preview.desktop` e a cópia conferida de `6f5c860e…db340` em `~/.local/share/rpv/previews/r1l-6f5c860e/`. Lê os filtros copiados do perfil em config própria com `image-neural=anime` e abre com `--interp off`. Validado por `desktop-file-validate`, Gio para MKV/MP4/WebM e SHA-256 do binário e dos pesos. O RPV principal e os padrões de MKV/MP4 seguem como estavam. Para retirar a prévia, remover a entrada dedicada e sua pasta.
+  - **Sessão real da prévia, 20/11 às 22:26.** `Bokurano 01 - O Jogo.mkv` (1280×720) estava aberto no PID 1718056 com `--interp off`, `image-quality=yes` e `image-neural=anime`. Entre as leituras aos 13 e 25 s do processo, sumiu `dce5a3667cd529d364a95bb4ebd5c782.cost1`, chave recalculada com o SHA da R1L e a geometria 1280×720. O código remove a entrada da rede ao recusar um plano lido do cache por custo ou por atraso durante a reprodução. O momento da remoção indica que o filtro convencional assumiu; `stderr` vai a `/dev/null`, então faltam o motivo registrado e a contagem do episódio. Reproduzir o mesmo arquivo com log próprio no isolado e confirmar o descarte. A prova foi adiada enquanto o Pedro usa o player.
+  - **Bateria pedida pelo Pedro às 22:31.** Artefatos em `/home/pedro/dev/worktrees/rpv-restauro2/target/r1l-codex-preview/proof/retomada-afk.NcuV1m/`. A abertura na sessão real de Guin Saga 14 carregou `Restore1xAnime` e registrou `it could not keep up` a 1080p. No Hyprland isolado, candidato idêntico em 1080p forçado por 125 s, 2.874 quadros restaurados, 23 atrasados, 193 atualizações perdidas, 47 trocas fora da cadência e 459 ms na entrada da rede. Bokurano 01 isolado por 35 s, 755 restaurados, um atrasado e nenhuma desistência, com 510 ms ao entrar. Referência de 720p sem rede em Bokurano 18 por 125 s, 21 atualizações perdidas e 15 trocas fora da cadência, pior intervalo 15,38 ms. As tentativas que encontraram a trava do isolado em fechamento foram invalidadas; `queue-retry.sh` aguarda a trava e refaz os casos pendentes. Binário, modelo e diff da candidata conferidos pelo manifesto.
+  - **Checagens de CPU:** build release e SHA-256 do pacote passaram. A suíte do workspace na worktree `feat/restauro2` deu 1.988 verdes, 1 falha, 348 ignorados. A falha é `neural_slices::paired_tests::inflated_open_measurement_keeps_up_on_a_normal_card`, já conhecida na Completa: custo de 11,06 ms, fase 5, um par e uma atualização atrasados. Os 49 testes de `neural`, `neural_slices::tests` e `plan_cost` passaram. `fmt` marcou quatro arquivos fora do diff da prévia. Recibos `cpu-tests.full.log` e `cpu-fmt.full.log` na bateria. Clippy ficou na fila do guard enquanto a avaliação `long-R1L-flicker` usa o slot de CPU.
+  - **480p, 20/11 às 23:33.** `crates/rpv/src/neural.rs` aceita Anime SDR 480p com a R1L 1× da prévia; a R2L 2× não integra o pacote. A amostra recodificada 854×480 não mostrou nenhum quadro na execução `proof/480p.Xwf4W2/`. Na retomada, a prévia estava em uso com Gintama 1080p. A unidade transitória `rpv-r1l-provas-sd.service` foi conferida aguardando o player fechar (`desktop-player-active` em `status.tsv`). A fila prioriza Texhnolyze 01 (704×480), com Regios 01 (864×480) como segunda amostra real, e segue com as provas pendentes. A fila anterior atingiu o prazo. O Clippy terminou com código 101 por lints em `rpv-nn` e `rpv-image` (`cpu-clippy.log`).
+  - **Continuação automática, 22:45.** A sessão local `rpv-r1l-provas-1795224718.service` (transitória, até 55 min a partir de 22:43) usa `queue-background.sh` na pasta acima e guarda `status.tsv` e `runner.log`. Aguarda o Clippy do primeiro executor, preserva as corridas interrompidas, gera a referência INT8 em CPU e tenta a paridade GPU pela guarda pertinente. Os monitores entraram em suspensão e o treino R1S ocupa o lock de GPU. Provas de tela pendentes: 720p 125 s com R1L, `auto` e referência sem rede em 1080p, Câmera e Completa. A fila só retoma com a guarda liberada e usa a cópia do binário. Sem mudanças no motor nesta bateria.
 - **Completa de teste instalada no lançador em 20/11 às 21:56 a pedido do Pedro.** A origem é `feat/restauro2` sobre `c24218e` com o diff preservado em `s6/prefix3.codex-stage/SOURCE.diff` (SHA-256 `b785e6b7b1869fed7c3fe28c5176875296bf81686fe11a64ef8196236e022f26`). Essa branch contém `feat/imagem3` `4ccdacb`, origem do binário anterior `3b3ea58c…`. O build release do workspace passou pela guarda e produziu os mesmos bytes do prefixo provado, SHA-256 `b406ed6f9a9a2fafe1ebf8e461b48d41fb56b06171414c01b9c481fec4604620`. Cópia e troca de nome em `~/.local/bin/rpv` e pacote RIFE validado em `~/.local/share/rpv/models/`. O item `rpv` em **Abrir com** usa `--interp all %f`, conferido no Gio e pelo `desktop-file-validate`. O padrão de MKV é `mpv.desktop` e `rpv.conf` permanece com `interp=steady`. Volta em `target/installed-before-completa-launcher.svA4S53P/` neste checkout, com `rpv`, `rpv.desktop`, `build-info.txt` e `rpv.conf` originais. Para voltar, restaurar binário, lançador e metadados por cópia e troca de nome. Ritmo estrito e integração da R1L seguem pendentes.
 - **Completa retomada no Codex, 20/11 20:40.** O diff da sessão `d2e74426…` segue em `feat/restauro2` sobre `c24218e`, copiado em `s6/prefix3.codex-stage/SOURCE.diff`. Build de diagnóstico `b406ed6f…`. Playlist completa cinco vezes, 0 pares atrasados depois de 3 s por arquivo, custo 1080p de 8,95 a 9,14 ms (variação de 2,12%). Em 60 s, Arslan normal perdeu 45 atualizações, Arslan com custo forçado de 13,20 ms perdeu 101 e Joe perdeu 84. Na troca de resolução, o instalado liberou a reprodução em 5,51 s e o build de teste em 3,82 a 6,12 s. O caso mais lento gastou 4,01 s na reconstrução da cadeia de imagem e variou entre as rodadas. Tabelas e recibos em `s6/e/RESULTS.md`, `codex-metrics.out` e `codex-slices.out`.
 - **Ritmo e fechamento de arquivo pendentes.** Build e suíte de 1.989 testes passaram antes do teste mais estrito de abertura. Esse teste acha 1 atraso a 11,06 ms na fase 5. A varredura com o vetor real achou zero a 11,06 ms a partir do corte de 4,42 ms. A 13,20 ms, nenhuma fatia até 4,50 ms deu zero atrasos em todas as fases. Recibo em `s6/e/opening-sweep.out`. A fila `s6/e/codex-card.sh remaining` (PID 1173231) compara a tecla de saída no build de teste e na cópia anterior. A coleta automática (PID 1317895) atualiza `s6/e/codex-metrics.out` depois das duas rodadas limpas.
@@ -1063,3 +2775,323 @@ desktop-file-validate "$HOME/.local/share/applications/rpv.desktop"
 ```
 
 Os scripts criam uma pasta única em target para cada monitor e estado de retomada vazio, rodam o episódio inteiro sem relógio de teste, recusam erro de áudio, verificam `--fps 23.976` e a frequência medida. Não tirar capturas durante a medição. Vigiar a parada de 3,5 s no M32Q; guardar CSV e log do player mesmo se falhar. Instalação grava origem/branch/hashes em `~/.local/share/rpv/build-info.txt` e cria a entrada “Abrir com”, sem alterar o player padrão.
+
+### 13h34 · R1L em continuidade
+
+- A rede original pequena em Rust ficou em 21/48 na validação interna e 3/12
+  em obras novas. Adiar o arredondamento de luma reduziu o resultado para
+  20/48. A elipse E31 orientada pelo espaço de exibição piorou o recorte
+  anamórfico estreito. A E15 segue a referência da ampliação em imagem.
+- A revisão independente da E15 encontrou um caso de SDR BT.2020 → BT.709
+  que mudava RGB8 de 255/95/193 para 249/91/184. Reproduzido em Vulkan.
+  A proteção E32 pela folga no gamut manteve 255/95/193 nesse pixel,
+  conservando a correção em dois controles dentro do gamut. Em curso a
+  validação dos rasters completos e do custo E32/E33, além dos doadores
+  temporais por fase. [Provas](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/HOST-RESULT.md)
+- O saturate 20261121-123952-b462b432 segue ativo. Cota semanal observada
+  em 39%. Telas apagadas na última consulta. A prova de reprodução isolada
+  permanece aguardando a guarda. Prévia instalada preservada.
+
+### 13h51 · R1L e ampliação SDR
+
+- E34 é a candidata original de antialiasing na ampliação. Protege a
+  folga no gamut de destino. A mesma regressão Vulkan que falhou no E15
+  passou em E34, com canais de fronteira exatos. 73 testes CPU,
+  98 SPIR-V e release reproduzidos. SHA-256 de release
+  `aa19701b6fc596a75efc9969deeb429da7b31fe431bb15ec82b7a661c02dcc54`.
+- E34 reduz erro de contorno e cintilação em provas de ampliação a
+  1440p. Dois dos três primeiros pontos superam o mínimo de 0,10
+  código frente a Polar. Os três novos pontos reservados ficam entre
+  0,053 e 0,081. Frente à v12, o erro cai nos três novos pontos
+  com rampas menos íngremes e resultados de textura mistos.
+  Seis recortes avaliados. Nenhuma promoção. Sem melhora native 1×
+  qualificada. Monitores ainda com DPMS apagado às 13h51.
+  [Resultados por caso](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/HOST-RESULT.md)
+- Worktree `/home/pedro/dev/worktrees/rpv-restauro-saturate`,
+  `feat/r1l-saturate`, `31428c7` e diff congelado da prévia.
+  Mudanças próprias E34 em `crates/rpv-image-vk/src/production.wgsl`
+  e `crates/rpv-image-vk/tests/restore/edge.rs`. Prévia do lançador
+  continua com binário `b0700b24`, sem troca automática. Prova de
+  cadência pronta para rodar com `target-gamut-proof/playback-pair.sh`
+  no checkout principal assim que a guarda permitir. Saturate
+  `20261121-123952-b462b432` ativo, 21 de 24 rodadas.
+
+### 13h59 · Continuação do Saturate e quatro títulos inéditos
+
+- O lote 1× `20261121-123952-b462b432` encerrou em 24/24.
+  Nenhuma candidata 1× qualificada. O quarto lote
+  `20261121-135651-4e092a36` segue ativo até 30 rodadas ou 110 min,
+  sobre nitidez causal e preservação do grão na ampliação de 480p.
+  Cota semanal observada em 41% às 13h54, sem créditos comprados.
+- A E34 preserva os controles de gamut e reduz erro de contorno
+  nos quatro títulos inéditos fixados, com ganho de 0,035 a 0,195
+  código. Só Takt op. Destiny e Guin Saga chegam à magnitude
+  combinada. Gate de títulos 2/4 contra mínimo 3/4. Mantidas E34
+  em `feat/r1l-saturate` e a prévia instalada no pacote
+  `r1l-b0700b24`. As duas telas continuavam com DPMS apagado.
+- A calibração original em Rust, pelos dois primeiros quadros
+  480p de cada fonte, dá ganhos iniciais de contorno de
+  0,532 a 1,386 código sobre cúbico. A perda de detalhe fino
+  em duas das três cenas impede promoção. Aguardar outras
+  guardas de textura e repetir só a variante que passar.
+  [Relatório](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/HOST-RESULT.md)
+
+### 14h13 · Regressão GPU da E34 e transferência em material recomprimido
+
+- A revisão independente aprovou o shader E34 e sua regressão
+  de gamut. Seis testes de borda executados no build final na
+  RTX passaram. A E34 segue separada em `feat/r1l-saturate`
+  sobre `31428c7` mais diff congelado da prévia. Release
+  `aa19701b6fc596a75efc9969deeb429da7b31fe431bb15ec82b7a661c02dcc54`.
+- Diagonais aprovadas em 3/4 sem recomprimir e 2/4 em H.264 QP27.
+  Recontagem por local confirmou zero novos cruzamentos sem
+  suporte. Nos dois filmes com grão independente, o grão
+  permaneceu dentro da guarda e a melhora de contorno foi pequena.
+  As rotas Catmull–Rom e Lanczos3 do RPV criaram menos halos em
+  QP27, com bordas mais largas e menos textura que E34. Nenhuma
+  variante passou todos os cortes de nitidez e generalização.
+- O lote `20261121-135651-4e092a36` continua. Os primeiros três
+  ensaios do host foram reproduzidos, com novas tarefas em
+  `target/r1l-saturate/continuation/adaptive-transfer/`.
+  Continuam apagadas as duas saídas pelo DPMS. A prova de
+  reprodução isolada `target-gamut-proof/playback-pair.sh`
+  aguarda o guarda. O lançador segue apontando para
+  `r1l-b0700b24`. Nenhum binário foi instalado neste trabalho.
+  [Relatório e recibos](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/HOST-RESULT.md)
+
+### 14h22 · Comparador 2× próprio e teste nas rampas
+
+- O caminho original EDI 2× usa os pesos do laboratório do
+  RPV. Nos quatro títulos H.264 QP27 em 1440p, reduziu o erro
+  de contorno em 0,490–3,638 códigos, com excesso de halo em
+  todos. Reduziu a largura e o desvio dos traços finos com
+  dois flancos, recuperando mais pares do que perdeu. Três
+  títulos passaram do limite de novas perdas na mesma máscara.
+- Restringir a diferença EDI ao centro das rampas e aplicar
+  ganho comum passou as proteções de contorno em 3/4. O pico
+  de halo permaneceu igual ao E34. Hikaru perdeu 2,09% no
+  desvio da diagonal e Guin 0,0174 de RMS de detalhe. O ensaio
+  segue fora do motor. Um treino Rust do mesmo filtro usando
+  quatro cenas diferentes está em execução guardada.
+- A E34 segue candidata de antialiasing ainda sem instalação.
+  O quarto Saturate permanece ativo e as duas telas seguem
+  em repouso. Cota semanal observada de 43% às 14h19.
+  [Placar completo](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/HOST-RESULT.md)
+
+### 14h25 · Fases da pré-ampliação e traços finos
+
+- Novos pesos Rust EDI, com quatro títulos de treino e quatro de
+  avaliação, passaram só em Guin. A prova foi no raster 2×.
+- Separar por simetria do resíduo melhorou contorno em 3/4 e
+  acrescentou pico de halo de dois códigos em Hikaru. Takt e
+  Star Blazers perderam 1,29% e 1,68% no desvio das diagonais.
+- Próximo ensaio protege os dois flancos de traços visíveis na
+  E34. Em curso no guarda oficial. A prova de ritmo ainda
+  aguarda ambas as telas saírem do repouso naturalmente.
+  [Recibos](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/HOST-RESULT.md)
+
+### 14h32 · Perda de nitidez com filtros
+
+- Com a E34, o perfil de filtros clássicos de 480p para
+  1440p H.264 QP27 reduziu nitidez em 4/4 títulos e textura
+  de forma relevante em 3/4. A prévia foi representada pelo
+  conjunto de filtros clássicos, sem rede e sem o modelo de
+  grão estimado ao vivo. A comparação Polar–E34 com os filtros
+  passou o corte de diagonais em Takt e Guin.
+- Recortes de Hikaru mostram grão mais fino visível na
+  referência e maior perda de textura com os filtros. A
+  atribuição de causa a filtros individuais está sendo
+  renderizada na RTX, pinada ao exportador E34. O controle é
+  a repetição byte a byte de 48 imagens.
+- Prova de cadência em Hyprland isolado pendente. Ambos os
+  monitores físicos em repouso. A prévia instalada continua
+  identificada por SHA b0700b24. O quarto Saturate segue ativo.
+  [Provas](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/HOST-RESULT.md)
+
+### 14h36 · Atribuição da perda no caminho clássico
+
+- A retirada do dering melhorou inclinação e detalhe em 4/4
+  títulos 480p, mas deixou passar halo em Takt, Hikaru e
+  Star Blazers. Tirar o denoise devolveu energia de detalhe,
+  com perda de correlação e pouca recuperação de inclinação.
+- Dois shaders próprios para limpeza clássica estão prontos
+  para compilação guardada. Um reduz a dose, o outro exige
+  reversão compatível com halo no contorno. Prova separada
+  compara os pesos próprios C e F com grão medido na fonte.
+  A rede anime ativa pula a limpeza clássica e o denoise.
+- Todos os estágios e o perfil completo passaram os controles
+  da captura. Nenhuma remoção integral avançou.
+  [Placar](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/root-checks/classic-filter-ablation/proof.Mzt2KzwJ/comparison.tsv)
+
+### 14h44 · Dose dos filtros, rede e cromaticidade
+
+- Dering pela metade melhorou inclinação nos quatro títulos e
+  passou as proteções nos quatro, com ganho suficiente de
+  textura em dois. Dose combinada de dering e denoise compilada
+  com SPIR-V dos dois braços pinado. Render na RTX em curso.
+- Com grão medido na fonte, as duas redes antigas de treino
+  pelo traiNNer ficaram fora dos cortes. Os filtros clássicos
+  ganharam de 0,00845 a 0,03692 em RMS de detalhe com a rotina
+  de grão e reduziram erro temporal nos quatro trechos.
+- O guia de croma aumenta desvio em Guin e diminui em
+  Star Blazers. A prova com cromaticidade linear teve 32
+  controles exatos. Duas doses de guia originais prontas
+  para compilação guardada. Reserva HEVC preparada para
+  nova tentativa de especificar VUI explícita.
+- Monitores em DPMS. Em espera para a prova de cadência
+  e ativação no player. A E34 e seus artefatos permanecem
+  na worktree de prova. A prévia do lançador segue no pacote
+  b0700b24. Quarto Saturate em andamento.
+  [Evidências](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/HOST-RESULT.md)
+
+### 14h53 · Dose mais leve SDR alcança a reserva HEVC
+
+A dupla de doses passou 3/4 animes H.264 e 2/3 animes HEVC entre os casos de ganho, com 9/9 no conjunto de segurança. Ambos os filmes com piso medido passam as proteções. A worktree `feat/r1l-saturate` testa a integração de Rust e WGSL com IPT no mesmo caminho Polar SDR, nos dois eixos ampliados pelo menos 2×, até 576 linhas e com a rede desligada. A dose permanece candidata até teste de renderização na RTX, revisão independente e cadência no Hyprland isolado. Ambas as telas físicas estavam apagadas, o que faz a guarda devolver 75. A prévia instalada segue na v12 congelada. Saturate ativo `20261121-135651-4e092a36`. [Evidência](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/HOST-RESULT.md)
+
+### 15h02 · Dose leve aprovada na rota FMA da RTX
+
+A worktree de prova `feat/r1l-saturate` tem os commits locais
+`97b864e` (contorno Polar/gamut) e `6dfc72d` (dose clássica
+mais leve em 480p SDR com ampliação grande e dois filtros ligados).
+Release verificado SHA-256
+`7ea3f2587ecdafc7b35b28ced4ba7ea286c9f6758fb39aec0e61d8ff05af6082`
+em `root-checks/gentle-production/built.AuarKxKc/rpv` na worktree.
+74 testes de biblioteca, cinco regressões Vulkan, 84 rasters
+portáteis exatos e 36 FMA exatos. O lote FMA completo tem 264
+quadros. Passou o corte de nitidez em 3/4 H.264 e 2/3 HEVC e
+as proteções nos nove títulos e nas duas repetições com piso
+de grão medido. The Black Hole sintetiza 9/12 em cada braço,
+corrigindo a anotação anterior sobre ausência de síntese no filme.
+
+Pende cadência em Hyprland isolado. O guarda oficial devolve 75
+enquanto os monitores repousam. Nenhum player instalado foi
+trocado. Medida de custo FMA em curso. Quarto Saturate
+`20261121-135651-4e092a36` ativo. [Relatório](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/HOST-RESULT.md)
+
+### 15h07 · Teste da dose leve no Texhnolyze original
+
+O custo agregado FMA em dois animes permaneceu nos mesmos
+3,32–3,60 ms. A diferença de mediana após 520 ms de repouso
+ficou entre −0,00032 e +0,00158 ms. Cada combinação teve
+160 amostras quentes e 10 após repouso. Isso mede apenas
+os despachos de imagem.
+
+O original Texhnolyze 704×480 deu 36 PTS exatos nas janelas
+100, 156 e 162 s. O cleanup controlado pelo quantizador
+ficou em zero, com remoção de halos e denoise ainda ativos.
+Na RTX, a dose leve ficou mais próxima da ampliação E34
+da imagem decodificada nos três trechos em contorno,
+cromaticidade, textura e erro temporal. O efeito é discreto
+nas seis pranchas inteiras inspecionadas. Sem master 1440p
+para esse original. AV1 e VP9 preparados com SDR e PTS
+confirmados, render em andamento. Os monitores continuam
+em DPMS, então a prova de reprodução da release aguarda
+atividade natural. Lançadores instalados inalterados.
+[Relatório](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/HOST-RESULT.md)
+
+### 15h15 · Amostragem de codecs e validação de halos
+
+FMA com parsers reais de VP9 e AV1, 192 quadros. VP9 4/4
+em proteção, AV1 3/4. Em AV1, The Black Hole excede o
+corte médio de halo em .000143 na dose leve. Dering 62,5%
+ou denoise 100% corrige esse caso, mas mantém pico em
+Summer Wars acima de dois códigos. A promoção da dose
+segue em avaliação. O guia de cor com validação de
+amostras repete 12 controles byte a byte, sem atingir o
+ganho necessário em Guin. Denoise adaptado ao traço fica
+abaixo do ganho fino necessário sobre a dose uniforme.
+Monitores físicos seguem em repouso, teste de reprodução
+por guarda pendente. Prévia do lançador no SHA b0700b24.
+[Relatório e imagens](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/HOST-RESULT.md)
+
+### 15h19 · Telas ativas e teste guardado de reprodução
+
+O controle 1080p de 30 s foi capturado, candidata da
+mesma janela em curso, par Texhnolyze ainda na fila
+`gentle-wake-01`. Limiar fixo de bloco deu ganho de
+borda suficiente em três de quatro reservas H.264,
+com proteção de textura reprovada em Guin. Retirar
+deband reprovou 2/4 em cada codec. Polígono contínuo
+recupera 120/120 rampas sintéticas e ficou atrás da
+regressão simples no erro total. Todas essas três
+frentes são diagnósticas. A release de dois commits
+está em qualificação. Lançadores instalados inalterados.
+[Relatório e recibos](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/HOST-RESULT.md)
+
+### 15h20 · Candidata passa os dois cortes sustentados
+
+Release `7ea3f258…` passou nos cortes de 1 e 8 s
+em 480p original e 1080p, sem intervalo perdido.
+Fase inicial falhou em ambas as versões. Juiz do par
+devolveu 1 a partir dos controles congelados. Repetição
+desses dois controles em `gentle-wake-03`, preservando
+os resultados anteriores. Provas de dose AV1 e de
+consistência entre codecs aguardam liberação da guarda.
+Nenhuma mudança no lançador.
+[Placar da primeira comparação](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/root-checks/playback/gentle-wake-02-check/qualification.tsv)
+
+### 15h22 · Recibo de cadência sustentada validado
+
+`gentle-wake-03-check` passou 8/8 cortes de 1 e 8 s
+no par clássico 480p original e 1080p. A abertura sem
+o corte ainda tem o desvio de fase de ambas as versões.
+Os novos commits mais o diff local reproduzem o
+hash do diff da release testada, `79df40aa…`. A
+release ainda aguarda o resultado de qualidade AV1.
+Lançadores instalados intactos. Prova pontual da rota
+Polar E34 instrumentada em andamento.
+[Recibo](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/root-checks/playback/gentle-wake-03-check/qualification.tsv)
+
+### 15h24 · Geometria E34 confirmada em reprodução
+
+A instrumentação correspondente ao shader E34 confirmou
+3.053 apresentações, 466 produtores distintos em
+Texhnolyze 704×480 para 2559×1440, janela estável de
+18,375 s, present_timing. A prova de nitidez por janelas
+sobrepostas fica em pesquisa, com 3/3 proteções e 2/3
+ganhos no piloto e nova reserva HEVC congelada. Novos
+exportadores AV1 e três clipes de diagnóstico preparados.
+[Relatório](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/HOST-RESULT.md)
+
+### 15h26 · Reserva HEVC e limites dos halos
+
+Janelas sobrepostas repetiram 60 rasters e passam em 1/4
+ganhos na reserva HEVC, com halo acima do limite em
+Gnosia. Só em Joe o ganho e as proteções passaram.
+A dose leve integrada continua candidata. Em AV1, o pico
+de Summer Wars pertence a regiões de até 16 pixels com
+aumento de pelo menos dois códigos. Foram 3.156 aumentos
+e 5.418 reduções de pelo menos dois códigos entre cerca de
+10,4 milhões de amostras. Alternativas AV1 prontas para
+Vulkan quando a guarda offscreen liberar. Rodando cadência
+do executável E34 com a dose clássica original e SHA
+aa19701b… em Hyprland isolado. Instalações intactas.
+[Relatório](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/HOST-RESULT.md)
+
+### 15h28 · Prévia E34 registrada no gerenciador de arquivos
+
+**Abrir com → RPV — Antialiasing SDR (teste)** usa o binário
+`~/.local/share/rpv/previews/e34-aa19701b/bin/rpv` com SHA-256
+`aa19701b6fc596a75efc9969deeb429da7b31fe431bb15ec82b7a661c02dcc54`.
+Fonte `feat/r1l-saturate`, base instalada `31428c70fedb7b4ac7b8b75fd7ada5de334ceee6`
+mais diff congelado `669d9cc955e03628e3015d73101a647e2c8b7e49f742aad0b4197cca1cfeec15`.
+A implementação E34 corresponde ao commit `97b864e`. A versão
+congelada difere do shader final por um comentário e a release
+foi reconstruída com os mesmos 98 SPIR-V e o mesmo binário.
+Arquivo `~/.local/share/applications/rpv-antialiasing-sdr.desktop`.
+Perfil isolado com qualidade, antialiasing SDR, filtros clássicos
+e proteção de grão ligados. Rede e interpolação desligadas.
+
+Cadência de 30 s no Texhnolyze 704×480 e Gintama 1440×1080.
+Cortes de 1 s e 8 s passaram nos quatro braços com os controles
+congelados. A abertura conserva o desvio de fase. Rota confirmada
+em outra captura instrumentada. Registro de MIME e argumentos de
+abertura GIO verificados com o caminho real de Texhnolyze. Os
+binários de `~/.local/bin/rpv` e da prévia neural, e o aplicativo
+padrão para MKV foram conferidos. Cópia de retorno em
+`target/installed-before-e34-aa19701b/`. A reversão do lançamento
+novo consiste em retirar o arquivo desktop e o diretório
+`previews/e34-aa19701b`. A dose leve segue no checkout de prova,
+na espera da qualificação de halos AV1. O Saturate segue ativo.
+[Recibo de instalação](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/root-checks/e34-launcher/INSTALLED.sha256)
+· [Cadência](/home/pedro/dev/worktrees/rpv-restauro-saturate/target/r1l-saturate/root-checks/playback/e34-safe-02-check/qualification.tsv)

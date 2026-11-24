@@ -89,7 +89,7 @@ Sucede `2026-11-22-rede-de-dobro-propria.md` (etapas fechadas, imagem reprovada 
   rede 2x `71c32c4a…`, origem `pilot/r2f-30k` 844384f = `ec9307d` + o hash listado); só o `.desktop` mudou,
   cópia de retorno em `rpv-dobro/target/installed-before-r2f/`, pasta antiga `dobro-66b6a0eb` intacta. Mesmo grafo
   e custo da R2T2: nas capturas, plano de rede e linhas de atraso iguais às do R2E.
-- [ ] 3. Dados completos e treino de 150 mil passos (~2 h de placa, telas apagadas; ~3-4 h de CPU nos dados).
+- [x] 3. Dados completos e treino de 150 mil passos (~2 h de placa, telas apagadas; ~3-4 h de CPU nos dados).
   Prova: portões da rede nas 7 cenas com os pesos EMA finais.
   Em curso (24/11, sim do Pedro para ~20 min de placa além das 2 h 20): receita R2F em todos os 180 trechos
   (10 803 recortes x 3 níveis) em `anime/full-r1lchar/` (`make_pairs.py`/`write_targets.py` com `RPV_FULL=1`,
@@ -102,9 +102,21 @@ Sucede `2026-11-22-rede-de-dobro-propria.md` (etapas fechadas, imagem reprovada 
   da fonte (0,2-0,8 contra 0,3-1,2); borda 1:1 um pouco mais larga nas HD (b094 4,49 contra 4,26; R1L 3,95);
   textura /3 igual (0,885-0,888). Voto 6 (quadro inteiro, g/f/b, chave `blur-diag/page6-key.json`):
   https://claude.ai/artifact/95GHEWLySaW9iw6LV1aCvr
-- [ ] 4. Exportação int8 e voto às cegas em duas partes. Prova: voto do Pedro.
-- [ ] 5. 🔍 Compilação, capturas reais nas 7 cenas, ritmo nos dois monitores no Hyprland isolado (~0,5 h),
+- [x] 4. Exportação int8 e voto às cegas em duas partes. Prova: voto do Pedro.
+  Voto 6 (24/11): 1b (R1L), 2 g ou f, 3 empate, 4 f ou g, 5 quase igual, 6 f ou g. Empate entre R2G e R2F; vai a
+  R2G (escurecimento do traço medido mais leve, não perdeu em nenhuma linha). Pedro encerrou o treino ("já acho
+  que funciona muito bem") e pediu a versão final no player do dia a dia, com as de teste removidas.
+- [x] 5. 🔍 Compilação, capturas reais nas 7 cenas, ritmo nos dois monitores no Hyprland isolado (~0,5 h),
   instalação no lançador "RPV — Dobro (teste)" (cópia de retorno, origem e SHA-256 no handoff).
+  Feito (24/11) no player do dia a dia, por pedido do Pedro. Achado na linha completa (interp all, extras,
+  auto): a 2x em 720p não aguenta com interpolação nenhuma (camera, all, steady) a 144 e 165 Hz e desligava.
+  Corte `1821a17`: com a 2x decidida acima de 640x480, interpolação desligada (qualidade vence); 480p com 2x e
+  1080p com 1x mantêm a interpolação. /code-review: 5 importantes, 4 resolvidos no código (saída única,
+  extensão da fonte, reinício em arquivo novo e na queda de qualidade, corte por área); ida e volta do ajuste
+  conferida nas capturas (sem desistência). Capturas `blur-diag/caps-final2`, `caps-final2-144`: b135 2x 267
+  quadros 1 atraso, c09 2x 408/0, guin 1x 254/0, avalon sem rede e ritmo igual ao instalado de antes. 720p com 2x
+  perde ~70 de 3600 atualizações (2%), igual ao lançador de teste que o Pedro usou. Imagem igual à votada
+  (linha do voto byte a byte; linha completa a 1 nível no máximo). Binário `7e8a80a5…`, instalado.
 
 Custo aprovado: ~2 h 20 de placa com as telas apagadas, ~4-5 h de CPU, agentes ~US$ 30 a 47.
 
