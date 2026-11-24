@@ -15,7 +15,7 @@
   720p não aguenta com interpolação nenhuma a 144 e 165 Hz). 480p com 2x e 1080p com 1x mantêm a interpolação.
   Provas e números no plano `docs/plans/2026-11-23-dobro-com-cara-de-r1l.md`, etapa 5.
 - **Removidos:** lançadores "Dobro (teste)", "R1L (teste)" e o de antialiasing SDR; prévias dobro-*, r1l-*,
-  gentle-*, e34-* em `~/.local/share/rpv/previews/` (~2,4 GB). Ficaram a "Interface (teste)" e as interface-*.
+  gentle-*, e34-* em `~/.local/share/rpv/previews/` (~1,7 GB). Ficaram a "Interface (teste)" e as interface-*.
 - Anotado, não bloqueia: 720p com 2x perde ~2% das atualizações (igual ao lançador de teste aprovado no
   uso); anime fora de pasta "Anime(s)" depende só da varredura; o aviso na tela da tecla de interpolação mostra o
   modo escolhido mesmo quando a 2x o desliga; faixa entre 640x480 e 720p não medida (vai sem interpolação).
