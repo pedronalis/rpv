@@ -10,6 +10,8 @@ pub struct Scene {
     pub id: u64,
     pub generation: u64,
     pub header: String,
+    /// A subtitle look put on one style of `header` before drawing.
+    pub forced: Option<crate::sub_style::Forced>,
     pub attachments: Arc<Vec<rpv_core::Attachment>>,
     pub cues: Vec<crate::subtitle::Cue>,
     pub screen: [u32; 2],
@@ -159,6 +161,7 @@ impl SubtitleWorker {
             let compatible = self.scene.as_ref().is_some_and(|old| {
                 old.generation == scene.generation
                     && old.header == scene.header
+                    && old.forced == scene.forced
                     && Arc::ptr_eq(&old.attachments, &scene.attachments)
                     && active(old, time) == active(&scene, time)
             });
@@ -241,6 +244,32 @@ impl Drop for SubtitleWorker {
         self.thread.take();
     }
 }
+/// `frame` moved up so nothing in it reaches below row `limit`.
+pub fn lift_above(frame: Frame, limit: i32) -> Frame {
+    let bottom = frame
+        .images
+        .iter()
+        .map(|i| i.y + i.display[1] as i32)
+        .max()
+        .unwrap_or(limit);
+    if bottom <= limit {
+        return frame;
+    }
+    let up = bottom - limit;
+    Frame {
+        images: Arc::new(
+            frame
+                .images
+                .iter()
+                .map(|i| Image {
+                    y: i.y - up,
+                    ..i.clone()
+                })
+                .collect(),
+        ),
+        packed: frame.packed,
+    }
+}
 /// Fit in precisely the same rounded rectangle used by the video blit. ASS script
 /// coordinates and bitmap canvases stretch with the picture (VSFilter, mpv's default).
 pub fn video_rect(scene: &Scene) -> [i32; 4] {
@@ -275,9 +304,16 @@ fn render(input: mpsc::Receiver<Job>, output: mpsc::SyncSender<Ready>) {
     let mut ruby = crate::subtitle_vtt::RubyFrames::default();
     loop {
         let s = &job.scene;
-        let signature = (s.header.clone(), Arc::as_ptr(&s.attachments) as usize);
+        let signature = (
+            s.header.clone(),
+            s.forced.clone(),
+            Arc::as_ptr(&s.attachments) as usize,
+        );
         if config.as_ref() != Some(&signature) {
-            let script = rpv_ass::parse_script(&s.header);
+            let mut script = rpv_ass::parse_script(&s.header);
+            if let Some(forced) = &s.forced {
+                crate::sub_style::force(&mut script, forced);
+            }
             let fonts = rpv_assrender::FontSelector::new(&s.attachments, &script.fonts);
             renderer = Some(rpv_assrender::Renderer::new(&script, fonts));
             config = Some(signature);
@@ -477,6 +513,7 @@ mod boundary_tests {
             id: 1,
             generation: 1,
             header: String::new(),
+            forced: None,
             attachments: Arc::default(),
             cues: vec![crate::subtitle::Cue {
                 start: 1.0,
@@ -586,6 +623,7 @@ mod boundary_tests {
             id: 1,
             generation: 1,
             header: String::new(),
+            forced: None,
             attachments: Arc::new(vec![]),
             screen: [100, 100],
             video: [100, 100],

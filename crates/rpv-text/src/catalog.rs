@@ -409,6 +409,26 @@ impl Catalog {
         }
     }
 
+    /// The families a subtitle look can ask for, once each: the attached fonts first, in
+    /// their order, then the system's in alphabetical order.
+    pub fn families(&self) -> Vec<String> {
+        let first = |attached: bool| {
+            self.faces
+                .iter()
+                .filter(move |f| matches!(f.source, Source::Attached(_)) == attached)
+                .filter_map(|f| f.families.first().cloned())
+        };
+        let mut system: Vec<String> = first(false).collect();
+        system.sort_by_key(|name| name.to_lowercase());
+        let mut out: Vec<String> = Vec::new();
+        for name in first(true).chain(system) {
+            if !out.iter().any(|known| names_equal(known, &name)) {
+                out.push(name);
+            }
+        }
+        out
+    }
+
     /// Whether a family, full name or PostScript name matches any discovered face.
     pub fn has_family(&self, family: &str) -> bool {
         let family = family.strip_prefix('@').unwrap_or(family);

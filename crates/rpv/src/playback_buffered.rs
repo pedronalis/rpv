@@ -502,6 +502,19 @@ impl Playback {
                     )
             })
     }
+    /// Plain text on screen: a sidecar file or an SRT track, drawn with a subtitle look.
+    pub fn plain_subtitles(&self) -> bool {
+        self.subtitles_visible
+            && (!self.sidecar.is_empty() || self.subtitle_codec() == Some(&Codec::Srt))
+    }
+    /// The codec of the subtitle track on screen; `None` without one.
+    pub fn subtitle_codec(&self) -> Option<&Codec> {
+        self.demux
+            .streams
+            .iter()
+            .find(|s| Some(s.index) == self.subtitle_index)
+            .map(|s| &s.codec)
+    }
     /// Selected subtitle data, retaining rich ASS events for the compositor.
     pub fn subtitle_cues(&self) -> &[crate::subtitle::Cue] {
         if !self.subtitles_visible {

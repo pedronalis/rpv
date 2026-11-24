@@ -1710,7 +1710,7 @@ pub(super) fn wrap_parts(
 pub fn choice_names(key: Key, lang: UiLang) -> Vec<&'static str> {
     use Msg::*;
     let msgs: &[Msg] = match key {
-        Key::AudioLang | Key::SubLang => &[],
+        Key::AudioLang | Key::SubLang | Key::SubStyle => &[],
         Key::UiLang => return UiLang::ALL.iter().map(|l| l.endonym()).collect(),
         Key::ImageQuality => &[Original, Basic, Debanded, Restored, Redrawn],
         Key::ImageDeband => &[Full, BandsOnly, OffFem],
@@ -1720,7 +1720,8 @@ pub fn choice_names(key: Key, lang: UiLang) -> Vec<&'static str> {
         | Key::ImageGrainGuard
         | Key::ImageGrain
         | Key::ImageChromaGuided
-        | Key::Resume => &[OnMasc, OffMasc],
+        | Key::Resume
+        | Key::SubStyleAss => &[OnMasc, OffMasc],
         Key::ImageEdgeUpscale => &[OnFem, OffFem],
         Key::Hwdec => &[Auto, Never],
         Key::CadenceDedup => &[Auto, OffMasc],

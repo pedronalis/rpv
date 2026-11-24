@@ -262,6 +262,9 @@ type SubtitleRevision = (
     [u32; 2],
     [u32; 2],
     Option<[u32; 2]>,
+    // The look drawn with, when it is not the plain path, and where plain text sits.
+    Option<rpv::sub_style::SubStyle>,
+    rpv::settings::SubPosition,
 );
 
 struct App {
@@ -323,6 +326,8 @@ struct App {
     /// switches over them.
     settings: rpv::settings::Settings,
     settings_path: std::path::PathBuf,
+    /// The subtitle looks saved in `sub-styles.conf`.
+    sub_styles: Vec<rpv::sub_style::SubStyle>,
     /// The file the running countdown opens.
     next_file: Option<std::path::PathBuf>,
     /// The countdown was cancelled: the player stays on the last picture until another
@@ -1704,8 +1709,27 @@ impl App {
                 let fixture = self.opts.ui_test.and_then(|ui| {
                     ui.fixture_in((gpu.extent().width, gpu.extent().height), self.ui_lang)
                 });
+                // Plain text in any look but "Default", and styled subtitles when the look is
+                // forced on them, go through the subtitle renderer.
+                let look = rpv::sub_style::find(
+                    &self.sub_styles,
+                    self.settings.sub_size,
+                    &self.settings.sub_style,
+                );
+                let synthetic = self.opts.text_test.is_none()
+                    && media.plain_subtitles()
+                    && !look.is_plain();
+                let rich = media.rich_subtitles() || synthetic;
+                let forced_look = (synthetic
+                    || (self.settings.sub_style_ass
+                        && rich
+                        && matches!(
+                            media.subtitle_codec(),
+                            Some(rpv_core::Codec::Ass | rpv_core::Codec::WebVtt)
+                        )))
+                .then_some(look);
                 let text = self.opts.text_test.clone().unwrap_or_else(|| {
-                    if media.rich_subtitles() || fixture.is_some() || self.home.is_some() {
+                    if rich || fixture.is_some() || self.home.is_some() {
                         String::new()
                     } else {
                         media.subtitle(position)
@@ -1801,39 +1825,75 @@ impl App {
                 }
                 let placement = rpv::overlay::Placement::of(&self.settings);
                 self.text_renderer.placement = placement;
-                if media.rich_subtitles() && self.opts.text_test.is_none() {
+                if rich && self.opts.text_test.is_none() {
                     let revision = (
                         media.subtitle_revision(),
                         [screen.width, screen.height],
                         [frame.width(), frame.height()],
                         frame.display_shape(),
+                        forced_look,
+                        self.settings.sub_position,
                     );
-                    if self.subtitle_revision != Some(revision) {
+                    if self.subtitle_revision.as_ref() != Some(&revision) {
                         let id = self
                             .subtitle_scene
                             .as_ref()
                             .map_or(1, |s| s.id.wrapping_add(1));
-                        let header = media
-                            .demux
-                            .streams()
-                            .iter()
-                            .find(|s| Some(s.index) == media.subtitle_index)
-                            .map_or(String::new(), |s| {
-                                if s.codec == rpv_core::Codec::Ass {
-                                    String::from_utf8_lossy(&s.extradata).into_owned()
-                                } else if s.codec == rpv_core::Codec::WebVtt {
-                                    rpv::subtitle_vtt::HEADER.to_owned()
-                                } else {
-                                    String::new()
-                                }
+                        let previous = self.subtitle_scene.as_ref().map_or(&[][..], |s| &s.cues);
+                        let (header, forced, cues) = if synthetic {
+                            let rect = rpv::display_shape::rect(
+                                revision.1,
+                                revision.2,
+                                revision.3,
+                            );
+                            (
+                                rpv::sub_style::header(
+                                    revision.5,
+                                    f64::from(rect[2].max(1)) / f64::from(rect[3].max(1)),
+                                ),
+                                Some("Default".to_owned()),
+                                rpv::sub_style::plain_as_ass(media.subtitle_cues(), previous),
+                            )
+                        } else {
+                            let header = media
+                                .demux
+                                .streams()
+                                .iter()
+                                .find(|s| Some(s.index) == media.subtitle_index)
+                                .map_or(String::new(), |s| {
+                                    if s.codec == rpv_core::Codec::Ass {
+                                        String::from_utf8_lossy(&s.extradata).into_owned()
+                                    } else if s.codec == rpv_core::Codec::WebVtt {
+                                        rpv::subtitle_vtt::HEADER.to_owned()
+                                    } else {
+                                        String::new()
+                                    }
+                                });
+                            let main = revision.4.as_ref().map(|_| {
+                                rpv::sub_style::main_style(media.subtitle_cues())
+                                    .unwrap_or_else(|| "Default".into())
                             });
+                            let cues = match &main {
+                                Some(main) => rpv::sub_style::forced_cues(
+                                    media.subtitle_cues(),
+                                    main,
+                                    previous,
+                                ),
+                                None => media.subtitle_cues().to_vec(),
+                            };
+                            (header, main, cues)
+                        };
+                        let forced = forced.zip(revision.4.clone()).map(|(style, look)| {
+                            rpv::sub_style::Forced { style, look }
+                        });
                         self.subtitle_scene =
                             Some(std::sync::Arc::new(rpv::rich_subtitle::Scene {
                                 id,
                                 generation: revision.0.0,
                                 header,
+                                forced,
                                 attachments: self.subtitle_attachments.clone(),
-                                cues: media.subtitle_cues().to_vec(),
+                                cues,
                                 screen: revision.1,
                                 video: revision.2,
                                 shape: revision.3,
@@ -1846,6 +1906,34 @@ impl App {
                         (gpu.refresh_period_ns() / 1_000_000).max(1) as i64,
                     );
                     self.subtitle_ready = ready.is_some();
+                    // Over a shown bar, plain text at the bottom moves up to clear it.
+                    let bar_top = self
+                        .hits
+                        .iter()
+                        .filter(|h| {
+                            use rpv::ui::Action::*;
+                            matches!(
+                                h.action,
+                                Seek | Prev | PlayPause | Next | Mute | Volume | Tracks | Info
+                                    | Settings | Fullscreen
+                            )
+                        })
+                        .map(|h| h.rect.y)
+                        .min()
+                        .filter(|_| {
+                            synthetic
+                                && visible
+                                && self.settings.sub_position == rpv::settings::SubPosition::Bottom
+                        });
+                    let ready = match bar_top {
+                        Some(top) => ready.map(|frame| {
+                            rpv::rich_subtitle::lift_above(
+                                frame,
+                                top - (16.0 * scale_factor).round() as i32,
+                            )
+                        }),
+                        None => ready,
+                    };
                     gpu.set_subtitles(ready.unwrap_or_default());
                 } else {
                     self.subtitle_ready = true;
@@ -1918,7 +2006,7 @@ impl App {
                         gpu.overlay_changed();
                     }
                 }
-                if ui_frame.is_none() && !media.rich_subtitles() {
+                if ui_frame.is_none() && !rich {
                     let future = media.subtitle(position + 0.25);
                     if !future.is_empty() && future != text {
                         let key = format!(
@@ -2750,6 +2838,10 @@ fn main() -> ExitCode {
         last_picture: None,
         settings,
         settings_path,
+        sub_styles: rpv::sub_style::load(&rpv::sub_style::path()).unwrap_or_else(|e| {
+            eprintln!("rpv: {}: {e}", rpv::sub_style::path().display());
+            Vec::new()
+        }),
         next_file: None,
         stopped_at_end: false,
         level: None,

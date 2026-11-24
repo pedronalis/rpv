@@ -34,10 +34,12 @@ pub enum Key {
     Interp,
     CadenceDedup,
     UiLang,
+    SubStyle,
+    SubStyleAss,
 }
 
 impl Key {
-    pub const ALL: [Key; 21] = [
+    pub const ALL: [Key; 23] = [
         Key::AudioLang,
         Key::SubLang,
         Key::ImageQuality,
@@ -59,6 +61,8 @@ impl Key {
         Key::Interp,
         Key::CadenceDedup,
         Key::UiLang,
+        Key::SubStyle,
+        Key::SubStyleAss,
     ];
 
     /// The key as written in the file.
@@ -85,6 +89,8 @@ impl Key {
             Key::Interp => "interp",
             Key::CadenceDedup => "cadence-dedup",
             Key::UiLang => "ui-lang",
+            Key::SubStyle => "sub-style",
+            Key::SubStyleAss => "sub-style-ass",
         }
     }
 
@@ -165,6 +171,10 @@ pub struct Settings {
     pub cadence_dedup: bool,
     /// The interface language; `None` (`auto`) follows the desktop's.
     pub ui_lang: Option<crate::ui::UiLang>,
+    /// The subtitle look by name (see [`crate::sub_style`]); written escaped.
+    pub sub_style: String,
+    /// The look also goes on the main style of styled subtitles (ASS, WebVTT).
+    pub sub_style_ass: bool,
 }
 
 impl Default for Settings {
@@ -192,6 +202,8 @@ impl Default for Settings {
             interp: crate::interp::Mode::Steady,
             cadence_dedup: false,
             ui_lang: None,
+            sub_style: crate::sub_style::DEFAULT.into(),
+            sub_style_ass: false,
         }
     }
 }
@@ -317,6 +329,13 @@ impl Settings {
                         s.ui_lang = Some(lang);
                     }
                 }
+                Key::SubStyle => {
+                    let name = crate::sub_style::unescape(value);
+                    if !name.trim().is_empty() {
+                        s.sub_style = name;
+                    }
+                }
+                Key::SubStyleAss => s.sub_style_ass = flag(value).unwrap_or(s.sub_style_ass),
             }
         }
         s
@@ -369,13 +388,15 @@ impl Settings {
             Key::Interp => self.interp.name().into(),
             Key::CadenceDedup => if self.cadence_dedup { "auto" } else { "off" }.into(),
             Key::UiLang => self.ui_lang.map_or("auto", |l| l.code()).into(),
+            Key::SubStyle => crate::sub_style::escape(&self.sub_style),
+            Key::SubStyleAss => if self.sub_style_ass { "on" } else { "off" }.into(),
         }
     }
 
     /// How many choices `key` offers in the panel, in its order; 0 for the language lists.
     pub fn choices(key: Key) -> usize {
         match key {
-            Key::AudioLang | Key::SubLang => 0,
+            Key::AudioLang | Key::SubLang | Key::SubStyle => 0,
             Key::SubSize | Key::ImageDeband => 3,
             Key::Interp | Key::ImageNeural | Key::UiLang => 4,
             Key::ImageQuality => IMAGE_STEPS,
@@ -388,7 +409,7 @@ impl Settings {
     pub fn active(&self, key: Key) -> usize {
         let off = |on: bool| usize::from(!on);
         match key {
-            Key::AudioLang | Key::SubLang => 0,
+            Key::AudioLang | Key::SubLang | Key::SubStyle => 0,
             // The image ladder: Original, Basic, Without bands, Restored, Redrawn. A hand-edited
             // mix lands on the step its network and debanding say.
             Key::ImageQuality => match (self.image_quality, self.image_neural) {
@@ -420,6 +441,7 @@ impl Settings {
             Key::Interp => INTERP.iter().position(|m| *m == self.interp).unwrap_or(0),
             Key::CadenceDedup => off(self.cadence_dedup),
             Key::UiLang => self.ui_lang.unwrap_or_else(crate::ui::UiLang::from_env) as usize,
+            Key::SubStyleAss => off(self.sub_style_ass),
         }
     }
 
@@ -431,7 +453,7 @@ impl Settings {
         }
         let on = index == 0;
         match key {
-            Key::AudioLang | Key::SubLang => {}
+            Key::AudioLang | Key::SubLang | Key::SubStyle => {}
             Key::ImageQuality => {
                 // Original only turns the image graph off: going back keeps the rest.
                 self.image_quality = index > 0;
@@ -478,6 +500,7 @@ impl Settings {
             Key::Interp => self.interp = INTERP[index],
             Key::CadenceDedup => self.cadence_dedup = on,
             Key::UiLang => self.ui_lang = Some(crate::ui::UiLang::ALL[index]),
+            Key::SubStyleAss => self.sub_style_ass = on,
         }
     }
 
@@ -639,9 +662,15 @@ fn replace_value(line: &str, value: &str) -> String {
 /// is replaced atomically (a temporary file in the same folder, synced, then renamed over
 /// it); on any failure the file on disk is left exactly as it was.
 pub fn save(path: &Path, changes: &[(Key, String)]) -> io::Result<()> {
-    save_with(
+    replace(path, |original| rewrite(original, changes))
+}
+
+/// Replaces the file at `path` with `edit` of its text, atomically and in turn with other
+/// players, as [`save`] does.
+pub fn replace(path: &Path, edit: impl FnOnce(&str) -> String) -> io::Result<()> {
+    replace_with(
         path,
-        changes,
+        edit,
         |from, to| fs::rename(from, to),
         |dir| File::open(dir)?.sync_all(),
     )
@@ -667,9 +696,19 @@ fn link_target(path: &Path) -> io::Result<PathBuf> {
     Err(io::Error::other("too many levels of links"))
 }
 
+#[cfg(test)]
 fn save_with(
     path: &Path,
     changes: &[(Key, String)],
+    rename: impl FnOnce(&Path, &Path) -> io::Result<()>,
+    sync_dir: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    replace_with(path, |original| rewrite(original, changes), rename, sync_dir)
+}
+
+fn replace_with(
+    path: &Path,
+    edit: impl FnOnce(&str) -> String,
     rename: impl FnOnce(&Path, &Path) -> io::Result<()>,
     sync_dir: impl FnOnce(&Path) -> io::Result<()>,
 ) -> io::Result<()> {
@@ -692,13 +731,14 @@ fn save_with(
         Err(e) if e.kind() == io::ErrorKind::NotFound => (String::new(), None),
         Err(e) => return Err(e),
     };
-    let text = rewrite(&original, changes);
+    let text = edit(&original);
     if text == original && permissions.is_some() {
         return Ok(());
     }
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let temp = parent.join(format!(
-        ".rpv.conf-{}-{}.tmp",
+        ".{}-{}-{}.tmp",
+        path.file_name().unwrap_or_default().to_string_lossy(),
         std::process::id(),
         COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
@@ -724,8 +764,8 @@ fn save_with(
     #[cfg(unix)]
     if let Err(e) = sync_dir(parent) {
         eprintln!(
-            "rpv: {}: rpv.conf salvo sem confirmar a pasta no disco: {e}",
-            parent.display()
+            "rpv: {}: salvo sem confirmar a pasta no disco: {e}",
+            path.display()
         );
     }
     #[cfg(not(unix))]

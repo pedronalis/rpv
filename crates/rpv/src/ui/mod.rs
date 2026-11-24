@@ -276,6 +276,8 @@ impl Screen {
                     interp: crate::interp::Mode::All,
                     cadence_dedup: true,
                     ui_lang: Some(lang),
+                    sub_style: "Meu anime".into(),
+                    sub_style_ass: false,
                 };
                 SettingsView {
                     audio: vec![language("jpn"), language("por"), language("eng")],

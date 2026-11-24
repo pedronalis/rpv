@@ -70,6 +70,7 @@ fn denied_priority_skips_rasterization_without_stalling_preroll() {
     let scene = Arc::new(Scene {
         id: 1, generation: 1,
         header: "[Script Info]\nPlayResX: 384\nPlayResY: 288\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, Outline, Shadow, Alignment\nStyle: Default,Arial,20,&H00FFFFFF,0,0,7\n[Events]\n".into(),
+        forced: None,
         attachments: Arc::new(vec![]), cues: vec![rpv::subtitle::ass_packet(&packet, rpv_core::Rational {num:1, den:1000}).unwrap()],
         screen: [768,576], video: [384,288], shape: None,
     });
