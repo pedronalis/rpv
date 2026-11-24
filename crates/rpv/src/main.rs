@@ -503,6 +503,8 @@ enum Start {
 
 /// Touchpad pixels that count as one wheel notch.
 const WHEEL_NOTCH_PX: f64 = 40.0;
+/// A wheel notch or an arrow press scrolls an open panel by this many window pixels.
+const PANEL_STEP_PX: f32 = 64.0;
 /// Time a present needs from queueing to the compositor under VRR (render and commit).
 const VRR_LEAD_NS: u64 = 1_500_000;
 
@@ -565,6 +567,8 @@ enum KeyAction {
     Prev,
     Fullscreen,
     Panel(rpv::ui::Panel),
+    /// Scroll the open panel by this many steps (down for more).
+    Scroll(i32),
     /// Stop the countdown to the next episode and stay at the end.
     CancelNext,
     /// The start screen: play the newest unfinished file.
@@ -592,6 +596,8 @@ fn key_action(key: Key<&str>, panel_open: bool, counting_down: bool) -> Option<K
     use KeyAction::*;
     Some(match key {
         Key::Named(NamedKey::Escape) if panel_open => ClosePanel,
+        Key::Named(NamedKey::ArrowDown) if panel_open => Scroll(1),
+        Key::Named(NamedKey::ArrowUp) if panel_open => Scroll(-1),
         Key::Named(NamedKey::Escape) if counting_down => CancelNext,
         Key::Named(NamedKey::Escape) | Key::Character("q") => Quit,
         Key::Named(NamedKey::Space) | Key::Character("p") => Pause,
@@ -755,7 +761,8 @@ impl App {
                 }
             }
             Action::ClosePanel => self.ui.panel = Panel::None,
-            Action::Inside => {}
+            Action::Section(i) => self.ui.open_section(i),
+            Action::Inside | Action::Scroll(_) => {}
             Action::Continue => self.open_recent(0),
             Action::OpenRecent(i) => self.open_recent(i),
             Action::OpenPicker => self.open_picker(),
@@ -919,6 +926,12 @@ impl App {
         let notice = match action {
             KeyAction::ClosePanel => {
                 self.ui.panel = rpv::ui::Panel::None;
+                None
+            }
+            KeyAction::Scroll(steps) => {
+                if let Some(max) = rpv::ui::layout::scroll_room(&self.hits, None) {
+                    self.ui.scroll_by(steps as f32 * PANEL_STEP_PX, max);
+                }
                 None
             }
             KeyAction::Quit => {
@@ -1273,8 +1286,14 @@ impl App {
                 return result.map_err(|e| e.to_string());
             }
             Key::ImageQuality => Some(true),
-            Key::ImageDeband if self.settings.image_quality => Some(true),
-            Key::Hwdec => Some(false),
+            // The network and the contour upscale are built with the device.
+            Key::ImageDeband | Key::ImageNeural | Key::ImageEdgeUpscale
+                if self.settings.image_quality =>
+            {
+                Some(true)
+            }
+            // Read once, when the file opens.
+            Key::Hwdec | Key::CadenceDedup => Some(false),
             Key::Interp => {
                 self.interp.mode = self.settings.interp;
                 self.interp.reset();
@@ -1728,7 +1747,10 @@ impl App {
                         )
                     });
                     let settings = (self.ui.panel == rpv::ui::Panel::Settings)
-                        .then(|| rpv::ui::SettingsView::new(&self.settings, media.demux.streams()));
+                        .then(|| rpv::ui::SettingsView {
+                            full_refused: gpu.full_motion_refused(),
+                            ..rpv::ui::SettingsView::new(&self.settings, media.demux.streams())
+                        });
                     let next = self.ui.next.map(|countdown| rpv::ui::NextUp {
                         episode: self
                             .next_file
@@ -2281,7 +2303,7 @@ fn ui_frame(
         let hit = rpv::ui::layout::hit(hits, at.0, at.1)?;
         matches!(
             hit.action,
-            Action::Audio(_) | Action::Subtitle(_) | Action::Setting(..)
+            Action::Audio(_) | Action::Subtitle(_) | Action::Setting(..) | Action::Section(_)
         )
         .then(|| {
             let r = hit.rect;
@@ -2295,6 +2317,8 @@ fn ui_frame(
             panel: state.panel,
             notice: state.notice.filter(|(_, until)| now < *until),
             next: state.next,
+            section: state.section,
+            scroll: state.scroll,
         },
         data: rpv::ui::UiData {
             episode: file.episode.clone(),
@@ -2502,6 +2526,22 @@ impl ApplicationHandler for App {
                 {
                     self.ui.moved((x, y), now);
                     self.click(el, x, y);
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. }
+                if let Some(max) = self
+                    .ui
+                    .hover
+                    .and_then(|at| rpv::ui::layout::scroll_room(&self.hits, Some(at))) =>
+            {
+                // Over a panel that scrolls, the wheel scrolls it.
+                let by = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => -y * PANEL_STEP_PX,
+                    MouseScrollDelta::PixelDelta(p) => -p.y as f32,
+                };
+                self.ui.scroll_by(by, max);
+                if let Some(at) = self.ui.hover {
+                    self.ui.moved(at, Instant::now());
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
@@ -3085,6 +3125,10 @@ mod subtitle_clock_tests {
             Some(ClosePanel)
         );
         assert_eq!(key_action(ch("q"), true, false), Some(Quit));
+        // An open panel takes the up and down arrows to scroll; left and right still seek.
+        assert_eq!(key_action(named(NamedKey::ArrowDown), true, false), Some(Scroll(1)));
+        assert_eq!(key_action(named(NamedKey::ArrowUp), true, false), Some(Scroll(-1)));
+        assert_eq!(key_action(named(NamedKey::ArrowLeft), true, false), Some(Seek(-5)));
         // Esc stops the countdown to the next episode, after a panel and before quitting.
         assert_eq!(
             key_action(named(NamedKey::Escape), false, true),

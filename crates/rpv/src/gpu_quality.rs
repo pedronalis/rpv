@@ -721,6 +721,11 @@ impl Quality {
     }
 }
 impl Gpu {
+    /// Complete motion is refused for the open file: its restoration decision is a network, which
+    /// sets "rife2x" aside (the settings panel strikes "Completa" through). Not yet decided: no.
+    pub fn full_motion_refused(&self) -> bool {
+        neural::rife2x_beside(self.quality_neural.restoration) == neural::Beside::Off
+    }
     /// Takes the worker's result, if it has finished: the plan is kept (the picture switches to it
     /// at the next frame it draws) or the network is refused for that size, said once.
     fn neural_poll(&mut self) {

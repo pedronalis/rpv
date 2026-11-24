@@ -96,10 +96,13 @@ const SHAPES: [(u32, u32); 8] = [
 ];
 /// The screens step 2 of the responsive plan lays out at every shape; the panels follow in
 /// step 3.
-const SHAPED: [Screen; 7] = [
+const SHAPED: [Screen; 10] = [
     Screen::Barra,
     Screen::Pausa,
     Screen::Volume,
+    Screen::Faixas,
+    Screen::Info,
+    Screen::Config,
     Screen::Proximo,
     Screen::Inicio,
     Screen::Primeira,
@@ -157,7 +160,10 @@ fn every_shape_of_window_keeps_the_screens_inside_apart_and_above_the_floors() {
                     _ => {}
                 }
             }
-            for hit in &hits {
+            use rpv::ui::Action;
+            // A panel's own areas only keep its clicks from closing it: no target.
+            let passive = |a: Action| matches!(a, Action::Inside | Action::Scroll(_));
+            for hit in hits.iter().filter(|h| !passive(h.action)) {
                 assert!(
                     hit.rect.w >= 32 && hit.rect.h >= 32,
                     "{screen:?} {size:?}: {:?} answers on {:?}",
@@ -167,10 +173,12 @@ fn every_shape_of_window_keeps_the_screens_inside_apart_and_above_the_floors() {
             }
             // Buttons apart: a click lands on one. The line and the whole-screen areas sit
             // under the buttons on purpose.
-            use rpv::ui::Action;
             let buttons: Vec<_> = hits
                 .iter()
-                .filter(|h| !matches!(h.action, Action::Seek | Action::NextEpisode | Action::ClosePanel))
+                .filter(|h| {
+                    !passive(h.action)
+                        && !matches!(h.action, Action::Seek | Action::NextEpisode | Action::ClosePanel)
+                })
                 .collect();
             for (i, a) in buttons.iter().enumerate() {
                 for b in &buttons[i + 1..] {

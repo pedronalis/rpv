@@ -149,6 +149,8 @@ pub struct SettingsView {
     pub audio: Vec<LanguageChoice>,
     pub subtitle: Vec<LanguageChoice>,
     pub values: crate::settings::Settings,
+    /// The engine refuses complete motion for this file (a restoration network runs).
+    pub full_refused: bool,
 }
 
 /// The languages of `list`, then those of the file's `kind` streams that it lacks.
@@ -193,6 +195,7 @@ impl SettingsView {
             audio: language_choices(&values.audio_lang, streams, StreamKind::Audio),
             subtitle: language_choices(&values.sub_lang, streams, StreamKind::Subtitle),
             values: values.clone(),
+            full_refused: false,
         }
     }
 }
@@ -393,6 +396,10 @@ pub struct UiState {
     pub panel: Panel,
     pub notice: Option<(Notice, Instant)>,
     pub next: Option<Countdown>,
+    /// The section open in a one-column panel (Tall and compact windows), in its order.
+    pub section: u8,
+    /// How far the open panel is scrolled, in window pixels; the layout keeps it in range.
+    pub scroll: f32,
 }
 
 impl UiState {
@@ -422,6 +429,15 @@ impl UiState {
         } else {
             panel
         };
+        (self.section, self.scroll) = (0, 0.0);
+    }
+    /// Opens section `section` of the one-column panel, at its top.
+    pub fn open_section(&mut self, section: u8) {
+        (self.section, self.scroll) = (section, 0.0);
+    }
+    /// Scrolls the open panel by `by` pixels (down for more), within the `max` its layout gave.
+    pub fn scroll_by(&mut self, by: f32, max: f32) {
+        self.scroll = (self.scroll.min(max) + by).clamp(0.0, max.max(0.0));
     }
 }
 

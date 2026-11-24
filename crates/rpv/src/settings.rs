@@ -190,6 +190,9 @@ impl Default for Settings {
     }
 }
 
+/// Steps of the image ladder (settings variant C).
+const IMAGE_STEPS: usize = 5;
+
 /// The interpolation choices in order.
 const INTERP: [crate::interp::Mode; 4] = [
     crate::interp::Mode::Off,
@@ -360,6 +363,7 @@ impl Settings {
             Key::AudioLang | Key::SubLang => 0,
             Key::SubSize | Key::ImageDeband => 3,
             Key::Interp | Key::ImageNeural => 4,
+            Key::ImageQuality => IMAGE_STEPS,
             _ => 2,
         }
     }
@@ -370,7 +374,13 @@ impl Settings {
         let off = |on: bool| usize::from(!on);
         match key {
             Key::AudioLang | Key::SubLang => 0,
-            Key::ImageQuality => off(self.image_quality),
+            // The image ladder: Original, Basic, Without bands, Restored, Redrawn. A hand-edited
+            // mix lands on the step its network and debanding say.
+            Key::ImageQuality => match (self.image_quality, self.image_neural) {
+                (false, _) => 0,
+                (true, crate::neural::NeuralKey::Off) => [3, 2, 1][self.active(Key::ImageDeband)],
+                (true, _) => 4,
+            },
             // Complete, bands only, off. shortcut: a hand-edited mix shows as bands only (with
             // debanding) or off (without), until the panel sets the row again.
             Key::ImageDeband => match (self.image_deband, self.restore_extras()) {
@@ -406,7 +416,19 @@ impl Settings {
         let on = index == 0;
         match key {
             Key::AudioLang | Key::SubLang => {}
-            Key::ImageQuality => self.image_quality = on,
+            Key::ImageQuality => {
+                // Original only turns the image graph off: going back keeps the rest.
+                self.image_quality = index > 0;
+                if index > 0 {
+                    self.choose(Key::ImageDeband, [2, 1, 0, 0][index - 1]);
+                    use crate::neural::NeuralKey;
+                    self.image_neural = match (index, self.image_neural) {
+                        (4, NeuralKey::Off) => NeuralKey::Auto,
+                        (4, kept) => kept,
+                        _ => NeuralKey::Off,
+                    };
+                }
+            }
             Key::ImageDeband => {
                 self.image_deband = index < 2;
                 self.image_clean = index == 0;
@@ -453,9 +475,14 @@ impl Settings {
             && self.image_grain_guard
     }
 
-    /// The keys a change of `key` in the panel writes: the restoration row writes all seven.
+    /// The keys a change of `key` in the panel writes: the restoration row writes all seven, the
+    /// image ladder those and the image graph and network.
     pub fn written(key: Key) -> Vec<Key> {
         match key {
+            Key::ImageQuality => [Key::ImageQuality, Key::ImageNeural]
+                .into_iter()
+                .chain(Settings::written(Key::ImageDeband))
+                .collect(),
             Key::ImageDeband => vec![
                 Key::ImageDeband,
                 Key::ImageClean,
@@ -827,6 +854,41 @@ mod tests {
         );
     }
     #[test]
+    fn the_image_ladder_is_one_choice_over_quality_restoration_and_network() {
+        use crate::neural::NeuralKey;
+        // Pedro's rpv.conf (24/11): the complete restoration, no network.
+        let mine = Settings::parse(
+            "image-quality=yes\nimage-deband=yes\nimage-clean=yes\nimage-grain=yes\n\
+             image-chroma-guided=yes\nimage-dering=yes\nimage-denoise=yes\n\
+             image-grain-guard=yes\naudio-lang=jpn,pt,eng,en\ninterp=all\n",
+        );
+        assert_eq!(mine.active(Key::ImageQuality), 3);
+        let mut again = mine.clone();
+        again.choose(Key::ImageQuality, 3);
+        assert_eq!(again, mine);
+        for step in 0..Settings::choices(Key::ImageQuality) {
+            let mut s = mine.clone();
+            s.choose(Key::ImageQuality, step);
+            assert_eq!(s.active(Key::ImageQuality), step);
+            let mut same = s.clone();
+            same.choose(Key::ImageQuality, s.active(Key::ImageQuality));
+            assert_eq!(same, s, "step {step}");
+        }
+        let mut s = mine.clone();
+        s.choose(Key::ImageQuality, 4);
+        assert_eq!(s.image_neural, NeuralKey::Auto);
+        s.choose(Key::ImageNeural, 2);
+        s.choose(Key::ImageQuality, 4);
+        assert_eq!(s.image_neural, NeuralKey::Anime, "Redrawn keeps the chosen kind");
+        s.choose(Key::ImageQuality, 1);
+        assert!(s.image_quality && !s.image_deband && s.image_neural == NeuralKey::Off);
+        s.choose(Key::ImageQuality, 0);
+        assert!(!s.image_quality && s.active(Key::ImageQuality) == 0);
+        let written = Settings::written(Key::ImageQuality);
+        assert_eq!(written.len(), 9);
+        assert!(written.contains(&Key::ImageNeural) && written.contains(&Key::ImageGrainGuard));
+    }
+    #[test]
     fn restoration_row_sets_and_writes_all_its_keys() {
         use super::{Key, Settings};
         let mut s = Settings::parse("image-quality=yes\nimage-deband=yes\n");
@@ -1079,7 +1141,7 @@ mod tests {
         s.choose(Key::SubSize, 2);
         assert_eq!(s.sub_size, SubSize::Large);
         s.choose(Key::ImageQuality, 0);
-        assert!(s.image_quality);
+        assert!(!s.image_quality);
         s.choose(Key::Hwdec, 1);
         assert!(!s.hwdec && s.active(Key::Hwdec) == 1);
         s.choose(Key::Hwdec, 5);

@@ -8,6 +8,7 @@ pub mod episode;
 mod home;
 pub mod icons;
 pub mod layout;
+mod panels;
 pub mod text;
 
 pub use data::{
@@ -242,7 +243,7 @@ impl Screen {
                     image_denoise: false,
                     image_grain_guard: false,
                     image_edge_upscale: false,
-                    image_neural: Default::default(),
+                    image_neural: crate::neural::NeuralKey::Anime,
                     image_grain: false,
                     image_chroma_guided: false,
                     hwdec: true,
@@ -251,8 +252,9 @@ impl Screen {
                     autoplay_next: true,
                     resume: true,
                     pacing: Default::default(),
-                    interp: Default::default(),
-                    cadence_dedup: false,
+                    // The engine refuses "Completa" and runs the camera mode.
+                    interp: crate::interp::Mode::All,
+                    cadence_dedup: true,
                 };
                 SettingsView {
                     audio: vec![
@@ -262,6 +264,7 @@ impl Screen {
                     ],
                     subtitle: vec![language("por", "Português"), language("eng", "Inglês")],
                     values,
+                    full_refused: true,
                 }
             }),
             next: (self == Screen::Proximo).then(|| NextUp {
@@ -282,7 +285,11 @@ impl Screen {
         let far = std::time::Instant::now() + std::time::Duration::from_secs(24 * 3600);
         match self {
             Screen::Volume => state.notice = Some((Notice::Volume, far)),
-            Screen::Faixas => state.panel = Panel::Tracks,
+            Screen::Faixas => {
+                // The mockup's one-column sheet opens the subtitles.
+                state.panel = Panel::Tracks;
+                state.section = 1;
+            }
             Screen::Info => state.panel = Panel::Info,
             Screen::Config => state.panel = Panel::Settings,
             Screen::Proximo => {
@@ -441,6 +448,10 @@ mod tests {
                 // the GPU keeps for the overlay.
                 let home = matches!(screen, Screen::Inicio | Screen::Primeira | Screen::Arraste);
                 let budget = if home { 4096 } else { budget };
+                // Variant C's settings draw the ladders' words at 58 px beside four smaller
+                // sizes (1596 rows at 1440 lines on 24 Nov); the panel changes only on a click
+                // or a hover, never while it only plays.
+                let budget = if screen == Screen::Config { budget.max(2048) } else { budget };
                 assert!(
                     rows <= budget,
                     "{screen:?} {width}x{height}: {rows} atlas rows"

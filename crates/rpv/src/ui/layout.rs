@@ -11,7 +11,7 @@
 //! (`docs/design/interface/mockups/config-v2/responsivo`).
 
 use super::data::{
-    InfoRow, LanguageChoice, NextUp, Notice, Panel, SettingsView, TrackItem, UiData, UiState,
+    InfoRow, NextUp, Notice, Panel, TrackItem, UiData, UiState,
     time_text,
 };
 use super::draw::{GradientDir, Rect, Shape, TextStyle, black, reversed, rgba, white};
@@ -21,23 +21,23 @@ use crate::settings::Key;
 /// Text colors of style.css: `--dim`, `--soft`, `--faint`.
 pub(super) const DIM: f32 = 0.84;
 pub(super) const SOFT: f32 = 0.72;
-const FAINT: f32 = 0.48;
+pub(super) const FAINT: f32 = 0.48;
 
 /// Newsreader's ascent and descent (hhea and typo metrics, 1470 and 530 of 2000 units), so
 /// CSS `line-height: normal` is one em.
 pub(super) const ASCENT: f32 = 0.735;
-const DESCENT: f32 = 0.265;
+pub(super) const DESCENT: f32 = 0.265;
 
 /// Baseline of `size` text in a line box of `line` pixels starting at `top`, as Chrome sets it
 /// in the mockups: whole-pixel ascent and descent, and the half leading rounded down. This
 /// matched every row of mockups 4 and 5 to the pixel; the exact CSS formula drifted by one.
-fn baseline_in(top: f32, line: f32, size: f32) -> f32 {
+pub(super) fn baseline_in(top: f32, line: f32, size: f32) -> f32 {
     let (ascent, descent) = ((ASCENT * size).round(), (DESCENT * size).round());
     top + ((line - ascent - descent) / 2.0).floor() + ascent
 }
 
 /// Distance of the corner blocks from the screen edges (`--edge`).
-const EDGE: f32 = 96.0;
+pub(super) const EDGE: f32 = 96.0;
 /// Baselines on the 1440 page, measured from Chrome's rendering of the mockups.
 const SERIES_BASELINE: f32 = 92.0;
 const TITLE_BASELINE: f32 = 135.0;
@@ -92,6 +92,11 @@ pub enum Action {
     Fullscreen,
     /// A setting's choice in the settings panel; `None` (its name) moves to the next choice.
     Setting(Key, Option<u8>),
+    /// A one-column panel's section name: open that section.
+    Section(u8),
+    /// The visible room of a panel that scrolls, by at most this many pixels; a click there
+    /// does nothing, as [`Action::Inside`].
+    Scroll(u16),
     /// The countdown screen: open the next episode now.
     NextEpisode,
     /// The start screen: play the newest unfinished file from where it was left.
@@ -125,6 +130,14 @@ impl HitRect {
 /// The topmost area under `(x, y)`.
 pub fn hit(hits: &[HitRect], x: f32, y: f32) -> Option<HitRect> {
     hits.iter().rev().find(|h| h.contains(x, y)).copied()
+}
+
+/// How far the open panel scrolls, when it does; with `at`, only the panel under it.
+pub fn scroll_room(hits: &[HitRect], at: Option<(f32, f32)>) -> Option<f32> {
+    hits.iter().rev().find_map(|h| match h.action {
+        Action::Scroll(max) if at.is_none_or(|(x, y)| h.contains(x, y)) => Some(f32::from(max)),
+        _ => None,
+    })
 }
 
 /// The band of the progress line under the cursor at `at`, where the line thickens and
@@ -169,7 +182,7 @@ pub(super) const FLOOR_TEXT: f32 = 14.0;
 pub(super) const FLOOR_PRIMARY: f32 = 18.0;
 pub(super) const FLOOR_TIME: f32 = 32.0;
 const FLOOR_ICON: f32 = 20.0;
-const FLOOR_TARGET: f32 = 32.0;
+pub(super) const FLOOR_TARGET: f32 = 32.0;
 
 /// Measures text: the advance of `text` set in `style` with `tracking`, in pixels.
 pub type Measure<'a> = dyn FnMut(&TextStyle, &str, f32) -> f32 + 'a;
@@ -183,10 +196,12 @@ pub(super) struct Page {
     pub(super) compact: bool,
     pub(super) width: f32,
     pub(super) height: f32,
-    items: Vec<DrawItem>,
+    pub(super) items: Vec<DrawItem>,
     pub(super) hits: Vec<HitRect>,
     /// What the bar draws, for the hover label to keep clear of.
     bar: Vec<Rect>,
+    /// The bottom of the episode's header, where a panel may start.
+    pub(super) header: f32,
 }
 
 impl Page {
@@ -204,10 +219,15 @@ impl Page {
             items: Vec::new(),
             hits: Vec::new(),
             bar: Vec::new(),
+            header: 0.0,
         }
     }
     pub(super) fn v(&self, design: f32) -> f32 {
         design * self.scale
+    }
+    /// The top of what the bar draws; the bottom of the screen without a bar.
+    pub(super) fn bar_top(&self) -> f32 {
+        self.bar.iter().map(|r| r.y as f32).fold(self.height, f32::min)
     }
     /// Screen row of the 1440 page's row `design`, the page centered on the screen: the
     /// notices keep to the middle of a window of any height.
@@ -473,16 +493,6 @@ pub fn layout(
         corners(&mut p);
         episode(&mut p, data, measure);
     }
-    match state.panel {
-        Panel::Tracks => tracks_panel(&mut p, state, data, measure),
-        Panel::Info => info_panel(&mut p, &data.info, measure),
-        Panel::Settings => {
-            if let Some(view) = &data.settings {
-                settings_panel(&mut p, state, view, measure);
-            }
-        }
-        Panel::None => {}
-    }
     if shown {
         let bar = Bar::new(&p, data, !panel, true, measure);
         // The line first: a button over the band wins the click.
@@ -494,6 +504,17 @@ pub fn layout(
         controls(&mut p, state, data, &bar, measure);
         let time_left = time(&mut p, data, &bar, measure);
         progress(&mut p, state, data, &bar, time_left, measure);
+    }
+    // After the bar, whose top bounds the panel; neither covers the other.
+    match state.panel {
+        Panel::Tracks => tracks_panel(&mut p, state, data, measure),
+        Panel::Info => info_panel(&mut p, state, &data.info, measure),
+        Panel::Settings => {
+            if let Some(view) = &data.settings {
+                super::panels::settings(&mut p, state, view, measure);
+            }
+        }
+        Panel::None => {}
     }
     if let Some((notice, _)) = state.notice {
         quick_notice(&mut p, notice, data, measure);
@@ -644,6 +665,9 @@ fn episode(p: &mut Page, data: &UiData, measure: &mut Measure) {
     }
     let title = fit(title, &title_style, room(x), measure);
     p.text(title_style, &title, x, baseline, 0.0);
+    // The bottoms of the number's box and the title's 1.05 line.
+    let number_bottom = if number.is_some() { DESCENT * number_size } else { 0.0 };
+    p.header = baseline + number_bottom.max((DESCENT + 0.025) * title_style.size);
 }
 
 /// `text`, cut with an ellipsis to fit `room` pixels.
@@ -1404,6 +1428,9 @@ fn tracks_panel(p: &mut Page, state: &UiState, data: &UiData, measure: &mut Meas
     if columns.is_empty() {
         return;
     }
+    if p.class == Class::Tall || p.compact {
+        return super::panels::tracks_one(p, state, &columns, measure);
+    }
     let natural = columns
         .iter()
         .map(|(_, items, _)| SHEET_HEAD + items.iter().map(entry_height).sum::<f32>())
@@ -1502,9 +1529,12 @@ fn tracks_panel(p: &mut Page, state: &UiState, data: &UiData, measure: &mut Meas
 
 /// `.spec` of mockup 5: labels right-aligned in a 300 px column, values in a 1100 px column
 /// 64 px to the right, rows 26 px above and below with a faint rule on top of all but the first.
-fn info_panel(p: &mut Page, rows: &[InfoRow], measure: &mut Measure) {
+fn info_panel(p: &mut Page, state: &UiState, rows: &[InfoRow], measure: &mut Measure) {
     if rows.is_empty() {
         return;
+    }
+    if p.class == Class::Tall || p.compact {
+        return super::panels::info_one(p, state, rows, measure);
     }
     const LABEL: f32 = 300.0;
     const GAP: f32 = 64.0;
@@ -1593,7 +1623,7 @@ fn info_panel(p: &mut Page, rows: &[InfoRow], measure: &mut Measure) {
 
 /// `text` in lines no wider than `room`, broken between its `separator`-joined parts; a part
 /// wider than the room alone is cut with an ellipsis.
-fn wrap_parts(
+pub(super) fn wrap_parts(
     text: &str,
     separator: &str,
     style: &TextStyle,
@@ -1621,89 +1651,20 @@ fn wrap_parts(
     lines
 }
 
-/// Measures of `.cfg` (mockup 7), on the 1440 page: two 1030 px columns 140 px apart; an
-/// `h2` is a 36 px line with 14 px under it and 64 px over all but the first; an `.op` row
-/// is a 1 px rule, 22 px, a 44 px name on a 1.1 line and 22 px.
-const CFG_COLUMN: f32 = 1030.0;
-const CFG_GAP: f32 = 140.0;
-const CFG_HEAD: f32 = 36.0 + 14.0;
-const CFG_SECTION: f32 = 64.0;
-const CFG_ROW: f32 = 1.0 + 22.0 + 44.0 * 1.1 + 22.0;
-/// `.op .v`: 34 px choices 34 px apart; the active one has a 12 px dot 14 px before it.
-const CFG_CHOICE_GAP: f32 = 34.0;
-const CFG_DOT: f32 = 12.0;
-const CFG_DOT_GAP: f32 = 14.0;
-
-/// One row of the settings panel: what it sets, its name and the small note after it.
-struct SettingRow {
-    key: Key,
-    name: &'static str,
-    note: Option<&'static str>,
-}
-
-const fn row(key: Key, name: &'static str) -> SettingRow {
-    SettingRow {
-        key,
-        name,
-        note: None,
-    }
-}
-
-/// The two columns of mockup 7: sections of rows.
-const CFG_COLUMNS: [[(&str, &[SettingRow]); 2]; 2] = [
-    [
-        (
-            "Idiomas",
-            &[
-                row(Key::AudioLang, "Áudio preferido"),
-                row(Key::SubLang, "Legenda preferida"),
-            ],
-        ),
-        (
-            "Imagem",
-            &[
-                row(Key::ImageQuality, "Qualidade de imagem"),
-                row(Key::ImageDeband, "Restauração"),
-                row(Key::Hwdec, "Decodificar pela placa"),
-            ],
-        ),
-    ],
-    [
-        (
-            "Legenda",
-            &[
-                SettingRow {
-                    key: Key::SubSize,
-                    name: "Tamanho",
-                    note: Some("SRT"),
-                },
-                row(Key::SubPosition, "Posição"),
-            ],
-        ),
-        (
-            "Reprodução",
-            &[
-                row(Key::AutoplayNext, "Próximo episódio automático"),
-                row(Key::Resume, "Retomar de onde parou"),
-            ],
-        ),
-    ],
-];
-
 /// The words of `key`'s choices, in the order of [`crate::settings::Settings::active`].
 pub fn choice_names(key: Key) -> &'static [&'static str] {
     match key {
         Key::AudioLang | Key::SubLang => &[],
-        Key::ImageQuality => &["Ligada", "Desligada"],
+        Key::ImageQuality => &["Original", "Básica", "Sem faixas", "Restaurada", "Redesenhada"],
         Key::ImageDeband => &["Completa", "Só faixas", "Desligada"],
         Key::ImageClean
         | Key::ImageDering
         | Key::ImageDenoise
         | Key::ImageGrainGuard
-        | Key::ImageEdgeUpscale
         | Key::ImageGrain
         | Key::ImageChromaGuided
         | Key::Resume => &["Ligado", "Desligado"],
+        Key::ImageEdgeUpscale => &["Ligada", "Desligada"],
         Key::Hwdec => &["Automático", "Nunca"],
         Key::CadenceDedup => &["Automático", "Desligado"],
         Key::SubSize => &["Pequeno", "Médio", "Grande"],
@@ -1712,237 +1673,6 @@ pub fn choice_names(key: Key) -> &'static [&'static str] {
         Key::Pacing => &["Automático", "Mais próximo"],
         Key::Interp => &["Desligada", "Leve", "Câmera", "Completa"],
         Key::ImageNeural => &["Desligada", "Automática", "Anime", "Filme"],
-    }
-}
-
-/// `.cfg` of mockup 7: the settings in two columns of sections, each row its name at the
-/// left and its choices at the right, the active one white with a dot; the language rows
-/// list the preferred languages in order. A click on a choice picks it, on the active one or
-/// on the row's name moves to the next; a click on a language puts it first.
-fn settings_panel(p: &mut Page, state: &UiState, view: &SettingsView, measure: &mut Measure) {
-    let height = |sections: &[(&str, &[SettingRow])]| {
-        sections
-            .iter()
-            .enumerate()
-            .map(|(i, (_, rows))| {
-                (if i > 0 { CFG_SECTION } else { 0.0 }) + CFG_HEAD + rows.len() as f32 * CFG_ROW
-            })
-            .sum::<f32>()
-    };
-    let natural = CFG_COLUMNS.iter().map(|c| height(c)).fold(0.0, f32::max);
-    let span = 2.0 * CFG_COLUMN + CFG_GAP;
-    // A screen narrower than 16:9 sets the whole panel smaller, keeping 70 px at the sides.
-    let k = ((p.width - 2.0 * p.v(70.0)) / p.v(span)).min(1.0);
-    let scale = p.scale;
-    let d = |design: f32| design * scale * k;
-    // `top: 50%; transform: translateY(-55%)`, which Chrome lands on a whole pixel.
-    let top = p.v((720.0 - 0.55 * natural * k).round());
-    let mut left = (p.width - d(span)) / 2.0;
-    let sheet = p.rect(left, top, left + d(span), top + d(natural));
-    p.hits.push(HitRect {
-        rect: sheet,
-        action: Action::Inside,
-    });
-    for sections in &CFG_COLUMNS {
-        let right = left + d(CFG_COLUMN);
-        let mut y = top;
-        for (i, (head, rows)) in sections.iter().enumerate() {
-            if i > 0 {
-                y += d(CFG_SECTION);
-            }
-            let style = p.style(36.0 * k, 400.0, white(DIM)).italic();
-            // `margin-left: 2px`.
-            p.text(
-                style,
-                head,
-                left + d(2.0),
-                y + d(baseline_in(0.0, 36.0, 36.0)),
-                0.0,
-            );
-            y += d(CFG_HEAD);
-            for row in rows.iter() {
-                setting_row(p, state, view, row, (left, right, y), k, measure);
-                y += d(CFG_ROW);
-            }
-        }
-        left = right + d(CFG_GAP);
-    }
-}
-
-/// One `.op` row whose top (its rule) is at `y`, between `left` and `right`.
-fn setting_row(
-    p: &mut Page,
-    state: &UiState,
-    view: &SettingsView,
-    row: &SettingRow,
-    (left, right, y): (f32, f32, f32),
-    k: f32,
-    measure: &mut Measure,
-) {
-    let scale = p.scale;
-    let d = |design: f32| design * scale * k;
-    let rule = d(1.0).max(1.0);
-    p.fill(left, y, right, y + rule, white(0.16));
-    let bottom = y + d(CFG_ROW);
-    // `.op` aligns the name and the choices on one baseline in the 1.1 line of the name.
-    let baseline = y + d(1.0 + 22.0 + baseline_in(0.0, 44.0 * 1.1, 44.0));
-    let name_style = p.style(44.0 * k, 400.0, white(1.0)).opsz(72.0);
-    p.text(name_style, row.name, left, baseline, 0.0);
-    let mut name_right = left + measure(&name_style, row.name, 0.0);
-    if let Some(note) = row.note {
-        // `.k small`: 26 px, 14 px after the name, tracked by 0.04 em; it inherits the
-        // name's `font-variation-settings`, so the optical size stays 72.
-        let style = p.style(26.0 * k, 400.0, white(SOFT)).opsz(72.0);
-        let tracking = d(0.04 * 26.0);
-        let x = name_right + d(14.0);
-        p.text(style, note, x, baseline, tracking);
-        name_right = x + measure(&style, note, tracking);
-    }
-    let hovered = |rect: Rect| {
-        state.hover.is_some_and(|(x, y)| {
-            HitRect {
-                rect,
-                action: Action::Inside,
-            }
-            .contains(x, y)
-        })
-    };
-    let gap = d(CFG_CHOICE_GAP);
-    let area = |p: &Page, x0: f32, x1: f32| p.rect(x0 - gap / 2.0, y, x1 + gap / 2.0, bottom);
-    match row.key {
-        Key::AudioLang | Key::SubLang => {
-            let languages = if row.key == Key::AudioLang {
-                &view.audio
-            } else {
-                &view.subtitle
-            };
-            language_choices(
-                p,
-                row.key,
-                languages,
-                (name_right, right, y, bottom),
-                k,
-                measure,
-            );
-        }
-        key => {
-            let names = choice_names(key);
-            let active = view.values.active(key);
-            let style = |p: &Page, alpha: f32| p.style(34.0 * k, 400.0, white(alpha));
-            let widths: Vec<f32> = names
-                .iter()
-                .enumerate()
-                .map(|(i, name)| {
-                    let mark = if i == active {
-                        d(CFG_DOT + CFG_DOT_GAP)
-                    } else {
-                        0.0
-                    };
-                    mark + measure(&style(p, 1.0), name, 0.0)
-                })
-                .collect();
-            let total = widths.iter().sum::<f32>() + gap * (names.len() - 1) as f32;
-            let mut x = right - total;
-            for (i, (name, width)) in names.iter().zip(&widths).enumerate() {
-                let rect = area(p, x, x + width);
-                if i == active {
-                    // `span.act::before`: the dot is the inline-flex box's first item, so the
-                    // box sits on the dot's bottom edge and the word 2 px lower; the dot is
-                    // then lifted 3 px.
-                    let dot = p.rect(
-                        x,
-                        baseline - d(15.0),
-                        x + d(CFG_DOT),
-                        baseline - d(15.0) + d(CFG_DOT),
-                    );
-                    p.shape(Shape::solid(dot, dot.h as f32 / 2.0, white(1.0)));
-                    let at = x + d(CFG_DOT + CFG_DOT_GAP);
-                    p.text(style(p, 1.0), name, at, baseline + d(2.0), 0.0);
-                } else {
-                    let alpha = if hovered(rect) { SOFT } else { FAINT };
-                    p.text(style(p, alpha), name, x, baseline, 0.0);
-                }
-                p.hits.push(HitRect {
-                    rect,
-                    action: Action::Setting(key, Some(i as u8)),
-                });
-                x += width + gap;
-            }
-            let name_area = p.rect(left, y, name_right, bottom);
-            p.hits.push(HitRect {
-                rect: name_area,
-                action: Action::Setting(key, None),
-            });
-        }
-    }
-}
-
-/// `.v.ord`: the preferred languages numbered in order, the file's other languages after
-/// them, faint and unnumbered; set right-aligned after `name_right`, smaller if they would
-/// not fit.
-fn language_choices(
-    p: &mut Page,
-    key: Key,
-    languages: &[LanguageChoice],
-    (name_right, right, top, bottom): (f32, f32, f32, f32),
-    k: f32,
-    measure: &mut Measure,
-) {
-    if languages.is_empty() {
-        return;
-    }
-    let scale = p.scale;
-    let baseline = top + (1.0 + 22.0 + baseline_in(0.0, 44.0 * 1.1, 44.0)) * scale * k;
-    let widths = |p: &Page, k: f32, measure: &mut Measure| -> Vec<(f32, f32)> {
-        let name = p.style(34.0 * k, 400.0, white(1.0));
-        let sup = p.style(22.0 * k, 400.0, white(SOFT));
-        let mut rank = 0;
-        languages
-            .iter()
-            .map(|l| {
-                let mark = if l.ranked {
-                    rank += 1;
-                    measure(&sup, &rank.to_string(), 0.0) + 8.0 * scale * k
-                } else {
-                    0.0
-                };
-                (mark, measure(&name, &l.name, 0.0))
-            })
-            .collect()
-    };
-    let total = |w: &[(f32, f32)], k: f32| {
-        w.iter().map(|(a, b)| a + b).sum::<f32>()
-            + CFG_CHOICE_GAP * scale * k * (w.len() - 1) as f32
-    };
-    // Keep the 40 px `.op` gap from the name.
-    let room = right - name_right - 40.0 * scale * k;
-    let mut k = k;
-    let mut w = widths(p, k, measure);
-    let natural = total(&w, k);
-    if natural > room && room > 0.0 {
-        k *= room / natural;
-        w = widths(p, k, measure);
-    }
-    let d = |design: f32| design * scale * k;
-    let gap = d(CFG_CHOICE_GAP);
-    let mut x = right - total(&w, k);
-    let mut rank = 0;
-    for (i, (language, (mark, width))) in languages.iter().zip(&w).enumerate() {
-        if language.ranked {
-            rank += 1;
-            // `sup`: 22 px, 10 px over the baseline, 8 px before the name.
-            let style = p.style(22.0 * k, 400.0, white(SOFT));
-            p.text(style, &rank.to_string(), x, baseline - d(10.0), 0.0);
-        }
-        let alpha = if language.ranked { 1.0 } else { FAINT };
-        let style = p.style(34.0 * k, 400.0, white(alpha));
-        p.text(style, &language.name, x + mark, baseline, 0.0);
-        let rect = p.rect(x - gap / 2.0, top, x + mark + width + gap / 2.0, bottom);
-        p.hits.push(HitRect {
-            rect,
-            action: Action::Setting(key, Some(i as u8)),
-        });
-        x += mark + width + gap;
     }
 }
 
@@ -2015,7 +1745,7 @@ fn next_up(p: &mut Page, next: &NextUp, measure: &mut Measure) {
 
 #[cfg(test)]
 mod tests {
-    use super::super::data::{Chapter, ClockTime};
+    use super::super::data::{Chapter, ClockTime, LanguageChoice};
     use super::super::episode::Episode;
     use super::*;
 
@@ -2509,80 +2239,78 @@ mod tests {
         assert_eq!(hit(&hits, x, y).map(|h| h.action), Some(Action::Info));
     }
 
+    /// Every action's click area answers at its center.
+    fn answers(hits: &[HitRect], actions: &[Action]) {
+        for &action in actions {
+            let r = hits
+                .iter()
+                .rev()
+                .find(|h| h.action == action)
+                .unwrap_or_else(|| panic!("{action:?} has no click area"))
+                .rect;
+            let (x, y) = (r.x as f32 + r.w as f32 / 2.0, r.y as f32 + r.h as f32 / 2.0);
+            assert_eq!(hit(hits, x, y).map(|h| h.action), Some(action), "{action:?}");
+        }
+    }
+
     #[test]
-    fn the_settings_panel_puts_each_choice_under_its_click_with_the_mockup_rules() {
+    fn the_settings_panel_draws_variant_c_in_three_columns_with_each_choice_under_its_click() {
         let (state, data, _) = crate::ui::Screen::Config.fixture((2560, 1440)).unwrap();
         let (items, hits) = layout(&state, &data, (2560, 1440), &mut fixed);
         let t = texts(&items);
         let at = |name: &str| t.iter().find(|r| r.0 == name).unwrap().clone();
-        // Columns at 180 and 1350, rows 93.4 px apart from the first rule at 423.
-        assert_eq!(at("Idiomas").1, 182.0);
-        assert_eq!(at("Idiomas").2, 399);
-        assert_eq!(at("Legenda").1, 1352.0);
-        assert_eq!(at("Áudio preferido").2, 480);
-        assert_eq!(at("Qualidade de imagem").2, 781);
-        assert_eq!((at("Tamanho").1, at("Tamanho").2), (1350.0, 480));
-        let rules: Vec<i32> = items
-            .iter()
-            .filter_map(|i| match i {
-                DrawItem::Shape(s) if s.rect.h == 1 && s.rect.w == 1030 => Some(s.rect.y),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(rules, [423, 516, 724, 817, 911, 423, 516, 724, 817]);
-        // The active choice is white, 2 px under the row's baseline, after a 12 px dot; the
-        // others are faint; the last choice ends at the column's right edge.
-        let ligada = at("Ligada");
-        assert_eq!((ligada.2, ligada.3), (783, white(1.0)));
-        let desligada = at("Desligada");
-        assert_eq!((desligada.2, desligada.3), (781, white(FAINT)));
-        let width = desligada.0.chars().count() as f32 * 17.0;
-        assert!((desligada.1 + width - 1210.0).abs() < 0.01);
+        // Columns of 600, 690 and the rest at 180, 880 and 1670; the titles 2 px in.
+        assert_eq!(at("Imagem").1, 182.0);
+        assert_eq!(at("Movimento").1, 882.0);
+        assert_eq!(at("Idiomas").1, 1672.0);
+        assert_eq!(at("Imagem").2, at("Movimento").2);
+        // The image ladder: the steps passed soft, "Redesenhada" white with the kinds under it,
+        // "Anime" on.
+        assert_eq!(at("Original").3, white(SOFT));
+        assert_eq!(at("Redesenhada").3, white(1.0));
+        assert_eq!(at("Anime").3, white(1.0));
+        assert_eq!(at("Automática").3, white(FAINT));
+        assert!(at("Anime").2 > at("Redesenhada").2);
+        // Motion asks for "Completa", which the engine refuses: "Câmera" runs and "Completa"
+        // is struck through.
+        assert_eq!(at("Câmera").3, white(1.0));
+        let full = at("Completa");
+        assert_eq!(full.3, white(0.26));
         assert!(items.iter().any(|i| matches!(i, DrawItem::Shape(s)
-            if s.rect.w == 12 && s.rect.h == 12 && s.rect.y == 766
-                && s.rect.x as f32 == ligada.1 - 26.0)));
-        // Languages: numbered, in order, all white.
-        let names: Vec<_> = t
+            if s.color_a == white(0.66) && s.rect.x as f32 <= full.1 + 1.0
+                && (s.rect.y - full.2).abs() < 30)));
+        // A rule over every row: two in each mode's column, seven in the third.
+        let rules = items
             .iter()
-            .filter(|r| r.2 == 480 && r.1 > 600.0 && r.1 < 1210.0)
-            .map(|r| r.0.as_str())
-            .collect();
-        assert_eq!(names, ["Japonês", "Português", "Inglês"]);
-        assert_eq!(at("1").2, 470);
-        // Every choice answers at its center, and between them the panel keeps the click.
-        let center = |action: Action| {
-            let r = hits.iter().rev().find(|h| h.action == action).unwrap().rect;
-            (r.x as f32 + r.w as f32 / 2.0, r.y as f32 + r.h as f32 / 2.0)
-        };
-        for action in [
-            Action::Setting(Key::AudioLang, Some(1)),
-            Action::Setting(Key::SubLang, Some(0)),
-            Action::Setting(Key::ImageQuality, Some(1)),
-            Action::Setting(Key::ImageDeband, Some(0)),
-            Action::Setting(Key::Hwdec, Some(1)),
-            Action::Setting(Key::SubSize, Some(2)),
-            Action::Setting(Key::SubPosition, Some(1)),
-            Action::Setting(Key::AutoplayNext, Some(1)),
-            Action::Setting(Key::Resume, Some(0)),
-            Action::Setting(Key::Resume, None),
-            Action::Settings,
-        ] {
-            let (x, y) = center(action);
-            assert_eq!(
-                hit(&hits, x, y).map(|h| h.action),
-                Some(action),
-                "{action:?}"
-            );
-        }
-        assert_eq!(
-            hit(&hits, 1280.0, 600.0).map(|h| h.action),
-            Some(Action::Inside)
+            .filter(|i| matches!(i, DrawItem::Shape(s) if s.rect.h == 1 && s.color_a == white(0.16)))
+            .count();
+        assert_eq!(rules, 2 + 2 + 6);
+        answers(
+            &hits,
+            &[
+                Action::Setting(Key::ImageQuality, Some(0)),
+                Action::Setting(Key::ImageQuality, Some(2)),
+                Action::Setting(Key::ImageNeural, Some(1)),
+                Action::Setting(Key::ImageNeural, Some(3)),
+                Action::Setting(Key::ImageEdgeUpscale, Some(0)),
+                Action::Setting(Key::Hwdec, Some(1)),
+                Action::Setting(Key::Interp, Some(0)),
+                Action::Setting(Key::Interp, Some(3)),
+                Action::Setting(Key::Pacing, Some(1)),
+                Action::Setting(Key::CadenceDedup, Some(1)),
+                Action::Setting(Key::AudioLang, Some(1)),
+                Action::Setting(Key::SubLang, Some(0)),
+                Action::Setting(Key::SubSize, Some(2)),
+                Action::Setting(Key::SubPosition, Some(1)),
+                Action::Setting(Key::AutoplayNext, Some(1)),
+                Action::Setting(Key::Resume, Some(0)),
+                Action::Setting(Key::Resume, None),
+                Action::Settings,
+            ],
         );
-        assert_eq!(
-            hit(&hits, 1280.0, 200.0).map(|h| h.action),
-            Some(Action::ClosePanel)
-        );
-        // The veil, the gear underlined, and the clock gone as under the other panels.
+        // Between the columns the panel keeps the click; above it the click closes.
+        assert_eq!(hit(&hits, 830.0, 600.0).map(|h| h.action), Some(Action::Inside));
+        assert_eq!(hit(&hits, 1280.0, 200.0).map(|h| h.action), Some(Action::ClosePanel));
         assert!(matches!(&items[0], DrawItem::Shape(s) if s.rect.w == 2560 && s.rect.h == 1440));
         assert!(!t.iter().any(|r| r.0.contains("termina")));
     }
@@ -2607,7 +2335,7 @@ mod tests {
         let t = texts(&items);
         let color = |name: &str| t.iter().find(|r| r.0 == name).unwrap().3;
         assert_eq!(color("Nunca"), white(SOFT));
-        assert_eq!(color("Desligada"), white(FAINT));
+        assert_eq!(color("Ligada"), white(FAINT));
         assert_eq!(color("Espanhol"), white(FAINT));
         // Only ranked languages get a number: "1" and "2" twice (audio has three).
         assert_eq!(t.iter().filter(|r| r.0 == "3").count(), 1);
@@ -2615,6 +2343,15 @@ mod tests {
             hits.iter()
                 .any(|h| h.action == Action::Setting(Key::SubLang, Some(2)))
         );
+        // A step of a ladder brightens under the mouse too.
+        let r = hits
+            .iter()
+            .find(|h| h.action == Action::Setting(Key::ImageQuality, Some(1)))
+            .unwrap()
+            .rect;
+        state.hover = Some((r.x as f32 + 5.0, r.y as f32 + 5.0));
+        let (items, _) = layout(&state, &data, (2560, 1440), &mut fixed);
+        assert_eq!(texts(&items).iter().find(|r| r.0 == "Básica").unwrap().3, white(DIM));
     }
 
     #[test]
@@ -2635,19 +2372,110 @@ mod tests {
     }
 
     #[test]
-    fn the_settings_panel_fits_a_narrow_screen() {
-        let (state, data, _) = crate::ui::Screen::Config.fixture((1280, 1024)).unwrap();
-        let (items, hits) = layout(&state, &data, (1280, 1024), &mut fixed);
-        for item in &items {
-            if let DrawItem::Text { x, text, style, .. } = item {
-                let right = x + fixed(style, text, 0.0);
-                assert!(*x >= 0.0 && right <= 1280.5, "{text} {x} {right}");
+    fn the_settings_panel_fits_a_narrow_screen_and_scrolls_to_its_last_row() {
+        let size = (1280, 1024);
+        let (mut state, data, _) = crate::ui::Screen::Config.fixture(size).unwrap();
+        let inside = |items: &[DrawItem]| {
+            for item in items {
+                if let DrawItem::Text { x, text, style, .. } = item {
+                    let right = x + fixed(style, text, 0.0);
+                    assert!(*x >= 0.0 && right <= 1280.5, "{text} {x} {right}");
+                }
+            }
+        };
+        let (items, hits) = layout(&state, &data, size, &mut fixed);
+        inside(&items);
+        // Two columns: the image beside motion.
+        let t = texts(&items);
+        let at = |name: &str| t.iter().find(|r| r.0 == name).unwrap().clone();
+        assert_eq!(at("Imagem").2, at("Movimento").2);
+        assert!(at("Movimento").1 > 600.0);
+        let resume = Action::Setting(Key::Resume, Some(1));
+        let Some(max) = scroll_room(&hits, None) else {
+            return answers(&hits, &[resume]);
+        };
+        // Scrolled to its end, the last row answers and nothing passes the bar.
+        state.scroll = max;
+        let (items, hits) = layout(&state, &data, size, &mut fixed);
+        inside(&items);
+        answers(&hits, &[resume]);
+        let window = hits.iter().find(|h| matches!(h.action, Action::Scroll(_))).unwrap().rect;
+        let names = ["Retomar de onde parou", "Próximo episódio automático", "Ligado", "Desligado"];
+        for r in texts(&items).iter().filter(|r| names.contains(&r.0.as_str())) {
+            assert!(r.2 <= window.y + window.h as i32, "{r:?} passes the window");
+        }
+    }
+
+    #[test]
+    fn a_tall_window_shows_one_section_under_the_line_of_section_names() {
+        let size = (1080, 1920);
+        let (mut state, data, _) = crate::ui::Screen::Config.fixture(size).unwrap();
+        let (items, hits) = layout(&state, &data, size, &mut fixed);
+        let t = texts(&items);
+        let has = |t: &[(String, f32, i32, u32)], name: &str| t.iter().any(|r| r.0 == name);
+        // "Imagem" open: its ladder shows, motion's does not, and the open name is white.
+        assert!(has(&t, "Redesenhada") && !has(&t, "Câmera"));
+        assert_eq!(t.iter().find(|r| r.0 == "Imagem").unwrap().3, white(1.0));
+        assert_eq!(t.iter().find(|r| r.0 == "Movimento").unwrap().3, white(FAINT));
+        answers(&hits, &[Action::Section(1), Action::Section(4)]);
+        state.section = 1;
+        let (items, hits) = layout(&state, &data, size, &mut fixed);
+        let t = texts(&items);
+        assert!(has(&t, "Câmera") && !has(&t, "Redesenhada"));
+        answers(&hits, &[Action::Setting(Key::Interp, Some(1)), Action::Setting(Key::Pacing, Some(0))]);
+    }
+
+    #[test]
+    fn a_scrolled_panel_leaves_out_cut_rows_and_fades_the_rows_near_its_edges() {
+        let size = (640, 360);
+        let (mut state, data, _) = crate::ui::Screen::Config.fixture(size).unwrap();
+        let (_, hits) = layout(&state, &data, size, &mut fixed);
+        let max = scroll_room(&hits, None).expect("the image section passes a 360-line window");
+        let window = hits
+            .iter()
+            .find(|h| matches!(h.action, Action::Scroll(_)))
+            .unwrap()
+            .rect;
+        let (top, bottom) = (window.y, window.y + window.h as i32);
+        for scroll in [0.0, max / 2.0, max] {
+            state.scroll = scroll;
+            let (items, _) = layout(&state, &data, size, &mut fixed);
+            let ladder: Vec<_> = texts(&items)
+                .into_iter()
+                .filter(|r| choice_names(Key::ImageQuality).contains(&r.0.as_str()))
+                .collect();
+            assert!(!ladder.is_empty(), "{scroll}");
+            for r in &ladder {
+                assert!(r.2 >= top && r.2 <= bottom, "{} at {} in {top}..{bottom}", r.0, r.2);
+            }
+            // A step in the outer half of a fade has at most half its ink (28 px fades here).
+            for r in &ladder {
+                let edge = if scroll > 0.0 { (bottom - r.2).min(r.2 - top) } else { bottom - r.2 };
+                if edge < 14 && (scroll < max || r.2 - top < 14) {
+                    assert!(r.3 >> 24 <= 128, "{r:?} {edge}");
+                }
             }
         }
-        assert!(
-            hits.iter()
-                .any(|h| h.action == Action::Setting(Key::Resume, Some(1)) && h.rect.x < 1280)
-        );
+    }
+
+    #[test]
+    fn the_tall_track_sheet_and_information_open_one_tab_at_a_time() {
+        let size = (1080, 1920);
+        let (mut state, data, _) = crate::ui::Screen::Faixas.fixture(size).unwrap();
+        let (items, hits) = layout(&state, &data, size, &mut fixed);
+        let t = texts(&items);
+        assert_eq!(t.iter().find(|r| r.0 == "Legenda").unwrap().3, white(1.0));
+        assert_eq!(t.iter().find(|r| r.0 == "Áudio").unwrap().3, white(FAINT));
+        answers(&hits, &[Action::Section(0), Action::Subtitle(None)]);
+        state.section = 0;
+        let (_, hits) = layout(&state, &data, size, &mut fixed);
+        assert!(hits.iter().any(|h| matches!(h.action, Action::Audio(_))));
+        assert!(!hits.iter().any(|h| matches!(h.action, Action::Subtitle(_))));
+        let (state, data, _) = crate::ui::Screen::Info.fixture(size).unwrap();
+        let (items, hits) = layout(&state, &data, size, &mut fixed);
+        let first = &data.info[0];
+        assert!(texts(&items).iter().any(|r| r.0 == first.value));
+        answers(&hits, &[Action::Section(1)]);
     }
 
     #[test]
