@@ -95,6 +95,13 @@ Sucede `2026-11-22-rede-de-dobro-propria.md` (etapas fechadas, imagem reprovada 
   (10 803 recortes x 3 níveis) em `anime/full-r1lchar/` (`make_pairs.py`/`write_targets.py` com `RPV_FULL=1`,
   sem nível limpo nem recodificação do atual; laço `run-full-data.sh`, log `pilot/logs/full-data.log`), depois
   `lab/nn/configs/R2G.yml` (150 mil passos a partir da R2T2, marcos 75k/120k) pela fila, laço `arm-r2g.sh`.
+  Resultado (24/11): dados em 25 min de CPU (6,1 GB); treino terminou às 17h33 em fatias com tela apagada; rede
+  `pilot/models/R2G-150000.rpvnn` `4a2a4620…`, branch local `pilot/r2g-150k` (23499cc), pacote `bin-r2g`
+  (binário `2f0848fb…`), capturas `caps-g`, tabela `pilot/real/table_g.txt`. Contra o piloto R2F instalado:
+  escurecimento > 8 do traço fraco 1-23% (R2F 3-29%), forte 18-26% (R2F 24-33%; R1L 1-7%); cor do miolo mais perto
+  da fonte (0,2-0,8 contra 0,3-1,2); borda 1:1 um pouco mais larga nas HD (b094 4,49 contra 4,26; R1L 3,95);
+  textura /3 igual (0,885-0,888). Voto 6 (quadro inteiro, g/f/b, chave `blur-diag/page6-key.json`):
+  https://claude.ai/artifact/95GHEWLySaW9iw6LV1aCvr
 - [ ] 4. Exportação int8 e voto às cegas em duas partes. Prova: voto do Pedro.
 - [ ] 5. 🔍 Compilação, capturas reais nas 7 cenas, ritmo nos dois monitores no Hyprland isolado (~0,5 h),
   instalação no lançador "RPV — Dobro (teste)" (cópia de retorno, origem e SHA-256 no handoff).
