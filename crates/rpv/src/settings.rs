@@ -33,10 +33,11 @@ pub enum Key {
     Pacing,
     Interp,
     CadenceDedup,
+    UiLang,
 }
 
 impl Key {
-    pub const ALL: [Key; 20] = [
+    pub const ALL: [Key; 21] = [
         Key::AudioLang,
         Key::SubLang,
         Key::ImageQuality,
@@ -57,6 +58,7 @@ impl Key {
         Key::Pacing,
         Key::Interp,
         Key::CadenceDedup,
+        Key::UiLang,
     ];
 
     /// The key as written in the file.
@@ -82,6 +84,7 @@ impl Key {
             Key::Pacing => "pacing",
             Key::Interp => "interp",
             Key::CadenceDedup => "cadence-dedup",
+            Key::UiLang => "ui-lang",
         }
     }
 
@@ -160,6 +163,8 @@ pub struct Settings {
     /// `auto`: drop the repeated picture of 24 fps material stored at ~29.97 and re-time the
     /// rest; file only, outside the panel.
     pub cadence_dedup: bool,
+    /// The interface language; `None` (`auto`) follows the desktop's.
+    pub ui_lang: Option<crate::ui::UiLang>,
 }
 
 impl Default for Settings {
@@ -186,6 +191,7 @@ impl Default for Settings {
             pacing: crate::pacing::Mode::Auto,
             interp: crate::interp::Mode::Steady,
             cadence_dedup: false,
+            ui_lang: None,
         }
     }
 }
@@ -303,6 +309,14 @@ impl Settings {
                         crate::interp::Mode::parse(&value.to_ascii_lowercase()).unwrap_or(s.interp)
                 }
                 Key::CadenceDedup => s.cadence_dedup = auto(value).unwrap_or(s.cadence_dedup),
+                Key::UiLang => {
+                    let value = value.to_ascii_lowercase();
+                    if value == "auto" {
+                        s.ui_lang = None;
+                    } else if let Some(lang) = crate::ui::UiLang::parse(&value) {
+                        s.ui_lang = Some(lang);
+                    }
+                }
             }
         }
         s
@@ -354,6 +368,7 @@ impl Settings {
             .into(),
             Key::Interp => self.interp.name().into(),
             Key::CadenceDedup => if self.cadence_dedup { "auto" } else { "off" }.into(),
+            Key::UiLang => self.ui_lang.map_or("auto", |l| l.code()).into(),
         }
     }
 
@@ -362,7 +377,7 @@ impl Settings {
         match key {
             Key::AudioLang | Key::SubLang => 0,
             Key::SubSize | Key::ImageDeband => 3,
-            Key::Interp | Key::ImageNeural => 4,
+            Key::Interp | Key::ImageNeural | Key::UiLang => 4,
             Key::ImageQuality => IMAGE_STEPS,
             _ => 2,
         }
@@ -404,6 +419,7 @@ impl Settings {
             Key::Pacing => usize::from(self.pacing != crate::pacing::Mode::Auto),
             Key::Interp => INTERP.iter().position(|m| *m == self.interp).unwrap_or(0),
             Key::CadenceDedup => off(self.cadence_dedup),
+            Key::UiLang => self.ui_lang.unwrap_or_else(crate::ui::UiLang::from_env) as usize,
         }
     }
 
@@ -461,6 +477,7 @@ impl Settings {
             }
             Key::Interp => self.interp = INTERP[index],
             Key::CadenceDedup => self.cadence_dedup = on,
+            Key::UiLang => self.ui_lang = Some(crate::ui::UiLang::ALL[index]),
         }
     }
 
@@ -519,7 +536,8 @@ impl Settings {
 /// name (`pob`, `pt` and `por` are all Português), or the code when the player has no name.
 pub fn group(code: &str) -> String {
     let code = code.trim().to_lowercase();
-    crate::ui::data::language_name(&code)
+    // The Portuguese name is only the grouping's identity: it does not follow the interface.
+    crate::ui::data::language_name(&code, crate::ui::UiLang::Pt)
         .unwrap_or_else(|| crate::tracks::canonical(&code).to_owned())
 }
 
@@ -879,7 +897,11 @@ mod tests {
         assert_eq!(s.image_neural, NeuralKey::Auto);
         s.choose(Key::ImageNeural, 2);
         s.choose(Key::ImageQuality, 4);
-        assert_eq!(s.image_neural, NeuralKey::Anime, "Redrawn keeps the chosen kind");
+        assert_eq!(
+            s.image_neural,
+            NeuralKey::Anime,
+            "Redrawn keeps the chosen kind"
+        );
         s.choose(Key::ImageQuality, 1);
         assert!(s.image_quality && !s.image_deband && s.image_neural == NeuralKey::Off);
         s.choose(Key::ImageQuality, 0);
@@ -1132,6 +1154,33 @@ mod tests {
             assert_eq!(read.interp, want);
         }
         assert_eq!(Settings::parse("interp=off").interp, Mode::Off);
+    }
+
+    #[test]
+    fn the_interface_language_is_auto_until_chosen_and_round_trips() {
+        use crate::ui::UiLang;
+        assert_eq!(Settings::default().ui_lang, None);
+        assert_eq!(Settings::default().value(Key::UiLang), "auto");
+        for lang in UiLang::ALL {
+            let mut s = Settings::default();
+            s.choose(Key::UiLang, lang as usize);
+            assert_eq!(s.ui_lang, Some(lang));
+            assert_eq!(s.active(Key::UiLang), lang as usize);
+            let read = Settings::parse(&format!("ui-lang = {}", s.value(Key::UiLang)));
+            assert_eq!(read.ui_lang, Some(lang));
+        }
+        assert_eq!(Settings::parse("ui-lang=ja\nui-lang=auto").ui_lang, None);
+        assert_eq!(Settings::parse("ui-lang=JA").ui_lang, Some(UiLang::Ja));
+        // An unknown value leaves what was there.
+        assert_eq!(
+            Settings::parse("ui-lang=ja\nui-lang=klingon").ui_lang,
+            Some(UiLang::Ja)
+        );
+        let text = rewrite("hwdec=auto\n", &[(Key::UiLang, "en".into())]);
+        assert_eq!(text, "hwdec=auto\nui-lang=en\n");
+        // The grouping of language codes does not change with the interface.
+        assert_eq!(group("pob"), group("por"));
+        assert_eq!(promote(&["eng".into(), "pt".into()], "pob"), ["pt", "eng"]);
     }
 
     #[test]

@@ -9,9 +9,10 @@
 use super::data::{InfoRow, LanguageChoice, SettingsView, TrackItem, UiState};
 use super::draw::{Shape, TextStyle, rgba, white};
 use super::layout::{
-    Action, Class, DIM, DrawItem, EDGE, FAINT, FLOOR_PRIMARY, FLOOR_TARGET, HitRect, Measure, Page, SOFT,
-    baseline_in, choice_names, fit, wrap_parts,
+    Action, Class, DIM, DrawItem, EDGE, FAINT, FLOOR_PRIMARY, FLOOR_TARGET, HitRect, Measure, Page,
+    SOFT, baseline_in, choice_names, fit, wrap_parts,
 };
+use super::text::Msg;
 use crate::settings::Key;
 
 /// Rows of a panel seen through a window of the screen, `top` to `bottom`. Each row is drawn
@@ -194,7 +195,12 @@ fn moved(item: DrawItem, dy: i32, alpha: f32) -> DrawItem {
 
 /// A round dot of `side` pixels centered on `(x, y)`.
 fn dot(p: &mut Page, x: f32, y: f32, side: f32, color: u32) {
-    let rect = p.rect(x - side / 2.0, y - side / 2.0, x + side / 2.0, y + side / 2.0);
+    let rect = p.rect(
+        x - side / 2.0,
+        y - side / 2.0,
+        x + side / 2.0,
+        y + side / 2.0,
+    );
     p.shape(Shape::solid(rect, rect.w.min(rect.h) as f32 / 2.0, color));
 }
 
@@ -238,7 +244,8 @@ impl Names {
             .iter()
             .enumerate()
             .map(|(i, name)| {
-                let width = measure(&self.style, name, 0.0) + if Some(i) == active { mark } else { 0.0 };
+                let width =
+                    measure(&self.style, name, 0.0) + if Some(i) == active { mark } else { 0.0 };
                 if x > left && x + width > right {
                     (x, line) = (left, line + 1);
                 }
@@ -282,7 +289,13 @@ impl Names {
             let mut text_x = x;
             let alpha = if Some(i) == active {
                 let bottom = baseline - self.lift;
-                dot(p, x + self.dot / 2.0, bottom - self.dot / 2.0, self.dot, white(1.0));
+                dot(
+                    p,
+                    x + self.dot / 2.0,
+                    bottom - self.dot / 2.0,
+                    self.dot,
+                    white(1.0),
+                );
                 text_x += 2.0 * self.dot + 2.0 * p.density();
                 1.0
             } else if hovered(state, rect) {
@@ -296,7 +309,10 @@ impl Names {
             };
             p.text(style, name, text_x, baseline, 0.0);
             // The line is at least a click target tall; the gap splits between neighbours.
-            p.hits.push(HitRect { rect, action: action(i) });
+            p.hits.push(HitRect {
+                rect,
+                action: action(i),
+            });
         }
         (last, top + self.height(lines))
     }
@@ -314,46 +330,47 @@ enum Block {
     /// The steps of a mode, one choice of `Key`.
     Ladder(Key),
     /// An `.op` row: the setting's name and its choices.
-    Op(Key, &'static str),
+    Op(Key, Msg),
 }
 
 /// Variant C's sections in their order: modes first.
-const SECTIONS: [(&str, &[Block]); 5] = [
+const SECTIONS: [(Msg, &[Block]); 5] = [
     (
-        "Imagem",
+        Msg::Picture,
         &[
             Block::Ladder(Key::ImageQuality),
-            Block::Op(Key::ImageEdgeUpscale, "Ampliação de contorno"),
-            Block::Op(Key::Hwdec, "Decodificar pela placa"),
+            Block::Op(Key::ImageEdgeUpscale, Msg::EdgeUpscaling),
+            Block::Op(Key::Hwdec, Msg::HardwareDecoding),
         ],
     ),
     (
-        "Movimento",
+        Msg::Motion,
         &[
             Block::Ladder(Key::Interp),
-            Block::Op(Key::Pacing, "Ritmo"),
-            Block::Op(Key::CadenceDedup, "Remover quadros repetidos"),
+            Block::Op(Key::Pacing, Msg::Pacing),
+            Block::Op(Key::CadenceDedup, Msg::DropRepeated),
         ],
     ),
     (
-        "Idiomas",
+        Msg::Languages,
         &[
-            Block::Op(Key::AudioLang, "Áudio preferido"),
-            Block::Op(Key::SubLang, "Legenda preferida"),
+            Block::Op(Key::UiLang, Msg::UiLanguage),
+            Block::Op(Key::AudioLang, Msg::PreferredAudio),
+            Block::Op(Key::SubLang, Msg::PreferredSubtitles),
         ],
     ),
     (
-        "Legenda",
+        Msg::Subtitles,
         &[
-            Block::Op(Key::SubSize, "Tamanho"),
-            Block::Op(Key::SubPosition, "Posição"),
+            Block::Op(Key::SubSize, Msg::Size),
+            Block::Op(Key::SubPosition, Msg::Position),
         ],
     ),
     (
-        "Reprodução",
+        Msg::Playback,
         &[
-            Block::Op(Key::AutoplayNext, "Próximo episódio automático"),
-            Block::Op(Key::Resume, "Retomar de onde parou"),
+            Block::Op(Key::AutoplayNext, Msg::Autoplay),
+            Block::Op(Key::Resume, Msg::Resume),
         ],
     ),
 ];
@@ -383,7 +400,9 @@ impl Cfg {
             name: p.style_min(31.0, FLOOR_PRIMARY, 400.0, white(DIM)),
             choice: p.style_min(27.0, FLOOR_PRIMARY, 400.0, white(FAINT)),
             rank: p.style(18.0, 400.0, white(SOFT)),
-            word: p.style_min(58.0, FLOOR_PRIMARY, 360.0, white(1.0)).opsz(72.0),
+            word: p
+                .style_min(58.0, FLOOR_PRIMARY, 360.0, white(1.0))
+                .opsz(72.0),
             pad: p.f(17.0, 6.0),
             row_gap: p.f(8.0, 4.0),
             kinds: Names {
@@ -427,7 +446,7 @@ pub(super) fn settings(p: &mut Page, state: &UiState, view: &SettingsView, measu
             lift: 0.06 * secs.size,
             style: secs,
         };
-        let titles = SECTIONS.map(|(name, _)| name);
+        let titles = SECTIONS.map(|(name, _)| name.text(p.lang));
         let lines = names
             .flow(p, &titles, Some(open), (edge, edge + width), measure)
             .last()
@@ -458,7 +477,11 @@ pub(super) fn settings(p: &mut Page, state: &UiState, view: &SettingsView, measu
         let columns = vec![
             (left, a, vec![0]),
             (left + a + gap, b, vec![1]),
-            (left + a + b + 2.0 * gap, width - a - b - 2.0 * gap, vec![2, 3, 4]),
+            (
+                left + a + b + 2.0 * gap,
+                width - a - b - 2.0 * gap,
+                vec![2, 3, 4],
+            ),
         ];
         (columns, (318.0 * u).max(start), true)
     } else {
@@ -484,17 +507,34 @@ pub(super) fn settings(p: &mut Page, state: &UiState, view: &SettingsView, measu
                 }
                 let line = 1.2 * cfg.head.size;
                 let baseline = baseline_in(y, line, cfg.head.size);
-                p.text(cfg.head, title, x + 2.0 * u, baseline, 0.0);
+                p.text(cfg.head, title.text(p.lang), x + 2.0 * u, baseline, 0.0);
                 rows.end(p, y, baseline, y + line);
                 y += line + p.f(18.0, 6.0);
             }
             for block in blocks.iter() {
                 y = match *block {
-                    Block::Ladder(key) => {
-                        ladder(p, &mut rows, state, view, &cfg, key, (*x, *width, y), measure)
-                    }
+                    Block::Ladder(key) => ladder(
+                        p,
+                        &mut rows,
+                        state,
+                        view,
+                        &cfg,
+                        key,
+                        (*x, *width, y),
+                        measure,
+                    ),
                     Block::Op(key, name) => {
-                        op(p, &mut rows, state, view, &cfg, (key, name), (*x, *width, y), measure)
+                        let name = name.text(p.lang);
+                        op(
+                            p,
+                            &mut rows,
+                            state,
+                            view,
+                            &cfg,
+                            (key, name),
+                            (*x, *width, y),
+                            measure,
+                        )
                     }
                 };
             }
@@ -524,7 +564,7 @@ fn ladder(
         Ahead,
         Refused,
     }
-    let names = choice_names(key);
+    let names = choice_names(key, p.lang);
     let refused = key == Key::Interp && view.full_refused;
     let mut active = view.values.active(key);
     if refused && active == FULL_MOTION {
@@ -564,7 +604,11 @@ fn ladder(
                     at += 2.0 * dash;
                 }
             } else {
-                let color = if step == Step::Ahead { white(0.30) } else { white(1.0) };
+                let color = if step == Step::Ahead {
+                    white(0.30)
+                } else {
+                    white(1.0)
+                };
                 p.fill(l, from, r, center, color);
             }
         }
@@ -603,7 +647,13 @@ fn ladder(
             let thick = (3.0 * lk).max(1.5 * d);
             let mid = baseline - 0.25 * style.size;
             let right = word_x + measure(&style, name, 0.0);
-            p.fill(word_x, mid - thick / 2.0, right, mid + thick / 2.0, white(0.66));
+            p.fill(
+                word_x,
+                mid - thick / 2.0,
+                right,
+                mid + thick / 2.0,
+                white(0.66),
+            );
         }
         p.hits.push(HitRect {
             rect: area,
@@ -613,7 +663,7 @@ fn ladder(
         y += line;
         if key == Key::ImageQuality && i == REDRAWN && step == Step::Active {
             // `.kind`: the network's kinds; "Desligada" is the steps above.
-            let kinds = &choice_names(Key::ImageNeural)[1..];
+            let kinds = &choice_names(Key::ImageNeural, p.lang)[1..];
             let on = view.values.active(Key::ImageNeural).checked_sub(1);
             let (baseline, bottom) = cfg.kinds.draw(
                 p,
@@ -687,13 +737,22 @@ fn op(
                 .collect()
         }
         None => {
-            let active = view.values.active(key);
-            choice_names(key)
+            // The language row shows the language the interface speaks, whatever set it.
+            let active = if key == Key::UiLang {
+                p.lang as usize
+            } else {
+                view.values.active(key)
+            };
+            choice_names(key, p.lang)
                 .iter()
                 .enumerate()
                 .map(|(i, c)| {
                     let on = i == active;
-                    let mark = if on { 2.0 * dot_side + 2.0 * p.density() } else { 0.0 };
+                    let mark = if on {
+                        2.0 * dot_side + 2.0 * p.density()
+                    } else {
+                        0.0
+                    };
                     (c.to_string(), mark, on.then_some(1.0))
                 })
                 .collect()
@@ -731,10 +790,22 @@ fn op(
         if languages.is_none() && *mark > 0.0 {
             // `span.on::before`: the dot sits .07 em over the baseline.
             let dot_bottom = choices_baseline - 0.07 * size;
-            dot(p, cx + dot_side / 2.0, dot_bottom - dot_side / 2.0, dot_side, white(1.0));
+            dot(
+                p,
+                cx + dot_side / 2.0,
+                dot_bottom - dot_side / 2.0,
+                dot_side,
+                white(1.0),
+            );
         }
         if let Some(Some(rank)) = ranks.get(i) {
-            p.text(cfg.rank, rank, cx, choices_baseline - 8.0 * size / 27.0, 0.0);
+            p.text(
+                cfg.rank,
+                rank,
+                cx,
+                choices_baseline - 8.0 * size / 27.0,
+                0.0,
+            );
         }
         let style = TextStyle {
             color: white(alpha),
@@ -748,7 +819,13 @@ fn op(
         cx += width + gap;
     }
     if languages.is_none() {
-        let area = p.rect(x, top, name_right, split);
+        // A short name ("Size", "位置") still makes a whole target.
+        let area = p.rect(
+            x,
+            top,
+            name_right.max(x + FLOOR_TARGET * p.density()),
+            split,
+        );
         p.hits.push(HitRect {
             rect: area,
             action: Action::Setting(key, None),
@@ -787,7 +864,9 @@ pub(super) fn tracks_one(
     let gap = p.f(44.0, 10.0);
     let detail_gap = p.f(6.0, 1.0);
     let mark = p.f(18.0, 6.0);
-    let name_style = p.style_min(84.0, FLOOR_PRIMARY, 350.0, white(FAINT)).opsz(72.0);
+    let name_style = p
+        .style_min(84.0, FLOOR_PRIMARY, 350.0, white(FAINT))
+        .opsz(72.0);
     let detail_style = p.style(34.0, 400.0, white(FAINT));
     let open = usize::from(state.section).min(columns.len() - 1);
     let (_, items, audio) = columns[open];
@@ -799,8 +878,8 @@ pub(super) fn tracks_one(
                 0.0
             }
     };
-    let list: f32 = items.iter().map(entry).sum::<f32>()
-        + gap * items.len().saturating_sub(1) as f32;
+    let list: f32 =
+        items.iter().map(entry).sum::<f32>() + gap * items.len().saturating_sub(1) as f32;
     let height = head.size + below_tabs + list;
     let (header, bar) = (p.header, p.bar_top());
     let top = (header + (bar - header - height) / 2.0).max(header + p.f(40.0, 16.0));
@@ -815,7 +894,12 @@ pub(super) fn tracks_one(
     for (i, (name, _, _)) in columns.iter().enumerate() {
         let width = measure(&head, name, 0.0);
         let pad = ((FLOOR_TARGET * density - head.size) / 2.0).max(0.0);
-        let rect = p.rect(x - tab_gap / 2.0, top - pad, x + width + tab_gap / 2.0, top + head.size + pad);
+        let rect = p.rect(
+            x - tab_gap / 2.0,
+            top - pad,
+            x + width + tab_gap / 2.0,
+            top + head.size + pad,
+        );
         let alpha = if i == open {
             dot(
                 p,
@@ -830,8 +914,20 @@ pub(super) fn tracks_one(
         } else {
             FAINT
         };
-        p.text(TextStyle { color: white(alpha), ..head }, name, x, baseline, 0.0);
-        p.hits.push(HitRect { rect, action: Action::Section(i as u8) });
+        p.text(
+            TextStyle {
+                color: white(alpha),
+                ..head
+            },
+            name,
+            x,
+            baseline,
+            0.0,
+        );
+        p.hits.push(HitRect {
+            rect,
+            action: Action::Section(i as u8),
+        });
         x += width + tab_gap;
     }
     let list_top = top + head.size + below_tabs;
@@ -856,12 +952,18 @@ pub(super) fn tracks_one(
             let at = y + name_style.size * 0.452 + 0.01 * name_style.size + mark / 2.0;
             dot(p, left - dot_x + mark / 2.0, at, mark, white(1.0));
         }
-        let style = TextStyle { color: white(name_alpha), ..name_style };
+        let style = TextStyle {
+            color: white(name_alpha),
+            ..name_style
+        };
         let name = fit(&item.name, &style, right - left, measure);
         let mut baseline = baseline_in(y, 1.02 * style.size, style.size);
         p.text(style, &name, left, baseline, 0.0);
         if let Some(detail) = &item.detail {
-            let style = TextStyle { color: white(detail_alpha), ..detail_style };
+            let style = TextStyle {
+                color: white(detail_alpha),
+                ..detail_style
+            };
             let detail = fit(detail, &style, right - left, measure);
             let line_top = y + 1.02 * name_style.size + detail_gap;
             baseline = baseline_in(line_top, 1.3 * style.size, style.size);
@@ -930,7 +1032,13 @@ pub(super) fn info_one(p: &mut Page, state: &UiState, rows: &[InfoRow], measure:
     );
     let y = names_bottom + below;
     let value = fit(&row.value, &value_style, right - left, measure);
-    p.text(value_style, &value, left, baseline_in(y, line, value_style.size), 0.0);
+    p.text(
+        value_style,
+        &value,
+        left,
+        baseline_in(y, line, value_style.size),
+        0.0,
+    );
     for (n, text) in detail.iter().enumerate() {
         let line_top = y + line + p.v(4.0) + small_line * n as f32;
         let baseline = baseline_in(line_top, small_line, detail_style.size);

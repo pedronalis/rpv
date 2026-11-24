@@ -18,7 +18,7 @@ pub use data::{
 pub use draw::Fonts;
 pub use episode::Episode;
 pub use layout::{Action, DrawItem, HitRect, layout};
-pub use text::UiLang;
+pub use text::{Msg, UiLang};
 
 /// The interface drawn over one screen: OSD words and the areas a click acts on.
 pub fn draw(
@@ -153,16 +153,14 @@ impl Screen {
             detail: Some(detail.into()),
             active,
         };
-        let row = |label: &str, value: &str, detail: Option<&str>| InfoRow {
-            label: label.into(),
-            value: value.into(),
-            detail: detail.map(Into::into),
-        };
+        let named = |code: &str| data::language_name(code, lang).unwrap_or_default();
         let (serie, titulo) = match lang {
             UiLang::Ja => ("ぼくらの", "現実"),
             UiLang::Zh => ("我们的", "现实"),
-            UiLang::Pt | UiLang::En => ("Bokurano", "Realidade"),
+            UiLang::En => ("Bokurano", "Reality"),
+            UiLang::Pt => ("Bokurano", "Realidade"),
         };
+        let por = Some("por".to_owned());
         let data = UiData {
             episode: Episode {
                 serie: Some(serie.into()),
@@ -172,18 +170,21 @@ impl Screen {
             total: Some(24),
             position,
             duration: Some(1397.0),
-            chapters: [
-                (0.0, "Abertura"),
-                (90.0, "Episódio"),
-                (1307.0, "Encerramento"),
-            ]
-            .into_iter()
-            .map(|(start, name)| Chapter {
-                start,
-                name: name.into(),
-            })
-            .collect(),
-            tracks: "Português · Português".into(),
+            // Chapter names are the file's own data; the fixture's file is named in each language.
+            chapters: [0.0, 90.0, 1307.0]
+                .into_iter()
+                .zip(match lang {
+                    UiLang::Pt => ["Abertura", "Episódio", "Encerramento"],
+                    UiLang::En => ["Opening", "Episode", "Ending"],
+                    UiLang::Zh => ["片头", "正片", "片尾"],
+                    UiLang::Ja => ["オープニング", "本編", "エンディング"],
+                })
+                .map(|(start, name)| Chapter {
+                    start,
+                    name: name.into(),
+                })
+                .collect(),
+            tracks: data::tracks_text(Some((&por, &None)), Some((&por, &None)), lang),
             volume: 65,
             muted: false,
             paused,
@@ -191,44 +192,63 @@ impl Screen {
             fullscreen: true,
             // Bokurano 18's streams, as `track_items` names them.
             audio: vec![
-                track(1, "Português", "Álamo AC3 2.0", true),
-                track(2, "Japonês", "Japonês AC3 2.0", false),
+                track(1, &named("por"), "Álamo AC3 2.0", true),
+                track(2, &named("jpn"), "Japonês AC3 2.0", false),
             ],
             subtitles: vec![
-                track(3, "Português", "Joseph, Hakamatsu & markubex · ASS", true),
-                track(4, "Inglês", "Dekinai · ASS", false),
+                track(3, &named("por"), "Joseph, Hakamatsu & markubex · ASS", true),
+                track(4, &named("eng"), "Dekinai · ASS", false),
                 TrackItem {
                     id: None,
-                    name: "Sem legenda".into(),
+                    name: Msg::NoSubtitles.text(lang).into(),
                     detail: None,
                     active: false,
                 },
             ],
             info: if self == Screen::Info {
-                vec![
-                    row(
-                        "Arquivo",
-                        "Bokurano 18 - Realidade.mkv",
-                        Some("524 MB · 23:17"),
-                    ),
-                    row(
-                        "Vídeo",
-                        "H.264 High 10",
-                        Some("1280×720 · 23,976 quadros/s · decodificado no processador"),
-                    ),
-                    row("Áudio", "AC-3 2.0", Some("48 kHz")),
-                    row("Legenda", "ASS", None),
-                    row("Tela", "2560×1440", Some("165 Hz · SDR")),
-                ]
+                data::info_rows(
+                    &data::MediaFacts {
+                        file_name: "Bokurano 18 - Realidade.mkv".into(),
+                        container: None,
+                        size_bytes: Some(524 * 1024 * 1024),
+                        duration: Some(1397.0),
+                        video: Some(data::VideoFacts {
+                            codec: "H.264 High 10".into(),
+                            width: 1280,
+                            height: 720,
+                            frame_rate: Some(23.976),
+                            bits: None,
+                            color: None,
+                            hardware: Some(false),
+                        }),
+                        audio: Some(data::AudioFacts {
+                            codec: "AC-3".into(),
+                            channels: 2,
+                            sample_rate: 48_000,
+                        }),
+                        subtitle: Some("ASS".into()),
+                        has_subtitles: true,
+                        screen: Some(data::ScreenFacts {
+                            width: 2560,
+                            height: 1440,
+                            refresh_hz: Some(165.0),
+                            hdr: false,
+                            missed: 0,
+                            pace: None,
+                            interp: None,
+                        }),
+                    },
+                    lang,
+                )
             } else {
                 Vec::new()
             },
             settings: (self == Screen::Config).then(|| {
                 // The mockup's choices: Japanese audio first, Portuguese subtitles, image
                 // quality and debanding on, medium subtitles at the bottom.
-                let language = |code: &str, name: &str| LanguageChoice {
+                let language = |code: &str| LanguageChoice {
                     code: code.into(),
-                    name: name.into(),
+                    name: named(code),
                     ranked: true,
                 };
                 let values = crate::settings::Settings {
@@ -255,14 +275,11 @@ impl Screen {
                     // The engine refuses "Completa" and runs the camera mode.
                     interp: crate::interp::Mode::All,
                     cadence_dedup: true,
+                    ui_lang: Some(lang),
                 };
                 SettingsView {
-                    audio: vec![
-                        language("jpn", "Japonês"),
-                        language("por", "Português"),
-                        language("eng", "Inglês"),
-                    ],
-                    subtitle: vec![language("por", "Português"), language("eng", "Inglês")],
+                    audio: vec![language("jpn"), language("por"), language("eng")],
+                    subtitle: vec![language("por"), language("eng")],
                     values,
                     full_refused: true,
                 }
@@ -307,7 +324,11 @@ impl Screen {
             let (_, hits) = layout::layout(&state, &data, screen, &mut |style, text, _| {
                 text.chars().count() as f32 * style.size * 0.5
             });
-            if let Some(band) = hits.iter().find(|h| h.action == Action::Seek).map(|h| h.rect) {
+            if let Some(band) = hits
+                .iter()
+                .find(|h| h.action == Action::Seek)
+                .map(|h| h.rect)
+            {
                 let scale = screen.1 as f32 / 1440.0;
                 let y = if band.y + band.h as i32 >= screen.1 as i32 {
                     screen.1 as f32 - 8.0 * scale
@@ -451,7 +472,11 @@ mod tests {
                 // Variant C's settings draw the ladders' words at 58 px beside four smaller
                 // sizes (1596 rows at 1440 lines on 24 Nov); the panel changes only on a click
                 // or a hover, never while it only plays.
-                let budget = if screen == Screen::Config { budget.max(2048) } else { budget };
+                let budget = if screen == Screen::Config {
+                    budget.max(2048)
+                } else {
+                    budget
+                };
                 assert!(
                     rows <= budget,
                     "{screen:?} {width}x{height}: {rows} atlas rows"

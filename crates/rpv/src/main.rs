@@ -457,11 +457,11 @@ fn black_frame() -> rpv::playback::Frame {
 }
 
 /// The file the system's picker chooses; `None` when it is closed without one.
-fn pick_file() -> Option<std::path::PathBuf> {
+fn pick_file(title: &str) -> Option<std::path::PathBuf> {
     // shortcut: zenity as the file picker; switch to the FileChooser portal over D-Bus where
     // zenity is missing.
     let output = std::process::Command::new("zenity")
-        .args(["--file-selection", "--title=Abrir vídeo"])
+        .args(["--file-selection", &format!("--title={title}")])
         .output();
     match output {
         Ok(out) if out.status.success() => {
@@ -810,8 +810,9 @@ impl App {
             return;
         }
         let (send, receive) = std::sync::mpsc::channel();
+        let title = rpv::ui::Msg::OpenFile.text(self.ui_lang);
         std::thread::spawn(move || {
-            let _ = send.send(pick_file());
+            let _ = send.send(pick_file(title));
         });
         let fullscreen = self
             .window
@@ -1299,6 +1300,14 @@ impl App {
                 self.interp.reset();
                 return Ok(());
             }
+            // A choice in the panel wins over `--ui-lang` for the rest of the run.
+            Key::UiLang => {
+                self.ui_lang = self
+                    .settings
+                    .ui_lang
+                    .unwrap_or_else(rpv::ui::UiLang::from_env);
+                return Ok(());
+            }
             // Read where they act: the subtitle placement every frame, the countdown at the
             // end, the saved position when a file opens.
             _ => None,
@@ -1324,7 +1333,8 @@ impl App {
                 let (Some(i), Some(p)) = (choice, &self.playback) else {
                     return;
                 };
-                let view = rpv::ui::SettingsView::new(&self.settings, p.demux.streams());
+                let view =
+                    rpv::ui::SettingsView::new(&self.settings, p.demux.streams(), self.ui_lang);
                 let list = if key == Key::AudioLang {
                     view.audio
                 } else {
@@ -1691,12 +1701,9 @@ impl App {
                     self.rate
                         .picture(rpv::playback::seconds(source.pts(), media.time_base));
                 }
-                let fixture = self
-                    .opts
-                    .ui_test
-                    .and_then(|ui| {
-                        ui.fixture_in((gpu.extent().width, gpu.extent().height), self.ui_lang)
-                    });
+                let fixture = self.opts.ui_test.and_then(|ui| {
+                    ui.fixture_in((gpu.extent().width, gpu.extent().height), self.ui_lang)
+                });
                 let text = self.opts.text_test.clone().unwrap_or_else(|| {
                     if media.rich_subtitles() || fixture.is_some() || self.home.is_some() {
                         String::new()
@@ -1714,7 +1721,7 @@ impl App {
                 let ui_frame = if let Some((state, data, _)) = fixture.clone() {
                     Some(rpv::overlay::UiFrame { state, data })
                 } else if let Some(home) = &self.home {
-                    Some(home_frame(home, self.dragging.as_ref()))
+                    Some(home_frame(home, self.dragging.as_ref(), self.ui_lang))
                 } else if let Some(file) = &self.dragging {
                     Some(rpv::overlay::UiFrame {
                         state: Default::default(),
@@ -1746,11 +1753,16 @@ impl App {
                             },
                         )
                     });
-                    let settings = (self.ui.panel == rpv::ui::Panel::Settings)
-                        .then(|| rpv::ui::SettingsView {
+                    let settings = (self.ui.panel == rpv::ui::Panel::Settings).then(|| {
+                        rpv::ui::SettingsView {
                             full_refused: gpu.full_motion_refused(),
-                            ..rpv::ui::SettingsView::new(&self.settings, media.demux.streams())
-                        });
+                            ..rpv::ui::SettingsView::new(
+                                &self.settings,
+                                media.demux.streams(),
+                                self.ui_lang,
+                            )
+                        }
+                    });
                     let next = self.ui.next.map(|countdown| rpv::ui::NextUp {
                         episode: self
                             .next_file
@@ -1769,6 +1781,7 @@ impl App {
                         (screen.width, screen.height),
                         (now, self.paused),
                         fullscreen,
+                        self.ui_lang,
                     );
                     interface.data.settings = settings;
                     interface.data.next = next;
@@ -1986,7 +1999,7 @@ impl App {
         } else if let Some(home) = &self.home {
             // Nothing open behind the start screen: it draws over a black picture.
             let screen = gpu.extent();
-            let interface = home_frame(home, self.dragging.as_ref());
+            let interface = home_frame(home, self.dragging.as_ref(), self.ui_lang);
             let key = format!(
                 "inicio:{}x{}:{:?}",
                 screen.width, screen.height, interface.data
@@ -2272,6 +2285,7 @@ fn ui_frame(
     screen: (u32, u32),
     (now, paused): (Instant, bool),
     fullscreen: bool,
+    lang: rpv::ui::UiLang,
 ) -> rpv::overlay::UiFrame {
     use rpv::ui::Action;
     let duration = media.duration().map(|d| d.as_secs_f64());
@@ -2326,7 +2340,7 @@ fn ui_frame(
             position,
             duration,
             chapters: file.chapters.clone(),
-            tracks: rpv::ui::data::tracks_text(track(media.audio_index), subtitle),
+            tracks: rpv::ui::data::tracks_text(track(media.audio_index), subtitle, lang),
             volume: (volume * 100.0).round() as u8,
             muted,
             paused,
@@ -2336,31 +2350,37 @@ fn ui_frame(
                 streams,
                 rpv_core::StreamKind::Audio,
                 media.audio_index,
+                lang,
             ),
             subtitles: rpv::ui::data::track_items(
                 streams,
                 rpv_core::StreamKind::Subtitle,
                 shown_subtitle,
+                lang,
             ),
-            info: facts.map_or(Vec::new(), rpv::ui::data::info_rows),
+            info: facts.map_or(Vec::new(), |f| rpv::ui::data::info_rows(f, lang)),
             settings: None,
             next: None,
             home: None,
             dragging: None,
-            // Set for every frame where the frames meet.
-            lang: Default::default(),
-        scale_factor: 1.0,
+            lang,
+            scale_factor: 1.0,
         },
     }
 }
 
 /// The start screen as the interface draws it.
-fn home_frame(home: &Home, dragging: Option<&Option<rpv::ui::Episode>>) -> rpv::overlay::UiFrame {
+fn home_frame(
+    home: &Home,
+    dragging: Option<&Option<rpv::ui::Episode>>,
+    lang: rpv::ui::UiLang,
+) -> rpv::overlay::UiFrame {
     rpv::overlay::UiFrame {
         state: Default::default(),
         data: rpv::ui::UiData {
             home: Some(home.view()),
             dragging: dragging.cloned(),
+            lang,
             ..Default::default()
         },
     }
@@ -2718,7 +2738,10 @@ fn main() -> ExitCode {
         overlay: None,
         overlay_key: String::new(),
         ui_fonts: None,
-        ui_lang: opts.ui_lang.unwrap_or_else(rpv::ui::UiLang::from_env),
+        ui_lang: opts
+            .ui_lang
+            .or(settings.ui_lang)
+            .unwrap_or_else(rpv::ui::UiLang::from_env),
         ui: Default::default(),
         hits: Vec::new(),
         ui_file: None,

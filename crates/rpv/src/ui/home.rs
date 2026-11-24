@@ -15,6 +15,7 @@ use super::icons;
 use super::layout::{
     ASCENT, Action, Class, DIM, FLOOR_PRIMARY, FLOOR_TIME, Measure, Page, SOFT, fit,
 };
+use super::text::Msg;
 
 /// A gradient over the whole breadth of its rectangle.
 const FULL: &[(f32, f32)] = &[(0.0, 1.0), (1.0, 1.0)];
@@ -89,10 +90,24 @@ fn start(p: &mut Page, newest: &Recent, others: &[Recent], measure: &mut Measure
         let width = card + p.f(28.0, 8.0) + list_captions(p, others, measure);
         let gap = p.f(36.0, 8.0);
         let height = count as f32 * card_height + (count - 1) as f32 * gap;
-        (if stacked { p.v(EDGE) } else { w - p.v(EDGE) - width }, height)
+        (
+            if stacked {
+                p.v(EDGE)
+            } else {
+                w - p.v(EDGE) - width
+            },
+            height,
+        )
     } else {
         let width = count as f32 * card + (count - 1) as f32 * p.v(CARD_GAP);
-        (if stacked { p.v(EDGE) } else { w - p.v(EDGE) - width }, p.v(216.0))
+        (
+            if stacked {
+                p.v(EDGE)
+            } else {
+                w - p.v(EDGE) - width
+            },
+            p.v(216.0),
+        )
     };
     // `.col`: stacked, the newest file rises over the others and its 110 px margin.
     let lift = if stacked {
@@ -142,7 +157,7 @@ fn list_captions(p: &Page, others: &[Recent], measure: &mut Measure) -> f32 {
             }
         })
         .fold(0.0, f32::max);
-    widest.max(measure(&rest, "Abrir", 0.0) + p.v(14.0) + key_side(p))
+    widest.max(measure(&rest, Msg::Open.text(p.lang), 0.0) + p.v(14.0) + key_side(p))
 }
 
 /// The others in a column from `top`: each picture with its caption beside it, centered on
@@ -177,15 +192,22 @@ fn hero(p: &mut Page, recent: &Recent, right: f32, lift: f32, measure: &mut Meas
     let mut x = p.v(EDGE);
     let e = &recent.episode;
     if let Some(n) = e.numero {
-        let style = p.style_min(236.0, FLOOR_PRIMARY, 330.0, white(1.0)).opsz(72.0);
+        let style = p
+            .style_min(236.0, FLOOR_PRIMARY, 330.0, white(1.0))
+            .opsz(72.0);
         let tracking = -0.035 * style.size;
         let text = number(n);
+        let of_style = p.style(40.0, 400.0, white(SOFT));
+        if let Some(prefix) = p.lang.episode_prefix() {
+            p.text(of_style, prefix, x, baseline, 0.0);
+            x += measure(&of_style, prefix, 0.0) + p.v(4.0);
+        }
+        p.text(style, &text, x, baseline, tracking);
         x += measure(&style, &text, tracking);
-        p.text(style, &text, p.v(EDGE), baseline, tracking);
         if let Some(total) = recent.total {
             x += p.v(14.0);
-            let style = p.style(40.0, 400.0, white(SOFT));
-            let text = format!("de {total}");
+            let style = of_style;
+            let text = Msg::EpisodeOf.fill(p.lang, total);
             let advance = measure(&style, &text, 0.0);
             p.text(style, &text, x, baseline, 0.0);
             x += advance;
@@ -199,7 +221,9 @@ fn hero(p: &mut Page, recent: &Recent, right: f32, lift: f32, measure: &mut Meas
         (None, None) => (None, ""),
     };
     let room = right - x;
-    let style = p.style_min(124.0, FLOOR_PRIMARY, 370.0, white(1.0)).opsz(72.0);
+    let style = p
+        .style_min(124.0, FLOOR_PRIMARY, 370.0, white(1.0))
+        .opsz(72.0);
     if let Some(series) = series {
         let series_style = p.style(46.0, 500.0, white(1.0)).italic();
         let series = fit(series, &series_style, room, measure);
@@ -301,10 +325,19 @@ fn open_picture(p: &mut Page, x: f32, top: f32) {
 /// `.card.open .cap`: "Abrir O".
 fn open_caption(p: &mut Page, x: f32, baseline: f32, measure: &mut Measure) {
     let (_, style) = caption_styles(p);
-    let style = TextStyle { italic: false, ..style };
-    let advance = measure(&style, "Abrir", 0.0);
-    p.text(style, "Abrir", x, baseline, 0.0);
-    key(p, x + advance + p.v(14.0), baseline - 0.75 * key_side(p), measure);
+    let style = TextStyle {
+        italic: false,
+        ..style
+    };
+    let open = Msg::Open.text(p.lang);
+    let advance = measure(&style, open, 0.0);
+    p.text(style, open, x, baseline, 0.0);
+    key(
+        p,
+        x + advance + p.v(14.0),
+        baseline - 0.75 * key_side(p),
+        measure,
+    );
 }
 
 /// The side of the key's square: 40 px, or more with its letter at the text floor.
@@ -375,12 +408,12 @@ fn first(p: &mut Page, measure: &mut Measure) {
     );
     let style = p.style(64.0, 380.0, white(1.0)).opsz(72.0);
     let tracking = p.v(-0.005 * 64.0);
-    let text = "Arraste um vídeo ou uma pasta para cá";
+    let text = Msg::DragHere.text(p.lang);
     let advance = measure(&style, text, tracking);
     p.text(style, text, cx - advance / 2.0, cy + p.v(114.4), tracking);
     // `.open`: folder, 18, "Abrir arquivo", 18 + 10, the key; centered as one row.
     let style = p.style(36.0, 400.0, white(DIM));
-    let label = "Abrir arquivo";
+    let label = Msg::OpenFile.text(p.lang);
     let advance = measure(&style, label, 0.0);
     let side = p.f(46.0, 20.0);
     let row = side + p.v(18.0 + 28.0) + advance + key_side(p);
@@ -390,7 +423,12 @@ fn first(p: &mut Page, measure: &mut Measure) {
     let x = left + side + p.v(18.0);
     let baseline = cy + p.v(209.8) + (ASCENT - 0.5) * (style.size - p.v(36.0));
     p.text(style, label, x, baseline, 0.0);
-    key(p, x + advance + p.v(28.0), center - key_side(p) / 2.0, measure);
+    key(
+        p,
+        x + advance + p.v(28.0),
+        center - key_side(p) / 2.0,
+        measure,
+    );
     let rect = p.rect(
         left,
         folder.y as f32,
@@ -416,7 +454,7 @@ pub(super) fn drop_screen(p: &mut Page, file: Option<&Episode>, measure: &mut Me
     p.icon(icons::PLAY, cx - p.v(59.0), top + p.v(66.0), 132.0, 1.6);
     let style = p.style(112.0, 370.0, white(1.0)).opsz(72.0);
     let tracking = p.v(-0.012 * 112.0);
-    let text = "Solte para assistir";
+    let text = Msg::DropToWatch.text(p.lang);
     let advance = measure(&style, text, tracking);
     p.text(style, text, cx - advance / 2.0, top + p.v(270.0), tracking);
     let Some(e) = file else {
@@ -530,8 +568,21 @@ mod tests {
             }
             let words = texts(&items);
             for word in [
-                "r", "p", "v", "18", "de 24", "Bokurano", "Realidade", "01:04", "/ 23:17", "01",
-                "Ao Ashi", "03", "Black Clover", "Abrir", "O",
+                "r",
+                "p",
+                "v",
+                "18",
+                "de 24",
+                "Bokurano",
+                "Realidade",
+                "01:04",
+                "/ 23:17",
+                "01",
+                "Ao Ashi",
+                "03",
+                "Black Clover",
+                "Abrir",
+                "O",
             ] {
                 assert!(words.contains(&word), "{word} at {width}x{height}");
             }

@@ -228,13 +228,14 @@ impl Interp {
     }
     /// What the information panel tells: nothing while off. `quality`: the image graph draws,
     /// the only path in-between pictures are built for.
-    pub fn label(&self, quality: bool) -> Option<&'static str> {
+    pub fn label(&self, quality: bool) -> Option<crate::ui::Msg> {
+        use crate::ui::Msg;
         match self.mode {
             Mode::Off => None,
-            _ if self.unavailable || !quality => Some("interpolação indisponível"),
-            Mode::Steady => Some("interpolação leve"),
-            Mode::Camera => Some("interpolação da câmera"),
-            Mode::All => Some("interpolação completa"),
+            _ if self.unavailable || !quality => Some(Msg::InterpUnavailable),
+            Mode::Steady => Some(Msg::InterpLight),
+            Mode::Camera => Some(Msg::InterpCamera),
+            Mode::All => Some(Msg::InterpFull),
         }
     }
     pub fn reset(&mut self) {

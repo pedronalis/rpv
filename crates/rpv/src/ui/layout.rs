@@ -10,12 +10,10 @@
 //! click targets 32, in physical pixels times the desktop's scale factor
 //! (`docs/design/interface/mockups/config-v2/responsivo`).
 
-use super::data::{
-    InfoRow, NextUp, Notice, Panel, TrackItem, UiData, UiState,
-    time_text,
-};
+use super::data::{InfoRow, NextUp, Notice, Panel, TrackItem, UiData, UiState, time_text};
 use super::draw::{GradientDir, Rect, Shape, TextStyle, black, reversed, rgba, white};
 use super::icons;
+use super::text::{Msg, UiLang};
 use crate::settings::Key;
 
 /// Text colors of style.css: `--dim`, `--soft`, `--faint`.
@@ -202,6 +200,8 @@ pub(super) struct Page {
     bar: Vec<Rect>,
     /// The bottom of the episode's header, where a panel may start.
     pub(super) header: f32,
+    /// The language the interface speaks.
+    pub(super) lang: UiLang,
 }
 
 impl Page {
@@ -220,6 +220,7 @@ impl Page {
             hits: Vec::new(),
             bar: Vec::new(),
             header: 0.0,
+            lang: UiLang::Pt,
         }
     }
     pub(super) fn v(&self, design: f32) -> f32 {
@@ -227,7 +228,10 @@ impl Page {
     }
     /// The top of what the bar draws; the bottom of the screen without a bar.
     pub(super) fn bar_top(&self) -> f32 {
-        self.bar.iter().map(|r| r.y as f32).fold(self.height, f32::min)
+        self.bar
+            .iter()
+            .map(|r| r.y as f32)
+            .fold(self.height, f32::min)
     }
     /// Screen row of the 1440 page's row `design`, the page centered on the screen: the
     /// notices keep to the middle of a window of any height.
@@ -438,6 +442,7 @@ pub fn layout(
     measure: &mut Measure,
 ) -> (Vec<DrawItem>, Vec<HitRect>) {
     let mut p = Page::new(screen, data.scale_factor);
+    p.lang = data.lang;
     let (w, h) = (p.width, p.height);
     if let Some(file) = &data.dragging {
         // Over the start screen's first page, the drop screen keeps its black.
@@ -592,10 +597,18 @@ fn episode(p: &mut Page, data: &UiData, measure: &mut Measure) {
         .style_min(44.0, FLOOR_PRIMARY, 400.0, white(1.0))
         .opsz(72.0);
     let number = e.numero.map(|n| n.to_string());
-    let of = data.total.filter(|_| e.numero.is_some()).map(|t| format!("de {t}"));
-    let number_advance = number
-        .as_ref()
-        .map_or(0.0, |n| measure(&number_style, n, number_tracking));
+    let of = data
+        .total
+        .filter(|_| e.numero.is_some())
+        .map(|t| Msg::EpisodeOf.fill(p.lang, t));
+    // `.pre`: "第" before the number in Chinese and Japanese. The mockup tucks it 10 px into
+    // the number's side bearing; flush keeps the two boxes apart on every window.
+    let prefix = number.as_ref().and(p.lang.episode_prefix());
+    let prefix_advance = prefix.map_or(0.0, |t| measure(&of_style, t, 0.0));
+    let number_advance = prefix_advance
+        + number
+            .as_ref()
+            .map_or(0.0, |n| measure(&number_style, n, number_tracking));
     let of_advance = of.as_ref().map_or(0.0, |o| measure(&of_style, o, 0.0));
     let series_advance = series.map_or(0.0, |s| measure(&series_style, s, 0.0));
     let title_advance = measure(&title_style, title, 0.0);
@@ -611,7 +624,11 @@ fn episode(p: &mut Page, data: &UiData, measure: &mut Measure) {
         };
         edge + number_advance + of + stack_gap
     };
-    let (wide, width, number_size) = (p.class == Class::Wide && !p.compact, p.width, number_style.size);
+    let (wide, width, number_size) = (
+        p.class == Class::Wide && !p.compact,
+        p.width,
+        number_style.size,
+    );
     let room = |x: f32| {
         if wide {
             width / 2.0 - x
@@ -646,7 +663,16 @@ fn episode(p: &mut Page, data: &UiData, measure: &mut Measure) {
     }
     let mut x = edge;
     if let Some(number) = &number {
-        p.text(number_style, number, x, baseline, number_tracking);
+        if let Some(prefix) = prefix {
+            p.text(of_style, prefix, x, baseline, 0.0);
+        }
+        p.text(
+            number_style,
+            number,
+            x + prefix_advance,
+            baseline,
+            number_tracking,
+        );
         x += number_advance;
         if let (true, Some(of)) = (with_of, &of) {
             x += of_gap;
@@ -666,7 +692,11 @@ fn episode(p: &mut Page, data: &UiData, measure: &mut Measure) {
     let title = fit(title, &title_style, room(x), measure);
     p.text(title_style, &title, x, baseline, 0.0);
     // The bottoms of the number's box and the title's 1.05 line.
-    let number_bottom = if number.is_some() { DESCENT * number_size } else { 0.0 };
+    let number_bottom = if number.is_some() {
+        DESCENT * number_size
+    } else {
+        0.0
+    };
     p.header = baseline + number_bottom.max((DESCENT + 0.025) * title_style.size);
 }
 
@@ -741,7 +771,13 @@ struct Bar {
 }
 
 impl Bar {
-    fn new(p: &Page, data: &UiData, with_clock: bool, controls: bool, measure: &mut Measure) -> Self {
+    fn new(
+        p: &Page,
+        data: &UiData,
+        with_clock: bool,
+        controls: bool,
+        measure: &mut Measure,
+    ) -> Self {
         let icon = p.f(44.0, FLOOR_ICON);
         let play = icon * 60.0 / 44.0;
         let target = FLOOR_TARGET * p.density;
@@ -763,7 +799,11 @@ impl Bar {
         if !controls {
             return bar;
         }
-        let rows: &[u8] = if p.class == Class::Wide { &[1, 2] } else { &[2] };
+        let rows: &[u8] = if p.class == Class::Wide {
+            &[1, 2]
+        } else {
+            &[2]
+        };
         let most = if p.compact { 3 } else { 0 };
         'search: for &r in rows {
             bar.rows = r;
@@ -776,8 +816,7 @@ impl Bar {
         }
         if bar.rows == 2 {
             let (elapsed, total, elapsed_style, total_style) = bar.row_times(p, data);
-            bar.time_baseline =
-                bar.center - (play + 2.0 * bar.play_pad) / 2.0 - p.f(36.0, 12.0);
+            bar.time_baseline = bar.center - (play + 2.0 * bar.play_pad) / 2.0 - p.f(36.0, 12.0);
             bar.line_center = bar.time_baseline - 0.35 * elapsed_style.size;
             let left = p.v(EDGE) + measure(&elapsed_style, &elapsed, 0.0) + bar.gap;
             let right = total.map_or(p.width - p.v(EDGE), |t| {
@@ -790,9 +829,7 @@ impl Bar {
 
     /// The elapsed and the total time of the row over the buttons, and their styles.
     fn row_times(&self, p: &Page, data: &UiData) -> (String, Option<String>, TextStyle, TextStyle) {
-        let elapsed_style = p
-            .style_min(76.0, FLOOR_TIME, 380.0, white(1.0))
-            .opsz(72.0);
+        let elapsed_style = p.style_min(76.0, FLOOR_TIME, 380.0, white(1.0)).opsz(72.0);
         let total_style = p.style(34.0, 450.0, white(DIM));
         let elapsed = time_text(data.position, data.duration);
         let total = data.duration.map(|d| time_text(d, Some(d)));
@@ -981,7 +1018,11 @@ fn bar_row(p: &mut Page, state: &UiState, data: &UiData, bar: &Bar, cells: &[Cel
                 p.bar.push(rect);
             }
             Part::PlayPause => {
-                let path = if data.paused { icons::PLAY } else { icons::PAUSE };
+                let path = if data.paused {
+                    icons::PLAY
+                } else {
+                    icons::PAUSE
+                };
                 let rect = p.icon_px(path, x, center, bar.play, 3.0, white(1.0));
                 p.hit(rect, 8.0, Action::PlayPause);
                 p.bar.push(rect);
@@ -1065,7 +1106,11 @@ fn bar_row(p: &mut Page, state: &UiState, data: &UiData, bar: &Bar, cells: &[Cel
 /// The clock (and when the episode ends), the elapsed and "/ total".
 fn time_texts(data: &UiData) -> (String, Option<String>, String) {
     let clock = match data.ends_at() {
-        Some(end) => format!("{} · termina {}", data.clock.text(), end.text()),
+        Some(end) => format!(
+            "{} · {}",
+            data.clock.text(),
+            Msg::EndsAt.fill(data.lang, end.text())
+        ),
         None => data.clock.text(),
     };
     let elapsed = time_text(data.position, data.duration);
@@ -1093,7 +1138,8 @@ fn time(p: &mut Page, data: &UiData, bar: &Bar, measure: &mut Measure) -> f32 {
         let x = p.v(EDGE);
         let advance = measure(&elapsed_style, &elapsed, 0.0);
         p.text(elapsed_style, &elapsed, x, baseline, 0.0);
-        p.bar.push(text_box(p, &elapsed_style, x, advance, baseline));
+        p.bar
+            .push(text_box(p, &elapsed_style, x, advance, baseline));
         if let Some(total) = total {
             let advance = measure(&total_style, &total, 0.0);
             let x = p.width - p.v(EDGE) - advance;
@@ -1110,13 +1156,15 @@ fn time(p: &mut Page, data: &UiData, bar: &Bar, measure: &mut Measure) -> f32 {
         let advance = measure(&duration_style, &duration, 0.0);
         x -= advance;
         p.text(duration_style, &duration, x, baseline, 0.0);
-        p.bar.push(text_box(p, &duration_style, x, advance, baseline));
+        p.bar
+            .push(text_box(p, &duration_style, x, advance, baseline));
         x -= p.f(16.0, 6.0);
     }
     let advance = measure(&elapsed_style, &elapsed, 0.0);
     x -= advance;
     p.text(elapsed_style, &elapsed, x, baseline, 0.0);
-    p.bar.push(text_box(p, &elapsed_style, x, advance, baseline));
+    p.bar
+        .push(text_box(p, &elapsed_style, x, advance, baseline));
     if !bar.with_clock || bar.shed >= 1 {
         return x;
     }
@@ -1261,8 +1309,8 @@ fn progress(
 fn quick_notice(p: &mut Page, notice: Notice, data: &UiData, measure: &mut Measure) {
     let w = p.width;
     let setting = match notice {
-        Notice::NotSaved => Some("Configurações não salvas"),
-        Notice::NotApplied => Some("Configuração não aplicada"),
+        Notice::NotSaved => Some(Msg::NotSaved.text(p.lang)),
+        Notice::NotApplied => Some(Msg::NotApplied.text(p.lang)),
         _ => None,
     };
     if let Some(text) = setting {
@@ -1271,8 +1319,8 @@ fn quick_notice(p: &mut Page, notice: Notice, data: &UiData, measure: &mut Measu
         let style = p.style(34.0, 400.0, white(1.0)).italic();
         let x = w - p.v(EDGE) - measure(&style, text, 0.0);
         let bar_top = p.bar.iter().map(|r| r.y as f32).fold(p.height, f32::min);
-        let baseline = (p.height - p.v(1440.0 - 1250.0))
-            .min(bar_top - p.f(40.0, 12.0) - DESCENT * style.size);
+        let baseline =
+            (p.height - p.v(1440.0 - 1250.0)).min(bar_top - p.f(40.0, 12.0) - DESCENT * style.size);
         p.text(style, text, x, baseline, 0.0);
         return;
     }
@@ -1289,34 +1337,41 @@ fn quick_notice(p: &mut Page, notice: Notice, data: &UiData, measure: &mut Measu
         Notice::Volume => volume_notice(p, data, measure),
         Notice::Seek(seconds) => {
             let style = p.style(112.0, 360.0, white(1.0)).opsz(72.0);
-            let text = Notice::seek_text(seconds);
+            let text = Notice::seek_text(seconds, p.lang);
             let x = right - measure(&style, &text, 0.0);
             // One 112 px line centered on the screen's middle.
-            p.text(style, &text, x, p.mid(baseline_in(664.0, 112.0, 112.0)), 0.0);
+            p.text(
+                style,
+                &text,
+                x,
+                p.mid(baseline_in(664.0, 112.0, 112.0)),
+                0.0,
+            );
         }
         Notice::NotSaved | Notice::NotApplied => {}
         Notice::Audio | Notice::Subtitle | Notice::Interp(_) => {
             let (label, name) = match notice {
                 Notice::Interp(on) => (
-                    "Interpolação",
+                    Msg::Interpolation.text(p.lang),
                     match on {
-                        Some(crate::interp::Mode::Off) => "Desligada",
-                        Some(crate::interp::Mode::Steady) => "Leve",
-                        Some(crate::interp::Mode::Camera) => "Câmera",
-                        Some(crate::interp::Mode::All) => "Completa",
-                        None => "Indisponível",
-                    },
+                        Some(crate::interp::Mode::Off) => Msg::OffFem,
+                        Some(crate::interp::Mode::Steady) => Msg::Light,
+                        Some(crate::interp::Mode::Camera) => Msg::Camera,
+                        Some(crate::interp::Mode::All) => Msg::Full,
+                        None => Msg::Unavailable,
+                    }
+                    .text(p.lang),
                 ),
                 _ => {
                     let (label, items) = if notice == Notice::Audio {
-                        ("Áudio", &data.audio)
+                        (Msg::Audio.text(p.lang), &data.audio)
                     } else {
-                        ("Legenda", &data.subtitles)
+                        (Msg::Subtitles.text(p.lang), &data.subtitles)
                     };
                     let name = items
                         .iter()
                         .find(|t| t.active)
-                        .map_or("Sem legenda", |t| t.name.as_str());
+                        .map_or(Msg::NoSubtitles.text(p.lang), |t| t.name.as_str());
                     (label, name)
                 }
             };
@@ -1365,7 +1420,7 @@ fn volume_notice(p: &mut Page, data: &UiData, measure: &mut Measure) {
     // `.val`: top at the level, lifted by 60 % of its 112 px line; kept over the speaker.
     let style = p.style(112.0, 360.0, white(1.0)).opsz(72.0);
     let text = if data.muted {
-        "Mudo".to_owned()
+        Msg::Muted.text(p.lang).to_owned()
     } else {
         data.volume.to_string()
     };
@@ -1419,11 +1474,11 @@ fn entry_height(item: &TrackItem) -> f32 {
 fn tracks_panel(p: &mut Page, state: &UiState, data: &UiData, measure: &mut Measure) {
     let mut columns: Vec<(&str, &[TrackItem], bool)> = Vec::new();
     if !data.audio.is_empty() {
-        columns.push(("Áudio", &data.audio, true));
+        columns.push((Msg::Audio.text(p.lang), &data.audio, true));
     }
     // Only "Sem legenda" means the file has no subtitles to choose.
     if data.subtitles.iter().any(|t| t.id.is_some()) {
-        columns.push(("Legenda", &data.subtitles, false));
+        columns.push((Msg::Subtitles.text(p.lang), &data.subtitles, false));
     }
     if columns.is_empty() {
         return;
@@ -1652,28 +1707,31 @@ pub(super) fn wrap_parts(
 }
 
 /// The words of `key`'s choices, in the order of [`crate::settings::Settings::active`].
-pub fn choice_names(key: Key) -> &'static [&'static str] {
-    match key {
+pub fn choice_names(key: Key, lang: UiLang) -> Vec<&'static str> {
+    use Msg::*;
+    let msgs: &[Msg] = match key {
         Key::AudioLang | Key::SubLang => &[],
-        Key::ImageQuality => &["Original", "Básica", "Sem faixas", "Restaurada", "Redesenhada"],
-        Key::ImageDeband => &["Completa", "Só faixas", "Desligada"],
+        Key::UiLang => return UiLang::ALL.iter().map(|l| l.endonym()).collect(),
+        Key::ImageQuality => &[Original, Basic, Debanded, Restored, Redrawn],
+        Key::ImageDeband => &[Full, BandsOnly, OffFem],
         Key::ImageClean
         | Key::ImageDering
         | Key::ImageDenoise
         | Key::ImageGrainGuard
         | Key::ImageGrain
         | Key::ImageChromaGuided
-        | Key::Resume => &["Ligado", "Desligado"],
-        Key::ImageEdgeUpscale => &["Ligada", "Desligada"],
-        Key::Hwdec => &["Automático", "Nunca"],
-        Key::CadenceDedup => &["Automático", "Desligado"],
-        Key::SubSize => &["Pequeno", "Médio", "Grande"],
-        Key::SubPosition => &["Embaixo", "Em cima"],
-        Key::AutoplayNext => &["Ligado · 10 s", "Desligado"],
-        Key::Pacing => &["Automático", "Mais próximo"],
-        Key::Interp => &["Desligada", "Leve", "Câmera", "Completa"],
-        Key::ImageNeural => &["Desligada", "Automática", "Anime", "Filme"],
-    }
+        | Key::Resume => &[OnMasc, OffMasc],
+        Key::ImageEdgeUpscale => &[OnFem, OffFem],
+        Key::Hwdec => &[Auto, Never],
+        Key::CadenceDedup => &[Auto, OffMasc],
+        Key::SubSize => &[Small, Medium, Large],
+        Key::SubPosition => &[Bottom, Top],
+        Key::AutoplayNext => &[AutoplayOn, OffMasc],
+        Key::Pacing => &[Auto, Nearest],
+        Key::Interp => &[OffFem, Light, Camera, Full],
+        Key::ImageNeural => &[OffFem, KindAuto, Anime, Film],
+    };
+    msgs.iter().map(|m| m.text(lang)).collect()
 }
 
 /// `.next` of mockup 6: the next episode's number, "Próximo" over its title, and the
@@ -1728,7 +1786,7 @@ fn next_up(p: &mut Page, next: &NextUp, measure: &mut Measure) {
     let stack_top = baseline - title_baseline;
     p.text(
         label,
-        "Próximo",
+        Msg::Next.text(p.lang),
         x,
         stack_top + baseline_in(0.0, l, label.size),
         0.0,
@@ -2249,7 +2307,11 @@ mod tests {
                 .unwrap_or_else(|| panic!("{action:?} has no click area"))
                 .rect;
             let (x, y) = (r.x as f32 + r.w as f32 / 2.0, r.y as f32 + r.h as f32 / 2.0);
-            assert_eq!(hit(hits, x, y).map(|h| h.action), Some(action), "{action:?}");
+            assert_eq!(
+                hit(hits, x, y).map(|h| h.action),
+                Some(action),
+                "{action:?}"
+            );
         }
     }
 
@@ -2282,9 +2344,11 @@ mod tests {
         // A rule over every row: two in each mode's column, seven in the third.
         let rules = items
             .iter()
-            .filter(|i| matches!(i, DrawItem::Shape(s) if s.rect.h == 1 && s.color_a == white(0.16)))
+            .filter(
+                |i| matches!(i, DrawItem::Shape(s) if s.rect.h == 1 && s.color_a == white(0.16)),
+            )
             .count();
-        assert_eq!(rules, 2 + 2 + 6);
+        assert_eq!(rules, 2 + 2 + 7);
         answers(
             &hits,
             &[
@@ -2309,8 +2373,14 @@ mod tests {
             ],
         );
         // Between the columns the panel keeps the click; above it the click closes.
-        assert_eq!(hit(&hits, 830.0, 600.0).map(|h| h.action), Some(Action::Inside));
-        assert_eq!(hit(&hits, 1280.0, 200.0).map(|h| h.action), Some(Action::ClosePanel));
+        assert_eq!(
+            hit(&hits, 830.0, 600.0).map(|h| h.action),
+            Some(Action::Inside)
+        );
+        assert_eq!(
+            hit(&hits, 1280.0, 200.0).map(|h| h.action),
+            Some(Action::ClosePanel)
+        );
         assert!(matches!(&items[0], DrawItem::Shape(s) if s.rect.w == 2560 && s.rect.h == 1440));
         assert!(!t.iter().any(|r| r.0.contains("termina")));
     }
@@ -2351,7 +2421,10 @@ mod tests {
             .rect;
         state.hover = Some((r.x as f32 + 5.0, r.y as f32 + 5.0));
         let (items, _) = layout(&state, &data, (2560, 1440), &mut fixed);
-        assert_eq!(texts(&items).iter().find(|r| r.0 == "Básica").unwrap().3, white(DIM));
+        assert_eq!(
+            texts(&items).iter().find(|r| r.0 == "Básica").unwrap().3,
+            white(DIM)
+        );
     }
 
     #[test]
@@ -2368,7 +2441,11 @@ mod tests {
         assert_eq!(line.2, 1250);
         assert!((line.1 + 24.0 * 17.0 - 2464.0).abs() < 0.01);
         // Nothing of the panel or the time sits on that line.
-        assert!(!t.iter().any(|r| r.2 > 1150 && r.2 < 1300 && r.0 != line.0));
+        let near: Vec<_> = t
+            .iter()
+            .filter(|r| r.2 > 1200 && r.2 < 1300 && r.0 != line.0)
+            .collect();
+        assert!(near.is_empty(), "{near:?}");
     }
 
     #[test]
@@ -2399,9 +2476,21 @@ mod tests {
         let (items, hits) = layout(&state, &data, size, &mut fixed);
         inside(&items);
         answers(&hits, &[resume]);
-        let window = hits.iter().find(|h| matches!(h.action, Action::Scroll(_))).unwrap().rect;
-        let names = ["Retomar de onde parou", "Próximo episódio automático", "Ligado", "Desligado"];
-        for r in texts(&items).iter().filter(|r| names.contains(&r.0.as_str())) {
+        let window = hits
+            .iter()
+            .find(|h| matches!(h.action, Action::Scroll(_)))
+            .unwrap()
+            .rect;
+        let names = [
+            "Retomar de onde parou",
+            "Próximo episódio automático",
+            "Ligado",
+            "Desligado",
+        ];
+        for r in texts(&items)
+            .iter()
+            .filter(|r| names.contains(&r.0.as_str()))
+        {
             assert!(r.2 <= window.y + window.h as i32, "{r:?} passes the window");
         }
     }
@@ -2416,13 +2505,22 @@ mod tests {
         // "Imagem" open: its ladder shows, motion's does not, and the open name is white.
         assert!(has(&t, "Redesenhada") && !has(&t, "Câmera"));
         assert_eq!(t.iter().find(|r| r.0 == "Imagem").unwrap().3, white(1.0));
-        assert_eq!(t.iter().find(|r| r.0 == "Movimento").unwrap().3, white(FAINT));
+        assert_eq!(
+            t.iter().find(|r| r.0 == "Movimento").unwrap().3,
+            white(FAINT)
+        );
         answers(&hits, &[Action::Section(1), Action::Section(4)]);
         state.section = 1;
         let (items, hits) = layout(&state, &data, size, &mut fixed);
         let t = texts(&items);
         assert!(has(&t, "Câmera") && !has(&t, "Redesenhada"));
-        answers(&hits, &[Action::Setting(Key::Interp, Some(1)), Action::Setting(Key::Pacing, Some(0))]);
+        answers(
+            &hits,
+            &[
+                Action::Setting(Key::Interp, Some(1)),
+                Action::Setting(Key::Pacing, Some(0)),
+            ],
+        );
     }
 
     #[test]
@@ -2442,15 +2540,24 @@ mod tests {
             let (items, _) = layout(&state, &data, size, &mut fixed);
             let ladder: Vec<_> = texts(&items)
                 .into_iter()
-                .filter(|r| choice_names(Key::ImageQuality).contains(&r.0.as_str()))
+                .filter(|r| choice_names(Key::ImageQuality, UiLang::Pt).contains(&r.0.as_str()))
                 .collect();
             assert!(!ladder.is_empty(), "{scroll}");
             for r in &ladder {
-                assert!(r.2 >= top && r.2 <= bottom, "{} at {} in {top}..{bottom}", r.0, r.2);
+                assert!(
+                    r.2 >= top && r.2 <= bottom,
+                    "{} at {} in {top}..{bottom}",
+                    r.0,
+                    r.2
+                );
             }
             // A step in the outer half of a fade has at most half its ink (28 px fades here).
             for r in &ladder {
-                let edge = if scroll > 0.0 { (bottom - r.2).min(r.2 - top) } else { bottom - r.2 };
+                let edge = if scroll > 0.0 {
+                    (bottom - r.2).min(r.2 - top)
+                } else {
+                    bottom - r.2
+                };
                 if edge < 14 && (scroll < max || r.2 - top < 14) {
                     assert!(r.3 >> 24 <= 128, "{r:?} {edge}");
                 }

@@ -349,7 +349,11 @@ impl Fonts {
     }
     /// `text` cut into runs of one rasterizer each: the interface typeface, or a system face
     /// for the characters it lacks. Spaces stay in the run they follow.
-    fn runs<'t>(&mut self, style: &TextStyle, text: &'t str) -> Result<Vec<(usize, &'t str)>, String> {
+    fn runs<'t>(
+        &mut self,
+        style: &TextStyle,
+        text: &'t str,
+    ) -> Result<Vec<(usize, &'t str)>, String> {
         let own = self.face(style)?;
         // Each run's face and the byte it starts at.
         let mut starts: Vec<(usize, usize)> = Vec::new();

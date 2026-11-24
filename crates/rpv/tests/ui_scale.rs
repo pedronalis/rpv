@@ -2,7 +2,10 @@
 //! with every text and icon inside the screen and clear of the others; and at every shape of
 //! window the responsive mockups draw, above the contract's floors.
 
-use rpv::ui::{DrawItem, Fonts, Screen, UiData, UiState, layout};
+use rpv::ui::{DrawItem, Fonts, Screen, UiData, UiLang, UiState, layout};
+
+/// The interface's four languages: every shape is checked in each.
+const LANGS: [UiLang; 4] = UiLang::ALL;
 
 const SCREENS: [Screen; 8] = [
     Screen::Barra,
@@ -109,14 +112,14 @@ const SHAPED: [Screen; 10] = [
     Screen::Arraste,
 ];
 
-fn inside_and_apart(screen: Screen, size: (u32, u32), inks: &[Ink]) {
+fn inside_and_apart(screen: &str, size: (u32, u32), inks: &[Ink]) {
     for ink in inks {
         assert!(
             ink.left >= 0.0
                 && ink.top >= 0.0
                 && ink.right <= size.0 as f32
                 && ink.bottom <= size.1 as f32,
-            "{screen:?} {size:?}: {ink:?} is cut by the screen edge"
+            "{screen} {size:?}: {ink:?} is cut by the screen edge"
         );
     }
     for (i, a) in inks.iter().enumerate() {
@@ -127,7 +130,7 @@ fn inside_and_apart(screen: Screen, size: (u32, u32), inks: &[Ink]) {
                 && (a.left, a.top, a.right, a.bottom) == (b.left, b.top, b.right, b.bottom);
             assert!(
                 layers || !a.overlaps(b),
-                "{screen:?} {size:?}: {a:?} runs into {b:?}"
+                "{screen} {size:?}: {a:?} runs into {b:?}"
             );
         }
     }
@@ -136,12 +139,13 @@ fn inside_and_apart(screen: Screen, size: (u32, u32), inks: &[Ink]) {
 #[test]
 fn every_shape_of_window_keeps_the_screens_inside_apart_and_above_the_floors() {
     let mut fonts = Fonts::new(None);
-    for size in SHAPES {
+    for (lang, size) in LANGS.iter().flat_map(|l| SHAPES.map(|s| (*l, s))) {
+        fonts.set_lang(lang);
         for screen in SHAPED {
-            let (state, data, _) = screen.fixture(size).unwrap();
+            let (state, data, _) = screen.fixture_in(size, lang).unwrap();
             let inks = inks_of(&state, &data, size, &mut fonts);
-            assert!(!inks.is_empty(), "{screen:?} {size:?}");
-            inside_and_apart(screen, size, &inks);
+            assert!(!inks.is_empty(), "{screen:?} {lang:?} {size:?}");
+            inside_and_apart(&format!("{screen:?} {lang:?}"), size, &inks);
             let (items, hits) = layout(&state, &data, size, &mut |style, text, tracking| {
                 fonts.advance(style, text, tracking).unwrap()
             });
@@ -149,12 +153,14 @@ fn every_shape_of_window_keeps_the_screens_inside_apart_and_above_the_floors() {
                 match item {
                     DrawItem::Text { style, text, .. } => assert!(
                         style.size >= 14.0 - 1e-3,
-                        "{screen:?} {size:?}: {text:?} at {} px",
+                        "{screen:?} {lang:?} {size:?}: {text:?} at {} px",
                         style.size
                     ),
-                    DrawItem::Icon { size: side, path, .. } => assert!(
+                    DrawItem::Icon {
+                        size: side, path, ..
+                    } => assert!(
                         *side >= 20,
-                        "{screen:?} {size:?}: icon {} at {side} px",
+                        "{screen:?} {lang:?} {size:?}: icon {} at {side} px",
                         &path[..path.len().min(16)]
                     ),
                     _ => {}
@@ -166,7 +172,7 @@ fn every_shape_of_window_keeps_the_screens_inside_apart_and_above_the_floors() {
             for hit in hits.iter().filter(|h| !passive(h.action)) {
                 assert!(
                     hit.rect.w >= 32 && hit.rect.h >= 32,
-                    "{screen:?} {size:?}: {:?} answers on {:?}",
+                    "{screen:?} {lang:?} {size:?}: {:?} answers on {:?}",
                     hit.action,
                     hit.rect
                 );
@@ -177,7 +183,10 @@ fn every_shape_of_window_keeps_the_screens_inside_apart_and_above_the_floors() {
                 .iter()
                 .filter(|h| {
                     !passive(h.action)
-                        && !matches!(h.action, Action::Seek | Action::NextEpisode | Action::ClosePanel)
+                        && !matches!(
+                            h.action,
+                            Action::Seek | Action::NextEpisode | Action::ClosePanel
+                        )
                 })
                 .collect();
             for (i, a) in buttons.iter().enumerate() {
@@ -187,7 +196,7 @@ fn every_shape_of_window_keeps_the_screens_inside_apart_and_above_the_floors() {
                         || b.x + b.w as i32 <= a.x
                         || a.y + a.h as i32 <= b.y
                         || b.y + b.h as i32 <= a.y;
-                    assert!(apart, "{screen:?} {size:?}: {a:?} over {b:?}");
+                    assert!(apart, "{screen:?} {lang:?} {size:?}: {a:?} over {b:?}");
                 }
             }
         }
@@ -196,13 +205,13 @@ fn every_shape_of_window_keeps_the_screens_inside_apart_and_above_the_floors() {
 
 #[test]
 fn every_screen_draws_at_every_shape_of_window() {
-    for size in SHAPES {
+    for (lang, size) in LANGS.iter().flat_map(|l| SHAPES.map(|s| (*l, s))) {
         // One player session draws at one size, its glyph caches keeping what it has shown.
         let mut fonts = Fonts::new(None);
         for screen in SCREENS.iter().chain(&SHAPED).chain(&[Screen::Config]) {
-            let (state, data, _) = screen.fixture(size).unwrap();
+            let (state, data, _) = screen.fixture_in(size, lang).unwrap();
             rpv::ui::draw(&state, &data, size, &mut fonts)
-                .unwrap_or_else(|e| panic!("{screen:?} {size:?}: {e}"));
+                .unwrap_or_else(|e| panic!("{screen:?} {lang:?} {size:?}: {e}"));
         }
     }
 }
