@@ -91,6 +91,10 @@ Sucede `2026-11-22-rede-de-dobro-propria.md` (etapas fechadas, imagem reprovada 
   e custo da R2T2: nas capturas, plano de rede e linhas de atraso iguais às do R2E.
 - [ ] 3. Dados completos e treino de 150 mil passos (~2 h de placa, telas apagadas; ~3-4 h de CPU nos dados).
   Prova: portões da rede nas 7 cenas com os pesos EMA finais.
+  Em curso (24/11, sim do Pedro para ~20 min de placa além das 2 h 20): receita R2F em todos os 180 trechos
+  (10 803 recortes x 3 níveis) em `anime/full-r1lchar/` (`make_pairs.py`/`write_targets.py` com `RPV_FULL=1`,
+  sem nível limpo nem recodificação do atual; laço `run-full-data.sh`, log `pilot/logs/full-data.log`), depois
+  `lab/nn/configs/R2G.yml` (150 mil passos a partir da R2T2, marcos 75k/120k) pela fila, laço `arm-r2g.sh`.
 - [ ] 4. Exportação int8 e voto às cegas em duas partes. Prova: voto do Pedro.
 - [ ] 5. 🔍 Compilação, capturas reais nas 7 cenas, ritmo nos dois monitores no Hyprland isolado (~0,5 h),
   instalação no lançador "RPV — Dobro (teste)" (cópia de retorno, origem e SHA-256 no handoff).
