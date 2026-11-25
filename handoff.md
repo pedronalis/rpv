@@ -1,3 +1,17 @@
+## Correção: o player fechava ao mudar opção de imagem no painel (25/11, ~9h)
+
+- Queixa do Pedro: clicar em "Ampliação de contorno" fechava o player. Reproduzido no Hyprland isolado: qualquer
+  opção que recria o dispositivo (contorno, qualidade, deband, rede) derrubava ~12 s depois, dentro do driver
+  NVIDIA em acquire/present. Causa: o motor de interpolação segurava o `DeviceContext` antigo; a instância antiga
+  morria com a swapchain nova em uso. Correção `bff442d` (`feat/final`): `Interp::release` solta o dispositivo e
+  `reopen` chama antes de derrubar a GPU velha. Prova: 6 trocas seguidas + troca de qualidade vivas
+  (`target/dobro/merged/repro-edge.py`, saídas `repro-6-no`, `repro-2-no-*`); testes completos ok.
+- **Instalado** `aa4a802cd0e61981bf9b87b0ea41fa95caf64d24bc721f6efbdd57d791e7d177`, retorno
+  `target/installed-before-fix-reopen.otaqSRf0/`. O rpv.conf do Pedro ficou com `image-edge-upscale=yes` (o clique
+  dele chegou a gravar).
+- Anotado: no isolado, a 1ª abertura de 1080p às vezes desliga a rede por "could not keep up" (placa fria); já
+  aparecia antes da correção.
+
 ## Player oficial único: rede final + Interface nova (24/11, ~22h40)
 
 - Pedro aprovou a fusão da Interface ("deixa só o rpv oficial").
