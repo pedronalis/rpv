@@ -67,6 +67,8 @@ pub fn cache_dir() -> Option<PathBuf> {
     std::env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+        // Windows has no HOME; its per-user cache is LOCALAPPDATA.
+        .or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from))
         .map(|p| p.join("rpv/grao"))
 }
 pub(crate) fn identity(path: &Path) -> std::io::Result<[u8; 16]> {

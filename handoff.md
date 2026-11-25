@@ -19,7 +19,10 @@ Atualizado: 2026-11-25 11:45
 - Windows (etapa 8 do plano mestre), 25/11: o workspace compila para `x86_64-pc-windows-gnu`; `rpv.exe` de `a2751ea` (pacote atual: commit seguinte, com relógio local e frequência do monitor)
   linkado com o mingw64 (instalado hoje) toca no Wine dentro do Hyprland isolado: janela, decodificação Vulkan Video,
   present_wait2 e interface. Som não provado (o isolado não tem saída de áudio). Pacote para testador:
-  `target/windows/rpv-windows.zip` (exe sem símbolos, sha256 `b4bc5245…`).
+  `target/windows/rpv-windows.zip` (sha256 `ad489fa7…`): `bin/rpv.exe` sem símbolos, `share/rpv/models`,
+  `abrir.bat` (copia o `rpv.conf` do Pedro para `%APPDATA%\rpv` na primeira vez e grava `log.txt`).
+  Os caches de análise e de custo da rede caíam sem `HOME` no Windows: agora usam `LOCALAPPDATA`; no Wine a
+  rede de anime liga igual ao Linux no mesmo trecho de Bokurano (2x não acompanha no isolado, fica a 1x).
 - Sem remoto configurado: nada foi enviado.
 - Histórico até 25/11: `docs/history/handoff-ate-2026-11-25.md`.
 
