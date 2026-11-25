@@ -40,7 +40,8 @@ pub struct Key {
     /// 0: one invocation computes every output channel (the original form).
     pub split: u32,
     /// Output pixels along x per invocation of the original form (1: one pixel). Each weight word is loaded once
-    /// for all of them; the integer sums, and so the outputs, are the one-pixel ones.
+    /// for all of them, from workgroup memory (the layer's weights, loaded once per workgroup); the integer sums, and
+    /// so the outputs, are the one-pixel ones.
     pub px: u32,
     /// The multi-pixel form reads its input tile from workgroup memory, loaded once per workgroup (pixels
     /// interleaved: invocation `lx` of a row takes columns `lx + 8 n`). Same integer sums, same outputs.
@@ -449,6 +450,11 @@ fn wgsl_px(key: Key) -> String {
     // Tile: `tw` columns by `th` rows, a row padded to `tp` words (8 mod 16) for the subgroup's four rows.
     let (tw, th) = (8 * px + 2 * pad, 8 + 2 * pad);
     let tp = (tw + 7) / 16 * 16 + 8;
+    // The layer's weight words, loaded once per workgroup: every invocation reads the same word at a time.
+    let nw = k * k * cq * coutp;
+    // 32 KiB: the workgroup memory every Direct3D 11 class card has (Vulkan only promises 16 KiB).
+    let shared = 4 * (nw + if tile { cq * th * tp } else { 0 });
+    assert!(shared <= 32768, "{key:?}: {shared} bytes of workgroup memory");
     let mut s = String::from(
         "struct P { w: u32, h: u32, w_off: u32, m_off: u32, b_off: u32, out_scale: f32, c0: u32, c0s: u32, c1: u32, c1s: u32 }
 @group(0) @binding(0) var<storage, read> src: array<u32>;
@@ -468,6 +474,7 @@ var<immediate> p: P;
     if fout {
         s += "@group(0) @binding(4) var<storage, read_write> dst: array<vec4<f32>>;\n";
     }
+    s += &format!("var<workgroup> wt: array<u32, {nw}>;\n");
     if tile {
         // The input tile: rows y0 - pad .. y0 + 8 + pad, columns x0 - pad .. x0 + 8 px + pad, one plane per input
         // quad. Outside the picture the tile holds zero words (the original form's skipped terms).
@@ -486,6 +493,7 @@ var v = 0u;
 if (gx >= 0 && gx < i32(p.w) && gy >= 0 && gy < i32(p.h)) {{ v = src[(u32(gy) * p.w + u32(gx)) * {cq}u + q]; }}
 tile[(q * {th}u + t / {tw}u) * {tp}u + t % {tw}u] = v;
 }}
+for (var i = l.y * 8u + l.x; i < {nw}u; i += 64u) {{ wt[i] = wts[p.w_off + i]; }}
 workgroupBarrier();
 ",
             cq * th * tp,
@@ -495,7 +503,9 @@ workgroupBarrier();
     } else {
         s += &format!(
             "@compute @workgroup_size(8, 8, 1)
-fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
+fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) li: u32) {{
+for (var i = li; i < {nw}u; i += 64u) {{ wt[i] = wts[p.w_off + i]; }}
+workgroupBarrier();
 let x0 = id.x * {px}u;
 if (x0 >= p.w || id.y >= p.h) {{ return; }}
 "
@@ -512,7 +522,7 @@ if (x0 >= p.w || id.y >= p.h) {{ return; }}
 for (var kx = 0u; kx < {k}u; kx++) {{
 let tap = ky * {k}u + kx;
 for (var q = 0u; q < {cq}u; q++) {{
-let wi = p.w_off + (tap * {cq}u + q) * {coutp}u;
+let wi = (tap * {cq}u + q) * {coutp}u;
 let tb = (q * {th}u + l.y + ky) * {tp}u + l.x + kx;
 "
         );
@@ -538,7 +548,7 @@ let b{n} = (u32(y) * p.w + u32(select(0, xt{n}, ok{n}))) * {cq}u;
         }
         s += &format!(
             "for (var q = 0u; q < {cq}u; q++) {{
-let wi = p.w_off + (tap * {cq}u + q) * {coutp}u;
+let wi = (tap * {cq}u + q) * {coutp}u;
 "
         );
         for n in 0..px {
@@ -547,7 +557,7 @@ let wi = p.w_off + (tap * {cq}u + q) * {coutp}u;
     }
     for j in 0..oq {
         for i in 0..4 {
-            s += &format!("let w{j}_{i} = wts[wi + {}u];\n", 4 * j + i);
+            s += &format!("let w{j}_{i} = wt[wi + {}u];\n", 4 * j + i);
         }
         for n in 0..px {
             let dot = |i: u32| format!("dot4I8Packed(w{j}_{i}, v{n})");

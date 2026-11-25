@@ -65,7 +65,8 @@ fn compile(source: &str, label: &str, version: (u8, u8)) -> Vec<u8> {
             lang_version: version,
             flags: naga::back::spv::Options::default().flags | naga::back::spv::WriterFlags::DEBUG,
             force_loop_bounding: false,
-            // The only workgroup memory here is the variants' input tile, written whole before any read.
+            // The only workgroup memory here is the multi-pixel variants' weight words and input tile, written whole
+            // before any read.
             zero_initialize_workgroup_memory: naga::back::spv::ZeroInitializeWorkgroupMemoryMode::None,
             ..Default::default()
         },
