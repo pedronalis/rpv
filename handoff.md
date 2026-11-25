@@ -19,7 +19,7 @@ Atualizado: 2026-11-25 11:45
 - Windows (etapa 8 do plano mestre), 25/11: o workspace compila para `x86_64-pc-windows-gnu`; `rpv.exe` de `a2751ea` (pacote atual: commit seguinte, com relógio local e frequência do monitor)
   linkado com o mingw64 (instalado hoje) toca no Wine dentro do Hyprland isolado: janela, decodificação Vulkan Video,
   present_wait2 e interface. Som não provado (o isolado não tem saída de áudio). Pacote para testador:
-  `target/windows/rpv-windows.zip` (exe sem símbolos, exe sem símbolos, sha256 `b4bc5245…`).
+  `target/windows/rpv-windows.zip` (exe sem símbolos, sha256 `b4bc5245…`).
 - Sem remoto configurado: nada foi enviado.
 - Histórico até 25/11: `docs/history/handoff-ate-2026-11-25.md`.
 
