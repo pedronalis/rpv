@@ -1534,6 +1534,7 @@ dependencies = [
  "rpv-mp4",
  "rpv-mpeg2v",
  "rpv-mpeg4v",
+ "rpv-nn",
  "rpv-ogg",
  "rpv-opus",
  "rpv-pcm",
@@ -1792,6 +1793,7 @@ dependencies = [
  "libc",
  "naga",
  "rpv-image",
+ "rpv-nn",
  "serde_json",
 ]
 
@@ -1837,6 +1839,16 @@ dependencies = [
  "rpv-bridge",
  "rpv-core",
  "rpv-vc1",
+]
+
+[[package]]
+name = "rpv-nn"
+version = "0.1.0"
+dependencies = [
+ "ash",
+ "naga",
+ "rpv-image-vk",
+ "serde_json",
 ]
 
 [[package]]

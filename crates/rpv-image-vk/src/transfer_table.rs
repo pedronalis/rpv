@@ -56,7 +56,7 @@ fn build_table() -> Vec<u32> {
 }
 fn power_index(code: u16) -> Option<usize> {
     match code {
-        1 | 6 | 14 | 15 => Some(0),
+        1 | 6 | 7 | 14 | 15 => Some(0),
         4 => Some(1),
         5 => Some(2),
         13 => Some(3),

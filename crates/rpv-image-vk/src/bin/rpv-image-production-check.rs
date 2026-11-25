@@ -73,6 +73,11 @@ fn settings(src: [u32; 2], output: [u32; 2], packing: Packing, depth: u8, kind: 
         dither: false,
         deband: Default::default(),
         clean: false,
+        dering: false,
+        denoise: false,
+        guard: false,
+        edge: false,
+        neural: false,
         chroma_guided: false,
         measure_peak: false,
     }

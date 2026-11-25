@@ -91,7 +91,19 @@ impl Drop for Pump {
 
 pub struct Playback {
     grain_scan: Option<crate::grain_scan::Scan>,
+    /// The scan is over for the decisions that wait on it: answered, failed (an error, a spawn
+    /// that failed) or never started. False until then.
+    scan_over: bool,
+    /// The `cadence-dedup` verdict still measured for this file; dropping it cancels it.
+    cadence_scan: Option<crate::cadence::Scan>,
     grain_model: Option<rpv_image::restore::grain::Model>,
+    grain_floor: [f64; 8],
+    /// The scan's mark: the file was enlarged before it was encoded.
+    upscaled_master: bool,
+    /// The scan's verdict on anime or film; unknown until it answers.
+    content: crate::neural::Content,
+    /// The open file sits under an anime folder (`neural::on_anime_shelf`).
+    anime_shelf: bool,
     direct: Option<Decoder>,
     worker: Option<Pump>,
     pub demux: Metadata,
@@ -123,7 +135,13 @@ impl Playback {
     pub(super) fn from_decoder(mut media: Decoder) -> Self {
         Self {
             grain_scan: None,
+            scan_over: false,
+            cadence_scan: None,
             grain_model: None,
+            grain_floor: [0.0; 8],
+            upscaled_master: false,
+            content: crate::neural::Content::Unknown,
+            anime_shelf: false,
             demux: Metadata {
                 attachments: media.demux.attachments().to_vec(),
                 streams: media.demux.streams().to_vec(),
@@ -151,20 +169,72 @@ impl Playback {
     /// Start after opening/preroll; all file/cache work stays on the scan worker.
     pub fn start_grain_scan(&mut self, path: &Path, cache: std::path::PathBuf) {
         self.grain_scan = None;
+        self.scan_over = false;
         self.grain_model = None;
-        if self.video_index != u32::MAX {
-            self.grain_scan = crate::grain_scan::Scan::spawn(path.to_owned(), cache).ok();
+        self.grain_floor = [0.0; 8];
+        self.upscaled_master = false;
+        self.content = crate::neural::Content::Unknown;
+        self.anime_shelf = crate::neural::on_anime_shelf(path);
+        if self.video_index == u32::MAX {
+            self.scan_over = true;
+            return;
         }
+        // A cached result is taken now, before the first picture: the mark it carries picks
+        // the graph, so opening a cached marked file builds the pipeline once.
+        if let Some(report) = crate::grain_scan::cached(path, cache.clone()) {
+            self.upscaled_master = report.upscaled;
+            self.content = crate::neural::with_shelf(report.content, self.anime_shelf);
+            self.grain_model = Some(report.model);
+            self.grain_floor = report.floor;
+            self.scan_over = true;
+            return;
+        }
+        self.scan_started(crate::grain_scan::Scan::spawn(path.to_owned(), cache));
+    }
+    /// A scan that could not start is over: nothing will answer.
+    fn scan_started(&mut self, spawned: std::io::Result<crate::grain_scan::Scan>) {
+        self.scan_over = spawned.is_err();
+        self.grain_scan = spawned.ok();
+    }
+    /// No scan for this file (no cache directory): over from the start.
+    pub fn no_grain_scan(&mut self) {
+        self.grain_scan = None;
+        self.scan_over = true;
+    }
+    /// Whether the scan is over: answered, failed or never started. Read after `grain_model`.
+    pub fn scan_over(&self) -> bool {
+        self.scan_over
     }
     /// No lock or I/O on the presentation thread. Synthesis consumes this in stage five.
     pub fn grain_model(&mut self) -> Option<&rpv_image::restore::grain::Model> {
         if let Some(result) = self.grain_scan.as_ref().and_then(|scan| scan.poll()) {
             self.grain_scan = None;
+            // An error is an end too: no answer will come for this file.
+            self.scan_over = true;
             if let Ok(report) = result {
+                self.upscaled_master = report.upscaled;
+                self.content = crate::neural::with_shelf(report.content, self.anime_shelf);
                 self.grain_model = Some(report.model);
+                self.grain_floor = report.floor;
             }
         }
         self.grain_model.as_ref()
+    }
+    /// The scan's flat-area texture floor; zeros until the scan finishes. Read after `grain_model`.
+    pub fn grain_floor(&self) -> [f64; 8] {
+        self.grain_floor
+    }
+    /// Arrives with the grain model, when the background scan finishes; false until then.
+    pub fn upscaled_master(&self) -> bool {
+        self.upscaled_master
+    }
+    /// The open file sits under an anime folder: known at open.
+    pub fn anime_shelf(&self) -> bool {
+        self.anime_shelf
+    }
+    /// Arrives with the grain model too; unknown until then.
+    pub fn content(&self) -> crate::neural::Content {
+        self.content
     }
     pub fn use_device(&mut self, ctx: &Arc<DeviceContext>) -> Result<()> {
         if self.current.is_some() {
@@ -176,6 +246,16 @@ impl Playback {
             .as_mut()
             .ok_or_else(disconnected)?
             .use_device(ctx)
+    }
+    /// `cadence-dedup` on this file: call at open, before the first picture and without
+    /// [`Self::use_device`], whose pictures the removal cannot measure.
+    pub fn set_cadence(&mut self, open: crate::cadence::Open) -> Result<()> {
+        self.direct
+            .as_mut()
+            .ok_or_else(disconnected)?
+            .set_cadence(open.state, open.step);
+        self.cadence_scan = open.scan;
+        Ok(())
     }
     /// Call after preroll/restore, while the media clock is paused.
     pub fn start_buffering(&mut self) -> Result<()> {
@@ -422,6 +502,19 @@ impl Playback {
                     )
             })
     }
+    /// Plain text on screen: a sidecar file or an SRT track, drawn with a subtitle look.
+    pub fn plain_subtitles(&self) -> bool {
+        self.subtitles_visible
+            && (!self.sidecar.is_empty() || self.subtitle_codec() == Some(&Codec::Srt))
+    }
+    /// The codec of the subtitle track on screen; `None` without one.
+    pub fn subtitle_codec(&self) -> Option<&Codec> {
+        self.demux
+            .streams
+            .iter()
+            .find(|s| Some(s.index) == self.subtitle_index)
+            .map(|s| &s.codec)
+    }
     /// Selected subtitle data, retaining rich ASS events for the compositor.
     pub fn subtitle_cues(&self) -> &[crate::subtitle::Cue] {
         if !self.subtitles_visible {
@@ -540,5 +633,43 @@ fn decode(
             // responsive without spinning while the output clock catches up.
             backpressure = true;
         }
+    }
+}
+
+#[cfg(test)]
+mod scan_over_tests {
+    use super::Playback;
+    use std::{
+        path::Path,
+        time::{Duration, Instant},
+    };
+    fn open() -> Playback {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-data/matrix-h264-aac.mkv");
+        Playback::open(&path).unwrap()
+    }
+    #[test]
+    fn a_scan_that_fails_or_never_starts_is_over_without_an_answer() {
+        // A spawn that fails: over at once, no model.
+        let mut playback = open();
+        assert!(!playback.scan_over());
+        playback.scan_started(Err(std::io::Error::other("no thread")));
+        assert!(playback.scan_over());
+        assert!(playback.grain_model().is_none());
+        // A scan that ends with an error (a file it cannot read): over once polled, no model.
+        let mut playback = open();
+        let cache = std::env::temp_dir().join(format!("rpv-scan-over-{}", std::process::id()));
+        playback.start_grain_scan(Path::new("/nonexistent/rpv-scan-over.mkv"), cache.clone());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !playback.scan_over() {
+            assert!(playback.grain_model().is_none());
+            assert!(Instant::now() < deadline, "the failed scan never ended");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(playback.grain_model().is_none());
+        // No scan at all (no cache directory): over from the start.
+        let mut playback = open();
+        playback.no_grain_scan();
+        assert!(playback.scan_over());
+        let _ = std::fs::remove_dir_all(cache);
     }
 }

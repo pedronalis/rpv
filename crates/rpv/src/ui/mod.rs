@@ -8,14 +8,18 @@ pub mod episode;
 mod home;
 pub mod icons;
 pub mod layout;
+mod looks;
+mod panels;
+pub mod text;
 
 pub use data::{
-    Chapter, ClockTime, Countdown, HomeView, InfoRow, LanguageChoice, NextUp, Notice, Panel,
-    Recent, SettingsView, TrackItem, UiData, UiState,
+    Chapter, ClockTime, Countdown, HomeView, InfoRow, LanguageChoice, LooksPage, NameEdit,
+    NextUp, Notice, Panel, Recent, SettingsView, TrackItem, UiData, UiState,
 };
 pub use draw::Fonts;
 pub use episode::Episode;
-pub use layout::{Action, DrawItem, HitRect, layout};
+pub use layout::{Action, DrawItem, HitRect, LookOp, layout};
+pub use text::{Msg, UiLang};
 
 /// The interface drawn over one screen: OSD words and the areas a click acts on.
 pub fn draw(
@@ -24,6 +28,7 @@ pub fn draw(
     screen: (u32, u32),
     fonts: &mut Fonts,
 ) -> Result<(Vec<u32>, Vec<HitRect>), String> {
+    fonts.set_lang(data.lang);
     let mut error = None;
     let (items, hits) = layout(state, data, screen, &mut |style, text, tracking| {
         fonts.advance(style, text, tracking).unwrap_or_else(|e| {
@@ -55,10 +60,50 @@ pub enum Screen {
     Primeira,
     /// A file dragged over the start screen.
     Arraste,
+    /// The settings at their subtitle section.
+    Leg,
+    /// The settings copying the episode's subtitle style.
+    Copia,
+    /// The page of subtitle looks with the font list open.
+    Fonte,
+}
+
+/// The fixtures' saved looks: the mockup's "Meu anime", and the one copied from Bokurano 18.
+fn looks(copied: bool) -> Vec<crate::sub_style::SubStyle> {
+    use crate::sub_style::{Backdrop, Outline, Rgb, Shadow, SubStyle};
+    use crate::settings::SubSize;
+    let mine = SubStyle {
+        name: "Meu anime".into(),
+        family: "Noto Sans".into(),
+        bold: true,
+        italic: false,
+        size: SubSize::Medium,
+        color: Rgb(0xFF, 0xF1, 0xA0),
+        outline: Outline::Thin,
+        outline_color: Rgb(0, 0, 0),
+        shadow: Shadow::Soft,
+        backdrop: Backdrop::None,
+    };
+    let mut looks = vec![mine];
+    if copied {
+        looks.push(SubStyle {
+            name: "Bokurano".into(),
+            family: "Open Sans".into(),
+            bold: true,
+            italic: false,
+            size: SubSize::Large,
+            color: Rgb(0xF4, 0xF1, 0xE6),
+            outline: Outline::Thick,
+            outline_color: Rgb(0x1B, 0x24, 0x40),
+            shadow: Shadow::Strong,
+            backdrop: Backdrop::None,
+        });
+    }
+    looks
 }
 
 impl Screen {
-    const NAMES: [(&str, Screen); 11] = [
+    const NAMES: [(&str, Screen); 14] = [
         ("card", Screen::Card),
         ("barra", Screen::Barra),
         ("pausa", Screen::Pausa),
@@ -70,7 +115,17 @@ impl Screen {
         ("inicio", Screen::Inicio),
         ("primeira", Screen::Primeira),
         ("arraste", Screen::Arraste),
+        ("leg", Screen::Leg),
+        ("copia", Screen::Copia),
+        ("fonte", Screen::Fonte),
     ];
+
+    fn settings_shown(self) -> bool {
+        matches!(
+            self,
+            Screen::Config | Screen::Leg | Screen::Copia | Screen::Fonte
+        )
+    }
 
     /// Parses a `--ui-test` argument.
     pub fn from_arg(name: &str) -> Result<Screen, String> {
@@ -87,9 +142,13 @@ impl Screen {
     /// The mockup's state and data for a screen drawn by [`layout`], and the instant of the
     /// episode its background frame comes from.
     pub fn fixture(self, screen: (u32, u32)) -> Option<(UiState, UiData, f64)> {
+        self.fixture_in(screen, UiLang::Pt)
+    }
+    /// [`Self::fixture`] with the episode named as a viewer of `lang` would find it.
+    pub fn fixture_in(self, screen: (u32, u32), lang: UiLang) -> Option<(UiState, UiData, f64)> {
         if let Some(data) = self.home() {
             // Bokurano 18 where it was left, behind the start screen.
-            return Some((UiState::default(), data, 64.39));
+            return Some((UiState::default(), UiData { lang, ..data }, 64.39));
         }
         // The countdown screen shows 23:05 over the picture at 16:44, as the mockup does.
         let (position, clock, paused) = match self {
@@ -110,9 +169,16 @@ impl Screen {
                 true,
             ),
             Screen::Volume | Screen::Info => (1004.0, ClockTime::default(), false),
-            Screen::Faixas | Screen::Config => (312.0, ClockTime::default(), false),
+            Screen::Faixas
+            | Screen::Config
+            | Screen::Leg
+            | Screen::Copia
+            | Screen::Fonte => (312.0, ClockTime::default(), false),
             Screen::Proximo => (1385.0, ClockTime::default(), false),
-            Screen::Card | Screen::Inicio | Screen::Primeira | Screen::Arraste => return None,
+            Screen::Card
+            | Screen::Inicio
+            | Screen::Primeira
+            | Screen::Arraste => return None,
         };
         let instant = if self == Screen::Proximo {
             1004.0
@@ -125,32 +191,38 @@ impl Screen {
             detail: Some(detail.into()),
             active,
         };
-        let row = |label: &str, value: &str, detail: Option<&str>| InfoRow {
-            label: label.into(),
-            value: value.into(),
-            detail: detail.map(Into::into),
+        let named = |code: &str| data::language_name(code, lang).unwrap_or_default();
+        let (serie, titulo) = match lang {
+            UiLang::Ja => ("ぼくらの", "現実"),
+            UiLang::Zh => ("我们的", "现实"),
+            UiLang::En => ("Bokurano", "Reality"),
+            UiLang::Pt => ("Bokurano", "Realidade"),
         };
+        let por = Some("por".to_owned());
         let data = UiData {
             episode: Episode {
-                serie: Some("Bokurano".into()),
+                serie: Some(serie.into()),
                 numero: Some(18),
-                titulo: Some("Realidade".into()),
+                titulo: Some(titulo.into()),
             },
             total: Some(24),
             position,
             duration: Some(1397.0),
-            chapters: [
-                (0.0, "Abertura"),
-                (90.0, "Episódio"),
-                (1307.0, "Encerramento"),
-            ]
-            .into_iter()
-            .map(|(start, name)| Chapter {
-                start,
-                name: name.into(),
-            })
-            .collect(),
-            tracks: "Português · Português".into(),
+            // Chapter names are the file's own data; the fixture's file is named in each language.
+            chapters: [0.0, 90.0, 1307.0]
+                .into_iter()
+                .zip(match lang {
+                    UiLang::Pt => ["Abertura", "Episódio", "Encerramento"],
+                    UiLang::En => ["Opening", "Episode", "Ending"],
+                    UiLang::Zh => ["片头", "正片", "片尾"],
+                    UiLang::Ja => ["オープニング", "本編", "エンディング"],
+                })
+                .map(|(start, name)| Chapter {
+                    start,
+                    name: name.into(),
+                })
+                .collect(),
+            tracks: data::tracks_text(Some((&por, &None)), Some((&por, &None)), lang),
             volume: 65,
             muted: false,
             paused,
@@ -158,44 +230,63 @@ impl Screen {
             fullscreen: true,
             // Bokurano 18's streams, as `track_items` names them.
             audio: vec![
-                track(1, "Português", "Álamo AC3 2.0", true),
-                track(2, "Japonês", "Japonês AC3 2.0", false),
+                track(1, &named("por"), "Álamo AC3 2.0", true),
+                track(2, &named("jpn"), "Japonês AC3 2.0", false),
             ],
             subtitles: vec![
-                track(3, "Português", "Joseph, Hakamatsu & markubex · ASS", true),
-                track(4, "Inglês", "Dekinai · ASS", false),
+                track(3, &named("por"), "Joseph, Hakamatsu & markubex · ASS", true),
+                track(4, &named("eng"), "Dekinai · ASS", false),
                 TrackItem {
                     id: None,
-                    name: "Sem legenda".into(),
+                    name: Msg::NoSubtitles.text(lang).into(),
                     detail: None,
                     active: false,
                 },
             ],
             info: if self == Screen::Info {
-                vec![
-                    row(
-                        "Arquivo",
-                        "Bokurano 18 - Realidade.mkv",
-                        Some("524 MB · 23:17"),
-                    ),
-                    row(
-                        "Vídeo",
-                        "H.264 High 10",
-                        Some("1280×720 · 23,976 quadros/s · decodificado no processador"),
-                    ),
-                    row("Áudio", "AC-3 2.0", Some("48 kHz")),
-                    row("Legenda", "ASS", None),
-                    row("Tela", "2560×1440", Some("165 Hz · SDR")),
-                ]
+                data::info_rows(
+                    &data::MediaFacts {
+                        file_name: "Bokurano 18 - Realidade.mkv".into(),
+                        container: None,
+                        size_bytes: Some(524 * 1024 * 1024),
+                        duration: Some(1397.0),
+                        video: Some(data::VideoFacts {
+                            codec: "H.264 High 10".into(),
+                            width: 1280,
+                            height: 720,
+                            frame_rate: Some(23.976),
+                            bits: None,
+                            color: None,
+                            hardware: Some(false),
+                        }),
+                        audio: Some(data::AudioFacts {
+                            codec: "AC-3".into(),
+                            channels: 2,
+                            sample_rate: 48_000,
+                        }),
+                        subtitle: Some("ASS".into()),
+                        has_subtitles: true,
+                        screen: Some(data::ScreenFacts {
+                            width: 2560,
+                            height: 1440,
+                            refresh_hz: Some(165.0),
+                            hdr: false,
+                            missed: 0,
+                            pace: None,
+                            interp: None,
+                        }),
+                    },
+                    lang,
+                )
             } else {
                 Vec::new()
             },
-            settings: (self == Screen::Config).then(|| {
+            settings: self.settings_shown().then(|| {
                 // The mockup's choices: Japanese audio first, Portuguese subtitles, image
                 // quality and debanding on, medium subtitles at the bottom.
-                let language = |code: &str, name: &str| LanguageChoice {
+                let language = |code: &str| LanguageChoice {
                     code: code.into(),
-                    name: name.into(),
+                    name: named(code),
                     ranked: true,
                 };
                 let values = crate::settings::Settings {
@@ -206,6 +297,11 @@ impl Screen {
                     image_quality: true,
                     image_deband: true,
                     image_clean: false,
+                    image_dering: false,
+                    image_denoise: false,
+                    image_grain_guard: false,
+                    image_edge_upscale: false,
+                    image_neural: crate::neural::NeuralKey::Anime,
                     image_grain: false,
                     image_chroma_guided: false,
                     hwdec: true,
@@ -214,16 +310,39 @@ impl Screen {
                     autoplay_next: true,
                     resume: true,
                     pacing: Default::default(),
-                    interp: Default::default(),
+                    // The engine refuses "Completa" and runs the camera mode.
+                    interp: crate::interp::Mode::All,
+                    cadence_dedup: true,
+                    ui_lang: Some(lang),
+                    sub_style: if self == Screen::Copia {
+                        "Bokurano".into()
+                    } else {
+                        "Meu anime".into()
+                    },
+                    sub_style_ass: false,
                 };
                 SettingsView {
-                    audio: vec![
-                        language("jpn", "Japonês"),
-                        language("por", "Português"),
-                        language("eng", "Inglês"),
-                    ],
-                    subtitle: vec![language("por", "Português"), language("eng", "Inglês")],
+                    audio: vec![language("jpn"), language("por"), language("eng")],
+                    subtitle: vec![language("por"), language("eng")],
+                    looks: crate::sub_style::all(&looks(self == Screen::Copia), values.sub_size),
                     values,
+                    full_refused: true,
+                    // The mockup's fonts, the look's first.
+                    families: [
+                        "Atkinson Hyperlegible",
+                        "Comfortaa",
+                        "Inter",
+                        "Lato",
+                        "Montserrat",
+                        "Noto Sans",
+                        "Noto Sans CJK JP",
+                        "Open Sans",
+                        "Oswald",
+                        "Source Serif 4",
+                    ]
+                    .map(Into::into)
+                    .into(),
+                    can_copy: true,
                 }
             }),
             next: (self == Screen::Proximo).then(|| NextUp {
@@ -236,15 +355,32 @@ impl Screen {
             }),
             home: None,
             dragging: None,
+            lang,
+            scale_factor: 1.0,
         };
         let mut state = UiState::default();
         // The controls show on every screen but the notice, which stands alone.
         let far = std::time::Instant::now() + std::time::Duration::from_secs(24 * 3600);
         match self {
             Screen::Volume => state.notice = Some((Notice::Volume, far)),
-            Screen::Faixas => state.panel = Panel::Tracks,
+            Screen::Faixas => {
+                // The mockup's one-column sheet opens the subtitles.
+                state.panel = Panel::Tracks;
+                state.section = 1;
+            }
             Screen::Info => state.panel = Panel::Info,
             Screen::Config => state.panel = Panel::Settings,
+            Screen::Leg | Screen::Copia | Screen::Fonte => {
+                // On a one-column panel the page is the subtitle section.
+                state.panel = Panel::Settings;
+                state.section = 3;
+                state.looks = if self == Screen::Fonte {
+                    LooksPage::Fonts
+                } else {
+                    LooksPage::Open
+                };
+                state.font_scroll = -1.0;
+            }
             Screen::Proximo => {
                 state.next = Some(Countdown {
                     until: far,
@@ -254,12 +390,25 @@ impl Screen {
             _ => state.visible_until = Some(far),
         }
         if self == Screen::Barra {
-            // The mockup's cursor over the line at 14:02 (842 s of 1397).
-            let scale = screen.1 as f32 / 1440.0;
-            state.hover = Some((
-                (842.0 / 1397.0 * screen.0 as f64) as f32,
-                screen.1 as f32 - 8.0 * scale,
-            ));
+            // The mockup's cursor over the line at 14:02 (842 s of 1397), wherever the window's
+            // shape puts the line: its band is where a click seeks. Text measured at half an em
+            // a character finds it within a few pixels of the real fonts.
+            let (_, hits) = layout::layout(&state, &data, screen, &mut |style, text, _| {
+                text.chars().count() as f32 * style.size * 0.5
+            });
+            if let Some(band) = hits
+                .iter()
+                .find(|h| h.action == Action::Seek)
+                .map(|h| h.rect)
+            {
+                let scale = screen.1 as f32 / 1440.0;
+                let y = if band.y + band.h as i32 >= screen.1 as i32 {
+                    screen.1 as f32 - 8.0 * scale
+                } else {
+                    band.y as f32 + band.h as f32 / 2.0
+                };
+                state.hover = Some((band.x as f32 + 842.0 / 1397.0 * band.w as f32, y));
+            }
         }
         Some((state, data, instant))
     }
@@ -313,7 +462,7 @@ pub fn render(
 ) -> Result<Vec<u32>, String> {
     match screen {
         Screen::Card => card::render(width, height, fonts),
-        other => match other.fixture((width, height)) {
+        other => match other.fixture_in((width, height), fonts.lang()) {
             Some((state, data, _)) => Ok(draw(&state, &data, (width, height), fonts)?.0),
             None => Err(format!("--ui-test: {other:?} ainda não foi desenhada")),
         },
@@ -337,11 +486,28 @@ mod tests {
         assert_eq!(Screen::from_arg("inicio"), Ok(Screen::Inicio));
         assert_eq!(Screen::from_arg("primeira"), Ok(Screen::Primeira));
         assert_eq!(Screen::from_arg("arraste"), Ok(Screen::Arraste));
+        assert_eq!(Screen::from_arg("leg"), Ok(Screen::Leg));
+        assert_eq!(Screen::from_arg("copia"), Ok(Screen::Copia));
         let error = Screen::from_arg("menu").unwrap_err();
         assert!(
             error.contains("desconhecida") && error.contains("config"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn japanese_and_chinese_episode_names_draw_on_every_player_screen() {
+        for lang in [UiLang::Ja, UiLang::Zh] {
+            let mut fonts = Fonts::new(None);
+            fonts.set_lang(lang);
+            for screen in [Screen::Barra, Screen::Pausa, Screen::Info, Screen::Inicio] {
+                let words = render(screen, 2560, 1440, &mut fonts).unwrap();
+                assert!(words[1] > 0, "{lang:?} {screen:?}");
+            }
+            let (_, data, _) = Screen::Info.fixture_in((2560, 1440), lang).unwrap();
+            assert_eq!(data.lang, lang);
+            assert!(!data.episode.titulo.unwrap().is_ascii());
+        }
     }
 
     #[test]
@@ -375,6 +541,14 @@ mod tests {
                 // the GPU keeps for the overlay.
                 let home = matches!(screen, Screen::Inicio | Screen::Primeira | Screen::Arraste);
                 let budget = if home { 4096 } else { budget };
+                // Variant C's settings draw the ladders' words at 58 px beside four smaller
+                // sizes (1596 rows at 1440 lines on 24 Nov); the panel changes only on a click
+                // or a hover, never while it only plays.
+                let budget = if screen == Screen::Config {
+                    budget.max(2048)
+                } else {
+                    budget
+                };
                 assert!(
                     rows <= budget,
                     "{screen:?} {width}x{height}: {rows} atlas rows"

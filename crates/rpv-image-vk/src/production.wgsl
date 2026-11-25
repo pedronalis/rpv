@@ -74,14 +74,23 @@ fn clean_code(plane:u32,x:u32,y:u32,base:u32)->f32 {
  let limit=bitcast<f32>(params[833u])*0.25*f32(1u<<(params[8u]-8u))*bitcast<f32>(params[832u]);
  return clamp(compact_code(plane,x,y,base),center-limit,center+limit);
 }
+fn dering_active()->bool {return (params[838u]&1u)!=0u;}
+fn anime_source_detail()->bool {return (params[838u]&256u)!=0u;}
+fn gentle_sd_cleanup()->bool {return (params[838u]&512u)!=0u;}
+// Output region of a restore stage (params[838]: bit 2 contour, bit 3 cleanup).
+fn region_base(bit:u32)->u32 {return select(0u,compact_words(),(params[838u]&bit)!=0u);}
 fn sample_code(plane:u32,x:u32,y:u32)->f32 {
- if params[39u]==0u||((params[835u]&1u)==0u&&!clean_active()) {return source_code(plane,x,y);}
- if (params[835u]&1u)==0u {return clean_code(plane,x,y,0u);}
+ if params[39u]==0u||((params[835u]&4u)==0u&&!clean_active()) {return source_code(plane,x,y);}
+ if (params[835u]&4u)==0u {return clean_code(plane,x,y,0u);}
  return compact_code(plane,x,y,0u);
 }
-fn deband_source(plane:u32,x:u32,y:u32)->f32 {
- if clean_active() {return clean_code(plane,x,y,compact_words());}
+fn dering_source(plane:u32,x:u32,y:u32)->f32 {
+ if clean_active() {return clean_code(plane,x,y,region_base(8u));}
  return source_code(plane,x,y);
+}
+fn deband_source(plane:u32,x:u32,y:u32)->f32 {
+ if dering_active() {return compact_code(plane,x,y,region_base(4u));}
+ return dering_source(plane,x,y);
 }
 // Radius-one bilateral in native code units, matching the FP64 CPU oracle.
 fn restore_clean(plane:u32,at:vec2<u32>,size:vec2<u32>)->f32 {
@@ -104,6 +113,100 @@ fn restore_clean(plane:u32,at:vec2<u32>,size:vec2<u32>)->f32 {
  let delta=clamp(strength*sum/weights,-limit,limit);
  return clamp((center+delta)/maximum,0.0,1.0);
 }
+// Stroke-contour cleanup, matching restore/dering.rs: Prewitt edges (60 codes),
+// a one-pixel band beside them, MinBlur of the 3x3 median and mean, elastic cap.
+// The window is plain scalars: no private globals, no indexed storage.
+fn dering_tap(origin:vec2<i32>,high:vec2<i32>,i:i32,j:i32)->f32 {
+ let pos=vec2<u32>(clamp(origin+vec2(i-2,j-2),vec2(0),high));
+ return dering_source(0u,pos.x,pos.y);
+}
+fn strong(a:f32,b:f32,c:f32,d:f32,f:f32,g:f32,h:f32,i:f32,limit:f32)->bool {
+ let gx=(a+d+g)-(c+f+i);let gy=(a+b+c)-(g+h+i);
+ return gx*gx+gy*gy>limit;
+}
+fn restore_dering(at:vec2<u32>,size:vec2<u32>)->f32 {
+ let maximum=f32((1u<<params[8u])-1u);
+ let scale=f32(1u<<(params[8u]-8u));
+ let high=vec2<i32>(size)-vec2(1);let origin=vec2<i32>(at);
+ let limit=3600.0*scale*scale;
+ let w00=dering_tap(origin,high,0,0);
+ let w01=dering_tap(origin,high,1,0);
+ let w02=dering_tap(origin,high,2,0);
+ let w03=dering_tap(origin,high,3,0);
+ let w04=dering_tap(origin,high,4,0);
+ let w10=dering_tap(origin,high,0,1);
+ let w11=dering_tap(origin,high,1,1);
+ let w12=dering_tap(origin,high,2,1);
+ let w13=dering_tap(origin,high,3,1);
+ let w14=dering_tap(origin,high,4,1);
+ let w20=dering_tap(origin,high,0,2);
+ let w21=dering_tap(origin,high,1,2);
+ let w22=dering_tap(origin,high,2,2);
+ let w23=dering_tap(origin,high,3,2);
+ let w24=dering_tap(origin,high,4,2);
+ let w30=dering_tap(origin,high,0,3);
+ let w31=dering_tap(origin,high,1,3);
+ let w32=dering_tap(origin,high,2,3);
+ let w33=dering_tap(origin,high,3,3);
+ let w34=dering_tap(origin,high,4,3);
+ let w40=dering_tap(origin,high,0,4);
+ let w41=dering_tap(origin,high,1,4);
+ let w42=dering_tap(origin,high,2,4);
+ let w43=dering_tap(origin,high,3,4);
+ let w44=dering_tap(origin,high,4,4);
+ let centre=w22;
+ var band=false;
+ band=band||(origin.x>0 && origin.y>0 && strong(w00,w01,w02,w10,w12,w20,w21,w22,limit));
+ band=band||(origin.y>0 && strong(w01,w02,w03,w11,w13,w21,w22,w23,limit));
+ band=band||(origin.x<high.x && origin.y>0 && strong(w02,w03,w04,w12,w14,w22,w23,w24,limit));
+ band=band||(origin.x>0 && strong(w10,w11,w12,w20,w22,w30,w31,w32,limit));
+ let own=strong(w11,w12,w13,w21,w23,w31,w32,w33,limit);
+ band=band||(origin.x<high.x && strong(w12,w13,w14,w22,w24,w32,w33,w34,limit));
+ band=band||(origin.x>0 && origin.y<high.y && strong(w20,w21,w22,w30,w32,w40,w41,w42,limit));
+ band=band||(origin.y<high.y && strong(w21,w22,w23,w31,w33,w41,w42,w43,limit));
+ band=band||(origin.x<high.x && origin.y<high.y && strong(w22,w23,w24,w32,w34,w42,w43,w44,limit));
+ if own||!band {return centre/maximum;}
+ let sum=w11+w12+w13+w21+w22+w23+w31+w32+w33;
+ let m0_0=w11;
+ let m0_1=w12;
+ let m0_2=w13;
+ let m0_3=w21;
+ let m0_4=w22;
+ let m0_5=w23;
+ let m0_6=w31;
+ let m0_7=w32;
+ let m0_8=w33;
+ let lo1=min(m0_1,m0_2);let hi1=max(m0_1,m0_2);
+ let lo2=min(m0_4,m0_5);let hi2=max(m0_4,m0_5);
+ let lo3=min(m0_7,m0_8);let hi3=max(m0_7,m0_8);
+ let lo4=min(m0_0,lo1);let hi4=max(m0_0,lo1);
+ let lo5=min(m0_3,lo2);let hi5=max(m0_3,lo2);
+ let lo6=min(m0_6,lo3);let hi6=max(m0_6,lo3);
+ let lo7=min(hi4,hi1);let hi7=max(hi4,hi1);
+ let lo8=min(hi5,hi2);let hi8=max(hi5,hi2);
+ let lo9=min(hi6,hi3);let hi9=max(hi6,hi3);
+ let lo10=min(lo4,lo5);let hi10=max(lo4,lo5);
+ let lo11=min(hi8,hi9);let hi11=max(hi8,hi9);
+ let lo12=min(lo8,lo9);let hi12=max(lo8,lo9);
+ let lo13=min(hi10,lo6);let hi13=max(hi10,lo6);
+ let lo14=min(lo7,lo12);let hi14=max(lo7,lo12);
+ let lo15=min(hi7,lo11);let hi15=max(hi7,lo11);
+ let lo16=min(hi14,hi12);let hi16=max(hi14,hi12);
+ let lo17=min(lo16,lo15);let hi17=max(lo16,lo15);
+ let lo18=min(hi13,lo17);let hi18=max(hi13,lo17);
+ let lo19=min(hi18,hi17);let hi19=max(hi18,hi17);
+ let median=lo19;
+ let dm=median-centre;let db=(sum-9.0*centre)/9.0;
+ var d=0.0;
+ if dm*db>0.0 {d=select(db,dm,abs(dm)<abs(db));}
+ var dark=12.0;var light=3.0;
+ if ((params[838u]>>1u)&1u)!=0u {dark=6.0;light=2.0;}
+ let t=select(light,dark,d<0.0)*scale;
+ let f=clamp((2.0*t-abs(d))/t,0.0,1.0);
+ if gentle_sd_cleanup() {return clamp(centre+0.5*d*f,0.0,maximum)/maximum;}
+ return clamp(centre+d*f,0.0,maximum)/maximum;
+}
+
 // libplacebo v7.360.0 pl_shader_deband: nearest samples, threshold/1000,
 // four mirrored offsets, original input at each iteration, grain/1000 at end.
 // Integer PCG, Q14 directions and Q8 radius match restore.rs exactly.
@@ -133,7 +236,11 @@ fn restore_random(state:ptr<function,u32>)->u32 {
  return (word>>22u)^word;
 }
 fn restore_deband(plane:u32,at:vec2<u32>,size:vec2<u32>)->f32 {
- var state=at.x^(at.y*0x9e3779b9u)^params[11u]^(params[12u]*0x85ebca6bu);
+ let source_detail=anime_source_detail();
+ let position=at.x^(at.y*0x9e3779b9u);
+ let frame=params[11u]^(params[12u]*0x85ebca6bu);
+ // Stable taps avoid introducing motion in an otherwise stationary flat area.
+ var state=position^select(frame,0u,source_detail);
  let maximum=f32((1u<<params[8u])-1u);
  var res=deband_source(plane,at.x,at.y);
  let distance=((restore_random(&state)>>16u)*4096u)>>16u;
@@ -146,9 +253,16 @@ fn restore_deband(plane:u32,at:vec2<u32>,size:vec2<u32>)->f32 {
   avg+=deband_source(plane,pos.x,pos.y);
  }
  avg*=0.25;
- if abs(res-avg)<=3.0*maximum/1000.0 {res=avg;}
+ if abs(res-avg)<=3.0*maximum/1000.0 {res=mix(res,avg,select(1.0,0.25,source_detail));}
  let grain=bitcast<f32>(params[42u]);
- if grain>0.0&&params[837u]==0u {let noise=f32(restore_random(&state)>>8u)/16777216.0-0.5;res+=min(abs(res),grain*maximum/1000.0)*noise;}
+ if grain>0.0&&params[837u]==0u {
+  if source_detail {
+   state=position^frame;
+   let distance_seed=restore_random(&state);let direction_seed=restore_random(&state);
+  }
+  let noise=f32(restore_random(&state)>>8u)/16777216.0-0.5;
+  res+=min(abs(res),grain*maximum/1000.0)*noise;
+ }
  return clamp(res/maximum,0.0,1.0);
 }
 // The same deband PCG sequence, deferred only for the guided path.
@@ -161,20 +275,28 @@ fn deferred_deband_grain(at:vec2<u32>,value:f32)->f32 {
 }
 fn restore_planes(at:vec2<u32>) {
  let size=vec2(params[0u],params[1u]);let x=at.x*2u;
+ let second=vec2(min(x+1u,size.x-1u),at.y);
+ let maximum=f32((1u<<params[8u])-1u);
  var base=0u;var a=0.0;var b=0.0;
- if dispatch.mode==9u {
-  if (params[835u]&1u)!=0u {base=compact_words();}
+ if dispatch.mode==10u {
+  base=region_base(4u);
+  a=restore_dering(vec2(x,at.y),size);
+  b=restore_dering(second,size);
+ } else if dispatch.mode==9u {
+  base=region_base(8u);
   a=restore_clean(0u,vec2(x,at.y),size);
-  b=restore_clean(0u,vec2(min(x+1u,size.x-1u),at.y),size);
+  b=restore_clean(0u,second,size);
  } else {
   a=restore_deband(0u,vec2(x,at.y),size);
-  b=restore_deband(0u,vec2(min(x+1u,size.x-1u),at.y),size);
+  b=restore_deband(0u,second,size);
  }
  restored[base+at.y*params[40u]+at.x]=pack2x16unorm(vec2(a,b));
  let chroma=(size+vec2(1u))/2u;
  if all(at<chroma) {
   var cb=0.0;var cr=0.0;
-  if dispatch.mode==9u {cb=restore_clean(1u,at,chroma);cr=restore_clean(2u,at,chroma);}
+  if dispatch.mode==10u {cb=dering_source(1u,at.x,at.y)/maximum;cr=dering_source(2u,at.x,at.y)/maximum;}
+  else if dispatch.mode==9u {cb=restore_clean(1u,at,chroma);cr=restore_clean(2u,at,chroma);}
+  else if anime_source_detail() {cb=source_code(1u,at.x,at.y)/maximum;cr=source_code(2u,at.x,at.y)/maximum;}
   else {cb=restore_deband(1u,at,chroma);cr=restore_deband(2u,at,chroma);}
   restored[base+params[41u]+at.y*params[40u]+at.x]=pack2x16unorm(vec2(cb,cr));
  }
@@ -473,13 +595,142 @@ fn domain_inverse(v:vec3<f32>)->vec3<f32> {
  if params[232u]==0u {return v;}
  return ipt_matrix(134u)*domain_decode(v);
 }
+fn aperture_luma(rgb: vec3<f32>) -> f32 {
+ let matrix=params[66u];
+ var rb=vec2(0.299,0.114);
+ switch matrix {
+  case 1u:{rb=vec2(0.2126,0.0722);}
+  case 7u:{rb=vec2(0.212,0.087);}
+  case 9u:{rb=vec2(0.2627,0.0593);}
+  default:{}
+ }
+ return dot(rgb,vec3(rb.x,1.0-rb.x-rb.y,rb.y));
+}
+
+fn aperture_code(origin: vec2<i32>, p: vec2<i32>) -> f32 {
+ return polar_tile[(p.y-origin.y)*16+p.x-origin.x].w;
+}
+
+fn aperture_orientation(origin: vec2<i32>, base: vec2<i32>, phase: vec2<f32>) -> vec3<f32> {
+ let kernel = vec4(1.0-phase.x, 2.0-phase.x, 1.0+phase.x, phase.x);
+ let vertical = vec4(1.0-phase.y, 2.0-phase.y, 1.0+phase.y, phase.y);
+ var tensor = vec3(0.0);
+ for (var j=0; j<4; j++) {
+  for (var i=0; i<4; i++) {
+   let at=base+vec2(i-1,j-1);
+   let x=aperture_code(origin,at+vec2(1,0))-aperture_code(origin,at-vec2(1,0));
+   let y=aperture_code(origin,at+vec2(0,1))-aperture_code(origin,at-vec2(0,1));
+   tensor+=kernel[i]*vertical[j]*vec3(x*x,x*y,y*y);
+  }
+ }
+ let q=vec2(tensor.x-tensor.z,2.0*tensor.y);
+ let gap=length(q);
+ let coherence=clamp((gap/(tensor.x+tensor.z+1.0/(219.0*219.0))-0.65)/0.35,0.0,1.0);
+ let strength=clamp((sqrt(gap)*0.25*219.0-8.0)/12.0,0.0,1.0);
+ let confidence=coherence*strength;
+ if confidence==0.0 {return vec3(1.0,0.0,0.0);}
+ let angle=0.5*atan2(q.y,q.x);
+ let normal=vec2(cos(angle),sin(angle));
+ // Native horizontal and vertical edges need no tangential correction.
+ let tilt=abs(2.0*normal.x*normal.y);
+ let axis=smoothstep(0.03,0.16,tilt);
+ // Strong magnification makes an uncertain near-45-degree fit more visible.
+ let scale=min(f32(params[6u])/f32(params[4u]),f32(params[7u])/f32(params[5u]));
+ let taper=1.0-0.75*smoothstep(2.0,2.75,scale)*smoothstep(0.90,1.0,tilt);
+ return vec3(normal,confidence*axis*taper);
+}
+
+// The longest radius is 2.3 source pixels, so offsets [-2, 3] cover every cell phase.
+fn aperture_polar(origin: vec2<i32>, base: vec2<i32>, center:vec2<f32>,
+                  reference: f32, normal: vec2<f32>, confidence: f32) -> f32 {
+ let rn=1.0;
+ let rt=1.0+0.15*confidence;
+ let tangent=vec2(-normal.y,normal.x);
+ let table=polar_table();
+ var s=0.0;
+ var ws=0.0;
+ var pos=0.0;
+ var wp=0.0;
+ for (var j=-2; j<=3; j++) {
+  let dy=f32(j)-center.y;
+  for (var i=-2; i<=3; i++) {
+   let offset=vec2(f32(i)-center.x,dy);
+   let n=dot(offset,normal)/rn;
+   let t=dot(offset,tangent)/rt;
+   let w=polar_weight(table,n*n+t*t);
+   if w==0.0 {continue;}
+   let d=aperture_code(origin,base+vec2(i,j))-reference;
+   s+=w*d; ws+=w;
+   if w>0.0 {pos+=w*d; wp+=w;}
+  }
+ }
+ let middle=reference+pos/wp;
+ var lo=0.0;
+ var hi=0.0;
+ let cell=vec2<i32>(floor(center));
+ for (var j=-1; j<=2; j++) {
+  for (var i=-1; i<=2; i++) {
+   let tap=cell+vec2(i,j);
+   let d=vec2<f32>(tap)-center;
+   let span=(aperture_code(origin,base+tap)-middle)*antiring_fade(dot(d,d));
+   lo=min(lo,span); hi=max(hi,span);
+  }
+ }
+ let raw=reference+s/ws;
+ return mix(raw,clamp(raw,middle+lo,middle+hi),bitcast<f32>(params[13u]));
+}
+
+fn aperture_gain(origin: vec2<i32>, base: vec2<i32>, phase: vec2<f32>,
+                    rgb: vec3<f32>, isotropic: f32) -> f32 {
+ let minimum=min(rgb.x,min(rgb.y,rgb.z));
+ let maximum=max(rgb.x,max(rgb.y,rgb.z));
+ let middle=aperture_luma(rgb);
+ // Discard inputs that need the existing signed/unclamped range.
+ let fade=min(smoothstep(0.0,2.0/219.0,minimum),
+              smoothstep(0.0,2.0/219.0,1.0-maximum));
+ if fade==0.0 || middle<=0.0 {return 1.0;}
+ var low=0.0;
+ var high=0.0;
+ for (var j=0; j<=1; j++) {
+  let v=select(1.0-phase.y,phase.y,j==1);
+  for (var i=0; i<=1; i++) {
+   let u=select(1.0-phase.x,phase.x,i==1);
+   let d=1.0-u*v;
+   // At a cell seam the leaving and entering corners have exactly zero capacity.
+   let effect=(aperture_code(origin,base+vec2(i,j))-middle)*(1.0-d*d*d);
+   low=min(low,effect);
+   high=max(high,effect);
+  }
+ }
+ // A zero local envelope permits no change, independent of the fitted direction.
+ if low==0.0 && high==0.0 {return 1.0;}
+ let orientation=aperture_orientation(origin,base,phase);
+ if orientation.z==0.0 {return 1.0;}
+ let reference=aperture_code(origin,base);
+ let proposal=aperture_polar(origin,base,phase,reference,
+                              orientation.xy,orientation.z)-isotropic;
+ let delta=clamp(fade*proposal,low,high);
+ if delta==0.0 {return 1.0;}
+ return clamp(1.0+delta/middle,0.0,1.0/maximum);
+}
+
+fn aperture_enabled() -> bool {
+ // params[277] is the target transfer from the color-encode plan.
+ let transfer_out=params[277u];
+ // The correction must precede only an identity tone curve plus clipping.
+ let tone_is_clamp=params[50u]==0u && params[196u]==0u && params[195u]==params[197u];
+ return params[232u]==3u && params[66u]!=0u && transfer_out!=16u && transfer_out!=18u &&
+        tone_is_clamp;
+}
+
 // Every invocation reaches the barrier; only polar groups load.
 fn polar_preload_rgb(gid:vec2<u32>,local:u32) {
  if params[16u]!=0u {
   let origin=polar_rgb_origin(gid);
   for(var i=local;i<256u;i+=64u) {
    let at=vec2<i32>(clamp(origin.x+i32(i%16u),0,i32(params[4u])-1),clamp(origin.y+i32(i/16u),0,i32(params[5u])-1));
-   polar_tile[i]=vec4(domain_forward(textureLoad(rgb_input,at,0).rgb),0.0);
+   let rgb=domain_forward(textureLoad(rgb_input,at,0).rgb);
+   polar_tile[i]=vec4(rgb,select(0.0,aperture_luma(rgb),aperture_enabled()));
   }
  }
  workgroupBarrier();
@@ -504,15 +755,41 @@ fn polar_rgb(gid:vec2<u32>)->vec3<f32> {
  let result=reference+sum/total;
  // Only offsets -1..=2 lie within the fade's outer radius (< 2).
  let mean=reference+lobe_sum/lobe_total;var below=vec3<f32>(0.0);var above=vec3<f32>(0.0);
+ let enabled=aperture_enabled();
+ var luma_below=0.0; var luma_above=0.0;
  for(var j=2;j<6;j++) {
   let dy=f32(j-3)-cy.y;
   for(var i=2;i<6;i++) {
    let dx=f32(i-3)-cx.y;let fade=antiring_fade(dx*dx+dy*dy);
    let d=polar_rgb_at(origin,bx+i-3,by+j-3)-mean;
    below=max(below,-d*fade);above=max(above,d*fade);
+   if enabled {
+    let y=aperture_luma(d)*fade;
+    luma_below=max(luma_below,-y); luma_above=max(luma_above,y);
+   }
   }
  }
- return domain_inverse(mix(result,clamp(result,mean-below,mean+above),bitcast<f32>(params[13u])));
+ let amount=bitcast<f32>(params[13u]);
+ let rgb=mix(result,clamp(result,mean-below,mean+above),amount);
+ if !enabled {return domain_inverse(rgb);}
+ let raw=aperture_luma(result); let y=aperture_luma(mean);
+ let middle=mix(raw,clamp(raw,y-luma_below,y+luma_above),amount);
+ let gain=aperture_gain(origin,vec2(bx,by),vec2(cx.y,cy.y),rgb,middle);
+ let original=domain_inverse(rgb);
+ if gain==1.0 {return original;}
+ // Gamut conversion can clip a channel even when every source channel was in range.
+ let white=bitcast<f32>(params[197u]);
+ let low=min(original.x,min(original.y,original.z));
+ let high=max(original.x,max(original.y,original.z));
+ if low<=0.0 || high>=white {return original;}
+ // A shared encoded gain becomes a shared linear gain after gamma and the matrix.
+ let linear_gain=pow(gain,2.4);
+ let room=white-high;
+ let inside=min(smoothstep(0.0,white*0.0078125,low),
+                smoothstep(0.0,white*0.0078125,room));
+ // Fade the shared change, then fit its positive part into target headroom.
+ let change=min(inside*(linear_gain-1.0),room/high);
+ return original*(1.0+change);
 }
 // 4:2:0 chroma codes for a conversion group (8 luma columns, 8 or 16 rows
 // after specialization) fit 16x16 chroma samples; stored as (u,v) in tile_u.
@@ -565,14 +842,18 @@ fn polar_uv(gid:vec2<u32>,pos:vec2<u32>)->vec2<f32> {
  }
  return mix(result,clamp(result,mean-below,mean+above),bitcast<f32>(params[13u]));
 }
-// Nonnegative representation of the bounded polar baseline, range-weighted
-// continuously by restored luma. No synthetic grain participates in this guide.
+// Keep the guide independent of the neural correction when using the original chroma.
+fn chroma_guide_code(pos:vec2<u32>)->f32 {
+ if anime_source_detail() {return source_code(0u,pos.x,pos.y);}
+ return sample_code(0u,pos.x,pos.y);
+}
+// Nonnegative representation of the bounded polar baseline, continuously range-weighted.
 fn chroma_guide_at(pos:vec2<f32>)->f32 {
  let xy=clamp(pos,vec2(0.0),vec2<f32>(vec2(params[0u]-1u,params[1u]-1u)));
  let base=vec2<u32>(floor(xy));let frac=xy-vec2<f32>(base);
  let next=min(base+vec2(1u),vec2(params[0u]-1u,params[1u]-1u));
- let a=sample_code(0u,base.x,base.y);let b=sample_code(0u,next.x,base.y);
- let c=sample_code(0u,base.x,next.y);let d=sample_code(0u,next.x,next.y);
+ let a=chroma_guide_code(base);let b=chroma_guide_code(vec2(next.x,base.y));
+ let c=chroma_guide_code(vec2(base.x,next.y));let d=chroma_guide_code(next);
  return mix(mix(a,b,frac.x),mix(c,d,frac.x),frac.y);
 }
 fn chroma_guided(gid:vec2<u32>,pos:vec2<u32>)->vec2<f32> {
@@ -595,7 +876,7 @@ fn chroma_guided(gid:vec2<u32>,pos:vec2<u32>)->vec2<f32> {
  var alpha=vec2(0.0);
  if extreme.x!=mean.x {alpha.x=clamp((legacy.x-mean.x)/(extreme.x-mean.x),0.0,1.0);}
  if extreme.y!=mean.y {alpha.y=clamp((legacy.y-mean.y)/(extreme.y-mean.y),0.0,1.0);}
- let guide_center=sample_code(0u,pos.x,pos.y);let sigma=4.0*f32(1u<<(params[8u]-8u));
+ let guide_center=chroma_guide_code(pos);let sigma=4.0*f32(1u<<(params[8u]-8u));
  let maximum=vec2<i32>(i32((params[0u]+1u)/2u)-1,i32((params[1u]+1u)/2u)-1);
  var psum=vec2(0.0);var ptotal=0.0;var esum=vec2(0.0);var etotal=vec2(0.0);var extrema=vec2(0.0);var flat=true;
  for(var j=-1;j<=2;j++) {
@@ -686,7 +967,7 @@ fn main(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(local_invocation_i
  if dispatch.mode==0u {wide_preload_uv(gid.xy,local);}
  if dispatch.mode==1u {polar_preload_rgb(gid.xy,local);}
  let at=gid.xy;if at.x>=dispatch.width||at.y>=dispatch.height{return;}
- if dispatch.mode==8u||dispatch.mode==9u {restore_planes(at);return;}
+ if dispatch.mode==8u||dispatch.mode==9u||dispatch.mode==10u {restore_planes(at);return;}
  var result=vec3<f32>(0.0);var destination_at=at;
  let origin=vec2<u32>(params[45u],params[46u]);
  let horizontal=params[4u]!=params[6u];let vertical=params[5u]!=params[7u];
@@ -698,15 +979,16 @@ fn main(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(local_invocation_i
    else if params[837u]!=0u {let uv=chroma_guided(gid.xy,pos);samples=mat3x2(wide(sample_code(0u,pos.x,pos.y)),wide(uv.x),wide(uv.y));}
    else if params[17u]!=0u {let uv=polar_uv(gid.xy,pos);samples=mat3x2(wide(sample_code(0u,pos.x,pos.y)),wide(uv.x),wide(uv.y));}
    else{samples=mat3x2(wide(sample_code(0u,pos.x,pos.y)),wide_uv(1u,pos.x,pos.y),wide_uv(2u,pos.x,pos.y));}
+   let grain_planes=select(3,1,anime_source_detail());
    if params[837u]!=0u&&(params[835u]&1u)!=0u&&bitcast<f32>(params[42u])>0.0 {
-    for(var plane=0;plane<3;plane++) {
+    for(var plane=0;plane<grain_planes;plane++) {
      let original=samples[plane].x+samples[plane].y;
      let xy=select(pos/2u,pos,plane==0);
      samples[plane]=wide_add(samples[plane],wide(deferred_deband_grain(xy,original)));
     }
    }
    if params[836u]!=0u {
-    for(var plane=0;plane<3;plane++) {
+    for(var plane=0;plane<grain_planes;plane++) {
      let original=samples[plane].x+samples[plane].y;
      samples[plane]=wide_add(samples[plane],wide(measured_grain(plane,pos,original)));
     }

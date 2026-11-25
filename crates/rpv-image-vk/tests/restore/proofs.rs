@@ -20,10 +20,12 @@ fn every_switch_combination_records_cpu_gpu_and_retained_at_both_depths() {
     let g = model();
     for depth in [8, 10] {
         let (_, bytes) = fixture([48, 32], depth);
-        for mask in 0..16 {
+        for mask in 0..64 {
             let mut s = settings([48, 32], depth, mask & 1 != 0);
             s.clean = mask & 2 != 0;
             s.chroma_guided = mask & 4 != 0;
+            s.dering = mask & 16 != 0;
+            s.denoise = mask & 32 != 0;
             let grain = (if mask & 8 != 0 { Some(&g) } else { None }, false);
             let q = Some(restore::level::Quantizer::h26x(
                 restore::level::Codec::Hevc,
@@ -37,7 +39,7 @@ fn every_switch_combination_records_cpu_gpu_and_retained_at_both_depths() {
             assert_eq!(cpu, retained);
         }
     }
-    println!("all 16 switch combinations: CPU/GPU/retained, 8/10 bits, validation clean");
+    println!("all 64 switch combinations: CPU/GPU/retained, 8/10 bits, validation clean");
 }
 
 fn timed(
@@ -109,16 +111,29 @@ fn warmed_restore_cost_is_at_most_three_ms_and_idle_cost_is_recorded() {
             ("chroma_guided", 4),
             ("grain", 8),
             ("all", 15),
+            ("contour", 16),
+            ("all_contour", 31),
+            ("denoise", 32),
+            ("all_denoise", 63),
+            ("clean_contour", 18),
+            ("clean_contour_guard", 82),
+            ("all_denoise_guard", 127),
         ] {
             let mut s = settings(extent, 10, mask & 1 != 0);
             s.clean = mask & 2 != 0;
             s.chroma_guided = mask & 4 != 0;
+            s.dering = mask & 16 != 0;
+            s.denoise = mask & 32 != 0;
+            s.guard = mask & 64 != 0;
             let mut p = Pipeline::new(
                 ctx.clone(),
                 Plan::new(s, bytes.len() as u64).unwrap(),
                 bytes.len() as u64,
             )
             .unwrap();
+            if mask & 64 != 0 {
+                p.set_guard_floor(&[1.0; 8]);
+            }
             unsafe {
                 p.prepare_frame(
                     Input::Cpu(&bytes),
@@ -128,6 +143,7 @@ fn warmed_restore_cost_is_at_most_three_ms_and_idle_cost_is_recorded() {
                         40,
                     )),
                     0.0,
+                    false,
                 )
                 .unwrap();
                 p.set_grain(mask & 8 != 0, Some(&g), false).unwrap();
@@ -198,6 +214,13 @@ fn warmed_restore_cost_is_at_most_three_ms_and_idle_cost_is_recorded() {
             .unwrap()
             <= 3.0,
         "1080p warmed restore exceeds 3.0 ms; see custo.json"
+    );
+    assert!(
+        rows[0]["fronts"]["all_contour"]["added_restore_ms"]
+            .as_f64()
+            .unwrap()
+            <= 3.0,
+        "1080p warmed restore with the contour exceeds 3.0 ms; see custo.json"
     );
 }
 

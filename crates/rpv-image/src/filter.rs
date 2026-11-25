@@ -386,3 +386,153 @@ impl Weights {
         Ok(result * (1.0 - antiring) + result.clamp(a.min(b), a.max(b)) * antiring)
     }
 }
+
+/// Radius of `ewa_lanczossharp` in source samples: the third zero of jinc.
+pub const EWA_LANCZOS_RADIUS: f64 = 3.2383154841662362;
+/// First zero of jinc, the window's own radius (it falls to zero at the filter radius).
+pub const JINC_FIRST_ZERO: f64 = 1.2196698912665045;
+/// libplacebo's `ewa_lanczossharp` blur: the jinc argument is divided by it.
+pub const EWA_LANCZOS_BLUR: f64 = 0.9812505644269356;
+/// Antiringing strength libplacebo gives `ewa_lanczossharp`.
+pub const EWA_LANCZOS_ANTIRING: f64 = 0.6;
+/// Intervals of the radial table of the EWA kernel, uniform in squared radius.
+pub const EWA_INTERVALS: usize = 2048;
+
+/// Bessel function of the first kind, order one, by the trapezoid rule on
+/// `J1(x) = 1/pi * integral_0^pi cos(t - x sin t) dt`. The integrand is periodic and
+/// analytic, so 192 nodes are exact to machine precision for the arguments used here (< 25).
+pub fn bessel_j1(x: f64) -> f64 {
+    const N: usize = 192;
+    let mut sum = 0.0;
+    for i in 0..=N {
+        let t = std::f64::consts::PI * i as f64 / N as f64;
+        let w = if i == 0 || i == N { 0.5 } else { 1.0 };
+        sum += w * (t - x * t.sin()).cos();
+    }
+    sum / N as f64
+}
+/// `2 J1(pi x) / (pi x)`, one at the origin.
+pub fn jinc(x: f64) -> f64 {
+    let p = std::f64::consts::PI * x.abs();
+    if p < 1e-8 {
+        1.0
+    } else {
+        2.0 * bessel_j1(p) / p
+    }
+}
+/// libplacebo's `ewa_lanczossharp` kernel at radial distance `r`: the jinc at `r / blur`
+/// times a jinc window that reaches its first zero at the radius (`window(r / radius)`).
+pub fn ewa_lanczossharp(r: f64) -> f64 {
+    let r = r.abs();
+    if r >= EWA_LANCZOS_RADIUS {
+        return 0.0;
+    }
+    jinc(r / EWA_LANCZOS_BLUR) * jinc(r / EWA_LANCZOS_RADIUS * JINC_FIRST_ZERO)
+}
+
+/// The EWA Lanczos-sharp kernel as a table of FP32 knots over squared radius, linearly
+/// interpolated, like [`Polar`]. Its own type: [`Polar`] and its results are untouched.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EwaLanczosSharp {
+    knots: Vec<f32>,
+}
+impl Default for EwaLanczosSharp {
+    fn default() -> Self {
+        let r2 = EWA_LANCZOS_RADIUS * EWA_LANCZOS_RADIUS;
+        let knots = (0..=EWA_INTERVALS)
+            .map(|i| ewa_lanczossharp((i as f64 * r2 / EWA_INTERVALS as f64).sqrt()) as f32)
+            .collect();
+        Self { knots }
+    }
+}
+impl EwaLanczosSharp {
+    pub fn knots(&self) -> &[f32] {
+        &self.knots
+    }
+    /// Weight for squared distance `s` (source samples squared).
+    pub fn weight(&self, s: f64) -> f64 {
+        let r2 = EWA_LANCZOS_RADIUS * EWA_LANCZOS_RADIUS;
+        if s.is_nan() || s >= r2 {
+            return 0.0;
+        }
+        let u = s.max(0.0) * EWA_INTERVALS as f64 / r2;
+        let i = (u.floor() as usize).min(EWA_INTERVALS - 1);
+        let t = u - i as f64;
+        let a = f64::from(self.knots[i]);
+        let b = f64::from(self.knots[i + 1]);
+        a + t * (b - a)
+    }
+    /// One output sample, as [`Polar::sample`]: normalized EWA sum over the 8x8 window
+    /// around `center`, clamped edges. Antiringing mixes toward a range around the mean of
+    /// the main-lobe taps (distance under the blurred first zero, where the weight is
+    /// positive), widened by the faded deviation of the taps within `ANTIRING_RADIUS`,
+    /// so the range moves continuously with `center` and the second positive ring never
+    /// counts as the lobe.
+    pub fn sample(
+        &self,
+        source: &[f64],
+        size: [u32; 2],
+        center: [f64; 2],
+        antiring: f64,
+    ) -> Result<f64> {
+        let [w, h] = size;
+        if w == 0
+            || h == 0
+            || source.len() != w as usize * h as usize
+            || !center.iter().all(|c| c.is_finite())
+            || !antiring.is_finite()
+            || !(0.0..=1.0).contains(&antiring)
+        {
+            return Err(Error::Invalid("ewa sample"));
+        }
+        let at = |x: i64, y: i64| {
+            let x = x.clamp(0, i64::from(w) - 1) as usize;
+            let y = y.clamp(0, i64::from(h) - 1) as usize;
+            source[y * w as usize + x]
+        };
+        let lobe = JINC_FIRST_ZERO * EWA_LANCZOS_BLUR;
+        let lobe2 = lobe * lobe;
+        let base = center.map(|c| c.floor() as i64);
+        let frac = [center[0] - base[0] as f64, center[1] - base[1] as f64];
+        let reference = at(base[0], base[1]);
+        let mut sum = 0.0;
+        let mut total = 0.0;
+        let mut lobe_sum = 0.0;
+        let mut lobe_total = 0.0;
+        for j in 0..8 {
+            let dy = (j - 3) as f64 - frac[1];
+            for i in 0..8 {
+                let dx = (i - 3) as f64 - frac[0];
+                let s = dx * dx + dy * dy;
+                let weight = self.weight(s);
+                if weight == 0.0 {
+                    continue;
+                }
+                let v = at(base[0] + i - 3, base[1] + j - 3);
+                if s < lobe2 && weight > 0.0 {
+                    lobe_sum += weight * (v - reference);
+                    lobe_total += weight;
+                }
+                sum += weight * (v - reference);
+                total += weight;
+            }
+        }
+        if total.is_nan() || total.abs() <= 1e-12 || lobe_total.is_nan() || lobe_total <= 1e-12 {
+            return Err(Error::Invalid("ewa normalization"));
+        }
+        let result = reference + sum / total;
+        let mean = reference + lobe_sum / lobe_total;
+        let (mut below, mut above) = (0f64, 0f64);
+        for j in 2..6 {
+            let dy = (j - 3) as f64 - frac[1];
+            for i in 2..6 {
+                let dx = (i - 3) as f64 - frac[0];
+                let fade = antiring_fade(dx * dx + dy * dy);
+                let d = at(base[0] + i - 3, base[1] + j - 3) - mean;
+                below = below.max(-d * fade);
+                above = above.max(d * fade);
+            }
+        }
+        Ok(result * (1.0 - antiring) + result.clamp(mean - below, mean + above) * antiring)
+    }
+}

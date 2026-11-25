@@ -90,10 +90,47 @@ fn main() {
             &format!("production-convert-{transfer}"),
         );
     }
-    for mode in [1, 2, 3, 5, 6, 7, 8, 9] {
+    for mode in [1, 2, 3, 5, 6, 7, 8, 9, 10] {
         compile(
             &shader_source::specialized(&production, mode, 1).replace("FORMAT", "rgba32float"),
             &format!("production-pass-{mode}"),
+        );
+    }
+    println!("cargo:rerun-if-changed=src/denoise.wgsl");
+    let denoise = shader_source::with_denoise(&production);
+    for mode in [11, 12, 17] {
+        compile(
+            &shader_source::specialized(&denoise, mode, 1).replace("FORMAT", "rgba32float"),
+            &format!("production-pass-{mode}"),
+        );
+    }
+    println!("cargo:rerun-if-changed=src/edge.wgsl");
+    let edge = shader_source::with_edge(&production);
+    compile(
+        &shader_source::specialized(&edge, 13, 1).replace("FORMAT", "rgba32float"),
+        "production-pass-13",
+    );
+    // The edge stage serves SDR only.
+    for transfer in [1, 4, 5, 6, 8, 13, 14, 15] {
+        compile(
+            &shader_source::specialized(&edge, 14, transfer).replace("FORMAT", "rgba32float"),
+            &format!("production-edge-convert-{transfer}"),
+        );
+    }
+    println!("cargo:rerun-if-changed=src/neural.wgsl");
+    let neural = shader_source::with_neural(&production);
+    for mode in [15, 16] {
+        compile(
+            &shader_source::specialized(&neural, mode, 1).replace("FORMAT", "rgba32float"),
+            &format!("production-pass-{mode}"),
+        );
+    }
+    println!("cargo:rerun-if-changed=src/neural_upscale.wgsl");
+    let upscale = shader_source::with_neural_upscale(&shader_source::with_neural(&edge));
+    for transfer in [1, 4, 5, 6, 8, 13, 14, 15] {
+        compile(
+            &shader_source::specialized(&upscale, 14, transfer).replace("FORMAT", "rgba32float"),
+            &format!("production-neural-convert-{transfer}"),
         );
     }
     for (depth, format) in [(8, "rgba8unorm"), (16, "rgba16unorm")] {

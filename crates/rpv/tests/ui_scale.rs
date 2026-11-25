@@ -1,7 +1,11 @@
 //! The interface at 1080, 1440 and 2160 lines: the mockups' picture scaled by the height,
-//! with every text and icon inside the screen and clear of the others.
+//! with every text and icon inside the screen and clear of the others; and at every shape of
+//! window the responsive mockups draw, above the contract's floors.
 
-use rpv::ui::{DrawItem, Fonts, Screen, layout};
+use rpv::ui::{DrawItem, Fonts, Screen, UiData, UiLang, UiState, layout};
+
+/// The interface's four languages: every shape is checked in each.
+const LANGS: [UiLang; 4] = UiLang::ALL;
 
 const SCREENS: [Screen; 8] = [
     Screen::Barra,
@@ -40,7 +44,11 @@ impl Ink {
 
 fn inks(screen: Screen, size: (u32, u32), fonts: &mut Fonts) -> Vec<Ink> {
     let (state, data, _) = screen.fixture(size).unwrap();
-    let (items, _) = layout(&state, &data, size, &mut |style, text, tracking| {
+    inks_of(&state, &data, size, fonts)
+}
+
+fn inks_of(state: &UiState, data: &UiData, size: (u32, u32), fonts: &mut Fonts) -> Vec<Ink> {
+    let (items, _) = layout(state, data, size, &mut |style, text, tracking| {
         fonts.advance(style, text, tracking).unwrap()
     });
     items
@@ -76,6 +84,188 @@ fn inks(screen: Screen, size: (u32, u32), fonts: &mut Fonts) -> Vec<Ink> {
             DrawItem::Shape(_) | DrawItem::Picture { .. } => None,
         })
         .collect()
+}
+
+/// The seven sizes of the responsive mockups and one under the smallest window.
+const SHAPES: [(u32, u32); 8] = [
+    (640, 360),
+    (1080, 1920),
+    (1280, 720),
+    (1280, 1440),
+    (1920, 1080),
+    (2560, 1440),
+    (3440, 1440),
+    (480, 270),
+];
+/// The screens step 2 of the responsive plan lays out at every shape; the panels follow in
+/// step 3.
+const SHAPED: [Screen; 13] = [
+    Screen::Barra,
+    Screen::Pausa,
+    Screen::Volume,
+    Screen::Faixas,
+    Screen::Info,
+    Screen::Config,
+    Screen::Proximo,
+    Screen::Inicio,
+    Screen::Primeira,
+    Screen::Arraste,
+    Screen::Leg,
+    Screen::Copia,
+    Screen::Fonte,
+];
+
+fn inside_and_apart(screen: &str, size: (u32, u32), inks: &[Ink]) {
+    for ink in inks {
+        assert!(
+            ink.left >= 0.0
+                && ink.top >= 0.0
+                && ink.right <= size.0 as f32
+                && ink.bottom <= size.1 as f32,
+            "{screen} {size:?}: {ink:?} is cut by the screen edge"
+        );
+    }
+    for (i, a) in inks.iter().enumerate() {
+        for b in &inks[i + 1..] {
+            // The logo is one mark drawn as layers in the same square; a subtitle look's
+            // outline and shadow are copies of its text a little off it.
+            let edges = |i: &Ink| [i.left, i.top, i.right, i.bottom];
+            let near = ((a.bottom - a.top) * 0.15).max(4.0);
+            let layers = (a.what.starts_with("icon")
+                && b.what.starts_with("icon")
+                && edges(a) == edges(b))
+                || (a.what == b.what
+                    && edges(a)
+                        .iter()
+                        .zip(edges(b))
+                        .all(|(x, y)| (x - y).abs() <= near));
+            assert!(
+                layers || !a.overlaps(b),
+                "{screen} {size:?}: {a:?} runs into {b:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn every_shape_of_window_keeps_the_screens_inside_apart_and_above_the_floors() {
+    let mut fonts = Fonts::new(None);
+    for (lang, size) in LANGS.iter().flat_map(|l| SHAPES.map(|s| (*l, s))) {
+        fonts.set_lang(lang);
+        for screen in SHAPED {
+            let (state, data, _) = screen.fixture_in(size, lang).unwrap();
+            let inks = inks_of(&state, &data, size, &mut fonts);
+            assert!(!inks.is_empty(), "{screen:?} {lang:?} {size:?}");
+            inside_and_apart(&format!("{screen:?} {lang:?}"), size, &inks);
+            let (items, hits) = layout(&state, &data, size, &mut |style, text, tracking| {
+                fonts.advance(style, text, tracking).unwrap()
+            });
+            for item in &items {
+                match item {
+                    DrawItem::Text { style, text, .. } => assert!(
+                        style.size >= 14.0 - 1e-3,
+                        "{screen:?} {lang:?} {size:?}: {text:?} at {} px",
+                        style.size
+                    ),
+                    DrawItem::Icon {
+                        size: side, path, ..
+                    } => assert!(
+                        *side >= 20,
+                        "{screen:?} {lang:?} {size:?}: icon {} at {side} px",
+                        &path[..path.len().min(16)]
+                    ),
+                    _ => {}
+                }
+            }
+            use rpv::ui::Action;
+            // A panel's own areas only keep its clicks from closing it: no target.
+            let passive = |a: Action| {
+                matches!(
+                    a,
+                    Action::Inside | Action::Scroll(_) | Action::ScrollFonts(..)
+                )
+            };
+            for hit in hits.iter().filter(|h| !passive(h.action)) {
+                assert!(
+                    hit.rect.w >= 32 && hit.rect.h >= 32,
+                    "{screen:?} {lang:?} {size:?}: {:?} answers on {:?}",
+                    hit.action,
+                    hit.rect
+                );
+            }
+            // Buttons apart: a click lands on one. The line and the whole-screen areas sit
+            // under the buttons on purpose.
+            let buttons: Vec<_> = hits
+                .iter()
+                .filter(|h| {
+                    !passive(h.action)
+                        && !matches!(
+                            h.action,
+                            Action::Seek | Action::NextEpisode | Action::ClosePanel
+                        )
+                })
+                .collect();
+            for (i, a) in buttons.iter().enumerate() {
+                for b in &buttons[i + 1..] {
+                    let (a, b) = (a.rect, b.rect);
+                    let apart = a.x + a.w as i32 <= b.x
+                        || b.x + b.w as i32 <= a.x
+                        || a.y + a.h as i32 <= b.y
+                        || b.y + b.h as i32 <= a.y;
+                    assert!(apart, "{screen:?} {lang:?} {size:?}: {a:?} over {b:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn every_screen_draws_at_every_shape_of_window() {
+    for (lang, size) in LANGS.iter().flat_map(|l| SHAPES.map(|s| (*l, s))) {
+        // One player session draws at one size, its glyph caches keeping what it has shown.
+        let mut fonts = Fonts::new(None);
+        for screen in SCREENS.iter().chain(&SHAPED).chain(&[Screen::Config]) {
+            let (state, data, _) = screen.fixture_in(size, lang).unwrap();
+            rpv::ui::draw(&state, &data, size, &mut fonts)
+                .unwrap_or_else(|e| panic!("{screen:?} {lang:?} {size:?}: {e}"));
+        }
+    }
+}
+
+#[test]
+fn a_doubled_desktop_scale_draws_the_same_picture_twice_as_large() {
+    let mut fonts = Fonts::new(None);
+    for (w, h) in [(640, 360), (1280, 720), (540, 960)] {
+        for screen in SHAPED {
+            let (state, data, _) = screen.fixture((w, h)).unwrap();
+            let single = inks_of(&state, &data, (w, h), &mut fonts);
+            let single_hover = state.hover;
+            let (mut state, mut data, _) = screen.fixture((2 * w, 2 * h)).unwrap();
+            data.scale_factor = 2.0;
+            // The same cursor, on a screen of twice as many pixels.
+            state.hover = single_hover.map(|(x, y)| (2.0 * x, 2.0 * y));
+            let double = inks_of(&state, &data, (2 * w, 2 * h), &mut fonts);
+            assert_eq!(
+                single.iter().map(|i| &i.what).collect::<Vec<_>>(),
+                double.iter().map(|i| &i.what).collect::<Vec<_>>(),
+                "{screen:?} {w}x{h}"
+            );
+            for (a, b) in single.iter().zip(&double) {
+                for (here, there) in [
+                    (a.left, b.left),
+                    (a.top, b.top),
+                    (a.right, b.right),
+                    (a.bottom, b.bottom),
+                ] {
+                    assert!(
+                        (2.0 * here - there).abs() <= 4.0,
+                        "{screen:?} {w}x{h} {:?}: {there} against {here} doubled",
+                        a.what
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -201,5 +391,84 @@ fn cost_of_one_interface_change() {
     print!("{report}");
     if let Ok(path) = std::env::var("RPV_UI_COST_REPORT") {
         std::fs::write(path, report).unwrap();
+    }
+}
+
+/// On the page of subtitle looks, every look, every action on them and every choice of every
+/// field answers a click at every shape of window, scrolled to where it shows.
+#[test]
+fn every_field_and_action_of_the_looks_page_answers_a_click() {
+    use rpv::settings::Key;
+    use rpv::sub_style::Field;
+    use rpv::ui::{Action, LookOp};
+    let mut fonts = Fonts::new(None);
+    let mut wanted: Vec<Action> = (0..5).map(Action::Look).collect();
+    wanted.extend(
+        [
+            LookOp::New,
+            LookOp::Copy,
+            LookOp::Duplicate,
+            LookOp::Rename,
+            LookOp::Delete,
+        ]
+        .map(Action::LookOp),
+    );
+    for (field, count) in [
+        (Field::Weight, 2),
+        (Field::Italic, 2),
+        (Field::Size, 3),
+        (Field::Color, 6),
+        (Field::Outline, 3),
+        (Field::OutlineColor, 6),
+        (Field::Shadow, 3),
+        (Field::Backdrop, 2),
+    ] {
+        wanted.extend((0..count).map(|i| Action::Field(field, i)));
+    }
+    wanted.push(Action::Fonts);
+    wanted.extend((0..2).map(|i| Action::Setting(Key::SubPosition, Some(i))));
+    wanted.extend((0..2).map(|i| Action::Setting(Key::SubStyleAss, Some(i))));
+    for size in SHAPES {
+        let (mut state, data, _) = Screen::Leg.fixture_in(size, UiLang::Pt).unwrap();
+        let mut seen = Vec::new();
+        let mut scroll = 0.0;
+        loop {
+            state.scroll = scroll;
+            let (_, hits) = layout(&state, &data, size, &mut |style, text, tracking| {
+                fonts.advance(style, text, tracking).unwrap()
+            });
+            seen.extend(hits.iter().map(|h| h.action));
+            for once in [Action::Setting(Key::SubPosition, Some(0)), Action::Fonts] {
+                let n = hits.iter().filter(|h| h.action == once).count();
+                assert!(n <= 1, "{size:?}: {once:?} drawn {n} times");
+            }
+            let max = hits.iter().find_map(|h| match h.action {
+                Action::Scroll(max) => Some(f32::from(max)),
+                _ => None,
+            });
+            match max {
+                Some(max) if scroll < max => scroll = (scroll + 8.0).min(max),
+                _ => break,
+            }
+        }
+        for action in &wanted {
+            assert!(seen.contains(action), "{size:?}: no click gives {action:?}");
+        }
+        if size.0 >= 1280 && size.1 >= 720 && size.0 > size.1 {
+            assert!(seen.contains(&Action::LooksBack), "{size:?}: no way back");
+        }
+        // The font list: the look's font among the rows it opens on, on a window of at least
+        // the smallest size (under it a list has no room).
+        if size.1 < 360 {
+            continue;
+        }
+        let (state, data, _) = Screen::Fonte.fixture_in(size, UiLang::Pt).unwrap();
+        let (_, hits) = layout(&state, &data, size, &mut |style, text, tracking| {
+            fonts.advance(style, text, tracking).unwrap()
+        });
+        assert!(
+            hits.iter().any(|h| h.action == Action::Family(5)),
+            "{size:?}: Noto Sans is not in sight"
+        );
     }
 }

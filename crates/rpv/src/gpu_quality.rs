@@ -2,15 +2,18 @@
 use super::*;
 use rpv::{
     image_quality::{self, Cache, Key},
+    neural::{self, Choice, Content, ContentLatch, Net, NeuralKey, Situation, StrengthLatch},
+    neural_slices::{self, PairedScheduler, PairedStep, Scheduler, Shown},
+    plan_cost,
     playback::Frame,
 };
 use rpv_image_vk::{
     Result as ImageResult,
-    graph::Plan,
-    production::{DeviceOwner, Input, Pipeline, SourceViews},
+    graph::{Plan, Settings},
+    production::{DeviceOwner, Input, NeuralNet, Pipeline, PreparedShaders, SourceViews},
 };
-use std::sync::Arc;
-struct Owner(Arc<rpv_vkvideo::DeviceContext>, bool);
+use std::{cell::RefCell, rc::Rc, sync::Arc};
+struct Owner(Arc<rpv_vkvideo::DeviceContext>, bool, bool);
 // The adopted context owns the same enabled synchronization2 device and queues
 // as Gpu; Quality is destroyed only after the presentation fences/device idle.
 unsafe impl DeviceOwner for Owner {
@@ -37,12 +40,644 @@ unsafe impl DeviceOwner for Owner {
     fn fma32_enabled(&self) -> bool {
         self.1
     }
+    fn int8_dot_enabled(&self) -> bool {
+        self.2
+    }
     fn check(&self) -> ImageResult<()> {
         Ok(())
+    }
+    fn submit_lock(&self) -> Option<&std::sync::Mutex<()>> {
+        Some(&self.0.submit_lock)
+    }
+}
+/// The network side of the quality path: the models loading in the background, the one-time
+/// check of the device, and the plan kept across pipeline rebuilds (its memory is the big one).
+pub(super) struct NeuralState {
+    models: Option<Arc<std::sync::OnceLock<neural::Models>>>,
+    /// Whether the int8 path works on this device; checked the first time a network is wanted.
+    device_ok: Option<bool>,
+    /// Networks the memory budget refused at a source extent.
+    refused: Vec<(Net, [u32; 2])>,
+    /// Networks too slow for this file's frame rate (a step above the slice, or late three frames
+    /// in a row): refused until the file changes. More slices than a frame gets draws is `fit`.
+    slow: Vec<(Net, [u32; 2])>,
+    /// The file's compression strength as the decision sees it, latched.
+    strength: StrengthLatch,
+    /// The scan's verdict on the file, latched: unknown until it answers, then it stays.
+    content: ContentLatch,
+    pub(super) plans: Option<(Net, [u32; 2], Rc<RefCell<rpv_nn::Plan>>)>,
+    /// The 1x anime shaders compiled by the plan worker.
+    prepared: Option<PreparedShaders>,
+    /// The cost entry the plan above was made from, when it came from the cache: removed if the
+    /// plan proves wrong for the file, so the next open measures again.
+    cost_entry: Option<std::path::PathBuf>,
+    /// The slices of the plan above, its step costs cut for this screen
+    /// ([`neural_slices::restoration_cut`]); cut anew when the screen changes.
+    cuts: Vec<std::ops::Range<usize>>,
+    /// The step costs of the plan above, measured when it was created or read from the cache.
+    costs: Vec<f64>,
+    /// Draws each source frame gets on this screen, from the player loop (none until known).
+    frame_draws: Option<u32>,
+    /// Time between two presents on this screen, from the same inputs as the draws.
+    present_ns: Option<u64>,
+    /// The step costs of the restoration plans known, kept across files: whether one fits.
+    fit: neural_slices::Fit,
+    /// Frames whose network finished in time / frames shown classic, from pipelines already gone.
+    base: (u64, u64),
+    /// The frame that follows the one on screen, prepared for the first slice.
+    next: Option<Next>,
+    next_seen: Option<u64>,
+    /// The (network, extent) the picture wants and has no plan for yet.
+    want: Option<(Net, [u32; 2])>,
+    /// The worker creating that plan: self-test, memory and cost of each step, off the render thread.
+    job: Option<Job>,
+    /// Command buffers and fences of the slices, which are submitted on their own after the
+    /// refresh's presenting submit; made when the first slice is recorded.
+    slices: Option<SliceSlots>,
+    /// "rife2x": RIFE with its passes and scheduler, the worker building them, and what was
+    /// decided for this file and frame size.
+    pub(super) paired: Option<Paired>,
+    paired_job: Option<PairedJob>,
+    paired_size: Option<[u32; 2]>,
+    paired_tried: bool,
+    paired_refused: bool,
+    /// This file's `rife2x off` line for a reason of the file (content, HDR, size) was printed.
+    paired_said: bool,
+    /// This file's `rife2x plan` line was printed.
+    paired_announced: bool,
+    /// This file's restoration decision as "rife2x" reads it ([`neural::rife2x_restoration`]): a
+    /// network, no network once final for the file, none until then.
+    restoration: Option<bool>,
+    /// A frame of the open file is drawn (set by `paired_mode`, which runs only for one): the start
+    /// screen's black picture does not decide for the file.
+    file_drawing: bool,
+    /// "rife2x" is set aside for a restoration network / was set aside once in this file
+    /// ([`neural::beside_step`]): at most one off and one on per file.
+    paired_aside: bool,
+    paired_turned: bool,
+    /// The file's background scan is over: answered, failed or never started (from the playback,
+    /// each refresh). Until then an unknown content may still become anime.
+    scan_over: bool,
+    /// `neural_net`'s answer of this refresh, handed over by its decision.
+    restoration_net: Option<Net>,
+    /// The network the last decision chose for the file and the source extent, its plan ready or
+    /// not: what the interpolation beside it reads ([`neural::interp_beside`]).
+    decided: Option<(Net, [u32; 2])>,
+    /// The last draw processed a new picture: what the GPU profile writes as `new_frame=1`.
+    new_picture: bool,
+}
+/// "rife2x": RIFE alone on the file's frames, its two frame passes, its scheduler and the frames
+/// it leases. Built by the plan worker; lives with the GPU state.
+pub(super) struct Paired {
+    scheduler: PairedScheduler,
+    frames: PairFrames<rpv_vkvideo::GpuFrame>,
+    /// The run started last: its file frame (a processor one as its device copy), the frame before
+    /// it, the invented picture's timestamp and the frame before's (none: the run does not pair).
+    run: Option<(rpv_vkvideo::GpuFrame, u64, Option<i64>, Option<i64>)>,
+    /// `RPV_RIFE2X_DUMP`, read when the plan is built.
+    dump: Option<neural_slices::DumpCadence>,
+    /// The cost of every RIFE step, measured when it was built.
+    costs: Vec<f64>,
+    /// The cost entry those costs came from or were stored in: removed if the plan cannot keep
+    /// up, so the next file measures again.
+    cost_entry: Option<std::path::PathBuf>,
+    /// The `rife2x plan` line for this plan.
+    plan_line: String,
+    frame_out: rpv_nn::FrameOut,
+    rife: rpv_nn::Rife,
+    frame_in: rpv_nn::FrameIn,
+    /// With the dump: the runner's source after each input pass (dropped before the runner).
+    inputs: Option<DumpInputs>,
+    /// "rife2x" is the effective mode: the scheduler runs and slices are submitted. Out of it the
+    /// run state is reset and nothing is submitted; the plan stays for when it comes back.
+    engaged: bool,
+}
+/// `RPV_RIFE2X_DUMP`: the runner's source buffer right after each input pass (width x height float
+/// quads), copied in that slice into one of two host buffers tagged with the frame's identity, so a
+/// dumped pair also writes the two inputs exactly as the runner received them.
+struct DumpInputs {
+    device: ash::Device,
+    host: Vec<(vk::Buffer, vk::DeviceMemory)>,
+    ids: [Option<u64>; 2],
+    next: usize,
+    bytes: u64,
+}
+impl DumpInputs {
+    fn new(device: &ash::Device, bytes: u64, kind: impl Fn(u32) -> Res<u32>) -> Res<DumpInputs> {
+        let mut out = DumpInputs {
+            device: device.clone(),
+            host: Vec::new(),
+            ids: [None; 2],
+            next: 0,
+            bytes,
+        };
+        for _ in 0..2 {
+            let info = vk::BufferCreateInfo::default()
+                .size(bytes)
+                .usage(vk::BufferUsageFlags::TRANSFER_DST);
+            let buffer = unsafe { device.create_buffer(&info, None) }?;
+            let req = unsafe { device.get_buffer_memory_requirements(buffer) };
+            let memory = kind(req.memory_type_bits).and_then(|kind| {
+                let info = vk::MemoryAllocateInfo::default()
+                    .allocation_size(req.size)
+                    .memory_type_index(kind);
+                Ok(unsafe { device.allocate_memory(&info, None) }?)
+            });
+            let memory = match memory {
+                Ok(m) => m,
+                Err(e) => {
+                    unsafe { device.destroy_buffer(buffer, None) };
+                    return Err(e);
+                }
+            };
+            out.host.push((buffer, memory));
+            unsafe { device.bind_buffer_memory(buffer, memory, 0) }?;
+        }
+        Ok(out)
+    }
+    /// Records the copy of `source` (just written by the input pass of frame `id`) into the next
+    /// host buffer.
+    unsafe fn record(&mut self, cb: vk::CommandBuffer, source: vk::Buffer, id: u64) {
+        let k = self.next;
+        self.next ^= 1;
+        self.ids[k] = Some(id);
+        let d = &self.device;
+        let before = [vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+            .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+            .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)];
+        // The next input pass rewrites the source after this read; the host reads the copy.
+        let after = [vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+            .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::HOST)
+            .dst_access_mask(vk::AccessFlags2::SHADER_WRITE | vk::AccessFlags2::HOST_READ)];
+        let region = [vk::BufferCopy::default().size(self.bytes)];
+        unsafe {
+            d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&before));
+            d.cmd_copy_buffer(cb, source, self.host[k].0, &region);
+            d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&after));
+        }
+    }
+    /// The input of frame `id`, if it is one of the last two copied (their slices have completed).
+    fn read(&self, id: u64) -> Res<Option<Vec<u8>>> {
+        let Some(k) = self.ids.iter().position(|&i| i == Some(id)) else {
+            return Ok(None);
+        };
+        let memory = self.host[k].1;
+        let d = &self.device;
+        let at = unsafe { d.map_memory(memory, 0, self.bytes, vk::MemoryMapFlags::empty()) }?;
+        let bytes = unsafe { std::slice::from_raw_parts(at as *const u8, self.bytes as usize) }.to_vec();
+        unsafe { d.unmap_memory(memory) };
+        Ok(Some(bytes))
+    }
+}
+impl Drop for DumpInputs {
+    fn drop(&mut self) {
+        for &(buffer, memory) in &self.host {
+            unsafe {
+                self.device.destroy_buffer(buffer, None);
+                self.device.free_memory(memory, None);
+            }
+        }
+    }
+}
+/// RIFE, its frame passes and the measured or cached step costs.
+type PairedParts = (rpv_nn::Rife, rpv_nn::FrameIn, rpv_nn::FrameOut, plan_cost::PairedCosts);
+struct PairedJob {
+    size: [u32; 2],
+    done: std::sync::mpsc::Receiver<Result<PairedParts, String>>,
+    /// Checked between the build's stages and its measured runs: quit, close and a size change
+    /// do not wait for the whole build.
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    thread: std::thread::JoinHandle<()>,
+}
+/// The frames "rife2x" leases: the pool frame being written for a pair `(before, id)`, the pairs
+/// ready, and the file frame the last input pass read (held until its slice completes).
+struct PairFrames<T> {
+    writing: Option<(u64, u64, T)>,
+    ready: std::collections::VecDeque<(u64, u64, T)>,
+    input: Option<T>,
+}
+impl<T> Default for PairFrames<T> {
+    fn default() -> Self {
+        Self {
+            writing: None,
+            ready: Default::default(),
+            input: None,
+        }
+    }
+}
+impl<T: Clone> PairFrames<T> {
+    /// Every slice submitted is complete; `ready` is what the scheduler handed out then.
+    fn completed(&mut self, ready: Option<neural_slices::Ready>) {
+        self.input = None;
+        let Some(r) = ready else {
+            return;
+        };
+        if let Some((b, i, f)) = self.writing.take()
+            && (b, i) == (r.before, r.id)
+        {
+            self.ready.push_back((b, i, f));
+            // The scheduler remembers four ready pairs.
+            while self.ready.len() > 4 {
+                self.ready.pop_front();
+            }
+        }
+    }
+    /// Releases the ready pairs whose first frame is neither on screen nor ahead, and returns the
+    /// frame of the pair (`on_screen`, the next frame).
+    fn shown(&mut self, on_screen: u64, ahead: [Option<u64>; 2]) -> Option<T> {
+        self.ready
+            .retain(|(b, _, _)| *b == on_screen || ahead.contains(&Some(*b)));
+        let next = ahead[0]?;
+        self.ready
+            .iter()
+            .find(|(b, i, _)| (*b, *i) == (on_screen, next))
+            .map(|(_, _, f)| f.clone())
+    }
+}
+impl rpv::interp::Invented for Paired {
+    fn pick(
+        &mut self,
+        on_screen: u64,
+        ahead: [Option<u64>; 2],
+        invented: bool,
+        paused: bool,
+    ) -> Option<rpv_vkvideo::GpuFrame> {
+        let frame = self.frames.shown(on_screen, ahead);
+        let pick = self.scheduler.frame(on_screen, ahead, invented, paused);
+        frame.filter(|_| pick.adopt == neural_slices::Adopt::Invented)
+    }
+}
+/// The decode of `g` completes before a slice reads its planes.
+fn decode_wait(g: &rpv_vkvideo::GpuFrame) -> vk::SemaphoreSubmitInfo<'static> {
+    vk::SemaphoreSubmitInfo::default()
+        .semaphore(g.ready.0)
+        .value(g.ready.1)
+        .stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+}
+/// The paired plan, the way the worker makes it: RIFE from the bundle, its two frame passes, and
+/// the cost of each RIFE step, read from the plan-cost cache under the paired key or measured
+/// (20 warm-up runs, then the per-step minimum of 15), `stop` checked between stages and runs.
+#[allow(clippy::too_many_arguments)]
+fn build_paired(
+    owner: Arc<dyn DeviceOwner>,
+    queue: vk::Queue,
+    family: u32,
+    bits: u32,
+    manifest: &std::path::Path,
+    hash: &[u8; 32],
+    size: [u32; 2],
+    costs: Option<(plan_cost::Cache, plan_cost::Key)>,
+    stop: &std::sync::atomic::AtomicBool,
+) -> Result<PairedParts, String> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let e = |e: rpv_nn::Error| e.to_string();
+    let closing = || {
+        stop.load(Relaxed)
+            .then(|| "the player is closing or the size changed".to_string())
+            .map_or(Ok(()), Err)
+    };
+    closing()?;
+    let frame_in = rpv_nn::FrameIn::new(owner.clone(), size).map_err(e)?;
+    closing()?;
+    let mut rife =
+        rpv_nn::Rife::new(owner.clone(), manifest, hash, size, frame_in.buffer()).map_err(e)?;
+    closing()?;
+    let frame_out = rpv_nn::FrameOut::new(owner, size, rife.output()).map_err(e)?;
+    let steps = rife.steps();
+    let budget = neural_slices::slice_budget_ms(true);
+    let costs = plan_cost::paired_costs(costs.as_ref(), steps, budget, || {
+        closing()?;
+        rife.push(true);
+        // One run per call, so the stop flag is seen between runs: 4 x (4 + 1) warm-up runs, then
+        // 15 timed ones whose per-step minimum is the cost: the median came out 18% high beside
+        // the first pictures' draws on a card just out of idle, and cut the run into 5 slices.
+        for _ in 0..4 {
+            closing()?;
+            rife.measure_steps(queue, family, bits, 4, 1).map_err(e)?;
+        }
+        let mut samples = Vec::with_capacity(15);
+        for _ in 0..15 {
+            closing()?;
+            samples.push(rife.measure_steps(queue, family, bits, 0, 1).map_err(e)?);
+        }
+        rife.reset();
+        let minimum = neural_slices::min_steps(&samples);
+        if tracing() {
+            let total = |v: &[f64]| v.iter().sum::<f64>();
+            let runs: Vec<String> = samples.iter().map(|s| format!("{:.2}", total(s))).collect();
+            eprintln!(
+                "rpv: rife2x measure {}x{} min_ms={:.2} median_ms={:.2} runs_ms={}",
+                size[0],
+                size[1],
+                total(&minimum),
+                total(&neural_slices::median_steps(&samples)),
+                runs.join(","),
+            );
+        }
+        Ok::<_, String>(minimum)
+    })?;
+    Ok((rife, frame_in, frame_out, costs))
+}
+/// Rotating command buffers and fences for the slice submits.
+struct SliceSlots {
+    cmds: Vec<vk::CommandBuffer>,
+    fences: Vec<vk::Fence>,
+    next: usize,
+    /// The last slice submitted and not yet seen complete: its slot, and whether it is the
+    /// first of its run (it reads the parameter buffer the next draw rewrites).
+    pending: Option<(usize, bool)>,
+    /// Per slot: its fence is signaled or belongs to a submit that was accepted. A fence reset for a
+    /// submit that then failed is never signaled: no wait may block on it.
+    waitable: [bool; SLICE_SLOTS],
+}
+impl SliceSlots {
+    /// The fences a wait may block on (see `waitable`).
+    fn waitable_fences(&self) -> Vec<vk::Fence> {
+        self.fences
+            .iter()
+            .zip(self.waitable)
+            .filter_map(|(&f, ok)| ok.then_some(f))
+            .collect()
+    }
+}
+const SLICE_SLOTS: usize = 3;
+// `FrameIn` rewrites one of its `FRAME_IN_SETS` descriptor sets per recording, in turn, so the set it
+// rewrites was last used `FRAME_IN_SETS` recordings ago. It records only in a paired slice, at most once
+// per slice command buffer, and `slice_begin` waits for a slot's last submit before reusing it (a fence
+// also covers every earlier submit on the queue); a failed submit drops the runner. A recording that old
+// is in a slice at least `FRAME_IN_SETS` slices back, complete once `SLICE_SLOTS <= FRAME_IN_SETS`: at
+// most `SLICE_SLOTS - 1` recordings are pending, never a set in use.
+const _: () = assert!(SLICE_SLOTS <= rpv_nn::FRAME_IN_SETS);
+/// What the worker hands back.
+struct Done {
+    /// Set when the worker ran the device check: whether it passed.
+    device_ok: Option<bool>,
+    outcome: Result<(rpv_nn::Plan, Vec<f64>), String>,
+    /// The cache entry the costs were taken from (none when they were measured).
+    cost_entry: Option<std::path::PathBuf>,
+    prepared: Option<PreparedShaders>,
+}
+struct Job {
+    net: Net,
+    extent: [u32; 2],
+    done: Option<std::sync::mpsc::Receiver<Done>>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    thread: std::thread::JoinHandle<()>,
+    accept_prepared: bool,
+}
+/// A network plan with its slices.
+type SlicedPlan = (Rc<RefCell<rpv_nn::Plan>>, Vec<std::ops::Range<usize>>);
+struct Next {
+    id: u64,
+    cpu: Option<Vec<u8>>,
+    gpu: Option<Frame>,
+}
+impl NeuralState {
+    pub(super) fn new(key: NeuralKey) -> Self {
+        Self {
+            models: (key != NeuralKey::Off).then(neural::load_in_background),
+            device_ok: None,
+            refused: vec![],
+            slow: vec![],
+            strength: StrengthLatch::default(),
+            content: ContentLatch::default(),
+            plans: None,
+            prepared: None,
+            cost_entry: None,
+            cuts: vec![],
+            costs: vec![],
+            frame_draws: None,
+            present_ns: None,
+            fit: neural_slices::Fit::default(),
+            base: (0, 0),
+            next: None,
+            next_seen: None,
+            want: None,
+            job: None,
+            slices: None,
+            paired: None,
+            paired_job: None,
+            paired_size: None,
+            paired_tried: false,
+            paired_refused: false,
+            paired_said: false,
+            paired_announced: false,
+            restoration: None,
+            file_drawing: false,
+            paired_aside: false,
+            paired_turned: false,
+            scan_over: false,
+            restoration_net: None,
+            decided: None,
+            new_picture: false,
+        }
+    }
+    /// Frees the slice command buffers and fences; the device is idle.
+    pub(super) fn destroy_slices(&mut self, device: &ash::Device, pool: vk::CommandPool) {
+        self.paired = None;
+        if let Some(slots) = self.slices.take() {
+            unsafe {
+                device.free_command_buffers(pool, &slots.cmds);
+                for f in slots.fences {
+                    device.destroy_fence(f, None);
+                }
+            }
+        }
+    }
+    fn discard_prepared(&mut self) {
+        self.prepared = None;
+        if let Some(job) = &mut self.job {
+            job.accept_prepared = false;
+        }
+    }
+    fn cancel_plan(&mut self) {
+        self.discard_prepared();
+        if let Some(job) = &mut self.job {
+            job.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            job.done.take();
+        }
+    }
+    /// Waits for the worker, if any, and drops what it made; the device must still be alive.
+    pub(super) fn finish(&mut self) {
+        if let Some(job) = self.job.take() {
+            job.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            let _ = job.thread.join();
+            drop(job.done);
+        }
+        if let Some(job) = self.paired_job.take() {
+            job.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            let _ = job.thread.join();
+        }
+        self.prepared.take();
+    }
+}
+/// The plan, the way a worker makes it: the device check the first time, the memory, and the
+/// cost of each step. Each queue submission takes the submit lock by itself (`Owner`).
+struct Request {
+    ctx: Arc<rpv_vkvideo::DeviceContext>,
+    net: Net,
+    fma: bool,
+    queue: vk::Queue,
+    queue_family: u32,
+    timestamp_bits: u32,
+    model: Arc<rpv_nn::Model>,
+    extent: [u32; 2],
+    check_device: bool,
+    /// Where the costs of a plan are kept and under which key; none: measure every time.
+    costs: Option<(plan_cost::Cache, plan_cost::Key)>,
+    prepare_render: Option<Settings>,
+}
+fn build_plan(r: Request, stop: &std::sync::atomic::AtomicBool) -> Done {
+    use std::sync::atomic::Ordering::Relaxed;
+    let owner: Arc<dyn DeviceOwner> = Arc::new(Owner(r.ctx, r.fma, true));
+    let mut device_ok = None;
+    if r.check_device {
+        let checked = rpv_nn::Plan::probe(&*owner).and_then(|()| {
+            rpv_nn::Plan::self_test(
+                owner.clone(),
+                r.queue,
+                r.queue_family,
+                rpv_nn::Precision::Int8,
+            )
+            .map(|_| ())
+        });
+        device_ok = Some(checked.is_ok());
+        if let Err(e) = checked {
+            return Done {
+                device_ok,
+                outcome: Err(format!("network off, {e}")),
+                cost_entry: None,
+                prepared: None,
+            };
+        }
+    }
+    let mut cost_entry = None;
+    let outcome = (|| {
+        if stop.load(Relaxed) {
+            return Err("network off, the player is closing".to_string());
+        }
+        let [w, h] = r.extent;
+        let mut plan = rpv_nn::Plan::new(
+            owner.clone(),
+            &r.model,
+            r.extent,
+            rpv_nn::Precision::Int8,
+            rpv_nn::NN_BUDGET,
+        )
+        .map_err(|e| format!("network off at {w}x{h}, {e}"))?;
+        if stop.load(Relaxed) {
+            return Err("network off, the player is closing".to_string());
+        }
+        let measure = |plan: &mut rpv_nn::Plan| {
+            // An uncached R1L pass can be longer than the display period.
+            // Render submissions can run between small calibration batches.
+            let result = if r.net == Net::Restore1xAnime {
+                plan.measure_step_batches(r.queue, r.queue_family, r.timestamp_bits, 20, 15, 2, || {
+                    stop.load(Relaxed)
+                })
+            } else {
+                plan.measure_steps(r.queue, r.queue_family, r.timestamp_bits, 20, 15)
+            };
+            result.map_err(|e| format!("network off, steps not measured: {e}"))
+        };
+        let store = |counts: &[u32], costs: &[f64]| {
+            if !stop.load(Relaxed)
+                && let Some((cache, key)) = &r.costs
+                && plan_cost::worth_storing(costs, neural_slices::slice_budget_ms(false))
+            {
+                let entry = plan_cost::Entry {
+                    counts: counts.to_vec(),
+                    costs: costs.to_vec(),
+                };
+                let _ = cache.save(key, &entry);
+            }
+        };
+        // The second time a network is used at a size on this card its measured costs are read
+        // back; an entry that does not fit this plan is ignored and the plan is measured.
+        let found = r.costs.as_ref().and_then(|(cache, key)| cache.load(key));
+        // The decision reads stored costs with the model's steps before any plan exists.
+        debug_assert_eq!(plan.steps(), r.model.steps());
+        if let plan_cost::Source::Cached(entry) = plan_cost::source(found, plan.steps()) {
+            let split = entry.counts.iter().any(|&n| n > 1);
+            if split {
+                plan.split_bands(&entry.counts)
+                    .map_err(|e| format!("network off, steps not split: {e}"))?;
+            }
+            if plan_cost::costs_fit(&entry, plan.steps()) {
+                cost_entry = r.costs.as_ref().map(|(cache, key)| cache.path(key));
+                return Ok((plan, entry.costs));
+            }
+            if split {
+                // Already split with the stored counts: the bands' own costs are measured once.
+                let costs = measure(&mut plan)?;
+                store(&entry.counts, &costs);
+                return Ok((plan, costs));
+            }
+        }
+        let mut costs = measure(&mut plan)?;
+        // A convolution above the grain is cut into row bands so a slice can end between them;
+        // the slicer then gets the bands' own measured costs.
+        let counts = rpv_nn::band_counts(&costs, rpv_nn::BAND_GRAIN_MS, rpv_nn::MAX_BANDS);
+        if counts.iter().any(|&n| n > 1) {
+            if stop.load(Relaxed) {
+                return Err("network off, the player is closing".to_string());
+            }
+            plan.split_bands(&counts)
+                .map_err(|e| format!("network off, steps not split: {e}"))?;
+            costs = measure(&mut plan)?;
+        }
+        store(&counts, &costs);
+        Ok((plan, costs))
+    })();
+    let prepared = r.prepare_render.and_then(|settings| {
+        if outcome.is_err() || stop.load(Relaxed) {
+            return None;
+        }
+        PreparedShaders::new(owner, &settings).ok()
+    });
+    Done {
+        device_ok,
+        outcome,
+        cost_entry,
+        prepared,
+    }
+}
+/// One plan shared by every pipeline built over the same source extent.
+struct SharedPlan(Rc<RefCell<rpv_nn::Plan>>);
+impl NeuralNet for SharedPlan {
+    fn input(&self) -> (vk::Buffer, u64) {
+        self.0.borrow().input()
+    }
+    fn output(&self) -> (vk::Buffer, u64) {
+        self.0.borrow().output()
+    }
+    fn output_size(&self) -> [u32; 3] {
+        self.0.borrow().output_size()
+    }
+    fn steps(&self) -> usize {
+        self.0.borrow().steps()
+    }
+    unsafe fn record(
+        &mut self,
+        cb: vk::CommandBuffer,
+        steps: std::ops::Range<usize>,
+    ) -> ImageResult<()> {
+        unsafe { NeuralNet::record(&mut *self.0.borrow_mut(), cb, steps) }
     }
 }
 pub(super) struct Quality {
     pub(super) pipeline: Pipeline,
+    /// Present with a network: what to record per refresh and what a shown frame gets.
+    slicer: Option<Scheduler>,
+    /// The plan the slicer cuts: only that plan's new cut reaches it.
+    sliced: Option<Rc<RefCell<rpv_nn::Plan>>>,
+    /// The next frame's GPU planes, kept until the first slice that reads them has completed.
+    lease: Option<Frame>,
+    lease_armed: bool,
     cache: Cache,
     retained: Option<rpv_vkvideo::GpuFrame>,
     last_source_ns: Option<i64>,
@@ -53,13 +688,32 @@ impl Quality {
         key: &Key,
         upload: u64,
         fma_enabled: bool,
+        int8_enabled: bool,
+        net: Option<(Net, SlicedPlan)>,
+        prepared: Option<PreparedShaders>,
     ) -> ImageResult<Self> {
+        let mut pipeline = Pipeline::with_prepared_shaders(
+            Arc::new(Owner(ctx, fma_enabled, int8_enabled)),
+            Plan::new(key.settings.clone(), upload)?,
+            upload,
+            prepared,
+        )?;
+        let (mut slicer, mut sliced) = (None, None);
+        if let Some((kind, (net, cuts))) = net.filter(|_| key.settings.neural) {
+            sliced = Some(net.clone());
+            pipeline.attach_neural(Box::new(SharedPlan(net)))?;
+            if kind == Net::Restore1xAnime {
+                pipeline.preserve_anime_source_detail();
+            }
+            pipeline.enable_slicing()?;
+            slicer = Some(Scheduler::new(cuts));
+        }
         Ok(Self {
-            pipeline: Pipeline::new(
-                Arc::new(Owner(ctx, fma_enabled)),
-                Plan::new(key.settings.clone(), upload)?,
-                upload,
-            )?,
+            pipeline,
+            slicer,
+            sliced,
+            lease: None,
+            lease_armed: false,
             cache: Cache::default(),
             retained: None,
             last_source_ns: None,
@@ -67,12 +721,1315 @@ impl Quality {
     }
 }
 impl Gpu {
+    /// Complete motion is refused for the open file: its restoration decision is a network, which
+    /// sets "rife2x" aside (the settings panel strikes "Completa" through). Not yet decided: no.
+    pub fn full_motion_refused(&self) -> bool {
+        neural::rife2x_beside(self.quality_neural.restoration) == neural::Beside::Off
+    }
+    /// Takes the worker's result, if it has finished: the plan is kept (the picture switches to it
+    /// at the next frame it draws) or the network is refused for that size, said once.
+    fn neural_poll(&mut self) {
+        let Some(job) = self.quality_neural.job.as_ref() else {
+            return;
+        };
+        let Some(done) = job.done.as_ref() else {
+            if job.thread.is_finished() {
+                let _ = self.quality_neural.job.take().unwrap().thread.join();
+            }
+            return;
+        };
+        let got = match done.try_recv() {
+            Ok(d) => Some(d),
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
+        };
+        let job = self.quality_neural.job.take().unwrap();
+        let _ = job.thread.join();
+        let refuse = |me: &mut Self, message: String| {
+            neural::say_once(message);
+            me.quality_neural.refused.push((job.net, job.extent));
+        };
+        let Some(done) = got else {
+            refuse(self, "network off, the plan worker failed".into());
+            return;
+        };
+        if let Some(ok) = done.device_ok {
+            self.quality_neural.device_ok = Some(ok);
+        }
+        match done.outcome {
+            Ok((plan, costs)) => {
+                // A single step above the slice cannot be spread: it would hold up every
+                // refresh it runs in, so the network is not used for this file.
+                let budget = neural_slices::slice_budget_ms(false);
+                if let Some(big) = costs.iter().find(|c| **c > budget) {
+                    neural::say_once(format!(
+                        "network off, a step of {big:.2} ms is above the {budget} ms slice"
+                    ));
+                    self.quality_neural.slow.push((job.net, job.extent));
+                    // Costs that came from the cache and made the plan unusable: measure next time.
+                    if let Some(path) = &done.cost_entry {
+                        plan_cost::remove(path);
+                    }
+                    return;
+                }
+                // The cut for this screen; none fits: the 2 ms cut, and the next decision skips
+                // the plan for the candidate that fits.
+                let n = &self.quality_neural;
+                let (budget, cuts) =
+                    neural_slices::restoration_cut(&costs, n.frame_draws, n.present_ns)
+                        .unwrap_or_else(|| (budget, neural_slices::slices(&costs, budget)));
+                eprintln!(
+                    "rpv: neural plan {:?} {}x{} steps={} slices={} cached={} budget_ms={:.2} total_ms={:.2} step_ms={:.2?}",
+                    job.net,
+                    job.extent[0],
+                    job.extent[1],
+                    costs.len(),
+                    cuts.len(),
+                    done.cost_entry.is_some(),
+                    budget,
+                    costs.iter().sum::<f64>(),
+                    costs,
+                );
+                self.quality_neural.plans =
+                    Some((job.net, job.extent, Rc::new(RefCell::new(plan))));
+                self.quality_neural.prepared = done.prepared.filter(|_| job.accept_prepared);
+                let n = &mut self.quality_neural;
+                n.fit.learn(job.net, job.extent, Some(costs.clone()));
+                n.cuts = cuts;
+                n.costs = costs;
+                self.quality_neural.cost_entry = done.cost_entry;
+            }
+            Err(message) => refuse(self, message),
+        }
+    }
+    /// Starts the worker for the plan the picture wants, once the pipeline that may hold the
+    /// previous plan is gone (its memory goes first). Nothing here waits.
+    fn neural_pump(&mut self, key: &Key) {
+        // One worker measures on the queue at a time: this one waits for the paired build.
+        if self.quality_neural.job.is_some() || self.quality_neural.paired_job.is_some() {
+            return;
+        }
+        let Some((net, extent)) = self.quality_neural.want.take() else {
+            return;
+        };
+        let Some(ctx) = self.decode_context.clone() else {
+            return;
+        };
+        let Some(model) = self
+            .quality_neural
+            .models
+            .as_ref()
+            .and_then(|m| m.get())
+            .and_then(|m| m.get(net))
+            .cloned()
+        else {
+            return;
+        };
+        self.quality_neural.plans = None;
+        self.quality_neural.prepared = None;
+        let timestamp_bits = self.timestamp_bits();
+        let costs = self.cost_key(neural::net_hash(net), extent, false);
+        let request = Request {
+            ctx,
+            net,
+            fma: self.quality_fma,
+            queue: self.queue,
+            queue_family: self.queue_family,
+            timestamp_bits,
+            model,
+            extent,
+            check_device: self.quality_neural.device_ok.is_none(),
+            costs,
+            prepare_render: (net == Net::Restore1xAnime)
+                .then(|| {
+                    let mut key = key.clone();
+                    key.set_neural(true, false).then_some(key.settings)
+                })
+                .flatten(),
+        };
+        let (tx, done) = std::sync::mpsc::channel();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = stop.clone();
+        match std::thread::Builder::new()
+            .name("rpv-nn-plan".into())
+            .spawn(move || {
+                let _ = tx.send(build_plan(request, &flag));
+            }) {
+            Ok(thread) => {
+                self.quality_neural.job = Some(Job {
+                    net,
+                    extent,
+                    done: Some(done),
+                    stop,
+                    thread,
+                    accept_prepared: true,
+                });
+            }
+            Err(e) => {
+                neural::say_once(format!("network off, no thread for the plan: {e}"));
+                self.quality_neural.refused.push((net, extent));
+            }
+        }
+    }
+    fn timestamp_bits(&self) -> u32 {
+        unsafe {
+            self.instance
+                .get_physical_device_queue_family_properties(self.pdev)
+        }
+        .get(self.queue_family as usize)
+        .map_or(0, |f| f.timestamp_valid_bits)
+    }
+    /// The plan-cost cache and the key of `model` at `extent` on this card; `paired`: the "rife2x"
+    /// plan's entry (another file than any restoration plan's).
+    fn cost_key(
+        &self,
+        model: Option<[u8; 32]>,
+        extent: [u32; 2],
+        paired: bool,
+    ) -> Option<(plan_cost::Cache, plan_cost::Key)> {
+        let properties = unsafe { self.instance.get_physical_device_properties(self.pdev) };
+        plan_cost::cache_dir().zip(model).map(|(dir, model)| {
+            (
+                plan_cost::Cache::new(dir),
+                plan_cost::Key {
+                    model,
+                    extent,
+                    precision: rpv_nn::Precision::Int8,
+                    device: properties
+                        .device_name_as_c_str()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    driver: properties.driver_version,
+                    paired,
+                },
+            )
+        })
+    }
+    /// The network this picture gets, if any: `neural::decide`, then what the device allows. While
+    /// the plan is being made (or the device checked) on the worker, the answer is `None`: the
+    /// classic picture is shown, and the answer changes when the plan is ready.
+    fn neural_net(&mut self, key: &Key, loss: f64) -> Option<Net> {
+        let runs = self.neural_net_decided(key, loss);
+        // Reads the latch as the decision left it (an unknown verdict never latches).
+        let latched = self.quality_neural.content.update(Content::Unknown);
+        // The restoration files present: none without a loader; a loader still loading leaves
+        // `runs` none, so its answer is not read.
+        let models = self
+            .quality_neural
+            .models
+            .as_ref()
+            .and_then(|l| l.get())
+            .map(neural::Models::available)
+            .unwrap_or_default();
+        self.quality_neural.restoration = neural::rife2x_restoration(
+            runs,
+            self.quality_options.neural,
+            latched,
+            self.quality_neural.scan_over,
+            self.quality_neural.file_drawing,
+            models,
+        );
+        self.quality_neural.restoration_net.take()
+    }
+    /// [`Self::neural_net`]'s decision: whether a restoration network is decided for the file (none
+    /// while the models load), the network in `restoration_net` when its plan is ready.
+    fn neural_net_decided(&mut self, key: &Key, loss: f64) -> Option<bool> {
+        self.quality_neural.restoration_net = None;
+        self.quality_neural.decided = None;
+        if self.quality_options.neural == NeuralKey::Off {
+            return Some(false);
+        }
+        self.quality_neural.want = None;
+        self.neural_poll();
+        // No loader: no network for this file; a loader still loading: not decided yet.
+        let Some(loader) = self.quality_neural.models.as_ref() else {
+            return Some(false);
+        };
+        let models = loader.get()?.available();
+        let s = key.settings.source;
+        let choice = neural::decide(&Situation {
+            key: self.quality_options.neural,
+            detected: self.quality_neural.content.update(self.quality_content),
+            source: s.visible,
+            output: key.settings.output,
+            hdr: matches!(key.settings.color.transfer, 16 | 18),
+            strength: self.quality_neural.strength.update(loss),
+            models,
+            memory_ok: true,
+        });
+        // The 2x network first for what it serves; where it is refused, the 1x anime network
+        // (contract: 1x for anime always).
+        let mut candidates = match choice {
+            Choice::Restore1x(Content::Anime) => vec![Net::Restore1xAnime],
+            Choice::Restore1x(Content::Film) => vec![Net::Restore1xFilm],
+            Choice::Upscale2x => {
+                let mut v = vec![Net::Restore2xAnime];
+                if models.restore1x_anime {
+                    v.push(Net::Restore1xAnime);
+                }
+                v
+            }
+            _ => return Some(false),
+        };
+        // A candidate with no cut that fits the draws a frame gets, at any budget under the
+        // ceiling ([`neural_slices::restoration_cut`]), would show some frames classic: skipped
+        // while that holds, and the next candidate is tried. Derived at every decision from
+        // stable inputs, never latched, so a refresh, monitor or pacing change reaches it both
+        // ways. Costs unknown yet are read from stored costs first, so a plan that does not fit
+        // is never built; stored costs stay: the fit belongs to the screen, not the card.
+        // The "rife2x" plan is deliberately not covered: it sizes its own budget for four slice
+        // refreshes and has its own late fallback, outside this stage's approved scope.
+        let mut unfit = vec![];
+        for &net in &candidates {
+            let steps = loader.get().and_then(|m| m.get(net)).map(|m| m.steps());
+            if !self.quality_neural.fit.looked(net, s.extent)
+                && let Some(steps) = steps
+            {
+                let stored = self
+                    .cost_key(neural::net_hash(net), s.extent, false)
+                    .and_then(|(cache, key)| cache.load(&key));
+                // The check `build_plan` makes before it uses an entry.
+                let costs = match plan_cost::source(stored, steps) {
+                    plan_cost::Source::Cached(entry) => Some(entry.costs),
+                    plan_cost::Source::Measure => None,
+                };
+                self.quality_neural.fit.learn(net, s.extent, costs);
+            }
+            let (draws, at) = (self.quality_neural.frame_draws, self.quality_neural.present_ns);
+            let (skip, say) = self.quality_neural.fit.blocked(net, s.extent, draws, at);
+            if let Some(line) = say {
+                eprintln!("rpv: image-neural: {line}");
+            }
+            if skip {
+                unfit.push(net);
+            }
+        }
+        let blocked = |me: &Self, net: Net| {
+            // The 2x picture did not fit before for this geometry: this file takes the classic path.
+            (net == Net::Restore2xAnime
+                && me.quality_edge_blocked == Some((s.visible, key.settings.canvas)))
+                || me.quality_neural.refused.contains(&(net, s.extent))
+                || me.quality_neural.slow.contains(&(net, s.extent))
+                || unfit.contains(&net)
+        };
+        for net in &candidates {
+            if blocked(self, *net) {
+                // Its plan, if any, goes with the pipeline that is about to be replaced.
+                if matches!(&self.quality_neural.plans, Some((n, e, _)) if (*n, *e) == (*net, s.extent))
+                {
+                    self.quality_neural.plans = None;
+                }
+            }
+        }
+        candidates.retain(|n| !blocked(self, *n));
+        let Some(&net) = candidates.first() else {
+            return Some(false);
+        };
+        if self.quality_neural.device_ok.is_none()
+            && (self.decode_context.is_none() || !self.quality_int8)
+        {
+            neural::say_once("network off, the device has no int8 dot product".into());
+            self.quality_neural.device_ok = Some(false);
+        }
+        if self.quality_neural.device_ok == Some(false) {
+            return Some(false);
+        }
+        if let Some((n, e, _)) = &self.quality_neural.plans
+            && (*n, *e) == (net, s.extent)
+        {
+            self.quality_neural.restoration_net = Some(net);
+            self.quality_neural.decided = Some((net, s.extent));
+            return Some(true);
+        }
+        self.quality_neural.want = Some((net, s.extent));
+        self.quality_neural.decided = Some((net, s.extent));
+        Some(true)
+    }
+    /// The plan of `net` at the source extent, when the worker has made it.
+    fn neural_plan(&self, net: Net, extent: [u32; 2]) -> Option<SlicedPlan> {
+        let (n, e, plan) = self.quality_neural.plans.as_ref()?;
+        ((*n, *e) == (net, extent)).then(|| (plan.clone(), self.quality_neural.cuts.clone()))
+    }
+    /// A file was closed: what was refused for being too slow for it is tried again.
+    pub fn neural_new_file(&mut self) {
+        self.quality_neural.discard_prepared();
+        self.quality_neural.slow.clear();
+        self.quality_neural.strength.reset();
+        self.quality_neural.content.reset();
+        self.quality_neural.paired_tried = false;
+        self.quality_neural.paired_refused = false;
+        self.quality_neural.paired_said = false;
+        self.quality_neural.paired_announced = false;
+        self.quality_neural.restoration = None;
+        self.quality_neural.file_drawing = false;
+        self.quality_neural.paired_aside = false;
+        self.quality_neural.paired_turned = false;
+        self.quality_neural.scan_over = false;
+        self.quality_neural.decided = None;
+        // A plan of the next file's size is kept; the old file's run state is not.
+        self.paired_event(neural_slices::PairedEvent::Seek);
+    }
+    /// Frames whose network finished in time, and frames shown with the classic picture instead.
+    pub fn neural_counts(&self) -> (u64, u64) {
+        let (done, late) = self
+            .quality
+            .as_ref()
+            .and_then(|q| q.slicer.as_ref())
+            .map_or((0, 0), |s| s.counts());
+        (
+            self.quality_neural.base.0 + done,
+            self.quality_neural.base.1 + late,
+        )
+    }
+    /// The decoded frame behind the one about to be drawn, so the network can start on it. Cheap
+    /// unless a network runs: a frame is prepared once, whatever the number of refreshes.
+    pub fn set_next_frame(&mut self, next: Option<&Frame>) {
+        if self.quality.as_ref().is_none_or(|q| q.slicer.is_none()) {
+            self.quality_neural.next = None;
+            return;
+        }
+        let Some(f) = next else {
+            self.quality_neural.next = None;
+            self.quality_neural.next_seen = None;
+            return;
+        };
+        let id = f.identity();
+        if self.quality_neural.next_seen == Some(id) {
+            return;
+        }
+        self.quality_neural.next_seen = Some(id);
+        self.quality_neural.next = match f {
+            Frame::Cpu(c) => image_quality::canonical(c).ok().map(|b| Next {
+                id,
+                cpu: Some(b),
+                gpu: None,
+            }),
+            Frame::Gpu(g) => Some(Next {
+                id,
+                cpu: None,
+                gpu: Some(Frame::Gpu(g.clone())),
+            }),
+        };
+    }
+    /// Whether the last slice submitted is complete (nothing submitted counts as complete).
+    /// Polled, not waited for, except for the first slice of a run.
+    fn slice_complete(&mut self) -> bool {
+        let Some(slots) = self.quality_neural.slices.as_mut() else {
+            return true;
+        };
+        let Some((slot, first)) = slots.pending else {
+            return true;
+        };
+        let fence = slots.fences[slot];
+        let done = if first {
+            unsafe { self.device.wait_for_fences(&[fence], true, u64::MAX) }.is_ok()
+        } else {
+            unsafe { self.device.get_fence_status(fence) }.unwrap_or(true)
+        };
+        if done {
+            slots.pending = None;
+        }
+        done
+    }
+    /// Waits for every slice in flight: before anything they use is replaced or destroyed.
+    fn wait_slices(&mut self) {
+        if let Some(slots) = self.quality_neural.slices.as_mut() {
+            let fences = slots.waitable_fences();
+            if !fences.is_empty() {
+                let _ = unsafe { self.device.wait_for_fences(&fences, true, u64::MAX) };
+            }
+            slots.pending = None;
+        }
+        if let Some(q) = self.quality.as_mut() {
+            if let Some(s) = q.slicer.as_mut() {
+                s.completed();
+            }
+            if std::mem::take(&mut q.lease_armed) {
+                q.lease = None;
+            }
+        }
+    }
+    /// Records the refresh's slice, if the scheduler has one, in a command buffer of its own and
+    /// submits it after the present submit. Nothing waits for it here.
+    unsafe fn submit_slice(&mut self) -> Res<()> {
+        let Some(step) = self
+            .quality
+            .as_mut()
+            .and_then(|q| q.slicer.as_mut())
+            .and_then(|s| s.step())
+        else {
+            return Ok(());
+        };
+        let (slot, cb, fence) = unsafe { self.slice_begin() }?;
+        let q = self.quality.as_mut().unwrap();
+        unsafe { q.pipeline.sliced_record(cb, step.steps, step.first)? };
+        q.lease_armed |= step.first;
+        // The first slice reads the next frame's planes: it waits for that frame's decode.
+        let mut waits = vec![];
+        if step.first
+            && let Some(Frame::Gpu(g)) = &q.lease
+        {
+            waits.push(decode_wait(g));
+        }
+        unsafe { self.slice_send(slot, cb, fence, &waits, step.first) }
+    }
+    /// A slice slot with its command buffer reset and begun (the slots are made on first use).
+    unsafe fn slice_begin(&mut self) -> Res<(usize, vk::CommandBuffer, vk::Fence)> {
+        let slots = match &mut self.quality_neural.slices {
+            Some(slots) => slots,
+            none => {
+                let cmds = unsafe {
+                    self.device.allocate_command_buffers(
+                        &vk::CommandBufferAllocateInfo::default()
+                            .command_pool(self.pool)
+                            .level(vk::CommandBufferLevel::PRIMARY)
+                            .command_buffer_count(SLICE_SLOTS as u32),
+                    )
+                }?;
+                let mut fences = vec![];
+                for _ in 0..SLICE_SLOTS {
+                    fences.push(unsafe {
+                        self.device.create_fence(
+                            &vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED),
+                            None,
+                        )
+                    }?);
+                }
+                none.insert(SliceSlots {
+                    cmds,
+                    fences,
+                    next: 0,
+                    pending: None,
+                    waitable: [true; SLICE_SLOTS],
+                })
+            }
+        };
+        let slot = slots.next;
+        let (cb, fence) = (slots.cmds[slot], slots.fences[slot]);
+        unsafe {
+            // This slot's previous slice is SLICE_SLOTS submits old (none if its submit failed).
+            if slots.waitable[slot] {
+                self.device.wait_for_fences(&[fence], true, u64::MAX)?;
+            }
+            self.device
+                .reset_command_buffer(cb, vk::CommandBufferResetFlags::empty())?;
+            self.device.begin_command_buffer(
+                cb,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )?;
+        }
+        Ok((slot, cb, fence))
+    }
+    /// Ends and submits the slice begun in `slot`. `first`: the next refresh waits for it (it
+    /// reads what the next draw rewrites); otherwise its fence is polled.
+    unsafe fn slice_send(
+        &mut self,
+        slot: usize,
+        cb: vk::CommandBuffer,
+        fence: vk::Fence,
+        waits: &[vk::SemaphoreSubmitInfo],
+        first: bool,
+    ) -> Res<()> {
+        unsafe { self.device.end_command_buffer(cb)? };
+        let cbs = [vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
+        let _lock = self
+            .decode_context
+            .as_ref()
+            .map(|c| c.submit_lock.lock().unwrap_or_else(|p| p.into_inner()));
+        let slots = self.quality_neural.slices.as_mut().unwrap();
+        // Until the submit is accepted nothing will signal the fence once it is reset.
+        slots.waitable[slot] = false;
+        unsafe {
+            self.device.reset_fences(&[fence])?;
+            self.device.queue_submit2(
+                self.queue,
+                &[vk::SubmitInfo2::default()
+                    .wait_semaphore_infos(waits)
+                    .command_buffer_infos(&cbs)],
+                fence,
+            )?;
+        }
+        let slots = self.quality_neural.slices.as_mut().unwrap();
+        slots.waitable[slot] = true;
+        slots.next = (slot + 1) % SLICE_SLOTS;
+        slots.pending = Some((slot, first));
+        Ok(())
+    }
+    /// "rife2x" for this refresh on `frame`, the file frame on screen: the interpolation mode to
+    /// apply for `setting` and whether it is "rife2x". Starts the paired plan when the scope wants it.
+    pub fn paired_mode(
+        &mut self,
+        setting: rpv::interp::Mode,
+        hdr: bool,
+        frame: &Frame,
+    ) -> (rpv::interp::Mode, bool) {
+        // Every classic answer, early returns included, goes through the network's cut.
+        match self.paired_mode_of(setting, hdr, frame) {
+            (m, false) => (neural::interp_beside(self.quality_neural.decided, m), false),
+            rife2x => rife2x,
+        }
+    }
+    fn paired_mode_of(
+        &mut self,
+        setting: rpv::interp::Mode,
+        hdr: bool,
+        frame: &Frame,
+    ) -> (rpv::interp::Mode, bool) {
+        self.paired_poll_job();
+        // This refresh draws a frame of the file: its draws decide the file's restoration.
+        self.quality_neural.file_drawing = true;
+        // A processor frame runs on its device copy, of the frame's size.
+        let size = Some([frame.width(), frame.height()]);
+        if self.quality_neural.paired_size != size {
+            self.quality_neural.paired_size = size;
+            self.quality_neural.paired_tried = false;
+            self.quality_neural.paired_refused = false;
+            // A build for the old size ends at its next check; its result is discarded.
+            self.paired_drop();
+        }
+        let latched = self.quality_neural.content.update(self.quality_content);
+        let scanned = self.quality_neural.scan_over;
+        let n = &self.quality_neural;
+        let beside = neural::rife2x_beside(n.restoration);
+        let mut scope = neural::Scope {
+            setting,
+            content: neural::rife2x_content(latched, self.quality_anime_shelf),
+            hdr,
+            source_lines: frame.height(),
+            // A plan kept from the previous file engages only once this file's restoration
+            // decision leaves room for it.
+            paired: neural::paired_plan(n.paired.is_some(), n.paired_refused, beside),
+        };
+        // Before the scan is over (an answer, an error or no scan at all), an unknown content may
+        // still become anime.
+        if neural::RIFE2X_RUNNER
+            && !n.paired_said
+            && let Some(why) = neural::rife2x_outside(&scope, scanned)
+        {
+            eprintln!("rpv: image-neural: rife2x off, {why}");
+            self.quality_neural.paired_said = true;
+        }
+        // A plan (or its build, still running), kept from the previous file or built for this one,
+        // does not stay beside a file it cannot serve; the setting alone never drops it.
+        let n = &self.quality_neural;
+        let kept = n.paired.is_some()
+            || n.paired_job.as_ref().is_some_and(|j| !j.stop.load(std::sync::atomic::Ordering::Relaxed));
+        if neural::kept_plan_leaves(kept, &scope, scanned) {
+            eprintln!("rpv: image-neural: rife2x plan released, this file is outside rife2x");
+            self.paired_drop();
+            scope.paired = neural::paired_plan(false, self.quality_neural.paired_refused, beside);
+        }
+        let n = &self.quality_neural;
+        if neural::rife2x_wanted(neural::RIFE2X_RUNNER, &scope) && !n.paired_refused {
+            use neural::BesideStep as B;
+            let mut build = false;
+            match neural::beside_step(beside, n.paired_aside, n.paired_turned) {
+                // Before this file's restoration decision is final nothing is built or engaged.
+                B::Wait => {}
+                // A restoration network would compete with RIFE for the slices (decided by the
+                // owner: image quality wins), whether rife2x already ran or not. The plan and a
+                // build go; if that network is refused for the file, rife2x comes back once.
+                B::Aside => {
+                    if !self.quality_neural.paired_aside {
+                        eprintln!(
+                            "rpv: image-neural: rife2x set aside, a restoration network runs on this file"
+                        );
+                        let n = &mut self.quality_neural;
+                        (n.paired_aside, n.paired_turned) = (true, true);
+                    }
+                    self.paired_drop();
+                    return (rpv::interp::Mode::Camera, false);
+                }
+                // A second network after rife2x came back: refused for the file, no more switches.
+                B::Refuse => {
+                    self.paired_refuse("a restoration network runs on this file".into());
+                    return (rpv::interp::Mode::Camera, false);
+                }
+                B::Again => {
+                    eprintln!(
+                        "rpv: image-neural: rife2x allowed again, this file's restoration network was refused"
+                    );
+                    let n = &mut self.quality_neural;
+                    (n.paired_aside, n.paired_tried) = (false, false);
+                    build = true;
+                }
+                B::Go => build = true,
+            }
+            let n = &self.quality_neural;
+            // One worker measures on the queue at a time: the paired build waits for the
+            // restoration one.
+            let idle = neural_slices::paired_builds(
+                n.paired.is_some(),
+                n.paired_tried,
+                n.paired_job.is_some() || n.job.is_some(),
+            );
+            if let (Some(size), true, true) = (size, build, idle) {
+                self.paired_build(size);
+            }
+        }
+        let applied = match neural::applied_mode(neural::RIFE2X_RUNNER, &scope) {
+            neural::Effective::Rife2x => (rpv::interp::Mode::All, true),
+            neural::Effective::Classic(m) => (m, false),
+        };
+        self.paired_event(neural_slices::PairedEvent::Mode { rife2x: applied.1 });
+        let n = &mut self.quality_neural;
+        if !n.paired_announced && let Some(p) = n.paired.as_ref().filter(|p| p.engaged) {
+            eprintln!("{}", p.plan_line);
+            n.paired_announced = true;
+        }
+        applied
+    }
+    /// Applies `event` to the paired plan, if any ([`neural_slices::paired_action`]): every reset and
+    /// drop waits for the slices in flight first.
+    pub(super) fn paired_event(&mut self, event: neural_slices::PairedEvent) {
+        use neural_slices::PairedAction as A;
+        let plan = self.quality_neural.paired.as_ref().map(|p| p.engaged);
+        match neural_slices::paired_event_action(plan, event) {
+            A::Keep => {}
+            A::Engage => {
+                if let Some(p) = self.quality_neural.paired.as_mut() {
+                    p.engaged = true;
+                }
+            }
+            A::Reset { engaged } => {
+                self.paired_reset();
+                if let Some(p) = self.quality_neural.paired.as_mut() {
+                    p.engaged = engaged;
+                }
+            }
+            A::Drop => self.paired_drop(),
+        }
+    }
+    /// Starts the worker for the paired plan. No models directory, no listed hash or no manifest:
+    /// the plan stays missing for this file and the mode is the camera one.
+    fn paired_build(&mut self, size: [u32; 2]) {
+        let Some(ctx) = self.decode_context.clone() else {
+            return;
+        };
+        self.quality_neural.paired_tried = true;
+        let (Some(dir), Some(hash)) = (neural::models_dir(), neural::rife2x_hash()) else {
+            eprintln!("rpv: rife2x off, no models directory");
+            return;
+        };
+        let manifest = dir.join(neural::RIFE2X_MANIFEST);
+        if !manifest.is_file() {
+            eprintln!("rpv: rife2x off, no {} in {}", neural::RIFE2X_MANIFEST, dir.display());
+            return;
+        }
+        let bits = self.timestamp_bits();
+        let costs = self.cost_key(Some(hash), size, true);
+        let (fma, queue, family) = (self.quality_fma, self.queue, self.queue_family);
+        let (tx, done) = std::sync::mpsc::channel();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = stop.clone();
+        match std::thread::Builder::new()
+            .name("rpv-nn-plan".into())
+            .spawn(move || {
+                let owner: Arc<dyn DeviceOwner> = Arc::new(Owner(ctx, fma, true));
+                let _ = tx.send(build_paired(
+                    owner, queue, family, bits, &manifest, &hash, size, costs, &flag,
+                ));
+            }) {
+            Ok(thread) => {
+                self.quality_neural.paired_job = Some(PairedJob {
+                    size,
+                    done,
+                    stop,
+                    thread,
+                });
+            }
+            Err(e) => self.paired_refuse(format!("no thread for its plan: {e}")),
+        }
+    }
+    /// Takes the paired plan from its worker: memory refused, a step above the slice or any error
+    /// refuse it for the file, the one refusal path (the mode is then the camera one).
+    fn paired_poll_job(&mut self) {
+        let Some(job) = self.quality_neural.paired_job.as_ref() else {
+            return;
+        };
+        let got = match job.done.try_recv() {
+            Ok(r) => r,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Err("the plan worker failed".into())
+            }
+        };
+        let job = self.quality_neural.paired_job.take().unwrap();
+        let _ = job.thread.join();
+        let stopped = job.stop.load(std::sync::atomic::Ordering::Relaxed);
+        if !neural_slices::paired_result_kept(Some(job.size) == self.quality_neural.paired_size, stopped) {
+            return;
+        }
+        let budget = neural_slices::slice_budget_ms(true);
+        match got {
+            Err(e) => self.paired_refuse(e),
+            Ok((rife, frame_in, frame_out, receipt)) => {
+                let plan_cost::PairedCosts {
+                    steps: costs,
+                    path: mut entry,
+                    cached,
+                } = receipt;
+                if let Some(big) = neural_slices::paired_step_above(&costs, budget) {
+                    // Costs from the cache that refuse the plan (another budget): measured next time.
+                    forget_costs(&mut entry);
+                    let why = format!("a step of {big:.2} ms is above the {budget} ms slice");
+                    self.paired_refuse(why);
+                    return;
+                }
+                // A plan slower than normal gets larger ordinary slices, so a run still fits
+                // four slice refreshes (up to the ceiling).
+                let full_ms = neural_slices::paired_slice_ms(&costs);
+                // Proof dump of the invented pictures, off unless RPV_RIFE2X_DUMP names a directory.
+                let dump = neural_slices::DumpCadence::new(
+                    std::env::var_os("RPV_RIFE2X_DUMP"),
+                    std::env::var("RPV_RIFE2X_DUMP_EVERY").ok().as_deref(),
+                );
+                let inputs = dump.as_ref().and_then(|_| {
+                    let host = vk::MemoryPropertyFlags::HOST_VISIBLE
+                        | vk::MemoryPropertyFlags::HOST_COHERENT;
+                    let kind = |bits| {
+                        self.memory_type(bits, host | vk::MemoryPropertyFlags::HOST_CACHED)
+                            .or_else(|_| self.memory_type(bits, host))
+                    };
+                    DumpInputs::new(&self.device, frame_in.buffer().1, kind)
+                        .map_err(|e| eprintln!("rpv: rife2x dump: no input copies: {e}"))
+                        .ok()
+                });
+                self.paired_replace(Some(Paired {
+                    scheduler: PairedScheduler::with_budget(
+                        full_ms,
+                        neural_slices::AFTER_NEW_PICTURE_MS,
+                    ),
+                    plan_line: format!(
+                        "rpv: rife2x plan {}x{} steps={} cached={cached} budget_ms={budget} total_ms={:.2} slice_ms={full_ms:.2}",
+                        job.size[0],
+                        job.size[1],
+                        costs.len(),
+                        costs.iter().sum::<f64>(),
+                    ),
+                    frames: PairFrames::default(),
+                    run: None,
+                    dump,
+                    costs,
+                    // A give-up forgets the costs it was made from, cached or just measured.
+                    cost_entry: entry,
+                    frame_out,
+                    rife,
+                    frame_in,
+                    inputs,
+                    // Engaged by the next `paired_mode` when the mode is "rife2x".
+                    engaged: false,
+                }));
+            }
+        }
+    }
+    fn paired_refuse(&mut self, why: String) {
+        // Said at each refusal: every path here runs once per file and frame size (the latch
+        // below, cleared by a new file or size), so the next one that gives up says so too.
+        if !self.quality_neural.paired_refused {
+            eprintln!("rpv: image-neural: rife2x off, {why}");
+        }
+        self.quality_neural.paired_refused = true;
+        self.paired_drop();
+    }
+    /// Drops the paired state once no slice in flight uses it. A build in flight ends at its next
+    /// check and is discarded when it arrives (`paired_poll_job`), never installed.
+    fn paired_drop(&mut self) {
+        if let Some(job) = &self.quality_neural.paired_job {
+            job.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.paired_replace(None);
+    }
+    /// The one place the paired plan is replaced or dropped on a live device: the slices in flight,
+    /// which use it, complete first.
+    fn paired_replace(&mut self, new: Option<Paired>) {
+        if self.quality_neural.paired.is_some() {
+            self.wait_slices();
+        }
+        self.quality_neural.paired = new;
+    }
+    /// Seek or open: RIFE starts over, and the frames leased go back once no slice uses them.
+    fn paired_reset(&mut self) {
+        if self.quality_neural.paired.is_none() {
+            return;
+        }
+        self.wait_slices();
+        if let Some(p) = self.quality_neural.paired.as_mut() {
+            p.scheduler.reset();
+            p.rife.reset();
+            p.frames = PairFrames::default();
+            p.run = None;
+        }
+    }
+    /// Before `Interp::frame`: the slice in flight, polled (never waited for: the input pass reads
+    /// only the decoded frame, held until its slice completes, and the passes' own buffers); then
+    /// the paired side, while "rife2x" runs.
+    pub fn paired_source(&mut self) -> Option<&mut dyn rpv::interp::Invented> {
+        self.quality_neural.paired.as_ref().filter(|p| p.engaged)?;
+        self.paired_collect(self.present_id + 1, "pre");
+        if let Some(p) = self
+            .quality_neural
+            .paired
+            .as_mut()
+            .filter(|p| p.scheduler.settled_late())
+        {
+            // Re-measure at the next open even if this open wrote the entry.
+            forget_costs(&mut p.cost_entry);
+            self.paired_refuse("it could not keep up with the frames".into());
+        }
+        self.quality_neural
+            .paired
+            .as_mut()
+            .map(|p| p as &mut dyn rpv::interp::Invented)
+    }
+    /// After the refresh's draw, before its slice: the slice of the refresh before has had the
+    /// draw's wait for the screen to complete, so its pair is handed out here and the next run
+    /// begins in this refresh. Polled only at the next refresh's start, a run's last slice cost a
+    /// whole refresh more: 7 refreshes a run where every frame wants its invented picture, against
+    /// 6.9 a frame at 165 Hz, so a scheduler that began one frame behind (an open) never caught up.
+    pub fn paired_after_draw<'a>(
+        &mut self,
+        frames: impl Iterator<Item = &'a Frame>,
+        device: impl FnMut(&Frame) -> Option<rpv_vkvideo::GpuFrame>,
+    ) {
+        if !self.quality_neural.paired.as_ref().is_some_and(|p| p.engaged) {
+            return;
+        }
+        // The draw of this refresh is presented: `present_id` is this refresh.
+        let seq = self.present_id;
+        self.paired_collect(seq, "post");
+        self.paired_start_at(seq, frames, device);
+    }
+    /// The slice in flight, polled: once complete, the pair its run made is handed out (`when`:
+    /// "pre" before the refresh's draw, "post" after it).
+    fn paired_collect(&mut self, seq: u64, when: &str) {
+        let mut dump = None;
+        if self.slice_complete()
+            && let Some(p) = self.quality_neural.paired.as_mut()
+        {
+            let ready = p.scheduler.completed();
+            if let Some(r) = &ready {
+                trace_at(seq, format_args!("ready {} {} {when}", r.before, r.id));
+            }
+            let pair = ready.as_ref().and_then(|r| {
+                let writing = p.frames.writing.as_ref()?;
+                let run = p.run.as_ref().filter(|run| run.0.identity() == r.id)?;
+                let before_pts = run.3?;
+                ((writing.0, writing.1) == (r.before, r.id)).then(|| (r.before, run.0.clone(), before_pts))
+            });
+            if pair.is_some() && p.dump.as_mut().is_some_and(|d| d.pair()) {
+                dump = pair;
+            }
+            p.frames.completed(ready);
+        }
+        if let Some((before, run, before_pts)) = dump
+            && let Err(e) = unsafe { self.paired_dump(before, &run, before_pts) }
+        {
+            eprintln!("rpv: rife2x dump failed: {e}");
+        }
+    }
+    /// `RPV_RIFE2X_DUMP`: the invented picture of the pair (`before`, `run`), as `FrameOut` wrote it,
+    /// to `<dir>/<pts a>-<pts b>.yuv`, and its line in `<dir>/index.tsv`. Copied to the host in its
+    /// own command after the slice fence, waited for (a dump may cost a late pair).
+    unsafe fn paired_dump(
+        &mut self,
+        before: u64,
+        run: &rpv_vkvideo::GpuFrame,
+        before_pts: i64,
+    ) -> Res<()> {
+        let Some(ctx) = self.decode_context.clone() else {
+            return Ok(());
+        };
+        let p = self.quality_neural.paired.as_ref().unwrap();
+        let dir = p.dump.as_ref().unwrap().dir.clone();
+        let ten = run.format == vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16;
+        let (uv_offset, total) = rpv_nn::FrameOut::layout([run.width, run.height], ten);
+        let d = &self.device;
+        let host = unsafe {
+            d.create_buffer(
+                &vk::BufferCreateInfo::default()
+                    .size(total)
+                    .usage(vk::BufferUsageFlags::TRANSFER_DST),
+                None,
+            )
+        }?;
+        let req = unsafe { d.get_buffer_memory_requirements(host) };
+        let memory = self
+            .memory_type(
+                req.memory_type_bits,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            )
+            .and_then(|kind| {
+                Ok(unsafe {
+                    d.allocate_memory(
+                        &vk::MemoryAllocateInfo::default()
+                            .allocation_size(req.size)
+                            .memory_type_index(kind),
+                        None,
+                    )
+                }?)
+            });
+        let memory = match memory {
+            Ok(m) => m,
+            Err(e) => {
+                unsafe { d.destroy_buffer(host, None) };
+                return Err(e);
+            }
+        };
+        let read = unsafe { self.paired_dump_copy(&ctx, host, memory, total) };
+        unsafe {
+            d.destroy_buffer(host, None);
+            d.free_memory(memory, None);
+        }
+        let bytes = read?;
+        let bits = if ten { 10 } else { 8 };
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join(format!("{before_pts}-{}.yuv", run.pts)), &bytes)?;
+        use std::io::Write;
+        let mut index = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("index.tsv"))?;
+        writeln!(
+            index,
+            "{before_pts}\t{}\t{before}\t{}\t{}\t{}\t{bits}\t{uv_offset}\t{total}",
+            run.pts,
+            run.identity(),
+            run.width,
+            run.height,
+        )?;
+        // The two inputs of the pair as the runner received them: float quads, width x height.
+        let inputs = self.quality_neural.paired.as_ref().and_then(|p| p.inputs.as_ref());
+        for (tag, id) in [("a", before), ("b", run.identity())] {
+            match inputs.map(|i| i.read(id)).transpose()?.flatten() {
+                Some(bytes) => std::fs::write(
+                    dir.join(format!("{before_pts}-{}.in-{tag}.f32", run.pts)),
+                    bytes,
+                )?,
+                None => eprintln!("rpv: rife2x dump: no input of frame {tag} ({id})"),
+            }
+        }
+        Ok(())
+    }
+    /// The dump's copy of `FrameOut`'s buffer into `host` (bound here to `memory`), submitted and
+    /// waited for; its bytes.
+    unsafe fn paired_dump_copy(
+        &self,
+        ctx: &Arc<rpv_vkvideo::DeviceContext>,
+        host: vk::Buffer,
+        memory: vk::DeviceMemory,
+        total: u64,
+    ) -> Res<Vec<u8>> {
+        let d = &self.device;
+        let p = self.quality_neural.paired.as_ref().unwrap();
+        unsafe { d.bind_buffer_memory(host, memory, 0) }?;
+        let cb = unsafe {
+            d.allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(self.pool)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(1),
+            )
+        }?[0];
+        let fence = unsafe { d.create_fence(&vk::FenceCreateInfo::default(), None) }?;
+        let done = (|| -> Res<()> {
+            unsafe {
+                d.begin_command_buffer(
+                    cb,
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )?;
+                let before_copy = [vk::MemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                    .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                    .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)];
+                d.cmd_pipeline_barrier2(
+                    cb,
+                    &vk::DependencyInfo::default().memory_barriers(&before_copy),
+                );
+                let region = [vk::BufferCopy::default().size(total)];
+                d.cmd_copy_buffer(cb, p.frame_out.buffer().0, host, &region);
+                let to_host = [vk::MemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                    .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+                    .dst_access_mask(vk::AccessFlags2::HOST_READ)];
+                d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&to_host));
+                d.end_command_buffer(cb)?;
+                let cbs = [vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
+                {
+                    let _lock = ctx.submit_lock.lock().unwrap_or_else(|p| p.into_inner());
+                    d.queue_submit2(
+                        self.queue,
+                        &[vk::SubmitInfo2::default().command_buffer_infos(&cbs)],
+                        fence,
+                    )?;
+                }
+                d.wait_for_fences(&[fence], true, 2_000_000_000)?;
+            }
+            Ok(())
+        })();
+        unsafe {
+            d.destroy_fence(fence, None);
+            d.free_command_buffers(self.pool, &[cb]);
+        }
+        done?;
+        let bytes = unsafe {
+            let at = d.map_memory(memory, 0, total, vk::MemoryMapFlags::empty())?;
+            let bytes = std::slice::from_raw_parts(at as *const u8, total as usize).to_vec();
+            d.unmap_memory(memory);
+            bytes
+        };
+        Ok(bytes)
+    }
+    /// After `Interp::frame`: the run the scheduler wants, on one of the `frames` (the one on
+    /// screen first); `device` gives the device frame a run reads (a processor frame's copy,
+    /// uploaded on this refresh at the latest; `None`: no run this refresh).
+    pub fn paired_start<'a>(
+        &mut self,
+        frames: impl Iterator<Item = &'a Frame>,
+        device: impl FnMut(&Frame) -> Option<rpv_vkvideo::GpuFrame>,
+    ) {
+        self.paired_start_at(self.present_id + 1, frames, device);
+    }
+    fn paired_start_at<'a>(
+        &mut self,
+        seq: u64,
+        frames: impl Iterator<Item = &'a Frame>,
+        mut device: impl FnMut(&Frame) -> Option<rpv_vkvideo::GpuFrame>,
+    ) {
+        let Some(p) = self.quality_neural.paired.as_mut().filter(|p| p.engaged) else {
+            return;
+        };
+        let Some(start) = p.scheduler.wants() else {
+            return;
+        };
+        let (mut run, mut before_pts) = (None, None);
+        for f in frames.take(3) {
+            if f.identity() == start.id {
+                run = Some(f);
+            }
+            if f.identity() == start.before {
+                before_pts = Some(f.pts());
+            }
+        }
+        let Some(run) = run.and_then(&mut device) else {
+            trace(seq, format_args!("nostart {} device", start.id));
+            return;
+        };
+        let Some(p) = self.quality_neural.paired.as_mut() else {
+            return;
+        };
+        // A frame whose decode (or upload: its own `ready`) has not completed waits for a later
+        // refresh, as `start_ahead`.
+        let decoded = unsafe { self.device.get_semaphore_counter_value(run.ready.0) }
+            .is_ok_and(|v| v >= run.ready.1);
+        if !decoded {
+            trace(seq, format_args!("nostart {} decode", start.id));
+            return;
+        }
+        // Without the earlier frame's time there is no instant for the pair: the run only loads
+        // its frame (a cut), never a picture stamped with the run frame's own time.
+        let (start, pts) = neural_slices::timed_start(start, before_pts, run.pts);
+        let (generation, steps) = p.rife.push(start.cut);
+        let pair = steps.end == p.rife.steps();
+        trace(seq, format_args!("begin {} before {} cut {} steps {:?} pair {pair}", start.id, start.before, start.cut, steps));
+        p.scheduler.begin(start, generation, &p.costs, steps, pair);
+        p.run = Some((run, start.before, pts, before_pts));
+    }
+    /// After the refresh's draw: the scheduler's slice, in its own submit, with Interp's motion
+    /// engine for the copy of the invented picture into one of its pool frames.
+    pub fn paired_submit(&mut self, motion: Option<&mut rpv_vkvideo::Motion>) {
+        // A stopped build is collected and discarded here too: after quality falls back nothing
+        // calls `paired_mode`, and its result would hold its memory until exit.
+        if self
+            .quality_neural
+            .paired_job
+            .as_ref()
+            .is_some_and(|j| j.stop.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            self.paired_poll_job();
+        }
+        let new_picture = std::mem::take(&mut self.quality_neural.new_picture);
+        let seq = self.present_id;
+        let Some(step) = self
+            .quality_neural
+            .paired
+            .as_mut()
+            .filter(|p| p.engaged)
+            .and_then(|p| p.scheduler.step(new_picture))
+        else {
+            if self.quality_neural.paired.as_ref().is_some_and(|p| p.engaged) {
+                trace(seq, format_args!("noslice new {new_picture}"));
+            }
+            return;
+        };
+        trace_at(seq, format_args!("slice {:?} first {} last {} new {new_picture}", step.rife, step.first, step.last));
+        if let Err(e) = unsafe { self.paired_record(step, motion) } {
+            // Whatever was recorded into the slice never runs (its command buffer is reset unsubmitted
+            // at the slot's next use): the runner forgets it before the plan is dropped.
+            if let Some(p) = self.quality_neural.paired.as_mut() {
+                p.rife.abandon();
+            }
+            self.paired_refuse(format!("a slice could not be submitted: {e}"));
+        }
+    }
+    unsafe fn paired_record(
+        &mut self,
+        step: PairedStep,
+        motion: Option<&mut rpv_vkvideo::Motion>,
+    ) -> Res<()> {
+        let Some((run, before, pts, _)) = self
+            .quality_neural
+            .paired
+            .as_ref()
+            .and_then(|p| p.run.clone())
+        else {
+            return Err("a slice without its run".into());
+        };
+        let (slot, cb, fence) = unsafe { self.slice_begin() }?;
+        let p = self.quality_neural.paired.as_mut().unwrap();
+        let ten = run.format == vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16;
+        let mut waits = vec![];
+        unsafe {
+            if step.first {
+                p.frame_in.record(
+                    cb,
+                    run.luma,
+                    run.chroma,
+                    run.extent(),
+                    vk::ImageLayout::GENERAL,
+                    ten,
+                    run.crop,
+                )?;
+                if let Some(inputs) = p.inputs.as_mut() {
+                    inputs.record(cb, p.frame_in.buffer().0, run.identity());
+                }
+                waits.push(decode_wait(&run));
+                p.frames.input = Some(run.clone());
+            }
+            p.rife.record(step.generation, cb, step.rife.clone(), None)?;
+            if step.last {
+                p.frame_out.record(cb, ten)?;
+                let motion = motion.ok_or("no motion engine for the invented frame")?;
+                let pts = pts.ok_or("an invented picture without the earlier frame's time")?;
+                let made = motion.frame_from_buffer(cb, p.frame_out.buffer().0, &run, pts)?;
+                p.frames.writing = Some((before, run.identity(), made));
+            }
+        }
+        let generation = step.generation;
+        unsafe { self.slice_send(slot, cb, fence, &waits, false) }?;
+        // Submitted: the picture whose features copy it carries is stored, and the pool image the
+        // invented picture is copied into has a known layout from now on.
+        if let Some(p) = self.quality_neural.paired.as_mut() {
+            p.rife.confirm(generation);
+            if step.last
+                && let Some((_, _, made)) = &p.frames.writing
+            {
+                rpv_vkvideo::Motion::buffer_frame_submitted(made);
+            }
+        }
+        Ok(())
+    }
+    /// Starts the network on the prepared next frame when the scheduler wants one: its planes go
+    /// to the next frame's own upload (or its views are bound), once. A GPU frame whose decode
+    /// has not completed waits for a later refresh; presentation never waits for it.
+    fn start_ahead(&mut self) {
+        let Some(q) = self.quality.as_mut() else {
+            return;
+        };
+        let (Some(s), Some(n)) = (q.slicer.as_mut(), self.quality_neural.next.as_ref()) else {
+            return;
+        };
+        if !s.wants(n.id) {
+            return;
+        }
+        let input = match (&n.cpu, &n.gpu) {
+            (Some(bytes), _) => Input::Cpu(bytes),
+            (_, Some(Frame::Gpu(g))) => {
+                let done = unsafe { self.device.get_semaphore_counter_value(g.ready.0) }
+                    .is_ok_and(|v| v >= g.ready.1);
+                if !done {
+                    return;
+                }
+                Input::Gpu(SourceViews {
+                    views: [g.luma, g.chroma, g.chroma],
+                    layout: vk::ImageLayout::GENERAL,
+                })
+            }
+            _ => return,
+        };
+        let began = unsafe { q.pipeline.sliced_begin(input) }.is_ok();
+        let n = self.quality_neural.next.take().unwrap();
+        if began {
+            s.begin(n.id, rpv_core::clock::monotonic_ns());
+            q.lease = n.gpu;
+            q.lease_armed = false;
+        }
+    }
+    /// Draws each source frame gets at the current refresh, frame rate and pacing
+    /// ([`neural_slices::frame_draws`]) and the time between presents
+    /// ([`neural_slices::present_interval_ns`]). A change cuts the plan in use anew, with no
+    /// rebuild and no measurement; when no cut fits, the next decision leaves it for the
+    /// candidate that fits.
+    pub fn set_frame_draws(&mut self, draws: Option<u32>, present_ns: Option<u64>) {
+        let n = &mut self.quality_neural;
+        if (n.frame_draws, n.present_ns) == (draws, present_ns) {
+            return;
+        }
+        (n.frame_draws, n.present_ns) = (draws, present_ns);
+        let Some((net, extent, plan)) = &n.plans else {
+            return;
+        };
+        let Some((budget, cuts)) = neural_slices::restoration_cut(&n.costs, draws, present_ns)
+        else {
+            return;
+        };
+        if cuts == n.cuts {
+            return;
+        }
+        eprintln!(
+            "rpv: neural plan {net:?} {}x{} cut anew slices={} budget_ms={budget:.2} (was {}), no rebuild",
+            extent[0],
+            extent[1],
+            cuts.len(),
+            n.cuts.len()
+        );
+        if let Some(q) = self.quality.as_mut()
+            && q.sliced.as_ref().is_some_and(|p| Rc::ptr_eq(p, plan))
+            && let Some(s) = q.slicer.as_mut()
+        {
+            s.recut(cuts.clone());
+        }
+        n.cuts = cuts;
+    }
+    /// Whether the file's background scan is over (answered, failed or never started).
+    pub fn set_scan_over(&mut self, over: bool) {
+        self.quality_neural.scan_over = over;
+    }
     pub fn set_grain_model(&mut self, model: Option<rpv_image::restore::grain::Model>) {
         if model.is_none() && self.quality_grain_model.is_some() {
             self.quality_grain_ramp = Default::default();
             self.quality_grain_level = Default::default();
         }
         self.quality_grain_model = model;
+    }
+
+    pub fn set_grain_floor(&mut self, floor: [f64; 8]) {
+        self.quality_grain_floor = floor;
+    }
+
+    pub fn set_upscaled_master(&mut self, marked: bool) {
+        self.quality_upscaled_master = marked;
+    }
+
+    pub fn set_content(&mut self, content: Content) {
+        self.quality_content = content;
+    }
+    pub fn set_anime_shelf(&mut self, shelf: bool) {
+        self.quality_anime_shelf = shelf;
     }
 
     fn quality_fallback(
@@ -89,7 +2046,11 @@ impl Gpu {
         }
         self.restore_hdr()?;
         eprintln!("rpv: image-quality unsupported: {error}; using compatibility renderer");
+        self.wait_slices();
+        self.paired_event(neural_slices::PairedEvent::QualityOff);
         self.quality.take();
+        self.quality_neural.cancel_plan();
+        self.quality_neural.decided = None;
         self.quality_enabled = false;
         self.subtitles.take();
         self.destroy_osd();
@@ -97,11 +2058,34 @@ impl Gpu {
         self.subtitle_dirty = true;
         self.overlay_dirty = true;
         self.video_pts = None;
-        self.draw_video(frame, overlay)
+        self.draw_video(frame, overlay, false)
     }
-    pub(super) fn draw_quality(&mut self, frame: &Frame, overlay: Option<&[u32]>) -> Res<Vec<Row>> {
+    pub(super) fn draw_quality(
+        &mut self,
+        frame: &Frame,
+        overlay: Option<&[u32]>,
+        allow_gentle_cleanup: bool,
+    ) -> Res<Vec<Row>> {
         unsafe {
             self.device.wait_for_fences(&self.fences, true, u64::MAX)?;
+        }
+        // A seek or an open: "rife2x" starts over (the classic path does the same).
+        if self.video_pts.is_none() {
+            self.paired_event(neural_slices::PairedEvent::Seek);
+        }
+        // The presenting submits are complete. A slice runs after its refresh's present and is
+        // seen complete here only when its fence says so (the first slice of a run is waited
+        // for: the next draw rewrites the parameters it reads).
+        if self.slice_complete()
+            && let Some(q) = self.quality.as_mut()
+        {
+            if let Some(s) = q.slicer.as_mut() {
+                s.completed();
+            }
+            // The planes the first slice read can go back to the decoder.
+            if std::mem::take(&mut q.lease_armed) {
+                q.lease = None;
+            }
         }
         if self.overlay_dirty || self.subtitle_dirty {
             self.quality_overlay_epoch = self.quality_overlay_epoch.wrapping_add(1);
@@ -116,6 +2100,14 @@ impl Gpu {
             Ok(v) => v,
             Err(e) => return self.quality_fallback(e, frame, overlay),
         };
+        // The mark arrives per file, after playback started; the edge stage it may switch on
+        // is part of the graph, so this rebuilds the pipeline once.
+        key.set_upscaled_master(self.quality_upscaled_master);
+        // Interpolated pictures may copy the source codec. Keep one dose for the whole mode.
+        key.restrict_gentle_cleanup(allow_gentle_cleanup);
+        if self.quality_edge_blocked == Some((key.settings.source.visible, key.settings.canvas)) {
+            key.forbid_edge();
+        }
         let source_ns = self
             .metadata
             .get(&(self.present_id + 1))
@@ -140,15 +2132,40 @@ impl Gpu {
             .quality_grain_level
             .update(key.picture, key.metadata.quantizer, delta);
         key.set_grain(model, loss, ramp);
+        let wanted_net = self.neural_net(&key, loss);
+        key.set_neural(
+            wanted_net.is_some(),
+            wanted_net == Some(Net::Restore2xAnime),
+        );
+        // The file's own grain, whatever the resynthesis key says: a scan that measured no
+        // grain has nothing to protect, so the contour cleanup keeps its full limits.
+        key.grain_model = self
+            .quality_grain_model
+            .as_ref()
+            .is_some_and(|m| !rpv_image::restore::grain::is_empty(m));
+        // Zeros when the key is off, so nothing downstream sees a floor it must not use.
+        key.grain_floor = if self.quality_options.grain_guard {
+            self.quality_grain_floor
+        } else {
+            [0.0; 8]
+        };
         let replace = self
             .quality
             .as_ref()
             .is_none_or(|q| key.requires_pipeline(q.pipeline.settings()));
+        // A frame shown classic whose own network has since finished is drawn once more.
         let redraw = replace
             || self
                 .quality
                 .as_ref()
-                .is_some_and(|q| q.cache.needs_redraw(&key));
+                .is_some_and(|q| q.cache.needs_redraw(&key))
+            || self
+                .quality
+                .as_ref()
+                .and_then(|q| q.slicer.as_ref())
+                .is_some_and(|s| s.refresh_due());
+        self.quality_neural.new_picture = redraw;
+        let mut adopt = None;
         if redraw {
             let same_picture = !replace
                 && self
@@ -176,17 +2193,69 @@ impl Gpu {
                     );
                 };
                 let fma_enabled = self.quality_fma;
-                if let Err(e) = replace_completed(&mut self.quality, || {
-                    Quality::new(
-                        ctx,
-                        &key,
-                        bytes.as_ref().map_or(4, |b| b.len().max(4)) as u64,
-                        fma_enabled,
-                    )
-                }) {
+                let int8_enabled = self.quality_int8;
+                let upload = bytes.as_ref().map_or(4, |b| b.len().max(4)) as u64;
+                let net = match wanted_net.filter(|_| key.settings.neural) {
+                    Some(n) => {
+                        let plan = self.neural_plan(n, key.settings.source.extent);
+                        if plan.is_none() {
+                            // Not enough memory: this picture takes the classic path.
+                            key.set_neural(false, false);
+                        }
+                        plan.map(|plan| (n, plan))
+                    }
+                    None => None,
+                };
+                if let Some(s) = self.quality.as_ref().and_then(|q| q.slicer.as_ref()) {
+                    let (done, late) = s.counts();
+                    self.quality_neural.base.0 += done;
+                    self.quality_neural.base.1 += late;
+                }
+                self.quality_neural.next = None;
+                self.quality_neural.next_seen = None;
+                // A slice in flight uses what the replacement destroys.
+                self.wait_slices();
+                let (old_source, began) = (
+                    self.quality.as_ref().map(|q| q.pipeline.settings().source),
+                    std::time::Instant::now(),
+                );
+                let mut prepared = self.quality_neural.prepared.take();
+                let built = build_settled(
+                    &mut key,
+                    wanted_net,
+                    &mut self.quality_neural.refused,
+                    &mut self.quality_edge_blocked,
+                    |k, with_net| {
+                        replace_completed(&mut self.quality, || {
+                            Quality::new(
+                                ctx.clone(),
+                                k,
+                                upload,
+                                fma_enabled,
+                                int8_enabled,
+                                net.clone().filter(|_| with_net),
+                                if with_net { prepared.take() } else { None },
+                            )
+                        })
+                    },
+                );
+                if let Err(e) = built {
                     return self.quality_fallback(e, frame, overlay);
                 }
+                // RPV_RIFE2X_TRACE: what made the pipeline change, and what the rebuild cost.
+                trace(
+                    self.present_id + 1,
+                    format_args!(
+                        "pipeline {:.1} ms from {old_source:?} to {:?}",
+                        began.elapsed().as_secs_f64() * 1e3,
+                        key.settings.source
+                    ),
+                );
             }
+            // Display time for the fair-late rule: the monotonic clock, and the output's refresh
+            // period as the presentation timing or the observed intervals know it (0: not yet).
+            let now_ns = rpv_core::clock::monotonic_ns();
+            let refresh_ns = self.known_refresh_ns().unwrap_or(0);
             let q = self.quality.as_mut().unwrap();
             let input = if same_picture {
                 Input::Retained
@@ -199,9 +2268,16 @@ impl Gpu {
                     }),
                 }
             };
+            q.pipeline.set_guard_floor(&key.grain_floor);
+            q.pipeline.set_cleanup_codec(key.metadata.cleanup_codec);
             if let Err(e) = unsafe {
-                q.pipeline
-                    .prepare_frame(input, key.picture, key.metadata.quantizer, delta)
+                q.pipeline.prepare_frame(
+                    input,
+                    key.picture,
+                    key.metadata.quantizer,
+                    delta,
+                    key.grain_model,
+                )
             } {
                 return self.quality_fallback(e, frame, overlay);
             }
@@ -227,6 +2303,42 @@ impl Gpu {
                     return self.quality_fallback(e, frame, overlay);
                 }
             }
+            if let Some(s) = q.slicer.as_mut() {
+                if reset_peak {
+                    // An open or a seek: nothing of the old position stays.
+                    s.reset();
+                    q.pipeline.sliced_reset();
+                    q.lease = None;
+                }
+                let paused = self
+                    .metadata
+                    .get(&(self.present_id + 1))
+                    .is_some_and(|m| m.3);
+                let shown = s.show(key.picture, paused, now_ns, refresh_ns);
+                if s.settled_late()
+                    && let Some((n, e, _)) = &self.quality_neural.plans
+                {
+                    // Slower than the frame here: classic for the rest of this file. The next
+                    // frame drawn rebuilds without the network.
+                    neural::say_once(format!(
+                        "network off, it could not keep up with the frames at {}x{}",
+                        e[0], e[1]
+                    ));
+                    self.quality_neural.slow.push((*n, *e));
+                    // A plan made from cached costs that cannot keep up: measure next time. With
+                    // no draw to spare it is the screen that failed: the cost stays.
+                    let n = &mut self.quality_neural;
+                    if !neural_slices::no_slack(n.cuts.len(), n.frame_draws) {
+                        forget_costs(&mut n.cost_entry);
+                    }
+                }
+                if let Err(e) = q.pipeline.sliced_show(shown == Shown::Network) {
+                    return self.quality_fallback(e, frame, overlay);
+                }
+                if shown == Shown::Network && !q.pipeline.sliced_holds(key.picture) {
+                    adopt = Some(key.picture);
+                }
+            }
             if !same_picture {
                 q.retained = match frame {
                     Frame::Gpu(f) => Some(f.clone()),
@@ -237,6 +2349,8 @@ impl Gpu {
                 self.uploaded_bytes += bytes.len() as u64;
             }
         }
+        self.neural_pump(&key);
+        self.start_ahead();
         self.upload_osd(overlay)?;
         self.overlay_dirty = false;
         let f = self.frame;
@@ -279,7 +2393,11 @@ impl Gpu {
                 p.mark(&self.device, cb, f, 1);
             }
             if redraw {
-                self.quality.as_mut().unwrap().pipeline.record_video(cb)?;
+                let p = &mut self.quality.as_mut().unwrap().pipeline;
+                if let Some(id) = adopt {
+                    p.sliced_adopt(cb, id)?;
+                }
+                p.record_video(cb)?;
             }
             if let Some(p) = &self.profile {
                 p.mark(&self.device, cb, f, 2);
@@ -369,7 +2487,7 @@ impl Gpu {
                 .semaphore(self.sc.render_done[index as usize])
                 .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
             let cbs = [vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
-            let _lock = self
+            let lock = self
                 .decode_context
                 .as_ref()
                 .map(|c| c.submit_lock.lock().unwrap_or_else(|p| p.into_inner()));
@@ -382,10 +2500,20 @@ impl Gpu {
                     .command_buffer_infos(&cbs)],
                 self.fences[f],
             )?;
+            drop(lock);
+            // The network's slice for this refresh goes after the present, in its own submit.
+            if let Err(e) = self.submit_slice() {
+                // The picture is already submitted: only the network goes, for this file.
+                neural::say_once(format!("network off, a slice could not be submitted: {e}"));
+                if let Some((n, x, _)) = &self.quality_neural.plans {
+                    self.quality_neural.slow.push((*n, *x));
+                }
+            }
         }
         if redraw {
             let q = self.quality.as_mut().unwrap();
             q.last_source_ns = source_ns;
+            q.pipeline.neural_committed();
             q.cache.submitted(key);
         }
         self.video_pts = Some(frame.pts());
@@ -397,6 +2525,45 @@ impl Quality {
     fn cache_picture(&self) -> Option<u64> {
         self.cache.picture()
     }
+}
+
+/// Builds with `build(key, network)`; a failure falls back one step at a time, never to the
+/// compatibility renderer while a smaller picture works. With the network set, the network is
+/// cleared and refused for this (network, extent), and the classic picture is built; then, with
+/// the edge stage set, the edge stage is blocked for this geometry and forbidden.
+/// Drop the cost entry after a slow plan gives up so the next open measures again.
+fn forget_costs(entry: &mut Option<std::path::PathBuf>) {
+    if let Some(path) = entry.take() {
+        plan_cost::remove(&path);
+    }
+}
+fn build_settled<T, E>(
+    key: &mut Key,
+    wanted: Option<Net>,
+    refused: &mut Vec<(Net, [u32; 2])>,
+    edge_blocked: &mut Option<([u32; 2], [u32; 2])>,
+    mut build: impl FnMut(&Key, bool) -> std::result::Result<T, E>,
+) -> std::result::Result<T, E> {
+    let mut built = build(key, true);
+    if built.is_err() && key.settings.neural {
+        if let Some(net) = wanted {
+            let [w, h] = key.settings.source.extent;
+            neural::say_once(format!("network off at {w}x{h}, the picture did not fit"));
+            if !refused.contains(&(net, key.settings.source.extent)) {
+                refused.push((net, key.settings.source.extent));
+            }
+        }
+        key.set_neural(false, false);
+        built = build(key, false);
+    }
+    if built.is_err() && key.settings.edge {
+        // The 2x picture did not fit the budget: keep the normal path for this geometry rather
+        // than the compatibility renderer.
+        *edge_blocked = Some((key.settings.source.visible, key.settings.canvas));
+        key.forbid_edge();
+        built = build(key, false);
+    }
+    built
 }
 
 // All presentation fences have completed before reaching this replacement.
@@ -412,6 +2579,104 @@ fn replace_completed<T, E>(
 mod tests {
     use super::*;
     use std::cell::Cell;
+    fn big_key(source: [u32; 2], canvas: [u32; 2]) -> Key {
+        use rpv_core::{ColorInfo, PixelFormat, VideoFrame, VideoFrameParts};
+        let f = Frame::Cpu(VideoFrame::new(VideoFrameParts {
+            pts: 0,
+            width: source[0],
+            height: source[1],
+            format: PixelFormat::Yuv420p,
+            color: ColorInfo {
+                matrix: 1,
+                primaries: 1,
+                transfer: 1,
+                full_range: false,
+            },
+            planes: vec![],
+        }));
+        image_quality::request(&f, canvas, 0).unwrap()
+    }
+    #[test]
+    fn a_plan_that_cannot_keep_up_forgets_its_cached_costs() {
+        // The restoration and the paired refusals on "could not keep up" share this helper.
+        let dir = std::env::temp_dir().join(format!("rpv-forget-costs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("entry");
+        std::fs::write(&path, b"costs").unwrap();
+        let mut entry = Some(path.clone());
+        forget_costs(&mut entry);
+        assert!(entry.is_none());
+        assert!(!path.exists());
+        // Measured, not cached: nothing to remove.
+        let mut measured = None;
+        forget_costs(&mut measured);
+        assert!(measured.is_none());
+        let _ = std::fs::remove_dir(&dir);
+    }
+    #[test]
+    fn a_fresh_paired_measurement_is_measured_again_after_give_up() {
+        let root = std::env::temp_dir().join(format!("rpv-forget-fresh-{}", std::process::id()));
+        let pair = (
+            plan_cost::Cache::new(root.clone()),
+            plan_cost::Key {
+                model: [0; 32],
+                extent: [1920, 1080],
+                precision: rpv_nn::Precision::Int8,
+                device: "test".into(),
+                driver: 0,
+                paired: true,
+            },
+        );
+        let measure = |ms| {
+            plan_cost::paired_costs(Some(&pair), 1, 3.0, || Ok::<_, ()>(vec![ms])).unwrap()
+        };
+        let mut fresh = measure(1.0);
+        assert!(!fresh.cached && fresh.path.is_some());
+        forget_costs(&mut fresh.path);
+        let again = measure(2.0);
+        assert!(!again.cached);
+        assert_eq!(again.steps, vec![2.0]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_network_plan_that_does_not_fit_ends_classic_with_image_quality_on() {
+        // 4K to 1440p with the 1x network: the hold buffer and the second upload do not fit
+        // the 256 MiB budget; the build must end in the classic plan, not an error.
+        let mut key = big_key([3840, 2160], [2560, 1440]);
+        let upload = 24_883_200u64;
+        assert!(key.set_neural(true, false));
+        let (mut refused, mut blocked) = (vec![], None);
+        let mut tries = vec![];
+        let built = build_settled(
+            &mut key,
+            Some(Net::Restore1xAnime),
+            &mut refused,
+            &mut blocked,
+            |k, with_net| {
+                tries.push((k.settings.neural, with_net));
+                Plan::new(k.settings.clone(), upload)
+            },
+        );
+        let plan = built.expect("image-quality survives");
+        assert!(!plan.settings().neural && !key.settings.neural);
+        assert_eq!(tries, vec![(true, true), (false, false)]);
+        assert_eq!(refused, vec![(Net::Restore1xAnime, [3840, 2160])]);
+        assert_eq!(blocked, None, "the edge stage was never the problem");
+        // A network that fits builds at once and refuses nothing.
+        let mut key = big_key([1920, 1080], [2560, 1440]);
+        assert!(key.set_neural(true, false));
+        let (mut refused, mut blocked) = (vec![], None);
+        let plan = build_settled(
+            &mut key,
+            Some(Net::Restore1xAnime),
+            &mut refused,
+            &mut blocked,
+            |k, _| Plan::new(k.settings.clone(), 3_110_400),
+        )
+        .unwrap();
+        assert!(plan.settings().neural && refused.is_empty());
+    }
     #[test]
     fn resize_never_coexists_with_the_previous_full_budget_graph() {
         struct Allocation<'a>(&'a Cell<u64>);
@@ -435,5 +2700,50 @@ mod tests {
         assert_eq!(used.get(), 256);
         drop(slot);
         assert_eq!(used.get(), 0);
+    }
+
+    #[test]
+    fn rife2x_frames_go_back_once_behind_the_screen_or_on_reset() {
+        use neural_slices::Ready;
+        let frame = Rc::new(());
+        let mut f = PairFrames::default();
+        f.input = Some(frame.clone());
+        f.writing = Some((1, 2, frame.clone()));
+        // The slice is complete and its pair not yet: the input goes back, the pair stays leased.
+        f.completed(None);
+        assert!(f.input.is_none() && f.writing.is_some());
+        f.completed(Some(Ready { before: 1, id: 2 }));
+        assert!(f.shown(1, [Some(2), Some(3)]).is_some());
+        assert!(f.shown(1, [Some(3), None]).is_none());
+        // Frame 1 is behind the screen: its pair goes back.
+        assert!(f.shown(2, [Some(3), None]).is_none());
+        assert_eq!(Rc::strong_count(&frame), 1);
+        // A pair whose Ready never comes goes back on reset; one named otherwise, at once.
+        f.writing = Some((3, 4, frame.clone()));
+        f.input = Some(frame.clone());
+        f = PairFrames::default();
+        assert_eq!(Rc::strong_count(&frame), 1);
+        f.writing = Some((3, 4, frame.clone()));
+        f.completed(Some(Ready { before: 5, id: 6 }));
+        assert_eq!(Rc::strong_count(&frame), 1);
+    }
+}
+
+fn tracing() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RPV_RIFE2X_TRACE").is_some())
+}
+/// Proof trace (`RPV_RIFE2X_TRACE=1`): one stderr line per paired event, by refresh.
+fn trace(seq: u64, what: std::fmt::Arguments) {
+    if tracing() {
+        eprintln!("rpv: rife2x trace {seq} {what}");
+    }
+}
+/// [`trace`] with the monotonic time in milliseconds appended (` at <ms>`); the clock is read
+/// only while tracing.
+fn trace_at(seq: u64, what: std::fmt::Arguments) {
+    if tracing() {
+        let ms = rpv_core::clock::monotonic_ns() as f64 / 1e6;
+        eprintln!("rpv: rife2x trace {seq} {what} at {ms:.3}");
     }
 }

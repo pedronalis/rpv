@@ -1,0 +1,46 @@
+[project]
+name = "rpv-nn-lab"
+version = "0.1.0"
+description = "Local training lab for the rpv restoration networks (traiNNer-redux pinned by commit, see README)."
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "antialiased_cnns",
+    "einops",
+    "ema-pytorch",
+    "lpips>=0.1.4",
+    "msgspec",
+    "numpy>=2",
+    "onnxruntime>=1.32.0",
+    "opencv-python",
+    "Pillow",
+    "pytorch-optimizer>=3.4.2",
+    "pyvips>=2.2.3",
+    "pyvips-binary>=8.16.0",
+    "pyyaml",
+    "requests",
+    "rich",
+    "safetensors",
+    "scipy",
+    "spandrel>=0.4.0",
+    "spandrel-extra-arches>=0.2.0",
+    "tb-nightly",
+    "timm",
+    "torch==2.10.0",
+    "torchvision==0.25.0",
+    "tqdm",
+]
+
+# The pinned trainer declares torch>=2.11; the lab runs it on torch 2.10 (the
+# version already installed and verified on this machine), so the trainer is
+# not a package dependency: it is cloned by setup.sh and put on PYTHONPATH.
+[tool.uv]
+package = false
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu128" }
+torchvision = { index = "pytorch-cu128" }
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true

@@ -1,0 +1,429 @@
+//! The interface language.
+
+/// A language the interface speaks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UiLang {
+    #[default]
+    Pt,
+    En,
+    Zh,
+    Ja,
+}
+
+impl UiLang {
+    /// `pt`, `en`, `zh` or `ja`, as `--ui-lang` and `ui-lang` write it.
+    pub fn parse(code: &str) -> Option<Self> {
+        match code {
+            "pt" => Some(Self::Pt),
+            "en" => Some(Self::En),
+            "zh" => Some(Self::Zh),
+            "ja" => Some(Self::Ja),
+            _ => None,
+        }
+    }
+
+    /// The code [`UiLang::parse`] reads.
+    pub fn code(self) -> &'static str {
+        ["pt", "en", "zh", "ja"][self as usize]
+    }
+
+    /// The four languages in order.
+    pub const ALL: [UiLang; 4] = [Self::Pt, Self::En, Self::Zh, Self::Ja];
+
+    /// The language of a POSIX locale such as `pt_BR.UTF-8`; English for any other.
+    pub fn from_locale(locale: &str) -> Self {
+        let code = locale.split(['_', '.', '@', '-']).next().unwrap_or("");
+        Self::parse(code).unwrap_or(Self::En)
+    }
+
+    /// The desktop's language: the first set of `LC_ALL`, `LC_MESSAGES` and `LANG`.
+    pub fn from_env() -> Self {
+        ["LC_ALL", "LC_MESSAGES", "LANG"]
+            .iter()
+            .filter_map(|name| std::env::var(name).ok())
+            .find(|value| !value.is_empty())
+            .map_or(Self::En, |value| Self::from_locale(&value))
+    }
+
+    /// System families for the characters the interface typeface lacks, the closest first:
+    /// Japanese forms of the Han characters unless the interface speaks Chinese.
+    pub fn cjk_families(self) -> [&'static str; 4] {
+        match self {
+            Self::Zh => [
+                "Noto Serif CJK SC",
+                "Noto Sans CJK SC",
+                "Noto Serif CJK JP",
+                "Noto Sans CJK JP",
+            ],
+            _ => [
+                "Noto Serif CJK JP",
+                "Noto Sans CJK JP",
+                "Noto Serif CJK SC",
+                "Noto Sans CJK SC",
+            ],
+        }
+    }
+
+    /// The language's own name, as the interface-language row shows it.
+    pub fn endonym(self) -> &'static str {
+        ["Português", "English", "简体中文", "日本語"][self as usize]
+    }
+
+    /// What goes before an episode number: "第" in Chinese and Japanese.
+    pub fn episode_prefix(self) -> Option<&'static str> {
+        matches!(self, Self::Zh | Self::Ja).then_some("第")
+    }
+
+    /// `value` with up to `places` decimals and no trailing zeros, with the language's
+    /// decimal mark: 23.976 as "23,976" in Portuguese and "23.976" in the others.
+    pub fn decimal(self, value: f64, places: usize) -> String {
+        let text = format!("{value:.places$}");
+        let text = if text.contains('.') {
+            text.trim_end_matches('0').trim_end_matches('.')
+        } else {
+            &text
+        };
+        if self == Self::Pt {
+            text.replace('.', ",")
+        } else {
+            text.to_owned()
+        }
+    }
+
+    /// `count` in groups of three: "1.204" in Portuguese, "1,204" in the others.
+    pub fn grouped(self, count: u64) -> String {
+        let mark = if self == Self::Pt { '.' } else { ',' };
+        let digits = count.to_string();
+        let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+        for (i, digit) in digits.chars().enumerate() {
+            if i > 0 && (digits.len() - i).is_multiple_of(3) {
+                out.push(mark);
+            }
+            out.push(digit);
+        }
+        out
+    }
+}
+
+/// Every text of the interface in each language, in the order of [`UiLang`]: Portuguese,
+/// English, Chinese, Japanese. A text with `{}` takes one value through [`Msg::fill`].
+macro_rules! messages {
+    ($($name:ident => [$pt:expr, $en:expr, $zh:expr, $ja:expr],)*) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum Msg { $($name,)* }
+
+        impl Msg {
+            pub const ALL: &'static [Msg] = &[$(Msg::$name,)*];
+
+            pub fn text(self, lang: UiLang) -> &'static str {
+                let texts: [&'static str; 4] = match self { $(Msg::$name => [$pt, $en, $zh, $ja],)* };
+                texts[lang as usize]
+            }
+        }
+    };
+}
+
+messages! {
+    // Sections of the settings.
+    Languages => ["Idiomas", "Languages", "语言", "言語"],
+    Picture => ["Imagem", "Picture", "画面", "映像"],
+    Motion => ["Movimento", "Motion", "运动", "動き"],
+    Subtitles => ["Legenda", "Subtitles", "字幕", "字幕"],
+    Playback => ["Reprodução", "Playback", "播放", "再生"],
+    // The picture ladder and the network's kinds.
+    Original => ["Original", "Original", "原始", "オリジナル"],
+    Basic => ["Básica", "Basic", "基础", "基本"],
+    Debanded => ["Sem faixas", "Debanded", "去色带", "バンディング除去"],
+    Restored => ["Restaurada", "Restored", "修复", "修復"],
+    Redrawn => ["Redesenhada", "Redrawn", "重绘", "超解像"],
+    KindAuto => ["Automática", "Auto", "自动", "自動"],
+    Anime => ["Anime", "Anime", "动画", "アニメ"],
+    Film => ["Filme", "Film", "电影", "映画"],
+    // The motion ladder.
+    Light => ["Leve", "Light", "轻度", "軽め"],
+    Camera => ["Câmera", "Camera", "运镜", "カメラワーク"],
+    Full => ["Completa", "Full", "完整", "完全"],
+    // Rows of the settings.
+    UiLanguage => ["Idioma da interface", "Interface language", "界面语言", "表示言語"],
+    PreferredAudio => ["Áudio preferido", "Preferred audio", "首选音频", "優先する音声言語"],
+    PreferredSubtitles => ["Legenda preferida", "Preferred subtitles", "首选字幕", "優先する字幕言語"],
+    EdgeUpscaling => ["Ampliação de contorno", "Edge upscaling", "边缘放大", "エッジ適応拡大"],
+    HardwareDecoding => ["Decodificar pela placa", "Hardware decoding", "硬件解码", "ハードウェアデコード"],
+    Pacing => ["Ritmo", "Frame pacing", "显示同步", "フレームペーシング"],
+    DropRepeated => ["Remover quadros repetidos", "Drop repeated frames", "去除重复帧", "逆テレシネ"],
+    Size => ["Tamanho", "Size", "大小", "サイズ"],
+    Position => ["Posição", "Position", "位置", "位置"],
+    Autoplay => ["Próximo episódio automático", "Autoplay next episode", "自动播放下一集", "次のエピソードを自動再生"],
+    Resume => ["Retomar de onde parou", "Resume where you left off", "从上次位置继续", "続きから再生"],
+    // The subtitle looks.
+    Style => ["Estilo", "Style", "样式", "スタイル"],
+    LookDefault => ["Padrão", "Default", "默认", "標準"],
+    LookClassic => ["Clássica", "Classic", "经典", "クラシック"],
+    LookBlackBox => ["Caixa preta", "Black box", "黑底", "黒背景"],
+    LookYellow => ["Amarelo", "Yellow", "黄色", "黄色"],
+    NewStyle => ["Novo estilo", "New style", "新建样式", "新規スタイル"],
+    CopyStyle => ["Copiar da legenda do episódio", "Copy from this episode's subtitles", "复制本集字幕样式", "この話の字幕スタイルをコピー"],
+    Duplicate => ["Duplicar", "Duplicate", "复制", "複製"],
+    Rename => ["Renomear", "Rename", "重命名", "名前を変更"],
+    Delete => ["Apagar", "Delete", "删除", "削除"],
+    ApplyStyled => ["Aplicar em legendas estilizadas", "Apply to styled subtitles", "同时应用于特效字幕", "スタイル付き字幕にも適用"],
+    Font => ["Fonte", "Font", "字体", "フォント"],
+    Weight => ["Peso", "Weight", "粗细", "太さ"],
+    Italic => ["Itálico", "Italic", "斜体", "斜体"],
+    Color => ["Cor", "Color", "颜色", "色"],
+    OutlineRow => ["Contorno", "Outline", "描边", "縁取り"],
+    ShadowRow => ["Sombra", "Shadow", "阴影", "影"],
+    Background => ["Fundo", "Background", "背景", "背景"],
+    // Choices.
+    OnMasc => ["Ligado", "On", "开", "オン"],
+    OffMasc => ["Desligado", "Off", "关", "オフ"],
+    OnFem => ["Ligada", "On", "开", "オン"],
+    OffFem => ["Desligada", "Off", "关", "オフ"],
+    Auto => ["Automático", "Auto", "自动", "自動"],
+    Never => ["Nunca", "Never", "从不", "使用しない"],
+    Nearest => ["Mais próximo", "Nearest", "最近帧", "最近傍"],
+    Small => ["Pequeno", "Small", "小", "小"],
+    Medium => ["Médio", "Medium", "中", "中"],
+    Large => ["Grande", "Large", "大", "大"],
+    Bottom => ["Embaixo", "Bottom", "底部", "下"],
+    Top => ["Em cima", "Top", "顶部", "上"],
+    AutoplayOn => ["Ligado · 10 s", "On · 10 s", "开 · 10 秒", "オン · 10 秒"],
+    BandsOnly => ["Só faixas", "Bands only", "仅去色带", "バンディングのみ"],
+    Regular => ["Normal", "Regular", "常规", "標準"],
+    Bold => ["Negrito", "Bold", "粗体", "太字"],
+    NoneMasc => ["Nenhum", "None", "无", "なし"],
+    NoneFem => ["Nenhuma", "None", "无", "なし"],
+    Thin => ["Fino", "Thin", "细", "細"],
+    Thick => ["Grosso", "Thick", "粗", "太"],
+    Soft => ["Suave", "Soft", "柔和", "弱め"],
+    Strong => ["Forte", "Strong", "强", "強め"],
+    BoxBackground => ["Caixa", "Box", "底框", "ボックス"],
+    // The episode header, the bar and the next episode.
+    EpisodeOf => ["de {}", "of {}", "集 · 共 {} 集", "話・全{}話"],
+    EndsAt => ["termina {}", "ends {}", "{} 结束", "{} 終了"],
+    Next => ["Próximo", "Next", "下一集", "次回"],
+    // Notices.
+    NotSaved => ["Configurações não salvas", "Settings not saved", "设置未保存", "設定を保存できませんでした"],
+    NotApplied => ["Configuração não aplicada", "Setting not applied", "设置未生效", "設定を適用できませんでした"],
+    Interpolation => ["Interpolação", "Interpolation", "插帧", "フレーム補間"],
+    Unavailable => ["Indisponível", "Unavailable", "不可用", "利用不可"],
+    Audio => ["Áudio", "Audio", "音频", "音声"],
+    NoSubtitles => ["Sem legenda", "No subtitles", "无字幕", "字幕なし"],
+    Muted => ["Mudo", "Muted", "静音", "ミュート"],
+    SeekMinutes => ["{} min", "{} min", "{} 分钟", "{} 分"],
+    SeekSeconds => ["{} s", "{} s", "{} 秒", "{} 秒"],
+    // Tracks and information.
+    Track => ["Faixa {}", "Track {}", "音轨 {}", "トラック {}"],
+    Channels => ["{} canais", "{} channels", "{} 声道", "{} チャンネル"],
+    File => ["Arquivo", "File", "文件", "ファイル"],
+    Video => ["Vídeo", "Video", "视频", "ビデオ"],
+    Screen => ["Tela", "Display", "显示器", "ディスプレイ"],
+    FramesPerSecond => ["{} quadros/s", "{} fps", "{} 帧/秒", "{} fps"],
+    Bits => ["{} bits", "{} bits", "{} 位", "{} ビット"],
+    DecodedOnCard => ["decodificado na placa de vídeo", "decoded on the graphics card", "显卡解码", "GPU でデコード"],
+    DecodedOnProcessor => ["decodificado no processador", "decoded on the processor", "处理器解码", "CPU でデコード"],
+    PerFrame => ["{} por quadro", "{} per frame", "每帧 {} 次", "1 フレームに {} 回"],
+    MissedFrame => ["{} quadro perdido", "{} missed frame", "丢失 {} 帧", "{} フレーム欠落"],
+    MissedFrames => ["{} quadros perdidos", "{} missed frames", "丢失 {} 帧", "{} フレーム欠落"],
+    InterpUnavailable => ["interpolação indisponível", "interpolation unavailable", "插帧不可用", "フレーム補間は利用不可"],
+    InterpLight => ["interpolação leve", "light interpolation", "轻度插帧", "軽めのフレーム補間"],
+    InterpCamera => ["interpolação da câmera", "camera interpolation", "运镜插帧", "カメラワークのフレーム補間"],
+    InterpFull => ["interpolação completa", "full interpolation", "完整插帧", "完全なフレーム補間"],
+    // The start screen.
+    Open => ["Abrir", "Open", "打开", "開く"],
+    DragHere => ["Arraste um vídeo ou uma pasta para cá", "Drag a video or a folder here", "将视频或文件夹拖到这里", "動画かフォルダをここにドラッグ"],
+    OpenFile => ["Abrir arquivo", "Open file", "打开文件", "ファイルを開く"],
+    DropToWatch => ["Solte para assistir", "Drop to watch", "松开即可播放", "ドロップして再生"],
+}
+
+impl Msg {
+    /// The text with its `{}` replaced by `value`.
+    pub fn fill(self, lang: UiLang, value: impl std::fmt::Display) -> String {
+        self.text(lang).replacen("{}", &value.to_string(), 1)
+    }
+}
+
+/// The name a subtitle look shows: the player's own looks translated, the others as saved.
+pub fn look_name(name: &str, lang: UiLang) -> &str {
+    match name {
+        crate::sub_style::DEFAULT => Msg::LookDefault.text(lang),
+        "classic" => Msg::LookClassic.text(lang),
+        "black-box" => Msg::LookBlackBox.text(lang),
+        "yellow" => Msg::LookYellow.text(lang),
+        other => other,
+    }
+}
+
+/// The languages the player names, by their ISO 639 codes, in each interface language.
+const LANGUAGES: &[(&[&str], [&str; 4])] = &[
+    (
+        &["por", "pt", "pt-br", "pob"],
+        ["Português", "Portuguese", "葡萄牙语", "ポルトガル語"],
+    ),
+    (&["jpn", "ja"], ["Japonês", "Japanese", "日语", "日本語"]),
+    (&["eng", "en"], ["Inglês", "English", "英语", "英語"]),
+    (
+        &["spa", "es"],
+        ["Espanhol", "Spanish", "西班牙语", "スペイン語"],
+    ),
+    (
+        &["fre", "fra", "fr"],
+        ["Francês", "French", "法语", "フランス語"],
+    ),
+    (
+        &["ger", "deu", "de"],
+        ["Alemão", "German", "德语", "ドイツ語"],
+    ),
+    (
+        &["ita", "it"],
+        ["Italiano", "Italian", "意大利语", "イタリア語"],
+    ),
+    (
+        &["chi", "zho", "zh"],
+        ["Chinês", "Chinese", "中文", "中国語"],
+    ),
+    (&["kor", "ko"], ["Coreano", "Korean", "韩语", "韓国語"]),
+    (&["rus", "ru"], ["Russo", "Russian", "俄语", "ロシア語"]),
+    (
+        &["ara", "ar"],
+        ["Árabe", "Arabic", "阿拉伯语", "アラビア語"],
+    ),
+    (&["hin", "hi"], ["Hindi", "Hindi", "印地语", "ヒンディー語"]),
+    (
+        &["pol", "pl"],
+        ["Polonês", "Polish", "波兰语", "ポーランド語"],
+    ),
+    (
+        &["dut", "nld", "nl"],
+        ["Holandês", "Dutch", "荷兰语", "オランダ語"],
+    ),
+    (
+        &["swe", "sv"],
+        ["Sueco", "Swedish", "瑞典语", "スウェーデン語"],
+    ),
+    (&["tur", "tr"], ["Turco", "Turkish", "土耳其语", "トルコ語"]),
+    (
+        &["ukr", "uk"],
+        ["Ucraniano", "Ukrainian", "乌克兰语", "ウクライナ語"],
+    ),
+    (&["tha", "th"], ["Tailandês", "Thai", "泰语", "タイ語"]),
+    (
+        &["vie", "vi"],
+        ["Vietnamita", "Vietnamese", "越南语", "ベトナム語"],
+    ),
+    (
+        &["ind", "id"],
+        ["Indonésio", "Indonesian", "印度尼西亚语", "インドネシア語"],
+    ),
+    (
+        &["heb", "he"],
+        ["Hebraico", "Hebrew", "希伯来语", "ヘブライ語"],
+    ),
+    (
+        &["gre", "ell", "el"],
+        ["Grego", "Greek", "希腊语", "ギリシャ語"],
+    ),
+    (
+        &["cze", "ces", "cs"],
+        ["Tcheco", "Czech", "捷克语", "チェコ語"],
+    ),
+    (
+        &["hun", "hu"],
+        ["Húngaro", "Hungarian", "匈牙利语", "ハンガリー語"],
+    ),
+    (
+        &["fin", "fi"],
+        ["Finlandês", "Finnish", "芬兰语", "フィンランド語"],
+    ),
+    (
+        &["nor", "nob", "no"],
+        ["Norueguês", "Norwegian", "挪威语", "ノルウェー語"],
+    ),
+    (
+        &["dan", "da"],
+        ["Dinamarquês", "Danish", "丹麦语", "デンマーク語"],
+    ),
+    (
+        &["cat", "ca"],
+        ["Catalão", "Catalan", "加泰罗尼亚语", "カタルーニャ語"],
+    ),
+    (&["lat", "la"], ["Latim", "Latin", "拉丁语", "ラテン語"]),
+];
+
+/// The name of an ISO 639 language code in `lang`; `None` for "undetermined" and the like,
+/// and an unknown code as written.
+pub fn language_name(code: &str, lang: UiLang) -> Option<String> {
+    let code = code.trim().to_ascii_lowercase();
+    if matches!(code.as_str(), "" | "und" | "zxx" | "mul") {
+        return None;
+    }
+    Some(
+        LANGUAGES
+            .iter()
+            .find(|(codes, _)| codes.contains(&code.as_str()))
+            .map_or(code.clone(), |(_, names)| names[lang as usize].to_owned()),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn locales_map_to_the_four_languages_and_anything_else_to_english() {
+        assert_eq!(UiLang::from_locale("pt_BR.UTF-8"), UiLang::Pt);
+        assert_eq!(UiLang::from_locale("ja_JP.UTF-8"), UiLang::Ja);
+        assert_eq!(UiLang::from_locale("zh_CN.UTF-8"), UiLang::Zh);
+        assert_eq!(UiLang::from_locale("zh-TW"), UiLang::Zh);
+        assert_eq!(UiLang::from_locale("en_US"), UiLang::En);
+        assert_eq!(UiLang::from_locale("de_DE.UTF-8"), UiLang::En);
+        assert_eq!(UiLang::from_locale("C"), UiLang::En);
+        assert_eq!(UiLang::parse("ja"), Some(UiLang::Ja));
+        assert_eq!(UiLang::parse("jp"), None);
+    }
+
+    #[test]
+    fn every_text_has_four_translations_and_values_fill_their_place() {
+        let langs = [UiLang::Pt, UiLang::En, UiLang::Zh, UiLang::Ja];
+        for msg in Msg::ALL {
+            for lang in langs {
+                assert!(!msg.text(lang).trim().is_empty(), "{msg:?} {lang:?}");
+            }
+            let holes: Vec<usize> = langs
+                .iter()
+                .map(|l| msg.text(*l).matches("{}").count())
+                .collect();
+            assert!(
+                holes.iter().all(|h| *h == holes[0] && *h <= 1),
+                "{msg:?} {holes:?}"
+            );
+        }
+        assert_eq!(Msg::EpisodeOf.fill(UiLang::Zh, 24), "集 · 共 24 集");
+        assert_eq!(Msg::EpisodeOf.fill(UiLang::Pt, 24), "de 24");
+        for (_, names) in LANGUAGES {
+            assert!(names.iter().all(|n| !n.is_empty()));
+        }
+    }
+
+    #[test]
+    fn language_names_follow_the_interface_and_numbers_its_marks() {
+        assert_eq!(
+            language_name("pob", UiLang::Pt).as_deref(),
+            Some("Português")
+        );
+        assert_eq!(
+            language_name("POR", UiLang::En).as_deref(),
+            Some("Portuguese")
+        );
+        assert_eq!(language_name("jpn", UiLang::Ja).as_deref(), Some("日本語"));
+        assert_eq!(language_name("jpn", UiLang::Zh).as_deref(), Some("日语"));
+        assert_eq!(language_name("und", UiLang::En), None);
+        assert_eq!(language_name("tlh", UiLang::En).as_deref(), Some("tlh"));
+        assert_eq!(UiLang::Pt.decimal(23.976, 3), "23,976");
+        assert_eq!(UiLang::En.decimal(23.976, 3), "23.976");
+        assert_eq!(UiLang::Ja.decimal(24.0, 3), "24");
+        assert_eq!(UiLang::Pt.grouped(1_204), "1.204");
+        assert_eq!(UiLang::En.grouped(1_000_000), "1,000,000");
+        assert_eq!(UiLang::En.grouped(12), "12");
+    }
+}

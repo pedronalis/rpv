@@ -1006,7 +1006,8 @@ fn rasterize_glyph(glyph: &GlyphLayout, scales: Scales, prepared: &PreparedGlyph
     // libass's `RASTERIZER_PRECISION` is 16/64 px, so a spline error of 0.25 is the reference
     // tessellation. Finer points only added edges and made the exact area pass slower.
     let polylines = transformed.flatten(0.25);
-    if polylines.is_empty() {
+    // A space has no ink but still carries its part of the opaque box.
+    if polylines.is_empty() && glyph.border_style != 3 {
         return empty;
     }
     let border_x = glyph.border.0.max(0.0) * scales.border_x;
@@ -1014,11 +1015,16 @@ fn rasterize_glyph(glyph: &GlyphLayout, scales: Scales, prepared: &PreparedGlyph
     let has_border = border_x > 0.0 || border_y > 0.0;
     let has_shadow = glyph.shadow.0 != 0.0 || glyph.shadow.1 != 0.0;
     if glyph.border_style == 3 {
+        // libass's `draw_opaque_box`: the glyph keeps its own fill and the box is its border.
         let x0 = glyph.x;
         let x1 = glyph.x + glyph.advance.max(1.0);
         let y0 = glyph.y - glyph.asc;
         let y1 = glyph.y + glyph.desc;
-        let fill = rect_mask(x0, y0, x1, y1);
+        let fill = if polylines.is_empty() {
+            Mask::empty()
+        } else {
+            rasterize(&polylines, 0)
+        };
         // VSFilter double-scales the opaque box border and never lets it fall below 1 px.
         let bx = if has_border || has_shadow {
             (border_x * glyph.scale_x).max(1.0)
@@ -1185,7 +1191,8 @@ fn build_run_masks(first: &GlyphLayout, raw: &[RawMasks], scales: Scales, flags:
     let has_shadow = flags & NONZERO_SHADOW != 0;
     let mut shadow = Mask::empty();
     if has_shadow {
-        let base = if has_border { &outline } else { &fill };
+        // An opaque box casts its shadow even with a zero border.
+        let base = if has_border || first.border_style == 3 { &outline } else { &fill };
         shadow = shift_quantized(
             base,
             first.shadow.0 * scales.border_x,
@@ -1198,9 +1205,11 @@ fn build_run_masks(first: &GlyphLayout, raw: &[RawMasks], scales: Scales, flags:
     if first.border_style != 3 && !fill_in_border && !fill_in_shadow {
         outline.subtract_half(&fill);
     }
-    if first.border_style == 3 {
-        // libass moves the opaque box outline to the shadow and leaves no outline image.
-        shadow = std::mem::replace(&mut outline, Mask::empty());
+    // An opaque box stays the outline image, in the outline colour; its shadow, in the back
+    // colour, is the same box shifted (checked against libass 0.17.4). With a zero border
+    // libass draws the box only as that shadow.
+    if first.border_style == 3 && !has_border {
+        outline = Mask::empty();
     }
     RunMasks {
         fill,
@@ -1791,13 +1800,15 @@ mod tests {
             .images
             .iter()
             .find(|image| image.color == 0xffff_ff00)
-            .expect("box fill");
-        // libass moves the BorderStyle 3 box to the shadow image and draws no outline.
+            .expect("glyph fill");
+        // libass 0.17 draws the box as the outline image, in the outline colour; with no
+        // shadow offset there is no shadow box.
         let box_border = frame
             .images
             .iter()
-            .find(|image| image.color == 0x0000_0080)
-            .expect("box shadow");
+            .find(|image| image.color == 0x0000_0000)
+            .expect("box in the outline colour");
+        assert!(!frame.images.iter().any(|image| image.color == 0x0000_0080));
         assert!(
             box_border.w > fill.w + 2 && box_border.h > fill.h + 2,
             "the box border must surround the fill: {box_border:?} vs {fill:?}"

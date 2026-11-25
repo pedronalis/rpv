@@ -92,7 +92,19 @@ pub struct Gpu {
     quality_enabled: bool,
     quality_options: rpv::image_quality::Options,
     quality_fma: bool,
+    /// The device took `shaderInt8` and `shaderIntegerDotProduct` (the neural stage's int8 path).
+    quality_int8: bool,
+    quality_neural: quality::NeuralState,
     quality_grain_model: Option<rpv_image::restore::grain::Model>,
+    quality_grain_floor: [f64; 8],
+    /// The file is an upscaled master (background scan); set per file like the grain model.
+    quality_upscaled_master: bool,
+    /// The file's anime-or-film verdict from the background scan (unknown until it answers).
+    quality_content: rpv::neural::Content,
+    /// The open file sits under an anime folder (the "rife2x" scope reads it).
+    quality_anime_shelf: bool,
+    /// Source and canvas sizes where the edge stage did not fit and was dropped.
+    quality_edge_blocked: Option<([u32; 2], [u32; 2])>,
     quality_grain_ramp: rpv_image::restore::grain::Ramp,
     quality_grain_level: rpv_image::restore::level::State,
     hdr_state: rpv::hdr_output::HdrOutput,
@@ -119,7 +131,7 @@ pub struct Gpu {
     pub video_pts: Option<i64>,
     last_actual_ns: u64,
     last_actual_seq: u64,
-    observed_refresh_ns: u64,
+    observed_refresh: rpv::selection::RefreshEstimate,
     /// Refreshes that repeated an image while playing, for the information panel.
     pub missed: rpv::timing::MissedRefreshes,
     metadata: std::collections::BTreeMap<u64, (i64, u64, i64, bool)>,
@@ -133,6 +145,7 @@ pub struct Gpu {
     pdev: vk::PhysicalDevice,
     device: ash::Device,
     queue: vk::Queue,
+    queue_family: u32,
     swapchain_fn: khr::swapchain::Device,
     sc: Swapchain,
     pool: vk::CommandPool,
@@ -163,12 +176,18 @@ pub struct Gpu {
 }
 
 impl Gpu {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         window: &Window,
         log_image_caps: bool,
         quality_enabled: bool,
         deband: bool,
         clean: bool,
+        dering: bool,
+        denoise: bool,
+        grain_guard: bool,
+        edge_upscale: bool,
+        neural: rpv::neural::NeuralKey,
         grain: bool,
         chroma_guided: bool,
     ) -> Res<Gpu> {
@@ -272,10 +291,15 @@ impl Gpu {
         unsafe {
             instance.get_physical_device_properties2(pdev, &mut properties);
         }
+        let api_version = properties.properties.api_version;
         let quality_fma = quality_enabled
             && has(khr::shader_fma::NAME)
             && q_fma.shader_fma_float32 != 0
             && controls.shader_rounding_mode_rte_float32 != 0;
+        let quality_int8 = quality_enabled
+            && api_version >= vk::API_VERSION_1_3
+            && q12.shader_int8 != 0
+            && q13.shader_integer_dot_product != 0;
         let mut dev_exts = vec![khr::swapchain::NAME.as_ptr()];
         if quality_fma {
             dev_exts.push(khr::shader_fma::NAME.as_ptr());
@@ -324,14 +348,16 @@ impl Gpu {
         }
         let mut f_flow = vk::PhysicalDeviceOpticalFlowFeaturesNV::default().optical_flow(true);
         let mut f12 = vk::PhysicalDeviceVulkan12Features::default()
-            .timeline_semaphore(video_requirements.is_some());
+            .timeline_semaphore(video_requirements.is_some())
+            .shader_int8(quality_int8);
         let mut vp9 = vk::PhysicalDeviceVideoDecodeVP9FeaturesKHR::default().video_decode_vp9(true);
         let mut unified = vk::PhysicalDeviceUnifiedImageLayoutsFeaturesKHR::default()
             .unified_image_layouts(true)
             .unified_image_layouts_video(true);
         let mut f13 = vk::PhysicalDeviceVulkan13Features::default()
             .dynamic_rendering(true)
-            .synchronization2(true);
+            .synchronization2(true)
+            .shader_integer_dot_product(quality_int8);
         let mut f_id2 = vk::PhysicalDevicePresentId2FeaturesKHR::default().present_id2(true);
         let mut f_wait2 = vk::PhysicalDevicePresentWait2FeaturesKHR::default().present_wait2(true);
         let mut f_timing = vk::PhysicalDevicePresentTimingFeaturesEXT::default()
@@ -444,12 +470,24 @@ impl Gpu {
             quality_options: rpv::image_quality::Options {
                 deband,
                 clean,
+                dering,
+                denoise,
+                grain_guard,
+                edge_upscale,
+                neural,
                 grain,
                 chroma_guided,
                 ..Default::default()
             },
             quality_fma,
+            quality_int8,
+            quality_neural: quality::NeuralState::new(neural),
             quality_grain_model: None,
+            quality_grain_floor: [0.0; 8],
+            quality_upscaled_master: false,
+            quality_content: rpv::neural::Content::Unknown,
+            quality_anime_shelf: false,
+            quality_edge_blocked: None,
             quality_grain_ramp: Default::default(),
             quality_grain_level: Default::default(),
             hdr_state: Default::default(),
@@ -477,7 +515,7 @@ impl Gpu {
             video_pts: None,
             last_actual_ns: 0,
             last_actual_seq: 0,
-            observed_refresh_ns: 0,
+            observed_refresh: Default::default(),
             missed: Default::default(),
             metadata: Default::default(),
             _entry: entry,
@@ -490,6 +528,7 @@ impl Gpu {
             pdev,
             device,
             queue,
+            queue_family: family,
             swapchain_fn,
             sc,
             pool,
@@ -939,19 +978,27 @@ impl Gpu {
         }
     }
     pub fn refresh_period_ns(&self) -> u64 {
-        if self.refresh_ns > 0 {
-            self.refresh_ns
-        } else if self.observed_refresh_ns > 0 {
-            self.observed_refresh_ns
-        } else {
-            16_666_667
+        self.known_refresh_ns()
+            .or_else(|| self.observed_refresh.nominal_ns())
+            .unwrap_or(16_666_667)
+    }
+    #[cfg(unix)]
+    pub fn set_monitor_refresh(&mut self, millihertz: Option<u32>) {
+        if self.observed_refresh.set_monitor_refresh(millihertz) {
+            self.last_actual_ns = 0;
         }
+    }
+    /// The refresh period the presentation timing or the monitor mode reports, never measured.
+    pub fn reported_refresh_ns(&self) -> Option<u64> {
+        (self.refresh_ns > 0)
+            .then_some(self.refresh_ns)
+            .or_else(|| self.observed_refresh.nominal_ns())
     }
     /// The output refresh period when the compositor or the presentation timing told it.
     pub fn known_refresh_ns(&self) -> Option<u64> {
-        [self.refresh_ns, self.observed_refresh_ns]
-            .into_iter()
-            .find(|&ns| ns > 0)
+        (self.refresh_ns > 0)
+            .then_some(self.refresh_ns)
+            .or_else(|| self.observed_refresh.observed_ns())
     }
     /// What the swapchain can do about target times (see [`rpv::pacing::PresentCaps`]).
     pub fn present_caps(&self) -> rpv::pacing::PresentCaps {
@@ -1059,18 +1106,12 @@ impl Gpu {
                     self.aim_bias_ns += late / 16;
                 }
             }
-            if row.seq > self.last_actual_seq {
+            if row.actual_ns > 0 && row.seq > self.last_actual_seq {
                 // Aimed presents follow their targets, not the screen's refresh.
                 if aimed.is_none() && row.seq == self.last_actual_seq + 1 && self.last_actual_ns > 0
                 {
                     let delta = row.actual_ns.saturating_sub(self.last_actual_ns);
-                    if (2_000_000..25_000_000).contains(&delta) {
-                        self.observed_refresh_ns = if self.observed_refresh_ns == 0 {
-                            delta
-                        } else {
-                            (self.observed_refresh_ns * 7 + delta) / 8
-                        };
-                    }
+                    self.observed_refresh.observe(delta);
                 }
                 self.last_actual_seq = row.seq;
                 self.last_actual_ns = row.actual_ns;
@@ -1226,6 +1267,8 @@ impl Gpu {
 
 impl Drop for Gpu {
     fn drop(&mut self) {
+        // The plan worker uses the device and the queue: it ends first.
+        self.quality_neural.finish();
         unsafe {
             let idle = {
                 let _lock = self
@@ -1240,6 +1283,9 @@ impl Drop for Gpu {
                 std::mem::forget(self.subtitles.take());
                 std::mem::forget(self.video.take());
                 std::mem::forget(self.quality.take());
+                std::mem::forget(self.quality_neural.plans.take());
+                // RIFE, its passes, the dump copies and the frames it leases.
+                std::mem::forget(self.quality_neural.paired.take());
                 std::mem::forget(self.decode_context.take());
                 return;
             }
@@ -1250,6 +1296,8 @@ impl Drop for Gpu {
             }
             self.destroy_video();
             self.quality.take();
+            self.quality_neural.plans.take();
+            self.quality_neural.destroy_slices(&self.device, self.pool);
             self.sc.release();
             for (&s, &f) in self.acquired.iter().zip(&self.fences) {
                 self.device.destroy_semaphore(s, None);

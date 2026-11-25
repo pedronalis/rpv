@@ -10,10 +10,14 @@ pub struct Scene {
     pub id: u64,
     pub generation: u64,
     pub header: String,
+    /// A subtitle look put on one style of `header` before drawing.
+    pub forced: Option<crate::sub_style::Forced>,
     pub attachments: Arc<Vec<rpv_core::Attachment>>,
     pub cues: Vec<crate::subtitle::Cue>,
     pub screen: [u32; 2],
     pub video: [u32; 2],
+    /// Shape the container declares for the picture (see [`crate::display_shape`]).
+    pub shape: Option<[u32; 2]>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Format {
@@ -157,14 +161,15 @@ impl SubtitleWorker {
             let compatible = self.scene.as_ref().is_some_and(|old| {
                 old.generation == scene.generation
                     && old.header == scene.header
+                    && old.forced == scene.forced
                     && Arc::ptr_eq(&old.attachments, &scene.attachments)
                     && active(old, time) == active(&scene, time)
             });
             if compatible {
                 let until = next_boundary(&scene, time);
                 let old = self.scene.as_ref().unwrap();
-                let from = video_rect(old.screen, old.video);
-                let to = video_rect(scene.screen, scene.video);
+                let from = video_rect(old);
+                let to = video_rect(&scene);
                 if let Some(current) = &mut self.current {
                     current.until = current.until.min(until);
                     if from != to {
@@ -239,13 +244,36 @@ impl Drop for SubtitleWorker {
         self.thread.take();
     }
 }
-/// Fit in precisely the same rounded rectangle used by the video blit.
-pub fn video_rect(screen: [u32; 2], video: [u32; 2]) -> [i32; 4] {
-    let scale =
-        (screen[0] as f64 / video[0].max(1) as f64).min(screen[1] as f64 / video[1].max(1) as f64);
-    let w = (video[0] as f64 * scale).round() as i32;
-    let h = (video[1] as f64 * scale).round() as i32;
-    [(screen[0] as i32 - w) / 2, (screen[1] as i32 - h) / 2, w, h]
+/// `frame` moved up so nothing in it reaches below row `limit`.
+pub fn lift_above(frame: Frame, limit: i32) -> Frame {
+    let bottom = frame
+        .images
+        .iter()
+        .map(|i| i.y + i.display[1] as i32)
+        .max()
+        .unwrap_or(limit);
+    if bottom <= limit {
+        return frame;
+    }
+    let up = bottom - limit;
+    Frame {
+        images: Arc::new(
+            frame
+                .images
+                .iter()
+                .map(|i| Image {
+                    y: i.y - up,
+                    ..i.clone()
+                })
+                .collect(),
+        ),
+        packed: frame.packed,
+    }
+}
+/// Fit in precisely the same rounded rectangle used by the video blit. ASS script
+/// coordinates and bitmap canvases stretch with the picture (VSFilter, mpv's default).
+pub fn video_rect(scene: &Scene) -> [i32; 4] {
+    crate::display_shape::rect(scene.screen, scene.video, scene.shape)
 }
 fn render(input: mpsc::Receiver<Job>, output: mpsc::SyncSender<Ready>) {
     #[cfg(target_os = "linux")]
@@ -276,9 +304,16 @@ fn render(input: mpsc::Receiver<Job>, output: mpsc::SyncSender<Ready>) {
     let mut ruby = crate::subtitle_vtt::RubyFrames::default();
     loop {
         let s = &job.scene;
-        let signature = (s.header.clone(), Arc::as_ptr(&s.attachments) as usize);
+        let signature = (
+            s.header.clone(),
+            s.forced.clone(),
+            Arc::as_ptr(&s.attachments) as usize,
+        );
         if config.as_ref() != Some(&signature) {
-            let script = rpv_ass::parse_script(&s.header);
+            let mut script = rpv_ass::parse_script(&s.header);
+            if let Some(forced) = &s.forced {
+                crate::sub_style::force(&mut script, forced);
+            }
             let fonts = rpv_assrender::FontSelector::new(&s.attachments, &script.fonts);
             renderer = Some(rpv_assrender::Renderer::new(&script, fonts));
             config = Some(signature);
@@ -286,7 +321,7 @@ fn render(input: mpsc::Receiver<Job>, output: mpsc::SyncSender<Ready>) {
             frame_size = None;
         }
         let r = renderer.as_mut().unwrap();
-        let [_, _, w, h] = video_rect(s.screen, s.video);
+        let [_, _, w, h] = video_rect(s);
         let size = [w.max(1) as u32, h.max(1) as u32];
         if frame_size != Some(size) {
             r.set_frame_size(size[0], size[1], size[0], size[1]);
@@ -316,7 +351,7 @@ fn render(input: mpsc::Receiver<Job>, output: mpsc::SyncSender<Ready>) {
                 ruby.paint(&mut layout, cursor);
                 r.render_layout(&layout)
             };
-            let [x, y, _, _] = video_rect(s.screen, s.video);
+            let [x, y, _, _] = video_rect(s);
             let mut next = Frame {
                 packed: None,
                 images: Arc::new(
@@ -348,7 +383,7 @@ fn render(input: mpsc::Receiver<Job>, output: mpsc::SyncSender<Ready>) {
                 })
                 .and_then(|c| c.bitmap.as_ref())
             {
-                let [_, _, w, h] = video_rect(s.screen, s.video);
+                let [_, _, w, h] = video_rect(s);
                 let sx = w as f64 / bitmap.canvas[0].max(1) as f64;
                 let sy = h as f64 / bitmap.canvas[1].max(1) as f64;
                 images.extend(bitmap.images.iter().map(|i| {
@@ -478,6 +513,7 @@ mod boundary_tests {
             id: 1,
             generation: 1,
             header: String::new(),
+            forced: None,
             attachments: Arc::default(),
             cues: vec![crate::subtitle::Cue {
                 start: 1.0,
@@ -489,6 +525,7 @@ mod boundary_tests {
             }],
             screen: [1152, 864],
             video: [384, 288],
+            shape: None,
         });
         let mask: Arc<[u8]> = Arc::from(vec![255; 180 * 120]);
         let (jobs, _blocked_input) = mpsc::sync_channel(1);
@@ -586,9 +623,11 @@ mod boundary_tests {
             id: 1,
             generation: 1,
             header: String::new(),
+            forced: None,
             attachments: Arc::new(vec![]),
             screen: [100, 100],
             video: [100, 100],
+            shape: None,
             cues: vec![crate::subtitle::Cue {
                 start: 1.0,
                 end: 1.1004,

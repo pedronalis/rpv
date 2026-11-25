@@ -41,6 +41,23 @@ impl Frame {
             Self::Gpu(f) => f.set_container_metadata(metadata),
         }
     }
+    fn set_cleanup_codec(&mut self, codec: Option<video_metadata::CleanupCodec>) {
+        match self {
+            Self::Cpu(f) => f.set_cleanup_codec(codec),
+            Self::Gpu(f) => f.set_cleanup_codec(codec),
+        }
+    }
+
+    pub fn set_display_shape(&mut self, shape: Option<[u32; 2]>) {
+        match self {
+            Self::Cpu(f) => f.set_display_shape(shape),
+            Self::Gpu(f) => f.set_display_shape(shape),
+        }
+    }
+    /// Shape the picture is drawn at (see [`crate::display_shape`]).
+    pub fn display_shape(&self) -> Option<[u32; 2]> {
+        self.metadata().display_shape
+    }
     pub fn pts(&self) -> i64 {
         match self {
             Self::Cpu(f) => f.pts,
@@ -73,11 +90,16 @@ pub fn duration_of(path: &Path) -> Option<f64> {
 pub fn picture_at(path: &Path, at: f64) -> Option<Vec<u8>> {
     let frame = video::picture_at(path, at)?;
     let sample = sampler(&frame)?;
-    Some(crate::controls::picture_from(
-        frame.width,
-        frame.height,
-        sample,
-    ))
+    // Cut the card from the picture as it is seen: stretch the columns to the declared shape.
+    let visible = [frame.width, frame.height];
+    let [width, height] = crate::display_shape::seen_size(visible, frame.metadata().display_shape);
+    if width == visible[0] {
+        return Some(crate::controls::picture_from(width, height, sample));
+    }
+    Some(crate::controls::picture_from(width, height, |x, y| {
+        let column = (u64::from(x) * u64::from(visible[0]) / u64::from(width)) as u32;
+        sample(column.min(visible[0] - 1), y)
+    }))
 }
 
 /// Reads the RGB color of a decoded picture's pixel: the picture's matrix and range, its
@@ -159,6 +181,12 @@ fn sampler(frame: &VideoFrame) -> Option<impl Fn(u32, u32) -> [u8; 3] + '_> {
     })
 }
 
+fn set_pts(frame: &mut Frame, pts: i64) {
+    match frame {
+        Frame::Cpu(f) => f.pts = pts,
+        Frame::Gpu(f) => f.pts = pts,
+    }
+}
 pub fn seconds(pts: i64, tb: Rational) -> f64 {
     pts as f64 * tb.num as f64 / tb.den as f64
 }
@@ -274,6 +302,8 @@ pub(super) struct Decoder {
     decoded_audio_end: f64,
     last_video_pts: Option<f64>,
     frame_step: f64,
+    /// `cadence-dedup`: pictures pass through it before they get a place in `pending`.
+    cadence: Option<crate::cadence::Dedup<Frame>>,
     pub subtitle_index: Option<u32>,
     pub subtitles_visible: bool,
     discard_audio_before: Option<f64>,
@@ -384,7 +414,12 @@ impl Decoder {
             decoded_audio_end: 0.0,
             last_video_pts: None,
             frame_step: 1.0 / 24.0,
+            cadence: None,
         })
+    }
+    /// Starts `cadence-dedup` on the software decoder, before the first picture.
+    pub fn set_cadence(&mut self, state: Arc<std::sync::atomic::AtomicU8>, step: f64) {
+        self.cadence = Some(crate::cadence::Dedup::new(state, step, self.time_base));
     }
     /// Bind before decoding starts; the renderer and decoder must share this device.
     pub fn use_device(&mut self, ctx: &Arc<DeviceContext>) -> Result<()> {
@@ -534,6 +569,7 @@ impl Decoder {
                     } {
                         self.queue_video(frame);
                     }
+                    self.flush_cadence();
                     self.eof = true;
                 }
             }
@@ -556,6 +592,7 @@ impl Decoder {
             while let Some(frame) = self.video.as_mut().unwrap().receive()? {
                 self.queue_video(frame);
             }
+            self.flush_cadence();
             self.video = Some(replacement);
             self.video_index = info.index;
             self.video_time_base = info.time_base;
@@ -618,16 +655,35 @@ impl Decoder {
         })
     }
     fn queue_video(&mut self, mut frame: Frame) {
+        frame.set_cleanup_codec(self.video.as_ref().and_then(Video::cleanup_codec));
         frame.set_container_metadata(self.demux.video_metadata(self.video_index));
+        frame.set_display_shape(self.demux.display_shape(self.video_index));
         if self.video_time_base != self.time_base {
             let pts = (seconds(frame.pts(), self.video_time_base) * self.time_base.den as f64
                 / self.time_base.num as f64)
                 .round() as i64;
-            match &mut frame {
-                Frame::Cpu(f) => f.pts = pts,
-                Frame::Gpu(f) => f.pts = pts,
-            }
+            set_pts(&mut frame, pts);
         }
+        let Some(cadence) = &mut self.cadence else {
+            return self.emit_video(frame);
+        };
+        let out = cadence.push(frame.pts(), frame, |frame| match frame {
+            Frame::Cpu(f) => crate::cadence::reduce(f),
+            Frame::Gpu(_) => None,
+        });
+        for (pts, mut frame) in out {
+            set_pts(&mut frame, pts);
+            self.emit_video(frame);
+        }
+    }
+    fn flush_cadence(&mut self) {
+        let out = self.cadence.as_mut().map(|c| c.flush()).unwrap_or_default();
+        for (_, frame) in out {
+            self.emit_video(frame);
+        }
+    }
+    /// Queues a picture at its final time; the step and the decoded end follow it.
+    fn emit_video(&mut self, frame: Frame) {
         let pts = seconds(frame.pts(), self.time_base);
         if let Some(previous) = self.last_video_pts {
             let step = pts - previous;
@@ -690,6 +746,9 @@ impl Decoder {
         self.decoded_end = 0.0;
         self.decoded_audio_end = 0.0;
         self.last_video_pts = None;
+        if let Some(cadence) = &mut self.cadence {
+            cadence.reset();
+        }
         self.discard_audio_before = Some(time);
         self.audio.reset(time);
         self.advance(time)?;
@@ -791,6 +850,70 @@ mod seek_audio_tests {
         assert_eq!(frame.samples[0], 8.0);
         assert_eq!(frame.samples.len(), 12);
         assert!(!trim_audio(&mut frame, &mut pts, 9.0));
+    }
+}
+
+#[cfg(test)]
+mod cadence_tests {
+    use super::*;
+    use std::sync::atomic::AtomicU8;
+
+    /// Every picture the decoder queues, with its time and reduced luma.
+    fn drain(p: &mut Decoder) -> Vec<(f64, Vec<u8>)> {
+        let tb = p.time_base;
+        let mut out = Vec::new();
+        let mut time = 0.0;
+        while !p.eof || !p.pending.is_empty() {
+            p.pump(time, false, 16).unwrap();
+            for frame in p.pending.drain(..) {
+                let Frame::Cpu(f) = &frame else {
+                    panic!("software pictures expected")
+                };
+                out.push((seconds(f.pts, tb), crate::cadence::reduce(f).unwrap()));
+            }
+            time += 0.05;
+            assert!(time < 120.0, "the sample never ended");
+        }
+        out
+    }
+
+    #[test]
+    #[ignore = "needs the portao2 samples in target/imagem3"]
+    fn cadence_dedup_retimes_the_shurato_sample_to_even_steps() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/imagem3/portao2/amostras-bruto");
+        let path = dir.join("shurato-como-esta.mkv");
+        let gate = crate::cadence::gate(&path).unwrap();
+        let mut p = Decoder::open(&path).unwrap();
+        p.set_cadence(Arc::new(AtomicU8::new(crate::cadence::YES)), gate.step);
+        let start = std::time::Instant::now();
+        let ours = drain(&mut p);
+        let seconds = start.elapsed().as_secs_f64();
+        let step = 1.25 * gate.step;
+        let steps: Vec<f64> = ours.windows(2).map(|w| w[1].0 - w[0].0).collect();
+        let worst = steps.iter().map(|s| (s - step).abs()).fold(0.0, f64::max);
+        let end = p.duration().unwrap().as_secs_f64();
+        let last = ours.last().unwrap().0;
+        let theirs = drain(&mut Decoder::open(&dir.join("shurato-sem-repetido.mkv")).unwrap());
+        let same = ours
+            .iter()
+            .zip(&theirs)
+            .filter(|(a, b)| crate::cadence::difference(&a.1, &b.1) < 1.0)
+            .count();
+        eprintln!(
+            "cadence sample: {} pictures, step {:.3} ms, worst {:.3} ms off, last {last:.3} s, \
+             end {end:.3} s, {same} of {} match ffmpeg, {seconds:.1} s to decode",
+            ours.len(),
+            step * 1e3,
+            worst * 1e3,
+            theirs.len()
+        );
+        assert!((715..=725).contains(&ours.len()), "{} pictures", ours.len());
+        assert!(worst <= 0.001, "a step {worst} s away from {step}");
+        assert!(
+            end - last >= 0.0 && end - last <= step + 0.001,
+            "last {last} end {end}"
+        );
     }
 }
 

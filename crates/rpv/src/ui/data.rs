@@ -104,6 +104,11 @@ pub struct UiData {
     pub home: Option<HomeView>,
     /// A file is being dragged over the window, with its episode once its name is known.
     pub dragging: Option<Option<Episode>>,
+    /// The language the interface speaks.
+    pub lang: super::text::UiLang,
+    /// The desktop's scale factor; the floors of text, icons and targets grow with it.
+    /// Under 1 counts as 1.
+    pub scale_factor: f64,
 }
 
 /// One file left unfinished, on the start screen.
@@ -144,6 +149,14 @@ pub struct SettingsView {
     pub audio: Vec<LanguageChoice>,
     pub subtitle: Vec<LanguageChoice>,
     pub values: crate::settings::Settings,
+    /// The engine refuses complete motion for this file (a restoration network runs).
+    pub full_refused: bool,
+    /// Every subtitle look, the player's own first; the active one is `values.sub_style`.
+    pub looks: Vec<crate::sub_style::SubStyle>,
+    /// The system's font families for the font list: the episode's attached ones first.
+    pub families: Vec<String>,
+    /// A styled subtitle track is on, so its look can be copied.
+    pub can_copy: bool,
 }
 
 /// The languages of `list`, then those of the file's `kind` streams that it lacks.
@@ -151,11 +164,12 @@ fn language_choices(
     list: &[String],
     streams: &[rpv_core::StreamInfo],
     kind: rpv_core::StreamKind,
+    lang: UiLang,
 ) -> Vec<LanguageChoice> {
     use crate::settings::group;
     let mut choices: Vec<LanguageChoice> = Vec::new();
     for code in crate::settings::languages(list) {
-        if let Some(name) = language_name(&code) {
+        if let Some(name) = language_name(&code, lang) {
             choices.push(LanguageChoice {
                 code,
                 name,
@@ -167,7 +181,7 @@ fn language_choices(
         let Some(code) = stream.language.as_deref().map(str::to_lowercase) else {
             continue;
         };
-        let Some(name) = language_name(&code) else {
+        let Some(name) = language_name(&code, lang) else {
             continue;
         };
         if !choices.iter().any(|c| group(&c.code) == group(&code)) {
@@ -182,13 +196,29 @@ fn language_choices(
 }
 
 impl SettingsView {
-    pub fn new(values: &crate::settings::Settings, streams: &[rpv_core::StreamInfo]) -> Self {
+    pub fn new(
+        values: &crate::settings::Settings,
+        streams: &[rpv_core::StreamInfo],
+        lang: UiLang,
+    ) -> Self {
         use rpv_core::StreamKind;
         Self {
-            audio: language_choices(&values.audio_lang, streams, StreamKind::Audio),
-            subtitle: language_choices(&values.sub_lang, streams, StreamKind::Subtitle),
+            audio: language_choices(&values.audio_lang, streams, StreamKind::Audio, lang),
+            subtitle: language_choices(&values.sub_lang, streams, StreamKind::Subtitle, lang),
             values: values.clone(),
+            full_refused: false,
+            looks: Vec::new(),
+            families: Vec::new(),
+            can_copy: false,
         }
+    }
+    /// The active look and where it is in [`SettingsView::looks`].
+    pub fn look(&self) -> Option<(usize, &crate::sub_style::SubStyle)> {
+        self.looks
+            .iter()
+            .enumerate()
+            .find(|(_, l)| l.name == self.values.sub_style)
+            .or_else(|| self.looks.first().map(|l| (0, l)))
     }
 }
 
@@ -225,60 +255,25 @@ pub fn time_text(seconds: f64, like: Option<f64>) -> String {
     }
 }
 
-/// The Portuguese name of an ISO 639 language code; unknown codes stay as written.
-pub fn language_name(code: &str) -> Option<String> {
-    let code = code.trim().to_ascii_lowercase();
-    let name = match code.as_str() {
-        "" | "und" | "zxx" | "mul" => return None,
-        "por" | "pt" | "pt-br" | "pob" => "Português",
-        "jpn" | "ja" => "Japonês",
-        "eng" | "en" => "Inglês",
-        "spa" | "es" => "Espanhol",
-        "fre" | "fra" | "fr" => "Francês",
-        "ger" | "deu" | "de" => "Alemão",
-        "ita" | "it" => "Italiano",
-        "chi" | "zho" | "zh" => "Chinês",
-        "kor" | "ko" => "Coreano",
-        "rus" | "ru" => "Russo",
-        "ara" | "ar" => "Árabe",
-        "hin" | "hi" => "Hindi",
-        "pol" | "pl" => "Polonês",
-        "dut" | "nld" | "nl" => "Holandês",
-        "swe" | "sv" => "Sueco",
-        "tur" | "tr" => "Turco",
-        "ukr" | "uk" => "Ucraniano",
-        "tha" | "th" => "Tailandês",
-        "vie" | "vi" => "Vietnamita",
-        "ind" | "id" => "Indonésio",
-        "heb" | "he" => "Hebraico",
-        "gre" | "ell" | "el" => "Grego",
-        "cze" | "ces" | "cs" => "Tcheco",
-        "hun" | "hu" => "Húngaro",
-        "fin" | "fi" => "Finlandês",
-        "nor" | "nob" | "no" => "Norueguês",
-        "dan" | "da" => "Dinamarquês",
-        "cat" | "ca" => "Catalão",
-        "lat" | "la" => "Latim",
-        _ => return Some(code),
-    };
-    Some(name.to_owned())
-}
+pub use super::text::language_name;
+use super::text::{Msg, UiLang};
 
 /// "Português · Português": the active audio and subtitle, by language, else by track title.
 pub fn tracks_text(
     audio: Option<(&Option<String>, &Option<String>)>,
     subtitle: Option<(&Option<String>, &Option<String>)>,
+    lang: UiLang,
 ) -> String {
     let name = |(language, title): (&Option<String>, &Option<String>)| {
         language
             .as_deref()
-            .and_then(language_name)
+            .and_then(|code| language_name(code, lang))
             .or_else(|| title.clone())
     };
     let audio = audio.and_then(name);
     let subtitle = match subtitle {
-        Some(track) => name(track).or_else(|| Some("Legenda".to_owned())),
-        None => Some("Sem legenda".to_owned()),
+        Some(track) => name(track).or_else(|| Some(Msg::Subtitles.text(lang).to_owned())),
+        None => Some(Msg::NoSubtitles.text(lang).to_owned()),
     };
     [audio, subtitle]
         .into_iter()
@@ -324,13 +319,13 @@ pub const NOTICE: std::time::Duration = std::time::Duration::from_millis(1500);
 
 impl Notice {
     /// "+5 s", "−1 min": the jump of a [`Notice::Seek`].
-    pub fn seek_text(seconds: i32) -> String {
+    pub fn seek_text(seconds: i32, lang: UiLang) -> String {
         let sign = if seconds < 0 { '\u{2212}' } else { '+' };
         let magnitude = seconds.unsigned_abs();
         if magnitude >= 60 && magnitude.is_multiple_of(60) {
-            format!("{sign}{} min", magnitude / 60)
+            format!("{sign}{}", Msg::SeekMinutes.fill(lang, magnitude / 60))
         } else {
-            format!("{sign}{magnitude} s")
+            format!("{sign}{}", Msg::SeekSeconds.fill(lang, magnitude))
         }
     }
 }
@@ -388,6 +383,64 @@ pub struct UiState {
     pub panel: Panel,
     pub notice: Option<(Notice, Instant)>,
     pub next: Option<Countdown>,
+    /// The section open in a one-column panel (Tall and compact windows), in its order.
+    pub section: u8,
+    /// How far the open panel is scrolled, in window pixels; the layout keeps it in range.
+    pub scroll: f32,
+    /// The settings' page of subtitle looks.
+    pub looks: LooksPage,
+    /// How far the font list of that page is scrolled.
+    pub font_scroll: f32,
+    /// The new name being typed for the active look.
+    pub name_edit: Option<NameEdit>,
+}
+
+/// The settings' page of subtitle looks, open from the subtitle section.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LooksPage {
+    #[default]
+    Closed,
+    Open,
+    /// With the list of fonts beside the fields.
+    Fonts,
+}
+
+/// The name field of a look being renamed.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NameEdit {
+    pub text: String,
+    /// The whole name is selected: what is typed replaces it.
+    pub selected: bool,
+    /// Text the input method is still composing, drawn after `text`.
+    pub preedit: String,
+}
+
+impl NameEdit {
+    pub fn new(name: &str) -> Self {
+        NameEdit {
+            text: name.to_owned(),
+            selected: true,
+            preedit: String::new(),
+        }
+    }
+    /// Typed or committed text; line breaks and tabs never go in a name.
+    pub fn insert(&mut self, typed: &str) {
+        let typed: String = typed.chars().filter(|c| !c.is_control()).collect();
+        if typed.is_empty() {
+            return;
+        }
+        if std::mem::take(&mut self.selected) {
+            self.text.clear();
+        }
+        self.text.push_str(&typed);
+    }
+    pub fn backspace(&mut self) {
+        if std::mem::take(&mut self.selected) {
+            self.text.clear();
+        } else {
+            self.text.pop();
+        }
+    }
 }
 
 impl UiState {
@@ -417,6 +470,49 @@ impl UiState {
         } else {
             panel
         };
+        (self.section, self.scroll) = (0, 0.0);
+        self.close_looks();
+    }
+    /// Opens section `section` of the one-column panel, at its top.
+    pub fn open_section(&mut self, section: u8) {
+        (self.section, self.scroll) = (section, 0.0);
+        self.close_looks();
+    }
+    /// Opens the page of subtitle looks at its top, or the font list on it; `Closed` goes
+    /// back to the settings.
+    pub fn open_looks(&mut self, page: LooksPage) {
+        if self.looks == LooksPage::Closed || page == LooksPage::Closed {
+            self.scroll = 0.0;
+        }
+        self.looks = page;
+        // Below zero: the layout opens the list with the look's font in its middle.
+        self.font_scroll = if page == LooksPage::Fonts { -1.0 } else { 0.0 };
+        self.name_edit = None;
+    }
+    fn close_looks(&mut self) {
+        (self.looks, self.font_scroll, self.name_edit) = (LooksPage::Closed, 0.0, None);
+    }
+    /// Esc on the page of looks: drops the name being typed, closes the font list, then the
+    /// page. `false` when there is nothing of it open.
+    pub fn back(&mut self) -> bool {
+        if self.name_edit.take().is_some() {
+            return true;
+        }
+        match self.looks {
+            LooksPage::Closed => return false,
+            LooksPage::Fonts => self.open_looks(LooksPage::Open),
+            LooksPage::Open => self.open_looks(LooksPage::Closed),
+        }
+        true
+    }
+    /// Scrolls the font list, which the layout shows scrolled by `now`, by `by` pixels
+    /// within `max`.
+    pub fn scroll_fonts_by(&mut self, now: f32, by: f32, max: f32) {
+        self.font_scroll = (now + by).clamp(0.0, max.max(0.0));
+    }
+    /// Scrolls the open panel by `by` pixels (down for more), within the `max` its layout gave.
+    pub fn scroll_by(&mut self, by: f32, max: f32) {
+        self.scroll = (self.scroll.min(max) + by).clamp(0.0, max.max(0.0));
     }
 }
 
@@ -499,27 +595,15 @@ pub fn video_codec(stream: &rpv_core::StreamInfo) -> String {
 }
 
 /// Speaker layout of `channels`: "2.0", "5.1"; other counts as "3 canais".
-pub fn channels_text(channels: u16) -> Option<String> {
+pub fn channels_text(channels: u16, lang: UiLang) -> Option<String> {
     Some(match channels {
         0 => return None,
         1 => "1.0".to_owned(),
         2 => "2.0".to_owned(),
         6 => "5.1".to_owned(),
         8 => "7.1".to_owned(),
-        n => format!("{n} canais"),
+        n => Msg::Channels.fill(lang, n),
     })
-}
-
-/// `value` with up to `places` decimals, a comma for the point and no trailing zeros:
-/// 23.976 as "23,976", 24.0 as "24".
-pub fn decimal(value: f64, places: usize) -> String {
-    let text = format!("{value:.places$}");
-    let text = if text.contains('.') {
-        text.trim_end_matches('0').trim_end_matches('.')
-    } else {
-        &text
-    };
-    text.replace('.', ",")
 }
 
 /// The entries of the tracks panel for the streams of `kind`, with `active` marked. Subtitles
@@ -528,6 +612,7 @@ pub fn track_items(
     streams: &[rpv_core::StreamInfo],
     kind: rpv_core::StreamKind,
     active: Option<u32>,
+    lang: UiLang,
 ) -> Vec<TrackItem> {
     let subtitle = kind == rpv_core::StreamKind::Subtitle;
     let mut items: Vec<TrackItem> = streams
@@ -535,19 +620,22 @@ pub fn track_items(
         .filter(|s| s.kind == kind)
         .enumerate()
         .map(|(n, s)| {
-            let language = s.language.as_deref().and_then(language_name);
+            let language = s
+                .language
+                .as_deref()
+                .and_then(|code| language_name(code, lang));
             let codec = codec_name(&s.codec);
             let title = s.title.clone().filter(|t| !t.trim().is_empty());
             let (name, title) = match (language, title) {
                 (Some(language), title) => (language, title),
                 (None, Some(title)) => (title, None),
-                (None, None) => (format!("Faixa {}", n + 1), None),
+                (None, None) => (Msg::Track.fill(lang, n + 1), None),
             };
             let detail = if subtitle {
                 Some(title.map_or(codec.clone(), |t| format!("{t} · {codec}")))
             } else {
                 title.or_else(|| {
-                    Some(match channels_text(s.channels) {
+                    Some(match channels_text(s.channels, lang) {
                         Some(layout) => format!("{codec} {layout}"),
                         None => codec,
                     })
@@ -564,7 +652,7 @@ pub fn track_items(
     if subtitle {
         items.push(TrackItem {
             id: None,
-            name: "Sem legenda".to_owned(),
+            name: Msg::NoSubtitles.text(lang).to_owned(),
             detail: None,
             active: active.is_none(),
         });
@@ -623,7 +711,7 @@ pub struct ScreenFacts {
     /// Exact pacing, when on: it replaces the refresh rate.
     pub pace: Option<ScreenPace>,
     /// In-between pictures, when on (see [`crate::interp::Interp::label`]).
-    pub interp: Option<&'static str>,
+    pub interp: Option<Msg>,
 }
 
 /// Exact pacing on screen (see [`crate::pacing`]).
@@ -637,28 +725,21 @@ pub struct ScreenPace {
 }
 
 /// "1 quadro perdido", "1.204 quadros perdidos".
-pub fn missed_text(count: u64) -> String {
-    let digits = count.to_string();
-    let mut grouped = String::with_capacity(digits.len() + digits.len() / 3);
-    for (i, digit) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            grouped.push('.');
-        }
-        grouped.push(digit);
-    }
-    if count == 1 {
-        format!("{grouped} quadro perdido")
+pub fn missed_text(count: u64, lang: UiLang) -> String {
+    let msg = if count == 1 {
+        Msg::MissedFrame
     } else {
-        format!("{grouped} quadros perdidos")
-    }
+        Msg::MissedFrames
+    };
+    msg.fill(lang, lang.grouped(count))
 }
 
 /// File size in binary units labelled as people read them: "524 MB", "1,4 GB".
-pub fn size_text(bytes: u64) -> String {
+pub fn size_text(bytes: u64, lang: UiLang) -> String {
     const MIB: f64 = 1024.0 * 1024.0;
     let mib = bytes as f64 / MIB;
     if mib >= 1024.0 {
-        format!("{} GB", decimal(mib / 1024.0, 1))
+        format!("{} GB", lang.decimal(mib / 1024.0, 1))
     } else if mib >= 1.0 {
         format!("{} MB", mib.round())
     } else {
@@ -683,79 +764,81 @@ pub fn color_text(primaries: u16, transfer: u16) -> Option<String> {
 }
 
 /// The rows of the information panel (mockup 5).
-pub fn info_rows(facts: &MediaFacts) -> Vec<InfoRow> {
+pub fn info_rows(facts: &MediaFacts, lang: UiLang) -> Vec<InfoRow> {
     let join = |parts: Vec<Option<String>>| {
         let parts: Vec<String> = parts.into_iter().flatten().collect();
         (!parts.is_empty()).then(|| parts.join(" · "))
     };
     let mut rows = vec![InfoRow {
-        label: "Arquivo".into(),
+        label: Msg::File.text(lang).into(),
         value: facts.file_name.clone(),
         detail: join(vec![
             facts.container.clone(),
-            facts.size_bytes.map(size_text),
+            facts.size_bytes.map(|b| size_text(b, lang)),
             facts.duration.map(|d| time_text(d, Some(d))),
         ]),
     }];
     if let Some(v) = &facts.video {
         rows.push(InfoRow {
-            label: "Vídeo".into(),
+            label: Msg::Video.text(lang).into(),
             value: v.codec.clone(),
             detail: join(vec![
                 (v.width > 0 && v.height > 0).then(|| format!("{}×{}", v.width, v.height)),
-                v.frame_rate.map(|r| format!("{} quadros/s", decimal(r, 3))),
-                v.bits.map(|b| format!("{b} bits")),
+                v.frame_rate
+                    .map(|r| Msg::FramesPerSecond.fill(lang, lang.decimal(r, 3))),
+                v.bits.map(|b| Msg::Bits.fill(lang, b)),
                 v.color.clone(),
                 v.hardware.map(|gpu| {
                     if gpu {
-                        "decodificado na placa de vídeo"
+                        Msg::DecodedOnCard
                     } else {
-                        "decodificado no processador"
+                        Msg::DecodedOnProcessor
                     }
+                    .text(lang)
                     .to_owned()
                 }),
             ]),
         });
     }
     if let Some(a) = &facts.audio {
-        let value = match channels_text(a.channels) {
+        let value = match channels_text(a.channels, lang) {
             Some(layout) => format!("{} {layout}", a.codec),
             None => a.codec.clone(),
         };
         rows.push(InfoRow {
-            label: "Áudio".into(),
+            label: Msg::Audio.text(lang).into(),
             value,
             detail: (a.sample_rate > 0)
-                .then(|| format!("{} kHz", decimal(f64::from(a.sample_rate) / 1000.0, 1))),
+                .then(|| format!("{} kHz", lang.decimal(f64::from(a.sample_rate) / 1000.0, 1))),
         });
     }
     match (&facts.subtitle, facts.has_subtitles) {
         (Some(codec), _) => rows.push(InfoRow {
-            label: "Legenda".into(),
+            label: Msg::Subtitles.text(lang).into(),
             value: codec.clone(),
             detail: None,
         }),
         (None, true) => rows.push(InfoRow {
-            label: "Legenda".into(),
-            value: "Sem legenda".into(),
+            label: Msg::Subtitles.text(lang).into(),
+            value: Msg::NoSubtitles.text(lang).into(),
             detail: None,
         }),
         (None, false) => {}
     }
     if let Some(s) = &facts.screen {
         rows.push(InfoRow {
-            label: "Tela".into(),
+            label: Msg::Screen.text(lang).into(),
             value: format!("{}×{}", s.width, s.height),
             detail: join(vec![
                 s.pace
                     .map(|p| p.hz)
                     .or(s.refresh_hz)
-                    .map(|hz| format!("{} Hz", decimal(hz, 2))),
+                    .map(|hz| format!("{} Hz", lang.decimal(hz, 2))),
                 s.pace.filter(|p| p.vrr).map(|_| "VRR".to_owned()),
-                s.pace.map(|p| format!("{} por quadro", p.per_frame)),
-                s.interp.map(str::to_owned),
+                s.pace.map(|p| Msg::PerFrame.fill(lang, p.per_frame)),
+                s.interp.map(|m| m.text(lang).to_owned()),
                 Some(if s.hdr { "HDR" } else { "SDR" }.to_owned()),
-                (s.missed > 0).then(|| missed_text(s.missed)),
+                (s.missed > 0).then(|| missed_text(s.missed, lang)),
             ]),
         });
     }
@@ -881,15 +964,21 @@ mod tests {
         let (por, jpn, none) = (Some("por".to_owned()), Some("jpn".to_owned()), None);
         let title = Some("Dekinai".to_owned());
         assert_eq!(
-            tracks_text(Some((&por, &none)), Some((&por, &title))),
+            tracks_text(Some((&por, &none)), Some((&por, &title)), UiLang::Pt),
             "Português · Português"
         );
         assert_eq!(
-            tracks_text(Some((&jpn, &none)), None),
+            tracks_text(Some((&jpn, &none)), None, UiLang::Pt),
             "Japonês · Sem legenda"
         );
-        assert_eq!(tracks_text(None, Some((&none, &title))), "Dekinai");
-        assert_eq!(tracks_text(None, Some((&none, &none))), "Legenda");
+        assert_eq!(
+            tracks_text(None, Some((&none, &title)), UiLang::Pt),
+            "Dekinai"
+        );
+        assert_eq!(
+            tracks_text(None, Some((&none, &none)), UiLang::Pt),
+            "Legenda"
+        );
     }
 
     #[test]
@@ -944,7 +1033,7 @@ mod tests {
             sub_lang: crate::settings::language_list("pob,pt,eng,en"),
             ..Default::default()
         };
-        let view = SettingsView::new(&values, &bokurano());
+        let view = SettingsView::new(&values, &bokurano(), UiLang::Pt);
         fn names(list: &[LanguageChoice]) -> Vec<(&str, bool)> {
             list.iter().map(|l| (l.name.as_str(), l.ranked)).collect()
         }
@@ -974,10 +1063,10 @@ mod tests {
         state.notify(Notice::Seek(5), start + NOTICE / 2);
         assert_eq!(state.notice_at(start + NOTICE), Some(Notice::Seek(5)));
         assert_eq!(state.notice_at(start + NOTICE / 2 + NOTICE), None);
-        assert_eq!(Notice::seek_text(5), "+5 s");
-        assert_eq!(Notice::seek_text(-5), "\u{2212}5 s");
-        assert_eq!(Notice::seek_text(60), "+1 min");
-        assert_eq!(Notice::seek_text(-60), "\u{2212}1 min");
+        assert_eq!(Notice::seek_text(5, UiLang::Pt), "+5 s");
+        assert_eq!(Notice::seek_text(-5, UiLang::Pt), "\u{2212}5 s");
+        assert_eq!(Notice::seek_text(60, UiLang::Pt), "+1 min");
+        assert_eq!(Notice::seek_text(-60, UiLang::Pt), "\u{2212}1 min");
         state.toggle(Panel::Tracks);
         assert_eq!(state.panel, Panel::Tracks);
         state.toggle(Panel::Info);
@@ -1055,14 +1144,14 @@ mod tests {
         let streams = bokurano();
         let (_, fixture, _) = crate::ui::Screen::Faixas.fixture((2560, 1440)).unwrap();
         assert_eq!(
-            track_items(&streams, StreamKind::Audio, Some(1)),
+            track_items(&streams, StreamKind::Audio, Some(1), UiLang::Pt),
             fixture.audio
         );
         assert_eq!(
-            track_items(&streams, StreamKind::Subtitle, Some(3)),
+            track_items(&streams, StreamKind::Subtitle, Some(3), UiLang::Pt),
             fixture.subtitles
         );
-        let off = track_items(&streams, StreamKind::Subtitle, None);
+        let off = track_items(&streams, StreamKind::Subtitle, None, UiLang::Pt);
         assert_eq!(
             off.iter()
                 .filter(|t| t.active)
@@ -1078,7 +1167,7 @@ mod tests {
             None,
             None,
         )];
-        let items = track_items(&bare, StreamKind::Audio, None);
+        let items = track_items(&bare, StreamKind::Audio, None, UiLang::Pt);
         assert_eq!(items[0].name, "Faixa 1");
         assert_eq!(items[0].detail.as_deref(), Some("Opus 2.0"));
         assert!(!items[0].active);
@@ -1120,7 +1209,7 @@ mod tests {
         };
         // The mockup rounded the size up; the file has 548 928 626 bytes, 523.5 MiB.
         let (_, fixture, _) = crate::ui::Screen::Info.fixture((2560, 1440)).unwrap();
-        let mut rows = info_rows(&facts);
+        let mut rows = info_rows(&facts, UiLang::Pt);
         assert_eq!(rows[0].detail.as_deref(), Some("523 MB · 23:17"));
         rows[0].detail = Some("524 MB · 23:17".into());
         assert_eq!(rows, fixture.info);
@@ -1131,7 +1220,7 @@ mod tests {
         video.bits = Some(10);
         video.color = color_text(1, 1);
         video.hardware = Some(true);
-        let rows = info_rows(&more);
+        let rows = info_rows(&more, UiLang::Pt);
         assert_eq!(rows[0].detail.as_deref(), Some("Matroska · 523 MB · 23:17"));
         assert_eq!(
             rows[1].detail.as_deref(),
@@ -1142,7 +1231,7 @@ mod tests {
         less.screen.as_mut().unwrap().refresh_hz = None;
         less.subtitle = None;
         less.size_bytes = None;
-        let rows = info_rows(&less);
+        let rows = info_rows(&less, UiLang::Pt);
         assert_eq!(rows[0].detail.as_deref(), Some("23:17"));
         assert_eq!(
             rows[1].detail.as_deref(),
@@ -1153,12 +1242,12 @@ mod tests {
         // Frames that missed their refresh are told after the screen, only when there are some.
         less.screen.as_mut().unwrap().missed = 3;
         assert_eq!(
-            info_rows(&less)[4].detail.as_deref(),
+            info_rows(&less, UiLang::Pt)[4].detail.as_deref(),
             Some("SDR · 3 quadros perdidos")
         );
         more.screen.as_mut().unwrap().missed = 1;
         assert_eq!(
-            info_rows(&more)[4].detail.as_deref(),
+            info_rows(&more, UiLang::Pt)[4].detail.as_deref(),
             Some("165 Hz · SDR · 1 quadro perdido")
         );
         // Exact pacing tells its own rate and presents per source frame.
@@ -1168,23 +1257,67 @@ mod tests {
             vrr: true,
         });
         assert_eq!(
-            info_rows(&more)[4].detail.as_deref(),
+            info_rows(&more, UiLang::Pt)[4].detail.as_deref(),
             Some("143,86 Hz · VRR · 6 por quadro · SDR · 1 quadro perdido")
         );
-        more.screen.as_mut().unwrap().interp = Some("câmera interpolada");
+        more.screen.as_mut().unwrap().interp = Some(Msg::InterpCamera);
         assert_eq!(
-            info_rows(&more)[4].detail.as_deref(),
-            Some("143,86 Hz · VRR · 6 por quadro · câmera interpolada · SDR · 1 quadro perdido")
+            info_rows(&more, UiLang::Pt)[4].detail.as_deref(),
+            Some(
+                "143,86 Hz · VRR · 6 por quadro · interpolação da câmera · SDR · 1 quadro perdido"
+            )
         );
-        assert_eq!(missed_text(1204), "1.204 quadros perdidos");
-        assert_eq!(missed_text(1_000_000), "1.000.000 quadros perdidos");
+        assert_eq!(missed_text(1204, UiLang::Pt), "1.204 quadros perdidos");
+        assert_eq!(
+            missed_text(1_000_000, UiLang::Pt),
+            "1.000.000 quadros perdidos"
+        );
         less.has_subtitles = false;
-        assert!(info_rows(&less).iter().all(|r| r.label != "Legenda"));
+        assert!(
+            info_rows(&less, UiLang::Pt)
+                .iter()
+                .all(|r| r.label != "Legenda")
+        );
         assert_eq!(color_text(9, 16).as_deref(), Some("BT.2020 PQ"));
         assert_eq!(color_text(2, 2), None);
-        assert_eq!(size_text(1_500_000_000), "1,4 GB");
-        assert_eq!(decimal(44.1, 1), "44,1");
-        assert_eq!(decimal(59.94, 2), "59,94");
+        assert_eq!(size_text(1_500_000_000, UiLang::Pt), "1,4 GB");
+        assert_eq!(UiLang::Pt.decimal(44.1, 1), "44,1");
+        assert_eq!(UiLang::Pt.decimal(59.94, 2), "59,94");
+    }
+
+    #[test]
+    fn data_texts_follow_the_interface_language() {
+        let (por, jpn, none) = (Some("por".to_owned()), Some("jpn".to_owned()), None);
+        assert_eq!(
+            tracks_text(Some((&jpn, &none)), None, UiLang::En),
+            "Japanese · No subtitles"
+        );
+        assert_eq!(
+            tracks_text(Some((&por, &none)), Some((&por, &none)), UiLang::Ja),
+            "ポルトガル語 · ポルトガル語"
+        );
+        assert_eq!(Notice::seek_text(-60, UiLang::Zh), "\u{2212}1 分钟");
+        assert_eq!(missed_text(1204, UiLang::En), "1,204 missed frames");
+        assert_eq!(size_text(1_500_000_000, UiLang::En), "1.4 GB");
+        let facts = MediaFacts {
+            file_name: "a.mkv".into(),
+            video: Some(VideoFacts {
+                codec: "HEVC".into(),
+                frame_rate: Some(23.976),
+                hardware: Some(true),
+                ..Default::default()
+            }),
+            has_subtitles: true,
+            ..Default::default()
+        };
+        let rows = info_rows(&facts, UiLang::En);
+        let labels: Vec<&str> = rows.iter().map(|r| r.label.as_str()).collect();
+        assert_eq!(labels, ["File", "Video", "Subtitles"]);
+        assert_eq!(
+            rows[1].detail.as_deref(),
+            Some("23.976 fps · decoded on the graphics card")
+        );
+        assert_eq!(rows[2].value, "No subtitles");
     }
 
     #[test]

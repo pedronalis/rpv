@@ -7,7 +7,7 @@ use crate::{
     motion_path::CameraPath,
     playback::{Frame, Playback, seconds},
 };
-use rpv_vkvideo::{DeviceContext, GpuFrame, Motion, Pair, PairVerdict};
+use rpv_vkvideo::{DeviceContext, GpuFrame, Motion, Pair, PairStats, PairVerdict};
 use std::{collections::VecDeque, sync::Arc};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -42,15 +42,6 @@ impl Mode {
     /// Builds pictures between two source pictures: these show one picture per refresh.
     pub fn between(self) -> bool {
         matches!(self, Self::Camera | Self::All)
-    }
-    /// The next mode of the `u` key: off, steady, camera, all, then off.
-    pub fn cycle(self) -> Self {
-        match self {
-            Self::Off => Self::Steady,
-            Self::Steady => Self::Camera,
-            Self::Camera => Self::All,
-            Self::All => Self::Off,
-        }
     }
 }
 
@@ -137,6 +128,9 @@ struct Built {
 struct Pic {
     frame: GpuFrame,
     ns: i64,
+    /// The file frame fed to the analysis right before this one (a repeat of the picture before,
+    /// when a drawing is held); `None` for the first after a reset.
+    before_ns: Option<i64>,
     /// The picture blended with its neighbours (camera mode), shown in its place.
     shown: Option<GpuFrame>,
     /// Pictures in `shown`, the centre included; 1 without a blend.
@@ -149,6 +143,7 @@ impl Pic {
         Self {
             frame,
             ns,
+            before_ns: None,
             shown: None,
             taps: 1,
             tried: false,
@@ -168,9 +163,27 @@ enum Choice {
     },
 }
 
+/// The invented pictures of "rife2x", from the GPU side (`neural_slices::PairedScheduler`).
+pub trait Invented {
+    /// Drives the scheduler for this refresh: the file frame on screen, the two decoded after it
+    /// (`Frame::identity()`), whether the picture rule wants the invented picture, and whether the
+    /// refresh is held. Returns the invented frame of the pair (`on_screen`, `ahead[0]`) when the
+    /// scheduler adopts it.
+    fn pick(
+        &mut self,
+        on_screen: u64,
+        ahead: [Option<u64>; 2],
+        invented: bool,
+        paused: bool,
+    ) -> Option<GpuFrame>;
+}
+
 #[derive(Default)]
 pub struct Interp {
     pub mode: Mode,
+    /// "rife2x" (`mode` stays `All` for the label and the analysis): the file frame or the picture
+    /// RIFE invented, never `Motion::synth`.
+    pub rife2x: bool,
     motion: Option<Motion>,
     /// The device `motion` was built on.
     device: Option<Arc<DeviceContext>>,
@@ -215,13 +228,14 @@ impl Interp {
     }
     /// What the information panel tells: nothing while off. `quality`: the image graph draws,
     /// the only path in-between pictures are built for.
-    pub fn label(&self, quality: bool) -> Option<&'static str> {
+    pub fn label(&self, quality: bool) -> Option<crate::ui::Msg> {
+        use crate::ui::Msg;
         match self.mode {
             Mode::Off => None,
-            _ if self.unavailable || !quality => Some("interpolação indisponível"),
-            Mode::Steady => Some("passo igual"),
-            Mode::Camera => Some("câmera interpolada"),
-            Mode::All => Some("tudo interpolado"),
+            _ if self.unavailable || !quality => Some(Msg::InterpUnavailable),
+            Mode::Steady => Some(Msg::InterpLight),
+            Mode::Camera => Some(Msg::InterpCamera),
+            Mode::All => Some(Msg::InterpFull),
         }
     }
     pub fn reset(&mut self) {
@@ -233,7 +247,71 @@ impl Interp {
         self.copies.clear();
         self.flight = None;
         self.blend_failed = false;
-        // An analysis in flight finishes and is dropped: its pictures are no longer known.
+        // An analysis in flight is dropped once the card finished what it runs of it.
+        if let Some(motion) = self.motion.as_mut() {
+            motion.cancel();
+        }
+    }
+    /// The engine and every picture it holds go back to the device (hundreds of MB at 4K, the
+    /// whole image array of the decoder they came from), once the card finished with them.
+    /// It lets go of the device too: a device the player replaced must be gone before the new
+    /// one draws (the driver's window code dies when an old instance goes later).
+    pub fn release(&mut self) {
+        self.device = None;
+        if self.motion.take().is_some() {
+            self.reset();
+        }
+    }
+
+    /// The motion engine, for the copy of RIFE's output into one of its pool frames.
+    pub fn motion_mut(&mut self) -> Option<&mut Motion> {
+        self.motion.as_mut()
+    }
+
+    /// "rife2x": the file frame on screen, or the picture RIFE invented between it and the next
+    /// drawing; the pair analysis in `pump` keeps running for the cut, duplicate and difference.
+    fn frame_2x(
+        &mut self,
+        media: &Playback,
+        t: f64,
+        held: bool,
+        invented: Option<&mut dyn Invented>,
+    ) -> (Option<Frame>, Kind) {
+        self.last_step = (0.0, [0.0; 2]);
+        self.last_instant_ns = None;
+        let on_screen = media.current.as_ref().map(Frame::identity);
+        let mut next = media.upcoming().map(Frame::identity);
+        let ahead = [next.next(), next.next()];
+        if held {
+            if let (Some(source), Some(on)) = (invented, on_screen) {
+                source.pick(on, ahead, false, true);
+            }
+            return (self.own(media).map(Frame::Gpu), Kind::HoldOff);
+        }
+        let t_ns = (t * 1e9).round() as i64;
+        while self.pics.len() >= 2 && self.pics[1].ns <= t_ns {
+            self.pics.pop_front();
+            self.links.pop_front();
+        }
+        let want = self.want_2x(t_ns, false);
+        // The pair the rule names is (the file frame shown right before the next drawing, that
+        // drawing): a held drawing's repeats are not in `pics`, so the frame after the one on
+        // screen must be `pics[1]` itself.
+        let b = self.pics.get(1).map(|p| p.frame.identity());
+        let want = pair_2x(want, ahead[0], b);
+        let frame = match (invented, on_screen) {
+            (Some(source), Some(on)) => source.pick(on, ahead, want == Want2x::Invented, false),
+            _ => None,
+        };
+        let (show, kind) = shown_2x(
+            want,
+            frame.is_some(),
+            ahead[0].is_some() && ahead[0] == b,
+        );
+        match frame.filter(|_| show) {
+            Some(f) => (Some(Frame::Gpu(f)), kind),
+            None => (self.own(media).map(Frame::Gpu), kind),
+        }
     }
 
     /// The picture for the instant `t` (seconds) of the media, or `None` to show the player's own;
@@ -246,13 +324,11 @@ impl Interp {
         t: f64,
         interval_ns: u64,
         held: bool,
+        invented: Option<&mut dyn Invented>,
     ) -> (Option<Frame>, Kind) {
         self.last_taps = 1;
         if self.mode == Mode::Off || self.unavailable {
-            // Its pictures and buffers go back to the device (hundreds of MB at 4K).
-            if self.motion.take().is_some() {
-                self.reset();
-            }
+            self.release();
             return (None, Kind::HoldOff);
         }
         let Some(ctx) = ctx else {
@@ -264,6 +340,9 @@ impl Interp {
             self.motion = None;
             self.reset();
             return (None, Kind::HoldOff);
+        }
+        if self.rife2x {
+            return self.frame_2x(media, t, held, invented);
         }
         if held {
             return (self.own(media).map(Frame::Gpu), Kind::HoldOff);
@@ -368,20 +447,38 @@ impl Interp {
         let Some(Frame::Cpu(current)) = &media.current else {
             return None;
         };
-        let id = current.identity();
-        if let Some((_, frame)) = self.copies.iter().find(|(i, _)| *i == id) {
-            return Some(frame.clone());
-        }
-        let frame = self.motion.as_mut()?.upload(current).ok()?;
-        self.keep_copy(id, &frame);
-        Some(frame)
+        let motion = self.motion.as_mut()?;
+        copy_of(&mut self.copies, current.identity(), || motion.upload(current)).ok()
     }
-    fn keep_copy(&mut self, id: u64, frame: &GpuFrame) {
-        // The read-ahead and the picture on screen.
-        if self.copies.len() >= 8 {
-            self.copies.pop_front();
+    /// The device frame a "rife2x" run reads for `frame`: a decoded one as it is, a processor one
+    /// as its device copy, uploaded now only if neither the analysis nor the screen asked first.
+    /// `None` when that upload fails or the engine is not built for the frame's size.
+    pub fn device_frame(&mut self, frame: &Frame) -> Option<GpuFrame> {
+        match frame {
+            Frame::Gpu(g) => Some(g.clone()),
+            Frame::Cpu(c) => {
+                let motion = self
+                    .motion
+                    .as_mut()
+                    .filter(|_| self.size == (c.width, c.height))?;
+                copy_of(&mut self.copies, c.identity(), || motion.upload(c)).ok()
+            }
         }
-        self.copies.push_back((id, frame.clone()));
+    }
+
+    /// The "rife2x" rule at `t_ns` (after the pictures before it were dropped, as in `frame`).
+    pub fn want_2x(&self, t_ns: i64, held: bool) -> Want2x {
+        let span = match (self.pics.front(), self.pics.get(1)) {
+            (Some(a), Some(b)) => Some(Span2x {
+                a_ns: a.ns,
+                b_ns: b.ns,
+                before_b_ns: b.before_ns.map_or(a.ns, |n| n.max(a.ns)),
+                pair: self.links[0].as_ref().map(|p| p.stats),
+            }),
+            _ => None,
+        };
+        let repeats = !self.pics.is_empty() && self.flight.as_ref().is_none_or(|f| f.ns > t_ns);
+        want_2x(span, repeats, t_ns, held)
     }
 
     fn choose(&self, t_ns: i64) -> Choice {
@@ -503,8 +600,18 @@ impl Interp {
             .find(|f| self.fed_ns.is_none_or(|fed| to_ns(f) > fed));
         let Some(next) = next else { return Ok(()) };
         let ns = to_ns(next);
+        let before_ns = self.fed_ns;
         self.fed_ns = Some(ns);
         let size = (next.width(), next.height());
+        let ten = match next {
+            Frame::Gpu(g) => g.format != ash::vk::Format::G8_B8R8_2PLANE_420_UNORM,
+            Frame::Cpu(c) => c.format.bit_depth() > 8,
+        };
+        // Card frames: the pool at the storage the pictures made from them will have.
+        let model = match next {
+            Frame::Gpu(g) => Some(g),
+            Frame::Cpu(_) => None,
+        };
         if self.motion.is_none() || self.size != size {
             self.motion = None;
             // The flow's quality level follows the time between source pictures.
@@ -520,27 +627,30 @@ impl Interp {
                 _ => 41_708_333,
             };
             let mut motion = Motion::new(ctx, size.0, size.1, source_ns)?;
-            let ten = match next {
-                Frame::Gpu(g) => g.format != ash::vk::Format::G8_B8R8_2PLANE_420_UNORM,
-                Frame::Cpu(c) => c.format.bit_depth() > 8,
-            };
-            motion.prepare(ten, matches!(next, Frame::Cpu(_)))?;
+            motion.prepare_like(ten, model)?;
             self.motion = Some(motion);
             self.device = Some(ctx.clone());
             self.size = size;
             self.reset();
             self.fed_ns = Some(ns);
+        } else if let Some(motion) = self.motion.as_mut() {
+            // Every frame fed, so every open and every change of frame source reaches it: a file
+            // of the same size whose pictures are stored otherwise (card H.264 1088 lines, HEVC
+            // or processor copies 1080) or of another depth gets its pool; same kind, nothing
+            // (images of an old kind left over leave once none of them is leased). Only this
+            // call drops pool images; `own`, `device_frame` and the engine's outputs never do.
+            motion.retarget_like(ten, model)?;
         }
         // Pictures decoded on the processor (10-bit H.264) are copied to the device once.
         let frame = match next {
             Frame::Gpu(g) => g.clone(),
             Frame::Cpu(c) => {
-                let frame = self.motion.as_mut().unwrap().upload(c)?;
-                self.keep_copy(c.identity(), &frame);
-                frame
+                let motion = self.motion.as_mut().unwrap();
+                copy_of(&mut self.copies, c.identity(), || motion.upload(c))?
             }
         };
-        let pic = Pic::new(frame, ns);
+        let mut pic = Pic::new(frame, ns);
+        pic.before_ns = before_ns.filter(|&b| b < ns);
         let Some(a) = self.pics.back() else {
             self.path.push(pic.ns, None);
             self.pics.push_back(pic);
@@ -565,6 +675,135 @@ fn blend_target(tried: &[bool], links: &[Option<[f32; 2]>]) -> Option<usize> {
             .is_some_and(|l| l.is_none_or(|g| g[0].hypot(g[1]) < STILL))
     };
     (1..tried.len()).find(|&j| !tried[j] && (j == 1 || links.len() > j + 1 || waits_for_nothing(j)))
+}
+
+/// Mean luma difference (1/255 units) above which a pair gets no invented picture in "rife2x": a
+/// change of scene the cut verdict let through. 0.15 of the range, as `rife2x.py`; step 5b
+/// calibrates it against the pairs that script kept on the proof clips.
+/// Device copies of processor pictures kept at once: the read-ahead and the picture on screen.
+const COPIES: usize = 8;
+
+/// The device copy of the processor picture `id`: the one in `copies`, or `upload`'s, kept there.
+/// One upload per identity, whoever asks first (the analysis, the screen, a "rife2x" run).
+fn copy_of<T: Clone, E>(
+    copies: &mut VecDeque<(u64, T)>,
+    id: u64,
+    upload: impl FnOnce() -> Result<T, E>,
+) -> Result<T, E> {
+    if let Some((_, frame)) = copies.iter().find(|(i, _)| *i == id) {
+        return Ok(frame.clone());
+    }
+    let frame = upload()?;
+    if copies.len() >= COPIES {
+        copies.pop_front();
+    }
+    copies.push_back((id, frame.clone()));
+    Ok(frame)
+}
+
+/// "rife2x": the rule's want for the scheduler's pair. The player picks the file frame half a
+/// refresh ahead of the instant the rule reads, so at a frame boundary the file frame on screen
+/// can already be `b` (`pics[1]`) while the instant is still before it: the frame after it
+/// (`next`) is then not `b`, the pair the rule names is not the scheduler's, and that refresh
+/// shows the file frame on screen, asking for no invented picture.
+pub fn pair_2x(want: Want2x, next: Option<u64>, b: Option<u64>) -> Want2x {
+    match want {
+        Want2x::Invented if next.is_none() || next != b => Want2x::Stored(Kind::Source),
+        w => w,
+    }
+}
+
+/// The mean luma difference above which a pair is a change of scene and gets no invented picture.
+/// The prototype's limit is 0.15 of full-range grey; the player's mean difference is on
+/// limited-range luma, measured ratio 1.167 to 1.169 (about 255/219) on 2245 pairs of two files
+/// (`s5n`), so the matching value is 32.7.
+pub const SCENE_CHANGE_DIFF: f32 = 32.7;
+
+/// The two distinct pictures around an instant in "rife2x", on the timeline the player shows
+/// (repeated pictures of 29.97 fps animation already removed and the rest evened by `cadence`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Span2x {
+    pub a_ns: i64,
+    pub b_ns: i64,
+    /// The file frame right before `b`: `a`, or the last repeat of a drawing held over it.
+    pub before_b_ns: i64,
+    /// The pair's analysis; `None` across a cut.
+    pub pair: Option<PairStats>,
+}
+
+/// What the "rife2x" rule wants at an instant, before the network's answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Want2x {
+    /// The stored picture (`a`, or the player's own while held), told as this kind.
+    Stored(Kind),
+    /// The picture the network invented between the file frame before `b` and `b`.
+    Invented,
+}
+
+/// "rife2x" at one refresh: whether the invented picture is shown, and the kind, from the rule's
+/// want, whether the scheduler adopted the invented picture, and whether the pair it adopted is
+/// the rule's (the frame after the one on screen is `pics[1]`).
+pub fn shown_2x(want: Want2x, adopted: bool, rule_pair: bool) -> (bool, Kind) {
+    let (pick, kind) = want.settle(adopted && rule_pair);
+    (pick == Pick2x::Invented, kind)
+}
+
+/// The picture shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pick2x {
+    Stored,
+    Invented,
+}
+
+impl Want2x {
+    /// The picture and kind once the network says whether the invented picture is ready: never
+    /// waited for, a late one shows the stored picture.
+    pub fn settle(self, invented_ready: bool) -> (Pick2x, Kind) {
+        match self {
+            Want2x::Stored(kind) => (Pick2x::Stored, kind),
+            Want2x::Invented if invented_ready => (Pick2x::Invented, Kind::Interp),
+            Want2x::Invented => (Pick2x::Stored, Kind::LatePair),
+        }
+    }
+}
+
+/// The "rife2x" rule: the refresh at `t_ns` shows the invented picture when
+/// `b - d/2 <= t < b`, `d` the time from the file frame before `b` to `b`, else `a` as stored. A
+/// cut, a repeated pair or a change of scene ([`SCENE_CHANGE_DIFF`]) gets none. No gap limit, no
+/// camera shift, no blend. `held`: paused or starting, the player's own picture. `repeats` as in
+/// [`decide`] when there is no span.
+pub fn want_2x(span: Option<Span2x>, repeats: bool, t_ns: i64, held: bool) -> Want2x {
+    if held {
+        return Want2x::Stored(Kind::HoldOff);
+    }
+    let Some(s) = span else {
+        return Want2x::Stored(if repeats {
+            Kind::HoldDup
+        } else {
+            Kind::LatePair
+        });
+    };
+    if t_ns < s.a_ns {
+        return Want2x::Stored(Kind::Source);
+    }
+    let Some(stats) = s.pair else {
+        return Want2x::Stored(Kind::HoldCut);
+    };
+    match stats.verdict() {
+        PairVerdict::Cut => return Want2x::Stored(Kind::HoldCut),
+        PairVerdict::Duplicate => return Want2x::Stored(Kind::HoldDup),
+        PairVerdict::Motion => {}
+    }
+    if stats.diff_mean > SCENE_CHANGE_DIFF {
+        return Want2x::Stored(Kind::HoldCut);
+    }
+    let d = s.b_ns - s.before_b_ns;
+    // b - d/2 <= t, in whole nanoseconds
+    if t_ns < s.b_ns && d > 0 && 2 * (s.b_ns - t_ns) <= d {
+        Want2x::Invented
+    } else {
+        Want2x::Stored(Kind::Source)
+    }
 }
 
 /// The decision for the instant `t_ns` between the distinct pictures of `span` (their times and
@@ -642,14 +881,6 @@ mod tests {
         for m in [Mode::Off, Mode::Steady, Mode::Camera, Mode::All] {
             assert_eq!(Mode::parse(m.name()), Some(m));
         }
-    }
-
-    #[test]
-    fn the_key_turns_off_steady_camera_all() {
-        assert_eq!(Mode::Off.cycle(), Mode::Steady);
-        assert_eq!(Mode::Steady.cycle(), Mode::Camera);
-        assert_eq!(Mode::Camera.cycle(), Mode::All);
-        assert_eq!(Mode::All.cycle(), Mode::Off);
     }
 
     #[test]
@@ -875,5 +1106,251 @@ mod tests {
         assert_eq!(blend_target(&[false, true], &moving(1)), None);
         // (d) nothing is offered twice: built ones are skipped.
         assert_eq!(blend_target(&[false, true, false], &moving(2)), None);
+    }
+}
+
+#[cfg(test)]
+mod rife2x_tests {
+    use super::*;
+
+    const STEP: i64 = 41_708_333;
+    /// One refresh at 165 Hz.
+    const REFRESH: i64 = 6_060_606;
+
+    fn motion(diff_mean: f32) -> PairStats {
+        PairStats {
+            global: [2.0, 0.0],
+            consistent: 0.9,
+            camera: 0.5,
+            diff_mean,
+            diff_max: diff_mean * 2.0,
+        }
+    }
+    fn span(a: i64, b: i64, before_b: i64, pair: Option<PairStats>) -> Option<Span2x> {
+        Some(Span2x {
+            a_ns: a,
+            b_ns: b,
+            before_b_ns: before_b,
+            pair,
+        })
+    }
+    /// The wanted picture at every 165 Hz refresh in `[from, to)`.
+    fn refreshes(s: Option<Span2x>, from: i64, to: i64) -> Vec<(i64, Want2x)> {
+        (0..)
+            .map(|i| from + i * REFRESH)
+            .take_while(|&t| t < to)
+            .map(|t| (t, want_2x(s, false, t, false)))
+            .collect()
+    }
+
+    #[test]
+    fn one_pair_at_165_hz_shows_the_stored_half_then_the_invented_half() {
+        let s = span(0, STEP, 0, Some(motion(6.0)));
+        let got = refreshes(s, 0, STEP);
+        assert_eq!(got.len(), 7);
+        for (t, want) in &got {
+            let second_half = 2 * t >= STEP;
+            let expect = if second_half {
+                Want2x::Invented
+            } else {
+                Want2x::Stored(Kind::Source)
+            };
+            assert_eq!(*want, expect, "t = {t}");
+        }
+        assert_eq!(
+            got.iter().filter(|(_, w)| *w == Want2x::Invented).count(),
+            3
+        );
+        // the boundary: exactly half a frame before b is invented, a nanosecond earlier is not
+        let half = STEP - STEP / 2;
+        assert_eq!(want_2x(s, false, half, false), Want2x::Invented);
+        assert_eq!(
+            want_2x(s, false, half - 1, false),
+            Want2x::Stored(Kind::Source)
+        );
+        assert_eq!(
+            want_2x(s, false, half, false).settle(true),
+            (Pick2x::Invented, Kind::Interp)
+        );
+    }
+
+    #[test]
+    fn a_cut_gets_no_invented_picture() {
+        for s in [
+            span(0, STEP, 0, None),
+            span(
+                0,
+                STEP,
+                0,
+                Some(PairStats {
+                    consistent: 0.05,
+                    ..motion(20.0)
+                }),
+            ),
+        ] {
+            for (t, want) in refreshes(s, 0, STEP) {
+                assert_eq!(want, Want2x::Stored(Kind::HoldCut), "t = {t}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_repeated_pair_gets_no_invented_picture() {
+        let dup = PairStats {
+            global: [0.0, 0.1],
+            diff_mean: 0.2,
+            diff_max: 1.0,
+            ..motion(0.0)
+        };
+        assert_eq!(dup.verdict(), PairVerdict::Duplicate);
+        for (t, want) in refreshes(span(0, STEP, 0, Some(dup)), 0, STEP) {
+            assert_eq!(want, Want2x::Stored(Kind::HoldDup), "t = {t}");
+        }
+    }
+
+    #[test]
+    fn a_drawing_held_for_three_frames_gets_the_invented_picture_only_in_the_last_half_frame() {
+        // a at 0, its repeats at 1 and 2 file frames, b at 3: d is one file frame, not three
+        let s = span(0, 3 * STEP, 2 * STEP, Some(motion(6.0)));
+        let got = refreshes(s, 0, 3 * STEP);
+        assert_eq!(got.len(), 21);
+        for (t, want) in &got {
+            let last_half = *t >= 3 * STEP - STEP / 2;
+            assert_eq!(*want == Want2x::Invented, last_half, "t = {t}");
+        }
+        assert_eq!(
+            got.iter().filter(|(_, w)| *w == Want2x::Invented).count(),
+            3
+        );
+        // no 125 ms limit: a drawing held for four frames (167 ms) is the same
+        let s = span(0, 4 * STEP, 3 * STEP, Some(motion(6.0)));
+        assert_eq!(want_2x(s, false, 4 * STEP - 1, false), Want2x::Invented);
+        assert_eq!(
+            want_2x(s, false, 3 * STEP, false),
+            Want2x::Stored(Kind::Source)
+        );
+    }
+
+    #[test]
+    fn a_difference_above_the_scene_limit_gets_no_invented_picture() {
+        let at = STEP - 1;
+        let above = span(0, STEP, 0, Some(motion(32.75)));
+        assert_eq!(motion(32.75).verdict(), PairVerdict::Motion);
+        assert_eq!(
+            want_2x(above, false, at, false),
+            Want2x::Stored(Kind::HoldCut)
+        );
+        let at_limit = span(0, STEP, 0, Some(motion(SCENE_CHANGE_DIFF)));
+        assert_eq!(want_2x(at_limit, false, at, false), Want2x::Invented);
+    }
+
+    #[test]
+    fn a_late_pair_shows_the_stored_picture_and_never_waits() {
+        let s = span(0, STEP, 0, Some(motion(6.0)));
+        let want = want_2x(s, false, STEP - 1, false);
+        assert_eq!(want, Want2x::Invented);
+        assert_eq!(want.settle(false), (Pick2x::Stored, Kind::LatePair));
+        // the stored half is the same whatever the network says
+        let early = want_2x(s, false, 0, false);
+        assert_eq!(early.settle(false), (Pick2x::Stored, Kind::Source));
+        assert_eq!(early.settle(true), (Pick2x::Stored, Kind::Source));
+    }
+
+    #[test]
+    fn a_paused_instant_shows_the_players_own_picture() {
+        let s = span(0, STEP, 0, Some(motion(6.0)));
+        for t in [0, STEP / 2, STEP - 1] {
+            assert_eq!(
+                want_2x(s, false, t, true).settle(true),
+                (Pick2x::Stored, Kind::HoldOff)
+            );
+        }
+        // no next picture yet: as `decide`
+        assert_eq!(want_2x(None, true, 0, false), Want2x::Stored(Kind::HoldDup));
+        assert_eq!(
+            want_2x(None, false, 0, false),
+            Want2x::Stored(Kind::LatePair)
+        );
+    }
+
+    #[test]
+    fn the_timeline_after_repeat_removal_at_29_97_gets_one_invented_half_per_kept_picture() {
+        // 29.97 fps stored, one repeat in five: the four kept pictures of each group are spread
+        // over the group's five stored steps, 41.7 ms apart
+        let stored = 1_001_000_000i64 / 30;
+        let kept: Vec<i64> = (0..40)
+            .map(|i| (i / 4) * 5 * stored + (i % 4) * 5 * stored / 4)
+            .collect();
+        let mut invented = 0;
+        for w in kept.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            let d = b - a;
+            assert!((d - STEP).abs() < 1_000, "{d}");
+            let s = span(a, b, a, Some(motion(6.0)));
+            for (t, want) in refreshes(s, a, b) {
+                assert_eq!(want == Want2x::Invented, 2 * (b - t) <= d, "t = {t}");
+                invented += usize::from(want == Want2x::Invented);
+            }
+        }
+        // 39 pairs, 3 or 4 refreshes in each last half (20.85 ms at 6.06 ms)
+        assert!((39 * 3..=39 * 4).contains(&invented), "{invented}");
+        // a drawing held over two kept pictures: invented only before the next drawing
+        let s = span(kept[0], kept[2], kept[1], Some(motion(6.0)));
+        for (t, want) in refreshes(s, kept[0], kept[2]) {
+            assert_eq!(
+                want == Want2x::Invented,
+                2 * (kept[2] - t) <= kept[2] - kept[1]
+            );
+        }
+    }
+
+    #[test]
+    fn rife2x_shows_the_invented_picture_only_when_wanted_adopted_and_the_rules_pair() {
+        let (late, ready) = (Want2x::Invented.settle(false).1, Want2x::Invented.settle(true).1);
+        assert!(late != ready);
+        assert!(shown_2x(Want2x::Stored(Kind::HoldCut), true, true) == (false, Kind::HoldCut));
+        assert!(shown_2x(Want2x::Invented, true, true) == (true, ready));
+        assert!(shown_2x(Want2x::Invented, false, true) == (false, late));
+        assert!(shown_2x(Want2x::Invented, true, false) == (false, late));
+    }
+
+    #[test]
+    fn a_processor_frame_is_uploaded_once_whoever_asks_first() {
+        let uploads = std::cell::Cell::new(0u32);
+        let upload = |tag: u32| {
+            uploads.set(uploads.get() + 1);
+            Ok::<_, ()>(tag)
+        };
+        let mut copies = VecDeque::new();
+        // The analysis uploads frame 7; the run on it reads that copy.
+        assert_eq!(copy_of(&mut copies, 7, || upload(70)), Ok(70));
+        assert_eq!(copy_of(&mut copies, 7, || upload(71)), Ok(70));
+        // The run asks first for frame 8; the analysis then reads the run's copy.
+        assert_eq!(copy_of(&mut copies, 8, || upload(80)), Ok(80));
+        assert_eq!(copy_of(&mut copies, 8, || upload(81)), Ok(80));
+        assert_eq!(uploads.get(), 2);
+        // A failed upload keeps nothing: the run does not start, a later ask uploads again.
+        assert_eq!(copy_of(&mut copies, 9, || Err::<u32, ()>(())), Err(()));
+        assert_eq!(copy_of(&mut copies, 9, || upload(90)), Ok(90));
+        // At most `COPIES` kept, the oldest dropped first.
+        for id in 10..20 {
+            copy_of(&mut copies, id, || upload(id as u32 * 10)).unwrap();
+        }
+        assert_eq!(copies.len(), COPIES);
+        assert_eq!(copies.front().map(|c| c.0), Some(12));
+    }
+
+    #[test]
+    fn at_a_frame_boundary_the_file_frame_on_screen_never_shows_another_pairs_picture() {
+        let (b, next_of_b) = (Some(2), Some(3));
+        // The frame before `b` on screen: the rule's pair is the scheduler's.
+        assert_eq!(pair_2x(Want2x::Invented, b, b), Want2x::Invented);
+        // `b` itself on screen while the instant is still before it: no ask, the file frame.
+        let early = pair_2x(Want2x::Invented, next_of_b, b);
+        assert_eq!(early, Want2x::Stored(Kind::Source));
+        assert_eq!(shown_2x(early, true, false), (false, Kind::Source));
+        assert_eq!(pair_2x(Want2x::Invented, None, None), Want2x::Stored(Kind::Source));
+        let stored = Want2x::Stored(Kind::HoldCut);
+        assert_eq!(pair_2x(stored, next_of_b, b), stored);
     }
 }

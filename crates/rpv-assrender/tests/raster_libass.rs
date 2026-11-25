@@ -214,6 +214,43 @@ fn dynamic_effects_match_libass() {
     total.print("dynamic effects");
 }
 
+/// `BorderStyle 3`: the opaque box behind the text, solid and half seen, with and without a
+/// shadow.
+#[test]
+fn opaque_boxes_and_bold_match_libass() {
+    let Some(oracle) = Oracle::build() else {
+        eprintln!("skipping: libass development files or a C compiler are not available");
+        return;
+    };
+    let cases = [
+        ("box-solid", "&H00000000", "&H00000000", "0", "3,10,0"),
+        ("box-half", "&H00402418", "&H80402418", "0", "3,10,0"),
+        ("box-shadow", "&H00000000", "&H80000000", "0", "3,6,4"),
+        ("box-colours", "&H80402418", "&H000000FF", "0", "3,10,0"),
+        ("box-colours-shadow", "&H80402418", "&H000000FF", "0", "3,10,6"),
+        ("box-no-border-shadow", "&H00402418", "&H000000FF", "0", "3,0,4"),
+        // Noto Sans is only a variable font here: bold must pick its "Bold" named instance.
+        ("outline-bold", "&H00000000", "&H80000000", "-1", "1,3,1.5"),
+    ];
+    let times = [1000];
+    let mut total = Stats::default();
+    for (name, outline, back, bold, widths) in cases {
+        let ass = format!("\u{feff}[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\nScaledBorderAndShadow: yes\nWrapStyle: 0\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,Noto Sans,61,&H00FFFFFF,&H000000FF,{outline},{back},{bold},0,0,0,100,100,0,0,{widths},2,192,192,90,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:04.00,Default,,0,0,0,,Mas se a CIA ficar com o assassino,\\Nesses casos vão ficar abertos\n");
+        let script = parse_script(&ass);
+        let mut renderer = Renderer::new(&script, FontSelector::new(&[], &script.fonts));
+        renderer.set_frame_size(WIDTH, HEIGHT, WIDTH, HEIGHT);
+        let stats = compare_script(&oracle, name, &ass, &[], &script, &mut renderer, &times, true);
+        stats.print(name);
+        assert!(
+            stats.within_percent() >= 99.0,
+            "{name}: only {:.3}% of pixels are within {TOLERANCE}/255",
+            stats.within_percent()
+        );
+        total.merge(&stats);
+    }
+    total.print("opaque boxes and bold");
+}
+
 #[test]
 #[ignore = "external corpus; see docs/testing-external-corpora.md"]
 fn real_episodes_match_libass() {
@@ -552,6 +589,17 @@ fn compare_script_at(
                 &image.mask,
                 image.color,
             );
+        }
+        if std::env::var_os("RPV_RASTER_DUMP").is_some() {
+            for (side, canvas) in [("libass", &theirs), ("ours", &ours)] {
+                let mut ppm = format!("P6\n{width} {height}\n255\n").into_bytes();
+                // Over a mid grey, so black and white ink both show.
+                for px in canvas.data.chunks_exact(4) {
+                    let a = 255 - u32::from(px[3]);
+                    ppm.extend(px[..3].iter().map(|&c| (u32::from(c) + 128 * a / 255) as u8));
+                }
+                fs::write(dir.join(format!("{time}-{side}.ppm")), ppm).unwrap();
+            }
         }
         let detail = theirs.compare(&ours);
         let cause = if detail.differing > 0 {

@@ -198,6 +198,24 @@ pub struct TextStyle {
     /// Optical size; `None` follows the text size, like CSS `font-optical-sizing: auto`.
     pub opsz: Option<f32>,
     pub color: u32,
+    /// A system family to set the text in (a subtitle look's name, a font of the list),
+    /// interned by [`family`]; `None` is the interface typeface.
+    pub family: Option<&'static str>,
+}
+
+/// `name` as a [`TextStyle::family`].
+///
+/// shortcut: names are kept for the life of the player, which sees at most the system's
+/// families and the looks' own; intern them per catalog if a long session ever grows it.
+pub fn family(name: &str) -> &'static str {
+    static NAMES: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+    let mut names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&known) = names.iter().find(|n| **n == name) {
+        return known;
+    }
+    let leaked: &'static str = Box::leak(name.to_owned().into_boxed_str());
+    names.push(leaked);
+    leaked
 }
 
 impl TextStyle {
@@ -208,6 +226,7 @@ impl TextStyle {
             italic: false,
             opsz: None,
             color,
+            family: None,
         }
     }
     pub const fn italic(mut self) -> Self {
@@ -218,70 +237,213 @@ impl TextStyle {
         self.opsz = Some(opsz);
         self
     }
+    /// The text in the system family `name` (see [`family`]).
+    pub fn in_family(mut self, name: &str) -> Self {
+        self.family = Some(family(name));
+        self
+    }
     fn key(&self) -> (bool, u32, u32) {
         let opsz = self.opsz.unwrap_or(self.size).clamp(6.0, 72.0);
         (self.italic, self.weight.to_bits(), opsz.to_bits())
     }
 }
 
-/// The interface typeface, with one rasterizer per variable instance in use.
+/// One rasterizer: the system face it comes from (`None` for the interface typeface), then
+/// italic, weight and optical size.
+type FaceKey = (Option<u32>, bool, u32, u32);
+
+/// The interface typeface, with one rasterizer per variable instance in use, and system faces
+/// for the characters it lacks (a Japanese or Chinese title).
 ///
 /// Every instance sets lining, tabular figures (`lnum`, `tnum`), like the mockup's
-/// `font-variant-numeric`, so a running clock does not shift.
+/// `font-variant-numeric`, so a running clock does not shift. A character no face covers is
+/// an empty space, never an error.
 pub struct Fonts {
-    roman: Vec<u8>,
-    italic: Vec<u8>,
-    faces: Vec<((bool, u32, u32), Font)>,
+    roman: std::sync::Arc<[u8]>,
+    italic: std::sync::Arc<[u8]>,
+    faces: Vec<(FaceKey, Font)>,
+    lang: super::text::UiLang,
+    /// The system's faces, read the first time a character falls back.
+    catalog: Option<rpv_text::catalog::Catalog>,
+    /// The system face chosen for each character that fell back; `None` when none covers it.
+    fallback: std::collections::HashMap<char, Option<rpv_text::catalog::FaceRef>>,
+    /// The face of each family a style names, by weight and italic; `None` when the system
+    /// lacks it.
+    families: std::collections::HashMap<(&'static str, u16, bool), Option<rpv_text::catalog::FaceRef>>,
 }
 
 impl Fonts {
     /// Uses `override_font` (the `--text-font` option) for every style when it can be read;
     /// otherwise the bundled Newsreader.
     pub fn new(override_font: Option<&Path>) -> Self {
-        if let Some(path) = override_font {
-            match std::fs::read(path) {
-                Ok(data) => {
-                    return Self {
-                        roman: data.clone(),
-                        italic: data,
-                        faces: Vec::new(),
-                    };
-                }
-                Err(e) => eprintln!("rpv: interface: {}: {e}", path.display()),
+        let (roman, italic) = match override_font.map(|path| (path, std::fs::read(path))) {
+            Some((_, Ok(data))) => {
+                let data: std::sync::Arc<[u8]> = data.into();
+                (data.clone(), data)
             }
-        }
+            Some((path, Err(e))) => {
+                eprintln!("rpv: interface: {}: {e}", path.display());
+                (NEWSREADER.into(), NEWSREADER_ITALIC.into())
+            }
+            None => (NEWSREADER.into(), NEWSREADER_ITALIC.into()),
+        };
         Self {
-            roman: NEWSREADER.to_vec(),
-            italic: NEWSREADER_ITALIC.to_vec(),
+            roman,
+            italic,
             faces: Vec::new(),
+            lang: super::text::UiLang::from_env(),
+            catalog: None,
+            fallback: Default::default(),
+            families: Default::default(),
         }
     }
+    /// The interface language, which orders the system faces a character falls back to.
+    pub fn set_lang(&mut self, lang: super::text::UiLang) {
+        if lang != self.lang {
+            self.lang = lang;
+            self.fallback.clear();
+        }
+    }
+    pub fn lang(&self) -> super::text::UiLang {
+        self.lang
+    }
     fn face(&mut self, style: &TextStyle) -> Result<usize, String> {
-        let key = style.key();
+        self.instance(style, None)
+    }
+    /// The rasterizer for `style` in the interface typeface, or in the system face `system`.
+    fn instance(
+        &mut self,
+        style: &TextStyle,
+        system: Option<&rpv_text::catalog::FaceRef>,
+    ) -> Result<usize, String> {
+        let (italic, weight, opsz) = style.key();
+        let key = (system.map(|f| f.order), italic, weight, opsz);
         if let Some(index) = self.faces.iter().position(|(k, _)| *k == key) {
             return Ok(index);
         }
-        let data = if style.italic {
-            &self.italic
-        } else {
-            &self.roman
+        let font = match system {
+            None if style.italic => Font::new(self.italic.clone())?,
+            None => Font::new(self.roman.clone())?,
+            Some(face) => {
+                // Instances of one file share its bytes (a CJK collection is 57 MB).
+                let shared = self
+                    .faces
+                    .iter()
+                    .find(|(k, _)| k.0 == Some(face.order))
+                    .map(|(_, f)| f.data());
+                let data = match shared {
+                    Some(data) => data,
+                    None => self
+                        .catalog
+                        .as_ref()
+                        .and_then(|c| c.face_data(face))
+                        .ok_or("system font unreadable")?,
+                };
+                Font::new_face(data, face.index)?
+            }
         };
-        let mut font = Font::new(data.clone())?;
-        font.set_variations(&[("wght", style.weight), ("opsz", f32::from_bits(key.2))]);
+        // A frame stacks the atlas of every face it uses, under 4096 rows: the page of
+        // subtitle looks uses dozens of faces, most for a word or two.
+        let mut font = font.with_atlas_rows(32);
+        // Axes a face lacks are ignored: a CJK face takes the weight, not the optical size.
+        font.set_variations(&[("wght", style.weight), ("opsz", f32::from_bits(opsz))]);
         font.set_features(&[(*b"lnum", 1), (*b"tnum", 1)]);
+        font.set_lossy(true);
         self.faces.push((key, font));
         Ok(self.faces.len() - 1)
     }
+    /// The system face for `c`: the language's CJK families first, then any face that covers
+    /// it.
+    fn system_face(&mut self, c: char, style: &TextStyle) -> Option<rpv_text::catalog::FaceRef> {
+        if let Some(found) = self.fallback.get(&c) {
+            return found.clone();
+        }
+        let catalog = self
+            .catalog
+            .get_or_insert_with(|| rpv_text::catalog::Catalog::discover(&[], None));
+        let weight = style.weight.round().clamp(100.0, 900.0) as u16;
+        // `select` takes any covering face when the family is missing: ask only for the
+        // families present, and keep a face only when it is the one asked for.
+        let found = self
+            .lang
+            .cjk_families()
+            .into_iter()
+            .filter(|family| catalog.has_family(family))
+            .find_map(|family| {
+                catalog
+                    .select(family, weight, style.italic, c)
+                    .filter(|f| f.family.eq_ignore_ascii_case(family))
+            })
+            .or_else(|| catalog.select("", weight, style.italic, c));
+        self.fallback.insert(c, found.clone());
+        found
+    }
+    /// The system face of the family `style` names, at its weight and slant.
+    fn family_face(&mut self, style: &TextStyle) -> Option<rpv_text::catalog::FaceRef> {
+        let family = style.family?;
+        let weight = style.weight.round().clamp(100.0, 900.0) as u16;
+        let key = (family, weight, style.italic);
+        if let Some(found) = self.families.get(&key) {
+            return found.clone();
+        }
+        let catalog = self
+            .catalog
+            .get_or_insert_with(|| rpv_text::catalog::Catalog::discover(&[], None));
+        // `select` takes any covering face when the family is missing: keep only its own.
+        let found = catalog
+            .select(family, weight, style.italic, 'a')
+            .filter(|f| f.family.eq_ignore_ascii_case(family));
+        self.families.insert(key, found.clone());
+        found
+    }
+    /// `text` cut into runs of one rasterizer each: the interface typeface (or the family the
+    /// style names), or a system face for the characters it lacks. Spaces stay in the run
+    /// they follow.
+    fn runs<'t>(
+        &mut self,
+        style: &TextStyle,
+        text: &'t str,
+    ) -> Result<Vec<(usize, &'t str)>, String> {
+        let own = match self.family_face(style) {
+            Some(face) => self.instance(style, Some(&face))?,
+            None => self.face(style)?,
+        };
+        // Each run's face and the byte it starts at.
+        let mut starts: Vec<(usize, usize)> = Vec::new();
+        for (i, c) in text.char_indices() {
+            let face = if c.is_whitespace() || c.is_control() {
+                starts.last().map_or(own, |r| r.0)
+            } else if self.faces[own].1.covers(c) {
+                own
+            } else {
+                match self.system_face(c, style) {
+                    Some(system) => self.instance(style, Some(&system))?,
+                    // Nothing covers it: the typeface lays it out as an empty space.
+                    None => own,
+                }
+            };
+            if starts.last().is_none_or(|r| r.0 != face) {
+                starts.push((face, i));
+            }
+        }
+        let ends = starts.iter().skip(1).map(|r| r.1).chain([text.len()]);
+        Ok(starts
+            .iter()
+            .zip(ends)
+            .map(|(&(face, start), end)| (face, &text[start..end]))
+            .collect())
+    }
     /// Advance width of `text`, in pixels.
     pub fn width(&mut self, style: &TextStyle, text: &str) -> Result<i32, String> {
-        let face = self.face(style)?;
-        Ok(self.faces[face].1.layout(text, style.size)?.width as i32)
+        Ok(self.advance(style, text, 0.0)?.abs().ceil() as i32)
     }
     /// Exact advance of `text` with `tracking` pixels added after every character, like CSS
     /// `letter-spacing`.
     pub fn advance(&mut self, style: &TextStyle, text: &str, tracking: f32) -> Result<f32, String> {
-        let face = self.face(style)?;
-        let advance = self.faces[face].1.layout(text, style.size)?.advance;
+        let mut advance = 0.0;
+        for (face, run) in self.runs(style, text)? {
+            advance += self.faces[face].1.layout(run, style.size)?.advance;
+        }
         Ok(advance + tracking * text.chars().count() as f32)
     }
 }
@@ -335,8 +497,24 @@ impl Canvas {
         x: i32,
         baseline: i32,
     ) -> Result<i32, String> {
-        let face = fonts.face(style)?;
+        let mut pen = 0.0;
+        for (face, run) in fonts.runs(style, text)? {
+            pen += self.run(fonts, face, style, run, x as f32 + pen, baseline)?;
+        }
+        Ok(pen.abs().ceil() as i32)
+    }
+    /// Sets `text` in one rasterizer with its pen at `x`; returns the exact advance.
+    fn run(
+        &mut self,
+        fonts: &mut Fonts,
+        face: usize,
+        style: &TextStyle,
+        text: &str,
+        x: f32,
+        baseline: i32,
+    ) -> Result<f32, String> {
         let layout = fonts.faces[face].1.layout(text, style.size)?;
+        let x = x.round() as i32;
         for q in layout.quads {
             self.items.push(Item::Glyph {
                 source: Source::Face(face),
@@ -352,7 +530,7 @@ impl Canvas {
                 ],
             });
         }
-        Ok(layout.width as i32)
+        Ok(layout.advance)
     }
     /// Like [`Canvas::text`], with `tracking` pixels after each character (CSS `letter-spacing`).
     pub fn tracked_text(
@@ -364,24 +542,29 @@ impl Canvas {
         baseline: i32,
         tracking: f32,
     ) -> Result<f32, String> {
+        let runs = fonts.runs(style, text)?;
         if tracking == 0.0 {
-            let face = fonts.face(style)?;
-            let advance = fonts.faces[face].1.layout(text, style.size)?.advance;
-            self.text(fonts, style, text, x.round() as i32, baseline)?;
-            return Ok(advance);
+            // The pen starts on a whole pixel, as a single `text` call puts it.
+            let mut pen = x.round();
+            for (face, run) in runs {
+                pen += self.run(fonts, face, style, run, pen, baseline)?;
+            }
+            return Ok(pen - x.round());
         }
-        // Each character where the shaped run puts it, kerning included, plus the tracking
-        // before it: the advance of the text up to and with it, less its own advance.
-        let face = fonts.face(style)?;
+        // Each character where its shaped run puts it, kerning included, plus the tracking
+        // before it: the advance of the run up to and with it, less its own advance.
         let mut pen = x;
-        for (n, (i, c)) in text.char_indices().enumerate() {
-            let end = i + c.len_utf8();
-            let font = &mut fonts.faces[face].1;
-            let own = font.layout(&text[i..end], style.size)?.advance;
-            let at = font.layout(&text[..end], style.size)?.advance - own;
-            pen = x + at + tracking * n as f32;
-            self.text(fonts, style, &text[i..end], pen.round() as i32, baseline)?;
-            pen += own + tracking;
+        for (face, run) in runs {
+            let start = pen;
+            for (n, (i, c)) in run.char_indices().enumerate() {
+                let end = i + c.len_utf8();
+                let font = &mut fonts.faces[face].1;
+                let own = font.layout(&run[i..end], style.size)?.advance;
+                let at = font.layout(&run[..end], style.size)?.advance - own;
+                let here = start + at + tracking * n as f32;
+                self.run(fonts, face, style, &run[i..end], here, baseline)?;
+                pen = here + own + tracking;
+            }
         }
         Ok(pen - x)
     }
@@ -487,7 +670,8 @@ impl Canvas {
             rows += height(source);
         }
         if rows > ATLAS_ROWS {
-            return Err("interface atlas exceeds 4096 rows".into());
+            let heights: Vec<u32> = sources.iter().map(height).collect();
+            return Err(format!("interface atlas exceeds 4096 rows: {heights:?}"));
         }
         let mut words =
             Vec::with_capacity(2 + 8 * self.items.len() + (rows * ATLAS_WIDTH) as usize);
@@ -855,5 +1039,58 @@ mod tests {
             .width(&style, "Realidade")
             .unwrap();
         assert_ne!(bundled, other);
+    }
+
+    fn glyphs(canvas: &Canvas) -> usize {
+        canvas
+            .items
+            .iter()
+            .filter(|i| matches!(i, Item::Glyph { .. }))
+            .count()
+    }
+
+    #[test]
+    fn japanese_and_chinese_titles_fall_back_to_their_system_face_by_language() {
+        use crate::ui::text::UiLang;
+        let style = TextStyle::new(44.0, 500.0, white(1.0));
+        for (lang, title, han, family) in [
+            (UiLang::Ja, "ぼくらの 18 · 現実", '現', "Noto Serif CJK JP"),
+            (UiLang::Zh, "我们的 18 · 现实", '现', "Noto Serif CJK SC"),
+        ] {
+            let mut fonts = Fonts::new(None);
+            fonts.set_lang(lang);
+            let mut canvas = Canvas::new(1280, 720);
+            let width = canvas.text(&mut fonts, &style, title, 10, 100).unwrap();
+            // Every character but the spaces drew ink, in the Latin face or the CJK one.
+            let inked = title.chars().filter(|c| !c.is_whitespace()).count();
+            assert_eq!(glyphs(&canvas), inked, "{title}");
+            assert_eq!(width, fonts.width(&style, title).unwrap(), "{title}");
+            assert_eq!(
+                fonts.fallback[&han].as_ref().map(|f| f.family.as_str()),
+                Some(family)
+            );
+            // The digits stay in Newsreader with its tabular figures.
+            assert!(fonts.faces.iter().any(|(k, _)| k.0.is_none()));
+            canvas.pack(&fonts).unwrap();
+            // Tracked text measures and draws the same advance across the runs.
+            let measured = fonts.advance(&style, title, 3.0).unwrap();
+            let drawn = Canvas::new(1280, 720)
+                .tracked_text(&mut fonts, &style, title, 10.0, 100, 3.0)
+                .unwrap();
+            assert!((measured - drawn).abs() < 0.01, "{measured} {drawn}");
+        }
+    }
+
+    #[test]
+    fn a_character_no_face_covers_is_an_empty_space_not_an_error() {
+        let style = TextStyle::new(44.0, 400.0, white(1.0));
+        let mut fonts = Fonts::new(None);
+        let mut canvas = Canvas::new(640, 360);
+        // A noncharacter: no font maps it.
+        let text = "A\u{FFFF}B";
+        let width = canvas.text(&mut fonts, &style, text, 0, 100).unwrap();
+        assert_eq!(glyphs(&canvas), 2);
+        assert!(width >= fonts.width(&style, "AB").unwrap());
+        canvas.pack(&fonts).unwrap();
     }
 }

@@ -11,6 +11,14 @@ pub struct Options {
     pub target: Target,
     pub deband: bool,
     pub clean: bool,
+    pub dering: bool,
+    pub denoise: bool,
+    /// The grain guard stage (`image-grain-guard`); the floor it uses is per file.
+    pub grain_guard: bool,
+    /// Edge-directed 2x luma enlargement before the scaler, where it applies.
+    pub edge_upscale: bool,
+    /// The neural stage key; what it does per picture is `neural::decide`.
+    pub neural: crate::neural::NeuralKey,
     pub grain: bool,
     pub chroma_guided: bool,
 }
@@ -20,6 +28,11 @@ impl Default for Options {
             target: Target::sdr(203.0),
             deband: false,
             clean: false,
+            dering: false,
+            denoise: false,
+            grain_guard: false,
+            edge_upscale: false,
+            neural: Default::default(),
             grain: false,
             chroma_guided: false,
         }
@@ -32,8 +45,66 @@ pub struct Key {
     pub settings: Settings,
     pub overlay: u64,
     pub grain: Vec<u8>,
+    /// The file has a measured grain model: the contour cleanup then limits itself to
+    /// -6/+2 codes. Per frame, so it lives here and not in `Settings`.
+    pub grain_model: bool,
+    /// The file's flat-area texture floor for the grain guard (zeros: none measured, or the
+    /// key is off). Per frame like the grain model, so a late scan redraws the picture.
+    pub grain_floor: [f64; 8],
+    /// The edge key is on (`Options::edge_upscale`).
+    pub edge_upscale: bool,
+    /// The file is a master enlarged before encoding (background scan). It arrives after
+    /// playback started, so it is set per frame like the grain model; the one change it can
+    /// cause in `settings` rebuilds the pipeline once.
+    pub upscaled_master: bool,
+}
+/// The edge stage runs on 4:2:0 SDR sources when the picture is enlarged at least 1.5x on both
+/// axes, or when the file is a marked upscaled master and the enlargement is at least 1.2x
+/// on both axes (a marked 1918x1036 file on a 1920x1080 screen stays on today's path).
+fn wants_edge(settings: &Settings, upscaled_master: bool) -> bool {
+    let (s, out) = (settings.source, settings.output);
+    let supported = s.subsampling == [1, 1]
+        && matches!(s.depth, 8 | 10)
+        && s.packing != Packing::Gbr
+        && !matches!(settings.color.transfer, 16 | 18);
+    let enlarged = out[0] > s.visible[0] && out[1] > s.visible[1];
+    let one_and_a_half = (0..2).all(|i| out[i] * 2 >= s.visible[i] * 3);
+    let one_and_a_fifth = (0..2).all(|i| out[i] * 5 >= s.visible[i] * 6);
+    supported && enlarged && (one_and_a_half || upscaled_master && one_and_a_fifth)
 }
 impl Key {
+    pub fn restrict_gentle_cleanup(&mut self, allowed: bool) {
+        if !allowed {
+            self.metadata.cleanup_codec = None;
+        }
+    }
+    /// The 2x picture did not fit: drop the stage and keep it off for this key.
+    pub fn forbid_edge(&mut self) {
+        self.edge_upscale = false;
+        self.settings.edge = false;
+    }
+    /// A network runs on this picture: the 1x network inside the restore stage, or with `double`
+    /// the 2x network, which takes the edge stage's place and geometry. Either way the network
+    /// wins over the edge stage; the edge stage's own key comes back when the network is off.
+    /// Only sources the stage handles qualify. Returns whether the network is on.
+    pub fn set_neural(&mut self, on: bool, double: bool) -> bool {
+        let s = self.settings.source;
+        self.settings.neural = on
+            && s.subsampling == [1, 1]
+            && matches!(s.depth, 8 | 10)
+            && s.packing != Packing::Gbr
+            && !matches!(self.settings.color.transfer, 16 | 18);
+        self.settings.edge = if self.settings.neural {
+            double
+        } else {
+            self.edge_upscale && wants_edge(&self.settings, self.upscaled_master)
+        };
+        self.settings.neural
+    }
+    pub fn set_upscaled_master(&mut self, marked: bool) {
+        self.upscaled_master = marked;
+        self.settings.edge = self.edge_upscale && wants_edge(&self.settings, marked);
+    }
     pub fn set_grain(
         &mut self,
         model: Option<&rpv_image::restore::grain::Model>,
@@ -213,15 +284,21 @@ pub fn request_with(
     } else {
         203.0
     };
-    let scale = (f64::from(canvas[0]) / f64::from(visible[0]))
-        .min(f64::from(canvas[1]) / f64::from(visible[1]));
-    let output = visible.map(|n| (f64::from(n) * scale).round() as u32);
-    let origin = [(canvas[0] - output[0]) / 2, (canvas[1] - output[1]) / 2];
-    Ok(Key {
+    // A declared shape scales the two axes by different ratios; the plan and its scaler
+    // take each axis on its own (weights, polar centres, edge and network triggers).
+    let [x, y, w, h] = crate::display_shape::rect(canvas, visible, metadata.display_shape);
+    let output = [w as u32, h as u32];
+    let origin = [x as u32, y as u32];
+    let full_hd = u64::from(source.extent[0]) * u64::from(source.extent[1]) <= 1920 * 1088;
+    let mut key = Key {
         picture: frame.identity(),
         metadata,
         overlay,
         grain: Vec::new(),
+        grain_model: false,
+        grain_floor: [0.0; 8],
+        edge_upscale: options.edge_upscale,
+        upscaled_master: false,
         settings: Settings {
             source,
             output,
@@ -244,22 +321,34 @@ pub fn request_with(
                 ..Default::default()
             },
             clean: options.clean,
+            dering: options.dering,
+            // Measured on the card (16/11): with both, a 4K picture costs 19.6 ms against 4.8 at
+            // 1080p and the whole player loses its cadence, so above 1080p they stay off.
+            denoise: options.denoise && full_hd,
+            guard: options.grain_guard && full_hd,
+            edge: false,
+            neural: false,
             chroma_guided: options.chroma_guided,
             // As the mpv reference (--hdr-compute-peak=no): the static
             // metadata, or the nominal fallback, sets the source peak.
             measure_peak: false,
         },
-    })
+    };
+    key.set_upscaled_master(false);
+    Ok(key)
 }
 #[cfg(test)]
 mod tests {
     use super::*;
     use rpv_core::{ColorInfo, Plane, VideoFrameParts};
     fn frame(format: PixelFormat) -> VideoFrame {
+        sized(format, [3, 3])
+    }
+    fn sized(format: PixelFormat, [width, height]: [u32; 2]) -> VideoFrame {
         VideoFrame::new(VideoFrameParts {
             pts: 0,
-            width: 3,
-            height: 3,
+            width,
+            height,
             format,
             color: ColorInfo {
                 matrix: 1,
@@ -269,6 +358,148 @@ mod tests {
             },
             planes: vec![],
         })
+    }
+    #[test]
+    fn changing_cleanup_scope_redraws_a_held_picture_without_rebuilding() {
+        use rpv_core::video_metadata::CleanupCodec;
+        let mut decoded = sized(PixelFormat::Yuv420p, [704, 480]);
+        decoded.set_cleanup_codec(Some(CleanupCodec::H264));
+        let frame = Frame::Cpu(decoded);
+        let mut off = request(&frame, [2560, 1440], 0).unwrap();
+        off.restrict_gentle_cleanup(true);
+        assert_eq!(off.metadata.cleanup_codec, Some(CleanupCodec::H264));
+        let mut on = request(&frame, [2560, 1440], 0).unwrap();
+        on.restrict_gentle_cleanup(false);
+        assert_eq!(on.metadata.cleanup_codec, None);
+        assert!(!on.requires_pipeline(&off.settings));
+
+        let mut cache = Cache::default();
+        cache.submitted(off.clone());
+        assert!(cache.needs_redraw(&on));
+        cache.submitted(on.clone());
+        assert!(!cache.needs_redraw(&on));
+        assert!(cache.needs_redraw(&off));
+    }
+    #[test]
+    fn noise_reducer_and_grain_guard_stay_off_above_1080p() {
+        let on = Options {
+            denoise: true,
+            grain_guard: true,
+            ..Default::default()
+        };
+        for (size, expected) in [
+            ([1920, 1080], true),
+            ([1920, 1088], true),
+            ([3840, 2160], false),
+        ] {
+            let f = Frame::Cpu(sized(PixelFormat::Yuv420p, size));
+            let key = request_with(&f, size, 0, on).unwrap();
+            assert_eq!(
+                (key.settings.denoise, key.settings.guard),
+                (expected, expected)
+            );
+        }
+    }
+    #[test]
+    fn a_declared_shape_scales_each_axis_on_its_own() {
+        use rpv_image_vk::graph::Plan;
+        // Texhnolyze 01: 704x480 stored, 853:480 declared, on 2560x1440.
+        let mut texhnolyze = sized(PixelFormat::Yuv420p, [704, 480]);
+        texhnolyze.set_display_shape(Some([853, 480]));
+        let f = Frame::Cpu(texhnolyze);
+        let key = request(&f, [2560, 1440], 0).unwrap();
+        assert_eq!(key.settings.source.visible, [704, 480]);
+        assert_eq!(
+            (key.settings.output, key.settings.origin),
+            ([2559, 1440], [0, 0])
+        );
+        // 3.64 across, 3.0 down: one polar pass from the stored pixels.
+        let plan = Plan::new(key.settings.clone(), 0).unwrap();
+        assert!(plan.polar_scale());
+        assert_eq!(plan.scaler_source(), [704, 480]);
+        // With the edge stage, 1.82 and 1.5 from the doubled picture.
+        let on = Options {
+            edge_upscale: true,
+            ..Options::default()
+        };
+        let key = request_with(&f, [2560, 1440], 0, on).unwrap();
+        assert!(key.settings.edge);
+        let plan = Plan::new(key.settings.clone(), 0).unwrap();
+        assert!(plan.polar_scale());
+        assert_eq!(plan.scaler_source(), [1408, 960]);
+        // Narrower on one axis, equal on the other: the separable path takes it.
+        let mut wide = sized(PixelFormat::Yuv420p, [1920, 1080]);
+        wide.set_display_shape(Some([4, 3]));
+        let key = request(&Frame::Cpu(wide), [1440, 1080], 0).unwrap();
+        assert_eq!(
+            (key.settings.output, key.settings.origin),
+            ([1440, 1080], [0, 0])
+        );
+        assert!(!Plan::new(key.settings.clone(), 0).unwrap().polar_scale());
+        // Square pixels keep today's rectangle.
+        let square = Frame::Cpu(sized(PixelFormat::Yuv420p, [704, 480]));
+        let key = request(&square, [2560, 1440], 0).unwrap();
+        assert_eq!(
+            (key.settings.output, key.settings.origin),
+            ([2112, 1440], [224, 0])
+        );
+    }
+    #[test]
+    fn edge_stage_follows_key_enlargement_hdr_and_the_upscaled_master_mark() {
+        let f = Frame::Cpu(frame(PixelFormat::Yuv420p));
+        let on = Options {
+            edge_upscale: true,
+            ..Options::default()
+        };
+        // Key off: never, whatever the mark says.
+        let mut key = request(&f, [64, 64], 0).unwrap();
+        key.set_upscaled_master(true);
+        assert!(!key.settings.edge);
+        // Key on, 3 to 64: far above 1.5x.
+        let mut key = request_with(&f, [64, 64], 0, on).unwrap();
+        assert!(key.settings.edge);
+        // HDR transfer: off.
+        key.settings.color.transfer = 16;
+        key.set_upscaled_master(false);
+        assert!(!key.settings.edge);
+        key.settings.color.transfer = 1;
+        key.set_upscaled_master(false);
+        assert!(key.settings.edge);
+        // 3 to 4 is under 1.5x: only the mark turns it on, and that rebuilds once.
+        let mut key = request_with(&f, [4, 4], 0, on).unwrap();
+        assert!(!key.settings.edge);
+        let before = key.settings.clone();
+        key.set_upscaled_master(true);
+        assert!(key.settings.edge && key.requires_pipeline(&before));
+        key.set_upscaled_master(false);
+        assert!(!key.settings.edge);
+        // The mark alone needs at least 1.2x on both axes: 1918x1036 on 1920x1080 stays off,
+        // 1600x900 on 1920x1080 (exactly 1.2x) turns on, one pixel less does not.
+        let mut key = request_with(&f, [4, 4], 0, on).unwrap();
+        for (visible, out, wanted) in [
+            ([1918, 1036], [1920, 1080], false),
+            ([1600, 900], [1920, 1080], true),
+            ([1601, 900], [1920, 1080], false),
+            ([1600, 901], [1920, 1080], false),
+            ([1280, 720], [1920, 1080], true),
+        ] {
+            key.settings.source.visible = visible;
+            key.settings.output = out;
+            key.set_upscaled_master(true);
+            assert_eq!(key.settings.edge, wanted, "{visible:?} to {out:?}");
+            // Without the mark only the 1.5x rule applies (1280x720 to 1920x1080 is 1.5x).
+            key.set_upscaled_master(false);
+            assert_eq!(key.settings.edge, visible == [1280, 720]);
+        }
+        // A marked file that is not enlarged stays off (3 to 3).
+        let mut key = request_with(&f, [3, 3], 0, on).unwrap();
+        key.set_upscaled_master(true);
+        assert!(!key.settings.edge);
+        // The budget refusal switches it off for good.
+        let mut key = request_with(&f, [64, 64], 0, on).unwrap();
+        key.forbid_edge();
+        key.set_upscaled_master(true);
+        assert!(!key.settings.edge);
     }
     #[test]
     fn measured_grain_changes_cache_without_rebuilding_and_respects_stream_hdr_and_formats() {
@@ -414,6 +645,34 @@ mod tests {
         assert!(canonical(&f).is_err());
     }
     #[test]
+    fn neural_stays_off_unless_asked_wins_over_the_edge_stage_and_skips_unsupported_sources() {
+        let f = Frame::Cpu(frame(PixelFormat::Yuv420p));
+        let key = request(&f, [2560, 1440], 1).unwrap();
+        let mut off = key.clone();
+        assert!(!off.settings.neural && !off.set_neural(false, false));
+        assert_eq!(off, key, "off leaves the key as it was");
+        let mut on = key.clone();
+        on.settings.edge = true;
+        // The 1x network beats the edge stage; the 2x network takes over its geometry.
+        assert!(on.set_neural(true, false) && !on.settings.edge);
+        let mut twice = key.clone();
+        twice.settings.edge = false;
+        assert!(twice.set_neural(true, true) && twice.settings.edge && twice.settings.neural);
+        // Turning the network off hands the edge stage back to its own key.
+        let mut back = key.clone();
+        back.edge_upscale = true;
+        back.set_upscaled_master(false);
+        let edge_alone = back.settings.edge;
+        assert!(back.set_neural(true, false) && !back.settings.edge);
+        assert!(!back.set_neural(false, false) && back.settings.edge == edge_alone);
+        let mut hdr = key.clone();
+        hdr.settings.color.transfer = 16;
+        assert!(!hdr.set_neural(true, true) && !hdr.settings.edge);
+        let mut planar = key;
+        planar.settings.source.subsampling = [0, 0];
+        assert!(!planar.set_neural(true, false));
+    }
+    #[test]
     fn cache_includes_picture_metadata_canvas_and_overlay_and_commits_only_on_submit() {
         let f = Frame::Cpu(frame(PixelFormat::Yuv420p));
         let key = request(&f, [2560, 1440], 1).unwrap();
@@ -461,5 +720,43 @@ mod tests {
         assert!(cache.needs_redraw(&after));
         assert!(!after.requires_pipeline(&before.settings));
         assert_eq!(after.metadata.quantizer, metadata.quantizer);
+    }
+    #[test]
+    fn a_picture_stored_like_its_source_shares_the_pipeline_and_a_new_stream_does_not() {
+        // The geometry `request_with` takes from a card-decoded 1080-line H.264 picture: stored
+        // 1088 lines tall. That the motion module's pictures are stored like their sources is
+        // `motion_gpu`'s `pictures_made_from_decoded_ones_are_stored_like_them`.
+        let stored = |visible: [u32; 2], extent: [u32; 2], crop: [u32; 2]| {
+            let mut key = request(
+                &Frame::Cpu(sized(PixelFormat::Nv12, visible)),
+                [2560, 1440],
+                0,
+            )
+            .unwrap();
+            key.settings.source.extent = extent;
+            key.settings.source.crop = crop;
+            key
+        };
+        for (visible, extent) in [
+            ([1920, 1080], [1920, 1088]),
+            ([1440, 1080], [1440, 1088]),
+            ([1920, 1080], [1920, 1080]),
+            ([1280, 720], [1280, 720]),
+        ] {
+            let decoded = stored(visible, extent, [0, 0]);
+            let between = stored(visible, extent, [0, 0]);
+            assert!(!between.requires_pipeline(&decoded.settings), "{visible:?}");
+            assert!(!decoded.requires_pipeline(&between.settings), "{visible:?}");
+        }
+        let decoded = stored([1920, 1080], [1920, 1088], [0, 0]);
+        // Stored at its own extent, as the in-between pictures were: rebuilt at every switch.
+        assert!(stored([1920, 1080], [1920, 1080], [0, 0]).requires_pipeline(&decoded.settings));
+        // A real change of the stream still rebuilds: size, crop, format.
+        assert!(stored([1440, 1080], [1440, 1088], [0, 0]).requires_pipeline(&decoded.settings));
+        assert!(stored([1920, 1072], [1920, 1088], [0, 8]).requires_pipeline(&decoded.settings));
+        let mut ten = stored([1920, 1080], [1920, 1088], [0, 0]);
+        ten.settings.source.packing = Packing::P010;
+        ten.settings.source.depth = 10;
+        assert!(ten.requires_pipeline(&decoded.settings));
     }
 }

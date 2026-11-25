@@ -19,8 +19,18 @@ use std::{
 
 #[path = "restore/captures.rs"]
 mod captures;
+#[path = "restore/contour.rs"]
+mod contour;
+#[path = "restore/denoise.rs"]
+mod denoise;
+#[path = "restore/edge.rs"]
+mod edge;
+#[path = "restore/guard.rs"]
+mod guard;
 #[path = "restore/legacy.rs"]
 mod legacy;
+#[path = "restore/neural.rs"]
+mod neural;
 #[path = "restore/proofs.rs"]
 mod proofs;
 
@@ -74,6 +84,8 @@ struct Device {
     debug: ash::ext::debug_utils::Instance,
     messenger: vk::DebugUtilsMessengerEXT,
     errors: Arc<AtomicUsize>,
+    /// shaderInt8 and shaderIntegerDotProduct were enabled (the network's int8 path).
+    int8: bool,
 }
 // This oracle owns the device until every pipeline and submission is retired.
 unsafe impl DeviceOwner for Device {
@@ -98,6 +110,9 @@ unsafe impl DeviceOwner for Device {
                 .get_physical_device_properties(self.physical)
                 .limits
         }
+    }
+    fn int8_dot_enabled(&self) -> bool {
+        self.int8
     }
     fn check(&self) -> rpv_image_vk::Result<()> {
         if self.errors.load(Ordering::SeqCst) == 0 {
@@ -151,8 +166,12 @@ impl Device {
                 .unwrap()
                 .into_iter()
                 .find(|p| {
-                    instance.get_physical_device_properties(*p).device_type
-                        == vk::PhysicalDeviceType::DISCRETE_GPU
+                    // RPV_RESTORE_CPU_DEVICE: a software renderer checks the picture (never the
+                    // cost) while the card is busy; run it through the CPU guard.
+                    let kind = instance.get_physical_device_properties(*p).device_type;
+                    kind == vk::PhysicalDeviceType::DISCRETE_GPU
+                        || (kind == vk::PhysicalDeviceType::CPU
+                            && std::env::var_os("RPV_RESTORE_CPU_DEVICE").is_some())
                 })
                 .unwrap();
             let family = instance
@@ -160,7 +179,19 @@ impl Device {
                 .iter()
                 .position(|q| q.queue_flags.contains(vk::QueueFlags::COMPUTE))
                 .unwrap() as u32;
-            let mut features = vk::PhysicalDeviceVulkan13Features::default().synchronization2(true);
+            let mut have12 = vk::PhysicalDeviceVulkan12Features::default();
+            let mut have13 = vk::PhysicalDeviceVulkan13Features::default();
+            instance.get_physical_device_features2(
+                physical,
+                &mut vk::PhysicalDeviceFeatures2::default()
+                    .push(&mut have12)
+                    .push(&mut have13),
+            );
+            let int8 = have12.shader_int8 != 0 && have13.shader_integer_dot_product != 0;
+            let mut features = vk::PhysicalDeviceVulkan13Features::default()
+                .synchronization2(true)
+                .shader_integer_dot_product(int8);
+            let mut features12 = vk::PhysicalDeviceVulkan12Features::default().shader_int8(int8);
             let device = instance
                 .create_device(
                     physical,
@@ -168,7 +199,8 @@ impl Device {
                         .queue_create_infos(&[vk::DeviceQueueCreateInfo::default()
                             .queue_family_index(family)
                             .queue_priorities(&[1.0])])
-                        .push(&mut features),
+                        .push(&mut features)
+                        .push(&mut features12),
                     None,
                 )
                 .unwrap();
@@ -181,6 +213,7 @@ impl Device {
                 debug,
                 messenger,
                 errors,
+                int8,
             })
         }
     }
@@ -529,6 +562,11 @@ fn settings(extent: [u32; 2], depth: u8, on: bool) -> Settings {
             ..Default::default()
         },
         clean: false,
+        dering: false,
+        denoise: false,
+        guard: false,
+        edge: false,
+        neural: false,
         chroma_guided: false,
         measure_peak: false,
     }
@@ -606,6 +644,19 @@ fn run_grained(
     quantizer: Option<restore::level::Quantizer>,
     grain: (Option<&restore::grain::Model>, bool),
 ) -> (Option<Vec<u32>>, Vec<u8>, Vec<u8>) {
+    run_floored(ctx, s, bytes, seed, native, quantizer, grain, &[0.0; 8])
+}
+#[allow(clippy::too_many_arguments)]
+fn run_floored(
+    ctx: Arc<Device>,
+    s: Settings,
+    bytes: &[u8],
+    seed: u64,
+    native: bool,
+    quantizer: Option<restore::level::Quantizer>,
+    grain: (Option<&restore::grain::Model>, bool),
+    floor: &[f64; 8],
+) -> (Option<Vec<u32>>, Vec<u8>, Vec<u8>) {
     let (model, stream_grain) = grain;
     let images = if native {
         upload(ctx.clone(), bytes, s.source.depth, s.source.extent)
@@ -635,8 +686,9 @@ fn run_grained(
     }
     assert_eq!(p.compression_strength(), 0.0);
     let allocation = p.allocated_bytes();
+    p.set_guard_floor(floor);
     unsafe {
-        p.prepare_frame(Input::Retained, seed, quantizer, 0.0)
+        p.prepare_frame(Input::Retained, seed, quantizer, 0.0, model.is_some())
             .unwrap();
     }
     unsafe {
@@ -647,7 +699,8 @@ fn run_grained(
     let compact = p
         .restored_buffer()
         .filter(|_| {
-            s.source.visible == s.output && (s.deband.enabled || (s.clean && strength > 0.0))
+            s.source.visible == s.output
+                && (s.deband.enabled || s.dering || s.denoise || (s.clean && strength > 0.0))
         })
         .map(|(_, size)| Buffer::new(ctx.clone(), size));
     assert_eq!(p.settings(), &s);
@@ -709,7 +762,7 @@ fn run_grained(
     let restored = read_compact();
     let encoded = output.bytes();
     unsafe {
-        p.prepare_frame(Input::Retained, seed, quantizer, 10.0)
+        p.prepare_frame(Input::Retained, seed, quantizer, 10.0, model.is_some())
             .unwrap();
     }
     assert_eq!(p.compression_strength(), strength);

@@ -1,7 +1,11 @@
 //! Bounded, CPU-only image references and GPU parameter generation.
 pub mod av1_grain;
 pub mod color;
+pub mod content;
+pub mod descale;
+pub mod edi;
 pub mod filter;
+pub mod master;
 pub mod metadata;
 pub mod noise;
 pub mod restore;

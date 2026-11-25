@@ -164,9 +164,73 @@ pub fn native_fma(words: &[u32]) -> Vec<u32> {
     output.extend(operations.into_iter().flatten());
     output
 }
+/// The production shader for the noise-reducer and grain-guard stages (modes 11, 12 and 17): the same text
+/// plus the denoise module, with the restore entry also taking those modes. Every other
+/// mode is built from the unmodified text, so its code is byte-for-byte what it was.
+pub fn with_denoise(production: &str) -> String {
+    let entry =
+        "if dispatch.mode==8u||dispatch.mode==9u||dispatch.mode==10u {restore_planes(at);return;}";
+    assert_eq!(production.matches(entry).count(), 1);
+    format!(
+        "{}\n{}",
+        production.replace(
+            entry,
+            &format!("if dispatch.mode>=11u {{restore_extra_planes(at);return;}}\n {entry}"),
+        ),
+        include_str!("src/denoise.wgsl"),
+    )
+}
+/// The production shader for the network stage (modes 15 and 16): the same text plus the neural
+/// module, with the entry also taking those modes. Every other mode is built from the unmodified
+/// text, so its code is byte-for-byte what it was.
+pub fn with_neural(production: &str) -> String {
+    let entry =
+        "if dispatch.mode==8u||dispatch.mode==9u||dispatch.mode==10u {restore_planes(at);return;}";
+    assert_eq!(production.matches(entry).count(), 1);
+    format!(
+        "{}\n{}",
+        production.replace(
+            entry,
+            &format!(
+                "if dispatch.mode==15u {{neural_pre(at);return;}}\n if dispatch.mode==16u {{neural_post(at);return;}}\n {entry}"
+            ),
+        ),
+        include_str!("src/neural.wgsl"),
+    )
+}
+/// The 2x network's conversion: `with_neural(with_edge(production))` with mode 14 taking the
+/// network's picture instead of the edge stage's. Only the `production-neural-convert-*` shaders
+/// are built from it; the edge and network shaders keep their own text.
+pub fn with_neural_upscale(neural_and_edge: &str) -> String {
+    let entry = "if dispatch.mode==14u {edge_convert(at);return;}";
+    assert_eq!(neural_and_edge.matches(entry).count(), 1);
+    format!(
+        "{}\n{}",
+        neural_and_edge.replace(entry, "if dispatch.mode==14u {neural_convert(at);return;}"),
+        include_str!("src/neural_upscale.wgsl"),
+    )
+}
+/// The production shader for the edge-directed stage (modes 13 and 14): the same text plus the
+/// edge module, with the entry also taking those modes. Every other mode is built from the
+/// unmodified text, so its code is byte-for-byte what it was.
+pub fn with_edge(production: &str) -> String {
+    let entry =
+        "if dispatch.mode==8u||dispatch.mode==9u||dispatch.mode==10u {restore_planes(at);return;}";
+    assert_eq!(production.matches(entry).count(), 1);
+    format!(
+        "{}\n{}",
+        production.replace(
+            entry,
+            &format!(
+                "if dispatch.mode==13u {{edge_luma(at);return;}}\n if dispatch.mode==14u {{edge_convert(at);return;}}\n {entry}"
+            ),
+        ),
+        include_str!("src/edge.wgsl"),
+    )
+}
 /// Freeze immutable pass/transfer selectors before the driver allocates registers.
 pub fn specialized(source: &str, mode: u32, transfer: u32) -> String {
-    assert!(mode < 10);
+    assert!(mode < 18);
     assert!([1, 4, 5, 6, 8, 13, 14, 15, 16, 18].contains(&transfer));
     let source = source
         .replace("dispatch.mode", &format!("{mode}u"))
@@ -489,6 +553,101 @@ mod tests {
                 .validate(&module)
                 .unwrap();
             }
+        }
+    }
+    #[test]
+    fn noise_reducer_modes_are_constants_and_no_other_mode_sees_their_code() {
+        let source = production(
+            include_str!("src/kernels.wgsl"),
+            include_str!("src/production.wgsl"),
+        );
+        let extra = with_denoise(&source);
+        for mode in 0..11 {
+            let frozen = specialized(&source, mode, 1);
+            assert!(!frozen.contains("denoise") && !frozen.contains("restore_extra_planes"));
+            assert!(!frozen.contains("guard"));
+        }
+        for mode in [11, 12, 17] {
+            let frozen = specialized(&extra, mode, 1).replace("FORMAT", "rgba32float");
+            assert!(!frozen.contains("dispatch.mode"));
+            assert!(frozen.contains("restore_extra_planes(at)"));
+            let module = naga::front::wgsl::parse_str(&frozen).unwrap();
+            naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::all(),
+            )
+            .validate(&module)
+            .unwrap();
+        }
+    }
+    #[test]
+    fn edge_modes_are_constants_and_no_other_mode_sees_their_code() {
+        let source = production(
+            include_str!("src/kernels.wgsl"),
+            include_str!("src/production.wgsl"),
+        );
+        let extra = with_edge(&source);
+        for mode in 0..13 {
+            let frozen = specialized(&source, mode, 1);
+            assert!(!frozen.contains("edge_luma") && !frozen.contains("edge_convert"));
+        }
+        for (mode, entry) in [(13, "edge_luma(at)"), (14, "edge_convert(at)")] {
+            let frozen = specialized(&extra, mode, 1).replace("FORMAT", "rgba32float");
+            assert!(!frozen.contains("dispatch.mode"));
+            assert!(frozen.contains(entry));
+            let module = naga::front::wgsl::parse_str(&frozen).unwrap();
+            naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::all(),
+            )
+            .validate(&module)
+            .unwrap();
+        }
+    }
+    #[test]
+    fn neural_modes_are_constants_and_no_other_mode_sees_their_code() {
+        let source = production(
+            include_str!("src/kernels.wgsl"),
+            include_str!("src/production.wgsl"),
+        );
+        let extra = with_neural(&source);
+        for mode in 0..15 {
+            let frozen = specialized(&source, mode, 1);
+            assert!(!frozen.contains("neural_") && !frozen.contains("nn_in"));
+        }
+        for (mode, entry) in [(15, "neural_pre(at)"), (16, "neural_post(at)")] {
+            let frozen = specialized(&extra, mode, 1).replace("FORMAT", "rgba32float");
+            assert!(!frozen.contains("dispatch.mode"));
+            assert!(frozen.contains(entry));
+            let module = naga::front::wgsl::parse_str(&frozen).unwrap();
+            naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::all(),
+            )
+            .validate(&module)
+            .unwrap();
+        }
+    }
+    #[test]
+    fn the_2x_conversion_is_its_own_text_and_the_edge_text_never_sees_it() {
+        let source = production(
+            include_str!("src/kernels.wgsl"),
+            include_str!("src/production.wgsl"),
+        );
+        let edge = with_edge(&source);
+        let upscale = with_neural_upscale(&with_neural(&edge));
+        for transfer in [1, 4, 5, 6, 8, 13, 14, 15] {
+            let own = specialized(&edge, 14, transfer);
+            assert!(own.contains("edge_convert(at)") && !own.contains("neural_"));
+            let frozen = specialized(&upscale, 14, transfer).replace("FORMAT", "rgba32float");
+            assert!(frozen.contains("neural_convert(at)") && !frozen.contains("{edge_convert(at)"));
+            let module = naga::front::wgsl::parse_str(&frozen).unwrap();
+            naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::all(),
+            )
+            .validate(&module)
+            .unwrap();
         }
     }
     #[test]

@@ -849,7 +849,7 @@ fn f3_pan_renders() {
     let size = w * h * 3; // 10-bit 4:2:0: 1.5 samples per pixel, 2 bytes each
     let full = 1023.0;
     let mut motion = Motion::new(&ctx, w as u32, h as u32, 41_708_333).unwrap();
-    motion.prepare(true, true).unwrap();
+    motion.prepare(true, None).unwrap();
     let cpu = |n: usize, bytes: &[u8]| {
         use rpv_core::{PixelFormat, Plane, VideoFrame, VideoFrameParts};
         let (y, uv) = bytes.split_at(w * h * 2);
@@ -1038,7 +1038,7 @@ fn chroma_follows_a_subpixel_correction() {
         })
     };
     let mut motion = Motion::new(&ctx, w as u32, h as u32, 41_708_333).unwrap();
-    motion.prepare(true, true).unwrap();
+    motion.prepare(true, None).unwrap();
     let a = motion.upload(&frame(0)).unwrap();
     let b = motion.upload(&frame(1)).unwrap();
     let pair = motion.analyze(&a, &b).unwrap();
@@ -1425,6 +1425,81 @@ fn blend_of_a_uniform_pan_is_the_centre() {
     }
 }
 
+/// A card-decoded 1080-line H.264 picture is stored 1088 lines tall. The in-between and blended
+/// pictures made from it are stored the same way (the image chain then takes both with one
+/// geometry), their visible pixels are those made from the same pictures at their own extent,
+/// and their padding repeats the last visible row of each plane.
+#[test]
+#[ignore = "Vulkan video, flow accelerator and Pedro's media; run under the GPU guard"]
+fn pictures_made_from_decoded_ones_are_stored_like_them() {
+    let claymore = "/media/Backup HD/Animes/Claymore 1080p BluRay FLAC2.0 x264-Space_Heaven \
+                    DUAL-Yatogam1/Claymore - 01 [BD 1080p DUAL].mkv";
+    let path = excerpt("claymore01-600-1.mkv", claymore, "600", "1");
+    let ctx = Arc::new(DeviceContext::headless().unwrap());
+    let frames = decode(&path, &ctx);
+    let (a, b) = (&frames[10], &frames[11]);
+    assert_eq!(
+        [a.width, a.height, a.crop[0], a.crop[1]],
+        [1920, 1080, 0, 0]
+    );
+    assert_eq!(a.extent(), [1920, 1088]);
+    let mut motion = Motion::new(&ctx, 1920, 1080, 33_366_667).unwrap();
+    motion.prepare(false, Some(a.extent())).unwrap();
+    let pair = motion.analyze(a, b).unwrap();
+    let synth = motion
+        .synth(&pair, a, b, a, b, 0.5, [0.0; 2], false)
+        .unwrap();
+    let blend = motion.blend(a, &[(b, [1.5, -0.5], 1.0)]).unwrap();
+    // The same pictures at their own extent: how every in-between was stored before.
+    let (ua, ub) = (
+        motion.upload(&a.download()).unwrap(),
+        motion.upload(&b.download()).unwrap(),
+    );
+    assert_eq!(ua.extent(), [1920, 1080]);
+    let own_pair = motion.analyze(&ua, &ub).unwrap();
+    let own_synth = motion
+        .synth(&own_pair, &ua, &ub, &ua, &ub, 0.5, [0.0; 2], false)
+        .unwrap();
+    let own_blend = motion.blend(&ua, &[(&ub, [1.5, -0.5], 1.0)]).unwrap();
+    for (name, out, own) in [("synth", &synth, &own_synth), ("blend", &blend, &own_blend)] {
+        assert_eq!(out.extent(), a.extent(), "{name}");
+        assert_eq!(own.extent(), [1920, 1080], "{name}");
+        if name == "blend" {
+            assert_eq!(digest(out), digest(own), "{name}: visible pixels");
+        } else {
+            // Analysis reads the decoded and the uploaded pictures a little differently (it did
+            // before this change too), so the in-between is held to the file's usual tolerance.
+            let (o, m) = (levels(out), levels(own));
+            for (k, margin) in [(0usize, 12usize), (1, 6), (2, 6)] {
+                let pw = if k == 0 { 1920 } else { 960 };
+                let ph = o[k].len() / pw;
+                let mut worst = 0.0f32;
+                for y in margin..ph - margin {
+                    for x in margin..pw - margin {
+                        worst = worst.max((o[k][y * pw + x] - m[k][y * pw + x]).abs());
+                    }
+                }
+                println!("synth plane {k}: worst {worst:.3} levels from the own-extent one");
+                assert!(worst <= 1.0, "synth plane {k}: {worst} levels");
+            }
+        }
+        let mut whole = out.clone();
+        [whole.width, whole.height] = out.extent();
+        let v = whole.download();
+        for (k, rows) in [(0usize, 1080..1088), (1, 540..544), (2, 540..544)] {
+            let p = &v.planes[k];
+            let last = &p.data[(rows.start - 1) * p.stride..rows.start * p.stride];
+            for y in rows {
+                assert_eq!(
+                    &p.data[y * p.stride..(y + 1) * p.stride],
+                    last,
+                    "{name} plane {k} row {y}"
+                );
+            }
+        }
+    }
+}
+
 /// Cost of the blend at 1080p with four neighbours, fractional offsets (the Lanczos path).
 #[test]
 #[ignore = "Vulkan device; run under the GPU guard"]
@@ -1685,4 +1760,213 @@ fn blend_matches_the_cpu_reference_on_a_real_pan() {
         "{beyond} of {} pixels differ from the CPU reference by more than 1 level",
         w * h
     );
+}
+
+/// Step 5d wrapper: a picture in the layout `synth` writes, in a plain buffer, becomes a pool frame
+/// that reads back equal to the uploaded frame it was packed from (8 and 10 bits, 1080p).
+#[test]
+#[ignore = "flow accelerator; run under the GPU guard"]
+fn a_buffer_in_the_synth_layout_becomes_an_equal_frame() {
+    use rpv_core::{PixelFormat, Plane, VideoFrame, VideoFrameParts};
+    let ctx = Arc::new(DeviceContext::headless().unwrap());
+    let (w, h) = (1920usize, 1080usize);
+    let mut motion = Motion::new(&ctx, w as u32, h as u32, 41_708_333).unwrap();
+    for ten in [false, true] {
+        let size = if ten { 2 } else { 1 };
+        let max = if ten { 1023u32 } else { 255 };
+        // Packed layout with the codes as stored (10-bit high-aligned), and the same picture as P010/NV12.
+        let uv = (w * h * size).next_multiple_of(4);
+        let mut bytes = vec![0u8; uv + w.div_ceil(2) * h.div_ceil(2) * 2 * size];
+        let mut put = |at: usize, v: u32| {
+            if ten {
+                bytes[at * 2..at * 2 + 2].copy_from_slice(&((v << 6) as u16).to_le_bytes());
+            } else {
+                bytes[at] = v as u8;
+            }
+        };
+        for i in 0..w * h {
+            put(i, (i as u32 * 7 + i as u32 / 13) % (max + 1));
+        }
+        for j in 0..w / 2 * h / 2 * 2 {
+            put(uv / size + j, (j as u32 * 5 + 3) % (max + 1));
+        }
+        let frame = VideoFrame::new(VideoFrameParts {
+            pts: 7,
+            width: w as u32,
+            height: h as u32,
+            format: if ten {
+                PixelFormat::P010
+            } else {
+                PixelFormat::Nv12
+            },
+            color: rpv_core::ColorInfo {
+                matrix: 1,
+                primaries: 1,
+                transfer: 1,
+                full_range: false,
+            },
+            planes: vec![
+                Plane {
+                    stride: w * size,
+                    data: bytes[..w * h * size].to_vec(),
+                },
+                Plane {
+                    stride: w * size,
+                    data: bytes[uv..].to_vec(),
+                },
+            ],
+        });
+        let model = motion.upload(&frame).unwrap();
+        let made = frame_from_bytes(&ctx, &mut motion, &bytes, &model);
+        assert_eq!(made.pts, 42);
+        assert_ne!(made.identity(), model.identity());
+        assert_eq!(made.format, model.format);
+        let (a, b) = (made.download(), model.download());
+        assert_eq!(a.planes.len(), b.planes.len());
+        for (p, q) in a.planes.iter().zip(&b.planes) {
+            assert!(p.data == q.data, "plane differs (ten={ten})");
+        }
+        eprintln!("buffer frame ten={ten}: equal to the uploaded frame");
+    }
+}
+
+/// `bytes` (a picture in the layout `synth` writes) in a host buffer, copied by
+/// `Motion::frame_from_buffer` into a pool frame like `model`, submitted and waited for, as the
+/// player's slice does (the pool image is marked written once submitted).
+fn frame_from_bytes(
+    ctx: &Arc<DeviceContext>,
+    motion: &mut Motion,
+    bytes: &[u8],
+    model: &GpuFrame,
+) -> GpuFrame {
+    use ash::vk;
+let d = &ctx.device;
+unsafe {
+        let buffer = d
+            .create_buffer(
+                &vk::BufferCreateInfo::default()
+                    .size(bytes.len() as u64)
+                    .usage(vk::BufferUsageFlags::TRANSFER_SRC),
+                None,
+            )
+            .unwrap();
+        let req = d.get_buffer_memory_requirements(buffer);
+        let m = ctx.instance.get_physical_device_memory_properties(ctx.pdev);
+        let host =
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let ty = (0..m.memory_type_count)
+            .find(|&i| {
+                req.memory_type_bits & (1 << i) != 0
+                    && m.memory_types[i as usize].property_flags.contains(host)
+            })
+            .unwrap();
+        let memory = d
+            .allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(req.size)
+                    .memory_type_index(ty),
+                None,
+            )
+            .unwrap();
+        d.bind_buffer_memory(buffer, memory, 0).unwrap();
+        let ptr = d
+            .map_memory(memory, 0, req.size, vk::MemoryMapFlags::empty())
+            .unwrap()
+            .cast::<u8>();
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+        d.unmap_memory(memory);
+        let pool = d
+            .create_command_pool(
+                &vk::CommandPoolCreateInfo::default().queue_family_index(ctx.compute_family),
+                None,
+            )
+            .unwrap();
+        let cmd = d
+            .allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(pool)
+                    .command_buffer_count(1),
+            )
+            .unwrap()[0];
+        d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default())
+            .unwrap();
+        let made = motion.frame_from_buffer(cmd, buffer, model, 42).unwrap();
+        // Recorded, not submitted: the pool image's layout is not known yet.
+        assert!(!Motion::buffer_frame_written(&made));
+        d.end_command_buffer(cmd).unwrap();
+        let fence = d
+            .create_fence(&vk::FenceCreateInfo::default(), None)
+            .unwrap();
+        {
+            let _lock = ctx.submit_lock.lock().unwrap();
+            let queue = d.get_device_queue(ctx.compute_family, 0);
+            d.queue_submit(
+                queue,
+                &[vk::SubmitInfo::default().command_buffers(&[cmd])],
+                fence,
+            )
+            .unwrap();
+        }
+        Motion::buffer_frame_submitted(&made);
+        d.wait_for_fences(&[fence], true, u64::MAX).unwrap();
+        d.destroy_fence(fence, None);
+        d.destroy_command_pool(pool, None);
+        d.destroy_buffer(buffer, None);
+        d.free_memory(memory, None);
+        made
+    }
+}
+
+/// Review finding 7: the case "rife2x" hits on card-decoded H.264. The model is a decoded 1080p
+/// frame stored 1920x1088 and the pool is prepared for it; the picture from the buffer is stored
+/// like it, its visible pixels equal the buffer and its padding repeats the last row.
+#[test]
+#[ignore = "flow accelerator; run under the GPU guard"]
+fn a_buffer_frame_for_a_1088_line_card_frame_pads_from_its_last_row() {
+    use rpv_core::PixelFormat;
+    let claymore = "/media/Backup HD/Animes/Claymore 1080p BluRay FLAC2.0 x264-Space_Heaven \
+                    DUAL-Yatogam1/Claymore - 01 [BD 1080p DUAL].mkv";
+    let path = excerpt("claymore01-600-1.mkv", claymore, "600", "1");
+    let ctx = Arc::new(DeviceContext::headless().unwrap());
+    let frames = decode(&path, &ctx);
+    let model = &frames[10];
+    assert_eq!(model.extent(), [1920, 1088]);
+    let (w, h) = (1920usize, 1080usize);
+    let mut motion = Motion::new(&ctx, w as u32, h as u32, 33_366_667).unwrap();
+    motion.prepare(false, Some(model.extent())).unwrap();
+    // The decoded picture, packed as `synth` writes it: luma rows, then Cb/Cr interleaved.
+    let v = model.download();
+    assert!(matches!(v.format, PixelFormat::Yuv420p));
+    let uv = (w * h).next_multiple_of(4);
+    let mut bytes = vec![0u8; uv + w * (h / 2)];
+    for y in 0..h {
+        bytes[y * w..(y + 1) * w].copy_from_slice(&v.planes[0].data[y * v.planes[0].stride..][..w]);
+    }
+    for y in 0..h / 2 {
+        for x in 0..w / 2 {
+            let at = uv + y * w + 2 * x;
+            bytes[at] = v.planes[1].data[y * v.planes[1].stride + x];
+            bytes[at + 1] = v.planes[2].data[y * v.planes[2].stride + x];
+        }
+    }
+    let made = frame_from_bytes(&ctx, &mut motion, &bytes, model);
+    assert!(Motion::buffer_frame_written(&made));
+    assert_eq!(made.extent(), [1920, 1088], "stored like the file frames");
+    assert_eq!([made.width, made.height], [1920, 1080]);
+    // Visible pixels: equal to the buffer (packed from the model's own).
+    let back = made.download();
+    for (k, (p, q)) in back.planes.iter().zip(&v.planes).enumerate() {
+        assert!(p.data == q.data, "plane {k} differs from the buffer");
+    }
+    // Padding: every row past the picture repeats its last row.
+    let mut whole = made.clone();
+    [whole.width, whole.height] = made.extent();
+    let all = whole.download();
+    for (k, rows) in [(0usize, 1080..1088), (1, 540..544), (2, 540..544)] {
+        let p = &all.planes[k];
+        let last = &p.data[(rows.start - 1) * p.stride..rows.start * p.stride];
+        for y in rows {
+            assert_eq!(&p.data[y * p.stride..(y + 1) * p.stride], last, "plane {k} padding row {y}");
+        }
+    }
 }

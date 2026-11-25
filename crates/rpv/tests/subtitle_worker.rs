@@ -19,12 +19,14 @@ fn scene(id: u64) -> Arc<Scene> {
         id,
         generation: id,
         header: HEADER.to_string(),
+        forced: None,
         attachments: Arc::new(vec![]),
         cues: vec![
             rpv::subtitle::ass_packet(&packet, rpv_core::Rational { num: 1, den: 1000 }).unwrap(),
         ],
         screen: [768, 576],
         video: [384, 288],
+        shape: None,
     })
 }
 #[test]
@@ -365,10 +367,12 @@ fn ruby_scene(text: &str, css: &str) -> Arc<Scene> {
         id: 80,
         generation: 80,
         header: rpv::subtitle_vtt::HEADER.to_owned(),
+        forced: None,
         attachments: Arc::new(vec![]),
         cues: vec![cue],
         screen: [1920, 1080],
         video: [1920, 1080],
+        shape: None,
     })
 }
 fn ruby_frame(

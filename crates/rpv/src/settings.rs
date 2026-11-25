@@ -18,6 +18,11 @@ pub enum Key {
     ImageQuality,
     ImageDeband,
     ImageClean,
+    ImageDering,
+    ImageDenoise,
+    ImageGrainGuard,
+    ImageEdgeUpscale,
+    ImageNeural,
     ImageGrain,
     ImageChromaGuided,
     Hwdec,
@@ -27,15 +32,24 @@ pub enum Key {
     Resume,
     Pacing,
     Interp,
+    CadenceDedup,
+    UiLang,
+    SubStyle,
+    SubStyleAss,
 }
 
 impl Key {
-    pub const ALL: [Key; 14] = [
+    pub const ALL: [Key; 23] = [
         Key::AudioLang,
         Key::SubLang,
         Key::ImageQuality,
         Key::ImageDeband,
         Key::ImageClean,
+        Key::ImageDering,
+        Key::ImageDenoise,
+        Key::ImageGrainGuard,
+        Key::ImageEdgeUpscale,
+        Key::ImageNeural,
         Key::ImageGrain,
         Key::ImageChromaGuided,
         Key::Hwdec,
@@ -45,6 +59,10 @@ impl Key {
         Key::Resume,
         Key::Pacing,
         Key::Interp,
+        Key::CadenceDedup,
+        Key::UiLang,
+        Key::SubStyle,
+        Key::SubStyleAss,
     ];
 
     /// The key as written in the file.
@@ -55,6 +73,11 @@ impl Key {
             Key::ImageQuality => "image-quality",
             Key::ImageDeband => "image-deband",
             Key::ImageClean => "image-clean",
+            Key::ImageDering => "image-dering",
+            Key::ImageDenoise => "image-denoise",
+            Key::ImageGrainGuard => "image-grain-guard",
+            Key::ImageEdgeUpscale => "image-edge-upscale",
+            Key::ImageNeural => "image-neural",
             Key::ImageGrain => "image-grain",
             Key::ImageChromaGuided => "image-chroma-guided",
             Key::Hwdec => "hwdec",
@@ -64,6 +87,10 @@ impl Key {
             Key::Resume => "resume",
             Key::Pacing => "pacing",
             Key::Interp => "interp",
+            Key::CadenceDedup => "cadence-dedup",
+            Key::UiLang => "ui-lang",
+            Key::SubStyle => "sub-style",
+            Key::SubStyleAss => "sub-style-ass",
         }
     }
 
@@ -107,10 +134,21 @@ pub struct Settings {
     pub sub_lang: Vec<String>,
     pub image_quality: bool,
     /// Debanding; it works only with image quality on. The panel's restoration row sets it
-    /// together with the three below.
+    /// together with cleanup, grain, guided chroma, contour, noise reducer and grain guard.
     pub image_deband: bool,
     /// Compression cleanup.
     pub image_clean: bool,
+    /// Stroke-contour cleanup; set by the panel's restoration row.
+    pub image_dering: bool,
+    /// Light noise reducer; set by the panel's restoration row.
+    pub image_denoise: bool,
+    /// Grain guard: the cleaners keep the file's own flat-area texture; set by the panel's
+    /// restoration row.
+    pub image_grain_guard: bool,
+    /// Edge-directed 2x luma enlargement; file only, outside the panel and its restoration row.
+    pub image_edge_upscale: bool,
+    /// Neural restoration; file only, outside the panel and its restoration row.
+    pub image_neural: crate::neural::NeuralKey,
     /// Measured grain.
     pub image_grain: bool,
     /// Luma-guided chroma.
@@ -125,8 +163,18 @@ pub struct Settings {
     pub resume: bool,
     /// Presentation pacing (`auto`, `nearest`; the command line also takes `exact`).
     pub pacing: crate::pacing::Mode,
-    /// In-between pictures (`off`, `steady`, `camera`, `all`); `off` until Pedro chooses.
+    /// In-between pictures (`off`, `steady`, `camera`, `all`); `steady` until Pedro chooses;
+    /// the last one chosen is written back.
     pub interp: crate::interp::Mode,
+    /// `auto`: drop the repeated picture of 24 fps material stored at ~29.97 and re-time the
+    /// rest; file only, outside the panel.
+    pub cadence_dedup: bool,
+    /// The interface language; `None` (`auto`) follows the desktop's.
+    pub ui_lang: Option<crate::ui::UiLang>,
+    /// The subtitle look by name (see [`crate::sub_style`]); written escaped.
+    pub sub_style: String,
+    /// The look also goes on the main style of styled subtitles (ASS, WebVTT).
+    pub sub_style_ass: bool,
 }
 
 impl Default for Settings {
@@ -138,6 +186,11 @@ impl Default for Settings {
             image_quality: false,
             image_deband: false,
             image_clean: false,
+            image_dering: false,
+            image_denoise: false,
+            image_grain_guard: false,
+            image_edge_upscale: false,
+            image_neural: Default::default(),
             image_grain: false,
             image_chroma_guided: false,
             hwdec: true,
@@ -146,10 +199,17 @@ impl Default for Settings {
             autoplay_next: true,
             resume: true,
             pacing: crate::pacing::Mode::Auto,
-            interp: crate::interp::Mode::Off,
+            interp: crate::interp::Mode::Steady,
+            cadence_dedup: false,
+            ui_lang: None,
+            sub_style: crate::sub_style::DEFAULT.into(),
+            sub_style_ass: false,
         }
     }
 }
+
+/// Steps of the image ladder (settings variant C).
+const IMAGE_STEPS: usize = 5;
 
 /// The interpolation choices in order.
 const INTERP: [crate::interp::Mode; 4] = [
@@ -165,6 +225,14 @@ fn flag(value: &str) -> Option<bool> {
         "yes" | "true" | "on" | "1" => Some(true),
         "no" | "false" | "off" | "0" => Some(false),
         _ => None,
+    }
+}
+
+/// `auto` or `off` (and the usual spellings of yes and no).
+pub fn auto(value: &str) -> Option<bool> {
+    match value.to_ascii_lowercase().as_str() {
+        "auto" => Some(true),
+        other => flag(other),
     }
 }
 
@@ -203,6 +271,18 @@ impl Settings {
                 Key::ImageQuality => s.image_quality = flag(value).unwrap_or(s.image_quality),
                 Key::ImageDeband => s.image_deband = flag(value).unwrap_or(s.image_deband),
                 Key::ImageClean => s.image_clean = flag(value).unwrap_or(s.image_clean),
+                Key::ImageDering => s.image_dering = flag(value).unwrap_or(s.image_dering),
+                Key::ImageDenoise => s.image_denoise = flag(value).unwrap_or(s.image_denoise),
+                Key::ImageGrainGuard => {
+                    s.image_grain_guard = flag(value).unwrap_or(s.image_grain_guard)
+                }
+                Key::ImageEdgeUpscale => {
+                    s.image_edge_upscale = flag(value).unwrap_or(s.image_edge_upscale)
+                }
+                Key::ImageNeural => {
+                    s.image_neural =
+                        crate::neural::NeuralKey::parse(value).unwrap_or(s.image_neural)
+                }
                 Key::ImageGrain => s.image_grain = flag(value).unwrap_or(s.image_grain),
                 Key::ImageChromaGuided => {
                     s.image_chroma_guided = flag(value).unwrap_or(s.image_chroma_guided)
@@ -240,6 +320,22 @@ impl Settings {
                     s.interp =
                         crate::interp::Mode::parse(&value.to_ascii_lowercase()).unwrap_or(s.interp)
                 }
+                Key::CadenceDedup => s.cadence_dedup = auto(value).unwrap_or(s.cadence_dedup),
+                Key::UiLang => {
+                    let value = value.to_ascii_lowercase();
+                    if value == "auto" {
+                        s.ui_lang = None;
+                    } else if let Some(lang) = crate::ui::UiLang::parse(&value) {
+                        s.ui_lang = Some(lang);
+                    }
+                }
+                Key::SubStyle => {
+                    let name = crate::sub_style::unescape(value);
+                    if !name.trim().is_empty() {
+                        s.sub_style = name;
+                    }
+                }
+                Key::SubStyleAss => s.sub_style_ass = flag(value).unwrap_or(s.sub_style_ass),
             }
         }
         s
@@ -262,6 +358,11 @@ impl Settings {
             Key::ImageQuality => flag_text(self.image_quality).into(),
             Key::ImageDeband => flag_text(self.image_deband).into(),
             Key::ImageClean => flag_text(self.image_clean).into(),
+            Key::ImageDering => flag_text(self.image_dering).into(),
+            Key::ImageDenoise => flag_text(self.image_denoise).into(),
+            Key::ImageGrainGuard => flag_text(self.image_grain_guard).into(),
+            Key::ImageEdgeUpscale => flag_text(self.image_edge_upscale).into(),
+            Key::ImageNeural => self.image_neural.text().into(),
             Key::ImageGrain => flag_text(self.image_grain).into(),
             Key::ImageChromaGuided => flag_text(self.image_chroma_guided).into(),
             Key::Hwdec => if self.hwdec { "auto" } else { "no" }.into(),
@@ -285,15 +386,20 @@ impl Settings {
             }
             .into(),
             Key::Interp => self.interp.name().into(),
+            Key::CadenceDedup => if self.cadence_dedup { "auto" } else { "off" }.into(),
+            Key::UiLang => self.ui_lang.map_or("auto", |l| l.code()).into(),
+            Key::SubStyle => crate::sub_style::escape(&self.sub_style),
+            Key::SubStyleAss => if self.sub_style_ass { "on" } else { "off" }.into(),
         }
     }
 
     /// How many choices `key` offers in the panel, in its order; 0 for the language lists.
     pub fn choices(key: Key) -> usize {
         match key {
-            Key::AudioLang | Key::SubLang => 0,
+            Key::AudioLang | Key::SubLang | Key::SubStyle => 0,
             Key::SubSize | Key::ImageDeband => 3,
-            Key::Interp => 4,
+            Key::Interp | Key::ImageNeural | Key::UiLang => 4,
+            Key::ImageQuality => IMAGE_STEPS,
             _ => 2,
         }
     }
@@ -303,8 +409,14 @@ impl Settings {
     pub fn active(&self, key: Key) -> usize {
         let off = |on: bool| usize::from(!on);
         match key {
-            Key::AudioLang | Key::SubLang => 0,
-            Key::ImageQuality => off(self.image_quality),
+            Key::AudioLang | Key::SubLang | Key::SubStyle => 0,
+            // The image ladder: Original, Basic, Without bands, Restored, Redrawn. A hand-edited
+            // mix lands on the step its network and debanding say.
+            Key::ImageQuality => match (self.image_quality, self.image_neural) {
+                (false, _) => 0,
+                (true, crate::neural::NeuralKey::Off) => [3, 2, 1][self.active(Key::ImageDeband)],
+                (true, _) => 4,
+            },
             // Complete, bands only, off. shortcut: a hand-edited mix shows as bands only (with
             // debanding) or off (without), until the panel sets the row again.
             Key::ImageDeband => match (self.image_deband, self.restore_extras()) {
@@ -313,6 +425,11 @@ impl Settings {
                 (false, _) => 2,
             },
             Key::ImageClean => off(self.image_clean),
+            Key::ImageDering => off(self.image_dering),
+            Key::ImageDenoise => off(self.image_denoise),
+            Key::ImageGrainGuard => off(self.image_grain_guard),
+            Key::ImageEdgeUpscale => off(self.image_edge_upscale),
+            Key::ImageNeural => self.image_neural as usize,
             Key::ImageGrain => off(self.image_grain),
             Key::ImageChromaGuided => off(self.image_chroma_guided),
             Key::Hwdec => off(self.hwdec),
@@ -322,6 +439,9 @@ impl Settings {
             Key::Resume => off(self.resume),
             Key::Pacing => usize::from(self.pacing != crate::pacing::Mode::Auto),
             Key::Interp => INTERP.iter().position(|m| *m == self.interp).unwrap_or(0),
+            Key::CadenceDedup => off(self.cadence_dedup),
+            Key::UiLang => self.ui_lang.unwrap_or_else(crate::ui::UiLang::from_env) as usize,
+            Key::SubStyleAss => off(self.sub_style_ass),
         }
     }
 
@@ -333,15 +453,38 @@ impl Settings {
         }
         let on = index == 0;
         match key {
-            Key::AudioLang | Key::SubLang => {}
-            Key::ImageQuality => self.image_quality = on,
+            Key::AudioLang | Key::SubLang | Key::SubStyle => {}
+            Key::ImageQuality => {
+                // Original only turns the image graph off: going back keeps the rest.
+                self.image_quality = index > 0;
+                if index > 0 {
+                    self.choose(Key::ImageDeband, [2, 1, 0, 0][index - 1]);
+                    use crate::neural::NeuralKey;
+                    self.image_neural = match (index, self.image_neural) {
+                        (4, NeuralKey::Off) => NeuralKey::Auto,
+                        (4, kept) => kept,
+                        _ => NeuralKey::Off,
+                    };
+                }
+            }
             Key::ImageDeband => {
                 self.image_deband = index < 2;
                 self.image_clean = index == 0;
                 self.image_grain = index == 0;
                 self.image_chroma_guided = index == 0;
+                self.image_dering = index == 0;
+                self.image_denoise = index == 0;
+                self.image_grain_guard = index == 0;
             }
             Key::ImageClean => self.image_clean = on,
+            Key::ImageDering => self.image_dering = on,
+            Key::ImageDenoise => self.image_denoise = on,
+            Key::ImageGrainGuard => self.image_grain_guard = on,
+            Key::ImageEdgeUpscale => self.image_edge_upscale = on,
+            Key::ImageNeural => {
+                use crate::neural::NeuralKey::*;
+                self.image_neural = [Off, Auto, Anime, Film][index]
+            }
             Key::ImageGrain => self.image_grain = on,
             Key::ImageChromaGuided => self.image_chroma_guided = on,
             Key::Hwdec => self.hwdec = on,
@@ -355,22 +498,39 @@ impl Settings {
                 self.pacing = [crate::pacing::Mode::Auto, crate::pacing::Mode::Nearest][index]
             }
             Key::Interp => self.interp = INTERP[index],
+            Key::CadenceDedup => self.cadence_dedup = on,
+            Key::UiLang => self.ui_lang = Some(crate::ui::UiLang::ALL[index]),
+            Key::SubStyleAss => self.sub_style_ass = on,
         }
     }
 
-    /// Cleanup, grain and guided chroma all on: the complete restoration.
+    /// Cleanup, grain, guided chroma, contour, noise reducer and grain guard all on: the
+    /// complete restoration.
     fn restore_extras(&self) -> bool {
-        self.image_clean && self.image_grain && self.image_chroma_guided
+        self.image_clean
+            && self.image_grain
+            && self.image_chroma_guided
+            && self.image_dering
+            && self.image_denoise
+            && self.image_grain_guard
     }
 
-    /// The keys a change of `key` in the panel writes: the restoration row writes all four.
+    /// The keys a change of `key` in the panel writes: the restoration row writes all seven, the
+    /// image ladder those and the image graph and network.
     pub fn written(key: Key) -> Vec<Key> {
         match key {
+            Key::ImageQuality => [Key::ImageQuality, Key::ImageNeural]
+                .into_iter()
+                .chain(Settings::written(Key::ImageDeband))
+                .collect(),
             Key::ImageDeband => vec![
                 Key::ImageDeband,
                 Key::ImageClean,
                 Key::ImageGrain,
                 Key::ImageChromaGuided,
+                Key::ImageDering,
+                Key::ImageDenoise,
+                Key::ImageGrainGuard,
             ],
             _ => vec![key],
         }
@@ -399,7 +559,8 @@ impl Settings {
 /// name (`pob`, `pt` and `por` are all Português), or the code when the player has no name.
 pub fn group(code: &str) -> String {
     let code = code.trim().to_lowercase();
-    crate::ui::data::language_name(&code)
+    // The Portuguese name is only the grouping's identity: it does not follow the interface.
+    crate::ui::data::language_name(&code, crate::ui::UiLang::Pt)
         .unwrap_or_else(|| crate::tracks::canonical(&code).to_owned())
 }
 
@@ -501,9 +662,15 @@ fn replace_value(line: &str, value: &str) -> String {
 /// is replaced atomically (a temporary file in the same folder, synced, then renamed over
 /// it); on any failure the file on disk is left exactly as it was.
 pub fn save(path: &Path, changes: &[(Key, String)]) -> io::Result<()> {
-    save_with(
+    replace(path, |original| rewrite(original, changes))
+}
+
+/// Replaces the file at `path` with `edit` of its text, atomically and in turn with other
+/// players, as [`save`] does.
+pub fn replace(path: &Path, edit: impl FnOnce(&str) -> String) -> io::Result<()> {
+    replace_with(
         path,
-        changes,
+        edit,
         |from, to| fs::rename(from, to),
         |dir| File::open(dir)?.sync_all(),
     )
@@ -529,9 +696,19 @@ fn link_target(path: &Path) -> io::Result<PathBuf> {
     Err(io::Error::other("too many levels of links"))
 }
 
+#[cfg(test)]
 fn save_with(
     path: &Path,
     changes: &[(Key, String)],
+    rename: impl FnOnce(&Path, &Path) -> io::Result<()>,
+    sync_dir: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    replace_with(path, |original| rewrite(original, changes), rename, sync_dir)
+}
+
+fn replace_with(
+    path: &Path,
+    edit: impl FnOnce(&str) -> String,
     rename: impl FnOnce(&Path, &Path) -> io::Result<()>,
     sync_dir: impl FnOnce(&Path) -> io::Result<()>,
 ) -> io::Result<()> {
@@ -554,13 +731,14 @@ fn save_with(
         Err(e) if e.kind() == io::ErrorKind::NotFound => (String::new(), None),
         Err(e) => return Err(e),
     };
-    let text = rewrite(&original, changes);
+    let text = edit(&original);
     if text == original && permissions.is_some() {
         return Ok(());
     }
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let temp = parent.join(format!(
-        ".rpv.conf-{}-{}.tmp",
+        ".{}-{}-{}.tmp",
+        path.file_name().unwrap_or_default().to_string_lossy(),
         std::process::id(),
         COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
@@ -586,8 +764,8 @@ fn save_with(
     #[cfg(unix)]
     if let Err(e) = sync_dir(parent) {
         eprintln!(
-            "rpv: {}: rpv.conf salvo sem confirmar a pasta no disco: {e}",
-            parent.display()
+            "rpv: {}: salvo sem confirmar a pasta no disco: {e}",
+            path.display()
         );
     }
     #[cfg(not(unix))]
@@ -609,6 +787,88 @@ mod tests {
         }
         let s = super::Settings::parse("image-clean=yes\nimage-clean=no\nimage-clean=invalid");
         assert!(!s.image_clean);
+    }
+    #[test]
+    fn cadence_dedup_defaults_off_and_reads_auto() {
+        assert!(!super::Settings::default().cadence_dedup);
+        assert!(super::Settings::parse("cadence-dedup = auto # 24 in 30").cadence_dedup);
+        let s = super::Settings::parse("cadence-dedup=auto\ncadence-dedup=off\ncadence-dedup=x");
+        assert!(!s.cadence_dedup);
+        assert_eq!(
+            super::Settings::default().value(super::Key::CadenceDedup),
+            "off"
+        );
+    }
+    #[test]
+    fn dering_flag_defaults_off_and_preserves_file_syntax() {
+        use super::{Key, Settings};
+        assert!(!Settings::default().image_dering);
+        assert_eq!(Key::from_name("image-dering"), Some(Key::ImageDering));
+        for value in ["yes", "true", "on", "1"] {
+            let text = format!("image-dering = {value} # opt in\nimage-quality=yes\n");
+            assert!(Settings::parse(&text).image_dering);
+            let saved = super::rewrite(&text, &[(Key::ImageQuality, "no".into())]);
+            assert!(saved.contains(&format!("image-dering = {value} # opt in\n")));
+            assert!(Settings::parse(&saved).image_dering);
+        }
+        assert!(
+            !Settings::parse("image-dering=yes\nimage-dering=no\nimage-dering=invalid")
+                .image_dering
+        );
+    }
+    #[test]
+    fn edge_upscale_flag_defaults_off_is_file_only_and_stays_out_of_the_restoration_row() {
+        use super::{Key, Settings};
+        assert!(!Settings::default().image_edge_upscale);
+        assert_eq!(
+            Key::from_name("image-edge-upscale"),
+            Some(Key::ImageEdgeUpscale)
+        );
+        let text = "image-edge-upscale = yes # sharper\nimage-quality=yes\n";
+        assert!(Settings::parse(text).image_edge_upscale);
+        let saved = super::rewrite(text, &[(Key::ImageQuality, "no".into())]);
+        assert!(saved.contains("image-edge-upscale = yes # sharper\n"));
+        assert!(Settings::parse(&saved).image_edge_upscale);
+        assert!(!Settings::written(Key::ImageDeband).contains(&Key::ImageEdgeUpscale));
+    }
+    #[test]
+    fn denoise_flag_defaults_off_and_preserves_file_syntax() {
+        use super::{Key, Settings};
+        assert!(!Settings::default().image_denoise);
+        assert_eq!(Key::from_name("image-denoise"), Some(Key::ImageDenoise));
+        for value in ["yes", "true", "on", "1"] {
+            let text = format!("image-denoise = {value} # opt in\nimage-quality=yes\n");
+            assert!(Settings::parse(&text).image_denoise);
+            let saved = super::rewrite(&text, &[(Key::ImageQuality, "no".into())]);
+            assert!(saved.contains(&format!("image-denoise = {value} # opt in\n")));
+            assert!(Settings::parse(&saved).image_denoise);
+        }
+        assert!(
+            !Settings::parse("image-denoise=yes\nimage-denoise=no\nimage-denoise=invalid")
+                .image_denoise
+        );
+    }
+    #[test]
+    fn grain_guard_flag_defaults_off_and_preserves_file_syntax() {
+        use super::{Key, Settings};
+        assert!(!Settings::default().image_grain_guard);
+        assert_eq!(
+            Key::from_name("image-grain-guard"),
+            Some(Key::ImageGrainGuard)
+        );
+        for value in ["yes", "true", "on", "1"] {
+            let text = format!("image-grain-guard = {value} # opt in\nimage-quality=yes\n");
+            assert!(Settings::parse(&text).image_grain_guard);
+            let saved = super::rewrite(&text, &[(Key::ImageQuality, "no".into())]);
+            assert!(saved.contains(&format!("image-grain-guard = {value} # opt in\n")));
+            assert!(Settings::parse(&saved).image_grain_guard);
+        }
+        assert!(
+            !Settings::parse(
+                "image-grain-guard=yes\nimage-grain-guard=no\nimage-grain-guard=invalid"
+            )
+            .image_grain_guard
+        );
     }
     #[test]
     fn grain_flag_is_opt_in_and_preserves_file_syntax() {
@@ -652,13 +912,65 @@ mod tests {
         );
     }
     #[test]
-    fn restoration_row_sets_and_writes_all_four_keys() {
+    fn the_image_ladder_is_one_choice_over_quality_restoration_and_network() {
+        use crate::neural::NeuralKey;
+        // Pedro's rpv.conf (24/11): the complete restoration, no network.
+        let mine = Settings::parse(
+            "image-quality=yes\nimage-deband=yes\nimage-clean=yes\nimage-grain=yes\n\
+             image-chroma-guided=yes\nimage-dering=yes\nimage-denoise=yes\n\
+             image-grain-guard=yes\naudio-lang=jpn,pt,eng,en\ninterp=all\n",
+        );
+        assert_eq!(mine.active(Key::ImageQuality), 3);
+        let mut again = mine.clone();
+        again.choose(Key::ImageQuality, 3);
+        assert_eq!(again, mine);
+        for step in 0..Settings::choices(Key::ImageQuality) {
+            let mut s = mine.clone();
+            s.choose(Key::ImageQuality, step);
+            assert_eq!(s.active(Key::ImageQuality), step);
+            let mut same = s.clone();
+            same.choose(Key::ImageQuality, s.active(Key::ImageQuality));
+            assert_eq!(same, s, "step {step}");
+        }
+        let mut s = mine.clone();
+        s.choose(Key::ImageQuality, 4);
+        assert_eq!(s.image_neural, NeuralKey::Auto);
+        s.choose(Key::ImageNeural, 2);
+        s.choose(Key::ImageQuality, 4);
+        assert_eq!(
+            s.image_neural,
+            NeuralKey::Anime,
+            "Redrawn keeps the chosen kind"
+        );
+        s.choose(Key::ImageQuality, 1);
+        assert!(s.image_quality && !s.image_deband && s.image_neural == NeuralKey::Off);
+        s.choose(Key::ImageQuality, 0);
+        assert!(!s.image_quality && s.active(Key::ImageQuality) == 0);
+        let written = Settings::written(Key::ImageQuality);
+        assert_eq!(written.len(), 9);
+        assert!(written.contains(&Key::ImageNeural) && written.contains(&Key::ImageGrainGuard));
+    }
+    #[test]
+    fn restoration_row_sets_and_writes_all_its_keys() {
         use super::{Key, Settings};
         let mut s = Settings::parse("image-quality=yes\nimage-deband=yes\n");
         assert_eq!(s.active(Key::ImageDeband), 1);
         s.choose(Key::ImageDeband, 0);
         assert!(s.image_deband && s.image_clean && s.image_grain && s.image_chroma_guided);
+        assert!(s.image_dering && s.image_denoise && s.image_grain_guard);
+        assert!(!s.image_edge_upscale);
         assert_eq!(s.active(Key::ImageDeband), 0);
+        assert_eq!(Settings::written(Key::ImageDeband).len(), 7);
+        // One of the row's keys turned off by hand: the row shows bands only.
+        for key in [Key::ImageDering, Key::ImageDenoise, Key::ImageGrainGuard] {
+            let mut mixed = s.clone();
+            mixed.choose(key, 1);
+            assert_eq!(mixed.active(Key::ImageDeband), 1);
+        }
+        let mut bands = s.clone();
+        bands.choose(Key::ImageDeband, 1);
+        assert!(bands.image_deband);
+        assert!(!bands.image_dering && !bands.image_denoise && !bands.image_grain_guard);
         let changes: Vec<_> = Settings::written(Key::ImageDeband)
             .into_iter()
             .map(|k| (k, s.value(k)))
@@ -667,6 +979,7 @@ mod tests {
         assert_eq!(Settings::parse(&saved), s);
         s.choose(Key::ImageDeband, 2);
         assert!(!s.image_deband && !s.image_clean && !s.image_grain && !s.image_chroma_guided);
+        assert!(!s.image_dering && !s.image_denoise && !s.image_grain_guard);
         assert_eq!(s.active(Key::ImageDeband), 2);
         assert_eq!(Settings::written(Key::Resume), [Key::Resume]);
     }
@@ -838,13 +1151,86 @@ mod tests {
     }
 
     #[test]
+    fn neural_key_defaults_off_parses_its_four_words_and_round_trips() {
+        use crate::neural::NeuralKey;
+        assert_eq!(Settings::default().image_neural, NeuralKey::Off);
+        assert_eq!(Key::from_name("image-neural"), Some(Key::ImageNeural));
+        for (word, key) in [
+            ("off", NeuralKey::Off),
+            ("auto", NeuralKey::Auto),
+            ("anime", NeuralKey::Anime),
+            ("film", NeuralKey::Film),
+        ] {
+            let s = Settings::parse(&format!(
+                "image-neural = {word} # opt in\nimage-quality=yes\n"
+            ));
+            assert_eq!(s.image_neural, key);
+            assert_eq!(s.active(Key::ImageNeural), key as usize);
+            assert_eq!(
+                Settings::parse(&format!("image-neural={}", s.value(Key::ImageNeural)))
+                    .image_neural,
+                key
+            );
+        }
+        // A word the player does not know keeps the earlier value.
+        let s = Settings::parse("image-neural=anime\nimage-neural=loud");
+        assert_eq!(s.image_neural, NeuralKey::Anime);
+        assert_eq!(Settings::choices(Key::ImageNeural), 4);
+    }
+
+    #[test]
+    fn interp_defaults_to_steady_and_the_key_order_round_trips() {
+        use crate::interp::Mode;
+        let mut s = Settings::default();
+        assert_eq!(s.interp, Mode::Steady);
+        // The `u` key picks the next choice: steady, camera, all, off, steady.
+        for want in [Mode::Camera, Mode::All, Mode::Off, Mode::Steady] {
+            s.choose(
+                Key::Interp,
+                (s.active(Key::Interp) + 1) % Settings::choices(Key::Interp),
+            );
+            assert_eq!(s.interp, want);
+            let read = Settings::parse(&format!("interp={}", s.value(Key::Interp)));
+            assert_eq!(read.interp, want);
+        }
+        assert_eq!(Settings::parse("interp=off").interp, Mode::Off);
+    }
+
+    #[test]
+    fn the_interface_language_is_auto_until_chosen_and_round_trips() {
+        use crate::ui::UiLang;
+        assert_eq!(Settings::default().ui_lang, None);
+        assert_eq!(Settings::default().value(Key::UiLang), "auto");
+        for lang in UiLang::ALL {
+            let mut s = Settings::default();
+            s.choose(Key::UiLang, lang as usize);
+            assert_eq!(s.ui_lang, Some(lang));
+            assert_eq!(s.active(Key::UiLang), lang as usize);
+            let read = Settings::parse(&format!("ui-lang = {}", s.value(Key::UiLang)));
+            assert_eq!(read.ui_lang, Some(lang));
+        }
+        assert_eq!(Settings::parse("ui-lang=ja\nui-lang=auto").ui_lang, None);
+        assert_eq!(Settings::parse("ui-lang=JA").ui_lang, Some(UiLang::Ja));
+        // An unknown value leaves what was there.
+        assert_eq!(
+            Settings::parse("ui-lang=ja\nui-lang=klingon").ui_lang,
+            Some(UiLang::Ja)
+        );
+        let text = rewrite("hwdec=auto\n", &[(Key::UiLang, "en".into())]);
+        assert_eq!(text, "hwdec=auto\nui-lang=en\n");
+        // The grouping of language codes does not change with the interface.
+        assert_eq!(group("pob"), group("por"));
+        assert_eq!(promote(&["eng".into(), "pt".into()], "pob"), ["pt", "eng"]);
+    }
+
+    #[test]
     fn choices_follow_the_panel_order_and_languages_move_first_with_their_aliases() {
         let mut s = Settings::default();
         assert_eq!(s.active(Key::SubSize), 1);
         s.choose(Key::SubSize, 2);
         assert_eq!(s.sub_size, SubSize::Large);
         s.choose(Key::ImageQuality, 0);
-        assert!(s.image_quality);
+        assert!(!s.image_quality);
         s.choose(Key::Hwdec, 1);
         assert!(!s.hwdec && s.active(Key::Hwdec) == 1);
         s.choose(Key::Hwdec, 5);
