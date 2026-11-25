@@ -9,6 +9,7 @@ Queixa: as redes de restauração pesam na placa do testador do Pedro. Branch `e
 - Pedaço 1: 86ce1b3 ladrilho da entrada na 32→32 (rede 2x); 0724958 embaralhar+somar numa passada (int8).
 - Pedaço 2: b4ac951 pesos da camada na memória compartilhada do grupo (formas de vários pixels); bcf2568 o mesmo na
   forma de 1 pixel (até 32 KiB); dcd856c 24→24 com 2 pixels por invocação; c08b0f9 pesos do grupo lidos de 4 em 4.
+- Pedaço 3: 2244171 conv 1x1 da entrada da rede 2x calculada no passe final (rede 2x 4,25 → 4,02 ms).
 - Player, linha "neural plan" total_ms, intercalado na mesma sessão contra o build instalado (e3a2f14): rede 2x 720p
   8,91 → 4,24 ms (−52%); rede 1x 1080p 6,92 → 3,69 ms (−47%). Arquivos `player/f1-*`.
 - Saída idêntica byte a byte em todos os commits: int8 e fp32 nas duas redes, 1270x714 (grupos parciais na borda),
@@ -18,19 +19,16 @@ Queixa: as redes de restauração pesam na placa do testador do Pedro. Branch `e
 
 ## Próximo pedaço
 
-- Feito: tudo acima, commitado; tabela em `20261125-r2/estado.md` atualizada (o portão passa). Isolado desligado ao
-  fim do pedaço 2; subir de novo com o comando abaixo.
-- Próximo candidato 1 (rede 2x, teto ~0,2 ms de 4,24 = ~5%): calcular a convolução 3→12 1x1 da entrada (forma
-  float, ordem fma por canal de entrada, mais o viés) dentro da passada embaralhar+somar, eliminando um passe que
-  escreve e relê 12 canais float. Mesma ordem de contas = saída idêntica; conferir byte a byte.
-- Próximo candidato 2 (rede 1x, teto 0,12 de 3,69 = 3,3%): soma final do resíduo dentro da 24→3 de saída.
-- Depois: medir de novo por camada (`harness/c24.sh`) e parar quando nenhum candidato tiver teto acima de 3%.
-  Rede de movimento: os pesos no grupo deram −1,3% nela (5,26 → 5,19); fora do escopo desta frente.
-- Ferramentas: `harness/c24.sh <tag> <rodada> [modelo] [tamanho] [op]`, `ident.sh`, `ident-odd.sh <bin> <tag>`,
-  `mk.sh <tag>` (rpv-nn-check). Isolado: `hypr-isolado up 1920x1080 --bind ~/.cache/espreme/rpv/20261125-r2 --bind ~/.cache/espreme/rpv/20261125`. Player: `cargo build --release -p rpv --bin rpv` sob o guarda, copiar para
-  `bin/<tag>/rpv`, `harness/plan.sh <tag> <clipe> <saída>` (B = build instalado). Medida formal: `mede.py rodadas
-  --n 10 --aquece 2` com `harness/nn-time.sh` e `compara --pareado --min-pct 3`.
-- Não repetir: os descartados acima e os da rodada 1.
+- Feito no pedaço 3: 2244171 conv 1x1 da entrada da rede 2x dentro do passe embaralhar+somar (−5,5%; player 2x
+  8,73 → 4,00 ms contra o build instalado; 1x 6,90 → 3,69). Identidade int8 e fp32 conferida; teste das redes reais ok.
+  Descartados com número: passe de entrada reescrito (EMPATE −1,9%/−0,6%), saídas com 2/4 pixels.
+- Próximo passo exato: soma final do resíduo da rede 1x (0,12 ms, teto 3,3%) dentro da conv 24→3 (nova cauda que soma
+  uma fonte float; antes, ver por que as caudas recusam terminar no valor de saída do modelo e exigir forma igual;
+  provar identidade em 1270x714). Medir sozinho contra HEAD com `harness/ab.sh <tag> J1 <novo> r1l`. Se der EMPATE,
+  a frente fecha: escrever o fim e não criar CONTINUA_RUN.
+- Ferramentas novas: `harness/ab.sh <tag> <binA> <binB> r1l|r2g` (10 pares + compara). `mk.sh` agora falha quando o
+  build falha (pipefail). bin/J1 = commit 2244171 (rpv-nn-check), bin/J1p = player do mesmo commit.
+- Não repetir: os descartados acima, os do pedaço 2 e os da rodada 1.
 
 ## Como verificar
 
