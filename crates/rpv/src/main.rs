@@ -1790,6 +1790,18 @@ impl App {
             caps = gpu.present_caps();
             caps.vrr |= watched_vrr;
         }
+        #[cfg(windows)]
+        if let Some(window) = &self.window {
+            let refresh = window
+                .current_monitor()
+                .and_then(|m| m.refresh_rate_millihertz())
+                .filter(|&mhz| mhz > 0);
+            mode_refresh_ns = refresh.map(|mhz| 1_000_000_000_000 / u64::from(mhz));
+            // DWM composes a fullscreen window at the monitor's mode unless VRR drives it.
+            let fixed = window.fullscreen().is_some() && !caps.vrr;
+            gpu.set_monitor_refresh(refresh.filter(|_| fixed));
+            caps = gpu.present_caps();
+        }
         let flags =
             |c: rpv::pacing::PresentCaps| (c.absolute, c.monotonic, c.vrr, c.min_refresh_ns > 0);
         if self.opts.log_timing.is_some() && self.pace_caps.map(flags) != Some(flags(caps)) {

@@ -982,7 +982,6 @@ impl Gpu {
             .or_else(|| self.observed_refresh.nominal_ns())
             .unwrap_or(16_666_667)
     }
-    #[cfg(unix)]
     pub fn set_monitor_refresh(&mut self, millihertz: Option<u32>) {
         if self.observed_refresh.set_monitor_refresh(millihertz) {
             self.last_actual_ns = 0;

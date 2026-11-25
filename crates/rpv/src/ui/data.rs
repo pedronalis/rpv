@@ -29,7 +29,35 @@ impl ClockTime {
     pub fn text(self) -> String {
         format!("{:02}:{:02}", self.hour, self.minute)
     }
+    /// Local time of day now, from the system's time zone.
+    #[cfg(windows)]
+    pub fn now() -> ClockTime {
+        /// Win32 `SYSTEMTIME`.
+        #[repr(C)]
+        #[derive(Default)]
+        struct SystemTime {
+            year: u16,
+            month: u16,
+            day_of_week: u16,
+            day: u16,
+            hour: u16,
+            minute: u16,
+            second: u16,
+            milliseconds: u16,
+        }
+        unsafe extern "system" {
+            fn GetLocalTime(time: *mut SystemTime);
+        }
+        let mut time = SystemTime::default();
+        // SAFETY: GetLocalTime only writes the structure it is given.
+        unsafe { GetLocalTime(&mut time) };
+        ClockTime {
+            hour: time.hour as u8,
+            minute: time.minute as u8,
+        }
+    }
     /// Local time of day now. Unix reads the time zone with `localtime_r`; elsewhere it is UTC.
+    #[cfg(not(windows))]
     pub fn now() -> ClockTime {
         let since = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
