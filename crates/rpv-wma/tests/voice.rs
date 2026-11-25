@@ -1,7 +1,7 @@
 //! WMA Voice against FFmpeg's `wmavoice` decoder, within a tolerance.
 //!
-//! The committed fixture is a stream-copied 4 s cut of the FATE 7 kbit/s CBR sample
-//! (`voice-8k-cbr-7k.wma`); the full public samples are an opt-in run over
+//! The committed fixtures are stream-copied cuts of the public samples (`voice-*.wma`); the
+//! full public samples are an opt-in run over
 //! `test-data/wma-family` (`scripts/fetch-wma-family.sh`).
 //!
 //! Why not bit exact: the bitstream, excitation and LPC synthesis follow the reference, but
@@ -87,6 +87,30 @@ fn fixture_matches_live_ffmpeg() {
         decode_voice(&read_with_ffmpeg_packets(&path)).0,
         decode_voice(&native).0
     );
+}
+
+/// Stream-copied cuts of the public samples: 7, 11 and 19 kbit/s CBR, a 2 s 11 kbit/s cut and
+/// the wmav_8 file that mixes WMA Pro superframes into the voice stream.
+#[test]
+fn committed_cuts_match_live_ffmpeg() {
+    for name in [
+        "voice-8k-cbr7k.wma",
+        "voice-8k-cbr11k.wma",
+        "voice-8k-cbr11k-2s.wma",
+        "voice-16k-cbr19k.wma",
+        "voice-8k-wmav8.wma",
+    ] {
+        let path = data(name);
+        check(&path, &read_asf(&path));
+    }
+}
+
+#[test]
+fn the_music_superframes_of_wmav8_are_rejected_like_ffmpeg() {
+    let (samples, rejected) = decode_voice(&read_asf(&data("voice-8k-wmav8.wma")));
+    // FFmpeg reports "WMAPro-in-WMAVoice" for each of the first 24 packets.
+    assert_eq!(rejected, (0..24).collect::<Vec<_>>());
+    assert!(samples.iter().any(|s| s.abs() > 0.1));
 }
 
 fn external_files() -> Vec<PathBuf> {
