@@ -1,3 +1,26 @@
+## Estado
+Atualizado: 2026-11-25 09:15
+- Instalado em `~/.local/bin/rpv`: `feat/final` `bff442d` (worktree `~/dev/worktrees/rpv-dobro`) = redes finais (R1L 1x, R2G 2x)
+  + Interface nova + correção do fechamento ao mudar opção de imagem. Único player; nenhuma prévia sobrou.
+- `feat/final` sem push e sem merge na `main`. Na `main` deste checkout: `AGENTS.md` e `CLAUDE.md` modificados e
+  `docs/plans/2026-11-24-interface-responsiva.md`, `docs/design/interface/mockups/{config-v2,.chrome}` sem commit
+  (já estavam assim no início da sessão; não são desta sessão).
+- Resoluções medidas: até 480p, 720p, 1080p e filmes. Sem medir: 576p/540p (DVD) e 4K.
+
+## Próximo
+Esperar o Pedro usar o player; se ele disser "mede", medir 576p e 4K no Hyprland isolado numa cópia do binário `aa4a802c…`.
+
+## Verificação
+- `sha256sum ~/.local/bin/rpv` deve dar `aa4a802cd0e61981bf9b87b0ea41fa95caf64d24bc721f6efbdd57d791e7d177`
+  (última saída: igual); `~/.local/share/rpv/build-info.txt` aponta `bff442d`.
+- Fechamento corrigido: `PKG=bin-fix python3 target/dobro/merged/repro-edge.py 6 no` (no worktree rpv-dobro) →
+  "round 0..5: alive" (observado). Com `PKG=bin-merged` (versão antiga) cai no round 0.
+- Pode morder: outro dono novo de `DeviceContext` fora de `Gpu` reabre o mesmo crash
+  (`docs/solutions/vulkan-device-replaced-crash.md`). No isolado, a 1ª abertura de 1080p às vezes desliga a rede
+  por "could not keep up" (placa fria); não conferido se acontece na tela do Pedro.
+- Retornos: `target/installed-before-fix-reopen.otaqSRf0/`, `installed-before-final-ui.qYfDzwgk/`,
+  `installed-before-final-r2g.8sPfRMJZ/`.
+
 ## Correção: o player fechava ao mudar opção de imagem no painel (25/11, ~9h)
 
 - Queixa do Pedro: clicar em "Ampliação de contorno" fechava o player. Reproduzido no Hyprland isolado: qualquer
@@ -205,7 +228,7 @@
   143,972 Hz). A regra final tem de prever o resultado medido
   na etapa 2 em cada monitor.
 
-## Próximo
+## Interface responsiva — histórico (fundida no oficial em 24/11)
 
 Interface responsiva (aprovado em 24/11, sessão própria):
 [docs/plans/2026-11-24-interface-responsiva.md](docs/plans/2026-11-24-interface-responsiva.md),
@@ -2767,6 +2790,10 @@ Sondagem GPU concluída, `target/phase2-global-priority-probe.*`, código0/zeroX
 - 1.12 preparada: staging em `target/install-stage/usr`, três binários idênticos por cmp, desktop validado, scripts passam `bash -n`.
 
 ## Estacionamento
+- [ ] 2026-11-25 · aviso da tecla de interpolação mostra o modo escolhido, não o efetivo quando a rede 2x corta para Off
+- [ ] 2026-11-25 · "144 Hz" no isolado mediu intervalo de 6,02 ms (parece 165 Hz); não investigado
+- [ ] 2026-11-25 · rede desligada por "could not keep up" na 1ª abertura de 1080p no isolado (placa fria?)
+- [ ] 2026-11-25 · levar `feat/final` para a `main` (só com "publica agora" para push)
 - Câmera: pan desenhado de 3 em 3 para e anda (limite do `shift` em `motion_path.rs:134`); espalhar o passo pelos 3 pares é proposta separada, vale para Câmera e Completa.
 
 - 10/11: decodificadores nativos (HEVC confirmado em `hevc-g24.mkv`) pulam até a keyframe seguinte após dano dentro do GOP (1/25 quadros), enquanto a ponte mostra 25/25 com ocultação. Em gravações DVB com erros isso vira congelamento em vez de mancha. Política de recuperação/ocultação nativa a decidir para todos os codecs.
