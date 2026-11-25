@@ -39,6 +39,9 @@ pub struct Key {
     /// Output quads per invocation with the dispatch z over the quad groups (the split-output form of the bench);
     /// 0: one invocation computes every output channel (the original form).
     pub split: u32,
+    /// Output pixels along x per invocation of the original form (1: one pixel). Each weight word is loaded once
+    /// for all of them; the integer sums, and so the outputs, are the one-pixel ones.
+    pub px: u32,
 }
 
 impl Key {
@@ -67,6 +70,10 @@ impl Key {
             String::new()
         } else {
             format!("-s{}x{}", self.stride, self.split)
+        } + &if self.px > 1 {
+            format!("-p{}", self.px)
+        } else {
+            String::new()
         }
     }
 }
@@ -78,6 +85,9 @@ impl Key {
 pub fn wgsl(key: Key) -> String {
     if !key.original() {
         return wgsl_general(key);
+    }
+    if key.px > 1 {
+        return wgsl_px(key);
     }
     let Key {
         cin,
@@ -246,6 +256,7 @@ fn wgsl_general(key: Key) -> String {
         pout,
         stride,
         split,
+        ..
     } = key;
     assert!(stride == 1 || stride == 2, "{key:?}: stride");
     let (cq, oq, coutp, pad) = (
@@ -404,6 +415,149 @@ y{j} = select(z{j} * bitcast<f32>(p.c0), z{j}, z{j} > vec4<f32>());\n"
                 "pdst[o + {j}u] = pack4xI8(vec4<i32>(clamp(round(y{j} / p.out_scale), vec4<f32>(-127.0), vec4<f32>(127.0))));\n"
             );
         }
+    }
+    s + "}\n"
+}
+
+/// The original form with `px` output pixels along x per invocation (packed input only): the same immediates, one
+/// invocation per `px` columns of the input-sized grid. A tap outside the picture adds the dot product of a zero word
+/// (exactly the skipped term of the original form), and each pixel's epilogue is the original one's text.
+#[allow(dead_code)]
+fn wgsl_px(key: Key) -> String {
+    let Key {
+        cin,
+        cout,
+        k,
+        fin,
+        epi,
+        fout,
+        pout,
+        px,
+        ..
+    } = key;
+    assert!(!fin && px > 1, "{key:?}: the multi-pixel form reads packed input");
+    let (cq, oq, coutp, pad) = (
+        cin.div_ceil(4),
+        cout.div_ceil(4),
+        cout.div_ceil(4) * 4,
+        k / 2,
+    );
+    let mut s = String::from(
+        "struct P { w: u32, h: u32, w_off: u32, m_off: u32, b_off: u32, out_scale: f32, c0: u32, c0s: u32, c1: u32, c1s: u32 }
+@group(0) @binding(0) var<storage, read> src: array<u32>;
+@group(0) @binding(5) var<storage, read> wts: array<u32>;
+fn wf(i: u32) -> f32 { return bitcast<f32>(wts[i]); }
+var<immediate> p: P;
+",
+    );
+    if pout {
+        s += "@group(0) @binding(1) var<storage, read_write> pdst: array<u32>;\n";
+    }
+    if epi == Epi::Attn {
+        s += "@group(0) @binding(2) var<storage, read> sa: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read> sb: array<vec4<f32>>;
+";
+    }
+    if fout {
+        s += "@group(0) @binding(4) var<storage, read_write> dst: array<vec4<f32>>;\n";
+    }
+    s += &format!(
+        "@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
+let x0 = id.x * {px}u;
+if (x0 >= p.w || id.y >= p.h) {{ return; }}
+"
+    );
+    for j in 0..oq {
+        for n in 0..px {
+            s += &format!("var a{j}_{n} = vec4<i32>();\n");
+        }
+    }
+    s += &format!(
+        "for (var ky = 0; ky < {k}; ky++) {{
+let y = i32(id.y) + ky - {pad};
+if (y < 0 || y >= i32(p.h)) {{ continue; }}
+for (var kx = 0; kx < {k}; kx++) {{
+let tap = u32(ky * {k} + kx);
+"
+    );
+    for n in 0..px {
+        s += &format!(
+            "let xt{n} = i32(x0) + {n} + kx - {pad};
+let ok{n} = xt{n} >= 0 && xt{n} < i32(p.w);
+let b{n} = (u32(y) * p.w + u32(select(0, xt{n}, ok{n}))) * {cq}u;
+"
+        );
+    }
+    s += &format!(
+        "for (var q = 0u; q < {cq}u; q++) {{
+let wi = p.w_off + (tap * {cq}u + q) * {coutp}u;
+"
+    );
+    for n in 0..px {
+        s += &format!("let v{n} = select(0u, src[b{n} + q], ok{n});\n");
+    }
+    for j in 0..oq {
+        for i in 0..4 {
+            s += &format!("let w{j}_{i} = wts[wi + {}u];\n", 4 * j + i);
+        }
+        for n in 0..px {
+            let dot = |i: u32| format!("dot4I8Packed(w{j}_{i}, v{n})");
+            s += &format!(
+                "a{j}_{n} += vec4<i32>({}, {}, {}, {});\n",
+                dot(0),
+                dot(1),
+                dot(2),
+                dot(3)
+            );
+        }
+    }
+    s += "}\n}\n}\n";
+    for n in 0..px {
+        s += &format!("if (x0 + {n}u < p.w) {{\nlet o = (id.y * p.w + x0 + {n}u) * {oq}u;\n");
+        for j in 0..oq {
+            let vec4 = |at: &str, stride: &str| {
+                let lane = |i: u32| format!("wf(p.{at} + {}u{stride})", 4 * j + i);
+                format!(
+                    "vec4<f32>({}, {}, {}, {})",
+                    lane(0),
+                    lane(1),
+                    lane(2),
+                    lane(3)
+                )
+            };
+            s += &format!(
+                "var y{j} = vec4<f32>(a{j}_{n}) * {} + {};\n",
+                vec4("m_off", ""),
+                vec4("b_off", "")
+            );
+            match epi {
+                Epi::None => {}
+                Epi::Relu => s += &format!("y{j} = max(y{j}, vec4<f32>());\n"),
+                Epi::Prelu => {
+                    s += &format!(
+                        "let n{j} = max(y{j} * {}, vec4<f32>());
+y{j} = max(y{j}, vec4<f32>()) + n{j} * {};\n",
+                        vec4("c0", " * p.c0s"),
+                        vec4("c1", " * p.c1s")
+                    );
+                }
+                Epi::Attn => s += &format!("y{j} = (sa[o + {j}u] + sb[o + {j}u]) * tanh(y{j});\n"),
+                Epi::Lrelu => {
+                    s += &format!("y{j} = select(y{j} * bitcast<f32>(p.c0), y{j}, y{j} > vec4<f32>());\n")
+                }
+                Epi::Res | Epi::ResF | Epi::ResL => unreachable!("residual tails use the other forms"),
+            }
+            if fout {
+                s += &format!("dst[o + {j}u] = y{j};\n");
+            }
+            if pout {
+                s += &format!(
+                    "pdst[o + {j}u] = pack4xI8(vec4<i32>(clamp(round(y{j} / p.out_scale), vec4<f32>(-127.0), vec4<f32>(127.0))));\n"
+                );
+            }
+        }
+        s += "}\n";
     }
     s + "}\n"
 }

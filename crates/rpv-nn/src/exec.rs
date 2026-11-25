@@ -251,7 +251,7 @@ fn build_steps(
             // The other forms write their own output grid, the split one over z = the output quad groups; the
             // original form keeps its ten words and its input-sized grid.
             let groups = if key.original() {
-                [iw.div_ceil(8), ih.div_ceil(8), 1]
+                [iw.div_ceil(8 * key.px), ih.div_ceil(8), 1]
             } else {
                 words.extend([ow, oh, forms.packed[a].unwrap_or(1.0).to_bits()]);
                 let split = if key.split == 0 { oq } else { key.split };

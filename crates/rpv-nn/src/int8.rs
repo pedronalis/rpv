@@ -6,8 +6,9 @@ use crate::{Activation, ConvRole, Model, Op, Operand, Result, Skip, inv, variant
 /// the ones of a first convolution (a line with `f`).
 const SHAPES: &str = include_str!("../variants.txt");
 
-/// `(shape, split)` of every line: `s2` is stride 2, `xN` the split-output form (0: not split).
-fn lines(float_input: bool) -> impl Iterator<Item = ([u32; 4], u32)> {
+/// `(shape, split, px)` of every line: `s2` is stride 2, `xN` the split-output form (0: not split), `pN` the output
+/// pixels per invocation (1 without it).
+fn lines(float_input: bool) -> impl Iterator<Item = ([u32; 4], u32, u32)> {
     SHAPES
         .lines()
         .filter(move |l| l.split_whitespace().any(|w| w == "f") == float_input)
@@ -20,17 +21,26 @@ fn lines(float_input: bool) -> impl Iterator<Item = ([u32; 4], u32)> {
                 .iter()
                 .find_map(|w| w.strip_prefix('x').and_then(|n| n.parse().ok()))
                 .unwrap_or(0);
-            ([v[0], v[1], v[2], stride], split)
+            let px = words
+                .iter()
+                .find_map(|w| w.strip_prefix('p').and_then(|n| n.parse().ok()))
+                .unwrap_or(1);
+            ([v[0], v[1], v[2], stride], split, px)
         })
 }
 
 pub(crate) fn shapes() -> impl Iterator<Item = [u32; 4]> {
-    lines(false).map(|(s, _)| s)
+    lines(false).map(|(s, _, _)| s)
 }
 
 /// The split of the variant of `shape` (the first line that lists it).
 fn split_of(shape: [u32; 4], fin: bool) -> u32 {
-    lines(fin).find(|(s, _)| *s == shape).map_or(0, |(_, x)| x)
+    lines(fin).find(|(s, _, _)| *s == shape).map_or(0, |(_, x, _)| x)
+}
+
+/// The output pixels per invocation of the variant of `shape` (the first line that lists it).
+fn px_of(shape: [u32; 4], fin: bool) -> u32 {
+    lines(fin).find(|(s, _, _)| *s == shape).map_or(1, |(_, _, p)| p)
 }
 
 /// Whether a variant exists for the shape with this epilogue (every output form of it is compiled together).
@@ -137,7 +147,7 @@ impl Forms {
             }
         }
         let shapes: Vec<[u32; 4]> = shapes().collect();
-        let first_shapes: Vec<[u32; 4]> = lines(true).map(|(s, _)| s).collect();
+        let first_shapes: Vec<[u32; 4]> = lines(true).map(|(s, _, _)| s).collect();
         for (i, role) in model.conv_roles() {
             let node = &model.nodes[i];
             let Op::Conv2d {
@@ -479,6 +489,7 @@ impl Forms {
             pout: self.packed[e].is_some(),
             stride: stride.into(),
             split: split_of([cin, cout, k.into(), stride.into()], self.fin[i]),
+            px: px_of([cin, cout, k.into(), stride.into()], self.fin[i]),
         }
     }
 

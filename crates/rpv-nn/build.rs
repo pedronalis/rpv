@@ -96,7 +96,7 @@ fn main() {
     }
     // One variant per base shape and epilogue (the epilogue is decided per convolution by the plan). A line of
     // `variants.txt` is `cin cout k [f] [prelu] [attn] [res] [lrelu] [s2] [x1|x4]`: `f` reads float input; `res` the residual tails; `s2` stride 2;
-    // `xN` the split-output form with N output quads per invocation; ReLU and no epilogue always exist.
+    // `xN` the split-output form with N output quads per invocation; `pN` N output pixels per invocation; ReLU and no epilogue always exist.
     let mut table =
         String::from("pub(crate) static VARIANTS: &[(crate::variant::Key, &[u8])] = &[\n");
     for line in std::fs::read_to_string("variants.txt").unwrap().lines() {
@@ -110,6 +110,11 @@ fn main() {
             .iter()
             .find_map(|w| w.strip_prefix('x').and_then(|n| n.parse().ok()))
             .unwrap_or(0);
+        // `pN`: N output pixels along x per invocation of the original form.
+        let px = words
+            .iter()
+            .find_map(|w| w.strip_prefix('p').and_then(|n| n.parse().ok()))
+            .unwrap_or(1);
         let mut epis = vec![variant::Epi::None, variant::Epi::Relu];
         if words.contains(&"prelu") {
             epis.push(variant::Epi::Prelu);
@@ -139,11 +144,12 @@ fn main() {
                     pout,
                     stride,
                     split,
+                    px,
                 };
                 let file = out.join(format!("nn-{}.spv", key.name()));
                 std::fs::write(&file, compile(&variant::wgsl(key), &key.name(), (1, 6))).unwrap();
                 table += &format!(
-                    "(crate::variant::Key {{ cin: {}, cout: {}, k: {}, fin: {}, epi: crate::variant::Epi::{epi:?}, fout: {fout}, pout: {pout}, stride: {stride}, split: {split} }}, include_bytes!({:?})),\n",
+                    "(crate::variant::Key {{ cin: {}, cout: {}, k: {}, fin: {}, epi: crate::variant::Epi::{epi:?}, fout: {fout}, pout: {pout}, stride: {stride}, split: {split}, px: {px} }}, include_bytes!({:?})),\n",
                     key.cin,
                     key.cout,
                     key.k,
