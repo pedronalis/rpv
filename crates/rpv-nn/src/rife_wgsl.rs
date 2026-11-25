@@ -198,6 +198,7 @@ head[k] = o;
 /// Block `i`'s input pass: per block-grid pixel the average of its full-size points (one at s = 1), the
 /// channels in the order of `kinds(i)`, as int8 codes `clamp(roundeven(x gain / s_quad), -127, 127)`, packed four
 /// per word (the first channel in the lowest byte), `ceil(cin / 4)` words per pixel.
+#[allow(clippy::needless_range_loop)]
 pub fn input_wgsl(i: usize) -> String {
     let s = SCALES[i];
     let mut out = String::from(HEADER) + &bindings(i, "u32");

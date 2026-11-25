@@ -9,6 +9,7 @@
 //! run 600 instants each by default (`RPV_RASTER_QUICK` lowers that to 120); the full every-0.5s
 //! pass is `full_real_episodes_match_libass`, which is `#[ignore]` because it renders every frame
 //! of five episodes.
+#![allow(clippy::chunks_exact_to_as_chunks)]
 
 use rpv_ass::{EventKind, Script, parse_script};
 use rpv_assrender::{FontSelector, Image, Renderer};

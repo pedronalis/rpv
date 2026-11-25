@@ -153,6 +153,7 @@ fn area_taps(from: usize, to: usize) -> Vec<Vec<(usize, f32)>> {
 
 /// The picture's luma reduced to [`WIDTH`]×[`HEIGHT`] by area average, in 8-bit codes.
 /// `None` for a picture without a luma plane the measure reads.
+#[allow(clippy::chunks_exact_to_as_chunks)]
 pub fn reduce(frame: &VideoFrame) -> Option<Vec<u8>> {
     let (w, h) = (frame.width as usize, frame.height as usize);
     let (bytes, shift) = match frame.format {
@@ -238,6 +239,7 @@ pub struct Stretch {
 impl Stretch {
     /// The numbers of the consecutive pictures' `differences` (each to its predecessor),
     /// in groups of five from the first.
+    #[allow(clippy::chunks_exact_to_as_chunks)]
     pub fn of(at: f64, differences: &[f64]) -> Self {
         let mut s = Self {
             at,

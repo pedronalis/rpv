@@ -207,6 +207,7 @@ struct Normal {
     inv: Vec<f64>,
 }
 impl Normal {
+    #[allow(clippy::neg_cmp_op_on_partial_ord)] // a NaN pivot must fail too
     fn new(a: &Matrix, eps: f64) -> Result<Self> {
         let n = a.native;
         let mut bw = 0;

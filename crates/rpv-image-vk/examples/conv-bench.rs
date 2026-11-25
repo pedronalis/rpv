@@ -5,6 +5,7 @@
 //! (`mat4x4 * vec4`) and packed int8 (`dot4I8Packed`), with a timestamp after every layer.
 //! `RPV_CONV_BENCH_VALIDATE=1` loads the validation layer for a short untimed pass; the layer
 //! prints its findings, the caller greps for them.
+#![allow(clippy::too_many_arguments, clippy::manual_is_multiple_of, clippy::manual_checked_ops)]
 use ash::vk;
 use ash::vk::TaggedStructure;
 

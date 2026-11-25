@@ -2576,6 +2576,7 @@ fn replace_completed<T, E>(
     Ok(())
 }
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod tests {
     use super::*;
     use std::cell::Cell;
@@ -2706,9 +2707,11 @@ mod tests {
     fn rife2x_frames_go_back_once_behind_the_screen_or_on_reset() {
         use neural_slices::Ready;
         let frame = Rc::new(());
-        let mut f = PairFrames::default();
-        f.input = Some(frame.clone());
-        f.writing = Some((1, 2, frame.clone()));
+        let mut f = PairFrames {
+            input: Some(frame.clone()),
+            writing: Some((1, 2, frame.clone())),
+            ..Default::default()
+        };
         // The slice is complete and its pair not yet: the input goes back, the pair stays leased.
         f.completed(None);
         assert!(f.input.is_none() && f.writing.is_some());

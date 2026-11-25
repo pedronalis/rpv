@@ -388,6 +388,7 @@ impl Weights {
 }
 
 /// Radius of `ewa_lanczossharp` in source samples: the third zero of jinc.
+#[allow(clippy::excessive_precision)]
 pub const EWA_LANCZOS_RADIUS: f64 = 3.2383154841662362;
 /// First zero of jinc, the window's own radius (it falls to zero at the filter radius).
 pub const JINC_FIRST_ZERO: f64 = 1.2196698912665045;

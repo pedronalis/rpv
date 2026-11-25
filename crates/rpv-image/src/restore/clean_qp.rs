@@ -11,6 +11,7 @@ use crate::{Error, Result};
 /// strength for that block's quantizer) and is sampled the same way. A map with one step and
 /// one strength gives exactly `clean` at that step and strength. A sample whose step or
 /// strength is zero passes through.
+#[allow(clippy::too_many_arguments)]
 pub fn clean_qp(
     input: &[f64],
     width: u32,

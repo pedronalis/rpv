@@ -754,7 +754,7 @@ fn time_sample(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
     let packed = !args.iter().any(|a| a == "--float");
     let grid = size_arg(option(args, "--grid")?)?;
     let source = size_arg(option(args, "--source")?)?;
-    let from = option(args, "--from").map_or(Ok(source), |v| size_arg(v))?;
+    let from = option(args, "--from").map_or(Ok(source), size_arg)?;
     let (warmup, runs) = runs_arg(args, Precision::Int8)?;
     let owner: Arc<dyn DeviceOwner> = gpu.clone();
     let mut probe = SampleProbe::new(owner, (f, q, previous, packed), grid, source, from)?;

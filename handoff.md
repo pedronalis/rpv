@@ -2,7 +2,7 @@
 Atualizado: 2026-11-25 11:45
 - Instalado em `~/.local/bin/rpv`: binário `aa4a802c…` construído de `feat/final` `bff442d` (redes R1L 1x e R2G 2x,
   Interface nova, correção do fechamento ao mudar opção de imagem). Origem agora: `main`, que tem o mesmo código de
-  `bff442d` (só testes a mais). O worktree `rpv-dobro` citado em `~/.local/share/rpv/build-info.txt` foi removido.
+  `bff442d` mais testes e marcações para o clippy novo (Rust 1.98) que não mudam o código gerado. O worktree `rpv-dobro` citado em `~/.local/share/rpv/build-info.txt` foi removido.
 - Limpeza final de 25/11: na `main` só ficam `main` e `feat/restauro2-lab` (worktree `~/dev/worktrees/rpv-restauro2-lab`,
   único com o treinador e os dados de treino). Todos os outros worktrees e ramos foram removidos.
   - Ramos fora da `main` e clones soltos: guardados como etiquetas `git tag -l 'archive/*'` (pilotos r2e/r2f/r2g, R1b,
@@ -13,6 +13,9 @@ Atualizado: 2026-11-25 11:45
   - Provas do fechamento e binários de comparação movidos de `rpv-dobro` para `target/dobro/` da `main`.
 - Entrou na `main`: 5 arquivos de teste do WMA Voice (11 e 19 kbit/s, corte de 2 s, wmav_8) com teste contra o FFmpeg;
   os testes do laboratório rodam na `main` sem o treinador.
+- O teste `inflated_open_measurement_keeps_up_on_a_normal_card` (simulador de interpolação) falha desde 21/11 com um
+  par atrasado (11,06 ms, fase 5); agora está marcado como ignorado com o motivo. A instalação atual já tinha sido
+  provada pulando ele.
 - Sem remoto configurado: nada foi enviado.
 - Histórico até 25/11: `docs/history/handoff-ate-2026-11-25.md`.
 
@@ -23,7 +26,8 @@ Trabalho novo sai da `main`.
 ## Verificação
 - `sha256sum ~/.local/bin/rpv` deve dar `aa4a802cd0e61981bf9b87b0ea41fa95caf64d24bc721f6efbdd57d791e7d177`.
 - Fechamento corrigido: `PKG=bin-fix python3 target/dobro/merged/repro-edge.py 6 no` (na `main`) →
-  "round 0..5: alive". Com `PKG=bin-merged` (versão antiga) cai no round 0.
+  "round 0..5: alive". Com `PKG=bin-merged` (versão antiga) cai no round 0. Não rodado de novo depois da mudança
+  de pasta (os caminhos que ele usa existem).
 - Pode morder: outro dono novo de `DeviceContext` fora de `Gpu` reabre o mesmo crash
   (`docs/solutions/vulkan-device-replaced-crash.md`). No isolado, a 1ª abertura de 1080p às vezes desliga a rede
   por "could not keep up" (placa fria); não conferido se acontece na tela do Pedro.
@@ -33,4 +37,12 @@ Trabalho novo sai da `main`.
 ## Estacionamento
 - `crates/rpv-vkvideo/tests/motion_gpu.rs:1655` lê `~/dev/worktrees/rpv-ritmo/target/motion-f3` por caminho fixo
   (teste ignorado; os dados não existem desde 18/11).
+- Os vetores de teste da rede (`target/phase9/vectors`) estavam no `rpv-restauro2-nn`, removido. As provas de placa
+  da rede em `crates/rpv-image-vk/tests/restore/neural.rs` pulam caladas sem eles: regenerar com
+  `lab/nn/vectors.py <pasta>` no worktree do lab e passar `RPV_NN_VECTORS=<pasta>` antes de rodá-las.
+- Simulador de interpolação: o teste ignorado acima pede uma decisão (ajustar o simulador ou o limite).
+- `scripts/blend-proto.py` tem `--data` padrão em `rpv-ritmo/target` (protótipo; dados apagados em 18/11).
+- O roteiro de medição de ritmo no isolado (`target/f5-isolado/`, citado nos planos até 22/11) não existe mais: estava
+  no `target/` de algum worktree removido (nesta limpeza ou na de 18/11). O método vigente é a skill
+  `hyprland-isolado`; medir 576p/4K vai precisar remontar o roteiro.
 - Sem medir: 576p/540p (DVD) e 4K.

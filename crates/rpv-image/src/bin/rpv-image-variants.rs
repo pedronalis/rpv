@@ -748,6 +748,7 @@ fn bilinear(plane: &[f64], w: u32, h: u32, x: f64, y: f64) -> f64 {
 
 /// `--high-band-db <luma file> <width> <height> <depth>`: the master measure of one frame's
 /// native luma plane (8-bit bytes or 16-bit little endian), `none` when it has no texture.
+#[allow(clippy::chunks_exact_to_as_chunks)]
 fn high_band(args: &[String]) -> Result<(), Fail> {
     let [file, w, h, depth] = args else {
         return Err("--high-band-db <luma file> <width> <height> <depth>".into());
