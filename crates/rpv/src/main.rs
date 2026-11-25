@@ -1288,8 +1288,9 @@ impl App {
     /// of the image pipeline, which needs a new device.
     fn reopen(&mut self, new_gpu: bool, at: (std::path::PathBuf, Start)) -> Result<(), String> {
         if new_gpu {
-            // The decoder holds the old device; it goes first.
+            // The decoder and the motion engine hold the old device; they go first.
             self.close_media();
+            self.interp.release();
             if let Some(gpu) = &mut self.gpu {
                 gpu.update_hdr(false, false, None, Default::default())
                     .map_err(|e| e.to_string())?;

@@ -254,7 +254,10 @@ impl Interp {
     }
     /// The engine and every picture it holds go back to the device (hundreds of MB at 4K, the
     /// whole image array of the decoder they came from), once the card finished with them.
+    /// It lets go of the device too: a device the player replaced must be gone before the new
+    /// one draws (the driver's window code dies when an old instance goes later).
     pub fn release(&mut self) {
+        self.device = None;
         if self.motion.take().is_some() {
             self.reset();
         }
