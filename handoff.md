@@ -23,6 +23,11 @@ Atualizado: 2026-11-25 11:45
   `abrir.bat` (copia o `rpv.conf` do Pedro para `%APPDATA%\rpv` na primeira vez e grava `log.txt`).
   Os caches de análise e de custo da rede caíam sem `HOME` no Windows: agora usam `LOCALAPPDATA`; no Wine a
   rede de anime liga igual ao Linux no mesmo trecho de Bokurano (2x não acompanha no isolado, fica a 1x).
+  Pacote refeito às 15:02 (sha256 `5d61cec8…`): `rpv.conf` em Completa (`interp=all`) e a rede de movimento sem o
+  limite de 1080p. No Wine a 165 Hz, restauração desligada: 480p 683, 720p 675 e 1080p 747 pares em 35 s; borda
+  direita do 480p (854, não múltiplo de 64) conferida num dump do motor; 4K recusado na abertura (32 ms por par).
+  Com restauração ligada a rede de movimento fica de lado (regra "qualidade vence"). A 60 Hz ela sempre desliga.
+  O player instalado no Linux ainda tem o limite de 1080p até a próxima instalação.
 - Sem remoto configurado: nada foi enviado.
 - Histórico até 25/11: `docs/history/handoff-ate-2026-11-25.md`.
 

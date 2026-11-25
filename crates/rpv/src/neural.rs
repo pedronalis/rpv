@@ -158,8 +158,6 @@ impl StrengthLatch {
     }
 }
 
-/// Source lines the "rife2x" mode serves: 1080p.
-pub const RIFE2X_LINES: std::ops::RangeInclusive<u32> = 801..=1088;
 /// The RIFE runner (RIFE alone on the file's frames, `neural_slices::PairedScheduler`) is wired in
 /// this build; the wiring slice sets it. Until then no caller can report the paired plan ready and
 /// "rife2x" is never the effective mode.
@@ -183,13 +181,11 @@ pub struct Scope {
     /// The latched content kind ([`ContentLatch`]).
     pub content: Content,
     pub hdr: bool,
-    /// Visible source lines.
-    pub source_lines: u32,
     pub paired: PairedPlan,
 }
 
-/// The interpolation that runs: one of the classic modes, or "rife2x" (the setting "all" on 1080p
-/// SDR anime with the paired plan).
+/// The interpolation that runs: one of the classic modes, or "rife2x" (the setting "all" on SDR
+/// anime of any size with the paired plan).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Effective {
     Classic(crate::interp::Mode),
@@ -197,14 +193,14 @@ pub enum Effective {
 }
 
 /// The one decision of the effective mode: "all" on anime is "rife2x" in its scope and the camera
-/// mode outside it (HDR, 4K, up to 800 lines, the paired plan missing or refused); every other
+/// mode outside it (HDR, the paired plan missing or refused: a card that cannot keep up at this size); every other
 /// setting and content is unchanged.
 pub fn effective_mode(s: &Scope) -> Effective {
     use crate::interp::Mode;
     if s.setting != Mode::All || s.content != Content::Anime {
         return Effective::Classic(s.setting);
     }
-    if !s.hdr && RIFE2X_LINES.contains(&s.source_lines) && s.paired == PairedPlan::Ready {
+    if !s.hdr && s.paired == PairedPlan::Ready {
         Effective::Rife2x
     } else {
         Effective::Classic(Mode::Camera)
@@ -233,12 +229,6 @@ pub fn rife2x_outside(s: &Scope, scanned: bool) -> Option<String> {
         Content::Unknown if scanned => Some("the scan did not call this file anime".into()),
         Content::Unknown => None,
         Content::Anime if s.hdr => Some("the file is HDR".into()),
-        Content::Anime if !RIFE2X_LINES.contains(&s.source_lines) => Some(format!(
-            "{} source lines, outside {}..={}",
-            s.source_lines,
-            RIFE2X_LINES.start(),
-            RIFE2X_LINES.end()
-        )),
         Content::Anime => None,
     }
 }
@@ -580,7 +570,6 @@ mod tests {
             setting: Mode::All,
             content,
             hdr: false,
-            source_lines: 1080,
             paired: PairedPlan::Ready,
         };
         let restoration = |scan, shelf| {
@@ -744,29 +733,27 @@ mod tests {
     #[test]
     fn a_paired_plan_leaves_for_a_reason_of_the_file_never_for_the_setting_alone() {
         use crate::interp::Mode;
-        let s = |setting, content, hdr, lines| Scope {
+        let s = |setting, content, hdr| Scope {
             setting,
             content,
             hdr,
-            source_lines: lines,
             paired: PairedPlan::Missing,
         };
-        // Film, HDR, out of the size range, unknown once the scan is over: it leaves, under any
+        // Film, HDR, unknown once the scan is over: it leaves, under any
         // setting (a kept plan and one built here alike).
         for setting in [Mode::All, Mode::Camera, Mode::Steady, Mode::Off] {
-            assert!(kept_plan_leaves(true, &s(setting, Content::Film, false, 1080), true));
-            assert!(kept_plan_leaves(true, &s(setting, Content::Anime, true, 1080), true));
-            assert!(kept_plan_leaves(true, &s(setting, Content::Anime, false, 2160), true));
-            assert!(kept_plan_leaves(true, &s(setting, Content::Unknown, false, 1080), true));
+            assert!(kept_plan_leaves(true, &s(setting, Content::Film, false), true));
+            assert!(kept_plan_leaves(true, &s(setting, Content::Anime, true), true));
+            assert!(kept_plan_leaves(true, &s(setting, Content::Unknown, false), true));
         }
         // The setting alone never drops it: an anime file of the scope under another setting.
-        assert!(!kept_plan_leaves(true, &s(Mode::Camera, Content::Anime, false, 1080), false));
-        assert!(!kept_plan_leaves(true, &s(Mode::Camera, Content::Anime, false, 1080), true));
+        assert!(!kept_plan_leaves(true, &s(Mode::Camera, Content::Anime, false), false));
+        assert!(!kept_plan_leaves(true, &s(Mode::Camera, Content::Anime, false), true));
         // Not final yet (the scan is not over), or an anime file of the scope: it stays.
-        assert!(!kept_plan_leaves(true, &s(Mode::All, Content::Unknown, false, 1080), false));
-        assert!(!kept_plan_leaves(true, &s(Mode::All, Content::Anime, false, 1080), true));
+        assert!(!kept_plan_leaves(true, &s(Mode::All, Content::Unknown, false), false));
+        assert!(!kept_plan_leaves(true, &s(Mode::All, Content::Anime, false), true));
         // Nothing held: nothing.
-        assert!(!kept_plan_leaves(false, &s(Mode::All, Content::Film, false, 1080), true));
+        assert!(!kept_plan_leaves(false, &s(Mode::All, Content::Film, false), true));
     }
 
     #[test]
@@ -776,7 +763,6 @@ mod tests {
             setting: Mode::All,
             content: Content::Anime,
             hdr: false,
-            source_lines: 1080,
             paired: PairedPlan::Missing,
         };
         let with = |f: &dyn Fn(&mut Scope)| {
@@ -790,8 +776,6 @@ mod tests {
             with(&|s| s.content = Content::Film),
             with(&|s| s.content = Content::Unknown),
             with(&|s| s.hdr = true),
-            with(&|s| s.source_lines = 2160),
-            with(&|s| s.source_lines = 720),
         ] {
             let ready = Scope { paired: PairedPlan::Ready, ..s };
             assert_ne!(effective_mode(&ready), Effective::Rife2x, "{s:?}");
@@ -804,9 +788,6 @@ mod tests {
         assert!(rife2x_outside(&with(&|s| s.content = Content::Film), false).is_some());
         // Another setting is not a refusal.
         assert!(rife2x_outside(&with(&|s| { s.setting = Mode::Camera; s.content = Content::Film }), true).is_none());
-        assert!(rife2x_outside(&with(&|s| s.source_lines = 1088), true).is_none());
-        assert!(rife2x_outside(&with(&|s| s.source_lines = 801), true).is_none());
-        assert!(rife2x_outside(&with(&|s| s.source_lines = 800), true).is_some());
     }
     use super::*;
     const ALL: Available = Available {
@@ -1191,7 +1172,7 @@ mod effective_tests {
 
     #[test]
     fn with_the_runner_off_the_setting_applies_and_a_refused_plan_lands_on_the_camera() {
-        let s = anime_1080p();
+        let s = anime();
         assert_eq!(applied_mode(false, &s), Effective::Classic(Mode::All));
         assert!(!rife2x_wanted(false, &s));
         assert_eq!(applied_mode(true, &s), Effective::Rife2x);
@@ -1201,7 +1182,6 @@ mod effective_tests {
             assert!(rife2x_wanted(true, &s));
         }
         assert!(!rife2x_wanted(true, &Scope { hdr: true, ..s }));
-        assert!(!rife2x_wanted(true, &Scope { source_lines: 720, ..s }));
         assert!(!rife2x_wanted(true, &Scope { content: Content::Film, ..s }));
     }
 
@@ -1210,48 +1190,24 @@ mod effective_tests {
         assert!(rife2x_hash().is_some());
     }
 
-    fn anime_1080p() -> Scope {
+    fn anime() -> Scope {
         Scope {
             setting: Mode::All,
             content: Content::Anime,
             hdr: false,
-            source_lines: 1080,
             paired: PairedPlan::Ready,
         }
     }
 
     #[test]
-    fn all_on_sdr_1080p_anime_with_the_paired_plan_is_rife2x() {
-        assert_eq!(effective_mode(&anime_1080p()), Effective::Rife2x);
-        for lines in [801, 1088] {
-            let s = Scope {
-                source_lines: lines,
-                ..anime_1080p()
-            };
-            assert_eq!(effective_mode(&s), Effective::Rife2x, "{lines}");
-        }
+    fn all_on_sdr_anime_with_the_paired_plan_is_rife2x() {
+        assert_eq!(effective_mode(&anime()), Effective::Rife2x);
     }
 
     #[test]
     fn all_on_anime_outside_the_scope_is_the_camera_mode() {
-        let base = anime_1080p();
+        let base = anime();
         for s in [
-            Scope {
-                source_lines: 720,
-                ..base
-            },
-            Scope {
-                source_lines: 800,
-                ..base
-            },
-            Scope {
-                source_lines: 2160,
-                ..base
-            },
-            Scope {
-                source_lines: 1089,
-                ..base
-            },
             Scope { hdr: true, ..base },
             Scope {
                 paired: PairedPlan::Missing,
@@ -1277,7 +1233,7 @@ mod effective_tests {
                 let s = Scope {
                     content,
                     paired,
-                    ..anime_1080p()
+                    ..anime()
                 };
                 assert_eq!(effective_mode(&s), Effective::Classic(Mode::All), "{s:?}");
             }
@@ -1288,15 +1244,12 @@ mod effective_tests {
     fn the_other_settings_are_never_changed() {
         for setting in [Mode::Off, Mode::Steady, Mode::Camera] {
             for content in [Content::Anime, Content::Film, Content::Unknown] {
-                for lines in [720, 1080, 2160] {
-                    let s = Scope {
-                        setting,
-                        content,
-                        source_lines: lines,
-                        ..anime_1080p()
-                    };
-                    assert_eq!(effective_mode(&s), Effective::Classic(setting), "{s:?}");
-                }
+                let s = Scope {
+                    setting,
+                    content,
+                    ..anime()
+                };
+                assert_eq!(effective_mode(&s), Effective::Classic(setting), "{s:?}");
             }
         }
     }

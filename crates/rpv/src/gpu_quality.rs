@@ -1296,7 +1296,6 @@ impl Gpu {
             setting,
             content: neural::rife2x_content(latched, self.quality_anime_shelf),
             hdr,
-            source_lines: frame.height(),
             // A plan kept from the previous file engages only once this file's restoration
             // decision leaves room for it.
             paired: neural::paired_plan(n.paired.is_some(), n.paired_refused, beside),
@@ -1474,6 +1473,13 @@ impl Gpu {
                     // Costs from the cache that refuse the plan (another budget): measured next time.
                     forget_costs(&mut entry);
                     let why = format!("a step of {big:.2} ms is above the {budget} ms slice");
+                    self.paired_refuse(why);
+                    return;
+                }
+                if neural_slices::paired_out_of_reach(&costs) {
+                    forget_costs(&mut entry);
+                    let total: f64 = costs.iter().sum();
+                    let why = format!("{total:.1} ms per pair do not fit four slice refreshes");
                     self.paired_refuse(why);
                     return;
                 }

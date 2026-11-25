@@ -219,31 +219,39 @@ fn override_ms() -> Option<f64> {
 /// run (`s6/e/C45`), 4.5 ms had 31 lost refreshes over 60 s, with the paired mode engaged.
 const PAIRED_SLICE_CEILING_MS: f64 = 4.5;
 
-/// Keep the normal slice budget whenever four slice refreshes suffice. At 165 Hz / 23.976 fps
-/// five slices cannot keep up with two new pictures per frame. At 144 Hz there are four slice
-/// refreshes, while at 120 Hz there are only three. Uneven costs that cannot fit under the
-/// ceiling still get a bounded budget and use the existing late-pair fallback.
-fn paired_full_ms(rife: &[f64], full_ms: f64, after_new_ms: f64, ceiling_ms: f64) -> f64 {
+/// The paired chain (input pass, RIFE steps, output pass) completes in four slice refreshes of
+/// `full` ms, two of them right after a new picture, in any order.
+fn four_refreshes_hold(rife: &[f64], full: f64, after_new_ms: f64) -> bool {
     let costs: Vec<f64> = std::iter::once(INPUT_STEP_MS)
         .chain(rife.iter().copied())
         .chain(std::iter::once(OUTPUT_STEP_MS))
         .collect();
-    let fits = |full: f64| {
-        let after_new = after_new_ms.min(full);
-        // The four slice refreshes can include two after a new picture, separated by at least
-        // one ordinary slice refresh. Orders with one or none have at least as much time.
-        [
-            [after_new, full, after_new, full],
-            [full, after_new, full, after_new],
-            [after_new, full, full, after_new],
-        ]
-        .into_iter()
-        .all(|budgets| {
-            budgets.into_iter().fold(0, |start, budget| {
-                slice_end(&costs, start, budget, full)
-            }) == costs.len()
-        })
-    };
+    let after_new = after_new_ms.min(full);
+    // The four slice refreshes can include two after a new picture, separated by at least
+    // one ordinary slice refresh. Orders with one or none have at least as much time.
+    [
+        [after_new, full, after_new, full],
+        [full, after_new, full, after_new],
+        [after_new, full, full, after_new],
+    ]
+    .into_iter()
+    .all(|budgets| {
+        budgets.into_iter().fold(0, |start, budget| {
+            slice_end(&costs, start, budget, full)
+        }) == costs.len()
+    })
+}
+/// Even the ceiling slice cannot complete a run in four slice refreshes: at this size the card
+/// cannot make a picture per frame (4K on an RTX 3080 Ti: 32 ms per pair).
+pub fn paired_out_of_reach(rife: &[f64]) -> bool {
+    !four_refreshes_hold(rife, PAIRED_SLICE_CEILING_MS, AFTER_NEW_PICTURE_MS)
+}
+/// Keep the normal slice budget whenever four slice refreshes suffice. At 165 Hz / 23.976 fps
+/// five slices cannot keep up with two new pictures per frame. At 144 Hz there are four slice
+/// refreshes, while at 120 Hz there are only three. Costs that cannot fit under the ceiling are
+/// refused before the plan runs (`paired_out_of_reach`).
+fn paired_full_ms(rife: &[f64], full_ms: f64, after_new_ms: f64, ceiling_ms: f64) -> f64 {
+    let fits = |full: f64| four_refreshes_hold(rife, full, after_new_ms);
     if fits(full_ms) || ceiling_ms <= full_ms {
         return full_ms;
     }
@@ -2722,6 +2730,17 @@ mod paired_tests {
         out
     }
 
+    #[test]
+    fn a_plan_that_four_ceiling_slices_cannot_hold_is_out_of_reach() {
+        let normal = ARSLAN_1080P_MS.iter().sum::<f64>();
+        let scaled =
+            |ms: f64| -> Vec<f64> { ARSLAN_1080P_MS.iter().map(|c| c * ms / normal).collect() };
+        // 1080p, and its cold-card measurements, stay; 4K on the same card (32 ms) is refused.
+        for ms in [normal, 11.06, 13.2] {
+            assert!(!paired_out_of_reach(&scaled(ms)), "{ms}");
+        }
+        assert!(paired_out_of_reach(&scaled(32.04)));
+    }
     #[test]
     #[ignore = "known failure since 21/11: one late pair at 11.06 ms, phase 5"]
     fn inflated_open_measurement_keeps_up_on_a_normal_card() {
