@@ -171,6 +171,11 @@ impl Model {
                     readers_float[x] = readers_float[x].max(i);
                 }
             }
+            if let Some((sources, _)) = forms.shuffle_add[i] {
+                for x in sources {
+                    readers_float[x] = readers_float[x].max(i);
+                }
+            }
         }
         let mut objects = Vec::new();
         for v in 0..=n {

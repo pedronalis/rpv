@@ -960,6 +960,10 @@ fn assert_forms_sane(m: &Model, f: &super::int8::Forms, p: &super::plan::Layout)
                 float_death = float_death.max(i);
             }
         }
+        // A fused shuffle sum reads the two shuffles' inputs at its own step.
+        for i in (0..n).filter(|&i| f.shuffle_add[i].is_some_and(|(x, _)| x.contains(&v))) {
+            float_death = float_death.max(i);
+        }
         if f.float[v] {
             let b = p.buffer_of[v];
             assert!(b != usize::MAX, "value {v}: float form has no buffer");
@@ -1446,6 +1450,40 @@ fn bundle_part_forms_fold_lrelu_and_the_int8_skip() {
     let f = super::int8::Forms::int8(&plain, true).unwrap();
     assert_eq!((f.tail[2].epi, f.skip[3]), (Epi::None, None));
     assert!(!f.skipped[3] && !f.skipped[4]);
+}
+
+/// The tail of a 2x network, `Add(PixelShuffle(conv), PixelShuffle(conv))`, runs as one shuffle-sum step that
+/// reads both convolutions' outputs; the shuffles have no step and no buffer.
+#[test]
+fn a_sum_of_two_pixel_shuffles_runs_as_one_step() {
+    let conv = |i: &str, o: &str, w: &str, cin: u32| json!({"op": "Conv2d", "in": [i], "out": o, "cin": cin,
+        "cout": 12, "k": 3, "stride": 1, "pad": 1, "dilation": 1, "groups": 1, "weight": w, "bias": null});
+    let ops = json!([
+        conv("x", "a", "w0", 3),
+        conv("a", "b", "w1", 12),
+        {"op": "PixelShuffle", "in": ["a"], "out": "sa", "r": 2},
+        {"op": "PixelShuffle", "in": ["b"], "out": "sb", "r": 2},
+        {"op": "Add", "in": ["sa", "sb"], "out": "y"},
+    ]);
+    let keys = json!({"domain": "ycbcr444-coded", "crop_to_scale": true, "input_channels": 3, "scale": 2,
+        "int8": {"b": 0.05}});
+    let convs = [("w0", 12, 3, 3), ("w1", 12, 12, 3)];
+    let m = parse(&container(&keys, &ops, &convs)).unwrap();
+    let f = super::int8::Forms::int8(&m, true).unwrap();
+    assert_eq!(f.shuffle_add[4], Some(([1, 2], 2)));
+    assert!(f.skipped[2] && f.skipped[3] && !f.skipped[4]);
+    assert!(f.absent[3] && f.absent[4] && f.float[1] && f.float[2]);
+    let p = m.plan_with([13, 7], u64::MAX, &f).unwrap();
+    assert_forms_sane(&m, &f, &p);
+    // Another reader of a shuffle keeps the separate steps.
+    let mut two = ops.clone();
+    two[4]["out"] = json!("y0");
+    two.as_array_mut().unwrap().push(json!({"op": "Add", "in": ["y0", "sa"], "out": "y"}));
+    let m2 = parse(&container(&keys, &two, &convs)).unwrap();
+    let f2 = super::int8::Forms::int8(&m2, true).unwrap();
+    assert!(f2.shuffle_add.iter().all(Option::is_none) && !f2.skipped[2]);
+    // The float path keeps every step.
+    assert!(super::int8::Forms::floats(&m).shuffle_add.iter().all(Option::is_none));
 }
 
 /// The same residual pattern in a non-bundle model is not folded (5071bd0 folded it by pattern alone).

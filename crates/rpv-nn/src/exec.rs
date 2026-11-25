@@ -395,6 +395,14 @@ fn build_steps(
                     0,
                 ],
             )],
+            Op::Add if let Some(([x, y], r)) = forms.shuffle_add[i] => {
+                let [sc, _, sw] = layout.shapes[x];
+                vec![one(
+                    SHUFFLE,
+                    [buf(x), buf(y), buf(x), buf(x)],
+                    &[sw, sc.div_ceil(4), ow, oh, oq, oc, r.into(), 1],
+                )]
+            }
             Op::Add | Op::Mul => {
                 let add = matches!(n.op, Op::Add);
                 // The int8 skip: `h` (operand `at`) quantised with the convolution's activation scale.

@@ -98,6 +98,9 @@ pub(crate) struct Forms {
     /// Per node: an `Add` with the int8 skip of a bundle part (`residual_skip` "int8", int8 path): the operand
     /// that is `h` (0 or 1) and the activation scale `h` is quantised with.
     pub skip: Vec<Option<(usize, f32)>>,
+    /// Per node: an `Add` of two `PixelShuffle`s (same factor) that nothing else reads, run as one shuffle pass
+    /// of the sum: the two shuffles' inputs and the factor. The shuffles are skipped and their outputs absent.
+    pub shuffle_add: Vec<Option<([usize; 2], u8)>>,
 }
 
 /// Channels of every value.
@@ -136,6 +139,7 @@ impl Forms {
             absent: vec![false; n + 1],
             result: (0..n).map(|i| i + 1).collect(),
             skip: vec![None; n],
+            shuffle_add: vec![None; n],
         }
     }
 
@@ -415,6 +419,32 @@ impl Forms {
                 _ => {}
             }
         }
+        // `Add(PixelShuffle(a), PixelShuffle(b))`: a permutation commutes with the element-wise sum, so one pass
+        // that sums the two shuffled reads writes the same floats.
+        for (i, node) in model.nodes.iter().enumerate() {
+            let shuffled = |o: &Operand| match *o {
+                Operand::Value(x) if x > 0 && readers[x] == [i] && !f.skipped[x - 1] && !f.absent[x] => {
+                    match (&model.nodes[x - 1].op, &model.nodes[x - 1].inputs[..]) {
+                        (Op::PixelShuffle { r }, [Operand::Value(src)]) if !f.absent[*src] => Some((*src, *r)),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            if let (Op::Add, [x, y]) = (&node.op, &node.inputs[..])
+                && !f.skipped[i]
+                && f.skip[i].is_none()
+                && let (Some((a, r)), Some((b, rb))) = (shuffled(x), shuffled(y))
+                && r == rb
+            {
+                for o in [x, y] {
+                    let Operand::Value(v) = *o else { unreachable!() };
+                    f.skipped[v - 1] = true;
+                    f.absent[v] = true;
+                }
+                f.shuffle_add[i] = Some(([a, b], r));
+            }
+        }
         // Reads: a variant reads its input packed (the first convolution: float), every other op reads float;
         // a folded tail reads its extra sources as float at the convolution's step.
         let mut float_read = vec![false; n + 1];
@@ -431,6 +461,11 @@ impl Forms {
             }
             if matches!(f.tail[i].epi, Epi::Attn | Epi::ResF) {
                 for x in f.tail[i].sources {
+                    float_read[x] = true;
+                }
+            }
+            if let Some((sources, _)) = f.shuffle_add[i] {
+                for x in sources {
                     float_read[x] = true;
                 }
             }
