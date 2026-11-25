@@ -10,22 +10,22 @@ Queixa: as redes de restauração pesam na placa do testador do Pedro. Branch `e
   calibração A/A; saída idêntica byte a byte (r1l, r2g e par da rede de movimento). `cargo test -p rpv-nn`: 40 ok.
 - Revertido: leitura larga de pesos (−2,1%, empate pelo piso de 3%).
 
+## Frentes genéricas (pedaço 2)
+
+Medidas no isolado, base contra candidato em ordem ABBA, 4 de cada (`~/.cache/espreme/rpv/20261125/frentes/`):
+abertura até o primeiro quadro 4,04 → 4,02 s; parado 62,5 → 62,4 quadros/s, CPU 1,8 → 1,9%; pico de memória
+1232 → 1235 MB; executável 163,4 → 163,9 MB. Todas EMPATE, nenhuma com candidato barato: ficaram abertas com as
+rotas no estado e os próximos passos no relatório.
+
 ## Próximo pedaço
 
-- Feito: candidato 1 commitado (e3a2f14); medição no player feita (números no estado.md: rede 1x 1080p 8,89 → 6,90 ms
-  pelo próprio player; rede 2x 720p 9,64 → 8,91; quadro apresentado sobe 0,3 ms porque a placa baixa o relógio).
-- Próximo passo exato: frentes genéricas da skill para "otimiza ele" (abertura, parado, memória, peso, fluidez):
-  `mede.py processo` não serve para o player (precisa de tela; o medidor usa só Xvfb) — usar o isolado com
-  `--duration` e medir tempo até o primeiro quadro pelo log, CPU parada com /proc, memória com o pico do
-  processo. Cada frente: uma medida antes; sem candidato óbvio e barato, registrar e seguir. Depois relatório
-  (`~/.cache/espreme/rpv/20261125/relatorio.md`), estado fase 4-fechamento, `hypr-isolado down`, árvore limpa,
-  `cargo test -p rpv --lib` sob o guarda.
-- Não repetir: leitura larga de pesos (empate), 8 pixels (pior), 4 pixels nas convoluções de saída (pior),
-  4 pixels na 32→32 (pior que 2). Guarda fora da tela não funciona: medir dentro do isolado; temporários dentro
-  de `~/.cache/espreme/rpv/20261125`. No isolado o player precisa de `RPV_MODELS_DIR=$HOME/.local/share/rpv/models`
-  e `--image-neural anime` (o automático não liga a rede no clipe curto); `env VAR=… nice -n 19 bin`, nessa ordem.
-- Ideias não testadas: primeira convolução (entrada float) com vários pixels; pesos em buffer uniforme.
+- Feito: tudo. Estado em fase 4-fechamento (`confere-estado.py`: 7 sintomas fechados), relatório em
+  `~/.cache/espreme/rpv/20261125/relatorio.md`, isolado desligado, nada instalado.
+- Se reabrir: candidato seguinte para a rede 2x seria guardar o ladrilho de entrada na memória compartilhada da
+  placa na 32→32 (84% do custo da rede 2x). Não repetir: leitura larga de pesos, 8 pixels, 4 pixels nas saídas e
+  na 32→32, divisão de saída (`x`) não combina com vários pixels.
 
 ## Como verificar
 
-`git log --oneline main..HEAD`; números em `~/.cache/espreme/rpv/20261125/medidas/`.
+`git log --oneline main..HEAD`; números em `~/.cache/espreme/rpv/20261125/medidas/` e `frentes/`;
+`python3 ~/.cache/espreme/rpv/20261125/despacho/confere-estado.py`.
