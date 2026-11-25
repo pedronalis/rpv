@@ -1238,6 +1238,7 @@ fn variant_immediates_and_bindings_match_the_dispatch() {
             stride: 1,
             split: 0,
             px: 1,
+            tile: false,
         };
         let module = naga::front::wgsl::parse_str(&wgsl(key)).unwrap();
         let p = module

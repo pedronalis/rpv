@@ -1,7 +1,7 @@
 48 48 3
 48 48 1 attn
 192 48 1
-32 32 3 prelu res lrelu p2
+32 32 3 prelu res lrelu p2 l
 32 32 1 attn
 128 32 1
 32 48 3

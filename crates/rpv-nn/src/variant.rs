@@ -42,6 +42,9 @@ pub struct Key {
     /// Output pixels along x per invocation of the original form (1: one pixel). Each weight word is loaded once
     /// for all of them; the integer sums, and so the outputs, are the one-pixel ones.
     pub px: u32,
+    /// The multi-pixel form reads its input tile from workgroup memory, loaded once per workgroup (pixels
+    /// interleaved: invocation `lx` of a row takes columns `lx + 8 n`). Same integer sums, same outputs.
+    pub tile: bool,
 }
 
 impl Key {
@@ -74,7 +77,7 @@ impl Key {
             format!("-p{}", self.px)
         } else {
             String::new()
-        }
+        } + if self.tile { "-t" } else { "" }
     }
 }
 
@@ -433,6 +436,7 @@ fn wgsl_px(key: Key) -> String {
         fout,
         pout,
         px,
+        tile,
         ..
     } = key;
     assert!(!fin && px > 1, "{key:?}: the multi-pixel form reads packed input");
@@ -442,6 +446,9 @@ fn wgsl_px(key: Key) -> String {
         cout.div_ceil(4) * 4,
         k / 2,
     );
+    // Tile: `tw` columns by `th` rows, a row padded to `tp` words (8 mod 16) for the subgroup's four rows.
+    let (tw, th) = (8 * px + 2 * pad, 8 + 2 * pad);
+    let tp = (tw + 7) / 16 * 16 + 8;
     let mut s = String::from(
         "struct P { w: u32, h: u32, w_off: u32, m_off: u32, b_off: u32, out_scale: f32, c0: u32, c0s: u32, c1: u32, c1s: u32 }
 @group(0) @binding(0) var<storage, read> src: array<u32>;
@@ -461,41 +468,82 @@ var<immediate> p: P;
     if fout {
         s += "@group(0) @binding(4) var<storage, read_write> dst: array<vec4<f32>>;\n";
     }
-    s += &format!(
-        "@compute @workgroup_size(8, 8, 1)
+    if tile {
+        // The input tile: rows y0 - pad .. y0 + 8 + pad, columns x0 - pad .. x0 + 8 px + pad, one plane per input
+        // quad. Outside the picture the tile holds zero words (the original form's skipped terms).
+        s += &format!(
+            "var<workgroup> tile: array<u32, {}>;
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) l: vec3<u32>) {{
+let xb = wg.x * {}u;
+let y = wg.y * 8u + l.y;
+for (var i = l.y * 8u + l.x; i < {}u; i += 64u) {{
+let q = i % {cq}u;
+let t = i / {cq}u;
+let gx = i32(xb + t % {tw}u) - {pad};
+let gy = i32(wg.y * 8u + t / {tw}u) - {pad};
+var v = 0u;
+if (gx >= 0 && gx < i32(p.w) && gy >= 0 && gy < i32(p.h)) {{ v = src[(u32(gy) * p.w + u32(gx)) * {cq}u + q]; }}
+tile[(q * {th}u + t / {tw}u) * {tp}u + t % {tw}u] = v;
+}}
+workgroupBarrier();
+",
+            cq * th * tp,
+            8 * px,
+            cq * th * tw
+        );
+    } else {
+        s += &format!(
+            "@compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
 let x0 = id.x * {px}u;
 if (x0 >= p.w || id.y >= p.h) {{ return; }}
 "
-    );
+        );
+    }
     for j in 0..oq {
         for n in 0..px {
             s += &format!("var a{j}_{n} = vec4<i32>();\n");
         }
     }
-    s += &format!(
-        "for (var ky = 0; ky < {k}; ky++) {{
+    if tile {
+        s += &format!(
+            "for (var ky = 0u; ky < {k}u; ky++) {{
+for (var kx = 0u; kx < {k}u; kx++) {{
+let tap = ky * {k}u + kx;
+for (var q = 0u; q < {cq}u; q++) {{
+let wi = p.w_off + (tap * {cq}u + q) * {coutp}u;
+let tb = (q * {th}u + l.y + ky) * {tp}u + l.x + kx;
+"
+        );
+        for n in 0..px {
+            s += &format!("let v{n} = tile[tb + {}u];\n", 8 * n);
+        }
+    } else {
+        s += &format!(
+            "for (var ky = 0; ky < {k}; ky++) {{
 let y = i32(id.y) + ky - {pad};
 if (y < 0 || y >= i32(p.h)) {{ continue; }}
 for (var kx = 0; kx < {k}; kx++) {{
 let tap = u32(ky * {k} + kx);
 "
-    );
-    for n in 0..px {
-        s += &format!(
-            "let xt{n} = i32(x0) + {n} + kx - {pad};
+        );
+        for n in 0..px {
+            s += &format!(
+                "let xt{n} = i32(x0) + {n} + kx - {pad};
 let ok{n} = xt{n} >= 0 && xt{n} < i32(p.w);
 let b{n} = (u32(y) * p.w + u32(select(0, xt{n}, ok{n}))) * {cq}u;
 "
-        );
-    }
-    s += &format!(
-        "for (var q = 0u; q < {cq}u; q++) {{
+            );
+        }
+        s += &format!(
+            "for (var q = 0u; q < {cq}u; q++) {{
 let wi = p.w_off + (tap * {cq}u + q) * {coutp}u;
 "
-    );
-    for n in 0..px {
-        s += &format!("let v{n} = select(0u, src[b{n} + q], ok{n});\n");
+        );
+        for n in 0..px {
+            s += &format!("let v{n} = select(0u, src[b{n} + q], ok{n});\n");
+        }
     }
     for j in 0..oq {
         for i in 0..4 {
@@ -514,7 +562,11 @@ let wi = p.w_off + (tap * {cq}u + q) * {coutp}u;
     }
     s += "}\n}\n}\n";
     for n in 0..px {
-        s += &format!("if (x0 + {n}u < p.w) {{\nlet o = (id.y * p.w + x0 + {n}u) * {oq}u;\n");
+        s += &if tile {
+            format!("if (xb + l.x + {}u < p.w && y < p.h) {{\nlet o = (y * p.w + xb + l.x + {}u) * {oq}u;\n", 8 * n, 8 * n)
+        } else {
+            format!("if (x0 + {n}u < p.w) {{\nlet o = (id.y * p.w + x0 + {n}u) * {oq}u;\n")
+        };
         for j in 0..oq {
             let vec4 = |at: &str, stride: &str| {
                 let lane = |i: u32| format!("wf(p.{at} + {}u{stride})", 4 * j + i);

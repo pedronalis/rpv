@@ -66,4 +66,6 @@ Trabalho novo sai da `main`.
 
 ## Em voo
 
+- [ ] 2026-11-25 19:04 · despacha rpv-espreme2 · /home/pedro/dev/worktrees/rpv-espreme2-20261125 · retomado no prompt 1/3 · `despacha.sh status rpv-espreme2`
+
 - [ ] 2026-11-25 15:43 · despacha rpv-espreme · /home/pedro/dev/worktrees/rpv-espreme-20261125 · em voo · `despacha.sh status rpv-espreme`

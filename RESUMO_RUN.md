@@ -1,32 +1,28 @@
-# Resumo do run espreme rpv 2026-11-25
+# Resumo do run espreme rpv rodada 2 (2026-11-25), frente 1
 
-Queixa: as redes de restauração pesam na placa do testador do Pedro. Branch `espreme/2026-11-25` (worktree
-`~/dev/worktrees/rpv-espreme-20261125`), base main 87c8e21. Estado da skill: `~/.cache/espreme/rpv/20261125/estado.md`.
+Queixa: as redes de restauração pesam na placa do testador do Pedro. Branch `espreme2/2026-11-25` (worktree
+`~/dev/worktrees/rpv-espreme2-20261125`), base `1b53650` (contém `e3a2f14`, instalado). Estado da skill:
+`~/.cache/espreme/rpv/20261125-r2/estado.md`. Rodada 1: `~/.cache/espreme/rpv/20261125/`.
 
 ## Feito
 
-- e3a2f14 `perf(nn)`: convoluções inteiras 3x3 calculam vários pixels por invocação. Rede 1x 1080p 8,77 → 6,76 ms
-  (−23%), rede 2x 720p 9,63 → 8,89 ms (−7,8%), medido por `mede.py rodadas` (10 pares, ordem sorteada) contra
-  calibração A/A; saída idêntica byte a byte (r1l, r2g e par da rede de movimento). `cargo test -p rpv-nn`: 40 ok.
-- Revertido: leitura larga de pesos (−2,1%, empate pelo piso de 3%).
-
-## Frentes genéricas (pedaço 2)
-
-Medidas válidas em `~/.cache/espreme/rpv/20261125/frentes/on2/` (rede ligada, cache de shaders do driver privado e
-gravável, ABBA, mediana de 3): primeira imagem 0,427 → 0,431 s; parado 62,33 → 62,33 quadros/s, CPU 2,0 → 1,83%;
-pico de memória 638,5 → 642,1 MB; executável 163,4 → 163,9 MB. Com cache de shaders vazio: 4,48 → 4,79 s (1 cada).
-As medidas anteriores em `frentes/*.json` e `frentes/on/` não valem (rede desligada por caminho de modelos errado
-dentro do isolado; cache de shaders só leitura). A suíte `cargo test -p rpv --lib` passou sob o guarda (497 ok).
+- Candidato 1 escrito (não commitado): ladrilho de entrada na memória compartilhada do grupo de trabalho para as
+  convoluções inteiras de vários pixels (`l` no `variants.txt`), ligado na 32→32 da rede 2x. Binários de teste em
+  `20261125-r2/bin/`: T1=K1 (32→32 p2 l: r2g 7,99 ms contra 8,89), T2 (p4 l: 8,47, pior), T3/T4/T5 (24→24 com
+  ladrilho p4/p2/p3: r1l 6,98/6,78/7,21 contra 6,76, sem ganho), T6 (+ 32→12 p2 l: r2g 7,81), T7=C1 (+ 24→3 e
+  32→12 p2 l: r1l 6,68, r2g 7,80), T8 (saídas p4 l: pior). Identidade byte a byte de T1, K1, C1 em r1l, r2g e RIFE.
+- `cargo test -p rpv-nn` sob o guarda: 40 ok com o K1.
 
 ## Próximo pedaço
 
-- Feito: tudo. Estado em fase 4-fechamento (`confere-estado.py`: 7 sintomas fechados), relatório em
-  `~/.cache/espreme/rpv/20261125/relatorio.md`, isolado desligado, nada instalado.
-- Se reabrir: candidato seguinte para a rede 2x seria guardar o ladrilho de entrada na memória compartilhada da
-  placa na 32→32 (84% do custo da rede 2x). Não repetir: leitura larga de pesos, 8 pixels, 4 pixels nas saídas e
-  na 32→32, divisão de saída (`x`) não combina com vários pixels.
+- Feito: tudo acima. Medidas `medidas/ab-k1-r2g` (sem `--campo`, refazer) e `aa-r2g` (parou em 6 pares, não usar).
+- Próximo passo exato: (1) identidade em tamanho quebrado (largura não múltipla de 16, altura não múltipla de 8) do
+  K1 contra o B da rodada 1; (2) 10 pares K1 contra B da rodada 1 com `--campo frame_ms:frame_ms:ms --campo
+  conv_ms:conv_ms:ms` e `compara --ruido` com o `ruido-r2g.json` da rodada 1; (3) custo da rede de movimento antes e
+  depois; (4) player antes/depois intercalado; (5) commit; depois saídas com ladrilho (C1 contra K1) e medição por
+  camada da rede 1x.
+- Não repetir: ladrilho na 24→24 (T3-T5), p4 com ladrilho (T2, T8).
 
 ## Como verificar
 
-`git log --oneline main..HEAD`; números em `~/.cache/espreme/rpv/20261125/medidas/` e `frentes/`;
-`python3 ~/.cache/espreme/rpv/20261125/despacho/confere-estado.py`.
+`git log --oneline 1b53650..HEAD`; `python3 ~/.cache/espreme/rpv/20261125-r2/despacho/confere.py 1`.
