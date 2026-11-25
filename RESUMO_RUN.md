@@ -6,31 +6,31 @@ Queixa: as redes de restauração pesam na placa do testador do Pedro. Branch `e
 
 ## Feito
 
-- 86ce1b3 `perf(nn)`: a camada principal da rede 2x (32→32) lê o pedaço da imagem de entrada uma vez por grupo de
-  trabalho, na memória compartilhada; 2 pixels por invocação. rpv-nn-check 9,44 → 7,89 ms (−16,5%, 10 de 10).
-- 0724958 `perf(nn)`: o fim da rede 2x (dois embaralhamentos de pixels e uma soma) virou uma passada só no caminho
-  int8. Soma dos passos 7,72 → 7,43 ms (−3,8%, 10 de 10). Teste novo no crate.
-- Player, linha "neural plan" total_ms, intercalado na mesma sessão contra o build instalado: rede 2x 720p 9,17 →
-  7,46 ms (−18,6%); rede 1x 1080p 6,91 → 6,91 (sem mudança).
-- Saída idêntica byte a byte: rede 2x (720p e 1270x714), rede 1x 1080p, par da rede de movimento (que ficou em
-  5,27 → 5,27 ms). `cargo test -p rpv-nn`: 41 ok.
-- Descartados: ladrilho na 24→24 da rede 1x (T3-T5), 4 pixels com ladrilho (T2, T8), ladrilho nas saídas (EMPATE).
+- Pedaço 1: 86ce1b3 ladrilho da entrada na 32→32 (rede 2x); 0724958 embaralhar+somar numa passada (int8).
+- Pedaço 2: b4ac951 pesos da camada na memória compartilhada do grupo (formas de vários pixels); bcf2568 o mesmo na
+  forma de 1 pixel (até 32 KiB); dcd856c 24→24 com 2 pixels por invocação; c08b0f9 pesos do grupo lidos de 4 em 4.
+- Player, linha "neural plan" total_ms, intercalado na mesma sessão contra o build instalado (e3a2f14): rede 2x 720p
+  8,91 → 4,24 ms (−52%); rede 1x 1080p 6,92 → 3,69 ms (−47%). Arquivos `player/f1-*`.
+- Saída idêntica byte a byte em todos os commits: int8 e fp32 nas duas redes, 1270x714 (grupos parciais na borda),
+  par da rede de movimento. `cargo test -p rpv-nn` 41 ok; teste das redes reais (ignorado por padrão) ok.
+- Descartados (medidos): grupo de 16 linhas (EMPATE −2,9%/−0,8%), 4 e 32 linhas, leitura larga na forma de 1 pixel,
+  4/3/1 pixels e ladrilho na 24→24, 4/3 pixels e sem ladrilho na 32→32 (todos piores).
 
 ## Próximo pedaço
 
-- Pedaço 2 (sessão 2): conferências da fusão feitas (teste das redes reais ok; fp32 idêntico nas duas redes).
-  Teto da 24→24: sem leitura de pesos −22% no passo, sem leitura de entrada −10%. Daí o b4ac951: pesos da camada
-  na memória compartilhada do grupo nas formas de vários pixels. rpv-nn-check 10 pares: 2x 720p 7,44 → 4,94 ms
-  (−33,6%), 1x 1080p 6,75 → 4,79 ms (−29,1%), 10 de 10. Identidade byte a byte: int8, fp32, 1270x714, rede de
-  movimento. Medidas `medidas/w3-r2g`, `w3-r1l`. Binário `bin/W3` (= b4ac951).
-- Próximo: (1) medir o player (plan.sh) B contra W3 e atualizar a tabela; (2) pesos no grupo também na forma de
-  1 pixel (primeira e últimas convoluções) e na forma dividida da rede de movimento; (3) com os pesos no grupo,
-  testar de novo pixels por invocação (p8 na 24→24, p4 na 32→32) e ladrilho na 24→24.
-- Ferramentas novas: `harness/c24.sh <tag> <rodada> [modelo] [tamanho] [op]` (passo por camada),
-  `ident-odd.sh <bin> <tag>` (1270x714, três redes).
-- Achado não feito: o cache de custos do player não muda quando os shaders mudam (chave sem versão do shader);
-  depois de atualizar, o player usa os custos antigos (mais altos) até o cache ser refeito.
-- Não repetir: ladrilho na 24→24 sem pesos no grupo, p4 com ladrilho, ladrilho nas saídas, leitura larga de pesos.
+- Feito: tudo acima, commitado; tabela em `20261125-r2/estado.md` atualizada (o portão passa). Isolado ligado ao
+  fim do pedaço 2: desligar se não for usar (`hypr-isolado down`).
+- Próximo candidato 1 (rede 2x, teto ~0,2 ms de 4,24 = ~5%): calcular a convolução 3→12 1x1 da entrada (forma
+  float, ordem fma por canal de entrada, mais o viés) dentro da passada embaralhar+somar, eliminando um passe que
+  escreve e relê 12 canais float. Mesma ordem de contas = saída idêntica; conferir byte a byte.
+- Próximo candidato 2 (rede 1x, teto 0,12 de 3,69 = 3,3%): soma final do resíduo dentro da 24→3 de saída.
+- Depois: medir de novo por camada (`harness/c24.sh`) e parar quando nenhum candidato tiver teto acima de 3%.
+  Rede de movimento: os pesos no grupo deram −1,3% nela (5,26 → 5,19); fora do escopo desta frente.
+- Ferramentas: `harness/c24.sh <tag> <rodada> [modelo] [tamanho] [op]`, `ident.sh`, `ident-odd.sh <bin> <tag>`,
+  `mk.sh <tag>` (rpv-nn-check). Player: `cargo build --release -p rpv --bin rpv` sob o guarda, copiar para
+  `bin/<tag>/rpv`, `harness/plan.sh <tag> <clipe> <saída>` (B = build instalado). Medida formal: `mede.py rodadas
+  --n 10 --aquece 2` com `harness/nn-time.sh` e `compara --pareado --min-pct 3`.
+- Não repetir: os descartados acima e os da rodada 1.
 
 ## Como verificar
 
