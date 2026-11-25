@@ -1,3 +1,17 @@
+## Player oficial único: rede final + Interface nova (24/11, ~22h40)
+
+- Pedro aprovou a fusão da Interface ("deixa só o rpv oficial").
+- **Instalado** em `~/.local/bin/rpv`: ramo `feat/final` em `~/dev/worktrees/rpv-dobro`, commit `2c1ad26`
+  (= `feat/dobro-proprio` `1821a17` + os 9 commits de `feat/interface-responsiva` até `a1b661b`, aplicados sem
+  conflito; árvore limpa), binário SHA-256 `120a86176f5bee48b21189804d47471f063c7ad5690d77ed9dba203b7fbd0139`.
+  Redes e `rpv.conf` iguais à instalação anterior (a de teste não tinha nada próprio guardado).
+- Provas: `target/dobro/merged/` (testes rpv lib 496, bin 45, rpv-text 30, rede listada, clippy); telas da
+  interface iguais às da versão de teste em barra, config, leg, inicio e info a 2560x1440 (`shots-merged` x
+  `shots-iface`); reprodução igual à final em b135, c09, guin e avalon (`blur-diag/caps-merged`).
+- **Retorno:** `target/installed-before-final-ui.qYfDzwgk/` (binário `7e8a80a5…`, conf, os dois lançadores).
+- **Removidos:** lançador "Interface (teste)" e as pastas interface-*; não há mais prévias. Base para trabalho
+  novo: `feat/final`.
+
 ## Versão final instalada: R1L 1x + R2G 2x no player do dia a dia (24/11, ~20h)
 
 - Pedro encerrou o treino após o voto 6 (empate R2G e R2F) e pediu a versão final com as de teste removidas.
@@ -187,7 +201,7 @@ worktree `~/dev/worktrees/rpv-interface`, ramo
 idiomas), 5 (estilos de legenda no motor, revisão corrigida em
 `36f829a`), 6 (parte de legenda nas configurações, `a1b661b`, com
 os achados da revisão corrigidos) e 7 (fechamento) fechadas. Plano
-inteiro feito; espera o Pedro usar o lançador de teste e aprovar a
+inteiro feito; FUNDIDO no player oficial em 24/11 (ver topo). Era: espera o Pedro aprovar a
 fusão no player principal. Comparação desenho × player:
 https://claude.ai/artifact/KyVZMuhGXenE74ARdFdVYV
 Instalado 24/11 (etapa 6): lançador "RPV — Interface (teste)"
