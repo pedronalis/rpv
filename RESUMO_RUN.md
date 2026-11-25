@@ -18,27 +18,19 @@ Queixa: as redes de restauração pesam na placa do testador do Pedro. Branch `e
 
 ## Próximo pedaço
 
-- Feito: tudo acima, commitado; estado em `20261125-r2/estado.md` com as duas linhas `[frente 1]` (o portão já
-  passa). Isolado desligado.
-- Primeiro, conferências da fusão: (a) testes `#[ignore]` com redes reais (`vectors_dir()`; se os vetores
-  existirem, `cargo test -p rpv-nn -- --ignored` sob o guarda; senão ler o que afirmam sobre `skipped` e passos);
-  (b) caminho fp32 (o shader de embaralhar também serve o fp32): dumps `--precision fp32` da rede 2x 720p, B da
-  rodada 1 contra `bin/S1`, `cmp`.
-- Teto antes de candidato na rede 1x: dois builds descartáveis (não commitar), um trocando a leitura de entrada e
-  outro a de pesos da 24→24 por valor dos imediatos; medir o passo. Queda abaixo de 3% elimina forma de grupo e
-  layout de pesos: registrar o teto e fechar a linha 1x como `aberto` com esses números.
-- Soma final dentro da convolução de saída: teto 0,12 de 6,91 ms (1,7%) na 1x e 0,18 de 7,46 ms (2,4%) na 2x,
-  abaixo do piso: registrar, não implementar.
-- No fechamento: `git status` por último; `handoff.md` pode estar modificado (linha "Em voo"): commitar.
-- Depois (só se o teto deixar espaço): rede 1x (24→24 p4 = 88% do custo, 6 camadas de ~0,9 ms em 1080p). Um candidato por vez,
-  medido com `harness/nn-time.sh` (tem `steps_ms`) em 10 pares contra `bin/S1`: (1) forma do grupo de trabalho da
-  24→24 p4 (16x4 e 4x16 em vez de 8x8); (2) a 24→3 de saída somando o resíduo (o `Add` final) no próprio passo;
-  (3) na rede 2x, ladrilho com grupo 8x16. Se nenhum passar o piso de 3%, fechar a linha 1x como `aberto` com as
-  rotas tentadas e encerrar (desligar o isolado).
-- Como subir o isolado: `hypr-isolado up 1920x1080 --bind ~/.cache/espreme/rpv/20261125-r2 --bind
-  ~/.cache/espreme/rpv/20261125` (sem os binds a gravação falha). Build do medidor: `bash
-  ~/.cache/espreme/rpv/20261125-r2/mk.sh <tag>`.
-- Não repetir: ladrilho na 24→24, p4 com ladrilho, ladrilho nas saídas, leitura larga de pesos (rodada 1).
+- Pedaço 2 (sessão 2): conferências da fusão feitas (teste das redes reais ok; fp32 idêntico nas duas redes).
+  Teto da 24→24: sem leitura de pesos −22% no passo, sem leitura de entrada −10%. Daí o b4ac951: pesos da camada
+  na memória compartilhada do grupo nas formas de vários pixels. rpv-nn-check 10 pares: 2x 720p 7,44 → 4,94 ms
+  (−33,6%), 1x 1080p 6,75 → 4,79 ms (−29,1%), 10 de 10. Identidade byte a byte: int8, fp32, 1270x714, rede de
+  movimento. Medidas `medidas/w3-r2g`, `w3-r1l`. Binário `bin/W3` (= b4ac951).
+- Próximo: (1) medir o player (plan.sh) B contra W3 e atualizar a tabela; (2) pesos no grupo também na forma de
+  1 pixel (primeira e últimas convoluções) e na forma dividida da rede de movimento; (3) com os pesos no grupo,
+  testar de novo pixels por invocação (p8 na 24→24, p4 na 32→32) e ladrilho na 24→24.
+- Ferramentas novas: `harness/c24.sh <tag> <rodada> [modelo] [tamanho] [op]` (passo por camada),
+  `ident-odd.sh <bin> <tag>` (1270x714, três redes).
+- Achado não feito: o cache de custos do player não muda quando os shaders mudam (chave sem versão do shader);
+  depois de atualizar, o player usa os custos antigos (mais altos) até o cache ser refeito.
+- Não repetir: ladrilho na 24→24 sem pesos no grupo, p4 com ladrilho, ladrilho nas saídas, leitura larga de pesos.
 
 ## Como verificar
 
