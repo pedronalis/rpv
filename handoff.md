@@ -2,9 +2,11 @@
 Atualizado: 2026-11-25 09:15
 - Instalado em `~/.local/bin/rpv`: `feat/final` `bff442d` (worktree `~/dev/worktrees/rpv-dobro`) = redes finais (R1L 1x, R2G 2x)
   + Interface nova + correção do fechamento ao mudar opção de imagem. Único player; nenhuma prévia sobrou.
-- `feat/final` sem push e sem merge na `main`. Na `main` deste checkout: `AGENTS.md` e `CLAUDE.md` modificados e
-  `docs/plans/2026-11-24-interface-responsiva.md`, `docs/design/interface/mockups/{config-v2,.chrome}` sem commit
-  (já estavam assim no início da sessão; não são desta sessão).
+- 25/11: `feat/final` e `feat/restauro2-lab` (com as configs R2E/F/G) juntados na `main` (merges `a4ab3fe`, `170f523`);
+  regras do projeto, plano da interface e mockups config-v2 commitados. Sem remoto configurado: nada foi enviado.
+  Os testes do laboratório na `main` pedem `lab/nn/setup.sh` (o treinador só existe no worktree do lab).
+- Fora da `main` de propósito: pilotos `pilot/r2*` e `feat/restauro2-r1b-variants` (trocariam a lista de redes),
+  `feat/wma-voice`, `fix/guin14-audio-horizon`, `fix/startup-service-context`, `diag/cpu-stage-profile` (antigos, 9-11/11).
 - Resoluções medidas: até 480p, 720p, 1080p e filmes. Sem medir: 576p/540p (DVD) e 4K.
 
 ## Próximo
@@ -2793,7 +2795,7 @@ Sondagem GPU concluída, `target/phase2-global-priority-probe.*`, código0/zeroX
 - [ ] 2026-11-25 · aviso da tecla de interpolação mostra o modo escolhido, não o efetivo quando a rede 2x corta para Off
 - [ ] 2026-11-25 · "144 Hz" no isolado mediu intervalo de 6,02 ms (parece 165 Hz); não investigado
 - [ ] 2026-11-25 · rede desligada por "could not keep up" na 1ª abertura de 1080p no isolado (placa fria?)
-- [ ] 2026-11-25 · levar `feat/final` para a `main` (só com "publica agora" para push)
+- [ ] 2026-11-25 · repo sem remoto: publicar exige criar um (Pedro decide onde)
 - Câmera: pan desenhado de 3 em 3 para e anda (limite do `shift` em `motion_path.rs:134`); espalhar o passo pelos 3 pares é proposta separada, vale para Câmera e Completa.
 
 - 10/11: decodificadores nativos (HEVC confirmado em `hevc-g24.mkv`) pulam até a keyframe seguinte após dano dentro do GOP (1/25 quadros), enquanto a ponte mostra 25/25 com ocultação. Em gravações DVB com erros isso vira congelamento em vez de mancha. Política de recuperação/ocultação nativa a decidir para todos os codecs.
