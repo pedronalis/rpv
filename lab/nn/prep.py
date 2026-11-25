@@ -26,6 +26,7 @@ import degrade  # noqa: E402
 
 OUT = Path("/media/SSD/IA/rpv-nn")
 SET = OUT / "anime"
+REDRAW = SET / "hr-redraw"  # teacher.py's target, recorded under the manifest's hr_redraw key, outside total_bytes
 CEILING = 25 * 10 ** 9
 MAX_STEP = 3.0
 CLIP_SECONDS = 4
@@ -269,11 +270,12 @@ def write_manifest(sources, heldout, jobs, skipped):
     assert manifest["total_bytes"] <= CEILING, "disk ceiling exceeded"
 
 
-def directory_bytes():
-    """Bytes of the dataset itself: tiles and clip records (not the manifest, selection or other folders)."""
+def directory_bytes(tops=None):
+    """Bytes of the dataset itself: tiles and clip records (not the manifest, selection, hr-redraw or other folders)."""
     total = 0
-    for top in (SET, OUT / "clips"):
-        for root, _, files in os.walk(top):
+    for top in tops or (SET, OUT / "clips"):
+        for root, dirs, files in os.walk(top):
+            dirs[:] = [d for d in dirs if Path(root, d) != REDRAW]
             total += sum(os.stat(os.path.join(root, f)).st_size for f in files)
     return total
 
@@ -367,16 +369,22 @@ def verify():
             problems.append(f"{k}: {len(names - have)} missing, {len(have - names)} unexpected")
     if sum(len(r["tiles"]) for r in manifest["clips"]) != manifest["tiles"]:
         problems.append("tile count does not match the clip records")
-    total = directory_bytes()
-    if total != manifest["total_bytes"] or total > manifest["ceiling_bytes"]:
-        problems.append(f"bytes {total} vs manifest {manifest['total_bytes']} / ceiling {manifest['ceiling_bytes']}")
+    total, redraw = directory_bytes(), directory_bytes((REDRAW,))
+    if total != manifest["total_bytes"] or total + redraw > manifest["ceiling_bytes"]:
+        problems.append(f"bytes {total} (+ {redraw} hr-redraw) vs manifest {manifest['total_bytes']} / "
+                        f"ceiling {manifest['ceiling_bytes']}")
+    if "hr_redraw" in manifest:
+        have = {f for f in os.listdir(REDRAW) if os.path.getsize(REDRAW / f)} if REDRAW.exists() else set()  # 0 bytes: a reset
+        if len(have) != manifest["tiles"] or have != expected["hr"] or redraw != manifest["hr_redraw"]["bytes"]:
+            problems.append(f"hr-redraw: {len(have)} files for {manifest['tiles']} tiles, {redraw} bytes vs "
+                            f"{manifest['hr_redraw']['bytes']}")
     for record in manifest["clips"]:
         if record["tiles"] and all((SET / k / t).exists() for k in expected for t in record["tiles"]):
             if degrade.clip_digest(SET, record["tiles"]) != record["sha256"]:
                 problems.append(f"sha256 mismatch for clip {record['clip']}")
     sample = random.Random(0).sample(sorted(expected["hr"]), min(60, len(expected["hr"]))) if expected["hr"] else []
     for name in sample:
-        for k, size in (("hr", 512), ("lq1x", 512), ("lq2x", 256)):
+        for k, size in (("hr", 512), ("lq1x", 512), ("lq2x", 256)) + ((("hr-redraw", 512),) if "hr_redraw" in manifest else ()):
             img = cv2.imread(str(SET / k / name), cv2.IMREAD_COLOR)
             if img is None or img.shape != (size, size, 3):
                 problems.append(f"bad image {k}/{name}")

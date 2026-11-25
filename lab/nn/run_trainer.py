@@ -24,5 +24,8 @@ sys.path.insert(0, str(TRAINER))
 from traiNNer.check import check_dependencies as _gate  # noqa: E402
 
 _gate.check_dependencies = lambda: None
+import qat  # noqa: E402
+
+qat.register()   # network types compact_qat and spanf3_qat: training with the int8 simulation
 sys.argv = [str(TRAINER / "train.py"), *sys.argv[1:]]
 runpy.run_path(str(TRAINER / "train.py"), run_name="__main__")

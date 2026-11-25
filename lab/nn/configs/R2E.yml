@@ -1,0 +1,62 @@
+# R2E: R2T2 fine-tuned 30k on the step-1 pilot (target/dobro/blur-diag/pilot/PREDICT.md in rpv-dobro): T-entrada targets (flats = polar Catmull-Rom 2x of the input, strokes = teacher redraw capped at the source darkness, source colour), inputs at three x264 levels (CRF 12, CRF 18, the R2 recipe). Same network, losses and pipeline as R2T2.
+name: rpv-R2E
+scale: 2
+use_amp: true
+amp_bf16: false
+use_channels_last: true
+fast_matmul: false
+use_compile: false
+num_gpu: auto
+manual_seed: 1024
+
+datasets:
+  train:
+    name: anime-pilot
+    type: pairedimagedataset
+    dataroot_gt: [/media/SSD/IA/rpv-nn/anime/pilot-r1lchar/tentrada-light, /media/SSD/IA/rpv-nn/anime/pilot-r1lchar/tentrada-medium, /media/SSD/IA/rpv-nn/anime/pilot-r1lchar/tentrada-current]
+    dataroot_lq: [/media/SSD/IA/rpv-nn/anime/pilot-r1lchar/lq2x-light, /media/SSD/IA/rpv-nn/anime/pilot-r1lchar/lq2x-medium, /media/SSD/IA/rpv-nn/anime/pilot-r1lchar/lq2x-current]
+    lq_size: 96
+    use_hflip: true
+    use_rot: true
+    num_worker_per_gpu: 4
+    batch_size_per_gpu: 16
+    accum_iter: 1
+
+network_g:
+  type: compact_qat
+  num_feat: 32
+  num_conv: 8
+
+path:
+  pretrain_network_g: experiments/rpv-R2T2/models/net_g_ema_100000.safetensors
+  param_key_g: ~
+  strict_load_g: true
+  resume_state: ~
+
+train:
+  ema_decay: 0.999
+  ema_power: 0.75
+  grad_clip: false
+  optim_g:
+    type: AdamW
+    lr: !!float 5e-5
+    weight_decay: 0
+    betas: [0.9, 0.99]
+  scheduler:
+    type: MultiStepLR
+    milestones: [15000, 24000]
+    gamma: 0.5
+  total_iter: 30000
+  warmup_iter: -1
+  losses:
+    - type: charbonnierloss
+      loss_weight: 1.0
+    - type: mssimloss
+      loss_weight: 0.1
+      test_y_channel: false
+
+logger:
+  print_freq: 50
+  save_checkpoint_freq: 1000
+  save_checkpoint_format: safetensors
+  use_tb_logger: true

@@ -206,7 +206,7 @@ def load_net(spec, out_dir, device="cpu"):
     path = Path(path)
     if path.suffix == ".rpvnn":
         return label or path.stem, rpvnn.read(path)
-    m = re.search(r"rpv-([A-Z])\b", str(path))
+    m = re.search(r"rpv-([A-Z][0-9]?[a-zA-Z]?)\b", str(path))   # C, Dq, R1a, R2L
     if not m:
         raise SystemExit(f"{path}: cannot tell the config; keep the checkpoint inside its rpv-<L> folder")
     config = export.load_config(HERE / "configs" / f"{m.group(1)}.yml")
@@ -283,7 +283,8 @@ class Lpips:
 
 def check_frame_alignment(target, lq, lw, lh, w, h, kind, n, label):
     """prep.py's test on every frame: the degraded luma must match its own target at least as well as the
-    neighbouring frames' targets (within 0.5 dB). A shifted frame fails the whole case."""
+    neighbouring frames' targets (within 0.5 dB), wherever the neighbour is a different picture. A shifted frame
+    fails the whole case."""
     def ref(t):
         return degrade.reference_for(kind, degrade.planes(target[t], w, h)[0])
     margin = 8
@@ -295,6 +296,11 @@ def check_frame_alignment(target, lq, lw, lh, w, h, kind, n, label):
                 refs[k] = crop(ref(k))
         own = degrade.psnr(refs[t], crop(degrade.planes(lq[t], lw, lh)[0]))
         for k in (t - 1, t + 1):
+            # A neighbour that is the same drawing held (targets within 40 dB: only source noise apart) cannot
+            # tell a shift apart, and the codec may repeat it; a real shift shows where the drawing changes.
+            # Measured on a clip animated on threes: held frames 50-54 dB apart, changes 25-28 dB.
+            if 0 <= k < n and degrade.psnr(refs[k], refs[t]) >= 40:
+                continue
             if 0 <= k < n and degrade.psnr(refs[k], crop(degrade.planes(lq[t], lw, lh)[0])) > own + 0.5:
                 raise SystemExit(f"{label}: frame {t} of the degraded clip matches the target of frame {k} better "
                                  f"than its own ({own:.2f} dB): frames are shifted")

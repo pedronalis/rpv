@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """GPU guard for the rpv restoration lab (lab/nn).
 
-  phase9-lab.py train <A|B|C|D|E>                 chunks of <= 15 min until the config's iterations are done
+  phase9-lab.py train <A|B|C|D|E|Dq|Eq|F|G|H|R2|R1a|R1b|R2L|R1L|R1S|R2T1|R2T2>  chunks of <= 15 min until the config's iterations are done
   phase9-lab.py measure <model> --iterations N  iterations/s and projected hours -> target/phase9/lab/measure-<model>.json
+  phase9-lab.py teacher [--verify]              lab/nn/teacher.py (the redraw target) in the same chunks, same checks
   phase9-lab.py status
 
 The trainer touches the GPU only while both real displays are dark, Pedro's player is not running, no timing
@@ -33,7 +34,11 @@ EXIT_YIELD = 75
 EXIT_FAULT = 3
 LAB = ROOT / 'lab/nn'
 RUNS = LAB / 'trainer/experiments'  # the trainer's own output folder; checkpoints are pruned, so it stays small
-MODELS = ('A', 'B', 'C', 'D', 'E')
+MODELS = ('A', 'B', 'C', 'D', 'E', 'Dq', 'Eq', 'F', 'G', 'H',   # Dq, Eq: D and E trained with the int8 simulation (lab/nn/qat.py)
+          'R2', 'R1a', 'R1b',                                      # Dq, C, F fine-tuned on the redraw target (anime/hr-redraw)
+          'R2L', 'R1L', 'R1S',                                     # the long trainings of R2, R1b and R1a, from their pilot EMAs
+          'R2T1', 'R2T2',                                          # R2L fine-tuned on the corrected targets hr-redraw-t1, -t2
+          'R2E', 'R2F', 'R2G')                                          # R2T2 fine-tuned 30k on the R1L-character pilots (T-entrada; limited strokes + flat-weighted loss)
 
 
 def main_checkout():
@@ -190,7 +195,11 @@ class RealEnv:
     sleep = staticmethod(time.sleep)
 
     def start_trainer(self, config, lock, log):
-        return Trainer(chunk_config(config), lock, log)
+        return Trainer([str(LAB / 'run_trainer.py'), '-opt', str(chunk_config(config)), '--auto_resume'], lock, log,
+                       LAB / 'trainer')
+
+    def start_teacher(self, arguments, lock, log):
+        return Trainer([str(LAB / 'teacher.py'), *arguments], lock, log, LAB)
 
 
 def chunk_config(config):
@@ -240,21 +249,19 @@ def die_with_parent():
 
 
 class Trainer:
-    """The trainer inside its own scope: nice 19, four CPUs, a memory limit. The lock descriptor is inherited
-    so the lock outlives this guard if it is killed."""
+    """A lab Python script (the trainer or the teacher) inside its own scope: nice 19, four CPUs, a memory limit.
+    The lock descriptor is inherited so the lock outlives this guard if it is killed."""
 
-    def __init__(self, config, lock, log):
+    def __init__(self, arguments, lock, log, cwd):
         self.unit = 'rpv-phase9-lab-' + uuid.uuid4().hex + '.scope'
         python = LAB / '.venv/bin/python'
         command = ['systemd-run', '--user', '--scope', '--quiet', '--collect', '--unit=' + self.unit,
                    '--property=CPUQuota=400%', '--property=MemoryMax=10G', '--property=MemorySwapMax=0',
                    f'--property=RuntimeMaxSec={int(CHUNK_SECONDS + 60)}',
-                   'nice', '-n', '19', 'taskset', '-c', '0-3',
-                   str(python), str(LAB / 'run_trainer.py'), '-opt', str(config), '--auto_resume']
+                   'nice', '-n', '19', 'taskset', '-c', '0-3', str(python), *arguments]
         self.log = open(log, 'ab')
         self.child = subprocess.Popen(command, stdout=self.log, stderr=subprocess.STDOUT, start_new_session=True,
-                                      preexec_fn=die_with_parent, pass_fds=(lock.fileno(),),
-                                      cwd=LAB / 'trainer')
+                                      preexec_fn=die_with_parent, pass_fds=(lock.fileno(),), cwd=cwd)
 
     def poll(self):
         return self.child.poll()
@@ -318,8 +325,10 @@ def stop_trainer(env, child, grace=STOP_GRACE):
 
 # ---- one chunk -------------------------------------------------------------------------------------------
 
-def run_chunk(env, config, experiment, total_iterations, log, chunk_seconds=CHUNK_SECONDS):
-    """Returns ('done'|'chunk'|'yield', detail). Raises GpuFault on a latch or a new Xid, TrainerFailed on a crash."""
+def guarded(env, start, chunk_seconds=CHUNK_SECONDS, settle=lambda: None, finish=lambda: None):
+    """One child under every check: ('exit', code) when it ended by itself, else ('chunk'|'yield', reason) after
+    stopping it. `settle` runs before the start and after the child ends, `finish` before the lock is released.
+    Raises GpuFault on a latch or a new Xid."""
     reason = unavailable(env)
     if reason:
         return 'yield', reason
@@ -331,9 +340,14 @@ def run_chunk(env, config, experiment, total_iterations, log, chunk_seconds=CHUN
         reason = unavailable(env)
         if reason:
             return 'yield', reason
-        watch = env.kernel_watch()
-        prepare_resume(experiment)
-        child = env.start_trainer(config, lock, log)
+        try:
+            watch = env.kernel_watch()
+        except GpuFault:
+            raise
+        except Exception as error:  # an unreadable journal (slow journalctl on a loaded machine) waits, never starts
+            return 'yield', f'check failed: {error!r}'
+        settle()
+        child = start(lock)
         started = env.now()
         while True:
             env.sleep(POLL_SECONDS)
@@ -353,25 +367,40 @@ def run_chunk(env, config, experiment, total_iterations, log, chunk_seconds=CHUN
                 reason, state = f'check failed: {error!r}', 'yield'
             if reason:
                 stop_trainer(env, child)
-                prepare_resume(experiment)
+                settle()
                 return state, reason
-        watch.check()
-        prepare_resume(experiment)
-        latest = max([i for i in saved_iterations(experiment) if checkpoint_ok(experiment, i)] or [0])
-        if code == 0 and latest >= total_iterations:
-            return 'done', f'iteration {latest}'
-        if code == 0:
-            raise TrainerFailed(f'trainer ended by itself at {latest} of {total_iterations}')
-        raise TrainerFailed(f'trainer exited with {code}; last complete checkpoint {latest}')
+        try:
+            watch.check()
+        except GpuFault:
+            raise
+        except Exception as error:  # the next call's first read covers the whole boot journal again
+            settle()
+            return 'yield', f'check failed: {error!r}'
+        settle()
+        return 'exit', code
     finally:
         try:
             if child is not None:
                 child.cleanup()
         finally:
             try:
-                prune(experiment)
+                finish()
             finally:
                 lock.close()
+
+
+def run_chunk(env, config, experiment, total_iterations, log, chunk_seconds=CHUNK_SECONDS):
+    """Returns ('done'|'chunk'|'yield', detail). Raises GpuFault on a latch or a new Xid, TrainerFailed on a crash."""
+    state, code = guarded(env, lambda lock: env.start_trainer(config, lock, log), chunk_seconds,
+                          settle=lambda: prepare_resume(experiment), finish=lambda: prune(experiment))
+    if state != 'exit':
+        return state, code
+    latest = max([i for i in saved_iterations(experiment) if checkpoint_ok(experiment, i)] or [0])
+    if code == 0 and latest >= total_iterations:
+        return 'done', f'iteration {latest}'
+    if code == 0:
+        raise TrainerFailed(f'trainer ended by itself at {latest} of {total_iterations}')
+    raise TrainerFailed(f'trainer exited with {code}; last complete checkpoint {latest}')
 
 
 # ---- commands --------------------------------------------------------------------------------------------
@@ -399,6 +428,32 @@ def report(state, model, detail):
                                                             time=time.strftime('%Y-%m-%dT%H:%M:%S%z'))))
 
 
+def keep_running(name, step):
+    """step() -> (state, detail) again after every 'chunk', until done (0), a yield (75), a fault (3) or a failure (1);
+    each result goes to target/phase9/lab/<name>-last.json."""
+    while True:
+        try:
+            state, detail = step()
+        except GpuFault as fault:
+            print('GPU fault latched:', fault, file=sys.stderr)
+            report('fault', name, str(fault))
+            return EXIT_FAULT
+        except TrainerFailed as error:
+            print(error, file=sys.stderr)
+            report('failed', name, str(error))
+            return 1
+        except Exception as error:
+            print('guard error:', repr(error), file=sys.stderr)
+            report('error', name, repr(error))
+            return 1
+        report(state, name, detail)
+        print(f'{name}: {state} ({detail})', flush=True)
+        if state == 'done':
+            return 0
+        if state == 'yield':
+            return EXIT_YIELD
+
+
 def train(model, env=None, chunk_seconds=CHUNK_SECONDS):
     env = env or RealEnv()
     config = config_path(model)
@@ -406,31 +461,30 @@ def train(model, env=None, chunk_seconds=CHUNK_SECONDS):
     experiment = RUNS / f'rpv-{model}'
     ensure_links()
     log = RUNS / f'rpv-{model}.guard.log'
-    while True:
+
+    def step():
         if max([i for i in saved_iterations(experiment) if checkpoint_ok(experiment, i)] or [0]) >= total:
-            report('done', model, 'all iterations saved')
-            print(f'{model}: done', flush=True)
-            return 0
-        try:
-            state, detail = run_chunk(env, config, experiment, total, log, chunk_seconds)
-        except GpuFault as fault:
-            print('GPU fault latched:', fault, file=sys.stderr)
-            report('fault', model, str(fault))
-            return EXIT_FAULT
-        except TrainerFailed as error:
-            print(error, file=sys.stderr)
-            report('failed', model, str(error))
-            return 1
-        except Exception as error:
-            print('guard error:', repr(error), file=sys.stderr)
-            report('error', model, repr(error))
-            return 1
-        report(state, model, detail)
-        print(f'{model}: {state} ({detail})', flush=True)
-        if state == 'done':
-            return 0
-        if state == 'yield':
-            return EXIT_YIELD
+            return 'done', 'all iterations saved'
+        return run_chunk(env, config, experiment, total, log, chunk_seconds)
+    return keep_running(model, step)
+
+
+def teacher(verify=False, env=None, chunk_seconds=CHUNK_SECONDS):
+    """lab/nn/teacher.py in guarded chunks; done only when it exits 0 by itself (every tile written and recorded,
+    or the verification passed). Its progress lines go to target/phase9/lab/teacher[-verify].log."""
+    env = env or RealEnv()
+    label, arguments = ('teacher --verify', ['--verify']) if verify else ('teacher', [])
+    OUT.mkdir(parents=True, exist_ok=True)
+    log = OUT / f'{label.replace(" --", "-")}.log'
+
+    def step():
+        state, code = guarded(env, lambda lock: env.start_teacher(arguments, lock, log), chunk_seconds)
+        if state != 'exit':
+            return state, f'{label}: {code}'
+        if code != 0:
+            raise TrainerFailed(f'{label} exited with {code}')
+        return 'done', f'{label}: exit 0'
+    return keep_running('teacher', step)
 
 
 def performance(log_text):
@@ -447,10 +501,15 @@ def flops():
 
 
 def project(model, rate, iterations_flops):
-    """Hours for 100k iterations. Only `model` is measured; the others scale by the forward-FLOPs ratio."""
+    """Hours for 100k iterations. Only `model` is measured; the others scale by the forward-FLOPs ratio. A QAT model
+    (Dq, Eq) has the FLOPs of its plain network and is estimated only when it is the one measured."""
+    if model.startswith('R'):   # the R models reuse pilot networks on another target: no FLOPs entry, measured only
+        return {model: round(100000 / rate / 3600, 2)}, {model: 'measured'}
     hours, basis = {}, {}
     for other in MODELS:
-        factor = iterations_flops[model] / iterations_flops[other]
+        if (other != model and other.endswith('q')) or other[0] not in iterations_flops:
+            continue
+        factor = iterations_flops[model[0]] / iterations_flops[other[0]]
         hours[other] = round(100000 / (rate * factor) / 3600, 2)
         basis[other] = 'measured' if other == model else 'estimate from the FLOPs ratio, not measured'
     return hours, basis
@@ -500,6 +559,8 @@ def status(env=None):
         good = max([i for i in saved_iterations(experiment) if checkpoint_ok(experiment, i)] or [0])
         last = OUT / f'{model}-last.json'
         print(f'{model}: {good}/{total}', last.read_text() if last.exists() else '')
+    if (OUT / 'teacher-last.json').exists():
+        print('teacher:', (OUT / 'teacher-last.json').read_text())
     try:
         reason = unavailable(env) or 'GPU free for the lab'
     except GpuFault as fault:
@@ -509,14 +570,18 @@ def status(env=None):
 
 
 def main(argv):
-    if not argv or argv[0] not in ('train', 'measure', 'status'):
+    if not argv or argv[0] not in ('train', 'measure', 'status', 'teacher'):
         raise SystemExit(__doc__)
     if argv[0] == 'status':
         return status()
-    if len(argv) < 2 or argv[1] not in MODELS:
-        raise SystemExit('model must be one of A B C D E')
+    if argv[0] == 'teacher' and argv[1:] not in ([], ['--verify']):
+        raise SystemExit(__doc__)
+    if argv[0] != 'teacher' and (len(argv) < 2 or argv[1] not in MODELS):
+        raise SystemExit('model must be one of ' + ' '.join(MODELS))
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, lambda number, _frame: CANCELLED.append(number))
+    if argv[0] == 'teacher':
+        return teacher(verify=argv[1:] == ['--verify'])
     if argv[0] == 'train':
         return train(argv[1])
     iterations = int(argv[argv.index('--iterations') + 1]) if '--iterations' in argv else 500
