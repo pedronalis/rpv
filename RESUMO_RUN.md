@@ -6,23 +6,31 @@ Queixa: as redes de restauração pesam na placa do testador do Pedro. Branch `e
 
 ## Feito
 
-- Candidato 1 escrito (não commitado): ladrilho de entrada na memória compartilhada do grupo de trabalho para as
-  convoluções inteiras de vários pixels (`l` no `variants.txt`), ligado na 32→32 da rede 2x. Binários de teste em
-  `20261125-r2/bin/`: T1=K1 (32→32 p2 l: r2g 7,99 ms contra 8,89), T2 (p4 l: 8,47, pior), T3/T4/T5 (24→24 com
-  ladrilho p4/p2/p3: r1l 6,98/6,78/7,21 contra 6,76, sem ganho), T6 (+ 32→12 p2 l: r2g 7,81), T7=C1 (+ 24→3 e
-  32→12 p2 l: r1l 6,68, r2g 7,80), T8 (saídas p4 l: pior). Identidade byte a byte de T1, K1, C1 em r1l, r2g e RIFE.
-- `cargo test -p rpv-nn` sob o guarda: 40 ok com o K1.
+- 86ce1b3 `perf(nn)`: a camada principal da rede 2x (32→32) lê o pedaço da imagem de entrada uma vez por grupo de
+  trabalho, na memória compartilhada; 2 pixels por invocação. rpv-nn-check 9,44 → 7,89 ms (−16,5%, 10 de 10).
+- 0724958 `perf(nn)`: o fim da rede 2x (dois embaralhamentos de pixels e uma soma) virou uma passada só no caminho
+  int8. Soma dos passos 7,72 → 7,43 ms (−3,8%, 10 de 10). Teste novo no crate.
+- Player, linha "neural plan" total_ms, intercalado na mesma sessão contra o build instalado: rede 2x 720p 9,17 →
+  7,46 ms (−18,6%); rede 1x 1080p 6,91 → 6,91 (sem mudança).
+- Saída idêntica byte a byte: rede 2x (720p e 1270x714), rede 1x 1080p, par da rede de movimento (que ficou em
+  5,27 → 5,27 ms). `cargo test -p rpv-nn`: 41 ok.
+- Descartados: ladrilho na 24→24 da rede 1x (T3-T5), 4 pixels com ladrilho (T2, T8), ladrilho nas saídas (EMPATE).
 
 ## Próximo pedaço
 
-- Feito: tudo acima. Medidas `medidas/ab-k1-r2g` (sem `--campo`, refazer) e `aa-r2g` (parou em 6 pares, não usar).
-- Próximo passo exato: (1) identidade em tamanho quebrado (largura não múltipla de 16, altura não múltipla de 8) do
-  K1 contra o B da rodada 1; (2) 10 pares K1 contra B da rodada 1 com `--campo frame_ms:frame_ms:ms --campo
-  conv_ms:conv_ms:ms` e `compara --ruido` com o `ruido-r2g.json` da rodada 1; (3) custo da rede de movimento antes e
-  depois; (4) player antes/depois intercalado; (5) commit; depois saídas com ladrilho (C1 contra K1) e medição por
-  camada da rede 1x.
-- Não repetir: ladrilho na 24→24 (T3-T5), p4 com ladrilho (T2, T8).
+- Feito: tudo acima, commitado; estado em `20261125-r2/estado.md` com as duas linhas `[frente 1]` (o portão já
+  passa). Isolado desligado.
+- Próximo passo exato: rede 1x (24→24 p4 = 88% do custo, 6 camadas de ~0,9 ms em 1080p). Um candidato por vez,
+  medido com `harness/nn-time.sh` (tem `steps_ms`) em 10 pares contra `bin/S1`: (1) forma do grupo de trabalho da
+  24→24 p4 (16x4 e 4x16 em vez de 8x8); (2) a 24→3 de saída somando o resíduo (o `Add` final) no próprio passo;
+  (3) na rede 2x, ladrilho com grupo 8x16. Se nenhum passar o piso de 3%, fechar a linha 1x como `aberto` com as
+  rotas tentadas e encerrar (desligar o isolado).
+- Como subir o isolado: `hypr-isolado up 1920x1080 --bind ~/.cache/espreme/rpv/20261125-r2 --bind
+  ~/.cache/espreme/rpv/20261125` (sem os binds a gravação falha). Build do medidor: `bash
+  ~/.cache/espreme/rpv/20261125-r2/mk.sh <tag>`.
+- Não repetir: ladrilho na 24→24, p4 com ladrilho, ladrilho nas saídas, leitura larga de pesos (rodada 1).
 
 ## Como verificar
 
-`git log --oneline 1b53650..HEAD`; `python3 ~/.cache/espreme/rpv/20261125-r2/despacho/confere.py 1`.
+`git log --oneline 1b53650..HEAD`; `python3 ~/.cache/espreme/rpv/20261125-r2/despacho/confere.py 1`; números em
+`~/.cache/espreme/rpv/20261125-r2/medidas/` e `player/`.
