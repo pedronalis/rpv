@@ -101,6 +101,10 @@ pub(crate) struct Forms {
     /// Per node: an `Add` of two `PixelShuffle`s (same factor) that nothing else reads, run as one shuffle pass
     /// of the sum: the two shuffles' inputs and the factor. The shuffles are skipped and their outputs absent.
     pub shuffle_add: Vec<Option<([usize; 2], u8)>>,
+    /// Per node: a shuffle sum whose second source is the output of this 1x1 convolution (float input, nothing
+    /// else reads it): the pass computes the convolution in its own order and reads the convolution's input,
+    /// which is then the second source of `shuffle_add`. The convolution is skipped and its output absent.
+    pub shuffle_conv: Vec<Option<usize>>,
 }
 
 /// Channels of every value.
@@ -140,6 +144,7 @@ impl Forms {
             result: (0..n).map(|i| i + 1).collect(),
             skip: vec![None; n],
             shuffle_add: vec![None; n],
+            shuffle_conv: vec![None; n],
         }
     }
 
@@ -444,6 +449,42 @@ impl Forms {
                 }
                 f.shuffle_add[i] = Some(([a, b], r));
             }
+        }
+        // A shuffle-sum source made by a 1x1 convolution of a float input (the 2x network's upsampled skip) is
+        // computed in the pass: the same fused multiply-adds in the same order, then the bias, so the same floats.
+        let roles = model.conv_roles();
+        for i in 0..n {
+            let Some(([a, b], r)) = f.shuffle_add[i] else {
+                continue;
+            };
+            let fusable = |s: usize| {
+                let c = s.checked_sub(1)?;
+                let (Op::Conv2d { k: 1, stride: 1, pad: 0, dilation: 1, groups: 1, .. }, [Operand::Value(src)]) =
+                    (&model.nodes[c].op, &model.nodes[c].inputs[..])
+                else {
+                    return None;
+                };
+                let float_in = roles.iter().any(|&(j, role)| j == c && role != ConvRole::Quantised);
+                (float_in
+                    && readers[s].len() == 1
+                    && s != model.output
+                    && !f.skipped[c]
+                    && !f.variant[c]
+                    && !f.absent[s]
+                    && !f.absent[*src]
+                    && f.packed[s].is_none())
+                .then_some((c, *src))
+            };
+            // Float addition commutes exactly, so the convolution's side always goes second.
+            let (keep, (c, src)) = match (fusable(b), fusable(a)) {
+                (Some(cb), _) => (a, cb),
+                (None, Some(ca)) => (b, ca),
+                (None, None) => continue,
+            };
+            f.skipped[c] = true;
+            f.absent[c + 1] = true;
+            f.shuffle_add[i] = Some(([keep, src], r));
+            f.shuffle_conv[i] = Some(c);
         }
         // Reads: a variant reads its input packed (the first convolution: float), every other op reads float;
         // a folded tail reads its extra sources as float at the convolution's step.

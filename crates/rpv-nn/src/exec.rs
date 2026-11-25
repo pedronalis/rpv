@@ -397,11 +397,16 @@ fn build_steps(
             )],
             Op::Add if let Some(([x, y], r)) = forms.shuffle_add[i] => {
                 let [sc, _, sw] = layout.shapes[x];
-                vec![one(
-                    SHUFFLE,
-                    [buf(x), buf(y), buf(x), buf(x)],
-                    &[sw, sc.div_ceil(4), ow, oh, oq, oc, r.into(), 1],
-                )]
+                let mut words = vec![sw, sc.div_ceil(4), ow, oh, oq, oc, r.into(), 1];
+                // The second source computed in the pass: a 1x1 convolution of `y`.
+                if let Some(c) = forms.shuffle_conv[i] {
+                    let Op::Conv2d { cin, cout, .. } = model.nodes[c].op else {
+                        unreachable!()
+                    };
+                    let yq = layout.shapes[y][0].div_ceil(4);
+                    words.extend([1, cin, yq, cout.div_ceil(4), offsets[c][0], offsets[c][1]]);
+                }
+                vec![one(SHUFFLE, [buf(x), buf(y), buf(x), buf(x)], &words)]
             }
             Op::Add | Op::Mul => {
                 let add = matches!(n.op, Op::Add);

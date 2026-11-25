@@ -1484,6 +1484,24 @@ fn a_sum_of_two_pixel_shuffles_runs_as_one_step() {
     assert!(f2.shuffle_add.iter().all(Option::is_none) && !f2.skipped[2]);
     // The float path keeps every step.
     assert!(super::int8::Forms::floats(&m).shuffle_add.iter().all(Option::is_none));
+    // A side made by a 1x1 convolution of the float input is computed in the pass (and goes second): the
+    // convolution has no step and its output no buffer; the pass reads the input.
+    let ops = json!([
+        {"op": "Conv2d", "in": ["x"], "out": "c", "cin": 3, "cout": 12, "k": 1, "stride": 1, "pad": 0,
+         "dilation": 1, "groups": 1, "weight": "w0", "bias": null},
+        conv("x", "a", "w1", 3),
+        {"op": "PixelShuffle", "in": ["c"], "out": "sc", "r": 2},
+        {"op": "PixelShuffle", "in": ["a"], "out": "sa", "r": 2},
+        {"op": "Add", "in": ["sc", "sa"], "out": "y"},
+    ]);
+    let keys = json!({"domain": "ycbcr444-coded", "crop_to_scale": true, "input_channels": 3, "scale": 2,
+        "int8": {"a": 0.05}});
+    let m = parse(&container(&keys, &ops, &[("w0", 12, 3, 1), ("w1", 12, 3, 3)])).unwrap();
+    let f = super::int8::Forms::int8(&m, true).unwrap();
+    assert_eq!((f.shuffle_add[4], f.shuffle_conv[4]), (Some(([2, 0], 2)), Some(0)));
+    assert!(f.skipped[0] && f.absent[1] && !f.float[1] && f.float[0] && f.float[2]);
+    let p = m.plan_with([13, 7], u64::MAX, &f).unwrap();
+    assert_forms_sane(&m, &f, &p);
 }
 
 /// The same residual pattern in a non-bundle model is not folded (5071bd0 folded it by pattern alone).
