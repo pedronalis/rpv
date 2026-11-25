@@ -1,0 +1,177 @@
+<!doctype html>
+<!-- RPV responsive mockup: barra at 1080x1920 (tall, compact). Font: Newsreader (OFL); subtitle in Noto Sans (OFL). -->
+<html lang="pt-BR"><head><meta charset="utf-8"><title>barra-1080x1920</title><style>
+@font-face{font-family:"Newsreader";src:url(fonts/Newsreader-VF.ttf) format("truetype");font-weight:200 800;font-style:normal;font-display:block}
+@font-face{font-family:"Newsreader";src:url(fonts/Newsreader-Italic-VF.ttf) format("truetype");font-weight:200 800;font-style:italic;font-display:block}
+@font-face{font-family:"rpv-sub";src:local("Noto Sans Regular"),local("NotoSans-Regular"),url(/usr/share/fonts/google-noto-vf/NotoSans[wght].ttf);font-weight:100 900;font-display:block}
+:root{--w:#fff;--dim:rgba(255,255,255,.84);--soft:rgba(255,255,255,.72);--faint:rgba(255,255,255,.48);--track:rgba(255,255,255,.30)}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{overflow:hidden;background:#000}
+body{position:relative;font-family:"Newsreader",serif;font-optical-sizing:auto;font-variant-numeric:lining-nums tabular-nums;color:var(--w);-webkit-font-smoothing:antialiased}
+.vid{position:absolute;object-fit:cover;display:block}
+.vig{position:absolute;pointer-events:none}
+.vig.tl{left:0;top:0;background:linear-gradient(180deg,rgba(0,0,0,.72) 0%,rgba(0,0,0,.38) 45%,rgba(0,0,0,0) 100%);-webkit-mask-image:linear-gradient(90deg,#000 0%,rgba(0,0,0,.75) 40%,transparent 100%)}
+.vig.bl{left:0;bottom:0;background:linear-gradient(0deg,rgba(0,0,0,.76) 0%,rgba(0,0,0,.40) 45%,rgba(0,0,0,0) 100%);-webkit-mask-image:linear-gradient(90deg,#000 0%,rgba(0,0,0,.8) 50%,transparent 100%)}
+.vig.br{right:0;bottom:0;background:linear-gradient(0deg,rgba(0,0,0,.74) 0%,rgba(0,0,0,.40) 45%,rgba(0,0,0,0) 100%);-webkit-mask-image:linear-gradient(270deg,#000 0%,rgba(0,0,0,.75) 40%,transparent 100%)}
+.vig.floor{left:0;right:0;bottom:0;background:linear-gradient(0deg,rgba(0,0,0,.52),rgba(0,0,0,0))}
+.dim{position:absolute;inset:0;background:rgba(6,6,9,.55)}
+.ep{position:absolute;display:flex;align-items:last baseline}
+.ep .num{line-height:1;font-weight:360;letter-spacing:-.02em;font-variation-settings:"opsz" 72;white-space:nowrap}
+.ep .of{color:var(--soft);white-space:nowrap}
+.ep .stack{display:flex;flex-direction:column;min-width:0}
+.ep .series{font-style:italic;font-weight:500;line-height:1.25}
+.ep .title{font-weight:400;line-height:1.05;font-variation-settings:"opsz" 72}
+.row{position:absolute;display:flex;align-items:center}
+.grp,.cell{display:flex;align-items:center;flex:none}
+.btn{position:relative;display:flex;align-items:center;justify-content:center;flex:none}
+.ico{display:block;fill:none;stroke:var(--w);stroke-linecap:round;stroke-linejoin:round;flex:none}
+.uline{position:absolute;display:block;background:var(--w)}
+.slider{position:relative;background:var(--track);flex:none}
+.slider i{position:absolute;left:0;top:0;bottom:0;background:var(--w)}
+.lab{color:var(--soft);white-space:nowrap;line-height:1}
+.time{position:absolute;display:flex;align-items:baseline}
+.clock{color:var(--soft);white-space:nowrap;line-height:1}
+.el{font-weight:380;line-height:1;font-variation-settings:"opsz" 72;white-space:nowrap}
+.du{font-weight:450;color:var(--dim);white-space:nowrap;line-height:1}
+#r1el,#r1du{position:absolute}
+.prog{position:absolute;left:0;right:0;bottom:0;background:linear-gradient(rgba(255,255,255,.34),rgba(255,255,255,.34)),rgba(0,0,0,.45)}
+.prog .played{position:absolute;left:0;top:0;bottom:0;background:var(--w)}
+.prog .ahead{position:absolute;top:0;bottom:0;background:rgba(255,255,255,.62)}
+.prog .cut{position:absolute;top:0;bottom:0;background:rgba(0,0,0,.9)}
+.hov{position:absolute;display:flex;flex-direction:column;align-items:center;transform:translateX(-50%)}
+.hov b{font-weight:450;line-height:1;background:rgba(0,0,0,.74);white-space:nowrap}
+.hov b em{font-style:italic;color:var(--dim);font-weight:400}
+.hov .stem{display:block;background:var(--w)}
+.sheet{position:absolute}
+.sheet.two{left:0;right:0;top:50%;transform:translateY(-54%);display:flex;justify-content:center}
+.col h2{font-style:italic;font-weight:400;color:var(--dim);padding-left:2px;line-height:1}
+.it{position:relative;color:var(--faint)}
+.it .n{display:block;line-height:1.02;font-weight:350;font-variation-settings:"opsz" 72;overflow-wrap:break-word}
+.it .d{display:block;line-height:1.3}
+.it.act{color:var(--w)}
+.it.act .d{color:var(--dim)}
+.it .dot{position:absolute;border-radius:50%;background:var(--w)}
+.it:last-child{margin-bottom:0!important}
+.tabs{display:flex;align-items:baseline}
+.tab{position:relative;font-style:italic;font-weight:400;color:var(--faint);line-height:1}
+.tab.on{color:var(--w)}
+.tab .dot{position:absolute;border-radius:50%;background:var(--w)}
+.sub{position:absolute;display:flex;justify-content:center;text-align:center}
+.look{display:inline-block;font-family:"rpv-sub",sans-serif;font-synthesis:none;font-weight:400;color:#fff;text-wrap:balance}
+.blm{display:inline-block;width:0;height:0;vertical-align:baseline}
+.ep .num{font-size:72.0px}.ep .of{font-size:19.5px;margin-left:9.0px}.ep .stack{margin-left:27.0px;max-width:720.0px}.ep .series{font-size:19.5px}.ep .title{font-size:33.0px}.lab{font-size:19.5px}html,body{width:1080px;height:1920px}</style></head><body><img class="vid" src="frames/frame-655.jpg" style="left:0.0px;top:656.25px;width:1080px;height:607.5px"><div class="vig floor" style="height:105.0px"></div><div class="vig tl" style="width:900.0px;height:315.0px"></div><div class="vig bl" style="width:1425.0px;height:300.0px"></div><div class="vig br" style="width:825.0px;height:300.0px"></div><div class="sub" id="sub" data-size="25.31" data-bl="1213.12" style="left:0.0px;width:1080px"><span class="look k" data-min="14" style="max-width:864.0px">Ninguém sabe o que existe além desta estrada, nem por que ela continua.</span></div><div class="ep" id="ep"><span class="num k" data-min="18">18</span><span class="of k" data-min="14" data-drop="4">de 24</span><span class="stack"><span class="series k" data-min="14" data-drop="5">Bokurano</span><span class="title k" data-min="18">Realidade</span></span></div><div class="ctl row" id="left" style="left:63.0px;top:1824.0px;height:57.0px"><div class="cell" style="margin-left:0.0px"><div class="btn" data-hit="1" style="width:51.0px;height:51.0px"><svg class="ico" viewBox="0 0 48 48" style="width:33.0px;height:33.0px;stroke-width:3.2"><path d="M13 12v24"/><path d="M35 12 18 24l17 12z"/></svg></div></div><div class="cell" style="margin-left:10.5px"><div class="btn" data-hit="1" style="width:57.0px;height:57.0px"><svg class="ico" viewBox="0 0 48 48" style="width:45.0px;height:45.0px;stroke-width:3.0"><path d="M18 11v26M30 11v26"/></svg></div></div><div class="cell" style="margin-left:10.5px"><div class="btn" data-hit="1" style="width:51.0px;height:51.0px"><svg class="ico" viewBox="0 0 48 48" style="width:33.0px;height:33.0px;stroke-width:3.2"><path d="M35 12v24"/><path d="M13 12l17 12-17 12z"/></svg></div></div><div class="cell" style="margin-left:52.5px"><div class="btn" data-hit="1" style="width:51.0px;height:51.0px"><svg class="ico" viewBox="0 0 48 48" style="width:33.0px;height:33.0px;stroke-width:3.2"><path d="M7 19h7l10-8v26l-10-8H7z"/><path d="M30.5 18.5q4.5 5.5 0 11"/><path d="M35 13.5q9.5 10.5 0 21"/></svg></div></div><div class="cell" style="margin-left:3.0px"><div class="slider k" style="width:97.5px;height:3.0px"><i style="width:65%"></i></div></div></div><div class="ctl row" id="right" style="right:63.0px;top:1824.0px;height:57.0px"><div class="cell" style="margin-left:0.0px"><div class="btn" data-hit="1" style="width:51.0px;height:51.0px"><svg class="ico" viewBox="0 0 48 48" style="width:33.0px;height:33.0px;stroke-width:3.2"><rect x="6" y="11" width="36" height="26" rx="2"/><path d="M12 25h9M25 25h11M12 31h16M32 31h4"/></svg></div></div><div class="cell" data-drop="3" style="margin-left:3.0px"><span class="lab k tracklab" data-min="14">Português · Português</span></div><div class="cell" style="margin-left:16.5px"><div class="btn" data-hit="1" style="width:51.0px;height:51.0px"><svg class="ico" viewBox="0 0 48 48" style="width:33.0px;height:33.0px;stroke-width:3.2"><circle cx="24" cy="24" r="17"/><path d="M24 22v11"/><circle cx="24" cy="16" r="1.3" fill="#fff" stroke="none"/></svg></div></div><div class="cell" style="margin-left:7.5px"><div class="btn" data-hit="1" style="width:51.0px;height:51.0px"><svg class="ico" viewBox="0 0 48 48" style="width:33.0px;height:33.0px;stroke-width:3.2"><path d="M20.51 10.96 L21.34 6.20 L26.66 6.20 L27.49 10.96 L30.75 12.31 L34.71 9.53 L38.47 13.29 L35.69 17.25 L37.04 20.51 L41.80 21.34 L41.80 26.66 L37.04 27.49 L35.69 30.75 L38.47 34.71 L34.71 38.47 L30.75 35.69 L27.49 37.04 L26.66 41.80 L21.34 41.80 L20.51 37.04 L17.25 35.69 L13.29 38.47 L9.53 34.71 L12.31 30.75 L10.96 27.49 L6.20 26.66 L6.20 21.34 L10.96 20.51 L12.31 17.25 L9.53 13.29 L13.29 9.53 L17.25 12.31Z"/><circle cx="24" cy="24" r="5.5"/></svg></div></div><div class="cell" style="margin-left:7.5px"><div class="btn" data-hit="1" style="width:51.0px;height:51.0px"><svg class="ico" viewBox="0 0 48 48" style="width:33.0px;height:33.0px;stroke-width:3.2"><path d="M18 8v10H8M30 8v10h10M18 40V30H8M30 40V30h10"/></svg></div></div></div><span class="el k" id="r1el" data-min="32" data-bl="1797.0" style="left:72.0px;font-size:57.0px">10:55</span><span class="du k" id="r1du" data-min="14" data-bl="1797.0" style="right:72.0px;font-size:25.5px">23:17</span><div class="prog k hover" id="prog" data-grp="prog" style="height:12.0px"><div class="played" style="width:46.886%"></div><div class="ahead" style="left:46.886%;width:13.386%"></div><i class="cut" style="left:6.442%;width:3.75px;margin-left:-1.875px"></i><i class="cut" style="left:93.558%;width:3.75px;margin-left:-1.875px"></i></div><div class="hov" id="hov" data-frac="0.60272"><b class="k" data-min="14" data-grp="hov" style="font-size:24.0px;padding:7.5px 12.0px 9.0px;border-radius:4.5px;margin-bottom:9.0px">14:02 <em>· Episódio</em></b><i class="stem" style="width:2.25px;height:15.0px"></i></div><script>
+const P = {"w": 1080, "h": 1920, "u": 0.75, "base": "tall", "compact": true, "rows": 2, "edge": 72.0, "g": 25.5, "vid": {"x": 0.0, "y": 656.25, "w": 1080, "h": 607.5}, "hgap": 30.0, "hdr_top": 48.0, "el": 57.0, "tgap": 9.0, "sub_ol": 1, "r1_bl": 1797.0, "title": 33.0, "notes": []};
+function bl(el){const m=document.createElement('i');m.className='blm';el.appendChild(m);const y=m.getBoundingClientRect().top;m.remove();return y;}
+function toBaseline(el,y){el.style.top='0px';el.style.top=(y-bl(el))+'px';}
+function R(el){return el.getBoundingClientRect();}
+function vis(el){return el.offsetParent!==null||getComputedStyle(el).position==='fixed';}
+const dropped=[];
+function layout(){
+  const W=P.w,H=P.h;
+  // header
+  const ep=document.getElementById('ep');
+  ep.style.left=P.edge+'px';ep.style.top=P.hdr_top+'px';
+  // time baselines
+  document.querySelectorAll('[data-bl]').forEach(e=>{if(e.id!=='sub')toBaseline(e,parseFloat(e.dataset.bl));});
+  // drops (compact only), in the contract's order
+  const L=document.getElementById('left'),Rt=document.getElementById('right');
+  function fits(){
+    let ok=R(L).right+P.g<=R(Rt).left+0.5;
+    const t=ep.querySelector('.title');
+    ok=ok&&R(ep).right<=W-P.edge+0.5&&Math.round(R(t).height/(P.title*1.05))<=2;
+    return ok;}
+  function relayTime(){document.querySelectorAll('.time[data-bl]').forEach(e=>toBaseline(e,parseFloat(e.dataset.bl)));}
+  if(P.compact){
+    for(let k=1;k<=5&&!fits();k++){
+      document.querySelectorAll('[data-drop="'+k+'"]').forEach(e=>{e.style.display='none';dropped.push(e.textContent.trim());});
+      relayTime();
+    }
+  }
+  // progress line
+  const prog=document.getElementById('prog');
+  if(P.rows===2){
+    const el=document.getElementById('r1el'),du=document.getElementById('r1du');
+    const a=R(el).right+P.g, b=R(du).left-P.g;
+    const cy=P.r1_bl-0.35*P.el;
+    prog.style.left=a+'px';prog.style.right=(W-b)+'px';prog.style.bottom='auto';
+    prog.style.top=(cy-R(prog).height/2)+'px';
+  }
+  // hover tip: anchored on the line; lifted over the row if it would touch a control
+  const hov=document.getElementById('hov');
+  if(hov){
+    const pr=R(prog);
+    hov.style.left=(pr.left+pr.width*parseFloat(hov.dataset.frac))+'px';
+    hov.style.top='0px';
+    hov.style.top=(pr.top-R(hov).height)+'px';
+    const ctrls=[...document.querySelectorAll('.row .k,.row .ico,.row [data-hit],.time .k,#r1el,#r1du')].filter(vis);
+    const b=hov.querySelector('b'),stem=hov.querySelector('.stem');
+    const hit=()=>ctrls.some(c=>{const r=R(c),q=R(b);return q.left<r.right&&q.right>r.left&&q.top<r.bottom&&q.bottom>r.top;});
+    if(hit()){
+      const top=Math.min(...ctrls.filter(c=>{const r=R(c),q=R(b);return q.left<r.right+P.g&&q.right>r.left-P.g;}).map(c=>R(c).top));
+      const need=R(b).bottom-(top-P.tgap);
+      stem.style.height=(parseFloat(stem.style.height)+need)+'px';
+      hov.style.top=(pr.top-R(hov).height)+'px';
+      P.notes.push('tip lifted over the bar row by '+need.toFixed(1)+' px');
+    }
+  }
+  // the one-column sheet sits centred between the header and the bar
+  const sh=document.getElementById('sheet');
+  if(sh&&sh.classList.contains('one')){
+    const top=R(ep).bottom, bot=Math.min(...[...document.querySelectorAll('.row,#r1el,#r1du,.time')].map(e=>R(e).top));
+    sh.style.top='0px';
+    const hh=R(sh).height;
+    sh.style.top=(top+(bot-top-hh)/2)+'px';
+  }
+  // subtitle: wrap to at most two lines, then shrink; lift over a visible bar with a 16 px gap
+  const sub=document.getElementById('sub');
+  if(sub){
+    const sp=sub.querySelector('.look');
+    let fs=parseFloat(sub.dataset.size);
+    const set=()=>{sp.style.fontSize=fs+'px';sp.style.lineHeight=(fs*1.4)+'px';
+      const o=P.sub_ol,sh=[];for(const [dx,dy] of [[1,0],[-1,0],[0,1],[0,-1],[.7,.7],[-.7,.7],[.7,-.7],[-.7,-.7]])sh.push((dx*o).toFixed(2)+'px '+(dy*o).toFixed(2)+'px 0 #000');
+      sp.style.textShadow=sh.join(',')+',0 '+(fs/15).toFixed(1)+'px '+(fs/5).toFixed(1)+'px rgba(0,0,0,.55)';};
+    set();
+    const lines=()=>Math.round(R(sp).height/(fs*1.4));
+    while(lines()>2&&fs>14){fs-=0.5;set();}
+    P.sub_lines=lines();P.sub_px=fs;
+    // natural place: the last baseline at the engine's margin over the picture's foot
+    sub.style.top='0px';
+    sub.style.top=(parseFloat(sub.dataset.bl)-bl(sp))+'px';
+    const bar=[...document.querySelectorAll('.row .k,.row .ico,.time .k,#r1el,#r1du,#prog,.hov b,.hov .stem')].filter(vis);
+    const barTop=Math.min(...bar.map(e=>R(e).top));
+    const over=R(sp).bottom-(barTop-16-P.sub_ol);
+    if(over>0){sub.style.top=(parseFloat(sub.style.top)-over)+'px';P.notes.push('subtitle lifted '+over.toFixed(1)+' px');}
+    P.sub_gap=barTop-R(sp).bottom;
+  }
+}
+function report(){
+  const W=P.w,H=P.h,out={size:W+'x'+H,base:P.base,compact:P.compact,u:P.u,dropped,notes:P.notes,errors:[]};
+  const ks=[...document.querySelectorAll('.k')].filter(vis);
+  const rect=e=>{const r=R(e);return {l:r.left,t:r.top,r:r.right,b:r.bottom};};
+  for(const e of ks){const r=rect(e);
+    if(r.l<-0.5||r.t<-0.5||r.r>W+0.5||r.b>H+0.5)out.errors.push('outside: '+e.className+' "'+e.textContent.trim().slice(0,30)+'" '+JSON.stringify(r));
+    const min=parseFloat(e.dataset.min||0),fs=parseFloat(getComputedStyle(e).fontSize);
+    if(min&&fs<min-0.01)out.errors.push('font '+fs+' < '+min+': '+e.textContent.trim().slice(0,30));}
+  const icons=[...document.querySelectorAll('.ico')].filter(vis);
+  for(const i of icons){const r=R(i);if(r.width<19.99)out.errors.push('icon '+r.width);
+    if(r.right>W+.5||r.left<-.5||r.bottom>H+.5)out.errors.push('icon outside');}
+  for(const b of document.querySelectorAll('[data-hit]')){if(!vis(b))continue;const r=R(b);if(r.width<31.99||r.height<31.99)out.errors.push('target '+r.width+'x'+r.height);}
+  // pairwise overlap of visible items (text, icons, targets)
+  const items=[...ks.filter(e=>!e.classList.contains('prog')),...[...document.querySelectorAll('[data-hit]')].filter(vis)];
+  const anc=(a,b)=>a.contains(b)||b.contains(a);
+  for(let i=0;i<items.length;i++)for(let j=i+1;j<items.length;j++){const a=items[i],b=items[j];if(anc(a,b))continue;
+    if(a.dataset.grp&&a.dataset.grp===b.dataset.grp)continue;
+    const p=rect(a),q=rect(b);
+    if(p.l<q.r-0.5&&p.r>q.l+0.5&&p.t<q.b-0.5&&p.b>q.t+0.5){
+      // the hover tip floats over the line on purpose; the subtitle sits on the picture, never on the bar
+      out.errors.push('overlap: "'+a.textContent.trim().slice(0,24)+'" x "'+b.textContent.trim().slice(0,24)+'"');}}
+  // the tip must not touch a control
+  for(const hb of [document.querySelector('.hov b'),document.querySelector('.hov .stem')])
+  if(hb)for(const c of items){if(hb.contains(c)||c===hb)continue;const p=rect(hb),q=rect(c);
+    if(p.l<q.r&&p.r>q.l&&p.t<q.b&&p.b>q.t)out.errors.push('tip touches "'+c.textContent.trim().slice(0,20)+'"');}
+  if(P.sub_gap!==undefined){out.sub={lines:P.sub_lines,px:P.sub_px,gap:+P.sub_gap.toFixed(1)};if(P.sub_gap<16)out.errors.push('subtitle gap '+P.sub_gap);}
+  out.min_font=Math.min(...ks.filter(e=>!e.classList.contains('prog')&&!e.classList.contains('slider')).map(e=>parseFloat(getComputedStyle(e).fontSize)).filter(x=>x>0));
+  document.body.dataset.report=JSON.stringify(out);
+}
+document.fonts.ready.then(()=>{layout();report();});
+</script></body></html>

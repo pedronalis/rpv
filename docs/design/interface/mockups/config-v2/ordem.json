@@ -1,0 +1,32 @@
+{
+  "1": {
+    "Português": "variant-b/pt.png",
+    "English": "variant-b/en.png",
+    "中文": "variant-b/zh.png",
+    "日本語": "variant-b/ja.png",
+    "Outro estado": "variant-b/dep.png",
+    "Legenda": "variant-b/leg.png",
+    "Fonte": "variant-b/fonte.png",
+    "Estilo copiado": "variant-b/copia.png"
+  },
+  "2": {
+    "Português": "variant-a/pt.png",
+    "English": "variant-a/en.png",
+    "中文": "variant-a/zh.png",
+    "日本語": "variant-a/ja.png",
+    "Outro estado": "variant-a/dep.png",
+    "Legenda": "variant-a/leg.png",
+    "Fonte": "variant-a/fonte.png",
+    "Estilo copiado": "variant-a/copia.png"
+  },
+  "3": {
+    "Português": "variant-c/pt.png",
+    "English": "variant-c/en.png",
+    "中文": "variant-c/zh.png",
+    "日本語": "variant-c/ja.png",
+    "Outro estado": "variant-c/dep.png",
+    "Legenda": "variant-c/leg.png",
+    "Fonte": "variant-c/fonte.png",
+    "Estilo copiado": "variant-c/copia.png"
+  }
+}

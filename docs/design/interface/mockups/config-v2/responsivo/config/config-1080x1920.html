@@ -1,0 +1,219 @@
+<!doctype html>
+<!-- Settings panel, variant C, responsive: config at 1080x1920 (tall, compact, u=0.7500). Fonts: Newsreader (OFL); subtitle looks use installed faces via local(). -->
+<html lang="pt-BR"><head><meta charset="utf-8"><title>config-1080x1920</title>
+<style>
+@font-face{font-family:"Newsreader";src:url(../../../../../../../crates/rpv/assets/fonts/Newsreader-VF.ttf) format("truetype");font-weight:200 800;font-style:normal;font-display:block}
+@font-face{font-family:"Newsreader";src:url(../../../../../../../crates/rpv/assets/fonts/Newsreader-Italic-VF.ttf) format("truetype");font-weight:200 800;font-style:italic;font-display:block}
+@font-face{font-family:"rpv-sub";src:local("Noto Sans Regular"),local("NotoSans-Regular");font-weight:100 900;font-display:block}
+@font-face{font-family:"rpv-sub-ja";src:local("Noto Sans CJK JP Regular"),local("NotoSansCJKjp-Regular");font-weight:400;font-display:block}
+@font-face{font-family:"rpv-sub-ja";src:local("Noto Sans CJK JP Bold"),local("NotoSansCJKjp-Bold");font-weight:700;font-display:block}
+@font-face{font-family:"rpv-sub-sc";src:local("Noto Sans CJK SC Regular"),local("NotoSansCJKsc-Regular");font-weight:400;font-display:block}
+@font-face{font-family:"rpv-sub-sc";src:local("Noto Sans CJK SC Bold"),local("NotoSansCJKsc-Bold");font-weight:700;font-display:block}
+@font-face{font-family:"rpv-copy";src:local("Open Sans Bold"),local("OpenSans-Bold"),local("Lato Bold"),local("Lato-Bold");font-weight:700;font-display:block}
+
+@font-face{font-family:"rpvf0";src:local("Atkinson Hyperlegible Regular"),local("AtkinsonHyperlegible-Regular");font-display:block}
+@font-face{font-family:"rpvf1";src:local("Comfortaa Regular"),local("Comfortaa-Regular");font-display:block}
+@font-face{font-family:"rpvf2";src:local("Inter Regular"),local("Inter-Regular");font-display:block}
+@font-face{font-family:"rpvf3";src:local("Lato Regular"),local("Lato-Regular");font-display:block}
+@font-face{font-family:"rpvf4";src:local("Montserrat Regular"),local("Montserrat-Regular");font-display:block}
+@font-face{font-family:"rpvf5";src:local("Noto Sans Regular"),local("NotoSans-Regular");font-display:block}
+@font-face{font-family:"rpvf6";src:local("Noto Sans CJK JP Regular"),local("NotoSansCJKjp-Regular");font-display:block}
+@font-face{font-family:"rpvf7";src:local("Open Sans"),local("OpenSans");font-display:block}
+@font-face{font-family:"rpvf8";src:local("Oswald Regular"),local("Oswald-Regular");font-display:block}
+@font-face{font-family:"rpvf9";src:local("Source Serif 4"),local("SourceSerif4-Regular");font-display:block}
+
+:root{--w:#fff;--dim:rgba(255,255,255,.84);--soft:rgba(255,255,255,.72);--faint:rgba(255,255,255,.48);--track:rgba(255,255,255,.30)}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{width:1080px;height:1920px;overflow:hidden}
+body{position:relative;background:#000;font-family:"Newsreader","Noto Serif CJK SC",serif;font-optical-sizing:auto;
+  font-variant-numeric:lining-nums tabular-nums;color:var(--w);-webkit-font-smoothing:antialiased}
+.video{position:absolute;left:0.00px;top:656.25px;width:1080.00px;height:607.50px;object-fit:cover;display:block}
+
+/* corner vignettes, anchored to the window corners */
+.vig{position:absolute;pointer-events:none}
+.vig.tl{left:0;top:0;width:900.00px;height:315.00px;
+  background:linear-gradient(180deg,rgba(0,0,0,.72) 0%,rgba(0,0,0,.38) 45%,rgba(0,0,0,0) 100%);
+  -webkit-mask-image:linear-gradient(90deg,#000 0%,rgba(0,0,0,.75) 40%,transparent 100%)}
+.vig.bl{left:0;bottom:0;width:1425.00px;height:300.00px;
+  background:linear-gradient(0deg,rgba(0,0,0,.76) 0%,rgba(0,0,0,.40) 45%,rgba(0,0,0,0) 100%);
+  -webkit-mask-image:linear-gradient(90deg,#000 0%,rgba(0,0,0,.8) 50%,transparent 100%)}
+.vig.br{right:0;bottom:0;width:825.00px;height:300.00px;
+  background:linear-gradient(0deg,rgba(0,0,0,.74) 0%,rgba(0,0,0,.40) 45%,rgba(0,0,0,0) 100%);
+  -webkit-mask-image:linear-gradient(270deg,#000 0%,rgba(0,0,0,.75) 40%,transparent 100%)}
+.vig.floor{left:0;bottom:0;width:100%;height:105.00px;background:linear-gradient(0deg,rgba(0,0,0,.52),rgba(0,0,0,0))}
+.dim{position:absolute;inset:0;background:rgba(6,6,9,.55)}
+
+/* header */
+.ep{position:absolute;left:72.00px;top:48.00px;right:72.00px;display:flex;align-items:last baseline;gap:16.50px}
+.ep .num{font-size:72.00px;line-height:1;font-weight:360;letter-spacing:-.02em;font-variation-settings:"opsz" 72}
+.ep .of{font-size:19.50px;color:var(--soft);margin-left:-7.50px;white-space:nowrap}
+.ep .stack{display:flex;flex-direction:column;margin-left:10.50px;min-width:0}
+.ep .series{font-size:19.50px;font-style:italic;font-weight:500;line-height:1.25;white-space:nowrap}
+.ep .title{font-size:33.00px;font-weight:400;line-height:1.05;font-variation-settings:"opsz" 72;
+  display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+
+/* control bar */
+.ctl svg{width:33.00px;height:33.00px;display:block;fill:none;stroke:var(--w);stroke-width:3.2;stroke-linecap:round;stroke-linejoin:round}
+.ctl .pp svg{width:45.00px;height:45.00px;stroke-width:3}
+.ctl .b{position:relative;width:33.00px;height:33.00px;display:flex;align-items:center;justify-content:center;flex:none}
+.ctl .pp.b{width:45.00px;height:45.00px}
+.ctl .grp{display:flex;align-items:center;gap:12.00px}
+.ctl .slider{position:relative;width:97.50px;height:3.00px;background:var(--track);flex:none}
+.ctl .slider i{position:absolute;left:0;top:0;bottom:0;background:var(--w)}
+.ctl .lab{font-size:19.50px;color:var(--soft);white-space:nowrap;line-height:1}
+.ctl .on::after{content:"";position:absolute;left:50%;width:21.00px;margin-left:-10.50px;
+  bottom:-10.50px;height:2.25px;background:var(--w)}
+.ctl .sp{width:19.50px;flex:none}
+.ctl{position:absolute;display:flex;align-items:center;gap:25.50px}
+.ctl .side{display:flex;align-items:center;gap:25.50px}
+.el{font-size:57.00px;font-weight:380;line-height:1;font-variation-settings:"opsz" 72;white-space:nowrap}
+.du{font-size:25.50px;font-weight:450;color:var(--dim);white-space:nowrap}
+.prog{position:relative;height:7.50px;background:linear-gradient(rgba(255,255,255,.34),rgba(255,255,255,.34)),rgba(0,0,0,.45)}
+.prog .played{position:absolute;left:0;top:0;bottom:0;background:var(--w)}
+.prog .cut{position:absolute;top:0;bottom:0;width:3.75px;margin-left:-1.88px;background:rgba(0,0,0,.9)}
+
+/* one row: controls bottom-left, time bottom-right, progress on the bottom edge */
+.r1 .ctl{left:67.50px;bottom:45.00px}
+.r1 .time{position:absolute;right:72.00px;bottom:34.50px;display:flex;align-items:baseline;gap:12.00px}
+.r1 .prog{position:absolute;left:0;right:0;bottom:0}
+/* two rows: row 1 = current time, progress line, duration; row 2 = transport and volume left, panels right */
+.r2 .ctl{left:72.00px;right:72.00px;bottom:45.00px;justify-content:space-between}
+.r2 .time{position:absolute;left:72.00px;right:72.00px;bottom:112.50px;display:flex;align-items:center;gap:21.00px}
+.r2 .time .prog{flex:1}
+.r2 .time .du{font-size:25.50px}
+
+/* panel */
+.cfg{position:absolute;left:72.00px;width:936.00px;top:0px;display:block;align-items:start}
+.cfg h2{font-size:27.00px;font-style:italic;font-weight:400;color:var(--dim);margin:0 0 13.50px 1.50px;line-height:1.2}
+.cfg .col > h2:not(:first-child){margin-top:43.50px}
+
+.lad{position:relative;margin:0 0 22.50px 0}
+.st{position:relative;padding-left:45.00px;color:rgba(255,255,255,.40)}
+.st .w{display:block;font-size:43.50px;line-height:63.00px;font-weight:360;font-variation-settings:"opsz" 72;white-space:nowrap}
+.st::before{content:"";position:absolute;left:12.00px;width:3.00px;top:-31.50px;height:63.00px;background:var(--track)}
+.st:first-child::before{display:none}
+.st::after{content:"";position:absolute;left:8.25px;top:26.25px;width:10.50px;height:10.50px;border-radius:50%;box-sizing:border-box;
+  border:1.50px solid rgba(255,255,255,.42);background:rgba(10,10,14,.9);z-index:1}
+.st.inc{color:var(--soft)}
+.st.inc::before,.st.act::before{background:var(--w)}
+.st.inc::after{background:var(--w);border-color:var(--w)}
+.st.act{color:var(--w)}
+.st.act::after{left:5.25px;top:23.25px;width:16.50px;height:16.50px;background:var(--w);border:0}
+.st.off{color:rgba(255,255,255,.26)}
+.st.off .w{text-decoration:line-through;text-decoration-thickness:2.25px;text-decoration-color:rgba(255,255,255,.66)}
+.st.off::before{background:repeating-linear-gradient(180deg,rgba(255,255,255,.26) 0 6.00px,transparent 6.00px 12.00px)}
+.st.off::after{display:none}
+
+.kind{display:flex;flex-wrap:wrap;align-items:baseline;column-gap:25.50px;font-size:24.00px;line-height:1;margin:0 0 4.50px 0;white-space:nowrap}
+.kind span{color:var(--faint)}
+.kind span.on{color:var(--w)}
+.kind span.on::before,.op .v span.on::before,.secs span.on::before{content:"";display:inline-block;border-radius:50%;background:currentColor;
+  width:var(--d);height:var(--d);margin-right:calc(var(--d) + 2px);vertical-align:var(--dy)}
+.kind{--d:8.25px;--dy:.06em}
+.op .v{--d:6.75px;--dy:.07em}
+
+.op{display:flex;flex-wrap:wrap;row-gap:6.00px;align-items:baseline;justify-content:space-between;column-gap:22.50px;padding:12.75px 0;border-top:1px solid rgba(255,255,255,.16)}
+.op .k{font-size:23.25px;font-weight:400;line-height:1.15;color:var(--dim);white-space:nowrap}
+.op .v{display:flex;align-items:baseline;gap:19.50px;font-size:20.25px;white-space:nowrap}
+.op .v span{color:var(--faint)}
+.op .v span.on{color:var(--w)}
+.op .v.ord span{color:var(--dim)}
+.op .v.ord sup{font-size:14.00px;color:var(--soft);margin-right:4.50px;position:relative;top:-6.00px;vertical-align:baseline}
+.op > .v,.op > .sws{margin-left:auto}
+.op .v .go{color:var(--w)}
+.op .v i.chev{font-style:normal;color:var(--faint);font-size:22.50px;margin-left:-7.50px}
+
+.look{font-family:"rpv-sub",sans-serif;font-synthesis:none;white-space:nowrap}
+span.look.padrao{font-weight:400;color:#fff;text-shadow:2.0px 0.0px 0 #000,-2.0px 0.0px 0 #000,0.0px 2.0px 0 #000,0.0px -2.0px 0 #000,1.4px 1.4px 0 #000,-1.4px 1.4px 0 #000,1.4px -1.4px 0 #000,-1.4px -1.4px 0 #000,0 4px 12px rgba(0,0,0,.55)}
+span.look.caixa{font-weight:400;color:#fff;background:rgba(0,0,0,.78);padding:0 .22em;-webkit-box-decoration-break:clone}
+span.look.amarelo{font-weight:400;color:#ffe23d;text-shadow:2.0px 0.0px 0 #000,-2.0px 0.0px 0 #000,0.0px 2.0px 0 #000,0.0px -2.0px 0 #000,1.4px 1.4px 0 #000,-1.4px 1.4px 0 #000,1.4px -1.4px 0 #000,-1.4px -1.4px 0 #000,0 4px 12px rgba(0,0,0,.55)}
+span.look.anime{font-weight:700;color:#fff1a0;text-shadow:2.0px 0.0px 0 #000,-2.0px 0.0px 0 #000,0.0px 2.0px 0 #000,0.0px -2.0px 0 #000,1.4px 1.4px 0 #000,-1.4px 1.4px 0 #000,1.4px -1.4px 0 #000,-1.4px -1.4px 0 #000,0 4px 12px rgba(0,0,0,.55)}
+.op .look.row{font-size:21.00px}
+
+.styles .st::before{display:none}
+.styles .st{padding-left:45.00px}
+.styles .st .w{font-size:37.50px;line-height:63.00px}
+.styles .st::after{left:8.25px;top:26.25px;width:10.50px;height:10.50px;border-width:1.50px}
+.styles .st.act::after{left:5.25px;top:23.25px;width:16.50px;height:16.50px}
+.styles .st .look{opacity:.8}
+.styles .st.act .look{opacity:1}
+.styles .kind{margin-top:1.50px;color:var(--soft)}
+.styles .kind span{color:var(--soft)}
+.lacts{margin:-1.50px 0 27.00px 0}
+.styles.inrow{display:flex;flex-wrap:wrap;column-gap:21.00px}
+.sacts{margin:4.50px 0 4.50px 0}
+.sacts span{color:var(--soft)}
+.lacts span{color:var(--soft)}
+.op.wk{flex-wrap:nowrap}
+.op.wk .k{white-space:normal;flex:0 1 auto;min-width:0}
+.op.wk > .v{flex:none}
+
+.sws{display:flex;align-items:center;gap:13.50px;align-self:center;padding-right:6.00px}
+.sw{display:block;width:22.50px;height:22.50px;border-radius:50%;box-shadow:inset 0 0 0 1.5px rgba(255,255,255,.38);flex:none}
+.sw.on{box-shadow:inset 0 0 0 1.5px rgba(255,255,255,.38),0 0 0 3.75px rgba(8,8,12,.92),0 0 0 6.00px #fff}
+.op .sub{flex-basis:100%;display:flex;justify-content:flex-end}
+
+/* one column: the section names first, the open one in white */
+.secs{display:flex;flex-wrap:wrap;align-items:baseline;column-gap:26.67px;row-gap:5.33px;
+  font-size:24.00px;line-height:1.2;margin:0 0 12.00px 0;white-space:nowrap;--d:8.25px;--dy:.06em}
+.secs span{color:var(--faint)}
+.secs span.on{color:var(--w)}
+.one h2{margin-top:30.00px !important}
+
+/* the sample line, in the active style, placed by the page script */
+.sample{position:absolute;text-align:center;line-height:1.2}
+.sample .look{display:inline;white-space:normal;line-height:1.2}
+.fams .fam{font-size:28.50px}
+</style></head>
+<body class="r2 tall compact">
+<img class="video" src="../../../../frames/frame-312.jpg" alt=""><div class="dim"></div><div class="vig floor"></div><div class="vig tl"></div><div class="vig bl"></div><div class="vig br"></div><div class="ep"><span class="num">18</span><span class="of">de 24</span><span class="stack"><span class="series">Bokurano</span><span class="title">Realidade</span></span></div><div class="cfg one"><div class="col"><div class="secs"><span class="on">Imagem</span><span class="">Movimento</span><span class="">Idiomas</span><span class="">Legenda</span><span class="">Reprodução</span></div><div class="lad"><div class="st inc"><span class="w">Original</span></div><div class="st inc"><span class="w">Básica</span></div><div class="st inc"><span class="w">Sem faixas</span></div><div class="st inc"><span class="w">Restaurada</span></div><div class="st act"><span class="w">Redesenhada</span><div class="kind"><span class="">Automática</span><span class="on">Anime</span><span class="">Filme</span></div></div></div><div class="op "><span class="k">Ampliação de contorno</span><span class="v"><span class="">Ligada</span><span class="on">Desligada</span></span></div><div class="op "><span class="k">Decodificar pela placa</span><span class="v"><span class="on">Automático</span><span class="">Nunca</span></span></div></div></div><div class="ctl"><div class="side"><div class="b"><svg viewBox="0 0 48 48"><path d="M13 12v24"/><path d="M35 12 18 24l17 12z"/></svg></div><div class="b pp"><svg viewBox="0 0 48 48"><path d="M18 11v26M30 11v26"/></svg></div><div class="b"><svg viewBox="0 0 48 48"><path d="M35 12v24"/><path d="M13 12l17 12-17 12z"/></svg></div><div class="sp"></div><div class="grp"><div class="b"><svg viewBox="0 0 48 48"><path d="M7 19h7l10-8v26l-10-8H7z"/><path d="M30.5 18.5q4.5 5.5 0 11"/><path d="M35 13.5q9.5 10.5 0 21"/></svg></div><div class="slider"><i style="width:65%"></i></div></div></div><div class="side"><div class="grp"><div class="b"><svg viewBox="0 0 48 48"><rect x="6" y="11" width="36" height="26" rx="2"/><path d="M12 25h9M25 25h11M12 31h16M32 31h4"/></svg></div><span class="lab">Português · Português</span></div><div class="b"><svg viewBox="0 0 48 48"><circle cx="24" cy="24" r="17"/><path d="M24 22v11"/><circle cx="24" cy="16" r="1.3" fill="#fff" stroke="none"/></svg></div><div class="b on"><svg viewBox="0 0 48 48"><path d="M20.51 10.96 L21.34 6.20 L26.66 6.20 L27.49 10.96 L30.75 12.31 L34.71 9.53 L38.47 13.29 L35.69 17.25 L37.04 20.51 L41.80 21.34 L41.80 26.66 L37.04 27.49 L35.69 30.75 L38.47 34.71 L34.71 38.47 L30.75 35.69 L27.49 37.04 L26.66 41.80 L21.34 41.80 L20.51 37.04 L17.25 35.69 L13.29 38.47 L9.53 34.71 L12.31 30.75 L10.96 27.49 L6.20 26.66 L6.20 21.34 L10.96 20.51 L12.31 17.25 L9.53 13.29 L13.29 9.53 L17.25 12.31Z"/><circle cx="24" cy="24" r="5.5"/></svg></div><div class="b"><svg viewBox="0 0 48 48"><path d="M18 8v10H8M30 8v10h10M18 40V30H8M30 40V30h10"/></svg></div></div></div><div class="time"><span class="el">05:12</span><div class="prog"><div class="played" style="width:22.334%"></div><i class="cut" style="left:6.442%"></i><i class="cut" style="left:93.558%"></i></div><span class="du">23:17</span></div>
+
+<script>
+document.fonts.ready.then(function(){
+const U=0.75, VX=0.0, VY=656.25, VW=1080, VH=607.5, WIDE=false, H=innerHeight;
+const r=e=>e.getBoundingClientRect();
+const cfg=document.querySelector('.cfg'), ep=document.querySelector('.ep');
+const gap=Math.max(24*U,16);
+let barTop=Math.min(...[...document.querySelectorAll('.ctl .b,.time .el,.time .du,.r2 .time')].map(e=>r(e).top));
+const top0=parseFloat(getComputedStyle(cfg).top);
+const epB=Math.max(...[...ep.querySelectorAll('span')].map(e=>r(e).bottom));
+cfg.style.top=(cfg.classList.contains('one') ? epB+Math.max(40*U,16) : Math.max(top0, epB+Math.max(40*U,16)))+'px';
+let limit=barTop-gap;
+const sm=document.querySelector('.sample');
+if(sm){
+  const fs=Math.max(VH/24,14);
+  sm.style.fontSize=fs+'px';
+  sm.style.left=(VX+VW*0.1)+'px'; sm.style.width=(VW*0.8)+'px';  // at most 80 percent of the picture, then wrap
+  // baseline where the engine draws it; the 1.2 line box ends .212 em under the baseline
+  let base=VY+VH-VH/12;
+  if(WIDE) base=Math.min(base, VY+1250*U);
+  // measure the drawn baseline of the last line (a zero-height mark sits on it) and put it on the target
+  const mark=document.createElement('i'); mark.style.cssText='display:inline-block;width:0;height:0;vertical-align:baseline';
+  sm.querySelector('.look').appendChild(mark);
+  sm.style.top='0px';
+  const b0=r(mark).bottom, foot0=r(sm).bottom;
+  let shift=base-b0;
+  if(foot0+shift>barTop-16) shift=barTop-16-foot0;
+  sm.style.top=shift+'px';
+  const foot=r(sm).bottom, hgt=r(sm).height;
+  // the picture shows through around the sample (variant C: .55 over the panel, .2 at the sample)
+  const st=foot-hgt, d=document.querySelector('.dim');
+  d.style.background=`linear-gradient(180deg,rgba(6,6,9,.55) 0,rgba(6,6,9,.55) ${st-100*U}px,rgba(6,6,9,.2) ${st-20*U}px,`+
+    `rgba(6,6,9,.2) ${foot+43*U}px,rgba(6,6,9,${foot+183*U<H?'.55':'.4'}) ${Math.min(foot+183*U,H)}px,rgba(6,6,9,${foot+183*U<H?'.55':'.4'}) ${H}px)`;
+  limit=Math.min(limit, r(sm).top-gap);
+}
+// contract v2: a panel taller than its room scrolls; no scrollbar, a soft fade at the cut edge
+const cut=[];
+const top=r(cfg).top, room=limit-top;
+if(cfg.scrollHeight>room+0.5){
+  const fade=Math.max(48*U,28);
+  cfg.style.height=room+'px'; cfg.style.overflow='hidden';
+  cfg.style.webkitMaskImage=cfg.style.maskImage=`linear-gradient(180deg,#000 0,#000 ${room-fade}px,transparent ${room}px)`;
+  const rows=[...cfg.querySelectorAll('.secs, h2, .st, .kind, .op')];
+  for(const e of rows) if(r(e).bottom>limit-fade+0.5 && !e.parentElement.closest('.st')) cut.push((e.querySelector('.k,.w')||e).textContent.trim().slice(0,40)+(r(e).top<limit?' (under the fade)':''));
+}
+document.body.dataset.cut=JSON.stringify(cut);
+document.body.dataset.ready='1';
+});
+</script>
+</body></html>

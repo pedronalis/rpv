@@ -1,0 +1,153 @@
+<!doctype html>
+<!-- Fonts: Newsreader (SIL OFL) from the player's assets; Noto Serif CJK SC/JP (SIL OFL) and the subtitle families installed system-wide -->
+<html lang="pt-BR"><head><meta charset="utf-8"><title>config v2 · A · leg</title>
+<link rel="stylesheet" href="../../style.css">
+<style>
+@font-face{font-family:"Newsreader";src:url(../../../../../../crates/rpv/assets/fonts/Newsreader-VF.ttf) format("truetype");font-weight:200 800;font-style:normal;font-display:block}
+@font-face{font-family:"Newsreader";src:url(../../../../../../crates/rpv/assets/fonts/Newsreader-Italic-VF.ttf) format("truetype");font-weight:200 800;font-style:italic;font-display:block}
+@font-face{font-family:"F-AtkinsonHyperlegible";src:local("Atkinson Hyperlegible Regular"),local("AtkinsonHyperlegible-Regular");font-weight:400;font-display:block}
+@font-face{font-family:"F-Comfortaa";src:local("Comfortaa Regular"),local("Comfortaa-Regular");font-weight:400;font-display:block}
+@font-face{font-family:"F-Lato";src:local("Lato Regular"),local("Lato-Regular");font-weight:400;font-display:block}
+@font-face{font-family:"F-Literata";src:local("Literata Regular"),local("Literata-Regular");font-weight:400;font-display:block}
+@font-face{font-family:"F-NotoSans";src:local("Noto Sans Regular"),local("NotoSans-Regular");font-weight:400;font-display:block}
+@font-face{font-family:"F-NotoSans";src:local("Noto Sans Bold"),local("NotoSans-Bold");font-weight:700;font-display:block}
+@font-face{font-family:"F-NotoSansCJKJP";src:local("Noto Sans CJK JP Regular"),local("NotoSansCJKjp-Regular");font-weight:400;font-display:block}
+@font-face{font-family:"F-OpenSans";src:local("Open Sans"),local("OpenSans");font-weight:400;font-display:block}
+@font-face{font-family:"F-OpenSans";src:local("Open Sans Bold"),local("OpenSans-Bold");font-weight:700;font-display:block}
+@font-face{font-family:"F-Oswald";src:local("Oswald Regular"),local("Oswald-Regular");font-weight:400;font-display:block}
+@font-face{font-family:"F-Roboto";src:local("Roboto"),local("Roboto-Regular");font-weight:400;font-display:block}
+@font-face{font-family:"F-SourceSerif4";src:local("Source Serif 4"),local("SourceSerif4-Regular");font-weight:400;font-display:block}
+body{background-image:url(../../../frames/frame-312.jpg);font-family:"Newsreader","Noto Serif CJK SC",serif}
+html[lang=ja] body{font-family:"Newsreader","Noto Serif CJK JP",serif}
+[lang|=zh]{font-family:"Newsreader","Noto Serif CJK SC",serif;font-synthesis:none}
+[lang=ja]{font-family:"Newsreader","Noto Serif CJK JP",serif;font-synthesis:none}
+
+/* the left edge is the screen edge of the episode number and the controls, in every language */
+.cfg{position:absolute;left:var(--edge);top:292px;display:flex;align-items:flex-start;gap:112px}
+.col{display:grid;grid-template-columns:max-content max-content;column-gap:60px;align-items:baseline}
+.col > h2{grid-column:1 / -1;font-style:italic;font-weight:400;color:var(--dim);border-bottom:1px solid rgba(255,255,255,.18)}
+.k{white-space:nowrap;font-weight:400;font-variation-settings:"opsz" 72}
+.v{display:flex;align-items:baseline;white-space:nowrap}
+.v > span{position:relative;color:var(--faint)}
+.v > span.on{color:var(--w)}
+.v > span.on::before{content:"";position:absolute;border-radius:50%;background:var(--w)}
+.v > span.one::before{display:none}
+.go{color:var(--faint);font-size:.9em}
+.v > .go{margin-left:-18px}
+
+/* lead column: Picture and Motion */
+.main > h2{font-size:40px;padding:0 0 16px 2px;margin-bottom:10px}
+.main > h2.next{margin-top:62px}
+.main .k{font-size:48px;line-height:1.1;padding:17px 0}
+.main .k.master{font-weight:480}
+.main .v{font-size:35px;gap:42px}
+.main .v > span.on::before{width:12px;height:12px;left:-24px;top:50%;margin-top:-4px}
+/* rows hanging from the master switch */
+.main .k.dep{position:relative;font-size:40px;color:var(--dim);padding:13px 0 13px 58px}
+.main .k.dep::before{content:"";position:absolute;left:16px;top:0;bottom:0;width:2px;background:rgba(255,255,255,.42)}
+.main .k.dep.last::before{bottom:50%}
+.main .k.dep.last::after{content:"";position:absolute;left:16px;top:50%;width:22px;height:2px;margin-top:-1px;background:rgba(255,255,255,.42)}
+.main .v.dep{font-size:32px}
+.main .k.after{padding-top:26px}
+
+/* secondary column: Languages, Subtitles, Playback */
+.side{column-gap:48px}
+.side > h2{font-size:32px;padding:0 0 12px 2px;margin-bottom:6px}
+.side > h2.next{margin-top:50px}
+.side .k{font-size:34px;line-height:1.15;padding:12px 0;color:var(--dim)}
+.side .v{font-size:28px;gap:32px}
+.side .v > span.on::before{width:9px;height:9px;left:-19px;top:50%;margin-top:-3px}
+.v.ord > span{color:var(--w)}
+.v.ord sup{font-size:19px;color:var(--soft);margin-right:7px;position:relative;top:-9px;vertical-align:baseline}
+
+/* a choice the engine cannot take right now */
+.v > span.na{color:rgba(255,255,255,.28);text-decoration:line-through;text-decoration-thickness:2px;text-decoration-color:rgba(255,255,255,.5)}
+
+/* dependent rows while the master is off: kept, remembered, not in effect */
+.off .k.dep{color:rgba(255,255,255,.30)}
+.off .k.dep::before,.off .k.dep.last::after{background:rgba(255,255,255,.12)}
+.off .v.dep > span{color:rgba(255,255,255,.18)}
+.off .v.dep > span.on{color:rgba(255,255,255,.36)}
+.off .v.dep > span.on::before{background:none;border:2px solid rgba(255,255,255,.40);box-sizing:border-box;width:13px;height:13px;margin-top:-5px}
+
+/* ---- subtitle style open: the lead column steps back in place, Subtitles takes the right column ---- */
+.main.rest{opacity:.12}
+.side.sub{grid-template-columns:minmax(178px,max-content) max-content}
+.side.sub > h2{color:var(--w)}
+.side .k.lead{color:var(--w)}
+.side .v.act > span{color:var(--soft);font-style:italic}
+.side .k.blank{padding:0}
+.side .v.act{font-size:26px;gap:34px;padding:0 0 10px}
+.side .v.act.first{padding:0 0 12px}
+/* open column: a first choice that is active carries its dot on the value edge, not hung in the gutter */
+.side.sub .v > span.on:first-child:not(.one){padding-left:19px}
+.side.sub .v > span.on:first-child:not(.one)::before{left:0}
+/* the active style's fields hang from the style list on the same hairline as the Picture dependents */
+.side .k.dep{position:relative;font-size:30px;padding:9px 0 9px 46px}
+.side .k.dep::before{content:"";position:absolute;left:12px;top:0;bottom:0;width:2px;background:rgba(255,255,255,.42)}
+.side .k.dep.last::before{bottom:50%}
+.side .k.dep.last::after{content:"";position:absolute;left:12px;top:50%;width:20px;height:2px;margin-top:-1px;background:rgba(255,255,255,.42)}
+.side .k.dep.first{margin-top:6px}
+.side .v.dep{font-size:27px}
+.side .k.gap{padding-top:30px}
+.side .wide{grid-column:1 / -1;display:flex;align-items:baseline;gap:48px}
+.sw{display:flex;align-items:center;gap:24px;height:30px}
+.sw > i{display:block;width:28px;height:28px;border-radius:50%;box-shadow:inset 0 0 0 1px rgba(255,255,255,.38)}
+.sw > i.on{outline:2px solid #fff;outline-offset:5px}
+.v.face > span.on{color:var(--w)}
+/* the font list opens in place under Fonte, each family in its own face */
+/* the open list is 7 px taller than the fields it replaces: give it back so Posição holds its place (checked: .k.gap top) */
+.fl{display:flex;flex-direction:column;align-items:flex-start;gap:0;margin-bottom:-7px}
+.fl > span{position:relative;font-size:31px;line-height:1.1;padding:7px 0;color:var(--soft);white-space:nowrap}
+.fl > span.on{color:var(--w)}
+.fl > span.on::before{content:"";position:absolute;border-radius:50%;background:var(--w);width:9px;height:9px;left:-19px;top:50%;margin-top:-4px}
+.side .k.dep.open{color:var(--w)}
+
+/* sample line: drawn over the picture, in the subtitle position, with the active style */
+.dim.band{background:linear-gradient(180deg,rgba(6,6,9,.55) 0,rgba(6,6,9,.55) 72%,rgba(6,6,9,.30) 84%,rgba(6,6,9,.40) 100%)}
+/* bottom-anchored like a real subtitle: a larger style grows upward; the look comes inline from the style */
+.sample{position:absolute;left:0;right:0;bottom:187.3px;text-align:center;white-space:nowrap;
+  font-style:normal;line-height:1.15;paint-order:stroke fill}
+.sample span{display:inline-block}
+
+/* CJK pages: upright headings at the same quiet rank, CJK a step smaller than Latin */
+html.cjk .col > h2{font-style:normal;color:var(--soft);letter-spacing:.24em}
+html.cjk .main > h2{font-size:34px}
+html.cjk .side > h2{font-size:28px}
+html.cjk .main .k{font-size:44px}
+html.cjk .main .k.dep{font-size:37px}
+html.cjk .main .v{font-size:32px}
+html.cjk .main .v.dep{font-size:30px}
+html.cjk .side .k{font-size:31px}
+html.cjk .side .v{font-size:26px}
+html.cjk .k,html.cjk .v{letter-spacing:.04em}
+html.cjk .v .lat{letter-spacing:0}
+html:not(.cjk) .v .cjk{font-size:.93em;letter-spacing:.04em}
+.md{position:relative;top:-.13em}
+html.cjk .ep .of{margin-left:-6px}
+html.cjk .ep .pre{font-size:26px;color:var(--soft);margin-right:-10px}
+html.cjk .ep .title{font-size:40px}
+</style></head>
+<body>
+<div class="dim deep band"></div><div class="vig floor"></div><div class="vig tl"></div><div class="vig bl"></div><div class="vig br"></div><div class="ep"><span class="num">18</span><span class="of">de 24</span><span class="stack"><span class="series" lang="en">Bokurano</span><span class="title">Realidade</span></span></div><div class="cfg"><div class="col main rest"><h2>Imagem</h2><span class="k master">Qualidade de imagem</span><span class="v "><span class="on">Ligada</span><span class="">Desligada</span></span><span class="k dep">Restauração</span><span class="v dep"><span class="on">Completa</span><span class="">Só faixas</span><span class="">Desligada</span></span><span class="k dep">Rede neural</span><span class="v dep"><span class="">Desligada</span><span class="">Automática</span><span class="on">Anime</span><span class="">Filme</span></span><span class="k dep last">Ampliação de contorno</span><span class="v dep"><span class="">Ligada</span><span class="on">Desligada</span></span><span class="k after">Decodificar pela placa</span><span class="v "><span class="on">Automático</span><span class="">Nunca</span></span><h2 class="next">Movimento</h2><span class="k ">Interpolação</span><span class="v "><span class="">Desligada</span><span class="">Leve</span><span class="on">Câmera</span><span class="na">Completa</span></span><span class="k ">Ritmo</span><span class="v "><span class="on">Automático</span><span class="">Mais próximo</span></span><span class="k ">Remover quadros repetidos</span><span class="v "><span class="on">Automático</span><span class="">Desligado</span></span></div><div class="col side sub"><h2>Legenda</h2><span class="k lead">Estilo</span><span class="v "><span class="">Padrão</span><span class="">Caixa preta</span><span class="">Amarelo</span><span class="on">Meu anime</span></span><span class="k blank"></span><span class="v act first"><span>Novo estilo</span><span>Copiar da legenda do episódio</span></span><span class="k blank"></span><span class="v act"><span>Duplicar</span><span>Renomear</span><span>Apagar</span></span><span class="k dep first">Fonte</span><span class="v dep face"><span class="on one" style="font-family:'F-NotoSans'">Noto Sans</span><span class="go">›</span></span><span class="k dep">Peso</span><span class="v dep"><span class="">Normal</span><span class="on">Negrito</span></span><span class="k dep">Itálico</span><span class="v dep"><span class="">Ligado</span><span class="on">Desligado</span></span><span class="k dep">Tamanho</span><span class="v dep"><span class="">Pequeno</span><span class="on">Médio</span><span class="">Grande</span></span><span class="k dep">Cor</span><span class="v dep"><span class="sw"><i class="" style="background:#ffffff"></i><i class="on" style="background:#fff1a3"></i><i class="" style="background:#aeeef4"></i><i class="" style="background:#bdf0b4"></i><i class="" style="background:#c9c9c9"></i><i class="" style="background:#000000"></i></span></span><span class="k dep">Contorno</span><span class="v dep"><span class="">Nenhum</span><span class="on">Fino</span><span class="">Grosso</span></span><span class="k dep">&nbsp;</span><span class="v dep"><span class="sw"><i class="" style="background:#ffffff"></i><i class="" style="background:#fff1a3"></i><i class="" style="background:#aeeef4"></i><i class="" style="background:#bdf0b4"></i><i class="" style="background:#c9c9c9"></i><i class="on" style="background:#000000"></i></span></span><span class="k dep">Sombra</span><span class="v dep"><span class="">Nenhuma</span><span class="on">Suave</span><span class="">Forte</span></span><span class="k dep last">Fundo</span><span class="v dep"><span class="on">Nenhum</span><span class="">Caixa</span></span><span class="k gap">Posição</span><span class="v "><span class="on">Embaixo</span><span class="">Em cima</span></span><div class="wide"><span class="k ">Aplicar em legendas estilizadas</span><span class="v "><span class="">Ligado</span><span class="on">Desligado</span></span></div></div></div><div class="ctl"><div><svg viewBox="0 0 48 48"><path d="M13 12v24"/><path d="M35 12 18 24l17 12z"/></svg></div><div class="pp"><svg viewBox="0 0 48 48"><path d="M18 11v26M30 11v26"/></svg></div><div><svg viewBox="0 0 48 48"><path d="M35 12v24"/><path d="M13 12l17 12-17 12z"/></svg></div><div class="gap"></div><div class="grp"><svg viewBox="0 0 48 48"><path d="M7 19h7l10-8v26l-10-8H7z"/><path d="M30.5 18.5q4.5 5.5 0 11"/><path d="M35 13.5q9.5 10.5 0 21"/></svg><div class="slider"><i style="width:65%"></i></div><span class="lab">65</span></div><div class="gap"></div><div class="grp"><div><svg viewBox="0 0 48 48"><rect x="6" y="11" width="36" height="26" rx="2"/><path d="M12 25h9M25 25h11M12 31h16M32 31h4"/></svg></div><span class="lab">Português · Português</span></div><div><svg viewBox="0 0 48 48"><circle cx="24" cy="24" r="17"/><path d="M24 22v11"/><circle cx="24" cy="16" r="1.3" fill="#fff" stroke="none"/></svg></div><div class="on"><svg viewBox="0 0 48 48"><path d="M20.51 10.96 L21.34 6.20 L26.66 6.20 L27.49 10.96 L30.75 12.31 L34.71 9.53 L38.47 13.29 L35.69 17.25 L37.04 20.51 L41.80 21.34 L41.80 26.66 L37.04 27.49 L35.69 30.75 L38.47 34.71 L34.71 38.47 L30.75 35.69 L27.49 37.04 L26.66 41.80 L21.34 41.80 L20.51 37.04 L17.25 35.69 L13.29 38.47 L9.53 34.71 L12.31 30.75 L10.96 27.49 L6.20 26.66 L6.20 21.34 L10.96 20.51 L12.31 17.25 L9.53 13.29 L13.29 9.53 L17.25 12.31Z"/><circle cx="24" cy="24" r="5.5"/></svg></div><div><svg viewBox="0 0 48 48"><path d="M18 8v10H8M30 8v10h10M18 40V30H8M30 40V30h10"/></svg></div></div><div class="time"><span class="el">05:12</span><span class="du">/ 23:17</span></div><div class="prog"><div class="played" style="width:22.334%"></div><i class="cut" style="left:6.442%"></i><i class="cut" style="left:93.558%"></i></div><div class="sample" lang="pt-BR" style="font-family:'F-NotoSans';font-weight:700;font-size:58px;color:#fff1a3;-webkit-text-stroke:6px #000000;text-shadow:0 3px 12px rgba(0,0,0,.70)"><span>Ninguém sabe o que existe além desta estrada.</span></div>
+<script>
+if (location.hash === '#check') document.fonts.ready.then(() => {
+  const out = {fonts: [], overflow: [], boxes: {}, hits: []};
+  document.fonts.forEach(f => out.fonts.push(f.family + ' ' + f.weight + ' ' + f.status));
+  const b = s => { const e = document.querySelector(s); if (!e) return null; const r = e.getBoundingClientRect(); return [Math.round(r.left), Math.round(r.top), Math.round(r.right), Math.round(r.bottom)]; };
+  for (const s of ['.ep', '.main', '.side', '.ctl', '.time', '.sample span', '.side .k.gap']) out.boxes[s] = b(s);
+  // rightmost and lowest painted text of the panel
+  let right = 0, bottom = 0;
+  document.querySelectorAll('.cfg .k, .cfg .v, .cfg .v > span, .fl > span, .sw > i').forEach(e => { const r = e.getBoundingClientRect(); if (r.width) { right = Math.max(right, r.right); bottom = Math.max(bottom, r.bottom); } });
+  out.boxes.panel_right = Math.round(right); out.boxes.panel_bottom = Math.round(bottom);
+  const sm = document.querySelector('.sample span');
+  if (sm) {
+    const s = sm.getBoundingClientRect();
+    for (const sel of ['.side', '.main', '.ctl', '.time']) { const r = document.querySelector(sel).getBoundingClientRect();
+      if (!(s.right < r.left || s.left > r.right || s.bottom < r.top || s.top > r.bottom)) out.hits.push(sel); }
+  }
+  document.querySelectorAll('.k,.v').forEach(e => { if (e.scrollWidth > e.clientWidth + 1) out.overflow.push(e.textContent); });
+  const p = document.createElement('pre'); p.id = 'chk'; p.textContent = JSON.stringify(out); document.body.appendChild(p);
+});
+</script>
+</body></html>

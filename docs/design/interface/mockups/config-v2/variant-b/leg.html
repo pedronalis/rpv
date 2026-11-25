@@ -1,0 +1,130 @@
+<!doctype html>
+<!-- Fonts: Newsreader (SIL OFL, from the player's assets); Noto Serif CJK SC/JP and the subtitle
+     families (installed on the system, loaded with local()) -->
+<html lang="pt-BR"><head><meta charset="utf-8"><title>config v2 · B · leg</title>
+<link rel="stylesheet" href="../../style.css">
+<style>body{background-image:url(../../../frames/frame-312.jpg)}
+@font-face{font-family:"L Atkinson Hyperlegible";src:local("Atkinson Hyperlegible Regular"),local("AtkinsonHyperlegible-Regular");font-weight:400;font-style:normal}
+@font-face{font-family:"L Comfortaa";src:local("Comfortaa Regular"),local("Comfortaa-Regular");font-weight:400;font-style:normal}
+@font-face{font-family:"L Courier Prime";src:local("Courier Prime Regular"),local("CourierPrime-Regular");font-weight:400;font-style:normal}
+@font-face{font-family:"L Lato";src:local("Lato Regular"),local("Lato-Regular");font-weight:400;font-style:normal}
+@font-face{font-family:"L Literata";src:local("Literata Regular"),local("Literata-Regular");font-weight:400;font-style:normal}
+@font-face{font-family:"L Montserrat";src:local("Montserrat Regular"),local("Montserrat-Regular");font-weight:400;font-style:normal}
+@font-face{font-family:"L Noto Sans";src:local("Noto Sans Regular"),local("NotoSans-Regular");font-weight:400;font-style:normal}
+@font-face{font-family:"L Noto Sans CJK JP";src:local("Noto Sans CJK JP Regular"),local("NotoSansCJKjp-Regular");font-weight:400;font-style:normal}
+@font-face{font-family:"L Oswald";src:local("Oswald Regular"),local("Oswald-Regular");font-weight:400;font-style:normal}
+@font-face{font-family:"L Roboto";src:local("Roboto"),local("Roboto-Regular");font-weight:400;font-style:normal}
+@font-face{font-family:"L Noto Sans";src:local("Noto Sans Bold"),local("NotoSans-Bold");font-weight:700;font-style:normal}
+@font-face{font-family:"L Noto Sans CJK JP";src:local("Noto Sans CJK JP Bold"),local("NotoSansCJKjp-Bold");font-weight:700;font-style:normal}
+@font-face{font-family:"L Noto Sans CJK SC";src:local("Noto Sans CJK SC Bold"),local("NotoSansCJKsc-Bold");font-weight:700;font-style:normal}
+@font-face{font-family:"L Open Sans";src:local("Open Sans"),local("OpenSans");font-weight:400;font-style:normal}
+@font-face{font-family:"L Open Sans";src:local("Open Sans Bold"),local("OpenSans-Bold");font-weight:700;font-style:normal}
+
+@font-face{font-family:"Newsreader";src:url("../../../../../../crates/rpv/assets/fonts/Newsreader-VF.ttf") format("truetype");font-weight:200 800;font-style:normal}
+@font-face{font-family:"Newsreader";src:url("../../../../../../crates/rpv/assets/fonts/Newsreader-Italic-VF.ttf") format("truetype");font-weight:200 800;font-style:italic}
+body{font-family:"Newsreader","Noto Serif CJK SC",serif;font-synthesis:none}
+html:lang(ja) body{font-family:"Newsreader","Noto Serif CJK JP",serif}
+/* every script in its own face, whatever the page language */
+[lang="zh-Hans"]{font-family:"Newsreader","Noto Serif CJK SC",serif}
+[lang="ja"]{font-family:"Newsreader","Noto Serif CJK JP",serif}
+[lang="pt-BR"],[lang="en"]{font-family:"Newsreader",serif}
+
+/* ---------- panel: index on the left, the open section on the right ---------- */
+.cfg{position:absolute;left:180px;right:180px;top:370px;display:grid;grid-template-columns:500px 1fr;column-gap:120px;align-items:start}
+
+.idx .sec{position:relative;height:150px}
+.idx .n{display:block;font-size:50px;font-style:italic;font-weight:400;line-height:1.1;color:var(--soft);white-space:nowrap}
+.idx .s{display:block;margin-top:10px;font-size:30px;line-height:1.2;color:var(--faint);white-space:nowrap}
+.idx .open .n{font-size:64px;color:var(--w);line-height:1;font-weight:420;font-variation-settings:"opsz" 72}
+.idx .mark{position:absolute;left:2px;top:88px;width:40px;height:3px;background:var(--w)}
+
+/* choices: the active one white with a dot, the rest faint */
+.v{display:flex;align-items:baseline;gap:64px;font-size:40px;white-space:nowrap}
+.v span{color:var(--faint);display:inline;position:relative}
+.v span.act{color:var(--w)}
+.v span.act::before{content:"";position:absolute;left:-29px;top:50%;margin-top:-12px;width:13px;height:13px;border-radius:50%;background:var(--w)}
+.v span.na{color:rgba(255,255,255,.26);text-decoration:line-through;text-decoration-thickness:3px;text-decoration-color:rgba(255,255,255,.62)}
+.v.ord span{color:var(--w);display:inline}
+.v.ord sup{font-size:24px;color:var(--soft);margin-right:9px;vertical-align:baseline;position:relative;top:-12px}
+.v span span{display:inline;color:inherit;position:static}
+.ep .of.pre{margin-left:0;margin-right:-10px}
+
+/* rows: the label column fits the section's longest label, capped, so short
+   labels sit close to their choices; a label past the cap wraps */
+.pane{padding-top:4px;justify-self:start;display:grid;grid-template-columns:fit-content(548px) max-content;column-gap:96px}
+.op,.dep{grid-column:1/-1;display:grid;grid-template-columns:subgrid}
+.op{align-items:baseline;padding:32px 0 30px;border-top:1px solid rgba(255,255,255,.16)}
+.pane>.op:first-child{border-top:0;padding-top:6px}
+.op .k{font-size:52px;font-weight:400;line-height:1.1;font-variation-settings:"opsz" 72}
+
+/* rows that only work under the master switch hang from it */
+.dep{position:relative;margin-left:64px}
+.dep::before{content:"";position:absolute;left:-46px;top:-2px;bottom:52px;width:2px;background:rgba(255,255,255,.34)}
+
+/* ---------- Subtitles: the section's own rows on the left, the active style's fields on the right ---------- */
+.pane.sty{display:grid;grid-template-columns:580px max-content;column-gap:150px;padding-top:6px}
+.ca .blk{margin-bottom:46px}
+.ca .k{display:block;font-size:52px;line-height:1.1;font-variation-settings:"opsz" 72;margin-bottom:14px}
+.ca .v{margin-left:29px}
+.ca .v.list{display:flex;flex-direction:column;gap:6px;line-height:1.25}
+.ca .acts{display:flex;gap:32px;margin:18px 0 0 29px;font-size:30px;font-style:italic;color:var(--soft);white-space:nowrap}
+.ca .acts + .acts{margin-top:10px}
+/* a switch row at the fields' size, not a heading */
+.ca .blk.sm .k{font-size:40px;line-height:1.15;font-variation-settings:"opsz" 48;white-space:nowrap;margin-bottom:10px}
+.ca .blk.sm .v{font-size:34px;gap:56px}
+.ca .blk.sm .v span.act::before{width:11px;height:11px;margin-top:-10px;left:-26px}
+
+.cb{position:relative;padding-top:4px;align-self:start}
+.cb::before{content:"";position:absolute;left:-76px;top:14px;bottom:24px;width:2px;background:rgba(255,255,255,.34)}
+.fo{display:grid;grid-template-columns:262px max-content;align-items:baseline;padding:17px 0 16px;border-top:1px solid rgba(255,255,255,.14)}
+.cb>.fo:first-child{border-top:0;padding-top:0}
+.fo .k{font-size:40px;line-height:1.15;font-variation-settings:"opsz" 48}
+.fo .c{padding-left:29px}
+.fo .v{font-size:34px;gap:56px}
+.fo .v span.act::before{width:11px;height:11px;margin-top:-10px;left:-26px}
+.fo .cur{font-size:34px;color:var(--w)}
+.fo .more{margin-left:26px;font-size:40px;line-height:1;color:var(--soft)}
+.sw{display:flex;gap:26px;align-items:center;height:44px;transform:translateY(8px)}
+.sw i{position:relative;width:40px;height:40px;border-radius:50%;box-shadow:inset 0 0 0 2px rgba(255,255,255,.55)}
+.sw i.on{outline:3px solid var(--w);outline-offset:5px}
+.fo .v + .sw{margin-top:22px;transform:none}
+
+/* the font list replaces the fields; each family in its own face */
+.fl .k{display:block;font-size:40px;line-height:1.15;margin-bottom:18px;font-variation-settings:"opsz" 48}
+.fl .v.list{display:flex;flex-direction:column;gap:12px;font-size:38px;line-height:1.2;margin-left:29px}
+.fl .v.list span{color:rgba(255,255,255,.58)}
+.fl .v.list span.act{color:var(--w)}
+.fl .v.list span.act::before{width:11px;height:11px;margin-top:-6px;left:-27px}
+
+/* the live sample, in the real subtitle position, with the active style */
+.sample{position:absolute;left:0;right:0;bottom:196px;text-align:center;white-space:nowrap;
+  font-family:'L Noto Sans',sans-serif;font-weight:700;font-size:62px;line-height:1.2;color:#fff2a8;
+  -webkit-text-stroke:6px #000;paint-order:stroke fill;text-shadow:0 4px 14px rgba(0,0,0,.55)}
+.sample:lang(ja){font-family:'L Noto Sans CJK JP',sans-serif}
+.sample:lang(zh){font-family:'L Noto Sans CJK SC',sans-serif}
+/* "Bokurano", copied from the episode: Open Sans Bold, Grande, warm white, thick navy outline, strong shadow */
+.sample.bk{font-family:'L Open Sans',sans-serif;font-size:74px;color:#F4F1E6;
+  -webkit-text-stroke:12px #1B2440;text-shadow:4px 6px 3px rgba(0,0,0,.85)}
+
+/* ---------- Chinese and Japanese: upright headings, same quiet rank ---------- */
+:lang(zh) .idx .n,:lang(ja) .idx .n{font-style:normal;font-weight:300;font-size:44px;letter-spacing:.14em}
+:lang(ja) .idx .n{letter-spacing:.1em}
+:lang(zh) .idx .open .n,:lang(ja) .idx .open .n{font-weight:400;font-size:56px;letter-spacing:.12em}
+:lang(zh) .idx .s,:lang(ja) .idx .s{font-weight:400;letter-spacing:.04em;color:rgba(255,255,255,.62)}
+:lang(zh) .pane,:lang(ja) .pane{grid-template-columns:fit-content(680px) max-content}
+:lang(zh) .op .k,:lang(ja) .op .k{font-size:48px;font-weight:400;letter-spacing:.06em;white-space:nowrap}
+:lang(ja) .op .k{letter-spacing:.02em}
+:lang(zh) .op .v,:lang(ja) .op .v{font-size:38px;font-weight:300;gap:84px}
+:lang(ja) .op .v{gap:72px}
+:lang(zh) .v span.act,:lang(ja) .v span.act{font-weight:400}
+:lang(zh) .v span.act::before,:lang(ja) .v span.act::before{margin-top:-6px}
+/* strike-through through the middle of the CJK glyphs, not at the Latin x-height */
+:lang(zh) .v span.na,:lang(ja) .v span.na{text-decoration:none}
+:lang(zh) .v span.na::after,:lang(ja) .v span.na::after{content:"";position:absolute;left:-4px;right:-4px;top:50%;margin-top:1px;height:3px;background:rgba(255,255,255,.62)}
+:lang(zh) .ep .of,:lang(ja) .ep .of{font-size:26px}
+:lang(zh) .ep .title,:lang(ja) .ep .title{font-size:42px;letter-spacing:.06em}
+[lang="pt-BR"],[lang="en"]{letter-spacing:0}
+</style></head>
+<body>
+<div class="dim deep"></div><div class="vig floor"></div><div class="vig tl"></div><div class="vig bl"></div><div class="vig br"></div><div class="ep"><span class="num">18</span><span class="of">de 24</span><span class="stack"><span class="series">Bokurano</span><span class="title">Realidade</span></span></div><div class="cfg"><nav class="idx"><div class="sec"><span class="n">Imagem</span><span class="s">Rede neural: Anime</span></div><div class="sec"><span class="n">Movimento</span><span class="s">Interpolação: Câmera</span></div><div class="sec open"><span class="n">Legenda</span><i class="mark"></i></div><div class="sec"><span class="n">Idiomas</span><span class="s">Áudio japonês · legenda em português</span></div><div class="sec"><span class="n">Reprodução</span><span class="s">Próximo episódio em 10 s</span></div></nav><div class="pane sty"><div class="ca"><div class="blk"><span class="k">Estilo</span><div class="v list"><span class="">Padrão</span><span class="">Caixa preta</span><span class="">Amarelo</span><span class="act">Meu anime</span></div><div class="acts"><span>Novo estilo</span><span>Duplicar</span><span>Renomear</span><span>Apagar</span></div><div class="acts"><span>Copiar da legenda do episódio</span></div></div><div class="blk"><span class="k">Posição</span><span class="v"><span class="act">Embaixo</span><span class="">Em cima</span></span></div><div class="blk sm"><span class="k">Aplicar em legendas estilizadas</span><span class="v"><span class="">Ligado</span><span class="act">Desligado</span></span></div></div><div class="cb"><div class="fo"><span class="k">Fonte</span><div class="c"><span class="cur" style="font-family:'L Noto Sans',sans-serif">Noto Sans</span><span class="more">›</span></div></div><div class="fo"><span class="k">Peso</span><div class="c"><span class="v"><span class="">Normal</span><span class="act">Negrito</span></span></div></div><div class="fo"><span class="k">Itálico</span><div class="c"><span class="v"><span class="">Ligado</span><span class="act">Desligado</span></span></div></div><div class="fo"><span class="k">Tamanho</span><div class="c"><span class="v"><span class="">Pequeno</span><span class="act">Médio</span><span class="">Grande</span></span></div></div><div class="fo"><span class="k">Cor</span><div class="c"><span class="sw"><i class="" style="background:#ffffff"></i><i class="on" style="background:#fff2a8"></i><i class="" style="background:#b4f0ff"></i><i class="" style="background:#c4f5bc"></i><i class="" style="background:#c9c9c9"></i><i class="" style="background:#000000"></i></span></div></div><div class="fo"><span class="k">Contorno</span><div class="c"><span class="v"><span class="">Nenhum</span><span class="act">Fino</span><span class="">Grosso</span></span><span class="sw"><i class="" style="background:#ffffff"></i><i class="" style="background:#fff2a8"></i><i class="" style="background:#b4f0ff"></i><i class="" style="background:#c4f5bc"></i><i class="" style="background:#c9c9c9"></i><i class="on" style="background:#000000"></i></span></div></div><div class="fo"><span class="k">Sombra</span><div class="c"><span class="v"><span class="">Nenhuma</span><span class="act">Suave</span><span class="">Forte</span></span></div></div><div class="fo"><span class="k">Fundo</span><div class="c"><span class="v"><span class="act">Nenhum</span><span class="">Caixa</span></span></div></div></div></div></div><div class="sample" lang="pt-BR">Ninguém sabe o que existe além desta estrada.</div><div class="ctl"><div class=""><svg viewBox="0 0 48 48"><path d="M13 12v24"/><path d="M35 12 18 24l17 12z"/></svg></div><div class="pp"><svg viewBox="0 0 48 48"><path d="M18 11v26M30 11v26"/></svg></div><div class=""><svg viewBox="0 0 48 48"><path d="M35 12v24"/><path d="M13 12l17 12-17 12z"/></svg></div><div class="gap"></div><div class="grp"><svg viewBox="0 0 48 48"><path d="M7 19h7l10-8v26l-10-8H7z"/><path d="M30.5 18.5q4.5 5.5 0 11"/><path d="M35 13.5q9.5 10.5 0 21"/></svg><div class="slider"><i style="width:65%"></i></div><span class="lab">65</span></div><div class="gap"></div><div class="grp"><div class=""><svg viewBox="0 0 48 48"><rect x="6" y="11" width="36" height="26" rx="2"/><path d="M12 25h9M25 25h11M12 31h16M32 31h4"/></svg></div><span class="lab">Português · Português</span></div><div class=""><svg viewBox="0 0 48 48"><circle cx="24" cy="24" r="17"/><path d="M24 22v11"/><circle cx="24" cy="16" r="1.3" fill="#fff" stroke="none"/></svg></div><div class="on"><svg viewBox="0 0 48 48"><path d="M20.51 10.96 L21.34 6.20 L26.66 6.20 L27.49 10.96 L30.75 12.31 L34.71 9.53 L38.47 13.29 L35.69 17.25 L37.04 20.51 L41.80 21.34 L41.80 26.66 L37.04 27.49 L35.69 30.75 L38.47 34.71 L34.71 38.47 L30.75 35.69 L27.49 37.04 L26.66 41.80 L21.34 41.80 L20.51 37.04 L17.25 35.69 L13.29 38.47 L9.53 34.71 L12.31 30.75 L10.96 27.49 L6.20 26.66 L6.20 21.34 L10.96 20.51 L12.31 17.25 L9.53 13.29 L13.29 9.53 L17.25 12.31Z"/><circle cx="24" cy="24" r="5.5"/></svg></div><div class=""><svg viewBox="0 0 48 48"><path d="M18 8v10H8M30 8v10h10M18 40V30H8M30 40V30h10"/></svg></div></div><div class="time"><span class="el">05:12</span><span class="du">/ 23:17</span></div><div class="prog"><div class="played" style="width:22.334%"></div><i class="cut" style="left:6.442%"></i><i class="cut" style="left:93.558%"></i></div>
+</body></html>
