@@ -16,6 +16,10 @@ Atualizado: 2026-11-25 11:45
 - O teste `inflated_open_measurement_keeps_up_on_a_normal_card` (simulador de interpolação) falha desde 21/11 com um
   par atrasado (11,06 ms, fase 5); agora está marcado como ignorado com o motivo. A instalação atual já tinha sido
   provada pulando ele.
+- Windows (etapa 8 do plano mestre), 25/11: o workspace compila para `x86_64-pc-windows-gnu`; `rpv.exe` de `a2751ea`
+  linkado com o mingw64 (instalado hoje) toca no Wine dentro do Hyprland isolado: janela, decodificação Vulkan Video,
+  present_wait2 e interface. Som não provado (o isolado não tem saída de áudio). Pacote para testador:
+  `target/windows/rpv-windows.zip` (exe sem símbolos, sha256 `6c4e70cc…`).
 - Sem remoto configurado: nada foi enviado.
 - Histórico até 25/11: `docs/history/handoff-ate-2026-11-25.md`.
 
@@ -47,3 +51,5 @@ Trabalho novo sai da `main`.
   no `target/` de algum worktree removido (nesta limpeza ou na de 18/11). O método vigente é a skill
   `hyprland-isolado`; medir 576p/4K vai precisar remontar o roteiro.
 - Sem medir: 576p/540p (DVD) e 4K.
+- Windows, buracos sem equivalente: relógio do canto em UTC (3 h adiantado, visto no Wine); frequência do monitor e
+  VRR não detectados; prioridade das threads de fundo não baixa; HDR automático só no Hyprland.
