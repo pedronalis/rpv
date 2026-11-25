@@ -662,7 +662,7 @@ class Measure(unittest.TestCase):
 
 class Models(unittest.TestCase):
     def test_every_model_has_a_config_with_its_own_name_and_iterations(self):
-        self.assertEqual(lab.MODELS, ('A', 'B', 'C', 'D', 'E', 'Dq', 'Eq', 'F', 'G', 'H', 'R2', 'R1a', 'R1b', 'R2L', 'R1L', 'R1S', 'R2T1', 'R2T2'))
+        self.assertEqual(lab.MODELS, ('A', 'B', 'C', 'D', 'E', 'Dq', 'Eq', 'F', 'G', 'H', 'R2', 'R1a', 'R1b', 'R2L', 'R1L', 'R1S', 'R2T1', 'R2T2', 'R2E', 'R2F', 'R2G'))
         for model in lab.MODELS:
             config = lab.config_path(model)
             self.assertEqual(lab.config_value(config, 'name'), f'rpv-{model}')
@@ -691,6 +691,34 @@ class Models(unittest.TestCase):
             self.assertEqual(own, r2l)   # same losses, seed, network and data pipeline as R2L
             self.assertIn('lr: !!float 5e-5', config.read_text())
             self.assertIn('milestones: [50000, 80000]', config.read_text())
+
+    def test_r2e_is_r2t2_fine_tuned_on_the_pilot(self):
+        config = lab.config_path('R2E')
+        self.assertEqual(lab.config_value(config, 'total_iter'), '30000')
+        self.assertEqual(lab.config_value(config, 'save_checkpoint_freq'), '1000')
+        self.assertEqual(lab.config_value(config, 'pretrain_network_g'),
+                         'experiments/rpv-R2T2/models/net_g_ema_100000.safetensors')
+        keys = r'\s*(name|dataroot_gt|dataroot_lq|pretrain_network_g|milestones|total_iter):'
+        r2t2 = [line for line in lab.config_path('R2T2').read_text().splitlines()[1:] if not re.match(keys, line)]
+        own = [line for line in config.read_text().splitlines()[1:] if not re.match(keys, line)]
+        self.assertEqual(own, r2t2)   # same network, losses, seed, lr and crop pipeline as R2T2
+
+    def test_r2f_differs_from_r2e_only_in_targets_and_loss(self):
+        config = lab.config_path('R2F')
+        self.assertIn('tin4-light', lab.config_value(config, 'dataroot_gt'))
+        self.assertIn('type: flatweightedcharbonnierloss', config.read_text())
+        keys = r'\s*(name|dataroot_gt|- type|flat_gain):'
+        r2e = [line for line in lab.config_path('R2E').read_text().splitlines()[1:] if not re.match(keys, line)]
+        own = [line for line in config.read_text().splitlines()[1:] if not re.match(keys, line)]
+        self.assertEqual(own, r2e)
+
+    def test_r2g_differs_from_r2f_only_in_data_and_length(self):
+        keys = r'^(#|name:|    name:|    dataroot_|    milestones:|  total_iter:)'
+        body = lambda m: [l for l in lab.config_path(m).read_text().splitlines() if not re.match(keys, l)]
+        self.assertEqual(body('R2G'), body('R2F'))
+        text = lab.config_path('R2G').read_text()
+        self.assertIn('full-r1lchar/tin4-light', text)
+        self.assertIn('total_iter: 150000', text)
 
 
 if __name__ == '__main__':

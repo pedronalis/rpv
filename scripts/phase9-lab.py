@@ -37,7 +37,8 @@ RUNS = LAB / 'trainer/experiments'  # the trainer's own output folder; checkpoin
 MODELS = ('A', 'B', 'C', 'D', 'E', 'Dq', 'Eq', 'F', 'G', 'H',   # Dq, Eq: D and E trained with the int8 simulation (lab/nn/qat.py)
           'R2', 'R1a', 'R1b',                                      # Dq, C, F fine-tuned on the redraw target (anime/hr-redraw)
           'R2L', 'R1L', 'R1S',                                     # the long trainings of R2, R1b and R1a, from their pilot EMAs
-          'R2T1', 'R2T2')                                          # R2L fine-tuned on the corrected targets hr-redraw-t1, -t2
+          'R2T1', 'R2T2',                                          # R2L fine-tuned on the corrected targets hr-redraw-t1, -t2
+          'R2E', 'R2F', 'R2G')                                          # R2T2 fine-tuned 30k on the R1L-character pilots (T-entrada; limited strokes + flat-weighted loss)
 
 
 def main_checkout():
