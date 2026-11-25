@@ -135,10 +135,32 @@ fn wf(i: u32) -> f32 { return bitcast<f32>(wts[i]); }
     if fout {
         s += "@group(0) @binding(4) var<storage, read_write> dst: array<vec4<f32>>;\n";
     }
-    s += "@compute @workgroup_size(8, 8, 1)
+    // The layer's weights, loaded once per workgroup: every invocation reads the same one at a time.
+    let (nw, ty) = if fin {
+        (k * k * cin * oq, "vec4<f32>")
+    } else {
+        (k * k * cq * coutp, "u32")
+    };
+    // Up to 32 KiB, the workgroup memory every Direct3D 11 class card has; larger layers read the buffer.
+    let shared = nw * if fin { 16 } else { 4 } <= 32768;
+    let off = if fin { "p.w_off / 4u" } else { "p.w_off" };
+    s += &if shared {
+        format!(
+            "var<workgroup> wt: array<{ty}, {nw}>;
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) li: u32) {{
+for (var i = li; i < {nw}u; i += 64u) {{ wt[i] = wts[{off} + i]; }}
+workgroupBarrier();
+"
+        )
+    } else {
+        "@compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-if (id.x >= p.w || id.y >= p.h) { return; }
-";
+"
+        .into()
+    };
+    s += "if (id.x >= p.w || id.y >= p.h) { return; }\n";
+    let (wt, wbase) = if shared { ("wt", "") } else { ("wts", if fin { "p.w_off / 4u + " } else { "p.w_off + " }) };
     for j in 0..oq {
         s += &if fin {
             format!("var a{j} = vec4<f32>();\n")
@@ -157,11 +179,11 @@ for (var kx = 0; kx < {k}; kx++) {{
 let x = i32(id.x) + kx - {pad};
 if (x < 0 || x >= i32(p.w)) {{ continue; }}
 let v = vec4<f32>(src[(u32(y) * p.w + u32(x)) * {cq}u + ci / 4u][ci % 4u]);
-let wi = p.w_off / 4u + (u32(ky * {k} + kx) * {cin}u + ci) * {oq}u;
+let wi = {wbase}(u32(ky * {k} + kx) * {cin}u + ci) * {oq}u;
 "
         );
         for j in 0..oq {
-            s += &format!("a{j} = fma(v, wts[wi + {j}u], a{j});\n");
+            s += &format!("a{j} = fma(v, {wt}[wi + {j}u], a{j});\n");
         }
         s += "}\n}\n}\n";
     } else {
@@ -176,11 +198,11 @@ let b = (u32(y) * p.w + u32(x)) * {cq}u;
 let tap = u32(ky * {k} + kx);
 for (var q = 0u; q < {cq}u; q++) {{
 let v = src[b + q];
-let wi = p.w_off + (tap * {cq}u + q) * {coutp}u;
+let wi = {wbase}(tap * {cq}u + q) * {coutp}u;
 "
         );
         for j in 0..oq {
-            let dot = |i: u32| format!("dot4I8Packed(wts[wi + {}u], v)", 4 * j + i);
+            let dot = |i: u32| format!("dot4I8Packed({wt}[wi + {}u], v)", 4 * j + i);
             s += &format!(
                 "a{j} += vec4<i32>({}, {}, {}, {});\n",
                 dot(0),
