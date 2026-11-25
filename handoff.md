@@ -1,9 +1,10 @@
 ## Estado
 Atualizado: 2026-11-25 11:45
-- Instalado em `~/.local/bin/rpv` (25/11 15:08): binário `37ff12de…` da `main` `6008790` (rede de movimento em
-  qualquer resolução, 4K recusado; inclui as mudanças do Windows: relógio local, frequência do monitor, caches).
-  Redes iguais (R1L 1x, R2G 2x). Retorno: `target/installed-before-rife2x-any-size.xtriQK38/` (binário `aa4a802c…`
-  de `bff442d`).
+- Instalado em `~/.local/bin/rpv` (25/11 17:55): binário `d69c42f7…` da branch `espreme/2026-11-25` commit `e3a2f14`
+  (sobre `6008790`): redes de restauração mais leves, saída idêntica byte a byte (1x 1080p 8,89 → 6,90 ms;
+  2x 720p 9,64 → 8,91 ms). Branch não juntada na `main`; revisão cruzada do despacho ainda pendente (cota).
+  Relatório: `~/.cache/espreme/rpv/20261125/relatorio.md`. Retorno: `target/installed-before-espreme-20261125/`
+  (binário `37ff12de…` de `6008790`).
 - Limpeza final de 25/11: na `main` só ficam `main` e `feat/restauro2-lab` (worktree `~/dev/worktrees/rpv-restauro2-lab`,
   único com o treinador e os dados de treino). Todos os outros worktrees e ramos foram removidos.
   - Ramos fora da `main` e clones soltos: guardados como etiquetas `git tag -l 'archive/*'` (pilotos r2e/r2f/r2g, R1b,
@@ -38,7 +39,7 @@ Esperar o Pedro usar o player; se ele disser "mede", medir 576p e 4K no Hyprland
 Trabalho novo sai da `main`.
 
 ## Verificação
-- `sha256sum ~/.local/bin/rpv` deve dar `37ff12de9dfe1ea66a0e9fec408adbdad9e2c4489b8668df5d48d620cb9bc806`.
+- `sha256sum ~/.local/bin/rpv` deve dar `d69c42f70d32d649a96cee895954e0291ca33566571bcea4738267c9cffc1a80`.
 - Fechamento corrigido: `PKG=bin-fix python3 target/dobro/merged/repro-edge.py 6 no` (na `main`) →
   "round 0..5: alive". Com `PKG=bin-merged` (versão antiga) cai no round 0. Não rodado de novo depois da mudança
   de pasta (os caminhos que ele usa existem).
