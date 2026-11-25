@@ -2,8 +2,6 @@
 
 Navigation aid, not documentation. Generated 2026-11-14 from `main` at commit 720282a, using `code-map` and module doc comments. Paths are relative to `crates/`. Refresh with `code-map <crate>` after structural changes.
 
-Caveat: the installed player is built from branch `feat/mistura` (worktree `/home/pedro/dev/worktrees/rpv-mistura`, commit 9fb546e), which is NOT merged into `main` yet. It adds the 5-picture blend in `rpv/src/interp.rs`, `rpv-vkvideo/src/motion.rs` and `rpv-vkvideo/src/motion.wgsl`.
-
 Conventions: every codec/demuxer crate is a native Rust decoder with no device access, plugged into the traits in `rpv-core`. No FFmpeg is linked by default (`rpv-bridge` is the feature-gated last resort).
 
 ## rpv (player binary and library)

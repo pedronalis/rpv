@@ -5,3 +5,4 @@
 /lab/nn/.venv/
 /lab/nn/trainer/
 __pycache__/
+.chrome/
