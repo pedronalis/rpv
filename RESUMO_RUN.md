@@ -10,24 +10,23 @@ Queixa: as redes de restauração pesam na placa do testador do Pedro. Branch `e
 - Pedaço 2: b4ac951 pesos da camada na memória compartilhada do grupo (formas de vários pixels); bcf2568 o mesmo na
   forma de 1 pixel (até 32 KiB); dcd856c 24→24 com 2 pixels por invocação; c08b0f9 pesos do grupo lidos de 4 em 4.
 - Pedaço 3: 2244171 conv 1x1 da entrada da rede 2x calculada no passe final (rede 2x 4,25 → 4,02 ms).
-- Player, linha "neural plan" total_ms, intercalado na mesma sessão contra o build instalado (e3a2f14): rede 2x 720p
-  8,91 → 4,24 ms (−52%); rede 1x 1080p 6,92 → 3,69 ms (−47%). Arquivos `player/f1-*`.
+- Player, linha "neural plan" total_ms, intercalado na mesma sessão contra o build instalado (e3a2f14), no fim do
+  pedaço 3: rede 2x 720p 8,73 → 4,00 ms (−54%); rede 1x 1080p 6,90 → 3,69 ms (−47%). Arquivos `player/f1-*`, `player/f3-*`.
 - Saída idêntica byte a byte em todos os commits: int8 e fp32 nas duas redes, 1270x714 (grupos parciais na borda),
-  par da rede de movimento. `cargo test -p rpv-nn` 41 ok; teste das redes reais (ignorado por padrão) ok.
+  par da rede de movimento. `cargo test -p rpv-nn --lib` 41 ok; teste das redes reais (ignorado por padrão) ok.
 - Descartados (medidos): grupo de 16 linhas (EMPATE −2,9%/−0,8%), 4 e 32 linhas, leitura larga na forma de 1 pixel,
-  4/3/1 pixels e ladrilho na 24→24, 4/3 pixels e sem ladrilho na 32→32 (todos piores).
+  4/3/1 pixels e ladrilho na 24→24, 4/3 pixels e sem ladrilho na 32→32 (todos piores); passe de entrada reescrito
+  (EMPATE −1,9%/−0,6%); saídas com 2/4 pixels; soma final da rede 1x dentro da última camada (EMPATE −3,1%, teto 3,3%).
+- Frente 1 encerrada: nenhum candidato restante tem teto acima do piso de 3%. Não medido: placa do testador (sem RTX),
+  por isso a linha da tabela fica "parcial".
+- Fora do escopo, só registrado: o cache de custos do player não muda quando os shaders mudam (decisão 12).
 
 ## Próximo pedaço
 
-- Feito no pedaço 3: 2244171 conv 1x1 da entrada da rede 2x dentro do passe embaralhar+somar (−5,5%; player 2x
-  8,73 → 4,00 ms contra o build instalado; 1x 6,90 → 3,69). Identidade int8 e fp32 conferida; teste das redes reais ok.
-  Descartados com número: passe de entrada reescrito (EMPATE −1,9%/−0,6%), saídas com 2/4 pixels.
-- Próximo passo exato: soma final do resíduo da rede 1x (0,12 ms, teto 3,3%) dentro da conv 24→3 (nova cauda que soma
-  uma fonte float; antes, ver por que as caudas recusam terminar no valor de saída do modelo e exigir forma igual;
-  provar identidade em 1270x714). Medir sozinho contra HEAD com `harness/ab.sh <tag> J1 <novo> r1l`. Se der EMPATE,
-  a frente fecha: escrever o fim e não criar CONTINUA_RUN.
-- Ferramentas novas: `harness/ab.sh <tag> <binA> <binB> r1l|r2g` (10 pares + compara). `mk.sh` agora falha quando o
-  build falha (pipefail). bin/J1 = commit 2244171 (rpv-nn-check), bin/J1p = player do mesmo commit.
+- Nada a fazer nesta frente: o pedaço 3 fechou com 2244171 (−5,5% na 2x) e a soma final da 1x medida e revertida
+  (EMPATE, decisão 16). Sem CONTINUA_RUN.
+- Se o Pedro quiser os cortes abaixo do piso (somam ~0,2-0,3 ms por quadro), os patches estão em `bin/J9/diff.txt` e
+  `bin/A1/diff.txt` do estado da skill; cada um precisa de medida própria.
 - Não repetir: os descartados acima, os do pedaço 2 e os da rodada 1.
 
 ## Como verificar
