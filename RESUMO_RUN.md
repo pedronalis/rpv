@@ -12,10 +12,11 @@ Queixa: as redes de restauração pesam na placa do testador do Pedro. Branch `e
 
 ## Frentes genéricas (pedaço 2)
 
-Medidas no isolado, base contra candidato em ordem ABBA, 4 de cada (`~/.cache/espreme/rpv/20261125/frentes/`):
-abertura até o primeiro quadro 4,04 → 4,02 s; parado 62,5 → 62,4 quadros/s, CPU 1,8 → 1,9%; pico de memória
-1232 → 1235 MB; executável 163,4 → 163,9 MB. Todas EMPATE, nenhuma com candidato barato: ficaram abertas com as
-rotas no estado e os próximos passos no relatório.
+Medidas válidas em `~/.cache/espreme/rpv/20261125/frentes/on2/` (rede ligada, cache de shaders do driver privado e
+gravável, ABBA, mediana de 3): primeira imagem 0,427 → 0,431 s; parado 62,33 → 62,33 quadros/s, CPU 2,0 → 1,83%;
+pico de memória 638,5 → 642,1 MB; executável 163,4 → 163,9 MB. Com cache de shaders vazio: 4,48 → 4,79 s (1 cada).
+As medidas anteriores em `frentes/*.json` e `frentes/on/` não valem (rede desligada por caminho de modelos errado
+dentro do isolado; cache de shaders só leitura). A suíte `cargo test -p rpv --lib` passou sob o guarda (497 ok).
 
 ## Próximo pedaço
 
