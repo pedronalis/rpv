@@ -474,6 +474,7 @@ fn wgsl_px(key: Key) -> String {
     let tp = (tw + 7) / 16 * 16 + 8;
     // The layer's weight words, loaded once per workgroup: every invocation reads the same word at a time.
     let nw = k * k * cq * coutp;
+    let nw4 = nw / 4;
     // 32 KiB: the workgroup memory every Direct3D 11 class card has (Vulkan only promises 16 KiB).
     let shared = 4 * (nw + if tile { cq * th * tp } else { 0 });
     assert!(shared <= 32768, "{key:?}: {shared} bytes of workgroup memory");
@@ -496,7 +497,7 @@ var<immediate> p: P;
     if fout {
         s += "@group(0) @binding(4) var<storage, read_write> dst: array<vec4<f32>>;\n";
     }
-    s += &format!("var<workgroup> wt: array<u32, {nw}>;\n");
+    s += &format!("var<workgroup> wt: array<vec4<u32>, {}>;\n", nw / 4);
     if tile {
         // The input tile: rows y0 - pad .. y0 + 8 + pad, columns x0 - pad .. x0 + 8 px + pad, one plane per input
         // quad. Outside the picture the tile holds zero words (the original form's skipped terms).
@@ -515,7 +516,7 @@ var v = 0u;
 if (gx >= 0 && gx < i32(p.w) && gy >= 0 && gy < i32(p.h)) {{ v = src[(u32(gy) * p.w + u32(gx)) * {cq}u + q]; }}
 tile[(q * {th}u + t / {tw}u) * {tp}u + t % {tw}u] = v;
 }}
-for (var i = l.y * 8u + l.x; i < {nw}u; i += 64u) {{ wt[i] = wts[p.w_off + i]; }}
+for (var i = l.y * 8u + l.x; i < {nw4}u; i += 64u) {{ let g = p.w_off + 4u * i; wt[i] = vec4<u32>(wts[g], wts[g + 1u], wts[g + 2u], wts[g + 3u]); }}
 workgroupBarrier();
 ",
             cq * th * tp,
@@ -526,7 +527,7 @@ workgroupBarrier();
         s += &format!(
             "@compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) li: u32) {{
-for (var i = li; i < {nw}u; i += 64u) {{ wt[i] = wts[p.w_off + i]; }}
+for (var i = li; i < {nw4}u; i += 64u) {{ let g = p.w_off + 4u * i; wt[i] = vec4<u32>(wts[g], wts[g + 1u], wts[g + 2u], wts[g + 3u]); }}
 workgroupBarrier();
 let x0 = id.x * {px}u;
 if (x0 >= p.w || id.y >= p.h) {{ return; }}
@@ -579,7 +580,10 @@ let wi = (tap * {cq}u + q) * {coutp}u;
     }
     for j in 0..oq {
         for i in 0..4 {
-            s += &format!("let w{j}_{i} = wt[wi + {}u];\n", 4 * j + i);
+            if i == 0 {
+                s += &format!("let w{j} = wt[(wi >> 2u) + {j}u];\n");
+            }
+            s += &format!("let w{j}_{i} = w{j}.{};\n", ["x", "y", "z", "w"][i as usize]);
         }
         for n in 0..px {
             let dot = |i: u32| format!("dot4I8Packed(w{j}_{i}, v{n})");
