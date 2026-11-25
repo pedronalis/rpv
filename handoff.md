@@ -41,6 +41,7 @@ Trabalho novo sai da `main`.
   da rede em `crates/rpv-image-vk/tests/restore/neural.rs` pulam caladas sem eles: regenerar com
   `lab/nn/vectors.py <pasta>` no worktree do lab e passar `RPV_NN_VECTORS=<pasta>` antes de rodá-las.
 - Simulador de interpolação: o teste ignorado acima pede uma decisão (ajustar o simulador ou o limite).
+- O worktree do lab segue no commit antigo (handoff e regras velhos); antes de treinar de novo: `git -C ~/dev/worktrees/rpv-restauro2-lab merge --ff-only main`.
 - `scripts/blend-proto.py` tem `--data` padrão em `rpv-ritmo/target` (protótipo; dados apagados em 18/11).
 - O roteiro de medição de ritmo no isolado (`target/f5-isolado/`, citado nos planos até 22/11) não existe mais: estava
   no `target/` de algum worktree removido (nesta limpeza ou na de 18/11). O método vigente é a skill
