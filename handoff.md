@@ -1,5 +1,10 @@
 ## Estado
-Atualizado: 2026-11-26 13:05
+Atualizado: 2026-11-26 14:50
+- Instalado em `~/.local/bin/rpv` (26/11 14:48): binário `1afb983c89280008…` da branch `feat/cadeia-adiantada` commit
+  `7573886` (worktree `~/dev/worktrees/rpv-cadeia`, sobre `0f9e0f9`): a regra de desistir da rede 1x só conta atraso de
+  quadro cuja corrida estava em voo; inventados não contam mais. 1080p Estável 120 s: 872 → 8 perdidas, rede ligada até o fim;
+  Câmera 1080p panorâmica: 834 → 41. Revisão de código sem achados; testes do fatiador passaram (54).
+  Retorno: `target/installed-before-regra-desistir/rpv` (`e8e85a20…`, `0f9e0f9`).
 - Instalado em `~/.local/bin/rpv` (26/11 13:00): binário `e8e85a20…` da branch `feat/painel-stats` commit `0f9e0f9`
   (worktree `~/dev/worktrees/rpv-painel`): painel novo da tecla i (corrente vertical de etapas, 4 idiomas) junto com a
   correção da Câmera de `fix/camera-pan` `b54d2fc`. Testes do `rpv` passaram na junção. Capturas: `~/.cache/rpv-painel/shots/`.
@@ -9,7 +14,8 @@ Atualizado: 2026-11-26 13:05
   nas rodadas 2 e 3 e 102 na rodada 1 (causa não apurada).
   Falta de memória de vídeo nas capturas veio de um `llama` local ocupando 6 GB por momentos, não do player
   (6 aberturas alternadas instalado × novo sem falha).
-- Plano em curso: `docs/plans/2026-11-26-cadeia-adiantada.md` (etapa 0 feita; próxima: etapa 1, linha de base).
+- Plano em curso: `docs/plans/2026-11-26-cadeia-adiantada.md` (etapas 0 e 1 feitas; a etapa 2 encolheu, ver Decisões do plano;
+  próxima: imagem guardada antes do OSD e etapa 3, inventados a partir das imagens restauradas).
   Branch `feat/cadeia-adiantada` (worktree `~/dev/worktrees/rpv-cadeia`) sai de `0f9e0f9`.
 - Anterior instalado (26/11 12:03): `607d1c62…` de `fix/camera-pan` `b54d2fc` (worktree `~/dev/worktrees/rpv-camera`, sobre `4c059e7`). Câmera só monta intermediário novo quando a placa dá
   conta de desenhá-lo. 720p Câmera cadeia completa: 303–335 → 0–1 atualizações perdidas em 15 s. 1080p melhora só em parte.
@@ -57,7 +63,7 @@ Atualizado: 2026-11-26 13:05
 Plano `docs/plans/2026-11-26-cadeia-adiantada.md`, etapa 1 (linha de base com o `rpv.conf`), depois etapa 2.
 
 ## Verificação
-- `sha256sum ~/.local/bin/rpv` deve dar `e8e85a20d38a2737a9174c78b8dc06348507bd0ceb857f9f401fb711a09f43b9`.
+- `sha256sum ~/.local/bin/rpv` deve dar `1afb983c89280008f821625426d3babbcd604bbfe821de274ddc43f884801b99`.
 - Fechamento corrigido: `PKG=bin-fix python3 target/dobro/merged/repro-edge.py 6 no` (na `main`) →
   "round 0..5: alive". Com `PKG=bin-merged` (versão antiga) cai no round 0. Não rodado de novo depois da mudança
   de pasta (os caminhos que ele usa existem).
