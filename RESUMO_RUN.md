@@ -32,7 +32,7 @@ Nada: rodada encerrada. Não repetir: `cargo fmt -p rpv` (reformata dezenas de a
 
 # Frente 3: histórico do pedaço 1
 
-## Próximo pedaço
+## Plano do pedaço 2 (histórico, já feito)
 - Feito (frente 3): 42f5493 poda; b755b3f motor de movimento em outra thread; 4bf3226 testes da poda apertados
   (decisão 29); 58a8558 trava na espera da placa da interface (decisão 30); 0641029 consertos da revisão
   (decisão 31). Prova de interpolação no vídeo da CPU e da placa: m3/ip-cpu10*, m3/ip-c5-* (decisão 32).
@@ -90,7 +90,7 @@ Fontes de mudança da tela pausada (todas cobertas pela guarda, que compara no e
   antigo e 2 de 6 no novo (decisão 20). É o que o Pedro perceberia; não é efeito desta mudança.
 - Watt da placa inteira não isolável com a área de trabalho do Pedro na mesma placa (decisão 19).
 
-## Próximo pedaço
+## Fim da frente 2 (histórico)
 
 Nada: frente 2 encerrada. Não repetir: medir só a placa inteira (ruidosa); `hypr-isolado key` sem `-k`.
 
@@ -118,7 +118,7 @@ Queixa: as redes de restauração pesam na placa do testador do Pedro. Branch `e
   testador (sem RTX), por isso a linha da tabela fica "parcial".
 - Fora do escopo, só registrado: o cache de custos do player não muda quando os shaders mudam (decisão 12).
 
-## Próximo pedaço
+## Fim da frente 1 (histórico)
 
 - Nada a fazer nesta frente: o pedaço 3 fechou com 2244171 (−5,5% na 2x) e a soma final da 1x medida e revertida
   (EMPATE, decisão 16). Sem CONTINUA_RUN.
