@@ -26,7 +26,7 @@ is harmless and always present).
 four runs into `ERROR_OUT_OF_DEVICE_MEMORY` with interpolation and the network off. The harness
 gate now also waits for less than 6.5 GB of VRAM in use.
 
-**Fourth trap:** 40 s is too short. At 1080p Steady the network stayed on for 40 s and fell off at
-37 s into a 120 s run ("could not keep up", 85 late slices), after which 558 refreshes were missed
+**Fourth trap:** 40 s is too short. At 1080p Steady the network stayed on through the 40 s runs on one
+clip and fell off 37 s into a 120 s run on another ("could not keep up", 85 late slices), after which 558 refreshes were missed
 in the first minute. A 1080p rhythm proof with the network runs at least 120 s and reports the
 time of any `network off` line.
