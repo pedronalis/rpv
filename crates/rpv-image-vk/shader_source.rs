@@ -258,7 +258,9 @@ pub fn without_dead_branches(module: &mut naga::Module) {
                     defined(accept, dead);
                     defined(reject, dead);
                 }
-                Statement::Switch { cases, .. } => cases.iter().for_each(|c| defined(&c.body, dead)),
+                Statement::Switch { cases, .. } => {
+                    cases.iter().for_each(|c| defined(&c.body, dead))
+                }
                 Statement::Block(inner) => defined(inner, dead),
                 Statement::Loop {
                     body, continuing, ..
@@ -564,7 +566,11 @@ mod tests {
             }";
         let mut module = naga::front::wgsl::parse_str(source).unwrap();
         without_dead_branches(&mut module);
-        let names: Vec<_> = module.functions.iter().filter_map(|(_, f)| f.name.clone()).collect();
+        let names: Vec<_> = module
+            .functions
+            .iter()
+            .filter_map(|(_, f)| f.name.clone())
+            .collect();
         assert_eq!(names, ["kept"]);
         naga::valid::Validator::new(
             naga::valid::ValidationFlags::all(),
@@ -600,18 +606,33 @@ mod tests {
         };
         let (plain, fused) = (built_shaders(), built_fused_shaders());
         assert_eq!(plain.len(), fused.len());
+        let mut fused_stages = 0;
         for (i, (plain, fused)) in plain.into_iter().zip(fused).enumerate() {
             let plain = scan(plain);
             let fused = scan(fused);
-            assert_eq!((plain.0, plain.1, plain.2), (false, false, false), "module {i}");
-            assert!(!fused.3, "unfused GLSL Fma leaked into guaranteed shader {i}");
-            // Stage modules keep only their own pass, which may hold no FMA at all; the whole
-            // modules (first four) must.
-            if plain.3 || i < 4 {
-                assert!(plain.3, "module {i} lost its FMA");
-                assert_eq!((fused.0, fused.1, fused.2), (true, true, true), "module {i}");
+            assert_eq!(
+                (plain.0, plain.1, plain.2),
+                (false, false, false),
+                "module {i}"
+            );
+            assert!(
+                !fused.3,
+                "unfused GLSL Fma leaked into guaranteed shader {i}"
+            );
+            // The capability and RTE come exactly with native FMA. A stage module keeps only its
+            // own pass, which may hold no FMA at all; the whole modules (first four) must.
+            assert_eq!((fused.1, fused.2), (fused.0, fused.0), "module {i}");
+            assert!(fused.0 || !plain.3, "module {i} lost its native FMA");
+            if i < 4 {
+                assert!(plain.3 && fused.0, "whole module {i} lost its FMA");
+            } else if fused.0 {
+                fused_stages += 1;
             }
         }
+        assert!(
+            fused_stages > 0,
+            "no stage module was checked for native FMA"
+        );
     }
     #[test]
     fn native_fma_requires_its_capability_and_preserves_ids_and_precision() {
@@ -1067,6 +1088,7 @@ mod precise_tests {
         use std::collections::BTreeSet;
         let (plain, fused) = (built_shaders(), built_fused_shaders());
         let whole = plain.len();
+        let mut stages_checked = 0;
         for (i, bytes) in plain.into_iter().chain(fused).enumerate() {
             let words: Vec<_> = bytes
                 .as_chunks::<4>()
@@ -1121,6 +1143,7 @@ mod precise_tests {
                     _ => (),
                 }
             }
+            stages_checked += usize::from(i % whole >= 4 && !functions.is_empty());
             // Stage modules may keep no negated pair; the whole modules (first four) must.
             assert!(
                 negations > 0 || i % whole >= 4,
@@ -1132,5 +1155,9 @@ mod precise_tests {
                 "precision normalization must be idempotent"
             );
         }
+        assert!(
+            stages_checked > 0,
+            "no stage module kept a precise helper to check"
+        );
     }
 }

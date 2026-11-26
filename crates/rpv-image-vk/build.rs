@@ -13,10 +13,17 @@ fn compile_one(source: &str, name: &str, fused: bool) {
     let mut module = naga::front::wgsl::parse_str(source).unwrap();
     // The network's own stages (built after the first picture) keep their whole module: pruning
     // them moves the driver's float contraction, up to 2 levels in a few hundred pixels.
-    let network = name.contains("neural") || name.starts_with("production-pass-15") || name.starts_with("production-pass-16");
-    if ["production-convert-", "production-pass-", "production-encode-", "production-edge-convert-"]
-        .iter()
-        .any(|p| name.starts_with(p))
+    let network = name.contains("neural")
+        || name.starts_with("production-pass-15")
+        || name.starts_with("production-pass-16");
+    if [
+        "production-convert-",
+        "production-pass-",
+        "production-encode-",
+        "production-edge-convert-",
+    ]
+    .iter()
+    .any(|p| name.starts_with(p))
         && !network
     {
         shader_source::without_dead_branches(&mut module);
