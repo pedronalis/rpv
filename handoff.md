@@ -1,10 +1,14 @@
 ## Estado
 Atualizado: 2026-11-25 11:45
-- Instalado em `~/.local/bin/rpv` (25/11 17:55): binário `d69c42f7…` da branch `espreme/2026-11-25` commit `e3a2f14`
-  (sobre `6008790`): redes de restauração mais leves, saída idêntica byte a byte (1x 1080p 8,89 → 6,90 ms;
-  2x 720p 9,64 → 8,91 ms). Branch não juntada na `main`; revisão cruzada do despacho ainda pendente (cota).
-  Relatório: `~/.cache/espreme/rpv/20261125/relatorio.md`. Retorno: `target/installed-before-espreme-20261125/`
-  (binário `37ff12de…` de `6008790`).
+- Instalado em `~/.local/bin/rpv` (26/11 09:10): binário `592b379d…` da branch `espreme2/2026-11-25` commit `0641029`
+  (sobre `espreme/2026-11-25` `e3a2f14` e `main` `6008790`). Redes de restauração com metade do custo, saída idêntica
+  (2x 720p 8,73 → 4,00 ms; 1x 1080p 6,90 → 3,69 ms); pausado não redesenha (62 → 0 quadros/s); primeira abertura fria
+  4,9 → 2,6 s. Branches não juntadas na `main`. A revisão cruzada dos dois despachos não rodou (cota do Codex); revisão
+  por sessão Opus em andamento no momento da instalação (laço pausado e motor de interpolação em paralelo).
+  Relatórios: `~/.cache/espreme/rpv/20261125{,-r2}/relatorio.md`. Retorno: `target/installed-before-espreme2-20261125/`
+  (binário `d69c42f7…` de `e3a2f14`, e os custos de rede antigos em `rede/`, que estavam em `~/.cache/rpv/rede`).
+  Pacote do Windows novo: `~/dev/worktrees/rpv-espreme2-20261125/target/windows-espreme2/rpv-windows.zip`
+  (`11d9c664…`); só abriu no Wine. No PC do testador, apagar `%LOCALAPPDATA%\rpv\rede` antes.
 - Limpeza final de 25/11: na `main` só ficam `main` e `feat/restauro2-lab` (worktree `~/dev/worktrees/rpv-restauro2-lab`,
   único com o treinador e os dados de treino). Todos os outros worktrees e ramos foram removidos.
   - Ramos fora da `main` e clones soltos: guardados como etiquetas `git tag -l 'archive/*'` (pilotos r2e/r2f/r2g, R1b,
@@ -39,7 +43,7 @@ Esperar o Pedro usar o player; se ele disser "mede", medir 576p e 4K no Hyprland
 Trabalho novo sai da `main`.
 
 ## Verificação
-- `sha256sum ~/.local/bin/rpv` deve dar `d69c42f70d32d649a96cee895954e0291ca33566571bcea4738267c9cffc1a80`.
+- `sha256sum ~/.local/bin/rpv` deve dar `592b379da728134461dbebf4d5a87a85d7e940e9484e831990fc4e187cdcad05`.
 - Fechamento corrigido: `PKG=bin-fix python3 target/dobro/merged/repro-edge.py 6 no` (na `main`) →
   "round 0..5: alive". Com `PKG=bin-merged` (versão antiga) cai no round 0. Não rodado de novo depois da mudança
   de pasta (os caminhos que ele usa existem).
