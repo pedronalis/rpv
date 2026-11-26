@@ -1,5 +1,12 @@
 ## Estado
-Atualizado: 2026-11-26 14:50
+Atualizado: 2026-11-26 19:15
+- Instalado em `~/.local/bin/rpv` (26/11 19:14): binário `00474de247f23c89…` da branch `feat/cadeia-adiantada` commit
+  `6f860e2` (sobre `7573886`): Câmera e Completa seguram o quadro original quando a câmera não explica o par
+  (diferença média de brilho com a câmera descontada acima de 1,8/255; `RPV_CAMERA_HOLD=<nível>` muda, `=0` desliga).
+  Arslan: 46 de 48 pares com câmera segurados em 2 min; Mushoku: 0 de 49. Voto às cegas do Pedro: novo nas 2 cenas do
+  Arslan; Mushoku sem movimento para concluir. Vídeos: `~/.cache/rpv-camera/rec/vote/` (chave em `key.json`).
+  Retorno: `target/installed-before-camera-hold/rpv` (`1afb983c…`, `7573886`).
+  Teste na placa que falha sem relação: `camera_motion_follows_a_real_anime_pan` (clipe recriado do Bokurano difere do original).
 - Instalado em `~/.local/bin/rpv` (26/11 14:48): binário `1afb983c89280008…` da branch `feat/cadeia-adiantada` commit
   `7573886` (worktree `~/dev/worktrees/rpv-cadeia`, sobre `0f9e0f9`): a regra de desistir da rede 1x só conta atraso de
   quadro cuja corrida estava em voo; inventados não contam mais. 1080p Estável 120 s: 872 → 8 perdidas, rede ligada até o fim;
@@ -63,7 +70,7 @@ Atualizado: 2026-11-26 14:50
 Plano `docs/plans/2026-11-26-cadeia-adiantada.md`, etapa 1 (linha de base com o `rpv.conf`), depois etapa 2.
 
 ## Verificação
-- `sha256sum ~/.local/bin/rpv` deve dar `1afb983c89280008f821625426d3babbcd604bbfe821de274ddc43f884801b99`.
+- `sha256sum ~/.local/bin/rpv` deve dar `00474de247f23c89659c11111a091ffc6c6b5a04dd315fe03cd9e980e7dd38b5`.
 - Fechamento corrigido: `PKG=bin-fix python3 target/dobro/merged/repro-edge.py 6 no` (na `main`) →
   "round 0..5: alive". Com `PKG=bin-merged` (versão antiga) cai no round 0. Não rodado de novo depois da mudança
   de pasta (os caminhos que ele usa existem).
