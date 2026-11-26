@@ -236,15 +236,14 @@ impl Gpu {
         // format while the overlay itself is unchanged.
         if self.interface_after_encode() {
             let format = self.sc.format;
-            let osd = self.osd.as_mut().unwrap();
-            if osd.interface.is_none_or(|(f, _)| f != format) {
-                if let Some((_, old)) = osd.interface.take() {
-                    // The previous pipeline may still be recording in flight: wait first.
-                    unsafe {
-                        self.device.device_wait_idle()?;
-                        self.device.destroy_pipeline(old, None);
-                    }
+            if self.osd.as_ref().unwrap().interface.is_none_or(|(f, _)| f != format) {
+                if let Some((_, old)) = self.osd.as_mut().unwrap().interface.take() {
+                    // The previous pipeline may still be recording in flight: wait first, under
+                    // the submit lock (the motion engine builds and submits on another thread).
+                    self.wait_idle()?;
+                    unsafe { self.device.destroy_pipeline(old, None) };
                 }
+                let osd = self.osd.as_mut().unwrap();
                 osd.interface = Some((format, pipeline(&self.device, osd.layout, false, format)?));
             }
         }
