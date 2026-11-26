@@ -484,17 +484,18 @@ impl Scheduler {
         }
         let fresh = std::mem::take(&mut self.fresh);
         if !again {
-            if !fresh {
+            // Only a frame whose own run is in flight is late: a picture no run was ever begun
+            // for (an invented one, or a frame decoded too late to start) says nothing of the
+            // network's speed, and counting it gave the network up on every pan over 48 pictures.
+            let own = self.run.as_ref().filter(|r| r.id == id);
+            if !fresh && own.is_some() {
                 // Fair: this frame's own run began at least one refresh period per slice before
                 // now (a run of N slices begun while frame k is shown is ready for frame k+1 shown
                 // N refreshes later) and still missed. Any other late frame is the presentation
                 // catching up.
                 let needed = (self.slices.len() as u64).saturating_mul(refresh_ns);
                 let fair = refresh_ns > 0
-                    && self
-                        .run
-                        .as_ref()
-                        .is_some_and(|r| r.id == id && now_ns.saturating_sub(r.began_ns) >= needed);
+                    && own.is_some_and(|r| now_ns.saturating_sub(r.began_ns) >= needed);
                 self.late += 1;
                 self.late_in_a_row += 1;
                 if fair {
@@ -1763,6 +1764,31 @@ mod tests {
         assert_eq!(s.show(2, false, 100 * R, R), Shown::Classic);
         assert_eq!(s.show(4, false, 100 * R, R), Shown::Classic);
         assert_eq!(s.fair_late_in_a_row, 0);
+    }
+
+    #[test]
+    fn pictures_no_run_was_begun_for_are_not_late_and_never_settle() {
+        // Steady on a pan: every shown picture is an invented one with its own id while the runs
+        // go to the decoded frames, which are never shown.
+        let mut s = Scheduler::new(vec![0..1, 1..2]);
+        s.show(1, false, 0, R);
+        let mut now = 0;
+        for (n, picture) in (1000..1200u64).enumerate() {
+            s.completed();
+            if s.wants(2 + n as u64) {
+                s.begin(2 + n as u64, now);
+            }
+            s.step();
+            now += 7 * R;
+            assert_eq!(s.show(picture, false, now, R), Shown::Classic);
+            assert!(!s.settled_late(), "settled at picture {picture}");
+        }
+        assert_eq!(s.counts(), (0, 0));
+        // a frame shown while its own run is in flight is still late
+        s.begin(5000, now);
+        s.step();
+        assert_eq!(s.show(5000, false, now + R, R), Shown::Classic);
+        assert_eq!(s.counts(), (0, 1));
     }
 
     /// A card whose slices take `per_slice` refresh periods each on a serial queue, with the draws

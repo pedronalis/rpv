@@ -2487,6 +2487,13 @@ impl Gpu {
                     .get(&(self.present_id + 1))
                     .is_some_and(|m| m.3);
                 let shown = s.show(key.picture, paused, now_ns, refresh_ns);
+                if shown == Shown::Classic {
+                    let next = self.quality_neural.next.as_ref().map(|n| n.id);
+                    trace_at(
+                        self.present_id + 1,
+                        format_args!("nn classic {} next={next:?} {s:?}", key.picture),
+                    );
+                }
                 if s.settled_late()
                     && let Some((n, e, _)) = &self.quality_neural.plans
                 {
