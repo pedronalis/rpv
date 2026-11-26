@@ -1,3 +1,23 @@
+# Frente 3: primeira abertura (rodada 2, 2026-11-25) — em curso
+
+## Próximo pedaço
+- Feito (frente 3): 42f5493 poda dos passes mortos nos shaders do 1º quadro; b755b3f motor de movimento em outra
+  thread. Medida final intercalada `~/.cache/espreme/rpv/20261125-r2/f3/m4` (mediana de 3, anime1080, frio/quente):
+  base 4.946/0.432 s, poda 3.734/0.425 s, poda+motor 2.625/0.396 s. Imagem idêntica byte a byte; nenhum quadro > 50 ms
+  depois do 1º. Linha `[frente 3]` no estado.md (parcial); decisões 25 a 28.
+- Próximo, nesta ordem:
+  1. Testes de 42f5493 (decisão 28): imprimir por módulo de estágio se há funções `wide_`, FMA e strides; se capability
+     e RTE valem em todo módulo FMA, voltar a exigi-los sem condição. Rodar `cargo test -p rpv-image-vk --lib` pela guarda.
+  2. Concorrência de b755b3f: `device_wait_idle` em gpu.rs:613 e 1293, gpu_osd.rs:244 e rpv-vkvideo lib.rs:535 rodam
+     sem o submit_lock? Se algum pode rodar durante a construção (~1,3 s após abrir), juntar a thread antes ou pegar o
+     lock. Provar o caminho de quadro decodificado na CPU (H.264 10 bits) com interpolação no isolado. Depois /code-review.
+  3. Rota extra pequena para os 2 s só se o perfil por job mostrar algo além da conversão (~1,6 s); senão vai ao
+     relatório como próximo passo grande (dividir o shader de conversão).
+  4. Fechamento: estado `fase: 4-fechamento`, `relatorio.md` (frentes 1-3, o que voltou, o que pede OK, instalação com
+     volta a partir de e3a2f14 com cópia em ~/dev/active/rpv/target/installed-before-espreme2-20261125/, comando do
+     pacote Windows), `hypr-isolado down`, árvore limpa.
+- Não repetir: medir com a máquina sob carga pesada (descartar a série); caminho de saída relativo no isolado.
+
 # Frente 2: pausado sem redesenhar (rodada 2, 2026-11-25) — encerrada, resolvida
 
 ## Feito
