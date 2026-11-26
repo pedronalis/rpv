@@ -236,7 +236,13 @@ impl Gpu {
         // format while the overlay itself is unchanged.
         if self.interface_after_encode() {
             let format = self.sc.format;
-            if self.osd.as_ref().unwrap().interface.is_none_or(|(f, _)| f != format) {
+            if self
+                .osd
+                .as_ref()
+                .unwrap()
+                .interface
+                .is_none_or(|(f, _)| f != format)
+            {
                 if let Some((_, old)) = self.osd.as_mut().unwrap().interface.take() {
                     // The previous pipeline may still be recording in flight: wait first, under
                     // the submit lock (the motion engine builds and submits on another thread).

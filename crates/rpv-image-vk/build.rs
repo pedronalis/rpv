@@ -16,7 +16,7 @@ fn compile_one(source: &str, name: &str, fused: bool) {
     let network = name.contains("neural")
         || name.starts_with("production-pass-15")
         || name.starts_with("production-pass-16");
-    if [
+    let pruned = [
         "production-convert-",
         "production-pass-",
         "production-encode-",
@@ -24,10 +24,20 @@ fn compile_one(source: &str, name: &str, fused: bool) {
     ]
     .iter()
     .any(|p| name.starts_with(p))
-        && !network
-    {
+        && !network;
+    if pruned {
         shader_source::without_dead_branches(&mut module);
     }
+    // Only a pruned stage may be left without the precise helpers (its live pass calls none).
+    let wide = module
+        .functions
+        .iter()
+        .any(|(_, f)| f.name.as_deref().is_some_and(|n| n.starts_with("wide_")));
+    let precise = name.starts_with("production") || name.starts_with("kernels");
+    assert!(
+        wide || pruned || !precise,
+        "{name} lost its precise helpers"
+    );
     let info = naga::valid::Validator::new(
         naga::valid::ValidationFlags::all(),
         naga::valid::Capabilities::all(),
@@ -48,7 +58,7 @@ fn compile_one(source: &str, name: &str, fused: bool) {
     )
     .unwrap();
     let words = shader_source::workgroup_layout(&words);
-    let words = if name.starts_with("production") || name.starts_with("kernels") {
+    let words = if precise && wide {
         shader_source::precise_pairs(&words)
     } else {
         words

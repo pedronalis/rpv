@@ -607,6 +607,9 @@ impl Interp {
             self.device = None;
             self.reset();
         }
+        // An engine built on another thread comes in here, before a frame is picked: fed like any
+        // other from then on (its pool follows the frame fed, `retarget_like` below).
+        self.collect(false)?;
         if let Some(motion) = self.motion.as_mut()
             && let Some(pair) = motion.poll()?
         {
@@ -687,11 +690,9 @@ impl Interp {
                 self.building = Some((build, size));
                 self.device = Some(ctx.clone());
             }
-            self.collect(false)?;
-            if self.motion.is_none() {
-                return Ok(());
-            }
-            self.fed_ns = Some(ns);
+            // Not built yet: this frame is fed once it is.
+            self.fed_ns = before_ns;
+            return Ok(());
         } else if let Some(motion) = self.motion.as_mut() {
             // Every frame fed, so every open and every change of frame source reaches it: a file
             // of the same size whose pictures are stored otherwise (card H.264 1088 lines, HEVC

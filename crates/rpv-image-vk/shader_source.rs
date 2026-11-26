@@ -1038,10 +1038,8 @@ pub fn precise_pairs(words: &[u32]) -> Vec<u32> {
                 .map(|_| op[1])
         })
         .collect::<BTreeSet<_>>();
-    // A pass whose live code calls no `wide_` helper has none left after pruning; the names
-    // themselves must still be there, or the residual arithmetic would lose NoContraction.
     assert!(
-        !functions.is_empty() || instructions.iter().any(|op| op[0] & 0xffff == 5),
+        !functions.is_empty(),
         "precise function debug names are required"
     );
     let mut targets = BTreeSet::new();
@@ -1059,7 +1057,7 @@ pub fn precise_pairs(words: &[u32]) -> Vec<u32> {
             _ => (),
         }
     }
-    assert!(functions.is_empty() || !targets.is_empty());
+    assert!(!targets.is_empty());
     for op in &instructions {
         if op[0] & 0xffff == 71 && op.len() == 3 && op[2] == 42 {
             targets.remove(&op[1]);
@@ -1149,11 +1147,19 @@ mod precise_tests {
                 negations > 0 || i % whole >= 4,
                 "negative residual control is absent in module {i}"
             );
-            assert_eq!(
-                precise_pairs(&words),
-                words,
-                "precision normalization must be idempotent"
+            // A pruned stage whose live pass calls no `wide_` helper is left unnormalized (the
+            // build checks that from the module); the whole modules (first four) must have them.
+            assert!(
+                !functions.is_empty() || i % whole >= 4,
+                "precise helpers are absent in whole module {i}"
             );
+            if !functions.is_empty() {
+                assert_eq!(
+                    precise_pairs(&words),
+                    words,
+                    "precision normalization must be idempotent"
+                );
+            }
         }
         assert!(
             stages_checked > 0,
