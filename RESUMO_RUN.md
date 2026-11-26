@@ -1,22 +1,18 @@
 # Frente 3: primeira abertura (rodada 2, 2026-11-25) — em curso
 
 ## Próximo pedaço
-- Feito (frente 3): 42f5493 poda dos passes mortos nos shaders do 1º quadro; b755b3f motor de movimento em outra
-  thread. Medida final intercalada `~/.cache/espreme/rpv/20261125-r2/f3/m4` (mediana de 3, anime1080, frio/quente):
-  base 4.946/0.432 s, poda 3.734/0.425 s, poda+motor 2.625/0.396 s. Imagem idêntica byte a byte; nenhum quadro > 50 ms
-  depois do 1º. Linha `[frente 3]` no estado.md (parcial); decisões 25 a 28.
+- Feito (frente 3): 42f5493 poda; b755b3f motor de movimento em outra thread; 4bf3226 testes da poda apertados
+  (decisão 29); 58a8558 trava na espera da placa da interface (decisão 30); 0641029 consertos da revisão
+  (decisão 31). Prova de interpolação no vídeo da CPU e da placa: m3/ip-cpu10*, m3/ip-c5-* (decisão 32).
+  Suíte do player 499 ok. Binários: bin/H0c (base), bin/F3C5 (final = 0641029).
 - Próximo, nesta ordem:
-  1. Testes de 42f5493 (decisão 28): imprimir por módulo de estágio se há funções `wide_`, FMA e strides; se capability
-     e RTE valem em todo módulo FMA, voltar a exigi-los sem condição. Rodar `cargo test -p rpv-image-vk --lib` pela guarda.
-  2. Concorrência de b755b3f: `device_wait_idle` em gpu.rs:613 e 1293, gpu_osd.rs:244 e rpv-vkvideo lib.rs:535 rodam
-     sem o submit_lock? Se algum pode rodar durante a construção (~1,3 s após abrir), juntar a thread antes ou pegar o
-     lock. Provar o caminho de quadro decodificado na CPU (H.264 10 bits) com interpolação no isolado. Depois /code-review.
-  3. Rota extra pequena para os 2 s só se o perfil por job mostrar algo além da conversão (~1,6 s); senão vai ao
-     relatório como próximo passo grande (dividir o shader de conversão).
-  4. Fechamento: estado `fase: 4-fechamento`, `relatorio.md` (frentes 1-3, o que voltou, o que pede OK, instalação com
+  1. Medida final intercalada H0c contra F3C5, mediana de 3, frio e quente, anime1080 (`f3/medeN.sh`), saída `f3/m5`;
+     atualizar a linha `[frente 3]` com ela (manter m4 como histórico).
+  2. Fechamento: estado `fase: 4-fechamento`, `relatorio.md` (frentes 1-3, o que voltou, o que pede OK, instalação com
      volta a partir de e3a2f14 com cópia em ~/dev/active/rpv/target/installed-before-espreme2-20261125/, comando do
-     pacote Windows), `hypr-isolado down`, árvore limpa.
-- Não repetir: medir com a máquina sob carga pesada (descartar a série); caminho de saída relativo no isolado.
+     pacote Windows), `hypr-isolado down`, árvore limpa, RESUMO final.
+- Não repetir: medir com a máquina sob carga pesada; caminho de saída relativo no isolado; `cargo fmt -p rpv`
+  (reformata dezenas de arquivos alheios: formatar só o arquivo mexido).
 
 # Frente 2: pausado sem redesenhar (rodada 2, 2026-11-25) — encerrada, resolvida
 
