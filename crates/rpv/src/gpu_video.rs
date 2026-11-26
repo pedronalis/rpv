@@ -590,7 +590,8 @@ impl Gpu {
             )?;
             self.record_subtitle_uploads(cb);
             if let Some(profile) = &mut self.profile {
-                profile.begin(&self.device, cb, f, self.present_id + 1, upload);
+                // Its uploads wait at the stage the swapchain wait holds: no picture cost here.
+                profile.begin(&self.device, cb, f, self.present_id + 1, upload, false);
             }
             if let Some(u) = &cpu {
                 let p = v.upload.as_ref().unwrap();

@@ -77,6 +77,12 @@ const STILL: f32 = 0.3;
 /// Synthesis cost per source pixel measured in I2 (8.8 ms at 4K): kept under half a refresh by
 /// building a new picture only every `stride` refreshes.
 const SYNTH_NS_PER_PIXEL: f64 = 1.06;
+/// Share of the refreshes a built picture stays on screen that its whole cost (synthesis, image
+/// graph, network slice) may take.
+const UP_SHARE: f64 = 0.95;
+/// How long a shorter stride must keep fitting before it is taken: a cost near the edge changes
+/// the rate of new pictures at most once a second, and never on one fast draw.
+const HOLD_NS: u64 = 1_000_000_000;
 /// Blended pictures kept at once (each holds an image of the motion module's pool of 24, beside the
 /// processor copies, at most 8, and the syntheses on their way to the screen).
 const MAX_BLENDS: usize = 6;
@@ -206,7 +212,13 @@ pub struct Interp {
     path: CameraPath,
     /// The last built picture, for the refreshes that reuse it.
     last: Option<Built>,
-    refreshes: u64,
+    /// Refreshes since a picture was built, while every one since showed a built picture.
+    built_ago: Option<u64>,
+    /// Device time of a draw that processed a new picture (see [`Interp::set_picture_cost`]).
+    picture_ns: Option<u64>,
+    /// Device time of the network slice sent after each present.
+    slice_ns: u64,
+    stride: Stride,
     pumps: u64,
     next_begin: u64,
     /// Device copies of the newest processor pictures, by their identity: each is uploaded once,
@@ -222,6 +234,8 @@ pub struct Interp {
     /// `RPV_BLEND=0`, read at start-up: no blends (for A/B proofs).
     no_blend: bool,
     blend_failed: bool,
+    /// `RPV_INTERP_DEBUG`, read at start-up (see [`crate::interp_debug`]).
+    debug: Option<crate::interp_debug::Debug>,
 }
 
 impl Drop for Interp {
@@ -235,6 +249,7 @@ impl Interp {
         let mut interp = Self::default();
         interp.mode = mode;
         interp.no_blend = std::env::var_os("RPV_BLEND").is_some_and(|v| v == "0");
+        interp.debug = crate::interp_debug::Debug::from_env();
         interp
     }
     /// What the information panel tells: nothing while off. `quality`: the image graph draws,
@@ -252,6 +267,13 @@ impl Interp {
     /// The motion engine is being built: nothing is interpolated until it is in.
     pub fn preparing(&self) -> bool {
         self.building.is_some()
+    }
+    /// What a draw of a new picture costs on the device, the image graph included, and the
+    /// network slice every refresh carries: each built picture is one draw, so they are built
+    /// only as often as the card can draw them beside the slices.
+    pub fn set_picture_cost(&mut self, picture_ns: Option<u64>, slice_ns: u64) {
+        self.picture_ns = picture_ns;
+        self.slice_ns = slice_ns;
     }
     pub fn reset(&mut self) {
         self.pics.clear();
@@ -377,6 +399,8 @@ impl Interp {
         invented: Option<&mut dyn Invented>,
     ) -> (Option<Frame>, Kind) {
         self.last_taps = 1;
+        // Any refresh that does not show a built picture ends the run that may reuse one.
+        let built_ago = self.built_ago.take().map(|n| n + 1);
         if self.mode == Mode::Off || self.unavailable.is_some() {
             self.release();
             return (None, Kind::HoldOff);
@@ -419,17 +443,20 @@ impl Interp {
         };
         let (a_ns, b_ns) = (self.pics[0].ns, self.pics[1].ns);
         let instant = a_ns + ((b_ns - a_ns) as f64 * f64::from(alpha)).round() as i64;
-        self.refreshes += 1;
         let pixels = f64::from(self.size.0) * f64::from(self.size.1);
-        let stride = ((pixels * SYNTH_NS_PER_PIXEL) / (0.5 * interval_ns as f64))
-            .ceil()
-            .max(1.0) as u64;
+        let stride = self.stride.next(
+            stride(pixels, self.picture_ns, self.slice_ns, interval_ns),
+            interval_ns,
+        );
         let a = self.pics[0].frame.identity();
+        if self.mode.between() && self.debug.as_mut().is_some_and(|d| d.wants(a_ns)) {
+            self.dump_pair();
+        }
         // Steady: one picture per source picture, its place fixed when first shown.
         if let Some(last) = &self.last
-            && last.pair == a
-            && (self.mode == Mode::Steady || !self.refreshes.is_multiple_of(stride))
+            && reuses(self.mode, last.pair == a, built_ago, stride)
         {
+            self.built_ago = built_ago;
             // The picture reused shows its own instant, not this refresh's; steady shows the
             // file's own picture (a repeated drawing reuses the first one's).
             self.last_step = last.step;
@@ -472,6 +499,7 @@ impl Interp {
                 } else {
                     instant
                 });
+                self.built_ago = Some(0);
                 self.last = Some(Built {
                     pair: a,
                     frame: frame.clone(),
@@ -533,6 +561,54 @@ impl Interp {
         want_2x(span, repeats, t_ns, held)
     }
 
+    /// `RPV_INTERP_DUMP_EVERY`: the pair `pics[0]`, `pics[1]` built at fixed fractions, saved with
+    /// its pictures (see [`crate::interp_debug`]).
+    fn dump_pair(&mut self) {
+        let (Some(motion), Some(Some(pair)), Some(debug)) = (
+            self.motion.as_mut(),
+            self.links.front(),
+            self.debug.as_mut(),
+        ) else {
+            return;
+        };
+        let (a, b) = (&self.pics[0], &self.pics[1]);
+        let camera = self.mode == Mode::Camera;
+        let shown = |p: &Pic| match &p.shown {
+            Some(blend) if camera => blend.clone(),
+            _ => p.frame.clone(),
+        };
+        let taps = (a.taps, b.taps);
+        let none = [0.0; 2];
+        debug.save(&format!("{}-a", a.ns), &a.frame, a.ns, b.ns, -1, none, taps);
+        debug.save(
+            &format!("{}-b", a.ns),
+            &b.frame,
+            a.ns,
+            b.ns,
+            4097,
+            none,
+            taps,
+        );
+        for alpha in crate::interp_debug::DUMP_ALPHAS {
+            let instant = a.ns + ((b.ns - a.ns) as f64 * f64::from(alpha)).round() as i64;
+            let shift = self.path.shift(a.ns, b.ns, instant, self.mode != Mode::All);
+            let q12 = (alpha * 4096.0).round() as i64;
+            let built = motion.synth(
+                pair,
+                &a.frame,
+                &b.frame,
+                &shown(a),
+                &shown(b),
+                alpha,
+                shift,
+                self.mode == Mode::All,
+            );
+            if let Ok(f) = built {
+                debug.save(&format!("{}-{q12}", a.ns), &f, a.ns, b.ns, q12, shift, taps);
+            }
+        }
+    }
+
     fn choose(&self, t_ns: i64) -> Choice {
         let span = match (self.pics.front(), self.pics.get(1)) {
             (Some(a), Some(b)) => {
@@ -555,6 +631,9 @@ impl Interp {
             for pic in &mut self.pics {
                 (pic.shown, pic.taps, pic.tried) = (None, 1, false);
             }
+            if let Some(d) = self.debug.as_mut() {
+                d.skip(&format!("off mode={:?} size={w}x{h}", self.mode));
+            }
             return;
         }
         let Some(motion) = self.motion.as_mut() else {
@@ -567,11 +646,21 @@ impl Interp {
         let links: Vec<_> = self.links.iter().map(known).collect();
         let tried: Vec<_> = self.pics.iter().map(|p| p.tried).collect();
         let Some(j) = blend_target(&tried, &links) else {
+            if let Some(d) = self.debug.as_mut() {
+                d.skip(&format!(
+                    "no target pics={} links={}",
+                    tried.len(),
+                    links.len()
+                ));
+            }
             return;
         };
         self.pics[j].tried = true;
         // A shot that ended short is shown as drawn.
         if self.path.brief(self.pics[j].ns) {
+            if let Some(d) = self.debug.as_mut() {
+                d.blend(self.pics[j].ns, "brief", 1);
+            }
             return;
         }
         let mut others = Vec::new();
@@ -584,11 +673,23 @@ impl Interp {
                 ));
             }
         }
+        let ns = self.pics[j].ns;
         if others.is_empty() {
+            if let Some(d) = self.debug.as_mut() {
+                d.blend(ns, "none", 1);
+            }
             return;
         }
         let taps = 1 + others.len() as u8;
-        match motion.blend(&self.pics[j].frame, &others) {
+        let result = motion.blend(&self.pics[j].frame, &others);
+        if let Some(d) = self.debug.as_mut() {
+            let what = match &result {
+                Ok(_) => "ok".to_string(),
+                Err(e) => format!("{e}").replace(',', ";"),
+            };
+            d.blend(ns, &what, taps);
+        }
+        match result {
             Ok(frame) => {
                 self.pics[j].taps = taps;
                 self.pics[j].shown = Some(frame);
@@ -626,6 +727,9 @@ impl Interp {
                     .is_some_and(|a| a.frame.identity() == pair.a)
                 && b.frame.identity() == pair.b
             {
+                if let Some(d) = self.debug.as_mut() {
+                    d.pair(b.ns, &pair.stats);
+                }
                 match pair.stats.verdict() {
                     PairVerdict::Duplicate => {}
                     PairVerdict::Motion => {
@@ -922,9 +1026,121 @@ fn decide(
     }
 }
 
+/// Refreshes each built picture must stay on screen: the synthesis, the draw of the new picture
+/// (`picture_ns`, the image graph) and the network slice each of those refreshes sends
+/// (`slice_ns`) fit together in [`UP_SHARE`] of them, all on the same card. A picture built on
+/// every refresh the card cannot draw lands late every other refresh. Before the draw was
+/// measured, the synthesis alone in half a refresh.
+fn stride(pixels: f64, picture_ns: Option<u64>, slice_ns: u64, interval_ns: u64) -> u64 {
+    let refresh = interval_ns as f64;
+    let synth = pixels * SYNTH_NS_PER_PIXEL;
+    let Some(draw) = picture_ns else {
+        return ((synth / (0.5 * refresh)).ceil() as u64).max(1);
+    };
+    // The room a refresh leaves beside its slice; a slice that fills it is the network's problem
+    // (it is judged too slow elsewhere): a tenth of a refresh still bounds the stride.
+    let room = (UP_SHARE * refresh - slice_ns as f64).max(0.1 * refresh);
+    (((synth + draw as f64) / room).ceil() as u64).max(1)
+}
+
+/// Refreshes each built picture stays on screen (0 before the first).
+#[derive(Default)]
+struct Stride {
+    current: u64,
+    /// How long a shorter stride has fitted without a break.
+    shorter_ns: u64,
+}
+
+impl Stride {
+    /// This refresh's stride, given the one that fits now: a longer one at once, a shorter one
+    /// once it has fitted for [`HOLD_NS`].
+    fn next(&mut self, fits: u64, interval_ns: u64) -> u64 {
+        if fits >= self.current {
+            self.shorter_ns = 0;
+            self.current = fits;
+        } else {
+            self.shorter_ns += interval_ns;
+            if self.shorter_ns >= HOLD_NS {
+                self.shorter_ns = 0;
+                self.current = fits;
+            }
+        }
+        self.current
+    }
+}
+
+/// Whether a refresh shows the last built picture again: steady keeps one per source picture;
+/// the others build every `stride` refreshes, across a change of pair too (the last one built is
+/// the newest instant there is), never after a refresh that showed something else.
+fn reuses(mode: Mode, same_pair: bool, built_ago: Option<u64>, stride: u64) -> bool {
+    if mode == Mode::Steady {
+        return same_pair;
+    }
+    built_ago.is_some_and(|n| n < stride)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Pedro's 720p anime with the whole image graph on a 165 Hz screen: a new picture's draw took
+    /// 8.8 ms on the card for a 6.06 ms refresh. Building one per refresh (stride 1) landed every
+    /// other picture a refresh late; at most one draw per two refreshes fits.
+    #[test]
+    fn pictures_the_card_cannot_draw_per_refresh_are_built_every_other_one() {
+        let refresh = 6_060_606;
+        let pixels = 1280.0 * 720.0;
+        assert_eq!(stride(pixels, None, 0, refresh), 1);
+        assert_eq!(stride(pixels, Some(2_000_000), 0, refresh), 1);
+        let s = stride(pixels, Some(8_800_000), 0, refresh);
+        assert_eq!(s, 2);
+        // The synthesis (1 ms) and the network slice of every refresh count with the graph: 1 + 4
+        // ms fits 0.95 of a 6.06 ms refresh, 1 + 4 + 1 ms does not; at 1080p (21 ms graph) with
+        // a 2 ms slice each refresh, 7 refreshes hold 22 + 7 * 2 ms, 5 would not.
+        assert_eq!(stride(pixels, Some(4_000_000), 0, refresh), 1);
+        assert_eq!(stride(pixels, Some(4_000_000), 1_000_000, refresh), 2);
+        let hd = 1920.0 * 1080.0;
+        assert_eq!(stride(hd, Some(21_000_000), 0, refresh), 5);
+        assert_eq!(stride(hd, Some(21_000_000), 2_000_000, refresh), 7);
+        // A run of refreshes in camera mode, the pair changing on the fourth: no two builds in a
+        // row, a change of pair included, and a hold in between starts over with a build.
+        let mut ago = None;
+        let mut built = vec![];
+        for (k, shown) in [true, true, true, true, true, false, true, true]
+            .into_iter()
+            .enumerate()
+        {
+            let next = ago.map(|n: u64| n + 1);
+            if !shown {
+                ago = None;
+                continue;
+            }
+            let same_pair = k < 3;
+            if k > 0 && reuses(Mode::Camera, same_pair, next, s) {
+                ago = next;
+            } else {
+                built.push(k);
+                ago = Some(0);
+            }
+        }
+        assert_eq!(built, [0, 2, 4, 6]);
+        // A cost at the edge: a longer stride at once, a shorter one only after a second of
+        // fitting without a break (a cold start's stride of 3 comes back to 2).
+        let (mut st, ms10) = (Stride::default(), 10_000_000);
+        assert_eq!(st.next(3, ms10), 3);
+        for _ in 0..50 {
+            assert_eq!(st.next(2, ms10), 3);
+        }
+        assert_eq!(st.next(3, ms10), 3);
+        for _ in 0..99 {
+            assert_eq!(st.next(2, ms10), 3);
+        }
+        assert_eq!(st.next(2, ms10), 2);
+        assert_eq!(st.next(4, ms10), 4);
+        // Steady still keeps one picture per source picture.
+        assert!(reuses(Mode::Steady, true, None, 1));
+        assert!(!reuses(Mode::Steady, false, Some(0), 4));
+    }
 
     const STEP: i64 = 41_708_333;
 

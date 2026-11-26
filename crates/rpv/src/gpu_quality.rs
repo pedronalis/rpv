@@ -2069,6 +2069,19 @@ impl Gpu {
         }
         Ok(())
     }
+    /// The largest network slice this pipeline sends after a present, from its plan's step costs;
+    /// none without a network attached.
+    pub(super) fn slice_peak_ns(&self) -> Option<u64> {
+        let n = &self.quality_neural;
+        self.quality.as_ref().and_then(|q| q.slicer.as_ref())?;
+        let ms = n
+            .cuts
+            .iter()
+            .filter_map(|r| n.costs.get(r.clone()))
+            .map(|c| c.iter().sum::<f64>())
+            .fold(0.0, f64::max);
+        Some((ms * 1e6).round() as u64)
+    }
     /// No network work that needs the refreshes: no slice run or slice in flight, no frame waiting
     /// to start one, no plan being made, no paired interpolation engaged.
     fn neural_idle(&self) -> bool {
@@ -2395,6 +2408,9 @@ impl Gpu {
                         })
                     },
                 );
+                if let Some(p) = &mut self.profile {
+                    p.forget_cost();
+                }
                 if let Err(e) = built {
                     return self.quality_fallback(e, frame, overlay);
                 }
@@ -2550,7 +2566,7 @@ impl Gpu {
             )?;
             self.record_subtitle_uploads(cb);
             if let Some(p) = &mut self.profile {
-                p.begin(&self.device, cb, f, self.present_id + 1, redraw);
+                p.begin(&self.device, cb, f, self.present_id + 1, redraw, true);
             }
             if let Some(p) = &self.profile {
                 p.mark(&self.device, cb, f, 1);

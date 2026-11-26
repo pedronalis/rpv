@@ -1991,6 +1991,8 @@ impl App {
                             self.interp.reset();
                         }
                     }
+                    let (picture, slice) = gpu.picture_cost_ns();
+                    self.interp.set_picture_cost(picture, slice);
                     let invented = gpu.paired_source();
                     let picked =
                         self.interp

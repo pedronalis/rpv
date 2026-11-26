@@ -7,6 +7,7 @@ pub mod grain_scan;
 pub mod hdr_output;
 pub mod image_quality;
 pub mod interp;
+pub mod interp_debug;
 pub mod motion_path;
 pub mod neural;
 pub mod neural_slices;

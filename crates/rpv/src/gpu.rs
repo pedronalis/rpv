@@ -1007,6 +1007,16 @@ impl Gpu {
             .then_some(self.refresh_ns)
             .or_else(|| self.observed_refresh.nominal_ns())
     }
+    /// What drawing a new picture costs on the queue (the smoothed device time of the image
+    /// graph), and the largest network slice sent after every present while the network runs.
+    /// No picture cost until a warm draw of the current graph was read back, without timestamps,
+    /// or while the picture is drawn without the image graph.
+    pub fn picture_cost_ns(&self) -> (Option<u64>, u64) {
+        (
+            self.profile.as_ref().and_then(|p| p.picture_ns()),
+            self.slice_peak_ns().unwrap_or(0),
+        )
+    }
     /// The output refresh period when the compositor or the presentation timing told it.
     pub fn known_refresh_ns(&self) -> Option<u64> {
         (self.refresh_ns > 0)
