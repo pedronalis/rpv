@@ -95,3 +95,11 @@ máquina carregada (load 27 a 71). Perdidas contadas depois dos 5 s iniciais. Ca
   (12,9 ms) quando a rede está desligada.
 - 26/11: prova 1 da etapa 3 inclui a rede ligada até o fim (na panorâmica o player largou a restauração e manteve a
   interpolação, o contrário de "qualidade vence interpolação").
+- 26/11 15h30, Completa com as duas redes (chave de experimento `RPV_RIFE2X_WITH_RESTORE=1`, patch em
+  `~/.cache/rpv-camera/harness/with-restore.patch`, fora do instalado), carga 30 a 48: cada uma com o seu fatiador e a
+  cadeia inteira em cada imagem. A restauração cai primeiro por atraso justo (3 e 5 atrasos, 4 s e 11 s depois de o par
+  engatar); a cadeia vai a ~20 ms e o par cai em seguida. Perdidas: 1160 em 40 s (panorâmica), 3244 em 120 s.
+  Conta com os custos de hoje, por quadro de origem (41,7 ms): RIFE 8,8 + restauração 3,7 (o inventado não passa pela
+  rede: não tem corrida própria) + cadeia 6,5 × 2 + passo final ~2 ≈ 27,5 ms, 66% com a placa quente; a simulação de
+  19/11 não tinha a cadeia de 6,5 ms das opções do Pedro. Só cabe com um plano único (as duas redes e a cadeia
+  fatiadas juntas), e o inventado ainda sairia sem restauração. Decisão pendente com o Pedro.
