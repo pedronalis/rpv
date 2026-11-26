@@ -1,5 +1,10 @@
 ## Estado
-Atualizado: 2026-11-26 19:15
+Atualizado: 2026-11-26 19:36
+- Instalado em `~/.local/bin/rpv` (26/11 19:35): binário `40467afa6a31e65f…` de `feat/cadeia-adiantada` `57556b3`:
+  o par segurado mostra a onde o caminho suavizado da câmera o põe (Pedro viu a imagem "subir um micromomento":
+  o segurado ficava sem a correção, até 5,9 px no Arslan, e pulava ao ligar e desligar a regra). Teste na placa novo;
+  Arslan 2 min isolado: 7 de 7 segurados na correção arredondada. Build agora em `target/cpu-proof-builds/85d6859ebf2b3d08`
+  do checkout principal (guarda chamada de lá). Retorno: `target/installed-before-camera-hold-place/rpv` (`00474de2…`).
 - Instalado em `~/.local/bin/rpv` (26/11 19:14): binário `00474de247f23c89…` da branch `feat/cadeia-adiantada` commit
   `6f860e2` (sobre `7573886`): Câmera e Completa seguram o quadro original quando a câmera não explica o par
   (diferença média de brilho com a câmera descontada acima de 1,8/255; `RPV_CAMERA_HOLD=<nível>` muda, `=0` desliga).
@@ -70,7 +75,7 @@ Atualizado: 2026-11-26 19:15
 Plano `docs/plans/2026-11-26-cadeia-adiantada.md`, etapa 1 (linha de base com o `rpv.conf`), depois etapa 2.
 
 ## Verificação
-- `sha256sum ~/.local/bin/rpv` deve dar `00474de247f23c89659c11111a091ffc6c6b5a04dd315fe03cd9e980e7dd38b5`.
+- `sha256sum ~/.local/bin/rpv` deve dar `40467afa6a31e65f1dc80746827aa9823a1ad64ddcf9e81f5ac40b9ff19d7379`.
 - Fechamento corrigido: `PKG=bin-fix python3 target/dobro/merged/repro-edge.py 6 no` (na `main`) →
   "round 0..5: alive". Com `PKG=bin-merged` (versão antiga) cai no round 0. Não rodado de novo depois da mudança
   de pasta (os caminhos que ele usa existem).
