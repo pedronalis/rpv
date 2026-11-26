@@ -26,7 +26,9 @@ is harmless and always present).
 four runs into `ERROR_OUT_OF_DEVICE_MEMORY` with interpolation and the network off. The harness
 gate now also waits for less than 6.5 GB of VRAM in use.
 
-**Fourth trap:** 40 s is too short. At 1080p Steady the network stayed on through the 40 s runs on one
-clip and fell off 37 s into a 120 s run on another ("could not keep up", 85 late slices), after which 558 refreshes were missed
-in the first minute. A 1080p rhythm proof with the network runs at least 120 s and reports the
-time of any `network off` line.
+**Fourth trap:** a 40 s run without a long pan proves nothing about the network staying on. The
+network fell off 37 s into a 120 s run, after a pan: invented pictures carry their own ids, had
+no network run, and each counted as late until the give-up rule fired at 48 (fixed in 7573886:
+only a frame whose own run is in flight is late). A 1080p rhythm proof with the network includes
+a pan longer than 2 s and reports the time of any `network off` line; `RPV_RIFE2X_TRACE=1` prints
+one `nn classic` line per picture shown without the network.

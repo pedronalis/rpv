@@ -27,7 +27,8 @@ Aprovado por Pedro em 26/11 ("Sim"). Base: junção de `feat/painel-stats` com `
 - [ ] 2. 🔍 Cadeia adiantada e fatiada (contratos acima). Estágio maior que a fatia (realce de bordas, 6,9 ms) em faixas
   horizontais; se o shader não aceitar, fatia própria maior (1 perdida por quadro em vez de 3), registrado.
   Provas: (1) dump do motor idêntico byte a byte novo × antigo, 1080p e 720p, com e sem rede; (2) Estável 1080p com o
-  `rpv.conf`, 120 s, perdidas de 872 para perto de 0 e a rede 1x ligada até o fim; (3) testes do fatiador e do cache pela guarda de CPU.
+  `rpv.conf`, 120 s num trecho com panorâmica de mais de 2 s, perdidas perto de 0 e a rede 1x ligada até o fim (já atingida
+  pela correção da regra de desistir); (3) testes do fatiador e do cache pela guarda de CPU.
   Custo: ~2 sessões; provas ~15 min de placa, PC usável.
 - [ ] 3. 🔍 Câmera depois da cadeia (vale para Câmera e Completa; `rife2x` pareado intacto).
   Provas: (1) Câmera 1080p com o `rpv.conf` numa panorâmica: perdidas perto de 0, inventados por segundo antes e depois;
@@ -57,10 +58,15 @@ máquina carregada (load 27 a 71). Perdidas contadas depois dos 5 s iniciais. Ca
   realce de bordas 0,4 ms; redutor de ruído 0,4; limpeza, grão e dering ~0,3; deband dentro do ruído.
 - Sem a rede a cadeia sobe para 19,2 ms; 12,9 ms disso é o realce de bordas rodando na origem (19,23 − 6,33).
 - Conta da etapa 2: 6,23 + 3,67 + 6 × 0,15 ≈ 10,8 ms por quadro de origem contra 6 × 6,06 = 36 ms; cabe.
-- Achado: as rodadas de 40 s terminavam antes da queda. Com a rede ligada a cadeia síncrona de 6,2 ms convive com as
-  fatias da rede, mas os atrasos se acumulam e a regra de desistir desliga a rede por volta dos 37 s; aí a cadeia vai
-  a 19 ms e vêm as ~558 perdidas por minuto. Na Câmera em panorâmica a queda vem antes (quadro ~810), porque cada
-  inventado refaz a cadeia. A etapa 2 segue como está; a prova 2 passa a ser 120 s.
+- Achado (corrigido às 14h40): a rede nunca foi lenta. Em movimento o Estável e a Câmera mostram quadros inventados, cada
+  um com identidade própria, para os quais nenhuma corrida da rede começou; a regra de desistir contava cada um como
+  atraso e, em panorâmica de mais de 48 quadros (~2 s), desligava a rede até o fim do arquivo. Rastro: 48 atrasos seguidos,
+  todos não justos, nenhuma atualização perdida antes da queda. As rodadas de 40 s passaram por não terem panorâmica
+  longa, não pela duração. Correção (7573886): só conta atraso o quadro cuja própria corrida estava em voo.
+- Depois da correção, mesmo dia, carga 10 a 14: 1080p Estável 120 s, 8 perdidas (era 872), rede ligada até o fim, 0 atrasos,
+  cadeia 6,47 / 7,49 ms; Câmera 1080p panorâmica 40 s, 41 perdidas (era 834), rede ligada, 0 atrasos, 2993 inventados
+  (eram 2308), cadeia 6,44 / 12,25 ms. Na panorâmica só 292 quadros mostrados passaram pela rede contra 1059 sem ela:
+  os inventados saem sem restauração; a etapa 3 resolve.
 - Passo final medido; legenda desenhada não confirmada nas rodadas com legenda (nenhum redesenho fora de quadro novo).
 
 ## Riscos
@@ -82,7 +88,9 @@ máquina carregada (load 27 a 71). Perdidas contadas depois dos 5 s iniciais. Ca
 - "Qualidade vence interpolação" continua: se não couber, a interpolação cai.
 - Nenhuma etapa da imagem é desligada para ganhar tempo.
 - Descartado: baixar opções de imagem; medir só sem o `rpv.conf`.
-- 26/11: prova de ritmo de 1080p com rede dura 120 s; 40 s terminam antes da queda da rede (37 s na linha de base).
+- 26/11: prova de ritmo de 1080p com rede inclui panorâmica de mais de 2 s; o que derrubava a rede era a panorâmica, não a duração.
+- 26/11: a etapa 2 deixa de ser o que tira as travadas (a correção da regra de desistir já tirou). Dela fica a imagem
+  guardada antes do OSD, que a etapa 3 precisa; fatiar a cadeia e as faixas do realce ficam para o caminho sem rede.
 - 26/11: faixas do realce de bordas (parte da etapa 2) por último: com a rede ligada o estágio custa 0,4 ms; só pesa
   (12,9 ms) quando a rede está desligada.
 - 26/11: prova 1 da etapa 3 inclui a rede ligada até o fim (na panorâmica o player largou a restauração e manteve a
