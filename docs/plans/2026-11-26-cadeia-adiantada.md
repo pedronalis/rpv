@@ -13,11 +13,12 @@ Aprovado por Pedro em 26/11 ("Sim"). Base: junção de `feat/painel-stats` com `
 - Saída por quadro de origem: imagem do tamanho da tela antes de OSD e legenda; duas (mostrada e em construção).
 - Hora do quadro: só passo final (OSD, legenda, conversão `record_encode`) e cópia para a swapchain.
 - Quadro não pronto a tempo: caminho síncrono de hoje, contado como atrasado; a regra de desistir (`settled_late`) vale para a cadeia inteira.
-- `picture_ns` do Câmera (`interp::stride`) mede só o passo final.
+- `picture_ns` do Câmera (`interp::stride`) mede só o passo final, a partir da etapa 3. Na etapa 2 os quadros inventados seguem o
+  caminho síncrono e não contam como atrasados da cadeia; a cadeia adiantada fica desligada com o `rife2x` pareado ativo.
 - Etapa 3: `Motion::synth` com entrada do tamanho da tela (A e B já melhoradas); análise de movimento segue na origem, vetores escalados.
 
 ## Etapas
-- [ ] 0. Fechar o que está em voo: painel (commit, build, capturas no isolado, comparação com `painel-stats/v2/variant-b`),
+- [x] 0. Fechar o que está em voo: painel (commit, build, capturas no isolado, comparação com `painel-stats/v2/variant-b`),
   junção `feat/painel-stats` + `fix/camera-pan`, instalação com retorno, handoff.
   Prova: `sha256sum ~/.local/bin/rpv` igual ao binário da junção; capturas publicadas. Custo: ~20 min de máquina, PC usável.
 - [ ] 1. Linha de base com o `rpv.conf`: o harness passa as opções como flags; 1080p e 720p anime, Estável e Câmera, 40 s,
@@ -38,7 +39,16 @@ Aprovado por Pedro em 26/11 ("Sim"). Base: junção de `feat/painel-stats` com `
 (preencher)
 
 ## Riscos
-- Realce de bordas pode não aceitar faixas (alternativa na etapa 2).
+- Orçamento: a 165 Hz com 24 quadros/s cabem ~6 fatias; o teto de hoje (0,4 × intervalo ≈ 2,4 ms) dá ~14,5 ms contra ~20 ms.
+  A cadeia precisa de teto próprio (~3,4 ms por fatia + passo final dentro de 6,06 ms), e a regra "passo maior que a fatia
+  desliga a rede" muda junto. Se a etapa 1 confirmar ~20 ms, isso decide se o resultado prometido é alcançável.
+- Uniforme de parâmetros: com estágios clássicos, toda fatia lê o buffer 0; o quadro adiantado precisa de cópia própria.
+- Estado por quadro (rampa de grão, nível de perda, delta de tempo, histórico de pico) avança na hora do desenho: corrida
+  descartada seguida de desenho síncrono não pode avançá-lo duas vezes. Prova 1 inclui quadro atrasado forçado e seek.
+- `record_video_timed` descarta todas as imagens no começo: o desenho síncrono no meio de uma corrida a destrói.
+- O OSD escreve na imagem `linear`: a guardada é a de antes do OSD; Prova 1 inclui mudança de OSD com quadro parado e
+  confere pelos contadores que o quadro do dump passou mesmo pelo caminho adiantado.
+- Realce de bordas em faixas: `rpv-nn/src/exec.rs` já usa `DISPATCH_BASE`; se o estágio 14 é por pixel, faixa sem mudar shader.
 - Memória: duas imagens de tela (~30 MB cada) mais intermediários vivos entre fatias; cabe nos 8 GB da 2070.
 - Legenda ou OSD dentro da cadeia invalidariam a reutilização; a etapa 1 mede o passo final.
 - A imagem do inventado muda na etapa 3; o voto do Pedro decide.

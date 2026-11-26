@@ -1,17 +1,21 @@
 ## Estado
-Atualizado: 2026-11-26 12:05
-- Instalado em `~/.local/bin/rpv` (26/11 12:03): binário `607d1c62…` da branch `fix/camera-pan` commit `b54d2fc`
-  (worktree `~/dev/worktrees/rpv-camera`, sobre `4c059e7`). Câmera só monta intermediário novo quando a placa dá
-  conta de desenhá-lo (custo medido só do trabalho da placa, com histerese, cadeia + síntese + rede no mesmo orçamento).
-  720p Câmera cadeia completa: 303–335 → 0–1 atualizações perdidas em 15 s. 1080p melhora só em parte.
-  /code-review high rodou; os 4 importantes e o de abertura sem medidor de tempo corrigidos em `b54d2fc`.
-  Retorno: `target/installed-before-camera-pan-20261126/rpv` (`4d6b377e…`, `4c059e7`). Branch não juntada na `main`.
+Atualizado: 2026-11-26 13:05
+- Instalado em `~/.local/bin/rpv` (26/11 13:00): binário `e8e85a20…` da branch `feat/painel-stats` commit `0f9e0f9`
+  (worktree `~/dev/worktrees/rpv-painel`): painel novo da tecla i (corrente vertical de etapas, 4 idiomas) junto com a
+  correção da Câmera de `fix/camera-pan` `b54d2fc`. Testes do `rpv` passaram na junção. Capturas: `~/.cache/rpv-painel/shots/`.
+  Retorno: `target/installed-before-painel-20261126/rpv` (`607d1c62…`, `b54d2fc`).
+  Lista de acabamento do painel: "1 perdidas" no singular; barras de custo da restauração são a média por segundo
+  (planas até o plano mudar); custo do painel aberto não medido à parte (atrasos não subiram em 4 s com ele aberto).
+  Falta de memória de vídeo nas capturas veio de um `llama` local ocupando 6 GB por momentos, não do player
+  (6 aberturas alternadas instalado × novo sem falha).
+- Plano em curso: `docs/plans/2026-11-26-cadeia-adiantada.md` (etapa 0 feita; próxima: etapa 1, linha de base).
+  Branch `feat/cadeia-adiantada` (worktree `~/dev/worktrees/rpv-cadeia`) sai de `0f9e0f9`.
+- Anterior instalado (26/11 12:03): `607d1c62…` de `fix/camera-pan` `b54d2fc` (worktree `~/dev/worktrees/rpv-camera`, sobre `4c059e7`). Câmera só monta intermediário novo quando a placa dá
+  conta de desenhá-lo. 720p Câmera cadeia completa: 303–335 → 0–1 atualizações perdidas em 15 s. 1080p melhora só em parte.
 - Achado 26/11: rodada com `--log-timing` ignora o `rpv.conf`, então as provas antigas mediram sem as opções do Pedro.
   Com elas, 1080p custa ~20 ms por quadro novo na placa (realce de bordas +6,9, croma guiado +2,4, redutor de ruído
   +2,1); até o Estável perde 2–3 atualizações por quadro e a rede 1x se desliga. Proposta ao Pedro, sem resposta:
   dividir a cadeia entre atualizações e interpolar depois dela. Medidas: `~/.cache/rpv-camera/runs/`.
-- Em curso: painel da tecla i novo (corrente vertical de etapas, 4 idiomas) na branch `feat/painel-stats`
-  (worktree `~/dev/worktrees/rpv-painel`); desenho escolhido em `docs/design/interface/mockups/painel-stats/v2/variant-b/`.
 - Anterior (26/11 09:10): `4d6b377e…` da branch `espreme2/2026-11-25` commit `4c059e7`
   (sobre `espreme/2026-11-25` `e3a2f14` e `main` `6008790`). Redes de restauração com metade do custo, saída idêntica
   (2x 720p 8,73 → 4,00 ms; 1x 1080p 6,90 → 3,69 ms); pausado não redesenha (62 → 0 quadros/s); primeira abertura fria
@@ -49,11 +53,10 @@ Atualizado: 2026-11-26 12:05
 - Histórico até 25/11: `docs/history/handoff-ate-2026-11-25.md`.
 
 ## Próximo
-Painel novo: revisar capturas do agente, instalar junto (juntar `feat/painel-stats` sobre `fix/camera-pan`).
-Resposta do Pedro sobre dividir a cadeia de 1080p (plano de várias sessões).
+Plano `docs/plans/2026-11-26-cadeia-adiantada.md`, etapa 1 (linha de base com o `rpv.conf`), depois etapa 2.
 
 ## Verificação
-- `sha256sum ~/.local/bin/rpv` deve dar `607d1c6277a25dfda1bbe7fcdc1160980bf086e4d7c658e5fa62fb48d99833eb`.
+- `sha256sum ~/.local/bin/rpv` deve dar `e8e85a20d38a2737a9174c78b8dc06348507bd0ceb857f9f401fb711a09f43b9`.
 - Fechamento corrigido: `PKG=bin-fix python3 target/dobro/merged/repro-edge.py 6 no` (na `main`) →
   "round 0..5: alive". Com `PKG=bin-merged` (versão antiga) cai no round 0. Não rodado de novo depois da mudança
   de pasta (os caminhos que ele usa existem).
