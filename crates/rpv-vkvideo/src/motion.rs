@@ -288,6 +288,7 @@ struct Params {
     /// `synth`: the camera-compensated difference above which the pair is held (8-bit levels; 0 off).
     hold_above: f32,
     _pad: u32,
+    /// `blend`: per neighbour offset x, y and base weight; `synth`: `nb[0]` x, y, the shift at a.
     nb: [[f32; 4]; 4],
 }
 impl Params {
@@ -1200,6 +1201,7 @@ impl Motion {
         self.hold_above = if fits { level } else { 0.0 };
     }
     /// The picture at `alpha` between a and b; points that move with the camera move `shift` more.
+    /// `shift_at_a`: the camera correction at a's own instant, where a held pair shows a.
     /// `local`: also interpolate motion that is not the camera's (live action); drawn animation
     /// holds it, so a new pose replaces the old one at once instead of morphing.
     /// `shown_a`, `shown_b`: the pictures that are sampled in place of a and b (their blends; a and
@@ -1214,6 +1216,7 @@ impl Motion {
         shown_b: &GpuFrame,
         alpha: f32,
         shift: [f32; 2],
+        shift_at_a: [f32; 2],
         local: bool,
     ) -> Result<GpuFrame> {
         if pair.a != a.identity() || pair.b != b.identity() {
@@ -1238,6 +1241,7 @@ impl Motion {
         p.shift_x = shift[0];
         p.shift_y = shift[1];
         p.hold_above = self.hold_above;
+        p.nb[0] = [shift_at_a[0], shift_at_a[1], 0.0, 0.0];
         let i = self.next_slot;
         self.next_slot = (i + 1) % SLOTS;
         self.timeline
@@ -1634,7 +1638,7 @@ impl Motion {
         // Taken before any target is set: every request fits, none drops anything.
         let (a, b) = (self.upload(&flat)?, self.upload(&flat)?);
         let pair = self.analyze(&a, &b)?;
-        let picture = self.synth(&pair, &a, &b, &a, &b, 0.5, [0.0; 2], false)?;
+        let picture = self.synth(&pair, &a, &b, &a, &b, 0.5, [0.0; 2], [0.0; 2], false)?;
         drop((pair, picture, a, b));
         // The flat pair is stored at the module's own extent: where the file's pictures are stored
         // otherwise, its images leave here (after the card finished them), and the pool is

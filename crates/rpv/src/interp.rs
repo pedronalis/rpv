@@ -487,6 +487,7 @@ impl Interp {
             shown(&self.pics[1], camera),
             alpha,
             shift,
+            self.path.shift(a_ns, b_ns, a_ns, self.mode != Mode::All),
             self.mode == Mode::All,
         ) {
             Ok(frame) => {
@@ -601,6 +602,7 @@ impl Interp {
                 &shown(b),
                 alpha,
                 shift,
+                self.path.shift(a.ns, b.ns, a.ns, self.mode != Mode::All),
                 self.mode == Mode::All,
             );
             if let Ok(f) = built {

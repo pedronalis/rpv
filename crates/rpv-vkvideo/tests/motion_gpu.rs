@@ -151,7 +151,7 @@ fn flow_measures_a_known_pan_and_synth_lands_on_it() {
     // Halfway, the background is half a step along and the box stays put.
     let started = std::time::Instant::now();
     let mid = motion
-        .synth(&pair, a, b, a, b, 0.5, [0.0, 0.0], true)
+        .synth(&pair, a, b, a, b, 0.5, [0.0, 0.0], [0.0; 2], true)
         .unwrap();
     let (w, got) = luma(&mid);
     println!("synth queued in {:?}", started.elapsed());
@@ -188,7 +188,7 @@ fn flow_measures_a_known_pan_and_synth_lands_on_it() {
 
     // A camera correction of (+0.5, 0): background moves, box stays.
     let moved = motion
-        .synth(&pair, a, b, a, b, 0.0, [1.0, 0.0], true)
+        .synth(&pair, a, b, a, b, 0.0, [1.0, 0.0], [0.0; 2], true)
         .unwrap();
     let (_, got) = luma(&moved);
     let mut box_sum = 0.0;
@@ -219,7 +219,7 @@ fn flow_measures_a_known_pan_and_synth_lands_on_it() {
 
     // Camera mode: the still box is a whole layer, held as drawn; the background travels.
     let cam = motion
-        .synth(&pair, a, b, a, b, 0.5, [0.0, 0.0], false)
+        .synth(&pair, a, b, a, b, 0.5, [0.0, 0.0], [0.0; 2], false)
         .unwrap();
     let (_, got) = luma(&cam);
     let at = |x0: usize, y0: usize, size: usize, want: &dyn Fn(usize, usize) -> f32| {
@@ -355,6 +355,7 @@ fn analysis_and_synthesis_fit_the_frame_budget() {
                     &frames[k + 1],
                     0.4,
                     [0.3, 0.0],
+                    [0.0; 2],
                     true,
                 )
                 .unwrap();
@@ -535,6 +536,7 @@ fn leave_one_out_beats_repeat_and_blend() {
                     b,
                     0.5,
                     [0.0, 0.0],
+                    [0.0; 2],
                     std::env::var_os("RPV_MOTION_LOCAL").is_some(),
                 )
                 .unwrap();
@@ -727,7 +729,7 @@ fn sharpness_does_not_pulse_with_the_instant() {
             let mut d = Vec::new();
             for i in 0..7 {
                 let s = motion
-                    .synth(&pair, a, b, a, b, i as f32 / 7.0, [0.0, 0.0], local)
+                    .synth(&pair, a, b, a, b, i as f32 / 7.0, [0.0, 0.0], [0.0; 2], local)
                     .unwrap();
                 let (w, l) = luma(&s);
                 d.push(detail(&l, w));
@@ -907,7 +909,7 @@ fn f3_pan_renders() {
             let (w, la) = luma(&a);
             let (_, lb) = luma(&b);
             let cam = motion
-                .synth(&pair, &a, &b, &a, &b, 0.5, [0.0, 0.0], false)
+                .synth(&pair, &a, &b, &a, &b, 0.5, [0.0, 0.0], [0.0; 2], false)
                 .unwrap();
             let (_, lc) = luma(&cam);
             drop(cam);
@@ -920,14 +922,14 @@ fn f3_pan_renders() {
             {
                 for i in 1..7 {
                     let f = motion
-                        .synth(&pair, &a, &b, &a, &b, i as f32 / 7.0, [0.0, dy], false)
+                        .synth(&pair, &a, &b, &a, &b, i as f32 / 7.0, [0.0, dy], [0.0; 2], false)
                         .unwrap();
                     save(format!("{tag}.sweep-{i}.pgm"), w, &luma(&f).1);
                 }
             }
             // Steady with a 3 px correction: what moved shows in the difference from a.
             let steady = motion
-                .synth(&pair, &a, &b, &a, &b, 0.0, [0.0, 3.0], false)
+                .synth(&pair, &a, &b, &a, &b, 0.0, [0.0, 3.0], [0.0; 2], false)
                 .unwrap();
             let (_, ls) = luma(&steady);
             drop(steady);
@@ -957,7 +959,7 @@ fn f3_pan_renders() {
                 (cw, out)
             };
             let cam = motion
-                .synth(&pair, &a, &b, &a, &b, 0.5, [0.0, 0.0], false)
+                .synth(&pair, &a, &b, &a, &b, 0.5, [0.0, 0.0], [0.0; 2], false)
                 .unwrap();
             let (cw, ca) = uv(&a);
             let (_, cc) = uv(&cam);
@@ -966,7 +968,7 @@ fn f3_pan_renders() {
             save(format!("{tag}.uv-camera.pgm"), cw, &cc);
             // Nothing moved: the picture must come back as it was.
             let same = motion
-                .synth(&pair, &a, &b, &a, &b, 0.0, [0.0, 0.0], false)
+                .synth(&pair, &a, &b, &a, &b, 0.0, [0.0, 0.0], [0.0; 2], false)
                 .unwrap();
             let (_, cs) = uv(&same);
             let (_, ys) = luma(&same);
@@ -975,7 +977,7 @@ fn f3_pan_renders() {
             if saved == 0 {
                 for dy in [0.5f32, 1.0, 1.5, 2.0, 3.0] {
                     let f = motion
-                        .synth(&pair, &a, &b, &a, &b, 0.0, [0.0, dy], false)
+                        .synth(&pair, &a, &b, &a, &b, 0.0, [0.0, dy], [0.0; 2], false)
                         .unwrap();
                     let (_, c) = uv(&f);
                     let (_, l) = luma(&f);
@@ -1068,7 +1070,7 @@ fn chroma_follows_a_subpixel_correction() {
     let (y0, c0) = column(&a);
     for dy in [0.5f32, 1.0, 1.5, 2.0, 3.0] {
         let f = motion
-            .synth(&pair, &a, &b, &a, &b, 0.0, [0.0, dy], false)
+            .synth(&pair, &a, &b, &a, &b, 0.0, [0.0, dy], [0.0; 2], false)
             .unwrap();
         let (y1, c1) = column(&f);
         drop(f);
@@ -1284,7 +1286,7 @@ fn synth_on_its_own_pictures_is_unchanged() {
                 (0.0, [0.0, 0.0]),
             ] {
                 let f = motion
-                    .synth(&pair, &a, &b, &a, &b, alpha, shift, local)
+                    .synth(&pair, &a, &b, &a, &b, alpha, shift, [0.0; 2], local)
                     .unwrap();
                 let d = digest(&f);
                 println!("ten={ten} local={local} alpha={alpha} shift={shift:?}: {d:016x}");
@@ -1294,12 +1296,12 @@ fn synth_on_its_own_pictures_is_unchanged() {
         // The shown pictures are what it samples: swapped, the output changes.
         let own = digest(
             &motion
-                .synth(&pair, &a, &b, &a, &b, 0.0, [0.0; 2], false)
+                .synth(&pair, &a, &b, &a, &b, 0.0, [0.0; 2], [0.0; 2], false)
                 .unwrap(),
         );
         let swapped = digest(
             &motion
-                .synth(&pair, &a, &b, &b, &a, 0.0, [0.0; 2], false)
+                .synth(&pair, &a, &b, &b, &a, 0.0, [0.0; 2], [0.0; 2], false)
                 .unwrap(),
         );
         assert_ne!(own, swapped, "ten={ten}: shown pictures are not sampled");
@@ -1333,7 +1335,7 @@ fn a_pair_the_camera_does_not_explain_is_held() {
                             smooth_noise(x as f64 - 3.0 * i as f64, y as f64)
                         }
                     },
-                    &|p, x, y| {
+                    &|p, x, _y| {
                         128.0
                             + 50.0
                                 * ((x as f64 - 1.5 * i as f64 + p as f64 * 7.0) / 23.0).sin() as f32
@@ -1353,7 +1355,7 @@ fn a_pair_the_camera_does_not_explain_is_held() {
             for local in [false, true] {
                 for alpha in [0.25f32, 0.5, 0.75] {
                     let f = motion
-                        .synth(&pair, &a, &b, &a, &b, alpha, [0.0; 2], local)
+                        .synth(&pair, &a, &b, &a, &b, alpha, [0.0; 2], [0.0; 2], local)
                         .unwrap();
                     let same = levels(&f) == still;
                     println!("  local={local} alpha={alpha}: equal to a {same}");
@@ -1361,6 +1363,18 @@ fn a_pair_the_camera_does_not_explain_is_held() {
                         same, walker,
                         "ten={ten} walker={walker} local={local} alpha={alpha}"
                     );
+                }
+            }
+            // A held pair shows a where the camera's even path puts it, in whole pixels.
+            if walker {
+                let f = motion
+                    .synth(&pair, &a, &b, &a, &b, 0.5, [0.0; 2], [2.4, -3.4], false)
+                    .unwrap();
+                let ((_, got), (_, la)) = (luma(&f), luma(&a));
+                for y in 100..600 {
+                    for x in 100..1100 {
+                        assert_eq!(got[y * w + x], la[(y + 3) * w + x - 2], "ten={ten} at {x},{y}");
+                    }
                 }
             }
         }
@@ -1508,7 +1522,7 @@ fn pictures_made_from_decoded_ones_are_stored_like_them() {
     motion.prepare(false, Some(a.extent())).unwrap();
     let pair = motion.analyze(a, b).unwrap();
     let synth = motion
-        .synth(&pair, a, b, a, b, 0.5, [0.0; 2], false)
+        .synth(&pair, a, b, a, b, 0.5, [0.0; 2], [0.0; 2], false)
         .unwrap();
     let blend = motion.blend(a, &[(b, [1.5, -0.5], 1.0)]).unwrap();
     // The same pictures at their own extent: how every in-between was stored before.
@@ -1519,7 +1533,7 @@ fn pictures_made_from_decoded_ones_are_stored_like_them() {
     assert_eq!(ua.extent(), [1920, 1080]);
     let own_pair = motion.analyze(&ua, &ub).unwrap();
     let own_synth = motion
-        .synth(&own_pair, &ua, &ub, &ua, &ub, 0.5, [0.0; 2], false)
+        .synth(&own_pair, &ua, &ub, &ua, &ub, 0.5, [0.0; 2], [0.0; 2], false)
         .unwrap();
     let own_blend = motion.blend(&ua, &[(&ub, [1.5, -0.5], 1.0)]).unwrap();
     for (name, out, own) in [("synth", &synth, &own_synth), ("blend", &blend, &own_blend)] {

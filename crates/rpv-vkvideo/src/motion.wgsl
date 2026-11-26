@@ -12,7 +12,8 @@ struct Params {
  local: u32,                 // 1: interpolate all motion; 0: only camera motion, hold the rest
  count: u32,                 // blend: neighbours (at most 4)
  hold_above: f32,            // synth: hold the pair whose camera-compensated difference exceeds this (8-bit levels; 0 off)
- nb: array<vec4<f32>, 4>,    // blend: per neighbour offset x, y (source pixels) and base weight
+ nb: array<vec4<f32>, 4>,    // blend: per neighbour offset x, y (source pixels) and base weight;
+                             // synth: nb[0].xy, the camera correction at a (where a held pair shows a)
 }
 var<immediate> pc: Params;
 @group(0) @binding(0) var a_y: texture_2d<f32>;
@@ -390,7 +391,9 @@ fn source(frame: u32, p: vec2<f32>) -> vec3<f32> {
 // how far the picture is carried: the flow's disagreement times that distance is the position error,
 // so next to a real picture it is always used as is.
 fn synth_point(plane: u32, p: vec2<f32>) -> vec2<f32> {
- if (held_pair()) { return sample(0u, plane, p); }
+ // Held: a where the camera's even path puts it, as the pairs around it are shown; in whole
+ // pixels, so the picture stays the file's own pixels.
+ if (held_pair()) { return sample(0u, plane, p - round(pc.nb[0].xy)); }
  let near = select(0u, 1u, pc.alpha > 0.5);
  let first = source(near, p);
  // Held drawing: the picture the file shows at this instant, a, until b's own time.
