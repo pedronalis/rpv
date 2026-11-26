@@ -9,7 +9,7 @@ Atualizado: 2026-11-25 11:45
   Relatórios: `~/.cache/espreme/rpv/20261125{,-r2}/relatorio.md`. Retorno: `target/installed-before-espreme2-20261125/`
   (binário `d69c42f7…` de `e3a2f14`, e os custos de rede antigos em `rede/`, que estavam em `~/.cache/rpv/rede`).
   Pacote do Windows novo: `~/dev/worktrees/rpv-espreme2-20261125/target/windows-espreme2/rpv-windows.zip`
-  (`11d9c664…`); só abriu no Wine. No PC do testador, apagar `%LOCALAPPDATA%\rpv\rede` antes.
+  (`c23a30aa…`, com `4c059e7`); só abriu no Wine. No PC do testador, apagar `%LOCALAPPDATA%\rpv\rede` antes.
 - Limpeza final de 25/11: na `main` só ficam `main` e `feat/restauro2-lab` (worktree `~/dev/worktrees/rpv-restauro2-lab`,
   único com o treinador e os dados de treino). Todos os outros worktrees e ramos foram removidos.
   - Ramos fora da `main` e clones soltos: guardados como etiquetas `git tag -l 'archive/*'` (pilotos r2e/r2f/r2g, R1b,
