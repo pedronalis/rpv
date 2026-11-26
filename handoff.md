@@ -1,14 +1,23 @@
 ## Estado
-Atualizado: 2026-11-25 11:45
-- Instalado em `~/.local/bin/rpv` (26/11 09:10): binário `4d6b377e…` da branch `espreme2/2026-11-25` commit `4c059e7`
+Atualizado: 2026-11-26 12:05
+- Instalado em `~/.local/bin/rpv` (26/11 12:03): binário `607d1c62…` da branch `fix/camera-pan` commit `b54d2fc`
+  (worktree `~/dev/worktrees/rpv-camera`, sobre `4c059e7`). Câmera só monta intermediário novo quando a placa dá
+  conta de desenhá-lo (custo medido só do trabalho da placa, com histerese, cadeia + síntese + rede no mesmo orçamento).
+  720p Câmera cadeia completa: 303–335 → 0–1 atualizações perdidas em 15 s. 1080p melhora só em parte.
+  /code-review high rodou; os 4 importantes e o de abertura sem medidor de tempo corrigidos em `b54d2fc`.
+  Retorno: `target/installed-before-camera-pan-20261126/rpv` (`4d6b377e…`, `4c059e7`). Branch não juntada na `main`.
+- Achado 26/11: rodada com `--log-timing` ignora o `rpv.conf`, então as provas antigas mediram sem as opções do Pedro.
+  Com elas, 1080p custa ~20 ms por quadro novo na placa (realce de bordas +6,9, croma guiado +2,4, redutor de ruído
+  +2,1); até o Estável perde 2–3 atualizações por quadro e a rede 1x se desliga. Proposta ao Pedro, sem resposta:
+  dividir a cadeia entre atualizações e interpolar depois dela. Medidas: `~/.cache/rpv-camera/runs/`.
+- Em curso: painel da tecla i novo (corrente vertical de etapas, 4 idiomas) na branch `feat/painel-stats`
+  (worktree `~/dev/worktrees/rpv-painel`); desenho escolhido em `docs/design/interface/mockups/painel-stats/v2/variant-b/`.
+- Anterior (26/11 09:10): `4d6b377e…` da branch `espreme2/2026-11-25` commit `4c059e7`
   (sobre `espreme/2026-11-25` `e3a2f14` e `main` `6008790`). Redes de restauração com metade do custo, saída idêntica
   (2x 720p 8,73 → 4,00 ms; 1x 1080p 6,90 → 3,69 ms); pausado não redesenha (62 → 0 quadros/s); primeira abertura fria
-  4,9 → 2,6 s. Branches não juntadas na `main`. A revisão cruzada dos dois despachos não rodou (cota do Codex); revisão
-  por sessão Opus (26/11): sem crash nem perda; o único defeito (contador de atualizações perdidas do painel
-  pulando depois de pausa curta) corrigido em `4c059e7`.
-  Relatórios: `~/.cache/espreme/rpv/20261125{,-r2}/relatorio.md`. Retorno: `target/installed-before-espreme2-20261125/`
-  (binário `d69c42f7…` de `e3a2f14`, e os custos de rede antigos em `rede/`, que estavam em `~/.cache/rpv/rede`).
-  Pacote do Windows novo: `~/dev/worktrees/rpv-espreme2-20261125/target/windows-espreme2/rpv-windows.zip`
+  4,9 → 2,6 s. Relatórios: `~/.cache/espreme/rpv/20261125{,-r2}/relatorio.md`. Retorno anterior:
+  `target/installed-before-espreme2-20261125/`.
+  Pacote do Windows: `~/dev/worktrees/rpv-espreme2-20261125/target/windows-espreme2/rpv-windows.zip`
   (`c23a30aa…`, com `4c059e7`); só abriu no Wine. No PC do testador, apagar `%LOCALAPPDATA%\rpv\rede` antes.
 - Limpeza final de 25/11: na `main` só ficam `main` e `feat/restauro2-lab` (worktree `~/dev/worktrees/rpv-restauro2-lab`,
   único com o treinador e os dados de treino). Todos os outros worktrees e ramos foram removidos.
@@ -40,11 +49,11 @@ Atualizado: 2026-11-25 11:45
 - Histórico até 25/11: `docs/history/handoff-ate-2026-11-25.md`.
 
 ## Próximo
-Esperar o Pedro usar o player; se ele disser "mede", medir 576p e 4K no Hyprland isolado numa cópia do binário `aa4a802c…`.
-Trabalho novo sai da `main`.
+Painel novo: revisar capturas do agente, instalar junto (juntar `feat/painel-stats` sobre `fix/camera-pan`).
+Resposta do Pedro sobre dividir a cadeia de 1080p (plano de várias sessões).
 
 ## Verificação
-- `sha256sum ~/.local/bin/rpv` deve dar `4d6b377ead96d80b51c3f392adc92ec5225c4ad72dc92d96a730e306e42c3efd`.
+- `sha256sum ~/.local/bin/rpv` deve dar `607d1c6277a25dfda1bbe7fcdc1160980bf086e4d7c658e5fa62fb48d99833eb`.
 - Fechamento corrigido: `PKG=bin-fix python3 target/dobro/merged/repro-edge.py 6 no` (na `main`) →
   "round 0..5: alive". Com `PKG=bin-merged` (versão antiga) cai no round 0. Não rodado de novo depois da mudança
   de pasta (os caminhos que ele usa existem).
