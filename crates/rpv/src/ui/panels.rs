@@ -6,7 +6,7 @@
 //! taller than its room, between the header and the bar, scrolls: the rows past the window are
 //! left out whole and the rows near a cut edge fade, row by row.
 
-use super::data::{InfoRow, LanguageChoice, LooksPage, Notice, SettingsView, TrackItem, UiState};
+use super::data::{LanguageChoice, LooksPage, Notice, SettingsView, TrackItem, UiState};
 use super::draw::{Shape, TextStyle, rgba, white};
 use super::layout::{
     Action, Class, DIM, DrawItem, EDGE, FAINT, FLOOR_PRIMARY, FLOOR_TARGET, HitRect, Measure, Page,
@@ -1080,72 +1080,4 @@ pub(super) fn tracks_one(
         y += height + gap;
     }
     rows.show(p, state.scroll, left - dot_x, right);
-}
-
-// ------------------------------------------------------------------------------ information
-
-/// The information on a Tall or compact window: the labels on a line, the open one white with
-/// a dot, and its value with its detail under them, centred on the window.
-pub(super) fn info_one(p: &mut Page, state: &UiState, rows: &[InfoRow], measure: &mut Measure) {
-    let edge = p.v(EDGE);
-    let (left, right) = (edge, p.width - edge);
-    let label = p.style(34.0, 400.0, white(FAINT)).italic();
-    let names = Names {
-        gap: label.size * 34.0 / 32.0,
-        row_gap: 0.0,
-        line: (1.4 * label.size).max(FLOOR_TARGET * p.density()),
-        dot: label.size * 11.0 / 32.0,
-        lift: 0.06 * label.size,
-        style: label,
-    };
-    let value_style = p.style_min(46.0, FLOOR_PRIMARY, 400.0, white(1.0));
-    let detail_style = p.style(34.0, 400.0, white(DIM));
-    let line = p.v(56.0).max(value_style.size * 56.0 / 46.0);
-    let small_line = 1.4 * detail_style.size;
-    let open = usize::from(state.section).min(rows.len() - 1);
-    let labels: Vec<&str> = rows.iter().map(|r| r.label.as_str()).collect();
-    let lines = names
-        .flow(p, &labels, Some(open), (left, right), measure)
-        .last()
-        .map_or(1, |&(_, _, l)| l + 1);
-    let row = &rows[open];
-    let detail = row.detail.as_deref().map_or(Vec::new(), |d| {
-        wrap_parts(d, " · ", &detail_style, right - left, measure)
-    });
-    let below = p.f(52.0, 14.0);
-    let small = if detail.is_empty() {
-        0.0
-    } else {
-        p.v(4.0) + small_line * detail.len() as f32
-    };
-    let height = names.height(lines) + below + line + small;
-    let top = ((p.height - height) / 2.0).round();
-    let area = p.rect(left, top, right, top + height);
-    p.hits.push(HitRect {
-        rect: area,
-        action: Action::Inside,
-    });
-    let (_, names_bottom) = names.draw(
-        p,
-        state,
-        &labels,
-        Some(open),
-        (left, right, top),
-        &|i| Action::Section(i as u8),
-        measure,
-    );
-    let y = names_bottom + below;
-    let value = fit(&row.value, &value_style, right - left, measure);
-    p.text(
-        value_style,
-        &value,
-        left,
-        baseline_in(y, line, value_style.size),
-        0.0,
-    );
-    for (n, text) in detail.iter().enumerate() {
-        let line_top = y + line + p.v(4.0) + small_line * n as f32;
-        let baseline = baseline_in(line_top, small_line, detail_style.size);
-        p.text(detail_style, text, left, baseline, 0.0);
-    }
 }

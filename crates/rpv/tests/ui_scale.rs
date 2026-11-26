@@ -472,3 +472,86 @@ fn every_field_and_action_of_the_looks_page_answers_a_click() {
         );
     }
 }
+
+/// The stats overlay in its three states of the mock, with the longest reason the engine
+/// writes, under the controls and without them: inside, apart and above the floors in every
+/// language at every shape.
+#[test]
+fn the_stats_overlay_fits_every_state_language_and_shape() {
+    use rpv::interp::Mode;
+    use rpv::neural::{Net, NetOff};
+    use rpv::stats::{InterpOff, Stats};
+    let case = |state: u8| {
+        let mut s = Stats::default();
+        s.interp_setting = Mode::Camera;
+        s.interp = Mode::Camera;
+        s.invented_per_s = 7;
+        s.late = 1234;
+        s.missed = 56;
+        s.net = Some((Net::Restore1xAnime, [1920, 1080]));
+        s.net_ms = Some(3.7);
+        match state {
+            1 => {}
+            2 => {
+                s.net = Some((Net::Restore2xAnime, [1280, 720]));
+                s.interp = Mode::Off;
+                s.interp_off = Some(InterpOff::Beside2x);
+            }
+            3 => s.net_skipped = Some((Net::Restore2xAnime, NetOff::Slow)),
+            _ => {
+                s.net = None;
+                s.net_off = Some(NetOff::Failed(
+                    "vkCreateComputePipelines returned ERROR_OUT_OF_DEVICE_MEMORY for the \
+                     restore pass at 3840x2160"
+                        .into(),
+                ));
+                s.interp = Mode::Off;
+                s.interp_off = Some(InterpOff::Engine(
+                    "motion engine: shader module rejected by the driver (VK_ERROR_UNKNOWN)".into(),
+                ));
+            }
+        }
+        s.net_ms_recent = [3.7, 4.1, 2.0, 9.9].into();
+        s
+    };
+    let mut fonts = Fonts::new(None);
+    for (lang, size) in LANGS.iter().flat_map(|l| SHAPES.map(|s| (*l, s))) {
+        fonts.set_lang(lang);
+        let (mut state, mut data, _) = Screen::Info.fixture_in(size, lang).unwrap();
+        let facts = rpv::ui::data::MediaFacts {
+            file_name: "[Group] A Very Long Series Name - 18 (BD 1080p HEVC FLAC) [ABCD1234].mkv"
+                .into(),
+            video: Some(rpv::ui::data::VideoFacts {
+                codec: "HEVC".into(),
+                width: 3840,
+                height: 2160,
+                frame_rate: Some(24000.0 / 1001.0),
+                bits: Some(10),
+                ..Default::default()
+            }),
+            screen: Some(rpv::ui::data::ScreenFacts {
+                width: 3840,
+                height: 2160,
+                refresh_hz: Some(143.856),
+                hdr: true,
+                pace: Some(rpv::ui::data::ScreenPace {
+                    hz: 143.856,
+                    per_frame: 6,
+                    vrr: true,
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        for bar in [false, true] {
+            state.visible_until =
+                bar.then(|| std::time::Instant::now() + std::time::Duration::from_secs(60));
+            for n in 1..=4 {
+                data.info = Some(rpv::ui::data::pipeline(&facts, &case(n), false, lang));
+                let inks = inks_of(&state, &data, size, &mut fonts);
+                let what = format!("overlay {n} bar {bar} {lang:?}");
+                inside_and_apart(&what, size, &inks);
+            }
+        }
+    }
+}

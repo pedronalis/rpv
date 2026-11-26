@@ -10,7 +10,9 @@
 //! click targets 32, in physical pixels times the desktop's scale factor
 //! (`docs/design/interface/mockups/config-v2/responsivo`).
 
-use super::data::{InfoRow, NextUp, Notice, Panel, TrackItem, UiData, UiState, time_text};
+use super::data::{
+    Cost, NextUp, Node, Notice, Panel, Pipeline, Stage, TrackItem, UiData, UiState, time_text,
+};
 use super::draw::{GradientDir, Rect, Shape, TextStyle, black, reversed, rgba, white};
 use super::icons;
 use super::text::{Msg, UiLang};
@@ -468,7 +470,7 @@ impl Page {
 /// state carries `visible_until` only then), while paused and while a panel is open. A notice
 /// alone shows without them.
 pub fn controls_shown(state: &UiState, data: &UiData) -> bool {
-    state.visible_until.is_some() || data.paused || state.panel != Panel::None
+    state.visible_until.is_some() || data.paused || state.panel.holds_controls()
 }
 
 /// The interface over a `screen` of `(width, height)` pixels: what to draw, in painting
@@ -521,7 +523,8 @@ pub fn layout(
         return (p.items, p.hits);
     }
     let shown = controls_shown(state, data);
-    let panel = state.panel != Panel::None;
+    // The stats overlay keeps the picture playing beside it: no shade, and clicks act as usual.
+    let panel = state.panel.holds_controls();
     if panel {
         // `.dim.deep`: a panel sets the picture well back; a click outside it closes it.
         p.fill(0.0, 0.0, w, h, rgba(6, 6, 9, 0.55));
@@ -536,8 +539,12 @@ pub fn layout(
     }
     if shown {
         corners(&mut p);
-        episode(&mut p, data, measure);
+        // The stats overlay takes the top left corner and names the file itself.
+        if state.panel != Panel::Info {
+            episode(&mut p, data, measure);
+        }
     }
+    let bar_from = p.items.len();
     if shown {
         let bar = Bar::new(&p, data, !panel, true, measure);
         // The line first: a button over the band wins the click.
@@ -553,7 +560,23 @@ pub fn layout(
     // After the bar, whose top bounds the panel; neither covers the other.
     match state.panel {
         Panel::Tracks => tracks_panel(&mut p, state, data, measure),
-        Panel::Info => info_panel(&mut p, state, &data.info, measure),
+        Panel::Info => {
+            if let Some(info) = &data.info {
+                // Above the bar and every text or icon drawn with it, the time included.
+                let ink = p.items[bar_from..]
+                    .iter()
+                    .filter_map(|i| match i {
+                        DrawItem::Text {
+                            style, baseline, ..
+                        } => Some(*baseline as f32 - style.size),
+                        DrawItem::Icon { y, .. } => Some(*y as f32),
+                        _ => None,
+                    })
+                    .fold(p.bar_top(), f32::min);
+                let bottom = ink - p.v(24.0);
+                stats_overlay(&mut p, info, (0.0, bottom), measure);
+            }
+        }
         Panel::Settings => {
             if let Some(view) = &data.settings {
                 super::panels::settings(&mut p, state, view, measure);
@@ -1627,97 +1650,303 @@ fn tracks_panel(p: &mut Page, state: &UiState, data: &UiData, measure: &mut Meas
     }
 }
 
-/// `.spec` of mockup 5: labels right-aligned in a 300 px column, values in a 1100 px column
-/// 64 px to the right, rows 26 px above and below with a faint rule on top of all but the first.
-fn info_panel(p: &mut Page, state: &UiState, rows: &[InfoRow], measure: &mut Measure) {
-    if rows.is_empty() {
+/// The stats overlay (`i`), variant B of `painel-stats/v2`: the file, then the picture's
+/// stages down a rail. A lit node works on the picture, a hollow amber ring is off with its
+/// reason, a lit node inside a ring is stepped down. The dotted connectors carry the picture
+/// rate: their dots are as dense as the rate. It keeps to the top left corner over a vignette,
+/// between `top_min` and `bottom_max`, the picture playing beside it.
+fn stats_overlay(
+    p: &mut Page,
+    info: &Pipeline,
+    (top_min, bottom_max): (f32, f32),
+    measure: &mut Measure,
+) {
+    const AMBER: u32 = rgba(236, 184, 110, 0.95);
+    const GHOST: f32 = 0.38;
+    const QUIET: f32 = 0.56;
+    // The rail's measures: the rings' 38 px box never under the 20 px icon floor.
+    let rs = p.v(1.0).max(20.0 * p.density() / 38.0);
+    let r = |design: f32| design * rs;
+    let even = |px: f32| ((px / 2.0).round() * 2.0).max(2.0);
+    let file_style = p.style_min(40.0, FLOOR_PRIMARY, 400.0, white(1.0));
+    let label_style = p.style(36.0, 430.0, white(1.0));
+    let value_style = p.style(30.0, 420.0, white(DIM));
+    let detail_style = p.style(24.0, 400.0, white(QUIET));
+    let why_style = p.style(26.0, 400.0, AMBER).italic();
+    let rate_style = p.style(24.0, 400.0, white(QUIET)).italic();
+    let dim = |style: TextStyle| TextStyle {
+        color: white(GHOST),
+        ..style
+    };
+    // Line boxes as the mock's CSS sets them, growing with text held at its floor.
+    let line = |style: &TextStyle, line: f32, size: f32| p.v(line).max(style.size * line / size);
+    let file_line = line(&file_style, 40.0, 40.0);
+    let label_line = line(&label_style, 42.0, 36.0);
+    let value_line = line(&value_style, 42.0, 30.0);
+    let detail_line = line(&detail_style, 32.0, 24.0);
+    let why_line = line(&why_style, 34.0, 26.0);
+    let between = p.v(2.0);
+
+    let left = p.v(96.0);
+    let label_x = left + r(52.0);
+    let label_width = info
+        .stages
+        .iter()
+        .flat_map(|s| {
+            let rate = s.out.as_ref().and_then(|c| c.text.as_deref());
+            [
+                measure(&label_style, &s.label, 0.0),
+                rate.map_or(0.0, |t| measure(&rate_style, t, 0.0)),
+            ]
+        })
+        .fold(0.0, f32::max);
+    let fig_x = label_x + label_width + p.v(48.0);
+    let room = (p.width - fig_x - p.v(48.0)).max(0.0);
+
+    let figure = |s: &Stage, details: bool| {
+        let mut h = if s.value.is_some() { value_line } else { 0.0 };
+        if details && (s.detail.is_some() || s.cost.is_some()) {
+            h += between + detail_line;
+        }
+        if s.why.is_some() {
+            h += between + why_line;
+        }
+        h.max(label_line)
+    };
+    // Below a stage, room for its rate under the label and for the dots; the mock's 64 when
+    // `full`.
+    let plan = |details: bool, full: bool| {
+        let heights: Vec<f32> = info.stages.iter().map(|s| figure(s, details)).collect();
+        let gaps: Vec<f32> = heights
+            .iter()
+            .take(info.stages.len().saturating_sub(1))
+            .map(|h| {
+                let least = (label_line + 1.6 * rate_style.size - h).max(r(24.0));
+                if full { p.v(64.0).max(least) } else { least }
+            })
+            .collect();
+        let chain = heights.iter().sum::<f32>() + gaps.iter().sum::<f32>();
+        (heights, gaps, chain)
+    };
+    let top = p.v(72.0).max(top_min);
+    let header = file_line + p.v(34.0);
+    // Too tall for the window: the gaps close up first, then the file name goes, then the
+    // second lines; what still does not fit is left out from the bottom.
+    let room_down = bottom_max - top;
+    let (details, with_file, (heights, gaps, chain)) = [
+        (true, true, plan(true, true)),
+        (true, true, plan(true, false)),
+        (true, false, plan(true, false)),
+    ]
+    .into_iter()
+    .find(|(_, file, (.., chain))| chain + if *file { header } else { 0.0 } <= room_down)
+    .unwrap_or_else(|| (false, false, plan(false, false)));
+    let total = chain.min(room_down) + if with_file { header } else { 0.0 };
+
+    // `.vig`: the corner shade, a vertical gradient under a horizontal mask.
+    let widest = info
+        .stages
+        .iter()
+        .flat_map(|s| [s.value.as_deref(), s.detail.as_deref(), s.why.as_deref()])
+        .flatten()
+        .map(|t| measure(&value_style, t, 0.0))
+        .fold(0.0, f32::max)
+        .min(room);
+    let shade = p.rect(
+        0.0,
+        (top - p.v(72.0)).max(0.0),
+        (fig_x + widest + p.v(600.0)).max(p.v(1500.0)).min(p.width),
+        (top + total + p.v(280.0)).min(p.height),
+    );
+    p.vignette(
+        shade,
+        &[(0.0, 0.80), (0.72, 0.70), (1.0, 0.0)],
+        &[(0.0, 1.0), (0.5, 0.85), (1.0, 0.0)],
+    );
+
+    let mut y = top;
+    if with_file {
+        let name = fit(
+            &info.file,
+            &file_style,
+            p.width - label_x - p.v(48.0),
+            measure,
+        );
+        let baseline = baseline_in(y, file_line, file_style.size);
+        p.text(file_style, &name, label_x, baseline, 0.0);
+        y += header;
+    }
+    let cx = left + r(21.0);
+    let ring_side = r(38.0);
+    let mut tops = vec![y];
+    for (h, gap) in heights.iter().zip(&gaps) {
+        let last = *tops.last().unwrap();
+        tops.push(last + h + gap);
+    }
+    let shown = tops
+        .iter()
+        .zip(&heights)
+        .take_while(|(y, h)| *y + *h <= bottom_max)
+        .count();
+    for (i, stage) in info.stages.iter().enumerate().take(shown) {
+        let y = tops[i];
+        let cy = y + label_line / 2.0;
+        let off = stage.node == Node::Off;
+        match stage.node {
+            Node::On => {
+                p.shape(Shape::circle(
+                    cx.round() as i32,
+                    cy.round() as i32,
+                    even(r(32.0)) as u32,
+                    white(0.16),
+                ));
+                p.shape(Shape::circle(
+                    cx.round() as i32,
+                    cy.round() as i32,
+                    even(r(16.0)) as u32,
+                    white(1.0),
+                ));
+            }
+            Node::Stepped => {
+                p.shape(Shape::circle(
+                    cx.round() as i32,
+                    cy.round() as i32,
+                    even(r(16.0)) as u32,
+                    white(1.0),
+                ));
+                let x = cx - ring_side / 2.0;
+                p.icon_px(icons::RING_STEPPED, x, cy, ring_side, 2.53, AMBER);
+            }
+            Node::Off => {
+                let x = cx - ring_side / 2.0;
+                p.icon_px(icons::RING_OFF, x, cy, ring_side, 3.16, AMBER);
+            }
+        }
+        let label = if off { dim(label_style) } else { label_style };
+        let baseline = baseline_in(y, label_line, label.size);
+        p.text(label, &stage.label, label_x, baseline, 0.0);
+
+        let mut line_top = y;
+        if let Some(value) = &stage.value {
+            let style = if off { dim(value_style) } else { value_style };
+            let baseline = baseline_in(line_top, value_line, style.size);
+            parts(p, style, value, (fig_x, baseline), room, measure);
+            line_top += value_line;
+        }
+        if let Some(detail) = stage.detail.as_ref().filter(|_| details) {
+            line_top += between;
+            let baseline = baseline_in(line_top, detail_line, detail_style.size);
+            parts(p, detail_style, detail, (fig_x, baseline), room, measure);
+            line_top += detail_line;
+        }
+        if let Some(cost) = stage.cost.as_ref().filter(|_| details) {
+            line_top += between;
+            let baseline = baseline_in(line_top, detail_line, detail_style.size);
+            let text = fit(&cost.text, &detail_style, room, measure);
+            p.text(detail_style, &text, fig_x, baseline, 0.0);
+            let x = fig_x + measure(&detail_style, &text, 0.0) + p.v(18.0);
+            if x + r(141.0) <= fig_x + room {
+                cost_bars(p, cost, (x, baseline + r(3.0)), rs);
+            }
+            line_top += detail_line;
+        }
+        if let Some(why) = &stage.why {
+            line_top += between;
+            let text = fit(why, &why_style, room, measure);
+            let baseline = baseline_in(line_top, why_line, why_style.size);
+            p.text(why_style, &text, fig_x, baseline, 0.0);
+        }
+
+        let (Some(out), Some(next)) = (&stage.out, tops[..shown].get(i + 1)) else {
+            continue;
+        };
+        let next_cy = next + label_line / 2.0;
+        // Dots as dense as the rate: 12 px apart at 23.976, 5.5 at 165.
+        let dot = even(r(4.0));
+        let pitch =
+            r(12.0 * (23.976 / out.per_second.unwrap_or(23.976)).powf(0.4) as f32).max(dot + 1.5);
+        let color = if out.dim { white(0.30) } else { white(1.0) };
+        let (from, to) = (cy + r(23.0), next_cy - r(27.0));
+        let mut d = from + dot / 2.0;
+        while d <= to - dot / 2.0 {
+            p.shape(Shape::circle(
+                cx.round() as i32,
+                d.round() as i32,
+                dot as u32,
+                color,
+            ));
+            d += pitch;
+        }
+        if let Some(text) = &out.text {
+            let style = if out.dim { dim(rate_style) } else { rate_style };
+            let mid = (y + label_line + next) / 2.0;
+            let baseline = baseline_in(mid - style.size / 2.0, style.size, style.size);
+            p.text(style, text, label_x, baseline, 0.0);
+        }
+    }
+}
+
+/// `text` from `x` on `baseline`, its " · " separators fainter, as the mock's `.sep`; cut with an
+/// ellipsis, separators and all, when wider than `room`.
+fn parts(
+    p: &mut Page,
+    style: TextStyle,
+    text: &str,
+    (x, baseline): (f32, f32),
+    room: f32,
+    measure: &mut Measure,
+) {
+    let sep = TextStyle {
+        color: white(0.38),
+        ..style
+    };
+    let pad = 0.3 * style.size;
+    let pieces: Vec<&str> = text.split(" · ").collect();
+    let sep_width = measure(&sep, "·", 0.0) + 2.0 * pad;
+    let width = pieces.iter().map(|t| measure(&style, t, 0.0)).sum::<f32>()
+        + sep_width * (pieces.len() - 1) as f32;
+    if width > room {
+        let text = fit(text, &style, room, measure);
+        p.text(style, &text, x, baseline, 0.0);
         return;
     }
-    if p.class == Class::Tall || p.compact {
-        return super::panels::info_one(p, state, rows, measure);
-    }
-    const LABEL: f32 = 300.0;
-    const GAP: f32 = 64.0;
-    const VALUE: f32 = 1100.0;
-    const PAD: f32 = 26.0;
-    const LINE: f32 = 56.0;
-    // `small`: 4 px margin, then lines of a 34 px font on a 1.4 line.
-    const SMALL_GAP: f32 = 4.0;
-    const SMALL_LINE: f32 = 34.0 * 1.4;
-    let label_style = p.style(34.0, 400.0, white(DIM)).italic();
-    let value_style = p.style(46.0, 400.0, white(1.0));
-    let detail_style = p.style(34.0, 400.0, white(DIM));
-    // A detail wider than its column wraps, as the block `small` does, but between its parts.
-    let details: Vec<Vec<String>> = rows
-        .iter()
-        .map(|row| {
-            row.detail.as_deref().map_or(Vec::new(), |d| {
-                wrap_parts(d, " · ", &detail_style, p.v(VALUE), measure)
-            })
-        })
-        .collect();
-    let row_height = |i: usize, lines: usize| {
-        let rule = if i == 0 { 0.0 } else { 1.0 };
-        let small = if lines == 0 {
-            0.0
-        } else {
-            SMALL_GAP + SMALL_LINE * lines as f32
-        };
-        rule + PAD + LINE + small + PAD
-    };
-    let total: f32 = details
-        .iter()
-        .enumerate()
-        .map(|(i, d)| row_height(i, d.len()))
-        .sum();
-    // `left: 50%; top: 50%; transform: translate(-50%, -52%)`.
-    let left = (p.width - p.v(LABEL + GAP + VALUE)) / 2.0;
-    // Chrome lands the translated grid on a whole pixel.
-    let mut y = p.v((720.0 - 0.52 * total).round());
-    let grid = p.rect(left, y, left + p.v(LABEL + GAP + VALUE), y + p.v(total));
-    p.hits.push(HitRect {
-        rect: grid,
-        action: Action::Inside,
-    });
-    let label_right = left + p.v(LABEL);
-    let value_left = label_right + p.v(GAP);
-    for (i, (row, detail)) in rows.iter().zip(&details).enumerate() {
-        let mut line = y + p.v(PAD);
+    let mut pen = x;
+    for (i, piece) in pieces.iter().enumerate() {
         if i > 0 {
-            let rule = p.v(1.0).max(1.0);
-            p.fill(left, y, label_right, y + rule, white(0.16));
-            p.fill(
-                value_left,
-                y,
-                value_left + p.v(VALUE),
-                y + rule,
-                white(0.16),
-            );
-            line += p.v(1.0);
+            p.text(sep, "·", pen + pad, baseline, 0.0);
+            pen += sep_width;
         }
-        let label = fit(&row.label, &label_style, p.v(LABEL), measure);
-        let x = label_right - measure(&label_style, &label, 0.0);
-        p.text(
-            label_style,
-            &label,
+        p.text(style, piece, pen, baseline, 0.0);
+        pen += measure(&style, piece, 0.0);
+    }
+}
+
+/// The restoration's cost over the last seconds, newest at the right, in a 141 x 24 box whose
+/// bottom is `bottom`, under a hairline at one refresh; the bars and the line keep to the box.
+fn cost_bars(p: &mut Page, cost: &Cost, (x, bottom): (f32, f32), rs: f32) {
+    const BARS: usize = 24;
+    let (h, pitch, bar) = (24.0 * rs, 6.0 * rs, (3.0 * rs).max(1.0));
+    let peak = cost.recent_ms.iter().copied().fold(0.0, f32::max);
+    let full = cost.budget_ms.unwrap_or(0.0).max(peak) / 0.76;
+    if full <= 0.0 {
+        return;
+    }
+    let shown = &cost.recent_ms[cost.recent_ms.len().saturating_sub(BARS)..];
+    for (k, ms) in shown.iter().enumerate() {
+        let left = x + (BARS - shown.len() + k) as f32 * pitch;
+        let top = bottom - (ms / full * h).max(1.0);
+        p.fill(left, top, left + bar, bottom, white(0.62));
+    }
+    if let Some(budget) = cost.budget_ms {
+        let y = bottom - budget / full * h;
+        let thick = (1.5 * rs).max(1.0);
+        p.fill(
             x,
-            line + p.v(baseline_in(0.0, LINE, 34.0)),
-            0.0,
+            y,
+            x + (BARS - 1) as f32 * pitch + bar,
+            y + thick,
+            white(0.28),
         );
-        let value = fit(&row.value, &value_style, p.v(VALUE), measure);
-        p.text(
-            value_style,
-            &value,
-            value_left,
-            line + p.v(baseline_in(0.0, LINE, 46.0)),
-            0.0,
-        );
-        for (n, text) in detail.iter().enumerate() {
-            let top = LINE + SMALL_GAP + SMALL_LINE * n as f32;
-            let baseline = baseline_in(top, SMALL_LINE, 34.0);
-            p.text(detail_style, text, value_left, line + p.v(baseline), 0.0);
-        }
-        y += p.v(row_height(i, detail.len()));
     }
 }
 
@@ -2295,54 +2524,6 @@ mod tests {
         assert!(top >= 150 && bottom <= 1290, "{top}..{bottom}");
     }
 
-    #[test]
-    fn the_information_panel_aligns_labels_right_and_values_left() {
-        let (state, data, _) = crate::ui::Screen::Info.fixture((2560, 1440)).unwrap();
-        let (items, hits) = layout(&state, &data, (2560, 1440), &mut fixed);
-        let t = texts(&items);
-        let find = |text: &str| t.iter().find(|(s, ..)| s == text).unwrap().clone();
-        let labels = ["Arquivo", "Vídeo", "Áudio", "Legenda", "Tela"];
-        let values = [
-            "Bokurano 18 - Realidade.mkv",
-            "H.264 High 10",
-            "AC-3 2.0",
-            "ASS",
-            "2560×1440",
-        ];
-        let mut last = 0;
-        for (label, value) in labels.into_iter().zip(values) {
-            let (l, v) = (find(label), find(value));
-            // Labels end on the 300 px column's right edge, 548 + 300.
-            let style = TextStyle::new(34.0, 400.0, 0);
-            assert!(
-                (l.1 + fixed(&style, label, 0.0) - 848.0).abs() < 0.5,
-                "{label}"
-            );
-            assert_eq!(v.1, 912.0, "{value}");
-            assert!(v.2 > last);
-            last = v.2;
-        }
-        assert!(find("524 MB · 23:17").2 > find("Bokurano 18 - Realidade.mkv").2);
-        // A faint rule over every row but the first, in both columns.
-        let rules = items
-            .iter()
-            .filter(
-                |i| matches!(i, DrawItem::Shape(s) if s.rect.h == 1 && s.color_a == white(0.16)),
-            )
-            .count();
-        assert_eq!(rules, 2 * (labels.len() - 1));
-        assert_eq!(
-            hit(&hits, 1280.0, 720.0).map(|h| h.action),
-            Some(Action::Inside)
-        );
-        assert_eq!(
-            hit(&hits, 200.0, 720.0).map(|h| h.action),
-            Some(Action::ClosePanel)
-        );
-        let (x, y) = center(&hits, Action::Info);
-        assert_eq!(hit(&hits, x, y).map(|h| h.action), Some(Action::Info));
-    }
-
     /// Every action's click area answers at its center.
     fn answers(hits: &[HitRect], actions: &[Action]) {
         for &action in actions {
@@ -2625,11 +2806,6 @@ mod tests {
         let (_, hits) = layout(&state, &data, size, &mut fixed);
         assert!(hits.iter().any(|h| matches!(h.action, Action::Audio(_))));
         assert!(!hits.iter().any(|h| matches!(h.action, Action::Subtitle(_))));
-        let (state, data, _) = crate::ui::Screen::Info.fixture(size).unwrap();
-        let (items, hits) = layout(&state, &data, size, &mut fixed);
-        let first = &data.info[0];
-        assert!(texts(&items).iter().any(|r| r.0 == first.value));
-        answers(&hits, &[Action::Section(1)]);
     }
 
     #[test]
@@ -2691,29 +2867,57 @@ mod tests {
     }
 
     #[test]
-    fn a_detail_wider_than_its_column_wraps_between_its_parts() {
+    fn the_stats_overlay_lays_out_variant_b_and_leaves_the_picture_playing() {
         let (state, mut data, _) = crate::ui::Screen::Info.fixture((2560, 1440)).unwrap();
-        let before = texts(&layout(&state, &data, (2560, 1440), &mut fixed).0);
-        let tela = |t: &[(String, f32, i32, u32)]| t.iter().find(|r| r.0 == "Tela").unwrap().2;
-        data.info[1].detail = Some(
-            "1280×720 · 23,976 quadros/s · 10 bits · BT.709 · decodificado no processador".into(),
+        let (items, hits) = layout(&state, &data, (2560, 1440), &mut fixed);
+        // No shade over the picture, no click area, no controls: only the corner.
+        assert!(hits.is_empty(), "{hits:?}");
+        assert!(
+            !items
+                .iter()
+                .any(|i| matches!(i, DrawItem::Shape(s) if s.rect.w == 2560 && s.rect.h == 1440))
         );
-        let after = texts(&layout(&state, &data, (2560, 1440), &mut fixed).0);
-        let lines: Vec<_> = after
-            .iter()
-            .filter(|r| r.1 == 912.0 && r.2 > 540 && r.2 < 700)
-            .map(|r| (r.0.as_str(), r.2))
-            .collect();
+        let t = texts(&items);
+        let at = |name: &str| t.iter().find(|r| r.0 == name).unwrap().clone();
+        // The file at the labels' left, 52 px right of the panel's 96; the first stage 34 px under it.
+        let info = data.info.clone().unwrap();
+        assert_eq!((at(&info.file).1, at(&info.file).2), (148.0, 101));
+        assert_eq!((at("Decodificação").1, at("Decodificação").2), (148.0, 175));
+        // Values 48 px right of the widest label, on the label's line.
+        let figure = 148.0 + 13.0 * 18.0 + 48.0;
+        assert_eq!((at("H.264").1, at("H.264").2), (figure, 174));
+        assert_eq!(at("·").3, white(0.38));
+        // A lit node with its halo on the rail, 21 px into it.
+        let node = |d: u32| {
+            items.iter().any(|i| {
+                matches!(i, DrawItem::Shape(s) if s.rect.w == d && s.rect.x + d as i32 / 2 == 117)
+            })
+        };
+        assert!(node(16) && node(32));
+        assert!(!items.iter().any(|i| matches!(i, DrawItem::Icon { .. })));
+
+        // The interpolation off: a hollow amber ring and its reason, in amber italics.
+        let (facts, mut stats) = (
+            crate::ui::data::MediaFacts {
+                file_name: info.file.clone(),
+                ..Default::default()
+            },
+            crate::stats::Stats::default(),
+        );
+        stats.interp_setting = crate::interp::Mode::Camera;
+        stats.interp_off = Some(crate::stats::InterpOff::Beside2x);
+        data.info = Some(crate::ui::data::pipeline(&facts, &stats, false, UiLang::Pt));
+        let (items, _) = layout(&state, &data, (2560, 1440), &mut fixed);
+        let amber = rgba(236, 184, 110, 0.95);
+        assert!(items.iter().any(|i| matches!(i,
+            DrawItem::Icon { path, color, .. } if *path == icons::RING_OFF && *color == amber)));
+        let t = texts(&items);
+        let why = t.iter().find(|r| r.0 == "cede à restauração 2x").unwrap();
+        assert_eq!(why.3, amber);
         assert_eq!(
-            lines,
-            [
-                ("1280×720 · 23,976 quadros/s · 10 bits · BT.709", 583),
-                ("decodificado no processador", 630),
-            ],
-            "{after:?}"
+            t.iter().find(|r| r.0 == "Interpolação").unwrap().3,
+            white(0.38)
         );
-        // The grid grows by one 47.6 px line, 52 % of it upward (`translate(-50%, -52%)`).
-        assert!((22..=23).contains(&(tela(&after) - tela(&before))));
     }
 
     #[test]

@@ -615,13 +615,15 @@ fn home_key_action(key: Key<&str>) -> Option<KeyAction> {
 }
 
 /// mpv's keys for what the player does, plus `Tab` (tracks) and `i`/`I` (information). Esc
-/// closes an open panel, then stops a running countdown, before it closes the player.
-fn key_action(key: Key<&str>, panel_open: bool, counting_down: bool) -> Option<KeyAction> {
+/// closes an open panel, then stops a running countdown, before it closes the player. The
+/// arrows scroll a panel, but seek as usual under the stats overlay.
+fn key_action(key: Key<&str>, panel: rpv::ui::Panel, counting_down: bool) -> Option<KeyAction> {
     use KeyAction::*;
+    let panel_open = panel != rpv::ui::Panel::None;
     Some(match key {
         Key::Named(NamedKey::Escape) if panel_open => ClosePanel,
-        Key::Named(NamedKey::ArrowDown) if panel_open => Scroll(1),
-        Key::Named(NamedKey::ArrowUp) if panel_open => Scroll(-1),
+        Key::Named(NamedKey::ArrowDown) if panel.holds_controls() => Scroll(1),
+        Key::Named(NamedKey::ArrowUp) if panel.holds_controls() => Scroll(-1),
         Key::Named(NamedKey::Escape) if counting_down => CancelNext,
         Key::Named(NamedKey::Escape) | Key::Character("q") => Quit,
         Key::Named(NamedKey::Space) | Key::Character("p") => Pause,
@@ -2087,7 +2089,11 @@ impl App {
                             ..Default::default()
                         },
                     })
-                } else if visible || self.ui.notice_at(now).is_some() || self.ui.next.is_some() {
+                } else if visible
+                    || self.ui.panel == rpv::ui::Panel::Info
+                    || self.ui.notice_at(now).is_some()
+                    || self.ui.next.is_some()
+                {
                     let file = self
                         .ui_file
                         .get_or_insert_with(|| UiFile::new(self.opts.file.as_deref(), media));
@@ -2141,7 +2147,9 @@ impl App {
                         &self.hits,
                         file,
                         media,
-                        facts.as_ref(),
+                        facts.as_ref().map(|f| {
+                            rpv::ui::data::pipeline(f, &self.stats, self.paused, self.ui_lang)
+                        }),
                         position,
                         (screen.width, screen.height),
                         (now, self.paused),
@@ -2722,7 +2730,7 @@ fn ui_frame(
     hits: &[rpv::ui::HitRect],
     file: &UiFile,
     media: &rpv::playback::Playback,
-    facts: Option<&rpv::ui::data::MediaFacts>,
+    info: Option<rpv::ui::data::Pipeline>,
     position: f64,
     screen: (u32, u32),
     (now, paused): (Instant, bool),
@@ -2813,7 +2821,7 @@ fn ui_frame(
                 shown_subtitle,
                 lang,
             ),
-            info: facts.map_or(Vec::new(), |f| rpv::ui::data::info_rows(f, lang)),
+            info,
             settings: None,
             next: None,
             home: None,
@@ -3132,7 +3140,7 @@ impl ApplicationHandler for App {
                     }
                 } else if let Some(action) = key_action(
                     event.logical_key.as_ref(),
-                    self.ui.panel != rpv::ui::Panel::None,
+                    self.ui.panel,
                     self.ui.next.is_some(),
                 ) {
                     self.key(el, action);
@@ -3545,7 +3553,10 @@ mod subtitle_clock_tests {
             assert_eq!(key(other), None);
         }
         // While playing, `o` still does nothing.
-        assert_eq!(key_action(Key::Character("o"), false, false), None);
+        assert_eq!(
+            key_action(Key::Character("o"), rpv::ui::Panel::None, false),
+            None
+        );
     }
     #[test]
     fn hdr_is_explicit_and_implies_the_float_pipeline_without_enabling_deband() {
@@ -3681,7 +3692,7 @@ mod subtitle_clock_tests {
     fn mpv_keys_keep_their_meaning_and_the_panels_get_tab_and_i() {
         use KeyAction::*;
         use rpv::ui::Panel as P;
-        let k = |key: Key<&str>| key_action(key, false, false);
+        let k = |key: Key<&str>| key_action(key, rpv::ui::Panel::None, false);
         let named = |n| Key::Named(n);
         let ch = Key::Character;
         // The mpv keys the player already had.
@@ -3708,24 +3719,45 @@ mod subtitle_clock_tests {
         assert_eq!(k(ch("I")), Some(Panel(P::Info)));
         assert_eq!(k(ch("i")), Some(Panel(P::Info)));
         assert_eq!(
-            key_action(named(NamedKey::Escape), true, false),
+            key_action(named(NamedKey::Escape), rpv::ui::Panel::Tracks, false),
             Some(ClosePanel)
         );
-        assert_eq!(key_action(ch("q"), true, false), Some(Quit));
+        assert_eq!(
+            key_action(ch("q"), rpv::ui::Panel::Tracks, false),
+            Some(Quit)
+        );
         // An open panel takes the up and down arrows to scroll; left and right still seek.
-        assert_eq!(key_action(named(NamedKey::ArrowDown), true, false), Some(Scroll(1)));
-        assert_eq!(key_action(named(NamedKey::ArrowUp), true, false), Some(Scroll(-1)));
-        assert_eq!(key_action(named(NamedKey::ArrowLeft), true, false), Some(Seek(-5)));
+        assert_eq!(
+            key_action(named(NamedKey::ArrowDown), rpv::ui::Panel::Tracks, false),
+            Some(Scroll(1))
+        );
+        assert_eq!(
+            key_action(named(NamedKey::ArrowUp), rpv::ui::Panel::Tracks, false),
+            Some(Scroll(-1))
+        );
+        assert_eq!(
+            key_action(named(NamedKey::ArrowLeft), rpv::ui::Panel::Tracks, false),
+            Some(Seek(-5))
+        );
+        // The stats overlay leaves the arrows seeking; Esc still closes it.
+        assert_eq!(
+            key_action(named(NamedKey::ArrowDown), rpv::ui::Panel::Info, false),
+            Some(Seek(-60))
+        );
+        assert_eq!(
+            key_action(named(NamedKey::Escape), rpv::ui::Panel::Info, false),
+            Some(ClosePanel)
+        );
         // Esc stops the countdown to the next episode, after a panel and before quitting.
         assert_eq!(
-            key_action(named(NamedKey::Escape), false, true),
+            key_action(named(NamedKey::Escape), rpv::ui::Panel::None, true),
             Some(CancelNext)
         );
         assert_eq!(
-            key_action(named(NamedKey::Escape), true, true),
+            key_action(named(NamedKey::Escape), rpv::ui::Panel::Tracks, true),
             Some(ClosePanel)
         );
-        assert_eq!(key_action(ch("q"), false, true), Some(Quit));
+        assert_eq!(key_action(ch("q"), rpv::ui::Panel::None, true), Some(Quit));
         assert_eq!(k(ch("x")), None);
     }
     #[test]

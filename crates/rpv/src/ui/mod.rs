@@ -13,8 +13,8 @@ mod panels;
 pub mod text;
 
 pub use data::{
-    Chapter, ClockTime, Countdown, HomeView, InfoRow, LanguageChoice, LooksPage, NameEdit,
-    NextUp, Notice, Panel, Recent, SettingsView, TrackItem, UiData, UiState,
+    Chapter, ClockTime, Countdown, HomeView, LanguageChoice, LooksPage, NameEdit, NextUp, Notice,
+    Panel, Recent, SettingsView, TrackItem, UiData, UiState,
 };
 pub use draw::Fonts;
 pub use episode::Episode;
@@ -243,44 +243,35 @@ impl Screen {
                     active: false,
                 },
             ],
-            info: if self == Screen::Info {
-                data::info_rows(
-                    &data::MediaFacts {
-                        file_name: "Bokurano 18 - Realidade.mkv".into(),
-                        container: None,
-                        size_bytes: Some(524 * 1024 * 1024),
-                        duration: Some(1397.0),
-                        video: Some(data::VideoFacts {
-                            codec: "H.264 High 10".into(),
-                            width: 1280,
-                            height: 720,
-                            frame_rate: Some(23.976),
-                            bits: None,
-                            color: None,
-                            hardware: Some(false),
-                        }),
-                        audio: Some(data::AudioFacts {
-                            codec: "AC-3".into(),
-                            channels: 2,
-                            sample_rate: 48_000,
-                        }),
-                        subtitle: Some("ASS".into()),
-                        has_subtitles: true,
-                        screen: Some(data::ScreenFacts {
-                            width: 2560,
-                            height: 1440,
-                            refresh_hz: Some(165.0),
-                            hdr: false,
-                            missed: 0,
-                            pace: None,
-                            interp: None,
-                        }),
-                    },
-                    lang,
-                )
-            } else {
-                Vec::new()
-            },
+            // State 1 of the overlay's mock: everything working on a 1080p anime at 165 Hz.
+            info: (self == Screen::Info).then(|| {
+                let facts = data::MediaFacts {
+                    file_name: "Bokurano 18 - Realidade.mkv".into(),
+                    video: Some(data::VideoFacts {
+                        codec: "H.264".into(),
+                        width: 1920,
+                        height: 1080,
+                        frame_rate: Some(24000.0 / 1001.0),
+                        bits: Some(8),
+                        ..Default::default()
+                    }),
+                    screen: Some(data::ScreenFacts {
+                        width: 2560,
+                        height: 1440,
+                        refresh_hz: Some(165.0),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                };
+                let mut stats = crate::stats::Stats::default();
+                stats.interp_setting = crate::interp::Mode::Camera;
+                stats.interp = crate::interp::Mode::Camera;
+                stats.invented_per_s = 7;
+                stats.net = Some((crate::neural::Net::Restore1xAnime, [1920, 1080]));
+                stats.net_ms = Some(3.7);
+                stats.net_ms_recent = [3.7, 3.7, 3.8, 3.6, 3.7].into();
+                data::pipeline(&facts, &stats, false, lang)
+            }),
             settings: self.settings_shown().then(|| {
                 // The mockup's choices: Japanese audio first, Portuguese subtitles, image
                 // quality and debanding on, medium subtitles at the bottom.
