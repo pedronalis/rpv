@@ -379,8 +379,10 @@ impl Gpu {
         overlay: Option<&[u32]>,
         allow_gentle_cleanup: bool,
     ) -> Res<Vec<Row>> {
+        let hold = std::mem::take(&mut self.hold_still);
+        self.still = false;
         if self.quality_enabled {
-            return self.draw_quality(frame, overlay, allow_gentle_cleanup);
+            return self.draw_quality(frame, overlay, allow_gentle_cleanup, hold);
         }
         // Retained leases, descriptors and uploads can change only after all graphics readers finish.
         unsafe {
@@ -431,6 +433,11 @@ impl Gpu {
                 .unwrap()
                 .visible,
         );
+        // Held and unchanged: the screen already shows this picture.
+        if hold && !upload && !compose && !self.must_present && !self.paired_engaged() {
+            self.still = true;
+            return Ok(vec![]);
+        }
         let cpu = if upload {
             match frame {
                 Frame::Cpu(f) => Some(Upload::new(f)?),

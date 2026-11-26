@@ -515,6 +515,11 @@ impl Scheduler {
     pub fn refresh_due(&self) -> bool {
         self.ready.is_some() && self.ready == self.shown
     }
+    /// No run in flight and nothing to draw again: the refreshes have no slice to carry, and
+    /// `next` (the decoded frame after the one shown, if any) would not start one.
+    pub fn idle(&self, next: Option<u64>) -> bool {
+        self.run.is_none() && !self.refresh_due() && next.is_none_or(|id| !self.wants(id))
+    }
 }
 
 // "rife2x": RIFE alone on the file's own frames. The invented picture leaves the engine once, into
@@ -1645,6 +1650,32 @@ mod tests {
         // counted late once and never also done; nothing more runs
         assert_eq!(s.counts(), (0, 1));
         assert!(s.step().is_none());
+    }
+
+    #[test]
+    fn a_paused_frame_is_idle_only_once_its_run_and_the_next_frames_run_are_done() {
+        let mut s = Scheduler::new(vec![0..1, 1..2]);
+        s.show(1, false, 0, 0);
+        drive(&mut s, 2);
+        s.completed();
+        // Paused on 2 with its own run half done: the slices need the refreshes.
+        assert_eq!(s.show(2, true, 0, 0), Shown::Classic);
+        assert!(!s.idle(None));
+        assert_eq!(s.step().unwrap().steps, 1..2);
+        assert!(!s.idle(None), "a slice in flight");
+        s.completed();
+        assert!(!s.idle(None), "finished: drawn once more");
+        assert_eq!(s.show(2, true, 0, 0), Shown::Network);
+        // Frame 3 is decoded: its run starts ahead, and only its end is idle.
+        assert!(s.idle(None));
+        assert!(!s.idle(Some(3)));
+        drive(&mut s, 3);
+        assert!(!s.idle(Some(3)));
+        s.step();
+        s.completed();
+        assert!(s.idle(Some(3)), "the next frame's output waits, nothing runs");
+        assert_eq!(s.show(2, true, 0, 0), Shown::Network);
+        assert!(s.idle(Some(3)));
     }
 
     /// The refresh period of the tests' clock, in nanoseconds.

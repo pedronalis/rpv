@@ -124,6 +124,13 @@ pub struct Gpu {
     subtitle_degraded_frames: u64,
     subtitle_dropped_images: u64,
     pub overlay_dirty: bool,
+    /// For the next `draw_video` only: the picture is held (paused, past the preroll) and nothing
+    /// the caller renders elsewhere is pending, so an unchanged picture is not presented again.
+    pub hold_still: bool,
+    /// The last `draw_video` presented nothing: the screen already shows its picture.
+    pub still: bool,
+    /// The swapchain's images may not show the current picture (a new swapchain, an expose).
+    must_present: bool,
     /// The overlay words changed since the last upload (see [`Gpu::overlay_changed`]).
     osd_changed: bool,
     /// Overlay uploads, for `--log-timing`.
@@ -510,6 +517,9 @@ impl Gpu {
             subtitle_degraded_frames: 0,
             subtitle_dropped_images: 0,
             overlay_dirty: true,
+            hold_still: false,
+            still: false,
+            must_present: true,
             osd_changed: true,
             osd_uploads: Default::default(),
             video_pts: None,
@@ -604,6 +614,7 @@ impl Gpu {
         Ok(())
     }
     fn recreate(&mut self, width: u32, height: u32) -> Res<()> {
+        self.must_present = true;
         self.wait_idle()?;
         let info = vk::PhysicalDeviceSurfaceInfo2KHR::default().surface(self.surface);
         let mut c_id2 = vk::SurfaceCapabilitiesPresentId2KHR::default();
@@ -1034,7 +1045,12 @@ impl Gpu {
             .insert(self.present_id + 1, (pts_us, target, audio_ns, paused));
     }
 
+    /// The window was shown again or rescaled: the next picture is presented even if unchanged.
+    pub fn expose(&mut self) {
+        self.must_present = true;
+    }
     fn present(&mut self, index: u32) -> Res<Vec<Row>> {
+        self.must_present = false;
         self.present_id += 1;
         let ids = [self.present_id];
         let waits = [self.sc.render_done[index as usize]];

@@ -448,8 +448,31 @@ impl PaceClock {
     }
 }
 
+/// When a loop holding a still picture (one that presented nothing) draws next: `None` now, else
+/// the instant to look again. A window event draws at once; with no still picture the loop draws
+/// every refresh.
+pub fn still_wait(
+    still_until: Option<std::time::Instant>,
+    woken: bool,
+    now: std::time::Instant,
+) -> Option<std::time::Instant> {
+    still_until.filter(|&t| !woken && now < t)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_still_picture_waits_for_an_event_or_its_poll_and_a_moving_one_never_waits() {
+        use super::still_wait;
+        let now = std::time::Instant::now();
+        let later = now + std::time::Duration::from_millis(50);
+        assert_eq!(still_wait(None, false, now), None);
+        assert_eq!(still_wait(Some(later), false, now), Some(later));
+        assert_eq!(still_wait(Some(later), true, now), None);
+        assert_eq!(still_wait(Some(now), false, now), None);
+        assert_eq!(still_wait(Some(later), false, later), None);
+    }
+
     use super::*;
 
     #[test]

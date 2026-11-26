@@ -1939,6 +1939,24 @@ impl Gpu {
         }
         Ok(())
     }
+    /// No network work that needs the refreshes: no slice run or slice in flight, no frame waiting
+    /// to start one, no plan being made, no paired interpolation engaged.
+    fn neural_idle(&self) -> bool {
+        let n = &self.quality_neural;
+        let next = n.next.as_ref().map(|next| next.id);
+        self.quality
+            .as_ref()
+            .and_then(|q| q.slicer.as_ref())
+            .is_none_or(|s| s.idle(next))
+            && n.slices.as_ref().is_none_or(|s| s.pending.is_none())
+            && n.job.is_none()
+            && n.paired_job.is_none()
+            && n.want.is_none()
+            && !self.paired_engaged()
+    }
+    pub(super) fn paired_engaged(&self) -> bool {
+        self.quality_neural.paired.as_ref().is_some_and(|p| p.engaged)
+    }
     /// Starts the network on the prepared next frame when the scheduler wants one: its planes go
     /// to the next frame's own upload (or its views are bound), once. A GPU frame whose decode
     /// has not completed waits for a later refresh; presentation never waits for it.
@@ -2071,6 +2089,7 @@ impl Gpu {
         frame: &Frame,
         overlay: Option<&[u32]>,
         allow_gentle_cleanup: bool,
+        hold: bool,
     ) -> Res<Vec<Row>> {
         unsafe {
             self.device.wait_for_fences(&self.fences, true, u64::MAX)?;
@@ -2357,6 +2376,12 @@ impl Gpu {
         }
         self.neural_pump(&key);
         self.start_ahead();
+        // Held and unchanged with no network work riding on the refreshes: the screen already
+        // shows this picture. The workers above are still polled on every call.
+        if hold && !redraw && !self.must_present && self.neural_idle() {
+            self.still = true;
+            return Ok(vec![]);
+        }
         self.upload_osd(overlay)?;
         self.overlay_dirty = false;
         let f = self.frame;

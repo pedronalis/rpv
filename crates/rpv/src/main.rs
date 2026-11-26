@@ -7,7 +7,7 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, EventLoop};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{Fullscreen, Window, WindowId};
 
@@ -360,6 +360,13 @@ struct App {
     /// each, and drops them one event each.
     hovered: Option<Vec<std::path::PathBuf>>,
     error: Option<String>,
+    /// The last frame presented nothing (a held picture, unchanged): when to look again.
+    still_until: Option<Instant>,
+    /// A window event arrived since the last frame.
+    woken: bool,
+    /// The redraw winit delivers next was asked for by the loop; one it did not ask for is an
+    /// expose, which presents even an unchanged picture.
+    asked_redraw: bool,
 }
 
 /// The start screen: the files left unfinished, newest first. Their episode totals and
@@ -518,6 +525,9 @@ const WHEEL_NOTCH_PX: f64 = 40.0;
 const PANEL_STEP_PX: f32 = 64.0;
 /// Time a present needs from queueing to the compositor under VRR (render and commit).
 const VRR_LEAD_NS: u64 = 1_500_000;
+/// How often a loop holding a still picture looks for a change no window event announces (a
+/// worker's result, a notice running out, a paused seek's frame).
+const STILL_POLL: Duration = Duration::from_millis(50);
 
 /// What the interface shows of the open file that does not change while it plays.
 struct UiFile {
@@ -1854,6 +1864,7 @@ impl App {
             }
         }
         self.pace_screen = None;
+        gpu.still = false;
         let drawn = if let Some(media) = self.playback.as_mut() {
             gpu.set_grain_model(media.grain_model().copied());
             gpu.set_scan_over(media.scan_over());
@@ -2347,6 +2358,14 @@ impl App {
                     }
                 }
                 gpu.set_next_frame(media.upcoming().next());
+                // A held picture whose overlay and subtitles are what was asked for need not be
+                // presented again while nothing changes; anything still rendering keeps drawing.
+                gpu.hold_still = self.paused
+                    && !self.preroll
+                    && self.subtitle_ready
+                    && key == self.overlay_key
+                    && self.opts.ui_test.is_none()
+                    && self.opts.dump_frame.is_none();
                 // Warm the graphics path while the media clock is still stopped.
                 let warmup = [1u32, 1, 0, 0, 1, 1, 0, 0, 0, 1];
                 let presentation_start = Instant::now();
@@ -2474,6 +2493,7 @@ impl App {
         {
             return self.fail(el, e);
         }
+        self.still_until = gpu.still.then(|| Instant::now() + STILL_POLL);
         let took = t0.elapsed();
         if self.opts.log_timing.is_some() && took > Duration::from_millis(50) {
             // Separate media work from presentation before attributing a stall to the driver.
@@ -2948,6 +2968,8 @@ impl ApplicationHandler for App {
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+        // Any event may change what the screen shows: the next frame draws at once.
+        self.woken |= !matches!(event, WindowEvent::RedrawRequested);
         match event {
             WindowEvent::CloseRequested => el.exit(),
             WindowEvent::CursorMoved { position, .. } => {
@@ -3074,7 +3096,19 @@ impl ApplicationHandler for App {
                     self.key(el, action);
                 }
             }
-            WindowEvent::RedrawRequested => self.frame(el),
+            WindowEvent::RedrawRequested => {
+                if !std::mem::take(&mut self.asked_redraw)
+                    && let Some(gpu) = &mut self.gpu
+                {
+                    gpu.expose();
+                }
+                self.frame(el)
+            }
+            WindowEvent::Occluded(false) | WindowEvent::ScaleFactorChanged { .. } => {
+                if let Some(gpu) = &mut self.gpu {
+                    gpu.expose();
+                }
+            }
             WindowEvent::HoveredFile(path) => {
                 let hovered = self.hovered.get_or_insert_default();
                 hovered.push(path);
@@ -3101,7 +3135,7 @@ impl ApplicationHandler for App {
         }
     }
 
-    fn about_to_wait(&mut self, _: &ActiveEventLoop) {
+    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
         self.sync_ime();
         self.picked_file();
         #[cfg(all(unix, not(target_vendor = "apple")))]
@@ -3113,7 +3147,15 @@ impl ApplicationHandler for App {
             }
         }
         if let Some(w) = &self.window {
-            w.request_redraw();
+            let woken = std::mem::take(&mut self.woken);
+            match rpv::pacing::still_wait(self.still_until, woken, Instant::now()) {
+                Some(until) => el.set_control_flow(ControlFlow::WaitUntil(until)),
+                None => {
+                    el.set_control_flow(ControlFlow::Wait);
+                    self.asked_redraw = true;
+                    w.request_redraw();
+                }
+            }
         }
     }
 
@@ -3267,6 +3309,9 @@ fn main() -> ExitCode {
         started: None,
         bar_x: 0,
         error: None,
+        still_until: None,
+        woken: false,
+        asked_redraw: false,
     };
     if let Some(log) = app.log.as_mut()
         && let Err(e) = writeln!(log, "{}", timing::HEADER)
