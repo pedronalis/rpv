@@ -1,4 +1,48 @@
-# Resumo do run espreme rpv rodada 2 (2026-11-25), frente 1
+# Frente 2: pausado sem redesenhar (rodada 2, 2026-11-25) — encerrada, resolvida
+
+## Feito
+
+Pausado, o player parou de redesenhar a mesma imagem: 62 quadros/s caíram para 0, com a CPU do player de 2,2% para
+0,3% e a placa ocupada só pelo player de 9,5% para 0%. Tudo que muda a tela pausada continua aparecendo na hora: aviso
+de volume (aparece e some), painel, hover, seek pausado com quadro e legenda novos, legenda desligada e religada, saída
+da tela cheia e janela redimensionada. Tocando, nada mudou: nenhuma atualização perdida e o mesmo ritmo nos dois builds.
+Commit `6f39efe` (local, sem push). Linha `[frente 2]` na tabela de `~/.cache/espreme/rpv/20261125-r2/estado.md`;
+decisões 17 a 22 em `DECISOES_RUN.md`.
+
+Fontes de mudança da tela pausada (todas cobertas pela guarda, que compara no efeito):
+1. Eventos de janela (mouse, clique, roda, teclado, IME, arrastar arquivo, redimensionar, escala, foco, expor): todo
+   evento acorda o laço; redimensionar/escala recriam a cadeia de imagens e obrigam a apresentar; expor e
+   `Occluded(false)` obrigam a apresentar.
+2. Interface: barra (sempre visível pausado, como antes), hover, painéis, aviso de 1,5 s, contagem do próximo
+   episódio: entram na chave da interface; prazos pegos pelo despertar de 50 ms.
+3. Texto e interface renderizados em outra thread e legenda rica: enquanto pendentes, desenha como antes.
+4. Rede de restauração em fatias (rodada do quadro pausado, refresco, quadro seguinte adiantado), plano em outra
+   thread, rede de movimento em par: enquanto houver trabalho, apresenta como antes.
+5. Seek pausado, troca de faixa ou de modo, opções: mudam o quadro ou a chave.
+6. Primeiro quadro depois de pausar: a chave da interface muda (barra aparece).
+7. Sondados no laço (seletor de arquivo, arrastar, IME): rodam a cada despertar.
+8. Cadeia de imagens recriada (fora de data, HDR, tamanho): obriga a apresentar.
+9. Pré-rolagem (abertura), tocando, teste de interface e dump de quadro: nunca segura.
+
+## Como verificar
+
+- Medida: `~/.cache/espreme/rpv/20261125-r2/harness/parado.sh <J1p|P0> <clipe> <saída.json>` dentro do isolado
+  (`hypr-isolado up 1920x1080 --out $R/isolado --bind $R`); resultados em `parado/s1-3-*.json`.
+- Prova visual: `harness/prova.sh <tag>`; capturas lado a lado (novo à esquerda, antigo à direita) em `prova/cmp/` e
+  `prova/c1.png`, `c2.png`, `c3.png`; contagem de apresentações por passo impressa pelo script.
+- Testes: `python3 scripts/cpu-proof-guard.py --heavy -- cargo test -p rpv --lib` (498 + 1 oscilante de relógio de
+  áudio, decisão 21); os novos: `a_paused_frame_is_idle_only_once…` e `a_still_picture_waits…`.
+
+## Ficou
+
+- Pausado a barra não some sozinha (comportamento de antes, decisão 18).
+- Watt da placa inteira não isolável com a área de trabalho do Pedro na mesma placa (decisão 19).
+
+## Próximo pedaço
+
+Nada: frente 2 encerrada. Não repetir: medir só a placa inteira (ruidosa); `hypr-isolado key` sem `-k`.
+
+# Frente 1 (encerrada)
 
 Queixa: as redes de restauração pesam na placa do testador do Pedro. Branch `espreme2/2026-11-25` (worktree
 `~/dev/worktrees/rpv-espreme2-20261125`), base `1b53650` (contém `e3a2f14`, instalado). Estado da skill:
