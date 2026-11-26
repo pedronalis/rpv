@@ -178,6 +178,8 @@ pub trait Invented {
     ) -> Option<GpuFrame>;
 }
 
+type MotionBuild = std::thread::JoinHandle<rpv_core::Result<Motion>>;
+
 #[derive(Default)]
 pub struct Interp {
     pub mode: Mode,
@@ -185,7 +187,10 @@ pub struct Interp {
     /// RIFE invented, never `Motion::synth`.
     pub rife2x: bool,
     motion: Option<Motion>,
-    /// The device `motion` was built on.
+    /// The engine being built on another thread for a size: its shaders compile while the first
+    /// picture's do. Nothing is interpolated until it is in.
+    building: Option<(MotionBuild, (u32, u32))>,
+    /// The device `motion` (or the one being built) was built on.
     device: Option<Arc<DeviceContext>>,
     size: (u32, u32),
     /// The engine could not start on this device or failed; holds until the next file.
@@ -218,13 +223,18 @@ pub struct Interp {
     blend_failed: bool,
 }
 
+impl Drop for Interp {
+    fn drop(&mut self) {
+        self.drop_building();
+    }
+}
+
 impl Interp {
     pub fn new(mode: Mode) -> Self {
-        Self {
-            mode,
-            no_blend: std::env::var_os("RPV_BLEND").is_some_and(|v| v == "0"),
-            ..Default::default()
-        }
+        let mut interp = Self::default();
+        interp.mode = mode;
+        interp.no_blend = std::env::var_os("RPV_BLEND").is_some_and(|v| v == "0");
+        interp
     }
     /// What the information panel tells: nothing while off. `quality`: the image graph draws,
     /// the only path in-between pictures are built for.
@@ -258,9 +268,44 @@ impl Interp {
     /// one draws (the driver's window code dies when an old instance goes later).
     pub fn release(&mut self) {
         self.device = None;
+        self.drop_building();
         if self.motion.take().is_some() {
             self.reset();
         }
+    }
+
+    /// Waits for the engine being built and drops it: its thread holds the device.
+    fn drop_building(&mut self) {
+        if let Some((build, _)) = self.building.take() {
+            let _ = build.join();
+        }
+    }
+    /// Takes in the engine built on another thread once it is done (`wait`: waits for it).
+    fn collect(&mut self, wait: bool) -> rpv_core::Result<()> {
+        if !self
+            .building
+            .as_ref()
+            .is_some_and(|(build, _)| wait || build.is_finished())
+        {
+            return Ok(());
+        }
+        let (build, size) = self.building.take().unwrap();
+        let motion = build
+            .join()
+            .map_err(|_| rpv_core::Error::Invalid("motion engine build panicked".into()))??;
+        self.motion = Some(motion);
+        self.size = size;
+        self.reset();
+        Ok(())
+    }
+    /// [`Interp::collect`] for a picture that needs the engine now; a failure turns it off.
+    fn collect_now(&mut self) -> Option<()> {
+        if let Err(e) = self.collect(true) {
+            eprintln!("rpv: interpolação desligada: {e}");
+            self.unavailable = true;
+            return None;
+        }
+        Some(())
     }
 
     /// The motion engine, for the copy of RIFE's output into one of its pool frames.
@@ -447,6 +492,7 @@ impl Interp {
         let Some(Frame::Cpu(current)) = &media.current else {
             return None;
         };
+        self.collect_now()?;
         let motion = self.motion.as_mut()?;
         copy_of(&mut self.copies, current.identity(), || motion.upload(current)).ok()
     }
@@ -457,6 +503,7 @@ impl Interp {
         match frame {
             Frame::Gpu(g) => Some(g.clone()),
             Frame::Cpu(c) => {
+                self.collect_now()?;
                 let motion = self
                     .motion
                     .as_mut()
@@ -555,6 +602,7 @@ impl Interp {
     fn pump(&mut self, ctx: &Arc<DeviceContext>, media: &Playback) -> rpv_core::Result<()> {
         // A new device (image quality or deband changed): nothing of the old one is usable.
         if self.device.as_ref().is_some_and(|d| !Arc::ptr_eq(d, ctx)) {
+            self.drop_building();
             self.motion = None;
             self.device = None;
             self.reset();
@@ -614,6 +662,9 @@ impl Interp {
         };
         if self.motion.is_none() || self.size != size {
             self.motion = None;
+            if self.building.as_ref().is_some_and(|(_, s)| *s != size) {
+                self.drop_building();
+            }
             // The flow's quality level follows the time between source pictures.
             let times: Vec<i64> = media
                 .current
@@ -626,12 +677,20 @@ impl Interp {
                 [a, b] if b > a => (b - a) as u64,
                 _ => 41_708_333,
             };
-            let mut motion = Motion::new(ctx, size.0, size.1, source_ns)?;
-            motion.prepare_like(ten, model)?;
-            self.motion = Some(motion);
-            self.device = Some(ctx.clone());
-            self.size = size;
-            self.reset();
+            if self.building.is_none() {
+                let (device, decoded) = (ctx.clone(), model.map(GpuFrame::extent));
+                let build = std::thread::spawn(move || {
+                    let mut motion = Motion::new(&device, size.0, size.1, source_ns)?;
+                    motion.prepare(ten, decoded)?;
+                    Ok(motion)
+                });
+                self.building = Some((build, size));
+                self.device = Some(ctx.clone());
+            }
+            self.collect(false)?;
+            if self.motion.is_none() {
+                return Ok(());
+            }
             self.fed_ns = Some(ns);
         } else if let Some(motion) = self.motion.as_mut() {
             // Every frame fed, so every open and every change of frame source reaches it: a file
