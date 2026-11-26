@@ -2380,6 +2380,7 @@ impl Gpu {
         // shows this picture. The workers above are still polled on every call.
         if hold && !redraw && !self.must_present && self.neural_idle() {
             self.still = true;
+            self.missed.hold(self.present_id + 1);
             return Ok(vec![]);
         }
         self.upload_osd(overlay)?;

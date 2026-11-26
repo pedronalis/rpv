@@ -436,6 +436,7 @@ impl Gpu {
         // Held and unchanged: the screen already shows this picture.
         if hold && !upload && !compose && !self.must_present && !self.paired_engaged() {
             self.still = true;
+            self.missed.hold(self.present_id + 1);
             return Ok(vec![]);
         }
         let cpu = if upload {
