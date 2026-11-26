@@ -1,0 +1,243 @@
+//! What the stats overlay (`i`) reads each refresh: the interpolation and the restoration as they
+//! run, and why either is off.
+use crate::{
+    interp::{Kind, Mode},
+    neural::{FullOff, Net, NetOff},
+};
+use std::time::{Duration, Instant};
+
+/// Why the image graph does not draw the video (the compatibility renderer): no in-between
+/// pictures and no network either.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QualityOff {
+    /// `image-quality` is off in the settings.
+    Setting,
+    /// The device has no Vulkan Video decoding (or no timeline semaphores).
+    NoVideoDecode,
+    /// The device cannot draw into float images.
+    NoFloat,
+    /// The graph failed while playing: its error.
+    Failed(String),
+}
+
+/// Why the image graph is off when the device is made: none when it draws.
+pub fn quality_off(requested: bool, video_decode: bool, float_ok: bool) -> Option<QualityOff> {
+    if !requested {
+        Some(QualityOff::Setting)
+    } else if !video_decode {
+        Some(QualityOff::NoVideoDecode)
+    } else if !float_ok {
+        Some(QualityOff::NoFloat)
+    } else {
+        None
+    }
+}
+
+/// Why the interpolation that runs is not the setting.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InterpOff {
+    /// The setting is off.
+    Setting,
+    /// The image graph does not draw: in-between pictures are built only there.
+    Quality(QualityOff),
+    /// The motion engine could not start or failed: its error.
+    Engine(String),
+    /// The 2x network runs above 640x480 (image quality wins: `neural::interp_beside`).
+    Beside2x,
+    /// "all" on anime runs as the camera mode.
+    Full(FullOff),
+}
+
+/// Why the interpolation that runs is not `setting`, first reason first: the setting itself, the
+/// image graph, the motion engine, then what the GPU side decided this refresh (`applied`).
+pub fn interp_off(
+    setting: Mode,
+    quality: Option<&QualityOff>,
+    engine: Option<&str>,
+    applied: Option<&InterpOff>,
+) -> Option<InterpOff> {
+    if setting == Mode::Off {
+        Some(InterpOff::Setting)
+    } else if let Some(q) = quality {
+        Some(InterpOff::Quality(q.clone()))
+    } else if let Some(e) = engine {
+        Some(InterpOff::Engine(e.into()))
+    } else {
+        applied.cloned()
+    }
+}
+
+/// The snapshot the overlay draws, filled each refresh by the player and its GPU side.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Stats {
+    pub interp_setting: Mode,
+    /// The mode that runs (`Off` when none does) and whether it is "rife2x".
+    pub interp: Mode,
+    pub rife2x: bool,
+    pub interp_off: Option<InterpOff>,
+    /// The motion engine is being built: nothing is invented yet.
+    pub interp_preparing: bool,
+    /// In-between pictures shown, and pairs not ready at their instant (the real picture shown),
+    /// over the last whole second.
+    pub invented_per_s: u32,
+    pub late_per_s: u32,
+    /// Pairs not ready at their instant since the file opened.
+    pub late: u64,
+    /// Refreshes that showed no new picture since the file opened.
+    pub missed: u64,
+    pub quality_off: Option<QualityOff>,
+    /// The network chosen and the source extent it runs at, its plan ready or not.
+    pub net: Option<(Net, [u32; 2])>,
+    /// Why no network runs (or not yet); none while `net` runs.
+    pub net_off: Option<NetOff>,
+    /// The first network wanted, given up for this file (the 2x one before the 1x in its place).
+    pub net_skipped: Option<(Net, NetOff)>,
+    /// The network's measured cost per frame: the sum of its steps, measured when its plan was made.
+    pub net_ms: Option<f64>,
+    /// Frames whose network finished in time / were shown classic, over the last whole second,
+    /// and the late ones since the file opened.
+    pub net_done_per_s: u32,
+    pub net_late_per_s: u32,
+    pub net_late: u64,
+    window: Window,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Window {
+    start: Option<Instant>,
+    invented: u32,
+    late: u32,
+    /// The network's counts (done, late) when the window began.
+    net: Option<(u64, u64)>,
+}
+
+/// A window longer than this (a pause, a stall) is dropped instead of published.
+const WINDOW_MAX: Duration = Duration::from_millis(1500);
+
+impl Stats {
+    /// Counts one refresh that showed `kind` while playing (a held refresh is not counted), at
+    /// `now`, with the network's frame counts so far (done, late; any running total). Each whole
+    /// second publishes its rates.
+    pub fn count(&mut self, kind: Kind, now: Instant, net: (u64, u64)) {
+        let w = &mut self.window;
+        let start = *w.start.get_or_insert(now);
+        let base = *w.net.get_or_insert(net);
+        match kind {
+            Kind::Interp => w.invented += 1,
+            Kind::LatePair => {
+                w.late += 1;
+                self.late += 1;
+            }
+            _ => {}
+        }
+        let took = now.saturating_duration_since(start);
+        if took < Duration::from_secs(1) {
+            return;
+        }
+        if took <= WINDOW_MAX {
+            let rate = |n: u64| (n as f64 / took.as_secs_f64()).round() as u32;
+            let done = net.0.saturating_sub(base.0);
+            let late = net.1.saturating_sub(base.1);
+            self.invented_per_s = rate(u64::from(w.invented));
+            self.late_per_s = rate(u64::from(w.late));
+            self.net_done_per_s = rate(done);
+            self.net_late_per_s = rate(late);
+            self.net_late += late;
+        }
+        self.window = Window {
+            start: Some(now),
+            net: Some(net),
+            ..Window::default()
+        };
+    }
+    /// The snapshot without its counters, on one line: the log says it when it changes.
+    pub fn state(&self) -> String {
+        format!(
+            "interp {}->{}{} off={:?} preparing={} | image off={:?} | net {:?} off={:?} skipped={:?} ms={:?}",
+            self.interp_setting.name(),
+            self.interp.name(),
+            if self.rife2x { " (rife2x)" } else { "" },
+            self.interp_off,
+            self.interp_preparing,
+            self.quality_off,
+            self.net,
+            self.net_off,
+            self.net_skipped,
+            self.net_ms.map(|ms| (ms * 10.0).round() / 10.0),
+        )
+    }
+    /// A file was opened: every count starts over.
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_image_graph_is_off_for_its_first_missing_need() {
+        assert_eq!(quality_off(false, false, false), Some(QualityOff::Setting));
+        assert_eq!(
+            quality_off(true, false, true),
+            Some(QualityOff::NoVideoDecode)
+        );
+        assert_eq!(quality_off(true, true, false), Some(QualityOff::NoFloat));
+        assert_eq!(quality_off(true, true, true), None);
+    }
+
+    #[test]
+    fn the_interpolation_reason_takes_the_first_cause_in_the_chain() {
+        let q = QualityOff::NoVideoDecode;
+        let gpu = InterpOff::Beside2x;
+        // The setting off wins over everything after it.
+        assert_eq!(
+            interp_off(Mode::Off, Some(&q), Some("e"), Some(&gpu)),
+            Some(InterpOff::Setting)
+        );
+        assert_eq!(
+            interp_off(Mode::Camera, Some(&q), Some("e"), Some(&gpu)),
+            Some(InterpOff::Quality(q.clone()))
+        );
+        assert_eq!(
+            interp_off(Mode::Camera, None, Some("no flow"), Some(&gpu)),
+            Some(InterpOff::Engine("no flow".into()))
+        );
+        assert_eq!(interp_off(Mode::Camera, None, None, Some(&gpu)), Some(gpu));
+        let full = InterpOff::Full(FullOff::Restoration);
+        assert_eq!(interp_off(Mode::All, None, None, Some(&full)), Some(full));
+        assert_eq!(interp_off(Mode::All, None, None, None), None);
+    }
+
+    #[test]
+    fn each_whole_second_publishes_its_rates_and_a_pause_publishes_nothing() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut s = Stats::default();
+        // 165 refreshes in a second: 120 invented, 5 late pairs, 40 source pictures.
+        for i in 0..165u64 {
+            let kind = match i % 33 {
+                0 => Kind::LatePair,
+                n if n < 25 => Kind::Interp,
+                _ => Kind::Source,
+            };
+            s.count(kind, at(i * 1000 / 165), (i / 7, i / 80));
+        }
+        assert_eq!(
+            (s.invented_per_s, s.late_per_s),
+            (0, 0),
+            "not a whole second yet"
+        );
+        s.count(Kind::Source, at(1000), (24, 2));
+        assert_eq!(s.invented_per_s, 120);
+        assert_eq!((s.late_per_s, s.late), (5, 5));
+        assert_eq!((s.net_done_per_s, s.net_late_per_s, s.net_late), (24, 2, 2));
+        // A pause of three seconds: its window is dropped, the rates stay, the totals too.
+        s.count(Kind::Interp, at(4000), (24, 2));
+        assert_eq!((s.invented_per_s, s.late, s.net_late), (120, 5, 2));
+        // A new file starts over.
+        s.reset();
+        assert_eq!(s, Stats::default());
+    }
+}

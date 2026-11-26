@@ -2,7 +2,9 @@
 use super::*;
 use rpv::{
     image_quality::{self, Cache, Key},
-    neural::{self, Choice, Content, ContentLatch, Net, NeuralKey, Situation, StrengthLatch},
+    neural::{
+        self, Choice, Content, ContentLatch, Net, NetOff, NeuralKey, Situation, StrengthLatch,
+    },
     neural_slices::{self, PairedScheduler, PairedStep, Scheduler, Shown},
     plan_cost,
     playback::Frame,
@@ -56,11 +58,16 @@ pub(super) struct NeuralState {
     models: Option<Arc<std::sync::OnceLock<neural::Models>>>,
     /// Whether the int8 path works on this device; checked the first time a network is wanted.
     device_ok: Option<bool>,
-    /// Networks the memory budget refused at a source extent.
-    refused: Vec<(Net, [u32; 2])>,
+    /// Networks the memory budget refused at a source extent, with why.
+    refused: Vec<(Net, [u32; 2], NetOff)>,
     /// Networks too slow for this file's frame rate (a step above the slice, or late three frames
     /// in a row): refused until the file changes. More slices than a frame gets draws is `fit`.
-    slow: Vec<(Net, [u32; 2])>,
+    slow: Vec<(Net, [u32; 2], NetOff)>,
+    /// Why the last decision runs no network (or not yet): none while one runs.
+    off: Option<NetOff>,
+    /// The first network the last decision wanted, given up for this file, and why (the 2x one
+    /// before the 1x anime network that runs in its place).
+    skipped: Option<(Net, NetOff)>,
     /// The file's compression strength as the decision sees it, latched.
     strength: StrengthLatch,
     /// The scan's verdict on the file, latched: unknown until it answers, then it stays.
@@ -100,7 +107,12 @@ pub(super) struct NeuralState {
     paired_job: Option<PairedJob>,
     paired_size: Option<[u32; 2]>,
     paired_tried: bool,
-    paired_refused: bool,
+    /// The paired plan is refused for this file and frame size: its `rife2x off` reason.
+    paired_refused: Option<String>,
+    /// The paired plan could not be built: no models directory or no RIFE manifest.
+    paired_missing: Option<String>,
+    /// Why the mode the last `paired_mode` applied is not the setting.
+    pub(super) mode_off: Option<rpv::stats::InterpOff>,
     /// This file's `rife2x off` line for a reason of the file (content, HDR, size) was printed.
     paired_said: bool,
     /// This file's `rife2x plan` line was printed.
@@ -443,6 +455,8 @@ impl NeuralState {
             device_ok: None,
             refused: vec![],
             slow: vec![],
+            off: None,
+            skipped: None,
             strength: StrengthLatch::default(),
             content: ContentLatch::default(),
             plans: None,
@@ -463,7 +477,9 @@ impl NeuralState {
             paired_job: None,
             paired_size: None,
             paired_tried: false,
-            paired_refused: false,
+            paired_refused: None,
+            paired_missing: None,
+            mode_off: None,
             paired_said: false,
             paired_announced: false,
             restoration: None,
@@ -746,8 +762,9 @@ impl Gpu {
         let job = self.quality_neural.job.take().unwrap();
         let _ = job.thread.join();
         let refuse = |me: &mut Self, message: String| {
+            let why = NetOff::Failed(off_text(&message));
             neural::say_once(message);
-            me.quality_neural.refused.push((job.net, job.extent));
+            me.quality_neural.refused.push((job.net, job.extent, why));
         };
         let Some(done) = got else {
             refuse(self, "network off, the plan worker failed".into());
@@ -765,7 +782,8 @@ impl Gpu {
                     neural::say_once(format!(
                         "network off, a step of {big:.2} ms is above the {budget} ms slice"
                     ));
-                    self.quality_neural.slow.push((job.net, job.extent));
+                    let why = NetOff::StepAboveSlice(*big, budget);
+                    self.quality_neural.slow.push((job.net, job.extent, why));
                     // Costs that came from the cache and made the plan unusable: measure next time.
                     if let Some(path) = &done.cost_entry {
                         plan_cost::remove(path);
@@ -866,8 +884,10 @@ impl Gpu {
                 });
             }
             Err(e) => {
-                neural::say_once(format!("network off, no thread for the plan: {e}"));
-                self.quality_neural.refused.push((net, extent));
+                let message = format!("network off, no thread for the plan: {e}");
+                let why = NetOff::Failed(off_text(&message));
+                neural::say_once(message);
+                self.quality_neural.refused.push((net, extent, why));
             }
         }
     }
@@ -936,18 +956,25 @@ impl Gpu {
     fn neural_net_decided(&mut self, key: &Key, loss: f64) -> Option<bool> {
         self.quality_neural.restoration_net = None;
         self.quality_neural.decided = None;
+        self.quality_neural.skipped = None;
         if self.quality_options.neural == NeuralKey::Off {
+            self.quality_neural.off = Some(NetOff::Setting);
             return Some(false);
         }
         self.quality_neural.want = None;
         self.neural_poll();
         // No loader: no network for this file; a loader still loading: not decided yet.
         let Some(loader) = self.quality_neural.models.as_ref() else {
+            self.quality_neural.off = Some(NetOff::NoModels);
             return Some(false);
         };
-        let models = loader.get()?.available();
+        let Some(loaded) = loader.get() else {
+            self.quality_neural.off = Some(NetOff::Loading);
+            return None;
+        };
+        let models = loaded.available();
         let s = key.settings.source;
-        let choice = neural::decide(&Situation {
+        let situation = Situation {
             key: self.quality_options.neural,
             detected: self.quality_neural.content.update(self.quality_content),
             source: s.visible,
@@ -956,7 +983,8 @@ impl Gpu {
             strength: self.quality_neural.strength.update(loss),
             models,
             memory_ok: true,
-        });
+        };
+        let choice = neural::decide(&situation);
         // The 2x network first for what it serves; where it is refused, the 1x anime network
         // (contract: 1x for anime always).
         let mut candidates = match choice {
@@ -969,7 +997,10 @@ impl Gpu {
                 }
                 v
             }
-            _ => return Some(false),
+            _ => {
+                self.quality_neural.off = neural::decide_off(&situation);
+                return Some(false);
+            }
         };
         // A candidate with no cut that fits the draws a frame gets, at any budget under the
         // ceiling ([`neural_slices::restoration_cut`]), would show some frames classic: skipped
@@ -1008,10 +1039,36 @@ impl Gpu {
             // The 2x picture did not fit before for this geometry: this file takes the classic path.
             (net == Net::Restore2xAnime
                 && me.quality_edge_blocked == Some((s.visible, key.settings.canvas)))
-                || me.quality_neural.refused.contains(&(net, s.extent))
-                || me.quality_neural.slow.contains(&(net, s.extent))
+                || me
+                    .quality_neural
+                    .refused
+                    .iter()
+                    .any(|r| (r.0, r.1) == (net, s.extent))
+                || me
+                    .quality_neural
+                    .slow
+                    .iter()
+                    .any(|r| (r.0, r.1) == (net, s.extent))
                 || unfit.contains(&net)
         };
+        // Why a blocked candidate is: its refusal, else no cut fits, else the 2x picture's room.
+        let why = |me: &Self, net: Net| {
+            let n = &me.quality_neural;
+            match n
+                .refused
+                .iter()
+                .chain(&n.slow)
+                .find(|r| (r.0, r.1) == (net, s.extent))
+            {
+                Some(r) => r.2.clone(),
+                None if unfit.contains(&net) => NetOff::TooFewDraws,
+                None => NetOff::NoRoom,
+            }
+        };
+        // The first choice given up for the file, kept beside the network that runs in its place.
+        let (first, last) = (candidates[0], candidates[candidates.len() - 1]);
+        let first_off = blocked(self, first).then(|| why(self, first));
+        let last_off = blocked(self, last).then(|| why(self, last));
         for net in &candidates {
             if blocked(self, *net) {
                 // Its plan, if any, goes with the pipeline that is about to be replaced.
@@ -1022,7 +1079,12 @@ impl Gpu {
             }
         }
         candidates.retain(|n| !blocked(self, *n));
+        // One candidate, refused: its reason is `off`, not a skip.
+        if first != last || !candidates.is_empty() {
+            self.quality_neural.skipped = first_off.map(|w| (first, w));
+        }
         let Some(&net) = candidates.first() else {
+            self.quality_neural.off = last_off;
             return Some(false);
         };
         if self.quality_neural.device_ok.is_none()
@@ -1032,6 +1094,13 @@ impl Gpu {
             self.quality_neural.device_ok = Some(false);
         }
         if self.quality_neural.device_ok == Some(false) {
+            // No int8 path at all, or the worker's self-test of it failed.
+            self.quality_neural.off =
+                Some(if self.decode_context.is_none() || !self.quality_int8 {
+                    NetOff::NoInt8
+                } else {
+                    NetOff::Failed("the device failed the network's self-test".into())
+                });
             return Some(false);
         }
         if let Some((n, e, _)) = &self.quality_neural.plans
@@ -1039,8 +1108,10 @@ impl Gpu {
         {
             self.quality_neural.restoration_net = Some(net);
             self.quality_neural.decided = Some((net, s.extent));
+            self.quality_neural.off = None;
             return Some(true);
         }
+        self.quality_neural.off = Some(NetOff::Preparing);
         self.quality_neural.want = Some((net, s.extent));
         self.quality_neural.decided = Some((net, s.extent));
         Some(true)
@@ -1057,7 +1128,8 @@ impl Gpu {
         self.quality_neural.strength.reset();
         self.quality_neural.content.reset();
         self.quality_neural.paired_tried = false;
-        self.quality_neural.paired_refused = false;
+        self.quality_neural.paired_refused = None;
+        self.quality_neural.paired_missing = None;
         self.quality_neural.paired_said = false;
         self.quality_neural.paired_announced = false;
         self.quality_neural.restoration = None;
@@ -1068,6 +1140,40 @@ impl Gpu {
         self.quality_neural.decided = None;
         // A plan of the next file's size is kept; the old file's run state is not.
         self.paired_event(neural_slices::PairedEvent::Seek);
+    }
+    /// The GPU side of the stats overlay: why the image graph is off, the restoration network and
+    /// why none runs, and the missed refreshes.
+    pub fn fill_stats(&self, s: &mut rpv::stats::Stats) {
+        let n = &self.quality_neural;
+        s.quality_off = self.quality_off.clone();
+        s.missed = self.missed.count();
+        if !self.quality_enabled {
+            // `quality_off` says it for both.
+            (s.net, s.net_off, s.net_skipped, s.net_ms) = (None, None, None, None);
+            return;
+        }
+        // The network is in the pipeline once the draw after its decision rebuilt it.
+        let running = n.off.is_none() && self.quality.as_ref().is_some_and(|q| q.slicer.is_some());
+        s.net = n.decided;
+        s.net_skipped = n.skipped.clone();
+        s.net_off = match &n.off {
+            None if !running => Some(NetOff::Preparing),
+            off => off.clone(),
+        };
+        s.net_ms = match &n.plans {
+            Some((net, extent, _)) if running && n.decided == Some((*net, *extent)) => {
+                Some(n.costs.iter().sum::<f64>()).filter(|ms| *ms > 0.0)
+            }
+            _ => None,
+        };
+    }
+    /// Why the interpolation mode the last `paired_mode` applied is not the setting.
+    pub fn interp_mode_off(&self) -> Option<&rpv::stats::InterpOff> {
+        self.quality_neural.mode_off.as_ref()
+    }
+    /// Why the image graph does not draw.
+    pub fn quality_off(&self) -> Option<&rpv::stats::QualityOff> {
+        self.quality_off.as_ref()
     }
     /// Frames whose network finished in time, and frames shown with the classic picture instead.
     pub fn neural_counts(&self) -> (u64, u64) {
@@ -1264,11 +1370,30 @@ impl Gpu {
         hdr: bool,
         frame: &Frame,
     ) -> (rpv::interp::Mode, bool) {
-        // Every classic answer, early returns included, goes through the network's cut.
-        match self.paired_mode_of(setting, hdr, frame) {
-            (m, false) => (neural::interp_beside(self.quality_neural.decided, m), false),
-            rife2x => rife2x,
+        use rpv::stats::InterpOff;
+        let (mode, rife2x) = self.paired_mode_of(setting, hdr, frame);
+        let n = &mut self.quality_neural;
+        if rife2x {
+            n.mode_off = None;
+            return (mode, true);
         }
+        // Every classic answer, early returns included, goes through the network's cut, and says
+        // why it is not the setting.
+        let beside = neural::interp_beside(n.decided, mode);
+        n.mode_off = if beside != mode {
+            Some(InterpOff::Beside2x)
+        } else {
+            neural::full_off(
+                setting,
+                hdr,
+                neural::Effective::Classic(mode),
+                neural::rife2x_beside(n.restoration),
+                n.paired_refused.as_deref(),
+                n.paired_missing.as_deref(),
+            )
+            .map(InterpOff::Full)
+        };
+        (beside, false)
     }
     fn paired_mode_of(
         &mut self,
@@ -1284,7 +1409,8 @@ impl Gpu {
         if self.quality_neural.paired_size != size {
             self.quality_neural.paired_size = size;
             self.quality_neural.paired_tried = false;
-            self.quality_neural.paired_refused = false;
+            self.quality_neural.paired_refused = None;
+            self.quality_neural.paired_missing = None;
             // A build for the old size ends at its next check; its result is discarded.
             self.paired_drop();
         }
@@ -1298,7 +1424,7 @@ impl Gpu {
             hdr,
             // A plan kept from the previous file engages only once this file's restoration
             // decision leaves room for it.
-            paired: neural::paired_plan(n.paired.is_some(), n.paired_refused, beside),
+            paired: neural::paired_plan(n.paired.is_some(), n.paired_refused.is_some(), beside),
         };
         // Before the scan is over (an answer, an error or no scan at all), an unknown content may
         // still become anime.
@@ -1317,10 +1443,11 @@ impl Gpu {
         if neural::kept_plan_leaves(kept, &scope, scanned) {
             eprintln!("rpv: image-neural: rife2x plan released, this file is outside rife2x");
             self.paired_drop();
-            scope.paired = neural::paired_plan(false, self.quality_neural.paired_refused, beside);
+            let refused = self.quality_neural.paired_refused.is_some();
+            scope.paired = neural::paired_plan(false, refused, beside);
         }
         let n = &self.quality_neural;
-        if neural::rife2x_wanted(neural::RIFE2X_RUNNER, &scope) && !n.paired_refused {
+        if neural::rife2x_wanted(neural::RIFE2X_RUNNER, &scope) && n.paired_refused.is_none() {
             use neural::BesideStep as B;
             let mut build = false;
             match neural::beside_step(beside, n.paired_aside, n.paired_turned) {
@@ -1409,11 +1536,14 @@ impl Gpu {
         self.quality_neural.paired_tried = true;
         let (Some(dir), Some(hash)) = (neural::models_dir(), neural::rife2x_hash()) else {
             eprintln!("rpv: rife2x off, no models directory");
+            self.quality_neural.paired_missing = Some("no models directory".into());
             return;
         };
         let manifest = dir.join(neural::RIFE2X_MANIFEST);
         if !manifest.is_file() {
-            eprintln!("rpv: rife2x off, no {} in {}", neural::RIFE2X_MANIFEST, dir.display());
+            let why = format!("no {} in {}", neural::RIFE2X_MANIFEST, dir.display());
+            eprintln!("rpv: rife2x off, {why}");
+            self.quality_neural.paired_missing = Some(why);
             return;
         }
         let bits = self.timestamp_bits();
@@ -1533,10 +1663,10 @@ impl Gpu {
     fn paired_refuse(&mut self, why: String) {
         // Said at each refusal: every path here runs once per file and frame size (the latch
         // below, cleared by a new file or size), so the next one that gives up says so too.
-        if !self.quality_neural.paired_refused {
+        if self.quality_neural.paired_refused.is_none() {
             eprintln!("rpv: image-neural: rife2x off, {why}");
+            self.quality_neural.paired_refused = Some(why);
         }
-        self.quality_neural.paired_refused = true;
         self.paired_drop();
     }
     /// Drops the paired state once no slice in flight uses it. A build in flight ends at its next
@@ -2076,6 +2206,7 @@ impl Gpu {
         self.quality_neural.cancel_plan();
         self.quality_neural.decided = None;
         self.quality_enabled = false;
+        self.quality_off = Some(rpv::stats::QualityOff::Failed(error.to_string()));
         self.subtitles.take();
         self.destroy_osd();
         self.osd = Some(self.create_osd()?);
@@ -2349,7 +2480,7 @@ impl Gpu {
                         "network off, it could not keep up with the frames at {}x{}",
                         e[0], e[1]
                     ));
-                    self.quality_neural.slow.push((*n, *e));
+                    self.quality_neural.slow.push((*n, *e, NetOff::Slow));
                     // A plan made from cached costs that cannot keep up: measure next time. With
                     // no draw to spare it is the screen that failed: the cost stays.
                     let n = &mut self.quality_neural;
@@ -2536,9 +2667,11 @@ impl Gpu {
             // The network's slice for this refresh goes after the present, in its own submit.
             if let Err(e) = self.submit_slice() {
                 // The picture is already submitted: only the network goes, for this file.
-                neural::say_once(format!("network off, a slice could not be submitted: {e}"));
+                let message = format!("network off, a slice could not be submitted: {e}");
+                let why = NetOff::Failed(off_text(&message));
+                neural::say_once(message);
                 if let Some((n, x, _)) = &self.quality_neural.plans {
-                    self.quality_neural.slow.push((*n, *x));
+                    self.quality_neural.slow.push((*n, *x, why));
                 }
             }
         }
@@ -2563,6 +2696,13 @@ impl Quality {
 /// compatibility renderer while a smaller picture works. With the network set, the network is
 /// cleared and refused for this (network, extent), and the classic picture is built; then, with
 /// the edge stage set, the edge stage is blocked for this geometry and forbidden.
+/// A `network off, …` line as the stats overlay keeps it: without its prefix.
+fn off_text(message: &str) -> String {
+    message
+        .strip_prefix("network off, ")
+        .unwrap_or(message)
+        .to_string()
+}
 /// Drop the cost entry after a slow plan gives up so the next open measures again.
 fn forget_costs(entry: &mut Option<std::path::PathBuf>) {
     if let Some(path) = entry.take() {
@@ -2572,7 +2712,7 @@ fn forget_costs(entry: &mut Option<std::path::PathBuf>) {
 fn build_settled<T, E>(
     key: &mut Key,
     wanted: Option<Net>,
-    refused: &mut Vec<(Net, [u32; 2])>,
+    refused: &mut Vec<(Net, [u32; 2], NetOff)>,
     edge_blocked: &mut Option<([u32; 2], [u32; 2])>,
     mut build: impl FnMut(&Key, bool) -> std::result::Result<T, E>,
 ) -> std::result::Result<T, E> {
@@ -2581,8 +2721,9 @@ fn build_settled<T, E>(
         if let Some(net) = wanted {
             let [w, h] = key.settings.source.extent;
             neural::say_once(format!("network off at {w}x{h}, the picture did not fit"));
-            if !refused.contains(&(net, key.settings.source.extent)) {
-                refused.push((net, key.settings.source.extent));
+            let extent = key.settings.source.extent;
+            if !refused.iter().any(|r| (r.0, r.1) == (net, extent)) {
+                refused.push((net, extent, NetOff::NoRoom));
             }
         }
         key.set_neural(false, false);
@@ -2694,7 +2835,10 @@ mod tests {
         let plan = built.expect("image-quality survives");
         assert!(!plan.settings().neural && !key.settings.neural);
         assert_eq!(tries, vec![(true, true), (false, false)]);
-        assert_eq!(refused, vec![(Net::Restore1xAnime, [3840, 2160])]);
+        assert_eq!(
+            refused,
+            vec![(Net::Restore1xAnime, [3840, 2160], NetOff::NoRoom)]
+        );
         assert_eq!(blocked, None, "the edge stage was never the problem");
         // A network that fits builds at once and refuses nothing.
         let mut key = big_key([1920, 1080], [2560, 1440]);

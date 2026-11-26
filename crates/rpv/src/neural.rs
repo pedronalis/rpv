@@ -100,6 +100,63 @@ pub fn decide(s: &Situation) -> Choice {
     }
 }
 
+/// Why no restoration network runs on the picture (or not yet), for the stats overlay. Each
+/// give-up carries what its `network off` line says.
+#[derive(Clone, Debug, PartialEq)]
+pub enum NetOff {
+    /// `image-neural=off`.
+    Setting,
+    /// The network files are still being read (the classic picture meanwhile).
+    Loading,
+    /// The plan of the chosen network is being made and measured on its worker.
+    Preparing,
+    /// The file this content needs is missing, not listed or broken.
+    NoModels,
+    Hdr,
+    /// Under `auto`, the content is not known: neither anime nor film.
+    Unknown,
+    /// Film without compression damage (strength 0): nothing to repair.
+    Clean,
+    /// The device has no int8 dot product.
+    NoInt8,
+    /// The network finished late for three frames in a row.
+    Slow,
+    /// One step of the plan costs more than a slice: ms of the step, ms of the slice.
+    StepAboveSlice(f64, f64),
+    /// No cut of the plan fits the draws a frame gets on this screen.
+    TooFewDraws,
+    /// The picture with the network does not fit the memory budget.
+    NoRoom,
+    /// Any other failure: its text.
+    Failed(String),
+}
+
+/// Why [`decide`] chooses no network for `s`; none exactly when it chooses one.
+pub fn decide_off(s: &Situation) -> Option<NetOff> {
+    if decide(s) != Choice::None {
+        return None;
+    }
+    let kind = match s.key {
+        NeuralKey::Off => return Some(NetOff::Setting),
+        NeuralKey::Auto => s.detected,
+        NeuralKey::Anime => Content::Anime,
+        NeuralKey::Film => Content::Film,
+    };
+    Some(if s.hdr {
+        NetOff::Hdr
+    } else if !s.memory_ok {
+        NetOff::NoRoom
+    } else {
+        match kind {
+            Content::Unknown => NetOff::Unknown,
+            Content::Film if s.strength <= 0.0 => NetOff::Clean,
+            // An empty source extent or the content's file missing.
+            _ if s.source.contains(&0) => NetOff::Unknown,
+            _ => NetOff::NoModels,
+        }
+    })
+}
+
 /// The file sits under a folder named "anime" or "animes" (any case).
 pub fn on_anime_shelf(path: &Path) -> bool {
     path.components().any(|c| {
@@ -205,6 +262,48 @@ pub fn effective_mode(s: &Scope) -> Effective {
     } else {
         Effective::Classic(Mode::Camera)
     }
+}
+
+/// Why "all" on anime runs as the camera mode instead of "rife2x", for the stats overlay.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FullOff {
+    Hdr,
+    /// A restoration network runs on this file (image quality wins).
+    Restoration,
+    /// The paired plan was refused for this file: its `rife2x off` reason.
+    Refused(String),
+    /// The paired plan cannot be built: no models directory or no RIFE manifest.
+    Missing(String),
+    /// The file's restoration decision is not final yet, or the plan is being built.
+    Preparing,
+}
+/// Why the mode `paired_mode` applies for `setting` is the camera one in place of "all": none when
+/// the setting is not "all" or the mode applied is not the camera one (only anime gets there,
+/// [`effective_mode`]). `beside`: the file's restoration decision as "rife2x" reads it;
+/// `refused` and `missing`: the paired plan's refusal for this file and why it was not built.
+pub fn full_off(
+    setting: crate::interp::Mode,
+    hdr: bool,
+    applied: Effective,
+    beside: Beside,
+    refused: Option<&str>,
+    missing: Option<&str>,
+) -> Option<FullOff> {
+    use crate::interp::Mode;
+    if setting != Mode::All || applied != Effective::Classic(Mode::Camera) {
+        return None;
+    }
+    Some(if hdr {
+        FullOff::Hdr
+    } else if beside == Beside::Off {
+        FullOff::Restoration
+    } else if let Some(why) = refused {
+        FullOff::Refused(why.into())
+    } else if let Some(why) = missing {
+        FullOff::Missing(why.into())
+    } else {
+        FullOff::Preparing
+    })
 }
 
 /// The content the "rife2x" scope reads: anime on an anime shelf, known when the file opens, even
@@ -806,6 +905,163 @@ mod tests {
             models: ALL,
             memory_ok: true,
         }
+    }
+    #[test]
+    fn decide_off_names_a_reason_exactly_when_no_network_is_chosen() {
+        let keys = [
+            NeuralKey::Off,
+            NeuralKey::Auto,
+            NeuralKey::Anime,
+            NeuralKey::Film,
+        ];
+        let contents = [Content::Unknown, Content::Anime, Content::Film];
+        let models = [
+            Available::default(),
+            ALL,
+            Available {
+                restore2x_anime: true,
+                ..Available::default()
+            },
+        ];
+        for key in keys {
+            for detected in contents {
+                for m in models {
+                    for (hdr, memory_ok, strength) in [
+                        (false, true, 0.5),
+                        (true, true, 0.5),
+                        (false, false, 0.5),
+                        (false, true, 0.0),
+                    ] {
+                        for (source, output) in [
+                            ([1280, 720], [2560, 1440]),
+                            ([1920, 1080], [2560, 1440]),
+                            ([0, 0], [2560, 1440]),
+                        ] {
+                            let s = Situation {
+                                key,
+                                detected,
+                                source,
+                                output,
+                                hdr,
+                                strength,
+                                models: m,
+                                memory_ok,
+                            };
+                            assert_eq!(
+                                decide_off(&s).is_some(),
+                                decide(&s) == Choice::None,
+                                "{s:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        let s = situation(NeuralKey::Auto, Content::Anime);
+        assert_eq!(
+            decide_off(&Situation {
+                key: NeuralKey::Off,
+                ..s
+            }),
+            Some(NetOff::Setting)
+        );
+        assert_eq!(decide_off(&Situation { hdr: true, ..s }), Some(NetOff::Hdr));
+        assert_eq!(
+            decide_off(&Situation {
+                memory_ok: false,
+                ..s
+            }),
+            Some(NetOff::NoRoom)
+        );
+        assert_eq!(
+            decide_off(&Situation {
+                detected: Content::Unknown,
+                ..s
+            }),
+            Some(NetOff::Unknown)
+        );
+        let film = situation(NeuralKey::Film, Content::Unknown);
+        assert_eq!(
+            decide_off(&Situation {
+                strength: 0.0,
+                ..film
+            }),
+            Some(NetOff::Clean)
+        );
+        let none = Available::default();
+        assert_eq!(
+            decide_off(&Situation { models: none, ..s }),
+            Some(NetOff::NoModels)
+        );
+        assert_eq!(decide_off(&s), None);
+    }
+    #[test]
+    fn full_off_names_why_all_on_anime_runs_as_the_camera_mode() {
+        use crate::interp::Mode;
+        let s = Scope {
+            setting: Mode::All,
+            content: Content::Anime,
+            hdr: false,
+            paired: PairedPlan::Missing,
+        };
+        let camera = Effective::Classic(Mode::Camera);
+        let off = |s: &Scope, applied, beside, refused, missing| {
+            full_off(s.setting, s.hdr, applied, beside, refused, missing)
+        };
+        // Not "all", or "all" as it is: nothing to explain.
+        let other = Scope {
+            setting: Mode::Camera,
+            ..s
+        };
+        assert_eq!(off(&other, camera, Beside::Go, None, None), None);
+        assert_eq!(off(&s, Effective::Rife2x, Beside::Go, None, None), None);
+        let film = Scope {
+            content: Content::Film,
+            ..s
+        };
+        assert_eq!(
+            off(&film, effective_mode(&film), Beside::Go, None, None),
+            None
+        );
+        // Each reason, in the order the scope reads them.
+        let hdr = Scope { hdr: true, ..s };
+        assert_eq!(
+            off(&hdr, effective_mode(&hdr), Beside::Off, Some("x"), None),
+            Some(FullOff::Hdr)
+        );
+        let net = "a restoration network runs on this file";
+        assert_eq!(
+            off(&s, camera, Beside::Off, Some(net), None),
+            Some(FullOff::Restoration)
+        );
+        let late = "it could not keep up with the frames";
+        let refused = Scope {
+            paired: PairedPlan::Refused,
+            ..s
+        };
+        assert_eq!(
+            off(
+                &refused,
+                effective_mode(&refused),
+                Beside::Go,
+                Some(late),
+                None
+            ),
+            Some(FullOff::Refused(late.into()))
+        );
+        let missing = "no rife426.json in /x";
+        assert_eq!(
+            off(&s, camera, Beside::Go, None, Some(missing)),
+            Some(FullOff::Missing(missing.into()))
+        );
+        assert_eq!(
+            off(&s, camera, Beside::Wait, None, None),
+            Some(FullOff::Preparing)
+        );
+        assert_eq!(
+            off(&s, effective_mode(&s), Beside::Go, None, None),
+            Some(FullOff::Preparing)
+        );
     }
     #[test]
     fn the_decision_is_latched_per_file_and_never_flips_back() {

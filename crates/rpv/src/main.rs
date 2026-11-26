@@ -301,6 +301,9 @@ struct App {
     vrr_watch: Option<rpv::hypr_vrr::VrrWatch>,
     /// `RPV_INTERP_PROFILE`: what each shown instant got.
     interp_profile: Option<std::io::BufWriter<std::fs::File>>,
+    /// What the stats overlay reads, and its state line last said in the log.
+    stats: rpv::stats::Stats,
+    stats_said: String,
     text_renderer: rpv::overlay::OverlayThread,
     subtitle_worker: rpv::rich_subtitle::SubtitleWorker,
     subtitle_scene: Option<std::sync::Arc<rpv::rich_subtitle::Scene>>,
@@ -1273,7 +1276,7 @@ impl App {
             p.no_grain_scan();
         }
         self.playback = Some(p);
-        self.interp.unavailable = false;
+        self.interp.unavailable = None;
         self.selection_clock.reset();
         self.pace.reset();
         self.interp.reset();
@@ -1292,6 +1295,7 @@ impl App {
             g.missed = Default::default();
             self.preroll_start_id = g.present_id + 1;
         }
+        self.stats.reset();
         Ok(())
     }
     /// Opens the file at `at` again, after a change of decoding (`hwdec`) or, with `new_gpu`,
@@ -1820,8 +1824,9 @@ impl App {
         }
         // In-between pictures take every refresh at the screen's top rate (the nearest path,
         // proven in I3); everything else paces exactly when the screen allows it.
-        let building =
-            self.interp.mode.between() && !self.interp.unavailable && gpu.image_quality_enabled();
+        let building = self.interp.mode.between()
+            && self.interp.unavailable.is_none()
+            && gpu.image_quality_enabled();
         let exact = if building {
             None
         } else {
@@ -1993,6 +1998,11 @@ impl App {
                     });
                     picked
                 };
+                if !held {
+                    self.stats.count(kind, Instant::now(), gpu.neural_counts());
+                }
+                let interp = (&self.interp, self.settings.interp);
+                fill_stats(&mut self.stats, &mut self.stats_said, interp, gpu);
                 if let Some(profile) = &mut self.interp_profile
                     && self.interp.mode != rpv::interp::Mode::Off
                 {
@@ -2844,6 +2854,38 @@ fn bar_progress(position: f64, duration: Option<f64>, width: u32) -> f64 {
     ((position / duration).clamp(0.0, 1.0) * steps).floor() / steps
 }
 
+/// The stats overlay's snapshot for this refresh: the interpolation as it runs and why it is not
+/// `setting`, then the GPU side. Its state line goes to the log when it changes.
+fn fill_stats(
+    stats: &mut rpv::stats::Stats,
+    said: &mut String,
+    (interp, setting): (&rpv::interp::Interp, rpv::interp::Mode),
+    gpu: &gpu::Gpu,
+) {
+    let off = rpv::stats::interp_off(
+        setting,
+        gpu.quality_off(),
+        interp.unavailable.as_deref(),
+        gpu.interp_mode_off(),
+    );
+    let runs = gpu.image_quality_enabled() && interp.unavailable.is_none();
+    stats.interp_setting = setting;
+    stats.interp = if runs {
+        interp.mode
+    } else {
+        rpv::interp::Mode::Off
+    };
+    stats.rife2x = runs && interp.rife2x;
+    stats.interp_off = off;
+    stats.interp_preparing = interp.preparing();
+    gpu.fill_stats(stats);
+    let state = stats.state();
+    if *said != state {
+        eprintln!("rpv: stats {state}");
+        *said = state;
+    }
+}
+
 fn frame_times(pts: i64, time_base: rpv_core::Rational, position: f64) -> (i64, i64) {
     let source_us = (rpv::playback::seconds(pts, time_base) * 1e6).round() as i64;
     // An early-selected video frame may lead audio by half a refresh. Once
@@ -3293,6 +3335,8 @@ fn main() -> ExitCode {
         interp: rpv::interp::Interp::new(interp_mode),
         #[cfg(unix)]
         vrr_watch: rpv::hypr_vrr::VrrWatch::start(),
+        stats: Default::default(),
+        stats_said: String::new(),
         interp_profile: std::env::var_os("RPV_INTERP_PROFILE").and_then(|path| {
             use std::io::Write;
             let mut f = std::io::BufWriter::new(std::fs::File::create(path).ok()?);

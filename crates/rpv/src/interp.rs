@@ -193,8 +193,9 @@ pub struct Interp {
     /// The device `motion` (or the one being built) was built on.
     device: Option<Arc<DeviceContext>>,
     size: (u32, u32),
-    /// The engine could not start on this device or failed; holds until the next file.
-    pub unavailable: bool,
+    /// The engine could not start on this device or failed, with its error; holds until the
+    /// next file.
+    pub unavailable: Option<String>,
     /// Distinct pictures in time order; `links[i]` is the pair from `pics[i]` to `pics[i + 1]`,
     /// `None` across a cut.
     pics: VecDeque<Pic>,
@@ -242,11 +243,15 @@ impl Interp {
         use crate::ui::Msg;
         match self.mode {
             Mode::Off => None,
-            _ if self.unavailable || !quality => Some(Msg::InterpUnavailable),
+            _ if self.unavailable.is_some() || !quality => Some(Msg::InterpUnavailable),
             Mode::Steady => Some(Msg::InterpLight),
             Mode::Camera => Some(Msg::InterpCamera),
             Mode::All => Some(Msg::InterpFull),
         }
+    }
+    /// The motion engine is being built: nothing is interpolated until it is in.
+    pub fn preparing(&self) -> bool {
+        self.building.is_some()
     }
     pub fn reset(&mut self) {
         self.pics.clear();
@@ -302,7 +307,7 @@ impl Interp {
     fn collect_now(&mut self) -> Option<()> {
         if let Err(e) = self.collect(true) {
             eprintln!("rpv: interpolação desligada: {e}");
-            self.unavailable = true;
+            self.unavailable = Some(e.to_string());
             return None;
         }
         Some(())
@@ -372,7 +377,7 @@ impl Interp {
         invented: Option<&mut dyn Invented>,
     ) -> (Option<Frame>, Kind) {
         self.last_taps = 1;
-        if self.mode == Mode::Off || self.unavailable {
+        if self.mode == Mode::Off || self.unavailable.is_some() {
             self.release();
             return (None, Kind::HoldOff);
         }
@@ -381,7 +386,7 @@ impl Interp {
         };
         if let Err(e) = self.pump(ctx, media) {
             eprintln!("rpv: interpolação desligada: {e}");
-            self.unavailable = true;
+            self.unavailable = Some(e.to_string());
             self.motion = None;
             self.reset();
             return (None, Kind::HoldOff);
@@ -478,7 +483,7 @@ impl Interp {
             }
             Err(e) => {
                 eprintln!("rpv: interpolação desligada: {e}");
-                self.unavailable = true;
+                self.unavailable = Some(e.to_string());
                 self.motion = None;
                 self.reset();
                 (None, Kind::HoldOff)

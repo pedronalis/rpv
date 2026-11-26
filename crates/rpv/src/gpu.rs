@@ -90,6 +90,8 @@ mod hdr;
 pub struct Gpu {
     quality: Option<quality::Quality>,
     quality_enabled: bool,
+    /// Why the image graph does not draw (the compatibility renderer), for the stats overlay.
+    quality_off: Option<rpv::stats::QualityOff>,
     quality_options: rpv::image_quality::Options,
     quality_fma: bool,
     /// The device took `shaderInt8` and `shaderIntegerDotProduct` (the neural stage's int8 path).
@@ -444,18 +446,18 @@ impl Gpu {
         }
 
         let quality_requested = quality_enabled;
-        let quality_enabled = quality_enabled
-            && decode_context.is_some()
-            && unsafe {
-                instance
-                    .get_physical_device_format_properties(pdev, vk::Format::R32G32B32A32_SFLOAT)
-            }
-            .optimal_tiling_features
-            .contains(
-                vk::FormatFeatureFlags::STORAGE_IMAGE
-                    | vk::FormatFeatureFlags::COLOR_ATTACHMENT
-                    | vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND,
-            );
+        let float_ok = unsafe {
+            instance.get_physical_device_format_properties(pdev, vk::Format::R32G32B32A32_SFLOAT)
+        }
+        .optimal_tiling_features
+        .contains(
+            vk::FormatFeatureFlags::STORAGE_IMAGE
+                | vk::FormatFeatureFlags::COLOR_ATTACHMENT
+                | vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND,
+        );
+        let quality_off =
+            rpv::stats::quality_off(quality_requested, decode_context.is_some(), float_ok);
+        let quality_enabled = quality_off.is_none();
         if quality_requested {
             eprintln!(
                 "rpv: image-quality={}",
@@ -474,6 +476,7 @@ impl Gpu {
         let mut gpu = Gpu {
             quality: None,
             quality_enabled,
+            quality_off,
             quality_options: rpv::image_quality::Options {
                 deband,
                 clean,
