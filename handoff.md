@@ -5,7 +5,8 @@ Atualizado: 2026-11-26 13:05
   correção da Câmera de `fix/camera-pan` `b54d2fc`. Testes do `rpv` passaram na junção. Capturas: `~/.cache/rpv-painel/shots/`.
   Retorno: `target/installed-before-painel-20261126/rpv` (`607d1c62…`, `b54d2fc`).
   Lista de acabamento do painel: "1 perdidas" no singular; barras de custo da restauração são a média por segundo
-  (planas até o plano mudar); custo do painel aberto não medido à parte (atrasos não subiram em 4 s com ele aberto).
+  (planas até o plano mudar); custo do painel aberto não medido à parte: com ele aberto, as atualizações perdidas subiram 2 e 3 em 4 s
+  nas rodadas 2 e 3 e 102 na rodada 1 (causa não apurada).
   Falta de memória de vídeo nas capturas veio de um `llama` local ocupando 6 GB por momentos, não do player
   (6 aberturas alternadas instalado × novo sem falha).
 - Plano em curso: `docs/plans/2026-11-26-cadeia-adiantada.md` (etapa 0 feita; próxima: etapa 1, linha de base).

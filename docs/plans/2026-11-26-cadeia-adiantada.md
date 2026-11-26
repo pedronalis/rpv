@@ -21,13 +21,13 @@ Aprovado por Pedro em 26/11 ("Sim"). Base: junção de `feat/painel-stats` com `
 - [x] 0. Fechar o que está em voo: painel (commit, build, capturas no isolado, comparação com `painel-stats/v2/variant-b`),
   junção `feat/painel-stats` + `fix/camera-pan`, instalação com retorno, handoff.
   Prova: `sha256sum ~/.local/bin/rpv` igual ao binário da junção; capturas publicadas. Custo: ~20 min de máquina, PC usável.
-- [ ] 1. Linha de base com o `rpv.conf`: o harness passa as opções como flags; 1080p e 720p anime, Estável e Câmera, 40 s,
+- [x] 1. Linha de base com o `rpv.conf`: o harness passa as opções como flags; 1080p e 720p anime, Estável e Câmera, 40 s,
   165 Hz, no isolado. Registrar perdidas, rede caindo, custo por estágio e custo do passo final à parte.
   Lição em `docs/solutions/`. Prova: tabela abaixo. Custo: ~10 min de placa, PC usável.
 - [ ] 2. 🔍 Cadeia adiantada e fatiada (contratos acima). Estágio maior que a fatia (realce de bordas, 6,9 ms) em faixas
   horizontais; se o shader não aceitar, fatia própria maior (1 perdida por quadro em vez de 3), registrado.
   Provas: (1) dump do motor idêntico byte a byte novo × antigo, 1080p e 720p, com e sem rede; (2) Estável 1080p com o
-  `rpv.conf`, perdidas em 40 s de ~558 para perto de 0, rede 1x ligada; (3) testes do fatiador e do cache pela guarda de CPU.
+  `rpv.conf`, 120 s, perdidas de 872 para perto de 0 e a rede 1x ligada até o fim; (3) testes do fatiador e do cache pela guarda de CPU.
   Custo: ~2 sessões; provas ~15 min de placa, PC usável.
 - [ ] 3. 🔍 Câmera depois da cadeia (vale para Câmera e Completa; `rife2x` pareado intacto).
   Provas: (1) Câmera 1080p com o `rpv.conf` numa panorâmica: perdidas perto de 0, inventados por segundo antes e depois;
@@ -36,7 +36,32 @@ Aprovado por Pedro em 26/11 ("Sim"). Base: junção de `feat/painel-stats` com `
   Prova: sha256; abrir no Wine dentro do isolado. Custo: ~15 min.
 
 ## Linha de base (etapa 1)
-(preencher)
+Medida em 26/11, 13h, no isolado a 2560x1440 165 Hz, binário instalado (e8e85a20), opções do `rpv.conf` como flags,
+máquina carregada (load 27 a 71). Perdidas contadas depois dos 5 s iniciais. Cadeia = `yuv_ns` do perfil nos quadros novos.
+
+| Rodada | Perdidas | Rede | Cadeia por quadro novo (mediana / p95) | Inventados |
+|---|---|---|---|---|
+| 1080p Estável, 40 s (legenda) | 1 | 1x ligada, 3,67 ms em 2 fatias | 6,23 / 7,31 ms | 420 |
+| 1080p Câmera, 40 s (legenda, pouco movimento) | 0 | 1x ligada | 6,48 / 7,76 ms | 414 |
+| 1080p Câmera, panorâmica 40 s | 834 | caiu no quadro ~810 ("não deu conta") | 22,21 / 23,54 ms | 2308 |
+| 720p Estável, 40 s | 2 | 2x ligada, 4,44 ms em 3 fatias | 0,96 / 0,99 ms | — |
+| 720p Câmera, 40 s | 0 | 2x ligada; interpolação desligada ao lado da 2x | 0,96 / 0,99 ms | — |
+| 1080p Estável lendo o `rpv.conf` (sem flags), 30 s | — | 1x ligada | 6,74 / 7,65 ms | — |
+| 1080p Estável sem a rede, 20 s | 169 | desligada | 19,23 / 19,48 ms | — |
+| 1080p Estável sem a rede e sem realce, 20 s | 1 | desligada | 6,33 / 6,74 ms | — |
+| **1080p Estável, 120 s (sem legenda)** | **558 no 1º minuto, 872 no total** | **caiu aos 37 s ("não deu conta"), 85 atrasos** | 6,2 até 37 s, depois 19,11 ms | — |
+
+- Passo final (OSD, legenda, conversão): p95 0,12 ms (flags) e 0,47 ms (estilo Crunchyroll do `rpv.conf`); cópia 0,03 ms.
+- Cadeia redesenhada uma vez por quadro de origem (815 quadros novos em 5567 atualizações).
+- Custo por estágio com a rede ligada (cadeia sem o estágio, contra 6,23 ms): croma guiado 2,5 ms; guarda de grão 1,4 ms;
+  realce de bordas 0,4 ms; redutor de ruído 0,4; limpeza, grão e dering ~0,3; deband dentro do ruído.
+- Sem a rede a cadeia sobe para 19,2 ms; 12,9 ms disso é o realce de bordas rodando na origem (19,23 − 6,33).
+- Conta da etapa 2: 6,23 + 3,67 + 6 × 0,15 ≈ 10,8 ms por quadro de origem contra 6 × 6,06 = 36 ms; cabe.
+- Achado: as rodadas de 40 s terminavam antes da queda. Com a rede ligada a cadeia síncrona de 6,2 ms convive com as
+  fatias da rede, mas os atrasos se acumulam e a regra de desistir desliga a rede por volta dos 37 s; aí a cadeia vai
+  a 19 ms e vêm as ~558 perdidas por minuto. Na Câmera em panorâmica a queda vem antes (quadro ~810), porque cada
+  inventado refaz a cadeia. A etapa 2 segue como está; a prova 2 passa a ser 120 s.
+- Passo final medido; legenda desenhada não confirmada nas rodadas com legenda (nenhum redesenho fora de quadro novo).
 
 ## Riscos
 - Orçamento: a 165 Hz com 24 quadros/s cabem ~6 fatias; o teto de hoje (0,4 × intervalo ≈ 2,4 ms) dá ~14,5 ms contra ~20 ms.
@@ -57,3 +82,8 @@ Aprovado por Pedro em 26/11 ("Sim"). Base: junção de `feat/painel-stats` com `
 - "Qualidade vence interpolação" continua: se não couber, a interpolação cai.
 - Nenhuma etapa da imagem é desligada para ganhar tempo.
 - Descartado: baixar opções de imagem; medir só sem o `rpv.conf`.
+- 26/11: prova de ritmo de 1080p com rede dura 120 s; 40 s terminam antes da queda da rede (37 s na linha de base).
+- 26/11: faixas do realce de bordas (parte da etapa 2) por último: com a rede ligada o estágio custa 0,4 ms; só pesa
+  (12,9 ms) quando a rede está desligada.
+- 26/11: prova 1 da etapa 3 inclui a rede ligada até o fim (na panorâmica o player largou a restauração e manteve a
+  interpolação, o contrário de "qualidade vence interpolação").
