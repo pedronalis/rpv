@@ -1,10 +1,11 @@
 ## Estado
 Atualizado: 2026-11-25 11:45
-- Instalado em `~/.local/bin/rpv` (26/11 09:10): binário `592b379d…` da branch `espreme2/2026-11-25` commit `0641029`
+- Instalado em `~/.local/bin/rpv` (26/11 09:10): binário `4d6b377e…` da branch `espreme2/2026-11-25` commit `4c059e7`
   (sobre `espreme/2026-11-25` `e3a2f14` e `main` `6008790`). Redes de restauração com metade do custo, saída idêntica
   (2x 720p 8,73 → 4,00 ms; 1x 1080p 6,90 → 3,69 ms); pausado não redesenha (62 → 0 quadros/s); primeira abertura fria
   4,9 → 2,6 s. Branches não juntadas na `main`. A revisão cruzada dos dois despachos não rodou (cota do Codex); revisão
-  por sessão Opus (26/11): sem crash nem perda; um defeito menor, no Estacionamento.
+  por sessão Opus (26/11): sem crash nem perda; o único defeito (contador de atualizações perdidas do painel
+  pulando depois de pausa curta) corrigido em `4c059e7`.
   Relatórios: `~/.cache/espreme/rpv/20261125{,-r2}/relatorio.md`. Retorno: `target/installed-before-espreme2-20261125/`
   (binário `d69c42f7…` de `e3a2f14`, e os custos de rede antigos em `rede/`, que estavam em `~/.cache/rpv/rede`).
   Pacote do Windows novo: `~/dev/worktrees/rpv-espreme2-20261125/target/windows-espreme2/rpv-windows.zip`
@@ -43,7 +44,7 @@ Esperar o Pedro usar o player; se ele disser "mede", medir 576p e 4K no Hyprland
 Trabalho novo sai da `main`.
 
 ## Verificação
-- `sha256sum ~/.local/bin/rpv` deve dar `592b379da728134461dbebf4d5a87a85d7e940e9484e831990fc4e187cdcad05`.
+- `sha256sum ~/.local/bin/rpv` deve dar `4d6b377ead96d80b51c3f392adc92ec5225c4ad72dc92d96a730e306e42c3efd`.
 - Fechamento corrigido: `PKG=bin-fix python3 target/dobro/merged/repro-edge.py 6 no` (na `main`) →
   "round 0..5: alive". Com `PKG=bin-merged` (versão antiga) cai no round 0. Não rodado de novo depois da mudança
   de pasta (os caminhos que ele usa existem).
@@ -54,9 +55,6 @@ Trabalho novo sai da `main`.
   `installed-before-final-r2g.8sPfRMJZ/` (este tem a R2F como rede alternativa).
 
 ## Estacionamento
-- Painel de informação: depois de pausar e voltar em menos de 1 s, a contagem de "atualizações perdidas" pula
-  (~71 numa pausa de 0,5 s a 144 Hz), porque o pausado não apresenta mais nada (branch `espreme2`, `6f39efe`).
-  Só o número do painel; nada decide por ele. Conserto: zerar `last` de `MissedRefreshes` ao segurar a imagem parada.
 - `crates/rpv-vkvideo/tests/motion_gpu.rs:1655` lê `~/dev/worktrees/rpv-ritmo/target/motion-f3` por caminho fixo
   (teste ignorado; os dados não existem desde 18/11).
 - Os vetores de teste da rede (`target/phase9/vectors`) estavam no `rpv-restauro2-nn`, removido. As provas de placa
