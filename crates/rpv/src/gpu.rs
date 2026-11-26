@@ -1004,6 +1004,11 @@ impl Gpu {
             .then_some(self.refresh_ns)
             .or_else(|| self.observed_refresh.nominal_ns())
     }
+    /// The smoothed device time of a draw that processed a new picture (decode copy, image graph,
+    /// scale), when the card has timestamps and one such draw was read back.
+    pub fn picture_cost_ns(&self) -> Option<u64> {
+        self.profile.as_ref().and_then(|p| p.picture_ns())
+    }
     /// The output refresh period when the compositor or the presentation timing told it.
     pub fn known_refresh_ns(&self) -> Option<u64> {
         (self.refresh_ns > 0)

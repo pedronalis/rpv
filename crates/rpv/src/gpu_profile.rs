@@ -15,7 +15,16 @@ pub(super) struct Profile {
     bits: u32,
     period: f32,
     pending: [Option<(u64, bool)>; FRAMES_IN_FLIGHT],
-    output: std::io::BufWriter<std::fs::File>,
+    /// The stage file, only under `RPV_GPU_PROFILE`; the timer runs without it.
+    output: Option<std::io::BufWriter<std::fs::File>>,
+    /// Smoothed device time of a draw that processed a new picture (the image graph's cost).
+    picture_ns: Option<u64>,
+}
+
+/// `smoothed` moved an eighth of the way to `sample`: one slow draw (a card waking from its low
+/// power state) does not decide alone.
+fn smooth(smoothed: Option<u64>, sample: u64) -> u64 {
+    smoothed.map_or(sample, |s| (s * 7 + sample) / 8)
 }
 
 impl Profile {
@@ -25,23 +34,30 @@ impl Profile {
         pdev: vk::PhysicalDevice,
         family: u32,
     ) -> Res<Option<Self>> {
-        let Some(path) = std::env::var_os("RPV_GPU_PROFILE") else {
-            return Ok(None);
-        };
+        let path = std::env::var_os("RPV_GPU_PROFILE");
         let bits = unsafe { instance.get_physical_device_queue_family_properties(pdev) }
             [family as usize]
             .timestamp_valid_bits;
         if bits == 0 {
+            if path.is_none() {
+                return Ok(None);
+            }
             return Err("graphics queue has no timestamp support".into());
         }
         let period = unsafe { instance.get_physical_device_properties(pdev) }
             .limits
             .timestamp_period;
-        let mut output = std::io::BufWriter::new(std::fs::File::create(path)?);
-        writeln!(
-            output,
-            "seq,new_frame,upload_ns,yuv_ns,source_copy_ns,scale_ns,overlay_ns,present_copy_ns,total_ns"
-        )?;
+        let output = match path {
+            Some(path) => {
+                let mut output = std::io::BufWriter::new(std::fs::File::create(path)?);
+                writeln!(
+                    output,
+                    "seq,new_frame,upload_ns,yuv_ns,source_copy_ns,scale_ns,overlay_ns,present_copy_ns,total_ns"
+                )?;
+                Some(output)
+            }
+            None => None,
+        };
         let pool = unsafe {
             device.create_query_pool(
                 &vk::QueryPoolCreateInfo::default()
@@ -56,6 +72,7 @@ impl Profile {
             period,
             pending: [None; FRAMES_IN_FLIGHT],
             output,
+            picture_ns: None,
         }))
     }
 
@@ -63,17 +80,29 @@ impl Profile {
     pub(super) fn collect(&mut self, device: &ash::Device, slot: usize) -> Res<()> {
         if let Some((seq, fresh)) = self.pending[slot].take() {
             let mut ticks = [0u64; POINTS];
-            unsafe {
+            let read = unsafe {
                 device.get_query_pool_results(
                     self.pool,
                     (slot * POINTS) as u32,
                     &mut ticks,
                     vk::QueryResultFlags::TYPE_64,
-                )?;
-            }
+                )
+            };
+            let Some(output) = self.output.as_mut() else {
+                // The timer alone never stops a draw: a reading not ready is skipped.
+                if read.is_ok() && fresh {
+                    let d = durations(ticks, self.bits, self.period);
+                    self.picture_ns = Some(smooth(self.picture_ns, d.iter().sum()));
+                }
+                return Ok(());
+            };
+            read?;
             let d = durations(ticks, self.bits, self.period);
+            if fresh {
+                self.picture_ns = Some(smooth(self.picture_ns, d.iter().sum()));
+            }
             writeln!(
-                self.output,
+                output,
                 "{seq},{},{},{},{},{},{},{},{}",
                 u8::from(fresh),
                 d[0],
@@ -84,9 +113,14 @@ impl Profile {
                 d[5],
                 d.iter().sum::<u64>()
             )?;
-            self.output.flush()?;
+            output.flush()?;
         }
         Ok(())
+    }
+
+    /// The smoothed device time of a draw that processed a new picture, once one was read.
+    pub(super) fn picture_ns(&self) -> Option<u64> {
+        self.picture_ns
     }
 
     pub(super) fn begin(
