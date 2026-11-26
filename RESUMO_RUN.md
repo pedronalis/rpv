@@ -1,4 +1,36 @@
-# Frente 3: primeira abertura (rodada 2, 2026-11-25) — em curso
+# Rodada 2 encerrada (2026-11-25): frentes 1 a 3 e fechamento
+
+## Feito
+
+- Frente 3 (primeira abertura): poda dos passes mortos nos shaders do 1º quadro (42f5493), motor de movimento
+  construído em outra thread (b755b3f), testes da poda apertados (4bf3226), espera da placa da interface sob a trava
+  de envio (58a8558), consertos da revisão de código (0641029). Medida final intercalada (f3/m5, mediana de 3,
+  anime1080, rede 1x, máquina com carga 9 a 15): frio 4,871 → 2,590 s, quente 0,428 → 0,410 s, pico igual (1,3 GB).
+  Rodada avulsa com a máquina mais quieta: 2,235 s. Meta de 2 s não provada: linha `parcial`.
+- Fechamento: `~/.cache/espreme/rpv/20261125-r2/estado.md` em `fase: 4-fechamento`, uma linha fechada por frente;
+  `~/.cache/espreme/rpv/20261125-r2/relatorio.md` com antes e depois, o que voltou, o que pede OK, instalação com
+  volta (binário `bin/F3C5/rpv`, sha256 592b379d…) e o comando do pacote do Windows. Hyprland isolado desligado.
+
+## Ficou
+
+- Meta de 2 s na abertura fria: sobra o shader de conversão (~1,6 s), que carrega opções de tempo de execução
+  (redução de banda, grão, anti-halo); separar é o próximo passo grande, no relatório.
+- Trava de ~0,7 s quando a rede 2x liga no 720p de 10 bits: igual na base, não mexida.
+- Achados da revisão não mexidos (decisão 31).
+
+## Como verificar
+
+- `python3 ~/.cache/espreme/rpv/20261125-r2/despacho/confere.py 1` (e 2, 3); `git log --oneline 1b53650..HEAD`.
+- `python3 scripts/cpu-proof-guard.py --heavy -- cargo test -p rpv --lib` (499 passaram) e
+  `... cargo test -p rpv-image-vk --lib` (67 passaram).
+- Abertura fria: `bash ~/.cache/espreme/rpv/20261125-r2/f3/medeN.sh m5 <anime1080.mkv> 3 H0c F3C5` dentro do
+  isolado (`hypr-isolado up 1920x1080 --out $R/isolado --bind $R`).
+
+## Próximo pedaço
+
+Nada: rodada encerrada. Não repetir: `cargo fmt -p rpv` (reformata dezenas de arquivos alheios).
+
+# Frente 3: histórico do pedaço 1
 
 ## Próximo pedaço
 - Feito (frente 3): 42f5493 poda; b755b3f motor de movimento em outra thread; 4bf3226 testes da poda apertados
