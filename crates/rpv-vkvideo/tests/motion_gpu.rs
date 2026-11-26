@@ -1318,6 +1318,7 @@ fn a_pair_the_camera_does_not_explain_is_held() {
     for ten in [false, true] {
         for walker in [false, true] {
             let mut motion = Motion::new(&ctx, w as u32, h as u32, 41_708_333).unwrap();
+            motion.set_hold_above(1.8); // the shipped limit, whatever RPV_CAMERA_HOLD says
             let frame = |i: usize| {
                 picture(
                     w,

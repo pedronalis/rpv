@@ -324,7 +324,8 @@ fn hold_cell(cell: vec2<u32>) {
  let size = vec2<f32>(f32(pc.w), f32(pc.h));
  let first = floor(origin) + 0.5;
  let last = floor(origin + 0.75 * side) + 0.5;
- if (any(last >= size) || any(first + g < vec2<f32>(0.0)) || any(last + g > size)) { return; }
+ // Every bilinear tap of b inside the picture: no clamped border pixel in the measure.
+ if (any(last >= size) || any(first + g < vec2<f32>(0.5)) || any(last + g > size - 0.5)) { return; }
  var sum = 0.0;
  for (var j = 0u; j < 4u; j++) {
   for (var i = 0u; i < 4u; i++) {

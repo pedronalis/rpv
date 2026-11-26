@@ -1191,7 +1191,6 @@ impl Motion {
         self.lumas.iter().find(|(i, _)| *i == id).unwrap().1.native
     }
 
-    /// The picture at `alpha` between a and b; points that move with the camera move `shift` more.
     /// The level above which [`Motion::synth`] holds a pair (8-bit levels; 0 turns the rule
     /// off). Starts at [`camera_hold`].
     pub fn set_hold_above(&mut self, level: f32) {
@@ -1200,6 +1199,7 @@ impl Motion {
         let fits = v.width as u64 * v.height as u64 * 255 * HOLD_UNIT <= u32::MAX as u64;
         self.hold_above = if fits { level } else { 0.0 };
     }
+    /// The picture at `alpha` between a and b; points that move with the camera move `shift` more.
     /// `local`: also interpolate motion that is not the camera's (live action); drawn animation
     /// holds it, so a new pose replaces the old one at once instead of morphing.
     /// `shown_a`, `shown_b`: the pictures that are sampled in place of a and b (their blends; a and
