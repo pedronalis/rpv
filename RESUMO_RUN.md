@@ -30,12 +30,16 @@ Fontes de mudança da tela pausada (todas cobertas pela guarda, que compara no e
   (`hypr-isolado up 1920x1080 --out $R/isolado --bind $R`); resultados em `parado/s1-3-*.json`.
 - Prova visual: `harness/prova.sh <tag>`; capturas lado a lado (novo à esquerda, antigo à direita) em `prova/cmp/` e
   `prova/c1.png`, `c2.png`, `c3.png`; contagem de apresentações por passo impressa pelo script.
-- Testes: `python3 scripts/cpu-proof-guard.py --heavy -- cargo test -p rpv --lib` (498 + 1 oscilante de relógio de
-  áudio, decisão 21); os novos: `a_paused_frame_is_idle_only_once…` e `a_still_picture_waits…`.
+- Testes: `python3 scripts/cpu-proof-guard.py --heavy -- cargo test -p rpv --lib` (499 passaram na segunda rodada;
+  na primeira, 1 teste de relógio de áudio oscilou, decisão 21); os novos: `a_paused_frame_is_idle_only_once…` e `a_still_picture_waits…`.
 
 ## Ficou
 
 - Pausado a barra não some sozinha (comportamento de antes, decisão 18).
+- Com a rede de movimento ligada sozinha (interpolação completa sem restauração), pausado continua redesenhando como
+  antes: a guarda não segura nesse modo. Não medido: a rede se desligou sozinha em 7 de 8 tentativas (decisão 23).
+- Logo depois de voltar a tocar, a rede de restauração às vezes se desliga por não acompanhar: 2 de 6 vezes no build
+  antigo e 2 de 6 no novo (decisão 20). É o que o Pedro perceberia; não é efeito desta mudança.
 - Watt da placa inteira não isolável com a área de trabalho do Pedro na mesma placa (decisão 19).
 
 ## Próximo pedaço
