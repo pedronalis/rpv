@@ -1250,6 +1250,8 @@ fn synth_on_its_own_pictures_is_unchanged() {
     let mut all = 0xCBF2_9CE4_8422_2325u64;
     for ten in [false, true] {
         let mut motion = Motion::new(&ctx, w as u32, h as u32, 41_708_333).unwrap();
+        // The hold rule off must leave the output byte for byte as before it existed.
+        motion.set_hold_above(0.0);
         // A pan of smooth noise (3 px per picture along x) under a still box, with coloured chroma.
         let frame = |i: usize| {
             picture(
@@ -1304,6 +1306,64 @@ fn synth_on_its_own_pictures_is_unchanged() {
     }
     println!("synth digest {all:016x} (baseline {SYNTH_BASELINE:016x})");
     assert_eq!(all, SYNTH_BASELINE, "synth output changed");
+}
+
+/// A pan the camera explains is interpolated; the same pan with a grainy block walking against it
+/// (the camera-compensated difference far over the limit) is held: every in-between is a.
+#[test]
+#[ignore = "flow accelerator; run under the GPU guard"]
+fn a_pair_the_camera_does_not_explain_is_held() {
+    let ctx = Arc::new(DeviceContext::headless().unwrap());
+    let (w, h) = (1280usize, 720usize);
+    for ten in [false, true] {
+        for walker in [false, true] {
+            let mut motion = Motion::new(&ctx, w as u32, h as u32, 41_708_333).unwrap();
+            let frame = |i: usize| {
+                picture(
+                    w,
+                    h,
+                    ten,
+                    i as i64,
+                    &|x, y| {
+                        let bx = 500 - 6 * i;
+                        if walker && (bx..bx + 320).contains(&x) && (250..410).contains(&y) {
+                            grain(x as i64 + 6 * i as i64, y as i64, 5)
+                        } else {
+                            smooth_noise(x as f64 - 3.0 * i as f64, y as f64)
+                        }
+                    },
+                    &|p, x, y| {
+                        128.0
+                            + 50.0
+                                * ((x as f64 - 1.5 * i as f64 + p as f64 * 7.0) / 23.0).sin() as f32
+                    },
+                )
+            };
+            let a = motion.upload(&frame(0)).unwrap();
+            let b = motion.upload(&frame(1)).unwrap();
+            let pair = motion.analyze(&a, &b).unwrap();
+            println!("ten={ten} walker={walker} camera {:?}", pair.stats.global);
+            assert!(
+                (pair.stats.global[0] - 3.0).abs() < 0.5,
+                "camera {:?}",
+                pair.stats.global
+            );
+            let still = levels(&a);
+            for local in [false, true] {
+                for alpha in [0.25f32, 0.5, 0.75] {
+                    let f = motion
+                        .synth(&pair, &a, &b, &a, &b, alpha, [0.0; 2], local)
+                        .unwrap();
+                    let same = levels(&f) == still;
+                    println!("  local={local} alpha={alpha}: equal to a {same}");
+                    assert_eq!(
+                        same, walker,
+                        "ten={ten} walker={walker} local={local} alpha={alpha}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// A static textured box over a background that pans 3 px per picture: with the offsets the
@@ -1840,8 +1900,8 @@ fn frame_from_bytes(
     model: &GpuFrame,
 ) -> GpuFrame {
     use ash::vk;
-let d = &ctx.device;
-unsafe {
+    let d = &ctx.device;
+    unsafe {
         let buffer = d
             .create_buffer(
                 &vk::BufferCreateInfo::default()
@@ -1852,8 +1912,7 @@ unsafe {
             .unwrap();
         let req = d.get_buffer_memory_requirements(buffer);
         let m = ctx.instance.get_physical_device_memory_properties(ctx.pdev);
-        let host =
-            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
         let ty = (0..m.memory_type_count)
             .find(|&i| {
                 req.memory_type_bits & (1 << i) != 0
@@ -1966,7 +2025,11 @@ fn a_buffer_frame_for_a_1088_line_card_frame_pads_from_its_last_row() {
         let p = &all.planes[k];
         let last = &p.data[(rows.start - 1) * p.stride..rows.start * p.stride];
         for y in rows {
-            assert_eq!(&p.data[y * p.stride..(y + 1) * p.stride], last, "plane {k} padding row {y}");
+            assert_eq!(
+                &p.data[y * p.stride..(y + 1) * p.stride],
+                last,
+                "plane {k} padding row {y}"
+            );
         }
     }
 }

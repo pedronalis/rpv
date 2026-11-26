@@ -11,6 +11,7 @@ struct Params {
  grid: u32,                  // flow pixels per flow vector
  local: u32,                 // 1: interpolate all motion; 0: only camera motion, hold the rest
  count: u32,                 // blend: neighbours (at most 4)
+ hold_above: f32,            // synth: hold the pair whose camera-compensated difference exceeds this (8-bit levels; 0 off)
  nb: array<vec4<f32>, 4>,    // blend: per neighbour offset x, y (source pixels) and base weight
 }
 var<immediate> pc: Params;
@@ -25,6 +26,11 @@ var<immediate> pc: Params;
 @group(0) @binding(9) var<storage, read_write> out: array<u32>;
 // One word per flow vector: 1 where frame a has texture, the only places whose flow is evidence.
 @group(0) @binding(10) var<storage, read_write> evidence: array<u32>;
+
+// The pair's mean luma difference between a(p) and b(p + camera), in 8-bit levels: [0] the sum of
+// each cell's mean in 1/64 level (129600 cells, 4K's flow, fit a u32 at 255), [1] the cells counted.
+@group(0) @binding(19) var<storage, read_write> hold: array<atomic<u32>, 2>;
+const HOLD_UNIT: f32 = 64.0;
 
 const THRESHOLD: f32 = 1.5; // forward-backward agreement, flow pixels
 
@@ -297,7 +303,40 @@ fn layer_alone(qf: vec2<f32>) -> bool {
  }
  return votes >= 17u;
 }
-// Once per pair: bit 1 of each vector's evidence word = a whole layer around it moves on its own.
+// Luma of t at source point q, bilinear.
+fn bilinear(t: texture_2d<f32>, q: vec2<f32>) -> f32 {
+ let u = q - 0.5;
+ let i = vec2<i32>(floor(u));
+ let f = u - floor(u);
+ let m = vec2<i32>(i32(pc.w) - 1, i32(pc.h) - 1);
+ let p00 = textureLoad(t, clamp(i, vec2<i32>(0), m), 0).x;
+ let p10 = textureLoad(t, clamp(i + vec2<i32>(1, 0), vec2<i32>(0), m), 0).x;
+ let p01 = textureLoad(t, clamp(i + vec2<i32>(0, 1), vec2<i32>(0), m), 0).x;
+ let p11 = textureLoad(t, clamp(i + vec2<i32>(1, 1), vec2<i32>(0), m), 0).x;
+ return mix(mix(p00, p10, f.x), mix(p01, p11, f.x), f.y);
+}
+// One cell's share of the pair's camera-compensated difference: 4x4 samples of |a(p) - b(p + g)|
+// on the pair itself (bindings 11 and 13 in a synthesis), skipped where p + g leaves the picture.
+fn hold_cell(cell: vec2<u32>) {
+ let side = f32(pc.grid * pc.scale);
+ let origin = vec2<f32>(cell) * side;
+ let g = global_flow() * f32(pc.scale);
+ let size = vec2<f32>(f32(pc.w), f32(pc.h));
+ let first = floor(origin) + 0.5;
+ let last = floor(origin + 0.75 * side) + 0.5;
+ if (any(last >= size) || any(first + g < vec2<f32>(0.0)) || any(last + g > size)) { return; }
+ var sum = 0.0;
+ for (var j = 0u; j < 4u; j++) {
+  for (var i = 0u; i < 4u; i++) {
+   let q = floor(origin + vec2<f32>(f32(i), f32(j)) * 0.25 * side) + 0.5;
+   sum += abs(textureLoad(n1_y, vec2<i32>(q), 0).x - bilinear(n2_y, q + g));
+  }
+ }
+ atomicAdd(&hold[0], u32(round(sum / 16.0 * 255.0 * HOLD_UNIT)));
+ atomicAdd(&hold[1], 1u);
+}
+// Once per pair: bit 1 of each vector's evidence word = a whole layer around it moves on its own;
+// and the pair's camera-compensated difference.
 @compute @workgroup_size(8, 8)
 fn classify(@builtin(global_invocation_id) id: vec3<u32>) {
  let size = vec2<u32>(flow_size());
@@ -305,6 +344,14 @@ fn classify(@builtin(global_invocation_id) id: vec3<u32>) {
  let pf = (vec2<f32>(id.xy) + 0.5) * f32(pc.grid);
  let i = id.y * size.x + id.x;
  evidence[i] = (evidence[i] & 1u) | select(0u, 2u, layer_alone(pf));
+ hold_cell(id.xy);
+}
+// The camera does not explain the pair (a figure moves on its own during a pan, or grain and old
+// compression swamp it): every in-between picture is a, never a torn guess.
+fn held_pair() -> bool {
+ if (pc.hold_above <= 0.0 || pc.alpha <= 0.0) { return false; }
+ let n = atomicLoad(&hold[1]);
+ return n > 0u && f32(atomicLoad(&hold[0])) > pc.hold_above * HOLD_UNIT * f32(n);
 }
 // Forward-backward disagreement of the point q of frame a (0) or b (1), and whether it moves with the camera.
 fn check(frame: u32, q: vec2<f32>) -> vec2<f32> {
@@ -342,6 +389,7 @@ fn source(frame: u32, p: vec2<f32>) -> vec3<f32> {
 // how far the picture is carried: the flow's disagreement times that distance is the position error,
 // so next to a real picture it is always used as is.
 fn synth_point(plane: u32, p: vec2<f32>) -> vec2<f32> {
+ if (held_pair()) { return sample(0u, plane, p); }
  let near = select(0u, 1u, pc.alpha > 0.5);
  let first = source(near, p);
  // Held drawing: the picture the file shows at this instant, a, until b's own time.

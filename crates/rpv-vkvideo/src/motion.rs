@@ -20,6 +20,25 @@ const POOL_IMAGES: usize = 24;
 /// Images a blend leaves free in the pool for the syntheses (and the pictures that wait for them).
 const SYNTH_HEADROOM: usize = 4;
 const BINS: usize = 2048;
+/// A pair whose mean luma difference between a(p) and b(p + camera) exceeds this, in 8-bit
+/// levels, gets no invented picture: every in-between shows a. Measured on 26/11 from the
+/// player's own pairs: clean Blu-ray pans (Mushoku) reach 1.26 at most, grainy ones that tear
+/// (Arslan) start at 2.41.
+const CAMERA_HOLD: f32 = 1.8;
+/// The shader's unit for that sum (1/64 level per cell): cells × 255 × 64 must fit a u32.
+const HOLD_UNIT: u64 = 64;
+
+/// [`CAMERA_HOLD`], or `RPV_CAMERA_HOLD=<level>` read once per process (`0` turns the rule off,
+/// for A/B runs of one build).
+fn camera_hold() -> f32 {
+    static LEVEL: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *LEVEL.get_or_init(|| parse_hold(std::env::var("RPV_CAMERA_HOLD").ok().as_deref()))
+}
+fn parse_hold(v: Option<&str>) -> f32 {
+    v.and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|l| l.is_finite() && *l >= 0.0)
+        .unwrap_or(CAMERA_HOLD)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PairStats {
@@ -162,6 +181,9 @@ pub struct PairFlow {
     fwd: Plane,
     bwd: Plane,
     evidence: Buffer,
+    /// Two words the classification sums into: the pair's camera-compensated difference (see
+    /// `hold_cell` in the shader) and the cells it counted.
+    hold: Buffer,
     /// The pair whose camera classification the evidence holds (set by the first synthesis).
     classified: std::sync::atomic::AtomicU64,
 }
@@ -241,6 +263,8 @@ pub struct Motion {
     /// and the value its last submission signals.
     blend_scratch: Option<(Buffer, Buffer)>,
     blend_done: u64,
+    /// The level above which a pair is held ([`camera_hold`]; 0 off).
+    hold_above: f32,
 }
 
 #[repr(C)]
@@ -261,7 +285,9 @@ struct Params {
     local: u32,
     /// `blend`: the neighbours (at most 4), each offset x, y in source pixels and base weight.
     count: u32,
-    _pad: [u32; 2],
+    /// `synth`: the camera-compensated difference above which the pair is held (8-bit levels; 0 off).
+    hold_above: f32,
+    _pad: u32,
     nb: [[f32; 4]; 4],
 }
 impl Params {
@@ -413,7 +439,9 @@ impl Motion {
             uncertain: false,
             blend_scratch: None,
             blend_done: 0,
+            hold_above: 0.0,
         };
+        m.set_hold_above(camera_hold());
         m.create_pipelines()?;
         let cmds = m.compute.allocate(SLOTS as u32)?;
         let sets = m.allocate_sets(SLOTS)?;
@@ -461,6 +489,8 @@ impl Motion {
             vk::DescriptorType::SAMPLED_IMAGE,
             vk::DescriptorType::STORAGE_BUFFER,
             vk::DescriptorType::STORAGE_BUFFER,
+            // Binding 19: the pair's hold measure.
+            vk::DescriptorType::STORAGE_BUFFER,
         ];
         let bindings: Vec<_> = kinds
             .iter()
@@ -504,7 +534,7 @@ impl Motion {
                 },
                 vk::DescriptorPoolSize {
                     ty: vk::DescriptorType::STORAGE_BUFFER,
-                    descriptor_count: 5 * sets,
+                    descriptor_count: 6 * sets,
                 },
             ];
             self.descriptors = ctx
@@ -893,6 +923,11 @@ impl Motion {
                         self.vectors().width as u64 * self.vectors().height as u64 * 4,
                         vk::BufferUsageFlags::STORAGE_BUFFER,
                     )?,
+                    hold: Buffer::device_local(
+                        &self.ctx,
+                        8,
+                        vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+                    )?,
                     classified: std::sync::atomic::AtomicU64::new(0),
                 });
                 self.flows.push(f.clone());
@@ -1157,6 +1192,14 @@ impl Motion {
     }
 
     /// The picture at `alpha` between a and b; points that move with the camera move `shift` more.
+    /// The level above which [`Motion::synth`] holds a pair (8-bit levels; 0 turns the rule
+    /// off). Starts at [`camera_hold`].
+    pub fn set_hold_above(&mut self, level: f32) {
+        // A flow grid too large for the shader's u32 sum leaves the rule off rather than wrapping.
+        let v = self.vectors();
+        let fits = v.width as u64 * v.height as u64 * 255 * HOLD_UNIT <= u32::MAX as u64;
+        self.hold_above = if fits { level } else { 0.0 };
+    }
     /// `local`: also interpolate motion that is not the camera's (live action); drawn animation
     /// holds it, so a new pose replaces the old one at once instead of morphing.
     /// `shown_a`, `shown_b`: the pictures that are sampled in place of a and b (their blends; a and
@@ -1194,6 +1237,7 @@ impl Motion {
         p.local = local.into();
         p.shift_x = shift[0];
         p.shift_y = shift[1];
+        p.hold_above = self.hold_above;
         let i = self.next_slot;
         self.next_slot = (i + 1) % SLOTS;
         self.timeline
@@ -1224,8 +1268,15 @@ impl Motion {
                 (3, shown_b.chroma),
                 (5, pair.flow.fwd.shader),
                 (6, pair.flow.bwd.shader),
+                // The pair itself for the hold measure, whatever is shown in its place.
+                (11, a.luma),
+                (13, b.luma),
             ],
-            &[(9, output), (10, &pair.flow.evidence)],
+            &[
+                (9, output),
+                (10, &pair.flow.evidence),
+                (19, &pair.flow.hold),
+            ],
         );
         let d = self.ctx.device.clone();
         let output = output.handle;
@@ -1234,6 +1285,8 @@ impl Motion {
         let classify = pair.flow.classified.swap(pair.a, Ordering::AcqRel) != pair.a;
         unsafe {
             if classify {
+                d.cmd_fill_buffer(cmd, pair.flow.hold.handle, 0, vk::WHOLE_SIZE, 0);
+                compute_barrier(&d, cmd);
                 d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipelines[3]);
                 d.cmd_bind_descriptor_sets(
                     cmd,
@@ -2249,6 +2302,16 @@ fn pack(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn camera_hold_reads_a_level_or_keeps_the_default() {
+        use super::{CAMERA_HOLD, parse_hold};
+        assert_eq!(parse_hold(None), CAMERA_HOLD);
+        assert_eq!(parse_hold(Some("0")), 0.0);
+        assert_eq!(parse_hold(Some(" 2.5 ")), 2.5);
+        for bad in ["", "x", "-1", "nan", "inf"] {
+            assert_eq!(parse_hold(Some(bad)), CAMERA_HOLD, "{bad:?}");
+        }
+    }
     #[test]
     fn every_pool_picture_takes_block_padded_storage_and_keeps_its_own_extent_otherwise() {
         use super::{copy_regions, stored_extent};
