@@ -77,9 +77,12 @@ const STILL: f32 = 0.3;
 /// Synthesis cost per source pixel measured in I2 (8.8 ms at 4K): kept under half a refresh by
 /// building a new picture only every `stride` refreshes.
 const SYNTH_NS_PER_PIXEL: f64 = 1.06;
-/// Share of a refresh a new picture's draw (the image graph) may take: the rest is the margin the
-/// compositor and a slow draw need.
-const PICTURE_SHARE: f64 = 0.9;
+/// Share of the refreshes a built picture stays on screen that its whole cost (synthesis, image
+/// graph, network slice) may take.
+const UP_SHARE: f64 = 0.95;
+/// How long a shorter stride must keep fitting before it is taken: a cost near the edge changes
+/// the rate of new pictures at most once a second, and never on one fast draw.
+const HOLD_NS: u64 = 1_000_000_000;
 /// Blended pictures kept at once (each holds an image of the motion module's pool of 24, beside the
 /// processor copies, at most 8, and the syntheses on their way to the screen).
 const MAX_BLENDS: usize = 6;
@@ -212,6 +215,9 @@ pub struct Interp {
     built_ago: Option<u64>,
     /// Device time of a draw that processed a new picture (see [`Interp::set_picture_cost`]).
     picture_ns: Option<u64>,
+    /// Device time of the network slice sent after each present.
+    slice_ns: u64,
+    stride: Stride,
     pumps: u64,
     next_begin: u64,
     /// Device copies of the newest processor pictures, by their identity: each is uploaded once,
@@ -257,10 +263,12 @@ impl Interp {
             Mode::All => Some(Msg::InterpFull),
         }
     }
-    /// What a draw of a new picture costs on the device, the image graph included: each built
-    /// picture is one, so they are built only as often as the card can draw them.
-    pub fn set_picture_cost(&mut self, ns: Option<u64>) {
-        self.picture_ns = ns;
+    /// What a draw of a new picture costs on the device, the image graph included, and the
+    /// network slice every refresh carries: each built picture is one draw, so they are built
+    /// only as often as the card can draw them beside the slices.
+    pub fn set_picture_cost(&mut self, picture_ns: Option<u64>, slice_ns: u64) {
+        self.picture_ns = picture_ns;
+        self.slice_ns = slice_ns;
     }
     pub fn reset(&mut self) {
         self.pics.clear();
@@ -431,7 +439,10 @@ impl Interp {
         let (a_ns, b_ns) = (self.pics[0].ns, self.pics[1].ns);
         let instant = a_ns + ((b_ns - a_ns) as f64 * f64::from(alpha)).round() as i64;
         let pixels = f64::from(self.size.0) * f64::from(self.size.1);
-        let stride = stride(pixels, self.picture_ns, interval_ns);
+        let stride = self.stride.next(
+            stride(pixels, self.picture_ns, self.slice_ns, interval_ns),
+            interval_ns,
+        );
         let a = self.pics[0].frame.identity();
         if self.mode.between() && self.debug.as_mut().is_some_and(|d| d.wants(a_ns)) {
             self.dump_pair();
@@ -1010,14 +1021,47 @@ fn decide(
     }
 }
 
-/// Refreshes each built picture stays on screen: the synthesis under half a refresh and the draw
-/// of the new picture (`picture_ns`, the image graph) under [`PICTURE_SHARE`] of the refreshes it
-/// has. A picture built on every refresh the card cannot draw lands late every other refresh.
-fn stride(pixels: f64, picture_ns: Option<u64>, interval_ns: u64) -> u64 {
+/// Refreshes each built picture must stay on screen: the synthesis, the draw of the new picture
+/// (`picture_ns`, the image graph) and the network slice each of those refreshes sends
+/// (`slice_ns`) fit together in [`UP_SHARE`] of them, all on the same card. A picture built on
+/// every refresh the card cannot draw lands late every other refresh. Before the draw was
+/// measured, the synthesis alone in half a refresh.
+fn stride(pixels: f64, picture_ns: Option<u64>, slice_ns: u64, interval_ns: u64) -> u64 {
     let refresh = interval_ns as f64;
-    let synth = (pixels * SYNTH_NS_PER_PIXEL / (0.5 * refresh)).ceil();
-    let draw = picture_ns.map_or(1.0, |ns| (ns as f64 / (PICTURE_SHARE * refresh)).ceil());
-    synth.max(draw).max(1.0) as u64
+    let synth = pixels * SYNTH_NS_PER_PIXEL;
+    let Some(draw) = picture_ns else {
+        return ((synth / (0.5 * refresh)).ceil() as u64).max(1);
+    };
+    // The room a refresh leaves beside its slice; a slice that fills it is the network's problem
+    // (it is judged too slow elsewhere): a tenth of a refresh still bounds the stride.
+    let room = (UP_SHARE * refresh - slice_ns as f64).max(0.1 * refresh);
+    (((synth + draw as f64) / room).ceil() as u64).max(1)
+}
+
+/// Refreshes each built picture stays on screen (0 before the first).
+#[derive(Default)]
+struct Stride {
+    current: u64,
+    /// How long a shorter stride has fitted without a break.
+    shorter_ns: u64,
+}
+
+impl Stride {
+    /// This refresh's stride, given the one that fits now: a longer one at once, a shorter one
+    /// once it has fitted for [`HOLD_NS`].
+    fn next(&mut self, fits: u64, interval_ns: u64) -> u64 {
+        if fits >= self.current {
+            self.shorter_ns = 0;
+            self.current = fits;
+        } else {
+            self.shorter_ns += interval_ns;
+            if self.shorter_ns >= HOLD_NS {
+                self.shorter_ns = 0;
+                self.current = fits;
+            }
+        }
+        self.current
+    }
 }
 
 /// Whether a refresh shows the last built picture again: steady keeps one per source picture;
@@ -1041,10 +1085,18 @@ mod tests {
     fn pictures_the_card_cannot_draw_per_refresh_are_built_every_other_one() {
         let refresh = 6_060_606;
         let pixels = 1280.0 * 720.0;
-        assert_eq!(stride(pixels, None, refresh), 1);
-        assert_eq!(stride(pixels, Some(2_000_000), refresh), 1);
-        let s = stride(pixels, Some(8_800_000), refresh);
+        assert_eq!(stride(pixels, None, 0, refresh), 1);
+        assert_eq!(stride(pixels, Some(2_000_000), 0, refresh), 1);
+        let s = stride(pixels, Some(8_800_000), 0, refresh);
         assert_eq!(s, 2);
+        // The synthesis (1 ms) and the network slice of every refresh count with the graph: 1 + 4
+        // ms fits 0.95 of a 6.06 ms refresh, 1 + 4 + 1 ms does not; at 1080p (21 ms graph) with
+        // a 2 ms slice each refresh, 7 refreshes hold 22 + 7 * 2 ms, 5 would not.
+        assert_eq!(stride(pixels, Some(4_000_000), 0, refresh), 1);
+        assert_eq!(stride(pixels, Some(4_000_000), 1_000_000, refresh), 2);
+        let hd = 1920.0 * 1080.0;
+        assert_eq!(stride(hd, Some(21_000_000), 0, refresh), 5);
+        assert_eq!(stride(hd, Some(21_000_000), 2_000_000, refresh), 7);
         // A run of refreshes in camera mode, the pair changing on the fourth: no two builds in a
         // row, a change of pair included, and a hold in between starts over with a build.
         let mut ago = None;
@@ -1067,6 +1119,19 @@ mod tests {
             }
         }
         assert_eq!(built, [0, 2, 4, 6]);
+        // A cost at the edge: a longer stride at once, a shorter one only after a second of
+        // fitting without a break (a cold start's stride of 3 comes back to 2).
+        let (mut st, ms10) = (Stride::default(), 10_000_000);
+        assert_eq!(st.next(3, ms10), 3);
+        for _ in 0..50 {
+            assert_eq!(st.next(2, ms10), 3);
+        }
+        assert_eq!(st.next(3, ms10), 3);
+        for _ in 0..99 {
+            assert_eq!(st.next(2, ms10), 3);
+        }
+        assert_eq!(st.next(2, ms10), 2);
+        assert_eq!(st.next(4, ms10), 4);
         // Steady still keeps one picture per source picture.
         assert!(reuses(Mode::Steady, true, None, 1));
         assert!(!reuses(Mode::Steady, false, Some(0), 4));
