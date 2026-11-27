@@ -598,6 +598,7 @@ impl Gpu {
                 self.subtitles = self.create_subtitles().ok();
                 self.subtitle_dirty = true;
             }
+            self.present_black()?;
         }
         if log_timing {
             eprintln!(
@@ -855,6 +856,20 @@ impl Gpu {
     /// Draws one test-pattern frame (a white bar at `bar_x`), presents it and returns the timing rows
     /// that became available (they refer to earlier presents).
     pub fn draw_test_pattern(&mut self, bar_x: u32) -> Res<Vec<Row>> {
+        self.draw_fill(0.08, Some(bar_x))
+    }
+    /// Presents one black frame at the swapchain's size. Until a resized window gets a buffer
+    /// of its new size the compositor shows the last one (Hyprland edge-clamps it into streaks),
+    /// and the next picture may first spend seconds building its pipeline.
+    pub fn present_black(&mut self) -> Res<()> {
+        let aim = self.aim.take();
+        self.draw_fill(0.0, None)?;
+        // Black is not the picture: the next one is presented even if unchanged.
+        self.must_present = true;
+        self.aim = aim;
+        Ok(())
+    }
+    fn draw_fill(&mut self, background: f32, bar_x: Option<u32>) -> Res<Vec<Row>> {
         let f = self.frame;
         let fence = self.fences[f];
         unsafe { self.device.wait_for_fences(&[fence], true, u64::MAX)? };
@@ -904,7 +919,7 @@ impl Gpu {
                 .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
                 .load_op(vk::AttachmentLoadOp::CLEAR)
                 .store_op(vk::AttachmentStoreOp::STORE)
-                .clear_value(color(0.08))];
+                .clear_value(color(background))];
             let area = vk::Rect2D {
                 offset: vk::Offset2D::default(),
                 extent: e,
@@ -916,27 +931,29 @@ impl Gpu {
                     .layer_count(1)
                     .color_attachments(&att),
             );
-            let w = 32.min(e.width);
-            let x = bar_x % (e.width - w + 1);
-            self.device.cmd_clear_attachments(
-                cb,
-                &[vk::ClearAttachment {
-                    aspect_mask: vk::ImageAspectFlags::COLOR,
-                    color_attachment: 0,
-                    clear_value: color(1.0),
-                }],
-                &[vk::ClearRect {
-                    rect: vk::Rect2D {
-                        offset: vk::Offset2D { x: x as i32, y: 0 },
-                        extent: vk::Extent2D {
-                            width: w,
-                            height: e.height,
+            if let Some(bar_x) = bar_x {
+                let w = 32.min(e.width);
+                let x = bar_x % (e.width - w + 1);
+                self.device.cmd_clear_attachments(
+                    cb,
+                    &[vk::ClearAttachment {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        color_attachment: 0,
+                        clear_value: color(1.0),
+                    }],
+                    &[vk::ClearRect {
+                        rect: vk::Rect2D {
+                            offset: vk::Offset2D { x: x as i32, y: 0 },
+                            extent: vk::Extent2D {
+                                width: w,
+                                height: e.height,
+                            },
                         },
-                    },
-                    base_array_layer: 0,
-                    layer_count: 1,
-                }],
-            );
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    }],
+                );
+            }
             self.device.cmd_end_rendering(cb);
             barrier(
                 &self.device,

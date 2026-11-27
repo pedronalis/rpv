@@ -326,6 +326,8 @@ struct App {
     preroll_start_id: u64,
     /// When the first picture of the file was first presented, for the VRR wait.
     preroll_since: Option<Instant>,
+    /// Until when the first picture waits for the fullscreen asked at window creation.
+    settle_until: Option<Instant>,
     /// Whether the panel left its fixed grid since the file opened.
     vrr_seen: rpv::pacing::VrrSeen,
     selection_clock: rpv::selection::SelectionClock,
@@ -577,6 +579,8 @@ const VRR_LEAD_NS: u64 = 1_500_000;
 /// How often a loop holding a still picture looks for a change no window event announces (a
 /// worker's result, a notice running out, a paused seek's frame).
 const STILL_POLL: Duration = Duration::from_millis(50);
+/// The longest the first picture waits for a compositor to grant the fullscreen it was asked.
+const SETTLE_WAIT: Duration = Duration::from_millis(500);
 
 /// What the interface shows of the open file that does not change while it plays.
 struct UiFile {
@@ -1815,6 +1819,15 @@ impl App {
         }
     }
     fn frame(&mut self, el: &ActiveEventLoop) {
+        // Hyprland grants the fullscreen only after the first (black) buffer: a picture drawn
+        // before then is built, seconds on a cold shader cache, for the passing tiled size.
+        if let Some(until) = self.settle_until {
+            let granted = self.window.as_ref().is_none_or(|w| w.fullscreen().is_some());
+            if !granted && Instant::now() < until {
+                return;
+            }
+            self.settle_until = None;
+        }
         let Some(gpu) = self.gpu.as_mut() else { return };
         let step = (gpu.extent().width / 240).max(1);
         let t0 = Instant::now();
@@ -3134,8 +3147,14 @@ impl ApplicationHandler for App {
             self.settings.image_grain,
             self.settings.image_chroma_guided,
         ) {
-            Ok(g) => {
+            Ok(mut g) => {
                 eprintln!("rpv: tempo de apresentação via {}", g.mode);
+                // Hyprland maps a fullscreen request tiled and sends the fullscreen size only
+                // after the first buffer: a black one, so the first picture is built at that size.
+                if let Err(e) = g.present_black() {
+                    return self.fail(el, e);
+                }
+                self.settle_until = Some(Instant::now() + SETTLE_WAIT);
                 self.gpu = Some(g);
                 if let (Some(media), Some(path)) = (self.playback.take(), self.opts.file.clone()) {
                     let newest = self
@@ -3250,12 +3269,19 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::Resized(size) if size.width > 0 && size.height > 0 => {
-                if let Some(Err(e)) = self
-                    .gpu
-                    .as_mut()
-                    .map(|g| g.resize(size.width, size.height, self.opts.log_timing.is_some()))
-                {
-                    self.fail(el, e);
+                let log = self.opts.log_timing.is_some();
+                let resized = self.gpu.as_mut().map(|g| {
+                    let before = g.present_id;
+                    g.resize(size.width, size.height, log)
+                        .map(|()| (before, g.present_id))
+                });
+                match resized {
+                    Some(Err(e)) => self.fail(el, e),
+                    // The new size's black frame is no picture: preroll waits for one after it.
+                    Some(Ok((before, after))) if self.preroll && after != before => {
+                        self.preroll_start_id = after + 1;
+                    }
+                    _ => {}
                 }
             }
             WindowEvent::KeyboardInput { event, .. }
@@ -3485,6 +3511,7 @@ fn main() -> ExitCode {
         preroll: playback.is_some(),
         preroll_start_id: 1,
         preroll_since: None,
+        settle_until: None,
         vrr_seen: Default::default(),
         selection_clock: Default::default(),
         pace: Default::default(),
