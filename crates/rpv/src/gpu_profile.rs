@@ -14,16 +14,19 @@ pub(super) struct Profile {
     pool: vk::QueryPool,
     bits: u32,
     period: f32,
-    pending: [Option<(u64, bool, bool)>; FRAMES_IN_FLIGHT],
+    pending: [Option<(u64, bool, bool, bool)>; FRAMES_IN_FLIGHT],
     /// The stage file, only under `RPV_GPU_PROFILE`; the timer runs without it.
     output: Option<std::io::BufWriter<std::fs::File>>,
     cost: PictureCost,
+    /// Device time of the final step only (OSD, subtitles and `record_encode`: point 4 -> 5).
+    final_cost: PictureCost,
 }
 
 /// The timestamps the picture cost reads: the quality draw's work, from its start through the
 /// image graph, the overlay and the encode, without the copy to the swapchain image (point 5 to
 /// 6), which waits for the compositor to give the image back.
 const COST_FROM: usize = 0;
+const FINAL_FROM: usize = 4;
 const COST_TO: usize = 5;
 
 /// The card is 2-3 times slower for 0.3-0.45 s after an idle stretch (AGENTS.md): draws that
@@ -118,23 +121,23 @@ impl Profile {
             pending: [None; FRAMES_IN_FLIGHT],
             output,
             cost: PictureCost::default(),
+            final_cost: PictureCost::default(),
         }))
     }
 
     // The caller has waited for this slot's fence; never wait on a query in the frame loop.
     pub(super) fn collect(&mut self, device: &ash::Device, slot: usize) -> Res<()> {
-        if let Some((seq, fresh, costed)) = self.pending[slot].take() {
+        if let Some((seq, fresh, costed, encoded)) = self.pending[slot].take() {
             let now = std::time::Instant::now();
-            // A new picture drawn without the image graph (image quality off, a fallback): the
-            // graph's cost no longer applies.
-            if fresh && !costed {
+            // A draw without the image graph (image quality off, a fallback): old graph costs no longer apply.
+            if (fresh || encoded) && !costed {
                 self.cost.reset();
+                self.final_cost.reset();
             }
             let Some(output) = self.output.as_mut() else {
-                // The timer alone writes two timestamps and never stops a draw: a reading not
-                // ready is skipped.
-                let mut at = [[0u64; 1]; 2];
-                for (k, point) in [COST_FROM, COST_TO].into_iter().enumerate() {
+                // The timer alone reads the points used for full and final costs and never stalls.
+                let mut at = [[0u64; 1]; 3];
+                for (k, point) in [COST_FROM, FINAL_FROM, COST_TO].into_iter().enumerate() {
                     if unsafe {
                         device.get_query_pool_results(
                             self.pool,
@@ -148,11 +151,18 @@ impl Profile {
                         return Ok(());
                     }
                 }
-                if fresh && costed {
+                if costed {
                     let mask = u64::MAX >> (64 - self.bits);
-                    let ticks = at[1][0].wrapping_sub(at[0][0]) & mask;
-                    let ns = (ticks as f64 * self.period as f64).round() as u64;
-                    self.cost.sample(now, ns);
+                    if fresh {
+                        let ticks = at[2][0].wrapping_sub(at[0][0]) & mask;
+                        let ns = (ticks as f64 * self.period as f64).round() as u64;
+                        self.cost.sample(now, ns);
+                    }
+                    if encoded {
+                        let ticks = at[2][0].wrapping_sub(at[1][0]) & mask;
+                        let ns = (ticks as f64 * self.period as f64).round() as u64;
+                        self.final_cost.sample(now, ns);
+                    }
                 }
                 return Ok(());
             };
@@ -168,6 +178,10 @@ impl Profile {
             let d = durations(ticks, self.bits, self.period);
             if fresh && costed {
                 self.cost.sample(now, d[COST_FROM..COST_TO].iter().sum());
+            }
+            if encoded && costed {
+                self.final_cost
+                    .sample(now, d[FINAL_FROM..COST_TO].iter().sum());
             }
             writeln!(
                 output,
@@ -190,9 +204,14 @@ impl Profile {
     pub(super) fn picture_ns(&self) -> Option<u64> {
         self.cost.value()
     }
+    /// The smoothed device time of the final step only (OSD, subtitles and `record_encode`).
+    pub(super) fn final_ns(&self) -> Option<u64> {
+        self.final_cost.value()
+    }
     /// The image graph or the picture size changed: measure anew.
     pub(super) fn forget_cost(&mut self) {
         self.cost.reset();
+        self.final_cost.reset();
     }
 
     pub(super) fn begin(
@@ -203,11 +222,12 @@ impl Profile {
         seq: u64,
         fresh: bool,
         costed: bool,
+        encoded: bool,
     ) {
         unsafe {
             device.cmd_reset_query_pool(cb, self.pool, (slot * POINTS) as u32, POINTS as u32);
         }
-        self.pending[slot] = Some((seq, fresh, costed));
+        self.pending[slot] = Some((seq, fresh, costed, encoded));
         self.mark(device, cb, slot, 0);
     }
 
@@ -219,7 +239,7 @@ impl Profile {
         point: usize,
     ) {
         // Without a stage file only the points the cost reads are written.
-        if self.output.is_none() && point != COST_FROM && point != COST_TO {
+        if self.output.is_none() && point != COST_FROM && point != FINAL_FROM && point != COST_TO {
             return;
         }
         unsafe {
@@ -273,6 +293,23 @@ mod tests {
         c.sample(t0 + ms(5_560), 30_000_000);
         c.reset();
         assert_eq!(c.value(), None);
+    }
+
+    #[test]
+    fn final_step_cost_tracks_cold_and_warm_draws_separately_and_resets() {
+        let ms = std::time::Duration::from_millis;
+        let t0 = std::time::Instant::now();
+        let mut final_c = PictureCost::default();
+        for k in 0..13 {
+            final_c.sample(t0 + ms(k * 40), 600_000);
+        }
+        assert_eq!(final_c.value(), Some(600_000));
+        final_c.sample(t0 + ms(520), 120_000);
+        assert_eq!(final_c.value(), Some(120_000));
+        final_c.sample(t0 + ms(530), 200_000);
+        assert_eq!(final_c.value(), Some(130_000));
+        final_c.reset();
+        assert_eq!(final_c.value(), None);
     }
 
     #[test]

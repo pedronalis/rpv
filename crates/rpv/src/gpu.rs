@@ -1008,14 +1008,19 @@ impl Gpu {
             .or_else(|| self.observed_refresh.nominal_ns())
     }
     /// What drawing a new picture costs on the queue (the smoothed device time of the image
-    /// graph), and the largest network slice sent after every present while the network runs.
+    /// graph, or the final step alone when pre-OSD picture caching is active), and the largest
+    /// network slice sent after every present while the network runs.
     /// No picture cost until a warm draw of the current graph was read back, without timestamps,
     /// or while the picture is drawn without the image graph.
     pub fn picture_cost_ns(&self) -> (Option<u64>, u64) {
-        (
-            self.profile.as_ref().and_then(|p| p.picture_ns()),
-            self.slice_peak_ns().unwrap_or(0),
-        )
+        let picture = self.profile.as_ref().and_then(|p| {
+            if rpv::interp::chain_ahead() && !self.paired_engaged() {
+                p.final_ns()
+            } else {
+                p.picture_ns()
+            }
+        });
+        (picture, self.slice_peak_ns().unwrap_or(0))
     }
     /// The output refresh period when the compositor or the presentation timing told it.
     pub fn known_refresh_ns(&self) -> Option<u64> {

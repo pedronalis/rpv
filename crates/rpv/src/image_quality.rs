@@ -759,4 +759,25 @@ mod tests {
         ten.settings.source.depth = 10;
         assert!(ten.requires_pipeline(&decoded.settings));
     }
+
+    #[test]
+    fn zero_overlay_key_stays_invariant_across_osd_changes_for_pre_osd_caching() {
+        let f = Frame::Cpu(frame(PixelFormat::Yuv420p));
+        let k0 = request_with(&f, [2560, 1440], 0, Options::default()).unwrap();
+        let k1 = request_with(&f, [2560, 1440], 0, Options::default()).unwrap();
+        let mut cache = Cache::default();
+        cache.submitted(k0);
+        assert!(!cache.needs_redraw(&k1));
+        let k_opt = request_with(
+            &f,
+            [2560, 1440],
+            0,
+            Options {
+                deband: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(cache.needs_redraw(&k_opt));
+    }
 }

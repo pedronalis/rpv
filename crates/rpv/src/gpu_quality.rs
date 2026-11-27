@@ -685,7 +685,58 @@ impl NeuralNet for SharedPlan {
         unsafe { NeuralNet::record(&mut *self.0.borrow_mut(), cb, steps) }
     }
 }
+struct SavedCanvas {
+    device: ash::Device,
+    image: vk::Image,
+    view: vk::ImageView,
+    memory: vk::DeviceMemory,
+    extent: [u32; 2],
+    initialized: bool,
+}
+impl Drop for SavedCanvas {
+    fn drop(&mut self) {
+        unsafe {
+            self.device.destroy_image_view(self.view, None);
+            self.device.destroy_image(self.image, None);
+            self.device.free_memory(self.memory, None);
+        }
+    }
+}
+#[derive(Default)]
+struct SavedSlot {
+    canvas: Option<SavedCanvas>,
+    key: Option<Key>,
+    grain_opt: bool,
+    used: u64,
+}
+impl SavedSlot {
+    fn invalidate(&mut self) {
+        self.key = None;
+        self.grain_opt = false;
+    }
+    fn matches(&self, candidate: &Key, grain_opt: bool) -> bool {
+        let Some(saved) = &self.key else {
+            return false;
+        };
+        saved.picture == candidate.picture
+            && self.grain_opt == grain_opt
+            && saved.settings == candidate.settings
+            && saved.grain_model == candidate.grain_model
+            && saved.grain_floor == candidate.grain_floor
+            && saved.metadata == candidate.metadata
+            && saved.edge_upscale == candidate.edge_upscale
+            && saved.upscaled_master == candidate.upscaled_master
+    }
+}
 pub(super) struct Quality {
+    synth_hold: Option<rpv_vkvideo::CanvasHold>,
+    in_flight_gpu: Vec<rpv_vkvideo::GpuFrame>,
+    saved: [SavedSlot; 2],
+    saved_tick: u64,
+    saved_disabled: bool,
+    saved_overlay: Option<u64>,
+    encoded_id: Option<u64>,
+    last_synth_id: Option<u64>,
     pub(super) pipeline: Pipeline,
     /// Present with a network: what to record per refresh and what a shown frame gets.
     slicer: Option<Scheduler>,
@@ -725,6 +776,14 @@ impl Quality {
             slicer = Some(Scheduler::new(cuts));
         }
         Ok(Self {
+            synth_hold: None,
+            in_flight_gpu: Vec::new(),
+            saved: Default::default(),
+            saved_tick: 0,
+            saved_disabled: false,
+            saved_overlay: None,
+            encoded_id: None,
+            last_synth_id: None,
             pipeline,
             slicer,
             sliced,
@@ -1174,6 +1233,35 @@ impl Gpu {
     /// Why the image graph does not draw.
     pub fn quality_off(&self) -> Option<&rpv::stats::QualityOff> {
         self.quality_off.as_ref()
+    }
+    /// Slices in the active restoration network plan (0 without one).
+    pub fn restoration_slice_count(&self) -> usize {
+        self.quality
+            .as_ref()
+            .and_then(|q| q.slicer.as_ref())
+            .map_or(0, Scheduler::slice_count)
+    }
+    /// Source picture identities currently cached pre-OSD on device.
+    pub fn saved_picture_ids(&self) -> [Option<u64>; 2] {
+        self.quality.as_ref().map_or([None, None], |q| {
+            [
+                q.saved[0].key.as_ref().map(|k| k.picture),
+                q.saved[1].key.as_ref().map(|k| k.picture),
+            ]
+        })
+    }
+    /// Source picture currently held, ready, or sliced in the restoration scheduler.
+    pub fn neural_tracked_id(&self) -> Option<u64> {
+        self.quality
+            .as_ref()
+            .and_then(|q| q.slicer.as_ref())
+            .and_then(Scheduler::tracked_id)
+    }
+    /// Whether the active pipeline currently holds the finished neural output for source picture `id`.
+    pub fn neural_holds(&self, id: u64) -> bool {
+        self.quality
+            .as_ref()
+            .is_some_and(|q| q.pipeline.sliced_holds(id))
     }
     /// Frames whose network finished in time, and frames shown with the classic picture instead.
     pub fn neural_counts(&self) -> (u64, u64) {
@@ -2228,61 +2316,267 @@ impl Gpu {
         self.video_pts = None;
         self.draw_video(frame, overlay, false)
     }
-    pub(super) fn draw_quality(
+    fn create_saved_canvas(&self, extent: [u32; 2]) -> Res<SavedCanvas> {
+        let format = vk::Format::R32G32B32A32_SFLOAT;
+        unsafe {
+            let image = self.device.create_image(
+                &vk::ImageCreateInfo::default()
+                    .image_type(vk::ImageType::TYPE_2D)
+                    .format(format)
+                    .extent(vk::Extent3D {
+                        width: extent[0],
+                        height: extent[1],
+                        depth: 1,
+                    })
+                    .mip_levels(1)
+                    .array_layers(1)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .tiling(vk::ImageTiling::OPTIMAL)
+                    .usage(
+                        vk::ImageUsageFlags::SAMPLED
+                            | vk::ImageUsageFlags::TRANSFER_SRC
+                            | vk::ImageUsageFlags::TRANSFER_DST,
+                    )
+                    .sharing_mode(vk::SharingMode::EXCLUSIVE),
+                None,
+            )?;
+            let req = self.device.get_image_memory_requirements(image);
+            let memory = match self
+                .memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
+                .and_then(|ty| {
+                    Ok(self.device.allocate_memory(
+                        &vk::MemoryAllocateInfo::default()
+                            .allocation_size(req.size)
+                            .memory_type_index(ty),
+                        None,
+                    )?)
+                }) {
+                Ok(m) => m,
+                Err(e) => {
+                    self.device.destroy_image(image, None);
+                    return Err(e);
+                }
+            };
+            let view = (|| -> Res<vk::ImageView> {
+                self.device.bind_image_memory(image, memory, 0)?;
+                Ok(self.device.create_image_view(
+                    &vk::ImageViewCreateInfo::default()
+                        .image(image)
+                        .view_type(vk::ImageViewType::TYPE_2D)
+                        .format(format)
+                        .subresource_range(COLOR_RANGE),
+                    None,
+                )?)
+            })();
+            let view = match view {
+                Ok(v) => v,
+                Err(e) => {
+                    self.device.destroy_image(image, None);
+                    self.device.free_memory(memory, None);
+                    return Err(e);
+                }
+            };
+            Ok(SavedCanvas {
+                device: self.device.clone(),
+                image,
+                view,
+                memory,
+                extent,
+                initialized: false,
+            })
+        }
+    }
+    /// Allocates or resizes pre-OSD slot `slot` to `extent`; disables saving cleanly on OOM.
+    fn ensure_saved_slot(&mut self, slot: usize, extent: [u32; 2]) -> bool {
+        let needs = {
+            let Some(q) = self.quality.as_ref() else {
+                return false;
+            };
+            if q.saved_disabled {
+                return false;
+            }
+            q.saved[slot]
+                .canvas
+                .as_ref()
+                .is_none_or(|c| c.extent != extent)
+        };
+        if !needs {
+            return true;
+        }
+        if let Some(q) = self.quality.as_mut() {
+            q.saved[slot].invalidate();
+            q.saved[slot].canvas = None;
+        }
+        match self.create_saved_canvas(extent) {
+            Ok(canvas) => {
+                if let Some(q) = self.quality.as_mut() {
+                    q.saved[slot].canvas = Some(canvas);
+                }
+                true
+            }
+            Err(_) => {
+                if let Some(q) = self.quality.as_mut() {
+                    q.saved_disabled = true;
+                    for s in &mut q.saved {
+                        s.invalidate();
+                        s.canvas = None;
+                    }
+                }
+                false
+            }
+        }
+    }
+    /// Records an exact `R32G32B32A32_SFLOAT` image copy from `src` to `dst` in `cb`.
+    unsafe fn record_copy_canvas(
+        &self,
+        cb: vk::CommandBuffer,
+        src: vk::Image,
+        src_old_layout: vk::ImageLayout,
+        dst: vk::Image,
+        dst_old_layout: vk::ImageLayout,
+        extent: [u32; 2],
+    ) {
+        unsafe {
+            barrier(
+                &self.device,
+                cb,
+                src,
+                (
+                    src_old_layout,
+                    vk::PipelineStageFlags2::ALL_COMMANDS,
+                    vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
+                ),
+                (
+                    vk::ImageLayout::GENERAL,
+                    vk::PipelineStageFlags2::TRANSFER,
+                    vk::AccessFlags2::TRANSFER_READ,
+                ),
+            );
+            barrier(
+                &self.device,
+                cb,
+                dst,
+                (
+                    dst_old_layout,
+                    vk::PipelineStageFlags2::ALL_COMMANDS,
+                    vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
+                ),
+                (
+                    vk::ImageLayout::GENERAL,
+                    vk::PipelineStageFlags2::TRANSFER,
+                    vk::AccessFlags2::TRANSFER_WRITE,
+                ),
+            );
+            let region = [vk::ImageCopy::default()
+                .src_subresource(
+                    vk::ImageSubresourceLayers::default()
+                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .layer_count(1),
+                )
+                .dst_subresource(
+                    vk::ImageSubresourceLayers::default()
+                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .layer_count(1),
+                )
+                .extent(vk::Extent3D {
+                    width: extent[0],
+                    height: extent[1],
+                    depth: 1,
+                })];
+            self.device.cmd_copy_image(
+                cb,
+                src,
+                vk::ImageLayout::GENERAL,
+                dst,
+                vk::ImageLayout::GENERAL,
+                &region,
+            );
+            barrier(
+                &self.device,
+                cb,
+                dst,
+                (
+                    vk::ImageLayout::GENERAL,
+                    vk::PipelineStageFlags2::TRANSFER,
+                    vk::AccessFlags2::TRANSFER_WRITE,
+                ),
+                (
+                    vk::ImageLayout::GENERAL,
+                    vk::PipelineStageFlags2::ALL_COMMANDS,
+                    vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
+                ),
+            );
+            barrier(
+                &self.device,
+                cb,
+                src,
+                (
+                    vk::ImageLayout::GENERAL,
+                    vk::PipelineStageFlags2::TRANSFER,
+                    vk::AccessFlags2::TRANSFER_READ,
+                ),
+                (
+                    vk::ImageLayout::GENERAL,
+                    vk::PipelineStageFlags2::ALL_COMMANDS,
+                    vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
+                ),
+            );
+        }
+    }
+    /// Computes a key for `frame` without advancing stateful per-frame ramps/latches.
+    fn inspect_quality_key(
         &mut self,
         frame: &Frame,
-        overlay: Option<&[u32]>,
+        overlay_token: u64,
         allow_gentle_cleanup: bool,
-        hold: bool,
-    ) -> Res<Vec<Row>> {
-        unsafe {
-            self.device.wait_for_fences(&self.fences, true, u64::MAX)?;
-        }
-        // A seek or an open: "rife2x" starts over (the classic path does the same).
-        if self.video_pts.is_none() {
-            self.paired_event(neural_slices::PairedEvent::Seek);
-        }
-        // The presenting submits are complete. A slice runs after its refresh's present and is
-        // seen complete here only when its fence says so (the first slice of a run is waited
-        // for: the next draw rewrites the parameters it reads).
-        if self.slice_complete()
-            && let Some(q) = self.quality.as_mut()
-        {
-            if let Some(s) = q.slicer.as_mut() {
-                s.completed();
-            }
-            // The planes the first slice read can go back to the decoder.
-            if std::mem::take(&mut q.lease_armed) {
-                q.lease = None;
-            }
-        }
-        if self.overlay_dirty || self.subtitle_dirty {
-            self.quality_overlay_epoch = self.quality_overlay_epoch.wrapping_add(1);
-        }
-        self.prepare_subtitles();
-        let mut key = match image_quality::request_with(
+    ) -> ImageResult<(Key, Option<Net>)> {
+        let mut key = image_quality::request_with(
             frame,
             [self.sc.extent.width, self.sc.extent.height],
-            self.quality_overlay_epoch.wrapping_mul(2) | u64::from(overlay.is_some()),
+            overlay_token,
             self.quality_options,
-        ) {
-            Ok(v) => v,
-            Err(e) => return self.quality_fallback(e, frame, overlay),
-        };
-        // The mark arrives per file, after playback started; the edge stage it may switch on
-        // is part of the graph, so this rebuilds the pipeline once.
+        )?;
         key.set_upscaled_master(self.quality_upscaled_master);
-        // Interpolated pictures may copy the source codec. Keep one dose for the whole mode.
         key.restrict_gentle_cleanup(allow_gentle_cleanup);
         if self.quality_edge_blocked == Some((key.settings.source.visible, key.settings.canvas)) {
             key.forbid_edge();
         }
-        let source_ns = self
-            .metadata
-            .get(&(self.present_id + 1))
-            .map(|m| m.0.saturating_mul(1000));
-        let reset_peak = self.video_pts.is_none();
-        // Grain and cleanup must reset the same compression history on seek/open.
+        let wanted_net = self.neural_net(&key, 0.0);
+        key.set_neural(
+            wanted_net.is_some(),
+            wanted_net == Some(Net::Restore2xAnime),
+        );
+        key.grain_model = self
+            .quality_grain_model
+            .as_ref()
+            .is_some_and(|m| !rpv_image::restore::grain::is_empty(m));
+        key.grain_floor = if self.quality_options.grain_guard {
+            self.quality_grain_floor
+        } else {
+            [0.0; 8]
+        };
+        Ok((key, wanted_net))
+    }
+    /// Computes a full key for `frame`, advancing compression/grain ramps in display order.
+    fn prepare_quality_key(
+        &mut self,
+        frame: &Frame,
+        overlay_token: u64,
+        allow_gentle_cleanup: bool,
+        source_ns: Option<i64>,
+        reset_peak: bool,
+    ) -> ImageResult<(Key, Option<Net>, Option<i64>)> {
+        let mut key = image_quality::request_with(
+            frame,
+            [self.sc.extent.width, self.sc.extent.height],
+            overlay_token,
+            self.quality_options,
+        )?;
+        key.set_upscaled_master(self.quality_upscaled_master);
+        key.restrict_gentle_cleanup(allow_gentle_cleanup);
+        if self.quality_edge_blocked == Some((key.settings.source.visible, key.settings.canvas)) {
+            key.forbid_edge();
+        }
         let delta = if reset_peak {
             0.0
         } else {
@@ -2306,186 +2600,170 @@ impl Gpu {
             wanted_net.is_some(),
             wanted_net == Some(Net::Restore2xAnime),
         );
-        // The file's own grain, whatever the resynthesis key says: a scan that measured no
-        // grain has nothing to protect, so the contour cleanup keeps its full limits.
         key.grain_model = self
             .quality_grain_model
             .as_ref()
             .is_some_and(|m| !rpv_image::restore::grain::is_empty(m));
-        // Zeros when the key is off, so nothing downstream sees a floor it must not use.
         key.grain_floor = if self.quality_options.grain_guard {
             self.quality_grain_floor
         } else {
             [0.0; 8]
         };
-        let replace = self
-            .quality
-            .as_ref()
-            .is_none_or(|q| key.requires_pipeline(q.pipeline.settings()));
-        // A frame shown classic whose own network has since finished is drawn once more.
-        let redraw = replace
-            || self
-                .quality
-                .as_ref()
-                .is_some_and(|q| q.cache.needs_redraw(&key))
-            || self
-                .quality
-                .as_ref()
-                .and_then(|q| q.slicer.as_ref())
-                .is_some_and(|s| s.refresh_due());
-        self.quality_neural.new_picture = redraw;
-        let mut adopt = None;
-        if redraw {
-            let same_picture = !replace
-                && self
-                    .quality
-                    .as_ref()
-                    .is_some_and(|q| q.cache_picture() == Some(key.picture));
-            let bytes = if !same_picture {
-                if let Frame::Cpu(f) = frame {
-                    match image_quality::canonical(f) {
-                        Ok(v) => Some(v),
-                        Err(e) => return self.quality_fallback(e, frame, overlay),
-                    }
-                } else {
-                    None
+        Ok((key, wanted_net, source_ns))
+    }
+    /// Replaces or builds `self.quality` for `key` after waiting for any slice in flight.
+    fn rebuild_quality_for(
+        &mut self,
+        key: &mut Key,
+        wanted_net: Option<Net>,
+        bytes_len: u64,
+    ) -> ImageResult<()> {
+        let Some(ctx) = self.decode_context.clone() else {
+            return Err(rpv_image_vk::Error::Invalid("owned device context unavailable"));
+        };
+        let fma_enabled = self.quality_fma;
+        let int8_enabled = self.quality_int8;
+        let upload = bytes_len.max(4);
+        let net = match wanted_net.filter(|_| key.settings.neural) {
+            Some(n) => {
+                let plan = self.neural_plan(n, key.settings.source.extent);
+                if plan.is_none() {
+                    key.set_neural(false, false);
                 }
+                plan.map(|plan| (n, plan))
+            }
+            None => None,
+        };
+        if let Some(s) = self.quality.as_ref().and_then(|q| q.slicer.as_ref()) {
+            let (done, late) = s.counts();
+            self.quality_neural.base.0 += done;
+            self.quality_neural.base.1 += late;
+        }
+        self.quality_neural.next = None;
+        self.quality_neural.next_seen = None;
+        self.wait_slices();
+        let (old_source, began) = (
+            self.quality.as_ref().map(|q| q.pipeline.settings().source),
+            std::time::Instant::now(),
+        );
+        let mut prepared = self.quality_neural.prepared.take();
+        let built = build_settled(
+            key,
+            wanted_net,
+            &mut self.quality_neural.refused,
+            &mut self.quality_edge_blocked,
+            |k, with_net| {
+                replace_completed(&mut self.quality, || {
+                    Quality::new(
+                        ctx.clone(),
+                        k,
+                        upload,
+                        fma_enabled,
+                        int8_enabled,
+                        net.clone().filter(|_| with_net),
+                        if with_net { prepared.take() } else { None },
+                    )
+                })
+            },
+        );
+        if let Some(p) = &mut self.profile {
+            p.forget_cost();
+        }
+        if built.is_ok() {
+            trace(
+                self.present_id + 1,
+                format_args!(
+                    "pipeline {:.1} ms from {old_source:?} to {:?}",
+                    began.elapsed().as_secs_f64() * 1e3,
+                    key.settings.source
+                ),
+            );
+        }
+        built
+    }
+    /// Prepares `q.pipeline` and `slicer` to restore `frame` (`key`) on the GPU.
+    /// Returns `(adopt_id, uploaded_bytes, gpu_wait)`.
+    fn prepare_restore_endpoint(
+        &mut self,
+        frame: &Frame,
+        key: &Key,
+        same_picture: bool,
+        source_ns: Option<i64>,
+        reset_peak: bool,
+        allow_slicer_show: bool,
+    ) -> ImageResult<(Option<u64>, u64, Option<rpv_vkvideo::GpuFrame>)> {
+        let bytes = if !same_picture {
+            if let Frame::Cpu(f) = frame {
+                Some(image_quality::canonical(f)?)
             } else {
                 None
-            };
-            if replace {
-                let Some(ctx) = self.decode_context.clone() else {
-                    return self.quality_fallback(
-                        rpv_image_vk::Error::Invalid("owned device context unavailable"),
-                        frame,
-                        overlay,
-                    );
-                };
-                let fma_enabled = self.quality_fma;
-                let int8_enabled = self.quality_int8;
-                let upload = bytes.as_ref().map_or(4, |b| b.len().max(4)) as u64;
-                let net = match wanted_net.filter(|_| key.settings.neural) {
-                    Some(n) => {
-                        let plan = self.neural_plan(n, key.settings.source.extent);
-                        if plan.is_none() {
-                            // Not enough memory: this picture takes the classic path.
-                            key.set_neural(false, false);
-                        }
-                        plan.map(|plan| (n, plan))
-                    }
-                    None => None,
-                };
-                if let Some(s) = self.quality.as_ref().and_then(|q| q.slicer.as_ref()) {
-                    let (done, late) = s.counts();
-                    self.quality_neural.base.0 += done;
-                    self.quality_neural.base.1 += late;
-                }
-                self.quality_neural.next = None;
-                self.quality_neural.next_seen = None;
-                // A slice in flight uses what the replacement destroys.
-                self.wait_slices();
-                let (old_source, began) = (
-                    self.quality.as_ref().map(|q| q.pipeline.settings().source),
-                    std::time::Instant::now(),
-                );
-                let mut prepared = self.quality_neural.prepared.take();
-                let built = build_settled(
-                    &mut key,
-                    wanted_net,
-                    &mut self.quality_neural.refused,
-                    &mut self.quality_edge_blocked,
-                    |k, with_net| {
-                        replace_completed(&mut self.quality, || {
-                            Quality::new(
-                                ctx.clone(),
-                                k,
-                                upload,
-                                fma_enabled,
-                                int8_enabled,
-                                net.clone().filter(|_| with_net),
-                                if with_net { prepared.take() } else { None },
-                            )
-                        })
-                    },
-                );
-                if let Some(p) = &mut self.profile {
-                    p.forget_cost();
-                }
-                if let Err(e) = built {
-                    return self.quality_fallback(e, frame, overlay);
-                }
-                // RPV_RIFE2X_TRACE: what made the pipeline change, and what the rebuild cost.
-                trace(
-                    self.present_id + 1,
-                    format_args!(
-                        "pipeline {:.1} ms from {old_source:?} to {:?}",
-                        began.elapsed().as_secs_f64() * 1e3,
-                        key.settings.source
-                    ),
-                );
             }
-            // Display time for the fair-late rule: the monotonic clock, and the output's refresh
-            // period as the presentation timing or the observed intervals know it (0: not yet).
-            let now_ns = rpv_core::clock::monotonic_ns();
-            let refresh_ns = self.known_refresh_ns().unwrap_or(0);
-            let q = self.quality.as_mut().unwrap();
-            let input = if same_picture {
-                Input::Retained
-            } else {
-                match frame {
-                    Frame::Cpu(_) => Input::Cpu(bytes.as_deref().unwrap()),
-                    Frame::Gpu(f) => Input::Gpu(SourceViews {
-                        views: [f.luma, f.chroma, f.chroma],
-                        layout: vk::ImageLayout::GENERAL,
-                    }),
-                }
-            };
-            q.pipeline.set_guard_floor(&key.grain_floor);
-            q.pipeline.set_cleanup_codec(key.metadata.cleanup_codec);
-            if let Err(e) = unsafe {
-                q.pipeline.prepare_frame(
-                    input,
-                    key.picture,
-                    key.metadata.quantizer,
-                    delta,
-                    key.grain_model,
-                )
-            } {
-                return self.quality_fallback(e, frame, overlay);
+        } else {
+            None
+        };
+        let now_ns = rpv_core::clock::monotonic_ns();
+        let refresh_ns = self.known_refresh_ns().unwrap_or(0);
+        let paused = self
+            .metadata
+            .get(&(self.present_id + 1))
+            .is_some_and(|m| m.3);
+        let q = self.quality.as_mut().unwrap();
+        let input = if same_picture {
+            Input::Retained
+        } else {
+            match frame {
+                Frame::Cpu(_) => Input::Cpu(bytes.as_deref().unwrap()),
+                Frame::Gpu(f) => Input::Gpu(SourceViews {
+                    views: [f.luma, f.chroma, f.chroma],
+                    layout: vk::ImageLayout::GENERAL,
+                }),
             }
-            let grain = rpv_image::restore::grain::decode(&key.grain);
-            if let Err(e) = unsafe {
-                q.pipeline.set_grain(
-                    self.quality_options.grain,
-                    grain.as_ref(),
-                    key.metadata.stream_grain,
-                )
-            } {
-                return self.quality_fallback(e, frame, overlay);
-            }
-            if key.settings.measure_peak {
-                let delta = source_ns
-                    .zip(q.last_source_ns)
-                    .map(|(now, last)| (i128::from(now) - i128::from(last)) as f64 / 1e9);
-                let reset = reset_peak || delta.is_none_or(|dt| !(0.0..=86400.0).contains(&dt));
-                if let Err(e) = unsafe {
-                    q.pipeline
-                        .set_timing(if reset { 0.0 } else { delta.unwrap() }, reset)
-                } {
-                    return self.quality_fallback(e, frame, overlay);
-                }
-            }
-            if let Some(s) = q.slicer.as_mut() {
+        };
+        q.pipeline.set_guard_floor(&key.grain_floor);
+        q.pipeline.set_cleanup_codec(key.metadata.cleanup_codec);
+        unsafe {
+            q.pipeline.prepare_frame(
+                input,
+                key.picture,
+                key.metadata.quantizer,
                 if reset_peak {
-                    // An open or a seek: nothing of the old position stays.
-                    s.reset();
-                    q.pipeline.sliced_reset();
-                    q.lease = None;
-                }
-                let paused = self
-                    .metadata
-                    .get(&(self.present_id + 1))
-                    .is_some_and(|m| m.3);
+                    0.0
+                } else {
+                    source_ns
+                        .zip(q.last_source_ns)
+                        .map_or(1.0 / 24.0, |(now, last)| {
+                            (i128::from(now) - i128::from(last)) as f64 / 1e9
+                        })
+                },
+                key.grain_model,
+            )?;
+        }
+        let grain = rpv_image::restore::grain::decode(&key.grain);
+        unsafe {
+            q.pipeline.set_grain(
+                self.quality_options.grain,
+                grain.as_ref(),
+                key.metadata.stream_grain,
+            )?;
+        }
+        if key.settings.measure_peak {
+            let delta = source_ns
+                .zip(q.last_source_ns)
+                .map(|(now, last)| (i128::from(now) - i128::from(last)) as f64 / 1e9);
+            let reset = reset_peak || delta.is_none_or(|dt| !(0.0..=86400.0).contains(&dt));
+            unsafe {
+                q.pipeline
+                    .set_timing(if reset { 0.0 } else { delta.unwrap() }, reset)?;
+            }
+        }
+        let mut adopt = None;
+        if let Some(s) = q.slicer.as_mut() {
+            if reset_peak {
+                s.reset();
+                q.pipeline.sliced_reset();
+                q.lease = None;
+            }
+            if allow_slicer_show {
                 let shown = s.show(key.picture, paused, now_ns, refresh_ns);
                 if shown == Shown::Classic {
                     let next = self.quality_neural.next.as_ref().map(|n| n.id);
@@ -2497,42 +2775,755 @@ impl Gpu {
                 if s.settled_late()
                     && let Some((n, e, _)) = &self.quality_neural.plans
                 {
-                    // Slower than the frame here: classic for the rest of this file. The next
-                    // frame drawn rebuilds without the network.
                     neural::say_once(format!(
                         "network off, it could not keep up with the frames at {}x{}",
                         e[0], e[1]
                     ));
                     self.quality_neural.slow.push((*n, *e, NetOff::Slow));
-                    // A plan made from cached costs that cannot keep up: measure next time. With
-                    // no draw to spare it is the screen that failed: the cost stays.
                     let n = &mut self.quality_neural;
                     if !neural_slices::no_slack(n.cuts.len(), n.frame_draws) {
                         forget_costs(&mut n.cost_entry);
                     }
                 }
-                if let Err(e) = q.pipeline.sliced_show(shown == Shown::Network) {
-                    return self.quality_fallback(e, frame, overlay);
-                }
+                q.pipeline.sliced_show(shown == Shown::Network)?;
                 if shown == Shown::Network && !q.pipeline.sliced_holds(key.picture) {
                     adopt = Some(key.picture);
                 }
-            }
-            if !same_picture {
-                q.retained = match frame {
-                    Frame::Gpu(f) => Some(f.clone()),
-                    _ => None,
-                };
-            }
-            if let Some(bytes) = bytes {
-                self.uploaded_bytes += bytes.len() as u64;
+            } else {
+                let ready_or_held = q.pipeline.sliced_holds(key.picture);
+                q.pipeline.sliced_show(ready_or_held)?;
             }
         }
-        self.neural_pump(&key);
+        if !same_picture {
+            q.retained = match frame {
+                Frame::Gpu(f) => Some(f.clone()),
+                _ => None,
+            };
+        }
+        let gpu_wait = match frame {
+            Frame::Gpu(g) => Some(g.clone()),
+            _ => None,
+        };
+        Ok((adopt, bytes.map_or(0, |b| b.len() as u64), gpu_wait))
+    }
+    /// Restores a missing endpoint into `saved[slot]` immediately when both `(A, B)` miss on
+    /// a cold start, so the main command buffer can prepare the second endpoint cleanly.
+    fn restore_saved_sync(
+        &mut self,
+        frame: &Frame,
+        key: &Key,
+        slot: usize,
+        source_ns: Option<i64>,
+        reset_peak: bool,
+        allow_slicer_show: bool,
+    ) -> ImageResult<()> {
+        if !self.ensure_saved_slot(slot, key.settings.canvas) {
+            return Err(rpv_image_vk::Error::Invalid("saved canvas allocation failed"));
+        }
+        let (adopt, uploaded, gpu_wait) =
+            self.prepare_restore_endpoint(frame, key, false, source_ns, reset_peak, allow_slicer_show)?;
+        self.uploaded_bytes += uploaded;
+        let f = self.frame;
+        let cb = self.cmds[f];
+        let (linear, _, _) = self.quality.as_ref().unwrap().pipeline.linear();
+        let (dst_img, dst_init) = {
+            let s = &mut self.quality.as_mut().unwrap().saved[slot];
+            s.invalidate();
+            let c = s.canvas.as_ref().unwrap();
+            (c.image, c.initialized)
+        };
+        unsafe {
+            self.device
+                .reset_command_buffer(cb, vk::CommandBufferResetFlags::empty())
+                .map_err(|_| rpv_image_vk::Error::Invalid("reset sync cb"))?;
+            self.device
+                .begin_command_buffer(
+                    cb,
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )
+                .map_err(|_| rpv_image_vk::Error::Invalid("begin sync cb"))?;
+            let p = &mut self.quality.as_mut().unwrap().pipeline;
+            if let Some(id) = adopt {
+                p.sliced_adopt(cb, id)?;
+            }
+            p.record_video(cb)?;
+            self.record_copy_canvas(
+                cb,
+                linear,
+                vk::ImageLayout::GENERAL,
+                dst_img,
+                if dst_init {
+                    vk::ImageLayout::GENERAL
+                } else {
+                    vk::ImageLayout::UNDEFINED
+                },
+                key.settings.canvas,
+            );
+            self.device
+                .end_command_buffer(cb)
+                .map_err(|_| rpv_image_vk::Error::Invalid("end sync cb"))?;
+            let mut waits = Vec::new();
+            if let Some(g) = &gpu_wait {
+                waits.push(
+                    vk::SemaphoreSubmitInfo::default()
+                        .semaphore(g.ready.0)
+                        .value(g.ready.1)
+                        .stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER),
+                );
+            }
+            let cbs = [vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
+            let lock = self
+                .decode_context
+                .as_ref()
+                .map(|c| c.submit_lock.lock().unwrap_or_else(|e| e.into_inner()));
+            self.device
+                .reset_fences(&[self.fences[f]])
+                .map_err(|_| rpv_image_vk::Error::Invalid("reset sync fence"))?;
+            self.device
+                .queue_submit2(
+                    self.queue,
+                    &[vk::SubmitInfo2::default()
+                        .wait_semaphore_infos(&waits)
+                        .command_buffer_infos(&cbs)],
+                    self.fences[f],
+                )
+                .map_err(|_| rpv_image_vk::Error::Invalid("submit sync cb"))?;
+            drop(lock);
+            self.device
+                .wait_for_fences(&[self.fences[f]], true, u64::MAX)
+                .map_err(|_| rpv_image_vk::Error::Invalid("wait sync fence"))?;
+        }
+        let q = self.quality.as_mut().unwrap();
+        q.last_source_ns = source_ns;
+        q.pipeline.neural_committed();
+        q.saved_tick += 1;
+        let tick = q.saved_tick;
+        let s = &mut q.saved[slot];
+        if let Some(c) = &mut s.canvas {
+            c.initialized = true;
+        }
+        s.key = Some(key.clone());
+        s.grain_opt = self.quality_options.grain;
+        s.used = tick;
+        Ok(())
+    }
+
+    pub(super) fn draw_quality(
+        &mut self,
+        frame: &Frame,
+        synth: Option<(&rpv::interp::CanvasSynth, &mut rpv_vkvideo::Motion)>,
+        overlay: Option<&[u32]>,
+        allow_gentle_cleanup: bool,
+        hold: bool,
+    ) -> Res<Vec<Row>> {
+        unsafe {
+            self.device.wait_for_fences(&self.fences, true, u64::MAX)?;
+        }
+        if let Some(q) = self.quality.as_mut() {
+            q.synth_hold = None;
+            q.in_flight_gpu.clear();
+        }
+        // A seek or an open: "rife2x" starts over (the classic path does the same).
+        if self.video_pts.is_none() {
+            self.paired_event(neural_slices::PairedEvent::Seek);
+        }
+        // The presenting submits are complete. A slice runs after its refresh's present and is
+        // seen complete here only when its fence says so (the first slice of a run is waited
+        // for: the next draw rewrites the parameters it reads).
+        if self.slice_complete()
+            && let Some(q) = self.quality.as_mut()
+        {
+            if let Some(s) = q.slicer.as_mut() {
+                s.completed();
+            }
+            // The planes the first slice read can go back to the decoder.
+            if std::mem::take(&mut q.lease_armed) {
+                q.lease = None;
+            }
+        }
+        if self.overlay_dirty || self.subtitle_dirty {
+            self.quality_overlay_epoch = self.quality_overlay_epoch.wrapping_add(1);
+        }
+        self.prepare_subtitles();
+        let overlay_token = self
+            .quality_overlay_epoch
+            .wrapping_mul(2)
+            | u64::from(overlay.is_some());
+        let ahead = rpv::interp::chain_ahead() && !self.paired_engaged();
+        let source_ns = self
+            .metadata
+            .get(&(self.present_id + 1))
+            .map(|m| m.0.saturating_mul(1000));
+        let reset_peak = self.video_pts.is_none();
+
+        if !ahead || synth.is_none() {
+            let key_overlay = if ahead { 0 } else { overlay_token };
+            let (base_key, _) = match self.inspect_quality_key(frame, key_overlay, allow_gentle_cleanup) {
+                Ok(v) => v,
+                Err(e) => return self.quality_fallback(e, frame, overlay),
+            };
+            let replace = self
+                .quality
+                .as_ref()
+                .is_none_or(|q| base_key.requires_pipeline(q.pipeline.settings()));
+            let slicer_due = self
+                .quality
+                .as_ref()
+                .and_then(|q| q.slicer.as_ref())
+                .is_some_and(|s| s.refresh_due());
+            let saved_hit = if ahead
+                && !replace
+                && !slicer_due
+                && let Some(q) = self.quality.as_ref()
+                && !q.saved_disabled
+            {
+                q.saved
+                    .iter()
+                    .position(|s| s.canvas.is_some() && s.matches(&base_key, self.quality_options.grain))
+            } else {
+                None
+            };
+            if let Some(slot_idx) = saved_hit {
+                let need_encode = {
+                    let q = self.quality.as_mut().unwrap();
+                    q.last_synth_id = None;
+                    q.saved_tick += 1;
+                    q.saved[slot_idx].used = q.saved_tick;
+                    q.saved_overlay != Some(overlay_token) || q.encoded_id != Some(base_key.picture)
+                };
+                self.quality_neural.new_picture = false;
+                self.neural_pump(&base_key);
+                self.start_ahead();
+                if hold && !need_encode && !self.must_present && self.neural_idle() {
+                    self.still = true;
+                    self.missed.hold(self.present_id + 1);
+                    return Ok(vec![]);
+                }
+                self.upload_osd(overlay)?;
+                self.overlay_dirty = false;
+                let f = self.frame;
+                if let Some(profile) = &mut self.profile {
+                    profile.collect(&self.device, f)?;
+                }
+                let acquired = unsafe {
+                    self.swapchain_fn.acquire_next_image(
+                        self.sc.handle,
+                        u64::MAX,
+                        self.acquired[f],
+                        vk::Fence::null(),
+                    )
+                };
+                let (index, _) = match acquired {
+                    Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+                        let e = self.sc.extent;
+                        self.recreate(e.width, e.height)?;
+                        return Ok(vec![]);
+                    }
+                    other => other?,
+                };
+                let cb = self.cmds[f];
+                let image = self.sc.images[index as usize];
+                unsafe {
+                    self.device
+                        .reset_command_buffer(cb, vk::CommandBufferResetFlags::empty())?;
+                    self.device.begin_command_buffer(
+                        cb,
+                        &vk::CommandBufferBeginInfo::default()
+                            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                    )?;
+                    self.record_subtitle_uploads(cb);
+                    if let Some(p) = &mut self.profile {
+                        p.begin(
+                            &self.device,
+                            cb,
+                            f,
+                            self.present_id + 1,
+                            false,
+                            true,
+                            need_encode,
+                        );
+                    }
+                    if let Some(p) = &self.profile {
+                        p.mark(&self.device, cb, f, 1);
+                        p.mark(&self.device, cb, f, 2);
+                    }
+                    if need_encode {
+                        let q = self.quality.as_mut().unwrap();
+                        let saved_img = q.saved[slot_idx].canvas.as_ref().unwrap().image;
+                        let (linear, view, canvas) = q.pipeline.linear();
+                        self.record_copy_canvas(
+                            cb,
+                            saved_img,
+                            vk::ImageLayout::GENERAL,
+                            linear,
+                            vk::ImageLayout::UNDEFINED,
+                            canvas,
+                        );
+                        if let Some(p) = &self.profile {
+                            p.mark(&self.device, cb, f, 3);
+                            p.mark(&self.device, cb, f, 4);
+                        }
+                        self.quality
+                            .as_mut()
+                            .unwrap()
+                            .pipeline
+                            .record_dither_id(cb, base_key.picture)?;
+                        self.draw_osd(cb, linear, view, overlay.is_some())?;
+                        self.quality.as_ref().unwrap().pipeline.record_encode(cb)?;
+                    } else if let Some(p) = &self.profile {
+                        p.mark(&self.device, cb, f, 3);
+                        p.mark(&self.device, cb, f, 4);
+                    }
+                    if let Some(p) = &self.profile {
+                        p.mark(&self.device, cb, f, 5);
+                    }
+                    self.blit_and_present_setup(cb, image, index, overlay.is_some())?;
+                    if let Some(p) = &self.profile {
+                        p.mark(&self.device, cb, f, 6);
+                    }
+                    self.device.end_command_buffer(cb)?;
+                    let waits = [vk::SemaphoreSubmitInfo::default()
+                        .semaphore(self.acquired[f])
+                        .stage_mask(vk::PipelineStageFlags2::TRANSFER)];
+                    let signals = [vk::SemaphoreSubmitInfo::default()
+                        .semaphore(self.sc.render_done[index as usize])
+                        .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+                    let cbs = [vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
+                    let lock = self
+                        .decode_context
+                        .as_ref()
+                        .map(|c| c.submit_lock.lock().unwrap_or_else(|p| p.into_inner()));
+                    self.device.reset_fences(&[self.fences[f]])?;
+                    self.device.queue_submit2(
+                        self.queue,
+                        &[vk::SubmitInfo2::default()
+                            .wait_semaphore_infos(&waits)
+                            .signal_semaphore_infos(&signals)
+                            .command_buffer_infos(&cbs)],
+                        self.fences[f],
+                    )?;
+                    drop(lock);
+                    self.submit_slice_checked();
+                }
+                if need_encode {
+                    let q = self.quality.as_mut().unwrap();
+                    q.saved_overlay = Some(overlay_token);
+                    q.encoded_id = Some(base_key.picture);
+                }
+                self.video_pts = Some(frame.pts());
+                self.frame = (f + 1) % FRAMES_IN_FLIGHT;
+                return self.present(index);
+            }
+
+            let (mut key, wanted_net, source_ns) = match self.prepare_quality_key(
+                frame,
+                key_overlay,
+                allow_gentle_cleanup,
+                source_ns,
+                reset_peak,
+            ) {
+                Ok(v) => v,
+                Err(e) => return self.quality_fallback(e, frame, overlay),
+            };
+            let replace = self
+                .quality
+                .as_ref()
+                .is_none_or(|q| key.requires_pipeline(q.pipeline.settings()));
+            let redraw = replace
+                || self
+                    .quality
+                    .as_ref()
+                    .is_some_and(|q| q.cache.needs_redraw(&key))
+                || self
+                    .quality
+                    .as_ref()
+                    .and_then(|q| q.slicer.as_ref())
+                    .is_some_and(|s| s.refresh_due());
+            self.quality_neural.new_picture = redraw;
+            let mut adopt = None;
+            let mut save_slot = None;
+            if redraw {
+                if let Some(q) = self.quality.as_mut() {
+                    q.last_synth_id = None;
+                }
+                let same_picture = !replace
+                    && self
+                        .quality
+                        .as_ref()
+                        .is_some_and(|q| q.cache_picture() == Some(key.picture));
+                let upload_len = if !same_picture
+                    && let Frame::Cpu(f) = frame
+                {
+                    match image_quality::canonical(f) {
+                        Ok(v) => v.len() as u64,
+                        Err(e) => return self.quality_fallback(e, frame, overlay),
+                    }
+                } else {
+                    0
+                };
+                if replace && let Err(e) = self.rebuild_quality_for(&mut key, wanted_net, upload_len) {
+                    return self.quality_fallback(e, frame, overlay);
+                }
+                let (ad, uploaded, _) = match self.prepare_restore_endpoint(
+                    frame,
+                    &key,
+                    same_picture,
+                    source_ns,
+                    reset_peak,
+                    true,
+                ) {
+                    Ok(v) => v,
+                    Err(e) => return self.quality_fallback(e, frame, overlay),
+                };
+                adopt = ad;
+                self.uploaded_bytes += uploaded;
+                if ahead {
+                    let q = self.quality.as_ref().unwrap();
+                    let pick = q
+                        .saved
+                        .iter()
+                        .position(|s| s.key.as_ref().is_some_and(|k| k.picture == key.picture))
+                        .unwrap_or_else(|| usize::from(q.saved[1].used < q.saved[0].used));
+                    if self.ensure_saved_slot(pick, key.settings.canvas) {
+                        self.quality.as_mut().unwrap().saved[pick].invalidate();
+                        save_slot = Some(pick);
+                    }
+                }
+            }
+            self.neural_pump(&key);
+            self.start_ahead();
+            if hold && !redraw && !self.must_present && self.neural_idle() {
+                self.still = true;
+                self.missed.hold(self.present_id + 1);
+                return Ok(vec![]);
+            }
+            self.upload_osd(overlay)?;
+            self.overlay_dirty = false;
+            let f = self.frame;
+            if let Some(profile) = &mut self.profile {
+                profile.collect(&self.device, f)?;
+            }
+            let acquired = unsafe {
+                self.swapchain_fn.acquire_next_image(
+                    self.sc.handle,
+                    u64::MAX,
+                    self.acquired[f],
+                    vk::Fence::null(),
+                )
+            };
+            let (index, _) = match acquired {
+                Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+                    let e = self.sc.extent;
+                    self.recreate(e.width, e.height)?;
+                    return Ok(vec![]);
+                }
+                other => other?,
+            };
+            let cb = self.cmds[f];
+            let image = self.sc.images[index as usize];
+            unsafe {
+                self.device
+                    .reset_command_buffer(cb, vk::CommandBufferResetFlags::empty())?;
+                self.device.begin_command_buffer(
+                    cb,
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )?;
+                self.record_subtitle_uploads(cb);
+                if let Some(p) = &mut self.profile {
+                    p.begin(&self.device, cb, f, self.present_id + 1, redraw, true, redraw);
+                }
+                if let Some(p) = &self.profile {
+                    p.mark(&self.device, cb, f, 1);
+                }
+                if redraw {
+                    let p = &mut self.quality.as_mut().unwrap().pipeline;
+                    if let Some(id) = adopt {
+                        p.sliced_adopt(cb, id)?;
+                    }
+                    p.record_video(cb)?;
+                    if let Some(slot) = save_slot {
+                        let q = self.quality.as_ref().unwrap();
+                        let (linear, _, canvas) = q.pipeline.linear();
+                        let c = q.saved[slot].canvas.as_ref().unwrap();
+                        self.record_copy_canvas(
+                            cb,
+                            linear,
+                            vk::ImageLayout::GENERAL,
+                            c.image,
+                            if c.initialized {
+                                vk::ImageLayout::GENERAL
+                            } else {
+                                vk::ImageLayout::UNDEFINED
+                            },
+                            canvas,
+                        );
+                    }
+                }
+                if let Some(p) = &self.profile {
+                    p.mark(&self.device, cb, f, 2);
+                    p.mark(&self.device, cb, f, 3);
+                    p.mark(&self.device, cb, f, 4);
+                }
+                if redraw {
+                    let (linear, view, _) = self.quality.as_ref().unwrap().pipeline.linear();
+                    self.draw_osd(cb, linear, view, overlay.is_some())?;
+                    self.quality.as_ref().unwrap().pipeline.record_encode(cb)?;
+                }
+                if let Some(p) = &self.profile {
+                    p.mark(&self.device, cb, f, 5);
+                }
+                self.blit_and_present_setup(cb, image, index, overlay.is_some())?;
+                if let Some(p) = &self.profile {
+                    p.mark(&self.device, cb, f, 6);
+                }
+                self.device.end_command_buffer(cb)?;
+                let mut waits = vec![
+                    vk::SemaphoreSubmitInfo::default()
+                        .semaphore(self.acquired[f])
+                        .stage_mask(vk::PipelineStageFlags2::TRANSFER),
+                ];
+                if redraw && let Frame::Gpu(src) = frame {
+                    waits.push(
+                        vk::SemaphoreSubmitInfo::default()
+                            .semaphore(src.ready.0)
+                            .value(src.ready.1)
+                            .stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER),
+                    );
+                }
+                let signals = [vk::SemaphoreSubmitInfo::default()
+                    .semaphore(self.sc.render_done[index as usize])
+                    .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+                let cbs = [vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
+                let lock = self
+                    .decode_context
+                    .as_ref()
+                    .map(|c| c.submit_lock.lock().unwrap_or_else(|p| p.into_inner()));
+                self.device.reset_fences(&[self.fences[f]])?;
+                self.device.queue_submit2(
+                    self.queue,
+                    &[vk::SubmitInfo2::default()
+                        .wait_semaphore_infos(&waits)
+                        .signal_semaphore_infos(&signals)
+                        .command_buffer_infos(&cbs)],
+                    self.fences[f],
+                )?;
+                drop(lock);
+                self.submit_slice_checked();
+            }
+            if redraw {
+                let q = self.quality.as_mut().unwrap();
+                q.last_source_ns = source_ns;
+                q.pipeline.neural_committed();
+                if ahead {
+                    if let Some(slot) = save_slot {
+                        q.saved_tick += 1;
+                        let tick = q.saved_tick;
+                        let s = &mut q.saved[slot];
+                        if let Some(c) = &mut s.canvas {
+                            c.initialized = true;
+                        }
+                        s.key = Some(key.clone());
+                        s.grain_opt = self.quality_options.grain;
+                        s.used = tick;
+                    }
+                    q.saved_overlay = Some(overlay_token);
+                    q.encoded_id = Some(frame.identity());
+                    q.cache.submitted(key);
+                } else {
+                    q.cache.submitted(key);
+                }
+            }
+            self.video_pts = Some(frame.pts());
+            self.frame = (f + 1) % FRAMES_IN_FLIGHT;
+            return self.present(index);
+        }
+
+        // Screen-space synthesis (`CanvasSynth`) over pre-OSD saved canvas endpoints.
+        let (synth, motion) = synth.unwrap();
+        let need_b = synth.alpha > 0.0;
+        let pick_endpoint = |raw: &rpv_vkvideo::GpuFrame, pic: &rpv_vkvideo::GpuFrame, q: Option<&Quality>| {
+            if pic.identity() == raw.identity() {
+                return pic.clone();
+            }
+            if let Some(q) = q
+                && let Some(s) = q.slicer.as_ref()
+                && s.tracks(raw.identity())
+                && !s.tracks(pic.identity())
+            {
+                return raw.clone();
+            }
+            pic.clone()
+        };
+        let ep_a_pref = pick_endpoint(&synth.raw_a, &synth.pic_a, self.quality.as_ref());
+        let ep_b_pref = pick_endpoint(&synth.raw_b, &synth.pic_b, self.quality.as_ref());
+        let ep_a_frame = Frame::Gpu(ep_a_pref.clone());
+        let ep_b_frame = Frame::Gpu(ep_b_pref.clone());
+        let (base_a, _) = match self.inspect_quality_key(&ep_a_frame, 0, allow_gentle_cleanup) {
+            Ok(v) => v,
+            Err(e) => return self.quality_fallback(e, frame, overlay),
+        };
+        let (base_b, _) = match self.inspect_quality_key(&ep_b_frame, 0, allow_gentle_cleanup) {
+            Ok(v) => v,
+            Err(e) => return self.quality_fallback(e, frame, overlay),
+        };
+        let replace = self.quality.as_ref().is_none_or(|q| {
+            base_a.requires_pipeline(q.pipeline.settings())
+                || (need_b && base_b.requires_pipeline(q.pipeline.settings()))
+        });
+        if replace {
+            let (mut k, wanted_net, _) = match self.prepare_quality_key(
+                &ep_a_frame,
+                0,
+                allow_gentle_cleanup,
+                source_ns,
+                reset_peak,
+            ) {
+                Ok(v) => v,
+                Err(e) => return self.quality_fallback(e, frame, overlay),
+            };
+            if let Err(e) = self.rebuild_quality_for(&mut k, wanted_net, 0) {
+                return self.quality_fallback(e, frame, overlay);
+            }
+        }
+        let grain_opt = self.quality_options.grain;
+        let find_slot = |q: &Quality, raw: &rpv_vkvideo::GpuFrame, pic: &rpv_vkvideo::GpuFrame, base_pic: &Key| {
+            if let Some(i) = q
+                .saved
+                .iter()
+                .position(|s| s.canvas.is_some() && s.matches(base_pic, grain_opt))
+            {
+                return Some(i);
+            }
+            if pic.identity() != raw.identity()
+                && !q.slicer.as_ref().is_some_and(|s| s.tracks(pic.identity()))
+            {
+                let mut raw_key = base_pic.clone();
+                raw_key.picture = raw.identity();
+                return q
+                    .saved
+                    .iter()
+                    .position(|s| s.canvas.is_some() && s.matches(&raw_key, grain_opt));
+            }
+            None
+        };
+        let (mut slot_a, mut slot_b) = {
+            let q = self.quality.as_ref().unwrap();
+            if q.saved_disabled {
+                (None, None)
+            } else {
+                (
+                    find_slot(q, &synth.raw_a, &synth.pic_a, &base_a),
+                    if need_b {
+                        find_slot(q, &synth.raw_b, &synth.pic_b, &base_b)
+                    } else {
+                        None
+                    },
+                )
+            }
+        };
+        // Avoid evicting the other hit endpoint or re-restoring when already in saved.
+        if slot_a.is_none() && slot_b.is_none() && need_b {
+            // Cold start: restore endpoint A synchronously so B can prepare cleanly in the main cb.
+            let (key_a, _, _) = match self.prepare_quality_key(
+                &ep_a_frame,
+                0,
+                allow_gentle_cleanup,
+                source_ns,
+                reset_peak,
+            ) {
+                Ok(v) => v,
+                Err(e) => return self.quality_fallback(e, frame, overlay),
+            };
+            let allow_a = self
+                .quality
+                .as_ref()
+                .and_then(|q| q.slicer.as_ref())
+                .is_none_or(|s| s.tracks(ep_a_pref.identity()) || !s.tracks(ep_b_pref.identity()));
+            if let Err(e) =
+                self.restore_saved_sync(&ep_a_frame, &key_a, 0, source_ns, reset_peak, allow_a)
+            {
+                return self.quality_fallback(e, frame, overlay);
+            }
+            slot_a = Some(0);
+        }
+        // After ensuring at most one missing endpoint needs recording in this command buffer:
+        let miss_endpoint: Option<(rpv_vkvideo::GpuFrame, usize)> = match (slot_a, slot_b, need_b) {
+            (Some(_), _, false) | (Some(_), Some(_), true) => None,
+            (None, Some(sb), _) => Some((ep_a_pref.clone(), 1 - sb)),
+            (Some(sa), None, true) => Some((ep_b_pref.clone(), 1 - sa)),
+            (None, None, false) => Some((ep_a_pref.clone(), 0)),
+            (None, None, true) => {
+                // `restore_saved_sync` already set `slot_a = Some(0)` unless saved_disabled/OOM; fallback.
+                return self.draw_quality(frame, None, overlay, allow_gentle_cleanup, hold);
+            }
+        };
+        let fresh = miss_endpoint.is_some();
+        let reused_synth = !fresh
+            && self
+                .quality
+                .as_ref()
+                .is_some_and(|q| q.last_synth_id == Some(synth.id));
+        let need_encode = !reused_synth
+            || self
+                .quality
+                .as_ref()
+                .is_some_and(|q| q.saved_overlay != Some(overlay_token));
+
+        let mut adopt = None;
+        let mut prepared_miss: Option<(usize, Key, Option<rpv_vkvideo::GpuFrame>)> = None;
+        if let Some((ep_gpu, slot_miss)) = miss_endpoint {
+            if !self.ensure_saved_slot(slot_miss, base_a.settings.canvas) {
+                return self.draw_quality(frame, None, overlay, allow_gentle_cleanup, hold);
+            }
+            let ep_frame = Frame::Gpu(ep_gpu);
+            let (mut key_m, wanted_m, _) = match self.prepare_quality_key(
+                &ep_frame,
+                0,
+                allow_gentle_cleanup,
+                source_ns,
+                reset_peak && slot_a.is_none(),
+            ) {
+                Ok(v) => v,
+                Err(e) => return self.quality_fallback(e, frame, overlay),
+            };
+            if self
+                .quality
+                .as_ref()
+                .is_some_and(|q| key_m.requires_pipeline(q.pipeline.settings()))
+            {
+                // Rebuild edge case (rare mid-pair setting change): fall back to synchronous frame.
+                if let Err(e) = self.rebuild_quality_for(&mut key_m, wanted_m, 0) {
+                    return self.quality_fallback(e, frame, overlay);
+                }
+                return self.draw_quality(frame, None, overlay, allow_gentle_cleanup, hold);
+            }
+            let (ad, uploaded, gpu_wait) = match self.prepare_restore_endpoint(
+                &ep_frame,
+                &key_m,
+                false,
+                source_ns,
+                reset_peak && slot_a.is_none(),
+                true,
+            ) {
+                Ok(v) => v,
+                Err(e) => return self.quality_fallback(e, frame, overlay),
+            };
+            adopt = ad;
+            self.uploaded_bytes += uploaded;
+            self.quality.as_mut().unwrap().saved[slot_miss].invalidate();
+            prepared_miss = Some((slot_miss, key_m, gpu_wait));
+            if slot_a.is_none() {
+                slot_a = Some(slot_miss);
+            } else {
+                slot_b = Some(slot_miss);
+            }
+        }
+        self.quality_neural.new_picture = fresh;
+        self.neural_pump(&base_a);
         self.start_ahead();
-        // Held and unchanged with no network work riding on the refreshes: the screen already
-        // shows this picture. The workers above are still polled on every call.
-        if hold && !redraw && !self.must_present && self.neural_idle() {
+        if hold && !fresh && !need_encode && !self.must_present && self.neural_idle() {
             self.still = true;
             self.missed.hold(self.present_id + 1);
             return Ok(vec![]);
@@ -2551,8 +3542,6 @@ impl Gpu {
                 vk::Fence::null(),
             )
         };
-        // The window changed under the swapchain (a fullscreen change, something over it): rebuild
-        // it and draw the next frame, as the test pattern does; the fences are still signaled.
         let (index, _) = match acquired {
             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
                 let e = self.sc.extent;
@@ -2563,6 +3552,9 @@ impl Gpu {
         };
         let cb = self.cmds[f];
         let image = self.sc.images[index as usize];
+        let sa = slot_a.unwrap();
+        let sb = slot_b.unwrap_or(sa);
+        let mut synth_hold = None;
         unsafe {
             self.device
                 .reset_command_buffer(cb, vk::CommandBufferResetFlags::empty())?;
@@ -2573,31 +3565,173 @@ impl Gpu {
             )?;
             self.record_subtitle_uploads(cb);
             if let Some(p) = &mut self.profile {
-                p.begin(&self.device, cb, f, self.present_id + 1, redraw, true);
+                p.begin(&self.device, cb, f, self.present_id + 1, fresh, true, need_encode);
             }
             if let Some(p) = &self.profile {
                 p.mark(&self.device, cb, f, 1);
             }
-            if redraw {
+            if let Some((slot_miss, ref key_m, _)) = prepared_miss {
                 let p = &mut self.quality.as_mut().unwrap().pipeline;
                 if let Some(id) = adopt {
                     p.sliced_adopt(cb, id)?;
                 }
                 p.record_video(cb)?;
+                let q = self.quality.as_ref().unwrap();
+                let (linear, _, canvas) = q.pipeline.linear();
+                let c = q.saved[slot_miss].canvas.as_ref().unwrap();
+                self.record_copy_canvas(
+                    cb,
+                    linear,
+                    vk::ImageLayout::GENERAL,
+                    c.image,
+                    if c.initialized {
+                        vk::ImageLayout::GENERAL
+                    } else {
+                        vk::ImageLayout::UNDEFINED
+                    },
+                    canvas,
+                );
+                let _ = key_m;
             }
             if let Some(p) = &self.profile {
                 p.mark(&self.device, cb, f, 2);
                 p.mark(&self.device, cb, f, 3);
+            }
+            if need_encode {
+                let q = self.quality.as_ref().unwrap();
+                let (linear, view, canvas) = q.pipeline.linear();
+                let settings = q.pipeline.settings();
+                let view_a = q.saved[sa].canvas.as_ref().unwrap().view;
+                let view_b = q.saved[sb].canvas.as_ref().unwrap().view;
+                synth_hold = Some(
+                    motion
+                        .record_synth_canvas(
+                            cb,
+                            &synth.pair,
+                            &synth.raw_a,
+                            &synth.raw_b,
+                            &synth.pic_a,
+                            &synth.pic_b,
+                            rpv_vkvideo::CanvasTarget {
+                                a_view: view_a,
+                                b_view: view_b,
+                                dst_image: linear,
+                                dst_view: view,
+                                canvas,
+                                origin: settings.origin,
+                                output: settings.output,
+                                black_nits: settings.target.black_nits as f32,
+                            },
+                            synth.alpha,
+                            synth.shift,
+                            synth.shift_at_a,
+                            synth.local,
+                        )
+                        .map_err(|e| format!("motion synth_canvas: {e}"))?,
+                );
+            }
+            if let Some(p) = &self.profile {
                 p.mark(&self.device, cb, f, 4);
             }
-            if redraw {
-                let (linear, view, _) = self.quality.as_ref().unwrap().pipeline.linear();
+            if need_encode {
+                let q = self.quality.as_mut().unwrap();
+                let (linear, view, _) = q.pipeline.linear();
+                q.pipeline.record_dither_id(cb, synth.id)?;
                 self.draw_osd(cb, linear, view, overlay.is_some())?;
                 self.quality.as_ref().unwrap().pipeline.record_encode(cb)?;
             }
             if let Some(p) = &self.profile {
                 p.mark(&self.device, cb, f, 5);
             }
+            self.blit_and_present_setup(cb, image, index, overlay.is_some())?;
+            if let Some(p) = &self.profile {
+                p.mark(&self.device, cb, f, 6);
+            }
+            self.device.end_command_buffer(cb)?;
+            let mut waits = vec![
+                vk::SemaphoreSubmitInfo::default()
+                    .semaphore(self.acquired[f])
+                    .stage_mask(vk::PipelineStageFlags2::TRANSFER),
+            ];
+            let mut push_ready = |sem: vk::Semaphore, val: u64| {
+                if let Some(existing) = waits.iter_mut().find(|w| w.semaphore == sem) {
+                    existing.value = existing.value.max(val);
+                } else {
+                    waits.push(
+                        vk::SemaphoreSubmitInfo::default()
+                            .semaphore(sem)
+                            .value(val)
+                            .stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER),
+                    );
+                }
+            };
+            if let Some((_, _, Some(g))) = &prepared_miss {
+                push_ready(g.ready.0, g.ready.1);
+            }
+            if need_encode {
+                for src in [&synth.raw_a, &synth.raw_b, &synth.pic_a, &synth.pic_b] {
+                    push_ready(src.ready.0, src.ready.1);
+                }
+            }
+            let signals = [vk::SemaphoreSubmitInfo::default()
+                .semaphore(self.sc.render_done[index as usize])
+                .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+            let cbs = [vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
+            let lock = self
+                .decode_context
+                .as_ref()
+                .map(|c| c.submit_lock.lock().unwrap_or_else(|p| p.into_inner()));
+            self.device.reset_fences(&[self.fences[f]])?;
+            self.device.queue_submit2(
+                self.queue,
+                &[vk::SubmitInfo2::default()
+                    .wait_semaphore_infos(&waits)
+                    .signal_semaphore_infos(&signals)
+                    .command_buffer_infos(&cbs)],
+                self.fences[f],
+            )?;
+            drop(lock);
+            self.submit_slice_checked();
+        }
+        let q = self.quality.as_mut().unwrap();
+        q.synth_hold = synth_hold;
+        if let Some((slot_miss, key_m, gpu_wait)) = prepared_miss {
+            q.last_source_ns = source_ns;
+            q.pipeline.neural_committed();
+            if let Some(g) = gpu_wait {
+                q.in_flight_gpu.push(g);
+            }
+            if let Some(c) = &mut q.saved[slot_miss].canvas {
+                c.initialized = true;
+            }
+            q.saved[slot_miss].key = Some(key_m);
+            q.saved[slot_miss].grain_opt = grain_opt;
+        }
+        // Touch A first and B second so LRU prefers overwriting A when (B, C) arrives next.
+        q.saved_tick += 1;
+        q.saved[sa].used = q.saved_tick;
+        if need_b {
+            q.saved_tick += 1;
+            q.saved[sb].used = q.saved_tick;
+        }
+        q.encoded_id = None;
+        if need_encode {
+            q.saved_overlay = Some(overlay_token);
+            q.last_synth_id = Some(synth.id);
+        }
+        self.video_pts = Some(synth.pts);
+        self.frame = (f + 1) % FRAMES_IN_FLIGHT;
+        self.present(index)
+    }
+
+    unsafe fn blit_and_present_setup(
+        &self,
+        cb: vk::CommandBuffer,
+        image: vk::Image,
+        index: u32,
+        overlay_some: bool,
+    ) -> Res<()> {
+        unsafe {
             barrier(
                 &self.device,
                 cb,
@@ -2634,7 +3768,7 @@ impl Gpu {
                     .dst_offsets([vk::Offset3D::default(), end])],
                 vk::Filter::NEAREST,
             );
-            if overlay.is_some() && self.interface_after_encode() {
+            if overlay_some && self.interface_after_encode() {
                 self.draw_interface(cb, image, self.sc.views[index as usize])?;
             }
             barrier(
@@ -2652,61 +3786,19 @@ impl Gpu {
                     vk::AccessFlags2::NONE,
                 ),
             );
-            if let Some(p) = &self.profile {
-                p.mark(&self.device, cb, f, 6);
-            }
-            self.device.end_command_buffer(cb)?;
-            let mut waits = vec![
-                vk::SemaphoreSubmitInfo::default()
-                    .semaphore(self.acquired[f])
-                    .stage_mask(vk::PipelineStageFlags2::TRANSFER),
-            ];
-            if redraw && let Frame::Gpu(src) = frame {
-                waits.push(
-                    vk::SemaphoreSubmitInfo::default()
-                        .semaphore(src.ready.0)
-                        .value(src.ready.1)
-                        .stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER),
-                );
-            }
-            let signals = [vk::SemaphoreSubmitInfo::default()
-                .semaphore(self.sc.render_done[index as usize])
-                .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
-            let cbs = [vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
-            let lock = self
-                .decode_context
-                .as_ref()
-                .map(|c| c.submit_lock.lock().unwrap_or_else(|p| p.into_inner()));
-            self.device.reset_fences(&[self.fences[f]])?;
-            self.device.queue_submit2(
-                self.queue,
-                &[vk::SubmitInfo2::default()
-                    .wait_semaphore_infos(&waits)
-                    .signal_semaphore_infos(&signals)
-                    .command_buffer_infos(&cbs)],
-                self.fences[f],
-            )?;
-            drop(lock);
-            // The network's slice for this refresh goes after the present, in its own submit.
-            if let Err(e) = self.submit_slice() {
-                // The picture is already submitted: only the network goes, for this file.
-                let message = format!("network off, a slice could not be submitted: {e}");
-                let why = NetOff::Failed(off_text(&message));
-                neural::say_once(message);
-                if let Some((n, x, _)) = &self.quality_neural.plans {
-                    self.quality_neural.slow.push((*n, *x, why));
-                }
+        }
+        Ok(())
+    }
+
+    unsafe fn submit_slice_checked(&mut self) {
+        if let Err(e) = unsafe { self.submit_slice() } {
+            let message = format!("network off, a slice could not be submitted: {e}");
+            let why = NetOff::Failed(off_text(&message));
+            neural::say_once(message);
+            if let Some((n, x, _)) = &self.quality_neural.plans {
+                self.quality_neural.slow.push((*n, *x, why));
             }
         }
-        if redraw {
-            let q = self.quality.as_mut().unwrap();
-            q.last_source_ns = source_ns;
-            q.pipeline.neural_committed();
-            q.cache.submitted(key);
-        }
-        self.video_pts = Some(frame.pts());
-        self.frame = (f + 1) % FRAMES_IN_FLIGHT;
-        self.present(index)
     }
 }
 impl Quality {

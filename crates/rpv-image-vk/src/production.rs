@@ -1778,6 +1778,38 @@ impl Pipeline {
         }
         Ok(())
     }
+    /// Update the dither seed (`params[11..=12]`) inline on the GPU command buffer so
+    /// re-encoding a cached or synthesized linear canvas matches a full draw without racing
+    /// prior parameter reads in the same submission.
+    /// # Safety
+    /// `cb` is recording on the compute/graphics queue and `buffers[0]` outlives submission.
+    pub unsafe fn record_dither_id(&mut self, cb: vk::CommandBuffer, id: u64) -> Result<()> {
+        self.owner.check()?;
+        let lo = id as u32;
+        let hi = (id >> 32) as u32;
+        self.params[11] = lo;
+        self.params[12] = hi;
+        let mut bytes = [0u8; 8];
+        bytes[..4].copy_from_slice(&lo.to_le_bytes());
+        bytes[4..].copy_from_slice(&hi.to_le_bytes());
+        let d = self.owner.device();
+        unsafe {
+            let before = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                .src_access_mask(vk::AccessFlags2::MEMORY_READ)
+                .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)];
+            d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&before));
+            d.cmd_update_buffer(cb, self.buffers[0].handle, 11 * 4, &bytes);
+            let after = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                .dst_access_mask(vk::AccessFlags2::SHADER_STORAGE_READ)];
+            d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&after));
+        }
+        Ok(())
+    }
     /// Record the final transfer/quantization after target-linear overlays.
     /// # Safety
     /// Same lifetime/command-buffer requirements as `record_video`. The float image

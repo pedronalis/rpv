@@ -48,6 +48,7 @@ struct Opts {
 impl Opts {
     /// A run a script drives (timing, captures, dumps, test screens): `rpv.conf` does not
     /// steer its picture, decoding or end, and it closes at the end as it always did.
+    /// Whether a script or automated proof env var drives this run.
     fn automated(&self) -> bool {
         self.log_timing.is_some()
             || self.duration.is_some()
@@ -55,6 +56,7 @@ impl Opts {
             || self.ui_test.is_some()
             || self.text_test.is_some()
             || self.test_pattern
+            || std::env::var_os("RPV_PROOF_DUMP").is_some()
     }
 }
 
@@ -267,6 +269,48 @@ type SubtitleRevision = (
     rpv::settings::SubPosition,
 );
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProofOsdMode {
+    Flip,
+    Clear,
+    Keep,
+}
+
+struct ProofDump {
+    path: std::path::PathBuf,
+    target_pts_us: i64,
+    mode: ProofOsdMode,
+    /// 0: waiting for target PTS, 1: froze picture with initial OSD, 2: switched/cleared OSD ready to dump.
+    stage: u8,
+    wait_refreshes: u32,
+}
+
+impl ProofDump {
+    fn from_env() -> Option<Self> {
+        let path = std::path::PathBuf::from(std::env::var_os("RPV_PROOF_DUMP")?);
+        let pts_ms = std::env::var("RPV_PROOF_PTS_MS")
+            .ok()
+            .and_then(|s| s.parse::<i64>().ok())
+            .filter(|&v| v >= 0)
+            .unwrap_or(1500);
+        let mode = match std::env::var("RPV_PROOF_OSD_MODE")
+            .ok()
+            .as_deref()
+        {
+            Some("clear") => ProofOsdMode::Clear,
+            Some("none") => ProofOsdMode::Keep,
+            _ => ProofOsdMode::Flip,
+        };
+        Some(Self {
+            path,
+            target_pts_us: pts_ms.saturating_mul(1000),
+            mode,
+            stage: 0,
+            wait_refreshes: 0,
+        })
+    }
+}
+
 struct App {
     opts: Opts,
     #[cfg(unix)]
@@ -370,6 +414,8 @@ struct App {
     /// The redraw winit delivers next was asked for by the loop; one it did not ask for is an
     /// expose, which presents even an unchanged picture.
     asked_redraw: bool,
+    /// `RPV_PROOF_DUMP`: automated OSD-change + byte-exact parity dump on a held picture.
+    proof_dump: Option<ProofDump>,
 }
 
 /// The start screen: the files left unfinished, newest first. Their episode totals and
@@ -1973,10 +2019,10 @@ impl App {
             );
             if let Some(source) = &media.current {
                 let interp_start = Instant::now();
-                let (between, kind) = if !gpu.image_quality_enabled() {
+                let (between, canvas_synth, kind) = if !gpu.image_quality_enabled() {
                     // Off for this device (the fallback): nothing calls `frame` again.
                     self.interp.release();
-                    (None, rpv::interp::Kind::HoldOff)
+                    (None, None, rpv::interp::Kind::HoldOff)
                 } else {
                     let ctx = gpu.video_context().cloned();
                     let period = gpu.refresh_period_ns();
@@ -2002,6 +2048,7 @@ impl App {
                     });
                     picked
                 };
+                let dump_tag = self.interp.encoded_dump_tag.take();
                 if !held {
                     self.stats.count(kind, Instant::now(), gpu.neural_counts());
                 }
@@ -2031,6 +2078,15 @@ impl App {
                     && let Some(ns) = self.interp.last_instant_ns
                 {
                     source_pts_us = ns / 1000;
+                }
+                if let Some(proof) = self.proof_dump.as_mut()
+                    && !self.preroll
+                    && proof.stage == 0
+                    && source_pts_us >= proof.target_pts_us
+                {
+                    proof.stage = 1;
+                    self.paused = true;
+                    media.audio.pause(true);
                 }
                 gpu.stamp(
                     source_pts_us,
@@ -2065,13 +2121,25 @@ impl App {
                             Some(rpv_core::Codec::Ass | rpv_core::Codec::WebVtt)
                         )))
                 .then_some(look);
-                let text = self.opts.text_test.clone().unwrap_or_else(|| {
-                    if rich || fixture.is_some() || self.home.is_some() {
-                        String::new()
-                    } else {
-                        media.subtitle(position)
-                    }
+                let proof_text = self.proof_dump.as_ref().and_then(|p| match (p.stage, p.mode) {
+                    (0 | 1, _) => Some("Prova 2.1 antes".to_string()),
+                    (_, ProofOsdMode::Flip) => Some("Prova 2.1 depois".to_string()),
+                    (_, ProofOsdMode::Clear) => Some(String::new()),
+                    (_, ProofOsdMode::Keep) => Some("Prova 2.1 antes".to_string()),
                 });
+                let text = if dump_tag.is_some() {
+                    String::new()
+                } else if let Some(t) = proof_text {
+                    t
+                } else {
+                    self.opts.text_test.clone().unwrap_or_else(|| {
+                        if rich || fixture.is_some() || self.home.is_some() {
+                            String::new()
+                        } else {
+                            media.subtitle(position)
+                        }
+                    })
+                };
                 let now = Instant::now();
                 let visible = self.ui.visible(now, self.paused);
                 let screen = gpu.extent();
@@ -2377,7 +2445,24 @@ impl App {
                         );
                     }
                 }
-                gpu.set_next_frame(media.upcoming().next());
+                let next_ahead = if self.interp.mode != rpv::interp::Mode::Off
+                    && self.interp.unavailable.is_none()
+                    && !self.interp.rife2x
+                    && gpu.image_quality_enabled()
+                {
+                    self.interp.next_ahead_frame(
+                        media,
+                        shown_at,
+                        gpu.refresh_period_ns(),
+                        held,
+                        gpu.restoration_slice_count(),
+                        gpu.saved_picture_ids(),
+                        gpu.neural_tracked_id(),
+                    )
+                } else {
+                    media.upcoming().next().map(rpv::interp::NextAhead::Borrowed)
+                };
+                gpu.set_next_frame(next_ahead.as_ref().map(rpv::interp::NextAhead::as_frame));
                 // A held picture whose overlay and subtitles are what was asked for need not be
                 // presented again while nothing changes; anything still rendering keeps drawing.
                 gpu.hold_still = self.paused
@@ -2385,7 +2470,11 @@ impl App {
                     && self.subtitle_ready
                     && key == self.overlay_key
                     && self.opts.ui_test.is_none()
-                    && self.opts.dump_frame.is_none();
+                    && self.opts.dump_frame.is_none()
+                    && self.proof_dump.is_none();
+                if dump_tag.is_some() {
+                    gpu.set_subtitles(Default::default());
+                }
                 // Warm the graphics path while the media clock is still stopped.
                 let warmup = [1u32, 1, 0, 0, 1, 1, 0, 0, 0, 1];
                 let presentation_start = Instant::now();
@@ -2408,7 +2497,7 @@ impl App {
                             None
                         }
                     };
-                    let metadata = frame.metadata().resolve(frame_bits(frame)).metadata;
+                    let metadata = frame.metadata().resolve(frame_bits(source)).metadata;
                     let source = rpv::hdr_output::Source {
                         transfer: metadata.color.value.transfer,
                         max_cll: metadata.light.and_then(|l| l.value.max_cll).map(u32::from),
@@ -2425,17 +2514,78 @@ impl App {
                 } else {
                     Ok(())
                 };
+                let overlay_slice = if dump_tag.is_some() {
+                    None
+                } else {
+                    self.overlay
+                        .as_deref()
+                        .map(|o| o.words.as_slice())
+                        .or_else(|| self.preroll.then_some(warmup.as_slice()))
+                };
                 let result = hdr_result.and_then(|()| {
-                    gpu.draw_video(
+                    let synth_ref = canvas_synth
+                        .as_ref()
+                        .and_then(|s| self.interp.motion_mut().map(|m| (s, m)));
+                    gpu.draw_video_with_synth(
                         frame,
-                        self.overlay
-                            .as_deref()
-                            .map(|o| o.words.as_slice())
-                            .or_else(|| self.preroll.then_some(warmup.as_slice())),
+                        synth_ref,
+                        overlay_slice,
                         self.settings.interp == rpv::interp::Mode::Off,
                     )
                 });
                 presentation_took = presentation_start.elapsed();
+                if result.is_ok()
+                    && let Some((a_ns, b_ns, global, shift, taps_a, taps_b)) = dump_tag
+                    && let Some(dir) = self.interp.encoded_dump_dir()
+                    && let Ok(Some((bytes, extent))) = gpu.encoded_picture()
+                {
+                    let _ = std::fs::create_dir_all(dir);
+                    let raw_path = dir.join(format!("{a_ns}-2048.rgba"));
+                    if let Err(e) = std::fs::write(&raw_path, &bytes) {
+                        eprintln!("rpv: encoded dump write: {e}");
+                    } else if let Ok(mut idx) = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(dir.join("index.tsv"))
+                    {
+                        let (done, late) = gpu.neural_counts();
+                        let _ = writeln!(
+                            idx,
+                            "{a_ns}\t{b_ns}\t{}\t{}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{done}\t{late}\t{taps_a}\t{taps_b}",
+                            extent[0], extent[1], global[0], global[1], shift[0], shift[1]
+                        );
+                    }
+                }
+                if result.is_ok()
+                    && let Some(proof) = self.proof_dump.as_mut()
+                {
+                    let neural_wanted = self.settings.image_neural != rpv::neural::NeuralKey::Off
+                        && gpu.image_quality_enabled();
+                    let osd_ready = key == self.overlay_key;
+                    if proof.stage == 1 {
+                        proof.wait_refreshes += 1;
+                        let ready = !neural_wanted
+                            || gpu.neural_holds(source.identity())
+                            || proof.wait_refreshes >= 120;
+                        if osd_ready && ready {
+                            proof.stage = 2;
+                        }
+                    } else if proof.stage == 2 && osd_ready {
+                        match gpu.dump_video(&proof.path) {
+                            Ok(()) => {
+                                eprintln!(
+                                    "rpv: proof_dump ok path={} pts_us={} picture={} neural={:?}",
+                                    proof.path.display(),
+                                    source_pts_us,
+                                    source.identity(),
+                                    gpu.neural_counts(),
+                                );
+                                el.exit();
+                            }
+                            Err(e) => return self.fail(el, e),
+                        }
+                    }
+                }
                 // "rife2x": a slice that completed during the draw hands out its pair and the next
                 // run begins now, not a refresh later; then the refresh's slice goes after its draw.
                 gpu.paired_after_draw(media.current.iter().chain(media.upcoming()), |f| {
@@ -3366,6 +3516,7 @@ fn main() -> ExitCode {
         still_until: None,
         woken: false,
         asked_redraw: false,
+        proof_dump: ProofDump::from_env(),
     };
     if let Some(log) = app.log.as_mut()
         && let Err(e) = writeln!(log, "{}", timing::HEADER)

@@ -8,7 +8,49 @@ use crate::{
     playback::{Frame, Playback, seconds},
 };
 use rpv_vkvideo::{DeviceContext, GpuFrame, Motion, Pair, PairStats, PairVerdict};
-use std::{collections::VecDeque, sync::Arc};
+use std::{
+    collections::VecDeque,
+    path::PathBuf,
+    sync::{Arc, OnceLock},
+};
+
+/// Whether pre-OSD screen-sized caching (`SavedCanvas`) and post-chain `synth_canvas`
+/// run instead of synchronous pre-upscale `Motion::synth`.
+/// Set `RPV_CHAIN_AHEAD=0` in the environment to revert to today's synchronous path for A/B proofs.
+pub fn chain_ahead() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var_os("RPV_CHAIN_AHEAD").is_some_and(|v| v == "0"))
+}
+
+/// Next source frame for sliced restoration: either borrowed from `Playback` or a blended `GpuFrame`.
+pub enum NextAhead<'a> {
+    Borrowed(&'a Frame),
+    OwnedGpu(Frame),
+}
+impl NextAhead<'_> {
+    pub fn as_frame(&self) -> &Frame {
+        match self {
+            Self::Borrowed(f) => f,
+            Self::OwnedGpu(f) => f,
+        }
+    }
+}
+
+/// Parameters for screen-space interpolation from already-restored canvas images `(A, B)` inside `Gpu`.
+#[derive(Clone)]
+pub struct CanvasSynth {
+    pub id: u64,
+    pub pts: i64,
+    pub pair: Pair,
+    pub raw_a: GpuFrame,
+    pub raw_b: GpuFrame,
+    pub pic_a: GpuFrame,
+    pub pic_b: GpuFrame,
+    pub alpha: f32,
+    pub shift: [f32; 2],
+    pub shift_at_a: [f32; 2],
+    pub local: bool,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Mode {
@@ -186,6 +228,56 @@ pub trait Invented {
 
 type MotionBuild = std::thread::JoinHandle<rpv_core::Result<Motion>>;
 
+struct EncodedDump {
+    dir: PathBuf,
+    step_ns: i64,
+    min_ns: i64,
+    last_bucket: Option<i64>,
+    active_a_ns: Option<i64>,
+    dumped_a_ns: Option<i64>,
+}
+
+impl EncodedDump {
+    fn from_env() -> Option<Self> {
+        let dir = PathBuf::from(std::env::var_os("RPV_INTERP_DUMP_ENCODED")?);
+        let step_ms = std::env::var("RPV_INTERP_DUMP_STEP_MS")
+            .ok()
+            .and_then(|s| s.parse::<i64>().ok())
+            .filter(|&m| m > 0)
+            .unwrap_or(1500);
+        let min_ms = std::env::var("RPV_INTERP_DUMP_MIN_MS")
+            .ok()
+            .and_then(|s| s.parse::<i64>().ok())
+            .filter(|&m| m >= 0)
+            .unwrap_or(1000);
+        Some(Self {
+            dir,
+            step_ns: step_ms.saturating_mul(1_000_000),
+            min_ns: min_ms.saturating_mul(1_000_000),
+            last_bucket: None,
+            active_a_ns: None,
+            dumped_a_ns: None,
+        })
+    }
+
+    fn want(&mut self, a_ns: i64, b_ns: i64, t_ns: i64) -> bool {
+        if a_ns < self.min_ns || b_ns <= a_ns || self.dumped_a_ns == Some(a_ns) {
+            return false;
+        }
+        let bucket = a_ns / self.step_ns;
+        if self.active_a_ns != Some(a_ns) && self.last_bucket != Some(bucket) {
+            self.last_bucket = Some(bucket);
+            self.active_a_ns = Some(a_ns);
+        }
+        let mid_ns = a_ns + (b_ns - a_ns) / 2;
+        if self.active_a_ns == Some(a_ns) && t_ns >= mid_ns {
+            self.dumped_a_ns = Some(a_ns);
+            return true;
+        }
+        false
+    }
+}
+
 #[derive(Default)]
 pub struct Interp {
     pub mode: Mode,
@@ -212,6 +304,8 @@ pub struct Interp {
     path: CameraPath,
     /// The last built picture, for the refreshes that reuse it.
     last: Option<Built>,
+    /// The last screen-space synthesis spec, for refreshes that reuse it (`chain_ahead`).
+    last_canvas: Option<(u64, CanvasSynth, i64, (f32, [f32; 2]), u8)>,
     /// Refreshes since a picture was built, while every one since showed a built picture.
     built_ago: Option<u64>,
     /// Device time of a draw that processed a new picture (see [`Interp::set_picture_cost`]).
@@ -236,6 +330,10 @@ pub struct Interp {
     blend_failed: bool,
     /// `RPV_INTERP_DEBUG`, read at start-up (see [`crate::interp_debug`]).
     debug: Option<crate::interp_debug::Debug>,
+    /// `RPV_INTERP_DUMP_ENCODED`: deterministic `2560x1440` encoded dumps at `alpha = 0.5`.
+    encoded_dump: Option<EncodedDump>,
+    /// Set for one refresh when `encoded_dump` triggers a capture `(a_ns, b_ns, global, shift, taps_a, taps_b)`.
+    pub encoded_dump_tag: Option<(i64, i64, [f32; 2], [f32; 2], u8, u8)>,
 }
 
 impl Drop for Interp {
@@ -250,6 +348,7 @@ impl Interp {
         interp.mode = mode;
         interp.no_blend = std::env::var_os("RPV_BLEND").is_some_and(|v| v == "0");
         interp.debug = crate::interp_debug::Debug::from_env();
+        interp.encoded_dump = EncodedDump::from_env();
         interp
     }
     /// What the information panel tells: nothing while off. `quality`: the image graph draws,
@@ -281,9 +380,11 @@ impl Interp {
         self.fed_ns = None;
         self.path.reset();
         self.last = None;
+        self.last_canvas = None;
         self.copies.clear();
         self.flight = None;
         self.blend_failed = false;
+        self.encoded_dump_tag = None;
         // An analysis in flight is dropped once the card finished what it runs of it.
         if let Some(motion) = self.motion.as_mut() {
             motion.cancel();
@@ -387,8 +488,9 @@ impl Interp {
     }
 
     /// The picture for the instant `t` (seconds) of the media, or `None` to show the player's own;
-    /// `interval_ns` is the time between refreshes.
-    /// `held`: paused or starting; the picture is the player's own.
+    /// when [`chain_ahead`] is active without `rife2x`, in-between pictures return a [`CanvasSynth`]
+    /// so `Gpu` runs synthesis directly over pre-restored screen-sized images.
+    /// `interval_ns` is the time between refreshes; `held`: paused or starting.
     pub fn frame(
         &mut self,
         ctx: Option<&Arc<DeviceContext>>,
@@ -397,29 +499,31 @@ impl Interp {
         interval_ns: u64,
         held: bool,
         invented: Option<&mut dyn Invented>,
-    ) -> (Option<Frame>, Kind) {
+    ) -> (Option<Frame>, Option<CanvasSynth>, Kind) {
         self.last_taps = 1;
+        self.encoded_dump_tag = None;
         // Any refresh that does not show a built picture ends the run that may reuse one.
         let built_ago = self.built_ago.take().map(|n| n + 1);
         if self.mode == Mode::Off || self.unavailable.is_some() {
             self.release();
-            return (None, Kind::HoldOff);
+            return (None, None, Kind::HoldOff);
         }
         let Some(ctx) = ctx else {
-            return (None, Kind::HoldOff);
+            return (None, None, Kind::HoldOff);
         };
         if let Err(e) = self.pump(ctx, media) {
             eprintln!("rpv: interpolação desligada: {e}");
             self.unavailable = Some(e.to_string());
             self.motion = None;
             self.reset();
-            return (None, Kind::HoldOff);
+            return (None, None, Kind::HoldOff);
         }
         if self.rife2x {
-            return self.frame_2x(media, t, held, invented);
+            let (frame, kind) = self.frame_2x(media, t, held, invented);
+            return (frame, None, kind);
         }
         if held {
-            return (self.own(media).map(Frame::Gpu), Kind::HoldOff);
+            return (self.own(media).map(Frame::Gpu), None, Kind::HoldOff);
         }
         let to_ns = |f: &Frame| (seconds(f.pts(), media.time_base) * 1e9).round() as i64;
         // Steady shows the player's own picture: the one its clock chose, whose timestamp may
@@ -435,13 +539,39 @@ impl Interp {
         let choice = self.choose(t_ns);
         self.last_step = (0.0, [0.0; 2]);
         self.last_instant_ns = None;
-        let Choice::Between { alpha, shift } = choice else {
+        let Choice::Between {
+            mut alpha,
+            mut shift,
+        } = choice
+        else {
             let Choice::Hold(kind) = choice else {
                 unreachable!()
             };
-            return (self.own(media).map(Frame::Gpu), kind);
+            return (self.own(media).map(Frame::Gpu), None, kind);
         };
         let (a_ns, b_ns) = (self.pics[0].ns, self.pics[1].ns);
+        let dump_encoded = self.mode.between()
+            && self.links.front().is_some_and(Option::is_some)
+            && self
+                .encoded_dump
+                .as_mut()
+                .is_some_and(|d| d.want(a_ns, b_ns, t_ns));
+        if dump_encoded {
+            alpha = 0.5;
+            shift = self
+                .path
+                .shift(a_ns, b_ns, a_ns + (b_ns - a_ns) / 2, self.mode != Mode::All);
+            if let Some(Some(pair)) = self.links.front() {
+                self.encoded_dump_tag = Some((
+                    a_ns,
+                    b_ns,
+                    pair.stats.global,
+                    shift,
+                    self.pics[0].taps,
+                    self.pics[1].taps,
+                ));
+            }
+        }
         let instant = a_ns + ((b_ns - a_ns) as f64 * f64::from(alpha)).round() as i64;
         let pixels = f64::from(self.size.0) * f64::from(self.size.1);
         let stride = self.stride.next(
@@ -452,8 +582,63 @@ impl Interp {
         if self.mode.between() && self.debug.as_mut().is_some_and(|d| d.wants(a_ns)) {
             self.dump_pair();
         }
+        if chain_ahead() {
+            if !dump_encoded
+                && let Some((last_pair, synth, last_instant, step, taps)) = &self.last_canvas
+                && reuses(self.mode, *last_pair == a, built_ago, stride)
+            {
+                self.built_ago = built_ago;
+                self.last_step = *step;
+                self.last_taps = *taps;
+                self.last_instant_ns = Some(if self.mode == Mode::Steady {
+                    t_ns
+                } else {
+                    *last_instant
+                });
+                return (None, Some(synth.clone()), Kind::Interp);
+            }
+            let Some(Some(pair)) = self.links.front() else {
+                self.encoded_dump_tag = None;
+                return (None, None, Kind::HoldCut);
+            };
+            let camera = self.mode == Mode::Camera;
+            let shown = |p: &Pic| match &p.shown {
+                Some(blend) if camera => blend.clone(),
+                _ => p.frame.clone(),
+            };
+            let taps = self.pics[usize::from(alpha > 0.5)].taps;
+            let shift_at_a = self.path.shift(a_ns, b_ns, a_ns, self.mode != Mode::All);
+            let synth = CanvasSynth {
+                id: rpv_core::next_picture_id(),
+                pts: self.pics[0].frame.pts
+                    + ((self.pics[1].frame.pts - self.pics[0].frame.pts) as f64 * f64::from(alpha))
+                        .round() as i64,
+                pair: pair.clone(),
+                raw_a: self.pics[0].frame.clone(),
+                raw_b: self.pics[1].frame.clone(),
+                pic_a: shown(&self.pics[0]),
+                pic_b: shown(&self.pics[1]),
+                alpha,
+                shift,
+                shift_at_a,
+                local: self.mode == Mode::All,
+            };
+            self.last_taps = taps;
+            self.last_step = (alpha, shift);
+            self.last_instant_ns = Some(if self.mode == Mode::Steady {
+                t_ns
+            } else {
+                instant
+            });
+            self.built_ago = Some(0);
+            if !dump_encoded {
+                self.last_canvas = Some((a, synth.clone(), instant, (alpha, shift), taps));
+            }
+            return (None, Some(synth), Kind::Interp);
+        }
         // Steady: one picture per source picture, its place fixed when first shown.
-        if let Some(last) = &self.last
+        if !dump_encoded
+            && let Some(last) = &self.last
             && reuses(self.mode, last.pair == a, built_ago, stride)
         {
             self.built_ago = built_ago;
@@ -466,10 +651,11 @@ impl Interp {
             } else {
                 last.instant
             });
-            return (Some(Frame::Gpu(last.frame.clone())), Kind::Interp);
+            return (Some(Frame::Gpu(last.frame.clone())), None, Kind::Interp);
         }
         let (Some(motion), Some(Some(pair))) = (self.motion.as_mut(), self.links.front()) else {
-            return (None, Kind::HoldCut);
+            self.encoded_dump_tag = None;
+            return (None, None, Kind::HoldCut);
         };
         // Camera mode samples the blends; the others, and a picture without one, the picture.
         let camera = self.mode == Mode::Camera;
@@ -508,16 +694,61 @@ impl Interp {
                     step: (alpha, shift),
                     taps,
                 });
-                (Some(Frame::Gpu(frame)), Kind::Interp)
+                (Some(Frame::Gpu(frame)), None, Kind::Interp)
             }
             Err(e) => {
                 eprintln!("rpv: interpolação desligada: {e}");
                 self.unavailable = Some(e.to_string());
                 self.motion = None;
                 self.reset();
-                (None, Kind::HoldOff)
+                self.encoded_dump_tag = None;
+                (None, None, Kind::HoldOff)
             }
         }
+    }
+
+    pub fn encoded_dump_dir(&self) -> Option<&std::path::Path> {
+        self.encoded_dump.as_ref().map(|d| d.dir.as_path())
+    }
+
+    /// The decoded (and in Camera mode, blended) frame the restoration network should slice ahead
+    /// for the next source endpoint. When pre-OSD screen-sized caching is active, `(pics[0], pics[1])`
+    /// already live on screen once restored, so slicing runs on `pics[2]` as soon as its camera
+    /// blend finishes or by the deadline needed for `slices` refreshes before `pics[1].ns`.
+    pub fn next_ahead_frame<'a>(
+        &self,
+        media: &'a Playback,
+        t: f64,
+        interval_ns: u64,
+        held: bool,
+        slices: usize,
+        saved_ids: [Option<u64>; 2],
+        tracked_id: Option<u64>,
+    ) -> Option<NextAhead<'a>> {
+        if !chain_ahead()
+            || held
+            || self.mode == Mode::Off
+            || self.unavailable.is_some()
+            || self.rife2x
+            || self.pics.is_empty()
+        {
+            return media.upcoming().next().map(NextAhead::Borrowed);
+        }
+        let camera = self.mode == Mode::Camera
+            && !self.no_blend
+            && Motion::scale_for(self.size.0, self.size.1) == 1;
+        let t_ns = (t * 1e9).round() as i64;
+        next_ahead_from_pics(
+            &self.pics,
+            media.upcoming(),
+            media.time_base,
+            camera,
+            t_ns,
+            interval_ns,
+            slices,
+            saved_ids,
+            tracked_id,
+        )
     }
 
     /// The player's own picture when it was decoded on the processor: its device copy (uploaded
@@ -831,6 +1062,110 @@ impl Interp {
         self.next_begin = self.pumps + 2;
         self.flight = Some(pic);
         Ok(())
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum AheadPick {
+    Pic { index: usize, use_shown: bool },
+    Upcoming(usize),
+}
+
+fn pick_ahead_target(
+    pics: &[(i64, u64, Option<u64>, bool)],
+    upcoming_after_b: Option<(usize, i64)>,
+    camera: bool,
+    t_ns: i64,
+    interval_ns: u64,
+    slices: usize,
+    saved_ids: [Option<u64>; 2],
+    tracked_id: Option<u64>,
+) -> Option<AheadPick> {
+    let is_saved = |raw_id: u64, shown_id: Option<u64>| {
+        saved_ids.contains(&Some(raw_id))
+            || shown_id.is_some_and(|s| saved_ids.contains(&Some(s)))
+    };
+    let pick_pic = |index: usize, raw_id: u64, shown_id: Option<u64>| {
+        let use_shown = camera && shown_id.is_some() && tracked_id != Some(raw_id);
+        AheadPick::Pic { index, use_shown }
+    };
+    if let Some(&(_, raw_id, shown_id, _)) = pics.get(1)
+        && !is_saved(raw_id, shown_id)
+    {
+        return Some(pick_pic(1, raw_id, shown_id));
+    }
+    let b_ns = pics.get(1).map_or(t_ns, |b| b.0);
+    let deadline_ns = ((slices as u64 + 1).saturating_mul(interval_ns.max(1))) as i64;
+    let due = b_ns - t_ns <= deadline_ns;
+    if let Some(&(_, raw_id, shown_id, tried)) = pics.get(2) {
+        if is_saved(raw_id, shown_id) {
+            return None;
+        }
+        if !camera || tried || tracked_id == Some(raw_id) {
+            return Some(pick_pic(2, raw_id, shown_id));
+        }
+        if due {
+            return Some(AheadPick::Pic {
+                index: 2,
+                use_shown: false,
+            });
+        }
+        return None;
+    }
+    if pics.len() == 2 && due {
+        return upcoming_after_b.map(|(idx, _)| AheadPick::Upcoming(idx));
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn next_ahead_from_pics<'a>(
+    pics: &VecDeque<Pic>,
+    upcoming: impl Iterator<Item = &'a Frame>,
+    time_base: rpv_core::Rational,
+    camera: bool,
+    t_ns: i64,
+    interval_ns: u64,
+    slices: usize,
+    saved_ids: [Option<u64>; 2],
+    tracked_id: Option<u64>,
+) -> Option<NextAhead<'a>> {
+    let meta: Vec<(i64, u64, Option<u64>, bool)> = pics
+        .iter()
+        .take(3)
+        .map(|p| {
+            (
+                p.ns,
+                p.frame.identity(),
+                p.shown.as_ref().map(GpuFrame::identity),
+                p.tried,
+            )
+        })
+        .collect();
+    let b_ns = pics.get(1).map_or(t_ns, |b| b.ns);
+    let up: Vec<&'a Frame> = upcoming.take(4).collect();
+    let upcoming_after_b = up.iter().enumerate().find_map(|(i, f)| {
+        let ns = (seconds(f.pts(), time_base) * 1e9).round() as i64;
+        (ns > b_ns).then_some((i, ns))
+    });
+    match pick_ahead_target(
+        &meta,
+        upcoming_after_b,
+        camera,
+        t_ns,
+        interval_ns,
+        slices,
+        saved_ids,
+        tracked_id,
+    )? {
+        AheadPick::Pic { index, use_shown } => {
+            let p = &pics[index];
+            Some(NextAhead::OwnedGpu(Frame::Gpu(match &p.shown {
+                Some(blend) if use_shown => blend.clone(),
+                _ => p.frame.clone(),
+            })))
+        }
+        AheadPick::Upcoming(i) => Some(NextAhead::Borrowed(up[i])),
     }
 }
 
@@ -1635,5 +1970,108 @@ mod rife2x_tests {
         assert_eq!(pair_2x(Want2x::Invented, None, None), Want2x::Stored(Kind::Source));
         let stored = Want2x::Stored(Kind::HoldCut);
         assert_eq!(pair_2x(stored, next_of_b, b), stored);
+    }
+
+    #[test]
+    fn ahead_target_waits_for_camera_blend_then_falls_back_before_deadline() {
+        let interval = 6_060_606; // 165 Hz
+        // pics: (ns, raw_id, shown_id, tried)
+        let pics = vec![
+            (0, 10, Some(110), true),
+            (STEP, 11, Some(111), true),
+            (2 * STEP, 12, None, false), // C not tried yet
+        ];
+        // 1) While B (11 / 111) is not saved yet, target B first.
+        assert_eq!(
+            pick_ahead_target(&pics, None, true, 1_000_000, interval, 2, [Some(110), None], None),
+            Some(AheadPick::Pic {
+                index: 1,
+                use_shown: true,
+            })
+        );
+        // 2) Once A and B are saved, before deadline (3 * 6.06ms = 18.2ms): wait for C's blend.
+        assert_eq!(
+            pick_ahead_target(
+                &pics,
+                None,
+                true,
+                10_000_000,
+                interval,
+                2,
+                [Some(110), Some(111)],
+                None
+            ),
+            None
+        );
+        // 3) At/within deadline without C blended: fall back to C's raw frame so slices finish in time.
+        assert_eq!(
+            pick_ahead_target(
+                &pics,
+                None,
+                true,
+                STEP - 18_000_000,
+                interval,
+                2,
+                [Some(110), Some(111)],
+                None
+            ),
+            Some(AheadPick::Pic {
+                index: 2,
+                use_shown: false,
+            })
+        );
+        // 4) Once C is blended and raw wasn't started yet, pick C's blended frame.
+        let blended = vec![
+            (0, 10, Some(110), true),
+            (STEP, 11, Some(111), true),
+            (2 * STEP, 12, Some(112), true),
+        ];
+        assert_eq!(
+            pick_ahead_target(
+                &blended,
+                None,
+                true,
+                10_000_000,
+                interval,
+                2,
+                [Some(110), Some(111)],
+                None
+            ),
+            Some(AheadPick::Pic {
+                index: 2,
+                use_shown: true,
+            })
+        );
+        // 5) If raw (12) already started slicing before deadline, keep tracking raw (12).
+        assert_eq!(
+            pick_ahead_target(
+                &blended,
+                None,
+                true,
+                STEP - 10_000_000,
+                interval,
+                2,
+                [Some(110), Some(111)],
+                Some(12)
+            ),
+            Some(AheadPick::Pic {
+                index: 2,
+                use_shown: false,
+            })
+        );
+        // 6) If pics only has [A, B] at deadline, pick first upcoming frame past B.
+        assert_eq!(
+            pick_ahead_target(
+                &pics[..2],
+                Some((0, 2 * STEP)),
+                true,
+                STEP - 10_000_000,
+                interval,
+                2,
+                [Some(110), Some(111)],
+                None
+            ),
+            Some(AheadPick::Upcoming(0))
+        );
     }
 }

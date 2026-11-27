@@ -379,10 +379,20 @@ impl Gpu {
         overlay: Option<&[u32]>,
         allow_gentle_cleanup: bool,
     ) -> Res<Vec<Row>> {
+        self.draw_video_with_synth(frame, None, overlay, allow_gentle_cleanup)
+    }
+
+    pub fn draw_video_with_synth(
+        &mut self,
+        frame: &Frame,
+        synth: Option<(&rpv::interp::CanvasSynth, &mut rpv_vkvideo::Motion)>,
+        overlay: Option<&[u32]>,
+        allow_gentle_cleanup: bool,
+    ) -> Res<Vec<Row>> {
         let hold = std::mem::take(&mut self.hold_still);
         self.still = false;
         if self.quality_enabled {
-            return self.draw_quality(frame, overlay, allow_gentle_cleanup, hold);
+            return self.draw_quality(frame, synth, overlay, allow_gentle_cleanup, hold);
         }
         // Retained leases, descriptors and uploads can change only after all graphics readers finish.
         unsafe {
@@ -591,7 +601,7 @@ impl Gpu {
             self.record_subtitle_uploads(cb);
             if let Some(profile) = &mut self.profile {
                 // Its uploads wait at the stage the swapchain wait holds: no picture cost here.
-                profile.begin(&self.device, cb, f, self.present_id + 1, upload, false);
+                profile.begin(&self.device, cb, f, self.present_id + 1, upload, false, compose);
             }
             if let Some(u) = &cpu {
                 let p = v.upload.as_ref().unwrap();

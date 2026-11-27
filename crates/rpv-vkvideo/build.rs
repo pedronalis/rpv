@@ -44,6 +44,7 @@ fn main() {
             "blend_mean",
             "blend_max",
             "blend",
+            "synth_canvas",
         ],
     );
     let files = ["src/grain-gaussian.wgsl", "src/grain.wgsl"];

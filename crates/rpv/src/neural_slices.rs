@@ -392,6 +392,20 @@ impl Scheduler {
     pub fn slice_count(&self) -> usize {
         self.slices.len()
     }
+    /// Whether `id` currently owns the held output, a completed ready output, or a run in flight.
+    pub fn tracks(&self, id: u64) -> bool {
+        self.held == Some(id)
+            || self.ready == Some(id)
+            || self.run.as_ref().is_some_and(|r| r.id == id)
+    }
+    /// The frame currently held, ready, or running slices, if any.
+    pub fn tracked_id(&self) -> Option<u64> {
+        self.run
+            .as_ref()
+            .map(|r| r.id)
+            .or(self.ready)
+            .or(self.held)
+    }
     /// The same plan cut anew (the screen's draws changed). A run in flight keeps going when the
     /// steps it recorded end on a slice of the new cut; otherwise it starts over at the next
     /// frame, and its frame may be shown classic.
@@ -2852,5 +2866,30 @@ mod paired_tests {
             let o = open_sim(true, 4.0, phase, 40 * 24);
             assert!(o.settled, "phase {phase}: {o:?}");
         }
+    }
+
+    #[test]
+    fn scheduler_tracks_active_ids_and_preserves_in_flight_run_on_cached_refreshes() {
+        let mut s = Scheduler::new(vec![0..4, 4..8]);
+        assert!(!s.tracks(10));
+        assert_eq!(s.tracked_id(), None);
+        assert_eq!(s.show(10, false, 0, 6_060_606), Shown::Classic);
+        assert!(!s.tracks(10));
+        // Frame 11 (e.g. C two frames ahead) starts while (9, 10) stays cached on screen.
+        assert!(s.wants(11));
+        s.begin(11, 10_000_000);
+        assert!(s.tracks(11));
+        assert_eq!(s.tracked_id(), Some(11));
+        // Slice 1 & 2 finish across cached refreshes that do NOT call `show(...)`.
+        assert!(s.step().is_some());
+        s.completed();
+        assert!(s.tracks(11));
+        assert!(s.step().is_some());
+        s.completed();
+        assert_eq!(s.tracked_id(), Some(11));
+        // When frame 11 finally arrives, it adopts Network immediately.
+        assert_eq!(s.show(11, false, 30_000_000, 6_060_606), Shown::Network);
+        assert!(s.tracks(11));
+        assert_eq!(s.counts(), (1, 0));
     }
 }
