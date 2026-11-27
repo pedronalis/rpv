@@ -1888,7 +1888,10 @@ impl App {
         // Hyprland grants the fullscreen only after the first (black) buffer: a picture drawn
         // before then is built, seconds on a cold shader cache, for the passing tiled size.
         if let Some(until) = self.settle_until {
-            let granted = self.window.as_ref().is_none_or(|w| w.fullscreen().is_some());
+            let granted = self
+                .window
+                .as_ref()
+                .is_none_or(|w| w.fullscreen().is_some());
             if !granted && Instant::now() < until {
                 return;
             }

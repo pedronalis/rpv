@@ -885,6 +885,25 @@ pub(super) fn page(
     let fonts = state.looks == LooksPage::Fonts;
     // Only the list scrolls; the heading, the actions under the list and the fields stay.
     let mut fixed = Rows::new(p, top, bottom);
+    // Column two first: its last row is where the line of actions under a long list ends.
+    let mut anchor = bottom;
+    if !fonts || wide {
+        let y = fields(
+            p,
+            &mut fixed,
+            state,
+            view,
+            (cfg, &sizes),
+            (two.0, two.1, top),
+            measure,
+        );
+        let from = p.items.len();
+        let end = placement(p, &mut fixed, state, view, cfg, (two.0, two.1, y), measure);
+        if fonts {
+            dim(p, from, BACK);
+        }
+        anchor = end.min(bottom);
+    }
     let start = p.items.len();
     let back = Some(Action::LooksBack);
     let y = head(
@@ -897,9 +916,12 @@ pub(super) fn page(
         measure,
     );
     let gap = p.f(18.0, 8.0);
+    // The actions may run past the list's column, up to column two.
+    let reach = (one.0, two.0 - p.v(16.0));
     let natural = view.looks.len() as f32 * sizes.line;
-    let under = actions_height(p, view, &sizes.acts, (one.0, one.0 + one.1), measure);
-    let list_bottom = (y + natural).min(bottom - gap - under).max(y);
+    let under = actions_height(p, view, &sizes.acts, reach, measure);
+    let rule = p.density();
+    let list_bottom = (y + natural).min(anchor - 2.0 * gap - rule - under).max(y);
     let mut rows = Rows::new(p, y, list_bottom);
     list(
         p,
@@ -918,33 +940,24 @@ pub(super) fn page(
         _ => state.scroll,
     };
     rows.show(p, scroll, one.0, one.0 + one.1);
+    p.fill(
+        reach.0,
+        list_bottom + gap,
+        reach.1,
+        list_bottom + gap + rule,
+        white(0.16),
+    );
     actions(
         p,
         &mut fixed,
         state,
         view,
         &sizes.acts,
-        (one.0, one.0 + one.1, list_bottom + gap),
+        (reach.0, reach.1, list_bottom + 2.0 * gap + rule),
         measure,
     );
     if fonts {
         dim(p, start, BACK);
-    }
-    if !fonts || wide {
-        let y = fields(
-            p,
-            &mut fixed,
-            state,
-            view,
-            (cfg, &sizes),
-            (two.0, two.1, top),
-            measure,
-        );
-        let from = p.items.len();
-        placement(p, &mut fixed, state, view, cfg, (two.0, two.1, y), measure);
-        if fonts {
-            dim(p, from, BACK);
-        }
     }
     // The fixed rows are left as drawn.
     drop(fixed);
