@@ -28,11 +28,11 @@ readable with long names and many tracks or looks, as drawn in the approved arti
 
 ## Steps
 
-- [ ] 1. Episode parse + two-line title. Proof: `cargo test -p rpv episode` via the CPU guard (~2 min).
-- [ ] 2. Track names, order, notice detail, panel modes. Proof: `cargo test -p rpv ui::` (~3 min) + captures p1/p2/p3/p5 in hypr-isolado.
-- [ ] 3. Sidecar entry (engine flag). 🔍 Proof: playback tests + p2 capture.
-- [ ] 4. Looks page. Proof: `cargo test -p rpv looks` + captures p6–p10.
-- [ ] 5. Install with rollback `target/installed-before-textos-longos/`, handoff entry.
+- [x] 1. Episode parse + two-line title. Proof: `cargo test -p rpv episode` via the CPU guard (~2 min).
+- [x] 2. Track names, order, notice detail, panel modes. Proof: `cargo test -p rpv ui::` (~3 min) + captures p1/p2/p3/p5 in hypr-isolado.
+- [x] 3. Sidecar entry (engine flag). 🔍 Proof: playback tests + p2 capture.
+- [x] 4. Looks page. Proof: `cargo test -p rpv looks` + captures p6–p10.
+- [x] 5. Install with rollback `target/installed-before-textos-longos/`, handoff entry.
 
 ## Risks
 
