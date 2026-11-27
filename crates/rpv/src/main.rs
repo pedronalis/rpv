@@ -570,6 +570,16 @@ enum Start {
     Still(f64),
 }
 
+/// A panel that opened at its own place (below zero: the page of looks at the active one)
+/// stays where it was drawn.
+fn settle_scroll(ui: &mut rpv::ui::UiState, hits: &[rpv::ui::layout::HitRect]) {
+    if ui.scroll < 0.0
+        && let Some(now) = rpv::ui::layout::scroll_shown(hits)
+    {
+        ui.scroll = now;
+    }
+}
+
 /// Touchpad pixels that count as one wheel notch.
 const WHEEL_NOTCH_PX: f64 = 40.0;
 /// A wheel notch or an arrow press scrolls an open panel by this many window pixels.
@@ -864,7 +874,7 @@ impl App {
             }
             Action::ClosePanel => self.ui.panel = Panel::None,
             Action::Section(i) => self.ui.open_section(i),
-            Action::Inside | Action::Scroll(_) | Action::ScrollFonts(..) => {}
+            Action::Inside | Action::Scroll(..) | Action::ScrollFonts(..) => {}
             Action::Looks => self.ui.open_looks(LooksPage::Open),
             Action::LooksBack => self.ui.open_looks(LooksPage::Closed),
             Action::Fonts if self.ui.looks == LooksPage::Fonts => {
@@ -2506,6 +2516,7 @@ impl App {
                             }
                         };
                         self.hits = self.overlay.as_ref().map_or(Vec::new(), |o| o.hits.clone());
+                        settle_scroll(&mut self.ui, &self.hits);
                         self.overlay_key = key.clone();
                         gpu.overlay_changed();
                     }
@@ -2703,6 +2714,7 @@ impl App {
                     .inspect_err(|e| eprintln!("rpv: interface: {e}"))
                     .ok();
                 self.hits = self.overlay.as_ref().map_or(Vec::new(), |o| o.hits.clone());
+                settle_scroll(&mut self.ui, &self.hits);
                 self.overlay_key = key;
                 gpu.overlay_changed();
             }

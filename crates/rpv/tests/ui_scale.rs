@@ -181,7 +181,7 @@ fn every_shape_of_window_keeps_the_screens_inside_apart_and_above_the_floors() {
             let passive = |a: Action| {
                 matches!(
                     a,
-                    Action::Inside | Action::Scroll(_) | Action::ScrollFonts(..)
+                    Action::Inside | Action::Scroll(..) | Action::ScrollFonts(..)
                 )
             };
             for hit in hits.iter().filter(|h| !passive(h.action)) {
@@ -442,7 +442,7 @@ fn every_field_and_action_of_the_looks_page_answers_a_click() {
                 assert!(n <= 1, "{size:?}: {once:?} drawn {n} times");
             }
             let max = hits.iter().find_map(|h| match h.action {
-                Action::Scroll(max) => Some(f32::from(max)),
+                Action::Scroll(max, _) => Some(f32::from(max)),
                 _ => None,
             });
             match max {

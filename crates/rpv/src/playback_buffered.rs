@@ -537,7 +537,11 @@ impl Playback {
         (
             self.generation,
             // The embedded track decoding under the file beside the video changes nothing shown.
-            if self.sidecar_shown { 0 } else { self.cues_version },
+            if self.sidecar_shown {
+                0
+            } else {
+                self.cues_version
+            },
             self.subtitles_visible,
             self.subtitle_index,
             self.sidecar_shown,
@@ -556,8 +560,7 @@ impl Playback {
     }
     /// Plain text on screen: a sidecar file or an SRT track, drawn with a subtitle look.
     pub fn plain_subtitles(&self) -> bool {
-        self.subtitles_visible
-            && (self.sidecar_shown || self.subtitle_codec() == Some(&Codec::Srt))
+        self.subtitles_visible && (self.sidecar_shown || self.subtitle_codec() == Some(&Codec::Srt))
     }
     /// The codec of the subtitle track on screen; `None` without one.
     pub fn subtitle_codec(&self) -> Option<&Codec> {

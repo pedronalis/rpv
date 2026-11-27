@@ -977,9 +977,12 @@ mod resume_eof_tests {
         std::fs::create_dir_all(&dir).unwrap();
         let video = dir.join("ep.mkv");
         std::fs::copy(fixture("matrix-h264-aac.mkv"), &video).unwrap();
-        std::fs::write(dir.join("ep.srt"), "1\n00:00:00,000 --> 00:00:05,000\nde fora\n").unwrap();
+        std::fs::write(
+            dir.join("ep.srt"),
+            "1\n00:00:00,000 --> 00:00:05,000\nde fora\n",
+        )
+        .unwrap();
         let mut p = Playback::open(&video).unwrap();
-        std::fs::remove_dir_all(&dir).ok();
         // It shows from the start, plain text, whatever embedded track the file chose.
         assert!(p.has_sidecar() && p.sidecar_shown);
         assert_eq!(p.subtitle(1.0), "de fora");
@@ -1015,6 +1018,8 @@ mod resume_eof_tests {
         let mut plain = Playback::open(&fixture("matrix-h264-aac.mkv")).unwrap();
         assert!(!plain.has_sidecar() && !plain.sidecar_shown);
         assert!(plain.show_sidecar().is_err());
+        drop(p);
+        std::fs::remove_dir_all(&dir).ok();
     }
     #[test]
     fn a_file_opens_with_the_languages_it_is_given() {

@@ -75,7 +75,8 @@ impl Rows {
         let scroll = scroll.clamp(0.0, max).round();
         let window = p.rect(left, self.top, right, self.bottom);
         let action = if max > 0.0 {
-            Action::Scroll(max.min(f32::from(u16::MAX)) as u16)
+            let max = max.min(f32::from(u16::MAX));
+            Action::Scroll(max as u16, scroll.min(max) as u16)
         } else {
             Action::Inside
         };

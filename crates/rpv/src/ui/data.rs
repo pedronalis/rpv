@@ -559,8 +559,11 @@ impl UiState {
     /// Opens the page of subtitle looks at its top, or the font list on it; `Closed` goes
     /// back to the settings.
     pub fn open_looks(&mut self, page: LooksPage) {
-        if self.looks == LooksPage::Closed || page == LooksPage::Closed {
+        if page == LooksPage::Closed {
             self.scroll = 0.0;
+        } else if self.looks == LooksPage::Closed {
+            // Below zero: the layout opens the list of looks at the active one.
+            self.scroll = -1.0;
         }
         self.looks = page;
         // Below zero: the layout opens the list with the look's font in its middle.

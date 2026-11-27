@@ -96,9 +96,9 @@ pub enum Action {
     Setting(Key, Option<u8>),
     /// A one-column panel's section name: open that section.
     Section(u8),
-    /// The visible room of a panel that scrolls, by at most this many pixels; a click there
-    /// does nothing, as [`Action::Inside`].
-    Scroll(u16),
+    /// The visible room of a panel that scrolls, by at most this many pixels, and how far it
+    /// is scrolled; a click there does nothing, as [`Action::Inside`].
+    Scroll(u16, u16),
     /// The subtitle section's look row: open the page of looks.
     Looks,
     /// The heading of the page of looks: back to the settings.
@@ -166,7 +166,15 @@ pub fn hit(hits: &[HitRect], x: f32, y: f32) -> Option<HitRect> {
 /// How far the open panel scrolls, when it does; with `at`, only the panel under it.
 pub fn scroll_room(hits: &[HitRect], at: Option<(f32, f32)>) -> Option<f32> {
     hits.iter().rev().find_map(|h| match h.action {
-        Action::Scroll(max) if at.is_none_or(|(x, y)| h.contains(x, y)) => Some(f32::from(max)),
+        Action::Scroll(max, _) if at.is_none_or(|(x, y)| h.contains(x, y)) => Some(f32::from(max)),
+        _ => None,
+    })
+}
+
+/// How far the open panel is scrolled, as last drawn.
+pub fn scroll_shown(hits: &[HitRect]) -> Option<f32> {
+    hits.iter().rev().find_map(|h| match h.action {
+        Action::Scroll(_, now) => Some(f32::from(now)),
         _ => None,
     })
 }
@@ -2545,6 +2553,105 @@ mod tests {
             .collect()
     }
 
+    /// The page of looks with thirty saved looks, one of them with a name far wider than the
+    /// column, `active` the look in use.
+    fn many_looks(screen: (u32, u32), active: &str) -> (UiState, UiData) {
+        let (mut state, mut data, _) = crate::ui::Screen::Leg.fixture(screen).unwrap();
+        let view = data.settings.as_mut().unwrap();
+        let mine = view.looks.last().unwrap().clone();
+        for n in 0..30 {
+            let mut look = mine.clone();
+            look.name = if n == 0 {
+                "Legenda amarela grande para filmes antigos com contorno grosso".into()
+            } else {
+                format!("Modelo {n:02}")
+            };
+            view.looks.push(look);
+        }
+        view.values.sub_style = active.into();
+        state.scroll = -1.0;
+        (state, data)
+    }
+
+    #[test]
+    fn many_looks_scroll_alone_over_a_fixed_line_of_actions() {
+        for screen in [(2560, 1440), (1280, 720)] {
+            let (state, data) = many_looks(screen, "Modelo 28");
+            let (items, hits) = layout(&state, &data, screen, &mut fixed);
+            let window = hits
+                .iter()
+                .find(|h| matches!(h.action, Action::Scroll(..)))
+                .expect("the list scrolls")
+                .rect;
+            let (top, bottom) = (window.y, window.y + window.h as i32);
+            // Opening shows the active look, far down the list, in the window.
+            assert!(scroll_shown(&hits).unwrap() > 0.0, "{screen:?}");
+            let looks: Vec<_> = hits
+                .iter()
+                .filter(|h| matches!(h.action, Action::Look(_)))
+                .collect();
+            assert!(looks.iter().all(|h| h.rect.y >= top && h.rect.y < bottom));
+            let active = data.settings.as_ref().unwrap().look().unwrap().0;
+            assert!(looks.iter().any(|h| h.action == Action::Look(active as u8)));
+            // One line of actions under the window, and the fields with Posição beside it.
+            let drawn = texts(&items);
+            let at = |word: &str| {
+                drawn
+                    .iter()
+                    .find(|t| t.0 == word)
+                    .unwrap_or_else(|| panic!("{word} drawn at {screen:?}"))
+                    .clone()
+            };
+            for word in ["Novo estilo", "Duplicar", "Renomear", "Apagar"] {
+                assert!(at(word).2 > bottom, "{word} under the list at {screen:?}");
+            }
+            assert!((at("Apagar").2 as f32) < screen.1 as f32);
+            assert!(
+                hits.iter()
+                    .any(|h| h.action == Action::LookOp(LookOp::Rename))
+            );
+            assert!(at("Posição").2 > at("Fundo").2);
+            assert!((at("Posição").2 as f32) < screen.1 as f32);
+            assert!(at("Posição").1 > window.x as f32 + window.w as f32);
+            // A name wider than the column is cut; with the list at its top it shows.
+            let (mut state, data) = (state, data);
+            state.scroll = 0.0;
+            let (items, _) = layout(&state, &data, screen, &mut fixed);
+            assert!(
+                texts(&items)
+                    .iter()
+                    .any(|t| t.0.starts_with("Legenda amarela") && t.0.ends_with('…')),
+                "{screen:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_factory_look_shows_rename_and_delete_inert_and_a_long_rename_shows_its_end() {
+        let screen = (2560, 1440);
+        let (state, data) = many_looks(screen, "");
+        let (items, hits) = layout(&state, &data, screen, &mut fixed);
+        assert!(texts(&items).iter().any(|t| t.0 == "Renomear"));
+        assert!(
+            !hits
+                .iter()
+                .any(|h| matches!(h.action, Action::LookOp(LookOp::Rename | LookOp::Delete)))
+        );
+        let long = "Legenda amarela grande para filmes antigos com contorno grosso";
+        let (mut state, data) = many_looks(screen, long);
+        state.name_edit = Some(super::super::data::NameEdit {
+            text: format!("{long} e mais"),
+            selected: false,
+            preedit: String::new(),
+        });
+        let (items, _) = layout(&state, &data, screen, &mut fixed);
+        assert!(
+            texts(&items)
+                .iter()
+                .any(|t| t.0.starts_with('…') && t.0.ends_with("grosso e mais"))
+        );
+    }
+
     fn with_tracks() -> UiData {
         let (_, mut data, _) = crate::ui::Screen::Faixas.fixture((2560, 1440)).unwrap();
         data.position = 312.0;
@@ -2921,7 +3028,7 @@ mod tests {
         answers(&hits, &[resume]);
         let window = hits
             .iter()
-            .find(|h| matches!(h.action, Action::Scroll(_)))
+            .find(|h| matches!(h.action, Action::Scroll(..)))
             .unwrap()
             .rect;
         let names = [
@@ -2974,7 +3081,7 @@ mod tests {
         let max = scroll_room(&hits, None).expect("the image section passes a 360-line window");
         let window = hits
             .iter()
-            .find(|h| matches!(h.action, Action::Scroll(_)))
+            .find(|h| matches!(h.action, Action::Scroll(..)))
             .unwrap()
             .rect;
         let (top, bottom) = (window.y, window.y + window.h as i32);
