@@ -30,6 +30,7 @@ Atualizado: 2026-11-27 19:10
   que o código lê em `target/`, `test-data/`, `~/.cache/rpv-camera/clips`, o laboratório `rpv-restauro2-lab` (treinos
   em `lab/nn/trainer/experiments`; o `.venv` saiu: antes de treinar, `uv sync` em `lab/nn`).
   Caminhos citados abaixo que apontam para quadros, vídeos ou binários dessas pastas não existem mais.
+- Instalado em `~/.local/bin/rpv` (27/11 19:35): `b716aca39e747ae35ebb589c6102fc18ab5c39678936a8f9edbb52f39fbd954e` de `feat/textos-longos` `708d16c` (worktree `~/dev/worktrees/rpv-textos`, sobre `b8951a8`): textos longos e muitas faixas (painel de faixas em uma linha que rola, `.srt` ao lado como "Arquivo externo", título em duas linhas sem etiquetas, página de estilos com só a lista rolando e uma linha de ações). Volta: `target/installed-before-textos-longos/rpv` (`cc52755d…`, o build abaixo). Plano: `docs/plans/2026-11-27-textos-longos.md` na branch.
 - Instalado em `~/.local/bin/rpv` (27/11 19:08): `cc52755deb6b93155f3a95b8d352fb437d073d946d643ba512e1257c8b5f93a9` de `feat/cadeia-adiantada` `b8951a8` (worktree `~/dev/worktrees/rpv-cadeia`, sobre `a83c71e`): correção da meia tela com riscos acima. Volta: `target/installed-before-black-settle.HgvvY4xL/rpv` (`5c104c06…`, o build abaixo).
 - Antes (27/11 15:32): binário `5c104c067658883b15e6c607aa09d7e0c7000fb1eb0e3cbe1075a4419b590261` de `feat/cadeia-adiantada` `a83c71e` (worktree `~/dev/worktrees/rpv-cadeia`, sobre `295f494`; sem `libav`/`libsw`): etapas 2 e 3 da cadeia adiantada (`RPV_CHAIN_AHEAD=1` por padrão, `=0` reverte). Guarda duas imagens lineares pré-OSD (`SavedCanvas`) e sintetiza os quadros inventados (`Steady`, `Camera`, `All` fora do `rife2x` pareado) direto das imagens restauradas no tamanho da tela (`synth_canvas`), fatiando a restauração no quadro futuro (`next_ahead_frame`).
   - Votação cega (27/11, 6 cenas `1080p` neural + `720p` clássico, `target/votes/cadeia-etapa3/index.html`): Pedro confirmou "mais nítido e menos artefato" no Depois (onde *Arslan* mantinha `Restore1xAnime` ligado no pano rápido com +63%/+59% de nitidez de contorno frente a `neural=0` no Antes).
@@ -130,7 +131,7 @@ Atualizado: 2026-11-27 19:10
 Revisão local da branch `feat/cadeia-adiantada` (`b8951a8`) no dia a dia e retorno do testador (João) no novo `target/windows/rpv-windows.zip` (`b5af82a1…`).
 
 ## Verificação
-- `~/.local/bin/rpv`: `sha256sum ~/.local/bin/rpv` deve dar `cc52755deb6b93155f3a95b8d352fb437d073d946d643ba512e1257c8b5f93a9`.
+- `~/.local/bin/rpv`: `sha256sum ~/.local/bin/rpv` deve dar `b716aca39e747ae35ebb589c6102fc18ab5c39678936a8f9edbb52f39fbd954e`.
 - `target/windows/rpv-windows.zip`: `sha256sum` deve dar `b5af82a11eb9a76ea0b5f1a250fcb1b974476b702745748798c76cb03418ff02`.
 - Testes do workspace no worktree (`~/dev/worktrees/rpv-cadeia`, 27/11 sob `cpu-proof-guard.py --heavy`): `cargo test -p rpv-vkvideo -p rpv-image-vk -p rpv` e `cargo test --workspace --exclude ...` verdes (`0` falhas).
 - Fechamento corrigido: `PKG=bin-fix python3 target/dobro/merged/repro-edge.py 6 no` (na `main`) →
