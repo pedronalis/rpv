@@ -24,17 +24,13 @@ Aprovado por Pedro em 26/11 ("Sim"). Base: junção de `feat/painel-stats` com `
 - [x] 1. Linha de base com o `rpv.conf`: o harness passa as opções como flags; 1080p e 720p anime, Estável e Câmera, 40 s,
   165 Hz, no isolado. Registrar perdidas, rede caindo, custo por estágio e custo do passo final à parte.
   Lição em `docs/solutions/`. Prova: tabela abaixo. Custo: ~10 min de placa, PC usável.
-- [ ] 2. 🔍 Cadeia adiantada e fatiada (contratos acima). Estágio maior que a fatia (realce de bordas, 6,9 ms) em faixas
-  horizontais; se o shader não aceitar, fatia própria maior (1 perdida por quadro em vez de 3), registrado.
-  Provas: (1) dump do motor idêntico byte a byte novo × antigo, 1080p e 720p, com e sem rede; (2) Estável 1080p com o
-  `rpv.conf`, 120 s num trecho com panorâmica de mais de 2 s, perdidas perto de 0 e a rede 1x ligada até o fim (já atingida
-  pela correção da regra de desistir); (3) testes do fatiador e do cache pela guarda de CPU.
-  Custo: ~2 sessões; provas ~15 min de placa, PC usável.
-- [ ] 3. 🔍 Câmera depois da cadeia (vale para Câmera e Completa; `rife2x` pareado intacto).
-  Provas: (1) Câmera 1080p com o `rpv.conf` numa panorâmica: perdidas perto de 0, inventados por segundo antes e depois;
-  (2) dump de inventados antes e depois, lado a lado ampliados, voto do Pedro. Custo: ~1–2 sessões.
-- [ ] 4. Instalar com retorno e handoff; refazer o zip do Windows (João) no mesmo commit.
-  Prova: sha256; abrir no Wine dentro do isolado. Custo: ~15 min.
+- [x] 2. 🔍 Cadeia adiantada (estreitada por decisão de 26/11): duas imagens pré-OSD tamanho da tela (`SavedCanvas`) antes de OSD/legenda/dither, mais `record_dither_id`.
+  Provas (27/11, `feat/cadeia-adiantada`): (1) `RPV_PROOF_DUMP` `0` bytes de diferença em 5 pares (`1080-anime-flip`, `1080-anime-clear`, `1080-off-flip`, `720-anime-flip`, `720-off-flip`) com `new_frame=0` (~0,4 ms vs ~3,8 ms) na troca de OSD; (2) Estável 1080p `mushoku02-120.mkv` 120 s a `166,4 Hz`: `0` perdidas em `19.038` presents e rede 1x ligada até o fim (`ms=3,7`); (3) todos os testes do workspace verdes sob `cpu-proof-guard.py --heavy`.
+- [x] 3. 🔍 Câmera depois da cadeia (vale para Câmera e Completa; `rife2x` pareado intacto).
+  Provas: (1) Câmera 1080p `mushoku-pan.mkv` 32 s: `RPV_CHAIN_AHEAD=0` (`new=1279`, `missed=0`, `nn_classic=1145`) vs `RPV_CHAIN_AHEAD=1` (`new=669` [-47,7%], `missed=2` em `4422` / `{}` no `miss.py`, `2791/3244` interp com `new_frame=0`, `final med=0,10 ms`, `nn_classic=221` total e `0` no pano contínuo, rede 1x ligada até o fim); `mushoku02-leg.mkv` 40 s (`missed=4` em `5712` / `{}` no `miss.py`, `610` redesenhos de legenda/OSD com `new_frame=0`);
+  (2) dumps `2560x1440` (`alpha=0,5`) em 6 cenas (`mushoku-pan`, `arslan-420`, `bokurano-86`); Pedro aprovou em 27/11 ("mais nítido e menos artefato" na votação cega em `target/votes/cadeia-etapa3/index.html`, chave em `~/.cache/rpv-camera/votes/cadeia-etapa3/key.json` — em *Arslan* c3/c4, `Restore1xAnime` no Depois deu +63%/+59% de nitidez de borda onde o Antes tinha `neural=0`).
+- [x] 4. Instalar com retorno e handoff; refazer o zip do Windows (João) no mesmo commit.
+  Provas (27/11): commit `a83c71e` em `feat/cadeia-adiantada` (`~/dev/worktrees/rpv-cadeia`, sobre `295f494`); `~/.local/bin/rpv` instalado atomicamente com SHA-256 `5c104c067658883b15e6c607aa09d7e0c7000fb1eb0e3cbe1075a4419b590261` (sem `libav`/`libsw`), retorno em `target/installed-before-cadeia-adiantada/rpv` (`08a1a770…`); `rpv-windows.zip` em `target/windows/rpv-windows.zip` (SHA-256 `b5af82a11eb9a76ea0b5f1a250fcb1b974476b702745748798c76cb03418ff02`, `rpv.exe` `60ea79bb…`), retorno em `target/windows/rpv-windows-before-cadeia.zip`; abertura e `present_wait2` no Wine dentro do Hyprland isolado sem pânico (`0` `Xid`).
 
 ## Linha de base (etapa 1)
 Medida em 26/11, 13h, no isolado a 2560x1440 165 Hz, binário instalado (e8e85a20), opções do `rpv.conf` como flags,
