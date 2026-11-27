@@ -1,6 +1,41 @@
 ## Estado
-Atualizado: 2026-11-27 09:30
-- Instalado em `~/.local/bin/rpv` (27/11 09:29): binário `08a1a77059550d9a…` de `feat/cadeia-adiantada` `295f494`: a mistura
+Atualizado: 2026-11-27 19:10
+- Meia tela com riscos ao abrir (27/11 19:05, sessão b3ff0b88): o Hyprland mapeia em mosaico (1260x1400 ao lado de
+  outra janela) e só concede a tela cheia depois do primeiro buffer; a primeira imagem era montada nesse tamanho e
+  ficava esticada com bordas repetidas enquanto o laço montava de novo a cadeia para 2560x1440 (3,2 a 3,8 s sem cache
+  de shaders, 1 quadro com cache). Já existia antes (`295f494` tem o mesmo). Correção `b8951a8` em
+  `feat/cadeia-adiantada`: quadro preto logo após criar a swapchain e após cada mudança de tamanho
+  (`Gpu::present_black`), primeira imagem espera até 500 ms a tela cheia concedida (`settle_until`), e o preroll
+  rearma depois do preto do redimensionamento. Provado no isolado (`scratchpad/beside.sh`, `toggle.sh`): 0 quadros com
+  riscos em frio, morno e 4 trocas de tela cheia (tocando e pausado); primeira imagem sem cache em ~4 s em vez de 8 s
+  (uma montagem a menos). Sem prova: o caminho dos 500 ms (compositor que nunca concede a tela cheia) e o áudio no
+  fim do preroll (isolado não tem saída de som). No Hyprland a primeira imagem agora é o present 3, não o 1.
+- Queda e abertura lenta (27/11 18:15, sessão b3ff0b88). Abertura lenta: `~/.cache/nv_GLCache` (cache de shaders do
+  driver, 6,7 GB em 26/11) sumiu antes das 16h48 de 27/11, autor não achado; o driver não recria a pasta e toda
+  abertura recompila (3 a 8 s; com a pasta, 0,7 s no isolado). Recriada, e `~/.config/user-tmpfiles.d/nv-glcache.conf`
+  a recria a cada login. Queda ao pausar, trocar de área e voltar: não reproduzida (6 voltas reais, 6 no isolado);
+  saída foi ordenada (gravou posição), então é erro de desenho que chama `fail()`. Captura armada: o `Exec=` de
+  `~/.local/share/applications/rpv.desktop` agora passa por `systemd-cat -t rpv` (cópia antiga no rascunho da sessão);
+  próxima queda: `journalctl --user -t rpv --since today`. Prazo de 2 s em `paired_dump_copy` descartado (só no dump).
+- Limpeza de 27/11 16:30 (pedido do Pedro: só relatos e texto). Removidos os worktrees `rpv-camera`, `rpv-painel`,
+  `rpv-espreme-20261125` e `rpv-espreme2-20261125` (commits todos em `feat/cadeia-adiantada`; ramos mantidos; `handoff.md`
+  não salvo deles em `target/arquivo-worktrees/rpv-espreme{,2}-20261125.patch`). Na `target/` da `main`, em
+  `~/.cache/rpv-camera` (`runs`, `rec`, `votes`), `~/.cache/rpv-painel` e nos rascunhos de sessões antigas ficaram só
+  os arquivos `.md .html .htm .txt .json .patch .diff .csv .tsv .log .py .sh .conf .toml .yaml .yml .key .svg` até
+  1 MiB; todo o resto saiu em qualquer tamanho (inclusive `.jsonl`, `.smi`, `.pmon`, `.framemd5`, `.trace` e arquivos
+  sem extensão), além de quadros, vídeos, binários e textos acima de 1 MiB.
+  Saíram inteiros: os `installed-before-*` anteriores ao da cadeia, `target/cpu-proof-builds` da `main`, o `debug/` da
+  build do worktree `rpv-cadeia`, `~/.cache/rpv-camera/{bin,wine-cadeia,build-5740321,glcache,xdgcache}` e `.gitnexus`.
+  Ficaram: `target/installed-before-cadeia-adiantada/`, `target/windows/`, `target/phase2-dpms-supervisor/`, as fixtures
+  que o código lê em `target/`, `test-data/`, `~/.cache/rpv-camera/clips`, o laboratório `rpv-restauro2-lab` (treinos
+  em `lab/nn/trainer/experiments`; o `.venv` saiu: antes de treinar, `uv sync` em `lab/nn`).
+  Caminhos citados abaixo que apontam para quadros, vídeos ou binários dessas pastas não existem mais.
+- Instalado em `~/.local/bin/rpv` (27/11 19:08): `cc52755deb6b93155f3a95b8d352fb437d073d946d643ba512e1257c8b5f93a9` de `feat/cadeia-adiantada` `b8951a8` (worktree `~/dev/worktrees/rpv-cadeia`, sobre `a83c71e`): correção da meia tela com riscos acima. Volta: `target/installed-before-black-settle.HgvvY4xL/rpv` (`5c104c06…`, o build abaixo).
+- Antes (27/11 15:32): binário `5c104c067658883b15e6c607aa09d7e0c7000fb1eb0e3cbe1075a4419b590261` de `feat/cadeia-adiantada` `a83c71e` (worktree `~/dev/worktrees/rpv-cadeia`, sobre `295f494`; sem `libav`/`libsw`): etapas 2 e 3 da cadeia adiantada (`RPV_CHAIN_AHEAD=1` por padrão, `=0` reverte). Guarda duas imagens lineares pré-OSD (`SavedCanvas`) e sintetiza os quadros inventados (`Steady`, `Camera`, `All` fora do `rife2x` pareado) direto das imagens restauradas no tamanho da tela (`synth_canvas`), fatiando a restauração no quadro futuro (`next_ahead_frame`).
+  - Votação cega (27/11, 6 cenas `1080p` neural + `720p` clássico, `target/votes/cadeia-etapa3/index.html`): Pedro confirmou "mais nítido e menos artefato" no Depois (onde *Arslan* mantinha `Restore1xAnime` ligado no pano rápido com +63%/+59% de nitidez de contorno frente a `neural=0` no Antes).
+  - Retorno: `target/installed-before-cadeia-adiantada/rpv` (`08a1a77059550d9a…`, `295f494`).
+  - Windows (mesmo commit `a83c71e`): `target/windows/rpv-windows.zip` (SHA-256 `b5af82a11eb9a76ea0b5f1a250fcb1b974476b702745748798c76cb03418ff02`; `rpv.exe` stripado `60ea79bb…`; retorno `target/windows/rpv-windows-before-cadeia.zip`), aberto no Wine isolado com `present_wait2` e `rpv.conf` carregado (`image-quality=linear-float`), sem pânico e `0` `Xid`.
+- Anterior instalado em `~/.local/bin/rpv` (27/11 09:29): binário `08a1a77059550d9a…` de `feat/cadeia-adiantada` `295f494`: a mistura
   da Câmera também guarda a cor, não só o brilho. Pedro viu manchas transparentes no menino de costas no Mushoku 2 em
   16:26 (jaqueta bege sobre céu azul de mesmo brilho: o vizinho passava e a cor dele vazava). Já existia antes da regra
   de segurar, mais forte. Isolado na cena: erro de cor máximo do segurado 31–42 → 3–5 níveis; panorâmica limpa igual;
@@ -37,8 +72,17 @@ Atualizado: 2026-11-27 09:30
   nas rodadas 2 e 3 e 102 na rodada 1 (causa não apurada).
   Falta de memória de vídeo nas capturas veio de um `llama` local ocupando 6 GB por momentos, não do player
   (6 aberturas alternadas instalado × novo sem falha).
-- Plano em curso: `docs/plans/2026-11-26-cadeia-adiantada.md` (etapas 0 e 1 feitas; a etapa 2 encolheu, ver Decisões do plano;
-  próxima: imagem guardada antes do OSD e etapa 3, inventados a partir das imagens restauradas).
+- Plano em curso: `docs/plans/2026-11-26-cadeia-adiantada.md` (etapas 0–4 concluídas em `~/dev/worktrees/rpv-cadeia`,
+  ramo `feat/cadeia-adiantada` commit `a83c71e`; plano concluído aguardando revisão local do Pedro antes de integrar/publicar).
+  - Prova 2.1 (`RPV_CHAIN_AHEAD=0` vs `1`, 5 casos 1080p/720p com/sem neural e troca/limpeza de OSD): `0` bytes de
+    diferença em todos os 5 pares; `new_frame=0` (~0,4 ms) na troca de OSD.
+  - Prova 2.2 (1080p Estável 120 s `mushoku02-120.mkv`): `166,4 Hz`, `19.038` presents, `0` perdidas, rede 1x ligada até o fim (`ms=3,7`).
+  - Prova 2.3 (guarda de CPU, workspace inteiro no worktree): todos os testes unitários passaram sem falhas; binário
+    `release` de prova em `~/.cache/rpv-camera/bin/cadeia/rpv`.
+  - Prova 3.1 (`Câmera` 1080p `mushoku-pan.mkv` 32 s + `mushoku02-leg.mkv` 40 s): `new` por quadros originais/novos caiu
+    `1279 → 669` (-47,7%), `nn classic` caiu `1145 → 221` (`0` no pano contínuo), `2791/3244` interp com `new_frame=0`
+    (`final med=0,10 ms`), `missed=2` em `4422` (`0` no `miss.py`), rede 1x ligada até o fim; em `mushoku02-leg.mkv`,
+    `610` redesenhos de legenda/OSD pularam `record_video` (`new_frame=0`), `missed=4` em `5712` (`0` no `miss.py`).
   Branch `feat/cadeia-adiantada` (worktree `~/dev/worktrees/rpv-cadeia`) sai de `0f9e0f9`.
 - Anterior instalado (26/11 12:03): `607d1c62…` de `fix/camera-pan` `b54d2fc` (worktree `~/dev/worktrees/rpv-camera`, sobre `4c059e7`). Câmera só monta intermediário novo quando a placa dá
   conta de desenhá-lo. 720p Câmera cadeia completa: 303–335 → 0–1 atualizações perdidas em 15 s. 1080p melhora só em parte.
@@ -83,10 +127,12 @@ Atualizado: 2026-11-27 09:30
 - Histórico até 25/11: `docs/history/handoff-ate-2026-11-25.md`.
 
 ## Próximo
-Plano `docs/plans/2026-11-26-cadeia-adiantada.md`, etapa 1 (linha de base com o `rpv.conf`), depois etapa 2.
+Revisão local da branch `feat/cadeia-adiantada` (`b8951a8`) no dia a dia e retorno do testador (João) no novo `target/windows/rpv-windows.zip` (`b5af82a1…`).
 
 ## Verificação
-- `sha256sum ~/.local/bin/rpv` deve dar `08a1a77059550d9aae21ac35d4d845bc272d29daee3d39d85b9685536b37b113`.
+- `~/.local/bin/rpv`: `sha256sum ~/.local/bin/rpv` deve dar `cc52755deb6b93155f3a95b8d352fb437d073d946d643ba512e1257c8b5f93a9`.
+- `target/windows/rpv-windows.zip`: `sha256sum` deve dar `b5af82a11eb9a76ea0b5f1a250fcb1b974476b702745748798c76cb03418ff02`.
+- Testes do workspace no worktree (`~/dev/worktrees/rpv-cadeia`, 27/11 sob `cpu-proof-guard.py --heavy`): `cargo test -p rpv-vkvideo -p rpv-image-vk -p rpv` e `cargo test --workspace --exclude ...` verdes (`0` falhas).
 - Fechamento corrigido: `PKG=bin-fix python3 target/dobro/merged/repro-edge.py 6 no` (na `main`) →
   "round 0..5: alive". Com `PKG=bin-merged` (versão antiga) cai no round 0. Não rodado de novo depois da mudança
   de pasta (os caminhos que ele usa existem).
