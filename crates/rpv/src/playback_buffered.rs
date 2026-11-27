@@ -490,6 +490,11 @@ impl Playback {
             .map(|s| s.index)
             .collect();
         if self.sidecar_shown {
+            if self.subtitle_index.is_none() {
+                // Nothing decodes under the file: hiding it needs no seek.
+                self.sidecar_shown = false;
+                return Ok(());
+            }
             return self.select_subtitle(None);
         }
         let next = match self.subtitle_index {
@@ -531,7 +536,8 @@ impl Playback {
     pub fn subtitle_revision(&self) -> (u64, u64, bool, Option<u32>, bool) {
         (
             self.generation,
-            self.cues_version,
+            // The embedded track decoding under the file beside the video changes nothing shown.
+            if self.sidecar_shown { 0 } else { self.cues_version },
             self.subtitles_visible,
             self.subtitle_index,
             self.sidecar_shown,

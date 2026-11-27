@@ -563,6 +563,9 @@ enum Start {
         position: rpv::controls::Position,
         paused: bool,
         subtitles: bool,
+        /// Whether the file beside the video shows, when reopening the same file; `None` opens
+        /// it as a new file does.
+        sidecar: Option<bool>,
     },
     Still(f64),
 }
@@ -729,6 +732,7 @@ impl App {
             Start::At {
                 paused: self.paused,
                 subtitles: self.playback.as_ref()?.subtitles_visible,
+                sidecar: Some(self.playback.as_ref()?.sidecar_shown),
                 position,
             },
         ))
@@ -943,6 +947,7 @@ impl App {
             position: position.clone(),
             paused: false,
             subtitles: true,
+            sidecar: None,
         };
         self.open_from_home(position.path, start);
     }
@@ -1041,8 +1046,8 @@ impl App {
             return Ok(());
         }
         p.subtitles_visible = true;
-        // The embedded track keeps decoding under the file beside the video: going back to it
-        // flips the flag alone.
+        // Right after opening, the preferred track still decodes under the file beside the
+        // video: going back to it flips the flag alone.
         p.sidecar_shown = false;
         if !same {
             p.select_subtitle(index)?;
@@ -1313,6 +1318,10 @@ impl App {
                 _ => Err(e(error)),
             };
         }
+        let sidecar = match &start {
+            Start::At { sidecar, .. } => *sidecar,
+            _ => None,
+        };
         let (position, paused, subtitles) = match start {
             Start::Saved if self.settings.resume => {
                 match rpv::controls::load_position(&rpv::controls::state_path(), &path) {
@@ -1328,6 +1337,7 @@ impl App {
                 position,
                 paused,
                 subtitles,
+                ..
             } => (Some(position), paused, subtitles),
             Start::Still(instant) => {
                 // A mockup screen: its background frame, still, without subtitles.
@@ -1340,6 +1350,10 @@ impl App {
             eprintln!("rpv: retomada={:.3}", saved.seconds);
         }
         p.subtitles_visible = subtitles;
+        if sidecar == Some(false) && p.sidecar_shown {
+            // The viewer had left the file beside the video for a track or for none.
+            p.sidecar_shown = false;
+        }
         self.text_renderer =
             rpv::overlay::OverlayThread::new(p.demux.attachments(), self.opts.text_font.as_deref());
         self.subtitle_worker = Default::default();
@@ -1453,7 +1467,7 @@ impl App {
                 };
                 let result = if audio {
                     self.select_audio(index)
-                } else if p.subtitles_visible {
+                } else if p.subtitles_visible && !p.sidecar_shown {
                     self.select_subtitle(Some(index))
                 } else {
                     Ok(())
@@ -3237,6 +3251,7 @@ impl ApplicationHandler for App {
                             position,
                             paused: true,
                             subtitles: false,
+                            sidecar: None,
                         },
                         (None, Some((_, _, instant))) => Start::Still(instant),
                         (None, None) => Start::Saved,
