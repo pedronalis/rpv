@@ -48,8 +48,35 @@ pub fn parse(name: &str) -> Episode {
                 titulo: title(&parts[1..]),
             };
         }
+        // "Nome - Subtítulo - 01": the series runs up to the first number past it.
+        if let Some(at) = (2..parts.len()).find(|&i| number(parts[i]).is_some()) {
+            return Episode {
+                serie: Some(parts[..at].join(" - ")),
+                numero: number(parts[at]),
+                titulo: title(&parts[at + 1..]),
+            };
+        }
     }
-    raw
+    dotted_film(core).unwrap_or(raw)
+}
+
+/// "From.Beyond.1986.Uncut.1080p" is "From Beyond (1986)": a dotted name, its year, release
+/// tokens after it.
+fn dotted_film(core: &str) -> Option<Episode> {
+    if core.contains(' ') {
+        return None;
+    }
+    let tokens: Vec<&str> = core.split('.').collect();
+    let at = (1..tokens.len().saturating_sub(1)).find(|&i| {
+        tokens[i].len() == 4
+            && tokens[i].bytes().all(|b| b.is_ascii_digit())
+            && (1900..2100).contains(&tokens[i].parse::<u32>().unwrap_or(0))
+    })?;
+    Some(Episode {
+        serie: None,
+        numero: None,
+        titulo: Some(format!("{} ({})", tokens[..at].join(" "), tokens[at])),
+    })
 }
 
 /// Drops release-group and quality tags: leading and trailing `[...]` and `(...)` groups.
@@ -254,6 +281,46 @@ mod tests {
             parse("Bokurano 18 - Realidade - Parte 2.mkv"),
             ep("Bokurano", 18, Some("Realidade - Parte 2"))
         );
+    }
+
+    #[test]
+    fn a_subtitled_series_keeps_its_number_and_drops_the_tags() {
+        assert_eq!(
+            parse(
+                "[Erai-raws] Ao Ashi - Aoi Ashi Ashita e no Ippo Daihyou Senbatsu-hen Tokubetsu \
+                 Henshuu Ban - 01 [1080p CR WEB-DL AVC AAC][Multiple Subtitle][Portuguese(Brazil) \
+                 English][32FABDD4].mkv"
+            ),
+            ep(
+                "Ao Ashi - Aoi Ashi Ashita e no Ippo Daihyou Senbatsu-hen Tokubetsu Henshuu Ban",
+                1,
+                None
+            )
+        );
+        assert_eq!(
+            parse("Nome - Arco Final - 03 - O Fim.mkv"),
+            ep("Nome - Arco Final", 3, Some("O Fim"))
+        );
+    }
+
+    #[test]
+    fn a_dotted_film_name_reads_as_title_and_year() {
+        let film = |t: &str| Episode {
+            serie: None,
+            numero: None,
+            titulo: Some(t.into()),
+        };
+        assert_eq!(
+            parse(
+                "From.Beyond.1986.Uncut.RM4k.VS.1080p.BluRay.x265.hevc.10bit.AAC.4.0.commentary-HeVK.mkv"
+            ),
+            film("From Beyond (1986)")
+        );
+        assert_eq!(
+            parse("The.Third.Man.1949.1080p.Blu-ray.Remux.AVC.FLAC1.0-CiNEPHiLES.mkv"),
+            film("The Third Man (1949)")
+        );
+        assert_eq!(parse("Filme.2019.mkv"), film("Filme.2019"));
     }
 
     #[test]

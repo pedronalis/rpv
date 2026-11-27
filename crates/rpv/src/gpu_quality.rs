@@ -240,7 +240,8 @@ impl DumpInputs {
         let memory = self.host[k].1;
         let d = &self.device;
         let at = unsafe { d.map_memory(memory, 0, self.bytes, vk::MemoryMapFlags::empty()) }?;
-        let bytes = unsafe { std::slice::from_raw_parts(at as *const u8, self.bytes as usize) }.to_vec();
+        let bytes =
+            unsafe { std::slice::from_raw_parts(at as *const u8, self.bytes as usize) }.to_vec();
         unsafe { d.unmap_memory(memory) };
         Ok(Some(bytes))
     }
@@ -256,7 +257,12 @@ impl Drop for DumpInputs {
     }
 }
 /// RIFE, its frame passes and the measured or cached step costs.
-type PairedParts = (rpv_nn::Rife, rpv_nn::FrameIn, rpv_nn::FrameOut, plan_cost::PairedCosts);
+type PairedParts = (
+    rpv_nn::Rife,
+    rpv_nn::FrameIn,
+    rpv_nn::FrameOut,
+    plan_cost::PairedCosts,
+);
 struct PairedJob {
     size: [u32; 2],
     done: std::sync::mpsc::Receiver<Result<PairedParts, String>>,
@@ -592,9 +598,15 @@ fn build_plan(r: Request, stop: &std::sync::atomic::AtomicBool) -> Done {
             // An uncached R1L pass can be longer than the display period.
             // Render submissions can run between small calibration batches.
             let result = if r.net == Net::Restore1xAnime {
-                plan.measure_step_batches(r.queue, r.queue_family, r.timestamp_bits, 20, 15, 2, || {
-                    stop.load(Relaxed)
-                })
+                plan.measure_step_batches(
+                    r.queue,
+                    r.queue_family,
+                    r.timestamp_bits,
+                    20,
+                    15,
+                    2,
+                    || stop.load(Relaxed),
+                )
             } else {
                 plan.measure_steps(r.queue, r.queue_family, r.timestamp_bits, 20, 15)
             };
@@ -1085,7 +1097,10 @@ impl Gpu {
                 };
                 self.quality_neural.fit.learn(net, s.extent, costs);
             }
-            let (draws, at) = (self.quality_neural.frame_draws, self.quality_neural.present_ns);
+            let (draws, at) = (
+                self.quality_neural.frame_draws,
+                self.quality_neural.present_ns,
+            );
             let (skip, say) = self.quality_neural.fit.blocked(net, s.extent, draws, at);
             if let Some(line) = say {
                 eprintln!("rpv: image-neural: {line}");
@@ -1527,7 +1542,9 @@ impl Gpu {
         // does not stay beside a file it cannot serve; the setting alone never drops it.
         let n = &self.quality_neural;
         let kept = n.paired.is_some()
-            || n.paired_job.as_ref().is_some_and(|j| !j.stop.load(std::sync::atomic::Ordering::Relaxed));
+            || n.paired_job
+                .as_ref()
+                .is_some_and(|j| !j.stop.load(std::sync::atomic::Ordering::Relaxed));
         if neural::kept_plan_leaves(kept, &scope, scanned) {
             eprintln!("rpv: image-neural: rife2x plan released, this file is outside rife2x");
             self.paired_drop();
@@ -1588,7 +1605,9 @@ impl Gpu {
         };
         self.paired_event(neural_slices::PairedEvent::Mode { rife2x: applied.1 });
         let n = &mut self.quality_neural;
-        if !n.paired_announced && let Some(p) = n.paired.as_ref().filter(|p| p.engaged) {
+        if !n.paired_announced
+            && let Some(p) = n.paired.as_ref().filter(|p| p.engaged)
+        {
             eprintln!("{}", p.plan_line);
             n.paired_announced = true;
         }
@@ -1675,7 +1694,10 @@ impl Gpu {
         let job = self.quality_neural.paired_job.take().unwrap();
         let _ = job.thread.join();
         let stopped = job.stop.load(std::sync::atomic::Ordering::Relaxed);
-        if !neural_slices::paired_result_kept(Some(job.size) == self.quality_neural.paired_size, stopped) {
+        if !neural_slices::paired_result_kept(
+            Some(job.size) == self.quality_neural.paired_size,
+            stopped,
+        ) {
             return;
         }
         let budget = neural_slices::slice_budget_ms(true);
@@ -1817,7 +1839,12 @@ impl Gpu {
         frames: impl Iterator<Item = &'a Frame>,
         device: impl FnMut(&Frame) -> Option<rpv_vkvideo::GpuFrame>,
     ) {
-        if !self.quality_neural.paired.as_ref().is_some_and(|p| p.engaged) {
+        if !self
+            .quality_neural
+            .paired
+            .as_ref()
+            .is_some_and(|p| p.engaged)
+        {
             return;
         }
         // The draw of this refresh is presented: `present_id` is this refresh.
@@ -1840,7 +1867,8 @@ impl Gpu {
                 let writing = p.frames.writing.as_ref()?;
                 let run = p.run.as_ref().filter(|run| run.0.identity() == r.id)?;
                 let before_pts = run.3?;
-                ((writing.0, writing.1) == (r.before, r.id)).then(|| (r.before, run.0.clone(), before_pts))
+                ((writing.0, writing.1) == (r.before, r.id))
+                    .then(|| (r.before, run.0.clone(), before_pts))
             });
             if pair.is_some() && p.dump.as_mut().is_some_and(|d| d.pair()) {
                 dump = pair;
@@ -1924,7 +1952,11 @@ impl Gpu {
             run.height,
         )?;
         // The two inputs of the pair as the runner received them: float quads, width x height.
-        let inputs = self.quality_neural.paired.as_ref().and_then(|p| p.inputs.as_ref());
+        let inputs = self
+            .quality_neural
+            .paired
+            .as_ref()
+            .and_then(|p| p.inputs.as_ref());
         for (tag, id) in [("a", before), ("b", run.identity())] {
             match inputs.map(|i| i.read(id)).transpose()?.flatten() {
                 Some(bytes) => std::fs::write(
@@ -1980,7 +2012,10 @@ impl Gpu {
                     .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
                     .dst_stage_mask(vk::PipelineStageFlags2::HOST)
                     .dst_access_mask(vk::AccessFlags2::HOST_READ)];
-                d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&to_host));
+                d.cmd_pipeline_barrier2(
+                    cb,
+                    &vk::DependencyInfo::default().memory_barriers(&to_host),
+                );
                 d.end_command_buffer(cb)?;
                 let cbs = [vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
                 {
@@ -2059,7 +2094,13 @@ impl Gpu {
         let (start, pts) = neural_slices::timed_start(start, before_pts, run.pts);
         let (generation, steps) = p.rife.push(start.cut);
         let pair = steps.end == p.rife.steps();
-        trace(seq, format_args!("begin {} before {} cut {} steps {:?} pair {pair}", start.id, start.before, start.cut, steps));
+        trace(
+            seq,
+            format_args!(
+                "begin {} before {} cut {} steps {:?} pair {pair}",
+                start.id, start.before, start.cut, steps
+            ),
+        );
         p.scheduler.begin(start, generation, &p.costs, steps, pair);
         p.run = Some((run, start.before, pts, before_pts));
     }
@@ -2085,12 +2126,23 @@ impl Gpu {
             .filter(|p| p.engaged)
             .and_then(|p| p.scheduler.step(new_picture))
         else {
-            if self.quality_neural.paired.as_ref().is_some_and(|p| p.engaged) {
+            if self
+                .quality_neural
+                .paired
+                .as_ref()
+                .is_some_and(|p| p.engaged)
+            {
                 trace(seq, format_args!("noslice new {new_picture}"));
             }
             return;
         };
-        trace_at(seq, format_args!("slice {:?} first {} last {} new {new_picture}", step.rife, step.first, step.last));
+        trace_at(
+            seq,
+            format_args!(
+                "slice {:?} first {} last {} new {new_picture}",
+                step.rife, step.first, step.last
+            ),
+        );
         if let Err(e) = unsafe { self.paired_record(step, motion) } {
             // Whatever was recorded into the slice never runs (its command buffer is reset unsubmitted
             // at the slot's next use): the runner forgets it before the plan is dropped.
@@ -2134,7 +2186,8 @@ impl Gpu {
                 waits.push(decode_wait(&run));
                 p.frames.input = Some(run.clone());
             }
-            p.rife.record(step.generation, cb, step.rife.clone(), None)?;
+            p.rife
+                .record(step.generation, cb, step.rife.clone(), None)?;
             if step.last {
                 p.frame_out.record(cb, ten)?;
                 let motion = motion.ok_or("no motion engine for the invented frame")?;
@@ -2186,7 +2239,10 @@ impl Gpu {
             && !self.paired_engaged()
     }
     pub(super) fn paired_engaged(&self) -> bool {
-        self.quality_neural.paired.as_ref().is_some_and(|p| p.engaged)
+        self.quality_neural
+            .paired
+            .as_ref()
+            .is_some_and(|p| p.engaged)
     }
     /// Starts the network on the prepared next frame when the scheduler wants one: its planes go
     /// to the next frame's own upload (or its views are bound), once. A GPU frame whose decode
@@ -2619,7 +2675,9 @@ impl Gpu {
         bytes_len: u64,
     ) -> ImageResult<()> {
         let Some(ctx) = self.decode_context.clone() else {
-            return Err(rpv_image_vk::Error::Invalid("owned device context unavailable"));
+            return Err(rpv_image_vk::Error::Invalid(
+                "owned device context unavailable",
+            ));
         };
         let fma_enabled = self.quality_fma;
         let int8_enabled = self.quality_int8;
@@ -2818,10 +2876,18 @@ impl Gpu {
         allow_slicer_show: bool,
     ) -> ImageResult<()> {
         if !self.ensure_saved_slot(slot, key.settings.canvas) {
-            return Err(rpv_image_vk::Error::Invalid("saved canvas allocation failed"));
+            return Err(rpv_image_vk::Error::Invalid(
+                "saved canvas allocation failed",
+            ));
         }
-        let (adopt, uploaded, gpu_wait) =
-            self.prepare_restore_endpoint(frame, key, false, source_ns, reset_peak, allow_slicer_show)?;
+        let (adopt, uploaded, gpu_wait) = self.prepare_restore_endpoint(
+            frame,
+            key,
+            false,
+            source_ns,
+            reset_peak,
+            allow_slicer_show,
+        )?;
         self.uploaded_bytes += uploaded;
         let f = self.frame;
         let cb = self.cmds[f];
@@ -2946,10 +3012,8 @@ impl Gpu {
             self.quality_overlay_epoch = self.quality_overlay_epoch.wrapping_add(1);
         }
         self.prepare_subtitles();
-        let overlay_token = self
-            .quality_overlay_epoch
-            .wrapping_mul(2)
-            | u64::from(overlay.is_some());
+        let overlay_token =
+            self.quality_overlay_epoch.wrapping_mul(2) | u64::from(overlay.is_some());
         let ahead = rpv::interp::chain_ahead() && !self.paired_engaged();
         let source_ns = self
             .metadata
@@ -2959,10 +3023,11 @@ impl Gpu {
 
         if !ahead || synth.is_none() {
             let key_overlay = if ahead { 0 } else { overlay_token };
-            let (base_key, _) = match self.inspect_quality_key(frame, key_overlay, allow_gentle_cleanup) {
-                Ok(v) => v,
-                Err(e) => return self.quality_fallback(e, frame, overlay),
-            };
+            let (base_key, _) =
+                match self.inspect_quality_key(frame, key_overlay, allow_gentle_cleanup) {
+                    Ok(v) => v,
+                    Err(e) => return self.quality_fallback(e, frame, overlay),
+                };
             let replace = self
                 .quality
                 .as_ref()
@@ -2978,9 +3043,9 @@ impl Gpu {
                 && let Some(q) = self.quality.as_ref()
                 && !q.saved_disabled
             {
-                q.saved
-                    .iter()
-                    .position(|s| s.canvas.is_some() && s.matches(&base_key, self.quality_options.grain))
+                q.saved.iter().position(|s| {
+                    s.canvas.is_some() && s.matches(&base_key, self.quality_options.grain)
+                })
             } else {
                 None
             };
@@ -3152,9 +3217,7 @@ impl Gpu {
                         .quality
                         .as_ref()
                         .is_some_and(|q| q.cache_picture() == Some(key.picture));
-                let upload_len = if !same_picture
-                    && let Frame::Cpu(f) = frame
-                {
+                let upload_len = if !same_picture && let Frame::Cpu(f) = frame {
                     match image_quality::canonical(f) {
                         Ok(v) => v.len() as u64,
                         Err(e) => return self.quality_fallback(e, frame, overlay),
@@ -3162,7 +3225,9 @@ impl Gpu {
                 } else {
                     0
                 };
-                if replace && let Err(e) = self.rebuild_quality_for(&mut key, wanted_net, upload_len) {
+                if replace
+                    && let Err(e) = self.rebuild_quality_for(&mut key, wanted_net, upload_len)
+                {
                     return self.quality_fallback(e, frame, overlay);
                 }
                 let (ad, uploaded, _) = match self.prepare_restore_endpoint(
@@ -3232,7 +3297,15 @@ impl Gpu {
                 )?;
                 self.record_subtitle_uploads(cb);
                 if let Some(p) = &mut self.profile {
-                    p.begin(&self.device, cb, f, self.present_id + 1, redraw, true, redraw);
+                    p.begin(
+                        &self.device,
+                        cb,
+                        f,
+                        self.present_id + 1,
+                        redraw,
+                        true,
+                        redraw,
+                    );
                 }
                 if let Some(p) = &self.profile {
                     p.mark(&self.device, cb, f, 1);
@@ -3343,19 +3416,20 @@ impl Gpu {
         // Screen-space synthesis (`CanvasSynth`) over pre-OSD saved canvas endpoints.
         let (synth, motion) = synth.unwrap();
         let need_b = synth.alpha > 0.0;
-        let pick_endpoint = |raw: &rpv_vkvideo::GpuFrame, pic: &rpv_vkvideo::GpuFrame, q: Option<&Quality>| {
-            if pic.identity() == raw.identity() {
-                return pic.clone();
-            }
-            if let Some(q) = q
-                && let Some(s) = q.slicer.as_ref()
-                && s.tracks(raw.identity())
-                && !s.tracks(pic.identity())
-            {
-                return raw.clone();
-            }
-            pic.clone()
-        };
+        let pick_endpoint =
+            |raw: &rpv_vkvideo::GpuFrame, pic: &rpv_vkvideo::GpuFrame, q: Option<&Quality>| {
+                if pic.identity() == raw.identity() {
+                    return pic.clone();
+                }
+                if let Some(q) = q
+                    && let Some(s) = q.slicer.as_ref()
+                    && s.tracks(raw.identity())
+                    && !s.tracks(pic.identity())
+                {
+                    return raw.clone();
+                }
+                pic.clone()
+            };
         let ep_a_pref = pick_endpoint(&synth.raw_a, &synth.pic_a, self.quality.as_ref());
         let ep_b_pref = pick_endpoint(&synth.raw_b, &synth.pic_b, self.quality.as_ref());
         let ep_a_frame = Frame::Gpu(ep_a_pref.clone());
@@ -3388,7 +3462,10 @@ impl Gpu {
             }
         }
         let grain_opt = self.quality_options.grain;
-        let find_slot = |q: &Quality, raw: &rpv_vkvideo::GpuFrame, pic: &rpv_vkvideo::GpuFrame, base_pic: &Key| {
+        let find_slot = |q: &Quality,
+                         raw: &rpv_vkvideo::GpuFrame,
+                         pic: &rpv_vkvideo::GpuFrame,
+                         base_pic: &Key| {
             if let Some(i) = q
                 .saved
                 .iter()
@@ -3565,7 +3642,15 @@ impl Gpu {
             )?;
             self.record_subtitle_uploads(cb);
             if let Some(p) = &mut self.profile {
-                p.begin(&self.device, cb, f, self.present_id + 1, fresh, true, need_encode);
+                p.begin(
+                    &self.device,
+                    cb,
+                    f,
+                    self.present_id + 1,
+                    fresh,
+                    true,
+                    need_encode,
+                );
             }
             if let Some(p) = &self.profile {
                 p.mark(&self.device, cb, f, 1);
@@ -3916,9 +4001,8 @@ mod tests {
                 paired: true,
             },
         );
-        let measure = |ms| {
-            plan_cost::paired_costs(Some(&pair), 1, 3.0, || Ok::<_, ()>(vec![ms])).unwrap()
-        };
+        let measure =
+            |ms| plan_cost::paired_costs(Some(&pair), 1, 3.0, || Ok::<_, ()>(vec![ms])).unwrap();
         let mut fresh = measure(1.0);
         assert!(!fresh.cached && fresh.path.is_some());
         forget_costs(&mut fresh.path);

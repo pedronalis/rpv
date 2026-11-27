@@ -37,7 +37,11 @@ const TIMESTAMP_SLACK_NS: u64 = 1_000_000;
 /// path). A run begun at a frame's first draw records one slice per draw and is ready for the
 /// next frame only with at most this many slices. Exact pacing gives `pacing::slots` draws.
 pub fn nearest_draws(step_ns: u64, refresh_ns: u64) -> u32 {
-    crate::pacing::slots(step_ns.saturating_sub(TIMESTAMP_SLACK_NS), refresh_ns, false)
+    crate::pacing::slots(
+        step_ns.saturating_sub(TIMESTAMP_SLACK_NS),
+        refresh_ns,
+        false,
+    )
 }
 
 /// Draws every source frame gets, from inputs that change only at discrete moments: the file's
@@ -236,9 +240,10 @@ fn four_refreshes_hold(rife: &[f64], full: f64, after_new_ms: f64) -> bool {
     ]
     .into_iter()
     .all(|budgets| {
-        budgets.into_iter().fold(0, |start, budget| {
-            slice_end(&costs, start, budget, full)
-        }) == costs.len()
+        budgets
+            .into_iter()
+            .fold(0, |start, budget| slice_end(&costs, start, budget, full))
+            == costs.len()
     })
 }
 /// Even the ceiling slice cannot complete a run in four slice refreshes: at this size the card
@@ -400,11 +405,7 @@ impl Scheduler {
     }
     /// The frame currently held, ready, or running slices, if any.
     pub fn tracked_id(&self) -> Option<u64> {
-        self.run
-            .as_ref()
-            .map(|r| r.id)
-            .or(self.ready)
-            .or(self.held)
+        self.run.as_ref().map(|r| r.id).or(self.ready).or(self.held)
     }
     /// The same plan cut anew (the screen's draws changed). A run in flight keeps going when the
     /// steps it recorded end on a slice of the new cut; otherwise it starts over at the next
@@ -1052,8 +1053,14 @@ mod tests {
         let film = fps(24_000, 1001);
         let fit = |draws: u32| plans.map(|s| s <= draws as usize);
         assert_eq!(fit(nearest_draws(film, 6_030_000)), [true; 4]);
-        assert_eq!(fit(nearest_draws(film, 7_030_000)), [true, true, false, true]);
-        assert_eq!(fit(nearest_draws(film, hz(143_972))), [true, true, false, true]);
+        assert_eq!(
+            fit(nearest_draws(film, 7_030_000)),
+            [true, true, false, true]
+        );
+        assert_eq!(
+            fit(nearest_draws(film, hz(143_972))),
+            [true, true, false, true]
+        );
         // Exact pacing under VRR on a 165 Hz panel: three presents a frame.
         let vrr = crate::pacing::slots(film, hz(165_000), true);
         assert_eq!(vrr, 3);
@@ -1439,7 +1446,16 @@ mod tests {
         s.frame(1, [Some(2), Some(3)], false, false);
         let start = s.wants().unwrap();
         assert_eq!((start.id, start.before), (2, 1));
-        s.begin(Start { cut: false, ..start }, 1, &[1.0], 0..1, true);
+        s.begin(
+            Start {
+                cut: false,
+                ..start
+            },
+            1,
+            &[1.0],
+            0..1,
+            true,
+        );
         assert!(s.step(false).is_some());
         assert_eq!(s.completed(), Some(Ready { before: 1, id: 2 }));
         // Frame 2 was dropped: the frame after 1 is now 3, the picture (1, 2) is not this pair's.
@@ -1451,10 +1467,22 @@ mod tests {
         let mut s = PairedScheduler::with_budget(100.0, 100.0);
         s.frame(1, [Some(2), Some(3)], false, false);
         let start = s.wants().unwrap();
-        s.begin(Start { cut: false, ..start }, 1, &[1.0], 0..1, true);
+        s.begin(
+            Start {
+                cut: false,
+                ..start
+            },
+            1,
+            &[1.0],
+            0..1,
+            true,
+        );
         s.step(false);
         s.completed();
-        assert_eq!(s.frame(1, [Some(2), Some(3)], true, false).adopt, Adopt::Invented);
+        assert_eq!(
+            s.frame(1, [Some(2), Some(3)], true, false).adopt,
+            Adopt::Invented
+        );
         assert_eq!(s.pair_counts(), (1, 0));
         // No frame after the one on screen: no pair to be ready for.
         assert_eq!(s.frame(1, [None, None], true, false).adopt, Adopt::Classic);
@@ -1462,7 +1490,11 @@ mod tests {
 
     #[test]
     fn without_the_earlier_frames_time_a_run_makes_no_picture() {
-        let start = Start { id: 7, cut: false, before: 6 };
+        let start = Start {
+            id: 7,
+            cut: false,
+            before: 6,
+        };
         assert_eq!(timed_start(start, Some(1000), 2000), (start, Some(1500)));
         let (cut, pts) = timed_start(start, None, 2000);
         assert!(cut.cut, "a cut: the push pairs nothing");
@@ -1492,7 +1524,10 @@ mod tests {
         use PairedAction as A;
         use PairedEvent as E;
         // Setting or scope no longer "rife2x": the run state goes, nothing more is submitted.
-        assert_eq!(paired_action(true, E::Mode { rife2x: false }), A::Reset { engaged: false });
+        assert_eq!(
+            paired_action(true, E::Mode { rife2x: false }),
+            A::Reset { engaged: false }
+        );
         // Already out: no wait at every refresh.
         assert_eq!(paired_action(false, E::Mode { rife2x: false }), A::Keep);
         assert_eq!(paired_action(false, E::Mode { rife2x: true }), A::Engage);
@@ -1688,7 +1723,10 @@ mod tests {
         assert!(!s.idle(Some(3)));
         s.step();
         s.completed();
-        assert!(s.idle(Some(3)), "the next frame's output waits, nothing runs");
+        assert!(
+            s.idle(Some(3)),
+            "the next frame's output waits, nothing runs"
+        );
         assert_eq!(s.show(2, true, 0, 0), Shown::Network);
         assert!(s.idle(Some(3)));
     }
@@ -2055,22 +2093,24 @@ mod paired_tests {
     ];
     /// 1080p Arslan 01 step costs from the `s6/e/C40` cache (160 steps, 9.3776 ms).
     const ARSLAN_1080P_MS: [f64; 160] = [
-        0.123712, 0.098304, 0.000000, 0.152576, 0.000000, 0.152576, 0.000000, 0.089088, 0.090112, 0.010240,
-        0.010240, 0.000000, 0.041984, 0.000000, 0.080896, 0.000000, 0.000000, 0.081920, 0.000000, 0.000000,
-        0.081920, 0.000000, 0.000000, 0.411648, 0.000000, 0.000000, 0.081920, 0.000000, 0.000000, 0.081920,
-        0.000000, 0.001024, 0.081920, 0.000000, 0.000000, 0.081920, 0.000000, 0.000000, 0.037888, 0.087040,
-        0.027648, 0.000000, 0.060416, 0.000000, 0.114688, 0.000000, 0.000000, 0.114688, 0.000000, 0.000000,
-        0.114688, 0.000000, 0.000000, 0.116736, 0.000000, 0.000000, 0.116736, 0.000000, 0.000000, 0.114688,
-        0.000000, 0.000000, 0.113664, 0.000000, 0.000000, 0.114688, 0.000000, 0.000000, 0.059392, 0.247808,
-        0.072704, 0.000000, 0.086016, 0.000000, 0.121856, 0.000000, 0.000000, 0.120832, 0.000000, 0.000000,
-        0.122880, 0.000000, 0.000000, 0.120832, 0.001024, 0.000000, 0.121856, 0.000000, 0.001024, 0.121856,
-        0.000000, 0.000000, 0.121856, 0.000000, 0.000000, 0.120832, 0.000000, 0.001024, 0.108544, 0.385024,
-        0.139264, 0.000000, 0.096256, 0.000000, 0.179200, 0.000000, 0.000000, 0.179200, 0.000000, 0.000000,
-        0.179200, 0.000000, 0.000000, 0.179200, 0.000000, 0.000000, 0.179200, 0.000000, 0.000000, 0.180224,
-        0.000000, 0.000000, 0.180224, 0.000000, 0.000000, 0.179200, 0.001024, 0.000000, 0.277504, 0.271360,
-        0.266240, 0.000000, 0.083968, 0.000000, 0.155648, 0.001024, 0.000000, 0.154624, 0.000000, 0.000000,
-        0.154624, 0.000000, 0.000000, 0.154624, 0.000000, 0.000000, 0.154624, 0.000000, 0.000000, 0.154624,
-        0.000000, 0.001024, 0.155648, 0.000000, 0.000000, 0.154624, 0.000000, 0.000000, 0.537600, 0.204800,
+        0.123712, 0.098304, 0.000000, 0.152576, 0.000000, 0.152576, 0.000000, 0.089088, 0.090112,
+        0.010240, 0.010240, 0.000000, 0.041984, 0.000000, 0.080896, 0.000000, 0.000000, 0.081920,
+        0.000000, 0.000000, 0.081920, 0.000000, 0.000000, 0.411648, 0.000000, 0.000000, 0.081920,
+        0.000000, 0.000000, 0.081920, 0.000000, 0.001024, 0.081920, 0.000000, 0.000000, 0.081920,
+        0.000000, 0.000000, 0.037888, 0.087040, 0.027648, 0.000000, 0.060416, 0.000000, 0.114688,
+        0.000000, 0.000000, 0.114688, 0.000000, 0.000000, 0.114688, 0.000000, 0.000000, 0.116736,
+        0.000000, 0.000000, 0.116736, 0.000000, 0.000000, 0.114688, 0.000000, 0.000000, 0.113664,
+        0.000000, 0.000000, 0.114688, 0.000000, 0.000000, 0.059392, 0.247808, 0.072704, 0.000000,
+        0.086016, 0.000000, 0.121856, 0.000000, 0.000000, 0.120832, 0.000000, 0.000000, 0.122880,
+        0.000000, 0.000000, 0.120832, 0.001024, 0.000000, 0.121856, 0.000000, 0.001024, 0.121856,
+        0.000000, 0.000000, 0.121856, 0.000000, 0.000000, 0.120832, 0.000000, 0.001024, 0.108544,
+        0.385024, 0.139264, 0.000000, 0.096256, 0.000000, 0.179200, 0.000000, 0.000000, 0.179200,
+        0.000000, 0.000000, 0.179200, 0.000000, 0.000000, 0.179200, 0.000000, 0.000000, 0.179200,
+        0.000000, 0.000000, 0.180224, 0.000000, 0.000000, 0.180224, 0.000000, 0.000000, 0.179200,
+        0.001024, 0.000000, 0.277504, 0.271360, 0.266240, 0.000000, 0.083968, 0.000000, 0.155648,
+        0.001024, 0.000000, 0.154624, 0.000000, 0.000000, 0.154624, 0.000000, 0.000000, 0.154624,
+        0.000000, 0.000000, 0.154624, 0.000000, 0.000000, 0.154624, 0.000000, 0.001024, 0.155648,
+        0.000000, 0.000000, 0.154624, 0.000000, 0.000000, 0.537600, 0.204800,
     ];
     /// Steps of a push without a pair: `colour`, `head.0`..`head.6`, `features`.
     const PUSH_STEPS: usize = 9;
@@ -2668,7 +2708,10 @@ mod paired_tests {
                 }
             }
             // Every step handed out (the input pass and each RIFE step), nothing left.
-            assert!(first && end == steps.end, "budget {full}/{after_new}: the run ended");
+            assert!(
+                first && end == steps.end,
+                "budget {full}/{after_new}: the run ended"
+            );
             assert!(s.step(false).is_none());
             assert!(slices <= 8, "budget {full}/{after_new}: {slices} slices");
         }
@@ -2819,7 +2862,10 @@ mod paired_tests {
         assert_eq!(paired_slice_ms(&ARSLAN_1080P_MS), PAIRED_SLICE_BUDGET_MS);
         let two_frames = (2.0 * FRAME_NS / R as f64).ceil() as u64;
         for reported in [11.06, 13.2] {
-            let measured: Vec<_> = ARSLAN_1080P_MS.iter().map(|c| c * reported / normal).collect();
+            let measured: Vec<_> = ARSLAN_1080P_MS
+                .iter()
+                .map(|c| c * reported / normal)
+                .collect();
             let full_ms = paired_slice_ms(&measured);
             assert!(full_ms > PAIRED_SLICE_BUDGET_MS && full_ms <= PAIRED_SLICE_CEILING_MS);
             for phase in 0..7 {
@@ -2856,7 +2902,10 @@ mod paired_tests {
             eprintln!("phase {phase}: {o:?}");
             assert!(!o.settled, "phase {phase}: {o:?}");
             assert_eq!(o.late_pairs, 0, "phase {phase}: {o:?}");
-            assert!(o.on_time > 400 && o.first_invented.is_some_and(|r| r < 3 * 7), "{o:?}");
+            assert!(
+                o.on_time > 400 && o.first_invented.is_some_and(|r| r < 3 * 7),
+                "{o:?}"
+            );
         }
     }
 

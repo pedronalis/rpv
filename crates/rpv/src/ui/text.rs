@@ -214,6 +214,23 @@ messages! {
     SeekSeconds => ["{} s", "{} s", "{} 秒", "{} 秒"],
     // Tracks and information.
     Track => ["Faixa {}", "Track {}", "音轨 {}", "トラック {}"],
+    TagForced => ["Forçada", "Forced", "强制", "強制"],
+    TagSdh => ["SDH", "SDH", "SDH", "SDH"],
+    TagDialogue => ["Só falas", "Dialogue only", "仅对白", "台詞のみ"],
+    TagDub => ["Da dublagem", "For the dub", "配音版", "吹替用"],
+    TagSigns => ["Placas e músicas", "Signs & songs", "标牌与歌曲", "看板・歌"],
+    TagCommentary => ["Comentário", "Commentary", "评论音轨", "コメンタリー"],
+    ExternalFile => ["Arquivo externo", "External file", "外部文件", "外部ファイル"],
+    RegionBrazil => ["Brasil", "Brazil", "巴西", "ブラジル"],
+    RegionPortugal => ["Portugal", "Portugal", "葡萄牙", "ポルトガル"],
+    RegionLatinAmerica => ["América Latina", "Latin America", "拉丁美洲", "ラテンアメリカ"],
+    RegionSpain => ["Espanha", "Spain", "西班牙", "スペイン"],
+    RegionCanada => ["Canadá", "Canada", "加拿大", "カナダ"],
+    RegionFrance => ["França", "France", "法国", "フランス"],
+    RegionUk => ["Reino Unido", "UK", "英国", "イギリス"],
+    RegionUs => ["EUA", "US", "美国", "アメリカ"],
+    ScriptSimplified => ["simplificado", "Simplified", "简体", "簡体字"],
+    ScriptTraditional => ["tradicional", "Traditional", "繁体", "繁体字"],
     Channels => ["{} canais", "{} channels", "{} 声道", "{} チャンネル"],
     File => ["Arquivo", "File", "文件", "ファイル"],
     Video => ["Vídeo", "Video", "视频", "ビデオ"],
@@ -368,7 +385,100 @@ const LANGUAGES: &[(&[&str], [&str; 4])] = &[
         ["Catalão", "Catalan", "加泰罗尼亚语", "カタルーニャ語"],
     ),
     (&["lat", "la"], ["Latim", "Latin", "拉丁语", "ラテン語"]),
+    (
+        &["baq", "eus", "eu"],
+        ["Basco", "Basque", "巴斯克语", "バスク語"],
+    ),
+    (
+        &["fil", "tgl", "tl"],
+        ["Filipino", "Filipino", "菲律宾语", "フィリピン語"],
+    ),
+    (
+        &["glg", "gl"],
+        ["Galego", "Galician", "加利西亚语", "ガリシア語"],
+    ),
+    (
+        &["hrv", "hr"],
+        ["Croata", "Croatian", "克罗地亚语", "クロアチア語"],
+    ),
+    (
+        &["may", "msa", "ms"],
+        ["Malaio", "Malay", "马来语", "マレー語"],
+    ),
+    (
+        &["rum", "ron", "ro"],
+        ["Romeno", "Romanian", "罗马尼亚语", "ルーマニア語"],
+    ),
+    (
+        &["slo", "slk", "sk"],
+        ["Eslovaco", "Slovak", "斯洛伐克语", "スロバキア語"],
+    ),
+    (
+        &["slv", "sl"],
+        ["Esloveno", "Slovenian", "斯洛文尼亚语", "スロベニア語"],
+    ),
+    (
+        &["bul", "bg"],
+        ["Búlgaro", "Bulgarian", "保加利亚语", "ブルガリア語"],
+    ),
+    (
+        &["srp", "sr"],
+        ["Sérvio", "Serbian", "塞尔维亚语", "セルビア語"],
+    ),
+    (
+        &["per", "fas", "fa"],
+        ["Persa", "Persian", "波斯语", "ペルシア語"],
+    ),
+    (
+        &["ice", "isl", "is"],
+        ["Islandês", "Icelandic", "冰岛语", "アイスランド語"],
+    ),
+    (
+        &["est", "et"],
+        ["Estoniano", "Estonian", "爱沙尼亚语", "エストニア語"],
+    ),
+    (
+        &["lav", "lv"],
+        ["Letão", "Latvian", "拉脱维亚语", "ラトビア語"],
+    ),
+    (
+        &["lit", "lt"],
+        ["Lituano", "Lithuanian", "立陶宛语", "リトアニア語"],
+    ),
+    (
+        &["ben", "bn"],
+        ["Bengali", "Bengali", "孟加拉语", "ベンガル語"],
+    ),
+    (&["tam", "ta"], ["Tâmil", "Tamil", "泰米尔语", "タミル語"]),
+    (&["tel", "te"], ["Telugo", "Telugu", "泰卢固语", "テルグ語"]),
+    (
+        &["mal", "ml"],
+        ["Malaiala", "Malayalam", "马拉雅拉姆语", "マラヤーラム語"],
+    ),
+    (
+        &["kan", "kn"],
+        ["Canarês", "Kannada", "卡纳达语", "カンナダ語"],
+    ),
 ];
+
+/// The codes of the language `code` names (its own entry of [`LANGUAGES`]) and its names in
+/// the four interface languages; `None` for a code the table lacks.
+pub fn language_entry(code: &str) -> Option<(&'static [&'static str], [&'static str; 4])> {
+    let code = code.trim().to_ascii_lowercase();
+    let base = code.split(['-', '_']).next().unwrap_or("");
+    LANGUAGES
+        .iter()
+        .find(|(codes, _)| codes.contains(&code.as_str()))
+        .or_else(|| LANGUAGES.iter().find(|(codes, _)| codes.contains(&base)))
+        .map(|&(codes, names)| (codes, names))
+}
+
+/// Every name the table gives a language, lowercased.
+pub fn language_words() -> impl Iterator<Item = String> {
+    LANGUAGES
+        .iter()
+        .flat_map(|(_, names)| names.iter().map(|n| n.to_lowercase()))
+}
 
 /// The name of an ISO 639 language code in `lang`; `None` for "undetermined" and the like,
 /// and an unknown code as written.
@@ -377,12 +487,7 @@ pub fn language_name(code: &str, lang: UiLang) -> Option<String> {
     if matches!(code.as_str(), "" | "und" | "zxx" | "mul") {
         return None;
     }
-    Some(
-        LANGUAGES
-            .iter()
-            .find(|(codes, _)| codes.contains(&code.as_str()))
-            .map_or(code.clone(), |(_, names)| names[lang as usize].to_owned()),
-    )
+    Some(language_entry(&code).map_or(code.clone(), |(_, names)| names[lang as usize].to_owned()))
 }
 
 #[cfg(test)]

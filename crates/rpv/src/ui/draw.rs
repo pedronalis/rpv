@@ -269,7 +269,8 @@ pub struct Fonts {
     fallback: std::collections::HashMap<char, Option<rpv_text::catalog::FaceRef>>,
     /// The face of each family a style names, by weight and italic; `None` when the system
     /// lacks it.
-    families: std::collections::HashMap<(&'static str, u16, bool), Option<rpv_text::catalog::FaceRef>>,
+    families:
+        std::collections::HashMap<(&'static str, u16, bool), Option<rpv_text::catalog::FaceRef>>,
 }
 
 impl Fonts {

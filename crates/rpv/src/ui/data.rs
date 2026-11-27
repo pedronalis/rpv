@@ -88,9 +88,11 @@ pub struct TrackItem {
     pub id: Option<u32>,
     /// Language, else track title: "Português".
     pub name: String,
-    /// What tells tracks of one language apart: "Álamo AC3 2.0", "Dekinai · ASS".
+    /// What tells tracks of one language apart: "Forçada", "Álamo AC3 2.0".
     pub detail: Option<String>,
     pub active: bool,
+    /// The subtitle file beside the video ("Arquivo externo").
+    pub external: bool,
 }
 
 /// The stats overlay (`i`): the file, then the picture's path through its stages, top to bottom.
@@ -682,55 +684,132 @@ pub fn channels_text(channels: u16, lang: UiLang) -> Option<String> {
     })
 }
 
-/// The entries of the tracks panel for the streams of `kind`, with `active` marked. Subtitles
-/// end with "Sem legenda", active when no subtitle shows.
+/// The entries of the tracks panel for the streams of `kind`, with `active` marked.
+///
+/// Each entry reads as its language, with the region only where the file has that language in
+/// two regions ("Português (Brasil)" beside "Português (Portugal)"); what the title says beyond
+/// that ("Forçada", "SDH", "Original theatrical 4.0") is the detail, codec words left out.
+/// Languages in `prefs` come first in that order, the rest alphabetically. Subtitles start with
+/// the file beside the video when there is one (`sidecar`: `Some(shown)`) and end with
+/// "Sem legenda", active when no subtitle shows.
 pub fn track_items(
     streams: &[rpv_core::StreamInfo],
     kind: rpv_core::StreamKind,
     active: Option<u32>,
+    prefs: &[String],
+    sidecar: Option<bool>,
     lang: UiLang,
 ) -> Vec<TrackItem> {
+    use super::text::language_entry;
+    use super::track_names::{Region, detail, fold, read};
     let subtitle = kind == rpv_core::StreamKind::Subtitle;
-    let mut items: Vec<TrackItem> = streams
+    let own: Vec<&rpv_core::StreamInfo> = streams.iter().filter(|s| s.kind == kind).collect();
+    // A language's first code is its key: "pt", "por" and "pt-BR" are one language.
+    let key = |code: &str| language_entry(code).map(|(codes, _)| codes[0]);
+    let readings: Vec<_> = own
         .iter()
-        .filter(|s| s.kind == kind)
+        .map(|s| {
+            let title = s.title.as_deref().filter(|t| !t.trim().is_empty());
+            read(s.language.as_deref(), title, s.forced, subtitle)
+        })
+        .collect();
+    // Languages the file has in more than one region (no region counts as one).
+    let mut regions: Vec<(&str, Option<Region>)> = Vec::new();
+    for (s, r) in own.iter().zip(&readings) {
+        if let Some(k) = s.language.as_deref().and_then(key)
+            && !regions.contains(&(k, r.region))
+        {
+            regions.push((k, r.region));
+        }
+    }
+    let split = |k: &str| regions.iter().filter(|(l, _)| *l == k).count() > 1;
+    let mut items: Vec<(Option<usize>, TrackItem)> = own
+        .iter()
+        .zip(&readings)
         .enumerate()
-        .map(|(n, s)| {
-            let language = s
-                .language
-                .as_deref()
-                .and_then(|code| language_name(code, lang));
-            let codec = codec_name(&s.codec);
+        .map(|(n, (s, reading))| {
+            let code = s.language.as_deref();
+            let language = code.and_then(|c| language_name(c, lang));
             let title = s.title.clone().filter(|t| !t.trim().is_empty());
-            let (name, title) = match (language, title) {
-                (Some(language), title) => (language, title),
-                (None, Some(title)) => (title, None),
-                (None, None) => (Msg::Track.fill(lang, n + 1), None),
+            let name = match (language, title) {
+                (Some(language), _) => match reading.region {
+                    Some(region) if region.is_script() || code.and_then(key).is_some_and(split) => {
+                        format!("{language} ({})", region.msg().text(lang))
+                    }
+                    _ => language,
+                },
+                (None, Some(title)) => title,
+                (None, None) => Msg::Track.fill(lang, n + 1),
             };
-            let detail = if subtitle {
-                Some(title.map_or(codec.clone(), |t| format!("{t} · {codec}")))
+            let detail = if s.language.is_some() {
+                detail(reading, lang)
             } else {
-                title.or_else(|| {
-                    Some(match channels_text(s.channels, lang) {
-                        Some(layout) => format!("{codec} {layout}"),
-                        None => codec,
-                    })
-                })
+                None
             };
-            TrackItem {
+            let rank = code
+                .and_then(key)
+                .and_then(|k| prefs.iter().position(|p| key(p) == Some(k)));
+            let item = TrackItem {
                 id: Some(s.index),
                 name,
                 detail,
-                active: active == Some(s.index),
-            }
+                active: active == Some(s.index) && sidecar != Some(true),
+                external: false,
+            };
+            (rank, item)
         })
         .collect();
+    // Tracks still alike are told apart by codec, and audio by speaker layout.
+    let codec = |s: &rpv_core::StreamInfo| {
+        let codec = codec_name(&s.codec);
+        match channels_text(s.channels, lang).filter(|_| !subtitle) {
+            Some(layout) => format!("{codec} {layout}"),
+            None => codec,
+        }
+    };
+    let alike: Vec<bool> = items
+        .iter()
+        .map(|(_, a)| {
+            items
+                .iter()
+                .filter(|(_, b)| a.name == b.name && a.detail == b.detail)
+                .count()
+                > 1
+        })
+        .collect();
+    for (i, ((_, item), s)) in items.iter_mut().zip(&own).enumerate() {
+        // An audio track with no language says at least what it is.
+        if alike[i] || (!subtitle && s.language.is_none()) {
+            let c = codec(s);
+            item.detail = Some(match item.detail.take() {
+                Some(d) => format!("{d} · {c}"),
+                None => c,
+            });
+        }
+    }
+    // Preferred languages first, the rest by name; the sort is stable, so a language keeps
+    // its tracks in file order.
+    items.sort_by_cached_key(|(rank, item)| (rank.unwrap_or(usize::MAX), fold(&item.name)));
+    let mut items: Vec<TrackItem> = items.into_iter().map(|(_, item)| item).collect();
     if subtitle {
+        if let Some(shown) = sidecar {
+            items.insert(
+                0,
+                TrackItem {
+                    id: None,
+                    name: Msg::ExternalFile.text(lang).to_owned(),
+                    detail: Some(".srt".to_owned()),
+                    active: shown,
+                    external: true,
+                },
+            );
+        }
         items.push(TrackItem {
             id: None,
             name: Msg::NoSubtitles.text(lang).to_owned(),
             detail: None,
-            active: active.is_none(),
+            active: active.is_none() && sidecar != Some(true),
+            external: false,
         });
     }
     items
@@ -1371,14 +1450,28 @@ mod tests {
         let streams = bokurano();
         let (_, fixture, _) = crate::ui::Screen::Faixas.fixture((2560, 1440)).unwrap();
         assert_eq!(
-            track_items(&streams, StreamKind::Audio, Some(1), UiLang::Pt),
+            track_items(
+                &streams,
+                StreamKind::Audio,
+                Some(1),
+                &["por".into()],
+                None,
+                UiLang::Pt
+            ),
             fixture.audio
         );
         assert_eq!(
-            track_items(&streams, StreamKind::Subtitle, Some(3), UiLang::Pt),
+            track_items(
+                &streams,
+                StreamKind::Subtitle,
+                Some(3),
+                &["por".into()],
+                None,
+                UiLang::Pt
+            ),
             fixture.subtitles
         );
-        let off = track_items(&streams, StreamKind::Subtitle, None, UiLang::Pt);
+        let off = track_items(&streams, StreamKind::Subtitle, None, &[], None, UiLang::Pt);
         assert_eq!(
             off.iter()
                 .filter(|t| t.active)
@@ -1394,7 +1487,7 @@ mod tests {
             None,
             None,
         )];
-        let items = track_items(&bare, StreamKind::Audio, None, UiLang::Pt);
+        let items = track_items(&bare, StreamKind::Audio, None, &[], None, UiLang::Pt);
         assert_eq!(items[0].name, "Faixa 1");
         assert_eq!(items[0].detail.as_deref(), Some("Opus 2.0"));
         assert!(!items[0].active);

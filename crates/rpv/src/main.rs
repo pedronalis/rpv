@@ -293,10 +293,7 @@ impl ProofDump {
             .and_then(|s| s.parse::<i64>().ok())
             .filter(|&v| v >= 0)
             .unwrap_or(1500);
-        let mode = match std::env::var("RPV_PROOF_OSD_MODE")
-            .ok()
-            .as_deref()
-        {
+        let mode = match std::env::var("RPV_PROOF_OSD_MODE").ok().as_deref() {
             Some("clear") => ProofOsdMode::Clear,
             Some("none") => ProofOsdMode::Keep,
             _ => ProofOsdMode::Flip,
@@ -590,10 +587,17 @@ struct UiFile {
     file_name: String,
     size: Option<u64>,
     container: Option<&'static str>,
+    /// Languages listed first in the tracks panel, audio then subtitles, fixed while the file
+    /// is open so the lists never reorder under the pointer.
+    prefs: [Vec<String>; 2],
 }
 
 impl UiFile {
-    fn new(path: Option<&std::path::Path>, media: &rpv::playback::Playback) -> Self {
+    fn new(
+        path: Option<&std::path::Path>,
+        media: &rpv::playback::Playback,
+        prefs: rpv::tracks::Preferences,
+    ) -> Self {
         let name = path
             .and_then(|p| p.file_name())
             .map_or(String::new(), |n| n.to_string_lossy().into_owned());
@@ -617,6 +621,10 @@ impl UiFile {
                 .map(|m| m.len()),
             container: path.and_then(rpv::playback::container_name),
             file_name: name,
+            prefs: [
+                [prefs.audio.clone(), prefs.subtitle.clone()].concat(),
+                [prefs.subtitle, prefs.audio].concat(),
+            ],
         }
     }
 }
@@ -845,6 +853,7 @@ impl App {
                     self.fail(el, e);
                 }
             }
+            Action::Sidecar => {}
             Action::ClosePanel => self.ui.panel = Panel::None,
             Action::Section(i) => self.ui.open_section(i),
             Action::Inside | Action::Scroll(_) | Action::ScrollFonts(..) => {}
@@ -861,8 +870,7 @@ impl App {
                         .iter()
                         .map(|a| (a.name.clone(), a.data.clone()))
                         .collect();
-                    let families =
-                        rpv_text::catalog::Catalog::discover(&attached, None).families();
+                    let families = rpv_text::catalog::Catalog::discover(&attached, None).families();
                     eprintln!(
                         "rpv: {} fontes lidas em {:.0} ms",
                         families.len(),
@@ -1557,12 +1565,15 @@ impl App {
     fn free_name(&self, base: &str, except: Option<&str>) -> String {
         let looks = self.looks();
         rpv::sub_style::unique_name(base, |name| {
-            looks.iter().filter(|l| Some(l.name.as_str()) != except).any(|l| {
-                l.name == name
-                    || rpv::ui::UiLang::ALL
-                        .iter()
-                        .any(|&lang| rpv::ui::text::look_name(&l.name, lang) == name)
-            })
+            looks
+                .iter()
+                .filter(|l| Some(l.name.as_str()) != except)
+                .any(|l| {
+                    l.name == name
+                        || rpv::ui::UiLang::ALL
+                            .iter()
+                            .any(|&lang| rpv::ui::text::look_name(&l.name, lang) == name)
+                })
         })
     }
     /// Makes look `name` the one subtitles are drawn in, and writes it to `rpv.conf`.
@@ -1591,14 +1602,20 @@ impl App {
         let path = rpv::sub_style::path();
         let written = rpv::sub_style::put(&path, old, new);
         if let Err(e) = &written {
-            eprintln!("rpv: estilo de legenda não salvo em {}: {e}", path.display());
+            eprintln!(
+                "rpv: estilo de legenda não salvo em {}: {e}",
+                path.display()
+            );
             self.ui.notify(rpv::ui::Notice::NotSaved, Instant::now());
         }
         match rpv::sub_style::load(&path) {
             // Refused or not, the list now shows what the file holds.
             Ok(saved) => self.sub_styles = saved,
             Err(e) => {
-                eprintln!("rpv: estilos de legenda não lidos de {}: {e}", path.display());
+                eprintln!(
+                    "rpv: estilos de legenda não lidos de {}: {e}",
+                    path.display()
+                );
                 if written.is_ok() {
                     // Written but not read back: the list takes the change itself.
                     self.sub_styles.retain(|l| {
@@ -1666,7 +1683,9 @@ impl App {
                 if self.put_look(Some(&active.name), None) {
                     // The one before it in the list as read back.
                     let looks = self.looks();
-                    let previous = looks[at.saturating_sub(1).min(looks.len() - 1)].name.clone();
+                    let previous = looks[at.saturating_sub(1).min(looks.len() - 1)]
+                        .name
+                        .clone();
                     self.activate_look(&previous);
                 }
             }
@@ -2122,9 +2141,8 @@ impl App {
                     self.settings.sub_size,
                     &self.settings.sub_style,
                 );
-                let synthetic = self.opts.text_test.is_none()
-                    && media.plain_subtitles()
-                    && !look.is_plain();
+                let synthetic =
+                    self.opts.text_test.is_none() && media.plain_subtitles() && !look.is_plain();
                 let rich = media.rich_subtitles() || synthetic;
                 let forced_look = (synthetic
                     || (self.settings.sub_style_ass
@@ -2134,12 +2152,15 @@ impl App {
                             Some(rpv_core::Codec::Ass | rpv_core::Codec::WebVtt)
                         )))
                 .then_some(look);
-                let proof_text = self.proof_dump.as_ref().and_then(|p| match (p.stage, p.mode) {
-                    (0 | 1, _) => Some("Prova 2.1 antes".to_string()),
-                    (_, ProofOsdMode::Flip) => Some("Prova 2.1 depois".to_string()),
-                    (_, ProofOsdMode::Clear) => Some(String::new()),
-                    (_, ProofOsdMode::Keep) => Some("Prova 2.1 antes".to_string()),
-                });
+                let proof_text = self
+                    .proof_dump
+                    .as_ref()
+                    .and_then(|p| match (p.stage, p.mode) {
+                        (0 | 1, _) => Some("Prova 2.1 antes".to_string()),
+                        (_, ProofOsdMode::Flip) => Some("Prova 2.1 depois".to_string()),
+                        (_, ProofOsdMode::Clear) => Some(String::new()),
+                        (_, ProofOsdMode::Keep) => Some("Prova 2.1 antes".to_string()),
+                    });
                 let text = if dump_tag.is_some() {
                     String::new()
                 } else if let Some(t) = proof_text {
@@ -2177,9 +2198,13 @@ impl App {
                     || self.ui.notice_at(now).is_some()
                     || self.ui.next.is_some()
                 {
-                    let file = self
-                        .ui_file
-                        .get_or_insert_with(|| UiFile::new(self.opts.file.as_deref(), media));
+                    let file = self.ui_file.get_or_insert_with(|| {
+                        UiFile::new(
+                            self.opts.file.as_deref(),
+                            media,
+                            self.settings.preferences(),
+                        )
+                    });
                     let facts = (self.ui.panel == rpv::ui::Panel::Info).then(|| {
                         media_facts(
                             file,
@@ -2273,11 +2298,7 @@ impl App {
                             .map_or(1, |s| s.id.wrapping_add(1));
                         let previous = self.subtitle_scene.as_ref().map_or(&[][..], |s| &s.cues);
                         let (header, forced, cues) = if synthetic {
-                            let rect = rpv::display_shape::rect(
-                                revision.1,
-                                revision.2,
-                                revision.3,
-                            );
+                            let rect = rpv::display_shape::rect(revision.1, revision.2, revision.3);
                             (
                                 rpv::sub_style::header(
                                     revision.5,
@@ -2316,9 +2337,9 @@ impl App {
                             };
                             (header, main, cues)
                         };
-                        let forced = forced.zip(revision.4.clone()).map(|(style, look)| {
-                            rpv::sub_style::Forced { style, look }
-                        });
+                        let forced = forced
+                            .zip(revision.4.clone())
+                            .map(|(style, look)| rpv::sub_style::Forced { style, look });
                         self.subtitle_scene =
                             Some(std::sync::Arc::new(rpv::rich_subtitle::Scene {
                                 id,
@@ -2347,8 +2368,15 @@ impl App {
                             use rpv::ui::Action::*;
                             matches!(
                                 h.action,
-                                Seek | Prev | PlayPause | Next | Mute | Volume | Tracks | Info
-                                    | Settings | Fullscreen
+                                Seek | Prev
+                                    | PlayPause
+                                    | Next
+                                    | Mute
+                                    | Volume
+                                    | Tracks
+                                    | Info
+                                    | Settings
+                                    | Fullscreen
                             )
                         })
                         .map(|h| h.rect.y)
@@ -2381,7 +2409,12 @@ impl App {
                     ui_frame.as_ref().map(|f| (
                         f.state.hover,
                         f.state.panel,
-                        (f.state.section, f.state.scroll, f.state.looks, f.state.font_scroll),
+                        (
+                            f.state.section,
+                            f.state.scroll,
+                            f.state.looks,
+                            f.state.font_scroll
+                        ),
                         &f.state.name_edit,
                         f.state.notice.map(|n| n.0),
                         f.state.visible_until.is_some(),
@@ -2473,7 +2506,10 @@ impl App {
                         gpu.neural_tracked_id(),
                     )
                 } else {
-                    media.upcoming().next().map(rpv::interp::NextAhead::Borrowed)
+                    media
+                        .upcoming()
+                        .next()
+                        .map(rpv::interp::NextAhead::Borrowed)
                 };
                 gpu.set_next_frame(next_ahead.as_ref().map(rpv::interp::NextAhead::as_frame));
                 // A held picture whose overlay and subtitles are what was asked for need not be
@@ -2978,12 +3014,16 @@ fn ui_frame(
                 streams,
                 rpv_core::StreamKind::Audio,
                 media.audio_index,
+                &file.prefs[0],
+                None,
                 lang,
             ),
             subtitles: rpv::ui::data::track_items(
                 streams,
                 rpv_core::StreamKind::Subtitle,
                 shown_subtitle,
+                &file.prefs[1],
+                None,
                 lang,
             ),
             info,

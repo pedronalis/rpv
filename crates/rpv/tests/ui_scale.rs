@@ -131,14 +131,13 @@ fn inside_and_apart(screen: &str, size: (u32, u32), inks: &[Ink]) {
             // outline and shadow are copies of its text a little off it.
             let edges = |i: &Ink| [i.left, i.top, i.right, i.bottom];
             let near = ((a.bottom - a.top) * 0.15).max(4.0);
-            let layers = (a.what.starts_with("icon")
-                && b.what.starts_with("icon")
-                && edges(a) == edges(b))
-                || (a.what == b.what
-                    && edges(a)
-                        .iter()
-                        .zip(edges(b))
-                        .all(|(x, y)| (x - y).abs() <= near));
+            let layers =
+                (a.what.starts_with("icon") && b.what.starts_with("icon") && edges(a) == edges(b))
+                    || (a.what == b.what
+                        && edges(a)
+                            .iter()
+                            .zip(edges(b))
+                            .all(|(x, y)| (x - y).abs() <= near));
             assert!(
                 layers || !a.overlaps(b),
                 "{screen} {size:?}: {a:?} runs into {b:?}"

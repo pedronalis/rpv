@@ -63,8 +63,12 @@ fn color(rgb: Rgb, alpha: f32) -> u32 {
 
 /// The interface text of `look` at `size`: its family, weight, slant and colour.
 fn look_style(look: &SubStyle, size: f32, alpha: f32) -> TextStyle {
-    let style = TextStyle::new(size, if look.bold { 700.0 } else { 400.0 }, color(look.color, alpha))
-        .in_family(&look.family);
+    let style = TextStyle::new(
+        size,
+        if look.bold { 700.0 } else { 400.0 },
+        color(look.color, alpha),
+    )
+    .in_family(&look.family);
     if look.italic { style.italic() } else { style }
 }
 
@@ -85,7 +89,11 @@ fn look_text(
     let boxed = look.backdrop != Backdrop::None;
     let pad = if boxed { 0.22 * size } else { 0.0 };
     if boxed {
-        let shade = if look.backdrop == Backdrop::Full { 0.78 } else { 0.5 };
+        let shade = if look.backdrop == Backdrop::Full {
+            0.78
+        } else {
+            0.5
+        };
         p.fill(
             x,
             baseline - 0.96 * size,
@@ -138,7 +146,11 @@ fn look_text(
 
 /// The width [`look_text`] gives `text`.
 fn look_width(look: &SubStyle, text: &str, size: f32, measure: &mut Measure) -> f32 {
-    let pad = if look.backdrop == Backdrop::None { 0.0 } else { 0.44 * size };
+    let pad = if look.backdrop == Backdrop::None {
+        0.0
+    } else {
+        0.44 * size
+    };
     measure(&look_style(look, size, 1.0), text, 0.0) + pad
 }
 
@@ -201,21 +213,43 @@ fn edit_marks(
     let Some(edit) = &state.name_edit else {
         return;
     };
-    let pad = if look.backdrop == Backdrop::None { 0.0 } else { 0.22 * size };
+    let pad = if look.backdrop == Backdrop::None {
+        0.0
+    } else {
+        0.22 * size
+    };
     let style = look_style(look, size, 1.0);
     let typed = measure(&style, &edit.text, 0.0);
     let x = x + pad;
     if edit.selected && !edit.text.is_empty() {
-        p.fill(x, baseline - 0.9 * size, x + typed, baseline + 0.25 * size, white(0.22));
+        p.fill(
+            x,
+            baseline - 0.9 * size,
+            x + typed,
+            baseline + 0.25 * size,
+            white(0.22),
+        );
     }
     if !edit.preedit.is_empty() {
         let composing = measure(&style, &edit.preedit, 0.0);
         let under = baseline + 0.12 * size;
-        p.fill(x + typed, under, x + typed + composing, under + p.density().max(1.0), white(0.9));
+        p.fill(
+            x + typed,
+            under,
+            x + typed + composing,
+            under + p.density().max(1.0),
+            white(0.9),
+        );
     }
     let end = x + measure(&style, &format!("{}{}", edit.text, edit.preedit), 0.0);
     let bar = (2.0 * p.density()).max(1.0);
-    p.fill(end + bar, baseline - 0.8 * size, end + 2.0 * bar, baseline + 0.15 * size, white(1.0));
+    p.fill(
+        end + bar,
+        baseline - 0.8 * size,
+        end + 2.0 * bar,
+        baseline + 0.15 * size,
+        white(1.0),
+    );
 }
 
 /// A line of actions (`.kind`) at `top` from `x`, soft and white under the cursor. Returns
@@ -300,12 +334,37 @@ fn list(
             let side = (14.0 * k).max(8.0);
             let border = (2.0 * k).max(1.5);
             dot(p, center.0, center.1, side, white(0.42));
-            dot(p, center.0, center.1, side - 2.0 * border, rgba(10, 10, 14, 0.9));
+            dot(
+                p,
+                center.0,
+                center.1,
+                side - 2.0 * border,
+                rgba(10, 10, 14, 0.9),
+            );
         }
-        let alpha = if on || hovered(state, rect) { 1.0 } else { RESTING };
-        look_text(p, style, &name, sizes.name, (lx + indent, baseline), alpha, measure);
+        let alpha = if on || hovered(state, rect) {
+            1.0
+        } else {
+            RESTING
+        };
+        look_text(
+            p,
+            style,
+            &name,
+            sizes.name,
+            (lx + indent, baseline),
+            alpha,
+            measure,
+        );
         if on {
-            edit_marks(p, style, state, sizes.name, (lx + indent, baseline), measure);
+            edit_marks(
+                p,
+                style,
+                state,
+                sizes.name,
+                (lx + indent, baseline),
+                measure,
+            );
         }
         p.hits.push(HitRect {
             rect,
@@ -318,8 +377,15 @@ fn list(
             y += sizes.line;
             if on {
                 let at = y + p.v(2.0);
-                y = actions(p, rows, state, &sizes.acts, own, (x + indent, x + width, at), measure)
-                    + p.f(6.0, 2.0);
+                y = actions(
+                    p,
+                    rows,
+                    state,
+                    &sizes.acts,
+                    own,
+                    (x + indent, x + width, at),
+                    measure,
+                ) + p.f(6.0, 2.0);
             }
         }
     }
@@ -338,8 +404,15 @@ fn list(
     if view.can_copy {
         whole.push((Msg::CopyStyle, LookOp::Copy));
     }
-    actions(p, rows, state, &sizes.acts, &whole, (x, x + width, y - p.v(2.0)), measure)
-        + p.f(36.0, 10.0)
+    actions(
+        p,
+        rows,
+        state,
+        &sizes.acts,
+        &whole,
+        (x, x + width, y - p.v(2.0)),
+        measure,
+    ) + p.f(36.0, 10.0)
 }
 
 /// An `.op` row that opens something: its name at the left, at the right a value `draw`
@@ -369,7 +442,13 @@ fn opener(
     if open || hovered(state, rect) {
         style.color = white(1.0);
     }
-    p.text(style, &fit(name, &style, width / 2.0, measure), x, baseline, 0.0);
+    p.text(
+        style,
+        &fit(name, &style, width / 2.0, measure),
+        x,
+        baseline,
+        0.0,
+    );
     let size = cfg.choice.size;
     let chev = TextStyle {
         size: p.f(30.0, FLOOR_PRIMARY),
@@ -418,7 +497,13 @@ fn swatches(
             dot(p, cx, cy, side + 6.0 * s, white(0.5));
         }
         dot(p, cx, cy, side, white(0.38));
-        dot(p, cx, cy, side - 3.0 * p.density().max(1.0), color(*rgb, 1.0));
+        dot(
+            p,
+            cx,
+            cy,
+            side - 3.0 * p.density().max(1.0),
+            color(*rgb, 1.0),
+        );
         p.hits.push(HitRect {
             rect,
             action: Action::Field(field, i as u8),
@@ -510,7 +595,11 @@ fn fields(
         rows,
         state,
         cfg,
-        (Field::Weight, Msg::Weight, &[Msg::Regular.text(lang), Msg::Bold.text(lang)]),
+        (
+            Field::Weight,
+            Msg::Weight,
+            &[Msg::Regular.text(lang), Msg::Bold.text(lang)],
+        ),
         look,
         place(y),
         measure,
@@ -542,7 +631,11 @@ fn fields(
     let first = y + rule + cfg.pad;
     let baseline = baseline_in(first, line, cfg.name.size);
     p.text(cfg.name, Msg::Color.text(lang), x, baseline, 0.0);
-    let color_field = (Field::Color, Field::Color.active(look), copied(Field::Color, look));
+    let color_field = (
+        Field::Color,
+        Field::Color.active(look),
+        copied(Field::Color, look),
+    );
     swatches(p, state, sizes, color_field, (x + width, first, line));
     let bottom = first + line + cfg.pad;
     rows.end(p, y, baseline, bottom);
@@ -732,8 +825,24 @@ pub(super) fn page(
     let mut rows = Rows::new(p, top, bottom);
     let start = p.items.len();
     let back = Some(Action::LooksBack);
-    let y = head(p, &mut rows, state, cfg, (Msg::Subtitles, back), (one.0, top), measure);
-    let y = list(p, &mut rows, state, view, &sizes, (one.0, one.1, y), measure);
+    let y = head(
+        p,
+        &mut rows,
+        state,
+        cfg,
+        (Msg::Subtitles, back),
+        (one.0, top),
+        measure,
+    );
+    let y = list(
+        p,
+        &mut rows,
+        state,
+        view,
+        &sizes,
+        (one.0, one.1, y),
+        measure,
+    );
     placement(p, &mut rows, state, view, cfg, (one.0, one.1, y), measure);
     if fonts {
         dim(p, start, BACK);
@@ -741,12 +850,27 @@ pub(super) fn page(
     let right = if fonts && !wide {
         one.0 + one.1
     } else {
-        fields(p, &mut rows, state, view, (cfg, &sizes), (two.0, two.1, top), measure);
+        fields(
+            p,
+            &mut rows,
+            state,
+            view,
+            (cfg, &sizes),
+            (two.0, two.1, top),
+            measure,
+        );
         two.0 + two.1
     };
     rows.show(p, state.scroll, one.0, right);
     if fonts {
-        font_list(p, state, view, cfg, (three.0, three.1, top, bottom), measure);
+        font_list(
+            p,
+            state,
+            view,
+            cfg,
+            (three.0, three.1, top, bottom),
+            measure,
+        );
     }
 }
 
@@ -783,9 +907,11 @@ pub(super) fn font_list(
     } else {
         0.0
     };
-    let active = view
-        .look()
-        .and_then(|(_, l)| view.families.iter().position(|f| f.eq_ignore_ascii_case(&l.family)));
+    let active = view.look().and_then(|(_, l)| {
+        view.families
+            .iter()
+            .position(|f| f.eq_ignore_ascii_case(&l.family))
+    });
     let scroll = if state.font_scroll < 0.0 {
         active.map_or(0.0, |a| a as f32 * row - room / 2.0 + row / 2.0)
     } else {
@@ -818,7 +944,13 @@ pub(super) fn font_list(
         let rect = p.rect(x, y.max(list_top), x + width, (y + row).min(bottom));
         let on = Some(i) == active;
         if on {
-            dot(p, x + d / 2.0, baseline - 0.1 * fam.size - d / 2.0, d, white(alpha));
+            dot(
+                p,
+                x + d / 2.0,
+                baseline - 0.1 * fam.size - d / 2.0,
+                d,
+                white(alpha),
+            );
         }
         let ink = if on {
             1.0

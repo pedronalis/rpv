@@ -74,6 +74,8 @@ pub enum Action {
     Audio(u32),
     /// Show this subtitle stream, or none (tracks panel).
     Subtitle(Option<u32>),
+    /// Show the subtitle file beside the video (tracks panel).
+    Sidecar,
     /// Anywhere outside an open panel and the controls: close the panel.
     ClosePanel,
     /// Inside an open panel, between its entries: nothing.
@@ -692,15 +694,15 @@ fn episode(p: &mut Page, data: &UiData, measure: &mut Measure) {
         p.width,
         number_style.size,
     );
+    // The wide title may run to 1700 px from the page's edge, on two lines.
+    let long_room = p.v(1700.0);
     let room = |x: f32| {
         if wide {
-            width / 2.0 - x
+            (edge + long_room - x).min(width - edge - x)
         } else {
             (width - 2.0 * edge - 3.0 * number_size).min(width - edge - x)
         }
     };
-    // shortcut: one line cut with an ellipsis where the mockup wraps the title to two lines;
-    // wrap it if long titles show up cut at the compact sizes.
     let (mut with_of, mut with_series) = (true, series.is_some());
     if p.compact {
         let fits = |with_of, with_series: bool| {
@@ -752,15 +754,56 @@ fn episode(p: &mut Page, data: &UiData, measure: &mut Measure) {
         let series = fit(series, &series_style, room(x), measure);
         p.text(series_style, &series, x, baseline - lift, 0.0);
     }
-    let title = fit(title, &title_style, room(x), measure);
-    p.text(title_style, &title, x, baseline, 0.0);
-    // The bottoms of the number's box and the title's 1.05 line.
+    let lines = wrap_lines(title, &title_style, room(x), 2, measure);
+    let leading = 1.12 * title_style.size;
+    for (n, line) in lines.iter().enumerate() {
+        p.text(title_style, line, x, baseline + n as f32 * leading, 0.0);
+    }
+    // The bottoms of the number's box and the title's last 1.05 line.
     let number_bottom = if number.is_some() {
         DESCENT * number_size
     } else {
         0.0
     };
-    p.header = baseline + number_bottom.max((DESCENT + 0.025) * title_style.size);
+    let title_bottom =
+        (lines.len().max(1) - 1) as f32 * leading + (DESCENT + 0.025) * title_style.size;
+    p.header = baseline + number_bottom.max(title_bottom);
+}
+
+/// What choosing `item` of the tracks panel does.
+pub(super) fn pick(item: &TrackItem, audio: bool) -> Option<Action> {
+    if item.external {
+        Some(Action::Sidecar)
+    } else if audio {
+        item.id.map(Action::Audio)
+    } else {
+        Some(Action::Subtitle(item.id))
+    }
+}
+
+/// `text` broken between words into at most `max` lines no wider than `room`; the last line
+/// takes the rest, cut with an ellipsis.
+pub(super) fn wrap_lines(
+    text: &str,
+    style: &TextStyle,
+    room: f32,
+    max: usize,
+    measure: &mut Measure,
+) -> Vec<String> {
+    let mut lines = wrap_parts(text, " ", style, room, measure);
+    if lines.len() > max {
+        // Rebuild the tail from the words, since wrap_parts already cut long words.
+        let words: Vec<&str> = text.split(' ').collect();
+        let kept: usize = lines[..max - 1].iter().map(|l| l.split(' ').count()).sum();
+        lines.truncate(max - 1);
+        lines.push(fit(
+            &words[kept.min(words.len())..].join(" "),
+            style,
+            room,
+            measure,
+        ));
+    }
+    lines
 }
 
 /// `text`, cut with an ellipsis to fit `room` pixels.
@@ -1370,8 +1413,8 @@ fn progress(
 /// The style and baseline of the line a refused setting leaves over the panel.
 pub(super) fn setting_notice_line(p: &Page) -> (TextStyle, f32) {
     let style = p.style(34.0, 400.0, white(1.0)).italic();
-    let baseline = (p.height - p.v(1440.0 - 1250.0))
-        .min(p.bar_top() - p.f(40.0, 12.0) - DESCENT * style.size);
+    let baseline =
+        (p.height - p.v(1440.0 - 1250.0)).min(p.bar_top() - p.f(40.0, 12.0) - DESCENT * style.size);
     (style, baseline)
 }
 
@@ -1418,7 +1461,7 @@ fn quick_notice(p: &mut Page, notice: Notice, data: &UiData, measure: &mut Measu
         }
         Notice::NotSaved | Notice::NotApplied => {}
         Notice::Audio | Notice::Subtitle | Notice::Interp(_) => {
-            let (label, name) = match notice {
+            let (label, name, detail) = match notice {
                 Notice::Interp(on) => (
                     Msg::Interpolation.text(p.lang),
                     match on {
@@ -1429,6 +1472,7 @@ fn quick_notice(p: &mut Page, notice: Notice, data: &UiData, measure: &mut Measu
                         None => Msg::Unavailable,
                     }
                     .text(p.lang),
+                    None,
                 ),
                 _ => {
                     let (label, items) = if notice == Notice::Audio {
@@ -1436,11 +1480,9 @@ fn quick_notice(p: &mut Page, notice: Notice, data: &UiData, measure: &mut Measu
                     } else {
                         (Msg::Subtitles.text(p.lang), &data.subtitles)
                     };
-                    let name = items
-                        .iter()
-                        .find(|t| t.active)
-                        .map_or(Msg::NoSubtitles.text(p.lang), |t| t.name.as_str());
-                    (label, name)
+                    let active = items.iter().find(|t| t.active);
+                    let name = active.map_or(Msg::NoSubtitles.text(p.lang), |t| t.name.as_str());
+                    (label, name, active.and_then(|t| t.detail.as_deref()))
                 }
             };
             // The panel's column head over its entry name, centered on the middle: a 38 px
@@ -1454,6 +1496,14 @@ fn quick_notice(p: &mut Page, notice: Notice, data: &UiData, measure: &mut Measu
             let x = right - measure(&style, &name, 0.0);
             let baseline = baseline_in(top + 52.0, 85.68, 84.0);
             p.text(style, &name, x, p.mid(baseline), 0.0);
+            // What tells the track apart ("SDH"), under its name.
+            if let Some(detail) = detail {
+                let style = p.style(38.0, 400.0, white(0.85));
+                let detail = fit(detail, &style, p.v(760.0), measure);
+                let x = right - measure(&style, &detail, 0.0);
+                let baseline = baseline_in(top + 52.0 + 85.68 + 6.0, 38.0 * 1.3, 38.0);
+                p.text(style, &detail, x, p.mid(baseline), 0.0);
+            }
         }
     }
 }
@@ -1524,13 +1574,20 @@ const SHEET_HEAD: f32 = 38.0 + 46.0;
 const ENTRY_NAME: f32 = 84.0 * 1.02;
 const ENTRY_DETAIL: f32 = 6.0 + 34.0 * 1.3;
 const ENTRY_GAP: f32 = 44.0;
-/// Room the sheet keeps between the episode corner and the controls; a taller list shrinks.
+/// Room the sheet keeps between the episode corner and the controls; a taller list turns to
+/// one-line entries.
 const SHEET_ROOM: f32 = 1040.0;
+/// Where the one-line lists start and where every list ends, above the subtitle and the bar.
+const SHEET_COMPACT_TOP: f32 = 230.0;
+const SHEET_BOTTOM: f32 = 1010.0;
+/// Room between the episode's title and the panel.
+const SHEET_UNDER_TITLE: f32 = 88.0;
 
-fn entry_height(item: &TrackItem) -> f32 {
+/// The height of a two-line-mode entry whose detail takes `lines` lines.
+fn entry_height(lines: usize) -> f32 {
     ENTRY_NAME
-        + if item.detail.is_some() {
-            ENTRY_DETAIL
+        + if lines > 0 {
+            ENTRY_DETAIL + (lines - 1) as f32 * 34.0 * 1.3
         } else {
             0.0
         }
@@ -1554,98 +1611,214 @@ fn tracks_panel(p: &mut Page, state: &UiState, data: &UiData, measure: &mut Meas
     if p.class == Class::Tall || p.compact {
         return super::panels::tracks_one(p, state, &columns, measure);
     }
-    let natural = columns
-        .iter()
-        .map(|(_, items, _)| SHEET_HEAD + items.iter().map(entry_height).sum::<f32>())
-        .fold(0.0, f32::max);
-    // A list taller than the room is set smaller, all of it alike.
-    let k = (SHEET_ROOM / natural).min(1.0);
-    let unit = p.scale * k;
-    let d = |design: f32| design * unit;
-    // `top: 50%; transform: translateY(-54%)`, which Chrome lands on a whole pixel.
-    let top = p.v((720.0 - 0.54 * natural * k).round());
     let span = columns.len() as f32 * SHEET_COLUMN + (columns.len() - 1) as f32 * SHEET_GAP;
     // A screen narrower than 16:9 narrows the columns and their gap, keeping the dots of the
     // first column 70 px in from the edge.
     let kx = ((p.width - 2.0 * p.v(70.0)) / p.v(span)).min(1.0);
     let (column, gap) = (p.v(SHEET_COLUMN) * kx, p.v(SHEET_GAP) * kx);
-    let mut left = (p.width - p.v(span) * kx) / 2.0;
+    let left = (p.width - p.v(span) * kx) / 2.0;
+    // Each entry's detail on at most two lines.
+    let detail_style = |p: &Page, alpha: f32| p.style(34.0, 400.0, white(alpha));
+    let details: Vec<Vec<Vec<String>>> = columns
+        .iter()
+        .map(|(_, items, _)| {
+            items
+                .iter()
+                .map(|item| match &item.detail {
+                    Some(d) => wrap_lines(d, &detail_style(p, FAINT), column, 2, measure),
+                    None => Vec::new(),
+                })
+                .collect()
+        })
+        .collect();
+    let natural = details
+        .iter()
+        .map(|lines| SHEET_HEAD + lines.iter().map(|l| entry_height(l.len())).sum::<f32>())
+        .fold(0.0, f32::max);
+    // `top: 50%; transform: translateY(-54%)`, which Chrome lands on a whole pixel, kept
+    // under the episode's title.
+    let top = p
+        .v((720.0 - 0.54 * natural).round())
+        .max(p.header + p.v(SHEET_UNDER_TITLE));
+    if natural > SHEET_ROOM || top + p.v(natural) > p.v(720.0 + 0.46 * SHEET_ROOM) {
+        return tracks_compact(p, state, &columns, (left, column, gap), measure);
+    }
     let sheet = p.rect(
         left - p.v(60.0),
         top,
         left + p.v(span) * kx,
-        top + d(natural),
+        top + p.v(natural),
     );
     p.hits.push(HitRect {
         rect: sheet,
         action: Action::Inside,
     });
     let hover = state.hover;
-    for (head, items, audio) in columns {
-        let style = p.style(38.0 * k, 400.0, white(DIM)).italic();
+    let mut left = left;
+    for ((head, items, audio), details) in columns.into_iter().zip(details) {
+        let style = p.style(38.0, 400.0, white(DIM)).italic();
         // `padding-left: 2px`.
         p.text(
             style,
             head,
             left + p.v(2.0),
-            top + d(baseline_in(0.0, 38.0, 38.0)),
+            top + p.v(baseline_in(0.0, 38.0, 38.0)),
             0.0,
         );
-        let mut y = top + d(SHEET_HEAD);
-        for item in items {
-            let height = d(entry_height(item));
-            let action = if audio {
-                item.id.map(Action::Audio)
-            } else {
-                Some(Action::Subtitle(item.id))
-            };
+        let mut y = top + p.v(SHEET_HEAD);
+        for (item, lines) in items.iter().zip(details) {
+            let height = p.v(entry_height(lines.len()));
+            let action = pick(item, audio);
             let area = HitRect {
                 rect: p.rect(
                     left - p.v(60.0),
-                    y - d(ENTRY_GAP / 2.0),
+                    y - p.v(ENTRY_GAP / 2.0),
                     left + column,
-                    y + height - d(ENTRY_GAP / 2.0),
+                    y + height - p.v(ENTRY_GAP / 2.0),
                 ),
                 action: action.unwrap_or(Action::Inside),
             };
             let hovered = hover.is_some_and(|(x, y)| area.contains(x, y));
-            let (name_alpha, detail_alpha) = if item.active {
-                (1.0, DIM)
-            } else if hovered {
-                (DIM, SOFT)
-            } else {
-                (FAINT, FAINT)
-            };
+            let (name_alpha, detail_alpha) = entry_alphas(item.active, hovered);
             if item.active {
                 // `.it.act::before`: an 18 px dot 50 px left of the entry, 38 px down.
                 let dot = p.rect(
                     left - p.v(50.0),
-                    y + d(38.0),
-                    left - p.v(50.0) + d(18.0),
-                    y + d(38.0) + d(18.0),
+                    y + p.v(38.0),
+                    left - p.v(50.0) + p.v(18.0),
+                    y + p.v(38.0) + p.v(18.0),
                 );
                 p.shape(Shape::solid(dot, dot.h as f32 / 2.0, white(1.0)));
             }
-            let name_style = p.style(84.0 * k, 350.0, white(name_alpha)).opsz(72.0);
+            let name_style = p.style(84.0, 350.0, white(name_alpha)).opsz(72.0);
             let name = fit(&item.name, &name_style, column, measure);
             p.text(
                 name_style,
                 &name,
                 left,
-                y + d(baseline_in(0.0, ENTRY_NAME, 84.0)),
+                y + p.v(baseline_in(0.0, ENTRY_NAME, 84.0)),
                 0.0,
             );
-            if let Some(detail) = &item.detail {
-                let style = p.style(34.0 * k, 400.0, white(detail_alpha));
-                let detail = fit(detail, &style, column, measure);
-                let baseline = ENTRY_NAME + baseline_in(6.0, 34.0 * 1.3, 34.0);
-                p.text(style, &detail, left, y + d(baseline), 0.0);
+            for (n, line) in lines.iter().enumerate() {
+                let baseline =
+                    ENTRY_NAME + baseline_in(6.0, 34.0 * 1.3, 34.0) + n as f32 * 34.0 * 1.3;
+                p.text(
+                    detail_style(p, detail_alpha),
+                    line,
+                    left,
+                    y + p.v(baseline),
+                    0.0,
+                );
             }
             if action.is_some() {
                 p.hits.push(area);
             }
             y += height;
         }
+        left += column + gap;
+    }
+}
+
+/// Name and detail alphas of a tracks entry: the active one white, the one under the mouse
+/// brighter, the others faint.
+fn entry_alphas(active: bool, hovered: bool) -> (f32, f32) {
+    if active {
+        (1.0, DIM)
+    } else if hovered {
+        (DIM, SOFT)
+    } else {
+        (FAINT, FAINT)
+    }
+}
+
+/// One-line entries (52 px name, detail beside it), for files with more tracks than the room
+/// holds: each column scrolls on its own between the title and the subtitle, its header
+/// counting the tracks.
+fn tracks_compact(
+    p: &mut Page,
+    state: &UiState,
+    columns: &[(&str, &[TrackItem], bool)],
+    (mut left, column, gap): (f32, f32, f32),
+    measure: &mut Measure,
+) {
+    const HEAD: f32 = 30.0;
+    const NAME: f32 = 52.0;
+    const DETAIL: f32 = 30.0;
+    const PITCH: f32 = 76.0;
+    // The first name's box 70 px under the header's top.
+    const FIRST: f32 = 70.0;
+    let top = p
+        .v(SHEET_COMPACT_TOP)
+        .max(p.header + p.v(SHEET_UNDER_TITLE));
+    let bottom = p.v(SHEET_BOTTOM);
+    let list_top = top + p.v(FIRST - (PITCH - NAME) / 2.0);
+    let sheet = p.rect(left - p.v(60.0), top, p.width - left + p.v(60.0), bottom);
+    p.hits.push(HitRect {
+        rect: sheet,
+        action: Action::Inside,
+    });
+    let hover = state.hover;
+    for &(head, items, audio) in columns {
+        let scrolls = p.v(PITCH) * items.len() as f32 > bottom - list_top + 0.5;
+        let style = p.style(HEAD, 400.0, white(DIM)).italic();
+        let x = left + p.v(2.0);
+        let baseline = top + p.v(baseline_in(0.0, HEAD, HEAD));
+        p.text(style, head, x, baseline, 0.0);
+        if scrolls {
+            // Tracks, not "Sem legenda".
+            let count = items
+                .iter()
+                .filter(|t| t.id.is_some() || t.external)
+                .count();
+            let width = measure(&style, head, 0.0);
+            let plain = p.style(HEAD, 400.0, white(DIM));
+            p.text(plain, &format!(" · {count}"), x + width, baseline, 0.0);
+        }
+        let mut rows = super::panels::Rows::new(p, list_top, bottom);
+        let mut y = list_top;
+        for item in items.iter() {
+            let action = pick(item, audio);
+            let area = HitRect {
+                rect: p.rect(left - p.v(60.0), y, left + column, y + p.v(PITCH)),
+                action: action.unwrap_or(Action::Inside),
+            };
+            // The mouse meets the row where scrolling moved it.
+            let dy = if scrolls { state.scroll.round() } else { 0.0 };
+            let hovered = hover.is_some_and(|(hx, hy)| area.contains(hx, hy + dy));
+            let (name_alpha, detail_alpha) = entry_alphas(item.active, hovered);
+            let name_top = y + p.v((PITCH - NAME) / 2.0);
+            if item.active {
+                let size = p.v(10.0);
+                let mid = name_top + p.v(NAME * 0.55);
+                let dot = p.rect(
+                    left - p.v(38.0),
+                    mid - size / 2.0,
+                    left - p.v(38.0) + size,
+                    mid + size / 2.0,
+                );
+                p.shape(Shape::solid(dot, dot.h as f32 / 2.0, white(1.0)));
+            }
+            let name_style = p.style(NAME, 350.0, white(name_alpha)).opsz(NAME);
+            let name_baseline = name_top + p.v(baseline_in(0.0, NAME * 1.02, NAME));
+            let name = fit(&item.name, &name_style, column, measure);
+            let name_width = measure(&name_style, &name, 0.0);
+            p.text(name_style, &name, left, name_baseline, 0.0);
+            if let Some(detail) = &item.detail {
+                let style = p.style(DETAIL, 400.0, white(detail_alpha));
+                let x = left + name_width + p.v(18.0);
+                let room = left + column - x;
+                if room > p.v(60.0) {
+                    let detail = fit(detail, &style, room, measure);
+                    p.text(style, &detail, x, name_baseline, 0.0);
+                }
+            }
+            if action.is_some() {
+                p.hits.push(area);
+            }
+            rows.end(p, y, name_baseline, y + p.v(PITCH));
+            y += p.v(PITCH);
+        }
+        rows.show(p, state.scroll, left - p.v(60.0), left + column);
         left += column + gap;
     }
 }
@@ -2440,7 +2613,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("{text} {nth}: {t:?}"))
                 .3
         };
-        for head in ["Áudio", "Legenda", "Álamo AC3 2.0", "Dekinai · ASS"] {
+        for head in ["Áudio", "Legenda", "Álamo AC3 2.0", "Dekinai"] {
             assert!(t.iter().any(|(s, ..)| s == head), "{head}");
         }
         assert_eq!(color("Português", 0), white(1.0));
@@ -2499,29 +2672,71 @@ mod tests {
     }
 
     #[test]
-    fn a_long_list_shrinks_into_the_room_between_the_corners() {
+    fn a_long_list_turns_to_one_line_entries_that_scroll_above_the_subtitle() {
         let mut data = with_tracks();
-        data.subtitles = (0..12)
+        data.subtitles = (0..42)
             .map(|i| TrackItem {
                 id: Some(10 + i),
                 name: format!("Legenda {i}"),
-                detail: Some("ASS".into()),
+                detail: Some("SDH".into()),
                 active: i == 0,
+                external: false,
             })
+            .chain([TrackItem {
+                id: None,
+                name: "Sem legenda".into(),
+                detail: None,
+                active: false,
+                external: false,
+            }])
             .collect();
-        let (_, hits) = layout(&tracks_state(None), &data, (2560, 1440), &mut fixed);
+        let state = tracks_state(None);
+        let (items, hits) = layout(&state, &data, (2560, 1440), &mut fixed);
+        let t = texts(&items);
+        // The header counts the tracks, not "Sem legenda"; the short audio column has no count.
+        assert!(t.iter().any(|(s, ..)| s == " · 42"), "{t:?}");
+        assert_eq!(t.iter().filter(|(s, ..)| s.starts_with(" · ")).count(), 1);
+        // One-line entries: the name and its detail on one baseline.
+        let name = t.iter().find(|(s, ..)| s == "Legenda 0").unwrap();
+        let detail = t.iter().find(|(s, ..)| s == "SDH").unwrap();
+        assert_eq!(name.2, detail.2);
+        assert!(detail.1 > name.1);
+        // The shown rows keep between the title and the subtitle's line.
         let entries: Vec<_> = hits
             .iter()
             .filter(|h| matches!(h.action, Action::Subtitle(_)))
             .collect();
-        assert_eq!(entries.len(), 12);
+        assert!(
+            entries.len() >= 9 && entries.len() < 43,
+            "{}",
+            entries.len()
+        );
         let top = entries.iter().map(|h| h.rect.y).min().unwrap();
         let bottom = entries
             .iter()
             .map(|h| h.rect.y + h.rect.h as i32)
             .max()
             .unwrap();
-        assert!(top >= 150 && bottom <= 1290, "{top}..{bottom}");
+        assert!(top >= 230 && bottom <= 1010, "{top}..{bottom}");
+        // Scrolled to its end, the list shows "Sem legenda" and still ends above the subtitle.
+        let max = scroll_room(&hits, Some((1500.0, 600.0))).expect("the list scrolls");
+        let mut end = state.clone();
+        end.scroll = max;
+        let (items, hits) = layout(&end, &data, (2560, 1440), &mut fixed);
+        assert!(texts(&items).iter().any(|(s, ..)| s == "Sem legenda"));
+        answers(&hits, &[Action::Subtitle(None)]);
+        assert!(
+            hits.iter()
+                .filter(|h| matches!(h.action, Action::Subtitle(_)))
+                .all(|h| h.rect.y + h.rect.h as i32 <= 1010)
+        );
+        // A 1280 x 720 window lays out the same, at half the size.
+        let (_, small) = layout(&state, &data, (1280, 720), &mut fixed);
+        let entries = small
+            .iter()
+            .filter(|h| matches!(h.action, Action::Subtitle(_)))
+            .count();
+        assert!(entries >= 9 && entries < 43, "{entries}");
     }
 
     /// Every action's click area answers at its center.
@@ -2944,8 +3159,11 @@ mod tests {
         let t = texts(&layout(&state, &d, (2560, 1440), &mut fixed).0);
         assert_eq!(t[0].0, "Mudo");
         for (notice, words) in [
-            (Notice::Audio, ["Áudio", "Português"]),
-            (Notice::Subtitle, ["Legenda", "Português"]),
+            (Notice::Audio, ["Áudio", "Português", "Álamo AC3 2.0"]),
+            (
+                Notice::Subtitle,
+                ["Legenda", "Português", "Joseph, Hakamatsu & markubex"],
+            ),
         ] {
             state.notice = Some((notice, std::time::Instant::now()));
             let t = texts(&layout(&state, &d, (2560, 1440), &mut fixed).0);
@@ -2953,7 +3171,8 @@ mod tests {
             assert_eq!(found, words);
             // Right-aligned on the screen's edge less 96 px.
             for (text, x, _, color) in &t {
-                let size = if *color == white(DIM) { 38.0 } else { 84.0 };
+                // Head and detail 38 px, the name 84.
+                let size = if *color == white(1.0) { 84.0 } else { 38.0 };
                 let style = TextStyle::new(size, 400.0, 0);
                 assert!(
                     (x + fixed(&style, text, 0.0) - 2464.0).abs() < 0.5,

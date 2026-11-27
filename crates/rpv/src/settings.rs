@@ -703,7 +703,12 @@ fn save_with(
     rename: impl FnOnce(&Path, &Path) -> io::Result<()>,
     sync_dir: impl FnOnce(&Path) -> io::Result<()>,
 ) -> io::Result<()> {
-    replace_with(path, |original| rewrite(original, changes), rename, sync_dir)
+    replace_with(
+        path,
+        |original| rewrite(original, changes),
+        rename,
+        sync_dir,
+    )
 }
 
 fn replace_with(

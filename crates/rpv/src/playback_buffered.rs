@@ -644,7 +644,8 @@ mod scan_over_tests {
         time::{Duration, Instant},
     };
     fn open() -> Playback {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-data/matrix-h264-aac.mkv");
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-data/matrix-h264-aac.mkv");
         Playback::open(&path).unwrap()
     }
     #[test]

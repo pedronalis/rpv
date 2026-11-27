@@ -476,11 +476,7 @@ impl Interp {
             (Some(source), Some(on)) => source.pick(on, ahead, want == Want2x::Invented, false),
             _ => None,
         };
-        let (show, kind) = shown_2x(
-            want,
-            frame.is_some(),
-            ahead[0].is_some() && ahead[0] == b,
-        );
+        let (show, kind) = shown_2x(want, frame.is_some(), ahead[0].is_some() && ahead[0] == b);
         match frame.filter(|_| show) {
             Some(f) => (Some(Frame::Gpu(f)), kind),
             None => (self.own(media).map(Frame::Gpu), kind),
@@ -759,7 +755,10 @@ impl Interp {
         };
         self.collect_now()?;
         let motion = self.motion.as_mut()?;
-        copy_of(&mut self.copies, current.identity(), || motion.upload(current)).ok()
+        copy_of(&mut self.copies, current.identity(), || {
+            motion.upload(current)
+        })
+        .ok()
     }
     /// The device frame a "rife2x" run reads for `frame`: a decoded one as it is, a processor one
     /// as its device copy, uploaded now only if neither the analysis nor the screen asked first.
@@ -1082,8 +1081,7 @@ fn pick_ahead_target(
     tracked_id: Option<u64>,
 ) -> Option<AheadPick> {
     let is_saved = |raw_id: u64, shown_id: Option<u64>| {
-        saved_ids.contains(&Some(raw_id))
-            || shown_id.is_some_and(|s| saved_ids.contains(&Some(s)))
+        saved_ids.contains(&Some(raw_id)) || shown_id.is_some_and(|s| saved_ids.contains(&Some(s)))
     };
     let pick_pic = |index: usize, raw_id: u64, shown_id: Option<u64>| {
         let use_shown = camera && shown_id.is_some() && tracked_id != Some(raw_id);
@@ -1924,7 +1922,10 @@ mod rife2x_tests {
 
     #[test]
     fn rife2x_shows_the_invented_picture_only_when_wanted_adopted_and_the_rules_pair() {
-        let (late, ready) = (Want2x::Invented.settle(false).1, Want2x::Invented.settle(true).1);
+        let (late, ready) = (
+            Want2x::Invented.settle(false).1,
+            Want2x::Invented.settle(true).1,
+        );
         assert!(late != ready);
         assert!(shown_2x(Want2x::Stored(Kind::HoldCut), true, true) == (false, Kind::HoldCut));
         assert!(shown_2x(Want2x::Invented, true, true) == (true, ready));
@@ -1967,7 +1968,10 @@ mod rife2x_tests {
         let early = pair_2x(Want2x::Invented, next_of_b, b);
         assert_eq!(early, Want2x::Stored(Kind::Source));
         assert_eq!(shown_2x(early, true, false), (false, Kind::Source));
-        assert_eq!(pair_2x(Want2x::Invented, None, None), Want2x::Stored(Kind::Source));
+        assert_eq!(
+            pair_2x(Want2x::Invented, None, None),
+            Want2x::Stored(Kind::Source)
+        );
         let stored = Want2x::Stored(Kind::HoldCut);
         assert_eq!(pair_2x(stored, next_of_b, b), stored);
     }
@@ -1983,7 +1987,16 @@ mod rife2x_tests {
         ];
         // 1) While B (11 / 111) is not saved yet, target B first.
         assert_eq!(
-            pick_ahead_target(&pics, None, true, 1_000_000, interval, 2, [Some(110), None], None),
+            pick_ahead_target(
+                &pics,
+                None,
+                true,
+                1_000_000,
+                interval,
+                2,
+                [Some(110), None],
+                None
+            ),
             Some(AheadPick::Pic {
                 index: 1,
                 use_shown: true,

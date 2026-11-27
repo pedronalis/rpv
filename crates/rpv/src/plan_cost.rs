@@ -482,7 +482,10 @@ mod tests {
         let cost = paired_costs(Some(&pair), 2, 3.0, || measure(vec![1.0, 3.5])).unwrap();
         assert_eq!(cost.steps, vec![1.0, 3.5]);
         assert!(!cost.cached && cost.path.is_none());
-        assert!(pair.0.load(&pair.1).is_none(), "a refusal by cost is not cached");
+        assert!(
+            pair.0.load(&pair.1).is_none(),
+            "a refusal by cost is not cached"
+        );
         // The next file measures again; this time it passes and is stored.
         let cost = paired_costs(Some(&pair), 2, 3.0, || measure(vec![1.0, 2.5])).unwrap();
         assert_eq!(cost.steps, vec![1.0, 2.5]);

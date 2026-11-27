@@ -485,7 +485,14 @@ pub(super) fn settings(p: &mut Page, state: &UiState, view: &SettingsView, measu
         );
         let top = below + 18.0 * secs.size / 36.0;
         if open == SUBTITLES && state.looks == LooksPage::Fonts {
-            return super::looks::font_list(p, state, view, &cfg, (edge, width, top, bottom), measure);
+            return super::looks::font_list(
+                p,
+                state,
+                view,
+                &cfg,
+                (edge, width, top, bottom),
+                measure,
+            );
         }
         (vec![(edge, width, vec![open])], top, false)
     } else if p.class == Class::Wide {
@@ -941,7 +948,12 @@ pub(super) fn op_offer(
             action: name_action,
         });
     }
-    rows.end(p, top, choices_baseline.max(baseline + (names.len() - 1) as f32 * line), bottom);
+    rows.end(
+        p,
+        top,
+        choices_baseline.max(baseline + (names.len() - 1) as f32 * line),
+        bottom,
+    );
     bottom
 }
 
@@ -1039,11 +1051,7 @@ pub(super) fn tracks_one(
     let mut y = list_top;
     for item in items {
         let height = entry(item);
-        let action = if audio {
-            item.id.map(Action::Audio)
-        } else {
-            Some(Action::Subtitle(item.id))
-        };
+        let action = super::layout::pick(item, audio);
         let rect = p.rect(left - dot_x, y - gap / 2.0, right, y + height + gap / 2.0);
         let (name_alpha, detail_alpha) = if item.active {
             (1.0, DIM)

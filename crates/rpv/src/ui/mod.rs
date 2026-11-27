@@ -11,6 +11,7 @@ pub mod layout;
 mod looks;
 mod panels;
 pub mod text;
+mod track_names;
 
 pub use data::{
     Chapter, ClockTime, Countdown, HomeView, LanguageChoice, LooksPage, NameEdit, NextUp, Notice,
@@ -70,8 +71,8 @@ pub enum Screen {
 
 /// The fixtures' saved looks: the mockup's "Meu anime", and the one copied from Bokurano 18.
 fn looks(copied: bool) -> Vec<crate::sub_style::SubStyle> {
-    use crate::sub_style::{Backdrop, Outline, Rgb, Shadow, SubStyle};
     use crate::settings::SubSize;
+    use crate::sub_style::{Backdrop, Outline, Rgb, Shadow, SubStyle};
     let mine = SubStyle {
         name: "Meu anime".into(),
         family: "Noto Sans".into(),
@@ -169,16 +170,11 @@ impl Screen {
                 true,
             ),
             Screen::Volume | Screen::Info => (1004.0, ClockTime::default(), false),
-            Screen::Faixas
-            | Screen::Config
-            | Screen::Leg
-            | Screen::Copia
-            | Screen::Fonte => (312.0, ClockTime::default(), false),
+            Screen::Faixas | Screen::Config | Screen::Leg | Screen::Copia | Screen::Fonte => {
+                (312.0, ClockTime::default(), false)
+            }
             Screen::Proximo => (1385.0, ClockTime::default(), false),
-            Screen::Card
-            | Screen::Inicio
-            | Screen::Primeira
-            | Screen::Arraste => return None,
+            Screen::Card | Screen::Inicio | Screen::Primeira | Screen::Arraste => return None,
         };
         let instant = if self == Screen::Proximo {
             1004.0
@@ -190,6 +186,7 @@ impl Screen {
             name: name.into(),
             detail: Some(detail.into()),
             active,
+            external: false,
         };
         let named = |code: &str| data::language_name(code, lang).unwrap_or_default();
         let (serie, titulo) = match lang {
@@ -231,16 +228,20 @@ impl Screen {
             // Bokurano 18's streams, as `track_items` names them.
             audio: vec![
                 track(1, &named("por"), "Álamo AC3 2.0", true),
-                track(2, &named("jpn"), "Japonês AC3 2.0", false),
+                TrackItem {
+                    detail: None,
+                    ..track(2, &named("jpn"), "", false)
+                },
             ],
             subtitles: vec![
-                track(3, &named("por"), "Joseph, Hakamatsu & markubex · ASS", true),
-                track(4, &named("eng"), "Dekinai · ASS", false),
+                track(3, &named("por"), "Joseph, Hakamatsu & markubex", true),
+                track(4, &named("eng"), "Dekinai", false),
                 TrackItem {
                     id: None,
                     name: Msg::NoSubtitles.text(lang).into(),
                     detail: None,
                     active: false,
+                    external: false,
                 },
             ],
             // State 1 of the overlay's mock: everything working on a 1080p anime at 165 Hz.

@@ -232,7 +232,9 @@ mod tests {
     /// pixels, so the picture does not jump and bare its edge.
     #[test]
     fn a_braking_pan_keeps_the_correction_small() {
-        let steps = [77.5, 75.5, 71.4, 63.8, 51.5, 41.5, 31.0, 22.0, 14.0, 8.0, 4.0, 2.0];
+        let steps = [
+            77.5, 75.5, 71.4, 63.8, 51.5, 41.5, 31.0, 22.0, 14.0, 8.0, 4.0, 2.0,
+        ];
         let mut path = CameraPath::default();
         path.push(0, None);
         for (k, s) in steps.iter().enumerate() {

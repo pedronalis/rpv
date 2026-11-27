@@ -663,7 +663,8 @@ mod tests {
     }
 
     #[test]
-    fn the_anime_shelf_puts_a_film_scanned_file_in_the_rife2x_scope_and_its_film_network_keeps_rife2x_off() {
+    fn the_anime_shelf_puts_a_film_scanned_file_in_the_rife2x_scope_and_its_film_network_keeps_rife2x_off()
+     {
         use crate::interp::Mode;
         let scope = |content| Scope {
             setting: Mode::All,
@@ -680,7 +681,11 @@ mod tests {
                 output: [2560, 1440],
                 hdr: false,
                 strength: 1.0,
-                models: Available { restore2x_anime: true, restore1x_anime: true, restore1x_film: true },
+                models: Available {
+                    restore2x_anime: true,
+                    restore1x_anime: true,
+                    restore1x_film: true,
+                },
                 memory_ok: true,
             })
         };
@@ -688,14 +693,18 @@ mod tests {
         // (`decide`: a network or not), as `rife2x_restoration` hands it over, then `beside_step`
         // and `paired_plan`, with a plan held from the previous file (`Aside` drops it).
         let none = Available::default();
-        let all = Available { restore2x_anime: true, restore1x_anime: true, restore1x_film: true };
+        let all = Available {
+            restore2x_anime: true,
+            restore1x_anime: true,
+            restore1x_film: true,
+        };
         let gpu = |c, key, scan: Option<Content>, shelf, drawn, models| {
             let s = scope(c);
             if !rife2x_wanted(true, &s) {
                 return effective_mode(&s);
             }
-            let latched =
-                ContentLatch::default().update(scan.map_or(Content::Unknown, |x| with_shelf(x, shelf)));
+            let latched = ContentLatch::default()
+                .update(scan.map_or(Content::Unknown, |x| with_shelf(x, shelf)));
             let choice = decide(&Situation {
                 key,
                 detected: latched,
@@ -707,42 +716,90 @@ mod tests {
                 memory_ok: true,
             });
             let runs = Some(choice != Choice::None);
-            let beside =
-                rife2x_beside(rife2x_restoration(runs, key, latched, scan.is_some(), drawn, models));
+            let beside = rife2x_beside(rife2x_restoration(
+                runs,
+                key,
+                latched,
+                scan.is_some(),
+                drawn,
+                models,
+            ));
             let held = !matches!(beside_step(beside, false, false), BesideStep::Aside);
-            effective_mode(&Scope { paired: paired_plan(held, false, beside), ..s })
+            effective_mode(&Scope {
+                paired: paired_plan(held, false, beside),
+                ..s
+            })
         };
         let (auto, anime) = (NeuralKey::Auto, Content::Anime);
         // Before this file's decision is final nothing engages: the start screen's draw (no frame
         // of the file), and under `auto` the draws before the scan, whose "no network" is not final.
-        assert_eq!(gpu(anime, NeuralKey::Anime, None, true, false, none), Effective::Classic(Mode::Camera));
-        assert_eq!(gpu(anime, auto, None, true, true, all), Effective::Classic(Mode::Camera));
+        assert_eq!(
+            gpu(anime, NeuralKey::Anime, None, true, false, none),
+            Effective::Classic(Mode::Camera)
+        );
+        assert_eq!(
+            gpu(anime, auto, None, true, true, all),
+            Effective::Classic(Mode::Camera)
+        );
         // No restoration file at all (the owner's setup): final at the first frame, no scan.
         assert_eq!(gpu(anime, auto, None, true, true, none), Effective::Rife2x);
         // Then final: no network file, rife2x; a network, camera.
-        assert_eq!(gpu(anime, auto, Some(Content::Unknown), true, true, none), Effective::Rife2x);
-        assert_eq!(gpu(anime, auto, Some(anime), true, true, all), Effective::Classic(Mode::Camera));
-        assert_eq!(gpu(anime, NeuralKey::Off, None, true, true, all), Effective::Rife2x);
+        assert_eq!(
+            gpu(anime, auto, Some(Content::Unknown), true, true, none),
+            Effective::Rife2x
+        );
+        assert_eq!(
+            gpu(anime, auto, Some(anime), true, true, all),
+            Effective::Classic(Mode::Camera)
+        );
+        assert_eq!(
+            gpu(anime, NeuralKey::Off, None, true, true, all),
+            Effective::Rife2x
+        );
         // Shelf + scan film: rife2x in scope, but the restoration is the film network: camera.
-        let c = rife2x_content(ContentLatch::default().update(with_shelf(Content::Film, true)), true);
+        let c = rife2x_content(
+            ContentLatch::default().update(with_shelf(Content::Film, true)),
+            true,
+        );
         assert_eq!(effective_mode(&scope(c)), Effective::Rife2x);
         assert!(rife2x_outside(&scope(c), true).is_none());
-        assert_eq!(restoration(Content::Film, true), Choice::Restore1x(Content::Film));
-        assert_eq!(gpu(c, auto, Some(Content::Film), true, true, all), Effective::Classic(Mode::Camera));
+        assert_eq!(
+            restoration(Content::Film, true),
+            Choice::Restore1x(Content::Film)
+        );
+        assert_eq!(
+            gpu(c, auto, Some(Content::Film), true, true, all),
+            Effective::Classic(Mode::Camera)
+        );
         // No shelf + scan film: as before, classic "all", with its line.
         let c = rife2x_content(Content::Film, false);
         assert_eq!(effective_mode(&scope(c)), Effective::Classic(Mode::All));
         assert!(rife2x_outside(&scope(c), true).unwrap().contains("film"));
-        assert_eq!(restoration(Content::Film, false), Choice::Restore1x(Content::Film));
+        assert_eq!(
+            restoration(Content::Film, false),
+            Choice::Restore1x(Content::Film)
+        );
         // No shelf + scan anime: rife2x in scope; restoration unchanged, and its anime network
         // keeps rife2x off the same way; without a restoration network rife2x runs.
         let c = rife2x_content(Content::Anime, false);
         assert_eq!(effective_mode(&scope(c)), Effective::Rife2x);
-        assert_eq!(restoration(Content::Anime, false), Choice::Restore1x(Content::Anime));
-        assert_eq!(gpu(c, auto, Some(anime), false, true, all), Effective::Classic(Mode::Camera));
-        assert_eq!(gpu(c, auto, Some(anime), false, true, none), Effective::Rife2x);
+        assert_eq!(
+            restoration(Content::Anime, false),
+            Choice::Restore1x(Content::Anime)
+        );
+        assert_eq!(
+            gpu(c, auto, Some(anime), false, true, all),
+            Effective::Classic(Mode::Camera)
+        );
+        assert_eq!(
+            gpu(c, auto, Some(anime), false, true, none),
+            Effective::Rife2x
+        );
         // On the shelf the scope does not wait for the scan.
-        assert_eq!(effective_mode(&scope(rife2x_content(Content::Unknown, true))), Effective::Rife2x);
+        assert_eq!(
+            effective_mode(&scope(rife2x_content(Content::Unknown, true))),
+            Effective::Rife2x
+        );
     }
 
     #[test]
@@ -751,8 +808,15 @@ mod tests {
         use NeuralKey::{Auto, Film, Off};
         const A: Content = Content::Anime;
         const KA: NeuralKey = NeuralKey::Anime;
-        let all = Available { restore2x_anime: true, restore1x_anime: true, restore1x_film: true };
-        let film_only = Available { restore1x_film: true, ..Available::default() };
+        let all = Available {
+            restore2x_anime: true,
+            restore1x_anime: true,
+            restore1x_film: true,
+        };
+        let film_only = Available {
+            restore1x_film: true,
+            ..Available::default()
+        };
         let r = |runs, key, latched, scanned, drawn| {
             rife2x_restoration(runs, key, latched, scanned, drawn, all)
         };
@@ -762,7 +826,10 @@ mod tests {
         assert_eq!(r(Some(true), KA, A, true, false), None);
         // `auto` before the scan with nothing latched: "no network" may still become one.
         assert_eq!(r(Some(false), Auto, U, false, true), None);
-        assert_eq!(rife2x_restoration(Some(false), Auto, U, false, true, film_only), None);
+        assert_eq!(
+            rife2x_restoration(Some(false), Auto, U, false, true, film_only),
+            None
+        );
         // Final: the scan is over (an answer, an error or a failed spawn alike: the playback side
         // sets `scanned` for each), the content latched, or the setting forces the kind.
         assert_eq!(r(Some(false), Auto, U, true, true), Some(false));
@@ -776,8 +843,14 @@ mod tests {
         let none = Available::default();
         for key in [Off, Auto, KA, Film] {
             for latched in [U, A, F] {
-                assert_eq!(rife2x_restoration(Some(false), key, latched, false, true, none), Some(false));
-                assert_eq!(rife2x_restoration(Some(false), key, latched, false, false, none), None);
+                assert_eq!(
+                    rife2x_restoration(Some(false), key, latched, false, true, none),
+                    Some(false)
+                );
+                assert_eq!(
+                    rife2x_restoration(Some(false), key, latched, false, false, none),
+                    None
+                );
             }
         }
     }
@@ -807,7 +880,13 @@ mod tests {
         };
         // Network wanted, then refused (memory, slow, device): set aside, then allowed again.
         assert_eq!(
-            walk(&[Beside::Wait, Beside::Off, Beside::Off, Beside::Go, Beside::Go]),
+            walk(&[
+                Beside::Wait,
+                Beside::Off,
+                Beside::Off,
+                Beside::Go,
+                Beside::Go
+            ]),
             [Wait, Aside, Again, Go]
         );
         // A network after rife2x went: set aside like before it ran (plan dropped, build
@@ -841,18 +920,50 @@ mod tests {
         // Film, HDR, unknown once the scan is over: it leaves, under any
         // setting (a kept plan and one built here alike).
         for setting in [Mode::All, Mode::Camera, Mode::Steady, Mode::Off] {
-            assert!(kept_plan_leaves(true, &s(setting, Content::Film, false), true));
-            assert!(kept_plan_leaves(true, &s(setting, Content::Anime, true), true));
-            assert!(kept_plan_leaves(true, &s(setting, Content::Unknown, false), true));
+            assert!(kept_plan_leaves(
+                true,
+                &s(setting, Content::Film, false),
+                true
+            ));
+            assert!(kept_plan_leaves(
+                true,
+                &s(setting, Content::Anime, true),
+                true
+            ));
+            assert!(kept_plan_leaves(
+                true,
+                &s(setting, Content::Unknown, false),
+                true
+            ));
         }
         // The setting alone never drops it: an anime file of the scope under another setting.
-        assert!(!kept_plan_leaves(true, &s(Mode::Camera, Content::Anime, false), false));
-        assert!(!kept_plan_leaves(true, &s(Mode::Camera, Content::Anime, false), true));
+        assert!(!kept_plan_leaves(
+            true,
+            &s(Mode::Camera, Content::Anime, false),
+            false
+        ));
+        assert!(!kept_plan_leaves(
+            true,
+            &s(Mode::Camera, Content::Anime, false),
+            true
+        ));
         // Not final yet (the scan is not over), or an anime file of the scope: it stays.
-        assert!(!kept_plan_leaves(true, &s(Mode::All, Content::Unknown, false), false));
-        assert!(!kept_plan_leaves(true, &s(Mode::All, Content::Anime, false), true));
+        assert!(!kept_plan_leaves(
+            true,
+            &s(Mode::All, Content::Unknown, false),
+            false
+        ));
+        assert!(!kept_plan_leaves(
+            true,
+            &s(Mode::All, Content::Anime, false),
+            true
+        ));
         // Nothing held: nothing.
-        assert!(!kept_plan_leaves(false, &s(Mode::All, Content::Film, false), true));
+        assert!(!kept_plan_leaves(
+            false,
+            &s(Mode::All, Content::Film, false),
+            true
+        ));
     }
 
     #[test]
@@ -876,17 +987,35 @@ mod tests {
             with(&|s| s.content = Content::Unknown),
             with(&|s| s.hdr = true),
         ] {
-            let ready = Scope { paired: PairedPlan::Ready, ..s };
+            let ready = Scope {
+                paired: PairedPlan::Ready,
+                ..s
+            };
             assert_ne!(effective_mode(&ready), Effective::Rife2x, "{s:?}");
             assert!(rife2x_outside(&s, true).is_some(), "{s:?}");
         }
         assert!(rife2x_outside(&base, true).is_none());
-        assert_eq!(effective_mode(&Scope { paired: PairedPlan::Ready, ..base }), Effective::Rife2x);
+        assert_eq!(
+            effective_mode(&Scope {
+                paired: PairedPlan::Ready,
+                ..base
+            }),
+            Effective::Rife2x
+        );
         // The scan has not answered yet: no verdict, no line.
         assert!(rife2x_outside(&with(&|s| s.content = Content::Unknown), false).is_none());
         assert!(rife2x_outside(&with(&|s| s.content = Content::Film), false).is_some());
         // Another setting is not a refusal.
-        assert!(rife2x_outside(&with(&|s| { s.setting = Mode::Camera; s.content = Content::Film }), true).is_none());
+        assert!(
+            rife2x_outside(
+                &with(&|s| {
+                    s.setting = Mode::Camera;
+                    s.content = Content::Film
+                }),
+                true
+            )
+            .is_none()
+        );
     }
     use super::*;
     const ALL: Available = Available {
@@ -1438,7 +1567,13 @@ mod effective_tests {
             assert!(rife2x_wanted(true, &s));
         }
         assert!(!rife2x_wanted(true, &Scope { hdr: true, ..s }));
-        assert!(!rife2x_wanted(true, &Scope { content: Content::Film, ..s }));
+        assert!(!rife2x_wanted(
+            true,
+            &Scope {
+                content: Content::Film,
+                ..s
+            }
+        ));
     }
 
     #[test]
