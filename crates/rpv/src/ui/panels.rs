@@ -101,7 +101,9 @@ impl Rows {
             if max > 0.0 {
                 alpha = alpha.min((self.bottom - baseline) / fade);
                 if scroll > 0.0 {
-                    alpha = alpha.min((baseline - self.top) / fade);
+                    // Rows above are hidden: the top row dims as it nears the edge, whatever
+                    // its height.
+                    alpha = alpha.min(0.3 + (row_top - self.top) / fade);
                 }
             }
             let alpha = alpha.clamp(0.0, 1.0);
@@ -883,23 +885,49 @@ pub(super) fn op_offer(
     }
     let name_bottom = first + line * names.len() as f32;
     // `.op` wraps: the choices go under the name, still at the right.
+    // Choices wider than the row break into lines, each kept to the right: (first choice, width).
+    let mut lines: Vec<(usize, f32)> = Vec::new();
+    for (i, w) in widths.iter().enumerate() {
+        match lines.last_mut() {
+            Some((_, run)) if *run + gap + w <= right - x => *run += gap + w,
+            _ => lines.push((i, *w)),
+        }
+    }
+    let target = FLOOR_TARGET * p.density();
+    let pitch = (size + cfg.row_gap).max(target);
+    let more = lines.len().saturating_sub(1) as f32 * pitch;
     let (line_top, choices_baseline, bottom, split) = if together {
         let bottom = name_bottom + cfg.pad;
         (top, baseline, bottom, bottom)
     } else {
         // Two lines, each a click target tall: the row grows under its choices if need be.
-        let target = FLOOR_TARGET * p.density();
         let second = first + line + cfg.row_gap;
         let split = (second - cfg.row_gap / 2.0).max(top + target);
-        let bottom = (second + size + cfg.pad).max(split + target);
+        let bottom = (second + more + size + cfg.pad).max(split + more + target);
         (split, baseline_in(second, size, size), bottom, split)
     };
     let dot_side = 9.0 * size / 27.0;
-    // shortcut: choices wider than the panel start at its left and run past the right; shrink
-    // them if a window that narrow shows up.
-    let mut cx = (right - total).max(x);
+    let mut k = 0;
+    // A lone choice wider than the row starts at its left.
+    let mut cx = (right - lines.first().map_or(0.0, |l| l.1)).max(x);
     for (i, ((choice, mark, alpha), width)) in offer.choices.iter().zip(&widths).enumerate() {
-        let rect = p.rect(cx - gap / 2.0, line_top, cx + width + gap / 2.0, bottom);
+        if lines.get(k + 1).is_some_and(|l| l.0 == i) {
+            k += 1;
+            cx = (right - lines[k].1).max(x);
+        }
+        let choices_baseline = choices_baseline + k as f32 * pitch;
+        let band_top = line_top + k as f32 * pitch;
+        let band_bottom = if k + 1 == lines.len() {
+            bottom
+        } else {
+            band_top + pitch
+        };
+        let rect = p.rect(
+            cx - gap / 2.0,
+            band_top,
+            cx + width + gap / 2.0,
+            band_bottom,
+        );
         let alpha = match alpha {
             Some(a) => *a,
             None if hovered(state, rect) => SOFT,
@@ -952,7 +980,7 @@ pub(super) fn op_offer(
     rows.end(
         p,
         top,
-        choices_baseline.max(baseline + (names.len() - 1) as f32 * line),
+        (choices_baseline + more).max(baseline + (names.len() - 1) as f32 * line),
         bottom,
     );
     bottom

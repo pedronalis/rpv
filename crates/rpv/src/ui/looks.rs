@@ -1033,7 +1033,7 @@ pub(super) fn font_list(
         if max > 0.0 {
             alpha = alpha.min((bottom - baseline) / fade);
             if scroll > 0.0 {
-                alpha = alpha.min((baseline - list_top) / fade);
+                alpha = alpha.min(0.3 + (y - list_top) / fade);
             }
         }
         if y < list_top - 0.5 || baseline > bottom + 0.5 || alpha < 0.12 {

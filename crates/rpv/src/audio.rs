@@ -75,7 +75,10 @@ impl Output {
                 let mut played = false;
                 let mut silent = 0;
                 loop {
-                    if !matches!(stopped.recv_timeout(STALLED), Err(mpsc::RecvTimeoutError::Timeout)) {
+                    if !matches!(
+                        stopped.recv_timeout(STALLED),
+                        Err(mpsc::RecvTimeoutError::Timeout)
+                    ) {
                         return;
                     }
                     let now = fills();
@@ -98,7 +101,9 @@ impl Output {
                             Ok(stream) => break stream,
                             Err(e) if !failed => {
                                 failed = true;
-                                eprintln!("rpv: saída de áudio não reabriu ({e}); tentando de novo");
+                                eprintln!(
+                                    "rpv: saída de áudio não reabriu ({e}); tentando de novo"
+                                );
                             }
                             Err(_) => {}
                         }
@@ -609,7 +614,10 @@ fn output_reopens_after_the_sound_server_drops_it() {
         played() > before
     };
     let cut = |kind: &str| {
-        let dump = std::process::Command::new("pw-dump").output().unwrap().stdout;
+        let dump = std::process::Command::new("pw-dump")
+            .output()
+            .unwrap()
+            .stdout;
         let objects: Vec<serde_json::Value> = serde_json::from_slice(&dump).unwrap();
         let pid = serde_json::Value::from(std::process::id());
         let typed = |t: &'static str| {
@@ -629,7 +637,10 @@ fn output_reopens_after_the_sound_server_drops_it() {
             "Node" => node["id"].to_string(),
             _ => node["info"]["props"]["client.id"].to_string(),
         };
-        std::process::Command::new("pw-cli").args(["destroy", &id]).output().unwrap();
+        std::process::Command::new("pw-cli")
+            .args(["destroy", &id])
+            .output()
+            .unwrap();
     };
     assert!(advances());
     for kind in ["Node", "Client"] {
@@ -637,7 +648,10 @@ fn output_reopens_after_the_sound_server_drops_it() {
         std::thread::sleep(std::time::Duration::from_millis(300));
         assert!(!advances(), "cutting the {kind} did not stop the output");
         std::thread::sleep(STALLED * 3);
-        assert!(advances(), "the output did not come back after its {kind} was cut");
+        assert!(
+            advances(),
+            "the output did not come back after its {kind} was cut"
+        );
     }
 }
 
