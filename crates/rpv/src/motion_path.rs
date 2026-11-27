@@ -112,32 +112,49 @@ impl CameraPath {
             .iter()
             .filter(|(p, _, s)| *s == shot && ((p - t_ns) as f64).abs() < reach)
             .collect();
-        // Tricube-weighted least squares for a straight line in time.
-        let (mut sw, mut st, mut stt) = (0.0, 0.0, 0.0);
-        let (mut sp, mut stp) = ([0.0; 2], [0.0; 2]);
+        // Tricube-weighted least squares for a parabola in time: a straight line lags a camera that
+        // speeds up or brakes (24 px behind on a braking Mushoku pan), a parabola follows it.
+        let (mut sw, mut sy) = ([0.0f64; 5], [[0.0f64; 3]; 2]);
         for (p, pos, _) in window {
             let d = (*p - t_ns) as f64 / reach;
             let w = (1.0 - d.abs().powi(3)).powi(3);
-            let x = d;
-            sw += w;
-            st += w * x;
-            stt += w * x * x;
+            for (i, m) in sw.iter_mut().enumerate() {
+                *m += w * d.powi(i as i32);
+            }
             for k in 0..2 {
-                sp[k] += w * pos[k];
-                stp[k] += w * x * pos[k];
+                for i in 0..3 {
+                    sy[k][i] += w * d.powi(i as i32) * pos[k];
+                }
             }
         }
-        let det = sw * stt - st * st;
+        let det3 = |c: [[f64; 3]; 3]| {
+            c[0][0] * (c[1][1] * c[2][2] - c[1][2] * c[2][1])
+                - c[0][1] * (c[1][0] * c[2][2] - c[1][2] * c[2][0])
+                + c[0][2] * (c[1][0] * c[2][1] - c[1][1] * c[2][0])
+        };
+        let normal = [
+            [sw[0], sw[1], sw[2]],
+            [sw[1], sw[2], sw[3]],
+            [sw[2], sw[3], sw[4]],
+        ];
+        let det = det3(normal);
+        let det2 = sw[0] * sw[2] - sw[1] * sw[1];
         let mut out = [0.0f32; 2];
         // Up to one camera step (half a picture each way, the file's own unevenness reaches ±19 ms),
         // the smaller of the steps into and out of a.
         let limit = (pb[0] - pa[0]).hypot(pb[1] - pa[1]).min(before);
         for k in (0..2).filter(|&k| !shake[k]) {
-            // The line at d = 0 (the instant itself).
-            let at = if det.abs() < 1e-12 {
-                sp[k] / sw
+            // The curve at d = 0 (the instant itself); fewer than three pictures: a line, or their mean.
+            let at = if det.abs() > 1e-12 {
+                let mut c = normal;
+                for (row, y) in c.iter_mut().zip(sy[k]) {
+                    row[0] = y;
+                }
+                det3(c) / det
+            } else if det2.abs() > 1e-12 {
+                (sw[2] * sy[k][0] - sw[1] * sy[k][1]) / det2
             } else {
-                (stt * sp[k] - st * stp[k]) / det
+                sy[k][0] / sw[0]
             };
             out[k] = (at - file[k]) as f32;
         }
@@ -209,6 +226,24 @@ mod tests {
             "per-refresh step varies {:.1} %",
             spread * 100.0
         );
+    }
+
+    /// Mushoku 2 at 16:52: the camera brakes from 77 to 6 px a picture. The correction stays a few
+    /// pixels, so the picture does not jump and bare its edge.
+    #[test]
+    fn a_braking_pan_keeps_the_correction_small() {
+        let steps = [77.5, 75.5, 71.4, 63.8, 51.5, 41.5, 31.0, 22.0, 14.0, 8.0, 4.0, 2.0];
+        let mut path = CameraPath::default();
+        path.push(0, None);
+        for (k, s) in steps.iter().enumerate() {
+            path.push((k as i64 + 1) * STEP, Some([0.0, *s]));
+        }
+        for k in 1..steps.len() as i64 - 1 {
+            for t in [k * STEP, k * STEP + STEP / 2] {
+                let s = path.shift(k * STEP, (k + 1) * STEP, t, true);
+                assert!(s[1].abs() < 4.0, "picture {k}: {s:?}");
+            }
+        }
     }
 
     #[test]
