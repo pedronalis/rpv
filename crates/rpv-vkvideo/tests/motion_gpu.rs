@@ -1446,6 +1446,48 @@ fn blend_keeps_a_still_box_over_a_pan() {
     assert!(mixed * 4 > background, "the background was not mixed");
 }
 
+/// A box whose colour only the centre has, at the brightness of the panning background around it (a
+/// tan jacket over a blue sky): the luma guard passes the neighbours there, and their colour must
+/// not ghost into the box.
+#[test]
+#[ignore = "Vulkan device; run under the GPU guard"]
+fn blend_keeps_a_colour_the_neighbours_lack() {
+    let ctx = Arc::new(DeviceContext::headless().unwrap());
+    let (w, h) = (640usize, 360usize);
+    let in_box = |x: usize, y: usize| (50..110).contains(&x) && (40..100).contains(&y);
+    let mut motion = Motion::new(&ctx, w as u32, h as u32, 41_708_333).unwrap();
+    let frames: Vec<GpuFrame> = (0..5usize)
+        .map(|i| {
+            let f = picture(
+                w,
+                h,
+                false,
+                i as i64,
+                &|x, y| grain(x as i64 - 3 * i as i64, y as i64, 1) / 2.0 + 64.0,
+                &|plane, x, y| if i == 2 && plane == 1 && in_box(x, y) { 170.0 } else { 128.0 },
+            );
+            motion.upload(&f).unwrap()
+        })
+        .collect();
+    let others: Vec<(&GpuFrame, [f32; 2], f32)> = [0usize, 1, 3, 4]
+        .iter()
+        .map(|&i| (&frames[i], [3.0 * (i as f32 - 2.0), 0.0], 1.0))
+        .collect();
+    let blended = motion.blend(&frames[2], &others).unwrap();
+    let (c, b) = (levels(&frames[2]), levels(&blended));
+    let cw = w / 2;
+    let mut worst = 0.0f32;
+    for y in 0..h / 2 {
+        for x in 0..cw {
+            if in_box(x, y) {
+                worst = worst.max((b[1][y * cw + x] - c[1][y * cw + x]).abs());
+            }
+        }
+    }
+    println!("box colour: worst change {worst:.2} levels");
+    assert!(worst <= 1.0, "the neighbours' colour ghosted into the box by {worst} levels");
+}
+
 /// The same picture shifted by a fractional pan each time, without noise: the blend is the centre.
 #[test]
 #[ignore = "Vulkan device; run under the GPU guard"]

@@ -455,6 +455,11 @@ const CENTRE: f32 = 3.0;
 // The guard, in 8-bit levels; the pictures are read as 0..1 at either depth, so 10-bit needs no scaling.
 const GUARD_LOW: f32 = 16.0 / 255.0;
 const GUARD_HIGH: f32 = 20.0 / 255.0;
+// The chroma guard, per chroma pixel: luma alone passes a neighbour of the same brightness and
+// another colour (a tan jacket over a blue sky) and its colour ghosts. Aligned neighbours stay under
+// 1.3 levels on a clean pan and under 6 on 99.3% of a grainy one.
+const CHROMA_LOW: f32 = 6.0 / 255.0;
+const CHROMA_HIGH: f32 = 10.0 / 255.0;
 @group(0) @binding(11) var n1_y: texture_2d<f32>;
 @group(0) @binding(12) var n1_uv: texture_2d<f32>;
 @group(0) @binding(13) var n2_y: texture_2d<f32>;
@@ -584,7 +589,7 @@ fn trust(k: u32, p: vec2<i32>) -> f32 {
  return 1.0 - smoothstep(GUARD_LOW, GUARD_HIGH, top);
 }
 // The blended value of pixel p of the plane (0 luma, 1 chroma). Chroma takes the weights of the
-// luma pixel at its top left.
+// luma pixel at its top left, lowered where the neighbour's colour differs.
 fn blend_point(plane: u32, p: vec2<i32>) -> vec2<f32> {
  let luma = vec2<i32>(i32(pc.w), i32(pc.h));
  var c: vec2<f32>;
@@ -601,10 +606,13 @@ fn blend_point(plane: u32, p: vec2<i32>) -> vec2<f32> {
  for (var k = 0u; k < pc.count; k++) {
   let base = pc.nb[k].z;
   if (base <= 0.0) { continue; }
-  let w = base * trust(k, at);
+  var w = base * trust(k, at);
   var e: vec2<f32>;
   if (plane == 0u) { e = vec2<f32>(sa[k * pc.w * pc.h + u32(p.y) * pc.w + u32(p.x)]); }
-  else { e = aligned(k, 1u, p, size) - c; }
+  else {
+   e = aligned(k, 1u, p, size) - c;
+   w *= 1.0 - smoothstep(CHROMA_LOW, CHROMA_HIGH, max(abs(e.x), abs(e.y)));
+  }
   sum += w * e;
   total += w;
  }
