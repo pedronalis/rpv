@@ -14,6 +14,19 @@ const KEEP: usize = 24;
 const SHAKE_STEP: f64 = 0.25;
 /// A shot with fewer pictures than this is a flash or a cycle of drawings, not a camera move.
 const BRIEF: usize = 5;
+/// A camera that stands, both axes within this span (source pixels) over the shot's last second
+/// and the pictures known ahead, is shown at its median position: a float drawn over the whole
+/// picture (Mushoku Tensei 3, 1.2 px looped every 5.6 s) stops moving. Fully up to `STAND_FULL`,
+/// fading to nothing at `STAND_NONE`; a shake drawn over a moving camera is never standing.
+const STAND_FULL: f64 = 1.5;
+const STAND_NONE: f64 = 2.5;
+const STAND_BACK_NS: i64 = 1_000_000_000;
+
+/// `RPV_STAND=0` leaves a standing camera as drawn.
+fn stand_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var_os("RPV_STAND").is_some_and(|v| v == "0"))
+}
 
 #[derive(Default)]
 pub struct CameraPath {
@@ -57,6 +70,36 @@ impl CameraPath {
         };
         let ended = self.points.back().is_some_and(|p| p.2 != shot);
         ended && self.points.iter().filter(|p| p.2 == shot).count() < BRIEF
+    }
+    /// How much the camera of `shot` stands around the picture at `a_pts` (1 fully, 0 not) and its
+    /// median position there. Judged at the picture, so it holds for the whole pair.
+    fn stand(&self, shot: u64, a_pts: i64) -> (f64, [f64; 2]) {
+        let near: Vec<[f64; 2]> = self
+            .points
+            .iter()
+            .filter(|(p, _, s)| *s == shot && *p >= a_pts - STAND_BACK_NS)
+            .map(|p| p.1)
+            .collect();
+        if near.len() < 3 || !stand_on() {
+            return (0.0, [0.0; 2]);
+        }
+        let (mut span, mut centre) = (0.0f64, [0.0; 2]);
+        for (k, c) in centre.iter_mut().enumerate() {
+            let mut v: Vec<f64> = near.iter().map(|p| p[k]).collect();
+            v.sort_by(f64::total_cmp);
+            span = span.max(v[v.len() - 1] - v[0]);
+            *c = (v[(v.len() - 1) / 2] + v[v.len() / 2]) / 2.0;
+        }
+        let weight = (STAND_NONE - span) / (STAND_NONE - STAND_FULL);
+        (weight.clamp(0.0, 1.0), centre)
+    }
+    /// Whether the camera of the picture at `a_pts` stands at all: its pictures are moved onto one
+    /// position, so even a still pair may be shown moved.
+    pub fn stands(&self, a_pts: i64) -> bool {
+        self.points
+            .iter()
+            .find(|p| p.0 == a_pts)
+            .is_some_and(|&(_, _, shot)| self.stand(shot, a_pts).0 > 0.0)
     }
     /// How far the even path is from the file-time position at `t_ns`, between the distinct pictures
     /// `a_pts` and `b_pts` (source pixels). Zero when either picture is not on the path.
@@ -168,6 +211,14 @@ impl CameraPath {
             // The nearer picture, back where it was drawn.
             let step = pb[k] - pa[k];
             out[k] = (if alpha > 0.5 { 1.0 - alpha } else { -alpha } * step) as f32;
+        }
+        // A standing camera: the picture on the shot's one position, past the step limit and the
+        // shake rule (both judge a moving camera).
+        let (weight, centre) = self.stand(shot, a_pts);
+        if weight > 0.0 {
+            for (k, o) in out.iter_mut().enumerate() {
+                *o = (weight * (centre[k] - file[k]) + (1.0 - weight) * f64::from(*o)) as f32;
+            }
         }
         out
     }
@@ -329,6 +380,40 @@ mod tests {
             path.shift(7 * STEP, 8 * STEP, t, true),
             path.shift(7 * STEP, 8 * STEP, t, false)
         );
+    }
+
+    /// Mushoku Tensei 3 at 2:39: a still shot whose whole picture floats up and down (1.2 px,
+    /// steps up to 0.6 px, looped every 5.6 s); the measured vertical steps of its first 72
+    /// pictures. Standing, it is shown nearly still.
+    #[test]
+    fn a_standing_camera_float_stops_moving() {
+        let steps = [
+            -0.26, -0.03, 0.17, 0.07, 0.10, -0.05, -0.10, -0.10, 0.00, 0.00, 0.01, -0.01, -0.01,
+            -0.00, -0.13, 0.00, -0.13, -0.00, 0.37, 0.00, 0.05, 0.03, 0.01, 0.05, -0.47, 0.13,
+            0.00, -0.03, -0.02, -0.01, 0.01, -0.25, -0.24, -0.28, -0.00, 0.45, 0.32, 0.29, 0.01,
+            -0.61, -0.10, 0.01, 0.00, 0.07, 0.32, -0.00, -0.00, 0.00, -0.18, 0.19, -0.35, 0.19,
+            0.19, 0.04, -0.01, -0.00, -0.00, -0.00, 0.00, -0.00, 0.02, 0.01, 0.02, 0.01, 0.00,
+            0.01, -0.02, -0.01, -0.29, 0.00, 0.25, 0.01,
+        ];
+        let p = shown(&steps);
+        // From the third picture on (the first two have no neighbours to stand with).
+        let largest = p
+            .windows(2)
+            .skip((2 * STEP / REFRESH) as usize)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0, f64::max);
+        assert!(
+            largest < 0.12,
+            "largest shown step {largest:.3} px (drawn: 0.61)"
+        );
+    }
+
+    /// A camera creeping 0.05 px a picture stands, yet keeps creeping: never backwards.
+    #[test]
+    fn a_creeping_standing_camera_keeps_its_direction() {
+        let p = shown(&[0.05; 72]);
+        assert!(p.windows(2).all(|w| w[1] >= w[0] - 1e-4));
+        assert!(p[p.len() - 1] - p[0] > 2.0, "{:.2}", p[p.len() - 1] - p[0]);
     }
 
     #[test]

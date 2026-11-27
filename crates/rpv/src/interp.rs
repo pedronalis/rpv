@@ -116,6 +116,8 @@ impl Kind {
 const GAP_NS: i64 = 125_000_000;
 /// Camera motion below this (source pixels) shows the real picture: nothing would move.
 const STILL: f32 = 0.3;
+/// A standing camera's correction below this (source pixels) shows the real picture.
+const SETTLED: f32 = 0.05;
 /// Synthesis cost per source pixel measured in I2 (8.8 ms at 4K): kept under half a refresh by
 /// building a new picture only every `stride` refreshes.
 const SYNTH_NS_PER_PIXEL: f64 = 1.06;
@@ -1332,26 +1334,34 @@ fn decide(
     let Some(global) = link else {
         return Choice::Hold(Kind::HoldCut);
     };
+    // Drawn pictures keep a shake as drawn; filmed ones (all) have it evened with the camera.
+    let keep_shake = mode != Mode::All;
+    let still = |v: [f32; 2]| v[0].hypot(v[1]) < STILL;
+    // A standing camera moves even a still pair onto its one position: only a correction too small
+    // to see shows the real picture, or the two would alternate in steps of up to `STILL`.
+    let stands = path.stands(a);
+    let settled = |v: [f32; 2]| v[0].hypot(v[1]) < if stands { SETTLED } else { STILL };
     if b - a > GAP_NS {
+        let shift = path.shift(a, b, a, keep_shake);
+        if stands && !path.brief(a) && !settled(shift) {
+            return Choice::Between { alpha: 0.0, shift };
+        }
         return Choice::Hold(Kind::HoldGap);
     }
     // Drawings swapped every few pictures: all of them as drawn, not a glide between some.
     if path.brief(a) {
         return Choice::Hold(Kind::HoldCut);
     }
-    // Drawn pictures keep a shake as drawn; filmed ones (all) have it evened with the camera.
-    let keep_shake = mode != Mode::All;
     let shift = path.shift(a, b, t_ns, keep_shake);
-    let still = |v: [f32; 2]| v[0].hypot(v[1]) < STILL;
     if mode == Mode::Steady {
         // The picture at its own instant, moved to where the even path is then.
         let shift = path.shift(a, b, a, keep_shake);
-        if still(global) && still(shift) {
+        if still(global) && settled(shift) {
             return Choice::Hold(Kind::Source);
         }
         return Choice::Between { alpha: 0.0, shift };
     }
-    if mode == Mode::Camera && still(global) && still(shift) {
+    if mode == Mode::Camera && still(global) && settled(shift) {
         return Choice::Hold(Kind::Source);
     }
     let alpha = (t_ns - a) as f64 / (b - a) as f64;
@@ -1536,6 +1546,51 @@ mod tests {
         assert_eq!(
             decide(Mode::Steady, &still, span, false, 1),
             Choice::Hold(Kind::Source)
+        );
+    }
+
+    /// A standing camera (a float drawn over a still shot) moves even a still pair and a long
+    /// hold onto its one position, so the picture never alternates between drawn and moved.
+    #[test]
+    fn a_standing_camera_moves_still_pairs_and_holds() {
+        // Picture 6 dips 0.6 px; the next distinct picture comes `gap` pictures later.
+        let dip = |gap: i64| {
+            let mut steps = vec![(0, None)];
+            for k in 1..6 {
+                steps.push((k * STEP, Some([0.0, 0.0])));
+            }
+            steps.push((6 * STEP, Some([0.0, -0.6])));
+            steps.push(((6 + gap) * STEP, Some([0.0, 0.6])));
+            for k in 7 + gap..12 + gap {
+                steps.push((k * STEP, Some([0.0, 0.0])));
+            }
+            path(&steps)
+        };
+        let p = dip(1);
+        assert!(p.stands(6 * STEP));
+        // The still pair (6, 7) is shown moved back.
+        let span = Some((6 * STEP, 7 * STEP, Some([0.0, 0.0])));
+        let Choice::Between { shift, .. } = decide(Mode::Camera, &p, span, false, 6 * STEP + 1)
+        else {
+            panic!("a dipped picture of a standing camera is shown as drawn");
+        };
+        assert!((shift[1] - 0.6).abs() < 1e-3, "{shift:?}");
+        // A picture on the standing position needs no correction: the real one.
+        let span = Some((2 * STEP, 3 * STEP, Some([0.0, 0.0])));
+        assert_eq!(
+            decide(Mode::Camera, &p, span, false, 2 * STEP + 1),
+            Choice::Hold(Kind::Source)
+        );
+        // The dip held for longer than the glide reaches.
+        let p = dip(4);
+        let span = Some((6 * STEP, 10 * STEP, Some([0.0, 0.0])));
+        let Choice::Between { alpha, shift } = decide(Mode::Camera, &p, span, false, 7 * STEP)
+        else {
+            panic!("a long-held dip of a standing camera is shown as drawn");
+        };
+        assert!(
+            alpha == 0.0 && (shift[1] - 0.6).abs() < 1e-3,
+            "{alpha} {shift:?}"
         );
     }
 
