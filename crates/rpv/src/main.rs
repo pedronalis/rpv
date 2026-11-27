@@ -492,7 +492,8 @@ impl Home {
 /// Episodes of `episode`'s series in the folder of `path`.
 fn series_total(path: &std::path::Path, episode: &rpv::ui::Episode) -> Option<u32> {
     let files = rpv::controls::siblings(path).ok()?;
-    rpv::ui::episode::total(episode.serie.as_deref()?, &files)
+    // A lone file reads "1", not "1 de 1".
+    rpv::ui::episode::total(episode.serie.as_deref()?, &files).filter(|&n| n > 1)
 }
 
 /// A 16:9 black picture, for the start screen with no file behind it.
