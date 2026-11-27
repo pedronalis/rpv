@@ -1,5 +1,10 @@
 ## Estado
-Atualizado: 2026-11-26 19:36
+Atualizado: 2026-11-27 08:05
+- Instalado em `~/.local/bin/rpv` (27/11 08:04): binário `c3556ff8fc6f5137…` de `feat/cadeia-adiantada` `788f72f`: o caminho
+  suavizado da câmera ajusta uma parábola, não uma reta. Pedro viu a imagem "subir" com faixa embaixo no Mushoku 2 em
+  16:52 (céu, câmera freando de 77 para 6 px por quadro); a reta ficava até 22 px atrás. Isolado nessa cena: correção
+  máxima 22,5 → 5,2 px (vertical 13,9 → 2,4); panorâmica limpa do Mushoku igual (0,5). Já existia antes da regra de
+  segurar. Testes do `rpv` 507 ok. Retorno: `target/installed-before-camera-parabola/rpv` (`40467afa…`, `57556b3`).
 - Instalado em `~/.local/bin/rpv` (26/11 19:35): binário `40467afa6a31e65f…` de `feat/cadeia-adiantada` `57556b3`:
   o par segurado mostra a onde o caminho suavizado da câmera o põe (Pedro viu a imagem "subir um micromomento":
   o segurado ficava sem a correção, até 5,9 px no Arslan, e pulava ao ligar e desligar a regra). Teste na placa novo;
@@ -75,7 +80,7 @@ Atualizado: 2026-11-26 19:36
 Plano `docs/plans/2026-11-26-cadeia-adiantada.md`, etapa 1 (linha de base com o `rpv.conf`), depois etapa 2.
 
 ## Verificação
-- `sha256sum ~/.local/bin/rpv` deve dar `40467afa6a31e65f1dc80746827aa9823a1ad64ddcf9e81f5ac40b9ff19d7379`.
+- `sha256sum ~/.local/bin/rpv` deve dar `c3556ff8fc6f513740f16973781936d6d640da68f7754d48a56abcc191b5a7ed`.
 - Fechamento corrigido: `PKG=bin-fix python3 target/dobro/merged/repro-edge.py 6 no` (na `main`) →
   "round 0..5: alive". Com `PKG=bin-merged` (versão antiga) cai no round 0. Não rodado de novo depois da mudança
   de pasta (os caminhos que ele usa existem).
