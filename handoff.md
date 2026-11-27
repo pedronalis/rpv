@@ -1,5 +1,11 @@
 ## Estado
-Atualizado: 2026-11-27 08:05
+Atualizado: 2026-11-27 09:30
+- Instalado em `~/.local/bin/rpv` (27/11 09:29): binário `08a1a77059550d9a…` de `feat/cadeia-adiantada` `295f494`: a mistura
+  da Câmera também guarda a cor, não só o brilho. Pedro viu manchas transparentes no menino de costas no Mushoku 2 em
+  16:26 (jaqueta bege sobre céu azul de mesmo brilho: o vizinho passava e a cor dele vazava). Já existia antes da regra
+  de segurar, mais forte. Isolado na cena: erro de cor máximo do segurado 31–42 → 3–5 níveis; panorâmica limpa igual;
+  Arslan 0,09% dos pontos de cor mudam. Teste na placa novo. Retorno: `target/installed-before-blend-chroma/rpv`
+  (`c3556ff8…`, `788f72f`).
 - Instalado em `~/.local/bin/rpv` (27/11 08:04): binário `c3556ff8fc6f5137…` de `feat/cadeia-adiantada` `788f72f`: o caminho
   suavizado da câmera ajusta uma parábola, não uma reta. Pedro viu a imagem "subir" com faixa embaixo no Mushoku 2 em
   16:52 (céu, câmera freando de 77 para 6 px por quadro); a reta ficava até 22 px atrás. Isolado nessa cena: correção
@@ -80,7 +86,7 @@ Atualizado: 2026-11-27 08:05
 Plano `docs/plans/2026-11-26-cadeia-adiantada.md`, etapa 1 (linha de base com o `rpv.conf`), depois etapa 2.
 
 ## Verificação
-- `sha256sum ~/.local/bin/rpv` deve dar `c3556ff8fc6f513740f16973781936d6d640da68f7754d48a56abcc191b5a7ed`.
+- `sha256sum ~/.local/bin/rpv` deve dar `08a1a77059550d9aae21ac35d4d845bc272d29daee3d39d85b9685536b37b113`.
 - Fechamento corrigido: `PKG=bin-fix python3 target/dobro/merged/repro-edge.py 6 no` (na `main`) →
   "round 0..5: alive". Com `PKG=bin-merged` (versão antiga) cai no round 0. Não rodado de novo depois da mudança
   de pasta (os caminhos que ele usa existem).
