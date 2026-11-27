@@ -123,6 +123,9 @@ pub struct Playback {
     cue_slot: Option<CueSlot>,
     generation: u64,
     sidecar: Vec<crate::subtitle::Cue>,
+    /// The `.srt` beside the video shows instead of any embedded track; on from the start
+    /// when there is one.
+    pub sidecar_shown: bool,
 }
 impl Playback {
     pub fn open(path: &Path) -> Result<Self> {
@@ -161,6 +164,7 @@ impl Playback {
             cues_version: media.cues_version,
             generation: 0,
             cue_slot: None,
+            sidecar_shown: !media.sidecar.is_empty(),
             sidecar: media.sidecar.clone(),
             direct: Some(media),
             worker: None,
@@ -472,8 +476,48 @@ impl Playback {
     pub fn cycle_audio(&mut self) -> Result<()> {
         self.command(Command::Audio)
     }
+    /// The next subtitle, as `j`: with a file beside the video, that file, then none, then
+    /// each embedded track.
     pub fn cycle_subtitle(&mut self) -> Result<()> {
-        self.command(Command::Subtitle)
+        if self.sidecar.is_empty() {
+            return self.command(Command::Subtitle);
+        }
+        let embedded: Vec<u32> = self
+            .demux
+            .streams
+            .iter()
+            .filter(|s| s.kind == StreamKind::Subtitle)
+            .map(|s| s.index)
+            .collect();
+        if self.sidecar_shown {
+            return self.select_subtitle(None);
+        }
+        let next = match self.subtitle_index {
+            None => embedded.first().copied(),
+            Some(i) => embedded
+                .iter()
+                .position(|e| *e == i)
+                .and_then(|n| embedded.get(n + 1).copied()),
+        };
+        match next {
+            Some(index) => self.select_subtitle(Some(index)),
+            None => self.show_sidecar(),
+        }
+    }
+    /// The file beside the video exists.
+    pub fn has_sidecar(&self) -> bool {
+        !self.sidecar.is_empty()
+    }
+    /// Shows the file beside the video; the embedded track stops.
+    pub fn show_sidecar(&mut self) -> Result<()> {
+        if self.sidecar.is_empty() {
+            return Err(Error::Invalid("no subtitle file beside the video".into()));
+        }
+        self.sidecar_shown = true;
+        if self.subtitle_index.is_some() {
+            self.command(Command::SelectSubtitle(None))?;
+        }
+        Ok(())
     }
     /// Plays the audio stream `index`, as `#` does when it reaches it.
     pub fn select_audio(&mut self, index: u32) -> Result<()> {
@@ -481,18 +525,20 @@ impl Playback {
     }
     /// Shows the subtitle stream `index`, or none, as `j` does when it reaches it.
     pub fn select_subtitle(&mut self, index: Option<u32>) -> Result<()> {
+        self.sidecar_shown = false;
         self.command(Command::SelectSubtitle(index))
     }
-    pub fn subtitle_revision(&self) -> (u64, u64, bool, Option<u32>) {
+    pub fn subtitle_revision(&self) -> (u64, u64, bool, Option<u32>, bool) {
         (
             self.generation,
             self.cues_version,
             self.subtitles_visible,
             self.subtitle_index,
+            self.sidecar_shown,
         )
     }
     pub fn rich_subtitles(&self) -> bool {
-        self.sidecar.is_empty()
+        !self.sidecar_shown
             && self.subtitles_visible
             && self.demux.streams.iter().any(|s| {
                 Some(s.index) == self.subtitle_index
@@ -505,10 +551,14 @@ impl Playback {
     /// Plain text on screen: a sidecar file or an SRT track, drawn with a subtitle look.
     pub fn plain_subtitles(&self) -> bool {
         self.subtitles_visible
-            && (!self.sidecar.is_empty() || self.subtitle_codec() == Some(&Codec::Srt))
+            && (self.sidecar_shown || self.subtitle_codec() == Some(&Codec::Srt))
     }
     /// The codec of the subtitle track on screen; `None` without one.
     pub fn subtitle_codec(&self) -> Option<&Codec> {
+        static SRT: Codec = Codec::Srt;
+        if self.sidecar_shown {
+            return Some(&SRT);
+        }
         self.demux
             .streams
             .iter()
@@ -519,10 +569,10 @@ impl Playback {
     pub fn subtitle_cues(&self) -> &[crate::subtitle::Cue] {
         if !self.subtitles_visible {
             &[]
-        } else if self.sidecar.is_empty() {
-            &self.cues
-        } else {
+        } else if self.sidecar_shown {
             &self.sidecar
+        } else {
+            &self.cues
         }
     }
     pub fn subtitle(&self, time: f64) -> String {

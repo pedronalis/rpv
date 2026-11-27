@@ -972,6 +972,51 @@ mod resume_eof_tests {
         assert_eq!((p.audio_index, p.subtitle_index), (Some(1), None));
     }
     #[test]
+    fn the_subtitle_file_beside_the_video_is_a_track_of_its_own() {
+        let dir = std::env::temp_dir().join(format!("rpv-sidecar-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let video = dir.join("ep.mkv");
+        std::fs::copy(fixture("matrix-h264-aac.mkv"), &video).unwrap();
+        std::fs::write(dir.join("ep.srt"), "1\n00:00:00,000 --> 00:00:05,000\nde fora\n").unwrap();
+        let mut p = Playback::open(&video).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        // It shows from the start, plain text, whatever embedded track the file chose.
+        assert!(p.has_sidecar() && p.sidecar_shown);
+        assert_eq!(p.subtitle(1.0), "de fora");
+        assert!(p.plain_subtitles() && !p.rich_subtitles());
+        // An embedded pick replaces it; showing it again stops the embedded track.
+        p.select_subtitle(Some(3)).unwrap();
+        assert!(!p.sidecar_shown);
+        assert_ne!(p.subtitle(1.0), "de fora");
+        let before = p.subtitle_revision();
+        p.show_sidecar().unwrap();
+        assert!(p.sidecar_shown);
+        assert_eq!(p.subtitle_index, None);
+        assert_ne!(p.subtitle_revision(), before);
+        assert_eq!(p.subtitle(1.0), "de fora");
+        // `j`: the file, then none, then each embedded track, then the file again.
+        p.cycle_subtitle().unwrap();
+        assert!(!p.sidecar_shown);
+        assert_eq!(p.subtitle_index, None);
+        let embedded: Vec<u32> = p
+            .demux
+            .streams()
+            .iter()
+            .filter(|s| s.kind == StreamKind::Subtitle)
+            .map(|s| s.index)
+            .collect();
+        for index in &embedded {
+            p.cycle_subtitle().unwrap();
+            assert_eq!((p.sidecar_shown, p.subtitle_index), (false, Some(*index)));
+        }
+        p.cycle_subtitle().unwrap();
+        assert!(p.sidecar_shown);
+        // A file without one refuses it.
+        let mut plain = Playback::open(&fixture("matrix-h264-aac.mkv")).unwrap();
+        assert!(!plain.has_sidecar() && !plain.sidecar_shown);
+        assert!(plain.show_sidecar().is_err());
+    }
+    #[test]
     fn a_file_opens_with_the_languages_it_is_given() {
         let prefer = |subtitle: &str| crate::tracks::Preferences {
             audio: vec!["jpn".into()],

@@ -1602,7 +1602,7 @@ fn tracks_panel(p: &mut Page, state: &UiState, data: &UiData, measure: &mut Meas
         columns.push((Msg::Audio.text(p.lang), &data.audio, true));
     }
     // Only "Sem legenda" means the file has no subtitles to choose.
-    if data.subtitles.iter().any(|t| t.id.is_some()) {
+    if data.subtitles.iter().any(|t| t.id.is_some() || t.external) {
         columns.push((Msg::Subtitles.text(p.lang), &data.subtitles, false));
     }
     if columns.is_empty() {

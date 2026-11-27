@@ -260,7 +260,7 @@ fn parse_args_from(args: impl Iterator<Item = String>) -> Result<Opts, String> {
 }
 
 type SubtitleRevision = (
-    (u64, u64, bool, Option<u32>),
+    (u64, u64, bool, Option<u32>, bool),
     [u32; 2],
     [u32; 2],
     Option<[u32; 2]>,
@@ -853,7 +853,11 @@ impl App {
                     self.fail(el, e);
                 }
             }
-            Action::Sidecar => {}
+            Action::Sidecar => {
+                if let Err(e) = self.show_sidecar() {
+                    self.fail(el, e);
+                }
+            }
             Action::ClosePanel => self.ui.panel = Panel::None,
             Action::Section(i) => self.ui.open_section(i),
             Action::Inside | Action::Scroll(_) | Action::ScrollFonts(..) => {}
@@ -1032,13 +1036,27 @@ impl App {
         let Some(p) = &mut self.playback else {
             return Ok(());
         };
-        if p.subtitle_index == index && (p.subtitles_visible || index.is_none()) {
+        let same = p.subtitle_index == index;
+        if same && !p.sidecar_shown && (p.subtitles_visible || index.is_none()) {
             return Ok(());
         }
         p.subtitles_visible = true;
-        if p.subtitle_index != index {
+        // The embedded track keeps decoding under the file beside the video: going back to it
+        // flips the flag alone.
+        p.sidecar_shown = false;
+        if !same {
             p.select_subtitle(index)?;
         }
+        self.log_tracks();
+        Ok(())
+    }
+    /// Shows the subtitle file beside the video.
+    fn show_sidecar(&mut self) -> rpv_core::Result<()> {
+        let Some(p) = &mut self.playback else {
+            return Ok(());
+        };
+        p.subtitles_visible = true;
+        p.show_sidecar()?;
         self.log_tracks();
         Ok(())
     }
@@ -1060,11 +1078,15 @@ impl App {
                         )
                     })
             };
-            let subtitle = p.subtitles_visible.then_some(p.subtitle_index).flatten();
+            let subtitle = if p.subtitles_visible && p.sidecar_shown {
+                "arquivo externo".to_owned()
+            } else {
+                name(p.subtitles_visible.then_some(p.subtitle_index).flatten())
+            };
             eprintln!(
                 "rpv: faixas áudio={} legenda={}",
                 name(p.audio_index),
-                name(subtitle)
+                subtitle
             );
         }
     }
@@ -2905,9 +2927,9 @@ fn media_facts(
     });
     let subtitle = media
         .subtitles_visible
-        .then(|| stream(media.subtitle_index))
+        .then(|| media.subtitle_codec())
         .flatten()
-        .map(|s| codec_name(&s.codec));
+        .map(codec_name);
     MediaFacts {
         file_name: file.file_name.clone(),
         container: file.container.map(str::to_owned),
@@ -2916,9 +2938,10 @@ fn media_facts(
         video,
         audio,
         subtitle,
-        has_subtitles: streams
-            .iter()
-            .any(|s| s.kind == rpv_core::StreamKind::Subtitle),
+        has_subtitles: media.has_sidecar()
+            || streams
+                .iter()
+                .any(|s| s.kind == rpv_core::StreamKind::Subtitle),
         screen: Some(screen),
     }
 }
@@ -2946,11 +2969,17 @@ fn ui_frame(
             .and_then(|i| streams.iter().find(|s| s.index == i))
             .map(|s| (&s.language, &s.title))
     };
-    let shown_subtitle = media
-        .subtitles_visible
+    let external_shown = media.subtitles_visible && media.sidecar_shown;
+    let shown_subtitle = (media.subtitles_visible && !media.sidecar_shown)
         .then_some(media.subtitle_index)
         .flatten();
-    let subtitle = track(shown_subtitle);
+    // "Arquivo externo" stands in the title's place, with no language.
+    let external = (None, Some(rpv::ui::Msg::ExternalFile.text(lang).to_owned()));
+    let subtitle = if external_shown {
+        Some((&external.0, &external.1))
+    } else {
+        track(shown_subtitle)
+    };
     let (volume, muted) = media.audio.level();
     // The line moves in steps of a pixel and a quarter second, the clock in whole seconds:
     // the larger of the two never shows a second early nor moves the line between steps.
@@ -3023,7 +3052,7 @@ fn ui_frame(
                 rpv_core::StreamKind::Subtitle,
                 shown_subtitle,
                 &file.prefs[1],
-                None,
+                media.has_sidecar().then_some(external_shown),
                 lang,
             ),
             info,
