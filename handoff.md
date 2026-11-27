@@ -1,5 +1,5 @@
 ## Estado
-Atualizado: 2026-11-27 19:10
+Atualizado: 2026-11-27 20:05
 - Meia tela com riscos ao abrir (27/11 19:05, sessão b3ff0b88): o Hyprland mapeia em mosaico (1260x1400 ao lado de
   outra janela) e só concede a tela cheia depois do primeiro buffer; a primeira imagem era montada nesse tamanho e
   ficava esticada com bordas repetidas enquanto o laço montava de novo a cadeia para 2560x1440 (3,2 a 3,8 s sem cache
@@ -30,6 +30,7 @@ Atualizado: 2026-11-27 19:10
   que o código lê em `target/`, `test-data/`, `~/.cache/rpv-camera/clips`, o laboratório `rpv-restauro2-lab` (treinos
   em `lab/nn/trainer/experiments`; o `.venv` saiu: antes de treinar, `uv sync` em `lab/nn`).
   Caminhos citados abaixo que apontam para quadros, vídeos ou binários dessas pastas não existem mais.
+- Instalado em `~/.local/bin/rpv` (27/11 20:05): `a79006b64a748aefe6e9c7e69348a56d37b0c3e7a6833a90b213830d59d8bc46` de `fix/pausa-vrr` `832ee60` (worktree `~/dev/worktrees/rpv-pausa-vrr`, sobre `aa1e316` do som): imagem pausada continua sendo apresentada quando o Hyprland liga VRR (tela cheia no Gigabyte), causa provável do preto piscando na pausa (sem quadros o monitor cai ao piso do VRR). Sem VRR a pausa segue sem apresentar. Prova no Hyprland isolado com socket falso dizendo VRR: build anterior 0 apresentações/s pausado, este 72/s; sem VRR, 0/s. `cargo test --release -p rpv` verde. Se ainda piscar, ou piscar em janela, a causa é outra. Volta: `target/installed-before-pausa-vrr/rpv` (`2c2e9a32…`). Em `feat/estabiliza` `5134f5d` (por cima): estabilizador de cena parada (`RPV_STAND=0` desliga), esperando o voto do Pedro.
 - Instalado em `~/.local/bin/rpv` (27/11 19:46): `2c2e9a3257d6e33e7b3b9fbb9ea549043adfb0ca2b15d6120cbd867d6bf79317` de `feat/cadeia-adiantada` `aa1e316` (worktree `~/dev/worktrees/rpv-cadeia`, sobre `708d16c` dos textos longos): a saída de som se reabre sozinha depois de 1 s sem chamadas (5 s para a primeira), causa do congelamento de 27/11 18:16 (`POLLERR` do ALSA em laço e a imagem parada junto com o relógio do som). Prova: teste ignorado `output_reopens_after_the_sound_server_drops_it` corta o próprio nó e depois o cliente no PipeWire e o som volta; `cargo test --release -p rpv` verde. Volta: `target/installed-before-audio-reopen.zSL0HZE5/rpv` (`b716aca3…`). A pausa-VRR (`fix/pausa-vrr`, sessão rpv-5d) vai por cima deste.
 - Instalado em `~/.local/bin/rpv` (27/11 19:35): `b716aca39e747ae35ebb589c6102fc18ab5c39678936a8f9edbb52f39fbd954e` de `feat/textos-longos` `708d16c` (worktree `~/dev/worktrees/rpv-textos`, sobre `b8951a8`): textos longos e muitas faixas (painel de faixas em uma linha que rola, `.srt` ao lado como "Arquivo externo", título em duas linhas sem etiquetas, página de estilos com só a lista rolando e uma linha de ações). Volta: `target/installed-before-textos-longos/rpv` (`cc52755d…`, o build abaixo). Plano: `docs/plans/2026-11-27-textos-longos.md` na branch.
 - Instalado em `~/.local/bin/rpv` (27/11 19:08): `cc52755deb6b93155f3a95b8d352fb437d073d946d643ba512e1257c8b5f93a9` de `feat/cadeia-adiantada` `b8951a8` (worktree `~/dev/worktrees/rpv-cadeia`, sobre `a83c71e`): correção da meia tela com riscos acima. Volta: `target/installed-before-black-settle.HgvvY4xL/rpv` (`5c104c06…`, o build abaixo).
@@ -132,7 +133,7 @@ Atualizado: 2026-11-27 19:10
 Revisão local da branch `feat/cadeia-adiantada` (`aa1e316`) no dia a dia e retorno do testador (João) no novo `target/windows/rpv-windows.zip` (`b5af82a1…`).
 
 ## Verificação
-- `~/.local/bin/rpv`: `sha256sum ~/.local/bin/rpv` deve dar `2c2e9a3257d6e33e7b3b9fbb9ea549043adfb0ca2b15d6120cbd867d6bf79317`.
+- `~/.local/bin/rpv`: `sha256sum ~/.local/bin/rpv` deve dar `a79006b64a748aefe6e9c7e69348a56d37b0c3e7a6833a90b213830d59d8bc46`.
 - `target/windows/rpv-windows.zip`: `sha256sum` deve dar `b5af82a11eb9a76ea0b5f1a250fcb1b974476b702745748798c76cb03418ff02`.
 - Testes do workspace no worktree (`~/dev/worktrees/rpv-cadeia`, 27/11 sob `cpu-proof-guard.py --heavy`): `cargo test -p rpv-vkvideo -p rpv-image-vk -p rpv` e `cargo test --workspace --exclude ...` verdes (`0` falhas).
 - Fechamento corrigido: `PKG=bin-fix python3 target/dobro/merged/repro-edge.py 6 no` (na `main`) →
