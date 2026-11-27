@@ -2565,7 +2565,9 @@ impl App {
                 gpu.set_next_frame(next_ahead.as_ref().map(rpv::interp::NextAhead::as_frame));
                 // A held picture whose overlay and subtitles are what was asked for need not be
                 // presented again while nothing changes; anything still rendering keeps drawing.
+                // A VRR monitor left without presents drops to its floor and blinks black.
                 gpu.hold_still = self.paused
+                    && !caps.vrr
                     && !self.preroll
                     && self.subtitle_ready
                     && key == self.overlay_key
