@@ -1291,7 +1291,8 @@ impl Gpu {
         )
     }
     /// The decoded frame behind the one about to be drawn, so the network can start on it. Cheap
-    /// unless a network runs: a frame is prepared once, whatever the number of refreshes.
+    /// unless a network runs: a frame is prepared once per offer, whatever the number of
+    /// refreshes, and again when a recut or a reset dropped its work.
     pub fn set_next_frame(&mut self, next: Option<&Frame>) {
         if self.quality.as_ref().is_none_or(|q| q.slicer.is_none()) {
             self.quality_neural.next = None;
@@ -1303,7 +1304,13 @@ impl Gpu {
             return;
         };
         let id = f.identity();
-        if self.quality_neural.next_seen == Some(id) {
+        // Offered once; again only when a recut or a reset dropped its work.
+        let dropped = self
+            .quality
+            .as_mut()
+            .and_then(|q| q.slicer.as_mut())
+            .is_some_and(|s| s.take_dropped(id));
+        if self.quality_neural.next_seen == Some(id) && !dropped {
             return;
         }
         self.quality_neural.next_seen = Some(id);
@@ -2254,6 +2261,7 @@ impl Gpu {
         let (Some(s), Some(n)) = (q.slicer.as_mut(), self.quality_neural.next.as_ref()) else {
             return;
         };
+        s.follow(n.id);
         if !s.wants(n.id) {
             return;
         }
@@ -2822,7 +2830,13 @@ impl Gpu {
                 q.lease = None;
             }
             if allow_slicer_show {
-                let shown = s.show(key.picture, paused, now_ns, refresh_ns);
+                let shown = s.show(
+                    key.picture,
+                    paused,
+                    now_ns,
+                    refresh_ns,
+                    self.quality_neural.next_seen,
+                );
                 if shown == Shown::Classic {
                     let next = self.quality_neural.next.as_ref().map(|n| n.id);
                     trace_at(

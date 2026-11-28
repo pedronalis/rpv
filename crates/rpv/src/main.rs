@@ -2542,10 +2542,17 @@ impl App {
                         );
                     }
                 }
+                // The chain ahead restores the picture the next invented one is drawn from; a
+                // drawing shown as decoded (a hold, the source) is followed by the next one decoded,
+                // unless that one is already saved restored for the chain.
+                let decoded_next = media.upcoming().next();
+                let next_saved = decoded_next
+                    .is_some_and(|f| gpu.saved_picture_ids().contains(&Some(f.identity())));
                 let next_ahead = if self.interp.mode != rpv::interp::Mode::Off
                     && self.interp.unavailable.is_none()
                     && !self.interp.rife2x
                     && gpu.image_quality_enabled()
+                    && (kind == rpv::interp::Kind::Interp || next_saved)
                 {
                     self.interp.next_ahead_frame(
                         media,
@@ -2557,18 +2564,16 @@ impl App {
                         gpu.neural_tracked_id(),
                     )
                 } else {
-                    media
-                        .upcoming()
-                        .next()
-                        .map(rpv::interp::NextAhead::Borrowed)
+                    decoded_next.map(rpv::interp::NextAhead::Borrowed)
                 };
                 gpu.set_next_frame(next_ahead.as_ref().map(rpv::interp::NextAhead::as_frame));
                 if std::env::var_os("RPV_RIFE2X_TRACE").is_some() {
                     eprintln!(
-                        "rpv: ahead {} t={} next={:?} saved={:?} tracked={:?} pics={:?}",
+                        "rpv: ahead {} kind={kind:?} t={} next={:?} up={:?} saved={:?} tracked={:?} pics={:?}",
                         gpu.present_id + 1,
                         (shown_at * 1e9).round() as i64,
                         next_ahead.as_ref().map(|n| n.as_frame().identity()),
+                        media.upcoming().next().map(|f| f.identity()),
                         gpu.saved_picture_ids(),
                         gpu.neural_tracked_id(),
                         self.interp.pics_trace(),
