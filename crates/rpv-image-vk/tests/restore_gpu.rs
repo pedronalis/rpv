@@ -1436,7 +1436,7 @@ fn draw_shifted(ctx: Arc<Device>, s: &Settings, bytes: &[u8], shifts: &[[f32; 2]
         .iter()
         .map(|&shift| {
             submit(&ctx, |cb| unsafe {
-                p.record_shift(cb, shift).unwrap();
+                assert!(p.record_shift(cb, shift).unwrap());
                 p.record_video(cb).unwrap();
                 p.record_encode(cb).unwrap();
                 ctx.device.cmd_copy_image_to_buffer(

@@ -1801,10 +1801,11 @@ impl Pipeline {
     }
     /// Move the picture by `shift` source pixels inside the scaler (the camera lock), inline on
     /// the command buffer like [`Self::record_dither_id`]; it holds until the next call. Only the
-    /// scaler moves: subtitles and overlays are drawn after it.
+    /// scaler moves: subtitles and overlays are drawn after it. `false` when the move asks for an
+    /// axis the scaler does not resample (the picture at its own size there): it stays as drawn.
     /// # Safety
     /// Same as [`Self::record_dither_id`].
-    pub unsafe fn record_shift(&mut self, cb: vk::CommandBuffer, shift: [f32; 2]) -> Result<()> {
+    pub unsafe fn record_shift(&mut self, cb: vk::CommandBuffer, shift: [f32; 2]) -> Result<bool> {
         if !shift.iter().all(|v| v.is_finite()) {
             return Err(Error::Invalid("lock shift"));
         }
@@ -1814,10 +1815,13 @@ impl Pipeline {
         // `+ 0.0` turns -0 into 0: no shift keeps the tables drawn for it.
         let at = |i: usize| (-shift[i] * scaler[i] as f32 / visible[i] as f32 + 0.0).to_bits();
         let words = [at(0), at(1)];
+        let output = self.plan.settings().output;
+        let moved =
+            self.plan.polar_scale() || (0..2).all(|i| scaler[i] != output[i] || shift[i] == 0.0);
         unsafe { self.record_words(cb, LOCK_SHIFT, words)? };
         // The separable scaler takes the move in its weights: redraw both tables when it changes.
         if self.plan.polar_scale() || self.params[LOCK_TABLES..LOCK_TABLES + 2] == words {
-            return Ok(());
+            return Ok(moved);
         }
         let sampling = words.map(|w| f64::from(f32::from_bits(w)));
         for (i, w) in self.plan.scale_weights(sampling)?.iter().enumerate() {
@@ -1829,7 +1833,7 @@ impl Pipeline {
             unsafe { self.record_update(cb, 1, start, &bytemap(&table)) };
         }
         self.params[LOCK_TABLES..LOCK_TABLES + 2].copy_from_slice(&words);
-        Ok(())
+        Ok(moved)
     }
     unsafe fn record_words(
         &mut self,

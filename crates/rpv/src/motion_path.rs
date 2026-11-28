@@ -32,7 +32,7 @@ const AHEAD: usize = 4;
 const FRAMES: usize = 160;
 
 /// `RPV_STAND=0` leaves a standing camera as drawn.
-fn lock_on() -> bool {
+pub(crate) fn lock_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| !std::env::var_os("RPV_STAND").is_some_and(|v| v == "0"))
 }
@@ -315,6 +315,20 @@ impl CameraPath {
     /// not decided.
     pub fn offset(&self, pts_ns: i64) -> [f32; 2] {
         let o = self.decided(pts_ns).map_or([0.0; 2], |(_, o)| o);
+        [o[0] as f32, o[1] as f32]
+    }
+    /// The offset of the frame of the file at `pts_ns` about to be shown as drawn, decided now if
+    /// it is not yet. A frame newer than every frame analysed keeps the offset on screen: zero
+    /// would snap a held shot by up to [`R_OUT`] whenever the analysis lags.
+    pub fn hold_offset(&mut self, pts_ns: i64) -> [f32; 2] {
+        self.settle(pts_ns);
+        let o = match self.decided(pts_ns) {
+            Some((_, o)) => o,
+            None if self.frames.back().is_some_and(|f| f.pts < pts_ns) => {
+                self.lock.last.map_or([0.0; 2], |(_, o)| o)
+            }
+            None => [0.0; 2],
+        };
         [o[0] as f32, o[1] as f32]
     }
     /// Whether the shot of the picture at `a_pts` is known to have ended with fewer than [`BRIEF`]
@@ -773,6 +787,31 @@ mod tests {
             repeat.0 == Hold::Locked && norm(sub(repeat.1, [0.0, -0.2])) < 1e-6,
             "{repeat:?}"
         );
+    }
+
+    #[test]
+    fn a_frame_shown_before_its_analysis_keeps_the_offset_on_screen() {
+        let mut path = CameraPath::default();
+        path.push(0, None);
+        path.push(STEP, Some([0.0, 0.4]));
+        let held = path.hold_offset(STEP);
+        assert!(
+            norm(sub([held[0] as f64, held[1] as f64], [0.0, -0.4])) < 1e-6,
+            "{held:?}"
+        );
+        // Not analysed yet: held where the screen is, not snapped back to the drawing.
+        assert_eq!(path.hold_offset(2 * STEP), held);
+        // Once analysed, its own decision.
+        path.push(2 * STEP, Some([0.0, 0.1]));
+        let own = path.hold_offset(2 * STEP);
+        assert!(
+            norm(sub([own[0] as f64, own[1] as f64], [0.0, -0.5])) < 1e-6,
+            "{own:?}"
+        );
+        // Older than what is known and gone (a seek back): as drawn.
+        path.reset();
+        path.push(5 * STEP, None);
+        assert_eq!(path.hold_offset(STEP), [0.0; 2]);
     }
 
     #[test]

@@ -57,6 +57,8 @@ pub struct Key {
     /// playback started, so it is set per frame like the grain model; the one change it can
     /// cause in `settings` rebuilds the pipeline once.
     pub upscaled_master: bool,
+    /// The camera lock's move of the picture inside the scaler (source pixels).
+    pub shift: [f32; 2],
 }
 /// The edge stage runs on 4:2:0 SDR sources when the picture is enlarged at least 1.5x on both
 /// axes, or when the file is a marked upscaled master and the enlargement is at least 1.2x
@@ -299,6 +301,7 @@ pub fn request_with(
         grain_floor: [0.0; 8],
         edge_upscale: options.edge_upscale,
         upscaled_master: false,
+        shift: [0.0; 2],
         settings: Settings {
             source,
             output,

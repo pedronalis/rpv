@@ -336,6 +336,9 @@ pub struct Interp {
     encoded_dump: Option<EncodedDump>,
     /// Set for one refresh when `encoded_dump` triggers a capture `(a_ns, b_ns, global, shift, taps_a, taps_b)`.
     pub encoded_dump_tag: Option<(i64, i64, [f32; 2], [f32; 2], u8, u8)>,
+    /// The camera lock's offset of the frame of the file drawn this refresh (source pixels), when
+    /// the frame is drawn as decoded with the lock on; the scaler moves it.
+    pub lock_shift: Option<[f32; 2]>,
 }
 
 impl Drop for Interp {
@@ -404,6 +407,32 @@ impl Interp {
         }
     }
 
+    /// Interpolation off, by choice or for want of the image graph: with the camera lock on, the
+    /// analysis runs only to place the frame on screen ([`Self::lock_shift`]); nothing is built.
+    pub fn hold(&mut self, ctx: Option<&Arc<DeviceContext>>, media: &Playback) {
+        self.lock_shift = None;
+        if !crate::motion_path::lock_on() || self.unavailable.is_some() {
+            self.release();
+            return;
+        }
+        let (Some(ctx), Some(shown)) = (ctx, media.current.as_ref()) else {
+            return;
+        };
+        if let Err(e) = self.pump(ctx, media) {
+            eprintln!("rpv: trava da câmera desligada: {e}");
+            self.unavailable = Some(e.to_string());
+            self.motion = None;
+            self.reset();
+            return;
+        }
+        let ns = (seconds(shown.pts(), media.time_base) * 1e9).round() as i64;
+        // Only the analysis' anchor is kept: what was shown before it goes back to the decoder.
+        while self.pics.len() >= 2 && self.pics[1].ns <= ns {
+            self.pics.pop_front();
+            self.links.pop_front();
+        }
+        self.lock_shift = Some(self.path.hold_offset(ns));
+    }
     /// Waits for the engine being built and drops it: its thread holds the device.
     fn drop_building(&mut self) {
         if let Some((build, _)) = self.building.take() {
@@ -502,7 +531,12 @@ impl Interp {
         self.encoded_dump_tag = None;
         // Any refresh that does not show a built picture ends the run that may reuse one.
         let built_ago = self.built_ago.take().map(|n| n + 1);
-        if self.mode == Mode::Off || self.unavailable.is_some() {
+        self.lock_shift = None;
+        if self.mode == Mode::Off {
+            self.hold(ctx, media);
+            return (None, None, Kind::HoldOff);
+        }
+        if self.unavailable.is_some() {
             self.release();
             return (None, None, Kind::HoldOff);
         }

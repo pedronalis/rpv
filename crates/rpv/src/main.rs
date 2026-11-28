@@ -2102,8 +2102,9 @@ impl App {
             if let Some(source) = &media.current {
                 let interp_start = Instant::now();
                 let (between, canvas_synth, kind) = if !gpu.image_quality_enabled() {
-                    // Off for this device (the fallback): nothing calls `frame` again.
-                    self.interp.release();
+                    // Off for this device (the fallback): nothing calls `frame` again; the
+                    // camera lock still places the frame.
+                    self.interp.hold(gpu.video_context(), media);
                     (None, None, rpv::interp::Kind::HoldOff)
                 } else {
                     let ctx = gpu.video_context().cloned();
@@ -2131,6 +2132,7 @@ impl App {
                     picked
                 };
                 let dump_tag = self.interp.encoded_dump_tag.take();
+                gpu.lock_shift = self.interp.lock_shift;
                 if !held {
                     self.stats.count(kind, Instant::now(), gpu.neural_counts());
                 }
@@ -2744,6 +2746,7 @@ impl App {
                 window.set_cursor_visible(true);
             }
             let black = self.black.get_or_insert_with(black_frame);
+            gpu.lock_shift = None;
             gpu.draw_video(
                 black,
                 self.overlay.as_deref().map(|o| o.words.as_slice()),

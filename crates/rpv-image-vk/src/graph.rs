@@ -523,6 +523,36 @@ pub(crate) mod tests {
         }
     }
     #[test]
+    fn shifted_scale_tables_fit_the_room_kept_for_them() {
+        // The edge stage doubles the input: 3840 -> 2560 is a 1080p picture on a 1440p screen.
+        for (src, dst) in [
+            (3840, 2560),
+            (3840, 1440),
+            (2160, 1440),
+            (1920, 2560),
+            (96, 128),
+        ] {
+            for filter in [
+                Filter::Bilinear,
+                Filter::CatmullRom,
+                Filter::Lanczos3,
+                Filter::PolarCubic,
+            ] {
+                let room = scale_room(filter, src, dst).unwrap();
+                for shift in [-4.0, -1.75, -0.5, -0.125, 0.0, 0.375, 1.0, 2.5, 4.0] {
+                    let w =
+                        rpv_image::filter::weights(scale_filter(filter, src, dst), src, dst, shift)
+                            .unwrap();
+                    let len = filter_table(&w, 1.0).unwrap().len();
+                    assert!(
+                        len <= room,
+                        "{filter:?} {src}->{dst} shift {shift}: {len} > {room}"
+                    );
+                }
+            }
+        }
+    }
+    #[test]
     fn cropped_chroma_locations_cover_interior_rows_of_each_tile() {
         for location in [
             rpv_image::ChromaLocation::Left,

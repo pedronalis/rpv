@@ -714,6 +714,14 @@ impl Drop for SavedCanvas {
         }
     }
 }
+/// Says once when the camera lock asks to move the picture on an axis the scaler does not
+/// resample (shown at its own size there): that axis stays as drawn.
+fn lock_moved(moved: bool) {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    if !moved {
+        SAID.call_once(|| eprintln!("rpv: camera lock: an axis at its own size stays as drawn"));
+    }
+}
 #[derive(Default)]
 struct SavedSlot {
     canvas: Option<SavedCanvas>,
@@ -738,6 +746,7 @@ impl SavedSlot {
             && saved.metadata == candidate.metadata
             && saved.edge_upscale == candidate.edge_upscale
             && saved.upscaled_master == candidate.upscaled_master
+            && saved.shift == candidate.shift
     }
 }
 pub(super) struct Quality {
@@ -2602,6 +2611,7 @@ impl Gpu {
         )?;
         key.set_upscaled_master(self.quality_upscaled_master);
         key.restrict_gentle_cleanup(allow_gentle_cleanup);
+        key.shift = self.lock_shift.unwrap_or_default();
         if self.quality_edge_blocked == Some((key.settings.source.visible, key.settings.canvas)) {
             key.forbid_edge();
         }
@@ -2638,6 +2648,7 @@ impl Gpu {
         )?;
         key.set_upscaled_master(self.quality_upscaled_master);
         key.restrict_gentle_cleanup(allow_gentle_cleanup);
+        key.shift = self.lock_shift.unwrap_or_default();
         if self.quality_edge_blocked == Some((key.settings.source.visible, key.settings.canvas)) {
             key.forbid_edge();
         }
@@ -2927,6 +2938,7 @@ impl Gpu {
             if let Some(id) = adopt {
                 p.sliced_adopt(cb, id)?;
             }
+            lock_moved(p.record_shift(cb, key.shift)?);
             p.record_video(cb)?;
             self.record_copy_canvas(
                 cb,
@@ -3329,6 +3341,7 @@ impl Gpu {
                     if let Some(id) = adopt {
                         p.sliced_adopt(cb, id)?;
                     }
+                    lock_moved(p.record_shift(cb, key.shift)?);
                     p.record_video(cb)?;
                     if let Some(slot) = save_slot {
                         let q = self.quality.as_ref().unwrap();
@@ -3674,6 +3687,7 @@ impl Gpu {
                 if let Some(id) = adopt {
                     p.sliced_adopt(cb, id)?;
                 }
+                lock_moved(p.record_shift(cb, key_m.shift)?);
                 p.record_video(cb)?;
                 let q = self.quality.as_ref().unwrap();
                 let (linear, _, canvas) = q.pipeline.linear();
