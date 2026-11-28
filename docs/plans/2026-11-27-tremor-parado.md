@@ -51,9 +51,15 @@ player confirma o teste: Mushoku S01E03 por volta de 142–200 s, interpolação
   Completa 43, Estável 3, desligada 1; panorâmica 223/140 → 58/64 (sem regressão); nenhum
   "network off". Não fechou o portão original (degraus de grão > 0,2: 16/33/39 contra 0 na
   desligada): o resto cai na troca entre mostrar o quadro e inventar, e vai para a etapa 3, item 4. 🔍
-- [ ] 2. Medir de novo posição e grão, sem e com estabilizador, nos quatro modos: mushoku03-still e árvore,
+- [x] 2. Medir de novo posição e grão, sem e com estabilizador, nos quatro modos: mushoku03-still e árvore,
   mushoku-pan, Arslan 108,98–114,74 s, mushoku02-1022 27,36–29,36 s e mushoku02-120 12,26–13,2 s; refazer a previsão de piso
   (2,69 px, 5 pulos). Custo ~30 min de gravação no isolado.
+  Fechada (28/11, `rec12*`/`rec14*`, régua `sum16.py`/`ruler7.py`): na cena que flutua (7,2 s), sem
+  estabilizador 14,0–15,6 px de caminho e 26–39 pulos > 0,15 em todos os modos (desligada, imagem
+  desligada, Estável, Câmera, Completa); com o estabilizador antigo Estável 5,1 px/6, Câmera 9,6/13,
+  Completa 8,9/11. Árvore 20,7–24,1 px, Arslan parado 0,4–0,6 px/1 em todos; panorâmicas seguem o
+  caminho (mushoku-pan 61–83 px, sem perda). O grão é o da etapa 1. A previsão de piso com a trava
+  (2,69 px, 5 pulos) fica como alvo da 3.3, que mede a trava sem síntese nenhuma.
 - [ ] 3. A trava, dimensionada nos dados limpos, nos quatro modos. Herda o portão de grão da etapa 1
   (degraus > 0,2 perto de 0 em cada modo; hoje 16/33/39, cada um uma imagem de 60–100 ms sem restauração
   numa troca quadro ↔ inventada). Desenho: o deslocamento da trava é um parâmetro do desenho do quadro
