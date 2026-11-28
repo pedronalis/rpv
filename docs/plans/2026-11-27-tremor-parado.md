@@ -52,15 +52,30 @@ player confirma o teste: Mushoku S01E03 por volta de 142–200 s, interpolação
   "network off". Não fechou o portão original (degraus de grão > 0,2: 16/33/39 contra 0 na
   desligada): o resto cai na troca entre mostrar o quadro e inventar, e vai para a etapa 3, item 4. 🔍
 - [ ] 2. Medir de novo posição e grão, sem e com estabilizador, nos quatro modos: mushoku03-still e árvore,
-  mushoku-pan, Arslan 108,98–114,74 s, mushoku02 27,36–29,36 s e 12,26–13,2 s; refazer a previsão de piso
+  mushoku-pan, Arslan 108,98–114,74 s, mushoku02-1022 27,36–29,36 s e mushoku02-120 12,26–13,2 s; refazer a previsão de piso
   (2,69 px, 5 pulos). Custo ~30 min de gravação no isolado.
-- [ ] 3. A trava, dimensionada nos dados limpos: medir todos os quadros do arquivo; armar olhando adiante;
-  soltar no raio ou após 14 passos na mesma direção; um caminho só de desenho com a restauração dentro
-  (item 4: herda o portão de grão da etapa 1, degraus > 0,2 perto de 0 em cada modo; hoje 16/33/39,
-  cada um uma imagem de 60–100 ms sem restauração numa troca quadro ↔ inventada; a troca exige duas
-  restaurações prontas e o agendador guarda uma).
-  Levar a trava aos quatro modos. Prova: régua da etapa 2 por modo; cena parada sem pulo > 0,15 px e
-  panorâmica no caminho original. Cena escura (19,27 s) fica anotada como caso aberto.
+- [ ] 3. A trava, dimensionada nos dados limpos, nos quatro modos. Herda o portão de grão da etapa 1
+  (degraus > 0,2 perto de 0 em cada modo; hoje 16/33/39, cada um uma imagem de 60–100 ms sem restauração
+  numa troca quadro ↔ inventada). Desenho: o deslocamento da trava é um parâmetro do desenho do quadro
+  do arquivo (não é imagem nova nem passa pela síntese), aplicado dentro da única ampliação; a
+  restauração continua presa ao quadro do arquivo. Fatias:
+  - [ ] 3.1 Regra pura (substitui `stand()`): posição por quadro do arquivo (pares, repetições incluídas);
+    parado, armada (ARM 0,15), devolvendo (BLEED 0,5), livre (RELOCK 24); solta com quadro conhecido além
+    de R_OUT 1,8 ou 14 passos num sentido, 4 quadros adiante. Prova: `cargo test -p rpv` pela guarda
+    (~3 min, 4 núcleos) com os autotestes de `lock.py` e a mesma resposta de `ahead.py` numa cena.
+  - [ ] 3.2 Deslocamento dentro do escalador (tabela de pesos por deslocamento; com a etapa de borda, em
+    pixels da entrada dobrada); imagem desligada: desenho amostrado no lugar da cópia direta. Legenda e
+    OSD não se movem; borda descoberta decidida aqui. Prova: grão do despejo do motor deslocado 0–0,5 px,
+    degrau < 0,05 (simulado: 0,007).
+  - [ ] 3.3 Interpolação desligada: a medida roda sem interpolar; todo quadro mostrado (inclusive pausado)
+    leva o deslocamento dele. Prova: régua da etapa 2 em desligada (~15 min no isolado): cena parada sem
+    pulo > 0,15 px, panorâmica no caminho original, degraus de grão 0, nenhum "could not keep up".
+  - [ ] 3.4 Estável e Câmera: cena travada segura o quadro com o deslocamento, sem o teste `still`/`settled`
+    por par (a troca de tipo some). Prova: régua por modo (~20 min), sem restauração perto da desligada. 🔍
+  - [ ] 3.5 Completa: o deslocamento soma ao `shift` da síntese; régua de grão. Se não fechar, vale
+    "qualidade vence interpolação". Prova: régua (~10 min). 🔍
+  Casos abertos: elemento piscando puxa a medida (mushoku02-1022 27,36 s: a trava tem de cair para
+  "como desenhado"), cena escura (19,27 s).
 - [ ] 4. Voto cego (instalado contra novo, quadro inteiro e recorte 2–3x; cena que flutua, árvore,
   panorâmica, cena parada de verdade), instalação só depois do voto, a partir da base instalada
   (`318e88e`, `62736537…`), volta em `target/installed-before-estabiliza/`, avisar rpv-ed e rpv-e9.
@@ -86,5 +101,13 @@ player confirma o teste: Mushoku S01E03 por volta de 142–200 s, interpolação
 - Descartada (28/11): oferecer pelo tipo previsto da próxima imagem (`decide` adiante). Piorou:
   35 → 47 na cena que flutua, 58 → 77 na panorâmica; a decisão vira por 0,05 px (`SETTLED`) e a
   previsão erra. Patch guardado em `~/.cache/rpv-camera/stand/rejected-predictive-offer.patch`.
+- Tomada (28/11): deslocar dentro da ampliação. Simulado no quadro restaurado: deslocar a imagem pronta
+  custa 6–22% de grão no meio pixel (degrau 0,28–1,0, bilinear a Lanczos3); dentro do escalador, 0,2%
+  (degrau 0,007).
+- Tomada (28/11): a posição vem dos pares do motor, guardando também os das repetições (cada um medido
+  contra a última imagem mantida). Contra a verdade da fonte na cena que flutua: erro de quadro a
+  quadro mediana 0,019 px, máximo 0,089, deriva 0,36 px em 6,7 s. Medida nova dispensada.
+- Conferido (28/11): a regra de soltura, ajustada no Mushoku, não solta em falso em 12 cenas paradas
+  do Arslan (scan-all).
 - Descartada: refazer a corrida de uma imagem já na tela que perdeu o prazo (no caminho de imagem inventada
   ninguém a redesenha e a saída pronta travaria o agendador).
