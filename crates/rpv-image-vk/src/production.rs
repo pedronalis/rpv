@@ -11,6 +11,10 @@ const COMPRESSION_WORD: usize = 832;
 const GUARD_FLOOR: usize = 296;
 const ANIME_SOURCE_DETAIL: usize = 304;
 const ANIME_COMPRESSION: usize = 305;
+/// Camera-lock sampling shift of the scaler (two floats, scaler input pixels), in the same gap.
+const LOCK_SHIFT: usize = 306;
+/// The shift the separable scaler's tables were drawn for (host only, never read by a stage).
+const LOCK_TABLES: usize = 308;
 const GRAIN_PARAMS: usize = 840;
 const GRAIN_SCRATCH: usize = GRAIN_PARAMS + 180;
 pub(crate) fn parameter_count(extent: [u32; 2]) -> usize {
@@ -560,8 +564,17 @@ impl Pipeline {
         .iter()
         .enumerate()
         {
-            out.params[30 + index] = tables.len() as u32;
+            let start = tables.len();
+            out.params[30 + index] = start as u32;
             tables.extend(crate::graph::filter_table(w, out.plan.settings.antiring)?);
+            // The scaler's tables are redrawn when the camera lock moves the picture.
+            if index >= 2 {
+                let room = start + out.plan.scale_room(index - 2)?;
+                if tables.len() > room {
+                    return Err(Error::Invalid("production filter room"));
+                }
+                tables.resize(room, 0);
+            }
         }
         // Polar kernel knots, siting and tone-domain words; unused words stay zero.
         let plan = &out.plan;
@@ -1784,14 +1797,54 @@ impl Pipeline {
     /// # Safety
     /// `cb` is recording on the compute/graphics queue and `buffers[0]` outlives submission.
     pub unsafe fn record_dither_id(&mut self, cb: vk::CommandBuffer, id: u64) -> Result<()> {
+        unsafe { self.record_words(cb, 11, [id as u32, (id >> 32) as u32]) }
+    }
+    /// Move the picture by `shift` source pixels inside the scaler (the camera lock), inline on
+    /// the command buffer like [`Self::record_dither_id`]; it holds until the next call. Only the
+    /// scaler moves: subtitles and overlays are drawn after it.
+    /// # Safety
+    /// Same as [`Self::record_dither_id`].
+    pub unsafe fn record_shift(&mut self, cb: vk::CommandBuffer, shift: [f32; 2]) -> Result<()> {
+        if !shift.iter().all(|v| v.is_finite()) {
+            return Err(Error::Invalid("lock shift"));
+        }
+        let scaler = self.plan.scaler_source();
+        let visible = self.plan.settings().source.visible;
+        // The scaler samples where the picture comes from: against the move, in its input pixels.
+        // `+ 0.0` turns -0 into 0: no shift keeps the tables drawn for it.
+        let at = |i: usize| (-shift[i] * scaler[i] as f32 / visible[i] as f32 + 0.0).to_bits();
+        let words = [at(0), at(1)];
+        unsafe { self.record_words(cb, LOCK_SHIFT, words)? };
+        // The separable scaler takes the move in its weights: redraw both tables when it changes.
+        if self.plan.polar_scale() || self.params[LOCK_TABLES..LOCK_TABLES + 2] == words {
+            return Ok(());
+        }
+        let sampling = words.map(|w| f64::from(f32::from_bits(w)));
+        for (i, w) in self.plan.scale_weights(sampling)?.iter().enumerate() {
+            let table = crate::graph::filter_table(w, self.plan.settings.antiring)?;
+            if table.len() > self.plan.scale_room(i)? {
+                return Err(Error::Invalid("lock shift table"));
+            }
+            let start = self.params[32 + i] as u64 * 4;
+            unsafe { self.record_update(cb, 1, start, &bytemap(&table)) };
+        }
+        self.params[LOCK_TABLES..LOCK_TABLES + 2].copy_from_slice(&words);
+        Ok(())
+    }
+    unsafe fn record_words(
+        &mut self,
+        cb: vk::CommandBuffer,
+        at: usize,
+        words: [u32; 2],
+    ) -> Result<()> {
         self.owner.check()?;
-        let lo = id as u32;
-        let hi = (id >> 32) as u32;
-        self.params[11] = lo;
-        self.params[12] = hi;
-        let mut bytes = [0u8; 8];
-        bytes[..4].copy_from_slice(&lo.to_le_bytes());
-        bytes[4..].copy_from_slice(&hi.to_le_bytes());
+        self.params[at..at + 2].copy_from_slice(&words);
+        unsafe { self.record_update(cb, 0, (at * 4) as u64, &bytemap(&words)) };
+        Ok(())
+    }
+    /// Writes `bytes` at `offset` of buffer `index` inline on `cb`, between the reads before and
+    /// the compute reads after.
+    unsafe fn record_update(&self, cb: vk::CommandBuffer, index: usize, offset: u64, bytes: &[u8]) {
         let d = self.owner.device();
         unsafe {
             let before = [vk::MemoryBarrier2::default()
@@ -1800,7 +1853,11 @@ impl Pipeline {
                 .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
                 .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)];
             d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&before));
-            d.cmd_update_buffer(cb, self.buffers[0].handle, 11 * 4, &bytes);
+            // At most 65536 bytes per update.
+            for (k, chunk) in bytes.chunks(65536).enumerate() {
+                let at = offset + (k * 65536) as u64;
+                d.cmd_update_buffer(cb, self.buffers[index].handle, at, chunk);
+            }
             let after = [vk::MemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
                 .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
@@ -1808,7 +1865,6 @@ impl Pipeline {
                 .dst_access_mask(vk::AccessFlags2::SHADER_STORAGE_READ)];
             d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&after));
         }
-        Ok(())
     }
     /// Record the final transfer/quantization after target-linear overlays.
     /// # Safety

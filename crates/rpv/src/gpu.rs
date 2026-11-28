@@ -129,6 +129,9 @@ pub struct Gpu {
     /// For the next `draw_video` only: the picture is held (paused, past the preroll) and nothing
     /// the caller renders elsewhere is pending, so an unchanged picture is not presented again.
     pub hold_still: bool,
+    /// While the camera lock is on: the picture moved by this many source pixels, inside the
+    /// scaler (subtitles and the OSD stay put).
+    pub lock_shift: Option<[f32; 2]>,
     /// The last `draw_video` presented nothing: the screen already shows its picture.
     pub still: bool,
     /// The swapchain's images may not show the current picture (a new swapchain, an expose).
@@ -521,6 +524,7 @@ impl Gpu {
             subtitle_dropped_images: 0,
             overlay_dirty: true,
             hold_still: false,
+            lock_shift: None,
             still: false,
             must_present: true,
             osd_changed: true,

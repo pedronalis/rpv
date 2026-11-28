@@ -1416,3 +1416,121 @@ fn guided_chroma_matches_cpu_with_restored_pregrain_guide_and_flat_is_legacy_exa
     );
     assert_eq!(ctx.errors.load(Ordering::SeqCst), 0);
 }
+/// Draws `bytes` (8-bit NV12) with each camera-lock shift through one pipeline, as the player
+/// does frame after frame; returns the red channel of each canvas.
+fn draw_shifted(ctx: Arc<Device>, s: &Settings, bytes: &[u8], shifts: &[[f32; 2]]) -> Vec<Vec<u8>> {
+    let mut p = Pipeline::new(
+        ctx.clone(),
+        Plan::new(s.clone(), bytes.len() as u64).unwrap(),
+        bytes.len() as u64,
+    )
+    .unwrap();
+    let output = Buffer::new(ctx.clone(), u64::from(s.canvas[0] * s.canvas[1]) * 4);
+    unsafe {
+        p.prepare(Input::Cpu(bytes), 1).unwrap();
+        p.prepare_frame(Input::Retained, 1, None, 0.0, false)
+            .unwrap();
+        p.set_grain(false, None, false).unwrap();
+    }
+    shifts
+        .iter()
+        .map(|&shift| {
+            submit(&ctx, |cb| unsafe {
+                p.record_shift(cb, shift).unwrap();
+                p.record_video(cb).unwrap();
+                p.record_encode(cb).unwrap();
+                ctx.device.cmd_copy_image_to_buffer(
+                    cb,
+                    p.encoded().0,
+                    vk::ImageLayout::GENERAL,
+                    output.handle,
+                    &[vk::BufferImageCopy::default()
+                        .image_subresource(
+                            vk::ImageSubresourceLayers::default()
+                                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                                .layer_count(1),
+                        )
+                        .image_extent(vk::Extent3D {
+                            width: s.canvas[0],
+                            height: s.canvas[1],
+                            depth: 1,
+                        })],
+                );
+                ctx.device.cmd_pipeline_barrier2(
+                    cb,
+                    &vk::DependencyInfo::default().memory_barriers(&[vk::MemoryBarrier2::default(
+                    )
+                    .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                    .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+                    .dst_access_mask(vk::AccessFlags2::HOST_READ)]),
+                );
+            });
+            output.bytes().iter().step_by(4).copied().collect()
+        })
+        .collect()
+}
+/// The camera lock moves the picture inside the scaler, polar or separable: 3 source pixels are
+/// exactly 4 canvas pixels at 4:3, and a fractional move keeps the grain (no second resampling).
+#[test]
+#[ignore = "GPU proof; run only through placa.sh run"]
+fn lock_shift_moves_the_scaled_picture_and_keeps_its_grain() {
+    let Some(ctx) = guarded_device("lock_shift_moves_the_scaled_picture_and_keeps_its_grain")
+    else {
+        return;
+    };
+    for filter in [Filter::PolarCubic, Filter::Lanczos3] {
+        lock_shift_case(ctx.clone(), filter);
+    }
+}
+fn lock_shift_case(ctx: Arc<Device>, filter: Filter) {
+    let (src, out) = ([96u32, 54u32], [128u32, 72u32]);
+    let mut s = settings(src, 8, false);
+    (s.output, s.canvas, s.filter) = (out, out, filter);
+    // Grain: hashed luma over mid grey, flat chroma.
+    let mut bytes: Vec<u8> = (0..u64::from(src[0] * src[1]))
+        .map(|i| (96 + (i.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58) * 2) as u8)
+        .collect();
+    bytes.resize(bytes.len() * 3 / 2, 128);
+    let half = [0.0, 0.125, 0.25, 0.375, 0.5].map(|d| [d, d]);
+    let shifts: Vec<[f32; 2]> = [[3.0, 0.0], [0.0, 3.0]].into_iter().chain(half).collect();
+    let drawn = draw_shifted(ctx, &s, &bytes, &shifts);
+    let w = out[0] as usize;
+    let at = |c: &[u8], x: usize, y: usize| i32::from(c[y * w + x]);
+    let still = &drawn[2];
+    let mut worst = 0;
+    for y in 8..64 {
+        for x in 8..120 {
+            worst = worst
+                .max((at(&drawn[0], x, y) - at(still, x - 4, y)).abs())
+                .max((at(&drawn[1], x, y) - at(still, x, y - 4)).abs());
+        }
+    }
+    assert!(
+        worst <= 1,
+        "{filter:?}: 3 source pixels must move the canvas by 4: worst {worst}"
+    );
+    // Grain: deviation from the 3x3 mean, inside the edges.
+    let grain = |c: &[u8]| {
+        let mut sum = 0.0;
+        let mut n = 0.0;
+        for y in 8..64 {
+            for x in 8..120 {
+                let mean = (0..9)
+                    .map(|k| f64::from(at(c, x + k % 3 - 1, y + k / 3 - 1)))
+                    .sum::<f64>()
+                    / 9.0;
+                sum += (f64::from(at(c, x, y)) - mean).powi(2);
+                n += 1.0;
+            }
+        }
+        (sum / n).sqrt()
+    };
+    let base = grain(still);
+    let steps: Vec<f64> = drawn[2..].iter().map(|c| grain(c) / base - 1.0).collect();
+    eprintln!("{filter:?} lock shift grain {base:.3}, relative change at 0..0.5 px: {steps:?}");
+    assert!(
+        base > 4.0 && steps.iter().all(|d| d.abs() < 0.05),
+        "{filter:?}: {steps:?}"
+    );
+}

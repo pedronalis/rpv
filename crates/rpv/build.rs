@@ -13,6 +13,12 @@ fn main() {
             "subtitle-fragment",
         ),
         ("video", naga::ShaderStage::Compute, "main", "video"),
+        (
+            "video",
+            naga::ShaderStage::Compute,
+            "scaled",
+            "video-scaled",
+        ),
         ("osd", naga::ShaderStage::Vertex, "vertex", "osd-vertex"),
         (
             "osd",
