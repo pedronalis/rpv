@@ -85,8 +85,17 @@ player confirma o teste: Mushoku S01E03 por volta de 142–200 s, interpolação
     nenhum "could not keep up" nem aviso de eixo do mesmo tamanho. Imagem desligada: 15,6 → 8,9 px/15,
     toda a sobra nos primeiros ~1,7 s do plano, que caem nos ~6 s depois de abrir o arquivo (motor de
     análise ainda montando); daí em diante parado. Anotado, não segura (Pedro usa a imagem ligada).
-  - [ ] 3.4 Estável e Câmera: cena travada segura o quadro com o deslocamento, sem o teste `still`/`settled`
+  - [x] 3.4 Estável e Câmera: cena travada segura o quadro com o deslocamento, sem o teste `still`/`settled`
     por par (a troca de tipo some). Prova: régua por modo (~20 min), sem restauração perto da desligada. 🔍
+    Fechada (28/11, bin16 `90ee3478…` e, depois da revisão, bin17 `da05faeb…`; `rec16-*`, `rec17-camera`):
+    cena que flutua Estável 14,0 px/32 pulos → 4,7/0, Câmera 13,8/24 → 4,7/0 (maior passo 0,12), igual ao
+    piso da interpolação desligada; degraus de grão > 0,2 Câmera 16 → 1, Estável 1 → 1; imagens sem
+    restauração no plano Câmera 35 → 9–10, Estável 1 → 1; árvore, Arslan e panorâmicas sem perda.
+    Revisão: 6 achados importantes; corrigidos o par preso num eixo do tamanho próprio (volta à síntese),
+    a régua do segurar contra o deslocamento real do quadro, a tabela de um comando abandonado e a falha
+    da trava que desligava a interpolação; ficam anotados a perda do quadro salvo na troca segurar/construir
+    e a tabela do escalador separável refeita a cada quadro (nenhum "could not keep up" atribuível: os 3 de
+    `rec17` aparecem também sem a trava, telas apagadas).
   - [ ] 3.5 Completa: o deslocamento soma ao `shift` da síntese; régua de grão. Se não fechar, vale
     "qualidade vence interpolação". Prova: régua (~10 min). 🔍
   Casos abertos: elemento piscando puxa a medida (mushoku02-1022 27,36 s: a trava tem de cair para
