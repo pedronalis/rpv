@@ -392,9 +392,9 @@ fn source(frame: u32, p: vec2<f32>) -> vec3<f32> {
 // how far the picture is carried: the flow's disagreement times that distance is the position error,
 // so next to a real picture it is always used as is.
 fn synth_point(plane: u32, p: vec2<f32>) -> vec2<f32> {
- // Held: a where the camera's even path puts it, as the pairs around it are shown; in whole
- // pixels, so the picture stays the file's own pixels.
- if (held_pair()) { return sample(0u, plane, p - round(pc.nb[0].xy)); }
+ // Held: a exactly where the camera's even path puts it, as the pairs around it are shown; whole
+ // pixels jumped up to half a pixel off that path, a visible tremor on a standing camera.
+ if (held_pair()) { return sample(0u, plane, p - pc.nb[0].xy); }
  let near = select(0u, 1u, pc.alpha > 0.5);
  let first = source(near, p);
  // Held drawing: the picture the file shows at this instant, a, until b's own time.
@@ -752,7 +752,7 @@ fn synth_canvas(@builtin(global_invocation_id) id: vec3<u32>) {
  let p_src = p_out * to_src;
  var rgb: vec3<f32>;
  if (held_pair()) {
-  rgb = fetch_rgb(0u, local_px - vec2<i32>(round(pc.nb[0].xy * to_out)), origin, out_size);
+  rgb = sample_rgb(0u, p_out - pc.nb[0].xy * to_out, origin, out_size);
  } else {
   let near = select(0u, 1u, pc.alpha > 0.5);
   let first = source_delta(near, p_src);

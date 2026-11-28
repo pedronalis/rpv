@@ -1365,10 +1365,11 @@ fn a_pair_the_camera_does_not_explain_is_held() {
                     );
                 }
             }
-            // A held pair shows a where the camera's even path puts it, in whole pixels.
+            // A held pair shows a exactly where the camera's even path puts it: a whole-pixel
+            // offset copies a's pixels, a fractional one is not rounded to them.
             if walker {
                 let f = motion
-                    .synth(&pair, &a, &b, &a, &b, 0.5, [0.0; 2], [2.4, -3.4], false)
+                    .synth(&pair, &a, &b, &a, &b, 0.5, [0.0; 2], [2.0, -3.0], false)
                     .unwrap();
                 let ((_, got), (_, la)) = (luma(&f), luma(&a));
                 for y in 100..600 {
@@ -1376,6 +1377,10 @@ fn a_pair_the_camera_does_not_explain_is_held() {
                         assert_eq!(got[y * w + x], la[(y + 3) * w + x - 2], "ten={ten} at {x},{y}");
                     }
                 }
+                let f = motion
+                    .synth(&pair, &a, &b, &a, &b, 0.5, [0.0; 2], [2.4, -3.4], false)
+                    .unwrap();
+                assert_ne!(luma(&f).1, got, "ten={ten}: a fractional offset was rounded");
             }
         }
     }
