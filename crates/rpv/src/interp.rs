@@ -534,6 +534,14 @@ impl Interp {
             self.pics.pop_front();
             self.links.pop_front();
         }
+        // What is shown keeps its lock from now on: the frame on screen, and the next picture
+        // where in-betweens glide to it (Steady shows each frame alone: more is known by its turn).
+        self.path.settle(t_ns);
+        if self.mode != Mode::Steady
+            && let Some(b) = self.pics.get(1)
+        {
+            self.path.settle(b.ns);
+        }
         let choice = self.choose(t_ns);
         self.last_step = (0.0, [0.0; 2]);
         self.last_instant_ns = None;
@@ -710,7 +718,14 @@ impl Interp {
         self.pics
             .iter()
             .take(3)
-            .map(|p| (p.ns, p.frame.identity(), p.shown.as_ref().map(GpuFrame::identity), p.tried))
+            .map(|p| {
+                (
+                    p.ns,
+                    p.frame.identity(),
+                    p.shown.as_ref().map(GpuFrame::identity),
+                    p.tried,
+                )
+            })
             .collect()
     }
 
@@ -974,7 +989,7 @@ impl Interp {
                     d.pair(b.ns, &pair.stats);
                 }
                 match pair.stats.verdict() {
-                    PairVerdict::Duplicate => {}
+                    PairVerdict::Duplicate => self.path.push_repeat(b.ns, pair.stats.global),
                     PairVerdict::Motion => {
                         self.path.push(b.ns, Some(pair.stats.global));
                         self.links.push_back(Some(pair));

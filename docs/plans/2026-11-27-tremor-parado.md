@@ -59,14 +59,17 @@ player confirma o teste: Mushoku S01E03 por volta de 142–200 s, interpolação
   numa troca quadro ↔ inventada). Desenho: o deslocamento da trava é um parâmetro do desenho do quadro
   do arquivo (não é imagem nova nem passa pela síntese), aplicado dentro da única ampliação; a
   restauração continua presa ao quadro do arquivo. Fatias:
-  - [ ] 3.1 Regra pura (substitui `stand()`): posição por quadro do arquivo (pares, repetições incluídas);
+  - [x] 3.1 Regra pura (substitui `stand()`): posição por quadro do arquivo (pares, repetições incluídas);
     parado, armada (ARM 0,15), devolvendo (BLEED 0,5), livre (RELOCK 24); solta com quadro conhecido além
     de R_OUT 1,8 ou 14 passos num sentido, 4 quadros adiante. Prova: `cargo test -p rpv` pela guarda
     (~3 min, 4 núcleos) com os autotestes de `lock.py` e a mesma resposta de `ahead.py` numa cena.
-  - [ ] 3.2 Deslocamento dentro do escalador (tabela de pesos por deslocamento; com a etapa de borda, em
-    pixels da entrada dobrada); imagem desligada: desenho amostrado no lugar da cópia direta. Legenda e
-    OSD não se movem; borda descoberta decidida aqui. Prova: grão do despejo do motor deslocado 0–0,5 px,
-    degrau < 0,05 (simulado: 0,007).
+    Fechada (28/11): `cargo test -p rpv` verde pela guarda (528 testes), com a réplica quadro a quadro
+    de `lock.py` sobre os pares reais (`tests/fixtures/camera-lock.tsv`).
+  - [ ] 3.2 Deslocamento dentro do escalador, um caminho por vez, na ordem do uso do Pedro: polar (rede 1x,
+    1080 → 1440, o caso dele), separável (etapa de borda ou rede desligada: tabela de pesos refeita quando o
+    deslocamento muda, em pixels da entrada dobrada), imagem desligada (desenho amostrado no lugar da cópia
+    direta), tamanho igual (sem etapa de escala). Legenda e OSD não se movem; borda descoberta: repete a
+    borda presa. Prova: grão do despejo do motor deslocado 0–0,5 px, degrau < 0,05 (simulado: 0,007).
   - [ ] 3.3 Interpolação desligada: a medida roda sem interpolar; todo quadro mostrado (inclusive pausado)
     leva o deslocamento dele. Prova: régua da etapa 2 em desligada (~15 min no isolado): cena parada sem
     pulo > 0,15 px, panorâmica no caminho original, degraus de grão 0, nenhum "could not keep up".
@@ -109,5 +112,15 @@ player confirma o teste: Mushoku S01E03 por volta de 142–200 s, interpolação
   quadro mediana 0,019 px, máximo 0,089, deriva 0,36 px em 6,7 s. Medida nova dispensada.
 - Conferido (28/11): a regra de soltura, ajustada no Mushoku, não solta em falso em 12 cenas paradas
   do Arslan (scan-all).
+- Conferido (28/11): o motor decide com pouca visão adiante (fila de 6 quadros: 1 imagem distinta depois
+  da próxima em 80% das atualizações na cena que flutua, 96% na panorâmica). Na regra, 1 imagem adiante no
+  lugar de 4: nenhuma soltura falsa em 23 cenas paradas; espera na panorâmica lenta 0,50 → 0,63 s;
+  deslocamento devolvido até 1,63 px (era 1,09), sem passo contra a câmera. Aceito; Estável decide só o
+  quadro na tela (2 adiante).
+- Conferido (28/11): repetições do arquivo armam e seguram a trava como qualquer quadro. Réplica dos pares
+  do motor com as repetições: cenas paradas com maior passo mostrado 0,046 px (como desenhado: 0,81 px,
+  52 passos > 0,15), com 1 a 4 imagens adiante.
+- Provisório (3.1): o par parado de uma cena travada ainda vai pela síntese com deslocamento (`stands`);
+  a 3.4 tira esse caminho. Um dono por imagem: o deslocamento nunca soma duas vezes.
 - Descartada: refazer a corrida de uma imagem já na tela que perdeu o prazo (no caminho de imagem inventada
   ninguém a redesenha e a saída pronta travaria o agendador).

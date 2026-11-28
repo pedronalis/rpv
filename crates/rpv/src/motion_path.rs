@@ -14,18 +14,75 @@ const KEEP: usize = 24;
 const SHAKE_STEP: f64 = 0.25;
 /// A shot with fewer pictures than this is a flash or a cycle of drawings, not a camera move.
 const BRIEF: usize = 5;
-/// A camera that stands, both axes within this span (source pixels) over the shot's last second
-/// and the pictures known ahead, is shown at its median position: a float drawn over the whole
-/// picture (Mushoku Tensei 3, 1.2 px looped every 5.6 s) stops moving. Fully up to `STAND_FULL`,
-/// fading to nothing at `STAND_NONE`; a shake drawn over a moving camera is never standing.
-const STAND_FULL: f64 = 1.5;
-const STAND_NONE: f64 = 2.5;
-const STAND_BACK_NS: i64 = 1_000_000_000;
+/// The standing-camera lock: a still shot whose whole picture floats (Mushoku Tensei 3, 1.2 px
+/// looped every 5.6 s) is pinned where it was. Arms once a picture, or one known ahead, is this far
+/// (source pixels) from the shot's first picture: the measure's own noise never moves a still shot.
+const ARM: f64 = 0.15;
+/// Beyond this from the lock's position the camera travels: the lock lets go.
+const R_OUT: f64 = 1.8;
+/// After letting go, the offset is handed back at this share of each camera step.
+const BLEED: f64 = 0.5;
+/// Distinct pictures within `R_OUT / 2` of each other, offset handed back, before locking again.
+const RELOCK: usize = 24;
+/// Steps one way, up to a known distinct picture, that tell a slow pan from a float.
+const RUN: usize = 14;
+/// Distinct pictures known after one when its lock is decided, unless it is shown sooner.
+const AHEAD: usize = 4;
+/// Frames remembered for the lock: the run and the relock look this far back.
+const FRAMES: usize = 160;
 
 /// `RPV_STAND=0` leaves a standing camera as drawn.
-fn stand_on() -> bool {
+fn lock_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| !std::env::var_os("RPV_STAND").is_some_and(|v| v == "0"))
+}
+
+/// Where the lock stands at a frame of the file.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Hold {
+    /// Not yet past [`ARM`]: shown as drawn.
+    #[default]
+    Idle,
+    /// Pinned to the lock's position.
+    Locked,
+    /// Let go: the offset is being handed back.
+    HandBack,
+    /// Travelling: shown as drawn.
+    Free,
+}
+
+/// A frame of the file analysed: a distinct picture (`kept`) or a repeat measured against the
+/// newest one. `decided`: its lock and offset, final once set.
+#[derive(Clone, Copy, Debug)]
+struct Frame {
+    pts: i64,
+    pos: [f64; 2],
+    shot: u64,
+    kept: bool,
+    decided: Option<(Hold, [f64; 2])>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Lock {
+    shot: u64,
+    hold: Hold,
+    reference: [f64; 2],
+    /// The offset being handed back.
+    off: [f64; 2],
+    /// Time of the picture whose offset reached nothing: the relock counts from it.
+    free_since: i64,
+    /// Position and offset of the shot's previous frame decided: what is on screen before it.
+    last: Option<([f64; 2], [f64; 2])>,
+    /// Position of the shot's previous distinct picture: the camera step hands the offset back.
+    kept: [f64; 2],
+}
+
+fn sub(a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
+    [a[0] - b[0], a[1] - b[1]]
+}
+
+fn norm(v: [f64; 2]) -> f64 {
+    v[0].hypot(v[1])
 }
 
 #[derive(Default)]
@@ -33,11 +90,16 @@ pub struct CameraPath {
     /// Time, camera position and shot of each distinct picture.
     points: VecDeque<(i64, [f64; 2], u64)>,
     shot: u64,
+    /// Every frame analysed, repeats included, for the lock.
+    frames: VecDeque<Frame>,
+    lock: Lock,
 }
 
 impl CameraPath {
     pub fn reset(&mut self) {
         self.points.clear();
+        self.frames.clear();
+        self.lock = Lock::default();
     }
     /// A distinct picture at `pts_ns`; `step` is the camera motion from the previous one (source
     /// pixels), `None` after a cut or at the start: a new shot starts its own path.
@@ -60,6 +122,200 @@ impl CameraPath {
         while self.points.len() > KEEP {
             self.points.pop_front();
         }
+        let &(pts, pos, shot) = self.points.back().unwrap();
+        self.add(Frame {
+            pts,
+            pos,
+            shot,
+            kept: true,
+            decided: None,
+        });
+    }
+    /// A repeat at `pts_ns` of the newest distinct picture, `step` from it (source pixels): not a
+    /// picture of the path, yet shown, so the lock places it too.
+    pub fn push_repeat(&mut self, pts_ns: i64, step: [f32; 2]) {
+        let Some(&(t, p, shot)) = self.points.back() else {
+            return;
+        };
+        if pts_ns > t {
+            self.add(Frame {
+                pts: pts_ns,
+                pos: [p[0] + step[0] as f64, p[1] + step[1] as f64],
+                shot,
+                kept: false,
+                decided: None,
+            });
+        }
+    }
+    fn add(&mut self, frame: Frame) {
+        if self.frames.back().is_some_and(|f| frame.pts <= f.pts) {
+            self.frames.clear();
+            self.lock = Lock::default();
+        }
+        self.frames.push_back(frame);
+        // A frame is decided once [`AHEAD`] distinct pictures of its shot are known after it, or
+        // its shot has ended.
+        while let Some(k) = self.frames.iter().position(|f| f.decided.is_none()) {
+            let shot = self.frames[k].shot;
+            let after = || self.frames.iter().skip(k + 1);
+            if after().filter(|f| f.kept).count() < AHEAD && after().all(|f| f.shot == shot) {
+                break;
+            }
+            self.decide(k);
+        }
+        while self.frames.len() > FRAMES && self.frames[0].decided.is_some() {
+            self.frames.pop_front();
+        }
+    }
+    /// Decides every frame up to `pts_ns` with what is known now: a frame about to be shown keeps
+    /// its place from then on.
+    pub fn settle(&mut self, pts_ns: i64) {
+        while let Some(k) = self.frames.iter().position(|f| f.decided.is_none()) {
+            if self.frames[k].pts > pts_ns {
+                break;
+            }
+            self.decide(k);
+        }
+    }
+    /// The last frame known when frame `k` is decided: the [`AHEAD`]-th distinct picture of its
+    /// shot after it, or the shot's last frame known.
+    fn known(&self, k: usize) -> usize {
+        let shot = self.frames[k].shot;
+        let (mut kept, mut j) = (0, k);
+        for (i, f) in self.frames.iter().enumerate().skip(k + 1) {
+            if f.shot != shot || kept == AHEAD {
+                break;
+            }
+            j = i;
+            kept += usize::from(f.kept);
+        }
+        j
+    }
+    /// Whether the [`RUN`] steps between distinct pictures up to frame `e` all go one way.
+    fn runs(&self, e: usize) -> bool {
+        let shot = self.frames[e].shot;
+        let p: Vec<[f64; 2]> = self
+            .frames
+            .range(..=e)
+            .rev()
+            .take_while(|f| f.shot == shot)
+            .filter(|f| f.kept)
+            .take(RUN + 1)
+            .map(|f| f.pos)
+            .collect();
+        if p.len() <= RUN {
+            return false;
+        }
+        // Newest first: the net travel from the oldest.
+        let net = sub(p[0], p[RUN]);
+        let m = norm(net);
+        m > 1e-9
+            && p.windows(2).all(|w| {
+                let d = sub(w[0], w[1]);
+                (d[0] * net[0] + d[1] * net[1]) / m > 0.0
+            })
+    }
+    /// The lock at frame `k`, every frame before it decided (Fable's rule, release on a run). A
+    /// repeat is a frame like any other, except that only distinct pictures count as camera steps:
+    /// for the run, the hand-back and the relock.
+    fn decide(&mut self, k: usize) {
+        let f = self.frames[k];
+        let mut l = self.lock;
+        let same = l.last.is_some() && l.shot == f.shot;
+        if !lock_on() || !same && !f.kept {
+            self.frames[k].decided = Some((Hold::Idle, [0.0; 2]));
+            return;
+        }
+        if !same {
+            self.lock = Lock {
+                shot: f.shot,
+                reference: f.pos,
+                last: Some((f.pos, [0.0; 2])),
+                kept: f.pos,
+                ..Lock::default()
+            };
+            self.frames[k].decided = Some((Hold::Idle, [0.0; 2]));
+            return;
+        }
+        let (last_pos, last_off) = l.last.unwrap();
+        let j = self.known(k);
+        // Whether a frame known from `k` on is `r` or more (`over`: past `r`) from `at`.
+        let reaches = |at: [f64; 2], r: f64, over: bool| {
+            self.frames.range(k..=j).any(|g| {
+                let d = norm(sub(g.pos, at));
+                if over { d > r } else { d >= r }
+            })
+        };
+        let mut off = [0.0; 2];
+        if l.hold == Hold::Idle && reaches(l.reference, ARM, false) {
+            // Hold what is on screen: arming adds no step.
+            l.hold = Hold::Locked;
+            l.reference = last_pos;
+        }
+        if l.hold == Hold::Locked {
+            let go = reaches(l.reference, R_OUT, true)
+                || (k..=j).any(|e| self.frames[e].kept && self.runs(e));
+            if go {
+                l.hold = Hold::HandBack;
+                l.off = last_off;
+            } else {
+                off = sub(l.reference, f.pos);
+            }
+        }
+        if l.hold == Hold::HandBack {
+            if f.kept {
+                let step = norm(sub(f.pos, l.kept));
+                let m = norm(l.off);
+                let keep = if m > 1e-9 {
+                    (1.0 - BLEED * step / m).max(0.0)
+                } else {
+                    0.0
+                };
+                l.off = [l.off[0] * keep, l.off[1] * keep];
+                if norm(l.off) < 1e-3 {
+                    l.off = [0.0; 2];
+                    l.hold = Hold::Free;
+                    l.free_since = f.pts;
+                }
+            }
+            off = l.off;
+        } else if l.hold == Hold::Free && f.kept {
+            let near: Vec<[f64; 2]> = self
+                .frames
+                .range(..=k)
+                .rev()
+                .take_while(|g| g.shot == f.shot && g.pts >= l.free_since)
+                .filter(|g| g.kept)
+                .take(RELOCK)
+                .map(|g| g.pos)
+                .collect();
+            let span = |i: usize| {
+                let lo = near.iter().map(|p| p[i]).fold(f64::INFINITY, f64::min);
+                near.iter().map(|p| p[i]).fold(f64::NEG_INFINITY, f64::max) - lo
+            };
+            if near.len() == RELOCK && span(0).hypot(span(1)) < R_OUT / 2.0 {
+                l.hold = Hold::Locked;
+                l.reference = f.pos;
+            }
+        }
+        l.last = Some((f.pos, off));
+        if f.kept {
+            l.kept = f.pos;
+        }
+        self.lock = l;
+        self.frames[k].decided = Some((l.hold, off));
+    }
+    fn decided(&self, pts_ns: i64) -> Option<(Hold, [f64; 2])> {
+        self.frames
+            .iter()
+            .rfind(|f| f.pts == pts_ns)
+            .and_then(|f| f.decided)
+    }
+    /// How far the lock moves the frame of the file at `pts_ns` (source pixels); zero for a frame
+    /// not decided.
+    pub fn offset(&self, pts_ns: i64) -> [f32; 2] {
+        let o = self.decided(pts_ns).map_or([0.0; 2], |(_, o)| o);
+        [o[0] as f32, o[1] as f32]
     }
     /// Whether the shot of the picture at `a_pts` is known to have ended with fewer than [`BRIEF`]
     /// pictures (drawings swapped every few pictures over a moving camera): gliding between some of
@@ -71,35 +327,11 @@ impl CameraPath {
         let ended = self.points.back().is_some_and(|p| p.2 != shot);
         ended && self.points.iter().filter(|p| p.2 == shot).count() < BRIEF
     }
-    /// How much the camera of `shot` stands around the picture at `a_pts` (1 fully, 0 not) and its
-    /// median position there. Judged at the picture, so it holds for the whole pair.
-    fn stand(&self, shot: u64, a_pts: i64) -> (f64, [f64; 2]) {
-        let near: Vec<[f64; 2]> = self
-            .points
-            .iter()
-            .filter(|(p, _, s)| *s == shot && *p >= a_pts - STAND_BACK_NS)
-            .map(|p| p.1)
-            .collect();
-        if near.len() < 3 || !stand_on() {
-            return (0.0, [0.0; 2]);
-        }
-        let (mut span, mut centre) = (0.0f64, [0.0; 2]);
-        for (k, c) in centre.iter_mut().enumerate() {
-            let mut v: Vec<f64> = near.iter().map(|p| p[k]).collect();
-            v.sort_by(f64::total_cmp);
-            span = span.max(v[v.len() - 1] - v[0]);
-            *c = (v[(v.len() - 1) / 2] + v[v.len() / 2]) / 2.0;
-        }
-        let weight = (STAND_NONE - span) / (STAND_NONE - STAND_FULL);
-        (weight.clamp(0.0, 1.0), centre)
-    }
-    /// Whether the camera of the picture at `a_pts` stands at all: its pictures are moved onto one
-    /// position, so even a still pair may be shown moved.
+    /// Whether the lock holds the camera of the picture at `a_pts` (pinned or handing back): its
+    /// pictures are moved, so even a still pair may be shown moved.
     pub fn stands(&self, a_pts: i64) -> bool {
-        self.points
-            .iter()
-            .find(|p| p.0 == a_pts)
-            .is_some_and(|&(_, _, shot)| self.stand(shot, a_pts).0 > 0.0)
+        self.decided(a_pts)
+            .is_some_and(|(h, _)| matches!(h, Hold::Locked | Hold::HandBack))
     }
     /// How far the even path is from the file-time position at `t_ns`, between the distinct pictures
     /// `a_pts` and `b_pts` (source pixels). Zero when either picture is not on the path.
@@ -212,12 +444,15 @@ impl CameraPath {
             let step = pb[k] - pa[k];
             out[k] = (if alpha > 0.5 { 1.0 - alpha } else { -alpha } * step) as f32;
         }
-        // A standing camera: the picture on the shot's one position, past the step limit and the
-        // shake rule (both judge a moving camera).
-        let (weight, centre) = self.stand(shot, a_pts);
-        if weight > 0.0 {
+        // The lock, past the step limit and the shake rule (both judge a moving camera): pinned
+        // on both sides, the picture is on the lock's position alone.
+        // A `b` not decided yet is not shown (Steady shows `a` alone): it takes `a`'s lock.
+        if let Some((ha, oa)) = self.decided(a_pts) {
+            let (hb, ob) = self.decided(b_pts).unwrap_or((ha, oa));
+            let both = ha == Hold::Locked && hb == Hold::Locked;
             for (k, o) in out.iter_mut().enumerate() {
-                *o = (weight * (centre[k] - file[k]) + (1.0 - weight) * f64::from(*o)) as f32;
+                let lock = (1.0 - alpha) * oa[k] + alpha * ob[k];
+                *o = (lock + if both { 0.0 } else { f64::from(*o) }) as f32;
             }
         }
         out
@@ -249,6 +484,8 @@ mod tests {
                 path.push(pushed as i64 * STEP, Some([0.0, steps[pushed - 1]]));
             }
             let (a, b) = (k as i64 * STEP, (k as i64 + 1) * STEP);
+            // As the player: the pair shown keeps its lock.
+            path.settle(b);
             let alpha = (t - a) as f64 / STEP as f64;
             let file = pos[k] + alpha * (pos[k + 1] - pos[k]);
             out.push(file + path.shift(a, b, t, true)[1] as f64);
@@ -414,6 +651,128 @@ mod tests {
         let p = shown(&[0.05; 72]);
         assert!(p.windows(2).all(|w| w[1] >= w[0] - 1e-4));
         assert!(p[p.len() - 1] - p[0] > 2.0, "{:.2}", p[p.len() - 1] - p[0]);
+    }
+
+    /// The lock over the distinct pictures of one shot (positions from its first), then a cut so
+    /// the last ones are decided too: (state, offset) per picture.
+    fn locked(q: &[[f64; 2]]) -> Vec<(Hold, [f64; 2])> {
+        let mut path = CameraPath::default();
+        path.push(0, None);
+        for k in 1..q.len() {
+            let step = sub(q[k], q[k - 1]);
+            path.push(k as i64 * STEP, Some([step[0] as f32, step[1] as f32]));
+        }
+        path.push(q.len() as i64 * STEP, None);
+        (0..q.len())
+            .map(|k| path.decided(k as i64 * STEP).unwrap())
+            .collect()
+    }
+
+    /// Fable's rule (`ahead.py`, release on a run, four pictures ahead, armed ahead) on three real
+    /// shots: a float that stays pinned, a slow pan let go and handed back, and a lock again.
+    #[test]
+    fn the_lock_answers_like_the_reference_rule_on_real_shots() {
+        let rows: Vec<Vec<&str>> = include_str!("../tests/fixtures/camera-lock.tsv")
+            .lines()
+            .filter(|l| !l.starts_with('#'))
+            .map(|l| l.split('\t').collect())
+            .collect();
+        let num = |r: &[&str], i: usize| r[i].parse::<f64>().unwrap();
+        let mut shots: Vec<&str> = rows.iter().map(|r| r[0]).collect();
+        shots.dedup();
+        assert_eq!(shots, ["float", "slow-pan", "relock"]);
+        for shot in shots {
+            let rows: Vec<_> = rows.iter().filter(|r| r[0] == shot).collect();
+            let q: Vec<[f64; 2]> = rows.iter().map(|r| [num(r, 1), num(r, 2)]).collect();
+            for (k, ((hold, off), r)) in locked(&q).into_iter().zip(&rows).enumerate() {
+                let state = [Hold::Idle, Hold::Locked, Hold::HandBack, Hold::Free]
+                    [r[5].parse::<usize>().unwrap()];
+                assert_eq!(hold, state, "{shot} picture {k}");
+                let want = [num(r, 3), num(r, 4)];
+                assert!(
+                    norm(sub(off, want)) < 1e-4,
+                    "{shot} picture {k}: {off:?}, want {want:?}"
+                );
+            }
+        }
+    }
+
+    /// `lock.py`'s own checks.
+    #[test]
+    fn noise_never_moves_a_float_is_cancelled_and_a_pan_is_handed_back_evenly() {
+        let still: Vec<[f64; 2]> = (0..50).map(|k| [0.0, 0.02 * f64::from(k).sin()]).collect();
+        assert!(locked(&still).iter().all(|(_, o)| *o == [0.0; 2]));
+        let float: Vec<[f64; 2]> = (0..60)
+            .map(|k| [0.0, 0.6 * (f64::from(k) / 4.0).sin()])
+            .collect();
+        let lock = locked(&float);
+        let shown: Vec<[f64; 2]> = (0..60)
+            .filter(|&k| lock[k].0 == Hold::Locked)
+            .map(|k| [float[k][0] + lock[k].1[0], float[k][1] + lock[k].1[1]])
+            .collect();
+        assert!(shown.len() > 50);
+        // The positions are sums of `f32` steps.
+        assert!(
+            shown
+                .iter()
+                .all(|p| norm(sub(*p, shown[0])) < 1e-5 && norm(*p) < ARM)
+        );
+        let pan: Vec<[f64; 2]> = (0..120).map(|k| [0.14 * f64::from(k), 0.0]).collect();
+        let shown: Vec<f64> = locked(&pan)
+            .iter()
+            .zip(&pan)
+            .map(|((_, o), p)| p[0] + o[0])
+            .collect();
+        assert!(
+            shown
+                .windows(2)
+                .all(|w| w[1] - w[0] >= -1e-6 && w[1] - w[0] <= 0.14 * (1.0 + BLEED) + 1e-6)
+        );
+        assert!((shown[119] - pan[119][0]).abs() < 1e-3);
+    }
+
+    /// A repeat of the file (the drawing held for two frames) is shown where the lock holds the
+    /// shot, by its own measured place; a frame shown before four pictures are known after it keeps
+    /// the place it had when shown.
+    #[test]
+    fn repeats_are_pinned_and_a_frame_shown_early_keeps_its_place() {
+        let mut path = CameraPath::default();
+        path.push(0, None);
+        path.push(2 * STEP, Some([0.0, 0.4]));
+        path.push_repeat(3 * STEP, [0.0, 0.1]);
+        // Shown now: one picture known after the repeat.
+        path.settle(3 * STEP);
+        let kept = path.decided(2 * STEP).unwrap();
+        assert!(
+            kept.0 == Hold::Locked && norm(sub(kept.1, [0.0, -0.4])) < 1e-6,
+            "{kept:?}"
+        );
+        let repeat = path.decided(3 * STEP).unwrap();
+        assert!(
+            repeat.0 == Hold::Locked && norm(sub(repeat.1, [0.0, -0.5])) < 1e-6,
+            "{repeat:?}"
+        );
+        for k in 2..8 {
+            path.push(2 * k * STEP, Some([0.0, 0.0]));
+        }
+        assert_eq!(path.decided(3 * STEP), Some(repeat));
+        // The camera leaves: once handed back, a repeat is shown as drawn.
+        for k in 8..40 {
+            path.push(2 * k * STEP, Some([3.0, 0.0]));
+        }
+        path.push_repeat(79 * STEP, [0.05, 0.0]);
+        path.push(80 * STEP, None);
+        assert_eq!(path.decided(79 * STEP), Some((Hold::Free, [0.0; 2])));
+        // A repeat that drifts arms the lock, held where the picture before it was shown.
+        let mut path = CameraPath::default();
+        path.push(0, None);
+        path.push_repeat(STEP, [0.0, 0.2]);
+        path.settle(STEP);
+        let repeat = path.decided(STEP).unwrap();
+        assert!(
+            repeat.0 == Hold::Locked && norm(sub(repeat.1, [0.0, -0.2])) < 1e-6,
+            "{repeat:?}"
+        );
     }
 
     #[test]
