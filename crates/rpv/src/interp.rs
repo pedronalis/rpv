@@ -296,6 +296,9 @@ pub struct Interp {
     /// The engine could not start on this device or failed, with its error; holds until the
     /// next file.
     pub unavailable: Option<String>,
+    /// `unavailable` came from the lock alone (interpolation off): a mode that interpolates tries
+    /// the engine again instead of inheriting it.
+    lock_failed: bool,
     /// Distinct pictures in time order; `links[i]` is the pair from `pics[i]` to `pics[i + 1]`,
     /// `None` across a cut.
     pics: VecDeque<Pic>,
@@ -421,6 +424,7 @@ impl Interp {
         if let Err(e) = self.pump(ctx, media) {
             eprintln!("rpv: trava da câmera desligada: {e}");
             self.unavailable = Some(e.to_string());
+            self.lock_failed = true;
             self.motion = None;
             self.reset();
             return;
@@ -535,6 +539,9 @@ impl Interp {
         if self.mode == Mode::Off {
             self.hold(ctx, media);
             return (None, None, Kind::HoldOff);
+        }
+        if std::mem::take(&mut self.lock_failed) {
+            self.unavailable = None;
         }
         if self.unavailable.is_some() {
             self.release();
@@ -1408,19 +1415,20 @@ fn decide(
     };
     // A pinned shot is the file's own frame, moved onto the lock by the scaler
     // (`Interp::lock_shift`): nothing is built, so nothing can step between built and drawn.
-    if mode != Mode::All && path.pinned(a, Some(b)) {
+    // A scaler that cannot move it (an axis at its own size) leaves the shot to the synthesis.
+    if mode != Mode::All && crate::motion_path::scaler_moves() && path.pinned(a, Some(b)) {
         return Choice::Hold(Kind::Source);
     }
     // Drawn pictures keep a shake as drawn; filmed ones (all) have it evened with the camera.
     let keep_shake = mode != Mode::All;
     let still = |v: [f32; 2]| v[0].hypot(v[1]) < STILL;
-    // A held frame is already on the lock's share of the shift (all holds it as drawn): only the
-    // rest tells a built picture from the held one.
-    let rest = |v: [f32; 2], t: i64| {
+    // A held frame is drawn on its own lock offset (all holds it as drawn): only the rest tells a
+    // built picture from the held one.
+    let rest = |v: [f32; 2]| {
         if mode == Mode::All {
             return v;
         }
-        let l = path.lock_share(a, b, t);
+        let l = path.offset(a);
         [v[0] - l[0], v[1] - l[1]]
     };
     // A standing camera moves even a still pair onto its one position: only a correction too small
@@ -1429,7 +1437,7 @@ fn decide(
     let settled = |v: [f32; 2]| v[0].hypot(v[1]) < if stands { SETTLED } else { STILL };
     if b - a > GAP_NS {
         let shift = path.shift(a, b, a, keep_shake);
-        if stands && !path.brief(a) && !settled(rest(shift, a)) {
+        if stands && !path.brief(a) && !settled(rest(shift)) {
             return Choice::Between { alpha: 0.0, shift };
         }
         return Choice::Hold(Kind::HoldGap);
@@ -1442,12 +1450,12 @@ fn decide(
     if mode == Mode::Steady {
         // The picture at its own instant, moved to where the even path is then.
         let shift = path.shift(a, b, a, keep_shake);
-        if still(global) && settled(rest(shift, a)) {
+        if still(global) && settled(rest(shift)) {
             return Choice::Hold(Kind::Source);
         }
         return Choice::Between { alpha: 0.0, shift };
     }
-    if mode == Mode::Camera && still(global) && settled(rest(shift, t_ns)) {
+    if mode == Mode::Camera && still(global) && settled(rest(shift)) {
         return Choice::Hold(Kind::Source);
     }
     let alpha = (t_ns - a) as f64 / (b - a) as f64;
@@ -1735,7 +1743,7 @@ mod tests {
                             let span = Some((a, b, steps[j + 1].1));
                             // The hand-back cancelling the even path: the whole shift looks
                             // settled, yet a held frame would sit the lock's share away.
-                            let (sh, l) = (p.shift(a, b, t, true), p.lock_share(a, b, t));
+                            let (sh, l) = (p.shift(a, b, t, true), p.offset(a));
                             let g = steps[j + 1].1.unwrap_or_default();
                             if p.stands(a)
                                 && g[0].hypot(g[1]) < STILL

@@ -37,6 +37,16 @@ pub(crate) fn lock_on() -> bool {
     *ON.get_or_init(|| !std::env::var_os("RPV_STAND").is_some_and(|v| v == "0"))
 }
 
+/// Whether the scaler moved the last nonzero lock shift it was given: a pinned shot is held on
+/// the lock only then (one player per process).
+static SCALER_MOVES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+pub fn scaler_moves() -> bool {
+    SCALER_MOVES.load(std::sync::atomic::Ordering::Relaxed)
+}
+pub fn set_scaler_moves(moves: bool) {
+    SCALER_MOVES.store(moves, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Where the lock stands at a frame of the file.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Hold {
@@ -349,17 +359,6 @@ impl CameraPath {
             && b_pts
                 .and_then(|b| self.decided(b))
                 .is_none_or(|(h, _)| h == Hold::Locked)
-    }
-    /// The lock's share of [`Self::shift`] at `t_ns` between `a_pts` and `b_pts`: what a held frame
-    /// is moved by, so the rest is what only a built picture adds.
-    pub fn lock_share(&self, a_pts: i64, b_pts: i64, t_ns: i64) -> [f32; 2] {
-        let Some((ha, oa)) = self.decided(a_pts) else {
-            return [0.0; 2];
-        };
-        let (_, ob) = self.decided(b_pts).unwrap_or((ha, oa));
-        let alpha = ((t_ns - a_pts) as f64 / (b_pts - a_pts).max(1) as f64).clamp(0.0, 1.0);
-        let alpha = (alpha * 4096.0).round() / 4096.0;
-        [0, 1].map(|k| ((1.0 - alpha) * oa[k] + alpha * ob[k]) as f32)
     }
     /// Whether the lock holds the camera of the picture at `a_pts` (pinned or handing back): its
     /// pictures are moved, so even a still pair may be shown moved.

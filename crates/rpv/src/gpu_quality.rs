@@ -716,8 +716,11 @@ impl Drop for SavedCanvas {
 }
 /// Says once when the camera lock asks to move the picture on an axis the scaler does not
 /// resample (shown at its own size there): that axis stays as drawn.
-fn lock_moved(moved: bool) {
+fn lock_moved(shift: [f32; 2], moved: bool) {
     static SAID: std::sync::Once = std::sync::Once::new();
+    if shift != [0.0; 2] {
+        rpv::motion_path::set_scaler_moves(moved);
+    }
     if !moved {
         SAID.call_once(|| eprintln!("rpv: camera lock: an axis at its own size stays as drawn"));
     }
@@ -2938,7 +2941,7 @@ impl Gpu {
             if let Some(id) = adopt {
                 p.sliced_adopt(cb, id)?;
             }
-            lock_moved(p.record_shift(cb, key.shift)?);
+            lock_moved(key.shift, p.record_shift(cb, key.shift)?);
             p.record_video(cb)?;
             self.record_copy_canvas(
                 cb,
@@ -3341,7 +3344,7 @@ impl Gpu {
                     if let Some(id) = adopt {
                         p.sliced_adopt(cb, id)?;
                     }
-                    lock_moved(p.record_shift(cb, key.shift)?);
+                    lock_moved(key.shift, p.record_shift(cb, key.shift)?);
                     p.record_video(cb)?;
                     if let Some(slot) = save_slot {
                         let q = self.quality.as_ref().unwrap();
@@ -3687,7 +3690,7 @@ impl Gpu {
                 if let Some(id) = adopt {
                     p.sliced_adopt(cb, id)?;
                 }
-                lock_moved(p.record_shift(cb, key_m.shift)?);
+                lock_moved(key_m.shift, p.record_shift(cb, key_m.shift)?);
                 p.record_video(cb)?;
                 let q = self.quality.as_ref().unwrap();
                 let (linear, _, canvas) = q.pipeline.linear();

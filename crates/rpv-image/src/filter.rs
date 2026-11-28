@@ -58,9 +58,6 @@ pub struct Weights {
     pub rows: Vec<Row>,
     antiring_enabled: bool,
 }
-/// Pixel-center coordinates: (out + .5) * source / target - .5 + offset.
-/// Offset is in SOURCE sample units; crop and chroma siting must use that unit.
-/// Clamp extension is folded into unique taps, including extreme reductions.
 /// Kernel scale and radius in source samples of a separable resampling.
 fn reach(filter: Filter, source_len: u32, target_len: u32) -> Result<(f64, f64)> {
     let scale = (source_len as f64 / target_len as f64).max(1.0);
@@ -76,6 +73,9 @@ fn reach(filter: Filter, source_len: u32, target_len: u32) -> Result<(f64, f64)>
 pub fn taps_bound(filter: Filter, source_len: u32, target_len: u32) -> Result<usize> {
     Ok((2.0 * reach(filter, source_len.max(1), target_len.max(1))?.1).ceil() as usize + 2)
 }
+/// Pixel-center coordinates: (out + .5) * source / target - .5 + offset.
+/// Offset is in SOURCE sample units; crop and chroma siting must use that unit.
+/// Clamp extension is folded into unique taps, including extreme reductions.
 pub fn weights(filter: Filter, source_len: u32, target_len: u32, offset: f64) -> Result<Weights> {
     if source_len == 0 || target_len == 0 || !offset.is_finite() {
         return Err(Error::Invalid("dimensions/offset"));

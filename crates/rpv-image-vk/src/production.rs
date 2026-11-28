@@ -1835,6 +1835,12 @@ impl Pipeline {
         self.params[LOCK_TABLES..LOCK_TABLES + 2].copy_from_slice(&words);
         Ok(moved)
     }
+    /// The command buffer that recorded [`Self::record_shift`] was abandoned: its tables never
+    /// reached the GPU, so the next shift uploads them whatever it is.
+    pub fn forget_shift(&mut self) {
+        // NaN bits: never the words of a finite shift.
+        self.params[LOCK_TABLES..LOCK_TABLES + 2].fill(u32::MAX);
+    }
     unsafe fn record_words(
         &mut self,
         cb: vk::CommandBuffer,

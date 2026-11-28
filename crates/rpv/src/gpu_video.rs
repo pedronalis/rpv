@@ -483,7 +483,13 @@ impl Gpu {
         let hold = std::mem::take(&mut self.hold_still);
         self.still = false;
         if self.quality_enabled {
-            return self.draw_quality(frame, synth, overlay, allow_gentle_cleanup, hold);
+            let drawn = self.draw_quality(frame, synth, overlay, allow_gentle_cleanup, hold);
+            if drawn.is_err()
+                && let Some(q) = self.quality.as_mut()
+            {
+                q.pipeline.forget_shift();
+            }
+            return drawn;
         }
         // Retained leases, descriptors and uploads can change only after all graphics readers finish.
         unsafe {
