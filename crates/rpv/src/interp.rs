@@ -705,6 +705,15 @@ impl Interp {
         }
     }
 
+    /// Proof trace (`RPV_RIFE2X_TRACE`): the first three pictures as (ns, raw id, blend id, tried).
+    pub fn pics_trace(&self) -> Vec<(i64, u64, Option<u64>, bool)> {
+        self.pics
+            .iter()
+            .take(3)
+            .map(|p| (p.ns, p.frame.identity(), p.shown.as_ref().map(GpuFrame::identity), p.tried))
+            .collect()
+    }
+
     pub fn encoded_dump_dir(&self) -> Option<&std::path::Path> {
         self.encoded_dump.as_ref().map(|d| d.dir.as_path())
     }
