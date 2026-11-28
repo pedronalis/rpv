@@ -931,7 +931,8 @@ impl Interp {
         // Every picture up to the instant was measured a repeat of the newest distinct one: the
         // one in analysis, if any, comes later.
         let repeats = !self.pics.is_empty() && self.flight.as_ref().is_none_or(|f| f.ns > t_ns);
-        decide(self.mode, &self.path, span, repeats, t_ns)
+        let moves = crate::motion_path::scaler_moves();
+        decide(self.mode, &self.path, span, repeats, t_ns, moves)
     }
 
     /// Builds the blend of one picture, the first waiting for it (see [`blend_target`]): camera
@@ -1398,6 +1399,7 @@ fn decide(
     span: Option<(i64, i64, Option<[f32; 2]>)>,
     repeats: bool,
     t_ns: i64,
+    scaler_moves: bool,
 ) -> Choice {
     let Some((a, b, link)) = span else {
         return Choice::Hold(if repeats {
@@ -1415,15 +1417,18 @@ fn decide(
     // A pinned shot is the file's own frame, moved onto the lock by the scaler
     // (`Interp::lock_shift`): nothing is built, so nothing can step between built and drawn.
     // A scaler that cannot move it (an axis at its own size) leaves the shot to the synthesis.
-    if mode != Mode::All && crate::motion_path::scaler_moves() && path.pinned(a, Some(b)) {
+    if mode != Mode::All && scaler_moves && path.pinned(a, Some(b)) {
         return Choice::Hold(Kind::Source);
     }
     // Drawn pictures keep a shake as drawn; filmed ones (all) have it evened with the camera.
     let keep_shake = mode != Mode::All;
     let still = |v: [f32; 2]| v[0].hypot(v[1]) < STILL;
-    // A held frame is drawn on its own lock offset: only the rest tells a built picture from the
-    // held one.
+    // A held frame is drawn on its own lock offset, where the scaler can move it: only the rest
+    // tells a built picture from the held one.
     let rest = |v: [f32; 2]| {
+        if !scaler_moves {
+            return v;
+        }
         let l = path.offset(a);
         [v[0] - l[0], v[1] - l[1]]
     };
@@ -1517,6 +1522,16 @@ fn reuses(mode: Mode, same_pair: bool, built_ago: Option<u64>, stride: u64) -> b
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// The scaler moving held frames, as on every output that resamples both axes.
+    fn decide(
+        mode: Mode,
+        path: &CameraPath,
+        span: Option<(i64, i64, Option<[f32; 2]>)>,
+        repeats: bool,
+        t_ns: i64,
+    ) -> Choice {
+        super::decide(mode, path, span, repeats, t_ns, true)
+    }
 
     /// Pedro's 720p anime with the whole image graph on a 165 Hz screen: a new picture's draw took
     /// 8.8 ms on the card for a 6.06 ms refresh. Building one per refresh (stride 1) landed every
@@ -1682,6 +1697,11 @@ mod tests {
             decide(Mode::All, &p, span, false, 7 * STEP),
             Choice::Hold(Kind::HoldGap)
         );
+        // A scaler that cannot move the frame (an axis at its own size): every mode builds it.
+        for mode in [Mode::Camera, Mode::Steady, Mode::All] {
+            let built = super::decide(mode, &p, span, false, 7 * STEP, false);
+            assert!(matches!(built, Choice::Between { .. }), "{mode:?} {built:?}");
+        }
     }
 
     /// Through arming, pinning, a pan that lets go, the hand-back and the relock, a held frame
