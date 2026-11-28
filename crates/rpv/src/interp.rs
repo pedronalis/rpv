@@ -554,6 +554,16 @@ impl Interp {
             let (frame, kind) = self.frame_2x(media, t, held, invented);
             return (frame, None, kind);
         }
+        // Every refresh that leaves the file's frame on screen (a hold, a pause, a fallback) moves
+        // it onto the lock; the returns of a built picture clear this, its shift being its own.
+        // Keyed by the frame shown: a repeat has its own decision.
+        if self.mode != Mode::All
+            && crate::motion_path::lock_on()
+            && let Some(shown) = &media.current
+        {
+            let ns = (seconds(shown.pts(), media.time_base) * 1e9).round() as i64;
+            self.lock_shift = Some(self.path.hold_offset(ns));
+        }
         if held {
             return (self.own(media).map(Frame::Gpu), None, Kind::HoldOff);
         }
@@ -635,6 +645,7 @@ impl Interp {
                 } else {
                     *last_instant
                 });
+                self.lock_shift = None;
                 return (None, Some(synth.clone()), Kind::Interp);
             }
             let Some(Some(pair)) = self.links.front() else {
@@ -674,6 +685,7 @@ impl Interp {
             if !dump_encoded {
                 self.last_canvas = Some((a, synth.clone(), instant, (alpha, shift), taps));
             }
+            self.lock_shift = None;
             return (None, Some(synth), Kind::Interp);
         }
         // Steady: one picture per source picture, its place fixed when first shown.
@@ -691,6 +703,7 @@ impl Interp {
             } else {
                 last.instant
             });
+            self.lock_shift = None;
             return (Some(Frame::Gpu(last.frame.clone())), None, Kind::Interp);
         }
         let (Some(motion), Some(Some(pair))) = (self.motion.as_mut(), self.links.front()) else {
@@ -734,6 +747,7 @@ impl Interp {
                     step: (alpha, shift),
                     taps,
                 });
+                self.lock_shift = None;
                 (Some(Frame::Gpu(frame)), None, Kind::Interp)
             }
             Err(e) => {
@@ -1392,16 +1406,30 @@ fn decide(
     let Some(global) = link else {
         return Choice::Hold(Kind::HoldCut);
     };
+    // A pinned shot is the file's own frame, moved onto the lock by the scaler
+    // (`Interp::lock_shift`): nothing is built, so nothing can step between built and drawn.
+    if mode != Mode::All && path.pinned(a, Some(b)) {
+        return Choice::Hold(Kind::Source);
+    }
     // Drawn pictures keep a shake as drawn; filmed ones (all) have it evened with the camera.
     let keep_shake = mode != Mode::All;
     let still = |v: [f32; 2]| v[0].hypot(v[1]) < STILL;
+    // A held frame is already on the lock's share of the shift (all holds it as drawn): only the
+    // rest tells a built picture from the held one.
+    let rest = |v: [f32; 2], t: i64| {
+        if mode == Mode::All {
+            return v;
+        }
+        let l = path.lock_share(a, b, t);
+        [v[0] - l[0], v[1] - l[1]]
+    };
     // A standing camera moves even a still pair onto its one position: only a correction too small
-    // to see shows the real picture, or the two would alternate in steps of up to `STILL`.
+    // to see shows the held frame, or the two would alternate in steps of up to `STILL`.
     let stands = path.stands(a);
     let settled = |v: [f32; 2]| v[0].hypot(v[1]) < if stands { SETTLED } else { STILL };
     if b - a > GAP_NS {
         let shift = path.shift(a, b, a, keep_shake);
-        if stands && !path.brief(a) && !settled(shift) {
+        if stands && !path.brief(a) && !settled(rest(shift, a)) {
             return Choice::Between { alpha: 0.0, shift };
         }
         return Choice::Hold(Kind::HoldGap);
@@ -1414,12 +1442,12 @@ fn decide(
     if mode == Mode::Steady {
         // The picture at its own instant, moved to where the even path is then.
         let shift = path.shift(a, b, a, keep_shake);
-        if still(global) && settled(shift) {
+        if still(global) && settled(rest(shift, a)) {
             return Choice::Hold(Kind::Source);
         }
         return Choice::Between { alpha: 0.0, shift };
     }
-    if mode == Mode::Camera && still(global) && settled(shift) {
+    if mode == Mode::Camera && still(global) && settled(rest(shift, t_ns)) {
         return Choice::Hold(Kind::Source);
     }
     let alpha = (t_ns - a) as f64 / (b - a) as f64;
@@ -1547,6 +1575,9 @@ mod tests {
 
     const STEP: i64 = 41_708_333;
 
+    /// Distinct pictures known after the one decided (the path's look-ahead).
+    const AHEAD_TEST: usize = 4;
+
     fn path(steps: &[(i64, Option<[f32; 2]>)]) -> CameraPath {
         let mut p = CameraPath::default();
         for &(t, s) in steps {
@@ -1607,10 +1638,11 @@ mod tests {
         );
     }
 
-    /// A standing camera (a float drawn over a still shot) moves even a still pair and a long
-    /// hold onto its one position, so the picture never alternates between drawn and moved.
+    /// A standing camera (a float drawn over a still shot) shows the file's own frames, moved onto
+    /// its one position by the scaler: nothing is built, so the picture never alternates between
+    /// drawn and built.
     #[test]
-    fn a_standing_camera_moves_still_pairs_and_holds() {
+    fn a_pinned_shot_holds_the_file_frame_on_the_lock() {
         // Picture 6 dips 0.6 px; the next distinct picture comes `gap` pictures later.
         let dip = |gap: i64| {
             let mut steps = vec![(0, None)];
@@ -1625,30 +1657,140 @@ mod tests {
             path(&steps)
         };
         let p = dip(1);
-        assert!(p.stands(6 * STEP));
-        // The still pair (6, 7) is shown moved back.
-        let span = Some((6 * STEP, 7 * STEP, Some([0.0, 0.0])));
-        let Choice::Between { shift, .. } = decide(Mode::Camera, &p, span, false, 6 * STEP + 1)
-        else {
-            panic!("a dipped picture of a standing camera is shown as drawn");
-        };
-        assert!((shift[1] - 0.6).abs() < 1e-3, "{shift:?}");
-        // A picture on the standing position needs no correction: the real one.
-        let span = Some((2 * STEP, 3 * STEP, Some([0.0, 0.0])));
-        assert_eq!(
-            decide(Mode::Camera, &p, span, false, 2 * STEP + 1),
-            Choice::Hold(Kind::Source)
-        );
+        assert!(p.pinned(6 * STEP, Some(7 * STEP)));
+        // The dipped picture is the file's, moved back by the lock.
+        assert!((p.offset(6 * STEP)[1] - 0.6).abs() < 1e-3);
+        for (a, t) in [(6, 6 * STEP + 1), (2, 2 * STEP + 1)] {
+            let span = Some((a * STEP, (a + 1) * STEP, Some([0.0, 0.0])));
+            for mode in [Mode::Camera, Mode::Steady] {
+                assert_eq!(decide(mode, &p, span, false, t), Choice::Hold(Kind::Source));
+            }
+        }
         // The dip held for longer than the glide reaches.
         let p = dip(4);
         let span = Some((6 * STEP, 10 * STEP, Some([0.0, 0.0])));
-        let Choice::Between { alpha, shift } = decide(Mode::Camera, &p, span, false, 7 * STEP)
-        else {
-            panic!("a long-held dip of a standing camera is shown as drawn");
-        };
+        assert_eq!(
+            decide(Mode::Camera, &p, span, false, 7 * STEP),
+            Choice::Hold(Kind::Source)
+        );
+        // All builds what it shows: the lock is not its own.
+        assert!(matches!(
+            decide(Mode::All, &p, span, false, 7 * STEP),
+            Choice::Between { .. }
+        ));
+    }
+
+    /// Through arming, pinning, a pan that lets go, the hand-back and the relock, a held frame
+    /// (moved by the lock alone) is never further from the even path than a built picture would be:
+    /// the choice between them judges what only a built picture adds, not the lock's share.
+    #[test]
+    fn a_held_frame_stays_on_the_even_path_through_the_lock() {
+        let (mut held, mut built, mut seen) = (0, 0, std::collections::HashSet::new());
+        let mut cancel = 0;
+        // A float of `float` px inside the radius, held by the lock and handed back once a pan of
+        // `pan` and `other` px per picture lets go: smooth, drawn on twos, or so slow and uneven that
+        // its pairs count as still while the even path corrects them against the hand-back.
+        for float in (10..34).map(|f| f as f32 * 0.05) {
+            for (pan, other) in [
+                (0.5, 0.5),
+                (0.6, 0.0),
+                (0.9, 0.0),
+                (1.2, 0.0),
+                (0.25, 0.05),
+                (0.28, 0.1),
+            ] {
+                let mut steps: Vec<(i64, Option<[f32; 2]>)> = vec![(0, None)];
+                let mut step = |k: i64, s: [f32; 2]| steps.push((k * STEP, Some(s)));
+                for k in 1..6 {
+                    step(k, [0.0, 0.0]);
+                }
+                step(6, [0.0, -0.6]);
+                step(7, [0.0, 0.6]);
+                for k in 8..14 {
+                    step(k, [0.0, if k == 10 { float } else { 0.0 }]);
+                }
+                for k in 14..40 {
+                    step(k, [0.0, if k % 2 == 1 { other } else { pan }]);
+                }
+                for k in 40..80 {
+                    step(k, [0.04 * ((k % 3) as f32 - 1.0), 0.0]);
+                }
+                // Where each picture's content is drawn in the file.
+                let mut pos = vec![[0.0f32; 2]];
+                for w in steps.windows(2) {
+                    let (last, s) = (pos[pos.len() - 1], w[1].1.unwrap());
+                    pos.push([last[0] + s[0], last[1] + s[1]]);
+                }
+                let mut p = CameraPath::default();
+                for i in 0..steps.len() {
+                    p.push(steps[i].0, steps[i].1);
+                    let Some(j) = i.checked_sub(AHEAD_TEST + 1) else {
+                        continue;
+                    };
+                    let (a, b) = (steps[j].0, steps[j + 1].0);
+                    seen.insert(p.stands(a) as u8 + 2 * p.pinned(a, None) as u8);
+                    for mode in [Mode::Camera, Mode::Steady] {
+                        for t in [a, a + STEP / 3, a + 2 * STEP / 3] {
+                            let t = if mode == Mode::Steady { a } else { t };
+                            let span = Some((a, b, steps[j + 1].1));
+                            // The hand-back cancelling the even path: the whole shift looks
+                            // settled, yet a held frame would sit the lock's share away.
+                            let (sh, l) = (p.shift(a, b, t, true), p.lock_share(a, b, t));
+                            let g = steps[j + 1].1.unwrap_or_default();
+                            if p.stands(a)
+                                && g[0].hypot(g[1]) < STILL
+                                && sh[0].hypot(sh[1]) < SETTLED
+                                && (sh[0] - l[0]).hypot(sh[1] - l[1]) >= SETTLED
+                            {
+                                cancel += 1;
+                                assert_ne!(
+                                    decide(mode, &p, span, false, t),
+                                    Choice::Hold(Kind::Source)
+                                );
+                            }
+                            match decide(mode, &p, span, false, t) {
+                                Choice::Hold(Kind::Source) => {
+                                    held += 1;
+                                    // The held frame's content against the even path's at `t`.
+                                    let alpha =
+                                        ((t - a) as f32 / STEP as f32 * 4096.0).round() / 4096.0;
+                                    let (o, even) = (p.offset(a), p.shift(a, b, t, true));
+                                    let shown = [0, 1].map(|k| pos[j][k] + o[k]);
+                                    let even = [0, 1].map(|k| {
+                                        pos[j][k] + alpha * (pos[j + 1][k] - pos[j][k]) + even[k]
+                                    });
+                                    let off = (shown[0] - even[0]).hypot(shown[1] - even[1]);
+                                    // A still pair held moves less than STILL within; at the
+                                    // pair's own instant, or pinned, only the lock is left.
+                                    let bound = if p.pinned(a, Some(b)) {
+                                        1e-3
+                                    } else if t == a && p.stands(a) {
+                                        SETTLED
+                                    } else {
+                                        STILL
+                                    };
+                                    assert!(
+                                        off < bound + 1e-4,
+                                        "{float} {pan} {mode:?} at {}: {shown:?} vs {even:?}",
+                                        a / STEP
+                                    );
+                                }
+                                Choice::Between { .. } => built += 1,
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Pinned, handing back, and free were all crossed.
         assert!(
-            alpha == 0.0 && (shift[1] - 0.6).abs() < 1e-3,
-            "{alpha} {shift:?}"
+            seen.contains(&3) && seen.contains(&1) && seen.contains(&0),
+            "{seen:?}"
+        );
+        assert!(
+            held > 0 && built > 0 && cancel > 0,
+            "{held} {built} {cancel}"
         );
     }
 

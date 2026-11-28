@@ -341,6 +341,26 @@ impl CameraPath {
         let ended = self.points.back().is_some_and(|p| p.2 != shot);
         ended && self.points.iter().filter(|p| p.2 == shot).count() < BRIEF
     }
+    /// Whether the lock pins the picture at `a_pts` and, when given, at `b_pts` (a `b` not decided
+    /// yet takes `a`'s lock, as in [`Self::shift`]): such pictures are shown as drawn, moved onto
+    /// the lock by the scaler alone.
+    pub fn pinned(&self, a_pts: i64, b_pts: Option<i64>) -> bool {
+        self.decided(a_pts).is_some_and(|(h, _)| h == Hold::Locked)
+            && b_pts
+                .and_then(|b| self.decided(b))
+                .is_none_or(|(h, _)| h == Hold::Locked)
+    }
+    /// The lock's share of [`Self::shift`] at `t_ns` between `a_pts` and `b_pts`: what a held frame
+    /// is moved by, so the rest is what only a built picture adds.
+    pub fn lock_share(&self, a_pts: i64, b_pts: i64, t_ns: i64) -> [f32; 2] {
+        let Some((ha, oa)) = self.decided(a_pts) else {
+            return [0.0; 2];
+        };
+        let (_, ob) = self.decided(b_pts).unwrap_or((ha, oa));
+        let alpha = ((t_ns - a_pts) as f64 / (b_pts - a_pts).max(1) as f64).clamp(0.0, 1.0);
+        let alpha = (alpha * 4096.0).round() / 4096.0;
+        [0, 1].map(|k| ((1.0 - alpha) * oa[k] + alpha * ob[k]) as f32)
+    }
     /// Whether the lock holds the camera of the picture at `a_pts` (pinned or handing back): its
     /// pictures are moved, so even a still pair may be shown moved.
     pub fn stands(&self, a_pts: i64) -> bool {
