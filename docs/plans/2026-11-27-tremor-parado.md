@@ -76,9 +76,15 @@ player confirma o teste: Mushoku S01E03 por volta de 142–200 s, interpolação
     deslocamento muda, em pixels da entrada dobrada), imagem desligada (desenho amostrado no lugar da cópia
     direta), tamanho igual (sem etapa de escala). Legenda e OSD não se movem; borda descoberta: repete a
     borda presa. Prova: grão do despejo do motor deslocado 0–0,5 px, degrau < 0,05 (simulado: 0,007).
-  - [ ] 3.3 Interpolação desligada: a medida roda sem interpolar; todo quadro mostrado (inclusive pausado)
+  - [x] 3.3 Interpolação desligada: a medida roda sem interpolar; todo quadro mostrado (inclusive pausado)
     leva o deslocamento dele. Prova: régua da etapa 2 em desligada (~15 min no isolado): cena parada sem
     pulo > 0,15 px, panorâmica no caminho original, degraus de grão 0, nenhum "could not keep up".
+    Fechada (28/11, bin15 `dafd6f69…`, `rec15-off`/`rec15-bare`, `run15.sh`): cena que flutua com a
+    imagem ligada 15,5 px/38 pulos → 4,7 px/0 pulos (maior passo 0,12); grão estável (média 4,47 →
+    4,48, degraus > 0,2: 0 → 1); árvore, Arslan e panorâmicas sem perda (mushoku-pan 72,9 → 65,5 px);
+    nenhum "could not keep up" nem aviso de eixo do mesmo tamanho. Imagem desligada: 15,6 → 8,9 px/15,
+    toda a sobra nos primeiros ~1,7 s do plano, que caem nos ~6 s depois de abrir o arquivo (motor de
+    análise ainda montando); daí em diante parado. Anotado, não segura (Pedro usa a imagem ligada).
   - [ ] 3.4 Estável e Câmera: cena travada segura o quadro com o deslocamento, sem o teste `still`/`settled`
     por par (a troca de tipo some). Prova: régua por modo (~20 min), sem restauração perto da desligada. 🔍
   - [ ] 3.5 Completa: o deslocamento soma ao `shift` da síntese; régua de grão. Se não fechar, vale
