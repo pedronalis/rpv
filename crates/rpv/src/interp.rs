@@ -564,8 +564,7 @@ impl Interp {
         // Every refresh that leaves the file's frame on screen (a hold, a pause, a fallback) moves
         // it onto the lock; the returns of a built picture clear this, its shift being its own.
         // Keyed by the frame shown: a repeat has its own decision.
-        if self.mode != Mode::All
-            && crate::motion_path::lock_on()
+        if crate::motion_path::lock_on()
             && let Some(shown) = &media.current
         {
             let ns = (seconds(shown.pts(), media.time_base) * 1e9).round() as i64;
@@ -1422,12 +1421,9 @@ fn decide(
     // Drawn pictures keep a shake as drawn; filmed ones (all) have it evened with the camera.
     let keep_shake = mode != Mode::All;
     let still = |v: [f32; 2]| v[0].hypot(v[1]) < STILL;
-    // A held frame is drawn on its own lock offset (all holds it as drawn): only the rest tells a
-    // built picture from the held one.
+    // A held frame is drawn on its own lock offset: only the rest tells a built picture from the
+    // held one.
     let rest = |v: [f32; 2]| {
-        if mode == Mode::All {
-            return v;
-        }
         let l = path.offset(a);
         [v[0] - l[0], v[1] - l[1]]
     };
@@ -1681,11 +1677,11 @@ mod tests {
             decide(Mode::Camera, &p, span, false, 7 * STEP),
             Choice::Hold(Kind::Source)
         );
-        // All builds what it shows: the lock is not its own.
-        assert!(matches!(
+        // All holds the gap's frame too: the lock moves it, nothing is left to build.
+        assert_eq!(
             decide(Mode::All, &p, span, false, 7 * STEP),
-            Choice::Between { .. }
-        ));
+            Choice::Hold(Kind::HoldGap)
+        );
     }
 
     /// Through arming, pinning, a pan that lets go, the hand-back and the relock, a held frame
