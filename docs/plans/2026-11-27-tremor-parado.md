@@ -96,8 +96,15 @@ player confirma o teste: Mushoku S01E03 por volta de 142–200 s, interpolação
     da trava que desligava a interpolação; ficam anotados a perda do quadro salvo na troca segurar/construir
     e a tabela do escalador separável refeita a cada quadro (nenhum "could not keep up" atribuível: os 3 de
     `rec17` aparecem também sem a trava, telas apagadas).
-  - [ ] 3.5 Completa: o deslocamento soma ao `shift` da síntese; régua de grão. Se não fechar, vale
+  - [x] 3.5 Completa: o deslocamento soma ao `shift` da síntese; régua de grão. Se não fechar, vale
     "qualidade vence interpolação". Prova: régua (~10 min). 🔍
+    Fechada (28/11, bin17/bin18, `rec17-all`, `rec18-all`): nos animes com restauração a Completa vira
+    Câmera (regra antiga) e herda a 3.4: cena que flutua 14,3 px/26 → 4,75/0, grão 16 → 1 degrau. Na
+    Completa de verdade (Arslan, não anime) os quadros segurados agora vão para a trava como nos outros
+    modos; cena parada 0,4 px/1, igual. Revisão: corrigido o segurar num eixo do tamanho próprio; anotados
+    a perda do quadro salvo na troca (como na 3.4) e a diferença de filtro entre o quadro construído e o
+    segurado na Completa de verdade (menor que o degrau do deslocamento que ela substitui). O caminho
+    rife2x (anime sem restauração) segue sem trava, como desenhado.
   Casos abertos: elemento piscando puxa a medida (mushoku02-1022 27,36 s: a trava tem de cair para
   "como desenhado"), cena escura (19,27 s).
 - [ ] 4. Voto cego (instalado contra novo, quadro inteiro e recorte 2–3x; cena que flutua, árvore,
