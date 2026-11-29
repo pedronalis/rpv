@@ -149,6 +149,7 @@ Revisão local da branch `feat/cadeia-adiantada` (`aa1e316`) no dia a dia e reto
   `installed-before-final-r2g.8sPfRMJZ/` (este tem a R2F como rede alternativa).
 
 ## Estacionamento
+- Guardas de GPU travadas desde o último reinício do Hyprland: `target/phase2-dpms-supervisor/manifest.json` fixa `HYPRLAND_INSTANCE_SIGNATURE` `efb50993…_1795453883…`; a sessão viva é `11cbc6c5…_1795780267…`, então `observe_physical_monitors` falha (hyprctl sai 4), `availability_state` vira None e `phase3-screen-guard.py` e `phase7-offscreen-guard.py` sempre devolvem 75. A prova de GPU da 3.2 (`lock_shift`, tremor-parado) cedeu 2×6 h por isso em 29/11. Conserto proposto ao Pedro: a guarda achar a sessão viva em `$XDG_RUNTIME_DIR/hypr/` quando a fixada sumiu.
 - Arrastar para redimensionar uma janela flutuante agora apresenta um quadro preto a cada passo de tamanho (`present_black` em `resize`, `b8951a8`); não medido se pisca. Medir no isolado com janela flutuante se o Pedro notar.
 - `crates/rpv-vkvideo/tests/motion_gpu.rs:1655` lê `~/dev/worktrees/rpv-ritmo/target/motion-f3` por caminho fixo
   (teste ignorado; os dados não existem desde 18/11).
