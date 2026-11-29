@@ -2176,6 +2176,7 @@ pub fn choice_names(key: Key, lang: UiLang) -> Vec<&'static str> {
         | Key::ImageGrain
         | Key::ImageChromaGuided
         | Key::Resume
+        | Key::StillLock
         | Key::SubStyleAss => &[OnMasc, OffMasc],
         Key::ImageEdgeUpscale => &[OnFem, OffFem],
         Key::Hwdec => &[Auto, Never],
@@ -2890,14 +2891,14 @@ mod tests {
         assert!(items.iter().any(|i| matches!(i, DrawItem::Shape(s)
             if s.color_a == white(0.66) && s.rect.x as f32 <= full.1 + 1.0
                 && (s.rect.y - full.2).abs() < 30)));
-        // A rule over every row: two in each mode's column, eight in the third.
+        // A rule over every row: two in each mode's column, nine in the third.
         let rules = items
             .iter()
             .filter(
                 |i| matches!(i, DrawItem::Shape(s) if s.rect.h == 1 && s.color_a == white(0.16)),
             )
             .count();
-        assert_eq!(rules, 2 + 2 + 8);
+        assert_eq!(rules, 2 + 2 + 9);
         answers(
             &hits,
             &[
@@ -2911,6 +2912,7 @@ mod tests {
                 Action::Setting(Key::Interp, Some(3)),
                 Action::Setting(Key::Pacing, Some(1)),
                 Action::Setting(Key::CadenceDedup, Some(1)),
+                Action::Setting(Key::StillLock, Some(0)),
                 Action::Setting(Key::AudioLang, Some(1)),
                 Action::Setting(Key::SubLang, Some(0)),
                 Action::Looks,

@@ -31,10 +31,17 @@ const AHEAD: usize = 4;
 /// Frames remembered for the lock: the run and the relock look this far back.
 const FRAMES: usize = 160;
 
-/// `RPV_STAND=0` leaves a standing camera as drawn.
+/// The panel's `still-lock` (one player per process); on in unit tests, which prove the lock.
+static STAND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(cfg!(test));
+/// Whether a standing camera is held still: `still-lock`, or `RPV_STAND=0|1` for proofs.
 pub(crate) fn lock_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !std::env::var_os("RPV_STAND").is_some_and(|v| v == "0"))
+    static FORCED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    FORCED
+        .get_or_init(|| std::env::var_os("RPV_STAND").map(|v| v != "0"))
+        .unwrap_or_else(|| STAND.load(std::sync::atomic::Ordering::Relaxed))
+}
+pub fn set_lock(on: bool) {
+    STAND.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Whether the scaler moved the last nonzero lock shift it was given: a pinned shot is held on

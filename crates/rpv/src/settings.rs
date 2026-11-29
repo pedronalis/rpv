@@ -33,13 +33,14 @@ pub enum Key {
     Pacing,
     Interp,
     CadenceDedup,
+    StillLock,
     UiLang,
     SubStyle,
     SubStyleAss,
 }
 
 impl Key {
-    pub const ALL: [Key; 23] = [
+    pub const ALL: [Key; 24] = [
         Key::AudioLang,
         Key::SubLang,
         Key::ImageQuality,
@@ -60,6 +61,7 @@ impl Key {
         Key::Pacing,
         Key::Interp,
         Key::CadenceDedup,
+        Key::StillLock,
         Key::UiLang,
         Key::SubStyle,
         Key::SubStyleAss,
@@ -88,6 +90,7 @@ impl Key {
             Key::Pacing => "pacing",
             Key::Interp => "interp",
             Key::CadenceDedup => "cadence-dedup",
+            Key::StillLock => "still-lock",
             Key::UiLang => "ui-lang",
             Key::SubStyle => "sub-style",
             Key::SubStyleAss => "sub-style-ass",
@@ -161,6 +164,8 @@ pub struct Settings {
     pub autoplay_next: bool,
     /// Open a file where it was left.
     pub resume: bool,
+    /// Hold a standing camera still (`still-lock`); off until chosen, it only pays on a few shows.
+    pub still_lock: bool,
     /// Presentation pacing (`auto`, `nearest`; the command line also takes `exact`).
     pub pacing: crate::pacing::Mode,
     /// In-between pictures (`off`, `steady`, `camera`, `all`); `steady` until Pedro chooses;
@@ -198,6 +203,7 @@ impl Default for Settings {
             sub_position: SubPosition::Bottom,
             autoplay_next: true,
             resume: true,
+            still_lock: false,
             pacing: crate::pacing::Mode::Auto,
             interp: crate::interp::Mode::Steady,
             cadence_dedup: false,
@@ -310,6 +316,7 @@ impl Settings {
                 }
                 Key::AutoplayNext => s.autoplay_next = flag(value).unwrap_or(s.autoplay_next),
                 Key::Resume => s.resume = flag(value).unwrap_or(s.resume),
+                Key::StillLock => s.still_lock = flag(value).unwrap_or(s.still_lock),
                 Key::Pacing => {
                     s.pacing = match crate::pacing::Mode::parse(value) {
                         Some(m @ (crate::pacing::Mode::Auto | crate::pacing::Mode::Nearest)) => m,
@@ -379,6 +386,7 @@ impl Settings {
             .into(),
             Key::AutoplayNext => flag_text(self.autoplay_next).into(),
             Key::Resume => flag_text(self.resume).into(),
+            Key::StillLock => flag_text(self.still_lock).into(),
             Key::Pacing => match self.pacing {
                 crate::pacing::Mode::Auto => "auto",
                 crate::pacing::Mode::Nearest => "nearest",
@@ -437,6 +445,7 @@ impl Settings {
             Key::SubPosition => self.sub_position as usize,
             Key::AutoplayNext => off(self.autoplay_next),
             Key::Resume => off(self.resume),
+            Key::StillLock => off(self.still_lock),
             Key::Pacing => usize::from(self.pacing != crate::pacing::Mode::Auto),
             Key::Interp => INTERP.iter().position(|m| *m == self.interp).unwrap_or(0),
             Key::CadenceDedup => off(self.cadence_dedup),
@@ -494,6 +503,7 @@ impl Settings {
             Key::SubPosition => self.sub_position = [SubPosition::Bottom, SubPosition::Top][index],
             Key::AutoplayNext => self.autoplay_next = on,
             Key::Resume => self.resume = on,
+            Key::StillLock => self.still_lock = on,
             Key::Pacing => {
                 self.pacing = [crate::pacing::Mode::Auto, crate::pacing::Mode::Nearest][index]
             }

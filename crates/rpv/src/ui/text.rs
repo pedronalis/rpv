@@ -151,6 +151,7 @@ messages! {
     HardwareDecoding => ["Decodificar pela placa", "Hardware decoding", "硬件解码", "ハードウェアデコード"],
     Pacing => ["Ritmo", "Frame pacing", "显示同步", "フレームペーシング"],
     DropRepeated => ["Remover quadros repetidos", "Drop repeated frames", "去除重复帧", "逆テレシネ"],
+    SteadyStill => ["Estabilizar câmera parada", "Steady still camera", "稳定静止镜头", "静止カメラ安定化"],
     Size => ["Tamanho", "Size", "大小", "サイズ"],
     Position => ["Posição", "Position", "位置", "位置"],
     Autoplay => ["Próximo episódio automático", "Autoplay next episode", "自动播放下一集", "次のエピソードを自動再生"],

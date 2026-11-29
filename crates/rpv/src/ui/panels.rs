@@ -356,6 +356,7 @@ const SECTIONS: [(Msg, &[Block]); 5] = [
             Block::Ladder(Key::Interp),
             Block::Op(Key::Pacing, Msg::Pacing),
             Block::Op(Key::CadenceDedup, Msg::DropRepeated),
+            Block::Op(Key::StillLock, Msg::SteadyStill),
         ],
     ),
     (

@@ -1499,6 +1499,11 @@ impl App {
                 self.interp.reset();
                 return Ok(());
             }
+            Key::StillLock => {
+                rpv::motion_path::set_lock(self.settings.still_lock);
+                self.interp.reset();
+                return Ok(());
+            }
             // A choice in the panel wins over `--ui-lang` for the rest of the run.
             Key::UiLang => {
                 self.ui_lang = self
@@ -3568,6 +3573,7 @@ fn main() -> ExitCode {
         }
     };
     let interp_mode = settings.interp;
+    rpv::motion_path::set_lock(settings.still_lock);
     let mut app = App {
         text_renderer: rpv::overlay::OverlayThread::new(
             playback.as_ref().map_or(&[], |p| p.demux.attachments()),
