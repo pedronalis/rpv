@@ -107,9 +107,14 @@ player confirma o teste: Mushoku S01E03 por volta de 142–200 s, interpolação
     rife2x (anime sem restauração) segue sem trava, como desenhado.
   Casos abertos: elemento piscando puxa a medida (mushoku02-1022 27,36 s: a trava tem de cair para
   "como desenhado"), cena escura (19,27 s).
-- [ ] 4. Voto cego (instalado contra novo, quadro inteiro e recorte 2–3x; cena que flutua, árvore,
+- [x] 4. Voto cego (instalado contra novo, quadro inteiro e recorte 2–3x; cena que flutua, árvore,
   panorâmica, cena parada de verdade), instalação só depois do voto, a partir da base instalada
   (`318e88e`, `62736537…`), volta em `target/installed-before-estabiliza/`, avisar rpv-ed e rpv-e9.
+  Fechada (29/11): voto cego com a config do Pedro (`rec19-inst`/`rec19-new`, chave em
+  `~/.cache/rpv-camera/stand/voto19-key.txt`): o novo venceu a cena que flutua, a árvore e a panorâmica;
+  cena parada igual ("deu certo a correção"). Régua: cena que flutua 14,3 px/26 pulos → 4,7/0; árvore,
+  panorâmica e Arslan sem perda. Instalado `fc9a9e9` (`1003af89…`); volta em
+  `target/installed-before-estabiliza/rpv` (`62736537…`). A 3.2 segue aberta só pela prova de GPU.
 
 ## Riscos
 
