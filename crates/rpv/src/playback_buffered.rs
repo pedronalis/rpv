@@ -30,10 +30,36 @@ impl Metadata {
 }
 
 /// The longest rest of a decoder with nowhere to put more. A command, a frame taken and a presenter
-/// with none wake it; what it alone notices is the audio and the subtitles running down, each kept
-/// further ahead than this. A paused file runs down nothing.
+/// with none wake it; what it alone notices is the audio and the subtitles running down. A paused
+/// file runs down nothing until it resumes, and the subtitles are read 0.2 s ahead: the rest is
+/// shorter than that.
 const REST: Duration = Duration::from_millis(50);
-const PAUSED_REST: Duration = Duration::from_millis(250);
+const PAUSED_REST: Duration = Duration::from_millis(100);
+/// A presenter with no frame asks at most this often, as a decoder that polled would.
+const STARVED: Duration = Duration::from_millis(5);
+
+/// What the decoder sleeps on. Not the thread's park token: a software decoder parks its own thread
+/// on the same one while it waits for its workers, and would take the wake meant for the rest.
+#[derive(Default)]
+struct Rest {
+    woken: std::sync::Mutex<bool>,
+    wake: std::sync::Condvar,
+}
+impl Rest {
+    fn wake(&self) {
+        *self.woken.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.wake.notify_one();
+    }
+    /// Until a wake since the last rest, or `longest`.
+    fn sleep(&self, longest: Duration) {
+        let woken = self.woken.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut woken, _) = self
+            .wake
+            .wait_timeout_while(woken, longest, |woken| !*woken)
+            .unwrap_or_else(|e| e.into_inner());
+        *woken = false;
+    }
+}
 
 enum Command {
     Seek(f64),
@@ -82,11 +108,19 @@ struct Pump {
     output: Option<mpsc::Receiver<Output>>,
     frames: Option<mpsc::Receiver<ReadyFrame>>,
     thread: Option<thread::JoinHandle<()>>,
+    rest: Arc<Rest>,
+    starved: std::cell::Cell<Option<std::time::Instant>>,
 }
 impl Pump {
     fn wake(&self) {
-        if let Some(worker) = &self.thread {
-            worker.thread().unpark();
+        self.rest.wake();
+    }
+    /// The presenter has no frame to show.
+    fn starve(&self) {
+        let now = std::time::Instant::now();
+        if self.starved.get().is_none_or(|last| now - last >= STARVED) {
+            self.starved.set(Some(now));
+            self.wake();
         }
     }
 }
@@ -286,14 +320,18 @@ impl Playback {
         // including while video is backpressured or its demux has reached EOF.
         let (output, replies) = mpsc::channel();
         let generation = self.generation;
+        let rest = Arc::<Rest>::default();
+        let worker_rest = rest.clone();
         let worker = thread::Builder::new()
             .name("rpv-media".into())
-            .spawn(move || decode(media, generation, input, frames, output))?;
+            .spawn(move || decode(media, generation, input, frames, output, worker_rest))?;
         self.worker = Some(Pump {
             commands: Some(commands),
             output: Some(replies),
             frames: Some(ready),
             thread: Some(worker),
+            rest,
+            starved: Default::default(),
         });
         Ok(())
     }
@@ -390,7 +428,7 @@ impl Playback {
                 }
                 Err(mpsc::TryRecvError::Empty) => {
                     if !self.eof {
-                        worker.wake();
+                        worker.starve();
                     }
                     return Ok(());
                 }
@@ -451,10 +489,12 @@ impl Playback {
                     .unwrap()
                     .try_recv()
                 {
-                    Ok(ReadyFrame { generation, frame }) if generation == self.generation => {
-                        self.pending.push_back(frame)
+                    Ok(ReadyFrame { generation, frame }) => {
+                        self.worker.as_ref().unwrap().wake();
+                        if generation == self.generation {
+                            self.pending.push_back(frame);
+                        }
                     }
-                    Ok(_) => (),
                     Err(mpsc::TryRecvError::Empty) => break,
                     Err(mpsc::TryRecvError::Disconnected) => return Err(disconnected()),
                 }
@@ -620,6 +660,7 @@ fn decode(
     commands: mpsc::Receiver<(u64, Command)>,
     frames: mpsc::SyncSender<ReadyFrame>,
     output: mpsc::Sender<Output>,
+    rest: Arc<Rest>,
 ) {
     let mut ended = false;
     let mut backpressure = false;
@@ -629,7 +670,7 @@ fn decode(
     loop {
         if ended || backpressure {
             // A wake since the last look at the queues is kept: this returns at once.
-            thread::park_timeout(if media.audio.paused() {
+            rest.sleep(if media.audio.paused() {
                 PAUSED_REST
             } else {
                 REST
