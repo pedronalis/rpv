@@ -659,6 +659,7 @@ fn decode_picture(
         }
         let nal = &bytes[start..end.min(bytes.len())];
         let mut slice = rpv_hevc::slice::parse(nal, sps, pps)?;
+        rpv_hevc::slice::unescape_entry_points(&mut slice, nal)?;
         if slice.dependent {
             let inherited = previous.as_ref().ok_or_else(|| {
                 Error::Invalid("HEVC dependent slice without independent slice".into())
