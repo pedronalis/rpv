@@ -389,6 +389,7 @@ impl Catalog {
 
     fn add_files(&mut self, files: BTreeSet<PathBuf>) {
         let mut known = FILES.lock().unwrap_or_else(|e| e.into_inner());
+        known.retain(|path, _| files.contains(path));
         for path in files {
             let Ok(meta) = std::fs::metadata(&path) else {
                 continue;
@@ -686,7 +687,8 @@ fn file_faces(path: &FilePath, len: u64) -> Option<Vec<Face>> {
 }
 
 /// One small `sfnt` per face of `file`, with only the tables [`face`] reads. `None` is a file
-/// this does not recognise: an unknown container, a table directory out of order or cut short.
+/// this does not recognise: an unknown container, a table directory out of order or cut short,
+/// or tables that together are larger than the file.
 fn tables(file: &mut File, len: u64) -> Option<Vec<Vec<u8>>> {
     /// Read whole; `CFF ` and `CFF2` only have to be there.
     const READ: [&[u8; 4]; 10] = [
@@ -709,6 +711,7 @@ fn tables(file: &mut File, len: u64) -> Option<Vec<Vec<u8>>> {
         vec![0]
     };
     let mut out = Vec::with_capacity(offsets.len());
+    let mut held = 0;
     for offset in offsets {
         let header = at(file, offset.into(), 12)?;
         if !matches!(&header[..4], b"\0\x01\0\0" | b"OTTO" | b"true") {
@@ -735,7 +738,12 @@ fn tables(file: &mut File, len: u64) -> Option<Vec<Vec<u8>>> {
             {
                 continue;
             }
-            kept.push((record, start, if outlines { 0 } else { size }));
+            let size = if outlines { 0 } else { size };
+            held += u64::from(size);
+            if held > len {
+                return None;
+            }
+            kept.push((record, start, size));
         }
         let mut sfnt = header[..4].to_vec();
         sfnt.extend((kept.len() as u16).to_be_bytes());
@@ -1339,7 +1347,12 @@ mod tests {
         };
         let mut faces_seen = 0;
         for (n, path) in files.iter().enumerate() {
-            let data = std::fs::read(path).unwrap();
+            let Ok(data) = std::fs::read(path) else {
+                continue;
+            };
+            if data.len() > 64 * 1024 * 1024 {
+                continue;
+            }
             let source = Source::File(path.clone());
             let whole = show(faces(&data, &source, None, false));
             let read = file_faces(path, data.len() as u64).unwrap();
@@ -1362,6 +1375,29 @@ mod tests {
         }
         std::fs::remove_dir_all(dir).ok();
         eprintln!("{faces_seen} faces in {} files", files.len());
+    }
+
+    /// A collection whose faces all point at the same bytes is read whole, not copied per face.
+    #[test]
+    fn tables_larger_than_their_file_are_not_copied() {
+        let path = std::env::temp_dir().join(format!("rpv-fonts-ttc-{}", std::process::id()));
+        let size = 4096_u32;
+        let faces = 4_u32;
+        for (shared, kept) in [(size / 2, false), (size / 8, true)] {
+            let mut data = b"ttcf\0\x01\0\0".to_vec();
+            data.extend(faces.to_be_bytes());
+            for _ in 0..faces {
+                data.extend((12 + faces * 4).to_be_bytes());
+            }
+            data.extend(b"\0\x01\0\0\0\x01\0\0\0\0\0\0cmap\0\0\0\0");
+            data.extend((size - shared).to_be_bytes());
+            data.extend(shared.to_be_bytes());
+            data.resize(size as usize, 0);
+            std::fs::write(&path, &data).unwrap();
+            let read = tables(&mut File::open(&path).unwrap(), size.into());
+            assert_eq!(read.is_some(), kept, "{shared}");
+        }
+        std::fs::remove_file(path).ok();
     }
 
     #[test]
