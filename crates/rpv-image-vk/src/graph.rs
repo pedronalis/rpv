@@ -53,6 +53,16 @@ pub struct Settings {
     pub chroma_guided: bool,
     pub measure_peak: bool,
 }
+impl Settings {
+    /// The guided chroma is set and the source can have it; a picture turns it on.
+    pub(crate) fn guides_chroma(&self) -> bool {
+        let s = &self.source;
+        self.chroma_guided
+            && s.subsampling == [1, 1]
+            && matches!(s.depth, 8 | 10)
+            && s.packing != Packing::Gbr
+    }
+}
 #[derive(Debug)]
 pub struct Plan {
     pub(crate) settings: Settings,

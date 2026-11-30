@@ -228,10 +228,21 @@ pub fn with_edge(production: &str) -> String {
         include_str!("src/edge.wgsl"),
     )
 }
+/// Freezes whether a conversion guides the chroma by the luma; a guided one reads no preloaded tile.
+pub fn with_guided_chroma(source: &str, guided: bool) -> String {
+    let source = source
+        .replace("params[837u]!=0u", if guided { "true" } else { "false" })
+        .replace("params[837u]==0u", if guided { "false" } else { "true" });
+    if guided {
+        source.replace("{wide_preload_uv(gid.xy,local);}", "{}")
+    } else {
+        source
+    }
+}
 /// Empties the side of every branch whose condition the frontend folded to a constant (the frozen
-/// pass and transfer selectors), then drops what no entry point reaches. The driver compiles only
-/// the live pass, so a cold start no longer waits for every other pass of the uber-shader; the
-/// kept statements and their order are untouched.
+/// pass, transfer and chroma selectors), then drops what no entry point reaches. The driver
+/// compiles only the live pass, so a cold start no longer waits for every other pass of the
+/// uber-shader; the kept statements and their order are untouched.
 // Only the build script prunes; the library shares this file for its tests.
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn without_dead_branches(module: &mut naga::Module) {
@@ -441,16 +452,46 @@ fn built_shaders() -> Vec<&'static [u8]> {
         include_bytes!(concat!(env!("OUT_DIR"), "/production32.spv")).as_slice(),
         include_bytes!(concat!(env!("OUT_DIR"), "/production8.spv")).as_slice(),
         include_bytes!(concat!(env!("OUT_DIR"), "/production16.spv")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-1.spv")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-4.spv")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-5.spv")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-6.spv")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-8.spv")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-13.spv")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-14.spv")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-15.spv")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-16.spv")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-18.spv")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-plain-1.spv")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-guided-1.spv")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-plain-4.spv")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-guided-4.spv")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-plain-5.spv")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-guided-5.spv")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-plain-6.spv")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-guided-6.spv")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-plain-8.spv")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-guided-8.spv")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-plain-13.spv")).as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-convert-guided-13.spv"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-plain-14.spv")).as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-convert-guided-14.spv"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-plain-15.spv")).as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-convert-guided-15.spv"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-plain-16.spv")).as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-convert-guided-16.spv"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-plain-18.spv")).as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-convert-guided-18.spv"
+        ))
+        .as_slice(),
         include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-1.spv")).as_slice(),
         include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-2.spv")).as_slice(),
         include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-3.spv")).as_slice(),
@@ -470,16 +511,106 @@ fn built_fused_shaders() -> Vec<&'static [u8]> {
         include_bytes!(concat!(env!("OUT_DIR"), "/production32-fma.spv")).as_slice(),
         include_bytes!(concat!(env!("OUT_DIR"), "/production8-fma.spv")).as_slice(),
         include_bytes!(concat!(env!("OUT_DIR"), "/production16-fma.spv")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-1-fma.spv")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-4-fma.spv")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-5-fma.spv")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-6-fma.spv")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-8-fma.spv")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-13-fma.spv")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-14-fma.spv")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-15-fma.spv")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-16-fma.spv")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-18-fma.spv")).as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-convert-plain-1-fma.spv"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-convert-guided-1-fma.spv"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-convert-plain-4-fma.spv"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-convert-guided-4-fma.spv"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-convert-plain-5-fma.spv"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-convert-guided-5-fma.spv"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-convert-plain-6-fma.spv"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-convert-guided-6-fma.spv"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-convert-plain-8-fma.spv"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-convert-guided-8-fma.spv"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-convert-plain-13-fma.spv"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-convert-guided-13-fma.spv"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-convert-plain-14-fma.spv"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-convert-guided-14-fma.spv"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-convert-plain-15-fma.spv"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-convert-guided-15-fma.spv"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-convert-plain-16-fma.spv"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-convert-guided-16-fma.spv"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-convert-plain-18-fma.spv"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-convert-guided-18-fma.spv"
+        ))
+        .as_slice(),
         include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-1-fma.spv")).as_slice(),
         include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-2-fma.spv")).as_slice(),
         include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-3-fma.spv")).as_slice(),
@@ -496,6 +627,18 @@ fn built_fused_shaders() -> Vec<&'static [u8]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_frozen_chroma_leaves_no_selector_to_the_driver() {
+        let production = include_str!("src/production.wgsl");
+        assert!(production.contains("if dispatch.mode==0u {wide_preload_uv(gid.xy,local);}"));
+        let source = specialized(production, 0, 1);
+        assert!(source.contains("params[837u]"));
+        for guided in [false, true] {
+            let frozen = with_guided_chroma(&source, guided);
+            assert!(!frozen.contains("params[837u]"));
+            assert_eq!(frozen.contains("{wide_preload_uv(gid.xy,local);}"), !guided);
+        }
+    }
     fn offsets_are_global(source: &str) -> bool {
         use naga::{Expression as E, Function, GlobalVariable, Handle};
         let module = naga::front::wgsl::parse_str(source).unwrap();
@@ -841,8 +984,22 @@ mod tests {
             );
         }
         for bytes in [
-            include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-16.spv")).as_slice(),
-            include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-16-fma.spv")).as_slice(),
+            include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-plain-16.spv")).as_slice(),
+            include_bytes!(concat!(
+                env!("OUT_DIR"),
+                "/production-convert-guided-16.spv"
+            ))
+            .as_slice(),
+            include_bytes!(concat!(
+                env!("OUT_DIR"),
+                "/production-convert-plain-16-fma.spv"
+            ))
+            .as_slice(),
+            include_bytes!(concat!(
+                env!("OUT_DIR"),
+                "/production-convert-guided-16-fma.spv"
+            ))
+            .as_slice(),
             include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-6.spv")).as_slice(),
             include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-6-fma.spv")).as_slice(),
         ] {

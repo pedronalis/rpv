@@ -112,10 +112,14 @@ fn main() {
         compile(&production.replace("FORMAT", format), name);
     }
     for transfer in [1, 4, 5, 6, 8, 13, 14, 15, 16, 18] {
-        compile(
-            &shader_source::specialized(&production, 0, transfer).replace("FORMAT", "rgba32float"),
-            &format!("production-convert-{transfer}"),
-        );
+        let source =
+            shader_source::specialized(&production, 0, transfer).replace("FORMAT", "rgba32float");
+        for (name, guided) in [("plain", false), ("guided", true)] {
+            compile(
+                &shader_source::with_guided_chroma(&source, guided),
+                &format!("production-convert-{name}-{transfer}"),
+            );
+        }
     }
     for mode in [1, 2, 3, 5, 6, 7, 8, 9, 10] {
         compile(

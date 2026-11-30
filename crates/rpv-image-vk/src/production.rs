@@ -178,13 +178,15 @@ pub enum Input<'a> {
     Cpu(&'a [u8]),
     Gpu(SourceViews),
 }
+const GUIDED_CONVERSION: usize = 18;
 /// Compiled compute pipelines and layouts. Preparing them allocates no frame buffers.
 pub struct PreparedShaders {
     owner: Arc<dyn DeviceOwner>,
     settings: crate::graph::Settings,
     descriptor_layout: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
-    pipelines: [vk::Pipeline; 18],
+    /// By mode, then the mode 0 of a picture with guided chroma ([`GUIDED_CONVERSION`]).
+    pipelines: [vk::Pipeline; 19],
 }
 impl PreparedShaders {
     fn empty(owner: Arc<dyn DeviceOwner>, settings: &crate::graph::Settings) -> Self {
@@ -193,7 +195,7 @@ impl PreparedShaders {
             settings: settings.clone(),
             descriptor_layout: vk::DescriptorSetLayout::null(),
             layout: vk::PipelineLayout::null(),
-            pipelines: [vk::Pipeline::null(); 18],
+            pipelines: [vk::Pipeline::null(); 19],
         }
     }
     pub fn new(owner: Arc<dyn DeviceOwner>, settings: &crate::graph::Settings) -> Result<Self> {
@@ -244,19 +246,24 @@ impl PreparedShaders {
                 7 => 1,
                 code => code,
             };
-            let conversion = match transfer {
-                1 => shader!("production-convert-1"),
-                4 => shader!("production-convert-4"),
-                5 => shader!("production-convert-5"),
-                6 => shader!("production-convert-6"),
-                8 => shader!("production-convert-8"),
-                13 => shader!("production-convert-13"),
-                14 => shader!("production-convert-14"),
-                15 => shader!("production-convert-15"),
-                16 => shader!("production-convert-16"),
-                18 => shader!("production-convert-18"),
-                _ => return Err(Error::Invalid("unsupported transfer")),
-            };
+            macro_rules! convert {
+                ($kind:literal; $($t:literal),*) => {
+                    match transfer {
+                        $($t => shader!(concat!("production-convert-", $kind, "-", $t)),)*
+                        _ => return Err(Error::Invalid("unsupported transfer")),
+                    }
+                };
+            }
+            // One shader with the guided chroma and one without compile in parallel. The edge
+            // stage has its own conversion.
+            let mut conversion = Some(convert!("plain"; 1, 4, 5, 6, 8, 13, 14, 15, 16, 18));
+            let mut guided = Some(convert!("guided"; 1, 4, 5, 6, 8, 13, 14, 15, 16, 18));
+            if self.settings.edge {
+                conversion = None;
+            }
+            if self.settings.edge || !self.settings.guides_chroma() {
+                guided = None;
+            }
             let encode = if self.settings.target.bit_depth <= 8 {
                 shader!("production-encode-8")
             } else {
@@ -285,8 +292,7 @@ impl PreparedShaders {
             let neural_post = (self.settings.neural && !self.settings.edge)
                 .then(|| shader!("production-pass-16"));
             let guard = self.settings.guard.then(|| shader!("production-pass-17"));
-            let jobs: Vec<(usize, &[u8])> = [
-                conversion,
+            let passes = [
                 shader!("production-pass-1"),
                 shader!("production-pass-2"),
                 shader!("production-pass-3"),
@@ -300,12 +306,20 @@ impl PreparedShaders {
                 shader!("production-pass-11"),
                 shader!("production-pass-12"),
             ]
-            .into_iter()
-            .map(Some)
-            .chain([edge_luma, edge_convert, neural_pre, neural_post, guard])
-            .enumerate()
-            .filter_map(|(index, bytes)| Some((index, bytes?)))
-            .collect();
+            .map(Some);
+            let jobs: Vec<(usize, &[u8])> = std::iter::once(conversion)
+                .chain(passes)
+                .chain([
+                    edge_luma,
+                    edge_convert,
+                    neural_pre,
+                    neural_post,
+                    guard,
+                    guided,
+                ])
+                .enumerate()
+                .filter_map(|(index, bytes)| Some((index, bytes?)))
+                .collect();
             let layout = self.layout;
             // Neither call synchronizes the device externally, and with VK_NULL_HANDLE as the
             // cache no parameter needs host synchronization: the passes compile in parallel.
@@ -521,12 +535,7 @@ impl Pipeline {
         ]);
         out.params[835] =
             u32::from(out.plan.settings.deband.enabled) | (u32::from(out.plan.settings.clean) << 1);
-        out.params[837] = u32::from(
-            out.plan.settings.chroma_guided
-                && s.subsampling == [1, 1]
-                && matches!(s.depth, 8 | 10)
-                && s.packing != Packing::Gbr,
-        );
+        out.params[837] = u32::from(out.plan.settings.guides_chroma());
         let restore = out.plan.restore_bytes() != 0;
         let db = rpv_image::restore::Deband::for_transfer(out.plan.settings.color.transfer);
         out.params[39..43].copy_from_slice(&[
@@ -1167,13 +1176,8 @@ impl Pipeline {
                 || self.denoise_active()
                 || self.guard_active(),
         ) << 2;
-        self.params[837] = u32::from(
-            (active || self.plan.edge())
-                && self.plan.settings.chroma_guided
-                && s.subsampling == [1, 1]
-                && matches!(s.depth, 8 | 10)
-                && s.packing != Packing::Gbr,
-        );
+        self.params[837] =
+            u32::from((active || self.plan.edge()) && self.plan.settings.guides_chroma());
         // Stages run cleanup, contour, noise reducer, guard, deband. The last active one writes
         // region 0 and each earlier one the other region, so two regions serve all five.
         let stages = [
@@ -1981,10 +1985,15 @@ impl Pipeline {
         unsafe {
             let d = self.owner.device();
             memory_barrier(d, cb);
+            let guided = mode == 0 && self.params.get(837).is_some_and(|v| *v != 0);
             d.cmd_bind_pipeline(
                 cb,
                 vk::PipelineBindPoint::COMPUTE,
-                self.shaders.pipelines[mode as usize],
+                self.shaders.pipelines[if guided {
+                    GUIDED_CONVERSION
+                } else {
+                    mode as usize
+                }],
             );
             d.cmd_bind_descriptor_sets(
                 cb,
@@ -3009,6 +3018,23 @@ mod tests {
                 (1..=18).map(vk::Pipeline::from_raw).collect::<Vec<_>>()
             )
         });
+    }
+    #[test]
+    fn a_picture_with_guided_chroma_binds_its_own_conversion() {
+        use ash::vk::Handle;
+        let (_, mut p) = fixture();
+        for (i, slot) in p.shaders.pipelines.iter_mut().enumerate() {
+            *slot = vk::Pipeline::from_raw(i as u64 + 1);
+        }
+        p.params = vec![0; 840];
+        for (guided, bound) in [(1, GUIDED_CONVERSION), (0, 0)] {
+            p.params[837] = guided;
+            BINDS.with(|v| v.borrow_mut().clear());
+            unsafe {
+                p.record_video(vk::CommandBuffer::null()).unwrap();
+            }
+            BINDS.with(|v| assert_eq!(v.borrow()[0], vk::Pipeline::from_raw(bound as u64 + 1)));
+        }
     }
     #[test]
     fn restore_dispatch_precedes_conversion_and_disabled_records_the_legacy_sequence() {
