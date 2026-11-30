@@ -170,6 +170,21 @@ fn drain_finished(
         buffered.push_back(frame);
     }
 }
+/// `main` has glibc map every block of 1 MB or more on its own, so a freed picture leaves memory.
+/// Above 1080p in software, zeroing those pages again for each picture costs more than the memory is
+/// worth, and they stay in the heap.
+fn map_pictures(inner: &Decoder, info: &StreamInfo) {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        let large = u64::from(info.width) * u64::from(info.height) > 1920 * 1088;
+        let keep = large && matches!(inner, Decoder::Cpu(_));
+        let threshold = if keep { 32 << 20 } else { 1 << 20 };
+        // SAFETY: mallopt takes plain integers and locks the heap it changes.
+        unsafe { libc::mallopt(libc::M_MMAP_THRESHOLD, threshold) };
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    let _ = (inner, info);
+}
 impl Video {
     pub fn backend(&self) -> &'static str {
         match self.inner {
@@ -191,6 +206,7 @@ impl Video {
             Some(Err(e)) => return Err(e),
             None => Decoder::Cpu(Software::new(info)?),
         };
+        map_pictures(&inner, info);
         let video = Self {
             inner,
             info: info.clone(),
@@ -262,6 +278,7 @@ impl Video {
             self.buffered.append(&mut replayed.kept);
             let native = cpu.is_native();
             self.inner = Decoder::Cpu(cpu);
+            map_pictures(&self.inner, &self.info);
             self.discard_through = if self.untimed_seen {
                 None
             } else {
