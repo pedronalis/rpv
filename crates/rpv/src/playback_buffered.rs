@@ -29,6 +29,12 @@ impl Metadata {
     }
 }
 
+/// The longest rest of a decoder with nowhere to put more. A command, a frame taken and a presenter
+/// with none wake it; what it alone notices is the audio and the subtitles running down, each kept
+/// further ahead than this. A paused file runs down nothing.
+const REST: Duration = Duration::from_millis(50);
+const PAUSED_REST: Duration = Duration::from_millis(250);
+
 enum Command {
     Seek(f64),
     Restore(crate::controls::Position),
@@ -77,12 +83,20 @@ struct Pump {
     frames: Option<mpsc::Receiver<ReadyFrame>>,
     thread: Option<thread::JoinHandle<()>>,
 }
+impl Pump {
+    fn wake(&self) {
+        if let Some(worker) = &self.thread {
+            worker.thread().unpark();
+        }
+    }
+}
 impl Drop for Pump {
     fn drop(&mut self) {
         self.commands.take();
         // Unblock a full output queue before joining; old image leases stay with the renderer.
         self.output.take();
         self.frames.take();
+        self.wake();
         if let Some(worker) = self.thread.take() {
             let _ = worker.join();
         }
@@ -366,21 +380,20 @@ impl Playback {
             if self.pending.len() >= READY {
                 return Ok(());
             }
-            match self
-                .worker
-                .as_ref()
-                .ok_or_else(disconnected)?
-                .frames
-                .as_ref()
-                .unwrap()
-                .try_recv()
-            {
+            let worker = self.worker.as_ref().ok_or_else(disconnected)?;
+            match worker.frames.as_ref().unwrap().try_recv() {
                 Ok(ReadyFrame { generation, frame }) => {
+                    worker.wake();
                     if generation == self.generation {
                         self.pending.push_back(frame);
                     }
                 }
-                Err(mpsc::TryRecvError::Empty) => return Ok(()),
+                Err(mpsc::TryRecvError::Empty) => {
+                    if !self.eof {
+                        worker.wake();
+                    }
+                    return Ok(());
+                }
                 Err(mpsc::TryRecvError::Disconnected) => return Err(disconnected()),
             }
             self.drain_notices()?;
@@ -414,14 +427,14 @@ impl Playback {
             self.apply(state);
             return Ok(());
         }
-        self.worker
-            .as_ref()
-            .ok_or_else(disconnected)?
+        let worker = self.worker.as_ref().ok_or_else(disconnected)?;
+        worker
             .commands
             .as_ref()
             .unwrap()
             .send((self.generation, command))
             .map_err(|_| disconnected())?;
+        worker.wake();
         // Consume the old bounded output before awaiting the acknowledged new generation.
         loop {
             // Draining frames unblocks a producer that was already publishing the old generation.
@@ -614,18 +627,18 @@ fn decode(
     let mut tracks = (media.audio_index, media.subtitle_index);
     let cue_slot: CueSlot = Arc::default();
     loop {
-        let command = if ended || backpressure {
-            match commands.recv_timeout(Duration::from_millis(5)) {
-                Ok(c) => Some(c),
-                Err(mpsc::RecvTimeoutError::Timeout) => None,
-                Err(mpsc::RecvTimeoutError::Disconnected) => return,
-            }
-        } else {
-            match commands.try_recv() {
-                Ok(c) => Some(c),
-                Err(mpsc::TryRecvError::Empty) => None,
-                Err(mpsc::TryRecvError::Disconnected) => return,
-            }
+        if ended || backpressure {
+            // A wake since the last look at the queues is kept: this returns at once.
+            thread::park_timeout(if media.audio.paused() {
+                PAUSED_REST
+            } else {
+                REST
+            });
+        }
+        let command = match commands.try_recv() {
+            Ok(c) => Some(c),
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => return,
         };
         if let Some((next, command)) = command {
             generation = next;

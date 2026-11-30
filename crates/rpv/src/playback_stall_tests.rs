@@ -448,6 +448,7 @@ fn unread_caption_notifications_do_not_keep_expired_bitmap_snapshots_alive() {
     let worker = thread::spawn(move || decode(media, 0, command_rx, frame_tx, output_tx));
     for time in [0.0, 6.0, 8.0, 21.0] {
         clock.reset(time);
+        worker.thread().unpark();
         thread::sleep(Duration::from_millis(30));
     }
     let retained = expired.upgrade().is_some();
@@ -573,4 +574,40 @@ fn divx3_avi_plays_to_the_end_through_the_media_worker() {
     let last = media.current.as_ref().expect("a presented picture").pts();
     let at = seconds(last, media.time_base);
     assert!((at - 30.0 / 25.0).abs() < 1e-6, "last picture at {at}");
+}
+
+#[test]
+fn a_resting_decoder_answers_a_command_and_fills_a_taken_place_at_once() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-data/matrix-h264-aac.mkv");
+    let mut media = Playback::open(&path).unwrap();
+    media.audio.pause(true);
+    media.start_buffering().unwrap();
+    // The best of a few tries: a busy machine delays a try, a rest that is not cut short delays all.
+    let (mut seek, mut refill) = (Duration::MAX, Duration::MAX);
+    for _ in 0..5 {
+        // Long enough to fill every place, short enough to leave most of the rest ahead.
+        thread::sleep(Duration::from_millis(100));
+        let start = std::time::Instant::now();
+        media.seek(0.0).unwrap();
+        seek = seek.min(start.elapsed());
+        thread::sleep(Duration::from_millis(100));
+        // More frames than are kept ahead: the last ones come after a place was freed.
+        let start = std::time::Instant::now();
+        let mut time = 0.0;
+        let mut taken = 0;
+        while taken < 3 * READY && start.elapsed() < Duration::from_secs(5) {
+            media.advance(time).unwrap();
+            match media.next_pts() {
+                Some(next) if next > time => {
+                    time = next;
+                    taken += 1;
+                }
+                _ => thread::sleep(Duration::from_millis(1)),
+            }
+        }
+        assert_eq!(taken, 3 * READY);
+        refill = refill.min(start.elapsed());
+    }
+    assert!(seek < PAUSED_REST / 2, "a seek waited {seek:?}");
+    assert!(refill < PAUSED_REST / 2, "a freed place waited {refill:?}");
 }

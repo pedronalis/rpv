@@ -497,6 +497,9 @@ impl Audio {
     pub fn reset(&mut self, time: f64) {
         self.control().reset(time);
     }
+    pub fn paused(&self) -> bool {
+        self.control().paused()
+    }
     pub fn pause(&mut self, paused: bool) {
         self.control().pause(paused);
     }
@@ -839,6 +842,9 @@ impl AudioControl {
                     .max(0.0)
             }
         }
+    }
+    pub fn paused(&self) -> bool {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).paused
     }
     pub fn pause(&mut self, paused: bool) {
         let clock = self.clock();
