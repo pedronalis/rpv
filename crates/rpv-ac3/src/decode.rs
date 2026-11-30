@@ -423,7 +423,7 @@ impl Decoder {
                 self.downmixed = false;
             }
             let (channels, dep_delay, transform) =
-                (&mut self.channels, &mut self.dep_delay, &self.transform);
+                (&mut self.channels, &mut self.dep_delay, &mut self.transform);
             for ch in 1..=header.channels {
                 let dst = &mut blocks[ch - 1][blk * 256..blk * 256 + 256];
                 let channel = &mut channels[ch];
