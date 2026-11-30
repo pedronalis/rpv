@@ -1,5 +1,7 @@
 //! Compiles `src/shaders/*.wgsl` and the generated int8 convolution variants to SPIR-V with naga, normalised
 //! as in `rpv-image-vk`. A shader that fails naga's validation fails the build.
+use std::hash::{DefaultHasher, Hash, Hasher};
+
 #[allow(dead_code)]
 #[path = "../rpv-image-vk/shader_source.rs"]
 mod shader_source;
@@ -49,7 +51,8 @@ const SHADERS: [&str; 10] = [
 ];
 
 /// SPIR-V 1.6 is what makes naga emit OpSDot (`dot4I8Packed`) instead of its polyfill.
-fn compile(source: &str, label: &str, version: (u8, u8)) -> Vec<u8> {
+/// What is compiled is added to `digest`.
+fn compile(source: &str, label: &str, version: (u8, u8), digest: &mut DefaultHasher) -> Vec<u8> {
     let module = naga::front::wgsl::parse_str(source)
         .unwrap_or_else(|e| panic!("{label}: {}", e.emit_to_string(source)));
     let info = naga::valid::Validator::new(
@@ -76,10 +79,9 @@ fn compile(source: &str, label: &str, version: (u8, u8)) -> Vec<u8> {
         }),
     )
     .unwrap_or_else(|e| panic!("{label}: {e:?}"));
-    shader_source::workgroup_layout(&words)
-        .iter()
-        .flat_map(|w| w.to_le_bytes())
-        .collect()
+    let words = shader_source::workgroup_layout(&words);
+    words.hash(digest);
+    words.iter().flat_map(|w| w.to_le_bytes()).collect()
 }
 
 fn main() {
@@ -87,18 +89,19 @@ fn main() {
     println!("cargo:rerun-if-changed=src/variant.rs");
     println!("cargo:rerun-if-changed=variants.txt");
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    let mut digest = DefaultHasher::new();
     for name in SHADERS {
         let path = format!("src/shaders/{name}.wgsl");
         println!("cargo:rerun-if-changed={path}");
         let source = std::fs::read_to_string(&path).unwrap();
         std::fs::write(
             out.join(format!("nn-{name}.spv")),
-            compile(&source, &path, (1, 0)),
+            compile(&source, &path, (1, 0), &mut digest),
         )
         .unwrap();
     }
     // One variant per base shape and epilogue (the epilogue is decided per convolution by the plan). A line of
-    // `variants.txt` is `cin cout k [f] [prelu] [attn] [res] [lrelu] [s2] [x1|x4]`: `f` reads float input; `res` the residual tails; `s2` stride 2;
+    // `variants.txt` is `cin cout k [f] [prelu] [attn] [res] [lrelu] [add] [s2] [x1|x4]`: `f` reads float input; `res` the residual tails; `s2` stride 2;
     // `xN` the split-output form with N output quads per invocation; `pN` N output pixels per invocation; `l` their input tile in workgroup memory; ReLU and no epilogue always exist.
     let mut table =
         String::from("pub(crate) static VARIANTS: &[(crate::variant::Key, &[u8])] = &[\n");
@@ -157,7 +160,7 @@ fn main() {
                     tile,
                 };
                 let file = out.join(format!("nn-{}.spv", key.name()));
-                std::fs::write(&file, compile(&variant::wgsl(key), &key.name(), (1, 6))).unwrap();
+                std::fs::write(&file, compile(&variant::wgsl(key), &key.name(), (1, 6), &mut digest)).unwrap();
                 table += &format!(
                     "(crate::variant::Key {{ cin: {}, cout: {}, k: {}, fin: {}, epi: crate::variant::Epi::{epi:?}, fout: {fout}, pout: {pout}, stride: {stride}, split: {split}, px: {px}, tile: {tile} }}, include_bytes!({:?})),\n",
                     key.cin,
@@ -176,7 +179,7 @@ fn main() {
         let (f, q, previous, packed) = key;
         let file = out.join(format!("nn-sample-{f}-{q}-{}{}.spv", u8::from(previous), u8::from(packed)));
         let label = file.to_str().unwrap().to_owned();
-        std::fs::write(&file, compile(&sample::sample_wgsl(key), &label, (1, 6))).unwrap();
+        std::fs::write(&file, compile(&sample::sample_wgsl(key), &label, (1, 6), &mut digest)).unwrap();
         table += &format!("(({f}, {q}, {previous}, {packed}), include_bytes!({label:?})),\n");
     }
     std::fs::write(out.join("nn-samples.rs"), table + "];\n").unwrap();
@@ -184,6 +187,14 @@ fn main() {
     println!("cargo:rerun-if-changed=src/rife_wgsl.rs");
     for (name, source) in rife_wgsl::passes() {
         let label = format!("nn-rife-{name}.spv");
-        std::fs::write(out.join(&label), compile(&source, &label, (1, 0))).unwrap();
+        std::fs::write(out.join(&label), compile(&source, &label, (1, 0), &mut digest)).unwrap();
     }
+    std::fs::write(
+        out.join("nn-digest.rs"),
+        format!(
+            "/// Digest of every shader of this build.\npub const SHADERS_DIGEST: u64 = {};\n",
+            digest.finish()
+        ),
+    )
+    .unwrap();
 }

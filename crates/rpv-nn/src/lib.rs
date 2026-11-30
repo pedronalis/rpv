@@ -15,6 +15,8 @@ mod tests;
 mod sample;
 mod variant;
 
+include!(concat!(env!("OUT_DIR"), "/nn-digest.rs"));
+
 pub use exec::{
     BAND_GRAIN_MS, MAX_BANDS, Plan, Precision, SampleProbe, band_counts, download, upload,
 };

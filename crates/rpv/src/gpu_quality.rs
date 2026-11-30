@@ -1003,6 +1003,7 @@ impl Gpu {
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_default(),
                     driver: properties.driver_version,
+                    shaders: rpv_nn::SHADERS_DIGEST,
                     paired,
                 },
             )
@@ -4029,6 +4030,7 @@ mod tests {
                 precision: rpv_nn::Precision::Int8,
                 device: "test".into(),
                 driver: 0,
+                shaders: 0,
                 paired: true,
             },
         );
