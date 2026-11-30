@@ -2717,7 +2717,8 @@ impl App {
                 "inicio:{}x{}:{:?}",
                 screen.width, screen.height, interface.data
             );
-            if key != self.overlay_key
+            let current = key == self.overlay_key;
+            if !current
                 && let Some(result) = self.text_renderer.request(
                     &key,
                     "",
@@ -2735,6 +2736,12 @@ impl App {
                 self.overlay_key = key;
                 gpu.overlay_changed();
             }
+            // As a paused picture: nothing to present again until the screen asked for changes.
+            gpu.hold_still = !caps.vrr
+                && current
+                && self.opts.ui_test.is_none()
+                && self.opts.dump_frame.is_none()
+                && self.proof_dump.is_none();
             if let Some(window) = &self.window {
                 window.set_cursor_visible(true);
             }
