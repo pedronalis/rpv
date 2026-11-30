@@ -4,6 +4,7 @@ import argparse
 from contextlib import contextmanager
 import fcntl
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,10 @@ import subprocess
 import sys
 import time
 import uuid
+
+spec = importlib.util.spec_from_file_location('real_display', Path(__file__).with_name('real-display.py'))
+real_display = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(real_display)
 
 ROOT = Path(__file__).resolve().parents[1]
 LOCK_ROOT = ROOT / 'target/cpu-proof-arbitration'
@@ -67,11 +72,12 @@ def desktop_player_active(proc_root=Path('/proc')):
                 continue
             if executable == installed:
                 return True
-            config = json.loads((ROOT / 'target/phase2-dpms-supervisor/manifest.json').read_text())
-            signature = config['display_environment']['HYPRLAND_INSTANCE_SIGNATURE']
+            signature = real_display.display_environment(ROOT)['HYPRLAND_INSTANCE_SIGNATURE']
             environment = (entry / 'environ').read_bytes().split(b'\0')
             if ('HYPRLAND_INSTANCE_SIGNATURE=' + signature).encode() in environment:
                 return True
+        except real_display.SessionUnknown:
+            return True
         except (FileNotFoundError, PermissionError, ProcessLookupError):
             pass
     return False

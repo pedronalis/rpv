@@ -8,6 +8,7 @@ and checker results. Window titles are deliberately neither stored nor logged.
 import csv
 import datetime
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -16,6 +17,10 @@ import socket
 import subprocess
 import time
 import uuid
+
+spec = importlib.util.spec_from_file_location('real_display', Path(__file__).with_name('real-display.py'))
+real_display = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(real_display)
 
 ROOT = Path(__file__).resolve().parents[1]
 RULE = 'new-real-session-graphical-client-v1'
@@ -34,8 +39,7 @@ def save(path, value):
 
 
 def real_environment():
-    config = json.loads((ROOT/'target/phase2-dpms-supervisor/manifest.json').read_text())
-    environment = dict(os.environ, **config['display_environment'])
+    environment = dict(os.environ, **real_display.display_environment(ROOT))
     signature = environment['HYPRLAND_INSTANCE_SIGNATURE']
     assert signature and '/' not in signature, 'invalid real compositor identity'
     return environment

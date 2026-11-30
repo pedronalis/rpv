@@ -4,6 +4,7 @@ import argparse
 import csv
 import datetime
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,10 @@ import subprocess
 import sys
 import statistics
 import time
+
+spec = importlib.util.spec_from_file_location('real_display', Path(__file__).with_name('real-display.py'))
+real_display = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(real_display)
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / 'target/phase3-8'
@@ -43,9 +48,7 @@ def isolated_busy():
 
 
 def observe_physical_monitors():
-    config = json.loads((ROOT/'target/phase2-dpms-supervisor/manifest.json').read_text())
-    environment = dict(os.environ)
-    environment.update(config['display_environment'])
+    environment = dict(os.environ, **real_display.display_environment(ROOT))
     observed = subprocess.run(['hyprctl', '-j', 'monitors', 'all'], env=environment,
                               text=True, capture_output=True, check=True, timeout=2)
     return json.loads(observed.stdout)

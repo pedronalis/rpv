@@ -302,7 +302,7 @@ def finish(child,watch,result,folder):
 
 
 def executed_helpers():
-    return {str(ROOT/'scripts'/name) for name in ('phase7-hdr-isolated.py','phase7-offscreen-guard.py','phase3-screen-guard.py','check-phase3-episode.py')} | {str(LIBRARY)}
+    return {str(ROOT/'scripts'/name) for name in ('phase7-hdr-isolated.py','phase7-offscreen-guard.py','phase3-screen-guard.py','check-phase3-episode.py','real-display.py')} | {str(LIBRARY)}
 
 
 def verify(manifest):
