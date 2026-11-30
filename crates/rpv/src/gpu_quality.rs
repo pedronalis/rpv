@@ -941,12 +941,11 @@ impl Gpu {
             extent,
             check_device: self.quality_neural.device_ok.is_none(),
             costs,
-            prepare_render: (net == Net::Restore1xAnime)
-                .then(|| {
-                    let mut key = key.clone();
-                    key.set_neural(true, false).then_some(key.settings)
-                })
-                .flatten(),
+            prepare_render: {
+                let mut key = key.clone();
+                key.set_neural(true, net == Net::Restore2xAnime)
+                    .then_some(key.settings)
+            },
         };
         let (tx, done) = std::sync::mpsc::channel();
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
