@@ -370,7 +370,8 @@ fn check_scope(sps: &Sps, pps: &Pps, pic: &ParserPicture) -> Result<()> {
     }
     // The output pixel formats above 10 bit (yuv420p12le and friends)
     // are not wired into the frame contract yet, so depths above 10
-    // stay out of the declared scope for now.
+    // stay out of the declared scope for now. The sixteen-bit lanes of the
+    // filters (mc, deblock, weighting) hold ten bits and would need wider sums.
     if !matches!(sps.depth_luma, 8 | 10) || !matches!(sps.depth_chroma, 8 | 10) {
         return Err(unsupported("bit depth is outside 8..=10"));
     }

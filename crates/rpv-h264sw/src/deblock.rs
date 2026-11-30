@@ -6,7 +6,7 @@
 //! address order: vertical edges left to right, then horizontal edges top to
 //! bottom, luma before chroma, Cb before Cr.
 
-use crate::picture::Picture;
+use crate::picture::{Motion, Picture};
 
 /// Table 8-16: alpha as a function of indexA (8 bit).
 const ALPHA: [u8; 52] = [
@@ -67,67 +67,195 @@ fn thresholds(b_s: u8, qp_avg: i32, alpha_off: i8, beta_off: i8, max: i32) -> Th
     }
 }
 
-/// Filtering process for one set of samples (clauses 8.7.2.3, 8.7.2.4).
-/// `p`/`q` hold p0..p3 / q0..q3; only p0..p2 and q0..q2 change. All
-/// conditions and midpoints reference the unfiltered input samples, so the
-/// inputs are kept separately from the mutated array slots.
-fn filter_set(p: &mut [i32; 4], q: &mut [i32; 4], b_s: u8, t: &Thresholds, chroma: bool) {
-    if b_s == 0 || t.alpha == 0 || t.beta == 0 {
-        return;
+/// The positions of an edge that pass equation 8-460, as masks, and whether there is any. Positions
+/// with a negative `tc0` are not filtered.
+#[inline(always)]
+fn filtered<const N: usize>(
+    r: &[[i16; N]; 8],
+    alpha: i16,
+    beta: i16,
+    tc0: &[i16; N],
+) -> ([i16; N], bool) {
+    let [_, _, p1, p0, q0, q1, _, _] = r;
+    let mut on = [0i16; N];
+    let mut any = 0;
+    for k in 0..N {
+        let filter = (tc0[k] >= 0)
+            & ((p0[k] - q0[k]).abs() < alpha)
+            & ((p1[k] - p0[k]).abs() < beta)
+            & ((q1[k] - q0[k]).abs() < beta);
+        on[k] = -i16::from(filter);
+        any |= on[k];
     }
-    let abs = |a: i32, b: i32| (a - b).abs();
-    let max = t.max;
-    let clip = |v: i32| v.clamp(0, max);
-    // filterSamplesFlag, equation 8-460.
-    if abs(p[0], q[0]) >= t.alpha || abs(p[1], p[0]) >= t.beta || abs(q[1], q[0]) >= t.beta {
-        return;
-    }
-    let (p0, p1, p2, p3) = (p[0], p[1], p[2], p[3]);
-    let (q0, q1, q2, q3) = (q[0], q[1], q[2], q[3]);
-    let (ap, aq) = (abs(p[2], p[0]), abs(q[2], q[0]));
-    if b_s < 4 {
-        // Clause 8.7.2.3.
-        let tc = if chroma {
-            // chromaStyleFilteringFlag is 1 for ChromaArrayType 1 (equation
-            // 8-466).
-            t.tc0 + 1
-        } else {
-            t.tc0 + i32::from(ap < t.beta) + i32::from(aq < t.beta)
-        };
-        // p1'/q1' first, from the input p0/q0 (equations 8-470 and 8-472).
-        if !chroma && ap < t.beta {
-            let d = (p2 + ((p0 + q0 + 1) >> 1) - (p1 << 1)) >> 1;
-            p[1] = clip(p1 + d.clamp(-t.tc0, t.tc0));
+    (on, any != 0)
+}
+
+/// Clause 8.7.2.3 (bS below 4) over the positions of an edge, rows p3..p0 and q0..q3 of `r`, in
+/// sixteen-bit lanes without branches: samples have at most 10 bits, so no term passes 2^13.
+#[inline(always)]
+fn weak<const N: usize>(
+    r: &mut [[i16; N]; 8],
+    on: &[i16; N],
+    beta: i16,
+    tc0: &[i16; N],
+    max: i16,
+    chroma: bool,
+) {
+    let [_, p2, p1, p0, q0, q1, q2, _] = *r;
+    let bound = |v: i16, t: i16| v.max(-t).min(t);
+    let mut tc = *tc0;
+    if chroma {
+        for tc in &mut tc {
+            *tc += 1;
         }
-        if !chroma && aq < t.beta {
-            let d = (q2 + ((p0 + q0 + 1) >> 1) - (q1 << 1)) >> 1;
-            q[1] = clip(q1 + d.clamp(-t.tc0, t.tc0));
-        }
-        let delta = (((q0 - p0) << 2) + (p1 - q1) + 4) >> 3;
-        let delta = delta.clamp(-tc, tc);
-        p[0] = clip(p0 + delta);
-        q[0] = clip(q0 - delta);
-    } else if chroma {
-        // Clause 8.7.2.4 with chromaStyleFilteringFlag = 1: only p0/q0,
-        // from the input samples.
-        p[0] = clip((2 * p1 + p0 + q1 + 2) >> 2);
-        q[0] = clip((2 * q1 + q0 + p1 + 2) >> 2);
     } else {
-        // Clause 8.7.2.4 for luma, both sides conditioned on the input
-        // samples (equations 8-476 and 8-483).
-        if ap < t.beta && (p0 - q0).abs() < ((t.alpha >> 2) + 2) {
-            p[0] = clip((p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3);
-            p[1] = clip((p2 + p1 + p0 + q0 + 2) >> 2);
-            p[2] = clip((2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3);
-        } else {
-            p[0] = clip((2 * p1 + p0 + q1 + 2) >> 2);
+        // One loop per side: a loop that writes both is not vectorised.
+        let side = |x2: &[i16; N], x1: &[i16; N], x0: &[i16; N], tc: &mut [i16; N]| {
+            let mut out = [0i16; N];
+            for k in 0..N {
+                let near = -i16::from((x2[k] - x0[k]).abs() < beta);
+                let middle = (p0[k] + q0[k] + 1) >> 1;
+                let d = bound((x2[k] + middle - (x1[k] << 1)) >> 1, tc0[k]);
+                out[k] = x1[k] + (d & near & on[k]);
+                tc[k] -= near;
+            }
+            out
+        };
+        r[2] = side(&p2, &p1, &p0, &mut tc);
+        r[5] = side(&q2, &q1, &q0, &mut tc);
+    }
+    for k in 0..N {
+        let d = bound((((q0[k] - p0[k]) << 2) + (p1[k] - q1[k]) + 4) >> 3, tc[k]) & on[k];
+        r[3][k] = (p0[k] + d).max(0).min(max);
+        r[4][k] = (q0[k] - d).max(0).min(max);
+    }
+}
+
+/// Clause 8.7.2.4 (bS 4), as [`weak`].
+#[inline(always)]
+fn strong<const N: usize>(
+    r: &mut [[i16; N]; 8],
+    on: &[i16; N],
+    alpha: i16,
+    beta: i16,
+    chroma: bool,
+) {
+    let [p3, p2, p1, p0, q0, q1, q2, q3] = *r;
+    let pick = |mask: i16, a: i16, b: i16| (a & mask) | (b & !mask);
+    for k in 0..N {
+        let on = on[k];
+        let short_p = (2 * p1[k] + p0[k] + q1[k] + 2) >> 2;
+        let short_q = (2 * q1[k] + q0[k] + p1[k] + 2) >> 2;
+        if chroma {
+            r[3][k] = pick(on, short_p, p0[k]);
+            r[4][k] = pick(on, short_q, q0[k]);
+            continue;
         }
-        if aq < t.beta && (p0 - q0).abs() < ((t.alpha >> 2) + 2) {
-            q[0] = clip((p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3);
-            q[1] = clip((p0 + q0 + q1 + q2 + 2) >> 2);
-            q[2] = clip((2 * q3 + 3 * q2 + q1 + q0 + p0 + 4) >> 3);
-        } else {
-            q[0] = clip((2 * q1 + q0 + p1 + 2) >> 2);
+        let near = -i16::from((p0[k] - q0[k]).abs() < (alpha >> 2) + 2);
+        let ap = near & -i16::from((p2[k] - p0[k]).abs() < beta);
+        let aq = near & -i16::from((q2[k] - q0[k]).abs() < beta);
+        let s = p0[k] + q0[k];
+        let long_p = (p2[k] + 2 * p1[k] + 2 * s + q1[k] + 4) >> 3;
+        let long_q = (q2[k] + 2 * q1[k] + 2 * s + p1[k] + 4) >> 3;
+        r[3][k] = pick(on, pick(ap, long_p, short_p), p0[k]);
+        r[2][k] = pick(on & ap, (p2[k] + p1[k] + s + 2) >> 2, p1[k]);
+        r[1][k] = pick(on & ap, (2 * p3[k] + 3 * p2[k] + p1[k] + s + 4) >> 3, p2[k]);
+        r[4][k] = pick(on, pick(aq, long_q, short_q), q0[k]);
+        r[5][k] = pick(on & aq, (q2[k] + q1[k] + s + 2) >> 2, q1[k]);
+        r[6][k] = pick(on & aq, (2 * q3[k] + 3 * q2[k] + q1[k] + s + 4) >> 3, q2[k]);
+    }
+}
+
+/// Rows to columns, by interleaving the two halves of the rows three times.
+#[inline(always)]
+fn transposed(mut r: [[u16; 8]; 8]) -> [[u16; 8]; 8] {
+    for _ in 0..3 {
+        let half = |i: usize, at: usize| {
+            let (a, b) = (&r[i / 2], &r[i / 2 + 4]);
+            [
+                a[at],
+                b[at],
+                a[at + 1],
+                b[at + 1],
+                a[at + 2],
+                b[at + 2],
+                a[at + 3],
+                b[at + 3],
+            ]
+        };
+        r = std::array::from_fn(|i| half(i, 4 * (i % 2)));
+    }
+    r
+}
+
+/// Filters the `N` positions of one edge. Rows on each side of a vertical edge are gathered sample
+/// by sample, those of a horizontal one whole.
+#[allow(clippy::too_many_arguments)]
+fn filter_positions<const N: usize>(
+    plane: &mut [u16],
+    stride: usize,
+    edge: usize,
+    start: usize,
+    vertical: bool,
+    b_s: &[u8; 4],
+    t: &[Thresholds; 3],
+    chroma: bool,
+) {
+    let (alpha, beta, max) = (t[0].alpha as i16, t[0].beta as i16, t[0].max as i16);
+    let mut tc0 = [0i16; N];
+    for (c, &b) in tc0.chunks_exact_mut(N / 4).zip(b_s) {
+        c.fill(match b {
+            0 => -1,
+            1..4 => t[b as usize - 1].tc0 as i16,
+            _ => 0,
+        });
+    }
+    let mut r = [[0i16; N]; 8];
+    let (base, len) = if vertical {
+        (start * stride + edge - 4, (N - 1) * stride + 8)
+    } else {
+        ((edge - 4) * stride + start, 7 * stride + N)
+    };
+    let window = &mut plane[base..base + len];
+    if vertical {
+        for (b, rows) in window.chunks_mut(8 * stride).enumerate() {
+            let t = transposed(std::array::from_fn(|k| {
+                *<&[u16; 8]>::try_from(&rows[k * stride..][..8]).unwrap()
+            }));
+            for (r, t) in r.iter_mut().zip(&t) {
+                r[8 * b..][..8].copy_from_slice(&t.map(|v| v as i16));
+            }
+        }
+    } else {
+        for (i, r) in r.iter_mut().enumerate() {
+            let row: &[u16; N] = window[i * stride..][..N].try_into().unwrap();
+            *r = row.map(|v| v as i16);
+        }
+    }
+    let (on, any) = filtered(&r, alpha, beta, &tc0);
+    if !any {
+        return;
+    }
+    // The boundary strength is 4 over a whole edge or over none of it: it follows the macroblocks.
+    if b_s[0] == 4 {
+        strong(&mut r, &on, alpha, beta, chroma);
+    } else {
+        weak(&mut r, &on, beta, &tc0, max, chroma);
+    }
+    if vertical {
+        for (b, rows) in window.chunks_mut(8 * stride).enumerate() {
+            let t = transposed(std::array::from_fn(|i| {
+                <[i16; 8]>::try_from(&r[i][8 * b..][..8])
+                    .unwrap()
+                    .map(|v| v as u16)
+            }));
+            for (k, t) in t.iter().enumerate() {
+                rows[k * stride..][..8].copy_from_slice(t);
+            }
+        }
+    } else {
+        for (i, r) in r.iter().enumerate().take(7).skip(1) {
+            window[i * stride..][..N].copy_from_slice(&r.map(|v| v as u16));
         }
     }
 }
@@ -151,58 +279,19 @@ fn filter_edge(
     sample_max: i32,
     chroma: bool,
 ) {
-    if b_s.iter().all(|&b| b == 0) {
+    if *b_s == [0; 4] {
         return;
     }
-    let t = [1, 2, 3, 4].map(|b| thresholds(b, qp_avg, alpha_off, beta_off, sample_max));
-    let n = 4 * per_group;
-    if vertical {
-        for g in 0..4 {
-            let b_s = b_s[g];
-            if b_s == 0 {
-                continue;
-            }
-            let t = &t[(b_s - 1) as usize];
-            for pos in 0..per_group {
-                let at = (start + g * per_group + pos) * stride + edge;
-                // p3 p2 p1 p0 | q0 q1 q2 q3 of one row.
-                let seg = &mut plane[at - 4..at + 4];
-                let mut p = [3, 2, 1, 0].map(|i| i32::from(seg[i]));
-                let mut q = [4, 5, 6, 7].map(|i| i32::from(seg[i]));
-                filter_set(&mut p, &mut q, b_s, t, chroma);
-                for i in 0..3 {
-                    seg[3 - i] = p[i] as u16;
-                    seg[4 + i] = q[i] as u16;
-                }
-            }
-        }
+    debug_assert!(b_s.iter().all(|&b| (b == 4) == (b_s[0] == 4)));
+    debug_assert!(sample_max <= 1023, "the lanes hold ten bits");
+    let t = [1, 2, 3].map(|b| thresholds(b, qp_avg, alpha_off, beta_off, sample_max));
+    if t[0].alpha == 0 || t[0].beta == 0 {
         return;
     }
-    // Horizontal edge: rows p3..p0 above the edge and q0..q3 below,
-    // each limited to the `n` filtered columns.
-    let (above, below) = plane.split_at_mut(edge * stride);
-    let mut above = above[(edge - 4) * stride..].chunks_exact_mut(stride);
-    let mut below = below[..4 * stride].chunks_exact_mut(stride);
-    let rows: [&mut [u16]; 8] = std::array::from_fn(|i| {
-        let row = if i < 4 { above.next() } else { below.next() };
-        &mut row.expect("four rows on each side of an edge")[start..start + n]
-    });
-    for g in 0..4 {
-        let b_s = b_s[g];
-        if b_s == 0 {
-            continue;
-        }
-        let t = &t[(b_s - 1) as usize];
-        #[allow(clippy::needless_range_loop)] // `col` indexes eight rows
-        for col in g * per_group..(g + 1) * per_group {
-            let mut p = [3, 2, 1, 0].map(|i| i32::from(rows[i][col]));
-            let mut q = [4, 5, 6, 7].map(|i| i32::from(rows[i][col]));
-            filter_set(&mut p, &mut q, b_s, t, chroma);
-            for i in 0..3 {
-                rows[3 - i][col] = p[i] as u16;
-                rows[4 + i][col] = q[i] as u16;
-            }
-        }
+    if per_group == 4 {
+        filter_positions::<16>(plane, stride, edge, start, vertical, b_s, &t, chroma);
+    } else {
+        filter_positions::<8>(plane, stride, edge, start, vertical, b_s, &t, chroma);
     }
 }
 
@@ -213,42 +302,13 @@ fn chroma_qp(qp: i32, offset: i32, bd: i32) -> i32 {
     crate::transform::chroma_qp(qp - bd + offset, bd)
 }
 
-/// Boundary strength of one pair of 4x4 blocks across an edge (clause
-/// 8.7.2.1, as the software oracle derives it): 4 or 3 with intra blocks,
-/// 2 when either block has coefficients, otherwise 1 when the blocks use
-/// different reference pictures or motion vectors and 0 when they match.
-/// For B slices both lists participate, with the reference identity
-/// comparison falling back to the swapped lists before the vectors.
-fn boundary_strength(
-    pic: &Picture,
-    cur: usize,
-    other: usize,
-    mb_boundary: bool,
-    b_slice: bool,
-) -> u8 {
-    if pic.mb[cur / 16].intra || pic.mb[other / 16].intra {
-        return if mb_boundary { 4 } else { 3 };
-    }
-    let coded = |block: usize| {
-        let mb = &pic.mb[block / 16];
-        if mb.transform8 {
-            // Equation 8-440 tests the entire 8x8 transform block,
-            // not the interleaved CAVLC segment's TotalCoeff.
-            mb.cbp8 & (1 << ((block % 16) / 4)) != 0
-        } else {
-            mb.nnz[block % 16] != 0
-        }
-    };
-    if coded(cur) || coded(other) {
-        return 2;
-    }
-    u8::from(check_mv(&pic.motion[cur], &pic.motion[other], b_slice))
-}
-
 /// The motion comparison of the oracle's loop filter: different reference
 /// pictures or motion vectors (4 quarter samples or more) set the flag,
 /// with B slices checking both lists and the swapped pair.
-fn check_mv(m: &crate::picture::Motion, n: &crate::picture::Motion, b_slice: bool) -> bool {
+fn check_mv(m: &Motion, n: &Motion, b_slice: bool) -> bool {
+    if (m.mv, m.refid, m.pred) == (n.mv, n.refid, n.pred) {
+        return false;
+    }
     let ref_value = |pred: bool, id: u16| if pred { id } else { u16::MAX };
     let diff = |a: i16, b: i16| (a as i32 - b as i32).abs() >= 4;
     let mut v = ref_value(m.pred[0], m.refid[0]) != ref_value(n.pred[0], n.refid[0]);
@@ -278,36 +338,65 @@ fn check_mv(m: &crate::picture::Motion, n: &crate::picture::Motion, b_slice: boo
     v
 }
 
-/// The four boundary strengths of one luma edge of macroblock `mb`: the
-/// segments top to bottom for a vertical edge, left to right for a
-/// horizontal one. `edge` 0 is the macroblock boundary, 1 to 3 internal;
-/// the caller filters macroblock boundaries only inside the picture.
-fn edge_bs(pic: &Picture, mb: usize, vertical: bool, edge: usize) -> [u8; 4] {
-    let width_mbs = pic.width_mbs;
-    let b_slice = pic.slices[pic.mb[mb].slice as usize].b_slice;
-    let mut out = [0u8; 4];
-    for (seg, value) in out.iter_mut().enumerate() {
-        // The blocks adjacent to edge segment `seg` follow the
-        // luma4x4BlkIdx layout of Figure 6-10, not raster order.
-        let p = 4 * seg;
-        let idx = crate::intra::luma_block_idx;
-        let (cur_block, other_block) = if vertical {
-            (
-                idx(edge * 4, p),
-                if edge == 0 {
-                    (mb - 1) * 16 + idx(12, p)
-                } else {
-                    mb * 16 + idx(edge * 4 - 4, p)
-                },
-            )
-        } else if edge == 0 {
-            (idx(p, 0), (mb - width_mbs) * 16 + idx(p, 12))
+/// The blocks of the four columns top to bottom and of the four rows left to right, in the
+/// luma4x4BlkIdx layout of Figure 6-10.
+const COLUMNS: [[usize; 4]; 4] = [[0, 2, 8, 10], [1, 3, 9, 11], [4, 6, 12, 14], [5, 7, 13, 15]];
+const ROWS: [[usize; 4]; 4] = [[0, 1, 4, 5], [2, 3, 6, 7], [8, 9, 12, 13], [10, 11, 14, 15]];
+
+/// What the strength of an edge needs of the macroblock on one side of it.
+struct Side<'a> {
+    intra: bool,
+    /// The 4x4 blocks with coefficients.
+    coded: u16,
+    motion: &'a [Motion; 16],
+}
+
+impl<'a> Side<'a> {
+    fn of(pic: &'a Picture, mb: usize) -> Self {
+        let state = &pic.mb[mb];
+        let mut coded = 0;
+        if state.transform8 {
+            // Equation 8-440 tests the entire 8x8 transform block,
+            // not the interleaved CAVLC segment's TotalCoeff.
+            for b in 0..4 {
+                coded |= (u16::from((state.cbp8 >> b) & 1) * 0xf) << (4 * b);
+            }
         } else {
-            (idx(p, edge * 4), mb * 16 + idx(p, edge * 4 - 4))
-        };
-        *value = boundary_strength(pic, mb * 16 + cur_block, other_block, edge == 0, b_slice);
+            for (b, &n) in state.nnz[..16].iter().enumerate() {
+                coded |= u16::from(n != 0) << b;
+            }
+        }
+        Self {
+            intra: state.intra,
+            coded,
+            motion: pic.motion[mb * 16..][..16].try_into().unwrap(),
+        }
     }
-    out
+}
+
+/// Boundary strengths of the four pairs of 4x4 blocks across an edge (clause
+/// 8.7.2.1, as the software oracle derives it): `intra` with intra blocks,
+/// 2 when either block has coefficients, otherwise 1 when the blocks use
+/// different reference pictures or motion vectors and 0 when they match.
+/// For B slices both lists participate, with the reference identity
+/// comparison falling back to the swapped lists before the vectors.
+fn edge_bs(
+    (cur, p): (&Side, [usize; 4]),
+    (other, q): (&Side, [usize; 4]),
+    intra: u8,
+    b_slice: bool,
+) -> [u8; 4] {
+    if cur.intra || other.intra {
+        return [intra; 4];
+    }
+    std::array::from_fn(|k| {
+        let (p, q) = (p[k], q[k]);
+        if (cur.coded >> p | other.coded >> q) & 1 != 0 {
+            2
+        } else {
+            u8::from(check_mv(&cur.motion[p], &other.motion[q], b_slice))
+        }
+    })
 }
 
 /// The edges of one macroblock in luma geometry: the boundary
@@ -424,11 +513,15 @@ pub fn deblock_row(pic: &mut Picture, mb_y: usize, chroma_offsets: [i32; 2]) {
         let (x0, y0) = (mb_x * 16, mb_y * 16);
         let mut bs_left = [4u8; 4];
         let mut bs_top = [4u8; 4];
+        let b_slice = slice.b_slice;
+        let cur = Side::of(pic, mb);
         if filter_left {
-            bs_left = edge_bs(pic, mb, true, 0);
+            let left = Side::of(pic, mb - 1);
+            bs_left = edge_bs((&cur, COLUMNS[0]), (&left, COLUMNS[3]), 4, b_slice);
         }
         if filter_top {
-            bs_top = edge_bs(pic, mb, false, 0);
+            let top = Side::of(pic, mb - pic.width_mbs);
+            bs_top = edge_bs((&cur, ROWS[0]), (&top, ROWS[3]), 4, b_slice);
         }
         let transform8 = pic.mb[mb].transform8;
         // Only the internal edges some plane filters: with the 8x8
@@ -440,10 +533,12 @@ pub fn deblock_row(pic: &mut Picture, mb_y: usize, chroma_offsets: [i32; 2]) {
         if internal {
             for edge in 1..=3 {
                 if !transform8 || edge == 2 {
-                    bs_v[edge - 1] = edge_bs(pic, mb, true, edge);
+                    let (p, q) = (COLUMNS[edge], COLUMNS[edge - 1]);
+                    bs_v[edge - 1] = edge_bs((&cur, p), (&cur, q), 3, b_slice);
                 }
                 if !transform8 || edge == 2 || chroma422 {
-                    bs_h[edge - 1] = edge_bs(pic, mb, false, edge);
+                    let (p, q) = (ROWS[edge], ROWS[edge - 1]);
+                    bs_h[edge - 1] = edge_bs((&cur, p), (&cur, q), 3, b_slice);
                 }
             }
         }
@@ -562,6 +657,138 @@ pub fn deblock_row(pic: &mut Picture, mb_y: usize, chroma_offsets: [i32; 2]) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Filtering process for one set of samples (clauses 8.7.2.3, 8.7.2.4).
+    /// `p`/`q` hold p0..p3 / q0..q3; only p0..p2 and q0..q2 change. All
+    /// conditions and midpoints reference the unfiltered input samples, so the
+    /// inputs are kept separately from the mutated array slots.
+    fn filter_set(p: &mut [i32; 4], q: &mut [i32; 4], b_s: u8, t: &Thresholds, chroma: bool) {
+        if b_s == 0 || t.alpha == 0 || t.beta == 0 {
+            return;
+        }
+        let abs = |a: i32, b: i32| (a - b).abs();
+        let max = t.max;
+        let clip = |v: i32| v.clamp(0, max);
+        // filterSamplesFlag, equation 8-460.
+        if abs(p[0], q[0]) >= t.alpha || abs(p[1], p[0]) >= t.beta || abs(q[1], q[0]) >= t.beta {
+            return;
+        }
+        let (p0, p1, p2, p3) = (p[0], p[1], p[2], p[3]);
+        let (q0, q1, q2, q3) = (q[0], q[1], q[2], q[3]);
+        let (ap, aq) = (abs(p[2], p[0]), abs(q[2], q[0]));
+        if b_s < 4 {
+            // Clause 8.7.2.3.
+            let tc = if chroma {
+                // chromaStyleFilteringFlag is 1 for ChromaArrayType 1 (equation
+                // 8-466).
+                t.tc0 + 1
+            } else {
+                t.tc0 + i32::from(ap < t.beta) + i32::from(aq < t.beta)
+            };
+            // p1'/q1' first, from the input p0/q0 (equations 8-470 and 8-472).
+            if !chroma && ap < t.beta {
+                let d = (p2 + ((p0 + q0 + 1) >> 1) - (p1 << 1)) >> 1;
+                p[1] = clip(p1 + d.clamp(-t.tc0, t.tc0));
+            }
+            if !chroma && aq < t.beta {
+                let d = (q2 + ((p0 + q0 + 1) >> 1) - (q1 << 1)) >> 1;
+                q[1] = clip(q1 + d.clamp(-t.tc0, t.tc0));
+            }
+            let delta = (((q0 - p0) << 2) + (p1 - q1) + 4) >> 3;
+            let delta = delta.clamp(-tc, tc);
+            p[0] = clip(p0 + delta);
+            q[0] = clip(q0 - delta);
+        } else if chroma {
+            // Clause 8.7.2.4 with chromaStyleFilteringFlag = 1: only p0/q0,
+            // from the input samples.
+            p[0] = clip((2 * p1 + p0 + q1 + 2) >> 2);
+            q[0] = clip((2 * q1 + q0 + p1 + 2) >> 2);
+        } else {
+            // Clause 8.7.2.4 for luma, both sides conditioned on the input
+            // samples (equations 8-476 and 8-483).
+            if ap < t.beta && (p0 - q0).abs() < ((t.alpha >> 2) + 2) {
+                p[0] = clip((p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3);
+                p[1] = clip((p2 + p1 + p0 + q0 + 2) >> 2);
+                p[2] = clip((2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3);
+            } else {
+                p[0] = clip((2 * p1 + p0 + q1 + 2) >> 2);
+            }
+            if aq < t.beta && (p0 - q0).abs() < ((t.alpha >> 2) + 2) {
+                q[0] = clip((p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3);
+                q[1] = clip((p0 + q0 + q1 + q2 + 2) >> 2);
+                q[2] = clip((2 * q3 + 3 * q2 + q1 + q0 + p0 + 4) >> 3);
+            } else {
+                q[0] = clip((2 * q1 + q0 + p1 + 2) >> 2);
+            }
+        }
+    }
+
+    #[test]
+    fn every_edge_filters_as_the_equations_sample_by_sample() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) % n
+        };
+        const STRIDE: usize = 24;
+        let mut changed = [0; 5];
+        for round in 0..40_000 {
+            let depth = [8, 9, 10][round % 3];
+            let max = (1i32 << depth) - 1;
+            let (vertical, chroma) = (round & 4 != 0, round & 8 != 0);
+            let per_group = if round & 16 != 0 { 4 } else { 2 };
+            // Smooth pictures let the filters through; loud ones stop them and clip.
+            let noise = [1, 4, 16, 60, 2000][round % 5];
+            let level = next(max as u64 + 1) as i32;
+            let mut plane: Vec<u16> = (0..STRIDE * STRIDE)
+                .map(|_| (level + next(2 * noise + 1) as i32 - noise as i32).clamp(0, max) as u16)
+                .collect();
+            let b_s = match next(4) {
+                0 => [4; 4],
+                1 => [3; 4],
+                _ => std::array::from_fn(|_| next(4) as u8),
+            };
+            let qp = 6 * (depth - 8) + next(52) as i32;
+            let offsets = [next(13) as i8 - 6, next(13) as i8 - 6];
+            let mut expected = plane.clone();
+            for pos in 0..4 * per_group {
+                let b = b_s[pos / per_group];
+                let t = thresholds(b, qp, offsets[0], offsets[1], max);
+                let at = |i: usize| {
+                    if vertical {
+                        (4 + pos) * STRIDE + 4 + i
+                    } else {
+                        (4 + i) * STRIDE + 4 + pos
+                    }
+                };
+                let mut p = [3, 2, 1, 0].map(|i| i32::from(expected[at(i)]));
+                let mut q = [4, 5, 6, 7].map(|i| i32::from(expected[at(i)]));
+                let before = (p, q);
+                filter_set(&mut p, &mut q, b, &t, chroma);
+                changed[b as usize] += usize::from(before != (p, q));
+                for i in 0..4 {
+                    expected[at(3 - i)] = p[i] as u16;
+                    expected[at(4 + i)] = q[i] as u16;
+                }
+            }
+            filter_edge(
+                &mut plane, STRIDE, 8, 4, vertical, per_group, &b_s, qp, offsets[0], offsets[1],
+                max, chroma,
+            );
+            assert_eq!(plane, expected, "round {round}");
+        }
+        assert!(
+            changed[0] == 0 && changed[1..].iter().all(|&n| n > 1000),
+            "{changed:?}"
+        );
     }
 }
 

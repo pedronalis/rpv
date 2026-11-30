@@ -3,10 +3,10 @@
 //! averaging, chroma bilinear interpolation at eighth-sample precision,
 //! both with per-sample edge replication outside the picture.
 //!
-//! Each partition first gathers the rows of its source window (with the
-//! filter halo), borrowing them from the reference when the window lies
-//! horizontally inside the picture and replicating edge samples into a
-//! small scratch tile otherwise; the filters then run row by row.
+//! Each partition first gathers its source window (with the filter halo)
+//! in a small scratch tile, by whole tile rows where they lie inside the
+//! picture and sample by sample, replicating the edges, where they do not;
+//! the filters then run row by row.
 
 /// Where the samples of a reference picture live.
 pub enum Planes<'a> {
@@ -95,10 +95,11 @@ impl<'a> RefPic<'a> {
 
     /// The `th` rows of `tw` samples of plane `p` whose top-left sample
     /// is `(x, y)`, with samples outside the `width`x`height` plane edge
-    /// replicated (equations 8-239, 8-240, 8-228 and 8-229).
+    /// replicated (equations 8-239, 8-240, 8-228 and 8-229). Whole tile rows are copied where the
+    /// picture has them: a fixed length costs less than a variable one.
     #[allow(clippy::too_many_arguments)]
     #[inline(always)]
-    fn window<'s>(
+    fn window(
         &self,
         p: usize,
         (width, height): (usize, usize),
@@ -106,32 +107,23 @@ impl<'a> RefPic<'a> {
         y: i32,
         tw: usize,
         th: usize,
-        scratch: &'s mut [[u16; TILE_W]; TILE],
-    ) -> [&'s [u16]; TILE]
-    where
-        'a: 's,
-    {
+        scratch: &mut [[u16; TILE_W]; TILE],
+    ) {
         let clamp_y = |i: usize| (y + i as i32).clamp(0, height as i32 - 1) as usize;
-        let inside = x >= 0 && x as usize + tw <= width;
-        if !inside {
+        let inside = x >= 0 && x as usize + TILE_W <= width;
+        if inside {
+            let x = x as usize;
             for (i, dst) in scratch.iter_mut().enumerate().take(th) {
-                let src = self.row(p, clamp_y(i));
-                for (t, d) in dst.iter_mut().enumerate().take(tw) {
-                    *d = src[(x + t as i32).clamp(0, width as i32 - 1) as usize];
-                }
+                dst.copy_from_slice(&self.row(p, clamp_y(i))[x..x + TILE_W]);
+            }
+            return;
+        }
+        for (i, dst) in scratch.iter_mut().enumerate().take(th) {
+            let src = self.row(p, clamp_y(i));
+            for (t, d) in dst.iter_mut().enumerate().take(tw) {
+                *d = src[(x + t as i32).clamp(0, width as i32 - 1) as usize];
             }
         }
-        let scratch: &'s [[u16; TILE_W]; TILE] = scratch;
-        let mut rows: [&'s [u16]; TILE] = [&[]; TILE];
-        for (i, row) in rows.iter_mut().enumerate().take(th) {
-            *row = if inside {
-                let x = x as usize;
-                &self.row(p, clamp_y(i))[x..x + tw]
-            } else {
-                &scratch[i][..tw]
-            };
-        }
-        rows
     }
 }
 
@@ -266,8 +258,8 @@ pub fn luma_block(
 ) {
     let (x0, y0) = (x + (mv[0] >> 2), y + (mv[1] >> 2));
     let (fx, fy) = (mv[0] & 3, mv[1] & 3);
-    if w > 16 || h > 16 {
-        debug_assert_eq!(plane, 0, "only partitions reach the window path");
+    if w > 16 || h > 16 || !w.is_power_of_two() {
+        debug_assert_eq!(plane, 0, "the sample-by-sample path reads luma");
         for dy in 0..h {
             for dx in 0..w {
                 out[dy * w + dx] = pred_luma(pic, x0 + dx as i32, y0 + dy as i32, fx, fy) as u16;
@@ -281,7 +273,7 @@ pub fn luma_block(
         h + if fy == 0 { 0 } else { 5 },
     );
     let mut scratch = [[0u16; TILE_W]; TILE];
-    let rows = pic.window(
+    pic.window(
         plane,
         (pic.width, pic.height),
         x0 - left,
@@ -293,118 +285,140 @@ pub fn luma_block(
     let max = pic.sample_max();
     // Literal widths let the row loops specialise and vectorise.
     match w {
-        16 => luma_filter(&rows, 16, h, fx, fy, max, out),
-        8 => luma_filter(&rows, 8, h, fx, fy, max, out),
-        4 => luma_filter(&rows, 4, h, fx, fy, max, out),
-        _ => luma_filter(&rows, w, h, fx, fy, max, out),
+        16 => luma_filter::<16>(&scratch, h, fx, fy, max, out),
+        8 => luma_filter::<8>(&scratch, h, fx, fy, max, out),
+        4 => luma_filter::<4>(&scratch, h, fx, fy, max, out),
+        2 => luma_filter::<2>(&scratch, h, fx, fy, max, out),
+        _ => luma_filter::<1>(&scratch, h, fx, fy, max, out),
     }
 }
 
-/// The interpolation of Table 8-12 over a gathered window: `rows` start
-/// two samples left of / above the partition for the filtered directions.
 #[inline(always)]
-fn luma_filter(
-    rows: &[&[u16]; TILE],
-    w: usize,
+fn clip_shift(max: i32, round: i32, shift: u32, v: i32) -> u16 {
+    ((v + round) >> shift).clamp(0, max) as u16
+}
+
+/// Raw horizontal six-tap of one window row.
+#[inline(always)]
+fn hrow<const W: usize>(r: &[u16; TILE_W]) -> [i32; W] {
+    let mut o = [0i32; W];
+    for dx in 0..W {
+        o[dx] = tap6(
+            r[dx].into(),
+            r[dx + 1].into(),
+            r[dx + 2].into(),
+            r[dx + 3].into(),
+            r[dx + 4].into(),
+            r[dx + 5].into(),
+        );
+    }
+    o
+}
+
+/// Raw vertical six-tap of the window columns from `c0`, over the six rows from `top`.
+#[inline(always)]
+fn vrow<const W: usize>(t: &[[u16; TILE_W]; TILE], top: usize, c0: usize) -> [i32; W] {
+    let rows: &[[u16; TILE_W]; 6] = t[top..top + 6].try_into().unwrap();
+    let mut o = [0i32; W];
+    for dx in 0..W {
+        let c = dx + c0;
+        o[dx] = tap6(
+            rows[0][c].into(),
+            rows[1][c].into(),
+            rows[2][c].into(),
+            rows[3][c].into(),
+            rows[4][c].into(),
+            rows[5][c].into(),
+        );
+    }
+    o
+}
+
+#[inline(always)]
+fn halves<const W: usize>(raw: [i32; W], max: i32) -> [u16; W] {
+    raw.map(|v| clip_shift(max, 16, 5, v))
+}
+
+#[inline(always)]
+fn average<const W: usize>(d: &mut [u16; W], a: &[u16; W], b: &[u16; W]) {
+    for dx in 0..W {
+        d[dx] = (a[dx] + b[dx] + 1) >> 1;
+    }
+}
+
+#[inline(always)]
+fn at<const W: usize>(r: &[u16; TILE_W], c: usize) -> &[u16; W] {
+    r[c..c + W].try_into().unwrap()
+}
+
+/// The interpolation of Table 8-12 over a gathered window, which starts two samples left of / above
+/// the partition in the filtered directions.
+fn luma_filter<const W: usize>(
+    t: &[[u16; TILE_W]; TILE],
     h: usize,
     fx: i32,
     fy: i32,
     max: i32,
     out: &mut [u16],
 ) {
-    let s = |v: u16| i32::from(v);
-    // Raw horizontal six-tap of window row `r` at output column `dx`.
-    let hraw = |r: &[u16], dx: usize| {
-        tap6(
-            s(r[dx]),
-            s(r[dx + 1]),
-            s(r[dx + 2]),
-            s(r[dx + 3]),
-            s(r[dx + 4]),
-            s(r[dx + 5]),
-        )
-    };
-    // Raw vertical six-tap of window column `c` starting at row `top`.
-    let vraw = |top: usize, c: usize| {
-        tap6(
-            s(rows[top][c]),
-            s(rows[top + 1][c]),
-            s(rows[top + 2][c]),
-            s(rows[top + 3][c]),
-            s(rows[top + 4][c]),
-            s(rows[top + 5][c]),
-        )
-    };
-    let out = &mut out[..w * h];
-    if fx == 0 && fy == 0 {
-        for (dy, dst) in out.chunks_exact_mut(w).enumerate() {
-            dst.copy_from_slice(&rows[dy][..w]);
-        }
-    } else if fy == 0 {
-        let q = 2 + usize::from(fx == 3);
-        for (dy, dst) in out.chunks_exact_mut(w).enumerate() {
-            let r = &rows[dy][..w + 5];
-            for (dx, d) in dst.iter_mut().enumerate() {
-                let half = clip1(max, (hraw(r, dx) + 16) >> 5);
-                *d = if fx == 2 {
-                    half
-                } else {
-                    (half + s(r[dx + q]) + 1) >> 1
-                } as u16;
+    let out = out[..W * h]
+        .chunks_exact_mut(W)
+        .map(|d| <&mut [u16; W]>::try_from(d).unwrap());
+    let (qx, qy) = (2 + usize::from(fx == 3), 2 + usize::from(fy == 3));
+    match (fx, fy) {
+        (0, 0) => {
+            for (dy, d) in out.enumerate() {
+                *d = *at::<W>(&t[dy], 0);
             }
         }
-    } else if fx == 0 {
-        let q = 2 + usize::from(fy == 3);
-        for (dy, dst) in out.chunks_exact_mut(w).enumerate() {
-            let near = &rows[dy + q][..w];
-            for (dx, d) in dst.iter_mut().enumerate() {
-                let half = clip1(max, (vraw(dy, dx) + 16) >> 5);
-                *d = if fy == 2 {
-                    half
-                } else {
-                    (half + s(near[dx]) + 1) >> 1
-                } as u16;
+        (2, 0) => {
+            for (dy, d) in out.enumerate() {
+                *d = halves(hrow::<W>(&t[dy]), max);
             }
         }
-    } else if fx & 1 != 0 && fy & 1 != 0 {
-        // Odd/odd quarter positions average two half samples, never j.
-        let (qx, qy) = (2 + usize::from(fx == 3), 2 + usize::from(fy == 3));
-        for (dy, dst) in out.chunks_exact_mut(w).enumerate() {
-            let r = &rows[dy + qy][..w + 5];
-            for (dx, d) in dst.iter_mut().enumerate() {
-                let b = clip1(max, (hraw(r, dx) + 16) >> 5);
-                let v = clip1(max, (vraw(dy, dx + qx) + 16) >> 5);
-                *d = ((b + v + 1) >> 1) as u16;
+        (_, 0) => {
+            for (dy, d) in out.enumerate() {
+                average(d, &halves(hrow::<W>(&t[dy]), max), at(&t[dy], qx));
             }
         }
-    } else {
-        // j uses unrounded horizontal intermediates followed by a vertical
-        // filter. Reuse them across six overlapping output rows.
-        let mut half_rows = [[0i32; 16]; TILE];
-        for (ty, hr) in half_rows.iter_mut().enumerate().take(h + 5) {
-            let r = &rows[ty][..w + 5];
-            for (dx, v) in hr.iter_mut().enumerate().take(w) {
-                *v = hraw(r, dx);
+        (0, 2) => {
+            for (dy, d) in out.enumerate() {
+                *d = halves(vrow::<W>(t, dy, 0), max);
             }
         }
-        let (qx, qy) = (2 + usize::from(fx == 3), 2 + usize::from(fy == 3));
-        for (dy, dst) in out.chunks_exact_mut(w).enumerate() {
-            let hr = &half_rows[dy..dy + 6];
-            for (dx, d) in dst.iter_mut().enumerate() {
-                let raw = tap6(
-                    hr[0][dx], hr[1][dx], hr[2][dx], hr[3][dx], hr[4][dx], hr[5][dx],
-                );
-                let j = clip1(max, (raw + 512) >> 10);
-                let value = if fx == 2 && fy == 2 {
-                    j
+        (0, _) => {
+            for (dy, d) in out.enumerate() {
+                average(d, &halves(vrow::<W>(t, dy, 0), max), at(&t[dy + qy], 0));
+            }
+        }
+        (1 | 3, 1 | 3) => {
+            for (dy, d) in out.enumerate() {
+                let b = halves(hrow::<W>(&t[dy + qy]), max);
+                let v = halves(vrow::<W>(t, dy, qx), max);
+                average(d, &b, &v);
+            }
+        }
+        _ => {
+            let mut half = [[0i32; W]; TILE];
+            for (ty, hr) in half.iter_mut().enumerate().take(h + 5) {
+                *hr = hrow::<W>(&t[ty]);
+            }
+            for (dy, d) in out.enumerate() {
+                let hr: &[[i32; W]; 6] = half[dy..dy + 6].try_into().unwrap();
+                let mut j = [0u16; W];
+                for dx in 0..W {
+                    let raw = tap6(
+                        hr[0][dx], hr[1][dx], hr[2][dx], hr[3][dx], hr[4][dx], hr[5][dx],
+                    );
+                    j[dx] = clip_shift(max, 512, 10, raw);
+                }
+                if fx == 2 && fy == 2 {
+                    *d = j;
                 } else if fx == 2 {
-                    let b = clip1(max, (half_rows[dy + qy][dx] + 16) >> 5);
-                    (b + j + 1) >> 1
+                    average(d, &halves(half[dy + qy], max), &j);
                 } else {
-                    let v = clip1(max, (vraw(dy, dx + qx) + 16) >> 5);
-                    (v + j + 1) >> 1
-                };
-                *d = value as u16;
+                    average(d, &halves(vrow::<W>(t, dy, qx), max), &j);
+                }
             }
         }
     }
@@ -438,8 +452,7 @@ pub fn chroma_block(
     };
     let (x0, y0) = (x / 2 + (mv[0] >> 3), cy + (mv_y >> 3));
     let (fx, fy) = (mv[0] & 7, mv_y & 7);
-    let max = pic.sample_max();
-    if w + 1 > TILE_W || h + 1 > TILE {
+    if w > 8 || h > 16 || !w.is_power_of_two() {
         // Never reached by partitions; kept for arbitrary callers.
         for dy in 0..h {
             for dx in 0..w {
@@ -460,35 +473,31 @@ pub fn chroma_block(
         return;
     }
     let mut scratch = [[0u16; TILE_W]; TILE];
-    let rows = pic.window(1 + comp, (cw, ch), x0, y0, w + 1, h + 1, &mut scratch);
+    pic.window(1 + comp, (cw, ch), x0, y0, w + 1, h + 1, &mut scratch);
     let weights = [(8 - fx) * (8 - fy), fx * (8 - fy), (8 - fx) * fy, fx * fy];
     match w {
-        8 => chroma_filter(&rows, 8, h, weights, max, out),
-        4 => chroma_filter(&rows, 4, h, weights, max, out),
-        2 => chroma_filter(&rows, 2, h, weights, max, out),
-        _ => chroma_filter(&rows, w, h, weights, max, out),
+        8 => chroma_filter::<8>(&scratch, h, weights, out),
+        4 => chroma_filter::<4>(&scratch, h, weights, out),
+        2 => chroma_filter::<2>(&scratch, h, weights, out),
+        _ => chroma_filter::<1>(&scratch, h, weights, out),
     }
 }
 
 #[inline(always)]
-fn chroma_filter(
-    rows: &[&[u16]; TILE],
-    w: usize,
+fn chroma_filter<const W: usize>(
+    t: &[[u16; TILE_W]; TILE],
     h: usize,
     [wa, wb, wc, wd]: [i32; 4],
-    max: i32,
     out: &mut [u16],
 ) {
-    for (dy, dst) in out[..w * h].chunks_exact_mut(w).enumerate() {
-        let (r0, r1) = (&rows[dy][..w + 1], &rows[dy + 1][..w + 1]);
-        for (dx, d) in dst.iter_mut().enumerate() {
-            let value = (wa * i32::from(r0[dx])
-                + wb * i32::from(r0[dx + 1])
-                + wc * i32::from(r1[dx])
-                + wd * i32::from(r1[dx + 1])
-                + 32)
-                >> 6;
-            *d = value.clamp(0, max) as u16;
+    // The weights sum to 64 and samples have at most 10 bits: 64 * 1023 + 32 fits sixteen.
+    let [wa, wb, wc, wd] = [wa as u16, wb as u16, wc as u16, wd as u16];
+    for (dy, dst) in out[..W * h].chunks_exact_mut(W).enumerate() {
+        let dst: &mut [u16; W] = dst.try_into().unwrap();
+        let (a, b): (&[u16; W], &[u16; W]) = (at(&t[dy], 0), at(&t[dy], 1));
+        let (c, d): (&[u16; W], &[u16; W]) = (at(&t[dy + 1], 0), at(&t[dy + 1], 1));
+        for dx in 0..W {
+            dst[dx] = (wa * a[dx] + wb * b[dx] + wc * c[dx] + wd * d[dx] + 32) >> 6;
         }
     }
 }
@@ -738,6 +747,92 @@ mod tests {
         assert_eq!(out[0], 226);
         chroma_block(&pic, 0, 4, 7, [0, -1], 1, 1, &mut out);
         assert_eq!(out[0], 218);
+    }
+
+    #[test]
+    fn chroma_block_matches_the_scalar_equation_for_all_phases_depths_and_edges() {
+        let (w, h) = (58usize, 54usize);
+        for depth in [8, 10] {
+            for full_height in [false, true] {
+                let (cw, ch) = (w / 2, if full_height { h } else { h / 2 });
+                let max = (1u32 << depth) - 1;
+                let plane = |seed: u32| -> Vec<u16> {
+                    (0..(cw * ch) as u32)
+                        .map(|i| {
+                            ((i.wrapping_mul(747796405).wrapping_add(seed) >> 16) & max) as u16
+                        })
+                        .collect()
+                };
+                let (cb, cr) = (plane(2891336453), plane(12345));
+                let pic = RefPic {
+                    planes: Planes::Flat {
+                        luma: &cb,
+                        cb: &cb,
+                        cr: &cr,
+                    },
+                    stride: w,
+                    chroma_stride: cw,
+                    width: w,
+                    height: h,
+                    chroma_width: cw,
+                    chroma_height: ch,
+                    depth,
+                };
+                let sample = |comp: usize, x: i32, y: i32| {
+                    let x = x.clamp(0, cw as i32 - 1) as usize;
+                    i32::from([&cb, &cr][comp][y.clamp(0, ch as i32 - 1) as usize * cw + x])
+                };
+                for (bw, bh) in [
+                    (8, 8),
+                    (8, 4),
+                    (4, 8),
+                    (4, 4),
+                    (4, 2),
+                    (2, 4),
+                    (2, 2),
+                    (8, 16),
+                ] {
+                    for (x, y) in [
+                        (-16, -18),
+                        (-2, 10),
+                        (10, -2),
+                        (0, 0),
+                        (14, 16),
+                        (50, 50),
+                        (70, 70),
+                    ] {
+                        for phase in 0..64 {
+                            let (comp, mv) = ((phase % 2) as usize, [phase % 8 - 8, phase / 8 + 8]);
+                            let mut got = [0u16; 128];
+                            chroma_block(&pic, comp, x, y, mv, bw, bh, &mut got);
+                            let (my, oy) = if full_height {
+                                (2 * mv[1], y)
+                            } else {
+                                (mv[1], y / 2)
+                            };
+                            let (fx, fy) = (mv[0] & 7, my & 7);
+                            for dy in 0..bh {
+                                for dx in 0..bw {
+                                    let sx = x / 2 + (mv[0] >> 3) + dx as i32;
+                                    let sy = oy + (my >> 3) + dy as i32;
+                                    let want = ((8 - fx) * (8 - fy) * sample(comp, sx, sy)
+                                        + fx * (8 - fy) * sample(comp, sx + 1, sy)
+                                        + (8 - fx) * fy * sample(comp, sx, sy + 1)
+                                        + fx * fy * sample(comp, sx + 1, sy + 1)
+                                        + 32)
+                                        >> 6;
+                                    assert_eq!(
+                                        i32::from(got[dy * bw + dx]),
+                                        want,
+                                        "depth={depth} full={full_height} mv={mv:?} origin={x}/{y} block={bw}/{bh} pixel={dx}/{dy}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
