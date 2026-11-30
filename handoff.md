@@ -1,5 +1,5 @@
 ## Estado
-Atualizado: 2026-11-29 13:00
+Atualizado: 2026-11-30 10:39
 - Meia tela com riscos ao abrir (27/11 19:05, sessão b3ff0b88): o Hyprland mapeia em mosaico (1260x1400 ao lado de
   outra janela) e só concede a tela cheia depois do primeiro buffer; a primeira imagem era montada nesse tamanho e
   ficava esticada com bordas repetidas enquanto o laço montava de novo a cadeia para 2560x1440 (3,2 a 3,8 s sem cache
@@ -30,6 +30,7 @@ Atualizado: 2026-11-29 13:00
   que o código lê em `target/`, `test-data/`, `~/.cache/rpv-camera/clips`, o laboratório `rpv-restauro2-lab` (treinos
   em `lab/nn/trainer/experiments`; o `.venv` saiu: antes de treinar, `uv sync` em `lab/nn`).
   Caminhos citados abaixo que apontam para quadros, vídeos ou binários dessas pastas não existem mais.
+- Guardas de GPU destravadas (30/11, `c9bdd85` na `main`): a sessão fixada morria a cada reinício do Hyprland e toda prova devolvia 75; agora as guardas acham a única sessão viva (nenhuma ou várias: bloqueiam). Vale para guardas de tela, CPU e offscreen do checkout principal; os worktrees pegam no merge. `target/vulkan-validation` tinha sumido e foi recriado do RPM assinado do Fedora (1.4.350). Prova de GPU da 3.2 (`lock_shift`) passou: até 0,021 contra o limite de 0,05; o plano `tremor-parado` está todo marcado em `feat/estabiliza`.
 - Instalado em `~/.local/bin/rpv` (29/11 13:00): `28dc5311eda47db3cadc4e5f420059277211610d79b68830e0c94985e7634367` de `feat/estabiliza` `7ee65e6` (sobre `fc9a9e9`, a base instalada): a trava de cena parada virou a opção "Estabilizar câmera parada" em Movimento, desligada por padrão (chave `still-lock` no `rpv.conf`; `RPV_STAND=0|1` ainda força nas provas). Pedro aprovou a captura do painel. Desempenho regravado com a máquina quieta (`rec20`): instalado e novo iguais em quadros e sem engasgo; os picos da `rec19` vieram da limpeza do disco. Volta: `target/installed-before-opcao-estabiliza/rpv` (`1003af89…`).
 - Instalado em `~/.local/bin/rpv` (29/11 00:10): `1003af89d4120022d4c25250e748b64f12d953af5ee29b9d3941cb18dc277ec2` de `feat/estabiliza` `fc9a9e9` (worktree `~/dev/worktrees/rpv-pausa-vrr`, sobre `318e88e` dos textos): trava de cena parada em todos os modos (`RPV_STAND=0` desliga). Voto cego com a config do Pedro: novo venceu cena que flutua, árvore e panorâmica; cena parada igual. Cena que flutua 14,3 px/26 pulos → 4,7/0. Plano `docs/plans/2026-11-27-tremor-parado.md` na branch (3.2 espera só a prova de GPU). Volta: `target/installed-before-estabiliza/rpv` (`62736537…`). Limpeza de 29/11: saíram as gravações de provas fechadas em `~/.cache/rpv-camera/stand` (ficam `rec17*`, `rec18*`, `rec19*`), `bob/` (só `trace.py` restaurado), `pausavrr/`, as `target/` dos worktrees `rpv-cadeia`, `rpv-textos`, `rpv-restauro2-lab` e os `installed-before-*` exceto `textos-acabamento` e `estabiliza`.
 - Instalado em `~/.local/bin/rpv` (27/11 20:50): `627365373685b0532c91f8e6c09b7930813706204aaf2b8a780ca225f7896365` de `feat/textos-longos` `318e88e` (worktree `~/dev/worktrees/rpv-textos`, sobre `832ee60` da pausa-VRR): acabamento dos textos longos (lista rolada esmaece também no topo; opções mais largas que a linha, como Legenda preferida em janela 1280, quebram em outra linha à direita). Volta: `target/installed-before-textos-acabamento/rpv` (`a79006b6…`).
@@ -149,7 +150,6 @@ Revisão local da branch `feat/cadeia-adiantada` (`aa1e316`) no dia a dia e reto
   `installed-before-final-r2g.8sPfRMJZ/` (este tem a R2F como rede alternativa).
 
 ## Estacionamento
-- Guardas de GPU travadas desde o último reinício do Hyprland: `target/phase2-dpms-supervisor/manifest.json` fixa `HYPRLAND_INSTANCE_SIGNATURE` `efb50993…_1795453883…`; a sessão viva é `11cbc6c5…_1795780267…`, então `observe_physical_monitors` falha (hyprctl sai 4), `availability_state` vira None e `phase3-screen-guard.py` e `phase7-offscreen-guard.py` sempre devolvem 75. A prova de GPU da 3.2 (`lock_shift`, tremor-parado) cedeu 2×6 h por isso em 29/11. Conserto proposto ao Pedro: a guarda achar a sessão viva em `$XDG_RUNTIME_DIR/hypr/` quando a fixada sumiu.
 - Arrastar para redimensionar uma janela flutuante agora apresenta um quadro preto a cada passo de tamanho (`present_black` em `resize`, `b8951a8`); não medido se pisca. Medir no isolado com janela flutuante se o Pedro notar.
 - `crates/rpv-vkvideo/tests/motion_gpu.rs:1655` lê `~/dev/worktrees/rpv-ritmo/target/motion-f3` por caminho fixo
   (teste ignorado; os dados não existem desde 18/11).
