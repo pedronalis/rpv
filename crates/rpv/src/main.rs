@@ -3519,6 +3519,13 @@ impl ApplicationHandler for App {
 }
 
 fn main() -> ExitCode {
+    // A decoded picture stays resident in the heap of the thread that allocated it after another
+    // thread frees it; mapped on its own it goes back to the system.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: mallopt takes plain integers, and no other thread exists yet.
+    unsafe {
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 1 << 20);
+    }
     let mut opts = match parse_args() {
         Ok(o) => o,
         Err(e) => {
