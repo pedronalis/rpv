@@ -954,8 +954,8 @@ fn assert_forms_sane(m: &Model, f: &super::int8::Forms, p: &super::plan::Layout)
                 float_death = float_death.max(i);
             }
         }
-        // A folded attention tail reads its two sources at the step of its convolution.
-        for i in (0..n).filter(|&i| f.tail[i].epi == Epi::Attn) {
+        // A folded attention tail reads its two sources at the step of its convolution, the last sum the input.
+        for i in (0..n).filter(|&i| matches!(f.tail[i].epi, Epi::Attn | Epi::Add)) {
             if f.tail[i].sources.contains(&v) {
                 float_death = float_death.max(i);
             }
@@ -1224,15 +1224,18 @@ fn tiny_model(ops: &Value, int8: &Value, convs: &[(&str, u32)]) -> Model {
 #[test]
 fn variant_immediates_and_bindings_match_the_dispatch() {
     use super::variant::{Key, wgsl};
-    for (fin, epi, fout, pout) in [
-        (false, Epi::None, true, false),
-        (false, Epi::Relu, true, true),
-        (false, Epi::Prelu, false, true),
-        (true, Epi::Prelu, false, true),
-        (false, Epi::Attn, true, true),
+    for (fin, epi, fout, pout, cin, px) in [
+        (false, Epi::None, true, false, 16, 1),
+        (false, Epi::Relu, true, true, 16, 1),
+        (false, Epi::Prelu, false, true, 16, 1),
+        (true, Epi::Prelu, false, true, 16, 1),
+        (true, Epi::Prelu, true, true, 3, 1),
+        (true, Epi::Relu, false, true, 3, 2),
+        (false, Epi::Attn, true, true, 16, 1),
+        (false, Epi::Add, true, false, 16, 1),
     ] {
         let key = Key {
-            cin: 16,
+            cin,
             cout: 12,
             k: 3,
             fin,
@@ -1241,7 +1244,7 @@ fn variant_immediates_and_bindings_match_the_dispatch() {
             pout,
             stride: 1,
             split: 0,
-            px: 1,
+            px,
             tile: false,
         };
         let module = naga::front::wgsl::parse_str(&wgsl(key)).unwrap();
@@ -1280,6 +1283,9 @@ fn variant_immediates_and_bindings_match_the_dispatch() {
         let mut want = vec![0, 5];
         if epi == Epi::Attn {
             want.extend([2, 3]);
+        }
+        if epi == Epi::Add {
+            want.push(2);
         }
         if pout {
             want.push(1);
@@ -1524,6 +1530,37 @@ fn a_residual_add_outside_a_bundle_part_is_not_folded() {
     let f = super::int8::Forms::int8(&m, true).unwrap();
     assert!(f.variant[2] && !f.variant[5], "the output convolution keeps the generic loop");
     assert_eq!((f.tail[2].epi, f.skip[3]), (Epi::None, None));
+}
+
+/// The sum of a 1x model's output convolution and its input (either order) runs in that convolution; a sum with
+/// anything else, or of a model that upscales, stays a step.
+#[test]
+fn a_1x_models_last_sum_runs_in_its_output_convolution() {
+    let forms = |sum: [&str; 2], scale: u32| {
+        let conv = |i: &str, o: &str, w: &str, cin: u32, cout: u32| json!({"op": "Conv2d", "in": [i], "out": o,
+            "cin": cin, "cout": cout, "k": 3, "stride": 1, "pad": 1, "dilation": 1, "groups": 1, "weight": w, "bias": null});
+        let ops = json!([
+            conv("x", "a", "w0", 3, 24),
+            {"op": "Act", "in": ["a"], "out": "r", "kind": "relu"},
+            conv("r", "b", "w1", 24, 3),
+            {"op": "Act", "in": ["x"], "out": "z", "kind": "relu"},
+            {"op": "Add", "in": sum, "out": "y"},
+        ]);
+        let keys = json!({"domain": "ycbcr444-coded", "crop_to_scale": true, "input_channels": 3, "scale": scale,
+            "int8": {"b": 0.05}});
+        let m = parse(&container(&keys, &ops, &[("w0", 24, 3, 3), ("w1", 3, 24, 3)])).unwrap();
+        let f = super::int8::Forms::int8(&m, true).unwrap();
+        let p = m.plan_with([37, 21], u64::MAX, &f).unwrap();
+        assert_forms_sane(&m, &f, &p);
+        (f.tail[2].epi, f.skipped[4], f.key(&m, 2))
+    };
+    for sum in [["b", "x"], ["x", "b"]] {
+        let (epi, skipped, key) = forms(sum, 1);
+        assert_eq!((epi, skipped, key.fout, key.pout), (Epi::Add, true, true, false));
+        assert!(super::exec::VARIANTS.iter().any(|(k, _)| *k == key), "{key:?}");
+    }
+    assert_eq!(forms(["b", "z"], 1).1, false);
+    assert_eq!(forms(["b", "x"], 2).1, false);
 }
 
 fn bundle_dirs() -> (PathBuf, PathBuf) {

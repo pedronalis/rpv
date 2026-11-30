@@ -263,7 +263,7 @@ fn build_steps(
             let dummy = |b: usize, used: bool| if used { b } else { src };
             // Float sources: both of an attention tail, the first of a float residual tail.
             let extra = |at: usize| {
-                let used = tail.epi == Epi::Attn || (tail.epi == Epi::ResF && at == 0);
+                let used = tail.epi == Epi::Attn || (matches!(tail.epi, Epi::ResF | Epi::Add) && at == 0);
                 dummy(if used { buf(tail.sources[at]) } else { 0 }, used)
             };
             steps.push(vec![Dispatch {

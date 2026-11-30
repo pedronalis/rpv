@@ -59,7 +59,7 @@ fn has_variant(shape: [u32; 4], fin: bool, epi: Epi) -> bool {
 #[derive(Clone, Copy)]
 pub(crate) struct Tail {
     pub epi: Epi,
-    /// Attn: the two values added before the multiplication, read as float tensors.
+    /// Attn: the two values added before the multiplication, Add: the model input (twice); read as float tensors.
     pub sources: [usize; 2],
     /// Prelu: the two `Mul` nodes whose constants it applies.
     pub consts: [usize; 2],
@@ -387,6 +387,28 @@ impl Forms {
                         j,
                     );
                 }
+                // A 1x model's last sum, its output convolution plus the model input: the output has the input's
+                // size (no crop), and the input is a float tensor that exists before this step.
+                Op::Add
+                    if model.scale == 1
+                        && !model.input_codes
+                        && j + 1 == model.output
+                        && stride == 1
+                        && channels[0] == cout
+                        && matches!(model.nodes[j].inputs[..], [Operand::Value(x), Operand::Value(y)] if (x, y) == (v, 0) || (x, y) == (0, v))
+                        && has_variant(shape, fin, Epi::Add) =>
+                {
+                    fold(
+                        &mut f,
+                        Tail {
+                            epi: Epi::Add,
+                            ..NO_TAIL
+                        },
+                        &[j],
+                        &[v],
+                        j,
+                    );
+                }
                 // The SPAN attention tail: `Act tanh`, then `Mul(Add(a, b), tanh)`; `a` and `b` exist before
                 // this step.
                 Op::Act(Activation::Tanh)
@@ -500,7 +522,7 @@ impl Forms {
                     }
                 }
             }
-            if matches!(f.tail[i].epi, Epi::Attn | Epi::ResF) {
+            if matches!(f.tail[i].epi, Epi::Attn | Epi::ResF | Epi::Add) {
                 for x in f.tail[i].sources {
                     float_read[x] = true;
                 }

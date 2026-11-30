@@ -137,6 +137,10 @@ fn main() {
                 epis.push(variant::Epi::ResL);
             }
         }
+        // `add`: the sum of a 1x model's output convolution and the model input.
+        if words.contains(&"add") {
+            epis.push(variant::Epi::Add);
+        }
         for epi in epis {
             for (fout, pout) in [(true, false), (false, true), (true, true)] {
                 let key = variant::Key {

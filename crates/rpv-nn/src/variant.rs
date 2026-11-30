@@ -9,6 +9,8 @@
 /// residual tail `relu(y + h)` with `h` the convolution's own packed input (same shape, stride 1); `ResF` the same
 /// with `h` read as a float tensor (binding 2). `Lrelu` a leaky ReLU `y > 0 ? y : y slope` (bundle parts; the slope's
 /// bits in the immediate `c0`); `ResL` the residual tail of a bundle part with the int8 skip, `lrelu(y + q_h s_a)`.
+/// `Add` the sum of a 1x model's output convolution and the model input (`y + sa`, a float tensor; lanes past the
+/// last channel are zero, as the separate sum writes them).
 /// New epilogues go last: the number is part of a variant's name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Epi {
@@ -20,6 +22,7 @@ pub enum Epi {
     ResF,
     Lrelu,
     ResL,
+    Add,
 }
 
 /// `fin`: the convolution reads its float input (the first one of the model: float input times the dequantised
@@ -90,6 +93,9 @@ pub fn wgsl(key: Key) -> String {
     if !key.original() {
         return wgsl_general(key);
     }
+    if key.fin && key.cin <= 4 {
+        return wgsl_first(key);
+    }
     if key.px > 1 {
         return wgsl_px(key);
     }
@@ -131,6 +137,9 @@ fn wf(i: u32) -> f32 { return bitcast<f32>(wts[i]); }
         s += "@group(0) @binding(2) var<storage, read> sa: array<vec4<f32>>;
 @group(0) @binding(3) var<storage, read> sb: array<vec4<f32>>;
 ";
+    }
+    if epi == Epi::Add {
+        s += "@group(0) @binding(2) var<storage, read> sa: array<vec4<f32>>;\n";
     }
     if fout {
         s += "@group(0) @binding(4) var<storage, read_write> dst: array<vec4<f32>>;\n";
@@ -251,6 +260,12 @@ y{j} = max(y{j}, vec4<f32>()) + n{j} * {};\n",
             Epi::Lrelu => {
                 s += &format!("y{j} = select(y{j} * bitcast<f32>(p.c0), y{j}, y{j} > vec4<f32>());\n")
             }
+            Epi::Add => {
+                s += &format!("y{j} += sa[o + {j}u];\n");
+                for i in cout.saturating_sub(4 * j)..4 {
+                    s += &format!("y{j}[{i}] = 0.0;\n");
+                }
+            }
             Epi::Res | Epi::ResF | Epi::ResL => unreachable!("residual tails use the other forms"),
         }
         if fout {
@@ -261,6 +276,116 @@ y{j} = max(y{j}, vec4<f32>()) + n{j} * {};\n",
                 "pdst[o + {j}u] = pack4xI8(vec4<i32>(clamp(round(y{j} / p.out_scale), vec4<f32>(-127.0), vec4<f32>(127.0))));\n"
             );
         }
+    }
+    s + "}\n"
+}
+
+/// The first convolution of the original form: a float input of one quad per pixel, `px` output pixels along x per
+/// invocation. Every input pixel is read once and the multiply-adds run in the original order (input channel, then
+/// tap); a pixel outside the picture reads as zero, which the fused multiply-add leaves the sum at. Same floats.
+#[allow(dead_code)]
+fn wgsl_first(key: Key) -> String {
+    let Key { cin, cout, k, epi, fout, pout, px, .. } = key;
+    assert!(
+        cin <= 4 && cout.is_multiple_of(4) && matches!(epi, Epi::None | Epi::Relu | Epi::Prelu),
+        "{key:?}: not a first convolution"
+    );
+    let (oq, pad) = (cout / 4, k / 2);
+    let nw = k * k * cin * oq;
+    let mut s = String::from(
+        "struct P { w: u32, h: u32, w_off: u32, m_off: u32, b_off: u32, out_scale: f32, c0: u32, c0s: u32, c1: u32, c1s: u32 }
+@group(0) @binding(0) var<storage, read> src: array<vec4<f32>>;
+@group(0) @binding(5) var<storage, read> wts: array<vec4<f32>>;
+var<immediate> p: P;
+",
+    );
+    if pout {
+        s += "@group(0) @binding(1) var<storage, read_write> pdst: array<u32>;\n";
+    }
+    if fout {
+        s += "@group(0) @binding(4) var<storage, read_write> dst: array<vec4<f32>>;\n";
+    }
+    s += &format!(
+        "var<workgroup> wt: array<vec4<f32>, {nw}>;
+fn pixel(x: i32, y: i32) -> vec4<f32> {{
+let inside = x >= 0 && x < i32(p.w) && y >= 0 && y < i32(p.h);
+return select(vec4<f32>(), src[select(0u, u32(y) * p.w + u32(x), inside)], inside);
+}}
+// A PReLU constant of quad `j`: one per channel (stride 1) or one for all.
+fn constant(at: u32, stride: u32, j: u32) -> vec4<f32> {{
+let c = wts[at / 4u + j * stride];
+return select(vec4<f32>(c.x), c, stride == 1u);
+}}
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) li: u32) {{
+for (var i = li; i < {nw}u; i += 64u) {{ wt[i] = wts[p.w_off / 4u + i]; }}
+workgroupBarrier();
+let x0 = id.x * {px}u;
+if (x0 >= p.w || id.y >= p.h) {{ return; }}
+"
+    );
+    for row in 0..k {
+        for col in 0..k + px - 1 {
+            s += &format!(
+                "let i{row}_{col} = pixel(i32(x0) + {col} - {pad}, i32(id.y) + {row} - {pad});\n"
+            );
+        }
+    }
+    for j in 0..oq {
+        for n in 0..px {
+            s += &format!("var a{j}_{n} = vec4<f32>();\n");
+        }
+    }
+    for ci in 0..cin {
+        let lane = ["x", "y", "z", "w"][ci as usize];
+        for row in 0..k {
+            for col in 0..k {
+                let wi = ((row * k + col) * cin + ci) * oq;
+                s += "{\n";
+                for n in 0..px {
+                    s += &format!("let v{n} = vec4<f32>(i{row}_{}.{lane});\n", col + n);
+                }
+                for j in 0..oq {
+                    s += &format!("let w{j} = wt[{}];\n", wi + j);
+                    for n in 0..px {
+                        s += &format!("a{j}_{n} = fma(v{n}, w{j}, a{j}_{n});\n");
+                    }
+                }
+                s += "}\n";
+            }
+        }
+    }
+    for j in 0..oq {
+        s += &format!("let b{j} = wts[p.b_off / 4u + {j}u];\n");
+        if epi == Epi::Prelu {
+            s += &format!(
+                "let c{j} = constant(p.c0, p.c0s, {j}u);\nlet d{j} = constant(p.c1, p.c1s, {j}u);\n"
+            );
+        }
+    }
+    for n in 0..px {
+        s += &format!("if (x0 + {n}u < p.w) {{\nlet o = (id.y * p.w + x0 + {n}u) * {oq}u;\n");
+        for j in 0..oq {
+            s += &format!("var y{j} = a{j}_{n} + b{j};\n");
+            match epi {
+                Epi::Relu => s += &format!("y{j} = max(y{j}, vec4<f32>());\n"),
+                Epi::Prelu => {
+                    s += &format!(
+                        "let n{j} = max(y{j} * c{j}, vec4<f32>());\ny{j} = max(y{j}, vec4<f32>()) + n{j} * d{j};\n"
+                    )
+                }
+                _ => {}
+            }
+            if fout {
+                s += &format!("dst[o + {j}u] = y{j};\n");
+            }
+            if pout {
+                s += &format!(
+                    "pdst[o + {j}u] = pack4xI8(vec4<i32>(clamp(round(y{j} / p.out_scale), vec4<f32>(-127.0), vec4<f32>(127.0))));\n"
+                );
+            }
+        }
+        s += "}\n";
     }
     s + "}\n"
 }
@@ -425,6 +550,7 @@ y{j} = max(y{j}, vec4<f32>()) + n{j} * {};\n",
             Epi::Lrelu => {
                 s += &format!("y{j} = select(y{j} * bitcast<f32>(p.c0), y{j}, y{j} > vec4<f32>());\n")
             }
+            Epi::Add => unreachable!("{key:?}: the sum with the input is of the original form"),
             // `z = y + q_h s_a` (the codes this convolution read, its activation scale), then the leaky ReLU.
             Epi::ResL => {
                 s += &format!(
@@ -634,7 +760,7 @@ y{j} = max(y{j}, vec4<f32>()) + n{j} * {};\n",
                 Epi::Lrelu => {
                     s += &format!("y{j} = select(y{j} * bitcast<f32>(p.c0), y{j}, y{j} > vec4<f32>());\n")
                 }
-                Epi::Res | Epi::ResF | Epi::ResL => unreachable!("residual tails use the other forms"),
+                Epi::Res | Epi::ResF | Epi::ResL | Epi::Add => unreachable!("{key:?}: no such tail here"),
             }
             if fout {
                 s += &format!("dst[o + {j}u] = y{j};\n");
