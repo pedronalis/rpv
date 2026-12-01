@@ -875,6 +875,15 @@ impl Quality {
                 })
             })
     }
+    /// Forgets the pictures kept ahead of their turn: a seek, or a picture restored at its turn
+    /// without them (they were skipped).
+    fn drop_unshown(&mut self) {
+        for s in &mut self.saved {
+            if s.kept().is_some_and(|k| k.shown.is_none()) {
+                s.invalidate();
+            }
+        }
+    }
     /// The picture of `slot` is on screen at this refresh.
     fn show_saved(&mut self, slot: usize) {
         self.saved_tick += 1;
@@ -2961,9 +2970,22 @@ impl Gpu {
                     .set_timing(if reset { 0.0 } else { delta.unwrap() }, reset)?;
             }
         }
+        if !same_picture {
+            // The pipeline's input is this picture's now, not that of the last one drawn as decoded.
+            q.cache.invalidate();
+        }
         let mut adopt = None;
         if let Some(s) = q.slicer.as_mut() {
-            if reset_peak {
+            // The output held is that of a picture kept ahead of its turn: one restored again
+            // before it (a choice changed) must not be drawn from it.
+            let held_ahead = !s.tracks(key.picture)
+                && q.saved.iter().any(|kept| {
+                    kept.kept().is_some_and(|k| k.shown.is_none())
+                        && kept.key.as_ref().is_some_and(|k| {
+                            k.picture != key.picture && q.pipeline.sliced_holds(k.picture)
+                        })
+                });
+            if reset_peak || held_ahead {
                 s.reset();
                 q.pipeline.sliced_reset();
                 q.lease = None;
@@ -2981,14 +3003,15 @@ impl Gpu {
                 if shown == Shown::Classic && whole {
                     s.made_whole(key.picture);
                 } else if shown == Shown::Classic && paused && s.wants_own(key.picture) {
-                    let gpu = match frame {
-                        Frame::Gpu(g) => Some(Frame::Gpu(g.clone())),
-                        Frame::Cpu(_) => None,
+                    let (cpu, gpu) = match (frame, &bytes) {
+                        (Frame::Gpu(g), _) => (None, Some(Frame::Gpu(g.clone()))),
+                        (Frame::Cpu(_), Some(b)) => (Some(b.clone()), None),
+                        (Frame::Cpu(f), None) => (Some(image_quality::canonical(f)?), None),
                     };
                     self.quality_neural.next = Some(Next {
                         id: key.picture,
                         raw: None,
-                        cpu: bytes.clone(),
+                        cpu,
                         gpu,
                         own: true,
                     });
@@ -3157,7 +3180,6 @@ impl Gpu {
         let q = self.quality.as_mut().unwrap();
         q.last_source_ns = source_ns;
         q.pipeline.neural_committed();
-        q.cache.invalidate();
         q.keep(slot, key, raw, self.quality_options.grain);
         Ok(())
     }
@@ -3206,6 +3228,10 @@ impl Gpu {
         source_ns: Option<i64>,
         allow_gentle_cleanup: bool,
     ) -> ImageResult<Option<Restore>> {
+        // With the camera lock each picture has a place of its own, known at its turn.
+        if self.lock_shift.is_some() {
+            return Ok(None);
+        }
         let offered = self.quality_neural.next_seen;
         let Some((next, raw)) = self.quality.as_ref().and_then(|q| {
             let (g, raw) = q.begun.as_ref()?;
@@ -3255,8 +3281,6 @@ impl Gpu {
         let q = self.quality.as_mut().unwrap();
         q.last_source_ns = source_ns;
         q.pipeline.neural_committed();
-        // The pipeline's input is this picture's now, not that of the last one drawn as decoded.
-        q.cache.invalidate();
         q.in_flight_gpu.extend(r.wait);
         q.keep(r.slot, &r.key, r.raw, grain_opt);
     }
@@ -3308,11 +3332,7 @@ impl Gpu {
         let reset_peak = self.video_pts.is_none();
         // A picture stored ahead of a seek is not shown any more.
         if reset_peak && let Some(q) = self.quality.as_mut() {
-            for s in &mut q.saved {
-                if s.kept().is_some_and(|k| k.shown.is_none()) {
-                    s.invalidate();
-                }
-            }
+            q.drop_unshown();
         }
 
         if !ahead || synth.is_none() {
@@ -3341,16 +3361,24 @@ impl Gpu {
                 .as_ref()
                 .filter(|_| ahead && !replace)
                 .and_then(|q| q.find_saved(&base_key, raw, copy_id, self.quality_options.grain));
+            let mut store = None;
+            if let Some(slot_idx) = saved_hit {
+                store = match self.store_ahead(slot_idx, raw, source_ns, allow_gentle_cleanup) {
+                    Ok(v) => v,
+                    Err(e) => return self.quality_fallback(e, frame, overlay),
+                };
+            }
+            // No memory for the next picture drops every canvas kept: this one is restored again.
+            let saved_hit = saved_hit.filter(|_| !self.quality.as_ref().unwrap().saved_disabled);
             if let Some(slot_idx) = saved_hit {
                 let need_encode = {
                     let q = self.quality.as_mut().unwrap();
                     q.last_synth_id = None;
                     q.show_saved(slot_idx);
-                    q.saved_overlay != Some(overlay_token) || q.encoded_id != Some(base_key.picture)
-                };
-                let store = match self.store_ahead(slot_idx, raw, source_ns, allow_gentle_cleanup) {
-                    Ok(v) => v,
-                    Err(e) => return self.quality_fallback(e, frame, overlay),
+                    // Restoring the next picture discards the encoded image too.
+                    store.is_some()
+                        || q.saved_overlay != Some(overlay_token)
+                        || q.encoded_id != Some(base_key.picture)
                 };
                 self.quality_neural.new_picture = store.is_some();
                 self.neural_pump(&base_key);
@@ -3570,7 +3598,8 @@ impl Gpu {
                 adopt = ad;
                 self.uploaded_bytes += uploaded;
                 if ahead {
-                    let q = self.quality.as_ref().unwrap();
+                    let q = self.quality.as_mut().unwrap();
+                    q.drop_unshown();
                     let pick = neural_slices::slot_for(q.kept(), raw);
                     if self.ensure_saved_slot(pick, key.settings.canvas) {
                         self.quality.as_mut().unwrap().saved[pick].invalidate();
@@ -3850,9 +3879,9 @@ impl Gpu {
             (Some(sa), None) if need_b || stores => Some((ep_b_pref.clone(), raw_b, 1 - sa)),
             _ => None,
         };
-        // A far picture only stored leaves the picture on screen as it is.
         let fresh = miss_endpoint.is_some();
-        let reused_synth = (!fresh || (slot_a.is_some() && !need_b))
+        // A restoration discards the encoded image too.
+        let reused_synth = !fresh
             && self
                 .quality
                 .as_ref()
