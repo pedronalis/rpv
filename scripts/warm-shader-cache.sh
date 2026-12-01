@@ -39,7 +39,7 @@ fi
 [[ ${#files[@]} -gt 0 ]] || { echo 'no file to open' >&2; exit 1; }
 
 work=$(mktemp -d "$HOME/.cache/rpv-warm.XXXXXX")
-trap 'hypr-isolado down >/dev/null 2>&1 || true; rm -rf "$work"' EXIT
+trap 'rm -rf "$work"' EXIT
 cp "$binary" "$work/rpv"
 mkdir -p "$work/config/rpv" "$work/state" "$work/cache"
 cp "${XDG_CONFIG_HOME:-$HOME/.config}"/rpv/*.conf "$work/config/rpv/" 2>/dev/null || true
@@ -48,7 +48,12 @@ cp -r "${XDG_CACHE_HOME:-$HOME/.cache}/rpv" "$work/cache/" 2>/dev/null || true
 # The flags the desktop entry uses, so the same pipelines are built.
 flags=$(sed -nE 's|^Exec=.*bin/rpv" (.*) %f$|\1|p' "$HOME/.local/share/applications/rpv.desktop" 2>/dev/null || true)
 
-hypr-isolado up 2560x1440 --bind "$work" --bind "$cache" >/dev/null
+hypr-isolado up 2560x1440 --bind "$work" --bind "$cache" >/dev/null || {
+    echo 'the isolated Hyprland did not start' >&2
+    exit 75
+}
+# Only after a successful start: `down` takes whichever instance is up, even another session's.
+trap 'hypr-isolado down >/dev/null 2>&1 || true; rm -rf "$work"' EXIT
 n=0
 for file in "${files[@]}"; do
     n=$((n + 1))
