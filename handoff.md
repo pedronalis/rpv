@@ -1,5 +1,5 @@
 ## Estado
-Atualizado: 2026-12-01 13:17
+Atualizado: 2026-12-01 14:35
 - Meia tela com riscos ao abrir (27/11 19:05, sessão b3ff0b88): o Hyprland mapeia em mosaico (1260x1400 ao lado de
   outra janela) e só concede a tela cheia depois do primeiro buffer; a primeira imagem era montada nesse tamanho e
   ficava esticada com bordas repetidas enquanto o laço montava de novo a cadeia para 2560x1440 (3,2 a 3,8 s sem cache
@@ -136,8 +136,7 @@ Atualizado: 2026-12-01 13:17
 - Histórico até 25/11: `docs/history/handoff-ate-2026-11-25.md`.
 
 ## Próximo
-Medir a busca no Hi10 (Estacionamento) quando o Pedro responder "roda" (placa livre, ~10 min; `seekcmp.sh` cede sozinho). Não rodar sem a palavra dele: ver o incidente de 01/12.
-Juntar `espreme/2026-11-30` (ponta `4398de8`; o instalado é `efc45b4`, sem a correção do som) na `main` quando o Pedro mandar; `git merge-tree` sem conflito com `main` e com `feat/estabiliza` em 01/12. Até lá, próxima mudança no player parte dela, não de `feat/estabiliza`. Revisão local do build instalado no dia a dia e retorno do testador (João) no novo `target/windows/rpv-windows.zip` (`b5af82a1…`).
+Juntar `espreme/2026-11-30` (ponta `67c7437`; o instalado é `efc45b4`, sem a correção do som E-AC-3 nem a da busca) na `main` quando o Pedro mandar; `git merge-tree` sem conflito com `main` e com `feat/estabiliza` em 01/12. Até lá, próxima mudança no player parte dela, não de `feat/estabiliza`. Revisão local do build instalado no dia a dia e retorno do testador (João) no novo `target/windows/rpv-windows.zip` (`b5af82a1…`).
 
 ## Verificação
 - `~/.local/bin/rpv`: `sha256sum ~/.local/bin/rpv` deve dar `b6a5cc1564b95301c9dbcf4e5634a67c8575bc15a26faffc723cbde803a1b5c0`.
@@ -154,7 +153,8 @@ Juntar `espreme/2026-11-30` (ponta `4398de8`; o instalado é `efc45b4`, sem a co
 
 ## Estacionamento
 - Achados da espreme 30/11. Corrigidos em `4398de8` (ramo `espreme/2026-11-30`, NÃO instalado): expoente negativo no E-AC-3 (teste vermelho antes, verde depois; fuzz em depuração caía em 7,6 s, agora 60 s e 1.418 casos sem queda) e `tests/fate.rs` (conferia 3 de 8 amostras, agora 8 de 8). Aberto: `plan_cost.rs`, chave com `DefaultHasher` sobre todos os shaders; no pior caso a rede é medida de novo e o arquivo velho fica; mudança de plano com o mesmo número de passos não invalida.
-- Busca no Hi10 (`clips/hi10.mkv`, 1440x1080, não 720p): após buscar, 0 imagens inventadas/s aos 2 s e 5 s, 28-35/s aos 15 s, contra ~148/s sem busca (antigo e novo iguais, 3 rodadas, `inv.log`, SEM `--interp all`, ou seja, modo câmera). Hipótese: cena sem movimento de câmera nessas posições. Comparar as mesmas posições com e sem busca, nos modos câmera e all (`~/.cache/espreme/rpv/20261130/harness/seekcmp.sh`). As 7 execuções de 01/12 são inválidas (placa dividida).
+- Busca lenta (01/12, `67c7437` em `espreme/2026-11-30`, NÃO instalado): buscar decodifica desde o quadro-chave anterior, com a janela parada, e o relógio andava junto; a busca pulava o mesmo tanto de vídeo. Corrigido: o relógio espera o destino (`Decoder::seek`). Prova: `hi10.mkv` (quadro-chave a 16,9 s) no isolado, `--interp all`, 2 rodadas cada: saltos de imagem nos 6 s seguintes 33/33 → 0/0, todos os 24 quadros/s entregues, fim 39,16 s → 34,33/33,03 s; teste `a_slow_seek_lands_on_its_target_and_keeps_the_pause_state` (falhava por 0,409 s) e o do ramo com som; suíte `-p rpv` verde. No uso dele (diário do player, com som): 10 de 10 buscas de passo só fecham em 5 s com o relógio andando; a de 2,96 s (Mushoku) pulou 2,96 s. Revisão de código `low` voltou vazia em 2,8 s: vale pouco. A interpolação não tem defeito na busca: o "0 inventadas" do modo câmera é a cena (23–25 s, igual sem busca; `seq/165` de `prof.csv` não é relógio quando a janela para). Não provado na tela dele nem no áudio real do isolado (sem som lá).
+- Trava da busca (aberto, não mexido): a janela não apresenta enquanto decodifica até o destino: 4,3–6,1 s no `hi10.mkv`; nas 22 buscas reais dele desde 27/11, 4 passaram de 1 s (máx. 2,96 s, inclusive x265 por placa, causa não medida). Teto medido com ffmpeg em 4 núcleos: 2,8 s; pulando quadros descartáveis, 2,0 s. O decodificador Hi10 usa até 4 threads (`rpv-h264sw/src/lib.rs:1036`). Caminhos: pular quadros descartáveis até o destino (médio, ganho parcial) ou buscar sem parar a janela, mostrando o quadro-chave primeiro (grande).
 - Incidente 01/12 10:58-10:59: teste do rpv no isolado junto com `inkling-bench` (ik-llama-server, outra sessão) encheu a placa: 16 falhas de alocação do driver, 0 Xid, Pedro entrou num tty às 10:59:24 e desligou no botão às 10:59:36 (que a tela travou é dedução). Nada do repo checa memória livre da placa antes de subir o isolado (`hypr-isolado up` e `scripts/warm-shader-cache.sh` também não); `seekcmp.sh` agora checa e cede. O player, com a placa cheia, fecha com `ERROR_OUT_OF_DEVICE_MEMORY` cru ou desliga a interpolação até reabrir.
 - Arrastar para redimensionar uma janela flutuante agora apresenta um quadro preto a cada passo de tamanho (`present_black` em `resize`, `b8951a8`); não medido se pisca. Medir no isolado com janela flutuante se o Pedro notar.
 - `crates/rpv-vkvideo/tests/motion_gpu.rs:1655` lê `~/dev/worktrees/rpv-ritmo/target/motion-f3` por caminho fixo
