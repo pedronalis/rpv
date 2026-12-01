@@ -2292,12 +2292,16 @@ impl Gpu {
             }
             _ => return,
         };
-        let began = unsafe { q.pipeline.sliced_begin(input) }.is_ok();
+        let began = unsafe { q.pipeline.sliced_begin(input) };
         let n = self.quality_neural.next.take().unwrap();
-        if began {
-            s.begin(n.id, rpv_core::clock::monotonic_ns());
-            q.lease = n.gpu;
-            q.lease_armed = false;
+        match began {
+            Ok(_) => {
+                s.begin(n.id, rpv_core::clock::monotonic_ns());
+                q.lease = n.gpu;
+                q.lease_armed = false;
+            }
+            // The picture is shown classic when its turn comes.
+            Err(e) => neural::say_once(format!("a picture could not be restored ahead: {e}")),
         }
     }
     /// Draws each source frame gets at the current refresh, frame rate and pacing

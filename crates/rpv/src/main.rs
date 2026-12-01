@@ -2573,6 +2573,11 @@ impl App {
                 } else {
                     decoded_next.map(rpv::interp::NextAhead::Borrowed)
                 };
+                let next_ahead = if gpu.restoration_slice_count() > 0 {
+                    self.interp.ahead_on_device(next_ahead)
+                } else {
+                    next_ahead
+                };
                 gpu.set_next_frame(next_ahead.as_ref().map(rpv::interp::NextAhead::as_frame));
                 // A held picture whose overlay and subtitles are what was asked for need not be
                 // presented again while nothing changes; anything still rendering keeps drawing.

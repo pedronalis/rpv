@@ -841,6 +841,22 @@ impl Interp {
         }
     }
 
+    /// The next picture to restore ahead, of the same kind as the one on screen: with interpolation
+    /// on, a processor picture is drawn from its device copy (as in `own`), so the network must
+    /// start on that copy, under the name it will be drawn with. Without a copy it stays as it is.
+    pub fn ahead_on_device<'a>(&mut self, next: Option<NextAhead<'a>>) -> Option<NextAhead<'a>> {
+        if self.mode == Mode::Off || self.unavailable.is_some() {
+            return next;
+        }
+        match next {
+            Some(NextAhead::Borrowed(f @ Frame::Cpu(_))) => Some(
+                self.device_frame(f)
+                    .map_or(NextAhead::Borrowed(f), |g| NextAhead::OwnedGpu(Frame::Gpu(g))),
+            ),
+            next => next,
+        }
+    }
+
     /// The "rife2x" rule at `t_ns` (after the pictures before it were dropped, as in `frame`).
     pub fn want_2x(&self, t_ns: i64, held: bool) -> Want2x {
         let span = match (self.pics.front(), self.pics.get(1)) {
