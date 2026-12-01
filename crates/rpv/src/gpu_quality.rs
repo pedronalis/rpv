@@ -140,6 +140,10 @@ pub(super) struct NeuralState {
     /// The networks of this file the interpolation went off beside, too slow with it
     /// ([`neural::late_step`]); keyed like `slow` and as long lived.
     interp_yielded: Vec<(Net, [u32; 2])>,
+    /// The clock stood still at the last refresh.
+    still: bool,
+    /// The clock moved again a while before this instant: the card may still be slow.
+    awake_ns: u64,
     /// The last draw processed a new picture: what the GPU profile writes as `new_frame=1`.
     new_picture: bool,
 }
@@ -460,6 +464,8 @@ struct Next {
     raw: Option<u64>,
     cpu: Option<Vec<u8>>,
     gpu: Option<Frame>,
+    /// The picture on screen itself, held without the network's output.
+    own: bool,
 }
 impl NeuralState {
     pub(super) fn new(key: NeuralKey) -> Self {
@@ -504,6 +510,8 @@ impl NeuralState {
             decided: None,
             interp: rpv::interp::Mode::Off,
             interp_yielded: vec![],
+            still: false,
+            awake_ns: 0,
             new_picture: false,
         }
     }
@@ -751,16 +759,21 @@ impl SavedSlot {
     }
     /// Restored with the same choices, whatever the picture.
     fn matches(&self, candidate: &Key, grain_opt: bool) -> bool {
+        self.key.as_ref().is_some_and(|saved| {
+            saved.grain_model == candidate.grain_model
+                && saved.grain_floor == candidate.grain_floor
+                && saved.upscaled_master == candidate.upscaled_master
+        }) && self.matches_but_scans(candidate, grain_opt)
+    }
+    /// Restored with the same choices, whatever the background scans told of the file.
+    fn matches_but_scans(&self, candidate: &Key, grain_opt: bool) -> bool {
         let Some(saved) = &self.key else {
             return false;
         };
         self.grain_opt == grain_opt
             && saved.settings == candidate.settings
-            && saved.grain_model == candidate.grain_model
-            && saved.grain_floor == candidate.grain_floor
             && saved.metadata == candidate.metadata
             && saved.edge_upscale == candidate.edge_upscale
-            && saved.upscaled_master == candidate.upscaled_master
             && saved.shift == candidate.shift
     }
 }
@@ -846,14 +859,21 @@ impl Quality {
         [self.saved[0].kept(), self.saved[1].kept()]
     }
     /// The slot of the picture whose names are `raw` and `copy`, restored with the choices of `key`.
+    /// When a scan of the file ends meanwhile, the network's picture stays: its output is gone, and
+    /// drawing it again would take the network away.
     fn find_saved(&self, key: &Key, raw: u64, copy: u64, grain_opt: bool) -> Option<usize> {
         let finished = neural_slices::finished(self.slicer.as_ref(), raw, copy);
-        self.saved.iter().position(|s| {
-            !self.saved_disabled
-                && s.canvas.is_some()
-                && s.matches(key, grain_opt)
-                && s.kept.serves(raw, finished)
-        })
+        let serves = |s: &SavedSlot| {
+            !self.saved_disabled && s.canvas.is_some() && s.kept.serves(raw, finished)
+        };
+        self.saved
+            .iter()
+            .position(|s| serves(s) && s.matches(key, grain_opt))
+            .or_else(|| {
+                self.saved.iter().position(|s| {
+                    serves(s) && s.kept.network && !finished && s.matches_but_scans(key, grain_opt)
+                })
+            })
     }
     /// The picture of `slot` is on screen at this refresh.
     fn show_saved(&mut self, slot: usize) {
@@ -1341,6 +1361,14 @@ impl Gpu {
             .and_then(|q| q.slicer.as_ref())
             .and_then(Scheduler::tracked_id)
     }
+    /// Told at every refresh whether the clock stands still. A card that rested is slow for a while,
+    /// and the frames it makes late then say nothing of the network's speed.
+    pub(super) fn neural_wake(&mut self, still: bool) {
+        let n = &mut self.quality_neural;
+        if std::mem::replace(&mut n.still, still) && !still {
+            n.awake_ns = rpv_core::clock::monotonic_ns() + neural_slices::WAKE_NS;
+        }
+    }
     /// Whether the network's picture for source picture `id` is at hand: held by the pipeline, or
     /// saved restored.
     pub fn neural_holds(&self, id: u64) -> bool {
@@ -1371,6 +1399,10 @@ impl Gpu {
             self.quality_neural.next = None;
             return;
         }
+        // The picture held on screen goes first; what follows it stays offered.
+        if self.neural_wants_own() {
+            return;
+        }
         let Some((f, raw)) = next else {
             self.quality_neural.next = None;
             self.quality_neural.next_seen = None;
@@ -1394,12 +1426,14 @@ impl Gpu {
                 raw,
                 cpu: Some(b),
                 gpu: None,
+                own: false,
             }),
             Frame::Gpu(g) => Some(Next {
                 id,
                 raw,
                 cpu: None,
                 gpu: Some(Frame::Gpu(g.clone())),
+                own: false,
             }),
         };
     }
@@ -2310,6 +2344,12 @@ impl Gpu {
             .fold(0.0, f64::max);
         Some((ms * 1e6).round() as u64)
     }
+    /// The picture held on screen waits to start its own run.
+    fn neural_wants_own(&self) -> bool {
+        let own = self.quality_neural.next.as_ref().filter(|n| n.own);
+        let slicer = self.quality.as_ref().and_then(|q| q.slicer.as_ref());
+        own.zip(slicer).is_some_and(|(n, s)| s.wants_own(n.id))
+    }
     /// No network work that needs the refreshes: no slice run or slice in flight, no frame waiting
     /// to start one, no plan being made, no paired interpolation engaged.
     fn neural_idle(&self) -> bool {
@@ -2324,6 +2364,7 @@ impl Gpu {
             && n.paired_job.is_none()
             && n.want.is_none()
             && !self.paired_engaged()
+            && !self.neural_wants_own()
     }
     pub(super) fn paired_engaged(&self) -> bool {
         self.quality_neural
@@ -2342,7 +2383,12 @@ impl Gpu {
             return;
         };
         s.follow(n.id);
-        if !s.wants(n.id) {
+        let wants = if n.own {
+            s.wants_own(n.id)
+        } else {
+            s.wants(n.id)
+        };
+        if !wants {
             return;
         }
         let input = match (&n.cpu, &n.gpu) {
@@ -2858,7 +2904,10 @@ impl Gpu {
             None
         };
         let now_ns = rpv_core::clock::monotonic_ns();
-        let refresh_ns = self.known_refresh_ns().unwrap_or(0);
+        let refresh_ns = match self.known_refresh_ns() {
+            Some(ns) if now_ns >= self.quality_neural.awake_ns => ns,
+            _ => 0,
+        };
         let paused = self
             .metadata
             .get(&(self.present_id + 1))
@@ -2928,7 +2977,25 @@ impl Gpu {
                     refresh_ns,
                     self.quality_neural.next_seen,
                 );
-                if shown == Shown::Classic {
+                let whole = q.pipeline.sliced_makes_whole();
+                if shown == Shown::Classic && whole {
+                    s.made_whole(key.picture);
+                } else if shown == Shown::Classic && paused && s.wants_own(key.picture) {
+                    let gpu = match frame {
+                        Frame::Gpu(g) => Some(Frame::Gpu(g.clone())),
+                        Frame::Cpu(_) => None,
+                    };
+                    self.quality_neural.next = Some(Next {
+                        id: key.picture,
+                        raw: None,
+                        cpu: bytes.clone(),
+                        gpu,
+                        own: true,
+                    });
+                    // What follows it is offered again once its run began.
+                    self.quality_neural.next_seen = None;
+                }
+                if shown == Shown::Classic && !whole {
                     let next = self.quality_neural.next.as_ref().map(|n| n.id);
                     let kept = [q.saved[0].kept(), q.saved[1].kept()];
                     let begun = q.begun.as_ref().map(|(g, raw)| (g.identity(), *raw));
@@ -2968,7 +3035,7 @@ impl Gpu {
                     }
                 }
                 q.pipeline.sliced_show(shown == Shown::Network)?;
-                if shown == Shown::Network && !q.pipeline.sliced_holds(key.picture) {
+                if shown == Shown::Network && !whole && !q.pipeline.sliced_holds(key.picture) {
                     adopt = Some(key.picture);
                 }
             } else {

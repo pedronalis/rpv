@@ -1080,6 +1080,7 @@ impl Gpu {
         self.sc.color_space == vk::ColorSpaceKHR::HDR10_ST2084_EXT
     }
     pub fn stamp(&mut self, pts_us: i64, target: u64, audio_ns: i64, paused: bool) {
+        self.neural_wake(paused);
         self.metadata
             .insert(self.present_id + 1, (pts_us, target, audio_ns, paused));
     }

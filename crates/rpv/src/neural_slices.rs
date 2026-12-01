@@ -294,6 +294,10 @@ pub const SETTLE_AFTER_LATE: u32 = 3;
 /// Backstop for a frame period shorter than the plan (no run can ever have all its refreshes): this
 /// many late frames in a row, of any kind, give the network up too.
 pub const SETTLE_AFTER_ANY_LATE: u32 = 48;
+/// After a stretch with the clock still, no late frame is fair for this long: the card comes back
+/// from its low power state 2 to 3 times slower for 0.3 to 0.45 s (01/12: a 10 s pause took the
+/// network away, 3 late frames 0.2 to 0.4 s after the clock moved).
+pub const WAKE_NS: u64 = 1_000_000_000;
 /// Paired plan: this many late pairs in a row (the first refresh that asks for a pair's invented
 /// picture does not have it) give the plan up; covers the cold card (about 11 pairs) and the
 /// structural late pair after an open or seek.
@@ -470,6 +474,20 @@ impl Scheduler {
             && self.held != Some(next)
             && !self.slices.is_empty()
     }
+    /// The picture on screen is made whole in this draw, with no run of its own.
+    pub fn made_whole(&mut self, id: u64) {
+        self.held = Some(id);
+        self.fresh = false;
+    }
+    /// Whether to start a run for `id`, the picture on screen. Only while the clock stands still: in
+    /// motion it takes the run of the picture that follows.
+    pub fn wants_own(&self, id: u64) -> bool {
+        self.run.is_none()
+            && self.ready.is_none()
+            && self.shown == Some(id)
+            && self.held != Some(id)
+            && !self.slices.is_empty()
+    }
     /// Whether a recut or a reset dropped the work for `id`: once, so a frame still offered is
     /// prepared again (an offer is otherwise prepared once).
     pub fn take_dropped(&mut self, id: u64) -> bool {
@@ -516,8 +534,8 @@ impl Scheduler {
     /// What frame `id`, being drawn now, gets. A frame that is paused with its own run unfinished
     /// keeps that run: the slices go on and `refresh_due` says when to draw it again.
     /// `now_ns` is the monotonic time of this draw and `refresh_ns` the output's refresh period (0
-    /// when not known yet: no late frame is fair then). `ahead` is the frame offered next: its run
-    /// or finished output outlives the change of picture.
+    /// when not known yet or the card just woke: no late frame is fair then). `ahead` is the frame
+    /// offered next: its run or finished output outlives the change of picture.
     pub fn show(
         &mut self,
         id: u64,
@@ -2162,6 +2180,38 @@ mod tests {
         assert_eq!(s.show(2, false, 3 * R, R, Some(2)), Shown::Network);
         assert_eq!((s.counts(), s.settled_late()), ((1, 0), false));
         assert!(s.wants(3));
+    }
+
+    #[test]
+    fn a_picture_held_without_a_run_gets_its_own_then_the_next_one_starts() {
+        let mut s = Scheduler::new(vec![0..1, 1..2]);
+        assert!(!s.wants_own(1), "not on screen yet");
+        assert_eq!(s.show(1, true, 0, R, None), Shown::Classic);
+        assert!(s.wants_own(1));
+        s.begin(1, 0);
+        for _ in 0..2 {
+            s.follow(2);
+            assert!(!s.wants(2) && !s.idle(Some(2)));
+            s.step();
+            s.completed();
+        }
+        assert!(s.refresh_due());
+        assert_eq!(s.show(1, true, 3 * R, R, Some(2)), Shown::Network);
+        assert!(s.wants(2) && !s.wants_own(1));
+        assert_eq!(s.counts(), (1, 0));
+        s.reset();
+        assert_eq!(s.show(3, true, 0, R, None), Shown::Classic);
+        s.made_whole(3);
+        assert!(!s.wants_own(3) && s.finished(3) && s.idle(None) && s.wants(4));
+        assert_eq!(s.show(3, true, 0, R, None), Shown::Network);
+        // Started late in the wait, its picture leaves first: the run gives way.
+        s.begin(2, 0);
+        s.reset();
+        s.show(5, true, 0, R, None);
+        s.begin(5, 0);
+        assert_eq!(s.show(6, false, R, R, Some(6)), Shown::Classic);
+        assert!(s.wants(7));
+        assert_eq!(s.counts(), (1, 0));
     }
 
     #[test]
