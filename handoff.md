@@ -152,6 +152,8 @@ Juntar `espreme/2026-11-30` (`efc45b4`, o build instalado) na `main` quando o Pe
   `installed-before-final-r2g.8sPfRMJZ/` (este tem a R2F como rede alternativa).
 
 ## Estacionamento
+- Achados da espreme 30/11, não mexidos (existem também na `main` e no build anterior): (1) `rpv-ac3` `decode_exponents` só rejeita expoente > 24; negativo passa e, no caminho AHT do E-AC-3 (`decode.rs:1519`), desloca errado em release e cai em depuração. FFmpeg rejeita os dois lados; correção: `!(0..=24).contains(&prevexp)`. Só com som estragado. (2) `tests/fate.rs::decode_file` manda o arquivo inteiro num pacote, estoura a fila de 64 quadros e o `.ok()?` diz "sample not present": 5 de 8 amostras do AC-3 nunca são conferidas; o player manda um quadro por pacote. (3) `plan_cost.rs`: chave com `DefaultHasher` sobre todos os shaders; no pior caso a rede é medida de novo e o arquivo velho fica; mudança de plano com o mesmo número de passos não invalida.
+- Hi10 720p na config do Pedro: após buscar, 0 imagens inventadas/s aos 2 s e 5 s, 28-35/s aos 15 s, contra ~148/s sem busca (antigo e novo iguais, 3 rodadas no isolado, `inv.log`). Não investigado.
 - Arrastar para redimensionar uma janela flutuante agora apresenta um quadro preto a cada passo de tamanho (`present_black` em `resize`, `b8951a8`); não medido se pisca. Medir no isolado com janela flutuante se o Pedro notar.
 - `crates/rpv-vkvideo/tests/motion_gpu.rs:1655` lê `~/dev/worktrees/rpv-ritmo/target/motion-f3` por caminho fixo
   (teste ignorado; os dados não existem desde 18/11).
