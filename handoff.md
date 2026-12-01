@@ -136,7 +136,7 @@ Atualizado: 2026-11-30 19:42
 - Histórico até 25/11: `docs/history/handoff-ate-2026-11-25.md`.
 
 ## Próximo
-Juntar `espreme/2026-11-30` (`efc45b4`, o build instalado) na `main` quando o Pedro mandar; `git merge-tree` sem conflito com `main` e com `feat/estabiliza` em 01/12. Até lá, próxima mudança no player parte dela, não de `feat/estabiliza`. Revisão local do build instalado no dia a dia e retorno do testador (João) no novo `target/windows/rpv-windows.zip` (`b5af82a1…`).
+Juntar `espreme/2026-11-30` (ponta `4398de8`; o instalado é `efc45b4`, sem a correção do som) na `main` quando o Pedro mandar; `git merge-tree` sem conflito com `main` e com `feat/estabiliza` em 01/12. Até lá, próxima mudança no player parte dela, não de `feat/estabiliza`. Revisão local do build instalado no dia a dia e retorno do testador (João) no novo `target/windows/rpv-windows.zip` (`b5af82a1…`).
 
 ## Verificação
 - `~/.local/bin/rpv`: `sha256sum ~/.local/bin/rpv` deve dar `b6a5cc1564b95301c9dbcf4e5634a67c8575bc15a26faffc723cbde803a1b5c0`.
@@ -152,8 +152,9 @@ Juntar `espreme/2026-11-30` (`efc45b4`, o build instalado) na `main` quando o Pe
   `installed-before-final-r2g.8sPfRMJZ/` (este tem a R2F como rede alternativa).
 
 ## Estacionamento
-- Achados da espreme 30/11, não mexidos (existem também na `main` e no build anterior): (1) `rpv-ac3` `decode_exponents` só rejeita expoente > 24; negativo passa e, no caminho AHT do E-AC-3 (`decode.rs:1519`), desloca errado em release e cai em depuração. FFmpeg rejeita os dois lados; correção: `!(0..=24).contains(&prevexp)`. Só com som estragado. (2) `tests/fate.rs::decode_file` manda o arquivo inteiro num pacote, estoura a fila de 64 quadros e o `.ok()?` diz "sample not present": 5 de 8 amostras do AC-3 nunca são conferidas; o player manda um quadro por pacote. (3) `plan_cost.rs`: chave com `DefaultHasher` sobre todos os shaders; no pior caso a rede é medida de novo e o arquivo velho fica; mudança de plano com o mesmo número de passos não invalida.
-- Hi10 720p na config do Pedro: após buscar, 0 imagens inventadas/s aos 2 s e 5 s, 28-35/s aos 15 s, contra ~148/s sem busca (antigo e novo iguais, 3 rodadas no isolado, `inv.log`). Não investigado.
+- Achados da espreme 30/11. Corrigidos em `4398de8` (ramo `espreme/2026-11-30`, NÃO instalado): expoente negativo no E-AC-3 (teste vermelho antes, verde depois; fuzz em depuração caía em 7,6 s, agora 60 s e 1.418 casos sem queda) e `tests/fate.rs` (conferia 3 de 8 amostras, agora 8 de 8). Aberto: `plan_cost.rs`, chave com `DefaultHasher` sobre todos os shaders; no pior caso a rede é medida de novo e o arquivo velho fica; mudança de plano com o mesmo número de passos não invalida.
+- Busca no Hi10 (`clips/hi10.mkv`, 1440x1080, não 720p): após buscar, 0 imagens inventadas/s aos 2 s e 5 s, 28-35/s aos 15 s, contra ~148/s sem busca (antigo e novo iguais, 3 rodadas, `inv.log`, SEM `--interp all`, ou seja, modo câmera). Hipótese: cena sem movimento de câmera nessas posições. Comparar as mesmas posições com e sem busca, nos modos câmera e all (`~/.cache/espreme/rpv/20261130/harness/seekcmp.sh`). As 7 execuções de 01/12 são inválidas (placa dividida).
+- Incidente 01/12 10:58-10:59: teste do rpv no isolado junto com `inkling-bench` (ik-llama-server, outra sessão) encheu a placa: 16 falhas de alocação do driver, 0 Xid, Pedro desligou no botão. Nada do repo checa memória livre da placa antes de subir o isolado (`hypr-isolado up` e `scripts/warm-shader-cache.sh` também não); `seekcmp.sh` agora checa e cede. O player, com a placa cheia, fecha com `ERROR_OUT_OF_DEVICE_MEMORY` cru ou desliga a interpolação até reabrir.
 - Arrastar para redimensionar uma janela flutuante agora apresenta um quadro preto a cada passo de tamanho (`present_black` em `resize`, `b8951a8`); não medido se pisca. Medir no isolado com janela flutuante se o Pedro notar.
 - `crates/rpv-vkvideo/tests/motion_gpu.rs:1655` lê `~/dev/worktrees/rpv-ritmo/target/motion-f3` por caminho fixo
   (teste ignorado; os dados não existem desde 18/11).
