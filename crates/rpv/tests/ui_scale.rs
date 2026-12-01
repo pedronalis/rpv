@@ -494,7 +494,7 @@ fn the_stats_overlay_fits_every_state_language_and_shape() {
             2 => {
                 s.net = Some((Net::Restore2xAnime, [1280, 720]));
                 s.interp = Mode::Off;
-                s.interp_off = Some(InterpOff::Beside2x);
+                s.interp_off = Some(InterpOff::BesideNetwork);
             }
             3 => s.net_skipped = Some((Net::Restore2xAnime, NetOff::Slow)),
             _ => {
