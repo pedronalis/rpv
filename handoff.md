@@ -138,7 +138,7 @@ Atualizado: 2026-12-01 18:25
 - Histórico até 25/11: `docs/history/handoff-ate-2026-11-25.md`.
 
 ## Próximo
-Juntar `espreme/2026-11-30` (instalado: `6570e02`; plano `docs/plans/2026-12-01-camera-junto.md`, concluído) na `main` quando o Pedro mandar; `git merge-tree` sem conflito com `main` e com `feat/estabiliza` medido na ponta `67c7437`, repetir na atual. Até lá, próxima mudança no player parte dela, não de `feat/estabiliza`. Revisão local do build instalado no dia a dia e retorno do testador (João) no novo `target/windows/rpv-windows.zip` (`b5af82a1…`).
+Juntar `espreme/2026-11-30` (instalado: `6570e02`; plano `docs/plans/2026-12-01-camera-junto.md`, concluído) na `main` quando o Pedro mandar; `git merge-tree` sem conflito com `main` e com `feat/estabiliza` medido na ponta atual em 01/12. Até lá, próxima mudança no player parte dela, não de `feat/estabiliza`. Revisão local do build instalado no dia a dia e retorno do testador (João) no novo `target/windows/rpv-windows.zip` (`b5af82a1…`).
 
 ## Verificação
 - `~/.local/bin/rpv`: `sha256sum ~/.local/bin/rpv` deve dar `6b33063fbeeedcf668effc1f74092f31b3eda5c4e700e333b5f9ad04ddbdd48e`.
