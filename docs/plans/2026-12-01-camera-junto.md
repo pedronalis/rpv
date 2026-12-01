@@ -75,8 +75,10 @@ fn find_saved(q: &Quality, key: &Key, raw: u64, copy: Option<u64>, grain: bool) 
   Instalado × novo, imagens sem restauração: pan720 166,7 Hz 62-68 (sem o corte) × 0; pan720hw 63 × 0; pan1080 61 × 2 (abertura); hi10 778 × 1-2; mushoku03-tree 29 × 2; mushoku03-still 37 × 2; arslan-105 400 × 1; bok720 2. 142,9 Hz: pan720 61 × 0, pan720hw 65 × 0, pan1080 56 × 2. Nenhuma recusa, nenhuma queda em pausa e buscas, nenhuma invenção segurada. Tremor igual (mediana igual, 0% acima de 3 ms). Derivados: 704x480, 1024x576, 960x720 e 720p60 sem queda. Queda forçada na ordem da tabela, arquivo novo volta com as duas. Painel pt e en conferido.
 - [x] 6. 🔍 `/code-review high` (concorrência e motor); corrigir o que reprova.
   10 achados. Corrigidos em `6570e02`: 1 (o player fechava se faltasse memória de vídeo: falha forçada derruba o antigo 3 de 3 e o novo segue 3 de 3), 2, 3, 5, 6 e 9; trocar a interpolação mostrava 2 imagens originais em 720p, agora 0. 4 e 7 não procedem. 8 e 10 sem efeito visível: Estacionamento. Remedido depois do conserto: pan720 0, pan720hw 0, pan1080 2, hi10 1, arslan-105 1; buscas na pausa em pan1080 4-5 × 4-5 (3 pares).
-- [ ] 7. **Instalar.** Conferir que o instalado ainda é `36b94c60fb0d`; volta em `target/installed-before-camera-junto-20261201/`; copiar e renomear; `scripts/warm-shader-cache.sh`; origem, SHA-256 e volta em `handoff.md` (commit local só desse arquivo); conferir `cmp`.
-- [ ] 8. **Limpeza.** `target/` da worktree, `bin/C1`, clipes temporários; `estado.md`.
+- [x] 7. **Instalar.** Conferir que o instalado ainda é `36b94c60fb0d`; volta em `target/installed-before-camera-junto-20261201/`; copiar e renomear; `scripts/warm-shader-cache.sh`; origem, SHA-256 e volta em `handoff.md` (commit local só desse arquivo); conferir `cmp`.
+  Instalado 01/12 18:20: `6b33063fbeee` (`6570e02`), volta `36b94c60fb0d`, cache aquecido.
+- [x] 8. **Limpeza.** `target/` da worktree, `bin/C1`, clipes temporários; `estado.md`.
+  Feita em 01/12.
 
 ## Medição (isolado, `--interp all`, cópia byte a byte do instalado × novo, intercalado)
 
