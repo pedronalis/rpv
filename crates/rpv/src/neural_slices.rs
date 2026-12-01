@@ -412,6 +412,10 @@ impl Scheduler {
             || self.ready == Some(id)
             || self.run.as_ref().is_some_and(|r| r.id == id)
     }
+    /// Whether the network's output for `id` is finished: held for the screen, or waiting for it.
+    pub fn finished(&self, id: u64) -> bool {
+        self.held == Some(id) || self.ready == Some(id)
+    }
     /// The frame currently held, ready, or running slices, if any.
     pub fn tracked_id(&self) -> Option<u64> {
         self.run.as_ref().map(|r| r.id).or(self.ready).or(self.held)
@@ -586,6 +590,80 @@ impl Scheduler {
     pub fn idle(&self, next: Option<u64>) -> bool {
         self.run.is_none() && !self.refresh_due() && next.is_none_or(|id| !self.wants(id))
     }
+}
+
+// The chain ahead keeps two restored pictures. A picture answers to two names, the file's own
+// and its camera copy's: the network runs under either, and the picture is drawn from either.
+
+/// A restored picture kept off screen: the file's own picture behind it, when it was last on
+/// screen (`None`: stored ahead of its turn), and whether the network drew it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Kept {
+    pub raw: u64,
+    pub shown: Option<u64>,
+    pub network: bool,
+}
+impl Kept {
+    /// Whether this picture is drawn for `raw`: one kept without the network gives way once the
+    /// network's output for that picture is `finished`.
+    pub fn serves(self, raw: u64, finished: bool) -> bool {
+        self.raw == raw && (self.network || !finished)
+    }
+}
+/// Whether the in-between at `alpha` is drawn from the far picture. The rule of `synth_canvas` in
+/// motion.wgsl: Full mixes both, Camera moves the nearer one.
+pub fn needs_far(alpha: f32, local: bool) -> bool {
+    alpha > if local { 0.0 } else { 0.5 }
+}
+/// Whether the network has finished the picture, under either of its names.
+pub fn finished(s: Option<&Scheduler>, raw: u64, copy: u64) -> bool {
+    s.is_some_and(|s| s.finished(raw) || s.finished(copy))
+}
+/// Whether the picture is restored as its camera copy: the name whose output is finished, else
+/// the one with a run, else the one preferred.
+pub fn as_copy(s: Option<&Scheduler>, raw: u64, copy: u64, prefer: bool) -> bool {
+    let Some(s) = s else { return prefer };
+    for known in [Scheduler::finished, Scheduler::tracks] {
+        let (raw, copy) = (known(s, raw), known(s, copy));
+        if raw != copy {
+            return copy;
+        }
+    }
+    prefer
+}
+/// The slot a newly restored `raw` goes to: its own, an empty one, else the one that left the
+/// screen first (a picture still to be shown goes last).
+pub fn slot_for(kept: [Option<Kept>; 2], raw: u64) -> usize {
+    let age = |k: Option<Kept>| k.and_then(|k| k.shown).unwrap_or(u64::MAX);
+    kept.iter()
+        .position(|k| k.is_some_and(|k| k.raw == raw))
+        .or_else(|| kept.iter().position(Option::is_none))
+        .unwrap_or_else(|| usize::from(age(kept[1]) < age(kept[0])))
+}
+/// Whether the finished picture `next` goes to the slot not on screen, so the run of the one after
+/// it can start: never over a picture still to be shown, and once.
+pub fn stores_ahead(other: Option<Kept>, next: u64) -> bool {
+    other.is_none_or(|k| {
+        if k.raw == next {
+            !k.network
+        } else {
+            k.shown.is_some()
+        }
+    })
+}
+/// The near picture where the in-between at `alpha` would be: the weight and the shift that draw
+/// it there. `synth_canvas` moves the near picture by `-alpha * global - shift`.
+pub fn near_carried_on(alpha: f32, shift: [f32; 2], global: [f32; 2]) -> (f32, [f32; 2]) {
+    let more = alpha - 0.5;
+    (
+        0.5,
+        [shift[0] + more * global[0], shift[1] + more * global[1]],
+    )
+}
+/// Whether an in-between of the Camera stays on the near picture, carried on: the far one is
+/// still being restored, and it must not enter without the network.
+pub fn holds_near(far: bool, local: bool, network: bool, far_kept: bool, finished: bool) -> bool {
+    far && !local && network && !far_kept && !finished
 }
 
 // "rife2x": RIFE alone on the file's own frames. The invented picture leaves the engine once, into
@@ -1844,6 +1922,281 @@ mod tests {
         // Before: the copy's draw dropped the drawing's run, and nothing offered it again.
         let (network, ..) = renamed(false);
         assert!(network < 10, "{network} network without the offer kept");
+    }
+
+    /// What `draw_quality` keeps between refreshes, with its decisions taken by the functions it
+    /// calls.
+    struct Chain {
+        s: Scheduler,
+        kept: [Option<Kept>; 2],
+        tick: u64,
+        begun: Option<(u64, u64)>,
+        seen: Option<u64>,
+        pending: Option<(u64, u64)>,
+        classic: Vec<u64>,
+        held: u32,
+    }
+    impl Chain {
+        fn find(&self, raw: u64, copy: u64) -> Option<usize> {
+            let done = finished(Some(&self.s), raw, copy);
+            let serves = |k: &Option<Kept>| k.is_some_and(|k| k.serves(raw, done));
+            self.kept.iter().position(serves)
+        }
+        fn on_screen(&mut self, slot: usize) {
+            self.tick += 1;
+            self.kept[slot].as_mut().unwrap().shown = Some(self.tick);
+        }
+        fn restore(&mut self, slot: usize, id: u64, raw: u64, t: u64) {
+            let network = self.s.show(id, false, t, R, self.seen) == Shown::Network;
+            if !network {
+                self.classic.push(raw);
+            }
+            self.kept[slot] = Some(Kept {
+                raw,
+                shown: None,
+                network,
+            });
+            self.begun.take_if(|b| b.1 == raw);
+        }
+        fn offer(&mut self, next: Option<(u64, u64)>) {
+            match next {
+                None => (self.seen, self.pending) = (None, None),
+                Some((id, _)) => {
+                    if self.s.take_dropped(id) || self.seen != Some(id) {
+                        (self.seen, self.pending) = (Some(id), next);
+                    }
+                }
+            }
+        }
+        fn decoded(&mut self, raw: u64, t: u64) {
+            let copy = self.begun.filter(|b| b.1 == raw).map_or(raw, |b| b.0);
+            let Some(slot) = self.find(raw, copy) else {
+                let id = if as_copy(Some(&self.s), raw, copy, false) {
+                    copy
+                } else {
+                    raw
+                };
+                let slot = slot_for(self.kept, raw);
+                self.restore(slot, id, raw, t);
+                return self.on_screen(slot);
+            };
+            self.on_screen(slot);
+            if let Some((id, next)) = self.begun
+                && next != raw
+                && self.seen == Some(id)
+                && self.s.finished(id)
+                && stores_ahead(self.kept[1 - slot], next)
+            {
+                self.restore(1 - slot, id, next, t);
+            }
+        }
+        fn invented(&mut self, a: (u64, u64), b: (u64, u64), alpha: f32, t: u64) {
+            let far = needs_far(alpha, false);
+            let (mut slot_a, slot_b) = (self.find(a.0, a.1), self.find(b.0, b.1));
+            let done = finished(Some(&self.s), b.0, b.1);
+            let held = holds_near(far, false, true, slot_b.is_some(), done);
+            self.held += u32::from(held);
+            let need_b = far && !held;
+            let stores = done
+                && slot_b.is_none()
+                && slot_a.is_some_and(|a| stores_ahead(self.kept[1 - a], b.0));
+            let name = |s: &Scheduler, p: (u64, u64)| match as_copy(Some(s), p.0, p.1, true) {
+                true => p.1,
+                false => p.0,
+            };
+            let (id_a, id_b) = (name(&self.s, a), name(&self.s, b));
+            if slot_a.is_none() && slot_b.is_none() && need_b {
+                self.restore(0, id_a, a.0, t);
+                slot_a = Some(0);
+            }
+            match (slot_a, slot_b) {
+                (None, Some(sb)) => {
+                    self.restore(1 - sb, id_a, a.0, t);
+                    slot_a = Some(1 - sb);
+                }
+                (None, None) => {
+                    let slot = slot_for(self.kept, a.0);
+                    self.restore(slot, id_a, a.0, t);
+                    slot_a = Some(slot);
+                }
+                (Some(sa), None) if need_b || stores => self.restore(1 - sa, id_b, b.0, t),
+                _ => {}
+            }
+            self.on_screen(slot_a.unwrap());
+            if need_b {
+                self.on_screen(1 - slot_a.unwrap());
+            }
+        }
+        fn start(&mut self, t: u64) {
+            if let Some((id, raw)) = self.pending {
+                self.s.follow(id);
+                if self.s.wants(id) {
+                    self.s.begin(id, t);
+                    self.begun = Some((id, raw));
+                    self.pending = None;
+                }
+            }
+            self.s.step();
+        }
+    }
+
+    /// 400 drawings at 7 refreshes a file frame, decoded and invented alternating, as Camera draws
+    /// them. `repeats`: a third of the drawings is held for two file frames. `cpu`: the next file
+    /// frame has no device copy until it is offered. `early`: the camera copy of the picture after
+    /// the next is built in time. Returns the pictures drawn without the network, the opening's
+    /// two aside, the refreshes held on the near picture and the scheduler's late frames.
+    fn flips(slices: usize, repeats: bool, cpu: bool, early: bool) -> (Vec<u64>, u32, u64) {
+        use crate::interp::{AheadPick, chain_from, pick_ahead_target};
+        const COPY: u64 = 10_000;
+        let raw = |d: u64| 2 * d + 2;
+        let invents = |d: u64| [true, true, false, true, false, false, true, false][d as usize % 8];
+        let mut file = Vec::new();
+        let mut starts = Vec::new();
+        for d in 0..400 {
+            starts.push(file.len() as u64);
+            file.push((raw(d), d));
+            if repeats && d % 3 == 1 {
+                file.push((raw(d) + 1, d));
+            }
+        }
+        let mut c = Chain {
+            s: Scheduler::new((0..slices).map(|i| i..i + 1).collect()),
+            kept: [None; 2],
+            tick: 0,
+            begun: None,
+            seen: None,
+            pending: None,
+            classic: Vec::new(),
+            held: 0,
+        };
+        let mut on_device = None;
+        for (i, &(id, d)) in file.iter().enumerate().take(file.len() - 8) {
+            let next = file[i + 1].0;
+            for k in 0..7u64 {
+                let at_refresh = i as u64 * 7 + k;
+                let t = at_refresh * R;
+                let now = invents(d);
+                c.s.completed();
+                // At a frame boundary the pair is still the one before a picture drawn as decoded.
+                let first = if k == 0 && !now {
+                    d.saturating_sub(1)
+                } else {
+                    d
+                };
+                let pics: Vec<_> = (first..first + 4)
+                    .map(|p| {
+                        let built = p <= d + 1 || early && p == d + 2;
+                        let ns = (starts[p as usize] * 7 * R) as i64;
+                        (ns, raw(p), built.then_some(COPY + p), built)
+                    })
+                    .collect();
+                let raws: Vec<u64> = pics.iter().take(3).map(|p| p.1).collect();
+                let known = !cpu || raws.contains(&next) || on_device == Some(next);
+                let saved = c.kept.map(|k| k.map(|k| k.raw));
+                let at = chain_from(&raws, known.then_some(next), !now, true, false, saved);
+                let offer = match at {
+                    None => {
+                        on_device = Some(next);
+                        Some((next, next))
+                    }
+                    Some(at) => pick_ahead_target(
+                        &pics[..at + 3],
+                        None,
+                        (at, !now),
+                        true,
+                        t as i64,
+                        R,
+                        slices,
+                        saved,
+                        c.s.tracked_id(),
+                    )
+                    .map(|p| match p {
+                        AheadPick::Pic { index, use_shown } => match pics[index] {
+                            (_, raw, Some(copy), _) if use_shown => (copy, raw),
+                            (_, raw, ..) => (raw, raw),
+                        },
+                        AheadPick::Upcoming(_) => unreachable!(),
+                    }),
+                };
+                c.offer(offer);
+                if now {
+                    let span = (starts[d as usize + 1] - starts[d as usize]) * 7;
+                    let alpha = (at_refresh - starts[d as usize] * 7) as f32 / span as f32;
+                    let name = |d: u64| (raw(d), COPY + d);
+                    c.invented(name(d), name(d + 1), alpha, t);
+                } else {
+                    c.decoded(id, t);
+                }
+                c.start(t);
+            }
+        }
+        c.classic.retain(|&r| r > raw(1));
+        (c.classic, c.held, c.s.counts().1)
+    }
+
+    #[test]
+    fn no_picture_after_the_opening_is_drawn_without_the_network() {
+        for slices in [3, 5] {
+            for case in 0..8 {
+                let (repeats, cpu, early) = (case & 1 != 0, case & 2 != 0, case & 4 != 0);
+                let (classic, held, late) = flips(slices, repeats, cpu, early);
+                let what = format!("{slices} slices, repeats {repeats}, cpu {cpu}, early {early}");
+                assert!(classic.is_empty(), "{what}: {} {classic:?}", classic.len());
+                assert!(held <= 4, "{what}: {held} held");
+                assert_eq!(late, 0, "{what}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_picture_stored_ahead_is_no_late_frame_and_frees_the_run() {
+        let mut s = Scheduler::new(vec![0..1, 1..2]);
+        s.show(1, false, 0, R, None);
+        s.begin(2, 0);
+        for _ in 0..2 {
+            s.step();
+            s.completed();
+        }
+        assert!(!s.wants(3), "the finished picture waits for the screen");
+        // Stored while 1 is on screen.
+        assert_eq!(s.show(2, false, 3 * R, R, Some(2)), Shown::Network);
+        assert_eq!((s.counts(), s.settled_late()), ((1, 0), false));
+        assert!(s.wants(3));
+    }
+
+    #[test]
+    fn slots_keep_the_picture_still_to_be_shown() {
+        let kept = |raw, shown| {
+            Some(Kept {
+                raw,
+                shown,
+                network: true,
+            })
+        };
+        assert_eq!(slot_for([None, None], 1), 0);
+        assert_eq!(slot_for([kept(1, Some(1)), None], 2), 1);
+        assert_eq!(slot_for([kept(1, Some(5)), kept(2, Some(4))], 3), 1);
+        assert_eq!(slot_for([kept(1, Some(5)), kept(2, None)], 3), 0);
+        assert_eq!(slot_for([kept(1, None), kept(2, Some(9))], 3), 1);
+        // Its own slot, and after a seek back the older picture still gives way.
+        assert_eq!(slot_for([kept(1, Some(5)), kept(2, None)], 2), 1);
+        assert!(stores_ahead(None, 3));
+        assert!(stores_ahead(kept(9, Some(4)), 3));
+        assert!(!stores_ahead(kept(2, None), 3));
+        assert!(!stores_ahead(kept(3, Some(4)), 3), "already there");
+        let plain = Kept {
+            raw: 3,
+            shown: Some(4),
+            network: false,
+        };
+        assert!(stores_ahead(Some(plain), 3), "kept without the network");
+        assert!(plain.serves(3, false) && !plain.serves(3, true));
+        // Full mixes both pictures and never holds; Camera holds only past the middle.
+        assert!(needs_far(0.1, true) && !needs_far(0.5, false) && needs_far(0.6, false));
+        assert!(holds_near(true, false, true, false, false));
+        assert!(!holds_near(true, true, true, false, false));
+        assert!(!holds_near(true, false, true, false, true));
+        assert!(!holds_near(true, false, false, false, false));
     }
 
     #[test]

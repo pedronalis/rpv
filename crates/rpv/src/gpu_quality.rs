@@ -5,7 +5,7 @@ use rpv::{
     neural::{
         self, Choice, Content, ContentLatch, Net, NetOff, NeuralKey, Situation, StrengthLatch,
     },
-    neural_slices::{self, PairedScheduler, PairedStep, Scheduler, Shown},
+    neural_slices::{self, Kept, PairedScheduler, PairedStep, Scheduler, Shown},
     plan_cost,
     playback::Frame,
 };
@@ -456,6 +456,8 @@ struct Job {
 type SlicedPlan = (Rc<RefCell<rpv_nn::Plan>>, Vec<std::ops::Range<usize>>);
 struct Next {
     id: u64,
+    /// The decoded picture behind it, with interpolation on.
+    raw: Option<u64>,
     cpu: Option<Vec<u8>>,
     gpu: Option<Frame>,
 }
@@ -736,20 +738,23 @@ fn lock_moved(shift: [f32; 2], moved: bool) {
 struct SavedSlot {
     canvas: Option<SavedCanvas>,
     key: Option<Key>,
+    kept: Kept,
     grain_opt: bool,
-    used: u64,
 }
 impl SavedSlot {
     fn invalidate(&mut self) {
         self.key = None;
         self.grain_opt = false;
     }
+    fn kept(&self) -> Option<Kept> {
+        self.key.as_ref().map(|_| self.kept)
+    }
+    /// Restored with the same choices, whatever the picture.
     fn matches(&self, candidate: &Key, grain_opt: bool) -> bool {
         let Some(saved) = &self.key else {
             return false;
         };
-        saved.picture == candidate.picture
-            && self.grain_opt == grain_opt
+        self.grain_opt == grain_opt
             && saved.settings == candidate.settings
             && saved.grain_model == candidate.grain_model
             && saved.grain_floor == candidate.grain_floor
@@ -758,6 +763,15 @@ impl SavedSlot {
             && saved.upscaled_master == candidate.upscaled_master
             && saved.shift == candidate.shift
     }
+}
+/// A picture the command buffer of this refresh restores into `slot`.
+struct Restore {
+    slot: usize,
+    key: Key,
+    /// The decoded picture behind `key.picture`.
+    raw: u64,
+    adopt: Option<u64>,
+    wait: Option<rpv_vkvideo::GpuFrame>,
 }
 pub(super) struct Quality {
     synth_hold: Option<rpv_vkvideo::CanvasHold>,
@@ -776,6 +790,8 @@ pub(super) struct Quality {
     /// The next frame's GPU planes, kept until the first slice that reads them has completed.
     lease: Option<Frame>,
     lease_armed: bool,
+    /// The picture of the last run begun with interpolation on, and the decoded one behind it.
+    begun: Option<(rpv_vkvideo::GpuFrame, u64)>,
     cache: Cache,
     retained: Option<rpv_vkvideo::GpuFrame>,
     last_source_ns: Option<i64>,
@@ -820,10 +836,46 @@ impl Quality {
             sliced,
             lease: None,
             lease_armed: false,
+            begun: None,
             cache: Cache::default(),
             retained: None,
             last_source_ns: None,
         })
+    }
+    fn kept(&self) -> [Option<Kept>; 2] {
+        [self.saved[0].kept(), self.saved[1].kept()]
+    }
+    /// The slot of the picture whose names are `raw` and `copy`, restored with the choices of `key`.
+    fn find_saved(&self, key: &Key, raw: u64, copy: u64, grain_opt: bool) -> Option<usize> {
+        let finished = neural_slices::finished(self.slicer.as_ref(), raw, copy);
+        self.saved.iter().position(|s| {
+            !self.saved_disabled
+                && s.canvas.is_some()
+                && s.matches(key, grain_opt)
+                && s.kept.serves(raw, finished)
+        })
+    }
+    /// The picture of `slot` is on screen at this refresh.
+    fn show_saved(&mut self, slot: usize) {
+        self.saved_tick += 1;
+        self.saved[slot].kept.shown = Some(self.saved_tick);
+    }
+    /// `slot` holds `raw`, drawn as `key` by the command buffer just submitted.
+    fn keep(&mut self, slot: usize, key: &Key, raw: u64, grain_opt: bool) {
+        let network = self.pipeline.sliced_holds(key.picture);
+        let s = &mut self.saved[slot];
+        if let Some(c) = &mut s.canvas {
+            c.initialized = true;
+        }
+        s.key = Some(key.clone());
+        s.grain_opt = grain_opt;
+        s.kept = Kept {
+            raw,
+            shown: None,
+            network,
+        };
+        // Its planes are free: it is drawn from the slot from now on.
+        self.begun.take_if(|(_, begun)| *begun == raw);
     }
 }
 impl Gpu {
@@ -1276,14 +1328,11 @@ impl Gpu {
             .and_then(|q| q.slicer.as_ref())
             .map_or(0, Scheduler::slice_count)
     }
-    /// Source picture identities currently cached pre-OSD on device.
+    /// Decoded pictures whose restored picture is cached pre-OSD on device.
     pub fn saved_picture_ids(&self) -> [Option<u64>; 2] {
-        self.quality.as_ref().map_or([None, None], |q| {
-            [
-                q.saved[0].key.as_ref().map(|k| k.picture),
-                q.saved[1].key.as_ref().map(|k| k.picture),
-            ]
-        })
+        self.quality
+            .as_ref()
+            .map_or([None, None], |q| q.kept().map(|k| k.map(|k| k.raw)))
     }
     /// Source picture currently held, ready, or sliced in the restoration scheduler.
     pub fn neural_tracked_id(&self) -> Option<u64> {
@@ -1292,11 +1341,13 @@ impl Gpu {
             .and_then(|q| q.slicer.as_ref())
             .and_then(Scheduler::tracked_id)
     }
-    /// Whether the active pipeline currently holds the finished neural output for source picture `id`.
+    /// Whether the network's picture for source picture `id` is at hand: held by the pipeline, or
+    /// saved restored.
     pub fn neural_holds(&self, id: u64) -> bool {
-        self.quality
-            .as_ref()
-            .is_some_and(|q| q.pipeline.sliced_holds(id))
+        self.quality.as_ref().is_some_and(|q| {
+            let kept = q.kept();
+            q.pipeline.sliced_holds(id) || kept.iter().flatten().any(|k| k.network && k.raw == id)
+        })
     }
     /// Frames whose network finished in time, and frames shown with the classic picture instead.
     pub fn neural_counts(&self) -> (u64, u64) {
@@ -1313,12 +1364,14 @@ impl Gpu {
     /// The decoded frame behind the one about to be drawn, so the network can start on it. Cheap
     /// unless a network runs: a frame is prepared once per offer, whatever the number of
     /// refreshes, and again when a recut or a reset dropped its work.
-    pub fn set_next_frame(&mut self, next: Option<&Frame>) {
+    /// `raw` is the decoded picture behind it: kept with the run when `interpolating`, so the picture
+    /// is also drawn and stored under its other name.
+    pub fn set_next_frame(&mut self, next: Option<(&Frame, u64)>, interpolating: bool) {
         if self.quality.as_ref().is_none_or(|q| q.slicer.is_none()) {
             self.quality_neural.next = None;
             return;
         }
-        let Some(f) = next else {
+        let Some((f, raw)) = next else {
             self.quality_neural.next = None;
             self.quality_neural.next_seen = None;
             return;
@@ -1334,14 +1387,17 @@ impl Gpu {
             return;
         }
         self.quality_neural.next_seen = Some(id);
+        let raw = interpolating.then_some(raw);
         self.quality_neural.next = match f {
             Frame::Cpu(c) => image_quality::canonical(c).ok().map(|b| Next {
                 id,
+                raw,
                 cpu: Some(b),
                 gpu: None,
             }),
             Frame::Gpu(g) => Some(Next {
                 id,
+                raw,
                 cpu: None,
                 gpu: Some(Frame::Gpu(g.clone())),
             }),
@@ -2309,6 +2365,10 @@ impl Gpu {
         match began {
             Ok(_) => {
                 s.begin(n.id, rpv_core::clock::monotonic_ns());
+                q.begun = match (&n.gpu, n.raw) {
+                    (Some(Frame::Gpu(g)), Some(raw)) => Some((g.clone(), raw)),
+                    _ => None,
+                };
                 q.lease = n.gpu;
                 q.lease_armed = false;
             }
@@ -2858,6 +2918,7 @@ impl Gpu {
                 s.reset();
                 q.pipeline.sliced_reset();
                 q.lease = None;
+                q.begun = None;
             }
             if allow_slicer_show {
                 let shown = s.show(
@@ -2869,9 +2930,14 @@ impl Gpu {
                 );
                 if shown == Shown::Classic {
                     let next = self.quality_neural.next.as_ref().map(|n| n.id);
+                    let kept = [q.saved[0].kept(), q.saved[1].kept()];
+                    let begun = q.begun.as_ref().map(|(g, raw)| (g.identity(), *raw));
                     trace_at(
                         self.present_id + 1,
-                        format_args!("nn classic {} next={next:?} {s:?}", key.picture),
+                        format_args!(
+                            "nn classic {} next={next:?} {s:?} begun={begun:?} {kept:?}",
+                            key.picture
+                        ),
                     );
                 }
                 if s.settled_late()
@@ -2924,9 +2990,11 @@ impl Gpu {
     }
     /// Restores a missing endpoint into `saved[slot]` immediately when both `(A, B)` miss on
     /// a cold start, so the main command buffer can prepare the second endpoint cleanly.
+    #[allow(clippy::too_many_arguments)]
     fn restore_saved_sync(
         &mut self,
         frame: &Frame,
+        raw: u64,
         key: &Key,
         slot: usize,
         source_ns: Option<i64>,
@@ -3022,16 +3090,108 @@ impl Gpu {
         let q = self.quality.as_mut().unwrap();
         q.last_source_ns = source_ns;
         q.pipeline.neural_committed();
-        q.saved_tick += 1;
-        let tick = q.saved_tick;
-        let s = &mut q.saved[slot];
-        if let Some(c) = &mut s.canvas {
-            c.initialized = true;
-        }
-        s.key = Some(key.clone());
-        s.grain_opt = self.quality_options.grain;
-        s.used = tick;
+        q.cache.invalidate();
+        q.keep(slot, key, raw, self.quality_options.grain);
         Ok(())
+    }
+    /// Prepares `frame` (behind it, the decoded `raw`) to be restored into `slot` by this refresh's
+    /// command buffer, beside what it shows. `None` when that needs another pipeline or the memory
+    /// is not there: nothing was touched, the picture is restored at its turn.
+    fn prepare_store(
+        &mut self,
+        frame: &Frame,
+        raw: u64,
+        slot: usize,
+        source_ns: Option<i64>,
+        allow_gentle_cleanup: bool,
+    ) -> ImageResult<Option<Restore>> {
+        let (key, _, _) =
+            self.prepare_quality_key(frame, 0, allow_gentle_cleanup, source_ns, false)?;
+        let fits = self
+            .quality
+            .as_ref()
+            .is_some_and(|q| !key.requires_pipeline(q.pipeline.settings()));
+        if !fits || !self.ensure_saved_slot(slot, key.settings.canvas) {
+            return Ok(None);
+        }
+        let (adopt, uploaded, wait) =
+            self.prepare_restore_endpoint(frame, &key, false, source_ns, false, true)?;
+        self.uploaded_bytes += uploaded;
+        self.quality.as_mut().unwrap().saved[slot].invalidate();
+        trace_at(
+            self.present_id + 1,
+            format_args!("nn stored {} of {raw}", key.picture),
+        );
+        Ok(Some(Restore {
+            slot,
+            key,
+            raw,
+            adopt,
+            wait,
+        }))
+    }
+    /// With the picture on screen (`on_screen`) drawn from `slot`: the finished picture that
+    /// follows it goes to the other slot now, so the run of the one after it can start.
+    fn store_ahead(
+        &mut self,
+        slot: usize,
+        on_screen: u64,
+        source_ns: Option<i64>,
+        allow_gentle_cleanup: bool,
+    ) -> ImageResult<Option<Restore>> {
+        let offered = self.quality_neural.next_seen;
+        let Some((next, raw)) = self.quality.as_ref().and_then(|q| {
+            let (g, raw) = q.begun.as_ref()?;
+            let due = *raw != on_screen
+                && offered == Some(g.identity())
+                && q.slicer.as_ref()?.finished(g.identity())
+                && neural_slices::stores_ahead(q.kept()[1 - slot], *raw);
+            due.then(|| (g.clone(), *raw))
+        }) else {
+            return Ok(None);
+        };
+        self.prepare_store(
+            &Frame::Gpu(next),
+            raw,
+            1 - slot,
+            source_ns,
+            allow_gentle_cleanup,
+        )
+    }
+    /// Records the restoration of `r` and its copy to the slot.
+    unsafe fn record_restore(&mut self, cb: vk::CommandBuffer, r: &Restore) -> ImageResult<()> {
+        let q = self.quality.as_mut().unwrap();
+        let p = &mut q.pipeline;
+        unsafe {
+            if let Some(id) = r.adopt {
+                p.sliced_adopt(cb, id)?;
+            }
+            lock_moved(r.key.shift, p.record_shift(cb, r.key.shift)?);
+            p.record_video(cb)?;
+            let (linear, _, canvas) = p.linear();
+            let c = q.saved[r.slot].canvas.as_ref().unwrap();
+            let (image, layout) = (
+                c.image,
+                if c.initialized {
+                    vk::ImageLayout::GENERAL
+                } else {
+                    vk::ImageLayout::UNDEFINED
+                },
+            );
+            self.record_copy_canvas(cb, linear, vk::ImageLayout::GENERAL, image, layout, canvas);
+        }
+        Ok(())
+    }
+    /// The command buffer that records `r` was submitted.
+    fn commit_restore(&mut self, r: Restore, source_ns: Option<i64>) {
+        let grain_opt = self.quality_options.grain;
+        let q = self.quality.as_mut().unwrap();
+        q.last_source_ns = source_ns;
+        q.pipeline.neural_committed();
+        // The pipeline's input is this picture's now, not that of the last one drawn as decoded.
+        q.cache.invalidate();
+        q.in_flight_gpu.extend(r.wait);
+        q.keep(r.slot, &r.key, r.raw, grain_opt);
     }
 
     pub(super) fn draw_quality(
@@ -3079,6 +3239,14 @@ impl Gpu {
             .get(&(self.present_id + 1))
             .map(|m| m.0.saturating_mul(1000));
         let reset_peak = self.video_pts.is_none();
+        // A picture stored ahead of a seek is not shown any more.
+        if reset_peak && let Some(q) = self.quality.as_mut() {
+            for s in &mut q.saved {
+                if s.kept().is_some_and(|k| k.shown.is_none()) {
+                    s.invalidate();
+                }
+            }
+        }
 
         if !ahead || synth.is_none() {
             let key_overlay = if ahead { 0 } else { overlay_token };
@@ -3091,35 +3259,41 @@ impl Gpu {
                 .quality
                 .as_ref()
                 .is_none_or(|q| base_key.requires_pipeline(q.pipeline.settings()));
-            let slicer_due = self
+            let raw = frame.identity();
+            // The name the network ran this picture under, when it is not the file's own.
+            let copy = self
                 .quality
                 .as_ref()
-                .and_then(|q| q.slicer.as_ref())
-                .is_some_and(|s| s.refresh_due());
-            let saved_hit = if ahead
-                && !replace
-                && !slicer_due
-                && let Some(q) = self.quality.as_ref()
-                && !q.saved_disabled
-            {
-                q.saved.iter().position(|s| {
-                    s.canvas.is_some() && s.matches(&base_key, self.quality_options.grain)
-                })
-            } else {
-                None
-            };
+                .filter(|q| ahead && !replace && !q.saved_disabled)
+                .and_then(|q| q.begun.as_ref())
+                .filter(|(_, of)| *of == raw)
+                .map(|(g, _)| g.clone());
+            let copy_id = copy.as_ref().map_or(raw, |g| g.identity());
+            let saved_hit = self
+                .quality
+                .as_ref()
+                .filter(|_| ahead && !replace)
+                .and_then(|q| q.find_saved(&base_key, raw, copy_id, self.quality_options.grain));
             if let Some(slot_idx) = saved_hit {
                 let need_encode = {
                     let q = self.quality.as_mut().unwrap();
                     q.last_synth_id = None;
-                    q.saved_tick += 1;
-                    q.saved[slot_idx].used = q.saved_tick;
+                    q.show_saved(slot_idx);
                     q.saved_overlay != Some(overlay_token) || q.encoded_id != Some(base_key.picture)
                 };
-                self.quality_neural.new_picture = false;
+                let store = match self.store_ahead(slot_idx, raw, source_ns, allow_gentle_cleanup) {
+                    Ok(v) => v,
+                    Err(e) => return self.quality_fallback(e, frame, overlay),
+                };
+                self.quality_neural.new_picture = store.is_some();
                 self.neural_pump(&base_key);
                 self.start_ahead();
-                if hold && !need_encode && !self.must_present && self.neural_idle() {
+                if hold
+                    && store.is_none()
+                    && !need_encode
+                    && !self.must_present
+                    && self.neural_idle()
+                {
                     self.still = true;
                     self.missed.hold(self.present_id + 1);
                     return Ok(vec![]);
@@ -3163,13 +3337,18 @@ impl Gpu {
                             cb,
                             f,
                             self.present_id + 1,
-                            false,
+                            store.is_some(),
                             true,
                             need_encode,
                         );
                     }
                     if let Some(p) = &self.profile {
                         p.mark(&self.device, cb, f, 1);
+                    }
+                    if let Some(r) = &store {
+                        self.record_restore(cb, r)?;
+                    }
+                    if let Some(p) = &self.profile {
                         p.mark(&self.device, cb, f, 2);
                     }
                     if need_encode {
@@ -3207,9 +3386,19 @@ impl Gpu {
                         p.mark(&self.device, cb, f, 6);
                     }
                     self.device.end_command_buffer(cb)?;
-                    let waits = [vk::SemaphoreSubmitInfo::default()
-                        .semaphore(self.acquired[f])
-                        .stage_mask(vk::PipelineStageFlags2::TRANSFER)];
+                    let mut waits = vec![
+                        vk::SemaphoreSubmitInfo::default()
+                            .semaphore(self.acquired[f])
+                            .stage_mask(vk::PipelineStageFlags2::TRANSFER),
+                    ];
+                    if let Some(g) = store.as_ref().and_then(|r| r.wait.as_ref()) {
+                        waits.push(
+                            vk::SemaphoreSubmitInfo::default()
+                                .semaphore(g.ready.0)
+                                .value(g.ready.1)
+                                .stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER),
+                        );
+                    }
                     let signals = [vk::SemaphoreSubmitInfo::default()
                         .semaphore(self.sc.render_done[index as usize])
                         .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
@@ -3230,6 +3419,9 @@ impl Gpu {
                     drop(lock);
                     self.submit_slice_checked();
                 }
+                if let Some(r) = store {
+                    self.commit_restore(r, source_ns);
+                }
                 if need_encode {
                     let q = self.quality.as_mut().unwrap();
                     q.saved_overlay = Some(overlay_token);
@@ -3240,8 +3432,16 @@ impl Gpu {
                 return self.present(index);
             }
 
+            // Restored under the name its run has.
+            let restored = copy
+                .filter(|_| {
+                    let s = self.quality.as_ref().and_then(|q| q.slicer.as_ref());
+                    neural_slices::as_copy(s, raw, copy_id, false)
+                })
+                .map(Frame::Gpu);
+            let source = restored.as_ref().unwrap_or(frame);
             let (mut key, wanted_net, source_ns) = match self.prepare_quality_key(
-                frame,
+                source,
                 key_overlay,
                 allow_gentle_cleanup,
                 source_ns,
@@ -3276,7 +3476,7 @@ impl Gpu {
                         .quality
                         .as_ref()
                         .is_some_and(|q| q.cache_picture() == Some(key.picture));
-                let upload_len = if !same_picture && let Frame::Cpu(f) = frame {
+                let upload_len = if !same_picture && let Frame::Cpu(f) = source {
                     match image_quality::canonical(f) {
                         Ok(v) => v.len() as u64,
                         Err(e) => return self.quality_fallback(e, frame, overlay),
@@ -3290,7 +3490,7 @@ impl Gpu {
                     return self.quality_fallback(e, frame, overlay);
                 }
                 let (ad, uploaded, _) = match self.prepare_restore_endpoint(
-                    frame,
+                    source,
                     &key,
                     same_picture,
                     source_ns,
@@ -3304,11 +3504,7 @@ impl Gpu {
                 self.uploaded_bytes += uploaded;
                 if ahead {
                     let q = self.quality.as_ref().unwrap();
-                    let pick = q
-                        .saved
-                        .iter()
-                        .position(|s| s.key.as_ref().is_some_and(|k| k.picture == key.picture))
-                        .unwrap_or_else(|| usize::from(q.saved[1].used < q.saved[0].used));
+                    let pick = neural_slices::slot_for(q.kept(), raw);
                     if self.ensure_saved_slot(pick, key.settings.canvas) {
                         self.quality.as_mut().unwrap().saved[pick].invalidate();
                         save_slot = Some(pick);
@@ -3417,7 +3613,7 @@ impl Gpu {
                         .semaphore(self.acquired[f])
                         .stage_mask(vk::PipelineStageFlags2::TRANSFER),
                 ];
-                if redraw && let Frame::Gpu(src) = frame {
+                if redraw && let Frame::Gpu(src) = source {
                     waits.push(
                         vk::SemaphoreSubmitInfo::default()
                             .semaphore(src.ready.0)
@@ -3451,18 +3647,11 @@ impl Gpu {
                 q.pipeline.neural_committed();
                 if ahead {
                     if let Some(slot) = save_slot {
-                        q.saved_tick += 1;
-                        let tick = q.saved_tick;
-                        let s = &mut q.saved[slot];
-                        if let Some(c) = &mut s.canvas {
-                            c.initialized = true;
-                        }
-                        s.key = Some(key.clone());
-                        s.grain_opt = self.quality_options.grain;
-                        s.used = tick;
+                        q.keep(slot, &key, raw, self.quality_options.grain);
+                        q.show_saved(slot);
                     }
                     q.saved_overlay = Some(overlay_token);
-                    q.encoded_id = Some(frame.identity());
+                    q.encoded_id = Some(raw);
                     q.cache.submitted(key);
                 } else {
                     q.cache.submitted(key);
@@ -3475,23 +3664,21 @@ impl Gpu {
 
         // Screen-space synthesis (`CanvasSynth`) over pre-OSD saved canvas endpoints.
         let (synth, motion) = synth.unwrap();
-        let need_b = synth.alpha > 0.0;
-        let pick_endpoint =
-            |raw: &rpv_vkvideo::GpuFrame, pic: &rpv_vkvideo::GpuFrame, q: Option<&Quality>| {
-                if pic.identity() == raw.identity() {
-                    return pic.clone();
-                }
-                if let Some(q) = q
-                    && let Some(s) = q.slicer.as_ref()
-                    && s.tracks(raw.identity())
-                    && !s.tracks(pic.identity())
-                {
-                    return raw.clone();
-                }
+        if self.quality.as_ref().is_some_and(|q| q.saved_disabled) {
+            return self.draw_quality(frame, None, overlay, allow_gentle_cleanup, hold);
+        }
+        let (raw_a, raw_b) = (synth.raw_a.identity(), synth.raw_b.identity());
+        let far = neural_slices::needs_far(synth.alpha, synth.local);
+        let pick_endpoint = |raw: &rpv_vkvideo::GpuFrame, pic: &rpv_vkvideo::GpuFrame| {
+            let s = self.quality.as_ref().and_then(|q| q.slicer.as_ref());
+            if neural_slices::as_copy(s, raw.identity(), pic.identity(), true) {
                 pic.clone()
-            };
-        let ep_a_pref = pick_endpoint(&synth.raw_a, &synth.pic_a, self.quality.as_ref());
-        let ep_b_pref = pick_endpoint(&synth.raw_b, &synth.pic_b, self.quality.as_ref());
+            } else {
+                raw.clone()
+            }
+        };
+        let ep_a_pref = pick_endpoint(&synth.raw_a, &synth.pic_a);
+        let ep_b_pref = pick_endpoint(&synth.raw_b, &synth.pic_b);
         let ep_a_frame = Frame::Gpu(ep_a_pref.clone());
         let ep_b_frame = Frame::Gpu(ep_b_pref.clone());
         let (base_a, _) = match self.inspect_quality_key(&ep_a_frame, 0, allow_gentle_cleanup) {
@@ -3504,7 +3691,7 @@ impl Gpu {
         };
         let replace = self.quality.as_ref().is_none_or(|q| {
             base_a.requires_pipeline(q.pipeline.settings())
-                || (need_b && base_b.requires_pipeline(q.pipeline.settings()))
+                || (far && base_b.requires_pipeline(q.pipeline.settings()))
         });
         if replace {
             let (mut k, wanted_net, _) = match self.prepare_quality_key(
@@ -3522,44 +3709,35 @@ impl Gpu {
             }
         }
         let grain_opt = self.quality_options.grain;
-        let find_slot = |q: &Quality,
-                         raw: &rpv_vkvideo::GpuFrame,
-                         pic: &rpv_vkvideo::GpuFrame,
-                         base_pic: &Key| {
-            if let Some(i) = q
-                .saved
-                .iter()
-                .position(|s| s.canvas.is_some() && s.matches(base_pic, grain_opt))
-            {
-                return Some(i);
-            }
-            if pic.identity() != raw.identity()
-                && !q.slicer.as_ref().is_some_and(|s| s.tracks(pic.identity()))
-            {
-                let mut raw_key = base_pic.clone();
-                raw_key.picture = raw.identity();
-                return q
-                    .saved
-                    .iter()
-                    .position(|s| s.canvas.is_some() && s.matches(&raw_key, grain_opt));
-            }
-            None
-        };
-        let (mut slot_a, mut slot_b) = {
+        let (mut slot_a, mut slot_b, held, stores) = {
             let q = self.quality.as_ref().unwrap();
-            if q.saved_disabled {
-                (None, None)
-            } else {
-                (
-                    find_slot(q, &synth.raw_a, &synth.pic_a, &base_a),
-                    if need_b {
-                        find_slot(q, &synth.raw_b, &synth.pic_b, &base_b)
-                    } else {
-                        None
-                    },
-                )
-            }
+            let slot_a = q.find_saved(&base_a, raw_a, synth.pic_a.identity(), grain_opt);
+            let slot_b = q.find_saved(&base_b, raw_b, synth.pic_b.identity(), grain_opt);
+            let s = q.slicer.as_ref();
+            let finished = neural_slices::finished(s, raw_b, synth.pic_b.identity());
+            (
+                slot_a,
+                slot_b,
+                neural_slices::holds_near(
+                    far,
+                    synth.local,
+                    s.is_some(),
+                    slot_b.is_some(),
+                    finished,
+                ),
+                // The far picture is stored as soon as its run is finished, for the next to start.
+                finished
+                    && slot_b.is_none()
+                    && slot_a.is_some_and(|a| neural_slices::stores_ahead(q.kept()[1 - a], raw_b)),
+            )
         };
+        let need_b = far && !held;
+        if held {
+            trace_at(
+                self.present_id + 1,
+                format_args!("nn held {raw_a} for {raw_b}"),
+            );
+        }
         // Avoid evicting the other hit endpoint or re-restoring when already in saved.
         if slot_a.is_none() && slot_b.is_none() && need_b {
             // Cold start: restore endpoint A synchronously so B can prepare cleanly in the main cb.
@@ -3578,26 +3756,36 @@ impl Gpu {
                 .as_ref()
                 .and_then(|q| q.slicer.as_ref())
                 .is_none_or(|s| s.tracks(ep_a_pref.identity()) || !s.tracks(ep_b_pref.identity()));
-            if let Err(e) =
-                self.restore_saved_sync(&ep_a_frame, &key_a, 0, source_ns, reset_peak, allow_a)
-            {
+            if let Err(e) = self.restore_saved_sync(
+                &ep_a_frame,
+                raw_a,
+                &key_a,
+                0,
+                source_ns,
+                reset_peak,
+                allow_a,
+            ) {
                 return self.quality_fallback(e, frame, overlay);
             }
             slot_a = Some(0);
         }
         // After ensuring at most one missing endpoint needs recording in this command buffer:
-        let miss_endpoint: Option<(rpv_vkvideo::GpuFrame, usize)> = match (slot_a, slot_b, need_b) {
-            (Some(_), _, false) | (Some(_), Some(_), true) => None,
-            (None, Some(sb), _) => Some((ep_a_pref.clone(), 1 - sb)),
-            (Some(sa), None, true) => Some((ep_b_pref.clone(), 1 - sa)),
-            (None, None, false) => Some((ep_a_pref.clone(), 0)),
-            (None, None, true) => {
-                // `restore_saved_sync` already set `slot_a = Some(0)` unless saved_disabled/OOM; fallback.
-                return self.draw_quality(frame, None, overlay, allow_gentle_cleanup, hold);
+        let miss_endpoint = match (slot_a, slot_b) {
+            (None, Some(sb)) => Some((ep_a_pref.clone(), raw_a, 1 - sb)),
+            (None, None) => {
+                let kept = self.quality.as_ref().unwrap().kept();
+                Some((
+                    ep_a_pref.clone(),
+                    raw_a,
+                    neural_slices::slot_for(kept, raw_a),
+                ))
             }
+            (Some(sa), None) if need_b || stores => Some((ep_b_pref.clone(), raw_b, 1 - sa)),
+            _ => None,
         };
+        // A far picture only stored leaves the picture on screen as it is.
         let fresh = miss_endpoint.is_some();
-        let reused_synth = !fresh
+        let reused_synth = (!fresh || (slot_a.is_some() && !need_b))
             && self
                 .quality
                 .as_ref()
@@ -3608,9 +3796,8 @@ impl Gpu {
                 .as_ref()
                 .is_some_and(|q| q.saved_overlay != Some(overlay_token));
 
-        let mut adopt = None;
-        let mut prepared_miss: Option<(usize, Key, Option<rpv_vkvideo::GpuFrame>)> = None;
-        if let Some((ep_gpu, slot_miss)) = miss_endpoint {
+        let mut prepared_miss: Option<Restore> = None;
+        if let Some((ep_gpu, raw, slot_miss)) = miss_endpoint {
             if !self.ensure_saved_slot(slot_miss, base_a.settings.canvas) {
                 return self.draw_quality(frame, None, overlay, allow_gentle_cleanup, hold);
             }
@@ -3647,10 +3834,15 @@ impl Gpu {
                 Ok(v) => v,
                 Err(e) => return self.quality_fallback(e, frame, overlay),
             };
-            adopt = ad;
             self.uploaded_bytes += uploaded;
             self.quality.as_mut().unwrap().saved[slot_miss].invalidate();
-            prepared_miss = Some((slot_miss, key_m, gpu_wait));
+            prepared_miss = Some(Restore {
+                slot: slot_miss,
+                key: key_m,
+                raw,
+                adopt: ad,
+                wait: gpu_wait,
+            });
             if slot_a.is_none() {
                 slot_a = Some(slot_miss);
             } else {
@@ -3691,6 +3883,11 @@ impl Gpu {
         let image = self.sc.images[index as usize];
         let sa = slot_a.unwrap();
         let sb = slot_b.unwrap_or(sa);
+        let (alpha, shift) = if held {
+            neural_slices::near_carried_on(synth.alpha, synth.shift, synth.pair.stats.global)
+        } else {
+            (synth.alpha, synth.shift)
+        };
         let mut synth_hold = None;
         unsafe {
             self.device
@@ -3715,29 +3912,8 @@ impl Gpu {
             if let Some(p) = &self.profile {
                 p.mark(&self.device, cb, f, 1);
             }
-            if let Some((slot_miss, ref key_m, _)) = prepared_miss {
-                let p = &mut self.quality.as_mut().unwrap().pipeline;
-                if let Some(id) = adopt {
-                    p.sliced_adopt(cb, id)?;
-                }
-                lock_moved(key_m.shift, p.record_shift(cb, key_m.shift)?);
-                p.record_video(cb)?;
-                let q = self.quality.as_ref().unwrap();
-                let (linear, _, canvas) = q.pipeline.linear();
-                let c = q.saved[slot_miss].canvas.as_ref().unwrap();
-                self.record_copy_canvas(
-                    cb,
-                    linear,
-                    vk::ImageLayout::GENERAL,
-                    c.image,
-                    if c.initialized {
-                        vk::ImageLayout::GENERAL
-                    } else {
-                        vk::ImageLayout::UNDEFINED
-                    },
-                    canvas,
-                );
-                let _ = key_m;
+            if let Some(r) = &prepared_miss {
+                self.record_restore(cb, r)?;
             }
             if let Some(p) = &self.profile {
                 p.mark(&self.device, cb, f, 2);
@@ -3768,8 +3944,8 @@ impl Gpu {
                                 output: settings.output,
                                 black_nits: settings.target.black_nits as f32,
                             },
-                            synth.alpha,
-                            synth.shift,
+                            alpha,
+                            shift,
                             synth.shift_at_a,
                             synth.local,
                         )
@@ -3811,7 +3987,7 @@ impl Gpu {
                     );
                 }
             };
-            if let Some((_, _, Some(g))) = &prepared_miss {
+            if let Some(g) = prepared_miss.as_ref().and_then(|r| r.wait.as_ref()) {
                 push_ready(g.ready.0, g.ready.1);
             }
             if need_encode {
@@ -3839,26 +4015,15 @@ impl Gpu {
             drop(lock);
             self.submit_slice_checked();
         }
+        if let Some(r) = prepared_miss {
+            self.commit_restore(r, source_ns);
+        }
         let q = self.quality.as_mut().unwrap();
         q.synth_hold = synth_hold;
-        if let Some((slot_miss, key_m, gpu_wait)) = prepared_miss {
-            q.last_source_ns = source_ns;
-            q.pipeline.neural_committed();
-            if let Some(g) = gpu_wait {
-                q.in_flight_gpu.push(g);
-            }
-            if let Some(c) = &mut q.saved[slot_miss].canvas {
-                c.initialized = true;
-            }
-            q.saved[slot_miss].key = Some(key_m);
-            q.saved[slot_miss].grain_opt = grain_opt;
-        }
-        // Touch A first and B second so LRU prefers overwriting A when (B, C) arrives next.
-        q.saved_tick += 1;
-        q.saved[sa].used = q.saved_tick;
+        // A first and B second: A is the one overwritten when (B, C) arrives next.
+        q.show_saved(sa);
         if need_b {
-            q.saved_tick += 1;
-            q.saved[sb].used = q.saved_tick;
+            q.show_saved(sb);
         }
         q.encoded_id = None;
         if need_encode {

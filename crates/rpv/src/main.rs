@@ -2549,36 +2549,37 @@ impl App {
                         );
                     }
                 }
-                // The chain ahead restores the picture the next invented one is drawn from; a
-                // drawing shown as decoded (a hold, the source) is followed by the next one decoded,
-                // unless that one is already saved restored for the chain.
-                let decoded_next = media.upcoming().next();
-                let next_saved = decoded_next
-                    .is_some_and(|f| gpu.saved_picture_ids().contains(&Some(f.identity())));
-                let next_ahead = if self.interp.mode != rpv::interp::Mode::Off
+                // The chain ahead restores the picture that enters the screen next, invented or as
+                // decoded.
+                let interpolating = self.interp.mode != rpv::interp::Mode::Off
                     && self.interp.unavailable.is_none()
-                    && !self.interp.rife2x
-                    && gpu.image_quality_enabled()
-                    && (kind == rpv::interp::Kind::Interp || next_saved)
-                {
+                    && !self.interp.rife2x;
+                let next_ahead = if interpolating && gpu.image_quality_enabled() {
                     self.interp.next_ahead_frame(
                         media,
                         shown_at,
                         gpu.refresh_period_ns(),
                         held,
+                        kind,
                         gpu.restoration_slice_count(),
                         gpu.saved_picture_ids(),
                         gpu.neural_tracked_id(),
                     )
                 } else {
-                    decoded_next.map(rpv::interp::NextAhead::Borrowed)
+                    media
+                        .upcoming()
+                        .next()
+                        .map(rpv::interp::NextAhead::Borrowed)
                 };
                 let next_ahead = if gpu.restoration_slice_count() > 0 {
                     self.interp.ahead_on_device(next_ahead)
                 } else {
                     next_ahead
                 };
-                gpu.set_next_frame(next_ahead.as_ref().map(rpv::interp::NextAhead::as_frame));
+                gpu.set_next_frame(
+                    next_ahead.as_ref().map(|n| (n.as_frame(), n.raw())),
+                    interpolating,
+                );
                 // A held picture whose overlay and subtitles are what was asked for need not be
                 // presented again while nothing changes; anything still rendering keeps drawing.
                 // A VRR monitor left without presents drops to its floor and blinks black.

@@ -25,13 +25,24 @@ pub fn chain_ahead() -> bool {
 /// Next source frame for sliced restoration: either borrowed from `Playback` or a blended `GpuFrame`.
 pub enum NextAhead<'a> {
     Borrowed(&'a Frame),
-    OwnedGpu(Frame),
+    /// `raw`: the identity of the decoded picture behind `frame` (its device copy's, when it was
+    /// decoded on the processor).
+    OwnedGpu {
+        frame: Frame,
+        raw: u64,
+    },
 }
 impl NextAhead<'_> {
     pub fn as_frame(&self) -> &Frame {
         match self {
             Self::Borrowed(f) => f,
-            Self::OwnedGpu(f) => f,
+            Self::OwnedGpu { frame, .. } => frame,
+        }
+    }
+    pub fn raw(&self) -> u64 {
+        match self {
+            Self::Borrowed(f) => f.identity(),
+            Self::OwnedGpu { raw, .. } => *raw,
         }
     }
 }
@@ -775,25 +786,48 @@ impl Interp {
     /// for the next source endpoint. When pre-OSD screen-sized caching is active, `(pics[0], pics[1])`
     /// already live on screen once restored, so slicing runs on `pics[2]` as soon as its camera
     /// blend finishes or by the deadline needed for `slices` refreshes before `pics[1].ns`.
+    /// A picture drawn as decoded (`kind` not `Interp`) is followed by the next one decoded; in
+    /// Camera the chain goes on from it under the file's own names.
+    #[allow(clippy::too_many_arguments)]
     pub fn next_ahead_frame<'a>(
         &self,
         media: &'a Playback,
         t: f64,
         interval_ns: u64,
         held: bool,
+        kind: Kind,
         slices: usize,
         saved_ids: [Option<u64>; 2],
         tracked_id: Option<u64>,
     ) -> Option<NextAhead<'a>> {
-        if !chain_ahead()
-            || held
-            || self.mode == Mode::Off
-            || self.unavailable.is_some()
-            || self.rife2x
-            || self.pics.is_empty()
-        {
-            return media.upcoming().next().map(NextAhead::Borrowed);
-        }
+        let decoded = media.upcoming().next();
+        let own = kind != Kind::Interp;
+        let next = match decoded {
+            Some(Frame::Gpu(g)) => Some(g.identity()),
+            Some(Frame::Cpu(c)) => self
+                .copies
+                .iter()
+                .find(|(id, _)| *id == c.identity())
+                .map(|(_, g)| g.identity()),
+            None => None,
+        };
+        let raws: Vec<u64> = self
+            .pics
+            .iter()
+            .take(3)
+            .map(|p| p.frame.identity())
+            .collect();
+        let at = chain_from(&raws, next, own, self.mode == Mode::Camera, held, saved_ids);
+        let (true, Some(at)) = (
+            chain_ahead()
+                && self.mode != Mode::Off
+                && self.unavailable.is_none()
+                && !self.rife2x
+                && !self.pics.is_empty(),
+            at,
+        ) else {
+            return decoded.map(NextAhead::Borrowed);
+        };
         let camera = self.mode == Mode::Camera
             && !self.no_blend
             && Motion::scale_for(self.size.0, self.size.1) == 1;
@@ -802,6 +836,7 @@ impl Interp {
             &self.pics,
             media.upcoming(),
             media.time_base,
+            (at, own),
             camera,
             t_ns,
             interval_ns,
@@ -849,10 +884,13 @@ impl Interp {
             return next;
         }
         match next {
-            Some(NextAhead::Borrowed(f @ Frame::Cpu(_))) => Some(
-                self.device_frame(f)
-                    .map_or(NextAhead::Borrowed(f), |g| NextAhead::OwnedGpu(Frame::Gpu(g))),
-            ),
+            Some(NextAhead::Borrowed(f @ Frame::Cpu(_))) => Some(match self.device_frame(f) {
+                Some(g) => NextAhead::OwnedGpu {
+                    raw: g.identity(),
+                    frame: Frame::Gpu(g),
+                },
+                None => NextAhead::Borrowed(f),
+            }),
             next => next,
         }
     }
@@ -1146,14 +1184,39 @@ impl Interp {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum AheadPick {
+pub(crate) enum AheadPick {
     Pic { index: usize, use_shown: bool },
     Upcoming(usize),
 }
 
-fn pick_ahead_target(
+/// The picture of the chain (`pics[i]`) on screen, when the chain is what to offer: `next` is the
+/// decoded picture that follows the screen's, `own` whether the screen shows the file's picture as
+/// decoded. At a frame boundary that can be `pics[1]` while the instant is still before it. In
+/// Camera any picture the analysis knows goes on in the chain; otherwise only one already saved.
+pub(crate) fn chain_from(
+    raws: &[u64],
+    next: Option<u64>,
+    own: bool,
+    camera: bool,
+    held: bool,
+    saved_ids: [Option<u64>; 2],
+) -> Option<usize> {
+    if !own {
+        return Some(0);
+    }
+    let next = next?;
+    match raws.iter().position(|&r| r == next) {
+        Some(i @ (1 | 2)) if camera => Some(i - 1),
+        _ => (!held && saved_ids.contains(&Some(next))).then_some(0),
+    }
+}
+
+/// What to restore ahead of `pics[at]`, the picture on screen (`own`: drawn as decoded).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pick_ahead_target(
     pics: &[(i64, u64, Option<u64>, bool)],
     upcoming_after_b: Option<(usize, i64)>,
+    (at, own): (usize, bool),
     camera: bool,
     t_ns: i64,
     interval_ns: u64,
@@ -1165,33 +1228,42 @@ fn pick_ahead_target(
         saved_ids.contains(&Some(raw_id)) || shown_id.is_some_and(|s| saved_ids.contains(&Some(s)))
     };
     let pick_pic = |index: usize, raw_id: u64, shown_id: Option<u64>| {
-        let use_shown = camera && shown_id.is_some() && tracked_id != Some(raw_id);
+        // The name a run already has; else the file's own for a picture that follows one drawn
+        // as decoded, and the camera copy's for one that follows an in-between.
+        let use_shown = camera
+            && shown_id.is_some()
+            && if own {
+                tracked_id == shown_id
+            } else {
+                tracked_id != Some(raw_id)
+            };
         AheadPick::Pic { index, use_shown }
     };
-    if let Some(&(_, raw_id, shown_id, _)) = pics.get(1)
+    let (b, c) = (at + 1, at + 2);
+    if let Some(&(_, raw_id, shown_id, _)) = pics.get(b)
         && !is_saved(raw_id, shown_id)
     {
-        return Some(pick_pic(1, raw_id, shown_id));
+        return Some(pick_pic(b, raw_id, shown_id));
     }
-    let b_ns = pics.get(1).map_or(t_ns, |b| b.0);
+    let b_ns = pics.get(b).map_or(t_ns, |b| b.0);
     let deadline_ns = ((slices as u64 + 1).saturating_mul(interval_ns.max(1))) as i64;
     let due = b_ns - t_ns <= deadline_ns;
-    if let Some(&(_, raw_id, shown_id, tried)) = pics.get(2) {
+    if let Some(&(_, raw_id, shown_id, tried)) = pics.get(c) {
         if is_saved(raw_id, shown_id) {
             return None;
         }
-        if !camera || tried || tracked_id == Some(raw_id) {
-            return Some(pick_pic(2, raw_id, shown_id));
+        if !camera || own || tried || tracked_id == Some(raw_id) {
+            return Some(pick_pic(c, raw_id, shown_id));
         }
         if due {
             return Some(AheadPick::Pic {
-                index: 2,
+                index: c,
                 use_shown: false,
             });
         }
         return None;
     }
-    if pics.len() == 2 && due {
+    if pics.len() == c && due {
         return upcoming_after_b.map(|(idx, _)| AheadPick::Upcoming(idx));
     }
     None
@@ -1202,6 +1274,7 @@ fn next_ahead_from_pics<'a>(
     pics: &VecDeque<Pic>,
     upcoming: impl Iterator<Item = &'a Frame>,
     time_base: rpv_core::Rational,
+    (at, own): (usize, bool),
     camera: bool,
     t_ns: i64,
     interval_ns: u64,
@@ -1211,7 +1284,7 @@ fn next_ahead_from_pics<'a>(
 ) -> Option<NextAhead<'a>> {
     let meta: Vec<(i64, u64, Option<u64>, bool)> = pics
         .iter()
-        .take(3)
+        .take(at + 3)
         .map(|p| {
             (
                 p.ns,
@@ -1221,7 +1294,7 @@ fn next_ahead_from_pics<'a>(
             )
         })
         .collect();
-    let b_ns = pics.get(1).map_or(t_ns, |b| b.ns);
+    let b_ns = pics.get(at + 1).map_or(t_ns, |b| b.ns);
     let up: Vec<&'a Frame> = upcoming.take(4).collect();
     let upcoming_after_b = up.iter().enumerate().find_map(|(i, f)| {
         let ns = (seconds(f.pts(), time_base) * 1e9).round() as i64;
@@ -1230,6 +1303,7 @@ fn next_ahead_from_pics<'a>(
     match pick_ahead_target(
         &meta,
         upcoming_after_b,
+        (at, own),
         camera,
         t_ns,
         interval_ns,
@@ -1239,10 +1313,13 @@ fn next_ahead_from_pics<'a>(
     )? {
         AheadPick::Pic { index, use_shown } => {
             let p = &pics[index];
-            Some(NextAhead::OwnedGpu(Frame::Gpu(match &p.shown {
-                Some(blend) if use_shown => blend.clone(),
-                _ => p.frame.clone(),
-            })))
+            Some(NextAhead::OwnedGpu {
+                frame: Frame::Gpu(match &p.shown {
+                    Some(blend) if use_shown => blend.clone(),
+                    _ => p.frame.clone(),
+                }),
+                raw: p.frame.identity(),
+            })
         }
         AheadPick::Upcoming(i) => Some(NextAhead::Borrowed(up[i])),
     }
@@ -1700,7 +1777,10 @@ mod tests {
         // A scaler that cannot move the frame (an axis at its own size): every mode builds it.
         for mode in [Mode::Camera, Mode::Steady, Mode::All] {
             let built = super::decide(mode, &p, span, false, 7 * STEP, false);
-            assert!(matches!(built, Choice::Between { .. }), "{mode:?} {built:?}");
+            assert!(
+                matches!(built, Choice::Between { .. }),
+                "{mode:?} {built:?}"
+            );
         }
     }
 
@@ -2269,6 +2349,7 @@ mod rife2x_tests {
             pick_ahead_target(
                 &pics,
                 None,
+                (0, false),
                 true,
                 1_000_000,
                 interval,
@@ -2286,6 +2367,7 @@ mod rife2x_tests {
             pick_ahead_target(
                 &pics,
                 None,
+                (0, false),
                 true,
                 10_000_000,
                 interval,
@@ -2300,6 +2382,7 @@ mod rife2x_tests {
             pick_ahead_target(
                 &pics,
                 None,
+                (0, false),
                 true,
                 STEP - 18_000_000,
                 interval,
@@ -2322,6 +2405,7 @@ mod rife2x_tests {
             pick_ahead_target(
                 &blended,
                 None,
+                (0, false),
                 true,
                 10_000_000,
                 interval,
@@ -2339,6 +2423,7 @@ mod rife2x_tests {
             pick_ahead_target(
                 &blended,
                 None,
+                (0, false),
                 true,
                 STEP - 10_000_000,
                 interval,
@@ -2356,6 +2441,7 @@ mod rife2x_tests {
             pick_ahead_target(
                 &pics[..2],
                 Some((0, 2 * STEP)),
+                (0, false),
                 true,
                 STEP - 10_000_000,
                 interval,
@@ -2365,5 +2451,54 @@ mod rife2x_tests {
             ),
             Some(AheadPick::Upcoming(0))
         );
+    }
+
+    /// After a picture drawn as decoded the chain goes on from that picture, under the file's own
+    /// name unless its camera copy already has a run.
+    #[test]
+    fn the_chain_goes_on_from_a_picture_drawn_as_decoded() {
+        let none = [None; 2];
+        let raws = [10, 11, 12];
+        // An in-between: always from the pair on screen.
+        assert_eq!(
+            chain_from(&raws, Some(11), false, true, true, none),
+            Some(0)
+        );
+        // Decoded, before and at the frame boundary.
+        assert_eq!(
+            chain_from(&raws, Some(11), true, true, false, none),
+            Some(0)
+        );
+        assert_eq!(
+            chain_from(&raws, Some(12), true, true, false, none),
+            Some(1)
+        );
+        // Nothing decoded after it, a repeat of the drawing, or not in Camera: the file's next.
+        assert_eq!(chain_from(&raws, None, true, true, false, none), None);
+        assert_eq!(chain_from(&raws, Some(19), true, true, false, none), None);
+        assert_eq!(chain_from(&raws, Some(11), true, false, false, none), None);
+        // Already saved: what follows it.
+        let saved = [Some(19), None];
+        assert_eq!(
+            chain_from(&raws, Some(19), true, true, false, saved),
+            Some(0)
+        );
+        assert_eq!(chain_from(&raws, Some(19), true, true, true, saved), None);
+
+        let pics = [
+            (0, 10, Some(110), true),
+            (STEP, 11, Some(111), true),
+            (2 * STEP, 12, None, false),
+        ];
+        let pick = |saved, tracked| {
+            let (at, t, interval) = ((0, true), 1_000_000, 6_060_606);
+            pick_ahead_target(&pics, None, at, true, t, interval, 3, saved, tracked)
+        };
+        let of = |index, use_shown| Some(AheadPick::Pic { index, use_shown });
+        assert_eq!(pick([Some(10), None], None), of(1, false));
+        assert_eq!(pick([Some(10), None], Some(111)), of(1, true));
+        // B stored: C at once, under its own name.
+        assert_eq!(pick([Some(10), Some(11)], None), of(2, false));
+        assert_eq!(pick([Some(11), Some(12)], None), None);
     }
 }
