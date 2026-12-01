@@ -170,6 +170,62 @@ fn buffered_seek_and_track_changes_discard_old_generation_without_deadlock() {
     assert_eq!(media.current.as_ref().unwrap().pts(), 0);
 }
 
+/// The first packet after a seek takes `SLOW_SEEK`, as decoding up to a far keyframe does.
+struct SlowSeek {
+    inner: Box<dyn Demuxer>,
+    seeking: bool,
+}
+const SLOW_SEEK: Duration = Duration::from_millis(400);
+impl Demuxer for SlowSeek {
+    fn streams(&self) -> &[StreamInfo] {
+        self.inner.streams()
+    }
+    fn attachments(&self) -> &[Attachment] {
+        self.inner.attachments()
+    }
+    fn duration(&self) -> Option<Duration> {
+        self.inner.duration()
+    }
+    fn seek(&mut self, time: Duration, mode: SeekMode) -> Result<()> {
+        self.seeking = true;
+        self.inner.seek(time, mode)
+    }
+    fn read_packet(&mut self) -> Result<Option<Packet>> {
+        if std::mem::take(&mut self.seeking) {
+            thread::sleep(SLOW_SEEK);
+        }
+        self.inner.read_packet()
+    }
+}
+
+#[test]
+fn a_slow_seek_lands_on_its_target_and_keeps_the_pause_state() {
+    for buffered in [false, true] {
+        for paused in [false, true] {
+            let mut media = Decoder::open(&fixture()).unwrap();
+            media.audio.pause(paused);
+            media.advance(0.0).unwrap();
+            media.demux = Box::new(SlowSeek {
+                inner: media.demux,
+                seeking: false,
+            });
+            let mut media = Playback::from_decoder(media);
+            if buffered {
+                media.start_buffering().unwrap();
+            }
+            let started = std::time::Instant::now();
+            media.seek(1.0).unwrap();
+            let late = media.audio.clock() - 1.0;
+            assert!(started.elapsed() >= SLOW_SEEK);
+            assert!(
+                (0.0..SLOW_SEEK.as_secs_f64() / 2.0).contains(&late),
+                "buffered={buffered} paused={paused}: the clock passed the target by {late:.3} s"
+            );
+            assert_eq!(media.audio.paused(), paused);
+        }
+    }
+}
+
 #[test]
 fn dropping_buffered_playback_unblocks_a_full_output_queue() {
     let mut media = Playback::open(&fixture()).unwrap();

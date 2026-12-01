@@ -726,6 +726,21 @@ mod pacing_regressions {
         assert_eq!(s.played, 480);
     }
     #[test]
+    fn a_paused_output_holds_the_clock_where_a_reset_put_it() {
+        let mut a = Audio::new(true);
+        a.simulated = false;
+        a.pause(true);
+        a.reset(16.9);
+        let mut out = [0f32; 960];
+        for _ in 0..100 {
+            fill(&mut out, &mut a.state.lock().unwrap(), 48000, 2, 0.0);
+        }
+        assert_eq!(a.clock(), 16.9);
+        a.pause(false);
+        fill(&mut out, &mut a.state.lock().unwrap(), 48000, 2, 0.0);
+        assert!((a.clock() - 16.9).abs() < 0.02);
+    }
+    #[test]
     fn conversion_preserves_fractional_frames_between_aac_blocks() {
         let mut a = Audio::new(true);
         a.simulated = false;

@@ -750,9 +750,13 @@ impl Decoder {
             cadence.reset();
         }
         self.discard_audio_before = Some(time);
+        // Decoding from a far keyframe takes seconds: the clock starts when the target is ready.
+        let paused = self.audio.paused();
+        self.audio.pause(true);
         self.audio.reset(time);
-        self.advance(time)?;
-        Ok(())
+        let ready = self.advance(time);
+        self.audio.pause(paused);
+        ready
     }
 }
 
