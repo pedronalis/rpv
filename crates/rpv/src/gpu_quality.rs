@@ -135,6 +135,11 @@ pub(super) struct NeuralState {
     /// The network the last decision chose for the file and the source extent, its plan ready or
     /// not: what the interpolation beside it reads ([`neural::interp_beside`]).
     decided: Option<(Net, [u32; 2])>,
+    /// The interpolation mode the last `paired_mode` applied.
+    interp: rpv::interp::Mode,
+    /// The networks of this file the interpolation went off beside, too slow with it
+    /// ([`neural::late_step`]); keyed like `slow` and as long lived.
+    interp_yielded: Vec<(Net, [u32; 2])>,
     /// The last draw processed a new picture: what the GPU profile writes as `new_frame=1`.
     new_picture: bool,
 }
@@ -495,6 +500,8 @@ impl NeuralState {
             scan_over: false,
             restoration_net: None,
             decided: None,
+            interp: rpv::interp::Mode::Off,
+            interp_yielded: vec![],
             new_picture: false,
         }
     }
@@ -1211,6 +1218,7 @@ impl Gpu {
     pub fn neural_new_file(&mut self) {
         self.quality_neural.discard_prepared();
         self.quality_neural.slow.clear();
+        self.quality_neural.interp_yielded.clear();
         self.quality_neural.strength.reset();
         self.quality_neural.content.reset();
         self.quality_neural.paired_tried = false;
@@ -1497,14 +1505,14 @@ impl Gpu {
         let n = &mut self.quality_neural;
         if rife2x {
             n.mode_off = None;
+            n.interp = mode;
             return (mode, true);
         }
-        // Every classic answer, early returns included, goes through the network's cut, and says
-        // why it is not the setting.
-        let beside = neural::interp_beside(n.decided, mode);
-        n.mode_off = if beside != mode {
-            Some(InterpOff::Beside2x)
-        } else {
+        // Every classic answer, early returns included, goes through what the network beside it
+        // can take, and says why it is not the setting.
+        let beside = neural::interp_beside(n.decided, &n.interp_yielded, mode);
+        n.interp = beside;
+        n.mode_off = if beside == mode {
             neural::full_off(
                 setting,
                 hdr,
@@ -1514,6 +1522,10 @@ impl Gpu {
                 n.paired_missing.as_deref(),
             )
             .map(InterpOff::Full)
+        } else if beside == rpv::interp::Mode::Off {
+            Some(InterpOff::BesideNetwork)
+        } else {
+            Some(InterpOff::Full(neural::FullOff::Restoration))
         };
         (beside, false)
     }
@@ -2863,16 +2875,30 @@ impl Gpu {
                     );
                 }
                 if s.settled_late()
-                    && let Some((n, e, _)) = &self.quality_neural.plans
+                    && let Some((net, e, _)) = &self.quality_neural.plans
                 {
-                    neural::say_once(format!(
-                        "network off, it could not keep up with the frames at {}x{}",
-                        e[0], e[1]
-                    ));
-                    self.quality_neural.slow.push((*n, *e, NetOff::Slow));
+                    let plan = (*net, *e);
                     let n = &mut self.quality_neural;
-                    if !neural_slices::no_slack(n.cuts.len(), n.frame_draws) {
-                        forget_costs(&mut n.cost_entry);
+                    match neural::late_step(plan, &n.interp_yielded, n.interp) {
+                        // The network stays and is judged anew without the in-between pictures.
+                        neural::LateStep::Yield => {
+                            neural::say_once(format!(
+                                "interpolation off beside {:?}, they did not keep up with the frames at {}x{}",
+                                plan.0, plan.1[0], plan.1[1]
+                            ));
+                            n.interp_yielded.push(plan);
+                            s.forgive_late();
+                        }
+                        neural::LateStep::GiveUp => {
+                            neural::say_once(format!(
+                                "network off, it could not keep up with the frames at {}x{}",
+                                plan.1[0], plan.1[1]
+                            ));
+                            n.slow.push((plan.0, plan.1, NetOff::Slow));
+                            if !neural_slices::no_slack(n.cuts.len(), n.frame_draws) {
+                                forget_costs(&mut n.cost_entry);
+                            }
+                        }
                     }
                 }
                 q.pipeline.sliced_show(shown == Shown::Network)?;

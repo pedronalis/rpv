@@ -249,7 +249,7 @@ messages! {
     InventedPerSecond => ["{} inventados/s", "{} invented/s", "插入 {} 帧/秒", "生成 {} 枚/秒"],
     LatePairs => ["{} atrasados", "{} late", "延迟 {}", "遅延 {}"],
     MissedRefreshes => ["{} perdidas", "{} missed", "丢失 {}", "欠落 {}"],
-    YieldsTo2x => ["cede à restauração 2x", "yields to 2x restoration", "让位于 2x 修复", "2x 修復を優先"],
+    YieldsToNetwork => ["cede à restauração", "yields to restoration", "让位于修复", "修復を優先"],
     YieldsToRestoration => ["{} cede à restauração", "{} yields to restoration", "{} 让位于修复", "{} は修復を優先"],
     CouldNotKeepUp => ["{} não deu conta", "{} couldn’t keep up", "{} 跟不上", "{} は追いつけず"],
     Preparing => ["preparando", "preparing", "准备中", "準備中"],

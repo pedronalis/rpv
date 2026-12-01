@@ -42,8 +42,9 @@ pub enum InterpOff {
     Quality(QualityOff),
     /// The motion engine could not start or failed: its error.
     Engine(String),
-    /// The 2x network runs above 640x480 (image quality wins: `neural::interp_beside`).
-    Beside2x,
+    /// The restoration network could not keep up beside it (image quality wins:
+    /// `neural::late_step`).
+    BesideNetwork,
     /// "all" on anime runs as the camera mode.
     Full(FullOff),
 }
@@ -204,7 +205,7 @@ mod tests {
     #[test]
     fn the_interpolation_reason_takes_the_first_cause_in_the_chain() {
         let q = QualityOff::NoVideoDecode;
-        let gpu = InterpOff::Beside2x;
+        let gpu = InterpOff::BesideNetwork;
         // The setting off wins over everything after it.
         assert_eq!(
             interp_off(Mode::Off, Some(&q), Some("e"), Some(&gpu)),

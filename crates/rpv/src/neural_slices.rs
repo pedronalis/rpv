@@ -394,6 +394,11 @@ impl Scheduler {
     pub fn settled_late(&self) -> bool {
         self.fair_late_in_a_row >= SETTLE_AFTER_LATE || self.late_in_a_row >= SETTLE_AFTER_ANY_LATE
     }
+    /// The load that made the network late was taken away: it is judged anew from here.
+    pub fn forgive_late(&mut self) {
+        self.late_in_a_row = 0;
+        self.fair_late_in_a_row = 0;
+    }
     /// Frames whose network finished in time, and frames shown classic.
     pub fn counts(&self) -> (u64, u64) {
         (self.done, self.late)
@@ -1959,6 +1964,34 @@ mod tests {
             assert_eq!(s.show(frame, false, now, R, None), Shown::Classic);
             assert_eq!(s.counts(), (0, u64::from(late)));
             assert_eq!(s.settled_late(), late == 3, "after {late} late frames");
+        }
+    }
+
+    #[test]
+    fn forgiving_lateness_keeps_the_work_and_the_counts_and_three_more_settle_again() {
+        let mut s = Scheduler::new(vec![0..1, 1..2, 2..3, 3..4]);
+        let mut now = 0;
+        s.show(1, false, now, R, None);
+        let mut frame = 1;
+        let mut late = |s: &mut Scheduler| {
+            s.begin(frame + 1, now);
+            s.step();
+            now += 4 * R;
+            frame += 1;
+            s.show(frame, true, now, R, None);
+        };
+        for _ in 0..3 {
+            late(&mut s);
+        }
+        assert!(s.settled_late());
+        // Paused, the late frame keeps its run.
+        assert_eq!((s.tracked_id(), s.counts()), (Some(4), (0, 3)));
+        s.forgive_late();
+        assert!(!s.settled_late());
+        assert_eq!((s.tracked_id(), s.counts()), (Some(4), (0, 3)));
+        for n in 1..=3 {
+            late(&mut s);
+            assert_eq!(s.settled_late(), n == 3, "after {n} more");
         }
     }
 

@@ -3229,14 +3229,14 @@ mod tests {
             crate::stats::Stats::default(),
         );
         stats.interp_setting = crate::interp::Mode::Camera;
-        stats.interp_off = Some(crate::stats::InterpOff::Beside2x);
+        stats.interp_off = Some(crate::stats::InterpOff::BesideNetwork);
         data.info = Some(crate::ui::data::pipeline(&facts, &stats, false, UiLang::Pt));
         let (items, _) = layout(&state, &data, (2560, 1440), &mut fixed);
         let amber = rgba(236, 184, 110, 0.95);
         assert!(items.iter().any(|i| matches!(i,
             DrawItem::Icon { path, color, .. } if *path == icons::RING_OFF && *color == amber)));
         let t = texts(&items);
-        let why = t.iter().find(|r| r.0 == "cede à restauração 2x").unwrap();
+        let why = t.iter().find(|r| r.0 == "cede à restauração").unwrap();
         assert_eq!(why.3, amber);
         assert_eq!(
             t.iter().find(|r| r.0 == "Interpolação").unwrap().3,

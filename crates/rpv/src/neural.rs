@@ -457,20 +457,46 @@ pub fn rife2x_wanted(runner: bool, s: &Scope) -> bool {
 }
 
 /// The interpolation that runs beside the file's restoration network (`decided`: the network and
-/// the source extent it was chosen for). The 2x network at 1280x720 misses its frames beside any
-/// interpolation, light included (144 and 165 Hz, 24/11), so image quality wins (Pedro, 19/11) and
-/// the in-between pictures go off; at 640x480 it keeps up beside them, and so does the 1x network
-/// at 1920x1080, and both keep the setting.
-/// shortcut: the cut is the measured 640x480 area, sources between it and 720p were not measured.
+/// the source extent it was chosen for). Image quality wins (Pedro, 19/11): the in-between pictures
+/// go off beside a network that could not keep up with them in this file (`yielded`, filled by
+/// [`late_step`]) and beside no other. "all" beside the 2x network above 640x480 runs as the camera
+/// mode, the lighter one, which that network keeps up with at 1280x720 (166.7 Hz, 01/12).
 pub fn interp_beside(
     decided: Option<(Net, [u32; 2])>,
+    yielded: &[(Net, [u32; 2])],
     mode: crate::interp::Mode,
 ) -> crate::interp::Mode {
+    use crate::interp::Mode;
     match decided {
-        Some((Net::Restore2xAnime, [w, h])) if u64::from(w) * u64::from(h) > 640 * 480 => {
-            crate::interp::Mode::Off
+        Some(plan) if yielded.contains(&plan) => Mode::Off,
+        Some((Net::Restore2xAnime, [w, h]))
+            if mode == Mode::All && u64::from(w) * u64::from(h) > 640 * 480 =>
+        {
+            Mode::Camera
         }
         _ => mode,
+    }
+}
+
+/// What gives way when a network settles late.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LateStep {
+    /// The interpolation goes off beside this network, for the rest of the file.
+    Yield,
+    /// The network is given up for the rest of the file.
+    GiveUp,
+}
+/// The network `plan` settled late while the interpolation `interp` ran: the in-between pictures go
+/// first, the network only when it is late without them too.
+pub fn late_step(
+    plan: (Net, [u32; 2]),
+    yielded: &[(Net, [u32; 2])],
+    interp: crate::interp::Mode,
+) -> LateStep {
+    if interp != crate::interp::Mode::Off && !yielded.contains(&plan) {
+        LateStep::Yield
+    } else {
+        LateStep::GiveUp
     }
 }
 
@@ -649,17 +675,68 @@ pub fn grain_left(
 #[cfg(test)]
 mod tests {
     #[test]
-    fn interp_goes_off_only_beside_the_2x_network_above_480p_area() {
+    fn interp_goes_off_only_beside_the_network_it_yielded_to() {
         use crate::interp::Mode;
-        let two = |w, h| Some((Net::Restore2xAnime, [w, h]));
-        assert_eq!(interp_beside(two(1280, 720), Mode::All), Mode::Off);
-        assert_eq!(interp_beside(two(1280, 720), Mode::Steady), Mode::Off);
-        assert_eq!(interp_beside(two(1024, 576), Mode::Camera), Mode::Off);
-        assert_eq!(interp_beside(two(640, 480), Mode::All), Mode::All);
-        let one = |w, h| Some((Net::Restore1xAnime, [w, h]));
-        assert_eq!(interp_beside(one(1920, 1080), Mode::Camera), Mode::Camera);
-        assert_eq!(interp_beside(one(1280, 720), Mode::All), Mode::All);
-        assert_eq!(interp_beside(None, Mode::All), Mode::All);
+        let two = |w, h| (Net::Restore2xAnime, [w, h]);
+        let one = |w, h| (Net::Restore1xAnime, [w, h]);
+        let beside = |d, mode| interp_beside(Some(d), &[], mode);
+        assert_eq!(beside(two(1280, 720), Mode::All), Mode::Camera);
+        assert_eq!(beside(two(1280, 720), Mode::Steady), Mode::Steady);
+        assert_eq!(beside(two(1024, 576), Mode::Camera), Mode::Camera);
+        assert_eq!(beside(two(640, 480), Mode::All), Mode::All);
+        assert_eq!(beside(one(1920, 1080), Mode::Camera), Mode::Camera);
+        assert_eq!(beside(one(1280, 720), Mode::All), Mode::All);
+        let yielded = [two(1280, 720)];
+        let after = |d, mode| interp_beside(Some(d), &yielded, mode);
+        assert_eq!(after(two(1280, 720), Mode::All), Mode::Off);
+        assert_eq!(after(two(1280, 720), Mode::Steady), Mode::Off);
+        assert_eq!(after(two(1024, 576), Mode::Camera), Mode::Camera);
+        assert_eq!(after(one(1280, 720), Mode::Camera), Mode::Camera);
+        assert_eq!(interp_beside(None, &yielded, Mode::All), Mode::All);
+    }
+
+    #[test]
+    fn a_late_network_takes_the_interpolation_down_before_itself() {
+        use crate::interp::Mode;
+        // The networks a file may run, best first, and what is on screen at each settled lateness.
+        let chain = |nets: &[Net], extent| {
+            let (mut yielded, mut slow) = (Vec::new(), Vec::new());
+            let mut seen = Vec::new();
+            loop {
+                let decided = nets.iter().find(|n| !slow.contains(*n)).copied();
+                let interp = interp_beside(decided.map(|n| (n, extent)), &yielded, Mode::Camera);
+                seen.push((decided, interp));
+                let Some(net) = decided else { return seen };
+                match late_step((net, extent), &yielded, interp) {
+                    LateStep::Yield => yielded.push((net, extent)),
+                    LateStep::GiveUp => slow.push(net),
+                }
+            }
+        };
+        let (two, one) = (Net::Restore2xAnime, Net::Restore1xAnime);
+        assert_eq!(
+            chain(&[two, one], [1280, 720]),
+            [
+                (Some(two), Mode::Camera),
+                (Some(two), Mode::Off),
+                (Some(one), Mode::Camera),
+                (Some(one), Mode::Off),
+                (None, Mode::Camera),
+            ]
+        );
+        assert_eq!(
+            chain(&[one], [1920, 1080]),
+            [
+                (Some(one), Mode::Camera),
+                (Some(one), Mode::Off),
+                (None, Mode::Camera),
+            ]
+        );
+        // The interpolation already off in the settings: nothing to take down first.
+        assert_eq!(
+            late_step((two, [1280, 720]), &[], Mode::Off),
+            LateStep::GiveUp
+        );
     }
 
     #[test]

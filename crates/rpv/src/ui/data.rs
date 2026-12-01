@@ -1135,7 +1135,7 @@ fn interp_off_text(off: &crate::stats::InterpOff, lang: UiLang) -> String {
         InterpOff::Setting => Msg::OffInSettings.text(lang).into(),
         InterpOff::Quality(q) => quality_off_text(q, lang),
         InterpOff::Engine(engine) => engine.clone(),
-        InterpOff::Beside2x => Msg::YieldsTo2x.text(lang).into(),
+        InterpOff::BesideNetwork => Msg::YieldsToNetwork.text(lang).into(),
         InterpOff::Full(why) => full_off_text(why, lang),
     }
 }
@@ -1536,7 +1536,7 @@ mod tests {
                 s.net = Some((Net::Restore2xAnime, [w, h]));
                 s.net_ms = Some(4.4);
                 s.interp = Mode::Off;
-                s.interp_off = Some(InterpOff::Beside2x);
+                s.interp_off = Some(InterpOff::BesideNetwork);
             }
             _ => {
                 s.net = Some((Net::Restore1xAnime, [w, h]));
@@ -1606,14 +1606,14 @@ mod tests {
         );
         assert_eq!(ja.stages[1].cost.as_ref().unwrap().text, "3.7 ms");
 
-        // The interpolation yields to the 2x network: hollow, its setting dimmed, its reason.
+        // The interpolation yields to the network: hollow, its setting dimmed, its reason.
         let (facts, stats) = overlay_case(2);
         let p = pipeline(&facts, &stats, false, UiLang::Pt);
         assert_eq!(p.stages[1].value.as_deref(), Some("Anime 2x"));
         let i = &p.stages[2];
         assert_eq!(i.node, Node::Off);
         assert_eq!(i.value.as_deref(), Some("Câmera"));
-        assert_eq!(i.why.as_deref(), Some("cede à restauração 2x"));
+        assert_eq!(i.why.as_deref(), Some("cede à restauração"));
         let out = i.out.as_ref().unwrap();
         assert_eq!((out.text.as_deref(), out.dim), (Some("23,976"), true));
 
