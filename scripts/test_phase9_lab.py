@@ -12,7 +12,7 @@ spec = importlib.util.spec_from_file_location('lab', Path(__file__).with_name('p
 lab = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(lab)
 
-DARK = [dict(name='DP-4', dpmsStatus=False), dict(name='HDMI-A-4', disabled=True)]
+DARK = [dict(name='DP-3', dpmsStatus=False), dict(name='HDMI-A-4', disabled=True)]
 
 
 def write_checkpoint(experiment, iteration, torn=None):
@@ -228,7 +228,7 @@ class Base(unittest.TestCase):
 class Admission(Base):
     def test_admits_only_when_both_displays_are_dark(self):
         self.assertIsNone(lab.unavailable(self.env))
-        for lit in ([dict(name='DP-4', dpmsStatus=True), DARK[1]], [DARK[0], dict(name='HDMI-A-4', dpmsStatus=True)],
+        for lit in ([dict(name='DP-3', dpmsStatus=True), DARK[1]], [DARK[0], dict(name='HDMI-A-4', dpmsStatus=True)],
                     [DARK[0]], [], [{}, {}], DARK + [dict(name='extra', dpmsStatus=False)]):
             self.env.monitors_value = lit
             self.assertEqual(lab.unavailable(self.env), 'a display is lit', lit)
@@ -249,7 +249,7 @@ class Admission(Base):
         self.assertEqual(lab.train('C', self.env), lab.EXIT_FAULT)
 
     def test_no_trainer_and_no_lock_when_not_admitted(self):
-        self.env.monitors_value = [dict(name='DP-4', dpmsStatus=True), DARK[1]]
+        self.env.monitors_value = [dict(name='DP-3', dpmsStatus=True), DARK[1]]
         self.assertEqual(self.chunk(), ('yield', 'a display is lit'))
         self.assertEqual((self.env.trainers, self.env.locks), ([], []))
 
@@ -279,7 +279,7 @@ class Yielding(Base):
     def test_yield_mid_chunk_on_each_condition_stops_on_a_checkpoint_and_frees_the_lock(self):
         cases = (('player', True, 'the player is running'), ('timing', True, 'a timing proof is pending'),
                  ('isolated', True, 'the isolated Hyprland is busy'), ('pause', True, 'pause requested'),
-                 ('monitors_value', [dict(name='DP-4', dpmsStatus=True), DARK[1]], 'a display is lit'))
+                 ('monitors_value', [dict(name='DP-3', dpmsStatus=True), DARK[1]], 'a display is lit'))
         for attribute, value, reason in cases:
             with self.subTest(reason):
                 self.setUp()
@@ -565,7 +565,7 @@ class Teacher(Base):
         return json.loads((lab.OUT / 'teacher-last.json').read_text())
 
     def test_yields_without_starting_when_a_display_is_lit(self):
-        self.env.monitors_value = [dict(name='DP-4', dpmsStatus=True), DARK[1]]
+        self.env.monitors_value = [dict(name='DP-3', dpmsStatus=True), DARK[1]]
         self.assertEqual(lab.teacher(env=self.env), lab.EXIT_YIELD)
         self.assertEqual((self.env.trainers, self.env.locks), ([], []))
         self.assertEqual(self.last()['state'], 'yield')
@@ -573,7 +573,7 @@ class Teacher(Base):
     def test_a_display_waking_mid_run_stops_it_and_frees_the_lock(self):
         self.env.teacher_ticks = 10 ** 6
         self.env.hooks.append(lambda env: env.clock >= 6 and setattr(env, 'monitors_value',
-                                                                       [dict(name='DP-4', dpmsStatus=True), DARK[1]]))
+                                                                       [dict(name='DP-3', dpmsStatus=True), DARK[1]]))
         self.assertEqual(lab.teacher(env=self.env), lab.EXIT_YIELD)
         child = self.env.trainers[0]
         self.assertTrue(child.interrupted and child.cleaned and not child.killed)

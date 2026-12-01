@@ -24,7 +24,7 @@ phase3=importlib.util.module_from_spec(spec);spec.loader.exec_module(phase3)
 LOCK=Path.home()/'.local/share/hypr-isolado/.gpu.lock'
 
 
-def admissible(short,sequence,monitors,now,expected=('DP-4','HDMI-A-4')):
+def admissible(short,sequence,monitors,now,expected=('DP-3','HDMI-A-4')):
     try:
         fresh=lambda a:abs((now-datetime.datetime.fromisoformat(a['time'])).total_seconds())<10
         dark=(set(m.get('name') for m in monitors)==set(expected) and len(monitors)==len(expected)
@@ -41,7 +41,7 @@ def admissible(short,sequence,monitors,now,expected=('DP-4','HDMI-A-4')):
     except (KeyError,ValueError,TypeError):return False
 
 
-def dark_outputs(monitors,expected=('DP-4','HDMI-A-4')):
+def dark_outputs(monitors,expected=('DP-3','HDMI-A-4')):
     return (len(monitors)==len(expected) and {m.get('name') for m in monitors}==set(expected)
             and all(m.get('disabled') is True or m.get('dpmsStatus') is False for m in monitors))
 
