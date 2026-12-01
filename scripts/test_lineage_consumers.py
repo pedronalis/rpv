@@ -141,7 +141,7 @@ class PreludeTests(unittest.TestCase):
         guard=load('phase7-offscreen-guard.py');now=datetime.datetime.now().astimezone()
         waiting=dict(state='WAITING_FUNCTIONAL',candidate='new',time=now.isoformat())
         finished=dict(state='PROOFS_FINISHED_NOT_PHASE_ACCEPTANCE',candidate='new')
-        monitors=[dict(name='DP-4',dpmsStatus=False),dict(name='HDMI-A-4',disabled=True)]
+        monitors=[dict(name='DP-3',dpmsStatus=False),dict(name='HDMI-A-4',disabled=True)]
         receipt=dict(state='SUBTITLE_PROOFS_FINISHED',candidate='new')
         self.assertFalse(guard.finished_window(old,finished,monitors,receipt))
         with patch.object(seq,'OUT',out),patch.object(seq,'TOOLS',tools),patch.object(seq,'load',return_value=self.policy):

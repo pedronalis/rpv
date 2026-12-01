@@ -16,7 +16,7 @@ guard=importlib.util.module_from_spec(spec);spec.loader.exec_module(guard)
 class AdmissionTests(unittest.TestCase):
     def test_dark_waiting_is_admissible_but_not_a_running_proof(self):
         now=datetime.datetime.now().astimezone();short=dict(state='WAITING',time=now.isoformat(),candidate='x');seq=dict(state='WAITING_SHORT',time=now.isoformat(),candidate='x')
-        monitors=[dict(name='DP-4',dpmsStatus=False),dict(name='HDMI-A-4',disabled=True)]
+        monitors=[dict(name='DP-3',dpmsStatus=False),dict(name='HDMI-A-4',disabled=True)]
         self.assertTrue(guard.admissible(short,seq,monitors,now))
         for state in ['RUNNING','STOPPED','FAILED','unknown']:
             self.assertFalse(guard.admissible(dict(short,state=state),seq,monitors,now))
@@ -27,7 +27,7 @@ class AdmissionTests(unittest.TestCase):
         now=datetime.datetime.now().astimezone()
         short=dict(state='STOPPED',time=(now-datetime.timedelta(hours=2)).isoformat(),candidate='x',exit_code=0,outcome=dict(state='PASSED'))
         sequence=dict(state='WAITING_FUNCTIONAL',time=now.isoformat(),candidate='x')
-        monitors=[dict(name='DP-4',dpmsStatus=False),dict(name='HDMI-A-4',disabled=True)]
+        monitors=[dict(name='DP-3',dpmsStatus=False),dict(name='HDMI-A-4',disabled=True)]
         for state in ['WAITING_FUNCTIONAL','WAITING_NORMAL_RESOURCES']:
             self.assertTrue(guard.admissible(short,dict(sequence,state=state),monitors,now))
         for state in ['FUNCTIONAL_RUNNING','VALIDATED_INTEGRALS','NORMAL_RESOURCES_RUNNING','PROOFS_FINISHED_NOT_PHASE_ACCEPTANCE']:
@@ -41,20 +41,20 @@ class AdmissionTests(unittest.TestCase):
         now=datetime.datetime.now().astimezone();short=dict(state='WAITING',time=now.isoformat(),candidate='x');seq=dict(state='WAITING_SHORT',time=now.isoformat(),candidate='x')
         for monitors in [[],[{}],[dict(dpmsStatus=True)],[dict(dpmsStatus=False),{}]]:
             self.assertFalse(guard.admissible(short,seq,monitors,now))
-        self.assertFalse(guard.admissible(short,seq,[dict(name='DP-4',dpmsStatus=False)],now))
+        self.assertFalse(guard.admissible(short,seq,[dict(name='DP-3',dpmsStatus=False)],now))
         self.assertFalse(guard.admissible(dict(short,child_pid=123),seq,[dict(dpmsStatus=False)],now))
         self.assertFalse(guard.admissible(dict(short,time='bad'),seq,[dict(dpmsStatus=False)],now))
 
     def test_finished_sequence_requires_a_verified_matching_receipt_and_dark_outputs(self):
         short=dict(state='STOPPED',candidate='x',exit_code=0,outcome=dict(state='PASSED'))
         sequence=dict(state='PROOFS_FINISHED_NOT_PHASE_ACCEPTANCE',candidate='x')
-        monitors=[dict(name='DP-4',dpmsStatus=False),dict(name='HDMI-A-4',disabled=True)]
+        monitors=[dict(name='DP-3',dpmsStatus=False),dict(name='HDMI-A-4',disabled=True)]
         receipt=dict(state='SUBTITLE_PROOFS_FINISHED',candidate='x')
         self.assertTrue(guard.finished_window(short,sequence,monitors,receipt))
         for altered in [None,dict(receipt,candidate='old'),dict(receipt,state='WAITING')]:
             self.assertFalse(guard.finished_window(short,sequence,monitors,altered))
         self.assertFalse(guard.finished_window(short,dict(sequence,state='NORMAL_RESOURCES_RUNNING'),monitors,receipt))
-        self.assertFalse(guard.finished_window(short,sequence,[dict(name='DP-4',dpmsStatus=True),monitors[1]],receipt))
+        self.assertFalse(guard.finished_window(short,sequence,[dict(name='DP-3',dpmsStatus=True),monitors[1]],receipt))
         self.assertFalse(guard.finished_window(dict(short,child_pid=123),sequence,monitors,receipt))
 
     def test_audio_waiter_can_yield_only_with_a_fresh_pinned_waiting_state(self):

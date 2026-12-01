@@ -22,7 +22,7 @@ wait = load('arbitration_audio', 'start-native-audio-after-subtitles.py')
 class ArbitrationTests(unittest.TestCase):
     def test_every_offscreen_window_yields_to_either_lit_display(self):
         now = datetime.datetime.now().astimezone()
-        dark = [dict(name='DP-4', dpmsStatus=False), dict(name='HDMI-A-4', dpmsStatus=False)]
+        dark = [dict(name='DP-3', dpmsStatus=False), dict(name='HDMI-A-4', dpmsStatus=False)]
         waiting = dict(state='WAITING', candidate='x', time=now.isoformat())
         passed = dict(waiting, state='STOPPED', exit_code=0, outcome=dict(state='PASSED'))
         for state, short in [('WAITING_SHORT', waiting), ('WAITING_FUNCTIONAL', passed),
