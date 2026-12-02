@@ -1,0 +1,29 @@
+#!/bin/bash
+# Builds rpv-setup.exe from a released Windows zip: the Inno setup compiled in Wine, embedded in the
+# window drawn in Rust. Run through the CPU guard:
+#   python3 scripts/cpu-proof-guard.py --heavy -- packaging/windows/build.sh <rpv-windows.zip> <version> [inno]
+set -euo pipefail
+zip=$(realpath "${1:?released zip}")
+version=${2:?version}
+root=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
+work=$root/target/windows-setup
+prefix=${INNO_PREFIX:-$HOME/.cache/rpv-windows/wine-inno}
+
+rm -rf "$work"
+mkdir -p "$work/stage" "$work/unzip"
+unzip -q "$zip" -d "$work/unzip"
+cp "$work/unzip/rpv/bin/rpv.exe" "$work/unzip/rpv/rpv.conf" "$work/stage/"
+cp -r "$work/unzip/rpv/share/rpv/models" "$work/stage/"
+cp "$root/assets/icon/rpv.ico" "$work/stage/"
+cp "$root/packaging/windows/rpv.iss" "$work/"
+
+# The compiler only needs its own prefix; no display, no link into the real home.
+(cd "$work" && env -u DISPLAY -u WAYLAND_DISPLAY WINEPREFIX="$prefix" WINEDEBUG=-all WINEDLLOVERRIDES=winemenubuilder.exe=d \
+  wine 'C:\Inno\ISCC.exe' /Q "/DAppVersion=$version" /DStage=stage rpv.iss)
+test -s "$work/out/rpv-inno.exe"
+[ "${3:-}" = inno ] && exit 0
+
+RPV_SETUP_PAYLOAD=$work/out/rpv-inno.exe RPV_SETUP_VERSION=$version cargo build --release --target x86_64-pc-windows-gnu -p rpv-setup
+# The CPU guard gives each checkout its own target folder; the release profile keeps debug info.
+x86_64-w64-mingw32-strip -o "$work/rpv-setup.exe" "${CARGO_TARGET_DIR:-$root/target}/x86_64-pc-windows-gnu/release/rpv-setup.exe"
+sha256sum "$work/stage/rpv.exe" "$work/out/rpv-inno.exe" "$work/rpv-setup.exe"

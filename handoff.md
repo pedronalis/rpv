@@ -1,13 +1,20 @@
 ## Estado
-Atualizado: 2026-12-02 12:30
+Atualizado: 2026-12-02 15:50
+- Instalador próprio do Windows (02/12 15:50): `rpv-setup.exe` anexado ao `v2026.12.2` (40.156.160 B, SHA-256
+  `df1dd824a2aaeea13ef4d16b35a8ed68fbd2d5c9439793514d8b497ec5ab2bdc`; carrega o `rpv.exe` `fe6f4767…` do zip
+  `4cd6c72a…`). Origem: commit local `11dcb30` (sobre `9c63ba6`), `packaging/windows/build.sh
+  target/windows/rpv-windows.zip 2026.12.2` pelo guard. Janela desenhada em Rust (`crates/rpv-setup`) que roda o Inno
+  (`packaging/windows/rpv.iss`) em silêncio; seletor de idioma (pt/en/zh/ja, grava `ui-lang`) e "Player padrão"
+  (abre Configurações na página do rpv). Prova no Wine lacrado (`packaging/windows/sealed-wine.sh`): 24 de 24, com
+  TEMP de espaço e acento, 192 DPI, X no meio (janela some, 0 de processador), falha depois do X (janela volta com o
+  erro) e desinstalação. `/code-review high`: 9 de 10 corrigidos. O Wine não prova: player padrão de verdade,
+  cantos, suavidade da animação, escala fracionária e SmartScreen (o exe não é assinado).
 - Windows publicado (02/12 12:00): release privado `v2026.12.2` em `pedronalis/rpv` (alvo `ba96004` na `main`, que
   também foi enviada), anexo `rpv-windows.zip` = `target/windows/rpv-windows.zip` (SHA-256
   `4cd6c72a591d7310ffbf33b33c093c0daad33e1af6e2471184dcb488d6dd5251`; volta `target/windows/rpv-windows-before-instalador.zip`).
   O `rpv.exe` tem ícone próprio (7 tamanhos), abre sem janela de console e grava as mensagens em
   `%LOCALAPPDATA%\rpv\log.txt`; provado no Wine lacrado (HOME falso, prefixo temporário, sem tela da sessão). Os
   prefixos de teste do Wine saíram (~7,2 GB); o Inno Setup 7.1.1 ficou em `~/.cache/rpv-windows/wine-inno`.
-  Instalador próprio (`setup.exe` animado no estilo do instalador do Comet): desenho em `.preview/instalador/`
-  esperando o OK do Pedro; os 3 rascunhos do Inno (`~/.cache/rpv-windows/draft`) foram recusados.
 - Meia tela com riscos ao abrir (27/11 19:05, sessão b3ff0b88): o Hyprland mapeia em mosaico (1260x1400 ao lado de
   outra janela) e só concede a tela cheia depois do primeiro buffer; a primeira imagem era montada nesse tamanho e
   ficava esticada com bordas repetidas enquanto o laço montava de novo a cadeia para 2560x1440 (3,2 a 3,8 s sem cache
@@ -158,10 +165,11 @@ Atualizado: 2026-12-02 12:30
 - Histórico até 25/11: `docs/history/handoff-ate-2026-11-25.md`.
 
 ## Próximo
-`espreme/2026-11-30` já está na `main` (`2b267b2`); próxima mudança no player parte da `main`. Instalador do Windows: esperando o OK do desenho em `.preview/instalador/index.html`; aprovado, construir em Rust (janela própria que roda o setup do Inno em silêncio), provar no Wine lacrado e anexar ao `v2026.12.2`. Retorno do testador (João) no zip novo (`4cd6c72a…`).
+`espreme/2026-11-30` já está na `main` (`2b267b2`); próxima mudança no player parte da `main`. Instalador do Windows pronto e anexado (plano `docs/plans/2026-12-02-instalador-windows.md`, 6 de 6). Retorno do testador (João) no instalador ou no zip novo, numa máquina Windows de verdade: player padrão, cantos e animação.
 
 ## Verificação
 - `~/.local/bin/rpv`: `sha256sum ~/.local/bin/rpv` deve dar `39d79f9c43b236c4c09a867625cfcc0a1a1e064361c37db4b234ca47b1c98c59`.
+- `target/windows-setup/rpv-setup.exe`: `sha256sum` deve dar `df1dd824a2aaeea13ef4d16b35a8ed68fbd2d5c9439793514d8b497ec5ab2bdc` (o mesmo do anexo). Refazer: `python3 scripts/cpu-proof-guard.py --heavy -- packaging/windows/build.sh target/windows/rpv-windows.zip 2026.12.2` (~1 min; usa o Inno em `~/.cache/rpv-windows/wine-inno`).
 - `target/windows/rpv-windows.zip`: `sha256sum` deve dar `4cd6c72a591d7310ffbf33b33c093c0daad33e1af6e2471184dcb488d6dd5251` (o mesmo do anexo do `v2026.12.2`).
 - Testes do workspace no worktree (`~/dev/worktrees/rpv-cadeia`, 27/11 sob `cpu-proof-guard.py --heavy`): `cargo test -p rpv-vkvideo -p rpv-image-vk -p rpv` e `cargo test --workspace --exclude ...` verdes (`0` falhas).
 - Fechamento corrigido: `PKG=bin-fix python3 target/dobro/merged/repro-edge.py 6 no` (na `main`) →
@@ -192,6 +200,9 @@ Atualizado: 2026-12-02 12:30
   no `target/` de algum worktree removido (nesta limpeza ou na de 18/11). O método vigente é a skill
   `hyprland-isolado`; medir 576p/4K vai precisar remontar o roteiro.
 - Sem medir: 576p/540p (DVD) e 4K.
+- Instalador do Windows, acabamento: itens do menu de idioma 1 px CSS abaixo do mock; todo erro diz "feche o rpv e
+  tente de novo", mesmo o de setup sem conteúdo (só build errado); exe sem assinatura (SmartScreen avisa); quadro em 2x
+  sem carga não medido.
 - Windows, buracos sem equivalente: prioridade das threads de fundo não baixa; HDR automático só no Hyprland;
   som (WASAPI) e ritmo nunca provados numa máquina Windows real (o testador do Pedro tem placa sem RTX).
 

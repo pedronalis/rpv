@@ -1930,6 +1930,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "rpv-setup"
+version = "0.1.0"
+dependencies = [
+ "rpv-still",
+ "rpv-text",
+ "skrifa",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "rpv-speex"
 version = "0.1.0"
 dependencies = [
