@@ -1,8 +1,8 @@
 ## Estado
 Atualizado: 2026-12-02 15:50
 - Instalador próprio do Windows (02/12 15:50): `rpv-setup.exe` anexado ao `v2026.12.2` (40.156.160 B, SHA-256
-  `df1dd824a2aaeea13ef4d16b35a8ed68fbd2d5c9439793514d8b497ec5ab2bdc`; carrega o `rpv.exe` `fe6f4767…` do zip
-  `4cd6c72a…`). Origem: commit local `11dcb30` (sobre `9c63ba6`), `packaging/windows/build.sh
+  `0051fecf329df4ea36a4b795f887be46d1874bbb147306c4100afd6564ad18ef`; carrega o `rpv.exe` `fe6f4767…` do zip
+  `4cd6c72a…`). Origem: `main` enviada ao GitHub em 02/12 (instalador em `0e91a63`, menu alinhado ao desenho no commit seguinte), `packaging/windows/build.sh
   target/windows/rpv-windows.zip 2026.12.2` pelo guard. Janela desenhada em Rust (`crates/rpv-setup`) que roda o Inno
   (`packaging/windows/rpv.iss`) em silêncio; seletor de idioma (pt/en/zh/ja, grava `ui-lang`) e "Player padrão"
   (abre Configurações na página do rpv). Prova no Wine lacrado (`packaging/windows/sealed-wine.sh`): 24 de 24, com
@@ -161,7 +161,7 @@ Atualizado: 2026-12-02 15:50
   Com restauração ligada a rede de movimento fica de lado (regra "qualidade vence"). A 60 Hz ela sempre desliga.
   Testador (João) relatou 25/11: nenhuma interpolação funciona no Windows dele. Suspeita: placa sem decodificação
   Vulkan Video, que desliga imagem e interpolação juntas (`image-quality=compatibility`). Falta o `log.txt` dele.
-- Sem remoto configurado: nada foi enviado.
+- `main` enviada a `pedronalis/rpv` (privado) em 02/12, com o instalador. Notas do `v2026.12.2` falam do instalador e do zip.
 - Histórico até 25/11: `docs/history/handoff-ate-2026-11-25.md`.
 
 ## Próximo
@@ -169,7 +169,7 @@ Atualizado: 2026-12-02 15:50
 
 ## Verificação
 - `~/.local/bin/rpv`: `sha256sum ~/.local/bin/rpv` deve dar `39d79f9c43b236c4c09a867625cfcc0a1a1e064361c37db4b234ca47b1c98c59`.
-- `target/windows-setup/rpv-setup.exe`: `sha256sum` deve dar `df1dd824a2aaeea13ef4d16b35a8ed68fbd2d5c9439793514d8b497ec5ab2bdc` (o mesmo do anexo). Refazer: `python3 scripts/cpu-proof-guard.py --heavy -- packaging/windows/build.sh target/windows/rpv-windows.zip 2026.12.2` (~1 min; usa o Inno em `~/.cache/rpv-windows/wine-inno`).
+- `target/windows-setup/rpv-setup.exe`: `sha256sum` deve dar `0051fecf329df4ea36a4b795f887be46d1874bbb147306c4100afd6564ad18ef` (o mesmo do anexo). Refazer: `python3 scripts/cpu-proof-guard.py --heavy -- packaging/windows/build.sh target/windows/rpv-windows.zip 2026.12.2` (~1 min; usa o Inno em `~/.cache/rpv-windows/wine-inno`).
 - `target/windows/rpv-windows.zip`: `sha256sum` deve dar `4cd6c72a591d7310ffbf33b33c093c0daad33e1af6e2471184dcb488d6dd5251` (o mesmo do anexo do `v2026.12.2`).
 - Testes do workspace no worktree (`~/dev/worktrees/rpv-cadeia`, 27/11 sob `cpu-proof-guard.py --heavy`): `cargo test -p rpv-vkvideo -p rpv-image-vk -p rpv` e `cargo test --workspace --exclude ...` verdes (`0` falhas).
 - Fechamento corrigido: `PKG=bin-fix python3 target/dobro/merged/repro-edge.py 6 no` (na `main`) →
@@ -200,14 +200,14 @@ Atualizado: 2026-12-02 15:50
   no `target/` de algum worktree removido (nesta limpeza ou na de 18/11). O método vigente é a skill
   `hyprland-isolado`; medir 576p/4K vai precisar remontar o roteiro.
 - Sem medir: 576p/540p (DVD) e 4K.
-- Instalador do Windows, acabamento: itens do menu de idioma 1 px CSS abaixo do mock; todo erro diz "feche o rpv e
-  tente de novo", mesmo o de setup sem conteúdo (só build errado); exe sem assinatura (SmartScreen avisa); quadro em 2x
-  sem carga não medido.
+- Instalador do Windows, aberto: todo erro diz "feche o rpv e tente de novo", mesmo o de setup sem conteúdo (só build
+  errado); exe sem assinatura (SmartScreen avisa; resolver pede certificado de assinatura pago); quadro em 2x sem carga
+  não medido.
 - Windows, buracos sem equivalente: prioridade das threads de fundo não baixa; HDR automático só no Hyprland;
   som (WASAPI) e ritmo nunca provados numa máquina Windows real (o testador do Pedro tem placa sem RTX).
 
 ## Em voo
 
-- [ ] 2026-11-25 19:04 · despacha rpv-espreme2 · /home/pedro/dev/worktrees/rpv-espreme2-20261125 · retomado no prompt 1/3 · `despacha.sh status rpv-espreme2`
+Nada.
 
 - [ ] 2026-11-25 15:43 · despacha rpv-espreme · /home/pedro/dev/worktrees/rpv-espreme-20261125 · em voo · `despacha.sh status rpv-espreme`

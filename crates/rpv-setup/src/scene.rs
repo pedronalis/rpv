@@ -576,7 +576,8 @@ impl Scene {
                 }
                 let cur = lang == self.lang;
                 let run = d.run(lang.words().name, Style::new(17.0).sc(sc || lang == Lang::Zh));
-                d.text(&run, ix + 34.0, run.baseline_in(iy, 36.0), WHITE, if cur || hover { 1.0 } else { 0.72 });
+                // The mock's flex row centres the line box, which sits 1 px above `baseline_in` here.
+                d.text(&run, ix + 34.0, run.baseline_in(iy, 36.0) - 1.0, WHITE, if cur || hover { 1.0 } else { 0.72 });
                 if cur {
                     mark(&mut d, ix + 12.0, iy + 13.0, true, 1.0);
                 }
