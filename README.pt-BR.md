@@ -1,0 +1,62 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/design/logo/rpv-wordmark.svg">
+    <img alt="rpv" src="docs/design/logo/rpv-wordmark-light.svg" width="300">
+  </picture>
+</p>
+
+<p align="center">Player de vídeo para anime que tira da imagem o estrago da compressão, na placa de vídeo.</p>
+
+<p align="center"><a href="README.md">English</a> · <b>Português</b> · <a href="README.zh-CN.md">简体中文</a> · <a href="README.ja.md">日本語</a></p>
+
+<p align="center">
+  <a href="https://github.com/pedronalis/rpv/releases/latest/download/rpv-setup.exe"><img alt="Baixar para Windows" src="https://img.shields.io/badge/Windows-rpv--setup.exe-ecb86e?style=for-the-badge&labelColor=0b0b0c"></a>
+  <a href="https://github.com/pedronalis/rpv/releases/latest/download/rpv-x86_64.AppImage"><img alt="Baixar para Linux" src="https://img.shields.io/badge/Linux-AppImage-ecb86e?style=for-the-badge&labelColor=0b0b0c"></a>
+</p>
+
+<p align="center"><img alt="Tela inicial do rpv" src="docs/readme/home-pt.png" width="860"></p>
+
+## O que ele faz
+
+- **Toca quase tudo, sem FFmpeg.** Cada formato tem decodificador próprio, escrito em Rust: MKV, WebM, MP4, AVI, TS, VOB, WMV, FLV e Ogg; H.264, HEVC, AV1, VP9, MPEG-2, DivX/Xvid e outros; AAC, AC-3, DTS, TrueHD, FLAC, Opus e outros.
+- **Decodifica na placa de vídeo.** H.264, HEVC, AV1 e VP9 passam pelo Vulkan Video; o que a placa não faz fica com os decodificadores próprios do rpv.
+- **Restaura anime.** Redes neurais próprias tiram blocos, faixas e halos de episódios comprimidos, mantêm o grão e podem redesenhar a imagem no dobro do tamanho.
+- **Panorâmica suave sem deformar o desenho.** O modo Câmera move entre os quadros só o que acompanha a câmera; o desenho continua trocando no tempo dele.
+- **Legendas desenhadas pelo rpv.** ASS/SSA com os estilos, SRT, WebVTT, PGS, VobSub e DVB.
+- **Quatro idiomas.** English, Português, 简体中文 e 日本語, escolhidos no instalador e nas configurações.
+
+## Requisitos
+
+- Windows 10 ou 11, 64 bits, ou Linux com glibc 2.35 ou mais novo (Ubuntu 22.04, Debian 12, Fedora 36 e posteriores).
+- Placa de vídeo com Vulkan 1.3.
+
+## Instalar
+
+**Windows:** baixe o `rpv-setup.exe` e abra. Como o instalador não é assinado, o SmartScreen avisa na primeira vez: clique em **Mais informações** e depois em **Executar assim mesmo**.
+
+<p align="center"><img alt="Instalador do rpv" src="docs/readme/setup-pt.png" width="560"></p>
+
+**Linux:** baixe o `rpv-x86_64.AppImage` e rode:
+
+```sh
+chmod +x rpv-x86_64.AppImage
+./rpv-x86_64.AppImage
+```
+
+A primeira abertura já vem com a restauração ligada, como no Windows. As configurações ficam em `~/.config/rpv/rpv.conf`.
+
+## Compilar do código
+
+Precisa do Rust 1.98 e dos cabeçalhos do ALSA (`libasound2-dev` ou `alsa-lib-devel`).
+
+```sh
+cargo build --release -p rpv
+./target/release/rpv video.mkv
+```
+
+Os arquivos das redes não estão no repositório: extraia `usr/share/rpv/models` do AppImage (`./rpv-x86_64.AppImage --appimage-extract`) e aponte `RPV_MODELS_DIR` para essa pasta. O `scripts/install.sh` instala uma build em `~/.local`; `packaging/windows/build.sh` e `packaging/linux/build-appimage.sh` geram os arquivos da versão.
+
+## Créditos
+
+- O modo de movimento Completa roda os pesos do [RIFE 4.26](https://github.com/hzwer/Practical-RIFE) (MIT) no código de placa do próprio rpv.
+- A interface usa a fonte [Newsreader](https://github.com/productiontype/Newsreader) (SIL Open Font License).
