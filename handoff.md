@@ -1,5 +1,5 @@
 ## Estado
-Atualizado: 2026-12-01 18:25
+Atualizado: 2026-12-02 10:45
 - Meia tela com riscos ao abrir (27/11 19:05, sessão b3ff0b88): o Hyprland mapeia em mosaico (1260x1400 ao lado de
   outra janela) e só concede a tela cheia depois do primeiro buffer; a primeira imagem era montada nesse tamanho e
   ficava esticada com bordas repetidas enquanto o laço montava de novo a cadeia para 2560x1440 (3,2 a 3,8 s sem cache
@@ -30,6 +30,11 @@ Atualizado: 2026-12-01 18:25
   que o código lê em `target/`, `test-data/`, `~/.cache/rpv-camera/clips`, o laboratório `rpv-restauro2-lab` (treinos
   em `lab/nn/trainer/experiments`; o `.venv` saiu: antes de treinar, `uv sync` em `lab/nn`).
   Caminhos citados abaixo que apontam para quadros, vídeos ou binários dessas pastas não existem mais.
+- Limpeza de 02/12 (pedido do Pedro): de `~/.cache/rpv-camera/stand` saíram as gravações `rec17-all`, `rec17-camera`,
+  `rec18-all`, `rec19-inst`, `rec19-new`, `rec20-inst`, `rec20-new` (ensaios de 27 a 29/11) e os binários `bin`,
+  `bin-inst`, `bin7` a `bin19`: 35,4 GB liberados, a pasta inteira ficou com 0,65 GB. Ficaram `harness/` (o harness do
+  espreme chama `miss.py` e `fix165.sh`), `clips/`, `runs/`, `bin/today`, `stand/src`, os scripts, o patch recusado e a
+  chave do voto 19. A simulação das trocas (`sim2.py`) lia `rec19-new` e `rec20-new` e não roda mais.
 - Guardas de GPU destravadas (30/11, `c9bdd85` na `main`): a sessão fixada morria a cada reinício do Hyprland e toda prova devolvia 75; agora as guardas acham a única sessão viva (nenhuma ou várias: bloqueiam). Vale para guardas de tela, CPU e offscreen do checkout principal; os worktrees pegam no merge. `target/vulkan-validation` tinha sumido e foi recriado do RPM assinado do Fedora (1.4.350). Prova de GPU da 3.2 (`lock_shift`) passou: até 0,021 contra o limite de 0,05; o plano `tremor-parado` está todo marcado em `feat/estabiliza`.
 - Instalado em `~/.local/bin/rpv` (01/12 18:20): `6b33063fbeeedcf668effc1f74092f31b3eda5c4e700e333b5f9ad04ddbdd48e` de `espreme/2026-11-30` `6570e02` (worktree `~/dev/worktrees/rpv-espreme-20261130`, sobre `67c7437`; plano `docs/plans/2026-12-01-camera-junto.md` nela, etapas 1 a 8): Câmera ligada junto com a restauração 2x; se a placa não aguenta, a Câmera sai e a restauração fica (volta em outro arquivo); Hi10 decodificado pelo processador ganha a restauração em todos os quadros; panorâmica sem imagem original. Isolado, instalado × novo: pan720 62-68 (sem o corte) × 0, pan1080 61 × 2 (abertura), hi10 778 × 1, mushoku03-still 37 × 2, arslan-105 400 × 1; tremor igual; 0 quedas em pausa e buscas, nos dois Hz; queda forçada na ordem; falta forçada de memória de vídeo derrubava o build intermediário 3 de 3 e o final segue 3 de 3. Suíte 683 ok. Cache da placa aquecido (10 tipos). Não conferido na tela dele nem em placa menor. Volta: `target/installed-before-camera-junto-20261201/rpv` (`36b94c60…`).
 - Instalado em `~/.local/bin/rpv` (01/12 14:48): `36b94c60fb0d62ae2e13cc525144260d0d8104cec892af7a94f8feab2b375d1e` de `espreme/2026-11-30` `67c7437` (worktree `~/dev/worktrees/rpv-espreme-20261130`, sobre `efc45b4`; compilado 14:24 da mesma árvore, antes do commit, sem hash embutido): busca no destino (o relógio espera a imagem) e som E-AC-3 (`4398de8`). Instalado × novo intercalado no isolado, Hi10, `--interp all`, 4 rodadas cada, máquina carregada (carga 6–14): trava 5,20/5,13/5,63/6,49 s × 5,84/5,33/4,85/4,42 s = não piorou; saltos de imagem 37–41 × 1–2 (nas 2 primeiras rodadas de cada). Decodificador igual nos dois (322 símbolos, mesmos tamanhos). Cache da placa aquecido (10 tipos, rc=0). Não conferido na tela dele nem com som real. Volta: `target/installed-before-seek-20261201/rpv` (`b6a5cc15…`).
