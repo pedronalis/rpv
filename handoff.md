@@ -1,5 +1,19 @@
 ## Estado
-Atualizado: 2026-12-02 15:50
+Atualizado: 2026-12-02 19:30
+- GitHub limpo, README e AppImage (02/12 19:30): o `v2026.12.2` agora tem só `rpv-setup.exe` (`0051fecf…`) e
+  `rpv-x86_64.AppImage` (33.376.760 B, SHA-256 `f57af42426bed013b6fda478379d725070707c22b5837b02d501f4724648b034`),
+  título "rpv 2026.12.2", notas em pt e en. O `rpv-windows.zip` saiu do GitHub; cópia em
+  `~/.cache/rpv-windows/rpv-windows-2026.12.2.zip` (= `target/windows/rpv-windows.zip`, `4cd6c72a…`).
+  AppImage: origem `32b7388` (código do player igual ao da versão do Windows), `python3 scripts/cpu-proof-guard.py
+  --heavy -- packaging/linux/build-appimage.sh ~/.cache/rpv-windows/rpv-windows-2026.12.2.zip 32b7388` (~5 min;
+  container `ubuntu:22.04`, Rust 1.98.0, cache em `~/.cache/rpv-appimage/`); modelos e `rpv.conf` tirados do zip;
+  piso GLIBC_2.35; só pede `libasound.so.2` do sistema. Provas: Ubuntu 22.04 limpo passa do carregador; FUSE no host;
+  no isolado com HOME vazio, a primeira abertura cria `rpv.conf` igual ao do Windows, a tela inicial abre nos 4
+  idiomas e o clipe 720p toca com a rede Anime 1x (1,6 ms) carregada de dentro do AppImage (painel I conferido).
+  README em `README.md` (en), `README.pt-BR.md`, `README.zh-CN.md`, `README.ja.md` (`7508129`), imagens em
+  `docs/readme/` (300 KB). Limpeza `f1a0d0b`: capturas de mock, resumos de rodada, `docs/reports`, `docs/history` e
+  `.claude/` saíram do índice e ficam só no disco (`.gitignore`). O repositório é privado: os links de download do
+  README dão 404 para quem não tem acesso.
 - Instalador próprio do Windows (02/12 15:50): `rpv-setup.exe` anexado ao `v2026.12.2` (40.156.160 B, SHA-256
   `0051fecf329df4ea36a4b795f887be46d1874bbb147306c4100afd6564ad18ef`; carrega o `rpv.exe` `fe6f4767…` do zip
   `4cd6c72a…`). Origem: `main` enviada ao GitHub em 02/12 (instalador em `0e91a63`, menu alinhado ao desenho no commit seguinte), `packaging/windows/build.sh
@@ -165,12 +179,13 @@ Atualizado: 2026-12-02 15:50
 - Histórico até 25/11: `docs/history/handoff-ate-2026-11-25.md`.
 
 ## Próximo
-`espreme/2026-11-30` já está na `main` (`2b267b2`); próxima mudança no player parte da `main`. Instalador do Windows pronto e anexado (plano `docs/plans/2026-12-02-instalador-windows.md`, 6 de 6). Retorno do testador (João) no instalador ou no zip novo, numa máquina Windows de verdade: player padrão, cantos e animação.
+`espreme/2026-11-30` já está na `main` (`2b267b2`); próxima mudança no player parte da `main`. Instalador do Windows pronto e anexado (plano `docs/plans/2026-12-02-instalador-windows.md`, 6 de 6). Retorno do testador (João) no instalador ou no zip novo, numa máquina Windows de verdade: player padrão, cantos e animação. Versão nova: refazer o AppImage com `packaging/linux/build-appimage.sh` a partir do zip da versão e anexar junto do instalador.
 
 ## Verificação
 - `~/.local/bin/rpv`: `sha256sum ~/.local/bin/rpv` deve dar `39d79f9c43b236c4c09a867625cfcc0a1a1e064361c37db4b234ca47b1c98c59`.
 - `target/windows-setup/rpv-setup.exe`: `sha256sum` deve dar `0051fecf329df4ea36a4b795f887be46d1874bbb147306c4100afd6564ad18ef` (o mesmo do anexo). Refazer: `python3 scripts/cpu-proof-guard.py --heavy -- packaging/windows/build.sh target/windows/rpv-windows.zip 2026.12.2` (~1 min; usa o Inno em `~/.cache/rpv-windows/wine-inno`).
-- `target/windows/rpv-windows.zip`: `sha256sum` deve dar `4cd6c72a591d7310ffbf33b33c093c0daad33e1af6e2471184dcb488d6dd5251` (o mesmo do anexo do `v2026.12.2`).
+- `target/windows/rpv-windows.zip`: `sha256sum` deve dar `4cd6c72a591d7310ffbf33b33c093c0daad33e1af6e2471184dcb488d6dd5251` (anexo removido do `v2026.12.2` em 02/12; cópia em `~/.cache/rpv-windows/`).
+- `target/appimage/rpv-x86_64.AppImage`: `sha256sum` deve dar `f57af42426bed013b6fda478379d725070707c22b5837b02d501f4724648b034` (o mesmo do anexo).
 - Testes do workspace no worktree (`~/dev/worktrees/rpv-cadeia`, 27/11 sob `cpu-proof-guard.py --heavy`): `cargo test -p rpv-vkvideo -p rpv-image-vk -p rpv` e `cargo test --workspace --exclude ...` verdes (`0` falhas).
 - Fechamento corrigido: `PKG=bin-fix python3 target/dobro/merged/repro-edge.py 6 no` (na `main`) →
   "round 0..5: alive". Com `PKG=bin-merged` (versão antiga) cai no round 0. Não rodado de novo depois da mudança
@@ -182,6 +197,9 @@ Atualizado: 2026-12-02 15:50
   `installed-before-final-r2g.8sPfRMJZ/` (este tem a R2F como rede alternativa).
 
 ## Estacionamento
+- Licença (02/12): o repositório não declara nenhuma, então o README também não. Escolher uma antes de abrir o repositório ao público.
+- Mocks novos de tela (02/12): PNG e JPG em `docs/design/interface` não são mais versionados; ficam só no disco.
+- AppImage (02/12): legendas usam as fontes do sistema; numa distribuição sem fontes elas podem mudar de cara. Outras distribuições além do Ubuntu 22.04 e do Fedora não foram provadas.
 - Câmera junto (01/12, `6570e02`): na 1x, abrir e cada busca ainda mostram 1 a 3 imagens originais; a 142,9 Hz, execução que leva 6 apresentações não cabe (a ordem de queda cuida); se a própria rede é recusada, o modo Completa volta, como antes; guardar a próxima imagem que pede outra montagem engasga uma imagem antes; sem interpolação disponível na placa, a queda leva ~125 ms a mais e mostra o motivo errado. Custo real da falta de folga em placa menor não medido.
 - Achados da espreme 30/11. Corrigidos em `4398de8` (ramo `espreme/2026-11-30`, NÃO instalado): expoente negativo no E-AC-3 (teste vermelho antes, verde depois; fuzz em depuração caía em 7,6 s, agora 60 s e 1.418 casos sem queda) e `tests/fate.rs` (conferia 3 de 8 amostras, agora 8 de 8). Aberto: `plan_cost.rs`, chave com `DefaultHasher` sobre todos os shaders; no pior caso a rede é medida de novo e o arquivo velho fica; mudança de plano com o mesmo número de passos não invalida.
 - Busca lenta (01/12, `67c7437` em `espreme/2026-11-30`, instalado 01/12 14:48): buscar decodifica desde o quadro-chave anterior, com a janela parada, e o relógio andava junto; a busca pulava o mesmo tanto de vídeo. Corrigido: o relógio espera o destino (`Decoder::seek`). Prova: `hi10.mkv` (quadro-chave a 16,9 s) no isolado, `--interp all`, 2 rodadas cada: saltos de imagem nos 6 s seguintes 33/33 → 0/0, todos os 24 quadros/s entregues, fim 39,16 s → 34,33/33,03 s; teste `a_slow_seek_lands_on_its_target_and_keeps_the_pause_state` (falhava por 0,409 s) e o do ramo com som; suíte `-p rpv` verde. No uso dele (diário do player, com som): 13 de 13 buscas de passo só fecham em 5 s com o relógio andando; a de 2,96 s (Mushoku) pulou 2,96 s. Revisão `medium` do commit: nenhum defeito novo na espera do relógio; brechas que já existiam e ficam: o som antigo toca durante o `demux.seek` (na troca de faixa repete esse trecho), arquivo mal intercalado (som >2 s à frente) ainda solta o relógio antes da imagem, e o relógio parte alguns quadros antes de a imagem aparecer (o preroll usa `resume_after`, a busca não). Testes ainda não cobrem `media.current` nem erro no meio da busca. Comparação intercalada feita antes de instalar (linha do instalado). A interpolação não tem defeito na busca: o "0 inventadas" do modo câmera é a cena (23–25 s, igual sem busca; `seq/165` de `prof.csv` não é relógio quando a janela para). Não provado na tela dele nem no áudio real do isolado (sem som lá).
