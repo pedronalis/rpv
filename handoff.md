@@ -150,10 +150,10 @@ Atualizado: 2026-12-02 11:10
 - Histórico até 25/11: `docs/history/handoff-ate-2026-11-25.md`.
 
 ## Próximo
-Juntar `espreme/2026-11-30` (instalado: `6570e02`; plano `docs/plans/2026-12-01-camera-junto.md`, concluído) na `main` quando o Pedro mandar; `git merge-tree` sem conflito com `main` e com `feat/estabiliza` medido na ponta atual em 01/12. Até lá, próxima mudança no player parte dela, não de `feat/estabiliza`. Revisão local do build instalado no dia a dia e retorno do testador (João) no novo `target/windows/rpv-windows.zip` (`b5af82a1…`).
+Juntar `espreme/2026-11-30` (instalado: `0c1be8c`; plano `docs/plans/2026-12-01-camera-junto.md`, concluído) na `main` quando o Pedro mandar; `git merge-tree` sem conflito com `main` e com `feat/estabiliza` medido na ponta atual em 01/12. Até lá, próxima mudança no player parte dela, não de `feat/estabiliza`. Revisão local do build instalado no dia a dia e retorno do testador (João) no novo `target/windows/rpv-windows.zip` (`b5af82a1…`).
 
 ## Verificação
-- `~/.local/bin/rpv`: `sha256sum ~/.local/bin/rpv` deve dar `6b33063fbeeedcf668effc1f74092f31b3eda5c4e700e333b5f9ad04ddbdd48e`.
+- `~/.local/bin/rpv`: `sha256sum ~/.local/bin/rpv` deve dar `39d79f9c43b236c4c09a867625cfcc0a1a1e064361c37db4b234ca47b1c98c59`.
 - `target/windows/rpv-windows.zip`: `sha256sum` deve dar `b5af82a11eb9a76ea0b5f1a250fcb1b974476b702745748798c76cb03418ff02`.
 - Testes do workspace no worktree (`~/dev/worktrees/rpv-cadeia`, 27/11 sob `cpu-proof-guard.py --heavy`): `cargo test -p rpv-vkvideo -p rpv-image-vk -p rpv` e `cargo test --workspace --exclude ...` verdes (`0` falhas).
 - Fechamento corrigido: `PKG=bin-fix python3 target/dobro/merged/repro-edge.py 6 no` (na `main`) →
