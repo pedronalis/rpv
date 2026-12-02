@@ -989,7 +989,17 @@ pub fn pipeline(
             },
             value: mode_name(stats.interp),
             detail: join(vec![
-                (!paused).then(|| Msg::InventedPerSecond.fill(lang, stats.invented_per_s)),
+                (!paused).then(|| {
+                    // The camera mode invents only while the camera moves; a late pair is motion.
+                    if stats.interp == Mode::Camera
+                        && stats.invented_per_s == 0
+                        && stats.late_per_s == 0
+                    {
+                        Msg::OnlyInPans.text(lang).to_owned()
+                    } else {
+                        Msg::InventedPerSecond.fill(lang, stats.invented_per_s)
+                    }
+                }),
                 Some(Msg::LatePairs.fill(lang, lang.grouped(stats.late))),
             ]),
             cost: None,
@@ -1594,6 +1604,13 @@ mod tests {
         // Paused, the per-second rate stops counting and is left out.
         let paused = pipeline(&facts, &stats, true, UiLang::Pt);
         assert_eq!(paused.stages[2].detail.as_deref(), Some("0 atrasados"));
+        // The camera mode with nothing invented nor late: the camera is still.
+        let mut still = stats.clone();
+        still.invented_per_s = 0;
+        assert_eq!(
+            pipeline(&facts, &still, false, UiLang::Pt).stages[2].detail.as_deref(),
+            Some("só em panorâmica · 0 atrasados")
+        );
         // Each language writes its own numbers and words.
         let ja = pipeline(&facts, &stats, false, UiLang::Ja);
         assert_eq!(
@@ -1613,7 +1630,10 @@ mod tests {
         let i = &p.stages[2];
         assert_eq!(i.node, Node::Off);
         assert_eq!(i.value.as_deref(), Some("Câmera"));
-        assert_eq!(i.why.as_deref(), Some("cede à restauração"));
+        assert_eq!(
+            i.why.as_deref(),
+            Some("a placa não aguentou as duas")
+        );
         let out = i.out.as_ref().unwrap();
         assert_eq!((out.text.as_deref(), out.dim), (Some("23,976"), true));
 
