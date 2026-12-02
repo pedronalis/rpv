@@ -165,9 +165,14 @@ impl Model {
             // A folded tail reads its extra sources at the step of the convolution.
             if matches!(
                 forms.tail[i].epi,
-                crate::variant::Epi::Attn | crate::variant::Epi::ResF
+                crate::variant::Epi::Attn | crate::variant::Epi::ResF | crate::variant::Epi::Add
             ) {
                 for x in forms.tail[i].sources {
+                    readers_float[x] = readers_float[x].max(i);
+                }
+            }
+            if let Some((sources, _)) = forms.shuffle_add[i] {
+                for x in sources {
                     readers_float[x] = readers_float[x].max(i);
                 }
             }

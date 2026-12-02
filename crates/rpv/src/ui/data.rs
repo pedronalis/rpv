@@ -88,17 +88,59 @@ pub struct TrackItem {
     pub id: Option<u32>,
     /// Language, else track title: "Português".
     pub name: String,
-    /// What tells tracks of one language apart: "Álamo AC3 2.0", "Dekinai · ASS".
+    /// What tells tracks of one language apart: "Forçada", "Álamo AC3 2.0".
     pub detail: Option<String>,
     pub active: bool,
+    /// The subtitle file beside the video ("Arquivo externo").
+    pub external: bool,
 }
 
-/// One row of the information panel: "Vídeo", "H.264 High 10", "1280×720 · …".
+/// The stats overlay (`i`): the file, then the picture's path through its stages, top to bottom.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Pipeline {
+    pub file: String,
+    pub stages: Vec<Stage>,
+}
+
+/// One stage of the picture's path.
 #[derive(Clone, Debug, PartialEq)]
-pub struct InfoRow {
+pub struct Stage {
     pub label: String,
-    pub value: String,
+    pub node: Node,
+    /// What the stage does, or would do when off.
+    pub value: Option<String>,
     pub detail: Option<String>,
+    /// The restoration's cost per frame: its text and recent values, and one refresh, in ms.
+    pub cost: Option<Cost>,
+    /// Why the stage is off or stepped down, in one phrase: the engine's own words when it has some.
+    pub why: Option<String>,
+    /// The connector down to the next stage; none on the last.
+    pub out: Option<Connector>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Node {
+    /// Working on the picture.
+    On,
+    /// Off: a hollow ring.
+    Off,
+    /// Working, but below what was asked: a lit node inside a ring.
+    Stepped,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Cost {
+    pub text: String,
+    pub recent_ms: Vec<f32>,
+    pub budget_ms: Option<f32>,
+}
+
+/// The picture rate between two stages: the dots' spacing, and dim after a stage that is off.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Connector {
+    pub text: Option<String>,
+    pub per_second: Option<f64>,
+    pub dim: bool,
 }
 
 /// Everything the interface draws that comes from the player.
@@ -122,8 +164,8 @@ pub struct UiData {
     pub audio: Vec<TrackItem>,
     /// Subtitle streams and the closing "Sem legenda" entry.
     pub subtitles: Vec<TrackItem>,
-    /// The information panel; filled only while it is open.
-    pub info: Vec<InfoRow>,
+    /// The stats overlay; filled only while it is open.
+    pub info: Option<Pipeline>,
     /// The settings panel; filled only while it is open.
     pub settings: Option<SettingsView>,
     /// The next episode while its countdown runs (mockup 6).
@@ -323,6 +365,14 @@ pub enum Panel {
     Settings,
 }
 
+impl Panel {
+    /// A panel over the picture: it shades it, keeps the controls up and takes the clicks. The
+    /// stats overlay does none of that.
+    pub fn holds_controls(self) -> bool {
+        !matches!(self, Panel::None | Panel::Info)
+    }
+}
+
 /// A quick notice at the right edge (mockup 3): what a key just changed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Notice {
@@ -479,7 +529,7 @@ impl UiState {
     }
     /// Shown while the mouse moved recently, while paused and while a panel is open.
     pub fn visible(&self, now: Instant, paused: bool) -> bool {
-        paused || self.panel != Panel::None || self.visible_until.is_some_and(|t| now < t)
+        paused || self.panel.holds_controls() || self.visible_until.is_some_and(|t| now < t)
     }
     /// Shows `notice` for [`NOTICE`] from `now`, replacing the one on screen.
     pub fn notify(&mut self, notice: Notice, now: Instant) {
@@ -509,8 +559,11 @@ impl UiState {
     /// Opens the page of subtitle looks at its top, or the font list on it; `Closed` goes
     /// back to the settings.
     pub fn open_looks(&mut self, page: LooksPage) {
-        if self.looks == LooksPage::Closed || page == LooksPage::Closed {
+        if page == LooksPage::Closed {
             self.scroll = 0.0;
+        } else if self.looks == LooksPage::Closed {
+            // Below zero: the layout opens the list of looks at the active one.
+            self.scroll = -1.0;
         }
         self.looks = page;
         // Below zero: the layout opens the list with the look's font in its middle.
@@ -634,55 +687,132 @@ pub fn channels_text(channels: u16, lang: UiLang) -> Option<String> {
     })
 }
 
-/// The entries of the tracks panel for the streams of `kind`, with `active` marked. Subtitles
-/// end with "Sem legenda", active when no subtitle shows.
+/// The entries of the tracks panel for the streams of `kind`, with `active` marked.
+///
+/// Each entry reads as its language, with the region only where the file has that language in
+/// two regions ("Português (Brasil)" beside "Português (Portugal)"); what the title says beyond
+/// that ("Forçada", "SDH", "Original theatrical 4.0") is the detail, codec words left out.
+/// Languages in `prefs` come first in that order, the rest alphabetically. Subtitles start with
+/// the file beside the video when there is one (`sidecar`: `Some(shown)`) and end with
+/// "Sem legenda", active when no subtitle shows.
 pub fn track_items(
     streams: &[rpv_core::StreamInfo],
     kind: rpv_core::StreamKind,
     active: Option<u32>,
+    prefs: &[String],
+    sidecar: Option<bool>,
     lang: UiLang,
 ) -> Vec<TrackItem> {
+    use super::text::language_entry;
+    use super::track_names::{Region, detail, fold, read};
     let subtitle = kind == rpv_core::StreamKind::Subtitle;
-    let mut items: Vec<TrackItem> = streams
+    let own: Vec<&rpv_core::StreamInfo> = streams.iter().filter(|s| s.kind == kind).collect();
+    // A language's first code is its key: "pt", "por" and "pt-BR" are one language.
+    let key = |code: &str| language_entry(code).map(|(codes, _)| codes[0]);
+    let readings: Vec<_> = own
         .iter()
-        .filter(|s| s.kind == kind)
+        .map(|s| {
+            let title = s.title.as_deref().filter(|t| !t.trim().is_empty());
+            read(s.language.as_deref(), title, s.forced, subtitle)
+        })
+        .collect();
+    // Languages the file has in more than one region (no region counts as one).
+    let mut regions: Vec<(&str, Option<Region>)> = Vec::new();
+    for (s, r) in own.iter().zip(&readings) {
+        if let Some(k) = s.language.as_deref().and_then(key)
+            && !regions.contains(&(k, r.region))
+        {
+            regions.push((k, r.region));
+        }
+    }
+    let split = |k: &str| regions.iter().filter(|(l, _)| *l == k).count() > 1;
+    let mut items: Vec<(Option<usize>, TrackItem)> = own
+        .iter()
+        .zip(&readings)
         .enumerate()
-        .map(|(n, s)| {
-            let language = s
-                .language
-                .as_deref()
-                .and_then(|code| language_name(code, lang));
-            let codec = codec_name(&s.codec);
+        .map(|(n, (s, reading))| {
+            let code = s.language.as_deref();
+            let language = code.and_then(|c| language_name(c, lang));
             let title = s.title.clone().filter(|t| !t.trim().is_empty());
-            let (name, title) = match (language, title) {
-                (Some(language), title) => (language, title),
-                (None, Some(title)) => (title, None),
-                (None, None) => (Msg::Track.fill(lang, n + 1), None),
+            let name = match (language, title) {
+                (Some(language), _) => match reading.region {
+                    Some(region) if region.is_script() || code.and_then(key).is_some_and(split) => {
+                        format!("{language} ({})", region.msg().text(lang))
+                    }
+                    _ => language,
+                },
+                (None, Some(title)) => title,
+                (None, None) => Msg::Track.fill(lang, n + 1),
             };
-            let detail = if subtitle {
-                Some(title.map_or(codec.clone(), |t| format!("{t} · {codec}")))
+            let detail = if s.language.is_some() {
+                detail(reading, lang)
             } else {
-                title.or_else(|| {
-                    Some(match channels_text(s.channels, lang) {
-                        Some(layout) => format!("{codec} {layout}"),
-                        None => codec,
-                    })
-                })
+                None
             };
-            TrackItem {
+            let rank = code
+                .and_then(key)
+                .and_then(|k| prefs.iter().position(|p| key(p) == Some(k)));
+            let item = TrackItem {
                 id: Some(s.index),
                 name,
                 detail,
-                active: active == Some(s.index),
-            }
+                active: active == Some(s.index) && sidecar != Some(true),
+                external: false,
+            };
+            (rank, item)
         })
         .collect();
+    // Tracks still alike are told apart by codec, and audio by speaker layout.
+    let codec = |s: &rpv_core::StreamInfo| {
+        let codec = codec_name(&s.codec);
+        match channels_text(s.channels, lang).filter(|_| !subtitle) {
+            Some(layout) => format!("{codec} {layout}"),
+            None => codec,
+        }
+    };
+    let alike: Vec<bool> = items
+        .iter()
+        .map(|(_, a)| {
+            items
+                .iter()
+                .filter(|(_, b)| a.name == b.name && a.detail == b.detail)
+                .count()
+                > 1
+        })
+        .collect();
+    for (i, ((_, item), s)) in items.iter_mut().zip(&own).enumerate() {
+        // An audio track with no language says at least what it is.
+        if alike[i] || (!subtitle && s.language.is_none()) {
+            let c = codec(s);
+            item.detail = Some(match item.detail.take() {
+                Some(d) => format!("{d} · {c}"),
+                None => c,
+            });
+        }
+    }
+    // Preferred languages first, the rest by name; the sort is stable, so a language keeps
+    // its tracks in file order.
+    items.sort_by_cached_key(|(rank, item)| (rank.unwrap_or(usize::MAX), fold(&item.name)));
+    let mut items: Vec<TrackItem> = items.into_iter().map(|(_, item)| item).collect();
     if subtitle {
+        if let Some(shown) = sidecar {
+            items.insert(
+                0,
+                TrackItem {
+                    id: None,
+                    name: Msg::ExternalFile.text(lang).to_owned(),
+                    detail: Some(".srt".to_owned()),
+                    active: shown,
+                    external: true,
+                },
+            );
+        }
         items.push(TrackItem {
             id: None,
             name: Msg::NoSubtitles.text(lang).to_owned(),
             detail: None,
-            active: active.is_none(),
+            active: active.is_none() && sidecar != Some(true),
+            external: false,
         });
     }
     items
@@ -791,86 +921,244 @@ pub fn color_text(primaries: u16, transfer: u16) -> Option<String> {
     })
 }
 
-/// The rows of the information panel (mockup 5).
-pub fn info_rows(facts: &MediaFacts, lang: UiLang) -> Vec<InfoRow> {
+/// The stats overlay for `facts` and the live `stats`. While `paused` the per-second rates are
+/// left out: they stop counting.
+pub fn pipeline(
+    facts: &MediaFacts,
+    stats: &crate::stats::Stats,
+    paused: bool,
+    lang: UiLang,
+) -> Pipeline {
+    use crate::interp::Mode;
     let join = |parts: Vec<Option<String>>| {
         let parts: Vec<String> = parts.into_iter().flatten().collect();
         (!parts.is_empty()).then(|| parts.join(" · "))
     };
-    let mut rows = vec![InfoRow {
-        label: Msg::File.text(lang).into(),
-        value: facts.file_name.clone(),
-        detail: join(vec![
-            facts.container.clone(),
-            facts.size_bytes.map(|b| size_text(b, lang)),
-            facts.duration.map(|d| time_text(d, Some(d))),
-        ]),
-    }];
-    if let Some(v) = &facts.video {
-        rows.push(InfoRow {
-            label: Msg::Video.text(lang).into(),
-            value: v.codec.clone(),
-            detail: join(vec![
-                (v.width > 0 && v.height > 0).then(|| format!("{}×{}", v.width, v.height)),
-                v.frame_rate
-                    .map(|r| Msg::FramesPerSecond.fill(lang, lang.decimal(r, 3))),
-                v.bits.map(|b| Msg::Bits.fill(lang, b)),
-                v.color.clone(),
-                v.hardware.map(|gpu| {
-                    if gpu {
-                        Msg::DecodedOnCard
-                    } else {
-                        Msg::DecodedOnProcessor
-                    }
-                    .text(lang)
-                    .to_owned()
-                }),
-            ]),
-        });
-    }
-    if let Some(a) = &facts.audio {
-        let value = match channels_text(a.channels, lang) {
-            Some(layout) => format!("{} {layout}", a.codec),
-            None => a.codec.clone(),
+    let video = facts.video.as_ref();
+    let fps = video.and_then(|v| v.frame_rate);
+    let source = |dim: bool| Connector {
+        text: fps.map(|r| lang.decimal(r, 3)),
+        per_second: fps,
+        dim,
+    };
+    let decoding = Stage {
+        label: Msg::Decoding.text(lang).into(),
+        node: Node::On,
+        value: video.map(|v| {
+            let bits = v.bits.map(|b| Msg::Bits.fill(lang, b));
+            join(vec![Some(v.codec.clone()), bits]).unwrap_or_default()
+        }),
+        detail: video
+            .filter(|v| v.width > 0 && v.height > 0)
+            .map(|v| format!("{}×{}", v.width, v.height)),
+        cost: None,
+        why: None,
+        out: Some(source(false)),
+    };
+
+    let screen = facts.screen.as_ref();
+    let hz = screen.and_then(|s| s.pace.map(|p| p.hz).or(s.refresh_hz));
+    let restoration = restoration_stage(stats, hz, lang);
+    let restoration_on = restoration.node != Node::Off;
+    let restoration = Stage {
+        out: Some(source(!restoration_on)),
+        ..restoration
+    };
+
+    let mode_name = |mode: Mode| {
+        match mode {
+            Mode::Off => None,
+            Mode::Steady => Some(Msg::Light),
+            Mode::Camera => Some(Msg::Camera),
+            Mode::All => Some(Msg::Full),
+        }
+        .map(|m| m.text(lang).to_owned())
+    };
+    let interp_on = stats.interp != Mode::Off && !stats.interp_preparing;
+    let interpolation = if interp_on {
+        let stepped = match &stats.interp_off {
+            Some(crate::stats::InterpOff::Full(why)) => Some(full_off_text(why, lang)),
+            _ => None,
         };
-        rows.push(InfoRow {
-            label: Msg::Audio.text(lang).into(),
-            value,
-            detail: (a.sample_rate > 0)
-                .then(|| format!("{} kHz", lang.decimal(f64::from(a.sample_rate) / 1000.0, 1))),
-        });
-    }
-    match (&facts.subtitle, facts.has_subtitles) {
-        (Some(codec), _) => rows.push(InfoRow {
-            label: Msg::Subtitles.text(lang).into(),
-            value: codec.clone(),
-            detail: None,
-        }),
-        (None, true) => rows.push(InfoRow {
-            label: Msg::Subtitles.text(lang).into(),
-            value: Msg::NoSubtitles.text(lang).into(),
-            detail: None,
-        }),
-        (None, false) => {}
-    }
-    if let Some(s) = &facts.screen {
-        rows.push(InfoRow {
-            label: Msg::Screen.text(lang).into(),
-            value: format!("{}×{}", s.width, s.height),
+        Stage {
+            label: Msg::Interpolation.text(lang).into(),
+            node: if stepped.is_some() {
+                Node::Stepped
+            } else {
+                Node::On
+            },
+            value: mode_name(stats.interp),
             detail: join(vec![
-                s.pace
-                    .map(|p| p.hz)
-                    .or(s.refresh_hz)
-                    .map(|hz| format!("{} Hz", lang.decimal(hz, 2))),
-                s.pace.filter(|p| p.vrr).map(|_| "VRR".to_owned()),
-                s.pace.map(|p| Msg::PerFrame.fill(lang, p.per_frame)),
-                s.interp.map(|m| m.text(lang).to_owned()),
-                Some(if s.hdr { "HDR" } else { "SDR" }.to_owned()),
-                (s.missed > 0).then(|| missed_text(s.missed, lang)),
+                (!paused).then(|| {
+                    // The camera mode invents only while the camera moves; a late pair is motion.
+                    if stats.interp == Mode::Camera
+                        && stats.invented_per_s == 0
+                        && stats.late_per_s == 0
+                    {
+                        Msg::OnlyInPans.text(lang).to_owned()
+                    } else {
+                        Msg::InventedPerSecond.fill(lang, stats.invented_per_s)
+                    }
+                }),
+                Some(Msg::LatePairs.fill(lang, lang.grouped(stats.late))),
             ]),
-        });
+            cost: None,
+            why: stepped,
+            out: Some(Connector {
+                text: hz.map(|hz| lang.decimal(hz, 2)),
+                per_second: hz,
+                dim: false,
+            }),
+        }
+    } else {
+        Stage {
+            label: Msg::Interpolation.text(lang).into(),
+            node: Node::Off,
+            value: mode_name(stats.interp_setting),
+            detail: None,
+            cost: None,
+            why: if stats.interp_preparing && stats.interp != Mode::Off {
+                Some(Msg::Preparing.text(lang).into())
+            } else {
+                stats
+                    .interp_off
+                    .as_ref()
+                    .map(|off| interp_off_text(off, lang))
+            },
+            out: Some(source(true)),
+        }
+    };
+
+    let display = Stage {
+        label: Msg::Screen.text(lang).into(),
+        node: Node::On,
+        value: screen.map(|s| {
+            join(vec![
+                Some(format!("{}×{}", s.width, s.height)),
+                hz.map(|hz| format!("{} Hz", lang.decimal(hz, 2))),
+                s.pace.filter(|p| p.vrr).map(|_| "VRR".to_owned()),
+                Some(if s.hdr { "HDR" } else { "SDR" }.to_owned()),
+            ])
+            .unwrap_or_default()
+        }),
+        detail: Some(Msg::MissedRefreshes.fill(lang, lang.grouped(stats.missed))),
+        cost: None,
+        why: None,
+        out: None,
+    };
+    Pipeline {
+        file: facts.file_name.clone(),
+        stages: vec![decoding, restoration, interpolation, display],
     }
-    rows
+}
+
+/// The restoration stage, its connector left to the caller.
+fn restoration_stage(stats: &crate::stats::Stats, hz: Option<f64>, lang: UiLang) -> Stage {
+    use crate::neural::Net;
+    let name = |net: Net| {
+        let (kind, scale) = match net {
+            Net::Restore2xAnime => (Msg::Anime, "2x"),
+            Net::Restore1xAnime => (Msg::Anime, "1x"),
+            Net::Restore1xFilm => (Msg::Film, "1x"),
+        };
+        format!("{} {scale}", kind.text(lang))
+    };
+    let net = stats.net.map(|(net, _)| net);
+    let (node, cost, why) = if let Some(off) = &stats.quality_off {
+        (Node::Off, None, Some(quality_off_text(off, lang)))
+    } else {
+        match (net, &stats.net_off) {
+            (Some(_), None) => {
+                let cost = stats.net_ms.map(|ms| Cost {
+                    text: format!("{} ms", lang.decimal(ms, 1)),
+                    recent_ms: stats.net_ms_recent.iter().copied().collect(),
+                    budget_ms: hz.filter(|hz| *hz > 0.0).map(|hz| (1000.0 / hz) as f32),
+                });
+                match &stats.net_skipped {
+                    Some((skipped, why)) => (
+                        Node::Stepped,
+                        cost,
+                        Some(net_off_text(why, Some(*skipped), lang)),
+                    ),
+                    None => (Node::On, cost, None),
+                }
+            }
+            (_, Some(off)) => (Node::Off, None, Some(net_off_text(off, net, lang))),
+            (None, None) => (Node::Off, None, None),
+        }
+    };
+    Stage {
+        label: Msg::Restoration.text(lang).into(),
+        node,
+        value: net.map(name),
+        detail: None,
+        cost,
+        why,
+        out: None,
+    }
+}
+
+/// Why the image graph is off, in the overlay's words.
+fn quality_off_text(off: &crate::stats::QualityOff, lang: UiLang) -> String {
+    use crate::stats::QualityOff;
+    match off {
+        QualityOff::Setting => Msg::ImageQualityOff.text(lang).into(),
+        QualityOff::NoVideoDecode => Msg::NoVideoDecode.text(lang).into(),
+        QualityOff::NoFloat => Msg::NoFloatImages.text(lang).into(),
+        QualityOff::Failed(engine) => engine.clone(),
+    }
+}
+
+/// Why `net` (the network wanted, when known) does not run.
+fn net_off_text(
+    off: &crate::neural::NetOff,
+    net: Option<crate::neural::Net>,
+    lang: UiLang,
+) -> String {
+    use crate::neural::{Net, NetOff};
+    let msg = match off {
+        NetOff::Setting => Msg::OffInSettings,
+        NetOff::Loading | NetOff::Preparing => Msg::Preparing,
+        NetOff::NoModels => Msg::ModelMissing,
+        NetOff::Hdr => Msg::HdrVideo,
+        NetOff::Unknown => Msg::ContentUnknown,
+        NetOff::Clean => Msg::NoDamage,
+        NetOff::NoInt8 => Msg::NoInt8,
+        NetOff::NoRoom => Msg::NoVideoMemory,
+        NetOff::Slow | NetOff::StepAboveSlice(..) | NetOff::TooFewDraws => {
+            let scale = match net {
+                Some(Net::Restore2xAnime) => "2x",
+                Some(Net::Restore1xAnime | Net::Restore1xFilm) => "1x",
+                None => "",
+            };
+            return Msg::CouldNotKeepUp.fill(lang, scale).trim().to_owned();
+        }
+        NetOff::Failed(engine) => return engine.clone(),
+    };
+    msg.text(lang).into()
+}
+
+/// Why the interpolation that runs is not the one set.
+fn interp_off_text(off: &crate::stats::InterpOff, lang: UiLang) -> String {
+    use crate::stats::InterpOff;
+    match off {
+        InterpOff::Setting => Msg::OffInSettings.text(lang).into(),
+        InterpOff::Quality(q) => quality_off_text(q, lang),
+        InterpOff::Engine(engine) => engine.clone(),
+        InterpOff::BesideNetwork => Msg::YieldsToNetwork.text(lang).into(),
+        InterpOff::Full(why) => full_off_text(why, lang),
+    }
+}
+
+/// Why "Completa" runs as the camera mode.
+fn full_off_text(off: &crate::neural::FullOff, lang: UiLang) -> String {
+    use crate::neural::FullOff;
+    match off {
+        FullOff::Hdr => Msg::HdrVideo.text(lang).into(),
+        FullOff::Restoration => Msg::YieldsToRestoration.fill(lang, Msg::Full.text(lang)),
+        FullOff::Refused(engine) | FullOff::Missing(engine) => engine.clone(),
+        FullOff::Preparing => Msg::Preparing.text(lang).into(),
+    }
 }
 
 /// Frame rate measured from the pictures on screen: the mean of the steps between them,
@@ -1018,8 +1306,11 @@ mod tests {
         state.moved((10.0, 10.0), start);
         assert!(state.visible(start + IDLE / 2, false));
         assert!(!state.visible(start + IDLE, false));
-        state.panel = Panel::Info;
+        state.panel = Panel::Tracks;
         assert!(state.visible(start + IDLE * 3, false));
+        // The stats overlay leaves the controls to the mouse.
+        state.panel = Panel::Info;
+        assert!(!state.visible(start + IDLE * 3, false));
     }
 
     #[test]
@@ -1172,14 +1463,28 @@ mod tests {
         let streams = bokurano();
         let (_, fixture, _) = crate::ui::Screen::Faixas.fixture((2560, 1440)).unwrap();
         assert_eq!(
-            track_items(&streams, StreamKind::Audio, Some(1), UiLang::Pt),
+            track_items(
+                &streams,
+                StreamKind::Audio,
+                Some(1),
+                &["por".into()],
+                None,
+                UiLang::Pt
+            ),
             fixture.audio
         );
         assert_eq!(
-            track_items(&streams, StreamKind::Subtitle, Some(3), UiLang::Pt),
+            track_items(
+                &streams,
+                StreamKind::Subtitle,
+                Some(3),
+                &["por".into()],
+                None,
+                UiLang::Pt
+            ),
             fixture.subtitles
         );
-        let off = track_items(&streams, StreamKind::Subtitle, None, UiLang::Pt);
+        let off = track_items(&streams, StreamKind::Subtitle, None, &[], None, UiLang::Pt);
         assert_eq!(
             off.iter()
                 .filter(|t| t.active)
@@ -1195,122 +1500,177 @@ mod tests {
             None,
             None,
         )];
-        let items = track_items(&bare, StreamKind::Audio, None, UiLang::Pt);
+        let items = track_items(&bare, StreamKind::Audio, None, &[], None, UiLang::Pt);
         assert_eq!(items[0].name, "Faixa 1");
         assert_eq!(items[0].detail.as_deref(), Some("Opus 2.0"));
         assert!(!items[0].active);
     }
 
-    #[test]
-    fn information_reads_like_mockup_five_with_what_the_player_knows() {
-        let streams = bokurano();
+    /// The three states of the v2 mock: all working at 1080p, the interpolation off beside the
+    /// 2x network at 720p, and the 2x network fallen back to 1x.
+    fn overlay_case(state: u8) -> (MediaFacts, crate::stats::Stats) {
+        use crate::{interp::Mode, neural::Net, neural::NetOff, stats::InterpOff};
+        let (w, h, bits) = if state == 1 {
+            (1920, 1080, 8)
+        } else {
+            (1280, 720, 10)
+        };
         let facts = MediaFacts {
-            file_name: "Bokurano 18 - Realidade.mkv".into(),
-            container: None,
-            size_bytes: Some(548_928_626),
-            duration: Some(1397.984),
+            file_name: "anime.mkv".into(),
             video: Some(VideoFacts {
-                codec: video_codec(&streams[0]),
-                width: 1280,
-                height: 720,
+                codec: "H.264".into(),
+                width: w,
+                height: h,
                 frame_rate: Some(24000.0 / 1001.0),
-                bits: None,
-                color: None,
-                hardware: Some(false),
+                bits: Some(bits),
+                ..Default::default()
             }),
-            audio: Some(AudioFacts {
-                codec: codec_name(&streams[1].codec),
-                channels: 2,
-                sample_rate: 48000,
-            }),
-            subtitle: Some(codec_name(&streams[3].codec)),
-            has_subtitles: true,
             screen: Some(ScreenFacts {
                 width: 2560,
                 height: 1440,
                 refresh_hz: Some(165.0),
-                hdr: false,
-                missed: 0,
-                pace: None,
-                interp: None,
+                ..Default::default()
             }),
+            ..Default::default()
         };
-        // The mockup rounded the size up; the file has 548 928 626 bytes, 523.5 MiB.
-        let (_, fixture, _) = crate::ui::Screen::Info.fixture((2560, 1440)).unwrap();
-        let mut rows = info_rows(&facts, UiLang::Pt);
-        assert_eq!(rows[0].detail.as_deref(), Some("523 MB · 23:17"));
-        rows[0].detail = Some("524 MB · 23:17".into());
-        assert_eq!(rows, fixture.info);
-        // What the mockup leaves out is added when known, and dropped when not.
-        let mut more = facts.clone();
-        more.container = Some("Matroska".into());
-        let video = more.video.as_mut().unwrap();
-        video.bits = Some(10);
-        video.color = color_text(1, 1);
-        video.hardware = Some(true);
-        let rows = info_rows(&more, UiLang::Pt);
-        assert_eq!(rows[0].detail.as_deref(), Some("Matroska · 523 MB · 23:17"));
+        let mut s = crate::stats::Stats::default();
+        s.interp_setting = Mode::Camera;
+        s.interp = Mode::Camera;
+        s.invented_per_s = 7;
+        match state {
+            1 => {
+                s.net = Some((Net::Restore1xAnime, [w, h]));
+                s.net_ms = Some(3.7);
+            }
+            2 => {
+                s.net = Some((Net::Restore2xAnime, [w, h]));
+                s.net_ms = Some(4.4);
+                s.interp = Mode::Off;
+                s.interp_off = Some(InterpOff::BesideNetwork);
+            }
+            _ => {
+                s.net = Some((Net::Restore1xAnime, [w, h]));
+                s.net_ms = Some(1.8);
+                s.net_skipped = Some((Net::Restore2xAnime, NetOff::Slow));
+            }
+        }
+        s.net_ms_recent = [s.net_ms.unwrap() as f32; 3].into();
+        (facts, s)
+    }
+
+    #[test]
+    fn the_overlay_reads_each_stage_and_why_it_is_off() {
+        use crate::stats::{InterpOff, QualityOff};
+        let (facts, stats) = overlay_case(1);
+        let p = pipeline(&facts, &stats, false, UiLang::Pt);
+        let labels: Vec<&str> = p.stages.iter().map(|s| s.label.as_str()).collect();
         assert_eq!(
-            rows[1].detail.as_deref(),
-            Some("1280×720 · 23,976 quadros/s · 10 bits · BT.709 · decodificado na placa de vídeo")
+            labels,
+            ["Decodificação", "Restauração", "Interpolação", "Tela"]
         );
-        let mut less = facts.clone();
-        less.video.as_mut().unwrap().frame_rate = None;
-        less.screen.as_mut().unwrap().refresh_hz = None;
-        less.subtitle = None;
-        less.size_bytes = None;
-        let rows = info_rows(&less, UiLang::Pt);
-        assert_eq!(rows[0].detail.as_deref(), Some("23:17"));
+        let nodes: Vec<Node> = p.stages.iter().map(|s| s.node).collect();
+        assert_eq!(nodes, [Node::On; 4]);
+        assert_eq!(p.stages[0].value.as_deref(), Some("H.264 · 8 bits"));
+        assert_eq!(p.stages[0].detail.as_deref(), Some("1920×1080"));
+        let rates: Vec<_> = p
+            .stages
+            .iter()
+            .map(|s| s.out.as_ref().map(|c| (c.text.clone().unwrap(), c.dim)))
+            .collect();
         assert_eq!(
-            rows[1].detail.as_deref(),
-            Some("1280×720 · decodificado no processador")
+            rates,
+            [
+                Some(("23,976".into(), false)),
+                Some(("23,976".into(), false)),
+                Some(("165".into(), false)),
+                None
+            ]
         );
-        assert_eq!(rows[3].value, "Sem legenda");
-        assert_eq!(rows[4].detail.as_deref(), Some("SDR"));
-        // Frames that missed their refresh are told after the screen, only when there are some.
-        less.screen.as_mut().unwrap().missed = 3;
+        assert_eq!(p.stages[1].value.as_deref(), Some("Anime 1x"));
+        let cost = p.stages[1].cost.as_ref().unwrap();
+        assert_eq!(cost.text, "3,7 ms");
+        assert_eq!(cost.recent_ms, [3.7; 3]);
+        assert!((cost.budget_ms.unwrap() - 6.06).abs() < 0.01);
+        assert_eq!(p.stages[2].value.as_deref(), Some("Câmera"));
         assert_eq!(
-            info_rows(&less, UiLang::Pt)[4].detail.as_deref(),
-            Some("SDR · 3 quadros perdidos")
+            p.stages[2].detail.as_deref(),
+            Some("7 inventados/s · 0 atrasados")
         );
-        more.screen.as_mut().unwrap().missed = 1;
         assert_eq!(
-            info_rows(&more, UiLang::Pt)[4].detail.as_deref(),
-            Some("165 Hz · SDR · 1 quadro perdido")
+            p.stages[3].value.as_deref(),
+            Some("2560×1440 · 165 Hz · SDR")
         );
-        // Exact pacing tells its own rate and presents per source frame.
-        more.screen.as_mut().unwrap().pace = Some(ScreenPace {
-            hz: 143.856,
-            per_frame: 6,
-            vrr: true,
-        });
+        assert_eq!(p.stages[3].detail.as_deref(), Some("0 perdidas"));
+        // Paused, the per-second rate stops counting and is left out.
+        let paused = pipeline(&facts, &stats, true, UiLang::Pt);
+        assert_eq!(paused.stages[2].detail.as_deref(), Some("0 atrasados"));
+        // The camera mode with nothing invented nor late: the camera is still.
+        let mut still = stats.clone();
+        still.invented_per_s = 0;
         assert_eq!(
-            info_rows(&more, UiLang::Pt)[4].detail.as_deref(),
-            Some("143,86 Hz · VRR · 6 por quadro · SDR · 1 quadro perdido")
+            pipeline(&facts, &still, false, UiLang::Pt).stages[2].detail.as_deref(),
+            Some("só em panorâmica · 0 atrasados")
         );
-        more.screen.as_mut().unwrap().interp = Some(Msg::InterpCamera);
+        // Each language writes its own numbers and words.
+        let ja = pipeline(&facts, &stats, false, UiLang::Ja);
         assert_eq!(
-            info_rows(&more, UiLang::Pt)[4].detail.as_deref(),
-            Some(
-                "143,86 Hz · VRR · 6 por quadro · interpolação da câmera · SDR · 1 quadro perdido"
-            )
+            ja.stages[0].out.as_ref().unwrap().text.as_deref(),
+            Some("23.976")
         );
+        assert_eq!(
+            ja.stages[2].detail.as_deref(),
+            Some("生成 7 枚/秒 · 遅延 0")
+        );
+        assert_eq!(ja.stages[1].cost.as_ref().unwrap().text, "3.7 ms");
+
+        // The interpolation yields to the network: hollow, its setting dimmed, its reason.
+        let (facts, stats) = overlay_case(2);
+        let p = pipeline(&facts, &stats, false, UiLang::Pt);
+        assert_eq!(p.stages[1].value.as_deref(), Some("Anime 2x"));
+        let i = &p.stages[2];
+        assert_eq!(i.node, Node::Off);
+        assert_eq!(i.value.as_deref(), Some("Câmera"));
+        assert_eq!(
+            i.why.as_deref(),
+            Some("a placa não aguentou as duas")
+        );
+        let out = i.out.as_ref().unwrap();
+        assert_eq!((out.text.as_deref(), out.dim), (Some("23,976"), true));
+
+        // The 2x network gave up for 1x: lit inside a ring, with the reason of the one skipped.
+        let (facts, stats) = overlay_case(3);
+        let p = pipeline(&facts, &stats, false, UiLang::Pt);
+        assert_eq!(p.stages[1].node, Node::Stepped);
+        assert_eq!(p.stages[1].value.as_deref(), Some("Anime 1x"));
+        assert_eq!(p.stages[1].why.as_deref(), Some("2x não deu conta"));
+        let en = pipeline(&facts, &stats, false, UiLang::En);
+        assert_eq!(en.stages[1].why.as_deref(), Some("2x couldn’t keep up"));
+
+        // The image graph off: no network and no interpolation, both saying so.
+        let (facts, mut stats) = overlay_case(1);
+        stats.quality_off = Some(QualityOff::Setting);
+        (stats.net, stats.net_ms) = (None, None);
+        stats.interp = crate::interp::Mode::Off;
+        stats.interp_off = Some(InterpOff::Quality(QualityOff::Setting));
+        let p = pipeline(&facts, &stats, false, UiLang::Pt);
+        for stage in &p.stages[1..3] {
+            assert_eq!(stage.node, Node::Off);
+            assert_eq!(stage.why.as_deref(), Some("qualidade de imagem desligada"));
+        }
+        assert!(p.stages[1].cost.is_none());
+        // The engine's own words, as it said them.
+        stats.interp_off = Some(InterpOff::Engine("no optical flow on this device".into()));
+        let p = pipeline(&facts, &stats, false, UiLang::Zh);
+        assert_eq!(
+            p.stages[2].why.as_deref(),
+            Some("no optical flow on this device")
+        );
+
         assert_eq!(missed_text(1204, UiLang::Pt), "1.204 quadros perdidos");
-        assert_eq!(
-            missed_text(1_000_000, UiLang::Pt),
-            "1.000.000 quadros perdidos"
-        );
-        less.has_subtitles = false;
-        assert!(
-            info_rows(&less, UiLang::Pt)
-                .iter()
-                .all(|r| r.label != "Legenda")
-        );
         assert_eq!(color_text(9, 16).as_deref(), Some("BT.2020 PQ"));
         assert_eq!(color_text(2, 2), None);
         assert_eq!(size_text(1_500_000_000, UiLang::Pt), "1,4 GB");
         assert_eq!(UiLang::Pt.decimal(44.1, 1), "44,1");
-        assert_eq!(UiLang::Pt.decimal(59.94, 2), "59,94");
     }
 
     #[test]
@@ -1327,25 +1687,6 @@ mod tests {
         assert_eq!(Notice::seek_text(-60, UiLang::Zh), "\u{2212}1 分钟");
         assert_eq!(missed_text(1204, UiLang::En), "1,204 missed frames");
         assert_eq!(size_text(1_500_000_000, UiLang::En), "1.4 GB");
-        let facts = MediaFacts {
-            file_name: "a.mkv".into(),
-            video: Some(VideoFacts {
-                codec: "HEVC".into(),
-                frame_rate: Some(23.976),
-                hardware: Some(true),
-                ..Default::default()
-            }),
-            has_subtitles: true,
-            ..Default::default()
-        };
-        let rows = info_rows(&facts, UiLang::En);
-        let labels: Vec<&str> = rows.iter().map(|r| r.label.as_str()).collect();
-        assert_eq!(labels, ["File", "Video", "Subtitles"]);
-        assert_eq!(
-            rows[1].detail.as_deref(),
-            Some("23.976 fps · decoded on the graphics card")
-        );
-        assert_eq!(rows[2].value, "No subtitles");
     }
 
     #[test]

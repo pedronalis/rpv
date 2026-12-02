@@ -29,6 +29,38 @@ impl Metadata {
     }
 }
 
+/// The longest rest of a decoder with nowhere to put more. A command, a frame taken and a presenter
+/// with none wake it; what it alone notices is the audio and the subtitles running down. A paused
+/// file runs down nothing until it resumes, and the subtitles are read 0.2 s ahead: the rest is
+/// shorter than that.
+const REST: Duration = Duration::from_millis(50);
+const PAUSED_REST: Duration = Duration::from_millis(100);
+/// A presenter with no frame asks at most this often, as a decoder that polled would.
+const STARVED: Duration = Duration::from_millis(5);
+
+/// What the decoder sleeps on. Not the thread's park token: a software decoder parks its own thread
+/// on the same one while it waits for its workers, and would take the wake meant for the rest.
+#[derive(Default)]
+struct Rest {
+    woken: std::sync::Mutex<bool>,
+    wake: std::sync::Condvar,
+}
+impl Rest {
+    fn wake(&self) {
+        *self.woken.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.wake.notify_one();
+    }
+    /// Until a wake since the last rest, or `longest`.
+    fn sleep(&self, longest: Duration) {
+        let woken = self.woken.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut woken, _) = self
+            .wake
+            .wait_timeout_while(woken, longest, |woken| !*woken)
+            .unwrap_or_else(|e| e.into_inner());
+        *woken = false;
+    }
+}
+
 enum Command {
     Seek(f64),
     Restore(crate::controls::Position),
@@ -76,6 +108,21 @@ struct Pump {
     output: Option<mpsc::Receiver<Output>>,
     frames: Option<mpsc::Receiver<ReadyFrame>>,
     thread: Option<thread::JoinHandle<()>>,
+    rest: Arc<Rest>,
+    starved: std::cell::Cell<Option<std::time::Instant>>,
+}
+impl Pump {
+    fn wake(&self) {
+        self.rest.wake();
+    }
+    /// The presenter has no frame to show.
+    fn starve(&self) {
+        let now = std::time::Instant::now();
+        if self.starved.get().is_none_or(|last| now - last >= STARVED) {
+            self.starved.set(Some(now));
+            self.wake();
+        }
+    }
 }
 impl Drop for Pump {
     fn drop(&mut self) {
@@ -83,6 +130,7 @@ impl Drop for Pump {
         // Unblock a full output queue before joining; old image leases stay with the renderer.
         self.output.take();
         self.frames.take();
+        self.wake();
         if let Some(worker) = self.thread.take() {
             let _ = worker.join();
         }
@@ -123,6 +171,9 @@ pub struct Playback {
     cue_slot: Option<CueSlot>,
     generation: u64,
     sidecar: Vec<crate::subtitle::Cue>,
+    /// The `.srt` beside the video shows instead of any embedded track; on from the start
+    /// when there is one.
+    pub sidecar_shown: bool,
 }
 impl Playback {
     pub fn open(path: &Path) -> Result<Self> {
@@ -161,6 +212,7 @@ impl Playback {
             cues_version: media.cues_version,
             generation: 0,
             cue_slot: None,
+            sidecar_shown: !media.sidecar.is_empty(),
             sidecar: media.sidecar.clone(),
             direct: Some(media),
             worker: None,
@@ -268,14 +320,18 @@ impl Playback {
         // including while video is backpressured or its demux has reached EOF.
         let (output, replies) = mpsc::channel();
         let generation = self.generation;
+        let rest = Arc::<Rest>::default();
+        let worker_rest = rest.clone();
         let worker = thread::Builder::new()
             .name("rpv-media".into())
-            .spawn(move || decode(media, generation, input, frames, output))?;
+            .spawn(move || decode(media, generation, input, frames, output, worker_rest))?;
         self.worker = Some(Pump {
             commands: Some(commands),
             output: Some(replies),
             frames: Some(ready),
             thread: Some(worker),
+            rest,
+            starved: Default::default(),
         });
         Ok(())
     }
@@ -362,21 +418,20 @@ impl Playback {
             if self.pending.len() >= READY {
                 return Ok(());
             }
-            match self
-                .worker
-                .as_ref()
-                .ok_or_else(disconnected)?
-                .frames
-                .as_ref()
-                .unwrap()
-                .try_recv()
-            {
+            let worker = self.worker.as_ref().ok_or_else(disconnected)?;
+            match worker.frames.as_ref().unwrap().try_recv() {
                 Ok(ReadyFrame { generation, frame }) => {
+                    worker.wake();
                     if generation == self.generation {
                         self.pending.push_back(frame);
                     }
                 }
-                Err(mpsc::TryRecvError::Empty) => return Ok(()),
+                Err(mpsc::TryRecvError::Empty) => {
+                    if !self.eof {
+                        worker.starve();
+                    }
+                    return Ok(());
+                }
                 Err(mpsc::TryRecvError::Disconnected) => return Err(disconnected()),
             }
             self.drain_notices()?;
@@ -410,14 +465,14 @@ impl Playback {
             self.apply(state);
             return Ok(());
         }
-        self.worker
-            .as_ref()
-            .ok_or_else(disconnected)?
+        let worker = self.worker.as_ref().ok_or_else(disconnected)?;
+        worker
             .commands
             .as_ref()
             .unwrap()
             .send((self.generation, command))
             .map_err(|_| disconnected())?;
+        worker.wake();
         // Consume the old bounded output before awaiting the acknowledged new generation.
         loop {
             // Draining frames unblocks a producer that was already publishing the old generation.
@@ -434,10 +489,12 @@ impl Playback {
                     .unwrap()
                     .try_recv()
                 {
-                    Ok(ReadyFrame { generation, frame }) if generation == self.generation => {
-                        self.pending.push_back(frame)
+                    Ok(ReadyFrame { generation, frame }) => {
+                        self.worker.as_ref().unwrap().wake();
+                        if generation == self.generation {
+                            self.pending.push_back(frame);
+                        }
                     }
-                    Ok(_) => (),
                     Err(mpsc::TryRecvError::Empty) => break,
                     Err(mpsc::TryRecvError::Disconnected) => return Err(disconnected()),
                 }
@@ -472,8 +529,53 @@ impl Playback {
     pub fn cycle_audio(&mut self) -> Result<()> {
         self.command(Command::Audio)
     }
+    /// The next subtitle, as `j`: with a file beside the video, that file, then none, then
+    /// each embedded track.
     pub fn cycle_subtitle(&mut self) -> Result<()> {
-        self.command(Command::Subtitle)
+        if self.sidecar.is_empty() {
+            return self.command(Command::Subtitle);
+        }
+        let embedded: Vec<u32> = self
+            .demux
+            .streams
+            .iter()
+            .filter(|s| s.kind == StreamKind::Subtitle)
+            .map(|s| s.index)
+            .collect();
+        if self.sidecar_shown {
+            if self.subtitle_index.is_none() {
+                // Nothing decodes under the file: hiding it needs no seek.
+                self.sidecar_shown = false;
+                return Ok(());
+            }
+            return self.select_subtitle(None);
+        }
+        let next = match self.subtitle_index {
+            None => embedded.first().copied(),
+            Some(i) => embedded
+                .iter()
+                .position(|e| *e == i)
+                .and_then(|n| embedded.get(n + 1).copied()),
+        };
+        match next {
+            Some(index) => self.select_subtitle(Some(index)),
+            None => self.show_sidecar(),
+        }
+    }
+    /// The file beside the video exists.
+    pub fn has_sidecar(&self) -> bool {
+        !self.sidecar.is_empty()
+    }
+    /// Shows the file beside the video; the embedded track stops.
+    pub fn show_sidecar(&mut self) -> Result<()> {
+        if self.sidecar.is_empty() {
+            return Err(Error::Invalid("no subtitle file beside the video".into()));
+        }
+        self.sidecar_shown = true;
+        if self.subtitle_index.is_some() {
+            self.command(Command::SelectSubtitle(None))?;
+        }
+        Ok(())
     }
     /// Plays the audio stream `index`, as `#` does when it reaches it.
     pub fn select_audio(&mut self, index: u32) -> Result<()> {
@@ -481,18 +583,25 @@ impl Playback {
     }
     /// Shows the subtitle stream `index`, or none, as `j` does when it reaches it.
     pub fn select_subtitle(&mut self, index: Option<u32>) -> Result<()> {
+        self.sidecar_shown = false;
         self.command(Command::SelectSubtitle(index))
     }
-    pub fn subtitle_revision(&self) -> (u64, u64, bool, Option<u32>) {
+    pub fn subtitle_revision(&self) -> (u64, u64, bool, Option<u32>, bool) {
         (
             self.generation,
-            self.cues_version,
+            // The embedded track decoding under the file beside the video changes nothing shown.
+            if self.sidecar_shown {
+                0
+            } else {
+                self.cues_version
+            },
             self.subtitles_visible,
             self.subtitle_index,
+            self.sidecar_shown,
         )
     }
     pub fn rich_subtitles(&self) -> bool {
-        self.sidecar.is_empty()
+        !self.sidecar_shown
             && self.subtitles_visible
             && self.demux.streams.iter().any(|s| {
                 Some(s.index) == self.subtitle_index
@@ -504,11 +613,14 @@ impl Playback {
     }
     /// Plain text on screen: a sidecar file or an SRT track, drawn with a subtitle look.
     pub fn plain_subtitles(&self) -> bool {
-        self.subtitles_visible
-            && (!self.sidecar.is_empty() || self.subtitle_codec() == Some(&Codec::Srt))
+        self.subtitles_visible && (self.sidecar_shown || self.subtitle_codec() == Some(&Codec::Srt))
     }
     /// The codec of the subtitle track on screen; `None` without one.
     pub fn subtitle_codec(&self) -> Option<&Codec> {
+        static SRT: Codec = Codec::Srt;
+        if self.sidecar_shown {
+            return Some(&SRT);
+        }
         self.demux
             .streams
             .iter()
@@ -519,10 +631,10 @@ impl Playback {
     pub fn subtitle_cues(&self) -> &[crate::subtitle::Cue] {
         if !self.subtitles_visible {
             &[]
-        } else if self.sidecar.is_empty() {
-            &self.cues
-        } else {
+        } else if self.sidecar_shown {
             &self.sidecar
+        } else {
+            &self.cues
         }
     }
     pub fn subtitle(&self, time: f64) -> String {
@@ -548,6 +660,7 @@ fn decode(
     commands: mpsc::Receiver<(u64, Command)>,
     frames: mpsc::SyncSender<ReadyFrame>,
     output: mpsc::Sender<Output>,
+    rest: Arc<Rest>,
 ) {
     let mut ended = false;
     let mut backpressure = false;
@@ -555,18 +668,18 @@ fn decode(
     let mut tracks = (media.audio_index, media.subtitle_index);
     let cue_slot: CueSlot = Arc::default();
     loop {
-        let command = if ended || backpressure {
-            match commands.recv_timeout(Duration::from_millis(5)) {
-                Ok(c) => Some(c),
-                Err(mpsc::RecvTimeoutError::Timeout) => None,
-                Err(mpsc::RecvTimeoutError::Disconnected) => return,
-            }
-        } else {
-            match commands.try_recv() {
-                Ok(c) => Some(c),
-                Err(mpsc::TryRecvError::Empty) => None,
-                Err(mpsc::TryRecvError::Disconnected) => return,
-            }
+        if ended || backpressure {
+            // A wake since the last look at the queues is kept: this returns at once.
+            rest.sleep(if media.audio.paused() {
+                PAUSED_REST
+            } else {
+                REST
+            });
+        }
+        let command = match commands.try_recv() {
+            Ok(c) => Some(c),
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => return,
         };
         if let Some((next, command)) = command {
             generation = next;
@@ -644,7 +757,8 @@ mod scan_over_tests {
         time::{Duration, Instant},
     };
     fn open() -> Playback {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-data/matrix-h264-aac.mkv");
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-data/matrix-h264-aac.mkv");
         Playback::open(&path).unwrap()
     }
     #[test]

@@ -186,3 +186,9 @@ Juntar `espreme/2026-11-30` (instalado: `0c1be8c`; plano `docs/plans/2026-12-01-
 - Sem medir: 576p/540p (DVD) e 4K.
 - Windows, buracos sem equivalente: prioridade das threads de fundo não baixa; HDR automático só no Hyprland;
   som (WASAPI) e ritmo nunca provados numa máquina Windows real (o testador do Pedro tem placa sem RTX).
+
+## Em voo
+
+- [ ] 2026-11-25 19:04 · despacha rpv-espreme2 · /home/pedro/dev/worktrees/rpv-espreme2-20261125 · retomado no prompt 1/3 · `despacha.sh status rpv-espreme2`
+
+- [ ] 2026-11-25 15:43 · despacha rpv-espreme · /home/pedro/dev/worktrees/rpv-espreme-20261125 · em voo · `despacha.sh status rpv-espreme`

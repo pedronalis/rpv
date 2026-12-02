@@ -55,6 +55,16 @@ pub const LOGO_REST: &str = "m 24 32.25 l 39 32.25";
 pub const LOGO_HEAD: &str = "m 19.3125 32.25 l 19.3125 32.25";
 pub const LOGO_PLAY: &str = "m 21.375 18.1875 l 28.6594 22.8656 l 21.375 27.5531 l 21.375 18.1875";
 
+/// The stats overlay's rings, drawn in a box of 38 design pixels around a stage's node (48/38
+/// units a pixel): a stage that is off (a 20 px ring stroked 2.5 px, 3.16 units) and one stepped
+/// down (a 34 px ring around the lit node, stroked 2 px, 2.53 units).
+pub const RING_OFF: &str = "m 35.05 24 b 35.05 30.103 30.103 35.05 24 35.05 \
+     b 17.897 35.05 12.95 30.103 12.95 24 b 12.95 17.897 17.897 12.95 24 12.95 \
+     b 30.103 12.95 35.05 17.897 35.05 24";
+pub const RING_STEPPED: &str = "m 44.21 24 b 44.21 35.162 35.162 44.21 24 44.21 \
+     b 12.838 44.21 3.79 35.162 3.79 24 b 3.79 12.838 12.838 3.79 24 3.79 \
+     b 35.162 3.79 44.21 12.838 44.21 24";
+
 /// Every icon, in the order of the control row.
 pub const ALL: [(&str, &str); 9] = [
     ("prev", PREV),
@@ -79,6 +89,8 @@ mod tests {
             ("enterfs", ENTERFS),
             ("folder", FOLDER),
             ("logo", LOGO_FRAME),
+            ("ring-off", RING_OFF),
+            ("ring-stepped", RING_STEPPED),
         ]) {
             let mask = rpv_assrender::icon::rasterize(path, 3.2, 44);
             assert_eq!((mask.w, mask.h), (44, 44), "{name}");
@@ -111,5 +123,7 @@ mod tests {
         mirror(GEAR, true);
         mirror(GEAR, false);
         mirror(PLAY, false);
+        mirror(RING_OFF, true);
+        mirror(RING_STEPPED, false);
     }
 }

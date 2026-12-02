@@ -614,7 +614,7 @@ mod video_session;
 mod av1_decoder;
 mod grain;
 mod motion;
-pub use motion::{Motion, Pair, PairStats, PairVerdict};
+pub use motion::{CanvasHold, CanvasTarget, Motion, Pair, PairStats, PairVerdict};
 
 mod vp9_validate;
 

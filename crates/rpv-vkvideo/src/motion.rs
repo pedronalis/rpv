@@ -20,6 +20,25 @@ const POOL_IMAGES: usize = 24;
 /// Images a blend leaves free in the pool for the syntheses (and the pictures that wait for them).
 const SYNTH_HEADROOM: usize = 4;
 const BINS: usize = 2048;
+/// A pair whose mean luma difference between a(p) and b(p + camera) exceeds this, in 8-bit
+/// levels, gets no invented picture: every in-between shows a. Measured on 26/11 from the
+/// player's own pairs: clean Blu-ray pans (Mushoku) reach 1.26 at most, grainy ones that tear
+/// (Arslan) start at 2.41.
+const CAMERA_HOLD: f32 = 1.8;
+/// The shader's unit for that sum (1/64 level per cell): cells × 255 × 64 must fit a u32.
+const HOLD_UNIT: u64 = 64;
+
+/// [`CAMERA_HOLD`], or `RPV_CAMERA_HOLD=<level>` read once per process (`0` turns the rule off,
+/// for A/B runs of one build).
+fn camera_hold() -> f32 {
+    static LEVEL: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *LEVEL.get_or_init(|| parse_hold(std::env::var("RPV_CAMERA_HOLD").ok().as_deref()))
+}
+fn parse_hold(v: Option<&str>) -> f32 {
+    v.and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|l| l.is_finite() && *l >= 0.0)
+        .unwrap_or(CAMERA_HOLD)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PairStats {
@@ -162,14 +181,32 @@ pub struct PairFlow {
     fwd: Plane,
     bwd: Plane,
     evidence: Buffer,
+    /// Two words the classification sums into: the pair's camera-compensated difference (see
+    /// `hold_cell` in the shader) and the cells it counted.
+    hold: Buffer,
     /// The pair whose camera classification the evidence holds (set by the first synthesis).
     classified: std::sync::atomic::AtomicU64,
 }
+#[derive(Clone)]
 pub struct Pair {
     pub a: u64,
     pub b: u64,
     pub stats: PairStats,
     flow: Arc<PairFlow>,
+}
+
+/// Leases and flow buffers kept alive across a command buffer running [`Motion::record_synth_canvas`].
+pub struct CanvasHold(#[allow(dead_code)] Arc<PairFlow>, #[allow(dead_code)] [Lease; 4]);
+
+pub struct CanvasTarget {
+    pub a_view: vk::ImageView,
+    pub b_view: vk::ImageView,
+    pub dst_image: vk::Image,
+    pub dst_view: vk::ImageView,
+    pub canvas: [u32; 2],
+    pub origin: [u32; 2],
+    pub output: [u32; 2],
+    pub black_nits: f32,
 }
 
 struct Slot {
@@ -204,12 +241,14 @@ pub struct Motion {
     flow_extent: vk::Extent2D,
     layout: vk::DescriptorSetLayout,
     pipeline_layout: vk::PipelineLayout,
-    pipelines: [vk::Pipeline; 8],
+    pipelines: [vk::Pipeline; 9],
     descriptors: vk::DescriptorPool,
     compute: CommandPool,
     _flow_commands: CommandPool,
     analysis: [vk::CommandBuffer; 3],
     analysis_set: [vk::DescriptorSet; 3],
+    canvas_sets: [vk::DescriptorSet; 2],
+    next_canvas_set: usize,
     stats: Buffer,
     /// The pair in analysis, the value it waits for, and its statistics pass while the flow
     /// still runs: submitted only then, so the compute queue (shared with the player's drawing)
@@ -241,6 +280,8 @@ pub struct Motion {
     /// and the value its last submission signals.
     blend_scratch: Option<(Buffer, Buffer)>,
     blend_done: u64,
+    /// The level above which a pair is held ([`camera_hold`]; 0 off).
+    hold_above: f32,
 }
 
 #[repr(C)]
@@ -261,7 +302,10 @@ struct Params {
     local: u32,
     /// `blend`: the neighbours (at most 4), each offset x, y in source pixels and base weight.
     count: u32,
-    _pad: [u32; 2],
+    /// `synth`: the camera-compensated difference above which the pair is held (8-bit levels; 0 off).
+    hold_above: f32,
+    _pad: u32,
+    /// `blend`: per neighbour offset x, y and base weight; `synth`: `nb[0]` x, y, the shift at a.
     nb: [[f32; 4]; 4],
 }
 impl Params {
@@ -389,10 +433,12 @@ impl Motion {
             flow_extent,
             layout: vk::DescriptorSetLayout::null(),
             pipeline_layout: vk::PipelineLayout::null(),
-            pipelines: [vk::Pipeline::null(); 8],
+            pipelines: [vk::Pipeline::null(); 9],
             descriptors: vk::DescriptorPool::null(),
             analysis,
             analysis_set: [vk::DescriptorSet::null(); 3],
+            canvas_sets: [vk::DescriptorSet::null(); 2],
+            next_canvas_set: 0,
             compute,
             _flow_commands: flow_commands,
             stats,
@@ -413,7 +459,9 @@ impl Motion {
             uncertain: false,
             blend_scratch: None,
             blend_done: 0,
+            hold_above: 0.0,
         };
+        m.set_hold_above(camera_hold());
         m.create_pipelines()?;
         let cmds = m.compute.allocate(SLOTS as u32)?;
         let sets = m.allocate_sets(SLOTS)?;
@@ -429,6 +477,8 @@ impl Motion {
         }
         let sets = m.allocate_sets(3)?;
         m.analysis_set.copy_from_slice(&sets);
+        let canvas_sets = m.allocate_sets(2)?;
+        m.canvas_sets.copy_from_slice(&canvas_sets);
         m.uploads = m
             .compute
             .allocate(4)?
@@ -461,6 +511,9 @@ impl Motion {
             vk::DescriptorType::SAMPLED_IMAGE,
             vk::DescriptorType::STORAGE_BUFFER,
             vk::DescriptorType::STORAGE_BUFFER,
+            // Binding 19: the pair's hold measure; binding 20: target linear RGB image.
+            vk::DescriptorType::STORAGE_BUFFER,
+            vk::DescriptorType::STORAGE_IMAGE,
         ];
         let bindings: Vec<_> = kinds
             .iter()
@@ -473,7 +526,7 @@ impl Motion {
                     .stage_flags(vk::ShaderStageFlags::COMPUTE)
             })
             .collect();
-        let sets = (SLOTS + 3) as u32;
+        let sets = (SLOTS + 5) as u32;
         unsafe {
             self.layout = ctx
                 .device
@@ -500,11 +553,11 @@ impl Motion {
                 },
                 vk::DescriptorPoolSize {
                     ty: vk::DescriptorType::STORAGE_IMAGE,
-                    descriptor_count: sets,
+                    descriptor_count: 2 * sets,
                 },
                 vk::DescriptorPoolSize {
                     ty: vk::DescriptorType::STORAGE_BUFFER,
-                    descriptor_count: 5 * sets,
+                    descriptor_count: 6 * sets,
                 },
             ];
             self.descriptors = ctx
@@ -548,6 +601,10 @@ impl Motion {
                 (
                     include_bytes!(concat!(env!("OUT_DIR"), "/motion-blend.spv")).as_slice(),
                     c"blend",
+                ),
+                (
+                    include_bytes!(concat!(env!("OUT_DIR"), "/motion-synth_canvas.spv")).as_slice(),
+                    c"synth_canvas",
                 ),
             ]
             .iter()
@@ -652,7 +709,7 @@ impl Motion {
                 vk::WriteDescriptorSet::default()
                     .dst_set(set)
                     .dst_binding(*binding)
-                    .descriptor_type(if *binding == 4 {
+                    .descriptor_type(if *binding == 4 || *binding == 20 {
                         vk::DescriptorType::STORAGE_IMAGE
                     } else {
                         vk::DescriptorType::SAMPLED_IMAGE
@@ -892,6 +949,11 @@ impl Motion {
                         &self.ctx,
                         self.vectors().width as u64 * self.vectors().height as u64 * 4,
                         vk::BufferUsageFlags::STORAGE_BUFFER,
+                    )?,
+                    hold: Buffer::device_local(
+                        &self.ctx,
+                        8,
+                        vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
                     )?,
                     classified: std::sync::atomic::AtomicU64::new(0),
                 });
@@ -1156,7 +1218,16 @@ impl Motion {
         self.lumas.iter().find(|(i, _)| *i == id).unwrap().1.native
     }
 
+    /// The level above which [`Motion::synth`] holds a pair (8-bit levels; 0 turns the rule
+    /// off). Starts at [`camera_hold`].
+    pub fn set_hold_above(&mut self, level: f32) {
+        // A flow grid too large for the shader's u32 sum leaves the rule off rather than wrapping.
+        let v = self.vectors();
+        let fits = v.width as u64 * v.height as u64 * 255 * HOLD_UNIT <= u32::MAX as u64;
+        self.hold_above = if fits { level } else { 0.0 };
+    }
     /// The picture at `alpha` between a and b; points that move with the camera move `shift` more.
+    /// `shift_at_a`: the camera correction at a's own instant, where a held pair shows a.
     /// `local`: also interpolate motion that is not the camera's (live action); drawn animation
     /// holds it, so a new pose replaces the old one at once instead of morphing.
     /// `shown_a`, `shown_b`: the pictures that are sampled in place of a and b (their blends; a and
@@ -1171,6 +1242,7 @@ impl Motion {
         shown_b: &GpuFrame,
         alpha: f32,
         shift: [f32; 2],
+        shift_at_a: [f32; 2],
         local: bool,
     ) -> Result<GpuFrame> {
         if pair.a != a.identity() || pair.b != b.identity() {
@@ -1194,6 +1266,8 @@ impl Motion {
         p.local = local.into();
         p.shift_x = shift[0];
         p.shift_y = shift[1];
+        p.hold_above = self.hold_above;
+        p.nb[0] = [shift_at_a[0], shift_at_a[1], 0.0, 0.0];
         let i = self.next_slot;
         self.next_slot = (i + 1) % SLOTS;
         self.timeline
@@ -1224,8 +1298,15 @@ impl Motion {
                 (3, shown_b.chroma),
                 (5, pair.flow.fwd.shader),
                 (6, pair.flow.bwd.shader),
+                // The pair itself for the hold measure, whatever is shown in its place.
+                (11, a.luma),
+                (13, b.luma),
             ],
-            &[(9, output), (10, &pair.flow.evidence)],
+            &[
+                (9, output),
+                (10, &pair.flow.evidence),
+                (19, &pair.flow.hold),
+            ],
         );
         let d = self.ctx.device.clone();
         let output = output.handle;
@@ -1234,6 +1315,8 @@ impl Motion {
         let classify = pair.flow.classified.swap(pair.a, Ordering::AcqRel) != pair.a;
         unsafe {
             if classify {
+                d.cmd_fill_buffer(cmd, pair.flow.hold.handle, 0, vk::WHOLE_SIZE, 0);
+                compute_barrier(&d, cmd);
                 d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipelines[3]);
                 d.cmd_bind_descriptor_sets(
                     cmd,
@@ -1312,6 +1395,183 @@ impl Motion {
             metadata: Box::new(near.metadata()),
         })
     }
+    /// Records screen-space synthesis from already-restored `CanvasTarget` images into `cb`
+    /// without allocating from the NV12 pool or submitting a separate command buffer.
+    /// # Safety
+    /// `cb` is recording on the compute/graphics queue; `target` and `a`/`b`/`shown_a`/`shown_b`
+    /// stay valid until the submission completes (`CanvasHold` keeps flow buffers and frame leases).
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn record_synth_canvas(
+        &mut self,
+        cb: vk::CommandBuffer,
+        pair: &Pair,
+        a: &GpuFrame,
+        b: &GpuFrame,
+        shown_a: &GpuFrame,
+        shown_b: &GpuFrame,
+        target: CanvasTarget,
+        alpha: f32,
+        shift: [f32; 2],
+        shift_at_a: [f32; 2],
+        local: bool,
+    ) -> Result<CanvasHold> {
+        if pair.a != a.identity() || pair.b != b.identity() {
+            return Err(Error::Invalid(
+                "motion pair does not match its pictures".into(),
+            ));
+        }
+        for frame in [a, b, shown_a, shown_b] {
+            self.check(frame)?;
+            if frame.format != a.format {
+                return Err(Error::Invalid("motion shown picture format".into()));
+            }
+        }
+        if target.canvas.contains(&0) || target.output.contains(&0) {
+            return Err(Error::Invalid("motion canvas target extent".into()));
+        }
+        if self.uncertain {
+            return Err(Error::Invalid("motion engine lost a submission".into()));
+        }
+        let mut p = self.params(a);
+        p.alpha = alpha;
+        p.glob_x = pair.stats.global[0] / self.scale as f32;
+        p.glob_y = pair.stats.global[1] / self.scale as f32;
+        p.local = local.into();
+        p.shift_x = shift[0];
+        p.shift_y = shift[1];
+        p.hold_above = self.hold_above;
+        p.nb[0] = [shift_at_a[0], shift_at_a[1], 0.0, 0.0];
+        p.nb[1] = [
+            f32::from_bits(target.canvas[0]),
+            f32::from_bits(target.canvas[1]),
+            f32::from_bits(target.origin[0]),
+            f32::from_bits(target.origin[1]),
+        ];
+        p.nb[2] = [
+            f32::from_bits(target.output[0]),
+            f32::from_bits(target.output[1]),
+            target.black_nits,
+            0.0,
+        ];
+        let set = self.canvas_sets[self.next_canvas_set];
+        self.next_canvas_set ^= 1;
+        self.bind(
+            set,
+            &[
+                (0, target.a_view),
+                (2, target.b_view),
+                (5, pair.flow.fwd.shader),
+                (6, pair.flow.bwd.shader),
+                (11, a.luma),
+                (12, shown_a.luma),
+                (13, b.luma),
+                (15, shown_b.luma),
+                (20, target.dst_view),
+            ],
+            &[(10, &pair.flow.evidence), (19, &pair.flow.hold)],
+        );
+        let d = &self.ctx.device;
+        let classify = pair.flow.classified.swap(pair.a, Ordering::AcqRel) != pair.a;
+        unsafe {
+            let mem_in = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+                .dst_stage_mask(
+                    vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::TRANSFER,
+                )
+                .dst_access_mask(
+                    vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
+                )];
+            let dst_barrier = [vk::ImageMemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                .dst_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
+                .old_layout(vk::ImageLayout::UNDEFINED)
+                .new_layout(vk::ImageLayout::GENERAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(target.dst_image)
+                .subresource_range(
+                    vk::ImageSubresourceRange::default()
+                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .level_count(1)
+                        .layer_count(1),
+                )];
+            d.cmd_pipeline_barrier2(
+                cb,
+                &vk::DependencyInfo::default()
+                    .memory_barriers(&mem_in)
+                    .image_memory_barriers(&dst_barrier),
+            );
+            if classify {
+                d.cmd_fill_buffer(cb, pair.flow.hold.handle, 0, vk::WHOLE_SIZE, 0);
+                compute_barrier(d, cb);
+                d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipelines[3]);
+                d.cmd_bind_descriptor_sets(
+                    cb,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.pipeline_layout,
+                    0,
+                    &[set],
+                    &[],
+                );
+                d.cmd_push_constants(
+                    cb,
+                    self.pipeline_layout,
+                    vk::ShaderStageFlags::COMPUTE,
+                    0,
+                    p.bytes(),
+                );
+                let v = self.vectors();
+                d.cmd_dispatch(cb, v.width.div_ceil(8), v.height.div_ceil(8), 1);
+                compute_barrier(d, cb);
+            }
+            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipelines[8]);
+            d.cmd_bind_descriptor_sets(
+                cb,
+                vk::PipelineBindPoint::COMPUTE,
+                self.pipeline_layout,
+                0,
+                &[set],
+                &[],
+            );
+            d.cmd_push_constants(
+                cb,
+                self.pipeline_layout,
+                vk::ShaderStageFlags::COMPUTE,
+                0,
+                p.bytes(),
+            );
+            d.cmd_dispatch(
+                cb,
+                target.canvas[0].div_ceil(8),
+                target.canvas[1].div_ceil(8),
+                1,
+            );
+            let mem_out = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                .dst_access_mask(
+                    vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
+                )];
+            d.cmd_pipeline_barrier2(
+                cb,
+                &vk::DependencyInfo::default().memory_barriers(&mem_out),
+            );
+        }
+        Ok(CanvasHold(
+            pair.flow.clone(),
+            [
+                a.lease.clone(),
+                b.lease.clone(),
+                shown_a.lease.clone(),
+                shown_b.lease.clone(),
+            ],
+        ))
+    }
+
     /// `centre` mixed with `others` (picture, offset in source px, base weight). Returns a picture in
     /// the source layout from the module's pool.
     ///
@@ -1581,7 +1841,7 @@ impl Motion {
         // Taken before any target is set: every request fits, none drops anything.
         let (a, b) = (self.upload(&flat)?, self.upload(&flat)?);
         let pair = self.analyze(&a, &b)?;
-        let picture = self.synth(&pair, &a, &b, &a, &b, 0.5, [0.0; 2], false)?;
+        let picture = self.synth(&pair, &a, &b, &a, &b, 0.5, [0.0; 2], [0.0; 2], false)?;
         drop((pair, picture, a, b));
         // The flat pair is stored at the module's own extent: where the file's pictures are stored
         // otherwise, its images leave here (after the card finished them), and the pool is
@@ -2249,6 +2509,16 @@ fn pack(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn camera_hold_reads_a_level_or_keeps_the_default() {
+        use super::{CAMERA_HOLD, parse_hold};
+        assert_eq!(parse_hold(None), CAMERA_HOLD);
+        assert_eq!(parse_hold(Some("0")), 0.0);
+        assert_eq!(parse_hold(Some(" 2.5 ")), 2.5);
+        for bad in ["", "x", "-1", "nan", "inf"] {
+            assert_eq!(parse_hold(Some(bad)), CAMERA_HOLD, "{bad:?}");
+        }
+    }
     #[test]
     fn every_pool_picture_takes_block_padded_storage_and_keeps_its_own_extent_otherwise() {
         use super::{copy_regions, stored_extent};

@@ -6,8 +6,9 @@ use crate::{Activation, ConvRole, Model, Op, Operand, Result, Skip, inv, variant
 /// the ones of a first convolution (a line with `f`).
 const SHAPES: &str = include_str!("../variants.txt");
 
-/// `(shape, split)` of every line: `s2` is stride 2, `xN` the split-output form (0: not split).
-fn lines(float_input: bool) -> impl Iterator<Item = ([u32; 4], u32)> {
+/// `(shape, split, px, tile)` of every line: `s2` is stride 2, `xN` the split-output form (0: not split), `pN` the
+/// output pixels per invocation (1 without it), `l` their input tile in workgroup memory.
+fn lines(float_input: bool) -> impl Iterator<Item = ([u32; 4], u32, u32, bool)> {
     SHAPES
         .lines()
         .filter(move |l| l.split_whitespace().any(|w| w == "f") == float_input)
@@ -20,17 +21,31 @@ fn lines(float_input: bool) -> impl Iterator<Item = ([u32; 4], u32)> {
                 .iter()
                 .find_map(|w| w.strip_prefix('x').and_then(|n| n.parse().ok()))
                 .unwrap_or(0);
-            ([v[0], v[1], v[2], stride], split)
+            let px = words
+                .iter()
+                .find_map(|w| w.strip_prefix('p').and_then(|n| n.parse().ok()))
+                .unwrap_or(1);
+            ([v[0], v[1], v[2], stride], split, px, words.contains(&"l"))
         })
 }
 
 pub(crate) fn shapes() -> impl Iterator<Item = [u32; 4]> {
-    lines(false).map(|(s, _)| s)
+    lines(false).map(|(s, ..)| s)
 }
 
 /// The split of the variant of `shape` (the first line that lists it).
 fn split_of(shape: [u32; 4], fin: bool) -> u32 {
-    lines(fin).find(|(s, _)| *s == shape).map_or(0, |(_, x)| x)
+    lines(fin).find(|(s, ..)| *s == shape).map_or(0, |(_, x, ..)| x)
+}
+
+/// Whether the variant of `shape` reads its input tile from workgroup memory (the first line that lists it).
+fn tile_of(shape: [u32; 4], fin: bool) -> bool {
+    lines(fin).find(|(s, ..)| *s == shape).is_some_and(|(.., t)| t)
+}
+
+/// The output pixels per invocation of the variant of `shape` (the first line that lists it).
+fn px_of(shape: [u32; 4], fin: bool) -> u32 {
+    lines(fin).find(|(s, ..)| *s == shape).map_or(1, |(_, _, p, _)| p)
 }
 
 /// Whether a variant exists for the shape with this epilogue (every output form of it is compiled together).
@@ -44,7 +59,7 @@ fn has_variant(shape: [u32; 4], fin: bool, epi: Epi) -> bool {
 #[derive(Clone, Copy)]
 pub(crate) struct Tail {
     pub epi: Epi,
-    /// Attn: the two values added before the multiplication, read as float tensors.
+    /// Attn: the two values added before the multiplication, Add: the model input (twice); read as float tensors.
     pub sources: [usize; 2],
     /// Prelu: the two `Mul` nodes whose constants it applies.
     pub consts: [usize; 2],
@@ -83,6 +98,13 @@ pub(crate) struct Forms {
     /// Per node: an `Add` with the int8 skip of a bundle part (`residual_skip` "int8", int8 path): the operand
     /// that is `h` (0 or 1) and the activation scale `h` is quantised with.
     pub skip: Vec<Option<(usize, f32)>>,
+    /// Per node: an `Add` of two `PixelShuffle`s (same factor) that nothing else reads, run as one shuffle pass
+    /// of the sum: the two shuffles' inputs and the factor. The shuffles are skipped and their outputs absent.
+    pub shuffle_add: Vec<Option<([usize; 2], u8)>>,
+    /// Per node: a shuffle sum whose second source is the output of this 1x1 convolution (float input, nothing
+    /// else reads it): the pass computes the convolution in its own order and reads the convolution's input,
+    /// which is then the second source of `shuffle_add`. The convolution is skipped and its output absent.
+    pub shuffle_conv: Vec<Option<usize>>,
 }
 
 /// Channels of every value.
@@ -121,6 +143,8 @@ impl Forms {
             absent: vec![false; n + 1],
             result: (0..n).map(|i| i + 1).collect(),
             skip: vec![None; n],
+            shuffle_add: vec![None; n],
+            shuffle_conv: vec![None; n],
         }
     }
 
@@ -137,7 +161,7 @@ impl Forms {
             }
         }
         let shapes: Vec<[u32; 4]> = shapes().collect();
-        let first_shapes: Vec<[u32; 4]> = lines(true).map(|(s, _)| s).collect();
+        let first_shapes: Vec<[u32; 4]> = lines(true).map(|(s, ..)| s).collect();
         for (i, role) in model.conv_roles() {
             let node = &model.nodes[i];
             let Op::Conv2d {
@@ -363,6 +387,28 @@ impl Forms {
                         j,
                     );
                 }
+                // A 1x model's last sum, its output convolution plus the model input: the output has the input's
+                // size (no crop), and the input is a float tensor that exists before this step.
+                Op::Add
+                    if model.scale == 1
+                        && !model.input_codes
+                        && j + 1 == model.output
+                        && stride == 1
+                        && channels[0] == cout
+                        && matches!(model.nodes[j].inputs[..], [Operand::Value(x), Operand::Value(y)] if (x, y) == (v, 0) || (x, y) == (0, v))
+                        && has_variant(shape, fin, Epi::Add) =>
+                {
+                    fold(
+                        &mut f,
+                        Tail {
+                            epi: Epi::Add,
+                            ..NO_TAIL
+                        },
+                        &[j],
+                        &[v],
+                        j,
+                    );
+                }
                 // The SPAN attention tail: `Act tanh`, then `Mul(Add(a, b), tanh)`; `a` and `b` exist before
                 // this step.
                 Op::Act(Activation::Tanh)
@@ -400,6 +446,68 @@ impl Forms {
                 _ => {}
             }
         }
+        // `Add(PixelShuffle(a), PixelShuffle(b))`: a permutation commutes with the element-wise sum, so one pass
+        // that sums the two shuffled reads writes the same floats.
+        for (i, node) in model.nodes.iter().enumerate() {
+            let shuffled = |o: &Operand| match *o {
+                Operand::Value(x) if x > 0 && readers[x] == [i] && !f.skipped[x - 1] && !f.absent[x] => {
+                    match (&model.nodes[x - 1].op, &model.nodes[x - 1].inputs[..]) {
+                        (Op::PixelShuffle { r }, [Operand::Value(src)]) if !f.absent[*src] => Some((*src, *r)),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            if let (Op::Add, [x, y]) = (&node.op, &node.inputs[..])
+                && !f.skipped[i]
+                && f.skip[i].is_none()
+                && let (Some((a, r)), Some((b, rb))) = (shuffled(x), shuffled(y))
+                && r == rb
+            {
+                for o in [x, y] {
+                    let Operand::Value(v) = *o else { unreachable!() };
+                    f.skipped[v - 1] = true;
+                    f.absent[v] = true;
+                }
+                f.shuffle_add[i] = Some(([a, b], r));
+            }
+        }
+        // A shuffle-sum source made by a 1x1 convolution of a float input (the 2x network's upsampled skip) is
+        // computed in the pass: the same fused multiply-adds in the same order, then the bias, so the same floats.
+        let roles = model.conv_roles();
+        for i in 0..n {
+            let Some(([a, b], r)) = f.shuffle_add[i] else {
+                continue;
+            };
+            let fusable = |s: usize| {
+                let c = s.checked_sub(1)?;
+                let (Op::Conv2d { k: 1, stride: 1, pad: 0, dilation: 1, groups: 1, .. }, [Operand::Value(src)]) =
+                    (&model.nodes[c].op, &model.nodes[c].inputs[..])
+                else {
+                    return None;
+                };
+                let float_in = roles.iter().any(|&(j, role)| j == c && role != ConvRole::Quantised);
+                (float_in
+                    && readers[s].len() == 1
+                    && s != model.output
+                    && !f.skipped[c]
+                    && !f.variant[c]
+                    && !f.absent[s]
+                    && !f.absent[*src]
+                    && f.packed[s].is_none())
+                .then_some((c, *src))
+            };
+            // Float addition commutes exactly, so the convolution's side always goes second.
+            let (keep, (c, src)) = match (fusable(b), fusable(a)) {
+                (Some(cb), _) => (a, cb),
+                (None, Some(ca)) => (b, ca),
+                (None, None) => continue,
+            };
+            f.skipped[c] = true;
+            f.absent[c + 1] = true;
+            f.shuffle_add[i] = Some(([keep, src], r));
+            f.shuffle_conv[i] = Some(c);
+        }
         // Reads: a variant reads its input packed (the first convolution: float), every other op reads float;
         // a folded tail reads its extra sources as float at the convolution's step.
         let mut float_read = vec![false; n + 1];
@@ -414,8 +522,13 @@ impl Forms {
                     }
                 }
             }
-            if matches!(f.tail[i].epi, Epi::Attn | Epi::ResF) {
+            if matches!(f.tail[i].epi, Epi::Attn | Epi::ResF | Epi::Add) {
                 for x in f.tail[i].sources {
+                    float_read[x] = true;
+                }
+            }
+            if let Some((sources, _)) = f.shuffle_add[i] {
+                for x in sources {
                     float_read[x] = true;
                 }
             }
@@ -479,6 +592,8 @@ impl Forms {
             pout: self.packed[e].is_some(),
             stride: stride.into(),
             split: split_of([cin, cout, k.into(), stride.into()], self.fin[i]),
+            px: px_of([cin, cout, k.into(), stride.into()], self.fin[i]),
+            tile: tile_of([cin, cout, k.into(), stride.into()], self.fin[i]),
         }
     }
 

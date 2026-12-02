@@ -1580,6 +1580,7 @@ name = "rpv-ac3"
 version = "0.1.0"
 dependencies = [
  "rpv-core",
+ "rpv-dsp",
  "rpv-mkv",
  "rpv-mp4",
  "rpv-ts",

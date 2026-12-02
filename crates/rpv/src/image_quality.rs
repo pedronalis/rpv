@@ -57,6 +57,8 @@ pub struct Key {
     /// playback started, so it is set per frame like the grain model; the one change it can
     /// cause in `settings` rebuilds the pipeline once.
     pub upscaled_master: bool,
+    /// The camera lock's move of the picture inside the scaler (source pixels).
+    pub shift: [f32; 2],
 }
 /// The edge stage runs on 4:2:0 SDR sources when the picture is enlarged at least 1.5x on both
 /// axes, or when the file is a marked upscaled master and the enlargement is at least 1.2x
@@ -299,6 +301,7 @@ pub fn request_with(
         grain_floor: [0.0; 8],
         edge_upscale: options.edge_upscale,
         upscaled_master: false,
+        shift: [0.0; 2],
         settings: Settings {
             source,
             output,
@@ -758,5 +761,26 @@ mod tests {
         ten.settings.source.packing = Packing::P010;
         ten.settings.source.depth = 10;
         assert!(ten.requires_pipeline(&decoded.settings));
+    }
+
+    #[test]
+    fn zero_overlay_key_stays_invariant_across_osd_changes_for_pre_osd_caching() {
+        let f = Frame::Cpu(frame(PixelFormat::Yuv420p));
+        let k0 = request_with(&f, [2560, 1440], 0, Options::default()).unwrap();
+        let k1 = request_with(&f, [2560, 1440], 0, Options::default()).unwrap();
+        let mut cache = Cache::default();
+        cache.submitted(k0);
+        assert!(!cache.needs_redraw(&k1));
+        let k_opt = request_with(
+            &f,
+            [2560, 1440],
+            0,
+            Options {
+                deband: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(cache.needs_redraw(&k_opt));
     }
 }

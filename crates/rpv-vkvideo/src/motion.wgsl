@@ -11,7 +11,9 @@ struct Params {
  grid: u32,                  // flow pixels per flow vector
  local: u32,                 // 1: interpolate all motion; 0: only camera motion, hold the rest
  count: u32,                 // blend: neighbours (at most 4)
- nb: array<vec4<f32>, 4>,    // blend: per neighbour offset x, y (source pixels) and base weight
+ hold_above: f32,            // synth: hold the pair whose camera-compensated difference exceeds this (8-bit levels; 0 off)
+ nb: array<vec4<f32>, 4>,    // blend: per neighbour offset x, y (source pixels) and base weight;
+                             // synth: nb[0].xy, the camera correction at a (where a held pair shows a)
 }
 var<immediate> pc: Params;
 @group(0) @binding(0) var a_y: texture_2d<f32>;
@@ -25,6 +27,12 @@ var<immediate> pc: Params;
 @group(0) @binding(9) var<storage, read_write> out: array<u32>;
 // One word per flow vector: 1 where frame a has texture, the only places whose flow is evidence.
 @group(0) @binding(10) var<storage, read_write> evidence: array<u32>;
+
+// The pair's mean luma difference between a(p) and b(p + camera), in 8-bit levels: [0] the sum of
+// each cell's mean in 1/64 level (129600 cells, 4K's flow, fit a u32 at 255), [1] the cells counted.
+@group(0) @binding(19) var<storage, read_write> hold: array<atomic<u32>, 2>;
+@group(0) @binding(20) var target_rgb: texture_storage_2d<rgba32float, write>;
+const HOLD_UNIT: f32 = 64.0;
 
 const THRESHOLD: f32 = 1.5; // forward-backward agreement, flow pixels
 
@@ -297,7 +305,41 @@ fn layer_alone(qf: vec2<f32>) -> bool {
  }
  return votes >= 17u;
 }
-// Once per pair: bit 1 of each vector's evidence word = a whole layer around it moves on its own.
+// Luma of t at source point q, bilinear.
+fn bilinear(t: texture_2d<f32>, q: vec2<f32>) -> f32 {
+ let u = q - 0.5;
+ let i = vec2<i32>(floor(u));
+ let f = u - floor(u);
+ let m = vec2<i32>(i32(pc.w) - 1, i32(pc.h) - 1);
+ let p00 = textureLoad(t, clamp(i, vec2<i32>(0), m), 0).x;
+ let p10 = textureLoad(t, clamp(i + vec2<i32>(1, 0), vec2<i32>(0), m), 0).x;
+ let p01 = textureLoad(t, clamp(i + vec2<i32>(0, 1), vec2<i32>(0), m), 0).x;
+ let p11 = textureLoad(t, clamp(i + vec2<i32>(1, 1), vec2<i32>(0), m), 0).x;
+ return mix(mix(p00, p10, f.x), mix(p01, p11, f.x), f.y);
+}
+// One cell's share of the pair's camera-compensated difference: 4x4 samples of |a(p) - b(p + g)|
+// on the pair itself (bindings 11 and 13 in a synthesis), skipped where p + g leaves the picture.
+fn hold_cell(cell: vec2<u32>) {
+ let side = f32(pc.grid * pc.scale);
+ let origin = vec2<f32>(cell) * side;
+ let g = global_flow() * f32(pc.scale);
+ let size = vec2<f32>(f32(pc.w), f32(pc.h));
+ let first = floor(origin) + 0.5;
+ let last = floor(origin + 0.75 * side) + 0.5;
+ // Every bilinear tap of b inside the picture: no clamped border pixel in the measure.
+ if (any(last >= size) || any(first + g < vec2<f32>(0.5)) || any(last + g > size - 0.5)) { return; }
+ var sum = 0.0;
+ for (var j = 0u; j < 4u; j++) {
+  for (var i = 0u; i < 4u; i++) {
+   let q = floor(origin + vec2<f32>(f32(i), f32(j)) * 0.25 * side) + 0.5;
+   sum += abs(textureLoad(n1_y, vec2<i32>(q), 0).x - bilinear(n2_y, q + g));
+  }
+ }
+ atomicAdd(&hold[0], u32(round(sum / 16.0 * 255.0 * HOLD_UNIT)));
+ atomicAdd(&hold[1], 1u);
+}
+// Once per pair: bit 1 of each vector's evidence word = a whole layer around it moves on its own;
+// and the pair's camera-compensated difference.
 @compute @workgroup_size(8, 8)
 fn classify(@builtin(global_invocation_id) id: vec3<u32>) {
  let size = vec2<u32>(flow_size());
@@ -305,6 +347,14 @@ fn classify(@builtin(global_invocation_id) id: vec3<u32>) {
  let pf = (vec2<f32>(id.xy) + 0.5) * f32(pc.grid);
  let i = id.y * size.x + id.x;
  evidence[i] = (evidence[i] & 1u) | select(0u, 2u, layer_alone(pf));
+ hold_cell(id.xy);
+}
+// The camera does not explain the pair (a figure moves on its own during a pan, or grain and old
+// compression swamp it): every in-between picture is a, never a torn guess.
+fn held_pair() -> bool {
+ if (pc.hold_above <= 0.0 || pc.alpha <= 0.0) { return false; }
+ let n = atomicLoad(&hold[1]);
+ return n > 0u && f32(atomicLoad(&hold[0])) > pc.hold_above * HOLD_UNIT * f32(n);
 }
 // Forward-backward disagreement of the point q of frame a (0) or b (1), and whether it moves with the camera.
 fn check(frame: u32, q: vec2<f32>) -> vec2<f32> {
@@ -342,6 +392,9 @@ fn source(frame: u32, p: vec2<f32>) -> vec3<f32> {
 // how far the picture is carried: the flow's disagreement times that distance is the position error,
 // so next to a real picture it is always used as is.
 fn synth_point(plane: u32, p: vec2<f32>) -> vec2<f32> {
+ // Held: a exactly where the camera's even path puts it, as the pairs around it are shown; whole
+ // pixels jumped up to half a pixel off that path, a visible tremor on a standing camera.
+ if (held_pair()) { return sample(0u, plane, p - pc.nb[0].xy); }
  let near = select(0u, 1u, pc.alpha > 0.5);
  let first = source(near, p);
  // Held drawing: the picture the file shows at this instant, a, until b's own time.
@@ -403,6 +456,11 @@ const CENTRE: f32 = 3.0;
 // The guard, in 8-bit levels; the pictures are read as 0..1 at either depth, so 10-bit needs no scaling.
 const GUARD_LOW: f32 = 16.0 / 255.0;
 const GUARD_HIGH: f32 = 20.0 / 255.0;
+// The chroma guard, per chroma pixel: luma alone passes a neighbour of the same brightness and
+// another colour (a tan jacket over a blue sky) and its colour ghosts. Aligned neighbours stay under
+// 1.3 levels on a clean pan and under 6 on 99.3% of a grainy one.
+const CHROMA_LOW: f32 = 6.0 / 255.0;
+const CHROMA_HIGH: f32 = 10.0 / 255.0;
 @group(0) @binding(11) var n1_y: texture_2d<f32>;
 @group(0) @binding(12) var n1_uv: texture_2d<f32>;
 @group(0) @binding(13) var n2_y: texture_2d<f32>;
@@ -532,7 +590,7 @@ fn trust(k: u32, p: vec2<i32>) -> f32 {
  return 1.0 - smoothstep(GUARD_LOW, GUARD_HIGH, top);
 }
 // The blended value of pixel p of the plane (0 luma, 1 chroma). Chroma takes the weights of the
-// luma pixel at its top left.
+// luma pixel at its top left, lowered where the neighbour's colour differs.
 fn blend_point(plane: u32, p: vec2<i32>) -> vec2<f32> {
  let luma = vec2<i32>(i32(pc.w), i32(pc.h));
  var c: vec2<f32>;
@@ -549,10 +607,13 @@ fn blend_point(plane: u32, p: vec2<i32>) -> vec2<f32> {
  for (var k = 0u; k < pc.count; k++) {
   let base = pc.nb[k].z;
   if (base <= 0.0) { continue; }
-  let w = base * trust(k, at);
+  var w = base * trust(k, at);
   var e: vec2<f32>;
   if (plane == 0u) { e = vec2<f32>(sa[k * pc.w * pc.h + u32(p.y) * pc.w + u32(p.x)]); }
-  else { e = aligned(k, 1u, p, size) - c; }
+  else {
+   e = aligned(k, 1u, p, size) - c;
+   w *= 1.0 - smoothstep(CHROMA_LOW, CHROMA_HIGH, max(abs(e.x), abs(e.y)));
+  }
   sum += w * e;
   total += w;
  }
@@ -592,4 +653,132 @@ fn blend(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation
   word |= packed << (i * 8u);
  }
  out[id.x + id.y * 16384u] = word;
+}
+
+fn stays_at_pair(p: vec2<f32>, pa: vec2<f32>) -> f32 {
+ let g = global_flow() * f32(pc.scale);
+ let m = vec2<i32>(i32(pc.w) - 1, i32(pc.h) - 1);
+ let c = vec2<i32>(floor(p));
+ let ca = vec2<i32>(floor(pa));
+ var still = 0.0;
+ var carried = 0.0;
+ for (var y = -2; y <= 2; y++) {
+  for (var x = -2; x <= 2; x++) {
+   let d = vec2<i32>(x, y);
+   let q = clamp(c + d, vec2<i32>(0), m);
+   still += abs(textureLoad(n1_uv, q, 0).x - textureLoad(n3_y, q, 0).x);
+   let qa = clamp(ca + d, vec2<i32>(0), m);
+   carried += abs(textureLoad(n1_uv, qa, 0).x - bilinear(n3_y, vec2<f32>(qa) + 0.5 + g));
+  }
+ }
+ return smoothstep(1.2, 2.0, (carried + 0.1) / (still + 0.1));
+}
+
+fn source_delta(frame: u32, p: vec2<f32>) -> vec3<f32> {
+ let shift = vec2<f32>(pc.shift_x, pc.shift_y);
+ if (pc.local == 0u) {
+  let g = global_flow() * f32(pc.scale);
+  let pa = p - pc.alpha * g - shift;
+  let share = layer_share(p / f32(pc.scale));
+  let held = select(0.0, share * stays_at_pair(p, pa), share > 0.0);
+  let carried = select(-pc.alpha * g, (1.0 - pc.alpha) * g, frame == 1u);
+  return vec3<f32>(carried - shift, -held);
+ }
+ let d = to_frame(frame, p);
+ let q = p + d;
+ let c = check(frame, q);
+ if (c.y > 0.0 && any(shift != vec2<f32>(0.0))) {
+  if (check(frame, q - shift).y > 0.0) { return vec3<f32>(d - shift, c.x); }
+ }
+ return vec3<f32>(d, c.x);
+}
+
+fn fetch_rgb(frame: u32, c: vec2<i32>, origin: vec2<i32>, size: vec2<i32>) -> vec3<f32> {
+ let p = origin + clamp(c, vec2<i32>(0), size - 1);
+ if (frame == 0u) { return textureLoad(a_y, p, 0).rgb; }
+ return textureLoad(b_y, p, 0).rgb;
+}
+
+fn sample_rgb(frame: u32, q: vec2<f32>, origin: vec2<i32>, size: vec2<i32>) -> vec3<f32> {
+ let u = q - 0.5;
+ let r = round(u);
+ if (all(abs(u - r) < vec2<f32>(1e-4))) {
+  return fetch_rgb(frame, vec2<i32>(r), origin, size);
+ }
+ let base = floor(u);
+ let frac = u - base;
+ var wx: array<f32, 8>; var wy: array<f32, 8>;
+ var sx = 0.0; var sy = 0.0;
+ for (var i = 0; i < 8; i++) {
+  wx[i] = lanczos(f32(i - 3) - frac.x); sx += wx[i];
+  wy[i] = lanczos(f32(i - 3) - frac.y); sy += wy[i];
+ }
+ var acc = vec3<f32>(0.0);
+ for (var j = 0; j < 8; j++) {
+  var row = vec3<f32>(0.0);
+  for (var i = 0; i < 8; i++) {
+   row += wx[i] * fetch_rgb(frame, vec2<i32>(base) + vec2<i32>(i - 3, j - 3), origin, size);
+  }
+  acc += wy[j] * row;
+ }
+ let c0 = vec2<i32>(base);
+ let n0 = fetch_rgb(frame, c0, origin, size);
+ let n1 = fetch_rgb(frame, c0 + vec2<i32>(1, 0), origin, size);
+ let n2 = fetch_rgb(frame, c0 + vec2<i32>(0, 1), origin, size);
+ let n3 = fetch_rgb(frame, c0 + vec2<i32>(1, 1), origin, size);
+ return clamp(acc / (sx * sy), min(min(n0, n1), min(n2, n3)), max(max(n0, n1), max(n2, n3)));
+}
+
+// Screen-space synthesis from already-restored target-linear images R_a (a_y) and R_b (b_y),
+// writing target-linear RGB across the full canvas into target_rgb.
+// pc.nb[1]: canvas_w, canvas_h, origin_x, origin_y (u32/i32 bits); pc.nb[2]: out_w, out_h (u32 bits), black_nits.
+@compute @workgroup_size(8, 8)
+fn synth_canvas(@builtin(global_invocation_id) id: vec3<u32>) {
+ let canvas = vec2<u32>(bitcast<u32>(pc.nb[1].x), bitcast<u32>(pc.nb[1].y));
+ if (id.x >= canvas.x || id.y >= canvas.y) { return; }
+ let origin = vec2<i32>(bitcast<i32>(pc.nb[1].z), bitcast<i32>(pc.nb[1].w));
+ let out_size = vec2<i32>(bitcast<i32>(pc.nb[2].x), bitcast<i32>(pc.nb[2].y));
+ let local_px = vec2<i32>(id.xy) - origin;
+ if (local_px.x < 0 || local_px.y < 0 || local_px.x >= out_size.x || local_px.y >= out_size.y) {
+  let black = pc.nb[2].z;
+  textureStore(target_rgb, vec2<i32>(id.xy), vec4<f32>(black, black, black, 1.0));
+  return;
+ }
+ let src_f = vec2<f32>(f32(pc.w), f32(pc.h));
+ let out_f = vec2<f32>(out_size);
+ let to_src = src_f / out_f;
+ let to_out = out_f / src_f;
+ let p_out = vec2<f32>(local_px) + 0.5;
+ let p_src = p_out * to_src;
+ var rgb: vec3<f32>;
+ if (held_pair()) {
+  rgb = sample_rgb(0u, p_out - pc.nb[0].xy * to_out, origin, out_size);
+ } else {
+  let near = select(0u, 1u, pc.alpha > 0.5);
+  let first = source_delta(near, p_src);
+  let q_first = p_out + first.xy * to_out;
+  if (first.z < 0.0) {
+   let held = fetch_rgb(0u, local_px, origin, out_size);
+   if (first.z <= -1.0) { rgb = held; }
+   else { rgb = mix(sample_rgb(near, q_first, origin, out_size), held, -first.z); }
+  } else {
+   let d_near = min(pc.alpha, 1.0 - pc.alpha);
+   if (first.z * d_near <= 0.5) {
+    rgb = sample_rgb(near, q_first, origin, out_size);
+   } else {
+    let second = source_delta(1u - near, p_src);
+    let q_second = p_out + second.xy * to_out;
+    let d_other = 1.0 - d_near;
+    if (second.z >= 0.0 && second.z * d_other <= 0.5) {
+     rgb = sample_rgb(1u - near, q_second, origin, out_size);
+    } else {
+     let wn = d_other / (0.25 + first.z * d_near);
+     let wo = d_near / (0.25 + max(second.z, 0.0) * d_other);
+     rgb = (wn * sample_rgb(near, q_first, origin, out_size)
+      + wo * sample_rgb(1u - near, q_second, origin, out_size)) / (wn + wo);
+    }
+   }
+  }
+ }
+ textureStore(target_rgb, vec2<i32>(id.xy), vec4<f32>(rgb, 1.0));
 }

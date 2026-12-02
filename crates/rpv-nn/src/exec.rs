@@ -251,7 +251,7 @@ fn build_steps(
             // The other forms write their own output grid, the split one over z = the output quad groups; the
             // original form keeps its ten words and its input-sized grid.
             let groups = if key.original() {
-                [iw.div_ceil(8), ih.div_ceil(8), 1]
+                [iw.div_ceil(8 * key.px), ih.div_ceil(8), 1]
             } else {
                 words.extend([ow, oh, forms.packed[a].unwrap_or(1.0).to_bits()]);
                 let split = if key.split == 0 { oq } else { key.split };
@@ -263,7 +263,7 @@ fn build_steps(
             let dummy = |b: usize, used: bool| if used { b } else { src };
             // Float sources: both of an attention tail, the first of a float residual tail.
             let extra = |at: usize| {
-                let used = tail.epi == Epi::Attn || (tail.epi == Epi::ResF && at == 0);
+                let used = tail.epi == Epi::Attn || (matches!(tail.epi, Epi::ResF | Epi::Add) && at == 0);
                 dummy(if used { buf(tail.sources[at]) } else { 0 }, used)
             };
             steps.push(vec![Dispatch {
@@ -395,6 +395,19 @@ fn build_steps(
                     0,
                 ],
             )],
+            Op::Add if let Some(([x, y], r)) = forms.shuffle_add[i] => {
+                let [sc, _, sw] = layout.shapes[x];
+                let mut words = vec![sw, sc.div_ceil(4), ow, oh, oq, oc, r.into(), 1];
+                // The second source computed in the pass: a 1x1 convolution of `y`.
+                if let Some(c) = forms.shuffle_conv[i] {
+                    let Op::Conv2d { cin, cout, .. } = model.nodes[c].op else {
+                        unreachable!()
+                    };
+                    let yq = layout.shapes[y][0].div_ceil(4);
+                    words.extend([1, cin, yq, cout.div_ceil(4), offsets[c][0], offsets[c][1]]);
+                }
+                vec![one(SHUFFLE, [buf(x), buf(y), buf(x), buf(x)], &words)]
+            }
             Op::Add | Op::Mul => {
                 let add = matches!(n.op, Op::Add);
                 // The int8 skip: `h` (operand `at`) quantised with the convolution's activation scale.

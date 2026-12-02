@@ -685,6 +685,30 @@ mod tests {
         assert!(parse_slice(&[0x65, 0xb8, 0xca, 0x80], &sps, &pps).is_err());
     }
     #[test]
+    fn the_head_of_a_slice_reads_the_same_header_as_the_whole_slice() {
+        let mut sps = parse_sps(&[
+            0x67, 0x42, 0xc0, 0x0c, 0xda, 0x05, 0x06, 0x7e, 0x7c, 0x04, 0x40, 0, 0, 0xfa, 0x40, 0,
+            0x2e, 0xe0, 0x03, 0xc5, 0x0a, 0xa8,
+        ])
+        .unwrap();
+        sps.poc_type = 2;
+        sps.log2_frame_num = 4;
+        let pps = parse_pps(&[0x68, 0xce, 0x0f, 0xc8], &sps).unwrap();
+        let mut nal = vec![0x65, 0xb8, 0x4a, 0x80];
+        nal.extend([0, 0, 3, 1, 0, 0, 3, 0, 0, 3].repeat(40));
+        let show = |r: Result<Slice>| format!("{r:?}");
+        for end in 1..nal.len() {
+            let nal = &nal[..end];
+            let whole = show(parse_payload(nal, &nal[1..], &sps, &pps));
+            for head in 0..24 {
+                assert_eq!(show(parse_head(nal, &sps, &pps, head)), whole, "{end} {head}");
+            }
+        }
+        assert_eq!(slice_pps_id(&nal).unwrap(), 0);
+        // Long Exp-Golomb codes keep their value: 31 leading zeros in the first code.
+        assert!(slice_pps_id(&[0x65, 0, 0, 3, 0, 0]).is_err());
+    }
+    #[test]
     fn absent_pps_scaling_lists_use_defaults_without_an_sps_matrix() {
         // Clause 7.4.2.2: pic_scaling_matrix_present_flag=1 with every
         // list absent and no SPS matrix selects fall-back rule A (the
@@ -782,18 +806,37 @@ pub fn slice_pps_id(nal: &[u8]) -> Result<u8> {
     if nal.is_empty() {
         return Err(invalid("empty slice"));
     }
-    let data = unescape(&nal[1..]);
+    // Three Exp-Golomb codes: never the whole slice.
+    let data = unescape(&nal[1..nal.len().min(1 + 64)]);
     let mut r = BitReader::new(&data);
     r.ue()?;
     ue(&mut r, 9)?;
     Ok(ue(&mut r, 255)? as u8)
 }
+/// Payload bytes the header is first read from.
+const HEAD: usize = 1024;
+
 pub fn parse_slice(nal: &[u8], sps: &Sps, pps: &Pps) -> Result<Slice> {
+    parse_head(nal, sps, pps, HEAD)
+}
+
+/// Reads the header from the first `head` payload bytes, and from the whole payload when that
+/// fails, so every error and every longer header comes from the complete slice.
+fn parse_head(nal: &[u8], sps: &Sps, pps: &Pps, head: usize) -> Result<Slice> {
+    if nal.len().saturating_sub(1) > head
+        && let Ok(slice) = parse_payload(nal, &nal[1..1 + head], sps, pps)
+    {
+        return Ok(slice);
+    }
+    parse_payload(nal, nal.get(1..).unwrap_or(&[]), sps, pps)
+}
+
+fn parse_payload(nal: &[u8], payload: &[u8], sps: &Sps, pps: &Pps) -> Result<Slice> {
     let header = *nal.first().ok_or_else(|| invalid("empty slice"))?;
     if ![1, 2, 5].contains(&(header & 31)) || header & 0x80 != 0 {
         return Err(invalid("unsupported slice NAL"));
     }
-    let data = unescape(&nal[1..]);
+    let data = unescape(payload);
     let mut r = BitReader::new(&data);
     let first_mb = ue(&mut r, sps.width_mbs * sps.height_map_units * 2 - 1)?;
     let kind = ue(&mut r, 9)? % 5;

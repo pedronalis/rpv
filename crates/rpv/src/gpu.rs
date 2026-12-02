@@ -90,6 +90,8 @@ mod hdr;
 pub struct Gpu {
     quality: Option<quality::Quality>,
     quality_enabled: bool,
+    /// Why the image graph does not draw (the compatibility renderer), for the stats overlay.
+    quality_off: Option<rpv::stats::QualityOff>,
     quality_options: rpv::image_quality::Options,
     quality_fma: bool,
     /// The device took `shaderInt8` and `shaderIntegerDotProduct` (the neural stage's int8 path).
@@ -124,6 +126,16 @@ pub struct Gpu {
     subtitle_degraded_frames: u64,
     subtitle_dropped_images: u64,
     pub overlay_dirty: bool,
+    /// For the next `draw_video` only: the picture is held (paused, past the preroll) and nothing
+    /// the caller renders elsewhere is pending, so an unchanged picture is not presented again.
+    pub hold_still: bool,
+    /// While the camera lock is on: the picture moved by this many source pixels, inside the
+    /// scaler (subtitles and the OSD stay put).
+    pub lock_shift: Option<[f32; 2]>,
+    /// The last `draw_video` presented nothing: the screen already shows its picture.
+    pub still: bool,
+    /// The swapchain's images may not show the current picture (a new swapchain, an expose).
+    must_present: bool,
     /// The overlay words changed since the last upload (see [`Gpu::overlay_changed`]).
     osd_changed: bool,
     /// Overlay uploads, for `--log-timing`.
@@ -437,18 +449,18 @@ impl Gpu {
         }
 
         let quality_requested = quality_enabled;
-        let quality_enabled = quality_enabled
-            && decode_context.is_some()
-            && unsafe {
-                instance
-                    .get_physical_device_format_properties(pdev, vk::Format::R32G32B32A32_SFLOAT)
-            }
-            .optimal_tiling_features
-            .contains(
-                vk::FormatFeatureFlags::STORAGE_IMAGE
-                    | vk::FormatFeatureFlags::COLOR_ATTACHMENT
-                    | vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND,
-            );
+        let float_ok = unsafe {
+            instance.get_physical_device_format_properties(pdev, vk::Format::R32G32B32A32_SFLOAT)
+        }
+        .optimal_tiling_features
+        .contains(
+            vk::FormatFeatureFlags::STORAGE_IMAGE
+                | vk::FormatFeatureFlags::COLOR_ATTACHMENT
+                | vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND,
+        );
+        let quality_off =
+            rpv::stats::quality_off(quality_requested, decode_context.is_some(), float_ok);
+        let quality_enabled = quality_off.is_none();
         if quality_requested {
             eprintln!(
                 "rpv: image-quality={}",
@@ -467,6 +479,7 @@ impl Gpu {
         let mut gpu = Gpu {
             quality: None,
             quality_enabled,
+            quality_off,
             quality_options: rpv::image_quality::Options {
                 deband,
                 clean,
@@ -510,6 +523,10 @@ impl Gpu {
             subtitle_degraded_frames: 0,
             subtitle_dropped_images: 0,
             overlay_dirty: true,
+            hold_still: false,
+            lock_shift: None,
+            still: false,
+            must_present: true,
             osd_changed: true,
             osd_uploads: Default::default(),
             video_pts: None,
@@ -585,6 +602,7 @@ impl Gpu {
                 self.subtitles = self.create_subtitles().ok();
                 self.subtitle_dirty = true;
             }
+            self.present_black()?;
         }
         if log_timing {
             eprintln!(
@@ -604,6 +622,7 @@ impl Gpu {
         Ok(())
     }
     fn recreate(&mut self, width: u32, height: u32) -> Res<()> {
+        self.must_present = true;
         self.wait_idle()?;
         let info = vk::PhysicalDeviceSurfaceInfo2KHR::default().surface(self.surface);
         let mut c_id2 = vk::SurfaceCapabilitiesPresentId2KHR::default();
@@ -841,6 +860,20 @@ impl Gpu {
     /// Draws one test-pattern frame (a white bar at `bar_x`), presents it and returns the timing rows
     /// that became available (they refer to earlier presents).
     pub fn draw_test_pattern(&mut self, bar_x: u32) -> Res<Vec<Row>> {
+        self.draw_fill(0.08, Some(bar_x))
+    }
+    /// Presents one black frame at the swapchain's size. Until a resized window gets a buffer
+    /// of its new size the compositor shows the last one (Hyprland edge-clamps it into streaks),
+    /// and the next picture may first spend seconds building its pipeline.
+    pub fn present_black(&mut self) -> Res<()> {
+        let aim = self.aim.take();
+        self.draw_fill(0.0, None)?;
+        // Black is not the picture: the next one is presented even if unchanged.
+        self.must_present = true;
+        self.aim = aim;
+        Ok(())
+    }
+    fn draw_fill(&mut self, background: f32, bar_x: Option<u32>) -> Res<Vec<Row>> {
         let f = self.frame;
         let fence = self.fences[f];
         unsafe { self.device.wait_for_fences(&[fence], true, u64::MAX)? };
@@ -890,7 +923,7 @@ impl Gpu {
                 .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
                 .load_op(vk::AttachmentLoadOp::CLEAR)
                 .store_op(vk::AttachmentStoreOp::STORE)
-                .clear_value(color(0.08))];
+                .clear_value(color(background))];
             let area = vk::Rect2D {
                 offset: vk::Offset2D::default(),
                 extent: e,
@@ -902,27 +935,29 @@ impl Gpu {
                     .layer_count(1)
                     .color_attachments(&att),
             );
-            let w = 32.min(e.width);
-            let x = bar_x % (e.width - w + 1);
-            self.device.cmd_clear_attachments(
-                cb,
-                &[vk::ClearAttachment {
-                    aspect_mask: vk::ImageAspectFlags::COLOR,
-                    color_attachment: 0,
-                    clear_value: color(1.0),
-                }],
-                &[vk::ClearRect {
-                    rect: vk::Rect2D {
-                        offset: vk::Offset2D { x: x as i32, y: 0 },
-                        extent: vk::Extent2D {
-                            width: w,
-                            height: e.height,
+            if let Some(bar_x) = bar_x {
+                let w = 32.min(e.width);
+                let x = bar_x % (e.width - w + 1);
+                self.device.cmd_clear_attachments(
+                    cb,
+                    &[vk::ClearAttachment {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        color_attachment: 0,
+                        clear_value: color(1.0),
+                    }],
+                    &[vk::ClearRect {
+                        rect: vk::Rect2D {
+                            offset: vk::Offset2D { x: x as i32, y: 0 },
+                            extent: vk::Extent2D {
+                                width: w,
+                                height: e.height,
+                            },
                         },
-                    },
-                    base_array_layer: 0,
-                    layer_count: 1,
-                }],
-            );
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    }],
+                );
+            }
             self.device.cmd_end_rendering(cb);
             barrier(
                 &self.device,
@@ -993,6 +1028,21 @@ impl Gpu {
             .then_some(self.refresh_ns)
             .or_else(|| self.observed_refresh.nominal_ns())
     }
+    /// What drawing a new picture costs on the queue (the smoothed device time of the image
+    /// graph, or the final step alone when pre-OSD picture caching is active), and the largest
+    /// network slice sent after every present while the network runs.
+    /// No picture cost until a warm draw of the current graph was read back, without timestamps,
+    /// or while the picture is drawn without the image graph.
+    pub fn picture_cost_ns(&self) -> (Option<u64>, u64) {
+        let picture = self.profile.as_ref().and_then(|p| {
+            if rpv::interp::chain_ahead() && !self.paired_engaged() {
+                p.final_ns()
+            } else {
+                p.picture_ns()
+            }
+        });
+        (picture, self.slice_peak_ns().unwrap_or(0))
+    }
     /// The output refresh period when the compositor or the presentation timing told it.
     pub fn known_refresh_ns(&self) -> Option<u64> {
         (self.refresh_ns > 0)
@@ -1030,11 +1080,17 @@ impl Gpu {
         self.sc.color_space == vk::ColorSpaceKHR::HDR10_ST2084_EXT
     }
     pub fn stamp(&mut self, pts_us: i64, target: u64, audio_ns: i64, paused: bool) {
+        self.neural_wake(paused);
         self.metadata
             .insert(self.present_id + 1, (pts_us, target, audio_ns, paused));
     }
 
+    /// The window was shown again or rescaled: the next picture is presented even if unchanged.
+    pub fn expose(&mut self) {
+        self.must_present = true;
+    }
     fn present(&mut self, index: u32) -> Res<Vec<Row>> {
+        self.must_present = false;
         self.present_id += 1;
         let ids = [self.present_id];
         let waits = [self.sc.render_done[index as usize]];

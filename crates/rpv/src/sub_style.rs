@@ -99,7 +99,15 @@ pub fn factory(size: SubSize) -> Vec<SubStyle> {
         backdrop,
     };
     vec![
-        look(DEFAULT, "Noto Sans", true, WHITE, Outline::Thin, Shadow::None, Backdrop::None),
+        look(
+            DEFAULT,
+            "Noto Sans",
+            true,
+            WHITE,
+            Outline::Thin,
+            Shadow::None,
+            Backdrop::None,
+        ),
         look(
             "classic",
             "Noto Sans",
@@ -283,7 +291,9 @@ pub fn parse_line(line: &str) -> Option<SubStyle> {
                     _ => style.outline,
                 }
             }
-            "outline-color" => style.outline_color = Rgb::parse(value).unwrap_or(style.outline_color),
+            "outline-color" => {
+                style.outline_color = Rgb::parse(value).unwrap_or(style.outline_color)
+            }
             "shadow" => {
                 style.shadow = match value {
                     "none" => Shadow::None,
@@ -318,7 +328,8 @@ pub fn parse(text: &str) -> Vec<SubStyle> {
     styles
 }
 
-const FILE_HEADER: &str = "# rpv subtitle styles: one per line, the name and then its fields, separated by tabs.\n";
+const FILE_HEADER: &str =
+    "# rpv subtitle styles: one per line, the name and then its fields, separated by tabs.\n";
 
 /// `original` with the saved looks replaced by `styles`: comments, lines the player cannot
 /// read and lines under a factory name stay where they are, so a hand edit is never lost.
@@ -373,9 +384,8 @@ pub fn rewrite_one(original: &str, old: Option<&str>, new: Option<&SubStyle>) ->
         text.push('\n');
     };
     for l in original.split_inclusive('\n') {
-        let hit = parse_line(l).is_some_and(|s| {
-            Some(s.name.as_str()) == old || new.is_some_and(|n| n.name == s.name)
-        });
+        let hit = parse_line(l)
+            .is_some_and(|s| Some(s.name.as_str()) == old || new.is_some_and(|n| n.name == s.name));
         if !hit {
             text.push_str(l);
         } else if !placed {
@@ -423,9 +433,21 @@ pub fn put(path: &Path, old: Option<&str>, new: Option<&SubStyle>) -> std::io::R
 }
 
 /// Why `new` cannot go in place of `old` in `original`, if it cannot.
-fn conflict(original: &str, old: Option<&str>, new: Option<&SubStyle>) -> Option<std::io::ErrorKind> {
-    let names: Vec<String> = original.lines().filter_map(parse_line).map(|s| s.name).collect();
-    if new.is_some_and(|n| names.iter().any(|s| *s == n.name && Some(s.as_str()) != old)) {
+fn conflict(
+    original: &str,
+    old: Option<&str>,
+    new: Option<&SubStyle>,
+) -> Option<std::io::ErrorKind> {
+    let names: Vec<String> = original
+        .lines()
+        .filter_map(parse_line)
+        .map(|s| s.name)
+        .collect();
+    if new.is_some_and(|n| {
+        names
+            .iter()
+            .any(|s| *s == n.name && Some(s.as_str()) != old)
+    }) {
         Some(std::io::ErrorKind::AlreadyExists)
     } else if new.is_some() && old.is_some_and(|o| !names.iter().any(|s| s == o)) {
         Some(std::io::ErrorKind::NotFound)
@@ -516,13 +538,17 @@ impl Field {
         match (self, i) {
             (Field::Weight, 0 | 1) => style.bold = i == 1,
             (Field::Italic, 0 | 1) => style.italic = i == 0,
-            (Field::Size, 0..=2) => style.size = [SubSize::Small, SubSize::Medium, SubSize::Large][i],
+            (Field::Size, 0..=2) => {
+                style.size = [SubSize::Small, SubSize::Medium, SubSize::Large][i]
+            }
             (Field::Color, 0..=5) => style.color = SWATCHES[i],
             (Field::Outline, 0..=2) => {
                 style.outline = [Outline::None, Outline::Thin, Outline::Thick][i]
             }
             (Field::OutlineColor, 0..=5) => style.outline_color = SWATCHES[i],
-            (Field::Shadow, 0..=2) => style.shadow = [Shadow::None, Shadow::Soft, Shadow::Strong][i],
+            (Field::Shadow, 0..=2) => {
+                style.shadow = [Shadow::None, Shadow::Soft, Shadow::Strong][i]
+            }
             (Field::Backdrop, 0) => style.backdrop = Backdrop::None,
             (Field::Backdrop, 1) => style.backdrop = Backdrop::Full,
             _ => {}
@@ -542,13 +568,24 @@ const SIZES: [(SubSize, f64); 3] = [
     (SubSize::Medium, 1.0),
     (SubSize::Large, 1.25),
 ];
-const OUTLINES: [(Outline, f64); 3] = [(Outline::None, 0.0), (Outline::Thin, 2.5), (Outline::Thick, 5.0)];
-const SHADOWS: [(Shadow, f64); 3] = [(Shadow::None, 0.0), (Shadow::Soft, 2.0), (Shadow::Strong, 3.5)];
+const OUTLINES: [(Outline, f64); 3] = [
+    (Outline::None, 0.0),
+    (Outline::Thin, 2.5),
+    (Outline::Thick, 5.0),
+];
+const SHADOWS: [(Shadow, f64); 3] = [
+    (Shadow::None, 0.0),
+    (Shadow::Soft, 2.0),
+    (Shadow::Strong, 3.5),
+];
 /// The box's room around the text.
 const BOX_PAD: f64 = 10.0;
 
 fn scale_of(size: SubSize) -> f64 {
-    SIZES.iter().find(|(s, _)| *s == size).map_or(1.0, |(_, k)| *k)
+    SIZES
+        .iter()
+        .find(|(s, _)| *s == size)
+        .map_or(1.0, |(_, k)| *k)
 }
 
 /// Puts `look` on an ASS style of a script `play_res_y` pixels high; alignment and margins
@@ -566,8 +603,14 @@ pub fn apply(style: &mut rpv_ass::Style, look: &SubStyle, play_res_y: f64) {
     style.scale_y = 1.0;
     style.spacing = 0.0;
     style.angle = 0.0;
-    let outline = OUTLINES.iter().find(|(o, _)| *o == look.outline).map_or(0.0, |(_, w)| *w);
-    let shadow = SHADOWS.iter().find(|(s, _)| *s == look.shadow).map_or(0.0, |(_, w)| *w);
+    let outline = OUTLINES
+        .iter()
+        .find(|(o, _)| *o == look.outline)
+        .map_or(0.0, |(_, w)| *w);
+    let shadow = SHADOWS
+        .iter()
+        .find(|(s, _)| *s == look.shadow)
+        .map_or(0.0, |(_, w)| *w);
     match look.backdrop {
         Backdrop::None => {
             style.border_style = 1;
@@ -582,7 +625,11 @@ pub fn apply(style: &mut rpv_ass::Style, look: &SubStyle, play_res_y: f64) {
         Backdrop::Half | Backdrop::Full => {
             style.border_style = 3;
             style.outline = BOX_PAD * unit;
-            let alpha = if look.backdrop == Backdrop::Half { 0x80 } else { 0 };
+            let alpha = if look.backdrop == Backdrop::Half {
+                0x80
+            } else {
+                0
+            };
             style.outline_color = look.outline_color.ass(alpha);
             style.shadow = 0.0;
             style.back_color = look.outline_color.ass(alpha);
@@ -678,7 +725,10 @@ fn count(counts: &mut Vec<(String, usize)>, event: &rpv_ass::Event) {
         return;
     }
     let name = event.style.trim_start_matches('*');
-    match counts.iter_mut().find(|(n, _)| n.eq_ignore_ascii_case(name)) {
+    match counts
+        .iter_mut()
+        .find(|(n, _)| n.eq_ignore_ascii_case(name))
+    {
         Some((_, n)) => *n += 1,
         None => counts.push((name.to_owned(), 1)),
     }
@@ -690,7 +740,10 @@ fn most_used(counts: &[(String, usize)]) -> Option<String> {
         .iter()
         .max_by(|(a, n), (b, m)| {
             n.cmp(m)
-                .then_with(|| a.eq_ignore_ascii_case("Default").cmp(&b.eq_ignore_ascii_case("Default")))
+                .then_with(|| {
+                    a.eq_ignore_ascii_case("Default")
+                        .cmp(&b.eq_ignore_ascii_case("Default"))
+                })
                 .then_with(|| b.to_lowercase().cmp(&a.to_lowercase()))
         })
         .map(|(name, _)| name.clone())
@@ -719,7 +772,10 @@ impl MainStyle {
     /// Counts the events of `cues` not seen yet on `track`; returns the dialogue style.
     pub fn update(&mut self, track: Option<u32>, cues: &[crate::subtitle::Cue]) -> Option<String> {
         if track != self.track {
-            *self = Self { track, ..Self::default() };
+            *self = Self {
+                track,
+                ..Self::default()
+            };
         }
         for cue in cues.iter().filter_map(|c| c.ass.as_ref()) {
             if self.seen.insert((cue.start_ms, cue.read_order)) {
@@ -740,7 +796,10 @@ pub fn forced_cues(
     cues.iter()
         .map(|cue| {
             let Some(ass) = cue.ass.as_ref().filter(|a| {
-                a.event.style.trim_start_matches('*').eq_ignore_ascii_case(style)
+                a.event
+                    .style
+                    .trim_start_matches('*')
+                    .eq_ignore_ascii_case(style)
             }) else {
                 return cue.clone();
             };
@@ -752,9 +811,9 @@ pub fn forced_cues(
                 .iter()
                 .find(|p| {
                     p.start == cue.start
-                        && p.ass.as_ref().is_some_and(|o| {
-                            o.read_order == ass.read_order && o.event == *event
-                        })
+                        && p.ass
+                            .as_ref()
+                            .is_some_and(|o| o.read_order == ass.read_order && o.event == *event)
                 })
                 .cloned()
                 .unwrap_or(stripped)
@@ -836,9 +895,13 @@ pub fn plain_as_ass(
 ) -> Vec<crate::subtitle::Cue> {
     let mut out: Vec<crate::subtitle::Cue> = Vec::with_capacity(cues.len());
     let used = |out: &[crate::subtitle::Cue], order: u32| {
-        out.iter().any(|c| c.ass.as_ref().is_some_and(|a| a.read_order == order))
+        out.iter()
+            .any(|c| c.ass.as_ref().is_some_and(|a| a.read_order == order))
     };
-    for cue in cues.iter().filter(|c| c.bitmap.is_none() && !c.text.is_empty()) {
+    for cue in cues
+        .iter()
+        .filter(|c| c.bitmap.is_none() && !c.text.is_empty())
+    {
         let start_ms = (cue.start * 1000.0).round().max(0.0) as i64;
         let end_ms = (cue.end * 1000.0).round().max(0.0) as i64;
         // The renderer keeps one event per read order, so a cue keeps its read order for as
@@ -853,10 +916,14 @@ pub fn plain_as_ass(
             continue;
         }
         let base = (start_ms as u32).wrapping_mul(SAME_START);
-        let free = (0..SAME_START).map(|k| base.wrapping_add(k)).find(|&order| {
-            !used(&out, order)
-                && !previous.iter().any(|p| p.ass.as_ref().is_some_and(|a| a.read_order == order))
-        });
+        let free = (0..SAME_START)
+            .map(|k| base.wrapping_add(k))
+            .find(|&order| {
+                !used(&out, order)
+                    && !previous
+                        .iter()
+                        .any(|p| p.ass.as_ref().is_some_and(|a| a.read_order == order))
+            });
         // shortcut: more than SAME_START cues on one millisecond drop the rest; none seen yet.
         let Some(read_order) = free else {
             continue;
@@ -925,8 +992,13 @@ mod tests {
             let text = rewrite("", std::slice::from_ref(&style));
             assert_eq!(parse(&text), vec![style], "{name:?} in {text:?}");
             // The same text is the active name in `rpv.conf`.
-            let conf = crate::settings::rewrite("", &[(crate::settings::Key::SubStyle, escape(name))]);
-            assert_eq!(crate::settings::Settings::parse(&conf).sub_style, name, "{conf:?}");
+            let conf =
+                crate::settings::rewrite("", &[(crate::settings::Key::SubStyle, escape(name))]);
+            assert_eq!(
+                crate::settings::Settings::parse(&conf).sub_style,
+                name,
+                "{conf:?}"
+            );
         }
     }
 
@@ -936,14 +1008,18 @@ mod tests {
         let text = rewrite(original, &[mine(), factory(SubSize::Medium).remove(1)]);
         assert_eq!(
             text,
-            format!("# mine\n\tfamily=nameless\nclassic\tcolor=FF0000\n{}\n", line(&mine())),
+            format!(
+                "# mine\n\tfamily=nameless\nclassic\tcolor=FF0000\n{}\n",
+                line(&mine())
+            ),
             "the old saved look is replaced, the factory one never written"
         );
     }
 
     #[test]
     fn an_unknown_or_broken_field_keeps_the_default_value() {
-        let style = parse_line("A\tcolor=zz\tweight=bold\tsize=huge\tnew-field=1\toutline=thick").unwrap();
+        let style =
+            parse_line("A\tcolor=zz\tweight=bold\tsize=huge\tnew-field=1\toutline=thick").unwrap();
         let default = factory(SubSize::Medium).remove(0);
         assert_eq!(style.color, default.color);
         assert_eq!(style.bold, default.bold);
@@ -953,18 +1029,34 @@ mod tests {
 
     #[test]
     fn a_factory_name_finds_the_factory_look_and_an_unknown_one_finds_default() {
-        let saved = vec![mine(), SubStyle { name: "classic".into(), ..mine() }];
+        let saved = vec![
+            mine(),
+            SubStyle {
+                name: "classic".into(),
+                ..mine()
+            },
+        ];
         assert_eq!(find(&saved, SubSize::Small, "Meu anime"), mine());
         let classic = find(&saved, SubSize::Small, "classic");
         assert!(classic.is_factory());
-        assert_eq!(classic.size, SubSize::Small, "factory looks follow sub-size");
+        assert_eq!(
+            classic.size,
+            SubSize::Small,
+            "factory looks follow sub-size"
+        );
         assert!(find(&saved, SubSize::Small, "gone").is_plain());
         assert_eq!(all(&saved, SubSize::Medium).len(), 5);
     }
 
     #[test]
     fn plain_text_never_reads_as_ass_markup() {
-        for text in ["{\\p1}m 0 0 l 10 10", "a\\Nb", "c:\\new\\h", "{\\b1}x}", "x\ny"] {
+        for text in [
+            "{\\p1}m 0 0 l 10 10",
+            "a\\Nb",
+            "c:\\new\\h",
+            "{\\b1}x}",
+            "x\ny",
+        ] {
             let packet = format!("0,0,Default,,0,0,0,,{}", event_text(text));
             let spans = rpv_ass::parse_packet(
                 &rpv_core::Packet {
@@ -1006,18 +1098,30 @@ mod tests {
     #[test]
     fn plain_cues_keep_their_events_and_read_orders_across_scenes() {
         let first = plain_as_ass(&[cue(1.0, "um"), cue(1.0, "dois"), cue(5.0, "três")], &[]);
-        let orders: Vec<u32> = first.iter().map(|c| c.ass.as_ref().unwrap().read_order).collect();
+        let orders: Vec<u32> = first
+            .iter()
+            .map(|c| c.ass.as_ref().unwrap().read_order)
+            .collect();
         assert_eq!(orders, [16000, 16001, 80000]);
         assert_eq!(first[0].ass.as_ref().unwrap().start_ms, 1000);
         assert_eq!(first[0].ass.as_ref().unwrap().end_ms, 3000);
         // The window moves on: the cues still loaded are the same events.
-        let second = plain_as_ass(&[cue(1.0, "dois"), cue(5.0, "três"), cue(9.0, "quatro")], &first);
-        assert!(std::sync::Arc::ptr_eq(second[1].ass.as_ref().unwrap(), first[2].ass.as_ref().unwrap()));
+        let second = plain_as_ass(
+            &[cue(1.0, "dois"), cue(5.0, "três"), cue(9.0, "quatro")],
+            &first,
+        );
+        assert!(std::sync::Arc::ptr_eq(
+            second[1].ass.as_ref().unwrap(),
+            first[2].ass.as_ref().unwrap()
+        ));
         // "dois" keeps its read order though "um", before it, is gone.
         assert_eq!(second[0].ass.as_ref().unwrap().read_order, 16001);
         // A new cue on the same start never takes a read order still loaded.
         let third = plain_as_ass(&[cue(1.0, "dois"), cue(1.0, "um de novo")], &second);
-        let orders: Vec<u32> = third.iter().map(|c| c.ass.as_ref().unwrap().read_order).collect();
+        let orders: Vec<u32> = third
+            .iter()
+            .map(|c| c.ass.as_ref().unwrap().read_order)
+            .collect();
         assert_eq!(orders, [16001, 16000]);
     }
 
@@ -1065,12 +1169,24 @@ mod tests {
         let tie = [ass_cue("Sign", "a"), ass_cue("Default", "b")];
         assert_eq!(main_style(&tie).as_deref(), Some("Default"));
         let forced = forced_cues(&cues, "default", &[]);
-        assert!(std::sync::Arc::ptr_eq(forced[0].ass.as_ref().unwrap(), cues[0].ass.as_ref().unwrap()));
-        assert!(!std::sync::Arc::ptr_eq(forced[3].ass.as_ref().unwrap(), cues[3].ass.as_ref().unwrap()));
+        assert!(std::sync::Arc::ptr_eq(
+            forced[0].ass.as_ref().unwrap(),
+            cues[0].ass.as_ref().unwrap()
+        ));
+        assert!(!std::sync::Arc::ptr_eq(
+            forced[3].ass.as_ref().unwrap(),
+            cues[3].ass.as_ref().unwrap()
+        ));
         let again = forced_cues(&cues, "Default", &forced);
-        assert!(std::sync::Arc::ptr_eq(again[3].ass.as_ref().unwrap(), forced[3].ass.as_ref().unwrap()));
+        assert!(std::sync::Arc::ptr_eq(
+            again[3].ass.as_ref().unwrap(),
+            forced[3].ass.as_ref().unwrap()
+        ));
         // Turned on over a scene that was not forced: the tags still go.
-        let tagged = [ass_cue("Default", "{\\c&H0000FF&\\rSign\\t(0,500,\\fs90\\blur2)}fala")];
+        let tagged = [ass_cue(
+            "Default",
+            "{\\c&H0000FF&\\rSign\\t(0,500,\\fs90\\blur2)}fala",
+        )];
         let forced = forced_cues(&tagged, "Default", &tagged);
         let spans = &forced[0].ass.as_ref().unwrap().event.spans;
         let tags: Vec<&rpv_ass::Tag> = spans
@@ -1110,7 +1226,11 @@ mod tests {
             })
             .collect();
         assert_eq!(main.update(Some(2), &song).as_deref(), Some("Main"));
-        assert_eq!(main_style(&song).as_deref(), Some("OP"), "the window alone moves");
+        assert_eq!(
+            main_style(&song).as_deref(),
+            Some("OP"),
+            "the window alone moves"
+        );
         // Another track starts over.
         talk.truncate(1);
         assert_eq!(main.update(Some(3), &song).as_deref(), Some("OP"));
@@ -1120,7 +1240,10 @@ mod tests {
     #[test]
     fn the_copy_of_bokurano_18_follows_each_track() {
         const HEAD: &str = "[Script Info]\nPlayResX: 1280\nPlayResY: 720\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Bokurano,Continuum Bold,53,&H00DED0C8,&H000019FF,&H003E221B,&H00000000,0,0,0,0,100,100,0.5,0,1,3.5,0,2,60,60,33,0\nStyle: Padrão CR,Trebuchet MS,45,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,100,0,0,1,1,1,2,40,40,15,1\nStyle: TS,Arial Rounded MT,60,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,2,0,0,0,1\n[Events]\n";
-        let sign = ass_cue("TS", "{\\bord0\\fs31\\fnArchangelsk\\pos(138.958,530.473)}Animation Work: GONZO");
+        let sign = ass_cue(
+            "TS",
+            "{\\bord0\\fs31\\fnArchangelsk\\pos(138.958,530.473)}Animation Work: GONZO",
+        );
         let english = [
             sign.clone(),
             ass_cue("Bokurano", "When did you decide this?"),
@@ -1129,10 +1252,23 @@ mod tests {
         let english = copy(HEAD, &english, "Bokurano").unwrap();
         // 53 px over 720 is ~80 at 1080: Large; a 3.5 outline is ~5: Thick, navy.
         assert_eq!(
-            (english.family.as_str(), english.size, english.outline, english.outline_color),
-            ("Continuum Bold", SubSize::Large, Outline::Thick, Rgb(0x1B, 0x22, 0x3E))
+            (
+                english.family.as_str(),
+                english.size,
+                english.outline,
+                english.outline_color
+            ),
+            (
+                "Continuum Bold",
+                SubSize::Large,
+                Outline::Thick,
+                Rgb(0x1B, 0x22, 0x3E)
+            )
         );
-        assert_eq!((english.bold, english.color, english.shadow), (false, Rgb(0xC8, 0xD0, 0xDE), Shadow::None));
+        assert_eq!(
+            (english.bold, english.color, english.shadow),
+            (false, Rgb(0xC8, 0xD0, 0xDE), Shadow::None)
+        );
         let portuguese = [
             sign,
             ass_cue("Padrão CR", "Ontem à noite."),
@@ -1164,11 +1300,21 @@ mod tests {
             backdrop: Backdrop::None,
             ..mine()
         };
-        force(&mut script, &Forced { style: "default".into(), look: look.clone() });
+        force(
+            &mut script,
+            &Forced {
+                style: "default".into(),
+                look: look.clone(),
+            },
+        );
         let main = &script.styles[0];
         assert_eq!(main.font_name, "Noto Serif");
         assert_eq!(Rgb::of(main.primary_color), look.color);
-        assert_eq!((main.alignment, main.margin_v), (2, 60), "placement stays the script's");
+        assert_eq!(
+            (main.alignment, main.margin_v),
+            (2, 60),
+            "placement stays the script's"
+        );
         assert_eq!(script.styles[1].font_name, "Arial", "signs keep their look");
         let mut event = ass_cue(
             "Default",
@@ -1221,7 +1367,13 @@ mod tests {
     fn a_half_box_is_drawn_half_seen_behind_the_text() {
         let header = header(SubPosition::Bottom, 16.0 / 9.0);
         let mut script = rpv_ass::parse_script(&header);
-        force(&mut script, &Forced { style: "Default".into(), look: mine() });
+        force(
+            &mut script,
+            &Forced {
+                style: "Default".into(),
+                look: mine(),
+            },
+        );
         let fonts = rpv_assrender::FontSelector::new(&[], &script.fonts);
         let mut renderer = rpv_assrender::Renderer::new(&script, fonts);
         renderer.set_frame_size(1920, 1080, 1920, 1080);
@@ -1239,7 +1391,10 @@ mod tests {
             .iter()
             .find(|i| i.color == 0x1B24_4080)
             .expect("a half-seen box in the outline colour");
-        assert!(backdrop.w > fill.w && backdrop.h > fill.h, "{backdrop:?} around {fill:?}");
+        assert!(
+            backdrop.w > fill.w && backdrop.h > fill.h,
+            "{backdrop:?} around {fill:?}"
+        );
         // Bottom: the text sits a twelfth of the height over the edge.
         assert!((fill.y + fill.h as i32) < 1080 - 80, "{fill:?}");
     }
@@ -1264,7 +1419,11 @@ mod tests {
         let text = rewrite_one(&original, Some("Meu anime"), Some(&renamed));
         assert_eq!(
             text,
-            format!("# mine\n{}\n# not a look\n{}\n", line(&renamed), line(&other))
+            format!(
+                "# mine\n{}\n# not a look\n{}\n",
+                line(&renamed),
+                line(&other)
+            )
         );
         assert_eq!(parse(&text), vec![renamed.clone(), other.clone()]);
         // Taken out, and added at the end of a file that ends without a line break.
@@ -1304,7 +1463,10 @@ mod tests {
             color: Rgb(1, 2, 3),
             ..mine()
         };
-        assert_eq!(put(&path, None, Some(&clash)).unwrap_err().kind(), ErrorKind::AlreadyExists);
+        assert_eq!(
+            put(&path, None, Some(&clash)).unwrap_err().kind(),
+            ErrorKind::AlreadyExists
+        );
         let renamed = SubStyle {
             name: "Outro".into(),
             ..mine()
@@ -1323,7 +1485,11 @@ mod tests {
     #[test]
     fn a_field_shows_and_takes_its_choices() {
         let mut look = mine();
-        assert_eq!(Field::Color.active(&look), SWATCHES.len(), "a copied colour");
+        assert_eq!(
+            Field::Color.active(&look),
+            SWATCHES.len(),
+            "a copied colour"
+        );
         assert_eq!(Field::Weight.active(&look), 1);
         assert_eq!(Field::Italic.active(&look), 1, "Desligado");
         Field::Color.set(&mut look, SWATCHES.len());
@@ -1347,7 +1513,10 @@ mod tests {
     #[test]
     fn a_taken_name_gets_the_next_number() {
         let taken = ["Meu anime", "Meu anime 2"];
-        assert_eq!(unique_name("Meu anime", |n| taken.contains(&n)), "Meu anime 3");
+        assert_eq!(
+            unique_name("Meu anime", |n| taken.contains(&n)),
+            "Meu anime 3"
+        );
         assert_eq!(unique_name(" Outro ", |n| taken.contains(&n)), "Outro");
     }
 }

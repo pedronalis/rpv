@@ -100,6 +100,63 @@ pub fn decide(s: &Situation) -> Choice {
     }
 }
 
+/// Why no restoration network runs on the picture (or not yet), for the stats overlay. Each
+/// give-up carries what its `network off` line says.
+#[derive(Clone, Debug, PartialEq)]
+pub enum NetOff {
+    /// `image-neural=off`.
+    Setting,
+    /// The network files are still being read (the classic picture meanwhile).
+    Loading,
+    /// The plan of the chosen network is being made and measured on its worker.
+    Preparing,
+    /// The file this content needs is missing, not listed or broken.
+    NoModels,
+    Hdr,
+    /// Under `auto`, the content is not known: neither anime nor film.
+    Unknown,
+    /// Film without compression damage (strength 0): nothing to repair.
+    Clean,
+    /// The device has no int8 dot product.
+    NoInt8,
+    /// The network finished late for three frames in a row.
+    Slow,
+    /// One step of the plan costs more than a slice: ms of the step, ms of the slice.
+    StepAboveSlice(f64, f64),
+    /// No cut of the plan fits the draws a frame gets on this screen.
+    TooFewDraws,
+    /// The picture with the network does not fit the memory budget.
+    NoRoom,
+    /// Any other failure: its text.
+    Failed(String),
+}
+
+/// Why [`decide`] chooses no network for `s`; none exactly when it chooses one.
+pub fn decide_off(s: &Situation) -> Option<NetOff> {
+    if decide(s) != Choice::None {
+        return None;
+    }
+    let kind = match s.key {
+        NeuralKey::Off => return Some(NetOff::Setting),
+        NeuralKey::Auto => s.detected,
+        NeuralKey::Anime => Content::Anime,
+        NeuralKey::Film => Content::Film,
+    };
+    Some(if s.hdr {
+        NetOff::Hdr
+    } else if !s.memory_ok {
+        NetOff::NoRoom
+    } else {
+        match kind {
+            Content::Unknown => NetOff::Unknown,
+            Content::Film if s.strength <= 0.0 => NetOff::Clean,
+            // An empty source extent or the content's file missing.
+            _ if s.source.contains(&0) => NetOff::Unknown,
+            _ => NetOff::NoModels,
+        }
+    })
+}
+
 /// The file sits under a folder named "anime" or "animes" (any case).
 pub fn on_anime_shelf(path: &Path) -> bool {
     path.components().any(|c| {
@@ -205,6 +262,48 @@ pub fn effective_mode(s: &Scope) -> Effective {
     } else {
         Effective::Classic(Mode::Camera)
     }
+}
+
+/// Why "all" on anime runs as the camera mode instead of "rife2x", for the stats overlay.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FullOff {
+    Hdr,
+    /// A restoration network runs on this file (image quality wins).
+    Restoration,
+    /// The paired plan was refused for this file: its `rife2x off` reason.
+    Refused(String),
+    /// The paired plan cannot be built: no models directory or no RIFE manifest.
+    Missing(String),
+    /// The file's restoration decision is not final yet, or the plan is being built.
+    Preparing,
+}
+/// Why the mode `paired_mode` applies for `setting` is the camera one in place of "all": none when
+/// the setting is not "all" or the mode applied is not the camera one (only anime gets there,
+/// [`effective_mode`]). `beside`: the file's restoration decision as "rife2x" reads it;
+/// `refused` and `missing`: the paired plan's refusal for this file and why it was not built.
+pub fn full_off(
+    setting: crate::interp::Mode,
+    hdr: bool,
+    applied: Effective,
+    beside: Beside,
+    refused: Option<&str>,
+    missing: Option<&str>,
+) -> Option<FullOff> {
+    use crate::interp::Mode;
+    if setting != Mode::All || applied != Effective::Classic(Mode::Camera) {
+        return None;
+    }
+    Some(if hdr {
+        FullOff::Hdr
+    } else if beside == Beside::Off {
+        FullOff::Restoration
+    } else if let Some(why) = refused {
+        FullOff::Refused(why.into())
+    } else if let Some(why) = missing {
+        FullOff::Missing(why.into())
+    } else {
+        FullOff::Preparing
+    })
 }
 
 /// The content the "rife2x" scope reads: anime on an anime shelf, known when the file opens, even
@@ -358,20 +457,46 @@ pub fn rife2x_wanted(runner: bool, s: &Scope) -> bool {
 }
 
 /// The interpolation that runs beside the file's restoration network (`decided`: the network and
-/// the source extent it was chosen for). The 2x network at 1280x720 misses its frames beside any
-/// interpolation, light included (144 and 165 Hz, 24/11), so image quality wins (Pedro, 19/11) and
-/// the in-between pictures go off; at 640x480 it keeps up beside them, and so does the 1x network
-/// at 1920x1080, and both keep the setting.
-/// shortcut: the cut is the measured 640x480 area, sources between it and 720p were not measured.
+/// the source extent it was chosen for). Image quality wins (Pedro, 19/11): the in-between pictures
+/// go off beside a network that could not keep up with them in this file (`yielded`, filled by
+/// [`late_step`]) and beside no other. "all" beside the 2x network above 640x480 runs as the camera
+/// mode, the lighter one, which that network keeps up with at 1280x720 (166.7 Hz, 01/12).
 pub fn interp_beside(
     decided: Option<(Net, [u32; 2])>,
+    yielded: &[(Net, [u32; 2])],
     mode: crate::interp::Mode,
 ) -> crate::interp::Mode {
+    use crate::interp::Mode;
     match decided {
-        Some((Net::Restore2xAnime, [w, h])) if u64::from(w) * u64::from(h) > 640 * 480 => {
-            crate::interp::Mode::Off
+        Some(plan) if yielded.contains(&plan) => Mode::Off,
+        Some((Net::Restore2xAnime, [w, h]))
+            if mode == Mode::All && u64::from(w) * u64::from(h) > 640 * 480 =>
+        {
+            Mode::Camera
         }
         _ => mode,
+    }
+}
+
+/// What gives way when a network settles late.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LateStep {
+    /// The interpolation goes off beside this network, for the rest of the file.
+    Yield,
+    /// The network is given up for the rest of the file.
+    GiveUp,
+}
+/// The network `plan` settled late while the interpolation `interp` ran: the in-between pictures go
+/// first, the network only when it is late without them too.
+pub fn late_step(
+    plan: (Net, [u32; 2]),
+    yielded: &[(Net, [u32; 2])],
+    interp: crate::interp::Mode,
+) -> LateStep {
+    if interp != crate::interp::Mode::Off && !yielded.contains(&plan) {
+        LateStep::Yield
+    } else {
+        LateStep::GiveUp
     }
 }
 
@@ -550,21 +675,73 @@ pub fn grain_left(
 #[cfg(test)]
 mod tests {
     #[test]
-    fn interp_goes_off_only_beside_the_2x_network_above_480p_area() {
+    fn interp_goes_off_only_beside_the_network_it_yielded_to() {
         use crate::interp::Mode;
-        let two = |w, h| Some((Net::Restore2xAnime, [w, h]));
-        assert_eq!(interp_beside(two(1280, 720), Mode::All), Mode::Off);
-        assert_eq!(interp_beside(two(1280, 720), Mode::Steady), Mode::Off);
-        assert_eq!(interp_beside(two(1024, 576), Mode::Camera), Mode::Off);
-        assert_eq!(interp_beside(two(640, 480), Mode::All), Mode::All);
-        let one = |w, h| Some((Net::Restore1xAnime, [w, h]));
-        assert_eq!(interp_beside(one(1920, 1080), Mode::Camera), Mode::Camera);
-        assert_eq!(interp_beside(one(1280, 720), Mode::All), Mode::All);
-        assert_eq!(interp_beside(None, Mode::All), Mode::All);
+        let two = |w, h| (Net::Restore2xAnime, [w, h]);
+        let one = |w, h| (Net::Restore1xAnime, [w, h]);
+        let beside = |d, mode| interp_beside(Some(d), &[], mode);
+        assert_eq!(beside(two(1280, 720), Mode::All), Mode::Camera);
+        assert_eq!(beside(two(1280, 720), Mode::Steady), Mode::Steady);
+        assert_eq!(beside(two(1024, 576), Mode::Camera), Mode::Camera);
+        assert_eq!(beside(two(640, 480), Mode::All), Mode::All);
+        assert_eq!(beside(one(1920, 1080), Mode::Camera), Mode::Camera);
+        assert_eq!(beside(one(1280, 720), Mode::All), Mode::All);
+        let yielded = [two(1280, 720)];
+        let after = |d, mode| interp_beside(Some(d), &yielded, mode);
+        assert_eq!(after(two(1280, 720), Mode::All), Mode::Off);
+        assert_eq!(after(two(1280, 720), Mode::Steady), Mode::Off);
+        assert_eq!(after(two(1024, 576), Mode::Camera), Mode::Camera);
+        assert_eq!(after(one(1280, 720), Mode::Camera), Mode::Camera);
+        assert_eq!(interp_beside(None, &yielded, Mode::All), Mode::All);
     }
 
     #[test]
-    fn the_anime_shelf_puts_a_film_scanned_file_in_the_rife2x_scope_and_its_film_network_keeps_rife2x_off() {
+    fn a_late_network_takes_the_interpolation_down_before_itself() {
+        use crate::interp::Mode;
+        // The networks a file may run, best first, and what is on screen at each settled lateness.
+        let chain = |nets: &[Net], extent| {
+            let (mut yielded, mut slow) = (Vec::new(), Vec::new());
+            let mut seen = Vec::new();
+            loop {
+                let decided = nets.iter().find(|n| !slow.contains(*n)).copied();
+                let interp = interp_beside(decided.map(|n| (n, extent)), &yielded, Mode::Camera);
+                seen.push((decided, interp));
+                let Some(net) = decided else { return seen };
+                match late_step((net, extent), &yielded, interp) {
+                    LateStep::Yield => yielded.push((net, extent)),
+                    LateStep::GiveUp => slow.push(net),
+                }
+            }
+        };
+        let (two, one) = (Net::Restore2xAnime, Net::Restore1xAnime);
+        assert_eq!(
+            chain(&[two, one], [1280, 720]),
+            [
+                (Some(two), Mode::Camera),
+                (Some(two), Mode::Off),
+                (Some(one), Mode::Camera),
+                (Some(one), Mode::Off),
+                (None, Mode::Camera),
+            ]
+        );
+        assert_eq!(
+            chain(&[one], [1920, 1080]),
+            [
+                (Some(one), Mode::Camera),
+                (Some(one), Mode::Off),
+                (None, Mode::Camera),
+            ]
+        );
+        // The interpolation already off in the settings: nothing to take down first.
+        assert_eq!(
+            late_step((two, [1280, 720]), &[], Mode::Off),
+            LateStep::GiveUp
+        );
+    }
+
+    #[test]
+    fn the_anime_shelf_puts_a_film_scanned_file_in_the_rife2x_scope_and_its_film_network_keeps_rife2x_off()
+     {
         use crate::interp::Mode;
         let scope = |content| Scope {
             setting: Mode::All,
@@ -581,7 +758,11 @@ mod tests {
                 output: [2560, 1440],
                 hdr: false,
                 strength: 1.0,
-                models: Available { restore2x_anime: true, restore1x_anime: true, restore1x_film: true },
+                models: Available {
+                    restore2x_anime: true,
+                    restore1x_anime: true,
+                    restore1x_film: true,
+                },
                 memory_ok: true,
             })
         };
@@ -589,14 +770,18 @@ mod tests {
         // (`decide`: a network or not), as `rife2x_restoration` hands it over, then `beside_step`
         // and `paired_plan`, with a plan held from the previous file (`Aside` drops it).
         let none = Available::default();
-        let all = Available { restore2x_anime: true, restore1x_anime: true, restore1x_film: true };
+        let all = Available {
+            restore2x_anime: true,
+            restore1x_anime: true,
+            restore1x_film: true,
+        };
         let gpu = |c, key, scan: Option<Content>, shelf, drawn, models| {
             let s = scope(c);
             if !rife2x_wanted(true, &s) {
                 return effective_mode(&s);
             }
-            let latched =
-                ContentLatch::default().update(scan.map_or(Content::Unknown, |x| with_shelf(x, shelf)));
+            let latched = ContentLatch::default()
+                .update(scan.map_or(Content::Unknown, |x| with_shelf(x, shelf)));
             let choice = decide(&Situation {
                 key,
                 detected: latched,
@@ -608,42 +793,90 @@ mod tests {
                 memory_ok: true,
             });
             let runs = Some(choice != Choice::None);
-            let beside =
-                rife2x_beside(rife2x_restoration(runs, key, latched, scan.is_some(), drawn, models));
+            let beside = rife2x_beside(rife2x_restoration(
+                runs,
+                key,
+                latched,
+                scan.is_some(),
+                drawn,
+                models,
+            ));
             let held = !matches!(beside_step(beside, false, false), BesideStep::Aside);
-            effective_mode(&Scope { paired: paired_plan(held, false, beside), ..s })
+            effective_mode(&Scope {
+                paired: paired_plan(held, false, beside),
+                ..s
+            })
         };
         let (auto, anime) = (NeuralKey::Auto, Content::Anime);
         // Before this file's decision is final nothing engages: the start screen's draw (no frame
         // of the file), and under `auto` the draws before the scan, whose "no network" is not final.
-        assert_eq!(gpu(anime, NeuralKey::Anime, None, true, false, none), Effective::Classic(Mode::Camera));
-        assert_eq!(gpu(anime, auto, None, true, true, all), Effective::Classic(Mode::Camera));
+        assert_eq!(
+            gpu(anime, NeuralKey::Anime, None, true, false, none),
+            Effective::Classic(Mode::Camera)
+        );
+        assert_eq!(
+            gpu(anime, auto, None, true, true, all),
+            Effective::Classic(Mode::Camera)
+        );
         // No restoration file at all (the owner's setup): final at the first frame, no scan.
         assert_eq!(gpu(anime, auto, None, true, true, none), Effective::Rife2x);
         // Then final: no network file, rife2x; a network, camera.
-        assert_eq!(gpu(anime, auto, Some(Content::Unknown), true, true, none), Effective::Rife2x);
-        assert_eq!(gpu(anime, auto, Some(anime), true, true, all), Effective::Classic(Mode::Camera));
-        assert_eq!(gpu(anime, NeuralKey::Off, None, true, true, all), Effective::Rife2x);
+        assert_eq!(
+            gpu(anime, auto, Some(Content::Unknown), true, true, none),
+            Effective::Rife2x
+        );
+        assert_eq!(
+            gpu(anime, auto, Some(anime), true, true, all),
+            Effective::Classic(Mode::Camera)
+        );
+        assert_eq!(
+            gpu(anime, NeuralKey::Off, None, true, true, all),
+            Effective::Rife2x
+        );
         // Shelf + scan film: rife2x in scope, but the restoration is the film network: camera.
-        let c = rife2x_content(ContentLatch::default().update(with_shelf(Content::Film, true)), true);
+        let c = rife2x_content(
+            ContentLatch::default().update(with_shelf(Content::Film, true)),
+            true,
+        );
         assert_eq!(effective_mode(&scope(c)), Effective::Rife2x);
         assert!(rife2x_outside(&scope(c), true).is_none());
-        assert_eq!(restoration(Content::Film, true), Choice::Restore1x(Content::Film));
-        assert_eq!(gpu(c, auto, Some(Content::Film), true, true, all), Effective::Classic(Mode::Camera));
+        assert_eq!(
+            restoration(Content::Film, true),
+            Choice::Restore1x(Content::Film)
+        );
+        assert_eq!(
+            gpu(c, auto, Some(Content::Film), true, true, all),
+            Effective::Classic(Mode::Camera)
+        );
         // No shelf + scan film: as before, classic "all", with its line.
         let c = rife2x_content(Content::Film, false);
         assert_eq!(effective_mode(&scope(c)), Effective::Classic(Mode::All));
         assert!(rife2x_outside(&scope(c), true).unwrap().contains("film"));
-        assert_eq!(restoration(Content::Film, false), Choice::Restore1x(Content::Film));
+        assert_eq!(
+            restoration(Content::Film, false),
+            Choice::Restore1x(Content::Film)
+        );
         // No shelf + scan anime: rife2x in scope; restoration unchanged, and its anime network
         // keeps rife2x off the same way; without a restoration network rife2x runs.
         let c = rife2x_content(Content::Anime, false);
         assert_eq!(effective_mode(&scope(c)), Effective::Rife2x);
-        assert_eq!(restoration(Content::Anime, false), Choice::Restore1x(Content::Anime));
-        assert_eq!(gpu(c, auto, Some(anime), false, true, all), Effective::Classic(Mode::Camera));
-        assert_eq!(gpu(c, auto, Some(anime), false, true, none), Effective::Rife2x);
+        assert_eq!(
+            restoration(Content::Anime, false),
+            Choice::Restore1x(Content::Anime)
+        );
+        assert_eq!(
+            gpu(c, auto, Some(anime), false, true, all),
+            Effective::Classic(Mode::Camera)
+        );
+        assert_eq!(
+            gpu(c, auto, Some(anime), false, true, none),
+            Effective::Rife2x
+        );
         // On the shelf the scope does not wait for the scan.
-        assert_eq!(effective_mode(&scope(rife2x_content(Content::Unknown, true))), Effective::Rife2x);
+        assert_eq!(
+            effective_mode(&scope(rife2x_content(Content::Unknown, true))),
+            Effective::Rife2x
+        );
     }
 
     #[test]
@@ -652,8 +885,15 @@ mod tests {
         use NeuralKey::{Auto, Film, Off};
         const A: Content = Content::Anime;
         const KA: NeuralKey = NeuralKey::Anime;
-        let all = Available { restore2x_anime: true, restore1x_anime: true, restore1x_film: true };
-        let film_only = Available { restore1x_film: true, ..Available::default() };
+        let all = Available {
+            restore2x_anime: true,
+            restore1x_anime: true,
+            restore1x_film: true,
+        };
+        let film_only = Available {
+            restore1x_film: true,
+            ..Available::default()
+        };
         let r = |runs, key, latched, scanned, drawn| {
             rife2x_restoration(runs, key, latched, scanned, drawn, all)
         };
@@ -663,7 +903,10 @@ mod tests {
         assert_eq!(r(Some(true), KA, A, true, false), None);
         // `auto` before the scan with nothing latched: "no network" may still become one.
         assert_eq!(r(Some(false), Auto, U, false, true), None);
-        assert_eq!(rife2x_restoration(Some(false), Auto, U, false, true, film_only), None);
+        assert_eq!(
+            rife2x_restoration(Some(false), Auto, U, false, true, film_only),
+            None
+        );
         // Final: the scan is over (an answer, an error or a failed spawn alike: the playback side
         // sets `scanned` for each), the content latched, or the setting forces the kind.
         assert_eq!(r(Some(false), Auto, U, true, true), Some(false));
@@ -677,8 +920,14 @@ mod tests {
         let none = Available::default();
         for key in [Off, Auto, KA, Film] {
             for latched in [U, A, F] {
-                assert_eq!(rife2x_restoration(Some(false), key, latched, false, true, none), Some(false));
-                assert_eq!(rife2x_restoration(Some(false), key, latched, false, false, none), None);
+                assert_eq!(
+                    rife2x_restoration(Some(false), key, latched, false, true, none),
+                    Some(false)
+                );
+                assert_eq!(
+                    rife2x_restoration(Some(false), key, latched, false, false, none),
+                    None
+                );
             }
         }
     }
@@ -708,7 +957,13 @@ mod tests {
         };
         // Network wanted, then refused (memory, slow, device): set aside, then allowed again.
         assert_eq!(
-            walk(&[Beside::Wait, Beside::Off, Beside::Off, Beside::Go, Beside::Go]),
+            walk(&[
+                Beside::Wait,
+                Beside::Off,
+                Beside::Off,
+                Beside::Go,
+                Beside::Go
+            ]),
             [Wait, Aside, Again, Go]
         );
         // A network after rife2x went: set aside like before it ran (plan dropped, build
@@ -742,18 +997,50 @@ mod tests {
         // Film, HDR, unknown once the scan is over: it leaves, under any
         // setting (a kept plan and one built here alike).
         for setting in [Mode::All, Mode::Camera, Mode::Steady, Mode::Off] {
-            assert!(kept_plan_leaves(true, &s(setting, Content::Film, false), true));
-            assert!(kept_plan_leaves(true, &s(setting, Content::Anime, true), true));
-            assert!(kept_plan_leaves(true, &s(setting, Content::Unknown, false), true));
+            assert!(kept_plan_leaves(
+                true,
+                &s(setting, Content::Film, false),
+                true
+            ));
+            assert!(kept_plan_leaves(
+                true,
+                &s(setting, Content::Anime, true),
+                true
+            ));
+            assert!(kept_plan_leaves(
+                true,
+                &s(setting, Content::Unknown, false),
+                true
+            ));
         }
         // The setting alone never drops it: an anime file of the scope under another setting.
-        assert!(!kept_plan_leaves(true, &s(Mode::Camera, Content::Anime, false), false));
-        assert!(!kept_plan_leaves(true, &s(Mode::Camera, Content::Anime, false), true));
+        assert!(!kept_plan_leaves(
+            true,
+            &s(Mode::Camera, Content::Anime, false),
+            false
+        ));
+        assert!(!kept_plan_leaves(
+            true,
+            &s(Mode::Camera, Content::Anime, false),
+            true
+        ));
         // Not final yet (the scan is not over), or an anime file of the scope: it stays.
-        assert!(!kept_plan_leaves(true, &s(Mode::All, Content::Unknown, false), false));
-        assert!(!kept_plan_leaves(true, &s(Mode::All, Content::Anime, false), true));
+        assert!(!kept_plan_leaves(
+            true,
+            &s(Mode::All, Content::Unknown, false),
+            false
+        ));
+        assert!(!kept_plan_leaves(
+            true,
+            &s(Mode::All, Content::Anime, false),
+            true
+        ));
         // Nothing held: nothing.
-        assert!(!kept_plan_leaves(false, &s(Mode::All, Content::Film, false), true));
+        assert!(!kept_plan_leaves(
+            false,
+            &s(Mode::All, Content::Film, false),
+            true
+        ));
     }
 
     #[test]
@@ -777,17 +1064,35 @@ mod tests {
             with(&|s| s.content = Content::Unknown),
             with(&|s| s.hdr = true),
         ] {
-            let ready = Scope { paired: PairedPlan::Ready, ..s };
+            let ready = Scope {
+                paired: PairedPlan::Ready,
+                ..s
+            };
             assert_ne!(effective_mode(&ready), Effective::Rife2x, "{s:?}");
             assert!(rife2x_outside(&s, true).is_some(), "{s:?}");
         }
         assert!(rife2x_outside(&base, true).is_none());
-        assert_eq!(effective_mode(&Scope { paired: PairedPlan::Ready, ..base }), Effective::Rife2x);
+        assert_eq!(
+            effective_mode(&Scope {
+                paired: PairedPlan::Ready,
+                ..base
+            }),
+            Effective::Rife2x
+        );
         // The scan has not answered yet: no verdict, no line.
         assert!(rife2x_outside(&with(&|s| s.content = Content::Unknown), false).is_none());
         assert!(rife2x_outside(&with(&|s| s.content = Content::Film), false).is_some());
         // Another setting is not a refusal.
-        assert!(rife2x_outside(&with(&|s| { s.setting = Mode::Camera; s.content = Content::Film }), true).is_none());
+        assert!(
+            rife2x_outside(
+                &with(&|s| {
+                    s.setting = Mode::Camera;
+                    s.content = Content::Film
+                }),
+                true
+            )
+            .is_none()
+        );
     }
     use super::*;
     const ALL: Available = Available {
@@ -806,6 +1111,163 @@ mod tests {
             models: ALL,
             memory_ok: true,
         }
+    }
+    #[test]
+    fn decide_off_names_a_reason_exactly_when_no_network_is_chosen() {
+        let keys = [
+            NeuralKey::Off,
+            NeuralKey::Auto,
+            NeuralKey::Anime,
+            NeuralKey::Film,
+        ];
+        let contents = [Content::Unknown, Content::Anime, Content::Film];
+        let models = [
+            Available::default(),
+            ALL,
+            Available {
+                restore2x_anime: true,
+                ..Available::default()
+            },
+        ];
+        for key in keys {
+            for detected in contents {
+                for m in models {
+                    for (hdr, memory_ok, strength) in [
+                        (false, true, 0.5),
+                        (true, true, 0.5),
+                        (false, false, 0.5),
+                        (false, true, 0.0),
+                    ] {
+                        for (source, output) in [
+                            ([1280, 720], [2560, 1440]),
+                            ([1920, 1080], [2560, 1440]),
+                            ([0, 0], [2560, 1440]),
+                        ] {
+                            let s = Situation {
+                                key,
+                                detected,
+                                source,
+                                output,
+                                hdr,
+                                strength,
+                                models: m,
+                                memory_ok,
+                            };
+                            assert_eq!(
+                                decide_off(&s).is_some(),
+                                decide(&s) == Choice::None,
+                                "{s:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        let s = situation(NeuralKey::Auto, Content::Anime);
+        assert_eq!(
+            decide_off(&Situation {
+                key: NeuralKey::Off,
+                ..s
+            }),
+            Some(NetOff::Setting)
+        );
+        assert_eq!(decide_off(&Situation { hdr: true, ..s }), Some(NetOff::Hdr));
+        assert_eq!(
+            decide_off(&Situation {
+                memory_ok: false,
+                ..s
+            }),
+            Some(NetOff::NoRoom)
+        );
+        assert_eq!(
+            decide_off(&Situation {
+                detected: Content::Unknown,
+                ..s
+            }),
+            Some(NetOff::Unknown)
+        );
+        let film = situation(NeuralKey::Film, Content::Unknown);
+        assert_eq!(
+            decide_off(&Situation {
+                strength: 0.0,
+                ..film
+            }),
+            Some(NetOff::Clean)
+        );
+        let none = Available::default();
+        assert_eq!(
+            decide_off(&Situation { models: none, ..s }),
+            Some(NetOff::NoModels)
+        );
+        assert_eq!(decide_off(&s), None);
+    }
+    #[test]
+    fn full_off_names_why_all_on_anime_runs_as_the_camera_mode() {
+        use crate::interp::Mode;
+        let s = Scope {
+            setting: Mode::All,
+            content: Content::Anime,
+            hdr: false,
+            paired: PairedPlan::Missing,
+        };
+        let camera = Effective::Classic(Mode::Camera);
+        let off = |s: &Scope, applied, beside, refused, missing| {
+            full_off(s.setting, s.hdr, applied, beside, refused, missing)
+        };
+        // Not "all", or "all" as it is: nothing to explain.
+        let other = Scope {
+            setting: Mode::Camera,
+            ..s
+        };
+        assert_eq!(off(&other, camera, Beside::Go, None, None), None);
+        assert_eq!(off(&s, Effective::Rife2x, Beside::Go, None, None), None);
+        let film = Scope {
+            content: Content::Film,
+            ..s
+        };
+        assert_eq!(
+            off(&film, effective_mode(&film), Beside::Go, None, None),
+            None
+        );
+        // Each reason, in the order the scope reads them.
+        let hdr = Scope { hdr: true, ..s };
+        assert_eq!(
+            off(&hdr, effective_mode(&hdr), Beside::Off, Some("x"), None),
+            Some(FullOff::Hdr)
+        );
+        let net = "a restoration network runs on this file";
+        assert_eq!(
+            off(&s, camera, Beside::Off, Some(net), None),
+            Some(FullOff::Restoration)
+        );
+        let late = "it could not keep up with the frames";
+        let refused = Scope {
+            paired: PairedPlan::Refused,
+            ..s
+        };
+        assert_eq!(
+            off(
+                &refused,
+                effective_mode(&refused),
+                Beside::Go,
+                Some(late),
+                None
+            ),
+            Some(FullOff::Refused(late.into()))
+        );
+        let missing = "no rife426.json in /x";
+        assert_eq!(
+            off(&s, camera, Beside::Go, None, Some(missing)),
+            Some(FullOff::Missing(missing.into()))
+        );
+        assert_eq!(
+            off(&s, camera, Beside::Wait, None, None),
+            Some(FullOff::Preparing)
+        );
+        assert_eq!(
+            off(&s, effective_mode(&s), Beside::Go, None, None),
+            Some(FullOff::Preparing)
+        );
     }
     #[test]
     fn the_decision_is_latched_per_file_and_never_flips_back() {
@@ -1182,7 +1644,13 @@ mod effective_tests {
             assert!(rife2x_wanted(true, &s));
         }
         assert!(!rife2x_wanted(true, &Scope { hdr: true, ..s }));
-        assert!(!rife2x_wanted(true, &Scope { content: Content::Film, ..s }));
+        assert!(!rife2x_wanted(
+            true,
+            &Scope {
+                content: Content::Film,
+                ..s
+            }
+        ));
     }
 
     #[test]

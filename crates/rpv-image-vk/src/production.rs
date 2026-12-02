@@ -11,6 +11,10 @@ const COMPRESSION_WORD: usize = 832;
 const GUARD_FLOOR: usize = 296;
 const ANIME_SOURCE_DETAIL: usize = 304;
 const ANIME_COMPRESSION: usize = 305;
+/// Camera-lock sampling shift of the scaler (two floats, scaler input pixels), in the same gap.
+const LOCK_SHIFT: usize = 306;
+/// The shift the separable scaler's tables were drawn for (host only, never read by a stage).
+const LOCK_TABLES: usize = 308;
 const GRAIN_PARAMS: usize = 840;
 const GRAIN_SCRATCH: usize = GRAIN_PARAMS + 180;
 pub(crate) fn parameter_count(extent: [u32; 2]) -> usize {
@@ -174,13 +178,15 @@ pub enum Input<'a> {
     Cpu(&'a [u8]),
     Gpu(SourceViews),
 }
+const GUIDED_CONVERSION: usize = 18;
 /// Compiled compute pipelines and layouts. Preparing them allocates no frame buffers.
 pub struct PreparedShaders {
     owner: Arc<dyn DeviceOwner>,
     settings: crate::graph::Settings,
     descriptor_layout: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
-    pipelines: [vk::Pipeline; 18],
+    /// By mode, then the mode 0 of a picture with guided chroma ([`GUIDED_CONVERSION`]).
+    pipelines: [vk::Pipeline; 19],
 }
 impl PreparedShaders {
     fn empty(owner: Arc<dyn DeviceOwner>, settings: &crate::graph::Settings) -> Self {
@@ -189,7 +195,7 @@ impl PreparedShaders {
             settings: settings.clone(),
             descriptor_layout: vk::DescriptorSetLayout::null(),
             layout: vk::PipelineLayout::null(),
-            pipelines: [vk::Pipeline::null(); 18],
+            pipelines: [vk::Pipeline::null(); 19],
         }
     }
     pub fn new(owner: Arc<dyn DeviceOwner>, settings: &crate::graph::Settings) -> Result<Self> {
@@ -240,19 +246,24 @@ impl PreparedShaders {
                 7 => 1,
                 code => code,
             };
-            let conversion = match transfer {
-                1 => shader!("production-convert-1"),
-                4 => shader!("production-convert-4"),
-                5 => shader!("production-convert-5"),
-                6 => shader!("production-convert-6"),
-                8 => shader!("production-convert-8"),
-                13 => shader!("production-convert-13"),
-                14 => shader!("production-convert-14"),
-                15 => shader!("production-convert-15"),
-                16 => shader!("production-convert-16"),
-                18 => shader!("production-convert-18"),
-                _ => return Err(Error::Invalid("unsupported transfer")),
-            };
+            macro_rules! convert {
+                ($kind:literal; $($t:literal),*) => {
+                    match transfer {
+                        $($t => shader!(concat!("production-convert-", $kind, "-", $t)),)*
+                        _ => return Err(Error::Invalid("unsupported transfer")),
+                    }
+                };
+            }
+            // One shader with the guided chroma and one without compile in parallel. The edge
+            // stage has its own conversion.
+            let mut conversion = Some(convert!("plain"; 1, 4, 5, 6, 8, 13, 14, 15, 16, 18));
+            let mut guided = Some(convert!("guided"; 1, 4, 5, 6, 8, 13, 14, 15, 16, 18));
+            if self.settings.edge {
+                conversion = None;
+            }
+            if self.settings.edge || !self.settings.guides_chroma() {
+                guided = None;
+            }
             let encode = if self.settings.target.bit_depth <= 8 {
                 shader!("production-encode-8")
             } else {
@@ -281,8 +292,7 @@ impl PreparedShaders {
             let neural_post = (self.settings.neural && !self.settings.edge)
                 .then(|| shader!("production-pass-16"));
             let guard = self.settings.guard.then(|| shader!("production-pass-17"));
-            let jobs: Vec<(usize, &[u8])> = [
-                conversion,
+            let passes = [
                 shader!("production-pass-1"),
                 shader!("production-pass-2"),
                 shader!("production-pass-3"),
@@ -296,12 +306,20 @@ impl PreparedShaders {
                 shader!("production-pass-11"),
                 shader!("production-pass-12"),
             ]
-            .into_iter()
-            .map(Some)
-            .chain([edge_luma, edge_convert, neural_pre, neural_post, guard])
-            .enumerate()
-            .filter_map(|(index, bytes)| Some((index, bytes?)))
-            .collect();
+            .map(Some);
+            let jobs: Vec<(usize, &[u8])> = std::iter::once(conversion)
+                .chain(passes)
+                .chain([
+                    edge_luma,
+                    edge_convert,
+                    neural_pre,
+                    neural_post,
+                    guard,
+                    guided,
+                ])
+                .enumerate()
+                .filter_map(|(index, bytes)| Some((index, bytes?)))
+                .collect();
             let layout = self.layout;
             // Neither call synchronizes the device externally, and with VK_NULL_HANDLE as the
             // cache no parameter needs host synchronization: the passes compile in parallel.
@@ -517,12 +535,7 @@ impl Pipeline {
         ]);
         out.params[835] =
             u32::from(out.plan.settings.deband.enabled) | (u32::from(out.plan.settings.clean) << 1);
-        out.params[837] = u32::from(
-            out.plan.settings.chroma_guided
-                && s.subsampling == [1, 1]
-                && matches!(s.depth, 8 | 10)
-                && s.packing != Packing::Gbr,
-        );
+        out.params[837] = u32::from(out.plan.settings.guides_chroma());
         let restore = out.plan.restore_bytes() != 0;
         let db = rpv_image::restore::Deband::for_transfer(out.plan.settings.color.transfer);
         out.params[39..43].copy_from_slice(&[
@@ -560,8 +573,17 @@ impl Pipeline {
         .iter()
         .enumerate()
         {
-            out.params[30 + index] = tables.len() as u32;
+            let start = tables.len();
+            out.params[30 + index] = start as u32;
             tables.extend(crate::graph::filter_table(w, out.plan.settings.antiring)?);
+            // The scaler's tables are redrawn when the camera lock moves the picture.
+            if index >= 2 {
+                let room = start + out.plan.scale_room(index - 2)?;
+                if tables.len() > room {
+                    return Err(Error::Invalid("production filter room"));
+                }
+                tables.resize(room, 0);
+            }
         }
         // Polar kernel knots, siting and tone-domain words; unused words stay zero.
         let plan = &out.plan;
@@ -1154,13 +1176,8 @@ impl Pipeline {
                 || self.denoise_active()
                 || self.guard_active(),
         ) << 2;
-        self.params[837] = u32::from(
-            (active || self.plan.edge())
-                && self.plan.settings.chroma_guided
-                && s.subsampling == [1, 1]
-                && matches!(s.depth, 8 | 10)
-                && s.packing != Packing::Gbr,
-        );
+        self.params[837] =
+            u32::from((active || self.plan.edge()) && self.plan.settings.guides_chroma());
         // Stages run cleanup, contour, noise reducer, guard, deband. The last active one writes
         // region 0 and each earlier one the other region, so two regions serve all five.
         let stages = [
@@ -1655,6 +1672,11 @@ impl Pipeline {
     pub fn sliced_holds(&self, id: u64) -> bool {
         self.sliced.as_ref().is_some_and(|s| s.hold_id == Some(id))
     }
+    /// The next picture recorded is made whole by the 2x network: no output is held (an open or a
+    /// seek).
+    pub fn sliced_makes_whole(&self) -> bool {
+        self.plan.neural_2x() && self.sliced.as_ref().is_some_and(|s| s.hold_id.is_none())
+    }
     /// Forgets the held output (a seek, a resize, a change of the key).
     pub fn sliced_reset(&mut self) {
         if let Some(s) = &mut self.sliced {
@@ -1778,6 +1800,91 @@ impl Pipeline {
         }
         Ok(())
     }
+    /// Update the dither seed (`params[11..=12]`) inline on the GPU command buffer so
+    /// re-encoding a cached or synthesized linear canvas matches a full draw without racing
+    /// prior parameter reads in the same submission.
+    /// # Safety
+    /// `cb` is recording on the compute/graphics queue and `buffers[0]` outlives submission.
+    pub unsafe fn record_dither_id(&mut self, cb: vk::CommandBuffer, id: u64) -> Result<()> {
+        unsafe { self.record_words(cb, 11, [id as u32, (id >> 32) as u32]) }
+    }
+    /// Move the picture by `shift` source pixels inside the scaler (the camera lock), inline on
+    /// the command buffer like [`Self::record_dither_id`]; it holds until the next call. Only the
+    /// scaler moves: subtitles and overlays are drawn after it. `false` when the move asks for an
+    /// axis the scaler does not resample (the picture at its own size there): it stays as drawn.
+    /// # Safety
+    /// Same as [`Self::record_dither_id`].
+    pub unsafe fn record_shift(&mut self, cb: vk::CommandBuffer, shift: [f32; 2]) -> Result<bool> {
+        if !shift.iter().all(|v| v.is_finite()) {
+            return Err(Error::Invalid("lock shift"));
+        }
+        let scaler = self.plan.scaler_source();
+        let visible = self.plan.settings().source.visible;
+        // The scaler samples where the picture comes from: against the move, in its input pixels.
+        // `+ 0.0` turns -0 into 0: no shift keeps the tables drawn for it.
+        let at = |i: usize| (-shift[i] * scaler[i] as f32 / visible[i] as f32 + 0.0).to_bits();
+        let words = [at(0), at(1)];
+        let output = self.plan.settings().output;
+        let moved =
+            self.plan.polar_scale() || (0..2).all(|i| scaler[i] != output[i] || shift[i] == 0.0);
+        unsafe { self.record_words(cb, LOCK_SHIFT, words)? };
+        // The separable scaler takes the move in its weights: redraw both tables when it changes.
+        if self.plan.polar_scale() || self.params[LOCK_TABLES..LOCK_TABLES + 2] == words {
+            return Ok(moved);
+        }
+        let sampling = words.map(|w| f64::from(f32::from_bits(w)));
+        for (i, w) in self.plan.scale_weights(sampling)?.iter().enumerate() {
+            let table = crate::graph::filter_table(w, self.plan.settings.antiring)?;
+            if table.len() > self.plan.scale_room(i)? {
+                return Err(Error::Invalid("lock shift table"));
+            }
+            let start = self.params[32 + i] as u64 * 4;
+            unsafe { self.record_update(cb, 1, start, &bytemap(&table)) };
+        }
+        self.params[LOCK_TABLES..LOCK_TABLES + 2].copy_from_slice(&words);
+        Ok(moved)
+    }
+    /// The command buffer that recorded [`Self::record_shift`] was abandoned: its tables never
+    /// reached the GPU, so the next shift uploads them whatever it is.
+    pub fn forget_shift(&mut self) {
+        // NaN bits: never the words of a finite shift.
+        self.params[LOCK_TABLES..LOCK_TABLES + 2].fill(u32::MAX);
+    }
+    unsafe fn record_words(
+        &mut self,
+        cb: vk::CommandBuffer,
+        at: usize,
+        words: [u32; 2],
+    ) -> Result<()> {
+        self.owner.check()?;
+        self.params[at..at + 2].copy_from_slice(&words);
+        unsafe { self.record_update(cb, 0, (at * 4) as u64, &bytemap(&words)) };
+        Ok(())
+    }
+    /// Writes `bytes` at `offset` of buffer `index` inline on `cb`, between the reads before and
+    /// the compute reads after.
+    unsafe fn record_update(&self, cb: vk::CommandBuffer, index: usize, offset: u64, bytes: &[u8]) {
+        let d = self.owner.device();
+        unsafe {
+            let before = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                .src_access_mask(vk::AccessFlags2::MEMORY_READ)
+                .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)];
+            d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&before));
+            // At most 65536 bytes per update.
+            for (k, chunk) in bytes.chunks(65536).enumerate() {
+                let at = offset + (k * 65536) as u64;
+                d.cmd_update_buffer(cb, self.buffers[index].handle, at, chunk);
+            }
+            let after = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                .dst_access_mask(vk::AccessFlags2::SHADER_STORAGE_READ)];
+            d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&after));
+        }
+    }
     /// Record the final transfer/quantization after target-linear overlays.
     /// # Safety
     /// Same lifetime/command-buffer requirements as `record_video`. The float image
@@ -1883,10 +1990,15 @@ impl Pipeline {
         unsafe {
             let d = self.owner.device();
             memory_barrier(d, cb);
+            let guided = mode == 0 && self.params.get(837).is_some_and(|v| *v != 0);
             d.cmd_bind_pipeline(
                 cb,
                 vk::PipelineBindPoint::COMPUTE,
-                self.shaders.pipelines[mode as usize],
+                self.shaders.pipelines[if guided {
+                    GUIDED_CONVERSION
+                } else {
+                    mode as usize
+                }],
             );
             d.cmd_bind_descriptor_sets(
                 cb,
@@ -2911,6 +3023,23 @@ mod tests {
                 (1..=18).map(vk::Pipeline::from_raw).collect::<Vec<_>>()
             )
         });
+    }
+    #[test]
+    fn a_picture_with_guided_chroma_binds_its_own_conversion() {
+        use ash::vk::Handle;
+        let (_, mut p) = fixture();
+        for (i, slot) in p.shaders.pipelines.iter_mut().enumerate() {
+            *slot = vk::Pipeline::from_raw(i as u64 + 1);
+        }
+        p.params = vec![0; 840];
+        for (guided, bound) in [(1, GUIDED_CONVERSION), (0, 0)] {
+            p.params[837] = guided;
+            BINDS.with(|v| v.borrow_mut().clear());
+            unsafe {
+                p.record_video(vk::CommandBuffer::null()).unwrap();
+            }
+            BINDS.with(|v| assert_eq!(v.borrow()[0], vk::Pipeline::from_raw(bound as u64 + 1)));
+        }
     }
     #[test]
     fn restore_dispatch_precedes_conversion_and_disabled_records_the_legacy_sequence() {

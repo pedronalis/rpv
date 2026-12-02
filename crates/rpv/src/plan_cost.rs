@@ -34,8 +34,10 @@ pub struct Key {
     pub precision: rpv_nn::Precision,
     pub device: String,
     pub driver: u32,
+    /// The shaders the plan runs ([`rpv_nn::SHADERS_DIGEST`]).
+    pub shaders: u64,
     /// The "rife2x" RIFE plan, cut by its own slice budget: its entry is another file. An unpaired
-    /// key's digest is the one of before the field.
+    /// key's digest carries no mark.
     pub paired: bool,
 }
 impl Key {
@@ -49,6 +51,7 @@ impl Key {
             rpv_nn::Precision::Int8 => 1,
         });
         bytes.extend(self.driver.to_le_bytes());
+        bytes.extend(self.shaders.to_le_bytes());
         bytes.extend(self.device.as_bytes());
         if self.paired {
             // 0xFF never occurs in the UTF-8 device name: no unpaired key ends this way.
@@ -262,6 +265,7 @@ mod tests {
             precision: rpv_nn::Precision::Int8,
             device: "NVIDIA GeForce RTX 3080 Ti".into(),
             driver: 0x1234_5678,
+            shaders: 9,
             paired: false,
         }
     }
@@ -290,6 +294,19 @@ mod tests {
         cache.save(&key(), &other).unwrap();
         assert_eq!(cache.load(&key()), Some(other));
         assert_eq!(fs::read_dir(&d).unwrap().count(), 1);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn an_entry_of_other_shaders_is_not_read() {
+        let d = dir("shaders");
+        let cache = Cache::new(d.clone());
+        cache.save(&key(), &entry()).unwrap();
+        let updated = Key {
+            shaders: key().shaders + 1,
+            ..key()
+        };
+        assert_eq!(cache.load(&updated), None);
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -482,7 +499,10 @@ mod tests {
         let cost = paired_costs(Some(&pair), 2, 3.0, || measure(vec![1.0, 3.5])).unwrap();
         assert_eq!(cost.steps, vec![1.0, 3.5]);
         assert!(!cost.cached && cost.path.is_none());
-        assert!(pair.0.load(&pair.1).is_none(), "a refusal by cost is not cached");
+        assert!(
+            pair.0.load(&pair.1).is_none(),
+            "a refusal by cost is not cached"
+        );
         // The next file measures again; this time it passes and is stored.
         let cost = paired_costs(Some(&pair), 2, 3.0, || measure(vec![1.0, 2.5])).unwrap();
         assert_eq!(cost.steps, vec![1.0, 2.5]);
@@ -520,13 +540,14 @@ mod tests {
             None,
             "a paired entry never serves the unpaired plan"
         );
-        // the unpaired digest is the one of before the field: installed entries stay valid
+        // the unpaired digest has no mark of its own
         let mut bytes = MAGIC.to_vec();
         bytes.extend(unpaired.model);
         bytes.extend(1280u32.to_le_bytes());
         bytes.extend(720u32.to_le_bytes());
         bytes.push(1);
         bytes.extend(unpaired.driver.to_le_bytes());
+        bytes.extend(unpaired.shaders.to_le_bytes());
         bytes.extend(unpaired.device.as_bytes());
         assert_eq!(unpaired.digest(), rpv_nn::sha256(&bytes));
         let _ = std::fs::remove_dir_all(dir("paired"));

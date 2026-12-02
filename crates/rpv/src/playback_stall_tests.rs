@@ -170,6 +170,62 @@ fn buffered_seek_and_track_changes_discard_old_generation_without_deadlock() {
     assert_eq!(media.current.as_ref().unwrap().pts(), 0);
 }
 
+/// The first packet after a seek takes `SLOW_SEEK`, as decoding up to a far keyframe does.
+struct SlowSeek {
+    inner: Box<dyn Demuxer>,
+    seeking: bool,
+}
+const SLOW_SEEK: Duration = Duration::from_millis(400);
+impl Demuxer for SlowSeek {
+    fn streams(&self) -> &[StreamInfo] {
+        self.inner.streams()
+    }
+    fn attachments(&self) -> &[Attachment] {
+        self.inner.attachments()
+    }
+    fn duration(&self) -> Option<Duration> {
+        self.inner.duration()
+    }
+    fn seek(&mut self, time: Duration, mode: SeekMode) -> Result<()> {
+        self.seeking = true;
+        self.inner.seek(time, mode)
+    }
+    fn read_packet(&mut self) -> Result<Option<Packet>> {
+        if std::mem::take(&mut self.seeking) {
+            thread::sleep(SLOW_SEEK);
+        }
+        self.inner.read_packet()
+    }
+}
+
+#[test]
+fn a_slow_seek_lands_on_its_target_and_keeps_the_pause_state() {
+    for buffered in [false, true] {
+        for paused in [false, true] {
+            let mut media = Decoder::open(&fixture()).unwrap();
+            media.audio.pause(paused);
+            media.advance(0.0).unwrap();
+            media.demux = Box::new(SlowSeek {
+                inner: media.demux,
+                seeking: false,
+            });
+            let mut media = Playback::from_decoder(media);
+            if buffered {
+                media.start_buffering().unwrap();
+            }
+            let started = std::time::Instant::now();
+            media.seek(1.0).unwrap();
+            let late = media.audio.clock() - 1.0;
+            assert!(started.elapsed() >= SLOW_SEEK);
+            assert!(
+                (0.0..SLOW_SEEK.as_secs_f64() / 2.0).contains(&late),
+                "buffered={buffered} paused={paused}: the clock passed the target by {late:.3} s"
+            );
+            assert_eq!(media.audio.paused(), paused);
+        }
+    }
+}
+
 #[test]
 fn dropping_buffered_playback_unblocks_a_full_output_queue() {
     let mut media = Playback::open(&fixture()).unwrap();
@@ -249,7 +305,8 @@ fn unchanged_five_thousand_cues_leave_four_frame_slots_available() {
     let (commands, input) = mpsc::channel();
     let (frames_tx, frames_rx) = mpsc::sync_channel(READY);
     let (output, replies) = mpsc::channel();
-    let worker = thread::spawn(move || decode(media, 0, input, frames_tx, output));
+    let worker =
+        thread::spawn(move || decode(media, 0, input, frames_tx, output, Default::default()));
     // Reaching the next read proves that all four initial frames fit without consuming the channel.
     let entered = entered_rx.recv_timeout(Duration::from_secs(5));
     let messages: Vec<_> = replies.try_iter().collect();
@@ -384,7 +441,16 @@ fn captions_advance_with_a_stalled_frame_queue(eof: bool) {
     let (commands_tx, commands_rx) = mpsc::channel();
     let (frames_tx, frames_rx) = mpsc::sync_channel(4);
     let (output_tx, output_rx) = mpsc::channel();
-    let worker = thread::spawn(move || decode(media, 0, commands_rx, frames_tx, output_tx));
+    let worker = thread::spawn(move || {
+        decode(
+            media,
+            0,
+            commands_rx,
+            frames_tx,
+            output_tx,
+            Default::default(),
+        )
+    });
     let mut cue_slot: Option<CueSlot> = None;
     if eof {
         loop {
@@ -445,10 +511,20 @@ fn unread_caption_notifications_do_not_keep_expired_bitmap_snapshots_alive() {
     let (command_tx, command_rx) = mpsc::channel();
     let (frame_tx, frame_rx) = mpsc::sync_channel(4);
     let (output_tx, output_rx) = mpsc::channel();
-    let worker = thread::spawn(move || decode(media, 0, command_rx, frame_tx, output_tx));
+    let worker = thread::spawn(move || {
+        decode(
+            media,
+            0,
+            command_rx,
+            frame_tx,
+            output_tx,
+            Default::default(),
+        )
+    });
     for time in [0.0, 6.0, 8.0, 21.0] {
         clock.reset(time);
-        thread::sleep(Duration::from_millis(30));
+        // Nothing wakes the worker here: it must notice on its own.
+        thread::sleep(PAUSED_REST + Duration::from_millis(30));
     }
     let retained = expired.upgrade().is_some();
     drop(command_tx);
@@ -573,4 +649,100 @@ fn divx3_avi_plays_to_the_end_through_the_media_worker() {
     let last = media.current.as_ref().expect("a presented picture").pts();
     let at = seconds(last, media.time_base);
     assert!((at - 30.0 / 25.0).abs() < 1e-6, "last picture at {at}");
+}
+
+/// How long the worker has had to fill every place and rest: most of the rest is still ahead.
+const SETTLE: Duration = Duration::from_millis(40);
+/// A wake is one scheduling away; a missed one waits the rest out.
+const PROMPT: Duration = Duration::from_millis(40);
+
+fn paused_and_resting(name: &str) -> Playback {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test-data")
+        .join(name);
+    let mut media = Playback::open(&path).unwrap();
+    media.audio.pause(true);
+    media.start_buffering().unwrap();
+    thread::sleep(SETTLE);
+    media
+}
+/// The best of a few tries: a busy machine delays a try, a rest that is not cut short delays all.
+fn best(mut run: impl FnMut() -> Duration) -> Duration {
+    (0..5).map(|_| run()).min().unwrap()
+}
+
+#[test]
+fn a_resting_decoder_answers_a_command_at_once() {
+    let mut media = paused_and_resting("matrix-h264-aac.mkv");
+    let seek = best(|| {
+        thread::sleep(SETTLE);
+        let start = std::time::Instant::now();
+        media.seek(0.0).unwrap();
+        start.elapsed()
+    });
+    assert!(seek < PROMPT, "a seek waited {seek:?}");
+}
+
+#[test]
+fn a_decoder_that_ended_answers_a_command_at_once() {
+    // Without sound, which a paused clock would not let end.
+    let mut media = paused_and_resting("h264.mkv");
+    let seek = best(|| {
+        // No frame left to take: only the command itself can wake the worker.
+        until(|| {
+            media.advance(1e9).unwrap();
+            media.eof
+        });
+        media.advance(1e9).unwrap();
+        media.advance(1e9).unwrap();
+        thread::sleep(SETTLE);
+        let start = std::time::Instant::now();
+        media.seek(0.0).unwrap();
+        start.elapsed()
+    });
+    assert!(seek < PROMPT, "a seek waited {seek:?}");
+}
+
+#[test]
+fn a_resting_decoder_fills_a_taken_place_at_once() {
+    let mut refilled = 0;
+    for _ in 0..5 {
+        let mut media = paused_and_resting("matrix-h264-aac.mkv");
+        // A full channel: taking every frame it holds never reports an empty one.
+        media.advance(0.0).unwrap();
+        let taken = media.pending.len() + usize::from(media.current.is_some());
+        assert_eq!(taken, READY);
+        thread::sleep(PROMPT);
+        let frames = media.worker.as_ref().unwrap().frames.as_ref().unwrap();
+        refilled = refilled.max(frames.try_iter().count());
+    }
+    assert!(refilled > 0, "the freed places stayed empty");
+}
+
+#[test]
+fn a_resting_decoder_is_dropped_at_once() {
+    let close = best(|| {
+        let media = paused_and_resting("matrix-h264-aac.mkv");
+        let start = std::time::Instant::now();
+        drop(media);
+        start.elapsed()
+    });
+    assert!(close < PROMPT, "closing waited {close:?}");
+}
+
+#[test]
+fn a_wake_is_kept_through_the_parks_of_the_decoder_itself() {
+    let rest = Rest::default();
+    rest.wake();
+    // What a software decoder does between the wake and the rest.
+    thread::scope(|s| {
+        s.spawn(|| thread::sleep(Duration::from_millis(5)));
+    });
+    let start = std::time::Instant::now();
+    rest.sleep(Duration::from_secs(5));
+    assert!(start.elapsed() < Duration::from_secs(1));
+    // And it is used up: the next rest lasts.
+    let start = std::time::Instant::now();
+    rest.sleep(Duration::from_millis(20));
+    assert!(start.elapsed() >= Duration::from_millis(20));
 }

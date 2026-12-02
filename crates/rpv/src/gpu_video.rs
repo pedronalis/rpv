@@ -15,6 +15,8 @@ pub(super) struct VideoGpu {
     image: vk::Image,
     memory: vk::DeviceMemory,
     pipeline: vk::Pipeline,
+    /// Draws the picture moved by the camera lock (`video.wgsl`, `scaled`).
+    scaled: vk::Pipeline,
     layout: vk::PipelineLayout,
     descriptor_layout: vk::DescriptorSetLayout,
     pool: vk::DescriptorPool,
@@ -41,11 +43,23 @@ struct Composition {
     extent: vk::Extent2D,
     format: vk::Format,
     visible: Option<bool>,
+    /// The lock shift it was drawn with.
+    shift: Option<[f32; 2]>,
+    /// The picture moved by the camera lock, drawn at the display rectangle before its 1:1 blit
+    /// (a blit moves only by whole pixels).
+    shifted: Option<Shifted>,
+}
+struct Shifted {
+    buffer: Buffer,
+    image: vk::Image,
+    memory: vk::DeviceMemory,
 }
 
 fn needs_composition(new_frame: bool, dirty: bool, visible: bool, cached: Option<bool>) -> bool {
     new_frame || dirty || cached != Some(visible)
 }
+/// The `scaled` pipeline's push constants after the conversion's twelve words.
+const PARAMS: usize = 16;
 
 impl Gpu {
     fn create_composition(&self) -> Res<Composition> {
@@ -117,6 +131,8 @@ impl Gpu {
                 extent,
                 format,
                 visible: None,
+                shift: None,
+                shifted: None,
             })
         }
     }
@@ -126,7 +142,96 @@ impl Gpu {
             self.device.destroy_image_view(c.view, None);
             self.device.destroy_image(c.image, None);
             self.device.free_memory(c.memory, None);
+            if let Some(s) = c.shifted {
+                self.device.destroy_image(s.image, None);
+                self.device.free_memory(s.memory, None);
+                self.device.destroy_buffer(s.buffer.handle, None);
+                self.device.free_memory(s.buffer.memory, None);
+            }
         }
+    }
+    /// A device image of 8-bit BGRA pictures that transfers copy into and blit from.
+    fn transfer_image(&self, width: u32, height: u32) -> Res<(vk::Image, vk::DeviceMemory)> {
+        unsafe {
+            let image = self.device.create_image(
+                &vk::ImageCreateInfo::default()
+                    .image_type(vk::ImageType::TYPE_2D)
+                    .format(vk::Format::B8G8R8A8_UNORM)
+                    .extent(vk::Extent3D {
+                        width,
+                        height,
+                        depth: 1,
+                    })
+                    .mip_levels(1)
+                    .array_layers(1)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .tiling(vk::ImageTiling::OPTIMAL)
+                    .usage(vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST)
+                    .sharing_mode(vk::SharingMode::EXCLUSIVE),
+                None,
+            )?;
+            let req = self.device.get_image_memory_requirements(image);
+            let memory = self
+                .memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
+                .and_then(|kind| {
+                    Ok(self.device.allocate_memory(
+                        &vk::MemoryAllocateInfo::default()
+                            .allocation_size(req.size)
+                            .memory_type_index(kind),
+                        None,
+                    )?)
+                });
+            let memory = match memory {
+                Ok(memory) => memory,
+                Err(e) => {
+                    self.device.destroy_image(image, None);
+                    return Err(e);
+                }
+            };
+            if let Err(e) = self.device.bind_image_memory(image, memory, 0) {
+                self.device.destroy_image(image, None);
+                self.device.free_memory(memory, None);
+                return Err(e.into());
+            }
+            Ok((image, memory))
+        }
+    }
+    /// The composition's room for the picture moved by the camera lock, bound as `scaled_pixels`.
+    fn create_shifted(&self, v: &VideoGpu, extent: vk::Extent2D) -> Res<Shifted> {
+        let size = u64::from(extent.width) * u64::from(extent.height) * 4;
+        let buffer = self.buffer_in(
+            size,
+            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+        )?;
+        let (image, memory) = match self.transfer_image(extent.width, extent.height) {
+            Ok(made) => made,
+            Err(e) => unsafe {
+                self.device.destroy_buffer(buffer.handle, None);
+                self.device.free_memory(buffer.memory, None);
+                return Err(e);
+            },
+        };
+        let info = [vk::DescriptorBufferInfo {
+            buffer: buffer.handle,
+            offset: 0,
+            range: size,
+        }];
+        unsafe {
+            self.device.update_descriptor_sets(
+                &[vk::WriteDescriptorSet::default()
+                    .dst_set(v.set)
+                    .dst_binding(4)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(&info)],
+                &[],
+            );
+        }
+        Ok(Shifted {
+            buffer,
+            image,
+            memory,
+        })
     }
     pub(super) fn memory_type(&self, bits: u32, flags: vk::MemoryPropertyFlags) -> Res<u32> {
         let props = unsafe {
@@ -169,39 +274,12 @@ impl Gpu {
                 vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC,
                 vk::MemoryPropertyFlags::DEVICE_LOCAL,
             )?;
-            let image = self.device.create_image(
-                &vk::ImageCreateInfo::default()
-                    .image_type(vk::ImageType::TYPE_2D)
-                    .format(vk::Format::B8G8R8A8_UNORM)
-                    .extent(vk::Extent3D {
-                        width,
-                        height,
-                        depth: 1,
-                    })
-                    .mip_levels(1)
-                    .array_layers(1)
-                    .samples(vk::SampleCountFlags::TYPE_1)
-                    .tiling(vk::ImageTiling::OPTIMAL)
-                    .usage(vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST)
-                    .sharing_mode(vk::SharingMode::EXCLUSIVE),
-                None,
-            )?;
-            let req = self.device.get_image_memory_requirements(image);
-            let memory = self.device.allocate_memory(
-                &vk::MemoryAllocateInfo::default()
-                    .allocation_size(req.size)
-                    .memory_type_index(self.memory_type(
-                        req.memory_type_bits,
-                        vk::MemoryPropertyFlags::DEVICE_LOCAL,
-                    )?),
-                None,
-            )?;
-            self.device.bind_image_memory(image, memory, 0)?;
-            let bindings: Vec<_> = (0..4)
+            let (image, memory) = self.transfer_image(width, height)?;
+            let bindings: Vec<_> = (0..5)
                 .map(|i| {
                     vk::DescriptorSetLayoutBinding::default()
                         .binding(i)
-                        .descriptor_type(if i == 3 {
+                        .descriptor_type(if i >= 3 {
                             vk::DescriptorType::STORAGE_BUFFER
                         } else {
                             vk::DescriptorType::SAMPLED_IMAGE
@@ -217,7 +295,7 @@ impl Gpu {
             let layouts = [descriptor_layout];
             let ranges = [vk::PushConstantRange::default()
                 .stage_flags(vk::ShaderStageFlags::COMPUTE)
-                .size(48)];
+                .size(PARAMS as u32 * 4)];
             let layout = self.device.create_pipeline_layout(
                 &vk::PipelineLayoutCreateInfo::default()
                     .set_layouts(&layouts)
@@ -228,27 +306,39 @@ impl Gpu {
                 env!("OUT_DIR"),
                 "/video.spv"
             ))))?;
+            let scaled_words = ash::util::read_spv(&mut std::io::Cursor::new(include_bytes!(
+                concat!(env!("OUT_DIR"), "/video-scaled.spv")
+            )))?;
             let shader = self
                 .device
                 .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)?;
-            let result = self.device.create_compute_pipelines(
-                vk::PipelineCache::null(),
-                &[vk::ComputePipelineCreateInfo::default()
+            let scaled_shader = self.device.create_shader_module(
+                &vk::ShaderModuleCreateInfo::default().code(&scaled_words),
+                None,
+            )?;
+            let stage = |module, name| {
+                vk::ComputePipelineCreateInfo::default()
                     .stage(
                         vk::PipelineShaderStageCreateInfo::default()
                             .stage(vk::ShaderStageFlags::COMPUTE)
-                            .module(shader)
-                            .name(c"main"),
+                            .module(module)
+                            .name(name),
                     )
-                    .layout(layout)],
+                    .layout(layout)
+            };
+            let result = self.device.create_compute_pipelines(
+                vk::PipelineCache::null(),
+                &[stage(shader, c"main"), stage(scaled_shader, c"scaled")],
                 None,
             );
             self.device.destroy_shader_module(shader, None);
-            let pipeline = result.map_err(|(_, e)| e)?[0];
+            self.device.destroy_shader_module(scaled_shader, None);
+            let pipelines = result.map_err(|(_, e)| e)?;
+            let (pipeline, scaled) = (pipelines[0], pipelines[1]);
             let sizes = [
                 vk::DescriptorPoolSize {
                     ty: vk::DescriptorType::STORAGE_BUFFER,
-                    descriptor_count: 1,
+                    descriptor_count: 2,
                 },
                 vk::DescriptorPoolSize {
                     ty: vk::DescriptorType::SAMPLED_IMAGE,
@@ -287,6 +377,7 @@ impl Gpu {
                 image,
                 memory,
                 pipeline,
+                scaled,
                 layout,
                 descriptor_layout,
                 pool,
@@ -379,8 +470,26 @@ impl Gpu {
         overlay: Option<&[u32]>,
         allow_gentle_cleanup: bool,
     ) -> Res<Vec<Row>> {
+        self.draw_video_with_synth(frame, None, overlay, allow_gentle_cleanup)
+    }
+
+    pub fn draw_video_with_synth(
+        &mut self,
+        frame: &Frame,
+        synth: Option<(&rpv::interp::CanvasSynth, &mut rpv_vkvideo::Motion)>,
+        overlay: Option<&[u32]>,
+        allow_gentle_cleanup: bool,
+    ) -> Res<Vec<Row>> {
+        let hold = std::mem::take(&mut self.hold_still);
+        self.still = false;
         if self.quality_enabled {
-            return self.draw_quality(frame, overlay, allow_gentle_cleanup);
+            let drawn = self.draw_quality(frame, synth, overlay, allow_gentle_cleanup, hold);
+            if drawn.is_err()
+                && let Some(q) = self.quality.as_mut()
+            {
+                q.pipeline.forget_shift();
+            }
+            return drawn;
         }
         // Retained leases, descriptors and uploads can change only after all graphics readers finish.
         unsafe {
@@ -419,18 +528,27 @@ impl Gpu {
             let composition = self.create_composition()?;
             self.video.as_mut().unwrap().composition = Some(composition);
         }
-        let compose = needs_composition(
-            upload,
-            self.overlay_dirty,
-            overlay.is_some(),
+        let v = self.video.as_ref().unwrap();
+        let c = v.composition.as_ref().unwrap();
+        if self.lock_shift.is_some() && c.shifted.is_none() {
+            let shifted = self.create_shifted(v, c.extent)?;
             self.video
-                .as_ref()
+                .as_mut()
                 .unwrap()
                 .composition
-                .as_ref()
+                .as_mut()
                 .unwrap()
-                .visible,
-        );
+                .shifted = Some(shifted);
+        }
+        let c = self.video.as_ref().unwrap().composition.as_ref().unwrap();
+        let compose = needs_composition(upload, self.overlay_dirty, overlay.is_some(), c.visible)
+            || c.shift != self.lock_shift;
+        // Held and unchanged: the screen already shows this picture.
+        if hold && !upload && !compose && !self.must_present && !self.paired_engaged() {
+            self.still = true;
+            self.missed.hold(self.present_id + 1);
+            return Ok(vec![]);
+        }
         let cpu = if upload {
             match frame {
                 Frame::Cpu(f) => Some(Upload::new(f)?),
@@ -507,6 +625,10 @@ impl Gpu {
             crop[1],
             top,
             0,
+            0,
+            0,
+            0,
+            0,
         ];
         if upload {
             let v = self.video.as_mut().unwrap();
@@ -582,7 +704,16 @@ impl Gpu {
             )?;
             self.record_subtitle_uploads(cb);
             if let Some(profile) = &mut self.profile {
-                profile.begin(&self.device, cb, f, self.present_id + 1, upload);
+                // Its uploads wait at the stage the swapchain wait holds: no picture cost here.
+                profile.begin(
+                    &self.device,
+                    cb,
+                    f,
+                    self.present_id + 1,
+                    upload,
+                    false,
+                    compose,
+                );
             }
             if let Some(u) = &cpu {
                 let p = v.upload.as_ref().unwrap();
@@ -657,7 +788,7 @@ impl Gpu {
                     v.layout,
                     vk::ShaderStageFlags::COMPUTE,
                     0,
-                    std::slice::from_raw_parts(params.as_ptr().cast::<u8>(), 48),
+                    std::slice::from_raw_parts(params.as_ptr().cast::<u8>(), PARAMS * 4),
                 );
                 self.device
                     .cmd_dispatch(cb, width.div_ceil(8), height.div_ceil(8), 1);
@@ -771,13 +902,29 @@ impl Gpu {
                 // Source stays the stored pixels; only the destination takes the shape.
                 let [x, y, w, h] =
                     rpv::display_shape::rect([e.width, e.height], [width, height], shape);
+                // The camera lock moves the picture by a fraction of a pixel: drawn at the
+                // rectangle by the same bilinear filter, then blitted 1:1.
+                let (source, size, filter) = match (self.lock_shift, cached.shifted.as_ref()) {
+                    (Some(shift), Some(moved)) => {
+                        let mut words = params;
+                        words[12..].copy_from_slice(&[
+                            w as u32,
+                            h as u32,
+                            (-shift[0]).to_bits(),
+                            (-shift[1]).to_bits(),
+                        ]);
+                        self.draw_shifted(cb, v, moved, &words);
+                        (moved.image, [w, h], vk::Filter::NEAREST)
+                    }
+                    _ => (v.image, [width as i32, height as i32], vk::Filter::LINEAR),
+                };
                 let blit = [vk::ImageBlit::default()
                     .src_subresource(layers)
                     .src_offsets([
                         vk::Offset3D::default(),
                         vk::Offset3D {
-                            x: width as i32,
-                            y: height as i32,
+                            x: size[0],
+                            y: size[1],
                             z: 1,
                         },
                     ])
@@ -792,12 +939,12 @@ impl Gpu {
                     ])];
                 self.device.cmd_blit_image(
                     cb,
-                    v.image,
+                    source,
                     vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                     cached.image,
                     vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                     &blit,
-                    vk::Filter::LINEAR,
+                    filter,
                 );
             }
             if let Some(profile) = &self.profile {
@@ -889,16 +1036,101 @@ impl Gpu {
                 self.fences[f],
             )?;
         }
-        self.video
-            .as_mut()
-            .unwrap()
-            .composition
-            .as_mut()
-            .unwrap()
-            .visible = Some(overlay.is_some());
+        let c = self.video.as_mut().unwrap().composition.as_mut().unwrap();
+        c.visible = Some(overlay.is_some());
+        c.shift = self.lock_shift;
         self.video_pts = Some(pts);
         self.frame = (f + 1) % FRAMES_IN_FLIGHT;
         self.present(index)
+    }
+    /// Records the `scaled` pass into `moved`'s image (TRANSFER_SRC_OPTIMAL afterwards).
+    unsafe fn draw_shifted(
+        &self,
+        cb: vk::CommandBuffer,
+        v: &VideoGpu,
+        moved: &Shifted,
+        words: &[u32; PARAMS],
+    ) {
+        let d = &self.device;
+        unsafe {
+            let memory = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                .dst_access_mask(vk::AccessFlags2::SHADER_STORAGE_READ)];
+            d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&memory));
+            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, v.scaled);
+            d.cmd_bind_descriptor_sets(
+                cb,
+                vk::PipelineBindPoint::COMPUTE,
+                v.layout,
+                0,
+                &[v.set],
+                &[],
+            );
+            d.cmd_push_constants(
+                cb,
+                v.layout,
+                vk::ShaderStageFlags::COMPUTE,
+                0,
+                std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), PARAMS * 4),
+            );
+            d.cmd_dispatch(cb, words[12].div_ceil(8), words[13].div_ceil(8), 1);
+            let memory = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)];
+            d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&memory));
+            barrier(
+                d,
+                cb,
+                moved.image,
+                (
+                    vk::ImageLayout::UNDEFINED,
+                    vk::PipelineStageFlags2::NONE,
+                    vk::AccessFlags2::NONE,
+                ),
+                (
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    vk::PipelineStageFlags2::TRANSFER,
+                    vk::AccessFlags2::TRANSFER_WRITE,
+                ),
+            );
+            let copy = [vk::BufferImageCopy::default()
+                .image_subresource(
+                    vk::ImageSubresourceLayers::default()
+                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .layer_count(1),
+                )
+                .image_extent(vk::Extent3D {
+                    width: words[12],
+                    height: words[13],
+                    depth: 1,
+                })];
+            d.cmd_copy_buffer_to_image(
+                cb,
+                moved.buffer.handle,
+                moved.image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &copy,
+            );
+            barrier(
+                d,
+                cb,
+                moved.image,
+                (
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    vk::PipelineStageFlags2::TRANSFER,
+                    vk::AccessFlags2::TRANSFER_WRITE,
+                ),
+                (
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    vk::PipelineStageFlags2::TRANSFER,
+                    vk::AccessFlags2::TRANSFER_READ,
+                ),
+            );
+        }
     }
     pub fn dump_video(&self, path: &std::path::Path) -> Res<()> {
         let (size, source_buffer, source_image) =
@@ -1038,6 +1270,7 @@ impl Gpu {
             }
             unsafe {
                 self.device.destroy_pipeline(v.pipeline, None);
+                self.device.destroy_pipeline(v.scaled, None);
                 self.device.destroy_pipeline_layout(v.layout, None);
                 self.device.destroy_descriptor_pool(v.pool, None);
                 self.device

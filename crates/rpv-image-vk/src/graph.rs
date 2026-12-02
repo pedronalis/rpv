@@ -53,6 +53,16 @@ pub struct Settings {
     pub chroma_guided: bool,
     pub measure_peak: bool,
 }
+impl Settings {
+    /// The guided chroma is set and the source can have it; a picture turns it on.
+    pub(crate) fn guides_chroma(&self) -> bool {
+        let s = &self.source;
+        self.chroma_guided
+            && s.subsampling == [1, 1]
+            && matches!(s.depth, 8 | 10)
+            && s.packing != Packing::Gbr
+    }
+}
 #[derive(Debug)]
 pub struct Plan {
     pub(crate) settings: Settings,
@@ -75,7 +85,43 @@ pub struct Plan {
     /// Size of the picture the scaler reads: the visible source, doubled by the edge stage.
     pub(crate) scaler_source: [u32; 2],
 }
+/// The separable filter that takes `src` samples to `dst`.
+fn scale_filter(filter: Filter, src: u32, dst: u32) -> Filter {
+    if dst < src {
+        Filter::Lanczos3
+    } else {
+        filter.separable()
+    }
+}
+/// Words of a [`filter_table`] of the scaler from `src` to `dst` samples, whatever its offset.
+fn scale_room(filter: Filter, src: u32, dst: u32) -> Result<usize> {
+    let taps = rpv_image::filter::taps_bound(scale_filter(filter, src, dst), src, dst)
+        .map_err(|_| Error::Invalid("production filter"))?;
+    Ok(2 * (8 + 4 * dst as usize + 2 * taps * dst as usize))
+}
 impl Plan {
+    /// The separable scaler's weights with its sampling moved by `shift` input pixels.
+    pub(crate) fn scale_weights(&self, shift: [f64; 2]) -> Result<[rpv_image::filter::Weights; 2]> {
+        let (v, dst) = (self.scaler_source, self.settings.output);
+        let axis = |i: usize| {
+            rpv_image::filter::weights(
+                scale_filter(self.settings.filter, v[i], dst[i]),
+                v[i],
+                dst[i],
+                shift[i],
+            )
+            .map_err(|_| Error::Invalid("production filter"))
+        };
+        Ok([axis(0)?, axis(1)?])
+    }
+    /// Words kept for the separable scaler's table on axis `i`.
+    pub(crate) fn scale_room(&self, i: usize) -> Result<usize> {
+        scale_room(
+            self.settings.filter,
+            self.scaler_source[i],
+            self.settings.output[i],
+        )
+    }
     pub fn settings(&self) -> &Settings {
         &self.settings
     }
@@ -221,13 +267,7 @@ impl Plan {
             rpv_image::filter::weights(filter, n, target, offset)
                 .map_err(|_| Error::Invalid("production filter"))
         };
-        let filter = |src, dst| {
-            if dst < src {
-                Filter::Lanczos3
-            } else {
-                settings.filter.separable()
-            }
-        };
+        let filter = |src, dst| scale_filter(settings.filter, src, dst);
         let scale_x = weights(filter(v[0], dst[0]), v[0], dst[0], 0.0)?;
         let scale_y = weights(filter(v[1], dst[1]), v[1], dst[1], 0.0)?;
         let location = settings
@@ -305,6 +345,13 @@ impl Plan {
             * if settings.target.bit_depth <= 8 { 4 } else { 8 };
         let table_bytes: [usize; 4] = [&chroma_x, &chroma_y, &scale_x, &scale_y]
             .map(|w| w.rows.len() * 16 + w.rows.iter().map(|r| r.taps.len() * 8).sum::<usize>());
+        // The scaler's tables keep room for the camera lock's offsets (`Plan::scale_weights`).
+        let table_bytes = [
+            table_bytes[0],
+            table_bytes[1],
+            scale_room(settings.filter, v[0], dst[0])? * 2,
+            scale_room(settings.filter, v[1], dst[1])? * 2,
+        ];
         let parameter_bytes = crate::production::parameter_count(s.extent) * 4
             + 256 * 4
             + 64 * 4
@@ -483,6 +530,36 @@ pub(crate) mod tests {
             neural: false,
             chroma_guided: false,
             measure_peak: false,
+        }
+    }
+    #[test]
+    fn shifted_scale_tables_fit_the_room_kept_for_them() {
+        // The edge stage doubles the input: 3840 -> 2560 is a 1080p picture on a 1440p screen.
+        for (src, dst) in [
+            (3840, 2560),
+            (3840, 1440),
+            (2160, 1440),
+            (1920, 2560),
+            (96, 128),
+        ] {
+            for filter in [
+                Filter::Bilinear,
+                Filter::CatmullRom,
+                Filter::Lanczos3,
+                Filter::PolarCubic,
+            ] {
+                let room = scale_room(filter, src, dst).unwrap();
+                for shift in [-4.0, -1.75, -0.5, -0.125, 0.0, 0.375, 1.0, 2.5, 4.0] {
+                    let w =
+                        rpv_image::filter::weights(scale_filter(filter, src, dst), src, dst, shift)
+                            .unwrap();
+                    let len = filter_table(&w, 1.0).unwrap().len();
+                    assert!(
+                        len <= room,
+                        "{filter:?} {src}->{dst} shift {shift}: {len} > {room}"
+                    );
+                }
+            }
         }
     }
     #[test]

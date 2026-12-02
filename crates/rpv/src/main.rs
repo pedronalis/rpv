@@ -7,7 +7,7 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, EventLoop};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{Fullscreen, Window, WindowId};
 
@@ -48,6 +48,7 @@ struct Opts {
 impl Opts {
     /// A run a script drives (timing, captures, dumps, test screens): `rpv.conf` does not
     /// steer its picture, decoding or end, and it closes at the end as it always did.
+    /// Whether a script or automated proof env var drives this run.
     fn automated(&self) -> bool {
         self.log_timing.is_some()
             || self.duration.is_some()
@@ -55,6 +56,7 @@ impl Opts {
             || self.ui_test.is_some()
             || self.text_test.is_some()
             || self.test_pattern
+            || std::env::var_os("RPV_PROOF_DUMP").is_some()
     }
 }
 
@@ -258,7 +260,7 @@ fn parse_args_from(args: impl Iterator<Item = String>) -> Result<Opts, String> {
 }
 
 type SubtitleRevision = (
-    (u64, u64, bool, Option<u32>),
+    (u64, u64, bool, Option<u32>, bool),
     [u32; 2],
     [u32; 2],
     Option<[u32; 2]>,
@@ -266,6 +268,45 @@ type SubtitleRevision = (
     Option<rpv::sub_style::SubStyle>,
     rpv::settings::SubPosition,
 );
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProofOsdMode {
+    Flip,
+    Clear,
+    Keep,
+}
+
+struct ProofDump {
+    path: std::path::PathBuf,
+    target_pts_us: i64,
+    mode: ProofOsdMode,
+    /// 0: waiting for target PTS, 1: froze picture with initial OSD, 2: switched/cleared OSD ready to dump.
+    stage: u8,
+    wait_refreshes: u32,
+}
+
+impl ProofDump {
+    fn from_env() -> Option<Self> {
+        let path = std::path::PathBuf::from(std::env::var_os("RPV_PROOF_DUMP")?);
+        let pts_ms = std::env::var("RPV_PROOF_PTS_MS")
+            .ok()
+            .and_then(|s| s.parse::<i64>().ok())
+            .filter(|&v| v >= 0)
+            .unwrap_or(1500);
+        let mode = match std::env::var("RPV_PROOF_OSD_MODE").ok().as_deref() {
+            Some("clear") => ProofOsdMode::Clear,
+            Some("none") => ProofOsdMode::Keep,
+            _ => ProofOsdMode::Flip,
+        };
+        Some(Self {
+            path,
+            target_pts_us: pts_ms.saturating_mul(1000),
+            mode,
+            stage: 0,
+            wait_refreshes: 0,
+        })
+    }
+}
 
 struct App {
     opts: Opts,
@@ -282,6 +323,8 @@ struct App {
     preroll_start_id: u64,
     /// When the first picture of the file was first presented, for the VRR wait.
     preroll_since: Option<Instant>,
+    /// Until when the first picture waits for the fullscreen asked at window creation.
+    settle_until: Option<Instant>,
     /// Whether the panel left its fixed grid since the file opened.
     vrr_seen: rpv::pacing::VrrSeen,
     selection_clock: rpv::selection::SelectionClock,
@@ -301,6 +344,9 @@ struct App {
     vrr_watch: Option<rpv::hypr_vrr::VrrWatch>,
     /// `RPV_INTERP_PROFILE`: what each shown instant got.
     interp_profile: Option<std::io::BufWriter<std::fs::File>>,
+    /// What the stats overlay reads, and its state line last said in the log.
+    stats: rpv::stats::Stats,
+    stats_said: String,
     text_renderer: rpv::overlay::OverlayThread,
     subtitle_worker: rpv::rich_subtitle::SubtitleWorker,
     subtitle_scene: Option<std::sync::Arc<rpv::rich_subtitle::Scene>>,
@@ -360,6 +406,15 @@ struct App {
     /// each, and drops them one event each.
     hovered: Option<Vec<std::path::PathBuf>>,
     error: Option<String>,
+    /// The last frame presented nothing (a held picture, unchanged): when to look again.
+    still_until: Option<Instant>,
+    /// A window event arrived since the last frame.
+    woken: bool,
+    /// The redraw winit delivers next was asked for by the loop; one it did not ask for is an
+    /// expose, which presents even an unchanged picture.
+    asked_redraw: bool,
+    /// `RPV_PROOF_DUMP`: automated OSD-change + byte-exact parity dump on a held picture.
+    proof_dump: Option<ProofDump>,
 }
 
 /// The start screen: the files left unfinished, newest first. Their episode totals and
@@ -437,7 +492,8 @@ impl Home {
 /// Episodes of `episode`'s series in the folder of `path`.
 fn series_total(path: &std::path::Path, episode: &rpv::ui::Episode) -> Option<u32> {
     let files = rpv::controls::siblings(path).ok()?;
-    rpv::ui::episode::total(episode.serie.as_deref()?, &files)
+    // A lone file reads "1", not "1 de 1".
+    rpv::ui::episode::total(episode.serie.as_deref()?, &files).filter(|&n| n > 1)
 }
 
 /// A 16:9 black picture, for the start screen with no file behind it.
@@ -508,8 +564,21 @@ enum Start {
         position: rpv::controls::Position,
         paused: bool,
         subtitles: bool,
+        /// Whether the file beside the video shows, when reopening the same file; `None` opens
+        /// it as a new file does.
+        sidecar: Option<bool>,
     },
     Still(f64),
+}
+
+/// A panel that opened at its own place (below zero: the page of looks at the active one)
+/// stays where it was drawn.
+fn settle_scroll(ui: &mut rpv::ui::UiState, hits: &[rpv::ui::layout::HitRect]) {
+    if ui.scroll < 0.0
+        && let Some(now) = rpv::ui::layout::scroll_shown(hits)
+    {
+        ui.scroll = now;
+    }
 }
 
 /// Touchpad pixels that count as one wheel notch.
@@ -518,6 +587,11 @@ const WHEEL_NOTCH_PX: f64 = 40.0;
 const PANEL_STEP_PX: f32 = 64.0;
 /// Time a present needs from queueing to the compositor under VRR (render and commit).
 const VRR_LEAD_NS: u64 = 1_500_000;
+/// How often a loop holding a still picture looks for a change no window event announces (a
+/// worker's result, a notice running out, a paused seek's frame).
+const STILL_POLL: Duration = Duration::from_millis(50);
+/// The longest the first picture waits for a compositor to grant the fullscreen it was asked.
+const SETTLE_WAIT: Duration = Duration::from_millis(500);
 
 /// What the interface shows of the open file that does not change while it plays.
 struct UiFile {
@@ -527,10 +601,17 @@ struct UiFile {
     file_name: String,
     size: Option<u64>,
     container: Option<&'static str>,
+    /// Languages listed first in the tracks panel, audio then subtitles, fixed while the file
+    /// is open so the lists never reorder under the pointer.
+    prefs: [Vec<String>; 2],
 }
 
 impl UiFile {
-    fn new(path: Option<&std::path::Path>, media: &rpv::playback::Playback) -> Self {
+    fn new(
+        path: Option<&std::path::Path>,
+        media: &rpv::playback::Playback,
+        prefs: rpv::tracks::Preferences,
+    ) -> Self {
         let name = path
             .and_then(|p| p.file_name())
             .map_or(String::new(), |n| n.to_string_lossy().into_owned());
@@ -554,6 +635,10 @@ impl UiFile {
                 .map(|m| m.len()),
             container: path.and_then(rpv::playback::container_name),
             file_name: name,
+            prefs: [
+                [prefs.audio.clone(), prefs.subtitle.clone()].concat(),
+                [prefs.subtitle, prefs.audio].concat(),
+            ],
         }
     }
 }
@@ -602,13 +687,15 @@ fn home_key_action(key: Key<&str>) -> Option<KeyAction> {
 }
 
 /// mpv's keys for what the player does, plus `Tab` (tracks) and `i`/`I` (information). Esc
-/// closes an open panel, then stops a running countdown, before it closes the player.
-fn key_action(key: Key<&str>, panel_open: bool, counting_down: bool) -> Option<KeyAction> {
+/// closes an open panel, then stops a running countdown, before it closes the player. The
+/// arrows scroll a panel, but seek as usual under the stats overlay.
+fn key_action(key: Key<&str>, panel: rpv::ui::Panel, counting_down: bool) -> Option<KeyAction> {
     use KeyAction::*;
+    let panel_open = panel != rpv::ui::Panel::None;
     Some(match key {
         Key::Named(NamedKey::Escape) if panel_open => ClosePanel,
-        Key::Named(NamedKey::ArrowDown) if panel_open => Scroll(1),
-        Key::Named(NamedKey::ArrowUp) if panel_open => Scroll(-1),
+        Key::Named(NamedKey::ArrowDown) if panel.holds_controls() => Scroll(1),
+        Key::Named(NamedKey::ArrowUp) if panel.holds_controls() => Scroll(-1),
         Key::Named(NamedKey::Escape) if counting_down => CancelNext,
         Key::Named(NamedKey::Escape) | Key::Character("q") => Quit,
         Key::Named(NamedKey::Space) | Key::Character("p") => Pause,
@@ -656,6 +743,7 @@ impl App {
             Start::At {
                 paused: self.paused,
                 subtitles: self.playback.as_ref()?.subtitles_visible,
+                sidecar: Some(self.playback.as_ref()?.sidecar_shown),
                 position,
             },
         ))
@@ -780,9 +868,14 @@ impl App {
                     self.fail(el, e);
                 }
             }
+            Action::Sidecar => {
+                if let Err(e) = self.show_sidecar() {
+                    self.fail(el, e);
+                }
+            }
             Action::ClosePanel => self.ui.panel = Panel::None,
             Action::Section(i) => self.ui.open_section(i),
-            Action::Inside | Action::Scroll(_) | Action::ScrollFonts(..) => {}
+            Action::Inside | Action::Scroll(..) | Action::ScrollFonts(..) => {}
             Action::Looks => self.ui.open_looks(LooksPage::Open),
             Action::LooksBack => self.ui.open_looks(LooksPage::Closed),
             Action::Fonts if self.ui.looks == LooksPage::Fonts => {
@@ -796,8 +889,7 @@ impl App {
                         .iter()
                         .map(|a| (a.name.clone(), a.data.clone()))
                         .collect();
-                    let families =
-                        rpv_text::catalog::Catalog::discover(&attached, None).families();
+                    let families = rpv_text::catalog::Catalog::discover(&attached, None).families();
                     eprintln!(
                         "rpv: {} fontes lidas em {:.0} ms",
                         families.len(),
@@ -866,6 +958,7 @@ impl App {
             position: position.clone(),
             paused: false,
             subtitles: true,
+            sidecar: None,
         };
         self.open_from_home(position.path, start);
     }
@@ -959,13 +1052,27 @@ impl App {
         let Some(p) = &mut self.playback else {
             return Ok(());
         };
-        if p.subtitle_index == index && (p.subtitles_visible || index.is_none()) {
+        let same = p.subtitle_index == index;
+        if same && !p.sidecar_shown && (p.subtitles_visible || index.is_none()) {
             return Ok(());
         }
         p.subtitles_visible = true;
-        if p.subtitle_index != index {
+        // Right after opening, the preferred track still decodes under the file beside the
+        // video: going back to it flips the flag alone.
+        p.sidecar_shown = false;
+        if !same {
             p.select_subtitle(index)?;
         }
+        self.log_tracks();
+        Ok(())
+    }
+    /// Shows the subtitle file beside the video.
+    fn show_sidecar(&mut self) -> rpv_core::Result<()> {
+        let Some(p) = &mut self.playback else {
+            return Ok(());
+        };
+        p.subtitles_visible = true;
+        p.show_sidecar()?;
         self.log_tracks();
         Ok(())
     }
@@ -987,11 +1094,15 @@ impl App {
                         )
                     })
             };
-            let subtitle = p.subtitles_visible.then_some(p.subtitle_index).flatten();
+            let subtitle = if p.subtitles_visible && p.sidecar_shown {
+                "arquivo externo".to_owned()
+            } else {
+                name(p.subtitles_visible.then_some(p.subtitle_index).flatten())
+            };
             eprintln!(
                 "rpv: faixas áudio={} legenda={}",
                 name(p.audio_index),
-                name(subtitle)
+                subtitle
             );
         }
     }
@@ -1218,6 +1329,10 @@ impl App {
                 _ => Err(e(error)),
             };
         }
+        let sidecar = match &start {
+            Start::At { sidecar, .. } => *sidecar,
+            _ => None,
+        };
         let (position, paused, subtitles) = match start {
             Start::Saved if self.settings.resume => {
                 match rpv::controls::load_position(&rpv::controls::state_path(), &path) {
@@ -1233,6 +1348,7 @@ impl App {
                 position,
                 paused,
                 subtitles,
+                ..
             } => (Some(position), paused, subtitles),
             Start::Still(instant) => {
                 // A mockup screen: its background frame, still, without subtitles.
@@ -1245,6 +1361,10 @@ impl App {
             eprintln!("rpv: retomada={:.3}", saved.seconds);
         }
         p.subtitles_visible = subtitles;
+        if sidecar == Some(false) && p.sidecar_shown {
+            // The viewer had left the file beside the video for a track or for none.
+            p.sidecar_shown = false;
+        }
         self.text_renderer =
             rpv::overlay::OverlayThread::new(p.demux.attachments(), self.opts.text_font.as_deref());
         self.subtitle_worker = Default::default();
@@ -1263,7 +1383,7 @@ impl App {
             p.no_grain_scan();
         }
         self.playback = Some(p);
-        self.interp.unavailable = false;
+        self.interp.unavailable = None;
         self.selection_clock.reset();
         self.pace.reset();
         self.interp.reset();
@@ -1282,6 +1402,7 @@ impl App {
             g.missed = Default::default();
             self.preroll_start_id = g.present_id + 1;
         }
+        self.stats.reset();
         Ok(())
     }
     /// Opens the file at `at` again, after a change of decoding (`hwdec`) or, with `new_gpu`,
@@ -1357,7 +1478,7 @@ impl App {
                 };
                 let result = if audio {
                     self.select_audio(index)
-                } else if p.subtitles_visible {
+                } else if p.subtitles_visible && !p.sidecar_shown {
                     self.select_subtitle(Some(index))
                 } else {
                     Ok(())
@@ -1375,6 +1496,11 @@ impl App {
             Key::Hwdec | Key::CadenceDedup => Some(false),
             Key::Interp => {
                 self.interp.mode = self.settings.interp;
+                self.interp.reset();
+                return Ok(());
+            }
+            Key::StillLock => {
+                rpv::motion_path::set_lock(self.settings.still_lock);
                 self.interp.reset();
                 return Ok(());
             }
@@ -1491,12 +1617,15 @@ impl App {
     fn free_name(&self, base: &str, except: Option<&str>) -> String {
         let looks = self.looks();
         rpv::sub_style::unique_name(base, |name| {
-            looks.iter().filter(|l| Some(l.name.as_str()) != except).any(|l| {
-                l.name == name
-                    || rpv::ui::UiLang::ALL
-                        .iter()
-                        .any(|&lang| rpv::ui::text::look_name(&l.name, lang) == name)
-            })
+            looks
+                .iter()
+                .filter(|l| Some(l.name.as_str()) != except)
+                .any(|l| {
+                    l.name == name
+                        || rpv::ui::UiLang::ALL
+                            .iter()
+                            .any(|&lang| rpv::ui::text::look_name(&l.name, lang) == name)
+                })
         })
     }
     /// Makes look `name` the one subtitles are drawn in, and writes it to `rpv.conf`.
@@ -1525,14 +1654,20 @@ impl App {
         let path = rpv::sub_style::path();
         let written = rpv::sub_style::put(&path, old, new);
         if let Err(e) = &written {
-            eprintln!("rpv: estilo de legenda não salvo em {}: {e}", path.display());
+            eprintln!(
+                "rpv: estilo de legenda não salvo em {}: {e}",
+                path.display()
+            );
             self.ui.notify(rpv::ui::Notice::NotSaved, Instant::now());
         }
         match rpv::sub_style::load(&path) {
             // Refused or not, the list now shows what the file holds.
             Ok(saved) => self.sub_styles = saved,
             Err(e) => {
-                eprintln!("rpv: estilos de legenda não lidos de {}: {e}", path.display());
+                eprintln!(
+                    "rpv: estilos de legenda não lidos de {}: {e}",
+                    path.display()
+                );
                 if written.is_ok() {
                     // Written but not read back: the list takes the change itself.
                     self.sub_styles.retain(|l| {
@@ -1600,7 +1735,9 @@ impl App {
                 if self.put_look(Some(&active.name), None) {
                     // The one before it in the list as read back.
                     let looks = self.looks();
-                    let previous = looks[at.saturating_sub(1).min(looks.len() - 1)].name.clone();
+                    let previous = looks[at.saturating_sub(1).min(looks.len() - 1)]
+                        .name
+                        .clone();
                     self.activate_look(&previous);
                 }
             }
@@ -1753,6 +1890,18 @@ impl App {
         }
     }
     fn frame(&mut self, el: &ActiveEventLoop) {
+        // Hyprland grants the fullscreen only after the first (black) buffer: a picture drawn
+        // before then is built, seconds on a cold shader cache, for the passing tiled size.
+        if let Some(until) = self.settle_until {
+            let granted = self
+                .window
+                .as_ref()
+                .is_none_or(|w| w.fullscreen().is_some());
+            if !granted && Instant::now() < until {
+                return;
+            }
+            self.settle_until = None;
+        }
         let Some(gpu) = self.gpu.as_mut() else { return };
         let step = (gpu.extent().width / 240).max(1);
         let t0 = Instant::now();
@@ -1810,8 +1959,9 @@ impl App {
         }
         // In-between pictures take every refresh at the screen's top rate (the nearest path,
         // proven in I3); everything else paces exactly when the screen allows it.
-        let building =
-            self.interp.mode.between() && !self.interp.unavailable && gpu.image_quality_enabled();
+        let building = self.interp.mode.between()
+            && self.interp.unavailable.is_none()
+            && gpu.image_quality_enabled();
         let exact = if building {
             None
         } else {
@@ -1854,6 +2004,7 @@ impl App {
             }
         }
         self.pace_screen = None;
+        gpu.still = false;
         let drawn = if let Some(media) = self.playback.as_mut() {
             gpu.set_grain_model(media.grain_model().copied());
             gpu.set_scan_over(media.scan_over());
@@ -1955,10 +2106,11 @@ impl App {
             );
             if let Some(source) = &media.current {
                 let interp_start = Instant::now();
-                let (between, kind) = if !gpu.image_quality_enabled() {
-                    // Off for this device (the fallback): nothing calls `frame` again.
-                    self.interp.release();
-                    (None, rpv::interp::Kind::HoldOff)
+                let (between, canvas_synth, kind) = if !gpu.image_quality_enabled() {
+                    // Off for this device (the fallback): nothing calls `frame` again; the
+                    // camera lock still places the frame.
+                    self.interp.hold(gpu.video_context(), media);
+                    (None, None, rpv::interp::Kind::HoldOff)
                 } else {
                     let ctx = gpu.video_context().cloned();
                     let period = gpu.refresh_period_ns();
@@ -1973,6 +2125,8 @@ impl App {
                             self.interp.reset();
                         }
                     }
+                    let (picture, slice) = gpu.picture_cost_ns();
+                    self.interp.set_picture_cost(picture, slice);
                     let invented = gpu.paired_source();
                     let picked =
                         self.interp
@@ -1982,6 +2136,13 @@ impl App {
                     });
                     picked
                 };
+                let dump_tag = self.interp.encoded_dump_tag.take();
+                gpu.lock_shift = self.interp.lock_shift;
+                if !held {
+                    self.stats.count(kind, Instant::now(), gpu.neural_counts());
+                }
+                let interp = (&self.interp, self.settings.interp);
+                fill_stats(&mut self.stats, &mut self.stats_said, interp, gpu);
                 if let Some(profile) = &mut self.interp_profile
                     && self.interp.mode != rpv::interp::Mode::Off
                 {
@@ -2007,6 +2168,15 @@ impl App {
                 {
                     source_pts_us = ns / 1000;
                 }
+                if let Some(proof) = self.proof_dump.as_mut()
+                    && !self.preroll
+                    && proof.stage == 0
+                    && source_pts_us >= proof.target_pts_us
+                {
+                    proof.stage = 1;
+                    self.paused = true;
+                    media.audio.pause(true);
+                }
                 gpu.stamp(
                     source_pts_us,
                     target,
@@ -2028,9 +2198,8 @@ impl App {
                     self.settings.sub_size,
                     &self.settings.sub_style,
                 );
-                let synthetic = self.opts.text_test.is_none()
-                    && media.plain_subtitles()
-                    && !look.is_plain();
+                let synthetic =
+                    self.opts.text_test.is_none() && media.plain_subtitles() && !look.is_plain();
                 let rich = media.rich_subtitles() || synthetic;
                 let forced_look = (synthetic
                     || (self.settings.sub_style_ass
@@ -2040,13 +2209,28 @@ impl App {
                             Some(rpv_core::Codec::Ass | rpv_core::Codec::WebVtt)
                         )))
                 .then_some(look);
-                let text = self.opts.text_test.clone().unwrap_or_else(|| {
-                    if rich || fixture.is_some() || self.home.is_some() {
-                        String::new()
-                    } else {
-                        media.subtitle(position)
-                    }
-                });
+                let proof_text = self
+                    .proof_dump
+                    .as_ref()
+                    .and_then(|p| match (p.stage, p.mode) {
+                        (0 | 1, _) => Some("Prova 2.1 antes".to_string()),
+                        (_, ProofOsdMode::Flip) => Some("Prova 2.1 depois".to_string()),
+                        (_, ProofOsdMode::Clear) => Some(String::new()),
+                        (_, ProofOsdMode::Keep) => Some("Prova 2.1 antes".to_string()),
+                    });
+                let text = if dump_tag.is_some() {
+                    String::new()
+                } else if let Some(t) = proof_text {
+                    t
+                } else {
+                    self.opts.text_test.clone().unwrap_or_else(|| {
+                        if rich || fixture.is_some() || self.home.is_some() {
+                            String::new()
+                        } else {
+                            media.subtitle(position)
+                        }
+                    })
+                };
                 let now = Instant::now();
                 let visible = self.ui.visible(now, self.paused);
                 let screen = gpu.extent();
@@ -2066,10 +2250,18 @@ impl App {
                             ..Default::default()
                         },
                     })
-                } else if visible || self.ui.notice_at(now).is_some() || self.ui.next.is_some() {
-                    let file = self
-                        .ui_file
-                        .get_or_insert_with(|| UiFile::new(self.opts.file.as_deref(), media));
+                } else if visible
+                    || self.ui.panel == rpv::ui::Panel::Info
+                    || self.ui.notice_at(now).is_some()
+                    || self.ui.next.is_some()
+                {
+                    let file = self.ui_file.get_or_insert_with(|| {
+                        UiFile::new(
+                            self.opts.file.as_deref(),
+                            media,
+                            self.settings.preferences(),
+                        )
+                    });
                     let facts = (self.ui.panel == rpv::ui::Panel::Info).then(|| {
                         media_facts(
                             file,
@@ -2120,7 +2312,9 @@ impl App {
                         &self.hits,
                         file,
                         media,
-                        facts.as_ref(),
+                        facts.as_ref().map(|f| {
+                            rpv::ui::data::pipeline(f, &self.stats, self.paused, self.ui_lang)
+                        }),
                         position,
                         (screen.width, screen.height),
                         (now, self.paused),
@@ -2161,11 +2355,7 @@ impl App {
                             .map_or(1, |s| s.id.wrapping_add(1));
                         let previous = self.subtitle_scene.as_ref().map_or(&[][..], |s| &s.cues);
                         let (header, forced, cues) = if synthetic {
-                            let rect = rpv::display_shape::rect(
-                                revision.1,
-                                revision.2,
-                                revision.3,
-                            );
+                            let rect = rpv::display_shape::rect(revision.1, revision.2, revision.3);
                             (
                                 rpv::sub_style::header(
                                     revision.5,
@@ -2204,9 +2394,9 @@ impl App {
                             };
                             (header, main, cues)
                         };
-                        let forced = forced.zip(revision.4.clone()).map(|(style, look)| {
-                            rpv::sub_style::Forced { style, look }
-                        });
+                        let forced = forced
+                            .zip(revision.4.clone())
+                            .map(|(style, look)| rpv::sub_style::Forced { style, look });
                         self.subtitle_scene =
                             Some(std::sync::Arc::new(rpv::rich_subtitle::Scene {
                                 id,
@@ -2235,8 +2425,15 @@ impl App {
                             use rpv::ui::Action::*;
                             matches!(
                                 h.action,
-                                Seek | Prev | PlayPause | Next | Mute | Volume | Tracks | Info
-                                    | Settings | Fullscreen
+                                Seek | Prev
+                                    | PlayPause
+                                    | Next
+                                    | Mute
+                                    | Volume
+                                    | Tracks
+                                    | Info
+                                    | Settings
+                                    | Fullscreen
                             )
                         })
                         .map(|h| h.rect.y)
@@ -2269,7 +2466,12 @@ impl App {
                     ui_frame.as_ref().map(|f| (
                         f.state.hover,
                         f.state.panel,
-                        (f.state.section, f.state.scroll, f.state.looks, f.state.font_scroll),
+                        (
+                            f.state.section,
+                            f.state.scroll,
+                            f.state.looks,
+                            f.state.font_scroll
+                        ),
                         &f.state.name_edit,
                         f.state.notice.map(|n| n.0),
                         f.state.visible_until.is_some(),
@@ -2325,6 +2527,7 @@ impl App {
                             }
                         };
                         self.hits = self.overlay.as_ref().map_or(Vec::new(), |o| o.hits.clone());
+                        settle_scroll(&mut self.ui, &self.hits);
                         self.overlay_key = key.clone();
                         gpu.overlay_changed();
                     }
@@ -2346,7 +2549,51 @@ impl App {
                         );
                     }
                 }
-                gpu.set_next_frame(media.upcoming().next());
+                // The chain ahead restores the picture that enters the screen next, invented or as
+                // decoded.
+                let interpolating = self.interp.mode != rpv::interp::Mode::Off
+                    && self.interp.unavailable.is_none()
+                    && !self.interp.rife2x;
+                let next_ahead = if interpolating && gpu.image_quality_enabled() {
+                    self.interp.next_ahead_frame(
+                        media,
+                        shown_at,
+                        gpu.refresh_period_ns(),
+                        held,
+                        kind,
+                        gpu.restoration_slice_count(),
+                        gpu.saved_picture_ids(),
+                        gpu.neural_tracked_id(),
+                    )
+                } else {
+                    media
+                        .upcoming()
+                        .next()
+                        .map(rpv::interp::NextAhead::Borrowed)
+                };
+                let next_ahead = if gpu.restoration_slice_count() > 0 {
+                    self.interp.ahead_on_device(next_ahead)
+                } else {
+                    next_ahead
+                };
+                gpu.set_next_frame(
+                    next_ahead.as_ref().map(|n| (n.as_frame(), n.raw())),
+                    interpolating,
+                );
+                // A held picture whose overlay and subtitles are what was asked for need not be
+                // presented again while nothing changes; anything still rendering keeps drawing.
+                // A VRR monitor left without presents drops to its floor and blinks black.
+                gpu.hold_still = self.paused
+                    && !caps.vrr
+                    && !self.preroll
+                    && self.subtitle_ready
+                    && key == self.overlay_key
+                    && self.opts.ui_test.is_none()
+                    && self.opts.dump_frame.is_none()
+                    && self.proof_dump.is_none();
+                if dump_tag.is_some() {
+                    gpu.set_subtitles(Default::default());
+                }
                 // Warm the graphics path while the media clock is still stopped.
                 let warmup = [1u32, 1, 0, 0, 1, 1, 0, 0, 0, 1];
                 let presentation_start = Instant::now();
@@ -2369,7 +2616,7 @@ impl App {
                             None
                         }
                     };
-                    let metadata = frame.metadata().resolve(frame_bits(frame)).metadata;
+                    let metadata = frame.metadata().resolve(frame_bits(source)).metadata;
                     let source = rpv::hdr_output::Source {
                         transfer: metadata.color.value.transfer,
                         max_cll: metadata.light.and_then(|l| l.value.max_cll).map(u32::from),
@@ -2386,17 +2633,78 @@ impl App {
                 } else {
                     Ok(())
                 };
+                let overlay_slice = if dump_tag.is_some() {
+                    None
+                } else {
+                    self.overlay
+                        .as_deref()
+                        .map(|o| o.words.as_slice())
+                        .or_else(|| self.preroll.then_some(warmup.as_slice()))
+                };
                 let result = hdr_result.and_then(|()| {
-                    gpu.draw_video(
+                    let synth_ref = canvas_synth
+                        .as_ref()
+                        .and_then(|s| self.interp.motion_mut().map(|m| (s, m)));
+                    gpu.draw_video_with_synth(
                         frame,
-                        self.overlay
-                            .as_deref()
-                            .map(|o| o.words.as_slice())
-                            .or_else(|| self.preroll.then_some(warmup.as_slice())),
+                        synth_ref,
+                        overlay_slice,
                         self.settings.interp == rpv::interp::Mode::Off,
                     )
                 });
                 presentation_took = presentation_start.elapsed();
+                if result.is_ok()
+                    && let Some((a_ns, b_ns, global, shift, taps_a, taps_b)) = dump_tag
+                    && let Some(dir) = self.interp.encoded_dump_dir()
+                    && let Ok(Some((bytes, extent))) = gpu.encoded_picture()
+                {
+                    let _ = std::fs::create_dir_all(dir);
+                    let raw_path = dir.join(format!("{a_ns}-2048.rgba"));
+                    if let Err(e) = std::fs::write(&raw_path, &bytes) {
+                        eprintln!("rpv: encoded dump write: {e}");
+                    } else if let Ok(mut idx) = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(dir.join("index.tsv"))
+                    {
+                        let (done, late) = gpu.neural_counts();
+                        let _ = writeln!(
+                            idx,
+                            "{a_ns}\t{b_ns}\t{}\t{}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{done}\t{late}\t{taps_a}\t{taps_b}",
+                            extent[0], extent[1], global[0], global[1], shift[0], shift[1]
+                        );
+                    }
+                }
+                if result.is_ok()
+                    && let Some(proof) = self.proof_dump.as_mut()
+                {
+                    let neural_wanted = self.settings.image_neural != rpv::neural::NeuralKey::Off
+                        && gpu.image_quality_enabled();
+                    let osd_ready = key == self.overlay_key;
+                    if proof.stage == 1 {
+                        proof.wait_refreshes += 1;
+                        let ready = !neural_wanted
+                            || gpu.neural_holds(source.identity())
+                            || proof.wait_refreshes >= 120;
+                        if osd_ready && ready {
+                            proof.stage = 2;
+                        }
+                    } else if proof.stage == 2 && osd_ready {
+                        match gpu.dump_video(&proof.path) {
+                            Ok(()) => {
+                                eprintln!(
+                                    "rpv: proof_dump ok path={} pts_us={} picture={} neural={:?}",
+                                    proof.path.display(),
+                                    source_pts_us,
+                                    source.identity(),
+                                    gpu.neural_counts(),
+                                );
+                                el.exit();
+                            }
+                            Err(e) => return self.fail(el, e),
+                        }
+                    }
+                }
                 // "rife2x": a slice that completed during the draw hands out its pair and the next
                 // run begins now, not a refresh later; then the refresh's slice goes after its draw.
                 gpu.paired_after_draw(media.current.iter().chain(media.upcoming()), |f| {
@@ -2415,7 +2723,8 @@ impl App {
                 "inicio:{}x{}:{:?}",
                 screen.width, screen.height, interface.data
             );
-            if key != self.overlay_key
+            let current = key == self.overlay_key;
+            if !current
                 && let Some(result) = self.text_renderer.request(
                     &key,
                     "",
@@ -2429,13 +2738,21 @@ impl App {
                     .inspect_err(|e| eprintln!("rpv: interface: {e}"))
                     .ok();
                 self.hits = self.overlay.as_ref().map_or(Vec::new(), |o| o.hits.clone());
+                settle_scroll(&mut self.ui, &self.hits);
                 self.overlay_key = key;
                 gpu.overlay_changed();
             }
+            // As a paused picture: nothing to present again until the screen asked for changes.
+            gpu.hold_still = !caps.vrr
+                && current
+                && self.opts.ui_test.is_none()
+                && self.opts.dump_frame.is_none()
+                && self.proof_dump.is_none();
             if let Some(window) = &self.window {
                 window.set_cursor_visible(true);
             }
             let black = self.black.get_or_insert_with(black_frame);
+            gpu.lock_shift = None;
             gpu.draw_video(
                 black,
                 self.overlay.as_deref().map(|o| o.words.as_slice()),
@@ -2474,6 +2791,7 @@ impl App {
         {
             return self.fail(el, e);
         }
+        self.still_until = gpu.still.then(|| Instant::now() + STILL_POLL);
         let took = t0.elapsed();
         if self.opts.log_timing.is_some() && took > Duration::from_millis(50) {
             // Separate media work from presentation before attributing a stall to the driver.
@@ -2666,9 +2984,9 @@ fn media_facts(
     });
     let subtitle = media
         .subtitles_visible
-        .then(|| stream(media.subtitle_index))
+        .then(|| media.subtitle_codec())
         .flatten()
-        .map(|s| codec_name(&s.codec));
+        .map(codec_name);
     MediaFacts {
         file_name: file.file_name.clone(),
         container: file.container.map(str::to_owned),
@@ -2677,9 +2995,10 @@ fn media_facts(
         video,
         audio,
         subtitle,
-        has_subtitles: streams
-            .iter()
-            .any(|s| s.kind == rpv_core::StreamKind::Subtitle),
+        has_subtitles: media.has_sidecar()
+            || streams
+                .iter()
+                .any(|s| s.kind == rpv_core::StreamKind::Subtitle),
         screen: Some(screen),
     }
 }
@@ -2692,7 +3011,7 @@ fn ui_frame(
     hits: &[rpv::ui::HitRect],
     file: &UiFile,
     media: &rpv::playback::Playback,
-    facts: Option<&rpv::ui::data::MediaFacts>,
+    info: Option<rpv::ui::data::Pipeline>,
     position: f64,
     screen: (u32, u32),
     (now, paused): (Instant, bool),
@@ -2707,11 +3026,17 @@ fn ui_frame(
             .and_then(|i| streams.iter().find(|s| s.index == i))
             .map(|s| (&s.language, &s.title))
     };
-    let shown_subtitle = media
-        .subtitles_visible
+    let external_shown = media.subtitles_visible && media.sidecar_shown;
+    let shown_subtitle = (media.subtitles_visible && !media.sidecar_shown)
         .then_some(media.subtitle_index)
         .flatten();
-    let subtitle = track(shown_subtitle);
+    // "Arquivo externo" stands in the title's place, with no language.
+    let external = (None, Some(rpv::ui::Msg::ExternalFile.text(lang).to_owned()));
+    let subtitle = if external_shown {
+        Some((&external.0, &external.1))
+    } else {
+        track(shown_subtitle)
+    };
     let (volume, muted) = media.audio.level();
     // The line moves in steps of a pixel and a quarter second, the clock in whole seconds:
     // the larger of the two never shows a second early nor moves the line between steps.
@@ -2775,15 +3100,19 @@ fn ui_frame(
                 streams,
                 rpv_core::StreamKind::Audio,
                 media.audio_index,
+                &file.prefs[0],
+                None,
                 lang,
             ),
             subtitles: rpv::ui::data::track_items(
                 streams,
                 rpv_core::StreamKind::Subtitle,
                 shown_subtitle,
+                &file.prefs[1],
+                media.has_sidecar().then_some(external_shown),
                 lang,
             ),
-            info: facts.map_or(Vec::new(), |f| rpv::ui::data::info_rows(f, lang)),
+            info,
             settings: None,
             next: None,
             home: None,
@@ -2822,6 +3151,38 @@ fn bar_progress(position: f64, duration: Option<f64>, width: u32) -> f64 {
         .min((duration * 4.0).ceil())
         .max(1.0);
     ((position / duration).clamp(0.0, 1.0) * steps).floor() / steps
+}
+
+/// The stats overlay's snapshot for this refresh: the interpolation as it runs and why it is not
+/// `setting`, then the GPU side. Its state line goes to the log when it changes.
+fn fill_stats(
+    stats: &mut rpv::stats::Stats,
+    said: &mut String,
+    (interp, setting): (&rpv::interp::Interp, rpv::interp::Mode),
+    gpu: &gpu::Gpu,
+) {
+    let off = rpv::stats::interp_off(
+        setting,
+        gpu.quality_off(),
+        interp.unavailable.as_deref(),
+        gpu.interp_mode_off(),
+    );
+    let runs = gpu.image_quality_enabled() && interp.unavailable.is_none();
+    stats.interp_setting = setting;
+    stats.interp = if runs {
+        interp.mode
+    } else {
+        rpv::interp::Mode::Off
+    };
+    stats.rife2x = runs && interp.rife2x;
+    stats.interp_off = off;
+    stats.interp_preparing = interp.preparing();
+    gpu.fill_stats(stats);
+    let state = stats.state();
+    if *said != state {
+        eprintln!("rpv: stats {state}");
+        *said = state;
+    }
 }
 
 fn frame_times(pts: i64, time_base: rpv_core::Rational, position: f64) -> (i64, i64) {
@@ -2912,8 +3273,14 @@ impl ApplicationHandler for App {
             self.settings.image_grain,
             self.settings.image_chroma_guided,
         ) {
-            Ok(g) => {
+            Ok(mut g) => {
                 eprintln!("rpv: tempo de apresentação via {}", g.mode);
+                // Hyprland maps a fullscreen request tiled and sends the fullscreen size only
+                // after the first buffer: a black one, so the first picture is built at that size.
+                if let Err(e) = g.present_black() {
+                    return self.fail(el, e);
+                }
+                self.settle_until = Some(Instant::now() + SETTLE_WAIT);
                 self.gpu = Some(g);
                 if let (Some(media), Some(path)) = (self.playback.take(), self.opts.file.clone()) {
                     let newest = self
@@ -2927,6 +3294,7 @@ impl ApplicationHandler for App {
                             position,
                             paused: true,
                             subtitles: false,
+                            sidecar: None,
                         },
                         (None, Some((_, _, instant))) => Start::Still(instant),
                         (None, None) => Start::Saved,
@@ -2948,6 +3316,8 @@ impl ApplicationHandler for App {
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+        // Any event may change what the screen shows: the next frame draws at once.
+        self.woken |= !matches!(event, WindowEvent::RedrawRequested);
         match event {
             WindowEvent::CloseRequested => el.exit(),
             WindowEvent::CursorMoved { position, .. } => {
@@ -3026,12 +3396,19 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::Resized(size) if size.width > 0 && size.height > 0 => {
-                if let Some(Err(e)) = self
-                    .gpu
-                    .as_mut()
-                    .map(|g| g.resize(size.width, size.height, self.opts.log_timing.is_some()))
-                {
-                    self.fail(el, e);
+                let log = self.opts.log_timing.is_some();
+                let resized = self.gpu.as_mut().map(|g| {
+                    let before = g.present_id;
+                    g.resize(size.width, size.height, log)
+                        .map(|()| (before, g.present_id))
+                });
+                match resized {
+                    Some(Err(e)) => self.fail(el, e),
+                    // The new size's black frame is no picture: preroll waits for one after it.
+                    Some(Ok((before, after))) if self.preroll && after != before => {
+                        self.preroll_start_id = after + 1;
+                    }
+                    _ => {}
                 }
             }
             WindowEvent::KeyboardInput { event, .. }
@@ -3068,13 +3445,25 @@ impl ApplicationHandler for App {
                     }
                 } else if let Some(action) = key_action(
                     event.logical_key.as_ref(),
-                    self.ui.panel != rpv::ui::Panel::None,
+                    self.ui.panel,
                     self.ui.next.is_some(),
                 ) {
                     self.key(el, action);
                 }
             }
-            WindowEvent::RedrawRequested => self.frame(el),
+            WindowEvent::RedrawRequested => {
+                if !std::mem::take(&mut self.asked_redraw)
+                    && let Some(gpu) = &mut self.gpu
+                {
+                    gpu.expose();
+                }
+                self.frame(el)
+            }
+            WindowEvent::Occluded(false) | WindowEvent::ScaleFactorChanged { .. } => {
+                if let Some(gpu) = &mut self.gpu {
+                    gpu.expose();
+                }
+            }
             WindowEvent::HoveredFile(path) => {
                 let hovered = self.hovered.get_or_insert_default();
                 hovered.push(path);
@@ -3101,7 +3490,7 @@ impl ApplicationHandler for App {
         }
     }
 
-    fn about_to_wait(&mut self, _: &ActiveEventLoop) {
+    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
         self.sync_ime();
         self.picked_file();
         #[cfg(all(unix, not(target_vendor = "apple")))]
@@ -3113,7 +3502,15 @@ impl ApplicationHandler for App {
             }
         }
         if let Some(w) = &self.window {
-            w.request_redraw();
+            let woken = std::mem::take(&mut self.woken);
+            match rpv::pacing::still_wait(self.still_until, woken, Instant::now()) {
+                Some(until) => el.set_control_flow(ControlFlow::WaitUntil(until)),
+                None => {
+                    el.set_control_flow(ControlFlow::Wait);
+                    self.asked_redraw = true;
+                    w.request_redraw();
+                }
+            }
         }
     }
 
@@ -3128,6 +3525,15 @@ impl ApplicationHandler for App {
 }
 
 fn main() -> ExitCode {
+    // A decoded picture stays resident in the heap of the thread that allocated it after another
+    // thread frees it; mapped on its own it goes back to the system, and with few heaps the rest is
+    // reused.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: mallopt takes plain integers, and no other thread exists yet.
+    unsafe {
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 1 << 20);
+        libc::mallopt(libc::M_ARENA_MAX, 4);
+    }
     let mut opts = match parse_args() {
         Ok(o) => o,
         Err(e) => {
@@ -3189,6 +3595,7 @@ fn main() -> ExitCode {
         }
     };
     let interp_mode = settings.interp;
+    rpv::motion_path::set_lock(settings.still_lock);
     let mut app = App {
         text_renderer: rpv::overlay::OverlayThread::new(
             playback.as_ref().map_or(&[], |p| p.demux.attachments()),
@@ -3241,6 +3648,7 @@ fn main() -> ExitCode {
         preroll: playback.is_some(),
         preroll_start_id: 1,
         preroll_since: None,
+        settle_until: None,
         vrr_seen: Default::default(),
         selection_clock: Default::default(),
         pace: Default::default(),
@@ -3251,6 +3659,8 @@ fn main() -> ExitCode {
         interp: rpv::interp::Interp::new(interp_mode),
         #[cfg(unix)]
         vrr_watch: rpv::hypr_vrr::VrrWatch::start(),
+        stats: Default::default(),
+        stats_said: String::new(),
         interp_profile: std::env::var_os("RPV_INTERP_PROFILE").and_then(|path| {
             use std::io::Write;
             let mut f = std::io::BufWriter::new(std::fs::File::create(path).ok()?);
@@ -3267,6 +3677,10 @@ fn main() -> ExitCode {
         started: None,
         bar_x: 0,
         error: None,
+        still_until: None,
+        woken: false,
+        asked_redraw: false,
+        proof_dump: ProofDump::from_env(),
     };
     if let Some(log) = app.log.as_mut()
         && let Err(e) = writeln!(log, "{}", timing::HEADER)
@@ -3456,7 +3870,10 @@ mod subtitle_clock_tests {
             assert_eq!(key(other), None);
         }
         // While playing, `o` still does nothing.
-        assert_eq!(key_action(Key::Character("o"), false, false), None);
+        assert_eq!(
+            key_action(Key::Character("o"), rpv::ui::Panel::None, false),
+            None
+        );
     }
     #[test]
     fn hdr_is_explicit_and_implies_the_float_pipeline_without_enabling_deband() {
@@ -3592,7 +4009,7 @@ mod subtitle_clock_tests {
     fn mpv_keys_keep_their_meaning_and_the_panels_get_tab_and_i() {
         use KeyAction::*;
         use rpv::ui::Panel as P;
-        let k = |key: Key<&str>| key_action(key, false, false);
+        let k = |key: Key<&str>| key_action(key, rpv::ui::Panel::None, false);
         let named = |n| Key::Named(n);
         let ch = Key::Character;
         // The mpv keys the player already had.
@@ -3619,24 +4036,45 @@ mod subtitle_clock_tests {
         assert_eq!(k(ch("I")), Some(Panel(P::Info)));
         assert_eq!(k(ch("i")), Some(Panel(P::Info)));
         assert_eq!(
-            key_action(named(NamedKey::Escape), true, false),
+            key_action(named(NamedKey::Escape), rpv::ui::Panel::Tracks, false),
             Some(ClosePanel)
         );
-        assert_eq!(key_action(ch("q"), true, false), Some(Quit));
+        assert_eq!(
+            key_action(ch("q"), rpv::ui::Panel::Tracks, false),
+            Some(Quit)
+        );
         // An open panel takes the up and down arrows to scroll; left and right still seek.
-        assert_eq!(key_action(named(NamedKey::ArrowDown), true, false), Some(Scroll(1)));
-        assert_eq!(key_action(named(NamedKey::ArrowUp), true, false), Some(Scroll(-1)));
-        assert_eq!(key_action(named(NamedKey::ArrowLeft), true, false), Some(Seek(-5)));
+        assert_eq!(
+            key_action(named(NamedKey::ArrowDown), rpv::ui::Panel::Tracks, false),
+            Some(Scroll(1))
+        );
+        assert_eq!(
+            key_action(named(NamedKey::ArrowUp), rpv::ui::Panel::Tracks, false),
+            Some(Scroll(-1))
+        );
+        assert_eq!(
+            key_action(named(NamedKey::ArrowLeft), rpv::ui::Panel::Tracks, false),
+            Some(Seek(-5))
+        );
+        // The stats overlay leaves the arrows seeking; Esc still closes it.
+        assert_eq!(
+            key_action(named(NamedKey::ArrowDown), rpv::ui::Panel::Info, false),
+            Some(Seek(-60))
+        );
+        assert_eq!(
+            key_action(named(NamedKey::Escape), rpv::ui::Panel::Info, false),
+            Some(ClosePanel)
+        );
         // Esc stops the countdown to the next episode, after a panel and before quitting.
         assert_eq!(
-            key_action(named(NamedKey::Escape), false, true),
+            key_action(named(NamedKey::Escape), rpv::ui::Panel::None, true),
             Some(CancelNext)
         );
         assert_eq!(
-            key_action(named(NamedKey::Escape), true, true),
+            key_action(named(NamedKey::Escape), rpv::ui::Panel::Tracks, true),
             Some(ClosePanel)
         );
-        assert_eq!(key_action(ch("q"), false, true), Some(Quit));
+        assert_eq!(key_action(ch("q"), rpv::ui::Panel::None, true), Some(Quit));
         assert_eq!(k(ch("x")), None);
     }
     #[test]

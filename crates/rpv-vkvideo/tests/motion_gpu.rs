@@ -151,7 +151,7 @@ fn flow_measures_a_known_pan_and_synth_lands_on_it() {
     // Halfway, the background is half a step along and the box stays put.
     let started = std::time::Instant::now();
     let mid = motion
-        .synth(&pair, a, b, a, b, 0.5, [0.0, 0.0], true)
+        .synth(&pair, a, b, a, b, 0.5, [0.0, 0.0], [0.0; 2], true)
         .unwrap();
     let (w, got) = luma(&mid);
     println!("synth queued in {:?}", started.elapsed());
@@ -188,7 +188,7 @@ fn flow_measures_a_known_pan_and_synth_lands_on_it() {
 
     // A camera correction of (+0.5, 0): background moves, box stays.
     let moved = motion
-        .synth(&pair, a, b, a, b, 0.0, [1.0, 0.0], true)
+        .synth(&pair, a, b, a, b, 0.0, [1.0, 0.0], [0.0; 2], true)
         .unwrap();
     let (_, got) = luma(&moved);
     let mut box_sum = 0.0;
@@ -219,7 +219,7 @@ fn flow_measures_a_known_pan_and_synth_lands_on_it() {
 
     // Camera mode: the still box is a whole layer, held as drawn; the background travels.
     let cam = motion
-        .synth(&pair, a, b, a, b, 0.5, [0.0, 0.0], false)
+        .synth(&pair, a, b, a, b, 0.5, [0.0, 0.0], [0.0; 2], false)
         .unwrap();
     let (_, got) = luma(&cam);
     let at = |x0: usize, y0: usize, size: usize, want: &dyn Fn(usize, usize) -> f32| {
@@ -355,6 +355,7 @@ fn analysis_and_synthesis_fit_the_frame_budget() {
                     &frames[k + 1],
                     0.4,
                     [0.3, 0.0],
+                    [0.0; 2],
                     true,
                 )
                 .unwrap();
@@ -535,6 +536,7 @@ fn leave_one_out_beats_repeat_and_blend() {
                     b,
                     0.5,
                     [0.0, 0.0],
+                    [0.0; 2],
                     std::env::var_os("RPV_MOTION_LOCAL").is_some(),
                 )
                 .unwrap();
@@ -727,7 +729,7 @@ fn sharpness_does_not_pulse_with_the_instant() {
             let mut d = Vec::new();
             for i in 0..7 {
                 let s = motion
-                    .synth(&pair, a, b, a, b, i as f32 / 7.0, [0.0, 0.0], local)
+                    .synth(&pair, a, b, a, b, i as f32 / 7.0, [0.0, 0.0], [0.0; 2], local)
                     .unwrap();
                 let (w, l) = luma(&s);
                 d.push(detail(&l, w));
@@ -907,7 +909,7 @@ fn f3_pan_renders() {
             let (w, la) = luma(&a);
             let (_, lb) = luma(&b);
             let cam = motion
-                .synth(&pair, &a, &b, &a, &b, 0.5, [0.0, 0.0], false)
+                .synth(&pair, &a, &b, &a, &b, 0.5, [0.0, 0.0], [0.0; 2], false)
                 .unwrap();
             let (_, lc) = luma(&cam);
             drop(cam);
@@ -920,14 +922,14 @@ fn f3_pan_renders() {
             {
                 for i in 1..7 {
                     let f = motion
-                        .synth(&pair, &a, &b, &a, &b, i as f32 / 7.0, [0.0, dy], false)
+                        .synth(&pair, &a, &b, &a, &b, i as f32 / 7.0, [0.0, dy], [0.0; 2], false)
                         .unwrap();
                     save(format!("{tag}.sweep-{i}.pgm"), w, &luma(&f).1);
                 }
             }
             // Steady with a 3 px correction: what moved shows in the difference from a.
             let steady = motion
-                .synth(&pair, &a, &b, &a, &b, 0.0, [0.0, 3.0], false)
+                .synth(&pair, &a, &b, &a, &b, 0.0, [0.0, 3.0], [0.0; 2], false)
                 .unwrap();
             let (_, ls) = luma(&steady);
             drop(steady);
@@ -957,7 +959,7 @@ fn f3_pan_renders() {
                 (cw, out)
             };
             let cam = motion
-                .synth(&pair, &a, &b, &a, &b, 0.5, [0.0, 0.0], false)
+                .synth(&pair, &a, &b, &a, &b, 0.5, [0.0, 0.0], [0.0; 2], false)
                 .unwrap();
             let (cw, ca) = uv(&a);
             let (_, cc) = uv(&cam);
@@ -966,7 +968,7 @@ fn f3_pan_renders() {
             save(format!("{tag}.uv-camera.pgm"), cw, &cc);
             // Nothing moved: the picture must come back as it was.
             let same = motion
-                .synth(&pair, &a, &b, &a, &b, 0.0, [0.0, 0.0], false)
+                .synth(&pair, &a, &b, &a, &b, 0.0, [0.0, 0.0], [0.0; 2], false)
                 .unwrap();
             let (_, cs) = uv(&same);
             let (_, ys) = luma(&same);
@@ -975,7 +977,7 @@ fn f3_pan_renders() {
             if saved == 0 {
                 for dy in [0.5f32, 1.0, 1.5, 2.0, 3.0] {
                     let f = motion
-                        .synth(&pair, &a, &b, &a, &b, 0.0, [0.0, dy], false)
+                        .synth(&pair, &a, &b, &a, &b, 0.0, [0.0, dy], [0.0; 2], false)
                         .unwrap();
                     let (_, c) = uv(&f);
                     let (_, l) = luma(&f);
@@ -1068,7 +1070,7 @@ fn chroma_follows_a_subpixel_correction() {
     let (y0, c0) = column(&a);
     for dy in [0.5f32, 1.0, 1.5, 2.0, 3.0] {
         let f = motion
-            .synth(&pair, &a, &b, &a, &b, 0.0, [0.0, dy], false)
+            .synth(&pair, &a, &b, &a, &b, 0.0, [0.0, dy], [0.0; 2], false)
             .unwrap();
         let (y1, c1) = column(&f);
         drop(f);
@@ -1250,6 +1252,8 @@ fn synth_on_its_own_pictures_is_unchanged() {
     let mut all = 0xCBF2_9CE4_8422_2325u64;
     for ten in [false, true] {
         let mut motion = Motion::new(&ctx, w as u32, h as u32, 41_708_333).unwrap();
+        // The hold rule off must leave the output byte for byte as before it existed.
+        motion.set_hold_above(0.0);
         // A pan of smooth noise (3 px per picture along x) under a still box, with coloured chroma.
         let frame = |i: usize| {
             picture(
@@ -1282,7 +1286,7 @@ fn synth_on_its_own_pictures_is_unchanged() {
                 (0.0, [0.0, 0.0]),
             ] {
                 let f = motion
-                    .synth(&pair, &a, &b, &a, &b, alpha, shift, local)
+                    .synth(&pair, &a, &b, &a, &b, alpha, shift, [0.0; 2], local)
                     .unwrap();
                 let d = digest(&f);
                 println!("ten={ten} local={local} alpha={alpha} shift={shift:?}: {d:016x}");
@@ -1292,18 +1296,94 @@ fn synth_on_its_own_pictures_is_unchanged() {
         // The shown pictures are what it samples: swapped, the output changes.
         let own = digest(
             &motion
-                .synth(&pair, &a, &b, &a, &b, 0.0, [0.0; 2], false)
+                .synth(&pair, &a, &b, &a, &b, 0.0, [0.0; 2], [0.0; 2], false)
                 .unwrap(),
         );
         let swapped = digest(
             &motion
-                .synth(&pair, &a, &b, &b, &a, 0.0, [0.0; 2], false)
+                .synth(&pair, &a, &b, &b, &a, 0.0, [0.0; 2], [0.0; 2], false)
                 .unwrap(),
         );
         assert_ne!(own, swapped, "ten={ten}: shown pictures are not sampled");
     }
     println!("synth digest {all:016x} (baseline {SYNTH_BASELINE:016x})");
     assert_eq!(all, SYNTH_BASELINE, "synth output changed");
+}
+
+/// A pan the camera explains is interpolated; the same pan with a grainy block walking against it
+/// (the camera-compensated difference far over the limit) is held: every in-between is a.
+#[test]
+#[ignore = "flow accelerator; run under the GPU guard"]
+fn a_pair_the_camera_does_not_explain_is_held() {
+    let ctx = Arc::new(DeviceContext::headless().unwrap());
+    let (w, h) = (1280usize, 720usize);
+    for ten in [false, true] {
+        for walker in [false, true] {
+            let mut motion = Motion::new(&ctx, w as u32, h as u32, 41_708_333).unwrap();
+            motion.set_hold_above(1.8); // the shipped limit, whatever RPV_CAMERA_HOLD says
+            let frame = |i: usize| {
+                picture(
+                    w,
+                    h,
+                    ten,
+                    i as i64,
+                    &|x, y| {
+                        let bx = 500 - 6 * i;
+                        if walker && (bx..bx + 320).contains(&x) && (250..410).contains(&y) {
+                            grain(x as i64 + 6 * i as i64, y as i64, 5)
+                        } else {
+                            smooth_noise(x as f64 - 3.0 * i as f64, y as f64)
+                        }
+                    },
+                    &|p, x, _y| {
+                        128.0
+                            + 50.0
+                                * ((x as f64 - 1.5 * i as f64 + p as f64 * 7.0) / 23.0).sin() as f32
+                    },
+                )
+            };
+            let a = motion.upload(&frame(0)).unwrap();
+            let b = motion.upload(&frame(1)).unwrap();
+            let pair = motion.analyze(&a, &b).unwrap();
+            println!("ten={ten} walker={walker} camera {:?}", pair.stats.global);
+            assert!(
+                (pair.stats.global[0] - 3.0).abs() < 0.5,
+                "camera {:?}",
+                pair.stats.global
+            );
+            let still = levels(&a);
+            for local in [false, true] {
+                for alpha in [0.25f32, 0.5, 0.75] {
+                    let f = motion
+                        .synth(&pair, &a, &b, &a, &b, alpha, [0.0; 2], [0.0; 2], local)
+                        .unwrap();
+                    let same = levels(&f) == still;
+                    println!("  local={local} alpha={alpha}: equal to a {same}");
+                    assert_eq!(
+                        same, walker,
+                        "ten={ten} walker={walker} local={local} alpha={alpha}"
+                    );
+                }
+            }
+            // A held pair shows a exactly where the camera's even path puts it: a whole-pixel
+            // offset copies a's pixels, a fractional one is not rounded to them.
+            if walker {
+                let f = motion
+                    .synth(&pair, &a, &b, &a, &b, 0.5, [0.0; 2], [2.0, -3.0], false)
+                    .unwrap();
+                let ((_, got), (_, la)) = (luma(&f), luma(&a));
+                for y in 100..600 {
+                    for x in 100..1100 {
+                        assert_eq!(got[y * w + x], la[(y + 3) * w + x - 2], "ten={ten} at {x},{y}");
+                    }
+                }
+                let f = motion
+                    .synth(&pair, &a, &b, &a, &b, 0.5, [0.0; 2], [2.4, -3.4], false)
+                    .unwrap();
+                assert_ne!(luma(&f).1, got, "ten={ten}: a fractional offset was rounded");
+            }
+        }
+    }
 }
 
 /// A static textured box over a background that pans 3 px per picture: with the offsets the
@@ -1369,6 +1449,48 @@ fn blend_keeps_a_still_box_over_a_pan() {
     );
     assert_eq!(off_box, 0, "box pixels moved by up to {worst} levels");
     assert!(mixed * 4 > background, "the background was not mixed");
+}
+
+/// A box whose colour only the centre has, at the brightness of the panning background around it (a
+/// tan jacket over a blue sky): the luma guard passes the neighbours there, and their colour must
+/// not ghost into the box.
+#[test]
+#[ignore = "Vulkan device; run under the GPU guard"]
+fn blend_keeps_a_colour_the_neighbours_lack() {
+    let ctx = Arc::new(DeviceContext::headless().unwrap());
+    let (w, h) = (640usize, 360usize);
+    let in_box = |x: usize, y: usize| (50..110).contains(&x) && (40..100).contains(&y);
+    let mut motion = Motion::new(&ctx, w as u32, h as u32, 41_708_333).unwrap();
+    let frames: Vec<GpuFrame> = (0..5usize)
+        .map(|i| {
+            let f = picture(
+                w,
+                h,
+                false,
+                i as i64,
+                &|x, y| grain(x as i64 - 3 * i as i64, y as i64, 1) / 2.0 + 64.0,
+                &|plane, x, y| if i == 2 && plane == 1 && in_box(x, y) { 170.0 } else { 128.0 },
+            );
+            motion.upload(&f).unwrap()
+        })
+        .collect();
+    let others: Vec<(&GpuFrame, [f32; 2], f32)> = [0usize, 1, 3, 4]
+        .iter()
+        .map(|&i| (&frames[i], [3.0 * (i as f32 - 2.0), 0.0], 1.0))
+        .collect();
+    let blended = motion.blend(&frames[2], &others).unwrap();
+    let (c, b) = (levels(&frames[2]), levels(&blended));
+    let cw = w / 2;
+    let mut worst = 0.0f32;
+    for y in 0..h / 2 {
+        for x in 0..cw {
+            if in_box(x, y) {
+                worst = worst.max((b[1][y * cw + x] - c[1][y * cw + x]).abs());
+            }
+        }
+    }
+    println!("box colour: worst change {worst:.2} levels");
+    assert!(worst <= 1.0, "the neighbours' colour ghosted into the box by {worst} levels");
 }
 
 /// The same picture shifted by a fractional pan each time, without noise: the blend is the centre.
@@ -1447,7 +1569,7 @@ fn pictures_made_from_decoded_ones_are_stored_like_them() {
     motion.prepare(false, Some(a.extent())).unwrap();
     let pair = motion.analyze(a, b).unwrap();
     let synth = motion
-        .synth(&pair, a, b, a, b, 0.5, [0.0; 2], false)
+        .synth(&pair, a, b, a, b, 0.5, [0.0; 2], [0.0; 2], false)
         .unwrap();
     let blend = motion.blend(a, &[(b, [1.5, -0.5], 1.0)]).unwrap();
     // The same pictures at their own extent: how every in-between was stored before.
@@ -1458,7 +1580,7 @@ fn pictures_made_from_decoded_ones_are_stored_like_them() {
     assert_eq!(ua.extent(), [1920, 1080]);
     let own_pair = motion.analyze(&ua, &ub).unwrap();
     let own_synth = motion
-        .synth(&own_pair, &ua, &ub, &ua, &ub, 0.5, [0.0; 2], false)
+        .synth(&own_pair, &ua, &ub, &ua, &ub, 0.5, [0.0; 2], [0.0; 2], false)
         .unwrap();
     let own_blend = motion.blend(&ua, &[(&ub, [1.5, -0.5], 1.0)]).unwrap();
     for (name, out, own) in [("synth", &synth, &own_synth), ("blend", &blend, &own_blend)] {
@@ -1840,8 +1962,8 @@ fn frame_from_bytes(
     model: &GpuFrame,
 ) -> GpuFrame {
     use ash::vk;
-let d = &ctx.device;
-unsafe {
+    let d = &ctx.device;
+    unsafe {
         let buffer = d
             .create_buffer(
                 &vk::BufferCreateInfo::default()
@@ -1852,8 +1974,7 @@ unsafe {
             .unwrap();
         let req = d.get_buffer_memory_requirements(buffer);
         let m = ctx.instance.get_physical_device_memory_properties(ctx.pdev);
-        let host =
-            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
         let ty = (0..m.memory_type_count)
             .find(|&i| {
                 req.memory_type_bits & (1 << i) != 0
@@ -1966,7 +2087,11 @@ fn a_buffer_frame_for_a_1088_line_card_frame_pads_from_its_last_row() {
         let p = &all.planes[k];
         let last = &p.data[(rows.start - 1) * p.stride..rows.start * p.stride];
         for y in rows {
-            assert_eq!(&p.data[y * p.stride..(y + 1) * p.stride], last, "plane {k} padding row {y}");
+            assert_eq!(
+                &p.data[y * p.stride..(y + 1) * p.stride],
+                last,
+                "plane {k} padding row {y}"
+            );
         }
     }
 }

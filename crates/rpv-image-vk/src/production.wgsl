@@ -503,17 +503,20 @@ fn antiring_fade(s:f32)->f32 {
  let t=clamp((outer-sqrt(max(s,0.0)))/(outer-inner),0.0,1.0);
  return t*t*(3.0-2.0*t);
 }
-// Floor of the exact rational center (out+.5)*source/target-.5 and its fraction.
-fn polar_axis(o:u32,source:u32,goal:u32)->vec2<f32> {
+// Floor of the exact rational center (out+.5)*source/target-.5, moved by the camera lock's
+// `shift` (input pixels), and its fraction.
+fn polar_axis(o:u32,source:u32,goal:u32,shift:f32)->vec2<f32> {
  let num=i32((2u*o+1u)*source)-i32(goal);let den=i32(2u*goal);
  var base=num/den;if num<0&&base*den!=num {base-=1;}
- return vec2(f32(base),f32(num-base*den)/f32(den));
+ let f=f32(num-base*den)/f32(den)+shift;let whole=floor(f);
+ return vec2(f32(base)+whole,f-whole);
 }
+fn lock_shift()->vec2<f32> {return vec2(bitcast<f32>(params[306u]),bitcast<f32>(params[307u]));}
 // Upscaling on both axes keeps an 8x8 output group within 16x16 input samples
-// (taps -3..+4 around bases that advance at most 7). Edge-clamped once here.
+// (taps -3..+4 around bases that advance at most 7, shifted alike). Edge-clamped once here.
 var<workgroup> polar_tile:array<vec4<f32>,256>;
 fn polar_rgb_origin(gid:vec2<u32>)->vec2<i32> {
- let x=polar_axis((gid.x/8u)*8u,params[4u],params[6u]);let y=polar_axis((gid.y/8u)*8u,params[5u],params[7u]);
+ let m=lock_shift();let x=polar_axis((gid.x/8u)*8u,params[4u],params[6u],m.x);let y=polar_axis((gid.y/8u)*8u,params[5u],params[7u],m.y);
  return vec2(i32(x.x)-3,i32(y.x)-3);
 }
 // FP32 pq_encode loses ~5e-6 of the signal to its 78.8th power; decoding
@@ -738,7 +741,7 @@ fn polar_preload_rgb(gid:vec2<u32>,local:u32) {
 fn polar_rgb_at(origin:vec2<i32>,x:i32,y:i32)->vec3<f32> {return polar_tile[(y-origin.y)*16+(x-origin.x)].rgb;}
 fn polar_rgb(gid:vec2<u32>)->vec3<f32> {
  let k=polar_table();let origin=polar_rgb_origin(gid);
- let cx=polar_axis(gid.x,params[4u],params[6u]);let cy=polar_axis(gid.y,params[5u],params[7u]);
+ let m=lock_shift();let cx=polar_axis(gid.x,params[4u],params[6u],m.x);let cy=polar_axis(gid.y,params[5u],params[7u],m.y);
  let bx=i32(cx.x);let by=i32(cy.x);let reference=polar_rgb_at(origin,bx,by);
  var sum=vec3<f32>(0.0);var total=0.0;var lobe_sum=vec3<f32>(0.0);var lobe_total=0.0;
  for(var j=0;j<8;j++) {

@@ -10,7 +10,34 @@ fn compile(source: &str, name: &str) {
     }
 }
 fn compile_one(source: &str, name: &str, fused: bool) {
-    let module = naga::front::wgsl::parse_str(source).unwrap();
+    let mut module = naga::front::wgsl::parse_str(source).unwrap();
+    // The network's own stages (built after the first picture) keep their whole module: pruning
+    // them moves the driver's float contraction, up to 2 levels in a few hundred pixels.
+    let network = name.contains("neural")
+        || name.starts_with("production-pass-15")
+        || name.starts_with("production-pass-16");
+    let pruned = [
+        "production-convert-",
+        "production-pass-",
+        "production-encode-",
+        "production-edge-convert-",
+    ]
+    .iter()
+    .any(|p| name.starts_with(p))
+        && !network;
+    if pruned {
+        shader_source::without_dead_branches(&mut module);
+    }
+    // Only a pruned stage may be left without the precise helpers (its live pass calls none).
+    let wide = module
+        .functions
+        .iter()
+        .any(|(_, f)| f.name.as_deref().is_some_and(|n| n.starts_with("wide_")));
+    let precise = name.starts_with("production") || name.starts_with("kernels");
+    assert!(
+        wide || pruned || !precise,
+        "{name} lost its precise helpers"
+    );
     let info = naga::valid::Validator::new(
         naga::valid::ValidationFlags::all(),
         naga::valid::Capabilities::all(),
@@ -31,7 +58,7 @@ fn compile_one(source: &str, name: &str, fused: bool) {
     )
     .unwrap();
     let words = shader_source::workgroup_layout(&words);
-    let words = if name.starts_with("production") || name.starts_with("kernels") {
+    let words = if precise && wide {
         shader_source::precise_pairs(&words)
     } else {
         words
@@ -85,10 +112,14 @@ fn main() {
         compile(&production.replace("FORMAT", format), name);
     }
     for transfer in [1, 4, 5, 6, 8, 13, 14, 15, 16, 18] {
-        compile(
-            &shader_source::specialized(&production, 0, transfer).replace("FORMAT", "rgba32float"),
-            &format!("production-convert-{transfer}"),
-        );
+        let source =
+            shader_source::specialized(&production, 0, transfer).replace("FORMAT", "rgba32float");
+        for (name, guided) in [("plain", false), ("guided", true)] {
+            compile(
+                &shader_source::with_guided_chroma(&source, guided),
+                &format!("production-convert-{name}-{transfer}"),
+            );
+        }
     }
     for mode in [1, 2, 3, 5, 6, 7, 8, 9, 10] {
         compile(

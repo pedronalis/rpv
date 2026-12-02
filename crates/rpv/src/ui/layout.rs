@@ -10,7 +10,9 @@
 //! click targets 32, in physical pixels times the desktop's scale factor
 //! (`docs/design/interface/mockups/config-v2/responsivo`).
 
-use super::data::{InfoRow, NextUp, Notice, Panel, TrackItem, UiData, UiState, time_text};
+use super::data::{
+    Cost, NextUp, Node, Notice, Panel, Pipeline, Stage, TrackItem, UiData, UiState, time_text,
+};
 use super::draw::{GradientDir, Rect, Shape, TextStyle, black, reversed, rgba, white};
 use super::icons;
 use super::text::{Msg, UiLang};
@@ -72,6 +74,8 @@ pub enum Action {
     Audio(u32),
     /// Show this subtitle stream, or none (tracks panel).
     Subtitle(Option<u32>),
+    /// Show the subtitle file beside the video (tracks panel).
+    Sidecar,
     /// Anywhere outside an open panel and the controls: close the panel.
     ClosePanel,
     /// Inside an open panel, between its entries: nothing.
@@ -92,9 +96,9 @@ pub enum Action {
     Setting(Key, Option<u8>),
     /// A one-column panel's section name: open that section.
     Section(u8),
-    /// The visible room of a panel that scrolls, by at most this many pixels; a click there
-    /// does nothing, as [`Action::Inside`].
-    Scroll(u16),
+    /// The visible room of a panel that scrolls, by at most this many pixels, and how far it
+    /// is scrolled; a click there does nothing, as [`Action::Inside`].
+    Scroll(u16, u16),
     /// The subtitle section's look row: open the page of looks.
     Looks,
     /// The heading of the page of looks: back to the settings.
@@ -162,7 +166,15 @@ pub fn hit(hits: &[HitRect], x: f32, y: f32) -> Option<HitRect> {
 /// How far the open panel scrolls, when it does; with `at`, only the panel under it.
 pub fn scroll_room(hits: &[HitRect], at: Option<(f32, f32)>) -> Option<f32> {
     hits.iter().rev().find_map(|h| match h.action {
-        Action::Scroll(max) if at.is_none_or(|(x, y)| h.contains(x, y)) => Some(f32::from(max)),
+        Action::Scroll(max, _) if at.is_none_or(|(x, y)| h.contains(x, y)) => Some(f32::from(max)),
+        _ => None,
+    })
+}
+
+/// How far the open panel is scrolled, as last drawn.
+pub fn scroll_shown(hits: &[HitRect]) -> Option<f32> {
+    hits.iter().rev().find_map(|h| match h.action {
+        Action::Scroll(_, now) => Some(f32::from(now)),
         _ => None,
     })
 }
@@ -468,7 +480,7 @@ impl Page {
 /// state carries `visible_until` only then), while paused and while a panel is open. A notice
 /// alone shows without them.
 pub fn controls_shown(state: &UiState, data: &UiData) -> bool {
-    state.visible_until.is_some() || data.paused || state.panel != Panel::None
+    state.visible_until.is_some() || data.paused || state.panel.holds_controls()
 }
 
 /// The interface over a `screen` of `(width, height)` pixels: what to draw, in painting
@@ -521,7 +533,8 @@ pub fn layout(
         return (p.items, p.hits);
     }
     let shown = controls_shown(state, data);
-    let panel = state.panel != Panel::None;
+    // The stats overlay keeps the picture playing beside it: no shade, and clicks act as usual.
+    let panel = state.panel.holds_controls();
     if panel {
         // `.dim.deep`: a panel sets the picture well back; a click outside it closes it.
         p.fill(0.0, 0.0, w, h, rgba(6, 6, 9, 0.55));
@@ -536,8 +549,12 @@ pub fn layout(
     }
     if shown {
         corners(&mut p);
-        episode(&mut p, data, measure);
+        // The stats overlay takes the top left corner and names the file itself.
+        if state.panel != Panel::Info {
+            episode(&mut p, data, measure);
+        }
     }
+    let bar_from = p.items.len();
     if shown {
         let bar = Bar::new(&p, data, !panel, true, measure);
         // The line first: a button over the band wins the click.
@@ -553,7 +570,23 @@ pub fn layout(
     // After the bar, whose top bounds the panel; neither covers the other.
     match state.panel {
         Panel::Tracks => tracks_panel(&mut p, state, data, measure),
-        Panel::Info => info_panel(&mut p, state, &data.info, measure),
+        Panel::Info => {
+            if let Some(info) = &data.info {
+                // Above the bar and every text or icon drawn with it, the time included.
+                let ink = p.items[bar_from..]
+                    .iter()
+                    .filter_map(|i| match i {
+                        DrawItem::Text {
+                            style, baseline, ..
+                        } => Some(*baseline as f32 - style.size),
+                        DrawItem::Icon { y, .. } => Some(*y as f32),
+                        _ => None,
+                    })
+                    .fold(p.bar_top(), f32::min);
+                let bottom = ink - p.v(24.0);
+                stats_overlay(&mut p, info, (0.0, bottom), measure);
+            }
+        }
         Panel::Settings => {
             if let Some(view) = &data.settings {
                 super::panels::settings(&mut p, state, view, measure);
@@ -669,15 +702,15 @@ fn episode(p: &mut Page, data: &UiData, measure: &mut Measure) {
         p.width,
         number_style.size,
     );
+    // The wide title may run to 1700 px from the page's edge, on two lines.
+    let long_room = p.v(1700.0);
     let room = |x: f32| {
         if wide {
-            width / 2.0 - x
+            (edge + long_room - x).min(width - edge - x)
         } else {
             (width - 2.0 * edge - 3.0 * number_size).min(width - edge - x)
         }
     };
-    // shortcut: one line cut with an ellipsis where the mockup wraps the title to two lines;
-    // wrap it if long titles show up cut at the compact sizes.
     let (mut with_of, mut with_series) = (true, series.is_some());
     if p.compact {
         let fits = |with_of, with_series: bool| {
@@ -729,15 +762,56 @@ fn episode(p: &mut Page, data: &UiData, measure: &mut Measure) {
         let series = fit(series, &series_style, room(x), measure);
         p.text(series_style, &series, x, baseline - lift, 0.0);
     }
-    let title = fit(title, &title_style, room(x), measure);
-    p.text(title_style, &title, x, baseline, 0.0);
-    // The bottoms of the number's box and the title's 1.05 line.
+    let lines = wrap_lines(title, &title_style, room(x), 2, measure);
+    let leading = 1.12 * title_style.size;
+    for (n, line) in lines.iter().enumerate() {
+        p.text(title_style, line, x, baseline + n as f32 * leading, 0.0);
+    }
+    // The bottoms of the number's box and the title's last 1.05 line.
     let number_bottom = if number.is_some() {
         DESCENT * number_size
     } else {
         0.0
     };
-    p.header = baseline + number_bottom.max((DESCENT + 0.025) * title_style.size);
+    let title_bottom =
+        (lines.len().max(1) - 1) as f32 * leading + (DESCENT + 0.025) * title_style.size;
+    p.header = baseline + number_bottom.max(title_bottom);
+}
+
+/// What choosing `item` of the tracks panel does.
+pub(super) fn pick(item: &TrackItem, audio: bool) -> Option<Action> {
+    if item.external {
+        Some(Action::Sidecar)
+    } else if audio {
+        item.id.map(Action::Audio)
+    } else {
+        Some(Action::Subtitle(item.id))
+    }
+}
+
+/// `text` broken between words into at most `max` lines no wider than `room`; the last line
+/// takes the rest, cut with an ellipsis.
+pub(super) fn wrap_lines(
+    text: &str,
+    style: &TextStyle,
+    room: f32,
+    max: usize,
+    measure: &mut Measure,
+) -> Vec<String> {
+    let mut lines = wrap_parts(text, " ", style, room, measure);
+    if lines.len() > max {
+        // Rebuild the tail from the words, since wrap_parts already cut long words.
+        let words: Vec<&str> = text.split(' ').collect();
+        let kept: usize = lines[..max - 1].iter().map(|l| l.split(' ').count()).sum();
+        lines.truncate(max - 1);
+        lines.push(fit(
+            &words[kept.min(words.len())..].join(" "),
+            style,
+            room,
+            measure,
+        ));
+    }
+    lines
 }
 
 /// `text`, cut with an ellipsis to fit `room` pixels.
@@ -1347,8 +1421,8 @@ fn progress(
 /// The style and baseline of the line a refused setting leaves over the panel.
 pub(super) fn setting_notice_line(p: &Page) -> (TextStyle, f32) {
     let style = p.style(34.0, 400.0, white(1.0)).italic();
-    let baseline = (p.height - p.v(1440.0 - 1250.0))
-        .min(p.bar_top() - p.f(40.0, 12.0) - DESCENT * style.size);
+    let baseline =
+        (p.height - p.v(1440.0 - 1250.0)).min(p.bar_top() - p.f(40.0, 12.0) - DESCENT * style.size);
     (style, baseline)
 }
 
@@ -1395,7 +1469,7 @@ fn quick_notice(p: &mut Page, notice: Notice, data: &UiData, measure: &mut Measu
         }
         Notice::NotSaved | Notice::NotApplied => {}
         Notice::Audio | Notice::Subtitle | Notice::Interp(_) => {
-            let (label, name) = match notice {
+            let (label, name, detail) = match notice {
                 Notice::Interp(on) => (
                     Msg::Interpolation.text(p.lang),
                     match on {
@@ -1406,6 +1480,7 @@ fn quick_notice(p: &mut Page, notice: Notice, data: &UiData, measure: &mut Measu
                         None => Msg::Unavailable,
                     }
                     .text(p.lang),
+                    None,
                 ),
                 _ => {
                     let (label, items) = if notice == Notice::Audio {
@@ -1413,11 +1488,9 @@ fn quick_notice(p: &mut Page, notice: Notice, data: &UiData, measure: &mut Measu
                     } else {
                         (Msg::Subtitles.text(p.lang), &data.subtitles)
                     };
-                    let name = items
-                        .iter()
-                        .find(|t| t.active)
-                        .map_or(Msg::NoSubtitles.text(p.lang), |t| t.name.as_str());
-                    (label, name)
+                    let active = items.iter().find(|t| t.active);
+                    let name = active.map_or(Msg::NoSubtitles.text(p.lang), |t| t.name.as_str());
+                    (label, name, active.and_then(|t| t.detail.as_deref()))
                 }
             };
             // The panel's column head over its entry name, centered on the middle: a 38 px
@@ -1431,6 +1504,14 @@ fn quick_notice(p: &mut Page, notice: Notice, data: &UiData, measure: &mut Measu
             let x = right - measure(&style, &name, 0.0);
             let baseline = baseline_in(top + 52.0, 85.68, 84.0);
             p.text(style, &name, x, p.mid(baseline), 0.0);
+            // What tells the track apart ("SDH"), under its name.
+            if let Some(detail) = detail {
+                let style = p.style(38.0, 400.0, white(0.85));
+                let detail = fit(detail, &style, p.v(760.0), measure);
+                let x = right - measure(&style, &detail, 0.0);
+                let baseline = baseline_in(top + 52.0 + 85.68 + 6.0, 38.0 * 1.3, 38.0);
+                p.text(style, &detail, x, p.mid(baseline), 0.0);
+            }
         }
     }
 }
@@ -1501,13 +1582,20 @@ const SHEET_HEAD: f32 = 38.0 + 46.0;
 const ENTRY_NAME: f32 = 84.0 * 1.02;
 const ENTRY_DETAIL: f32 = 6.0 + 34.0 * 1.3;
 const ENTRY_GAP: f32 = 44.0;
-/// Room the sheet keeps between the episode corner and the controls; a taller list shrinks.
+/// Room the sheet keeps between the episode corner and the controls; a taller list turns to
+/// one-line entries.
 const SHEET_ROOM: f32 = 1040.0;
+/// Where the one-line lists start and where every list ends, above the subtitle and the bar.
+const SHEET_COMPACT_TOP: f32 = 230.0;
+const SHEET_BOTTOM: f32 = 1010.0;
+/// Room between the episode's title and the panel.
+const SHEET_UNDER_TITLE: f32 = 88.0;
 
-fn entry_height(item: &TrackItem) -> f32 {
+/// The height of a two-line-mode entry whose detail takes `lines` lines.
+fn entry_height(lines: usize) -> f32 {
     ENTRY_NAME
-        + if item.detail.is_some() {
-            ENTRY_DETAIL
+        + if lines > 0 {
+            ENTRY_DETAIL + (lines - 1) as f32 * 34.0 * 1.3
         } else {
             0.0
         }
@@ -1522,7 +1610,7 @@ fn tracks_panel(p: &mut Page, state: &UiState, data: &UiData, measure: &mut Meas
         columns.push((Msg::Audio.text(p.lang), &data.audio, true));
     }
     // Only "Sem legenda" means the file has no subtitles to choose.
-    if data.subtitles.iter().any(|t| t.id.is_some()) {
+    if data.subtitles.iter().any(|t| t.id.is_some() || t.external) {
         columns.push((Msg::Subtitles.text(p.lang), &data.subtitles, false));
     }
     if columns.is_empty() {
@@ -1531,92 +1619,104 @@ fn tracks_panel(p: &mut Page, state: &UiState, data: &UiData, measure: &mut Meas
     if p.class == Class::Tall || p.compact {
         return super::panels::tracks_one(p, state, &columns, measure);
     }
-    let natural = columns
-        .iter()
-        .map(|(_, items, _)| SHEET_HEAD + items.iter().map(entry_height).sum::<f32>())
-        .fold(0.0, f32::max);
-    // A list taller than the room is set smaller, all of it alike.
-    let k = (SHEET_ROOM / natural).min(1.0);
-    let unit = p.scale * k;
-    let d = |design: f32| design * unit;
-    // `top: 50%; transform: translateY(-54%)`, which Chrome lands on a whole pixel.
-    let top = p.v((720.0 - 0.54 * natural * k).round());
     let span = columns.len() as f32 * SHEET_COLUMN + (columns.len() - 1) as f32 * SHEET_GAP;
     // A screen narrower than 16:9 narrows the columns and their gap, keeping the dots of the
     // first column 70 px in from the edge.
     let kx = ((p.width - 2.0 * p.v(70.0)) / p.v(span)).min(1.0);
     let (column, gap) = (p.v(SHEET_COLUMN) * kx, p.v(SHEET_GAP) * kx);
-    let mut left = (p.width - p.v(span) * kx) / 2.0;
+    let left = (p.width - p.v(span) * kx) / 2.0;
+    // Each entry's detail on at most two lines.
+    let detail_style = |p: &Page, alpha: f32| p.style(34.0, 400.0, white(alpha));
+    let details: Vec<Vec<Vec<String>>> = columns
+        .iter()
+        .map(|(_, items, _)| {
+            items
+                .iter()
+                .map(|item| match &item.detail {
+                    Some(d) => wrap_lines(d, &detail_style(p, FAINT), column, 2, measure),
+                    None => Vec::new(),
+                })
+                .collect()
+        })
+        .collect();
+    let natural = details
+        .iter()
+        .map(|lines| SHEET_HEAD + lines.iter().map(|l| entry_height(l.len())).sum::<f32>())
+        .fold(0.0, f32::max);
+    // `top: 50%; transform: translateY(-54%)`, which Chrome lands on a whole pixel, kept
+    // under the episode's title.
+    let top = p
+        .v((720.0 - 0.54 * natural).round())
+        .max(p.header + p.v(SHEET_UNDER_TITLE));
+    if natural > SHEET_ROOM || top + p.v(natural) > p.v(720.0 + 0.46 * SHEET_ROOM) {
+        return tracks_compact(p, state, &columns, (left, column, gap), measure);
+    }
     let sheet = p.rect(
         left - p.v(60.0),
         top,
         left + p.v(span) * kx,
-        top + d(natural),
+        top + p.v(natural),
     );
     p.hits.push(HitRect {
         rect: sheet,
         action: Action::Inside,
     });
     let hover = state.hover;
-    for (head, items, audio) in columns {
-        let style = p.style(38.0 * k, 400.0, white(DIM)).italic();
+    let mut left = left;
+    for ((head, items, audio), details) in columns.into_iter().zip(details) {
+        let style = p.style(38.0, 400.0, white(DIM)).italic();
         // `padding-left: 2px`.
         p.text(
             style,
             head,
             left + p.v(2.0),
-            top + d(baseline_in(0.0, 38.0, 38.0)),
+            top + p.v(baseline_in(0.0, 38.0, 38.0)),
             0.0,
         );
-        let mut y = top + d(SHEET_HEAD);
-        for item in items {
-            let height = d(entry_height(item));
-            let action = if audio {
-                item.id.map(Action::Audio)
-            } else {
-                Some(Action::Subtitle(item.id))
-            };
+        let mut y = top + p.v(SHEET_HEAD);
+        for (item, lines) in items.iter().zip(details) {
+            let height = p.v(entry_height(lines.len()));
+            let action = pick(item, audio);
             let area = HitRect {
                 rect: p.rect(
                     left - p.v(60.0),
-                    y - d(ENTRY_GAP / 2.0),
+                    y - p.v(ENTRY_GAP / 2.0),
                     left + column,
-                    y + height - d(ENTRY_GAP / 2.0),
+                    y + height - p.v(ENTRY_GAP / 2.0),
                 ),
                 action: action.unwrap_or(Action::Inside),
             };
             let hovered = hover.is_some_and(|(x, y)| area.contains(x, y));
-            let (name_alpha, detail_alpha) = if item.active {
-                (1.0, DIM)
-            } else if hovered {
-                (DIM, SOFT)
-            } else {
-                (FAINT, FAINT)
-            };
+            let (name_alpha, detail_alpha) = entry_alphas(item.active, hovered);
             if item.active {
                 // `.it.act::before`: an 18 px dot 50 px left of the entry, 38 px down.
                 let dot = p.rect(
                     left - p.v(50.0),
-                    y + d(38.0),
-                    left - p.v(50.0) + d(18.0),
-                    y + d(38.0) + d(18.0),
+                    y + p.v(38.0),
+                    left - p.v(50.0) + p.v(18.0),
+                    y + p.v(38.0) + p.v(18.0),
                 );
                 p.shape(Shape::solid(dot, dot.h as f32 / 2.0, white(1.0)));
             }
-            let name_style = p.style(84.0 * k, 350.0, white(name_alpha)).opsz(72.0);
+            let name_style = p.style(84.0, 350.0, white(name_alpha)).opsz(72.0);
             let name = fit(&item.name, &name_style, column, measure);
             p.text(
                 name_style,
                 &name,
                 left,
-                y + d(baseline_in(0.0, ENTRY_NAME, 84.0)),
+                y + p.v(baseline_in(0.0, ENTRY_NAME, 84.0)),
                 0.0,
             );
-            if let Some(detail) = &item.detail {
-                let style = p.style(34.0 * k, 400.0, white(detail_alpha));
-                let detail = fit(detail, &style, column, measure);
-                let baseline = ENTRY_NAME + baseline_in(6.0, 34.0 * 1.3, 34.0);
-                p.text(style, &detail, left, y + d(baseline), 0.0);
+            for (n, line) in lines.iter().enumerate() {
+                let baseline =
+                    ENTRY_NAME + baseline_in(6.0, 34.0 * 1.3, 34.0) + n as f32 * 34.0 * 1.3;
+                p.text(
+                    detail_style(p, detail_alpha),
+                    line,
+                    left,
+                    y + p.v(baseline),
+                    0.0,
+                );
             }
             if action.is_some() {
                 p.hits.push(area);
@@ -1627,97 +1727,407 @@ fn tracks_panel(p: &mut Page, state: &UiState, data: &UiData, measure: &mut Meas
     }
 }
 
-/// `.spec` of mockup 5: labels right-aligned in a 300 px column, values in a 1100 px column
-/// 64 px to the right, rows 26 px above and below with a faint rule on top of all but the first.
-fn info_panel(p: &mut Page, state: &UiState, rows: &[InfoRow], measure: &mut Measure) {
-    if rows.is_empty() {
-        return;
+/// Name and detail alphas of a tracks entry: the active one white, the one under the mouse
+/// brighter, the others faint.
+fn entry_alphas(active: bool, hovered: bool) -> (f32, f32) {
+    if active {
+        (1.0, DIM)
+    } else if hovered {
+        (DIM, SOFT)
+    } else {
+        (FAINT, FAINT)
     }
-    if p.class == Class::Tall || p.compact {
-        return super::panels::info_one(p, state, rows, measure);
-    }
-    const LABEL: f32 = 300.0;
-    const GAP: f32 = 64.0;
-    const VALUE: f32 = 1100.0;
-    const PAD: f32 = 26.0;
-    const LINE: f32 = 56.0;
-    // `small`: 4 px margin, then lines of a 34 px font on a 1.4 line.
-    const SMALL_GAP: f32 = 4.0;
-    const SMALL_LINE: f32 = 34.0 * 1.4;
-    let label_style = p.style(34.0, 400.0, white(DIM)).italic();
-    let value_style = p.style(46.0, 400.0, white(1.0));
-    let detail_style = p.style(34.0, 400.0, white(DIM));
-    // A detail wider than its column wraps, as the block `small` does, but between its parts.
-    let details: Vec<Vec<String>> = rows
-        .iter()
-        .map(|row| {
-            row.detail.as_deref().map_or(Vec::new(), |d| {
-                wrap_parts(d, " · ", &detail_style, p.v(VALUE), measure)
-            })
-        })
-        .collect();
-    let row_height = |i: usize, lines: usize| {
-        let rule = if i == 0 { 0.0 } else { 1.0 };
-        let small = if lines == 0 {
-            0.0
-        } else {
-            SMALL_GAP + SMALL_LINE * lines as f32
-        };
-        rule + PAD + LINE + small + PAD
-    };
-    let total: f32 = details
-        .iter()
-        .enumerate()
-        .map(|(i, d)| row_height(i, d.len()))
-        .sum();
-    // `left: 50%; top: 50%; transform: translate(-50%, -52%)`.
-    let left = (p.width - p.v(LABEL + GAP + VALUE)) / 2.0;
-    // Chrome lands the translated grid on a whole pixel.
-    let mut y = p.v((720.0 - 0.52 * total).round());
-    let grid = p.rect(left, y, left + p.v(LABEL + GAP + VALUE), y + p.v(total));
+}
+
+/// One-line entries (52 px name, detail beside it), for files with more tracks than the room
+/// holds: each column scrolls on its own between the title and the subtitle, its header
+/// counting the tracks.
+fn tracks_compact(
+    p: &mut Page,
+    state: &UiState,
+    columns: &[(&str, &[TrackItem], bool)],
+    (mut left, column, gap): (f32, f32, f32),
+    measure: &mut Measure,
+) {
+    const HEAD: f32 = 30.0;
+    const NAME: f32 = 52.0;
+    const DETAIL: f32 = 30.0;
+    const PITCH: f32 = 76.0;
+    // The first name's box 70 px under the header's top.
+    const FIRST: f32 = 70.0;
+    let top = p
+        .v(SHEET_COMPACT_TOP)
+        .max(p.header + p.v(SHEET_UNDER_TITLE));
+    let bottom = p.v(SHEET_BOTTOM);
+    let list_top = top + p.v(FIRST - (PITCH - NAME) / 2.0);
+    let sheet = p.rect(left - p.v(60.0), top, p.width - left + p.v(60.0), bottom);
     p.hits.push(HitRect {
-        rect: grid,
+        rect: sheet,
         action: Action::Inside,
     });
-    let label_right = left + p.v(LABEL);
-    let value_left = label_right + p.v(GAP);
-    for (i, (row, detail)) in rows.iter().zip(&details).enumerate() {
-        let mut line = y + p.v(PAD);
+    let hover = state.hover;
+    for &(head, items, audio) in columns {
+        let scrolls = p.v(PITCH) * items.len() as f32 > bottom - list_top + 0.5;
+        let style = p.style(HEAD, 400.0, white(DIM)).italic();
+        let x = left + p.v(2.0);
+        let baseline = top + p.v(baseline_in(0.0, HEAD, HEAD));
+        p.text(style, head, x, baseline, 0.0);
+        if scrolls {
+            // Tracks, not "Sem legenda".
+            let count = items
+                .iter()
+                .filter(|t| t.id.is_some() || t.external)
+                .count();
+            let width = measure(&style, head, 0.0);
+            let plain = p.style(HEAD, 400.0, white(DIM));
+            p.text(plain, &format!(" · {count}"), x + width, baseline, 0.0);
+        }
+        let mut rows = super::panels::Rows::new(p, list_top, bottom);
+        let mut y = list_top;
+        for item in items.iter() {
+            let action = pick(item, audio);
+            let area = HitRect {
+                rect: p.rect(left - p.v(60.0), y, left + column, y + p.v(PITCH)),
+                action: action.unwrap_or(Action::Inside),
+            };
+            // The mouse meets the row where scrolling moved it.
+            let dy = if scrolls { state.scroll.round() } else { 0.0 };
+            let hovered = hover.is_some_and(|(hx, hy)| area.contains(hx, hy + dy));
+            let (name_alpha, detail_alpha) = entry_alphas(item.active, hovered);
+            let name_top = y + p.v((PITCH - NAME) / 2.0);
+            if item.active {
+                let size = p.v(10.0);
+                let mid = name_top + p.v(NAME * 0.55);
+                let dot = p.rect(
+                    left - p.v(38.0),
+                    mid - size / 2.0,
+                    left - p.v(38.0) + size,
+                    mid + size / 2.0,
+                );
+                p.shape(Shape::solid(dot, dot.h as f32 / 2.0, white(1.0)));
+            }
+            let name_style = p.style(NAME, 350.0, white(name_alpha)).opsz(NAME);
+            let name_baseline = name_top + p.v(baseline_in(0.0, NAME * 1.02, NAME));
+            let name = fit(&item.name, &name_style, column, measure);
+            let name_width = measure(&name_style, &name, 0.0);
+            p.text(name_style, &name, left, name_baseline, 0.0);
+            if let Some(detail) = &item.detail {
+                let style = p.style(DETAIL, 400.0, white(detail_alpha));
+                let x = left + name_width + p.v(18.0);
+                let room = left + column - x;
+                if room > p.v(60.0) {
+                    let detail = fit(detail, &style, room, measure);
+                    p.text(style, &detail, x, name_baseline, 0.0);
+                }
+            }
+            if action.is_some() {
+                p.hits.push(area);
+            }
+            rows.end(p, y, name_baseline, y + p.v(PITCH));
+            y += p.v(PITCH);
+        }
+        rows.show(p, state.scroll, left - p.v(60.0), left + column);
+        left += column + gap;
+    }
+}
+
+/// The stats overlay (`i`), variant B of `painel-stats/v2`: the file, then the picture's
+/// stages down a rail. A lit node works on the picture, a hollow amber ring is off with its
+/// reason, a lit node inside a ring is stepped down. The dotted connectors carry the picture
+/// rate: their dots are as dense as the rate. It keeps to the top left corner over a vignette,
+/// between `top_min` and `bottom_max`, the picture playing beside it.
+fn stats_overlay(
+    p: &mut Page,
+    info: &Pipeline,
+    (top_min, bottom_max): (f32, f32),
+    measure: &mut Measure,
+) {
+    const AMBER: u32 = rgba(236, 184, 110, 0.95);
+    const GHOST: f32 = 0.38;
+    const QUIET: f32 = 0.56;
+    // The rail's measures: the rings' 38 px box never under the 20 px icon floor.
+    let rs = p.v(1.0).max(20.0 * p.density() / 38.0);
+    let r = |design: f32| design * rs;
+    let even = |px: f32| ((px / 2.0).round() * 2.0).max(2.0);
+    let file_style = p.style_min(40.0, FLOOR_PRIMARY, 400.0, white(1.0));
+    let label_style = p.style(36.0, 430.0, white(1.0));
+    let value_style = p.style(30.0, 420.0, white(DIM));
+    let detail_style = p.style(24.0, 400.0, white(QUIET));
+    let why_style = p.style(26.0, 400.0, AMBER).italic();
+    let rate_style = p.style(24.0, 400.0, white(QUIET)).italic();
+    let dim = |style: TextStyle| TextStyle {
+        color: white(GHOST),
+        ..style
+    };
+    // Line boxes as the mock's CSS sets them, growing with text held at its floor.
+    let line = |style: &TextStyle, line: f32, size: f32| p.v(line).max(style.size * line / size);
+    let file_line = line(&file_style, 40.0, 40.0);
+    let label_line = line(&label_style, 42.0, 36.0);
+    let value_line = line(&value_style, 42.0, 30.0);
+    let detail_line = line(&detail_style, 32.0, 24.0);
+    let why_line = line(&why_style, 34.0, 26.0);
+    let between = p.v(2.0);
+
+    let left = p.v(96.0);
+    let label_x = left + r(52.0);
+    let label_width = info
+        .stages
+        .iter()
+        .flat_map(|s| {
+            let rate = s.out.as_ref().and_then(|c| c.text.as_deref());
+            [
+                measure(&label_style, &s.label, 0.0),
+                rate.map_or(0.0, |t| measure(&rate_style, t, 0.0)),
+            ]
+        })
+        .fold(0.0, f32::max);
+    let fig_x = label_x + label_width + p.v(48.0);
+    let room = (p.width - fig_x - p.v(48.0)).max(0.0);
+
+    let figure = |s: &Stage, details: bool| {
+        let mut h = if s.value.is_some() { value_line } else { 0.0 };
+        if details && (s.detail.is_some() || s.cost.is_some()) {
+            h += between + detail_line;
+        }
+        if s.why.is_some() {
+            h += between + why_line;
+        }
+        h.max(label_line)
+    };
+    // Below a stage, room for its rate under the label and for the dots; the mock's 64 when
+    // `full`.
+    let plan = |details: bool, full: bool| {
+        let heights: Vec<f32> = info.stages.iter().map(|s| figure(s, details)).collect();
+        let gaps: Vec<f32> = heights
+            .iter()
+            .take(info.stages.len().saturating_sub(1))
+            .map(|h| {
+                let least = (label_line + 1.6 * rate_style.size - h).max(r(24.0));
+                if full { p.v(64.0).max(least) } else { least }
+            })
+            .collect();
+        let chain = heights.iter().sum::<f32>() + gaps.iter().sum::<f32>();
+        (heights, gaps, chain)
+    };
+    let top = p.v(72.0).max(top_min);
+    let header = file_line + p.v(34.0);
+    // Too tall for the window: the gaps close up first, then the file name goes, then the
+    // second lines; what still does not fit is left out from the bottom.
+    let room_down = bottom_max - top;
+    let (details, with_file, (heights, gaps, chain)) = [
+        (true, true, plan(true, true)),
+        (true, true, plan(true, false)),
+        (true, false, plan(true, false)),
+    ]
+    .into_iter()
+    .find(|(_, file, (.., chain))| chain + if *file { header } else { 0.0 } <= room_down)
+    .unwrap_or_else(|| (false, false, plan(false, false)));
+    let total = chain.min(room_down) + if with_file { header } else { 0.0 };
+
+    // `.vig`: the corner shade, a vertical gradient under a horizontal mask.
+    let widest = info
+        .stages
+        .iter()
+        .flat_map(|s| [s.value.as_deref(), s.detail.as_deref(), s.why.as_deref()])
+        .flatten()
+        .map(|t| measure(&value_style, t, 0.0))
+        .fold(0.0, f32::max)
+        .min(room);
+    let shade = p.rect(
+        0.0,
+        (top - p.v(72.0)).max(0.0),
+        (fig_x + widest + p.v(600.0)).max(p.v(1500.0)).min(p.width),
+        (top + total + p.v(280.0)).min(p.height),
+    );
+    p.vignette(
+        shade,
+        &[(0.0, 0.80), (0.72, 0.70), (1.0, 0.0)],
+        &[(0.0, 1.0), (0.5, 0.85), (1.0, 0.0)],
+    );
+
+    let mut y = top;
+    if with_file {
+        let name = fit(
+            &info.file,
+            &file_style,
+            p.width - label_x - p.v(48.0),
+            measure,
+        );
+        let baseline = baseline_in(y, file_line, file_style.size);
+        p.text(file_style, &name, label_x, baseline, 0.0);
+        y += header;
+    }
+    let cx = left + r(21.0);
+    let ring_side = r(38.0);
+    let mut tops = vec![y];
+    for (h, gap) in heights.iter().zip(&gaps) {
+        let last = *tops.last().unwrap();
+        tops.push(last + h + gap);
+    }
+    let shown = tops
+        .iter()
+        .zip(&heights)
+        .take_while(|(y, h)| *y + *h <= bottom_max)
+        .count();
+    for (i, stage) in info.stages.iter().enumerate().take(shown) {
+        let y = tops[i];
+        let cy = y + label_line / 2.0;
+        let off = stage.node == Node::Off;
+        match stage.node {
+            Node::On => {
+                p.shape(Shape::circle(
+                    cx.round() as i32,
+                    cy.round() as i32,
+                    even(r(32.0)) as u32,
+                    white(0.16),
+                ));
+                p.shape(Shape::circle(
+                    cx.round() as i32,
+                    cy.round() as i32,
+                    even(r(16.0)) as u32,
+                    white(1.0),
+                ));
+            }
+            Node::Stepped => {
+                p.shape(Shape::circle(
+                    cx.round() as i32,
+                    cy.round() as i32,
+                    even(r(16.0)) as u32,
+                    white(1.0),
+                ));
+                let x = cx - ring_side / 2.0;
+                p.icon_px(icons::RING_STEPPED, x, cy, ring_side, 2.53, AMBER);
+            }
+            Node::Off => {
+                let x = cx - ring_side / 2.0;
+                p.icon_px(icons::RING_OFF, x, cy, ring_side, 3.16, AMBER);
+            }
+        }
+        let label = if off { dim(label_style) } else { label_style };
+        let baseline = baseline_in(y, label_line, label.size);
+        p.text(label, &stage.label, label_x, baseline, 0.0);
+
+        let mut line_top = y;
+        if let Some(value) = &stage.value {
+            let style = if off { dim(value_style) } else { value_style };
+            let baseline = baseline_in(line_top, value_line, style.size);
+            parts(p, style, value, (fig_x, baseline), room, measure);
+            line_top += value_line;
+        }
+        if let Some(detail) = stage.detail.as_ref().filter(|_| details) {
+            line_top += between;
+            let baseline = baseline_in(line_top, detail_line, detail_style.size);
+            parts(p, detail_style, detail, (fig_x, baseline), room, measure);
+            line_top += detail_line;
+        }
+        if let Some(cost) = stage.cost.as_ref().filter(|_| details) {
+            line_top += between;
+            let baseline = baseline_in(line_top, detail_line, detail_style.size);
+            let text = fit(&cost.text, &detail_style, room, measure);
+            p.text(detail_style, &text, fig_x, baseline, 0.0);
+            let x = fig_x + measure(&detail_style, &text, 0.0) + p.v(18.0);
+            if x + r(141.0) <= fig_x + room {
+                cost_bars(p, cost, (x, baseline + r(3.0)), rs);
+            }
+            line_top += detail_line;
+        }
+        if let Some(why) = &stage.why {
+            line_top += between;
+            let text = fit(why, &why_style, room, measure);
+            let baseline = baseline_in(line_top, why_line, why_style.size);
+            p.text(why_style, &text, fig_x, baseline, 0.0);
+        }
+
+        let (Some(out), Some(next)) = (&stage.out, tops[..shown].get(i + 1)) else {
+            continue;
+        };
+        let next_cy = next + label_line / 2.0;
+        // Dots as dense as the rate: 12 px apart at 23.976, 5.5 at 165.
+        let dot = even(r(4.0));
+        let pitch =
+            r(12.0 * (23.976 / out.per_second.unwrap_or(23.976)).powf(0.4) as f32).max(dot + 1.5);
+        let color = if out.dim { white(0.30) } else { white(1.0) };
+        let (from, to) = (cy + r(23.0), next_cy - r(27.0));
+        let mut d = from + dot / 2.0;
+        while d <= to - dot / 2.0 {
+            p.shape(Shape::circle(
+                cx.round() as i32,
+                d.round() as i32,
+                dot as u32,
+                color,
+            ));
+            d += pitch;
+        }
+        if let Some(text) = &out.text {
+            let style = if out.dim { dim(rate_style) } else { rate_style };
+            let mid = (y + label_line + next) / 2.0;
+            let baseline = baseline_in(mid - style.size / 2.0, style.size, style.size);
+            p.text(style, text, label_x, baseline, 0.0);
+        }
+    }
+}
+
+/// `text` from `x` on `baseline`, its " · " separators fainter, as the mock's `.sep`; cut with an
+/// ellipsis, separators and all, when wider than `room`.
+fn parts(
+    p: &mut Page,
+    style: TextStyle,
+    text: &str,
+    (x, baseline): (f32, f32),
+    room: f32,
+    measure: &mut Measure,
+) {
+    let sep = TextStyle {
+        color: white(0.38),
+        ..style
+    };
+    let pad = 0.3 * style.size;
+    let pieces: Vec<&str> = text.split(" · ").collect();
+    let sep_width = measure(&sep, "·", 0.0) + 2.0 * pad;
+    let width = pieces.iter().map(|t| measure(&style, t, 0.0)).sum::<f32>()
+        + sep_width * (pieces.len() - 1) as f32;
+    if width > room {
+        let text = fit(text, &style, room, measure);
+        p.text(style, &text, x, baseline, 0.0);
+        return;
+    }
+    let mut pen = x;
+    for (i, piece) in pieces.iter().enumerate() {
         if i > 0 {
-            let rule = p.v(1.0).max(1.0);
-            p.fill(left, y, label_right, y + rule, white(0.16));
-            p.fill(
-                value_left,
-                y,
-                value_left + p.v(VALUE),
-                y + rule,
-                white(0.16),
-            );
-            line += p.v(1.0);
+            p.text(sep, "·", pen + pad, baseline, 0.0);
+            pen += sep_width;
         }
-        let label = fit(&row.label, &label_style, p.v(LABEL), measure);
-        let x = label_right - measure(&label_style, &label, 0.0);
-        p.text(
-            label_style,
-            &label,
+        p.text(style, piece, pen, baseline, 0.0);
+        pen += measure(&style, piece, 0.0);
+    }
+}
+
+/// The restoration's cost over the last seconds, newest at the right, in a 141 x 24 box whose
+/// bottom is `bottom`, under a hairline at one refresh; the bars and the line keep to the box.
+fn cost_bars(p: &mut Page, cost: &Cost, (x, bottom): (f32, f32), rs: f32) {
+    const BARS: usize = 24;
+    let (h, pitch, bar) = (24.0 * rs, 6.0 * rs, (3.0 * rs).max(1.0));
+    let peak = cost.recent_ms.iter().copied().fold(0.0, f32::max);
+    let full = cost.budget_ms.unwrap_or(0.0).max(peak) / 0.76;
+    if full <= 0.0 {
+        return;
+    }
+    let shown = &cost.recent_ms[cost.recent_ms.len().saturating_sub(BARS)..];
+    for (k, ms) in shown.iter().enumerate() {
+        let left = x + (BARS - shown.len() + k) as f32 * pitch;
+        let top = bottom - (ms / full * h).max(1.0);
+        p.fill(left, top, left + bar, bottom, white(0.62));
+    }
+    if let Some(budget) = cost.budget_ms {
+        let y = bottom - budget / full * h;
+        let thick = (1.5 * rs).max(1.0);
+        p.fill(
             x,
-            line + p.v(baseline_in(0.0, LINE, 34.0)),
-            0.0,
+            y,
+            x + (BARS - 1) as f32 * pitch + bar,
+            y + thick,
+            white(0.28),
         );
-        let value = fit(&row.value, &value_style, p.v(VALUE), measure);
-        p.text(
-            value_style,
-            &value,
-            value_left,
-            line + p.v(baseline_in(0.0, LINE, 46.0)),
-            0.0,
-        );
-        for (n, text) in detail.iter().enumerate() {
-            let top = LINE + SMALL_GAP + SMALL_LINE * n as f32;
-            let baseline = baseline_in(top, SMALL_LINE, 34.0);
-            p.text(detail_style, text, value_left, line + p.v(baseline), 0.0);
-        }
-        y += p.v(row_height(i, detail.len()));
     }
 }
 
@@ -1766,6 +2176,7 @@ pub fn choice_names(key: Key, lang: UiLang) -> Vec<&'static str> {
         | Key::ImageGrain
         | Key::ImageChromaGuided
         | Key::Resume
+        | Key::StillLock
         | Key::SubStyleAss => &[OnMasc, OffMasc],
         Key::ImageEdgeUpscale => &[OnFem, OffFem],
         Key::Hwdec => &[Auto, Never],
@@ -2143,6 +2554,105 @@ mod tests {
             .collect()
     }
 
+    /// The page of looks with thirty saved looks, one of them with a name far wider than the
+    /// column, `active` the look in use.
+    fn many_looks(screen: (u32, u32), active: &str) -> (UiState, UiData) {
+        let (mut state, mut data, _) = crate::ui::Screen::Leg.fixture(screen).unwrap();
+        let view = data.settings.as_mut().unwrap();
+        let mine = view.looks.last().unwrap().clone();
+        for n in 0..30 {
+            let mut look = mine.clone();
+            look.name = if n == 0 {
+                "Legenda amarela grande para filmes antigos com contorno grosso".into()
+            } else {
+                format!("Modelo {n:02}")
+            };
+            view.looks.push(look);
+        }
+        view.values.sub_style = active.into();
+        state.scroll = -1.0;
+        (state, data)
+    }
+
+    #[test]
+    fn many_looks_scroll_alone_over_a_fixed_line_of_actions() {
+        for screen in [(2560, 1440), (1280, 720)] {
+            let (state, data) = many_looks(screen, "Modelo 28");
+            let (items, hits) = layout(&state, &data, screen, &mut fixed);
+            let window = hits
+                .iter()
+                .find(|h| matches!(h.action, Action::Scroll(..)))
+                .expect("the list scrolls")
+                .rect;
+            let (top, bottom) = (window.y, window.y + window.h as i32);
+            // Opening shows the active look, far down the list, in the window.
+            assert!(scroll_shown(&hits).unwrap() > 0.0, "{screen:?}");
+            let looks: Vec<_> = hits
+                .iter()
+                .filter(|h| matches!(h.action, Action::Look(_)))
+                .collect();
+            assert!(looks.iter().all(|h| h.rect.y >= top && h.rect.y < bottom));
+            let active = data.settings.as_ref().unwrap().look().unwrap().0;
+            assert!(looks.iter().any(|h| h.action == Action::Look(active as u8)));
+            // One line of actions under the window, and the fields with Posição beside it.
+            let drawn = texts(&items);
+            let at = |word: &str| {
+                drawn
+                    .iter()
+                    .find(|t| t.0 == word)
+                    .unwrap_or_else(|| panic!("{word} drawn at {screen:?}"))
+                    .clone()
+            };
+            for word in ["Novo estilo", "Duplicar", "Renomear", "Apagar"] {
+                assert!(at(word).2 > bottom, "{word} under the list at {screen:?}");
+            }
+            assert!((at("Apagar").2 as f32) < screen.1 as f32);
+            assert!(
+                hits.iter()
+                    .any(|h| h.action == Action::LookOp(LookOp::Rename))
+            );
+            assert!(at("Posição").2 > at("Fundo").2);
+            assert!((at("Posição").2 as f32) < screen.1 as f32);
+            assert!(at("Posição").1 > window.x as f32 + window.w as f32);
+            // A name wider than the column is cut; with the list at its top it shows.
+            let (mut state, data) = (state, data);
+            state.scroll = 0.0;
+            let (items, _) = layout(&state, &data, screen, &mut fixed);
+            assert!(
+                texts(&items)
+                    .iter()
+                    .any(|t| t.0.starts_with("Legenda amarela") && t.0.ends_with('…')),
+                "{screen:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_factory_look_shows_rename_and_delete_inert_and_a_long_rename_shows_its_end() {
+        let screen = (2560, 1440);
+        let (state, data) = many_looks(screen, "");
+        let (items, hits) = layout(&state, &data, screen, &mut fixed);
+        assert!(texts(&items).iter().any(|t| t.0 == "Renomear"));
+        assert!(
+            !hits
+                .iter()
+                .any(|h| matches!(h.action, Action::LookOp(LookOp::Rename | LookOp::Delete)))
+        );
+        let long = "Legenda amarela grande para filmes antigos com contorno grosso";
+        let (mut state, data) = many_looks(screen, long);
+        state.name_edit = Some(super::super::data::NameEdit {
+            text: format!("{long} e mais"),
+            selected: false,
+            preedit: String::new(),
+        });
+        let (items, _) = layout(&state, &data, screen, &mut fixed);
+        assert!(
+            texts(&items)
+                .iter()
+                .any(|t| t.0.starts_with('…') && t.0.ends_with("grosso e mais"))
+        );
+    }
+
     fn with_tracks() -> UiData {
         let (_, mut data, _) = crate::ui::Screen::Faixas.fixture((2560, 1440)).unwrap();
         data.position = 312.0;
@@ -2211,7 +2721,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("{text} {nth}: {t:?}"))
                 .3
         };
-        for head in ["Áudio", "Legenda", "Álamo AC3 2.0", "Dekinai · ASS"] {
+        for head in ["Áudio", "Legenda", "Álamo AC3 2.0", "Dekinai"] {
             assert!(t.iter().any(|(s, ..)| s == head), "{head}");
         }
         assert_eq!(color("Português", 0), white(1.0));
@@ -2270,77 +2780,71 @@ mod tests {
     }
 
     #[test]
-    fn a_long_list_shrinks_into_the_room_between_the_corners() {
+    fn a_long_list_turns_to_one_line_entries_that_scroll_above_the_subtitle() {
         let mut data = with_tracks();
-        data.subtitles = (0..12)
+        data.subtitles = (0..42)
             .map(|i| TrackItem {
                 id: Some(10 + i),
                 name: format!("Legenda {i}"),
-                detail: Some("ASS".into()),
+                detail: Some("SDH".into()),
                 active: i == 0,
+                external: false,
             })
+            .chain([TrackItem {
+                id: None,
+                name: "Sem legenda".into(),
+                detail: None,
+                active: false,
+                external: false,
+            }])
             .collect();
-        let (_, hits) = layout(&tracks_state(None), &data, (2560, 1440), &mut fixed);
+        let state = tracks_state(None);
+        let (items, hits) = layout(&state, &data, (2560, 1440), &mut fixed);
+        let t = texts(&items);
+        // The header counts the tracks, not "Sem legenda"; the short audio column has no count.
+        assert!(t.iter().any(|(s, ..)| s == " · 42"), "{t:?}");
+        assert_eq!(t.iter().filter(|(s, ..)| s.starts_with(" · ")).count(), 1);
+        // One-line entries: the name and its detail on one baseline.
+        let name = t.iter().find(|(s, ..)| s == "Legenda 0").unwrap();
+        let detail = t.iter().find(|(s, ..)| s == "SDH").unwrap();
+        assert_eq!(name.2, detail.2);
+        assert!(detail.1 > name.1);
+        // The shown rows keep between the title and the subtitle's line.
         let entries: Vec<_> = hits
             .iter()
             .filter(|h| matches!(h.action, Action::Subtitle(_)))
             .collect();
-        assert_eq!(entries.len(), 12);
+        assert!(
+            entries.len() >= 9 && entries.len() < 43,
+            "{}",
+            entries.len()
+        );
         let top = entries.iter().map(|h| h.rect.y).min().unwrap();
         let bottom = entries
             .iter()
             .map(|h| h.rect.y + h.rect.h as i32)
             .max()
             .unwrap();
-        assert!(top >= 150 && bottom <= 1290, "{top}..{bottom}");
-    }
-
-    #[test]
-    fn the_information_panel_aligns_labels_right_and_values_left() {
-        let (state, data, _) = crate::ui::Screen::Info.fixture((2560, 1440)).unwrap();
-        let (items, hits) = layout(&state, &data, (2560, 1440), &mut fixed);
-        let t = texts(&items);
-        let find = |text: &str| t.iter().find(|(s, ..)| s == text).unwrap().clone();
-        let labels = ["Arquivo", "Vídeo", "Áudio", "Legenda", "Tela"];
-        let values = [
-            "Bokurano 18 - Realidade.mkv",
-            "H.264 High 10",
-            "AC-3 2.0",
-            "ASS",
-            "2560×1440",
-        ];
-        let mut last = 0;
-        for (label, value) in labels.into_iter().zip(values) {
-            let (l, v) = (find(label), find(value));
-            // Labels end on the 300 px column's right edge, 548 + 300.
-            let style = TextStyle::new(34.0, 400.0, 0);
-            assert!(
-                (l.1 + fixed(&style, label, 0.0) - 848.0).abs() < 0.5,
-                "{label}"
-            );
-            assert_eq!(v.1, 912.0, "{value}");
-            assert!(v.2 > last);
-            last = v.2;
-        }
-        assert!(find("524 MB · 23:17").2 > find("Bokurano 18 - Realidade.mkv").2);
-        // A faint rule over every row but the first, in both columns.
-        let rules = items
+        assert!(top >= 230 && bottom <= 1010, "{top}..{bottom}");
+        // Scrolled to its end, the list shows "Sem legenda" and still ends above the subtitle.
+        let max = scroll_room(&hits, Some((1500.0, 600.0))).expect("the list scrolls");
+        let mut end = state.clone();
+        end.scroll = max;
+        let (items, hits) = layout(&end, &data, (2560, 1440), &mut fixed);
+        assert!(texts(&items).iter().any(|(s, ..)| s == "Sem legenda"));
+        answers(&hits, &[Action::Subtitle(None)]);
+        assert!(
+            hits.iter()
+                .filter(|h| matches!(h.action, Action::Subtitle(_)))
+                .all(|h| h.rect.y + h.rect.h as i32 <= 1010)
+        );
+        // A 1280 x 720 window lays out the same, at half the size.
+        let (_, small) = layout(&state, &data, (1280, 720), &mut fixed);
+        let entries = small
             .iter()
-            .filter(
-                |i| matches!(i, DrawItem::Shape(s) if s.rect.h == 1 && s.color_a == white(0.16)),
-            )
+            .filter(|h| matches!(h.action, Action::Subtitle(_)))
             .count();
-        assert_eq!(rules, 2 * (labels.len() - 1));
-        assert_eq!(
-            hit(&hits, 1280.0, 720.0).map(|h| h.action),
-            Some(Action::Inside)
-        );
-        assert_eq!(
-            hit(&hits, 200.0, 720.0).map(|h| h.action),
-            Some(Action::ClosePanel)
-        );
-        let (x, y) = center(&hits, Action::Info);
-        assert_eq!(hit(&hits, x, y).map(|h| h.action), Some(Action::Info));
+        assert!(entries >= 9 && entries < 43, "{entries}");
     }
 
     /// Every action's click area answers at its center.
@@ -2387,14 +2891,14 @@ mod tests {
         assert!(items.iter().any(|i| matches!(i, DrawItem::Shape(s)
             if s.color_a == white(0.66) && s.rect.x as f32 <= full.1 + 1.0
                 && (s.rect.y - full.2).abs() < 30)));
-        // A rule over every row: two in each mode's column, eight in the third.
+        // A rule over every row: two in each mode's column, nine in the third.
         let rules = items
             .iter()
             .filter(
                 |i| matches!(i, DrawItem::Shape(s) if s.rect.h == 1 && s.color_a == white(0.16)),
             )
             .count();
-        assert_eq!(rules, 2 + 2 + 8);
+        assert_eq!(rules, 2 + 2 + 9);
         answers(
             &hits,
             &[
@@ -2408,6 +2912,7 @@ mod tests {
                 Action::Setting(Key::Interp, Some(3)),
                 Action::Setting(Key::Pacing, Some(1)),
                 Action::Setting(Key::CadenceDedup, Some(1)),
+                Action::Setting(Key::StillLock, Some(0)),
                 Action::Setting(Key::AudioLang, Some(1)),
                 Action::Setting(Key::SubLang, Some(0)),
                 Action::Looks,
@@ -2525,7 +3030,7 @@ mod tests {
         answers(&hits, &[resume]);
         let window = hits
             .iter()
-            .find(|h| matches!(h.action, Action::Scroll(_)))
+            .find(|h| matches!(h.action, Action::Scroll(..)))
             .unwrap()
             .rect;
         let names = [
@@ -2578,7 +3083,7 @@ mod tests {
         let max = scroll_room(&hits, None).expect("the image section passes a 360-line window");
         let window = hits
             .iter()
-            .find(|h| matches!(h.action, Action::Scroll(_)))
+            .find(|h| matches!(h.action, Action::Scroll(..)))
             .unwrap()
             .rect;
         let (top, bottom) = (window.y, window.y + window.h as i32);
@@ -2625,11 +3130,6 @@ mod tests {
         let (_, hits) = layout(&state, &data, size, &mut fixed);
         assert!(hits.iter().any(|h| matches!(h.action, Action::Audio(_))));
         assert!(!hits.iter().any(|h| matches!(h.action, Action::Subtitle(_))));
-        let (state, data, _) = crate::ui::Screen::Info.fixture(size).unwrap();
-        let (items, hits) = layout(&state, &data, size, &mut fixed);
-        let first = &data.info[0];
-        assert!(texts(&items).iter().any(|r| r.0 == first.value));
-        answers(&hits, &[Action::Section(1)]);
     }
 
     #[test]
@@ -2691,29 +3191,57 @@ mod tests {
     }
 
     #[test]
-    fn a_detail_wider_than_its_column_wraps_between_its_parts() {
+    fn the_stats_overlay_lays_out_variant_b_and_leaves_the_picture_playing() {
         let (state, mut data, _) = crate::ui::Screen::Info.fixture((2560, 1440)).unwrap();
-        let before = texts(&layout(&state, &data, (2560, 1440), &mut fixed).0);
-        let tela = |t: &[(String, f32, i32, u32)]| t.iter().find(|r| r.0 == "Tela").unwrap().2;
-        data.info[1].detail = Some(
-            "1280×720 · 23,976 quadros/s · 10 bits · BT.709 · decodificado no processador".into(),
+        let (items, hits) = layout(&state, &data, (2560, 1440), &mut fixed);
+        // No shade over the picture, no click area, no controls: only the corner.
+        assert!(hits.is_empty(), "{hits:?}");
+        assert!(
+            !items
+                .iter()
+                .any(|i| matches!(i, DrawItem::Shape(s) if s.rect.w == 2560 && s.rect.h == 1440))
         );
-        let after = texts(&layout(&state, &data, (2560, 1440), &mut fixed).0);
-        let lines: Vec<_> = after
-            .iter()
-            .filter(|r| r.1 == 912.0 && r.2 > 540 && r.2 < 700)
-            .map(|r| (r.0.as_str(), r.2))
-            .collect();
+        let t = texts(&items);
+        let at = |name: &str| t.iter().find(|r| r.0 == name).unwrap().clone();
+        // The file at the labels' left, 52 px right of the panel's 96; the first stage 34 px under it.
+        let info = data.info.clone().unwrap();
+        assert_eq!((at(&info.file).1, at(&info.file).2), (148.0, 101));
+        assert_eq!((at("Decodificação").1, at("Decodificação").2), (148.0, 175));
+        // Values 48 px right of the widest label, on the label's line.
+        let figure = 148.0 + 13.0 * 18.0 + 48.0;
+        assert_eq!((at("H.264").1, at("H.264").2), (figure, 174));
+        assert_eq!(at("·").3, white(0.38));
+        // A lit node with its halo on the rail, 21 px into it.
+        let node = |d: u32| {
+            items.iter().any(|i| {
+                matches!(i, DrawItem::Shape(s) if s.rect.w == d && s.rect.x + d as i32 / 2 == 117)
+            })
+        };
+        assert!(node(16) && node(32));
+        assert!(!items.iter().any(|i| matches!(i, DrawItem::Icon { .. })));
+
+        // The interpolation off: a hollow amber ring and its reason, in amber italics.
+        let (facts, mut stats) = (
+            crate::ui::data::MediaFacts {
+                file_name: info.file.clone(),
+                ..Default::default()
+            },
+            crate::stats::Stats::default(),
+        );
+        stats.interp_setting = crate::interp::Mode::Camera;
+        stats.interp_off = Some(crate::stats::InterpOff::BesideNetwork);
+        data.info = Some(crate::ui::data::pipeline(&facts, &stats, false, UiLang::Pt));
+        let (items, _) = layout(&state, &data, (2560, 1440), &mut fixed);
+        let amber = rgba(236, 184, 110, 0.95);
+        assert!(items.iter().any(|i| matches!(i,
+            DrawItem::Icon { path, color, .. } if *path == icons::RING_OFF && *color == amber)));
+        let t = texts(&items);
+        let why = t.iter().find(|r| r.0 == "a placa não aguentou as duas").unwrap();
+        assert_eq!(why.3, amber);
         assert_eq!(
-            lines,
-            [
-                ("1280×720 · 23,976 quadros/s · 10 bits · BT.709", 583),
-                ("decodificado no processador", 630),
-            ],
-            "{after:?}"
+            t.iter().find(|r| r.0 == "Interpolação").unwrap().3,
+            white(0.38)
         );
-        // The grid grows by one 47.6 px line, 52 % of it upward (`translate(-50%, -52%)`).
-        assert!((22..=23).contains(&(tela(&after) - tela(&before))));
     }
 
     #[test]
@@ -2740,8 +3268,11 @@ mod tests {
         let t = texts(&layout(&state, &d, (2560, 1440), &mut fixed).0);
         assert_eq!(t[0].0, "Mudo");
         for (notice, words) in [
-            (Notice::Audio, ["Áudio", "Português"]),
-            (Notice::Subtitle, ["Legenda", "Português"]),
+            (Notice::Audio, ["Áudio", "Português", "Álamo AC3 2.0"]),
+            (
+                Notice::Subtitle,
+                ["Legenda", "Português", "Joseph, Hakamatsu & markubex"],
+            ),
         ] {
             state.notice = Some((notice, std::time::Instant::now()));
             let t = texts(&layout(&state, &d, (2560, 1440), &mut fixed).0);
@@ -2749,7 +3280,8 @@ mod tests {
             assert_eq!(found, words);
             // Right-aligned on the screen's edge less 96 px.
             for (text, x, _, color) in &t {
-                let size = if *color == white(DIM) { 38.0 } else { 84.0 };
+                // Head and detail 38 px, the name 84.
+                let size = if *color == white(1.0) { 84.0 } else { 38.0 };
                 let style = TextStyle::new(size, 400.0, 0);
                 assert!(
                     (x + fixed(&style, text, 0.0) - 2464.0).abs() < 0.5,

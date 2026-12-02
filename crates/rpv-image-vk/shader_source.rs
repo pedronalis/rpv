@@ -228,6 +228,125 @@ pub fn with_edge(production: &str) -> String {
         include_str!("src/edge.wgsl"),
     )
 }
+/// Freezes whether a conversion guides the chroma by the luma; a guided one reads no preloaded tile.
+pub fn with_guided_chroma(source: &str, guided: bool) -> String {
+    let source = source
+        .replace("params[837u]!=0u", if guided { "true" } else { "false" })
+        .replace("params[837u]==0u", if guided { "false" } else { "true" });
+    if guided {
+        source.replace("{wide_preload_uv(gid.xy,local);}", "{}")
+    } else {
+        source
+    }
+}
+/// Empties the side of every branch whose condition the frontend folded to a constant (the frozen
+/// pass, transfer and chroma selectors), then drops what no entry point reaches. The driver
+/// compiles only the live pass, so a cold start no longer waits for every other pass of the
+/// uber-shader; the kept statements and their order are untouched.
+// Only the build script prunes; the library shares this file for its tests.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn without_dead_branches(module: &mut naga::Module) {
+    use naga::{Block, Expression, Handle, Literal, Statement, SwitchValue};
+    use std::collections::HashSet;
+    type Dead = HashSet<Handle<Expression>>;
+    // Expressions a removed block defines: none of them can be used outside it.
+    fn defined(b: &Block, dead: &mut Dead) {
+        for statement in b.iter() {
+            match statement {
+                Statement::Emit(range) => dead.extend(range.clone()),
+                Statement::Call {
+                    result: Some(r), ..
+                }
+                | Statement::Atomic {
+                    result: Some(r), ..
+                } => {
+                    dead.insert(*r);
+                }
+                Statement::WorkGroupUniformLoad { result, .. } => {
+                    dead.insert(*result);
+                }
+                Statement::If { accept, reject, .. } => {
+                    defined(accept, dead);
+                    defined(reject, dead);
+                }
+                Statement::Switch { cases, .. } => {
+                    cases.iter().for_each(|c| defined(&c.body, dead))
+                }
+                Statement::Block(inner) => defined(inner, dead),
+                Statement::Loop {
+                    body, continuing, ..
+                } => {
+                    defined(body, dead);
+                    defined(continuing, dead);
+                }
+                _ => {}
+            }
+        }
+    }
+    fn remove(b: &mut Block, dead: &mut Dead) {
+        defined(b, dead);
+        *b = Block::new();
+    }
+    fn block(b: &mut Block, expressions: &naga::Arena<Expression>, dead: &mut Dead) {
+        for (statement, _) in b.span_iter_mut() {
+            match statement {
+                Statement::If {
+                    condition,
+                    accept,
+                    reject,
+                } => {
+                    match expressions[*condition] {
+                        Expression::Literal(Literal::Bool(true)) => remove(reject, dead),
+                        Expression::Literal(Literal::Bool(false)) => remove(accept, dead),
+                        _ => {}
+                    }
+                    block(accept, expressions, dead);
+                    block(reject, expressions, dead);
+                }
+                Statement::Switch { selector, cases } => {
+                    let value = match expressions[*selector] {
+                        Expression::Literal(Literal::U32(v)) => Some(SwitchValue::U32(v)),
+                        Expression::Literal(Literal::I32(v)) => Some(SwitchValue::I32(v)),
+                        _ => None,
+                    };
+                    if let Some(value) = value {
+                        let taken = cases
+                            .iter()
+                            .position(|c| c.value == value)
+                            .or_else(|| cases.iter().position(|c| c.value == SwitchValue::Default));
+                        // The taken case and every case it falls through into stay.
+                        let mut live = taken;
+                        for (i, case) in cases.iter_mut().enumerate() {
+                            if live == Some(i) {
+                                live = case.fall_through.then_some(i + 1);
+                            } else {
+                                remove(&mut case.body, dead);
+                            }
+                        }
+                    }
+                    for case in cases {
+                        block(&mut case.body, expressions, dead);
+                    }
+                }
+                Statement::Block(inner) => block(inner, expressions, dead),
+                Statement::Loop {
+                    body, continuing, ..
+                } => {
+                    block(body, expressions, dead);
+                    block(continuing, expressions, dead);
+                }
+                _ => {}
+            }
+        }
+    }
+    let functions = module.functions.iter_mut().map(|(_, f)| f);
+    for f in functions.chain(module.entry_points.iter_mut().map(|e| &mut e.function)) {
+        let mut dead = Dead::new();
+        block(&mut f.body, &f.expressions, &mut dead);
+        f.named_expressions.retain(|h, _| !dead.contains(h));
+    }
+    naga::compact::compact(module, naga::compact::KeepUnused::No);
+}
 /// Freeze immutable pass/transfer selectors before the driver allocates registers.
 pub fn specialized(source: &str, mode: u32, transfer: u32) -> String {
     assert!(mode < 18);
@@ -333,16 +452,46 @@ fn built_shaders() -> Vec<&'static [u8]> {
         include_bytes!(concat!(env!("OUT_DIR"), "/production32.spv")).as_slice(),
         include_bytes!(concat!(env!("OUT_DIR"), "/production8.spv")).as_slice(),
         include_bytes!(concat!(env!("OUT_DIR"), "/production16.spv")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-1.spv")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-4.spv")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-5.spv")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-6.spv")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-8.spv")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-13.spv")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-14.spv")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-15.spv")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-16.spv")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-18.spv")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-plain-1.spv")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-guided-1.spv")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-plain-4.spv")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-guided-4.spv")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-plain-5.spv")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-guided-5.spv")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-plain-6.spv")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-guided-6.spv")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-plain-8.spv")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-guided-8.spv")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-plain-13.spv")).as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-convert-guided-13.spv"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-plain-14.spv")).as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-convert-guided-14.spv"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-plain-15.spv")).as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-convert-guided-15.spv"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-plain-16.spv")).as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-convert-guided-16.spv"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-plain-18.spv")).as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-convert-guided-18.spv"
+        ))
+        .as_slice(),
         include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-1.spv")).as_slice(),
         include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-2.spv")).as_slice(),
         include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-3.spv")).as_slice(),
@@ -362,16 +511,106 @@ fn built_fused_shaders() -> Vec<&'static [u8]> {
         include_bytes!(concat!(env!("OUT_DIR"), "/production32-fma.spv")).as_slice(),
         include_bytes!(concat!(env!("OUT_DIR"), "/production8-fma.spv")).as_slice(),
         include_bytes!(concat!(env!("OUT_DIR"), "/production16-fma.spv")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-1-fma.spv")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-4-fma.spv")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-5-fma.spv")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-6-fma.spv")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-8-fma.spv")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-13-fma.spv")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-14-fma.spv")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-15-fma.spv")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-16-fma.spv")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-18-fma.spv")).as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-convert-plain-1-fma.spv"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-convert-guided-1-fma.spv"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-convert-plain-4-fma.spv"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-convert-guided-4-fma.spv"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-convert-plain-5-fma.spv"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-convert-guided-5-fma.spv"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-convert-plain-6-fma.spv"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-convert-guided-6-fma.spv"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-convert-plain-8-fma.spv"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-convert-guided-8-fma.spv"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-convert-plain-13-fma.spv"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-convert-guided-13-fma.spv"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-convert-plain-14-fma.spv"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-convert-guided-14-fma.spv"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-convert-plain-15-fma.spv"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-convert-guided-15-fma.spv"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-convert-plain-16-fma.spv"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-convert-guided-16-fma.spv"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-convert-plain-18-fma.spv"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-convert-guided-18-fma.spv"
+        ))
+        .as_slice(),
         include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-1-fma.spv")).as_slice(),
         include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-2-fma.spv")).as_slice(),
         include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-3-fma.spv")).as_slice(),
@@ -388,6 +627,18 @@ fn built_fused_shaders() -> Vec<&'static [u8]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_frozen_chroma_leaves_no_selector_to_the_driver() {
+        let production = include_str!("src/production.wgsl");
+        assert!(production.contains("if dispatch.mode==0u {wide_preload_uv(gid.xy,local);}"));
+        let source = specialized(production, 0, 1);
+        assert!(source.contains("params[837u]"));
+        for guided in [false, true] {
+            let frozen = with_guided_chroma(&source, guided);
+            assert!(!frozen.contains("params[837u]"));
+            assert_eq!(frozen.contains("{wide_preload_uv(gid.xy,local);}"), !guided);
+        }
+    }
     fn offsets_are_global(source: &str) -> bool {
         use naga::{Expression as E, Function, GlobalVariable, Handle};
         let module = naga::front::wgsl::parse_str(source).unwrap();
@@ -438,46 +689,93 @@ mod tests {
         true
     }
     #[test]
+    fn pruning_keeps_only_the_frozen_branch() {
+        // The selectors as `specialized` leaves them: literals the frontend folds.
+        let source = "
+            @group(0) @binding(0) var<storage, read_write> out: array<u32>;
+            fn only_if(x: u32) -> u32 { return x * 3u; }
+            fn only_case_1(x: u32) -> u32 { return x + 7u; }
+            fn kept(x: u32) -> u32 { return x + 11u; }
+            @compute @workgroup_size(1)
+            fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+                var v = id.x;
+                if 2u == 3u { let t = only_if(v); v = t; } else { v = v + 1u; }
+                switch 2u {
+                    case 1u: { v = only_case_1(v); }
+                    case 2u: { v = kept(v); }
+                    default: { v = 0u; }
+                }
+                out[id.x] = v;
+            }";
+        let mut module = naga::front::wgsl::parse_str(source).unwrap();
+        without_dead_branches(&mut module);
+        let names: Vec<_> = module
+            .functions
+            .iter()
+            .filter_map(|(_, f)| f.name.clone())
+            .collect();
+        assert_eq!(names, ["kept"]);
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .unwrap();
+    }
+    #[test]
     fn fused_source_and_actual_modules_use_only_the_guaranteed_fma() {
         let source = native_source(include_str!("src/kernels.wgsl"));
         naga::front::wgsl::parse_str(&source).unwrap();
-        for (fused, shaders) in [(false, built_shaders()), (true, built_fused_shaders())] {
-            for bytes in shaders {
-                let words = bytes
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|w| u32::from_le_bytes(*w))
-                    .collect::<Vec<_>>();
-                let mut at = 5;
-                let mut native = false;
-                let mut capability = false;
-                let mut rte = false;
-                while at < words.len() {
-                    let n = (words[at] >> 16) as usize;
-                    let op = words[at] & 65535;
-                    if op == 4427 {
-                        native = true;
-                    }
-                    if op == 17 && words[at + 1] == 6030 {
-                        capability = true;
-                    }
-                    if op == 16 && n == 4 && words[at + 2] == 4462 && words[at + 3] == 32 {
-                        rte = true;
-                    }
-                    if fused {
-                        assert!(
-                            !(op == 12 && n == 8 && words[at + 4] == 50),
-                            "unfused GLSL Fma leaked into guaranteed shader"
-                        );
-                    }
-                    at += n;
-                }
-                assert_eq!(native, fused);
-                assert_eq!(capability, fused);
-                assert_eq!(rte, fused);
+        // (native FMA, its capability, RTE mode, GLSL Fma) of one built module.
+        let scan = |bytes: &[u8]| {
+            let words = bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|w| u32::from_le_bytes(*w))
+                .collect::<Vec<_>>();
+            let mut at = 5;
+            let (mut native, mut capability, mut rte, mut glsl) = (false, false, false, false);
+            while at < words.len() {
+                let n = (words[at] >> 16) as usize;
+                let op = words[at] & 65535;
+                native |= op == 4427;
+                capability |= op == 17 && words[at + 1] == 6030;
+                rte |= op == 16 && n == 4 && words[at + 2] == 4462 && words[at + 3] == 32;
+                glsl |= op == 12 && n == 8 && words[at + 4] == 50;
+                at += n;
+            }
+            (native, capability, rte, glsl)
+        };
+        let (plain, fused) = (built_shaders(), built_fused_shaders());
+        assert_eq!(plain.len(), fused.len());
+        let mut fused_stages = 0;
+        for (i, (plain, fused)) in plain.into_iter().zip(fused).enumerate() {
+            let plain = scan(plain);
+            let fused = scan(fused);
+            assert_eq!(
+                (plain.0, plain.1, plain.2),
+                (false, false, false),
+                "module {i}"
+            );
+            assert!(
+                !fused.3,
+                "unfused GLSL Fma leaked into guaranteed shader {i}"
+            );
+            // The capability and RTE come exactly with native FMA. A stage module keeps only its
+            // own pass, which may hold no FMA at all; the whole modules (first four) must.
+            assert_eq!((fused.1, fused.2), (fused.0, fused.0), "module {i}");
+            assert!(fused.0 || !plain.3, "module {i} lost its native FMA");
+            if i < 4 {
+                assert!(plain.3 && fused.0, "whole module {i} lost its FMA");
+            } else if fused.0 {
+                fused_stages += 1;
             }
         }
+        assert!(
+            fused_stages > 0,
+            "no stage module was checked for native FMA"
+        );
     }
     #[test]
     fn native_fma_requires_its_capability_and_preserves_ids_and_precision() {
@@ -686,8 +984,22 @@ mod tests {
             );
         }
         for bytes in [
-            include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-16.spv")).as_slice(),
-            include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-16-fma.spv")).as_slice(),
+            include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-plain-16.spv")).as_slice(),
+            include_bytes!(concat!(
+                env!("OUT_DIR"),
+                "/production-convert-guided-16.spv"
+            ))
+            .as_slice(),
+            include_bytes!(concat!(
+                env!("OUT_DIR"),
+                "/production-convert-plain-16-fma.spv"
+            ))
+            .as_slice(),
+            include_bytes!(concat!(
+                env!("OUT_DIR"),
+                "/production-convert-guided-16-fma.spv"
+            ))
+            .as_slice(),
             include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-6.spv")).as_slice(),
             include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-6-fma.spv")).as_slice(),
         ] {
@@ -783,10 +1095,11 @@ mod tests {
             normalized,
             "normalization is not idempotent"
         );
-        for bytes in built_shaders()
+        for (i, bytes) in built_shaders()
             .into_iter()
+            .enumerate()
             .skip(1)
-            .chain(built_fused_shaders().into_iter().skip(1))
+            .chain(built_fused_shaders().into_iter().enumerate().skip(1))
         {
             let built = bytes
                 .as_chunks::<4>()
@@ -795,9 +1108,14 @@ mod tests {
                 .map(|w| u32::from_le_bytes(*w))
                 .collect::<Vec<_>>();
             assert_eq!(
-                strides(&built).len(),
-                2,
-                "actual build artifact has an illegal workgroup layout"
+                workgroup_layout(&built),
+                built,
+                "actual build artifact {i} has an illegal workgroup layout"
+            );
+            // The whole modules keep both storage arrays; a stage module keeps those it reads.
+            assert!(
+                strides(&built).len() == 2 || i >= 4 && strides(&built).len() < 2,
+                "actual build artifact {i} has an illegal workgroup layout"
             );
         }
     }
@@ -923,7 +1241,10 @@ mod precise_tests {
     #[test]
     fn built_pair_arithmetic_including_negation_keeps_rounding_steps() {
         use std::collections::BTreeSet;
-        for bytes in built_shaders().into_iter().chain(built_fused_shaders()) {
+        let (plain, fused) = (built_shaders(), built_fused_shaders());
+        let whole = plain.len();
+        let mut stages_checked = 0;
+        for (i, bytes) in plain.into_iter().chain(fused).enumerate() {
             let words: Vec<_> = bytes
                 .as_chunks::<4>()
                 .0
@@ -977,12 +1298,29 @@ mod precise_tests {
                     _ => (),
                 }
             }
-            assert!(negations > 0, "negative residual control is absent");
-            assert_eq!(
-                precise_pairs(&words),
-                words,
-                "precision normalization must be idempotent"
+            stages_checked += usize::from(i % whole >= 4 && !functions.is_empty());
+            // Stage modules may keep no negated pair; the whole modules (first four) must.
+            assert!(
+                negations > 0 || i % whole >= 4,
+                "negative residual control is absent in module {i}"
             );
+            // A pruned stage whose live pass calls no `wide_` helper is left unnormalized (the
+            // build checks that from the module); the whole modules (first four) must have them.
+            assert!(
+                !functions.is_empty() || i % whole >= 4,
+                "precise helpers are absent in whole module {i}"
+            );
+            if !functions.is_empty() {
+                assert_eq!(
+                    precise_pairs(&words),
+                    words,
+                    "precision normalization must be idempotent"
+                );
+            }
         }
+        assert!(
+            stages_checked > 0,
+            "no stage module kept a precise helper to check"
+        );
     }
 }

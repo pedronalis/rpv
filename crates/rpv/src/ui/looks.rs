@@ -63,8 +63,12 @@ fn color(rgb: Rgb, alpha: f32) -> u32 {
 
 /// The interface text of `look` at `size`: its family, weight, slant and colour.
 fn look_style(look: &SubStyle, size: f32, alpha: f32) -> TextStyle {
-    let style = TextStyle::new(size, if look.bold { 700.0 } else { 400.0 }, color(look.color, alpha))
-        .in_family(&look.family);
+    let style = TextStyle::new(
+        size,
+        if look.bold { 700.0 } else { 400.0 },
+        color(look.color, alpha),
+    )
+    .in_family(&look.family);
     if look.italic { style.italic() } else { style }
 }
 
@@ -85,7 +89,11 @@ fn look_text(
     let boxed = look.backdrop != Backdrop::None;
     let pad = if boxed { 0.22 * size } else { 0.0 };
     if boxed {
-        let shade = if look.backdrop == Backdrop::Full { 0.78 } else { 0.5 };
+        let shade = if look.backdrop == Backdrop::Full {
+            0.78
+        } else {
+            0.5
+        };
         p.fill(
             x,
             baseline - 0.96 * size,
@@ -138,7 +146,11 @@ fn look_text(
 
 /// The width [`look_text`] gives `text`.
 fn look_width(look: &SubStyle, text: &str, size: f32, measure: &mut Measure) -> f32 {
-    let pad = if look.backdrop == Backdrop::None { 0.0 } else { 0.44 * size };
+    let pad = if look.backdrop == Backdrop::None {
+        0.0
+    } else {
+        0.44 * size
+    };
     measure(&look_style(look, size, 1.0), text, 0.0) + pad
 }
 
@@ -180,20 +192,65 @@ fn head(
     (top + line + p.f(18.0, 6.0)).max(below)
 }
 
-/// The text shown for look `i`: the name being typed for the active one, else its name.
-fn shown_name(view: &SettingsView, state: &UiState, i: usize, lang: super::text::UiLang) -> String {
-    let active = view.look().map(|(a, _)| a);
+/// The name being typed, as it shows in `room`: whole, or its end after "…" so the caret
+/// stays in sight. Returns the shown text and the part of it typed so far (the rest is still
+/// being composed).
+fn typed_tail(
+    edit: &super::data::NameEdit,
+    style: &TextStyle,
+    room: f32,
+    measure: &mut Measure,
+) -> (String, String) {
+    let whole: Vec<char> = edit.text.chars().chain(edit.preedit.chars()).collect();
+    let typed = edit.text.chars().count();
+    let mut from = 0;
+    let shown = |from: usize| {
+        let lead = if from > 0 { "…" } else { "" };
+        lead.to_owned() + &whole[from..].iter().collect::<String>()
+    };
+    while from < whole.len() && measure(style, &shown(from), 0.0) > room {
+        from += 1;
+    }
+    let text = shown(from);
+    let lead = if from > 0 { "…" } else { "" };
+    let done = lead.to_owned() + &whole[from.min(typed)..typed].iter().collect::<String>();
+    (text, done)
+}
+
+/// Look `i`'s name as its row shows it in `room`: cut with "…", or the tail of the name
+/// being typed for the active one.
+fn shown_name(
+    view: &SettingsView,
+    state: &UiState,
+    i: usize,
+    (size, room): (f32, f32),
+    lang: super::text::UiLang,
+    measure: &mut Measure,
+) -> (String, Option<String>) {
+    let look = &view.looks[i];
+    let style = look_style(look, size, 1.0);
+    let room = room - (look_width(look, "", size, measure));
     match &state.name_edit {
-        Some(edit) if Some(i) == active => format!("{}{}", edit.text, edit.preedit),
-        _ => look_name(&view.looks[i].name, lang).to_owned(),
+        Some(edit) if Some(i) == view.look().map(|(a, _)| a) => {
+            // The caret after the text keeps a little room of its own.
+            let (text, done) = typed_tail(edit, &style, room - 0.12 * size, measure);
+            (text, Some(done))
+        }
+        _ => (
+            fit(look_name(&look.name, lang), &style, room, measure),
+            None,
+        ),
     }
 }
 
-/// The caret and the selection of the name being typed, drawn over the text at `x`.
+/// The caret and the selection of the name being typed, drawn over the text at `x`; `done` is
+/// the typed part of `shown`, the rest still composing.
+#[allow(clippy::too_many_arguments)]
 fn edit_marks(
     p: &mut Page,
     look: &SubStyle,
     state: &UiState,
+    (shown, done): (&str, &str),
     size: f32,
     (x, baseline): (f32, f32),
     measure: &mut Measure,
@@ -201,38 +258,95 @@ fn edit_marks(
     let Some(edit) = &state.name_edit else {
         return;
     };
-    let pad = if look.backdrop == Backdrop::None { 0.0 } else { 0.22 * size };
+    let pad = if look.backdrop == Backdrop::None {
+        0.0
+    } else {
+        0.22 * size
+    };
     let style = look_style(look, size, 1.0);
-    let typed = measure(&style, &edit.text, 0.0);
+    let typed = measure(&style, done, 0.0);
     let x = x + pad;
     if edit.selected && !edit.text.is_empty() {
-        p.fill(x, baseline - 0.9 * size, x + typed, baseline + 0.25 * size, white(0.22));
+        p.fill(
+            x,
+            baseline - 0.9 * size,
+            x + typed,
+            baseline + 0.25 * size,
+            white(0.22),
+        );
     }
+    let end = x + measure(&style, shown, 0.0);
     if !edit.preedit.is_empty() {
-        let composing = measure(&style, &edit.preedit, 0.0);
         let under = baseline + 0.12 * size;
-        p.fill(x + typed, under, x + typed + composing, under + p.density().max(1.0), white(0.9));
+        p.fill(
+            x + typed,
+            under,
+            end,
+            under + p.density().max(1.0),
+            white(0.9),
+        );
     }
-    let end = x + measure(&style, &format!("{}{}", edit.text, edit.preedit), 0.0);
     let bar = (2.0 * p.density()).max(1.0);
-    p.fill(end + bar, baseline - 0.8 * size, end + 2.0 * bar, baseline + 0.15 * size, white(1.0));
+    p.fill(
+        end + bar,
+        baseline - 0.8 * size,
+        end + 2.0 * bar,
+        baseline + 0.15 * size,
+        white(1.0),
+    );
 }
 
-/// A line of actions (`.kind`) at `top` from `x`, soft and white under the cursor. Returns
-/// the bottom.
+/// The actions on the list, each with whether the active look allows it.
+fn look_ops(view: &SettingsView) -> Vec<(Msg, LookOp, bool)> {
+    let factory = view.look().is_none_or(|(_, l)| l.is_factory());
+    let mut acts = vec![
+        (Msg::NewStyle, LookOp::New, true),
+        (Msg::Duplicate, LookOp::Duplicate, true),
+        (Msg::Rename, LookOp::Rename, !factory),
+        (Msg::Delete, LookOp::Delete, !factory),
+    ];
+    if view.can_copy {
+        acts.push((Msg::CopyStyle, LookOp::Copy, true));
+    }
+    acts
+}
+
+/// The height of [`actions`] between `x` and `right`: one line, or more on a narrow column.
+fn actions_height(
+    p: &Page,
+    view: &SettingsView,
+    names: &Names,
+    (x, right): (f32, f32),
+    measure: &mut Measure,
+) -> f32 {
+    let words: Vec<&str> = look_ops(view)
+        .iter()
+        .map(|(m, ..)| m.text(p.lang))
+        .collect();
+    let lines = names
+        .flow(p, &words, None, (x, right), measure)
+        .last()
+        .map_or(1, |&(_, _, line)| line + 1);
+    lines as f32 * names.line + (lines - 1) as f32 * names.row_gap
+}
+
+/// The line of actions under the list (`.lacts`) at `top` from `x`: "Novo estilo", then what
+/// the active look allows, the factory looks' Renomear and Apagar faint and inert. Returns the
+/// bottom.
 fn actions(
     p: &mut Page,
     rows: &mut Rows,
     state: &UiState,
+    view: &SettingsView,
     names: &Names,
-    acts: &[(Msg, LookOp)],
     (x, right, top): (f32, f32, f32),
     measure: &mut Measure,
 ) -> f32 {
-    let words: Vec<&str> = acts.iter().map(|(m, _)| m.text(p.lang)).collect();
+    let acts = look_ops(view);
+    let words: Vec<&str> = acts.iter().map(|(m, ..)| m.text(p.lang)).collect();
     let placed = names.flow(p, &words, None, (x, right), measure);
     let mut bottom = top;
-    for ((word, &(_, op)), &(left, width, line)) in words.iter().zip(acts).zip(&placed) {
+    for ((word, &(_, op, on)), &(left, width, line)) in words.iter().zip(&acts).zip(&placed) {
         let line_top = top + line as f32 * (names.line + names.row_gap);
         let baseline = baseline_in(line_top, names.line, names.style.size);
         let rect = p.rect(
@@ -241,14 +355,25 @@ fn actions(
             left + width + names.gap / 2.0,
             line_top + names.line,
         );
+        let ink = if !on {
+            FAINT * SOFT
+        } else if hovered(state, rect) {
+            1.0
+        } else {
+            SOFT
+        };
         let style = TextStyle {
-            color: white(if hovered(state, rect) { 1.0 } else { SOFT }),
+            color: white(ink),
             ..names.style
         };
         p.text(style, word, left, baseline, 0.0);
         p.hits.push(HitRect {
             rect,
-            action: Action::LookOp(op),
+            action: if on {
+                Action::LookOp(op)
+            } else {
+                Action::Inside
+            },
         });
         bottom = line_top + names.line;
         rows.end(p, line_top, baseline, bottom);
@@ -256,9 +381,8 @@ fn actions(
     bottom
 }
 
-/// The named looks (`.lad.styles`): one under another, or along a line on a short window
-/// (`.inrow`); the active one's actions under it, then the actions on the list (`.lacts`).
-/// Returns the bottom.
+/// The named looks (`.lad.styles`), one per row of the same height, each drawn in itself and
+/// cut with "…" at the column's edge. Returns the bottom.
 fn list(
     p: &mut Page,
     rows: &mut Rows,
@@ -268,78 +392,72 @@ fn list(
     (x, width, top): (f32, f32, f32),
     measure: &mut Measure,
 ) -> f32 {
-    let Some((active, look)) = view.look() else {
+    let Some((active, _)) = view.look() else {
         return top;
     };
-    let inrow = p.height / p.density() < 720.0;
     let k = sizes.k;
     let indent = 60.0 * k;
-    let own = if look.is_factory() {
-        &[(Msg::Duplicate, LookOp::Duplicate)][..]
-    } else {
-        &[
-            (Msg::Duplicate, LookOp::Duplicate),
-            (Msg::Rename, LookOp::Rename),
-            (Msg::Delete, LookOp::Delete),
-        ][..]
-    };
-    let (mut lx, mut y) = (x, top);
+    let mut y = top;
     for (i, style) in view.looks.iter().enumerate() {
         let on = i == active;
-        let name = shown_name(view, state, i, p.lang);
-        let advance = look_width(style, &name, sizes.name, measure);
-        if inrow && lx > x && lx + indent + advance > x + width {
-            (lx, y) = (x, y + sizes.line);
-        }
-        let rect = p.rect(lx, y, lx + indent + advance, y + sizes.line);
+        let (name, done) = shown_name(
+            view,
+            state,
+            i,
+            (sizes.name, width - indent),
+            p.lang,
+            measure,
+        );
+        let rect = p.rect(x, y, x + width, y + sizes.line);
         let baseline = baseline_in(y, sizes.line, sizes.name);
-        let center = (lx + 18.0 * k, y + sizes.line / 2.0);
+        let center = (x + 18.0 * k, y + sizes.line / 2.0);
         if on {
             dot(p, center.0, center.1, (22.0 * k).max(12.0), white(1.0));
         } else {
             let side = (14.0 * k).max(8.0);
             let border = (2.0 * k).max(1.5);
             dot(p, center.0, center.1, side, white(0.42));
-            dot(p, center.0, center.1, side - 2.0 * border, rgba(10, 10, 14, 0.9));
+            dot(
+                p,
+                center.0,
+                center.1,
+                side - 2.0 * border,
+                rgba(10, 10, 14, 0.9),
+            );
         }
-        let alpha = if on || hovered(state, rect) { 1.0 } else { RESTING };
-        look_text(p, style, &name, sizes.name, (lx + indent, baseline), alpha, measure);
-        if on {
-            edit_marks(p, style, state, sizes.name, (lx + indent, baseline), measure);
+        let alpha = if on || hovered(state, rect) {
+            1.0
+        } else {
+            RESTING
+        };
+        look_text(
+            p,
+            style,
+            &name,
+            sizes.name,
+            (x + indent, baseline),
+            alpha,
+            measure,
+        );
+        if let Some(done) = done {
+            edit_marks(
+                p,
+                style,
+                state,
+                (&name, &done),
+                sizes.name,
+                (x + indent, baseline),
+                measure,
+            );
         }
         p.hits.push(HitRect {
             rect,
             action: Action::Look(i as u8),
         });
-        rows.end(p, y, baseline, y + sizes.line);
-        if inrow {
-            lx += indent + advance + 28.0 * k;
-        } else {
-            y += sizes.line;
-            if on {
-                let at = y + p.v(2.0);
-                y = actions(p, rows, state, &sizes.acts, own, (x + indent, x + width, at), measure)
-                    + p.f(6.0, 2.0);
-            }
-        }
+        y += sizes.line;
+        rows.end(p, y - sizes.line, baseline, y);
     }
-    if inrow {
-        y = actions(
-            p,
-            rows,
-            state,
-            &sizes.acts,
-            own,
-            (x, x + width, y + sizes.line + p.f(6.0, 0.0)),
-            measure,
-        ) + p.f(6.0, 0.0);
-    }
-    let mut whole = vec![(Msg::NewStyle, LookOp::New)];
-    if view.can_copy {
-        whole.push((Msg::CopyStyle, LookOp::Copy));
-    }
-    actions(p, rows, state, &sizes.acts, &whole, (x, x + width, y - p.v(2.0)), measure)
-        + p.f(36.0, 10.0)
+    y
 }
 
 /// An `.op` row that opens something: its name at the left, at the right a value `draw`
@@ -369,7 +487,13 @@ fn opener(
     if open || hovered(state, rect) {
         style.color = white(1.0);
     }
-    p.text(style, &fit(name, &style, width / 2.0, measure), x, baseline, 0.0);
+    p.text(
+        style,
+        &fit(name, &style, width / 2.0, measure),
+        x,
+        baseline,
+        0.0,
+    );
     let size = cfg.choice.size;
     let chev = TextStyle {
         size: p.f(30.0, FLOOR_PRIMARY),
@@ -418,7 +542,13 @@ fn swatches(
             dot(p, cx, cy, side + 6.0 * s, white(0.5));
         }
         dot(p, cx, cy, side, white(0.38));
-        dot(p, cx, cy, side - 3.0 * p.density().max(1.0), color(*rgb, 1.0));
+        dot(
+            p,
+            cx,
+            cy,
+            side - 3.0 * p.density().max(1.0),
+            color(*rgb, 1.0),
+        );
         p.hits.push(HitRect {
             rect,
             action: Action::Field(field, i as u8),
@@ -510,7 +640,11 @@ fn fields(
         rows,
         state,
         cfg,
-        (Field::Weight, Msg::Weight, &[Msg::Regular.text(lang), Msg::Bold.text(lang)]),
+        (
+            Field::Weight,
+            Msg::Weight,
+            &[Msg::Regular.text(lang), Msg::Bold.text(lang)],
+        ),
         look,
         place(y),
         measure,
@@ -542,7 +676,11 @@ fn fields(
     let first = y + rule + cfg.pad;
     let baseline = baseline_in(first, line, cfg.name.size);
     p.text(cfg.name, Msg::Color.text(lang), x, baseline, 0.0);
-    let color_field = (Field::Color, Field::Color.active(look), copied(Field::Color, look));
+    let color_field = (
+        Field::Color,
+        Field::Color.active(look),
+        copied(Field::Color, look),
+    );
     swatches(p, state, sizes, color_field, (x + width, first, line));
     let bottom = first + line + cfg.pad;
     rows.end(p, y, baseline, bottom);
@@ -663,7 +801,14 @@ pub(super) fn style_row(
         return place.2;
     };
     let size = p.f(28.0, FLOOR_PRIMARY);
-    let name = look_name(&look.name, p.lang).to_owned();
+    // The value keeps to the row's right half, clear of the chevron.
+    let room = place.1 / 2.0 - 2.0 * size - look_width(look, "", size, measure);
+    let name = fit(
+        look_name(&look.name, p.lang),
+        &look_style(look, size, 1.0),
+        room,
+        measure,
+    );
     let value = look_width(look, &name, size, measure);
     opener(
         p,
@@ -693,6 +838,15 @@ pub(super) fn column(
 ) -> f32 {
     let sizes = Sizes::new(p);
     let y = list(p, rows, state, view, &sizes, (x, width, top), measure);
+    let y = actions(
+        p,
+        rows,
+        state,
+        view,
+        &sizes.acts,
+        (x, x + width, y + p.f(6.0, 2.0)),
+        measure,
+    ) + p.f(36.0, 10.0);
     // Posição and Aplicar follow as the section's own rows.
     fields(p, rows, state, view, (cfg, &sizes), (x, width, y), measure)
 }
@@ -729,24 +883,93 @@ pub(super) fn page(
         ((side, column), two, two)
     };
     let fonts = state.looks == LooksPage::Fonts;
-    let mut rows = Rows::new(p, top, bottom);
+    // Only the list scrolls; the heading, the actions under the list and the fields stay.
+    let mut fixed = Rows::new(p, top, bottom);
+    // Column two first: its last row is where the line of actions under a long list ends.
+    let mut anchor = bottom;
+    if !fonts || wide {
+        let y = fields(
+            p,
+            &mut fixed,
+            state,
+            view,
+            (cfg, &sizes),
+            (two.0, two.1, top),
+            measure,
+        );
+        let from = p.items.len();
+        let end = placement(p, &mut fixed, state, view, cfg, (two.0, two.1, y), measure);
+        if fonts {
+            dim(p, from, BACK);
+        }
+        anchor = end.min(bottom);
+    }
     let start = p.items.len();
     let back = Some(Action::LooksBack);
-    let y = head(p, &mut rows, state, cfg, (Msg::Subtitles, back), (one.0, top), measure);
-    let y = list(p, &mut rows, state, view, &sizes, (one.0, one.1, y), measure);
-    placement(p, &mut rows, state, view, cfg, (one.0, one.1, y), measure);
+    let y = head(
+        p,
+        &mut fixed,
+        state,
+        cfg,
+        (Msg::Subtitles, back),
+        (one.0, top),
+        measure,
+    );
+    let gap = p.f(18.0, 8.0);
+    // The actions may run past the list's column, up to column two.
+    let reach = (one.0, two.0 - p.v(16.0));
+    let natural = view.looks.len() as f32 * sizes.line;
+    let under = actions_height(p, view, &sizes.acts, reach, measure);
+    let rule = p.density();
+    let list_bottom = (y + natural).min(anchor - 2.0 * gap - rule - under).max(y);
+    let mut rows = Rows::new(p, y, list_bottom);
+    list(
+        p,
+        &mut rows,
+        state,
+        view,
+        &sizes,
+        (one.0, one.1, y),
+        measure,
+    );
+    let scroll = match view.look() {
+        // Opening: the active look in the middle of the window.
+        Some((active, _)) if state.scroll < 0.0 => {
+            active as f32 * sizes.line - (list_bottom - y - sizes.line) / 2.0
+        }
+        _ => state.scroll,
+    };
+    rows.show(p, scroll, one.0, one.0 + one.1);
+    p.fill(
+        reach.0,
+        list_bottom + gap,
+        reach.1,
+        list_bottom + gap + rule,
+        white(0.16),
+    );
+    actions(
+        p,
+        &mut fixed,
+        state,
+        view,
+        &sizes.acts,
+        (reach.0, reach.1, list_bottom + 2.0 * gap + rule),
+        measure,
+    );
     if fonts {
         dim(p, start, BACK);
     }
-    let right = if fonts && !wide {
-        one.0 + one.1
-    } else {
-        fields(p, &mut rows, state, view, (cfg, &sizes), (two.0, two.1, top), measure);
-        two.0 + two.1
-    };
-    rows.show(p, state.scroll, one.0, right);
+    // The fixed rows are left as drawn.
+    drop(fixed);
     if fonts {
-        font_list(p, state, view, cfg, (three.0, three.1, top, bottom), measure);
+        font_list(
+            p,
+            state,
+            view,
+            cfg,
+            (three.0, three.1, top, bottom),
+            measure,
+        );
     }
 }
 
@@ -783,9 +1006,11 @@ pub(super) fn font_list(
     } else {
         0.0
     };
-    let active = view
-        .look()
-        .and_then(|(_, l)| view.families.iter().position(|f| f.eq_ignore_ascii_case(&l.family)));
+    let active = view.look().and_then(|(_, l)| {
+        view.families
+            .iter()
+            .position(|f| f.eq_ignore_ascii_case(&l.family))
+    });
     let scroll = if state.font_scroll < 0.0 {
         active.map_or(0.0, |a| a as f32 * row - room / 2.0 + row / 2.0)
     } else {
@@ -808,7 +1033,7 @@ pub(super) fn font_list(
         if max > 0.0 {
             alpha = alpha.min((bottom - baseline) / fade);
             if scroll > 0.0 {
-                alpha = alpha.min((baseline - list_top) / fade);
+                alpha = alpha.min(0.3 + (y - list_top) / fade);
             }
         }
         if y < list_top - 0.5 || baseline > bottom + 0.5 || alpha < 0.12 {
@@ -818,7 +1043,13 @@ pub(super) fn font_list(
         let rect = p.rect(x, y.max(list_top), x + width, (y + row).min(bottom));
         let on = Some(i) == active;
         if on {
-            dot(p, x + d / 2.0, baseline - 0.1 * fam.size - d / 2.0, d, white(alpha));
+            dot(
+                p,
+                x + d / 2.0,
+                baseline - 0.1 * fam.size - d / 2.0,
+                d,
+                white(alpha),
+            );
         }
         let ink = if on {
             1.0

@@ -6,128 +6,52 @@
 //! previous block in `delay` and assemble 256 output samples with the same
 //! butterfly FFmpeg's `vector_fmul_window` performs.
 //!
-//! The transform itself is the standard 2N-point DFT form of the IMDCT: with
-//! `M` coefficients, the pre-rotated coefficients are zero-padded to `2M`, one
-//! complex FFT is taken, and each output sample is one post-rotation. That is
-//! O(M log M) per block instead of the O(M^2) of the direct summation.
+//! The transform is the folded IMDCT, whose `M` outputs are the non-redundant
+//! middle of the `2M` time samples: a DST-IV of the sign alternated
+//! coefficients, taken with one complex FFT of `M / 2` points.
 
+use rpv_dsp::Fft;
 use std::f64::consts::PI;
 
-/// In-place radix-2 complex FFT with precomputed twiddles.
-struct Fft {
-    n: usize,
-    cos: Vec<f32>,
-    sin: Vec<f32>,
-}
-
-impl Fft {
-    fn new(n: usize) -> Self {
-        let mut cos = vec![0.0f32; n / 2];
-        let mut sin = vec![0.0f32; n / 2];
-        for (k, (c, s)) in cos.iter_mut().zip(sin.iter_mut()).enumerate() {
-            let angle = 2.0 * PI * k as f64 / n as f64;
-            *c = angle.cos() as f32;
-            *s = angle.sin() as f32;
-        }
-        Self { n, cos, sin }
-    }
-
-    /// Forward transform, `exp(-2*pi*i*k*n/N)` convention.
-    fn run(&self, re: &mut [f32], im: &mut [f32]) {
-        let n = self.n;
-        debug_assert_eq!(re.len(), n);
-        debug_assert_eq!(im.len(), n);
-        let mut j = 0usize;
-        for i in 1..n {
-            let mut bit = n >> 1;
-            while j & bit != 0 {
-                j ^= bit;
-                bit >>= 1;
-            }
-            j ^= bit;
-            if i < j {
-                re.swap(i, j);
-                im.swap(i, j);
-            }
-        }
-        let mut len = 2;
-        while len <= n {
-            let half = len / 2;
-            let step = n / len;
-            for start in (0..n).step_by(len) {
-                for k in 0..half {
-                    let wr = self.cos[k * step];
-                    let wi = -self.sin[k * step];
-                    let a = start + k;
-                    let b = a + half;
-                    let vr = re[b] * wr - im[b] * wi;
-                    let vi = re[b] * wi + im[b] * wr;
-                    re[b] = re[a] - vr;
-                    im[b] = im[a] - vi;
-                    re[a] += vr;
-                    im[a] += vi;
-                }
-            }
-            len <<= 1;
-        }
-    }
-}
-
-/// IMDCT of `M` coefficients producing the first `2M` time samples.
+/// IMDCT of `M` coefficients producing the middle `M` of its `2M` time samples.
 struct Imdct {
-    m: usize,
     fft: Fft,
-    pre_cos: Vec<f32>,
-    pre_sin: Vec<f32>,
-    post_cos: Vec<f32>,
-    post_sin: Vec<f32>,
+    /// Rotation before and after the FFT: exp(-i*pi*(n + 1/8) / M).
+    rotation: Vec<(f32, f32)>,
 }
 
 impl Imdct {
     fn new(m: usize) -> Self {
-        let mut pre_cos = vec![0.0f32; m];
-        let mut pre_sin = vec![0.0f32; m];
-        // Phase of the coefficient rotation: pi*(k+0.5)*(M/2+0.5)/M.
-        for k in 0..m {
-            let angle = PI * (k as f64 + 0.5) * (m as f64 / 2.0 + 0.5) / m as f64;
-            pre_cos[k] = angle.cos() as f32;
-            pre_sin[k] = angle.sin() as f32;
-        }
-        let mut post_cos = vec![0.0f32; 2 * m];
-        let mut post_sin = vec![0.0f32; 2 * m];
-        for n in 0..2 * m {
-            let angle = PI * n as f64 / (2.0 * m as f64);
-            post_cos[n] = angle.cos() as f32;
-            post_sin[n] = angle.sin() as f32;
-        }
+        let rotation = (0..m / 2)
+            .map(|n| {
+                let angle = -PI * (n as f64 + 0.125) / m as f64;
+                (angle.cos() as f32, angle.sin() as f32)
+            })
+            .collect();
         Self {
-            m,
-            fft: Fft::new(2 * m),
-            pre_cos,
-            pre_sin,
-            post_cos,
-            post_sin,
+            fft: Fft::new(m / 2).expect("power of two length"),
+            rotation,
         }
     }
 
-    /// Write the `2M` time samples into `out`.
-    fn transform(&self, input: &[f32], out: &mut [f32]) {
-        let m = self.m;
-        let n = 2 * m;
-        let mut re = [0.0f32; 512];
-        let mut im = [0.0f32; 512];
-        for k in 0..m {
-            let x = input[k];
-            re[k] = x * self.pre_cos[k];
-            // Conjugate here; the positive-exponent DFT is conj(FFT(conj(x))).
-            im[k] = -(x * self.pre_sin[k]);
+    /// Writes the `M` samples into `out`.
+    fn transform(&mut self, input: &[f32], out: &mut [f32]) {
+        let m = 2 * self.rotation.len();
+        let (input, out) = (&input[..m], &mut out[..m]);
+        let (mut re, mut im) = ([0.0f32; 128], [0.0f32; 128]);
+        let (re, im) = (&mut re[..m / 2], &mut im[..m / 2]);
+        let pairs = input.as_chunks::<2>().0;
+        let rotated = re.iter_mut().zip(im.iter_mut()).zip(&self.rotation);
+        for (((re, im), &(c, s)), (even, odd)) in rotated.zip(pairs.iter().zip(pairs.iter().rev()))
+        {
+            let (a, b) = (-odd[1], even[0]);
+            *re = a * c - b * s;
+            *im = a * s + b * c;
         }
-        self.fft.run(&mut re[..n], &mut im[..n]);
-        for k in 0..n {
-            // Z[k] = conj(FFT[k]), then y[k] = -Re(exp(i*pi*k/(2M)) * Z[k]).
-            let zr = re[k];
-            let zi = -im[k];
-            out[k] = -(self.post_cos[k] * zr - self.post_sin[k] * zi);
+        self.fft.process(re, im);
+        for (k, (&(c, s), (&a, &b))) in self.rotation.iter().zip(re.iter().zip(&*im)).enumerate() {
+            out[2 * k] = a * c - b * s;
+            out[m - 1 - 2 * k] = a * s + b * c;
         }
     }
 }
@@ -154,7 +78,13 @@ impl Transform {
     /// `delay` holds the folded half transform of the previous block (128
     /// samples); the other entries are never used, matching the reference
     /// decoder's `delay` buffer.
-    pub fn block(&self, coeffs: &[f32], block_switch: bool, delay: &mut [f32], out: &mut [f32]) {
+    pub fn block(
+        &mut self,
+        coeffs: &[f32],
+        block_switch: bool,
+        delay: &mut [f32],
+        out: &mut [f32],
+    ) {
         let mut half = [0.0f32; 256];
         if block_switch {
             let mut even = [0.0f32; 128];
@@ -163,36 +93,17 @@ impl Transform {
                 even[i] = coeffs[2 * i];
                 odd[i] = coeffs[2 * i + 1];
             }
-            let mut te = [0.0f32; 256];
-            let mut to = [0.0f32; 256];
-            self.short.transform(&even, &mut te);
-            self.short.transform(&odd, &mut to);
-            for i in 0..64 {
-                half[i] = -te[63 - i];
-                half[64 + i] = te[128 + i];
-            }
-            for t in 0..128 {
-                out[t] = delay[t] * self.window[255 - t] - half[127 - t] * self.window[t];
-                out[255 - t] = delay[t] * self.window[t] + half[127 - t] * self.window[255 - t];
-            }
-            for i in 0..64 {
-                half[i] = -to[63 - i];
-                half[64 + i] = to[128 + i];
-            }
-            delay[..128].copy_from_slice(&half[..128]);
-            return;
-        }
-        let mut time = [0.0f32; 512];
-        self.long.transform(coeffs, &mut time);
-        for i in 0..128 {
-            half[i] = -time[127 - i];
-            half[128 + i] = time[256 + i];
+            let (first, second) = half.split_at_mut(128);
+            self.short.transform(&even, first);
+            self.short.transform(&odd, second);
+        } else {
+            self.long.transform(coeffs, &mut half);
         }
         for t in 0..128 {
             out[t] = delay[t] * self.window[255 - t] - half[127 - t] * self.window[t];
             out[255 - t] = delay[t] * self.window[t] + half[127 - t] * self.window[255 - t];
-            delay[t] = half[128 + t];
         }
+        delay[..128].copy_from_slice(&half[128..]);
     }
 }
 
@@ -255,7 +166,7 @@ mod tests {
     }
 
     #[test]
-    fn fft_imdct_matches_direct_sum() {
+    fn folded_imdct_matches_the_middle_of_the_direct_sum() {
         let mut seed = 0x1234_5678u64;
         for m in [128usize, 256] {
             let mut input = vec![0.0f32; m];
@@ -263,13 +174,12 @@ mod tests {
                 seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
                 *x = ((seed >> 40) as f32 / 8_388_608.0) - 1.0;
             }
-            let imdct = Imdct::new(m);
-            let mut fast = vec![0.0f32; 2 * m];
-            imdct.transform(&input, &mut fast);
-            let reference = direct(&input);
+            let mut fast = vec![0.0f32; m];
+            Imdct::new(m).transform(&input, &mut fast);
+            let reference = &direct(&input)[m / 2..m / 2 + m];
             let peak = fast
                 .iter()
-                .zip(&reference)
+                .zip(reference)
                 .map(|(a, b)| (a - b).abs())
                 .fold(0.0f32, f32::max);
             assert!(peak < 2e-4, "m={m} peak={peak}");
