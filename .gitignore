@@ -6,3 +6,17 @@
 /lab/nn/trainer/
 __pycache__/
 .chrome/
+
+# Mock captures, run notes and agent tooling: kept on disk, not in the repository
+/docs/design/interface/**/*.png
+/docs/design/interface/**/*.jpg
+/docs/design/interface/**/*.jpeg
+/RESUMO_RUN.md
+/DECISOES_RUN.md
+/docs/reports/
+/docs/history/
+/.claude/
+/.agents/
+/.ai-memory.toml
+/GEMINI.md
+/.preview/
