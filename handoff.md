@@ -1,5 +1,13 @@
 ## Estado
-Atualizado: 2026-12-02 11:10
+Atualizado: 2026-12-02 12:30
+- Windows publicado (02/12 12:00): release privado `v2026.12.2` em `pedronalis/rpv` (alvo `ba96004` na `main`, que
+  também foi enviada), anexo `rpv-windows.zip` = `target/windows/rpv-windows.zip` (SHA-256
+  `4cd6c72a591d7310ffbf33b33c093c0daad33e1af6e2471184dcb488d6dd5251`; volta `target/windows/rpv-windows-before-instalador.zip`).
+  O `rpv.exe` tem ícone próprio (7 tamanhos), abre sem janela de console e grava as mensagens em
+  `%LOCALAPPDATA%\rpv\log.txt`; provado no Wine lacrado (HOME falso, prefixo temporário, sem tela da sessão). Os
+  prefixos de teste do Wine saíram (~7,2 GB); o Inno Setup 7.1.1 ficou em `~/.cache/rpv-windows/wine-inno`.
+  Instalador próprio (`setup.exe` animado no estilo do instalador do Comet): desenho em `.preview/instalador/`
+  esperando o OK do Pedro; os 3 rascunhos do Inno (`~/.cache/rpv-windows/draft`) foram recusados.
 - Meia tela com riscos ao abrir (27/11 19:05, sessão b3ff0b88): o Hyprland mapeia em mosaico (1260x1400 ao lado de
   outra janela) e só concede a tela cheia depois do primeiro buffer; a primeira imagem era montada nesse tamanho e
   ficava esticada com bordas repetidas enquanto o laço montava de novo a cadeia para 2560x1440 (3,2 a 3,8 s sem cache
@@ -150,11 +158,11 @@ Atualizado: 2026-12-02 11:10
 - Histórico até 25/11: `docs/history/handoff-ate-2026-11-25.md`.
 
 ## Próximo
-Juntar `espreme/2026-11-30` (instalado: `0c1be8c`; plano `docs/plans/2026-12-01-camera-junto.md`, concluído) na `main` quando o Pedro mandar; `git merge-tree` sem conflito com `main` e com `feat/estabiliza` medido na ponta atual em 01/12. Até lá, próxima mudança no player parte dela, não de `feat/estabiliza`. Revisão local do build instalado no dia a dia e retorno do testador (João) no novo `target/windows/rpv-windows.zip` (`b5af82a1…`).
+`espreme/2026-11-30` já está na `main` (`2b267b2`); próxima mudança no player parte da `main`. Instalador do Windows: esperando o OK do desenho em `.preview/instalador/index.html`; aprovado, construir em Rust (janela própria que roda o setup do Inno em silêncio), provar no Wine lacrado e anexar ao `v2026.12.2`. Retorno do testador (João) no zip novo (`4cd6c72a…`).
 
 ## Verificação
 - `~/.local/bin/rpv`: `sha256sum ~/.local/bin/rpv` deve dar `39d79f9c43b236c4c09a867625cfcc0a1a1e064361c37db4b234ca47b1c98c59`.
-- `target/windows/rpv-windows.zip`: `sha256sum` deve dar `b5af82a11eb9a76ea0b5f1a250fcb1b974476b702745748798c76cb03418ff02`.
+- `target/windows/rpv-windows.zip`: `sha256sum` deve dar `4cd6c72a591d7310ffbf33b33c093c0daad33e1af6e2471184dcb488d6dd5251` (o mesmo do anexo do `v2026.12.2`).
 - Testes do workspace no worktree (`~/dev/worktrees/rpv-cadeia`, 27/11 sob `cpu-proof-guard.py --heavy`): `cargo test -p rpv-vkvideo -p rpv-image-vk -p rpv` e `cargo test --workspace --exclude ...` verdes (`0` falhas).
 - Fechamento corrigido: `PKG=bin-fix python3 target/dobro/merged/repro-edge.py 6 no` (na `main`) →
   "round 0..5: alive". Com `PKG=bin-merged` (versão antiga) cai no round 0. Não rodado de novo depois da mudança
