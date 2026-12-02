@@ -1,3 +1,6 @@
+// Opened from Explorer or a shortcut, the player shows no console window; messages go to a log.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 mod gpu;
 
 use rpv::timing;
@@ -3232,6 +3235,13 @@ impl ApplicationHandler for App {
         #[cfg(all(unix, not(target_vendor = "apple")))]
         let attrs =
             winit::platform::wayland::WindowAttributesExtWayland::with_name(attrs, "rpv", "rpv");
+        // The executable's own icon (resource 1) for the taskbar and Alt+Tab.
+        #[cfg(windows)]
+        let attrs = {
+            use winit::platform::windows::{IconExtWindows, WindowAttributesExtWindows};
+            let icon = || winit::window::Icon::from_resource(1, None).ok();
+            attrs.with_window_icon(icon()).with_taskbar_icon(icon())
+        };
         let window = match el.create_window(attrs) {
             Ok(w) => w,
             Err(e) => return self.fail(el, e),
@@ -3524,7 +3534,43 @@ impl ApplicationHandler for App {
     }
 }
 
+/// Without a console (opened from Explorer, a shortcut or "Open with") the player's messages go to
+/// `%LOCALAPPDATA%\rpv\log.txt`, the file testers send back.
+#[cfg(windows)]
+fn log_without_console() {
+    use std::os::windows::io::IntoRawHandle;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetStdHandle(id: u32) -> *mut std::ffi::c_void;
+        fn SetStdHandle(id: u32, handle: *mut std::ffi::c_void) -> i32;
+    }
+    const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
+    const STD_ERROR_HANDLE: u32 = -12i32 as u32;
+    // SAFETY: plain Win32 calls on this process's standard handles; the file's handle is handed
+    // over for the life of the process, so it is never closed under the standard streams.
+    unsafe {
+        let current = GetStdHandle(STD_ERROR_HANDLE);
+        if !current.is_null() && current as isize != -1 {
+            return;
+        }
+        let Some(dir) =
+            std::env::var_os("LOCALAPPDATA").map(|d| std::path::PathBuf::from(d).join("rpv"))
+        else {
+            return;
+        };
+        let _ = std::fs::create_dir_all(&dir);
+        let Ok(file) = File::create(dir.join("log.txt")) else {
+            return;
+        };
+        let handle = file.into_raw_handle();
+        SetStdHandle(STD_ERROR_HANDLE, handle);
+        SetStdHandle(STD_OUTPUT_HANDLE, handle);
+    }
+}
+
 fn main() -> ExitCode {
+    #[cfg(windows)]
+    log_without_console();
     // A decoded picture stays resident in the heap of the thread that allocated it after another
     // thread frees it; mapped on its own it goes back to the system, and with few heaps the rest is
     // reused.

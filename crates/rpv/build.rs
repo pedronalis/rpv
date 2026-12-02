@@ -1,4 +1,7 @@
 fn main() {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        windows_resources();
+    }
     for (file, stage, entry, name) in [
         (
             "subtitle",
@@ -69,4 +72,54 @@ fn main() {
             .unwrap();
         }
     }
+}
+
+/// Icon and file details for the Windows executable, compiled by the mingw toolchain that links it.
+fn windows_resources() {
+    let icon = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/icon/rpv.ico");
+    println!("cargo:rerun-if-changed={}", icon.display());
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    let version = env!("CARGO_PKG_VERSION");
+    let commas = version.replace('.', ",");
+    let rc = out.join("rpv.rc");
+    std::fs::write(
+        &rc,
+        format!(
+            r#"1 ICON "{icon}"
+1 VERSIONINFO
+FILEVERSION {commas},0
+PRODUCTVERSION {commas},0
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "FileDescription", "rpv"
+      VALUE "ProductName", "rpv"
+      VALUE "FileVersion", "{version}"
+      VALUE "ProductVersion", "{version}"
+      VALUE "OriginalFilename", "rpv.exe"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END
+"#,
+            icon = icon.display().to_string().replace('\\', "/"),
+        ),
+    )
+    .unwrap();
+    let object = out.join("rpv-resources.o");
+    let windres = std::env::var("WINDRES").unwrap_or_else(|_| "x86_64-w64-mingw32-windres".into());
+    let status = std::process::Command::new(&windres)
+        .args(["-O", "coff", "-i"])
+        .arg(&rc)
+        .arg("-o")
+        .arg(&object)
+        .status()
+        .unwrap_or_else(|e| panic!("{windres}: {e}"));
+    assert!(status.success(), "{windres} failed on {}", rc.display());
+    println!("cargo:rustc-link-arg-bins={}", object.display());
 }

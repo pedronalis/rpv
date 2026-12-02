@@ -3236,7 +3236,10 @@ mod tests {
         assert!(items.iter().any(|i| matches!(i,
             DrawItem::Icon { path, color, .. } if *path == icons::RING_OFF && *color == amber)));
         let t = texts(&items);
-        let why = t.iter().find(|r| r.0 == "a placa não aguentou as duas").unwrap();
+        let why = t
+            .iter()
+            .find(|r| r.0 == "a placa não aguentou as duas")
+            .unwrap();
         assert_eq!(why.3, amber);
         assert_eq!(
             t.iter().find(|r| r.0 == "Interpolação").unwrap().3,

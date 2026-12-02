@@ -1608,7 +1608,9 @@ mod tests {
         let mut still = stats.clone();
         still.invented_per_s = 0;
         assert_eq!(
-            pipeline(&facts, &still, false, UiLang::Pt).stages[2].detail.as_deref(),
+            pipeline(&facts, &still, false, UiLang::Pt).stages[2]
+                .detail
+                .as_deref(),
             Some("só em panorâmica · 0 atrasados")
         );
         // Each language writes its own numbers and words.
@@ -1630,10 +1632,7 @@ mod tests {
         let i = &p.stages[2];
         assert_eq!(i.node, Node::Off);
         assert_eq!(i.value.as_deref(), Some("Câmera"));
-        assert_eq!(
-            i.why.as_deref(),
-            Some("a placa não aguentou as duas")
-        );
+        assert_eq!(i.why.as_deref(), Some("a placa não aguentou as duas"));
         let out = i.out.as_ref().unwrap();
         assert_eq!((out.text.as_deref(), out.dim), (Some("23,976"), true));
 
