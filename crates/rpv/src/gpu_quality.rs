@@ -15,7 +15,7 @@ use rpv_image_vk::{
     production::{DeviceOwner, Input, NeuralNet, Pipeline, PreparedShaders, SourceViews},
 };
 use std::{cell::RefCell, rc::Rc, sync::Arc};
-struct Owner(Arc<rpv_vkvideo::DeviceContext>, bool, bool);
+struct Owner(Arc<rpv_vkvideo::DeviceContext>, bool, bool, bool, bool);
 // The adopted context owns the same enabled synchronization2 device and queues
 // as Gpu; Quality is destroyed only after the presentation fences/device idle.
 unsafe impl DeviceOwner for Owner {
@@ -44,6 +44,12 @@ unsafe impl DeviceOwner for Owner {
     }
     fn int8_dot_enabled(&self) -> bool {
         self.2
+    }
+    fn coop_matrix_int8_16x16x32(&self) -> bool {
+        self.3
+    }
+    fn coop_matrix_needs_subgroup_size_control(&self) -> bool {
+        self.4
     }
     fn check(&self) -> ImageResult<()> {
         Ok(())
@@ -563,6 +569,8 @@ struct Request {
     ctx: Arc<rpv_vkvideo::DeviceContext>,
     net: Net,
     fma: bool,
+    coop: bool,
+    coop_subgroup: bool,
     queue: vk::Queue,
     queue_family: u32,
     timestamp_bits: u32,
@@ -575,7 +583,8 @@ struct Request {
 }
 fn build_plan(r: Request, stop: &std::sync::atomic::AtomicBool) -> Done {
     use std::sync::atomic::Ordering::Relaxed;
-    let owner: Arc<dyn DeviceOwner> = Arc::new(Owner(r.ctx, r.fma, true));
+    let owner: Arc<dyn DeviceOwner> =
+        Arc::new(Owner(r.ctx, r.fma, true, r.coop, r.coop_subgroup));
     let mut device_ok = None;
     if r.check_device {
         let checked = rpv_nn::Plan::probe(&*owner).and_then(|()| {
@@ -819,11 +828,19 @@ impl Quality {
         upload: u64,
         fma_enabled: bool,
         int8_enabled: bool,
+        coop_enabled: bool,
+        coop_subgroup: bool,
         net: Option<(Net, SlicedPlan)>,
         prepared: Option<PreparedShaders>,
     ) -> ImageResult<Self> {
         let mut pipeline = Pipeline::with_prepared_shaders(
-            Arc::new(Owner(ctx, fma_enabled, int8_enabled)),
+            Arc::new(Owner(
+                ctx,
+                fma_enabled,
+                int8_enabled,
+                coop_enabled,
+                coop_subgroup,
+            )),
             Plan::new(key.settings.clone(), upload)?,
             upload,
             prepared,
@@ -1025,6 +1042,8 @@ impl Gpu {
             ctx,
             net,
             fma: self.quality_fma,
+            coop: self.quality_coop,
+            coop_subgroup: self.quality_coop_subgroup,
             queue: self.queue,
             queue_family: self.queue_family,
             timestamp_bits,
@@ -1093,7 +1112,11 @@ impl Gpu {
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_default(),
                     driver: properties.driver_version,
-                    shaders: rpv_nn::SHADERS_DIGEST,
+                    shaders: rpv_nn::shaders_digest(
+                        self.quality_coop
+                            && std::env::var_os("RPV_NN_NO_COOP").as_deref()
+                                != Some(std::ffi::OsStr::new("1")),
+                    ),
                     paired,
                 },
             )
@@ -1788,14 +1811,21 @@ impl Gpu {
         }
         let bits = self.timestamp_bits();
         let costs = self.cost_key(Some(hash), size, true);
-        let (fma, queue, family) = (self.quality_fma, self.queue, self.queue_family);
+        let (fma, coop, coop_subgroup, queue, family) = (
+            self.quality_fma,
+            self.quality_coop,
+            self.quality_coop_subgroup,
+            self.queue,
+            self.queue_family,
+        );
         let (tx, done) = std::sync::mpsc::channel();
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = stop.clone();
         match std::thread::Builder::new()
             .name("rpv-nn-plan".into())
             .spawn(move || {
-                let owner: Arc<dyn DeviceOwner> = Arc::new(Owner(ctx, fma, true));
+                let owner: Arc<dyn DeviceOwner> =
+                    Arc::new(Owner(ctx, fma, true, coop, coop_subgroup));
                 let _ = tx.send(build_paired(
                     owner, queue, family, bits, &manifest, &hash, size, costs, &flag,
                 ));
@@ -2837,6 +2867,8 @@ impl Gpu {
         };
         let fma_enabled = self.quality_fma;
         let int8_enabled = self.quality_int8;
+        let coop_enabled = self.quality_coop;
+        let coop_subgroup = self.quality_coop_subgroup;
         let upload = bytes_len.max(4);
         let net = match wanted_net.filter(|_| key.settings.neural) {
             Some(n) => {
@@ -2874,6 +2906,8 @@ impl Gpu {
                         upload,
                         fma_enabled,
                         int8_enabled,
+                        coop_enabled,
+                        coop_subgroup,
                         net.clone().filter(|_| with_net),
                         if with_net { prepared.take() } else { None },
                     )

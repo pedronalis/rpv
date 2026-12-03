@@ -96,6 +96,9 @@ pub struct Gpu {
     quality_fma: bool,
     /// The device took `shaderInt8` and `shaderIntegerDotProduct` (the neural stage's int8 path).
     quality_int8: bool,
+    /// The device took `VK_KHR_cooperative_matrix` (INT8 16x16x32 Tensor Core compute).
+    quality_coop: bool,
+    quality_coop_subgroup: bool,
     quality_neural: quality::NeuralState,
     quality_grain_model: Option<rpv_image::restore::grain::Model>,
     quality_grain_floor: [f64; 8],
@@ -312,9 +315,19 @@ impl Gpu {
             && api_version >= vk::API_VERSION_1_3
             && q12.shader_int8 != 0
             && q13.shader_integer_dot_product != 0;
+        let quality_coop_support = if quality_int8 {
+            unsafe { rpv_nn::probe_coop_matrix_int8(&entry, &instance, pdev) }
+        } else {
+            rpv_nn::CoopMatrixSupport::default()
+        };
+        let quality_coop = quality_coop_support.enabled;
+        let quality_coop_subgroup = quality_coop_support.need_subgroup_size_control;
         let mut dev_exts = vec![khr::swapchain::NAME.as_ptr()];
         if quality_fma {
             dev_exts.push(khr::shader_fma::NAME.as_ptr());
+        }
+        if quality_coop {
+            dev_exts.push(khr::cooperative_matrix::NAME.as_ptr());
         }
         if has_id2 {
             dev_exts.push(khr::present_id2::NAME.as_ptr());
@@ -361,7 +374,8 @@ impl Gpu {
         let mut f_flow = vk::PhysicalDeviceOpticalFlowFeaturesNV::default().optical_flow(true);
         let mut f12 = vk::PhysicalDeviceVulkan12Features::default()
             .timeline_semaphore(video_requirements.is_some())
-            .shader_int8(quality_int8);
+            .shader_int8(quality_int8)
+            .vulkan_memory_model(quality_coop);
         let mut vp9 = vk::PhysicalDeviceVideoDecodeVP9FeaturesKHR::default().video_decode_vp9(true);
         let mut unified = vk::PhysicalDeviceUnifiedImageLayoutsFeaturesKHR::default()
             .unified_image_layouts(true)
@@ -369,7 +383,10 @@ impl Gpu {
         let mut f13 = vk::PhysicalDeviceVulkan13Features::default()
             .dynamic_rendering(true)
             .synchronization2(true)
-            .shader_integer_dot_product(quality_int8);
+            .shader_integer_dot_product(quality_int8)
+            .subgroup_size_control(quality_coop_subgroup);
+        let mut f_coop =
+            vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default().cooperative_matrix(true);
         let mut f_id2 = vk::PhysicalDevicePresentId2FeaturesKHR::default().present_id2(true);
         let mut f_wait2 = vk::PhysicalDevicePresentWait2FeaturesKHR::default().present_wait2(true);
         let mut f_timing = vk::PhysicalDevicePresentTimingFeaturesEXT::default()
@@ -383,6 +400,9 @@ impl Gpu {
             .push(&mut f12);
         if quality_fma {
             dinfo = dinfo.push(&mut f_fma);
+        }
+        if quality_coop {
+            dinfo = dinfo.push(&mut f_coop);
         }
         if has_id2 {
             dinfo = dinfo.push(&mut f_id2);
@@ -494,6 +514,8 @@ impl Gpu {
             },
             quality_fma,
             quality_int8,
+            quality_coop,
+            quality_coop_subgroup,
             quality_neural: quality::NeuralState::new(neural),
             quality_grain_model: None,
             quality_grain_floor: [0.0; 8],
