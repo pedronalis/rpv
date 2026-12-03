@@ -226,6 +226,7 @@ fn a_future_bitmap_may_close_the_current_interval_without_erasing_its_image() {
         start: 1.0,
         end: f64::INFINITY,
         text: String::new(),
+        styled_text: None,
         ass: None,
         webvtt: None,
         bitmap: Some(Bitmap {

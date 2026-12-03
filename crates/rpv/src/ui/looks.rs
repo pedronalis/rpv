@@ -883,6 +883,15 @@ pub(super) fn page(
         ((side, column), two, two)
     };
     let fonts = state.looks == LooksPage::Fonts;
+    let page_right = if wide || fonts {
+        three.0 + three.1
+    } else {
+        two.0 + two.1
+    };
+    p.hits.push(HitRect {
+        rect: p.rect(one.0, top, page_right, bottom),
+        action: Action::Inside,
+    });
     // Only the list scrolls; the heading, the actions under the list and the fields stay.
     let mut fixed = Rows::new(p, top, bottom);
     // Column two first: its last row is where the line of actions under a long list ends.
@@ -985,7 +994,7 @@ pub(super) fn font_list(
     measure: &mut Measure,
 ) {
     let mut heading = Rows::new(p, top, bottom);
-    let list_top = head(
+    let after_head = head(
         p,
         &mut heading,
         state,
@@ -996,20 +1005,94 @@ pub(super) fn font_list(
     );
     // The heading never scrolls: its row is left as drawn.
     drop(heading);
+    // Live filter line directly under "Fonte": minimal text + hairline, no extra box chrome.
+    let search_style = cfg.choice;
+    let search_line = (1.35 * search_style.size).max(FLOOR_TARGET * p.density());
+    let search_baseline = baseline_in(after_head, search_line, search_style.size);
+    let empty_search = state.font_query.is_empty() && state.font_preedit.is_empty();
+    let (shown_q, typed_q) = if empty_search {
+        (Msg::SearchFont.text(p.lang).to_owned(), String::new())
+    } else {
+        let room = width - 0.3 * search_style.size;
+        let whole: Vec<char> = state
+            .font_query
+            .chars()
+            .chain(state.font_preedit.chars())
+            .collect();
+        let typed = state.font_query.chars().count();
+        let mut from = 0;
+        let mk = |from: usize| {
+            let lead = if from > 0 { "…" } else { "" };
+            lead.to_owned() + &whole[from..].iter().collect::<String>()
+        };
+        while from < whole.len() && measure(&search_style, &mk(from), 0.0) > room {
+            from += 1;
+        }
+        let lead = if from > 0 { "…" } else { "" };
+        let done = lead.to_owned() + &whole[from.min(typed)..typed].iter().collect::<String>();
+        (mk(from), done)
+    };
+    let q_style = TextStyle {
+        color: white(if empty_search { FAINT } else { 1.0 }),
+        ..search_style
+    };
+    let qx = x + p.v(2.0);
+    p.text(q_style, &shown_q, qx, search_baseline, 0.0);
+    if !empty_search {
+        let end = qx + measure(&q_style, &shown_q, 0.0);
+        if !state.font_preedit.is_empty() {
+            let typed_w = measure(&q_style, &typed_q, 0.0);
+            let under = search_baseline + 0.12 * q_style.size;
+            p.fill(
+                qx + typed_w,
+                under,
+                end,
+                under + p.density().max(1.0),
+                white(0.9),
+            );
+        }
+        let bar = (2.0 * p.density()).max(1.0);
+        p.fill(
+            end + bar,
+            search_baseline - 0.8 * q_style.size,
+            end + 2.0 * bar,
+            search_baseline + 0.15 * q_style.size,
+            white(1.0),
+        );
+    }
+    let rule = p.density();
+    let search_bottom = after_head + search_line;
+    p.fill(
+        x,
+        search_bottom,
+        x + width,
+        search_bottom + rule,
+        white(if empty_search { 0.16 } else { 0.45 }),
+    );
+    let list_top = search_bottom + rule + p.f(14.0, 6.0);
+
     let fam = p.style_min(38.0, FLOOR_PRIMARY, 400.0, white(SOFT));
     let row = (66.0 * fam.size / 38.0).max(FLOOR_TARGET * p.density());
     let room = (bottom - list_top).max(0.0);
     let fade = p.f(48.0, 28.0);
-    let count = view.families.len();
+    let query = state.font_query.trim().to_lowercase();
+    let filtered: Vec<(usize, &str)> = view
+        .families
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| query.is_empty() || f.to_lowercase().contains(&query))
+        .map(|(i, f)| (i, f.as_str()))
+        .collect();
+    let count = filtered.len();
     let max = if count as f32 * row > room {
         (count as f32 * row - room + fade).ceil()
     } else {
         0.0
     };
     let active = view.look().and_then(|(_, l)| {
-        view.families
+        filtered
             .iter()
-            .position(|f| f.eq_ignore_ascii_case(&l.family))
+            .position(|(_, f)| f.eq_ignore_ascii_case(&l.family))
     });
     let scroll = if state.font_scroll < 0.0 {
         active.map_or(0.0, |a| a as f32 * row - room / 2.0 + row / 2.0)
@@ -1019,14 +1102,22 @@ pub(super) fn font_list(
     .clamp(0.0, max)
     .round();
     p.hits.push(HitRect {
-        rect: p.rect(x, list_top, x + width, bottom),
+        rect: p.rect(x, after_head, x + width, bottom),
         action: Action::ScrollFonts(max as u32, scroll as u32),
     });
+    let has_scrollbar = max > 0.0 && room >= FLOOR_TARGET * p.density();
+    let gutter = if has_scrollbar {
+        p.f(28.0, FLOOR_TARGET)
+    } else {
+        0.0
+    };
+    let list_width = (width - gutter).max(0.0);
     let d = 11.0 * fam.size / 38.0;
     let indent = d + 22.0 * fam.size / 38.0;
     let first = (scroll / row).floor() as usize;
     let last = (((scroll + room) / row).ceil() as usize).min(count);
-    for i in first..last {
+    for (i, &(orig_idx, family_name)) in filtered[first..last].iter().enumerate() {
+        let i = first + i;
         let y = list_top + i as f32 * row - scroll;
         let baseline = baseline_in(y, row, fam.size);
         let mut alpha: f32 = 1.0;
@@ -1040,7 +1131,7 @@ pub(super) fn font_list(
             continue;
         }
         let alpha = alpha.clamp(0.0, 1.0);
-        let rect = p.rect(x, y.max(list_top), x + width, (y + row).min(bottom));
+        let rect = p.rect(x, y.max(list_top), x + list_width, (y + row).min(bottom));
         let on = Some(i) == active;
         if on {
             dot(
@@ -1062,12 +1153,42 @@ pub(super) fn font_list(
             color: white(ink * alpha),
             ..fam
         }
-        .in_family(&view.families[i]);
-        let name = fit(&view.families[i], &style, width - indent, measure);
+        .in_family(family_name);
+        let name = fit(family_name, &style, (list_width - indent).max(0.0), measure);
         p.text(style, &name, x + indent, baseline, 0.0);
         p.hits.push(HitRect {
             rect,
-            action: Action::Family(i as u16),
+            action: Action::Family(orig_idx as u16),
+        });
+    }
+    if has_scrollbar {
+        let track_w = p.f(4.0, 2.0);
+        let track_x = x + width - gutter / 2.0 - track_w / 2.0;
+        let track_rect = p.rect(track_x, list_top, track_x + track_w, bottom);
+        p.shape(super::draw::Shape::solid(
+            track_rect,
+            track_w / 2.0,
+            white(0.16),
+        ));
+        let total_h = (count as f32 * row + fade).max(room + 1.0);
+        let min_thumb = p.f(44.0, 24.0).min(room);
+        let thumb_h = (room * room / total_h).clamp(min_thumb, room);
+        let thumb_y = list_top + (scroll / max) * (room - thumb_h);
+        let track_hit = p.rect(x + list_width, list_top, x + width, bottom);
+        let thumb_alpha = if hovered(state, track_hit) {
+            0.88
+        } else {
+            0.52
+        };
+        let thumb_rect = p.rect(track_x, thumb_y, track_x + track_w, thumb_y + thumb_h);
+        p.shape(super::draw::Shape::solid(
+            thumb_rect,
+            track_w / 2.0,
+            white(thumb_alpha),
+        ));
+        p.hits.push(HitRect {
+            rect: track_hit,
+            action: Action::ScrollFontsTrack(max as u32),
         });
     }
 }

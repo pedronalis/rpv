@@ -169,6 +169,7 @@ messages! {
     Delete => ["Apagar", "Delete", "删除", "削除"],
     ApplyStyled => ["Aplicar em legendas estilizadas", "Apply to styled subtitles", "同时应用于特效字幕", "スタイル付き字幕にも適用"],
     Font => ["Fonte", "Font", "字体", "フォント"],
+    SearchFont => ["Buscar", "Search", "搜索", "検索"],
     Weight => ["Peso", "Weight", "粗细", "太さ"],
     Italic => ["Itálico", "Italic", "斜体", "斜体"],
     Color => ["Cor", "Color", "颜色", "色"],

@@ -910,6 +910,7 @@ pub fn plain_as_ass(
             p.start == cue.start
                 && p.end == cue.end
                 && p.text == cue.text
+                && p.styled_text == cue.styled_text
                 && p.ass.as_ref().is_some_and(|a| !used(&out, a.read_order))
         }) {
             out.push(old.clone());
@@ -928,18 +929,23 @@ pub fn plain_as_ass(
         let Some(read_order) = free else {
             continue;
         };
+        let payload = cue
+            .styled_text
+            .clone()
+            .unwrap_or_else(|| event_text(&cue.text));
         let packet = rpv_core::Packet {
             stream: 0,
             pts: Some(start_ms),
             dts: None,
             duration: Some((end_ms - start_ms).max(1)),
             keyframe: true,
-            data: format!("{read_order},0,Default,,0,0,0,,{}", event_text(&cue.text)).into_bytes(),
+            data: format!("{read_order},0,Default,,0,0,0,,{payload}").into_bytes(),
         };
         if let Some(mut converted) =
             crate::subtitle::ass_packet(&packet, rpv_core::Rational { num: 1, den: 1000 })
         {
             converted.text = cue.text.clone();
+            converted.styled_text = cue.styled_text.clone();
             converted.start = cue.start;
             converted.end = cue.end;
             out.push(converted);
@@ -1089,6 +1095,7 @@ mod tests {
             start,
             end: start + 2.0,
             text: text.into(),
+            styled_text: None,
             ass: None,
             bitmap: None,
             webvtt: None,
@@ -1518,5 +1525,48 @@ mod tests {
             "Meu anime 3"
         );
         assert_eq!(unique_name(" Outro ", |n| taken.contains(&n)), "Outro");
+    }
+
+    #[test]
+    fn srt_italic_markup_renders_italic_glyphs_without_literal_tags_on_default_and_custom_looks() {
+        let parsed = crate::subtitle::parse_srt(
+            "1\n00:00:00,000 --> 00:00:02,000\n<i>Este...</i>\n",
+        );
+        let cues = plain_as_ass(&parsed.cues, &[]);
+        assert_eq!(cues.len(), 1);
+        assert_eq!(cues[0].text, "Este...");
+        let event = &cues[0].ass.as_ref().unwrap().event;
+        assert_eq!(
+            event
+                .spans
+                .iter()
+                .filter_map(|s| match s {
+                    rpv_ass::Span::Text(t) => Some(t.as_str()),
+                    _ => None,
+                })
+                .collect::<String>(),
+            "Este..."
+        );
+        let header = header(SubPosition::Bottom, 16.0 / 9.0);
+        for look in [factory(SubSize::Medium).remove(0), mine()] {
+            let mut script = rpv_ass::parse_script(&header);
+            force(
+                &mut script,
+                &Forced {
+                    style: "Default".into(),
+                    look,
+                },
+            );
+            script.events = vec![event.clone()];
+            let fonts = rpv_assrender::FontSelector::new(&[], &script.fonts);
+            let mut engine = rpv_assrender::LayoutEngine::new(&script, fonts);
+            engine.set_frame_size(1920, 1080, 1920, 1080);
+            let frame = engine.layout(500);
+            assert_eq!(frame.events.len(), 1);
+            let glyphs = &frame.events[0].glyphs;
+            // "Este..." has 7 non-whitespace glyphs, all italic.
+            assert_eq!(glyphs.len(), 7, "{glyphs:?}");
+            assert!(glyphs.iter().all(|g| g.italic), "{glyphs:?}");
+        }
     }
 }

@@ -177,10 +177,13 @@ impl SubtitleDecoder {
                     cue.text = text;
                     return Some(cue);
                 }
+                let raw = crate::subtitle::decode_text(packet.data.clone());
+                let (text, styled_text) = crate::subtitle::parse_srt_markup(&raw);
                 return Some(Cue {
                     start,
                     end,
-                    text: String::from_utf8_lossy(&packet.data).into_owned(),
+                    text,
+                    styled_text,
                     ass: None,
                     webvtt: None,
                     bitmap: None,
@@ -191,6 +194,7 @@ impl SubtitleDecoder {
             start,
             end,
             text: String::new(),
+            styled_text: None,
             ass: None,
             webvtt: None,
             bitmap: Some(Bitmap {
@@ -371,5 +375,36 @@ mod replay_budget_tests {
             "future bitmaps were pruned and then skipped by the video demux"
         );
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn srt_packets_parse_italic_markup_without_literal_tags() {
+        let stream = StreamInfo {
+            index: 0,
+            kind: StreamKind::Subtitle,
+            codec: Codec::Srt,
+            time_base: Rational { num: 1, den: 1000 },
+            language: None,
+            title: None,
+            default: false,
+            forced: false,
+            extradata: vec![],
+            width: 0,
+            height: 0,
+            sample_rate: 0,
+            channels: 0,
+        };
+        let packet = Packet {
+            stream: 0,
+            pts: Some(1000),
+            dts: None,
+            duration: Some(2000),
+            keyframe: true,
+            data: b"\xef\xbb\xbf<i>Este...</i>".to_vec(),
+        };
+        let mut decoder = SubtitleDecoder::new(&stream);
+        let cue = decoder.decode(&stream, &packet).unwrap();
+        assert_eq!(cue.text, "Este...");
+        assert_eq!(cue.styled_text.as_deref(), Some("{\\i1}Este...{\\i}"));
     }
 }

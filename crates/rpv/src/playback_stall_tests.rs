@@ -275,6 +275,7 @@ fn unchanged_five_thousand_cues_leave_four_frame_slots_available() {
             start: 0.0,
             end: 10000.0,
             text: format!("Caption {i}"),
+            styled_text: None,
             ass: None,
             webvtt: None,
             bitmap: None,

@@ -8,7 +8,7 @@
 //! (`responsivo/telas/gen.py`, `home_page`). Baselines follow [`super::layout`]'s rule for
 //! Chrome's line boxes.
 
-use super::data::{HomeView, Recent, time_text};
+use super::data::{HomeView, Recent, UiState, time_text};
 use super::draw::{GradientDir, Shape, TextStyle, rgba, white};
 use super::episode::Episode;
 use super::icons;
@@ -35,10 +35,10 @@ fn y(p: &Page, design: f32) -> f32 {
 }
 
 /// The start screen over the picture of the newest unfinished file, or the first one.
-pub(super) fn layout(p: &mut Page, home: &HomeView, measure: &mut Measure) {
+pub(super) fn layout(p: &mut Page, state: &UiState, home: &HomeView, measure: &mut Measure) {
     match home.recents.split_first() {
-        Some((newest, others)) => start(p, newest, others, measure),
-        None => first(p, measure),
+        Some((newest, others)) => start(p, state, newest, others, measure),
+        None => first(p, state, measure),
     }
 }
 
@@ -51,7 +51,13 @@ fn number(n: u32) -> String {
 /// sets the others in a row at the bottom right, beside the newest; Medium and Tall stack
 /// them under it at the left. Tall, and a compact window whose cards would be too small for
 /// their captions, list them in a column, each caption beside its picture.
-fn start(p: &mut Page, newest: &Recent, others: &[Recent], measure: &mut Measure) {
+fn start(
+    p: &mut Page,
+    state: &UiState,
+    newest: &Recent,
+    others: &[Recent],
+    measure: &mut Measure,
+) {
     let (w, h) = (p.width, p.height);
     let stacked = p.class != Class::Wide;
     let listed = p.class == Class::Tall || (p.compact && p.v(CARD) < 120.0 * p.density());
@@ -84,6 +90,7 @@ fn start(p: &mut Page, newest: &Recent, others: &[Recent], measure: &mut Measure
         (p.v(159.02), p.v(103.13), 80.85),
         0.84,
     );
+    super::layout::close_button(p, state);
     let (card, card_height) = (p.v(CARD), p.v(162.0));
     let count = others.len() + 1;
     let (block_left, block_height) = if listed {
@@ -395,9 +402,10 @@ fn logo(p: &mut Page, icon: (f32, f32, f32), word: (f32, f32, f32), alpha: f32) 
 
 /// `variant-c-primeira`: nothing watched yet. The logo, the invitation to drop a file and
 /// "Abrir arquivo O", centered on black.
-fn first(p: &mut Page, measure: &mut Measure) {
+fn first(p: &mut Page, state: &UiState, measure: &mut Measure) {
     let (w, h) = (p.width, p.height);
     p.fill(0.0, 0.0, w, h, super::draw::black(1.0));
+    super::layout::close_button(p, state);
     let (cx, cy) = (w / 2.0, h / 2.0);
     // The 640 x 212 logo at (960, 476.4): positions from the page's center at (1280, 720).
     logo(
@@ -549,6 +557,7 @@ mod tests {
                 area(Action::OpenRecent(1)),
                 area(Action::OpenRecent(2)),
                 area(Action::OpenPicker),
+                area(Action::Close),
             ];
             for (i, a) in areas.iter().enumerate() {
                 assert!(
@@ -620,6 +629,10 @@ mod tests {
         assert_eq!(
             hit(&hits, 1280.0, 921.8).map(|h| h.action),
             Some(Action::OpenPicker)
+        );
+        assert_eq!(
+            hit(&hits, 2560.0 - 96.0 - 20.0, 64.0 + 20.0).map(|h| h.action),
+            Some(Action::Close)
         );
         assert_eq!(hit(&hits, 1280.0, 300.0), None);
         // Black first: nothing of a picture behind shows through.

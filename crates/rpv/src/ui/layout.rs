@@ -78,6 +78,8 @@ pub enum Action {
     Sidecar,
     /// Anywhere outside an open panel and the controls: close the panel.
     ClosePanel,
+    /// Top-right window close button.
+    Close,
     /// Inside an open panel, between its entries: nothing.
     Inside,
     /// The progress line: seek to the clicked fraction of the width.
@@ -116,6 +118,8 @@ pub enum Action {
     /// The room of the font list, which scrolls by at most this many pixels and is scrolled
     /// by the second.
     ScrollFonts(u32, u32),
+    /// The scrollbar track of the font list, carrying its `max` scroll.
+    ScrollFontsTrack(u32),
     /// The countdown screen: open the next episode now.
     NextEpisode,
     /// The start screen: play the newest unfinished file from where it was left.
@@ -509,7 +513,7 @@ pub fn layout(
         return (p.items, p.hits);
     }
     if let Some(home) = &data.home {
-        super::home::layout(&mut p, home, measure);
+        super::home::layout(&mut p, state, home, measure);
         return (p.items, p.hits);
     }
     if let Some(next) = &data.next {
@@ -521,6 +525,8 @@ pub fn layout(
             action: Action::NextEpisode,
         });
         bottom_corners(&mut p);
+        top_right_corner(&mut p);
+        close_button(&mut p, state);
         next_up(&mut p, next, measure);
         let bar = Bar::new(&p, data, false, false, measure);
         let band = bar.band(&p);
@@ -553,6 +559,7 @@ pub fn layout(
         if state.panel != Panel::Info {
             episode(&mut p, data, measure);
         }
+        close_button(&mut p, state);
     }
     let bar_from = p.items.len();
     if shown {
@@ -584,7 +591,7 @@ pub fn layout(
                     })
                     .fold(p.bar_top(), f32::min);
                 let bottom = ink - p.v(24.0);
-                stats_overlay(&mut p, info, (0.0, bottom), measure);
+                stats_overlay(&mut p, info, (0.0, bottom), shown, measure);
             }
         }
         Panel::Settings => {
@@ -600,7 +607,8 @@ pub fn layout(
     (p.items, p.hits)
 }
 
-/// `.vig.floor`, `.vig.tl`, `.vig.bl`, `.vig.br`.
+/// `.vig.floor`, `.vig.tl`, `.vig.bl`, `.vig.br`, plus a compact top-right corner shade
+/// behind the window close button.
 fn corners(p: &mut Page) {
     floor(p);
     let tl = p.rect(0.0, 0.0, p.v(1200.0), p.v(420.0));
@@ -609,7 +617,49 @@ fn corners(p: &mut Page) {
         &[(0.0, 0.72), (0.45, 0.38), (1.0, 0.0)],
         &[(0.0, 1.0), (0.4, 0.75), (1.0, 0.0)],
     );
+    top_right_corner(p);
     lower_corners(p);
+}
+
+fn top_right_corner(p: &mut Page) {
+    let w = p.width;
+    let tr = p.rect((w - p.v(420.0)).max(0.0), 0.0, w, p.v(260.0));
+    p.vignette(
+        tr,
+        &[(0.0, 0.64), (0.5, 0.28), (1.0, 0.0)],
+        &reversed(&[(0.0, 1.0), (0.45, 0.7), (1.0, 0.0)]),
+    );
+}
+
+/// Top-right X button that closes the player window.
+pub(super) fn close_button(p: &mut Page, state: &UiState) {
+    let side = p.f(40.0, FLOOR_ICON);
+    let x = p.width - p.v(EDGE) - side;
+    let center = p.v(64.0) + side / 2.0;
+    let floor = FLOOR_TARGET * p.density();
+    let pad = p.v(12.0).round().max(((floor - side) / 2.0).ceil()) as i32;
+    let icon_rect = Rect {
+        x: x.round() as i32,
+        y: (center - side / 2.0).round() as i32,
+        w: side.round() as u32,
+        h: side.round() as u32,
+    };
+    let hit_rect = Rect {
+        x: icon_rect.x - pad,
+        y: icon_rect.y - pad,
+        w: icon_rect.w + 2 * pad as u32,
+        h: icon_rect.h + 2 * pad as u32,
+    };
+    let alpha = if super::panels::hovered(state, hit_rect) {
+        1.0
+    } else {
+        DIM
+    };
+    p.icon_px(icons::CLOSE, x, center, side, 3.2, white(alpha));
+    p.hits.push(HitRect {
+        rect: hit_rect,
+        action: Action::Close,
+    });
 }
 
 /// `.vig.floor`, `.vig.bl`, `.vig.br`: the corners of mockup 6, without the top one.
@@ -702,13 +752,16 @@ fn episode(p: &mut Page, data: &UiData, measure: &mut Measure) {
         p.width,
         number_style.size,
     );
-    // The wide title may run to 1700 px from the page's edge, on two lines.
+    // The wide title may run to 1700 px from the page's edge, on two lines, while keeping
+    // clear of the top-right close button.
+    let close_reserve = p.f(40.0, FLOOR_ICON) + p.f(36.0, 16.0);
+    let max_right = width - edge - close_reserve;
     let long_room = p.v(1700.0);
     let room = |x: f32| {
         if wide {
-            (edge + long_room - x).min(width - edge - x)
+            (edge + long_room - x).min(max_right - x)
         } else {
-            (width - 2.0 * edge - 3.0 * number_size).min(width - edge - x)
+            (width - 2.0 * edge - 3.0 * number_size).min(max_right - x)
         }
     };
     let (mut with_of, mut with_series) = (true, series.is_some());
@@ -1840,6 +1893,7 @@ fn stats_overlay(
     p: &mut Page,
     info: &Pipeline,
     (top_min, bottom_max): (f32, f32),
+    close_shown: bool,
     measure: &mut Measure,
 ) {
     const AMBER: u32 = rgba(236, 184, 110, 0.95);
@@ -1947,10 +2001,15 @@ fn stats_overlay(
 
     let mut y = top;
     if with_file {
+        let file_right = if close_shown {
+            p.v(EDGE) + p.f(40.0, FLOOR_ICON) + p.f(24.0, 12.0)
+        } else {
+            p.v(48.0)
+        };
         let name = fit(
             &info.file,
             &file_style,
-            p.width - label_x - p.v(48.0),
+            (p.width - label_x - file_right).max(0.0),
             measure,
         );
         let baseline = baseline_in(y, file_line, file_style.size);
@@ -3143,12 +3202,20 @@ mod tests {
         assert_eq!(at("Próximo").2, 1244);
         assert_eq!(at("8").2, 1368);
         assert_eq!(at("23:05").2, 1374);
-        // No episode corner, no controls and no clock: only the countdown and the time.
+        // No episode corner, no controls and no clock: only the countdown, the time and close X.
         assert!(
             !t.iter()
                 .any(|r| r.0 == "Realidade" || r.0.contains("termina"))
         );
-        assert!(!items.iter().any(|i| matches!(i, DrawItem::Icon { .. })));
+        assert!(
+            items
+                .iter()
+                .all(|i| !matches!(i, DrawItem::Icon { path, .. } if *path != icons::CLOSE))
+        );
+        assert_eq!(
+            hit(&hits, 2560.0 - 96.0 - 20.0, 64.0 + 20.0).map(|h| h.action),
+            Some(Action::Close)
+        );
         // The line: 400 px, 80 % white, 4 px tall at 1359.
         let fills: Vec<Rect> = items
             .iter()
@@ -3308,5 +3375,89 @@ mod tests {
         assert!(
             matches!(items.last(), Some(DrawItem::Text { text, .. }) if text == "\u{2212}1 min")
         );
+    }
+
+    #[test]
+    fn close_button_fits_every_window_and_keeps_info_panel_tall() {
+        for screen in [
+            (480, 270),
+            (640, 360),
+            (1280, 720),
+            (1080, 1920),
+            (2560, 1440),
+            (3440, 1440),
+        ] {
+            for scr in [crate::ui::Screen::Barra, crate::ui::Screen::Config] {
+                let (state, data, _) = scr.fixture(screen).unwrap();
+                let (_, hits) = layout(&state, &data, screen, &mut fixed);
+                let close = hits
+                    .iter()
+                    .find(|h| h.action == Action::Close)
+                    .unwrap_or_else(|| panic!("missing Close on {scr:?} at {screen:?}"))
+                    .rect;
+                assert!(
+                    close.x >= 0
+                        && close.y >= 0
+                        && close.x + close.w as i32 <= screen.0 as i32
+                        && close.y + close.h as i32 <= screen.1 as i32,
+                    "{close:?} out of {screen:?}"
+                );
+                let cx = close.x as f32 + close.w as f32 / 2.0;
+                let cy = close.y as f32 + close.h as f32 / 2.0;
+                assert_eq!(hit(&hits, cx, cy).map(|h| h.action), Some(Action::Close));
+            }
+        }
+        // Info overlay with idle cursor has no Close button.
+        let (state, data, _) = crate::ui::Screen::Info.fixture((2560, 1440)).unwrap();
+        let (_, hits) = layout(&state, &data, (2560, 1440), &mut fixed);
+        assert!(!hits.iter().any(|h| h.action == Action::Close));
+        // Info overlay with visible controls keeps Close above bar_from, so the panel keeps its room.
+        let mut state_shown = state.clone();
+        state_shown.visible_until = Some(std::time::Instant::now());
+        let (items, hits) = layout(&state_shown, &data, (2560, 1440), &mut fixed);
+        assert!(hits.iter().any(|h| h.action == Action::Close));
+        assert!(texts(&items).iter().any(|r| r.0 == "Decodificação"));
+    }
+
+    #[test]
+    fn font_search_filters_preserving_original_indices_and_heading_clicks() {
+        let (mut state, mut data, _) = crate::ui::Screen::Fonte.fixture((2560, 1440)).unwrap();
+        let families = data.settings.as_ref().unwrap().families.clone();
+        let target_idx = families
+            .iter()
+            .position(|f| f == "Open Sans")
+            .expect("Open Sans in fixture");
+        state.font_query = "open".into();
+        let (items, hits) = layout(&state, &data, (2560, 1440), &mut fixed);
+        let font_hits: Vec<_> = hits
+            .iter()
+            .filter_map(|h| match h.action {
+                Action::Family(i) => Some(i),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(font_hits, vec![target_idx as u16]);
+        // Clicking the "Fonte" heading hits Action::Fonts rather than being shadowed by ScrollFonts.
+        let heading = hits.iter().find(|h| h.action == Action::Fonts).unwrap().rect;
+        assert_eq!(
+            hit(
+                &hits,
+                heading.x as f32 + heading.w as f32 / 2.0,
+                heading.y as f32 + heading.h as f32 / 2.0
+            )
+            .map(|h| h.action),
+            Some(Action::Fonts)
+        );
+        // Searching an empty match leaves zero family hits cleanly without panicking.
+        state.font_query = "zzzz-nonexistent".into();
+        let (_, empty_hits) = layout(&state, &data, (2560, 1440), &mut fixed);
+        assert!(!empty_hits.iter().any(|h| matches!(h.action, Action::Family(_))));
+        // Scrollbar appears when the family list overflows.
+        state.font_query.clear();
+        let view = data.settings.as_mut().unwrap();
+        view.families = (0..60).map(|i| format!("Font {i:02}")).collect();
+        let (_, scroll_hits) = layout(&state, &data, (1280, 720), &mut fixed);
+        assert!(scroll_hits.iter().any(|h| matches!(h.action, Action::ScrollFontsTrack(_))));
+        let _ = items;
     }
 }

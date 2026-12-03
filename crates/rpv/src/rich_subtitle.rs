@@ -519,6 +519,7 @@ mod boundary_tests {
                 start: 1.0,
                 end: 2.0,
                 text: "caption".into(),
+                styled_text: None,
                 ass: None,
                 webvtt: None,
                 bitmap: None,
@@ -632,6 +633,7 @@ mod boundary_tests {
                 start: 1.0,
                 end: 1.1004,
                 text: String::new(),
+                styled_text: None,
                 ass: None,
                 webvtt: None,
                 bitmap: Some(crate::subtitle::Bitmap {

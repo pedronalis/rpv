@@ -29,6 +29,7 @@ pub fn draw(
     screen: (u32, u32),
     fonts: &mut Fonts,
 ) -> Result<(Vec<u32>, Vec<HitRect>), String> {
+    fonts.trim_system_faces();
     fonts.set_lang(data.lang);
     let mut error = None;
     let (items, hits) = layout(state, data, screen, &mut |style, text, tracking| {
