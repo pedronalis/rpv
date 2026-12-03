@@ -124,6 +124,10 @@ pub enum Action {
     ScrollFonts(u32, u32),
     /// The scrollbar track of the font list, carrying its `max` scroll.
     ScrollFontsTrack(u32),
+    /// Check GitHub Releases now for a newer stable version.
+    UpdateCheck,
+    /// Download and install the available update (or open browser outside AppImage).
+    UpdateApply,
     /// The countdown screen: open the next episode now.
     NextEpisode,
     /// The start screen: play the newest unfinished file from where it was left.
@@ -239,7 +243,7 @@ impl Class {
 pub(super) const FLOOR_TEXT: f32 = 14.0;
 pub(super) const FLOOR_PRIMARY: f32 = 18.0;
 pub(super) const FLOOR_TIME: f32 = 32.0;
-const FLOOR_ICON: f32 = 20.0;
+pub(super) const FLOOR_ICON: f32 = 20.0;
 pub(super) const FLOOR_TARGET: f32 = 32.0;
 
 /// Measures text: the advance of `text` set in `style` with `tracking`, in pixels.
@@ -600,7 +604,7 @@ pub fn layout(
         }
         Panel::Settings => {
             if let Some(view) = &data.settings {
-                super::panels::settings(&mut p, state, view, measure);
+                super::panels::settings(&mut p, state, view, data, measure);
             }
         }
         Panel::None => {}
@@ -646,7 +650,7 @@ fn window_controls_metrics(p: &Page) -> (f32, i32, f32) {
 }
 
 /// Total width covered by the three top-right window controls.
-fn window_controls_width(p: &Page) -> f32 {
+pub(super) fn window_controls_width(p: &Page) -> f32 {
     let (side, _, step) = window_controls_metrics(p);
     2.0 * step + side
 }
@@ -2267,7 +2271,8 @@ pub fn choice_names(key: Key, lang: UiLang) -> Vec<&'static str> {
         | Key::ImageChromaGuided
         | Key::Resume
         | Key::StillLock
-        | Key::SubStyleAss => &[OnMasc, OffMasc],
+        | Key::SubStyleAss
+        | Key::AutoUpdate => &[OnMasc, OffMasc],
         Key::ImageEdgeUpscale => &[OnFem, OffFem],
         Key::Hwdec => &[Auto, Never],
         Key::CadenceDedup => &[Auto, OffMasc],
@@ -2981,14 +2986,14 @@ mod tests {
         assert!(items.iter().any(|i| matches!(i, DrawItem::Shape(s)
             if s.color_a == white(0.66) && s.rect.x as f32 <= full.1 + 1.0
                 && (s.rect.y - full.2).abs() < 30)));
-        // A rule over every row: two in each mode's column, nine in the third.
+        // A rule over every row: two in Picture, three in Motion, ten in the third.
         let rules = items
             .iter()
             .filter(
                 |i| matches!(i, DrawItem::Shape(s) if s.rect.h == 1 && s.color_a == white(0.16)),
             )
             .count();
-        assert_eq!(rules, 2 + 2 + 9);
+        assert_eq!(rules, 2 + 3 + 10);
         answers(
             &hits,
             &[
@@ -3011,6 +3016,8 @@ mod tests {
                 Action::Setting(Key::AutoplayNext, Some(1)),
                 Action::Setting(Key::Resume, Some(0)),
                 Action::Setting(Key::Resume, None),
+                Action::Setting(Key::AutoUpdate, Some(0)),
+                Action::UpdateCheck,
                 Action::Settings,
             ],
         );

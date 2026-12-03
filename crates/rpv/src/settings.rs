@@ -37,10 +37,11 @@ pub enum Key {
     UiLang,
     SubStyle,
     SubStyleAss,
+    AutoUpdate,
 }
 
 impl Key {
-    pub const ALL: [Key; 24] = [
+    pub const ALL: [Key; 25] = [
         Key::AudioLang,
         Key::SubLang,
         Key::ImageQuality,
@@ -65,6 +66,7 @@ impl Key {
         Key::UiLang,
         Key::SubStyle,
         Key::SubStyleAss,
+        Key::AutoUpdate,
     ];
 
     /// The key as written in the file.
@@ -94,6 +96,7 @@ impl Key {
             Key::UiLang => "ui-lang",
             Key::SubStyle => "sub-style",
             Key::SubStyleAss => "sub-style-ass",
+            Key::AutoUpdate => "auto-update",
         }
     }
 
@@ -180,6 +183,8 @@ pub struct Settings {
     pub sub_style: String,
     /// The look also goes on the main style of styled subtitles (ASS, WebVTT).
     pub sub_style_ass: bool,
+    /// Check GitHub Releases automatically for newer stable versions.
+    pub auto_update: bool,
 }
 
 impl Default for Settings {
@@ -210,6 +215,7 @@ impl Default for Settings {
             ui_lang: None,
             sub_style: crate::sub_style::DEFAULT.into(),
             sub_style_ass: false,
+            auto_update: true,
         }
     }
 }
@@ -343,6 +349,7 @@ impl Settings {
                     }
                 }
                 Key::SubStyleAss => s.sub_style_ass = flag(value).unwrap_or(s.sub_style_ass),
+                Key::AutoUpdate => s.auto_update = flag(value).unwrap_or(s.auto_update),
             }
         }
         s
@@ -398,6 +405,7 @@ impl Settings {
             Key::UiLang => self.ui_lang.map_or("auto", |l| l.code()).into(),
             Key::SubStyle => crate::sub_style::escape(&self.sub_style),
             Key::SubStyleAss => if self.sub_style_ass { "on" } else { "off" }.into(),
+            Key::AutoUpdate => flag_text(self.auto_update).into(),
         }
     }
 
@@ -451,6 +459,7 @@ impl Settings {
             Key::CadenceDedup => off(self.cadence_dedup),
             Key::UiLang => self.ui_lang.unwrap_or_else(crate::ui::UiLang::from_env) as usize,
             Key::SubStyleAss => off(self.sub_style_ass),
+            Key::AutoUpdate => off(self.auto_update),
         }
     }
 
@@ -511,6 +520,7 @@ impl Settings {
             Key::CadenceDedup => self.cadence_dedup = on,
             Key::UiLang => self.ui_lang = Some(crate::ui::UiLang::ALL[index]),
             Key::SubStyleAss => self.sub_style_ass = on,
+            Key::AutoUpdate => self.auto_update = on,
         }
     }
 
@@ -997,6 +1007,11 @@ mod tests {
         assert!(!s.image_dering && !s.image_denoise && !s.image_grain_guard);
         assert_eq!(s.active(Key::ImageDeband), 2);
         assert_eq!(Settings::written(Key::Resume), [Key::Resume]);
+        assert_eq!(Settings::written(Key::AutoUpdate), [Key::AutoUpdate]);
+        let off = Settings::parse("auto-update=no\n");
+        assert!(!off.auto_update);
+        assert_eq!(off.value(Key::AutoUpdate), "no");
+        assert_eq!(off.active(Key::AutoUpdate), 1);
     }
     use super::*;
 

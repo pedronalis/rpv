@@ -1,12 +1,15 @@
 #!/bin/bash
 # Builds rpv-x86_64.AppImage: the player compiled in Ubuntu 22.04 (glibc 2.35 floor) from one commit, with
 # the models and rpv.conf of the released Windows zip. Run through the CPU guard:
-#   python3 scripts/cpu-proof-guard.py --heavy -- packaging/linux/build-appimage.sh <rpv-windows.zip> [commit]
+#   python3 scripts/cpu-proof-guard.py --heavy -- packaging/linux/build-appimage.sh <rpv-windows.zip> [commit] [version]
 set -euo pipefail
 zip=$(realpath "${1:?released Windows zip}")
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(git -C "$here" rev-parse --show-toplevel)
 commit=$(git -C "$root" rev-parse --verify "${2:-HEAD}^{commit}")
+version=${3:-${RPV_VERSION:-}}
+version=${version#v}
+version=${version#V}
 cache=${RPV_APPIMAGE_CACHE:-$HOME/.cache/rpv-appimage}
 out=$root/target/appimage
 name=rpv-appimage-build
@@ -27,6 +30,7 @@ podman run --rm --name "$name" --cgroups=disabled --security-opt label=disable \
     -v "$cache/src:/src:ro" -v "$cache/cargo:/cargo" -v "$cache/rustup:/rustup" \
     -v "$cache/target:/target" -v "$cache/out:/out" \
     -e CARGO_HOME=/cargo -e RUSTUP_HOME=/rustup -e CARGO_TARGET_DIR=/target -e CARGO_BUILD_JOBS=4 \
+    -e RPV_VERSION="$version" \
     -e DEBIAN_FRONTEND=noninteractive -w /src docker.io/library/ubuntu:22.04 bash -euc '
         apt-get -qq update >/dev/null
         apt-get -qq install -y --no-install-recommends ca-certificates curl build-essential pkg-config libasound2-dev >/dev/null

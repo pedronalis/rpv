@@ -447,6 +447,8 @@ struct App {
     asked_redraw: bool,
     /// `RPV_PROOF_DUMP`: automated OSD-change + byte-exact parity dump on a held picture.
     proof_dump: Option<ProofDump>,
+    /// Background GitHub Releases update checker and downloader.
+    updater: rpv::update::Updater,
 }
 
 /// The start screen: the files left unfinished, newest first. Their episode totals and
@@ -1035,6 +1037,8 @@ impl App {
             }
             Action::Close => el.exit(),
             Action::Section(i) => self.ui.open_section(i),
+            Action::UpdateCheck => self.updater.check_now(),
+            Action::UpdateApply => self.updater.start_install(),
             Action::Inside | Action::Scroll(..) | Action::ScrollFonts(..) => {}
             Action::ScrollFontsTrack(max) => {
                 let frac = ((y - hit.rect.y as f32) / hit.rect.h.max(1) as f32).clamp(0.0, 1.0);
@@ -1766,6 +1770,9 @@ impl App {
                 );
                 self.ui.notify(rpv::ui::Notice::NotSaved, Instant::now());
             }
+        }
+        if key == Key::AutoUpdate && self.settings.auto_update {
+            self.updater.maybe_check_background(true);
         }
     }
     /// Every subtitle look, the player's first.
@@ -2518,6 +2525,8 @@ impl App {
                         fullscreen,
                         maximized,
                         scale_factor,
+                        rpv::update::current_version(),
+                        update_ui(self.updater.status()),
                     ))
                 } else if let Some(file) = &self.dragging {
                     Some(rpv::overlay::UiFrame {
@@ -2624,6 +2633,8 @@ impl App {
                         fullscreen,
                         maximized,
                         self.ui_lang,
+                        rpv::update::current_version(),
+                        update_ui(self.updater.status()),
                     );
                     interface.data.settings = settings;
                     interface.data.next = next;
@@ -3045,6 +3056,8 @@ impl App {
                 fullscreen,
                 maximized,
                 scale_factor,
+                rpv::update::current_version(),
+                update_ui(self.updater.status()),
             );
             let key = format!(
                 "inicio:{}x{}:{}:{}:{:?}:{:?}",
@@ -3330,6 +3343,20 @@ fn media_facts(
     }
 }
 
+fn update_ui(status: &rpv::update::Status) -> rpv::ui::UpdateUi {
+    use rpv::ui::UpdateUi;
+    use rpv::update::Status;
+    match status {
+        Status::Idle => UpdateUi::None,
+        Status::Checking => UpdateUi::Checking,
+        Status::UpToDate => UpdateUi::UpToDate,
+        Status::Available(r) => UpdateUi::Available(r.version.clone()),
+        Status::Downloading { version, percent } => UpdateUi::Downloading(version.clone(), *percent),
+        Status::Installing { version } => UpdateUi::Installing(version.clone()),
+        Status::Failed(_) => UpdateUi::Failed,
+    }
+}
+
 /// The interface over the playing file at `position`. `hits` are the click areas on screen,
 /// which snap the cursor over a panel entry to that entry.
 #[allow(clippy::too_many_arguments)]
@@ -3345,6 +3372,8 @@ fn ui_frame(
     fullscreen: bool,
     maximized: bool,
     lang: rpv::ui::UiLang,
+    version: Option<String>,
+    update: rpv::ui::UpdateUi,
 ) -> rpv::overlay::UiFrame {
     use rpv::ui::Action;
     let duration = media.duration().map(|d| d.as_secs_f64());
@@ -3397,6 +3426,8 @@ fn ui_frame(
                 | Action::Minimize
                 | Action::Maximize
                 | Action::Close
+                | Action::UpdateCheck
+                | Action::UpdateApply
         )
         .then(|| {
             let r = hit.rect;
@@ -3452,6 +3483,8 @@ fn ui_frame(
             next: None,
             home: None,
             dragging: None,
+            version,
+            update,
             lang,
             scale_factor: 1.0,
         },
@@ -3469,11 +3502,21 @@ fn home_frame(
     fullscreen: bool,
     maximized: bool,
     scale_factor: f64,
+    version: Option<String>,
+    update: rpv::ui::UpdateUi,
 ) -> rpv::overlay::UiFrame {
     use rpv::ui::Action;
     let hover = hover.and_then(|at| {
         let hit = rpv::ui::layout::hit(hits, at.0, at.1)?;
-        matches!(hit.action, Action::Minimize | Action::Maximize | Action::Close).then(|| {
+        matches!(
+            hit.action,
+            Action::Minimize
+                | Action::Maximize
+                | Action::Close
+                | Action::UpdateCheck
+                | Action::UpdateApply
+        )
+        .then(|| {
             let r = hit.rect;
             (r.x as f32 + r.w as f32 / 2.0, r.y as f32 + r.h as f32 / 2.0)
         })
@@ -3489,6 +3532,8 @@ fn home_frame(
             fullscreen,
             maximized,
             scale_factor,
+            version,
+            update,
             lang,
             ..Default::default()
         },
@@ -3982,14 +4027,36 @@ impl ApplicationHandler for App {
                 rpv::dnd::Drag::Dropped(file) => self.drop_file(file),
             }
         }
+        for ev in self.updater.poll() {
+            match ev {
+                rpv::update::Event::StatusChanged(_) => self.woken = true,
+                rpv::update::Event::ReadyToExit => {
+                    el.exit();
+                    return;
+                }
+            }
+        }
         if self.is_minimized() {
-            el.set_control_flow(ControlFlow::Wait);
+            if self.updater.is_busy() {
+                el.set_control_flow(ControlFlow::WaitUntil(
+                    Instant::now() + std::time::Duration::from_millis(80),
+                ));
+            } else {
+                el.set_control_flow(ControlFlow::Wait);
+            }
             return;
         }
         let woken = std::mem::take(&mut self.woken);
         if let Some(w) = &self.window {
             match rpv::pacing::still_wait(self.still_until, woken, Instant::now()) {
-                Some(until) => el.set_control_flow(ControlFlow::WaitUntil(until)),
+                Some(until) => {
+                    let until = if self.updater.is_busy() {
+                        until.min(Instant::now() + std::time::Duration::from_millis(80))
+                    } else {
+                        until
+                    };
+                    el.set_control_flow(ControlFlow::WaitUntil(until));
+                }
                 None => {
                     el.set_control_flow(ControlFlow::Wait);
                     self.asked_redraw = true;
@@ -4208,7 +4275,11 @@ fn main() -> ExitCode {
         woken: false,
         asked_redraw: false,
         proof_dump: ProofDump::from_env(),
+        updater: rpv::update::Updater::new(),
     };
+    if !app.opts.automated() {
+        app.updater.maybe_check_background(app.settings.auto_update);
+    }
     if let Some(log) = app.log.as_mut()
         && let Err(e) = writeln!(log, "{}", timing::HEADER)
     {

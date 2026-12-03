@@ -15,7 +15,7 @@ mod track_names;
 
 pub use data::{
     Chapter, ClockTime, Countdown, HomeView, LanguageChoice, LooksPage, NameEdit, NextUp, Notice,
-    Panel, Recent, SettingsView, TrackItem, UiData, UiState,
+    Panel, Recent, SettingsView, TrackItem, UiData, UiState, UpdateUi,
 };
 pub use draw::Fonts;
 pub use episode::Episode;
@@ -315,6 +315,7 @@ impl Screen {
                         "Meu anime".into()
                     },
                     sub_style_ass: false,
+                    auto_update: true,
                 };
                 SettingsView {
                     audio: vec![language("jpn"), language("por"), language("eng")],
@@ -352,6 +353,8 @@ impl Screen {
             dragging: None,
             lang,
             scale_factor: 1.0,
+            version: None,
+            update: UpdateUi::None,
         };
         let mut state = UiState::default();
         // The controls show on every screen but the notice, which stands alone.

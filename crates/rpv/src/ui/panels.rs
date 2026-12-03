@@ -6,7 +6,9 @@
 //! taller than its room, between the header and the bar, scrolls: the rows past the window are
 //! left out whole and the rows near a cut edge fade, row by row.
 
-use super::data::{LanguageChoice, LooksPage, Notice, SettingsView, TrackItem, UiState};
+use super::data::{
+    LanguageChoice, LooksPage, Notice, SettingsView, TrackItem, UiData, UiState, UpdateUi,
+};
 use super::draw::{Shape, TextStyle, rgba, white};
 use super::layout::{
     Action, Class, DIM, DrawItem, EDGE, FAINT, FLOOR_PRIMARY, FLOOR_TARGET, HitRect, Measure, Page,
@@ -338,6 +340,8 @@ enum Block {
     Op(Key, Msg),
     /// The subtitle looks: the row that opens their page, or on a one-column panel the page.
     Looks,
+    /// Installed version and update check/apply action row.
+    Update,
 }
 
 /// Variant C's sections in their order: modes first.
@@ -380,6 +384,8 @@ const SECTIONS: [(Msg, &[Block]); 5] = [
         &[
             Block::Op(Key::AutoplayNext, Msg::Autoplay),
             Block::Op(Key::Resume, Msg::Resume),
+            Block::Op(Key::AutoUpdate, Msg::AutoUpdate),
+            Block::Update,
         ],
     ),
 ];
@@ -435,8 +441,14 @@ type Column = (f32, f32, Vec<usize>);
 /// or compact window the open section alone under the line of section names. A ladder sets a
 /// mode in one click on its step; a click on a choice picks it, on the row's name moves to the
 /// next; a click on a language puts it first.
-pub(super) fn settings(p: &mut Page, state: &UiState, view: &SettingsView, measure: &mut Measure) {
-    let cfg = Cfg::new(p);
+pub(super) fn settings(
+    p: &mut Page,
+    state: &UiState,
+    view: &SettingsView,
+    data: &UiData,
+    measure: &mut Measure,
+) {
+    let mut cfg = Cfg::new(p);
     let (w, u) = (p.width, p.v(1.0));
     let start = p.header + p.f(40.0, 16.0);
     let mut bottom = p.bar_top() - p.f(24.0, 16.0);
@@ -500,6 +512,8 @@ pub(super) fn settings(p: &mut Page, state: &UiState, view: &SettingsView, measu
         }
         (vec![(edge, width, vec![open])], top, false)
     } else if p.class == Class::Wide {
+        // Keep all three columns above the bar without scrolling on 16:9 screens.
+        cfg.pad = p.f(12.0, 6.0);
         // Centred at its 16:9 width on an ultrawide window.
         let box_w = w.min(2560.0 * u);
         let left = (w - box_w) / 2.0 + 180.0 * u;
@@ -514,7 +528,7 @@ pub(super) fn settings(p: &mut Page, state: &UiState, view: &SettingsView, measu
                 vec![2, 3, 4],
             ),
         ];
-        (columns, (318.0 * u).max(start), true)
+        (columns, (230.0 * u).max(start), true)
     } else {
         let side = p.f(180.0, 24.0);
         let gap = p.f(100.0, 32.0);
@@ -523,7 +537,7 @@ pub(super) fn settings(p: &mut Page, state: &UiState, view: &SettingsView, measu
             (side, column, vec![0, 2]),
             (side + column + gap, column, vec![1, 3, 4]),
         ];
-        (columns, (318.0 * u).max(start), true)
+        (columns, (230.0 * u).max(start), true)
     };
     let mut rows = Rows::new(p, top, bottom);
     let (mut left, mut right) = (w, 0.0f32);
@@ -534,7 +548,7 @@ pub(super) fn settings(p: &mut Page, state: &UiState, view: &SettingsView, measu
             let (title, blocks) = &SECTIONS[section];
             if heads {
                 if n > 0 {
-                    y += p.f(58.0, 18.0);
+                    y += p.f(40.0, 18.0);
                 }
                 let line = 1.2 * cfg.head.size;
                 let baseline = baseline_in(y, line, cfg.head.size);
@@ -585,6 +599,15 @@ pub(super) fn settings(p: &mut Page, state: &UiState, view: &SettingsView, measu
                             measure,
                         )
                     }
+                    Block::Update => update_row(
+                        p,
+                        &mut rows,
+                        state,
+                        data,
+                        &cfg,
+                        (*x, *width, y),
+                        measure,
+                    ),
                 };
             }
         }
@@ -729,6 +752,83 @@ fn ladder(
         }
     }
     y + p.f(30.0, 8.0)
+}
+
+/// Installed release version + check/update row under Reprodução.
+fn update_row(
+    p: &mut Page,
+    rows: &mut Rows,
+    state: &UiState,
+    data: &UiData,
+    cfg: &Cfg,
+    (x, width, top): (f32, f32, f32),
+    measure: &mut Measure,
+) -> f32 {
+    let lang = p.lang;
+    let size = cfg.choice.size;
+    let dot_side = 9.0 * size / 27.0;
+    let dot_mark = 2.0 * dot_side + 2.0 * p.density();
+    let name = match data.version.as_deref() {
+        Some(v) => format!("{} {v}", Msg::VersionLabel.text(lang)),
+        None => Msg::VersionLabel.text(lang).to_owned(),
+    };
+    let (label, mark, alpha, act) = match &data.update {
+        UpdateUi::Available(v) => (
+            Msg::UpdateAvailable.fill(lang, v),
+            dot_mark,
+            Some(1.0),
+            Some(Action::UpdateApply),
+        ),
+        UpdateUi::Downloading(v, Some(pct)) => (
+            Msg::UpdateDownloading.fill(lang, &format!("{v} · {pct}%")),
+            0.0,
+            Some(DIM),
+            None,
+        ),
+        UpdateUi::Downloading(v, None) => (
+            Msg::UpdateDownloadingPlain.fill(lang, v),
+            0.0,
+            Some(DIM),
+            None,
+        ),
+        UpdateUi::Installing(_) => (Msg::UpdateInstalling.text(lang).to_owned(), 0.0, Some(DIM), None),
+        UpdateUi::Failed => (
+            Msg::UpdateFailed.text(lang).to_owned(),
+            0.0,
+            Some(1.0),
+            Some(Action::UpdateApply),
+        ),
+        UpdateUi::Checking => (Msg::UpdateChecking.text(lang).to_owned(), 0.0, Some(DIM), None),
+        UpdateUi::UpToDate => (
+            Msg::UpdateUpToDate.text(lang).to_owned(),
+            0.0,
+            None,
+            Some(Action::UpdateCheck),
+        ),
+        UpdateUi::None => (
+            Msg::UpdateCheck.text(lang).to_owned(),
+            0.0,
+            None,
+            Some(Action::UpdateCheck),
+        ),
+    };
+    let room = (width - mark).max(0.0);
+    let shown = fit(&label, &cfg.choice, room, measure);
+    let offer = Offer {
+        choices: vec![(shown, mark, alpha)],
+        ranks: Vec::new(),
+    };
+    op_offer(
+        p,
+        rows,
+        state,
+        cfg,
+        (&name, act, false),
+        &offer,
+        &|_| act.unwrap_or(Action::Inside),
+        (x, width, top),
+        measure,
+    )
 }
 
 /// One `.op` row of setting `key` whose top (its rule) is at `top`: see [`op_offer`].

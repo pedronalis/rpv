@@ -143,6 +143,19 @@ pub struct Connector {
     pub dim: bool,
 }
 
+/// Update status shown on the home screen and in Settings.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum UpdateUi {
+    #[default]
+    None,
+    Checking,
+    UpToDate,
+    Available(String),
+    Downloading(String, Option<u8>),
+    Installing(String),
+    Failed,
+}
+
 /// Everything the interface draws that comes from the player.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct UiData {
@@ -180,6 +193,10 @@ pub struct UiData {
     /// The desktop's scale factor; the floors of text, icons and targets grow with it.
     /// Under 1 counts as 1.
     pub scale_factor: f64,
+    /// Release version baked into this build (`None` on local development builds).
+    pub version: Option<String>,
+    /// Live auto-update state shown on the start screen and in settings.
+    pub update: UpdateUi,
 }
 
 /// One file left unfinished, on the start screen.
