@@ -66,7 +66,6 @@ fn compile(source: &str, label: &str, version: (u8, u8), digest: &mut DefaultHas
         &info,
         &naga::back::spv::Options {
             lang_version: version,
-            flags: naga::back::spv::Options::default().flags | naga::back::spv::WriterFlags::DEBUG,
             force_loop_bounding: false,
             // The only workgroup memory here is the multi-pixel variants' weight words and input tile, written whole
             // before any read.
@@ -81,7 +80,8 @@ fn compile(source: &str, label: &str, version: (u8, u8), digest: &mut DefaultHas
     .unwrap_or_else(|e| panic!("{label}: {e:?}"));
     let words = shader_source::workgroup_layout(&words);
     words.hash(digest);
-    words.iter().flat_map(|w| w.to_le_bytes()).collect()
+    let raw: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    miniz_oxide::deflate::compress_to_vec(&raw, 7)
 }
 
 fn main() {
@@ -95,7 +95,7 @@ fn main() {
         println!("cargo:rerun-if-changed={path}");
         let source = std::fs::read_to_string(&path).unwrap();
         std::fs::write(
-            out.join(format!("nn-{name}.spv")),
+            out.join(format!("nn-{name}.spv.z")),
             compile(&source, &path, (1, 0), &mut digest),
         )
         .unwrap();
@@ -159,7 +159,7 @@ fn main() {
                     px,
                     tile,
                 };
-                let file = out.join(format!("nn-{}.spv", key.name()));
+                let file = out.join(format!("nn-{}.spv.z", key.name()));
                 std::fs::write(&file, compile(&variant::wgsl(key), &key.name(), (1, 6), &mut digest)).unwrap();
                 table += &format!(
                     "(crate::variant::Key {{ cin: {}, cout: {}, k: {}, fin: {}, epi: crate::variant::Epi::{epi:?}, fout: {fout}, pout: {pout}, stride: {stride}, split: {split}, px: {px}, tile: {tile} }}, include_bytes!({:?})),\n",
@@ -177,7 +177,7 @@ fn main() {
     let mut table = String::from("pub(crate) static SAMPLES: &[(crate::sample::SampleKey, &[u8])] = &[\n");
     for key in SAMPLES {
         let (f, q, previous, packed) = key;
-        let file = out.join(format!("nn-sample-{f}-{q}-{}{}.spv", u8::from(previous), u8::from(packed)));
+        let file = out.join(format!("nn-sample-{f}-{q}-{}{}.spv.z", u8::from(previous), u8::from(packed)));
         let label = file.to_str().unwrap().to_owned();
         std::fs::write(&file, compile(&sample::sample_wgsl(key), &label, (1, 6), &mut digest)).unwrap();
         table += &format!("(({f}, {q}, {previous}, {packed}), include_bytes!({label:?})),\n");
@@ -186,7 +186,7 @@ fn main() {
     // The RIFE passes between the bundle's files (`rife.rs` includes them by name).
     println!("cargo:rerun-if-changed=src/rife_wgsl.rs");
     for (name, source) in rife_wgsl::passes() {
-        let label = format!("nn-rife-{name}.spv");
+        let label = format!("nn-rife-{name}.spv.z");
         std::fs::write(out.join(&label), compile(&source, &label, (1, 0), &mut digest)).unwrap();
     }
     println!("cargo:rerun-if-changed=src/coop_spv.rs");

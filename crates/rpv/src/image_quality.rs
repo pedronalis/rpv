@@ -335,6 +335,7 @@ pub fn request_with(
             // As the mpv reference (--hdr-compute-peak=no): the static
             // metadata, or the nominal fallback, sets the source peak.
             measure_peak: false,
+            linear_fp16: false,
         },
     };
     key.set_upscaled_master(false);

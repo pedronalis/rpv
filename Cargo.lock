@@ -1792,6 +1792,7 @@ version = "0.1.0"
 dependencies = [
  "ash",
  "libc",
+ "miniz_oxide",
  "naga",
  "rpv-image",
  "rpv-nn",
@@ -1847,6 +1848,7 @@ name = "rpv-nn"
 version = "0.1.0"
 dependencies = [
  "ash",
+ "miniz_oxide",
  "naga",
  "rpv-image-vk",
  "serde_json",

@@ -105,6 +105,10 @@ pub unsafe trait DeviceOwner: Send + Sync {
     fn coop_matrix_needs_subgroup_size_control(&self) -> bool {
         false
     }
+    /// Estimated available device-local VRAM in bytes, or None if unavailable.
+    fn available_vram_bytes(&self) -> Option<u64> {
+        None
+    }
     fn check(&self) -> Result<()>;
     /// The lock every queue submission of this device takes, when other threads submit to the
     /// same queue. Work that runs off the presenting thread (the network's self-test and its
@@ -187,14 +191,62 @@ pub enum Input<'a> {
     Gpu(SourceViews),
 }
 const GUIDED_CONVERSION: usize = 18;
+const DIRECT_ENCODE_2X: usize = 19;
+const PIPELINE_COUNT: usize = 20;
+
+fn linear_fp16_for(settings: &crate::graph::Settings) -> bool {
+    if !settings.linear_fp16 {
+        return false;
+    }
+    let seen = if settings.edge {
+        settings.source.visible.map(|n| n * 2)
+    } else {
+        settings.source.visible
+    };
+    let dst = settings.output;
+    let horizontal = seen[0] != dst[0];
+    let vertical = seen[1] != dst[1];
+    let polar = settings.filter == rpv_image::Filter::PolarCubic;
+    let polar_scale = polar && (horizontal || vertical) && dst[0] >= seen[0] && dst[1] >= seen[1];
+    let separable_2d = !polar_scale && horizontal && vertical;
+    !separable_2d
+}
+
+fn pipeline_targets_linear(settings: &crate::graph::Settings, index: usize) -> bool {
+    let seen = if settings.edge {
+        settings.source.visible.map(|n| n * 2)
+    } else {
+        settings.source.visible
+    };
+    let dst = settings.output;
+    let horizontal = seen[0] != dst[0];
+    let vertical = seen[1] != dst[1];
+    let polar = settings.filter == rpv_image::Filter::PolarCubic;
+    let polar_scale = polar && (horizontal || vertical) && dst[0] >= seen[0] && dst[1] >= seen[1];
+    let linear_index = if polar_scale || vertical || horizontal {
+        usize::from(polar_scale || !vertical)
+    } else {
+        0
+    };
+    let mode = if index == GUIDED_CONVERSION { 0 } else { index };
+    let out_index = match mode {
+        0 | 8..=17 => 0,
+        1 => usize::from(polar_scale || horizontal || vertical),
+        2 => usize::from(!horizontal),
+        3 | 5 | 6 | 7 => linear_index,
+        _ => usize::MAX,
+    };
+    out_index == linear_index
+}
+
 /// Compiled compute pipelines and layouts. Preparing them allocates no frame buffers.
 pub struct PreparedShaders {
     owner: Arc<dyn DeviceOwner>,
     settings: crate::graph::Settings,
     descriptor_layout: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
-    /// By mode, then the mode 0 of a picture with guided chroma ([`GUIDED_CONVERSION`]).
-    pipelines: [vk::Pipeline; 19],
+    /// By mode, then guided conversion (`GUIDED_CONVERSION`) and 2x direct encode (`DIRECT_ENCODE_2X`).
+    pipelines: [vk::Pipeline; PIPELINE_COUNT],
 }
 impl PreparedShaders {
     fn empty(owner: Arc<dyn DeviceOwner>, settings: &crate::graph::Settings) -> Self {
@@ -203,7 +255,7 @@ impl PreparedShaders {
             settings: settings.clone(),
             descriptor_layout: vk::DescriptorSetLayout::null(),
             layout: vk::PipelineLayout::null(),
-            pipelines: [vk::Pipeline::null(); 19],
+            pipelines: [vk::Pipeline::null(); PIPELINE_COUNT],
         }
     }
     pub fn new(owner: Arc<dyn DeviceOwner>, settings: &crate::graph::Settings) -> Result<Self> {
@@ -243,10 +295,15 @@ impl PreparedShaders {
             macro_rules! shader {
                 ($name:expr) => {
                     if self.owner.fma32_enabled() {
-                        include_bytes!(concat!(env!("OUT_DIR"), "/", $name, "-fma.spv")).as_slice()
+                        include_bytes!(concat!(env!("OUT_DIR"), "/", $name, "-fma.spv.z")).as_slice()
                     } else {
-                        include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".spv")).as_slice()
+                        include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".spv.z")).as_slice()
                     }
+                };
+            }
+            macro_rules! shader_plain {
+                ($name:expr) => {
+                    include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".spv.z")).as_slice()
                 };
             }
             // SMPTE 240M (code 7) decodes exactly as BT.709 (code 1), as the CPU reference.
@@ -294,25 +351,32 @@ impl PreparedShaders {
             } else {
                 None
             };
+            let direct_encode_2x = (self.settings.edge && self.settings.neural).then(|| {
+                if self.settings.target.bit_depth <= 8 {
+                    shader!("production-neural-convert-encode-8")
+                } else {
+                    shader!("production-neural-convert-encode-16")
+                }
+            });
             let edge_luma = (self.settings.edge && !self.settings.neural)
-                .then(|| shader!("production-pass-13"));
+                .then(|| shader_plain!("production-pass-13"));
             let neural_pre = self.settings.neural.then(|| shader!("production-pass-15"));
             let neural_post = (self.settings.neural && !self.settings.edge)
                 .then(|| shader!("production-pass-16"));
-            let guard = self.settings.guard.then(|| shader!("production-pass-17"));
+            let guard = self.settings.guard.then(|| shader_plain!("production-pass-17"));
             let passes = [
                 shader!("production-pass-1"),
                 shader!("production-pass-2"),
                 shader!("production-pass-3"),
                 encode,
-                shader!("production-pass-5"),
-                shader!("production-pass-6"),
+                shader_plain!("production-pass-5"),
+                shader_plain!("production-pass-6"),
                 shader!("production-pass-7"),
-                shader!("production-pass-8"),
-                shader!("production-pass-9"),
-                shader!("production-pass-10"),
-                shader!("production-pass-11"),
-                shader!("production-pass-12"),
+                shader_plain!("production-pass-8"),
+                shader_plain!("production-pass-9"),
+                shader_plain!("production-pass-10"),
+                shader_plain!("production-pass-11"),
+                shader_plain!("production-pass-12"),
             ]
             .map(Some);
             let jobs: Vec<(usize, &[u8])> = std::iter::once(conversion)
@@ -324,18 +388,23 @@ impl PreparedShaders {
                     neural_post,
                     guard,
                     guided,
+                    direct_encode_2x,
                 ])
                 .enumerate()
                 .filter_map(|(index, bytes)| Some((index, bytes?)))
                 .collect();
+            let fp16_linear = linear_fp16_for(&self.settings);
+            let settings = &self.settings;
             let layout = self.layout;
             // Neither call synchronizes the device externally, and with VK_NULL_HANDLE as the
             // cache no parameter needs host synchronization: the passes compile in parallel.
             let built = build_concurrently(
                 &jobs,
-                |(_, bytes)| {
-                    let words =
-                        ash::util::read_spv(&mut std::io::Cursor::new(bytes)).map_err(Error::Io)?;
+                |(index, bytes)| {
+                    let mut words = crate::decompress_spv(bytes)?;
+                    if fp16_linear && pipeline_targets_linear(settings, index) {
+                        crate::patch_storage_format_rgba16f(&mut words);
+                    }
                     let shader = d.create_shader_module(
                         &vk::ShaderModuleCreateInfo::default().code(&words),
                         None,
@@ -422,9 +491,11 @@ pub struct Pipeline {
 }
 /// The network runs in slices over several refreshes for the frame after the one on screen.
 struct Sliced {
-    /// Buffer indices: the finished output of the frame on screen, and the next frame's upload.
+    /// Buffer indices: the finished output of the frame on screen, the next frame's upload,
+    /// and its dedicated parameter block (first slice runs independently of `buffers[0]`).
     hold: usize,
     upload: usize,
+    params: usize,
     hold_id: Option<u64>,
     /// The frame on screen is drawn without the network (1x only: the classic stages run).
     bypass: bool,
@@ -499,8 +570,15 @@ impl Pipeline {
             sliced: None,
             compression_words: [0; 3],
         };
-        for extent in out.plan.float_extents.clone() {
-            out.image(extent, vk::Format::R32G32B32A32_SFLOAT)?;
+        let linear_fp16 = out.plan.linear_fp16();
+        let linear_index = out.plan.linear_index;
+        for (i, extent) in out.plan.float_extents.clone().into_iter().enumerate() {
+            let format = if i == linear_index && linear_fp16 {
+                vk::Format::R16G16B16A16_SFLOAT
+            } else {
+                vk::Format::R32G32B32A32_SFLOAT
+            };
+            out.image(extent, format)?;
         }
         out.image(
             out.plan.settings.canvas,
@@ -710,6 +788,12 @@ impl Pipeline {
         let i = &self.images[self.plan.linear_index];
         (i.handle, i.view, self.plan.settings.canvas)
     }
+    pub fn linear_format(&self) -> vk::Format {
+        self.images[self.plan.linear_index].format
+    }
+    pub fn can_direct_encode_2x(&self) -> bool {
+        self.plan.can_direct_encode_2x()
+    }
     pub fn encoded(&self) -> (vk::Image, vk::Format, [u32; 2]) {
         let i = self.images.last().unwrap();
         (i.handle, i.format, i.extent)
@@ -853,11 +937,16 @@ impl Pipeline {
         // Restore is consumed entirely by mode 0, before the second float image
         // is used by scaling. Alias its allocation rather than increasing the
         // 4K peak footprint; barriers between stages order the aliased accesses.
+        let scratch_bpp = if self.plan.linear_index == 1 && self.plan.linear_fp16() {
+            8
+        } else {
+            16
+        };
         if self
             .plan
             .float_extents
             .get(1)
-            .is_none_or(|e| u64::from(e[0]) * u64::from(e[1]) * 16 < size)
+            .is_none_or(|e| u64::from(e[0]) * u64::from(e[1]) * scratch_bpp < size)
         {
             return self.buffer(size);
         }
@@ -909,24 +998,24 @@ impl Pipeline {
             let sizes = [
                 vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::STORAGE_BUFFER)
-                    .descriptor_count(156),
+                    .descriptor_count(164),
                 vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::SAMPLED_IMAGE)
-                    .descriptor_count(76),
+                    .descriptor_count(80),
                 vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::STORAGE_IMAGE)
-                    .descriptor_count(19),
+                    .descriptor_count(20),
             ];
             self.pool = d.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
-                    .max_sets(19)
+                    .max_sets(20)
                     .pool_sizes(&sizes),
                 None,
             )?;
             self.sets = d.allocate_descriptor_sets(
                 &vk::DescriptorSetAllocateInfo::default()
                     .descriptor_pool(self.pool)
-                    .set_layouts(&[self.shaders.descriptor_layout; 19]),
+                    .set_layouts(&[self.shaders.descriptor_layout; 20]),
             )?;
         }
         Ok(())
@@ -975,44 +1064,8 @@ impl Pipeline {
                 self.source = Some(views);
             }
             Input::Cpu(bytes) => {
-                let s = self.plan.settings.source;
-                let component = if s.depth == 8 { 1u32 } else { 2 };
-                let [w, h] = s.extent;
-                let cw = w.div_ceil(1 << s.subsampling[0]);
-                let ch = h.div_ceil(1 << s.subsampling[1]);
-                let ybytes = u64::from(w) * u64::from(h) * u64::from(component);
-                let uvbytes = u64::from(cw) * u64::from(ch) * u64::from(component);
-                let packed = matches!(s.packing, Packing::Nv12 | Packing::P010);
-                let yend = ybytes;
-                let uend = yend + uvbytes;
-                let required = if packed {
-                    yend + 2 * uvbytes
-                } else {
-                    uend + uvbytes
-                };
-                if bytes.len() as u64 != required || required > self.upload_capacity {
-                    return Err(Error::Invalid("production CPU upload geometry/budget"));
-                }
-                self.params[20..23].copy_from_slice(&[
-                    0,
-                    yend as u32,
-                    if packed {
-                        yend as u32 + component
-                    } else {
-                        uend as u32
-                    },
-                ]);
-                self.params[23..26].copy_from_slice(&[
-                    w * component,
-                    cw * component * if packed { 2 } else { 1 },
-                    cw * component * if packed { 2 } else { 1 },
-                ]);
-                self.params[26..29].copy_from_slice(&[
-                    component,
-                    component * if packed { 2 } else { 1 },
-                    component * if packed { 2 } else { 1 },
-                ]);
-                self.params[29] = if s.packing == Packing::P010 { 6 } else { 0 };
+                let words = self.cpu_upload_words(bytes.len() as u64)?;
+                self.params[20..30].copy_from_slice(&words);
                 self.write(2, bytes)?;
                 self.params[10] = 1;
                 self.source = None;
@@ -1247,18 +1300,64 @@ impl Pipeline {
             | (u32::from(preserve_anime) << 8)
             | (u32::from(gentle) << 9);
     }
+    fn cpu_upload_words(&self, bytes_len: u64) -> Result<[u32; 10]> {
+        let s = self.plan.settings.source;
+        let component = if s.depth == 8 { 1u32 } else { 2 };
+        let [w, h] = s.extent;
+        let cw = w.div_ceil(1 << s.subsampling[0]);
+        let ch = h.div_ceil(1 << s.subsampling[1]);
+        let ybytes = u64::from(w) * u64::from(h) * u64::from(component);
+        let uvbytes = u64::from(cw) * u64::from(ch) * u64::from(component);
+        let packed = matches!(s.packing, Packing::Nv12 | Packing::P010);
+        let yend = ybytes;
+        let uend = yend + uvbytes;
+        let required = if packed {
+            yend + 2 * uvbytes
+        } else {
+            uend + uvbytes
+        };
+        if bytes_len != required || required > self.upload_capacity {
+            return Err(Error::Invalid("production CPU upload geometry/budget"));
+        }
+        Ok([
+            0,
+            yend as u32,
+            if packed {
+                yend as u32 + component
+            } else {
+                uend as u32
+            },
+            w * component,
+            cw * component * if packed { 2 } else { 1 },
+            cw * component * if packed { 2 } else { 1 },
+            component,
+            component * if packed { 2 } else { 1 },
+            component * if packed { 2 } else { 1 },
+            if s.packing == Packing::P010 { 6 } else { 0 },
+        ])
+    }
     fn descriptors(&self) {
         let dummy = self.images[0].view;
         let source = self.source.unwrap_or(SourceViews {
             views: [dummy; 3],
             layout: vk::ImageLayout::GENERAL,
         });
-        for mode in (0..if self.plan.neural() { 17 } else { 15 }).chain([17]) {
-            self.write_set(mode, self.sets[mode], source, 2);
+        for mode in (0..if self.plan.neural() { 17 } else { 15 })
+            .chain([17])
+            .chain(self.plan.neural_2x().then_some(DIRECT_ENCODE_2X))
+        {
+            self.write_set(mode, self.sets[mode], source, 2, 0);
         }
     }
-    /// Descriptors of `set`, which runs `mode`, over `source` and the upload buffer `upload`.
-    fn write_set(&self, mode: usize, set: vk::DescriptorSet, source: SourceViews, upload: usize) {
+    /// Descriptors of `set`, which runs `mode`, over `source`, `upload` and `params_buf`.
+    fn write_set(
+        &self,
+        mode: usize,
+        set: vk::DescriptorSet,
+        source: SourceViews,
+        upload: usize,
+        params_buf: usize,
+    ) {
         unsafe {
             let d = self.owner.device();
             {
@@ -1281,7 +1380,7 @@ impl Pipeline {
                         .image_layout(vk::ImageLayout::GENERAL),
                 ];
                 let buffer_infos = [
-                    0,
+                    params_buf,
                     1,
                     upload,
                     3,
@@ -1466,8 +1565,54 @@ impl Pipeline {
                 self.stage(cb, 6, dst);
                 self.stage(cb, 7, [1, 1]);
             }
-            self.stage(cb, 3, dst);
+            if !self.plan.tone_is_clamp() {
+                self.stage(cb, 3, dst);
+            }
             self.stamp(cb, queries, 4);
+        }
+        Ok(())
+    }
+    /// Fused 2x neural conversion directly into the encoded swapchain-ready image when there are
+    /// no margins, no active overlays, and tone is pure white clamping.
+    /// # Safety
+    /// Same contract as [`Self::record_video`].
+    pub unsafe fn record_video_direct_encode(&mut self, cb: vk::CommandBuffer) -> Result<()> {
+        if !self.plan.can_direct_encode_2x() {
+            return Err(Error::Invalid("direct 2x encode unsupported for plan"));
+        }
+        self.owner.check()?;
+        let owner = self.owner.clone();
+        unsafe {
+            let d = owner.device();
+            for i in &self.images {
+                image_barrier(
+                    d,
+                    cb,
+                    i.handle,
+                    vk::ImageLayout::UNDEFINED,
+                    vk::ImageLayout::GENERAL,
+                    vk::PipelineStageFlags2::NONE,
+                    vk::AccessFlags2::NONE,
+                    vk::PipelineStageFlags2::ALL_COMMANDS,
+                    vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
+                );
+            }
+            memory_barrier(d, cb);
+            match &self.sliced {
+                None => {
+                    self.neural_input(cb)?;
+                    self.record_neural_steps(cb, 0..self.neural_steps())?;
+                }
+                Some(s) if s.hold_id.is_none() => {
+                    let id = self.source_id();
+                    self.neural_valid = None;
+                    self.neural_input(cb)?;
+                    self.record_neural_steps(cb, 0..self.neural_steps())?;
+                    self.sliced_adopt(cb, id)?;
+                }
+                Some(_) => {}
+            }
+            self.stage(cb, DIRECT_ENCODE_2X as u32, self.plan.scaler_source);
         }
         Ok(())
     }
@@ -1491,13 +1636,16 @@ impl Pipeline {
         let infos = [(net.input().0, input), (net.output().0, output)]
             .map(|(b, n)| vk::DescriptorBufferInfo::default().buffer(b).range(n));
         self.descriptors();
-        for set in &self.sets[14..17] {
+        for set in (14..17)
+            .chain(self.plan.neural_2x().then_some(DIRECT_ENCODE_2X))
+            .map(|idx| self.sets[idx])
+        {
             let writes: Vec<_> = infos
                 .iter()
                 .enumerate()
                 .map(|(i, info)| {
                     vk::WriteDescriptorSet::default()
-                        .dst_set(*set)
+                        .dst_set(set)
                         .dst_binding(11 + i as u32)
                         .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                         .buffer_info(std::slice::from_ref(info))
@@ -1633,6 +1781,9 @@ impl Pipeline {
         let upload = self.buffers.len() - 1;
         self.device_buffer(bytes)?;
         let hold = self.buffers.len() - 1;
+        self.buffer(32 * 4)?;
+        let slice_params = self.buffers.len() - 1;
+        self.write(slice_params, &bytemap(&self.params[..32]))?;
         let hold_info = vk::DescriptorBufferInfo::default()
             .buffer(self.buffers[hold].handle)
             .range(bytes);
@@ -1640,6 +1791,7 @@ impl Pipeline {
             .buffer(input.0)
             .range(input.1);
         let mut writes: Vec<_> = (14..17)
+            .chain(self.plan.neural_2x().then_some(DIRECT_ENCODE_2X))
             .map(|set| (self.sets[set], 12, &hold_info))
             .collect();
         writes.push((self.sets[18], 12, &hold_info));
@@ -1664,10 +1816,12 @@ impl Pipeline {
                 layout: vk::ImageLayout::GENERAL,
             },
             upload,
+            slice_params,
         );
         self.sliced = Some(Sliced {
             hold,
             upload,
+            params: slice_params,
             hold_id: None,
             bypass: false,
         });
@@ -1709,21 +1863,24 @@ impl Pipeline {
     /// # Safety
     /// As `prepare_frame`; GPU views stay alive until the first slice has completed.
     pub unsafe fn sliced_begin(&mut self, input: Input<'_>) -> Result<()> {
-        let Some(upload) = self.sliced.as_ref().map(|s| s.upload) else {
+        let Some((upload, params_buf)) = self.sliced.as_ref().map(|s| (s.upload, s.params)) else {
             return Err(Error::Invalid("slicing not enabled"));
         };
         let dummy = self.images[0].view;
+        let mut slice_params = [0u32; 32];
+        slice_params[..10].copy_from_slice(&self.params[..10]);
         let source = match input {
             Input::Gpu(views) => {
                 if views.views.iter().any(|v| *v == vk::ImageView::null()) {
                     return Err(Error::Invalid("production source views/layout"));
                 }
+                slice_params[10] = 0;
                 views
             }
             Input::Cpu(bytes) => {
-                if bytes.len() as u64 > self.upload_capacity {
-                    return Err(Error::Invalid("production CPU upload geometry/budget"));
-                }
+                let words = self.cpu_upload_words(bytes.len() as u64)?;
+                slice_params[20..30].copy_from_slice(&words);
+                slice_params[10] = 1;
                 self.write(upload, bytes)?;
                 SourceViews {
                     views: [dummy; 3],
@@ -1732,7 +1889,8 @@ impl Pipeline {
             }
             Input::Retained => return Err(Error::Invalid("slicing needs the next frame")),
         };
-        self.write_set(15, self.sets[18], source, upload);
+        self.write(params_buf, &bytemap(&slice_params))?;
+        self.write_set(15, self.sets[18], source, upload, params_buf);
         Ok(())
     }
     /// Records one slice of the network for the next frame; the first also converts its planes
@@ -1954,6 +2112,9 @@ impl Pipeline {
         Ok(values.map(f32::from_bits))
     }
     unsafe fn clear_canvas(&self, cb: vk::CommandBuffer) {
+        if !self.plan.has_margins() {
+            return;
+        }
         unsafe {
             memory_barrier(self.owner.device(), cb);
             self.owner.device().cmd_clear_color_image(
@@ -2203,6 +2364,7 @@ mod tests {
     };
     thread_local! { static TRANSITIONS: Cell<usize> = const { Cell::new(0) }; }
     thread_local! { static BINDS: RefCell<Vec<vk::Pipeline>> = const { RefCell::new(Vec::new()) }; }
+    thread_local! { static CLEARS: Cell<usize> = const { Cell::new(0) }; }
     unsafe extern "system" fn barrier(_: vk::CommandBuffer, info: *const vk::DependencyInfo<'_>) {
         let info = unsafe { &*info };
         if info.image_memory_barrier_count == 0 {
@@ -2227,6 +2389,7 @@ mod tests {
         _: u32,
         _: *const vk::ImageSubresourceRange,
     ) {
+        CLEARS.with(|n| n.set(n.get() + 1));
     }
     unsafe extern "system" fn bind(
         _: vk::CommandBuffer,
@@ -2325,7 +2488,7 @@ mod tests {
             images,
             buffers: vec![],
             pool: vk::DescriptorPool::null(),
-            sets: vec![vk::DescriptorSet::null(); 19],
+            sets: vec![vk::DescriptorSet::null(); PIPELINE_COUNT],
             params: vec![],
             source: None,
             allocated: 0,
@@ -2375,7 +2538,7 @@ mod tests {
                 if deband && p.restore_active() {
                     expected.push(vk::Pipeline::from_raw(9));
                 }
-                expected.extend([vk::Pipeline::from_raw(1), vk::Pipeline::from_raw(4)]);
+                expected.push(vk::Pipeline::from_raw(1));
                 BINDS.with(|v| v.borrow_mut().clear());
                 unsafe {
                     p.record_video(vk::CommandBuffer::null()).unwrap();
@@ -2414,10 +2577,7 @@ mod tests {
                 p.record_video(vk::CommandBuffer::null()).unwrap();
             }
             BINDS.with(|v| {
-                assert_eq!(
-                    *v.borrow(),
-                    [vk::Pipeline::from_raw(1), vk::Pipeline::from_raw(4)]
-                )
+                assert_eq!(*v.borrow(), [vk::Pipeline::from_raw(1)])
             });
         }
     }
@@ -2463,7 +2623,7 @@ mod tests {
                     if d {
                         expected.push(vk::Pipeline::from_raw(9));
                     }
-                    expected.extend([vk::Pipeline::from_raw(1), vk::Pipeline::from_raw(4)]);
+                    expected.push(vk::Pipeline::from_raw(1));
                     BINDS.with(|v| v.borrow_mut().clear());
                     unsafe {
                         p.record_video(vk::CommandBuffer::null()).unwrap();
@@ -2540,7 +2700,7 @@ mod tests {
                     .iter()
                     .map(|m| vk::Pipeline::from_raw(u64::from(*m) + 1))
                     .collect();
-                expected.extend([vk::Pipeline::from_raw(1), vk::Pipeline::from_raw(4)]);
+                expected.push(vk::Pipeline::from_raw(1));
                 BINDS.with(|v| v.borrow_mut().clear());
                 unsafe {
                     p.record_video(vk::CommandBuffer::null()).unwrap();
@@ -2561,7 +2721,7 @@ mod tests {
         unsafe {
             p.record_video(vk::CommandBuffer::null()).unwrap();
         }
-        BINDS.with(|v| assert_eq!(*v.borrow(), [11, 1, 4].map(vk::Pipeline::from_raw).to_vec()));
+        BINDS.with(|v| assert_eq!(*v.borrow(), [11, 1].map(vk::Pipeline::from_raw).to_vec()));
     }
     #[test]
     fn unclassified_pictures_keep_full_cleanup_on_large_sd_upscales() {
@@ -2752,7 +2912,7 @@ mod tests {
                         .iter()
                         .map(|m| vk::Pipeline::from_raw(u64::from(*m) + 1))
                         .collect();
-                    expected.extend([vk::Pipeline::from_raw(1), vk::Pipeline::from_raw(4)]);
+                    expected.push(vk::Pipeline::from_raw(1));
                     BINDS.with(|v| v.borrow_mut().clear());
                     unsafe {
                         p.record_video(vk::CommandBuffer::null()).unwrap();
@@ -2794,7 +2954,7 @@ mod tests {
         BINDS.with(|v| {
             assert_eq!(
                 *v.borrow(),
-                [14, 15, 2, 3, 4].map(vk::Pipeline::from_raw).to_vec()
+                [14, 15, 2, 3].map(vk::Pipeline::from_raw).to_vec()
             )
         });
         // Exactly twice the output: one pass, straight into the canvas.
@@ -2808,7 +2968,7 @@ mod tests {
         BINDS.with(|v| {
             assert_eq!(
                 *v.borrow(),
-                [14, 15, 4].map(vk::Pipeline::from_raw).to_vec()
+                [14, 15].map(vk::Pipeline::from_raw).to_vec()
             )
         });
         // Off: the pass list of today.
@@ -2820,7 +2980,7 @@ mod tests {
         unsafe {
             p.record_video(vk::CommandBuffer::null()).unwrap();
         }
-        BINDS.with(|v| assert_eq!(*v.borrow(), [1, 4].map(vk::Pipeline::from_raw).to_vec()));
+        BINDS.with(|v| assert_eq!(*v.borrow(), [1].map(vk::Pipeline::from_raw).to_vec()));
     }
     #[test]
     fn changing_compression_preserves_color_dither_and_all_legacy_parameter_words() {
@@ -3063,7 +3223,7 @@ mod tests {
         BINDS.with(|v| {
             assert_eq!(
                 *v.borrow(),
-                vec![vk::Pipeline::from_raw(1), vk::Pipeline::from_raw(4)]
+                vec![vk::Pipeline::from_raw(1)]
             )
         });
         let mut settings = p.plan.settings.clone();
@@ -3088,7 +3248,6 @@ mod tests {
                 vec![
                     vk::Pipeline::from_raw(9),
                     vk::Pipeline::from_raw(1),
-                    vk::Pipeline::from_raw(4)
                 ]
             )
         });
@@ -3210,8 +3369,73 @@ mod tests {
         let nice =
             || unsafe { libc::getpriority(libc::PRIO_PROCESS, libc::gettid() as libc::id_t) };
         let caller = nice();
-        let built = build_concurrently(&[0, 1], |_| Ok(nice()), |_| {}).unwrap();
-        assert_eq!(built, [(caller + 5).min(19); 2]);
+        let build = build_concurrently(&[0, 1], |_| Ok(nice()), |_| {}).unwrap();
+        assert_eq!(build, [(caller + 5).min(19); 2]);
         assert_eq!(nice(), caller);
+    }
+    #[test]
+    fn identity_tone_and_marginless_clear_are_skipped_while_non_identity_dispatches() {
+        use ash::vk::Handle;
+        let (_, mut p) = fixture();
+        for (i, slot) in p.shaders.pipelines.iter_mut().enumerate() {
+            *slot = vk::Pipeline::from_raw(i as u64 + 1);
+        }
+        // Identity tone + no margins: neither clear_canvas nor stage 3 runs.
+        assert!(p.plan.tone_is_clamp());
+        assert!(!p.plan.has_margins());
+        CLEARS.with(|c| c.set(0));
+        BINDS.with(|v| v.borrow_mut().clear());
+        unsafe {
+            p.record_video(vk::CommandBuffer::null()).unwrap();
+        }
+        assert_eq!(CLEARS.with(|c| c.get()), 0);
+        BINDS.with(|v| assert_eq!(*v.borrow(), vec![vk::Pipeline::from_raw(1)]));
+
+        // Margins present -> clear_canvas runs.
+        let mut s = p.plan.settings.clone();
+        s.canvas = [16, 16];
+        s.origin = [4, 4];
+        p.plan = Plan::new(s.clone(), 0).unwrap();
+        assert!(p.plan.has_margins());
+        CLEARS.with(|c| c.set(0));
+        unsafe {
+            p.record_video(vk::CommandBuffer::null()).unwrap();
+        }
+        assert_eq!(CLEARS.with(|c| c.get()), 1);
+
+        // Non-identity tone cases (measure_peak / black_nits > 0 / source != target peak) -> stage 3 runs.
+        let mut mp = p.plan.settings.clone();
+        mp.measure_peak = true;
+        assert!(!Plan::new(mp, 0).unwrap().tone_is_clamp());
+
+        for mutate in [
+            |x: &mut crate::graph::Settings| x.target.black_nits = 0.05,
+            |x: &mut crate::graph::Settings| x.source_peak_nits = 400.0,
+        ] {
+            let mut m = p.plan.settings.clone();
+            mutate(&mut m);
+            p.plan = Plan::new(m, 0).unwrap();
+            assert!(!p.plan.tone_is_clamp());
+            BINDS.with(|v| v.borrow_mut().clear());
+            unsafe {
+                p.record_video(vk::CommandBuffer::null()).unwrap();
+            }
+            BINDS.with(|v| assert!(v.borrow().contains(&vk::Pipeline::from_raw(4))));
+        }
+
+        // linear_fp16 stays enabled for polar / 1D / 1x, and disables on separable 2D scale.
+        let mut sep = crate::graph::tests::settings([64, 48], [128, 96]);
+        sep.linear_fp16 = true;
+        sep.filter = rpv_image::Filter::CatmullRom;
+        let sep_plan = Plan::new(sep, 0).unwrap();
+        assert!(sep_plan.separable_2d());
+        assert!(!sep_plan.linear_fp16());
+
+        let mut pol = crate::graph::tests::settings([64, 48], [128, 96]);
+        pol.linear_fp16 = true;
+        pol.filter = rpv_image::Filter::PolarCubic;
+        let pol_plan = Plan::new(pol, 0).unwrap();
+        assert!(!pol_plan.separable_2d());
+        assert!(pol_plan.linear_fp16());
     }
 }

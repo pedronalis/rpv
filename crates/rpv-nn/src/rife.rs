@@ -18,13 +18,13 @@ use std::{ops::Range, path::Path, sync::Arc};
 
 /// The compiled passes in pipeline order: colour, input 0..=4, final (`rife_wgsl::passes`).
 static PASSES: [&[u8]; 7] = [
-    include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-colour.spv")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-input0.spv")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-input1.spv")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-input2.spv")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-input3.spv")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-input4.spv")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-final.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-colour.spv.z")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-input0.spv.z")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-input1.spv.z")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-input2.spv.z")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-input3.spv.z")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-input4.spv.z")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-final.spv.z")),
 ];
 const BINDINGS: u32 = 12;
 /// Picture width and height, padded width and height, `zero`.
@@ -386,6 +386,17 @@ impl Rife {
         size: [u32; 2],
         source: (vk::Buffer, u64),
     ) -> Result<Rife> {
+        Self::new_with_budget(owner, manifest, manifest_sha256, size, source, NN_BUDGET)
+    }
+
+    pub fn new_with_budget(
+        owner: Arc<dyn DeviceOwner>,
+        manifest: &Path,
+        manifest_sha256: &[u8; 32],
+        size: [u32; 2],
+        source: (vk::Buffer, u64),
+        budget: u64,
+    ) -> Result<Rife> {
         let [w, h] = size;
         if w == 0 || h == 0 || w > 16384 || h > 16384 {
             return Err(inv("picture size"));
@@ -407,13 +418,15 @@ impl Rife {
         let dir = manifest.parent().unwrap_or(Path::new("."));
         let load = |p: &Part| Model::parse(&read(&dir.join(&p.file))?, &p.sha256);
         let (pw, ph) = (w.div_ceil(64) * 64, h.div_ceil(64) * 64);
+        let mut used = 0u64;
         let head = Plan::new(
             owner.clone(),
             &load(&parts[0])?,
             [pw, ph],
             Precision::Int8,
-            NN_BUDGET,
+            budget,
         )?;
+        used = used.saturating_add(head.allocated_bytes());
         if head.input_shape() != [3, ph, pw]
             || head.input_packed()
             || head.input().1 != quads(pw, ph)
@@ -429,8 +442,9 @@ impl Rife {
                 &load(&parts[1 + i])?,
                 [gw, gh],
                 Precision::Int8,
-                NN_BUDGET,
+                budget.saturating_sub(used),
             )?;
+            used = used.saturating_add(plan.allocated_bytes());
             let cin = rife_wgsl::kinds(i).len() as u32;
             if !plan.input_packed()
                 || plan.input_shape() != [cin, gh, gw]
@@ -519,12 +533,7 @@ impl Rife {
                 None,
             )?;
             for code in PASSES {
-                let words: Vec<u32> = code
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|c| u32::from_le_bytes(*c))
-                    .collect();
+                let words = crate::decode_spv(code)?;
                 let module = d.create_shader_module(
                     &vk::ShaderModuleCreateInfo::default().code(&words),
                     None,

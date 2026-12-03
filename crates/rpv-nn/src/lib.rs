@@ -68,6 +68,20 @@ fn inv(m: impl Into<String>) -> Error {
     Error::Invalid(m.into())
 }
 
+pub(crate) fn decode_spv(compressed: &[u8]) -> Result<Vec<u32>> {
+    let bytes = miniz_oxide::inflate::decompress_to_vec(compressed)
+        .map_err(|_| inv("invalid neural shader stream"))?;
+    if bytes.len() < 20 || bytes.len() % 4 != 0 || bytes[..4] != 0x0723_0203u32.to_le_bytes() {
+        return Err(inv("invalid neural SPIR-V header"));
+    }
+    Ok(bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|w| u32::from_le_bytes(*w))
+        .collect())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Activation {
     Relu,

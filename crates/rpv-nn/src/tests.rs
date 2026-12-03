@@ -696,54 +696,53 @@ const SHADER_SOURCES: [(&str, &str, &[u8]); 9] = [
     (
         "conv",
         include_str!("shaders/conv.wgsl"),
-        include_bytes!(concat!(env!("OUT_DIR"), "/nn-conv.spv")),
+        include_bytes!(concat!(env!("OUT_DIR"), "/nn-conv.spv.z")),
     ),
     (
         "shuffle",
         include_str!("shaders/shuffle.wgsl"),
-        include_bytes!(concat!(env!("OUT_DIR"), "/nn-shuffle.spv")),
+        include_bytes!(concat!(env!("OUT_DIR"), "/nn-shuffle.spv.z")),
     ),
     (
         "unshuffle",
         include_str!("shaders/unshuffle.wgsl"),
-        include_bytes!(concat!(env!("OUT_DIR"), "/nn-unshuffle.spv")),
+        include_bytes!(concat!(env!("OUT_DIR"), "/nn-unshuffle.spv.z")),
     ),
     (
         "elementwise",
         include_str!("shaders/elementwise.wgsl"),
-        include_bytes!(concat!(env!("OUT_DIR"), "/nn-elementwise.spv")),
+        include_bytes!(concat!(env!("OUT_DIR"), "/nn-elementwise.spv.z")),
     ),
     (
         "concat",
         include_str!("shaders/concat.wgsl"),
-        include_bytes!(concat!(env!("OUT_DIR"), "/nn-concat.spv")),
+        include_bytes!(concat!(env!("OUT_DIR"), "/nn-concat.spv.z")),
     ),
     (
         "quant",
         include_str!("shaders/quant.wgsl"),
-        include_bytes!(concat!(env!("OUT_DIR"), "/nn-quant.spv")),
+        include_bytes!(concat!(env!("OUT_DIR"), "/nn-quant.spv.z")),
     ),
     (
         "concatq",
         include_str!("shaders/concatq.wgsl"),
-        include_bytes!(concat!(env!("OUT_DIR"), "/nn-concatq.spv")),
+        include_bytes!(concat!(env!("OUT_DIR"), "/nn-concatq.spv.z")),
     ),
     (
         "frame_in",
         include_str!("shaders/frame_in.wgsl"),
-        include_bytes!(concat!(env!("OUT_DIR"), "/nn-frame_in.spv")),
+        include_bytes!(concat!(env!("OUT_DIR"), "/nn-frame_in.spv.z")),
     ),
     (
         "frame_out",
         include_str!("shaders/frame_out.wgsl"),
-        include_bytes!(concat!(env!("OUT_DIR"), "/nn-frame_out.spv")),
+        include_bytes!(concat!(env!("OUT_DIR"), "/nn-frame_out.spv.z")),
     ),
 ];
 
 #[test]
 fn every_shader_compiles_and_its_spirv_validates() {
-    let dir = std::path::PathBuf::from(env!("OUT_DIR"));
-    for (name, source, spv) in SHADER_SOURCES {
+    for (name, source, compressed) in SHADER_SOURCES {
         let module = naga::front::wgsl::parse_str(source).unwrap_or_else(|e| panic!("{name}: {e}"));
         naga::valid::Validator::new(
             naga::valid::ValidationFlags::all(),
@@ -751,16 +750,18 @@ fn every_shader_compiles_and_its_spirv_validates() {
         )
         .validate(&module)
         .unwrap_or_else(|e| panic!("{name}: {e:?}"));
-        assert!(
-            spv.len() % 4 == 0 && spv[..4] == 0x0723_0203u32.to_le_bytes(),
-            "{name}: header"
-        );
+        let words = crate::decode_spv(compressed).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let spv: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         // The Vulkan rules of the reference validator, when it is installed.
-        if let Ok(out) = std::process::Command::new("spirv-val")
-            .args(["--target-env", "vulkan1.1"])
-            .arg(dir.join(format!("nn-{name}.spv")))
-            .output()
+        if let Ok(mut child) = std::process::Command::new("spirv-val")
+            .args(["--target-env", "vulkan1.1", "-"])
+            .stdin(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
         {
+            use std::io::Write;
+            child.stdin.take().unwrap().write_all(&spv).unwrap();
+            let out = child.wait_with_output().unwrap();
             assert!(
                 out.status.success(),
                 "{name}: {}",
@@ -2014,16 +2015,22 @@ fn rife_passes_compile_and_validate() {
                 "{name}: padding must repeat the picture's edge"
             );
         }
-        let spv = std::fs::read(dir.join(format!("nn-rife-{name}.spv"))).unwrap();
+        let compressed = std::fs::read(dir.join(format!("nn-rife-{name}.spv.z"))).unwrap();
+        let words = crate::decode_spv(&compressed).unwrap_or_else(|e| panic!("{name}: {e:?}"));
         assert!(
-            spv.len() % 4 == 0 && spv[..4] == 0x0723_0203u32.to_le_bytes(),
+            !words.is_empty() && words[0] == 0x0723_0203u32,
             "{name}: header"
         );
-        if let Ok(out) = std::process::Command::new("spirv-val")
-            .args(["--target-env", "vulkan1.1"])
-            .arg(dir.join(format!("nn-rife-{name}.spv")))
-            .output()
+        let spv: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        if let Ok(mut child) = std::process::Command::new("spirv-val")
+            .args(["--target-env", "vulkan1.1", "-"])
+            .stdin(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
         {
+            use std::io::Write;
+            child.stdin.take().unwrap().write_all(&spv).unwrap();
+            let out = child.wait_with_output().unwrap();
             assert!(
                 out.status.success(),
                 "{name}: {}",

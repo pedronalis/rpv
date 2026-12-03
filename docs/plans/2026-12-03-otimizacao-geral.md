@@ -56,10 +56,10 @@
 
 ## Pacote 5 — Pós-escala `rgba16f`, fusão 2x, enxugamento do binário/SPIR-V, VRAM real e sincronização do 1º slice
 
-- [ ] **5.1 Conversão para `rgba16f` / fusão de passes de saída 2x** eliminando leituras/gravações intermediárias desnecessárias.
-- [ ] **5.2 Redução de tamanho do binário (`rpv`) e dos SPIR-Vs embutidos** sem perder dados de diagnóstico úteis em falhas.
-- [ ] **5.3 Verificação de VRAM real disponível** nas decisões de plano neural e sincronização leve da 1ª fatia para reduzir latência inicial.
-- [ ] **5.4 Benchmark integrado em Hyprland isolado e Marco de instalação.**
+- [x] **5.1 Conversão para `rgba16f` / fusão de passes de saída 2x** eliminando leituras/gravações intermediárias desnecessárias (`R16G16B16A16_SFLOAT` linear SDR com fallback `RPV_LINEAR_FP32=1`, `synth_canvas_fp16`, skip de `clear_canvas` sem margens / estágio 3 `tone_is_clamp`, e fusão `DIRECT_ENCODE_2X` modo 19 com `direct_2x_eligible` em `--interp off`; `1080p Restore1xAnime` `Mushoku E02` `3.942 -> 3.608 ms` `-8.5%`, `max_diff=1/255`, `PSNR=66.09 dB`; `720p Restore2xAnime` `Bokurano 18` com legenda `1.542 -> 1.451 ms` `-5.9%`, `PSNR=70.36 dB`; `720p` sem legenda direto `1.752 -> 0.577 ms` `-67.1%`, `yuv 1.537 -> 0.547 ms`, `ovl 0.095 -> 0.000 ms`; GPU `direct_2x_encode_matches_unfused_stage_14_and_encode_bit_for_bit` `0/255` em 8/10-bit e dither off/on).
+- [x] **5.2 Redução de tamanho do binário (`rpv`) e dos SPIR-Vs embutidos** sem perder dados de diagnóstico úteis em falhas (`rpv` release `154 MB -> 71 MiB` / `74,071,264 B` `-53.9%`; `.spv.z` deflate + remoção de debug SPIR-V + 9 passes `-fma` idênticos podados: `rpv-image-vk` `11.20 -> 3.84 MiB`, `rpv-nn` `7.54 -> 2.00 MiB`; `debug = "line-tables-only"` no workspace e `package."*".debug = 0`, preservando `decodedline` do workspace).
+- [x] **5.3 Verificação de VRAM real disponível** nas decisões de plano neural e sincronização leve da 1ª fatia (`VK_EXT_memory_budget` em `vram_budget_ext=1`, `VRAM_HEADROOM` / `Rife::new_with_budget`, buffer `Sliced.params` de 128 B + `slice_complete()` não-bloqueante; `sliced_first_step_is_isolated_from_subsequent_prepare_frame` OK, `6/6` `restore_gpu` com modelos reais + `RPV_NN_VALIDATE=1` + validação do player completo/direto com `0` achados).
+- [x] **5.4 Benchmark integrado em Hyprland isolado e Marco de instalação** (`Bokurano 18` @ 166 Hz `rife2x Completa` sem recusa, `total=1.883 ms`, `pace_late=0`; `Câmera` `2.158 ms`, `pace_late=0`; Marco 3 instalado atomicamente em `~/.local/bin/rpv`).
 
 ---
 

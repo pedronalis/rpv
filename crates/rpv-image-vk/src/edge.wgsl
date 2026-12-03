@@ -189,6 +189,10 @@ fn edge_convert(at:vec2<u32>) {
  }
  parameter_base=128u;let rgb=wide_color_decode(wide_matrix(samples));
  var destination_at=at;
- if params[4u]==params[6u]&&params[5u]==params[7u] {destination_at+=vec2<u32>(params[45u],params[46u]);}
- textureStore(destination,vec2<i32>(destination_at),wide_pack(rgb));
+ if params[4u]==params[6u]&&params[5u]==params[7u] {
+  destination_at+=vec2<u32>(params[45u],params[46u]);
+  textureStore(destination,vec2<i32>(destination_at),linear_store(rgb));
+ } else {
+  textureStore(destination,vec2<i32>(destination_at),wide_pack(rgb));
+ }
 }

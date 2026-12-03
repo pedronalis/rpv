@@ -54,6 +54,22 @@ pub struct Available {
     pub restore1x_film: bool,
 }
 
+pub const VRAM_HEADROOM: u64 = 256 << 20;
+pub const MIN_NEURAL_PLAN_BYTES: u64 = 32 << 20;
+
+pub fn effective_nn_budget(available_vram: Option<u64>, already_allocated: u64) -> u64 {
+    available_vram.map_or(rpv_nn::NN_BUDGET, |avail| {
+        avail
+            .saturating_add(already_allocated)
+            .saturating_sub(VRAM_HEADROOM)
+            .min(rpv_nn::NN_BUDGET)
+    })
+}
+
+pub fn vram_has_room(available_vram: Option<u64>, already_allocated: u64, min_needed: u64) -> bool {
+    effective_nn_budget(available_vram, already_allocated) >= min_needed
+}
+
 /// Everything the decision looks at.
 #[derive(Clone, Copy, Debug)]
 pub struct Situation {
@@ -1720,5 +1736,20 @@ mod effective_tests {
                 assert_eq!(effective_mode(&s), Effective::Classic(setting), "{s:?}");
             }
         }
+    }
+
+    #[test]
+    fn effective_nn_budget_respects_vram_headroom_and_fallback() {
+        assert_eq!(effective_nn_budget(None, 0), rpv_nn::NN_BUDGET);
+        assert_eq!(
+            effective_nn_budget(Some(12 << 30), 0),
+            rpv_nn::NN_BUDGET
+        );
+        assert_eq!(effective_nn_budget(Some(300 << 20), 0), 44 << 20);
+        assert_eq!(effective_nn_budget(Some(200 << 20), 0), 0);
+        assert!(vram_has_room(None, 0, MIN_NEURAL_PLAN_BYTES));
+        assert!(vram_has_room(Some(300 << 20), 0, MIN_NEURAL_PLAN_BYTES));
+        assert!(!vram_has_room(Some(200 << 20), 0, MIN_NEURAL_PLAN_BYTES));
+        assert!(vram_has_room(Some(200 << 20), 100 << 20, MIN_NEURAL_PLAN_BYTES));
     }
 }

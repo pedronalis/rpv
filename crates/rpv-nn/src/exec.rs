@@ -22,14 +22,14 @@ pub enum Precision {
 const PUSH_WORDS: usize = 24;
 const BINDINGS: u32 = 6;
 const SHADERS: [&[u8]; 8] = [
-    include_bytes!(concat!(env!("OUT_DIR"), "/nn-conv.spv")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/nn-shuffle.spv")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/nn-unshuffle.spv")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/nn-elementwise.spv")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/nn-concat.spv")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/nn-quant.spv")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/nn-concatq.spv")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/nn-bundle.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-conv.spv.z")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-shuffle.spv.z")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-unshuffle.spv.z")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-elementwise.spv.z")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-concat.spv.z")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-quant.spv.z")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-concatq.spv.z")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-bundle.spv.z")),
 ];
 include!(concat!(env!("OUT_DIR"), "/nn-variants.rs"));
 const CONV: usize = 0;
@@ -694,12 +694,7 @@ impl Plan {
                         &words_vec
                     }
                     (None, Some(code)) => {
-                        words_vec = code
-                            .as_chunks::<4>()
-                            .0
-                            .iter()
-                            .map(|c| u32::from_le_bytes(*c))
-                            .collect();
+                        words_vec = crate::decode_spv(code)?;
                         &words_vec
                     }
                     (None, None) => unreachable!(),
@@ -1609,12 +1604,7 @@ impl SampleProbe {
                         .size(PUSH_WORDS as u32 * 4)]),
                 None,
             )?;
-            let words: Vec<u32> = code
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|c| u32::from_le_bytes(*c))
-                .collect();
+            let words = crate::decode_spv(code)?;
             let module = d.create_shader_module(
                 &vk::ShaderModuleCreateInfo::default().code(&words),
                 None,

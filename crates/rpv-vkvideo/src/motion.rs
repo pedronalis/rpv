@@ -207,6 +207,7 @@ pub struct CanvasTarget {
     pub origin: [u32; 2],
     pub output: [u32; 2],
     pub black_nits: f32,
+    pub dst_fp16: bool,
 }
 
 struct Slot {
@@ -241,7 +242,7 @@ pub struct Motion {
     flow_extent: vk::Extent2D,
     layout: vk::DescriptorSetLayout,
     pipeline_layout: vk::PipelineLayout,
-    pipelines: [vk::Pipeline; 10],
+    pipelines: [vk::Pipeline; 11],
     descriptors: vk::DescriptorPool,
     compute: CommandPool,
     _flow_commands: Option<CommandPool>,
@@ -477,7 +478,7 @@ impl Motion {
             flow_extent,
             layout: vk::DescriptorSetLayout::null(),
             pipeline_layout: vk::PipelineLayout::null(),
-            pipelines: [vk::Pipeline::null(); 10],
+            pipelines: [vk::Pipeline::null(); 11],
             descriptors: vk::DescriptorPool::null(),
             analysis,
             analysis_set: [vk::DescriptorSet::null(); 3],
@@ -613,7 +614,7 @@ impl Motion {
                     None,
                 )
                 .map_err(vk_error)?;
-            for (i, (bytes, name)) in [
+            let pipelines_src = [
                 (
                     include_bytes!(concat!(env!("OUT_DIR"), "/motion-luma.spv")).as_slice(),
                     c"luma",
@@ -654,16 +655,38 @@ impl Motion {
                     include_bytes!(concat!(env!("OUT_DIR"), "/motion-pair_diff.spv")).as_slice(),
                     c"pair_diff",
                 ),
-            ]
-            .iter()
-            .enumerate()
+            ];
+            let synth_canvas_spv =
+                include_bytes!(concat!(env!("OUT_DIR"), "/motion-synth_canvas.spv")).as_slice();
+            for (i, (bytes, name, patch_fp16)) in pipelines_src
+                .iter()
+                .map(|(b, n)| (*b, *n, false))
+                .chain([(synth_canvas_spv, c"synth_canvas", true)])
+                .enumerate()
             {
-                let words: Vec<_> = bytes
+                let mut words: Vec<_> = bytes
                     .as_chunks::<4>()
                     .0
                     .iter()
                     .map(|x| u32::from_le_bytes(*x))
                     .collect();
+                if patch_fp16 {
+                    let mut at = 5;
+                    while at < words.len() {
+                        let wc = (words[at] >> 16) as usize;
+                        if wc == 0 || at + wc > words.len() {
+                            break;
+                        }
+                        if (words[at] & 0xffff) == 25
+                            && wc >= 9
+                            && words[at + 7] == 2
+                            && words[at + 8] == 1
+                        {
+                            words[at + 8] = 2; // ImageFormat::Rgba16f
+                        }
+                        at += wc;
+                    }
+                }
                 let module = ctx
                     .device
                     .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)
@@ -1688,7 +1711,8 @@ impl Motion {
                 d.cmd_dispatch(cb, v.width.div_ceil(8), v.height.div_ceil(8), 1);
                 compute_barrier(d, cb);
             }
-            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipelines[8]);
+            let pipe = self.pipelines[if target.dst_fp16 { 10 } else { 8 }];
+            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe);
             d.cmd_bind_descriptor_sets(
                 cb,
                 vk::PipelineBindPoint::COMPUTE,

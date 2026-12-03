@@ -2427,6 +2427,7 @@ fn synth_canvas_camera_matches_direct_lanczos_and_letterbox() {
                         origin,
                         output,
                         black_nits: 0.0,
+                        dst_fp16: false,
                     },
                     alpha,
                     shift,

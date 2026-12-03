@@ -980,6 +980,15 @@ fn update_peak() {
  let lo=pq_encode(0.0);let span=pq_encode(source)-lo;let minimum=(pq_encode(black)-lo)/span;let maximum=(pq_encode(white)-lo)/span;
  peak_state[31u]=bitcast<u32>(lo);peak_state[32u]=bitcast<u32>(span);peak_state[33u]=bitcast<u32>(minimum);peak_state[34u]=bitcast<u32>(maximum);peak_state[35u]=bitcast<u32>(1.5*maximum-0.5);peak_state[36u]=bitcast<u32>(select(4.0,min(4.0,1.0/minimum),minimum>0.0));
 }
+fn tone_is_clamp()->bool {
+ return params[50u]==0u&&params[196u]==0u&&params[195u]==params[197u];
+}
+fn linear_store(rgb:mat3x2<f32>)->vec4<f32> {
+ if tone_is_clamp() {
+  return vec4<f32>(clamp(vec3<f32>(rgb[0u].x,rgb[1u].x,rgb[2u].x),vec3(0.0),vec3(bitcast<f32>(params[197u]))),1.0);
+ }
+ return wide_pack(rgb);
+}
 fn output_rgb(at:vec2<u32>)->vec3<f32> {
  current=textureLoad(rgb_input,vec2<i32>(at),0).rgb;parameter_base=256u;
  return clamp(vec3<f32>(color_sample(0u,true),color_sample(1u,true),color_sample(2u,true)),vec3(0.0),vec3(1.0));
@@ -1027,13 +1036,20 @@ fn main(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(local_invocation_i
     }
    }
    parameter_base=128u;let rgb=wide_color_decode(wide_matrix(samples));
+   if !horizontal&&!vertical {textureStore(destination,vec2<i32>(destination_at),linear_store(rgb));return;}
    textureStore(destination,vec2<i32>(destination_at),wide_pack(rgb));return;
   }
   case 1u:{
-   if params[16u]!=0u {let rgb=polar_rgb(at);textureStore(destination,vec2<i32>(destination_at),wide_pack(mat3x2(wide(rgb.x),wide(rgb.y),wide(rgb.z))));return;}
-   textureStore(destination,vec2<i32>(destination_at),wide_pack(wide_scaled(at,false)));return;
+   if params[16u]!=0u {
+    let rgb=polar_rgb(at);
+    if tone_is_clamp() {textureStore(destination,vec2<i32>(destination_at),vec4<f32>(clamp(rgb,vec3(0.0),vec3(bitcast<f32>(params[197u]))),1.0));return;}
+    textureStore(destination,vec2<i32>(destination_at),wide_pack(mat3x2(wide(rgb.x),wide(rgb.y),wide(rgb.z))));return;
+   }
+   let rgb=wide_scaled(at,false);
+   if !vertical {textureStore(destination,vec2<i32>(destination_at),linear_store(rgb));return;}
+   textureStore(destination,vec2<i32>(destination_at),wide_pack(rgb));return;
   }
-  case 2u:{textureStore(destination,vec2<i32>(destination_at),wide_pack(wide_scaled(at,true)));return;}
+  case 2u:{textureStore(destination,vec2<i32>(destination_at),linear_store(wide_scaled(at,true)));return;}
   case 3u:{
    current=textureLoad(rgb_input,vec2<i32>(at+origin),0).rgb;parameter_base=192u;
    if params[240u]!=0u {result=tone_ipt(current);}

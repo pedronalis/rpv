@@ -569,6 +569,7 @@ fn settings(extent: [u32; 2], depth: u8, on: bool) -> Settings {
         neural: false,
         chroma_guided: false,
         measure_peak: false,
+        linear_fp16: false,
     }
 }
 fn fixture(extent: [u32; 2], depth: u8) -> ([Vec<f64>; 3], Vec<u8>) {

@@ -8,6 +8,7 @@ pub(super) struct OsdGpu {
     pool: vk::DescriptorPool,
     descriptor_layout: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
+    format: vk::Format,
     pipeline: vk::Pipeline,
     /// With the quality path on an SDR swapchain: the interface kinds drawn after encoding,
     /// over the swapchain image, so they blend in encoded sRGB like the mockups' CSS.
@@ -135,6 +136,7 @@ impl OsdGpu {
             pool: vk::DescriptorPool::null(),
             descriptor_layout: vk::DescriptorSetLayout::null(),
             layout: vk::PipelineLayout::null(),
+            format,
             pipeline: vk::Pipeline::null(),
             interface: None,
             count: 0,
@@ -192,12 +194,7 @@ impl OsdGpu {
                     .buffer_info(&info)],
                 &[],
             );
-            owned.pipeline = pipeline(
-                device,
-                layout,
-                quality_enabled,
-                output::overlay_format(quality_enabled, format),
-            )?;
+            owned.pipeline = pipeline(device, layout, quality_enabled, format)?;
             Ok(owned)
         }
     }
@@ -227,9 +224,25 @@ impl Gpu {
         OsdGpu::new(
             &self.device,
             self.buffer(32 * 1024 * 1024, vk::BufferUsageFlags::STORAGE_BUFFER)?,
-            self.sc.format,
+            self.overlay_format(),
             self.quality_enabled,
         )
+    }
+    pub(super) fn ensure_osd_format(&mut self) -> Res<()> {
+        let wanted = self.overlay_format();
+        if self.osd.as_ref().is_none_or(|o| o.format == wanted) {
+            return Ok(());
+        }
+        self.wait_idle()?;
+        let new_pipe = {
+            let osd = self.osd.as_ref().unwrap();
+            pipeline(&self.device, osd.layout, self.quality_enabled, wanted)?
+        };
+        let osd = self.osd.as_mut().unwrap();
+        let old = std::mem::replace(&mut osd.pipeline, new_pipe);
+        osd.format = wanted;
+        unsafe { self.device.destroy_pipeline(old, None) };
+        Ok(())
     }
     pub(super) fn upload_osd(&mut self, words: Option<&[u32]>) -> Res<()> {
         let Some(words) = words else {

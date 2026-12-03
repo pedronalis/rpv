@@ -1175,3 +1175,110 @@ fn a_source_frame_through_the_2x_stage_dumps_the_network_output() {
     assert_eq!(st.net_size, [3, twice[1], twice[0]]);
     assert_eq!(ctx.errors.load(Ordering::SeqCst), 0);
 }
+
+#[test]
+#[ignore = "GPU proof; run only through placa.sh run"]
+fn direct_2x_encode_matches_unfused_stage_14_and_encode_bit_for_bit() {
+    let Some(ctx) = guarded_device("neural::direct_2x_encode_matches_unfused_stage_14_and_encode_bit_for_bit")
+    else {
+        return;
+    };
+    let Some(m) = model("net_A_64x48") else {
+        return;
+    };
+    let extent = [64_u32, 48];
+    let twice = extent.map(|n| n * 2);
+    for depth in [8_u8, 10] {
+        let (_, bytes) = fixture(extent, depth);
+        for dither in [false, true] {
+            let mut s = neural_settings(extent, depth);
+            s.edge = true;
+            s.output = twice;
+            s.canvas = twice;
+            s.dither = dither;
+            s.target = rpv_image::Target::sdr(203.0);
+            let mut unfused = stage(&ctx, &m, s.clone(), &bytes, rpv_nn::Precision::Fp32);
+            let want = picture(&ctx, &mut unfused.pipeline, twice);
+
+            let mut fused = stage(&ctx, &m, s, &bytes, rpv_nn::Precision::Fp32);
+            assert!(fused.pipeline.can_direct_encode_2x());
+            let output = Buffer::new(ctx.clone(), u64::from(twice[0] * twice[1]) * 4);
+            submit(&ctx, |cb| unsafe {
+                fused.pipeline.record_video_direct_encode(cb).unwrap();
+                ctx.device.cmd_copy_image_to_buffer(
+                    cb,
+                    fused.pipeline.encoded().0,
+                    vk::ImageLayout::GENERAL,
+                    output.handle,
+                    &[vk::BufferImageCopy::default()
+                        .image_subresource(
+                            vk::ImageSubresourceLayers::default()
+                                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                                .layer_count(1),
+                        )
+                        .image_extent(vk::Extent3D {
+                            width: twice[0],
+                            height: twice[1],
+                            depth: 1,
+                        })],
+                );
+                ctx.device.cmd_pipeline_barrier2(
+                    cb,
+                    &vk::DependencyInfo::default().memory_barriers(&[vk::MemoryBarrier2::default()
+                        .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                        .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+                        .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+                        .dst_access_mask(vk::AccessFlags2::HOST_READ)]),
+                );
+            });
+            assert_eq!(output.bytes(), want, "depth={depth} dither={dither}");
+        }
+    }
+    assert_eq!(ctx.errors.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+#[ignore = "GPU proof; run only through placa.sh run"]
+fn sliced_first_step_is_isolated_from_subsequent_prepare_frame() {
+    let Some(ctx) = guarded_device("neural::sliced_first_step_is_isolated_from_subsequent_prepare_frame")
+    else {
+        return;
+    };
+    let Some(m) = model("net_C_64x48") else {
+        return;
+    };
+    let extent = [64_u32, 48];
+    let (mut planes_a, bytes_a) = fixture(extent, 8);
+    let bytes_b: Vec<u8> = bytes_a.iter().map(|&v| v.wrapping_add(37)).collect();
+    let _ = &mut planes_a;
+    let s = neural_settings(extent, 8);
+
+    // Reference: normal sliced run of A (preserve_anime_source_detail + source_id = 1).
+    let mut ref_st = stage(&ctx, &m, s.clone(), &bytes_a, rpv_nn::Precision::Fp32);
+    ref_st.pipeline.preserve_anime_source_detail();
+    let want = sliced_picture(&ctx, &mut ref_st.pipeline, extent, &bytes_a, 1);
+
+    // Isolated: begin slice A, then overwrite main pipeline params with frame B (CPU) before finishing A.
+    let mut iso_st = stage(&ctx, &m, s, &bytes_a, rpv_nn::Precision::Fp32);
+    let p = &mut iso_st.pipeline;
+    p.preserve_anime_source_detail();
+    p.enable_slicing().unwrap();
+    p.sliced_show(false).unwrap();
+    picture_after(&ctx, p, extent, None);
+
+    unsafe { p.sliced_begin(Input::Cpu(&bytes_a)).unwrap() };
+    let steps = p.neural_steps();
+    let mid = (steps / 2).max(1);
+    submit(&ctx, |cb| unsafe { p.sliced_record(cb, 0..mid, true).unwrap() });
+    // Overwrite `buffers[0]` and `buffers[2]` with frame B on CPU path via prepare_frame.
+    unsafe { p.prepare_frame(Input::Cpu(&bytes_b), 99, None, 0.0, false).unwrap() };
+    submit(&ctx, |cb| unsafe {
+        p.sliced_record(cb, mid..steps, false).unwrap()
+    });
+    // Now prepare back for frame A (id 1) and adopt its finished neural output.
+    unsafe { p.prepare_frame(Input::Cpu(&bytes_a), 1, None, 0.0, false).unwrap() };
+    p.sliced_show(true).unwrap();
+    let got = picture_after(&ctx, p, extent, Some(1));
+    assert_eq!(got, want, "sliced first step was corrupted by prepare_frame");
+    assert_eq!(ctx.errors.load(Ordering::SeqCst), 0);
+}
