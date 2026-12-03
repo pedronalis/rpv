@@ -168,15 +168,24 @@ pub fn native_fma(words: &[u32]) -> Vec<u32> {
 /// plus the denoise module, with the restore entry also taking those modes. Every other
 /// mode is built from the unmodified text, so its code is byte-for-byte what it was.
 pub fn with_denoise(production: &str) -> String {
+    let preload = "if dispatch.mode==1u {polar_preload_rgb(gid.xy,local);}";
     let entry =
         "if dispatch.mode==8u||dispatch.mode==9u||dispatch.mode==10u {restore_planes(at);return;}";
+    assert_eq!(production.matches(preload).count(), 1);
     assert_eq!(production.matches(entry).count(), 1);
     format!(
         "{}\n{}",
-        production.replace(
-            entry,
-            &format!("if dispatch.mode>=11u {{restore_extra_planes(at);return;}}\n {entry}"),
-        ),
+        production
+            .replace(
+                preload,
+                &format!(
+                    "{preload}\n if dispatch.mode==17u {{guard_preload(gid.xy,local);}}\n if dispatch.mode==11u {{denoise_preload(gid.xy,local);}}"
+                ),
+            )
+            .replace(
+                entry,
+                &format!("if dispatch.mode>=11u {{restore_extra_planes(at);return;}}\n {entry}"),
+            ),
         include_str!("src/denoise.wgsl"),
     )
 }
@@ -184,17 +193,24 @@ pub fn with_denoise(production: &str) -> String {
 /// module, with the entry also taking those modes. Every other mode is built from the unmodified
 /// text, so its code is byte-for-byte what it was.
 pub fn with_neural(production: &str) -> String {
+    let preload = "if dispatch.mode==1u {polar_preload_rgb(gid.xy,local);}";
     let entry =
         "if dispatch.mode==8u||dispatch.mode==9u||dispatch.mode==10u {restore_planes(at);return;}";
+    assert_eq!(production.matches(preload).count(), 1);
     assert_eq!(production.matches(entry).count(), 1);
     format!(
         "{}\n{}",
-        production.replace(
-            entry,
-            &format!(
-                "if dispatch.mode==15u {{neural_pre(at);return;}}\n if dispatch.mode==16u {{neural_post(at);return;}}\n {entry}"
+        production
+            .replace(
+                preload,
+                &format!("{preload}\n if dispatch.mode==16u {{neural_post_preload(gid.xy,local);}}"),
+            )
+            .replace(
+                entry,
+                &format!(
+                    "if dispatch.mode==15u {{neural_pre(at);return;}}\n if dispatch.mode==16u {{neural_post(at);return;}}\n {entry}"
+                ),
             ),
-        ),
         include_str!("src/neural.wgsl"),
     )
 }
@@ -214,17 +230,24 @@ pub fn with_neural_upscale(neural_and_edge: &str) -> String {
 /// edge module, with the entry also taking those modes. Every other mode is built from the
 /// unmodified text, so its code is byte-for-byte what it was.
 pub fn with_edge(production: &str) -> String {
+    let preload = "if dispatch.mode==1u {polar_preload_rgb(gid.xy,local);}";
     let entry =
         "if dispatch.mode==8u||dispatch.mode==9u||dispatch.mode==10u {restore_planes(at);return;}";
+    assert_eq!(production.matches(preload).count(), 1);
     assert_eq!(production.matches(entry).count(), 1);
     format!(
         "{}\n{}",
-        production.replace(
-            entry,
-            &format!(
-                "if dispatch.mode==13u {{edge_luma(at);return;}}\n if dispatch.mode==14u {{edge_convert(at);return;}}\n {entry}"
+        production
+            .replace(
+                preload,
+                &format!("{preload}\n if dispatch.mode==13u {{edge_preload(gid.xy,local);}}"),
+            )
+            .replace(
+                entry,
+                &format!(
+                    "if dispatch.mode==13u {{edge_luma(at);return;}}\n if dispatch.mode==14u {{edge_convert(at);return;}}\n {entry}"
+                ),
             ),
-        ),
         include_str!("src/edge.wgsl"),
     )
 }
@@ -234,7 +257,12 @@ pub fn with_guided_chroma(source: &str, guided: bool) -> String {
         .replace("params[837u]!=0u", if guided { "true" } else { "false" })
         .replace("params[837u]==0u", if guided { "false" } else { "true" });
     if guided {
-        source.replace("{wide_preload_uv(gid.xy,local);}", "{}")
+        source
+            .replace("{wide_preload_uv(gid.xy,local);}", "{guided_preload_uv(gid.xy,local);}")
+            .replace(
+                "fn guided_tiled()->bool {return false;}",
+                "fn guided_tiled()->bool {return true;}",
+            )
     } else {
         source
     }
