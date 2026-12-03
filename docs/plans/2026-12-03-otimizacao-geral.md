@@ -48,9 +48,9 @@
 
 ## Pacote 4 — Emissor SPIR-V INT8 Cooperative Matrix (`VK_KHR_cooperative_matrix`)
 
-- [ ] **4.1 Detecção em runtime de suporte a `VK_KHR_cooperative_matrix` (INT8)** com fallback garantido para o shader universal de compute.
-- [ ] **4.2 Gerador SPIR-V em `rpv-nn` para convoluções INT8 em Tensor Cores** respeitando restrições e layouts da GPU, validado com `spirv-val` e paridade numérica FP32/INT8.
-- [ ] **4.3 Prova em GPU offline e Hyprland isolado** comparando tempo da rede 1x/2x e fidelidade visual contra o caminho atual.
+- [x] **4.1 Detecção em runtime de suporte a `VK_KHR_cooperative_matrix` (INT8)** com fallback garantido para o shader universal de compute (`probe_coop_matrix_int8` + `DeviceOwner` + `RPV_NN_NO_COOP=1` + `shaders_digest`).
+- [x] **4.2 Gerador SPIR-V em `rpv-nn` para convoluções INT8 em Tensor Cores** respeitando restrições e layouts da GPU, validado com `spirv-val` (75/75 variantes em `coop_spv::tests`, `pack_int8_conv_coop`, `RPV_NN_VALIDATE=1` 0 achados) e paridade bit a bit (`max_diff=0`, `changed=0`, `PSNR=inf` contra `RPV_NN_NO_COOP=1` em `restore1x`, `restore2x` e `rife426`).
+- [x] **4.3 Prova em GPU offline e Hyprland isolado** (`rpv-nn-check`: `restore1x_1080p` `3.858 -> 3.196 ms`, `restore2x_720p` `4.653 -> 1.995 ms` `-57.1%`, `rife426_720p` `3.303 -> 2.373 ms` `-28.1%`, `rife426_1080p` `6.538 -> 3.858 ms` `-41.0%`; `rpv` isolado 2560×1440: `Restore1xAnime` `3.46 -> 2.79 ms` `-19.4%`, `Restore2xAnime` `3.99 -> 1.98 ms` `-50.4%`, `rife2x` `3.22 -> 2.32 ms` `-28.0%`, `pace_late=0`, `--dump-frame` `0/255`).
 
 ---
 
