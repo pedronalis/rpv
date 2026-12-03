@@ -5,7 +5,7 @@
 32 32 1 attn
 128 32 1
 32 48 3
-16 16 3 prelu lrelu
+16 16 3 prelu lrelu p2 l
 24 24 3 prelu p2
 16 3 3
 24 3 3 add

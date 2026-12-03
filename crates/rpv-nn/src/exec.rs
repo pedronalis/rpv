@@ -255,7 +255,7 @@ fn build_steps(
             } else {
                 words.extend([ow, oh, forms.packed[a].unwrap_or(1.0).to_bits()]);
                 let split = if key.split == 0 { oq } else { key.split };
-                [ow.div_ceil(8), oh.div_ceil(8), oq / split]
+                [ow.div_ceil(8 * key.px), oh.div_ceil(8), oq / split]
             };
             for (at, word) in words.iter().enumerate() {
                 push[at * 4..at * 4 + 4].copy_from_slice(&word.to_le_bytes());
