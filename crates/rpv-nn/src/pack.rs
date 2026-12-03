@@ -71,6 +71,7 @@ pub(crate) fn weight_blob(
     model: &Model,
     int8: bool,
     variant: &[bool],
+    coop_conv: &[bool],
 ) -> Result<(Vec<u32>, Vec<[u32; 3]>)> {
     let mut blob: Vec<u32> = Vec::new();
     let mut offsets = Vec::new();
@@ -100,10 +101,12 @@ pub(crate) fn weight_blob(
                 }
                 if variant[i] {
                     let (q, scales) = quant::quantise_weights(w, cout);
-                    let wo = put(
-                        &mut blob,
-                        &quant::pack_int8_conv(&q, cout, *cin as usize, k),
-                    )?;
+                    let packed = if coop_conv[i] {
+                        quant::pack_int8_conv_coop(&q, cout, *cin as usize, k)
+                    } else {
+                        quant::pack_int8_conv(&q, cout, *cin as usize, k)
+                    };
+                    let wo = put(&mut blob, &packed)?;
                     let s_act = n.int8.expect("parse checks the scale");
                     let mut mult = vec![0.0; coutp];
                     for (m, s) in mult.iter_mut().zip(&scales) {

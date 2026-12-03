@@ -97,6 +97,14 @@ pub unsafe trait DeviceOwner: Send + Sync {
     fn int8_dot_enabled(&self) -> bool {
         false
     }
+    /// The device supports INT8 16x16x32 subgroup cooperative matrix compute with Vulkan memory model.
+    fn coop_matrix_int8_16x16x32(&self) -> bool {
+        false
+    }
+    /// Whether pipelines using 16x16x32 cooperative matrix must request required_subgroup_size = 32.
+    fn coop_matrix_needs_subgroup_size_control(&self) -> bool {
+        false
+    }
     fn check(&self) -> Result<()>;
     /// The lock every queue submission of this device takes, when other threads submit to the
     /// same queue. Work that runs off the presenting thread (the network's self-test and its

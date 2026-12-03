@@ -829,7 +829,8 @@ fn conv_weight_repacking_is_a_bijection_with_zero_padding() {
 #[test]
 fn weight_blob_offsets_point_at_the_right_pieces() {
     let m = parse(&build(&base_header())).unwrap();
-    let (blob, offsets) = super::pack::weight_blob(&m, false, &vec![false; m.nodes.len()]).unwrap();
+    let none = vec![false; m.nodes.len()];
+    let (blob, offsets) = super::pack::weight_blob(&m, false, &none, &none).unwrap();
     assert_eq!(offsets.len(), m.nodes.len());
     for (n, off) in m.nodes.iter().zip(&offsets) {
         assert!(

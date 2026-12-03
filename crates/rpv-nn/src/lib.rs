@@ -1,5 +1,6 @@
 //! Parser of the `.rpvnn` neural model file (contract: `lab/nn/FORMAT.md`), shapes and the memory plan.
 //! `exec` runs a model on the GPU as one set of Vulkan compute dispatches per op.
+mod coop_spv;
 mod exec;
 mod frame;
 mod int8;
@@ -16,6 +17,17 @@ mod sample;
 mod variant;
 
 include!(concat!(env!("OUT_DIR"), "/nn-digest.rs"));
+
+/// Digest of the shaders actually selected for this device (`coop`: cooperative matrix path active).
+pub fn shaders_digest(coop: bool) -> u64 {
+    if coop {
+        SHADERS_DIGEST ^ 0x434f_4f50_5f4d_4154
+    } else {
+        SHADERS_DIGEST
+    }
+}
+
+pub use coop_spv::{CoopMatrixSupport, probe_coop_matrix_int8};
 
 pub use exec::{
     BAND_GRAIN_MS, MAX_BANDS, Plan, Precision, SampleProbe, band_counts, download, upload,

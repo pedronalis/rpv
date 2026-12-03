@@ -63,3 +63,58 @@ pub(crate) fn pack_int8_conv(q: &[i8], cout: usize, cin: usize, k: usize) -> Vec
     }
     out
 }
+
+/// Int8 weights in 32x16 ColumnMajor tiles for `VK_KHR_cooperative_matrix`: per `(tap, k_chunk, n_tile)`,
+/// 16 columns x 8 packed `u32` words = 128 words (channels/outputs past `cin`/`cout` zero-padded).
+pub(crate) fn pack_int8_conv_coop(q: &[i8], cout: usize, cin: usize, k: usize) -> Vec<u32> {
+    let (k_chunks, n_tiles) = (cin.div_ceil(32), cout.div_ceil(16));
+    let mut out = vec![0u32; k * k * k_chunks * n_tiles * 128];
+    for o in 0..cout {
+        for ci in 0..cin {
+            for tap in 0..k * k {
+                let kc = ci / 32;
+                let ci_loc = ci % 32;
+                let ql = ci_loc / 4;
+                let byte = ci_loc % 4;
+                let nt = o / 16;
+                let ol = o % 16;
+                let idx = (((tap * k_chunks + kc) * n_tiles + nt) * 16 + ol) * 8 + ql;
+                let v = q[(o * cin + ci) * k * k + tap];
+                out[idx] |= u32::from(v as u8) << (8 * byte);
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod coop_pack_tests {
+    use super::*;
+
+    #[test]
+    fn pack_int8_conv_coop_pads_and_places_columns() {
+        let (cin, cout, k) = (24usize, 24usize, 3usize);
+        let q: Vec<i8> = (0..(cout * cin * k * k))
+            .map(|i| ((i as i32 * 7 % 251) - 125) as i8)
+            .collect();
+        let packed = pack_int8_conv_coop(&q, cout, cin, k);
+        assert_eq!(packed.len(), k * k * 1 * 2 * 128);
+        let read_byte = |tap: usize, o: usize, ci: usize| -> i8 {
+            let idx = (((tap * 1 + (ci / 32)) * 2 + (o / 16)) * 16 + (o % 16)) * 8 + ((ci % 32) / 4);
+            ((packed[idx] >> (8 * (ci % 4))) & 0xff) as u8 as i8
+        };
+        for o in 0..32 {
+            for ci in 0..32 {
+                for tap in 0..9 {
+                    let got = read_byte(tap, o, ci);
+                    let want = if o < cout && ci < cin {
+                        q[(o * cin + ci) * 9 + tap]
+                    } else {
+                        0
+                    };
+                    assert_eq!(got, want, "mismatch at tap={tap} o={o} ci={ci}");
+                }
+            }
+        }
+    }
+}

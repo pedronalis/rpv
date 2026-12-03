@@ -189,6 +189,8 @@ fn main() {
         let label = format!("nn-rife-{name}.spv");
         std::fs::write(out.join(&label), compile(&source, &label, (1, 0), &mut digest)).unwrap();
     }
+    println!("cargo:rerun-if-changed=src/coop_spv.rs");
+    std::fs::read("src/coop_spv.rs").unwrap().hash(&mut digest);
     std::fs::write(
         out.join("nn-digest.rs"),
         format!(
