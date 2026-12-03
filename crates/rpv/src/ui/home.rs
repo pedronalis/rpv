@@ -8,13 +8,13 @@
 //! (`responsivo/telas/gen.py`, `home_page`). Baselines follow [`super::layout`]'s rule for
 //! Chrome's line boxes.
 
-use super::data::{HomeView, Recent, UiData, UiState, UpdateUi, time_text};
+use super::data::{HomeView, Recent, UiData, UiState, time_text};
 use super::draw::{GradientDir, Shape, TextStyle, rgba, white};
 use super::episode::Episode;
 use super::icons;
 use super::layout::{
-    ASCENT, Action, Class, DIM, FLOOR_ICON, FLOOR_PRIMARY, FLOOR_TARGET, FLOOR_TIME, HitRect,
-    Measure, Page, SOFT, fit,
+    ASCENT, Action, Class, DIM, FLOOR_ICON, FLOOR_PRIMARY, FLOOR_TARGET, FLOOR_TIME, Measure, Page,
+    SOFT, fit,
 };
 use super::text::Msg;
 
@@ -99,23 +99,18 @@ fn start(
         0.84,
     );
     super::layout::window_controls(p, state, data);
-    let grow = (20.0 * p.density() / p.v(77.27)).max(1.0);
-    let word_x = p.v(77.33) + (p.v(159.02) - p.v(77.33)) * grow;
-    let word_size = (p.v(80.85) * grow).max(14.0 * p.density());
-    let logo_right = word_x + word_size * 1.55;
-    let controls_left = w - p.v(EDGE) - super::layout::window_controls_width(p) - p.f(24.0, 12.0);
-    let gap = p.f(36.0, 14.0);
     let side = p.f(40.0, FLOOR_ICON);
-    update_banner(
+    let top = (p.v(64.0) + side + p.f(24.0, 14.0)).max(p.header + p.f(24.0, 12.0));
+    let edge = p.v(EDGE);
+    super::layout::update_toast(
         p,
         state,
         data,
-        (
-            logo_right + gap,
-            controls_left - gap,
-            p.v(64.0) + side / 2.0,
-            false,
-        ),
+        super::layout::UpdateAnchor::TopRight {
+            left: edge,
+            right: w - edge,
+            top,
+        },
         measure,
     );
     let (card, card_height) = (p.v(CARD), p.v(162.0));
@@ -472,76 +467,22 @@ fn first(p: &mut Page, state: &UiState, data: &UiData, measure: &mut Measure) {
     );
     p.hit(rect, 12.0, Action::OpenPicker);
     let open_bottom = folder.y as f32 + folder.h as f32 + p.v(12.0).max((FLOOR_TARGET * p.density() - folder.h as f32) / 2.0);
-    let line = p.f(26.0, FLOOR_PRIMARY).max(FLOOR_TARGET * p.density());
-    let center_y = (h - p.f(48.0, 8.0) - line / 2.0)
-        .max(open_bottom + line / 2.0 + 4.0 * p.density())
-        .min(h - line / 2.0 - 2.0 * p.density());
-    update_banner(p, state, data, (p.v(EDGE), w - p.v(EDGE), center_y, true), measure);
-}
-
-/// Subtle single-line auto-update status/action on the start screen.
-fn update_banner(
-    p: &mut Page,
-    state: &UiState,
-    data: &UiData,
-    (left, right, center_y, centered): (f32, f32, f32, bool),
-    measure: &mut Measure,
-) {
-    let lang = p.lang;
-    let (label, action) = match &data.update {
-        UpdateUi::Available(v) => (Msg::UpdateAvailable.fill(lang, v), Some(Action::UpdateApply)),
-        UpdateUi::Downloading(v, Some(pct)) => (
-            Msg::UpdateDownloading.fill(lang, &format!("{v} · {pct}%")),
-            None,
-        ),
-        UpdateUi::Downloading(v, None) => (Msg::UpdateDownloadingPlain.fill(lang, v), None),
-        UpdateUi::Installing(_) => (Msg::UpdateInstalling.text(lang).to_owned(), None),
-        UpdateUi::Failed => (Msg::UpdateFailed.text(lang).to_owned(), Some(Action::UpdateApply)),
-        UpdateUi::None | UpdateUi::Checking | UpdateUi::UpToDate => return,
-    };
-    let room = right - left;
-    if room < p.f(100.0, 60.0) {
-        return;
-    }
-    let style = p.style_min(26.0, FLOOR_PRIMARY, 400.0, white(DIM));
-    let shown = fit(&label, &style, room, measure);
-    if shown.is_empty() {
-        return;
-    }
-    let advance = measure(&style, &shown, 0.0);
-    let x = if centered {
-        left + ((room - advance) / 2.0).max(0.0)
-    } else {
-        left
-    };
-    let line = style.size.max(FLOOR_TARGET * p.density());
-    let top = center_y - line / 2.0;
-    let rect = p.rect(x, top, (x + advance).min(right), top + line);
-    let hovered = action.is_some() && super::panels::hovered(state, rect);
-    let alpha = if hovered {
-        1.0
-    } else if action.is_some() {
-        SOFT
-    } else {
-        DIM
-    };
-    let baseline = super::layout::baseline_in(top, line, style.size);
-    p.text(
-        TextStyle {
-            color: white(alpha),
-            ..style
+    let pill_h = super::layout::update_toast_height(p);
+    let center_y = (h - p.f(32.0, 8.0) - pill_h / 2.0)
+        .max(open_bottom + pill_h / 2.0 + 4.0 * p.density())
+        .min(h - pill_h / 2.0 - 2.0 * p.density());
+    let edge = p.v(EDGE);
+    super::layout::update_toast(
+        p,
+        state,
+        data,
+        super::layout::UpdateAnchor::BottomCenter {
+            left: edge,
+            right: w - edge,
+            center_y,
         },
-        &shown,
-        x,
-        baseline,
-        0.0,
+        measure,
     );
-    if let Some(action) = action {
-        let under = baseline + p.f(5.0, 2.0);
-        let thick = p.density().max(1.0);
-        p.fill(x, under, x + advance, under + thick, white(if hovered { 0.85 } else { 0.35 }));
-        p.hits.push(HitRect { rect, action });
-    }
 }
 
 /// `variant-c-arraste`: a file dragged over the window. Deep shade, a white frame 40 px in,
@@ -588,7 +529,7 @@ pub(super) fn drop_screen(p: &mut Page, file: Option<&Episode>, measure: &mut Me
 
 #[cfg(test)]
 mod tests {
-    use super::super::data::UiData;
+    use super::super::data::{UiData, UpdateUi};
     use super::super::draw::TextStyle;
     use super::super::layout::{DrawItem, hit, layout};
     use super::*;
@@ -771,28 +712,41 @@ mod tests {
                     1,
                     "expected 1 UpdateApply on {scr:?} at {screen:?}"
                 );
-                let up = hits
-                    .iter()
-                    .find(|h| h.action == Action::UpdateApply)
-                    .unwrap_or_else(|| panic!("missing UpdateApply on {scr:?} at {screen:?}"))
-                    .rect;
-                assert!(
-                    up.x >= 0
-                        && up.y >= 0
-                        && up.x + up.w as i32 <= screen.0 as i32
-                        && up.y + up.h as i32 <= screen.1 as i32,
-                    "{up:?} out of {screen:?}"
+                assert_eq!(
+                    hits.iter()
+                        .filter(|h| h.action == Action::UpdateDismiss)
+                        .count(),
+                    1,
+                    "expected 1 UpdateDismiss on {scr:?} at {screen:?}"
                 );
-                for other in &hits {
-                    if other.action == Action::UpdateApply {
-                        continue;
+                for action in [Action::UpdateApply, Action::UpdateDismiss] {
+                    let up = hits
+                        .iter()
+                        .find(|h| h.action == action)
+                        .unwrap_or_else(|| panic!("missing {action:?} on {scr:?} at {screen:?}"))
+                        .rect;
+                    assert!(
+                        up.x >= 0
+                            && up.y >= 0
+                            && up.x + up.w as i32 <= screen.0 as i32
+                            && up.y + up.h as i32 <= screen.1 as i32,
+                        "{up:?} out of {screen:?}"
+                    );
+                    for other in &hits {
+                        if other.action == action {
+                            continue;
+                        }
+                        let b = other.rect;
+                        let apart = up.x + up.w as i32 <= b.x
+                            || b.x + b.w as i32 <= up.x
+                            || up.y + up.h as i32 <= b.y
+                            || b.y + b.h as i32 <= up.y;
+                        assert!(
+                            apart,
+                            "{action:?} ({up:?}) overlapped {:?} ({b:?}) at {screen:?}",
+                            other.action
+                        );
                     }
-                    let b = other.rect;
-                    let apart = up.x + up.w as i32 <= b.x
-                        || b.x + b.w as i32 <= up.x
-                        || up.y + up.h as i32 <= b.y
-                        || b.y + b.h as i32 <= up.y;
-                    assert!(apart, "{up:?} overlapped {:?} ({:?}) at {screen:?}", other.action, b);
                 }
             }
         }

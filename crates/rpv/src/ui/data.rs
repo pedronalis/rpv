@@ -412,6 +412,8 @@ pub enum Notice {
 
 /// How long a notice stays on screen.
 pub const NOTICE: std::time::Duration = std::time::Duration::from_millis(1500);
+/// How long the floating update toast stays visible during playback before tucking away.
+pub const UPDATE_TOAST: std::time::Duration = std::time::Duration::from_secs(12);
 
 impl Notice {
     /// "+5 s", "−1 min": the jump of a [`Notice::Seek`].
@@ -493,6 +495,10 @@ pub struct UiState {
     pub font_preedit: String,
     /// The new name being typed for the active look.
     pub name_edit: Option<NameEdit>,
+    /// The floating update toast was dismissed with `×` for the rest of this session.
+    pub update_dismissed: bool,
+    /// Deadline until which the floating update toast stays shown over active playback.
+    pub update_toast_until: Option<Instant>,
 }
 
 /// The settings' page of subtitle looks, open from the subtitle section.
@@ -562,6 +568,10 @@ impl UiState {
         self.notice
             .filter(|(_, until)| now < *until)
             .map(|(n, _)| n)
+    }
+    /// Reveals the floating update toast during playback for [`UPDATE_TOAST`].
+    pub fn show_update_toast(&mut self, now: Instant) {
+        self.update_toast_until = Some(now + UPDATE_TOAST);
     }
     /// Opens `panel`, or closes it when it is the open one.
     pub fn toggle(&mut self, panel: Panel) {

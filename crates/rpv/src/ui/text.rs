@@ -166,6 +166,10 @@ messages! {
     UpdateCheck => ["Procurar atualização", "Check for updates", "检查更新", "アップデートを確認"],
     UpdateChecking => ["Verificando…", "Checking…", "正在检查…", "確認中…"],
     UpdateUpToDate => ["Atualizado", "Up to date", "已是最新", "最新です"],
+    UpdateReady => ["Nova versão {}", "Version {} ready", "新版本 {}", "新バージョン {}"],
+    UpdateAction => ["Atualizar", "Update", "更新", "更新"],
+    UpdateRetry => ["Tentar de novo", "Retry", "重试", "再試行"],
+    UpdateFailedShort => ["Falha ao atualizar", "Update failed", "更新失败", "更新に失敗"],
     // The subtitle looks.
     Style => ["Estilo", "Style", "样式", "スタイル"],
     LookDefault => ["Padrão", "Default", "默认", "標準"],

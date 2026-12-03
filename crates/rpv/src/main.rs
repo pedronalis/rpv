@@ -1039,6 +1039,7 @@ impl App {
             Action::Section(i) => self.ui.open_section(i),
             Action::UpdateCheck => self.updater.check_now(),
             Action::UpdateApply => self.updater.start_install(),
+            Action::UpdateDismiss => self.ui.update_dismissed = true,
             Action::Inside | Action::Scroll(..) | Action::ScrollFonts(..) => {}
             Action::ScrollFontsTrack(max) => {
                 let frac = ((y - hit.rect.y as f32) / hit.rect.h.max(1) as f32).clamp(0.0, 1.0);
@@ -2513,6 +2514,16 @@ impl App {
                     .as_ref()
                     .is_some_and(window_is_maximized);
                 let scale_factor = self.window.as_ref().map_or(1.0, |w| w.scale_factor());
+                let update_status = update_ui(self.updater.status());
+                let update_toast_live = !self.ui.update_dismissed
+                    && self.ui.next.is_none()
+                    && (matches!(
+                        update_status,
+                        rpv::ui::UpdateUi::Downloading(..) | rpv::ui::UpdateUi::Installing(_)
+                    ) || (matches!(
+                        update_status,
+                        rpv::ui::UpdateUi::Available(_) | rpv::ui::UpdateUi::Failed
+                    ) && self.ui.update_toast_until.is_some_and(|t| now < t)));
                 let ui_frame = if let Some((state, data, _)) = fixture.clone() {
                     Some(rpv::overlay::UiFrame { state, data })
                 } else if let Some(home) = &self.home {
@@ -2526,7 +2537,8 @@ impl App {
                         maximized,
                         scale_factor,
                         rpv::update::current_version(),
-                        update_ui(self.updater.status()),
+                        update_status,
+                        self.ui.update_dismissed,
                     ))
                 } else if let Some(file) = &self.dragging {
                     Some(rpv::overlay::UiFrame {
@@ -2540,6 +2552,7 @@ impl App {
                     || self.ui.panel == rpv::ui::Panel::Info
                     || self.ui.notice_at(now).is_some()
                     || self.ui.next.is_some()
+                    || update_toast_live
                 {
                     let file = self.ui_file.get_or_insert_with(|| {
                         UiFile::new(
@@ -2634,7 +2647,7 @@ impl App {
                         maximized,
                         self.ui_lang,
                         rpv::update::current_version(),
-                        update_ui(self.updater.status()),
+                        update_status,
                     );
                     interface.data.settings = settings;
                     interface.data.next = next;
@@ -2792,6 +2805,8 @@ impl App {
                         &f.state.name_edit,
                         f.state.notice.map(|n| n.0),
                         f.state.visible_until.is_some(),
+                        f.state.update_dismissed,
+                        f.state.update_toast_until.is_some(),
                         &f.data
                     ))
                 );
@@ -3058,10 +3073,17 @@ impl App {
                 scale_factor,
                 rpv::update::current_version(),
                 update_ui(self.updater.status()),
+                self.ui.update_dismissed,
             );
             let key = format!(
-                "inicio:{}x{}:{}:{}:{:?}:{:?}",
-                screen.width, screen.height, fullscreen, maximized, interface.state.hover, interface.data
+                "inicio:{}x{}:{}:{}:{:?}:{}:{:?}",
+                screen.width,
+                screen.height,
+                fullscreen,
+                maximized,
+                interface.state.hover,
+                interface.state.update_dismissed,
+                interface.data
             );
             let current = key == self.overlay_key;
             if !current
@@ -3131,7 +3153,13 @@ impl App {
         {
             return self.fail(el, e);
         }
-        self.still_until = gpu.still.then(|| Instant::now() + STILL_POLL);
+        let now_after = Instant::now();
+        let poll_until = gpu.still.then_some(now_after + STILL_POLL);
+        let toast_until = (!self.ui.update_dismissed)
+            .then_some(self.ui.update_toast_until)
+            .flatten()
+            .filter(|&t| now_after < t);
+        self.still_until = poll_until.map(|a| toast_until.map_or(a, |b| a.min(b)));
         let took = t0.elapsed();
         if self.opts.log_timing.is_some() && took > Duration::from_millis(50) {
             // Separate media work from presentation before attributing a stall to the driver.
@@ -3428,6 +3456,7 @@ fn ui_frame(
                 | Action::Close
                 | Action::UpdateCheck
                 | Action::UpdateApply
+                | Action::UpdateDismiss
         )
         .then(|| {
             let r = hit.rect;
@@ -3448,6 +3477,8 @@ fn ui_frame(
             font_query: state.font_query.clone(),
             font_preedit: state.font_preedit.clone(),
             name_edit: state.name_edit.clone(),
+            update_dismissed: state.update_dismissed,
+            update_toast_until: state.update_toast_until.filter(|t| now < *t),
         },
         data: rpv::ui::UiData {
             episode: file.episode.clone(),
@@ -3504,6 +3535,7 @@ fn home_frame(
     scale_factor: f64,
     version: Option<String>,
     update: rpv::ui::UpdateUi,
+    update_dismissed: bool,
 ) -> rpv::overlay::UiFrame {
     use rpv::ui::Action;
     let hover = hover.and_then(|at| {
@@ -3515,6 +3547,7 @@ fn home_frame(
                 | Action::Close
                 | Action::UpdateCheck
                 | Action::UpdateApply
+                | Action::UpdateDismiss
         )
         .then(|| {
             let r = hit.rect;
@@ -3524,6 +3557,7 @@ fn home_frame(
     rpv::overlay::UiFrame {
         state: rpv::ui::UiState {
             hover,
+            update_dismissed,
             ..Default::default()
         },
         data: rpv::ui::UiData {
@@ -4029,7 +4063,19 @@ impl ApplicationHandler for App {
         }
         for ev in self.updater.poll() {
             match ev {
-                rpv::update::Event::StatusChanged(_) => self.woken = true,
+                rpv::update::Event::StatusChanged(status) => {
+                    match status {
+                        rpv::update::Status::Available(_) => {
+                            self.ui.show_update_toast(Instant::now());
+                        }
+                        rpv::update::Status::Failed(_) => {
+                            self.ui.update_dismissed = false;
+                            self.ui.show_update_toast(Instant::now());
+                        }
+                        _ => {}
+                    }
+                    self.woken = true;
+                }
                 rpv::update::Event::ReadyToExit => {
                     el.exit();
                     return;

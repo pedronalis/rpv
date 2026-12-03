@@ -1008,6 +1008,9 @@ mod tests {
         assert_eq!(s.active(Key::ImageDeband), 2);
         assert_eq!(Settings::written(Key::Resume), [Key::Resume]);
         assert_eq!(Settings::written(Key::AutoUpdate), [Key::AutoUpdate]);
+        assert!(Settings::default().auto_update);
+        assert!(Settings::parse("").auto_update);
+        assert!(Settings::parse("image-quality=yes\n").auto_update);
         let off = Settings::parse("auto-update=no\n");
         assert!(!off.auto_update);
         assert_eq!(off.value(Key::AutoUpdate), "no");
