@@ -42,6 +42,26 @@ class RealDisplayTests(unittest.TestCase):
         self.session('a',2);self.session('b',3)
         with self.assertRaises(display.SessionUnknown):self.found()
 
+    def test_discovers_single_live_session_without_manifest(self):
+        import os
+        from unittest.mock import patch
+        (self.root/'target/phase2-dpms-supervisor/manifest.json').unlink()
+        with patch.dict(os.environ, {'XDG_RUNTIME_DIR': str(self.root/'run')}):
+            with self.assertRaises(display.SessionUnknown):
+                self.found()
+            self.session('only', 5, wayland='wayland-7')
+            self.assertEqual(
+                self.found(),
+                {
+                    'XDG_RUNTIME_DIR': str(self.root/'run'),
+                    'HYPRLAND_INSTANCE_SIGNATURE': 'only',
+                    'WAYLAND_DISPLAY': 'wayland-7',
+                },
+            )
+            self.session('other', 6, wayland='wayland-8')
+            with self.assertRaises(display.SessionUnknown):
+                self.found()
+
 
 if __name__=='__main__':
     unittest.main()

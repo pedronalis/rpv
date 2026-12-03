@@ -55,27 +55,48 @@ def observe_physical_monitors():
 
 
 def availability_state():
+    state_path = ROOT/'target/phase2-dpms-supervisor/run/state.json'
     try:
-        state = json.loads((ROOT/'target/phase2-dpms-supervisor/run/state.json').read_text())
-        if isinstance(state, dict) and state.get('state') == 'ACCEPTED' and state.get('child_pid') is None:
-            # A completed supervisor no longer publishes DPMS heartbeats. Verify
-            # it really stopped, then observe the physical outputs ourselves.
-            command = ['systemctl', '--user', 'show', 'rpv-phase2-dpms-proof.service',
-                       '-p', 'ActiveState', '-p', 'MainPID', '-p', 'Result', '-p', 'InvocationID']
-            status = subprocess.run(command,
-                                    text=True, capture_output=True, check=True, timeout=2)
-            fields = dict(line.split('=', 1) for line in status.stdout.splitlines() if '=' in line)
-            if any(fields.get(key) != value for key, value in
-                   {'ActiveState':'inactive', 'MainPID':'0', 'Result':'success'}.items()):
-                return None
-            monitors = observe_physical_monitors()
-            after = subprocess.run(command, text=True, capture_output=True, check=True, timeout=2)
-            if (after.stdout != status.stdout or state != json.loads(
-                    (ROOT/'target/phase2-dpms-supervisor/run/state.json').read_text())):
-                return None
-            state = dict(state, state='WAITING', monitors=monitors,
-                         time=datetime.datetime.now().astimezone().isoformat())
-        return state
+        if state_path.exists():
+            state = json.loads(state_path.read_text())
+            if isinstance(state, dict) and state.get('state') == 'ACCEPTED' and state.get('child_pid') is None:
+                # A completed supervisor no longer publishes DPMS heartbeats. Verify
+                # it really stopped, then observe the physical outputs ourselves.
+                command = ['systemctl', '--user', 'show', 'rpv-phase2-dpms-proof.service',
+                           '-p', 'ActiveState', '-p', 'MainPID', '-p', 'Result', '-p', 'InvocationID']
+                status = subprocess.run(command,
+                                        text=True, capture_output=True, check=True, timeout=2)
+                fields = dict(line.split('=', 1) for line in status.stdout.splitlines() if '=' in line)
+                if any(fields.get(key) != value for key, value in
+                       {'ActiveState':'inactive', 'MainPID':'0', 'Result':'success'}.items()):
+                    return None
+                monitors = observe_physical_monitors()
+                after = subprocess.run(command, text=True, capture_output=True, check=True, timeout=2)
+                if after.stdout != status.stdout or state != json.loads(state_path.read_text()):
+                    return None
+                state = dict(state, state='WAITING', monitors=monitors,
+                             time=datetime.datetime.now().astimezone().isoformat())
+            return state
+        command = ['systemctl', '--user', 'show', 'rpv-phase2-dpms-proof.service',
+                   '-p', 'ActiveState', '-p', 'MainPID', '-p', 'Result', '-p', 'LoadState', '-p', 'InvocationID']
+        status = subprocess.run(command, text=True, capture_output=True, check=True, timeout=2)
+        fields = dict(line.split('=', 1) for line in status.stdout.splitlines() if '=' in line)
+        quiescent = (fields.get('LoadState') == 'not-found'
+                     or (fields.get('ActiveState') == 'inactive'
+                         and fields.get('MainPID') == '0'
+                         and fields.get('Result') == 'success'))
+        if not quiescent:
+            return None
+        monitors = observe_physical_monitors()
+        after = subprocess.run(command, text=True, capture_output=True, check=True, timeout=2)
+        if after.stdout != status.stdout or state_path.exists():
+            return None
+        return {
+            'state': 'WAITING',
+            'child_pid': None,
+            'monitors': monitors,
+            'time': datetime.datetime.now().astimezone().isoformat(),
+        }
     except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
         return None
 
@@ -93,6 +114,7 @@ def require_gpu_available(*, owns_isolate=False):
             raise GpuUnavailable('physical DPMS observation unavailable') from error
     if (not gpu_allowed(state, datetime.datetime.now().astimezone())
             or (ROOT / 'target/GPU-XID-STOP').exists()
+            or Path('/home/pedro/dev/active/rpv/target/GPU-XID-STOP').exists()
             or (Path.home() / '.local/share/hypr-isolado/run/XID-ALERT').exists()):
         raise GpuUnavailable('GPU unavailable: supervisor active, displays dark, stale state or Xid')
     if not owns_isolate and isolated_busy():
