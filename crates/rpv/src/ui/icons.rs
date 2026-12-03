@@ -39,6 +39,13 @@ pub const ENTERFS: &str = "m 8 18 l 8 8 l 18 8 m 30 8 l 40 8 l 40 18 \
      m 8 30 l 8 40 l 18 40 m 40 30 l 40 40 l 30 40";
 /// Close cross, for the top-right window button.
 pub const CLOSE: &str = "m 13 13 l 35 35 m 35 13 l 13 35";
+/// Minimize dash, for the top-right window controls.
+pub const MINIMIZE: &str = "m 11 28 l 37 28";
+/// Maximize square, for the top-right window controls.
+pub const MAXIMIZE: &str = "m 13 13 l 35 13 l 35 35 l 13 35 l 13 13";
+/// Restore overlapping squares, shown while maximized or fullscreen.
+pub const RESTORE: &str =
+    "m 11 17 l 31 17 l 31 37 l 11 37 l 11 17 m 17 17 l 17 11 l 37 11 l 37 31 l 31 31";
 
 /// A folder, from the start screen's "Abrir".
 pub const FOLDER: &str = "m 6 35.5 l 6 12.5 b 6 11.167 6.667 10.5 8 10.5 l 18 10.5 \
@@ -90,6 +97,9 @@ mod tests {
             ("vol-muted", VOL_MUTED),
             ("enterfs", ENTERFS),
             ("close", CLOSE),
+            ("minimize", MINIMIZE),
+            ("maximize", MAXIMIZE),
+            ("restore", RESTORE),
             ("folder", FOLDER),
             ("logo", LOGO_FRAME),
             ("ring-off", RING_OFF),
@@ -130,5 +140,8 @@ mod tests {
         mirror(RING_STEPPED, false);
         mirror(CLOSE, true);
         mirror(CLOSE, false);
+        mirror(MINIMIZE, true);
+        mirror(MAXIMIZE, true);
+        mirror(MAXIMIZE, false);
     }
 }

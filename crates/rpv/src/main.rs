@@ -12,7 +12,7 @@ use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, NamedKey};
-use winit::window::{Fullscreen, Window, WindowId};
+use winit::window::{CursorIcon, Fullscreen, ResizeDirection, Window, WindowId};
 
 /// Command-line options. The image and decoding switches are `None` when the command line
 /// leaves them to `rpv.conf`.
@@ -406,6 +406,12 @@ struct App {
     modifiers: winit::keyboard::ModifiersState,
     /// Scrollbar drag state when dragging the font-list thumb (`(track_rect, max)`).
     font_drag: Option<(rpv::ui::draw::Rect, f32)>,
+    /// Current cursor shape over the frameless window, to skip redundant updates.
+    cursor_icon: CursorIcon,
+    /// Drag start anchor while holding left mouse button on empty background before threshold.
+    pending_drag: Option<(f32, f32)>,
+    /// Last click on empty background `(time, pos)` for double-click maximize/restore.
+    last_bg_click: Option<(Instant, (f32, f32))>,
     /// The file the running countdown opens.
     next_file: Option<std::path::PathBuf>,
     /// The countdown was cancelled: the player stays on the last picture until another
@@ -753,6 +759,82 @@ fn key_action(key: Key<&str>, panel: rpv::ui::Panel, counting_down: bool) -> Opt
     })
 }
 
+/// Resize edge/corner hit zone inside a frameless non-maximized window (physical pixels).
+fn resize_direction((x, y): (f32, f32), (w, h): (u32, u32), scale: f64) -> Option<ResizeDirection> {
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let scale = scale.max(1.0) as f32;
+    let edge = 7.0 * scale;
+    let corner = 14.0 * scale;
+    let (w, h) = (w as f32, h as f32);
+    let on_edge = x < edge || x >= w - edge || y < edge || y >= h - edge;
+    if !on_edge {
+        return None;
+    }
+    let left = x < corner;
+    let right = x >= w - corner;
+    let top = y < corner;
+    let bottom = y >= h - corner;
+    Some(match (left, right, top, bottom) {
+        (true, _, true, _) => ResizeDirection::NorthWest,
+        (_, true, true, _) => ResizeDirection::NorthEast,
+        (true, _, _, true) => ResizeDirection::SouthWest,
+        (_, true, _, true) => ResizeDirection::SouthEast,
+        (true, ..) => ResizeDirection::West,
+        (_, true, ..) => ResizeDirection::East,
+        (_, _, true, _) => ResizeDirection::North,
+        _ => ResizeDirection::South,
+    })
+}
+
+fn resize_cursor(dir: Option<ResizeDirection>) -> CursorIcon {
+    match dir {
+        Some(ResizeDirection::North) => CursorIcon::NResize,
+        Some(ResizeDirection::South) => CursorIcon::SResize,
+        Some(ResizeDirection::East) => CursorIcon::EResize,
+        Some(ResizeDirection::West) => CursorIcon::WResize,
+        Some(ResizeDirection::NorthEast) => CursorIcon::NeResize,
+        Some(ResizeDirection::NorthWest) => CursorIcon::NwResize,
+        Some(ResizeDirection::SouthEast) => CursorIcon::SeResize,
+        Some(ResizeDirection::SouthWest) => CursorIcon::SwResize,
+        None => CursorIcon::Default,
+    }
+}
+
+/// Whether a window's physical size fills its monitor (accounting for panels/gaps and 90° rotation).
+#[cfg_attr(windows, allow(dead_code))]
+fn fills_monitor(inner: (u32, u32), monitor: (u32, u32)) -> bool {
+    let (iw, ih) = (u64::from(inner.0), u64::from(inner.1));
+    let (mw, mh) = (u64::from(monitor.0), u64::from(monitor.1));
+    if mw == 0 || mh == 0 {
+        return true;
+    }
+    let normal = iw * 100 >= mw * 90 && ih * 100 >= mh * 85;
+    let rotated = iw * 100 >= mh * 90 && ih * 100 >= mw * 85;
+    normal || rotated
+}
+
+/// Whether a window is actually maximized (Hyprland sends MAXIMIZED state on small floating windows too).
+fn window_is_maximized(w: &Window) -> bool {
+    if !w.is_maximized() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        true
+    }
+    #[cfg(not(windows))]
+    {
+        let Some(mon) = w.current_monitor().or_else(|| w.available_monitors().next()) else {
+            return true;
+        };
+        let inner = w.inner_size();
+        let m = mon.size();
+        fills_monitor((inner.width, inner.height), (m.width, m.height))
+    }
+}
+
 impl App {
     fn fail(&mut self, el: &ActiveEventLoop, e: impl std::fmt::Display) {
         self.error = Some(e.to_string());
@@ -853,20 +935,47 @@ impl App {
             });
         }
     }
-    /// A left click at `(x, y)`: the interface control there, if it is showing.
-    fn click(&mut self, el: &ActiveEventLoop, x: f32, y: f32) {
+    fn is_maximized(&self) -> bool {
+        self.window.as_ref().is_some_and(window_is_maximized)
+    }
+    fn window_resize_dir(&self, pos: (f32, f32)) -> Option<ResizeDirection> {
+        let w = self.window.as_ref()?;
+        if w.fullscreen().is_some() || self.is_maximized() {
+            return None;
+        }
+        let size = w.inner_size();
+        resize_direction(pos, (size.width, size.height), w.scale_factor())
+    }
+    fn set_cursor_icon(&mut self, icon: CursorIcon) {
+        if icon != self.cursor_icon
+            && let Some(w) = &self.window
+        {
+            w.set_cursor(icon);
+            self.cursor_icon = icon;
+        }
+    }
+    fn is_minimized(&self) -> bool {
+        self.window.as_ref().is_some_and(|w| {
+            w.is_minimized() == Some(true) || w.inner_size().width == 0 || w.inner_size().height == 0
+        })
+    }
+    /// A left click at `(x, y)`: returns whether an interface target handled it.
+    fn click(&mut self, el: &ActiveEventLoop, x: f32, y: f32) -> bool {
         use rpv::ui::{Action, LooksPage, Panel};
         let hit = rpv::ui::layout::hit(&self.hits, x, y);
         if self.ui.name_edit.is_some() {
             // A click in the name being typed keeps typing; any other click takes the name.
             let active = self.active_look_index();
             if hit.is_some_and(|h| h.action == Action::Look(active as u8)) {
-                return;
+                return true;
             }
             self.commit_name();
+            if hit.is_none() {
+                return true;
+            }
         }
         let Some(hit) = hit else {
-            return;
+            return false;
         };
         match hit.action {
             Action::Seek => {
@@ -909,6 +1018,21 @@ impl App {
                 }
             }
             Action::ClosePanel => self.ui.panel = Panel::None,
+            Action::Minimize => {
+                if let Some(w) = &self.window {
+                    w.set_minimized(true);
+                }
+            }
+            Action::Maximize => {
+                let max = self.is_maximized();
+                if let Some(w) = &self.window {
+                    if w.fullscreen().is_some() {
+                        w.set_fullscreen(None);
+                    } else {
+                        w.set_maximized(!max);
+                    }
+                }
+            }
             Action::Close => el.exit(),
             Action::Section(i) => self.ui.open_section(i),
             Action::Inside | Action::Scroll(..) | Action::ScrollFonts(..) => {}
@@ -958,7 +1082,7 @@ impl App {
                     .and_then(|f| f.get(usize::from(i)))
                     .cloned()
                 else {
-                    return;
+                    return true;
                 };
                 self.select_font_family(family);
             }
@@ -967,6 +1091,7 @@ impl App {
             Action::OpenRecent(i) => self.open_recent(i),
             Action::OpenPicker => self.open_picker(),
         }
+        true
     }
     /// Opens unfinished file `i` of the start screen where it was left; the newest one is
     /// already open behind the screen and only starts playing.
@@ -2026,6 +2151,9 @@ impl App {
         }
     }
     fn frame(&mut self, el: &ActiveEventLoop) {
+        if self.is_minimized() {
+            return;
+        }
         // Hyprland grants the fullscreen only after the first (black) buffer: a picture drawn
         // before then is built, seconds on a cold shader cache, for the passing tiled size.
         if let Some(until) = self.settle_until {
@@ -2373,6 +2501,11 @@ impl App {
                     .window
                     .as_ref()
                     .is_some_and(|w| w.fullscreen().is_some());
+                let maximized = self
+                    .window
+                    .as_ref()
+                    .is_some_and(window_is_maximized);
+                let scale_factor = self.window.as_ref().map_or(1.0, |w| w.scale_factor());
                 let ui_frame = if let Some((state, data, _)) = fixture.clone() {
                     Some(rpv::overlay::UiFrame { state, data })
                 } else if let Some(home) = &self.home {
@@ -2382,6 +2515,9 @@ impl App {
                         self.ui.hover,
                         &self.hits,
                         self.ui_lang,
+                        fullscreen,
+                        maximized,
+                        scale_factor,
                     ))
                 } else if let Some(file) = &self.dragging {
                     Some(rpv::overlay::UiFrame {
@@ -2486,6 +2622,7 @@ impl App {
                         (screen.width, screen.height),
                         (now, self.paused),
                         fullscreen,
+                        maximized,
                         self.ui_lang,
                     );
                     interface.data.settings = settings;
@@ -2890,16 +3027,28 @@ impl App {
         } else if let Some(home) = &self.home {
             // Nothing open behind the start screen: it draws over a black picture.
             let screen = gpu.extent();
+            let fullscreen = self
+                .window
+                .as_ref()
+                .is_some_and(|w| w.fullscreen().is_some());
+            let maximized = self
+                .window
+                .as_ref()
+                .is_some_and(window_is_maximized);
+            let scale_factor = self.window.as_ref().map_or(1.0, |w| w.scale_factor());
             let interface = home_frame(
                 home,
                 self.dragging.as_ref(),
                 self.ui.hover,
                 &self.hits,
                 self.ui_lang,
+                fullscreen,
+                maximized,
+                scale_factor,
             );
             let key = format!(
-                "inicio:{}x{}:{:?}:{:?}",
-                screen.width, screen.height, interface.state.hover, interface.data
+                "inicio:{}x{}:{}:{}:{:?}:{:?}",
+                screen.width, screen.height, fullscreen, maximized, interface.state.hover, interface.data
             );
             let current = key == self.overlay_key;
             if !current
@@ -3194,6 +3343,7 @@ fn ui_frame(
     screen: (u32, u32),
     (now, paused): (Instant, bool),
     fullscreen: bool,
+    maximized: bool,
     lang: rpv::ui::UiLang,
 ) -> rpv::overlay::UiFrame {
     use rpv::ui::Action;
@@ -3244,6 +3394,8 @@ fn ui_frame(
                 | Action::Fonts
                 | Action::Family(_)
                 | Action::ScrollFontsTrack(_)
+                | Action::Minimize
+                | Action::Maximize
                 | Action::Close
         )
         .then(|| {
@@ -3278,6 +3430,7 @@ fn ui_frame(
             paused,
             clock: rpv::ui::ClockTime::now(),
             fullscreen,
+            maximized,
             audio: rpv::ui::data::track_items(
                 streams,
                 rpv_core::StreamKind::Audio,
@@ -3306,17 +3459,21 @@ fn ui_frame(
 }
 
 /// The start screen as the interface draws it.
+#[allow(clippy::too_many_arguments)]
 fn home_frame(
     home: &Home,
     dragging: Option<&Option<rpv::ui::Episode>>,
     hover: Option<(f32, f32)>,
     hits: &[rpv::ui::HitRect],
     lang: rpv::ui::UiLang,
+    fullscreen: bool,
+    maximized: bool,
+    scale_factor: f64,
 ) -> rpv::overlay::UiFrame {
     use rpv::ui::Action;
     let hover = hover.and_then(|at| {
         let hit = rpv::ui::layout::hit(hits, at.0, at.1)?;
-        matches!(hit.action, Action::Close).then(|| {
+        matches!(hit.action, Action::Minimize | Action::Maximize | Action::Close).then(|| {
             let r = hit.rect;
             (r.x as f32 + r.w as f32 / 2.0, r.y as f32 + r.h as f32 / 2.0)
         })
@@ -3329,6 +3486,9 @@ fn home_frame(
         data: rpv::ui::UiData {
             home: Some(home.view()),
             dragging: dragging.cloned(),
+            fullscreen,
+            maximized,
+            scale_factor,
             lang,
             ..Default::default()
         },
@@ -3421,6 +3581,8 @@ impl ApplicationHandler for App {
             self.opts.fullscreen || self.opts.monitor.is_some() || self.opts.automated();
         let attrs = Window::default_attributes()
             .with_title("rpv")
+            .with_decorations(false)
+            .with_resizable(true)
             .with_inner_size(winit::dpi::LogicalSize::new(1280.0, 720.0))
             .with_min_inner_size(winit::dpi::LogicalSize::new(640.0, 360.0));
         let attrs = if start_fullscreen {
@@ -3540,12 +3702,38 @@ impl ApplicationHandler for App {
                 {
                     let frac = ((pos.1 - rect.y as f32) / rect.h.max(1) as f32).clamp(0.0, 1.0);
                     self.ui.font_scroll = (frac * max).round();
+                } else if let Some((sx, sy)) = self.pending_drag {
+                    let scale = self
+                        .window
+                        .as_ref()
+                        .map_or(1.0, |w| w.scale_factor().max(1.0)) as f32;
+                    if (pos.0 - sx).hypot(pos.1 - sy) >= 4.0 * scale {
+                        self.pending_drag = None;
+                        self.set_cursor_icon(CursorIcon::Default);
+                        if let Some(w) = &self.window
+                            && w.fullscreen().is_none()
+                        {
+                            let _ = w.drag_window();
+                        }
+                    }
                 }
                 if let Some(w) = &self.window {
                     w.set_cursor_visible(true);
                 }
+                if self.font_drag.is_none() {
+                    let icon = resize_cursor(self.window_resize_dir(pos));
+                    self.set_cursor_icon(icon);
+                }
             }
-            WindowEvent::CursorLeft { .. } => self.ui.hover = None,
+            WindowEvent::CursorLeft { .. } => {
+                self.ui.hover = None;
+                self.pending_drag = None;
+                self.set_cursor_icon(CursorIcon::Default);
+            }
+            WindowEvent::Focused(false) => {
+                self.pending_drag = None;
+                self.set_cursor_icon(CursorIcon::Default);
+            }
             WindowEvent::ModifiersChanged(mods) => self.modifiers = mods.state(),
             WindowEvent::MouseInput {
                 state: ElementState::Released,
@@ -3553,6 +3741,7 @@ impl ApplicationHandler for App {
                 ..
             } => {
                 self.font_drag = None;
+                self.pending_drag = None;
             }
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
@@ -3560,13 +3749,45 @@ impl ApplicationHandler for App {
                 ..
             } => {
                 let now = Instant::now();
-                if (self.ui.visible(now, self.paused)
-                    || self.ui.next.is_some()
-                    || self.home.is_some())
-                    && let Some((x, y)) = self.ui.hover
-                {
-                    self.ui.moved((x, y), now);
-                    self.click(el, x, y);
+                if let Some((x, y)) = self.ui.hover {
+                    if self.font_drag.is_none()
+                        && self.ui.name_edit.is_none()
+                        && let Some(dir) = self.window_resize_dir((x, y))
+                    {
+                        self.pending_drag = None;
+                        self.last_bg_click = None;
+                        if let Some(w) = &self.window {
+                            let _ = w.drag_resize_window(dir);
+                        }
+                        return;
+                    }
+                    let handled = if self.ui.visible(now, self.paused)
+                        || self.ui.next.is_some()
+                        || self.home.is_some()
+                    {
+                        self.ui.moved((x, y), now);
+                        self.click(el, x, y)
+                    } else {
+                        false
+                    };
+                    let max = self.is_maximized();
+                    if !handled
+                        && let Some(w) = &self.window
+                        && w.fullscreen().is_none()
+                    {
+                        let scale = w.scale_factor().max(1.0) as f32;
+                        if self.last_bg_click.is_some_and(|(t, (px, py))| {
+                            now.duration_since(t) <= Duration::from_millis(400)
+                                && (x - px).hypot(y - py) <= 6.0 * scale
+                        }) {
+                            self.last_bg_click = None;
+                            self.pending_drag = None;
+                            w.set_maximized(!max);
+                        } else {
+                            self.last_bg_click = Some((now, (x, y)));
+                            self.pending_drag = Some((x, y));
+                        }
+                    }
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
@@ -3761,8 +3982,12 @@ impl ApplicationHandler for App {
                 rpv::dnd::Drag::Dropped(file) => self.drop_file(file),
             }
         }
+        if self.is_minimized() {
+            el.set_control_flow(ControlFlow::Wait);
+            return;
+        }
+        let woken = std::mem::take(&mut self.woken);
         if let Some(w) = &self.window {
-            let woken = std::mem::take(&mut self.woken);
             match rpv::pacing::still_wait(self.still_until, woken, Instant::now()) {
                 Some(until) => el.set_control_flow(ControlFlow::WaitUntil(until)),
                 None => {
@@ -3931,6 +4156,9 @@ fn main() -> ExitCode {
         ime: (false, false),
         modifiers: Default::default(),
         font_drag: None,
+        cursor_icon: CursorIcon::Default,
+        pending_drag: None,
+        last_bg_click: None,
         next_file: None,
         stopped_at_end: false,
         level: None,
@@ -4470,5 +4698,37 @@ mod subtitle_clock_tests {
         assert_eq!(frame_times(0, tb, 120.0), (0, 120000));
         assert_eq!(frame_times(2000, tb, 4.25), (2_000_000, 4250));
         assert_eq!(frame_times(1001, tb, 0.998), (1_001_000, 1001));
+    }
+    #[test]
+    fn frameless_resize_borders_cover_edges_and_corners() {
+        use super::{ResizeDirection::*, resize_cursor, resize_direction};
+        use winit::window::CursorIcon;
+        let size = (1280, 720);
+        assert_eq!(resize_direction((640.0, 360.0), size, 1.0), None);
+        assert_eq!(resize_direction((20.0, 20.0), size, 1.0), None);
+        assert_eq!(resize_direction((3.0, 360.0), size, 1.0), Some(West));
+        assert_eq!(resize_direction((1276.0, 360.0), size, 1.0), Some(East));
+        assert_eq!(resize_direction((640.0, 3.0), size, 1.0), Some(North));
+        assert_eq!(resize_direction((640.0, 716.0), size, 1.0), Some(South));
+        assert_eq!(resize_direction((2.0, 10.0), size, 1.0), Some(NorthWest));
+        assert_eq!(resize_direction((10.0, 2.0), size, 1.0), Some(NorthWest));
+        assert_eq!(resize_direction((1277.0, 10.0), size, 1.0), Some(NorthEast));
+        assert_eq!(resize_direction((2.0, 710.0), size, 1.0), Some(SouthWest));
+        assert_eq!(resize_direction((1270.0, 717.0), size, 1.0), Some(SouthEast));
+        assert_eq!(resize_direction((10.0, 360.0), size, 2.0), Some(West));
+        assert_eq!(resize_direction((16.0, 360.0), size, 2.0), None);
+        assert_eq!(resize_cursor(None), CursorIcon::Default);
+        assert_eq!(resize_cursor(Some(NorthWest)), CursorIcon::NwResize);
+        assert_eq!(resize_cursor(Some(SouthEast)), CursorIcon::SeResize);
+    }
+    #[test]
+    fn fills_monitor_distinguishes_floating_and_half_tiled_from_maximized() {
+        use super::fills_monitor;
+        let mon = (1920, 1080);
+        assert!(!fills_monitor((1280, 720), mon));
+        assert!(!fills_monitor((960, 1038), mon));
+        assert!(fills_monitor((1878, 1038), mon));
+        assert!(fills_monitor((1920, 1040), mon));
+        assert!(fills_monitor((1040, 1878), mon));
     }
 }

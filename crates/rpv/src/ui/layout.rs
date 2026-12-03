@@ -78,6 +78,10 @@ pub enum Action {
     Sidecar,
     /// Anywhere outside an open panel and the controls: close the panel.
     ClosePanel,
+    /// Top-right window minimize button.
+    Minimize,
+    /// Top-right window maximize/restore button.
+    Maximize,
     /// Top-right window close button.
     Close,
     /// Inside an open panel, between its entries: nothing.
@@ -513,7 +517,7 @@ pub fn layout(
         return (p.items, p.hits);
     }
     if let Some(home) = &data.home {
-        super::home::layout(&mut p, state, home, measure);
+        super::home::layout(&mut p, state, data, home, measure);
         return (p.items, p.hits);
     }
     if let Some(next) = &data.next {
@@ -526,7 +530,7 @@ pub fn layout(
         });
         bottom_corners(&mut p);
         top_right_corner(&mut p);
-        close_button(&mut p, state);
+        window_controls(&mut p, state, data);
         next_up(&mut p, next, measure);
         let bar = Bar::new(&p, data, false, false, measure);
         let band = bar.band(&p);
@@ -559,7 +563,7 @@ pub fn layout(
         if state.panel != Panel::Info {
             episode(&mut p, data, measure);
         }
-        close_button(&mut p, state);
+        window_controls(&mut p, state, data);
     }
     let bar_from = p.items.len();
     if shown {
@@ -623,7 +627,7 @@ fn corners(p: &mut Page) {
 
 fn top_right_corner(p: &mut Page) {
     let w = p.width;
-    let tr = p.rect((w - p.v(420.0)).max(0.0), 0.0, w, p.v(260.0));
+    let tr = p.rect((w - p.v(560.0)).max(0.0), 0.0, w, p.v(260.0));
     p.vignette(
         tr,
         &[(0.0, 0.64), (0.5, 0.28), (1.0, 0.0)],
@@ -631,35 +635,62 @@ fn top_right_corner(p: &mut Page) {
     );
 }
 
-/// Top-right X button that closes the player window.
-pub(super) fn close_button(p: &mut Page, state: &UiState) {
+/// Geometry of the top-right `−`, `□`/`❐`, `×` window controls: `(side, hit_pad, step)`.
+fn window_controls_metrics(p: &Page) -> (f32, i32, f32) {
     let side = p.f(40.0, FLOOR_ICON);
-    let x = p.width - p.v(EDGE) - side;
-    let center = p.v(64.0) + side / 2.0;
     let floor = FLOOR_TARGET * p.density();
     let pad = p.v(12.0).round().max(((floor - side) / 2.0).ceil()) as i32;
-    let icon_rect = Rect {
-        x: x.round() as i32,
-        y: (center - side / 2.0).round() as i32,
-        w: side.round() as u32,
-        h: side.round() as u32,
-    };
-    let hit_rect = Rect {
-        x: icon_rect.x - pad,
-        y: icon_rect.y - pad,
-        w: icon_rect.w + 2 * pad as u32,
-        h: icon_rect.h + 2 * pad as u32,
-    };
-    let alpha = if super::panels::hovered(state, hit_rect) {
-        1.0
+    let hit_w = side.round() as f32 + 2.0 * pad as f32;
+    let step = (side + p.f(36.0, 14.0)).max(hit_w + 2.0 * p.density());
+    (side, pad, step)
+}
+
+/// Total width covered by the three top-right window controls.
+fn window_controls_width(p: &Page) -> f32 {
+    let (side, _, step) = window_controls_metrics(p);
+    2.0 * step + side
+}
+
+/// Top-right minimize, maximize/restore and close window controls.
+pub(super) fn window_controls(p: &mut Page, state: &UiState, data: &UiData) {
+    let (side, pad, step) = window_controls_metrics(p);
+    let close_x = p.width - p.v(EDGE) - side;
+    let center = p.v(64.0) + side / 2.0;
+    let max_icon = if data.maximized || data.fullscreen {
+        icons::RESTORE
     } else {
-        DIM
+        icons::MAXIMIZE
     };
-    p.icon_px(icons::CLOSE, x, center, side, 3.2, white(alpha));
-    p.hits.push(HitRect {
-        rect: hit_rect,
-        action: Action::Close,
-    });
+    let buttons = [
+        (close_x - 2.0 * step, icons::MINIMIZE, Action::Minimize),
+        (close_x - step, max_icon, Action::Maximize),
+        (close_x, icons::CLOSE, Action::Close),
+    ];
+    for (x, icon, action) in buttons {
+        let icon_rect = Rect {
+            x: x.round() as i32,
+            y: (center - side / 2.0).round() as i32,
+            w: side.round() as u32,
+            h: side.round() as u32,
+        };
+        let hit_rect = Rect {
+            x: icon_rect.x - pad,
+            y: icon_rect.y - pad,
+            w: icon_rect.w + 2 * pad as u32,
+            h: icon_rect.h + 2 * pad as u32,
+        };
+        let alpha = if super::panels::hovered(state, hit_rect) {
+            1.0
+        } else {
+            DIM
+        };
+        p.icon_px(icon, x, center, side, 3.2, white(alpha));
+        p.hits.push(HitRect {
+            rect: hit_rect,
+            action,
+        });
+    }
+    p.header = p.header.max(center + side / 2.0);
 }
 
 /// `.vig.floor`, `.vig.bl`, `.vig.br`: the corners of mockup 6, without the top one.
@@ -753,8 +784,8 @@ fn episode(p: &mut Page, data: &UiData, measure: &mut Measure) {
         number_style.size,
     );
     // The wide title may run to 1700 px from the page's edge, on two lines, while keeping
-    // clear of the top-right close button.
-    let close_reserve = p.f(40.0, FLOOR_ICON) + p.f(36.0, 16.0);
+    // clear of the top-right window controls.
+    let close_reserve = window_controls_width(p) + p.f(36.0, 16.0);
     let max_right = width - edge - close_reserve;
     let long_room = p.v(1700.0);
     let room = |x: f32| {
@@ -2002,7 +2033,7 @@ fn stats_overlay(
     let mut y = top;
     if with_file {
         let file_right = if close_shown {
-            p.v(EDGE) + p.f(40.0, FLOOR_ICON) + p.f(24.0, 12.0)
+            p.v(EDGE) + window_controls_width(p) + p.f(24.0, 12.0)
         } else {
             p.v(48.0)
         };
@@ -3202,15 +3233,26 @@ mod tests {
         assert_eq!(at("Próximo").2, 1244);
         assert_eq!(at("8").2, 1368);
         assert_eq!(at("23:05").2, 1374);
-        // No episode corner, no controls and no clock: only the countdown, the time and close X.
+        // No episode corner, no controls and no clock: only the countdown, the time and window controls.
         assert!(
             !t.iter()
                 .any(|r| r.0 == "Realidade" || r.0.contains("termina"))
         );
-        assert!(
-            items
-                .iter()
-                .all(|i| !matches!(i, DrawItem::Icon { path, .. } if *path != icons::CLOSE))
+        assert!(items.iter().all(|i| !matches!(
+            i,
+            DrawItem::Icon { path, .. }
+                if !matches!(
+                    *path,
+                    icons::MINIMIZE | icons::MAXIMIZE | icons::RESTORE | icons::CLOSE
+                )
+        )));
+        assert_eq!(
+            hit(&hits, 2560.0 - 96.0 - 20.0 - 152.0, 64.0 + 20.0).map(|h| h.action),
+            Some(Action::Minimize)
+        );
+        assert_eq!(
+            hit(&hits, 2560.0 - 96.0 - 20.0 - 76.0, 64.0 + 20.0).map(|h| h.action),
+            Some(Action::Maximize)
         );
         assert_eq!(
             hit(&hits, 2560.0 - 96.0 - 20.0, 64.0 + 20.0).map(|h| h.action),
@@ -3388,33 +3430,58 @@ mod tests {
             (3440, 1440),
         ] {
             for scr in [crate::ui::Screen::Barra, crate::ui::Screen::Config] {
-                let (state, data, _) = scr.fixture(screen).unwrap();
-                let (_, hits) = layout(&state, &data, screen, &mut fixed);
-                let close = hits
-                    .iter()
-                    .find(|h| h.action == Action::Close)
-                    .unwrap_or_else(|| panic!("missing Close on {scr:?} at {screen:?}"))
-                    .rect;
+                let (state, mut data, _) = scr.fixture(screen).unwrap();
+                data.fullscreen = false;
+                data.maximized = false;
+                let (items, hits) = layout(&state, &data, screen, &mut fixed);
+                let mut rects = Vec::new();
+                for action in [Action::Minimize, Action::Maximize, Action::Close] {
+                    let rect = hits
+                        .iter()
+                        .find(|h| h.action == action)
+                        .unwrap_or_else(|| panic!("missing {action:?} on {scr:?} at {screen:?}"))
+                        .rect;
+                    assert!(
+                        rect.x >= 0
+                            && rect.y >= 0
+                            && rect.x + rect.w as i32 <= screen.0 as i32
+                            && rect.y + rect.h as i32 <= screen.1 as i32,
+                        "{action:?} {rect:?} out of {screen:?}"
+                    );
+                    let cx = rect.x as f32 + rect.w as f32 / 2.0;
+                    let cy = rect.y as f32 + rect.h as f32 / 2.0;
+                    assert_eq!(hit(&hits, cx, cy).map(|h| h.action), Some(action));
+                    rects.push(rect);
+                }
+                for (i, a) in rects.iter().enumerate() {
+                    for b in &rects[i + 1..] {
+                        let apart = a.x + a.w as i32 <= b.x
+                            || b.x + b.w as i32 <= a.x
+                            || a.y + a.h as i32 <= b.y
+                            || b.y + b.h as i32 <= a.y;
+                        assert!(apart, "{a:?} over {b:?} at {screen:?}");
+                    }
+                }
                 assert!(
-                    close.x >= 0
-                        && close.y >= 0
-                        && close.x + close.w as i32 <= screen.0 as i32
-                        && close.y + close.h as i32 <= screen.1 as i32,
-                    "{close:?} out of {screen:?}"
+                    items.iter().any(|it| matches!(it, DrawItem::Icon { path, .. } if *path == super::super::icons::MAXIMIZE))
                 );
-                let cx = close.x as f32 + close.w as f32 / 2.0;
-                let cy = close.y as f32 + close.h as f32 / 2.0;
-                assert_eq!(hit(&hits, cx, cy).map(|h| h.action), Some(Action::Close));
+                data.maximized = true;
+                let (max_items, _) = layout(&state, &data, screen, &mut fixed);
+                assert!(
+                    max_items.iter().any(|it| matches!(it, DrawItem::Icon { path, .. } if *path == super::super::icons::RESTORE))
+                );
             }
         }
-        // Info overlay with idle cursor has no Close button.
+        // Info overlay with idle cursor has no window controls.
         let (state, data, _) = crate::ui::Screen::Info.fixture((2560, 1440)).unwrap();
         let (_, hits) = layout(&state, &data, (2560, 1440), &mut fixed);
-        assert!(!hits.iter().any(|h| h.action == Action::Close));
-        // Info overlay with visible controls keeps Close above bar_from, so the panel keeps its room.
+        assert!(!hits.iter().any(|h| matches!(h.action, Action::Minimize | Action::Maximize | Action::Close)));
+        // Info overlay with visible controls keeps window controls above bar_from, so the panel keeps its room.
         let mut state_shown = state.clone();
         state_shown.visible_until = Some(std::time::Instant::now());
         let (items, hits) = layout(&state_shown, &data, (2560, 1440), &mut fixed);
+        assert!(hits.iter().any(|h| h.action == Action::Minimize));
+        assert!(hits.iter().any(|h| h.action == Action::Maximize));
         assert!(hits.iter().any(|h| h.action == Action::Close));
         assert!(texts(&items).iter().any(|r| r.0 == "Decodificação"));
     }

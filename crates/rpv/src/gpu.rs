@@ -663,6 +663,9 @@ impl Gpu {
                 height: height.clamp(caps.min_image_extent.height, caps.max_image_extent.height),
             }
         };
+        if extent.width == 0 || extent.height == 0 {
+            return Ok(());
+        }
         let formats = unsafe {
             self.surface_fn
                 .get_physical_device_surface_formats(self.pdev, self.surface)?

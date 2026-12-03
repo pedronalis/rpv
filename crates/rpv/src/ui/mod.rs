@@ -226,6 +226,7 @@ impl Screen {
             paused,
             clock,
             fullscreen: true,
+            maximized: false,
             // Bokurano 18's streams, as `track_items` names them.
             audio: vec![
                 track(1, &named("por"), "Álamo AC3 2.0", true),

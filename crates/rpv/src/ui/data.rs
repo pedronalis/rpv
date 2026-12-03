@@ -160,6 +160,7 @@ pub struct UiData {
     pub paused: bool,
     pub clock: ClockTime,
     pub fullscreen: bool,
+    pub maximized: bool,
     /// Audio streams for the tracks panel and the audio notice.
     pub audio: Vec<TrackItem>,
     /// Subtitle streams and the closing "Sem legenda" entry.
