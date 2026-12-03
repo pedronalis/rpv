@@ -81,6 +81,7 @@ pub(super) struct Video {
     restarted: bool,
     last_pts: Option<i64>,
     discard_through: Option<i64>,
+    seek_discard_before: Option<f64>,
     buffered: VecDeque<Frame>,
     waiting_keyframe: bool,
     /// Packets re-sent by recovery restarts.
@@ -223,6 +224,7 @@ impl Video {
             restart_packets: 0,
             last_pts: None,
             discard_through: None,
+            seek_discard_before: None,
             buffered: VecDeque::new(),
             waiting_keyframe: false,
         };
@@ -446,12 +448,21 @@ impl Video {
         self.replay_previous = 0;
         self.key_pts = None;
     }
+    pub(super) fn set_seek_discard_before(&mut self, cutoff: Option<f64>) {
+        self.seek_discard_before = cutoff;
+    }
     pub fn send(&mut self, p: &Packet) -> Result<()> {
         if self.waiting_keyframe {
             if !p.keyframe {
                 return Ok(());
             }
             self.waiting_keyframe = false;
+        }
+        if let Some(cutoff) = self.seek_discard_before
+            && p.pts.is_some_and(|pts| seconds(pts, self.info.time_base) < cutoff)
+            && is_disposable_packet(&self.info, p)
+        {
+            return Ok(());
         }
         if self.can_fallback() {
             self.remember(p);
@@ -546,6 +557,7 @@ impl Video {
         self.waiting_keyframe = false;
         self.last_pts = None;
         self.discard_through = None;
+        self.seek_discard_before = None;
         match &mut self.inner {
             Decoder::Cpu(d) => d.flush(),
             Decoder::Gpu(d) => d.flush(),
@@ -654,3 +666,208 @@ mod tests {
 #[cfg(test)]
 #[path = "playback_video_oracle.rs"]
 mod oracle;
+
+fn nal_prefix_size(info: &StreamInfo) -> Option<usize> {
+    match info.codec {
+        Codec::H264 if info.extradata.first() == Some(&1) && info.extradata.len() >= 5 => {
+            Some((info.extradata[4] & 3) as usize + 1)
+        }
+        Codec::Hevc if info.extradata.first() == Some(&1) && info.extradata.len() >= 22 => {
+            Some((info.extradata[21] & 3) as usize + 1)
+        }
+        _ => None,
+    }
+}
+
+fn check_disposable_nal(codec: &Codec, nal: &[u8], saw_vcl: &mut bool) -> bool {
+    match codec {
+        Codec::Hevc => {
+            if nal.len() < 2 || (nal[0] & 0x80) != 0 {
+                return false;
+            }
+            let ty = (nal[0] >> 1) & 0x3F;
+            match ty {
+                0 | 2 | 4 | 6 | 8 => {
+                    *saw_vcl = true;
+                    true
+                }
+                35 | 38 | 39 | 40 => true,
+                _ => false,
+            }
+        }
+        Codec::H264 => {
+            if nal.is_empty() || (nal[0] & 0x80) != 0 {
+                return false;
+            }
+            let nri = (nal[0] >> 5) & 3;
+            let ty = nal[0] & 0x1F;
+            match (nri, ty) {
+                (0, 1) => {
+                    *saw_vcl = true;
+                    true
+                }
+                (_, 6 | 9 | 12) => true,
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+fn find_annexb_start(data: &[u8], from: usize) -> Option<(usize, usize)> {
+    let mut i = from;
+    while i + 2 < data.len() {
+        if i + 3 < data.len() && data[i..i + 4] == [0, 0, 0, 1] {
+            return Some((i, 4));
+        }
+        if data[i..i + 3] == [0, 0, 1] {
+            return Some((i, 3));
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Returns `true` only when `p` is guaranteed to be a non-reference packet whose skipping cannot
+/// affect any later reference picture or parameter set in the GOP.
+fn is_disposable_packet(info: &StreamInfo, p: &Packet) -> bool {
+    if p.keyframe || p.data.is_empty() || !matches!(info.codec, Codec::Hevc | Codec::H264) {
+        return false;
+    }
+    let mut saw_vcl = false;
+    if let Some(len_size) = nal_prefix_size(info) {
+        let mut pos = 0usize;
+        while pos < p.data.len() {
+            if pos + len_size > p.data.len() {
+                return false;
+            }
+            let mut n = 0usize;
+            for &b in &p.data[pos..pos + len_size] {
+                n = (n << 8) | usize::from(b);
+            }
+            pos += len_size;
+            if n == 0 || pos + n > p.data.len() {
+                return false;
+            }
+            if !check_disposable_nal(&info.codec, &p.data[pos..pos + n], &mut saw_vcl) {
+                return false;
+            }
+            pos += n;
+        }
+        return saw_vcl;
+    }
+    let Some((first_at, first_sc)) = find_annexb_start(&p.data, 0) else {
+        return false;
+    };
+    if p.data[..first_at].iter().any(|&b| b != 0) {
+        return false;
+    }
+    let mut cursor = first_at + first_sc;
+    loop {
+        if let Some((next_at, next_sc)) = find_annexb_start(&p.data, cursor) {
+            if !check_disposable_nal(&info.codec, &p.data[cursor..next_at], &mut saw_vcl) {
+                return false;
+            }
+            cursor = next_at + next_sc;
+        } else {
+            if !check_disposable_nal(&info.codec, &p.data[cursor..], &mut saw_vcl) {
+                return false;
+            }
+            return saw_vcl;
+        }
+    }
+}
+
+#[cfg(test)]
+mod seek_skip_tests {
+    use super::*;
+
+    fn stream(codec: Codec, extradata: Vec<u8>) -> StreamInfo {
+        StreamInfo {
+            index: 0,
+            kind: StreamKind::Video,
+            codec,
+            time_base: Rational { num: 1, den: 1000 },
+            language: None,
+            title: None,
+            default: false,
+            forced: false,
+            extradata,
+            width: 1920,
+            height: 1080,
+            sample_rate: 0,
+            channels: 0,
+        }
+    }
+
+    fn pkt(data: Vec<u8>, keyframe: bool) -> Packet {
+        Packet {
+            stream: 0,
+            pts: Some(100),
+            dts: Some(100),
+            duration: Some(41),
+            keyframe,
+            data,
+        }
+    }
+
+    fn len4_pack(nals: &[&[u8]]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for nal in nals {
+            out.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+            out.extend_from_slice(nal);
+        }
+        out
+    }
+
+    #[test]
+    fn hvcc_and_annexb_disposable_nals_are_classified_strictly() {
+        let mut hvcc_extra = vec![0u8; 23];
+        hvcc_extra[0] = 1;
+        hvcc_extra[21] = 3; // 4-byte length prefix
+        let hevc = stream(Codec::Hevc, hvcc_extra);
+        // TRAIL_N (type 0 => byte0 = 0x00) + AUD (type 35 => 0x46) -> disposable
+        let disp_b = len4_pack(&[&[0x46, 0x01, 0x50], &[0x00, 0x01, 0xAA, 0xBB]]);
+        assert!(is_disposable_packet(&hevc, &pkt(disp_b.clone(), false)));
+        // Keyframe flag always keeps
+        assert!(!is_disposable_packet(&hevc, &pkt(disp_b, true)));
+        // TRAIL_R (type 1 => byte0 = 0x02) -> reference, must keep
+        let ref_p = len4_pack(&[&[0x02, 0x01, 0xAA]]);
+        assert!(!is_disposable_packet(&hevc, &pkt(ref_p, false)));
+        // SPS (type 33 => byte0 = 0x42) mixed with TRAIL_N -> must keep
+        let sps_mix = len4_pack(&[&[0x42, 0x01, 0x01], &[0x00, 0x01, 0xAA]]);
+        assert!(!is_disposable_packet(&hevc, &pkt(sps_mix, false)));
+        // Truncated length prefix -> must keep
+        assert!(!is_disposable_packet(&hevc, &pkt(vec![0, 0, 0, 10, 0, 1], false)));
+
+        // Annex-B HEVC
+        let hevc_annexb = stream(Codec::Hevc, Vec::new());
+        let annexb_disp = vec![0, 0, 0, 1, 0x0C, 0x01, 0x99]; // type 6 (RADL_N)
+        assert!(is_disposable_packet(&hevc_annexb, &pkt(annexb_disp, false)));
+        let annexb_sei_only = vec![0, 0, 1, 0x4E, 0x01, 0x05]; // prefix SEI without VCL
+        assert!(!is_disposable_packet(&hevc_annexb, &pkt(annexb_sei_only, false)));
+    }
+
+    #[test]
+    fn avcc_and_annexb_h264_nals_keep_references_and_skip_non_ref_b_slices() {
+        let h264_avcc = stream(Codec::H264, vec![1, 100, 0, 41, 0xFF]); // 4-byte length prefix
+        let disp = len4_pack(&[&[0x09, 0x10], &[0x01, 0x9A, 0x22]]); // AUD + nri=0 slice
+        assert!(is_disposable_packet(&h264_avcc, &pkt(disp, false)));
+        // nri=1 slice -> reference
+        let ref_slice = len4_pack(&[&[0x21, 0x9A, 0x22]]);
+        assert!(!is_disposable_packet(&h264_avcc, &pkt(ref_slice, false)));
+        // IDR (type 5) or SPS (type 7) -> keep
+        let idr = len4_pack(&[&[0x65, 0x88]]);
+        assert!(!is_disposable_packet(&h264_avcc, &pkt(idr, false)));
+
+        let h264_annexb = stream(Codec::H264, Vec::new());
+        assert!(is_disposable_packet(
+            &h264_annexb,
+            &pkt(vec![0, 0, 0, 1, 0x01, 0x77], false)
+        ));
+        assert!(!is_disposable_packet(
+            &h264_annexb,
+            &pkt(vec![0, 0, 1, 0x41, 0x77], false)
+        ));
+    }
+}
