@@ -31,18 +31,18 @@
 
 ## Pacote 2 — RIFE `Completa` (skip de duplicatas/cortes, fim do NVOF, podas de 128 canais e shader tuning)
 
-- [ ] **2.1 Reutilizar fluxo / pular síntese em quadros duplicados e queda limpa em cortes de cena** na fila de interpolação RIFE.
-- [ ] **2.2 Remover dependência de NVOF no fluxo da RIFE** mantendo detecção e qualidade em compute shaders próprios.
-- [ ] **2.3 Podar ativações/convoluções mortas da arquitetura 128-ch e otimizar passes de entrada/saída (`f16` / amostragem linear)**.
-- [ ] **2.4 Verificação em Hyprland isolado** (tempo de quadro RIFE, fluidez em anime 24p/12p, 0 regressão visual) e atualização do marco.
+- [x] **2.1 Reutilizar fluxo / pular síntese em quadros duplicados e queda limpa em cortes de cena** na fila de interpolação RIFE (`4b60421`; cel-holds 12fps pulam síntese redundante sem corte falso, `pace_late=0`).
+- [x] **2.2 Remover dependência de NVOF no fluxo da RIFE** mantendo detecção e qualidade em compute shaders próprios (`2eb6b20`: `pair_diff` GPU OK em 3.07s).
+- [x] **2.3 Podar ativações/convoluções mortas da arquitetura 128-ch e otimizar passes de entrada/saída (`f16` / amostragem linear)** (`8ffa391`: cache `wt` em shared memory + `wgsl_px` residual + tile `diff_tile` e leitura direta bloco 4 no `final_wgsl`).
+- [x] **2.4 Verificação em Hyprland isolado** (RIFE 1280×720 em `Bokurano 18`, 160 passos, `cached=false`: `5.11–5.15 ms -> 3.22–3.23 ms`, `-37%`, `pace_late=0`; 10/10 pares `.yuv` não precedidos de duplicata idênticos bit a bit, `0/1023`, `PSNR=inf`) e atualização do marco.
 
 ---
 
 ## Pacote 3 — Decodificação Vulkan Video assíncrona e seek leve
 
-- [ ] **3.1 Anel assíncrono no `rpv-vkvideo` (`hevc_decoder` / `video_session`)** removendo esperas síncronas quadro a quadro.
-- [ ] **3.2 Pular quadros não-referenciados (B-frames descartáveis) durante seek** sem alterar a semântica de quadro exato ao parar.
-- [ ] **3.3 Benchmark de decodificação + seek em Hyprland isolado.**
+- [x] **3.1 Anel assíncrono no `rpv-vkvideo` (`hevc_decoder` / `video_session`)** removendo esperas síncronas quadro a quadro (anel de 4 slots; `recovery_policy_tests` 8/8 GPU OK em 2.82s).
+- [x] **3.2 Pular quadros não-referenciados (B-frames descartáveis) durante seek** sem alterar a semântica de quadro exato ao parar (`seek_skip_tests` + `seek_parity_tests` OK; 0/255 diff em `hwdec=no` e `hwdec=auto`).
+- [x] **3.3 Benchmark de decodificação + seek em Hyprland isolado** (`Mushoku Tensei E02` GOP longo `10.218 s` @ `225.325s`: `0.599 s -> 0.483 s`, `-19.4%`, `max_diff=0/255` e `changed=0` nas 3 iterações).
 
 ---
 
