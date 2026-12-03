@@ -143,6 +143,51 @@ fn pair(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_
  }
 }
 
+var<workgroup> hist_a: array<atomic<u32>, 16>;
+var<workgroup> hist_b: array<atomic<u32>, 16>;
+
+// Pair luma difference without optical flow (`rife2x` cut and duplicate classification).
+@compute @workgroup_size(8, 8)
+fn pair_diff(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+ if (li == 0u) {
+  atomicStore(&block, 0u);
+  atomicStore(&counted, 0u);
+ }
+ if (li < 16u) {
+  atomicStore(&hist_a[li], 0u);
+  atomicStore(&hist_b[li], 0u);
+ }
+ workgroupBarrier();
+ let step = pc.scale * pc.grid;
+ let cols = (pc.w + step - 1u) / step;
+ let rows = (pc.h + step - 1u) / step;
+ if (id.x < cols && id.y < rows) {
+  let p = (vec2<f32>(id.xy) + 0.5) * f32(pc.grid);
+  let s = vec2<i32>(min(vec2<u32>(p * f32(pc.scale)), vec2<u32>(pc.w - 1u, pc.h - 1u)));
+  let la = luma_at(s);
+  let lb = textureLoad(b_y, s, 0).x;
+  atomicAdd(&counted, 1u);
+  atomicAdd(&hist_a[min(u32(la * 16.0), 15u)], 1u);
+  atomicAdd(&hist_b[min(u32(lb * 16.0), 15u)], 1u);
+  let d = u32(round(abs(la - lb) * 1020.0));
+  atomicAdd(&block, d);
+ }
+ workgroupBarrier();
+ if (li < 16u) {
+  let ha = atomicLoad(&hist_a[li]);
+  if (ha > 0u) { atomicAdd(&stats[8u + li], ha); }
+  let hb = atomicLoad(&hist_b[li]);
+  if (hb > 0u) { atomicAdd(&stats[24u + li], hb); }
+ }
+ if (li == 0u) {
+  let n = max(atomicLoad(&counted), 1u);
+  let sum = atomicLoad(&block);
+  atomicMax(&stats[4], sum / n);
+  atomicAdd(&stats[3], sum);
+  atomicAdd(&stats[5], n);
+ }
+}
+
 // Lanczos-4: an 8-tap windowed sinc, nearly flat to 0.8 Nyquist so sharpness does not pulse with the fraction.
 fn lanczos(x: f32) -> f32 {
  let ax = abs(x);

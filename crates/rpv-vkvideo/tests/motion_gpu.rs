@@ -2549,3 +2549,49 @@ fn synth_canvas_camera_matches_direct_lanczos_and_letterbox() {
         d.destroy_command_pool(pool, None);
     }
 }
+
+#[test]
+#[ignore = "GPU compute diff test; run under the GPU guard"]
+fn pair_diff_classifies_duplicate_pan_and_cut_without_nvof() {
+    let ctx = Arc::new(DeviceContext::headless().unwrap());
+    let (w, h) = (320usize, 180usize);
+    let mut motion = Motion::new_diff_only(&ctx, w as u32, h as u32).unwrap();
+    assert!(!motion.has_flow());
+
+    let pattern = |shift: f64| {
+        picture(
+            w,
+            h,
+            false,
+            0,
+            &|x, y| smooth_noise(x as f64 - shift, y as f64),
+            &|_, _, _| 128.0,
+        )
+    };
+    let cut_frame = picture(
+        w,
+        h,
+        false,
+        0,
+        &|x, y| 210.0 - 0.15 * smooth_noise(x as f64, y as f64),
+        &|_, _, _| 128.0,
+    );
+
+    let f0 = motion.upload(&pattern(0.0)).unwrap();
+    let f0_dup = motion.upload(&pattern(0.0)).unwrap();
+    let f_pan = motion.upload(&pattern(3.0)).unwrap();
+    let f_cut = motion.upload(&cut_frame).unwrap();
+
+    let dup = motion.analyze(&f0, &f0_dup).unwrap();
+    assert_eq!(dup.stats.verdict(), PairVerdict::Duplicate, "{:?}", dup.stats);
+    assert!(dup.stats.diff_mean < 0.05, "{:?}", dup.stats);
+
+    let pan = motion.analyze(&f0, &f_pan).unwrap();
+    assert_eq!(pan.stats.verdict(), PairVerdict::Motion, "{:?}", pan.stats);
+    assert!(pan.stats.consistent > 0.7, "{:?}", pan.stats);
+
+    let cut = motion.analyze(&f0, &f_cut).unwrap();
+    assert_eq!(cut.stats.verdict(), PairVerdict::Cut, "{:?}", cut.stats);
+    assert!(cut.stats.diff_mean > 32.7, "{:?}", cut.stats);
+}
+
