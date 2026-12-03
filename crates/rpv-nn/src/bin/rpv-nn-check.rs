@@ -171,7 +171,8 @@ fn open_gpu() -> Res<Arc<Gpu>> {
         }
         let mut on12 = vk::PhysicalDeviceVulkan12Features::default()
             .shader_int8(int8)
-            .vulkan_memory_model(coop.enabled);
+            .vulkan_memory_model(coop.enabled)
+            .vulkan_memory_model_device_scope(coop.enabled);
         let mut on13 = vk::PhysicalDeviceVulkan13Features::default()
             .shader_integer_dot_product(int8)
             .subgroup_size_control(coop.need_subgroup_size_control);

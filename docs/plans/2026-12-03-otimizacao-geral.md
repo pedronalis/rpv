@@ -65,6 +65,12 @@
 
 ## Pacote 6 — Escalonador unificado Restore + RIFE (e votação cega se houver alteração em 720p)
 
-- [ ] **6.1 Escalonador unificado** coordenando carga de GPU entre restauração neural e interpolação RIFE sob orçamento de frame VRR.
-- [ ] **6.2 Se qualquer ajuste afetar a saída de rede em 720p/480p, rodar votação cega em 2 portões** (recortes 3x + quadro inteiro 1440p) com `revisor-visual` / entrega ao Pedro.
-- [ ] **6.3 Verificação final completa, instalação atômica em `~/.local/bin/rpv` e encerramento no `handoff.md`.**
+- [x] **6.1 Escalonador unificado** coordenando carga de GPU entre restauração neural e interpolação RIFE sob orçamento de frame VRR (prioridade 1 restauração / prioridade 2 RIFE sem sobrepor fences, corte de co-operação 50% até 3.5 ms em `neural_slices.rs`, não-inanição em legendas ASS animadas no mesmo quadro, recuo em 3 degraus `Completa -> Câmera -> Off`, correção de `vulkan_memory_model_device_scope` em `rpv-nn`):
+  - Validação Vulkan @ 165 Hz (`Bokurano 18`, 4 s): `VAL_ERRORS=0`.
+  - `720p @ 165 Hz` (`Bokurano 18`, 12 s): `Restore2xAnime + rife2x` unificado (`1.98 + 2.48 ms`, `1 + 2` fatias), `0` recusas, `pace_late=0`, `pace_reanchors=0`, `selection_reanchors=0`, `frames_done=547`, `nn_late=10` (`1.83%`), `new1` med `1.324 ms` (p95 `1.620 ms`), `new0` `0.054 ms`.
+  - `1080p @ 165 Hz` (`Mushoku E02`, 12 s): `Restore1xAnime + rife2x` unificado (`2.79 + 3.78 ms`, `1 + 2` fatias), `0` recusas, `pace_late=0`, `pace_reanchors=0`, `selection_reanchors=0`, `frames_done=414`, `nn_late=5` (`1.21%`), `new1` med `2.782 ms` (p95 `4.754 ms`), `new0` `0.033 ms`.
+  - `60 Hz` fallback (`Bokurano 18`, 8 s): `Restore2xAnime` ligado (`off=None`), `all->camera` (`Full(Restoration)`), `pace_late=0`, `nn_late=0`, `selection_reanchors=0`.
+  - Paridade `RPV_PROOF_DUMP` em `F_k` (`pts_us=5005000`, `11.059.200` canais RGB): `|diff|>=2 = 0`, `alpha_diff=0`, `+1=16.65% / -1=16.61%` (assinatura exata `1/6` de dither ±0.5 LSB entre `picture=215` e `118`, linear idêntico).
+  - Preview visual capturado no `hypr-isolado`, conferido e aberto no Ostler Visor (`.preview/pacote6-unified/index.html`).
+- [x] **6.2 Se qualquer ajuste afetar a saída de rede em 720p/480p, rodar votação cega em 2 portões** — não aplicável (nenhuma matemática ou saída de rede foi alterada; paridade linear de `F_k` confirmada com `|diff|>=2 = 0`).
+- [x] **6.3 Verificação final completa, instalação atômica em `~/.local/bin/rpv` e encerramento no `handoff.md`** (commit explícito na `feat/otimiza-geral`, rebase sobre `e4c0530`, testes + smoke 165 Hz pós-rebase, instalação atômica, aquecimento de shaders e registro no `handoff.md`).

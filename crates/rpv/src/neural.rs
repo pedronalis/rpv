@@ -367,6 +367,25 @@ pub fn rife2x_beside(restoration: Option<bool>) -> Beside {
         Some(false) => Beside::Go,
     }
 }
+/// Coordinated "rife2x" beside restoration: allows both when `co_fits == Some(true)`, waits while
+/// unknown (`None`), and yields to restoration (`Off`) when `Some(false)`.
+pub fn rife2x_beside_unified(restoration: Option<bool>, co_fits: Option<bool>) -> Beside {
+    match restoration {
+        None => Beside::Wait,
+        Some(false) => Beside::Go,
+        Some(true) => match co_fits {
+            None => Beside::Wait,
+            Some(true) => Beside::Go,
+            Some(false) => Beside::Off,
+        },
+    }
+}
+/// Enables unified restoration + RIFE scheduling (default `true`; set `RPV_UNIFIED_CO=0` for
+/// isolated solo/fallback A/B proofs).
+pub fn unified_co_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var_os("RPV_UNIFIED_CO").is_some_and(|v| v == "0"))
+}
 /// The paired plan as the scope sees it: a `held` plan is ready only when the restoration
 /// decision leaves room for it (one kept from the previous file waits for this file's decision).
 pub fn paired_plan(held: bool, refused: bool, beside: Beside) -> PairedPlan {
@@ -1751,5 +1770,16 @@ mod effective_tests {
         assert!(vram_has_room(Some(300 << 20), 0, MIN_NEURAL_PLAN_BYTES));
         assert!(!vram_has_room(Some(200 << 20), 0, MIN_NEURAL_PLAN_BYTES));
         assert!(vram_has_room(Some(200 << 20), 100 << 20, MIN_NEURAL_PLAN_BYTES));
+    }
+
+    #[test]
+    fn rife2x_beside_unified_respects_restoration_and_fit() {
+        assert_eq!(rife2x_beside_unified(None, None), Beside::Wait);
+        assert_eq!(rife2x_beside_unified(None, Some(true)), Beside::Wait);
+        assert_eq!(rife2x_beside_unified(Some(false), None), Beside::Go);
+        assert_eq!(rife2x_beside_unified(Some(false), Some(false)), Beside::Go);
+        assert_eq!(rife2x_beside_unified(Some(true), None), Beside::Wait);
+        assert_eq!(rife2x_beside_unified(Some(true), Some(true)), Beside::Go);
+        assert_eq!(rife2x_beside_unified(Some(true), Some(false)), Beside::Off);
     }
 }

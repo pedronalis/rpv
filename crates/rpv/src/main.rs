@@ -2900,6 +2900,28 @@ impl App {
                         gpu.saved_picture_ids(),
                         gpu.neural_tracked_id(),
                     )
+                } else if self.interp.rife2x && gpu.image_quality_enabled() {
+                    let upcoming = media.upcoming().next();
+                    let next_id = upcoming.map(rpv::playback::Frame::identity);
+                    let running_this_pair = !held
+                        && kind == rpv::interp::Kind::Source
+                        && next_id.is_some_and(|n| {
+                            gpu.paired_running_pair() == Some((source.identity(), n))
+                        });
+                    if !held
+                        && kind == rpv::interp::Kind::Source
+                        && let Some(next_id) = next_id
+                        && let Some(inv) = gpu.paired_ready_for(source.identity(), next_id)
+                    {
+                        Some(rpv::interp::NextAhead::OwnedGpu {
+                            raw: inv.identity(),
+                            frame: rpv::playback::Frame::Gpu(inv),
+                        })
+                    } else if running_this_pair {
+                        None
+                    } else {
+                        upcoming.map(rpv::interp::NextAhead::Borrowed)
+                    }
                 } else {
                     media
                         .upcoming()

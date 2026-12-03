@@ -381,7 +381,8 @@ impl Gpu {
         let mut f12 = vk::PhysicalDeviceVulkan12Features::default()
             .timeline_semaphore(video_requirements.is_some())
             .shader_int8(quality_int8)
-            .vulkan_memory_model(quality_coop);
+            .vulkan_memory_model(quality_coop)
+            .vulkan_memory_model_device_scope(quality_coop);
         let mut vp9 = vk::PhysicalDeviceVideoDecodeVP9FeaturesKHR::default().video_decode_vp9(true);
         let mut unified = vk::PhysicalDeviceUnifiedImageLayoutsFeaturesKHR::default()
             .unified_image_layouts(true)

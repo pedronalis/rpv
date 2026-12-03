@@ -49,6 +49,7 @@ pub unsafe fn probe_coop_matrix_int8(
     unsafe { instance.get_physical_device_features2(pdev, &mut feats) };
     if f12.shader_int8 == 0
         || f12.vulkan_memory_model == 0
+        || f12.vulkan_memory_model_device_scope == 0
         || f13.shader_integer_dot_product == 0
         || f_coop.cooperative_matrix == 0
     {
