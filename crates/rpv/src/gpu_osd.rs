@@ -3,6 +3,7 @@ use super::*;
 pub(super) struct OsdGpu {
     device: ash::Device,
     buffer: Buffer,
+    mapped: *mut u32,
     set: vk::DescriptorSet,
     pool: vk::DescriptorPool,
     descriptor_layout: vk::DescriptorSetLayout,
@@ -129,6 +130,7 @@ impl OsdGpu {
         let mut owned = Self {
             device: device.clone(),
             buffer,
+            mapped: std::ptr::null_mut(),
             set: vk::DescriptorSet::null(),
             pool: vk::DescriptorPool::null(),
             descriptor_layout: vk::DescriptorSetLayout::null(),
@@ -211,6 +213,10 @@ impl Drop for OsdGpu {
             self.device.destroy_descriptor_pool(self.pool, None);
             self.device
                 .destroy_descriptor_set_layout(self.descriptor_layout, None);
+            if !self.mapped.is_null() {
+                self.device.unmap_memory(self.buffer.memory);
+                self.mapped = std::ptr::null_mut();
+            }
             self.device.destroy_buffer(self.buffer.handle, None);
             self.device.free_memory(self.buffer.memory, None);
         }
@@ -265,14 +271,18 @@ impl Gpu {
         }
         let started = std::time::Instant::now();
         unsafe {
-            let mapped = self.device.map_memory(
-                osd.buffer.memory,
-                0,
-                osd.buffer.size,
-                vk::MemoryMapFlags::empty(),
-            )?;
-            std::ptr::copy_nonoverlapping(words.as_ptr(), mapped.cast::<u32>(), words.len());
-            self.device.unmap_memory(osd.buffer.memory);
+            if osd.mapped.is_null() {
+                osd.mapped = self
+                    .device
+                    .map_memory(
+                        osd.buffer.memory,
+                        0,
+                        osd.buffer.size,
+                        vk::MemoryMapFlags::empty(),
+                    )?
+                    .cast::<u32>();
+            }
+            std::ptr::copy_nonoverlapping(words.as_ptr(), osd.mapped, words.len());
         }
         osd.count = words[1];
         osd.loaded = true;

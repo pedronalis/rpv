@@ -368,6 +368,21 @@ struct App {
     hits: Vec<rpv::ui::HitRect>,
     /// Name, episode total and chapters of the open file, read once per file.
     ui_file: Option<UiFile>,
+    /// Throttled info-panel snapshot (`4 Hz` during steady playback) to avoid rebuilding the
+    /// overlay key and re-packing strings at 165 Hz.
+    info_panel: Option<(
+        std::time::Instant,
+        (
+            bool,
+            rpv::ui::UiLang,
+            (u32, u32),
+            Option<rpv::ui::Msg>,
+            bool,
+            Option<u32>,
+            Option<u32>,
+        ),
+        rpv::ui::data::Pipeline,
+    )>,
     /// Touchpad scrolling not yet worth a volume step.
     wheel_pixels: f64,
     /// Frame rate of the pictures shown, for the information panel.
@@ -791,6 +806,7 @@ impl App {
         self.selection_clock.reset();
         self.pace.reset();
         self.interp.reset();
+        self.info_panel = None;
         if let Some(p) = &mut self.playback {
             let time = time.max(0.0);
             if let Err(e) = p.seek(time) {
@@ -1377,6 +1393,7 @@ impl App {
         self.font_families = None;
         self.overlay_key.clear();
         self.ui_file = None;
+        self.info_panel = None;
         self.rate = Default::default();
         self.last_picture = None;
         p.start_buffering().map_err(e)?;
@@ -2265,25 +2282,53 @@ impl App {
                             self.settings.preferences(),
                         )
                     });
-                    let facts = (self.ui.panel == rpv::ui::Panel::Info).then(|| {
-                        media_facts(
-                            file,
-                            media,
-                            source,
-                            self.rate.rate(),
-                            rpv::ui::data::ScreenFacts {
-                                width: screen.width,
-                                height: screen.height,
-                                refresh_hz: gpu
-                                    .known_refresh_ns()
-                                    .map(|ns| (1e11 / ns as f64).round() / 100.0),
-                                hdr: gpu.output_hdr(),
-                                missed: gpu.missed.count(),
-                                pace: self.pace_screen,
-                                interp: self.interp.label(gpu.image_quality_enabled()),
-                            },
-                        )
-                    });
+                    let info_pipeline = if self.ui.panel == rpv::ui::Panel::Info {
+                        let interp = self.interp.label(gpu.image_quality_enabled());
+                        let sig = (
+                            self.paused,
+                            self.ui_lang,
+                            (screen.width, screen.height),
+                            interp,
+                            gpu.output_hdr(),
+                            media.audio_index,
+                            media.subtitle_index,
+                        );
+                        let fresh = self.info_panel.as_ref().is_some_and(|(at, prev, _)| {
+                            *prev == sig
+                                && now.saturating_duration_since(*at)
+                                    < std::time::Duration::from_millis(250)
+                        });
+                        if !fresh {
+                            let facts = media_facts(
+                                file,
+                                media,
+                                source,
+                                self.rate.rate(),
+                                rpv::ui::data::ScreenFacts {
+                                    width: screen.width,
+                                    height: screen.height,
+                                    refresh_hz: gpu
+                                        .known_refresh_ns()
+                                        .map(|ns| (1e11 / ns as f64).round() / 100.0),
+                                    hdr: gpu.output_hdr(),
+                                    missed: gpu.missed.count(),
+                                    pace: self.pace_screen,
+                                    interp,
+                                },
+                            );
+                            let built = rpv::ui::data::pipeline(
+                                &facts,
+                                &self.stats,
+                                self.paused,
+                                self.ui_lang,
+                            );
+                            self.info_panel = Some((now, sig, built));
+                        }
+                        self.info_panel.as_ref().map(|(_, _, p)| p.clone())
+                    } else {
+                        self.info_panel = None;
+                        None
+                    };
                     let settings = (self.ui.panel == rpv::ui::Panel::Settings).then(|| {
                         rpv::ui::SettingsView {
                             full_refused: gpu.full_motion_refused(),
@@ -2315,9 +2360,7 @@ impl App {
                         &self.hits,
                         file,
                         media,
-                        facts.as_ref().map(|f| {
-                            rpv::ui::data::pipeline(f, &self.stats, self.paused, self.ui_lang)
-                        }),
+                        info_pipeline,
                         position,
                         (screen.width, screen.height),
                         (now, self.paused),
@@ -3667,6 +3710,7 @@ fn main() -> ExitCode {
         ui: Default::default(),
         hits: Vec::new(),
         ui_file: None,
+        info_panel: None,
         wheel_pixels: 0.0,
         rate: Default::default(),
         last_picture: None,
