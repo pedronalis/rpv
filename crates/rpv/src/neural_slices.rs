@@ -771,8 +771,16 @@ pub struct Pick {
     pub late_pair: bool,
 }
 
+/// How an upcoming frame relates to the picture right before it (`frame_2x` analysis).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PairKind {
+    Motion,
+    Duplicate,
+    Cut,
+}
+
 /// A run to start: push file frame `id` into RIFE, with `cut` (no pair) when the run before was not
-/// for the frame right before `id`.
+/// for the frame right before `id`, or across a scene cut.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Start {
     pub id: u64,
@@ -830,6 +838,7 @@ pub struct PairedScheduler {
     ran: std::collections::VecDeque<u64>,
     shown: Option<u64>,
     ahead: [Option<u64>; 2],
+    ahead_kind: [Option<PairKind>; 2],
     /// The frames seen on screen or ahead, in order (the newest few).
     order: std::collections::VecDeque<u64>,
     last_begun: Option<u64>,
@@ -864,6 +873,7 @@ impl PairedScheduler {
             ran: Default::default(),
             shown: None,
             ahead: [None; 2],
+            ahead_kind: [None; 2],
             order: Default::default(),
             last_begun: None,
             late_pairs: 0,
@@ -905,18 +915,69 @@ impl PairedScheduler {
         }
         let run = self.run.take()?;
         remember(&mut self.ran, run.id);
-        run.pair.then(|| {
+        let ready = run.pair.then(|| {
             remember(&mut self.ready, (run.before, run.id));
             Ready {
                 before: run.before,
                 id: run.id,
             }
-        })
+        });
+        self.skip_duplicates();
+        ready
+    }
+    /// Skips upcoming frames known to duplicate the picture already stored in RIFE's previous
+    /// slot, updating `last_begun` so the next distinct frame pairs cleanly without a false `cut`.
+    fn skip_duplicates(&mut self) {
+        if self.run.is_some() {
+            return;
+        }
+        let Some(mut before) = self.shown else {
+            return;
+        };
+        for (id, kind) in self.ahead.into_iter().zip(self.ahead_kind) {
+            let Some(id) = id else { break };
+            if !self.ran.contains(&id) {
+                if kind == Some(PairKind::Duplicate)
+                    && self.last_begun == Some(before)
+                    && self.ran.contains(&before)
+                {
+                    remember(&mut self.ran, id);
+                    self.last_begun = Some(id);
+                } else {
+                    break;
+                }
+            }
+            before = id;
+        }
+    }
+    /// Same as [`Self::frame`], with known pair classifications for `ahead`.
+    pub fn frame_kinds(
+        &mut self,
+        frame: u64,
+        ahead: [Option<u64>; 2],
+        ahead_kind: [Option<PairKind>; 2],
+        invented: bool,
+        paused: bool,
+    ) -> Pick {
+        self.ahead_kind = ahead_kind;
+        let pick = self.frame_inner(frame, ahead, invented, paused);
+        self.skip_duplicates();
+        pick
     }
     /// What frame `frame`, being drawn now, adopts. `ahead`: the two decoded frames after it, in
     /// order. `invented`: the picture rule wants the picture between `frame` and the next one at this
     /// instant (never for a cut, a duplicate or a held frame). A paused refresh is never counted.
     pub fn frame(
+        &mut self,
+        frame: u64,
+        ahead: [Option<u64>; 2],
+        invented: bool,
+        paused: bool,
+    ) -> Pick {
+        self.ahead_kind = [None; 2];
+        self.frame_inner(frame, ahead, invented, paused)
+    }
+    fn frame_inner(
         &mut self,
         frame: u64,
         ahead: [Option<u64>; 2],
@@ -970,11 +1031,12 @@ impl PairedScheduler {
             return None;
         }
         let mut before = self.shown?;
-        for id in self.ahead.into_iter().flatten() {
+        for (id, kind) in self.ahead.into_iter().zip(self.ahead_kind) {
+            let Some(id) = id else { continue };
             if !self.ran.contains(&id) {
                 return Some(Start {
                     id,
-                    cut: self.last_begun != Some(before),
+                    cut: self.last_begun != Some(before) || kind == Some(PairKind::Cut),
                     before,
                 });
             }
@@ -3555,5 +3617,58 @@ mod paired_tests {
         );
         assert!(s.tracks(11));
         assert_eq!(s.counts(), (1, 0));
+    }
+
+    #[test]
+    fn paired_skips_duplicate_and_continues_pair_without_cut() {
+        let mut s = PairedScheduler::with_budget(100.0, 100.0);
+        s.frame(10, [Some(11), Some(12)], false, false);
+        let first = s.wants().unwrap();
+        assert_eq!(first, Start { id: 11, cut: true, before: 10 });
+        s.begin(first, 1, &[1.0], 0..1, false);
+        s.step(false);
+        assert!(s.completed().is_none());
+        // Duplicate 12 follows completed 11: 12 is skipped while 13 pairs with before = 12, cut = false.
+        s.frame_kinds(
+            11,
+            [Some(12), Some(13)],
+            [Some(PairKind::Duplicate), Some(PairKind::Motion)],
+            false,
+            false,
+        );
+        let next = s.wants().unwrap();
+        assert_eq!(
+            next,
+            Start {
+                id: 13,
+                cut: false,
+                before: 12,
+            }
+        );
+    }
+
+    #[test]
+    fn paired_starts_cut_without_running_pair_after_scene_cut() {
+        let mut s = PairedScheduler::with_budget(100.0, 100.0);
+        s.frame(10, [Some(11), Some(12)], false, false);
+        let first = s.wants().unwrap();
+        s.begin(first, 1, &[1.0], 0..1, false);
+        s.step(false);
+        assert!(s.completed().is_none());
+        s.frame_kinds(
+            11,
+            [Some(12), Some(13)],
+            [Some(PairKind::Cut), Some(PairKind::Motion)],
+            false,
+            false,
+        );
+        assert_eq!(
+            s.wants().unwrap(),
+            Start {
+                id: 12,
+                cut: true,
+                before: 11,
+            }
+        );
     }
 }

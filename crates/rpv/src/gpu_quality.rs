@@ -330,11 +330,14 @@ impl rpv::interp::Invented for Paired {
         &mut self,
         on_screen: u64,
         ahead: [Option<u64>; 2],
+        ahead_kind: [Option<neural_slices::PairKind>; 2],
         invented: bool,
         paused: bool,
     ) -> Option<rpv_vkvideo::GpuFrame> {
         let frame = self.frames.shown(on_screen, ahead);
-        let pick = self.scheduler.frame(on_screen, ahead, invented, paused);
+        let pick = self
+            .scheduler
+            .frame_kinds(on_screen, ahead, ahead_kind, invented, paused);
         frame.filter(|_| pick.adopt == neural_slices::Adopt::Invented)
     }
 }
