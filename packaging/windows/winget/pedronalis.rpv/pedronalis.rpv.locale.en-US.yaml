@@ -1,7 +1,7 @@
-# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.28.0.schema.json
 
 PackageIdentifier: pedronalis.rpv
-PackageVersion: 2026.12.3
+PackageVersion: "2026.12.3"
 PackageLocale: en-US
 Publisher: Pedro Guina Saltareli
 PublisherUrl: https://github.com/pedronalis
@@ -29,4 +29,4 @@ Tags:
   - frame-interpolation
 ReleaseNotesUrl: https://github.com/pedronalis/rpv/releases/tag/v2026.12.3
 ManifestType: defaultLocale
-ManifestVersion: 1.6.0
+ManifestVersion: 1.28.0
