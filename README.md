@@ -32,8 +32,8 @@ https://github.com/user-attachments/assets/54205dc0-38c2-45b1-9b82-9be3327b5637
 
 ## What it does
 
-- **Plays nearly everything, with no FFmpeg.** Every container and codec has its own decoder, written in Rust: MKV, WebM, MP4, AVI, TS, VOB, WMV, FLV and Ogg; H.264, HEVC, AV1, VP9, MPEG-2, DivX/Xvid and more; AAC, AC-3, DTS, TrueHD, FLAC, Opus and more.
-- **Decodes on the graphics card.** H.264, HEVC, AV1 and VP9 go through Vulkan Video; whatever the card can't do falls back to rpv's own software decoders.
+- **Plays nearly everything, with no FFmpeg.** Native Rust demuxers and decoders handle modern and legacy containers, video, and audio without bundling FFmpeg.
+- **Decodes on the graphics card.** Uses Vulkan Video hardware decoding when available, falling back automatically to rpv's own software decoders.
 - **Restores anime.** Its own neural networks remove blocks, banding and ringing from compressed episodes, keep the grain, and can redraw the picture at twice the size.
 - **Smooth pans without warped drawings.** The Camera motion mode moves only what follows the camera between frames; the drawings still change at their own time.
 - **Subtitles drawn by rpv.** ASS/SSA with their styles, SRT, WebVTT, PGS, VobSub and DVB.
