@@ -1,0 +1,54 @@
+name: Bug report
+description: Report a playback, GPU restoration, motion, or UI issue in rpv.
+title: "[bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue. Please include the details from the **Info overlay (`I`)** when possible so we can reproduce it quickly.
+  - type: input
+    id: version
+    attributes:
+      label: rpv version / release
+      description: Shown in Settings -> Playback -> Version (or the installer/AppImage filename).
+      placeholder: v2026.12.3
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - Windows 11
+        - Windows 10
+        - Linux (AppImage)
+        - Linux (built from source)
+    validations:
+      required: true
+  - type: input
+    id: gpu
+    attributes:
+      label: GPU model and Vulkan driver version
+      placeholder: e.g., NVIDIA RTX 3060 (566.36), AMD RX 6700 XT (Mesa 24.2), Intel Arc A750
+    validations:
+      required: true
+  - type: input
+    id: media
+    attributes:
+      label: Video container and codec
+      description: Container, video codec, bit depth, resolution, and subtitle format (if any).
+      placeholder: e.g., MKV, HEVC 10-bit 1080p, ASS subtitles
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the expected behavior and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Info overlay (`I`) or terminal log
+      description: Paste any status message from the Info overlay or stderr output.
+      render: text

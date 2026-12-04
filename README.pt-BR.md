@@ -14,7 +14,11 @@
   <a href="https://github.com/pedronalis/rpv/releases/latest/download/rpv-x86_64.AppImage"><img alt="Baixar para Linux" src="https://img.shields.io/badge/Linux-AppImage-ecb86e?style=for-the-badge&labelColor=0b0b0c"></a>
 </p>
 
-<p align="center"><img alt="Tela inicial do rpv" src="docs/readme/home-pt.png" width="860"></p>
+<p align="center"><img alt="Comparação antes e depois da restauração de anime 480p e 720p na placa de vídeo" src="docs/readme/before-after.png" width="900"></p>
+
+<p align="center"><a href="https://pedronalis.github.io/rpv/">Comparador interativo antes e depois em 1440p</a> · Capturas diretas da saída 1440p do rpv para demonstração.</p>
+
+<!-- TODO(publish): paste user-attachments/assets MP4 URL for camera-demo.mp4 here -->
 
 ## O que ele faz
 
@@ -25,6 +29,13 @@
 - **Legendas desenhadas pelo rpv.** ASS/SSA com os estilos, SRT, WebVTT, PGS, VobSub e DVB.
 - **Quatro idiomas.** English, Português, 简体中文 e 日本語, escolhidos no instalador e nas configurações.
 
+## Feito do zero, sem FFmpeg
+
+- **Demuxers e decodificadores próprios em Rust:** MKV, WebM, MP4, AVI, TS, VOB, WMV, FLV, Ogg; H.264 (incluindo Hi10p 10 bits), HEVC, AV1, VP9, MPEG-2, DivX/Xvid; AAC, AC-3, DTS, TrueHD, FLAC, Opus e outros.
+- **Decodificação em hardware via Vulkan Video:** H.264, HEVC, AV1 e VP9 passam pelo Vulkan Video (`ash`), com queda automática para os decodificadores próprios em Rust quando a placa não suporta.
+- **Pipeline neural próprio em WGSL/SPIR-V:** `Restore1xAnime` e `Restore2xAnime` rodam em pipeline linear `rgba16f` no Vulkan (com aceleração INT8 por matriz cooperativa quando disponível), dividindo o orçamento de quadro com a interpolação de movimento.
+- **Legendas e interface próprias:** renderizador próprio de ASS/SSA, SRT, WebVTT, PGS, VobSub e DVB direto em overlays na GPU.
+
 ## Requisitos
 
 - Windows 10 ou 11, 64 bits, ou Linux com glibc 2.35 ou mais novo (Ubuntu 22.04, Debian 12, Fedora 36 e posteriores).
@@ -32,7 +43,7 @@
 
 ## Instalar
 
-**Windows:** baixe o `rpv-setup.exe` e abra. Como o instalador não é assinado, o SmartScreen avisa na primeira vez: clique em **Mais informações** e depois em **Executar assim mesmo**.
+**Windows:** baixe o `rpv-setup.exe` e abra. Como o instalador ainda não é assinado, o SmartScreen avisa na primeira vez: clique em **Mais informações** e depois em **Executar assim mesmo**. Todos os lançamentos trazem `SHA256SUMS.txt` para conferência.
 
 <p align="center"><img alt="Instalador do rpv" src="docs/readme/setup-pt.png" width="560"></p>
 
@@ -82,4 +93,4 @@ Lista completa em [ROADMAP.md](ROADMAP.md#português).
 
 ## Licença e contribuições
 
-O `rpv` usa licença Source-Available ([LICENSE](LICENSE), Todos os Direitos Reservados): o código é aberto para leitura, uso pessoal das versões oficiais, compilação local e envio de Pull Requests, mas cópias, redistribuição ou versões derivadas dependem de autorização prévia por escrito. Relatos de erro e Pull Requests são bem-vindos conforme [CONTRIBUTING.md](CONTRIBUTING.md#português).
+O `rpv` usa licença **Source-Available** ([LICENSE](LICENSE), Todos os Direitos Reservados — gratuito para uso pessoal nas versões oficiais, não é licença open-source OSI): o código é visível para leitura, uso pessoal das versões oficiais, compilação local e envio de Pull Requests, enquanto cópias, redistribuição ou versões derivadas dependem de autorização prévia por escrito. Relatos de erro e Pull Requests são bem-vindos conforme [CONTRIBUTING.md](CONTRIBUTING.md#português).
