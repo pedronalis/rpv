@@ -323,7 +323,13 @@ flow = flow + {wt} * (fl{n} / {s}.0);
 /// Final pass at full size (`w` x `h`): flow and mask from the five blocks, the two warps, the blend, the static
 /// guard on the colour-pass pictures (3x3 maximum clipped at the picture edge) released where the flow moves
 /// (weight times `1 - s(m)`, `m` the longer of the two flow vectors at the pixel in pixels, `s` the 1..3 cubic
-/// step), and the conversion back to Y'CbCr coded / 255 (unclamped), one quad per pixel (`w` lane 0).
+/// step), the structure lock that no flow releases (FORMAT, "Final pass": strong 5x5 high-pass equal in both
+/// pictures, counted over 7x7 and gated by its balance against unmatched structure over 13x13), and the
+/// conversion back to Y'CbCr coded / 255 (unclamped), one quad per pixel (`w` lane 0).
+///
+/// The workgroup shares one 24x24 tile of the two pictures (its 8x8 pixels and a margin of 8): the level
+/// difference, the two grays, their horizontal 5-sums, the 20x20 evidence and balance and their horizontal
+/// sums. Every value of the lock is an integer or a multiple of 2^-21 below 2^8, exact in float32 in any order.
 pub fn final_wgsl() -> String {
     let mut out = String::from(HEADER) + &bindings(5, "vec4<f32>") + &planes(false);
     for j in 0..5 {
@@ -332,7 +338,15 @@ pub fn final_wgsl() -> String {
     // Mask of block 4 (s = 1) alone.
     out += "fn mask4(x: u32, y: u32) -> f32 { let q = at4(x, y); return tmp4[q.x + 4u][q.y]; }
 fn level(v: vec4<f32>) -> vec4<f32> { return round(clamp(v, vec4<f32>(0.0), vec4<f32>(1.0)) * 255.0); }
-var<workgroup> diff_tile: array<f32, 100>;
+var<workgroup> diff_tile: array<f32, 576>;
+var<workgroup> gray0: array<f32, 576>;
+var<workgroup> gray1: array<f32, 576>;
+var<workgroup> row0: array<f32, 480>;
+var<workgroup> row1: array<f32, 480>;
+var<workgroup> ev_tile: array<f32, 400>;
+var<workgroup> bal_tile: array<f32, 400>;
+var<workgroup> ev_row: array<f32, 160>;
+var<workgroup> bal_row: array<f32, 160>;
 @compute @workgroup_size(8, 8, 1)
 fn main(
  @builtin(global_invocation_id) id: vec3<u32>,
@@ -340,15 +354,57 @@ fn main(
  @builtin(local_invocation_id) l: vec3<u32>,
  @builtin(local_invocation_index) li: u32
 ) {
-for (var i = li; i < 100u; i += 64u) {
-let gx = i32(wg_id.x * 8u + i % 10u) - 1;
-let gy = i32(wg_id.y * 8u + i / 10u) - 1;
+for (var i = li; i < 576u; i += 64u) {
+let gx = i32(wg_id.x * 8u + i % 24u) - 8;
+let gy = i32(wg_id.y * 8u + i / 24u) - 8;
+let cx = u32(clamp(gx, 0, i32(p.w) - 1));
+let cy = u32(clamp(gy, 0, i32(p.h) - 1));
+let la = level(pic0(cx, cy));
+let lb = level(pic1(cx, cy));
+let e = abs(la - lb);
 var em = 0.0;
-if (gx >= 0 && gy >= 0 && gx < i32(p.w) && gy < i32(p.h)) {
-let e = abs(level(pic0(u32(gx), u32(gy))) - level(pic1(u32(gx), u32(gy))));
-em = max(e.x, max(e.y, e.z));
-}
+if (gx >= 0 && gy >= 0 && gx < i32(p.w) && gy < i32(p.h)) { em = max(e.x, max(e.y, e.z)); }
 diff_tile[i] = em;
+gray0[i] = la.x + 2.0 * la.y + la.z;
+gray1[i] = lb.x + 2.0 * lb.y + lb.z;
+}
+workgroupBarrier();
+for (var i = li; i < 480u; i += 64u) {
+let o = (i / 20u) * 24u + i % 20u;
+row0[i] = gray0[o] + gray0[o + 1u] + gray0[o + 2u] + gray0[o + 3u] + gray0[o + 4u];
+row1[i] = gray1[o] + gray1[o + 1u] + gray1[o + 2u] + gray1[o + 3u] + gray1[o + 4u];
+}
+workgroupBarrier();
+for (var i = li; i < 400u; i += 64u) {
+let gx = i32(wg_id.x * 8u + i % 20u) - 6;
+let gy = i32(wg_id.y * 8u + i / 20u) - 6;
+var ev = 0.0;
+var bal = 0.0;
+if (gx >= 0 && gy >= 0 && gx < i32(p.w) && gy < i32(p.h)) {
+let c = (i / 20u + 2u) * 24u + i % 20u + 2u;
+let h0 = 25.0 * gray0[c] - (row0[i] + row0[i + 20u] + row0[i + 40u] + row0[i + 60u] + row0[i + 80u]);
+let h1 = 25.0 * gray1[c] - (row1[i] + row1[i + 20u] + row1[i + 40u] + row1[i + 60u] + row1[i + 80u]);
+if (h0 * h1 > 0.0) {
+let s = min(abs(h0), abs(h1));
+ev = floor(256.0 * clamp((s - 400.0) / 512.0, 0.0, 1.0)
+  * (1.0 - clamp((abs(h0 - h1) - 0.25 * s - 400.0) / 512.0, 0.0, 1.0))) / 256.0;
+}
+bal = 2.0 * ev - clamp((max(abs(h0), abs(h1)) - 400.0) / 512.0, 0.0, 1.0);
+}
+ev_tile[i] = ev;
+bal_tile[i] = bal;
+}
+workgroupBarrier();
+for (var i = li; i < 160u; i += 64u) {
+let o = (i / 8u) * 20u + i % 8u;
+var se = 0.0;
+var sb = 0.0;
+for (var k = 0u; k < 13u; k++) {
+sb += bal_tile[o + k];
+if (k >= 3u && k < 10u) { se += ev_tile[o + k]; }
+}
+ev_row[i] = se;
+bal_row[i] = sb;
 }
 workgroupBarrier();
 if (id.x >= p.w || id.y >= p.h) { return; }
@@ -370,13 +426,21 @@ let mv = sqrt(max(nc(fl.x * fl.x) + nc(fl.y * fl.y), nc(fl.z * fl.z) + nc(fl.w *
 let u = clamp((mv - 1.0) / 2.0, 0.0, 1.0);
 if (u < 1.0) {
 var d = 0.0;
-for (var dy = 0u; dy < 3u; dy++) {
-let row = (l.y + dy) * 10u + l.x;
+for (var dy = 7u; dy < 10u; dy++) {
+let row = (l.y + dy) * 24u + l.x + 7u;
 d = max(d, max(diff_tile[row], max(diff_tile[row + 1u], diff_tile[row + 2u])));
 }
 let t = clamp((d - 1.0) / 2.0, 0.0, 1.0);
 wg = nc((1.0 - nc(nc(t * t) * (3.0 - 2.0 * t))) * (1.0 - nc(nc(u * u) * (3.0 - 2.0 * u))));
 }
+var n = 0.0;
+var g = 0.0;
+for (var dy = 0u; dy < 13u; dy++) {
+let k = (l.y + dy) * 8u + l.x;
+g += bal_row[k];
+if (dy >= 3u && dy < 10u) { n += ev_row[k]; }
+}
+wg = max(wg, clamp((n - 1.0) / 2.0, 0.0, 1.0) * clamp(g / 8.0, 0.0, 1.0));
 var o = rife;
 if (wg > 0.0) {
 let a = pic0(id.x, id.y);

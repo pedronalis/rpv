@@ -187,7 +187,15 @@ colour-pass pictures, then the 3x3 maximum clipped at the picture edge (W x H, o
 `t = clamp((d - 1) / 2, 0, 1)`; the guard is also released where the network's flow moves something through the
 pixel: `v = sqrt(max(F[0]^2 + F[1]^2, F[2]^2 + F[3]^2))`, the longer of the two flow vectors in pixels,
 `u = clamp((v - 1) / 2, 0, 1)`; `wg = (1 - t t (3 - 2 t)) (1 - u u (3 - 2 u))` (= `(1 - smoothstep(1, 3, d))
-(1 - smoothstep(1, 3, v))`), `out = rife (1 - wg) + 0.5 (rgb_k + rgb_{k+1}) wg`. Back to Y'CbCr coded / 255: `y = 0.2126 r + 0.7152 g + 0.0722 b`,
+(1 - smoothstep(1, 3, v))`). Structure lock, which no flow releases (a static stroke over a moving background, also a
+translucent one, gets the background's flow): `g = L_r + 2 L_g + L_b` of each picture, `h = 25 g - (5x5 sum of g)`
+with the picture's edge repeated, `h0` and `h1` for pictures k and k + 1; `s = min(|h0|, |h1|)` where
+`h0 h1 > 0`, else 0; `e = floor(256 clamp((s - 400) / 512, 0, 1) (1 - clamp((|h0 - h1| - 0.25 s - 400) / 512,
+0, 1))) / 256`; `q = 2 e - clamp((max(|h0|, |h1|) - 400) / 512, 0, 1)`, matched structure against unmatched (a
+moving line that crosses its other position matches there and nowhere around); `n` = the 7x7 sum of `e` and
+`G` = the 13x13 sum of `q`, both clipped at the picture edge;
+`wg = max(wg, clamp((n - 1) / 2, 0, 1) clamp(G / 8, 0, 1))` (every value an integer or a multiple of 2^-21,
+exact in float32). `out = rife (1 - wg) + 0.5 (rgb_k + rgb_{k+1}) wg`. Back to Y'CbCr coded / 255: `y = 0.2126 r + 0.7152 g + 0.0722 b`,
 `(16 + 219 y, 128 + 224 (b - y) / 1.8556, 128 + 224 (r - y) / 1.5748) / 255`, unclamped.
 
 Proofs and engine tolerances are in `target/completa-anime/motor/HANDOFF-4b1.md`.

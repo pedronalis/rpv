@@ -203,6 +203,22 @@ def final(bun, pics, rgb, tmps, H, W, guard=True):
         mv = torch.sqrt(torch.maximum(fl[0] * fl[0] + fl[1] * fl[1], fl[2] * fl[2] + fl[3] * fl[3]))
         u = ((mv - 1) / 2).clamp(0, 1)
         wg = (1 - t * t * (3 - 2 * t)) * (1 - u * u * (3 - 2 * u))
+        # Structure lock, never released by the flow: the network gives a static stroke (credits, also translucent
+        # ones) the flow of the moving background behind it. Strong 5x5 high-pass of the same sign in both
+        # pictures and about equal is the evidence; a moving line that happens to cross its other position gives
+        # the same evidence, so the lock also needs matched structure to outweigh unmatched over 13x13.
+        ones = lambda k: torch.ones(1, 1, k, k, dtype=F32, device=dev)
+        hp = []
+        for lv in (la, lb):
+            g = (lv[0] + 2 * lv[1] + lv[2])[None, None]
+            hp.append((25 * g - F.conv2d(F.pad(g, (2, 2, 2, 2), mode="replicate"), ones(5)))[0, 0])
+        s = torch.minimum(hp[0].abs(), hp[1].abs()) * (hp[0] * hp[1] > 0)
+        ev = ((s - 400) / 512).clamp(0, 1) * (1 - (((hp[0] - hp[1]).abs() - 0.25 * s - 400) / 512).clamp(0, 1))
+        ev = (256 * ev).floor() / 256
+        bal = 2 * ev - ((torch.maximum(hp[0].abs(), hp[1].abs()) - 400) / 512).clamp(0, 1)
+        n = F.conv2d(ev[None, None], ones(7), padding=3)[0, 0]
+        g = F.conv2d(bal[None, None], ones(13), padding=6)[0, 0]
+        wg = torch.maximum(wg, ((n - 1) / 2).clamp(0, 1) * (g / 8).clamp(0, 1))
         out = out * (1 - wg) + 0.5 * (a + b) * wg
     return out
 
