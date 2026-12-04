@@ -15,10 +15,15 @@ spec.loader.exec_module(lab)
 DARK = [dict(name='DP-3', dpmsStatus=False), dict(name='HDMI-A-4', disabled=True)]
 
 
-def write_checkpoint(experiment, iteration, torn=None):
-    """A complete checkpoint, or one whose `torn` part is cut in half (a write interrupted by SIGKILL)."""
+def write_checkpoint(experiment, iteration, torn=None, judge=False):
+    """A complete checkpoint, or one whose `torn` part is cut in half (a write interrupted by SIGKILL).
+    `judge` adds the net_d file of a GAN run; torn='net_d' cuts that one."""
     header = json.dumps({'w': {'dtype': 'F32', 'shape': [4], 'data_offsets': [0, 16]}}).encode()
     safetensors = len(header).to_bytes(8, 'little') + header + bytes(16)
+    if judge:
+        path = experiment / 'models/resume_models' / f'net_d_{iteration}.safetensors'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(safetensors[: len(safetensors) // 2] if torn == 'net_d' else safetensors)
     for folder, name, body in (('models', f'net_g_ema_{iteration}.safetensors', safetensors),
                                ('models/resume_models', f'net_g_{iteration}.safetensors', safetensors),
                                ('training_states', f'{iteration}.state', None)):
@@ -557,6 +562,48 @@ class Checkpoints(Base):
         lab.prune(self.experiment)
         self.assertEqual(lab.saved_iterations(self.experiment), [10000, 11000, 12000, 13000])
 
+    def test_the_judge_goes_to_quarantine_with_the_rest_of_a_torn_checkpoint(self):
+        write_checkpoint(self.experiment, 1000, judge=True)
+        write_checkpoint(self.experiment, 2000, torn='training_states', judge=True)
+        self.assertEqual(lab.prepare_resume(self.experiment), 1000)
+        resume = self.experiment / 'models/resume_models'
+        self.assertFalse((resume / 'net_d_2000.safetensors').exists())
+        self.assertTrue((resume / 'net_d_1000.safetensors').exists())     # the complete one stays for the resume
+        self.assertEqual(sorted(p.name for p in (self.experiment / 'quarantine').iterdir()),
+                         ['models-net_g_ema_2000.safetensors', 'resume_models-net_d_2000.safetensors',
+                          'resume_models-net_g_2000.safetensors', 'training_states-2000.state'])
+
+    def test_a_torn_judge_makes_the_checkpoint_incomplete(self):
+        write_checkpoint(self.experiment, 1000, judge=True)
+        write_checkpoint(self.experiment, 2000, torn='net_d', judge=True)
+        self.assertTrue(lab.checkpoint_ok(self.experiment, 1000))
+        self.assertFalse(lab.checkpoint_ok(self.experiment, 2000))
+        self.assertEqual(lab.prepare_resume(self.experiment), 1000)
+        self.assertEqual(lab.saved_iterations(self.experiment), [1000])
+        self.assertEqual(len(list((self.experiment / 'quarantine').iterdir())), 4)
+
+    def test_a_judge_file_alone_is_still_a_saved_iteration(self):
+        write_checkpoint(self.experiment, 1000, judge=True)
+        stray = self.experiment / 'models/resume_models/net_d_2000.safetensors'
+        stray.write_bytes((self.experiment / 'models/resume_models/net_d_1000.safetensors').read_bytes())
+        self.assertEqual(lab.saved_iterations(self.experiment), [1000, 2000])
+        self.assertEqual(lab.prepare_resume(self.experiment), 1000)
+        self.assertFalse(stray.exists())
+
+    def test_a_run_without_a_judge_keeps_the_three_file_checkpoint(self):
+        write_checkpoint(self.experiment, 1000)
+        self.assertEqual(len(lab.checkpoint_files(self.experiment, 1000)), 3)
+        self.assertTrue(lab.checkpoint_ok(self.experiment, 1000))
+        self.assertEqual(lab.prepare_resume(self.experiment), 1000)
+        self.assertFalse((self.experiment / 'quarantine').exists())
+
+    def test_prune_removes_the_judge_with_its_checkpoint(self):
+        for i in range(1000, 6000, 1000):
+            write_checkpoint(self.experiment, i, judge=True)
+        lab.prune(self.experiment)
+        self.assertEqual(sorted(p.name for p in (self.experiment / 'models/resume_models').glob('net_d_*')),
+                         ['net_d_3000.safetensors', 'net_d_4000.safetensors', 'net_d_5000.safetensors'])
+
 
 class Teacher(Base):
     """phase9-lab.py teacher [--verify]: the same admission, stop, chunks, lock and Xid watch as a model."""
@@ -661,10 +708,34 @@ class Measure(unittest.TestCase):
         self.assertEqual(set(hours), {'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'})
 
 
+JUDGED = ('R2J', 'R2Jg', 'R1J', 'R1Jg')   # the AnimeJaNai-target runs: pixel stage, then the stage with a judge
+
+
 class Models(unittest.TestCase):
+    def test_the_command_line_accepts_the_judged_models(self):
+        for command, called in (('train', 'train'), ('measure', 'measure')):
+            for model in JUDGED:
+                with self.subTest(command=command, model=model), mock.patch.object(lab.signal, 'signal'), \
+                        mock.patch.object(lab, called, return_value=0) as run:
+                    self.assertEqual(lab.main([command, model]), 0)
+                    self.assertEqual(run.call_args.args[0], model)
+        with self.assertRaises(SystemExit) as refused:
+            lab.main(['train', 'R2X'])
+        self.assertIn('model must be one of', str(refused.exception))
+
+    def test_status_lists_a_model_whose_config_is_not_written_yet(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(lab, 'LAB', Path(tmp)), \
+                mock.patch.object(lab, 'RUNS', Path(tmp) / 'runs'), mock.patch.object(lab, 'OUT', Path(tmp) / 'out'), \
+                mock.patch.object(lab, 'MODELS', ('R2J',)), mock.patch.object(lab, 'unavailable', return_value=None), \
+                mock.patch('builtins.print') as shown:
+            self.assertEqual(lab.status(env=object()), 0)
+        self.assertIn('R2J: no config yet', [call.args[0] for call in shown.call_args_list])
+
     def test_every_model_has_a_config_with_its_own_name_and_iterations(self):
-        self.assertEqual(lab.MODELS, ('A', 'B', 'C', 'D', 'E', 'Dq', 'Eq', 'F', 'G', 'H', 'R2', 'R1a', 'R1b', 'R2L', 'R1L', 'R1S', 'R2T1', 'R2T2', 'R2E', 'R2F', 'R2G'))
+        self.assertEqual(lab.MODELS, ('A', 'B', 'C', 'D', 'E', 'Dq', 'Eq', 'F', 'G', 'H', 'R2', 'R1a', 'R1b', 'R2L', 'R1L', 'R1S', 'R2T1', 'R2T2', 'R2E', 'R2F', 'R2G') + JUDGED)
         for model in lab.MODELS:
+            if model in JUDGED and not (lab.LAB / 'configs' / f'{model}.yml').exists():
+                continue   # accepted by the guard before the config is written
             config = lab.config_path(model)
             self.assertEqual(lab.config_value(config, 'name'), f'rpv-{model}')
         self.assertIn('type: compact_qat', lab.config_path('Dq').read_text())
