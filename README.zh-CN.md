@@ -56,6 +56,16 @@ cargo build --release -p rpv
 
 神经网络文件不在仓库中：从 AppImage 中取出 `usr/share/rpv/models`（`./rpv-x86_64.AppImage --appimage-extract`），并将 `RPV_MODELS_DIR` 指向该文件夹。`scripts/install.sh` 把构建结果安装到 `~/.local`；`packaging/windows/build.sh` 和 `packaging/linux/build-appimage.sh` 生成发布文件。
 
+## 使用指南
+
+带英文界面截图的完整功能说明位于 **[docs/guide/](docs/guide/README.md)**：
+
+- **[画面与修复](docs/guide/image.md)** · 五档画质、颗粒保留与硬件解码。
+- **[运动与插帧](docs/guide/motion.md)** · 轻度/运镜/完整模式与画质优先回退。
+- **[字幕与样式](docs/guide/subtitles.md)** · 音轨字幕面板（`Tab`）、字体与样式编辑。
+- **[快捷键、`rpv.conf` 与自动更新](docs/guide/shortcuts-and-config.md)** · 操作快捷键、配置文件与更新机制。
+- **[信息面板（`I`）与排查](docs/guide/troubleshooting.md)** · 状态提示解读与日志路径。
+
 ## 路线图
 
 - **运镜插帧优化：** 提升快速横移和镜头与角色同时运动时的追踪稳定性，减少停顿帧抖动，并消除打开或跳转后最初几帧的原图闪烁。

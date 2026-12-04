@@ -56,6 +56,16 @@ cargo build --release -p rpv
 
 The network files aren't in the repository: extract `usr/share/rpv/models` from the AppImage (`./rpv-x86_64.AppImage --appimage-extract`) and point `RPV_MODELS_DIR` at that folder. `scripts/install.sh` installs a build in `~/.local`; `packaging/windows/build.sh` and `packaging/linux/build-appimage.sh` make the release files.
 
+## Guide
+
+Detailed walkthroughs with English UI screenshots live in **[docs/guide/](docs/guide/README.md)**:
+
+- **[Picture and restoration](docs/guide/image.md)** · `Original` to `Redrawn`, grain guard, and Vulkan Video decode.
+- **[Motion and interpolation](docs/guide/motion.md)** · `Light`, `Camera`, and `Full`, pacing, and quality-first fallback.
+- **[Subtitles and styles](docs/guide/subtitles.md)** · Tracks panel (`Tab`), custom fonts, and copying ASS styles.
+- **[Shortcuts, config, and auto-update](docs/guide/shortcuts-and-config.md)** · Keybindings, `rpv.conf`, and updates.
+- **[Info overlay (`I`) and troubleshooting](docs/guide/troubleshooting.md)** · Status messages and logs.
+
 ## Roadmap
 
 - **Camera motion mode:** better tracking on fast pans and mixed camera+character scenes, fewer stutters on held pairs, and zero original-frame flashes right after opening or seeking.

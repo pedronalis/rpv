@@ -56,6 +56,16 @@ cargo build --release -p rpv
 
 Os arquivos das redes não estão no repositório: extraia `usr/share/rpv/models` do AppImage (`./rpv-x86_64.AppImage --appimage-extract`) e aponte `RPV_MODELS_DIR` para essa pasta. O `scripts/install.sh` instala uma build em `~/.local`; `packaging/windows/build.sh` e `packaging/linux/build-appimage.sh` geram os arquivos da versão.
 
+## Guia de recursos
+
+Explicações detalhadas com capturas da interface em **[docs/guide/](docs/guide/README.md#português)**:
+
+- **[Imagem e restauração](docs/guide/image.md#português)** · De `Original` a `Redesenhada`, grão e Vulkan Video.
+- **[Movimento e interpolação](docs/guide/motion.md#português)** · Modos `Leve`, `Câmera` e `Completa`, ritmo e prioridade de qualidade.
+- **[Legendas e estilos](docs/guide/subtitles.md#português)** · Painel de faixas (`Tab`), fontes e cópia de estilos ASS.
+- **[Atalhos, `rpv.conf` e auto-update](docs/guide/shortcuts-and-config.md#português)** · Teclas, janela e atualizações.
+- **[Painel `I` e diagnóstico](docs/guide/troubleshooting.md#português)** · Avisos de estado e onde achar os logs.
+
 ## Próximos passos
 
 - **Interpolação Câmera:** rastreamento mais preciso em panorâmicas rápidas e cenas mistas, menos engasgos em pares segurados e fim dos quadros originais logo após abrir ou buscar.
