@@ -56,7 +56,20 @@ cargo build --release -p rpv
 
 The network files aren't in the repository: extract `usr/share/rpv/models` from the AppImage (`./rpv-x86_64.AppImage --appimage-extract`) and point `RPV_MODELS_DIR` at that folder. `scripts/install.sh` installs a build in `~/.local`; `packaging/windows/build.sh` and `packaging/linux/build-appimage.sh` make the release files.
 
+## Roadmap
+
+- **Camera motion mode:** better tracking on fast pans and mixed camera+character scenes, fewer stutters on held pairs, and zero original-frame flashes right after opening or seeking.
+- **Anime redraw:** cleaner contour reconstruction on compressed 480p/576p DVDs and 720p encodes while keeping natural grain and avoiding over-smoothing.
+- **Film compression cleanup:** a dedicated in-house restoration model (`rpv-restore1x-film`) for live-action movies and series without scrubbing real film grain or skin detail.
+- **Instant seek and stability:** keyframe preview while decoding long-GOP seeks, DVD and 4K HDR pacing tuning, tighter-VRAM fallback, and Windows signing/hardware validation.
+
+Full list in [ROADMAP.md](ROADMAP.md).
+
 ## Credits
 
 - The Full motion mode runs the weights of [RIFE 4.26](https://github.com/hzwer/Practical-RIFE) (MIT) on rpv's own GPU code.
 - The interface uses the [Newsreader](https://github.com/productiontype/Newsreader) typeface (SIL Open Font License).
+
+## License and contributing
+
+`rpv` is Source-Available ([LICENSE](LICENSE), All Rights Reserved): you can read the code, run official releases, build locally for personal testing, and submit Pull Requests, while redistribution, commercial use, or derivative players are not permitted without written permission. Bug reports and Pull Requests are welcome under [CONTRIBUTING.md](CONTRIBUTING.md).

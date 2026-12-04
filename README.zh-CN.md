@@ -56,7 +56,20 @@ cargo build --release -p rpv
 
 神经网络文件不在仓库中：从 AppImage 中取出 `usr/share/rpv/models`（`./rpv-x86_64.AppImage --appimage-extract`），并将 `RPV_MODELS_DIR` 指向该文件夹。`scripts/install.sh` 把构建结果安装到 `~/.local`；`packaging/windows/build.sh` 和 `packaging/linux/build-appimage.sh` 生成发布文件。
 
+## 路线图
+
+- **运镜插帧优化：** 提升快速横移和镜头与角色同时运动时的追踪稳定性，减少停顿帧抖动，并消除打开或跳转后最初几帧的原图闪烁。
+- **动画重绘质量：** 改进高压缩 480p/576p DVD 与 720p 片源的线条重建，同时保留原始颗粒感，避免过度平滑。
+- **电影与实拍压缩清理：** 推出自研实拍修复模型（`rpv-restore1x-film`），去除色块、色带和振铃并保留自然胶片颗粒与细节。
+- **即时跳转与稳定性：** 长 GOP 跳转时立即显示最近关键帧，完善 DVD 与 4K HDR 节奏、显存不足回退以及 Windows 实机与代码签名支持。
+
+完整计划见 [ROADMAP.md](ROADMAP.md)。
+
 ## 致谢
 
 - “完整”运动模式在 rpv 自己的显卡代码上运行 [RIFE 4.26](https://github.com/hzwer/Practical-RIFE) 的权重（MIT）。
 - 界面使用 [Newsreader](https://github.com/productiontype/Newsreader) 字体（SIL Open Font License）。
+
+## 许可与贡献
+
+`rpv` 采用源码可见协议（[LICENSE](LICENSE)，保留所有权利）：您可以阅读源码、使用官方发布版本、本地编译测试并提交 Pull Request，但未经书面许可不得再分发、商用或发布衍生播放器。欢迎按 [CONTRIBUTING.md](CONTRIBUTING.md) 提交问题报告和 Pull Request。

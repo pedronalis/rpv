@@ -56,7 +56,20 @@ cargo build --release -p rpv
 
 Os arquivos das redes não estão no repositório: extraia `usr/share/rpv/models` do AppImage (`./rpv-x86_64.AppImage --appimage-extract`) e aponte `RPV_MODELS_DIR` para essa pasta. O `scripts/install.sh` instala uma build em `~/.local`; `packaging/windows/build.sh` e `packaging/linux/build-appimage.sh` geram os arquivos da versão.
 
+## Próximos passos
+
+- **Interpolação Câmera:** rastreamento mais preciso em panorâmicas rápidas e cenas mistas, menos engasgos em pares segurados e fim dos quadros originais logo após abrir ou buscar.
+- **Redesenho em animes:** reconstrução mais limpa em DVDs 480p/576p e rips 720p comprimidos, mantendo o grão natural sem alisar texturas.
+- **Limpeza de compressão em filmes:** rede própria dedicada a live-action (`rpv-restore1x-film`) para remover blocos, faixas e halos preservando grão e detalhes reais.
+- **Busca instantânea e estabilidade:** imagem imediata no quadro-chave em buscas longas, ajuste fino para DVD e 4K HDR, recuo seguro em VRAM justa e assinatura/validação no Windows real.
+
+Lista completa em [ROADMAP.md](ROADMAP.md#português).
+
 ## Créditos
 
 - O modo de movimento Completa roda os pesos do [RIFE 4.26](https://github.com/hzwer/Practical-RIFE) (MIT) no código de placa do próprio rpv.
 - A interface usa a fonte [Newsreader](https://github.com/productiontype/Newsreader) (SIL Open Font License).
+
+## Licença e contribuições
+
+O `rpv` usa licença Source-Available ([LICENSE](LICENSE), Todos os Direitos Reservados): o código é aberto para leitura, uso pessoal das versões oficiais, compilação local e envio de Pull Requests, mas cópias, redistribuição ou versões derivadas dependem de autorização prévia por escrito. Relatos de erro e Pull Requests são bem-vindos conforme [CONTRIBUTING.md](CONTRIBUTING.md#português).
