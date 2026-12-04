@@ -170,6 +170,11 @@ pub trait Demuxer: Send {
     fn video_metadata(&self, _stream: u32) -> Option<video_metadata::FrameMetadata> {
         None
     }
+    /// Picture shape (width:height) the container declares for a video stream whose
+    /// pixels are not square (Matroska DisplayWidth:DisplayHeight).
+    fn display_shape(&self, _stream: u32) -> Option<[u32; 2]> {
+        None
+    }
     /// Block alignment and coded bitrate; absent when the codec carries them itself.
     fn audio_coding(&self, _stream: u32) -> AudioCoding {
         AudioCoding::default()
@@ -284,6 +289,12 @@ impl VideoFrame {
     }
     pub fn set_container_metadata(&mut self, container: Option<video_metadata::FrameMetadata>) {
         self.metadata.container = container;
+    }
+    pub fn set_cleanup_codec(&mut self, codec: Option<video_metadata::CleanupCodec>) {
+        self.metadata.cleanup_codec = codec;
+    }
+    pub fn set_display_shape(&mut self, shape: Option<[u32; 2]>) {
+        self.metadata.display_shape = shape;
     }
 }
 

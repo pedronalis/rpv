@@ -1,6 +1,6 @@
 use super::*;
 
-fn grain_model() -> restore::grain::Model {
+pub(super) fn grain_model() -> restore::grain::Model {
     let mut g = restore::grain::empty();
     g.num_y_points = 1;
     g.point_y_scaling[0] = 24;
@@ -9,7 +9,7 @@ fn grain_model() -> restore::grain::Model {
 const DECODED: &[u8] = include_bytes!("../../../rpv-image/tests/fixtures/clean/decoded.y8");
 
 /// Real x265 stroke picture cropped to `extent`, in native code units, flat chroma.
-fn planes(extent: [u32; 2], depth: u8) -> [Vec<f64>; 3] {
+pub(super) fn planes(extent: [u32; 2], depth: u8) -> [Vec<f64>; 3] {
     let [w, h] = extent;
     let shift = depth - 8;
     let luma = (0..h)
@@ -20,7 +20,7 @@ fn planes(extent: [u32; 2], depth: u8) -> [Vec<f64>; 3] {
     let chroma = vec![f64::from(128_u32 << shift); (w.div_ceil(2) * h.div_ceil(2)) as usize];
     [luma, chroma.clone(), chroma]
 }
-fn pack(planes: &[Vec<f64>; 3], depth: u8) -> Vec<u8> {
+pub(super) fn pack(planes: &[Vec<f64>; 3], depth: u8) -> Vec<u8> {
     let mut bytes = vec![];
     let mut put = |v: f64| {
         if depth == 8 {
@@ -36,7 +36,7 @@ fn pack(planes: &[Vec<f64>; 3], depth: u8) -> Vec<u8> {
     }
     bytes
 }
-fn unorm(values: &mut [f64], max: f64) {
+pub(super) fn unorm(values: &mut [f64], max: f64) {
     for v in values {
         *v = (*v / max * 65535.0).round() / 65535.0 * max;
     }

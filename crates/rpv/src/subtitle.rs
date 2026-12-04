@@ -26,6 +26,34 @@ mod tests {
         );
         assert_eq!(parsed.rejected, 2);
         assert_eq!(active(&parsed.cues, 5.5), "Good");
+        assert_eq!(
+            parsed.cues[0].styled_text.as_deref(),
+            Some("{\\b1}Good{\\b}")
+        );
+    }
+    #[test]
+    fn srt_markup_parses_italics_bold_font_and_escapes() {
+        let parsed = parse_srt(
+            "1\n00:00:01,000 --> 00:00:03,000\n<i>Este...</i>\n\n2\n00:00:04,000 --> 00:00:06,000\n<b><i>Oi</i></b> <font color=\"#ff8000\" face=\"Open Sans\">mundo</font><br/>a &lt; b &amp; c < 3\n\n3\n00:00:07,000 --> 00:00:09,000\n{\\an8}Topo <i>sim</i>\n",
+        );
+        assert_eq!(parsed.cues.len(), 3);
+        assert_eq!(parsed.cues[0].text, "Este...");
+        assert_eq!(
+            parsed.cues[0].styled_text.as_deref(),
+            Some("{\\i1}Este...{\\i}")
+        );
+        assert_eq!(parsed.cues[1].text, "Oi mundo\na < b & c < 3");
+        assert_eq!(
+            parsed.cues[1].styled_text.as_deref(),
+            Some(
+                "{\\b1}{\\i1}Oi{\\i}{\\b} {\\c&H0080FF&}{\\fnOpen Sans}mundo{\\c}{\\fn}\\Na < b & c < 3"
+            )
+        );
+        assert_eq!(parsed.cues[2].text, "Topo sim");
+        assert_eq!(
+            parsed.cues[2].styled_text.as_deref(),
+            Some("{\\an8}Topo {\\i1}sim{\\i}")
+        );
     }
     #[test]
     fn ass_plain_text_discards_tags_and_preserves_commas_and_newlines() {
@@ -74,6 +102,8 @@ pub struct Cue {
     pub start: f64,
     pub end: f64,
     pub text: String,
+    /// SRT inline formatting converted to ASS override tags when markup is present.
+    pub styled_text: Option<String>,
     pub ass: Option<std::sync::Arc<rpv_ass::PacketEvent>>,
     pub bitmap: Option<Bitmap>,
     pub webvtt: Option<std::sync::Arc<crate::subtitle_vtt::RubyLayout>>,
@@ -96,24 +126,323 @@ fn timestamp(text: &str) -> Option<f64> {
     let ms: u32 = fraction.parse().ok()?;
     Some(h as f64 * 3600.0 + m as f64 * 60.0 + s as f64 + ms as f64 / 1000.0)
 }
-fn plain_srt(text: &str) -> String {
-    let mut tag = false;
-    text.chars()
-        .filter(|&c| {
-            if c == '<' {
-                tag = true;
-                false
-            } else if c == '>' {
-                tag = false;
-                false
-            } else {
-                !tag
+fn decode_html_entities(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        rest = &rest[amp..];
+        let Some(semi) = rest.find(';').filter(|&i| i <= 12) else {
+            out.push('&');
+            rest = &rest[1..];
+            continue;
+        };
+        let entity = &rest[1..semi];
+        let decoded = match entity {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            "nbsp" => Some('\u{a0}'),
+            _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                u32::from_str_radix(&entity[2..], 16)
+                    .ok()
+                    .and_then(char::from_u32)
             }
+            _ if entity.starts_with('#') => entity[1..].parse::<u32>().ok().and_then(char::from_u32),
+            _ => None,
+        };
+        if let Some(ch) = decoded {
+            out.push(ch);
+            rest = &rest[semi + 1..];
+        } else {
+            out.push('&');
+            rest = &rest[1..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn parse_html_color(raw: &str) -> Option<[u8; 3]> {
+    let s = raw.trim();
+    let hex = s.strip_prefix('#').unwrap_or(s);
+    if hex.len() == 6 && hex.is_ascii() {
+        let b = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).ok();
+        return Some([b(0)?, b(2)?, b(4)?]);
+    }
+    if s.starts_with('#') && hex.len() == 3 && hex.is_ascii() {
+        let n = |i: usize| u8::from_str_radix(&hex[i..i + 1], 16).ok().map(|v| v * 17);
+        return Some([n(0)?, n(1)?, n(2)?]);
+    }
+    Some(match s.to_ascii_lowercase().as_str() {
+        "white" => [255, 255, 255],
+        "black" => [0, 0, 0],
+        "red" => [255, 0, 0],
+        "green" => [0, 128, 0],
+        "lime" => [0, 255, 0],
+        "blue" => [0, 0, 255],
+        "yellow" => [255, 255, 0],
+        "cyan" | "aqua" => [0, 255, 255],
+        "magenta" | "fuchsia" => [255, 0, 255],
+        "gray" | "grey" => [128, 128, 128],
+        "silver" => [192, 192, 192],
+        "orange" => [255, 165, 0],
+        "purple" => [128, 0, 128],
+        "teal" => [0, 128, 128],
+        "navy" => [0, 0, 128],
+        "maroon" => [128, 0, 0],
+        "olive" => [128, 128, 0],
+        _ => return None,
+    })
+}
+
+fn html_attr(attrs: &str, name: &str) -> Option<String> {
+    let mut rest = attrs.trim();
+    while !rest.is_empty() {
+        let key_end = rest
+            .find(|c: char| c == '=' || c.is_whitespace())
+            .unwrap_or(rest.len());
+        let key = &rest[..key_end];
+        rest = rest[key_end..].trim_start();
+        if !rest.starts_with('=') {
+            continue;
+        }
+        rest = rest[1..].trim_start();
+        let (val, next) = if let Some(q) = rest.chars().next().filter(|&c| c == '"' || c == '\'') {
+            let after_q = &rest[1..];
+            match after_q.find(q) {
+                Some(end) => (&after_q[..end], &after_q[end + 1..]),
+                None => (after_q, ""),
+            }
+        } else {
+            let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            (&rest[..end], &rest[end..])
+        };
+        if key.eq_ignore_ascii_case(name) {
+            return Some(decode_html_entities(val));
+        }
+        rest = next.trim_start();
+    }
+    None
+}
+
+fn is_valid_html_tag(inside: &str) -> bool {
+    let s = inside.strip_prefix('/').unwrap_or(inside);
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !first.is_ascii_alphabetic() {
+        return false;
+    }
+    let name_end = s
+        .find(|c: char| c.is_whitespace() || c == '/')
+        .unwrap_or(s.len());
+    s[..name_end]
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == ':' || c == '.')
+}
+
+fn is_srt_ass_block(inside: &str) -> bool {
+    let s = inside.trim_start();
+    let Some(cmd) = s.strip_prefix('\\') else {
+        return false;
+    };
+    !s.contains('\n')
+        && [
+            "an", "a", "i", "b", "u", "s", "fn", "fs", "c", "1c", "pos",
+        ]
+        .iter()
+        .any(|prefix| {
+            cmd.strip_prefix(prefix)
+                .is_some_and(|rest| rest.is_empty() || !rest.starts_with(char::is_alphabetic))
         })
-        .collect::<String>()
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
+}
+
+/// Parses SubRip/SRT text with inline HTML (`<i>`, `<b>`, `<u>`, `<s>`, `<font>`, `<br>`)
+/// and common inline ASS overrides (`{\an8}`, `{\i1}`): returns plain text plus ASS-formatted
+/// event text when any styling override is present.
+pub fn parse_srt_markup(raw: &str) -> (String, Option<String>) {
+    let normalized = raw
+        .trim_start_matches('\u{feff}')
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+    let mut plain = String::with_capacity(normalized.len());
+    let mut ass = String::with_capacity(normalized.len());
+    let mut has_tags = false;
+    let mut i_depth = 0u32;
+    let mut b_depth = 0u32;
+    let mut u_depth = 0u32;
+    let mut s_depth = 0u32;
+    let mut font_stack: Vec<(Option<[u8; 3]>, Option<String>)> = Vec::new();
+
+    let push_text = |chunk: &str, plain: &mut String, ass: &mut String| {
+        if chunk.is_empty() {
+            return;
+        }
+        let decoded = decode_html_entities(chunk);
+        plain.push_str(&decoded);
+        ass.push_str(&crate::sub_style::event_text(&decoded));
+    };
+
+    let bytes = normalized.as_bytes();
+    let mut cursor = 0usize;
+    let mut text_start = 0usize;
+    while cursor < bytes.len() {
+        match bytes[cursor] {
+            b'<' => {
+                if let Some(rel_end) = normalized[cursor + 1..].find('>')
+                    && !normalized[cursor + 1..cursor + 1 + rel_end].contains('<')
+                    && is_valid_html_tag(&normalized[cursor + 1..cursor + 1 + rel_end])
+                {
+                    push_text(&normalized[text_start..cursor], &mut plain, &mut ass);
+                    let inside = normalized[cursor + 1..cursor + 1 + rel_end].trim();
+                    let closing = inside.starts_with('/');
+                    let body = inside.trim_start_matches('/').trim_end_matches('/').trim();
+                    let split = body.find(char::is_whitespace).unwrap_or(body.len());
+                    let tag_name = body[..split].to_ascii_lowercase();
+                    let attrs = &body[split..];
+                    match (closing, tag_name.as_str()) {
+                        (false, "i" | "em") => {
+                            i_depth += 1;
+                            if i_depth == 1 {
+                                ass.push_str("{\\i1}");
+                                has_tags = true;
+                            }
+                        }
+                        (true, "i" | "em") => {
+                            if i_depth > 0 {
+                                i_depth -= 1;
+                                if i_depth == 0 {
+                                    ass.push_str("{\\i}");
+                                    has_tags = true;
+                                }
+                            }
+                        }
+                        (false, "b" | "strong") => {
+                            b_depth += 1;
+                            if b_depth == 1 {
+                                ass.push_str("{\\b1}");
+                                has_tags = true;
+                            }
+                        }
+                        (true, "b" | "strong") => {
+                            if b_depth > 0 {
+                                b_depth -= 1;
+                                if b_depth == 0 {
+                                    ass.push_str("{\\b}");
+                                    has_tags = true;
+                                }
+                            }
+                        }
+                        (false, "u" | "ins") => {
+                            u_depth += 1;
+                            if u_depth == 1 {
+                                ass.push_str("{\\u1}");
+                                has_tags = true;
+                            }
+                        }
+                        (true, "u" | "ins") => {
+                            if u_depth > 0 {
+                                u_depth -= 1;
+                                if u_depth == 0 {
+                                    ass.push_str("{\\u}");
+                                    has_tags = true;
+                                }
+                            }
+                        }
+                        (false, "s" | "del" | "strike") => {
+                            s_depth += 1;
+                            if s_depth == 1 {
+                                ass.push_str("{\\s1}");
+                                has_tags = true;
+                            }
+                        }
+                        (true, "s" | "del" | "strike") => {
+                            if s_depth > 0 {
+                                s_depth -= 1;
+                                if s_depth == 0 {
+                                    ass.push_str("{\\s}");
+                                    has_tags = true;
+                                }
+                            }
+                        }
+                        (false, "br") => {
+                            plain.push('\n');
+                            ass.push_str("\\N");
+                        }
+                        (false, "font") => {
+                            let color = html_attr(attrs, "color")
+                                .as_deref()
+                                .and_then(parse_html_color);
+                            let face = html_attr(attrs, "face")
+                                .map(|f| {
+                                    f.chars()
+                                        .filter(|&c| c != '{' && c != '}' && c != '\\')
+                                        .collect::<String>()
+                                        .trim()
+                                        .to_owned()
+                                })
+                                .filter(|f| !f.is_empty());
+                            if let Some([r, g, b]) = color {
+                                ass.push_str(&format!("{{\\c&H{b:02X}{g:02X}{r:02X}&}}"));
+                                has_tags = true;
+                            }
+                            if let Some(face) = &face {
+                                ass.push_str(&format!("{{\\fn{face}}}"));
+                                has_tags = true;
+                            }
+                            font_stack.push((color, face));
+                        }
+                        (true, "font") => {
+                            if let Some((had_color, had_face)) = font_stack.pop() {
+                                if had_color.is_some() {
+                                    match font_stack.iter().rev().find_map(|(c, _)| *c) {
+                                        Some([r, g, b]) => {
+                                            ass.push_str(&format!("{{\\c&H{b:02X}{g:02X}{r:02X}&}}"))
+                                        }
+                                        None => ass.push_str("{\\c}"),
+                                    }
+                                    has_tags = true;
+                                }
+                                if had_face.is_some() {
+                                    match font_stack.iter().rev().find_map(|(_, f)| f.as_deref()) {
+                                        Some(face) => ass.push_str(&format!("{{\\fn{face}}}")),
+                                        None => ass.push_str("{\\fn}"),
+                                    }
+                                    has_tags = true;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    cursor = cursor + 1 + rel_end + 1;
+                    text_start = cursor;
+                    continue;
+                }
+                cursor += 1;
+            }
+            b'{' => {
+                if let Some(rel_end) = normalized[cursor + 1..].find('}')
+                    && !normalized[cursor + 1..cursor + 1 + rel_end].contains('{')
+                    && is_srt_ass_block(&normalized[cursor + 1..cursor + 1 + rel_end])
+                {
+                    push_text(&normalized[text_start..cursor], &mut plain, &mut ass);
+                    ass.push_str(&normalized[cursor..cursor + 1 + rel_end + 1]);
+                    has_tags = true;
+                    cursor = cursor + 1 + rel_end + 1;
+                    text_start = cursor;
+                    continue;
+                }
+                cursor += 1;
+            }
+            _ => cursor += 1,
+        }
+    }
+    push_text(&normalized[text_start..], &mut plain, &mut ass);
+    (plain, has_tags.then_some(ass))
 }
 /// Sidecar text as written: UTF-8 when it is valid, otherwise Windows-1252, the usual
 /// encoding of older Portuguese and Western subtitle files.
@@ -153,11 +482,13 @@ pub fn parse_srt(text: &str) -> Parsed {
             parsed.rejected += 1;
             continue;
         };
-        let text = plain_srt(&lines.collect::<Vec<_>>().join("\n"));
+        let raw = lines.collect::<Vec<_>>().join("\n");
+        let (text, styled_text) = parse_srt_markup(&raw);
         parsed.cues.push(Cue {
             start,
             end,
             text,
+            styled_text,
             ass: None,
             webvtt: None,
             bitmap: None,
@@ -213,6 +544,7 @@ pub fn ass_packet(packet: &rpv_core::Packet, time_base: rpv_core::Rational) -> O
         start: event.start_ms as f64 / 1000.0,
         end: event.end_ms as f64 / 1000.0,
         text: ass_text(&String::from_utf8_lossy(&packet.data)),
+        styled_text: None,
         ass: Some(event),
         webvtt: None,
         bitmap: None,
@@ -303,6 +635,7 @@ mod bitmap_budget_tests {
                     start,
                     end: f64::INFINITY,
                     text: String::new(),
+                    styled_text: None,
                     ass: None,
                     webvtt: None,
                     bitmap: Some(Bitmap {
@@ -340,6 +673,7 @@ mod bitmap_budget_tests {
                     start: index as f64 / 30.0,
                     end: f64::INFINITY,
                     text: String::new(),
+                    styled_text: None,
                     ass: None,
                     webvtt: None,
                     bitmap: Some(Bitmap {

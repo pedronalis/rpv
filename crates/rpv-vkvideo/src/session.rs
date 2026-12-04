@@ -150,7 +150,7 @@ impl Session {
             }
             return result;
         }
-        let ctx = &self.ctx;
+        let ctx = self.ctx.clone();
         let image = if p.header.flags.field_pic_flag() != 0
             && p.header.flags.complementary_field_pair() != 0
         {
@@ -169,7 +169,7 @@ impl Session {
             (p.bitstream.len() as u64).next_multiple_of(self.caps.bitstream_size_alignment.max(1));
         let buffer = profile(&self.caps, |pr| {
             Buffer::new(
-                ctx,
+                &ctx,
                 size,
                 vk::BufferUsageFlags::VIDEO_DECODE_SRC_KHR,
                 Some(pr),

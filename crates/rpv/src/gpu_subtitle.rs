@@ -759,6 +759,10 @@ mod tests {
                         false,
                         false,
                         false,
+                        false,
+                        rpv::neural::NeuralKey::Off,
+                        false,
+                        false,
                     )
                     .unwrap();
                     let original = gpu.device.clone();
@@ -874,7 +878,7 @@ mod tests {
                         ],
                     },
                 ));
-                gpu.draw_video(&frame, None).unwrap();
+                gpu.draw_video(&frame, None, false).unwrap();
                 if self.presented == 0 {
                     assert_eq!(gpu.subtitle_degradation(), (0, 0));
                     let store = gpu.subtitles.as_ref().unwrap();

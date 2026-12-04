@@ -114,7 +114,7 @@ impl Parser {
     }
 }
 
-fn probe(path: &Path, windows: usize, frames: usize) -> Result<()> {
+fn probe(path: &Path, windows: usize, frames: usize, at: Option<f64>) -> Result<()> {
     let mut file = std::fs::File::open(path)?;
     let mut magic = [0; 4];
     std::io::Read::read_exact(&mut file, &mut magic)?;
@@ -133,8 +133,11 @@ fn probe(path: &Path, windows: usize, frames: usize) -> Result<()> {
     let start = demux.start_time().unwrap_or_default().as_secs_f64();
     println!("window,target_s,pts,codec,step,expected_error,force,smoothed_force");
     for window in 0..windows {
-        let target = start + duration * window as f64 / windows as f64;
-        if window > 0 {
+        let target = match at {
+            Some(at) => (at - 4.0).max(0.0),
+            None => start + duration * window as f64 / windows as f64,
+        };
+        if window > 0 || at.is_some() {
             demux.seek(Duration::from_secs_f64(target), SeekMode::Keyframe)?;
         }
         let mut parser = Parser::new(&info)?;
@@ -183,6 +186,12 @@ fn probe(path: &Path, windows: usize, frames: usize) -> Result<()> {
                             ),
                         }
                         count += 1;
+                        if at.is_some_and(|at| {
+                            pts as f64 * info.time_base.num as f64 / info.time_base.den as f64
+                                >= at
+                        }) {
+                            return Ok(());
+                        }
                     }
                 }
             }
@@ -216,12 +225,21 @@ fn main() {
                     .map_err(|e| rpv_core::Error::Invalid(e.to_string()))
             })
         };
+        if args.get(2).map(String::as_str) == Some("--at") {
+            let at: f64 = args
+                .get(3)
+                .and_then(|s| s.parse().ok())
+                .filter(|a: &f64| a.is_finite() && *a >= 0.0)
+                .ok_or_else(|| rpv_core::Error::Invalid("--at <seconds>".into()))?;
+            // Four seconds of lead-in bound the loop to a few hundred pictures.
+            return probe(Path::new(path), 1, 4096, Some(at));
+        }
         let windows = number(2, 9)?;
         let frames = number(3, 24)?;
         if !(1..=64).contains(&windows) || !(1..=10000).contains(&frames) {
             return Err(rpv_core::Error::Invalid("sample bounds".into()));
         }
-        probe(Path::new(path), windows, frames)
+        probe(Path::new(path), windows, frames, None)
     })();
     if let Err(error) = result {
         eprintln!("{error:?}");

@@ -1,5 +1,5 @@
 //! Output capability observations; advertising HDR is not activating HDR.
-use ash::vk;
+use ash::vk::{self, TaggedStructure};
 
 pub(super) fn sdr_format(formats: &[vk::SurfaceFormatKHR]) -> Option<vk::SurfaceFormatKHR> {
     let offered = formats
@@ -29,6 +29,7 @@ pub(super) fn sdr_format(formats: &[vk::SurfaceFormatKHR]) -> Option<vk::Surface
     })
 }
 
+#[cfg(test)]
 pub(super) fn overlay_format(quality: bool, swapchain: vk::Format) -> vk::Format {
     if quality {
         vk::Format::R32G32B32A32_SFLOAT
@@ -50,15 +51,69 @@ fn intermediate_usable(features: vk::FormatFeatureFlags) -> bool {
     features.contains(INTERMEDIATE_FEATURES)
 }
 
+pub(super) fn query_vram(
+    instance: &ash::Instance,
+    pdev: vk::PhysicalDevice,
+    has_budget: bool,
+) -> (Option<u64>, u64, u64) {
+    if has_budget {
+        let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut props2 = vk::PhysicalDeviceMemoryProperties2::default().push(&mut budget);
+        unsafe { instance.get_physical_device_memory_properties2(pdev, &mut props2) };
+        let mem = props2.memory_properties;
+        let mut best_avail = None::<u64>;
+        let mut best_budget = 0u64;
+        let mut best_usage = 0u64;
+        for i in 0..mem.memory_heap_count as usize {
+            if mem.memory_heaps[i]
+                .flags
+                .contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
+            {
+                let b = budget.heap_budget[i];
+                let u = budget.heap_usage[i];
+                let avail = b.saturating_sub(u);
+                if best_avail.is_none_or(|cur| avail > cur) {
+                    best_avail = Some(avail);
+                    best_budget = b;
+                    best_usage = u;
+                }
+            }
+        }
+        if let Some(avail) = best_avail {
+            return (Some(avail), best_budget, best_usage);
+        }
+    }
+    let mem = unsafe { instance.get_physical_device_memory_properties(pdev) };
+    let max_heap = (0..mem.memory_heap_count as usize)
+        .filter(|&i| {
+            mem.memory_heaps[i]
+                .flags
+                .contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
+        })
+        .map(|i| mem.memory_heaps[i].size)
+        .max()
+        .unwrap_or(0);
+    (None, max_heap, 0)
+}
+
 pub(super) fn report(
     instance: &ash::Instance,
     pdev: vk::PhysicalDevice,
     extended_color_spaces: bool,
+    has_memory_budget: bool,
     formats: &[vk::SurfaceFormatKHR],
 ) {
     eprintln!(
         "rpv: image colorspace_extension={} capability_query=1",
         u8::from(extended_color_spaces)
+    );
+    let (avail, budget, usage) = query_vram(instance, pdev, has_memory_budget);
+    eprintln!(
+        "rpv: image vram_budget_ext={} vram_avail_mb={} vram_budget_mb={} vram_usage_mb={}",
+        u8::from(has_memory_budget),
+        avail.unwrap_or(budget) >> 20,
+        budget >> 20,
+        usage >> 20,
     );
     let selected = sdr_format(formats);
     if let Some(requested) = selected {

@@ -52,6 +52,21 @@ pub struct ScriptInfo {
     pub timer: Option<f64>,
 }
 
+impl ScriptInfo {
+    /// The canvas the script is laid out on, as libass derives it when a side is missing or 0.
+    pub fn play_res(&self) -> (u32, u32) {
+        match (self.play_res_x, self.play_res_y) {
+            (Some(x), Some(y)) if x > 0 && y > 0 => (x, y),
+            (None, None) => (384, 288),
+            (Some(1280), None) => (1280, 1024),
+            (Some(x), None) => (x, ((u64::from(x) * 3) / 4).max(1) as u32),
+            (None, Some(1024)) => (1280, 1024),
+            (None, Some(y)) => (((u64::from(y) * 4) / 3).max(1) as u32, y),
+            _ => (384, 288),
+        }
+    }
+}
+
 /// `YCbCr Matrix:` from `[Script Info]`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum YcbcrMatrix {

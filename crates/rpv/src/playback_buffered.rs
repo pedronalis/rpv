@@ -29,6 +29,38 @@ impl Metadata {
     }
 }
 
+/// The longest rest of a decoder with nowhere to put more. A command, a frame taken and a presenter
+/// with none wake it; what it alone notices is the audio and the subtitles running down. A paused
+/// file runs down nothing until it resumes, and the subtitles are read 0.2 s ahead: the rest is
+/// shorter than that.
+const REST: Duration = Duration::from_millis(50);
+const PAUSED_REST: Duration = Duration::from_millis(100);
+/// A presenter with no frame asks at most this often, as a decoder that polled would.
+const STARVED: Duration = Duration::from_millis(5);
+
+/// What the decoder sleeps on. Not the thread's park token: a software decoder parks its own thread
+/// on the same one while it waits for its workers, and would take the wake meant for the rest.
+#[derive(Default)]
+struct Rest {
+    woken: std::sync::Mutex<bool>,
+    wake: std::sync::Condvar,
+}
+impl Rest {
+    fn wake(&self) {
+        *self.woken.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.wake.notify_one();
+    }
+    /// Until a wake since the last rest, or `longest`.
+    fn sleep(&self, longest: Duration) {
+        let woken = self.woken.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut woken, _) = self
+            .wake
+            .wait_timeout_while(woken, longest, |woken| !*woken)
+            .unwrap_or_else(|e| e.into_inner());
+        *woken = false;
+    }
+}
+
 enum Command {
     Seek(f64),
     Restore(crate::controls::Position),
@@ -76,6 +108,21 @@ struct Pump {
     output: Option<mpsc::Receiver<Output>>,
     frames: Option<mpsc::Receiver<ReadyFrame>>,
     thread: Option<thread::JoinHandle<()>>,
+    rest: Arc<Rest>,
+    starved: std::cell::Cell<Option<std::time::Instant>>,
+}
+impl Pump {
+    fn wake(&self) {
+        self.rest.wake();
+    }
+    /// The presenter has no frame to show.
+    fn starve(&self) {
+        let now = std::time::Instant::now();
+        if self.starved.get().is_none_or(|last| now - last >= STARVED) {
+            self.starved.set(Some(now));
+            self.wake();
+        }
+    }
 }
 impl Drop for Pump {
     fn drop(&mut self) {
@@ -83,6 +130,7 @@ impl Drop for Pump {
         // Unblock a full output queue before joining; old image leases stay with the renderer.
         self.output.take();
         self.frames.take();
+        self.wake();
         if let Some(worker) = self.thread.take() {
             let _ = worker.join();
         }
@@ -91,7 +139,19 @@ impl Drop for Pump {
 
 pub struct Playback {
     grain_scan: Option<crate::grain_scan::Scan>,
+    /// The scan is over for the decisions that wait on it: answered, failed (an error, a spawn
+    /// that failed) or never started. False until then.
+    scan_over: bool,
+    /// The `cadence-dedup` verdict still measured for this file; dropping it cancels it.
+    cadence_scan: Option<crate::cadence::Scan>,
     grain_model: Option<rpv_image::restore::grain::Model>,
+    grain_floor: [f64; 8],
+    /// The scan's mark: the file was enlarged before it was encoded.
+    upscaled_master: bool,
+    /// The scan's verdict on anime or film; unknown until it answers.
+    content: crate::neural::Content,
+    /// The open file sits under an anime folder (`neural::on_anime_shelf`).
+    anime_shelf: bool,
     direct: Option<Decoder>,
     worker: Option<Pump>,
     pub demux: Metadata,
@@ -111,6 +171,9 @@ pub struct Playback {
     cue_slot: Option<CueSlot>,
     generation: u64,
     sidecar: Vec<crate::subtitle::Cue>,
+    /// The `.srt` beside the video shows instead of any embedded track; on from the start
+    /// when there is one.
+    pub sidecar_shown: bool,
 }
 impl Playback {
     pub fn open(path: &Path) -> Result<Self> {
@@ -123,7 +186,13 @@ impl Playback {
     pub(super) fn from_decoder(mut media: Decoder) -> Self {
         Self {
             grain_scan: None,
+            scan_over: false,
+            cadence_scan: None,
             grain_model: None,
+            grain_floor: [0.0; 8],
+            upscaled_master: false,
+            content: crate::neural::Content::Unknown,
+            anime_shelf: false,
             demux: Metadata {
                 attachments: media.demux.attachments().to_vec(),
                 streams: media.demux.streams().to_vec(),
@@ -143,6 +212,7 @@ impl Playback {
             cues_version: media.cues_version,
             generation: 0,
             cue_slot: None,
+            sidecar_shown: !media.sidecar.is_empty(),
             sidecar: media.sidecar.clone(),
             direct: Some(media),
             worker: None,
@@ -151,20 +221,72 @@ impl Playback {
     /// Start after opening/preroll; all file/cache work stays on the scan worker.
     pub fn start_grain_scan(&mut self, path: &Path, cache: std::path::PathBuf) {
         self.grain_scan = None;
+        self.scan_over = false;
         self.grain_model = None;
-        if self.video_index != u32::MAX {
-            self.grain_scan = crate::grain_scan::Scan::spawn(path.to_owned(), cache).ok();
+        self.grain_floor = [0.0; 8];
+        self.upscaled_master = false;
+        self.content = crate::neural::Content::Unknown;
+        self.anime_shelf = crate::neural::on_anime_shelf(path);
+        if self.video_index == u32::MAX {
+            self.scan_over = true;
+            return;
         }
+        // A cached result is taken now, before the first picture: the mark it carries picks
+        // the graph, so opening a cached marked file builds the pipeline once.
+        if let Some(report) = crate::grain_scan::cached(path, cache.clone()) {
+            self.upscaled_master = report.upscaled;
+            self.content = crate::neural::with_shelf(report.content, self.anime_shelf);
+            self.grain_model = Some(report.model);
+            self.grain_floor = report.floor;
+            self.scan_over = true;
+            return;
+        }
+        self.scan_started(crate::grain_scan::Scan::spawn(path.to_owned(), cache));
+    }
+    /// A scan that could not start is over: nothing will answer.
+    fn scan_started(&mut self, spawned: std::io::Result<crate::grain_scan::Scan>) {
+        self.scan_over = spawned.is_err();
+        self.grain_scan = spawned.ok();
+    }
+    /// No scan for this file (no cache directory): over from the start.
+    pub fn no_grain_scan(&mut self) {
+        self.grain_scan = None;
+        self.scan_over = true;
+    }
+    /// Whether the scan is over: answered, failed or never started. Read after `grain_model`.
+    pub fn scan_over(&self) -> bool {
+        self.scan_over
     }
     /// No lock or I/O on the presentation thread. Synthesis consumes this in stage five.
     pub fn grain_model(&mut self) -> Option<&rpv_image::restore::grain::Model> {
         if let Some(result) = self.grain_scan.as_ref().and_then(|scan| scan.poll()) {
             self.grain_scan = None;
+            // An error is an end too: no answer will come for this file.
+            self.scan_over = true;
             if let Ok(report) = result {
+                self.upscaled_master = report.upscaled;
+                self.content = crate::neural::with_shelf(report.content, self.anime_shelf);
                 self.grain_model = Some(report.model);
+                self.grain_floor = report.floor;
             }
         }
         self.grain_model.as_ref()
+    }
+    /// The scan's flat-area texture floor; zeros until the scan finishes. Read after `grain_model`.
+    pub fn grain_floor(&self) -> [f64; 8] {
+        self.grain_floor
+    }
+    /// Arrives with the grain model, when the background scan finishes; false until then.
+    pub fn upscaled_master(&self) -> bool {
+        self.upscaled_master
+    }
+    /// The open file sits under an anime folder: known at open.
+    pub fn anime_shelf(&self) -> bool {
+        self.anime_shelf
+    }
+    /// Arrives with the grain model too; unknown until then.
+    pub fn content(&self) -> crate::neural::Content {
+        self.content
     }
     pub fn use_device(&mut self, ctx: &Arc<DeviceContext>) -> Result<()> {
         if self.current.is_some() {
@@ -177,6 +299,16 @@ impl Playback {
             .ok_or_else(disconnected)?
             .use_device(ctx)
     }
+    /// `cadence-dedup` on this file: call at open, before the first picture and without
+    /// [`Self::use_device`], whose pictures the removal cannot measure.
+    pub fn set_cadence(&mut self, open: crate::cadence::Open) -> Result<()> {
+        self.direct
+            .as_mut()
+            .ok_or_else(disconnected)?
+            .set_cadence(open.state, open.step);
+        self.cadence_scan = open.scan;
+        Ok(())
+    }
     /// Call after preroll/restore, while the media clock is paused.
     pub fn start_buffering(&mut self) -> Result<()> {
         let Some(media) = self.direct.take() else {
@@ -188,14 +320,18 @@ impl Playback {
         // including while video is backpressured or its demux has reached EOF.
         let (output, replies) = mpsc::channel();
         let generation = self.generation;
+        let rest = Arc::<Rest>::default();
+        let worker_rest = rest.clone();
         let worker = thread::Builder::new()
             .name("rpv-media".into())
-            .spawn(move || decode(media, generation, input, frames, output))?;
+            .spawn(move || decode(media, generation, input, frames, output, worker_rest))?;
         self.worker = Some(Pump {
             commands: Some(commands),
             output: Some(replies),
             frames: Some(ready),
             thread: Some(worker),
+            rest,
+            starved: Default::default(),
         });
         Ok(())
     }
@@ -282,21 +418,20 @@ impl Playback {
             if self.pending.len() >= READY {
                 return Ok(());
             }
-            match self
-                .worker
-                .as_ref()
-                .ok_or_else(disconnected)?
-                .frames
-                .as_ref()
-                .unwrap()
-                .try_recv()
-            {
+            let worker = self.worker.as_ref().ok_or_else(disconnected)?;
+            match worker.frames.as_ref().unwrap().try_recv() {
                 Ok(ReadyFrame { generation, frame }) => {
+                    worker.wake();
                     if generation == self.generation {
                         self.pending.push_back(frame);
                     }
                 }
-                Err(mpsc::TryRecvError::Empty) => return Ok(()),
+                Err(mpsc::TryRecvError::Empty) => {
+                    if !self.eof {
+                        worker.starve();
+                    }
+                    return Ok(());
+                }
                 Err(mpsc::TryRecvError::Disconnected) => return Err(disconnected()),
             }
             self.drain_notices()?;
@@ -330,14 +465,14 @@ impl Playback {
             self.apply(state);
             return Ok(());
         }
-        self.worker
-            .as_ref()
-            .ok_or_else(disconnected)?
+        let worker = self.worker.as_ref().ok_or_else(disconnected)?;
+        worker
             .commands
             .as_ref()
             .unwrap()
             .send((self.generation, command))
             .map_err(|_| disconnected())?;
+        worker.wake();
         // Consume the old bounded output before awaiting the acknowledged new generation.
         loop {
             // Draining frames unblocks a producer that was already publishing the old generation.
@@ -354,10 +489,12 @@ impl Playback {
                     .unwrap()
                     .try_recv()
                 {
-                    Ok(ReadyFrame { generation, frame }) if generation == self.generation => {
-                        self.pending.push_back(frame)
+                    Ok(ReadyFrame { generation, frame }) => {
+                        self.worker.as_ref().unwrap().wake();
+                        if generation == self.generation {
+                            self.pending.push_back(frame);
+                        }
                     }
-                    Ok(_) => (),
                     Err(mpsc::TryRecvError::Empty) => break,
                     Err(mpsc::TryRecvError::Disconnected) => return Err(disconnected()),
                 }
@@ -392,8 +529,53 @@ impl Playback {
     pub fn cycle_audio(&mut self) -> Result<()> {
         self.command(Command::Audio)
     }
+    /// The next subtitle, as `j`: with a file beside the video, that file, then none, then
+    /// each embedded track.
     pub fn cycle_subtitle(&mut self) -> Result<()> {
-        self.command(Command::Subtitle)
+        if self.sidecar.is_empty() {
+            return self.command(Command::Subtitle);
+        }
+        let embedded: Vec<u32> = self
+            .demux
+            .streams
+            .iter()
+            .filter(|s| s.kind == StreamKind::Subtitle)
+            .map(|s| s.index)
+            .collect();
+        if self.sidecar_shown {
+            if self.subtitle_index.is_none() {
+                // Nothing decodes under the file: hiding it needs no seek.
+                self.sidecar_shown = false;
+                return Ok(());
+            }
+            return self.select_subtitle(None);
+        }
+        let next = match self.subtitle_index {
+            None => embedded.first().copied(),
+            Some(i) => embedded
+                .iter()
+                .position(|e| *e == i)
+                .and_then(|n| embedded.get(n + 1).copied()),
+        };
+        match next {
+            Some(index) => self.select_subtitle(Some(index)),
+            None => self.show_sidecar(),
+        }
+    }
+    /// The file beside the video exists.
+    pub fn has_sidecar(&self) -> bool {
+        !self.sidecar.is_empty()
+    }
+    /// Shows the file beside the video; the embedded track stops.
+    pub fn show_sidecar(&mut self) -> Result<()> {
+        if self.sidecar.is_empty() {
+            return Err(Error::Invalid("no subtitle file beside the video".into()));
+        }
+        self.sidecar_shown = true;
+        if self.subtitle_index.is_some() {
+            self.command(Command::SelectSubtitle(None))?;
+        }
+        Ok(())
     }
     /// Plays the audio stream `index`, as `#` does when it reaches it.
     pub fn select_audio(&mut self, index: u32) -> Result<()> {
@@ -401,18 +583,25 @@ impl Playback {
     }
     /// Shows the subtitle stream `index`, or none, as `j` does when it reaches it.
     pub fn select_subtitle(&mut self, index: Option<u32>) -> Result<()> {
+        self.sidecar_shown = false;
         self.command(Command::SelectSubtitle(index))
     }
-    pub fn subtitle_revision(&self) -> (u64, u64, bool, Option<u32>) {
+    pub fn subtitle_revision(&self) -> (u64, u64, bool, Option<u32>, bool) {
         (
             self.generation,
-            self.cues_version,
+            // The embedded track decoding under the file beside the video changes nothing shown.
+            if self.sidecar_shown {
+                0
+            } else {
+                self.cues_version
+            },
             self.subtitles_visible,
             self.subtitle_index,
+            self.sidecar_shown,
         )
     }
     pub fn rich_subtitles(&self) -> bool {
-        self.sidecar.is_empty()
+        !self.sidecar_shown
             && self.subtitles_visible
             && self.demux.streams.iter().any(|s| {
                 Some(s.index) == self.subtitle_index
@@ -422,14 +611,30 @@ impl Playback {
                     )
             })
     }
+    /// Plain text on screen: a sidecar file or an SRT track, drawn with a subtitle look.
+    pub fn plain_subtitles(&self) -> bool {
+        self.subtitles_visible && (self.sidecar_shown || self.subtitle_codec() == Some(&Codec::Srt))
+    }
+    /// The codec of the subtitle track on screen; `None` without one.
+    pub fn subtitle_codec(&self) -> Option<&Codec> {
+        static SRT: Codec = Codec::Srt;
+        if self.sidecar_shown {
+            return Some(&SRT);
+        }
+        self.demux
+            .streams
+            .iter()
+            .find(|s| Some(s.index) == self.subtitle_index)
+            .map(|s| &s.codec)
+    }
     /// Selected subtitle data, retaining rich ASS events for the compositor.
     pub fn subtitle_cues(&self) -> &[crate::subtitle::Cue] {
         if !self.subtitles_visible {
             &[]
-        } else if self.sidecar.is_empty() {
-            &self.cues
-        } else {
+        } else if self.sidecar_shown {
             &self.sidecar
+        } else {
+            &self.cues
         }
     }
     pub fn subtitle(&self, time: f64) -> String {
@@ -455,6 +660,7 @@ fn decode(
     commands: mpsc::Receiver<(u64, Command)>,
     frames: mpsc::SyncSender<ReadyFrame>,
     output: mpsc::Sender<Output>,
+    rest: Arc<Rest>,
 ) {
     let mut ended = false;
     let mut backpressure = false;
@@ -462,18 +668,18 @@ fn decode(
     let mut tracks = (media.audio_index, media.subtitle_index);
     let cue_slot: CueSlot = Arc::default();
     loop {
-        let command = if ended || backpressure {
-            match commands.recv_timeout(Duration::from_millis(5)) {
-                Ok(c) => Some(c),
-                Err(mpsc::RecvTimeoutError::Timeout) => None,
-                Err(mpsc::RecvTimeoutError::Disconnected) => return,
-            }
-        } else {
-            match commands.try_recv() {
-                Ok(c) => Some(c),
-                Err(mpsc::TryRecvError::Empty) => None,
-                Err(mpsc::TryRecvError::Disconnected) => return,
-            }
+        if ended || backpressure {
+            // A wake since the last look at the queues is kept: this returns at once.
+            rest.sleep(if media.audio.paused() {
+                PAUSED_REST
+            } else {
+                REST
+            });
+        }
+        let command = match commands.try_recv() {
+            Ok(c) => Some(c),
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => return,
         };
         if let Some((next, command)) = command {
             generation = next;
@@ -540,5 +746,44 @@ fn decode(
             // responsive without spinning while the output clock catches up.
             backpressure = true;
         }
+    }
+}
+
+#[cfg(test)]
+mod scan_over_tests {
+    use super::Playback;
+    use std::{
+        path::Path,
+        time::{Duration, Instant},
+    };
+    fn open() -> Playback {
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-data/matrix-h264-aac.mkv");
+        Playback::open(&path).unwrap()
+    }
+    #[test]
+    fn a_scan_that_fails_or_never_starts_is_over_without_an_answer() {
+        // A spawn that fails: over at once, no model.
+        let mut playback = open();
+        assert!(!playback.scan_over());
+        playback.scan_started(Err(std::io::Error::other("no thread")));
+        assert!(playback.scan_over());
+        assert!(playback.grain_model().is_none());
+        // A scan that ends with an error (a file it cannot read): over once polled, no model.
+        let mut playback = open();
+        let cache = std::env::temp_dir().join(format!("rpv-scan-over-{}", std::process::id()));
+        playback.start_grain_scan(Path::new("/nonexistent/rpv-scan-over.mkv"), cache.clone());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !playback.scan_over() {
+            assert!(playback.grain_model().is_none());
+            assert!(Instant::now() < deadline, "the failed scan never ended");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(playback.grain_model().is_none());
+        // No scan at all (no cache directory): over from the start.
+        let mut playback = open();
+        playback.no_grain_scan();
+        assert!(playback.scan_over());
+        let _ = std::fs::remove_dir_all(cache);
     }
 }

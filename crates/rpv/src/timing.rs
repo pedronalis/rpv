@@ -351,6 +351,8 @@ pub fn analyze_vrr(rows: &[Row], step_ns: Option<u64>) -> VrrReport {
 pub struct MissedRefreshes {
     last: Option<(u64, u64)>,
     count: u64,
+    /// The present after a held still: the interval leading to it is the hold, not a loss.
+    after_hold: u64,
 }
 
 impl MissedRefreshes {
@@ -363,6 +365,7 @@ impl MissedRefreshes {
         if let Some((last, at)) = self.last
             && playing
             && seq == last + 1
+            && seq != self.after_hold
             && refresh_ns > 0
         {
             let interval = actual_ns.saturating_sub(at);
@@ -374,6 +377,10 @@ impl MissedRefreshes {
     }
     pub fn count(&self) -> u64 {
         self.count
+    }
+    /// The picture is held and present `next_seq` will be the first after the hold.
+    pub fn hold(&mut self, next_seq: u64) {
+        self.after_hold = next_seq;
     }
 }
 
@@ -604,6 +611,19 @@ mod exact_tests {
                 }
             })
             .collect()
+    }
+
+    #[test]
+    fn a_held_still_is_not_counted_as_missed_refreshes() {
+        let mut missed = MissedRefreshes::default();
+        missed.observe(1, 1000, 1000, true);
+        missed.observe(2, 2000, 1000, true);
+        // Paused 0.5 s with nothing presented, then playing again.
+        missed.hold(3);
+        missed.observe(3, 502_000, 1000, true);
+        missed.observe(4, 503_000, 1000, true);
+        missed.observe(5, 505_000, 1000, true);
+        assert_eq!(missed.count(), 1);
     }
 
     #[test]

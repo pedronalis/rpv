@@ -37,8 +37,32 @@ pub struct Settings {
     pub clean: bool,
     /// Stroke-contour cleanup on the luma plane; its grain-model limit is per frame.
     pub dering: bool,
+    /// Light noise reducer on the luma plane, after cleanup and contour, before deband.
+    pub denoise: bool,
+    /// Grain guard after the luma stages: the file's own flat-area texture is kept. The
+    /// per-file floor it needs is frame data, not a setting.
+    pub guard: bool,
+    /// Edge-directed 2x luma enlargement before the scaler (4:2:0 SDR sources, with or without
+    /// the guided chroma; `Plan::new` refuses anything else). The scaler then reads a 2x source.
+    pub edge: bool,
+    /// A neural network replaces cleanup and contour inside the restore stage (4:2:0 8/10-bit
+    /// sources). With `edge` as well it is the 2x network: it takes the edge stage's place (the
+    /// enlarged geometry, the grain at the enlarged size) and the restore stage does not run.
+    /// The network itself is attached to the pipeline.
+    pub neural: bool,
     pub chroma_guided: bool,
     pub measure_peak: bool,
+    pub linear_fp16: bool,
+}
+impl Settings {
+    /// The guided chroma is set and the source can have it; a picture turns it on.
+    pub(crate) fn guides_chroma(&self) -> bool {
+        let s = &self.source;
+        self.chroma_guided
+            && s.subsampling == [1, 1]
+            && matches!(s.depth, 8 | 10)
+            && s.packing != Packing::Gbr
+    }
 }
 #[derive(Debug)]
 pub struct Plan {
@@ -59,8 +83,46 @@ pub struct Plan {
     pub(crate) scale_domain: rpv_image::filter::Domain,
     /// IPT matrices of the tone stage (ToneDomain::Ipt only).
     pub(crate) ipt: Option<rpv_image::tone::Ipt>,
+    /// Size of the picture the scaler reads: the visible source, doubled by the edge stage.
+    pub(crate) scaler_source: [u32; 2],
+}
+/// The separable filter that takes `src` samples to `dst`.
+fn scale_filter(filter: Filter, src: u32, dst: u32) -> Filter {
+    if dst < src {
+        Filter::Lanczos3
+    } else {
+        filter.separable()
+    }
+}
+/// Words of a [`filter_table`] of the scaler from `src` to `dst` samples, whatever its offset.
+fn scale_room(filter: Filter, src: u32, dst: u32) -> Result<usize> {
+    let taps = rpv_image::filter::taps_bound(scale_filter(filter, src, dst), src, dst)
+        .map_err(|_| Error::Invalid("production filter"))?;
+    Ok(2 * (8 + 4 * dst as usize + 2 * taps * dst as usize))
 }
 impl Plan {
+    /// The separable scaler's weights with its sampling moved by `shift` input pixels.
+    pub(crate) fn scale_weights(&self, shift: [f64; 2]) -> Result<[rpv_image::filter::Weights; 2]> {
+        let (v, dst) = (self.scaler_source, self.settings.output);
+        let axis = |i: usize| {
+            rpv_image::filter::weights(
+                scale_filter(self.settings.filter, v[i], dst[i]),
+                v[i],
+                dst[i],
+                shift[i],
+            )
+            .map_err(|_| Error::Invalid("production filter"))
+        };
+        Ok([axis(0)?, axis(1)?])
+    }
+    /// Words kept for the separable scaler's table on axis `i`.
+    pub(crate) fn scale_room(&self, i: usize) -> Result<usize> {
+        scale_room(
+            self.settings.filter,
+            self.scaler_source[i],
+            self.settings.output[i],
+        )
+    }
     pub fn settings(&self) -> &Settings {
         &self.settings
     }
@@ -75,6 +137,25 @@ impl Plan {
     pub fn restore_bytes(&self) -> u64 {
         restore_bytes(&self.settings)
     }
+    pub fn edge(&self) -> bool {
+        self.settings.edge
+    }
+    pub fn neural(&self) -> bool {
+        self.settings.neural
+    }
+    /// The 2x network: the edge stage's geometry with the network's picture in place of its own.
+    pub fn neural_2x(&self) -> bool {
+        self.settings.neural && self.settings.edge
+    }
+    /// Extent of the picture the scaler reads (twice the visible source with the edge stage).
+    pub fn scaler_source(&self) -> [u32; 2] {
+        self.scaler_source
+    }
+    /// The `restored` buffer: the restore planes, then (edge stage) the 2x luma plane as two
+    /// words per source pixel.
+    pub fn restored_bytes(&self) -> u64 {
+        self.restore_bytes() + edge_plane_bytes(&self.settings)
+    }
     pub fn polar_scale(&self) -> bool {
         self.polar_scale
     }
@@ -87,11 +168,33 @@ impl Plan {
     pub fn ipt(&self) -> Option<rpv_image::tone::Ipt> {
         self.ipt
     }
+    pub fn separable_2d(&self) -> bool {
+        !self.polar_scale
+            && self.scaler_source[0] != self.settings.output[0]
+            && self.scaler_source[1] != self.settings.output[1]
+    }
+    pub fn linear_fp16(&self) -> bool {
+        self.settings.linear_fp16 && !self.separable_2d()
+    }
+    pub fn tone_is_clamp(&self) -> bool {
+        !self.settings.measure_peak
+            && self.parameter_words[2][4] == 0
+            && self.parameter_words[2][3] == self.parameter_words[2][5]
+    }
+    pub fn has_margins(&self) -> bool {
+        self.settings.origin != [0, 0] || self.settings.output != self.settings.canvas
+    }
+    pub fn can_direct_encode_2x(&self) -> bool {
+        self.neural_2x()
+            && self.scaler_source == self.settings.output
+            && !self.has_margins()
+            && self.tone_is_clamp()
+    }
 
     pub(crate) fn bindings(&self, mode: usize) -> (usize, usize) {
-        let horizontal = self.settings.source.visible[0] != self.settings.output[0];
+        let horizontal = self.scaler_source[0] != self.settings.output[0];
         match mode {
-            0 | 8..=10 => (0, 0),
+            0 | 8..=17 => (0, 0),
             1 => (0, usize::from(self.float_extents.len() > 1)),
             2 => {
                 if horizontal {
@@ -101,6 +204,7 @@ impl Plan {
                 }
             }
             3 | 5 | 6 | 7 => (self.linear_index, self.linear_index),
+            19 => (0, self.float_extents.len()),
             _ => (self.linear_index, self.float_extents.len()),
         }
     }
@@ -147,6 +251,31 @@ impl Plan {
                 "dynamic peak requires target black below the 1nit measurement floor",
             ));
         }
+        if settings.edge
+            && (s.subsampling != [1, 1]
+                || !matches!(s.depth, 8 | 10)
+                || s.packing == Packing::Gbr
+                || matches!(settings.color.transfer, 16 | 18))
+        {
+            return Err(Error::Invalid("edge stage source"));
+        }
+        if settings.neural
+            && (s.subsampling != [1, 1]
+                || !matches!(s.depth, 8 | 10)
+                || s.packing == Packing::Gbr
+                || matches!(settings.color.transfer, 16 | 18))
+        {
+            return Err(Error::Invalid("neural stage source"));
+        }
+        // What the scaler sees: with the edge stage the visible source is twice as large.
+        let v = if settings.edge {
+            s.visible.map(|n| n * 2)
+        } else {
+            s.visible
+        };
+        if v.iter().any(|&n| n > 8192) {
+            return Err(Error::Invalid("edge stage extent"));
+        }
         let transform = rpv_image::color::Transform::new(settings.color, settings.target)
             .map_err(|_| Error::Invalid("production color"))?;
         let curve =
@@ -162,15 +291,9 @@ impl Plan {
             rpv_image::filter::weights(filter, n, target, offset)
                 .map_err(|_| Error::Invalid("production filter"))
         };
-        let filter = |src, dst| {
-            if dst < src {
-                Filter::Lanczos3
-            } else {
-                settings.filter.separable()
-            }
-        };
-        let scale_x = weights(filter(s.visible[0], dst[0]), s.visible[0], dst[0], 0.0)?;
-        let scale_y = weights(filter(s.visible[1], dst[1]), s.visible[1], dst[1], 0.0)?;
+        let filter = |src, dst| scale_filter(settings.filter, src, dst);
+        let scale_x = weights(filter(v[0], dst[0]), v[0], dst[0], 0.0)?;
+        let scale_y = weights(filter(v[1], dst[1]), v[1], dst[1], 0.0)?;
         let location = settings
             .color
             .chroma_location
@@ -192,11 +315,10 @@ impl Plan {
         )
         .map_err(|_| Error::Invalid("production chroma"))?;
         validate_chroma_tiles(&chroma_y)?;
-        let horizontal = s.visible[0] != dst[0];
-        let vertical = s.visible[1] != dst[1];
+        let horizontal = v[0] != dst[0];
+        let vertical = v[1] != dst[1];
         let polar = settings.filter == Filter::PolarCubic;
-        let polar_scale =
-            polar && (horizontal || vertical) && dst[0] >= s.visible[0] && dst[1] >= s.visible[1];
+        let polar_scale = polar && (horizontal || vertical) && dst[0] >= v[0] && dst[1] >= v[1];
         let polar_chroma = polar && s.subsampling == [1, 1];
         // Polar upscaling encodes the source primaries' signal as mpv
         // (--sigmoid-upscaling=no): SDR gamma 1/2.4, HDR PQ; separable stays linear.
@@ -217,17 +339,17 @@ impl Plan {
             ),
         };
         let mut float_extents = vec![if polar_scale {
-            s.visible
+            v
         } else if horizontal && vertical {
-            [s.visible[0].max(dst[0]), s.visible[1].max(dst[1])]
+            [v[0].max(dst[0]), v[1].max(dst[1])]
         } else {
-            s.visible
+            v
         }];
         let linear_index = if polar_scale {
             float_extents.push(dst);
             1
         } else if horizontal {
-            float_extents.push([dst[0], s.visible[1]]);
+            float_extents.push([dst[0], v[1]]);
             if vertical { 0 } else { 1 }
         } else if vertical {
             float_extents.push(dst);
@@ -238,15 +360,32 @@ impl Plan {
         for (axis, bound) in float_extents[linear_index].iter_mut().zip(settings.canvas) {
             *axis = (*axis).max(bound);
         }
+        let separable_2d = !polar_scale && horizontal && vertical;
+        let linear_fp16 = settings.linear_fp16 && !separable_2d;
         let float_bytes: u64 = float_extents
             .iter()
-            .map(|e| u64::from(e[0]) * u64::from(e[1]) * 16)
+            .enumerate()
+            .map(|(i, e)| {
+                let bpp = if i == linear_index && linear_fp16 {
+                    8
+                } else {
+                    16
+                };
+                u64::from(e[0]) * u64::from(e[1]) * bpp
+            })
             .sum();
         let output_bytes = u64::from(settings.canvas[0])
             * u64::from(settings.canvas[1])
             * if settings.target.bit_depth <= 8 { 4 } else { 8 };
         let table_bytes: [usize; 4] = [&chroma_x, &chroma_y, &scale_x, &scale_y]
             .map(|w| w.rows.len() * 16 + w.rows.iter().map(|r| r.taps.len() * 8).sum::<usize>());
+        // The scaler's tables keep room for the camera lock's offsets (`Plan::scale_weights`).
+        let table_bytes = [
+            table_bytes[0],
+            table_bytes[1],
+            scale_room(settings.filter, v[0], dst[0])? * 2,
+            scale_room(settings.filter, v[1], dst[1])? * 2,
+        ];
         let parameter_bytes = crate::production::parameter_count(s.extent) * 4
             + 256 * 4
             + 64 * 4
@@ -254,18 +393,31 @@ impl Plan {
             + crate::transfer_table::BYTES
             + crate::transfer_table::power_bytes(settings.color.transfer)
             + (rpv_image::filter::POLAR_INTERVALS + 1) * 4;
+        // A network runs in slices: the pipeline keeps the finished output in a hold buffer of
+        // its own and a second upload for the frame ahead (`Pipeline::enable_slicing`).
+        let slicing_bytes = if settings.neural {
+            let scale = if settings.edge { 2 } else { 1 };
+            16 * u64::from(s.extent[0]) * u64::from(s.extent[1]) * scale * scale
+                + upload_bytes
+                + 128
+        } else {
+            0
+        };
         let nominal_bytes = float_bytes
             .checked_add(output_bytes)
             .and_then(|v| v.checked_add(upload_bytes))
+            .and_then(|v| v.checked_add(slicing_bytes))
             .and_then(|v| {
-                let scratch = float_extents
-                    .get(1)
-                    .map_or(0, |e| u64::from(e[0]) * u64::from(e[1]) * 16);
-                v.checked_add(if scratch >= restore_bytes(&settings) {
-                    0
-                } else {
-                    restore_bytes(&settings)
-                })
+                let scratch = float_extents.get(1).map_or(0, |e| {
+                    let bpp = if linear_index == 1 && linear_fp16 {
+                        8
+                    } else {
+                        16
+                    };
+                    u64::from(e[0]) * u64::from(e[1]) * bpp
+                });
+                let restored = restore_bytes(&settings) + edge_plane_bytes(&settings);
+                v.checked_add(if scratch >= restored { 0 } else { restored })
             })
             .and_then(|v| v.checked_add(parameter_bytes as u64))
             .ok_or(Error::Invalid("production byte overflow"))?;
@@ -286,12 +438,31 @@ impl Plan {
             polar_chroma,
             scale_domain,
             ipt,
+            scaler_source: v,
         })
+    }
+}
+/// Output of the edge stage: the 2x2 block of every visible source pixel, two words each.
+fn edge_plane_bytes(settings: &Settings) -> u64 {
+    if settings.edge && !settings.neural {
+        8 * u64::from(settings.source.visible[0]) * u64::from(settings.source.visible[1])
+    } else {
+        0
     }
 }
 fn restore_bytes(settings: &Settings) -> u64 {
     let s = settings.source;
-    if !(settings.deband.enabled || settings.clean || settings.dering)
+    // The 2x network reads the raw planes and hands a finished picture to the conversion.
+    if settings.neural && settings.edge {
+        return 0;
+    }
+    // The network is one stage standing in for cleanup and contour.
+    let (clean, dering) = if settings.neural {
+        (true, false)
+    } else {
+        (settings.clean, settings.dering)
+    };
+    if !(settings.deband.enabled || clean || dering || settings.denoise)
         || s.subsampling != [1, 1]
         || !matches!(s.depth, 8 | 10)
         || s.packing == Packing::Gbr
@@ -301,8 +472,10 @@ fn restore_bytes(settings: &Settings) -> u64 {
     let [w, h] = s.extent;
     4 * u64::from(w.div_ceil(2))
         * u64::from(h + h.div_ceil(2))
-        * if u64::from(settings.clean)
-            + u64::from(settings.dering)
+        * if u64::from(clean)
+            + u64::from(dering)
+            + u64::from(settings.denoise)
+            + u64::from(settings.guard && (clean || dering || settings.denoise))
             + u64::from(settings.deband.enabled)
             >= 2
         {
@@ -392,8 +565,43 @@ pub(crate) mod tests {
             deband: Default::default(),
             clean: false,
             dering: false,
+            denoise: false,
+            guard: false,
+            edge: false,
+            neural: false,
             chroma_guided: false,
             measure_peak: false,
+            linear_fp16: false,
+        }
+    }
+    #[test]
+    fn shifted_scale_tables_fit_the_room_kept_for_them() {
+        // The edge stage doubles the input: 3840 -> 2560 is a 1080p picture on a 1440p screen.
+        for (src, dst) in [
+            (3840, 2560),
+            (3840, 1440),
+            (2160, 1440),
+            (1920, 2560),
+            (96, 128),
+        ] {
+            for filter in [
+                Filter::Bilinear,
+                Filter::CatmullRom,
+                Filter::Lanczos3,
+                Filter::PolarCubic,
+            ] {
+                let room = scale_room(filter, src, dst).unwrap();
+                for shift in [-4.0, -1.75, -0.5, -0.125, 0.0, 0.375, 1.0, 2.5, 4.0] {
+                    let w =
+                        rpv_image::filter::weights(scale_filter(filter, src, dst), src, dst, shift)
+                            .unwrap();
+                    let len = filter_table(&w, 1.0).unwrap().len();
+                    assert!(
+                        len <= room,
+                        "{filter:?} {src}->{dst} shift {shift}: {len} > {room}"
+                    );
+                }
+            }
         }
     }
     #[test]
@@ -484,6 +692,49 @@ pub(crate) mod tests {
         assert!(nonzero > 0, "fixture no longer distinguishes FP32 rounding");
     }
     #[test]
+    fn neural_off_keeps_the_restore_buffer_and_on_counts_one_stage_for_cleanup_and_contour() {
+        let single = 4 * (1920u64 / 2) * (1080 + 540);
+        for mask in 0..16u32 {
+            let (clean, dering, denoise, deband) =
+                (mask & 1 != 0, mask & 2 != 0, mask & 4 != 0, mask & 8 != 0);
+            let mut s = settings([1920, 1080], [1920, 1080]);
+            (s.clean, s.dering, s.denoise, s.deband.enabled) = (clean, dering, denoise, deband);
+            // Today's rule: nothing set is no buffer; two or more stages need two regions.
+            let stages =
+                u64::from(clean) + u64::from(dering) + u64::from(denoise) + u64::from(deband);
+            let today = if stages == 0 {
+                0
+            } else {
+                single * if stages >= 2 { 2 } else { 1 }
+            };
+            let off = Plan::new(s.clone(), 0).unwrap();
+            assert_eq!(off.restore_bytes(), today, "{mask}");
+            assert!(!off.neural());
+            // The network is one stage in place of cleanup and contour.
+            s.neural = true;
+            let on = Plan::new(s, 0).unwrap();
+            let after = u64::from(denoise) + u64::from(deband);
+            assert_eq!(
+                on.restore_bytes(),
+                single * if after >= 1 { 2 } else { 1 },
+                "{mask}"
+            );
+        }
+        let mut s = settings([1280, 720], [1280, 720]);
+        s.neural = true;
+        s.edge = true;
+        s.output = [2560, 1440];
+        s.canvas = s.output;
+        let twice = Plan::new(s, 0).unwrap();
+        assert!(twice.neural_2x());
+        assert_eq!(twice.scaler_source(), [2560, 1440]);
+        assert_eq!(
+            twice.restored_bytes(),
+            0,
+            "no restore planes, no edge plane"
+        );
+    }
+    #[test]
     fn cleanup_and_deband_share_scratch_with_distinct_compact_plane_regions() {
         for (source, output, uploads) in [
             ([3840, 2160], [2560, 1440], 24_883_200),
@@ -526,6 +777,57 @@ pub(crate) mod tests {
         }
     }
     #[test]
+    fn noise_reducer_alone_needs_one_region_and_more_stages_need_two_within_budget() {
+        let source = [3840, 2160];
+        let single = 4 * u64::from(source[0] / 2) * u64::from(source[1] + source[1] / 2);
+        for (clean, dering, deband, regions) in [
+            (false, false, false, 1),
+            (true, false, false, 2),
+            (false, true, false, 2),
+            (false, false, true, 2),
+            (true, true, true, 2),
+        ] {
+            let mut s = settings(source, [2560, 1440]);
+            s.denoise = true;
+            s.clean = clean;
+            s.dering = dering;
+            s.deband.enabled = deband;
+            let p = Plan::new(s, 24_883_200).unwrap();
+            assert_eq!(p.restore_bytes(), single * regions);
+            assert!(p.nominal_bytes() <= BUDGET);
+            assert!(p.float_extents.len() <= 2);
+        }
+    }
+    #[test]
+    fn guard_needs_no_region_alone_and_the_second_one_after_any_luma_stage() {
+        let source = [3840, 2160];
+        let single = 4 * u64::from(source[0] / 2) * u64::from(source[1] + source[1] / 2);
+        for (clean, dering, denoise, deband, regions) in [
+            (false, false, false, false, 0),
+            (false, false, false, true, 1),
+            (true, false, false, false, 2),
+            (false, true, false, false, 2),
+            (false, false, true, false, 2),
+            (true, true, true, true, 2),
+        ] {
+            let mut s = settings(source, [2560, 1440]);
+            s.guard = true;
+            s.clean = clean;
+            s.dering = dering;
+            s.denoise = denoise;
+            s.deband.enabled = deband;
+            let p = Plan::new(s, 24_883_200).unwrap();
+            assert_eq!(p.restore_bytes(), single * regions);
+            assert!(p.nominal_bytes() <= BUDGET);
+            assert!(p.float_extents.len() <= 2);
+        }
+        // The key alone changes nothing for a source that restores nothing.
+        let mut s = settings(source, [2560, 1440]);
+        let before = Plan::new(s.clone(), 24_883_200).unwrap().restore_bytes();
+        s.guard = true;
+        assert_eq!(Plan::new(s, 24_883_200).unwrap().restore_bytes(), before);
+    }
+    #[test]
     fn restore_is_compact_and_only_allocated_for_supported_enabled_sources() {
         for depth in [8, 10, 12] {
             for subsampling in [[1, 1], [1, 0], [0, 0]] {
@@ -562,6 +864,68 @@ pub(crate) mod tests {
             assert!(p.float_extents.len() <= 2);
             assert!(p.float_extents[p.linear_index][0] >= dst[0]);
             assert!(p.float_extents[p.linear_index][1] >= dst[1]);
+        }
+    }
+    #[test]
+    fn the_slicing_buffers_count_in_the_budget_of_a_network_plan() {
+        // 1080p to 1440p with the 1x network: the hold buffer and the second upload fit.
+        let mut s = settings([1920, 1080], [2560, 1440]);
+        s.neural = true;
+        let small = Plan::new(s, 3_110_400).unwrap();
+        let classic = Plan::new(settings([1920, 1080], [2560, 1440]), 3_110_400).unwrap();
+        assert_eq!(
+            small.nominal_bytes() - classic.nominal_bytes(),
+            16 * 1920 * 1080 + 3_110_400 + 128,
+            "the hold buffer, the second upload, and the slice params buffer"
+        );
+        // 4K to 1440p: the classic plan fits, the network plan does not (it used to pass here
+        // and fail when the pipeline reserved the hold buffer).
+        let mut s = settings([3840, 2160], [2560, 1440]);
+        assert!(Plan::new(s.clone(), 24_883_200).is_ok());
+        s.neural = true;
+        assert!(Plan::new(s, 24_883_200).is_err());
+    }
+    #[test]
+    fn edge_stage_doubles_what_the_scaler_reads_and_stays_within_the_budget_or_fails_cleanly() {
+        let mut s = settings([1280, 720], [2560, 1440]);
+        let off = Plan::new(s.clone(), 1_382_400).unwrap();
+        assert_eq!(off.scaler_source(), [1280, 720]);
+        assert_eq!(off.restored_bytes(), off.restore_bytes());
+        s.edge = true;
+        let on = Plan::new(s.clone(), 1_382_400).unwrap();
+        assert_eq!(on.scaler_source(), [2560, 1440]);
+        // Two source-sized words per pixel follow the restore planes.
+        assert_eq!(on.restored_bytes(), on.restore_bytes() + 8 * 1280 * 720);
+        assert_eq!(on.float_extents()[0], [2560, 1440]);
+        assert!(on.nominal_bytes() <= BUDGET);
+        // 1080p marked and shown at 1440p: reduction from 2x, separable.
+        let mut s = settings([1920, 1080], [2560, 1440]);
+        s.edge = true;
+        let marked = Plan::new(s, 3_110_400).unwrap();
+        assert!(!marked.polar_scale() && marked.nominal_bytes() <= BUDGET);
+        // 1080p to 4K: the 2x picture is the canvas size, one float image, inside the budget.
+        let mut s = settings([1920, 1080], [3840, 2160]);
+        s.edge = true;
+        assert!(Plan::new(s, 3_110_400).unwrap().nominal_bytes() <= BUDGET);
+        // 1080p to 5K: 2x is smaller than the canvas, two large float images: refused.
+        let mut s = settings([1920, 1080], [5120, 2880]);
+        s.edge = true;
+        assert!(Plan::new(s, 3_110_400).is_err());
+        // The guided chroma runs inside the stage.
+        let mut s = settings([1280, 720], [2560, 1440]);
+        s.chroma_guided = true;
+        s.edge = true;
+        assert!(Plan::new(s, 1_382_400).is_ok());
+        // Sources the stage does not serve.
+        for change in [
+            (|s: &mut Settings| s.source.subsampling = [0, 0]) as fn(&mut Settings),
+            |s| s.source.packing = Packing::Gbr,
+            |s| s.color.transfer = 16,
+        ] {
+            let mut s = settings([1280, 720], [2560, 1440]);
+            change(&mut s);
+            s.edge = true;
+            assert!(Plan::new(s, 1_382_400).is_err());
         }
     }
     #[test]
@@ -663,5 +1027,13 @@ pub(crate) mod tests {
         assert!(Plan::new(s, 0).is_err());
         let s = settings([3840, 2160], [7680, 4320]);
         assert!(Plan::new(s, 0).is_err());
+    }
+    #[test]
+    fn smpte_240m_source_is_planned() {
+        let mut s = settings([65, 49], [129, 95]);
+        s.color.matrix = 7;
+        s.color.transfer = 7;
+        s.color.range = rpv_image::Range::Full;
+        Plan::new(s, 0).unwrap();
     }
 }

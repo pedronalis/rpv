@@ -53,6 +53,43 @@ impl From<vk::Result> for Error {
 }
 pub type Result<T> = std::result::Result<T, Error>;
 
+pub(crate) fn decompress_spv_bytes(compressed: &[u8]) -> Result<Vec<u8>> {
+    let bytes = miniz_oxide::inflate::decompress_to_vec(compressed)
+        .map_err(|_| Error::Invalid("invalid shader stream"))?;
+    if bytes.len() < 20 || bytes.len() % 4 != 0 || bytes[..4] != 0x0723_0203u32.to_le_bytes() {
+        return Err(Error::Invalid("invalid shader SPIR-V header"));
+    }
+    Ok(bytes)
+}
+
+pub(crate) fn decompress_spv(compressed: &[u8]) -> Result<Vec<u32>> {
+    let bytes = decompress_spv_bytes(compressed)?;
+    Ok(bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|w| u32::from_le_bytes(*w))
+        .collect())
+}
+
+pub fn patch_storage_format_rgba16f(words: &mut [u32]) -> usize {
+    let mut patched = 0;
+    let mut at = 5;
+    while at < words.len() {
+        let wc = (words[at] >> 16) as usize;
+        if wc == 0 || at + wc > words.len() {
+            break;
+        }
+        // OpTypeImage = 25: [hdr, id, sampled_ty, dim, depth, arrayed, ms, sampled, img_fmt, ...]
+        if (words[at] & 0xffff) == 25 && wc >= 9 && words[at + 7] == 2 && words[at + 8] == 1 {
+            words[at + 8] = 2; // ImageFormat::Rgba16f
+            patched += 1;
+        }
+        at += wc;
+    }
+    patched
+}
+
 pub struct Context {
     _entry: ash::Entry,
     pub(crate) instance: ash::Instance,

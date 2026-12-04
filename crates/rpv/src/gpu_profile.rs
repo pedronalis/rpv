@@ -14,8 +14,60 @@ pub(super) struct Profile {
     pool: vk::QueryPool,
     bits: u32,
     period: f32,
-    pending: [Option<(u64, bool)>; FRAMES_IN_FLIGHT],
-    output: std::io::BufWriter<std::fs::File>,
+    pending: [Option<(u64, bool, bool, bool)>; FRAMES_IN_FLIGHT],
+    /// The stage file, only under `RPV_GPU_PROFILE`; the timer runs without it.
+    output: Option<std::io::BufWriter<std::fs::File>>,
+    cost: PictureCost,
+    /// Device time of the final step only (OSD, subtitles and `record_encode`: point 4 -> 5).
+    final_cost: PictureCost,
+}
+
+/// The timestamps the picture cost reads: the quality draw's work, from its start through the
+/// image graph, the overlay and the encode, without the copy to the swapchain image (point 5 to
+/// 6), which waits for the compositor to give the image back.
+const COST_FROM: usize = 0;
+const FINAL_FROM: usize = 4;
+const COST_TO: usize = 5;
+
+/// The card is 2-3 times slower for 0.3-0.45 s after an idle stretch (AGENTS.md): draws that
+/// follow a gap this long, a reset or the start stay out of the average until it has passed.
+const IDLE: std::time::Duration = std::time::Duration::from_millis(250);
+const WARM_UP: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Smoothed device time of a draw that processed a new picture (the image graph's cost).
+#[derive(Default)]
+struct PictureCost {
+    /// Warm draws only, each an eighth.
+    ns: Option<u64>,
+    /// The last draw of a card still waking up: what a draw costs right now, kept apart.
+    cold: Option<u64>,
+    last: Option<std::time::Instant>,
+    warm_from: Option<std::time::Instant>,
+}
+
+impl PictureCost {
+    /// A new graph or picture size: the old cost says nothing of it.
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+    /// One draw of a new picture, read at `now`. Each counts an eighth, once the card is warm.
+    fn sample(&mut self, now: std::time::Instant, ns: u64) {
+        if self.last.is_none_or(|l| now.duration_since(l) > IDLE) {
+            self.warm_from = Some(now + WARM_UP);
+        }
+        self.last = Some(now);
+        if self.warm_from.is_some_and(|w| now < w) {
+            self.cold = Some(ns);
+            return;
+        }
+        self.cold = None;
+        self.ns = Some(self.ns.map_or(ns, |s| (s * 7 + ns) / 8));
+    }
+    /// The cost to plan with: while the card wakes up, its slower draws bound it from below (a
+    /// stride too long for half a second rather than late pictures); never the average.
+    fn value(&self) -> Option<u64> {
+        self.ns.max(self.cold)
+    }
 }
 
 impl Profile {
@@ -25,30 +77,42 @@ impl Profile {
         pdev: vk::PhysicalDevice,
         family: u32,
     ) -> Res<Option<Self>> {
-        let Some(path) = std::env::var_os("RPV_GPU_PROFILE") else {
-            return Ok(None);
-        };
+        let path = std::env::var_os("RPV_GPU_PROFILE");
         let bits = unsafe { instance.get_physical_device_queue_family_properties(pdev) }
             [family as usize]
             .timestamp_valid_bits;
         if bits == 0 {
+            if path.is_none() {
+                return Ok(None);
+            }
             return Err("graphics queue has no timestamp support".into());
         }
         let period = unsafe { instance.get_physical_device_properties(pdev) }
             .limits
             .timestamp_period;
-        let mut output = std::io::BufWriter::new(std::fs::File::create(path)?);
-        writeln!(
-            output,
-            "seq,new_frame,upload_ns,yuv_ns,source_copy_ns,scale_ns,overlay_ns,present_copy_ns,total_ns"
-        )?;
-        let pool = unsafe {
+        let output = match path {
+            Some(path) => {
+                let mut output = std::io::BufWriter::new(std::fs::File::create(path)?);
+                writeln!(
+                    output,
+                    "seq,new_frame,upload_ns,yuv_ns,source_copy_ns,scale_ns,overlay_ns,present_copy_ns,total_ns"
+                )?;
+                Some(output)
+            }
+            None => None,
+        };
+        let pool = match unsafe {
             device.create_query_pool(
                 &vk::QueryPoolCreateInfo::default()
                     .query_type(vk::QueryType::TIMESTAMP)
                     .query_count((FRAMES_IN_FLIGHT * POINTS) as u32),
                 None,
-            )?
+            )
+        } {
+            Ok(pool) => pool,
+            // Only a profile asked for may stop the start; the timer alone is optional.
+            Err(_) if output.is_none() => return Ok(None),
+            Err(e) => return Err(e.into()),
         };
         Ok(Some(Self {
             pool,
@@ -56,12 +120,52 @@ impl Profile {
             period,
             pending: [None; FRAMES_IN_FLIGHT],
             output,
+            cost: PictureCost::default(),
+            final_cost: PictureCost::default(),
         }))
     }
 
     // The caller has waited for this slot's fence; never wait on a query in the frame loop.
     pub(super) fn collect(&mut self, device: &ash::Device, slot: usize) -> Res<()> {
-        if let Some((seq, fresh)) = self.pending[slot].take() {
+        if let Some((seq, fresh, costed, encoded)) = self.pending[slot].take() {
+            let now = std::time::Instant::now();
+            // A draw without the image graph (image quality off, a fallback): old graph costs no longer apply.
+            if (fresh || encoded) && !costed {
+                self.cost.reset();
+                self.final_cost.reset();
+            }
+            let Some(output) = self.output.as_mut() else {
+                // The timer alone reads the points used for full and final costs and never stalls.
+                let mut at = [[0u64; 1]; 3];
+                for (k, point) in [COST_FROM, FINAL_FROM, COST_TO].into_iter().enumerate() {
+                    if unsafe {
+                        device.get_query_pool_results(
+                            self.pool,
+                            (slot * POINTS + point) as u32,
+                            &mut at[k],
+                            vk::QueryResultFlags::TYPE_64,
+                        )
+                    }
+                    .is_err()
+                    {
+                        return Ok(());
+                    }
+                }
+                if costed {
+                    let mask = u64::MAX >> (64 - self.bits);
+                    if fresh {
+                        let ticks = at[2][0].wrapping_sub(at[0][0]) & mask;
+                        let ns = (ticks as f64 * self.period as f64).round() as u64;
+                        self.cost.sample(now, ns);
+                    }
+                    if encoded {
+                        let ticks = at[2][0].wrapping_sub(at[1][0]) & mask;
+                        let ns = (ticks as f64 * self.period as f64).round() as u64;
+                        self.final_cost.sample(now, ns);
+                    }
+                }
+                return Ok(());
+            };
             let mut ticks = [0u64; POINTS];
             unsafe {
                 device.get_query_pool_results(
@@ -72,8 +176,15 @@ impl Profile {
                 )?;
             }
             let d = durations(ticks, self.bits, self.period);
+            if fresh && costed {
+                self.cost.sample(now, d[COST_FROM..COST_TO].iter().sum());
+            }
+            if encoded && costed {
+                self.final_cost
+                    .sample(now, d[FINAL_FROM..COST_TO].iter().sum());
+            }
             writeln!(
-                self.output,
+                output,
                 "{seq},{},{},{},{},{},{},{},{}",
                 u8::from(fresh),
                 d[0],
@@ -84,9 +195,23 @@ impl Profile {
                 d[5],
                 d.iter().sum::<u64>()
             )?;
-            self.output.flush()?;
+            output.flush()?;
         }
         Ok(())
+    }
+
+    /// The smoothed device time of a draw that processed a new picture, once one was read.
+    pub(super) fn picture_ns(&self) -> Option<u64> {
+        self.cost.value()
+    }
+    /// The smoothed device time of the final step only (OSD, subtitles and `record_encode`).
+    pub(super) fn final_ns(&self) -> Option<u64> {
+        self.final_cost.value()
+    }
+    /// The image graph or the picture size changed: measure anew.
+    pub(super) fn forget_cost(&mut self) {
+        self.cost.reset();
+        self.final_cost.reset();
     }
 
     pub(super) fn begin(
@@ -96,11 +221,13 @@ impl Profile {
         slot: usize,
         seq: u64,
         fresh: bool,
+        costed: bool,
+        encoded: bool,
     ) {
         unsafe {
             device.cmd_reset_query_pool(cb, self.pool, (slot * POINTS) as u32, POINTS as u32);
         }
-        self.pending[slot] = Some((seq, fresh));
+        self.pending[slot] = Some((seq, fresh, costed, encoded));
         self.mark(device, cb, slot, 0);
     }
 
@@ -111,6 +238,10 @@ impl Profile {
         slot: usize,
         point: usize,
     ) {
+        // Without a stage file only the points the cost reads are written.
+        if self.output.is_none() && point != COST_FROM && point != FINAL_FROM && point != COST_TO {
+            return;
+        }
         unsafe {
             device.cmd_write_timestamp2(
                 cb,
@@ -136,6 +267,50 @@ impl Profile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A cold card's first draws, the draws after an idle stretch and a 4K cost before a new
+    /// graph never reach the average; warm draws move it an eighth at a time.
+    #[test]
+    fn picture_cost_keeps_cold_draws_out_of_the_average_and_starts_over_on_reset() {
+        let ms = std::time::Duration::from_millis;
+        let t0 = std::time::Instant::now();
+        let mut c = PictureCost::default();
+        // Start: half a second of cold draws at 25 ms only bound the cost while they last.
+        for k in 0..12 {
+            c.sample(t0 + ms(k * 40), 25_000_000);
+        }
+        assert_eq!((c.ns, c.value()), (None, Some(25_000_000)));
+        c.sample(t0 + ms(520), 8_000_000);
+        assert_eq!(c.value(), Some(8_000_000));
+        c.sample(t0 + ms(560), 16_000_000);
+        assert_eq!(c.value(), Some(9_000_000));
+        // A pause: the slow draws after it bound the cost, then the warm estimate is back.
+        c.sample(t0 + ms(5_000), 24_000_000);
+        assert_eq!(c.value(), Some(24_000_000));
+        c.sample(t0 + ms(5_520), 9_000_000);
+        assert_eq!(c.value(), Some(9_000_000));
+        // A 4K graph's cost does not carry into the next file's.
+        c.sample(t0 + ms(5_560), 30_000_000);
+        c.reset();
+        assert_eq!(c.value(), None);
+    }
+
+    #[test]
+    fn final_step_cost_tracks_cold_and_warm_draws_separately_and_resets() {
+        let ms = std::time::Duration::from_millis;
+        let t0 = std::time::Instant::now();
+        let mut final_c = PictureCost::default();
+        for k in 0..13 {
+            final_c.sample(t0 + ms(k * 40), 600_000);
+        }
+        assert_eq!(final_c.value(), Some(600_000));
+        final_c.sample(t0 + ms(520), 120_000);
+        assert_eq!(final_c.value(), Some(120_000));
+        final_c.sample(t0 + ms(530), 200_000);
+        assert_eq!(final_c.value(), Some(130_000));
+        final_c.reset();
+        assert_eq!(final_c.value(), None);
+    }
 
     #[test]
     fn stage_durations_respect_counter_wrap_and_timestamp_period() {

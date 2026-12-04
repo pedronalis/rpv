@@ -4,10 +4,14 @@ use super::*;
 use skrifa::{Tag, attribute::Style, string::StringId};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fs::File,
+    io::{Read, Seek, SeekFrom},
     path::{Path as FilePath, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
+    time::SystemTime,
 };
 
+#[derive(Clone)]
 enum Source {
     File(PathBuf),
     Attached(Arc<[u8]>),
@@ -42,12 +46,17 @@ pub struct FaceRef {
     pub postscript_outlines: bool,
     /// Stable position of the face in the catalog; distinguishes same-named attachments.
     pub order: u32,
+    /// The variable font's named instance this face draws, as fontconfig lists each one;
+    /// `None` is the font's default instance.
+    pub instance: Option<u16>,
 }
 
+#[derive(Clone)]
 struct Face {
     source: Source,
     index: u32,
-    coverage: Vec<u32>,
+    instance: Option<u16>,
+    coverage: Arc<[u32]>,
     /// Primary full name, used in the renderer log.
     name: String,
     families: Vec<String>,
@@ -65,7 +74,6 @@ struct Face {
     score: u32,
     /// Insertion order; attached fonts are inserted before system fonts.
     order: usize,
-    loaded: Option<Font>,
     attachment_name: Option<String>,
 }
 
@@ -109,7 +117,8 @@ impl Face {
         Self {
             source,
             index,
-            coverage: vec![],
+            instance: None,
+            coverage: Arc::from([]),
             name: String::new(),
             families: vec![],
             fullnames: vec![],
@@ -123,7 +132,6 @@ impl Face {
             variable: false,
             score: 0,
             order: 0,
-            loaded: None,
             attachment_name: None,
         }
     }
@@ -147,8 +155,64 @@ impl Face {
             bold: self.bold,
             postscript_outlines: self.postscript_outlines,
             order: self.order as u32,
+            instance: self.instance,
         }
     }
+}
+
+/// One face per named instance that differs from `base` only in weight, as fontconfig lists
+/// them for libass: "Noto Sans Bold" out of `NotoSans[wght].ttf`. Instances that also move
+/// another axis (a condensed width, say) are left out, since selection knows only weight.
+fn weight_instances(font: &FontRef, base: &Face) -> Vec<Face> {
+    let axes = font.axes();
+    let Some(wght) = axes.iter().position(|a| a.tag() == "wght") else {
+        return vec![];
+    };
+    let default = axes.get(wght).map_or(400.0, |a| a.default_value());
+    let mut out = Vec::new();
+    for (i, instance) in font.named_instances().iter().enumerate() {
+        let coords: Vec<f32> = instance.user_coords().collect();
+        let others_default = axes
+            .iter()
+            .enumerate()
+            .all(|(n, axis)| n == wght || coords.get(n) == Some(&axis.default_value()));
+        let Some(&weight) = coords.get(wght) else {
+            continue;
+        };
+        if !others_default || weight == default || i > usize::from(u16::MAX) {
+            continue;
+        }
+        let Some(subfamily) = localized_names(font, instance.subfamily_name_id()).into_iter().next()
+        else {
+            continue;
+        };
+        let mut face = Face::new(base.source.clone(), base.index);
+        face.coverage = base.coverage.clone();
+        face.families = base.families.clone();
+        face.italic = base.italic;
+        face.postscript_outlines = base.postscript_outlines;
+        face.variable = true;
+        face.weight = base.weight;
+        face.attachment_name = base.attachment_name.clone();
+        face.instance = Some(i as u16);
+        face.tt_weight = weight.round() as i32;
+        face.bold = weight >= 700.0;
+        face.fullnames = base
+            .families
+            .iter()
+            .map(|family| format!("{family} {subfamily}"))
+            .collect();
+        face.name = face.fullnames.first().cloned().unwrap_or_default();
+        face.postscript_names = instance
+            .postscript_name_id()
+            .map(|id| localized_names(font, id))
+            .unwrap_or_default();
+        face.postscript = face.postscript_names.first().cloned();
+        // The default instance keeps first place in the fallback order.
+        face.score = base.score + 500 + (weight - 650.0).abs() as u32;
+        out.push(face);
+    }
+    out
 }
 
 /// Family substitutions fontconfig applies on this system.
@@ -242,8 +306,17 @@ fn family_candidates(family: &str) -> Vec<&str> {
     candidates
 }
 
+/// A system font file as last read: its length and modification time then, and its faces.
+type FontFile = (u64, Option<SystemTime>, Vec<Face>);
+
+/// Every system font file read by this process. Reading them all takes longer than anything else
+/// in opening a video, and the overlay, the subtitles and the font lists each ask for them.
+static FILES: Mutex<BTreeMap<PathBuf, FontFile>> = Mutex::new(BTreeMap::new());
+
 pub struct Catalog {
     faces: Vec<Face>,
+    /// Faces drawn so far, by their index in `faces`.
+    loaded: BTreeMap<usize, Font>,
     pub selected: Vec<String>,
 }
 
@@ -255,6 +328,7 @@ impl Catalog {
     pub fn discover(attachments: &[(String, Vec<u8>)], override_font: Option<&FilePath>) -> Self {
         let mut this = Self {
             faces: vec![],
+            loaded: BTreeMap::new(),
             selected: vec![],
         };
         this.add_sources(attachments, override_font);
@@ -264,12 +338,18 @@ impl Catalog {
 
     fn add_sources(&mut self, attachments: &[(String, Vec<u8>)], override_font: Option<&FilePath>) {
         for (name, data) in attachments {
-            self.add(Arc::from(data.as_slice()), None, Some(name), true);
+            let data: Arc<[u8]> = Arc::from(data.as_slice());
+            self.add(faces(
+                &data,
+                &Source::Attached(data.clone()),
+                Some(name),
+                true,
+            ));
         }
         if let Some(path) = override_font
             && let Ok(data) = std::fs::read(path)
         {
-            self.add(Arc::from(data), Some(path), None, true);
+            self.add(faces(&data, &Source::File(path.into()), None, true));
         }
     }
 
@@ -304,12 +384,37 @@ impl Catalog {
                 files.insert(path);
             }
         }
+        self.add_files(files);
+    }
+
+    fn add_files(&mut self, files: BTreeSet<PathBuf>) {
+        let mut known = FILES.lock().unwrap_or_else(|e| e.into_inner());
+        known.retain(|path, _| files.contains(path));
         for path in files {
-            if std::fs::metadata(&path).is_ok_and(|m| m.len() <= 64 * 1024 * 1024)
-                && let Ok(data) = std::fs::read(&path)
-            {
-                self.add(Arc::from(data), Some(&path), None, false);
+            let Ok(meta) = std::fs::metadata(&path) else {
+                continue;
+            };
+            let (len, modified) = (meta.len(), meta.modified().ok());
+            if len > 64 * 1024 * 1024 {
+                continue;
             }
+            if !known
+                .get(&path)
+                .is_some_and(|f| (f.0, f.1) == (len, modified))
+            {
+                let Some(faces) = file_faces(&path, len) else {
+                    continue;
+                };
+                known.insert(path.clone(), (len, modified, faces));
+            }
+            self.add(known[&path].2.clone());
+        }
+    }
+
+    fn add(&mut self, faces: Vec<Face>) {
+        for mut face in faces {
+            face.order = self.faces.len();
+            self.faces.push(face);
         }
     }
 
@@ -319,94 +424,24 @@ impl Catalog {
         self
     }
 
-    fn add(
-        &mut self,
-        data: Arc<[u8]>,
-        file: Option<&FilePath>,
-        attached_name: Option<&String>,
-        priority: bool,
-    ) {
-        for index in 0..64 {
-            let Ok(font) = FontRef::from_index(&data, index) else {
-                break;
-            };
-            let mut families = localized_names(&font, StringId::FAMILY_NAME);
-            let fullnames = localized_names(&font, StringId::FULL_NAME);
-            let postscript_names = localized_names(&font, StringId::POSTSCRIPT_NAME);
-            let family = families
-                .first()
-                .cloned()
-                .or_else(|| attached_name.cloned())
-                .unwrap_or_else(|| "Unnamed font".into());
-            if families.is_empty() {
-                families.push(family.clone());
-            }
-            let name = fullnames
-                .first()
-                .cloned()
-                .or_else(|| families.first().cloned())
-                .or_else(|| attached_name.cloned())
-                .unwrap_or_else(|| "Unnamed font".into());
-            let postscript = postscript_names
+    /// The families a subtitle look can ask for, once each: the attached fonts first, in
+    /// their order, then the system's in alphabetical order.
+    pub fn families(&self) -> Vec<String> {
+        let first = |attached: bool| {
+            self.faces
                 .iter()
-                .find(|s| s.is_ascii())
-                .cloned()
-                .or_else(|| postscript_names.first().cloned());
-            let mut coverage: Vec<_> = font
-                .charmap()
-                .mappings()
-                .filter(|(_, id)| id.to_u32() != 0)
-                .map(|(cp, _)| cp)
-                .collect();
-            coverage.sort_unstable();
-            coverage.dedup();
-            let (tt_weight, italic, bold) = os2_metrics(&font);
-            let variable = font.axes().iter().any(|a| a.tag() == "wght");
-            // Keep the existing raster fallback ordering: variable fonts are ranked as if they
-            // were at a comfortable subtitle weight.
-            let weight = if variable { 650.0 } else { tt_weight as f32 };
-            let lower = name.to_lowercase();
-            let family_group = if lower.contains("noto sans") && !lower.contains("mono") {
-                0
-            } else if lower.contains("inter") {
-                1
-            } else if lower.contains("arial") {
-                2
-            } else if lower.contains("sans") {
-                3
-            } else {
-                4
-            };
-            let style = if italic { 500 } else { 0 };
-            let score = if priority {
-                0
-            } else {
-                10000 + family_group * 1000 + style + (weight - 650.0).abs() as u32
-            };
-            let source = if let Some(path) = file {
-                Source::File(path.into())
-            } else {
-                Source::Attached(data.clone())
-            };
-            let order = self.faces.len();
-            let mut face = Face::new(source, index);
-            face.coverage = coverage;
-            face.name = name;
-            face.families = families;
-            face.fullnames = fullnames;
-            face.postscript_names = postscript_names;
-            face.postscript = postscript;
-            face.tt_weight = tt_weight;
-            face.weight = weight;
-            face.italic = italic;
-            face.bold = bold;
-            face.postscript_outlines = postscript_outlines(&font);
-            face.variable = variable;
-            face.score = score;
-            face.order = order;
-            face.attachment_name = attached_name.cloned();
-            self.faces.push(face);
+                .filter(move |f| matches!(f.source, Source::Attached(_)) == attached)
+                .filter_map(|f| f.families.first().cloned())
+        };
+        let mut system: Vec<String> = first(false).collect();
+        system.sort_by_key(|name| name.to_lowercase());
+        let mut out: Vec<String> = Vec::new();
+        for name in first(true).chain(system) {
+            if !out.iter().any(|known| names_equal(known, &name)) {
+                out.push(name);
+            }
         }
+        out
     }
 
     /// Whether a family, full name or PostScript name matches any discovered face.
@@ -549,8 +584,8 @@ impl Catalog {
             let mut line_quads = Vec::new();
             let mut x = 0;
             for (index, run) in runs {
-                let face = &mut self.faces[index];
-                if face.loaded.is_none() {
+                let face = &self.faces[index];
+                if !self.loaded.contains_key(&index) {
                     let data = match &face.source {
                         Source::File(path) => std::fs::read(path).map_err(|e| e.to_string())?,
                         Source::Attached(data) => data.to_vec(),
@@ -565,9 +600,9 @@ impl Catalog {
                     );
                     eprintln!("rpv: subtitle: {description}");
                     self.selected.push(description);
-                    face.loaded = Some(font);
+                    self.loaded.insert(index, font);
                 }
-                let layout = face.loaded.as_mut().unwrap().layout(&run, size)?;
+                let layout = self.loaded.get_mut(&index).unwrap().layout(&run, size)?;
                 let y = baseline - (size * 1.4 * (lines.len() - 1 - row) as f32).ceil() as i32;
                 for mut q in layout.quads {
                     q.x += x;
@@ -587,7 +622,7 @@ impl Catalog {
         let mut height = 0;
         for &index in &used {
             offsets.insert(index, height);
-            height += self.faces[index].loaded.as_ref().unwrap().atlas.height;
+            height += self.loaded[&index].atlas.height;
         }
         if height > 4096 {
             return Err("combined glyph atlas exceeds 4096 rows".into());
@@ -603,7 +638,7 @@ impl Catalog {
         for &index in &used {
             atlas
                 .alpha
-                .extend_from_slice(&self.faces[index].loaded.as_ref().unwrap().atlas.alpha);
+                .extend_from_slice(&self.loaded[&index].atlas.alpha);
         }
         let quads: Vec<_> = quads
             .into_iter()
@@ -614,6 +649,204 @@ impl Catalog {
             .collect();
         Ok((atlas.pack(&quads), maximum_width.max(0) as u32))
     }
+}
+
+/// The faces of a whole font file.
+fn faces(
+    data: &[u8],
+    source: &Source,
+    attached_name: Option<&String>,
+    priority: bool,
+) -> Vec<Face> {
+    let mut out = Vec::new();
+    for index in 0..64 {
+        let Ok(font) = FontRef::from_index(data, index) else {
+            break;
+        };
+        face(&font, index, source, attached_name, priority, &mut out);
+    }
+    out
+}
+
+/// The faces of a system font file, from the tables that name and cover them where the file can
+/// be read that way: the outlines are most of a font, and nothing is drawn here.
+fn file_faces(path: &FilePath, len: u64) -> Option<Vec<Face>> {
+    let source = Source::File(path.into());
+    if let Some(sfnts) = File::open(path).ok().and_then(|mut f| tables(&mut f, len)) {
+        let mut out = Vec::new();
+        for (index, sfnt) in sfnts.iter().enumerate() {
+            let Ok(font) = FontRef::new(sfnt) else {
+                break;
+            };
+            face(&font, index as u32, &source, None, false, &mut out);
+        }
+        return Some(out);
+    }
+    let data = std::fs::read(path).ok()?;
+    Some(faces(&data, &source, None, false))
+}
+
+/// One small `sfnt` per face of `file`, with only the tables [`face`] reads. `None` is a file
+/// this does not recognise: an unknown container, a table directory out of order or cut short,
+/// or tables that together are larger than the file.
+fn tables(file: &mut File, len: u64) -> Option<Vec<Vec<u8>>> {
+    /// Read whole; `CFF ` and `CFF2` only have to be there.
+    const READ: [&[u8; 4]; 10] = [
+        b"MAXP", b"OS/2", b"avar", b"cmap", b"dmap", b"fvar", b"head", b"maxp", b"name", b"post",
+    ];
+    fn at(file: &mut File, offset: u64, len: usize) -> Option<Vec<u8>> {
+        let mut out = vec![0; len];
+        file.seek(SeekFrom::Start(offset)).ok()?;
+        file.read_exact(&mut out).ok()?;
+        Some(out)
+    }
+    let u16_at = |b: &[u8], i: usize| u16::from_be_bytes([b[i], b[i + 1]]);
+    let u32_at = |b: &[u8], i: usize| u32::from_be_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
+    let head = at(file, 0, 12)?;
+    let offsets = if &head[..4] == b"ttcf" {
+        let count = u32_at(&head, 8).min(64) as usize;
+        let list = at(file, 12, count * 4)?;
+        (0..count).map(|i| u32_at(&list, i * 4)).collect()
+    } else {
+        vec![0]
+    };
+    let mut out = Vec::with_capacity(offsets.len());
+    let mut held = 0;
+    for offset in offsets {
+        let header = at(file, offset.into(), 12)?;
+        if !matches!(&header[..4], b"\0\x01\0\0" | b"OTTO" | b"true") {
+            return None;
+        }
+        let records = at(
+            file,
+            u64::from(offset) + 12,
+            usize::from(u16_at(&header, 4)) * 16,
+        )?;
+        let mut kept = Vec::new();
+        let mut last: Option<&[u8]> = None;
+        for record in records.chunks_exact(16) {
+            let tag = &record[..4];
+            if last.is_some_and(|last| last >= tag) {
+                return None;
+            }
+            last = Some(tag);
+            let (start, size) = (u32_at(record, 8), u32_at(record, 12));
+            let outlines = matches!(tag, b"CFF " | b"CFF2");
+            if start == 0
+                || u64::from(start) + u64::from(size) > len
+                || !(outlines || READ.iter().any(|t| t.as_slice() == tag))
+            {
+                continue;
+            }
+            let size = if outlines { 0 } else { size };
+            held += u64::from(size);
+            if held > len {
+                return None;
+            }
+            kept.push((record, start, size));
+        }
+        let mut sfnt = header[..4].to_vec();
+        sfnt.extend((kept.len() as u16).to_be_bytes());
+        sfnt.extend(&header[6..12]);
+        let mut place = 12 + kept.len() * 16;
+        for &(record, _, size) in &kept {
+            sfnt.extend(&record[..8]);
+            sfnt.extend((place as u32).to_be_bytes());
+            sfnt.extend(size.to_be_bytes());
+            place += size as usize;
+        }
+        for (_, start, size) in kept {
+            sfnt.extend(at(file, start.into(), size as usize)?);
+        }
+        out.push(sfnt);
+    }
+    Some(out)
+}
+
+/// One face and its weight instances, not yet placed in a catalog.
+fn face(
+    font: &FontRef,
+    index: u32,
+    source: &Source,
+    attached_name: Option<&String>,
+    priority: bool,
+    out: &mut Vec<Face>,
+) {
+    let mut families = localized_names(font, StringId::FAMILY_NAME);
+    let fullnames = localized_names(font, StringId::FULL_NAME);
+    let postscript_names = localized_names(font, StringId::POSTSCRIPT_NAME);
+    let family = families
+        .first()
+        .cloned()
+        .or_else(|| attached_name.cloned())
+        .unwrap_or_else(|| "Unnamed font".into());
+    if families.is_empty() {
+        families.push(family.clone());
+    }
+    let name = fullnames
+        .first()
+        .cloned()
+        .or_else(|| families.first().cloned())
+        .or_else(|| attached_name.cloned())
+        .unwrap_or_else(|| "Unnamed font".into());
+    let postscript = postscript_names
+        .iter()
+        .find(|s| s.is_ascii())
+        .cloned()
+        .or_else(|| postscript_names.first().cloned());
+    let mut coverage: Vec<_> = font
+        .charmap()
+        .mappings()
+        .filter(|(_, id)| id.to_u32() != 0)
+        .map(|(cp, _)| cp)
+        .collect();
+    coverage.sort_unstable();
+    coverage.dedup();
+    let (tt_weight, italic, bold) = os2_metrics(font);
+    let variable = font.axes().iter().any(|a| a.tag() == "wght");
+    // Keep the existing raster fallback ordering: variable fonts are ranked as if they
+    // were at a comfortable subtitle weight.
+    let weight = if variable { 650.0 } else { tt_weight as f32 };
+    let lower = name.to_lowercase();
+    let family_group = if lower.contains("noto sans") && !lower.contains("mono") {
+        0
+    } else if lower.contains("inter") {
+        1
+    } else if lower.contains("arial") {
+        2
+    } else if lower.contains("sans") {
+        3
+    } else {
+        4
+    };
+    let style = if italic { 500 } else { 0 };
+    let score = if priority {
+        0
+    } else {
+        10000 + family_group * 1000 + style + (weight - 650.0).abs() as u32
+    };
+    let mut face = Face::new(source.clone(), index);
+    face.coverage = coverage.into();
+    face.name = name;
+    face.families = families;
+    face.fullnames = fullnames;
+    face.postscript_names = postscript_names;
+    face.postscript = postscript;
+    face.tt_weight = tt_weight;
+    face.weight = weight;
+    face.italic = italic;
+    face.bold = bold;
+    face.postscript_outlines = postscript_outlines(font);
+    face.variable = variable;
+    face.score = score;
+    face.attachment_name = attached_name.cloned();
+    let instances = if variable {
+        weight_instances(font, &face)
+    } else {
+        vec![]
+    };
+    out.push(face);
+    out.extend(instances);
 }
 
 fn names_equal(a: &str, b: &str) -> bool {
@@ -823,6 +1056,7 @@ mod tests {
     fn attachment_catalog(paths: &[&str]) -> Catalog {
         let mut catalog = Catalog {
             faces: vec![],
+            loaded: BTreeMap::new(),
             selected: vec![],
         };
         catalog.add_sources(&fonts(paths), None);
@@ -997,6 +1231,25 @@ mod tests {
     }
 
     #[test]
+    fn bold_from_a_variable_font_picks_its_bold_named_instance() {
+        let noto = "/usr/share/fonts/google-noto-vf/NotoSans[wght].ttf";
+        if !Path::new(noto).exists() {
+            eprintln!("skipping: variable Noto Sans not installed");
+            return;
+        }
+        let catalog = attachment_catalog(&[noto]);
+        let regular = catalog.select("Noto Sans", 0, false, 'A').unwrap();
+        assert_eq!(regular.instance, None, "{regular:?}");
+        let bold = catalog.select("Noto Sans", 1, false, 'A').unwrap();
+        assert!(bold.instance.is_some() && bold.bold, "{bold:?}");
+        assert_eq!(
+            (bold.weight, bold.full_name.as_str()),
+            (700, "Noto Sans Bold")
+        );
+        assert_eq!(catalog.families(), ["Noto Sans"]);
+    }
+
+    #[test]
     fn missing_family_falls_back_to_coverage_and_never_invents_a_face() {
         if !Path::new(CJK).exists() {
             eprintln!("skipping: Noto CJK not installed");
@@ -1060,5 +1313,121 @@ mod tests {
         let catalog = attachment_catalog(&[ARIAL]);
         assert!(catalog.select("Arial", 400, false, '\0').is_some());
         assert_eq!(catalog.select("Arial", 400, false, '\u{10FFFF}'), None);
+    }
+
+    /// Every font installed here reads the same from its tables alone as from the whole file,
+    /// cut short or not.
+    #[test]
+    fn the_tables_of_a_font_file_give_the_faces_of_the_whole_file() {
+        let mut files = BTreeSet::new();
+        discover(Path::new("/usr/share/fonts"), &mut files);
+        if let Some(home) = std::env::var_os("HOME") {
+            discover(&Path::new(&home).join(".local/share/fonts"), &mut files);
+        }
+        let dir = std::env::temp_dir().join(format!("rpv-fonts-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let show = |faces: Vec<Face>| {
+            faces
+                .iter()
+                .map(|f| {
+                    format!(
+                        "{:?} {:?} {:?} {:?} {:?} {} {} {} {}",
+                        f.face_ref(),
+                        f.families,
+                        f.fullnames,
+                        f.postscript_names,
+                        f.coverage,
+                        f.weight,
+                        f.variable,
+                        f.score,
+                        f.name,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut faces_seen = 0;
+        for (n, path) in files.iter().enumerate() {
+            let Ok(data) = std::fs::read(path) else {
+                continue;
+            };
+            if data.len() > 64 * 1024 * 1024 {
+                continue;
+            }
+            let source = Source::File(path.clone());
+            let whole = show(faces(&data, &source, None, false));
+            let read = file_faces(path, data.len() as u64).unwrap();
+            faces_seen += read.len();
+            assert!(show(read) == whole, "{}", path.display());
+            if n % 25 == 0 {
+                for cut in [8, 40, 300, data.len() / 2, data.len() - 1] {
+                    let copy = dir.join("cut.ttf");
+                    std::fs::write(&copy, &data[..cut.min(data.len())]).unwrap();
+                    let source = Source::File(copy.clone());
+                    let len = cut.min(data.len());
+                    assert!(
+                        show(file_faces(&copy, len as u64).unwrap())
+                            == show(faces(&data[..len], &source, None, false)),
+                        "{} cut at {cut}",
+                        path.display()
+                    );
+                }
+            }
+        }
+        std::fs::remove_dir_all(dir).ok();
+        eprintln!("{faces_seen} faces in {} files", files.len());
+    }
+
+    /// A collection whose faces all point at the same bytes is read whole, not copied per face.
+    #[test]
+    fn tables_larger_than_their_file_are_not_copied() {
+        let path = std::env::temp_dir().join(format!("rpv-fonts-ttc-{}", std::process::id()));
+        let size = 4096_u32;
+        let faces = 4_u32;
+        for (shared, kept) in [(size / 2, false), (size / 8, true)] {
+            let mut data = b"ttcf\0\x01\0\0".to_vec();
+            data.extend(faces.to_be_bytes());
+            for _ in 0..faces {
+                data.extend((12 + faces * 4).to_be_bytes());
+            }
+            data.extend(b"\0\x01\0\0\0\x01\0\0\0\0\0\0cmap\0\0\0\0");
+            data.extend((size - shared).to_be_bytes());
+            data.extend(shared.to_be_bytes());
+            data.resize(size as usize, 0);
+            std::fs::write(&path, &data).unwrap();
+            let read = tables(&mut File::open(&path).unwrap(), size.into());
+            assert_eq!(read.is_some(), kept, "{shared}");
+        }
+        std::fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn a_font_file_replaced_while_running_is_read_again() {
+        if !has_arial() {
+            eprintln!("skipping: Arial faces not installed");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("rpv-fonts-again-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("replaced.ttf");
+        let names = |path: &Path| {
+            let mut catalog = Catalog {
+                faces: vec![],
+                loaded: BTreeMap::new(),
+                selected: vec![],
+            };
+            catalog.add_files(BTreeSet::from([path.to_path_buf()]));
+            catalog
+                .families()
+                .into_iter()
+                .chain(catalog.faces.iter().map(|f| f.name.clone()))
+                .collect::<Vec<_>>()
+        };
+        std::fs::copy(ARIAL, &path).unwrap();
+        assert_eq!(names(&path), ["Arial", "Arial"]);
+        std::fs::copy(ARIAL_BOLD, &path).unwrap();
+        assert_eq!(names(&path), ["Arial", "Arial Bold"]);
+        std::fs::remove_file(&path).unwrap();
+        assert!(names(&path).is_empty());
+        std::fs::remove_dir_all(dir).ok();
     }
 }

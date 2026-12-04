@@ -45,6 +45,7 @@ enum Encoding {
 }
 struct Track {
     video_metadata: Option<rpv_core::video_metadata::FrameMetadata>,
+    display_shape: Option<[u32; 2]>,
     codec_id: String,
     audio_coding: AudioCoding,
     number: u64,
@@ -804,6 +805,12 @@ impl Demuxer for MkvDemuxer {
             .find(|t| t.info.index == stream)?
             .video_metadata
     }
+    fn display_shape(&self, stream: u32) -> Option<[u32; 2]> {
+        self.tracks
+            .iter()
+            .find(|t| t.info.index == stream)?
+            .display_shape
+    }
     fn audio_coding(&self, stream: u32) -> AudioCoding {
         self.tracks
             .iter()
@@ -1111,6 +1118,8 @@ fn parse_additions(children: &[(u64, &[u8])]) -> Vec<BlockAddition> {
 }
 fn parse_track(entry: &[u8]) -> Result<Option<Track>> {
     let mut video_metadata = None;
+    // DisplayWidth, DisplayHeight, DisplayUnit (0 pixels, 1 cm, 2 inches, 3 aspect ratio, 4 unknown).
+    let (mut display_w, mut display_h, mut display_unit) = (0, 0, 0);
     let mut info = StreamInfo {
         index: 0,
         kind: StreamKind::Video,
@@ -1159,6 +1168,10 @@ fn parse_track(entry: &[u8]) -> Result<Option<Track>> {
                             info.height = u32::try_from(uint(value)?)
                                 .map_err(|_| invalid("height overflow"))?
                         }
+                        // A malformed shape falls back to square pixels, not a lost track.
+                        0x54b0 => display_w = uint(value).unwrap_or(0),
+                        0x54ba => display_h = uint(value).unwrap_or(0),
+                        0x54b2 => display_unit = uint(value).unwrap_or(4),
                         _ => (),
                     }
                 }
@@ -1274,8 +1287,16 @@ fn parse_track(entry: &[u8]) -> Result<Option<Track>> {
     if let Some(extradata) = extradata {
         info.extradata = extradata;
     }
+    // Only the ratio counts, whatever the unit, except an unknown one.
+    let display_shape = match (u32::try_from(display_w), u32::try_from(display_h)) {
+        (Ok(w), Ok(h)) if info.kind == StreamKind::Video && display_unit != 4 && w > 0 && h > 0 => {
+            Some([w, h])
+        }
+        _ => None,
+    };
     Ok(Some(Track {
         video_metadata,
+        display_shape,
         codec_id,
         audio_coding,
         number,

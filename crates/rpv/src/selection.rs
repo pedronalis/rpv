@@ -1,5 +1,47 @@
 //! Keep frame selection on the previous vblank phase across clock noise.
 #[derive(Default)]
+pub struct RefreshEstimate {
+    nominal_ns: Option<u64>,
+    observed_ns: u64,
+}
+
+impl RefreshEstimate {
+    pub fn set_monitor_refresh(&mut self, millihertz: Option<u32>) -> bool {
+        let period = millihertz
+            .filter(|&hz| hz > 0)
+            .map(|hz| 1_000_000_000_000 / u64::from(hz));
+        if self.nominal_ns == period {
+            return false;
+        }
+        self.nominal_ns = period;
+        self.observed_ns = 0;
+        true
+    }
+
+    pub fn observe(&mut self, delta: u64) {
+        // A delayed report or a missed retrace can resemble a slower display during startup.
+        let plausible = if let Some(nominal_ns) = self.nominal_ns {
+            delta.abs_diff(nominal_ns) <= nominal_ns / 8
+        } else {
+            (2_000_000..25_000_000).contains(&delta)
+        };
+        if plausible {
+            self.observed_ns = self
+                .observed_ns()
+                .map_or(delta, |previous| (previous * 7 + delta) / 8);
+        }
+    }
+
+    pub fn observed_ns(&self) -> Option<u64> {
+        (self.observed_ns > 0).then_some(self.observed_ns)
+    }
+
+    pub fn nominal_ns(&self) -> Option<u64> {
+        self.nominal_ns
+    }
+}
+
+#[derive(Default)]
 pub struct SelectionClock {
     previous: Option<(u64, i64, u64)>,
     reanchors: u64,
@@ -39,6 +81,40 @@ impl SelectionClock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_refresh_ignores_delayed_present_on_a_known_monitor() {
+        let mut estimate = RefreshEstimate::default();
+        estimate.set_monitor_refresh(Some(166_280));
+        // Gintama's first reported delta on Pedro's 166 Hz output.
+        estimate.observe(7_682_089);
+        assert_eq!(estimate.observed_ns(), None);
+        estimate.observe(6_017_115);
+        assert_eq!(estimate.observed_ns(), Some(6_017_115));
+        estimate.observe(12_029_981);
+        assert_eq!(estimate.observed_ns(), Some(6_017_115));
+    }
+
+    #[test]
+    fn monitor_loss_and_mode_change_clear_observations_from_the_previous_output() {
+        let mut estimate = RefreshEstimate::default();
+        assert!(estimate.set_monitor_refresh(Some(166_280)));
+        estimate.observe(6_017_115);
+        assert!(!estimate.set_monitor_refresh(Some(166_280)));
+        assert_eq!(estimate.observed_ns(), Some(6_017_115));
+        assert!(estimate.set_monitor_refresh(None));
+        assert_eq!(estimate.nominal_ns(), None);
+        assert_eq!(estimate.observed_ns(), None);
+        estimate.observe(16_666_667);
+        assert_eq!(estimate.observed_ns(), Some(16_666_667));
+        assert!(estimate.set_monitor_refresh(Some(60_000)));
+        assert_eq!(estimate.nominal_ns(), Some(16_666_666));
+        assert_eq!(estimate.observed_ns(), None);
+        estimate.observe(6_017_115);
+        assert_eq!(estimate.observed_ns(), None);
+        estimate.observe(16_666_667);
+        assert_eq!(estimate.observed_ns(), Some(16_666_667));
+    }
 
     #[test]
     fn tie_noise_does_not_turn_six_seven_cadence_into_six_eight_six() {

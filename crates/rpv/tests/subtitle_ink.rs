@@ -201,8 +201,11 @@ fn three_real_episodes_union_of_ink() {
             .iter()
             .find(|s| s.kind == rpv_core::StreamKind::Video)
             .unwrap();
-        let [_, _, width, height] =
-            rpv::rich_subtitle::video_rect([2560, 1440], [video.width, video.height]);
+        let [_, _, width, height] = rpv::display_shape::rect(
+            [2560, 1440],
+            [video.width, video.height],
+            demux.display_shape(video.index),
+        );
         let (width, height) = (width as u32, height as u32);
         let size = [width, height];
         let script_text = String::from_utf8(stream.extradata.clone()).unwrap();

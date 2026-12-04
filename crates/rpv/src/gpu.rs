@@ -53,6 +53,7 @@ fn present_profile(seq: u64, aim: Option<u64>, bias_ns: i64, submit_ns: u64) {
 const TIMING_QUEUE: u32 = 64;
 const TIMING_BATCH: usize = 16;
 const MAX_STAGES: usize = 4;
+const ACQUIRE_TIMEOUT_NS: u64 = 50_000_000;
 
 /// How the actual time each image reached the screen is obtained.
 enum Clock {
@@ -90,9 +91,28 @@ mod hdr;
 pub struct Gpu {
     quality: Option<quality::Quality>,
     quality_enabled: bool,
+    /// Why the image graph does not draw (the compatibility renderer), for the stats overlay.
+    quality_off: Option<rpv::stats::QualityOff>,
     quality_options: rpv::image_quality::Options,
     quality_fma: bool,
+    /// The device took `shaderInt8` and `shaderIntegerDotProduct` (the neural stage's int8 path).
+    quality_int8: bool,
+    /// The device took `VK_KHR_cooperative_matrix` (INT8 16x16x32 Tensor Core compute).
+    quality_coop: bool,
+    quality_coop_subgroup: bool,
+    quality_float16: bool,
+    has_memory_budget: bool,
+    quality_neural: quality::NeuralState,
     quality_grain_model: Option<rpv_image::restore::grain::Model>,
+    quality_grain_floor: [f64; 8],
+    /// The file is an upscaled master (background scan); set per file like the grain model.
+    quality_upscaled_master: bool,
+    /// The file's anime-or-film verdict from the background scan (unknown until it answers).
+    quality_content: rpv::neural::Content,
+    /// The open file sits under an anime folder (the "rife2x" scope reads it).
+    quality_anime_shelf: bool,
+    /// Source and canvas sizes where the edge stage did not fit and was dropped.
+    quality_edge_blocked: Option<([u32; 2], [u32; 2])>,
     quality_grain_ramp: rpv_image::restore::grain::Ramp,
     quality_grain_level: rpv_image::restore::level::State,
     hdr_state: rpv::hdr_output::HdrOutput,
@@ -112,6 +132,16 @@ pub struct Gpu {
     subtitle_degraded_frames: u64,
     subtitle_dropped_images: u64,
     pub overlay_dirty: bool,
+    /// For the next `draw_video` only: the picture is held (paused, past the preroll) and nothing
+    /// the caller renders elsewhere is pending, so an unchanged picture is not presented again.
+    pub hold_still: bool,
+    /// While the camera lock is on: the picture moved by this many source pixels, inside the
+    /// scaler (subtitles and the OSD stay put).
+    pub lock_shift: Option<[f32; 2]>,
+    /// The last `draw_video` presented nothing: the screen already shows its picture.
+    pub still: bool,
+    /// The swapchain's images may not show the current picture (a new swapchain, an expose).
+    must_present: bool,
     /// The overlay words changed since the last upload (see [`Gpu::overlay_changed`]).
     osd_changed: bool,
     /// Overlay uploads, for `--log-timing`.
@@ -119,7 +149,7 @@ pub struct Gpu {
     pub video_pts: Option<i64>,
     last_actual_ns: u64,
     last_actual_seq: u64,
-    observed_refresh_ns: u64,
+    observed_refresh: rpv::selection::RefreshEstimate,
     /// Refreshes that repeated an image while playing, for the information panel.
     pub missed: rpv::timing::MissedRefreshes,
     metadata: std::collections::BTreeMap<u64, (i64, u64, i64, bool)>,
@@ -133,6 +163,7 @@ pub struct Gpu {
     pdev: vk::PhysicalDevice,
     device: ash::Device,
     queue: vk::Queue,
+    queue_family: u32,
     swapchain_fn: khr::swapchain::Device,
     sc: Swapchain,
     pool: vk::CommandPool,
@@ -171,6 +202,10 @@ impl Gpu {
         deband: bool,
         clean: bool,
         dering: bool,
+        denoise: bool,
+        grain_guard: bool,
+        edge_upscale: bool,
+        neural: rpv::neural::NeuralKey,
         grain: bool,
         chroma_guided: bool,
     ) -> Res<Gpu> {
@@ -274,13 +309,32 @@ impl Gpu {
         unsafe {
             instance.get_physical_device_properties2(pdev, &mut properties);
         }
+        let api_version = properties.properties.api_version;
         let quality_fma = quality_enabled
             && has(khr::shader_fma::NAME)
             && q_fma.shader_fma_float32 != 0
             && controls.shader_rounding_mode_rte_float32 != 0;
+        let quality_int8 = quality_enabled
+            && api_version >= vk::API_VERSION_1_3
+            && q12.shader_int8 != 0
+            && q13.shader_integer_dot_product != 0;
+        let quality_coop_support = if quality_int8 {
+            unsafe { rpv_nn::probe_coop_matrix_int8(&entry, &instance, pdev) }
+        } else {
+            rpv_nn::CoopMatrixSupport::default()
+        };
+        let quality_coop = quality_coop_support.enabled;
+        let quality_coop_subgroup = quality_coop_support.need_subgroup_size_control;
+        let has_memory_budget = has(ext::memory_budget::NAME);
         let mut dev_exts = vec![khr::swapchain::NAME.as_ptr()];
         if quality_fma {
             dev_exts.push(khr::shader_fma::NAME.as_ptr());
+        }
+        if quality_coop {
+            dev_exts.push(khr::cooperative_matrix::NAME.as_ptr());
+        }
+        if has_memory_budget {
+            dev_exts.push(ext::memory_budget::NAME.as_ptr());
         }
         if has_id2 {
             dev_exts.push(khr::present_id2::NAME.as_ptr());
@@ -326,14 +380,21 @@ impl Gpu {
         }
         let mut f_flow = vk::PhysicalDeviceOpticalFlowFeaturesNV::default().optical_flow(true);
         let mut f12 = vk::PhysicalDeviceVulkan12Features::default()
-            .timeline_semaphore(video_requirements.is_some());
+            .timeline_semaphore(video_requirements.is_some())
+            .shader_int8(quality_int8)
+            .vulkan_memory_model(quality_coop)
+            .vulkan_memory_model_device_scope(quality_coop);
         let mut vp9 = vk::PhysicalDeviceVideoDecodeVP9FeaturesKHR::default().video_decode_vp9(true);
         let mut unified = vk::PhysicalDeviceUnifiedImageLayoutsFeaturesKHR::default()
             .unified_image_layouts(true)
             .unified_image_layouts_video(true);
         let mut f13 = vk::PhysicalDeviceVulkan13Features::default()
             .dynamic_rendering(true)
-            .synchronization2(true);
+            .synchronization2(true)
+            .shader_integer_dot_product(quality_int8)
+            .subgroup_size_control(quality_coop_subgroup);
+        let mut f_coop =
+            vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default().cooperative_matrix(true);
         let mut f_id2 = vk::PhysicalDevicePresentId2FeaturesKHR::default().present_id2(true);
         let mut f_wait2 = vk::PhysicalDevicePresentWait2FeaturesKHR::default().present_wait2(true);
         let mut f_timing = vk::PhysicalDevicePresentTimingFeaturesEXT::default()
@@ -347,6 +408,9 @@ impl Gpu {
             .push(&mut f12);
         if quality_fma {
             dinfo = dinfo.push(&mut f_fma);
+        }
+        if quality_coop {
+            dinfo = dinfo.push(&mut f_coop);
         }
         if has_id2 {
             dinfo = dinfo.push(&mut f_id2);
@@ -413,27 +477,52 @@ impl Gpu {
         }
 
         let quality_requested = quality_enabled;
-        let quality_enabled = quality_enabled
-            && decode_context.is_some()
-            && unsafe {
-                instance
-                    .get_physical_device_format_properties(pdev, vk::Format::R32G32B32A32_SFLOAT)
-            }
-            .optimal_tiling_features
-            .contains(
-                vk::FormatFeatureFlags::STORAGE_IMAGE
-                    | vk::FormatFeatureFlags::COLOR_ATTACHMENT
-                    | vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND,
-            );
+        let float_ok = unsafe {
+            instance.get_physical_device_format_properties(pdev, vk::Format::R32G32B32A32_SFLOAT)
+        }
+        .optimal_tiling_features
+        .contains(
+            vk::FormatFeatureFlags::STORAGE_IMAGE
+                | vk::FormatFeatureFlags::COLOR_ATTACHMENT
+                | vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND,
+        );
+        let fp16_ok = unsafe {
+            instance.get_physical_device_format_properties(pdev, vk::Format::R16G16B16A16_SFLOAT)
+        }
+        .optimal_tiling_features
+        .contains(
+            vk::FormatFeatureFlags::SAMPLED_IMAGE
+                | vk::FormatFeatureFlags::STORAGE_IMAGE
+                | vk::FormatFeatureFlags::COLOR_ATTACHMENT
+                | vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND
+                | vk::FormatFeatureFlags::TRANSFER_SRC
+                | vk::FormatFeatureFlags::TRANSFER_DST,
+        );
+        let quality_float16 =
+            quality_enabled && fp16_ok && std::env::var_os("RPV_LINEAR_FP32").is_none();
+        let quality_off =
+            rpv::stats::quality_off(quality_requested, decode_context.is_some(), float_ok);
+        let quality_enabled = quality_off.is_none();
         if quality_requested {
+            let (avail, budget, usage) = output::query_vram(&instance, pdev, has_memory_budget);
             eprintln!(
-                "rpv: image-quality={}",
+                "rpv: image-quality={} fp16={}",
                 if quality_enabled {
                     "linear-float"
                 } else {
                     "compatibility (capabilities unavailable)"
-                }
+                },
+                u8::from(quality_float16),
             );
+            if quality_enabled {
+                eprintln!(
+                    "rpv: image vram_budget_ext={} vram_avail_mb={} vram_budget_mb={} vram_usage_mb={}",
+                    u8::from(has_memory_budget),
+                    avail.unwrap_or(budget) >> 20,
+                    budget >> 20,
+                    usage >> 20,
+                );
+            }
         }
         let size = window.inner_size();
         let profile = profile::Profile::new(&instance, &device, pdev, family)?;
@@ -443,16 +532,32 @@ impl Gpu {
         let mut gpu = Gpu {
             quality: None,
             quality_enabled,
+            quality_off,
             quality_options: rpv::image_quality::Options {
                 deband,
                 clean,
                 dering,
+                denoise,
+                grain_guard,
+                edge_upscale,
+                neural,
                 grain,
                 chroma_guided,
                 ..Default::default()
             },
             quality_fma,
+            quality_int8,
+            quality_coop,
+            quality_coop_subgroup,
+            quality_float16,
+            has_memory_budget,
+            quality_neural: quality::NeuralState::new(neural),
             quality_grain_model: None,
+            quality_grain_floor: [0.0; 8],
+            quality_upscaled_master: false,
+            quality_content: rpv::neural::Content::Unknown,
+            quality_anime_shelf: false,
+            quality_edge_blocked: None,
             quality_grain_ramp: Default::default(),
             quality_grain_level: Default::default(),
             hdr_state: Default::default(),
@@ -475,12 +580,16 @@ impl Gpu {
             subtitle_degraded_frames: 0,
             subtitle_dropped_images: 0,
             overlay_dirty: true,
+            hold_still: false,
+            lock_shift: None,
+            still: false,
+            must_present: true,
             osd_changed: true,
             osd_uploads: Default::default(),
             video_pts: None,
             last_actual_ns: 0,
             last_actual_seq: 0,
-            observed_refresh_ns: 0,
+            observed_refresh: Default::default(),
             missed: Default::default(),
             metadata: Default::default(),
             _entry: entry,
@@ -493,6 +602,7 @@ impl Gpu {
             pdev,
             device,
             queue,
+            queue_family: family,
             swapchain_fn,
             sc,
             pool,
@@ -531,10 +641,28 @@ impl Gpu {
         self.decode_context.as_ref()
     }
 
+    fn default_linear_format(&self) -> vk::Format {
+        if self.quality_float16 {
+            vk::Format::R16G16B16A16_SFLOAT
+        } else {
+            vk::Format::R32G32B32A32_SFLOAT
+        }
+    }
+
+    pub(super) fn available_vram_bytes(&self) -> Option<u64> {
+        output::query_vram(&self.instance, self.pdev, self.has_memory_budget).0
+    }
+
     /// Format every overlay pass (subtitles, OSD) renders into. With the image
     /// path enabled overlays target the float intermediate, never the swapchain.
     pub(super) fn overlay_format(&self) -> vk::Format {
-        output::overlay_format(self.quality_enabled, self.sc.format)
+        if self.quality_enabled {
+            self.quality
+                .as_ref()
+                .map_or_else(|| self.default_linear_format(), |q| q.pipeline.linear_format())
+        } else {
+            self.sc.format
+        }
     }
 
     /// Unchanged window configurations must not destroy pending presentation reports.
@@ -549,6 +677,7 @@ impl Gpu {
                 self.subtitles = self.create_subtitles().ok();
                 self.subtitle_dirty = true;
             }
+            self.present_black()?;
         }
         if log_timing {
             eprintln!(
@@ -568,6 +697,7 @@ impl Gpu {
         Ok(())
     }
     fn recreate(&mut self, width: u32, height: u32) -> Res<()> {
+        self.must_present = true;
         self.wait_idle()?;
         let info = vk::PhysicalDeviceSurfaceInfo2KHR::default().surface(self.surface);
         let mut c_id2 = vk::SurfaceCapabilitiesPresentId2KHR::default();
@@ -608,6 +738,9 @@ impl Gpu {
                 height: height.clamp(caps.min_image_extent.height, caps.max_image_extent.height),
             }
         };
+        if extent.width == 0 || extent.height == 0 {
+            return Ok(());
+        }
         let formats = unsafe {
             self.surface_fn
                 .get_physical_device_surface_formats(self.pdev, self.surface)?
@@ -617,6 +750,7 @@ impl Gpu {
                 &self.instance,
                 self.pdev,
                 self.extended_color_spaces,
+                self.has_memory_budget,
                 &formats,
             );
         }
@@ -805,24 +939,52 @@ impl Gpu {
     /// Draws one test-pattern frame (a white bar at `bar_x`), presents it and returns the timing rows
     /// that became available (they refer to earlier presents).
     pub fn draw_test_pattern(&mut self, bar_x: u32) -> Res<Vec<Row>> {
-        let f = self.frame;
-        let fence = self.fences[f];
-        unsafe { self.device.wait_for_fences(&[fence], true, u64::MAX)? };
-        let (index, _) = match unsafe {
+        self.draw_fill(0.08, Some(bar_x))
+    }
+    /// Presents one black frame at the swapchain's size. Until a resized window gets a buffer
+    /// of its new size the compositor shows the last one (Hyprland edge-clamps it into streaks),
+    /// and the next picture may first spend seconds building its pipeline.
+    pub fn present_black(&mut self) -> Res<()> {
+        let aim = self.aim.take();
+        self.draw_fill(0.0, None)?;
+        // Black is not the picture: the next one is presented even if unchanged.
+        self.must_present = true;
+        self.aim = aim;
+        Ok(())
+    }
+    pub(super) fn acquire_image(&mut self, slot: usize) -> Res<Option<u32>> {
+        let acquired = unsafe {
             self.swapchain_fn.acquire_next_image(
                 self.sc.handle,
-                u64::MAX,
-                self.acquired[f],
+                ACQUIRE_TIMEOUT_NS,
+                self.acquired[slot],
                 vk::Fence::null(),
             )
-        } {
-            Ok(v) => v,
+        };
+        match acquired {
+            Ok((index, _)) => Ok(Some(index)),
             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
                 let e = self.sc.extent;
                 self.recreate(e.width, e.height)?;
-                return Ok(vec![]);
+                self.must_present = true;
+                Ok(None)
             }
-            Err(e) => return Err(e.into()),
+            Err(vk::Result::TIMEOUT | vk::Result::NOT_READY) => {
+                self.still = true;
+                self.must_present = true;
+                self.missed.hold(self.present_id + 1);
+                Ok(None)
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn draw_fill(&mut self, background: f32, bar_x: Option<u32>) -> Res<Vec<Row>> {
+        let f = self.frame;
+        let fence = self.fences[f];
+        unsafe { self.device.wait_for_fences(&[fence], true, u64::MAX)? };
+        let Some(index) = self.acquire_image(f)? else {
+            return Ok(vec![]);
         };
         unsafe { self.device.reset_fences(&[fence])? };
         let cb = self.cmds[f];
@@ -854,7 +1016,7 @@ impl Gpu {
                 .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
                 .load_op(vk::AttachmentLoadOp::CLEAR)
                 .store_op(vk::AttachmentStoreOp::STORE)
-                .clear_value(color(0.08))];
+                .clear_value(color(background))];
             let area = vk::Rect2D {
                 offset: vk::Offset2D::default(),
                 extent: e,
@@ -866,27 +1028,29 @@ impl Gpu {
                     .layer_count(1)
                     .color_attachments(&att),
             );
-            let w = 32.min(e.width);
-            let x = bar_x % (e.width - w + 1);
-            self.device.cmd_clear_attachments(
-                cb,
-                &[vk::ClearAttachment {
-                    aspect_mask: vk::ImageAspectFlags::COLOR,
-                    color_attachment: 0,
-                    clear_value: color(1.0),
-                }],
-                &[vk::ClearRect {
-                    rect: vk::Rect2D {
-                        offset: vk::Offset2D { x: x as i32, y: 0 },
-                        extent: vk::Extent2D {
-                            width: w,
-                            height: e.height,
+            if let Some(bar_x) = bar_x {
+                let w = 32.min(e.width);
+                let x = bar_x % (e.width - w + 1);
+                self.device.cmd_clear_attachments(
+                    cb,
+                    &[vk::ClearAttachment {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        color_attachment: 0,
+                        clear_value: color(1.0),
+                    }],
+                    &[vk::ClearRect {
+                        rect: vk::Rect2D {
+                            offset: vk::Offset2D { x: x as i32, y: 0 },
+                            extent: vk::Extent2D {
+                                width: w,
+                                height: e.height,
+                            },
                         },
-                    },
-                    base_array_layer: 0,
-                    layer_count: 1,
-                }],
-            );
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    }],
+                );
+            }
             self.device.cmd_end_rendering(cb);
             barrier(
                 &self.device,
@@ -942,19 +1106,41 @@ impl Gpu {
         }
     }
     pub fn refresh_period_ns(&self) -> u64 {
-        if self.refresh_ns > 0 {
-            self.refresh_ns
-        } else if self.observed_refresh_ns > 0 {
-            self.observed_refresh_ns
-        } else {
-            16_666_667
+        self.known_refresh_ns()
+            .or_else(|| self.observed_refresh.nominal_ns())
+            .unwrap_or(16_666_667)
+    }
+    pub fn set_monitor_refresh(&mut self, millihertz: Option<u32>) {
+        if self.observed_refresh.set_monitor_refresh(millihertz) {
+            self.last_actual_ns = 0;
         }
+    }
+    /// The refresh period the presentation timing or the monitor mode reports, never measured.
+    pub fn reported_refresh_ns(&self) -> Option<u64> {
+        (self.refresh_ns > 0)
+            .then_some(self.refresh_ns)
+            .or_else(|| self.observed_refresh.nominal_ns())
+    }
+    /// What drawing a new picture costs on the queue (the smoothed device time of the image
+    /// graph, or the final step alone when pre-OSD picture caching is active), and the largest
+    /// network slice sent after every present while the network runs.
+    /// No picture cost until a warm draw of the current graph was read back, without timestamps,
+    /// or while the picture is drawn without the image graph.
+    pub fn picture_cost_ns(&self) -> (Option<u64>, u64) {
+        let picture = self.profile.as_ref().and_then(|p| {
+            if rpv::interp::chain_ahead() && !self.paired_engaged() {
+                p.final_ns()
+            } else {
+                p.picture_ns()
+            }
+        });
+        (picture, self.slice_peak_ns().unwrap_or(0))
     }
     /// The output refresh period when the compositor or the presentation timing told it.
     pub fn known_refresh_ns(&self) -> Option<u64> {
-        [self.refresh_ns, self.observed_refresh_ns]
-            .into_iter()
-            .find(|&ns| ns > 0)
+        (self.refresh_ns > 0)
+            .then_some(self.refresh_ns)
+            .or_else(|| self.observed_refresh.observed_ns())
     }
     /// What the swapchain can do about target times (see [`rpv::pacing::PresentCaps`]).
     pub fn present_caps(&self) -> rpv::pacing::PresentCaps {
@@ -987,11 +1173,17 @@ impl Gpu {
         self.sc.color_space == vk::ColorSpaceKHR::HDR10_ST2084_EXT
     }
     pub fn stamp(&mut self, pts_us: i64, target: u64, audio_ns: i64, paused: bool) {
+        self.neural_wake(paused);
         self.metadata
             .insert(self.present_id + 1, (pts_us, target, audio_ns, paused));
     }
 
+    /// The window was shown again or rescaled: the next picture is presented even if unchanged.
+    pub fn expose(&mut self) {
+        self.must_present = true;
+    }
     fn present(&mut self, index: u32) -> Res<Vec<Row>> {
+        self.must_present = false;
         self.present_id += 1;
         let ids = [self.present_id];
         let waits = [self.sc.render_done[index as usize]];
@@ -1062,18 +1254,12 @@ impl Gpu {
                     self.aim_bias_ns += late / 16;
                 }
             }
-            if row.seq > self.last_actual_seq {
+            if row.actual_ns > 0 && row.seq > self.last_actual_seq {
                 // Aimed presents follow their targets, not the screen's refresh.
                 if aimed.is_none() && row.seq == self.last_actual_seq + 1 && self.last_actual_ns > 0
                 {
                     let delta = row.actual_ns.saturating_sub(self.last_actual_ns);
-                    if (2_000_000..25_000_000).contains(&delta) {
-                        self.observed_refresh_ns = if self.observed_refresh_ns == 0 {
-                            delta
-                        } else {
-                            (self.observed_refresh_ns * 7 + delta) / 8
-                        };
-                    }
+                    self.observed_refresh.observe(delta);
                 }
                 self.last_actual_seq = row.seq;
                 self.last_actual_ns = row.actual_ns;
@@ -1115,20 +1301,22 @@ impl Gpu {
             refresh_ns,
             audio_clock_ns: -1,
         };
-        match &mut self.clock {
-            Clock::Cpu => Ok(vec![row(self.present_id, self.cpu_ns(), 0)]),
+        let result: Res<Option<Vec<Row>>> = match &mut self.clock {
+            Clock::Cpu => Ok(Some(vec![row(self.present_id, self.cpu_ns(), 0)])),
             Clock::Wait2(fp) => {
                 let prev = self.present_id - 1;
                 if prev == 0 {
-                    return Ok(vec![]);
-                }
-                let wait = vk::PresentWait2InfoKHR::default()
-                    .present_id(prev)
-                    .timeout(100_000_000);
-                match unsafe { fp.wait_for_present2(self.sc.handle, &wait) } {
-                    Ok(()) => Ok(vec![row(prev, self.cpu_ns(), 0)]),
-                    Err(vk::Result::TIMEOUT) => Ok(vec![]),
-                    Err(e) => Err(e.into()),
+                    Ok(Some(vec![]))
+                } else {
+                    let wait = vk::PresentWait2InfoKHR::default()
+                        .present_id(prev)
+                        .timeout(100_000_000);
+                    match unsafe { fp.wait_for_present2(self.sc.handle, &wait) } {
+                        Ok(()) => Ok(Some(vec![row(prev, self.cpu_ns(), 0)])),
+                        Err(vk::Result::TIMEOUT) => Ok(Some(vec![])),
+                        Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => Ok(None),
+                        Err(e) => Err(e.into()),
+                    }
                 }
             }
             Clock::PresentTiming {
@@ -1175,53 +1363,74 @@ impl Gpu {
                     .flags(vk::PastPresentationTimingFlagsEXT::ALLOW_OUT_OF_ORDER_RESULTS)
                     .swapchain(self.sc.handle);
                 let r = unsafe { (fp.fp().get_past_presentation_timing_ext)(d, &info, &mut props) };
-                if r != vk::Result::SUCCESS && r != vk::Result::INCOMPLETE {
-                    return Err(r.into());
-                }
-                if props.timing_properties_counter != *props_counter {
-                    *props_counter = props.timing_properties_counter;
-                    let mut tp = vk::SwapchainTimingPropertiesEXT::default();
-                    let mut c = 0;
-                    unsafe {
-                        (fp.fp().get_swapchain_timing_properties_ext)(
-                            d,
-                            self.sc.handle,
-                            &mut tp,
-                            &mut c,
-                        )
-                        .result()?
-                    };
-                    // Under VRR (`refreshInterval == UINT64_MAX`) the duration is the shortest
-                    // refresh; 0 means unknown, and the analysis then uses the intervals.
-                    self.refresh_ns = if tp.refresh_duration == u64::MAX {
-                        0
-                    } else {
-                        tp.refresh_duration
-                    };
-                    self.refresh_interval_ns = tp.refresh_interval;
-                }
-                *domains_counter = props.time_domains_counter;
-                let mut rows = Vec::new();
-                for t in &past[..props.presentation_timing_count as usize] {
-                    if t.report_complete == 0 {
-                        continue;
-                    }
-                    let st = unsafe {
-                        std::slice::from_raw_parts(
-                            t.p_present_stages,
-                            t.present_stage_count as usize,
-                        )
-                    };
-                    if let Some(s) = st.iter().find(|s| s.stage == *stage) {
-                        // 0: the image never reached the screen.
-                        let monotonic = match s.time {
-                            0 => 0,
-                            t => t.saturating_add_signed(-*offset_ns),
+                if r == vk::Result::ERROR_OUT_OF_DATE_KHR {
+                    Ok(None)
+                } else if r != vk::Result::SUCCESS && r != vk::Result::INCOMPLETE {
+                    Err(r.into())
+                } else {
+                    let mut out_of_date = false;
+                    if props.timing_properties_counter != *props_counter {
+                        *props_counter = props.timing_properties_counter;
+                        let mut tp = vk::SwapchainTimingPropertiesEXT::default();
+                        let mut c = 0;
+                        let tr = unsafe {
+                            (fp.fp().get_swapchain_timing_properties_ext)(
+                                d,
+                                self.sc.handle,
+                                &mut tp,
+                                &mut c,
+                            )
                         };
-                        rows.push(row(t.present_id, monotonic, self.refresh_ns));
+                        if tr == vk::Result::ERROR_OUT_OF_DATE_KHR {
+                            out_of_date = true;
+                        } else {
+                            tr.result()?;
+                            // Under VRR (`refreshInterval == UINT64_MAX`) the duration is the shortest
+                            // refresh; 0 means unknown, and the analysis then uses the intervals.
+                            self.refresh_ns = if tp.refresh_duration == u64::MAX {
+                                0
+                            } else {
+                                tp.refresh_duration
+                            };
+                            self.refresh_interval_ns = tp.refresh_interval;
+                        }
+                    }
+                    if out_of_date {
+                        Ok(None)
+                    } else {
+                        *domains_counter = props.time_domains_counter;
+                        let mut rows = Vec::new();
+                        for t in &past[..props.presentation_timing_count as usize] {
+                            if t.report_complete == 0 {
+                                continue;
+                            }
+                            let st = unsafe {
+                                std::slice::from_raw_parts(
+                                    t.p_present_stages,
+                                    t.present_stage_count as usize,
+                                )
+                            };
+                            if let Some(s) = st.iter().find(|s| s.stage == *stage) {
+                                // 0: the image never reached the screen.
+                                let monotonic = match s.time {
+                                    0 => 0,
+                                    t => t.saturating_add_signed(-*offset_ns),
+                                };
+                                rows.push(row(t.present_id, monotonic, self.refresh_ns));
+                            }
+                        }
+                        Ok(Some(rows))
                     }
                 }
-                Ok(rows)
+            }
+        };
+        match result? {
+            Some(rows) => Ok(rows),
+            None => {
+                let e = self.sc.extent;
+                self.recreate(e.width, e.height)?;
+                self.must_present = true;
+                Ok(vec![])
             }
         }
     }
@@ -1229,6 +1438,8 @@ impl Gpu {
 
 impl Drop for Gpu {
     fn drop(&mut self) {
+        // The plan worker uses the device and the queue: it ends first.
+        self.quality_neural.finish();
         unsafe {
             let idle = {
                 let _lock = self
@@ -1243,6 +1454,9 @@ impl Drop for Gpu {
                 std::mem::forget(self.subtitles.take());
                 std::mem::forget(self.video.take());
                 std::mem::forget(self.quality.take());
+                std::mem::forget(self.quality_neural.plans.take());
+                // RIFE, its passes, the dump copies and the frames it leases.
+                std::mem::forget(self.quality_neural.paired.take());
                 std::mem::forget(self.decode_context.take());
                 return;
             }
@@ -1253,6 +1467,8 @@ impl Drop for Gpu {
             }
             self.destroy_video();
             self.quality.take();
+            self.quality_neural.plans.take();
+            self.quality_neural.destroy_slices(&self.device, self.pool);
             self.sc.release();
             for (&s, &f) in self.acquired.iter().zip(&self.fences) {
                 self.device.destroy_semaphore(s, None);

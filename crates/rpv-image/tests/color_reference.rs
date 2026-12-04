@@ -260,3 +260,55 @@ fn hdr_super_whites_extend_the_curves_like_libplacebo() {
     let hlg = Transform::new(spec(18), Target::sdr(203.0)).unwrap();
     assert!(hlg.decode_rgb([1.1; 3])[0] > hlg.decode_rgb([1.0; 3])[0]);
 }
+// SMPTE 240M (H.273 matrix 7: Kr 0.212, Kb 0.087; transfer 7 decoded as code 1).
+#[test]
+fn smpte_240m_matrix_and_transfer_are_supported() {
+    // The Kurozuka description: matrix 7, transfer 7, BT.709 primaries, full range, 8 bits.
+    let kurozuka = ColorSpec {
+        matrix: 7,
+        primaries: 1,
+        transfer: 7,
+        range: Range::Full,
+        chroma_location: None,
+        bit_depth: 8,
+    };
+    let tr = Transform::new(kurozuka, Target::sdr(203.0)).unwrap();
+    // Pure red: Y = 0.212, Cr = (1 - 0.212) / 1.576 = 0.5, Cb = -0.212 / 1.826.
+    let red = tr.ycbcr_to_rgb([0.212 * 255.0, 128.0 - 255.0 * 0.212 / 1.826, 128.0 + 127.5]);
+    for (actual, expected) in red.into_iter().zip([1.0, 0.0, 0.0]) {
+        close(actual, expected, 1e-12);
+    }
+    let encode = |[r, g, b]: [f64; 3]| {
+        let y = 0.212 * r + 0.701 * g + 0.087 * b;
+        [
+            64.0 + 876.0 * y,
+            512.0 + 896.0 * (b - y) / 1.826,
+            512.0 + 896.0 * (r - y) / 1.576,
+        ]
+    };
+    let mut limited = kurozuka;
+    limited.range = Range::Limited;
+    limited.bit_depth = 10;
+    let tr = Transform::new(limited, Target::sdr(203.0)).unwrap();
+    for rgb in [[0.1, 0.3, 0.8], [0.7, 0.4, 0.2], [0.5; 3], [0.0, 1.0, 0.0]] {
+        let back = tr.ycbcr_to_rgb(encode(rgb));
+        for i in 0..3 {
+            close(back[i], rgb[i], 1e-12);
+        }
+    }
+    let bt709 = Transform::new(spec(1), Target::sdr(203.0)).unwrap();
+    let smpte = Transform::new(spec(7), Target::sdr(203.0)).unwrap();
+    let mut out709 = Target::sdr(203.0);
+    out709.transfer = OutputTransfer::H273(1);
+    let mut out240 = out709;
+    out240.transfer = OutputTransfer::H273(7);
+    let enc709 = Transform::new(spec(1), out709).unwrap();
+    let enc240 = Transform::new(spec(7), out240).unwrap();
+    for v in [-0.1, 0.0, 0.02, 0.18, 0.5, 1.0, 1.2] {
+        assert_eq!(smpte.decode_rgb([v; 3]), bt709.decode_rgb([v; 3]));
+        assert_eq!(
+            enc240.encode_rgb([v * 203.0; 3]),
+            enc709.encode_rgb([v * 203.0; 3])
+        );
+    }
+}

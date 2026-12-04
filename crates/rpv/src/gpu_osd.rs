@@ -3,10 +3,12 @@ use super::*;
 pub(super) struct OsdGpu {
     device: ash::Device,
     buffer: Buffer,
+    mapped: *mut u32,
     set: vk::DescriptorSet,
     pool: vk::DescriptorPool,
     descriptor_layout: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
+    format: vk::Format,
     pipeline: vk::Pipeline,
     /// With the quality path on an SDR swapchain: the interface kinds drawn after encoding,
     /// over the swapchain image, so they blend in encoded sRGB like the mockups' CSS.
@@ -129,10 +131,12 @@ impl OsdGpu {
         let mut owned = Self {
             device: device.clone(),
             buffer,
+            mapped: std::ptr::null_mut(),
             set: vk::DescriptorSet::null(),
             pool: vk::DescriptorPool::null(),
             descriptor_layout: vk::DescriptorSetLayout::null(),
             layout: vk::PipelineLayout::null(),
+            format,
             pipeline: vk::Pipeline::null(),
             interface: None,
             count: 0,
@@ -190,12 +194,7 @@ impl OsdGpu {
                     .buffer_info(&info)],
                 &[],
             );
-            owned.pipeline = pipeline(
-                device,
-                layout,
-                quality_enabled,
-                output::overlay_format(quality_enabled, format),
-            )?;
+            owned.pipeline = pipeline(device, layout, quality_enabled, format)?;
             Ok(owned)
         }
     }
@@ -211,6 +210,10 @@ impl Drop for OsdGpu {
             self.device.destroy_descriptor_pool(self.pool, None);
             self.device
                 .destroy_descriptor_set_layout(self.descriptor_layout, None);
+            if !self.mapped.is_null() {
+                self.device.unmap_memory(self.buffer.memory);
+                self.mapped = std::ptr::null_mut();
+            }
             self.device.destroy_buffer(self.buffer.handle, None);
             self.device.free_memory(self.buffer.memory, None);
         }
@@ -221,9 +224,25 @@ impl Gpu {
         OsdGpu::new(
             &self.device,
             self.buffer(32 * 1024 * 1024, vk::BufferUsageFlags::STORAGE_BUFFER)?,
-            self.sc.format,
+            self.overlay_format(),
             self.quality_enabled,
         )
+    }
+    pub(super) fn ensure_osd_format(&mut self) -> Res<()> {
+        let wanted = self.overlay_format();
+        if self.osd.as_ref().is_none_or(|o| o.format == wanted) {
+            return Ok(());
+        }
+        self.wait_idle()?;
+        let new_pipe = {
+            let osd = self.osd.as_ref().unwrap();
+            pipeline(&self.device, osd.layout, self.quality_enabled, wanted)?
+        };
+        let osd = self.osd.as_mut().unwrap();
+        let old = std::mem::replace(&mut osd.pipeline, new_pipe);
+        osd.format = wanted;
+        unsafe { self.device.destroy_pipeline(old, None) };
+        Ok(())
     }
     pub(super) fn upload_osd(&mut self, words: Option<&[u32]>) -> Res<()> {
         let Some(words) = words else {
@@ -236,15 +255,20 @@ impl Gpu {
         // format while the overlay itself is unchanged.
         if self.interface_after_encode() {
             let format = self.sc.format;
-            let osd = self.osd.as_mut().unwrap();
-            if osd.interface.is_none_or(|(f, _)| f != format) {
-                if let Some((_, old)) = osd.interface.take() {
-                    // The previous pipeline may still be recording in flight: wait first.
-                    unsafe {
-                        self.device.device_wait_idle()?;
-                        self.device.destroy_pipeline(old, None);
-                    }
+            if self
+                .osd
+                .as_ref()
+                .unwrap()
+                .interface
+                .is_none_or(|(f, _)| f != format)
+            {
+                if let Some((_, old)) = self.osd.as_mut().unwrap().interface.take() {
+                    // The previous pipeline may still be recording in flight: wait first, under
+                    // the submit lock (the motion engine builds and submits on another thread).
+                    self.wait_idle()?;
+                    unsafe { self.device.destroy_pipeline(old, None) };
                 }
+                let osd = self.osd.as_mut().unwrap();
                 osd.interface = Some((format, pipeline(&self.device, osd.layout, false, format)?));
             }
         }
@@ -260,14 +284,18 @@ impl Gpu {
         }
         let started = std::time::Instant::now();
         unsafe {
-            let mapped = self.device.map_memory(
-                osd.buffer.memory,
-                0,
-                osd.buffer.size,
-                vk::MemoryMapFlags::empty(),
-            )?;
-            std::ptr::copy_nonoverlapping(words.as_ptr(), mapped.cast::<u32>(), words.len());
-            self.device.unmap_memory(osd.buffer.memory);
+            if osd.mapped.is_null() {
+                osd.mapped = self
+                    .device
+                    .map_memory(
+                        osd.buffer.memory,
+                        0,
+                        osd.buffer.size,
+                        vk::MemoryMapFlags::empty(),
+                    )?
+                    .cast::<u32>();
+            }
+            std::ptr::copy_nonoverlapping(words.as_ptr(), osd.mapped, words.len());
         }
         osd.count = words[1];
         osd.loaded = true;
@@ -296,8 +324,9 @@ impl Gpu {
             q.pipeline.settings().output[1] as f32
         } else {
             self.video.as_ref().map_or(e.height as f32, |v| {
-                v.height as f32
-                    * (e.width as f32 / v.width as f32).min(e.height as f32 / v.height as f32)
+                // The picture's shown height, in today's float arithmetic for square pixels.
+                let [w, h] = rpv::display_shape::shape([v.width, v.height], v.shape);
+                h as f32 * (e.width as f32 / w as f32).min(e.height as f32 / h as f32)
             })
         };
         let radius = (video_height / 24.0 * 0.07).clamp(1.0, 12.0);

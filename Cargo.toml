@@ -12,4 +12,7 @@ ash = { git = "https://github.com/ash-rs/ash", default-features = false, feature
 winit = "0.30"
 
 [profile.release]
-debug = 1
+debug = "line-tables-only"
+
+[profile.release.package."*"]
+debug = 0

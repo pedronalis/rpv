@@ -1,0 +1,94 @@
+<!doctype html>
+<!-- Fonte: Newsreader (SIL Open Font License), da pasta de fontes do player -->
+<html lang="pt-BR"><head><meta charset="utf-8"><title>info-1920x1080</title>
+<style>
+@font-face{font-family:"Newsreader";src:url(fonts/Newsreader-VF.ttf) format("truetype");font-weight:200 800;font-style:normal;font-display:block}
+@font-face{font-family:"Newsreader";src:url(fonts/Newsreader-Italic-VF.ttf) format("truetype");font-weight:200 800;font-style:italic;font-display:block}
+:root{--w:#fff;--dim:rgba(255,255,255,.84);--soft:rgba(255,255,255,.72);--faint:rgba(255,255,255,.48);--track:rgba(255,255,255,.30)}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{width:1920px;height:1080px;overflow:hidden}
+body{position:relative;background:#000;font-family:"Newsreader",serif;font-optical-sizing:auto;
+  font-variant-numeric:lining-nums tabular-nums;color:var(--w);-webkit-font-smoothing:antialiased}
+.abs{position:absolute}
+svg{display:block;fill:none;stroke:var(--w);stroke-linecap:round;stroke-linejoin:round}
+#audit{display:none}
+
+.vig{position:absolute;pointer-events:none}
+.vig.tl{left:0;top:0;width:900.00px;height:315.00px;
+  background:linear-gradient(180deg,rgba(0,0,0,.72) 0%,rgba(0,0,0,.38) 45%,rgba(0,0,0,0) 100%);
+  -webkit-mask-image:linear-gradient(90deg,#000 0%,rgba(0,0,0,.75) 40%,transparent 100%)}
+.vig.bl{left:0;bottom:0;width:1425.00px;height:300.00px;
+  background:linear-gradient(0deg,rgba(0,0,0,.76) 0%,rgba(0,0,0,.40) 45%,rgba(0,0,0,0) 100%);
+  -webkit-mask-image:linear-gradient(90deg,#000 0%,rgba(0,0,0,.8) 50%,transparent 100%)}
+.vig.br{right:0;bottom:0;width:825.00px;height:300.00px;
+  background:linear-gradient(0deg,rgba(0,0,0,.74) 0%,rgba(0,0,0,.40) 45%,rgba(0,0,0,0) 100%);
+  -webkit-mask-image:linear-gradient(270deg,#000 0%,rgba(0,0,0,.75) 40%,transparent 100%)}
+.vig.floor{left:0;bottom:0;right:0;height:105.00px;background:linear-gradient(0deg,rgba(0,0,0,.52),rgba(0,0,0,0))}
+.dim.deep{position:absolute;inset:0;background:rgba(6,6,9,.55)}
+
+.video{position:absolute;left:0.00px;top:0.00px;width:1920.00px;height:1080.00px;background:url(img/frame-1004.jpg) center/cover no-repeat}
+
+.ep{position:absolute;left:72.00px;top:48.00px;display:flex;align-items:last baseline;gap:16.50px}
+.ep .num{font-size:72.00px;line-height:1;font-weight:360;letter-spacing:-.02em;font-variation-settings:"opsz" 72}
+.ep .of{font-size:19.50px;color:var(--soft);margin-left:-7.50px;white-space:nowrap}
+.ep .stack{display:flex;flex-direction:column;margin-left:10.50px}
+.ep .series{font-size:19.50px;font-style:italic;font-weight:500;line-height:1.25}
+.ep .title{font-size:33.00px;font-weight:400;line-height:1.05;font-variation-settings:"opsz" 72;white-space:nowrap}
+
+.ctl svg{width:33.00px;height:33.00px;stroke-width:3.20}
+.ctl .pp svg{width:45.00px;height:45.00px;stroke-width:3.00}
+.ctl .grp{display:flex;align-items:center;gap:12.00px}
+.ctl .slider{position:relative;width:97.50px;height:3.00px;background:var(--track)}
+.ctl .slider i{position:absolute;left:0;top:0;bottom:0;background:var(--w)}
+.ctl .lab{font-size:19.50px;color:var(--soft);white-space:nowrap;line-height:1}
+.ctl .on{position:relative}
+.ctl .on::after{content:"";position:absolute;left:6.00px;width:21.00px;bottom:-10.50px;height:2.25px;background:var(--w)}
+
+.ctl{position:absolute;left:67.50px;bottom:45.00px;display:flex;align-items:center;gap:25.50px}
+.ctl .gap{width:19.50px}
+.time{position:absolute;right:72.00px;bottom:34.50px;display:flex;align-items:baseline;gap:12.00px}
+.time .el{font-size:57.00px;font-weight:380;line-height:1;font-variation-settings:"opsz" 72}
+.time .du{font-size:25.50px;font-weight:450;color:var(--dim);white-space:nowrap}
+.prog{position:absolute;left:0;right:0;bottom:0;height:7.50px}
+
+.prog{background:linear-gradient(rgba(255,255,255,.34),rgba(255,255,255,.34)),rgba(0,0,0,.45)}
+.prog .played{position:absolute;left:0;top:0;bottom:0;background:var(--w)}
+.prog .cut{position:absolute;top:0;bottom:0;width:3.75px;margin-left:-1.88px;background:rgba(0,0,0,.9)}
+
+.spec .pt{white-space:nowrap}
+.spec dt{font-size:25.50px;font-style:italic;color:var(--dim);line-height:42.00px}
+.spec dd{font-size:34.50px;line-height:42.00px;font-weight:400}
+.spec dd small{display:block;font-size:25.50px;line-height:1.4;color:var(--dim);margin-top:3.00px}
+
+.spec{position:absolute;left:50%;top:50%;transform:translate(-50%,-52%);display:grid;
+  grid-template-columns:225.00px 825.00px;column-gap:48.00px}
+.spec dt,.spec dd{padding:19.50px 0;border-top:1px solid rgba(255,255,255,.16)}
+.spec dt{text-align:right}
+.spec .first{border-top:0}
+
+</style></head>
+<body>
+<div class="video"></div><div class="dim deep"></div><div class="vig floor"></div><div class="vig tl"></div><div class="vig bl"></div><div class="vig br"></div><div class="ep"><span class="num">18</span><span class="of">de 24</span><span class="stack"><span class="series">Bokurano</span><span class="title">Realidade</span></span></div><dl class="spec"><dt class="first">Arquivo</dt><dd class="first">Bokurano 18 - Realidade.mkv<small><span class="pt">524 MB</span> · <span class="pt">23:17</span></small></dd><dt>Vídeo</dt><dd>H.264 High 10<small><span class="pt">1280×720</span> · <span class="pt">23,976 quadros/s</span> · <span class="pt">decodificado no processador</span></small></dd><dt>Áudio</dt><dd>AC-3 2.0<small><span class="pt">48 kHz</span></small></dd><dt>Legenda</dt><dd>ASS</dd><dt>Tela</dt><dd>1920×1080<small><span class="pt">165 Hz</span> · <span class="pt">SDR</span></small></dd></dl><div class="ctl"><div data-k="prev" class=""><svg viewBox="0 0 48 48"><path d="M13 12v24"/><path d="M35 12 18 24l17 12z"/></svg></div><div data-k="pp" class="pp"><svg viewBox="0 0 48 48"><path d="M18 11v26M30 11v26"/></svg></div><div data-k="next" class=""><svg viewBox="0 0 48 48"><path d="M35 12v24"/><path d="M13 12l17 12-17 12z"/></svg></div><div class="gap"></div><div class="grp" data-k="vol"><svg viewBox="0 0 48 48"><path d="M7 19h7l10-8v26l-10-8H7z"/><path d="M30.5 18.5q4.5 5.5 0 11"/><path d="M35 13.5q9.5 10.5 0 21"/></svg><div class="slider"><i style="width:65%"></i></div><span class="lab">65</span></div><div class="gap"></div><div class="grp"><div data-k="tracks" class=""><svg viewBox="0 0 48 48"><rect x="6" y="11" width="36" height="26" rx="2"/><path d="M12 25h9M25 25h11M12 31h16M32 31h4"/></svg></div><span class="lab">Português · Português</span></div><div data-k="info" class="on"><svg viewBox="0 0 48 48"><circle cx="24" cy="24" r="17"/><path d="M24 22v11"/><circle cx="24" cy="16" r="1.3" fill="#fff" stroke="none"/></svg></div><div data-k="gear" class=""><svg viewBox="0 0 48 48"><path d="M20.51 10.96 L21.34 6.20 L26.66 6.20 L27.49 10.96 L30.75 12.31 L34.71 9.53 L38.47 13.29 L35.69 17.25 L37.04 20.51 L41.80 21.34 L41.80 26.66 L37.04 27.49 L35.69 30.75 L38.47 34.71 L34.71 38.47 L30.75 35.69 L27.49 37.04 L26.66 41.80 L21.34 41.80 L20.51 37.04 L17.25 35.69 L13.29 38.47 L9.53 34.71 L12.31 30.75 L10.96 27.49 L6.20 26.66 L6.20 21.34 L10.96 20.51 L12.31 17.25 L9.53 13.29 L13.29 9.53 L17.25 12.31Z"/><circle cx="24" cy="24" r="5.5"/></svg></div><div data-k="exitfs" class=""><svg viewBox="0 0 48 48"><path d="M18 8v10H8M30 8v10h10M18 40V30H8M30 40V30h10"/></svg></div></div><div class="time"><span class="el">16:44</span><span class="du">/ 23:17</span></div><div class="prog"><div class="played" style="width:71.868%"></div><i class="cut" style="left:6.442%"></i><i class="cut" style="left:93.558%"></i></div>
+<pre id="audit"></pre>
+<script>
+document.fonts.ready.then(()=>setTimeout(()=>{
+  const W=document.body.offsetWidth,H=document.body.offsetHeight,boxes=[],out=[];
+  const tw=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT);let n;
+  while((n=tw.nextNode())){
+    const t=n.textContent.trim(); if(!t||n.parentElement.closest('#audit,script,style'))continue;
+    const el=n.parentElement; if(!el.getClientRects().length)continue;
+    const fs=parseFloat(getComputedStyle(el).fontSize); if(fs<13.95)out.push('SMALL '+t+' '+fs);
+    const r=document.createRange();r.selectNodeContents(n);
+    for(const b of r.getClientRects())boxes.push({k:t.slice(0,28)+' ('+fs.toFixed(1)+')',x:b.left,y:b.top,r:b.right,b:b.bottom,el});
+  }
+  document.querySelectorAll('svg:not(.mk svg)').forEach(s=>{const b=s.getBoundingClientRect();
+    if(s.getClientRects().length)boxes.push({k:'icon '+(s.closest('[data-k]')||{dataset:{}}).dataset.k+' '+b.width.toFixed(1),x:b.left,y:b.top,r:b.right,b:b.bottom,el:s});});
+  for(const b of boxes){if(b.x<-0.5||b.y<-0.5||b.r>W+0.5||b.b>H+0.5)out.push('OUT '+b.k+' '+[b.x,b.y,b.r,b.b].map(v=>v.toFixed(0)));}
+  for(let i=0;i<boxes.length;i++)for(let j=i+1;j<boxes.length;j++){const a=boxes[i],c=boxes[j];
+    if(a.el===c.el)continue;
+    const ox=Math.min(a.r,c.r)-Math.max(a.x,c.x),oy=Math.min(a.b,c.b)-Math.max(a.y,c.y);
+    if(ox>1&&oy>1)out.push('OVL '+a.k+' | '+c.k+' '+ox.toFixed(1)+'x'+oy.toFixed(1));}
+  document.getElementById('audit').textContent=JSON.stringify({out,n:boxes.length,W,H});
+},50));
+</script>
+</body></html>

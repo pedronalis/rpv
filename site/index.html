@@ -1,0 +1,332 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>rpv — Anime Video Player with GPU Restoration &amp; Grain-Preserving 2x Upscaling</title>
+  <meta name="description" content="rpv is a local Windows &amp; Linux anime video player built in Rust and Vulkan with no FFmpeg: real-time 2x neural restoration, grain preservation, and camera-aware frame interpolation. Compare 1440p before/after frames.">
+  <meta property="og:title" content="rpv — Local Anime Video Player in Rust &amp; Vulkan">
+  <meta property="og:description" content="Clean compression artifacts and redraw anime contours at 2x on your GPU while keeping native grain intact. No FFmpeg.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://pedronalis.github.io/rpv/">
+  <style>
+    :root {
+      --bg: #0b0b0c;
+      --surface: #131316;
+      --surface-2: #1a1a1f;
+      --border: #26262b;
+      --border-accent: #6b522c;
+      --text: #f3f1ec;
+      --muted: #a6a39d;
+      --accent: #ecb86e;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+      line-height: 1.5;
+      min-height: 100vh;
+    }
+    .wrap {
+      max-width: 1160px;
+      margin: 0 auto;
+      padding: 28px 20px 56px;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      margin-bottom: 24px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+    }
+    .brand svg { width: 108px; height: auto; display: block; }
+    .tagline {
+      color: var(--muted);
+      font-size: 15px;
+      margin-top: 6px;
+    }
+    .actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 9px 15px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      text-decoration: none;
+      font-size: 14px;
+      font-weight: 600;
+      transition: border-color 120ms ease, background 120ms ease;
+    }
+    .btn:hover { border-color: #3f3f48; background: var(--surface-2); }
+    .btn.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #0b0b0c;
+    }
+    .btn.primary:hover { background: #f2c480; border-color: #f2c480; }
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 14px;
+    }
+    .seg {
+      display: inline-flex;
+      gap: 6px;
+      padding: 4px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+    }
+    .seg button {
+      appearance: none;
+      background: transparent;
+      color: var(--muted);
+      border: 1px solid transparent;
+      border-radius: 7px;
+      padding: 7px 13px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .seg button[aria-pressed="true"] {
+      background: var(--surface-2);
+      border-color: var(--border-accent);
+      color: var(--accent);
+    }
+    .compare {
+      position: relative;
+      width: 100%;
+      aspect-ratio: 16 / 9;
+      background: #050506;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      overflow: hidden;
+      user-select: none;
+      touch-action: none;
+      cursor: ew-resize;
+    }
+    .layer {
+      position: absolute;
+      inset: 0;
+    }
+    .layer img {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      display: block;
+      transition: transform 160ms ease;
+      transform-origin: 50% 28%;
+    }
+    .compare.zoomed .layer img {
+      transform: scale(2.4);
+      image-rendering: pixelated;
+    }
+    .layer.before {
+      clip-path: inset(0 calc(100% - var(--pos, 50%)) 0 0);
+    }
+    .handle {
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      left: var(--pos, 50%);
+      width: 2px;
+      background: var(--accent);
+      transform: translateX(-1px);
+      pointer-events: none;
+    }
+    .knob {
+      position: absolute;
+      top: 50%;
+      left: 50%;
+      width: 34px;
+      height: 34px;
+      transform: translate(-50%, -50%);
+      border-radius: 999px;
+      background: #0b0b0c;
+      border: 1px solid var(--accent);
+      display: grid;
+      place-items: center;
+      color: var(--accent);
+      font-size: 13px;
+      font-weight: 700;
+    }
+    .badge {
+      position: absolute;
+      top: 14px;
+      padding: 5px 10px;
+      border-radius: 7px;
+      background: rgba(11, 11, 12, 0.85);
+      border: 1px solid var(--border);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+      font-weight: 600;
+      pointer-events: none;
+    }
+    .badge.left { left: 14px; color: #e2dfd7; }
+    .badge.right { right: 14px; color: var(--accent); border-color: var(--border-accent); }
+    .cards {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+      gap: 12px;
+      margin-top: 22px;
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 15px 16px;
+    }
+    .card h2 {
+      font-size: 14px;
+      color: var(--accent);
+      margin-bottom: 5px;
+    }
+    .card p {
+      font-size: 13px;
+      color: var(--muted);
+    }
+    footer {
+      margin-top: 22px;
+      font-size: 12px;
+      color: var(--muted);
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    footer a { color: var(--text); }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div>
+        <div class="brand">
+          <svg viewBox="0 0 112 36" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="rpv">
+            <rect x="1.5" y="7.5" width="27" height="21" rx="3.5" stroke="#F3F1EC" stroke-width="2"/>
+            <path d="M12.2 13.8V22.2L19.4 18Z" fill="#F3F1EC"/>
+            <line x1="6" y1="28.5" x2="17" y2="28.5" stroke="#ECB86E" stroke-width="2.2" stroke-linecap="round"/>
+            <circle cx="17" cy="28.5" r="2.2" fill="#ECB86E"/>
+            <text x="38" y="25.5" fill="#F3F1EC" font-family="Georgia, 'Times New Roman', serif" font-size="25">rpv</text>
+          </svg>
+        </div>
+        <p class="tagline">Local anime video player in Rust and Vulkan (no FFmpeg) — compare 1440p GPU restoration before and after.</p>
+      </div>
+      <div class="actions">
+        <a class="btn primary" href="https://github.com/pedronalis/rpv/releases/latest/download/rpv-setup.exe">Windows installer</a>
+        <a class="btn" href="https://github.com/pedronalis/rpv/releases/latest/download/rpv-x86_64.AppImage">Linux AppImage</a>
+        <a class="btn" href="https://github.com/pedronalis/rpv">GitHub repository</a>
+      </div>
+    </header>
+
+    <div class="toolbar">
+      <div class="seg" role="group" aria-label="Comparison scene">
+        <button type="button" data-scene="480p" aria-pressed="true">480p Compressed Anime</button>
+        <button type="button" data-scene="720p" aria-pressed="false">720p Anime + Grain</button>
+      </div>
+      <div class="seg" role="group" aria-label="Zoom mode">
+        <button type="button" data-zoom="fit" aria-pressed="true">Fit 1440p</button>
+        <button type="button" data-zoom="2x" aria-pressed="false">2.4x Pixel Zoom</button>
+      </div>
+    </div>
+
+    <div class="compare" id="compare" tabindex="0" role="slider" aria-label="Before and after slider" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50">
+      <div class="layer after"><img id="img-after" src="assets/480p-rpv.webp" alt="rpv Redrawn 1440p frame"></div>
+      <div class="layer before"><img id="img-before" src="assets/480p-orig.webp" alt="Original linear upscale 1440p frame"></div>
+      <div class="handle"><div class="knob">&harr;</div></div>
+      <span class="badge left">Original · Linear</span>
+      <span class="badge right">rpv · Redrawn 2x</span>
+    </div>
+
+    <section class="cards">
+      <div class="card">
+        <h2>No FFmpeg</h2>
+        <p>Own Rust demuxers and decoders plus Vulkan Video hardware decoding for H.264, HEVC, AV1, and VP9.</p>
+      </div>
+      <div class="card">
+        <h2>Grain-Preserving Redraw</h2>
+        <p>In-house neural models remove blocks, banding, and ringing while keeping native animation grain intact.</p>
+      </div>
+      <div class="card">
+        <h2>Camera-Aware Motion</h2>
+        <p>Smooths camera pans without warping character drawings, alongside a Full RIFE 4.26 mode and ASS subtitles.</p>
+      </div>
+    </section>
+
+    <footer>
+      <span>Source-Available (All Rights Reserved, free for personal use). Frames captured directly from rpv's 1440p GPU output for demonstration.</span>
+      <span><a href="https://github.com/pedronalis/rpv/releases">Releases &amp; SHA256SUMS</a> · <a href="https://github.com/pedronalis/rpv/discussions">Discussions</a></span>
+    </footer>
+  </div>
+
+  <script>
+    const SCENES = {
+      "480p": { before: "assets/480p-orig.webp", after: "assets/480p-rpv.webp" },
+      "720p": { before: "assets/720p-orig.webp", after: "assets/720p-rpv.webp" }
+    };
+    const compare = document.getElementById("compare");
+    const imgBefore = document.getElementById("img-before");
+    const imgAfter = document.getElementById("img-after");
+    let pct = 50;
+    let dragging = false;
+
+    function setPos(next) {
+      pct = Math.max(0, Math.min(100, next));
+      compare.style.setProperty("--pos", pct + "%");
+      compare.setAttribute("aria-valuenow", Math.round(pct));
+    }
+    function updateFromClientX(clientX) {
+      const rect = compare.getBoundingClientRect();
+      setPos(((clientX - rect.left) / rect.width) * 100);
+    }
+    compare.addEventListener("pointerdown", e => {
+      dragging = true;
+      compare.setPointerCapture(e.pointerId);
+      updateFromClientX(e.clientX);
+    });
+    compare.addEventListener("pointermove", e => {
+      if (dragging) updateFromClientX(e.clientX);
+    });
+    compare.addEventListener("pointerup", () => { dragging = false; });
+    compare.addEventListener("pointercancel", () => { dragging = false; });
+    compare.addEventListener("keydown", e => {
+      if (e.key === "ArrowLeft") { e.preventDefault(); setPos(pct - 4); }
+      if (e.key === "ArrowRight") { e.preventDefault(); setPos(pct + 4); }
+    });
+
+    document.querySelectorAll("button[data-scene]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        const s = SCENES[btn.dataset.scene];
+        imgBefore.src = s.before;
+        imgAfter.src = s.after;
+        document.querySelectorAll("button[data-scene]").forEach(b => b.setAttribute("aria-pressed", String(b === btn)));
+      });
+    });
+
+    document.querySelectorAll("button[data-zoom]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        const zoomed = btn.dataset.zoom === "2x";
+        compare.classList.toggle("zoomed", zoomed);
+        document.querySelectorAll("button[data-zoom]").forEach(b => b.setAttribute("aria-pressed", String(b === btn)));
+      });
+    });
+  </script>
+</body>
+</html>

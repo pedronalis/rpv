@@ -836,3 +836,49 @@ fn list_chapters() {
         .collect();
     save("chapters.txt", list.as_bytes());
 }
+
+#[test]
+fn display_width_and_height_declare_the_picture_shape() {
+    let shape_of = |video: &[Vec<u8>]| {
+        let bytes = file(&[
+            info(),
+            el(
+                TRACKS,
+                &track(1, 1, "V_MPEG4/ISO/AVC", &[el(0xe0, &video.concat())]),
+            ),
+            cluster(0, &[block(1, 0, 0x80, b"key0")]),
+        ]);
+        let demux = MkvDemuxer::from_bytes(bytes).unwrap();
+        let stream = demux.streams()[0].index;
+        demux.display_shape(stream)
+    };
+    let pixels = [u(0xb0, 704), u(0xba, 480)];
+    // Texhnolyze 01: stored 704x480, declared 16:9.
+    let declared = [&pixels[..], &[u(0x54b0, 853), u(0x54ba, 480)]].concat();
+    assert_eq!(shape_of(&declared), Some([853, 480]));
+    // Any unit but "unknown" keeps the ratio.
+    let ratio_unit = [&pixels[..], &[u(0x54b0, 16), u(0x54ba, 9), u(0x54b2, 3)]].concat();
+    assert_eq!(shape_of(&ratio_unit), Some([16, 9]));
+    // Without the elements, with a zero, one missing or an unknown unit: square pixels.
+    assert_eq!(shape_of(&pixels), None);
+    let zero = [&pixels[..], &[u(0x54b0, 0), u(0x54ba, 480)]].concat();
+    assert_eq!(shape_of(&zero), None);
+    let only_width = [&pixels[..], &[u(0x54b0, 853)]].concat();
+    assert_eq!(shape_of(&only_width), None);
+    let unknown = [&pixels[..], &[u(0x54b0, 853), u(0x54ba, 480), u(0x54b2, 4)]].concat();
+    assert_eq!(shape_of(&unknown), None);
+    // The stored size is untouched.
+    let bytes = file(&[
+        info(),
+        el(
+            TRACKS,
+            &track(1, 1, "V_MPEG4/ISO/AVC", &[el(0xe0, &declared.concat())]),
+        ),
+        cluster(0, &[block(1, 0, 0x80, b"key0")]),
+    ]);
+    let demux = MkvDemuxer::from_bytes(bytes).unwrap();
+    assert_eq!(
+        (demux.streams()[0].width, demux.streams()[0].height),
+        (704, 480)
+    );
+}

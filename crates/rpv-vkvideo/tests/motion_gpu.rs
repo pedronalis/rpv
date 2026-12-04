@@ -151,7 +151,7 @@ fn flow_measures_a_known_pan_and_synth_lands_on_it() {
     // Halfway, the background is half a step along and the box stays put.
     let started = std::time::Instant::now();
     let mid = motion
-        .synth(&pair, a, b, a, b, 0.5, [0.0, 0.0], true)
+        .synth(&pair, a, b, a, b, 0.5, [0.0, 0.0], [0.0; 2], true)
         .unwrap();
     let (w, got) = luma(&mid);
     println!("synth queued in {:?}", started.elapsed());
@@ -188,7 +188,7 @@ fn flow_measures_a_known_pan_and_synth_lands_on_it() {
 
     // A camera correction of (+0.5, 0): background moves, box stays.
     let moved = motion
-        .synth(&pair, a, b, a, b, 0.0, [1.0, 0.0], true)
+        .synth(&pair, a, b, a, b, 0.0, [1.0, 0.0], [0.0; 2], true)
         .unwrap();
     let (_, got) = luma(&moved);
     let mut box_sum = 0.0;
@@ -219,7 +219,7 @@ fn flow_measures_a_known_pan_and_synth_lands_on_it() {
 
     // Camera mode: the still box is a whole layer, held as drawn; the background travels.
     let cam = motion
-        .synth(&pair, a, b, a, b, 0.5, [0.0, 0.0], false)
+        .synth(&pair, a, b, a, b, 0.5, [0.0, 0.0], [0.0; 2], false)
         .unwrap();
     let (_, got) = luma(&cam);
     let at = |x0: usize, y0: usize, size: usize, want: &dyn Fn(usize, usize) -> f32| {
@@ -355,6 +355,7 @@ fn analysis_and_synthesis_fit_the_frame_budget() {
                     &frames[k + 1],
                     0.4,
                     [0.3, 0.0],
+                    [0.0; 2],
                     true,
                 )
                 .unwrap();
@@ -535,6 +536,7 @@ fn leave_one_out_beats_repeat_and_blend() {
                     b,
                     0.5,
                     [0.0, 0.0],
+                    [0.0; 2],
                     std::env::var_os("RPV_MOTION_LOCAL").is_some(),
                 )
                 .unwrap();
@@ -727,7 +729,7 @@ fn sharpness_does_not_pulse_with_the_instant() {
             let mut d = Vec::new();
             for i in 0..7 {
                 let s = motion
-                    .synth(&pair, a, b, a, b, i as f32 / 7.0, [0.0, 0.0], local)
+                    .synth(&pair, a, b, a, b, i as f32 / 7.0, [0.0, 0.0], [0.0; 2], local)
                     .unwrap();
                 let (w, l) = luma(&s);
                 d.push(detail(&l, w));
@@ -849,7 +851,7 @@ fn f3_pan_renders() {
     let size = w * h * 3; // 10-bit 4:2:0: 1.5 samples per pixel, 2 bytes each
     let full = 1023.0;
     let mut motion = Motion::new(&ctx, w as u32, h as u32, 41_708_333).unwrap();
-    motion.prepare(true, true).unwrap();
+    motion.prepare(true, None).unwrap();
     let cpu = |n: usize, bytes: &[u8]| {
         use rpv_core::{PixelFormat, Plane, VideoFrame, VideoFrameParts};
         let (y, uv) = bytes.split_at(w * h * 2);
@@ -907,7 +909,7 @@ fn f3_pan_renders() {
             let (w, la) = luma(&a);
             let (_, lb) = luma(&b);
             let cam = motion
-                .synth(&pair, &a, &b, &a, &b, 0.5, [0.0, 0.0], false)
+                .synth(&pair, &a, &b, &a, &b, 0.5, [0.0, 0.0], [0.0; 2], false)
                 .unwrap();
             let (_, lc) = luma(&cam);
             drop(cam);
@@ -920,14 +922,14 @@ fn f3_pan_renders() {
             {
                 for i in 1..7 {
                     let f = motion
-                        .synth(&pair, &a, &b, &a, &b, i as f32 / 7.0, [0.0, dy], false)
+                        .synth(&pair, &a, &b, &a, &b, i as f32 / 7.0, [0.0, dy], [0.0; 2], false)
                         .unwrap();
                     save(format!("{tag}.sweep-{i}.pgm"), w, &luma(&f).1);
                 }
             }
             // Steady with a 3 px correction: what moved shows in the difference from a.
             let steady = motion
-                .synth(&pair, &a, &b, &a, &b, 0.0, [0.0, 3.0], false)
+                .synth(&pair, &a, &b, &a, &b, 0.0, [0.0, 3.0], [0.0; 2], false)
                 .unwrap();
             let (_, ls) = luma(&steady);
             drop(steady);
@@ -957,7 +959,7 @@ fn f3_pan_renders() {
                 (cw, out)
             };
             let cam = motion
-                .synth(&pair, &a, &b, &a, &b, 0.5, [0.0, 0.0], false)
+                .synth(&pair, &a, &b, &a, &b, 0.5, [0.0, 0.0], [0.0; 2], false)
                 .unwrap();
             let (cw, ca) = uv(&a);
             let (_, cc) = uv(&cam);
@@ -966,7 +968,7 @@ fn f3_pan_renders() {
             save(format!("{tag}.uv-camera.pgm"), cw, &cc);
             // Nothing moved: the picture must come back as it was.
             let same = motion
-                .synth(&pair, &a, &b, &a, &b, 0.0, [0.0, 0.0], false)
+                .synth(&pair, &a, &b, &a, &b, 0.0, [0.0, 0.0], [0.0; 2], false)
                 .unwrap();
             let (_, cs) = uv(&same);
             let (_, ys) = luma(&same);
@@ -975,7 +977,7 @@ fn f3_pan_renders() {
             if saved == 0 {
                 for dy in [0.5f32, 1.0, 1.5, 2.0, 3.0] {
                     let f = motion
-                        .synth(&pair, &a, &b, &a, &b, 0.0, [0.0, dy], false)
+                        .synth(&pair, &a, &b, &a, &b, 0.0, [0.0, dy], [0.0; 2], false)
                         .unwrap();
                     let (_, c) = uv(&f);
                     let (_, l) = luma(&f);
@@ -1038,7 +1040,7 @@ fn chroma_follows_a_subpixel_correction() {
         })
     };
     let mut motion = Motion::new(&ctx, w as u32, h as u32, 41_708_333).unwrap();
-    motion.prepare(true, true).unwrap();
+    motion.prepare(true, None).unwrap();
     let a = motion.upload(&frame(0)).unwrap();
     let b = motion.upload(&frame(1)).unwrap();
     let pair = motion.analyze(&a, &b).unwrap();
@@ -1068,7 +1070,7 @@ fn chroma_follows_a_subpixel_correction() {
     let (y0, c0) = column(&a);
     for dy in [0.5f32, 1.0, 1.5, 2.0, 3.0] {
         let f = motion
-            .synth(&pair, &a, &b, &a, &b, 0.0, [0.0, dy], false)
+            .synth(&pair, &a, &b, &a, &b, 0.0, [0.0, dy], [0.0; 2], false)
             .unwrap();
         let (y1, c1) = column(&f);
         drop(f);
@@ -1250,6 +1252,8 @@ fn synth_on_its_own_pictures_is_unchanged() {
     let mut all = 0xCBF2_9CE4_8422_2325u64;
     for ten in [false, true] {
         let mut motion = Motion::new(&ctx, w as u32, h as u32, 41_708_333).unwrap();
+        // The hold rule off must leave the output byte for byte as before it existed.
+        motion.set_hold_above(0.0);
         // A pan of smooth noise (3 px per picture along x) under a still box, with coloured chroma.
         let frame = |i: usize| {
             picture(
@@ -1282,7 +1286,7 @@ fn synth_on_its_own_pictures_is_unchanged() {
                 (0.0, [0.0, 0.0]),
             ] {
                 let f = motion
-                    .synth(&pair, &a, &b, &a, &b, alpha, shift, local)
+                    .synth(&pair, &a, &b, &a, &b, alpha, shift, [0.0; 2], local)
                     .unwrap();
                 let d = digest(&f);
                 println!("ten={ten} local={local} alpha={alpha} shift={shift:?}: {d:016x}");
@@ -1292,18 +1296,94 @@ fn synth_on_its_own_pictures_is_unchanged() {
         // The shown pictures are what it samples: swapped, the output changes.
         let own = digest(
             &motion
-                .synth(&pair, &a, &b, &a, &b, 0.0, [0.0; 2], false)
+                .synth(&pair, &a, &b, &a, &b, 0.0, [0.0; 2], [0.0; 2], false)
                 .unwrap(),
         );
         let swapped = digest(
             &motion
-                .synth(&pair, &a, &b, &b, &a, 0.0, [0.0; 2], false)
+                .synth(&pair, &a, &b, &b, &a, 0.0, [0.0; 2], [0.0; 2], false)
                 .unwrap(),
         );
         assert_ne!(own, swapped, "ten={ten}: shown pictures are not sampled");
     }
     println!("synth digest {all:016x} (baseline {SYNTH_BASELINE:016x})");
     assert_eq!(all, SYNTH_BASELINE, "synth output changed");
+}
+
+/// A pan the camera explains is interpolated; the same pan with a grainy block walking against it
+/// (the camera-compensated difference far over the limit) is held: every in-between is a.
+#[test]
+#[ignore = "flow accelerator; run under the GPU guard"]
+fn a_pair_the_camera_does_not_explain_is_held() {
+    let ctx = Arc::new(DeviceContext::headless().unwrap());
+    let (w, h) = (1280usize, 720usize);
+    for ten in [false, true] {
+        for walker in [false, true] {
+            let mut motion = Motion::new(&ctx, w as u32, h as u32, 41_708_333).unwrap();
+            motion.set_hold_above(1.8); // the shipped limit, whatever RPV_CAMERA_HOLD says
+            let frame = |i: usize| {
+                picture(
+                    w,
+                    h,
+                    ten,
+                    i as i64,
+                    &|x, y| {
+                        let bx = 500 - 6 * i;
+                        if walker && (bx..bx + 320).contains(&x) && (250..410).contains(&y) {
+                            grain(x as i64 + 6 * i as i64, y as i64, 5)
+                        } else {
+                            smooth_noise(x as f64 - 3.0 * i as f64, y as f64)
+                        }
+                    },
+                    &|p, x, _y| {
+                        128.0
+                            + 50.0
+                                * ((x as f64 - 1.5 * i as f64 + p as f64 * 7.0) / 23.0).sin() as f32
+                    },
+                )
+            };
+            let a = motion.upload(&frame(0)).unwrap();
+            let b = motion.upload(&frame(1)).unwrap();
+            let pair = motion.analyze(&a, &b).unwrap();
+            println!("ten={ten} walker={walker} camera {:?}", pair.stats.global);
+            assert!(
+                (pair.stats.global[0] - 3.0).abs() < 0.5,
+                "camera {:?}",
+                pair.stats.global
+            );
+            let still = levels(&a);
+            for local in [false, true] {
+                for alpha in [0.25f32, 0.5, 0.75] {
+                    let f = motion
+                        .synth(&pair, &a, &b, &a, &b, alpha, [0.0; 2], [0.0; 2], local)
+                        .unwrap();
+                    let same = levels(&f) == still;
+                    println!("  local={local} alpha={alpha}: equal to a {same}");
+                    assert_eq!(
+                        same, walker,
+                        "ten={ten} walker={walker} local={local} alpha={alpha}"
+                    );
+                }
+            }
+            // A held pair shows a exactly where the camera's even path puts it: a whole-pixel
+            // offset copies a's pixels, a fractional one is not rounded to them.
+            if walker {
+                let f = motion
+                    .synth(&pair, &a, &b, &a, &b, 0.5, [0.0; 2], [2.0, -3.0], false)
+                    .unwrap();
+                let ((_, got), (_, la)) = (luma(&f), luma(&a));
+                for y in 100..600 {
+                    for x in 100..1100 {
+                        assert_eq!(got[y * w + x], la[(y + 3) * w + x - 2], "ten={ten} at {x},{y}");
+                    }
+                }
+                let f = motion
+                    .synth(&pair, &a, &b, &a, &b, 0.5, [0.0; 2], [2.4, -3.4], false)
+                    .unwrap();
+                assert_ne!(luma(&f).1, got, "ten={ten}: a fractional offset was rounded");
+            }
+        }
+    }
 }
 
 /// A static textured box over a background that pans 3 px per picture: with the offsets the
@@ -1371,6 +1451,48 @@ fn blend_keeps_a_still_box_over_a_pan() {
     assert!(mixed * 4 > background, "the background was not mixed");
 }
 
+/// A box whose colour only the centre has, at the brightness of the panning background around it (a
+/// tan jacket over a blue sky): the luma guard passes the neighbours there, and their colour must
+/// not ghost into the box.
+#[test]
+#[ignore = "Vulkan device; run under the GPU guard"]
+fn blend_keeps_a_colour_the_neighbours_lack() {
+    let ctx = Arc::new(DeviceContext::headless().unwrap());
+    let (w, h) = (640usize, 360usize);
+    let in_box = |x: usize, y: usize| (50..110).contains(&x) && (40..100).contains(&y);
+    let mut motion = Motion::new(&ctx, w as u32, h as u32, 41_708_333).unwrap();
+    let frames: Vec<GpuFrame> = (0..5usize)
+        .map(|i| {
+            let f = picture(
+                w,
+                h,
+                false,
+                i as i64,
+                &|x, y| grain(x as i64 - 3 * i as i64, y as i64, 1) / 2.0 + 64.0,
+                &|plane, x, y| if i == 2 && plane == 1 && in_box(x, y) { 170.0 } else { 128.0 },
+            );
+            motion.upload(&f).unwrap()
+        })
+        .collect();
+    let others: Vec<(&GpuFrame, [f32; 2], f32)> = [0usize, 1, 3, 4]
+        .iter()
+        .map(|&i| (&frames[i], [3.0 * (i as f32 - 2.0), 0.0], 1.0))
+        .collect();
+    let blended = motion.blend(&frames[2], &others).unwrap();
+    let (c, b) = (levels(&frames[2]), levels(&blended));
+    let cw = w / 2;
+    let mut worst = 0.0f32;
+    for y in 0..h / 2 {
+        for x in 0..cw {
+            if in_box(x, y) {
+                worst = worst.max((b[1][y * cw + x] - c[1][y * cw + x]).abs());
+            }
+        }
+    }
+    println!("box colour: worst change {worst:.2} levels");
+    assert!(worst <= 1.0, "the neighbours' colour ghosted into the box by {worst} levels");
+}
+
 /// The same picture shifted by a fractional pan each time, without noise: the blend is the centre.
 #[test]
 #[ignore = "Vulkan device; run under the GPU guard"]
@@ -1421,6 +1543,81 @@ fn blend_of_a_uniform_pan_is_the_centre() {
             }
             println!("ten={ten} plane {k}: worst {worst:.3} levels from the centre");
             assert!(worst <= 1.0, "ten={ten} plane {k}: {worst} levels");
+        }
+    }
+}
+
+/// A card-decoded 1080-line H.264 picture is stored 1088 lines tall. The in-between and blended
+/// pictures made from it are stored the same way (the image chain then takes both with one
+/// geometry), their visible pixels are those made from the same pictures at their own extent,
+/// and their padding repeats the last visible row of each plane.
+#[test]
+#[ignore = "Vulkan video, flow accelerator and Pedro's media; run under the GPU guard"]
+fn pictures_made_from_decoded_ones_are_stored_like_them() {
+    let claymore = "/media/Backup HD/Animes/Claymore 1080p BluRay FLAC2.0 x264-Space_Heaven \
+                    DUAL-Yatogam1/Claymore - 01 [BD 1080p DUAL].mkv";
+    let path = excerpt("claymore01-600-1.mkv", claymore, "600", "1");
+    let ctx = Arc::new(DeviceContext::headless().unwrap());
+    let frames = decode(&path, &ctx);
+    let (a, b) = (&frames[10], &frames[11]);
+    assert_eq!(
+        [a.width, a.height, a.crop[0], a.crop[1]],
+        [1920, 1080, 0, 0]
+    );
+    assert_eq!(a.extent(), [1920, 1088]);
+    let mut motion = Motion::new(&ctx, 1920, 1080, 33_366_667).unwrap();
+    motion.prepare(false, Some(a.extent())).unwrap();
+    let pair = motion.analyze(a, b).unwrap();
+    let synth = motion
+        .synth(&pair, a, b, a, b, 0.5, [0.0; 2], [0.0; 2], false)
+        .unwrap();
+    let blend = motion.blend(a, &[(b, [1.5, -0.5], 1.0)]).unwrap();
+    // The same pictures at their own extent: how every in-between was stored before.
+    let (ua, ub) = (
+        motion.upload(&a.download()).unwrap(),
+        motion.upload(&b.download()).unwrap(),
+    );
+    assert_eq!(ua.extent(), [1920, 1080]);
+    let own_pair = motion.analyze(&ua, &ub).unwrap();
+    let own_synth = motion
+        .synth(&own_pair, &ua, &ub, &ua, &ub, 0.5, [0.0; 2], [0.0; 2], false)
+        .unwrap();
+    let own_blend = motion.blend(&ua, &[(&ub, [1.5, -0.5], 1.0)]).unwrap();
+    for (name, out, own) in [("synth", &synth, &own_synth), ("blend", &blend, &own_blend)] {
+        assert_eq!(out.extent(), a.extent(), "{name}");
+        assert_eq!(own.extent(), [1920, 1080], "{name}");
+        if name == "blend" {
+            assert_eq!(digest(out), digest(own), "{name}: visible pixels");
+        } else {
+            // Analysis reads the decoded and the uploaded pictures a little differently (it did
+            // before this change too), so the in-between is held to the file's usual tolerance.
+            let (o, m) = (levels(out), levels(own));
+            for (k, margin) in [(0usize, 12usize), (1, 6), (2, 6)] {
+                let pw = if k == 0 { 1920 } else { 960 };
+                let ph = o[k].len() / pw;
+                let mut worst = 0.0f32;
+                for y in margin..ph - margin {
+                    for x in margin..pw - margin {
+                        worst = worst.max((o[k][y * pw + x] - m[k][y * pw + x]).abs());
+                    }
+                }
+                println!("synth plane {k}: worst {worst:.3} levels from the own-extent one");
+                assert!(worst <= 1.0, "synth plane {k}: {worst} levels");
+            }
+        }
+        let mut whole = out.clone();
+        [whole.width, whole.height] = out.extent();
+        let v = whole.download();
+        for (k, rows) in [(0usize, 1080..1088), (1, 540..544), (2, 540..544)] {
+            let p = &v.planes[k];
+            let last = &p.data[(rows.start - 1) * p.stride..rows.start * p.stride];
+            for y in rows {
+                assert_eq!(
+                    &p.data[y * p.stride..(y + 1) * p.stride],
+                    last,
+                    "{name} plane {k} row {y}"
+                );
+            }
         }
     }
 }
@@ -1686,3 +1883,716 @@ fn blend_matches_the_cpu_reference_on_a_real_pan() {
         w * h
     );
 }
+
+/// Step 5d wrapper: a picture in the layout `synth` writes, in a plain buffer, becomes a pool frame
+/// that reads back equal to the uploaded frame it was packed from (8 and 10 bits, 1080p).
+#[test]
+#[ignore = "flow accelerator; run under the GPU guard"]
+fn a_buffer_in_the_synth_layout_becomes_an_equal_frame() {
+    use rpv_core::{PixelFormat, Plane, VideoFrame, VideoFrameParts};
+    let ctx = Arc::new(DeviceContext::headless().unwrap());
+    let (w, h) = (1920usize, 1080usize);
+    let mut motion = Motion::new(&ctx, w as u32, h as u32, 41_708_333).unwrap();
+    for ten in [false, true] {
+        let size = if ten { 2 } else { 1 };
+        let max = if ten { 1023u32 } else { 255 };
+        // Packed layout with the codes as stored (10-bit high-aligned), and the same picture as P010/NV12.
+        let uv = (w * h * size).next_multiple_of(4);
+        let mut bytes = vec![0u8; uv + w.div_ceil(2) * h.div_ceil(2) * 2 * size];
+        let mut put = |at: usize, v: u32| {
+            if ten {
+                bytes[at * 2..at * 2 + 2].copy_from_slice(&((v << 6) as u16).to_le_bytes());
+            } else {
+                bytes[at] = v as u8;
+            }
+        };
+        for i in 0..w * h {
+            put(i, (i as u32 * 7 + i as u32 / 13) % (max + 1));
+        }
+        for j in 0..w / 2 * h / 2 * 2 {
+            put(uv / size + j, (j as u32 * 5 + 3) % (max + 1));
+        }
+        let frame = VideoFrame::new(VideoFrameParts {
+            pts: 7,
+            width: w as u32,
+            height: h as u32,
+            format: if ten {
+                PixelFormat::P010
+            } else {
+                PixelFormat::Nv12
+            },
+            color: rpv_core::ColorInfo {
+                matrix: 1,
+                primaries: 1,
+                transfer: 1,
+                full_range: false,
+            },
+            planes: vec![
+                Plane {
+                    stride: w * size,
+                    data: bytes[..w * h * size].to_vec(),
+                },
+                Plane {
+                    stride: w * size,
+                    data: bytes[uv..].to_vec(),
+                },
+            ],
+        });
+        let model = motion.upload(&frame).unwrap();
+        let made = frame_from_bytes(&ctx, &mut motion, &bytes, &model);
+        assert_eq!(made.pts, 42);
+        assert_ne!(made.identity(), model.identity());
+        assert_eq!(made.format, model.format);
+        let (a, b) = (made.download(), model.download());
+        assert_eq!(a.planes.len(), b.planes.len());
+        for (p, q) in a.planes.iter().zip(&b.planes) {
+            assert!(p.data == q.data, "plane differs (ten={ten})");
+        }
+        eprintln!("buffer frame ten={ten}: equal to the uploaded frame");
+    }
+}
+
+/// `bytes` (a picture in the layout `synth` writes) in a host buffer, copied by
+/// `Motion::frame_from_buffer` into a pool frame like `model`, submitted and waited for, as the
+/// player's slice does (the pool image is marked written once submitted).
+fn frame_from_bytes(
+    ctx: &Arc<DeviceContext>,
+    motion: &mut Motion,
+    bytes: &[u8],
+    model: &GpuFrame,
+) -> GpuFrame {
+    use ash::vk;
+    let d = &ctx.device;
+    unsafe {
+        let buffer = d
+            .create_buffer(
+                &vk::BufferCreateInfo::default()
+                    .size(bytes.len() as u64)
+                    .usage(vk::BufferUsageFlags::TRANSFER_SRC),
+                None,
+            )
+            .unwrap();
+        let req = d.get_buffer_memory_requirements(buffer);
+        let m = ctx.instance.get_physical_device_memory_properties(ctx.pdev);
+        let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let ty = (0..m.memory_type_count)
+            .find(|&i| {
+                req.memory_type_bits & (1 << i) != 0
+                    && m.memory_types[i as usize].property_flags.contains(host)
+            })
+            .unwrap();
+        let memory = d
+            .allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(req.size)
+                    .memory_type_index(ty),
+                None,
+            )
+            .unwrap();
+        d.bind_buffer_memory(buffer, memory, 0).unwrap();
+        let ptr = d
+            .map_memory(memory, 0, req.size, vk::MemoryMapFlags::empty())
+            .unwrap()
+            .cast::<u8>();
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+        d.unmap_memory(memory);
+        let pool = d
+            .create_command_pool(
+                &vk::CommandPoolCreateInfo::default().queue_family_index(ctx.compute_family),
+                None,
+            )
+            .unwrap();
+        let cmd = d
+            .allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(pool)
+                    .command_buffer_count(1),
+            )
+            .unwrap()[0];
+        d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default())
+            .unwrap();
+        let made = motion.frame_from_buffer(cmd, buffer, model, 42).unwrap();
+        // Recorded, not submitted: the pool image's layout is not known yet.
+        assert!(!Motion::buffer_frame_written(&made));
+        d.end_command_buffer(cmd).unwrap();
+        let fence = d
+            .create_fence(&vk::FenceCreateInfo::default(), None)
+            .unwrap();
+        {
+            let _lock = ctx.submit_lock.lock().unwrap();
+            let queue = d.get_device_queue(ctx.compute_family, 0);
+            d.queue_submit(
+                queue,
+                &[vk::SubmitInfo::default().command_buffers(&[cmd])],
+                fence,
+            )
+            .unwrap();
+        }
+        Motion::buffer_frame_submitted(&made);
+        d.wait_for_fences(&[fence], true, u64::MAX).unwrap();
+        d.destroy_fence(fence, None);
+        d.destroy_command_pool(pool, None);
+        d.destroy_buffer(buffer, None);
+        d.free_memory(memory, None);
+        made
+    }
+}
+
+/// Review finding 7: the case "rife2x" hits on card-decoded H.264. The model is a decoded 1080p
+/// frame stored 1920x1088 and the pool is prepared for it; the picture from the buffer is stored
+/// like it, its visible pixels equal the buffer and its padding repeats the last row.
+#[test]
+#[ignore = "flow accelerator; run under the GPU guard"]
+fn a_buffer_frame_for_a_1088_line_card_frame_pads_from_its_last_row() {
+    use rpv_core::PixelFormat;
+    let claymore = "/media/Backup HD/Animes/Claymore 1080p BluRay FLAC2.0 x264-Space_Heaven \
+                    DUAL-Yatogam1/Claymore - 01 [BD 1080p DUAL].mkv";
+    let path = excerpt("claymore01-600-1.mkv", claymore, "600", "1");
+    let ctx = Arc::new(DeviceContext::headless().unwrap());
+    let frames = decode(&path, &ctx);
+    let model = &frames[10];
+    assert_eq!(model.extent(), [1920, 1088]);
+    let (w, h) = (1920usize, 1080usize);
+    let mut motion = Motion::new(&ctx, w as u32, h as u32, 33_366_667).unwrap();
+    motion.prepare(false, Some(model.extent())).unwrap();
+    // The decoded picture, packed as `synth` writes it: luma rows, then Cb/Cr interleaved.
+    let v = model.download();
+    assert!(matches!(v.format, PixelFormat::Yuv420p));
+    let uv = (w * h).next_multiple_of(4);
+    let mut bytes = vec![0u8; uv + w * (h / 2)];
+    for y in 0..h {
+        bytes[y * w..(y + 1) * w].copy_from_slice(&v.planes[0].data[y * v.planes[0].stride..][..w]);
+    }
+    for y in 0..h / 2 {
+        for x in 0..w / 2 {
+            let at = uv + y * w + 2 * x;
+            bytes[at] = v.planes[1].data[y * v.planes[1].stride + x];
+            bytes[at + 1] = v.planes[2].data[y * v.planes[2].stride + x];
+        }
+    }
+    let made = frame_from_bytes(&ctx, &mut motion, &bytes, model);
+    assert!(Motion::buffer_frame_written(&made));
+    assert_eq!(made.extent(), [1920, 1088], "stored like the file frames");
+    assert_eq!([made.width, made.height], [1920, 1080]);
+    // Visible pixels: equal to the buffer (packed from the model's own).
+    let back = made.download();
+    for (k, (p, q)) in back.planes.iter().zip(&v.planes).enumerate() {
+        assert!(p.data == q.data, "plane {k} differs from the buffer");
+    }
+    // Padding: every row past the picture repeats its last row.
+    let mut whole = made.clone();
+    [whole.width, whole.height] = made.extent();
+    let all = whole.download();
+    for (k, rows) in [(0usize, 1080..1088), (1, 540..544), (2, 540..544)] {
+        let p = &all.planes[k];
+        let last = &p.data[(rows.start - 1) * p.stride..rows.start * p.stride];
+        for y in rows {
+            assert_eq!(
+                &p.data[y * p.stride..(y + 1) * p.stride],
+                last,
+                "plane {k} padding row {y}"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "flow accelerator; run under the GPU guard"]
+fn synth_canvas_camera_matches_direct_lanczos_and_letterbox() {
+    use ash::vk;
+    use rpv_vkvideo::CanvasTarget;
+
+    let ctx = Arc::new(DeviceContext::headless().unwrap());
+    let (src_w, src_h) = (320usize, 180usize);
+    let mut motion = Motion::new(&ctx, src_w as u32, src_h as u32, 41_708_333).unwrap();
+
+    let make_frame = |shift_x: f64| {
+        picture(
+            src_w,
+            src_h,
+            false,
+            0,
+            &|x, y| smooth_noise(x as f64 - shift_x, y as f64),
+            &|p, x, _y| 128.0 + 40.0 * ((x as f64 - shift_x + p as f64 * 7.0) / 19.0).sin() as f32,
+        )
+    };
+    let a = motion.upload(&make_frame(0.0)).unwrap();
+    let b = motion.upload(&make_frame(3.0)).unwrap();
+    let pair = motion.analyze(&a, &b).unwrap();
+
+    let d = &ctx.device;
+    let m = unsafe { ctx.instance.get_physical_device_memory_properties(ctx.pdev) };
+    let find_mem = |req: vk::MemoryRequirements, flags: vk::MemoryPropertyFlags| -> u32 {
+        (0..m.memory_type_count)
+            .find(|&i| {
+                req.memory_type_bits & (1 << i) != 0
+                    && m.memory_types[i as usize].property_flags.contains(flags)
+            })
+            .unwrap()
+    };
+
+    let (cw, ch) = (330u32, 200u32);
+    let make_rgba32f = |usage: vk::ImageUsageFlags| unsafe {
+        let img = d
+            .create_image(
+                &vk::ImageCreateInfo::default()
+                    .image_type(vk::ImageType::TYPE_2D)
+                    .format(vk::Format::R32G32B32A32_SFLOAT)
+                    .extent(vk::Extent3D {
+                        width: cw,
+                        height: ch,
+                        depth: 1,
+                    })
+                    .mip_levels(1)
+                    .array_layers(1)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .tiling(vk::ImageTiling::OPTIMAL)
+                    .usage(usage)
+                    .initial_layout(vk::ImageLayout::UNDEFINED),
+                None,
+            )
+            .unwrap();
+        let req = d.get_image_memory_requirements(img);
+        let ty = find_mem(req, vk::MemoryPropertyFlags::DEVICE_LOCAL);
+        let mem = d
+            .allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(req.size)
+                    .memory_type_index(ty),
+                None,
+            )
+            .unwrap();
+        d.bind_image_memory(img, mem, 0).unwrap();
+        let view = d
+            .create_image_view(
+                &vk::ImageViewCreateInfo::default()
+                    .image(img)
+                    .view_type(vk::ImageViewType::TYPE_2D)
+                    .format(vk::Format::R32G32B32A32_SFLOAT)
+                    .subresource_range(
+                        vk::ImageSubresourceRange::default()
+                            .aspect_mask(vk::ImageAspectFlags::COLOR)
+                            .level_count(1)
+                            .layer_count(1),
+                    ),
+                None,
+            )
+            .unwrap();
+        (img, mem, view)
+    };
+
+    let (img_a, mem_a, view_a) = make_rgba32f(
+        vk::ImageUsageFlags::SAMPLED
+            | vk::ImageUsageFlags::TRANSFER_DST
+            | vk::ImageUsageFlags::STORAGE,
+    );
+    let (img_b, mem_b, view_b) = make_rgba32f(
+        vk::ImageUsageFlags::SAMPLED
+            | vk::ImageUsageFlags::TRANSFER_DST
+            | vk::ImageUsageFlags::STORAGE,
+    );
+    let (img_dst, mem_dst, view_dst) = make_rgba32f(
+        vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_SRC,
+    );
+
+    let pixels_a: Vec<[f32; 4]> = (0..cw as usize * ch as usize)
+        .map(|idx| {
+            let x = (idx % cw as usize) as f32;
+            let y = (idx / cw as usize) as f32;
+            let edge = if x > 140.0 { 0.85 } else { 0.15 };
+            [
+                edge + 0.1 * (x * 0.07).sin(),
+                0.5 + 0.3 * (y * 0.09).cos(),
+                0.4 + 0.25 * ((x + y) * 0.05).sin(),
+                1.0,
+            ]
+        })
+        .collect();
+    let pixels_b: Vec<[f32; 4]> = (0..cw as usize * ch as usize)
+        .map(|idx| {
+            let x = (idx % cw as usize) as f32;
+            let y = (idx / cw as usize) as f32;
+            let edge = if x > 144.0 { 0.80 } else { 0.20 };
+            [
+                edge + 0.1 * ((x - 2.0) * 0.07).sin(),
+                0.45 + 0.3 * ((y + 1.0) * 0.09).cos(),
+                0.5 + 0.25 * ((x - y) * 0.05).sin(),
+                1.0,
+            ]
+        })
+        .collect();
+
+    let byte_len = (cw as usize * ch as usize * 16) as u64;
+    let make_stage = |usage: vk::BufferUsageFlags| unsafe {
+        let buf = d
+            .create_buffer(&vk::BufferCreateInfo::default().size(byte_len).usage(usage), None)
+            .unwrap();
+        let req = d.get_buffer_memory_requirements(buf);
+        let ty = find_mem(
+            req,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+        );
+        let mem = d
+            .allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(req.size)
+                    .memory_type_index(ty),
+                None,
+            )
+            .unwrap();
+        d.bind_buffer_memory(buf, mem, 0).unwrap();
+        (buf, mem)
+    };
+    let (stage_a, smem_a) = make_stage(vk::BufferUsageFlags::TRANSFER_SRC);
+    let (stage_b, smem_b) = make_stage(vk::BufferUsageFlags::TRANSFER_SRC);
+    let (stage_dst, smem_dst) = make_stage(vk::BufferUsageFlags::TRANSFER_DST);
+
+    unsafe {
+        for (mem, data) in [(smem_a, &pixels_a), (smem_b, &pixels_b)] {
+            let p = d
+                .map_memory(mem, 0, byte_len, vk::MemoryMapFlags::empty())
+                .unwrap()
+                .cast::<[f32; 4]>();
+            std::ptr::copy_nonoverlapping(data.as_ptr(), p, data.len());
+            d.unmap_memory(mem);
+        }
+        let pool = d
+            .create_command_pool(
+                &vk::CommandPoolCreateInfo::default().queue_family_index(ctx.compute_family),
+                None,
+            )
+            .unwrap();
+        let cmd = d
+            .allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(pool)
+                    .command_buffer_count(1),
+            )
+            .unwrap()[0];
+        let fence = d.create_fence(&vk::FenceCreateInfo::default(), None).unwrap();
+
+        let upload = || {
+            d.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()).unwrap();
+            d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default()).unwrap();
+            for (img, buf) in [(img_a, stage_a), (img_b, stage_b)] {
+                let bar = [vk::ImageMemoryBarrier2::default()
+                    .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                    .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                    .old_layout(vk::ImageLayout::UNDEFINED)
+                    .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                    .image(img)
+                    .subresource_range(
+                        vk::ImageSubresourceRange::default()
+                            .aspect_mask(vk::ImageAspectFlags::COLOR)
+                            .level_count(1)
+                            .layer_count(1),
+                    )];
+                d.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().image_memory_barriers(&bar));
+                d.cmd_copy_buffer_to_image(
+                    cmd,
+                    buf,
+                    img,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &[vk::BufferImageCopy::default()
+                        .image_subresource(
+                            vk::ImageSubresourceLayers::default()
+                                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                                .layer_count(1),
+                        )
+                        .image_extent(vk::Extent3D { width: cw, height: ch, depth: 1 })],
+                );
+                let to_general = [vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                    .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                    .dst_access_mask(vk::AccessFlags2::SHADER_READ)
+                    .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                    .new_layout(vk::ImageLayout::GENERAL)
+                    .image(img)
+                    .subresource_range(
+                        vk::ImageSubresourceRange::default()
+                            .aspect_mask(vk::ImageAspectFlags::COLOR)
+                            .level_count(1)
+                            .layer_count(1),
+                    )];
+                d.cmd_pipeline_barrier2(
+                    cmd,
+                    &vk::DependencyInfo::default().image_memory_barriers(&to_general),
+                );
+            }
+            d.end_command_buffer(cmd).unwrap();
+            let q = {
+                let _lock = ctx.submit_lock.lock().unwrap();
+                let queue = d.get_device_queue(ctx.compute_family, 0);
+                d.queue_submit(queue, &[vk::SubmitInfo::default().command_buffers(&[cmd])], fence)
+                    .unwrap();
+                queue
+            };
+            let _ = q;
+            d.wait_for_fences(&[fence], true, u64::MAX).unwrap();
+            d.reset_fences(&[fence]).unwrap();
+        };
+        upload();
+
+        let lanczos = |x: f32| -> f32 {
+            let ax = x.abs();
+            if ax < 1e-4 {
+                return 1.0;
+            }
+            if ax >= 4.0 {
+                return 0.0;
+            }
+            let px = std::f32::consts::PI * x;
+            4.0 * px.sin() * (px / 4.0).sin() / (px * px)
+        };
+        let fetch = |src: &[[f32; 4]], origin: [u32; 2], out: [u32; 2], x: i32, y: i32| -> [f32; 3] {
+            let cx = x.clamp(0, out[0] as i32 - 1) + origin[0] as i32;
+            let cy = y.clamp(0, out[1] as i32 - 1) + origin[1] as i32;
+            let p = src[cy as usize * cw as usize + cx as usize];
+            [p[0], p[1], p[2]]
+        };
+        let sample_cpu = |src: &[[f32; 4]], origin: [u32; 2], out: [u32; 2], lx: i32, ly: i32, dx: f32, dy: f32| -> [f32; 3] {
+            let u = [lx as f32 + dx, ly as f32 + dy];
+            let r = [u[0].round(), u[1].round()];
+            if (u[0] - r[0]).abs() < 1e-4 && (u[1] - r[1]).abs() < 1e-4 {
+                return fetch(src, origin, out, r[0] as i32, r[1] as i32);
+            }
+            let bx = u[0].floor();
+            let by = u[1].floor();
+            let fx = u[0] - bx;
+            let fy = u[1] - by;
+            let mut wx = [0.0f32; 8];
+            let mut wy = [0.0f32; 8];
+            let (mut sx, mut sy) = (0.0f32, 0.0f32);
+            for i in 0..8 {
+                wx[i] = lanczos(i as f32 - 3.0 - fx);
+                sy += {
+                    wy[i] = lanczos(i as f32 - 3.0 - fy);
+                    wy[i]
+                };
+                sx += wx[i];
+            }
+            let mut acc = [0.0f32; 3];
+            for j in 0..8 {
+                let mut row = [0.0f32; 3];
+                for i in 0..8 {
+                    let v = fetch(src, origin, out, bx as i32 + i as i32 - 3, by as i32 + j as i32 - 3);
+                    for c in 0..3 {
+                        row[c] += wx[i] * v[c];
+                    }
+                }
+                for c in 0..3 {
+                    acc[c] += wy[j] * row[c];
+                }
+            }
+            let c0 = [bx as i32, by as i32];
+            let n0 = fetch(src, origin, out, c0[0], c0[1]);
+            let n1 = fetch(src, origin, out, c0[0] + 1, c0[1]);
+            let n2 = fetch(src, origin, out, c0[0], c0[1] + 1);
+            let n3 = fetch(src, origin, out, c0[0] + 1, c0[1] + 1);
+            let mut out_c = [0.0f32; 3];
+            for c in 0..3 {
+                let lo = n0[c].min(n1[c]).min(n2[c]).min(n3[c]);
+                let hi = n0[c].max(n1[c]).max(n2[c]).max(n3[c]);
+                out_c[c] = (acc[c] / (sx * sy)).clamp(lo, hi);
+            }
+            out_c
+        };
+
+        let cases = [
+            // (hold_above, alpha, shift, shift_at_a, origin, output)
+            (0.0f32, 0.35f32, [0.27f32, -0.41f32], [0.0f32, 0.0], [9u32, 7u32], [312u32, 185u32]),
+            (0.0, 0.65, [-0.18, 0.44], [0.0, 0.0], [9, 7], [312, 185]),
+            (0.0001, 0.4, [0.0, 0.0], [0.33, -0.19], [9, 7], [312, 185]),
+            (0.0, 0.0, [2.0, -1.0], [0.0, 0.0], [5, 10], [320, 180]),
+        ];
+        for (idx, &(hold_above, alpha, shift, shift_at_a, origin, output)) in cases.iter().enumerate() {
+            motion.set_hold_above(hold_above);
+            d.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()).unwrap();
+            d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default()).unwrap();
+            let _hold = motion
+                .record_synth_canvas(
+                    cmd,
+                    &pair,
+                    &a,
+                    &b,
+                    &a,
+                    &b,
+                    CanvasTarget {
+                        a_view: view_a,
+                        b_view: view_b,
+                        dst_image: img_dst,
+                        dst_view: view_dst,
+                        canvas: [cw, ch],
+                        origin,
+                        output,
+                        black_nits: 0.0,
+                        dst_fp16: false,
+                    },
+                    alpha,
+                    shift,
+                    shift_at_a,
+                    false,
+                )
+                .unwrap();
+            let to_src = [vk::ImageMemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)
+                .old_layout(vk::ImageLayout::GENERAL)
+                .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                .image(img_dst)
+                .subresource_range(
+                    vk::ImageSubresourceRange::default()
+                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .level_count(1)
+                        .layer_count(1),
+                )];
+            d.cmd_pipeline_barrier2(
+                cmd,
+                &vk::DependencyInfo::default().image_memory_barriers(&to_src),
+            );
+            d.cmd_copy_image_to_buffer(
+                cmd,
+                img_dst,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                stage_dst,
+                &[vk::BufferImageCopy::default()
+                    .image_subresource(
+                        vk::ImageSubresourceLayers::default()
+                            .aspect_mask(vk::ImageAspectFlags::COLOR)
+                            .layer_count(1),
+                    )
+                    .image_extent(vk::Extent3D { width: cw, height: ch, depth: 1 })],
+            );
+            let host_bar = [vk::BufferMemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+                .dst_access_mask(vk::AccessFlags2::HOST_READ)
+                .buffer(stage_dst)
+                .size(byte_len)];
+            d.cmd_pipeline_barrier2(
+                cmd,
+                &vk::DependencyInfo::default().buffer_memory_barriers(&host_bar),
+            );
+            d.end_command_buffer(cmd).unwrap();
+            {
+                let _lock = ctx.submit_lock.lock().unwrap();
+                let queue = d.get_device_queue(ctx.compute_family, 0);
+                d.queue_submit(queue, &[vk::SubmitInfo::default().command_buffers(&[cmd])], fence)
+                    .unwrap();
+            }
+            d.wait_for_fences(&[fence], true, u64::MAX).unwrap();
+            d.reset_fences(&[fence]).unwrap();
+
+            let p = d
+                .map_memory(smem_dst, 0, byte_len, vk::MemoryMapFlags::empty())
+                .unwrap()
+                .cast::<[f32; 4]>();
+            let got = std::slice::from_raw_parts(p, cw as usize * ch as usize).to_vec();
+            d.unmap_memory(smem_dst);
+
+            let to_out = [output[0] as f32 / src_w as f32, output[1] as f32 / src_h as f32];
+            let held = hold_above > 0.0 && alpha > 0.0;
+            let near_b = !held && alpha > 0.5;
+            let src = if near_b { &pixels_b } else { &pixels_a };
+            let delta = if held {
+                [-shift_at_a[0] * to_out[0], -shift_at_a[1] * to_out[1]]
+            } else {
+                let g = pair.stats.global;
+                let carried = if near_b {
+                    [(1.0 - alpha) * g[0], (1.0 - alpha) * g[1]]
+                } else {
+                    [-alpha * g[0], -alpha * g[1]]
+                };
+                [
+                    (carried[0] - shift[0]) * to_out[0],
+                    (carried[1] - shift[1]) * to_out[1],
+                ]
+            };
+
+            let mut worst = 0.0f32;
+            for y in 0..ch as i32 {
+                for x in 0..cw as i32 {
+                    let g = got[y as usize * cw as usize + x as usize];
+                    let lx = x - origin[0] as i32;
+                    let ly = y - origin[1] as i32;
+                    if lx < 0 || ly < 0 || lx >= output[0] as i32 || ly >= output[1] as i32 {
+                        assert_eq!(g, [0.0, 0.0, 0.0, 1.0], "case {idx} letterbox at ({x},{y})");
+                    } else {
+                        let exp = sample_cpu(src, origin, output, lx, ly, delta[0], delta[1]);
+                        for c in 0..3 {
+                            worst = worst.max((g[c] - exp[c]).abs());
+                        }
+                    }
+                }
+            }
+            assert!(worst <= 1e-4, "case {idx}: worst diff {worst}");
+            println!("synth_canvas case {idx}: worst float diff {worst:.2e}");
+        }
+
+        for (img, mem, view) in [
+            (img_a, mem_a, view_a),
+            (img_b, mem_b, view_b),
+            (img_dst, mem_dst, view_dst),
+        ] {
+            d.destroy_image_view(view, None);
+            d.destroy_image(img, None);
+            d.free_memory(mem, None);
+        }
+        for (buf, mem) in [(stage_a, smem_a), (stage_b, smem_b), (stage_dst, smem_dst)] {
+            d.destroy_buffer(buf, None);
+            d.free_memory(mem, None);
+        }
+        d.destroy_fence(fence, None);
+        d.destroy_command_pool(pool, None);
+    }
+}
+
+#[test]
+#[ignore = "GPU compute diff test; run under the GPU guard"]
+fn pair_diff_classifies_duplicate_pan_and_cut_without_nvof() {
+    let ctx = Arc::new(DeviceContext::headless().unwrap());
+    let (w, h) = (320usize, 180usize);
+    let mut motion = Motion::new_diff_only(&ctx, w as u32, h as u32).unwrap();
+    assert!(!motion.has_flow());
+
+    let pattern = |shift: f64| {
+        picture(
+            w,
+            h,
+            false,
+            0,
+            &|x, y| smooth_noise(x as f64 - shift, y as f64),
+            &|_, _, _| 128.0,
+        )
+    };
+    let cut_frame = picture(
+        w,
+        h,
+        false,
+        0,
+        &|x, y| 210.0 - 0.15 * smooth_noise(x as f64, y as f64),
+        &|_, _, _| 128.0,
+    );
+
+    let f0 = motion.upload(&pattern(0.0)).unwrap();
+    let f0_dup = motion.upload(&pattern(0.0)).unwrap();
+    let f_pan = motion.upload(&pattern(3.0)).unwrap();
+    let f_cut = motion.upload(&cut_frame).unwrap();
+
+    let dup = motion.analyze(&f0, &f0_dup).unwrap();
+    assert_eq!(dup.stats.verdict(), PairVerdict::Duplicate, "{:?}", dup.stats);
+    assert!(dup.stats.diff_mean < 0.05, "{:?}", dup.stats);
+
+    let pan = motion.analyze(&f0, &f_pan).unwrap();
+    assert_eq!(pan.stats.verdict(), PairVerdict::Motion, "{:?}", pan.stats);
+    assert!(pan.stats.consistent > 0.7, "{:?}", pan.stats);
+
+    let cut = motion.analyze(&f0, &f_cut).unwrap();
+    assert_eq!(cut.stats.verdict(), PairVerdict::Cut, "{:?}", cut.stats);
+    assert!(cut.stats.diff_mean > 32.7, "{:?}", cut.stats);
+}
+

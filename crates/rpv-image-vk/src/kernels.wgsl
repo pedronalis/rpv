@@ -31,7 +31,7 @@ fn matrix_sample(i:u32)->f32 {
  let cb=(u-128.0*shift)/select(224.0*shift,maxcode,full);
  let cr=(v-128.0*shift)/select(224.0*shift,maxcode,full);
  var kr=0.299;var kb=0.114;
- if p[2]==1u {kr=0.2126;kb=0.0722;}else if p[2]==9u {kr=0.2627;kb=0.0593;}
+ if p[2]==1u {kr=0.2126;kb=0.0722;}else if p[2]==7u {kr=0.212;kb=0.087;}else if p[2]==9u {kr=0.2627;kb=0.0593;}
  if k==0u {return y+2.0*(1.0-kr)*cr;}
  if k==1u {return y-2.0*(kb*(1.0-kb)*cb+kr*(1.0-kr)*cr)/(1.0-kr-kb);}
  return y+2.0*(1.0-kb)*cb;
@@ -132,7 +132,7 @@ fn decode(v0:f32,code:u32)->f32 {
  if code==16u {return pq_decode(v);}
  var result=v;
  switch code {
-  case 1u,6u,14u,15u:{result=pow(v,2.4);}
+  case 1u,6u,7u,14u,15u:{result=pow(v,2.4);}
   case 4u:{result=pow(v,2.2);}
   case 5u:{result=pow(v,2.8);}
   case 13u:{result=srgb_decode(v);}
@@ -144,7 +144,7 @@ fn encode(nits:f32,code:u32,white:f32)->f32 {
  if code==16u {return pq_encode(nits);}
  let v=clamp(nits/white,0.0,1.0);
  switch code {
-  case 1u,6u,14u,15u:{return pow(v,1.0/2.4);}
+  case 1u,6u,7u,14u,15u:{return pow(v,1.0/2.4);}
   case 4u:{return pow(v,1.0/2.2);}
   case 5u:{return pow(v,1.0/2.8);}
   case 13u:{if v<=0.0030412825601275183{return 12.92*v;}return 1.0550107189475866*pow(v,1.0/2.4)-0.0550107189475866;}

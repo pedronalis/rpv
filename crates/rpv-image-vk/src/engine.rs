@@ -13,12 +13,13 @@ pub struct Engine {
 }
 impl Engine {
     pub fn new(ctx: Arc<Context>) -> Result<Self> {
-        let bytes = if ctx.fma32_enabled {
-            include_bytes!(concat!(env!("OUT_DIR"), "/kernels-fma.spv")).as_slice()
+        let compressed = if ctx.fma32_enabled {
+            include_bytes!(concat!(env!("OUT_DIR"), "/kernels-fma.spv.z")).as_slice()
         } else {
-            include_bytes!(concat!(env!("OUT_DIR"), "/kernels.spv")).as_slice()
+            include_bytes!(concat!(env!("OUT_DIR"), "/kernels.spv.z")).as_slice()
         };
-        Self::with_shader_for_proof(ctx, bytes)
+        let bytes = crate::decompress_spv_bytes(compressed)?;
+        Self::with_shader_for_proof(ctx, &bytes)
     }
     /// Numerical harness only: the module must use the three-buffer typed-job ABI.
     /// Context still requires a live guarded lease and Vulkan validation.

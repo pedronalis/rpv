@@ -1,0 +1,2699 @@
+{
+  "device": "NVIDIA GeForce RTX 3080 Ti",
+  "driver_version_raw": 2601615744,
+  "nets": [
+    {
+      "after_2s_idle_ms": 118.124384,
+      "convolutions": 23,
+      "grid": [
+        640,
+        360
+      ],
+      "layers": [
+        {
+          "attention": false,
+          "cin": 12,
+          "cout": 48,
+          "k": 3,
+          "median_ms": 0.35552
+        },
+        {
+          "attention": false,
+          "cin": 48,
+          "cout": 48,
+          "k": 3,
+          "median_ms": 1.6230399999999998
+        },
+        {
+          "attention": false,
+          "cin": 48,
+          "cout": 48,
+          "k": 3,
+          "median_ms": 1.622016
+        },
+        {
+          "attention": false,
+          "cin": 48,
+          "cout": 48,
+          "k": 3,
+          "median_ms": 1.6097279999999998
+        },
+        {
+          "attention": true,
+          "cin": 48,
+          "cout": 48,
+          "k": 1,
+          "median_ms": 0.30924799999999997
+        },
+        {
+          "attention": false,
+          "cin": 48,
+          "cout": 48,
+          "k": 3,
+          "median_ms": 1.60256
+        },
+        {
+          "attention": false,
+          "cin": 48,
+          "cout": 48,
+          "k": 3,
+          "median_ms": 1.6168959999999999
+        },
+        {
+          "attention": false,
+          "cin": 48,
+          "cout": 48,
+          "k": 3,
+          "median_ms": 1.624064
+        },
+        {
+          "attention": true,
+          "cin": 48,
+          "cout": 48,
+          "k": 1,
+          "median_ms": 0.304128
+        },
+        {
+          "attention": false,
+          "cin": 48,
+          "cout": 48,
+          "k": 3,
+          "median_ms": 1.6199679999999999
+        },
+        {
+          "attention": false,
+          "cin": 48,
+          "cout": 48,
+          "k": 3,
+          "median_ms": 1.6097279999999998
+        },
+        {
+          "attention": false,
+          "cin": 48,
+          "cout": 48,
+          "k": 3,
+          "median_ms": 1.61792
+        },
+        {
+          "attention": true,
+          "cin": 48,
+          "cout": 48,
+          "k": 1,
+          "median_ms": 0.31232
+        },
+        {
+          "attention": false,
+          "cin": 48,
+          "cout": 48,
+          "k": 3,
+          "median_ms": 1.613824
+        },
+        {
+          "attention": false,
+          "cin": 48,
+          "cout": 48,
+          "k": 3,
+          "median_ms": 1.618944
+        },
+        {
+          "attention": false,
+          "cin": 48,
+          "cout": 48,
+          "k": 3,
+          "median_ms": 1.6199679999999999
+        },
+        {
+          "attention": true,
+          "cin": 48,
+          "cout": 48,
+          "k": 1,
+          "median_ms": 0.304128
+        },
+        {
+          "attention": false,
+          "cin": 48,
+          "cout": 48,
+          "k": 3,
+          "median_ms": 1.608704
+        },
+        {
+          "attention": false,
+          "cin": 48,
+          "cout": 48,
+          "k": 3,
+          "median_ms": 1.61792
+        },
+        {
+          "attention": false,
+          "cin": 48,
+          "cout": 48,
+          "k": 3,
+          "median_ms": 1.6128
+        },
+        {
+          "attention": true,
+          "cin": 48,
+          "cout": 48,
+          "k": 1,
+          "median_ms": 0.29798399999999997
+        },
+        {
+          "attention": false,
+          "cin": 192,
+          "cout": 48,
+          "k": 1,
+          "median_ms": 0.9564159999999999
+        },
+        {
+          "attention": false,
+          "cin": 48,
+          "cout": 48,
+          "k": 3,
+          "median_ms": 1.599488
+        }
+      ],
+      "net": "A spanf3 2x f48 b5 (1280x720 source)",
+      "pixels_per_invocation": 1,
+      "precision": "fp32",
+      "total_ms": {
+        "max": 30.670527999999997,
+        "median": 29.83296,
+        "p95": 30.446720000000006
+      }
+    },
+    {
+      "after_2s_idle_ms": 812.2520000000003,
+      "convolutions": 23,
+      "grid": [
+        640,
+        360
+      ],
+      "layers": [
+        {
+          "attention": false,
+          "cin": 12,
+          "cout": 48,
+          "k": 3,
+          "median_ms": 0.41481599999999996
+        },
+        {
+          "attention": false,
+          "cin": 48,
+          "cout": 48,
+          "k": 3,
+          "median_ms": 2.694144
+        },
+        {
+          "attention": false,
+          "cin": 48,
+          "cout": 48,
+          "k": 3,
+          "median_ms": 2.966528
+        },
+        {
+          "attention": false,
+          "cin": 48,
+          "cout": 48,
+          "k": 3,
+          "median_ms": 2.896896
+        },
+        {
+          "attention": true,
+          "cin": 48,
+          "cout": 48,
+          "k": 1,
+          "median_ms": 0.927744
+        },
+        {
+          "attention": false,
+          "cin": 48,
+          "cout": 48,
+          "k": 3,
+          "median_ms": 2.681856
+        },
+        {
+          "attention": false,
+          "cin": 48,
+          "cout": 48,
+          "k": 3,
+          "median_ms": 2.7514879999999997
+        },
+        {
+          "attention": false,
+          "cin": 48,
+          "cout": 48,
+          "k": 3,
+          "median_ms": 2.67264
+        },
+        {
+          "attention": true,
+          "cin": 48,
+          "cout": 48,
+          "k": 1,
+          "median_ms": 0.91648
+        },
+        {
+          "attention": false,
+          "cin": 48,
+          "cout": 48,
+          "k": 3,
+          "median_ms": 2.685952
+        },
+        {
+          "attention": false,
+          "cin": 48,
+          "cout": 48,
+          "k": 3,
+          "median_ms": 2.953216
+        },
+        {
+          "attention": false,
+          "cin": 48,
+          "cout": 48,
+          "k": 3,
+          "median_ms": 2.676736
+        },
+        {
+          "attention": true,
+          "cin": 48,
+          "cout": 48,
+          "k": 1,
+          "median_ms": 0.91648
+        },
+        {
+          "attention": false,
+          "cin": 48,
+          "cout": 48,
+          "k": 3,
+          "median_ms": 2.678784
+        },
+        {
+          "attention": false,
+          "cin": 48,
+          "cout": 48,
+          "k": 3,
+          "median_ms": 2.96448
+        },
+        {
+          "attention": false,
+          "cin": 48,
+          "cout": 48,
+          "k": 3,
+          "median_ms": 2.673664
+        },
+        {
+          "attention": true,
+          "cin": 48,
+          "cout": 48,
+          "k": 1,
+          "median_ms": 0.9144319999999999
+        },
+        {
+          "attention": false,
+          "cin": 48,
+          "cout": 48,
+          "k": 3,
+          "median_ms": 2.679808
+        },
+        {
+          "attention": false,
+          "cin": 48,
+          "cout": 48,
+          "k": 3,
+          "median_ms": 2.960384
+        },
+        {
+          "attention": false,
+          "cin": 48,
+          "cout": 48,
+          "k": 3,
+          "median_ms": 2.685952
+        },
+        {
+          "attention": true,
+          "cin": 48,
+          "cout": 48,
+          "k": 1,
+          "median_ms": 0.9144319999999999
+        },
+        {
+          "attention": false,
+          "cin": 192,
+          "cout": 48,
+          "k": 1,
+          "median_ms": 1.7623039999999999
+        },
+        {
+          "attention": false,
+          "cin": 48,
+          "cout": 48,
+          "k": 3,
+          "median_ms": 2.7514879999999997
+        }
+      ],
+      "net": "A spanf3 2x f48 b5 (1280x720 source)",
+      "pixels_per_invocation": 4,
+      "precision": "fp32",
+      "total_ms": {
+        "max": 187.200576,
+        "median": 52.349472,
+        "p95": 185.57689600000003
+      }
+    },
+    {
+      "after_2s_idle_ms": 45.87833600000001,
+      "convolutions": 23,
+      "grid": [
+        640,
+        360
+      ],
+      "layers": [
+        {
+          "attention": false,
+          "cin": 12,
+          "cout": 48,
+          "k": 3,
+          "median_ms": 0.155168
+        },
+        {
+          "attention": false,
+          "cin": 48,
+          "cout": 48,
+          "k": 3,
+          "median_ms": 0.574464
+        },
+        {
+          "attention": false,
+          "cin": 48,
+          "cout": 48,
+          "k": 3,
+          "median_ms": 0.574464
+        },
+        {
+          "attention": false,
+          "cin": 48,
+          "cout": 48,
+          "k": 3,
+          "median_ms": 0.5724159999999999
+        },
+        {
+          "attention": true,
+          "cin": 48,
+          "cout": 48,
+          "k": 1,
+          "median_ms": 0.084992
+        },
+        {
+          "attention": false,
+          "cin": 48,
+          "cout": 48,
+          "k": 3,
+          "median_ms": 0.5724159999999999
+        },
+        {
+          "attention": false,
+          "cin": 48,
+          "cout": 48,
+          "k": 3,
+          "median_ms": 0.571392
+        },
+        {
+          "attention": false,
+          "cin": 48,
+          "cout": 48,
+          "k": 3,
+          "median_ms": 0.571392
+        },
+        {
+          "attention": true,
+          "cin": 48,
+          "cout": 48,
+          "k": 1,
+          "median_ms": 0.083968
+        },
+        {
+          "attention": false,
+          "cin": 48,
+          "cout": 48,
+          "k": 3,
+          "median_ms": 0.571392
+        },
+        {
+          "attention": false,
+          "cin": 48,
+          "cout": 48,
+          "k": 3,
+          "median_ms": 0.5724159999999999
+        },
+        {
+          "attention": false,
+          "cin": 48,
+          "cout": 48,
+          "k": 3,
+          "median_ms": 0.5724159999999999
+        },
+        {
+          "attention": true,
+          "cin": 48,
+          "cout": 48,
+          "k": 1,
+          "median_ms": 0.083968
+        },
+        {
+          "attention": false,
+          "cin": 48,
+          "cout": 48,
+          "k": 3,
+          "median_ms": 0.571392
+        },
+        {
+          "attention": false,
+          "cin": 48,
+          "cout": 48,
+          "k": 3,
+          "median_ms": 0.57344
+        },
+        {
+          "attention": false,
+          "cin": 48,
+          "cout": 48,
+          "k": 3,
+          "median_ms": 0.571392
+        },
+        {
+          "attention": true,
+          "cin": 48,
+          "cout": 48,
+          "k": 1,
+          "median_ms": 0.084992
+        },
+        {
+          "attention": false,
+          "cin": 48,
+          "cout": 48,
+          "k": 3,
+          "median_ms": 0.5724159999999999
+        },
+        {
+          "attention": false,
+          "cin": 48,
+          "cout": 48,
+          "k": 3,
+          "median_ms": 0.571392
+        },
+        {
+          "attention": false,
+          "cin": 48,
+          "cout": 48,
+          "k": 3,
+          "median_ms": 0.571392
+        },
+        {
+          "attention": true,
+          "cin": 48,
+          "cout": 48,
+          "k": 1,
+          "median_ms": 0.084992
+        },
+        {
+          "attention": false,
+          "cin": 192,
+          "cout": 48,
+          "k": 1,
+          "median_ms": 0.292864
+        },
+        {
+          "attention": false,
+          "cin": 48,
+          "cout": 48,
+          "k": 3,
+          "median_ms": 0.571392
+        }
+      ],
+      "net": "A spanf3 2x f48 b5 (1280x720 source)",
+      "pixels_per_invocation": 1,
+      "precision": "int8",
+      "total_ms": {
+        "max": 11.204607999999997,
+        "median": 10.485056,
+        "p95": 10.789408
+      }
+    },
+    {
+      "after_2s_idle_ms": 43.298463999999996,
+      "convolutions": 23,
+      "grid": [
+        640,
+        360
+      ],
+      "layers": [
+        {
+          "attention": false,
+          "cin": 12,
+          "cout": 48,
+          "k": 3,
+          "median_ms": 0.19331199999999998
+        },
+        {
+          "attention": false,
+          "cin": 48,
+          "cout": 48,
+          "k": 3,
+          "median_ms": 0.515072
+        },
+        {
+          "attention": false,
+          "cin": 48,
+          "cout": 48,
+          "k": 3,
+          "median_ms": 0.51712
+        },
+        {
+          "attention": false,
+          "cin": 48,
+          "cout": 48,
+          "k": 3,
+          "median_ms": 0.515072
+        },
+        {
+          "attention": true,
+          "cin": 48,
+          "cout": 48,
+          "k": 1,
+          "median_ms": 0.141312
+        },
+        {
+          "attention": false,
+          "cin": 48,
+          "cout": 48,
+          "k": 3,
+          "median_ms": 0.51712
+        },
+        {
+          "attention": false,
+          "cin": 48,
+          "cout": 48,
+          "k": 3,
+          "median_ms": 0.51712
+        },
+        {
+          "attention": false,
+          "cin": 48,
+          "cout": 48,
+          "k": 3,
+          "median_ms": 0.51712
+        },
+        {
+          "attention": true,
+          "cin": 48,
+          "cout": 48,
+          "k": 1,
+          "median_ms": 0.139264
+        },
+        {
+          "attention": false,
+          "cin": 48,
+          "cout": 48,
+          "k": 3,
+          "median_ms": 0.516096
+        },
+        {
+          "attention": false,
+          "cin": 48,
+          "cout": 48,
+          "k": 3,
+          "median_ms": 0.51712
+        },
+        {
+          "attention": false,
+          "cin": 48,
+          "cout": 48,
+          "k": 3,
+          "median_ms": 0.516096
+        },
+        {
+          "attention": true,
+          "cin": 48,
+          "cout": 48,
+          "k": 1,
+          "median_ms": 0.140288
+        },
+        {
+          "attention": false,
+          "cin": 48,
+          "cout": 48,
+          "k": 3,
+          "median_ms": 0.515072
+        },
+        {
+          "attention": false,
+          "cin": 48,
+          "cout": 48,
+          "k": 3,
+          "median_ms": 0.516096
+        },
+        {
+          "attention": false,
+          "cin": 48,
+          "cout": 48,
+          "k": 3,
+          "median_ms": 0.51712
+        },
+        {
+          "attention": true,
+          "cin": 48,
+          "cout": 48,
+          "k": 1,
+          "median_ms": 0.13824
+        },
+        {
+          "attention": false,
+          "cin": 48,
+          "cout": 48,
+          "k": 3,
+          "median_ms": 0.516096
+        },
+        {
+          "attention": false,
+          "cin": 48,
+          "cout": 48,
+          "k": 3,
+          "median_ms": 0.51712
+        },
+        {
+          "attention": false,
+          "cin": 48,
+          "cout": 48,
+          "k": 3,
+          "median_ms": 0.51712
+        },
+        {
+          "attention": true,
+          "cin": 48,
+          "cout": 48,
+          "k": 1,
+          "median_ms": 0.140288
+        },
+        {
+          "attention": false,
+          "cin": 192,
+          "cout": 48,
+          "k": 1,
+          "median_ms": 0.36352
+        },
+        {
+          "attention": false,
+          "cin": 48,
+          "cout": 48,
+          "k": 3,
+          "median_ms": 0.516096
+        }
+      ],
+      "net": "A spanf3 2x f48 b5 (1280x720 source)",
+      "pixels_per_invocation": 4,
+      "precision": "int8",
+      "total_ms": {
+        "max": 10.836608,
+        "median": 9.977984000000001,
+        "p95": 10.322656
+      }
+    },
+    {
+      "after_2s_idle_ms": 92.21750399999999,
+      "convolutions": 23,
+      "grid": [
+        640,
+        360
+      ],
+      "layers": [
+        {
+          "attention": false,
+          "cin": 12,
+          "cout": 40,
+          "k": 3,
+          "median_ms": 0.33824
+        },
+        {
+          "attention": false,
+          "cin": 40,
+          "cout": 40,
+          "k": 3,
+          "median_ms": 1.0495999999999999
+        },
+        {
+          "attention": false,
+          "cin": 40,
+          "cout": 40,
+          "k": 3,
+          "median_ms": 1.0362879999999999
+        },
+        {
+          "attention": false,
+          "cin": 40,
+          "cout": 40,
+          "k": 3,
+          "median_ms": 1.058816
+        },
+        {
+          "attention": true,
+          "cin": 40,
+          "cout": 40,
+          "k": 1,
+          "median_ms": 0.31232
+        },
+        {
+          "attention": false,
+          "cin": 40,
+          "cout": 40,
+          "k": 3,
+          "median_ms": 1.035264
+        },
+        {
+          "attention": false,
+          "cin": 40,
+          "cout": 40,
+          "k": 3,
+          "median_ms": 1.0577919999999998
+        },
+        {
+          "attention": false,
+          "cin": 40,
+          "cout": 40,
+          "k": 3,
+          "median_ms": 1.050624
+        },
+        {
+          "attention": true,
+          "cin": 40,
+          "cout": 40,
+          "k": 1,
+          "median_ms": 0.31129599999999996
+        },
+        {
+          "attention": false,
+          "cin": 40,
+          "cout": 40,
+          "k": 3,
+          "median_ms": 1.0547199999999999
+        },
+        {
+          "attention": false,
+          "cin": 40,
+          "cout": 40,
+          "k": 3,
+          "median_ms": 1.03424
+        },
+        {
+          "attention": false,
+          "cin": 40,
+          "cout": 40,
+          "k": 3,
+          "median_ms": 1.038336
+        },
+        {
+          "attention": true,
+          "cin": 40,
+          "cout": 40,
+          "k": 1,
+          "median_ms": 0.315392
+        },
+        {
+          "attention": false,
+          "cin": 40,
+          "cout": 40,
+          "k": 3,
+          "median_ms": 1.043456
+        },
+        {
+          "attention": false,
+          "cin": 40,
+          "cout": 40,
+          "k": 3,
+          "median_ms": 1.025024
+        },
+        {
+          "attention": false,
+          "cin": 40,
+          "cout": 40,
+          "k": 3,
+          "median_ms": 1.051648
+        },
+        {
+          "attention": true,
+          "cin": 40,
+          "cout": 40,
+          "k": 1,
+          "median_ms": 0.30207999999999996
+        },
+        {
+          "attention": false,
+          "cin": 40,
+          "cout": 40,
+          "k": 3,
+          "median_ms": 1.03424
+        },
+        {
+          "attention": false,
+          "cin": 40,
+          "cout": 40,
+          "k": 3,
+          "median_ms": 1.042432
+        },
+        {
+          "attention": false,
+          "cin": 40,
+          "cout": 40,
+          "k": 3,
+          "median_ms": 1.03936
+        },
+        {
+          "attention": true,
+          "cin": 40,
+          "cout": 40,
+          "k": 1,
+          "median_ms": 0.31129599999999996
+        },
+        {
+          "attention": false,
+          "cin": 160,
+          "cout": 40,
+          "k": 1,
+          "median_ms": 0.770048
+        },
+        {
+          "attention": false,
+          "cin": 40,
+          "cout": 48,
+          "k": 3,
+          "median_ms": 1.343488
+        }
+      ],
+      "net": "A40 spanf3 2x f40 b5 (1280x720 source)",
+      "pixels_per_invocation": 1,
+      "precision": "fp32",
+      "total_ms": {
+        "max": 418.84182400000003,
+        "median": 20.562655999999997,
+        "p95": 149.580448
+      }
+    },
+    {
+      "after_2s_idle_ms": 65.45379199999999,
+      "convolutions": 23,
+      "grid": [
+        640,
+        360
+      ],
+      "layers": [
+        {
+          "attention": false,
+          "cin": 12,
+          "cout": 40,
+          "k": 3,
+          "median_ms": 0.27071999999999996
+        },
+        {
+          "attention": false,
+          "cin": 40,
+          "cout": 40,
+          "k": 3,
+          "median_ms": 0.9431039999999999
+        },
+        {
+          "attention": false,
+          "cin": 40,
+          "cout": 40,
+          "k": 3,
+          "median_ms": 0.982016
+        },
+        {
+          "attention": false,
+          "cin": 40,
+          "cout": 40,
+          "k": 3,
+          "median_ms": 0.9338879999999999
+        },
+        {
+          "attention": true,
+          "cin": 40,
+          "cout": 40,
+          "k": 1,
+          "median_ms": 0.566272
+        },
+        {
+          "attention": false,
+          "cin": 40,
+          "cout": 40,
+          "k": 3,
+          "median_ms": 0.9338879999999999
+        },
+        {
+          "attention": false,
+          "cin": 40,
+          "cout": 40,
+          "k": 3,
+          "median_ms": 0.979968
+        },
+        {
+          "attention": false,
+          "cin": 40,
+          "cout": 40,
+          "k": 3,
+          "median_ms": 0.9338879999999999
+        },
+        {
+          "attention": true,
+          "cin": 40,
+          "cout": 40,
+          "k": 1,
+          "median_ms": 0.566272
+        },
+        {
+          "attention": false,
+          "cin": 40,
+          "cout": 40,
+          "k": 3,
+          "median_ms": 0.9338879999999999
+        },
+        {
+          "attention": false,
+          "cin": 40,
+          "cout": 40,
+          "k": 3,
+          "median_ms": 0.982016
+        },
+        {
+          "attention": false,
+          "cin": 40,
+          "cout": 40,
+          "k": 3,
+          "median_ms": 0.935936
+        },
+        {
+          "attention": true,
+          "cin": 40,
+          "cout": 40,
+          "k": 1,
+          "median_ms": 0.567296
+        },
+        {
+          "attention": false,
+          "cin": 40,
+          "cout": 40,
+          "k": 3,
+          "median_ms": 0.934912
+        },
+        {
+          "attention": false,
+          "cin": 40,
+          "cout": 40,
+          "k": 3,
+          "median_ms": 0.982016
+        },
+        {
+          "attention": false,
+          "cin": 40,
+          "cout": 40,
+          "k": 3,
+          "median_ms": 0.9338879999999999
+        },
+        {
+          "attention": true,
+          "cin": 40,
+          "cout": 40,
+          "k": 1,
+          "median_ms": 0.566272
+        },
+        {
+          "attention": false,
+          "cin": 40,
+          "cout": 40,
+          "k": 3,
+          "median_ms": 0.9338879999999999
+        },
+        {
+          "attention": false,
+          "cin": 40,
+          "cout": 40,
+          "k": 3,
+          "median_ms": 0.979968
+        },
+        {
+          "attention": false,
+          "cin": 40,
+          "cout": 40,
+          "k": 3,
+          "median_ms": 0.9369599999999999
+        },
+        {
+          "attention": true,
+          "cin": 40,
+          "cout": 40,
+          "k": 1,
+          "median_ms": 0.566272
+        },
+        {
+          "attention": false,
+          "cin": 160,
+          "cout": 40,
+          "k": 1,
+          "median_ms": 0.9553919999999999
+        },
+        {
+          "attention": false,
+          "cin": 40,
+          "cout": 48,
+          "k": 3,
+          "median_ms": 2.0889599999999997
+        }
+      ],
+      "net": "A40 spanf3 2x f40 b5 (1280x720 source)",
+      "pixels_per_invocation": 4,
+      "precision": "fp32",
+      "total_ms": {
+        "max": 22.147872,
+        "median": 21.438431999999995,
+        "p95": 21.979839999999992
+      }
+    },
+    {
+      "after_2s_idle_ms": 30.500895999999997,
+      "convolutions": 23,
+      "grid": [
+        640,
+        360
+      ],
+      "layers": [
+        {
+          "attention": false,
+          "cin": 12,
+          "cout": 40,
+          "k": 3,
+          "median_ms": 0.13286399999999998
+        },
+        {
+          "attention": false,
+          "cin": 40,
+          "cout": 40,
+          "k": 3,
+          "median_ms": 0.39424
+        },
+        {
+          "attention": false,
+          "cin": 40,
+          "cout": 40,
+          "k": 3,
+          "median_ms": 0.39424
+        },
+        {
+          "attention": false,
+          "cin": 40,
+          "cout": 40,
+          "k": 3,
+          "median_ms": 0.39424
+        },
+        {
+          "attention": true,
+          "cin": 40,
+          "cout": 40,
+          "k": 1,
+          "median_ms": 0.063488
+        },
+        {
+          "attention": false,
+          "cin": 40,
+          "cout": 40,
+          "k": 3,
+          "median_ms": 0.39424
+        },
+        {
+          "attention": false,
+          "cin": 40,
+          "cout": 40,
+          "k": 3,
+          "median_ms": 0.39424
+        },
+        {
+          "attention": false,
+          "cin": 40,
+          "cout": 40,
+          "k": 3,
+          "median_ms": 0.39424
+        },
+        {
+          "attention": true,
+          "cin": 40,
+          "cout": 40,
+          "k": 1,
+          "median_ms": 0.062464
+        },
+        {
+          "attention": false,
+          "cin": 40,
+          "cout": 40,
+          "k": 3,
+          "median_ms": 0.39424
+        },
+        {
+          "attention": false,
+          "cin": 40,
+          "cout": 40,
+          "k": 3,
+          "median_ms": 0.39424
+        },
+        {
+          "attention": false,
+          "cin": 40,
+          "cout": 40,
+          "k": 3,
+          "median_ms": 0.39424
+        },
+        {
+          "attention": true,
+          "cin": 40,
+          "cout": 40,
+          "k": 1,
+          "median_ms": 0.062464
+        },
+        {
+          "attention": false,
+          "cin": 40,
+          "cout": 40,
+          "k": 3,
+          "median_ms": 0.39424
+        },
+        {
+          "attention": false,
+          "cin": 40,
+          "cout": 40,
+          "k": 3,
+          "median_ms": 0.39424
+        },
+        {
+          "attention": false,
+          "cin": 40,
+          "cout": 40,
+          "k": 3,
+          "median_ms": 0.39424
+        },
+        {
+          "attention": true,
+          "cin": 40,
+          "cout": 40,
+          "k": 1,
+          "median_ms": 0.062464
+        },
+        {
+          "attention": false,
+          "cin": 40,
+          "cout": 40,
+          "k": 3,
+          "median_ms": 0.39424
+        },
+        {
+          "attention": false,
+          "cin": 40,
+          "cout": 40,
+          "k": 3,
+          "median_ms": 0.39424
+        },
+        {
+          "attention": false,
+          "cin": 40,
+          "cout": 40,
+          "k": 3,
+          "median_ms": 0.39424
+        },
+        {
+          "attention": true,
+          "cin": 40,
+          "cout": 40,
+          "k": 1,
+          "median_ms": 0.062464
+        },
+        {
+          "attention": false,
+          "cin": 160,
+          "cout": 40,
+          "k": 1,
+          "median_ms": 0.20377599999999998
+        },
+        {
+          "attention": false,
+          "cin": 40,
+          "cout": 48,
+          "k": 3,
+          "median_ms": 0.477184
+        }
+      ],
+      "net": "A40 spanf3 2x f40 b5 (1280x720 source)",
+      "pixels_per_invocation": 1,
+      "precision": "int8",
+      "total_ms": {
+        "max": 7.948543999999999,
+        "median": 7.267648000000001,
+        "p95": 7.51792
+      }
+    },
+    {
+      "after_2s_idle_ms": 31.081376,
+      "convolutions": 23,
+      "grid": [
+        640,
+        360
+      ],
+      "layers": [
+        {
+          "attention": false,
+          "cin": 12,
+          "cout": 40,
+          "k": 3,
+          "median_ms": 0.147456
+        },
+        {
+          "attention": false,
+          "cin": 40,
+          "cout": 40,
+          "k": 3,
+          "median_ms": 0.355328
+        },
+        {
+          "attention": false,
+          "cin": 40,
+          "cout": 40,
+          "k": 3,
+          "median_ms": 0.356352
+        },
+        {
+          "attention": false,
+          "cin": 40,
+          "cout": 40,
+          "k": 3,
+          "median_ms": 0.356352
+        },
+        {
+          "attention": true,
+          "cin": 40,
+          "cout": 40,
+          "k": 1,
+          "median_ms": 0.106496
+        },
+        {
+          "attention": false,
+          "cin": 40,
+          "cout": 40,
+          "k": 3,
+          "median_ms": 0.356352
+        },
+        {
+          "attention": false,
+          "cin": 40,
+          "cout": 40,
+          "k": 3,
+          "median_ms": 0.356352
+        },
+        {
+          "attention": false,
+          "cin": 40,
+          "cout": 40,
+          "k": 3,
+          "median_ms": 0.356352
+        },
+        {
+          "attention": true,
+          "cin": 40,
+          "cout": 40,
+          "k": 1,
+          "median_ms": 0.106496
+        },
+        {
+          "attention": false,
+          "cin": 40,
+          "cout": 40,
+          "k": 3,
+          "median_ms": 0.356352
+        },
+        {
+          "attention": false,
+          "cin": 40,
+          "cout": 40,
+          "k": 3,
+          "median_ms": 0.355328
+        },
+        {
+          "attention": false,
+          "cin": 40,
+          "cout": 40,
+          "k": 3,
+          "median_ms": 0.355328
+        },
+        {
+          "attention": true,
+          "cin": 40,
+          "cout": 40,
+          "k": 1,
+          "median_ms": 0.106496
+        },
+        {
+          "attention": false,
+          "cin": 40,
+          "cout": 40,
+          "k": 3,
+          "median_ms": 0.356352
+        },
+        {
+          "attention": false,
+          "cin": 40,
+          "cout": 40,
+          "k": 3,
+          "median_ms": 0.356352
+        },
+        {
+          "attention": false,
+          "cin": 40,
+          "cout": 40,
+          "k": 3,
+          "median_ms": 0.356352
+        },
+        {
+          "attention": true,
+          "cin": 40,
+          "cout": 40,
+          "k": 1,
+          "median_ms": 0.106496
+        },
+        {
+          "attention": false,
+          "cin": 40,
+          "cout": 40,
+          "k": 3,
+          "median_ms": 0.356352
+        },
+        {
+          "attention": false,
+          "cin": 40,
+          "cout": 40,
+          "k": 3,
+          "median_ms": 0.355328
+        },
+        {
+          "attention": false,
+          "cin": 40,
+          "cout": 40,
+          "k": 3,
+          "median_ms": 0.356352
+        },
+        {
+          "attention": true,
+          "cin": 40,
+          "cout": 40,
+          "k": 1,
+          "median_ms": 0.106496
+        },
+        {
+          "attention": false,
+          "cin": 160,
+          "cout": 40,
+          "k": 1,
+          "median_ms": 0.2304
+        },
+        {
+          "attention": false,
+          "cin": 40,
+          "cout": 48,
+          "k": 3,
+          "median_ms": 0.42086399999999996
+        }
+      ],
+      "net": "A40 spanf3 2x f40 b5 (1280x720 source)",
+      "pixels_per_invocation": 4,
+      "precision": "int8",
+      "total_ms": {
+        "max": 7.528320000000001,
+        "median": 6.921663999999999,
+        "p95": 7.201567999999998
+      }
+    },
+    {
+      "after_2s_idle_ms": 491.4594879999999,
+      "convolutions": 10,
+      "grid": [
+        1280,
+        720
+      ],
+      "layers": [
+        {
+          "attention": false,
+          "cin": 4,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 0.40582399999999996
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 2.729984
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 2.976768
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 2.971648
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 2.9419519999999997
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 2.98496
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 2.716672
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 2.983936
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 2.976768
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 12,
+          "k": 3,
+          "median_ms": 1.227776
+        }
+      ],
+      "net": "D compact 2x f32 c8 (1280x720 source)",
+      "pixels_per_invocation": 1,
+      "precision": "fp32",
+      "total_ms": {
+        "max": 360.48761599999995,
+        "median": 24.398495999999998,
+        "p95": 46.126848
+      }
+    },
+    {
+      "after_2s_idle_ms": 64.640992,
+      "convolutions": 10,
+      "grid": [
+        1280,
+        720
+      ],
+      "layers": [
+        {
+          "attention": false,
+          "cin": 4,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 0.36569599999999997
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 1.9793919999999998
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 1.9425279999999998
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 1.9660799999999998
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 1.9548159999999999
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 1.988608
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 1.9476479999999998
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 1.970176
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 1.964032
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 12,
+          "k": 3,
+          "median_ms": 3.378176
+        }
+      ],
+      "net": "D compact 2x f32 c8 (1280x720 source)",
+      "pixels_per_invocation": 4,
+      "precision": "fp32",
+      "total_ms": {
+        "max": 30.92288,
+        "median": 20.332031999999998,
+        "p95": 21.896095999999996
+      }
+    },
+    {
+      "after_2s_idle_ms": 46.22956799999999,
+      "convolutions": 10,
+      "grid": [
+        1280,
+        720
+      ],
+      "layers": [
+        {
+          "attention": false,
+          "cin": 4,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 0.144608
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 0.9871359999999999
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 0.986112
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 0.986112
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 0.986112
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 0.986112
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 0.986112
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 0.986112
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 0.986112
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 12,
+          "k": 3,
+          "median_ms": 0.40038399999999996
+        }
+      ],
+      "net": "D compact 2x f32 c8 (1280x720 source)",
+      "pixels_per_invocation": 1,
+      "precision": "int8",
+      "total_ms": {
+        "max": 9.221184,
+        "median": 8.727072,
+        "p95": 9.021856
+      }
+    },
+    {
+      "after_2s_idle_ms": 39.42064,
+      "convolutions": 10,
+      "grid": [
+        1280,
+        720
+      ],
+      "layers": [
+        {
+          "attention": false,
+          "cin": 4,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 0.26828799999999997
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 0.96768
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 0.963584
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 0.966656
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 0.9646079999999999
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 0.966656
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 0.963584
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 0.968704
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 0.9656319999999999
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 12,
+          "k": 3,
+          "median_ms": 0.587776
+        }
+      ],
+      "net": "D compact 2x f32 c8 (1280x720 source)",
+      "pixels_per_invocation": 4,
+      "precision": "int8",
+      "total_ms": {
+        "max": 9.670335999999999,
+        "median": 8.95744,
+        "p95": 9.234848000000001
+      }
+    },
+    {
+      "after_2s_idle_ms": 31.660351999999996,
+      "convolutions": 19,
+      "grid": [
+        480,
+        270
+      ],
+      "layers": [
+        {
+          "attention": false,
+          "cin": 48,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 0.775648
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 0.42086399999999996
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 0.41984
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 0.42086399999999996
+        },
+        {
+          "attention": true,
+          "cin": 32,
+          "cout": 32,
+          "k": 1,
+          "median_ms": 0.103424
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 0.421888
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 0.42086399999999996
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 0.41984
+        },
+        {
+          "attention": true,
+          "cin": 32,
+          "cout": 32,
+          "k": 1,
+          "median_ms": 0.104448
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 0.41984
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 0.421888
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 0.41984
+        },
+        {
+          "attention": true,
+          "cin": 32,
+          "cout": 32,
+          "k": 1,
+          "median_ms": 0.099328
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 0.41984
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 0.41984
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 0.41984
+        },
+        {
+          "attention": true,
+          "cin": 32,
+          "cout": 32,
+          "k": 1,
+          "median_ms": 0.099328
+        },
+        {
+          "attention": false,
+          "cin": 128,
+          "cout": 32,
+          "k": 1,
+          "median_ms": 0.29184
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 48,
+          "k": 3,
+          "median_ms": 0.6277119999999999
+        }
+      ],
+      "net": "B spanf3 1x f32 b4 (1920x1080 source)",
+      "pixels_per_invocation": 1,
+      "precision": "fp32",
+      "total_ms": {
+        "max": 8.164191999999998,
+        "median": 7.365855999999999,
+        "p95": 7.619839999999999
+      }
+    },
+    {
+      "after_2s_idle_ms": 20.171456,
+      "convolutions": 19,
+      "grid": [
+        480,
+        270
+      ],
+      "layers": [
+        {
+          "attention": false,
+          "cin": 48,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 0.658848
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 0.3072
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 0.35225599999999996
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 0.319488
+        },
+        {
+          "attention": true,
+          "cin": 32,
+          "cout": 32,
+          "k": 1,
+          "median_ms": 0.169984
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 0.32972799999999997
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 0.308224
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 0.35328
+        },
+        {
+          "attention": true,
+          "cin": 32,
+          "cout": 32,
+          "k": 1,
+          "median_ms": 0.169984
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 0.305152
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 0.35225599999999996
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 0.306176
+        },
+        {
+          "attention": true,
+          "cin": 32,
+          "cout": 32,
+          "k": 1,
+          "median_ms": 0.169984
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 0.325632
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 0.308224
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 0.328704
+        },
+        {
+          "attention": true,
+          "cin": 32,
+          "cout": 32,
+          "k": 1,
+          "median_ms": 0.171008
+        },
+        {
+          "attention": false,
+          "cin": 128,
+          "cout": 32,
+          "k": 1,
+          "median_ms": 0.292864
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 48,
+          "k": 3,
+          "median_ms": 0.88576
+        }
+      ],
+      "net": "B spanf3 1x f32 b4 (1920x1080 source)",
+      "pixels_per_invocation": 4,
+      "precision": "fp32",
+      "total_ms": {
+        "max": 7.372832,
+        "median": 6.6352,
+        "p95": 6.903391999999999
+      }
+    },
+    {
+      "after_2s_idle_ms": 12.024447999999998,
+      "convolutions": 19,
+      "grid": [
+        480,
+        270
+      ],
+      "layers": [
+        {
+          "attention": false,
+          "cin": 48,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 0.22505599999999998
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 0.150528
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 0.149504
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 0.149504
+        },
+        {
+          "attention": true,
+          "cin": 32,
+          "cout": 32,
+          "k": 1,
+          "median_ms": 0.023552
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 0.149504
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 0.149504
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 0.150528
+        },
+        {
+          "attention": true,
+          "cin": 32,
+          "cout": 32,
+          "k": 1,
+          "median_ms": 0.023552
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 0.149504
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 0.149504
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 0.149504
+        },
+        {
+          "attention": true,
+          "cin": 32,
+          "cout": 32,
+          "k": 1,
+          "median_ms": 0.023552
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 0.149504
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 0.149504
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 0.149504
+        },
+        {
+          "attention": true,
+          "cin": 32,
+          "cout": 32,
+          "k": 1,
+          "median_ms": 0.023552
+        },
+        {
+          "attention": false,
+          "cin": 128,
+          "cout": 32,
+          "k": 1,
+          "median_ms": 0.089088
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 48,
+          "k": 3,
+          "median_ms": 0.22016
+        }
+      ],
+      "net": "B spanf3 1x f32 b4 (1920x1080 source)",
+      "pixels_per_invocation": 1,
+      "precision": "int8",
+      "total_ms": {
+        "max": 2.9311359999999995,
+        "median": 2.4272000000000005,
+        "p95": 2.689344
+      }
+    },
+    {
+      "after_2s_idle_ms": 14.910015999999997,
+      "convolutions": 19,
+      "grid": [
+        480,
+        270
+      ],
+      "layers": [
+        {
+          "attention": false,
+          "cin": 48,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 0.24307199999999998
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 0.181248
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 0.181248
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 0.181248
+        },
+        {
+          "attention": true,
+          "cin": 32,
+          "cout": 32,
+          "k": 1,
+          "median_ms": 0.056319999999999995
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 0.181248
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 0.181248
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 0.181248
+        },
+        {
+          "attention": true,
+          "cin": 32,
+          "cout": 32,
+          "k": 1,
+          "median_ms": 0.056319999999999995
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 0.180224
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 0.181248
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 0.181248
+        },
+        {
+          "attention": true,
+          "cin": 32,
+          "cout": 32,
+          "k": 1,
+          "median_ms": 0.055296
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 0.181248
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 0.181248
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 32,
+          "k": 3,
+          "median_ms": 0.180224
+        },
+        {
+          "attention": true,
+          "cin": 32,
+          "cout": 32,
+          "k": 1,
+          "median_ms": 0.056319999999999995
+        },
+        {
+          "attention": false,
+          "cin": 128,
+          "cout": 32,
+          "k": 1,
+          "median_ms": 0.211968
+        },
+        {
+          "attention": false,
+          "cin": 32,
+          "cout": 48,
+          "k": 3,
+          "median_ms": 0.28159999999999996
+        }
+      ],
+      "net": "B spanf3 1x f32 b4 (1920x1080 source)",
+      "pixels_per_invocation": 4,
+      "precision": "int8",
+      "total_ms": {
+        "max": 3.7474559999999992,
+        "median": 3.1402240000000003,
+        "p95": 3.4295679999999997
+      }
+    },
+    {
+      "after_2s_idle_ms": 39.433279999999996,
+      "convolutions": 8,
+      "grid": [
+        1920,
+        1080
+      ],
+      "layers": [
+        {
+          "attention": false,
+          "cin": 4,
+          "cout": 16,
+          "k": 3,
+          "median_ms": 0.36224
+        },
+        {
+          "attention": false,
+          "cin": 16,
+          "cout": 16,
+          "k": 3,
+          "median_ms": 1.42848
+        },
+        {
+          "attention": false,
+          "cin": 16,
+          "cout": 16,
+          "k": 3,
+          "median_ms": 1.42848
+        },
+        {
+          "attention": false,
+          "cin": 16,
+          "cout": 16,
+          "k": 3,
+          "median_ms": 1.42848
+        },
+        {
+          "attention": false,
+          "cin": 16,
+          "cout": 16,
+          "k": 3,
+          "median_ms": 1.42848
+        },
+        {
+          "attention": false,
+          "cin": 16,
+          "cout": 16,
+          "k": 3,
+          "median_ms": 1.4295039999999999
+        },
+        {
+          "attention": false,
+          "cin": 16,
+          "cout": 16,
+          "k": 3,
+          "median_ms": 1.42848
+        },
+        {
+          "attention": false,
+          "cin": 16,
+          "cout": 4,
+          "k": 3,
+          "median_ms": 0.550912
+        }
+      ],
+      "net": "C compact 1x f16 c6 (1920x1080 source)",
+      "pixels_per_invocation": 1,
+      "precision": "fp32",
+      "total_ms": {
+        "max": 11.2512,
+        "median": 9.89056,
+        "p95": 10.155552
+      }
+    },
+    {
+      "after_2s_idle_ms": 37.95552,
+      "convolutions": 8,
+      "grid": [
+        1920,
+        1080
+      ],
+      "layers": [
+        {
+          "attention": false,
+          "cin": 4,
+          "cout": 16,
+          "k": 3,
+          "median_ms": 0.330912
+        },
+        {
+          "attention": false,
+          "cin": 16,
+          "cout": 16,
+          "k": 3,
+          "median_ms": 1.024
+        },
+        {
+          "attention": false,
+          "cin": 16,
+          "cout": 16,
+          "k": 3,
+          "median_ms": 1.021952
+        },
+        {
+          "attention": false,
+          "cin": 16,
+          "cout": 16,
+          "k": 3,
+          "median_ms": 1.0229759999999999
+        },
+        {
+          "attention": false,
+          "cin": 16,
+          "cout": 16,
+          "k": 3,
+          "median_ms": 1.024
+        },
+        {
+          "attention": false,
+          "cin": 16,
+          "cout": 16,
+          "k": 3,
+          "median_ms": 1.024
+        },
+        {
+          "attention": false,
+          "cin": 16,
+          "cout": 16,
+          "k": 3,
+          "median_ms": 1.021952
+        },
+        {
+          "attention": false,
+          "cin": 16,
+          "cout": 4,
+          "k": 3,
+          "median_ms": 3.8287359999999997
+        }
+      ],
+      "net": "C compact 1x f16 c6 (1920x1080 source)",
+      "pixels_per_invocation": 4,
+      "precision": "fp32",
+      "total_ms": {
+        "max": 11.15232,
+        "median": 10.551072,
+        "p95": 10.897984
+      }
+    },
+    {
+      "after_2s_idle_ms": 18.87824,
+      "convolutions": 8,
+      "grid": [
+        1920,
+        1080
+      ],
+      "layers": [
+        {
+          "attention": false,
+          "cin": 4,
+          "cout": 16,
+          "k": 3,
+          "median_ms": 0.15167999999999998
+        },
+        {
+          "attention": false,
+          "cin": 16,
+          "cout": 16,
+          "k": 3,
+          "median_ms": 0.566272
+        },
+        {
+          "attention": false,
+          "cin": 16,
+          "cout": 16,
+          "k": 3,
+          "median_ms": 0.566272
+        },
+        {
+          "attention": false,
+          "cin": 16,
+          "cout": 16,
+          "k": 3,
+          "median_ms": 0.566272
+        },
+        {
+          "attention": false,
+          "cin": 16,
+          "cout": 16,
+          "k": 3,
+          "median_ms": 0.566272
+        },
+        {
+          "attention": false,
+          "cin": 16,
+          "cout": 16,
+          "k": 3,
+          "median_ms": 0.566272
+        },
+        {
+          "attention": false,
+          "cin": 16,
+          "cout": 16,
+          "k": 3,
+          "median_ms": 0.566272
+        },
+        {
+          "attention": false,
+          "cin": 16,
+          "cout": 4,
+          "k": 3,
+          "median_ms": 0.17407999999999998
+        }
+      ],
+      "net": "C compact 1x f16 c6 (1920x1080 source)",
+      "pixels_per_invocation": 1,
+      "precision": "int8",
+      "total_ms": {
+        "max": 4.167232,
+        "median": 3.910784,
+        "p95": 3.9808320000000004
+      }
+    },
+    {
+      "after_2s_idle_ms": 16.723871999999997,
+      "convolutions": 8,
+      "grid": [
+        1920,
+        1080
+      ],
+      "layers": [
+        {
+          "attention": false,
+          "cin": 4,
+          "cout": 16,
+          "k": 3,
+          "median_ms": 0.1504
+        },
+        {
+          "attention": false,
+          "cin": 16,
+          "cout": 16,
+          "k": 3,
+          "median_ms": 0.45055999999999996
+        },
+        {
+          "attention": false,
+          "cin": 16,
+          "cout": 16,
+          "k": 3,
+          "median_ms": 0.45055999999999996
+        },
+        {
+          "attention": false,
+          "cin": 16,
+          "cout": 16,
+          "k": 3,
+          "median_ms": 0.45055999999999996
+        },
+        {
+          "attention": false,
+          "cin": 16,
+          "cout": 16,
+          "k": 3,
+          "median_ms": 0.45055999999999996
+        },
+        {
+          "attention": false,
+          "cin": 16,
+          "cout": 16,
+          "k": 3,
+          "median_ms": 0.45055999999999996
+        },
+        {
+          "attention": false,
+          "cin": 16,
+          "cout": 16,
+          "k": 3,
+          "median_ms": 0.45055999999999996
+        },
+        {
+          "attention": false,
+          "cin": 16,
+          "cout": 4,
+          "k": 3,
+          "median_ms": 0.16486399999999998
+        }
+      ],
+      "net": "C compact 1x f16 c6 (1920x1080 source)",
+      "pixels_per_invocation": 4,
+      "precision": "int8",
+      "total_ms": {
+        "max": 3.4685119999999996,
+        "median": 3.026944,
+        "p95": 3.2805120000000003
+      }
+    }
+  ],
+  "not_measured": "pixel (un)shuffle and the block's add; int8 attention has no tanh",
+  "rule": {
+    "a_fp32_median_ms": 29.83296,
+    "a_int8_median_ms": 9.977984000000001,
+    "decision": "cooperative matrix, or feature_channels 40"
+  },
+  "runs": 200,
+  "validation_layer": false,
+  "warmup": 50
+}

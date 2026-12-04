@@ -11,11 +11,11 @@
 //!   FFmpeg, so the two differ only by float rounding; measured worst case is
 //!   7.5e-8 peak, and the test allows 1e-6 peak and 1e-7 RMS.
 //!
-//! Samples are decoded through the public `AudioDecoder` interface, one
-//! complete file per packet, which is also how the raw demuxers hand a
+//! Samples are decoded through the public `AudioDecoder` interface, one access
+//! unit per packet, which is also how the raw demuxers hand a
 //! superframe (independent + dependent substream) to the decoder.
 
-use rpv_ac3::Decoder;
+use rpv_ac3::{Decoder, parse_header};
 use rpv_core::{AudioDecoder, Codec, Error, Packet, Rational, StreamInfo, StreamKind};
 use std::path::PathBuf;
 use std::process::Command;
@@ -94,6 +94,27 @@ fn packet(data: Vec<u8>) -> Packet {
     }
 }
 
+/// Split a raw stream into access units: an independent frame and the dependent ones after it.
+fn access_units(raw: &[u8]) -> Vec<&[u8]> {
+    let mut units: Vec<&[u8]> = Vec::new();
+    let mut pos = 0;
+    let mut start = 0;
+    while let Ok(header) = parse_header(&raw[pos..]) {
+        if pos + header.frame_size > raw.len() {
+            break;
+        }
+        if header.frame_type != 1 && pos > start {
+            units.push(&raw[start..pos]);
+            start = pos;
+        }
+        pos += header.frame_size;
+    }
+    if pos > start {
+        units.push(&raw[start..pos]);
+    }
+    units
+}
+
 type Decoded = (Vec<f32>, usize, usize, Vec<i64>, Vec<usize>);
 
 /// Decode a whole raw file and return (interleaved samples, channels, frames,
@@ -112,13 +133,20 @@ fn decode_file(name: &str) -> Option<Decoded> {
     let mut frames = 0usize;
     let mut pts = Vec::new();
     let mut block_samples = Vec::new();
-    decoder.send(&packet(raw)).ok()?;
-    while let Some(frame) = decoder.receive().expect("receive") {
-        channels = frame.channels as usize;
-        frames += 1;
-        pts.push(frame.pts);
-        block_samples.push(frame.samples.len() / channels.max(1));
-        samples.extend_from_slice(&frame.samples);
+    // One access unit per packet, as the demuxers deliver it; a whole file overflows the queue.
+    for (i, unit) in access_units(&raw).into_iter().enumerate() {
+        let mut unit = packet(unit.to_vec());
+        unit.pts = (i == 0).then_some(0);
+        decoder
+            .send(&unit)
+            .unwrap_or_else(|error| panic!("{name}: access unit {i}: {error}"));
+        while let Some(frame) = decoder.receive().expect("receive") {
+            channels = frame.channels as usize;
+            frames += 1;
+            pts.push(frame.pts);
+            block_samples.push(frame.samples.len() / channels.max(1));
+            samples.extend_from_slice(&frame.samples);
+        }
     }
     Some((samples, channels, frames, pts, block_samples))
 }

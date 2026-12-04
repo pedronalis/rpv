@@ -545,6 +545,10 @@ impl Parser {
                 break;
             }
         }
+        // A non-reference picture just output by the reorder rule leaves the
+        // DPB (C.4.5.3 empties it before bumping); counted as occupied, it
+        // would bump the next picture ahead of earlier ones still to come.
+        self.collect(out);
         while self.dpb.len() > dpb_limit(sps) {
             if !self.bump(out) {
                 break;

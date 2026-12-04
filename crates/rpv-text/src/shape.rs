@@ -9,7 +9,7 @@ use crate::outline::{Contour, Outline, Point, Segment};
 use harfrust::{Direction, Feature, UnicodeBuffer};
 use skrifa::{
     FontRef, MetadataProvider,
-    instance::{LocationRef, Size},
+    instance::{Location, LocationRef, Size},
     outline::{DrawSettings, OutlinePen},
 };
 use std::sync::Arc;
@@ -59,12 +59,39 @@ pub struct GlyphBounds {
 pub struct FaceShaper {
     data: Arc<[u8]>,
     index: u32,
+    /// A named instance of a variable font, and where it sits in variation space.
+    instance: Option<(usize, Location)>,
 }
 
 impl FaceShaper {
     pub fn new(data: Arc<[u8]>, index: u32) -> Result<Self> {
-        FontRef::from_index(&data, index).map_err(|error| error.to_string())?;
-        Ok(Self { data, index })
+        Self::with_instance(data, index, None)
+    }
+
+    /// The face drawn at a named instance of its variable font (`None`: the default one).
+    pub fn with_instance(data: Arc<[u8]>, index: u32, instance: Option<u16>) -> Result<Self> {
+        let font = FontRef::from_index(&data, index).map_err(|error| error.to_string())?;
+        let instance = match instance {
+            Some(i) => {
+                let named = font
+                    .named_instances()
+                    .get(usize::from(i))
+                    .ok_or("no such named instance")?;
+                Some((usize::from(i), named.location()))
+            }
+            None => None,
+        };
+        Ok(Self {
+            data,
+            index,
+            instance,
+        })
+    }
+
+    fn location(&self) -> LocationRef<'_> {
+        self.instance
+            .as_ref()
+            .map_or_else(LocationRef::default, |(_, location)| location.into())
     }
 
     pub fn font_ref(&self) -> Result<FontRef<'_>> {
@@ -123,7 +150,11 @@ impl FaceShaper {
         let face = harfrust::FontRef::from_index(&self.data, self.index)
             .map_err(|error| error.to_string())?;
         let data = harfrust::ShaperData::new(&face);
-        let shaper = data.shaper(&face).build();
+        let instance = self
+            .instance
+            .as_ref()
+            .map(|(i, _)| harfrust::ShaperInstance::from_named_instance(&face, *i));
+        let shaper = data.shaper(&face).instance(instance.as_ref()).build();
         // libass asks FreeType for a `REAL_DIM` size, which scales the ascender-minus-descender
         // span to the requested *font size*. `set_font_metrics` has already replaced that span
         // with the OS/2 win pair. With hinting disabled in libass's settings it then shapes at a
@@ -199,7 +230,7 @@ impl FaceShaper {
         };
         outline
             .draw(
-                DrawSettings::unhinted(Size::new(em as f32), LocationRef::default()),
+                DrawSettings::unhinted(Size::new(em as f32), self.location()),
                 &mut pen,
             )
             .map_err(|error| error.to_string())?;
@@ -228,7 +259,7 @@ impl FaceShaper {
         let mut pen = PathPen::default();
         outline
             .draw(
-                DrawSettings::unhinted(Size::new(em as f32), LocationRef::default()),
+                DrawSettings::unhinted(Size::new(em as f32), self.location()),
                 &mut pen,
             )
             .map_err(|error| error.to_string())?;

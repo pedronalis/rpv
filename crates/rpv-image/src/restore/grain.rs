@@ -262,19 +262,24 @@ struct Estimate {
     luma: f64,
     sigma: f64,
 }
-fn estimate(patches: Vec<Patch>) -> Estimate {
+/// Per brightness bin, the smoothest half of the patches that are smooth enough to be
+/// texture rather than picture. Shared by the grain model and the flat-area floor.
+fn select(patches: Vec<Patch>) -> [Vec<Patch>; 8] {
     let mut bins: [Vec<Patch>; 8] = std::array::from_fn(|_| Vec::new());
     for p in patches {
         bins[(p.mean as usize / 32).min(7)].push(p);
     }
-    let mut patches = Vec::new();
     // Brightness-local selection preserves grain in bright areas of animation
     // even when a dark digital fill is perfectly smooth.
-    for mut bin in bins {
+    for bin in &mut bins {
         bin.sort_by(|a, b| a.smooth.total_cmp(&b.smooth));
         bin.truncate((bin.len() / 2).max(1));
-        patches.extend(bin.into_iter().filter(|p| p.smooth <= 4.0));
+        bin.retain(|p| p.smooth <= 4.0);
     }
+    bins
+}
+fn estimate(patches: Vec<Patch>) -> Estimate {
+    let patches: Vec<Patch> = select(patches).into_iter().flatten().collect();
     let mut a = [[0.0; 6]; 5];
     for p in &patches {
         for y in 1..16 {
@@ -447,6 +452,47 @@ pub fn measure(frames: &[Frame<'_>]) -> Result<Model> {
         }
     }
     Ok(g)
+}
+
+/// The file's own fine texture in flat areas, per brightness bin of 32 eight-bit codes: the
+/// median standard deviation of the detrended 16x16 luma residual over the patches `measure`
+/// would use for luma. A bin with fewer than three patches takes the nearest measured bin
+/// (the lower one on a tie); with no measured bin every value is zero.
+pub fn floor(frames: &[Frame<'_>]) -> Result<[f64; 8]> {
+    validate_frames(frames)?;
+    let best = frames
+        .iter()
+        .filter_map(|f| f.quantizer_step)
+        .min_by(f64::total_cmp);
+    let mut samples = Vec::new();
+    for f in frames {
+        if best.is_some_and(|b| f.quantizer_step.is_none_or(|q| q > b * 1.25)) {
+            continue;
+        }
+        samples.extend(patches(
+            f.planes[0],
+            f64::from(1_u32 << (f.depth - 8)),
+            None,
+        ));
+    }
+    let sigmas: [Vec<f64>; 8] = select(samples).map(|bin| {
+        bin.iter()
+            .map(|p| (p.residual.iter().map(|v| v * v).sum::<f64>() / 256.0).sqrt())
+            .collect()
+    });
+    let measured: [Option<f64>; 8] = std::array::from_fn(|i| {
+        let mut v = sigmas[i].clone();
+        v.sort_by(f64::total_cmp);
+        let n = v.len();
+        (n >= 3).then(|| (v[(n - 1) / 2] + v[n / 2]) / 2.0)
+    });
+    Ok(std::array::from_fn(|i| {
+        (0..8)
+            .filter(|&k| measured[k].is_some())
+            .min_by_key(|&k| (k.abs_diff(i), k))
+            .and_then(|k| measured[k])
+            .unwrap_or(0.0)
+    }))
 }
 
 /// Restore only the estimated missing amplitude. Remaining = measured*(1-loss).

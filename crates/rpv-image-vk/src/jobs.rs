@@ -212,6 +212,7 @@ impl Job {
         let count = input.len();
         let (kr, kb) = match source.matrix {
             1 => (0.2126, 0.0722),
+            7 => (0.212, 0.087),
             9 => (0.2627, 0.0593),
             _ => (0.299, 0.114),
         };

@@ -36,62 +36,108 @@ pub fn chroma_guided(
         return Err(Error::Invalid("guided chroma code"));
     }
     let polar = Polar::default();
-    let cw = w.div_ceil(2);
-    let ch = h.div_ceil(2);
     let sigma = 4.0 * f64::from(1u32 << (depth - 8));
     let mut out = Vec::with_capacity(guide.len());
     for y in 0..h {
         for x in 0..w {
-            let center = [
-                (f64::from(x) - offset[0]) * 0.5,
-                (f64::from(y) - offset[1]) * 0.5,
-            ];
-            let base = center.map(|v| v.floor() as i32);
-            let mut values = [0.0; 16];
-            let mut spatial = [0.0; 16];
-            let mut ranges = [1.0; 16];
-            let target = guide[(y * w + x) as usize];
-            for j in 0..4 {
-                for i in 0..4 {
-                    let index = (j * 4 + i) as usize;
-                    let dx = f64::from(base[0] + i - 1) - center[0];
-                    let dy = f64::from(base[1] + j - 1) - center[1];
-                    spatial[index] = polar.weight(dx * dx + dy * dy);
-                    let sx = (base[0] + i - 1).clamp(0, cw as i32 - 1) as u32;
-                    let sy = (base[1] + j - 1).clamp(0, ch as i32 - 1) as u32;
-                    values[index] = chroma[(sy * cw + sx) as usize];
-                    let luma = luma_at(
-                        guide,
-                        extent,
-                        [f64::from(2 * sx) + offset[0], f64::from(2 * sy) + offset[1]],
-                    );
-                    let distance = (target - luma) / sigma;
-                    ranges[index] = 1.0 / (1.0 + distance * distance);
-                }
-            }
-            let legacy = polar.sample(chroma, [cw, ch], center, 1.0)?;
-            let (mut weights, bounded) = convex_weights(&values, &spatial, legacy);
-            let reference = values[5];
-            let mut sum = 0.0;
-            let mut total = 0.0;
-            for k in 0..16 {
-                weights[k] *= ranges[k];
-                sum += weights[k] * (values[k] - reference);
-                total += weights[k];
-            }
-            // Preserve the old value exactly on a constant guide, including
-            // chroma-only edges. It has the convex representation above.
-            out.push(if ranges.iter().all(|v| *v == 1.0) {
-                bounded
-            } else {
-                (reference + sum / total).clamp(
-                    values.iter().copied().fold(f64::INFINITY, f64::min),
-                    values.iter().copied().fold(f64::NEG_INFINITY, f64::max),
-                )
-            });
+            out.push(guided_value(
+                chroma,
+                guide,
+                extent,
+                offset,
+                &polar,
+                sigma,
+                [f64::from(x), f64::from(y)],
+                guide[(y * w + x) as usize],
+            )?);
         }
     }
     Ok(out)
+}
+
+/// The same reconstruction at a fractional luma position `pos` (source luma pixels) with an
+/// explicit guide value `target` there. The edge-directed 2x stage calls it with the enlarged
+/// luma as the target; at an integer position with the source luma it is `chroma_guided`.
+pub fn chroma_guided_at(
+    chroma: &[f64],
+    guide: &[f64],
+    extent: [u32; 2],
+    location: ChromaLocation,
+    depth: u8,
+    pos: [f64; 2],
+    target: f64,
+) -> Result<f64> {
+    let offset = location.offset([1, 1])?;
+    let sigma = 4.0 * f64::from(1u32 << (depth - 8));
+    guided_value(
+        chroma,
+        guide,
+        extent,
+        offset,
+        &Polar::default(),
+        sigma,
+        pos,
+        target,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn guided_value(
+    chroma: &[f64],
+    guide: &[f64],
+    extent: [u32; 2],
+    offset: [f64; 2],
+    polar: &Polar,
+    sigma: f64,
+    pos: [f64; 2],
+    target: f64,
+) -> Result<f64> {
+    let [w, h] = extent;
+    let cw = w.div_ceil(2);
+    let ch = h.div_ceil(2);
+    let center = [(pos[0] - offset[0]) * 0.5, (pos[1] - offset[1]) * 0.5];
+    let base = center.map(|v| v.floor() as i32);
+    let mut values = [0.0; 16];
+    let mut spatial = [0.0; 16];
+    let mut ranges = [1.0; 16];
+    for j in 0..4 {
+        for i in 0..4 {
+            let index = (j * 4 + i) as usize;
+            let dx = f64::from(base[0] + i - 1) - center[0];
+            let dy = f64::from(base[1] + j - 1) - center[1];
+            spatial[index] = polar.weight(dx * dx + dy * dy);
+            let sx = (base[0] + i - 1).clamp(0, cw as i32 - 1) as u32;
+            let sy = (base[1] + j - 1).clamp(0, ch as i32 - 1) as u32;
+            values[index] = chroma[(sy * cw + sx) as usize];
+            let luma = luma_at(
+                guide,
+                extent,
+                [f64::from(2 * sx) + offset[0], f64::from(2 * sy) + offset[1]],
+            );
+            let distance = (target - luma) / sigma;
+            ranges[index] = 1.0 / (1.0 + distance * distance);
+        }
+    }
+    let legacy = polar.sample(chroma, [cw, ch], center, 1.0)?;
+    let (mut weights, bounded) = convex_weights(&values, &spatial, legacy);
+    let reference = values[5];
+    let mut sum = 0.0;
+    let mut total = 0.0;
+    for k in 0..16 {
+        weights[k] *= ranges[k];
+        sum += weights[k] * (values[k] - reference);
+        total += weights[k];
+    }
+    // Preserve the old value exactly on a constant guide, including
+    // chroma-only edges. It has the convex representation above.
+    Ok(if ranges.iter().all(|v| *v == 1.0) {
+        bounded
+    } else {
+        (reference + sum / total).clamp(
+            values.iter().copied().fold(f64::INFINITY, f64::min),
+            values.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+        )
+    })
 }
 
 // The positive-lobe mean and a support extreme bracket the bounded polar

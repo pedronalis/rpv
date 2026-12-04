@@ -4,8 +4,8 @@ use rpv_core::AudioFrame;
 use rpv_resample::Resampler;
 use std::{
     collections::VecDeque,
-    sync::{Arc, Mutex},
-    time::Instant,
+    sync::{Arc, Condvar, Mutex, mpsc},
+    time::{Duration, Instant},
 };
 
 struct State {
@@ -18,20 +18,269 @@ struct State {
     at_anchor: f64,
     latency: f64,
     paused: bool,
+    stopping: bool,
     volume: f32,
     muted: bool,
     initialized: bool,
     eof: bool,
     /// Bumped by every reset, so the decoder side drops converter state from before a seek.
     generation: u64,
+    /// Output callbacks so far, for the watchdog that notices a stream gone silent.
+    fills: u64,
 }
 pub struct Audio {
     state: Arc<Mutex<State>>,
-    _stream: Option<cpal::Stream>,
+    wake: Arc<Condvar>,
+    _output: Option<Output>,
     pub rate: u32,
     pub channels: u16,
     pub simulated: bool,
     converter: Converter,
+}
+
+/// Owns the output stream on its own thread and opens it again when it stops calling back. A cpal
+/// ALSA stream whose poll returns POLLERR reports that in a loop, and one the sound server drops
+/// just goes quiet; neither ever plays again, which froze the clock and with it the picture.
+struct Output {
+    state: Arc<Mutex<State>>,
+    wake: Arc<Condvar>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+/// How long a stream that has played may go without a callback before it counts as broken; it
+/// calls back about every 10 ms, paused or not.
+const STALLED: Duration = Duration::from_secs(1);
+/// A new stream gets this many [`STALLED`] spans for its first callback: a sink waking up is slow.
+const FIRST_CALLBACK_SPANS: u32 = 5;
+/// Release the PipeWire/ALSA output stream after staying paused this long so pause keeps zero
+/// audio callbacks and zero `POLLERR` retries while quick Space toggles stay instant.
+const PAUSE_RELEASE: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OutputAction {
+    Keep,
+    Release,
+    Reopen,
+}
+
+fn pause_action(
+    has_stream: bool,
+    paused: bool,
+    paused_since: &mut Option<Instant>,
+    now: Instant,
+) -> OutputAction {
+    if paused {
+        let since = *paused_since.get_or_insert(now);
+        if has_stream && now.saturating_duration_since(since) >= PAUSE_RELEASE {
+            OutputAction::Release
+        } else {
+            OutputAction::Keep
+        }
+    } else {
+        *paused_since = None;
+        if has_stream {
+            OutputAction::Keep
+        } else {
+            OutputAction::Reopen
+        }
+    }
+}
+
+fn reopen_stream(
+    config: &cpal::StreamConfig,
+    format: cpal::SampleFormat,
+    state: &Arc<Mutex<State>>,
+    wake: &Condvar,
+) -> Option<cpal::Stream> {
+    // shortcut: the same rate and layout keep the samples already converted valid, which PipeWire's
+    // default device always takes; a device that refuses them keeps failing until the file is
+    // reopened.
+    let mut failed = false;
+    loop {
+        match start(config, format, state) {
+            Ok(stream) => return Some(stream),
+            Err(e) if !failed => {
+                failed = true;
+                eprintln!("rpv: saída de áudio não reabriu ({e}); tentando de novo");
+            }
+            Err(_) => {}
+        }
+        let s = state.lock().unwrap_or_else(|e| e.into_inner());
+        if s.stopping || s.paused {
+            return None;
+        }
+        let (ns, _) = wake
+            .wait_timeout(s, Duration::from_millis(500))
+            .unwrap_or_else(|e| e.into_inner());
+        if ns.stopping || ns.paused {
+            return None;
+        }
+    }
+}
+
+impl Output {
+    fn open(
+        state: Arc<Mutex<State>>,
+        wake: Arc<Condvar>,
+    ) -> Result<(Self, u32, u16), Box<dyn std::error::Error>> {
+        let (ready, opened) = mpsc::channel();
+        let thread_state = state.clone();
+        let thread_wake = wake.clone();
+        let thread = std::thread::Builder::new()
+            .name("rpv-audio".into())
+            .spawn(move || {
+                let first = cpal::default_host()
+                    .default_output_device()
+                    .ok_or_else(|| "no default output".to_string())
+                    .and_then(|d| d.default_output_config().map_err(|e| e.to_string()));
+                let supported = match first {
+                    Ok(supported) => supported,
+                    Err(e) => return drop(ready.send(Err(e))),
+                };
+                let format = supported.sample_format();
+                let config: cpal::StreamConfig = supported.into();
+                let mut stream = match start(&config, format, &thread_state) {
+                    Ok(stream) => Some(stream),
+                    Err(e) => return drop(ready.send(Err(e))),
+                };
+                let _ = ready.send(Ok((config.sample_rate, config.channels)));
+                let fills = || thread_state.lock().unwrap_or_else(|e| e.into_inner()).fills;
+                let mut seen = fills();
+                let mut played = false;
+                let mut silent = 0;
+                let mut paused_since: Option<Instant> = None;
+                loop {
+                    let (is_paused, now_fills) = {
+                        let mut s = thread_state.lock().unwrap_or_else(|e| e.into_inner());
+                        while !s.stopping && s.paused && stream.is_none() {
+                            s = thread_wake.wait(s).unwrap_or_else(|e| e.into_inner());
+                        }
+                        if s.stopping {
+                            return;
+                        }
+                        let wait_for = if s.paused {
+                            let since = *paused_since.get_or_insert_with(Instant::now);
+                            PAUSE_RELEASE
+                                .saturating_sub(since.elapsed())
+                                .min(STALLED)
+                        } else if stream.is_some() {
+                            paused_since = None;
+                            STALLED
+                        } else {
+                            Duration::ZERO
+                        };
+                        if !wait_for.is_zero() {
+                            let (ns, _) = thread_wake
+                                .wait_timeout(s, wait_for)
+                                .unwrap_or_else(|e| e.into_inner());
+                            s = ns;
+                        }
+                        if s.stopping {
+                            return;
+                        }
+                        (s.paused, s.fills)
+                    };
+                    match pause_action(stream.is_some(), is_paused, &mut paused_since, Instant::now())
+                    {
+                        OutputAction::Release => {
+                            stream = None;
+                            continue;
+                        }
+                        OutputAction::Reopen => {
+                            stream = reopen_stream(&config, format, &thread_state, &thread_wake);
+                            if stream.is_some() {
+                                (seen, played, silent) = (fills(), false, 0);
+                            }
+                            continue;
+                        }
+                        OutputAction::Keep if is_paused => continue,
+                        OutputAction::Keep => {}
+                    }
+                    if now_fills != seen {
+                        (seen, played, silent) = (now_fills, true, 0);
+                        continue;
+                    }
+                    silent += 1;
+                    if silent < if played { 1 } else { FIRST_CALLBACK_SPANS } {
+                        continue;
+                    }
+                    eprintln!("rpv: saída de áudio parada; reabrindo");
+                    drop(stream.take());
+                    stream = reopen_stream(&config, format, &thread_state, &thread_wake);
+                    if stream.is_some() {
+                        eprintln!("rpv: saída de áudio reaberta");
+                        (seen, played, silent) = (fills(), false, 0);
+                    }
+                }
+            })?;
+        let (rate, channels) = opened.recv()??;
+        let output = Self {
+            state,
+            wake,
+            thread: Some(thread),
+        };
+        Ok((output, rate, channels))
+    }
+}
+impl Drop for Output {
+    fn drop(&mut self) {
+        {
+            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            s.stopping = true;
+        }
+        self.wake.notify_all();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+/// Builds and starts a stream on the current default device.
+fn start(
+    config: &cpal::StreamConfig,
+    format: cpal::SampleFormat,
+    state: &Arc<Mutex<State>>,
+) -> Result<cpal::Stream, String> {
+    let device = cpal::default_host()
+        .default_output_device()
+        .ok_or("no default output")?;
+    let rate = config.sample_rate;
+    let channels = config.channels;
+    // A broken ALSA stream repeats its error in a tight loop until the watchdog replaces it.
+    let mut reported = false;
+    let error = move |e: cpal::StreamError| {
+        let underrun = matches!(e, cpal::StreamError::BufferUnderrun);
+        if underrun || !reported {
+            reported |= !underrun;
+            eprintln!("rpv: erro de áudio: {e}");
+        }
+    };
+    macro_rules! stream {
+        ($ty:ty) => {{
+            let shared = state.clone();
+            device.build_output_stream(
+                config,
+                move |data: &mut [$ty], info: &cpal::OutputCallbackInfo| {
+                    let mut state = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    let latency = info
+                        .timestamp()
+                        .playback
+                        .duration_since(&info.timestamp().callback)
+                        .map_or(0.0, |d| d.as_secs_f64());
+                    fill(data, &mut state, rate, channels, latency);
+                },
+                error,
+                None,
+            )
+        }};
+    }
+    let stream = match format {
+        cpal::SampleFormat::F32 => stream!(f32),
+        cpal::SampleFormat::I16 => stream!(i16),
+        cpal::SampleFormat::U16 => stream!(u16),
+        other => return Err(format!("unsupported device format {other}")),
+    }
+    .map_err(|e| e.to_string())?;
+    stream.play().map_err(|e| e.to_string())?;
+    Ok(stream)
 }
 
 /// Converts decoded audio to the device layout and rate on the decoder thread, outside the lock
@@ -189,13 +438,16 @@ impl Audio {
                 at_anchor: 0.0,
                 latency: 0.0,
                 paused: false,
+                stopping: false,
                 volume: 1.0,
                 muted: false,
                 initialized: false,
                 eof: false,
                 generation: 0,
+                fills: 0,
             })),
-            _stream: None,
+            wake: Arc::new(Condvar::new()),
+            _output: None,
             rate: 48000,
             channels: 2,
             simulated: true,
@@ -207,43 +459,10 @@ impl Audio {
         this
     }
     fn open(&mut self) -> Result<(), Box<dyn std::error::Error>> {
-        let device = cpal::default_host()
-            .default_output_device()
-            .ok_or("no default output")?;
-        let supported = device.default_output_config()?;
-        let config: cpal::StreamConfig = supported.clone().into();
-        self.rate = config.sample_rate;
-        self.channels = config.channels;
-        let shared = self.state.clone();
-        let rate = self.rate;
-        let channels = self.channels;
-        let error = |e| eprintln!("rpv: erro de áudio: {e}");
-        macro_rules! stream {
-            ($ty:ty) => {
-                device.build_output_stream(
-                    &config,
-                    move |data: &mut [$ty], info: &cpal::OutputCallbackInfo| {
-                        let mut state = shared.lock().unwrap_or_else(|e| e.into_inner());
-                        let latency = info
-                            .timestamp()
-                            .playback
-                            .duration_since(&info.timestamp().callback)
-                            .map_or(0.0, |d| d.as_secs_f64());
-                        fill(data, &mut state, rate, channels, latency);
-                    },
-                    error,
-                    None,
-                )?
-            };
-        }
-        let stream = match supported.sample_format() {
-            cpal::SampleFormat::F32 => stream!(f32),
-            cpal::SampleFormat::I16 => stream!(i16),
-            cpal::SampleFormat::U16 => stream!(u16),
-            other => return Err(format!("unsupported device format {other}").into()),
-        };
-        stream.play()?;
-        self._stream = Some(stream);
+        let (output, rate, channels) = Output::open(self.state.clone(), self.wake.clone())?;
+        self.rate = rate;
+        self.channels = channels;
+        self._output = Some(output);
         self.simulated = false;
         Ok(())
     }
@@ -369,6 +588,7 @@ impl Audio {
     pub fn control(&self) -> AudioControl {
         AudioControl {
             state: self.state.clone(),
+            wake: self.wake.clone(),
             rate: self.rate,
             simulated: self.simulated,
         }
@@ -378,6 +598,9 @@ impl Audio {
     }
     pub fn reset(&mut self, time: f64) {
         self.control().reset(time);
+    }
+    pub fn paused(&self) -> bool {
+        self.control().paused()
     }
     pub fn pause(&mut self, paused: bool) {
         self.control().pause(paused);
@@ -429,6 +652,7 @@ fn fill<T: cpal::SizedSample + cpal::FromSample<f32>>(
     channels: u16,
     latency: f64,
 ) {
+    s.fills += 1;
     s.latency = latency;
     if s.paused || (s.eof && s.samples.is_empty()) {
         for out in data {
@@ -476,6 +700,63 @@ fn fill<T: cpal::SizedSample + cpal::FromSample<f32>>(
             }
         }
         s.played += 1;
+    }
+}
+
+/// Needs a sound server: cuts this process's own stream with `pw-cli` and expects the output to
+/// come back. Silent, since nothing is queued. Run it through the CPU guard:
+/// `python3 scripts/cpu-proof-guard.py --heavy -- cargo test -p rpv --lib -- --ignored reopens`.
+#[cfg(test)]
+#[test]
+#[ignore]
+fn output_reopens_after_the_sound_server_drops_it() {
+    let audio = Audio::new(false);
+    assert!(!audio.simulated, "no sound server");
+    let played = || audio.state.lock().unwrap().played;
+    let advances = || {
+        let before = played();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        played() > before
+    };
+    let cut = |kind: &str| {
+        let dump = std::process::Command::new("pw-dump")
+            .output()
+            .unwrap()
+            .stdout;
+        let objects: Vec<serde_json::Value> = serde_json::from_slice(&dump).unwrap();
+        let pid = serde_json::Value::from(std::process::id());
+        let typed = |t: &'static str| {
+            objects
+                .iter()
+                .filter(move |o| o["type"].as_str().is_some_and(|k| k.ends_with(t)))
+        };
+        let clients: Vec<_> = typed("Client")
+            .filter(|o| o["info"]["props"]["application.process.id"] == pid)
+            .map(|o| o["id"].clone())
+            .collect();
+        // The live stream's node, and the client that owns it.
+        let node = typed("Node")
+            .find(|o| clients.contains(&o["info"]["props"]["client.id"]))
+            .unwrap_or_else(|| panic!("no stream of this process"));
+        let id = match kind {
+            "Node" => node["id"].to_string(),
+            _ => node["info"]["props"]["client.id"].to_string(),
+        };
+        std::process::Command::new("pw-cli")
+            .args(["destroy", &id])
+            .output()
+            .unwrap();
+    };
+    assert!(advances());
+    for kind in ["Node", "Client"] {
+        cut(kind);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(!advances(), "cutting the {kind} did not stop the output");
+        std::thread::sleep(STALLED * 3);
+        assert!(
+            advances(),
+            "the output did not come back after its {kind} was cut"
+        );
     }
 }
 
@@ -547,6 +828,21 @@ mod pacing_regressions {
         assert_eq!(s.played, 480);
     }
     #[test]
+    fn a_paused_output_holds_the_clock_where_a_reset_put_it() {
+        let mut a = Audio::new(true);
+        a.simulated = false;
+        a.pause(true);
+        a.reset(16.9);
+        let mut out = [0f32; 960];
+        for _ in 0..100 {
+            fill(&mut out, &mut a.state.lock().unwrap(), 48000, 2, 0.0);
+        }
+        assert_eq!(a.clock(), 16.9);
+        a.pause(false);
+        fill(&mut out, &mut a.state.lock().unwrap(), 48000, 2, 0.0);
+        assert!((a.clock() - 16.9).abs() < 0.02);
+    }
+    #[test]
     fn conversion_preserves_fractional_frames_between_aac_blocks() {
         let mut a = Audio::new(true);
         a.simulated = false;
@@ -615,6 +911,7 @@ mod delayed_audio_test {
 #[derive(Clone)]
 pub struct AudioControl {
     state: Arc<Mutex<State>>,
+    wake: Arc<Condvar>,
     rate: u32,
     simulated: bool,
 }
@@ -644,6 +941,40 @@ mod shared_reset_test {
         assert!(!after_reset.is_empty());
         assert_eq!(after_reset, fresh.state.lock().unwrap().samples);
     }
+    #[test]
+    fn pause_releases_stream_after_threshold_and_reopens_on_resume() {
+        let t0 = Instant::now();
+        let mut since = None;
+        // Brief pause keeps the stream open.
+        assert_eq!(pause_action(true, true, &mut since, t0), OutputAction::Keep);
+        assert_eq!(
+            pause_action(true, true, &mut since, t0 + Duration::from_millis(1500)),
+            OutputAction::Keep
+        );
+        // Quick unpause clears timer and never releases.
+        assert_eq!(
+            pause_action(true, false, &mut since, t0 + Duration::from_millis(1800)),
+            OutputAction::Keep
+        );
+        assert!(since.is_none());
+
+        // Long pause past PAUSE_RELEASE releases stream, then stays idle until unpaused.
+        assert_eq!(pause_action(true, true, &mut since, t0), OutputAction::Keep);
+        assert_eq!(
+            pause_action(true, true, &mut since, t0 + PAUSE_RELEASE),
+            OutputAction::Release
+        );
+        assert_eq!(
+            pause_action(false, true, &mut since, t0 + PAUSE_RELEASE + Duration::from_secs(10)),
+            OutputAction::Keep
+        );
+        // Unpausing with no stream triggers immediate reopen.
+        assert_eq!(
+            pause_action(false, false, &mut since, t0 + PAUSE_RELEASE + Duration::from_secs(11)),
+            OutputAction::Reopen
+        );
+        assert!(since.is_none());
+    }
 }
 impl AudioControl {
     pub fn clock(&self) -> f64 {
@@ -664,33 +995,42 @@ impl AudioControl {
             }
         }
     }
+    pub fn paused(&self) -> bool {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).paused
+    }
     pub fn pause(&mut self, paused: bool) {
         let clock = self.clock();
-        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        s.at_anchor = clock;
-        s.anchor = Instant::now();
-        s.paused = paused;
+        {
+            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            s.at_anchor = clock;
+            s.anchor = Instant::now();
+            s.paused = paused;
+        }
+        self.wake.notify_all();
     }
     /// Unpauses so that the clock reaches its current position only once the frames already queued
     /// on the swapchain, which still show the paused image, are on screen.
     pub fn resume_after(&mut self, until_visible: f64) {
         let clock = self.clock();
-        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        // Real output already delays the first sample by its latency; only the remainder is padded.
-        let latency = if self.simulated { 0.0 } else { s.latency };
-        let samples = ((until_visible - latency).max(0.0) * self.rate as f64).round() as i64;
-        let shift = samples as f64 / self.rate as f64;
-        // The timeline starts `shift` earlier, so the output plays that much silence first.
-        s.start -= shift;
-        for block in &mut s.blocks {
-            block.0 += samples;
+        {
+            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            // Real output already delays the first sample by its latency; only the remainder is padded.
+            let latency = if self.simulated { 0.0 } else { s.latency };
+            let samples = ((until_visible - latency).max(0.0) * self.rate as f64).round() as i64;
+            let shift = samples as f64 / self.rate as f64;
+            // The timeline starts `shift` earlier, so the output plays that much silence first.
+            s.start -= shift;
+            for block in &mut s.blocks {
+                block.0 += samples;
+            }
+            if let Some(end) = &mut s.queued_end {
+                *end += samples;
+            }
+            s.at_anchor = clock - shift;
+            s.anchor = Instant::now();
+            s.paused = false;
         }
-        if let Some(end) = &mut s.queued_end {
-            *end += samples;
-        }
-        s.at_anchor = clock - shift;
-        s.anchor = Instant::now();
-        s.paused = false;
+        self.wake.notify_all();
     }
     pub fn volume(&mut self, delta: f32) {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());

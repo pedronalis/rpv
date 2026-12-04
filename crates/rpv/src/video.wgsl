@@ -1,9 +1,10 @@
-struct Params { width: u32, height: u32, cw: u32, ch: u32, depth: u32, full: u32, matrix: u32, packed: u32, crop_x: u32, crop_y: u32, top: u32, reserved: u32 }
+struct Params { width: u32, height: u32, cw: u32, ch: u32, depth: u32, full: u32, matrix: u32, packed: u32, crop_x: u32, crop_y: u32, top: u32, reserved: u32, out_w: u32, out_h: u32, shift_x: f32, shift_y: f32 }
 var<immediate> p: Params;
 @group(0) @binding(0) var y_plane: texture_2d<f32>;
 @group(0) @binding(1) var u_plane: texture_2d<f32>;
 @group(0) @binding(2) var v_plane: texture_2d<f32>;
 @group(0) @binding(3) var<storage, read_write> pixels: array<u32>;
+@group(0) @binding(4) var<storage, read_write> scaled_pixels: array<u32>;
 fn chroma(pos: vec2<u32>) -> vec2<f32> {
     let at = min(pos * vec2(p.cw,p.ch) / vec2(p.width,p.height),vec2(p.cw-1u,p.ch-1u)) + vec2(p.crop_x/2u,p.crop_y/2u);
     let scale = select(65535.0,255.0,p.depth==8u);
@@ -30,4 +31,21 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     var rgb = clamp(vec3(y + 2.0*(1.0-kr)*v, y - 2.0*kb*(1.0-kb)/kg*u - 2.0*kr*(1.0-kr)/kg*v, y + 2.0*(1.0-kb)*u), vec3(0.0), vec3(1.0));
     let c = vec3<u32>(round(rgb * 255.0));
     pixels[at] = c.b | (c.g << 8u) | (c.r << 16u) | 0xff000000u;
+}
+fn texel(at: vec2<i32>) -> vec4<f32> { return unpack4x8unorm(pixels[u32(at.y) * p.width + u32(at.x)]); }
+// The picture at the display rectangle `out`, sampled `shift` source pixels away (the camera
+// lock): the blit's bilinear filter, edges repeated.
+@compute @workgroup_size(8, 8)
+fn scaled(@builtin(global_invocation_id) id: vec3<u32>) {
+    if id.x >= p.out_w || id.y >= p.out_h { return; }
+    let size = vec2(f32(p.width), f32(p.height));
+    let at = (vec2<f32>(id.xy) + 0.5) * size / vec2(f32(p.out_w), f32(p.out_h)) - 0.5 + vec2(p.shift_x, p.shift_y);
+    let base = floor(at);
+    let f = at - base;
+    let last = vec2<i32>(i32(p.width) - 1, i32(p.height) - 1);
+    let a = clamp(vec2<i32>(base), vec2(0), last);
+    let b = clamp(vec2<i32>(base) + 1, vec2(0), last);
+    let top = mix(texel(a), texel(vec2(b.x, a.y)), f.x);
+    let bottom = mix(texel(vec2(a.x, b.y)), texel(b), f.x);
+    scaled_pixels[id.y * p.out_w + id.x] = pack4x8unorm(mix(top, bottom, f.y));
 }

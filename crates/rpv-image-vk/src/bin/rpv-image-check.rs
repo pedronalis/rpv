@@ -228,7 +228,7 @@ fn scale(engine: &mut Engine, check: &mut Check) -> Result<()> {
             }
         }
     }
-    for matrix in [0, 1, 5, 6, 9] {
+    for matrix in [0, 1, 5, 6, 7, 9] {
         for depth in [8, 10, 12] {
             for range in [Range::Full, Range::Limited] {
                 let spec = ColorSpec {

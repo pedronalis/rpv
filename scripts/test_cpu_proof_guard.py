@@ -221,6 +221,8 @@ class DesktopPlayerTests(unittest.TestCase):
                 self.assertFalse(guard.desktop_player_active(root/'proc'))
                 (entry/'environ').write_bytes(b'HYPRLAND_INSTANCE_SIGNATURE=real\0')
                 self.assertTrue(guard.desktop_player_active(root/'proc'))
+                with patch.object(guard.real_display,'display_environment',side_effect=guard.real_display.SessionUnknown):
+                    self.assertTrue(guard.desktop_player_active(root/'proc'))
 
 
 class PersistentReceiptTests(unittest.TestCase):

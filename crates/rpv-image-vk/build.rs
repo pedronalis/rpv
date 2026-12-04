@@ -10,7 +10,36 @@ fn compile(source: &str, name: &str) {
     }
 }
 fn compile_one(source: &str, name: &str, fused: bool) {
-    let module = naga::front::wgsl::parse_str(source).unwrap();
+    let mut module = naga::front::wgsl::parse_str(source).unwrap();
+    // The network's own stages (built after the first picture) keep their whole module: pruning
+    // them moves the driver's float contraction, up to 2 levels in a few hundred pixels.
+    let direct_encode_2x = name.starts_with("production-neural-convert-encode-");
+    let network = (name.contains("neural") && !direct_encode_2x)
+        || name.starts_with("production-pass-15")
+        || name.starts_with("production-pass-16");
+    let pruned = [
+        "production-convert-",
+        "production-pass-",
+        "production-encode-",
+        "production-edge-convert-",
+        "production-neural-convert-encode-",
+    ]
+    .iter()
+    .any(|p| name.starts_with(p))
+        && !network;
+    if pruned {
+        shader_source::without_dead_branches(&mut module);
+    }
+    // Only a pruned stage may be left without the precise helpers (its live pass calls none).
+    let wide = module
+        .functions
+        .iter()
+        .any(|(_, f)| f.name.as_deref().is_some_and(|n| n.starts_with("wide_")));
+    let precise = name.starts_with("production") || name.starts_with("kernels");
+    assert!(
+        wide || pruned || !precise,
+        "{name} lost its precise helpers"
+    );
     let info = naga::valid::Validator::new(
         naga::valid::ValidationFlags::all(),
         naga::valid::Capabilities::all(),
@@ -31,7 +60,7 @@ fn compile_one(source: &str, name: &str, fused: bool) {
     )
     .unwrap();
     let words = shader_source::workgroup_layout(&words);
-    let words = if name.starts_with("production") || name.starts_with("kernels") {
+    let words = if precise && wide {
         shader_source::precise_pairs(&words)
     } else {
         words
@@ -42,11 +71,13 @@ fn compile_one(source: &str, name: &str, fused: bool) {
         words
     };
     let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-    std::fs::write(
-        std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join(format!("{name}.spv")),
-        bytes,
-    )
-    .unwrap();
+    let out_dir = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    if name.starts_with("production-legacy-restore-oracle") {
+        std::fs::write(out_dir.join(format!("{name}.spv")), bytes).unwrap();
+    } else {
+        let compressed = miniz_oxide::deflate::compress_to_vec(&bytes, 7);
+        std::fs::write(out_dir.join(format!("{name}.spv.z")), compressed).unwrap();
+    }
 }
 
 fn main() {
@@ -85,15 +116,62 @@ fn main() {
         compile(&production.replace("FORMAT", format), name);
     }
     for transfer in [1, 4, 5, 6, 8, 13, 14, 15, 16, 18] {
-        compile(
-            &shader_source::specialized(&production, 0, transfer).replace("FORMAT", "rgba32float"),
-            &format!("production-convert-{transfer}"),
-        );
+        let source =
+            shader_source::specialized(&production, 0, transfer).replace("FORMAT", "rgba32float");
+        for (name, guided) in [("plain", false), ("guided", true)] {
+            compile(
+                &shader_source::with_guided_chroma(&source, guided),
+                &format!("production-convert-{name}-{transfer}"),
+            );
+        }
     }
     for mode in [1, 2, 3, 5, 6, 7, 8, 9, 10] {
         compile(
             &shader_source::specialized(&production, mode, 1).replace("FORMAT", "rgba32float"),
             &format!("production-pass-{mode}"),
+        );
+    }
+    println!("cargo:rerun-if-changed=src/denoise.wgsl");
+    let denoise = shader_source::with_denoise(&production);
+    for mode in [11, 12, 17] {
+        compile(
+            &shader_source::specialized(&denoise, mode, 1).replace("FORMAT", "rgba32float"),
+            &format!("production-pass-{mode}"),
+        );
+    }
+    println!("cargo:rerun-if-changed=src/edge.wgsl");
+    let edge = shader_source::with_edge(&production);
+    compile(
+        &shader_source::specialized(&edge, 13, 1).replace("FORMAT", "rgba32float"),
+        "production-pass-13",
+    );
+    // The edge stage serves SDR only.
+    for transfer in [1, 4, 5, 6, 8, 13, 14, 15] {
+        compile(
+            &shader_source::specialized(&edge, 14, transfer).replace("FORMAT", "rgba32float"),
+            &format!("production-edge-convert-{transfer}"),
+        );
+    }
+    println!("cargo:rerun-if-changed=src/neural.wgsl");
+    let neural = shader_source::with_neural(&production);
+    for mode in [15, 16] {
+        compile(
+            &shader_source::specialized(&neural, mode, 1).replace("FORMAT", "rgba32float"),
+            &format!("production-pass-{mode}"),
+        );
+    }
+    println!("cargo:rerun-if-changed=src/neural_upscale.wgsl");
+    let upscale = shader_source::with_neural_upscale(&shader_source::with_neural(&edge));
+    for transfer in [1, 4, 5, 6, 8, 13, 14, 15] {
+        compile(
+            &shader_source::specialized(&upscale, 14, transfer).replace("FORMAT", "rgba32float"),
+            &format!("production-neural-convert-{transfer}"),
+        );
+    }
+    for (depth, format) in [(8, "rgba8unorm"), (16, "rgba16unorm")] {
+        compile(
+            &upscale.replace("dispatch.mode", "19u").replace("FORMAT", format),
+            &format!("production-neural-convert-encode-{depth}"),
         );
     }
     for (depth, format) in [(8, "rgba8unorm"), (16, "rgba16unorm")] {

@@ -349,6 +349,7 @@ fn without_a_cover_the_still_is_black() {
         let mut media = Decoder::open(&path(file)).unwrap();
         let frames = all_frames(&mut media);
         assert_eq!(frames.len(), 1, "{file}");
+        assert_eq!(frames[0].metadata().cleanup_codec, None, "{file}");
         let (width, height, planes) = planes(&frames[0]);
         assert_eq!((width, height), (320, 180), "{file}");
         assert!(planes[0].iter().all(|&y| y == 16), "{file}");
@@ -404,6 +405,12 @@ fn a_video_with_a_cover_still_plays_its_real_video() {
         assert_eq!(frames.len(), 5, "{name}");
         assert!(
             frames.iter().all(|f| (f.width(), f.height()) == (64, 48)),
+            "{name}"
+        );
+        assert!(
+            frames.iter().all(|f| {
+                f.metadata().cleanup_codec == Some(rpv_core::video_metadata::CleanupCodec::H264)
+            }),
             "{name}"
         );
     }

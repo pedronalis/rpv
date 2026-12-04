@@ -423,7 +423,7 @@ impl Decoder {
                 self.downmixed = false;
             }
             let (channels, dep_delay, transform) =
-                (&mut self.channels, &mut self.dep_delay, &self.transform);
+                (&mut self.channels, &mut self.dep_delay, &mut self.transform);
             for ch in 1..=header.channels {
                 let dst = &mut blocks[ch - 1][blk * 256..blk * 256 + 256];
                 let channel = &mut channels[ch];
@@ -2078,7 +2078,7 @@ fn decode_exponents(
     let mut j = 0usize;
     for i in 0..ngrps * 3 {
         prevexp += dexp[i] - 2;
-        if prevexp > 24 {
+        if !(0..=24).contains(&prevexp) {
             return Err(Error::Invalid("ac3: exponent range".into()));
         }
         for _ in 0..group_size {
@@ -2227,4 +2227,24 @@ fn output_order(channel_mode: u8, lfe: bool) -> Vec<usize> {
         _ => &[0],
     };
     map.to_vec()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exponents_outside_0_to_24_are_rejected() {
+        // Groups of three deltas, 7 bits: 0 is -2 each, 62 is 0 each, 124 is +2 each.
+        let run = |code: u8, absexp: i8| {
+            let data = [code << 1, 0, 0, 0];
+            let mut out = [0i8; 8];
+            decode_exponents(&mut Bits::new(&data), 1, 1, absexp, &mut out, 0).map(|()| out)
+        };
+        assert!(run(0, 0).is_err());
+        assert!(run(124, 20).is_err());
+        assert_eq!(run(62, 0).unwrap()[..3], [0, 0, 0]);
+        assert_eq!(run(0, 6).unwrap()[..3], [4, 2, 0]);
+        assert_eq!(run(124, 18).unwrap()[..3], [20, 22, 24]);
+    }
 }

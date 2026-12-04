@@ -124,6 +124,42 @@ sys.exit(g.run(command))
             self.assertIn('Xid', (Path(folder)/'target/GPU-XID-STOP').read_text())
             self.assertIn('Xid', (Path(folder)/'run/XID-ALERT').read_text())
 
+    def test_an_xid_the_owner_released_stays_released_and_anything_else_latches(self):
+        xid='NVRM: Xid (PCI:0000:01:00): 31'
+        cases=[('100 released by the owner\n',dict(__REALTIME_TIMESTAMP='100'),False),   # at the stamp: released
+               ('100 released by the owner\n',dict(__REALTIME_TIMESTAMP='101'),True),    # newer than the release
+               ('100 released by the owner\n',{},True),                                  # record with no time
+               ('not a number\n',dict(__REALTIME_TIMESTAMP='100'),True),                 # unreadable release
+               ('\n',dict(__REALTIME_TIMESTAMP='100'),True),                             # empty release
+               (str(10**18)+'\n',dict(__REALTIME_TIMESTAMP='100'),True),                 # release after now (ns typed)
+               (None,dict(__REALTIME_TIMESTAMP='100'),True)]                             # no release at all
+        for stamp,time_field,faults in cases:
+            with self.subTest(stamp=stamp,time_field=time_field), tempfile.TemporaryDirectory() as folder, patch.object(guard,'ROOT',Path(folder)), patch.object(guard,'LOCK',Path(folder)/'lock'), patch.object(guard,'journal_records',side_effect=[[dict(MESSAGE='boot',__CURSOR='a')],[dict(MESSAGE=xid,__CURSOR='b',**time_field)]]):
+                if stamp is not None:(Path(folder)/'xid-acknowledged').write_text(stamp)
+                watch=guard.KernelWatch()
+                if faults:
+                    with self.assertRaises(guard.GpuFault):watch.check()
+                else:
+                    watch.check()
+                    self.assertEqual(watch.cursor,'b')
+                self.assertEqual((Path(folder)/'target/GPU-XID-STOP').exists(),faults)
+                self.assertEqual((Path(folder)/'run/XID-ALERT').exists(),faults)
+
+    def test_a_released_xid_in_the_boot_journal_lets_a_new_watch_start_and_a_newer_one_in_the_same_read_latches(self):
+        xid='NVRM: Xid (PCI:0000:01:00): 31'
+        old=[dict(MESSAGE='boot',__CURSOR='a'),dict(MESSAGE=xid,__CURSOR='b',__REALTIME_TIMESTAMP='100')]
+        with tempfile.TemporaryDirectory() as folder, patch.object(guard,'ROOT',Path(folder)), patch.object(guard,'LOCK',Path(folder)/'lock'):
+            (Path(folder)/'xid-acknowledged').write_text('100 released by the owner\n')
+            with patch.object(guard,'journal_records',side_effect=[old,[]]):
+                watch=guard.KernelWatch()                              # the whole-boot read of a new watch
+                watch.check()
+                self.assertEqual(watch.cursor,'b')
+            self.assertFalse((Path(folder)/'target/GPU-XID-STOP').exists())
+            with patch.object(guard,'journal_records',side_effect=[old+[dict(MESSAGE=xid,__CURSOR='c',__REALTIME_TIMESTAMP='101')]]):
+                with self.assertRaises(guard.GpuFault):guard.KernelWatch()
+            self.assertTrue((Path(folder)/'target/GPU-XID-STOP').exists())
+            self.assertTrue((Path(folder)/'run/XID-ALERT').exists())
+
     def test_failed_cleanup_publishes_global_stop_before_unlock(self):
         with tempfile.TemporaryDirectory() as folder, patch.object(guard,'ROOT',Path(folder)), patch.object(guard,'LOCK',Path(folder)/'lock'), patch.object(guard,'require_available',return_value=None), patch.object(guard,'KernelWatch'), patch.object(guard.subprocess,'Popen') as spawn, patch.object(guard,'scope_populated',return_value=False), patch.object(guard,'cleanup',side_effect=RuntimeError('scope still populated')):
             spawn.return_value.poll.return_value=0

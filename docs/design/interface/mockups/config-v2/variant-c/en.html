@@ -1,0 +1,152 @@
+<!doctype html>
+<!-- Settings panel, variant C (modes first). Fonts: Newsreader (OFL), Noto Serif CJK SC/JP (OFL); subtitle looks and the font list use installed faces via local(). -->
+<html lang="en"><head><meta charset="utf-8"><title>en</title>
+<link rel="stylesheet" href="../../style.css">
+<style>body{background-image:url(../../../frames/frame-312.jpg)}
+@font-face{font-family:"Newsreader";src:url(../../../../../../crates/rpv/assets/fonts/Newsreader-VF.ttf) format("truetype");font-weight:200 800;font-style:normal;font-display:block}
+@font-face{font-family:"Newsreader";src:url(../../../../../../crates/rpv/assets/fonts/Newsreader-Italic-VF.ttf) format("truetype");font-weight:200 800;font-style:italic;font-display:block}
+@font-face{font-family:"rpv-sub";src:local("Noto Sans Regular"),local("NotoSans-Regular");font-weight:100 900;font-display:block}
+@font-face{font-family:"rpv-sub-ja";src:local("Noto Sans CJK JP Regular"),local("NotoSansCJKjp-Regular");font-weight:400;font-display:block}
+@font-face{font-family:"rpv-sub-ja";src:local("Noto Sans CJK JP Bold"),local("NotoSansCJKjp-Bold");font-weight:700;font-display:block}
+@font-face{font-family:"rpv-sub-sc";src:local("Noto Sans CJK SC Regular"),local("NotoSansCJKsc-Regular");font-weight:400;font-display:block}
+@font-face{font-family:"rpv-sub-sc";src:local("Noto Sans CJK SC Bold"),local("NotoSansCJKsc-Bold");font-weight:700;font-display:block}
+@font-face{font-family:"rpv-copy";src:local("Open Sans Bold"),local("OpenSans-Bold"),local("Lato Bold"),local("Lato-Bold");font-weight:700;font-display:block}
+
+body{font-family:"Newsreader","Noto Serif CJK SC",serif}
+html:lang(ja) body{font-family:"Newsreader","Noto Serif CJK JP",serif}
+[lang="ja"]{font-family:"Newsreader","Noto Serif CJK JP",serif}
+[lang="zh-Hans"]{font-family:"Newsreader","Noto Serif CJK SC",serif}
+.ep .pre{font-size:26px;color:var(--soft);margin-right:-10px;white-space:nowrap}
+
+/* the panel starts at the same height in every capture, so headings never jump between states */
+.cfg{position:absolute;left:180px;right:180px;top:318px;display:grid;
+  grid-template-columns:600px 690px 1fr;column-gap:100px;align-items:start}
+.cfg h2{font-size:36px;font-style:italic;font-weight:400;color:var(--dim);margin:0 0 18px 2px;line-height:1.2}
+.cfg .col > h2:not(:first-child){margin-top:58px}
+
+/* ladder: a track on the left, filled up to the chosen step; every step above it is included.
+   Three states, the same rule in every capture:
+   passed  = soft text, solid small dot on the white track
+   active  = white text, large white dot
+   ahead   = faint text, hollow small ring on a grey track */
+.lad{position:relative;margin:0 0 30px 0}
+.st{position:relative;padding-left:60px;color:rgba(255,255,255,.40)}
+.st .w{display:block;font-size:58px;line-height:84px;font-weight:360;font-variation-settings:"opsz" 72;white-space:nowrap}
+.st::before{content:"";position:absolute;left:16px;width:4px;top:-42px;height:84px;background:var(--track)}
+.st:first-child::before{display:none}
+.st::after{content:"";position:absolute;left:11px;top:35px;width:14px;height:14px;border-radius:50%;box-sizing:border-box;
+  border:2px solid rgba(255,255,255,.42);background:rgba(10,10,14,.9);z-index:1}
+.st.inc{color:var(--soft)}
+.st.inc::before,.st.act::before{background:var(--w)}
+.st.inc::after{background:var(--w);border-color:var(--w)}
+.st.act{color:var(--w)}
+.st.act::after{left:7px;top:31px;width:22px;height:22px;background:var(--w);border:0}
+.st.off{color:rgba(255,255,255,.26)}
+.st.off .w{text-decoration:line-through;text-decoration-thickness:3px;text-decoration-color:rgba(255,255,255,.66)}
+.st.off::before{background:repeating-linear-gradient(180deg,rgba(255,255,255,.26) 0 8px,transparent 8px 16px)}
+.st.off::after{display:none}
+
+/* small choice rows. The dot of the active item sits inline and is lifted by vertical-align,
+   so the text baseline of the active item is the same as its neighbours in every script */
+.kind{display:flex;align-items:baseline;gap:34px;font-size:32px;line-height:1;margin:0 0 6px 0;white-space:nowrap}
+.kind span{color:var(--faint)}
+.kind span.on{color:var(--w)}
+.dot::before,.kind span.on::before,.op .v span.on::before{content:"";display:inline-block;border-radius:50%;background:currentColor;
+  width:var(--d);height:var(--d);margin-right:calc(var(--d) + 2px);vertical-align:var(--dy)}
+.kind{--d:11px;--dy:.06em}
+.op .v{--d:9px;--dy:.07em}
+
+.op{display:flex;flex-wrap:wrap;row-gap:8px;align-items:baseline;justify-content:space-between;column-gap:30px;padding:17px 0;border-top:1px solid rgba(255,255,255,.16)}
+.op .k{font-size:31px;font-weight:400;line-height:1.15;color:var(--dim);white-space:nowrap}
+.op .v{display:flex;align-items:baseline;gap:26px;font-size:27px;white-space:nowrap}
+.op .v span{color:var(--faint)}
+.op .v span.on{color:var(--w)}
+.op .v.ord span{color:var(--dim)}
+.op .v.ord sup{font-size:18px;color:var(--soft);margin-right:6px;position:relative;top:-8px;vertical-align:baseline}
+.op.na .v span,.op.na .v span.on{color:rgba(255,255,255,.24)}
+.op.na .k{color:var(--faint)}
+/* a row whose choices do not fit beside the name wraps them to a second line, flush right */
+.op > .v,.op > .sws{margin-left:auto}
+
+/* a row that opens: its value in white and a thin chevron */
+.op .v .go{color:var(--w)}
+.op .v i.chev{font-style:normal;color:var(--faint);font-size:30px;margin-left:-10px}
+
+/* subtitle looks, as the engine would draw them */
+.look{font-family:"rpv-sub",sans-serif;font-synthesis:none;white-space:nowrap}
+:lang(ja) .look,.look:lang(ja){font-family:"rpv-sub","rpv-sub-ja",sans-serif}
+:lang(zh) .look,.look:lang(zh){font-family:"rpv-sub","rpv-sub-sc",sans-serif}
+span.look.padrao{font-weight:400;color:#fff;text-shadow:2.0px 0.0px 0 #000,-2.0px 0.0px 0 #000,0.0px 2.0px 0 #000,0.0px -2.0px 0 #000,1.4px 1.4px 0 #000,-1.4px 1.4px 0 #000,1.4px -1.4px 0 #000,-1.4px -1.4px 0 #000,0 4px 12px rgba(0,0,0,.55)}
+span.look.caixa{font-weight:400;color:#fff;background:rgba(0,0,0,.78);padding:0 .22em;-webkit-box-decoration-break:clone}
+span.look.amarelo{font-weight:400;color:#ffe23d;text-shadow:2.0px 0.0px 0 #000,-2.0px 0.0px 0 #000,0.0px 2.0px 0 #000,0.0px -2.0px 0 #000,1.4px 1.4px 0 #000,-1.4px 1.4px 0 #000,1.4px -1.4px 0 #000,-1.4px -1.4px 0 #000,0 4px 12px rgba(0,0,0,.55)}
+span.look.anime{font-weight:700;color:#fff1a0;text-shadow:2.0px 0.0px 0 #000,-2.0px 0.0px 0 #000,0.0px 2.0px 0 #000,0.0px -2.0px 0 #000,1.4px 1.4px 0 #000,-1.4px 1.4px 0 #000,1.4px -1.4px 0 #000,-1.4px -1.4px 0 #000,0 4px 12px rgba(0,0,0,.55)}
+span.look.copia{font-family:"rpv-copy","rpv-sub",sans-serif;font-weight:700;color:#F4F1E6;text-shadow:0.055em 0.000em 0 #1B2440,0.051em 0.021em 0 #1B2440,0.039em 0.039em 0 #1B2440,0.021em 0.051em 0 #1B2440,0.000em 0.055em 0 #1B2440,-0.021em 0.051em 0 #1B2440,-0.039em 0.039em 0 #1B2440,-0.051em 0.021em 0 #1B2440,-0.055em 0.000em 0 #1B2440,-0.051em -0.021em 0 #1B2440,-0.039em -0.039em 0 #1B2440,-0.021em -0.051em 0 #1B2440,-0.000em -0.055em 0 #1B2440,0.021em -0.051em 0 #1B2440,0.039em -0.039em 0 #1B2440,0.051em -0.021em 0 #1B2440,0.028em 0.000em 0 #1B2440,0.019em 0.019em 0 #1B2440,0.000em 0.028em 0 #1B2440,-0.019em 0.019em 0 #1B2440,-0.028em 0.000em 0 #1B2440,-0.019em -0.019em 0 #1B2440,-0.000em -0.028em 0 #1B2440,0.019em -0.019em 0 #1B2440,0.100em 0.060em 0 #05060a,0.096em 0.081em 0 #05060a,0.084em 0.099em 0 #05060a,0.066em 0.111em 0 #05060a,0.045em 0.115em 0 #05060a,0.024em 0.111em 0 #05060a,0.006em 0.099em 0 #05060a,-0.006em 0.081em 0 #05060a,-0.010em 0.060em 0 #05060a,-0.006em 0.039em 0 #05060a,0.006em 0.021em 0 #05060a,0.024em 0.009em 0 #05060a,0.045em 0.005em 0 #05060a,0.066em 0.009em 0 #05060a,0.084em 0.021em 0 #05060a,0.096em 0.039em 0 #05060a,0.072em 0.060em 0 #05060a,0.064em 0.079em 0 #05060a,0.045em 0.087em 0 #05060a,0.026em 0.079em 0 #05060a,0.017em 0.060em 0 #05060a,0.026em 0.041em 0 #05060a,0.045em 0.033em 0 #05060a,0.064em 0.041em 0 #05060a,0 .08em .2em rgba(0,0,0,.7)}
+
+/* the style list: large named looks, pick one (no track: styles do not include each other) */
+.styles .st::before{display:none}
+.styles .st .w{font-size:50px}
+.styles .st .look{opacity:.8}
+.styles .st.act .look{opacity:1}
+.styles .kind{margin-top:2px;color:var(--soft)}
+.styles .kind span{color:var(--soft)}
+/* actions on the whole list sit at the column edge, under the dots, apart from the active style's own actions */
+.lacts{margin:-2px 0 36px 0}
+.lacts span{color:var(--soft)}
+/* a row whose name is long wraps the name and keeps its choices on the first line */
+.op.wk{flex-wrap:nowrap}
+.op.wk .k{white-space:normal;flex:0 1 auto;min-width:0}
+.op.wk > .v{flex:none}
+
+/* swatches */
+.sws{display:flex;align-items:center;gap:18px;align-self:center;padding-right:8px}
+.sw{display:block;width:30px;height:30px;border-radius:50%;box-shadow:inset 0 0 0 1.5px rgba(255,255,255,.38)}
+.sw.on{box-shadow:inset 0 0 0 1.5px rgba(255,255,255,.38),0 0 0 5px rgba(8,8,12,.92),0 0 0 8px #fff}
+.op .sub{flex-basis:100%;display:flex;justify-content:flex-end}
+
+/* font list */
+.fams .fam{display:flex;align-items:baseline;font-size:38px;line-height:66px;color:var(--soft);white-space:nowrap;--d:11px;--dy:.1em}
+.fams .fam.on{color:var(--w)}
+.fams .fam::before{content:"";display:inline-block;width:var(--d);height:var(--d);margin-right:22px;border-radius:50%;vertical-align:var(--dy)}
+.fams .fam.on::before{background:var(--w)}
+
+/* focus moved right: what is behind steps back */
+.back{opacity:.42}
+.op.open .k{color:var(--w)}
+
+/* the sample line. Size is the engine's (overlay.rs: picture height / 24 x size scale, Medio = 60 px at 1440).
+   The engine puts the baseline at y = 1320 (a twelfth of the picture height over its foot), which touches
+   the control bar while the panel is open, so the sample is drawn lifted clear of the bar: baseline y = 1250.
+   The line-height-1 box ends 7 px under its baseline. */
+.sample{position:absolute;left:0;right:0;top:0;height:1257px;display:flex;align-items:flex-end;justify-content:center;font-size:60px;line-height:1.2}
+.sample .look{display:inline-block;line-height:1}
+.dim.sub{background:linear-gradient(180deg,rgba(6,6,9,.55) 0,rgba(6,6,9,.55) 1090px,rgba(6,6,9,.2) 1170px,rgba(6,6,9,.2) 1300px,rgba(6,6,9,.4) 1440px)}
+
+/* CJK: no italic; headings go upright, lighter and spaced to keep the same quiet rank */
+:lang(zh) .cfg h2,:lang(ja) .cfg h2{font-style:normal;font-size:31px;font-weight:300;letter-spacing:.24em;color:var(--soft)}
+:lang(zh) .st .w,:lang(ja) .st .w{font-size:54px;font-weight:300;letter-spacing:.06em}
+:lang(zh) .st.off .w,:lang(ja) .st.off .w{text-decoration:none;display:inline-block;position:relative}
+/* the CJK faces put line-through at the foot of the glyphs, so the strike is drawn through their middle */
+:lang(zh) .st.off .w::after,:lang(ja) .st.off .w::after{content:"";position:absolute;left:-6px;right:-6px;top:var(--sy,37%);height:4px;margin-top:-2px;background:rgba(255,255,255,.72)}
+:lang(zh) .op .k,:lang(ja) .op .k{font-size:29px;font-weight:300;letter-spacing:.04em}
+:lang(zh) .op .v,:lang(ja) .op .v{font-size:26px;font-weight:300;--dy:.2em}
+:lang(zh) .kind,:lang(ja) .kind{font-size:30px;font-weight:300;--dy:.2em}
+:lang(zh) .ep .series,:lang(ja) .ep .series{font-style:italic}
+:lang(zh) .ep .title,:lang(ja) .ep .title{font-weight:300;letter-spacing:.06em}
+:lang(zh) .ctl .lab,:lang(ja) .ctl .lab{font-weight:300}
+/* ja: the struck step reads a little stronger, under a thinner strike */
+:lang(ja) .st.off{color:rgba(255,255,255,.38)}
+:lang(ja) .st.off .w::after{height:2px;margin-top:-1px;background:rgba(255,255,255,.6)}
+@font-face{font-family:"rpvf0";src:local("Atkinson Hyperlegible Regular"),local("AtkinsonHyperlegible-Regular");font-display:block}
+@font-face{font-family:"rpvf1";src:local("Comfortaa Regular"),local("Comfortaa-Regular");font-display:block}
+@font-face{font-family:"rpvf2";src:local("Inter Regular"),local("Inter-Regular");font-display:block}
+@font-face{font-family:"rpvf3";src:local("Lato Regular"),local("Lato-Regular");font-display:block}
+@font-face{font-family:"rpvf4";src:local("Montserrat Regular"),local("Montserrat-Regular");font-display:block}
+@font-face{font-family:"rpvf5";src:local("Noto Sans Regular"),local("NotoSans-Regular");font-display:block}
+@font-face{font-family:"rpvf6";src:local("Noto Sans CJK JP Regular"),local("NotoSansCJKjp-Regular");font-display:block}
+@font-face{font-family:"rpvf7";src:local("Open Sans"),local("OpenSans");font-display:block}
+@font-face{font-family:"rpvf8";src:local("Oswald Regular"),local("Oswald-Regular");font-display:block}
+@font-face{font-family:"rpvf9";src:local("Source Serif 4"),local("SourceSerif4-Regular");font-display:block}
+</style></head>
+<body>
+<div class="dim deep"></div><div class="vig floor"></div><div class="vig tl"></div><div class="vig bl"></div><div class="vig br"></div><div class="ep"><span class="num">18</span><span class="of">of 24</span><span class="stack"><span class="series">Bokurano</span><span class="title">Reality</span></span></div><div class="cfg"><div class="col"><h2>Picture</h2><div class="lad"><div class="st inc"><span class="w">Original</span></div><div class="st inc"><span class="w">Basic</span></div><div class="st inc"><span class="w">Debanded</span></div><div class="st inc"><span class="w">Restored</span></div><div class="st act"><span class="w">Redrawn</span><div class="kind"><span class="">Auto</span><span class="on">Anime</span><span class="">Film</span></div></div></div><div class="op "><span class="k">Edge upscaling</span><span class="v"><span class="">On</span><span class="on">Off</span></span></div><div class="op "><span class="k">Hardware decoding</span><span class="v"><span class="on">Auto</span><span class="">Never</span></span></div></div><div class="col"><h2>Motion</h2><div class="lad"><div class="st inc"><span class="w">Off</span></div><div class="st inc"><span class="w">Light</span></div><div class="st act"><span class="w">Camera</span></div><div class="st off"><span class="w">Full</span></div></div><div class="op "><span class="k">Frame pacing</span><span class="v"><span class="on">Auto</span><span class="">Nearest</span></span></div><div class="op "><span class="k">Drop repeated frames</span><span class="v"><span class="on">Auto</span><span class="">Off</span></span></div></div><div class="col"><h2>Languages</h2><div class="op "><span class="k">Interface language</span><span class="v"><span class="">Português</span><span class="on">English</span><span class="" lang="zh-Hans">简体中文</span><span class="" lang="ja">日本語</span></span></div><div class="op "><span class="k">Preferred audio</span><span class="v ord"><span><sup>1</sup>Japanese</span><span><sup>2</sup>Portuguese</span><span><sup>3</sup>English</span></span></div><div class="op "><span class="k">Preferred subtitles</span><span class="v ord"><span><sup>1</sup>Portuguese</span><span><sup>2</sup>English</span></span></div><h2>Subtitles</h2><div class="op "><span class="k">Style</span><span class="v"><span class="look anime" style="font-size:28px">My anime</span><i class="chev">›</i></span></div><div class="op "><span class="k">Position</span><span class="v"><span class="on">Bottom</span><span class="">Top</span></span></div><div class="op "><span class="k">Apply to styled subtitles</span><span class="v"><span class="">On</span><span class="on">Off</span></span></div><h2>Playback</h2><div class="op "><span class="k">Autoplay next episode</span><span class="v"><span class="on">On · 10 s</span><span class="">Off</span></span></div><div class="op "><span class="k">Resume where you left off</span><span class="v"><span class="on">On</span><span class="">Off</span></span></div></div></div><div class="ctl"><div><svg viewBox="0 0 48 48"><path d="M13 12v24"/><path d="M35 12 18 24l17 12z"/></svg></div><div class="pp"><svg viewBox="0 0 48 48"><path d="M18 11v26M30 11v26"/></svg></div><div><svg viewBox="0 0 48 48"><path d="M35 12v24"/><path d="M13 12l17 12-17 12z"/></svg></div><div class="gap"></div><div class="grp"><svg viewBox="0 0 48 48"><path d="M7 19h7l10-8v26l-10-8H7z"/><path d="M30.5 18.5q4.5 5.5 0 11"/><path d="M35 13.5q9.5 10.5 0 21"/></svg><div class="slider"><i style="width:65%"></i></div><span class="lab">65</span></div><div class="gap"></div><div class="grp"><div><svg viewBox="0 0 48 48"><rect x="6" y="11" width="36" height="26" rx="2"/><path d="M12 25h9M25 25h11M12 31h16M32 31h4"/></svg></div><span class="lab">Portuguese · Portuguese</span></div><div><svg viewBox="0 0 48 48"><circle cx="24" cy="24" r="17"/><path d="M24 22v11"/><circle cx="24" cy="16" r="1.3" fill="#fff" stroke="none"/></svg></div><div class="on"><svg viewBox="0 0 48 48"><path d="M20.51 10.96 L21.34 6.20 L26.66 6.20 L27.49 10.96 L30.75 12.31 L34.71 9.53 L38.47 13.29 L35.69 17.25 L37.04 20.51 L41.80 21.34 L41.80 26.66 L37.04 27.49 L35.69 30.75 L38.47 34.71 L34.71 38.47 L30.75 35.69 L27.49 37.04 L26.66 41.80 L21.34 41.80 L20.51 37.04 L17.25 35.69 L13.29 38.47 L9.53 34.71 L12.31 30.75 L10.96 27.49 L6.20 26.66 L6.20 21.34 L10.96 20.51 L12.31 17.25 L9.53 13.29 L13.29 9.53 L17.25 12.31Z"/><circle cx="24" cy="24" r="5.5"/></svg></div><div><svg viewBox="0 0 48 48"><path d="M18 8v10H8M30 8v10h10M18 40V30H8M30 40V30h10"/></svg></div></div><div class="time"><span class="el">05:12</span><span class="du">/ 23:17</span></div><div class="prog"><div class="played" style="width:22.334%"></div><i class="cut" style="left:6.442%"></i><i class="cut" style="left:93.558%"></i></div>
+</body></html>

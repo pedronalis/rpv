@@ -203,8 +203,9 @@ class Base(unittest.TestCase):
         self.env.latch_paths = [root / 'main/target/GPU-XID-STOP', root / 'hypr/run/XID-ALERT']
         self.rows = [dict(MESSAGE='boot', __CURSOR='c1')]
         self.journal_error = None
+        # ensure_links only checks the real trainer checkout, which the fakes replace.
         for target, value in ((lab, dict(RUNS=self.runs, OUT=root / 'out', PAUSE=root / 'PAUSE',
-                                         config_path=lambda model: root / 'C.yml')),
+                                         config_path=lambda model: root / 'C.yml', ensure_links=lambda: None)),
                               (lab.offscreen, dict(LOCK=root / 'hypr/.gpu.lock', ROOT=root / 'main',
                                                    journal_records=self.journal))):
             for name, new in value.items():

@@ -784,6 +784,7 @@ fn decode_slice(
     let Some(ctx) = inter else {
         return Err(invalid("inter slice without reference lists"));
     };
+    let mut mb = inter::InterMb::new();
     // slice_data() of clause 7.3.5, unified over the two codings: the
     // skip syntax at the macroblock position, then the macroblock
     // itself, then CABAC's end_of_slice_flag. CAVLC stops a skip run
@@ -804,7 +805,7 @@ fn decode_slice(
                 pic.mb[mb_addr].slice = slice_idx;
                 pic.mb[mb_addr].skip = true;
                 front.note_qp_absent();
-                let mb = inter::parse_skip(ctx, pic, mb_addr)?;
+                inter::parse_skip(ctx, pic, mb_addr, &mut mb)?;
                 write_inter(
                     pic, pps, mb_addr, &mb, 0, 0, None, qp, slice_idx, &scaling, false,
                 )?;
@@ -815,7 +816,7 @@ fn decode_slice(
                 }
                 pic.mb[mb_addr].slice = slice_idx;
                 pic.mb[mb_addr].skip = false;
-                let mb = inter::parse_mb(ctx, pic, &mut front, mb_addr)?;
+                inter::parse_mb(ctx, pic, &mut front, mb_addr, &mut mb)?;
                 if let Some(intra_type) = mb.intra_type {
                     // Intra macroblocks of P and B slices: the type
                     // offset of Table 7-13/7-14 was consumed by the
@@ -1010,66 +1011,52 @@ fn write_inter_plane(
     } else {
         pic.depth_chroma
     };
+    let stride = pic.stride;
+    let base = mb_y * 16 * stride + mb_x * 16;
+    let samples = &mut pic.plane_mut(plane)[base..];
+    for (y, row) in pred.as_chunks::<16>().0.iter().enumerate() {
+        samples[y * stride..][..16].copy_from_slice(row);
+    }
+    if cbp_luma == 0 {
+        return Ok(());
+    }
+    let Some(residual) = residual else {
+        return Err(invalid("coded pattern without residual"));
+    };
     if transform8 {
         for blk in 0..4usize {
+            let levels = &residual.luma8[blk];
+            if cbp_luma & (1 << blk) == 0 || levels.total == 0 {
+                continue;
+            }
             let (bx, by) = (8 * (blk & 1), 8 * (blk >> 1));
-            let mut out = [[0u16; 8]; 8];
-            for (y, row) in out.iter_mut().enumerate() {
-                for (x, v) in row.iter_mut().enumerate() {
-                    *v = pred[(by + y) * 16 + bx + x];
-                }
-            }
-            if cbp_luma & (1 << blk) != 0 {
-                let Some(residual) = residual else {
-                    return Err(invalid("coded pattern without residual"));
-                };
-                let r = residual8(
-                    &residual.luma8[blk].coeff,
-                    qp,
-                    scaling.list8(plane, true)?,
-                    depth,
-                    bypass,
-                )?;
-                for y in 0..8 {
-                    for x in 0..8 {
-                        out[y][x] = clip_sample(max, out[y][x], r[y][x]);
-                    }
-                }
-            }
-            pic.write_8x8(plane, mb_x * 16 + bx, mb_y * 16 + by, &out);
+            let scale = scaling.list8(plane, true)?;
+            let r = residual8(&levels.coeff, qp, scale, depth, bypass)?;
+            add_residual(&mut samples[by * stride + bx..], stride, &r, max);
         }
         return Ok(());
     }
-    #[allow(clippy::needless_range_loop)]
     for blk in 0..16 {
+        let levels = &residual.luma[blk];
+        if cbp_luma & (1 << (blk / 4)) == 0 || levels.total == 0 {
+            continue;
+        }
         let (bx, by) = LUMA_BLOCK_POS[blk];
-        let mut out = [[0u16; 4]; 4];
-        for (y, row) in out.iter_mut().enumerate() {
-            for (x, v) in row.iter_mut().enumerate() {
-                *v = pred[(by + y) * 16 + bx + x];
-            }
-        }
-        if cbp_luma & (1 << (blk / 4)) != 0 {
-            let Some(residual) = residual else {
-                return Err(invalid("coded pattern without residual"));
-            };
-            let r = residual4(
-                &residual.luma[blk].coeff,
-                qp,
-                scaling.list4(plane, true),
-                false,
-                depth,
-                bypass,
-            )?;
-            for i in 0..4 {
-                for j in 0..4 {
-                    out[i][j] = clip_sample(max, out[i][j], r[i][j]);
-                }
-            }
-        }
-        pic.write_4x4(plane, mb_x * 16 + bx, mb_y * 16 + by, &out);
+        let scale = scaling.list4(plane, true);
+        let r = residual4(&levels.coeff, qp, scale, false, depth, bypass)?;
+        add_residual(&mut samples[by * stride + bx..], stride, &r, max);
     }
     Ok(())
+}
+
+/// Adds the residual `r` to the prediction at the start of `samples` (clause 8.5.14).
+fn add_residual<const W: usize>(samples: &mut [u16], stride: usize, r: &[[i32; W]], max: i32) {
+    for (y, r) in r.iter().enumerate() {
+        let row: &mut [u16; W] = (&mut samples[y * stride..][..W]).try_into().unwrap();
+        for (v, &r) in row.iter_mut().zip(r) {
+            *v = clip_sample(max, *v, r);
+        }
+    }
 }
 
 /// The chroma half of `write_inter`: prediction plus DC and AC
@@ -1106,27 +1093,22 @@ fn write_inter_chroma(
             i32::from(qp) - pic.qp_bd_offset() + offset,
             pic.qp_bd_offset(),
         ) as u32;
-        let mut block = [[0u16; 8]; 16];
-        for (y, row) in block.iter_mut().take(pic.chroma_mb_height).enumerate() {
-            for (x, v) in row.iter_mut().enumerate() {
-                *v = mb.pred_chroma[comp][y * 8 + x];
-            }
-        }
-        if cbp_chroma > 0 {
-            let Some(residual) = residual else {
-                return Err(invalid("coded pattern without residual"));
-            };
-            let r = chroma_residual(pic, residual, comp, cbp_chroma, qp_c, scale, bypass)?;
-            for (row, r_row) in block.iter_mut().zip(&r).take(pic.chroma_mb_height) {
-                for (v, &r) in row.iter_mut().zip(r_row) {
-                    *v = clip_sample(max, *v, r);
-                }
-            }
-        }
+        let levels = match (cbp_chroma, residual) {
+            (0, _) => None,
+            (_, Some(residual)) => Some(chroma_residual(
+                pic, residual, comp, cbp_chroma, qp_c, scale, bypass,
+            )?),
+            (_, None) => return Err(invalid("coded pattern without residual")),
+        };
+        let height = pic.chroma_mb_height;
         let plane = if comp == 0 { &mut pic.cb } else { &mut pic.cr };
-        for (y, row) in block.iter().take(pic.chroma_mb_height).enumerate() {
-            let at = (y0 + y) * stride + x0;
-            plane[at..at + 8].copy_from_slice(&row[..]);
+        let samples = &mut plane[y0 * stride + x0..];
+        let rows = mb.pred_chroma[comp].as_chunks::<8>().0;
+        for (y, row) in rows.iter().take(height).enumerate() {
+            samples[y * stride..][..8].copy_from_slice(row);
+        }
+        if let Some(levels) = levels {
+            add_residual(samples, stride, &levels[..height], max);
         }
     }
     Ok(())
@@ -1188,10 +1170,14 @@ fn chroma_residual(
     };
     let mut out = [[0i32; 8]; 16];
     for (blk, &dc_blk) in dc.iter().take(pic.chroma_mb_height / 2).enumerate() {
+        let ac = cbp_chroma == 2 && residual.chroma[comp][blk].total > 0;
+        if dc_blk == 0 && !ac {
+            continue;
+        }
         let (bx, by) = ((blk % 2) * 4, (blk / 2) * 4);
         let mut coeff = [0i32; 16];
         coeff[0] = dc_blk;
-        if cbp_chroma == 2 {
+        if ac {
             coeff[1..].copy_from_slice(&residual.chroma[comp][blk].coeff[..15]);
         }
         let r = residual4(&coeff, qp_c, scale, true, pic.depth_chroma, bypass)?;
@@ -2077,12 +2063,8 @@ mod high_depth_tests {
             chroma_dc: [cavlc::Levels::zero(); 2],
         };
         residual.chroma_dc[0].coeff[0] = 32767;
-        let mb = crate::inter::InterMb {
-            intra_type: None,
-            pred_luma: [128; 256],
-            pred_chroma: [[128; 256]; 2],
-            all8x8: true,
-        };
+        let mut mb = crate::inter::InterMb::new();
+        mb.pred_chroma = [[128; 256]; 2];
         let mut pic = Picture::new(&sps);
         assert!(matches!(
             write_inter_chroma(&mut pic, &pps, 0, &mb, 1, Some(&residual), 0, &scaling),

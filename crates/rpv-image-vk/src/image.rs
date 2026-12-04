@@ -195,10 +195,10 @@ pub(crate) fn roundtrip(
             None,
         )?;
         let code: &[u8] = match precision {
-            Precision::Fp16 => include_bytes!(concat!(env!("OUT_DIR"), "/store16.spv")),
-            Precision::Fp32 => include_bytes!(concat!(env!("OUT_DIR"), "/store32.spv")),
+            Precision::Fp16 => include_bytes!(concat!(env!("OUT_DIR"), "/store16.spv.z")),
+            Precision::Fp32 => include_bytes!(concat!(env!("OUT_DIR"), "/store32.spv.z")),
         };
-        let words = ash::util::read_spv(&mut std::io::Cursor::new(code))?;
+        let words = crate::decompress_spv(code)?;
         let shader =
             d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)?;
         let made = d.create_compute_pipelines(

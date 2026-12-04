@@ -51,6 +51,7 @@ pub struct Slice {
     pub beta_offset_div2: i8,
     pub tc_offset_div2: i8,
     pub loop_filter_across_slices: bool,
+    /// As coded: offsets into the escaped payload (see [`unescape_entry_points`]).
     pub entry_points: Vec<u32>,
     /// Active reference counts after the override flag.
     pub num_ref_l0: u32,
@@ -73,7 +74,8 @@ pub fn ids(nal: &[u8]) -> Result<(bool, u8)> {
     if kind > 31 {
         return Err(invalid("non-VCL HEVC NAL"));
     }
-    let data = unescape(&nal[2..]);
+    // Two flags and one Exp-Golomb code: never the whole slice.
+    let data = unescape(&nal[2..nal.len().min(2 + 32)]);
     let mut r = BitReader::new(&data);
     let first = r.flag()?;
     if (16..=23).contains(&kind) {
@@ -175,12 +177,31 @@ pub fn slice_limit(sps: &Sps) -> Result<usize> {
         .unwrap_or(1800);
     Ok(ctb_count(sps)?.min(max) as usize)
 }
+/// Payload bytes the header is first read from; the slice data behind it is hundreds of
+/// kilobytes of a 4K picture.
+const HEAD: usize = 1024;
+
 pub fn parse(nal: &[u8], sps: &Sps, pps: &Pps) -> Result<Slice> {
+    parse_head(nal, sps, pps, HEAD)
+}
+
+/// Reads the header from the first `head` payload bytes, and from the whole payload when that
+/// fails, so every error and every longer header comes from the complete slice.
+fn parse_head(nal: &[u8], sps: &Sps, pps: &Pps, head: usize) -> Result<Slice> {
+    if nal.len().saturating_sub(2) > head
+        && let Ok(slice) = parse_payload(nal, &nal[2..2 + head], sps, pps)
+    {
+        return Ok(slice);
+    }
+    parse_payload(nal, nal.get(2..).unwrap_or(&[]), sps, pps)
+}
+
+fn parse_payload(nal: &[u8], payload: &[u8], sps: &Sps, pps: &Pps) -> Result<Slice> {
     let (kind, temporal_id) = nal_header(nal)?;
     if kind > 31 || nal.len() > 64 * 1024 * 1024 {
         return Err(invalid("invalid HEVC slice NAL"));
     }
-    let bytes = unescape(&nal[2..]);
+    let bytes = unescape(payload);
     let mut r = BitReader::new(&bytes);
     let s = &sps.data;
     let p = &pps.data;
@@ -456,15 +477,22 @@ pub fn parse(nal: &[u8], sps: &Sps, pps: &Pps) -> Result<Slice> {
         return Err(invalid("HEVC slice has no payload"));
     }
     out.header_bits = r.position();
-    if !out.entry_points.is_empty() {
-        convert_entry_points(
-            nal[2..].iter().copied(),
-            nal.len() - 2,
-            out.header_bits / 8,
-            &mut out.entry_points,
-        )?;
-    }
     Ok(out)
+}
+
+/// Entry points of `slice` as offsets into the unescaped payload of `nal`, the form a software
+/// decoder reads. `parse` leaves them as coded (offsets into the escaped payload): converting
+/// walks the whole slice, which decoding on the card never needs.
+pub fn unescape_entry_points(slice: &mut Slice, nal: &[u8]) -> Result<()> {
+    if slice.entry_points.is_empty() {
+        return Ok(());
+    }
+    convert_entry_points(
+        nal[2..].iter().copied(),
+        nal.len() - 2,
+        slice.header_bits / 8,
+        &mut slice.entry_points,
+    )
 }
 
 fn convert_entry_points(
@@ -540,6 +568,67 @@ mod review_tests {
         assert_eq!(long_cycle(&mut r, &mut cycle, 0, 1).unwrap(), Some(5));
         assert_eq!(long_cycle(&mut r, &mut cycle, 1, 1).unwrap(), None);
         assert_eq!(long_cycle(&mut r, &mut cycle, 2, 1).unwrap(), Some(1));
+    }
+    /// Every head length, from one that cuts the header to one that holds it all, reads the same
+    /// header as the whole slice; so does every truncated slice, errors included.
+    #[test]
+    fn the_head_of_a_slice_reads_the_same_header_as_the_whole_slice() {
+        use rpv_core::{Demuxer, StreamKind};
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-data/hevc.mkv");
+        let mut d = rpv_bridge::BridgeDemuxer::open(&path).unwrap();
+        let info = d
+            .streams()
+            .iter()
+            .find(|s| s.kind == StreamKind::Video)
+            .unwrap()
+            .clone();
+        let data = &info.extradata;
+        let (mut sps, mut pps, mut at) = (None, None, 23);
+        for _ in 0..data[22] {
+            let (kind, count) = (data[at] & 63, u16::from_be_bytes([data[at + 1], data[at + 2]]));
+            at += 3;
+            for _ in 0..count {
+                let size = u16::from_be_bytes([data[at], data[at + 1]]) as usize;
+                at += 2;
+                let nal = &data[at..at + size];
+                match kind {
+                    33 => sps = Some(crate::syntax::sps(nal).unwrap()),
+                    34 => pps = Some(crate::syntax::pps(nal).unwrap()),
+                    _ => {}
+                }
+                at += size;
+            }
+        }
+        let (sps, pps) = (sps.unwrap(), pps.unwrap());
+        let mut compared = 0;
+        while let Some(packet) = d.read_packet().unwrap() {
+            if packet.stream != info.index || compared > 4000 {
+                continue;
+            }
+            for nal in crate::nal_units(&packet.data, (data[21] & 3) as usize + 1).unwrap() {
+                if nal[0] >> 1 & 63 > 31 {
+                    continue;
+                }
+                let show = |r: Result<Slice>| format!("{r:?}");
+                let full = |n: &[u8]| show(parse_payload(n, n.get(2..).unwrap_or(&[]), &sps, &pps));
+                let whole = full(nal);
+                for head in 0..48 {
+                    assert_eq!(show(parse_head(nal, &sps, &pps, head)), whole, "head {head}");
+                }
+                for cut in 2..nal.len().min(40) {
+                    for head in [4, 9, 16] {
+                        assert_eq!(
+                            show(parse_head(&nal[..cut], &sps, &pps, head)),
+                            full(&nal[..cut]),
+                            "cut {cut} head {head}"
+                        );
+                    }
+                    compared += 1;
+                }
+            }
+        }
+        assert!(compared > 500, "{compared}");
     }
     #[test]
     fn escaped_entry_points_take_one_pass_and_keep_exact_offsets() {

@@ -16,7 +16,7 @@ impl Default for Reference {
 }
 
 pub(crate) fn validate_transfer(code: u16) -> Result<()> {
-    if matches!(code, 1 | 4 | 5 | 6 | 8 | 13 | 14 | 15 | 16 | 18) {
+    if matches!(code, 1 | 4 | 5 | 6 | 7 | 8 | 13 | 14 | 15 | 16 | 18) {
         Ok(())
     } else {
         Err(Error::Unsupported {
@@ -56,7 +56,7 @@ impl Transform {
         if let Some(location) = source.chroma_location {
             location.offset([1, 1])?;
         }
-        if !matches!(source.matrix, 0 | 1 | 5 | 6 | 9) {
+        if !matches!(source.matrix, 0 | 1 | 5 | 6 | 7 | 9) {
             return Err(Error::Unsupported {
                 field: "matrix",
                 code: source.matrix,
@@ -167,6 +167,7 @@ impl Transform {
         let cr = (codes[2] - 128.0 * shift) / if full { max } else { 224.0 * shift };
         let (kr, kb) = match self.source.matrix {
             1 => (0.2126, 0.0722),
+            7 => (0.212, 0.087),
             9 => (0.2627, 0.0593),
             _ => (0.299, 0.114),
         };
@@ -218,7 +219,7 @@ pub fn pq_encode(nits: f64) -> f64 {
 fn decode(v: f64, code: u16, white: f64) -> f64 {
     // Power curves, linear and PQ keep super-whites, as libplacebo's
     // pl_shader_linearize clamps only at zero; sRGB stays in [0, 1].
-    let v = if matches!(code, 1 | 4 | 5 | 6 | 8 | 14 | 15 | 16) {
+    let v = if matches!(code, 1 | 4 | 5 | 6 | 7 | 8 | 14 | 15 | 16) {
         v.max(0.0)
     } else {
         v.clamp(0.0, 1.0)
@@ -228,9 +229,9 @@ fn decode(v: f64, code: u16, white: f64) -> f64 {
     }
     white
         * match code {
-            // BT.709/601/2020 signals are display-referred: BT.1886 EOTF with
-            // zero black (as libplacebo/mpv), never the inverse camera OETF.
-            1 | 6 | 14 | 15 => v.powf(2.4),
+            // BT.709/601/2020 and SMPTE 240M signals are display-referred: BT.1886
+            // EOTF with zero black (as libplacebo/mpv), never the inverse camera OETF.
+            1 | 6 | 7 | 14 | 15 => v.powf(2.4),
             4 => v.powf(2.2),
             5 => v.powf(2.8),
             8 => v,
@@ -244,7 +245,7 @@ fn encode(nits: f64, code: u16, white: f64) -> f64 {
     }
     let v = (nits / white).clamp(0.0, 1.0);
     match code {
-        1 | 6 | 14 | 15 => v.powf(1.0 / 2.4),
+        1 | 6 | 7 | 14 | 15 => v.powf(1.0 / 2.4),
         4 => v.powf(1.0 / 2.2),
         5 => v.powf(1.0 / 2.8),
         8 => v,
