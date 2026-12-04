@@ -56,6 +56,16 @@ cargo build --release -p rpv
 
 ネットワークのファイルはリポジトリに含まれていません。AppImage から `usr/share/rpv/models` を取り出し（`./rpv-x86_64.AppImage --appimage-extract`）、`RPV_MODELS_DIR` にそのフォルダーを指定してください。`scripts/install.sh` はビルドを `~/.local` にインストールし、`packaging/windows/build.sh` と `packaging/linux/build-appimage.sh` はリリース用のファイルを作ります。
 
+## ガイド
+
+英語 UI スクリーンショット付きの詳細説明は **[docs/guide/](docs/guide/README.md)** にあります：
+
+- **[映像と修復](docs/guide/image.md)** · `Original` から `Redrawn`、グレイン保持、Vulkan Video デコード。
+- **[動きとフレーム補間](docs/guide/motion.md)** · `Light` / `Camera` / `Full` モードと画質優先のフォールバック。
+- **[字幕とスタイル](docs/guide/subtitles.md)** · トラックパネル（`Tab`）、フォント検索、ASS スタイル複製。
+- **[ショートカット・設定・自動更新](docs/guide/shortcuts-and-config.md)** · キー操作、`rpv.conf`、自動アップデート。
+- **[情報オーバーレイ（`I`）と診断](docs/guide/troubleshooting.md)** · 各ステータス表示の意味とログの場所。
+
 ## ロードマップ
 
 - **カメラワーク補間の改善：** 高速パンやカメラと作画が同時に動く場面での追従性を高め、静止ペアでの引っかかりや再生開始・シーク直後の原画フレーム表示をなくします。
