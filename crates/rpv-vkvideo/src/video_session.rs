@@ -52,6 +52,17 @@ pub(crate) fn profile<T>(caps: &CodecCaps, f: impl FnOnce(&vk::VideoProfileInfoK
         _ => unreachable!("video session codec must have a native backend"),
     }
 }
+const RING_LEN: usize = 4;
+
+struct RingSlot {
+    cmd: vk::CommandBuffer,
+    value: u64,
+    bitstream: Option<Buffer>,
+    kept_images: Vec<Arc<Image>>,
+    query_idx: u32,
+    checked: bool,
+}
+
 pub(crate) struct VideoSession {
     pub ctx: Arc<DeviceContext>,
     pub api: khr::video_queue::Device,
@@ -66,11 +77,30 @@ pub(crate) struct VideoSession {
     value: u64,
     commands: Option<CommandPool>,
     uncertain: bool,
-    cmd: vk::CommandBuffer,
+    ring: Vec<RingSlot>,
+    next_slot: usize,
     query: vk::QueryPool,
     initialized: bool,
     pub slots: Vec<Option<GpuFrame>>,
 }
+
+fn read_query_result(device: &ash::Device, query: vk::QueryPool, idx: u32) -> Result<bool> {
+    if query == vk::QueryPool::null() {
+        return Ok(true);
+    }
+    let mut status = [0i32];
+    unsafe {
+        device.get_query_pool_results(
+            query,
+            idx,
+            &mut status,
+            vk::QueryResultFlags::WAIT | vk::QueryResultFlags::WITH_STATUS_KHR,
+        )
+    }
+    .map_err(vk_error)?;
+    Ok(status[0] > 0)
+}
+
 impl VideoSession {
     pub fn new(ctx: &Arc<DeviceContext>, caps: CodecCaps, extent: vk::Extent2D) -> Result<Self> {
         #[cfg(test)]
@@ -84,7 +114,19 @@ impl VideoSession {
             ));
         }
         let commands = CommandPool::new(ctx, ctx.decode.0)?;
-        let cmd = commands.allocate(1)?[0];
+        let ring = commands
+            .allocate(RING_LEN as u32)?
+            .into_iter()
+            .enumerate()
+            .map(|(i, cmd)| RingSlot {
+                cmd,
+                value: 0,
+                bitstream: None,
+                kept_images: Vec::new(),
+                query_idx: i as u32,
+                checked: true,
+            })
+            .collect();
         let timeline = Timeline::new(ctx)?;
         let mut s = Self {
             ctx: ctx.clone(),
@@ -100,7 +142,8 @@ impl VideoSession {
             value: 0,
             commands: Some(commands),
             uncertain: false,
-            cmd,
+            ring,
+            next_slot: 0,
             query: vk::QueryPool::null(),
             initialized: false,
             slots: vec![None; caps.max_dpb_slots as usize],
@@ -163,7 +206,7 @@ impl VideoSession {
                     ctx.device.create_query_pool(
                         &vk::QueryPoolCreateInfo::default()
                             .query_type(vk::QueryType::RESULT_STATUS_ONLY_KHR)
-                            .query_count(1)
+                            .query_count(RING_LEN as u32)
                             .extend(&mut p),
                         None,
                     )
@@ -173,31 +216,73 @@ impl VideoSession {
         }
         Ok(s)
     }
-    pub fn acquire(&self) -> Result<Arc<Image>> {
-        let mut pool = self
-            .pool
-            .lock()
-            .map_err(|_| Error::Invalid("image pool lock poisoned".into()))?;
-        if let Some(image) = pool.iter().find(|i| {
-            Arc::strong_count(i) == 1 && i.extent == self.extent && i.format == self.caps.format
-        }) {
-            return Ok(image.clone());
+    fn reclaim_completed(&mut self) -> Result<bool> {
+        if self.uncertain {
+            return Ok(true);
         }
-        if !pool.is_empty() {
-            return Err(Error::Invalid(
-                "all video image leases are still in use".into(),
-            ));
+        let reached = unsafe {
+            self.ctx
+                .device
+                .get_semaphore_counter_value(self.timeline.handle)
         }
-        *pool = profile(&self.caps, |p| {
-            // VP9 has no sequence maximum: reserve the device extent while bounding array residency.
-            let layers = if self.caps.codec == Codec::Vp9 {
-                32
-            } else {
-                64
+        .map_err(vk_error)?;
+        let mut ok = true;
+        let device = &self.ctx.device;
+        let query = self.query;
+        for slot in &mut self.ring {
+            if slot.value > 0 && slot.value <= reached {
+                if !slot.checked {
+                    ok &= read_query_result(device, query, slot.query_idx)?;
+                    slot.checked = true;
+                }
+                slot.kept_images.clear();
+            }
+        }
+        Ok(ok)
+    }
+    pub fn acquire(&mut self) -> Result<Arc<Image>> {
+        let _ = self.reclaim_completed();
+        loop {
+            let oldest_in_flight = {
+                let mut pool = self
+                    .pool
+                    .lock()
+                    .map_err(|_| Error::Invalid("image pool lock poisoned".into()))?;
+                if let Some(image) = pool.iter().find(|i| {
+                    Arc::strong_count(i) == 1
+                        && i.extent == self.extent
+                        && i.format == self.caps.format
+                }) {
+                    return Ok(image.clone());
+                }
+                if pool.is_empty() {
+                    *pool = profile(&self.caps, |p| {
+                        // VP9 has no sequence maximum: reserve the device extent while bounding array residency.
+                        let layers = if self.caps.codec == Codec::Vp9 {
+                            32
+                        } else {
+                            64
+                        };
+                        Image::array(&self.ctx, self.extent, self.caps.format, p, layers)
+                    })?;
+                    return Ok(pool[0].clone());
+                }
+                self.ring
+                    .iter()
+                    .filter(|s| s.value > 0 && !s.kept_images.is_empty())
+                    .map(|s| s.value)
+                    .min()
             };
-            Image::array(&self.ctx, self.extent, self.caps.format, p, layers)
-        })?;
-        Ok(pool[0].clone())
+            let Some(wait_val) = oldest_in_flight else {
+                return Err(Error::Invalid(
+                    "all video image leases are still in use".into(),
+                ));
+            };
+            self.timeline
+                .wait(wait_val)
+                .inspect_err(|_| self.uncertain = true)?;
+            self.reclaim_completed()?;
+        }
     }
     pub fn wait(&self) -> Result<()> {
         self.timeline.wait(self.value)
@@ -212,25 +297,37 @@ impl VideoSession {
         self.submit_reusing(info, bound, image, buffer)
             .map(|(successful, _buffer)| successful)
     }
-    /// Return the bitstream only after its GPU readers have completed.
+    /// Submits a decode asynchronously on a 4-slot command ring and returns an old bitstream
+    /// buffer once its slot has finished on the GPU.
     pub fn submit_reusing(
         &mut self,
         info: &vk::VideoDecodeInfoKHR<'_>,
         bound: &[vk::VideoReferenceSlotInfoKHR<'_>],
         image: &Arc<Image>,
         buffer: Buffer,
-    ) -> Result<(bool, Buffer)> {
+    ) -> Result<(bool, Option<Buffer>)> {
+        let mut successful = self.reclaim_completed()?;
+        let idx = self.next_slot;
+        self.next_slot = (idx + 1) % RING_LEN;
+        if self.ring[idx].value > 0 && !self.ring[idx].checked {
+            self.timeline
+                .wait(self.ring[idx].value)
+                .inspect_err(|_| self.uncertain = true)?;
+            successful &= read_query_result(&self.ctx.device, self.query, idx as u32)?;
+            self.ring[idx].checked = true;
+        }
+        let old_buf = self.ring[idx].bitstream.take();
+        self.ring[idx].kept_images.clear();
+        let cmd = self.ring[idx].cmd;
+        let query_idx = self.ring[idx].query_idx;
         let ctx = &self.ctx;
         unsafe {
             ctx.device
-                .reset_command_pool(
-                    self.commands.as_ref().unwrap().handle,
-                    vk::CommandPoolResetFlags::empty(),
-                )
+                .reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())
                 .map_err(vk_error)?;
             ctx.device
                 .begin_command_buffer(
-                    self.cmd,
+                    cmd,
                     &vk::CommandBufferBeginInfo::default()
                         .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
                 )
@@ -244,7 +341,7 @@ impl VideoSession {
                         | vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR,
                 )];
             ctx.device.cmd_pipeline_barrier2(
-                self.cmd,
+                cmd,
                 &vk::DependencyInfo::default().memory_barriers(&barriers),
             );
             if !image.initialized.load(Ordering::Acquire) {
@@ -263,15 +360,15 @@ impl VideoSession {
                             .layer_count(1),
                     )];
                 ctx.device.cmd_pipeline_barrier2(
-                    self.cmd,
+                    cmd,
                     &vk::DependencyInfo::default().image_memory_barriers(&barrier),
                 );
             }
             if self.query != vk::QueryPool::null() {
-                ctx.device.cmd_reset_query_pool(self.cmd, self.query, 0, 1);
+                ctx.device.cmd_reset_query_pool(cmd, self.query, query_idx, 1);
             }
             self.api.cmd_begin_video_coding(
-                self.cmd,
+                cmd,
                 &vk::VideoBeginCodingInfoKHR::default()
                     .video_session(self.handle)
                     .video_session_parameters(self.parameters)
@@ -279,25 +376,29 @@ impl VideoSession {
             );
             if !self.initialized {
                 self.api.cmd_control_video_coding(
-                    self.cmd,
+                    cmd,
                     &vk::VideoCodingControlInfoKHR::default()
                         .flags(vk::VideoCodingControlFlagsKHR::RESET),
                 );
             }
             if self.query != vk::QueryPool::null() {
-                ctx.device
-                    .cmd_begin_query(self.cmd, self.query, 0, vk::QueryControlFlags::empty());
+                ctx.device.cmd_begin_query(
+                    cmd,
+                    self.query,
+                    query_idx,
+                    vk::QueryControlFlags::empty(),
+                );
             }
-            self.decode.cmd_decode_video(self.cmd, info);
+            self.decode.cmd_decode_video(cmd, info);
             if self.query != vk::QueryPool::null() {
-                ctx.device.cmd_end_query(self.cmd, self.query, 0);
+                ctx.device.cmd_end_query(cmd, self.query, query_idx);
             }
             self.api
-                .cmd_end_video_coding(self.cmd, &vk::VideoEndCodingInfoKHR::default());
-            ctx.device.end_command_buffer(self.cmd).map_err(vk_error)?;
+                .cmd_end_video_coding(cmd, &vk::VideoEndCodingInfoKHR::default());
+            ctx.device.end_command_buffer(cmd).map_err(vk_error)?;
         }
         let next = self.value + 1;
-        let commands = [vk::CommandBufferSubmitInfo::default().command_buffer(self.cmd)];
+        let commands = [vk::CommandBufferSubmitInfo::default().command_buffer(cmd)];
         let signals = [vk::SemaphoreSubmitInfo::default()
             .semaphore(self.timeline.handle)
             .value(next)
@@ -325,33 +426,19 @@ impl VideoSession {
         }
 
         self.value = next;
-        // Keep the command buffer, bitstream and all reference images alive through completion.
-        if let Err(e) = self.timeline.wait(next) {
-            self.uncertain = true;
-            std::mem::forget(buffer);
-            return Err(e);
-        }
         image.initialized.store(true, Ordering::Release);
         self.initialized = true;
-        let mut successful = true;
-        if self.query != vk::QueryPool::null() {
-            let mut status = [0i32];
-            unsafe {
-                ctx.device.get_query_pool_results(
-                    self.query,
-                    0,
-                    &mut status,
-                    vk::QueryResultFlags::WAIT | vk::QueryResultFlags::WITH_STATUS_KHR,
-                )
-            }
-            .map_err(vk_error)?;
-            successful = status[0] > 0;
-        }
+        self.ring[idx].value = next;
+        self.ring[idx].checked = false;
+        self.ring[idx].bitstream = Some(buffer);
+        self.ring[idx].kept_images = std::iter::once(image.clone())
+            .chain(self.slots.iter().flatten().map(|f| f.lease.image.clone()))
+            .collect();
         #[cfg(test)]
         {
             successful &= !FAILED_QUERY.take();
         }
-        Ok((successful, buffer))
+        Ok((successful, old_buf))
     }
     pub fn frame(
         &self,
@@ -390,6 +477,13 @@ impl VideoSession {
         }
     }
     pub fn reset(&mut self) {
+        let _ = self.timeline.wait(self.value);
+        for slot in &mut self.ring {
+            slot.value = 0;
+            slot.checked = true;
+            slot.bitstream = None;
+            slot.kept_images.clear();
+        }
         self.slots.fill(None);
         self.initialized = false;
     }
@@ -401,6 +495,7 @@ impl Drop for VideoSession {
             std::mem::forget(self.pool.clone());
             std::mem::forget(self.timeline.clone());
             std::mem::forget(self.commands.take());
+            std::mem::forget(std::mem::take(&mut self.ring));
             return;
         }
         unsafe {

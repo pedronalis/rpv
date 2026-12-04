@@ -13,8 +13,8 @@ use ash::vk;
 use rpv_image_vk::production::DeviceOwner;
 use std::sync::Arc;
 
-static IN_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/nn-frame_in.spv"));
-static OUT_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/nn-frame_out.spv"));
+static IN_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/nn-frame_in.spv.z"));
+static OUT_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/nn-frame_out.spv.z"));
 /// Descriptor sets of the input pass, used in turn: at most this many recordings may be pending at once.
 pub const FRAME_IN_SETS: usize = 4;
 
@@ -81,12 +81,7 @@ impl Pass {
                         .size(push_bytes)]),
                 None,
             )?;
-            let words: Vec<u32> = spv
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|c| u32::from_le_bytes(*c))
-                .collect();
+            let words = crate::decode_spv(spv)?;
             let module =
                 d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)?;
             let made = d.create_compute_pipelines(

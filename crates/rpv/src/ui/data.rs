@@ -143,6 +143,19 @@ pub struct Connector {
     pub dim: bool,
 }
 
+/// Update status shown on the home screen and in Settings.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum UpdateUi {
+    #[default]
+    None,
+    Checking,
+    UpToDate,
+    Available(String),
+    Downloading(String, Option<u8>),
+    Installing(String),
+    Failed,
+}
+
 /// Everything the interface draws that comes from the player.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct UiData {
@@ -160,6 +173,7 @@ pub struct UiData {
     pub paused: bool,
     pub clock: ClockTime,
     pub fullscreen: bool,
+    pub maximized: bool,
     /// Audio streams for the tracks panel and the audio notice.
     pub audio: Vec<TrackItem>,
     /// Subtitle streams and the closing "Sem legenda" entry.
@@ -179,6 +193,10 @@ pub struct UiData {
     /// The desktop's scale factor; the floors of text, icons and targets grow with it.
     /// Under 1 counts as 1.
     pub scale_factor: f64,
+    /// Release version baked into this build (`None` on local development builds).
+    pub version: Option<String>,
+    /// Live auto-update state shown on the start screen and in settings.
+    pub update: UpdateUi,
 }
 
 /// One file left unfinished, on the start screen.
@@ -394,6 +412,8 @@ pub enum Notice {
 
 /// How long a notice stays on screen.
 pub const NOTICE: std::time::Duration = std::time::Duration::from_millis(1500);
+/// How long the floating update toast stays visible during playback before tucking away.
+pub const UPDATE_TOAST: std::time::Duration = std::time::Duration::from_secs(12);
 
 impl Notice {
     /// "+5 s", "−1 min": the jump of a [`Notice::Seek`].
@@ -469,8 +489,16 @@ pub struct UiState {
     pub looks: LooksPage,
     /// How far the font list of that page is scrolled.
     pub font_scroll: f32,
+    /// Live filter text typed while the font list is open.
+    pub font_query: String,
+    /// Input-method preedit text for the font filter.
+    pub font_preedit: String,
     /// The new name being typed for the active look.
     pub name_edit: Option<NameEdit>,
+    /// The floating update toast was dismissed with `×` for the rest of this session.
+    pub update_dismissed: bool,
+    /// Deadline until which the floating update toast stays shown over active playback.
+    pub update_toast_until: Option<Instant>,
 }
 
 /// The settings' page of subtitle looks, open from the subtitle section.
@@ -541,6 +569,10 @@ impl UiState {
             .filter(|(_, until)| now < *until)
             .map(|(n, _)| n)
     }
+    /// Reveals the floating update toast during playback for [`UPDATE_TOAST`].
+    pub fn show_update_toast(&mut self, now: Instant) {
+        self.update_toast_until = Some(now + UPDATE_TOAST);
+    }
     /// Opens `panel`, or closes it when it is the open one.
     pub fn toggle(&mut self, panel: Panel) {
         self.panel = if self.panel == panel {
@@ -568,19 +600,28 @@ impl UiState {
         self.looks = page;
         // Below zero: the layout opens the list with the look's font in its middle.
         self.font_scroll = if page == LooksPage::Fonts { -1.0 } else { 0.0 };
+        self.font_query.clear();
+        self.font_preedit.clear();
         self.name_edit = None;
     }
     fn close_looks(&mut self) {
         (self.looks, self.font_scroll, self.name_edit) = (LooksPage::Closed, 0.0, None);
+        self.font_query.clear();
+        self.font_preedit.clear();
     }
-    /// Esc on the page of looks: drops the name being typed, closes the font list, then the
-    /// page. `false` when there is nothing of it open.
+    /// Esc on the page of looks: drops the name being typed, clears font search, closes the
+    /// font list, then the page. `false` when there is nothing of it open.
     pub fn back(&mut self) -> bool {
         if self.name_edit.take().is_some() {
             return true;
         }
         match self.looks {
             LooksPage::Closed => return false,
+            LooksPage::Fonts if !self.font_query.is_empty() || !self.font_preedit.is_empty() => {
+                self.font_query.clear();
+                self.font_preedit.clear();
+                self.font_scroll = -1.0;
+            }
             LooksPage::Fonts => self.open_looks(LooksPage::Open),
             LooksPage::Open => self.open_looks(LooksPage::Closed),
         }
@@ -589,7 +630,12 @@ impl UiState {
     /// Scrolls the font list, which the layout shows scrolled by `now`, by `by` pixels
     /// within `max`.
     pub fn scroll_fonts_by(&mut self, now: f32, by: f32, max: f32) {
-        self.font_scroll = (now + by).clamp(0.0, max.max(0.0));
+        let base = if self.font_scroll < 0.0 {
+            now
+        } else {
+            self.font_scroll.min(max)
+        };
+        self.font_scroll = (base + by).clamp(0.0, max.max(0.0));
     }
     /// Scrolls the open panel by `by` pixels (down for more), within the `max` its layout gave.
     pub fn scroll_by(&mut self, by: f32, max: f32) {

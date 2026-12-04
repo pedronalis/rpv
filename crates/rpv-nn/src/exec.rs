@@ -1,12 +1,13 @@
 //! The GPU executor: one set of compute dispatches per op, everything created in `Plan::new`.
 use crate::{
     Activation, Error, Model, NN_BUDGET, Op, Operand, Result,
+    coop_spv,
     int8::Forms,
     inv, pack,
     plan::tensor_bytes,
     variant::{Epi, Key},
 };
-use ash::vk;
+use ash::vk::{self, TaggedStructure as _};
 use rpv_image_vk::production::DeviceOwner;
 use std::{ops::Range, sync::Arc};
 
@@ -21,14 +22,14 @@ pub enum Precision {
 const PUSH_WORDS: usize = 24;
 const BINDINGS: u32 = 6;
 const SHADERS: [&[u8]; 8] = [
-    include_bytes!(concat!(env!("OUT_DIR"), "/nn-conv.spv")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/nn-shuffle.spv")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/nn-unshuffle.spv")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/nn-elementwise.spv")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/nn-concat.spv")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/nn-quant.spv")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/nn-concatq.spv")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/nn-bundle.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-conv.spv.z")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-shuffle.spv.z")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-unshuffle.spv.z")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-elementwise.spv.z")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-concat.spv.z")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-quant.spv.z")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-concatq.spv.z")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-bundle.spv.z")),
 ];
 include!(concat!(env!("OUT_DIR"), "/nn-variants.rs"));
 const CONV: usize = 0;
@@ -188,6 +189,11 @@ fn generic_only() -> bool {
     std::env::var_os("RPV_NN_GENERIC").is_some_and(|v| v == "1")
 }
 
+/// `RPV_NN_NO_COOP=1` disables `VK_KHR_cooperative_matrix` kernels and keeps variants on `dot4I8Packed`.
+fn no_coop() -> bool {
+    std::env::var_os("RPV_NN_NO_COOP").is_some_and(|v| v == "1")
+}
+
 /// The dispatches of every op, with their buffers still as indices.
 fn build_steps(
     model: &Model,
@@ -195,6 +201,7 @@ fn build_steps(
     offsets: &[[u32; 3]],
     in_scales: &[f32],
     forms: &Forms,
+    coop_conv: &[bool],
     used: &[Key],
     weights: usize,
 ) -> Vec<Vec<Dispatch>> {
@@ -248,14 +255,15 @@ fn build_steps(
                 c1[0],
                 c1[1],
             ];
-            // The other forms write their own output grid, the split one over z = the output quad groups; the
-            // original form keeps its ten words and its input-sized grid.
-            let groups = if key.original() {
+            let groups = if coop_conv[i] {
+                words.extend([ow, oh, forms.packed[a].unwrap_or(1.0).to_bits()]);
+                coop_spv::dispatch_groups(key, ow, oh)
+            } else if key.original() {
                 [iw.div_ceil(8 * key.px), ih.div_ceil(8), 1]
             } else {
                 words.extend([ow, oh, forms.packed[a].unwrap_or(1.0).to_bits()]);
                 let split = if key.split == 0 { oq } else { key.split };
-                [ow.div_ceil(8), oh.div_ceil(8), oq / split]
+                [ow.div_ceil(8 * key.px), oh.div_ceil(8), oq / split]
             };
             for (at, word) in words.iter().enumerate() {
                 push[at * 4..at * 4 + 4].copy_from_slice(&word.to_le_bytes());
@@ -516,6 +524,7 @@ impl Plan {
         } else {
             Forms::floats(model)
         };
+        let use_coop = int8 && owner.coop_matrix_int8_16x16x32() && !no_coop() && !generic_only();
         let layout = model.plan_with(input, budget, &forms)?;
         // The first convolution of a variant keeps the float layout of the weights (dequantised).
         let packed_weights: Vec<bool> = forms
@@ -524,7 +533,10 @@ impl Plan {
             .zip(&forms.fin)
             .map(|(v, f)| *v && !f)
             .collect();
-        let (blob, offsets) = pack::weight_blob(model, int8, &packed_weights)?;
+        let coop_conv: Vec<bool> = (0..model.nodes.len())
+            .map(|i| forms.variant[i] && use_coop && coop_spv::eligible(forms.key(model, i)))
+            .collect();
+        let (blob, offsets) = pack::weight_blob(model, int8, &packed_weights, &coop_conv)?;
         let weights = layout.buffer_bytes.len();
         let in_scales = model.in_scales(int8);
         let mut used: Vec<Key> = Vec::new();
@@ -534,7 +546,16 @@ impl Plan {
                 used.push(key);
             }
         }
-        let mut steps = build_steps(model, &layout, &offsets, &in_scales, &forms, &used, weights);
+        let mut steps = build_steps(
+            model,
+            &layout,
+            &offsets,
+            &in_scales,
+            &forms,
+            &coop_conv,
+            &used,
+            weights,
+        );
         let mut plan = Plan {
             owner: owner.clone(),
             buffers: Vec::new(),
@@ -649,24 +670,48 @@ impl Plan {
                         .size(PUSH_WORDS as u32 * 4)]),
                 None,
             )?;
-            let variants = used.iter().map(|k| {
-                VARIANTS
-                    .iter()
-                    .find(|(v, _)| v == k)
-                    .expect("a used key has a variant")
-                    .1
-            });
-            for code in SHADERS.iter().copied().chain(variants) {
-                let words: Vec<u32> = code
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|c| u32::from_le_bytes(*c))
-                    .collect();
+            let need_sg32 = owner.coop_matrix_needs_subgroup_size_control();
+            let pipelines_src = SHADERS
+                .iter()
+                .map(|bytes| (None::<Vec<u32>>, Some(*bytes), false))
+                .chain(used.iter().map(|k| {
+                    if use_coop && coop_spv::eligible(*k) {
+                        (Some(coop_spv::emit_conv(*k)), None, need_sg32)
+                    } else {
+                        let bytes = VARIANTS
+                            .iter()
+                            .find(|(v, _)| v == k)
+                            .expect("a used key has a variant")
+                            .1;
+                        (None, Some(bytes), false)
+                    }
+                }));
+            for (owned_words, static_bytes, req_sg32) in pipelines_src {
+                let words_vec: Vec<u32>;
+                let words: &[u32] = match (owned_words, static_bytes) {
+                    (Some(w), _) => {
+                        words_vec = w;
+                        &words_vec
+                    }
+                    (None, Some(code)) => {
+                        words_vec = crate::decode_spv(code)?;
+                        &words_vec
+                    }
+                    (None, None) => unreachable!(),
+                };
                 let module = d.create_shader_module(
-                    &vk::ShaderModuleCreateInfo::default().code(&words),
+                    &vk::ShaderModuleCreateInfo::default().code(words),
                     None,
                 )?;
+                let mut sg32_info = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
+                    .required_subgroup_size(32);
+                let mut stage = vk::PipelineShaderStageCreateInfo::default()
+                    .stage(vk::ShaderStageFlags::COMPUTE)
+                    .module(module)
+                    .name(c"main");
+                if req_sg32 {
+                    stage = stage.push(&mut sg32_info);
+                }
                 let made = d.create_compute_pipelines(
                     vk::PipelineCache::null(),
                     &[vk::ComputePipelineCreateInfo::default()
@@ -677,12 +722,7 @@ impl Plan {
                             vk::PipelineCreateFlags::empty()
                         })
                         .layout(plan.layout)
-                        .stage(
-                            vk::PipelineShaderStageCreateInfo::default()
-                                .stage(vk::ShaderStageFlags::COMPUTE)
-                                .module(module)
-                                .name(c"main"),
-                        )],
+                        .stage(stage)],
                     None,
                 );
                 d.destroy_shader_module(module, None);
@@ -1564,12 +1604,7 @@ impl SampleProbe {
                         .size(PUSH_WORDS as u32 * 4)]),
                 None,
             )?;
-            let words: Vec<u32> = code
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|c| u32::from_le_bytes(*c))
-                .collect();
+            let words = crate::decode_spv(code)?;
             let module = d.create_shader_module(
                 &vk::ShaderModuleCreateInfo::default().code(&words),
                 None,

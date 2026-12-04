@@ -8,12 +8,13 @@
 //! (`responsivo/telas/gen.py`, `home_page`). Baselines follow [`super::layout`]'s rule for
 //! Chrome's line boxes.
 
-use super::data::{HomeView, Recent, time_text};
+use super::data::{HomeView, Recent, UiData, UiState, time_text};
 use super::draw::{GradientDir, Shape, TextStyle, rgba, white};
 use super::episode::Episode;
 use super::icons;
 use super::layout::{
-    ASCENT, Action, Class, DIM, FLOOR_PRIMARY, FLOOR_TIME, Measure, Page, SOFT, fit,
+    ASCENT, Action, Class, DIM, FLOOR_ICON, FLOOR_PRIMARY, FLOOR_TARGET, FLOOR_TIME, Measure, Page,
+    SOFT, fit,
 };
 use super::text::Msg;
 
@@ -35,10 +36,16 @@ fn y(p: &Page, design: f32) -> f32 {
 }
 
 /// The start screen over the picture of the newest unfinished file, or the first one.
-pub(super) fn layout(p: &mut Page, home: &HomeView, measure: &mut Measure) {
+pub(super) fn layout(
+    p: &mut Page,
+    state: &UiState,
+    data: &UiData,
+    home: &HomeView,
+    measure: &mut Measure,
+) {
     match home.recents.split_first() {
-        Some((newest, others)) => start(p, newest, others, measure),
-        None => first(p, measure),
+        Some((newest, others)) => start(p, state, data, newest, others, measure),
+        None => first(p, state, data, measure),
     }
 }
 
@@ -51,7 +58,14 @@ fn number(n: u32) -> String {
 /// sets the others in a row at the bottom right, beside the newest; Medium and Tall stack
 /// them under it at the left. Tall, and a compact window whose cards would be too small for
 /// their captions, list them in a column, each caption beside its picture.
-fn start(p: &mut Page, newest: &Recent, others: &[Recent], measure: &mut Measure) {
+fn start(
+    p: &mut Page,
+    state: &UiState,
+    data: &UiData,
+    newest: &Recent,
+    others: &[Recent],
+    measure: &mut Measure,
+) {
     let (w, h) = (p.width, p.height);
     let stacked = p.class != Class::Wide;
     let listed = p.class == Class::Tall || (p.compact && p.v(CARD) < 120.0 * p.density());
@@ -83,6 +97,21 @@ fn start(p: &mut Page, newest: &Recent, others: &[Recent], measure: &mut Measure
         (p.v(77.33), p.v(46.99), 77.27),
         (p.v(159.02), p.v(103.13), 80.85),
         0.84,
+    );
+    super::layout::window_controls(p, state, data);
+    let side = p.f(40.0, FLOOR_ICON);
+    let top = (p.v(64.0) + side + p.f(24.0, 14.0)).max(p.header + p.f(24.0, 12.0));
+    let edge = p.v(EDGE);
+    super::layout::update_toast(
+        p,
+        state,
+        data,
+        super::layout::UpdateAnchor::TopRight {
+            left: edge,
+            right: w - edge,
+            top,
+        },
+        measure,
     );
     let (card, card_height) = (p.v(CARD), p.v(162.0));
     let count = others.len() + 1;
@@ -395,9 +424,10 @@ fn logo(p: &mut Page, icon: (f32, f32, f32), word: (f32, f32, f32), alpha: f32) 
 
 /// `variant-c-primeira`: nothing watched yet. The logo, the invitation to drop a file and
 /// "Abrir arquivo O", centered on black.
-fn first(p: &mut Page, measure: &mut Measure) {
+fn first(p: &mut Page, state: &UiState, data: &UiData, measure: &mut Measure) {
     let (w, h) = (p.width, p.height);
     p.fill(0.0, 0.0, w, h, super::draw::black(1.0));
+    super::layout::window_controls(p, state, data);
     let (cx, cy) = (w / 2.0, h / 2.0);
     // The 640 x 212 logo at (960, 476.4): positions from the page's center at (1280, 720).
     logo(
@@ -436,6 +466,23 @@ fn first(p: &mut Page, measure: &mut Measure) {
         (folder.y + folder.h as i32) as f32,
     );
     p.hit(rect, 12.0, Action::OpenPicker);
+    let open_bottom = folder.y as f32 + folder.h as f32 + p.v(12.0).max((FLOOR_TARGET * p.density() - folder.h as f32) / 2.0);
+    let pill_h = super::layout::update_toast_height(p);
+    let center_y = (h - p.f(32.0, 8.0) - pill_h / 2.0)
+        .max(open_bottom + pill_h / 2.0 + 4.0 * p.density())
+        .min(h - pill_h / 2.0 - 2.0 * p.density());
+    let edge = p.v(EDGE);
+    super::layout::update_toast(
+        p,
+        state,
+        data,
+        super::layout::UpdateAnchor::BottomCenter {
+            left: edge,
+            right: w - edge,
+            center_y,
+        },
+        measure,
+    );
 }
 
 /// `variant-c-arraste`: a file dragged over the window. Deep shade, a white frame 40 px in,
@@ -482,7 +529,7 @@ pub(super) fn drop_screen(p: &mut Page, file: Option<&Episode>, measure: &mut Me
 
 #[cfg(test)]
 mod tests {
-    use super::super::data::UiData;
+    use super::super::data::{UiData, UpdateUi};
     use super::super::draw::TextStyle;
     use super::super::layout::{DrawItem, hit, layout};
     use super::*;
@@ -549,6 +596,9 @@ mod tests {
                 area(Action::OpenRecent(1)),
                 area(Action::OpenRecent(2)),
                 area(Action::OpenPicker),
+                area(Action::Minimize),
+                area(Action::Maximize),
+                area(Action::Close),
             ];
             for (i, a) in areas.iter().enumerate() {
                 assert!(
@@ -621,11 +671,85 @@ mod tests {
             hit(&hits, 1280.0, 921.8).map(|h| h.action),
             Some(Action::OpenPicker)
         );
+        assert_eq!(
+            hit(&hits, 2560.0 - 96.0 - 20.0 - 152.0, 64.0 + 20.0).map(|h| h.action),
+            Some(Action::Minimize)
+        );
+        assert_eq!(
+            hit(&hits, 2560.0 - 96.0 - 20.0 - 76.0, 64.0 + 20.0).map(|h| h.action),
+            Some(Action::Maximize)
+        );
+        assert_eq!(
+            hit(&hits, 2560.0 - 96.0 - 20.0, 64.0 + 20.0).map(|h| h.action),
+            Some(Action::Close)
+        );
         assert_eq!(hit(&hits, 1280.0, 300.0), None);
         // Black first: nothing of a picture behind shows through.
         assert!(
             matches!(&items[0], DrawItem::Shape(s) if s.color_a == super::super::draw::black(1.0))
         );
+    }
+
+    #[test]
+    fn update_banner_fits_both_start_screens_without_overlapping() {
+        for screen in [
+            (480, 270),
+            (640, 360),
+            (1280, 720),
+            (1080, 1920),
+            (2560, 1440),
+            (3440, 1440),
+        ] {
+            for scr in [crate::ui::Screen::Inicio, crate::ui::Screen::Primeira] {
+                let mut data = home(scr);
+                data.version = Some("2026.12.2".into());
+                data.update = UpdateUi::Available("2026.12.9".into());
+                let (_, hits) = layout(&Default::default(), &data, screen, &mut fixed);
+                assert_eq!(
+                    hits.iter()
+                        .filter(|h| h.action == Action::UpdateApply)
+                        .count(),
+                    1,
+                    "expected 1 UpdateApply on {scr:?} at {screen:?}"
+                );
+                assert_eq!(
+                    hits.iter()
+                        .filter(|h| h.action == Action::UpdateDismiss)
+                        .count(),
+                    1,
+                    "expected 1 UpdateDismiss on {scr:?} at {screen:?}"
+                );
+                for action in [Action::UpdateApply, Action::UpdateDismiss] {
+                    let up = hits
+                        .iter()
+                        .find(|h| h.action == action)
+                        .unwrap_or_else(|| panic!("missing {action:?} on {scr:?} at {screen:?}"))
+                        .rect;
+                    assert!(
+                        up.x >= 0
+                            && up.y >= 0
+                            && up.x + up.w as i32 <= screen.0 as i32
+                            && up.y + up.h as i32 <= screen.1 as i32,
+                        "{up:?} out of {screen:?}"
+                    );
+                    for other in &hits {
+                        if other.action == action {
+                            continue;
+                        }
+                        let b = other.rect;
+                        let apart = up.x + up.w as i32 <= b.x
+                            || b.x + b.w as i32 <= up.x
+                            || up.y + up.h as i32 <= b.y
+                            || b.y + b.h as i32 <= up.y;
+                        assert!(
+                            apart,
+                            "{action:?} ({up:?}) overlapped {:?} ({b:?}) at {screen:?}",
+                            other.action
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

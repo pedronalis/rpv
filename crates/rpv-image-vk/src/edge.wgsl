@@ -4,23 +4,45 @@
 // in eight-bit code units: the stage divides source codes by 2^(depth-8) and back.
 // params[839] is the word offset of the weights block in `tables`: 0..3 strength and
 // coherence thresholds, 4 word offset of the plane in `restored`, 8.. the weights.
+var<workgroup> edge_tile:array<f32,196>;
+var<workgroup> edge_t:array<vec3<f32>,144>;
+var<workgroup> edge_th:array<vec3<f32>,96>;
+const EDGE_W0:f32=0.40261994689424746;
+const EDGE_W1:f32=0.24420134200323346;
+const EDGE_W2:f32=0.05448868454964433;
 fn edge_scale()->f32 {return f32(1u<<(params[8u]-8u));}
 fn edge_code(p:vec2<i32>,size:vec2<i32>)->f32 {
  let q=vec2<u32>(clamp(p,vec2(0),size-vec2(1)))+vec2(params[2u],params[3u]);
  return sample_code(0u,q.x,q.y)/edge_scale();
 }
-fn edge_tensor(p:vec2<i32>,size:vec2<i32>)->vec3<f32> {
- let q=clamp(p,vec2(0),size-vec2(1));
- let gx=0.5*(edge_code(q+vec2(1,0),size)-edge_code(q-vec2(1,0),size));
- let gy=0.5*(edge_code(q+vec2(0,1),size)-edge_code(q-vec2(0,1),size));
- return vec3(gx*gx,gx*gy,gy*gy);
+fn edge_tile_at(p:vec2<i32>,size:vec2<i32>,ox:i32,oy:i32)->f32 {
+ let c=clamp(p,vec2(0),size-vec2(1));
+ return edge_tile[(c.y-oy)*14+(c.x-ox)];
 }
-fn edge_bucket(p:vec2<i32>,size:vec2<i32>)->u32 {
- var t=vec3<f32>(0.0);var z=0.0;
- for(var d=-2;d<=2;d++) {z+=exp(-0.5*f32(d*d));}
- for(var j=-2;j<=2;j++) {
-  for(var i=-2;i<=2;i++) {t+=exp(-0.5*f32(i*i+j*j))/(z*z)*edge_tensor(p+vec2(i,j),size);}
+fn edge_preload(gid:vec2<u32>,local:u32) {
+ let size=vec2<i32>(i32(dispatch.width),i32(dispatch.height));
+ let ox=i32((gid.x/8u)*8u)-3;let oy=i32((gid.y/8u)*8u)-3;
+ for(var i=local;i<196u;i+=64u) {
+  edge_tile[i]=edge_code(vec2(ox+i32(i%14u),oy+i32(i/14u)),size);
  }
+ workgroupBarrier();
+ for(var i=local;i<144u;i+=64u) {
+  let tx=i32(i%12u);let ty=i32(i/12u);
+  let q=clamp(vec2(ox+1+tx,oy+1+ty),vec2(0),size-vec2(1));
+  let gx=0.5*(edge_tile_at(q+vec2(1,0),size,ox,oy)-edge_tile_at(q-vec2(1,0),size,ox,oy));
+  let gy=0.5*(edge_tile_at(q+vec2(0,1),size,ox,oy)-edge_tile_at(q-vec2(0,1),size,ox,oy));
+  edge_t[i]=vec3(gx*gx,gx*gy,gy*gy);
+ }
+ workgroupBarrier();
+ for(var i=local;i<96u;i+=64u) {
+  let hx=i%8u;let hy=i/8u;let b=hy*12u+hx;
+  edge_th[i]=EDGE_W2*(edge_t[b]+edge_t[b+4u])+EDGE_W1*(edge_t[b+1u]+edge_t[b+3u])+EDGE_W0*edge_t[b+2u];
+ }
+ workgroupBarrier();
+}
+fn edge_bucket(lx:u32,ly:u32)->u32 {
+ let b=ly*8u+lx;
+ let t=EDGE_W2*(edge_th[b]+edge_th[b+32u])+EDGE_W1*(edge_th[b+8u]+edge_th[b+24u])+EDGE_W0*edge_th[b+16u];
  let half_sum=(t.x+t.z)/2.0;
  let disc=sqrt(((t.x-t.z)/2.0)*((t.x-t.z)/2.0)+t.y*t.y);
  let l1=half_sum+disc;let l2=max(half_sum-disc,0.0);
@@ -35,21 +57,29 @@ fn edge_bucket(p:vec2<i32>,size:vec2<i32>)->u32 {
 }
 fn edge_word(i:u32)->f32 {return bitcast<f32>(tables[params[839u]+i]);}
 fn edge_luma(at:vec2<u32>) {
- let size=vec2<i32>(i32(dispatch.width),i32(dispatch.height));
- let p=vec2<i32>(at);
- var window:array<f32,49>;
- var sum=0.0;
- for(var i=0;i<49;i++) {let v=edge_code(p+vec2(i%7-3,i/7-3),size);window[i]=v;sum+=v;}
- let mean=sum/49.0;
- var lo=1.0e9;var hi=-1.0e9;
- for(var dy=2;dy<=4;dy++) {for(var dx=2;dx<=4;dx++) {lo=min(lo,window[dy*7+dx]);hi=max(hi,window[dy*7+dx]);}}
- let weights=params[839u]+8u+edge_bucket(p,size)*196u;
- var out=vec4<f32>(0.0);
- for(var o=0u;o<4u;o++) {
-  var acc=0.0;
-  for(var k=0u;k<49u;k++) {acc+=(window[k]-mean)*bitcast<f32>(tables[weights+o*49u+k]);}
-  out[o]=clamp(acc+mean,lo,hi)/255.0;
+ let lx=at.x%8u;let ly=at.y%8u;
+ var sum=0.0;var lo=1.0e9;var hi=-1.0e9;
+ for(var dy=0u;dy<7u;dy++) {
+  let row=(ly+dy)*14u+lx;
+  for(var dx=0u;dx<7u;dx++) {
+   let v=edge_tile[row+dx];sum+=v;
+   if dy>=2u&&dy<=4u&&dx>=2u&&dx<=4u {lo=min(lo,v);hi=max(hi,v);}
+  }
  }
+ let mean=sum/49.0;
+ let weights=params[839u]+8u+edge_bucket(lx,ly)*196u;
+ var acc=vec4<f32>(0.0);
+ for(var dy=0u;dy<7u;dy++) {
+  let row=(ly+dy)*14u+lx;let ky=dy*7u;
+  for(var dx=0u;dx<7u;dx++) {
+   let d=edge_tile[row+dx]-mean;let k=ky+dx;
+   acc.x+=d*bitcast<f32>(tables[weights+k]);
+   acc.y+=d*bitcast<f32>(tables[weights+49u+k]);
+   acc.z+=d*bitcast<f32>(tables[weights+98u+k]);
+   acc.w+=d*bitcast<f32>(tables[weights+147u+k]);
+  }
+ }
+ let out=clamp(acc+vec4(mean),vec4(lo),vec4(hi))/255.0;
  let plane=tables[params[839u]+4u];
  let width=dispatch.width;
  restored[plane+(2u*at.y)*width+at.x]=pack2x16unorm(out.xy);
@@ -159,6 +189,10 @@ fn edge_convert(at:vec2<u32>) {
  }
  parameter_base=128u;let rgb=wide_color_decode(wide_matrix(samples));
  var destination_at=at;
- if params[4u]==params[6u]&&params[5u]==params[7u] {destination_at+=vec2<u32>(params[45u],params[46u]);}
- textureStore(destination,vec2<i32>(destination_at),wide_pack(rgb));
+ if params[4u]==params[6u]&&params[5u]==params[7u] {
+  destination_at+=vec2<u32>(params[45u],params[46u]);
+  textureStore(destination,vec2<i32>(destination_at),linear_store(rgb));
+ } else {
+  textureStore(destination,vec2<i32>(destination_at),wide_pack(rgb));
+ }
 }

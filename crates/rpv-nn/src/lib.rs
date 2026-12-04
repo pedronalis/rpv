@@ -1,5 +1,6 @@
 //! Parser of the `.rpvnn` neural model file (contract: `lab/nn/FORMAT.md`), shapes and the memory plan.
 //! `exec` runs a model on the GPU as one set of Vulkan compute dispatches per op.
+mod coop_spv;
 mod exec;
 mod frame;
 mod int8;
@@ -16,6 +17,17 @@ mod sample;
 mod variant;
 
 include!(concat!(env!("OUT_DIR"), "/nn-digest.rs"));
+
+/// Digest of the shaders actually selected for this device (`coop`: cooperative matrix path active).
+pub fn shaders_digest(coop: bool) -> u64 {
+    if coop {
+        SHADERS_DIGEST ^ 0x434f_4f50_5f4d_4154
+    } else {
+        SHADERS_DIGEST
+    }
+}
+
+pub use coop_spv::{CoopMatrixSupport, probe_coop_matrix_int8};
 
 pub use exec::{
     BAND_GRAIN_MS, MAX_BANDS, Plan, Precision, SampleProbe, band_counts, download, upload,
@@ -54,6 +66,20 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 fn inv(m: impl Into<String>) -> Error {
     Error::Invalid(m.into())
+}
+
+pub(crate) fn decode_spv(compressed: &[u8]) -> Result<Vec<u32>> {
+    let bytes = miniz_oxide::inflate::decompress_to_vec(compressed)
+        .map_err(|_| inv("invalid neural shader stream"))?;
+    if bytes.len() < 20 || bytes.len() % 4 != 0 || bytes[..4] != 0x0723_0203u32.to_le_bytes() {
+        return Err(inv("invalid neural SPIR-V header"));
+    }
+    Ok(bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|w| u32::from_le_bytes(*w))
+        .collect())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

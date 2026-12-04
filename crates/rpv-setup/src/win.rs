@@ -12,7 +12,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 use std::time::{Duration, Instant};
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;
 use windows_sys::Win32::Graphics::Dwm::DwmFlush;
 use windows_sys::Win32::Graphics::Gdi::{
@@ -22,6 +22,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::{HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
+use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE, VK_RETURN,
@@ -182,11 +183,31 @@ fn first_lang() -> Lang {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct UpdateMode {
+    pub enabled: bool,
+    pub wait_pid: Option<u32>,
+}
+
+fn wait_for_pid(pid: u32) {
+    // SAFETY: valid PID with SYNCHRONIZE access; closed immediately when WaitForSingleObject finishes.
+    let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+    if !handle.is_null() {
+        unsafe {
+            WaitForSingleObject(handle, 10_000);
+            CloseHandle(handle);
+        }
+    }
+}
+
 /// One install attempt: the carried setup written to a fresh private folder, run silently,
 /// then removed. Any failure is a nonzero code.
-fn attempt(hwnd: isize, lang: &str) -> u32 {
+fn attempt(hwnd: isize, lang: &str, wait_pid: Option<u32>) -> u32 {
     if PAYLOAD.is_empty() {
         return 2;
+    }
+    if let Some(pid) = wait_pid {
+        wait_for_pid(pid);
     }
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     let dir = std::env::temp_dir().join(format!("rpv-setup-{}-{stamp}", std::process::id()));
@@ -278,6 +299,7 @@ struct App {
     shown: bool,
     settings_due: Option<f64>,
     last_state: State,
+    update: bool,
 }
 
 impl App {
@@ -289,16 +311,21 @@ impl App {
         (x as f32 / self.painter.scale, y as f32 / self.painter.scale)
     }
 
+    fn spawn_install(&mut self, wait_pid: Option<u32>) {
+        if self.running {
+            return;
+        }
+        self.running = true;
+        let (hwnd, lang) = (self.hwnd as isize, self.scene.lang.code());
+        std::thread::spawn(move || {
+            let code = attempt(hwnd, lang, wait_pid);
+            unsafe { PostMessageW(hwnd as HWND, WM_EXITED, code as usize, 0) };
+        });
+    }
+
     fn act(&mut self, action: Option<Action>) {
         match action {
-            Some(Action::Install) if !self.running => {
-                self.running = true;
-                let (hwnd, lang) = (self.hwnd as isize, self.scene.lang.code());
-                std::thread::spawn(move || {
-                    let code = attempt(hwnd, lang);
-                    unsafe { PostMessageW(hwnd as HWND, WM_EXITED, code as usize, 0) };
-                });
-            }
+            Some(Action::Install) => self.spawn_install(None),
             Some(Action::OpenPlayer) => shell_open(player().as_os_str()),
             _ => {}
         }
@@ -385,11 +412,16 @@ impl App {
             }
             Event::Exited(code) => {
                 self.running = false;
-                // After the setup, so its tested defaults land first in a new config.
-                if code == 0 && let Some(path) = conf::path() {
+                // After the setup, so its tested defaults land first in a new config;
+                // `--update` preserves existing user config.
+                if !self.update && code == 0 && let Some(path) = conf::path() {
                     let _ = conf::set_ui_lang(&path, self.scene.lang.code());
                 }
                 self.scene.exit = Some(code);
+                if self.update && code == 0 {
+                    shell_open(player().as_os_str());
+                    return;
+                }
                 // Closed during the install and it failed: say so instead of vanishing.
                 if code != 0 && self.scene.state == State::Closing {
                     self.scene.reopen_failed(now);
@@ -462,6 +494,9 @@ impl App {
             self.settings_due = None;
             shell_open(OsStr::new(SETTINGS));
         }
+        if self.update && self.scene.exit == Some(0) {
+            return false;
+        }
         if self.scene.state == State::Closing && now - self.scene.since >= 0.5 {
             if !self.running {
                 return false;
@@ -475,7 +510,7 @@ impl App {
     }
 }
 
-pub fn run() {
+pub fn run(update: UpdateMode) {
     let class = wide("rpv-setup");
     let title = wide("rpv");
     let hwnd = unsafe {
@@ -531,10 +566,17 @@ pub fn run() {
         let y = work.top + (work.bottom - work.top - h) / 2;
         SetWindowPos(hwnd, null_mut(), x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
     }
+    let mut scene = Scene::new(first_lang(), 0.0);
+    if update.enabled {
+        scene.as_default = false;
+        scene.state = State::Installing;
+        scene.since = 0.0;
+    }
+    let last_state = scene.state;
     let clock = Instant::now();
     let mut app = App {
         hwnd,
-        scene: Scene::new(first_lang(), 0.0),
+        scene,
         fonts: Fonts::new(),
         painter,
         surface,
@@ -547,8 +589,12 @@ pub fn run() {
         hidden: false,
         shown: false,
         settings_due: None,
-        last_state: State::Welcome,
+        last_state,
+        update: update.enabled,
     };
+    if update.enabled {
+        app.spawn_install(update.wait_pid);
+    }
     let mut msg: MSG = unsafe { std::mem::zeroed() };
     loop {
         let start = Instant::now();

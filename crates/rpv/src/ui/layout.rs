@@ -11,7 +11,8 @@
 //! (`docs/design/interface/mockups/config-v2/responsivo`).
 
 use super::data::{
-    Cost, NextUp, Node, Notice, Panel, Pipeline, Stage, TrackItem, UiData, UiState, time_text,
+    Cost, NextUp, Node, Notice, Panel, Pipeline, Stage, TrackItem, UiData, UiState, UpdateUi,
+    time_text,
 };
 use super::draw::{GradientDir, Rect, Shape, TextStyle, black, reversed, rgba, white};
 use super::icons;
@@ -78,6 +79,12 @@ pub enum Action {
     Sidecar,
     /// Anywhere outside an open panel and the controls: close the panel.
     ClosePanel,
+    /// Top-right window minimize button.
+    Minimize,
+    /// Top-right window maximize/restore button.
+    Maximize,
+    /// Top-right window close button.
+    Close,
     /// Inside an open panel, between its entries: nothing.
     Inside,
     /// The progress line: seek to the clicked fraction of the width.
@@ -116,6 +123,14 @@ pub enum Action {
     /// The room of the font list, which scrolls by at most this many pixels and is scrolled
     /// by the second.
     ScrollFonts(u32, u32),
+    /// The scrollbar track of the font list, carrying its `max` scroll.
+    ScrollFontsTrack(u32),
+    /// Check GitHub Releases now for a newer stable version.
+    UpdateCheck,
+    /// Download and install the available update (or open browser outside AppImage).
+    UpdateApply,
+    /// Dismiss the floating update toast for the current session.
+    UpdateDismiss,
     /// The countdown screen: open the next episode now.
     NextEpisode,
     /// The start screen: play the newest unfinished file from where it was left.
@@ -231,7 +246,7 @@ impl Class {
 pub(super) const FLOOR_TEXT: f32 = 14.0;
 pub(super) const FLOOR_PRIMARY: f32 = 18.0;
 pub(super) const FLOOR_TIME: f32 = 32.0;
-const FLOOR_ICON: f32 = 20.0;
+pub(super) const FLOOR_ICON: f32 = 20.0;
 pub(super) const FLOOR_TARGET: f32 = 32.0;
 
 /// Measures text: the advance of `text` set in `style` with `tracking`, in pixels.
@@ -509,7 +524,7 @@ pub fn layout(
         return (p.items, p.hits);
     }
     if let Some(home) = &data.home {
-        super::home::layout(&mut p, home, measure);
+        super::home::layout(&mut p, state, data, home, measure);
         return (p.items, p.hits);
     }
     if let Some(next) = &data.next {
@@ -521,6 +536,8 @@ pub fn layout(
             action: Action::NextEpisode,
         });
         bottom_corners(&mut p);
+        top_right_corner(&mut p);
+        window_controls(&mut p, state, data);
         next_up(&mut p, next, measure);
         let bar = Bar::new(&p, data, false, false, measure);
         let band = bar.band(&p);
@@ -553,6 +570,7 @@ pub fn layout(
         if state.panel != Panel::Info {
             episode(&mut p, data, measure);
         }
+        window_controls(&mut p, state, data);
     }
     let bar_from = p.items.len();
     if shown {
@@ -584,15 +602,47 @@ pub fn layout(
                     })
                     .fold(p.bar_top(), f32::min);
                 let bottom = ink - p.v(24.0);
-                stats_overlay(&mut p, info, (0.0, bottom), measure);
+                stats_overlay(&mut p, info, (0.0, bottom), shown, measure);
             }
         }
         Panel::Settings => {
             if let Some(view) = &data.settings {
-                super::panels::settings(&mut p, state, view, measure);
+                super::panels::settings(&mut p, state, view, data, measure);
             }
         }
         Panel::None => {}
+    }
+    if !panel
+        && data.next.is_none()
+        && (shown
+            || state.update_toast_until.is_some()
+            || matches!(
+                data.update,
+                UpdateUi::Downloading(..) | UpdateUi::Installing(_)
+            ))
+    {
+        let (side, pad, _) = window_controls_metrics(&p);
+        let controls_top = p.v(64.0) + side + pad as f32 + p.f(18.0, 10.0);
+        let num_sz = p.f(96.0, FLOOR_PRIMARY);
+        let title_sz = p.f(44.0, FLOOR_PRIMARY);
+        let base_floor = p
+            .v(TITLE_BASELINE)
+            .max(p.v(64.0) + ASCENT * num_sz)
+            .max(p.v(64.0) + 1.25 * p.v(26.0) + 0.76 * title_sz);
+        let header_floor = base_floor + (DESCENT * num_sz).max((DESCENT + 0.025) * title_sz);
+        let top = (header_floor.max(p.header) + p.f(22.0, 10.0)).max(controls_top);
+        let edge = p.v(EDGE);
+        update_toast(
+            &mut p,
+            state,
+            data,
+            UpdateAnchor::TopRight {
+                left: edge,
+                right: w - edge,
+                top,
+            },
+            measure,
+        );
     }
     if let Some((notice, _)) = state.notice {
         quick_notice(&mut p, notice, data, measure);
@@ -600,7 +650,266 @@ pub fn layout(
     (p.items, p.hits)
 }
 
-/// `.vig.floor`, `.vig.tl`, `.vig.bl`, `.vig.br`.
+/// Anchor placement for the floating obsidian+amber update pill.
+pub(super) enum UpdateAnchor {
+    BottomCenter {
+        left: f32,
+        right: f32,
+        center_y: f32,
+    },
+    TopRight {
+        left: f32,
+        right: f32,
+        top: f32,
+    },
+}
+
+/// Pill height of [`update_toast`] in window pixels.
+pub(super) fn update_toast_height(p: &Page) -> f32 {
+    let d = p.density();
+    p.f(68.0, 44.0).max(FLOOR_TARGET * d + 8.0 * d)
+}
+
+/// Stylish floating update pill shown on the start screen and on playback startup.
+pub(super) fn update_toast(
+    p: &mut Page,
+    state: &UiState,
+    data: &UiData,
+    anchor: UpdateAnchor,
+    measure: &mut Measure,
+) {
+    if state.update_dismissed {
+        return;
+    }
+    const AMBER: u32 = rgba(236, 184, 110, 1.0);
+    const AMBER_SOFT: u32 = rgba(236, 184, 110, 0.16);
+    const AMBER_RING: u32 = rgba(236, 184, 110, 0.38);
+    const SURFACE_TOP: u32 = rgba(22, 23, 29, 0.94);
+    const SURFACE_BOT: u32 = rgba(12, 13, 17, 0.96);
+    const BTN_INK: u32 = rgba(16, 16, 20, 1.0);
+
+    let lang = p.lang;
+    let (msg, btn_label, progress, is_failed): (String, Option<&str>, Option<f32>, bool) =
+        match &data.update {
+            UpdateUi::Available(v) => (
+                Msg::UpdateReady.fill(lang, v),
+                Some(Msg::UpdateAction.text(lang)),
+                None,
+                false,
+            ),
+            UpdateUi::Downloading(v, Some(pct)) => (
+                Msg::UpdateDownloading.fill(lang, &format!("{v} · {pct}%")),
+                None,
+                Some(f32::from(*pct) / 100.0),
+                false,
+            ),
+            UpdateUi::Downloading(v, None) => (
+                Msg::UpdateDownloadingPlain.fill(lang, v),
+                None,
+                Some(0.35),
+                false,
+            ),
+            UpdateUi::Installing(_) => (
+                Msg::UpdateInstalling.text(lang).to_owned(),
+                None,
+                Some(1.0),
+                false,
+            ),
+            UpdateUi::Failed => (
+                Msg::UpdateFailedShort.text(lang).to_owned(),
+                Some(Msg::UpdateRetry.text(lang)),
+                None,
+                true,
+            ),
+            UpdateUi::None | UpdateUi::Checking | UpdateUi::UpToDate => return,
+        };
+
+    let (bound_l, bound_r, y, centered) = match anchor {
+        UpdateAnchor::BottomCenter {
+            left,
+            right,
+            center_y,
+        } => {
+            let h = update_toast_height(p);
+            (left, right, center_y - h / 2.0, true)
+        }
+        UpdateAnchor::TopRight { left, right, top } => (left, right, top, false),
+    };
+    let d = p.density();
+    let max_w = (bound_r - bound_l).max(0.0);
+    if max_w < 180.0 * d {
+        return;
+    }
+
+    let pill_h = update_toast_height(p);
+    let radius = pill_h / 2.0;
+    let pad_x = p.f(14.0, 8.0);
+    let gap = p.f(14.0, 8.0);
+    let show_badge = max_w >= 280.0 * d;
+    let badge_d = pill_h - p.f(20.0, 12.0);
+    let msg_style = p.style_min(
+        24.0,
+        FLOOR_TEXT,
+        420.0,
+        if is_failed { AMBER } else { white(0.95) },
+    );
+
+    let actionable = btn_label.is_some();
+    let btn_h = pill_h - p.f(20.0, 12.0);
+    let btn_pad = p.f(22.0, 12.0);
+    let btn_style = p.style_min(22.0, FLOOR_TEXT, 520.0, BTN_INK);
+    let btn_adv = btn_label.map_or(0.0, |l| measure(&btn_style, l, 0.0));
+    let btn_w = btn_label.map_or(0.0, |_| (btn_adv + 2.0 * btn_pad).max(FLOOR_TARGET * d));
+
+    let close_d = (pill_h - p.f(22.0, 12.0))
+        .max(FLOOR_TARGET * d)
+        .min(pill_h - 4.0 * d);
+    let close_gap = p.f(8.0, 4.0);
+
+    let fixed_w = pad_x * 2.0
+        + if show_badge { badge_d + gap } else { 0.0 }
+        + if actionable {
+            gap + btn_w + close_gap + close_d
+        } else {
+            0.0
+        };
+    let text_room = (max_w - fixed_w).max(0.0);
+    let shown = fit(&msg, &msg_style, text_room, measure);
+    if shown.is_empty() && !actionable {
+        return;
+    }
+    let text_w = if shown.is_empty() {
+        0.0
+    } else {
+        measure(&msg_style, &shown, 0.0)
+    };
+    let pill_w = (fixed_w + text_w).min(max_w);
+    let x = if centered {
+        bound_l + ((max_w - pill_w) / 2.0).max(0.0)
+    } else {
+        (bound_r - pill_w).max(bound_l)
+    };
+
+    let pill_rect = p.rect(x, y, x + pill_w, y + pill_h);
+    let shadow_rect = p.rect(
+        x - 3.0 * d,
+        y + 4.0 * d,
+        x + pill_w + 3.0 * d,
+        y + pill_h + 6.0 * d,
+    );
+    let inner_rect = p.rect(
+        x + 1.0,
+        y + 1.0,
+        (x + pill_w - 1.0).max(x + 1.0),
+        (y + pill_h - 1.0).max(y + 1.0),
+    );
+    p.shape(Shape::solid(shadow_rect, radius + 3.0 * d, black(0.42)));
+    p.shape(Shape::solid(pill_rect, radius, white(0.16)));
+    p.shape(Shape {
+        rect: inner_rect,
+        radius: (radius - 1.0).max(0.0),
+        color_a: SURFACE_TOP,
+        color_b: SURFACE_BOT,
+        gradient_dir: GradientDir::Vertical,
+        mask: [255, 255],
+    });
+
+    let mut cur_x = x + pad_x;
+    let mid_y = y + pill_h / 2.0;
+    if show_badge {
+        let bx = (cur_x + badge_d / 2.0).round() as i32;
+        let by = mid_y.round() as i32;
+        let bd = badge_d.round() as u32;
+        p.shape(Shape::circle(bx, by, bd, AMBER_RING));
+        p.shape(Shape::circle(bx, by, bd.saturating_sub(2), AMBER_SOFT));
+        let icon_side = badge_d * 0.56;
+        p.icon_px(
+            icons::UPDATE,
+            cur_x + (badge_d - icon_side) / 2.0,
+            mid_y,
+            icon_side,
+            3.0,
+            AMBER,
+        );
+        cur_x += badge_d + gap;
+    }
+
+    if !shown.is_empty() {
+        let msg_base = baseline_in(y, pill_h, msg_style.size);
+        p.text(msg_style, &shown, cur_x, msg_base, 0.0);
+    }
+
+    if let Some(label) = btn_label {
+        let close_x = x + pill_w - pad_x - close_d;
+        let close_y = mid_y - close_d / 2.0;
+        let dismiss_rect = p.rect(close_x, close_y, close_x + close_d, close_y + close_d);
+        let btn_x = (close_x - close_gap - btn_w).max(cur_x);
+        let btn_y = mid_y - btn_h / 2.0;
+        let btn_rect = p.rect(btn_x, btn_y, btn_x + btn_w, btn_y + btn_h);
+        let apply_right = (dismiss_rect.x as f32 - 2.0).max(x + 1.0);
+        let apply_rect = p.rect(x, y, apply_right, y + pill_h);
+
+        let btn_hovered = super::panels::hovered(state, apply_rect);
+        let close_hovered = super::panels::hovered(state, dismiss_rect);
+        p.shape(Shape::solid(
+            btn_rect,
+            btn_h / 2.0,
+            white(if btn_hovered { 1.0 } else { 0.92 }),
+        ));
+        let btn_tx = btn_x + (btn_w - btn_adv) / 2.0;
+        let btn_base = baseline_in(btn_y, btn_h, btn_style.size);
+        p.text(btn_style, label, btn_tx, btn_base, 0.0);
+
+        if close_hovered {
+            p.shape(Shape::circle(
+                dismiss_rect.x + dismiss_rect.w as i32 / 2,
+                dismiss_rect.y + dismiss_rect.h as i32 / 2,
+                dismiss_rect.w.min(dismiss_rect.h),
+                white(0.12),
+            ));
+        }
+        let icon_side = p.f(18.0, 11.0);
+        p.icon_px(
+            icons::CLOSE,
+            close_x + (close_d - icon_side) / 2.0,
+            mid_y,
+            icon_side,
+            3.2,
+            white(if close_hovered { 0.98 } else { 0.56 }),
+        );
+
+        if apply_rect.w > 0 && apply_rect.x + apply_rect.w as i32 <= dismiss_rect.x {
+            p.hits.push(HitRect {
+                rect: apply_rect,
+                action: Action::UpdateApply,
+            });
+        }
+        p.hits.push(HitRect {
+            rect: dismiss_rect,
+            action: Action::UpdateDismiss,
+        });
+    } else if let Some(frac) = progress {
+        let track_l = x + radius;
+        let track_r = (x + pill_w - radius).max(track_l + 4.0);
+        let bar_h = p.f(3.0, 2.0);
+        let bar_y = y + pill_h - bar_h - p.f(4.0, 2.0);
+        let bar_r = bar_h / 2.0;
+        p.shape(Shape::solid(
+            p.rect(track_l, bar_y, track_r, bar_y + bar_h),
+            bar_r,
+            white(0.12),
+        ));
+        let fill_r = track_l + (track_r - track_l) * frac.clamp(0.05, 1.0);
+        p.shape(Shape::solid(
+            p.rect(track_l, bar_y, fill_r, bar_y + bar_h),
+            bar_r,
+            AMBER,
+        ));
+    }
+}
+
+/// `.vig.floor`, `.vig.tl`, `.vig.bl`, `.vig.br`, plus a compact top-right corner shade
+/// behind the window close button.
 fn corners(p: &mut Page) {
     floor(p);
     let tl = p.rect(0.0, 0.0, p.v(1200.0), p.v(420.0));
@@ -609,7 +918,76 @@ fn corners(p: &mut Page) {
         &[(0.0, 0.72), (0.45, 0.38), (1.0, 0.0)],
         &[(0.0, 1.0), (0.4, 0.75), (1.0, 0.0)],
     );
+    top_right_corner(p);
     lower_corners(p);
+}
+
+fn top_right_corner(p: &mut Page) {
+    let w = p.width;
+    let tr = p.rect((w - p.v(560.0)).max(0.0), 0.0, w, p.v(260.0));
+    p.vignette(
+        tr,
+        &[(0.0, 0.64), (0.5, 0.28), (1.0, 0.0)],
+        &reversed(&[(0.0, 1.0), (0.45, 0.7), (1.0, 0.0)]),
+    );
+}
+
+/// Geometry of the top-right `−`, `□`/`❐`, `×` window controls: `(side, hit_pad, step)`.
+fn window_controls_metrics(p: &Page) -> (f32, i32, f32) {
+    let side = p.f(40.0, FLOOR_ICON);
+    let floor = FLOOR_TARGET * p.density();
+    let pad = p.v(12.0).round().max(((floor - side) / 2.0).ceil()) as i32;
+    let hit_w = side.round() as f32 + 2.0 * pad as f32;
+    let step = (side + p.f(36.0, 14.0)).max(hit_w + 2.0 * p.density());
+    (side, pad, step)
+}
+
+/// Total width covered by the three top-right window controls.
+pub(super) fn window_controls_width(p: &Page) -> f32 {
+    let (side, _, step) = window_controls_metrics(p);
+    2.0 * step + side
+}
+
+/// Top-right minimize, maximize/restore and close window controls.
+pub(super) fn window_controls(p: &mut Page, state: &UiState, data: &UiData) {
+    let (side, pad, step) = window_controls_metrics(p);
+    let close_x = p.width - p.v(EDGE) - side;
+    let center = p.v(64.0) + side / 2.0;
+    let max_icon = if data.maximized || data.fullscreen {
+        icons::RESTORE
+    } else {
+        icons::MAXIMIZE
+    };
+    let buttons = [
+        (close_x - 2.0 * step, icons::MINIMIZE, Action::Minimize),
+        (close_x - step, max_icon, Action::Maximize),
+        (close_x, icons::CLOSE, Action::Close),
+    ];
+    for (x, icon, action) in buttons {
+        let icon_rect = Rect {
+            x: x.round() as i32,
+            y: (center - side / 2.0).round() as i32,
+            w: side.round() as u32,
+            h: side.round() as u32,
+        };
+        let hit_rect = Rect {
+            x: icon_rect.x - pad,
+            y: icon_rect.y - pad,
+            w: icon_rect.w + 2 * pad as u32,
+            h: icon_rect.h + 2 * pad as u32,
+        };
+        let alpha = if super::panels::hovered(state, hit_rect) {
+            1.0
+        } else {
+            DIM
+        };
+        p.icon_px(icon, x, center, side, 3.2, white(alpha));
+        p.hits.push(HitRect {
+            rect: hit_rect,
+            action,
+        });
+    }
+    p.header = p.header.max(center + side / 2.0);
 }
 
 /// `.vig.floor`, `.vig.bl`, `.vig.br`: the corners of mockup 6, without the top one.
@@ -702,13 +1080,16 @@ fn episode(p: &mut Page, data: &UiData, measure: &mut Measure) {
         p.width,
         number_style.size,
     );
-    // The wide title may run to 1700 px from the page's edge, on two lines.
+    // The wide title may run to 1700 px from the page's edge, on two lines, while keeping
+    // clear of the top-right window controls.
+    let close_reserve = window_controls_width(p) + p.f(36.0, 16.0);
+    let max_right = width - edge - close_reserve;
     let long_room = p.v(1700.0);
     let room = |x: f32| {
         if wide {
-            (edge + long_room - x).min(width - edge - x)
+            (edge + long_room - x).min(max_right - x)
         } else {
-            (width - 2.0 * edge - 3.0 * number_size).min(width - edge - x)
+            (width - 2.0 * edge - 3.0 * number_size).min(max_right - x)
         }
     };
     let (mut with_of, mut with_series) = (true, series.is_some());
@@ -1840,6 +2221,7 @@ fn stats_overlay(
     p: &mut Page,
     info: &Pipeline,
     (top_min, bottom_max): (f32, f32),
+    close_shown: bool,
     measure: &mut Measure,
 ) {
     const AMBER: u32 = rgba(236, 184, 110, 0.95);
@@ -1947,10 +2329,15 @@ fn stats_overlay(
 
     let mut y = top;
     if with_file {
+        let file_right = if close_shown {
+            p.v(EDGE) + window_controls_width(p) + p.f(24.0, 12.0)
+        } else {
+            p.v(48.0)
+        };
         let name = fit(
             &info.file,
             &file_style,
-            p.width - label_x - p.v(48.0),
+            (p.width - label_x - file_right).max(0.0),
             measure,
         );
         let baseline = baseline_in(y, file_line, file_style.size);
@@ -2177,7 +2564,8 @@ pub fn choice_names(key: Key, lang: UiLang) -> Vec<&'static str> {
         | Key::ImageChromaGuided
         | Key::Resume
         | Key::StillLock
-        | Key::SubStyleAss => &[OnMasc, OffMasc],
+        | Key::SubStyleAss
+        | Key::AutoUpdate => &[OnMasc, OffMasc],
         Key::ImageEdgeUpscale => &[OnFem, OffFem],
         Key::Hwdec => &[Auto, Never],
         Key::CadenceDedup => &[Auto, OffMasc],
@@ -2891,14 +3279,14 @@ mod tests {
         assert!(items.iter().any(|i| matches!(i, DrawItem::Shape(s)
             if s.color_a == white(0.66) && s.rect.x as f32 <= full.1 + 1.0
                 && (s.rect.y - full.2).abs() < 30)));
-        // A rule over every row: two in each mode's column, nine in the third.
+        // A rule over every row: two in Picture, three in Motion, ten in the third.
         let rules = items
             .iter()
             .filter(
                 |i| matches!(i, DrawItem::Shape(s) if s.rect.h == 1 && s.color_a == white(0.16)),
             )
             .count();
-        assert_eq!(rules, 2 + 2 + 9);
+        assert_eq!(rules, 2 + 3 + 10);
         answers(
             &hits,
             &[
@@ -2921,6 +3309,8 @@ mod tests {
                 Action::Setting(Key::AutoplayNext, Some(1)),
                 Action::Setting(Key::Resume, Some(0)),
                 Action::Setting(Key::Resume, None),
+                Action::Setting(Key::AutoUpdate, Some(0)),
+                Action::UpdateCheck,
                 Action::Settings,
             ],
         );
@@ -3143,12 +3533,31 @@ mod tests {
         assert_eq!(at("Próximo").2, 1244);
         assert_eq!(at("8").2, 1368);
         assert_eq!(at("23:05").2, 1374);
-        // No episode corner, no controls and no clock: only the countdown and the time.
+        // No episode corner, no controls and no clock: only the countdown, the time and window controls.
         assert!(
             !t.iter()
                 .any(|r| r.0 == "Realidade" || r.0.contains("termina"))
         );
-        assert!(!items.iter().any(|i| matches!(i, DrawItem::Icon { .. })));
+        assert!(items.iter().all(|i| !matches!(
+            i,
+            DrawItem::Icon { path, .. }
+                if !matches!(
+                    *path,
+                    icons::MINIMIZE | icons::MAXIMIZE | icons::RESTORE | icons::CLOSE
+                )
+        )));
+        assert_eq!(
+            hit(&hits, 2560.0 - 96.0 - 20.0 - 152.0, 64.0 + 20.0).map(|h| h.action),
+            Some(Action::Minimize)
+        );
+        assert_eq!(
+            hit(&hits, 2560.0 - 96.0 - 20.0 - 76.0, 64.0 + 20.0).map(|h| h.action),
+            Some(Action::Maximize)
+        );
+        assert_eq!(
+            hit(&hits, 2560.0 - 96.0 - 20.0, 64.0 + 20.0).map(|h| h.action),
+            Some(Action::Close)
+        );
         // The line: 400 px, 80 % white, 4 px tall at 1359.
         let fills: Vec<Rect> = items
             .iter()
@@ -3308,5 +3717,169 @@ mod tests {
         assert!(
             matches!(items.last(), Some(DrawItem::Text { text, .. }) if text == "\u{2212}1 min")
         );
+    }
+
+    #[test]
+    fn close_button_fits_every_window_and_keeps_info_panel_tall() {
+        for screen in [
+            (480, 270),
+            (640, 360),
+            (1280, 720),
+            (1080, 1920),
+            (2560, 1440),
+            (3440, 1440),
+        ] {
+            for scr in [crate::ui::Screen::Barra, crate::ui::Screen::Config] {
+                let (state, mut data, _) = scr.fixture(screen).unwrap();
+                data.fullscreen = false;
+                data.maximized = false;
+                let (items, hits) = layout(&state, &data, screen, &mut fixed);
+                let mut rects = Vec::new();
+                for action in [Action::Minimize, Action::Maximize, Action::Close] {
+                    let rect = hits
+                        .iter()
+                        .find(|h| h.action == action)
+                        .unwrap_or_else(|| panic!("missing {action:?} on {scr:?} at {screen:?}"))
+                        .rect;
+                    assert!(
+                        rect.x >= 0
+                            && rect.y >= 0
+                            && rect.x + rect.w as i32 <= screen.0 as i32
+                            && rect.y + rect.h as i32 <= screen.1 as i32,
+                        "{action:?} {rect:?} out of {screen:?}"
+                    );
+                    let cx = rect.x as f32 + rect.w as f32 / 2.0;
+                    let cy = rect.y as f32 + rect.h as f32 / 2.0;
+                    assert_eq!(hit(&hits, cx, cy).map(|h| h.action), Some(action));
+                    rects.push(rect);
+                }
+                for (i, a) in rects.iter().enumerate() {
+                    for b in &rects[i + 1..] {
+                        let apart = a.x + a.w as i32 <= b.x
+                            || b.x + b.w as i32 <= a.x
+                            || a.y + a.h as i32 <= b.y
+                            || b.y + b.h as i32 <= a.y;
+                        assert!(apart, "{a:?} over {b:?} at {screen:?}");
+                    }
+                }
+                assert!(
+                    items.iter().any(|it| matches!(it, DrawItem::Icon { path, .. } if *path == super::super::icons::MAXIMIZE))
+                );
+                data.maximized = true;
+                let (max_items, _) = layout(&state, &data, screen, &mut fixed);
+                assert!(
+                    max_items.iter().any(|it| matches!(it, DrawItem::Icon { path, .. } if *path == super::super::icons::RESTORE))
+                );
+            }
+        }
+        // Info overlay with idle cursor has no window controls.
+        let (state, data, _) = crate::ui::Screen::Info.fixture((2560, 1440)).unwrap();
+        let (_, hits) = layout(&state, &data, (2560, 1440), &mut fixed);
+        assert!(!hits.iter().any(|h| matches!(h.action, Action::Minimize | Action::Maximize | Action::Close)));
+        // Info overlay with visible controls keeps window controls above bar_from, so the panel keeps its room.
+        let mut state_shown = state.clone();
+        state_shown.visible_until = Some(std::time::Instant::now());
+        let (items, hits) = layout(&state_shown, &data, (2560, 1440), &mut fixed);
+        assert!(hits.iter().any(|h| h.action == Action::Minimize));
+        assert!(hits.iter().any(|h| h.action == Action::Maximize));
+        assert!(hits.iter().any(|h| h.action == Action::Close));
+        assert!(texts(&items).iter().any(|r| r.0 == "Decodificação"));
+    }
+
+    #[test]
+    fn font_search_filters_preserving_original_indices_and_heading_clicks() {
+        let (mut state, mut data, _) = crate::ui::Screen::Fonte.fixture((2560, 1440)).unwrap();
+        let families = data.settings.as_ref().unwrap().families.clone();
+        let target_idx = families
+            .iter()
+            .position(|f| f == "Open Sans")
+            .expect("Open Sans in fixture");
+        state.font_query = "open".into();
+        let (items, hits) = layout(&state, &data, (2560, 1440), &mut fixed);
+        let font_hits: Vec<_> = hits
+            .iter()
+            .filter_map(|h| match h.action {
+                Action::Family(i) => Some(i),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(font_hits, vec![target_idx as u16]);
+        // Clicking the "Fonte" heading hits Action::Fonts rather than being shadowed by ScrollFonts.
+        let heading = hits.iter().find(|h| h.action == Action::Fonts).unwrap().rect;
+        assert_eq!(
+            hit(
+                &hits,
+                heading.x as f32 + heading.w as f32 / 2.0,
+                heading.y as f32 + heading.h as f32 / 2.0
+            )
+            .map(|h| h.action),
+            Some(Action::Fonts)
+        );
+        // Searching an empty match leaves zero family hits cleanly without panicking.
+        state.font_query = "zzzz-nonexistent".into();
+        let (_, empty_hits) = layout(&state, &data, (2560, 1440), &mut fixed);
+        assert!(!empty_hits.iter().any(|h| matches!(h.action, Action::Family(_))));
+        // Scrollbar appears when the family list overflows.
+        state.font_query.clear();
+        let view = data.settings.as_mut().unwrap();
+        view.families = (0..60).map(|i| format!("Font {i:02}")).collect();
+        let (_, scroll_hits) = layout(&state, &data, (1280, 720), &mut fixed);
+        assert!(scroll_hits.iter().any(|h| matches!(h.action, Action::ScrollFontsTrack(_))));
+        let _ = items;
+    }
+
+    #[test]
+    fn update_toast_fits_playback_without_overlapping_controls_or_bar() {
+        for screen in [(1280, 720), (1920, 1080), (2560, 1440)] {
+            let mut y_seen: Option<(i32, i32)> = None;
+            for visible in [false, true] {
+                let mut state = if visible { shown() } else { UiState::default() };
+                state.update_toast_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(10));
+                let mut data = crate::ui::Screen::Pausa.fixture(screen).unwrap().1;
+                data.paused = visible;
+                data.version = Some("2026.12.2".into());
+                data.update = UpdateUi::Available("2026.12.9".into());
+                let (_, hits) = layout(&state, &data, screen, &mut fixed);
+                let apply = hits.iter().find(|h| h.action == Action::UpdateApply).unwrap().rect;
+                let dismiss = hits.iter().find(|h| h.action == Action::UpdateDismiss).unwrap().rect;
+                if let Some((ay, dy)) = y_seen {
+                    assert_eq!((apply.y, dismiss.y), (ay, dy), "toast shifted vertically at {screen:?}");
+                } else {
+                    y_seen = Some((apply.y, dismiss.y));
+                }
+                assert!(apply.x >= 0 && apply.y >= 0);
+                assert!(dismiss.x + dismiss.w as i32 <= screen.0 as i32);
+                assert!(apply.x + apply.w as i32 <= dismiss.x, "{apply:?} vs {dismiss:?}");
+                if let Some(close) = hits.iter().find(|h| h.action == Action::Close) {
+                    assert!(apply.y >= close.rect.y + close.rect.h as i32);
+                }
+                for other in &hits {
+                    if matches!(other.action, Action::UpdateApply | Action::UpdateDismiss | Action::ClosePanel) {
+                        continue;
+                    }
+                    let b = other.rect;
+                    let apart = |a: Rect, b: Rect| {
+                        a.x + a.w as i32 <= b.x
+                            || b.x + b.w as i32 <= a.x
+                            || a.y + a.h as i32 <= b.y
+                            || b.y + b.h as i32 <= a.y
+                    };
+                    assert!(apart(apply, b), "{apply:?} overlapped {:?} ({b:?}) at {screen:?}", other.action);
+                    assert!(apart(dismiss, b), "{dismiss:?} overlapped {:?} ({b:?}) at {screen:?}", other.action);
+                }
+
+                // Dismissed state removes both toast hits.
+                state.update_dismissed = true;
+                let (_, dismissed_hits) = layout(&state, &data, screen, &mut fixed);
+                assert!(!dismissed_hits.iter().any(|h| matches!(h.action, Action::UpdateApply | Action::UpdateDismiss)));
+            }
+
+            // Downloading state renders progress bar cleanly without dismiss hit.
+            let mut dl_data = crate::ui::Screen::Pausa.fixture(screen).unwrap().1;
+            dl_data.paused = false;
+            dl_data.update = UpdateUi::Downloading("2026.12.9".into(), Some(64));
+            let (_, dl_hits) = layout(&UiState::default(), &dl_data, screen, &mut fixed);
+            assert!(!dl_hits.iter().any(|h| matches!(h.action, Action::UpdateApply | Action::UpdateDismiss)));
+        }
     }
 }

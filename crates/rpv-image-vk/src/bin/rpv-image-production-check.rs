@@ -80,6 +80,7 @@ fn settings(src: [u32; 2], output: [u32; 2], packing: Packing, depth: u8, kind: 
         neural: false,
         chroma_guided: false,
         measure_peak: false,
+        linear_fp16: false,
     }
 }
 /// The player's image path: polar upscaling (sigmoid/PQ domain) and IPT tone.

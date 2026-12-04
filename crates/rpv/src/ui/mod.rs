@@ -15,7 +15,7 @@ mod track_names;
 
 pub use data::{
     Chapter, ClockTime, Countdown, HomeView, LanguageChoice, LooksPage, NameEdit, NextUp, Notice,
-    Panel, Recent, SettingsView, TrackItem, UiData, UiState,
+    Panel, Recent, SettingsView, TrackItem, UiData, UiState, UpdateUi,
 };
 pub use draw::Fonts;
 pub use episode::Episode;
@@ -29,6 +29,7 @@ pub fn draw(
     screen: (u32, u32),
     fonts: &mut Fonts,
 ) -> Result<(Vec<u32>, Vec<HitRect>), String> {
+    fonts.trim_system_faces();
     fonts.set_lang(data.lang);
     let mut error = None;
     let (items, hits) = layout(state, data, screen, &mut |style, text, tracking| {
@@ -225,6 +226,7 @@ impl Screen {
             paused,
             clock,
             fullscreen: true,
+            maximized: false,
             // Bokurano 18's streams, as `track_items` names them.
             audio: vec![
                 track(1, &named("por"), "Álamo AC3 2.0", true),
@@ -313,6 +315,7 @@ impl Screen {
                         "Meu anime".into()
                     },
                     sub_style_ass: false,
+                    auto_update: true,
                 };
                 SettingsView {
                     audio: vec![language("jpn"), language("por"), language("eng")],
@@ -350,6 +353,8 @@ impl Screen {
             dragging: None,
             lang,
             scale_factor: 1.0,
+            version: None,
+            update: UpdateUi::None,
         };
         let mut state = UiState::default();
         // The controls show on every screen but the notice, which stands alone.

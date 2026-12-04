@@ -218,8 +218,10 @@ impl Session {
             .setup_reference_slot(&setup)
             .reference_slots(&references)
             .push(&mut codec);
-        let (success, buffer) = self.gpu.submit_reusing(&info, &bound, &image, buffer)?;
-        self.bitstream = Some(buffer);
+        let (success, reused) = self.gpu.submit_reusing(&info, &bound, &image, buffer)?;
+        if let Some(b) = reused {
+            self.bitstream = Some(b);
+        }
         let a = &self.params.sps;
         let color = a.vui.as_ref().map_or(
             ColorInfo {

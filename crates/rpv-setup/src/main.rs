@@ -54,7 +54,25 @@ fn main() {
         return;
     }
     #[cfg(windows)]
-    win::run();
+    {
+        let mut update = win::UpdateMode::default();
+        let mut i = 0;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--update" => update.enabled = true,
+                "--wait-pid" => {
+                    update.enabled = true;
+                    if let Some(pid) = args.get(i + 1).and_then(|s| s.parse::<u32>().ok()) {
+                        update.wait_pid = Some(pid);
+                        i += 1;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        win::run(update);
+    }
     #[cfg(not(windows))]
     {
         eprintln!("usage: rpv-setup --frames <dir> [--scale s]");

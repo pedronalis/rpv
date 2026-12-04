@@ -60,7 +60,7 @@ player confirma o teste: Mushoku S01E03 por volta de 142–200 s, interpolação
   Completa 8,9/11. Árvore 20,7–24,1 px, Arslan parado 0,4–0,6 px/1 em todos; panorâmicas seguem o
   caminho (mushoku-pan 61–83 px, sem perda). O grão é o da etapa 1. A previsão de piso com a trava
   (2,69 px, 5 pulos) fica como alvo da 3.3, que mede a trava sem síntese nenhuma.
-- [ ] 3. A trava, dimensionada nos dados limpos, nos quatro modos. Herda o portão de grão da etapa 1
+- [x] 3. A trava, dimensionada nos dados limpos, nos quatro modos. Herda o portão de grão da etapa 1
   (degraus > 0,2 perto de 0 em cada modo; hoje 16/33/39, cada um uma imagem de 60–100 ms sem restauração
   numa troca quadro ↔ inventada). Desenho: o deslocamento da trava é um parâmetro do desenho do quadro
   do arquivo (não é imagem nova nem passa pela síntese), aplicado dentro da única ampliação; a
@@ -71,7 +71,7 @@ player confirma o teste: Mushoku S01E03 por volta de 142–200 s, interpolação
     (~3 min, 4 núcleos) com os autotestes de `lock.py` e a mesma resposta de `ahead.py` numa cena.
     Fechada (28/11): `cargo test -p rpv` verde pela guarda (528 testes), com a réplica quadro a quadro
     de `lock.py` sobre os pares reais (`tests/fixtures/camera-lock.tsv`).
-  - [ ] 3.2 Deslocamento dentro do escalador, um caminho por vez, na ordem do uso do Pedro: polar (rede 1x,
+  - [x] 3.2 Deslocamento dentro do escalador, um caminho por vez, na ordem do uso do Pedro: polar (rede 1x,
     1080 → 1440, o caso dele), separável (etapa de borda ou rede desligada: tabela de pesos refeita quando o
     deslocamento muda, em pixels da entrada dobrada), imagem desligada (desenho amostrado no lugar da cópia
     direta), tamanho igual (sem etapa de escala). Legenda e OSD não se movem; borda descoberta: repete a
@@ -114,7 +114,8 @@ player confirma o teste: Mushoku S01E03 por volta de 142–200 s, interpolação
   `~/.cache/rpv-camera/stand/voto19-key.txt`): o novo venceu a cena que flutua, a árvore e a panorâmica;
   cena parada igual ("deu certo a correção"). Régua: cena que flutua 14,3 px/26 pulos → 4,7/0; árvore,
   panorâmica e Arslan sem perda. Instalado `fc9a9e9` (`1003af89…`); volta em
-  `target/installed-before-estabiliza/rpv` (`62736537…`). A 3.2 segue aberta só pela prova de GPU.
+  `target/installed-before-estabiliza/rpv` (`62736537…`). Prova de GPU da 3.2 passou em 30/11 (`lock_shift`, validação Vulkan ligada): variação do grão de 0 a 0,5 px até 0,005 no polar e 0,021 no Lanczos3 (limite 0,05).
+  A trava virou a opção `still-lock`, desligada por padrão (`7ee65e6`, instalada em 29/11).
 
 ## Riscos
 

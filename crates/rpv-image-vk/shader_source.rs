@@ -168,15 +168,24 @@ pub fn native_fma(words: &[u32]) -> Vec<u32> {
 /// plus the denoise module, with the restore entry also taking those modes. Every other
 /// mode is built from the unmodified text, so its code is byte-for-byte what it was.
 pub fn with_denoise(production: &str) -> String {
+    let preload = "if dispatch.mode==1u {polar_preload_rgb(gid.xy,local);}";
     let entry =
         "if dispatch.mode==8u||dispatch.mode==9u||dispatch.mode==10u {restore_planes(at);return;}";
+    assert_eq!(production.matches(preload).count(), 1);
     assert_eq!(production.matches(entry).count(), 1);
     format!(
         "{}\n{}",
-        production.replace(
-            entry,
-            &format!("if dispatch.mode>=11u {{restore_extra_planes(at);return;}}\n {entry}"),
-        ),
+        production
+            .replace(
+                preload,
+                &format!(
+                    "{preload}\n if dispatch.mode==17u {{guard_preload(gid.xy,local);}}\n if dispatch.mode==11u {{denoise_preload(gid.xy,local);}}"
+                ),
+            )
+            .replace(
+                entry,
+                &format!("if dispatch.mode>=11u {{restore_extra_planes(at);return;}}\n {entry}"),
+            ),
         include_str!("src/denoise.wgsl"),
     )
 }
@@ -184,17 +193,24 @@ pub fn with_denoise(production: &str) -> String {
 /// module, with the entry also taking those modes. Every other mode is built from the unmodified
 /// text, so its code is byte-for-byte what it was.
 pub fn with_neural(production: &str) -> String {
+    let preload = "if dispatch.mode==1u {polar_preload_rgb(gid.xy,local);}";
     let entry =
         "if dispatch.mode==8u||dispatch.mode==9u||dispatch.mode==10u {restore_planes(at);return;}";
+    assert_eq!(production.matches(preload).count(), 1);
     assert_eq!(production.matches(entry).count(), 1);
     format!(
         "{}\n{}",
-        production.replace(
-            entry,
-            &format!(
-                "if dispatch.mode==15u {{neural_pre(at);return;}}\n if dispatch.mode==16u {{neural_post(at);return;}}\n {entry}"
+        production
+            .replace(
+                preload,
+                &format!("{preload}\n if dispatch.mode==16u {{neural_post_preload(gid.xy,local);}}"),
+            )
+            .replace(
+                entry,
+                &format!(
+                    "if dispatch.mode==15u {{neural_pre(at);return;}}\n if dispatch.mode==16u {{neural_post(at);return;}}\n {entry}"
+                ),
             ),
-        ),
         include_str!("src/neural.wgsl"),
     )
 }
@@ -206,7 +222,10 @@ pub fn with_neural_upscale(neural_and_edge: &str) -> String {
     assert_eq!(neural_and_edge.matches(entry).count(), 1);
     format!(
         "{}\n{}",
-        neural_and_edge.replace(entry, "if dispatch.mode==14u {neural_convert(at);return;}"),
+        neural_and_edge.replace(
+            entry,
+            "if dispatch.mode==14u {neural_convert(at);return;}\n if dispatch.mode==19u {neural_convert_encode(at);return;}",
+        ),
         include_str!("src/neural_upscale.wgsl"),
     )
 }
@@ -214,17 +233,24 @@ pub fn with_neural_upscale(neural_and_edge: &str) -> String {
 /// edge module, with the entry also taking those modes. Every other mode is built from the
 /// unmodified text, so its code is byte-for-byte what it was.
 pub fn with_edge(production: &str) -> String {
+    let preload = "if dispatch.mode==1u {polar_preload_rgb(gid.xy,local);}";
     let entry =
         "if dispatch.mode==8u||dispatch.mode==9u||dispatch.mode==10u {restore_planes(at);return;}";
+    assert_eq!(production.matches(preload).count(), 1);
     assert_eq!(production.matches(entry).count(), 1);
     format!(
         "{}\n{}",
-        production.replace(
-            entry,
-            &format!(
-                "if dispatch.mode==13u {{edge_luma(at);return;}}\n if dispatch.mode==14u {{edge_convert(at);return;}}\n {entry}"
+        production
+            .replace(
+                preload,
+                &format!("{preload}\n if dispatch.mode==13u {{edge_preload(gid.xy,local);}}"),
+            )
+            .replace(
+                entry,
+                &format!(
+                    "if dispatch.mode==13u {{edge_luma(at);return;}}\n if dispatch.mode==14u {{edge_convert(at);return;}}\n {entry}"
+                ),
             ),
-        ),
         include_str!("src/edge.wgsl"),
     )
 }
@@ -234,7 +260,12 @@ pub fn with_guided_chroma(source: &str, guided: bool) -> String {
         .replace("params[837u]!=0u", if guided { "true" } else { "false" })
         .replace("params[837u]==0u", if guided { "false" } else { "true" });
     if guided {
-        source.replace("{wide_preload_uv(gid.xy,local);}", "{}")
+        source
+            .replace("{wide_preload_uv(gid.xy,local);}", "{guided_preload_uv(gid.xy,local);}")
+            .replace(
+                "fn guided_tiled()->bool {return false;}",
+                "fn guided_tiled()->bool {return true;}",
+            )
     } else {
         source
     }
@@ -404,10 +435,10 @@ pub fn workgroup_layout(words: &[u32]) -> Vec<u32> {
                 children.insert(op[1], op[2..].to_vec());
             } // OpTypeStruct
             32 => {
-                // OpTypePointer; Workgroup storage class is 4.
+                // OpTypePointer; Workgroup(4), Private(6) and Function(7) are non-interface.
                 if op[2] == 4 {
                     shared.push(op[3]);
-                } else {
+                } else if !matches!(op[2], 6 | 7) {
                     external.push(op[3]);
                 }
             }
@@ -446,182 +477,188 @@ pub fn workgroup_layout(words: &[u32]) -> Vec<u32> {
 }
 
 #[cfg(test)]
-fn built_shaders() -> Vec<&'static [u8]> {
-    vec![
-        include_bytes!(concat!(env!("OUT_DIR"), "/kernels.spv")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production32.spv")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production8.spv")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production16.spv")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-plain-1.spv")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-guided-1.spv")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-plain-4.spv")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-guided-4.spv")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-plain-5.spv")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-guided-5.spv")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-plain-6.spv")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-guided-6.spv")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-plain-8.spv")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-guided-8.spv")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-plain-13.spv")).as_slice(),
+fn built_shaders() -> Vec<Vec<u8>> {
+    [
+        include_bytes!(concat!(env!("OUT_DIR"), "/kernels.spv.z")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production32.spv.z")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production8.spv.z")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production16.spv.z")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-plain-1.spv.z")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-guided-1.spv.z")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-plain-4.spv.z")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-guided-4.spv.z")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-plain-5.spv.z")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-guided-5.spv.z")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-plain-6.spv.z")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-guided-6.spv.z")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-plain-8.spv.z")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-guided-8.spv.z")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-plain-13.spv.z")).as_slice(),
         include_bytes!(concat!(
             env!("OUT_DIR"),
-            "/production-convert-guided-13.spv"
+            "/production-convert-guided-13.spv.z"
         ))
         .as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-plain-14.spv")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-plain-14.spv.z")).as_slice(),
         include_bytes!(concat!(
             env!("OUT_DIR"),
-            "/production-convert-guided-14.spv"
+            "/production-convert-guided-14.spv.z"
         ))
         .as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-plain-15.spv")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-plain-15.spv.z")).as_slice(),
         include_bytes!(concat!(
             env!("OUT_DIR"),
-            "/production-convert-guided-15.spv"
+            "/production-convert-guided-15.spv.z"
         ))
         .as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-plain-16.spv")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-plain-16.spv.z")).as_slice(),
         include_bytes!(concat!(
             env!("OUT_DIR"),
-            "/production-convert-guided-16.spv"
+            "/production-convert-guided-16.spv.z"
         ))
         .as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-plain-18.spv")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-plain-18.spv.z")).as_slice(),
         include_bytes!(concat!(
             env!("OUT_DIR"),
-            "/production-convert-guided-18.spv"
+            "/production-convert-guided-18.spv.z"
         ))
         .as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-1.spv")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-2.spv")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-3.spv")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-5.spv")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-6.spv")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-7.spv")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-8.spv")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-9.spv")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-encode-8.spv")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-encode-16.spv")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-1.spv.z")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-2.spv.z")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-3.spv.z")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-5.spv.z")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-6.spv.z")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-7.spv.z")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-8.spv.z")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-9.spv.z")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-encode-8.spv.z")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-encode-16.spv.z")).as_slice(),
     ]
+    .into_iter()
+    .map(|b| crate::decompress_spv_bytes(b).unwrap())
+    .collect()
 }
 #[cfg(test)]
-fn built_fused_shaders() -> Vec<&'static [u8]> {
-    vec![
-        include_bytes!(concat!(env!("OUT_DIR"), "/kernels-fma.spv")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production32-fma.spv")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production8-fma.spv")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production16-fma.spv")).as_slice(),
+fn built_fused_shaders() -> Vec<Vec<u8>> {
+    [
+        include_bytes!(concat!(env!("OUT_DIR"), "/kernels-fma.spv.z")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production32-fma.spv.z")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production8-fma.spv.z")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production16-fma.spv.z")).as_slice(),
         include_bytes!(concat!(
             env!("OUT_DIR"),
-            "/production-convert-plain-1-fma.spv"
+            "/production-convert-plain-1-fma.spv.z"
         ))
         .as_slice(),
         include_bytes!(concat!(
             env!("OUT_DIR"),
-            "/production-convert-guided-1-fma.spv"
+            "/production-convert-guided-1-fma.spv.z"
         ))
         .as_slice(),
         include_bytes!(concat!(
             env!("OUT_DIR"),
-            "/production-convert-plain-4-fma.spv"
+            "/production-convert-plain-4-fma.spv.z"
         ))
         .as_slice(),
         include_bytes!(concat!(
             env!("OUT_DIR"),
-            "/production-convert-guided-4-fma.spv"
+            "/production-convert-guided-4-fma.spv.z"
         ))
         .as_slice(),
         include_bytes!(concat!(
             env!("OUT_DIR"),
-            "/production-convert-plain-5-fma.spv"
+            "/production-convert-plain-5-fma.spv.z"
         ))
         .as_slice(),
         include_bytes!(concat!(
             env!("OUT_DIR"),
-            "/production-convert-guided-5-fma.spv"
+            "/production-convert-guided-5-fma.spv.z"
         ))
         .as_slice(),
         include_bytes!(concat!(
             env!("OUT_DIR"),
-            "/production-convert-plain-6-fma.spv"
+            "/production-convert-plain-6-fma.spv.z"
         ))
         .as_slice(),
         include_bytes!(concat!(
             env!("OUT_DIR"),
-            "/production-convert-guided-6-fma.spv"
+            "/production-convert-guided-6-fma.spv.z"
         ))
         .as_slice(),
         include_bytes!(concat!(
             env!("OUT_DIR"),
-            "/production-convert-plain-8-fma.spv"
+            "/production-convert-plain-8-fma.spv.z"
         ))
         .as_slice(),
         include_bytes!(concat!(
             env!("OUT_DIR"),
-            "/production-convert-guided-8-fma.spv"
+            "/production-convert-guided-8-fma.spv.z"
         ))
         .as_slice(),
         include_bytes!(concat!(
             env!("OUT_DIR"),
-            "/production-convert-plain-13-fma.spv"
+            "/production-convert-plain-13-fma.spv.z"
         ))
         .as_slice(),
         include_bytes!(concat!(
             env!("OUT_DIR"),
-            "/production-convert-guided-13-fma.spv"
+            "/production-convert-guided-13-fma.spv.z"
         ))
         .as_slice(),
         include_bytes!(concat!(
             env!("OUT_DIR"),
-            "/production-convert-plain-14-fma.spv"
+            "/production-convert-plain-14-fma.spv.z"
         ))
         .as_slice(),
         include_bytes!(concat!(
             env!("OUT_DIR"),
-            "/production-convert-guided-14-fma.spv"
+            "/production-convert-guided-14-fma.spv.z"
         ))
         .as_slice(),
         include_bytes!(concat!(
             env!("OUT_DIR"),
-            "/production-convert-plain-15-fma.spv"
+            "/production-convert-plain-15-fma.spv.z"
         ))
         .as_slice(),
         include_bytes!(concat!(
             env!("OUT_DIR"),
-            "/production-convert-guided-15-fma.spv"
+            "/production-convert-guided-15-fma.spv.z"
         ))
         .as_slice(),
         include_bytes!(concat!(
             env!("OUT_DIR"),
-            "/production-convert-plain-16-fma.spv"
+            "/production-convert-plain-16-fma.spv.z"
         ))
         .as_slice(),
         include_bytes!(concat!(
             env!("OUT_DIR"),
-            "/production-convert-guided-16-fma.spv"
+            "/production-convert-guided-16-fma.spv.z"
         ))
         .as_slice(),
         include_bytes!(concat!(
             env!("OUT_DIR"),
-            "/production-convert-plain-18-fma.spv"
+            "/production-convert-plain-18-fma.spv.z"
         ))
         .as_slice(),
         include_bytes!(concat!(
             env!("OUT_DIR"),
-            "/production-convert-guided-18-fma.spv"
+            "/production-convert-guided-18-fma.spv.z"
         ))
         .as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-1-fma.spv")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-2-fma.spv")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-3-fma.spv")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-5-fma.spv")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-6-fma.spv")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-7-fma.spv")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-8-fma.spv")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-9-fma.spv")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-encode-8-fma.spv")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-encode-16-fma.spv")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-1-fma.spv.z")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-2-fma.spv.z")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-3-fma.spv.z")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-5-fma.spv.z")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-6-fma.spv.z")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-7-fma.spv.z")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-8-fma.spv.z")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-9-fma.spv.z")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-encode-8-fma.spv.z")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-encode-16-fma.spv.z")).as_slice(),
     ]
+    .into_iter()
+    .map(|b| crate::decompress_spv_bytes(b).unwrap())
+    .collect()
 }
 
 #[cfg(test)]
@@ -750,7 +787,7 @@ mod tests {
         let (plain, fused) = (built_shaders(), built_fused_shaders());
         assert_eq!(plain.len(), fused.len());
         let mut fused_stages = 0;
-        for (i, (plain, fused)) in plain.into_iter().zip(fused).enumerate() {
+        for (i, (plain, fused)) in plain.iter().zip(fused.iter()).enumerate() {
             let plain = scan(plain);
             let fused = scan(fused);
             assert_eq!(
@@ -984,31 +1021,27 @@ mod tests {
             );
         }
         for bytes in [
-            include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-plain-16.spv")).as_slice(),
+            include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-plain-16.spv.z"))
+                .as_slice(),
             include_bytes!(concat!(
                 env!("OUT_DIR"),
-                "/production-convert-guided-16.spv"
+                "/production-convert-guided-16.spv.z"
             ))
             .as_slice(),
             include_bytes!(concat!(
                 env!("OUT_DIR"),
-                "/production-convert-plain-16-fma.spv"
+                "/production-convert-plain-16-fma.spv.z"
             ))
             .as_slice(),
             include_bytes!(concat!(
                 env!("OUT_DIR"),
-                "/production-convert-guided-16-fma.spv"
+                "/production-convert-guided-16-fma.spv.z"
             ))
             .as_slice(),
-            include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-6.spv")).as_slice(),
-            include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-6-fma.spv")).as_slice(),
+            include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-6.spv.z")).as_slice(),
+            include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-6-fma.spv.z")).as_slice(),
         ] {
-            let words = bytes
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|c| u32::from_le_bytes(*c))
-                .collect::<Vec<_>>();
+            let words = crate::decompress_spv(bytes).unwrap();
             let mut at = 5;
             let mut found = false;
             while at < words.len() {
@@ -1163,6 +1196,42 @@ mod tests {
             !offsets_are_global(&buggy),
             "negative control must detect local shadowing"
         );
+    }
+    #[test]
+    fn patched_rgba16f_shaders_validate_with_spirv_val() {
+        for compressed in [
+            include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-1-fma.spv.z")).as_slice(),
+            include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-2-fma.spv.z")).as_slice(),
+            include_bytes!(concat!(
+                env!("OUT_DIR"),
+                "/production-convert-guided-1-fma.spv.z"
+            ))
+            .as_slice(),
+            include_bytes!(concat!(
+                env!("OUT_DIR"),
+                "/production-neural-convert-1-fma.spv.z"
+            ))
+            .as_slice(),
+        ] {
+            let mut words = crate::decompress_spv(compressed).unwrap();
+            assert_eq!(crate::patch_storage_format_rgba16f(&mut words), 1);
+            if let Ok(mut child) = std::process::Command::new("spirv-val")
+                .args(["--target-env", "vulkan1.3", "-"])
+                .stdin(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+            {
+                use std::io::Write;
+                let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                child.stdin.take().unwrap().write_all(&bytes).unwrap();
+                let out = child.wait_with_output().unwrap();
+                assert!(
+                    out.status.success(),
+                    "spirv-val failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+        }
     }
 }
 

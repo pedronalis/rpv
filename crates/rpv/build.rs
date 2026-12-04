@@ -1,6 +1,13 @@
 fn main() {
+    println!("cargo:rerun-if-env-changed=RPV_VERSION");
+    let release_version = std::env::var("RPV_VERSION")
+        .ok()
+        .map(|v| v.trim().trim_start_matches(['v', 'V']).to_owned())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_default();
+    println!("cargo:rustc-env=RPV_RELEASE_VERSION={release_version}");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
-        windows_resources();
+        windows_resources(&release_version);
     }
     for (file, stage, entry, name) in [
         (
@@ -75,11 +82,17 @@ fn main() {
 }
 
 /// Icon and file details for the Windows executable, compiled by the mingw toolchain that links it.
-fn windows_resources() {
+fn windows_resources(release_version: &str) {
     let icon = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/icon/rpv.ico");
     println!("cargo:rerun-if-changed={}", icon.display());
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
-    let version = env!("CARGO_PKG_VERSION");
+    let parts: Vec<&str> = release_version.split('.').collect();
+    let valid_ver = parts.len() == 3 && parts.iter().all(|p| p.parse::<u16>().is_ok());
+    let version = if valid_ver {
+        release_version
+    } else {
+        env!("CARGO_PKG_VERSION")
+    };
     let commas = version.replace('.', ",");
     let rc = out.join("rpv.rc");
     std::fs::write(

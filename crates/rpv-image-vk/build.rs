@@ -13,7 +13,8 @@ fn compile_one(source: &str, name: &str, fused: bool) {
     let mut module = naga::front::wgsl::parse_str(source).unwrap();
     // The network's own stages (built after the first picture) keep their whole module: pruning
     // them moves the driver's float contraction, up to 2 levels in a few hundred pixels.
-    let network = name.contains("neural")
+    let direct_encode_2x = name.starts_with("production-neural-convert-encode-");
+    let network = (name.contains("neural") && !direct_encode_2x)
         || name.starts_with("production-pass-15")
         || name.starts_with("production-pass-16");
     let pruned = [
@@ -21,6 +22,7 @@ fn compile_one(source: &str, name: &str, fused: bool) {
         "production-pass-",
         "production-encode-",
         "production-edge-convert-",
+        "production-neural-convert-encode-",
     ]
     .iter()
     .any(|p| name.starts_with(p))
@@ -69,11 +71,13 @@ fn compile_one(source: &str, name: &str, fused: bool) {
         words
     };
     let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-    std::fs::write(
-        std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join(format!("{name}.spv")),
-        bytes,
-    )
-    .unwrap();
+    let out_dir = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    if name.starts_with("production-legacy-restore-oracle") {
+        std::fs::write(out_dir.join(format!("{name}.spv")), bytes).unwrap();
+    } else {
+        let compressed = miniz_oxide::deflate::compress_to_vec(&bytes, 7);
+        std::fs::write(out_dir.join(format!("{name}.spv.z")), compressed).unwrap();
+    }
 }
 
 fn main() {
@@ -162,6 +166,12 @@ fn main() {
         compile(
             &shader_source::specialized(&upscale, 14, transfer).replace("FORMAT", "rgba32float"),
             &format!("production-neural-convert-{transfer}"),
+        );
+    }
+    for (depth, format) in [(8, "rgba8unorm"), (16, "rgba16unorm")] {
+        compile(
+            &upscale.replace("dispatch.mode", "19u").replace("FORMAT", format),
+            &format!("production-neural-convert-encode-{depth}"),
         );
     }
     for (depth, format) in [(8, "rgba8unorm"), (16, "rgba16unorm")] {

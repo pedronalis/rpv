@@ -234,6 +234,7 @@ pub trait Invented {
         &mut self,
         on_screen: u64,
         ahead: [Option<u64>; 2],
+        ahead_kind: [Option<crate::neural_slices::PairKind>; 2],
         invented: bool,
         paused: bool,
     ) -> Option<GpuFrame>;
@@ -300,7 +301,7 @@ pub struct Interp {
     motion: Option<Motion>,
     /// The engine being built on another thread for a size: its shaders compile while the first
     /// picture's do. Nothing is interpolated until it is in.
-    building: Option<(MotionBuild, (u32, u32))>,
+    building: Option<(MotionBuild, (u32, u32), bool)>,
     /// The device `motion` (or the one being built) was built on.
     device: Option<Arc<DeviceContext>>,
     size: (u32, u32),
@@ -314,6 +315,8 @@ pub struct Interp {
     /// `None` across a cut.
     pics: VecDeque<Pic>,
     links: VecDeque<Option<Pair>>,
+    /// Decoded identities recently dropped as duplicates of the previous distinct picture.
+    dups: VecDeque<u64>,
     flight: Option<Pic>,
     /// Newest timestamp handed to the analysis.
     fed_ns: Option<i64>,
@@ -396,6 +399,7 @@ impl Interp {
     pub fn reset(&mut self) {
         self.pics.clear();
         self.links.clear();
+        self.dups.clear();
         self.fed_ns = None;
         self.path.reset();
         self.last = None;
@@ -450,7 +454,7 @@ impl Interp {
     }
     /// Waits for the engine being built and drops it: its thread holds the device.
     fn drop_building(&mut self) {
-        if let Some((build, _)) = self.building.take() {
+        if let Some((build, _, _)) = self.building.take() {
             let _ = build.join();
         }
     }
@@ -459,11 +463,11 @@ impl Interp {
         if !self
             .building
             .as_ref()
-            .is_some_and(|(build, _)| wait || build.is_finished())
+            .is_some_and(|(build, _, _)| wait || build.is_finished())
         {
             return Ok(());
         }
-        let (build, size) = self.building.take().unwrap();
+        let (build, size, _) = self.building.take().unwrap();
         let motion = build
             .join()
             .map_err(|_| rpv_core::Error::Invalid("motion engine build panicked".into()))??;
@@ -503,7 +507,7 @@ impl Interp {
         let ahead = [next.next(), next.next()];
         if held {
             if let (Some(source), Some(on)) = (invented, on_screen) {
-                source.pick(on, ahead, false, true);
+                source.pick(on, ahead, [None; 2], false, true);
             }
             return (self.own(media).map(Frame::Gpu), Kind::HoldOff);
         }
@@ -518,8 +522,14 @@ impl Interp {
         // screen must be `pics[1]` itself.
         let b = self.pics.get(1).map(|p| p.frame.identity());
         let want = pair_2x(want, ahead[0], b);
+        let ahead_kind = [
+            ahead[0].and_then(|id| self.pair_kind_2x(id)),
+            ahead[1].and_then(|id| self.pair_kind_2x(id)),
+        ];
         let frame = match (invented, on_screen) {
-            (Some(source), Some(on)) => source.pick(on, ahead, want == Want2x::Invented, false),
+            (Some(source), Some(on)) => {
+                source.pick(on, ahead, ahead_kind, want == Want2x::Invented, false)
+            }
             _ => None,
         };
         let (show, kind) = shown_2x(want, frame.is_some(), ahead[0].is_some() && ahead[0] == b);
@@ -895,6 +905,23 @@ impl Interp {
         }
     }
 
+    fn pair_kind_2x(&self, id: u64) -> Option<crate::neural_slices::PairKind> {
+        if self.dups.contains(&id) {
+            return Some(crate::neural_slices::PairKind::Duplicate);
+        }
+        let i = self.pics.iter().position(|p| p.frame.identity() == id)?;
+        if i == 0 {
+            return None;
+        }
+        match self.links.get(i - 1)? {
+            None => Some(crate::neural_slices::PairKind::Cut),
+            Some(pair) if pair.stats.diff_mean > SCENE_CHANGE_DIFF => {
+                Some(crate::neural_slices::PairKind::Cut)
+            }
+            Some(_) => Some(crate::neural_slices::PairKind::Motion),
+        }
+    }
+
     /// The "rife2x" rule at `t_ns` (after the pictures before it were dropped, as in `frame`).
     pub fn want_2x(&self, t_ns: i64, held: bool) -> Want2x {
         let span = match (self.pics.front(), self.pics.get(1)) {
@@ -1064,6 +1091,11 @@ impl Interp {
             self.device = None;
             self.reset();
         }
+        // Leaving `rife2x` on a diff-only engine needs a full NVOF build before synthesis.
+        if self.motion.as_ref().is_some_and(|m| !m.has_flow()) && !self.rife2x {
+            self.motion = None;
+            self.reset();
+        }
         // An engine built on another thread comes in here, before a frame is picked: fed like any
         // other from then on (its pool follows the frame fed, `retarget_like` below).
         self.collect(false)?;
@@ -1082,7 +1114,13 @@ impl Interp {
                     d.pair(b.ns, &pair.stats);
                 }
                 match pair.stats.verdict() {
-                    PairVerdict::Duplicate => self.path.push_repeat(b.ns, pair.stats.global),
+                    PairVerdict::Duplicate => {
+                        self.path.push_repeat(b.ns, pair.stats.global);
+                        if self.dups.len() >= 16 {
+                            self.dups.pop_front();
+                        }
+                        self.dups.push_back(b.frame.identity());
+                    }
                     PairVerdict::Motion => {
                         self.path.push(b.ns, Some(pair.stats.global));
                         self.links.push_back(Some(pair));
@@ -1125,7 +1163,11 @@ impl Interp {
         };
         if self.motion.is_none() || self.size != size {
             self.motion = None;
-            if self.building.as_ref().is_some_and(|(_, s)| *s != size) {
+            if self
+                .building
+                .as_ref()
+                .is_some_and(|(_, s, diff_only)| *s != size || (*diff_only && !self.rife2x))
+            {
                 self.drop_building();
             }
             // The flow's quality level follows the time between source pictures.
@@ -1141,13 +1183,18 @@ impl Interp {
                 _ => 41_708_333,
             };
             if self.building.is_none() {
-                let (device, decoded) = (ctx.clone(), model.map(GpuFrame::extent));
+                let (device, decoded, diff_only) =
+                    (ctx.clone(), model.map(GpuFrame::extent), self.rife2x);
                 let build = std::thread::spawn(move || {
-                    let mut motion = Motion::new(&device, size.0, size.1, source_ns)?;
+                    let mut motion = if diff_only {
+                        Motion::new_diff_only(&device, size.0, size.1)?
+                    } else {
+                        Motion::new(&device, size.0, size.1, source_ns)?
+                    };
                     motion.prepare(ten, decoded)?;
                     Ok(motion)
                 });
-                self.building = Some((build, size));
+                self.building = Some((build, size, diff_only));
                 self.device = Some(ctx.clone());
             }
             // Not built yet: this frame is fed once it is.
@@ -1176,7 +1223,12 @@ impl Interp {
             self.pics.push_back(pic);
             return Ok(());
         };
-        self.motion.as_mut().unwrap().begin(&a.frame, &pic.frame)?;
+        let motion = self.motion.as_mut().unwrap();
+        if self.rife2x {
+            motion.begin_diff(&a.frame, &pic.frame)?;
+        } else {
+            motion.begin(&a.frame, &pic.frame)?;
+        }
         self.next_begin = self.pumps + 2;
         self.flight = Some(pic);
         Ok(())

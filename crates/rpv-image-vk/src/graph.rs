@@ -52,6 +52,7 @@ pub struct Settings {
     pub neural: bool,
     pub chroma_guided: bool,
     pub measure_peak: bool,
+    pub linear_fp16: bool,
 }
 impl Settings {
     /// The guided chroma is set and the source can have it; a picture turns it on.
@@ -167,6 +168,28 @@ impl Plan {
     pub fn ipt(&self) -> Option<rpv_image::tone::Ipt> {
         self.ipt
     }
+    pub fn separable_2d(&self) -> bool {
+        !self.polar_scale
+            && self.scaler_source[0] != self.settings.output[0]
+            && self.scaler_source[1] != self.settings.output[1]
+    }
+    pub fn linear_fp16(&self) -> bool {
+        self.settings.linear_fp16 && !self.separable_2d()
+    }
+    pub fn tone_is_clamp(&self) -> bool {
+        !self.settings.measure_peak
+            && self.parameter_words[2][4] == 0
+            && self.parameter_words[2][3] == self.parameter_words[2][5]
+    }
+    pub fn has_margins(&self) -> bool {
+        self.settings.origin != [0, 0] || self.settings.output != self.settings.canvas
+    }
+    pub fn can_direct_encode_2x(&self) -> bool {
+        self.neural_2x()
+            && self.scaler_source == self.settings.output
+            && !self.has_margins()
+            && self.tone_is_clamp()
+    }
 
     pub(crate) fn bindings(&self, mode: usize) -> (usize, usize) {
         let horizontal = self.scaler_source[0] != self.settings.output[0];
@@ -181,6 +204,7 @@ impl Plan {
                 }
             }
             3 | 5 | 6 | 7 => (self.linear_index, self.linear_index),
+            19 => (0, self.float_extents.len()),
             _ => (self.linear_index, self.float_extents.len()),
         }
     }
@@ -336,9 +360,19 @@ impl Plan {
         for (axis, bound) in float_extents[linear_index].iter_mut().zip(settings.canvas) {
             *axis = (*axis).max(bound);
         }
+        let separable_2d = !polar_scale && horizontal && vertical;
+        let linear_fp16 = settings.linear_fp16 && !separable_2d;
         let float_bytes: u64 = float_extents
             .iter()
-            .map(|e| u64::from(e[0]) * u64::from(e[1]) * 16)
+            .enumerate()
+            .map(|(i, e)| {
+                let bpp = if i == linear_index && linear_fp16 {
+                    8
+                } else {
+                    16
+                };
+                u64::from(e[0]) * u64::from(e[1]) * bpp
+            })
             .sum();
         let output_bytes = u64::from(settings.canvas[0])
             * u64::from(settings.canvas[1])
@@ -363,7 +397,9 @@ impl Plan {
         // its own and a second upload for the frame ahead (`Pipeline::enable_slicing`).
         let slicing_bytes = if settings.neural {
             let scale = if settings.edge { 2 } else { 1 };
-            16 * u64::from(s.extent[0]) * u64::from(s.extent[1]) * scale * scale + upload_bytes
+            16 * u64::from(s.extent[0]) * u64::from(s.extent[1]) * scale * scale
+                + upload_bytes
+                + 128
         } else {
             0
         };
@@ -372,9 +408,14 @@ impl Plan {
             .and_then(|v| v.checked_add(upload_bytes))
             .and_then(|v| v.checked_add(slicing_bytes))
             .and_then(|v| {
-                let scratch = float_extents
-                    .get(1)
-                    .map_or(0, |e| u64::from(e[0]) * u64::from(e[1]) * 16);
+                let scratch = float_extents.get(1).map_or(0, |e| {
+                    let bpp = if linear_index == 1 && linear_fp16 {
+                        8
+                    } else {
+                        16
+                    };
+                    u64::from(e[0]) * u64::from(e[1]) * bpp
+                });
                 let restored = restore_bytes(&settings) + edge_plane_bytes(&settings);
                 v.checked_add(if scratch >= restored { 0 } else { restored })
             })
@@ -530,6 +571,7 @@ pub(crate) mod tests {
             neural: false,
             chroma_guided: false,
             measure_peak: false,
+            linear_fp16: false,
         }
     }
     #[test]
@@ -833,8 +875,8 @@ pub(crate) mod tests {
         let classic = Plan::new(settings([1920, 1080], [2560, 1440]), 3_110_400).unwrap();
         assert_eq!(
             small.nominal_bytes() - classic.nominal_bytes(),
-            16 * 1920 * 1080 + 3_110_400,
-            "the hold buffer and the second upload"
+            16 * 1920 * 1080 + 3_110_400 + 128,
+            "the hold buffer, the second upload, and the slice params buffer"
         );
         // 4K to 1440p: the classic plan fits, the network plan does not (it used to pass here
         // and fail when the pipeline reserved the hold buffer).

@@ -90,6 +90,9 @@ impl Key {
 /// (1 per channel, 0 scalar) of the two constants of a PReLU.
 #[allow(dead_code)]
 pub fn wgsl(key: Key) -> String {
+    if !key.fin && key.stride == 1 && key.split == 0 && key.k % 2 == 1 && key.px > 1 {
+        return wgsl_px(key);
+    }
     if !key.original() {
         return wgsl_general(key);
     }
@@ -421,6 +424,8 @@ fn wgsl_general(key: Key) -> String {
     }
     let sq = if split == 0 { oq } else { split };
     assert!(oq % sq == 0, "{key:?}: output quads not divisible by the split");
+    let nw4 = k * k * cq * sq;
+    let cache_wt = !fin && nw4 * 16 <= 32768;
     let mut s = String::from(
         "struct P { w: u32, h: u32, w_off: u32, m_off: u32, b_off: u32, out_scale: f32, c0: u32, c0s: u32, c1: u32, c1s: u32, ow: u32, oh: u32, in_scale: f32 }
 var<immediate> p: P;
@@ -451,13 +456,31 @@ fn wf(i: u32) -> f32 { return bitcast<f32>(wts[i]); }
     if fout {
         s += "@group(0) @binding(4) var<storage, read_write> dst: array<vec4<f32>>;\n";
     }
-    s += &format!(
-        "@compute @workgroup_size(8, 8, 1)
+    if cache_wt {
+        s += &format!(
+            "var<workgroup> wt: array<vec4<u32>, {nw4}>;
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) li: u32) {{
+let g = id.z * {sq}u;
+for (var i = li; i < {nw4}u; i += 64u) {{
+let tq = i / {sq}u;
+let qj = i % {sq}u;
+let src_i = p.w_off + tq * {coutp}u + (g + qj) * 4u;
+wt[i] = vec4<u32>(wts[src_i], wts[src_i + 1u], wts[src_i + 2u], wts[src_i + 3u]);
+}}
+workgroupBarrier();
+if (id.x >= p.ow || id.y >= p.oh) {{ return; }}
+"
+        );
+    } else {
+        s += &format!(
+            "@compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
 if (id.x >= p.ow || id.y >= p.oh) {{ return; }}
 let g = id.z * {sq}u;
 "
-    );
+        );
+    }
     let acc = if fin { "f32" } else { "i32" };
     for j in 0..sq {
         s += &format!("var a{j} = vec4<{acc}>();\n");
@@ -485,6 +508,22 @@ let wi = p.w_off / 4u + (tap * {cin}u + ci) * {oq}u + g;
         );
         for j in 0..sq {
             s += &format!("a{j} = fma(v, wts[wi + {j}u], a{j});\n");
+        }
+        s += "}\n}\n}\n";
+    } else if cache_wt {
+        taps(&mut s);
+        s += &format!(
+            "for (var q = 0u; q < {cq}u; q++) {{
+let v = src[b + q];
+let wi = (tap * {cq}u + q) * {sq}u;
+"
+        );
+        for j in 0..sq {
+            s += &format!(
+                "let w{j} = wt[wi + {j}u];
+a{j} += vec4<i32>(dot4I8Packed(w{j}.x, v), dot4I8Packed(w{j}.y, v), dot4I8Packed(w{j}.z, v), dot4I8Packed(w{j}.w, v));
+"
+            );
         }
         s += "}\n}\n}\n";
     } else {
@@ -589,6 +628,9 @@ fn wgsl_px(key: Key) -> String {
         ..
     } = key;
     assert!(!fin && px > 1, "{key:?}: the multi-pixel form reads packed input");
+    if matches!(epi, Epi::Res | Epi::ResF | Epi::ResL) {
+        assert!(key.stride == 1 && cin == cout && !fin, "{key:?}: a residual tail needs h's shape");
+    }
     let (cq, oq, coutp, pad) = (
         cin.div_ceil(4),
         cout.div_ceil(4),
@@ -604,13 +646,18 @@ fn wgsl_px(key: Key) -> String {
     // 32 KiB: the workgroup memory every Direct3D 11 class card has (Vulkan only promises 16 KiB).
     let shared = 4 * (nw + if tile { cq * th * tp } else { 0 });
     assert!(shared <= 32768, "{key:?}: {shared} bytes of workgroup memory");
-    let mut s = String::from(
-        "struct P { w: u32, h: u32, w_off: u32, m_off: u32, b_off: u32, out_scale: f32, c0: u32, c0s: u32, c1: u32, c1s: u32 }
+    let p_fields = if key.original() {
+        "struct P { w: u32, h: u32, w_off: u32, m_off: u32, b_off: u32, out_scale: f32, c0: u32, c0s: u32, c1: u32, c1s: u32 }"
+    } else {
+        "struct P { w: u32, h: u32, w_off: u32, m_off: u32, b_off: u32, out_scale: f32, c0: u32, c0s: u32, c1: u32, c1s: u32, ow: u32, oh: u32, in_scale: f32 }"
+    };
+    let mut s = format!(
+        "{p_fields}
 @group(0) @binding(0) var<storage, read> src: array<u32>;
 @group(0) @binding(5) var<storage, read> wts: array<u32>;
-fn wf(i: u32) -> f32 { return bitcast<f32>(wts[i]); }
+fn wf(i: u32) -> f32 {{ return bitcast<f32>(wts[i]); }}
 var<immediate> p: P;
-",
+"
     );
     if pout {
         s += "@group(0) @binding(1) var<storage, read_write> pdst: array<u32>;\n";
@@ -619,6 +666,9 @@ var<immediate> p: P;
         s += "@group(0) @binding(2) var<storage, read> sa: array<vec4<f32>>;
 @group(0) @binding(3) var<storage, read> sb: array<vec4<f32>>;
 ";
+    }
+    if epi == Epi::ResF {
+        s += "@group(0) @binding(2) var<storage, read> sa: array<vec4<f32>>;\n";
     }
     if fout {
         s += "@group(0) @binding(4) var<storage, read_write> dst: array<vec4<f32>>;\n";
@@ -760,7 +810,31 @@ y{j} = max(y{j}, vec4<f32>()) + n{j} * {};\n",
                 Epi::Lrelu => {
                     s += &format!("y{j} = select(y{j} * bitcast<f32>(p.c0), y{j}, y{j} > vec4<f32>());\n")
                 }
-                Epi::Res | Epi::ResF | Epi::ResL | Epi::Add => unreachable!("{key:?}: no such tail here"),
+                Epi::Res => {
+                    let h = if tile {
+                        format!("tile[({j}u * {th}u + l.y + {pad}u) * {tp}u + l.x + {}u]", 8 * n + pad)
+                    } else {
+                        format!("src[o + {j}u]")
+                    };
+                    s += &format!(
+                        "y{j} = max(y{j} + vec4<f32>(unpack4xI8({h})) * p.in_scale, vec4<f32>());\n"
+                    );
+                }
+                Epi::ResF => {
+                    s += &format!("y{j} = max(y{j} + sa[o + {j}u], vec4<f32>());\n");
+                }
+                Epi::ResL => {
+                    let h = if tile {
+                        format!("tile[({j}u * {th}u + l.y + {pad}u) * {tp}u + l.x + {}u]", 8 * n + pad)
+                    } else {
+                        format!("src[o + {j}u]")
+                    };
+                    s += &format!(
+                        "let z{j} = y{j} + vec4<f32>(unpack4xI8({h})) * p.in_scale;
+y{j} = select(z{j} * bitcast<f32>(p.c0), z{j}, z{j} > vec4<f32>());\n"
+                    );
+                }
+                Epi::Add => unreachable!("{key:?}: no such tail here"),
             }
             if fout {
                 s += &format!("dst[o + {j}u] = y{j};\n");

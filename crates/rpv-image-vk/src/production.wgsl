@@ -632,8 +632,10 @@ fn aperture_orientation(origin: vec2<i32>, base: vec2<i32>, phase: vec2<f32>) ->
  let strength=clamp((sqrt(gap)*0.25*219.0-8.0)/12.0,0.0,1.0);
  let confidence=coherence*strength;
  if confidence==0.0 {return vec3(1.0,0.0,0.0);}
- let angle=0.5*atan2(q.y,q.x);
- let normal=vec2(cos(angle),sin(angle));
+ let ux=q.x/gap;
+ let c=sqrt(max(0.5*(1.0+ux),0.0));
+ let s=sqrt(max(0.5*(1.0-ux),0.0));
+ let normal=vec2(c,select(s,-s,q.y<0.0));
  // Native horizontal and vertical edges need no tangential correction.
  let tilt=abs(2.0*normal.x*normal.y);
  let axis=smoothstep(0.03,0.16,tilt);
@@ -745,9 +747,12 @@ fn polar_rgb(gid:vec2<u32>)->vec3<f32> {
  let bx=i32(cx.x);let by=i32(cy.x);let reference=polar_rgb_at(origin,bx,by);
  var sum=vec3<f32>(0.0);var total=0.0;var lobe_sum=vec3<f32>(0.0);var lobe_total=0.0;
  for(var j=0;j<8;j++) {
-  let dy=f32(j-3)-cy.y;if dy*dy>=k.r2 {continue;}
-  for(var i=0;i<8;i++) {
-   let dx=f32(i-3)-cx.y;let s=dx*dx+dy*dy;let w=polar_weight(k,s);
+  let dy=f32(j-3)-cy.y;let dy2=dy*dy;if dy2>=k.r2 {continue;}
+  let rx=sqrt(k.r2-dy2);
+  let i0=max(0,i32(floor(cx.y-rx))+3);
+  let i1=min(7,i32(ceil(cx.y+rx))+3);
+  for(var i=i0;i<=i1;i++) {
+   let dx=f32(i-3)-cx.y;let s=dx*dx+dy2;let w=polar_weight(k,s);
    if w!=0.0 {
     let v=polar_rgb_at(origin,bx+i-3,by+j-3);
     if w>0.0 {lobe_sum+=w*(v-reference);lobe_total+=w;}
@@ -800,6 +805,7 @@ fn polar_uv_origin(gid:vec2<u32>)->vec2<i32> {
  let x=(gid.x/8u)*8u+params[2u];let y=(gid.y/8u)*8u+params[3u];
  return vec2(i32(floor((f32(x)-bitcast<f32>(params[18u]))*0.5))-3,i32(floor((f32(y)-bitcast<f32>(params[19u]))*0.5))-3);
 }
+fn guided_tiled()->bool {return false;}
 fn polar_preload_uv(gid:vec2<u32>,local:u32) {
  let origin=polar_uv_origin(gid);let w=i32((params[0u]+1u)/2u);let h=i32((params[1u]+1u)/2u);
  for(var i=local;i<256u;i+=64u) {
@@ -807,14 +813,34 @@ fn polar_preload_uv(gid:vec2<u32>,local:u32) {
   tile_u[i]=vec2(sample_code(1u,x,y),sample_code(2u,x,y));
  }
 }
+fn guided_preload_uv(gid:vec2<u32>,local:u32) {
+ if params[9u]!=3u {
+  let origin=polar_uv_origin(gid);let w=i32((params[0u]+1u)/2u);let h=i32((params[1u]+1u)/2u);
+  let offset=vec2(bitcast<f32>(params[18u]),bitcast<f32>(params[19u]));
+  for(var i=local;i<256u;i+=64u) {
+   let x=u32(clamp(origin.x+i32(i%16u),0,w-1));let y=u32(clamp(origin.y+i32(i/16u),0,h-1));
+   tile_u[i]=vec2(sample_code(1u,x,y),sample_code(2u,x,y));
+   tile_v[i]=vec2(chroma_guide_at(vec2<f32>(vec2(x,y)*2u)+offset),0.0);
+  }
+ }
+ workgroupBarrier();
+}
 fn guided_uv_at(tap:vec2<i32>)->vec2<f32> {
  let maximum=vec2<i32>(i32((params[0u]+1u)/2u)-1,i32((params[1u]+1u)/2u)-1);
  let xy=vec2<u32>(clamp(tap,vec2(0),maximum));
  return vec2(sample_code(1u,xy.x,xy.y),sample_code(2u,xy.x,xy.y));
 }
 fn polar_uv_at(origin:vec2<i32>,x:i32,y:i32)->vec2<f32> {
- if params[837u]!=0u {return guided_uv_at(vec2(x,y));}
+ if !guided_tiled() && params[837u]!=0u {return guided_uv_at(vec2(x,y));}
  return tile_u[(y-origin.y)*16+(x-origin.x)];
+}
+fn chroma_tap_uv(origin:vec2<i32>,tap:vec2<i32>)->vec2<f32> {
+ if guided_tiled() {return tile_u[(tap.y-origin.y)*16+(tap.x-origin.x)];}
+ return guided_uv_at(tap);
+}
+fn chroma_tap_guide(origin:vec2<i32>,tap:vec2<i32>,xy:vec2<u32>,offset:vec2<f32>)->f32 {
+ if guided_tiled() {return tile_v[(tap.y-origin.y)*16+(tap.x-origin.x)].x;}
+ return chroma_guide_at(vec2<f32>(xy*2u)+offset);
 }
 fn polar_uv(gid:vec2<u32>,pos:vec2<u32>)->vec2<f32> {
  let k=polar_table();let origin=polar_uv_origin(gid);
@@ -823,9 +849,12 @@ fn polar_uv(gid:vec2<u32>,pos:vec2<u32>)->vec2<f32> {
  let reference=polar_uv_at(origin,bx,by);
  var sum=vec2<f32>(0.0);var total=0.0;var lobe_sum=vec2<f32>(0.0);var lobe_total=0.0;
  for(var j=0;j<8;j++) {
-  let dy=f32(j-3)-ty;if dy*dy>=k.r2 {continue;}
-  for(var i=0;i<8;i++) {
-   let dx=f32(i-3)-tx;let s=dx*dx+dy*dy;let w=polar_weight(k,s);
+  let dy=f32(j-3)-ty;let dy2=dy*dy;if dy2>=k.r2 {continue;}
+  let rx=sqrt(k.r2-dy2);
+  let i0=max(0,i32(floor(tx-rx))+3);
+  let i1=min(7,i32(ceil(tx+rx))+3);
+  for(var i=i0;i<=i1;i++) {
+   let dx=f32(i-3)-tx;let s=dx*dx+dy2;let w=polar_weight(k,s);
    if w!=0.0 {
     let v=polar_uv_at(origin,bx+i-3,by+j-3);
     if w>0.0 {lobe_sum+=w*(v-reference);lobe_total+=w;}
@@ -862,14 +891,15 @@ fn chroma_guide_at(pos:vec2<f32>)->f32 {
 fn chroma_guided(gid:vec2<u32>,pos:vec2<u32>)->vec2<f32> {
  let offset=vec2(bitcast<f32>(params[18u]),bitcast<f32>(params[19u]));
  let center=(vec2<f32>(pos)-offset)*0.5;let base=vec2<i32>(floor(center));
- let reference=guided_uv_at(base);let k=polar_table();
+ let origin=polar_uv_origin(gid);
+ let reference=chroma_tap_uv(origin,base);let k=polar_table();
  var positive=0.0;var mean_delta=vec2(0.0);
  var low=vec2(f32((1u<<params[8u])-1u));var high=vec2(0.0);
  for(var j=-1;j<=2;j++) {
   for(var i=-1;i<=2;i++) {
    let tap=base+vec2(i,j);let delta=vec2<f32>(tap)-center;
    let w=polar_weight(k,dot(delta,delta));if w==0.0 {continue;}
-   let value=guided_uv_at(tap);let p=max(0.0,w);
+   let value=chroma_tap_uv(origin,tap);let p=max(0.0,w);
    mean_delta+=p*(value-reference);positive+=p;low=min(low,value);high=max(high,value);
   }
  }
@@ -886,8 +916,8 @@ fn chroma_guided(gid:vec2<u32>,pos:vec2<u32>)->vec2<f32> {
   for(var i=-1;i<=2;i++) {
    let tap=base+vec2(i,j);let delta=vec2<f32>(tap)-center;
    let w=polar_weight(k,dot(delta,delta));if w==0.0 {continue;}
-   let xy=vec2<u32>(clamp(tap,vec2(0),maximum));let value=guided_uv_at(tap);
-   let luma=chroma_guide_at(vec2<f32>(xy*2u)+offset);let distance=(guide_center-luma)/sigma;
+   let xy=vec2<u32>(clamp(tap,vec2(0),maximum));let value=chroma_tap_uv(origin,tap);
+   let luma=chroma_tap_guide(origin,tap,xy,offset);let distance=(guide_center-luma)/sigma;
    let range=1.0/(1.0+distance*distance);flat=flat&&range==1.0;
    let p=max(0.0,w)*range;let e=select(vec2(0.0),vec2(abs(w)),value==extreme);
    psum+=p*(value-reference);ptotal+=p;esum+=e*range*(value-reference);etotal+=e*range;extrema+=e;
@@ -950,6 +980,15 @@ fn update_peak() {
  let lo=pq_encode(0.0);let span=pq_encode(source)-lo;let minimum=(pq_encode(black)-lo)/span;let maximum=(pq_encode(white)-lo)/span;
  peak_state[31u]=bitcast<u32>(lo);peak_state[32u]=bitcast<u32>(span);peak_state[33u]=bitcast<u32>(minimum);peak_state[34u]=bitcast<u32>(maximum);peak_state[35u]=bitcast<u32>(1.5*maximum-0.5);peak_state[36u]=bitcast<u32>(select(4.0,min(4.0,1.0/minimum),minimum>0.0));
 }
+fn tone_is_clamp()->bool {
+ return params[50u]==0u&&params[196u]==0u&&params[195u]==params[197u];
+}
+fn linear_store(rgb:mat3x2<f32>)->vec4<f32> {
+ if tone_is_clamp() {
+  return vec4<f32>(clamp(vec3<f32>(rgb[0u].x,rgb[1u].x,rgb[2u].x),vec3(0.0),vec3(bitcast<f32>(params[197u]))),1.0);
+ }
+ return wide_pack(rgb);
+}
 fn output_rgb(at:vec2<u32>)->vec3<f32> {
  current=textureLoad(rgb_input,vec2<i32>(at),0).rgb;parameter_base=256u;
  return clamp(vec3<f32>(color_sample(0u,true),color_sample(1u,true),color_sample(2u,true)),vec3(0.0),vec3(1.0));
@@ -997,13 +1036,20 @@ fn main(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(local_invocation_i
     }
    }
    parameter_base=128u;let rgb=wide_color_decode(wide_matrix(samples));
+   if !horizontal&&!vertical {textureStore(destination,vec2<i32>(destination_at),linear_store(rgb));return;}
    textureStore(destination,vec2<i32>(destination_at),wide_pack(rgb));return;
   }
   case 1u:{
-   if params[16u]!=0u {let rgb=polar_rgb(at);textureStore(destination,vec2<i32>(destination_at),wide_pack(mat3x2(wide(rgb.x),wide(rgb.y),wide(rgb.z))));return;}
-   textureStore(destination,vec2<i32>(destination_at),wide_pack(wide_scaled(at,false)));return;
+   if params[16u]!=0u {
+    let rgb=polar_rgb(at);
+    if tone_is_clamp() {textureStore(destination,vec2<i32>(destination_at),vec4<f32>(clamp(rgb,vec3(0.0),vec3(bitcast<f32>(params[197u]))),1.0));return;}
+    textureStore(destination,vec2<i32>(destination_at),wide_pack(mat3x2(wide(rgb.x),wide(rgb.y),wide(rgb.z))));return;
+   }
+   let rgb=wide_scaled(at,false);
+   if !vertical {textureStore(destination,vec2<i32>(destination_at),linear_store(rgb));return;}
+   textureStore(destination,vec2<i32>(destination_at),wide_pack(rgb));return;
   }
-  case 2u:{textureStore(destination,vec2<i32>(destination_at),wide_pack(wide_scaled(at,true)));return;}
+  case 2u:{textureStore(destination,vec2<i32>(destination_at),linear_store(wide_scaled(at,true)));return;}
   case 3u:{
    current=textureLoad(rgb_input,vec2<i32>(at+origin),0).rgb;parameter_base=192u;
    if params[240u]!=0u {result=tone_ipt(current);}

@@ -1,6 +1,7 @@
 #!/bin/bash
 # Builds rpv-setup.exe from a released Windows zip: the Inno setup compiled in Wine, embedded in the
-# window drawn in Rust. Run through the CPU guard:
+# window drawn in Rust. Build rpv.exe with RPV_VERSION=<version> so it carries its release version.
+# Run through the CPU guard:
 #   python3 scripts/cpu-proof-guard.py --heavy -- packaging/windows/build.sh <rpv-windows.zip> <version> [inno]
 set -euo pipefail
 zip=$(realpath "${1:?released zip}")
@@ -13,6 +14,7 @@ rm -rf "$work"
 mkdir -p "$work/stage" "$work/unzip"
 unzip -q "$zip" -d "$work/unzip"
 cp "$work/unzip/rpv/bin/rpv.exe" "$work/unzip/rpv/rpv.conf" "$work/stage/"
+grep -q '^auto-update=' "$work/stage/rpv.conf" || printf '\r\nauto-update=yes\r\n' >> "$work/stage/rpv.conf"
 cp -r "$work/unzip/rpv/share/rpv/models" "$work/stage/"
 cp "$root/assets/icon/rpv.ico" "$work/stage/"
 cp "$root/packaging/windows/rpv.iss" "$work/"

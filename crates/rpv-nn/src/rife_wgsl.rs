@@ -330,52 +330,59 @@ pub fn final_wgsl() -> String {
         out += &block_planes(j, false);
     }
     // Mask of block 4 (s = 1) alone.
-    out += &format!(
-        "fn mask4(x: u32, y: u32) -> f32 {{ let q = at4(x, y); return tmp4[q.x + 4u][q.y]; }}
-fn upmask4(px: f32, py: f32) -> f32 {{
-{}return mix1(mix1(mask4(x0, y0), mask4(x1, y0), tx), mix1(mask4(x0, y1), mask4(x1, y1), tx), ty);
-}}
-",
-        corners(
-            "(px + 0.5) / 1.0 - 0.5",
-            "(py + 0.5) / 1.0 - 0.5",
-            "p.pw",
-            "p.ph"
-        )
-    );
-    out += "fn level(v: vec4<f32>) -> vec4<f32> { return round(clamp(v, vec4<f32>(0.0), vec4<f32>(1.0)) * 255.0); }
+    out += "fn mask4(x: u32, y: u32) -> f32 { let q = at4(x, y); return tmp4[q.x + 4u][q.y]; }
+fn level(v: vec4<f32>) -> vec4<f32> { return round(clamp(v, vec4<f32>(0.0), vec4<f32>(1.0)) * 255.0); }
+var<workgroup> diff_tile: array<f32, 100>;
 @compute @workgroup_size(8, 8, 1)
-fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+fn main(
+ @builtin(global_invocation_id) id: vec3<u32>,
+ @builtin(workgroup_id) wg_id: vec3<u32>,
+ @builtin(local_invocation_id) l: vec3<u32>,
+ @builtin(local_invocation_index) li: u32
+) {
+for (var i = li; i < 100u; i += 64u) {
+let gx = i32(wg_id.x * 8u + i % 10u) - 1;
+let gy = i32(wg_id.y * 8u + i / 10u) - 1;
+var em = 0.0;
+if (gx >= 0 && gy >= 0 && gx < i32(p.w) && gy < i32(p.h)) {
+let e = abs(level(pic0(u32(gx), u32(gy))) - level(pic1(u32(gx), u32(gy))));
+em = max(e.x, max(e.y, e.z));
+}
+diff_tile[i] = em;
+}
+workgroupBarrier();
 if (id.x >= p.w || id.y >= p.h) { return; }
 let px = f32(id.x);
 let py = f32(id.y);
 var fl = vec4<f32>(0.0);
 ";
-    for (j, s) in SCALES.iter().enumerate() {
+    for (j, s) in SCALES[..4].iter().enumerate() {
         out += &format!("fl = fl + upflow{j}(px, py) * {s}.0;\n");
     }
-    out += "let mk = upmask4(px, py);
+    out += "fl = fl + flow4(id.x, id.y);
+let mk = mask4(id.x, id.y);
 let w0 = bil_pic0(px + fl.x, py + fl.y);
 let w1 = bil_pic1(px + fl.z, py + fl.w);
 let m = 1.0 / (1.0 + exp(-mk));
 let rife = nc4(w0 * m) + nc4(w1 * (1.0 - m));
-var d = 0.0;
-for (var dy = -1; dy <= 1; dy++) {
-for (var dx = -1; dx <= 1; dx++) {
-let xx = i32(id.x) + dx;
-let yy = i32(id.y) + dy;
-if (xx < 0 || yy < 0 || xx >= i32(p.w) || yy >= i32(p.h)) { continue; }
-let e = abs(level(pic0(u32(xx), u32(yy))) - level(pic1(u32(xx), u32(yy))));
-d = max(d, max(e.x, max(e.y, e.z)));
-}
-}
-let t = clamp((d - 1.0) / 2.0, 0.0, 1.0);
+var wg = 0.0;
 let mv = sqrt(max(nc(fl.x * fl.x) + nc(fl.y * fl.y), nc(fl.z * fl.z) + nc(fl.w * fl.w)));
 let u = clamp((mv - 1.0) / 2.0, 0.0, 1.0);
-let wg = nc((1.0 - nc(nc(t * t) * (3.0 - 2.0 * t))) * (1.0 - nc(nc(u * u) * (3.0 - 2.0 * u))));
+if (u < 1.0) {
+var d = 0.0;
+for (var dy = 0u; dy < 3u; dy++) {
+let row = (l.y + dy) * 10u + l.x;
+d = max(d, max(diff_tile[row], max(diff_tile[row + 1u], diff_tile[row + 2u])));
+}
+let t = clamp((d - 1.0) / 2.0, 0.0, 1.0);
+wg = nc((1.0 - nc(nc(t * t) * (3.0 - 2.0 * t))) * (1.0 - nc(nc(u * u) * (3.0 - 2.0 * u))));
+}
+var o = rife;
+if (wg > 0.0) {
 let a = pic0(id.x, id.y);
 let b = pic1(id.x, id.y);
-let o = nc4(rife * (1.0 - wg)) + nc4((0.5 * (a + b)) * wg);
+o = nc4(rife * (1.0 - wg)) + nc4((0.5 * (a + b)) * wg);
+}
 let yv = (nc(0.2126 * o.x) + nc(0.7152 * o.y)) + nc(0.0722 * o.z);
 dst[id.y * p.w + id.x] = vec4<f32>((16.0 + nc(219.0 * yv)) / 255.0,
   (128.0 + nc(224.0 * (o.z - yv)) / 1.8556) / 255.0, (128.0 + nc(224.0 * (o.x - yv)) / 1.5748) / 255.0, 0.0);

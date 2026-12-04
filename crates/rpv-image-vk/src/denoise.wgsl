@@ -9,32 +9,39 @@ fn denoise_source(plane:u32,x:u32,y:u32)->f32 {
  if clean_active() {return clean_code(plane,x,y,region_base(8u));}
  return source_code(plane,x,y);
 }
-fn denoise_tap(origin:vec2<i32>,high:vec2<i32>,dx:i32,dy:i32)->f32 {
- let pos=vec2<u32>(clamp(origin+vec2(dx,dy),vec2(0),high));
- return denoise_source(0u,pos.x,pos.y);
+fn denoise_preload(gid:vec2<u32>,local:u32) {
+ let high=vec2<i32>(i32(params[0u]),i32(params[1u]))-vec2(1);
+ let ox=i32((gid.x/8u)*16u)-3;let oy=i32((gid.y/8u)*8u)-3;
+ for(var i=local;i<308u;i+=64u) {
+  let pos=vec2<u32>(clamp(vec2(ox+i32(i%22u),oy+i32(i/22u)),vec2(0),high));
+  denoise_tile[i]=denoise_source(0u,pos.x,pos.y);
+ }
+ workgroupBarrier();
 }
 fn denoise_square(a:f32,b:f32)->f32 {return (a-b)*(a-b);}
-fn restore_denoise(at:vec2<u32>,size:vec2<u32>)->f32 {
+fn restore_denoise(lx:u32,ly:u32)->f32 {
  let maximum=f32((1u<<params[8u])-1u);
  let scale=f32(1u<<(params[8u]-8u));
- let high=vec2<i32>(size)-vec2(1);let origin=vec2<i32>(at);
- let c00=denoise_tap(origin,high,-1,-1);let c01=denoise_tap(origin,high,0,-1);let c02=denoise_tap(origin,high,1,-1);
- let c10=denoise_tap(origin,high,-1,0);let c11=denoise_tap(origin,high,0,0);let c12=denoise_tap(origin,high,1,0);
- let c20=denoise_tap(origin,high,-1,1);let c21=denoise_tap(origin,high,0,1);let c22=denoise_tap(origin,high,1,1);
+ let r0=(ly+2u)*22u+lx+2u;let r1=(ly+3u)*22u+lx+2u;let r2=(ly+4u)*22u+lx+2u;
+ let c00=denoise_tile[r0];let c01=denoise_tile[r0+1u];let c02=denoise_tile[r0+2u];
+ let c10=denoise_tile[r1];let c11=denoise_tile[r1+1u];let c12=denoise_tile[r1+2u];
+ let c20=denoise_tile[r2];let c21=denoise_tile[r2+1u];let c22=denoise_tile[r2+2u];
+ let inv_denom=-1.0/(9.0*scale*scale*4.0);
  var sum=0.0;var weights=0.0;
- for(var sy=-2;sy<=2;sy++) {
-  for(var sx=-2;sx<=2;sx++) {
-   let value=denoise_tap(origin,high,sx,sy);
-   var d2=denoise_square(c00,denoise_tap(origin,high,sx-1,sy-1));
-   d2+=denoise_square(c01,denoise_tap(origin,high,sx,sy-1));
-   d2+=denoise_square(c02,denoise_tap(origin,high,sx+1,sy-1));
-   d2+=denoise_square(c10,denoise_tap(origin,high,sx-1,sy));
+ for(var sy=0u;sy<=4u;sy++) {
+  let s0=(ly+sy)*22u+lx;let s1=s0+22u;let s2=s1+22u;
+  for(var sx=0u;sx<=4u;sx++) {
+   let value=denoise_tile[s1+sx+1u];
+   var d2=denoise_square(c00,denoise_tile[s0+sx]);
+   d2+=denoise_square(c01,denoise_tile[s0+sx+1u]);
+   d2+=denoise_square(c02,denoise_tile[s0+sx+2u]);
+   d2+=denoise_square(c10,denoise_tile[s1+sx]);
    d2+=denoise_square(c11,value);
-   d2+=denoise_square(c12,denoise_tap(origin,high,sx+1,sy));
-   d2+=denoise_square(c20,denoise_tap(origin,high,sx-1,sy+1));
-   d2+=denoise_square(c21,denoise_tap(origin,high,sx,sy+1));
-   d2+=denoise_square(c22,denoise_tap(origin,high,sx+1,sy+1));
-   let weight=exp(-d2/(9.0*scale*scale*4.0));
+   d2+=denoise_square(c12,denoise_tile[s1+sx+2u]);
+   d2+=denoise_square(c20,denoise_tile[s2+sx]);
+   d2+=denoise_square(c21,denoise_tile[s2+sx+1u]);
+   d2+=denoise_square(c22,denoise_tile[s2+sx+2u]);
+   let weight=exp(d2*inv_denom);
    sum+=weight*value;weights+=weight;
   }
  }
@@ -50,12 +57,34 @@ fn guard_prev(plane:u32,x:u32,y:u32)->f32 {
  if (params[838u]&128u)!=0u {return compact_code(plane,x,y,region_base(64u));}
  return denoise_source(plane,x,y);
 }
-fn guard_weight(d:i32)->f32 {
- let a=abs(d);
- if a==0 {return 1.0;}
- if a==1 {return 0.8007374029168081;}
- if a==2 {return 0.4111122905071873;}
- return 0.1353352832366127;
+var<workgroup> denoise_tile:array<f32,308>;
+var<workgroup> guard_diff:array<f32,308>;
+var<workgroup> guard_h:array<f32,224>;
+const GUARD_W0:f32=1.0;
+const GUARD_W1:f32=0.8007374029168081;
+const GUARD_W2:f32=0.4111122905071873;
+const GUARD_W3:f32=0.1353352832366127;
+const GUARD_WSUM:f32=1.0+2.0*(0.8007374029168081+0.4111122905071873+0.1353352832366127);
+
+fn guard_preload(gid:vec2<u32>,local:u32) {
+ let high=vec2<i32>(i32(params[0u]),i32(params[1u]))-vec2(1);
+ let ox=i32((gid.x/8u)*16u)-3;let oy=i32((gid.y/8u)*8u)-3;
+ for(var i=local;i<308u;i+=64u) {
+  let pos=vec2<u32>(clamp(vec2(ox+i32(i%22u),oy+i32(i/22u)),vec2(0),high));
+  let s=source_code(0u,pos.x,pos.y);
+  denoise_tile[i]=s;
+  guard_diff[i]=guard_prev(0u,pos.x,pos.y)-s;
+ }
+ workgroupBarrier();
+ for(var i=local;i<224u;i+=64u) {
+  let hx=i%16u;let hy=i/16u;let b=hy*22u+hx;
+  let acc=GUARD_W3*(guard_diff[b]+guard_diff[b+6u])
+         +GUARD_W2*(guard_diff[b+1u]+guard_diff[b+5u])
+         +GUARD_W1*(guard_diff[b+2u]+guard_diff[b+4u])
+         +GUARD_W0*guard_diff[b+3u];
+  guard_h[i]=acc/GUARD_WSUM;
+ }
+ workgroupBarrier();
 }
 fn guard_level(brightness:f32)->f32 {
  let at=clamp((brightness-16.0)/32.0,0.0,7.0);
@@ -63,25 +92,24 @@ fn guard_level(brightness:f32)->f32 {
  let t=at-f32(low);
  return 1.5*(bitcast<f32>(params[296u+low])*(1.0-t)+bitcast<f32>(params[297u+low])*t);
 }
-fn restore_guard(at:vec2<u32>,size:vec2<u32>)->f32 {
+fn restore_guard(lx:u32,ly:u32)->f32 {
  let maximum=f32((1u<<params[8u])-1u);
  let scale=f32(1u<<(params[8u]-8u));
- let high=vec2<i32>(size)-vec2(1);let origin=vec2<i32>(at);
- let centre=source_code(0u,at.x,at.y);
- var low=0.0;var total=0.0;var sum=0.0;var square=0.0;
- for(var dy=-3;dy<=3;dy++) {
-  for(var dx=-3;dx<=3;dx++) {
-   let pos=vec2<u32>(clamp(origin+vec2(dx,dy),vec2(0),high));
-   let value=source_code(0u,pos.x,pos.y);
-   let k=guard_weight(dx)*guard_weight(dy);
-   low+=k*(guard_prev(0u,pos.x,pos.y)-value);total+=k;
-   if abs(dx)<=2&&abs(dy)<=2 {
-    // Shifted by the centre so the variance does not cancel two large numbers.
-    let d=(value-centre)/scale;sum+=d;square+=d*d;
-   }
+ let cidx=(ly+3u)*22u+(lx+3u);
+ let centre=denoise_tile[cidx];
+ let col=ly*16u+lx;
+ let low=(GUARD_W3*(guard_h[col]+guard_h[col+96u])
+         +GUARD_W2*(guard_h[col+16u]+guard_h[col+80u])
+         +GUARD_W1*(guard_h[col+32u]+guard_h[col+64u])
+         +GUARD_W0*guard_h[col+48u])/GUARD_WSUM;
+ var sum=0.0;var square=0.0;
+ for(var dy=1u;dy<=5u;dy++) {
+  let row=(ly+dy)*22u+lx;
+  for(var dx=1u;dx<=5u;dx++) {
+   // Shifted by the centre so the variance does not cancel two large numbers.
+   let d=(denoise_tile[row+dx]-centre)/scale;sum+=d;square+=d*d;
   }
  }
- low=low/total;
  let mean=sum/25.0;
  let energy=max(square/25.0-mean*mean,0.0);
  let level=guard_level(centre/scale+mean);
@@ -89,7 +117,7 @@ fn restore_guard(at:vec2<u32>,size:vec2<u32>)->f32 {
  if level!=0.0 {
   if energy<=level*level {weight=0.0;} else {weight=(energy-level*level)/energy;}
  }
- let change=guard_prev(0u,at.x,at.y)-centre;
+ let change=guard_diff[cidx];
  return clamp(centre+low+weight*(change-low),0.0,maximum)/maximum;
 }
 fn restore_extra_planes(at:vec2<u32>) {
@@ -99,16 +127,22 @@ fn restore_extra_planes(at:vec2<u32>) {
  var base=0u;var a=0.0;var b=0.0;
  if dispatch.mode==17u {
   base=region_base(4u);
-  a=restore_guard(vec2(x,at.y),size);
-  b=restore_guard(second,size);
+  let lx_a=(at.x%8u)*2u;
+  let lx_b=select(lx_a+1u,lx_a,x+1u>=size.x);
+  let ly=at.y%8u;
+  a=restore_guard(lx_a,ly);
+  b=restore_guard(lx_b,ly);
  } else if dispatch.mode==12u {
   base=region_base(16u);
   a=restore_dering(vec2(x,at.y),size);
   b=restore_dering(second,size);
  } else {
   base=region_base(64u);
-  a=restore_denoise(vec2(x,at.y),size);
-  b=restore_denoise(second,size);
+  let lx_a=(at.x%8u)*2u;
+  let lx_b=select(lx_a+1u,lx_a,x+1u>=size.x);
+  let ly=at.y%8u;
+  a=restore_denoise(lx_a,ly);
+  b=restore_denoise(lx_b,ly);
  }
  restored[base+at.y*params[40u]+at.x]=pack2x16unorm(vec2(a,b));
  let chroma=(size+vec2(1u))/2u;

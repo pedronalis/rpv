@@ -192,7 +192,7 @@ pub struct Pair {
     pub a: u64,
     pub b: u64,
     pub stats: PairStats,
-    flow: Arc<PairFlow>,
+    flow: Option<Arc<PairFlow>>,
 }
 
 /// Leases and flow buffers kept alive across a command buffer running [`Motion::record_synth_canvas`].
@@ -207,6 +207,7 @@ pub struct CanvasTarget {
     pub origin: [u32; 2],
     pub output: [u32; 2],
     pub black_nits: f32,
+    pub dst_fp16: bool,
 }
 
 struct Slot {
@@ -224,7 +225,7 @@ struct Slot {
 type Analysis = (
     u64,
     u64,
-    Arc<PairFlow>,
+    Option<Arc<PairFlow>>,
     u64,
     Option<vk::CommandBuffer>,
     [Lease; 2],
@@ -232,7 +233,7 @@ type Analysis = (
 
 pub struct Motion {
     ctx: Arc<DeviceContext>,
-    of: ash::nv::optical_flow::Device,
+    of: Option<ash::nv::optical_flow::Device>,
     session: vk::OpticalFlowSessionNV,
     width: u32,
     height: u32,
@@ -241,10 +242,10 @@ pub struct Motion {
     flow_extent: vk::Extent2D,
     layout: vk::DescriptorSetLayout,
     pipeline_layout: vk::PipelineLayout,
-    pipelines: [vk::Pipeline; 9],
+    pipelines: [vk::Pipeline; 11],
     descriptors: vk::DescriptorPool,
     compute: CommandPool,
-    _flow_commands: CommandPool,
+    _flow_commands: Option<CommandPool>,
     analysis: [vk::CommandBuffer; 3],
     analysis_set: [vk::DescriptorSet; 3],
     canvas_sets: [vk::DescriptorSet; 2],
@@ -409,13 +410,57 @@ impl Motion {
         }
         .result()
         .map_err(vk_error)?;
-        let compute = CommandPool::new(ctx, ctx.compute_family)?;
         let flow_commands = CommandPool::new(ctx, flow_family)?;
-        let analysis = {
-            let c = compute.allocate(2)?;
-            let f = flow_commands.allocate(1)?;
-            [c[0], f[0], c[1]]
+        Self::init(
+            ctx,
+            width,
+            height,
+            scale,
+            grid,
+            flow_extent,
+            Some((of, session, flow_commands)),
+        )
+    }
+
+    /// Lightweight engine for frame-pair luma differences only (`rife2x`): requires no optical
+    /// flow hardware or queue and skips vector/pyramid allocations.
+    pub fn new_diff_only(ctx: &Arc<DeviceContext>, width: u32, height: u32) -> Result<Self> {
+        let scale = Self::scale_for(width, height);
+        let flow_extent = vk::Extent2D {
+            width: width.div_ceil(scale).max(32),
+            height: height.div_ceil(scale).max(32),
         };
+        Self::init(ctx, width, height, scale, 4, flow_extent, None)
+    }
+
+    /// Whether this engine has an active optical-flow session (`Motion::new` vs `new_diff_only`).
+    pub fn has_flow(&self) -> bool {
+        self.of.is_some()
+    }
+
+    fn init(
+        ctx: &Arc<DeviceContext>,
+        width: u32,
+        height: u32,
+        scale: u32,
+        grid: u32,
+        flow_extent: vk::Extent2D,
+        flow: Option<(
+            ash::nv::optical_flow::Device,
+            vk::OpticalFlowSessionNV,
+            CommandPool,
+        )>,
+    ) -> Result<Self> {
+        let compute = CommandPool::new(ctx, ctx.compute_family)?;
+        let c = compute.allocate(2)?;
+        let (of, session, flow_cmd, flow_commands) = match flow {
+            Some((of, session, fc)) => {
+                let f = fc.allocate(1)?;
+                (Some(of), session, f[0], Some(fc))
+            }
+            None => (None, vk::OpticalFlowSessionNV::null(), vk::CommandBuffer::null(), None),
+        };
+        let analysis = [c[0], flow_cmd, c[1]];
         let stats = Buffer::new(
             ctx,
             (8 + 2 * BINS as u64) * 4,
@@ -433,7 +478,7 @@ impl Motion {
             flow_extent,
             layout: vk::DescriptorSetLayout::null(),
             pipeline_layout: vk::PipelineLayout::null(),
-            pipelines: [vk::Pipeline::null(); 9],
+            pipelines: [vk::Pipeline::null(); 11],
             descriptors: vk::DescriptorPool::null(),
             analysis,
             analysis_set: [vk::DescriptorSet::null(); 3],
@@ -569,7 +614,7 @@ impl Motion {
                     None,
                 )
                 .map_err(vk_error)?;
-            for (i, (bytes, name)) in [
+            let pipelines_src = [
                 (
                     include_bytes!(concat!(env!("OUT_DIR"), "/motion-luma.spv")).as_slice(),
                     c"luma",
@@ -606,16 +651,42 @@ impl Motion {
                     include_bytes!(concat!(env!("OUT_DIR"), "/motion-synth_canvas.spv")).as_slice(),
                     c"synth_canvas",
                 ),
-            ]
-            .iter()
-            .enumerate()
+                (
+                    include_bytes!(concat!(env!("OUT_DIR"), "/motion-pair_diff.spv")).as_slice(),
+                    c"pair_diff",
+                ),
+            ];
+            let synth_canvas_spv =
+                include_bytes!(concat!(env!("OUT_DIR"), "/motion-synth_canvas.spv")).as_slice();
+            for (i, (bytes, name, patch_fp16)) in pipelines_src
+                .iter()
+                .map(|(b, n)| (*b, *n, false))
+                .chain([(synth_canvas_spv, c"synth_canvas", true)])
+                .enumerate()
             {
-                let words: Vec<_> = bytes
+                let mut words: Vec<_> = bytes
                     .as_chunks::<4>()
                     .0
                     .iter()
                     .map(|x| u32::from_le_bytes(*x))
                     .collect();
+                if patch_fp16 {
+                    let mut at = 5;
+                    while at < words.len() {
+                        let wc = (words[at] >> 16) as usize;
+                        if wc == 0 || at + wc > words.len() {
+                            break;
+                        }
+                        if (words[at] & 0xffff) == 25
+                            && wc >= 9
+                            && words[at + 7] == 2
+                            && words[at + 8] == 1
+                        {
+                            words[at + 8] = 2; // ImageFormat::Rgba16f
+                        }
+                        at += wc;
+                    }
+                }
                 let module = ctx
                     .device
                     .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)
@@ -897,10 +968,75 @@ impl Motion {
             self.pending = Some((a, b, flow, done, None, leases));
             return Ok(None);
         }
-        Ok(Some(self.finish(a, b, flow)?))
+        Ok(Some(match flow {
+            Some(flow) => self.finish(a, b, flow)?,
+            None => self.finish_diff(a, b)?,
+        }))
+    }
+    /// Starts measuring luma difference between `a` and `b` via compute shader only (no NVOF).
+    pub fn begin_diff(&mut self, a: &GpuFrame, b: &GpuFrame) -> Result<()> {
+        self.check(a)?;
+        self.check(b)?;
+        if self.uncertain {
+            return Err(Error::Invalid("motion engine lost a submission".into()));
+        }
+        if self.pending.is_some() {
+            return Err(Error::Invalid("motion analysis already in flight".into()));
+        }
+        let d = self.ctx.device.clone();
+        let p = self.params(a);
+        let cmd = self.analysis[2];
+        let set = self.analysis_set[2];
+        self.bind(set, &[(0, a.luma), (2, b.luma)], &[(8, &self.stats)]);
+        self.record(cmd)?;
+        unsafe {
+            d.cmd_fill_buffer(cmd, self.stats.handle, 0, vk::WHOLE_SIZE, 0);
+            compute_barrier(&d, cmd);
+            d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipelines[9]);
+            d.cmd_bind_descriptor_sets(
+                cmd,
+                vk::PipelineBindPoint::COMPUTE,
+                self.pipeline_layout,
+                0,
+                &[set],
+                &[],
+            );
+            d.cmd_push_constants(
+                cmd,
+                self.pipeline_layout,
+                vk::ShaderStageFlags::COMPUTE,
+                0,
+                p.bytes(),
+            );
+            let step = self.scale * self.grid;
+            d.cmd_dispatch(
+                cmd,
+                self.width.div_ceil(step).div_ceil(8),
+                self.height.div_ceil(step).div_ceil(8),
+                1,
+            );
+            compute_barrier(&d, cmd);
+            d.end_command_buffer(cmd).map_err(vk_error)?;
+        }
+        let leases = [a.lease.clone(), b.lease.clone()];
+        let compute_family = self.ctx.compute_family;
+        match self.submit(compute_family, cmd, &[a.ready, b.ready]) {
+            Ok(done) => {
+                self.pending = Some((a.identity(), b.identity(), None, done, None, leases));
+                Ok(())
+            }
+            Err(e) => {
+                let compute = self.value;
+                self.release_after(leases, compute, 0);
+                Err(e)
+            }
+        }
     }
     /// Starts measuring the pair a → b without waiting; `poll` returns it.
     pub fn begin(&mut self, a: &GpuFrame, b: &GpuFrame) -> Result<()> {
+        if self.of.is_none() {
+            return self.begin_diff(a, b);
+        }
         self.check(a)?;
         self.check(b)?;
         if self.uncertain {
@@ -1013,7 +1149,14 @@ impl Motion {
         match run {
             Ok((flowed, cmd)) => {
                 flow.classified.store(0, Ordering::Release);
-                self.pending = Some((a.identity(), b.identity(), flow, flowed, Some(cmd), leases));
+                self.pending = Some((
+                    a.identity(),
+                    b.identity(),
+                    Some(flow),
+                    flowed,
+                    Some(cmd),
+                    leases,
+                ));
                 Ok(())
             }
             Err(e) => {
@@ -1037,7 +1180,10 @@ impl Motion {
     ) -> Result<(u64, vk::CommandBuffer)> {
         let d = self.ctx.device.clone();
         // 2. Flow both ways on the accelerator.
-        let fp = self.of.fp();
+        let Some(of) = self.of.as_ref() else {
+            return Err(Error::Unsupported("optical flow unavailable".into()));
+        };
+        let fp = of.fp();
         let bind = |point, view| unsafe {
             (fp.bind_optical_flow_session_image_nv)(
                 d.handle(),
@@ -1156,14 +1302,42 @@ impl Motion {
             diff_mean: word(3) as f32 / word(5).max(1) as f32 / 4.0,
             diff_max: word(4) as f32 / 4.0,
         };
-        Ok(Pair { a, b, stats, flow })
+        Ok(Pair {
+            a,
+            b,
+            stats,
+            flow: Some(flow),
+        })
+    }
+    fn finish_diff(&mut self, a: u64, b: u64) -> Result<Pair> {
+        let raw = self.stats.read()?;
+        let word = |i: usize| u32::from_le_bytes(raw[i * 4..i * 4 + 4].try_into().unwrap());
+        let overlap: u32 = (0..16).map(|i| word(8 + i).min(word(24 + i))).sum();
+        let total = word(5).max(1) as f32;
+        let stats = PairStats {
+            global: [0.0, 0.0],
+            consistent: overlap as f32 / total,
+            camera: 0.0,
+            diff_mean: word(3) as f32 / total / 4.0,
+            diff_max: word(4) as f32 / 4.0,
+        };
+        Ok(Pair {
+            a,
+            b,
+            stats,
+            flow: None,
+        })
     }
     /// Test aid: the raw forward (0), backward (1) or global (2) flow words of a pair.
     #[doc(hidden)]
     pub fn debug_flow(&mut self, pair: &Pair, which: u32) -> Result<Vec<[i16; 2]>> {
+        let flow = pair
+            .flow
+            .as_ref()
+            .ok_or_else(|| Error::Invalid("pair built without optical flow".into()))?;
         let (plane, extent) = match which {
-            0 => (&pair.flow.fwd, self.vectors()),
-            _ => (&pair.flow.bwd, self.vectors()),
+            0 => (&flow.fwd, self.vectors()),
+            _ => (&flow.bwd, self.vectors()),
         };
         let image = plane.image;
         let size = extent.width as u64 * extent.height as u64 * 4;
@@ -1250,6 +1424,12 @@ impl Motion {
                 "motion pair does not match its pictures".into(),
             ));
         }
+        let flow = pair
+            .flow
+            .as_ref()
+            .ok_or_else(|| Error::Invalid("pair built without optical flow".into()))?;
+        self.check(a)?;
+        self.check(b)?;
         for shown in [shown_a, shown_b] {
             self.check(shown)?;
             if shown.format != a.format {
@@ -1296,26 +1476,26 @@ impl Motion {
                 (1, shown_a.chroma),
                 (2, shown_b.luma),
                 (3, shown_b.chroma),
-                (5, pair.flow.fwd.shader),
-                (6, pair.flow.bwd.shader),
+                (5, flow.fwd.shader),
+                (6, flow.bwd.shader),
                 // The pair itself for the hold measure, whatever is shown in its place.
                 (11, a.luma),
                 (13, b.luma),
             ],
             &[
                 (9, output),
-                (10, &pair.flow.evidence),
-                (19, &pair.flow.hold),
+                (10, &flow.evidence),
+                (19, &flow.hold),
             ],
         );
         let d = self.ctx.device.clone();
         let output = output.handle;
         self.record(cmd)?;
         // The camera classification needs the pair's camera motion: once, before its first picture.
-        let classify = pair.flow.classified.swap(pair.a, Ordering::AcqRel) != pair.a;
+        let classify = flow.classified.swap(pair.a, Ordering::AcqRel) != pair.a;
         unsafe {
             if classify {
-                d.cmd_fill_buffer(cmd, pair.flow.hold.handle, 0, vk::WHOLE_SIZE, 0);
+                d.cmd_fill_buffer(cmd, flow.hold.handle, 0, vk::WHOLE_SIZE, 0);
                 compute_barrier(&d, cmd);
                 d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipelines[3]);
                 d.cmd_bind_descriptor_sets(
@@ -1371,7 +1551,7 @@ impl Motion {
             shown_a.lease.clone(),
             shown_b.lease.clone(),
         ];
-        slot.flow = Some(pair.flow.clone());
+        slot.flow = Some(flow.clone());
         image.initialized.store(true, Ordering::Release);
         let near = if alpha > 0.5 { b } else { a };
         let pts = a.pts + ((b.pts - a.pts) as f64 * alpha as f64).round() as i64;
@@ -1420,6 +1600,10 @@ impl Motion {
                 "motion pair does not match its pictures".into(),
             ));
         }
+        let flow = pair
+            .flow
+            .as_ref()
+            .ok_or_else(|| Error::Invalid("pair built without optical flow".into()))?;
         for frame in [a, b, shown_a, shown_b] {
             self.check(frame)?;
             if frame.format != a.format {
@@ -1460,18 +1644,18 @@ impl Motion {
             &[
                 (0, target.a_view),
                 (2, target.b_view),
-                (5, pair.flow.fwd.shader),
-                (6, pair.flow.bwd.shader),
+                (5, flow.fwd.shader),
+                (6, flow.bwd.shader),
                 (11, a.luma),
                 (12, shown_a.luma),
                 (13, b.luma),
                 (15, shown_b.luma),
                 (20, target.dst_view),
             ],
-            &[(10, &pair.flow.evidence), (19, &pair.flow.hold)],
+            &[(10, &flow.evidence), (19, &flow.hold)],
         );
         let d = &self.ctx.device;
-        let classify = pair.flow.classified.swap(pair.a, Ordering::AcqRel) != pair.a;
+        let classify = flow.classified.swap(pair.a, Ordering::AcqRel) != pair.a;
         unsafe {
             let mem_in = [vk::MemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
@@ -1505,7 +1689,7 @@ impl Motion {
                     .image_memory_barriers(&dst_barrier),
             );
             if classify {
-                d.cmd_fill_buffer(cb, pair.flow.hold.handle, 0, vk::WHOLE_SIZE, 0);
+                d.cmd_fill_buffer(cb, flow.hold.handle, 0, vk::WHOLE_SIZE, 0);
                 compute_barrier(d, cb);
                 d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipelines[3]);
                 d.cmd_bind_descriptor_sets(
@@ -1527,7 +1711,8 @@ impl Motion {
                 d.cmd_dispatch(cb, v.width.div_ceil(8), v.height.div_ceil(8), 1);
                 compute_barrier(d, cb);
             }
-            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipelines[8]);
+            let pipe = self.pipelines[if target.dst_fp16 { 10 } else { 8 }];
+            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe);
             d.cmd_bind_descriptor_sets(
                 cb,
                 vk::PipelineBindPoint::COMPUTE,
@@ -1562,7 +1747,7 @@ impl Motion {
             );
         }
         Ok(CanvasHold(
-            pair.flow.clone(),
+            flow.clone(),
             [
                 a.lease.clone(),
                 b.lease.clone(),
@@ -2180,11 +2365,13 @@ impl Drop for Motion {
             d.destroy_pipeline_layout(self.pipeline_layout, None);
             d.destroy_descriptor_pool(self.descriptors, None);
             d.destroy_descriptor_set_layout(self.layout, None);
-            (self.of.fp().destroy_optical_flow_session_nv)(
-                d.handle(),
-                self.session,
-                std::ptr::null(),
-            );
+            if let Some(of) = &self.of {
+                (of.fp().destroy_optical_flow_session_nv)(
+                    d.handle(),
+                    self.session,
+                    std::ptr::null(),
+                );
+            }
         }
     }
 }

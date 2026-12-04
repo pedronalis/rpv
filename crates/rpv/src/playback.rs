@@ -304,6 +304,8 @@ pub(super) struct Decoder {
     frame_step: f64,
     /// `cadence-dedup`: pictures pass through it before they get a place in `pending`.
     cadence: Option<crate::cadence::Dedup<Frame>>,
+    #[cfg(test)]
+    disable_seek_skip: bool,
     pub subtitle_index: Option<u32>,
     pub subtitles_visible: bool,
     discard_audio_before: Option<f64>,
@@ -415,6 +417,8 @@ impl Decoder {
             last_video_pts: None,
             frame_step: 1.0 / 24.0,
             cadence: None,
+            #[cfg(test)]
+            disable_seek_skip: false,
         })
     }
     /// Starts `cadence-dedup` on the software decoder, before the first picture.
@@ -754,7 +758,19 @@ impl Decoder {
         let paused = self.audio.paused();
         self.audio.pause(true);
         self.audio.reset(time);
+        #[cfg(test)]
+        let allow_skip = !self.disable_seek_skip;
+        #[cfg(not(test))]
+        let allow_skip = true;
+        if allow_skip && self.cadence.is_none() && time > 0.25 {
+            if let Some(video) = self.video.as_mut() {
+                video.set_seek_discard_before(Some(time - 0.25));
+            }
+        }
         let ready = self.advance(time);
+        if let Some(video) = self.video.as_mut() {
+            video.set_seek_discard_before(None);
+        }
         self.audio.pause(paused);
         ready
     }
@@ -854,6 +870,43 @@ mod seek_audio_tests {
         assert_eq!(frame.samples[0], 8.0);
         assert_eq!(frame.samples.len(), 12);
         assert!(!trim_audio(&mut frame, &mut pts, 9.0));
+    }
+}
+
+#[cfg(test)]
+mod seek_parity_tests {
+    use super::*;
+
+    fn snapshot(f: &Frame) -> (i64, Vec<u8>) {
+        let Frame::Cpu(c) = f else {
+            panic!("software frame expected in seek parity test");
+        };
+        let mut bytes = Vec::new();
+        for p in &c.planes {
+            bytes.extend_from_slice(&p.data);
+        }
+        (c.pts, bytes)
+    }
+
+    #[test]
+    fn skipping_disposable_packets_during_seek_preserves_exact_landing_frame() {
+        for (rel, times) in [
+            ("../../test-data/hevc.mkv", [0.6, 1.2, 1.8].as_slice()),
+            ("../../test-data/controls.mkv", [15.0, 55.0, 100.0].as_slice()),
+        ] {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
+            let mut fast = Decoder::open(&path).unwrap();
+            let mut full = Decoder::open(&path).unwrap();
+            full.disable_seek_skip = true;
+            for &t in times {
+                fast.seek(t).unwrap();
+                full.seek(t).unwrap();
+                let a = snapshot(fast.current.as_ref().unwrap());
+                let b = snapshot(full.current.as_ref().unwrap());
+                assert_eq!(a.0, b.0, "{rel} at {t}s PTS mismatch");
+                assert_eq!(a.1, b.1, "{rel} at {t}s pixel mismatch");
+            }
+        }
     }
 }
 

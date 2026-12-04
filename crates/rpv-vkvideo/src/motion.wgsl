@@ -143,6 +143,51 @@ fn pair(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_
  }
 }
 
+var<workgroup> hist_a: array<atomic<u32>, 16>;
+var<workgroup> hist_b: array<atomic<u32>, 16>;
+
+// Pair luma difference without optical flow (`rife2x` cut and duplicate classification).
+@compute @workgroup_size(8, 8)
+fn pair_diff(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+ if (li == 0u) {
+  atomicStore(&block, 0u);
+  atomicStore(&counted, 0u);
+ }
+ if (li < 16u) {
+  atomicStore(&hist_a[li], 0u);
+  atomicStore(&hist_b[li], 0u);
+ }
+ workgroupBarrier();
+ let step = pc.scale * pc.grid;
+ let cols = (pc.w + step - 1u) / step;
+ let rows = (pc.h + step - 1u) / step;
+ if (id.x < cols && id.y < rows) {
+  let p = (vec2<f32>(id.xy) + 0.5) * f32(pc.grid);
+  let s = vec2<i32>(min(vec2<u32>(p * f32(pc.scale)), vec2<u32>(pc.w - 1u, pc.h - 1u)));
+  let la = luma_at(s);
+  let lb = textureLoad(b_y, s, 0).x;
+  atomicAdd(&counted, 1u);
+  atomicAdd(&hist_a[min(u32(la * 16.0), 15u)], 1u);
+  atomicAdd(&hist_b[min(u32(lb * 16.0), 15u)], 1u);
+  let d = u32(round(abs(la - lb) * 1020.0));
+  atomicAdd(&block, d);
+ }
+ workgroupBarrier();
+ if (li < 16u) {
+  let ha = atomicLoad(&hist_a[li]);
+  if (ha > 0u) { atomicAdd(&stats[8u + li], ha); }
+  let hb = atomicLoad(&hist_b[li]);
+  if (hb > 0u) { atomicAdd(&stats[24u + li], hb); }
+ }
+ if (li == 0u) {
+  let n = max(atomicLoad(&counted), 1u);
+  let sum = atomicLoad(&block);
+  atomicMax(&stats[4], sum / n);
+  atomicAdd(&stats[3], sum);
+  atomicAdd(&stats[5], n);
+ }
+}
+
 // Lanczos-4: an 8-tap windowed sinc, nearly flat to 0.8 Nyquist so sharpness does not pulse with the fraction.
 fn lanczos(x: f32) -> f32 {
  let ax = abs(x);
@@ -729,30 +774,111 @@ fn sample_rgb(frame: u32, q: vec2<f32>, origin: vec2<i32>, size: vec2<i32>) -> v
  return clamp(acc / (sx * sy), min(min(n0, n1), min(n2, n3)), max(max(n0, n1), max(n2, n3)));
 }
 
+var<workgroup> sc_wx: array<f32, 8>;
+var<workgroup> sc_wy: array<f32, 8>;
+var<workgroup> sc_tile: array<vec3<f32>, 225>;
+var<workgroup> sc_horiz: array<vec3<f32>, 120>;
+
+fn sample_rgb_shared(lid: vec2<u32>, frame: u32, local_px: vec2<i32>, delta: vec2<f32>, is_snap: bool, origin: vec2<i32>, out_size: vec2<i32>) -> vec3<f32> {
+ if (is_snap) {
+  return fetch_rgb(frame, local_px + vec2<i32>(round(delta)), origin, out_size);
+ }
+ var sx = 0.0; var sy = 0.0;
+ for (var k = 0u; k < 8u; k++) { sx += sc_wx[k]; sy += sc_wy[k]; }
+ var acc = vec3<f32>(0.0);
+ for (var j = 0u; j < 8u; j++) {
+  acc += sc_wy[j] * sc_horiz[(lid.y + j) * 8u + lid.x];
+ }
+ let base = (lid.y + 3u) * 15u + (lid.x + 3u);
+ let n0 = sc_tile[base];
+ let n1 = sc_tile[base + 1u];
+ let n2 = sc_tile[base + 15u];
+ let n3 = sc_tile[base + 16u];
+ return clamp(acc / (sx * sy), min(min(n0, n1), min(n2, n3)), max(max(n0, n1), max(n2, n3)));
+}
+
 // Screen-space synthesis from already-restored target-linear images R_a (a_y) and R_b (b_y),
 // writing target-linear RGB across the full canvas into target_rgb.
 // pc.nb[1]: canvas_w, canvas_h, origin_x, origin_y (u32/i32 bits); pc.nb[2]: out_w, out_h (u32 bits), black_nits.
 @compute @workgroup_size(8, 8)
-fn synth_canvas(@builtin(global_invocation_id) id: vec3<u32>) {
+fn synth_canvas(
+ @builtin(global_invocation_id) id: vec3<u32>,
+ @builtin(local_invocation_index) li: u32,
+ @builtin(local_invocation_id) lid: vec3<u32>,
+ @builtin(workgroup_id) wg: vec3<u32>,
+) {
  let canvas = vec2<u32>(bitcast<u32>(pc.nb[1].x), bitcast<u32>(pc.nb[1].y));
- if (id.x >= canvas.x || id.y >= canvas.y) { return; }
  let origin = vec2<i32>(bitcast<i32>(pc.nb[1].z), bitcast<i32>(pc.nb[1].w));
  let out_size = vec2<i32>(bitcast<i32>(pc.nb[2].x), bitcast<i32>(pc.nb[2].y));
+ let src_f = vec2<f32>(f32(pc.w), f32(pc.h));
+ let out_f = vec2<f32>(out_size);
+ let to_src = src_f / out_f;
+ let to_out = out_f / src_f;
+ let is_held = held_pair();
+ let uniform_path = is_held || pc.local == 0u;
+ let wg_local0 = vec2<i32>(wg.xy * 8u) - origin;
+ let wg_overlaps = wg_local0.x + 8 > 0 && wg_local0.y + 8 > 0
+  && wg_local0.x < out_size.x && wg_local0.y < out_size.y;
+ let sample_frame = select(select(0u, 1u, pc.alpha > 0.5), 0u, is_held);
+ var delta = -pc.nb[0].xy * to_out;
+ if (!is_held) {
+  let g = global_flow() * f32(pc.scale);
+  let carried = select(-pc.alpha * g, (1.0 - pc.alpha) * g, sample_frame == 1u);
+  delta = (carried - vec2<f32>(pc.shift_x, pc.shift_y)) * to_out;
+ }
+ let fdelta = floor(delta);
+ let frac = delta - fdelta;
+ let is_snap = min(frac.x, 1.0 - frac.x) < 1e-4 && min(frac.y, 1.0 - frac.y) < 1e-4;
+ let use_shared = uniform_path && wg_overlaps && !is_snap;
+ if (use_shared) {
+  let base0 = wg_local0 + vec2<i32>(fdelta);
+  if (li < 8u) {
+   let d = f32(i32(li) - 3);
+   sc_wx[li] = lanczos(d - frac.x);
+   sc_wy[li] = lanczos(d - frac.y);
+  }
+  for (var i = li; i < 225u; i += 64u) {
+   let tap = base0 + vec2<i32>(i32(i % 15u) - 3, i32(i / 15u) - 3);
+   sc_tile[i] = fetch_rgb(sample_frame, tap, origin, out_size);
+  }
+  workgroupBarrier();
+  for (var i = li; i < 120u; i += 64u) {
+   let hx = i % 8u;
+   let hy = i / 8u;
+   let row_base = hy * 15u + hx;
+   var row = vec3<f32>(0.0);
+   for (var k = 0u; k < 8u; k++) {
+    row += sc_wx[k] * sc_tile[row_base + k];
+   }
+   sc_horiz[i] = row;
+  }
+  workgroupBarrier();
+ }
+ if (id.x >= canvas.x || id.y >= canvas.y) { return; }
  let local_px = vec2<i32>(id.xy) - origin;
  if (local_px.x < 0 || local_px.y < 0 || local_px.x >= out_size.x || local_px.y >= out_size.y) {
   let black = pc.nb[2].z;
   textureStore(target_rgb, vec2<i32>(id.xy), vec4<f32>(black, black, black, 1.0));
   return;
  }
- let src_f = vec2<f32>(f32(pc.w), f32(pc.h));
- let out_f = vec2<f32>(out_size);
- let to_src = src_f / out_f;
- let to_out = out_f / src_f;
  let p_out = vec2<f32>(local_px) + 0.5;
  let p_src = p_out * to_src;
  var rgb: vec3<f32>;
- if (held_pair()) {
-  rgb = sample_rgb(0u, p_out - pc.nb[0].xy * to_out, origin, out_size);
+ if (is_held) {
+  rgb = sample_rgb_shared(lid.xy, 0u, local_px, delta, is_snap, origin, out_size);
+ } else if (pc.local == 0u) {
+  let first = source_delta(sample_frame, p_src);
+  if (first.z <= -1.0) {
+   rgb = fetch_rgb(0u, local_px, origin, out_size);
+  } else {
+   let s = sample_rgb_shared(lid.xy, sample_frame, local_px, delta, is_snap, origin, out_size);
+   if (first.z < 0.0) {
+    let held = fetch_rgb(0u, local_px, origin, out_size);
+    rgb = mix(s, held, -first.z);
+   } else {
+    rgb = s;
+   }
+  }
  } else {
   let near = select(0u, 1u, pc.alpha > 0.5);
   let first = source_delta(near, p_src);

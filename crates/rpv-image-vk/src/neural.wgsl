@@ -23,11 +23,36 @@ fn neural_pre(at:vec2<u32>) {
  nn_in[i+2u]=nn_tall(2u,at.x,at.y,size);
  nn_in[i+3u]=0.0;
 }
+var<workgroup> neural_src:array<f32,240>;
+var<workgroup> neural_nn:array<f32,180>;
+fn neural_post_preload(gid:vec2<u32>,local:u32) {
+ if params[304u]!=0u {
+  let size=vec2(params[0u],params[1u]);
+  let high=vec2<i32>(size)-vec2(1);
+  let ox=i32((gid.x/8u)*16u)-2;let oy=i32((gid.y/8u)*8u)-2;
+  for(var i=local;i<240u;i+=64u) {
+   let pos=vec2<u32>(clamp(vec2(ox+i32(i%20u),oy+i32(i/20u)),vec2(0),high));
+   neural_src[i]=source_code(0u,pos.x,pos.y);
+  }
+  let ox_nn=i32((gid.x/8u)*16u)-1;let oy_nn=i32((gid.y/8u)*8u)-1;
+  for(var i=local;i<180u;i+=64u) {
+   let pos=vec2<u32>(clamp(vec2(ox_nn+i32(i%18u),oy_nn+i32(i/18u)),vec2(0),high));
+   neural_nn[i]=nn_pick(0u,pos.x,pos.y,size);
+  }
+ }
+ workgroupBarrier();
+}
+fn neural_src_at(origin:vec2<i32>,at:vec2<u32>)->f32 {
+ return neural_src[(i32(at.y)-origin.y+2)*20+(i32(at.x)-origin.x+2)];
+}
+fn neural_nn_at(origin:vec2<i32>,at:vec2<u32>)->f32 {
+ return neural_nn[(i32(at.y)-origin.y+1)*18+(i32(at.x)-origin.x+1)];
+}
 fn nn_pick(plane:u32,x:u32,y:u32,size:vec2<u32>)->f32 {return nn_out[(y*size.x+x)*4u+plane];}
 // The network can shift the tone of a whole flat area. Subtract most of its local
 // mean correction and leave more of the original texture where no contour needs work.
-fn anime_luma_delta(at:vec2<u32>,size:vec2<u32>,maximum:f32,source:f32)->f32 {
- return clamp(nn_pick(0u,at.x,at.y,size),0.0,1.0)*maximum-source;
+fn anime_luma_delta(origin:vec2<i32>,at:vec2<u32>,maximum:f32,source:f32)->f32 {
+ return clamp(neural_nn_at(origin,at),0.0,1.0)*maximum-source;
 }
 // Area of the pixel on the bright side of a straight edge. Projecting a square
 // onto its normal gives a trapezoidal density with two triangular tails.
@@ -38,7 +63,7 @@ fn edge_coverage(distance:f32,major:f32,minor:f32)->f32 {
  return 0.5+sign(distance)*half;
 }
 fn anime_contour(top:vec3<f32>,middle:vec3<f32>,bottom:vec3<f32>,step:f32,compression:f32,
-                 at:vec2<u32>,lo:vec2<u32>,hi:vec2<u32>)->f32 {
+                 origin:vec2<i32>,at:vec2<u32>,lo:vec2<u32>,hi:vec2<u32>)->f32 {
  let lowest=min(min(top,middle),bottom);
  let highest=max(max(top,middle),bottom);
  let low=min(min(lowest.x,lowest.y),lowest.z);
@@ -87,7 +112,7 @@ fn anime_contour(top:vec3<f32>,middle:vec3<f32>,bottom:vec3<f32>,step:f32,compre
   let offset=offsets[i];
   let sample=vec2<u32>(vec2<i32>(at)+offset);
   let dark=dot(vec2<f32>(offset),normal)<edge;
-  let luma=source_code(0u,sample.x,sample.y);
+  let luma=neural_src_at(origin,sample);
   let signed=select(luma-half,half-luma,dark);
   support=min(support,smoothstep(0.0,0.18*range,signed));
   if support==0.0 {return strength*sharpen;}
@@ -96,26 +121,26 @@ fn anime_contour(top:vec3<f32>,middle:vec3<f32>,bottom:vec3<f32>,step:f32,compre
  let shift=mix(low,high,coverage)-center;
  return strength*clamp(mix(sharpen,shift,hard*separation*support),low-center,high-center);
 }
-fn anime_luma(x:u32,y:u32,size:vec2<u32>,lo:vec2<u32>,hi:vec2<u32>,maximum:f32,code_step:f32)->f32 {
- let source=source_code(0u,x,y);
+fn anime_luma(origin:vec2<i32>,x:u32,y:u32,lo:vec2<u32>,hi:vec2<u32>,maximum:f32,code_step:f32)->f32 {
+ let source=neural_src_at(origin,vec2(x,y));
  if any(vec2(x,y)<lo)||any(vec2(x,y)>hi) {return source/maximum;}
  let la=vec2(max(lo.x,max(x,1u)-1u),y);
  let ra=vec2(min(x+1u,hi.x),y);
  let ua=vec2(x,max(lo.y,max(y,1u)-1u));
  let da=vec2(x,min(y+1u,hi.y));
- let left=source_code(0u,la.x,la.y);
- let right=source_code(0u,ra.x,ra.y);
- let up=source_code(0u,ua.x,ua.y);
- let down=source_code(0u,da.x,da.y);
+ let left=neural_src_at(origin,la);
+ let right=neural_src_at(origin,ra);
+ let up=neural_src_at(origin,ua);
+ let down=neural_src_at(origin,da);
  let dx=abs(right-left);
  let dy=abs(down-up);
  let major=max(dx,dy);
  let compression=bitcast<f32>(params[305u]);
- let delta=anime_luma_delta(vec2(x,y),size,maximum,source);
+ let delta=anime_luma_delta(origin,vec2(x,y),maximum,source);
  let neighbor=vec4(left,right,up,down);
  let weight=max(vec4(0.0),vec4(1.0)-abs(neighbor-source)/(12.0*code_step));
- let changes=vec4(anime_luma_delta(la,size,maximum,left),anime_luma_delta(ra,size,maximum,right),
-                  anime_luma_delta(ua,size,maximum,up),anime_luma_delta(da,size,maximum,down));
+ let changes=vec4(anime_luma_delta(origin,la,maximum,left),anime_luma_delta(origin,ra,maximum,right),
+                  anime_luma_delta(origin,ua,maximum,up),anime_luma_delta(origin,da,maximum,down));
  let mean=(delta+dot(weight,changes))/(1.0+dot(weight,vec4(1.0)));
  let structure=smoothstep(3.0*code_step,12.0*code_step,major);
  let amount=mix(0.12,mix(0.51,1.25,compression),structure);
@@ -124,9 +149,9 @@ fn anime_luma(x:u32,y:u32,size:vec2<u32>,lo:vec2<u32>,hi:vec2<u32>,maximum:f32,c
  let correction=sign(delta)*clamp(sign(delta)*(delta-0.85*mean)*amount,0.0,min(abs(delta),limit));
  var contour=0.0;
  if major>=12.0*code_step {
-  let top=vec3(source_code(0u,la.x,ua.y),up,source_code(0u,ra.x,ua.y));
-  let bottom=vec3(source_code(0u,la.x,da.y),down,source_code(0u,ra.x,da.y));
-  contour=anime_contour(top,vec3(left,source,right),bottom,code_step,compression,vec2(x,y),lo,hi)
+  let top=vec3(neural_src_at(origin,vec2(la.x,ua.y)),up,neural_src_at(origin,vec2(ra.x,ua.y)));
+  let bottom=vec3(neural_src_at(origin,vec2(la.x,da.y)),down,neural_src_at(origin,vec2(ra.x,da.y)));
+  contour=anime_contour(top,vec3(left,source,right),bottom,code_step,compression,origin,vec2(x,y),lo,hi)
           *smoothstep(12.0*code_step,20.0*code_step,major);
  }
  return (source+correction+contour)/maximum;
@@ -138,10 +163,11 @@ fn neural_post(at:vec2<u32>) {
  let maximum=f32((1u<<params[8u])-1u);
  let luma=base+at.y*params[40u]+at.x;
  if preserve {
+  let origin=vec2<i32>(i32((at.x/8u)*16u),i32((at.y/8u)*8u));
   let code_step=f32(1u<<(params[8u]-8u));
   let lo=vec2(params[2u],params[3u]);
   let hi=lo+vec2(params[4u],params[5u])-vec2(1u);
-  restored[luma]=pack2x16unorm(vec2(anime_luma(x,at.y,size,lo,hi,maximum,code_step),anime_luma(second,at.y,size,lo,hi,maximum,code_step)));
+  restored[luma]=pack2x16unorm(vec2(anime_luma(origin,x,at.y,lo,hi,maximum,code_step),anime_luma(origin,second,at.y,lo,hi,maximum,code_step)));
  } else {
   restored[luma]=pack2x16unorm(vec2(nn_pick(0u,x,at.y,size),nn_pick(0u,second,at.y,size)));
  }

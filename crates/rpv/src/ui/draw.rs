@@ -397,6 +397,34 @@ impl Fonts {
         self.families.insert(key, found.clone());
         found
     }
+    /// Removes cached system faces when the list grows large (e.g., scrolling hundreds of
+    /// fonts), keeping only the bundled interface faces. Call only between frames.
+    pub fn trim_system_faces(&mut self) {
+        if self.faces.len() > 96 {
+            self.faces.retain(|(k, _)| k.0.is_none());
+        }
+    }
+    fn invalidate_system_face(&mut self, face: usize, style: &TextStyle) -> bool {
+        let Some(order) = self.faces.get(face).and_then(|(k, _)| k.0) else {
+            return false;
+        };
+        if let Some(family) = style.family {
+            let weight = style.weight.round().clamp(100.0, 900.0) as u16;
+            if self
+                .families
+                .get(&(family, weight, style.italic))
+                .is_some_and(|v| v.as_ref().is_some_and(|f| f.order == order))
+            {
+                self.families.insert((family, weight, style.italic), None);
+            }
+        }
+        for val in self.fallback.values_mut() {
+            if val.as_ref().is_some_and(|f| f.order == order) {
+                *val = None;
+            }
+        }
+        true
+    }
     /// `text` cut into runs of one rasterizer each: the interface typeface (or the family the
     /// style names), or a system face for the characters it lacks. Spaces stay in the run
     /// they follow.
@@ -406,7 +434,17 @@ impl Fonts {
         text: &'t str,
     ) -> Result<Vec<(usize, &'t str)>, String> {
         let own = match self.family_face(style) {
-            Some(face) => self.instance(style, Some(&face))?,
+            Some(face) => match self.instance(style, Some(&face)) {
+                Ok(idx) => idx,
+                Err(e) => {
+                    eprintln!("rpv: fonte {:?}: {e}", style.family);
+                    if let Some(family) = style.family {
+                        let weight = style.weight.round().clamp(100.0, 900.0) as u16;
+                        self.families.insert((family, weight, style.italic), None);
+                    }
+                    self.face(style)?
+                }
+            },
             None => self.face(style)?,
         };
         // Each run's face and the byte it starts at.
@@ -418,7 +456,14 @@ impl Fonts {
                 own
             } else {
                 match self.system_face(c, style) {
-                    Some(system) => self.instance(style, Some(&system))?,
+                    Some(system) => match self.instance(style, Some(&system)) {
+                        Ok(idx) => idx,
+                        Err(e) => {
+                            eprintln!("rpv: fonte fallback '{}': {e}", c);
+                            self.fallback.insert(c, None);
+                            own
+                        }
+                    },
                     // Nothing covers it: the typeface lays it out as an empty space.
                     None => own,
                 }
@@ -443,7 +488,16 @@ impl Fonts {
     pub fn advance(&mut self, style: &TextStyle, text: &str, tracking: f32) -> Result<f32, String> {
         let mut advance = 0.0;
         for (face, run) in self.runs(style, text)? {
-            advance += self.faces[face].1.layout(run, style.size)?.advance;
+            let layout = match self.faces[face].1.layout(run, style.size) {
+                Ok(layout) => layout,
+                Err(e) if self.invalidate_system_face(face, style) => {
+                    eprintln!("rpv: fonte {:?}: {e}", style.family);
+                    let fallback = self.face(style)?;
+                    self.faces[fallback].1.layout(run, style.size)?
+                }
+                Err(e) => return Err(e),
+            };
+            advance += layout.advance;
         }
         Ok(advance + tracking * text.chars().count() as f32)
     }
@@ -456,7 +510,7 @@ enum Item {
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Source {
-    Face(usize),
+    Glyphs,
     Icons,
     Pictures,
 }
@@ -466,6 +520,9 @@ pub struct Canvas {
     pub width: u32,
     pub height: u32,
     items: Vec<Item>,
+    glyphs: Vec<u8>,
+    glyph_shelf: (u32, u32, u32),
+    glyph_map: std::collections::HashMap<(usize, u32, u32, u32, u32), (u32, u32)>,
     icons: Vec<u8>,
     shelf: (u32, u32, u32),
     pictures: Vec<u32>,
@@ -478,6 +535,9 @@ impl Canvas {
             width,
             height,
             items: Vec::new(),
+            glyphs: Vec::new(),
+            glyph_shelf: (0, 0, 0),
+            glyph_map: std::collections::HashMap::new(),
             icons: Vec::new(),
             shelf: (0, 0, 0),
             pictures: Vec::new(),
@@ -514,18 +574,57 @@ impl Canvas {
         x: f32,
         baseline: i32,
     ) -> Result<f32, String> {
-        let layout = fonts.faces[face].1.layout(text, style.size)?;
+        let (face, layout) = match fonts.faces[face].1.layout(text, style.size) {
+            Ok(layout) => (face, layout),
+            Err(e) if fonts.invalidate_system_face(face, style) => {
+                eprintln!("rpv: fonte {:?}: {e}", style.family);
+                let fallback = fonts.face(style)?;
+                let layout = fonts.faces[fallback].1.layout(text, style.size)?;
+                (fallback, layout)
+            }
+            Err(e) => return Err(e),
+        };
         let x = x.round() as i32;
         for q in layout.quads {
+            let (sx, sy) = if q.width == 0 || q.height == 0 {
+                (0, 0)
+            } else {
+                let key = (face, q.atlas_x, q.atlas_y, q.width, q.height);
+                if let Some(&pos) = self.glyph_map.get(&key) {
+                    pos
+                } else {
+                    let (mut sx, mut sy, mut row) = self.glyph_shelf;
+                    if sx + q.width > ATLAS_WIDTH {
+                        (sx, sy, row) = (0, sy + row, 0);
+                    }
+                    if q.width > ATLAS_WIDTH || sy + q.height > ATLAS_ROWS {
+                        return Err("glyph atlas full".into());
+                    }
+                    let rows = ((sy + q.height) * ATLAS_WIDTH) as usize;
+                    if self.glyphs.len() < rows {
+                        self.glyphs.resize(rows, 0);
+                    }
+                    let src = &fonts.faces[face].1.atlas;
+                    for r in 0..q.height {
+                        let from = ((q.atlas_y + r) * src.width + q.atlas_x) as usize;
+                        let to = ((sy + r) * ATLAS_WIDTH + sx) as usize;
+                        self.glyphs[to..to + q.width as usize]
+                            .copy_from_slice(&src.alpha[from..from + q.width as usize]);
+                    }
+                    self.glyph_shelf = (sx + q.width, sy, row.max(q.height));
+                    self.glyph_map.insert(key, (sx, sy));
+                    (sx, sy)
+                }
+            };
             self.items.push(Item::Glyph {
-                source: Source::Face(face),
+                source: Source::Glyphs,
                 words: [
                     (q.x + x) as u32,
                     (q.y + baseline) as u32,
                     q.width,
                     q.height,
-                    q.atlas_x,
-                    q.atlas_y,
+                    sx,
+                    sy,
                     style.color,
                     KIND_GLYPH,
                 ],
@@ -555,7 +654,12 @@ impl Canvas {
         // Each character where its shaped run puts it, kerning included, plus the tracking
         // before it: the advance of the run up to and with it, less its own advance.
         let mut pen = x;
-        for (face, run) in runs {
+        for (mut face, run) in runs {
+            if fonts.faces[face].1.layout(run, style.size).is_err()
+                && fonts.invalidate_system_face(face, style)
+            {
+                face = fonts.face(style)?;
+            }
             let start = pen;
             for (n, (i, c)) in run.char_indices().enumerate() {
                 let end = i + c.len_utf8();
@@ -648,7 +752,7 @@ impl Canvas {
         Ok(())
     }
     /// The OSD words: items in painting order, then the glyph atlases stacked vertically.
-    pub fn pack(&self, fonts: &Fonts) -> Result<Vec<u32>, String> {
+    pub fn pack(&self, _fonts: &Fonts) -> Result<Vec<u32>, String> {
         let mut sources: Vec<Source> = self
             .items
             .iter()
@@ -660,7 +764,7 @@ impl Canvas {
         sources.sort();
         sources.dedup();
         let height = |s: &Source| match s {
-            Source::Face(f) => fonts.faces[*f].1.atlas.height,
+            Source::Glyphs => self.glyphs.len() as u32 / ATLAS_WIDTH,
             Source::Icons => self.icons.len() as u32 / ATLAS_WIDTH,
             Source::Pictures => self.pictures.len() as u32 / ATLAS_WIDTH,
         };
@@ -690,11 +794,7 @@ impl Canvas {
         }
         for source in &sources {
             match source {
-                Source::Face(f) => {
-                    let atlas = &fonts.faces[*f].1.atlas;
-                    debug_assert_eq!(atlas.width, ATLAS_WIDTH);
-                    words.extend(atlas.alpha.iter().map(|&a| u32::from(a)));
-                }
+                Source::Glyphs => words.extend(self.glyphs.iter().map(|&a| u32::from(a))),
                 Source::Icons => words.extend(self.icons.iter().map(|&a| u32::from(a))),
                 Source::Pictures => words.extend_from_slice(&self.pictures),
             }

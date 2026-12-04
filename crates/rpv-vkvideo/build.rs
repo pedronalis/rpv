@@ -1,3 +1,7 @@
+#[allow(dead_code)]
+#[path = "../rpv-image-vk/shader_source.rs"]
+mod shader_source;
+
 fn compile(source: &str, prefix: &str, entries: &[&str]) {
     let module = naga::front::wgsl::parse_str(source)
         .unwrap_or_else(|e| panic!("{}", e.emit_to_string(source)));
@@ -18,6 +22,7 @@ fn compile(source: &str, prefix: &str, entries: &[&str]) {
             }),
         )
         .unwrap();
+        let words = shader_source::workgroup_layout(&words);
         std::fs::write(
             std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap())
                 .join(format!("{prefix}-{entry}.spv")),
@@ -31,6 +36,7 @@ fn compile(source: &str, prefix: &str, entries: &[&str]) {
 }
 
 fn main() {
+    println!("cargo:rerun-if-changed=../rpv-image-vk/shader_source.rs");
     println!("cargo:rerun-if-changed=src/motion.wgsl");
     compile(
         &std::fs::read_to_string("src/motion.wgsl").unwrap(),
@@ -45,6 +51,7 @@ fn main() {
             "blend_max",
             "blend",
             "synth_canvas",
+            "pair_diff",
         ],
     );
     let files = ["src/grain-gaussian.wgsl", "src/grain.wgsl"];
