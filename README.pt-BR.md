@@ -10,6 +10,14 @@
 <p align="center"><a href="README.md">English</a> · <b>Português</b> · <a href="README.zh-CN.md">简体中文</a> · <a href="README.ja.md">日本語</a></p>
 
 <p align="center">
+  <a href="https://github.com/pedronalis/rpv/releases/latest"><img alt="Última versão" src="https://img.shields.io/github/v/release/pedronalis/rpv?style=flat-square&logo=github&logoColor=ecb86e&label=Release&labelColor=0b0b0c&color=27272a"></a>
+  <a href="#feito-do-zero-sem-ffmpeg"><img alt="Rust — sem FFmpeg" src="https://img.shields.io/badge/Rust-no%20FFmpeg-27272a?style=flat-square&logo=rust&logoColor=ecb86e&labelColor=0b0b0c"></a>
+  <a href="#requisitos"><img alt="Vulkan 1.3" src="https://img.shields.io/badge/Vulkan-1.3-27272a?style=flat-square&logo=vulkan&logoColor=ecb86e&labelColor=0b0b0c"></a>
+  <a href="LICENSE"><img alt="Licença Source-Available" src="https://img.shields.io/badge/License-Source--Available-27272a?style=flat-square&labelColor=0b0b0c"></a>
+  <a href="https://ko-fi.com/pedronalis"><img alt="Apoiar o rpv no Ko-fi" src="https://img.shields.io/badge/Ko--fi-Apoiar%20o%20rpv-ecb86e?style=flat-square&logo=ko-fi&logoColor=ecb86e&labelColor=0b0b0c"></a>
+</p>
+
+<p align="center">
   <a href="https://github.com/pedronalis/rpv/releases/latest/download/rpv-setup.exe"><img alt="Baixar para Windows" src="https://img.shields.io/badge/Windows-rpv--setup.exe-ecb86e?style=for-the-badge&labelColor=0b0b0c"></a>
   <a href="https://github.com/pedronalis/rpv/releases/latest/download/rpv-x86_64.AppImage"><img alt="Baixar para Linux" src="https://img.shields.io/badge/Linux-AppImage-ecb86e?style=for-the-badge&labelColor=0b0b0c"></a>
 </p>
@@ -87,6 +95,12 @@ Explicações detalhadas com capturas da interface em **[docs/guide/](docs/guide
 - **Busca instantânea e estabilidade:** imagem imediata no quadro-chave em buscas longas, ajuste fino para DVD e 4K HDR, recuo seguro em VRAM justa e assinatura/validação no Windows real.
 
 Lista completa em [ROADMAP.md](ROADMAP.md#português).
+
+## Apoie
+
+O `rpv` é desenvolvido de forma independente e gratuito para uso pessoal. Se ele melhorou a imagem dos seus animes, você pode apoiar o projeto no [Ko-fi](https://ko-fi.com/pedronalis).
+
+<a href="https://ko-fi.com/pedronalis"><img alt="Apoiar o rpv no Ko-fi" src="https://img.shields.io/badge/Ko--fi-Apoiar%20o%20rpv-ecb86e?style=for-the-badge&logo=ko-fi&logoColor=ecb86e&labelColor=0b0b0c"></a>
 
 ## Créditos
 

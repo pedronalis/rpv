@@ -10,6 +10,14 @@
 <p align="center"><a href="README.md">English</a> · <a href="README.pt-BR.md">Português</a> · <a href="README.zh-CN.md">简体中文</a> · <b>日本語</b></p>
 
 <p align="center">
+  <a href="https://github.com/pedronalis/rpv/releases/latest"><img alt="最新リリース" src="https://img.shields.io/github/v/release/pedronalis/rpv?style=flat-square&logo=github&logoColor=ecb86e&label=Release&labelColor=0b0b0c&color=27272a"></a>
+  <a href="#ffmpeg-なしのゼロベース設計"><img alt="Rust — FFmpeg なし" src="https://img.shields.io/badge/Rust-no%20FFmpeg-27272a?style=flat-square&logo=rust&logoColor=ecb86e&labelColor=0b0b0c"></a>
+  <a href="#動作環境"><img alt="Vulkan 1.3" src="https://img.shields.io/badge/Vulkan-1.3-27272a?style=flat-square&logo=vulkan&logoColor=ecb86e&labelColor=0b0b0c"></a>
+  <a href="LICENSE"><img alt="Source-Available ライセンス" src="https://img.shields.io/badge/License-Source--Available-27272a?style=flat-square&labelColor=0b0b0c"></a>
+  <a href="https://ko-fi.com/pedronalis"><img alt="Ko-fi で rpv を支援する" src="https://img.shields.io/badge/Ko--fi-%E6%94%AF%E6%8F%B4%E3%81%99%E3%82%8B-ecb86e?style=flat-square&logo=ko-fi&logoColor=ecb86e&labelColor=0b0b0c"></a>
+</p>
+
+<p align="center">
   <a href="https://github.com/pedronalis/rpv/releases/latest/download/rpv-setup.exe"><img alt="Windows 版をダウンロード" src="https://img.shields.io/badge/Windows-rpv--setup.exe-ecb86e?style=for-the-badge&labelColor=0b0b0c"></a>
   <a href="https://github.com/pedronalis/rpv/releases/latest/download/rpv-x86_64.AppImage"><img alt="Linux 版をダウンロード" src="https://img.shields.io/badge/Linux-AppImage-ecb86e?style=for-the-badge&labelColor=0b0b0c"></a>
 </p>
@@ -87,6 +95,12 @@ cargo build --release -p rpv
 - **即応シークと安定性：** 長い GOP のシーク中も最寄りのキーフレームを即座に表示し、DVD や 4K HDR の最適化、VRAM 逼迫時の安全フォールバック、Windows 実機検証とコード署名を進めます。
 
 詳細は [ROADMAP.md](ROADMAP.md) をご覧ください。
+
+## サポート
+
+`rpv` は個人開発で、公式バイナリは個人利用無料です。アニメの画質改善に役立ったら、[Ko-fi](https://ko-fi.com/pedronalis) から開発を支援できます。
+
+<a href="https://ko-fi.com/pedronalis"><img alt="Ko-fi で rpv を支援する" src="https://img.shields.io/badge/Ko--fi-%E6%94%AF%E6%8F%B4%E3%81%99%E3%82%8B-ecb86e?style=for-the-badge&logo=ko-fi&logoColor=ecb86e&labelColor=0b0b0c"></a>
 
 ## クレジット
 
