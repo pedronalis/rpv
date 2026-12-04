@@ -32,8 +32,8 @@ https://github.com/user-attachments/assets/54205dc0-38c2-45b1-9b82-9be3327b5637
 
 ## 功能
 
-- **几乎什么都能播，不用 FFmpeg。** 每种封装格式和编码都有用 Rust 编写的自有解码器：MKV、WebM、MP4、AVI、TS、VOB、WMV、FLV 和 Ogg；H.264、HEVC、AV1、VP9、MPEG-2、DivX/Xvid 等；AAC、AC-3、DTS、TrueHD、FLAC、Opus 等。
-- **在显卡上解码。** H.264、HEVC、AV1 和 VP9 通过 Vulkan Video 解码；显卡不支持的部分交给 rpv 自己的软件解码器。
+- **几乎什么都能播，不用 FFmpeg。** 原生 Rust 解复用器与解码器无需捆绑 FFmpeg，即可处理主流与早期各类视频封装和音视频编码。
+- **在显卡上解码。** 优先使用 Vulkan Video 硬件解码，显卡不支持的片源自动回落到 rpv 自研的软件解码器。
 - **修复动画画面。** 自研神经网络去除压缩视频中的色块、色带和振铃，保留颗粒感，还能以两倍尺寸重绘画面。
 - **镜头平移流畅，作画不变形。** “运镜”模式在帧与帧之间只移动跟随镜头的部分，作画仍按原本的时间切换。
 - **字幕由 rpv 自己绘制。** 支持带样式的 ASS/SSA，以及 SRT、WebVTT、PGS、VobSub 和 DVB。

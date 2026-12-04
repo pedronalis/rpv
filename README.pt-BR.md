@@ -32,8 +32,8 @@ https://github.com/user-attachments/assets/54205dc0-38c2-45b1-9b82-9be3327b5637
 
 ## O que ele faz
 
-- **Toca quase tudo, sem FFmpeg.** Cada formato tem decodificador próprio, escrito em Rust: MKV, WebM, MP4, AVI, TS, VOB, WMV, FLV e Ogg; H.264, HEVC, AV1, VP9, MPEG-2, DivX/Xvid e outros; AAC, AC-3, DTS, TrueHD, FLAC, Opus e outros.
-- **Decodifica na placa de vídeo.** H.264, HEVC, AV1 e VP9 passam pelo Vulkan Video; o que a placa não faz fica com os decodificadores próprios do rpv.
+- **Toca quase tudo, sem FFmpeg.** Demuxers e decodificadores próprios em Rust lidam com formatos e trilhas atuais ou antigos sem depender do FFmpeg.
+- **Decodifica na placa de vídeo.** Usa decodificação em hardware via Vulkan Video quando disponível, passando automaticamente para os decodificadores próprios quando necessário.
 - **Restaura anime.** Redes neurais próprias tiram blocos, faixas e halos de episódios comprimidos, mantêm o grão e podem redesenhar a imagem no dobro do tamanho.
 - **Panorâmica suave sem deformar o desenho.** O modo Câmera move entre os quadros só o que acompanha a câmera; o desenho continua trocando no tempo dele.
 - **Legendas desenhadas pelo rpv.** ASS/SSA com os estilos, SRT, WebVTT, PGS, VobSub e DVB.
