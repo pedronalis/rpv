@@ -1774,7 +1774,8 @@ fn cpu_blend(c: &[f32], w: usize, h: usize, neighbours: &[(Vec<f32>, f32)]) -> V
 #[test]
 #[ignore = "Vulkan device; run under the GPU guard"]
 fn blend_matches_the_cpu_reference_on_a_real_pan() {
-    let dir = Path::new("/home/pedro/dev/worktrees/rpv-ritmo/target/motion-f3");
+    // Written by `f3_pan_renders` with RPV_F3_ALL=1, its output saved as `sweep.log`.
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/motion-f3");
     let log = std::fs::read_to_string(dir.join("sweep.log")).unwrap();
     // Pair a-b: its tag and the camera motion a -> b.
     let pair = |a: u32| -> (String, [f32; 2]) {
@@ -2596,3 +2597,108 @@ fn pair_diff_classifies_duplicate_pan_and_cut_without_nvof() {
     assert!(cut.stats.diff_mean > 32.7, "{:?}", cut.stats);
 }
 
+/// Bench aid (no assertion on the pictures): the camera-mode in-between of picture pairs read from
+/// files, as the player builds it (`local = false`, the process's hold level, so `RPV_CAMERA_HOLD`
+/// works for A/B). `RPV_CAMERA_PAIRS` names a TSV with one pair per line: width, height, a, b, out;
+/// a and b are raw `yuv420p10le` pictures, `out` receives the in-between in the same layout.
+/// `RPV_CAMERA_RESULT` receives one TSV row per pair: out, camera x and y, consistent, camera
+/// share, diff_mean, diff_max, verdict, whether the in-between equals a sample for sample, and the
+/// analysis and synthesis times in ms (submission to completion, the first pair includes warm-up).
+/// `RPV_CAMERA_ALPHA` chooses the instant (default 0.5). Without `RPV_CAMERA_PAIRS` it does nothing.
+#[test]
+#[ignore = "flow accelerator and pictures from files; run under the GPU guard"]
+fn camera_pairs_from_files() {
+    use rpv_core::{PixelFormat, Plane, VideoFrame, VideoFrameParts};
+    use std::fmt::Write as _;
+    let Some(list) = std::env::var_os("RPV_CAMERA_PAIRS") else {
+        return;
+    };
+    let result = std::env::var_os("RPV_CAMERA_RESULT").expect("RPV_CAMERA_RESULT");
+    let alpha = std::env::var("RPV_CAMERA_ALPHA")
+        .ok()
+        .and_then(|v| v.parse::<f32>().ok())
+        .unwrap_or(0.5);
+    let list = std::fs::read_to_string(list).unwrap();
+    let ctx = Arc::new(DeviceContext::headless().unwrap());
+    let mut engine: Option<((usize, usize), Motion)> = None;
+    let mut rows = String::new();
+    for (n, line) in list.lines().filter(|l| !l.trim().is_empty()).enumerate() {
+        let f: Vec<&str> = line.split('\t').collect();
+        assert_eq!(f.len(), 5, "line {n}: width, height, a, b, out");
+        let (w, h): (usize, usize) = (f[0].parse().unwrap(), f[1].parse().unwrap());
+        if engine.as_ref().is_none_or(|(size, _)| *size != (w, h)) {
+            drop(engine.take()); // one engine at a time on the card
+            let mut m = Motion::new(&ctx, w as u32, h as u32, 41_708_333).unwrap();
+            m.prepare(true, None).unwrap();
+            engine = Some(((w, h), m));
+        }
+        let motion = &mut engine.as_mut().unwrap().1;
+        let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+        let load = |path: &str, pts: i64| {
+            let bytes = std::fs::read(path).unwrap();
+            assert_eq!(bytes.len(), (w * h + 2 * cw * ch) * 2, "{path}");
+            let (y, uv) = bytes.split_at(w * h * 2);
+            let (u, v) = uv.split_at(cw * ch * 2);
+            let plane = |stride: usize, data: &[u8]| Plane {
+                stride,
+                data: data.to_vec(),
+            };
+            VideoFrame::new(VideoFrameParts {
+                pts,
+                width: w as u32,
+                height: h as u32,
+                format: PixelFormat::Yuv420p10,
+                color: rpv_core::ColorInfo {
+                    matrix: 1,
+                    primaries: 1,
+                    transfer: 1,
+                    full_range: false,
+                },
+                planes: vec![plane(w * 2, y), plane(cw * 2, u), plane(cw * 2, v)],
+            })
+        };
+        // The visible samples, plane after plane, without row padding.
+        let tight = |f: &GpuFrame| {
+            let v = f.download();
+            let mut out = Vec::with_capacity((w * h + 2 * cw * ch) * 2);
+            for (k, p) in v.planes.iter().enumerate() {
+                let (pw, ph) = if k == 0 { (w, h) } else { (cw, ch) };
+                for y in 0..ph {
+                    out.extend_from_slice(&p.data[y * p.stride..y * p.stride + pw * 2]);
+                }
+            }
+            out
+        };
+        let a = motion.upload(&load(f[2], 2 * n as i64)).unwrap();
+        let b = motion.upload(&load(f[3], 2 * n as i64 + 1)).unwrap();
+        wait(&ctx, &a);
+        wait(&ctx, &b);
+        let t = std::time::Instant::now();
+        let pair = motion.analyze(&a, &b).unwrap();
+        let analysis = t.elapsed().as_secs_f64() * 1e3;
+        let t = std::time::Instant::now();
+        let mid = motion
+            .synth(&pair, &a, &b, &a, &b, alpha, [0.0; 2], [0.0; 2], false)
+            .unwrap();
+        wait(&ctx, &mid);
+        let synthesis = t.elapsed().as_secs_f64() * 1e3;
+        let picture = tight(&mid);
+        let s = pair.stats;
+        writeln!(
+            rows,
+            "{}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{:?}\t{}\t{analysis:.3}\t{synthesis:.3}",
+            f[4],
+            s.global[0],
+            s.global[1],
+            s.consistent,
+            s.camera,
+            s.diff_mean,
+            s.diff_max,
+            s.verdict(),
+            u8::from(picture == tight(&a)),
+        )
+        .unwrap();
+        std::fs::write(f[4], picture).unwrap();
+    }
+    std::fs::write(result, rows).unwrap();
+}
