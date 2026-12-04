@@ -621,8 +621,7 @@ pub fn layout(
                 UpdateUi::Downloading(..) | UpdateUi::Installing(_)
             ))
     {
-        let (side, pad, _) = window_controls_metrics(&p);
-        let controls_top = p.v(64.0) + side + pad as f32 + p.f(18.0, 10.0);
+        let controls_top = window_controls_bottom(&p) + p.f(18.0, 10.0);
         let num_sz = p.f(96.0, FLOOR_PRIMARY);
         let title_sz = p.f(44.0, FLOOR_PRIMARY);
         let base_floor = p
@@ -932,27 +931,36 @@ fn top_right_corner(p: &mut Page) {
     );
 }
 
-/// Geometry of the top-right `−`, `□`/`❐`, `×` window controls: `(side, hit_pad, step)`.
-fn window_controls_metrics(p: &Page) -> (f32, i32, f32) {
+/// Geometry of the top-right `−`, `□`/`❐`, `×` window controls: `(side, hit_pad, step, outer)`.
+fn window_controls_metrics(p: &Page) -> (f32, i32, f32, i32) {
     let side = p.f(40.0, FLOOR_ICON);
     let floor = FLOOR_TARGET * p.density();
-    let pad = p.v(12.0).round().max(((floor - side) / 2.0).ceil()) as i32;
+    let pad = p.v(4.0).round().max(((floor - side) / 2.0).ceil()) as i32;
+    // Keep hit targets outside the 7 * scale frameless resize border in main.rs.
+    let outer = p.f(10.0, 8.0).ceil() as i32;
     let hit_w = side.round() as f32 + 2.0 * pad as f32;
-    let step = (side + p.f(36.0, 14.0)).max(hit_w + 2.0 * p.density());
-    (side, pad, step)
+    let step = (side + p.f(20.0, 14.0)).max(hit_w + 2.0 * p.density());
+    (side, pad, step, outer)
 }
 
-/// Total width covered by the three top-right window controls.
-pub(super) fn window_controls_width(p: &Page) -> f32 {
-    let (side, _, step) = window_controls_metrics(p);
-    2.0 * step + side
+/// Distance from the right edge of the window to the left edge of the minimize hit target.
+pub(super) fn window_controls_right_extent(p: &Page) -> f32 {
+    let (side, pad, step, outer) = window_controls_metrics(p);
+    (outer + 2 * pad) as f32 + 2.0 * step + side.round()
+}
+
+/// Bottom edge of the top-right window controls' hit targets.
+pub(super) fn window_controls_bottom(p: &Page) -> f32 {
+    let (side, pad, _, outer) = window_controls_metrics(p);
+    (outer + 2 * pad) as f32 + side.round()
 }
 
 /// Top-right minimize, maximize/restore and close window controls.
 pub(super) fn window_controls(p: &mut Page, state: &UiState, data: &UiData) {
-    let (side, pad, step) = window_controls_metrics(p);
-    let close_x = p.width - p.v(EDGE) - side;
-    let center = p.v(64.0) + side / 2.0;
+    let (side, pad, step, outer) = window_controls_metrics(p);
+    let inset = (outer + pad) as f32;
+    let close_x = (p.width - inset - side).floor();
+    let center = inset + side / 2.0;
     let max_icon = if data.maximized || data.fullscreen {
         icons::RESTORE
     } else {
@@ -987,7 +995,7 @@ pub(super) fn window_controls(p: &mut Page, state: &UiState, data: &UiData) {
             action,
         });
     }
-    p.header = p.header.max(center + side / 2.0);
+    p.header = p.header.max(window_controls_bottom(p));
 }
 
 /// `.vig.floor`, `.vig.bl`, `.vig.br`: the corners of mockup 6, without the top one.
@@ -1082,8 +1090,8 @@ fn episode(p: &mut Page, data: &UiData, measure: &mut Measure) {
     );
     // The wide title may run to 1700 px from the page's edge, on two lines, while keeping
     // clear of the top-right window controls.
-    let close_reserve = window_controls_width(p) + p.f(36.0, 16.0);
-    let max_right = width - edge - close_reserve;
+    let close_reserve = window_controls_right_extent(p) + p.f(36.0, 16.0);
+    let max_right = width - close_reserve;
     let long_room = p.v(1700.0);
     let room = |x: f32| {
         if wide {
@@ -2330,7 +2338,7 @@ fn stats_overlay(
     let mut y = top;
     if with_file {
         let file_right = if close_shown {
-            p.v(EDGE) + window_controls_width(p) + p.f(24.0, 12.0)
+            window_controls_right_extent(p) + p.f(24.0, 12.0)
         } else {
             p.v(48.0)
         };
@@ -3547,15 +3555,15 @@ mod tests {
                 )
         )));
         assert_eq!(
-            hit(&hits, 2560.0 - 96.0 - 20.0 - 152.0, 64.0 + 20.0).map(|h| h.action),
+            hit(&hits, 2560.0 - 14.0 - 20.0 - 120.0, 14.0 + 20.0).map(|h| h.action),
             Some(Action::Minimize)
         );
         assert_eq!(
-            hit(&hits, 2560.0 - 96.0 - 20.0 - 76.0, 64.0 + 20.0).map(|h| h.action),
+            hit(&hits, 2560.0 - 14.0 - 20.0 - 60.0, 14.0 + 20.0).map(|h| h.action),
             Some(Action::Maximize)
         );
         assert_eq!(
-            hit(&hits, 2560.0 - 96.0 - 20.0, 64.0 + 20.0).map(|h| h.action),
+            hit(&hits, 2560.0 - 14.0 - 20.0, 14.0 + 20.0).map(|h| h.action),
             Some(Action::Close)
         );
         // The line: 400 px, 80 % white, 4 px tall at 1359.
@@ -3751,6 +3759,18 @@ mod tests {
                     let cx = rect.x as f32 + rect.w as f32 / 2.0;
                     let cy = rect.y as f32 + rect.h as f32 / 2.0;
                     assert_eq!(hit(&hits, cx, cy).map(|h| h.action), Some(action));
+                    if action == Action::Close {
+                        assert!(
+                            (8..=16).contains(&rect.y),
+                            "{scr:?} {screen:?}: close top {} not snug",
+                            rect.y
+                        );
+                        let right_gap = screen.0 as i32 - (rect.x + rect.w as i32);
+                        assert!(
+                            (8..=16).contains(&right_gap),
+                            "{scr:?} {screen:?}: close right gap {right_gap} not snug"
+                        );
+                    }
                     rects.push(rect);
                 }
                 for (i, a) in rects.iter().enumerate() {

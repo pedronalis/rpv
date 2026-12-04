@@ -13,7 +13,7 @@ use super::draw::{GradientDir, Shape, TextStyle, rgba, white};
 use super::episode::Episode;
 use super::icons;
 use super::layout::{
-    ASCENT, Action, Class, DIM, FLOOR_ICON, FLOOR_PRIMARY, FLOOR_TARGET, FLOOR_TIME, Measure, Page,
+    ASCENT, Action, Class, DIM, FLOOR_PRIMARY, FLOOR_TARGET, FLOOR_TIME, Measure, Page,
     SOFT, fit,
 };
 use super::text::Msg;
@@ -99,8 +99,8 @@ fn start(
         0.84,
     );
     super::layout::window_controls(p, state, data);
-    let side = p.f(40.0, FLOOR_ICON);
-    let top = (p.v(64.0) + side + p.f(24.0, 14.0)).max(p.header + p.f(24.0, 12.0));
+    let top = (super::layout::window_controls_bottom(p) + p.f(24.0, 14.0))
+        .max(p.header + p.f(24.0, 12.0));
     let edge = p.v(EDGE);
     super::layout::update_toast(
         p,
@@ -672,15 +672,15 @@ mod tests {
             Some(Action::OpenPicker)
         );
         assert_eq!(
-            hit(&hits, 2560.0 - 96.0 - 20.0 - 152.0, 64.0 + 20.0).map(|h| h.action),
+            hit(&hits, 2560.0 - 14.0 - 20.0 - 120.0, 14.0 + 20.0).map(|h| h.action),
             Some(Action::Minimize)
         );
         assert_eq!(
-            hit(&hits, 2560.0 - 96.0 - 20.0 - 76.0, 64.0 + 20.0).map(|h| h.action),
+            hit(&hits, 2560.0 - 14.0 - 20.0 - 60.0, 14.0 + 20.0).map(|h| h.action),
             Some(Action::Maximize)
         );
         assert_eq!(
-            hit(&hits, 2560.0 - 96.0 - 20.0, 64.0 + 20.0).map(|h| h.action),
+            hit(&hits, 2560.0 - 14.0 - 20.0, 14.0 + 20.0).map(|h| h.action),
             Some(Action::Close)
         );
         assert_eq!(hit(&hits, 1280.0, 300.0), None);

@@ -1903,16 +1903,22 @@ impl Gpu {
             eprintln!("rpv: image-neural: rife2x off, {why}");
             self.quality_neural.paired_said = true;
         }
-        // A plan (or its build, still running), kept from the previous file or built for this one,
-        // does not stay beside a file it cannot serve; the setting alone never drops it.
+        // A plan (or its build, still running) leaves when the user leaves "all" or when a reason
+        // of the file puts it outside "rife2x", freeing its VRAM immediately.
         let n = &self.quality_neural;
         let kept = n.paired.is_some()
             || n.paired_job
                 .as_ref()
                 .is_some_and(|j| !j.stop.load(std::sync::atomic::Ordering::Relaxed));
         if neural::kept_plan_leaves(kept, &scope, scanned) {
-            eprintln!("rpv: image-neural: rife2x plan released, this file is outside rife2x");
+            if scope.setting != rpv::interp::Mode::All {
+                eprintln!("rpv: image-neural: rife2x plan released, interp={:?}", scope.setting);
+            } else {
+                eprintln!("rpv: image-neural: rife2x plan released, this file is outside rife2x");
+            }
             self.paired_drop();
+            self.quality_neural.paired_tried = false;
+            self.quality_neural.paired_announced = false;
             let refused = self.quality_neural.paired_refused.is_some();
             scope.paired = neural::paired_plan(false, refused, beside);
         }
@@ -2691,7 +2697,7 @@ impl Gpu {
     }
     /// No network work that needs the refreshes: no slice run or slice in flight, no frame waiting
     /// to start one, no plan being made, no paired interpolation engaged.
-    fn neural_idle(&self) -> bool {
+    pub fn neural_idle(&self) -> bool {
         let n = &self.quality_neural;
         let next = n.next.as_ref().map(|next| next.id);
         self.quality
@@ -3749,21 +3755,8 @@ impl Gpu {
                 if let Some(profile) = &mut self.profile {
                     profile.collect(&self.device, f)?;
                 }
-                let acquired = unsafe {
-                    self.swapchain_fn.acquire_next_image(
-                        self.sc.handle,
-                        u64::MAX,
-                        self.acquired[f],
-                        vk::Fence::null(),
-                    )
-                };
-                let (index, _) = match acquired {
-                    Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
-                        let e = self.sc.extent;
-                        self.recreate(e.width, e.height)?;
-                        return Ok(vec![]);
-                    }
-                    other => other?,
+                let Some(index) = self.acquire_image(f)? else {
+                    return Ok(vec![]);
                 };
                 let cb = self.cmds[f];
                 let image = self.sc.images[index as usize];
@@ -3989,21 +3982,8 @@ impl Gpu {
             if let Some(profile) = &mut self.profile {
                 profile.collect(&self.device, f)?;
             }
-            let acquired = unsafe {
-                self.swapchain_fn.acquire_next_image(
-                    self.sc.handle,
-                    u64::MAX,
-                    self.acquired[f],
-                    vk::Fence::null(),
-                )
-            };
-            let (index, _) = match acquired {
-                Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
-                    let e = self.sc.extent;
-                    self.recreate(e.width, e.height)?;
-                    return Ok(vec![]);
-                }
-                other => other?,
+            let Some(index) = self.acquire_image(f)? else {
+                return Ok(vec![]);
             };
             let cb = self.cmds[f];
             let image = self.sc.images[index as usize];
@@ -4343,21 +4323,8 @@ impl Gpu {
         if let Some(profile) = &mut self.profile {
             profile.collect(&self.device, f)?;
         }
-        let acquired = unsafe {
-            self.swapchain_fn.acquire_next_image(
-                self.sc.handle,
-                u64::MAX,
-                self.acquired[f],
-                vk::Fence::null(),
-            )
-        };
-        let (index, _) = match acquired {
-            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
-                let e = self.sc.extent;
-                self.recreate(e.width, e.height)?;
-                return Ok(vec![]);
-            }
-            other => other?,
+        let Some(index) = self.acquire_image(f)? else {
+            return Ok(vec![]);
         };
         let cb = self.cmds[f];
         let image = self.sc.images[index as usize];

@@ -663,7 +663,6 @@ impl Gpu {
         }
         self.upload_osd(overlay)?;
         self.overlay_dirty = false;
-        let v = self.video.as_ref().unwrap();
         let f = self.frame;
         unsafe {
             self.device
@@ -672,24 +671,12 @@ impl Gpu {
         if let Some(profile) = &mut self.profile {
             profile.collect(&self.device, f)?;
         }
-        let acquired = unsafe {
-            self.swapchain_fn.acquire_next_image(
-                self.sc.handle,
-                u64::MAX,
-                self.acquired[f],
-                vk::Fence::null(),
-            )
-        };
         // The window changed under the swapchain (a fullscreen change, something over it): rebuild
         // it and draw the next frame, as the test pattern does; the fences are still signaled.
-        let (index, _) = match acquired {
-            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
-                let e = self.sc.extent;
-                self.recreate(e.width, e.height)?;
-                return Ok(vec![]);
-            }
-            other => other?,
+        let Some(index) = self.acquire_image(f)? else {
+            return Ok(vec![]);
         };
+        let v = self.video.as_ref().unwrap();
         let cb = self.cmds[f];
         let e = self.sc.extent;
         let image = self.sc.images[index as usize];

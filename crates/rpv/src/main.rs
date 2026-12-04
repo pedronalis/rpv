@@ -440,6 +440,12 @@ struct App {
     error: Option<String>,
     /// The last frame presented nothing (a held picture, unchanged): when to look again.
     still_until: Option<Instant>,
+    /// Whether the window currently has compositor focus.
+    focused: bool,
+    /// Whether the compositor reports the window is fully occluded.
+    occluded: bool,
+    /// Wall-clock snapshot held while unfocused and paused so minute ticks do not redraw off-screen.
+    paused_clock: Option<rpv::ui::ClockTime>,
     /// A window event arrived since the last frame.
     woken: bool,
     /// The redraw winit delivers next was asked for by the loop; one it did not ask for is an
@@ -835,6 +841,31 @@ fn window_is_maximized(w: &Window) -> bool {
         let m = mon.size();
         fills_monitor((inner.width, inner.height), (m.width, m.height))
     }
+}
+
+/// Whether a paused frame may skip presentation: under VRR a focused panel still needs
+/// refreshes so it does not drop to its floor and blink black; unfocused, it holds at once.
+fn paused_hold_still(paused: bool, vrr: bool, focused: bool) -> bool {
+    paused && (!vrr || !focused)
+}
+
+/// Whether `about_to_wait` can sleep indefinitely until the next window event without requesting
+/// a redraw.
+#[allow(clippy::too_many_arguments)]
+fn should_sleep_idle(
+    minimized: bool,
+    occluded: bool,
+    paused: bool,
+    focused: bool,
+    on_home: bool,
+    gpu_still: bool,
+    pending_work: bool,
+    woken: bool,
+) -> bool {
+    if minimized || (occluded && paused) {
+        return true;
+    }
+    !woken && gpu_still && !focused && (paused || on_home) && !pending_work
 }
 
 impl App {
@@ -2634,6 +2665,12 @@ impl App {
                             .unwrap_or_default(),
                         remaining: countdown.remaining(now),
                     });
+                    let ui_clock = if self.paused && !self.focused {
+                        *self.paused_clock.get_or_insert_with(rpv::ui::ClockTime::now)
+                    } else {
+                        self.paused_clock = None;
+                        rpv::ui::ClockTime::now()
+                    };
                     let mut interface = ui_frame(
                         &self.ui,
                         &self.hits,
@@ -2648,6 +2685,7 @@ impl App {
                         self.ui_lang,
                         rpv::update::current_version(),
                         update_status,
+                        ui_clock,
                     );
                     interface.data.settings = settings;
                     interface.data.next = next;
@@ -2939,9 +2977,9 @@ impl App {
                 );
                 // A held picture whose overlay and subtitles are what was asked for need not be
                 // presented again while nothing changes; anything still rendering keeps drawing.
-                // A VRR monitor left without presents drops to its floor and blinks black.
-                gpu.hold_still = self.paused
-                    && !caps.vrr
+                // A VRR monitor left without presents drops to its floor and blinks black, unless
+                // the window is unfocused (e.g. on another workspace).
+                gpu.hold_still = paused_hold_still(self.paused, caps.vrr, self.focused)
                     && !self.preroll
                     && self.subtitle_ready
                     && key == self.overlay_key
@@ -3127,7 +3165,7 @@ impl App {
                 gpu.overlay_changed();
             }
             // As a paused picture: nothing to present again until the screen asked for changes.
-            gpu.hold_still = !caps.vrr
+            gpu.hold_still = (!caps.vrr || !self.focused)
                 && current
                 && self.opts.ui_test.is_none()
                 && self.opts.dump_frame.is_none()
@@ -3424,6 +3462,7 @@ fn ui_frame(
     lang: rpv::ui::UiLang,
     version: Option<String>,
     update: rpv::ui::UpdateUi,
+    clock: rpv::ui::ClockTime,
 ) -> rpv::overlay::UiFrame {
     use rpv::ui::Action;
     let duration = media.duration().map(|d| d.as_secs_f64());
@@ -3512,7 +3551,7 @@ fn ui_frame(
             volume: (volume * 100.0).round() as u8,
             muted,
             paused,
-            clock: rpv::ui::ClockTime::now(),
+            clock,
             fullscreen,
             maximized,
             audio: rpv::ui::data::track_items(
@@ -3831,9 +3870,12 @@ impl ApplicationHandler for App {
                 self.pending_drag = None;
                 self.set_cursor_icon(CursorIcon::Default);
             }
-            WindowEvent::Focused(false) => {
-                self.pending_drag = None;
-                self.set_cursor_icon(CursorIcon::Default);
+            WindowEvent::Focused(focused) => {
+                self.focused = focused;
+                if !focused {
+                    self.pending_drag = None;
+                    self.set_cursor_icon(CursorIcon::Default);
+                }
             }
             WindowEvent::ModifiersChanged(mods) => self.modifiers = mods.state(),
             WindowEvent::MouseInput {
@@ -4041,7 +4083,13 @@ impl ApplicationHandler for App {
                 }
                 self.frame(el)
             }
-            WindowEvent::Occluded(false) | WindowEvent::ScaleFactorChanged { .. } => {
+            WindowEvent::Occluded(occluded) => {
+                self.occluded = occluded;
+                if !occluded && let Some(gpu) = &mut self.gpu {
+                    gpu.expose();
+                }
+            }
+            WindowEvent::ScaleFactorChanged { .. } => {
                 if let Some(gpu) = &mut self.gpu {
                     gpu.expose();
                 }
@@ -4104,22 +4152,39 @@ impl ApplicationHandler for App {
                 }
             }
         }
-        if self.is_minimized() {
+        let woken = std::mem::take(&mut self.woken);
+        let now = Instant::now();
+        let gpu_still = self.gpu.as_ref().is_some_and(|g| g.still);
+        let pending_work = self.ui.notice_at(now).is_some()
+            || self.ui.next.is_some()
+            || (self.playback.is_some() && !self.subtitle_ready)
+            || self.gpu.as_ref().is_some_and(|g| !g.neural_idle())
+            || (!self.ui.update_dismissed
+                && self.ui.update_toast_until.is_some_and(|t| now < t));
+        if should_sleep_idle(
+            self.is_minimized(),
+            self.occluded,
+            self.paused,
+            self.focused,
+            self.home.is_some(),
+            gpu_still,
+            pending_work,
+            woken,
+        ) {
             if self.updater.is_busy() {
                 el.set_control_flow(ControlFlow::WaitUntil(
-                    Instant::now() + std::time::Duration::from_millis(80),
+                    now + std::time::Duration::from_millis(80),
                 ));
             } else {
                 el.set_control_flow(ControlFlow::Wait);
             }
             return;
         }
-        let woken = std::mem::take(&mut self.woken);
         if let Some(w) = &self.window {
-            match rpv::pacing::still_wait(self.still_until, woken, Instant::now()) {
+            match rpv::pacing::still_wait(self.still_until, woken, now) {
                 Some(until) => {
                     let until = if self.updater.is_busy() {
-                        until.min(Instant::now() + std::time::Duration::from_millis(80))
+                        until.min(now + std::time::Duration::from_millis(80))
                     } else {
                         until
                     };
@@ -4340,6 +4405,9 @@ fn main() -> ExitCode {
         bar_x: 0,
         error: None,
         still_until: None,
+        focused: true,
+        occluded: false,
+        paused_clock: None,
         woken: false,
         asked_redraw: false,
         proof_dump: ProofDump::from_env(),
@@ -4869,5 +4937,36 @@ mod subtitle_clock_tests {
         assert!(fills_monitor((1878, 1038), mon));
         assert!(fills_monitor((1920, 1040), mon));
         assert!(fills_monitor((1040, 1878), mon));
+    }
+    #[test]
+    fn unfocused_or_occluded_paused_window_holds_still_and_sleeps_idle() {
+        use super::{paused_hold_still, should_sleep_idle};
+        // Focused under VRR keeps presenting to hold panel refresh; unfocused holds immediately.
+        assert!(!paused_hold_still(true, true, true));
+        assert!(paused_hold_still(true, true, false));
+        assert!(paused_hold_still(true, false, true));
+        assert!(!paused_hold_still(false, false, false));
+
+        // Occluded + paused sleeps regardless of woken/focus.
+        assert!(should_sleep_idle(
+            false, true, true, true, false, false, false, true
+        ));
+        assert!(!should_sleep_idle(
+            false, true, false, true, false, false, false, true
+        ));
+        // Unfocused + paused + still with no pending work sleeps until woken.
+        assert!(should_sleep_idle(
+            false, false, true, false, false, true, false, false
+        ));
+        assert!(!should_sleep_idle(
+            false, false, true, false, false, true, true, false
+        ));
+        assert!(!should_sleep_idle(
+            false, false, true, false, false, true, false, true
+        ));
+        // Unfocused on home screen + still also sleeps until woken.
+        assert!(should_sleep_idle(
+            false, false, false, false, true, true, false, false
+        ));
     }
 }

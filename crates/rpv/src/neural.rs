@@ -455,16 +455,21 @@ pub fn beside_step(beside: Beside, aside: bool, turned: bool) -> BesideStep {
         Beside::Go => BesideStep::Go,
     }
 }
-/// A paired plan (or its build), kept from the previous file or built for this one, leaves once a
-/// reason of the file puts it outside "rife2x" ([`rife2x_outside`] as under "all": content, HDR or
-/// size; none until the scan is over). The setting alone never drops it: it stays for when "all"
-/// comes back. Kept across same-size anime files.
+/// A paired plan (or its build), kept from the previous file or built for this one, leaves when
+/// the setting leaves "all" or once a reason of the file puts it outside "rife2x"
+/// ([`rife2x_outside`] as under "all": content, HDR or size; none until the scan is over).
 pub fn kept_plan_leaves(held: bool, s: &Scope, scanned: bool) -> bool {
+    if !held {
+        return false;
+    }
+    if s.setting != crate::interp::Mode::All {
+        return true;
+    }
     let all = Scope {
         setting: crate::interp::Mode::All,
         ..*s
     };
-    held && rife2x_outside(&all, scanned).is_some()
+    rife2x_outside(&all, scanned).is_some()
 }
 
 /// The manifest of the RIFE 4.26 bundle in the models directory (its `.rpvnn` files sit beside it).
@@ -1048,13 +1053,13 @@ mod tests {
                 true
             ));
         }
-        // The setting alone never drops it: an anime file of the scope under another setting.
-        assert!(!kept_plan_leaves(
+        // Leaving "all" drops the kept RIFE plan so its VRAM is released at once.
+        assert!(kept_plan_leaves(
             true,
             &s(Mode::Camera, Content::Anime, false),
             false
         ));
-        assert!(!kept_plan_leaves(
+        assert!(kept_plan_leaves(
             true,
             &s(Mode::Camera, Content::Anime, false),
             true

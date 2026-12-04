@@ -53,6 +53,7 @@ fn present_profile(seq: u64, aim: Option<u64>, bias_ns: i64, submit_ns: u64) {
 const TIMING_QUEUE: u32 = 64;
 const TIMING_BATCH: usize = 16;
 const MAX_STAGES: usize = 4;
+const ACQUIRE_TIMEOUT_NS: u64 = 50_000_000;
 
 /// How the actual time each image reached the screen is obtained.
 enum Clock {
@@ -951,25 +952,39 @@ impl Gpu {
         self.aim = aim;
         Ok(())
     }
+    pub(super) fn acquire_image(&mut self, slot: usize) -> Res<Option<u32>> {
+        let acquired = unsafe {
+            self.swapchain_fn.acquire_next_image(
+                self.sc.handle,
+                ACQUIRE_TIMEOUT_NS,
+                self.acquired[slot],
+                vk::Fence::null(),
+            )
+        };
+        match acquired {
+            Ok((index, _)) => Ok(Some(index)),
+            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+                let e = self.sc.extent;
+                self.recreate(e.width, e.height)?;
+                self.must_present = true;
+                Ok(None)
+            }
+            Err(vk::Result::TIMEOUT | vk::Result::NOT_READY) => {
+                self.still = true;
+                self.must_present = true;
+                self.missed.hold(self.present_id + 1);
+                Ok(None)
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
     fn draw_fill(&mut self, background: f32, bar_x: Option<u32>) -> Res<Vec<Row>> {
         let f = self.frame;
         let fence = self.fences[f];
         unsafe { self.device.wait_for_fences(&[fence], true, u64::MAX)? };
-        let (index, _) = match unsafe {
-            self.swapchain_fn.acquire_next_image(
-                self.sc.handle,
-                u64::MAX,
-                self.acquired[f],
-                vk::Fence::null(),
-            )
-        } {
-            Ok(v) => v,
-            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
-                let e = self.sc.extent;
-                self.recreate(e.width, e.height)?;
-                return Ok(vec![]);
-            }
-            Err(e) => return Err(e.into()),
+        let Some(index) = self.acquire_image(f)? else {
+            return Ok(vec![]);
         };
         unsafe { self.device.reset_fences(&[fence])? };
         let cb = self.cmds[f];
@@ -1286,20 +1301,22 @@ impl Gpu {
             refresh_ns,
             audio_clock_ns: -1,
         };
-        match &mut self.clock {
-            Clock::Cpu => Ok(vec![row(self.present_id, self.cpu_ns(), 0)]),
+        let result: Res<Option<Vec<Row>>> = match &mut self.clock {
+            Clock::Cpu => Ok(Some(vec![row(self.present_id, self.cpu_ns(), 0)])),
             Clock::Wait2(fp) => {
                 let prev = self.present_id - 1;
                 if prev == 0 {
-                    return Ok(vec![]);
-                }
-                let wait = vk::PresentWait2InfoKHR::default()
-                    .present_id(prev)
-                    .timeout(100_000_000);
-                match unsafe { fp.wait_for_present2(self.sc.handle, &wait) } {
-                    Ok(()) => Ok(vec![row(prev, self.cpu_ns(), 0)]),
-                    Err(vk::Result::TIMEOUT) => Ok(vec![]),
-                    Err(e) => Err(e.into()),
+                    Ok(Some(vec![]))
+                } else {
+                    let wait = vk::PresentWait2InfoKHR::default()
+                        .present_id(prev)
+                        .timeout(100_000_000);
+                    match unsafe { fp.wait_for_present2(self.sc.handle, &wait) } {
+                        Ok(()) => Ok(Some(vec![row(prev, self.cpu_ns(), 0)])),
+                        Err(vk::Result::TIMEOUT) => Ok(Some(vec![])),
+                        Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => Ok(None),
+                        Err(e) => Err(e.into()),
+                    }
                 }
             }
             Clock::PresentTiming {
@@ -1346,53 +1363,74 @@ impl Gpu {
                     .flags(vk::PastPresentationTimingFlagsEXT::ALLOW_OUT_OF_ORDER_RESULTS)
                     .swapchain(self.sc.handle);
                 let r = unsafe { (fp.fp().get_past_presentation_timing_ext)(d, &info, &mut props) };
-                if r != vk::Result::SUCCESS && r != vk::Result::INCOMPLETE {
-                    return Err(r.into());
-                }
-                if props.timing_properties_counter != *props_counter {
-                    *props_counter = props.timing_properties_counter;
-                    let mut tp = vk::SwapchainTimingPropertiesEXT::default();
-                    let mut c = 0;
-                    unsafe {
-                        (fp.fp().get_swapchain_timing_properties_ext)(
-                            d,
-                            self.sc.handle,
-                            &mut tp,
-                            &mut c,
-                        )
-                        .result()?
-                    };
-                    // Under VRR (`refreshInterval == UINT64_MAX`) the duration is the shortest
-                    // refresh; 0 means unknown, and the analysis then uses the intervals.
-                    self.refresh_ns = if tp.refresh_duration == u64::MAX {
-                        0
-                    } else {
-                        tp.refresh_duration
-                    };
-                    self.refresh_interval_ns = tp.refresh_interval;
-                }
-                *domains_counter = props.time_domains_counter;
-                let mut rows = Vec::new();
-                for t in &past[..props.presentation_timing_count as usize] {
-                    if t.report_complete == 0 {
-                        continue;
-                    }
-                    let st = unsafe {
-                        std::slice::from_raw_parts(
-                            t.p_present_stages,
-                            t.present_stage_count as usize,
-                        )
-                    };
-                    if let Some(s) = st.iter().find(|s| s.stage == *stage) {
-                        // 0: the image never reached the screen.
-                        let monotonic = match s.time {
-                            0 => 0,
-                            t => t.saturating_add_signed(-*offset_ns),
+                if r == vk::Result::ERROR_OUT_OF_DATE_KHR {
+                    Ok(None)
+                } else if r != vk::Result::SUCCESS && r != vk::Result::INCOMPLETE {
+                    Err(r.into())
+                } else {
+                    let mut out_of_date = false;
+                    if props.timing_properties_counter != *props_counter {
+                        *props_counter = props.timing_properties_counter;
+                        let mut tp = vk::SwapchainTimingPropertiesEXT::default();
+                        let mut c = 0;
+                        let tr = unsafe {
+                            (fp.fp().get_swapchain_timing_properties_ext)(
+                                d,
+                                self.sc.handle,
+                                &mut tp,
+                                &mut c,
+                            )
                         };
-                        rows.push(row(t.present_id, monotonic, self.refresh_ns));
+                        if tr == vk::Result::ERROR_OUT_OF_DATE_KHR {
+                            out_of_date = true;
+                        } else {
+                            tr.result()?;
+                            // Under VRR (`refreshInterval == UINT64_MAX`) the duration is the shortest
+                            // refresh; 0 means unknown, and the analysis then uses the intervals.
+                            self.refresh_ns = if tp.refresh_duration == u64::MAX {
+                                0
+                            } else {
+                                tp.refresh_duration
+                            };
+                            self.refresh_interval_ns = tp.refresh_interval;
+                        }
+                    }
+                    if out_of_date {
+                        Ok(None)
+                    } else {
+                        *domains_counter = props.time_domains_counter;
+                        let mut rows = Vec::new();
+                        for t in &past[..props.presentation_timing_count as usize] {
+                            if t.report_complete == 0 {
+                                continue;
+                            }
+                            let st = unsafe {
+                                std::slice::from_raw_parts(
+                                    t.p_present_stages,
+                                    t.present_stage_count as usize,
+                                )
+                            };
+                            if let Some(s) = st.iter().find(|s| s.stage == *stage) {
+                                // 0: the image never reached the screen.
+                                let monotonic = match s.time {
+                                    0 => 0,
+                                    t => t.saturating_add_signed(-*offset_ns),
+                                };
+                                rows.push(row(t.present_id, monotonic, self.refresh_ns));
+                            }
+                        }
+                        Ok(Some(rows))
                     }
                 }
-                Ok(rows)
+            }
+        };
+        match result? {
+            Some(rows) => Ok(rows),
+            None => {
+                let e = self.sc.extent;
+                self.recreate(e.width, e.height)?;
+                self.must_present = true;
+                Ok(vec![])
             }
         }
     }
