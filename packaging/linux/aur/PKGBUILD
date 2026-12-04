@@ -1,0 +1,48 @@
+# Maintainer: Pedro Guina Saltareli <pedroguinasaltareli@gmail.com>
+pkgname=rpv-bin
+pkgver=2026.12.3
+pkgrel=1
+pkgdesc="Local anime video player in Rust and Vulkan — no FFmpeg, 2x neural restoration, grain preservation & frame interpolation"
+arch=('x86_64')
+url="https://github.com/pedronalis/rpv"
+license=('LicenseRef-custom')
+depends=('alsa-lib' 'vulkan-icd-loader' 'glibc' 'zlib')
+provides=('rpv')
+conflicts=('rpv')
+options=('!strip')
+_license_commit="6dc1ea642e487a8f86085ce62eb63846a8b546e5"
+source=(
+  "rpv-${pkgver}-x86_64.AppImage::https://github.com/pedronalis/rpv/releases/download/v${pkgver}/rpv-x86_64.AppImage"
+  "LICENSE-${_license_commit}::https://raw.githubusercontent.com/pedronalis/rpv/${_license_commit}/LICENSE"
+)
+noextract=("rpv-${pkgver}-x86_64.AppImage")
+sha256sums=(
+  'b337b349afba9f745b85fa127146e5d612ec39312e5385666a7f0f1820aa4a2a'
+  '0b70898469401b4c31828afb717332c4a4cbc8e3948a918cfe14388eca272275'
+)
+
+package() {
+  cd "${srcdir}"
+  chmod +x "rpv-${pkgver}-x86_64.AppImage"
+  rm -rf squashfs-root
+  "./rpv-${pkgver}-x86_64.AppImage" --appimage-extract >/dev/null
+
+  install -Dm755 "rpv-${pkgver}-x86_64.AppImage" "${pkgdir}/opt/rpv/rpv.AppImage"
+  install -dm755 "${pkgdir}/usr/bin"
+  cat << 'EOF' > "${pkgdir}/usr/bin/rpv"
+#!/bin/sh
+exec /opt/rpv/rpv.AppImage "$@"
+EOF
+  chmod 755 "${pkgdir}/usr/bin/rpv"
+
+  install -Dm644 "squashfs-root/rpv.desktop" "${pkgdir}/usr/share/applications/rpv.desktop"
+  for size in 16 24 32 48 64 128 256 512; do
+    install -Dm644 \
+      "squashfs-root/usr/share/icons/hicolor/${size}x${size}/apps/rpv.png" \
+      "${pkgdir}/usr/share/icons/hicolor/${size}x${size}/apps/rpv.png"
+  done
+  install -Dm644 \
+    "squashfs-root/usr/share/icons/hicolor/scalable/apps/rpv.svg" \
+    "${pkgdir}/usr/share/icons/hicolor/scalable/apps/rpv.svg"
+  install -Dm644 "LICENSE-${_license_commit}" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+}

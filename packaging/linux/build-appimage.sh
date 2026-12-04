@@ -59,6 +59,7 @@ tr -d '\r' < "$out/unzip/rpv/rpv.conf" > "$app/usr/share/rpv/rpv.conf"
 grep -q '^auto-update=' "$app/usr/share/rpv/rpv.conf" || printf '\nauto-update=yes\n' >> "$app/usr/share/rpv/rpv.conf"
 install -m 755 "$here/AppRun" "$app/AppRun"
 cp "$here/rpv.desktop" "$app/rpv.desktop"
+install -D -m 644 "$here/rpv.appdata.xml" "$app/usr/share/metainfo/rpv.appdata.xml"
 cp "$root/assets/icon/rpv-256.png" "$app/rpv.png"
 cp "$root/assets/icon/rpv-256.png" "$app/.DirIcon"
 for size in 16 24 32 48 64 128 256 512; do

@@ -18,7 +18,9 @@
 
 <p align="center"><a href="https://pedronalis.github.io/rpv/">Comparador interativo antes e depois em 1440p</a> · Capturas diretas da saída 1440p do rpv para demonstração.</p>
 
-<!-- TODO(publish): paste user-attachments/assets MP4 URL for camera-demo.mp4 here -->
+https://github.com/user-attachments/assets/54205dc0-38c2-45b1-9b82-9be3327b5637
+
+<p align="center"><sub>Modo Câmera: Original (24 fps) vs rpv Câmera (60 fps) em panorâmica contínua.</sub></p>
 
 ## O que ele faz
 

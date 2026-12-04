@@ -18,7 +18,9 @@
 
 <p align="center"><a href="https://pedronalis.github.io/rpv/">1440p 交互式前后对比滑块</a> · 截取自 rpv 1440p GPU 实际输出，仅作演示用途。</p>
 
-<!-- TODO(publish): paste user-attachments/assets MP4 URL for camera-demo.mp4 here -->
+https://github.com/user-attachments/assets/54205dc0-38c2-45b1-9b82-9be3327b5637
+
+<p align="center"><sub>运镜模式对比：原片（24 fps）vs rpv 运镜模式（60 fps）连续平移画面。</sub></p>
 
 ## 功能
 
