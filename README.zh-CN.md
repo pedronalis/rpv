@@ -10,6 +10,14 @@
 <p align="center"><a href="README.md">English</a> · <a href="README.pt-BR.md">Português</a> · <b>简体中文</b> · <a href="README.ja.md">日本語</a></p>
 
 <p align="center">
+  <a href="https://github.com/pedronalis/rpv/releases/latest"><img alt="最新版本" src="https://img.shields.io/github/v/release/pedronalis/rpv?style=flat-square&logo=github&logoColor=ecb86e&label=Release&labelColor=0b0b0c&color=27272a"></a>
+  <a href="#从零构建无-ffmpeg-依赖"><img alt="Rust — 无 FFmpeg" src="https://img.shields.io/badge/Rust-no%20FFmpeg-27272a?style=flat-square&logo=rust&logoColor=ecb86e&labelColor=0b0b0c"></a>
+  <a href="#系统要求"><img alt="Vulkan 1.3" src="https://img.shields.io/badge/Vulkan-1.3-27272a?style=flat-square&logo=vulkan&logoColor=ecb86e&labelColor=0b0b0c"></a>
+  <a href="LICENSE"><img alt="Source-Available 协议" src="https://img.shields.io/badge/License-Source--Available-27272a?style=flat-square&labelColor=0b0b0c"></a>
+  <a href="https://ko-fi.com/pedronalis"><img alt="在 Ko-fi 上支持 rpv" src="https://img.shields.io/badge/Ko--fi-%E6%94%AF%E6%8C%81%20rpv-ecb86e?style=flat-square&logo=ko-fi&logoColor=ecb86e&labelColor=0b0b0c"></a>
+</p>
+
+<p align="center">
   <a href="https://github.com/pedronalis/rpv/releases/latest/download/rpv-setup.exe"><img alt="下载 Windows 版" src="https://img.shields.io/badge/Windows-rpv--setup.exe-ecb86e?style=for-the-badge&labelColor=0b0b0c"></a>
   <a href="https://github.com/pedronalis/rpv/releases/latest/download/rpv-x86_64.AppImage"><img alt="下载 Linux 版" src="https://img.shields.io/badge/Linux-AppImage-ecb86e?style=for-the-badge&labelColor=0b0b0c"></a>
 </p>
@@ -87,6 +95,12 @@ cargo build --release -p rpv
 - **即时跳转与稳定性：** 长 GOP 跳转时立即显示最近关键帧，完善 DVD 与 4K HDR 节奏、显存不足回退以及 Windows 实机与代码签名支持。
 
 完整计划见 [ROADMAP.md](ROADMAP.md)。
+
+## 支持项目
+
+`rpv` 由个人独立开发，官方版本免费供个人使用。如果它改善了你的动画观感，欢迎在 [Ko-fi](https://ko-fi.com/pedronalis) 支持后续开发。
+
+<a href="https://ko-fi.com/pedronalis"><img alt="在 Ko-fi 上支持 rpv" src="https://img.shields.io/badge/Ko--fi-%E6%94%AF%E6%8C%81%20rpv-ecb86e?style=for-the-badge&logo=ko-fi&logoColor=ecb86e&labelColor=0b0b0c"></a>
 
 ## 致谢
 
