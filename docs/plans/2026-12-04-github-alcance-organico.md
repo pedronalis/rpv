@@ -40,12 +40,11 @@
 
 ## Fase 3 — Motores perenes (semanas 2 a 6)
 
-- [ ] **3.1 Winget (`microsoft/winget-pkgs`) — artefatos e manifestos prontos; falta scan VirusTotal/WDSI e abrir PR no `winget-pkgs`:**
-  - `rpv-inno.exe` (`33.223.773 B`, SHA-256 `cf97112a...`) compilado sob `cpu-proof-guard.py --heavy`, provado com `/VERYSILENT /CURRENTUSER` em `sealed-wine.sh` (`SILENT_INNO_OK`, 9 modelos + `auto-update=yes`), anexado ao Release `v2026.12.3` com `SHA256SUMS.txt` atualizado e manifestos YAML `1.6.0` validados em `packaging/windows/winget/pedronalis.rpv/`.
-- [ ] **3.2 Linux (`AUR` + `AppImageHub`) — AppStream, prova `lavapipe` e `PKGBUILD` prontos; falta cadastrar chave SSH no AUR (`aur.archlinux.org`) e abrir submissão no AppImageHub:**
-  - `packaging/linux/rpv.appdata.xml` validado por `appstreamcli validate --no-net` e integrado em `packaging/linux/build-appimage.sh`.
-  - Prova `xvfb-run` + `lavapipe` (`VK_ICD_FILENAMES=...lvp_icd.x86_64.json`) sobre `rpv-x86_64.AppImage` + `test-data/controls.mkv`: `LAVAPIPE_RC=0` (`video uploaded_bytes=5961600`).
-  - `packaging/linux/aur/{PKGBUILD,.SRCINFO}` prontos para `rpv-bin`.
+- [ ] **3.1 Winget (`microsoft/winget-pkgs`) — PR #497153 aberto (`https://github.com/microsoft/winget-pkgs/pull/497153`); aguarda aceite da CLA pelo Pedro (`@microsoft-github-policy-service agree`) e conclusão do pipeline:**
+  - `rpv-inno.exe` (`33.223.773 B`, SHA-256 `cf97112a...`) compilado sob `cpu-proof-guard.py --heavy`, provado com `/VERYSILENT /CURRENTUSER` em `sealed-wine.sh` (`SILENT_INNO_OK`, 9 modelos + `auto-update=yes`), anexado ao Release `v2026.12.3` com `SHA256SUMS.txt` atualizado e manifestos YAML `1.28.0` em `packaging/windows/winget/pedronalis.rpv/`.
+- [ ] **3.2 Linux (`AUR` + `AppImageHub`) — PR #13057 aberto no AppImageHub (`https://github.com/AppImage/appimage.github.io/pull/13057`); AUR pronto aguardando conta/chave SSH:**
+  - `rpv-x86_64.AppImage` recompilado do commit `5e723c9` (SHA-256 `c62a6281...`) já com `usr/share/metainfo/rpv.appdata.xml` embutido, validado por `appstreamcli validate --no-net`, aprovado sob `xvfb-run` + `lavapipe` (`LAVAPIPE_RC=0`, `video uploaded_bytes=5961600`) e atualizado no Release `v2026.12.3`.
+  - `packaging/linux/aur/{PKGBUILD,.SRCINFO}` atualizados para `c62a6281...`.
 - [ ] **3.3 Scoop & Chocolatey — bucket próprio no ar; `Extras` aguarda ≥100★:**
   - `rpv-windows-x86_64.zip` (`35.554.797 B`, SHA-256 `a528f426...`, com `auto-update=yes`) publicado no Release `v2026.12.3` e bucket público `https://github.com/pedronalis/scoop-rpv` (topic `scoop-bucket`) publicado com `bucket/rpv.json`.
 - [ ] **3.4 Pós-tração e canais condicionais:** PR em `awesome-rust` após >50★; artigo técnico escrito por humano para PR no *This Week in Rust*; avaliar **Flathub** (após histórico de releases, build com `auto-update=no`) e **Microsoft Store** (após confirmar elegibilidade do Brasil em `storedeveloper.microsoft.com`, avaliando build MSIX separada com `auto-update=no` e Política de Privacidade).
