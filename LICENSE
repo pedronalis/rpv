@@ -1,0 +1,47 @@
+rpv Source-Available License (All Rights Reserved)
+
+Copyright (c) 2026 Pedro Guina Saltareli. All rights reserved.
+
+This repository makes the source code of rpv publicly visible so anyone can
+inspect how it works, run official releases, build it locally, and contribute
+improvements back to the project. It is not an open-source license.
+
+What you may do
+
+1. View and read the source code, documentation, and shaders in this repository.
+2. Download, install, and run official binary releases of rpv for personal,
+   non-commercial use.
+3. Compile the source code locally for personal testing or to prepare bug fixes
+   and feature contributions.
+4. Fork this repository on GitHub solely as needed to prepare and submit Pull
+   Requests back to pedronalis/rpv.
+
+What you may not do without prior written permission
+
+1. Copy, redistribute, republish, mirror, or repackage the source code,
+   compiled binaries, GPU shaders, or neural network weights, in original or
+   modified form, outside private personal use or Pull Requests to this
+   repository.
+2. Publish, ship, or operate a fork, derivative player, or competing product
+   based on this codebase.
+3. Use, bundle, or embed any part of rpv in a commercial product or service.
+4. Remove or alter copyright notices or attribution files.
+
+Contributions
+
+Submitting a Pull Request or patch to pedronalis/rpv is governed by
+CONTRIBUTING.md, including its contribution license grant.
+
+Third-party notices
+
+Third-party components listed in README.md (including the RIFE 4.26 model
+weights under the MIT License and the Newsreader typeface under the SIL Open
+Font License 1.1) remain subject to their own respective licenses.
+
+Disclaimer of warranty and limitation of liability
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER LIABILITY ARISING
+FROM THE SOFTWARE OR THE USE OF OR OTHER DEALINGS IN THE SOFTWARE.

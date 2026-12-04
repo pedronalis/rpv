@@ -56,7 +56,20 @@ cargo build --release -p rpv
 
 ネットワークのファイルはリポジトリに含まれていません。AppImage から `usr/share/rpv/models` を取り出し（`./rpv-x86_64.AppImage --appimage-extract`）、`RPV_MODELS_DIR` にそのフォルダーを指定してください。`scripts/install.sh` はビルドを `~/.local` にインストールし、`packaging/windows/build.sh` と `packaging/linux/build-appimage.sh` はリリース用のファイルを作ります。
 
+## ロードマップ
+
+- **カメラワーク補間の改善：** 高速パンやカメラと作画が同時に動く場面での追従性を高め、静止ペアでの引っかかりや再生開始・シーク直後の原画フレーム表示をなくします。
+- **アニメ再描画の強化：** 高圧縮な 480p/576p DVD や 720p 映像でも元のグレインを保ったまま、過度な平滑化を避けて輪郭を鮮明に再構成します。
+- **実写映画・ドラマの圧縮ノイズ除去：** 実写向け自社修復モデル（`rpv-restore1x-film`）により、自然なフィルムグレインや質感を生かしたままブロック・バンディング・リンギングを抑えます。
+- **即応シークと安定性：** 長い GOP のシーク中も最寄りのキーフレームを即座に表示し、DVD や 4K HDR の最適化、VRAM 逼迫時の安全フォールバック、Windows 実機検証とコード署名を進めます。
+
+詳細は [ROADMAP.md](ROADMAP.md) をご覧ください。
+
 ## クレジット
 
 - 「完全」モーションモードは、[RIFE 4.26](https://github.com/hzwer/Practical-RIFE) の重み（MIT）を rpv 独自の GPU コードで動かしています。
 - UI には [Newsreader](https://github.com/productiontype/Newsreader) フォント（SIL Open Font License）を使っています。
+
+## ライセンスと貢献
+
+`rpv` はソース公開ライセンス（[LICENSE](LICENSE)、All Rights Reserved）を採用しています。コードの閲覧、公式バイナリの個人利用、ローカルでのビルド確認、Pull Request の送信は自由ですが、書面による許可なく再配布・商用利用・派生ソフトの公開はできません。バグ報告や Pull Request の手順と権利許諾については [CONTRIBUTING.md](CONTRIBUTING.md) をご確認ください。
