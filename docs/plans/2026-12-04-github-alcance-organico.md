@@ -15,25 +15,20 @@
 
 - [x] **1.1 Metadados e comunidade no GitHub:** atualizar `description` (`anime`, `no FFmpeg`, `upscaling`, `frame interpolation`), configurar 20 `topics` (mix amplos + nichos de baixa concorrência) e ativar `Discussions`.
   - *Prova:* `gh api repos/pedronalis/rpv --jq '{topics_count: (.topics|length), has_discussions}'` retornou `20` e `true`; `gh api "search/repositories?q=repo:pedronalis/rpv+anime" --jq '.total_count'` subiu de `0` para `1` em 2026-12-04.
-- [ ] **1.2 Provas visuais reais (1440p + 60 fps + Social Preview) — peças prontas localmente em `.preview/github-showcase/` e `docs/readme/`; falta upload do Social Preview e do MP4 na UI do GitHub ao publicar:**
+- [x] **1.2 Provas visuais reais (1440p + 60 fps + Social Preview):**
   - `docs/readme/before-after.png` (`1920×1260`, `574,1 KB` PNG — recortes 6× pixel-exatos `Original` vs `Redrawn` em `Kaiji 480p` e `Bokurano 720p` com grão preservado).
-  - `.preview/github-showcase/camera-demo.mp4` (`1280×720 @ 60 fps`, `1,4 MB` H.264 — split-screen sincronizado `Original 26,3 quadros únicos/s` vs `rpv Camera 57,4 quadros únicos/s` medidos em `hypr-isolado`).
-  - `.preview/github-showcase/social-preview-1280x640.png` (`1280×640`, `174,0 KB` PNG, fundo sólido `#0b0b0c`).
+  - `camera-demo.mp4` (`1280×720 @ 60 fps`, `1,4 MB` H.264 — split-screen sincronizado `Original 26,3 quadros únicos/s` vs `rpv Camera 57,4 quadros únicos/s` medidos em `hypr-isolado`), publicado em `https://github.com/user-attachments/assets/54205dc0-38c2-45b1-9b82-9be3327b5637` (`HTTP/2 302 -> video/mp4`).
+  - `social-preview-1280x640.png` (`1280×640`, `174,0 KB` PNG, fundo sólido `#0b0b0c`), enviado e verificado via GraphQL (`usesCustomOpenGraphImage: true`, `https://repository-images.githubusercontent.com/1480850322/3742e19b-3b78-487d-958b-49700814b0c7`).
   - `site/assets/{480p,720p}-{orig,rpv}.webp` (`2560×1440`, `540 KB` no total).
-  - *Prova:* inspeção visual via `read_file` e preview em `.preview/github-showcase/index.html` no Visor do Ostler.
-- [ ] **1.3 Atualizar os 4 READMEs (`README.md`, `README.pt-BR.md`, `README.zh-CN.md`, `README.ja.md`) — prontos localmente; falta inserir a URL `user-attachments/assets/...` do MP4 ao publicar:** vitrine `docs/readme/before-after.png` acima da dobra, link para o slider 1440p, marcador `TODO(publish)` para o MP4 nativo do modo `Câmera`, seção técnica "Built from scratch, no FFmpeg" e bloco explícito Source-Available + SmartScreen / `SHA256SUMS.txt`.
-  - *Prova:* auditoria de texto nos 4 arquivos confirmando ausência do termo "open source" aplicado ao `rpv` e todos os caminhos válidos.
-- [ ] **1.4 GitHub Pages (`site/index.html` + `.github/workflows/pages.yml`) — arquivos prontos localmente; falta habilitar Pages no GitHub + `homepage` após merge na `main`:** slider interativo antes×depois 1440p com zoom `2,4×`, links diretos para releases e SEO orgânico limpo (`mpv Anime4K alternative`, `anime upscaler player`).
-  - *Prova:* slider conferido no preview local do Ostler; após publicar na `main`, validar HTTP 200 em `https://pedronalis.github.io/rpv/` e preencher `--homepage`.
-- [ ] **1.5 Templates `.github/` e scan Windows — templates prontos localmente; falta scan `rpv-setup.exe` no VirusTotal e envio ao Microsoft WDSI:** `.github/ISSUE_TEMPLATE/{bug_report.yml,config.yml}` e `.github/PULL_REQUEST_TEMPLATE.md` criados.
-  - *Prova:* templates válidos no repositório; scan/envio WDSI pendente antes da Fase 2.
+- [x] **1.3 Atualizar os 4 READMEs (`README.md`, `README.pt-BR.md`, `README.zh-CN.md`, `README.ja.md`):** vitrine `docs/readme/before-after.png`, link para o slider 1440p, vídeo MP4 nativo `user-attachments/assets/54205dc0-38c2-45b1-9b82-9be3327b5637` do modo `Câmera`, seção técnica "Built from scratch, no FFmpeg" e bloco explícito Source-Available + SmartScreen / `SHA256SUMS.txt`.
+- [x] **1.4 GitHub Pages (`site/index.html` + `.github/workflows/pages.yml`):** publicado na `main` (deploy `47377473237`, `HTTP/2 200` em `https://pedronalis.github.io/rpv/` e `assets/480p-rpv.webp`) e configurado em `--homepage`.
+- [ ] **1.5 Templates `.github/` e scan Windows — templates versionados na `main`; falta scan manual no VirusTotal e Microsoft WDSI (exigem validação humana/CAPTCHA):** `.github/ISSUE_TEMPLATE/{bug_report.yml,config.yml}` e `.github/PULL_REQUEST_TEMPLATE.md` no ar.
 
 ---
 
 ## Fase 2 — Janela coordenada de lançamento (24–48h · terça ou quarta, 10h–13h BRT)
 
-- [ ] **2.1 Publicação da Fase 1 na `main` + uploads manuais no GitHub:** mergear PR da Fase 1 (após "publica agora"), subir `camera-demo.mp4` via rascunho de issue (`user-attachments/assets/...`) nos 4 READMEs, subir `social-preview-1280x640.png` em `Settings -> General -> Social preview` e confirmar GitHub Pages no ar + `homepage`.
-  - *Prova:* `curl -sI https://pedronalis.github.io/rpv/ | head -n1` retorna `200`, e `gh api repos/pedronalis/rpv --jq '{homepage, open_graph_image_url}'` preenchidos.
+- [x] **2.1 Publicação da Fase 1 na `main` + uploads no GitHub:** PR #4 mergeado (`6dc1ea6`), GitHub Pages `HTTP/2 200`, `homepage`, Social Preview e MP4 nativo no ar.
 - [ ] **2.2 Disparo coordenado em 24–48h (textos autorais revisados pelo Pedro):**
   - `T+0h`: **Show HN** + 1º comentário técnico transparente.
   - `T+1h`: **`r/rust`** (post técnico substantivo — habilita curadoria no *This Week in Rust*).
@@ -45,12 +40,14 @@
 
 ## Fase 3 — Motores perenes (semanas 2 a 6)
 
-- [ ] **3.1 Winget (`microsoft/winget-pkgs`):** gerar `rpv-inno.exe` com `packaging/windows/build.sh <zip> <ver> inno` sob `cpu-proof-guard.py --heavy`, testar `/VERYSILENT` no Wine lacrado, anexar ao Release com `SHA256SUMS.txt` atualizado, validar VirusTotal/WDSI e abrir PR no `winget-pkgs` (`License: Proprietary`).
-  - *Prova:* `winget validate` e pipeline de validação do `winget-pkgs` verdes.
-- [ ] **3.2 Linux (`AUR` + `AppImageHub`):** publicar `rpv-bin` no AUR (`LicenseRef-custom`); adicionar `usr/share/metainfo/rpv.appdata.xml` e validar abertura do AppImage em Xvfb + `lavapipe` antes de submeter ao AppImageHub.
-  - *Prova:* `makepkg --printsrcinfo` limpo no AUR e execução bem-sucedida sob Xvfb + `lavapipe`.
-- [ ] **3.3 Scoop & Chocolatey:** criar bucket próprio `pedronalis/scoop-rpv` (com `.zip` portátil); submeter `ScoopInstaller/Extras` após ≥100★; avaliar pacote Chocolatey baixando `rpv-inno.exe` em runtime.
-  - *Prova:* `scoop install` funcionando no bucket próprio.
+- [ ] **3.1 Winget (`microsoft/winget-pkgs`) — artefatos e manifestos prontos; falta scan VirusTotal/WDSI e abrir PR no `winget-pkgs`:**
+  - `rpv-inno.exe` (`33.223.773 B`, SHA-256 `cf97112a...`) compilado sob `cpu-proof-guard.py --heavy`, provado com `/VERYSILENT /CURRENTUSER` em `sealed-wine.sh` (`SILENT_INNO_OK`, 9 modelos + `auto-update=yes`), anexado ao Release `v2026.12.3` com `SHA256SUMS.txt` atualizado e manifestos YAML `1.6.0` validados em `packaging/windows/winget/pedronalis.rpv/`.
+- [ ] **3.2 Linux (`AUR` + `AppImageHub`) — AppStream, prova `lavapipe` e `PKGBUILD` prontos; falta cadastrar chave SSH no AUR (`aur.archlinux.org`) e abrir submissão no AppImageHub:**
+  - `packaging/linux/rpv.appdata.xml` validado por `appstreamcli validate --no-net` e integrado em `packaging/linux/build-appimage.sh`.
+  - Prova `xvfb-run` + `lavapipe` (`VK_ICD_FILENAMES=...lvp_icd.x86_64.json`) sobre `rpv-x86_64.AppImage` + `test-data/controls.mkv`: `LAVAPIPE_RC=0` (`video uploaded_bytes=5961600`).
+  - `packaging/linux/aur/{PKGBUILD,.SRCINFO}` prontos para `rpv-bin`.
+- [ ] **3.3 Scoop & Chocolatey — bucket próprio no ar; `Extras` aguarda ≥100★:**
+  - `rpv-windows-x86_64.zip` (`35.554.797 B`, SHA-256 `a528f426...`, com `auto-update=yes`) publicado no Release `v2026.12.3` e bucket público `https://github.com/pedronalis/scoop-rpv` (topic `scoop-bucket`) publicado com `bucket/rpv.json`.
 - [ ] **3.4 Pós-tração e canais condicionais:** PR em `awesome-rust` após >50★; artigo técnico escrito por humano para PR no *This Week in Rust*; avaliar **Flathub** (após histórico de releases, build com `auto-update=no`) e **Microsoft Store** (após confirmar elegibilidade do Brasil em `storedeveloper.microsoft.com`, avaliando build MSIX separada com `auto-update=no` e Política de Privacidade).
 
 ---

@@ -18,7 +18,9 @@
 
 <p align="center"><a href="https://pedronalis.github.io/rpv/">Interactive 1440p before/after slider</a> · Captured from rpv's 1440p GPU output for demonstration.</p>
 
-<!-- TODO(publish): paste user-attachments/assets MP4 URL for camera-demo.mp4 here -->
+https://github.com/user-attachments/assets/54205dc0-38c2-45b1-9b82-9be3327b5637
+
+<p align="center"><sub>Camera motion mode: Original (24 fps) vs rpv Camera mode (60 fps) on a continuous pan.</sub></p>
 
 ## What it does
 

@@ -18,7 +18,9 @@
 
 <p align="center"><a href="https://pedronalis.github.io/rpv/">1440p インタラクティブ比較スライダー</a> · デモ用に rpv の 1440p GPU 出力から直接取得しています。</p>
 
-<!-- TODO(publish): paste user-attachments/assets MP4 URL for camera-demo.mp4 here -->
+https://github.com/user-attachments/assets/54205dc0-38c2-45b1-9b82-9be3327b5637
+
+<p align="center"><sub>カメラワーク補間：オリジナル（24 fps）vs rpv カメラワーク（60 fps）の連続パン比較。</sub></p>
 
 ## できること
 
