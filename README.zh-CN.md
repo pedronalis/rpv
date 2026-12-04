@@ -14,7 +14,11 @@
   <a href="https://github.com/pedronalis/rpv/releases/latest/download/rpv-x86_64.AppImage"><img alt="下载 Linux 版" src="https://img.shields.io/badge/Linux-AppImage-ecb86e?style=for-the-badge&labelColor=0b0b0c"></a>
 </p>
 
-<p align="center"><img alt="rpv 主界面" src="docs/readme/home-zh.png" width="860"></p>
+<p align="center"><img alt="480p 与 720p 动画显卡画质修复前后对比" src="docs/readme/before-after.png" width="900"></p>
+
+<p align="center"><a href="https://pedronalis.github.io/rpv/">1440p 交互式前后对比滑块</a> · 截取自 rpv 1440p GPU 实际输出，仅作演示用途。</p>
+
+<!-- TODO(publish): paste user-attachments/assets MP4 URL for camera-demo.mp4 here -->
 
 ## 功能
 
@@ -25,6 +29,13 @@
 - **字幕由 rpv 自己绘制。** 支持带样式的 ASS/SSA，以及 SRT、WebVTT、PGS、VobSub 和 DVB。
 - **四种语言。** English、Português、简体中文和日本語，可在安装程序和设置中选择。
 
+## 从零构建，无 FFmpeg 依赖
+
+- **纯 Rust 解复用与软件解码器：** 支持 MKV、WebM、MP4、AVI、TS、VOB、WMV、FLV、Ogg；H.264（含 10-bit Hi10p）、HEVC、AV1、VP9、MPEG-2、DivX/Xvid；AAC、AC-3、DTS、TrueHD、FLAC、Opus 等。
+- **Vulkan Video 硬件解码：** H.264、HEVC、AV1 与 VP9 通过 Vulkan Video（`ash`）解码，硬件不支持时自动交由 Rust 软件解码器处理。
+- **自研 WGSL/SPIR-V 神经网络管线：** `Restore1xAnime` 与 `Restore2xAnime` 直接运行在 Vulkan 线性 `rgba16f` 管线中（支持时启用 INT8 协同矩阵加速），并与插帧模块统一调度每帧 GPU 预算。
+- **自研字幕与界面渲染：** 将 ASS/SSA、SRT、WebVTT、PGS、VobSub 与 DVB 直接渲染到 GPU 叠加层。
+
 ## 系统要求
 
 - Windows 10 或 11（64 位），或 glibc 2.35 及以上的 Linux（Ubuntu 22.04、Debian 12、Fedora 36 及更新版本）。
@@ -32,7 +43,7 @@
 
 ## 安装
 
-**Windows：** 下载 `rpv-setup.exe` 并打开。安装程序没有签名，所以第一次运行时 SmartScreen 会弹出提示：点击 **更多信息**，再点击 **仍要运行**。
+**Windows：** 下载 `rpv-setup.exe` 并打开。安装程序尚未购买代码签名，因此首次运行时 SmartScreen 会弹出提示：点击 **更多信息**，再点击 **仍要运行**。每次发布均附带 `SHA256SUMS.txt` 供校验。
 
 <p align="center"><img alt="rpv 安装程序" src="docs/readme/setup-zh.png" width="560"></p>
 
@@ -82,4 +93,4 @@ cargo build --release -p rpv
 
 ## 许可与贡献
 
-`rpv` 采用源码可见协议（[LICENSE](LICENSE)，保留所有权利）：您可以阅读源码、使用官方发布版本、本地编译测试并提交 Pull Request，但未经书面许可不得再分发、商用或发布衍生播放器。欢迎按 [CONTRIBUTING.md](CONTRIBUTING.md) 提交问题报告和 Pull Request。
+`rpv` 采用 **源码可见（Source-Available）** 协议（[LICENSE](LICENSE)，保留所有权利——个人可免费使用官方版本，并非 OSI 开源协议）：您可以阅读源码、使用官方发布版本、本地编译测试并提交 Pull Request，但未经书面许可不得再分发、商用或发布衍生播放器。欢迎按 [CONTRIBUTING.md](CONTRIBUTING.md) 提交问题报告和 Pull Request。

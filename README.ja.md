@@ -14,7 +14,11 @@
   <a href="https://github.com/pedronalis/rpv/releases/latest/download/rpv-x86_64.AppImage"><img alt="Linux 版をダウンロード" src="https://img.shields.io/badge/Linux-AppImage-ecb86e?style=for-the-badge&labelColor=0b0b0c"></a>
 </p>
 
-<p align="center"><img alt="rpv のホーム画面" src="docs/readme/home-ja.png" width="860"></p>
+<p align="center"><img alt="480p・720p アニメの GPU 修復ビフォー・アフター比較" src="docs/readme/before-after.png" width="900"></p>
+
+<p align="center"><a href="https://pedronalis.github.io/rpv/">1440p インタラクティブ比較スライダー</a> · デモ用に rpv の 1440p GPU 出力から直接取得しています。</p>
+
+<!-- TODO(publish): paste user-attachments/assets MP4 URL for camera-demo.mp4 here -->
 
 ## できること
 
@@ -25,6 +29,13 @@
 - **字幕も rpv が描画。** スタイル付きの ASS/SSA、SRT、WebVTT、PGS、VobSub、DVB に対応。
 - **4 つの言語。** English、Português、简体中文、日本語。インストーラーと設定で選べます。
 
+## FFmpeg なしのゼロベース設計
+
+- **純 Rust 製デマルチプレクサー＆ソフトウェアデコーダー：** MKV、WebM、MP4、AVI、TS、VOB、WMV、FLV、Ogg、H.264（10bit Hi10p 含む）、HEVC、AV1、VP9、MPEG-2、DivX/Xvid、AAC、AC-3、DTS、TrueHD、FLAC、Opus などを自前で処理。
+- **Vulkan Video ハードウェアデコード：** H.264、HEVC、AV1、VP9 は Vulkan Video（`ash`）でデコードし、非対応の映像は自動的に Rust ソフトウェアデコーダーへフォールバック。
+- **自社開発 WGSL/SPIR-V ニューラルパイプライン：** `Restore1xAnime` と `Restore2xAnime` が Vulkan リニア `rgba16f` パイプライン上で動作（対応 GPU では INT8 協調行列演算を使用）し、フレーム補間と GPU 予算を統合管理。
+- **独自字幕＆UI レンダラー：** ASS/SSA、SRT、WebVTT、PGS、VobSub、DVB を GPU オーバーレイへ直接描画。
+
 ## 動作環境
 
 - Windows 10 / 11（64 ビット）、または glibc 2.35 以降の Linux（Ubuntu 22.04、Debian 12、Fedora 36 以降）。
@@ -32,7 +43,7 @@
 
 ## インストール
 
-**Windows：** `rpv-setup.exe` をダウンロードして開きます。インストーラーに署名がないため、初回は SmartScreen の警告が出ます。**詳細情報** をクリックしてから **実行** を押してください。
+**Windows：** `rpv-setup.exe` をダウンロードして開きます。インストーラーにコード署名がないため、初回は SmartScreen の警告が出ます。**詳細情報** をクリックしてから **実行** を押してください。各リリースには検証用の `SHA256SUMS.txt` が同梱されています。
 
 <p align="center"><img alt="rpv のインストーラー" src="docs/readme/setup-ja.png" width="560"></p>
 
@@ -82,4 +93,4 @@ cargo build --release -p rpv
 
 ## ライセンスと貢献
 
-`rpv` はソース公開ライセンス（[LICENSE](LICENSE)、All Rights Reserved）を採用しています。コードの閲覧、公式バイナリの個人利用、ローカルでのビルド確認、Pull Request の送信は自由ですが、書面による許可なく再配布・商用利用・派生ソフトの公開はできません。バグ報告や Pull Request の手順と権利許諾については [CONTRIBUTING.md](CONTRIBUTING.md) をご確認ください。
+`rpv` は **ソース公開（Source-Available）** ライセンス（[LICENSE](LICENSE)、All Rights Reserved — 公式バイナリは個人利用無料、OSI オープンソースライセンスではありません）を採用しています。コードの閲覧、公式バイナリの個人利用、ローカルでのビルド確認、Pull Request の送信は自由ですが、書面による許可なく再配布・商用利用・派生ソフトの公開はできません。バグ報告や Pull Request の手順と権利許諾については [CONTRIBUTING.md](CONTRIBUTING.md) をご確認ください。

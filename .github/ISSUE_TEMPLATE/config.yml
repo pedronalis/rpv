@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Questions, ideas & GPU compatibility reports
+    url: https://github.com/pedronalis/rpv/discussions
+    about: Ask questions, share GPU benchmarks, or suggest features in GitHub Discussions.
