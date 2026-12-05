@@ -32,12 +32,12 @@ Estado da sessão espreme: `~/.cache/espreme/rpv/20261205/estado.md`. Worktree `
 - [x] 1. Registro da duração + "antes". Só o registro acima no caminho atual (comportamento igual), compilar, medir no Hyprland isolado em cópia do binário: Hi10 (pulo para o fim de um trecho longo) e Mushoku Tensei E02 (225,325 s, pela placa). Métricas: maior intervalo sem apresentação durante o pulo (CSV do `--log-timing`), `destino=<ms>`, 4 rodadas. Prova: tabela "antes" no estado. Custo: ~15 min de compilação em 4 núcleos + ~10 min no isolado.
 - [x] 2. 🔍 Pulo sem bloquear, conforme os contratos. Testes escritos antes: o pulo volta em < 50 ms com trabalhador lento (`SlowSeek`); a janela continua apresentável durante o pulo; prévia chega antes do fim; pulo novo cancela o anterior sem travar nem vazar geração antiga; estado de pausa preservado; erro no meio do pulo chega à janela; `seek` bloqueante dá o mesmo `Snapshot` de antes (os testes `seek_parity_tests`, `seek_skip_tests` e `a_slow_seek_lands_on_its_target_and_keeps_the_pause_state` continuam verdes sem alteração). Prova: `python3 scripts/cpu-proof-guard.py --heavy -- cargo test --release -p rpv` + `cargo check --target x86_64-pc-windows-gnu -p rpv`; depois `/code-review high` (concorrência). Custo: ~20 min de máquina.
 - [x] 3. Prova no cenário real e instalação. No isolado, mesmos arquivos e pulos da etapa 1, antes × depois intercalado: nenhum intervalo sem apresentação > 50 ms por causa do pulo; `previa` ≤ 100 ms com o arquivo em cache; imagem do destino igual (`--dump-frame`, 0/255); 5 setas seguidas terminam no destino certo; pulo pausado mostra a imagem do destino; Câmera e restauração seguem ligadas depois do pulo. Capturas da prévia e do destino em `.preview/pulo/`, conferidas uma a uma e abertas com `ostler open`. Instalar por cópia e troca de nome, volta em `target/installed-before-pulo/`, `scripts/warm-shader-cache.sh`, origem e SHA-256 no `handoff.md`. Custo: ~15 min no isolado.
-- [ ] 4. Encurtar a chegada ao destino, um candidato por vez, só com ganho acima do ruído e imagem idêntica:
+- [x] 4. Encurtar a chegada ao destino, um candidato por vez, só com ganho acima do ruído e imagem idêntica:
   - Hi10 pelo processador: mais threads durante o pulo (teto 4 → até 8 em `rpv-h264sw`), medindo antes o teto num binário de teste.
   - x265 pela placa: usar o registro por fase para achar onde vai o tempo; candidato sai daí.
   - Fora: pular acabamento de imagem em quadro de referência (muda a imagem do destino).
   Prova: mesma medição da etapa 1, por candidato. Custo: 1 a 2 h por candidato, parte em fila.
-- [ ] 5. Fechamento: tabela antes → depois por sintoma, limpeza de worktree e builds de teste, `handoff.md` com `## Próximo`.
+- [x] 5. Fechamento: tabela antes → depois por sintoma, limpeza de worktree e builds de teste, `handoff.md` com `## Próximo`.
 
 ## Quem executa
 
@@ -58,3 +58,15 @@ Sessão Fable planeja e revisa. Implementação: subagente Fable, esforço mediu
 
 - Troca de faixa de áudio/legenda e abertura no meio do arquivo também esperam a decodificação com a janela parada; mesmo remédio, depois.
 - AV1 de 10 bits pelo processador abaixo do tempo real (12,6 q/s medidos sob carga).
+
+## Resultado (05/12)
+
+| Sintoma | Antes | Depois |
+|---|---|---|
+| Maior parada da janela no pulo, Hi10 | 557-591 ms | 7-8 ms |
+| Maior parada da janela no pulo, x265 | 136-158 ms | 7 ms |
+| 5 setas seguidas, maior parada | 273 ms | 6 ms |
+| Imagem exata do destino, Hi10 (mediana) | 598 ms | 404 ms |
+| Imagem do destino | | idêntica (0/255) |
+
+Etapa 4: Hi10 com 8 núcleos só no pulo ficou (`fdc32c3`). x265 pela placa: 0,08-0,26 s no isolado, sem candidato acima do ruído; os 1-3 s antigos não se reproduziram.
