@@ -16,7 +16,7 @@ use rpv_image_vk::production::DeviceOwner;
 use serde_json::Value;
 use std::{ops::Range, path::Path, sync::Arc};
 
-/// The compiled passes in pipeline order: colour, input 0..=4, final (`rife_wgsl::passes`).
+/// The compiled passes in pipeline order: colour, input 0..=4, final, fit, hold (`rife_wgsl::passes`).
 static PASSES: [&[u8]; 9] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-colour.spv.z")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-input0.spv.z")),
@@ -514,7 +514,7 @@ impl Rife {
                 d.unmap_memory(b.1);
             }
         }
-        // The fit pass's cells (four quads per 8x8 pixels) and the hold pass's texels (one per 32x32).
+        // The fit pass's cells (four quads per 8x8 pixels) and the hold pass's texels (one per 32x32 pixels).
         for bytes in [quads(pw / 8, ph / 8) * 4, quads(pw / 32, ph / 32)] {
             r.buffers
                 .push((create_buffer(d, bytes)?, vk::DeviceMemory::null()));

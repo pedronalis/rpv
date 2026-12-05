@@ -196,7 +196,8 @@ the background between the strokes has light that may move, and picture k there 
 `h = max(clamp(10 (Fa - 0.34), 0, 1), clamp(8 (Fr - 0.32), 0, 1))`;
 `out = out (1 - h) + rgb_k h`. The spline of a plane with one value per `c` pixels: `u = (x + 0.5) / c - 0.5`,
 `i = floor(u + 0.5)`, `t = u - i`, weights `(0.5 - t)^2 / 2, 0.75 - t^2, (0.5 + t)^2 / 2` on cells `i - 1, i,
-i + 1` (edge cells repeated), added left to right; rows first, then columns.
+i + 1` (the last cells that overlap the W x H picture repeated; cells wholly in the padding are never read),
+added left to right; rows first, then columns.
 
 Fit pass, one cell per 8x8 pixels of the padded size, sixteen values. At the cell's 16 even pixels, row-major:
 `F`, `w0`, `w1`, `m` as in the final pass; `d = 255 (w0 - w1)` per channel, `c = 4 m (1 - m)`,
@@ -207,17 +208,23 @@ picture, `h = 25 g - (5x5 sum of g)` with the picture's edge repeated, `h0` and 
 `s = min(|h0|, |h1|)` where `h0 h1 > 0`, else 0; `e = floor(256 clamp((s - 400) / 512, 0, 1) (1 - clamp((|h0 - h1|
 - 0.25 s - 400) / 512, 0, 1))) / 256`; `q = 2 e - clamp((max(|h0|, |h1|) - 400) / 512, 0, 1)`, matched structure
 against unmatched (a moving line that crosses its other position matches there and nowhere around); `E`, `Q` = the
-sums of `e` and `q` over the cell's pixels inside the W x H picture (multiples of 2^-8, exact). Stroke weight of a pixel:
+sums of `e` and `q` over the cell's pixels inside the W x H picture (`E` a multiple of 2^-8, `Q` of 2^-9, exact). Stroke weight of a pixel:
 `p = floor(3 min(2 e, 1) + 0.5)`, 0..3 (0 outside the picture); a row of the cell is `sum of p(x) 4^x` over its
 eight pixels, an exact integer. The cell is `(mr, mg, mb, cm, dev, tex, E, Q, row 0 .. row 7)`.
 
-Hold pass, one texel per 4x4 cells. `mu` = the mean of `(mr, mg, mb)` over the cells `(4 Y + 2, 4 X + 2)`, summed
-row-major: what the whole frame changes by (a flash, a dissolve), which is not misfit. Per cell:
+Hold pass, one texel per 4x4 cells. Only the cells that overlap the W x H picture count, `ceil(W / 8)` by
+`ceil(H / 8)` (the padded ones hold warps of the repeated edge rows and columns, which a tilt misfits). `mu` = the
+mean of `(mr, mg, mb)` over the cells `(4 Y + 2, 4 X + 2)` among them, each row left to right, then the rows' sums
+top to bottom: what the whole frame changes by (a flash, a dissolve), which is not misfit. Per cell:
 `sa = clamp((cm ((|mr - mu_r| + |mg - mu_g|) + |mb - mu_b|) - 18) / 16, 0, 1)`, warps apart by more than the frame
 is; `sr = clamp(5 dev / (tex + 192) - 1, 0, 1)`, warps apart in structure relative to their own texture. The texel
-is `(Fa, Fr)` = the sums of `sa` and `sr` over the 32x32 cells from `(4 Y - 14, 4 X - 14)` that lie inside the
-grid (each row of cells left to right, then the rows top to bottom), over their count (a warp that leaves the picture misfits along that edge; repeated edge cells
-would hold the border of every pan). Neither reads the size of the motion.
+is `(Fa, Fr)` = the sums of `sa` and `sr` over the 32x32 cells (a 256 px window) from `(4 Y - 14, 4 X - 14)` that
+overlap the picture (each row of cells left to right, then the rows top to bottom), over their count, 0 with no
+such cell (a warp that leaves the picture misfits along that edge; repeated edge cells would hold the border of
+every pan). Neither reads the size of the motion. Known limits, measured on real pairs (2026-12-05): a change of
+light over part of a textured frame reads as `sa` (leaving it out releases the glow of scene 5), and grain that
+shares nothing between the two pictures reads as `sr` from about 1.5 levels per pixel (the grainiest source measured
+sits near 0.5).
 
 Back to Y'CbCr coded / 255: `y = 0.2126 r + 0.7152 g + 0.0722 b`,
 `(16 + 219 y, 128 + 224 (b - y) / 1.8556, 128 + 224 (r - y) / 1.5748) / 255`, unclamped.

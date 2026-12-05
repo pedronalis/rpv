@@ -250,29 +250,35 @@ def fit(bun, pics, rgb, tmps, H, W):
                                          cells(pad(ev), 8).sum(-1), cells(pad(bal), 8).sum(-1)]), rows])
 
 
-def hold(fm):
-    """Hold pass: one texel per 4x4 cells, (2, ph / 32, pw / 32): the share of the 32x32 cells around it (those
-    inside the grid) whose warps differ by much more than the frame does, and the share whose warps differ in
-    structure."""
+def hold(fm, H, W):
+    """Hold pass: one texel per 4x4 cells, (2, ph / 32, pw / 32): the share of the 32x32 cells around it (a 256 px
+    window; only cells that overlap the W x H picture) whose warps differ by much more than the frame does, and the
+    share whose warps differ in structure."""
     _, ch, cw = fm.shape
-    mu = seq_sum(fm[0:3, 2::4, 2::4].reshape(3, -1)) / (ch // 4 * (cw // 4))
+    # Padded cells hold warps of the repeated edge rows and columns: they are no part of the picture.
+    rh, rw = -(-H // 8), -(-W // 8)
+    mu = seq_sum(seq_sum(fm[0:3, 2:rh:4, 2:rw:4])) / (((rh + 1) // 4) * ((rw + 1) // 4))
     e = (fm[0:3] - mu[:, None, None]).abs()
     sa = (((fm[3] * ((e[0] + e[1]) + e[2])) - 18) * 0.0625).clamp(0, 1)
     sr = (5 * fm[4] / (fm[5] + 192) - 1).clamp(0, 1)
-    # A warp that leaves the picture misfits along that edge: cells outside the grid are left out, not repeated.
-    st = F.pad(torch.stack([sa, sr, torch.ones_like(sa)]), (14, 17, 14, 17))
+    # A warp that leaves the picture misfits along that edge: cells outside the picture are left out, not repeated.
+    st = torch.stack([sa, sr, torch.ones_like(sa)])[:, :rh, :rw]
+    st = F.pad(st, (14, 17 + cw - rw, 14, 17 + ch - rh))
     rows = 0
     for dx in range(32):
         rows = rows + st[:, :, dx:dx + cw:4]
     acc = 0
     for dy in range(32):
         acc = acc + rows[:, dy:dy + ch:4]
-    return acc[:2] / acc[2]
+    # A texel wholly in the padding has no cell: it is never read (the final pass stops at the picture's texels).
+    return acc[:2] / acc[2].clamp(min=1)
 
 
 def spline(T, cell, H, W):
-    """Quadratic B-spline of T (C, h, w), one value per `cell` pixels, at the W x H pixels; rows first, edge cells
-    repeated."""
+    """Quadratic B-spline of T (C, h, w), one value per `cell` pixels, at the W x H pixels; rows first; the last
+    cells that overlap the picture are repeated (padded cells are not read)."""
+    T = T[:, :-(-H // cell), :-(-W // cell)]
+
     def axis(n_px, n):
         u = (torch.arange(n_px, device=T.device, dtype=F32) + 0.5) * (1 / cell) - 0.5
         c = torch.floor(u + 0.5)
@@ -299,7 +305,7 @@ def final(bun, pics, rgb, tmps, H, W, guard=True, maps=None):
     out = w0 * m + w1 * (1 - m)
     if guard:
         fm = maps[0] if maps else fit(bun, pics, rgb, tmps, H, W)
-        hm = maps[1] if maps else hold(fm)
+        hm = maps[1] if maps else hold(fm, H, W)
         a, b = rgb[0][:, :H, :W], rgb[1][:, :H, :W]
         la, lb = torch.round(a.clamp(0, 1) * 255), torch.round(b.clamp(0, 1) * 255)
         d = (la - lb).abs().amax(0)
@@ -351,7 +357,7 @@ def run(bun, ycc0, ycc1, int8=STAGES, guard=True, feats=None):
         outs.append(o)
         tmps.append(decode_block(o))
     fm = fit(bun, rgb, rgb, tmps, H, W)
-    hm = hold(fm)
+    hm = hold(fm, H, W)
     rgb_out = final(bun, rgb, rgb, tmps, H, W, guard, (fm, hm))
     return {"rgb": rgb, "head": hk, "codes": codes, "blocks": outs, "tmps": tmps, "fit": fm, "hold": hm,
             "final_rgb": rgb_out,

@@ -1232,7 +1232,7 @@ fn rife_equal(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
 /// `rife-pair --manifest <json> --input0 <f32> --input1 <f32> --size WxH [--dump <f32>] [--dump-maps <f32>]
 /// [--report <json>] [--runs W:R]`: pushes the two restored pictures (`(3, h, w)` floats) into one runner, runs
 /// the pair, writes the invented picture (`(3, h, w)` floats), with `--dump-maps` the fit and hold passes'
-/// outputs (`(8, ph / 8, pw / 8)` then `(2, ph / 32, pw / 32)` floats) and, with `--report`, the per-step medians of `W` warm-up and `R`
+/// outputs (`(16, ph / 8, pw / 8)` then `(2, ph / 32, pw / 32)` floats) and, with `--report`, the per-step medians of `W` warm-up and `R`
 /// measured runs of every step (cache in use: one colour pass and one head per pair).
 fn rife_pair(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
     let manifest = std::path::PathBuf::from(option(args, "--manifest")?);

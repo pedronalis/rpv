@@ -354,7 +354,7 @@ fn level(v: vec4<f32>) -> vec4<f32> { return round(clamp(v, vec4<f32>(0.0), vec4
 /// first: the mean over 16 points (every second pixel) of `(w0 - w1) 255` per channel and of `4 m (1 - m)`. The
 /// second: the summed deviation of those differences from their mean, the summed deviation of the warps' gray
 /// from its mean, and the cell's sums of the structure lock's evidence and balance (strong 5x5 high-pass equal
-/// in both pictures against unmatched), which are multiples of 2^-8, exact in any order.
+/// in both pictures against unmatched), which are multiples of 2^-9, exact in any order.
 ///
 /// The workgroup shares a 12x12 tile of the two grays (the cell and a margin of 2) and its horizontal 5-sums;
 /// invocation 0 adds the cell up, in index order.
@@ -456,16 +456,20 @@ dst[o + 3u] = vec4<f32>(rows[4], rows[5], rows[6], rows[7]);
 }
 
 /// Hold pass (FORMAT, "Hold pass"): one texel per 4x4 cells of the fit pass (binding 2). Over the 32x32 cells
-/// around it (those inside the grid: a warp that leaves the picture misfits along that edge, and repeating the
-/// edge cells would hold the border of every pan), the share whose warps differ by much more than the frame's mean difference
-/// (a flash moves the mean, not the share) and the share whose warps differ in structure relative to their own
-/// texture. The frame's mean is taken over every fourth cell, in index order, once per workgroup; the workgroup
-/// shares the row sums its 8x8 texels read (60 rows of cells, 8 texel columns), then each adds its 32 rows.
+/// around it (a 256 px window; only the cells that overlap the picture: a warp that leaves the picture misfits
+/// along that edge, and the padded cells or repeated edge cells would hold the border of every pan), the share
+/// whose warps differ by much more than the frame's mean difference (a flash moves the mean, not the share) and
+/// the share whose warps differ in structure relative to their own texture. The frame's mean is taken over
+/// every fourth cell of the picture: the invocations add one row of cells each (one invocation adding all of
+/// them took 0.3 ms at 1080p), then the first adds the rows in order. The workgroup shares the row sums its 8x8
+/// texels read (60 rows of cells, 8 texel columns), then each adds its 32 rows. `mean_rows` covers a padded
+/// height of 4096.
 pub fn hold_wgsl() -> String {
     String::from(HEADER)
         + "@group(0) @binding(2) var<storage, read> fit: array<vec4<f32>>;
 @group(0) @binding(10) var<storage, read_write> dst: array<vec4<f32>>;
 var<workgroup> mean: vec4<f32>;
+var<workgroup> mean_rows: array<vec4<f32>, 128>;
 var<workgroup> rows: array<vec2<f32>, 480>;
 @compute @workgroup_size(8, 8, 1)
 fn main(
@@ -476,26 +480,34 @@ fn main(
 ) {
 let cw = p.pw / 8u;
 let ch = p.ph / 8u;
+let rw = (p.w + 7u) / 8u;
+let rh = (p.h + 7u) / 8u;
 let hw = cw / 4u;
 let hh = ch / 4u;
-if (li == 0u) {
+let mw = (rw + 1u) / 4u;
+let mh = (rh + 1u) / 4u;
+for (var y = li; y < mh; y += 64u) {
 var sum = vec4<f32>(0.0);
-for (var y = 0u; y < hh; y++) {
-for (var x = 0u; x < hw; x++) {
+for (var x = 0u; x < mw; x++) {
 sum = sum + fit[((4u * y + 2u) * cw + 4u * x + 2u) * 4u];
 }
+mean_rows[y] = sum;
 }
-mean = sum / f32(hw * hh);
+workgroupBarrier();
+if (li == 0u) {
+var sum = vec4<f32>(0.0);
+for (var y = 0u; y < mh; y++) { sum = sum + mean_rows[y]; }
+mean = sum / f32(mw * mh);
 }
 workgroupBarrier();
 let mu = mean;
 for (var i = li; i < 480u; i += 64u) {
 let cy = 32u * wg_id.y + i / 8u - 14u;
 var s = vec2<f32>(0.0);
-if (cy < ch) {
+if (cy < rh) {
 for (var dx = 0u; dx < 32u; dx++) {
 let cx = 4u * (8u * wg_id.x + i % 8u) + dx - 14u;
-if (cx >= cw) { continue; }
+if (cx >= rw) { continue; }
 let v = fit[(cy * cw + cx) * 4u];
 let t = fit[(cy * cw + cx) * 4u + 1u];
 let e = abs(v - mu);
@@ -511,9 +523,9 @@ var f = vec2<f32>(0.0);
 for (var dy = 0u; dy < 32u; dy++) {
 f = f + rows[(4u * l.y + dy) * 8u + l.x];
 }
-let nx = min(4 * i32(id.x) + 17, i32(cw) - 1) - max(4 * i32(id.x) - 14, 0) + 1;
-let ny = min(4 * i32(id.y) + 17, i32(ch) - 1) - max(4 * i32(id.y) - 14, 0) + 1;
-f = f / f32(nx * ny);
+let nx = min(4 * i32(id.x) + 17, i32(rw) - 1) - max(4 * i32(id.x) - 14, 0) + 1;
+let ny = min(4 * i32(id.y) + 17, i32(rh) - 1) - max(4 * i32(id.y) - 14, 0) + 1;
+f = f / f32(max(max(nx, 0) * max(ny, 0), 1));
 dst[id.y * hw + id.x] = vec4<f32>(f.x, f.y, 0.0, 0.0);
 }
 "
@@ -563,11 +575,11 @@ pub fn final_wgsl() -> String {
 fn nc2(x: vec2<f32>) -> vec2<f32> { return bitcast<vec2<f32>>(bitcast<vec2<u32>>(x) ^ vec2<u32>(p.zero)); }
 fn cell(x: i32, y: i32) -> vec2<f32> {
 let cw = i32(p.pw / 8u);
-return fit[u32(clamp(y, 0, i32(p.ph / 8u) - 1) * cw + clamp(x, 0, cw - 1)) * 4u + 1u].zw;
+return fit[u32(clamp(y, 0, i32((p.h + 7u) / 8u) - 1) * cw + clamp(x, 0, i32((p.w + 7u) / 8u) - 1)) * 4u + 1u].zw;
 }
 fn held(x: i32, y: i32) -> vec2<f32> {
 let hw = i32(p.pw / 32u);
-return hold[u32(clamp(y, 0, i32(p.ph / 32u) - 1) * hw + clamp(x, 0, hw - 1))].xy;
+return hold[u32(clamp(y, 0, i32((p.h + 31u) / 32u) - 1) * hw + clamp(x, 0, i32((p.w + 31u) / 32u) - 1))].xy;
 }
 "
         + &spline("cells", "cell", 8)

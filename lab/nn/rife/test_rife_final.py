@@ -17,18 +17,32 @@ import rife_ref as R  # noqa: E402
 H, W, SHIFT = 128, 256, 8
 
 
-def flow_of(dx, h, w):
-    """Block outputs that give every pixel the flow (-dx, 0) into picture k and (dx, 0) into k + 1, mask 0."""
+def flow_of(dx, h, w, dy=0):
+    """Block outputs that give every pixel the flow (-dx, -dy) into picture k and (dx, dy) into k + 1, mask 0."""
     scales = [16, 8, 4, 2, 1]
     tmps = [torch.zeros(13, h // s, w // s) for s in scales]
     tmps[4][0], tmps[4][2] = -dx, dx
+    tmps[4][1], tmps[4][3] = -dy, dy
     return types.SimpleNamespace(scales=scales), tmps
 
 
-def final(a, b, guard=True, dx=SHIFT / 2):
+def final(a, b, guard=True, dx=SHIFT / 2, dy=0):
+    """The final pass on pictures of any size (padded as the colour pass does)."""
     h, w = a.shape[-2:]
-    bun, tmps = flow_of(dx, h, w)
-    return R.final(bun, [a, b], [a, b], tmps, h, w, guard)
+    ph, pw = R.padded(h, w)
+    bun, tmps = flow_of(dx, ph, pw, dy)
+    pad = [torch.nn.functional.pad(x[None], (0, pw - w, 0, ph - h), mode="replicate")[0] for x in (a, b)]
+    return R.final(bun, pad, pad, tmps, h, w, guard)
+
+
+def held(a, b, dx=SHIFT / 2, dy=0):
+    """The largest hold weight over the picture."""
+    h, w = a.shape[-2:]
+    ph, pw = R.padded(h, w)
+    bun, tmps = flow_of(dx, ph, pw, dy)
+    pad = [torch.nn.functional.pad(x[None], (0, pw - w, 0, ph - h), mode="replicate")[0] for x in (a, b)]
+    hs = R.spline(R.hold(R.fit(bun, pad, pad, tmps, h, w), h, w), 32, h, w)
+    return torch.maximum(((hs[0] - 0.34) * 10).clamp(0, 1), ((hs[1] - 0.32) * 8).clamp(0, 1)).max().item()
 
 
 def soft(h, w):
@@ -91,6 +105,41 @@ class BadFitHold(unittest.TestCase):
         self.assertGreater((blend - a)[:, :, :128].abs().mean().item() * 255, 20, "the blend is a double exposure")
         self.assertTrue(torch.equal(out[:, :, :128], a[:, :, :128]))
         self.assertTrue(torch.equal(out[:, :, 416:], blend[:, :, 416:]))
+
+    # The colour score reads light that changes over part of the frame as misfit. Leaving out cells whose warps
+    # share their texture passes this and releases the glowing grass of the bench's scene 5 (ghost ratio 0.06 to
+    # 0.35): the cells carry nothing that tells the two apart.
+    @unittest.expectedFailure
+    def test_a_brightening_in_proportion_still_blends(self):
+        # A fade from dark: every pixel gains in proportion to its own level, the bright areas far more than the
+        # frame's mean.
+        a = soft(self.H, self.W)
+        a[:, :, :256] = a[:, :, :256] * 0.3 + 0.7
+        b = a * 1.15
+        self.assertEqual(held(a, b, dx=0), 0)
+        self.assertLess((final(a, b, dx=0) - final(a, b, False, dx=0)).abs().max().item() * 255, 0.01)
+
+    def test_a_dissolve_between_two_textured_pictures_still_blends(self):
+        p, q = (torch.rand(3, self.H // 4, self.W // 4).repeat_interleave(4, 1).repeat_interleave(4, 2) for _ in "pq")
+        a, b = p + (q - p) * 0.4, p + (q - p) * 0.5
+        self.assertLess((final(a, b, dx=0) - final(a, b, False, dx=0)).abs().max().item() * 255, 0.01)
+
+    def test_film_grain_over_flat_areas_is_not_held(self):
+        # A pan over large flat areas, each picture with its own grain. One level of noise per pixel is about twice
+        # the grainiest source measured; from about 1.5 levels of grain that shares nothing between the pictures the
+        # structure score does read it as misfit.
+        coarse = torch.rand(1, 3, self.H // 64, self.W // 64 + 1) * 0.6 + 0.2
+        wide = coarse.repeat_interleave(64, 2).repeat_interleave(64, 3)[0]
+        a, b = wide[:, :, SHIFT:SHIFT + self.W], wide[:, :, :self.W]
+        a, b = (x + torch.randn(1, self.H, self.W) / 255 for x in (a, b))
+        self.assertEqual(held(a, b), 0)
+
+    def test_a_tilt_at_a_size_that_is_padded_holds_no_band_at_the_bottom(self):
+        # 200 rows pad to 256: seven of the bottom window's eighteen rows of cells are padding, where the warps
+        # of a tilt read two different repeated rows.
+        h = 200
+        tall = soft(h + 64, self.W)[:, :h + SHIFT]
+        self.assertEqual(held(tall[:, SHIFT:], tall[:, :h], dx=0, dy=SHIFT / 2), 0)
 
 
 if __name__ == "__main__":
