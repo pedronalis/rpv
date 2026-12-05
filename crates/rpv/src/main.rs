@@ -928,10 +928,15 @@ impl App {
         }
     }
     fn seek_by(&mut self, el: &ActiveEventLoop, delta: f64) {
-        let Some(clock) = self.playback.as_ref().map(|p| p.audio.clock()) else {
+        // Repeated arrows add up from the target still decoding, not from the old picture.
+        let Some(from) = self
+            .playback
+            .as_ref()
+            .map(|p| p.seeking().unwrap_or(p.audio.clock()))
+        else {
             return;
         };
-        self.seek_to(el, clock + delta);
+        self.seek_to(el, from + delta);
     }
     fn seek_to(&mut self, el: &ActiveEventLoop, time: f64) {
         self.selection_clock.reset();
@@ -940,7 +945,7 @@ impl App {
         self.info_panel = None;
         if let Some(p) = &mut self.playback {
             let time = time.max(0.0);
-            if let Err(e) = p.seek(time) {
+            if let Err(e) = p.seek_async(time) {
                 self.fail(el, e);
             } else {
                 eprintln!("rpv: busca={time:.3}");
@@ -954,7 +959,10 @@ impl App {
         self.selection_clock.reset();
         self.pace.reset();
         self.paused = !self.paused;
-        if let Some(media) = &mut self.playback {
+        // A seek in flight holds the clock until it lands, and then takes this state.
+        if let Some(media) = &mut self.playback
+            && media.seeking().is_none()
+        {
             media.audio.pause(self.paused);
         }
         eprintln!("rpv: pausa={}", self.paused);
@@ -2396,6 +2404,20 @@ impl App {
             };
             if let Err(e) = media.advance(select_at) {
                 return self.fail(el, e);
+            }
+            // A seek in flight put its first picture or its target on screen: pacing and
+            // in-between pictures start over from it; at the target the clock takes the
+            // window's pause state again.
+            if let Some(jump) = media.take_jump() {
+                self.selection_clock.reset();
+                self.pace.reset();
+                self.interp.reset();
+                gpu.video_pts = None;
+                // Pausing a running clock re-anchors it a latency back: only a change touches it.
+                let held = self.paused || self.preroll;
+                if jump == rpv::playback::Jump::Landed && media.audio.paused() != held {
+                    media.audio.pause(held);
+                }
             }
             decode_took = t0.elapsed();
             // Draws each source frame gets and the time between presents, for the network's
@@ -4152,7 +4174,9 @@ impl ApplicationHandler for App {
                 }
             }
         }
-        let woken = std::mem::take(&mut self.woken);
+        // A seek in flight draws its pictures as they arrive, paused or not.
+        let seeking = self.playback.as_ref().is_some_and(|p| p.seeking().is_some());
+        let woken = std::mem::take(&mut self.woken) || seeking;
         let now = Instant::now();
         let gpu_still = self.gpu.as_ref().is_some_and(|g| g.still);
         let pending_work = self.ui.notice_at(now).is_some()

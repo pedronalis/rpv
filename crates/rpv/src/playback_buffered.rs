@@ -37,6 +37,8 @@ const REST: Duration = Duration::from_millis(50);
 const PAUSED_REST: Duration = Duration::from_millis(100);
 /// A presenter with no frame asks at most this often, as a decoder that polled would.
 const STARVED: Duration = Duration::from_millis(5);
+/// The longest a seek decodes before the worker looks for a newer command.
+const SEEK_SLICE: Duration = Duration::from_millis(10);
 
 /// What the decoder sleeps on. Not the thread's park token: a software decoder parks its own thread
 /// on the same one while it waits for its workers, and would take the wake meant for the rest.
@@ -97,6 +99,8 @@ enum Output {
     End(u64, Option<Duration>),
     Tracks(u64, Option<u32>, Option<u32>),
     Reply(u64, Result<Snapshot>),
+    /// The first picture after a seek's reposition, sent once while it decodes to its target.
+    Preview(u64, Frame),
     Error(Error),
 }
 struct ReadyFrame {
@@ -170,6 +174,10 @@ pub struct Playback {
     cues_version: u64,
     cue_slot: Option<CueSlot>,
     generation: u64,
+    /// The target of the seek still decoding (`seek_async`).
+    seeking: Option<f64>,
+    /// What the seek in flight has shown since the window last asked.
+    jump: Option<Jump>,
     sidecar: Vec<crate::subtitle::Cue>,
     /// The `.srt` beside the video shows instead of any embedded track; on from the start
     /// when there is one.
@@ -211,6 +219,8 @@ impl Playback {
             cues: media.subtitle_cues.clone(),
             cues_version: media.cues_version,
             generation: 0,
+            seeking: None,
+            jump: None,
             cue_slot: None,
             sidecar_shown: !media.sidecar.is_empty(),
             sidecar: media.sidecar.clone(),
@@ -356,7 +366,20 @@ impl Playback {
                 self.subtitle_index = subtitle;
             }
             Output::Error(error) => return Err(error),
-            Output::Reply(_, _) => return Err(Error::Invalid("unexpected media reply".into())),
+            Output::Reply(generation, state) if generation == self.generation => {
+                if self.seeking.take().is_none() {
+                    return Err(Error::Invalid("unexpected media reply".into()));
+                }
+                self.apply(state?);
+                self.jump = Some(Jump::Landed);
+            }
+            Output::Preview(generation, frame)
+                if generation == self.generation && self.seeking.is_some() =>
+            {
+                self.current = Some(frame);
+                self.jump.get_or_insert(Jump::Preview);
+            }
+            // Replies and previews of a generation a newer command replaced.
             _ => (),
         }
         Ok(())
@@ -458,6 +481,8 @@ impl Playback {
     fn command(&mut self, command: Command) -> Result<()> {
         self.pending.clear();
         self.current = None;
+        // A seek this replaces never lands: the window still settles its clock and pacing.
+        self.jump = self.seeking.take().map(|_| Jump::Landed);
         self.generation = self.generation.wrapping_add(1);
         if let Some(media) = &mut self.direct {
             execute(media, command)?;
@@ -522,6 +547,39 @@ impl Playback {
     }
     pub fn seek(&mut self, time: f64) -> Result<()> {
         self.command(Command::Seek(time))
+    }
+    /// Seeks without waiting: the picture on screen stays until the seek's first picture, then
+    /// its target, arrive through `advance` (`take_jump` tells which). A newer seek or command
+    /// replaces it. Without the read-ahead worker it waits, as `seek`.
+    pub fn seek_async(&mut self, time: f64) -> Result<()> {
+        // As the worker clamps it, so arrows added to a pending target stay in the file.
+        let time = time
+            .max(0.0)
+            .min(self.duration.map_or(f64::MAX, |d| d.as_secs_f64()));
+        let Some(worker) = &self.worker else {
+            return self.seek(time);
+        };
+        worker
+            .commands
+            .as_ref()
+            .unwrap()
+            .send((self.generation.wrapping_add(1), Command::Seek(time)))
+            .map_err(|_| disconnected())?;
+        worker.wake();
+        self.generation = self.generation.wrapping_add(1);
+        self.pending.clear();
+        self.eof = false;
+        self.seeking = Some(time);
+        self.jump = None;
+        Ok(())
+    }
+    /// The target of the seek still decoding.
+    pub fn seeking(&self) -> Option<f64> {
+        self.seeking
+    }
+    /// What the seek in flight showed since the last call: its first picture, or its target.
+    pub fn take_jump(&mut self) -> Option<Jump> {
+        self.jump.take()
     }
     pub fn restore(&mut self, saved: &crate::controls::Position) -> Result<()> {
         self.command(Command::Restore(saved.clone()))
@@ -641,6 +699,38 @@ impl Playback {
         crate::subtitle::active(self.subtitle_cues(), time)
     }
 }
+/// A picture the window can show while the decoder keeps the original.
+fn preview_of(frame: &Frame) -> Frame {
+    match frame {
+        Frame::Gpu(f) => Frame::Gpu(f.clone()),
+        Frame::Cpu(f) => Frame::Cpu(
+            VideoFrame::new(VideoFrameParts {
+                pts: f.pts,
+                width: f.width,
+                height: f.height,
+                format: f.format,
+                color: f.color,
+                planes: f
+                    .planes
+                    .iter()
+                    .map(|p| Plane {
+                        stride: p.stride,
+                        data: p.data.clone(),
+                    })
+                    .collect(),
+            })
+            .with_metadata(f.metadata()),
+        ),
+    }
+}
+/// What a seek in flight put on screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Jump {
+    /// Its first picture, before the target.
+    Preview,
+    /// Its target: the clock may run again.
+    Landed,
+}
 fn disconnected() -> Error {
     Error::Invalid("media worker stopped".into())
 }
@@ -667,8 +757,10 @@ fn decode(
     let mut cues_version = None;
     let mut tracks = (media.audio_index, media.subtitle_index);
     let cue_slot: CueSlot = Arc::default();
+    // The seek decoding toward its target, a slice per turn: (target, received, preview sent).
+    let mut seeking: Option<(f64, std::time::Instant, bool)> = None;
     loop {
-        if ended || backpressure {
+        if seeking.is_none() && (ended || backpressure) {
             // A wake since the last look at the queues is kept: this returns at once.
             rest.sleep(if media.audio.paused() {
                 PAUSED_REST
@@ -682,8 +774,35 @@ fn decode(
             Err(mpsc::TryRecvError::Disconnected) => return,
         };
         if let Some((next, command)) = command {
+            if let Some((_, received, _)) = seeking.take() {
+                // A newer seek takes over the held clock; anything else gets it back.
+                if !matches!(command, Command::Seek(_)) {
+                    media.seek_end();
+                }
+                if let Some(stats) = media.seek_stats.take() {
+                    eprintln!(
+                        "{}",
+                        stats.cancelled_line(received, std::time::Instant::now())
+                    );
+                }
+            }
             generation = next;
             let received = std::time::Instant::now();
+            ended = false;
+            backpressure = false;
+            if let Command::Seek(time) = command {
+                match media.seek_begin(time) {
+                    Ok(time) => seeking = Some((time, received, false)),
+                    Err(error) => {
+                        media.seek_end();
+                        media.seek_stats = None;
+                        if output.send(Output::Reply(generation, Err(error))).is_err() {
+                            return;
+                        }
+                    }
+                }
+                continue;
+            }
             let state = execute(&mut media, command).map(|()| Snapshot::take(&mut media));
             // Every command that repositions (seek, restore, track change) logs its seek once.
             if let (Some(stats), true) = (media.seek_stats.take(), state.is_ok()) {
@@ -694,8 +813,35 @@ fn decode(
             if output.send(Output::Reply(generation, state)).is_err() {
                 return;
             }
-            ended = false;
-            backpressure = false;
+            continue;
+        }
+        if let Some((time, received, previewed)) = &mut seeking {
+            let step = media.seek_step(*time, SEEK_SLICE);
+            if matches!(step, Ok(false)) {
+                // Moved out, the landing picture would change: the window gets a copy.
+                if !*previewed && let Some(frame) = media.current.as_ref() {
+                    *previewed = true;
+                    if output
+                        .send(Output::Preview(generation, preview_of(frame)))
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                continue;
+            }
+            let received = *received;
+            seeking = None;
+            media.seek_end();
+            let state = step.map(|_| Snapshot::take(&mut media));
+            if let (Some(stats), true) = (media.seek_stats.take(), state.is_ok()) {
+                eprintln!("{}", stats.line(received, std::time::Instant::now()));
+            }
+            cues_version = Some(media.cues_version);
+            tracks = (media.audio_index, media.subtitle_index);
+            if output.send(Output::Reply(generation, state)).is_err() {
+                return;
+            }
             continue;
         }
         if let Err(error) = media.fill_one() {

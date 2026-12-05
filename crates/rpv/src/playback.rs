@@ -13,7 +13,7 @@ mod video;
 use video::Video;
 #[path = "playback_buffered.rs"]
 mod buffered;
-pub use buffered::Playback;
+pub use buffered::{Jump, Playback};
 
 /// The container format of `path` (for example "Matroska"), when the player recognizes it.
 pub fn container_name(path: &Path) -> Option<&'static str> {
@@ -313,6 +313,8 @@ pub(super) struct Decoder {
     disable_seek_skip: bool,
     /// The last seek, until the worker logs it.
     seek_stats: Option<SeekStats>,
+    /// The pause state a seek in progress gives back at its end.
+    seek_paused: Option<bool>,
     pub subtitle_index: Option<u32>,
     pub subtitles_visible: bool,
     discard_audio_before: Option<f64>,
@@ -427,6 +429,7 @@ impl Decoder {
             #[cfg(test)]
             disable_seek_skip: false,
             seek_stats: None,
+            seek_paused: None,
         })
     }
     /// Starts `cadence-dedup` on the software decoder, before the first picture.
@@ -459,6 +462,17 @@ impl Decoder {
         self.pump(self.audio.clock(), false, 1)
     }
     fn pump(&mut self, time: f64, present: bool, limit: usize) -> Result<()> {
+        self.pump_for(time, present, limit, None).map(drop)
+    }
+    /// `pump` that also returns, false, at `until` once it has read a packet; true when done.
+    fn pump_for(
+        &mut self,
+        time: f64,
+        present: bool,
+        limit: usize,
+        until: Option<Instant>,
+    ) -> Result<bool> {
+        let mut read = false;
         if self.still_due {
             self.still_due = false;
             self.pending
@@ -511,8 +525,12 @@ impl Decoder {
                         .back()
                         .is_some_and(|f| seconds(f.pts(), self.time_base) > time + 0.25)
             {
-                return Ok(());
+                return Ok(true);
             }
+            if read && until.is_some_and(|until| Instant::now() >= until) {
+                return Ok(false);
+            }
+            read = true;
             match self.demux.read_packet()? {
                 Some(packet) if self.prepare_video_packet(&packet)? => {
                     let video = self.video.as_mut().unwrap();
@@ -756,13 +774,35 @@ impl SeekStats {
             self.discarded
         )
     }
+    /// A seek a newer command replaced before it landed.
+    fn cancelled_line(&self, received: Instant, at: Instant) -> String {
+        format!(
+            "rpv: busca={:.3} cancelada={:.1}",
+            self.time,
+            at.saturating_duration_since(received).as_secs_f64() * 1000.0
+        )
+    }
 }
 
 impl Decoder {
     pub fn seek(&mut self, time: f64) -> Result<()> {
+        let time = self.seek_begin(time)?;
+        let ready = self.advance(time);
+        self.seek_end();
+        ready
+    }
+    /// Repositions at the keyframe before `time` and holds the clock there; returns the target,
+    /// clamped to the file. `seek_step` then decodes up to it and `seek_end` closes the seek.
+    pub(crate) fn seek_begin(&mut self, time: f64) -> Result<f64> {
         let time = time
             .max(0.0)
             .min(self.duration().map_or(f64::MAX, |d| d.as_secs_f64()));
+        // A seek this one replaces keeps holding the clock: its pause state carries over, so
+        // the output never resumes at the abandoned position in between.
+        let held = self.seek_paused;
+        if let Some(video) = self.video.as_mut() {
+            video.set_seek_discard_before(None);
+        }
         self.seek_stats = None;
         self.demux
             .seek(Duration::from_secs_f64(time), SeekMode::Keyframe)?;
@@ -802,7 +842,7 @@ impl Decoder {
         }
         self.discard_audio_before = Some(time);
         // Decoding from a far keyframe takes seconds: the clock starts when the target is ready.
-        let paused = self.audio.paused();
+        self.seek_paused = Some(held.unwrap_or(self.audio.paused()));
         self.audio.pause(true);
         self.audio.reset(time);
         #[cfg(test)]
@@ -814,7 +854,18 @@ impl Decoder {
                 video.set_seek_discard_before(Some(time - 0.25));
             }
         }
-        let ready = self.advance(time);
+        Ok(time)
+    }
+    /// Decodes toward the target for about `slice`, at least one packet; true once it is there.
+    /// Steps until true give the same picture and state as `advance(time)` in one call.
+    pub(crate) fn seek_step(&mut self, time: f64, slice: Duration) -> Result<bool> {
+        self.pump_for(time, true, 16, Some(Instant::now() + slice))
+    }
+    /// Ends the seek begun last, landed or not: the discard stops and the pause state returns.
+    pub(crate) fn seek_end(&mut self) {
+        let Some(paused) = self.seek_paused.take() else {
+            return;
+        };
         if let Some(video) = self.video.as_mut() {
             video.set_seek_discard_before(None);
             if let Some(stats) = &mut self.seek_stats {
@@ -822,7 +873,6 @@ impl Decoder {
             }
         }
         self.audio.pause(paused);
-        ready
     }
 }
 
@@ -955,6 +1005,53 @@ mod seek_parity_tests {
                 let b = snapshot(full.current.as_ref().unwrap());
                 assert_eq!(a.0, b.0, "{rel} at {t}s PTS mismatch");
                 assert_eq!(a.1, b.1, "{rel} at {t}s pixel mismatch");
+            }
+        }
+    }
+
+    #[test]
+    fn a_seek_replacing_one_in_flight_keeps_the_clock_held_and_restores_the_first_state() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-data/controls.mkv");
+        let mut media = Decoder::open(&path).unwrap();
+        media.audio.pause(false);
+        let first = media.seek_begin(55.0).unwrap();
+        media.seek_step(first, Duration::ZERO).unwrap();
+        let second = media.seek_begin(15.0).unwrap();
+        assert!(media.audio.paused(), "the replaced seek let the clock run");
+        while !media.seek_step(second, Duration::ZERO).unwrap() {}
+        media.seek_end();
+        assert!(!media.audio.paused());
+    }
+
+    #[test]
+    fn a_seek_in_one_packet_slices_lands_where_one_call_does() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-data/controls.mkv");
+        let mut whole = Decoder::open(&path).unwrap();
+        let mut sliced = Decoder::open(&path).unwrap();
+        for paused in [false, true] {
+            whole.audio.pause(paused);
+            sliced.audio.pause(paused);
+            for t in [15.0, 55.0, 100.0] {
+                whole.seek(t).unwrap();
+                let target = sliced.seek_begin(t).unwrap();
+                assert!(sliced.audio.paused());
+                let mut slices = 1;
+                while !sliced.seek_step(target, Duration::ZERO).unwrap() {
+                    slices += 1;
+                }
+                sliced.seek_end();
+                assert!(slices > 10, "at {t}s the seek took {slices} slices");
+                assert_eq!(sliced.audio.paused(), paused);
+                assert_eq!(
+                    snapshot(whole.current.as_ref().unwrap()),
+                    snapshot(sliced.current.as_ref().unwrap()),
+                    "at {t}s"
+                );
+                let pts = |d: &Decoder| d.pending.iter().map(Frame::pts).collect::<Vec<_>>();
+                assert_eq!(pts(&whole), pts(&sliced), "at {t}s");
+                if paused {
+                    assert_eq!(whole.audio.clock(), sliced.audio.clock());
+                }
             }
         }
     }
