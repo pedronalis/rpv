@@ -1027,15 +1027,15 @@ impl Decoder {
         })
     }
 
-    /// Sets the number of pictures decoded concurrently: 1 to 4, or 0 for
+    /// Sets the number of pictures decoded concurrently: 1 to 8, or 0 for
     /// automatic (the available parallelism, at most 4). The output is
     /// identical for every count. Takes effect for the following calls;
     /// only an invalid count fails, and then nothing changes.
     pub fn set_threads(&mut self, threads: usize) -> Result<()> {
         let threads = match threads {
             0 => std::thread::available_parallelism().map_or(1, |n| n.get().min(4)),
-            1..=4 => threads,
-            _ => return Err(unsupported("thread count above 4")),
+            1..=8 => threads,
+            _ => return Err(unsupported("thread count above 8")),
         };
         if threads == 1 {
             // Pending pictures must not wait for a replay that the
@@ -2092,6 +2092,7 @@ mod tests {
         let single = run(1);
         assert!(single >= 2);
         assert_eq!(run(4), single);
+        assert_eq!(run(8), single);
     }
 
     /// Errors found before a flush belong to the data before it: after a
@@ -2129,6 +2130,7 @@ mod tests {
             results
         };
         assert_eq!(run(4), run(1));
+        assert_eq!(run(8), run(1));
     }
 
     /// Two pictures that fail on workers before either failure is seen:
@@ -2219,6 +2221,7 @@ mod tests {
             frames
         };
         assert_eq!(run(4), run(1));
+        assert_eq!(run(8), run(1));
     }
 
     /// `flush` discards the frames held for pictures still decoding (one

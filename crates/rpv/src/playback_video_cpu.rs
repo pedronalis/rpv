@@ -11,6 +11,8 @@ trait Native: VideoDecoder {
     fn error_delay(&self) -> usize {
         0
     }
+    /// A seek is decoding toward its target, whose pictures nobody watches being made.
+    fn set_seeking(&mut self, _seeking: bool) {}
 }
 impl Native for rpv_vp8::Decoder {}
 impl Native for rpv_theora::Decoder {}
@@ -28,10 +30,16 @@ impl Native for rpv_h264sw::Decoder {
         rpv_h264sw::Decoder::finish(self)
     }
     /// Picture k is decoded when packet k+1 starts it; its worker is joined
-    /// at the latest when the picture `H264_THREADS` later spawns (packet
-    /// k+1+threads), and the failure surfaces on the next send.
+    /// at the latest when the picture `threads` later spawns (packet
+    /// k+1+threads), and the failure surfaces on the next send; a seek runs
+    /// the most threads.
     fn error_delay(&self) -> usize {
-        H264_THREADS + 2
+        H264_SEEK_THREADS + 2
+    }
+    fn set_seeking(&mut self, seeking: bool) {
+        let threads = if seeking { H264_SEEK_THREADS } else { H264_THREADS };
+        // Both counts are in range, the only failure `set_threads` has.
+        let _ = self.set_threads(threads);
     }
 }
 impl Native for rpv_vc1::Decoder {
@@ -161,6 +169,9 @@ const HEVC_THREADS: usize = 4;
 /// Frame threads of `rpv-h264sw`: the Hi10p real-time acceptance (77 fps on
 /// a 1440x1080 episode) was measured with 4; the output equals one thread.
 const H264_THREADS: usize = 4;
+/// While a seek decodes toward its target: a Hi10 jump landed in 330-538 ms
+/// instead of 539-687 ms with 8 (05/12), and playback keeps 4.
+const H264_SEEK_THREADS: usize = 8;
 
 enum Inner {
     Native(Box<dyn Native>),
@@ -319,6 +330,11 @@ impl Software {
             Inner::Bridge(d) => d.finish(),
             #[cfg(test)]
             Inner::Oracle(d) => d.finish(),
+        }
+    }
+    pub fn set_seeking(&mut self, seeking: bool) {
+        if let Inner::Native(d) = &mut self.inner {
+            d.set_seeking(seeking);
         }
     }
     pub fn flush(&mut self) {

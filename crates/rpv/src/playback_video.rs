@@ -454,6 +454,12 @@ impl Video {
     pub(super) fn set_seek_discard_before(&mut self, cutoff: Option<f64>) {
         self.seek_discard_before = cutoff;
     }
+    /// Decoders that can spend more threads on a seek's way to its target do so until it ends.
+    pub(super) fn set_seeking(&mut self, seeking: bool) {
+        if let Decoder::Cpu(d) = &mut self.inner {
+            d.set_seeking(seeking);
+        }
+    }
     /// (delivered, discarded) since the last call.
     pub(super) fn take_packet_counts(&mut self) -> (usize, usize) {
         std::mem::take(&mut self.packet_counts)
