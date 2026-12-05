@@ -1010,6 +1010,9 @@ fn picture(got: &[f32], want: &[f32], pixels: usize) -> (f64, f64, f64, bool) {
 /// pass, the fit, hold and final passes alone on the stored inputs; with `--cache`, the pairs (a, b), (b, a) on one runner
 /// against a fresh runner's (b, a).
 fn rife_equal(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
+    if !rpv_nn::rife_hold() {
+        return Err("rife-equal compares the chain with the hold on: unset RPV_RIFE_HOLD".into());
+    }
     let manifest = std::path::PathBuf::from(option(args, "--manifest")?);
     let vdir = std::path::PathBuf::from(option(args, "--vectors")?);
     let index: Value = serde_json::from_slice(&std::fs::read(vdir.join("index.json"))?)?;
@@ -1234,6 +1237,7 @@ fn rife_equal(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
 /// the pair, writes the invented picture (`(3, h, w)` floats), with `--dump-maps` the fit and hold passes'
 /// outputs (`(16, ph / 8, pw / 8)` then `(2, ph / 32, pw / 32)` floats) and, with `--report`, the per-step medians of `W` warm-up and `R`
 /// measured runs of every step (cache in use: one colour pass and one head per pair).
+/// `RPV_RIFE_HOLD=0` in the environment runs it without the hold pass (the hold map is then written as zeros).
 fn rife_pair(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
     let manifest = std::path::PathBuf::from(option(args, "--manifest")?);
     let [w, h] = size_arg(option(args, "--size")?)?;
@@ -1249,6 +1253,12 @@ fn rife_pair(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
         (src.1, u64::from(w * h) * 16),
     )?;
     let shape = [3, h as usize, w as usize];
+    if !r.hold() {
+        // Texels that would hold the whole picture: an off run that still read them shows picture k everywhere.
+        let (buffer, len) = r.buffer("hold").ok_or("buffer")?;
+        let ones: Vec<u8> = std::iter::repeat_n(1f32.to_le_bytes(), len as usize / 4).flatten().collect();
+        upload(&*owner, q, f, buffer, &ones)?;
+    }
     for (i, input) in ["--input0", "--input1"].iter().enumerate() {
         let picture = floats(std::path::Path::new(option(args, input)?))?;
         if picture.len() != 3 * (w * h) as usize {
@@ -1274,7 +1284,10 @@ fn rife_pair(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
         let mut out = Vec::new();
         for (name, shape) in [("fit", [16, ph / 8, pw / 8]), ("hold", [2, ph / 32, pw / 32])] {
             let (buffer, len) = r.buffer(name).ok_or("buffer")?;
-            out.extend(from_quads(&download(&*owner, q, f, buffer, len)?, shape, false));
+            let map = from_quads(&download(&*owner, q, f, buffer, len)?, shape, false);
+            // With the hold off nothing is held: the map says so, whatever the unused texels contain.
+            let used = name != "hold" || r.hold();
+            out.extend(map.iter().map(|&x| if used { x } else { 0.0 }));
         }
         std::fs::write(
             path,

@@ -290,8 +290,9 @@ def spline(T, cell, H, W):
     return (r[:, iy[0]] * wy[0][:, None] + r[:, iy[1]] * wy[1][:, None]) + r[:, iy[2]] * wy[2][:, None]
 
 
-def final(bun, pics, rgb, tmps, H, W, guard=True, maps=None):
-    """maps: the fit and hold passes' outputs (computed here when not given)."""
+def final(bun, pics, rgb, tmps, H, W, guard=True, maps=None, hold_on=True):
+    """maps: the fit and hold passes' outputs (computed here when not given). hold_on False: the engine's
+    RPV_RIFE_HOLD=0, the hold pass does not run and its map is never read."""
     dev = pics[0].device
     x = torch.arange(W, device=dev, dtype=F32).view(1, -1).expand(H, W)
     y = torch.arange(H, device=dev, dtype=F32).view(-1, 1).expand(H, W)
@@ -305,7 +306,6 @@ def final(bun, pics, rgb, tmps, H, W, guard=True, maps=None):
     out = w0 * m + w1 * (1 - m)
     if guard:
         fm = maps[0] if maps else fit(bun, pics, rgb, tmps, H, W)
-        hm = maps[1] if maps else hold(fm, H, W)
         a, b = rgb[0][:, :H, :W], rgb[1][:, :H, :W]
         la, lb = torch.round(a.clamp(0, 1) * 255), torch.round(b.clamp(0, 1) * 255)
         d = (la - lb).abs().amax(0)
@@ -328,9 +328,10 @@ def final(bun, pics, rgb, tmps, H, W, guard=True, maps=None):
         fr = ((n - 6) / 12).clamp(0, 1) * lock
         out = out * (1 - fr) + 0.5 * (a + b) * fr
         # Picture k as it is where the two warps do not fit each other.
-        hs = spline(hm, 32, H, W)
-        h = torch.maximum(((hs[0] - 0.34) * 10).clamp(0, 1), ((hs[1] - 0.32) * 8).clamp(0, 1))
-        out = out * (1 - h) + a * h
+        if hold_on:
+            hs = spline(maps[1] if maps else hold(fm, H, W), 32, H, W)
+            h = torch.maximum(((hs[0] - 0.34) * 10).clamp(0, 1), ((hs[1] - 0.32) * 8).clamp(0, 1))
+            out = out * (1 - h) + a * h
     return out
 
 

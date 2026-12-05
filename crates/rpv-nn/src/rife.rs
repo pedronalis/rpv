@@ -30,7 +30,23 @@ static PASSES: [&[u8]; 9] = [
 ];
 const BINDINGS: u32 = 12;
 /// Picture width and height, padded width and height, `zero`.
-const PUSH_BYTES: usize = 20;
+const PUSH_BYTES: usize = 24;
+/// Whether the final pass shows picture k where the two warps disagree (the hold pass, fix B). Off leaves the
+/// letter lock of the fit pass as it is.
+const RIFE_HOLD: bool = true;
+
+/// [`RIFE_HOLD`], or `RPV_RIFE_HOLD` (`0` off, `1` on) read once per process, for A/B runs of one build.
+pub fn rife_hold() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_hold(std::env::var("RPV_RIFE_HOLD").ok().as_deref()))
+}
+pub(crate) fn parse_hold(v: Option<&str>) -> bool {
+    match v.map(str::trim) {
+        Some("0") => false,
+        Some("1") => true,
+        _ => RIFE_HOLD,
+    }
+}
 /// Indices into `Rife::buffers`: RGB of the two slots, head features of the two slots, the output, the five
 /// blocks' pass parameters.
 const RGB: usize = 0;
@@ -343,7 +359,7 @@ pub(crate) enum Step {
 
 /// The steps for a head of `head` steps and blocks of `blocks` steps, and how many of them a pushed picture alone
 /// runs (colour, head, features); the rest is the pair.
-pub(crate) fn step_list(head: usize, blocks: [usize; 5]) -> (Vec<Step>, usize) {
+pub(crate) fn step_list(head: usize, blocks: [usize; 5], hold: bool) -> (Vec<Step>, usize) {
     let mut v = vec![Step::Pass(0)];
     v.extend((0..head).map(Step::Head));
     v.push(Step::Features);
@@ -352,7 +368,11 @@ pub(crate) fn step_list(head: usize, blocks: [usize; 5]) -> (Vec<Step>, usize) {
         v.push(Step::Pass(1 + i));
         v.extend((0..n).map(|k| Step::Block(i, k)));
     }
-    v.extend([Step::Pass(7), Step::Pass(8), Step::Pass(6)]);
+    v.push(Step::Pass(7));
+    if hold {
+        v.push(Step::Pass(8));
+    }
+    v.push(Step::Pass(6));
     (v, push)
 }
 
@@ -461,12 +481,13 @@ impl Rife {
             }
             blocks.push(plan);
         }
-        let mut words = [w, h, pw, ph, 0].into_iter().flat_map(|x| x.to_le_bytes());
+        let hold = rife_hold();
+        let mut words = [w, h, pw, ph, 0, u32::from(hold)].into_iter().flat_map(|x| x.to_le_bytes());
         let (head_steps, block_steps) = (
             head.steps(),
             blocks.iter().map(Plan::steps).collect::<Vec<_>>(),
         );
-        let (steps, push_steps) = step_list(head_steps, block_steps.try_into().unwrap());
+        let (steps, push_steps) = step_list(head_steps, block_steps.try_into().unwrap(), hold);
         let g = |a: u32, b: u32| [a.div_ceil(8), b.div_ceil(8), 1];
         let mut r = Rife {
             owner: owner.clone(),
@@ -691,6 +712,11 @@ impl Rife {
 
     pub fn steps(&self) -> usize {
         self.steps.len()
+    }
+
+    /// Whether this runner runs the hold pass ([`rife_hold`] when it was made).
+    pub fn hold(&self) -> bool {
+        self.steps.contains(&Step::Pass(8))
     }
 
     /// A name per step: colour, head.N, features, inputI, blockI.N, fit, hold, final.

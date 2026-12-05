@@ -194,7 +194,8 @@ blend is right there, also through a fade); `p` = the pixel's stroke weight from
 `p` (0 outside the picture); `fr = clamp((n - 6) / 12, 0, 1) lock`, `out = out (1 - fr) + 0.5 (rgb_k + rgb_{k+1}) fr` (the blend, not picture k:
 the background between the strokes has light that may move, and picture k there is a halo around every letter);
 `h = max(clamp(10 (Fa - 0.34), 0, 1), clamp(8 (Fr - 0.32), 0, 1))`;
-`out = out (1 - h) + rgb_k h`. The spline of a plane with one value per `c` pixels: `u = (x + 0.5) / c - 0.5`,
+`out = out (1 - h) + rgb_k h` (with the hold switched off, `RPV_RIFE_HOLD=0`, the hold pass does not run and `h = 0`).
+The spline of a plane with one value per `c` pixels: `u = (x + 0.5) / c - 0.5`,
 `i = floor(u + 0.5)`, `t = u - i`, weights `(0.5 - t)^2 / 2, 0.75 - t^2, (0.5 + t)^2 / 2` on cells `i - 1, i,
 i + 1` (the last cells that overlap the W x H picture repeated; cells wholly in the padding are never read),
 added left to right; rows first, then columns.

@@ -106,6 +106,18 @@ class BadFitHold(unittest.TestCase):
         self.assertTrue(torch.equal(out[:, :, :128], a[:, :, :128]))
         self.assertTrue(torch.equal(out[:, :, 416:], blend[:, :, 416:]))
 
+    def test_with_the_hold_off_the_hold_map_is_never_read(self):
+        a = soft(self.H, self.W)
+        b = a.clone()
+        b[:, :, :256] = torch.rand(3, self.H // 4, 64).repeat_interleave(4, 1).repeat_interleave(4, 2)
+        bun, tmps = flow_of(0, self.H, self.W)
+        fm = R.fit(bun, [a, b], [a, b], tmps, self.H, self.W)
+        # No hold map at all: reading it raises.
+        off = R.final(bun, [a, b], [a, b], tmps, self.H, self.W, maps=(fm, None), hold_on=False)
+        on = final(a, b, dx=0)
+        self.assertGreater((off - a)[:, :, :128].abs().mean().item() * 255, 20, "nothing is held")
+        self.assertTrue(torch.equal(off[:, :, 416:], on[:, :, 416:]), "the rest of the pass is the same")
+
     # The colour score reads light that changes over part of the frame as misfit. Leaving out cells whose warps
     # share their texture passes this and releases the glowing grass of the bench's scene 5 (ghost ratio 0.06 to
     # 0.35): the cells carry nothing that tells the two apart.

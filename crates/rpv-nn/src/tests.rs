@@ -1738,7 +1738,7 @@ fn rife_manifest_rules() {
 #[test]
 fn rife_steps_and_picture_cache() {
     use super::rife::{Cache, Counters, Step, step_list};
-    let (steps, push) = step_list(3, [2, 1, 1, 1, 4]);
+    let (steps, push) = step_list(3, [2, 1, 1, 1, 4], true);
     assert_eq!(push, 5);
     assert_eq!(
         steps[..push],
@@ -1833,7 +1833,7 @@ fn record(
 #[test]
 fn rife_pair_steps_are_refused_after_open_reset_and_cut() {
     use super::rife::{Cache, step_list};
-    let (steps, push) = step_list(3, [2, 1, 1, 1, 4]);
+    let (steps, push) = step_list(3, [2, 1, 1, 1, 4], true);
     let n = steps.len();
     let mut c = Cache::default();
     // Before any push: nothing is admitted.
@@ -1870,7 +1870,7 @@ fn rife_pair_steps_are_refused_after_open_reset_and_cut() {
 #[test]
 fn rife_a_picture_pairs_only_once_its_submit_is_confirmed() {
     use super::rife::{Cache, Stored, step_list};
-    let (steps, push) = step_list(3, [2, 1, 1, 1, 4]);
+    let (steps, push) = step_list(3, [2, 1, 1, 1, 4], true);
     let n = steps.len();
     let stored = |c: &mut Cache| {
         c.push(false);
@@ -1919,7 +1919,7 @@ fn rife_a_picture_pairs_only_once_its_submit_is_confirmed() {
 #[test]
 fn rife_ranges_that_skip_or_go_back_are_refused() {
     use super::rife::{Cache, step_list};
-    let (steps, push) = step_list(3, [2, 1, 1, 1, 4]);
+    let (steps, push) = step_list(3, [2, 1, 1, 1, 4], true);
     let n = steps.len();
     let mut c = Cache::default();
     c.push(false);
@@ -2068,4 +2068,23 @@ fn rife_bundle_manifest_parses_with_the_vectors_sha() {
         parts.iter().map(|p| p.params.len()).collect::<Vec<_>>(),
         [0, 32, 56, 56, 56, 56]
     );
+}
+
+#[test]
+fn the_hold_switch_drops_the_hold_pass_and_nothing_else() {
+    use super::rife::{Step, parse_hold, step_list};
+    let (on, push) = step_list(3, [2, 1, 1, 1, 4], true);
+    let (off, push_off) = step_list(3, [2, 1, 1, 1, 4], false);
+    assert_eq!(push, push_off);
+    assert_eq!(on.iter().filter(|s| **s != Step::Pass(8)).collect::<Vec<_>>(), off.iter().collect::<Vec<_>>());
+    assert_eq!(on.len(), off.len() + 1);
+    assert_eq!(off[off.len() - 2..], [Step::Pass(7), Step::Pass(6)]);
+    assert!(parse_hold(None) && parse_hold(Some(" 1 ")) && !parse_hold(Some("0")));
+    for bad in ["", "x", "2", "off"] {
+        assert!(parse_hold(Some(bad)), "{bad:?}");
+    }
+    // The final pass reads the hold texels in one place, under the switch.
+    let wgsl = super::rife_wgsl::final_wgsl();
+    assert_eq!(wgsl.matches("holds(px, py)").count(), 1);
+    assert!(wgsl.contains("if (p.hold != 0u) { hs = holds(px, py); }"));
 }

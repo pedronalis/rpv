@@ -36,7 +36,7 @@ pub fn kinds(i: usize) -> &'static [&'static str] {
     if i == 0 { &KINDS0 } else { &KINDS }
 }
 
-const HEADER: &str = "struct P { w: u32, h: u32, pw: u32, ph: u32, zero: u32 }
+const HEADER: &str = "struct P { w: u32, h: u32, pw: u32, ph: u32, zero: u32, hold: u32 }
 var<immediate> p: P;
 fn nc(x: f32) -> f32 { return bitcast<f32>(bitcast<u32>(x) ^ p.zero); }
 fn nc4(x: vec4<f32>) -> vec4<f32> { return bitcast<vec4<f32>>(bitcast<vec4<u32>>(x) ^ vec4<u32>(p.zero)); }
@@ -626,7 +626,9 @@ let b = pic1(id.x, id.y);
 o = nc4(rife * (1.0 - wg)) + nc4((0.5 * (a + b)) * wg);
 }
 let eq = cells(px, py);
-let hs = holds(px, py);
+// Off (`p.hold` 0, `rife::rife_hold`): the hold pass did not run and its texels are never read.
+var hs = vec2<f32>(0.0);
+if (p.hold != 0u) { hs = holds(px, py); }
 let lock = nc(nc(clamp((eq.x - 1.0) * 0.5, 0.0, 1.0) * clamp(eq.y * 0.25, 0.0, 1.0))
   * clamp(8.0 * mv - 0.5, 0.0, 1.0));
 if (lock > 0.0) {
