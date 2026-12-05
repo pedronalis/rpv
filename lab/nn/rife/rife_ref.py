@@ -179,8 +179,113 @@ def block_input(i, bun, vals, quantise=True):
     return torch.stack(out)
 
 
-# ---- final pass
-def final(bun, pics, rgb, tmps, H, W, guard=True):
+# ---- fit and hold passes, final pass
+def structure(rgb, H, W):
+    """Per pixel of the W x H pictures: 8-bit levels of the two, matched strong structure `e` and its balance `q`
+    against unmatched structure (FORMAT, "Fit pass")."""
+    a, b = rgb[0][:, :H, :W], rgb[1][:, :H, :W]
+    la, lb = torch.round(a.clamp(0, 1) * 255), torch.round(b.clamp(0, 1) * 255)
+    ones = torch.ones(1, 1, 5, 5, dtype=F32, device=a.device)
+    hp = []
+    for lv in (la, lb):
+        g = (lv[0] + 2 * lv[1] + lv[2])[None, None]
+        hp.append((25 * g - F.conv2d(F.pad(g, (2, 2, 2, 2), mode="replicate"), ones))[0, 0])
+    s = torch.minimum(hp[0].abs(), hp[1].abs()) * (hp[0] * hp[1] > 0)
+    ev = ((s - 400) / 512).clamp(0, 1) * (1 - (((hp[0] - hp[1]).abs() - 0.25 * s - 400) / 512).clamp(0, 1))
+    ev = (256 * ev).floor() / 256
+    bal = 2 * ev - ((torch.maximum(hp[0].abs(), hp[1].abs()) - 400) / 512).clamp(0, 1)
+    return la, lb, ev, bal
+
+
+STROKE = 2.0  # stroke weight per unit of `e`
+
+
+def strokes(fm, H, W):
+    """The fit pass's per-pixel stroke weights (0..3) at the W x H pixels."""
+    _, ch, cw = fm.shape
+    r = fm[8:16].permute(1, 0, 2).reshape(ch * 8, cw)[:H].long()
+    x = torch.arange(W, device=fm.device)
+    return ((r[:, x // 8] >> (2 * (x % 8))) & 3).to(F32)
+
+
+def seq_sum(v):
+    """Sum over the last axis in index order (the passes add one term at a time)."""
+    acc = v[..., 0]
+    for k in range(1, v.shape[-1]):
+        acc = acc + v[..., k]
+    return acc
+
+
+def fit(bun, pics, rgb, tmps, H, W):
+    """Fit pass: one cell per 8x8 pixels of the padded size, (16, ph / 8, pw / 8): the mean of w0 - w1 in levels
+    per channel, the mean of 4 m (1 - m), the summed deviation of w0 - w1 from that mean, the summed deviation of
+    the warps' gray from its mean (16 points, every second pixel), the cell's sums of `e` and `q`, then the cell's
+    eight rows of per-pixel stroke weights (0..3, two bits a pixel, the left pixel lowest)."""
+    dev = pics[0].device
+    ph, pw = pics[0].shape[-2:]
+    x = torch.arange(0, pw, 2, device=dev, dtype=F32).view(1, -1).expand(ph // 2, pw // 2)
+    y = torch.arange(0, ph, 2, device=dev, dtype=F32).view(-1, 1).expand(ph // 2, pw // 2)
+    fl = 0
+    for j, t in enumerate(tmps):
+        fl = fl + up(t[0:4], bun.scales[j], x, y) * bun.scales[j]
+    mask = up(tmps[4][4:5], bun.scales[4], x, y)[0]
+    w0 = bil(pics[0], x + fl[0], y + fl[1])
+    w1 = bil(pics[1], x + fl[2], y + fl[3])
+    m = 1 / (1 + torch.exp(-mask))
+    s = w0 + w1
+
+    def cells(v, k):
+        return v.reshape(*v.shape[:-2], ph // 8, k, pw // 8, k).transpose(-2, -3).reshape(*v.shape[:-2], ph // 8, pw // 8, k * k)
+    d = cells(torch.cat([(w0 - w1) * 255, ((4 * m) * (1 - m))[None]]), 4)
+    g = cells(((s[0] + s[1]) + s[2]) * 255, 4)
+    mean, gm = seq_sum(d) * 0.0625, seq_sum(g) * 0.0625
+    e = (d[:3] - mean[:3, ..., None]).abs()
+    _, _, ev, bal = structure(rgb, H, W)
+    pad = lambda v: F.pad(v, (0, pw - W, 0, ph - H))
+    # Which pixels of a locked region are the static structure itself: the lock replaces those, never the
+    # background between them (its light may move).
+    st = cells(pad(torch.floor(torch.clamp(STROKE * ev, max=1) * 3 + 0.5)), 8).reshape(ph // 8, pw // 8, 8, 8)
+    rows = (st * (4.0 ** torch.arange(8, device=dev, dtype=F32))).sum(-1).permute(2, 0, 1)
+    return torch.cat([mean, torch.stack([seq_sum((e[0] + e[1]) + e[2]), seq_sum((g - gm[..., None]).abs()),
+                                         cells(pad(ev), 8).sum(-1), cells(pad(bal), 8).sum(-1)]), rows])
+
+
+def hold(fm):
+    """Hold pass: one texel per 4x4 cells, (2, ph / 32, pw / 32): the share of the 32x32 cells around it (those
+    inside the grid) whose warps differ by much more than the frame does, and the share whose warps differ in
+    structure."""
+    _, ch, cw = fm.shape
+    mu = seq_sum(fm[0:3, 2::4, 2::4].reshape(3, -1)) / (ch // 4 * (cw // 4))
+    e = (fm[0:3] - mu[:, None, None]).abs()
+    sa = (((fm[3] * ((e[0] + e[1]) + e[2])) - 18) * 0.0625).clamp(0, 1)
+    sr = (5 * fm[4] / (fm[5] + 192) - 1).clamp(0, 1)
+    # A warp that leaves the picture misfits along that edge: cells outside the grid are left out, not repeated.
+    st = F.pad(torch.stack([sa, sr, torch.ones_like(sa)]), (14, 17, 14, 17))
+    rows = 0
+    for dx in range(32):
+        rows = rows + st[:, :, dx:dx + cw:4]
+    acc = 0
+    for dy in range(32):
+        acc = acc + rows[:, dy:dy + ch:4]
+    return acc[:2] / acc[2]
+
+
+def spline(T, cell, H, W):
+    """Quadratic B-spline of T (C, h, w), one value per `cell` pixels, at the W x H pixels; rows first, edge cells
+    repeated."""
+    def axis(n_px, n):
+        u = (torch.arange(n_px, device=T.device, dtype=F32) + 0.5) * (1 / cell) - 0.5
+        c = torch.floor(u + 0.5)
+        t = u - c
+        return ([(c.long() + o).clamp(0, n - 1) for o in (-1, 0, 1)],
+                [(0.5 - t) * (0.5 - t) * 0.5, 0.75 - t * t, (0.5 + t) * (0.5 + t) * 0.5])
+    (iy, wy), (ix, wx) = axis(H, T.shape[1]), axis(W, T.shape[2])
+    r = (T[:, :, ix[0]] * wx[0] + T[:, :, ix[1]] * wx[1]) + T[:, :, ix[2]] * wx[2]
+    return (r[:, iy[0]] * wy[0][:, None] + r[:, iy[1]] * wy[1][:, None]) + r[:, iy[2]] * wy[2][:, None]
+
+
+def final(bun, pics, rgb, tmps, H, W, guard=True, maps=None):
+    """maps: the fit and hold passes' outputs (computed here when not given)."""
     dev = pics[0].device
     x = torch.arange(W, device=dev, dtype=F32).view(1, -1).expand(H, W)
     y = torch.arange(H, device=dev, dtype=F32).view(-1, 1).expand(H, W)
@@ -193,6 +298,8 @@ def final(bun, pics, rgb, tmps, H, W, guard=True):
     m = 1 / (1 + torch.exp(-mask))
     out = w0 * m + w1 * (1 - m)
     if guard:
+        fm = maps[0] if maps else fit(bun, pics, rgb, tmps, H, W)
+        hm = maps[1] if maps else hold(fm)
         a, b = rgb[0][:, :H, :W], rgb[1][:, :H, :W]
         la, lb = torch.round(a.clamp(0, 1) * 255), torch.round(b.clamp(0, 1) * 255)
         d = (la - lb).abs().amax(0)
@@ -203,23 +310,21 @@ def final(bun, pics, rgb, tmps, H, W, guard=True):
         mv = torch.sqrt(torch.maximum(fl[0] * fl[0] + fl[1] * fl[1], fl[2] * fl[2] + fl[3] * fl[3]))
         u = ((mv - 1) / 2).clamp(0, 1)
         wg = (1 - t * t * (3 - 2 * t)) * (1 - u * u * (3 - 2 * u))
-        # Structure lock, never released by the flow: the network gives a static stroke (credits, also translucent
-        # ones) the flow of the moving background behind it. Strong 5x5 high-pass of the same sign in both
-        # pictures and about equal is the evidence; a moving line that happens to cross its other position gives
-        # the same evidence, so the lock also needs matched structure to outweigh unmatched over 13x13.
-        ones = lambda k: torch.ones(1, 1, k, k, dtype=F32, device=dev)
-        hp = []
-        for lv in (la, lb):
-            g = (lv[0] + 2 * lv[1] + lv[2])[None, None]
-            hp.append((25 * g - F.conv2d(F.pad(g, (2, 2, 2, 2), mode="replicate"), ones(5)))[0, 0])
-        s = torch.minimum(hp[0].abs(), hp[1].abs()) * (hp[0] * hp[1] > 0)
-        ev = ((s - 400) / 512).clamp(0, 1) * (1 - (((hp[0] - hp[1]).abs() - 0.25 * s - 400) / 512).clamp(0, 1))
-        ev = (256 * ev).floor() / 256
-        bal = 2 * ev - ((torch.maximum(hp[0].abs(), hp[1].abs()) - 400) / 512).clamp(0, 1)
-        n = F.conv2d(ev[None, None], ones(7), padding=3)[0, 0]
-        g = F.conv2d(bal[None, None], ones(13), padding=6)[0, 0]
-        wg = torch.maximum(wg, ((n - 1) / 2).clamp(0, 1) * (g / 8).clamp(0, 1))
         out = out * (1 - wg) + 0.5 * (a + b) * wg
+        # Static strokes (the network gives them the flow of the moving background behind them), in regions chosen
+        # through a smooth weight: the plain blend on the strokes and the three pixels around them (picture k as it
+        # is would carry its background, whose light may move, as a halo around every letter).
+        eq = spline(fm[6:8], 8, H, W)
+        # Where the flow is still the network's own blend is right, also through a fade.
+        lock = ((eq[0] - 1) * 0.5).clamp(0, 1) * (eq[1] * 0.25).clamp(0, 1) * (8 * mv - 0.5).clamp(0, 1)
+        sp = strokes(fm, H, W)
+        n = F.conv2d(F.pad(sp[None, None], (3, 3, 3, 3)), torch.ones(1, 1, 7, 7, dtype=F32, device=sp.device))[0, 0]
+        fr = ((n - 6) / 12).clamp(0, 1) * lock
+        out = out * (1 - fr) + 0.5 * (a + b) * fr
+        # Picture k as it is where the two warps do not fit each other.
+        hs = spline(hm, 32, H, W)
+        h = torch.maximum(((hs[0] - 0.34) * 10).clamp(0, 1), ((hs[1] - 0.32) * 8).clamp(0, 1))
+        out = out * (1 - h) + a * h
     return out
 
 
@@ -245,8 +350,11 @@ def run(bun, ycc0, ycc1, int8=STAGES, guard=True, feats=None):
             codes.append(None)
         outs.append(o)
         tmps.append(decode_block(o))
-    rgb_out = final(bun, rgb, rgb, tmps, H, W, guard)
-    return {"rgb": rgb, "head": hk, "codes": codes, "blocks": outs, "tmps": tmps, "final_rgb": rgb_out,
+    fm = fit(bun, rgb, rgb, tmps, H, W)
+    hm = hold(fm)
+    rgb_out = final(bun, rgb, rgb, tmps, H, W, guard, (fm, hm))
+    return {"rgb": rgb, "head": hk, "codes": codes, "blocks": outs, "tmps": tmps, "fit": fm, "hold": hm,
+            "final_rgb": rgb_out,
             "final": rgb2ycc(rgb_out)}
 
 

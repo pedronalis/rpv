@@ -178,7 +178,7 @@ convolution's activation scale `s_a`, not the float `h`. In order: `y = float32(
 activation sits before the pack and after the skip add. The engine's fused tail has only ReLU, PReLU and attention
 epilogues: leaky ReLU is engine work, and so is the int8 skip in the generic path.
 
-Final pass, at full-size pixel (x, y): `F = sum over the five blocks, increasing, of s_j up_j(flow)`, mask
+Final pass, after the fit and the hold pass, at full-size pixel (x, y): `F = sum over the five blocks, increasing, of s_j up_j(flow)`, mask
 `up_4(mask)`; `w0 = bil(picture k, (x, y) + F[0:2])`, `w1 = bil(picture k + 1, (x, y) + F[2:4])` on the padded
 colour-pass pictures (a warp that leaves the picture at the bottom or the right reads the repeated edge rows
 and columns, clamped at ph - 1 / pw - 1); `m = 1 / (1 + exp(-mask))`, `rife = w0 m + w1 (1 - m)`. Guard: `d` is the largest of the three
@@ -187,15 +187,39 @@ colour-pass pictures, then the 3x3 maximum clipped at the picture edge (W x H, o
 `t = clamp((d - 1) / 2, 0, 1)`; the guard is also released where the network's flow moves something through the
 pixel: `v = sqrt(max(F[0]^2 + F[1]^2, F[2]^2 + F[3]^2))`, the longer of the two flow vectors in pixels,
 `u = clamp((v - 1) / 2, 0, 1)`; `wg = (1 - t t (3 - 2 t)) (1 - u u (3 - 2 u))` (= `(1 - smoothstep(1, 3, d))
-(1 - smoothstep(1, 3, v))`). Structure lock, which no flow releases (a static stroke over a moving background, also a
-translucent one, gets the background's flow): `g = L_r + 2 L_g + L_b` of each picture, `h = 25 g - (5x5 sum of g)`
-with the picture's edge repeated, `h0` and `h1` for pictures k and k + 1; `s = min(|h0|, |h1|)` where
-`h0 h1 > 0`, else 0; `e = floor(256 clamp((s - 400) / 512, 0, 1) (1 - clamp((|h0 - h1| - 0.25 s - 400) / 512,
-0, 1))) / 256`; `q = 2 e - clamp((max(|h0|, |h1|) - 400) / 512, 0, 1)`, matched structure against unmatched (a
-moving line that crosses its other position matches there and nowhere around); `n` = the 7x7 sum of `e` and
-`G` = the 13x13 sum of `q`, both clipped at the picture edge;
-`wg = max(wg, clamp((n - 1) / 2, 0, 1) clamp(G / 8, 0, 1))` (every value an integer or a multiple of 2^-21,
-exact in float32). `out = rife (1 - wg) + 0.5 (rgb_k + rgb_{k+1}) wg`. Back to Y'CbCr coded / 255: `y = 0.2126 r + 0.7152 g + 0.0722 b`,
+(1 - smoothstep(1, 3, v))`); `out = rife (1 - wg) + 0.5 (rgb_k + rgb_{k+1}) wg`. Then picture k as it is, through
+two smooth weights from the fit and hold passes: `(E, Q)` = the quadratic B-spline of the fit cells' two sums and
+`(Fa, Fr)` = the one of the hold texels, at the pixel; `lock = clamp((E - 1) / 2, 0, 1) clamp(Q / 4, 0, 1) clamp(8 v - 0.5, 0, 1)` (off where the flow is still: the
+blend is right there, also through a fade); `p` = the pixel's stroke weight from its fit cell, `n` = the 7x7 sum of
+`p` (0 outside the picture); `fr = clamp((n - 6) / 12, 0, 1) lock`, `out = out (1 - fr) + 0.5 (rgb_k + rgb_{k+1}) fr` (the blend, not picture k:
+the background between the strokes has light that may move, and picture k there is a halo around every letter);
+`h = max(clamp(10 (Fa - 0.34), 0, 1), clamp(8 (Fr - 0.32), 0, 1))`;
+`out = out (1 - h) + rgb_k h`. The spline of a plane with one value per `c` pixels: `u = (x + 0.5) / c - 0.5`,
+`i = floor(u + 0.5)`, `t = u - i`, weights `(0.5 - t)^2 / 2, 0.75 - t^2, (0.5 + t)^2 / 2` on cells `i - 1, i,
+i + 1` (edge cells repeated), added left to right; rows first, then columns.
+
+Fit pass, one cell per 8x8 pixels of the padded size, sixteen values. At the cell's 16 even pixels, row-major:
+`F`, `w0`, `w1`, `m` as in the final pass; `d = 255 (w0 - w1)` per channel, `c = 4 m (1 - m)`,
+`g = 255 (r + g + b)` of `w0 + w1`. Sums in that order: `(mr, mg, mb, cm)` = the means of `d` and `c`;
+`dev = sum of (|dr - mr| + |dg - mg|) + |db - mb|`; `tex = sum of |g - mean g|`. Structure lock, for static strokes
+over a moving background (also translucent ones), which get the background's flow: `g = L_r + 2 L_g + L_b` of each
+picture, `h = 25 g - (5x5 sum of g)` with the picture's edge repeated, `h0` and `h1` for pictures k and k + 1;
+`s = min(|h0|, |h1|)` where `h0 h1 > 0`, else 0; `e = floor(256 clamp((s - 400) / 512, 0, 1) (1 - clamp((|h0 - h1|
+- 0.25 s - 400) / 512, 0, 1))) / 256`; `q = 2 e - clamp((max(|h0|, |h1|) - 400) / 512, 0, 1)`, matched structure
+against unmatched (a moving line that crosses its other position matches there and nowhere around); `E`, `Q` = the
+sums of `e` and `q` over the cell's pixels inside the W x H picture (multiples of 2^-8, exact). Stroke weight of a pixel:
+`p = floor(3 min(2 e, 1) + 0.5)`, 0..3 (0 outside the picture); a row of the cell is `sum of p(x) 4^x` over its
+eight pixels, an exact integer. The cell is `(mr, mg, mb, cm, dev, tex, E, Q, row 0 .. row 7)`.
+
+Hold pass, one texel per 4x4 cells. `mu` = the mean of `(mr, mg, mb)` over the cells `(4 Y + 2, 4 X + 2)`, summed
+row-major: what the whole frame changes by (a flash, a dissolve), which is not misfit. Per cell:
+`sa = clamp((cm ((|mr - mu_r| + |mg - mu_g|) + |mb - mu_b|) - 18) / 16, 0, 1)`, warps apart by more than the frame
+is; `sr = clamp(5 dev / (tex + 192) - 1, 0, 1)`, warps apart in structure relative to their own texture. The texel
+is `(Fa, Fr)` = the sums of `sa` and `sr` over the 32x32 cells from `(4 Y - 14, 4 X - 14)` that lie inside the
+grid (each row of cells left to right, then the rows top to bottom), over their count (a warp that leaves the picture misfits along that edge; repeated edge cells
+would hold the border of every pan). Neither reads the size of the motion.
+
+Back to Y'CbCr coded / 255: `y = 0.2126 r + 0.7152 g + 0.0722 b`,
 `(16 + 219 y, 128 + 224 (b - y) / 1.8556, 128 + 224 (r - y) / 1.5748) / 255`, unclamped.
 
 Proofs and engine tolerances are in `target/completa-anime/motor/HANDOFF-4b1.md`.

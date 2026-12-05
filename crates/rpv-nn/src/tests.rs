@@ -1750,12 +1750,16 @@ fn rife_steps_and_picture_cache() {
             Step::Features
         ]
     );
-    assert_eq!(steps.len(), push + 5 + 9 + 1);
+    assert_eq!(steps.len(), push + 5 + 9 + 3);
     assert_eq!(
         steps[push..push + 3],
         [Step::Pass(1), Step::Block(0, 0), Step::Block(0, 1)]
     );
-    assert_eq!(*steps.last().unwrap(), Step::Pass(6));
+    // The fit and hold passes feed the final pass.
+    assert_eq!(
+        steps[steps.len() - 3..],
+        [Step::Pass(7), Step::Pass(8), Step::Pass(6)]
+    );
     let mut c = Cache::default();
     // Every step the push handed out, recorded in order and submitted (what the player does).
     let all = |c: &mut Cache| {
