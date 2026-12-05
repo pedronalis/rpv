@@ -109,4 +109,4 @@ cargo build --release -p rpv
 
 ## ライセンスと貢献
 
-`rpv` は **ソース公開（Source-Available）** ライセンス（[LICENSE](LICENSE)、All Rights Reserved — 公式バイナリは個人利用無料、OSI オープンソースライセンスではありません）を採用しています。コードの閲覧、公式バイナリの個人利用、ローカルでのビルド確認、Pull Request の送信は自由ですが、書面による許可なく再配布・商用利用・派生ソフトの公開はできません。バグ報告や Pull Request の手順と権利許諾については [CONTRIBUTING.md](CONTRIBUTING.md) をご確認ください。
+`rpv` は **ソース公開（Source-Available）** ライセンス（[LICENSE](LICENSE)、All Rights Reserved — 個人利用無料、OSI オープンソースライセンスではありません）を採用しています。コードの閲覧・クローン、公式バイナリの個人利用、個人用途でのローカルビルド・改変、任意の Pull Request 送信は自由ですが、書面による許可なく再配布・商用利用・派生ソフトの公開はできません。バグ報告や貢献手順については [CONTRIBUTING.md](CONTRIBUTING.md) をご確認ください。

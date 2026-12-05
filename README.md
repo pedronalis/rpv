@@ -109,4 +109,4 @@ Full list in [ROADMAP.md](ROADMAP.md).
 
 ## License and contributing
 
-`rpv` is **Source-Available** ([LICENSE](LICENSE), All Rights Reserved — free for personal use with official releases, not an OSI open-source license): you can read the code, run official releases, build locally for personal testing, and submit Pull Requests, while redistribution, commercial use, or derivative players are not permitted without written permission. Bug reports and Pull Requests are welcome under [CONTRIBUTING.md](CONTRIBUTING.md).
+`rpv` is **Source-Available** ([LICENSE](LICENSE), All Rights Reserved — free for personal use, not an OSI open-source license): you can clone and read the code, run official releases, build and modify it locally for personal use, and optionally open Pull Requests, while redistribution, commercial use, or derivative players are not permitted without written permission. Bug reports and Pull Requests are governed by [CONTRIBUTING.md](CONTRIBUTING.md).
