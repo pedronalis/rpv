@@ -32,7 +32,7 @@ def final(a, b, guard=True, dx=SHIFT / 2, dy=0):
     ph, pw = R.padded(h, w)
     bun, tmps = flow_of(dx, ph, pw, dy)
     pad = [torch.nn.functional.pad(x[None], (0, pw - w, 0, ph - h), mode="replicate")[0] for x in (a, b)]
-    return R.final(bun, pad, pad, tmps, h, w, guard)
+    return R.final(bun, pad, pad, tmps, h, w, guard, hold_on=True)
 
 
 def held(a, b, dx=SHIFT / 2, dy=0):

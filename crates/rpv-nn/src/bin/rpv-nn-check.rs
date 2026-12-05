@@ -1010,9 +1010,6 @@ fn picture(got: &[f32], want: &[f32], pixels: usize) -> (f64, f64, f64, bool) {
 /// pass, the fit, hold and final passes alone on the stored inputs; with `--cache`, the pairs (a, b), (b, a) on one runner
 /// against a fresh runner's (b, a).
 fn rife_equal(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
-    if !rpv_nn::rife_hold() {
-        return Err("rife-equal compares the chain with the hold on: unset RPV_RIFE_HOLD".into());
-    }
     let manifest = std::path::PathBuf::from(option(args, "--manifest")?);
     let vdir = std::path::PathBuf::from(option(args, "--vectors")?);
     let index: Value = serde_json::from_slice(&std::fs::read(vdir.join("index.json"))?)?;
@@ -1067,7 +1064,8 @@ fn rife_equal(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
         let pixels = (w * h) as usize;
         let src = source_buffer(gpu, u64::from(w * h) * 16)?;
         let source = (src.1, u64::from(w * h) * 16);
-        let new = || Rife::new(owner.clone(), &manifest, &msha, [w, h], source);
+        // The vectors are the chain with the hold on, whatever the default or the environment says.
+        let new = || Rife::new_with_hold(owner.clone(), &manifest, &msha, [w, h], source, NN_BUDGET, true);
         let push = |r: &mut Rife, input: &str, cut: bool| -> Res<u64> {
             let (data, shape) = tensor(input)?;
             upload(&*owner, q, f, source.0, &to_quads(&bytes_f32(&data), shape))?;
@@ -1237,7 +1235,8 @@ fn rife_equal(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
 /// the pair, writes the invented picture (`(3, h, w)` floats), with `--dump-maps` the fit and hold passes'
 /// outputs (`(16, ph / 8, pw / 8)` then `(2, ph / 32, pw / 32)` floats) and, with `--report`, the per-step medians of `W` warm-up and `R`
 /// measured runs of every step (cache in use: one colour pass and one head per pair).
-/// `RPV_RIFE_HOLD=0` in the environment runs it without the hold pass (the hold map is then written as zeros).
+/// `RPV_RIFE_HOLD=1` in the environment runs it with the hold pass (off by default; the hold map is then
+/// written as zeros).
 fn rife_pair(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
     let manifest = std::path::PathBuf::from(option(args, "--manifest")?);
     let [w, h] = size_arg(option(args, "--size")?)?;

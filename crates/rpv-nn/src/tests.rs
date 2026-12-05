@@ -2072,16 +2072,16 @@ fn rife_bundle_manifest_parses_with_the_vectors_sha() {
 
 #[test]
 fn the_hold_switch_drops_the_hold_pass_and_nothing_else() {
-    use super::rife::{Step, parse_hold, step_list};
+    use super::rife::{RIFE_HOLD, Step, parse_hold, step_list};
     let (on, push) = step_list(3, [2, 1, 1, 1, 4], true);
     let (off, push_off) = step_list(3, [2, 1, 1, 1, 4], false);
     assert_eq!(push, push_off);
     assert_eq!(on.iter().filter(|s| **s != Step::Pass(8)).collect::<Vec<_>>(), off.iter().collect::<Vec<_>>());
     assert_eq!(on.len(), off.len() + 1);
     assert_eq!(off[off.len() - 2..], [Step::Pass(7), Step::Pass(6)]);
-    assert!(parse_hold(None) && parse_hold(Some(" 1 ")) && !parse_hold(Some("0")));
+    assert!(parse_hold(None) == RIFE_HOLD && parse_hold(Some(" 1 ")) && !parse_hold(Some("0")));
     for bad in ["", "x", "2", "off"] {
-        assert!(parse_hold(Some(bad)), "{bad:?}");
+        assert_eq!(parse_hold(Some(bad)), RIFE_HOLD, "{bad:?}");
     }
     // The final pass reads the hold texels in one place, under the switch.
     let wgsl = super::rife_wgsl::final_wgsl();

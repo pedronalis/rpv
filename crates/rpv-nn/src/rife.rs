@@ -32,8 +32,9 @@ const BINDINGS: u32 = 12;
 /// Picture width and height, padded width and height, `zero`.
 const PUSH_BYTES: usize = 24;
 /// Whether the final pass shows picture k where the two warps disagree (the hold pass, fix B). Off leaves the
-/// letter lock of the fit pass as it is.
-const RIFE_HOLD: bool = true;
+/// letter lock of the fit pass as it is. Off until the owner votes on it: on scenes with two see-through layers
+/// moving differently it holds large parts of the motion still.
+pub(crate) const RIFE_HOLD: bool = false;
 
 /// [`RIFE_HOLD`], or `RPV_RIFE_HOLD` (`0` off, `1` on) read once per process, for A/B runs of one build.
 pub fn rife_hold() -> bool {
@@ -421,6 +422,19 @@ impl Rife {
         source: (vk::Buffer, u64),
         budget: u64,
     ) -> Result<Rife> {
+        Self::new_with_hold(owner, manifest, manifest_sha256, size, source, budget, rife_hold())
+    }
+
+    /// [`Rife::new_with_budget`] with the hold pass on or off whatever [`rife_hold`] says.
+    pub fn new_with_hold(
+        owner: Arc<dyn DeviceOwner>,
+        manifest: &Path,
+        manifest_sha256: &[u8; 32],
+        size: [u32; 2],
+        source: (vk::Buffer, u64),
+        budget: u64,
+        hold: bool,
+    ) -> Result<Rife> {
         let [w, h] = size;
         if w == 0 || h == 0 || w > 16384 || h > 16384 {
             return Err(inv("picture size"));
@@ -481,7 +495,6 @@ impl Rife {
             }
             blocks.push(plan);
         }
-        let hold = rife_hold();
         let mut words = [w, h, pw, ph, 0, u32::from(hold)].into_iter().flat_map(|x| x.to_le_bytes());
         let (head_steps, block_steps) = (
             head.steps(),

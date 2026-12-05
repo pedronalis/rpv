@@ -290,9 +290,9 @@ def spline(T, cell, H, W):
     return (r[:, iy[0]] * wy[0][:, None] + r[:, iy[1]] * wy[1][:, None]) + r[:, iy[2]] * wy[2][:, None]
 
 
-def final(bun, pics, rgb, tmps, H, W, guard=True, maps=None, hold_on=True):
+def final(bun, pics, rgb, tmps, H, W, guard=True, maps=None, hold_on=False):
     """maps: the fit and hold passes' outputs (computed here when not given). hold_on False: the engine's
-    RPV_RIFE_HOLD=0, the hold pass does not run and its map is never read."""
+    default (RPV_RIFE_HOLD=1 turns it on), the hold pass does not run and its map is never read."""
     dev = pics[0].device
     x = torch.arange(W, device=dev, dtype=F32).view(1, -1).expand(H, W)
     y = torch.arange(H, device=dev, dtype=F32).view(-1, 1).expand(H, W)
@@ -359,7 +359,7 @@ def run(bun, ycc0, ycc1, int8=STAGES, guard=True, feats=None):
         tmps.append(decode_block(o))
     fm = fit(bun, rgb, rgb, tmps, H, W)
     hm = hold(fm, H, W)
-    rgb_out = final(bun, rgb, rgb, tmps, H, W, guard, (fm, hm))
+    rgb_out = final(bun, rgb, rgb, tmps, H, W, guard, (fm, hm), hold_on=True)
     return {"rgb": rgb, "head": hk, "codes": codes, "blocks": outs, "tmps": tmps, "fit": fm, "hold": hm,
             "final_rgb": rgb_out,
             "final": rgb2ycc(rgb_out)}
