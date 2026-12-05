@@ -1235,8 +1235,7 @@ fn rife_equal(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
 /// the pair, writes the invented picture (`(3, h, w)` floats), with `--dump-maps` the fit and hold passes'
 /// outputs (`(16, ph / 8, pw / 8)` then `(2, ph / 32, pw / 32)` floats) and, with `--report`, the per-step medians of `W` warm-up and `R`
 /// measured runs of every step (cache in use: one colour pass and one head per pair).
-/// `RPV_RIFE_HOLD=1` in the environment runs it with the hold pass (off by default; the hold map is then
-/// written as zeros).
+/// `RPV_RIFE_HOLD=0` in the environment runs it without the hold pass (the hold map is then written as zeros).
 fn rife_pair(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
     let manifest = std::path::PathBuf::from(option(args, "--manifest")?);
     let [w, h] = size_arg(option(args, "--size")?)?;

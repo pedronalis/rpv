@@ -32,9 +32,9 @@ const BINDINGS: u32 = 12;
 /// Picture width and height, padded width and height, `zero`.
 const PUSH_BYTES: usize = 24;
 /// Whether the final pass shows picture k where the two warps disagree (the hold pass, fix B). Off leaves the
-/// letter lock of the fit pass as it is. Off until the owner votes on it: on scenes with two see-through layers
-/// moving differently it holds large parts of the motion still.
-pub(crate) const RIFE_HOLD: bool = false;
+/// letter lock of the fit pass as it is. On by the owner's vote (6 screens won, 4 tied, none lost), large held
+/// areas included.
+pub(crate) const RIFE_HOLD: bool = true;
 
 /// [`RIFE_HOLD`], or `RPV_RIFE_HOLD` (`0` off, `1` on) read once per process, for A/B runs of one build.
 pub fn rife_hold() -> bool {

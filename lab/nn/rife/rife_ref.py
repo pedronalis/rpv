@@ -292,7 +292,7 @@ def spline(T, cell, H, W):
 
 def final(bun, pics, rgb, tmps, H, W, guard=True, maps=None, hold_on=False):
     """maps: the fit and hold passes' outputs (computed here when not given). hold_on False: the engine's
-    default (RPV_RIFE_HOLD=1 turns it on), the hold pass does not run and its map is never read."""
+    RPV_RIFE_HOLD=0, the hold pass does not run and its map is never read."""
     dev = pics[0].device
     x = torch.arange(W, device=dev, dtype=F32).view(1, -1).expand(H, W)
     y = torch.arange(H, device=dev, dtype=F32).view(-1, 1).expand(H, W)
