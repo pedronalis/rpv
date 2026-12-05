@@ -683,7 +683,12 @@ fn decode(
         };
         if let Some((next, command)) = command {
             generation = next;
+            let received = std::time::Instant::now();
             let state = execute(&mut media, command).map(|()| Snapshot::take(&mut media));
+            // Every command that repositions (seek, restore, track change) logs its seek once.
+            if let (Some(stats), true) = (media.seek_stats.take(), state.is_ok()) {
+                eprintln!("{}", stats.line(received, std::time::Instant::now()));
+            }
             cues_version = Some(media.cues_version);
             tracks = (media.audio_index, media.subtitle_index);
             if output.send(Output::Reply(generation, state)).is_err() {

@@ -82,6 +82,8 @@ pub(super) struct Video {
     last_pts: Option<i64>,
     discard_through: Option<i64>,
     seek_discard_before: Option<f64>,
+    /// Packets handed to the decoder and packets skipped by the seek discard, since last taken.
+    packet_counts: (usize, usize),
     buffered: VecDeque<Frame>,
     waiting_keyframe: bool,
     /// Packets re-sent by recovery restarts.
@@ -225,6 +227,7 @@ impl Video {
             last_pts: None,
             discard_through: None,
             seek_discard_before: None,
+            packet_counts: (0, 0),
             buffered: VecDeque::new(),
             waiting_keyframe: false,
         };
@@ -451,6 +454,10 @@ impl Video {
     pub(super) fn set_seek_discard_before(&mut self, cutoff: Option<f64>) {
         self.seek_discard_before = cutoff;
     }
+    /// (delivered, discarded) since the last call.
+    pub(super) fn take_packet_counts(&mut self) -> (usize, usize) {
+        std::mem::take(&mut self.packet_counts)
+    }
     pub fn send(&mut self, p: &Packet) -> Result<()> {
         if self.waiting_keyframe {
             if !p.keyframe {
@@ -462,8 +469,10 @@ impl Video {
             && p.pts.is_some_and(|pts| seconds(pts, self.info.time_base) < cutoff)
             && is_disposable_packet(&self.info, p)
         {
+            self.packet_counts.1 += 1;
             return Ok(());
         }
+        self.packet_counts.0 += 1;
         if self.can_fallback() {
             self.remember(p);
         }

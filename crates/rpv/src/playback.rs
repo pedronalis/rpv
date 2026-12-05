@@ -1,7 +1,12 @@
 use crate::playback_audio::Decoder as AudioDecoder;
 use rpv_core::*;
 use rpv_vkvideo::{DeviceContext, GpuFrame, VkDecoder};
-use std::{collections::VecDeque, path::Path, sync::Arc, time::Duration};
+use std::{
+    collections::VecDeque,
+    path::Path,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 #[path = "playback_video.rs"]
 mod video;
@@ -306,6 +311,8 @@ pub(super) struct Decoder {
     cadence: Option<crate::cadence::Dedup<Frame>>,
     #[cfg(test)]
     disable_seek_skip: bool,
+    /// The last seek, until the worker logs it.
+    seek_stats: Option<SeekStats>,
     pub subtitle_index: Option<u32>,
     pub subtitles_visible: bool,
     discard_audio_before: Option<f64>,
@@ -419,6 +426,7 @@ impl Decoder {
             cadence: None,
             #[cfg(test)]
             disable_seek_skip: false,
+            seek_stats: None,
         })
     }
     /// Starts `cadence-dedup` on the software decoder, before the first picture.
@@ -659,6 +667,9 @@ impl Decoder {
         })
     }
     fn queue_video(&mut self, mut frame: Frame) {
+        if let Some(stats) = &mut self.seek_stats {
+            stats.first_picture.get_or_insert_with(Instant::now);
+        }
         frame.set_cleanup_codec(self.video.as_ref().and_then(Video::cleanup_codec));
         frame.set_container_metadata(self.demux.video_metadata(self.video_index));
         frame.set_display_shape(self.demux.display_shape(self.video_index));
@@ -719,16 +730,52 @@ impl Decoder {
     }
 }
 
+/// What one seek cost: the worker prints it as the `rpv: busca=` line.
+struct SeekStats {
+    time: f64,
+    /// When the first video picture after the reposition came out of the decoder.
+    first_picture: Option<Instant>,
+    /// Video packets handed to the decoder.
+    packets: usize,
+    /// Video packets skipped by the disposable-packet discard.
+    discarded: usize,
+}
+
+impl SeekStats {
+    /// `received` is when the worker took the seek command, `done` when its reply was ready.
+    fn line(&self, received: Instant, done: Instant) -> String {
+        let ms = |at: Instant| at.saturating_duration_since(received).as_secs_f64() * 1000.0;
+        let preview = self
+            .first_picture
+            .map_or("-".into(), |at| format!("{:.1}", ms(at)));
+        format!(
+            "rpv: busca={:.3} previa={preview} destino={:.1} pacotes={} descartados={}",
+            self.time,
+            ms(done),
+            self.packets,
+            self.discarded
+        )
+    }
+}
+
 impl Decoder {
     pub fn seek(&mut self, time: f64) -> Result<()> {
         let time = time
             .max(0.0)
             .min(self.duration().map_or(f64::MAX, |d| d.as_secs_f64()));
+        self.seek_stats = None;
         self.demux
             .seek(Duration::from_secs_f64(time), SeekMode::Keyframe)?;
         if let Some(video) = &mut self.video {
             video.flush();
+            video.take_packet_counts();
         }
+        self.seek_stats = Some(SeekStats {
+            time,
+            first_picture: None,
+            packets: 0,
+            discarded: 0,
+        });
         self.still_due = self.still.is_some();
         self.video_segment = None;
         self.audio_decoder = self
@@ -770,6 +817,9 @@ impl Decoder {
         let ready = self.advance(time);
         if let Some(video) = self.video.as_mut() {
             video.set_seek_discard_before(None);
+            if let Some(stats) = &mut self.seek_stats {
+                (stats.packets, stats.discarded) = video.take_packet_counts();
+            }
         }
         self.audio.pause(paused);
         ready
@@ -906,6 +956,50 @@ mod seek_parity_tests {
                 assert_eq!(a.0, b.0, "{rel} at {t}s PTS mismatch");
                 assert_eq!(a.1, b.1, "{rel} at {t}s pixel mismatch");
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod seek_stats_tests {
+    use super::*;
+
+    #[test]
+    fn seek_line_reports_times_from_the_command_and_both_packet_counts() {
+        let received = Instant::now();
+        let mut stats = SeekStats {
+            time: 225.325,
+            first_picture: Some(received + Duration::from_micros(12_340)),
+            packets: 240,
+            discarded: 96,
+        };
+        let done = received + Duration::from_millis(4300);
+        assert_eq!(
+            stats.line(received, done),
+            "rpv: busca=225.325 previa=12.3 destino=4300.0 pacotes=240 descartados=96"
+        );
+        stats.first_picture = None;
+        assert_eq!(
+            stats.line(received, done),
+            "rpv: busca=225.325 previa=- destino=4300.0 pacotes=240 descartados=96"
+        );
+    }
+
+    #[test]
+    fn seek_counts_every_video_packet_as_delivered_or_discarded() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-data/controls.mkv");
+        let mut fast = Decoder::open(&path).unwrap();
+        let mut full = Decoder::open(&path).unwrap();
+        full.disable_seek_skip = true;
+        for t in [15.0, 55.0] {
+            fast.seek(t).unwrap();
+            full.seek(t).unwrap();
+            let (fast, full) = (fast.seek_stats.take().unwrap(), full.seek_stats.take().unwrap());
+            assert_eq!(fast.time, t);
+            assert!(fast.first_picture.is_some());
+            assert!(full.packets > 0);
+            assert_eq!(full.discarded, 0);
+            assert_eq!(fast.packets + fast.discarded, full.packets, "at {t}s");
         }
     }
 }
