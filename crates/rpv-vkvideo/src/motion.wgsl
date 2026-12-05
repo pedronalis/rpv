@@ -25,12 +25,16 @@ var<immediate> pc: Params;
 @group(0) @binding(6) var bwd: texture_2d<i32>;
 @group(0) @binding(8) var<storage, read_write> stats: array<atomic<u32>>;
 @group(0) @binding(9) var<storage, read_write> out: array<u32>;
-// One word per flow vector: 1 where frame a has texture, the only places whose flow is evidence.
+// One word per flow vector: bit 0 where frame a has texture, the only places whose flow is evidence;
+// from the classification, bit 1 a layer fixed on screen, bits 16-31 strokes fixed on screen (one
+// bit per quarter of the vector's cell, each way).
 @group(0) @binding(10) var<storage, read_write> evidence: array<u32>;
 
-// The pair's mean luma difference between a(p) and b(p + camera), in 8-bit levels: [0] the sum of
-// each cell's mean in 1/64 level (129600 cells, 4K's flow, fit a u32 at 255), [1] the cells counted.
-@group(0) @binding(19) var<storage, read_write> hold: array<atomic<u32>, 2>;
+// The pair's mean luma difference that neither the camera nor a fixed drawing explains, in 8-bit
+// levels: [0] the sum of each cell's mean in 1/64 level (129600 cells, 4K's flow, fit a u32 at 255),
+// [1] the cells counted, [2] the shot was held before this pair, [3] the camera moves in this pair
+// (a hold shows); [4..8] the same four words of the pair before it in the shot, else zero.
+@group(0) @binding(19) var<storage, read_write> hold: array<atomic<u32>, 8>;
 @group(0) @binding(20) var target_rgb: texture_storage_2d<rgba32float, write>;
 const HOLD_UNIT: f32 = 64.0;
 
@@ -269,42 +273,134 @@ fn moves_alone(frame: u32, qf: vec2<f32>) -> bool {
  }
  return votes >= 5u;
 }
-// Luma of b at source point q, bilinear.
-fn b_luma(q: vec2<f32>) -> f32 {
- let u = q - 0.5;
- let i = vec2<i32>(floor(u));
- let f = u - floor(u);
+// Pixel q of a: |a - b| in place (x), and the lesser of |a - b| one camera step ahead and one behind
+// (y). What is fixed on screen fails both ways; the background beside it fails one at most.
+fn pixel_path(ta: texture_2d<f32>, tb: texture_2d<f32>, q: vec2<i32>) -> vec2<f32> {
  let m = vec2<i32>(i32(pc.w) - 1, i32(pc.h) - 1);
- let p00 = textureLoad(b_y, clamp(i, vec2<i32>(0), m), 0).x;
- let p10 = textureLoad(b_y, clamp(i + vec2<i32>(1, 0), vec2<i32>(0), m), 0).x;
- let p01 = textureLoad(b_y, clamp(i + vec2<i32>(0, 1), vec2<i32>(0), m), 0).x;
- let p11 = textureLoad(b_y, clamp(i + vec2<i32>(1, 1), vec2<i32>(0), m), 0).x;
- return mix(mix(p00, p10, f.x), mix(p01, p11, f.x), f.y);
+ let g = vec2<i32>(round(global_flow() * f32(pc.scale)));
+ let here = textureLoad(ta, clamp(q, vec2<i32>(0), m), 0).x;
+ let after = textureLoad(tb, clamp(q, vec2<i32>(0), m), 0).x;
+ return vec2<f32>(abs(here - after), min(abs(here - textureLoad(tb, clamp(q + g, vec2<i32>(0), m), 0).x),
+  abs(textureLoad(ta, clamp(q - g, vec2<i32>(0), m), 0).x - after)));
 }
-// How much output point p shows something that stays on screen (a at p) rather than something the
-// camera brings there (a at pa), 0 to 1: each guess is checked against b in a 5 px square, pixel by
-// pixel, so the line between a still figure and the panning background follows the drawing, not the
-// 4 px grid. Flat areas look the same either way and go with the camera. Between clear wins the two
-// guesses mix: they lie a camera step apart, so a doubtful lip reads soft instead of torn.
-fn stays_at(p: vec2<f32>, pa: vec2<f32>) -> f32 {
- let g = global_flow() * f32(pc.scale);
+// What the pair says about the drawing of a at source point at, read at its pixel, or at the pixel
+// it lies between that pixel_path alone calls fixed: a picture sampled at this point would take
+// some of that one in (z = 1; 0.4 where only the sampling kernel's second lobe reaches one).
+// x: mean |a - b| in place over the pixels around that look like it (a thin stroke is judged by its
+// own pixels), in the best of the four 3 px squares that have the pixel as a corner (a pixel just
+// inside the edge of a fixed figure is judged by the figure's side alone), and never better than
+// the pixel's own (the first background pixel beside the figure does not borrow its fit).
+// y: pixel_path of the pixel. w: the same mean in the worst of the four squares.
+fn still_fit(ta: texture_2d<f32>, tb: texture_2d<f32>, at: vec2<f32>) -> vec4<f32> {
  let m = vec2<i32>(i32(pc.w) - 1, i32(pc.h) - 1);
- let c = vec2<i32>(floor(p));
- let ca = vec2<i32>(floor(pa));
- var still = 0.0;
- var carried = 0.0;
+ var c = clamp(vec2<i32>(floor(at)), vec2<i32>(0), m);
+ var own = pixel_path(ta, tb, c);
+ var touched = 0.0;
+ let base = vec2<i32>(floor(at - 0.5));
+ // A point on a pixel centre along an axis is sampled from that row or column alone.
+ let off = abs(fract(at - 0.5) - 0.5);
+ let reach = select(vec2<f32>(2.0), vec2<f32>(0.75), off > vec2<f32>(0.499));
+ for (var k = 0; k < 16; k++) {
+  let q = clamp(base + vec2<i32>(k % 4 - 1, k / 4 - 1), vec2<i32>(0), m);
+  let d = abs(vec2<f32>(q) + 0.5 - at);
+  if (any(d >= reach)) { continue; }
+  let e = pixel_path(ta, tb, q);
+  if (e.y <= 8.0 * e.x + 0.03) { continue; }
+  if (any(d >= vec2<f32>(1.0))) { touched = max(touched, 0.4); continue; }
+  if (touched < 1.0 || e.y > own.y) { c = q; own = e; touched = 1.0; }
+ }
+ let centre = textureLoad(ta, c, 0).x;
+ var still = vec4<f32>(0.0);
+ var weight = vec4<f32>(0.0);
  for (var y = -2; y <= 2; y++) {
   for (var x = -2; x <= 2; x++) {
-   let d = vec2<i32>(x, y);
-   let q = clamp(c + d, vec2<i32>(0), m);
-   still += abs(textureLoad(a_y, q, 0).x - textureLoad(b_y, q, 0).x);
-   let qa = clamp(ca + d, vec2<i32>(0), m);
-   carried += abs(textureLoad(a_y, qa, 0).x - b_luma(vec2<f32>(qa) + 0.5 + g));
+   let q = clamp(c + vec2<i32>(x, y), vec2<i32>(0), m);
+   let here = textureLoad(ta, q, 0).x;
+   let like = max(1.0 - abs(here - centre) / 0.12, 0.0);
+   let w = like * like * vec4<f32>(f32(x <= 0 && y <= 0), f32(x >= 0 && y <= 0), f32(x <= 0 && y >= 0), f32(x >= 0 && y >= 0));
+   still += w * abs(here - textureLoad(tb, q, 0).x);
+   weight += w;
   }
  }
- return smoothstep(1.2, 2.0, (carried + 0.1) / (still + 0.1));
+ let fit = still / weight; // the centre weighs 1 in all four
+ return vec4<f32>(max(min(min(fit.x, fit.y), min(fit.z, fit.w)), own.x), own.y, touched, max(max(fit.x, fit.y), max(fit.z, fit.w)));
 }
-// Whether a layer moving on its own is near flow point qf (its cell or a neighbour).
+// Mean |a - b| along the camera's path over the pixels of the 3 px square of a at source point pa
+// that look like its centre.
+fn carried_cost(ta: texture_2d<f32>, tb: texture_2d<f32>, pa: vec2<f32>) -> f32 {
+ let g = global_flow() * f32(pc.scale);
+ let m = vec2<i32>(i32(pc.w) - 1, i32(pc.h) - 1);
+ let ca = clamp(vec2<i32>(floor(pa)), vec2<i32>(0), m);
+ let centre = textureLoad(ta, ca, 0).x;
+ var sum = vec2<f32>(0.0);
+ for (var y = -1; y <= 1; y++) {
+  for (var x = -1; x <= 1; x++) {
+   let qa = clamp(ca + vec2<i32>(x, y), vec2<i32>(0), m);
+   let here = textureLoad(ta, qa, 0).x;
+   let like = max(1.0 - abs(here - centre) / 0.12, 0.0);
+   sum += like * like * vec2<f32>(abs(here - bilinear(tb, vec2<f32>(qa) + 0.5 + g)), 1.0);
+  }
+ }
+ return sum.x / sum.y;
+}
+// Whether source point q lies on a stroke fixed on screen (the classification's bits).
+fn on_stroke(q: vec2<f32>) -> bool {
+ let side = i32(pc.grid * pc.scale);
+ let c = clamp(vec2<i32>(floor(q)), vec2<i32>(0), vec2<i32>(i32(pc.w) - 1, i32(pc.h) - 1));
+ let cell = min(c / side, flow_size() - 1);
+ let part = min((c - cell * side) * 4 / side, vec2<i32>(3));
+ let word = evidence[u32(cell.y) * u32(flow_size().x) + u32(cell.x)];
+ return ((word >> u32(16 + part.y * 4 + part.x)) & 1u) != 0u;
+}
+// Camera only, output point p: x = the share shown as drawn (a at p), y = the picture (0 a, 1 b) the
+// camera-carried share comes from. The carried point leaves a at pa and reaches b at pb. Near a
+// fixed layer or a fixed stroke, each of p, pa and pb is checked for a drawing fixed on screen: b
+// repeats it in place better than along the camera's path, through p or through the point itself
+// (pixel by pixel, so the line between a still figure and the panning background follows the
+// drawing, not the 4 px grid; flat areas look the same either way and go with the camera; between
+// clear wins the guesses mix, so a doubtful lip reads soft instead of torn). Where the path through
+// p fits, only a near-exact repeat in place is fixed (a thin stroke the background passes under),
+// not background that both neighbouring strokes cover a step away.
+// Fixed at p: a stays. Fixed at pa only: a would drag the fixed drawing into the background it
+// uncovers, so b gives the background; at pb only, the reverse. Fixed at both ends: nothing travels
+// through p, a stays.
+fn camera_choice(ta: texture_2d<f32>, tb: texture_2d<f32>, near: u32, p: vec2<f32>) -> vec2<f32> {
+ let s = f32(pc.scale);
+ let pa = p - pc.alpha * global_flow() * s - vec2<f32>(pc.shift_x, pc.shift_y);
+ let pb = pa + global_flow() * s;
+ let share = max(layer_share(p / s), select(0.0, 1.0, near_layer(pa / s) || near_layer(pb / s)
+  || on_stroke(p) || on_stroke(pa) || on_stroke(pb)));
+ if (share <= 0.0) { return vec2<f32>(0.0, f32(near)); }
+ let here = still_fit(ta, tb, p);
+ let left = still_fit(ta, tb, pa);
+ let reached = still_fit(ta, tb, pb);
+ let through = carried_cost(ta, tb, pa);
+ let still = vec3<f32>(here.x, left.x, reached.x);
+ // 1.5/255 on both sides keeps flat areas, where every guess fits, with the camera.
+ var ratio = (max(vec3<f32>(here.y, left.y, reached.y), vec3<f32>(through)) + 0.006) / (still + 0.006);
+ // An end far behind the clearest of the three is not fixed: beside a fixed figure the path fails
+ // for the background too (the figure covers one end), and only the figure's end fits in place.
+ let clear = max(ratio.x, max(ratio.y, ratio.z));
+ var fixed = share * smoothstep(vec3<f32>(1.2), vec3<f32>(2.0), ratio)
+  * smoothstep(vec3<f32>(0.25), vec3<f32>(0.5), ratio / clear)
+  * (1.0 - smoothstep(vec3<f32>(1.0), vec3<f32>(2.0), still / (2.0 * through + 0.02)));
+ fixed = max(fixed, vec3<f32>(0.0, left.z, reached.z));
+ // Beside something fixed the path through p fails for the background too, and background that b
+ // happens to repeat in place would stay: there p is fixed on its own path, or as part of a flat
+ // area (every square around it repeats), and only if it repeats as well as the fixed end does.
+ let end = max(fixed.y, fixed.z);
+ let flat = 1.0 - smoothstep(0.012, 0.024, here.w);
+ ratio.x = (max(here.y, through * max(flat, 1.0 - end)) + 0.006) / (still.x + 0.006);
+ let best = select(still.y, still.z, fixed.z > fixed.y);
+ fixed.x = share * smoothstep(1.2, 2.0, ratio.x) * (1.0 - smoothstep(1.0, 2.0, still.x / (2.0 * through + 0.02)))
+  * mix(1.0, smoothstep(0.25, 0.5, (best + 0.006) / (still.x + 0.006)), end);
+ var frame = near;
+ if (fixed.y > fixed.z + 0.25) { frame = 1u; }
+ if (fixed.z > fixed.y + 0.25) { frame = 0u; }
+ let both = min(fixed.y, fixed.z);
+ return vec2<f32>(max(fixed.x, select(0.0, both, both > 0.5)), f32(frame));
+}
+// Whether a layer fixed on screen is near flow point qf (its cell or a neighbour).
 fn near_layer(qf: vec2<f32>) -> bool {
  let c = vec2<i32>(floor(qf / f32(pc.grid)));
  let size = flow_size();
@@ -316,7 +412,7 @@ fn near_layer(qf: vec2<f32>) -> bool {
  }
  return false;
 }
-// How near flow point qf is to a layer moving on its own, 0 to 1: near_layer blended between the
+// How near flow point qf is to a layer fixed on screen, 0 to 1: near_layer blended between the
 // four nearest cell centres, so the area that may hold has no 4 px square edge.
 fn layer_share(qf: vec2<f32>) -> f32 {
  let g = f32(pc.grid);
@@ -329,10 +425,12 @@ fn layer_share(qf: vec2<f32>) -> f32 {
  let n11 = select(0.0, 1.0, near_layer((i + 1.5) * g));
  return mix(mix(n00, n10, f.x), mix(n01, n11, f.x), f.y);
 }
-// Whether a whole layer around flow point qf moves on its own: 17 of the 25 nearest vectors (a
-// 20 px square of source at 720p) agree both ways and differ from the camera. A caption or a figure
-// is that large; a mouth or an eye changing on a panning face is a thin strip, and holding its cells
-// while the face travels tears squares out of the face.
+// Whether a whole layer around flow point qf is fixed on screen while the camera moves: 17 of the 25
+// nearest vectors (a 20 px square of source at 720p) agree both ways, differ from the camera and
+// stand still. A caption or a followed figure is that large; a mouth or an eye changing on a panning
+// face is a thin strip, and holding its cells while the face travels tears squares out of the face.
+// A drawing with a motion of its own is not held either: cut into held and carried pieces it tears,
+// so it travels whole with the camera and the pair's hold judges what that leaves.
 fn layer_alone(qf: vec2<f32>) -> bool {
  let g = global_flow();
  let c = vec2<i32>(floor(qf / f32(pc.grid)));
@@ -345,7 +443,7 @@ fn layer_alone(qf: vec2<f32>) -> bool {
    let pf = (vec2<f32>(v) + 0.5) * f32(pc.grid);
    let f = raw_flow(0u, pf);
    let b = raw_flow(1u, pf + f);
-   if (length(f + b) <= THRESHOLD && length(f - g) > THRESHOLD) { votes += 1u; }
+   if (length(f + b) <= THRESHOLD && length(f - g) > THRESHOLD && length(f) <= THRESHOLD) { votes += 1u; }
   }
  }
  return votes >= 17u;
@@ -362,8 +460,10 @@ fn bilinear(t: texture_2d<f32>, q: vec2<f32>) -> f32 {
  let p11 = textureLoad(t, clamp(i + vec2<i32>(1, 1), vec2<i32>(0), m), 0).x;
  return mix(mix(p00, p10, f.x), mix(p01, p11, f.x), f.y);
 }
-// One cell's share of the pair's camera-compensated difference: 4x4 samples of |a(p) - b(p + g)|
-// on the pair itself (bindings 11 and 13 in a synthesis), skipped where p + g leaves the picture.
+// One cell's share of the pair's unexplained difference: 4x4 samples on the pair itself (bindings
+// 11 and 13 in a synthesis) of the least of |a(p) - b(p + g)| (it travels with the camera),
+// |a(p) - b(p)| (it is fixed on screen) and |a(p + g) - b(p + g)| (the camera carries it behind
+// something fixed); skipped where p + g leaves the picture.
 fn hold_cell(cell: vec2<u32>) {
  let side = f32(pc.grid * pc.scale);
  let origin = vec2<f32>(cell) * side;
@@ -377,29 +477,79 @@ fn hold_cell(cell: vec2<u32>) {
  for (var j = 0u; j < 4u; j++) {
   for (var i = 0u; i < 4u; i++) {
    let q = floor(origin + vec2<f32>(f32(i), f32(j)) * 0.25 * side) + 0.5;
-   sum += abs(textureLoad(n1_y, vec2<i32>(q), 0).x - bilinear(n2_y, q + g));
+   let here = textureLoad(n1_y, vec2<i32>(q), 0).x;
+   let there = bilinear(n2_y, q + g);
+   sum += min(abs(here - there), min(abs(here - textureLoad(n2_y, vec2<i32>(q), 0).x), abs(bilinear(n1_y, q + g) - there)));
   }
  }
  atomicAdd(&hold[0], u32(round(sum / 16.0 * 255.0 * HOLD_UNIT)));
  atomicAdd(&hold[1], 1u);
 }
-// Once per pair: bit 1 of each vector's evidence word = a whole layer around it moves on its own;
-// and the pair's camera-compensated difference.
+const STROKE: f32 = 0.047; // ~12/255 between neighbours: line art, not grain
+// Whether pixel c of a may lie on a stroke fixed on screen: a strong edge that b repeats in place
+// while the camera's path fails it one way or the other. A line along the pan passes the path and
+// travels. It only opens the per-pixel check of camera_choice, which decides.
+fn fixed_stroke(c: vec2<i32>, g: vec2<f32>) -> bool {
+ let m = vec2<i32>(i32(pc.w) - 1, i32(pc.h) - 1);
+ let q = clamp(c, vec2<i32>(0), m);
+ let here = textureLoad(n1_y, q, 0).x;
+ let after = textureLoad(n2_y, q, 0).x;
+ var edge = 0.0;
+ for (var k = 0; k < 4; k++) {
+  let d = vec2<i32>(select(0, 2 * k - 1, k < 2), select(2 * k - 5, 0, k < 2));
+  edge = max(edge, abs(here - textureLoad(n1_y, clamp(q + d, vec2<i32>(0), m), 0).x));
+ }
+ if (edge < STROKE || abs(here - after) > 0.2 * edge + 0.006) { return false; }
+ let at = vec2<f32>(q) + 0.5;
+ return max(abs(here - bilinear(n2_y, at + g)), abs(bilinear(n1_y, at - g) - after)) >= 0.5 * edge;
+}
+// The cell's stroke bits: each quarter of the cell (each way) within 1 px of such a pixel. Only with
+// a camera step of 3 px or more: below it a held stroke and a carried one are the same picture.
+fn strokes(cell: vec2<u32>) -> u32 {
+ let g = global_flow() * f32(pc.scale);
+ if (dot(g, g) < 9.0) { return 0u; }
+ let side = i32(pc.grid * pc.scale);
+ let origin = vec2<i32>(cell) * side;
+ var bits = 0u;
+ for (var y = -1; y <= side; y++) {
+  for (var x = -1; x <= side; x++) {
+   if (!fixed_stroke(origin + vec2<i32>(x, y), g)) { continue; }
+   for (var k = 0; k < 9; k++) {
+    let q = vec2<i32>(x + k % 3 - 1, y + k / 3 - 1);
+    if (all(q >= vec2<i32>(0)) && all(q < vec2<i32>(side))) {
+     let part = q * 4 / side;
+     bits |= 1u << u32(16 + part.y * 4 + part.x);
+    }
+   }
+  }
+ }
+ return bits;
+}
+// Once per pair: bit 1 and the stroke bits of each vector's evidence word, the pair's unexplained
+// difference, and whether the shot was already held (the pair before it was held and showed it).
 @compute @workgroup_size(8, 8)
 fn classify(@builtin(global_invocation_id) id: vec3<u32>) {
  let size = vec2<u32>(flow_size());
  if (id.x >= size.x || id.y >= size.y) { return; }
  let pf = (vec2<f32>(id.xy) + 0.5) * f32(pc.grid);
  let i = id.y * size.x + id.x;
- evidence[i] = (evidence[i] & 1u) | select(0u, 2u, layer_alone(pf));
+ evidence[i] = (evidence[i] & 1u) | select(0u, 2u, layer_alone(pf)) | strokes(id.xy);
  hold_cell(id.xy);
+ if (all(id.xy == vec2<u32>(0u))) {
+  let g = global_flow() * f32(pc.scale);
+  atomicStore(&hold[3], select(0u, 1u, dot(g, g) >= 0.25));
+  let n = atomicLoad(&hold[5]);
+  let over = n > 0u && f32(atomicLoad(&hold[4])) > pc.hold_above * HOLD_UNIT * f32(n);
+  atomicStore(&hold[2], select(0u, 1u, atomicLoad(&hold[6]) != 0u || (over && atomicLoad(&hold[7]) != 0u)));
+ }
 }
 // The camera does not explain the pair (a figure moves on its own during a pan, or grain and old
-// compression swamp it): every in-between picture is a, never a torn guess.
+// compression swamp it): every in-between picture is a, never a torn guess. A shot held once stays
+// held to its end: smooth and held pairs taking turns read worse than either.
 fn held_pair() -> bool {
  if (pc.hold_above <= 0.0 || pc.alpha <= 0.0) { return false; }
  let n = atomicLoad(&hold[1]);
- return n > 0u && f32(atomicLoad(&hold[0])) > pc.hold_above * HOLD_UNIT * f32(n);
+ return atomicLoad(&hold[2]) != 0u || (n > 0u && f32(atomicLoad(&hold[0])) > pc.hold_above * HOLD_UNIT * f32(n));
 }
 // Forward-backward disagreement of the point q of frame a (0) or b (1), and whether it moves with the camera.
 fn check(frame: u32, q: vec2<f32>) -> vec2<f32> {
@@ -410,20 +560,10 @@ fn check(frame: u32, q: vec2<f32>) -> vec2<f32> {
  return vec2<f32>(e, select(1.0, 0.0, moves_alone(frame, q / s)));
 }
 // The source position of output point p in the chosen frame (xy) and its disagreement (z),
-// with the camera correction where the point moves with the camera.
+// with the camera correction where the point moves with the camera. All motion only: camera only
+// goes through camera_choice.
 fn source(frame: u32, p: vec2<f32>) -> vec3<f32> {
  let shift = vec2<f32>(pc.shift_x, pc.shift_y);
- if (pc.local == 0u) {
-  // Camera only: what moves with the camera moves rigidly by the camera's motion, so grain and
-  // line art travel as one piece; what moves on its own stays as drawn (z < 0).
-  let g = global_flow() * f32(pc.scale);
-  let pa = p - pc.alpha * g - shift;
-  // z = minus the share of the drawing held where it is (a at p).
-  let share = layer_share(p / f32(pc.scale));
-  let held = select(0.0, share * stays_at(p, pa), share > 0.0);
-  let carried = select(-pc.alpha * g, (1.0 - pc.alpha) * g, frame == 1u);
-  return vec3<f32>(p + carried - shift, -held);
- }
  let q = p + to_frame(frame, p);
  let c = check(frame, q);
  if (c.y > 0.0 && any(shift != vec2<f32>(0.0))) {
@@ -441,13 +581,19 @@ fn synth_point(plane: u32, p: vec2<f32>) -> vec2<f32> {
  // pixels jumped up to half a pixel off that path, a visible tremor on a standing camera.
  if (held_pair()) { return sample(0u, plane, p - pc.nb[0].xy); }
  let near = select(0u, 1u, pc.alpha > 0.5);
- let first = source(near, p);
- // Held drawing: the picture the file shows at this instant, a, until b's own time.
- if (first.z < 0.0) {
+ if (pc.local == 0u) {
+  // Camera only: what moves with the camera moves rigidly by the camera's motion, so grain and
+  // line art travel as one piece; what is fixed on screen stays as drawn, the picture the file
+  // shows at this instant, a, until b's own time.
+  let c = camera_choice(a_y, b_y, near, p);
+  let g = global_flow() * f32(pc.scale);
+  let moved = p + select(-pc.alpha * g, (1.0 - pc.alpha) * g, c.y > 0.5) - vec2<f32>(pc.shift_x, pc.shift_y);
+  if (c.x <= 0.0) { return sample(u32(c.y), plane, moved); }
   let held = sample(0u, plane, p);
-  if (first.z <= -1.0) { return held; }
-  return mix(sample(near, plane, first.xy), held, -first.z);
+  if (c.x >= 1.0) { return held; }
+  return mix(sample(u32(c.y), plane, moved), held, c.x);
  }
+ let first = source(near, p);
  let d_near = min(pc.alpha, 1.0 - pc.alpha);
  if (first.z * d_near <= 0.5) { return sample(near, plane, first.xy); }
  let second = source(1u - near, p);
@@ -700,35 +846,8 @@ fn blend(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation
  out[id.x + id.y * 16384u] = word;
 }
 
-fn stays_at_pair(p: vec2<f32>, pa: vec2<f32>) -> f32 {
- let g = global_flow() * f32(pc.scale);
- let m = vec2<i32>(i32(pc.w) - 1, i32(pc.h) - 1);
- let c = vec2<i32>(floor(p));
- let ca = vec2<i32>(floor(pa));
- var still = 0.0;
- var carried = 0.0;
- for (var y = -2; y <= 2; y++) {
-  for (var x = -2; x <= 2; x++) {
-   let d = vec2<i32>(x, y);
-   let q = clamp(c + d, vec2<i32>(0), m);
-   still += abs(textureLoad(n1_uv, q, 0).x - textureLoad(n3_y, q, 0).x);
-   let qa = clamp(ca + d, vec2<i32>(0), m);
-   carried += abs(textureLoad(n1_uv, qa, 0).x - bilinear(n3_y, vec2<f32>(qa) + 0.5 + g));
-  }
- }
- return smoothstep(1.2, 2.0, (carried + 0.1) / (still + 0.1));
-}
-
 fn source_delta(frame: u32, p: vec2<f32>) -> vec3<f32> {
  let shift = vec2<f32>(pc.shift_x, pc.shift_y);
- if (pc.local == 0u) {
-  let g = global_flow() * f32(pc.scale);
-  let pa = p - pc.alpha * g - shift;
-  let share = layer_share(p / f32(pc.scale));
-  let held = select(0.0, share * stays_at_pair(p, pa), share > 0.0);
-  let carried = select(-pc.alpha * g, (1.0 - pc.alpha) * g, frame == 1u);
-  return vec3<f32>(carried - shift, -held);
- }
  let d = to_frame(frame, p);
  let q = p + d;
  let c = check(frame, q);
@@ -867,14 +986,22 @@ fn synth_canvas(
  if (is_held) {
   rgb = sample_rgb_shared(lid.xy, 0u, local_px, delta, is_snap, origin, out_size);
  } else if (pc.local == 0u) {
-  let first = source_delta(sample_frame, p_src);
-  if (first.z <= -1.0) {
+  // The same choice as synth_point, on the shown pictures' luma.
+  let c = camera_choice(n1_uv, n3_y, sample_frame, p_src);
+  if (c.x >= 1.0) {
    rgb = fetch_rgb(0u, local_px, origin, out_size);
   } else {
-   let s = sample_rgb_shared(lid.xy, sample_frame, local_px, delta, is_snap, origin, out_size);
-   if (first.z < 0.0) {
-    let held = fetch_rgb(0u, local_px, origin, out_size);
-    rgb = mix(s, held, -first.z);
+   var s: vec3<f32>;
+   if (u32(c.y) == sample_frame) {
+    s = sample_rgb_shared(lid.xy, sample_frame, local_px, delta, is_snap, origin, out_size);
+   } else {
+    // The shared tile holds the near picture; the other one is sampled on its own.
+    let g = global_flow() * f32(pc.scale);
+    let carried = select(-pc.alpha * g, (1.0 - pc.alpha) * g, c.y > 0.5);
+    s = sample_rgb(u32(c.y), p_out + (carried - vec2<f32>(pc.shift_x, pc.shift_y)) * to_out, origin, out_size);
+   }
+   if (c.x > 0.0) {
+    rgb = mix(s, fetch_rgb(0u, local_px, origin, out_size), c.x);
    } else {
     rgb = s;
    }

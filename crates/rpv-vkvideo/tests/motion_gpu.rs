@@ -1240,9 +1240,10 @@ fn smooth_noise(x: f64, y: f64) -> f32 {
     top + (bottom - top) * s(ty)
 }
 
-/// What `synth` wrote before it took `shown_a` and `shown_b` (digest of the pictures below, recorded
-/// from the unchanged code), now with its own pictures shown.
-const SYNTH_BASELINE: u64 = 0x53ad994527180a8b;
+/// What `synth` writes for the pictures below with its own pictures shown. Recorded again when the
+/// camera mode began to choose per pixel around what is fixed on screen (the still box here): the
+/// six camera-only digests changed, the six with local motion did not (0x53ad994527180a8b before).
+const SYNTH_BASELINE: u64 = 0xa72b0a856ae40ec2;
 
 #[test]
 #[ignore = "flow accelerator; run under the GPU guard"]
@@ -1383,6 +1384,175 @@ fn a_pair_the_camera_does_not_explain_is_held() {
                 assert_ne!(luma(&f).1, got, "ten={ten}: a fractional offset was rounded");
             }
         }
+    }
+}
+
+/// Mean |got - want| in 8-bit levels over the pixels `pick` selects, and how many it selected.
+fn mean_error(
+    got: &[f32],
+    w: usize,
+    h: usize,
+    want: &dyn Fn(usize, usize) -> f32,
+    pick: &dyn Fn(usize, usize) -> bool,
+) -> (f32, usize) {
+    let (mut sum, mut n) = (0.0f64, 0usize);
+    for y in 0..h {
+        for x in 0..w {
+            if pick(x, y) {
+                sum += (got[y * w + x] - want(x, y)).abs() as f64;
+                n += 1;
+            }
+        }
+    }
+    ((sum / n.max(1) as f64) as f32, n)
+}
+
+/// T1: thin strokes fixed on screen (a caption: bars 3 px wide, a frame 2 px thick) over a panning
+/// background stay as drawn, and the background between them lands on its middle position.
+#[test]
+#[ignore = "flow accelerator; run under the GPU guard"]
+fn fixed_thin_strokes_stay_over_a_pan() {
+    let ctx = Arc::new(DeviceContext::headless().unwrap());
+    let (w, h) = (1280usize, 720usize);
+    const STEP: f64 = 7.0;
+    let stroke = |x: usize, y: usize| {
+        let inside = (400..800).contains(&x) && (300..420).contains(&y);
+        let frame = inside && !((402..798).contains(&x) && (302..418).contains(&y));
+        let bars = (420..780).contains(&x) && (330..390).contains(&y) && (x - 420) % 12 < 3;
+        let line = (420..780).contains(&x) && (400..402).contains(&y);
+        frame || bars || line
+    };
+    let ground = |x: f64, y: f64| 0.6 * smooth_noise(x, y) + 0.4 * waves(x * 0.5, y) * 0.8;
+    for ten in [false, true] {
+        let mut motion = Motion::new(&ctx, w as u32, h as u32, 41_708_333).unwrap();
+        motion.set_hold_above(1.8);
+        let frame = |i: usize| {
+            picture(
+                w,
+                h,
+                ten,
+                i as i64,
+                &|x, y| {
+                    if stroke(x, y) {
+                        235.0
+                    } else {
+                        ground(x as f64 - STEP * i as f64, y as f64)
+                    }
+                },
+                &|_, _, _| 128.0,
+            )
+        };
+        let a = motion.upload(&frame(0)).unwrap();
+        let b = motion.upload(&frame(1)).unwrap();
+        let pair = motion.analyze(&a, &b).unwrap();
+        assert!(
+            (pair.stats.global[0] - STEP as f32).abs() < 0.5,
+            "camera {:?}",
+            pair.stats.global
+        );
+        let f = motion
+            .synth(&pair, &a, &b, &a, &b, 0.5, [0.0; 2], [0.0; 2], false)
+            .unwrap();
+        let got = &levels(&f)[0];
+        let (on, n) = mean_error(got, w, h, &|_, _| 235.0, &stroke);
+        let torn = (0..w * h)
+            .filter(|&i| stroke(i % w, i / w) && (got[i] - 235.0).abs() > 16.0)
+            .count();
+        let middle = |x: usize, y: usize| ground(x as f64 - STEP * 0.5, y as f64);
+        let (around, _) = mean_error(got, w, h, &middle, &|x, y| {
+            (380..820).contains(&x) && (280..440).contains(&y) && !stroke(x, y)
+        });
+        let (far, _) = mean_error(got, w, h, &middle, &|x, y| {
+            (40..w - 40).contains(&x)
+                && (40..h - 40).contains(&y)
+                && !((360..840).contains(&x) && (260..460).contains(&y))
+        });
+        println!(
+            "ten={ten} strokes {on:.2} ({torn} of {n} torn), background around {around:.2}, far {far:.2}"
+        );
+        assert!(
+            far <= 1.0,
+            "ten={ten}: background not at the middle position: {far}"
+        );
+        assert!(
+            on <= 1.0 && torn * 200 <= n,
+            "ten={ten}: strokes {on}, {torn} of {n} torn"
+        );
+        assert!(
+            around <= 1.5,
+            "ten={ten}: background between the strokes {around}"
+        );
+    }
+}
+
+/// T2: an opaque object fixed on screen while the background pans 17 px (the camera follows it):
+/// the background travels, the object stays, and the band of one camera step around its outline is
+/// filled from the picture that shows what belongs there.
+#[test]
+#[ignore = "flow accelerator; run under the GPU guard"]
+fn a_followed_object_keeps_a_clean_outline() {
+    let ctx = Arc::new(DeviceContext::headless().unwrap());
+    let (w, h) = (1280usize, 720usize);
+    const STEP: f64 = 17.0;
+    let object = |x: usize, y: usize| (500..740).contains(&x) && (200..500).contains(&y);
+    let band = |x: usize, y: usize| {
+        (483..757).contains(&x)
+            && (183..517).contains(&y)
+            && !((517..723).contains(&x) && (217..483).contains(&y))
+    };
+    for ten in [false, true] {
+        let mut motion = Motion::new(&ctx, w as u32, h as u32, 41_708_333).unwrap();
+        motion.set_hold_above(1.8);
+        let frame = |i: usize| {
+            picture(
+                w,
+                h,
+                ten,
+                i as i64,
+                &|x, y| {
+                    if object(x, y) {
+                        waves(x as f64 * 2.0, y as f64 * 2.0)
+                    } else {
+                        smooth_noise(x as f64 - STEP * i as f64, y as f64)
+                    }
+                },
+                &|_, _, _| 128.0,
+            )
+        };
+        let a = motion.upload(&frame(0)).unwrap();
+        let b = motion.upload(&frame(1)).unwrap();
+        let pair = motion.analyze(&a, &b).unwrap();
+        assert!(
+            (pair.stats.global[0] - STEP as f32).abs() < 0.5,
+            "camera {:?}",
+            pair.stats.global
+        );
+        let f = motion
+            .synth(&pair, &a, &b, &a, &b, 0.5, [0.0; 2], [0.0; 2], false)
+            .unwrap();
+        let got = &levels(&f)[0];
+        let middle = |x: usize, y: usize| {
+            if object(x, y) {
+                waves(x as f64 * 2.0, y as f64 * 2.0)
+            } else {
+                smooth_noise(x as f64 - STEP * 0.5, y as f64)
+            }
+        };
+        let (ground, _) = mean_error(got, w, h, &middle, &|x, y| {
+            (40..w - 40).contains(&x) && (40..h - 40).contains(&y) && !object(x, y) && !band(x, y)
+        });
+        let (inside, _) = mean_error(got, w, h, &middle, &|x, y| object(x, y) && !band(x, y));
+        let (edge, _) = mean_error(got, w, h, &middle, &band);
+        println!("ten={ten} background {ground:.2}, object {inside:.2}, outline band {edge:.2}");
+        assert!(
+            ground <= 1.5,
+            "ten={ten}: background not at the middle position: {ground}"
+        );
+        assert!(inside <= 1.0, "ten={ten}: object {inside}");
+        assert!(
+            edge <= 1.5 * ground,
+            "ten={ten}: outline band {edge} against background {ground}"
+        );
     }
 }
 
@@ -2622,11 +2792,14 @@ fn camera_pairs_from_files() {
     let ctx = Arc::new(DeviceContext::headless().unwrap());
     let mut engine: Option<((usize, usize), Motion)> = None;
     let mut rows = String::new();
+    // The second picture of the pair before, so consecutive pairs are one shot to the engine.
+    let mut last: Option<(String, GpuFrame)> = None;
     for (n, line) in list.lines().filter(|l| !l.trim().is_empty()).enumerate() {
         let f: Vec<&str> = line.split('\t').collect();
         assert_eq!(f.len(), 5, "line {n}: width, height, a, b, out");
         let (w, h): (usize, usize) = (f[0].parse().unwrap(), f[1].parse().unwrap());
         if engine.as_ref().is_none_or(|(size, _)| *size != (w, h)) {
+            last = None;
             drop(engine.take()); // one engine at a time on the card
             let mut m = Motion::new(&ctx, w as u32, h as u32, 41_708_333).unwrap();
             m.prepare(true, None).unwrap();
@@ -2669,7 +2842,10 @@ fn camera_pairs_from_files() {
             }
             out
         };
-        let a = motion.upload(&load(f[2], 2 * n as i64)).unwrap();
+        let a = match last.take() {
+            Some((name, frame)) if name == f[2] => frame,
+            _ => motion.upload(&load(f[2], 2 * n as i64)).unwrap(),
+        };
         let b = motion.upload(&load(f[3], 2 * n as i64 + 1)).unwrap();
         wait(&ctx, &a);
         wait(&ctx, &b);
@@ -2699,6 +2875,7 @@ fn camera_pairs_from_files() {
         )
         .unwrap();
         std::fs::write(f[4], picture).unwrap();
+        last = Some((f[3].to_string(), b));
     }
     std::fs::write(result, rows).unwrap();
 }

@@ -181,8 +181,8 @@ pub struct PairFlow {
     fwd: Plane,
     bwd: Plane,
     evidence: Buffer,
-    /// Two words the classification sums into: the pair's camera-compensated difference (see
-    /// `hold_cell` in the shader) and the cells it counted.
+    /// Eight words (see `hold` in the shader): the pair's unexplained difference and the cells it
+    /// counted, whether its shot was already held, and the same words of the pair before it.
     hold: Buffer,
     /// The pair whose camera classification the evidence holds (set by the first synthesis).
     classified: std::sync::atomic::AtomicU64,
@@ -196,7 +196,11 @@ pub struct Pair {
 }
 
 /// Leases and flow buffers kept alive across a command buffer running [`Motion::record_synth_canvas`].
-pub struct CanvasHold(#[allow(dead_code)] Arc<PairFlow>, #[allow(dead_code)] [Lease; 4]);
+pub struct CanvasHold(
+    #[allow(dead_code)] Arc<PairFlow>,
+    #[allow(dead_code)] [Lease; 4],
+    #[allow(dead_code)] Option<Arc<PairFlow>>,
+);
 
 pub struct CanvasTarget {
     pub a_view: vk::ImageView,
@@ -217,6 +221,8 @@ struct Slot {
     value: u64,
     held: Vec<Lease>,
     flow: Option<Arc<PairFlow>>,
+    /// The flow of the pair before, while this slot's command copies its hold words.
+    earlier: Option<Arc<PairFlow>>,
 }
 
 /// First and second picture, flow, the value awaited, the statistics pass still to submit, and
@@ -257,6 +263,11 @@ pub struct Motion {
     pending: Option<Analysis>,
     lumas: Vec<(u64, Plane)>,
     flows: Vec<Arc<PairFlow>>,
+    /// The last pair classified: the second picture's identity and its flow. The next pair of the
+    /// same shot starts from it, so a shot held once stays held (one change of state per shot).
+    // shortcut: a pair that builds no picture (duplicate, cut) restarts the shot; track it in
+    // `analyze` if repeated pictures inside a pan ever flip the hold.
+    shot: Option<(u64, Arc<PairFlow>)>,
     slots: Vec<Slot>,
     next_slot: usize,
     /// Command, staging buffer and completion value of each processor-picture upload.
@@ -345,6 +356,12 @@ fn barrier_general(device: &ash::Device, cmd: vk::CommandBuffer, images: &[vk::I
         )
     };
 }
+/// A pair's first four hold words into the last four of the pair after it.
+const HOLD_CARRY: vk::BufferCopy = vk::BufferCopy {
+    src_offset: 0,
+    dst_offset: 16,
+    size: 16,
+};
 fn compute_barrier(device: &ash::Device, cmd: vk::CommandBuffer) {
     let b = [vk::MemoryBarrier2::default()
         .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
@@ -490,6 +507,7 @@ impl Motion {
             pending: None,
             lumas: Vec::new(),
             flows: Vec::new(),
+            shot: None,
             slots: Vec::new(),
             next_slot: 0,
             uploads: Vec::new(),
@@ -518,6 +536,7 @@ impl Motion {
                 value: 0,
                 held: Vec::new(),
                 flow: None,
+                earlier: None,
             });
         }
         let sets = m.allocate_sets(3)?;
@@ -1088,8 +1107,10 @@ impl Motion {
                     )?,
                     hold: Buffer::device_local(
                         &self.ctx,
-                        8,
-                        vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+                        32,
+                        vk::BufferUsageFlags::STORAGE_BUFFER
+                            | vk::BufferUsageFlags::TRANSFER_DST
+                            | vk::BufferUsageFlags::TRANSFER_SRC,
                     )?,
                     classified: std::sync::atomic::AtomicU64::new(0),
                 });
@@ -1394,6 +1415,13 @@ impl Motion {
 
     /// The level above which [`Motion::synth`] holds a pair (8-bit levels; 0 turns the rule
     /// off). Starts at [`camera_hold`].
+    /// The flow of the pair classified before `pair` when both belong to one shot (its second
+    /// picture is this one's first); `pair` becomes the last classified.
+    fn same_shot(&mut self, pair: &Pair, flow: &Arc<PairFlow>) -> Option<Arc<PairFlow>> {
+        let last = self.shot.replace((pair.b, flow.clone()));
+        last.filter(|(b, f)| *b == pair.a && !Arc::ptr_eq(f, flow))
+            .map(|(_, f)| f)
+    }
     pub fn set_hold_above(&mut self, level: f32) {
         // A flow grid too large for the shader's u32 sum leaves the rule off rather than wrapping.
         let v = self.vectors();
@@ -1493,9 +1521,13 @@ impl Motion {
         self.record(cmd)?;
         // The camera classification needs the pair's camera motion: once, before its first picture.
         let classify = flow.classified.swap(pair.a, Ordering::AcqRel) != pair.a;
+        let earlier = if classify { self.same_shot(pair, flow) } else { None };
         unsafe {
             if classify {
                 d.cmd_fill_buffer(cmd, flow.hold.handle, 0, vk::WHOLE_SIZE, 0);
+                if let Some(e) = &earlier {
+                    d.cmd_copy_buffer(cmd, e.hold.handle, flow.hold.handle, &[HOLD_CARRY]);
+                }
                 compute_barrier(&d, cmd);
                 d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipelines[3]);
                 d.cmd_bind_descriptor_sets(
@@ -1552,6 +1584,7 @@ impl Motion {
             shown_b.lease.clone(),
         ];
         slot.flow = Some(flow.clone());
+        slot.earlier = earlier;
         image.initialized.store(true, Ordering::Release);
         let near = if alpha > 0.5 { b } else { a };
         let pts = a.pts + ((b.pts - a.pts) as f64 * alpha as f64).round() as i64;
@@ -1654,8 +1687,9 @@ impl Motion {
             ],
             &[(10, &flow.evidence), (19, &flow.hold)],
         );
-        let d = &self.ctx.device;
         let classify = flow.classified.swap(pair.a, Ordering::AcqRel) != pair.a;
+        let earlier = if classify { self.same_shot(pair, flow) } else { None };
+        let d = &self.ctx.device;
         unsafe {
             let mem_in = [vk::MemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
@@ -1690,6 +1724,9 @@ impl Motion {
             );
             if classify {
                 d.cmd_fill_buffer(cb, flow.hold.handle, 0, vk::WHOLE_SIZE, 0);
+                if let Some(e) = &earlier {
+                    d.cmd_copy_buffer(cb, e.hold.handle, flow.hold.handle, &[HOLD_CARRY]);
+                }
                 compute_barrier(d, cb);
                 d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipelines[3]);
                 d.cmd_bind_descriptor_sets(
@@ -1754,6 +1791,7 @@ impl Motion {
                 shown_a.lease.clone(),
                 shown_b.lease.clone(),
             ],
+            earlier,
         ))
     }
 
