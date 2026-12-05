@@ -109,4 +109,4 @@ O `rpv` é desenvolvido de forma independente e gratuito para uso pessoal. Se el
 
 ## Licença e contribuições
 
-O `rpv` usa licença **Source-Available** ([LICENSE](LICENSE), Todos os Direitos Reservados — gratuito para uso pessoal nas versões oficiais, não é licença open-source OSI): o código é visível para leitura, uso pessoal das versões oficiais, compilação local e envio de Pull Requests, enquanto cópias, redistribuição ou versões derivadas dependem de autorização prévia por escrito. Relatos de erro e Pull Requests são bem-vindos conforme [CONTRIBUTING.md](CONTRIBUTING.md#português).
+O `rpv` usa licença **Source-Available** ([LICENSE](LICENSE), Todos os Direitos Reservados — gratuito para uso pessoal, não é licença open-source OSI): você pode clonar e ler o código, usar as versões oficiais, compilar e modificar localmente para uso pessoal e, se quiser, enviar Pull Requests, enquanto redistribuição, uso comercial ou versões derivadas dependem de autorização prévia por escrito. Relatos de erro e Pull Requests seguem [CONTRIBUTING.md](CONTRIBUTING.md#português).

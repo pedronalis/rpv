@@ -17,7 +17,7 @@ When opening an issue, include what is needed to reproduce the problem:
 
 ## Opening a Pull Request
 
-1. Fork `pedronalis/rpv` on GitHub and work on a focused branch. Keep the fork strictly for preparing your Pull Request.
+1. Fork `pedronalis/rpv` on GitHub and work on a focused branch.
 2. Keep changes scoped to one problem or feature, without unrelated rewrites.
 3. Run the relevant test suite (`cargo test -p rpv-text -p rpv`) and make sure everything passes without new warnings.
 4. If you add or change interface copy, update all four languages (`pt`, `en`, `zh`, `ja`).
@@ -48,7 +48,7 @@ Ao abrir uma issue, inclua os dados para reproduzir o problema:
 
 ## Como enviar um Pull Request
 
-1. Faça o fork de `pedronalis/rpv` no GitHub e trabalhe em uma branch dedicada. Use o fork apenas para preparar o Pull Request.
+1. Faça o fork de `pedronalis/rpv` no GitHub e trabalhe em uma branch dedicada.
 2. Mantenha o diff focado em um único problema ou melhoria, sem refatorações fora de escopo.
 3. Rode os testes (`cargo test -p rpv-text -p rpv`) e garanta que passem sem novos avisos.
 4. Se alterar ou criar textos de interface, atualize os quatro idiomas (`pt`, `en`, `zh`, `ja`).

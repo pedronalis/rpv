@@ -8,13 +8,14 @@ improvements back to the project. It is not an open-source license.
 
 What you may do
 
-1. View and read the source code, documentation, and shaders in this repository.
+1. View, clone, and read the source code, documentation, and shaders in this
+   repository.
 2. Download, install, and run official binary releases of rpv for personal,
    non-commercial use.
-3. Compile the source code locally for personal testing or to prepare bug fixes
-   and feature contributions.
-4. Fork this repository on GitHub solely as needed to prepare and submit Pull
-   Requests back to pedronalis/rpv.
+3. Build, run, and modify the source code locally for your own personal,
+   non-commercial use or testing.
+4. Use GitHub's normal fork workflow if you want to submit bug fixes or Pull
+   Requests back to pedronalis/rpv (contributions are completely optional).
 
 What you may not do without prior written permission
 

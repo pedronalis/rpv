@@ -109,4 +109,4 @@ cargo build --release -p rpv
 
 ## 许可与贡献
 
-`rpv` 采用 **源码可见（Source-Available）** 协议（[LICENSE](LICENSE)，保留所有权利——个人可免费使用官方版本，并非 OSI 开源协议）：您可以阅读源码、使用官方发布版本、本地编译测试并提交 Pull Request，但未经书面许可不得再分发、商用或发布衍生播放器。欢迎按 [CONTRIBUTING.md](CONTRIBUTING.md) 提交问题报告和 Pull Request。
+`rpv` 采用 **源码可见（Source-Available）** 协议（[LICENSE](LICENSE)，保留所有权利——个人可免费使用，并非 OSI 开源协议）：您可以克隆和阅读源码、使用官方版本、在本地编译和修改供个人非商业使用，并可按意愿提交 Pull Request，但未经书面许可不得再分发、商用或发布衍生播放器。问题报告与贡献规范见 [CONTRIBUTING.md](CONTRIBUTING.md)。
