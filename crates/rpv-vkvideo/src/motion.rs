@@ -248,7 +248,7 @@ pub struct Motion {
     flow_extent: vk::Extent2D,
     layout: vk::DescriptorSetLayout,
     pipeline_layout: vk::PipelineLayout,
-    pipelines: [vk::Pipeline; 11],
+    pipelines: [vk::Pipeline; 13],
     descriptors: vk::DescriptorPool,
     compute: CommandPool,
     _flow_commands: Option<CommandPool>,
@@ -495,7 +495,7 @@ impl Motion {
             flow_extent,
             layout: vk::DescriptorSetLayout::null(),
             pipeline_layout: vk::PipelineLayout::null(),
-            pipelines: [vk::Pipeline::null(); 11],
+            pipelines: [vk::Pipeline::null(); 13],
             descriptors: vk::DescriptorPool::null(),
             analysis,
             analysis_set: [vk::DescriptorSet::null(); 3],
@@ -680,7 +680,20 @@ impl Motion {
             for (i, (bytes, name, patch_fp16)) in pipelines_src
                 .iter()
                 .map(|(b, n)| (*b, *n, false))
-                .chain([(synth_canvas_spv, c"synth_canvas", true)])
+                .chain([
+                    (synth_canvas_spv, c"synth_canvas", true),
+                    (
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-mask_fill.spv")).as_slice(),
+                        c"mask_fill",
+                        false,
+                    ),
+                    (
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-mask_smooth.spv"))
+                            .as_slice(),
+                        c"mask_smooth",
+                        false,
+                    ),
+                ])
                 .enumerate()
             {
                 let mut words: Vec<_> = bytes
@@ -1548,6 +1561,12 @@ impl Motion {
                 let v = self.vectors();
                 d.cmd_dispatch(cmd, v.width.div_ceil(8), v.height.div_ceil(8), 1);
                 compute_barrier(&d, cmd);
+                // The fixed-on-screen mask: filled from the classification, then smoothed.
+                for pipeline in &self.pipelines[11..13] {
+                    d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, *pipeline);
+                    d.cmd_dispatch(cmd, v.width.div_ceil(8), v.height.div_ceil(8), 1);
+                    compute_barrier(&d, cmd);
+                }
             }
             d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipelines[2]);
             d.cmd_bind_descriptor_sets(
@@ -1747,6 +1766,12 @@ impl Motion {
                 let v = self.vectors();
                 d.cmd_dispatch(cb, v.width.div_ceil(8), v.height.div_ceil(8), 1);
                 compute_barrier(d, cb);
+                // The fixed-on-screen mask: filled from the classification, then smoothed.
+                for pipeline in &self.pipelines[11..13] {
+                    d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, *pipeline);
+                    d.cmd_dispatch(cb, v.width.div_ceil(8), v.height.div_ceil(8), 1);
+                    compute_barrier(d, cb);
+                }
             }
             let pipe = self.pipelines[if target.dst_fp16 { 10 } else { 8 }];
             d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe);

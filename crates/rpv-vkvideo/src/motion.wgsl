@@ -26,9 +26,11 @@ var<immediate> pc: Params;
 @group(0) @binding(8) var<storage, read_write> stats: array<atomic<u32>>;
 @group(0) @binding(9) var<storage, read_write> out: array<u32>;
 // One word per flow vector: bit 0 where frame a has texture, the only places whose flow is evidence;
-// from the classification, bit 1 a layer fixed on screen, bits 16-31 strokes fixed on screen (one
-// bit per quarter of the vector's cell, each way).
-@group(0) @binding(10) var<storage, read_write> evidence: array<u32>;
+// from the classification, bits 2-15 the mask of what is fixed on screen (bit 2 the cell tells,
+// bits 3-6 what it tells, bits 7-10 filled in from the cells that tell, bits 11-15 opened and
+// smoothed: the mask) and bits 16-31 strokes fixed on screen (one bit per quarter of the vector's
+// cell, each way). Atomic: each mask pass adds its bits while its neighbours read the pass before.
+@group(0) @binding(10) var<storage, read_write> evidence: array<atomic<u32>>;
 
 // The pair's mean luma difference that neither the camera nor a fixed drawing explains, in 8-bit
 // levels: [0] the sum of each cell's mean in 1/64 level (129600 cells, 4K's flow, fit a u32 at 255),
@@ -51,7 +53,7 @@ fn vector(t: u32, q: vec2<i32>) -> vec2<f32> {
 // tear them away from the textured parts of a pan).
 fn load_flow(t: u32, p: vec2<f32>) -> vec2<f32> {
  let i = clamp(vec2<i32>(floor(p / f32(pc.grid))), vec2<i32>(0), flow_size() - 1);
- if ((evidence[u32(i.y) * u32(flow_size().x) + u32(i.x)] & 1u) == 0u) {
+ if ((atomicLoad(&evidence[u32(i.y) * u32(flow_size().x) + u32(i.x)]) & 1u) == 0u) {
   return select(-1.0, 1.0, t == 0u) * global_flow();
  }
  return raw_flow(t, p);
@@ -120,7 +122,7 @@ fn pair(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_
   let gy = abs(block_mean(s + vec2<i32>(0, g), g) - block_mean(s - vec2<i32>(0, g), g));
   atomicAdd(&counted, 1u);
   let has = max(gx, gy) > TEXTURE;
-  evidence[id.y * size.x + id.x] = select(0u, 1u, has);
+  atomicStore(&evidence[id.y * size.x + id.x], select(0u, 1u, has));
   if (has) {
    atomicAdd(&textured, 1u);
    let f = raw_flow(0u, p);
@@ -264,7 +266,7 @@ fn moves_alone(frame: u32, qf: vec2<f32>) -> bool {
  for (var j = -1; j <= 1; j++) {
   for (var i = -1; i <= 1; i++) {
    let v = clamp(c + vec2<i32>(i, j), vec2<i32>(0), size - 1);
-   if ((evidence[u32(v.y) * u32(size.x) + u32(v.x)] & 1u) == 0u) { continue; }
+   if ((atomicLoad(&evidence[u32(v.y) * u32(size.x) + u32(v.x)]) & 1u) == 0u) { continue; }
    let pf = (vec2<f32>(v) + 0.5) * f32(pc.grid);
    let f = raw_flow(frame, pf);
    let b = raw_flow(1u - frame, pf + f);
@@ -349,28 +351,70 @@ fn on_stroke(q: vec2<f32>) -> bool {
  let c = clamp(vec2<i32>(floor(q)), vec2<i32>(0), vec2<i32>(i32(pc.w) - 1, i32(pc.h) - 1));
  let cell = min(c / side, flow_size() - 1);
  let part = min((c - cell * side) * 4 / side, vec2<i32>(3));
- let word = evidence[u32(cell.y) * u32(flow_size().x) + u32(cell.x)];
+ let word = atomicLoad(&evidence[u32(cell.y) * u32(flow_size().x) + u32(cell.x)]);
  return ((word >> u32(16 + part.y * 4 + part.x)) & 1u) != 0u;
 }
-// Camera only, output point p: x = the share shown as drawn (a at p), y = the picture (0 a, 1 b) the
-// camera-carried share comes from. The carried point leaves a at pa and reaches b at pb. Near a
-// fixed layer or a fixed stroke, each of p, pa and pb is checked for a drawing fixed on screen: b
-// repeats it in place better than along the camera's path, through p or through the point itself
-// (pixel by pixel, so the line between a still figure and the panning background follows the
-// drawing, not the 4 px grid; flat areas look the same either way and go with the camera; between
-// clear wins the guesses mix, so a doubtful lip reads soft instead of torn). Where the path through
-// p fits, only a near-exact repeat in place is fixed (a thin stroke the background passes under),
-// not background that both neighbouring strokes cover a step away.
-// Fixed at p: a stays. Fixed at pa only: a would drag the fixed drawing into the background it
-// uncovers, so b gives the background; at pb only, the reverse. Fixed at both ends: nothing travels
-// through p, a stays.
+// The mask of what is fixed on screen at source point q, 0 (travels with the camera) to 1, bilinear
+// between the cells.
+fn fixed_mask(q: vec2<f32>) -> f32 {
+ let size = flow_size();
+ let u = q / f32(pc.grid * pc.scale) - 0.5;
+ let i = vec2<i32>(floor(u));
+ let f = u - floor(u);
+ var v: array<f32, 4>;
+ for (var k = 0; k < 4; k++) {
+  let c = clamp(i + vec2<i32>(k % 2, k / 2), vec2<i32>(0), size - 1);
+  v[k] = f32((atomicLoad(&evidence[u32(c.y) * u32(size.x) + u32(c.x)]) >> 11u) & 31u) / 31.0;
+ }
+ return mix(mix(v[0], v[1], f.x), mix(v[2], v[3], f.x), f.y);
+}
+// The mask at source point q with the edge drawn by the pixels: inside the mask's transition strip
+// the pixels like q's in the 3 px square around it pull it to fixed where b repeats a in place better than along the
+// camera's path and to moving where the reverse holds, by a soft weight (a doubtful edge reads soft,
+// never speckled). Outside the strip the mask stands.
+fn fixed_at(ta: texture_2d<f32>, tb: texture_2d<f32>, q: vec2<f32>) -> f32 {
+ let mask = fixed_mask(q);
+ let strip = smoothstep(0.0, 0.3, mask) * (1.0 - smoothstep(0.7, 1.0, mask));
+ if (strip <= 0.0) { return mask; }
+ let m = vec2<i32>(i32(pc.w) - 1, i32(pc.h) - 1);
+ let c = clamp(vec2<i32>(floor(q)), vec2<i32>(0), m);
+ let centre = textureLoad(ta, c, 0).x;
+ var sum = vec3<f32>(0.0);
+ for (var k = 0; k < 9; k++) {
+  let n = clamp(c + vec2<i32>(k % 3 - 1, k / 3 - 1), vec2<i32>(0), m);
+  // The pixels that look like q's own: the other side of the edge would speak for its side.
+  let like = max(1.0 - abs(textureLoad(ta, n, 0).x - centre) / 0.12, 0.0);
+  sum += like * like * vec3<f32>(pixel_path(ta, tb, n), 1.0);
+ }
+ // 1.5/255 on both sides: flat areas tell nothing and keep the mask's value.
+ let e = sum.xy / sum.z + 0.006;
+ return clamp(mask + strip * (smoothstep(1.2, 2.0, e.y / e.x) - smoothstep(1.2, 2.0, e.x / e.y)), 0.0, 1.0);
+}
+// The share of b in what the camera carries: lean > 0 says a's end of the path is the fixed one.
+fn from_b(lean: f32, near: u32) -> f32 {
+ return select(smoothstep(0.1, 0.4, lean), 1.0 - smoothstep(0.1, 0.4, -lean), near == 1u);
+}
+// Camera only, output point p: x = the share shown as drawn (a at p), y = how much of the
+// camera-carried share comes from b (the near picture alone where neither end is fixed, so grain
+// travels as one piece; the lean to the other end is soft, a hard switch reads as ragged patches). The carried point leaves a at pa and reaches b at pb.
+// The mask decides figures: fixed at p, a stays; fixed at pa only, a would drag the figure into the
+// background it uncovers, so b gives the background; at pb only, the reverse; fixed at both ends,
+// nothing travels through p and a stays.
+// Strokes too thin for the mask (a caption over the pan) are decided pixel by pixel where the mask
+// says moving: each of p, pa and pb is fixed where b repeats it in place better than along the
+// camera's path, through p or through the point itself; between clear wins the guesses mix. Where
+// the path through p fits, only a near-exact repeat in place is fixed (a thin stroke the background
+// passes under), not background that both neighbouring strokes cover a step away.
 fn camera_choice(ta: texture_2d<f32>, tb: texture_2d<f32>, near: u32, p: vec2<f32>) -> vec2<f32> {
  let s = f32(pc.scale);
  let pa = p - pc.alpha * global_flow() * s - vec2<f32>(pc.shift_x, pc.shift_y);
  let pb = pa + global_flow() * s;
- let share = max(layer_share(p / s), select(0.0, 1.0, near_layer(pa / s) || near_layer(pb / s)
-  || on_stroke(p) || on_stroke(pa) || on_stroke(pb)));
- if (share <= 0.0) { return vec2<f32>(0.0, f32(near)); }
+ let mask = vec3<f32>(fixed_at(ta, tb, p), fixed_at(ta, tb, pa), fixed_at(ta, tb, pb));
+ var stay = max(mask.x, min(mask.y, mask.z));
+ var lean = mask.y - mask.z;
+ let share = (1.0 - smoothstep(0.0, 0.25, max(mask.x, max(mask.y, mask.z))))
+  * select(0.0, 1.0, on_stroke(p) || on_stroke(pa) || on_stroke(pb));
+ if (share <= 0.0) { return vec2<f32>(stay, from_b(lean, near)); }
  let here = still_fit(ta, tb, p);
  let left = still_fit(ta, tb, pa);
  let reached = still_fit(ta, tb, pb);
@@ -384,7 +428,7 @@ fn camera_choice(ta: texture_2d<f32>, tb: texture_2d<f32>, near: u32, p: vec2<f3
  var fixed = share * smoothstep(vec3<f32>(1.2), vec3<f32>(2.0), ratio)
   * smoothstep(vec3<f32>(0.25), vec3<f32>(0.5), ratio / clear)
   * (1.0 - smoothstep(vec3<f32>(1.0), vec3<f32>(2.0), still / (2.0 * through + 0.02)));
- fixed = max(fixed, vec3<f32>(0.0, left.z, reached.z));
+ fixed = max(fixed, share * vec3<f32>(0.0, left.z, reached.z));
  // Beside something fixed the path through p fails for the background too, and background that b
  // happens to repeat in place would stay: there p is fixed on its own path, or as part of a flat
  // area (every square around it repeats), and only if it repeats as well as the fixed end does.
@@ -394,59 +438,9 @@ fn camera_choice(ta: texture_2d<f32>, tb: texture_2d<f32>, near: u32, p: vec2<f3
  let best = select(still.y, still.z, fixed.z > fixed.y);
  fixed.x = share * smoothstep(1.2, 2.0, ratio.x) * (1.0 - smoothstep(1.0, 2.0, still.x / (2.0 * through + 0.02)))
   * mix(1.0, smoothstep(0.25, 0.5, (best + 0.006) / (still.x + 0.006)), end);
- var frame = near;
- if (fixed.y > fixed.z + 0.25) { frame = 1u; }
- if (fixed.z > fixed.y + 0.25) { frame = 0u; }
+ lean += fixed.y - fixed.z;
  let both = min(fixed.y, fixed.z);
- return vec2<f32>(max(fixed.x, select(0.0, both, both > 0.5)), f32(frame));
-}
-// Whether a layer fixed on screen is near flow point qf (its cell or a neighbour).
-fn near_layer(qf: vec2<f32>) -> bool {
- let c = vec2<i32>(floor(qf / f32(pc.grid)));
- let size = flow_size();
- for (var j = -1; j <= 1; j++) {
-  for (var i = -1; i <= 1; i++) {
-   let v = clamp(c + vec2<i32>(i, j), vec2<i32>(0), size - 1);
-   if ((evidence[u32(v.y) * u32(size.x) + u32(v.x)] & 2u) != 0u) { return true; }
-  }
- }
- return false;
-}
-// How near flow point qf is to a layer fixed on screen, 0 to 1: near_layer blended between the
-// four nearest cell centres, so the area that may hold has no 4 px square edge.
-fn layer_share(qf: vec2<f32>) -> f32 {
- let g = f32(pc.grid);
- let u = qf / g - 0.5;
- let i = floor(u);
- let f = u - i;
- let n00 = select(0.0, 1.0, near_layer((i + 0.5) * g));
- let n10 = select(0.0, 1.0, near_layer((i + vec2<f32>(1.5, 0.5)) * g));
- let n01 = select(0.0, 1.0, near_layer((i + vec2<f32>(0.5, 1.5)) * g));
- let n11 = select(0.0, 1.0, near_layer((i + 1.5) * g));
- return mix(mix(n00, n10, f.x), mix(n01, n11, f.x), f.y);
-}
-// Whether a whole layer around flow point qf is fixed on screen while the camera moves: 17 of the 25
-// nearest vectors (a 20 px square of source at 720p) agree both ways, differ from the camera and
-// stand still. A caption or a followed figure is that large; a mouth or an eye changing on a panning
-// face is a thin strip, and holding its cells while the face travels tears squares out of the face.
-// A drawing with a motion of its own is not held either: cut into held and carried pieces it tears,
-// so it travels whole with the camera and the pair's hold judges what that leaves.
-fn layer_alone(qf: vec2<f32>) -> bool {
- let g = global_flow();
- let c = vec2<i32>(floor(qf / f32(pc.grid)));
- let size = flow_size();
- var votes = 0u;
- for (var j = -2; j <= 2; j++) {
-  for (var i = -2; i <= 2; i++) {
-   let v = clamp(c + vec2<i32>(i, j), vec2<i32>(0), size - 1);
-   if ((evidence[u32(v.y) * u32(size.x) + u32(v.x)] & 1u) == 0u) { continue; }
-   let pf = (vec2<f32>(v) + 0.5) * f32(pc.grid);
-   let f = raw_flow(0u, pf);
-   let b = raw_flow(1u, pf + f);
-   if (length(f + b) <= THRESHOLD && length(f - g) > THRESHOLD && length(f) <= THRESHOLD) { votes += 1u; }
-  }
- }
- return votes >= 17u;
+ return vec2<f32>(max(stay, max(fixed.x, select(0.0, both, both > 0.5))), from_b(lean, near));
 }
 // Luma of t at source point q, bilinear.
 fn bilinear(t: texture_2d<f32>, q: vec2<f32>) -> f32 {
@@ -514,6 +508,13 @@ fn strokes(cell: vec2<u32>) -> u32 {
  for (var y = -1; y <= side; y++) {
   for (var x = -1; x <= side; x++) {
    if (!fixed_stroke(origin + vec2<i32>(x, y), g)) { continue; }
+   // A stroke is a line: three more such pixels within 2 px. A pixel or two that b happens to
+   // repeat in textured background would stay behind as a dot.
+   var others = 0;
+   for (var k = 0; k < 25 && others < 3; k++) {
+    if (k != 12 && fixed_stroke(origin + vec2<i32>(x + k % 5 - 2, y + k / 5 - 2), g)) { others++; }
+   }
+   if (others < 3) { continue; }
    for (var k = 0; k < 9; k++) {
     let q = vec2<i32>(x + k % 3 - 1, y + k / 3 - 1);
     if (all(q >= vec2<i32>(0)) && all(q < vec2<i32>(side))) {
@@ -525,15 +526,100 @@ fn strokes(cell: vec2<u32>) -> u32 {
  }
  return bits;
 }
-// Once per pair: bit 1 and the stroke bits of each vector's evidence word, the pair's unexplained
+// What the cell tells about being fixed on screen, bits 2-6, from the mean over 4x4 samples of
+// |a - b| in place (x), the same within a pixel (y: a followed figure drifts) and along the camera's
+// path, the better of ahead and behind (z: the figure covers one end of the background beside it).
+// Fixed: the path fails twice as badly as the place; moving: the reverse; else (a flat panel, a soft
+// sky, the outline's own cells, a drawing that changed) it does not tell (0). The 2/255 keeps grain
+// from telling. Only with a camera step of 3 px or more, as the strokes.
+fn cell_fixed(cell: vec2<u32>) -> u32 {
+ let g = global_flow() * f32(pc.scale);
+ if (dot(g, g) < 9.0) { return 0u; }
+ let side = f32(pc.grid * pc.scale);
+ let origin = vec2<f32>(cell) * side;
+ let m = vec2<i32>(i32(pc.w) - 1, i32(pc.h) - 1);
+ var sum = vec3<f32>(0.0);
+ for (var k = 0; k < 16; k++) {
+  let q = floor(origin + vec2<f32>(f32(k % 4), f32(k / 4)) * 0.25 * side) + 0.5;
+  let c = min(vec2<i32>(q), m);
+  let here = textureLoad(n1_y, c, 0).x;
+  let after = textureLoad(n2_y, c, 0).x;
+  var still = abs(here - after);
+  for (var n = 0; n < 4; n++) {
+   let d = vec2<i32>(select(0, 2 * n - 1, n < 2), select(2 * n - 5, 0, n < 2));
+   still = min(still, abs(here - textureLoad(n2_y, clamp(c + d, vec2<i32>(0), m), 0).x));
+  }
+  sum += vec3<f32>(abs(here - after), still, min(abs(here - bilinear(n2_y, q + g)), abs(bilinear(n1_y, q - g) - after)));
+ }
+ sum /= 16.0;
+ if (sum.z > 2.0 * sum.y + 0.008) { return 4u | (15u << 3u); }
+ return select(0u, 4u, sum.x > 2.0 * sum.z + 0.008);
+}
+// Whether flow cell c is fixed after the fill (bits 7-10: most of what tells is fixed), 0 or 15.
+fn filled(c: vec2<i32>) -> i32 {
+ let size = flow_size();
+ let v = clamp(c, vec2<i32>(0), size - 1);
+ return select(0, 15, ((atomicLoad(&evidence[u32(v.y) * u32(size.x) + u32(v.x)]) >> 7u) & 15u) >= 8u);
+}
+// A cell that does not tell (a flat panel, a soft sky, the band the figure covers at one end) takes
+// the value of the nearest telling cells along the eight directions, each weighed by nearness, up to
+// 48 cells away: a flat interior between fixed cells is fixed, a sky between moving cells moves.
+// A fixed cell weighs three moving ones: an edge that stays through a pan is the rarer sign, and the
+// flat inside of a thin figure has the moving background as close as its own outline.
+@compute @workgroup_size(8, 8)
+fn mask_fill(@builtin(global_invocation_id) id: vec3<u32>) {
+ let size = flow_size();
+ let c = vec2<i32>(id.xy);
+ if (c.x >= size.x || c.y >= size.y) { return; }
+ let i = id.y * u32(size.x) + id.x;
+ let own = atomicLoad(&evidence[i]);
+ var value = f32((own >> 3u) & 15u);
+ if ((own & 4u) == 0u) {
+  var sum = vec2<f32>(0.0);
+  for (var k = 0; k < 9; k++) {
+   let d = vec2<i32>(k % 3 - 1, k / 3 - 1);
+   if (all(d == vec2<i32>(0))) { continue; }
+   for (var n = 1; n <= 48; n++) {
+    let v = c + n * d;
+    if (any(v < vec2<i32>(0)) || any(v >= size)) { break; }
+    let word = atomicLoad(&evidence[u32(v.y) * u32(size.x) + u32(v.x)]);
+    if ((word & 4u) != 0u) { let v = f32((word >> 3u) & 15u); sum += vec2<f32>(v, 1.0) * select(1.0, 3.0, v > 0.0) / f32(n); break; }
+   }
+  }
+  value = select(0.0, sum.x / sum.y, sum.y > 0.0);
+ }
+ atomicOr(&evidence[i], u32(round(value)) << 7u);
+}
+// The mask: the filled values opened (the least of each 3x3, then the most of those: a caption's
+// stroke or a mouth on a panning face is thinner than three cells and leaves the mask, so a face is
+// not cut into held squares; strokes have their own bits) and smoothed over 3x3.
+@compute @workgroup_size(8, 8)
+fn mask_smooth(@builtin(global_invocation_id) id: vec3<u32>) {
+ let size = flow_size();
+ let c = vec2<i32>(id.xy);
+ if (c.x >= size.x || c.y >= size.y) { return; }
+ var sum = 0;
+ for (var k = 0; k < 9; k++) {
+  let at = c + vec2<i32>(k % 3 - 1, k / 3 - 1);
+  var most = 0;
+  for (var n = 0; n < 9; n++) {
+   let mid = at + vec2<i32>(n % 3 - 1, n / 3 - 1);
+   var least = 15;
+   for (var j = 0; j < 9; j++) { least = min(least, filled(mid + vec2<i32>(j % 3 - 1, j / 3 - 1))); }
+   most = max(most, least);
+  }
+  sum += most * (2 - abs(k % 3 - 1)) * (2 - abs(k / 3 - 1));
+ }
+ atomicOr(&evidence[id.y * u32(size.x) + id.x], u32(round(f32(sum) / 240.0 * 31.0)) << 11u);
+}
+// Once per pair: what each cell tells about the mask and the stroke bits of each vector's evidence word, the pair's unexplained
 // difference, and whether the shot was already held (the pair before it was held and showed it).
 @compute @workgroup_size(8, 8)
 fn classify(@builtin(global_invocation_id) id: vec3<u32>) {
  let size = vec2<u32>(flow_size());
  if (id.x >= size.x || id.y >= size.y) { return; }
- let pf = (vec2<f32>(id.xy) + 0.5) * f32(pc.grid);
  let i = id.y * size.x + id.x;
- evidence[i] = (evidence[i] & 1u) | select(0u, 2u, layer_alone(pf)) | strokes(id.xy);
+ atomicStore(&evidence[i], (atomicLoad(&evidence[i]) & 1u) | cell_fixed(id.xy) | strokes(id.xy));
  hold_cell(id.xy);
  if (all(id.xy == vec2<u32>(0u))) {
   let g = global_flow() * f32(pc.scale);
@@ -587,11 +673,18 @@ fn synth_point(plane: u32, p: vec2<f32>) -> vec2<f32> {
   // shows at this instant, a, until b's own time.
   let c = camera_choice(a_y, b_y, near, p);
   let g = global_flow() * f32(pc.scale);
-  let moved = p + select(-pc.alpha * g, (1.0 - pc.alpha) * g, c.y > 0.5) - vec2<f32>(pc.shift_x, pc.shift_y);
-  if (c.x <= 0.0) { return sample(u32(c.y), plane, moved); }
-  let held = sample(0u, plane, p);
-  if (c.x >= 1.0) { return held; }
-  return mix(sample(u32(c.y), plane, moved), held, c.x);
+  if (c.x >= 1.0) { return sample(0u, plane, p); }
+  let pa = p - pc.alpha * g - vec2<f32>(pc.shift_x, pc.shift_y);
+  var carried: vec2<f32>;
+  if (c.y <= 0.0) {
+   carried = sample(0u, plane, pa);
+  } else if (c.y >= 1.0) {
+   carried = sample(1u, plane, pa + g);
+  } else {
+   carried = mix(sample(0u, plane, pa), sample(1u, plane, pa + g), c.y);
+  }
+  if (c.x <= 0.0) { return carried; }
+  return mix(carried, sample(0u, plane, p), c.x);
  }
  let first = source(near, p);
  let d_near = min(pc.alpha, 1.0 - pc.alpha);
@@ -992,13 +1085,14 @@ fn synth_canvas(
    rgb = fetch_rgb(0u, local_px, origin, out_size);
   } else {
    var s: vec3<f32>;
-   if (u32(c.y) == sample_frame) {
-    s = sample_rgb_shared(lid.xy, sample_frame, local_px, delta, is_snap, origin, out_size);
-   } else {
+   let far = select(c.y, 1.0 - c.y, sample_frame == 1u);
+   if (far < 1.0) { s = sample_rgb_shared(lid.xy, sample_frame, local_px, delta, is_snap, origin, out_size); }
+   if (far > 0.0) {
     // The shared tile holds the near picture; the other one is sampled on its own.
     let g = global_flow() * f32(pc.scale);
-    let carried = select(-pc.alpha * g, (1.0 - pc.alpha) * g, c.y > 0.5);
-    s = sample_rgb(u32(c.y), p_out + (carried - vec2<f32>(pc.shift_x, pc.shift_y)) * to_out, origin, out_size);
+    let carried = select((1.0 - pc.alpha) * g, -pc.alpha * g, sample_frame == 1u);
+    let t = sample_rgb(1u - sample_frame, p_out + (carried - vec2<f32>(pc.shift_x, pc.shift_y)) * to_out, origin, out_size);
+    if (far < 1.0) { s = mix(s, t, far); } else { s = t; }
    }
    if (c.x > 0.0) {
     rgb = mix(s, fetch_rgb(0u, local_px, origin, out_size), c.x);
