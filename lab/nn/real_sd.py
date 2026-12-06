@@ -1,8 +1,9 @@
-"""Real-source training pairs: tiles of decoded library frames and what the AnimeJaNai SD Compact model draws on them.
+"""Real-source training pairs: tiles of decoded library frames and what an AnimeJaNai model draws on them.
 
-    real_sd.py [--root R] [--teacher T] [--sd N] [--hd N]   select, cut, redraw what is missing, then record it
-    real_sd.py --verify [N] [--seed S]                       re-decode and redraw N tiles drawn with seed S (default
-                                                             10, 0), compare the bytes
+    real_sd.py [--set sd] [--root R] [--teacher T] [--sd N] [--hd N]   select, cut, redraw what is missing, record it
+    real_sd.py --set hd [--root R] [--teacher T] [--tiles N]           the same for the 1080-line set (see the end)
+    real_sd.py [--set S] --verify [N] [--seed S]                       re-decode and redraw N tiles drawn with seed S
+                                                                       (default 10, 0), compare the bytes
 
 Why: on the 1080p-reduced inputs of the set the SD targets are as firm as the installed network; on real soft sources
 (DVD 480p, 720p) the SD model is firmer. Training by imitation needs no clean source, only the real frame and the
@@ -22,6 +23,12 @@ drawn at seeded instants spread over up to EPISODES files per series; a frame th
 already kept from the same file, or combed (a telecined field pair inside a progressive stream) is skipped; tiles
 follow degrade.py's rule (the best of 12 random positions, at most 4 per frame, Sobel score >= 6: no nearly flat tile).
 The library is read-only. Lab only: the model stays in yardstick/, outside the repository.
+
+--set hd (plan 2026-12-04, step 6a) writes R/anime/real-hd/{lq,t1b}, manifest key real_hd, for the 1x network: 512x512
+tiles of frames of exactly 1080 lines and, under the same names and of the same size, teacher_janai.py's b1x target
+(the HD model 2x, then the 2x2 mean). Out of it: the series of the votes, of the diagnosis of 06/12 and of the
+held-out episodes, three known enlargements of SD masters, and every series whose frames lose almost nothing when
+taken through 480 lines and back (through_sd(): an enlargement of an SD master, whatever the file says).
 Exit 0 only when every tile is present and recorded; 75 when stopped by a signal (rerun resumes).
 """
 import argparse
@@ -30,6 +37,7 @@ import math
 import os
 from pathlib import Path
 import random
+import re
 import signal
 import subprocess
 import sys
@@ -45,24 +53,63 @@ import teacher_janai as tj  # noqa: E402
 from teacher import EXIT_STOPPED, PROGRESS_SECONDS, present, read_tile, sha256, write_manifest, write_tile  # noqa: E402
 
 ROOT = tj.ROOT
-FOLDER = "anime/real-sd"
-KEY = "real_sd"
-TEACHER = tj.VARIANTS["sd"].teacher
-LIBRARY = ("/media/Backup HD/Animes", "/media/SSD/Animes", "/run/media/pedro/LaCIE NTFS/Animes")
+# EXCLUDED: the whole series stays out (the scenes of the vote, the shots of the flicker gate); matched against the
+# lower-case path below the library root. ALIASES: folders of one series count as one series (substring of the
+# lower-case folder name -> label). HEIGHTS: class -> (least, most) lines. TARGET: tiles wanted per class; the plan
+# asked for 6000 + 3000 SD pairs and what was left under the 27 GB ceiling held about 5700, kept at 2 to 1.
+# PAIR_BYTES: disk estimate of one pair (sd: 32 trial pairs measured 270 kB, lq 53 and target 217).
+# SOFT_LIMIT: a series whose through_sd() median is above it is not used (None: no such test).
+SETS = dict(
+    sd=dict(
+        FOLDER="anime/real-sd", KEY="real_sd", TEACHER=tj.VARIANTS["sd"].teacher, TARGET_DIR="tjsd", HALF=False,
+        EXCLUDED={"Texhnolyze": "texhnolyze", "Kino no Tabi": "kino", "Geneshaft": "geneshaft",
+                  "Gilgamesh": "gilgamesh", ".hack//Sign": "hack", "Bokurano": "bokurano", "Kurozuka": "kurozuka",
+                  "Arslan Senki": "arslan"},
+        ALIASES=(("gyakkyou burai kaiji", "Kaiji"), ("zatch bell", "Gash Bell"), ("gash bell", "Gash Bell"),
+                 ("yu-gi-oh", "Yu-Gi-Oh"), ("x (1999)", "X"), ("[obscurerips] x", "X"), ("holic", "xxxHOLiC"),
+                 ("[malkav animes] lupin iii", "Lupin III specials")),
+        CLASSES=("sd", "720"), HEIGHTS={"sd": (0, tj.SD_MAX_HEIGHT), "720": (720, 720)},
+        TARGET={"sd": 3800, "720": 1900}, FLAGS={"sd": "--sd", "720": "--hd"}, PREFIX={"sd": "sd", "720": "hd"},
+        TILE=256, PAIR_BYTES=280_000, SEED="real-sd-v1", SOFT_LIMIT=None,
+        RECIPE=("library frame decoded by ffmpeg at its own size, 8-bit 4:4:4 (scale flags=bicubic, sws_dither none: "
+                "gates.py's flicker-gate road), nothing cleaned before; 256x256 tiles at even positions, "
+                "degrade.py's detail rule (Sobel score >= {score}); target = teacher_janai.py's redraw by the SD "
+                "Compact model on every tile, the 720-line ones included, 512x512; PNG R=Y', G=Cb, B=Cr")),
+    hd=dict(
+        FOLDER="anime/real-hd", KEY="real_hd", TEACHER=tj.VARIANTS["b1x"].teacher, TARGET_DIR="t1b", HALF=True,
+        EXCLUDED={"Arslan Senki": "arslan", "Mushoku Tensei": "mushoku", "Sousou no Frieren": "frieren",
+                  "Kill la Kill": "kill la kill", "Lazarus": "lazarus", "Samurai Champloo": "champloo",
+                  "Texhnolyze": "texhnolyze", "Kino no Tabi": "kino no tabi", "Kino's Journey": "kino's journey",
+                  "Geneshaft": "geneshaft", "Gilgamesh": "gilgamesh", ".hack//Sign": "hack sign",
+                  "Bokurano": "bokurano", "Kurozuka": "kurozuka",
+                  # the held-out episodes of the set
+                  "Ashita no Joe": "ashita no joe", "To Be Hero X": "to.be.hero.x", "Gnosia": "gnosia",
+                  # enlargements of SD masters known by name; the others fall to SOFT_LIMIT
+                  "Gantz": "gantz", "Sailor Moon": "sailor moon", "InuYasha": "inuyasha",
+                  # not a series: a making-of with live action, a folder of repaired files of several series
+                  "The Leveling of Solo Leveling": "the.leveling.of", "_reparados": "_reparados"},
+        ALIASES=(("ajin", "Ajin"), ("black clover", "Black Clover"), ("claymore", "Claymore"),
+                 ("code geass", "Code Geass"), ("cowboy", "Cowboy Bebop"), ("dorohedoro", "Dorohedoro"),
+                 ("golden kamuy", "Golden Kamuy"), ("great pretender", "Great Pretender"),
+                 ("great.pretender", "Great Pretender"), ("kekkai sensen", "Kekkai Sensen"),
+                 ("lupin iii", "Lupin III"), ("lupin.the.3rd", "Lupin III"), ("one punch man", "One Punch Man"),
+                 ("shingeki no kyojin", "Shingeki no Kyojin"), ("shingeki_no_kyojin", "Shingeki no Kyojin"),
+                 ("space dandy", "Space Dandy"), ("steins;gate", "Steins;Gate"), ("solo.leveling", "Solo Leveling"),
+                 ("kimetsu", "Kimetsu no Yaiba"), ("demon slayer", "Kimetsu no Yaiba"),
+                 ("mahoutsukai", "Mahoutsukai no Yome"), ("gurren lagann", "Tengen Toppa Gurren Lagann"),
+                 ("shingeki no bahamut", "Shingeki no Bahamut"), ("fate", "Fate"),
+                 ("jujutsu kaisen", "Jujutsu Kaisen"), ("evangelion", "Evangelion")),
+        CLASSES=("1080",), HEIGHTS={"1080": (1080, 1080)}, TARGET={"1080": 6000}, FLAGS={"1080": "--tiles"},
+        PREFIX={"1080": "fh"}, TILE=512, PAIR_BYTES=520_000, SEED="real-hd-v1", SOFT_LIMIT=0.83,
+        RECIPE=("library frame of 1080 lines decoded by ffmpeg at its own size, 8-bit 4:4:4 (scale flags=bicubic, "
+                "sws_dither none: gates.py's flicker-gate road), nothing cleaned before; 512x512 tiles at even "
+                "positions, degrade.py's detail rule (Sobel score >= {score}); target = teacher_janai.py's b1x "
+                "target of the tile (AnimeJaNai HD 2x, mean of each 2x2 block in float RGB), 512x512; PNG R=Y', "
+                "G=Cb, B=Cr")),
+)
 VIDEO = (".mkv", ".mp4", ".avi", ".ogm", ".m2ts", ".m4v", ".mov", ".wmv")
+LIBRARY = ("/media/Backup HD/Animes", "/media/SSD/Animes", "/run/media/pedro/LaCIE NTFS/Animes")
 FFPROBE = "/home/linuxbrew/.linuxbrew/bin/ffprobe"
-# The whole series stays out: they are the scenes of the vote and the shots of the flicker gate. Matched against the
-# lower-case path below the library root.
-EXCLUDED = {"Texhnolyze": "texhnolyze", "Kino no Tabi": "kino", "Geneshaft": "geneshaft", "Gilgamesh": "gilgamesh",
-            ".hack//Sign": "hack", "Bokurano": "bokurano", "Kurozuka": "kurozuka", "Arslan Senki": "arslan"}
-# Folders of one series count as one series (substring of the lower-case folder name -> label).
-ALIASES = (("gyakkyou burai kaiji", "Kaiji"), ("zatch bell", "Gash Bell"), ("gash bell", "Gash Bell"),
-           ("yu-gi-oh", "Yu-Gi-Oh"), ("x (1999)", "X"), ("[obscurerips] x", "X"), ("holic", "xxxHOLiC"),
-           ("[malkav animes] lupin iii", "Lupin III specials"))
-CLASSES = ("sd", "720")   # sd: at most 576 lines; 720: exactly 720 lines
-# The plan asked for 6000 + 3000; what was left under the 27 GB ceiling holds about 5700 pairs, kept at 2 to 1.
-TARGET = {"sd": 3800, "720": 1900}
-TILE = 256
 EPISODES = 8          # files per series and class
 PROBE_LIMIT = 40      # files probed per series while looking for them
 PROBE_MISSES = 8      # a series is left when this many files in a row, from the first, are of another height
@@ -71,13 +118,20 @@ PER_FRAME = 4
 MIN_SCORE = 6.0       # degrade.py's flat-tile limit
 MIN_SECONDS = 120
 COMB_LIMIT = 0.2      # share of the vertical detail that alternates line by line; see combing()
-PAIR_BYTES = 280_000  # disk estimate of one pair; 32 trial pairs measured 270 kB (lq 53, target 217)
-SEED = "real-sd-v1"
+SOFT_FILES, SOFT_FRAMES = 2, 3   # files per series and frames per file measured by through_sd()
 STOP = []
 
 
+def use(name):
+    """Make one of SETS the module's set: its entries become the module's constants."""
+    globals().update(SETS[name], SET=name)
+
+
+use("sd")
+
+
 def class_of(height):
-    return "sd" if height <= tj.SD_MAX_HEIGHT else "720" if height == 720 else None
+    return next((kind for kind, (least, most) in HEIGHTS.items() if least <= height <= most), None)
 
 
 def excluded(relative):
@@ -188,6 +242,50 @@ def combing(luma):
     return float(outside.sum() / max(steps.sum(), 1.0))
 
 
+def through_sd(luma):
+    """Share of the stroke firmness (mean of the highest 1% of the luma gradient) that is left after the frame goes
+    through 480 lines and back (area mean down, bicubic up). A drawing with hard edges at 1080 lines keeps 0.71, the
+    same drawing enlarged from 480 lines 0.85. On the library (06/12, 57 series): 0.69 to 0.80 for the series drawn
+    for HD, 0.84 to 0.92 for the known enlargements (InuYasha 0.84, Gantz 0.92), hence SOFT_LIMIT 0.83."""
+    y = luma.astype(np.float32)
+    h, w = y.shape
+    small = cv2.resize(y, (round(w * 480 / h / 2) * 2, 480), interpolation=cv2.INTER_AREA)
+    back = cv2.resize(small, (w, h), interpolation=cv2.INTER_CUBIC)
+
+    def firmness(picture):
+        g = np.hypot(cv2.Sobel(picture, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(picture, cv2.CV_32F, 0, 1, ksize=3)) / 8
+        return float(np.sort(g, axis=None)[-max(1, g.size // 100):].mean())
+    return firmness(back) / max(firmness(y), 1e-6)
+
+
+def drop_soft(sources):
+    """(sources of the series that pass, {label: median through_sd()}, labels left out). A series is measured on
+    SOFT_FRAMES frames of its first SOFT_FILES files; near-black or flat frames do not count."""
+    by_label, measured, soft = {}, {}, []
+    for s in sources:
+        by_label.setdefault(s["label"], []).append(s)
+    for label, files in by_label.items():
+        values = []
+        for source in files[:SOFT_FILES]:
+            got = 0
+            for at in instants(source)[:SOFT_FRAMES * 2]:
+                if STOP:
+                    return sources, measured, soft
+                frame = decode_frame(source["path"], at, source["width"], source["height"])
+                if frame is None or frame[..., 0].mean() < 24 or frame[..., 0].std() < 6:
+                    continue
+                values.append(through_sd(frame[..., 0]))
+                got += 1
+                if got == SOFT_FRAMES:
+                    break
+        if values:
+            measured[label] = round(float(np.median(values)), 3)
+            if measured[label] > SOFT_LIMIT:
+                soft.append(label)
+        print(f"through 480 lines {label}: {measured.get(label)}{' (left out)' if label in soft else ''}", flush=True)
+    return [s for s in sources if s["label"] not in soft], measured, soft
+
+
 def instants(source):
     """FRAMES_PER_FILE seeded instants, one per slice of the file between 8% and 92%, in a seeded order."""
     rng = random.Random(degrade.clip_seed(SEED, "instants", os.path.basename(source["path"]), source["size"]))
@@ -220,7 +318,7 @@ def cut_series(out, index, files, quota):
     turns = [dict(source=s, left=instants(s), smalls=[], number=n) for n, s in enumerate(files)]
     rng = random.Random(degrade.clip_seed(SEED, "tiles", files[0]["label"], files[0]["kind"]))
     record = dict(label=files[0]["label"], kind=files[0]["kind"], quota=quota, tiles=[], frames=[], skipped={})
-    kind = "sd" if files[0]["kind"] == "sd" else "hd"
+    kind = PREFIX[files[0]["kind"]]
 
     def skip(why):
         record["skipped"][why] = record["skipped"].get(why, 0) + 1
@@ -278,7 +376,7 @@ def record_path(out, kind, index):
 
 def cut(root, targets, manifest):
     out = root / FOLDER
-    for sub in ("lq", "tjsd", "records"):
+    for sub in ("lq", TARGET_DIR, "records"):
         (out / sub).mkdir(parents=True, exist_ok=True)
     selection = out / "selection.json"
     if selection.exists():   # probing is slow: a resumed run keeps its selection
@@ -287,6 +385,11 @@ def cut(root, targets, manifest):
         series, left_out = library_series()
         sources, interlaced = select(series)
         chosen = dict(sources=sources, interlaced=interlaced, left_out=left_out, targets=targets)
+        if SOFT_LIMIT is not None:
+            chosen["sources"], chosen["through_sd"], chosen["soft"] = drop_soft(sources)
+            if STOP:   # a stop cuts the measure short: nothing is kept, the next run selects again
+                print(f"stopped by signal {STOP[0]} during the selection", flush=True)
+                return None
         selection.write_text(json.dumps(chosen, indent=1))
     if chosen["targets"] != targets:
         raise SystemExit(f"{selection} was made for {chosen['targets']}, not {targets}; refusing to mix")
@@ -294,7 +397,7 @@ def cut(root, targets, manifest):
         assert not excluded(s["path"]), s["path"]
     groups = series_of(chosen["sources"])
     known = {n for f in (out / "records").glob("*.json") for n in json.loads(f.read_text())["tiles"]}
-    for sub in ("lq", "tjsd"):   # tiles of a series that was killed before its record are not part of the set
+    for sub in ("lq", TARGET_DIR):   # tiles of a series that was killed before its record are not part of the set
         for f in (out / sub).iterdir():
             if f.name not in known:
                 f.unlink()
@@ -323,15 +426,19 @@ def cut(root, targets, manifest):
     return chosen, groups
 
 
+def load_teacher(teacher):
+    return tj.load_teacher_half(teacher) if HALF else tj.load_teacher(teacher)
+
+
 def redraw_all(root, teacher, manifest):
     out = root / FOLDER
-    for stale in list((out / "tjsd").glob("*.part")) + list((out / "lq").glob("*.part")):
+    for stale in list((out / TARGET_DIR).glob("*.part")) + list((out / "lq").glob("*.part")):
         stale.unlink()
     names = sorted(p.name for p in (out / "lq").iterdir())
-    todo = [n for n in names if not present(out / "tjsd" / n)]
+    todo = [n for n in names if not present(out / TARGET_DIR / n)]
     used, started, shown = tj.tree_bytes(root), time.monotonic(), None
     print(f"{len(names) - len(todo)}/{len(names)} redrawn, {len(todo)} to do", flush=True)
-    apply = tj.load_teacher(teacher) if todo else None
+    apply = load_teacher(teacher) if todo else None
     for i, name in enumerate(todo):
         if STOP:
             print(f"stopped by signal {STOP[0]} after {i} tiles", flush=True)
@@ -340,7 +447,7 @@ def redraw_all(root, teacher, manifest):
         if used + estimate > manifest["ceiling_bytes"]:
             raise SystemExit(f"disk ceiling: {used} bytes under {root} + about {estimate} would pass "
                              f"{manifest['ceiling_bytes']}")
-        used += write_tile(out / "tjsd" / name, apply(read_tile(out / "lq" / name)))
+        used += write_tile(out / TARGET_DIR / name, apply(read_tile(out / "lq" / name)))
         now = time.monotonic()
         if shown is None or now - shown >= PROGRESS_SECONDS or i + 1 == len(todo):
             rate = (i + 1) / (now - started)
@@ -363,19 +470,22 @@ def entry_of(root, teacher, teacher_sha, chosen, groups, names):
         for name in record["tiles"]:
             tiles_of[name] = kind
     assert sorted(tiles_of) == names, "records and lq/ disagree"
+    soft = {} if SOFT_LIMIT is None else dict(
+        soft_limit=SOFT_LIMIT, soft_series_not_used={k: chosen["through_sd"][k] for k in chosen["soft"]},
+        through_sd=("share of the stroke firmness (mean of the highest 1% of the luma gradient) left after the frame "
+                    f"goes through 480 lines and back; median of {SOFT_FILES} files x {SOFT_FRAMES} frames per "
+                    "series; a series above soft_limit is an enlargement of an SD master and is not used"),
+        through_sd_of_the_series_used={k: v for k, v in chosen["through_sd"].items() if k not in chosen["soft"]})
     return dict(
-        folder=FOLDER, lq="lq", target="tjsd", tile=TILE, tiles=len(names), seed=SEED, targets=chosen["targets"],
+        folder=FOLDER, lq="lq", target=TARGET_DIR, tile=TILE, tiles=len(names), seed=SEED, targets=chosen["targets"],
         classes={k: dict(tiles=sum(per[k].values()), series=len(per[k]), per_series=per[k]) for k in CLASSES},
         teacher=Path(teacher).name, teacher_sha256=teacher_sha,
-        recipe=("library frame decoded by ffmpeg at its own size, 8-bit 4:4:4 (scale flags=bicubic, sws_dither none: "
-                "gates.py's flicker-gate road), nothing cleaned before; 256x256 tiles at even positions, "
-                f"degrade.py's detail rule (Sobel score >= {MIN_SCORE}); target = teacher_janai.py's redraw by the SD "
-                "Compact model on every tile, the 720-line ones included, 512x512; PNG R=Y', G=Cb, B=Cr"),
+        recipe=RECIPE.format(score=MIN_SCORE),
         frames=("progressive files only (stream field order and 12 sampled frames); frames with combing above "
                 f"{COMB_LIMIT} skipped"),
         excluded_series=sorted(EXCLUDED), excluded_files=chosen["left_out"], interlaced_not_used=chosen["interlaced"],
-        sources=sources,
-        bytes=sum((out / sub / n).stat().st_size for sub in ("lq", "tjsd") for n in names))
+        sources=sources, **soft,
+        bytes=sum((out / sub / n).stat().st_size for sub in ("lq", TARGET_DIR) for n in names))
 
 
 def generate(root, teacher, targets):
@@ -390,12 +500,14 @@ def generate(root, teacher, targets):
         return EXIT_STOPPED
     chosen, groups = done
     out = root / FOLDER
-    if sorted(p.name for p in (out / "tjsd").iterdir()) != names or not all(present(out / "tjsd" / n) for n in names):
-        raise SystemExit(f"{FOLDER}/tjsd does not hold exactly the {len(names)} tiles of lq")
+    if sorted(p.name for p in (out / TARGET_DIR).iterdir()) != names \
+            or not all(present(out / TARGET_DIR / n) for n in names):
+        raise SystemExit(f"{FOLDER}/{TARGET_DIR} does not hold exactly the {len(names)} tiles of lq")
     manifest = json.loads((root / "manifest.json").read_text())
     manifest[KEY] = entry_of(root, teacher, teacher_sha, chosen, groups, names)
     write_manifest(root, manifest)
-    brief = {k: v for k, v in manifest[KEY].items() if k not in ("sources", "interlaced_not_used")}
+    brief = {k: v for k, v in manifest[KEY].items()
+             if k not in ("sources", "interlaced_not_used", "through_sd_of_the_series_used")}
     print("complete:", json.dumps(brief), flush=True)
     return 0
 
@@ -412,32 +524,39 @@ def verify(root, teacher, count, seed=0):
     groups = series_of(json.loads((out / "selection.json").read_text())["sources"])
     names = sorted(p.name for p in (out / "lq").iterdir())
     drawn = random.Random(seed).sample(names, min(count, len(names)))
-    apply = tj.load_teacher(teacher)
+    apply = load_teacher(teacher)
     scratch = out / ".verify.png"   # same encoder road as the stored file, so the bytes can be compared
     differing = []
     try:
         for name in drawn:
             head, at, x, y = name[:-4].split("_")
-            source = groups[int(head[2:4])][2][int(head[5:7])]
+            index, number = re.fullmatch(r"[a-z]+(\d+)f(\d+)", head).groups()
+            source = groups[int(index)][2][int(number)]
             frame = decode_frame(source["path"], int(at[1:]) / 1000, source["width"], source["height"])
             tile = np.ascontiguousarray(frame[int(y):int(y) + TILE, int(x):int(x) + TILE])
-            for sub, picture in (("lq", tile), ("tjsd", apply(tile))):
+            for sub, picture in (("lq", tile), (TARGET_DIR, apply(tile))):
                 write_tile(scratch, picture)
                 if scratch.read_bytes() != (out / sub / name).read_bytes():
                     differing.append(f"{sub}/{name}")
     finally:
         scratch.unlink(missing_ok=True)
-    print(f"verify {'FAIL' if differing else 'ok'}: {len(drawn)} tiles x (lq, tjsd), "
+    print(f"verify {'FAIL' if differing else 'ok'}: {len(drawn)} tiles x (lq, {TARGET_DIR}), "
           f"{len(differing)} files differ byte for byte" + (f", first {differing[0]}" if differing else ""))
     return 1 if differing else 0
 
 
 def main(argv):
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    which = argparse.ArgumentParser(add_help=False)
+    which.add_argument("--set", choices=sorted(SETS), default="sd")
+    use(which.parse_known_args(argv)[0].set)
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+                                 parents=[which])
     ap.add_argument("--root", type=Path, default=ROOT)
-    ap.add_argument("--teacher", type=Path, help="default: the SD Compact model under ROOT/yardstick")
-    ap.add_argument("--sd", type=int, default=TARGET["sd"], help="tiles wanted from sources of at most 576 lines")
-    ap.add_argument("--hd", type=int, default=TARGET["720"], help="tiles wanted from 720-line sources")
+    ap.add_argument("--teacher", type=Path, help="default: the set's model under ROOT/yardstick")
+    for kind in CLASSES:
+        least, most = HEIGHTS[kind]
+        ap.add_argument(FLAGS[kind], dest=f"want_{kind}", type=int, default=TARGET[kind],
+                        help=f"tiles wanted from sources of {least} to {most} lines")
     ap.add_argument("--verify", type=int, nargs="?", const=10)
     ap.add_argument("--seed", type=int, default=0, help="--verify's draw; another seed checks other tiles")
     a = ap.parse_args(argv)
@@ -446,7 +565,7 @@ def main(argv):
         return verify(a.root, teacher, a.verify, a.seed)
     for number in (signal.SIGINT, signal.SIGTERM):
         signal.signal(number, lambda n, _frame: STOP.append(n))
-    return generate(a.root, teacher, {"sd": a.sd, "720": a.hd})
+    return generate(a.root, teacher, {kind: getattr(a, f"want_{kind}") for kind in CLASSES})
 
 
 if __name__ == "__main__":

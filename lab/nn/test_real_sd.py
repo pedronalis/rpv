@@ -283,5 +283,109 @@ class Generate(unittest.TestCase):
         self.assertEqual(self.run_main("--verify", "100"), 1)
 
 
+def enlarged(seed, width, height):
+    """The drawing made at 480 lines and enlarged: what a 1080-line file of an SD master holds."""
+    small = drawing(seed, round(width * 480 / height / 2) * 2, 480)
+    return np.ascontiguousarray(cv2.resize(small, (width, height), interpolation=cv2.INTER_CUBIC))
+
+
+class HdSet(unittest.TestCase):
+    """--set hd: frames of 1080 lines, 512x512 pairs, the b1x target; enlargements of SD masters stay out."""
+
+    def setUp(self):
+        rs.use("hd")
+        self.addCleanup(rs.use, "sd")
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name) / "set"
+        self.out = self.root / "anime/real-hd"
+        self.series = {}
+        for label, count in (("Sharp", 2), ("Other", 1), ("Soft", 2)):
+            for i in range(count):
+                path = Path(tmp.name) / "library" / label / f"{label}-{i}.mkv"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(label.encode() * (i + 1))
+                self.series.setdefault(label, []).append(str(path))
+        self.teacher = self.root / "yardstick/fake.onnx"
+        self.teacher.parent.mkdir(parents=True)
+        self.teacher.write_bytes(b"model one")
+        (self.root / "manifest.json").write_text(json.dumps(dict(ceiling_bytes=10 ** 9, tiles=1)))
+        facts = dict(width=704, height=1080, pix_fmt="yuv420p10le", duration=1000.0, field_order="progressive")
+        for name, fake in (("library_series", lambda: (self.series, {"Arslan Senki": 25})),
+                           ("probe", lambda path: dict(facts)), ("is_progressive", lambda path, info: True),
+                           ("decode_frame", self.decode), ("FRAMES_PER_FILE", 4)):
+            patcher = mock.patch.object(rs, name, fake)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        patcher = mock.patch.object(tj, "load_teacher_half",
+                                    lambda path: lambda ycc: tj.redraw(nearest, ycc, half=True))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        for number in (signal.SIGINT, signal.SIGTERM):
+            self.addCleanup(signal.signal, number, signal.getsignal(number))
+        self.addCleanup(rs.STOP.clear)
+
+    def decode(self, path, at, width, height):
+        seed = abs(hash((os.path.basename(path), round(at * 1000)))) % 2 ** 32
+        return (enlarged if "Soft" in path else drawing)(seed, width, height)
+
+    def run_main(self, *extra):
+        return rs.main(["--set", "hd", "--root", str(self.root), "--teacher", str(self.teacher), "--tiles", "8", *extra])
+
+    def test_only_1080_lines_and_the_series_of_the_votes_and_proofs_are_out(self):
+        self.assertEqual([rs.class_of(h) for h in (480, 720, 1078, 1080, 1088, 2160)],
+                         [None, None, None, "1080", None, None])
+        for path in ("[Shinkai] Arslan Senki/01.mkv", "Mushoku Tensei - Isekai Ittara Honki Dasu/S01E02.mkv",
+                     "Frieren e a Jornada para o Além/E03.mkv", "Sousou no Frieren/03.mkv",
+                     "Kill la Kill-[EmmidSubs & Ot4co]/03.mkv", "Lazarus.S01.1080p.AMZN/E03.mkv",
+                     "[YusukeFLA] Samurai Champloo [BD] [1080p]/05.mkv", "Texhnolyze/01.mkv", "Bokurano/18.mkv",
+                     "[Erai-raws] Ashita no Joe 2 - 01 ~ 47/01.mkv", "TO.BE.HERO.X.S01.1080p/E01.mkv",
+                     "GNOSIA.S01.1080p.CR.WEB-DL/E01.mkv", "Gantz.2004.Dual.Audio.Upscale.1080p-CaNNIbal/01.mkv",
+                     "Sailor Moon Clássico – 1992-1993/001.mkv", "InuYasha - 2000-2006 - Bluray 1080p/001.mkv"):
+            self.assertIsNotNone(rs.excluded(path), path)
+        for path in ("Trigun/01.mkv", "Solo.Leveling.2024.1080p.BluRay/01.mkv", "Akudama Drive/02.mkv"):
+            self.assertIsNone(rs.excluded(path), path)
+        self.assertEqual(rs.label_of("Ajin 2nd Season -"), rs.label_of("Ajin -"))
+
+    def test_a_frame_enlarged_from_480_lines_is_told_from_a_frame_drawn_at_1080(self):
+        sharp = rs.through_sd(drawing(1, 704, 1080)[..., 0])
+        soft = rs.through_sd(enlarged(1, 704, 1080)[..., 0])
+        self.assertLess(sharp, rs.SOFT_LIMIT)
+        self.assertGreater(soft, rs.SOFT_LIMIT)
+
+    def test_pairs_of_512_with_a_target_of_the_same_size_and_the_soft_series_left_out(self):
+        self.assertEqual(self.run_main(), 0)
+        names = sorted(p.name for p in (self.out / "lq").iterdir())
+        self.assertEqual(len(names), 8)
+        self.assertEqual(sorted(p.name for p in (self.out / "t1b").iterdir()), names)
+        self.assertTrue(all(n.startswith("fh") for n in names))
+        for name in names:
+            lq, target = rs.read_tile(self.out / "lq" / name), rs.read_tile(self.out / "t1b" / name)
+            self.assertEqual((lq.shape, target.shape), ((512, 512, 3), (512, 512, 3)))
+            self.assertTrue(np.array_equal(target, tj.redraw(nearest, lq, half=True)))
+        entry = json.loads((self.root / "manifest.json").read_text())["real_hd"]
+        self.assertEqual((entry["folder"], entry["target"], entry["tile"], entry["tiles"]),
+                         ("anime/real-hd", "t1b", 512, 8))
+        self.assertEqual(sorted(entry["classes"]["1080"]["per_series"]), ["Other", "Sharp"])
+        self.assertEqual(list(entry["soft_series_not_used"]), ["Soft"])
+        self.assertGreater(entry["soft_series_not_used"]["Soft"], rs.SOFT_LIMIT)
+        self.assertEqual(sorted(entry["through_sd_of_the_series_used"]), ["Other", "Sharp"])
+        self.assertEqual(entry["excluded_files"], {"Arslan Senki": 25})
+        self.assertFalse(any("Soft" in s["path"] for s in entry["sources"]))
+        self.assertNotIn("real_sd", json.loads((self.root / "manifest.json").read_text()))
+        self.assertEqual(self.run_main("--verify", "8"), 0)
+        path = self.out / "t1b" / names[3]
+        ycc = rs.read_tile(path).copy()
+        ycc[5, 5, 0] = (int(ycc[5, 5, 0]) + 1) % 256
+        assert cv2.imwrite(str(path), np.ascontiguousarray(ycc[..., ::-1]), [cv2.IMWRITE_PNG_COMPRESSION, 3])
+        self.assertEqual(self.run_main("--verify", "8"), 1)
+
+    def test_the_sd_set_is_the_default_again_after_use(self):
+        rs.use("sd")
+        self.assertEqual((rs.FOLDER, rs.KEY, rs.TARGET_DIR, rs.TILE, rs.SOFT_LIMIT),
+                         ("anime/real-sd", "real_sd", "tjsd", 256, None))
+        self.assertEqual(rs.TARGET, {"sd": 3800, "720": 1900})
+
+
 if __name__ == "__main__":
     unittest.main()
