@@ -710,12 +710,13 @@ class Measure(unittest.TestCase):
 
 JUDGED = ('R2J', 'R2Jg', 'R1J', 'R1Jg')   # the AnimeJaNai-target runs: pixel stage, then the stage with a judge
 SD = ('R2S', 'R2Sg', 'R2Sp', 'R2Sf')      # the same two stages on the AnimeJaNai SD Compact targets, the second one without the judge, and the full run of the first
+B1X = ('R1JB',)                          # R1L on target B of the 1080p diagnosis plus real 1080-line pairs
 
 
 class Models(unittest.TestCase):
     def test_the_command_line_accepts_the_judged_models(self):
         for command, called in (('train', 'train'), ('measure', 'measure')):
-            for model in JUDGED + SD:
+            for model in JUDGED + SD + B1X:
                 with self.subTest(command=command, model=model), mock.patch.object(lab.signal, 'signal'), \
                         mock.patch.object(lab, called, return_value=0) as run:
                     self.assertEqual(lab.main([command, model]), 0)
@@ -733,7 +734,7 @@ class Models(unittest.TestCase):
         self.assertIn('R2J: no config yet', [call.args[0] for call in shown.call_args_list])
 
     def test_every_model_has_a_config_with_its_own_name_and_iterations(self):
-        self.assertEqual(lab.MODELS, ('A', 'B', 'C', 'D', 'E', 'Dq', 'Eq', 'F', 'G', 'H', 'R2', 'R1a', 'R1b', 'R2L', 'R1L', 'R1S', 'R2T1', 'R2T2', 'R2E', 'R2F', 'R2G') + JUDGED + SD)
+        self.assertEqual(lab.MODELS, ('A', 'B', 'C', 'D', 'E', 'Dq', 'Eq', 'F', 'G', 'H', 'R2', 'R1a', 'R1b', 'R2L', 'R1L', 'R1S', 'R2T1', 'R2T2', 'R2E', 'R2F', 'R2G') + JUDGED + SD + B1X)
         for model in lab.MODELS:
             if model in JUDGED and not (lab.LAB / 'configs' / f'{model}.yml').exists():
                 continue   # accepted by the guard before the config is written
@@ -827,6 +828,27 @@ class Models(unittest.TestCase):
         self.assertEqual(lab.config_value(config, 'total_iter'), '150000')
         self.assertEqual(lab.config_value(config, 'save_checkpoint_freq'), '5000')
         self.assertIn('milestones: [75000, 120000]', config.read_text())   # both inside the run
+
+    def test_r1jb_is_r1l_on_target_b_plus_the_real_pairs_for_20k_iterations(self):
+        keys = r'^(#|name:|    dataroot_(gt|lq):|  pretrain_network_g:|  total_iter:)'
+        roots = lambda side: re.search(rf'^    dataroot_{side}: \[(.*)\]$', lab.config_path('R1JB').read_text(),
+                                       re.M).group(1).split(', ')
+        body = lambda m: [l for l in lab.config_path(m).read_text().splitlines() if not re.match(keys, l)]
+        self.assertEqual(body('R1JB'), body('R1L'))   # same network, seed, rate, pixel losses and checkpoint pace
+        config = lab.config_path('R1JB')
+        data = '/media/SSD/IA/rpv-nn/anime/'
+        # The real pairs (real_sd.py --set hd) 6000, listed 2 times beside the 10803 of the set: 53% of the samples.
+        self.assertEqual(roots('gt'), [data + 'full-janai/t1b'] + [data + 'real-hd/t1b'] * 2)
+        self.assertEqual(roots('lq'), [data + 'lq1x'] + [data + 'real-hd/lq'] * 2)
+        self.assertEqual(lab.config_value(config, 'name'), 'rpv-R1JB')
+        self.assertEqual(lab.config_value(config, 'pretrain_network_g'),
+                         'experiments/rpv-R1L/models/net_g_ema_800000.safetensors')
+        self.assertEqual(lab.config_value(config, 'total_iter'), '20000')
+        self.assertEqual(lab.config_value(config, 'save_checkpoint_freq'), '1000')
+        text = config.read_text()
+        self.assertEqual(re.findall(r'- type: (\w+)', text), ['charbonnierloss', 'mssimloss'])   # pixel only: no judge
+        for absent in ('network_d', 'ganloss', 'perceptual'):
+            self.assertNotIn(absent, text.split('\n', 1)[1])
 
     def test_r2e_is_r2t2_fine_tuned_on_the_pilot(self):
         config = lab.config_path('R2E')

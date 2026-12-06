@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """GPU guard for the rpv restoration lab (lab/nn).
 
-  phase9-lab.py train <A|B|...|R2Sg|R2Sp|R2Sf>  (see MODELS) chunks of <= 15 min until the config's iterations are done
+  phase9-lab.py train <A|B|...|R2Sp|R2Sf|R1JB>  (see MODELS) chunks of <= 15 min until the config's iterations are done
   phase9-lab.py measure <model> --iterations N  iterations/s and projected hours -> target/phase9/lab/measure-<model>.json
   phase9-lab.py teacher [--verify]              lab/nn/teacher.py (the redraw target) in the same chunks, same checks
   phase9-lab.py status
@@ -42,7 +42,8 @@ MODELS = ('A', 'B', 'C', 'D', 'E', 'Dq', 'Eq', 'F', 'G', 'H',   # Dq, Eq: D and 
           'R2J', 'R2Jg', 'R1J', 'R1Jg',                            # R2G and R1L on the AnimeJaNai targets: pixel stage, then the stage with a judge (GAN)
           'R2S', 'R2Sg',                                           # R2J and R2Jg on the AnimeJaNai SD Compact targets (firmer line); judge stage with a light perceptual loss
           'R2Sp',                                                  # R2Sg without the judge: the light perceptual loss alone
-          'R2Sf')                                                  # R2S for 150k iterations with the rate falling twice: the full run of the pixel stage
+          'R2Sf',                                                  # R2S for 150k iterations with the rate falling twice: the full run of the pixel stage
+          'R1JB')                                                  # R1L on target B (AnimeJaNai HD 2x, then the 2x2 mean) plus real 1080-line pairs: the 1080p pilot's pixel stage
 
 
 def main_checkout():
