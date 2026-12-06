@@ -709,7 +709,7 @@ class Measure(unittest.TestCase):
 
 
 JUDGED = ('R2J', 'R2Jg', 'R1J', 'R1Jg')   # the AnimeJaNai-target runs: pixel stage, then the stage with a judge
-SD = ('R2S', 'R2Sg', 'R2Sp')              # the same two stages on the AnimeJaNai SD Compact targets, and the second one without the judge
+SD = ('R2S', 'R2Sg', 'R2Sp', 'R2Sf')      # the same two stages on the AnimeJaNai SD Compact targets, the second one without the judge, and the full run of the first
 
 
 class Models(unittest.TestCase):
@@ -815,6 +815,18 @@ class Models(unittest.TestCase):
                          'experiments/rpv-R2S/models/net_g_ema_20000.safetensors')
         self.assertEqual(lab.config_value(config, 'total_iter'), '40000')
         self.assertIn('milestones: [75000, 120000]', config.read_text())
+
+    def test_r2sf_is_r2s_for_150k_iterations_with_the_rate_falling_twice(self):
+        keys = r'^(#|name:|    milestones:|  total_iter:|  save_checkpoint_freq:)'
+        body = lambda m: [l for l in lab.config_path(m).read_text().splitlines() if not re.match(keys, l)]
+        self.assertEqual(body('R2Sf'), body('R2S'))   # same start, data, losses, seed and network
+        config = lab.config_path('R2Sf')
+        self.assertEqual(lab.config_value(config, 'name'), 'rpv-R2Sf')
+        self.assertEqual(lab.config_value(config, 'pretrain_network_g'),
+                         'experiments/rpv-R2G/models/net_g_ema_150000.safetensors')
+        self.assertEqual(lab.config_value(config, 'total_iter'), '150000')
+        self.assertEqual(lab.config_value(config, 'save_checkpoint_freq'), '5000')
+        self.assertIn('milestones: [75000, 120000]', config.read_text())   # both inside the run
 
     def test_r2e_is_r2t2_fine_tuned_on_the_pilot(self):
         config = lab.config_path('R2E')
