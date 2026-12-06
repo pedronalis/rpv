@@ -551,7 +551,7 @@ impl Net {
     pub const ALL: [Net; 3] = [Net::Restore2xAnime, Net::Restore1xAnime, Net::Restore1xFilm];
     pub fn file_name(self) -> &'static str {
         match self {
-            Net::Restore2xAnime => "rpv-restore2x-anime-v1.rpvnn",
+            Net::Restore2xAnime => "rpv-restore2x-anime-v2.rpvnn",
             Net::Restore1xAnime => "rpv-restore1x-anime-v1.rpvnn",
             Net::Restore1xFilm => "rpv-restore1x-film-v1.rpvnn",
         }
