@@ -66,10 +66,9 @@ impl Rest {
 enum Command {
     Seek(f64),
     Restore(crate::controls::Position),
-    Audio,
-    Subtitle,
-    SelectAudio(u32),
-    SelectSubtitle(Option<u32>),
+    /// The track and the instant it lands at, as the window read it.
+    SelectAudio(u32, f64),
+    SelectSubtitle(Option<u32>, f64),
 }
 struct Snapshot {
     current: Option<Frame>,
@@ -556,14 +555,18 @@ impl Playback {
         let time = time
             .max(0.0)
             .min(self.duration.map_or(f64::MAX, |d| d.as_secs_f64()));
+        self.command_async(Command::Seek(time), time)
+    }
+    /// Sends `command` without waiting, as `seek_async`; `time` is where it lands.
+    fn command_async(&mut self, command: Command, time: f64) -> Result<()> {
         let Some(worker) = &self.worker else {
-            return self.seek(time);
+            return self.command(command);
         };
         worker
             .commands
             .as_ref()
             .unwrap()
-            .send((self.generation.wrapping_add(1), Command::Seek(time)))
+            .send((self.generation.wrapping_add(1), command))
             .map_err(|_| disconnected())?;
         worker.wake();
         self.generation = self.generation.wrapping_add(1);
@@ -585,21 +588,56 @@ impl Playback {
         self.command(Command::Restore(saved.clone()))
     }
     pub fn cycle_audio(&mut self) -> Result<()> {
-        self.command(Command::Audio)
+        self.fresh_tracks()?;
+        let indices: Vec<u32> = self.stream_indices(StreamKind::Audio).collect();
+        if indices.is_empty() {
+            return Ok(());
+        }
+        let next = self
+            .audio_index
+            .and_then(|id| indices.iter().position(|i| *i == id))
+            .map_or(0, |i| (i + 1) % indices.len());
+        if self.audio_index == Some(indices[next]) {
+            // One track: nothing to change, nothing to reposition.
+            return Ok(());
+        }
+        self.select_audio(indices[next])
+    }
+    /// The worker may have changed tracks on its own (a chained stream): the cycle starts
+    /// from what it plays.
+    fn fresh_tracks(&mut self) -> Result<()> {
+        if self.worker.is_some() {
+            self.drain_notices()?;
+        }
+        Ok(())
+    }
+    fn stream_indices(&self, kind: StreamKind) -> impl Iterator<Item = u32> + '_ {
+        self.demux
+            .streams
+            .iter()
+            .filter(move |s| s.kind == kind)
+            .map(|s| s.index)
     }
     /// The next subtitle, as `j`: with a file beside the video, that file, then none, then
     /// each embedded track.
     pub fn cycle_subtitle(&mut self) -> Result<()> {
+        self.fresh_tracks()?;
+        let embedded: Vec<u32> = self.stream_indices(StreamKind::Subtitle).collect();
         if self.sidecar.is_empty() {
-            return self.command(Command::Subtitle);
+            // None, then each embedded track.
+            let next = match self.subtitle_index {
+                None => embedded.first().copied(),
+                Some(i) => embedded
+                    .iter()
+                    .position(|e| *e == i)
+                    .and_then(|n| embedded.get(n + 1).copied()),
+            };
+            if next == self.subtitle_index {
+                // No embedded track: nothing to change, nothing to reposition.
+                return Ok(());
+            }
+            return self.select_subtitle(next);
         }
-        let embedded: Vec<u32> = self
-            .demux
-            .streams
-            .iter()
-            .filter(|s| s.kind == StreamKind::Subtitle)
-            .map(|s| s.index)
-            .collect();
         if self.sidecar_shown {
             if self.subtitle_index.is_none() {
                 // Nothing decodes under the file: hiding it needs no seek.
@@ -631,18 +669,55 @@ impl Playback {
         }
         self.sidecar_shown = true;
         if self.subtitle_index.is_some() {
-            self.command(Command::SelectSubtitle(None))?;
+            self.change_subtitle(None)?;
         }
         Ok(())
     }
-    /// Plays the audio stream `index`, as `#` does when it reaches it.
+    /// Plays the audio stream `index`, as `#` does when it reaches it. With the read-ahead
+    /// worker it returns at once: the picture on screen holds until the new track lands
+    /// (`take_jump`), and `audio_index` already names it.
     pub fn select_audio(&mut self, index: u32) -> Result<()> {
-        self.command(Command::SelectAudio(index))
+        if !self.stream_indices(StreamKind::Audio).any(|i| i == index) {
+            return Err(Error::Invalid("audio stream index".into()));
+        }
+        let time = self.track_change_time();
+        self.command_async(Command::SelectAudio(index, time), time)?;
+        self.audio_index = Some(index);
+        Ok(())
     }
-    /// Shows the subtitle stream `index`, or none, as `j` does when it reaches it.
+    /// Where a track change lands: the seek in flight's target, else the picture on screen,
+    /// inside the file as the worker clamps a seek.
+    fn track_change_time(&self) -> f64 {
+        self.seeking
+            .unwrap_or_else(|| self.audio.clock())
+            .max(0.0)
+            .min(self.duration.map_or(f64::MAX, |d| d.as_secs_f64()))
+    }
+    /// Shows the subtitle stream `index`, or none, as `j` does when it reaches it; without
+    /// waiting, as `select_audio`.
     pub fn select_subtitle(&mut self, index: Option<u32>) -> Result<()> {
+        self.check_subtitle(index)?;
         self.sidecar_shown = false;
-        self.command(Command::SelectSubtitle(index))
+        self.change_subtitle(index)
+    }
+    fn check_subtitle(&self, index: Option<u32>) -> Result<()> {
+        match index {
+            Some(index) if !self.stream_indices(StreamKind::Subtitle).any(|i| i == index) => {
+                Err(Error::Invalid("subtitle stream index".into()))
+            }
+            _ => Ok(()),
+        }
+    }
+    fn change_subtitle(&mut self, index: Option<u32>) -> Result<()> {
+        self.check_subtitle(index)?;
+        let time = self.track_change_time();
+        self.command_async(Command::SelectSubtitle(index, time), time)?;
+        self.subtitle_index = index;
+        if self.seeking.is_some() {
+            // The old track's lines leave with it; the new track's arrive when it lands.
+            self.cues.clear();
+        }
+        Ok(())
     }
     pub fn subtitle_revision(&self) -> (u64, u64, bool, Option<u32>, bool) {
         (
@@ -738,11 +813,36 @@ fn execute(media: &mut Decoder, command: Command) -> Result<()> {
     match command {
         Command::Seek(time) => media.seek(time),
         Command::Restore(position) => media.restore(&position),
-        Command::Audio => media.cycle_audio(),
-        Command::Subtitle => media.cycle_subtitle(),
-        Command::SelectAudio(index) => media.select_audio(index),
-        Command::SelectSubtitle(index) => media.select_subtitle(index),
+        Command::SelectAudio(index, time) => {
+            media.choose_audio(index)?;
+            media.seek(time)
+        }
+        Command::SelectSubtitle(index, time) => {
+            media.choose_subtitle(index)?;
+            media.seek(time)
+        }
     }
+}
+/// Every command repositions: its tracks are chosen, then the seek to its target begins.
+/// True when the first picture is worth a preview: a track change stays at the picture on
+/// screen, which a keyframe before it would only replace for a moment.
+fn begin(media: &mut Decoder, command: Command) -> Result<(f64, bool)> {
+    let (time, preview) = match command {
+        Command::Seek(time) => (time, true),
+        Command::Restore(position) => {
+            media.choose_saved_tracks(&position);
+            (position.seconds, true)
+        }
+        Command::SelectAudio(index, time) => {
+            media.choose_audio(index)?;
+            (time, false)
+        }
+        Command::SelectSubtitle(index, time) => {
+            media.choose_subtitle(index)?;
+            (time, false)
+        }
+    };
+    Ok((media.seek_begin(time)?, preview))
 }
 fn decode(
     mut media: Decoder,
@@ -774,11 +874,8 @@ fn decode(
             Err(mpsc::TryRecvError::Disconnected) => return,
         };
         if let Some((next, command)) = command {
+            // A newer command seeks too: it takes over the held clock.
             if let Some((_, received, _)) = seeking.take() {
-                // A newer seek takes over the held clock; anything else gets it back.
-                if !matches!(command, Command::Seek(_)) {
-                    media.seek_end();
-                }
                 if let Some(stats) = media.seek_stats.take() {
                     eprintln!(
                         "{}",
@@ -790,28 +887,16 @@ fn decode(
             let received = std::time::Instant::now();
             ended = false;
             backpressure = false;
-            if let Command::Seek(time) = command {
-                match media.seek_begin(time) {
-                    Ok(time) => seeking = Some((time, received, false)),
-                    Err(error) => {
-                        media.seek_end();
-                        media.seek_stats = None;
-                        if output.send(Output::Reply(generation, Err(error))).is_err() {
-                            return;
-                        }
+            match begin(&mut media, command) {
+                // A track change sends no preview: it counts as already sent.
+                Ok((time, preview)) => seeking = Some((time, received, !preview)),
+                Err(error) => {
+                    media.seek_end();
+                    media.seek_stats = None;
+                    if output.send(Output::Reply(generation, Err(error))).is_err() {
+                        return;
                     }
                 }
-                continue;
-            }
-            let state = execute(&mut media, command).map(|()| Snapshot::take(&mut media));
-            // Every command that repositions (seek, restore, track change) logs its seek once.
-            if let (Some(stats), true) = (media.seek_stats.take(), state.is_ok()) {
-                eprintln!("{}", stats.line(received, std::time::Instant::now()));
-            }
-            cues_version = Some(media.cues_version);
-            tracks = (media.audio_index, media.subtitle_index);
-            if output.send(Output::Reply(generation, state)).is_err() {
-                return;
             }
             continue;
         }

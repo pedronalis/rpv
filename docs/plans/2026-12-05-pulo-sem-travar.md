@@ -70,3 +70,24 @@ Sessão Fable planeja e revisa. Implementação: subagente Fable, esforço mediu
 | Imagem do destino | | idêntica (0/255) |
 
 Etapa 4: Hi10 com 8 núcleos só no pulo ficou (`fdc32c3`). x265 pela placa: 0,08-0,26 s no isolado, sem candidato acima do ruído; os 1-3 s antigos não se reproduziram.
+
+## Adendo (06/12): troca de faixa sem travar
+
+Pedro, 06/12: "Pode seguir com tudo" (os dois itens do estacionamento; sem publicar).
+
+### Contratos
+
+- `Playback::select_audio(i)`, `select_subtitle(i)`, `cycle_audio()`, `cycle_subtitle()` e `show_sidecar()` voltam na hora quando há trabalhador; o índice novo já vale no handle (`audio_index`/`subtitle_index`), as legendas da faixa velha somem na hora, e a imagem na tela fica até a faixa nova pousar (`take_jump() == Some(Jump::Landed)`, sem `Preview`).
+- O ciclo das faixas passa a ser calculado no handle, na mesma ordem de `Decoder::cycle_audio`/`cycle_subtitle`; índice que não existe no arquivo é recusado antes de mudar qualquer coisa.
+- Trabalhador: todo comando reposiciona pelo caminho em fatias (`begin` escolhe as faixas e chama `seek_begin`); comando novo herda o relógio segurado do anterior. `Command::Audio`/`Subtitle` saem.
+- `Decoder::select_audio`/`select_subtitle`/`restore` continuam bloqueantes (escolha + `seek`) para o caminho sem trabalhador e os testes.
+
+### Etapas
+
+- [ ] A. Medir antes (instalado `7225957c`, isolado): troca de áudio e de legenda, Hi10 e x265. Prova: `medidas/tr-antes-*`.
+- [ ] B. 🔍 Implementar com testes (volta na hora, sem prévia, pousa onde estava, durante um pulo pousa no destino do pulo, índice inválido recusado, ordem igual à do decodificador). Prova: `cpu-proof-guard.py --heavy -- cargo test --release -p rpv` + check Windows; `/code-review high`.
+- [ ] C. Medir depois intercalado, instalar com volta, aquecer o cache, registrar no handoff.
+
+### Abertura no meio do arquivo: não entra
+
+Medido: Hi10 retomado em 275 s leva 0,41-0,50 s decodificando até o ponto; x265 0,04-0,10 s. A janela nova mostra preto até a primeira imagem; assíncrona, mostraria o mesmo preto pelo mesmo tempo (ou o quadro-chave errado piscando antes da imagem certa). O único ganho seria aceitar tecla nesses 0,4 s. Abrir outro arquivo com a janela já aberta também congela, mas a maior parte é a abertura do arquivo em si, que roda na thread da janela: remédio maior, fica no estacionamento.

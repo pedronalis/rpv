@@ -729,6 +729,11 @@ impl Decoder {
         self.pending.push_back(frame);
     }
     pub fn restore(&mut self, saved: &crate::controls::Position) -> Result<()> {
+        self.choose_saved_tracks(saved);
+        self.seek(saved.seconds)
+    }
+    /// The saved position's tracks, where the file still has them; the caller then seeks.
+    pub(crate) fn choose_saved_tracks(&mut self, saved: &crate::controls::Position) {
         if let Some(info) = self
             .demux
             .streams()
@@ -744,7 +749,6 @@ impl Decoder {
             .iter()
             .find(|s| s.index as i32 == saved.sub_idx && s.kind == StreamKind::Subtitle)
             .map(|s| s.index);
-        self.seek(saved.seconds)
     }
 }
 
@@ -882,7 +886,13 @@ impl Decoder {
 }
 
 impl Decoder {
+    #[cfg(test)]
     pub fn select_audio(&mut self, index: u32) -> Result<()> {
+        self.choose_audio(index)?;
+        self.seek(self.audio.clock())
+    }
+    /// Plays `index` from the next seek on; the caller then seeks.
+    pub(crate) fn choose_audio(&mut self, index: u32) -> Result<()> {
         let info = self
             .demux
             .streams()
@@ -891,8 +901,9 @@ impl Decoder {
             .ok_or_else(|| Error::Invalid("audio stream index".into()))?;
         self.audio_index = Some(index);
         self.audio_time_base = info.time_base;
-        self.seek(self.audio.clock())
+        Ok(())
     }
+    #[cfg(test)]
     pub fn cycle_audio(&mut self) -> Result<()> {
         let indices: Vec<_> = self
             .demux
@@ -910,6 +921,7 @@ impl Decoder {
         }
         Ok(())
     }
+    #[cfg(test)]
     pub fn cycle_subtitle(&mut self) -> Result<()> {
         let mut indices = vec![None];
         indices.extend(
@@ -925,8 +937,14 @@ impl Decoder {
             .map_or(0, |i| (i + 1) % indices.len());
         self.select_subtitle(indices[next])
     }
+    #[cfg(test)]
     /// Shows the subtitle stream `index`, or none.
     pub fn select_subtitle(&mut self, index: Option<u32>) -> Result<()> {
+        self.choose_subtitle(index)?;
+        self.seek(self.audio.clock())
+    }
+    /// Shows `index`, or none, from the next seek on; the caller then seeks.
+    pub(crate) fn choose_subtitle(&mut self, index: Option<u32>) -> Result<()> {
         if let Some(index) = index
             && !self
                 .demux
@@ -937,7 +955,7 @@ impl Decoder {
             return Err(Error::Invalid("subtitle stream index".into()));
         }
         self.subtitle_index = index;
-        self.seek(self.audio.clock())
+        Ok(())
     }
 }
 

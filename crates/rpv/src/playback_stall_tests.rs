@@ -925,3 +925,88 @@ fn a_blocking_seek_through_the_worker_lands_on_the_same_picture_as_without_it() 
     };
     assert_eq!(picture(true), picture(false));
 }
+
+#[test]
+fn a_track_change_returns_at_once_keeps_the_picture_and_lands_where_it_was() {
+    for paused in [true, false] {
+        let mut media = slow_buffered(paused, None);
+        // The fixture's one audio track: the cycle has nothing to change and never seeks.
+        let audio = media.audio_index;
+        media.cycle_audio().unwrap();
+        assert_eq!(media.audio_index, audio);
+        assert_eq!(media.seeking(), None);
+
+        let subtitle = media.subtitle_index;
+        let at = media.audio.clock();
+        let started = std::time::Instant::now();
+        media.cycle_subtitle().unwrap();
+        assert!(
+            started.elapsed() < AT_ONCE,
+            "the subtitle change waited {:?}",
+            started.elapsed()
+        );
+        assert_ne!(media.subtitle_index, subtitle, "the new track is not named at once");
+        assert!(media.subtitle_cues().is_empty(), "the old track's lines stayed");
+        let chosen = media.subtitle_index;
+        let jumps = land(&mut media);
+        let kinds: Vec<_> = jumps.iter().map(|j| j.0).collect();
+        assert_eq!(kinds, [Jump::Landed], "a track change flashed a keyframe");
+        assert!(
+            (jumps[0].1 - at).abs() < 0.1,
+            "landed at {} from {at}",
+            jumps[0].1
+        );
+        assert_eq!(media.subtitle_index, chosen);
+        assert_eq!(media.audio.paused(), paused);
+    }
+}
+
+#[test]
+fn a_track_change_during_a_seek_lands_on_the_seek_target_with_the_new_track() {
+    let mut media = slow_buffered(true, None);
+    media.seek_async(1.0).unwrap();
+    thread::sleep(Duration::from_millis(20));
+    let subtitle = media.subtitle_index;
+    media.cycle_subtitle().unwrap();
+    assert_eq!(media.seeking(), Some(1.0));
+    let jumps = land(&mut media);
+    let (last, shown) = *jumps.last().unwrap();
+    assert_eq!(last, Jump::Landed);
+    assert!((shown - 1.0).abs() < 0.05, "landed at {shown}");
+    assert_ne!(media.subtitle_index, subtitle);
+    assert!(media.audio.paused());
+    assert!((media.audio.clock() - 1.0).abs() < 0.1);
+}
+
+#[test]
+fn a_track_that_is_not_in_the_file_is_refused_before_anything_changes() {
+    let mut media = slow_buffered(true, None);
+    media.sidecar_shown = true;
+    let tracks = (media.audio_index, media.subtitle_index);
+    assert!(media.select_audio(u32::MAX).is_err());
+    assert!(media.select_subtitle(Some(u32::MAX)).is_err());
+    assert_eq!((media.audio_index, media.subtitle_index), tracks);
+    assert!(media.sidecar_shown, "a refused track hid the file beside the video");
+    assert_eq!(media.seeking(), None);
+}
+
+#[test]
+fn the_handle_cycles_tracks_in_the_decoder_order() {
+    let mut decoder = Decoder::open(&fixture()).unwrap();
+    decoder.audio.pause(true);
+    decoder.advance(0.0).unwrap();
+    let mut media = Playback::open(&fixture()).unwrap();
+    media.audio.pause(true);
+    media.advance(0.0).unwrap();
+    media.start_buffering().unwrap();
+    for _ in 0..4 {
+        decoder.cycle_audio().unwrap();
+        media.cycle_audio().unwrap();
+        land(&mut media);
+        assert_eq!(media.audio_index, decoder.audio_index);
+        decoder.cycle_subtitle().unwrap();
+        media.cycle_subtitle().unwrap();
+        land(&mut media);
+        assert_eq!(media.subtitle_index, decoder.subtitle_index);
+    }
+}
