@@ -1242,8 +1242,9 @@ fn smooth_noise(x: f64, y: f64) -> f32 {
 
 /// What `synth` writes for the pictures below with its own pictures shown. Recorded again when the
 /// camera mode began to keep what is fixed on screen by a cell mask (the still box here): the
-/// camera-only digests changed, those with local motion did not (0xa72b0a856ae40ec2 before).
-const SYNTH_BASELINE: u64 = 0x5860a3646ca90274;
+/// camera-only digests changed, those with local motion did not (0xa72b0a856ae40ec2 before), and
+/// again when doubt cells began to hold beside fixed ones (camera-only again; 0x5860a3646ca90274 before).
+const SYNTH_BASELINE: u64 = 0xaf9c4ff97260037c;
 
 #[test]
 #[ignore = "flow accelerator; run under the GPU guard"]
