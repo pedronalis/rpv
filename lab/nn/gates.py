@@ -1,7 +1,11 @@
-"""Numeric gates of an exported INT8 2x restoration model (plan 2026-12-04, "Portões numéricos").
+"""Numeric gates of an exported INT8 2x or 1x restoration model (plan 2026-12-04, "Portões numéricos").
 
     python3 scripts/cpu-proof-guard.py --heavy -- env CUDA_VISIBLE_DEVICES= lab/nn/.venv/bin/python lab/nn/gates.py \
-        MODEL.rpvnn [--targets tj|tjsd] [--baseline target/phase9/pilot/gates-v1.json] [--json OUT]
+        MODEL.rpvnn [--targets tj|tjsd|t1b] [--baseline target/phase9/pilot/gates-v1.json] [--json OUT]
+
+--targets t1b measures a 1x network (output the size of the input): one tile set, full-janai/t1b against the lq1x
+tile of the same name (reported as level "t1b"), the installed 1x network as the cost reference, and three still
+shots at 1080 lines (SHOTS_1X, series outside the training set), their frames in target/phase9/pilot1x/gates-frames.
 
 Every picture comes from the lab's INT8 reference (rpvnn.run with the scales of the model header), on the CPU.
 - texture: target_meter's fine-detail ratio, student output over the AnimeJaNai target (full-janai/<targets>-<level>;
@@ -35,10 +39,13 @@ import target_meter as tm  # noqa: E402
 
 DATA = Path("/media/SSD/IA/rpv-nn/anime")
 LEVELS = ("light", "medium", "current")
-TARGETS = ("tj", "tjsd")   # teacher_janai.py's variants hd and sd, under full-janai
+TARGETS = ("tj", "tjsd", "t1b")   # teacher_janai.py's variants hd and sd, under full-janai; t1b: the 1x set
+ONE_X = "t1b"
 INSTALLED = Path.home() / ".local/share/rpv/models/rpv-restore2x-anime-v1.rpvnn"
+INSTALLED_1X = INSTALLED.with_name("rpv-restore1x-anime-v1.rpvnn")
 PINS = ROOT / "crates/rpv-nn/models.sha256"
 FRAMES = ROOT / "target/phase9/pilot/gates-frames"
+FRAMES_1X = ROOT / "target/phase9/pilot1x/gates-frames"
 TEXTURE = (0.90, 1.05)
 LEVEL_CODES = 1.0
 FLICKER_RATIO = 1.5
@@ -50,6 +57,15 @@ SHOTS = (
     ("bokurano-18", "/media/SSD/Animes/Bokurano/Bokurano 18 - Realidade.mkv", 520.5, 48, (1280, 720)),
     ("arslan-01", "/run/media/pedro/LaCIE NTFS/Animes/[Shinkai] Arslan Senki/[Shinkai] Arslan Senki - 01 [BD 1080p].mkv",
      739.6, 48, (1280, 720)),
+)
+
+# The 1x network's shots, at their own 1080 lines; found by target/phase9/pilot1x/run/find_still*.py.
+SHOTS_1X = (
+    ("arslan-01", SHOTS[2][1], 739.6, 48, (1920, 1080)),
+    ("mushoku-s01e02", "/media/SSD/Animes/Mushoku Tensei - Isekai Ittara Honki Dasu - S01 [BD - 1080p - x265] [DUAL] [BRF]/"
+     "Mushoku Tensei - Isekai Ittara Honki Dasu - S01E02 [BD - 1080p - x265] [DUAL] [BRF].mkv", 534.5, 48, (1920, 1080)),
+    ("frieren-s01e03", "/media/Backup HD/Animes/Frieren e a Jornada para o Além/"
+     "Frieren.e.a.Jornada.para.o.Além.S01E03.1080p.BD.AAC.2.HEVC.Dual.Audio-RC.mkv", 918.5, 48, (1920, 1080)),
 )
 
 
@@ -96,10 +112,11 @@ def flicker_verdict(shots, baseline):
     return all(shots[name]["output"] <= FLICKER_RATIO * baseline[name]["output"] for name in shots)
 
 
-def read_frames(name, path, start, count, size):
+def read_frames(name, path, start, count, size, folder=None):
     w, h = size
-    FRAMES.mkdir(parents=True, exist_ok=True)
-    raw = FRAMES / f"{name}-{start:.2f}-{count}-{w}x{h}.yuv"
+    folder = folder or FRAMES
+    folder.mkdir(parents=True, exist_ok=True)
+    raw = folder / f"{name}-{start:.2f}-{count}-{w}x{h}.yuv"
     if not raw.exists() or raw.stat().st_size != count * w * h * 3:
         part = raw.with_suffix(".part")
         subprocess.run(["ffmpeg", "-v", "error", "-y", "-threads", "4", "-ss", str(start), "-i", path, "-frames:v",
@@ -110,32 +127,70 @@ def read_frames(name, path, start, count, size):
     return planes.transpose(0, 2, 3, 1)   # (n, h, w, 3) Y' Cb Cr, coded
 
 
-def flicker(apply, shots=SHOTS):
-    out = {}
-    for name, path, start, count, size in shots:
-        frames = read_frames(name, path, start, count, size)
-        mask = still_flat(frames[..., 0])
-        share = float(mask.mean())
-        if share < MIN_STILL_SHARE:
-            raise SystemExit(f"{name}: only {share:.1%} of the picture is still and flat; not a still shot")
-        source, output, big = Flicker(mask), Flicker(mask), mask.repeat(2, 0).repeat(2, 1)
-        output.mask = big
-        for frame in frames:
-            source.add(frame[..., 0])
-            output.add(apply(np.ascontiguousarray(frame))[..., 0])
-        out[name] = dict(file=path, start=start, frames=count, size=list(size), still_flat_share=round(share, 4),
-                         source=round(source.value, 4), output=round(output.value, 4))
-    return out
+def tiled(apply, tile=640, margin=16):
+    """`apply` of a 1x network run tile by tile: the whole 1080-line frame does not fit the CPU guard's 4 GB. Every
+    tile carries `margin` source pixels of context, thrown away (more than the reach of the network's convolutions,
+    so the picture equals the one of the whole frame)."""
+    def run(frame):
+        h, w = frame.shape[:2]
+        out = np.empty_like(frame)
+        for y in range(0, h, tile):
+            for x in range(0, w, tile):
+                y0, x0 = max(y - margin, 0), max(x - margin, 0)
+                part = apply(np.ascontiguousarray(frame[y0:min(y + tile + margin, h), x0:min(x + tile + margin, w)]))
+                out[y:y + tile, x:x + tile] = part[y - y0:y - y0 + tile, x - x0:x - x0 + tile]
+        return out
+    return run
+
+
+class Resume:
+    """The finished parts of a run, by key, in a file: the CPU guard may stop a run (exit 75) and the 1x gates take
+    17 minutes. Without a file nothing is kept."""
+
+    def __init__(self, path=None):
+        self.path = path
+        self.done = json.loads(path.read_text()) if path and path.exists() else {}
+
+    def get(self, key, make):
+        if key not in self.done:
+            self.done[key] = make()
+            if self.path:
+                self.path.write_text(json.dumps(self.done))
+        return self.done[key]
+
+
+def flicker(apply, shots=SHOTS, zoom=2, folder=None, resume=None):
+    """zoom: the network's scale (the still mask is enlarged to the output grid)."""
+    resume = resume or Resume()
+    return {shot[0]: resume.get("flicker " + json.dumps(shot), lambda: flicker_shot(apply, shot, zoom, folder))
+            for shot in shots}
+
+
+def flicker_shot(apply, shot, zoom, folder):
+    name, path, start, count, size = shot
+    frames = read_frames(name, path, start, count, size, folder)
+    mask = still_flat(frames[..., 0])
+    share = float(mask.mean())
+    if share < MIN_STILL_SHARE:
+        raise SystemExit(f"{name}: only {share:.1%} of the picture is still and flat; not a still shot")
+    source, output, big = Flicker(mask), Flicker(mask), mask.repeat(zoom, 0).repeat(zoom, 1)
+    output.mask = big
+    for frame in frames:
+        source.add(frame[..., 0])
+        output.add(apply(np.ascontiguousarray(frame))[..., 0])
+    return dict(file=path, start=start, frames=count, size=list(size), still_flat_share=round(share, 4),
+                source=round(source.value, 4), output=round(output.value, 4))
 
 
 def target_folder(level, targets=TARGETS[0]):
     if targets not in TARGETS:
         raise SystemExit(f"targets must be one of {' '.join(TARGETS)}, not {targets}")
-    return DATA / "full-janai" / f"{targets}-{level}"
+    return DATA / "full-janai" / (ONE_X if targets == ONE_X else f"{targets}-{level}")
 
 
 def tiles(apply, level, targets=TARGETS[0]):
-    lq, target = DATA / "full-r1lchar" / f"lq2x-{level}", target_folder(level, targets)
+    lq = DATA / "lq1x" if targets == ONE_X else DATA / "full-r1lchar" / f"lq2x-{level}"
+    target = target_folder(level, targets)
     names = tm.tile_names(target)
     result = tm.measure(names, lambda n: (tm.load(target / n), apply(np.asarray(tm.load(lq / n), np.uint8))
                                           .astype(np.float32)))
@@ -155,12 +210,12 @@ def structure(model):
                 parameters=int(sum(t.size for t in model.tensors.values())))
 
 
-def installed_model():
+def installed_model(path=INSTALLED):
     import rpvnn
-    pin = next(line.split()[0] for line in PINS.read_text().splitlines() if line.endswith(INSTALLED.name))
-    if hashlib.sha256(INSTALLED.read_bytes()).hexdigest() != pin:
-        raise SystemExit(f"{INSTALLED} is not the file pinned in {PINS}")
-    return rpvnn.read(INSTALLED)
+    pin = next(line.split()[0] for line in PINS.read_text().splitlines() if line.endswith(path.name))
+    if hashlib.sha256(path.read_bytes()).hexdigest() != pin:
+        raise SystemExit(f"{path} is not the file pinned in {PINS}")
+    return rpvnn.read(path)
 
 
 def verdicts(result):
@@ -200,11 +255,18 @@ def main(argv):
     began = time.time()
     model = rpvnn.read(a.model)
     apply = lab_eval.net_method(model, "cpu", model.header["int8"])
-    mine, v1 = structure(model), structure(installed_model())
+    one = a.targets == ONE_X
+    if (model.header["scale"] == 1) != one:
+        raise SystemExit(f"--targets {a.targets} does not fit a model of scale {model.header['scale']}")
+    mine, v1 = structure(model), structure(installed_model(INSTALLED_1X if one else INSTALLED))
+    sha = hashlib.sha256(Path(a.model).read_bytes()).hexdigest()
+    resume = Resume(Path(f"{a.json}.{sha[:12]}.partial") if a.json else None)
+    shots = flicker(tiled(apply), SHOTS_1X, 1, FRAMES_1X, resume) if one else flicker(apply, resume=resume)
     baseline = json.loads(Path(a.baseline).read_text())["flicker"]["shots"] if a.baseline else None
-    result = dict(model=str(a.model), sha256=hashlib.sha256(Path(a.model).read_bytes()).hexdigest(), targets=a.targets,
-                  tiles={level: tiles(apply, level, a.targets) for level in LEVELS},
-                  flicker=dict(shots=flicker(apply), baseline=baseline),
+    result = dict(model=str(a.model), sha256=sha, targets=a.targets,
+                  tiles={level: resume.get(f"tiles {a.targets} {level}", lambda: tiles(apply, level, a.targets))
+                         for level in ((ONE_X,) if one else LEVELS)},
+                  flicker=dict(shots=shots, baseline=baseline),
                   cost=dict(parameters=mine["parameters"], installed_parameters=v1["parameters"],
                             same_structure=mine["ops"] == v1["ops"] and mine["shapes"] == v1["shapes"]))
     if baseline is not None:
@@ -218,6 +280,8 @@ def main(argv):
     if a.json:
         Path(a.json).parent.mkdir(parents=True, exist_ok=True)
         Path(a.json).write_text(json.dumps(result, indent=1))
+        if resume.path.exists():
+            resume.path.unlink()
     return 0 if all(v is not False for v in result["gates"].values()) else 1
 
 

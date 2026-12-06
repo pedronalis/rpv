@@ -83,6 +83,66 @@ class Targets(unittest.TestCase):
         self.assertEqual(self.measured(), [janai / "tj-medium", janai / "tj-medium/a.png", lq / "a.png"])
         self.assertEqual(self.measured("tjsd"), [janai / "tjsd-medium", janai / "tjsd-medium/a.png", lq / "a.png"])
 
+    def test_the_1x_set_pairs_t1b_with_the_lq1x_tiles(self):
+        janai = gates.DATA / "full-janai"
+        self.assertEqual(self.measured("t1b"), [janai / "t1b", janai / "t1b/a.png", gates.DATA / "lq1x/a.png"])
+
+    def test_a_1x_network_is_measured_on_the_input_grid(self):
+        rng = np.random.default_rng(2)
+        frames = np.full((5, 40, 48, 3), 120, np.float32)
+        frames[..., 0] += rng.normal(0, 0.4, (5, 40, 48))         # flat, still, a little noise
+        frames = np.clip(np.rint(frames), 0, 255).astype(np.uint8)
+        shot = (("s", "file.mkv", 1.0, 5, (48, 40)),)
+        asked = []
+        with mock.patch.object(gates, "read_frames", lambda *a: asked.append(a[-1]) or frames):
+            same = gates.flicker(lambda ycc: ycc, shot, 1, Path("frames-1x"))["s"]
+            double = gates.flicker(lambda ycc: ycc.repeat(2, 0).repeat(2, 1), shot)["s"]
+        self.assertEqual(asked, [Path("frames-1x"), None])
+        self.assertEqual(same["output"], same["source"])          # identity: the output mask is the source mask
+        self.assertEqual(double["output"], same["source"])
+        self.assertGreater(same["source"], 0)
+
+    def test_tiles_with_margin_give_the_picture_of_the_whole_frame(self):
+        from scipy.ndimage import uniform_filter
+        frame = np.random.default_rng(4).integers(0, 255, (70, 90, 3)).astype(np.uint8)
+        sizes = []
+
+        def blur(ycc):                                            # reaches 2 pixels, as a network reaches a few
+            sizes.append(ycc.shape[:2])
+            return uniform_filter(ycc.astype(np.float32), (5, 5, 1), mode="nearest").astype(np.uint8)
+        np.testing.assert_array_equal(gates.tiled(blur, 32, 4)(frame), blur(frame))
+        self.assertEqual(sizes[0], (36, 36))
+        self.assertEqual(len(sizes), 3 * 3 + 1)
+
+    def test_a_stopped_run_keeps_its_finished_shots(self):
+        import tempfile
+        frames = np.full((3, 40, 48, 3), 120, np.uint8)
+        shots = (("s", "file.mkv", 1.0, 3, (48, 40)), ("t", "file.mkv", 9.0, 3, (48, 40)))
+        calls = []
+
+        def apply(ycc):
+            calls.append(1)
+            if len(calls) > 3 and stop:
+                raise KeyboardInterrupt
+            return ycc
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(gates, "read_frames", lambda *a: frames):
+            path, stop = Path(folder) / "partial", True
+            with self.assertRaises(KeyboardInterrupt):
+                gates.flicker(apply, shots, 1, resume=gates.Resume(path))
+            stop, calls[:] = False, []
+            out = gates.flicker(apply, shots, 1, resume=gates.Resume(path))
+        self.assertEqual(len(calls), 3)                           # only the second shot ran again
+        self.assertEqual(list(out), ["s", "t"])
+        self.assertEqual(out["s"]["start"], 1.0)
+
+    def test_the_set_must_fit_the_scale_of_the_model(self):
+        model = SimpleNamespace(header=dict(scale=2, int8=None, ops=[]), tensors={})
+        fake = dict(eval=SimpleNamespace(net_method=lambda *a: None), rpvnn=SimpleNamespace(read=lambda path: model),
+                    torch=SimpleNamespace(set_num_threads=lambda n: None))
+        with mock.patch.dict(sys.modules, fake), self.assertRaises(SystemExit) as stop:
+            gates.main(["model.rpvnn", "--targets", "t1b"])
+        self.assertIn("scale 2", str(stop.exception))
+
     def test_an_unknown_set_is_refused(self):
         with self.assertRaises(SystemExit):
             gates.target_folder("light", "tin4")
