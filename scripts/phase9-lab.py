@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """GPU guard for the rpv restoration lab (lab/nn).
 
-  phase9-lab.py train <A|B|...|R2G|R2J|R2Jg|R1J|R1Jg>  (see MODELS) chunks of <= 15 min until the config's iterations are done
+  phase9-lab.py train <A|B|...|R2J|R2Jg|R2S|R2Sg>  (see MODELS) chunks of <= 15 min until the config's iterations are done
   phase9-lab.py measure <model> --iterations N  iterations/s and projected hours -> target/phase9/lab/measure-<model>.json
   phase9-lab.py teacher [--verify]              lab/nn/teacher.py (the redraw target) in the same chunks, same checks
   phase9-lab.py status
@@ -39,7 +39,8 @@ MODELS = ('A', 'B', 'C', 'D', 'E', 'Dq', 'Eq', 'F', 'G', 'H',   # Dq, Eq: D and 
           'R2L', 'R1L', 'R1S',                                     # the long trainings of R2, R1b and R1a, from their pilot EMAs
           'R2T1', 'R2T2',                                          # R2L fine-tuned on the corrected targets hr-redraw-t1, -t2
           'R2E', 'R2F', 'R2G',                                          # R2T2 fine-tuned 30k on the R1L-character pilots (T-entrada; limited strokes + flat-weighted loss)
-          'R2J', 'R2Jg', 'R1J', 'R1Jg')                            # R2G and R1L on the AnimeJaNai targets: pixel stage, then the stage with a judge (GAN)
+          'R2J', 'R2Jg', 'R1J', 'R1Jg',                            # R2G and R1L on the AnimeJaNai targets: pixel stage, then the stage with a judge (GAN)
+          'R2S', 'R2Sg')                                           # R2J and R2Jg on the AnimeJaNai SD Compact targets (firmer line); judge stage with a light perceptual loss
 
 
 def main_checkout():
@@ -111,7 +112,7 @@ def checkpoint_files(experiment, iteration):
     files = [(experiment / 'models' / f'net_g_ema_{iteration}.safetensors', valid_safetensors),
              (experiment / 'models/resume_models' / f'net_g_{iteration}.safetensors', valid_safetensors),
              (experiment / 'training_states' / f'{iteration}.state', valid_state)]
-    # The judge of a GAN run (R2Jg, R1Jg). A run without a judge never writes it, so it counts only when present.
+    # The judge of a GAN run (R2Jg, R1Jg, R2Sg). A run without a judge never writes it, so it counts only when present.
     judge = experiment / 'models/resume_models' / f'net_d_{iteration}.safetensors'
     if judge.exists():
         files.append((judge, valid_safetensors))

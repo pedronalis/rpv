@@ -1,0 +1,79 @@
+# R2Sg: judge stage of the second pilot (plan 2026-12-04, step 3d). R2Jg on the AnimeJaNai SD Compact targets (anime/full-janai/tjsd-*), from R2S's final EMA, with the anime perceptual loss at weight 0.05 instead of 1.0: at 1.0 it was worth about 100 times the pixel loss (0.31 against 0.0025) and R2Jg came out with 1.5 times the target's texture, a period-8 grid (1.37) and 2 to 3.6 times the installed network's flicker. Everything else is R2Jg: 40k iterations, the absolute MultiStepLR milestones of the 150k run (stored in the resume state; never edit them between resumes).
+name: rpv-R2Sg
+scale: 2
+use_amp: true
+amp_bf16: false
+use_channels_last: true
+fast_matmul: false
+use_compile: false
+num_gpu: auto
+manual_seed: 1024
+
+datasets:
+  train:
+    name: anime-full-janai
+    type: pairedimagedataset
+    dataroot_gt: [/media/SSD/IA/rpv-nn/anime/full-janai/tjsd-light, /media/SSD/IA/rpv-nn/anime/full-janai/tjsd-medium, /media/SSD/IA/rpv-nn/anime/full-janai/tjsd-current]
+    dataroot_lq: [/media/SSD/IA/rpv-nn/anime/full-r1lchar/lq2x-light, /media/SSD/IA/rpv-nn/anime/full-r1lchar/lq2x-medium, /media/SSD/IA/rpv-nn/anime/full-r1lchar/lq2x-current]
+    lq_size: 96
+    use_hflip: true
+    use_rot: true
+    num_worker_per_gpu: 4
+    batch_size_per_gpu: 16
+    accum_iter: 1
+
+network_g:
+  type: compact_qat
+  num_feat: 32
+  num_conv: 8
+
+network_d:
+  type: dunet
+  num_feat: 32
+
+path:
+  pretrain_network_g: experiments/rpv-R2S/models/net_g_ema_20000.safetensors
+  param_key_g: ~
+  strict_load_g: true
+  resume_state: ~
+
+train:
+  ema_decay: 0.999
+  ema_power: 0.75
+  grad_clip: false
+  optim_g:
+    type: AdamW
+    lr: !!float 5e-5
+    weight_decay: 0
+    betas: [0.9, 0.99]
+  optim_d:
+    type: AdamW
+    lr: !!float 1e-4
+    weight_decay: 0
+    betas: [0.9, 0.99]
+  scheduler:
+    type: MultiStepLR
+    milestones: [75000, 120000]
+    gamma: 0.5
+  total_iter: 40000
+  warmup_iter: -1
+  losses:
+    - type: flatweightedcharbonnierloss
+      loss_weight: 1.0
+      flat_gain: 1.0
+    - type: mssimloss
+      loss_weight: 0.1
+      test_y_channel: false
+    - type: yccperceptualanimeloss
+      loss_weight: 0.05
+    - type: ldlloss
+      loss_weight: 1.0
+    - type: ganloss
+      gan_type: vanilla
+      loss_weight: 0.1
+
+logger:
+  print_freq: 50
+  save_checkpoint_freq: 1000
+  save_checkpoint_format: safetensors
+  use_tb_logger: true

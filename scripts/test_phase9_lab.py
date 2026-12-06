@@ -709,12 +709,13 @@ class Measure(unittest.TestCase):
 
 
 JUDGED = ('R2J', 'R2Jg', 'R1J', 'R1Jg')   # the AnimeJaNai-target runs: pixel stage, then the stage with a judge
+SD = ('R2S', 'R2Sg')                      # the same two stages on the AnimeJaNai SD Compact targets
 
 
 class Models(unittest.TestCase):
     def test_the_command_line_accepts_the_judged_models(self):
         for command, called in (('train', 'train'), ('measure', 'measure')):
-            for model in JUDGED:
+            for model in JUDGED + SD:
                 with self.subTest(command=command, model=model), mock.patch.object(lab.signal, 'signal'), \
                         mock.patch.object(lab, called, return_value=0) as run:
                     self.assertEqual(lab.main([command, model]), 0)
@@ -732,7 +733,7 @@ class Models(unittest.TestCase):
         self.assertIn('R2J: no config yet', [call.args[0] for call in shown.call_args_list])
 
     def test_every_model_has_a_config_with_its_own_name_and_iterations(self):
-        self.assertEqual(lab.MODELS, ('A', 'B', 'C', 'D', 'E', 'Dq', 'Eq', 'F', 'G', 'H', 'R2', 'R1a', 'R1b', 'R2L', 'R1L', 'R1S', 'R2T1', 'R2T2', 'R2E', 'R2F', 'R2G') + JUDGED)
+        self.assertEqual(lab.MODELS, ('A', 'B', 'C', 'D', 'E', 'Dq', 'Eq', 'F', 'G', 'H', 'R2', 'R1a', 'R1b', 'R2L', 'R1L', 'R1S', 'R2T1', 'R2T2', 'R2E', 'R2F', 'R2G') + JUDGED + SD)
         for model in lab.MODELS:
             if model in JUDGED and not (lab.LAB / 'configs' / f'{model}.yml').exists():
                 continue   # accepted by the guard before the config is written
@@ -763,6 +764,34 @@ class Models(unittest.TestCase):
             self.assertEqual(own, r2l)   # same losses, seed, network and data pipeline as R2L
             self.assertIn('lr: !!float 5e-5', config.read_text())
             self.assertIn('milestones: [50000, 80000]', config.read_text())
+
+    def test_r2s_is_r2j_on_the_sd_targets(self):
+        keys = r'^(#|name:|    dataroot_gt:)'
+        gt = lambda m: re.search(r'^    dataroot_gt: (.*)$', lab.config_path(m).read_text(), re.M).group(1)
+        body = lambda m: [l for l in lab.config_path(m).read_text().splitlines() if not re.match(keys, l)]
+        self.assertEqual(body('R2S'), body('R2J'))
+        config = lab.config_path('R2S')
+        self.assertEqual(gt('R2S'), gt('R2J').replace('/tj-', '/tjsd-'))
+        self.assertEqual(gt('R2S').count('/full-janai/tjsd-'), 3)
+        self.assertEqual(gt('R2Sg'), gt('R2S'))
+        self.assertEqual(lab.config_value(config, 'pretrain_network_g'),
+                         'experiments/rpv-R2G/models/net_g_ema_150000.safetensors')
+        self.assertEqual(lab.config_value(config, 'total_iter'), '20000')
+        self.assertIn('milestones: [50000, 80000]', config.read_text())
+
+    def test_r2sg_is_r2jg_on_the_sd_targets_from_r2s_with_a_light_perceptual_loss(self):
+        keys = r'^(#|name:|    dataroot_gt:|  pretrain_network_g:)'
+        body = lambda m: lab.config_path(m).read_text().splitlines()
+        own = [l for l in body('R2Sg') if not re.match(keys, l)]
+        r2jg = [l for l in body('R2Jg') if not re.match(keys, l)]
+        at = r2jg.index('    - type: yccperceptualanimeloss') + 1
+        self.assertEqual((r2jg[at], own[at]), ('      loss_weight: 1.0', '      loss_weight: 0.05'))
+        self.assertEqual(own[:at] + own[at + 1:], r2jg[:at] + r2jg[at + 1:])   # the only other difference
+        config = lab.config_path('R2Sg')
+        self.assertEqual(lab.config_value(config, 'pretrain_network_g'),
+                         'experiments/rpv-R2S/models/net_g_ema_20000.safetensors')
+        self.assertEqual(lab.config_value(config, 'total_iter'), '40000')
+        self.assertIn('milestones: [75000, 120000]', config.read_text())
 
     def test_r2e_is_r2t2_fine_tuned_on_the_pilot(self):
         config = lab.config_path('R2E')
