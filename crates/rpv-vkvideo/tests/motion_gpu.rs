@@ -1388,6 +1388,92 @@ fn a_pair_the_camera_does_not_explain_is_held() {
     }
 }
 
+/// One change of state per shot: a shot held once stays held to its cut, also across the pairs the
+/// player analyses and builds nothing for (a stepped pan, a repeated picture), and when a later
+/// pair of it falls under the limit on its own. A cut releases; a shot never held stays free.
+#[test]
+#[ignore = "flow accelerator; run under the GPU guard"]
+fn a_held_shot_stays_held_to_its_cut() {
+    let ctx = Arc::new(DeviceContext::headless().unwrap());
+    let (w, h) = (1280usize, 720usize);
+    // Picture i of a 3 px pan; `walker`: a grain box moving against it, which the camera does not
+    // explain; `scene` 1 is other content altogether.
+    let frame = |i: usize, walker: bool, scene: usize| {
+        picture(
+            w,
+            h,
+            true,
+            i as i64,
+            &|x, y| {
+                let bx = 500 - 6 * i;
+                if scene == 1 {
+                    255.0 - smooth_noise(y as f64 + 3.0 * i as f64 + 4000.0, x as f64 + 900.0)
+                } else if walker && (bx..bx + 320).contains(&x) && (250..410).contains(&y) {
+                    grain(x as i64 + 6 * i as i64, y as i64, 5)
+                } else {
+                    smooth_noise(x as f64 - 3.0 * i as f64, y as f64)
+                }
+            },
+            &|p, x, _y| {
+                128.0 + 50.0 * ((x as f64 - 1.5 * i as f64 + p as f64 * 7.0) / 23.0).sin() as f32
+            },
+        )
+    };
+    for held_shot in [true, false] {
+        let mut motion = Motion::new(&ctx, w as u32, h as u32, 41_708_333).unwrap();
+        motion.set_hold_above(1.8); // the shipped limit, whatever RPV_CAMERA_HOLD says
+        // Pictures 0 and 1 carry the walker in the held shot; from 2 on the pan is clean.
+        let up = |m: &mut Motion, i: usize, scene: usize| {
+            m.upload(&frame(i, held_shot && i < 2, scene)).unwrap()
+        };
+        let f: Vec<GpuFrame> = (0..7).map(|i| up(&mut motion, i, 0)).collect();
+        // Whether the in-between of the pair is a itself, and the pair's own unexplained difference.
+        let built = |m: &mut Motion, a: &GpuFrame, b: &GpuFrame| {
+            let pair = m.analyze(a, b).unwrap();
+            assert_eq!(pair.stats.verdict(), PairVerdict::Motion, "{:?}", pair.stats);
+            let mid = m
+                .synth(&pair, a, b, a, b, 0.5, [0.0; 2], [0.0; 2], false)
+                .unwrap();
+            let hold = m.debug_hold(&pair).unwrap();
+            let own = hold[0] as f64 / 64.0 / hold[1].max(1) as f64;
+            (levels(&mid) == levels(a), own)
+        };
+        let (held, own) = built(&mut motion, &f[0], &f[1]);
+        println!("held_shot={held_shot} pair 0: held {held}, own {own:.2}");
+        assert_eq!(held, held_shot, "pair 0, own {own:.2}");
+        assert_eq!(own > 1.8, held_shot, "pair 0 own {own:.2}");
+        // Analysed, no picture built: a pair of the same shot.
+        let skipped = motion.analyze(&f[1], &f[2]).unwrap();
+        assert_ne!(skipped.stats.verdict(), PairVerdict::Cut, "{:?}", skipped.stats);
+        // The pair after it is clean on its own and follows the shot.
+        let (held, own) = built(&mut motion, &f[2], &f[3]);
+        println!("held_shot={held_shot} pair 2 (after a pair without picture): held {held}, own {own:.2}");
+        assert!(own < 1.8, "pair 2 own {own:.2}");
+        assert_eq!(held, held_shot, "pair 2 after a pair without picture, own {own:.2}");
+        // A repeated picture: the player keeps a and pairs it with the next distinct picture.
+        let again = up(&mut motion, 3, 0);
+        let repeat = motion.analyze(&f[3], &again).unwrap();
+        assert_eq!(repeat.stats.verdict(), PairVerdict::Duplicate, "{:?}", repeat.stats);
+        let (held, own) = built(&mut motion, &f[3], &f[4]);
+        println!("held_shot={held_shot} pair 3 (after a repeated picture): held {held}, own {own:.2}");
+        assert_eq!(held, held_shot, "pair 3 after a repeated picture, own {own:.2}");
+        // Built one after the other, as before.
+        let (held, own) = built(&mut motion, &f[4], &f[5]);
+        assert_eq!(held, held_shot, "pair 4, own {own:.2}");
+        // A cut, then two pairs without picture and a clean pan in the new shot: free.
+        let g: Vec<GpuFrame> = (0..4).map(|i| up(&mut motion, i, 1)).collect();
+        let cut = motion.analyze(&f[5], &g[0]).unwrap();
+        assert_eq!(cut.stats.verdict(), PairVerdict::Cut, "{:?}", cut.stats);
+        let (held, own) = built(&mut motion, &g[0], &g[1]);
+        println!("held_shot={held_shot} after the cut: held {held}, own {own:.2}");
+        assert!(!held, "the pair after a cut, own {own:.2}");
+        let skipped = motion.analyze(&g[1], &g[2]).unwrap();
+        assert_ne!(skipped.stats.verdict(), PairVerdict::Cut, "{:?}", skipped.stats);
+        let (held, own) = built(&mut motion, &g[2], &g[3]);
+        assert!(!held, "the new shot's later pair, own {own:.2}");
+    }
+}
+
 /// Mean |got - want| in 8-bit levels over the pixels `pick` selects, and how many it selected.
 fn mean_error(
     got: &[f32],
@@ -2771,10 +2857,13 @@ fn pair_diff_classifies_duplicate_pan_and_cut_without_nvof() {
 /// Bench aid (no assertion on the pictures): the camera-mode in-between of picture pairs read from
 /// files, as the player builds it (`local = false`, the process's hold level, so `RPV_CAMERA_HOLD`
 /// works for A/B). `RPV_CAMERA_PAIRS` names a TSV with one pair per line: width, height, a, b, out;
-/// a and b are raw `yuv420p10le` pictures, `out` receives the in-between in the same layout.
-/// `RPV_CAMERA_RESULT` receives one TSV row per pair: out, camera x and y, consistent, camera
-/// share, diff_mean, diff_max, verdict, whether the in-between equals a sample for sample, and the
-/// analysis and synthesis times in ms (submission to completion, the first pair includes warm-up).
+/// a and b are raw `yuv420p10le` pictures, `out` receives the in-between in the same layout. An
+/// `out` of `-` is a pair the player analyses and builds no picture for: analysed only, no row.
+/// `RPV_CAMERA_RESULT` receives one TSV row per built pair: out, camera x and y, consistent, camera
+/// share, diff_mean, diff_max, verdict, whether the in-between equals a sample for sample, the
+/// analysis and synthesis times in ms (submission to completion, the first pair includes warm-up),
+/// the pair's own unexplained difference (8-bit levels, what the hold compares with its limit) and
+/// whether its shot was already held before it.
 /// `RPV_CAMERA_ALPHA` chooses the instant (default 0.5). Without `RPV_CAMERA_PAIRS` it does nothing.
 #[test]
 #[ignore = "flow accelerator and pictures from files; run under the GPU guard"]
@@ -2853,6 +2942,10 @@ fn camera_pairs_from_files() {
         let t = std::time::Instant::now();
         let pair = motion.analyze(&a, &b).unwrap();
         let analysis = t.elapsed().as_secs_f64() * 1e3;
+        if f[4] == "-" {
+            last = Some((f[3].to_string(), b));
+            continue;
+        }
         let t = std::time::Instant::now();
         let mid = motion
             .synth(&pair, &a, &b, &a, &b, alpha, [0.0; 2], [0.0; 2], false)
@@ -2861,9 +2954,11 @@ fn camera_pairs_from_files() {
         let synthesis = t.elapsed().as_secs_f64() * 1e3;
         let picture = tight(&mid);
         let s = pair.stats;
+        let hold = motion.debug_hold(&pair).unwrap();
+        let unexplained = hold[0] as f64 / 64.0 / hold[1].max(1) as f64;
         writeln!(
             rows,
-            "{}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{:?}\t{}\t{analysis:.3}\t{synthesis:.3}",
+            "{}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{:?}\t{}\t{analysis:.3}\t{synthesis:.3}\t{unexplained:.3}\t{}",
             f[4],
             s.global[0],
             s.global[1],
@@ -2873,6 +2968,7 @@ fn camera_pairs_from_files() {
             s.diff_max,
             s.verdict(),
             u8::from(picture == tight(&a)),
+            hold[2],
         )
         .unwrap();
         std::fs::write(f[4], picture).unwrap();

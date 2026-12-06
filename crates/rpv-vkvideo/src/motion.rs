@@ -193,6 +193,8 @@ pub struct Pair {
     pub b: u64,
     pub stats: PairStats,
     flow: Option<Arc<PairFlow>>,
+    /// The shot the analysis put the pair in ([`Motion::shot_of`]).
+    shot: u64,
 }
 
 /// Leases and flow buffers kept alive across a command buffer running [`Motion::record_synth_canvas`].
@@ -263,11 +265,14 @@ pub struct Motion {
     pending: Option<Analysis>,
     lumas: Vec<(u64, Plane)>,
     flows: Vec<Arc<PairFlow>>,
-    /// The last pair classified: the second picture's identity and its flow. The next pair of the
-    /// same shot starts from it, so a shot held once stays held (one change of state per shot).
-    // shortcut: a pair that builds no picture (duplicate, cut) restarts the shot; track it in
-    // `analyze` if repeated pictures inside a pan ever flip the hold.
+    /// The last pair classified: its shot and its flow. The next classified pair of the same shot
+    /// starts from it, so a shot held once stays held (one change of state per shot).
     shot: Option<(u64, Arc<PairFlow>)>,
+    /// The pictures of the last pair analysed, unless it was a cut, and the shots counted so far:
+    /// every pair passes the analysis, also those no picture is built for (a stepped pan, a
+    /// repeated picture), so the shot is followed there and only a cut ends it.
+    analysed: Option<[u64; 2]>,
+    shots: u64,
     slots: Vec<Slot>,
     next_slot: usize,
     /// Command, staging buffer and completion value of each processor-picture upload.
@@ -508,6 +513,8 @@ impl Motion {
             lumas: Vec::new(),
             flows: Vec::new(),
             shot: None,
+            analysed: None,
+            shots: 0,
             slots: Vec::new(),
             next_slot: 0,
             uploads: Vec::new(),
@@ -1341,6 +1348,7 @@ impl Motion {
             b,
             stats,
             flow: Some(flow),
+            shot: self.shot_of(a, b, &stats),
         })
     }
     fn finish_diff(&mut self, a: u64, b: u64) -> Result<Pair> {
@@ -1360,6 +1368,7 @@ impl Motion {
             b,
             stats,
             flow: None,
+            shot: self.shot_of(a, b, &stats),
         })
     }
     /// Test aid: the raw forward (0), backward (1) or global (2) flow words of a pair.
@@ -1416,6 +1425,34 @@ impl Motion {
             })
             .collect())
     }
+    /// Test aid: the eight hold words of a pair some synthesis has classified (see `hold` in the
+    /// shader), read back once the device has finished them.
+    #[doc(hidden)]
+    pub fn debug_hold(&mut self, pair: &Pair) -> Result<[u32; 8]> {
+        let flow = pair
+            .flow
+            .as_ref()
+            .ok_or_else(|| Error::Invalid("pair built without optical flow".into()))?;
+        let buffer = Buffer::new(&self.ctx, 32, vk::BufferUsageFlags::TRANSFER_DST, None)?;
+        let cmd = self.analysis[0];
+        self.record(cmd)?;
+        let copy = [vk::BufferCopy::default().size(32)];
+        unsafe {
+            compute_barrier(&self.ctx.device, cmd);
+            self.ctx
+                .device
+                .cmd_copy_buffer(cmd, flow.hold.handle, buffer.handle, &copy);
+            compute_barrier(&self.ctx.device, cmd);
+            self.ctx.device.end_command_buffer(cmd).map_err(vk_error)?;
+        }
+        let family = self.ctx.compute_family;
+        let done = self.submit(family, cmd, &[])?;
+        self.timeline.wait(done)?;
+        let raw = buffer.read()?;
+        Ok(std::array::from_fn(|i| {
+            u32::from_le_bytes(raw[i * 4..i * 4 + 4].try_into().unwrap())
+        }))
+    }
     fn vectors(&self) -> vk::Extent2D {
         vk::Extent2D {
             width: self.flow_extent.width.div_ceil(self.grid),
@@ -1428,12 +1465,23 @@ impl Motion {
 
     /// The level above which [`Motion::synth`] holds a pair (8-bit levels; 0 turns the rule
     /// off). Starts at [`camera_hold`].
-    /// The flow of the pair classified before `pair` when both belong to one shot (its second
-    /// picture is this one's first); `pair` becomes the last classified.
+    /// The flow of the pair classified before `pair` when both belong to one shot, whatever was
+    /// analysed between them; `pair` becomes the last classified.
     fn same_shot(&mut self, pair: &Pair, flow: &Arc<PairFlow>) -> Option<Arc<PairFlow>> {
-        let last = self.shot.replace((pair.b, flow.clone()));
-        last.filter(|(b, f)| *b == pair.a && !Arc::ptr_eq(f, flow))
+        let last = self.shot.replace((pair.shot, flow.clone()));
+        last.filter(|(shot, f)| *shot == pair.shot && !Arc::ptr_eq(f, flow))
             .map(|(_, f)| f)
+    }
+    /// The shot of the pair a → b just analysed: that of the pair analysed before it when this
+    /// one starts at either of its pictures (after a repeated picture the player keeps the first)
+    /// and neither is a cut; a new one otherwise (a cut, a seek, another file).
+    fn shot_of(&mut self, a: u64, b: u64, stats: &PairStats) -> u64 {
+        let cut = stats.verdict() == PairVerdict::Cut;
+        if cut || !self.analysed.is_some_and(|last| last.contains(&a)) {
+            self.shots += 1;
+        }
+        self.analysed = (!cut).then_some([a, b]);
+        self.shots
     }
     pub fn set_hold_above(&mut self, level: f32) {
         // A flow grid too large for the shader's u32 sum leaves the rule off rather than wrapping.
