@@ -6,6 +6,7 @@ import sys
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 import numpy as np
 
@@ -58,6 +59,35 @@ class Verdicts(unittest.TestCase):
 
     def test_no_baseline_gives_no_flicker_verdict(self):
         self.assertIsNone(gates.verdicts(self.result(base=None))["flicker"])
+
+
+class Targets(unittest.TestCase):
+    def measured(self, *extra):
+        """The folders tiles() reads the target and the input from, the meter and the files replaced."""
+        read = []
+        fake = dict(bands={"0-48": dict(diff=[0.2, 0.0, 0.0])}, detail=dict(tiles=1, ratio=1.0),
+                    period={"7": 1.0, "8": 1.0, "9": 1.0})
+
+        def measure(names, pair):
+            pair(names[0])
+            return fake
+        with mock.patch.object(gates.tm, "tile_names", lambda folder: read.append(folder) or ["a.png"]), \
+                mock.patch.object(gates.tm, "load", lambda path: read.append(path) or np.zeros((4, 4, 3), np.float32)), \
+                mock.patch.object(gates.tm, "measure", measure):
+            out = gates.tiles(lambda ycc: ycc, "medium", *extra)
+        self.assertEqual(out["worst_band"], 0.2)
+        return read
+
+    def test_the_default_is_the_hd_set_and_the_option_picks_the_sd_one(self):
+        janai, lq = gates.DATA / "full-janai", gates.DATA / "full-r1lchar/lq2x-medium"
+        self.assertEqual(self.measured(), [janai / "tj-medium", janai / "tj-medium/a.png", lq / "a.png"])
+        self.assertEqual(self.measured("tjsd"), [janai / "tjsd-medium", janai / "tjsd-medium/a.png", lq / "a.png"])
+
+    def test_an_unknown_set_is_refused(self):
+        with self.assertRaises(SystemExit):
+            gates.target_folder("light", "tin4")
+        with self.assertRaises(SystemExit), mock.patch("sys.stderr"):
+            gates.main(["model.rpvnn", "--targets", "tin4"])
 
 
 class Structure(unittest.TestCase):

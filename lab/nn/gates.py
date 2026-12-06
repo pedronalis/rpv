@@ -1,10 +1,11 @@
 """Numeric gates of an exported INT8 2x restoration model (plan 2026-12-04, "Portões numéricos").
 
     python3 scripts/cpu-proof-guard.py --heavy -- env CUDA_VISIBLE_DEVICES= lab/nn/.venv/bin/python lab/nn/gates.py \
-        MODEL.rpvnn [--baseline target/phase9/pilot/gates-v1.json] [--json OUT]
+        MODEL.rpvnn [--targets tj|tjsd] [--baseline target/phase9/pilot/gates-v1.json] [--json OUT]
 
 Every picture comes from the lab's INT8 reference (rpvnn.run with the scales of the model header), on the CPU.
-- texture: target_meter's fine-detail ratio, student output over the AnimeJaNai target (full-janai/tj-<level>), the
+- texture: target_meter's fine-detail ratio, student output over the AnimeJaNai target (full-janai/<targets>-<level>;
+  --targets tj, the default, is the HD model's set, tjsd the SD Compact one: use the set the model was trained on), the
   student fed with the lq2x-<level> tile of the same name; the meter's own 400-tile sample (seed 3, the first 150 for
   the ratio), flat areas taken from the target. Passes from 0.90 to 1.05 in every level.
 - level: the meter's mean student - target luma in flat pixels per target-luma band; at most 1 code in every band.
@@ -34,6 +35,7 @@ import target_meter as tm  # noqa: E402
 
 DATA = Path("/media/SSD/IA/rpv-nn/anime")
 LEVELS = ("light", "medium", "current")
+TARGETS = ("tj", "tjsd")   # teacher_janai.py's variants hd and sd, under full-janai
 INSTALLED = Path.home() / ".local/share/rpv/models/rpv-restore2x-anime-v1.rpvnn"
 PINS = ROOT / "crates/rpv-nn/models.sha256"
 FRAMES = ROOT / "target/phase9/pilot/gates-frames"
@@ -126,8 +128,14 @@ def flicker(apply, shots=SHOTS):
     return out
 
 
-def tiles(apply, level):
-    lq, target = DATA / "full-r1lchar" / f"lq2x-{level}", DATA / "full-janai" / f"tj-{level}"
+def target_folder(level, targets=TARGETS[0]):
+    if targets not in TARGETS:
+        raise SystemExit(f"targets must be one of {' '.join(TARGETS)}, not {targets}")
+    return DATA / "full-janai" / f"{targets}-{level}"
+
+
+def tiles(apply, level, targets=TARGETS[0]):
+    lq, target = DATA / "full-r1lchar" / f"lq2x-{level}", target_folder(level, targets)
     names = tm.tile_names(target)
     result = tm.measure(names, lambda n: (tm.load(target / n), apply(np.asarray(tm.load(lq / n), np.uint8))
                                           .astype(np.float32)))
@@ -180,6 +188,8 @@ def show(result):
 def main(argv):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("model")
+    ap.add_argument("--targets", choices=TARGETS, default=TARGETS[0],
+                    help="the texture and level gates' target set under full-janai (default tj)")
     ap.add_argument("--baseline", help="gates JSON of the installed network (flicker reference)")
     ap.add_argument("--json")
     a = ap.parse_args(argv)
@@ -192,8 +202,8 @@ def main(argv):
     apply = lab_eval.net_method(model, "cpu", model.header["int8"])
     mine, v1 = structure(model), structure(installed_model())
     baseline = json.loads(Path(a.baseline).read_text())["flicker"]["shots"] if a.baseline else None
-    result = dict(model=str(a.model), sha256=hashlib.sha256(Path(a.model).read_bytes()).hexdigest(),
-                  tiles={level: tiles(apply, level) for level in LEVELS},
+    result = dict(model=str(a.model), sha256=hashlib.sha256(Path(a.model).read_bytes()).hexdigest(), targets=a.targets,
+                  tiles={level: tiles(apply, level, a.targets) for level in LEVELS},
                   flicker=dict(shots=flicker(apply), baseline=baseline),
                   cost=dict(parameters=mine["parameters"], installed_parameters=v1["parameters"],
                             same_structure=mine["ops"] == v1["ops"] and mine["shapes"] == v1["shapes"]))
