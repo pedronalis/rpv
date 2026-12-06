@@ -47,11 +47,20 @@ Base: `fix/interp-letras-3d` `b6af7f8` (o instalado saiu de `d668ce7`). Branch `
 - K2 reabrir os quadradinhos de 13/11: por isso a cena de 20:05 entra na etapa 3.
 - Troca de estado no meio do plano aparece como mudança de suavidade: K4 limita a uma.
 
+  - **Rodada 2 (05/12, máscara de região; não fechou).** Motor `df111a7`: `cell_fixed` rotula cada célula (fixa, andando, indecisa), `mask_fill` preenche as indecisas pelas vizinhas que dizem algo, `mask_smooth` abre e suaviza; `camera_choice` lê a máscara bilinear, `fixed_at` refina só a faixa de transição e `from_b` torna suave a escolha entre a e b. Player `robo/v2/bin/rpv-v2` SHA-256 `9b3c76c60ee8ef80ac558d2c937b9664ab7add8ac779475d86998f1fee624b4d`; motor `robo/v2/bin/motion_gpu-df111a7` SHA-256 `bc57c71d90521ea6608c7bd30a434896dc99ae5ca62da656530938ca7f3c1468`. Sem captura do player (o recorte não ficou limpo); números da bancada do motor.
+  - Robô + cidade (hoje / sem trava / rodada 1 / rodada 2): fundo 6,31 / 0,72 / 0,73 / **0,77**; parte fixa 2,82 / 6,64 / 7,84 / **3,15** (teto 3,2: passa); faixa do contorno 2,70 / 5,02 / 5,46 / **3,05** (teto 3,0: reprova por 0,05); 0 de 120 congelados, 0 troca de estado. Par atrasado não medido (sem captura).
+  - Recortes (`robo/v2/crops/r2-mids-k{20,60,100}.png`, três lugares em três pares): contorno grande contra o céu, perna grossa e asa limpos, sem chapa escura nem risco dentro do painel. **Sobram retalhos**: bolso de cidade entre a ponta do braço e o corpo (recorte 01 embaixo à esquerda, nos três pares), bordas da corda fina (recorte 02, tracinhos claros) e pontos junto à ponta da asa (recorte 03).
+  - O que resiste: peça fina e chapada (corda de 6 a 10 px, ponta do braço de 8 a 40 px) com célula de 4 px: as células da borda misturam os dois lados e não rotulam, o interior chapado não rotula, e o preenchimento puxa o lado da cidade; e bolso de fundo mais estreito que dois passos de câmera (34 px), onde o caminho da câmera falha dos dois lados. Braço escuro sobre prédio escuro não dá evidência em a. Não é o movimento próprio do robô.
+  - K2 no Arslan 424 sem trava (só bancada): mediana 0,33, pior par k=94 com 32,3 (rodada 1: 0,19 e 18,84 em k=95); 13 pares acima de 1 nível (rodada 1: 9). k=94 e k=95 têm passo de câmera de 2,2 e 1,1 px, abaixo dos 3 px em que traço e máscara ligam: a legenda anda meio passo. Os outros pioraram porque a máscara fracionária sobre a caixa corta a decisão por traço. Com a trava (como vai ao ar): 107 de 107 congelados, legenda 0,00.
+  - Testes: T1 e T2 passam sem afrouxar (T2 faixa 0,44 contra fundo 0,36; 10 bits 0,26 contra 0,18). Suíte em duas metades: as mesmas seis falhas de antes; `SYNTH_BASELINE` regravado (`0x5860a3646ca90274`), só os resumos de câmera mudaram.
+  - Tempo na bancada (mediana por par, binário de teste): 720p análise 8,8 ms e síntese 3,8 ms (rodada 1: 15,4 e 4,6, ruído); 1080p sem trava análise 32,8 ms (igual) e síntese 14,0 ms (rodada 1: 7,7).
 ## Decisões
 
 - Movimento próprio medido por ponto (terceiro estado) descartado nesta rodada: no modo "tudo" ele picota o interior do robô em blocos e rasga perna rápida.
 - Modelo de câmera com zoom e rotação descartado: não melhora nenhuma das três cenas.
 
+- Arslan 424 fica congelado inteiro pela trava K4 (limiar 1,8, trava por plano), como hoje: no voto de 05/12 a cena irmã de 420 s perdeu duas vezes quando não foi congelada. K3 (mão, garrafa) abandonado.
+
 ## Próximo
 
-Etapa 2 aberta. Estado do branch: `fc27247` (T1 e T2 passam; cena real do robô reprova no contorno). Próxima ação: trocar a decisão por pixel por uma máscara de região do que é fixo na tela (células `cell_stays` do patch c6, preenchidas e alisadas na análise, com a borda ajustada ao desenho na síntese), medir com `robo/v2/scripts/engine.sh` + `metrics2.sh` e olhar o recorte 01 antes de qualquer captura. Só depois K3 (até 3 tentativas) e a etapa 3. Rodar a suíte em duas metades (limite de dispositivos Vulkan por processo).
+Etapa 2 aberta depois da tentativa 2 de 3 no contorno. Estado do branch: `df111a7` (T1 e T2 passam; robô passa em fundo e parte fixa, reprova por 0,05 na faixa e tem retalhos em peça fina e bolso estreito). Não iniciar terceiro desenho sem decisão do coordenador. Quadros crus apagados: para medir de novo, `robo/v2/scripts/cpu.sh uv run … decode.py <caso>` e `engine.sh`.
