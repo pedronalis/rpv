@@ -29,7 +29,9 @@ var<immediate> pc: Params;
 // from the classification, bits 2-15 the mask of what is fixed on screen (bit 2 the cell tells,
 // bits 3-6 what it tells, bits 7-10 filled in from the cells that tell, bits 11-15 opened and
 // smoothed: the mask) and bits 16-31 strokes fixed on screen (one bit per quarter of the vector's
-// cell, each way). Atomic: each mask pass adds its bits while its neighbours read the pass before.
+// cell, each way). Bit 1: neither guess fits the cell (doubt) until the fill has read it, then
+// also every cell with something fixed near the camera's path through it (camera_choice works
+// only there). Atomic: each mask pass adds its bits while its neighbours read the pass before.
 @group(0) @binding(10) var<storage, read_write> evidence: array<atomic<u32>>;
 
 // The pair's mean luma difference that neither the camera nor a fixed drawing explains, in 8-bit
@@ -400,21 +402,26 @@ fn from_b(lean: f32, near: u32) -> f32 {
 // The mask decides figures: fixed at p, a stays; fixed at pa only, a would drag the figure into the
 // background it uncovers, so b gives the background; at pb only, the reverse; fixed at both ends,
 // nothing travels through p and a stays.
-// Strokes too thin for the mask (a caption over the pan) are decided pixel by pixel where the mask
-// says moving: each of p, pa and pb is fixed where b repeats it in place better than along the
+// Strokes too thin for the mask (a caption over the pan) are decided pixel by pixel, whatever the
+// mask says around them: each of p, pa and pb is fixed where b repeats it in place better than along the
 // camera's path, through p or through the point itself; between clear wins the guesses mix. Where
 // the path through p fits, only a near-exact repeat in place is fixed (a thin stroke the background
 // passes under), not background that both neighbouring strokes cover a step away.
 fn camera_choice(ta: texture_2d<f32>, tb: texture_2d<f32>, near: u32, p: vec2<f32>) -> vec2<f32> {
  let s = f32(pc.scale);
+ // Bit 1 clear: nothing fixed near the camera's path through this cell, the near picture travels.
+ let cell = clamp(vec2<i32>(p) / i32(pc.grid * pc.scale), vec2<i32>(0), flow_size() - 1);
+ if ((atomicLoad(&evidence[u32(cell.y) * u32(flow_size().x) + u32(cell.x)]) & 2u) == 0u) { return vec2<f32>(0.0, f32(near)); }
  let pa = p - pc.alpha * global_flow() * s - vec2<f32>(pc.shift_x, pc.shift_y);
  let pb = pa + global_flow() * s;
  let mask = vec3<f32>(fixed_at(ta, tb, p), fixed_at(ta, tb, pa), fixed_at(ta, tb, pb));
  var stay = max(mask.x, min(mask.y, mask.z));
  var lean = mask.y - mask.z;
- let share = (1.0 - smoothstep(0.0, 0.25, max(mask.x, max(mask.y, mask.z))))
-  * select(0.0, 1.0, on_stroke(p) || on_stroke(pa) || on_stroke(pb));
- if (share <= 0.0) { return vec2<f32>(stay, from_b(lean, near)); }
+ // A stroke at p decides whatever the mask says; one at an end of the path only away from the mask
+ // (a figure's own outline is a stroke too, and the mask already places it).
+ var share = select(0.0, 1.0 - smoothstep(0.0, 0.25, max(mask.x, max(mask.y, mask.z))), on_stroke(pa) || on_stroke(pb));
+ if (on_stroke(p)) { share = 1.0; }
+ if (share <= 0.0 || stay >= 1.0) { return vec2<f32>(stay, from_b(lean, near)); }
  let here = still_fit(ta, tb, p);
  let left = still_fit(ta, tb, pa);
  let reached = still_fit(ta, tb, pb);
@@ -498,10 +505,10 @@ fn fixed_stroke(c: vec2<i32>, g: vec2<f32>) -> bool {
  return max(abs(here - bilinear(n2_y, at + g)), abs(bilinear(n1_y, at - g) - after)) >= 0.5 * edge;
 }
 // The cell's stroke bits: each quarter of the cell (each way) within 1 px of such a pixel. Only with
-// a camera step of 3 px or more: below it a held stroke and a carried one are the same picture.
+// a camera step of half a pixel or more: sharp lettering carried half of a 2 px step already tears.
 fn strokes(cell: vec2<u32>) -> u32 {
  let g = global_flow() * f32(pc.scale);
- if (dot(g, g) < 9.0) { return 0u; }
+ if (dot(g, g) < 0.25) { return 0u; }
  let side = i32(pc.grid * pc.scale);
  let origin = vec2<i32>(cell) * side;
  var bits = 0u;
@@ -531,7 +538,7 @@ fn strokes(cell: vec2<u32>) -> u32 {
 // path, the better of ahead and behind (z: the figure covers one end of the background beside it).
 // Fixed: the path fails twice as badly as the place; moving: the reverse; else (a flat panel, a soft
 // sky, the outline's own cells, a drawing that changed) it does not tell (0). The 2/255 keeps grain
-// from telling. Only with a camera step of 3 px or more, as the strokes.
+// from telling. Only with a camera step of 3 px or more: below it the cells cannot tell the two apart.
 fn cell_fixed(cell: vec2<u32>) -> u32 {
  let g = global_flow() * f32(pc.scale);
  if (dot(g, g) < 9.0) { return 0u; }
@@ -539,6 +546,7 @@ fn cell_fixed(cell: vec2<u32>) -> u32 {
  let origin = vec2<f32>(cell) * side;
  let m = vec2<i32>(i32(pc.w) - 1, i32(pc.h) - 1);
  var sum = vec3<f32>(0.0);
+ var fixed = 0;
  for (var k = 0; k < 16; k++) {
   let q = floor(origin + vec2<f32>(f32(k % 4), f32(k / 4)) * 0.25 * side) + 0.5;
   let c = min(vec2<i32>(q), m);
@@ -549,11 +557,17 @@ fn cell_fixed(cell: vec2<u32>) -> u32 {
    let d = vec2<i32>(select(0, 2 * n - 1, n < 2), select(2 * n - 5, 0, n < 2));
    still = min(still, abs(here - textureLoad(n2_y, clamp(c + d, vec2<i32>(0), m), 0).x));
   }
-  sum += vec3<f32>(abs(here - after), still, min(abs(here - bilinear(n2_y, q + g)), abs(bilinear(n1_y, q - g) - after)));
+  let path = min(abs(here - bilinear(n2_y, q + g)), abs(bilinear(n1_y, q - g) - after));
+  sum += vec3<f32>(abs(here - after), still, path);
+  if (path > 2.0 * still + 0.02) { fixed += 1; }
  }
  sum /= 16.0;
- if (sum.z > 2.0 * sum.y + 0.008) { return 4u | (15u << 3u); }
- return select(0u, 4u, sum.x > 2.0 * sum.z + 0.008);
+ // Four samples of their own are enough: the cell on a thin figure's edge is half background.
+ if (sum.z > 2.0 * sum.y + 0.008 || fixed >= 4) { return 4u | (15u << 3u); }
+ if (sum.x > 2.0 * sum.z + 0.008) { return 4u; }
+ // Bit 1, doubt: neither fits (4/255), as in the outline's band or a pocket of background
+ // narrower than two camera steps, where both ends of the path are covered.
+ return select(0u, 2u, sum.y > 0.016 && sum.z > 0.016);
 }
 // Whether flow cell c is fixed after the fill (bits 7-10: most of what tells is fixed), 0 or 15.
 fn filled(c: vec2<i32>) -> i32 {
@@ -576,6 +590,7 @@ fn mask_fill(@builtin(global_invocation_id) id: vec3<u32>) {
  var value = f32((own >> 3u) & 15u);
  if ((own & 4u) == 0u) {
   var sum = vec2<f32>(0.0);
+  var nearest = 1e9;
   for (var k = 0; k < 9; k++) {
    let d = vec2<i32>(k % 3 - 1, k / 3 - 1);
    if (all(d == vec2<i32>(0))) { continue; }
@@ -583,10 +598,20 @@ fn mask_fill(@builtin(global_invocation_id) id: vec3<u32>) {
     let v = c + n * d;
     if (any(v < vec2<i32>(0)) || any(v >= size)) { break; }
     let word = atomicLoad(&evidence[u32(v.y) * u32(size.x) + u32(v.x)]);
-    if ((word & 4u) != 0u) { let v = f32((word >> 3u) & 15u); sum += vec2<f32>(v, 1.0) * select(1.0, 3.0, v > 0.0) / f32(n); break; }
+    if ((word & 4u) != 0u) {
+     let v = f32((word >> 3u) & 15u);
+     sum += vec2<f32>(v, 1.0) * select(1.0, 3.0, v > 0.0) / f32(n);
+     if (v > 0.0) { nearest = min(nearest, f32(n) * length(vec2<f32>(d))); }
+     break;
+    }
    }
   }
   value = select(0.0, sum.x / sum.y, sum.y > 0.0);
+  // Doubt holds: beside what is fixed, within two camera steps where neither guess fits and one
+  // where both do (a rope's flat inside), the cell stays. A piece of background standing still
+  // beside a fixed figure is not seen; a torn one is.
+  let reach = length(global_flow()) * f32(pc.scale) / f32(pc.grid * pc.scale) * select(1.0, 2.0, (own & 2u) != 0u);
+  if (nearest <= max(reach, 1.5)) { value = 15.0; }
  }
  atomicOr(&evidence[i], u32(round(value)) << 7u);
 }
@@ -598,6 +623,23 @@ fn mask_smooth(@builtin(global_invocation_id) id: vec3<u32>) {
  let size = flow_size();
  let c = vec2<i32>(id.xy);
  if (c.x >= size.x || c.y >= size.y) { return; }
+ // Nothing filled and no stroke within 4 cells of the path one camera step each way: the mask is
+ // zero here and at both ends of every path through the cell, and the synthesis skips its checks.
+ let step = global_flow() * f32(pc.scale) / f32(pc.grid * pc.scale);
+ let wide = abs(step.x) >= abs(step.y);
+ let along = select(step.y, step.x, wide);
+ let slope = select(0.0, select(step.x, step.y, wide) / along, abs(along) > 1e-6);
+ let reach = i32(ceil(abs(along)));
+ var busy = false;
+ for (var t = -reach - 4; t <= reach + 4 && !busy; t++) {
+  let cross = i32(round(f32(clamp(t, -reach, reach)) * slope));
+  for (var j = -4; j <= 4 && !busy; j++) {
+   let v = clamp(c + select(vec2<i32>(cross + j, t), vec2<i32>(t, cross + j), wide), vec2<i32>(0), size - 1);
+   let word = atomicLoad(&evidence[u32(v.y) * u32(size.x) + u32(v.x)]);
+   busy = ((word >> 7u) & 15u) >= 8u || (word >> 16u) != 0u;
+  }
+ }
+ if (!busy) { return; }
  var sum = 0;
  for (var k = 0; k < 9; k++) {
   let at = c + vec2<i32>(k % 3 - 1, k / 3 - 1);
@@ -610,7 +652,7 @@ fn mask_smooth(@builtin(global_invocation_id) id: vec3<u32>) {
   }
   sum += most * (2 - abs(k % 3 - 1)) * (2 - abs(k / 3 - 1));
  }
- atomicOr(&evidence[id.y * u32(size.x) + id.x], u32(round(f32(sum) / 240.0 * 31.0)) << 11u);
+ atomicOr(&evidence[id.y * u32(size.x) + id.x], 2u | (u32(round(f32(sum) / 240.0 * 31.0)) << 11u));
 }
 // Once per pair: what each cell tells about the mask and the stroke bits of each vector's evidence word, the pair's unexplained
 // difference, and whether the shot was already held (the pair before it was held and showed it).
