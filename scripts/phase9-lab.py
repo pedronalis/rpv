@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """GPU guard for the rpv restoration lab (lab/nn).
 
-  phase9-lab.py train <A|B|...|R2J|R2Jg|R2S|R2Sg>  (see MODELS) chunks of <= 15 min until the config's iterations are done
+  phase9-lab.py train <A|B|...|R2S|R2Sg|R2Sp>  (see MODELS) chunks of <= 15 min until the config's iterations are done
   phase9-lab.py measure <model> --iterations N  iterations/s and projected hours -> target/phase9/lab/measure-<model>.json
   phase9-lab.py teacher [--verify]              lab/nn/teacher.py (the redraw target) in the same chunks, same checks
   phase9-lab.py status
@@ -40,7 +40,8 @@ MODELS = ('A', 'B', 'C', 'D', 'E', 'Dq', 'Eq', 'F', 'G', 'H',   # Dq, Eq: D and 
           'R2T1', 'R2T2',                                          # R2L fine-tuned on the corrected targets hr-redraw-t1, -t2
           'R2E', 'R2F', 'R2G',                                          # R2T2 fine-tuned 30k on the R1L-character pilots (T-entrada; limited strokes + flat-weighted loss)
           'R2J', 'R2Jg', 'R1J', 'R1Jg',                            # R2G and R1L on the AnimeJaNai targets: pixel stage, then the stage with a judge (GAN)
-          'R2S', 'R2Sg')                                           # R2J and R2Jg on the AnimeJaNai SD Compact targets (firmer line); judge stage with a light perceptual loss
+          'R2S', 'R2Sg',                                           # R2J and R2Jg on the AnimeJaNai SD Compact targets (firmer line); judge stage with a light perceptual loss
+          'R2Sp')                                                  # R2Sg without the judge: the light perceptual loss alone
 
 
 def main_checkout():

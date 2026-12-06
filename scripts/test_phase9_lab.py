@@ -709,7 +709,7 @@ class Measure(unittest.TestCase):
 
 
 JUDGED = ('R2J', 'R2Jg', 'R1J', 'R1Jg')   # the AnimeJaNai-target runs: pixel stage, then the stage with a judge
-SD = ('R2S', 'R2Sg')                      # the same two stages on the AnimeJaNai SD Compact targets
+SD = ('R2S', 'R2Sg', 'R2Sp')              # the same two stages on the AnimeJaNai SD Compact targets, and the second one without the judge
 
 
 class Models(unittest.TestCase):
@@ -793,6 +793,24 @@ class Models(unittest.TestCase):
         self.assertEqual((r2jg[at], own[at]), ('      loss_weight: 1.0', '      loss_weight: 0.05'))
         self.assertEqual(own[:at] + own[at + 1:], r2jg[:at] + r2jg[at + 1:])   # the only other difference
         config = lab.config_path('R2Sg')
+        self.assertEqual(lab.config_value(config, 'pretrain_network_g'),
+                         'experiments/rpv-R2S/models/net_g_ema_20000.safetensors')
+        self.assertEqual(lab.config_value(config, 'total_iter'), '40000')
+        self.assertIn('milestones: [75000, 120000]', config.read_text())
+
+    def test_r2sp_is_r2sg_without_the_judge(self):
+        body = lambda m: re.sub(r'^(#|name:).*\n', '', lab.config_path(m).read_text(), flags=re.M)
+        expected = body('R2Sg')
+        for judge in ('network_d:\n  type: dunet\n  num_feat: 32\n\n',
+                      '  optim_d:\n    type: AdamW\n    lr: !!float 1e-4\n    weight_decay: 0\n    betas: [0.9, 0.99]\n',
+                      '    - type: ganloss\n      gan_type: vanilla\n      loss_weight: 0.1\n'):
+            self.assertEqual(expected.count(judge), 1)
+            expected = expected.replace(judge, '')
+        self.assertEqual(body('R2Sp'), expected)   # the judge's three blocks are the only difference
+        config = lab.config_path('R2Sp')
+        for gone in ('ganloss', 'network_d', 'optim_d'):
+            self.assertNotIn(gone, body('R2Sp'))
+        self.assertEqual(lab.config_value(config, 'name'), 'rpv-R2Sp')
         self.assertEqual(lab.config_value(config, 'pretrain_network_g'),
                          'experiments/rpv-R2S/models/net_g_ema_20000.safetensors')
         self.assertEqual(lab.config_value(config, 'total_iter'), '40000')
