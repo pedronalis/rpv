@@ -84,9 +84,9 @@ Pedro, 06/12: "Pode seguir com tudo" (os dois itens do estacionamento; sem publi
 
 ### Etapas
 
-- [ ] A. Medir antes (instalado `7225957c`, isolado): troca de áudio e de legenda, Hi10 e x265. Prova: `medidas/tr-antes-*`.
-- [ ] B. 🔍 Implementar com testes (volta na hora, sem prévia, pousa onde estava, durante um pulo pousa no destino do pulo, índice inválido recusado, ordem igual à do decodificador). Prova: `cpu-proof-guard.py --heavy -- cargo test --release -p rpv` + check Windows; `/code-review high`.
-- [ ] C. Medir depois intercalado, instalar com volta, aquecer o cache, registrar no handoff.
+- [x] A. Medir antes (instalado `7225957c`, isolado): troca de áudio e de legenda, Hi10 e x265. Prova: `medidas/tr-antes-*`.
+- [x] B. 🔍 Implementar com testes (volta na hora, sem prévia, pousa onde estava, durante um pulo pousa no destino do pulo, índice inválido recusado, ordem igual à do decodificador). Prova: `cpu-proof-guard.py --heavy -- cargo test --release -p rpv` + check Windows; `/code-review high`.
+- [x] C. Medir depois intercalado, instalar com volta, aquecer o cache, registrar no handoff. Feito 06/12: 104-153 → 7-10 ms (Hi10), 39-59 → 6-9 ms (x265); instalado `a4b618ba…`, volta `target/installed-before-faixa/`.
 
 ### Abertura no meio do arquivo: não entra
 
