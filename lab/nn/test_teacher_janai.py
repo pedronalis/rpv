@@ -182,12 +182,62 @@ class Generate(Base):
             self.run_main()
 
 
+class SdVariant(Base):
+    SD = ("tjsd-light", "tjsd-medium", "tjsd-current")
+
+    def test_writes_its_own_folders_and_key_and_leaves_the_hd_set_alone(self):
+        self.assertEqual(self.run_main(), 0)
+        hd = {n: (self.out / "tj-light" / n).stat().st_mtime_ns for n in self.names}
+        entry = self.read_manifest()[tj.KEY]
+        self.calls.clear()
+        self.teacher.write_bytes(b"sd model")           # another model: no clash with the HD record
+        self.assertEqual(self.run_main("--variant", "sd"), 0)
+        self.assertEqual(len(self.calls), TILES)
+        for level in self.SD:
+            self.assertEqual(self.listed(level), self.names)
+        for name in self.names:
+            self.assertEqual(len({(self.out / level / name).stat().st_ino for level in self.SD}), 1, name)
+            self.assertNotEqual((self.out / "tjsd-light" / name).stat().st_ino,
+                                (self.out / "tj-light" / name).stat().st_ino)
+        manifest = self.read_manifest()
+        self.assertEqual(manifest[tj.KEY], entry)
+        self.assertEqual(hd, {n: (self.out / "tj-light" / n).stat().st_mtime_ns for n in self.names})
+        sd = manifest["janai_sd_2x"]
+        self.assertEqual((sd["folder"], sd["tiles"], sd["teacher"]), (tj.FOLDER, TILES, "fake.onnx"))
+        self.assertEqual(sd["teacher_sha256"], hashlib.sha256(b"sd model").hexdigest())
+        self.assertIn("tjsd-light", sd["recipe"])
+        self.assertIn("SD Compact", sd["recipe"])
+        self.assertEqual(self.run_main("--variant", "sd", "--verify", str(TILES)), 0)
+        self.assertEqual(self.run_main("--variant", "hd", "--verify", "1"), 1)   # the HD set has the other teacher
+
+    def test_accepts_a_set_with_a_short_source(self):
+        self.manifest["sources"].append(dict(height=480))
+        (self.root / "manifest.json").write_text(json.dumps(self.manifest))
+        self.assertEqual(self.run_main("--variant", "sd"), 0)
+        self.assertIn("480 to 1080", self.read_manifest()["janai_sd_2x"]["recipe"])
+
+    def test_the_default_models_are_the_two_yardsticks(self):
+        self.assertIn("_HD_", tj.VARIANTS["hd"].teacher)
+        self.assertIn("_SD_", tj.VARIANTS["sd"].teacher)
+        self.assertEqual((tj.VARIANTS["hd"].prefix, tj.VARIANTS["hd"].key), ("tj", "janai_2x"))
+        with mock.patch.object(tj, "generate", return_value=0) as run, mock.patch.object(tj.signal, "signal"):
+            tj.main(["--root", str(self.root), "--variant", "sd"])
+        self.assertEqual(run.call_args.args[1], self.root / tj.VARIANTS["sd"].teacher)
+
+    def test_the_hd_recipe_text_is_the_recorded_one(self):
+        self.assertEqual(tj.HD.recipe.format(low=996, high=1080),
+                         "full-r1lchar/lq2x-light coded Y'CbCr -> BT.709 limited RGB, AnimeJaNai 2x fp16 (onnxruntime, "
+                         "CPU), clip [0,1], -> coded Y'CbCr (R=Y', G=Cb, B=Cr) 512x512; one file per tile in tj-light, "
+                         "hard-linked into tj-medium and tj-current (bytes counts it once). HD model on every tile: SD "
+                         "is for sources of at most 576 lines and the sources of this set have 996 to 1080")
+
+
 class Verify(Base):
     def test_passes_on_an_intact_set_and_fails_after_one_file_is_altered(self):
         self.assertNotEqual(self.run_main("--verify"), 0)     # nothing recorded yet
         self.assertEqual(self.run_main(), 0)
         self.assertEqual(self.run_main("--verify", str(TILES)), 0)
-        self.assertFalse((self.out / ".verify.png").exists())
+        self.assertFalse(list(self.out.glob(".verify*")))
         path = self.out / "tj-current" / self.names[2]        # one level only: the link replaced by a near copy
         ycc = tj.read_tile(path).copy()
         ycc[10, 10, 0] = (int(ycc[10, 10, 0]) + 1) % 256
