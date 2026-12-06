@@ -765,22 +765,27 @@ class Models(unittest.TestCase):
             self.assertIn('lr: !!float 5e-5', config.read_text())
             self.assertIn('milestones: [50000, 80000]', config.read_text())
 
-    def test_r2s_is_r2j_on_the_sd_targets(self):
-        keys = r'^(#|name:|    dataroot_gt:)'
-        gt = lambda m: re.search(r'^    dataroot_gt: (.*)$', lab.config_path(m).read_text(), re.M).group(1)
+    def test_r2s_is_r2j_on_the_sd_targets_plus_the_real_pairs(self):
+        keys = r'^(#|name:|    dataroot_(gt|lq):)'
+        roots = lambda m, side: re.search(rf'^    dataroot_{side}: \[(.*)\]$', lab.config_path(m).read_text(),
+                                          re.M).group(1).split(', ')
         body = lambda m: [l for l in lab.config_path(m).read_text().splitlines() if not re.match(keys, l)]
         self.assertEqual(body('R2S'), body('R2J'))
         config = lab.config_path('R2S')
-        self.assertEqual(gt('R2S'), gt('R2J').replace('/tj-', '/tjsd-'))
-        self.assertEqual(gt('R2S').count('/full-janai/tjsd-'), 3)
-        self.assertEqual(gt('R2Sg'), gt('R2S'))
+        real = '/media/SSD/IA/rpv-nn/anime/real-sd/'
+        gt, lq = roots('R2S', 'gt'), roots('R2S', 'lq')
+        self.assertEqual(gt[:3], [r.replace('/tj-', '/tjsd-') for r in roots('R2J', 'gt')])
+        self.assertEqual(lq[:3], roots('R2J', 'lq'))
+        # The real pairs (real_sd.py, 5700 tiles) listed 6 times beside the 3 x 10803 of the set: about half the samples.
+        self.assertEqual((gt[3:], lq[3:]), ([real + 'tjsd'] * 6, [real + 'lq'] * 6))
+        self.assertEqual((roots('R2Sg', 'gt'), roots('R2Sg', 'lq')), (gt, lq))
         self.assertEqual(lab.config_value(config, 'pretrain_network_g'),
                          'experiments/rpv-R2G/models/net_g_ema_150000.safetensors')
         self.assertEqual(lab.config_value(config, 'total_iter'), '20000')
         self.assertIn('milestones: [50000, 80000]', config.read_text())
 
     def test_r2sg_is_r2jg_on_the_sd_targets_from_r2s_with_a_light_perceptual_loss(self):
-        keys = r'^(#|name:|    dataroot_gt:|  pretrain_network_g:)'
+        keys = r'^(#|name:|    dataroot_(gt|lq):|  pretrain_network_g:)'
         body = lambda m: lab.config_path(m).read_text().splitlines()
         own = [l for l in body('R2Sg') if not re.match(keys, l)]
         r2jg = [l for l in body('R2Jg') if not re.match(keys, l)]

@@ -1,4 +1,4 @@
-# R2Sg: judge stage of the second pilot (plan 2026-12-04, step 3d). R2Jg on the AnimeJaNai SD Compact targets (anime/full-janai/tjsd-*), from R2S's final EMA, with the anime perceptual loss at weight 0.05 instead of 1.0: at 1.0 it was worth about 100 times the pixel loss (0.31 against 0.0025) and R2Jg came out with 1.5 times the target's texture, a period-8 grid (1.37) and 2 to 3.6 times the installed network's flicker. Everything else is R2Jg: 40k iterations, the absolute MultiStepLR milestones of the 150k run (stored in the resume state; never edit them between resumes).
+# R2Sg: judge stage of the second pilot (plan 2026-12-04, step 3d). R2Jg on the AnimeJaNai SD Compact targets (anime/full-janai/tjsd-*), from R2S's final EMA, with the anime perceptual loss at weight 0.05 instead of 1.0: at 1.0 it was worth about 100 times the pixel loss (0.31 against 0.0025) and R2Jg came out with 1.5 times the target's texture, a period-8 grid (1.37) and 2 to 3.6 times the installed network's flicker. Everything else is R2Jg: 40k iterations, the absolute MultiStepLR milestones of the 150k run (stored in the resume state; never edit them between resumes). Data since step 3d2: the three levels of that set (32409 pairs) plus the real-source pairs of real_sd.py (anime/real-sd, 5700 tiles of decoded DVD and 720p frames with the SD Compact redraw as target), listed 6 times: 34200 of 66609 samples, about half, are real.
 name: rpv-R2Sg
 scale: 2
 use_amp: true
@@ -13,8 +13,8 @@ datasets:
   train:
     name: anime-full-janai
     type: pairedimagedataset
-    dataroot_gt: [/media/SSD/IA/rpv-nn/anime/full-janai/tjsd-light, /media/SSD/IA/rpv-nn/anime/full-janai/tjsd-medium, /media/SSD/IA/rpv-nn/anime/full-janai/tjsd-current]
-    dataroot_lq: [/media/SSD/IA/rpv-nn/anime/full-r1lchar/lq2x-light, /media/SSD/IA/rpv-nn/anime/full-r1lchar/lq2x-medium, /media/SSD/IA/rpv-nn/anime/full-r1lchar/lq2x-current]
+    dataroot_gt: [/media/SSD/IA/rpv-nn/anime/full-janai/tjsd-light, /media/SSD/IA/rpv-nn/anime/full-janai/tjsd-medium, /media/SSD/IA/rpv-nn/anime/full-janai/tjsd-current, /media/SSD/IA/rpv-nn/anime/real-sd/tjsd, /media/SSD/IA/rpv-nn/anime/real-sd/tjsd, /media/SSD/IA/rpv-nn/anime/real-sd/tjsd, /media/SSD/IA/rpv-nn/anime/real-sd/tjsd, /media/SSD/IA/rpv-nn/anime/real-sd/tjsd, /media/SSD/IA/rpv-nn/anime/real-sd/tjsd]
+    dataroot_lq: [/media/SSD/IA/rpv-nn/anime/full-r1lchar/lq2x-light, /media/SSD/IA/rpv-nn/anime/full-r1lchar/lq2x-medium, /media/SSD/IA/rpv-nn/anime/full-r1lchar/lq2x-current, /media/SSD/IA/rpv-nn/anime/real-sd/lq, /media/SSD/IA/rpv-nn/anime/real-sd/lq, /media/SSD/IA/rpv-nn/anime/real-sd/lq, /media/SSD/IA/rpv-nn/anime/real-sd/lq, /media/SSD/IA/rpv-nn/anime/real-sd/lq, /media/SSD/IA/rpv-nn/anime/real-sd/lq]
     lq_size: 96
     use_hflip: true
     use_rot: true
