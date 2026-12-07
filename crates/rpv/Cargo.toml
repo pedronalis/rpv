@@ -71,7 +71,7 @@ rpv-vobsub = { path = "../rpv-vobsub" }
 rpv-dvbsub = { path = "../rpv-dvbsub" }
 rpv-webvtt = { path = "../rpv-webvtt" }
 
-cpal = "0.17"
+cpal = { version = "0.18", features = ["realtime"] }
 
 [build-dependencies]
 naga = { version = "29", features = ["wgsl-in", "spv-out"] }

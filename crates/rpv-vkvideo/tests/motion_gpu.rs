@@ -1248,8 +1248,10 @@ fn smooth_noise(x: f64, y: f64) -> f32 {
 /// around what is fixed (plan 2026-12-05; camera-only again, the six digests with local motion did
 /// not change; 0xaf9c4ff97260037c before), and again when the picture border stopped lowering the
 /// warp and frame b began to fill the side the pan enters by (camera-only again, the six with local
-/// motion did not change; 0x44000a5b0ad6edd9 before).
-const SYNTH_BASELINE: u64 = 0xc03632c3a7dff621;
+/// motion did not change; 0x44000a5b0ad6edd9 before), and again when evidence of a fixed object began
+/// to require that it stays in place better than it travels (camera-only again, the six with local
+/// motion did not change; 0xc03632c3a7dff621 before).
+const SYNTH_BASELINE: u64 = 0x26fd2eec59bf4dad;
 
 #[test]
 #[ignore = "flow accelerator; run under the GPU guard"]
