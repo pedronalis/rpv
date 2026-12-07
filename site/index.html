@@ -3,12 +3,100 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>rpv — Anime Video Player with GPU Restoration &amp; Grain-Preserving 2x Upscaling</title>
-  <meta name="description" content="rpv is a local Windows &amp; Linux anime video player built in Rust and Vulkan with no FFmpeg: real-time 2x neural restoration, grain preservation, and camera-aware frame interpolation. Compare 1440p before/after frames.">
-  <meta property="og:title" content="rpv — Local Anime Video Player in Rust &amp; Vulkan">
-  <meta property="og:description" content="Clean compression artifacts and redraw anime contours at 2x on your GPU while keeping native grain intact. No FFmpeg.">
+  <title>rpv | Local Anime Video Player with Vulkan 2x Restoration &amp; Grain Preservation</title>
+  <meta name="description" content="rpv is a local Windows 10/11 and Linux anime video player built in Rust and Vulkan 1.3: real-time 2x neural restoration, grain preservation, and camera-aware frame interpolation with an interactive 1440p comparison.">
+  <link rel="canonical" href="https://pedronalis.github.io/rpv/">
+  <meta property="og:title" content="rpv | Local Anime Video Player in Rust &amp; Vulkan">
+  <meta property="og:description" content="Clean compression artifacts and redraw 480p and 720p anime contours at 2x on your GPU while keeping native animation grain intact.">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://pedronalis.github.io/rpv/">
+  <meta property="og:image" content="https://pedronalis.github.io/rpv/assets/og-preview.png">
+  <meta property="og:image:width" content="1280">
+  <meta property="og:image:height" content="640">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="rpv | Local Anime Video Player in Rust &amp; Vulkan">
+  <meta name="twitter:description" content="Clean compression artifacts and redraw 480p and 720p anime contours at 2x on your GPU while keeping native animation grain intact.">
+  <meta name="twitter:image" content="https://pedronalis.github.io/rpv/assets/og-preview.png">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "SoftwareApplication",
+        "name": "rpv",
+        "applicationCategory": "MultimediaApplication",
+        "applicationSubCategory": "VideoPlayer",
+        "operatingSystem": "Windows 10, Windows 11, Linux x86_64",
+        "softwareVersion": "2026.12.4",
+        "dateModified": "2026-12-07",
+        "fileSize": "41.3 MiB",
+        "softwareRequirements": "Vulkan 1.3 capable GPU, 64-bit Windows 10/11 or Linux with glibc 2.35+",
+        "inLanguage": ["en", "pt-BR", "zh-CN", "ja"],
+        "url": "https://pedronalis.github.io/rpv/",
+        "downloadUrl": "https://github.com/pedronalis/rpv/releases/tag/v2026.12.4",
+        "codeRepository": "https://github.com/pedronalis/rpv",
+        "license": "https://github.com/pedronalis/rpv/blob/main/LICENSE",
+        "screenshot": "https://pedronalis.github.io/rpv/assets/og-preview.png",
+        "offers": {
+          "@type": "Offer",
+          "price": "0",
+          "priceCurrency": "USD"
+        },
+        "featureList": [
+          "Real-time 2x Vulkan neural anime restoration with grain preservation",
+          "Camera-aware motion interpolation alongside Full RIFE 4.26 mode",
+          "Native Rust demuxers, software decoders, and Vulkan Video hardware decode",
+          "Built-in ASS/SSA, SRT, WebVTT, PGS, VobSub, and DVB subtitle rendering"
+        ]
+      },
+      {
+        "@type": "FAQPage",
+        "mainEntity": [
+          {
+            "@type": "Question",
+            "name": "How does rpv differ from mpv with Anime4K or AnimeJaNai shaders?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "rpv ships as a single Windows installer (41.3 MiB) or Linux AppImage (33.7 MiB) with custom Rust and WGSL neural restoration, grain protection, Vulkan Video decode, and ASS subtitle rendering built in, with no external AviSynth, VapourSynth, or shader pack setup."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Does rpv remove film grain when restoring 480p or 720p anime?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "No. rpv targets compression blocks, banding, and ringing while keeping native animation film grain intact, and keeps image-denoise disabled by default so episodes do not turn into smooth plastic textures."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "How does Camera motion mode avoid anime interpolation artifacts?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Camera mode tracks and smooths continuous camera pans to your display refresh rate while letting character drawings step at their authored timing, reserving full neural interpolation for the separate Full (RIFE 4.26) mode."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Is rpv open source or free to use?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "rpv is free for personal use with zero ads, telemetry, or account requirement. The full Rust and WGSL source code is public on GitHub under a Source-Available (All Rights Reserved) license for inspection and local builds, rather than an OSI open-source license."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Why does Windows SmartScreen warn on rpv-setup.exe?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "The installer does not yet carry a paid Authenticode signing certificate. Every release publishes verified SHA256SUMS.txt hashes alongside the executable so you can confirm the file matches the GitHub build."
+            }
+          }
+        ]
+      }
+    ]
+  }
+  </script>
   <style>
     :root {
       --bg: #0b0b0c;
@@ -49,8 +137,11 @@
     .brand svg { width: 108px; height: auto; display: block; }
     .tagline {
       color: var(--muted);
-      font-size: 15px;
-      margin-top: 6px;
+      font-size: 20px;
+      font-weight: 500;
+      line-height: 1.35;
+      max-width: 660px;
+      margin-top: 8px;
     }
     .actions {
       display: flex;
@@ -202,6 +293,56 @@
       font-size: 13px;
       color: var(--muted);
     }
+    .panel-section {
+      margin-top: 28px;
+    }
+    .section-title {
+      font-size: 17px;
+      font-weight: 600;
+      color: var(--text);
+      margin-bottom: 12px;
+    }
+    .specs-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+      gap: 10px;
+    }
+    .spec-item {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 13px 15px;
+    }
+    .spec-item dt {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--accent);
+      margin-bottom: 4px;
+    }
+    .spec-item dd {
+      font-size: 13px;
+      color: var(--muted);
+    }
+    .faq-list {
+      display: grid;
+      gap: 10px;
+    }
+    .faq-item {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px 16px;
+    }
+    .faq-item h3 {
+      font-size: 14px;
+      font-weight: 600;
+      color: var(--text);
+      margin-bottom: 5px;
+    }
+    .faq-item p {
+      font-size: 13px;
+      color: var(--muted);
+    }
     footer {
       margin-top: 22px;
       font-size: 12px;
@@ -227,7 +368,7 @@
             <text x="38" y="25.5" fill="#F3F1EC" font-family="Georgia, 'Times New Roman', serif" font-size="25">rpv</text>
           </svg>
         </div>
-        <p class="tagline">Local anime video player in Rust and Vulkan (no FFmpeg) — compare 1440p GPU restoration before and after.</p>
+        <h1 class="tagline">Local anime video player for Windows and Linux with real-time Vulkan restoration.</h1>
       </div>
       <div class="actions">
         <a class="btn primary" href="https://github.com/pedronalis/rpv/releases/latest/download/rpv-setup.exe">Windows installer</a>
@@ -258,12 +399,12 @@
 
     <section class="cards">
       <div class="card">
-        <h2>No FFmpeg</h2>
-        <p>Own Rust demuxers and decoders plus Vulkan Video hardware decoding for H.264, HEVC, AV1, and VP9.</p>
+        <h2>Native Rust + Vulkan Pipeline</h2>
+        <p>Built-in Rust demuxers and software decoders paired with Vulkan Video hardware decoding for H.264, HEVC, AV1, and VP9, with zero external codec packs.</p>
       </div>
       <div class="card">
         <h2>Grain-Preserving Redraw</h2>
-        <p>In-house neural models remove blocks, banding, and ringing while keeping native animation grain intact.</p>
+        <p>Custom Rust and WGSL neural models clean blocks, banding, and ringing while keeping native animation grain intact.</p>
       </div>
       <div class="card">
         <h2>Camera-Aware Motion</h2>
@@ -271,9 +412,65 @@
       </div>
     </section>
 
+    <section class="panel-section" aria-labelledby="specs-heading">
+      <h2 class="section-title" id="specs-heading">Technical specifications (v2026.12.4)</h2>
+      <dl class="specs-grid">
+        <div class="spec-item">
+          <dt>Release &amp; installers</dt>
+          <dd>v2026.12.4 (2026-12-07) with SHA256SUMS.txt: Windows installer 41.3 MiB, Windows portable zip 34.2 MiB, Linux AppImage 33.7 MiB.</dd>
+        </div>
+        <div class="spec-item">
+          <dt>Containers &amp; video formats</dt>
+          <dd>MKV, WebM, MP4, AVI, TS, VOB, WMV, FLV, Ogg; H.264 (including 10-bit Hi10p), HEVC, AV1, VP9, MPEG-2, DivX, and Xvid.</dd>
+        </div>
+        <div class="spec-item">
+          <dt>Audio &amp; subtitle stack</dt>
+          <dd>AAC, AC-3, DTS, TrueHD, FLAC, Opus; GPU-rendered ASS/SSA with styles, SRT, WebVTT, PGS, VobSub, and DVB.</dd>
+        </div>
+        <div class="spec-item">
+          <dt>GPU pipeline &amp; measured speed</dt>
+          <dd>Vulkan 1.3 + linear rgba16f WGSL/SPIR-V shaders (optional INT8 cooperative-matrix); 0.6 to 1.0 s warm startup and 4.3 ms per 2x restoration pass measured on an RTX 3080 Ti (Linux Wayland).</dd>
+        </div>
+        <div class="spec-item">
+          <dt>System requirements &amp; languages</dt>
+          <dd>Windows 10/11 (64-bit) or Linux x86_64 (glibc 2.35+), Vulkan 1.3 GPU. Interface in English, Português, 简体中文, and 日本語.</dd>
+        </div>
+        <div class="spec-item">
+          <dt>License &amp; privacy</dt>
+          <dd>Free for personal use with no ads, telemetry, or account. Public Source-Available repository (All Rights Reserved, not OSI open-source).</dd>
+        </div>
+      </dl>
+    </section>
+
+    <section class="panel-section" aria-labelledby="faq-heading">
+      <h2 class="section-title" id="faq-heading">Frequently asked questions</h2>
+      <div class="faq-list">
+        <article class="faq-item">
+          <h3>How does rpv differ from mpv with Anime4K or AnimeJaNai shaders?</h3>
+          <p>rpv ships as a single Windows installer (41.3 MiB) or Linux AppImage (33.7 MiB) with custom Rust and WGSL neural restoration, grain protection, Vulkan Video decode, and ASS subtitle rendering built in, with no external AviSynth, VapourSynth, or shader pack setup.</p>
+        </article>
+        <article class="faq-item">
+          <h3>Does rpv remove film grain when restoring 480p or 720p anime?</h3>
+          <p>No. rpv targets compression blocks, banding, and ringing while keeping native animation film grain intact, and keeps image-denoise disabled by default so episodes do not turn into smooth plastic textures.</p>
+        </article>
+        <article class="faq-item">
+          <h3>How does Camera motion mode avoid anime interpolation artifacts?</h3>
+          <p>Camera mode tracks and smooths continuous camera pans to your display refresh rate while letting character drawings step at their authored timing, reserving full neural interpolation for the separate Full (RIFE 4.26) mode.</p>
+        </article>
+        <article class="faq-item">
+          <h3>Is rpv open source or free to use?</h3>
+          <p>rpv is free for personal use with zero ads, telemetry, or account requirement. The full Rust and WGSL source code is public on GitHub under a Source-Available (All Rights Reserved) license for inspection and local builds, rather than an OSI open-source license.</p>
+        </article>
+        <article class="faq-item">
+          <h3>Why does Windows SmartScreen warn on rpv-setup.exe?</h3>
+          <p>The installer does not yet carry a paid Authenticode signing certificate. Every release publishes verified SHA256SUMS.txt hashes alongside the executable so you can confirm the file matches the GitHub build.</p>
+        </article>
+      </div>
+    </section>
+
     <footer>
       <span>Source-Available (All Rights Reserved, free for personal use). Frames captured directly from rpv's 1440p GPU output for demonstration.</span>
-      <span><a href="https://github.com/pedronalis/rpv/releases">Releases &amp; SHA256SUMS</a> · <a href="https://github.com/pedronalis/rpv/discussions">Discussions</a> · <a href="https://ko-fi.com/pedronalis">Ko-fi</a></span>
+      <span><a href="https://github.com/pedronalis/rpv/releases">Releases &amp; SHA256SUMS</a> · <a href="https://github.com/pedronalis/rpv/blob/main/docs/guide/README.md">Guide</a> · <a href="https://github.com/pedronalis/rpv/discussions">Discussions</a> · <a href="https://ko-fi.com/pedronalis">Ko-fi</a></span>
     </footer>
   </div>
 
