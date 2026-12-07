@@ -1643,6 +1643,240 @@ fn a_followed_object_keeps_a_clean_outline() {
     }
 }
 
+/// The camera-only picture of a soft-edged textured disc fixed on screen over a background that pans
+/// `step` px a picture (plan 2026-12-05, the owner's vote of 06/12): frame a alone, bent by one
+/// smooth displacement field that is zero on the disc and the whole camera step far from it.
+/// Chroma carries the background's position as a phase (sine in one plane, cosine in the other)
+/// that pans with it, so the displacement of every chroma pixel is read back from the picture. The
+/// disc has a phase of its own that stays: no place of it looks like itself a camera step on.
+fn check_smooth_warp(step: f64) {
+    use std::f64::consts::TAU;
+    const PERIOD: f64 = 40.0;
+    let ctx = Arc::new(DeviceContext::headless().unwrap());
+    let (w, h) = (1280usize, 720usize);
+    let (cw, ch) = (w / 2, h / 2);
+    // Signed distance to the disc's outer edge (its 2 px soft edge included), centre at `cx`.
+    let outside = |cx: f64, x: f64, y: f64| (x - cx).hypot(y - 360.0) - 111.0;
+    let cover = |x: f64, y: f64| (-outside(640.0, x, y) / 2.0).clamp(0.0, 1.0);
+    let texture = |x: f64, y: f64| {
+        128.0 + 50.0 * (x * TAU * 3.0 / 34.0).sin() + 25.0 * (y * TAU / 9.0).sin()
+    };
+    let mut motion = Motion::new(&ctx, w as u32, h as u32, 41_708_333).unwrap();
+    motion.set_hold_above(1.8);
+    let frame = |i: usize| {
+        picture(
+            w,
+            h,
+            true,
+            i as i64,
+            &|x, y| {
+                let (x, y) = (x as f64, y as f64);
+                let ground = smooth_noise(x - step * i as f64, y) as f64;
+                (ground + cover(x, y) * (texture(x, y) - ground)) as f32
+            },
+            &|p, x, y| {
+                let wave = |phase: f64| if p == 1 { phase.sin() } else { phase.cos() };
+                let ground = wave(TAU * (x as f64 - step * 0.5 * i as f64) / PERIOD);
+                let fixed = wave(TAU * x as f64 / 16.0);
+                let on = cover(x as f64 * 2.0 + 1.0, y as f64 * 2.0 + 1.0);
+                (128.0 + 80.0 * (ground + on * (fixed - ground))) as f32
+            },
+        )
+    };
+    let a = motion.upload(&frame(0)).unwrap();
+    let b = motion.upload(&frame(1)).unwrap();
+    let pair = motion.analyze(&a, &b).unwrap();
+    let g = pair.stats.global;
+    assert!(
+        (g[0] - step as f32).abs() < 0.5 && g[1].abs() < 0.3,
+        "camera {g:?}"
+    );
+    let t = 0.5f32;
+    let f = motion
+        .synth(&pair, &a, &b, &a, &b, t, [0.0; 2], [0.0; 2], false)
+        .unwrap();
+    let (src, got) = (levels(&a), levels(&f));
+    let carried = t * g[0];
+
+    // 1. The disc, soft edge included, is frame a to the bit.
+    let mut changed = 0usize;
+    for y in 0..h {
+        for x in 0..w {
+            let on = cover(x as f64 + 0.5, y as f64 + 0.5) > 0.0;
+            changed += usize::from(on && got[0][y * w + x] != src[0][y * w + x]);
+        }
+    }
+    for y in 0..ch {
+        for x in 0..cw {
+            let on = cover(x as f64 * 2.0 + 1.0, y as f64 * 2.0 + 1.0) > 0.0;
+            let i = y * cw + x;
+            changed += usize::from(on && (got[1][i] != src[1][i] || got[2][i] != src[2][i]));
+        }
+    }
+    assert_eq!(changed, 0, "step {step}: samples of the fixed disc differ from frame a");
+
+    // 2. Far from the disc, from the place the camera brings it from and from the side the picture
+    // enters by, the picture is frame a carried by the camera.
+    let ramp = (2.8 * step).clamp(8.0, 128.0);
+    let reach = ramp + 3.0 + 6.0;
+    let far = |x: f64, y: f64| {
+        outside(640.0, x, y).min(outside(640.0 - step, x, y)) > reach
+            && x > carried as f64 + reach
+            && x < w as f64 - 8.0
+            && (8.0..h as f64 - 8.0).contains(&y)
+    };
+    let want = cpu_shift(&src[0], w, h, [-carried, -t * g[1]]);
+    let (mut worst, mut n) = (0.0f32, 0usize);
+    for y in 0..h {
+        for x in 0..w {
+            if far(x as f64 + 0.5, y as f64 + 0.5) {
+                worst = worst.max((got[0][y * w + x] - want[y * w + x]).abs());
+                n += 1;
+            }
+        }
+    }
+    assert!(n > w * h / 3, "step {step}: {n} far pixels");
+    assert!(worst <= 0.5, "step {step}: far background off the camera's path by {worst}");
+
+    // 3. No pixel leaves the range frame a has along its path (a row of slack each way).
+    let back = carried.abs().ceil() as usize + 2;
+    let mut row = vec![(0.0f32, 0.0f32); w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let line = &src[0][y * w + x.saturating_sub(back)..=y * w + (x + 1).min(w - 1)];
+            row[y * w + x] = line
+                .iter()
+                .fold((f32::MAX, f32::MIN), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+        }
+    }
+    let mut invented = 0usize;
+    for y in 0..h {
+        for x in 0..w {
+            let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+            for r in y.saturating_sub(1)..=(y + 1).min(h - 1) {
+                lo = lo.min(row[r * w + x].0);
+                hi = hi.max(row[r * w + x].1);
+            }
+            let v = got[0][y * w + x];
+            invented += usize::from(v < lo || v > hi);
+        }
+    }
+    assert_eq!(invented, 0, "step {step}: pixels outside what frame a has along their path");
+
+    // 4. The displacement, read from the chroma phase (none on the disc: it is frame a), is
+    // continuous and never folds.
+    let moved: Vec<f64> = (0..cw * ch)
+        .map(|i| {
+            if cover((i % cw) as f64 * 2.0 + 1.0, (i / cw) as f64 * 2.0 + 1.0) > 0.0 {
+                return 0.0;
+            }
+            let phase = (got[1][i] as f64 - 128.0).atan2(got[2][i] as f64 - 128.0);
+            let from = phase / TAU * PERIOD;
+            let d = ((i % cw) as f64 - from).rem_euclid(PERIOD);
+            2.0 * if d > PERIOD / 2.0 { d - PERIOD } else { d }
+        })
+        .collect();
+    let (mut stretch, mut off_range, mut off_far) = (0.0f64, 0usize, 0usize);
+    for y in 0..ch - 1 {
+        for x in 0..cw - 1 {
+            let d = moved[y * cw + x];
+            off_range += usize::from(d < -0.15 || d > carried as f64 + 0.15);
+            off_far += usize::from(
+                far(x as f64 * 2.0 + 1.0, y as f64 * 2.0 + 1.0) && (d - carried as f64).abs() > 0.15,
+            );
+            let across = (moved[y * cw + x + 1] - d) / 2.0;
+            let down = (moved[(y + 1) * cw + x] - d) / 2.0;
+            stretch = stretch.max(across.hypot(down));
+        }
+    }
+    println!("step {step}: camera {g:?}, far worst {worst:.2}, peak stretch {stretch:.3}");
+    assert_eq!(off_range, 0, "step {step}: displacement outside 0..{carried}");
+    assert_eq!(off_far, 0, "step {step}: far background not carried {carried} px");
+    assert!(stretch < 0.35, "step {step}: peak stretch {stretch}");
+}
+
+/// The screen-fixed disc of the robot scene's size of step: 17 px a picture.
+#[test]
+#[ignore = "flow accelerator; run under the GPU guard"]
+fn a_fixed_shape_bends_the_pan_smoothly_around_it() {
+    check_smooth_warp(17.0);
+}
+
+/// The same with a small camera step, 3 px a picture.
+#[test]
+#[ignore = "flow accelerator; run under the GPU guard"]
+fn a_fixed_shape_bends_a_slow_pan_smoothly_around_it() {
+    check_smooth_warp(3.0);
+}
+
+/// What the camera-only picture costs at 1080p on a warm card: a 25 px pan (the robot scene's 17 px
+/// at 720p) around a fixed textured disc. The first picture of a pair classifies it; the second
+/// only samples. Prints, asserts no ceiling.
+#[test]
+#[ignore = "flow accelerator; run under the GPU guard"]
+fn camera_synth_cost_at_1080p() {
+    let ctx = Arc::new(DeviceContext::headless().unwrap());
+    let (w, h) = (1920usize, 1080usize);
+    let mut motion = Motion::new(&ctx, w as u32, h as u32, 41_708_333).unwrap();
+    motion.set_hold_above(1.8);
+    let frames: Vec<GpuFrame> = (0..4usize)
+        .map(|i| {
+            let f = picture(
+                w,
+                h,
+                true,
+                i as i64,
+                &|x, y| {
+                    let (x, y) = (x as f64, y as f64);
+                    if (x - 960.0).hypot(y - 540.0) < 165.0 {
+                        waves(x * 2.0, y * 2.0)
+                    } else {
+                        smooth_noise(x - 25.0 * i as f64, y)
+                    }
+                },
+                &|_, _, _| 128.0,
+            );
+            motion.upload(&f).unwrap()
+        })
+        .collect();
+    let (mut first, mut second) = (Vec::new(), Vec::new());
+    for round in 0..60usize {
+        let k = round % 3;
+        let pair = motion.analyze(&frames[k], &frames[k + 1]).unwrap();
+        for (alpha, times) in [(0.4f32, &mut first), (0.8, &mut second)] {
+            let t = std::time::Instant::now();
+            let f = motion
+                .synth(
+                    &pair,
+                    &frames[k],
+                    &frames[k + 1],
+                    &frames[k],
+                    &frames[k + 1],
+                    alpha,
+                    [0.0; 2],
+                    [0.0; 2],
+                    false,
+                )
+                .unwrap();
+            wait(&ctx, &f);
+            times.push(t.elapsed().as_secs_f64() * 1e3);
+            if round == 0 {
+                assert_ne!(digest(&f), digest(&frames[k]), "the pair is held");
+            }
+        }
+    }
+    for (name, times) in [("with classification", &mut first), ("sampling only", &mut second)] {
+        let times = &mut times[3..];
+        times.sort_by(f64::total_cmp);
+        println!(
+            "camera picture 1080p, {name}: p10 {:.2} ms, median {:.2} ms, worst {:.2} ms",
+            times[times.len() / 10],
+            times[times.len() / 2],
+            times[times.len() - 1]
+        );
+    }
+}
+
 /// A static textured box over a background that pans 3 px per picture: with the offsets the
 /// background moves by, the box (which the offsets move away from itself) stays as the centre has it.
 #[test]
