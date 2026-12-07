@@ -153,7 +153,7 @@ class Training(unittest.TestCase):
 
 class Configs(unittest.TestCase):
     def test_eval_finds_the_config_of_a_two_letter_experiment(self):
-        for name, scale in (("Dq", 2), ("Eq", 2), ("F", 1), ("G", 1), ("R2", 2), ("R1a", 1), ("R1b", 1), ("R2L", 2), ("R1L", 1), ("R1S", 1)):
+        for name, scale in (("Dq", 2), ("Eq", 2), ("F", 1), ("G", 1), ("R2", 2), ("R1a", 1), ("R1b", 1), ("R2L", 2), ("R1L", 1), ("R1S", 1), ("R2K", 2)):
             config = export.load_config(HERE / "configs" / f"{name}.yml")
             self.assertEqual(config["name"], f"rpv-{name}")
             self.assertEqual(config["scale"], scale)
