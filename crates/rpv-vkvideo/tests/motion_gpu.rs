@@ -1246,8 +1246,10 @@ fn smooth_noise(x: f64, y: f64) -> f32 {
 /// again when doubt cells began to hold beside fixed ones (camera-only again; 0x5860a3646ca90274
 /// before), and again when the camera-only picture became the first picture alone, bent smoothly
 /// around what is fixed (plan 2026-12-05; camera-only again, the six digests with local motion did
-/// not change; 0xaf9c4ff97260037c before).
-const SYNTH_BASELINE: u64 = 0x44000a5b0ad6edd9;
+/// not change; 0xaf9c4ff97260037c before), and again when the picture border stopped lowering the
+/// warp and frame b began to fill the side the pan enters by (camera-only again, the six with local
+/// motion did not change; 0x44000a5b0ad6edd9 before).
+const SYNTH_BASELINE: u64 = 0xc03632c3a7dff621;
 
 #[test]
 #[ignore = "flow accelerator; run under the GPU guard"]
@@ -1630,9 +1632,8 @@ fn a_followed_object_keeps_a_clean_outline() {
                 smooth_noise(x as f64 - STEP * 0.5, y as f64)
             }
         };
-        // The left 70 px are the ramp beside the border the picture enters by.
         let (ground, _) = mean_error(got, w, h, &middle, &|x, y| {
-            (70..w - 40).contains(&x) && (40..h - 40).contains(&y) && !near(x, y)
+            (40..w - 40).contains(&x) && (40..h - 40).contains(&y) && !near(x, y)
         });
         let (inside, n) = mean_error(got, w, h, &middle, &object);
         let moved = (0..w * h)
@@ -1650,13 +1651,18 @@ fn a_followed_object_keeps_a_clean_outline() {
     }
 }
 
-/// The camera-only picture of a soft-edged textured disc fixed on screen over a background that pans
-/// `step` px a picture (plan 2026-12-05, the owner's vote of 06/12): frame a alone, bent by one
-/// smooth displacement field that is zero on the disc and the whole camera step far from it.
+/// The camera-only picture at instant `t` of a background that pans `step` px a picture, with a
+/// soft-edged textured disc fixed on screen at `disc` (its centre's column) when given (plan
+/// 2026-12-05, the owner's vote of 06/12): frame a, bent by one smooth displacement field that is
+/// zero on the disc and the whole camera step far from it. Where that would bring frame a from
+/// outside the picture (the side the pan enters by), frame b gives the same scene point, so the
+/// picture is whole to its edge.
 /// Chroma carries the background's position as a phase (sine in one plane, cosine in the other)
 /// that pans with it, so the displacement of every chroma pixel is read back from the picture. The
 /// disc has a phase of its own that stays: no place of it looks like itself a camera step on.
-fn check_smooth_warp(step: f64) {
+/// With a path correction `shift` only the displacement is checked: far from the disc it is whole,
+/// and it never folds.
+fn check_smooth_warp(step: f64, disc: Option<f64>, t: f32, shift: f32) {
     use std::f64::consts::TAU;
     const PERIOD: f64 = 40.0;
     let ctx = Arc::new(DeviceContext::headless().unwrap());
@@ -1664,7 +1670,9 @@ fn check_smooth_warp(step: f64) {
     let (cw, ch) = (w / 2, h / 2);
     // Signed distance to the disc's outer edge (its 2 px soft edge included), centre at `cx`.
     let outside = |cx: f64, x: f64, y: f64| (x - cx).hypot(y - 360.0) - 111.0;
-    let cover = |x: f64, y: f64| (-outside(640.0, x, y) / 2.0).clamp(0.0, 1.0);
+    let cover = |x: f64, y: f64| {
+        disc.map_or(0.0, |cx| (-outside(cx, x, y) / 2.0).clamp(0.0, 1.0))
+    };
     let texture = |x: f64, y: f64| {
         128.0 + 50.0 * (x * TAU * 3.0 / 34.0).sin() + 25.0 * (y * TAU / 9.0).sin()
     };
@@ -1698,80 +1706,108 @@ fn check_smooth_warp(step: f64) {
         (g[0] - step as f32).abs() < 0.5 && g[1].abs() < 0.3,
         "camera {g:?}"
     );
-    let t = 0.5f32;
     let f = motion
-        .synth(&pair, &a, &b, &a, &b, t, [0.0; 2], [0.0; 2], false)
+        .synth(&pair, &a, &b, &a, &b, t, [shift, 0.0], [0.0; 2], false)
         .unwrap();
-    let (src, got) = (levels(&a), levels(&f));
-    let carried = t * g[0];
-
-    // 1. The disc, soft edge included, is frame a to the bit.
-    let mut changed = 0usize;
-    for y in 0..h {
-        for x in 0..w {
-            let on = cover(x as f64 + 0.5, y as f64 + 0.5) > 0.0;
-            changed += usize::from(on && got[0][y * w + x] != src[0][y * w + x]);
-        }
-    }
-    for y in 0..ch {
-        for x in 0..cw {
-            let on = cover(x as f64 * 2.0 + 1.0, y as f64 * 2.0 + 1.0) > 0.0;
-            let i = y * cw + x;
-            changed += usize::from(on && (got[1][i] != src[1][i] || got[2][i] != src[2][i]));
-        }
-    }
-    assert_eq!(changed, 0, "step {step}: samples of the fixed disc differ from frame a");
-
-    // 2. Far from the disc, from the place the camera brings it from and from the side the picture
-    // enters by, the picture is frame a carried by the camera.
+    let (src, next, got) = (levels(&a), levels(&b), levels(&f));
+    let carried = t * g[0] + shift;
+    let name = format!("step {step} disc {disc:?} t {t} shift {shift}");
     let ramp = (2.8 * step).clamp(8.0, 128.0);
     let reach = ramp + 3.0 + 6.0;
+    // Far from the disc and from the place the camera brings it from; the picture's own edges
+    // are far too (8 px off the three sides the pan does not enter by). A path correction carries
+    // the picture past what frame b has, and beside a disc by the entering edge what would enter
+    // is behind the disc in b: there the strip is a's edge pixel, no displacement to read.
+    let by_edge = disc.is_some_and(|cx| cx - 111.0 < reach);
+    let void = f64::from(if by_edge { carried } else { carried - g[0] }).max(0.0) + 4.0;
     let far = |x: f64, y: f64| {
-        outside(640.0, x, y).min(outside(640.0 - step, x, y)) > reach
-            && x > carried as f64 + reach
+        disc.is_none_or(|cx| outside(cx, x, y).min(outside(cx - step, x, y)) > reach)
+            && (shift == 0.0 || x > void)
             && x < w as f64 - 8.0
             && (8.0..h as f64 - 8.0).contains(&y)
     };
-    let want = cpu_shift(&src[0], w, h, [-carried, -t * g[1]]);
-    let (mut worst, mut n) = (0.0f32, 0usize);
-    for y in 0..h {
-        for x in 0..w {
-            if far(x as f64 + 0.5, y as f64 + 0.5) {
-                worst = worst.max((got[0][y * w + x] - want[y * w + x]).abs());
-                n += 1;
-            }
-        }
-    }
-    assert!(n > w * h / 3, "step {step}: {n} far pixels");
-    assert!(worst <= 0.5, "step {step}: far background off the camera's path by {worst}");
 
-    // 3. No pixel leaves the range frame a has along its path (a row of slack each way).
-    let back = carried.abs().ceil() as usize + 2;
-    let mut row = vec![(0.0f32, 0.0f32); w * h];
-    for y in 0..h {
-        for x in 0..w {
-            let line = &src[0][y * w + x.saturating_sub(back)..=y * w + (x + 1).min(w - 1)];
-            row[y * w + x] = line
-                .iter()
-                .fold((f32::MAX, f32::MIN), |(lo, hi), &v| (lo.min(v), hi.max(v)));
-        }
-    }
-    let mut invented = 0usize;
-    for y in 0..h {
-        for x in 0..w {
-            let (mut lo, mut hi) = (f32::MAX, f32::MIN);
-            for r in y.saturating_sub(1)..=(y + 1).min(h - 1) {
-                lo = lo.min(row[r * w + x].0);
-                hi = hi.max(row[r * w + x].1);
+    if shift == 0.0 {
+        // 1. The disc, soft edge included, is frame a to the bit.
+        let mut changed = 0usize;
+        for y in 0..h {
+            for x in 0..w {
+                let on = cover(x as f64 + 0.5, y as f64 + 0.5) > 0.0;
+                changed += usize::from(on && got[0][y * w + x] != src[0][y * w + x]);
             }
-            let v = got[0][y * w + x];
-            invented += usize::from(v < lo || v > hi);
         }
+        for y in 0..ch {
+            for x in 0..cw {
+                let on = cover(x as f64 * 2.0 + 1.0, y as f64 * 2.0 + 1.0) > 0.0;
+                let i = y * cw + x;
+                changed += usize::from(on && (got[1][i] != src[1][i] || got[2][i] != src[2][i]));
+            }
+        }
+        assert_eq!(changed, 0, "{name}: samples of the fixed disc differ from frame a");
+
+        // 2. Far from the disc the picture is the true in-between, up to the edge the pan enters
+        // by: frame a carried by the camera, and frame b carried back where a has nothing.
+        let want = cpu_shift(&src[0], w, h, [-carried, -t * g[1]]);
+        let enter = cpu_shift(&next[0], w, h, [g[0] - carried, (1.0 - t) * g[1]]);
+        let (mut worst, mut n) = (0.0f32, 0usize);
+        for y in 0..h {
+            for x in 0..w {
+                if far(x as f64 + 0.5, y as f64 + 0.5) {
+                    let i = y * w + x;
+                    let v = if x as f32 + 0.5 < carried { enter[i] } else { want[i] };
+                    worst = worst.max((got[0][i] - v).abs());
+                    n += 1;
+                }
+            }
+        }
+        assert!(n > w * h / 3, "{name}: {n} far pixels");
+        assert!(worst <= 0.5, "{name}: far background off the camera's path by {worst}");
+
+        // 3. No pixel leaves the range frame a has along its path (a row of slack each way) or,
+        // beside the entering edge, the range frame b's background has where the path comes from.
+        let back = carried.abs().ceil() as usize + 2;
+        let ahead = (g[0] - carried).floor() as usize;
+        let mut row = vec![(0.0f32, 0.0f32); w * h];
+        let mut row_b = vec![(f32::MAX, f32::MIN); w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let line = &src[0][y * w + x.saturating_sub(back)..=y * w + (x + 1).min(w - 1)];
+                row[y * w + x] = line
+                    .iter()
+                    .fold((f32::MAX, f32::MIN), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+                if x <= back {
+                    // b is read a step on from where a would be: up to a whole step from x.
+                    for k in (x + ahead).saturating_sub(2)..=x + g[0].ceil() as usize + 2 {
+                        if cover(k as f64 + 0.5, y as f64 + 0.5) == 0.0 {
+                            let (lo, hi) = row_b[y * w + x];
+                            let v = next[0][y * w + k];
+                            row_b[y * w + x] = (lo.min(v), hi.max(v));
+                        }
+                    }
+                }
+            }
+        }
+        let mut invented = 0usize;
+        for y in 0..h {
+            for x in 0..w {
+                let within = |rows: &[(f32, f32)], v: f32| {
+                    let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+                    for r in y.saturating_sub(1)..=(y + 1).min(h - 1) {
+                        lo = lo.min(rows[r * w + x].0);
+                        hi = hi.max(rows[r * w + x].1);
+                    }
+                    lo <= v && v <= hi
+                };
+                let v = got[0][y * w + x];
+                invented += usize::from(!within(&row, v) && !within(&row_b, v));
+            }
+        }
+        assert_eq!(invented, 0, "{name}: pixels outside what the pair has along their path");
     }
-    assert_eq!(invented, 0, "step {step}: pixels outside what frame a has along their path");
 
     // 4. The displacement, read from the chroma phase (none on the disc: it is frame a), is
-    // continuous and never folds.
+    // continuous, never folds, and far from the disc is the whole step, at the entering edge as
+    // in the middle of the picture.
     let moved: Vec<f64> = (0..cw * ch)
         .map(|i| {
             if cover((i % cw) as f64 * 2.0 + 1.0, (i / cw) as f64 * 2.0 + 1.0) > 0.0 {
@@ -1783,37 +1819,75 @@ fn check_smooth_warp(step: f64) {
             2.0 * if d > PERIOD / 2.0 { d - PERIOD } else { d }
         })
         .collect();
-    let (mut stretch, mut off_range, mut off_far) = (0.0f64, 0usize, 0usize);
+    let (mut stretch, mut off_range, mut off_far, mut edge) = (0.0f64, 0usize, 0usize, 0.0f64);
     for y in 0..ch - 1 {
         for x in 0..cw - 1 {
             let d = moved[y * cw + x];
             off_range += usize::from(d < -0.15 || d > carried as f64 + 0.15);
-            off_far += usize::from(
-                far(x as f64 * 2.0 + 1.0, y as f64 * 2.0 + 1.0) && (d - carried as f64).abs() > 0.15,
-            );
+            if far(x as f64 * 2.0 + 1.0, y as f64 * 2.0 + 1.0) {
+                off_far += usize::from((d - carried as f64).abs() > 0.15);
+                if x == 0 {
+                    edge = edge.max((d - carried as f64).abs());
+                }
+            }
+            if (shift != 0.0 || by_edge) && (x as f64 * 2.0 + 1.0) < void {
+                continue;
+            }
             let across = (moved[y * cw + x + 1] - d) / 2.0;
             let down = (moved[(y + 1) * cw + x] - d) / 2.0;
             stretch = stretch.max(across.hypot(down));
         }
     }
-    println!("step {step}: camera {g:?}, far worst {worst:.2}, peak stretch {stretch:.3}");
-    assert_eq!(off_range, 0, "step {step}: displacement outside 0..{carried}");
-    assert_eq!(off_far, 0, "step {step}: far background not carried {carried} px");
-    assert!(stretch < 0.35, "step {step}: peak stretch {stretch}");
+    println!("{name}: camera {g:?}, peak stretch {stretch:.3}, edge off by {edge:.3}");
+    if shift == 0.0 {
+        assert_eq!(off_range, 0, "{name}: displacement outside 0..{carried}");
+    }
+    assert_eq!(off_far, 0, "{name}: far background not carried {carried} px");
+    // The voted ramp peaks at 0.27 at the middle instant; a fold is 1.
+    let limit = if shift == 0.0 { 0.7 * t as f64 } else { 1.0 };
+    assert!(stretch < limit, "{name}: peak stretch {stretch}");
 }
 
 /// The screen-fixed disc of the robot scene's size of step: 17 px a picture.
 #[test]
 #[ignore = "flow accelerator; run under the GPU guard"]
 fn a_fixed_shape_bends_the_pan_smoothly_around_it() {
-    check_smooth_warp(17.0);
+    check_smooth_warp(17.0, Some(640.0), 0.5, 0.0);
 }
 
 /// The same with a small camera step, 3 px a picture.
 #[test]
 #[ignore = "flow accelerator; run under the GPU guard"]
 fn a_fixed_shape_bends_a_slow_pan_smoothly_around_it() {
-    check_smooth_warp(3.0);
+    check_smooth_warp(3.0, Some(640.0), 0.5, 0.0);
+}
+
+/// A pan with nothing fixed is the true in-between up to the edge it enters by, early and late in
+/// the pair: that strip must not wait on frame a and jump at the next picture.
+#[test]
+#[ignore = "flow accelerator; run under the GPU guard"]
+fn a_pan_is_whole_up_to_the_edge_it_enters_by() {
+    for step in [17.0, 3.0] {
+        for t in [0.5, 0.9] {
+            check_smooth_warp(step, None, t, 0.0);
+        }
+    }
+}
+
+/// A fixed disc 9 px from the edge the pan enters by, nearer than one camera step: it stays frame a
+/// to the bit and frame b brings none of it into the strip beside it.
+#[test]
+#[ignore = "flow accelerator; run under the GPU guard"]
+fn a_fixed_shape_by_the_entering_edge_stays_as_drawn() {
+    check_smooth_warp(17.0, Some(120.0), 0.5, 0.0);
+    check_smooth_warp(17.0, Some(120.0), 0.9, 0.0);
+}
+
+/// A 1 px step on the ramp's shortest length with a 4 px path correction does not fold.
+#[test]
+#[ignore = "flow accelerator; run under the GPU guard"]
+fn a_path_correction_over_a_tiny_step_does_not_fold() {
+    check_smooth_warp(1.0, Some(640.0), 0.5, 4.0);
 }
 
 /// What the camera-only picture costs at 1080p on a warm card: a 25 px pan (the robot scene's 17 px
@@ -2899,13 +2973,14 @@ fn synth_canvas_camera_matches_direct_lanczos_and_letterbox() {
         };
 
         let cases = [
-            // (hold_above, alpha, shift, shift_at_a, origin, output)
-            (0.0f32, 0.35f32, [0.27f32, -0.41f32], [0.0f32, 0.0], [9u32, 7u32], [312u32, 185u32]),
-            (0.0, 0.65, [-0.18, 0.44], [0.0, 0.0], [9, 7], [312, 185]),
-            (0.0001, 0.4, [0.0, 0.0], [0.33, -0.19], [9, 7], [312, 185]),
-            (0.0, 0.0, [2.0, -1.0], [0.0, 0.0], [5, 10], [320, 180]),
+            // (hold_above, alpha, shift, shift_at_a, origin, output, b's own picture is there)
+            (0.0f32, 0.35f32, [0.27f32, -0.41f32], [0.0f32, 0.0], [9u32, 7u32], [312u32, 185u32], true),
+            (0.0, 0.65, [-0.18, 0.44], [0.0, 0.0], [9, 7], [312, 185], true),
+            (0.0001, 0.4, [0.0, 0.0], [0.33, -0.19], [9, 7], [312, 185], true),
+            (0.0, 0.0, [2.0, -1.0], [0.0, 0.0], [5, 10], [320, 180], true),
+            (0.0, 0.35, [0.27, -0.41], [0.0, 0.0], [9, 7], [312, 185], false),
         ];
-        for (idx, &(hold_above, alpha, shift, shift_at_a, origin, output)) in cases.iter().enumerate() {
+        for (idx, &(hold_above, alpha, shift, shift_at_a, origin, output, own_b)) in cases.iter().enumerate() {
             motion.set_hold_above(hold_above);
             d.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()).unwrap();
             d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default()).unwrap();
@@ -2919,7 +2994,7 @@ fn synth_canvas_camera_matches_direct_lanczos_and_letterbox() {
                     &b,
                     CanvasTarget {
                         a_view: view_a,
-                        b_view: view_b,
+                        b_view: if own_b { view_b } else { view_a },
                         dst_image: img_dst,
                         dst_view: view_dst,
                         canvas: [cw, ch],
@@ -2995,60 +3070,44 @@ fn synth_canvas_camera_matches_direct_lanczos_and_letterbox() {
 
             let to_out = [output[0] as f32 / src_w as f32, output[1] as f32 / src_h as f32];
             let held = hold_above > 0.0 && alpha > 0.0;
-            // Frame a alone, whatever the instant (the smooth warp of plan 2026-12-05): nothing is
-            // fixed in this pan, so every pixel is carried whole, but for the ramp beside the
-            // border the picture enters by, whose source would fall outside it (`warp_weight`).
+            // Frame a, whatever the instant (the smooth warp of plan 2026-12-05): nothing is fixed
+            // in this pan, so every pixel is carried whole. Where that leaves frame a (the side the
+            // picture enters by), b's own picture one camera step on, when it is there; else and
+            // where b has nothing either, a's edge.
             let g = pair.stats.global;
             let carried = if held {
                 shift_at_a
             } else {
                 [alpha * g[0] + shift[0], alpha * g[1] + shift[1]]
             };
-            let weight = |lx: i32, ly: i32| {
-                if held {
-                    return 1.0;
-                }
-                let (step, lines) = (g[0].hypot(g[1]), src_h as f32 / 720.0);
-                let entry = 2.0f32;
-                let grow = (3.0 * lines + 0.75 * entry).max(1.5 * entry);
-                let ramp = (2.8 * step).clamp(8.0 * lines, 128.0 * lines).max(2.0 * step);
-                let at = [(lx as f32 + 0.5) / to_out[0], (ly as f32 + 0.5) / to_out[1]];
-                let size = [src_w as f32, src_h as f32];
-                let mut edge = f32::MAX;
-                for k in 0..2 {
-                    if carried[k] > 0.5 {
-                        edge = edge.min(at[k] - carried[k]);
-                    } else if carried[k] < -0.5 {
-                        edge = edge.min(size[k] + carried[k] - at[k]);
-                    }
-                }
-                let t = ((edge - grow) / ramp).clamp(0.0, 1.0);
-                t * t * (3.0 - 2.0 * t)
-            };
-
-            let (mut worst, mut ramped) = (0.0f32, 0usize);
+            let delta = [-carried[0] * to_out[0], -carried[1] * to_out[1]];
+            let (mut worst, mut entered) = (0.0f32, 0usize);
             for y in 0..ch as i32 {
                 for x in 0..cw as i32 {
-                    let g = got[y as usize * cw as usize + x as usize];
+                    let g_px = got[y as usize * cw as usize + x as usize];
                     let lx = x - origin[0] as i32;
                     let ly = y - origin[1] as i32;
                     if lx < 0 || ly < 0 || lx >= output[0] as i32 || ly >= output[1] as i32 {
-                        assert_eq!(g, [0.0, 0.0, 0.0, 1.0], "case {idx} letterbox at ({x},{y})");
+                        assert_eq!(g_px, [0.0, 0.0, 0.0, 1.0], "case {idx} letterbox at ({x},{y})");
                     } else {
-                        let k = weight(lx, ly);
-                        ramped += usize::from(k < 1.0);
-                        let delta = [-carried[0] * to_out[0] * k, -carried[1] * to_out[1] * k];
-                        let exp =
-                            sample_cpu(&pixels_a, origin, output, lx, ly, delta[0], delta[1]);
+                        let q = [lx as f32 + 0.5 + delta[0], ly as f32 + 0.5 + delta[1]];
+                        let out = (0..2).any(|k| q[k] < 0.0 || q[k] > output[k] as f32);
+                        let exp = if out && own_b && !held {
+                            entered += 1;
+                            let far = [delta[0] + g[0] * to_out[0], delta[1] + g[1] * to_out[1]];
+                            sample_cpu(&pixels_b, origin, output, lx, ly, far[0], far[1])
+                        } else {
+                            sample_cpu(&pixels_a, origin, output, lx, ly, delta[0], delta[1])
+                        };
                         for c in 0..3 {
-                            worst = worst.max((g[c] - exp[c]).abs());
+                            worst = worst.max((g_px[c] - exp[c]).abs());
                         }
                     }
                 }
             }
             assert!(worst <= 1e-4, "case {idx}: worst diff {worst}");
-            assert_eq!(ramped == 0, held, "case {idx}: {ramped} pixels in the border ramp");
-            println!("synth_canvas case {idx}: worst float diff {worst:.2e}, {ramped} in the border ramp");
+            assert_eq!(entered > 0, own_b && !held, "case {idx}: {entered} pixels from b");
+            println!("synth_canvas case {idx}: worst float diff {worst:.2e}, {entered} from b");
         }
 
         for (img, mem, view) in [
