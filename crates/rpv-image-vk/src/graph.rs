@@ -920,7 +920,10 @@ pub(crate) mod tests {
             ([1920, 1088], [2560, 1451], [2560, 1451]),
         ] {
             let p = twice(src, out, canvas, 6_220_800).unwrap();
-            assert!(p.nominal_bytes() > BUDGET || out[1] == 2160, "{src:?} {canvas:?}");
+            assert!(
+                p.nominal_bytes() > BUDGET || out[1] == 2160,
+                "{src:?} {canvas:?}"
+            );
             assert!(p.nominal_bytes() <= NEURAL_2X_BUDGET, "{src:?} {canvas:?}");
             assert_eq!(p.budget(), NEURAL_2X_BUDGET);
             // The scaler reads the network's 2x picture.
@@ -937,7 +940,12 @@ pub(crate) mod tests {
         s.edge = true;
         s.neural = false;
         assert_eq!(budget_for(&s), BUDGET);
-        assert_eq!(Plan::new(settings([1920, 1080], [2560, 1440]), 0).unwrap().budget(), BUDGET);
+        assert_eq!(
+            Plan::new(settings([1920, 1080], [2560, 1440]), 0)
+                .unwrap()
+                .budget(),
+            BUDGET
+        );
     }
     #[test]
     fn edge_stage_doubles_what_the_scaler_reads_and_stays_within_the_budget_or_fails_cleanly() {

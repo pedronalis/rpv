@@ -112,9 +112,7 @@ pub fn decide(s: &Situation) -> Choice {
         s.source[1] <= UPSCALE_1080_MAX_LINES && larger
     };
     match kind {
-        Content::Anime if upscaled && s.models.restore2x_anime => {
-            Choice::Upscale2x
-        }
+        Content::Anime if upscaled && s.models.restore2x_anime => Choice::Upscale2x,
         // The 1x network serves anime always: also an enlarged source whose 2x file is missing.
         Content::Anime if s.models.restore1x_anime => Choice::Restore1x(Content::Anime),
         Content::Film if s.strength > 0.0 && s.models.restore1x_film => {
@@ -1513,21 +1511,39 @@ mod tests {
         // Up to 800 lines the 1.5x rule stays: 720p shown at 1.33x keeps the 1x network.
         up.source = [1280, 720];
         up.output = [1706, 960];
-        assert_eq!(decide(&up), Choice::Restore1x(Content::Anime), "720p at 1.33x");
+        assert_eq!(
+            decide(&up),
+            Choice::Restore1x(Content::Anime),
+            "720p at 1.33x"
+        );
         up.source = [1440, 800];
         up.output = [1920, 1067];
-        assert_eq!(decide(&up), Choice::Restore1x(Content::Anime), "800 lines at 1.33x");
+        assert_eq!(
+            decide(&up),
+            Choice::Restore1x(Content::Anime),
+            "800 lines at 1.33x"
+        );
         // 801 to 1088 lines: any enlargement on both axes takes the 2x network.
         up.source = [1442, 801];
         up.output = [1443, 802];
-        assert_eq!(decide(&up), Choice::Upscale2x, "801 lines, one pixel larger");
+        assert_eq!(
+            decide(&up),
+            Choice::Upscale2x,
+            "801 lines, one pixel larger"
+        );
         up.source = [1920, 1080];
         for output in [[2560, 1440], [3840, 2160], [1921, 1081], [2560, 1080 + 1]] {
             up.output = output;
             assert_eq!(decide(&up), Choice::Upscale2x, "1080p at {output:?}");
         }
         // Shown at the source size or smaller, or larger on one axis only: the 1x network.
-        for output in [[1920, 1080], [1280, 720], [2560, 1080], [1920, 1200], [1600, 1440]] {
+        for output in [
+            [1920, 1080],
+            [1280, 720],
+            [2560, 1080],
+            [1920, 1200],
+            [1600, 1440],
+        ] {
             up.output = output;
             assert_eq!(
                 decide(&up),
@@ -1542,16 +1558,28 @@ mod tests {
         assert_eq!(decide(&up), Choice::Restore1x(Content::Anime), "1089 lines");
         up.source = [3840, 2160];
         up.output = [5120, 2880];
-        assert_eq!(decide(&up), Choice::Restore1x(Content::Anime), "4K never takes 2x");
+        assert_eq!(
+            decide(&up),
+            Choice::Restore1x(Content::Anime),
+            "4K never takes 2x"
+        );
         // Without the 2x file, 1080p shown larger keeps the 1x network.
         up.source = [1920, 1080];
         up.output = [2560, 1440];
         up.models.restore2x_anime = false;
-        assert_eq!(decide(&up), Choice::Restore1x(Content::Anime), "2x file missing");
+        assert_eq!(
+            decide(&up),
+            Choice::Restore1x(Content::Anime),
+            "2x file missing"
+        );
         up.models.restore2x_anime = true;
         // Film never takes 2x, at any size.
         up.key = NeuralKey::Film;
-        assert_eq!(decide(&up), Choice::Restore1x(Content::Film), "film at 1080p");
+        assert_eq!(
+            decide(&up),
+            Choice::Restore1x(Content::Film),
+            "film at 1080p"
+        );
         up.key = NeuralKey::Anime;
         // Film: only with compression, never 2x.
         let mut f = situation(NeuralKey::Film, Content::Anime);

@@ -4732,6 +4732,73 @@ mod tests {
         assert!(plan.settings().neural && refused.is_empty());
     }
     #[test]
+    fn the_2x_network_at_1080_lines_builds_and_a_refused_allocation_falls_to_the_1x() {
+        // 1080p on 1440p and 4K: the 2x plan fits its ceiling and builds at once.
+        for canvas in [[2560, 1440], [3840, 2160]] {
+            let mut key = big_key([1920, 1080], canvas);
+            assert!(key.set_neural(true, true));
+            let (mut refused, mut blocked) = (vec![], None);
+            let plan = build_settled(
+                &mut key,
+                Some(Net::Restore2xAnime),
+                &mut refused,
+                &mut blocked,
+                |k, _| Plan::new(k.settings.clone(), 6_220_800),
+            )
+            .unwrap();
+            assert!(plan.neural_2x(), "{canvas:?}");
+            assert!(refused.is_empty() && blocked.is_none());
+        }
+        // A card that cannot allocate the 2x picture: the network is refused for this size
+        // (the next decision takes the 1x candidate), the picture goes on classic meanwhile,
+        // and the edge stage is not blocked for the geometry.
+        let mut key = big_key([1920, 1080], [2560, 1440]);
+        assert!(key.set_neural(true, true));
+        let (mut refused, mut blocked) = (vec![], None);
+        let mut tries = vec![];
+        let built = build_settled(
+            &mut key,
+            Some(Net::Restore2xAnime),
+            &mut refused,
+            &mut blocked,
+            |k, with_net| {
+                tries.push((k.settings.neural, k.settings.edge, with_net));
+                if with_net {
+                    Err(rpv_image_vk::Error::Invalid("out of device memory"))
+                } else {
+                    Plan::new(k.settings.clone(), 6_220_800)
+                }
+            },
+        );
+        let plan = built.expect("image-quality survives");
+        assert!(!plan.neural());
+        assert_eq!(tries[0], (true, true, true));
+        assert_eq!(tries.len(), 2);
+        assert_eq!(
+            refused,
+            vec![(Net::Restore2xAnime, [1920, 1080], NetOff::NoRoom)]
+        );
+        assert_eq!(blocked, None);
+        // 1080p filling a 3440x1935 canvas: the 2x picture does not fit even its own ceiling;
+        // refused the same way.
+        let mut key = big_key([1920, 1080], [3440, 1935]);
+        assert!(key.set_neural(true, true));
+        let (mut refused, mut blocked) = (vec![], None);
+        let plan = build_settled(
+            &mut key,
+            Some(Net::Restore2xAnime),
+            &mut refused,
+            &mut blocked,
+            |k, _| Plan::new(k.settings.clone(), 6_220_800),
+        )
+        .unwrap();
+        assert!(!plan.neural());
+        assert_eq!(
+            refused,
+            vec![(Net::Restore2xAnime, [1920, 1080], NetOff::NoRoom)]
+        );
+    }
+    #[test]
     fn resize_never_coexists_with_the_previous_full_budget_graph() {
         struct Allocation<'a>(&'a Cell<u64>);
         impl Drop for Allocation<'_> {

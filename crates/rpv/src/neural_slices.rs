@@ -1688,6 +1688,63 @@ mod tests {
         }
     }
 
+    /// Step costs measured on the RTX 3080 Ti at 1920x1080 (06/12, Mushoku Tensei S01E02 at
+    /// 166 Hz): the 2x anime network v2 (4.35 ms) and the installed 1x anime network (2.78 ms).
+    const P1080_2X: &str = "0.36 0 0 0 0 0 0.39 0 0 0 0 0 0.39 0 0 0 0 0 0.39 0 0 0 0 0 0.39 0 0 0 0 0 0.39 0 0 0 0 0 0.39 0 0 0 0 0 0.39 0 0 0 0 0 0.39 0 0 0 0 0 0.28 0.26 0 0 0 0.33";
+    const P1080_1X: &str = "0.22 0 0 0 0 0 0.40 0 0 0 0 0 0.39 0 0 0 0 0 0.40 0 0 0 0 0 0.39 0 0 0 0 0 0.40 0 0 0 0 0 0.39 0 0 0 0 0 0.19 0";
+
+    #[test]
+    fn the_2x_network_at_1080_lines_against_the_screens() {
+        let (two, one) = (costs(P1080_2X), costs(P1080_1X));
+        assert_eq!(two.len(), 60);
+        assert!((two.iter().sum::<f64>() - 4.35).abs() < 0.01);
+        let cut = |costs: &[f64], step: u64, refresh: u64| {
+            let (draws, at) = (
+                frame_draws(Some(step), None, Some(refresh)),
+                present_interval_ns(Some(step), None, Some(refresh)),
+            );
+            cut_for_screen(costs, draws, at, None)
+                .map(|(b, c)| (draws.unwrap(), (b * 100.0).round() / 100.0, c.len()))
+        };
+        let (film, video) = (FILM.unwrap(), fps(60, 1));
+        // (refresh, frame step, draws, 2x cut, 1x cut): (draws, budget ms, slices).
+        let table = [
+            // 24 fps: the 2 ms cut, three slices, fits every screen from 120 Hz up with draws
+            // to spare; at 60 Hz the whole network runs in one refresh of 16.7 ms.
+            (hz(165_000), film, Some((6, 2.0, 3)), Some((6, 2.0, 2))),
+            (hz(144_000), film, Some((5, 2.0, 3)), Some((5, 2.0, 2))),
+            (hz(120_000), film, Some((4, 2.0, 3)), Some((4, 2.0, 2))),
+            (hz(60_000), film, Some((2, 4.35, 1)), Some((2, 2.0, 2))),
+            // 60 fps: two draws a frame at 144-165 Hz, two slices of 2.31 ms with none spare
+            // (the late-frame rule takes over if the card falls behind); at 120 Hz no cut fits
+            // one draw under the 3.33 ms ceiling, and the 1x network takes the file.
+            (hz(165_000), video, Some((2, 2.31, 2)), Some((2, 2.0, 2))),
+            (hz(144_000), video, Some((2, 2.31, 2)), Some((2, 2.0, 2))),
+            (hz(120_000), video, None, Some((1, 2.78, 1))),
+            (hz(60_000), video, Some((1, 4.35, 1)), Some((1, 2.78, 1))),
+        ];
+        for (refresh, step, at2x, at1x) in table {
+            assert_eq!(cut(&two, step, refresh), at2x, "2x {refresh} {step}");
+            assert_eq!(cut(&one, step, refresh), at1x, "1x {refresh} {step}");
+        }
+        // The candidates as the player tries them: the 2x first, the 1x where it does not fit.
+        const P1080: [u32; 2] = [1920, 1080];
+        let mut fit = Fit::default();
+        fit.learn(TWO, P1080, Some(two));
+        fit.learn(ONE, P1080, Some(one));
+        let first = |fit: &mut Fit, step: u64, refresh: u64| {
+            let draws = frame_draws(Some(step), None, Some(refresh));
+            let at = present_interval_ns(Some(step), None, Some(refresh));
+            [TWO, ONE]
+                .into_iter()
+                .find(|n| !fit.blocked(*n, P1080, draws, at).0)
+        };
+        assert_eq!(first(&mut fit, film, hz(165_000)), Some(TWO));
+        assert_eq!(first(&mut fit, video, hz(120_000)), Some(ONE));
+        // Back on the 165 Hz screen, the 2x comes back without reopening the file.
+        assert_eq!(first(&mut fit, film, hz(165_000)), Some(TWO));
+    }
+
     #[test]
     fn an_inflated_stored_cost_is_cut_anew_without_measuring() {
         // The stored 720p entry that cut into 7 slices at 2 ms (`c-boku-inflated`), at 166 Hz
