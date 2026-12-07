@@ -349,7 +349,8 @@ fn chroma_at(t: texture_2d<f32>, c: vec2<i32>) -> vec2<f32> {
  return textureLoad(t, clamp(c, vec2<i32>(0), m), 0).xy;
 }
 // The cell's match bits, on the pair itself (bindings 11 to 14): a at the unit against b one camera
-// step on. Flat areas match. A unit whose step leaves the picture has nothing to compare and matches.
+// step on and in place. Flat areas match. A unit whose step leaves the picture has nothing to compare
+// and matches.
 fn match_bits(cell: vec2<u32>) -> u32 {
  let g = camera_step();
  let side = i32(pc.grid * pc.scale);
@@ -358,12 +359,16 @@ fn match_bits(cell: vec2<u32>) -> u32 {
  let m = vec2<i32>(i32(pc.w) - 1, i32(pc.h) - 1);
  let hb = vec2<i32>(floor(g * 0.5));
  let hf = g * 0.5 - floor(g * 0.5);
- // a less b one step on, at the 6x6 units around the cell's inner 4x4; a 3x3 mean of it is the
- // difference of the two 3x3 means.
+ // a less b one step on (d) and in place (s), at the 6x6 units around the cell's inner 4x4; a 3x3
+ // mean of it is the difference of the two 3x3 means.
  var d: array<f32, 36>;
+ var s: array<f32, 36>;
  for (var k = 0; k < 36; k++) {
   let c = vec2<i32>(cell) * side + vec2<i32>(k % 6 - 1, k / 6 - 1) * unit + unit / 2;
-  d[k] = textureLoad(n1_y, clamp(c, vec2<i32>(0), m), 0).x - bilinear(n2_y, vec2<f32>(c) + 0.5 + g);
+  let at = clamp(c, vec2<i32>(0), m);
+  let here = textureLoad(n1_y, at, 0).x;
+  d[k] = here - bilinear(n2_y, vec2<f32>(c) + 0.5 + g);
+  s[k] = here - textureLoad(n2_y, at, 0).x;
  }
  var bits = 0u;
  for (var k = 0; k < 16; k++) {
@@ -371,13 +376,24 @@ fn match_bits(cell: vec2<u32>) -> u32 {
   let at = vec2<f32>(c) + 0.5;
   if (any(c > m) || any(at + g < vec2<f32>(0.0)) || any(at + g > size)) { bits |= 1u << u32(k); continue; }
   var sum = 0.0;
-  for (var j = 0; j < 9; j++) { sum += d[(k / 4 + j / 3) * 6 + k % 4 + j % 3]; }
-  // Chroma pixel c / 2 of a against b half a step on, in chroma pixels.
+  var still = 0.0;
+  for (var j = 0; j < 9; j++) {
+   let i = (k / 4 + j / 3) * 6 + k % 4 + j % 3;
+   sum += d[i];
+   still += s[i];
+  }
+  // Chroma pixel c / 2 of a against b half a step on, in chroma pixels, and in place.
   let cc = c / 2 + hb;
   let far = mix(mix(chroma_at(n2_uv, cc), chroma_at(n2_uv, cc + vec2<i32>(1, 0)), hf.x),
    mix(chroma_at(n2_uv, cc + vec2<i32>(0, 1)), chroma_at(n2_uv, cc + vec2<i32>(1, 1)), hf.x), hf.y);
-  let tint = abs(chroma_at(n1_uv, c / 2) - far);
-  if (abs(sum) / 9.0 + 0.5 * (tint.x + tint.y) < MATCH) { bits |= 1u << u32(k); }
+  let own = chroma_at(n1_uv, c / 2);
+  let tint = abs(own - far);
+  let tint_still = abs(own - chroma_at(n2_uv, c / 2));
+  let moved = abs(sum) / 9.0 + 0.5 * (tint.x + tint.y);
+  let stayed = abs(still) / 9.0 + 0.5 * (tint_still.x + tint_still.y);
+  // Evidence is a unit that stays in place better than it travels: a drawing that changes
+  // as it rides the camera (fur redrawn every frame on a pan, a mouth) explains neither and travels.
+  if (moved < MATCH || stayed >= moved) { bits |= 1u << u32(k); }
  }
  return bits;
 }
