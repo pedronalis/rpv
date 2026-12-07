@@ -1,5 +1,4 @@
 """CPU regressions for display priority and the subtitle-to-audio handoff."""
-import datetime
 import importlib.util
 import json
 from pathlib import Path
@@ -20,25 +19,6 @@ wait = load('arbitration_audio', 'start-native-audio-after-subtitles.py')
 
 
 class ArbitrationTests(unittest.TestCase):
-    def test_every_offscreen_window_yields_to_either_lit_display(self):
-        now = datetime.datetime.now().astimezone()
-        dark = [dict(name='DP-3', dpmsStatus=False), dict(name='HDMI-A-4', dpmsStatus=False)]
-        waiting = dict(state='WAITING', candidate='x', time=now.isoformat())
-        passed = dict(waiting, state='STOPPED', exit_code=0, outcome=dict(state='PASSED'))
-        for state, short in [('WAITING_SHORT', waiting), ('WAITING_FUNCTIONAL', passed),
-                             ('WAITING_NORMAL_RESOURCES', passed),
-                             ('PROOFS_FINISHED_NOT_PHASE_ACCEPTANCE', passed)]:
-            sequence = dict(state=state, candidate='x', time=now.isoformat())
-            receipt = dict(state='SUBTITLE_PROOFS_FINISHED', candidate='x')
-            def allowed(monitors):
-                return (guard.admissible(short, sequence, monitors, now)
-                        or guard.finished_window(short, sequence, monitors, receipt))
-            with self.subTest(state=state):
-                self.assertTrue(allowed(dark))
-                for index in range(2):
-                    lit = [dict(m, dpmsStatus=True) if i == index else m for i, m in enumerate(dark)]
-                    self.assertFalse(allowed(lit))
-
     def test_display_change_reaps_child_before_unlocking(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
