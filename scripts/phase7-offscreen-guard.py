@@ -27,17 +27,34 @@ cpu=importlib.util.module_from_spec(spec);spec.loader.exec_module(cpu)
 LOCK=Path.home()/'.local/share/hypr-isolado/.gpu.lock'
 
 
-def main_checkout():
-    # Timing proofs, their intent lock and the global Xid latch live in the main
-    # checkout even when this guard runs from a worktree. Unknown: stay on ROOT.
+# Same path check-phase3-episode.py reads; only ever read here, never written.
+KNOWN_MAIN_LATCH=Path('/home/pedro/dev/active/rpv/target/GPU-XID-STOP')
+MAIN=None    # explicit override; None derives the main checkout from ROOT
+_resolved={}
+
+
+def resolve_main(root):
+    """The main checkout of root (git common dir, as phase9-lab), or None if unknown."""
+    if root in _resolved:return _resolved[root]
+    if not (root/'.git').exists():return None
     try:
-        common=subprocess.run(['git','-C',str(ROOT),'rev-parse','--path-format=absolute','--git-common-dir'],
-                              text=True,capture_output=True,check=True,timeout=2).stdout.strip()
-        return Path(common).parent
-    except (OSError,subprocess.SubprocessError):return ROOT
+        common=subprocess.run(['git','-C',str(root),'rev-parse','--path-format=absolute','--git-common-dir'],
+                              text=True,capture_output=True,check=True,timeout=10).stdout.strip()
+    except (OSError,subprocess.SubprocessError):return None
+    main=Path(common).parent if common else None
+    if main is None or not main.is_absolute() or not (main/'.git').is_dir():return None
+    _resolved[root]=main
+    return main
 
 
-MAIN=main_checkout()
+def main_root():
+    # Timing proofs, their intent lock and the Xid latch the other guards read live
+    # in the main checkout even when this guard runs from a worktree. Unknown main:
+    # yield, never treat this checkout as the main one.
+    main=MAIN if MAIN is not None else resolve_main(ROOT)
+    if main is None:
+        raise phase3.GpuUnavailable('cannot resolve the main checkout of '+str(ROOT)+'; refusing to run offscreen')
+    return main
 
 
 def dark_outputs(monitors,expected=('DP-3','HDMI-A-4')):
@@ -47,25 +64,26 @@ def dark_outputs(monitors,expected=('DP-3','HDMI-A-4')):
 
 
 def checkouts():
-    return list(dict.fromkeys([MAIN,ROOT]))
+    return list(dict.fromkeys([main_root(),ROOT]))
 
 
 def xid_latches():
-    return [path for path in [*(root/'target/GPU-XID-STOP' for root in checkouts()),LOCK.parent/'run/XID-ALERT'] if path.exists()]
+    paths=[*(root/'target/GPU-XID-STOP' for root in checkouts()),KNOWN_MAIN_LATCH,LOCK.parent/'run/XID-ALERT']
+    return [path for path in dict.fromkeys(paths) if path.exists()]
 
 
 def validation_root():
     # The local validation layer is unpacked once in the main checkout; a fresh
     # worktree has none. Validation stays mandatory: a missing layer still fails.
     own=ROOT/'target/vulkan-validation'
-    return own if own.exists() else MAIN/'target/vulkan-validation'
+    return own if own.exists() else main_root()/'target/vulkan-validation'
 
 
 def phase2_quiescent(fields):
     # The supervisor's state file is optional (removed with phase2's run data);
     # when present it must still say ACCEPTED with no child. The unit itself is
     # the live signal and must be stopped either way (a missing unit reads so).
-    state_path=MAIN/'target/phase2-dpms-supervisor/run/state.json'
+    state_path=main_root()/'target/phase2-dpms-supervisor/run/state.json'
     if state_path.exists():
         accepted=json.loads(state_path.read_text())
         if not isinstance(accepted,dict) or accepted.get('state')!='ACCEPTED' or accepted.get('child_pid') is not None:
@@ -102,7 +120,7 @@ def require_available():
         if unit=='rpv-native-audio-wait.service':
             state=None;candidate=None
             if fields.get('MainPID')!='0':
-                folder=MAIN/'target/native-audio-integration/timing-after-startup'
+                folder=main_root()/'target/native-audio-integration/timing-after-startup'
                 try:
                     state=json.loads((folder/'wait-state.json').read_text())
                     candidate=json.loads((folder/'candidate/manifest.json').read_text())['sha256']
@@ -123,8 +141,13 @@ class GpuFault(RuntimeError):
 
 
 def latch_fault(message):
-    # hi_up in every project observes the shared latch before acquiring GPU.
-    for latch in [LOCK.parent/'run/XID-ALERT',ROOT/'target/GPU-XID-STOP']:
+    # hi_up in every project observes the shared latch before acquiring GPU; the
+    # other guards also read the main checkout's GPU-XID-STOP. An unknown main
+    # cannot block the stop: the shared and own latches are written regardless.
+    try:main=main_root()
+    except phase3.GpuUnavailable:main=None
+    targets=[LOCK.parent/'run/XID-ALERT',ROOT/'target/GPU-XID-STOP']+([main/'target/GPU-XID-STOP'] if main else [])
+    for latch in dict.fromkeys(targets):
         latch.parent.mkdir(parents=True,exist_ok=True)
         try:
             with latch.open('x') as file:
