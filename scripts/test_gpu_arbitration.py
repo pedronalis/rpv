@@ -27,7 +27,7 @@ class ArbitrationTests(unittest.TestCase):
                 checks.append(True)
                 if len(checks) > 1:
                     raise guard.phase3.GpuUnavailable('physical display lit: phase3/audio have priority')
-            with patch.object(guard, 'ROOT', root), patch.object(guard, 'LOCK', root / 'lock'), \
+            with patch.object(guard, 'ROOT', root), patch.object(guard, 'MAIN', root), patch.object(guard, 'LOCK', root / 'lock'), \
                  patch.object(guard, 'require_available', side_effect=availability), \
                  patch.object(guard, 'KernelWatch'), patch.object(guard.subprocess, 'Popen') as spawn, \
                  patch.object(guard, 'cleanup') as cleanup:

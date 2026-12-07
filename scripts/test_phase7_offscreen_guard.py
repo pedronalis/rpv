@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unittest.mock
 from unittest.mock import patch
 
 spec=importlib.util.spec_from_file_location('guard',Path(__file__).with_name('phase7-offscreen-guard.py'))
@@ -14,7 +15,7 @@ guard=importlib.util.module_from_spec(spec);spec.loader.exec_module(guard)
 
 
 class AdmissionTests(unittest.TestCase):
-    def live(self,folder,player=False,timing=False,isolate=False,units=None,ps=''):
+    def live(self,folder,player=False,timing=False,isolate=False,units=None,ps='',git=None):
         """Patch every live signal require_available reads; nothing else exists under folder."""
         root=Path(folder)
         units=dict({'rpv-phase2-dpms-proof.service':'MainPID=0\nActiveState=inactive\nResult=success\n',
@@ -22,6 +23,7 @@ class AdmissionTests(unittest.TestCase):
         def run(command,**_):
             if command[:3]==['systemctl','--user','show']:out=units[command[3]]
             elif command[0]=='ps':out=ps
+            elif command[0]=='git' and git is not None:raise git
             else:raise AssertionError(command)
             return subprocess.CompletedProcess(command,0,out,'')
         return [patch.object(guard,'ROOT',root/'worktree'),patch.object(guard,'MAIN',root/'main'),
@@ -84,6 +86,78 @@ class AdmissionTests(unittest.TestCase):
                 self.assertEqual(guard.run(['true']),75)
                 spawn.assert_not_called()
 
+    def test_an_unresolvable_main_checkout_yields_instead_of_becoming_this_checkout(self):
+        # Before: a failed or slow git rev-parse silently made MAIN the worktree, hiding
+        # the main checkout's Xid latch, timing intent and validation layer.
+        from contextlib import ExitStack
+        for error in [subprocess.TimeoutExpired('git',10),subprocess.CalledProcessError(128,'git'),OSError('git missing')]:
+            with self.subTest(error=type(error).__name__), tempfile.TemporaryDirectory() as folder:
+                items=self.live(folder,git=error);items[1]=patch.object(guard,'MAIN',None)
+                worktree=Path(folder)/'worktree';worktree.mkdir();(worktree/'.git').write_text('gitdir: '+folder+'/gone\n')
+                (Path(folder)/'hypr').mkdir()
+                with ExitStack() as stack:
+                    for item in items:stack.enter_context(item)
+                    stack.enter_context(patch.dict(guard._resolved,clear=True))
+                    self.assertIsNone(guard.resolve_main(worktree))
+                    with self.assertRaisesRegex(guard.phase3.GpuUnavailable,'main checkout'):guard.require_available()
+                    with self.assertRaisesRegex(guard.phase3.GpuUnavailable,'main checkout'):guard.validation_root()
+                    spawn=stack.enter_context(patch.object(guard.subprocess,'Popen'))
+                    self.assertEqual(guard.run(['true']),75)
+                    spawn.assert_not_called()
+
+    def test_the_real_main_checkout_resolves_from_this_checkout(self):
+        main=guard.resolve_main(guard.ROOT)
+        self.assertIsNotNone(main);self.assertTrue((main/'.git').is_dir())
+
+    def test_a_fault_latches_the_main_checkout_too(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder)
+            with patch.object(guard,'ROOT',root/'worktree'),patch.object(guard,'MAIN',root/'main'),patch.object(guard,'LOCK',root/'hypr/.gpu.lock'), \
+                 patch.object(guard,'journal_records',side_effect=[[dict(MESSAGE='boot',__CURSOR='a')],[dict(MESSAGE='NVRM: Xid (PCI:0000:01:00): 31',__CURSOR='b')]]):
+                watch=guard.KernelWatch()
+                with self.assertRaises(guard.GpuFault):watch.check()
+            for latch in ['main/target/GPU-XID-STOP','worktree/target/GPU-XID-STOP','hypr/run/XID-ALERT']:
+                self.assertIn('Xid',(root/latch).read_text(),latch)
+
+    def test_an_unknown_main_still_writes_the_shared_and_own_latches(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder)
+            with patch.object(guard,'ROOT',root/'worktree'),patch.object(guard,'MAIN',None),patch.object(guard,'LOCK',root/'hypr/.gpu.lock'):
+                guard.latch_fault('Xid test')
+            self.assertTrue((root/'hypr/run/XID-ALERT').exists());self.assertTrue((root/'worktree/target/GPU-XID-STOP').exists())
+
+    def test_player_or_timing_proof_appearing_mid_proof_interrupts_it_with_75(self):
+        from contextlib import ExitStack
+        for signal_name in ['player','timing']:
+            with self.subTest(signal_name), tempfile.TemporaryDirectory() as folder:
+                calls=[]
+                def player():
+                    calls.append('player');return signal_name=='player' and calls.count('player')>1
+                def timing(lock_root):
+                    calls.append('timing');return signal_name=='timing' and calls.count('timing')>2
+                items=self.live(folder)
+                items[3]=patch.object(guard.cpu,'desktop_player_active',side_effect=player)
+                items[4]=patch.object(guard.cpu,'timing_pending',side_effect=timing)
+                (Path(folder)/'hypr').mkdir()
+                with ExitStack() as stack:
+                    for item in items:stack.enter_context(item)
+                    stack.enter_context(patch.object(guard,'KernelWatch'))
+                    spawn=stack.enter_context(patch.object(guard.subprocess,'Popen'))
+                    cleanup=stack.enter_context(patch.object(guard,'cleanup'))
+                    spawn.return_value.poll.return_value=None      # the proof is still running
+                    self.assertEqual(guard.run(['true']),75)
+                    spawn.assert_called_once()
+                    cleanup.assert_called_once_with(spawn.return_value,unittest.mock.ANY)
+
+    def test_dark_outputs_needs_exactly_both_known_outputs_dark(self):
+        dark=[dict(name='DP-3',dpmsStatus=False),dict(name='HDMI-A-4',disabled=True)]
+        self.assertTrue(guard.dark_outputs(dark))
+        self.assertTrue(guard.dark_outputs([dict(name='DP-3',disabled=True),dict(name='HDMI-A-4',dpmsStatus=False)]))
+        for monitors in [[],dark[:1],[dict(name='DP-3',dpmsStatus=True),dark[1]],[dark[0],dict(name='HDMI-A-4',dpmsStatus=True,disabled=False)],
+                         [dark[0],dict(name='HDMI-A-4')],[dark[0],dict(name='DP-4',dpmsStatus=False)],dark+[dict(name='DP-1',dpmsStatus=False)],
+                         [dark[0],dark[0]]]:
+            with self.subTest(monitors=monitors):self.assertFalse(guard.dark_outputs(monitors))
+
     def test_audio_waiter_can_yield_only_with_a_fresh_pinned_waiting_state(self):
         now=datetime.datetime.now().astimezone()
         stopped=dict(MainPID='0',ActiveState='inactive')
@@ -102,7 +176,7 @@ class AdmissionTests(unittest.TestCase):
             helper.write_text('''import importlib.util,os,signal,sys
 from pathlib import Path
 spec=importlib.util.spec_from_file_location('guard',sys.argv[1]);g=importlib.util.module_from_spec(spec);spec.loader.exec_module(g)
-g.ROOT=Path(sys.argv[2]);g.LOCK=g.ROOT/'lock';g.require_available=lambda:None
+g.ROOT=Path(sys.argv[2]);g.MAIN=g.ROOT;g.LOCK=g.ROOT/'lock';g.require_available=lambda:None
 g.journal_records=lambda cursor=None:[dict(MESSAGE='CPU test',__CURSOR='test-cursor')]
 
 if sys.argv[3]=='during':
@@ -188,7 +262,7 @@ sys.exit(g.run(command))
             self.assertTrue((Path(folder)/'run/XID-ALERT').exists())
 
     def test_failed_cleanup_publishes_global_stop_before_unlock(self):
-        with tempfile.TemporaryDirectory() as folder, patch.object(guard,'ROOT',Path(folder)), patch.object(guard,'LOCK',Path(folder)/'lock'), patch.object(guard,'require_available',return_value=None), patch.object(guard,'KernelWatch'), patch.object(guard.subprocess,'Popen') as spawn, patch.object(guard,'scope_populated',return_value=False), patch.object(guard,'cleanup',side_effect=RuntimeError('scope still populated')):
+        with tempfile.TemporaryDirectory() as folder, patch.object(guard,'ROOT',Path(folder)), patch.object(guard,'MAIN',Path(folder)), patch.object(guard,'LOCK',Path(folder)/'lock'), patch.object(guard,'require_available',return_value=None), patch.object(guard,'KernelWatch'), patch.object(guard.subprocess,'Popen') as spawn, patch.object(guard,'scope_populated',return_value=False), patch.object(guard,'cleanup',side_effect=RuntimeError('scope still populated')):
             spawn.return_value.poll.return_value=0
             spawn.return_value.returncode=0
             with self.assertRaisesRegex(RuntimeError,'scope still populated'):guard.run(['true'])
@@ -204,11 +278,11 @@ sys.exit(g.run(command))
             with self.assertRaises(OSError):guard.KernelWatch()
 
     def test_lease_write_failure_is_terminal(self):
-        with tempfile.TemporaryDirectory() as folder, patch.object(guard,'ROOT',Path(folder)), patch.object(guard,'LOCK',Path(folder)/'lock'), patch.object(guard,'require_available',return_value=None), patch.object(guard,'KernelWatch'), patch.object(Path,'write_text',side_effect=OSError('lease failed')):
+        with tempfile.TemporaryDirectory() as folder, patch.object(guard,'ROOT',Path(folder)), patch.object(guard,'MAIN',Path(folder)), patch.object(guard,'LOCK',Path(folder)/'lock'), patch.object(guard,'require_available',return_value=None), patch.object(guard,'KernelWatch'), patch.object(Path,'write_text',side_effect=OSError('lease failed')):
             with self.assertRaisesRegex(OSError,'lease failed'):guard.run(['true'])
 
     def test_spawn_failure_is_terminal(self):
-        with tempfile.TemporaryDirectory() as folder, patch.object(guard,'ROOT',Path(folder)), patch.object(guard,'LOCK',Path(folder)/'lock'), patch.object(guard,'require_available',return_value=None), patch.object(guard,'KernelWatch'), patch.object(guard.subprocess,'Popen',side_effect=FileNotFoundError('systemd-run')):
+        with tempfile.TemporaryDirectory() as folder, patch.object(guard,'ROOT',Path(folder)), patch.object(guard,'MAIN',Path(folder)), patch.object(guard,'LOCK',Path(folder)/'lock'), patch.object(guard,'require_available',return_value=None), patch.object(guard,'KernelWatch'), patch.object(guard.subprocess,'Popen',side_effect=FileNotFoundError('systemd-run')):
             with self.assertRaises(FileNotFoundError):guard.run(['true'])
 
 
