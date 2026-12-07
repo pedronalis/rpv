@@ -11,7 +11,8 @@ lease, inherited global GPU lock and private systemd scope issued by:
 python3 scripts/phase7-offscreen-guard.py -- target/fase3-build/debug/rpv-image-probe
 ```
 
-The guard yields when protected proofs start or a physical output lights up;
+The guard yields (exit 75) while Pedro's player is open, a timing proof holds
+the timing intent lock, the isolated Hyprland is busy or an Xid latch exists;
 unknown observations fail closed. It owns only its random scope and never creates
 a display/window or modifies another session. A kernel Xid or uncertain cleanup
 publishes the shared hypr-isolado stop latch before releasing exclusivity.

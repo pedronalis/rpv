@@ -1,14 +1,19 @@
 use crate::playback_audio::Decoder as AudioDecoder;
 use rpv_core::*;
 use rpv_vkvideo::{DeviceContext, GpuFrame, VkDecoder};
-use std::{collections::VecDeque, path::Path, sync::Arc, time::Duration};
+use std::{
+    collections::VecDeque,
+    path::Path,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 #[path = "playback_video.rs"]
 mod video;
 use video::Video;
 #[path = "playback_buffered.rs"]
 mod buffered;
-pub use buffered::Playback;
+pub use buffered::{Jump, Playback};
 
 /// The container format of `path` (for example "Matroska"), when the player recognizes it.
 pub fn container_name(path: &Path) -> Option<&'static str> {
@@ -306,6 +311,10 @@ pub(super) struct Decoder {
     cadence: Option<crate::cadence::Dedup<Frame>>,
     #[cfg(test)]
     disable_seek_skip: bool,
+    /// The last seek, until the worker logs it.
+    seek_stats: Option<SeekStats>,
+    /// The pause state a seek in progress gives back at its end.
+    seek_paused: Option<bool>,
     pub subtitle_index: Option<u32>,
     pub subtitles_visible: bool,
     discard_audio_before: Option<f64>,
@@ -419,6 +428,8 @@ impl Decoder {
             cadence: None,
             #[cfg(test)]
             disable_seek_skip: false,
+            seek_stats: None,
+            seek_paused: None,
         })
     }
     /// Starts `cadence-dedup` on the software decoder, before the first picture.
@@ -451,6 +462,17 @@ impl Decoder {
         self.pump(self.audio.clock(), false, 1)
     }
     fn pump(&mut self, time: f64, present: bool, limit: usize) -> Result<()> {
+        self.pump_for(time, present, limit, None).map(drop)
+    }
+    /// `pump` that also returns, false, at `until` once it has read a packet; true when done.
+    fn pump_for(
+        &mut self,
+        time: f64,
+        present: bool,
+        limit: usize,
+        until: Option<Instant>,
+    ) -> Result<bool> {
+        let mut read = false;
         if self.still_due {
             self.still_due = false;
             self.pending
@@ -503,8 +525,12 @@ impl Decoder {
                         .back()
                         .is_some_and(|f| seconds(f.pts(), self.time_base) > time + 0.25)
             {
-                return Ok(());
+                return Ok(true);
             }
+            if read && until.is_some_and(|until| Instant::now() >= until) {
+                return Ok(false);
+            }
+            read = true;
             match self.demux.read_packet()? {
                 Some(packet) if self.prepare_video_packet(&packet)? => {
                     let video = self.video.as_mut().unwrap();
@@ -659,6 +685,9 @@ impl Decoder {
         })
     }
     fn queue_video(&mut self, mut frame: Frame) {
+        if let Some(stats) = &mut self.seek_stats {
+            stats.first_picture.get_or_insert_with(Instant::now);
+        }
         frame.set_cleanup_codec(self.video.as_ref().and_then(Video::cleanup_codec));
         frame.set_container_metadata(self.demux.video_metadata(self.video_index));
         frame.set_display_shape(self.demux.display_shape(self.video_index));
@@ -700,6 +729,11 @@ impl Decoder {
         self.pending.push_back(frame);
     }
     pub fn restore(&mut self, saved: &crate::controls::Position) -> Result<()> {
+        self.choose_saved_tracks(saved);
+        self.seek(saved.seconds)
+    }
+    /// The saved position's tracks, where the file still has them; the caller then seeks.
+    pub(crate) fn choose_saved_tracks(&mut self, saved: &crate::controls::Position) {
         if let Some(info) = self
             .demux
             .streams()
@@ -715,20 +749,77 @@ impl Decoder {
             .iter()
             .find(|s| s.index as i32 == saved.sub_idx && s.kind == StreamKind::Subtitle)
             .map(|s| s.index);
-        self.seek(saved.seconds)
+    }
+}
+
+/// What one seek cost: the worker prints it as the `rpv: busca=` line.
+struct SeekStats {
+    time: f64,
+    /// When the first video picture after the reposition came out of the decoder.
+    first_picture: Option<Instant>,
+    /// Video packets handed to the decoder.
+    packets: usize,
+    /// Video packets skipped by the disposable-packet discard.
+    discarded: usize,
+}
+
+impl SeekStats {
+    /// `received` is when the worker took the seek command, `done` when its reply was ready.
+    fn line(&self, received: Instant, done: Instant) -> String {
+        let ms = |at: Instant| at.saturating_duration_since(received).as_secs_f64() * 1000.0;
+        let preview = self
+            .first_picture
+            .map_or("-".into(), |at| format!("{:.1}", ms(at)));
+        format!(
+            "rpv: busca={:.3} previa={preview} destino={:.1} pacotes={} descartados={}",
+            self.time,
+            ms(done),
+            self.packets,
+            self.discarded
+        )
+    }
+    /// A seek a newer command replaced before it landed.
+    fn cancelled_line(&self, received: Instant, at: Instant) -> String {
+        format!(
+            "rpv: busca={:.3} cancelada={:.1}",
+            self.time,
+            at.saturating_duration_since(received).as_secs_f64() * 1000.0
+        )
     }
 }
 
 impl Decoder {
     pub fn seek(&mut self, time: f64) -> Result<()> {
+        let time = self.seek_begin(time)?;
+        let ready = self.advance(time);
+        self.seek_end();
+        ready
+    }
+    /// Repositions at the keyframe before `time` and holds the clock there; returns the target,
+    /// clamped to the file. `seek_step` then decodes up to it and `seek_end` closes the seek.
+    pub(crate) fn seek_begin(&mut self, time: f64) -> Result<f64> {
         let time = time
             .max(0.0)
             .min(self.duration().map_or(f64::MAX, |d| d.as_secs_f64()));
+        // A seek this one replaces keeps holding the clock: its pause state carries over, so
+        // the output never resumes at the abandoned position in between.
+        let held = self.seek_paused;
+        if let Some(video) = self.video.as_mut() {
+            video.set_seek_discard_before(None);
+        }
+        self.seek_stats = None;
         self.demux
             .seek(Duration::from_secs_f64(time), SeekMode::Keyframe)?;
         if let Some(video) = &mut self.video {
             video.flush();
+            video.take_packet_counts();
         }
+        self.seek_stats = Some(SeekStats {
+            time,
+            first_picture: None,
+            packets: 0,
+            discarded: 0,
+        });
         self.still_due = self.still.is_some();
         self.video_segment = None;
         self.audio_decoder = self
@@ -755,7 +846,7 @@ impl Decoder {
         }
         self.discard_audio_before = Some(time);
         // Decoding from a far keyframe takes seconds: the clock starts when the target is ready.
-        let paused = self.audio.paused();
+        self.seek_paused = Some(held.unwrap_or(self.audio.paused()));
         self.audio.pause(true);
         self.audio.reset(time);
         #[cfg(test)]
@@ -767,17 +858,41 @@ impl Decoder {
                 video.set_seek_discard_before(Some(time - 0.25));
             }
         }
-        let ready = self.advance(time);
+        // Set last, after every step that can fail: only a begun seek ever ends it.
+        if let Some(video) = self.video.as_mut() {
+            video.set_seeking(true);
+        }
+        Ok(time)
+    }
+    /// Decodes toward the target for about `slice`, at least one packet; true once it is there.
+    /// Steps until true give the same picture and state as `advance(time)` in one call.
+    pub(crate) fn seek_step(&mut self, time: f64, slice: Duration) -> Result<bool> {
+        self.pump_for(time, true, 16, Some(Instant::now() + slice))
+    }
+    /// Ends the seek begun last, landed or not: the discard stops and the pause state returns.
+    pub(crate) fn seek_end(&mut self) {
+        let Some(paused) = self.seek_paused.take() else {
+            return;
+        };
         if let Some(video) = self.video.as_mut() {
             video.set_seek_discard_before(None);
+            video.set_seeking(false);
+            if let Some(stats) = &mut self.seek_stats {
+                (stats.packets, stats.discarded) = video.take_packet_counts();
+            }
         }
         self.audio.pause(paused);
-        ready
     }
 }
 
 impl Decoder {
+    #[cfg(test)]
     pub fn select_audio(&mut self, index: u32) -> Result<()> {
+        self.choose_audio(index)?;
+        self.seek(self.audio.clock())
+    }
+    /// Plays `index` from the next seek on; the caller then seeks.
+    pub(crate) fn choose_audio(&mut self, index: u32) -> Result<()> {
         let info = self
             .demux
             .streams()
@@ -786,8 +901,9 @@ impl Decoder {
             .ok_or_else(|| Error::Invalid("audio stream index".into()))?;
         self.audio_index = Some(index);
         self.audio_time_base = info.time_base;
-        self.seek(self.audio.clock())
+        Ok(())
     }
+    #[cfg(test)]
     pub fn cycle_audio(&mut self) -> Result<()> {
         let indices: Vec<_> = self
             .demux
@@ -805,6 +921,7 @@ impl Decoder {
         }
         Ok(())
     }
+    #[cfg(test)]
     pub fn cycle_subtitle(&mut self) -> Result<()> {
         let mut indices = vec![None];
         indices.extend(
@@ -820,8 +937,14 @@ impl Decoder {
             .map_or(0, |i| (i + 1) % indices.len());
         self.select_subtitle(indices[next])
     }
+    #[cfg(test)]
     /// Shows the subtitle stream `index`, or none.
     pub fn select_subtitle(&mut self, index: Option<u32>) -> Result<()> {
+        self.choose_subtitle(index)?;
+        self.seek(self.audio.clock())
+    }
+    /// Shows `index`, or none, from the next seek on; the caller then seeks.
+    pub(crate) fn choose_subtitle(&mut self, index: Option<u32>) -> Result<()> {
         if let Some(index) = index
             && !self
                 .demux
@@ -832,7 +955,7 @@ impl Decoder {
             return Err(Error::Invalid("subtitle stream index".into()));
         }
         self.subtitle_index = index;
-        self.seek(self.audio.clock())
+        Ok(())
     }
 }
 
@@ -906,6 +1029,104 @@ mod seek_parity_tests {
                 assert_eq!(a.0, b.0, "{rel} at {t}s PTS mismatch");
                 assert_eq!(a.1, b.1, "{rel} at {t}s pixel mismatch");
             }
+        }
+    }
+
+    #[test]
+    fn a_seek_replacing_one_in_flight_keeps_the_clock_held_and_restores_the_first_state() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-data/controls.mkv");
+        let mut media = Decoder::open(&path).unwrap();
+        media.audio.pause(false);
+        let first = media.seek_begin(55.0).unwrap();
+        media.seek_step(first, Duration::ZERO).unwrap();
+        let second = media.seek_begin(15.0).unwrap();
+        assert!(media.audio.paused(), "the replaced seek let the clock run");
+        while !media.seek_step(second, Duration::ZERO).unwrap() {}
+        media.seek_end();
+        assert!(!media.audio.paused());
+    }
+
+    #[test]
+    fn a_seek_in_one_packet_slices_lands_where_one_call_does() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-data/controls.mkv");
+        let mut whole = Decoder::open(&path).unwrap();
+        let mut sliced = Decoder::open(&path).unwrap();
+        for paused in [false, true] {
+            whole.audio.pause(paused);
+            sliced.audio.pause(paused);
+            for t in [15.0, 55.0, 100.0] {
+                whole.seek(t).unwrap();
+                let target = sliced.seek_begin(t).unwrap();
+                assert!(sliced.audio.paused());
+                let mut slices = 1;
+                while !sliced.seek_step(target, Duration::ZERO).unwrap() {
+                    slices += 1;
+                }
+                sliced.seek_end();
+                assert!(slices > 10, "at {t}s the seek took {slices} slices");
+                assert_eq!(sliced.audio.paused(), paused);
+                assert_eq!(
+                    snapshot(whole.current.as_ref().unwrap()),
+                    snapshot(sliced.current.as_ref().unwrap()),
+                    "at {t}s"
+                );
+                // Frame threads finish pictures at their own pace: how many after the target
+                // came out by the stop differs, never which ones.
+                let pts = |d: &Decoder| d.pending.iter().map(Frame::pts).collect::<Vec<_>>();
+                let (a, b) = (pts(&whole), pts(&sliced));
+                let n = a.len().min(b.len());
+                assert!(n > 0 && a[..n] == b[..n], "at {t}s: {a:?} {b:?}");
+                if paused {
+                    assert_eq!(whole.audio.clock(), sliced.audio.clock());
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod seek_stats_tests {
+    use super::*;
+
+    #[test]
+    fn seek_line_reports_times_from_the_command_and_both_packet_counts() {
+        let received = Instant::now();
+        let mut stats = SeekStats {
+            time: 225.325,
+            first_picture: Some(received + Duration::from_micros(12_340)),
+            packets: 240,
+            discarded: 96,
+        };
+        let done = received + Duration::from_millis(4300);
+        assert_eq!(
+            stats.line(received, done),
+            "rpv: busca=225.325 previa=12.3 destino=4300.0 pacotes=240 descartados=96"
+        );
+        stats.first_picture = None;
+        assert_eq!(
+            stats.line(received, done),
+            "rpv: busca=225.325 previa=- destino=4300.0 pacotes=240 descartados=96"
+        );
+    }
+
+    #[test]
+    fn seek_counts_every_video_packet_as_delivered_or_discarded() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-data/controls.mkv");
+        let mut fast = Decoder::open(&path).unwrap();
+        let mut full = Decoder::open(&path).unwrap();
+        full.disable_seek_skip = true;
+        for t in [15.0, 55.0] {
+            fast.seek(t).unwrap();
+            full.seek(t).unwrap();
+            let (fast, full) = (fast.seek_stats.take().unwrap(), full.seek_stats.take().unwrap());
+            assert_eq!(fast.time, t);
+            assert!(fast.first_picture.is_some());
+            assert!(full.packets > 0);
+            assert_eq!(full.discarded, 0);
+            // Frame threads finish the horizon picture at their own pace, up to one packet per
+            // thread (8 in a seek) apart.
+            let counted = fast.packets + fast.discarded;
+            assert!(counted.abs_diff(full.packets) <= 8, "at {t}s: {counted} vs {}", full.packets);
         }
     }
 }

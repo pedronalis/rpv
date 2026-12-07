@@ -47,6 +47,8 @@ def tensors(res, small):
     if small:
         out["feat0"] = (R.decode_head(res["head"][0]), "f32", "head0_k2 decoded to full size (4 channels)")
         out["feat1"] = (R.decode_head(res["head"][1]), "f32", "head1_k2 decoded")
+    out["fit"] = (res["fit"], "f32", "fit pass output (16 x ph/8 x pw/8)")
+    out["hold"] = (res["hold"], "f32", "hold pass output (2 x ph/32 x pw/32)")
     out["final_rgb"] = (res["final_rgb"], "f32", "final pass before the conversion back (RGB, W x H, flow-gated guard on)")
     out["final_ycc"] = (res["final"], "f32", "final pass output, Y'CbCr coded / 255 (W x H)")
     return out

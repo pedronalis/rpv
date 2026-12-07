@@ -1,7 +1,7 @@
 //! Persistent textures recorded into the caller's command buffer. No submit/wait/readback.
 use crate::{
     Error, Result,
-    graph::{BUDGET, Packing, Plan},
+    graph::{Packing, Plan},
 };
 use ash::vk;
 use std::sync::Arc;
@@ -502,7 +502,8 @@ struct Sliced {
 }
 impl Pipeline {
     pub fn new(owner: Arc<dyn DeviceOwner>, plan: Plan, upload_capacity: u64) -> Result<Self> {
-        Self::new_bounded(owner, plan, upload_capacity, BUDGET)
+        let budget = plan.budget();
+        Self::new_bounded(owner, plan, upload_capacity, budget)
     }
     pub(crate) fn new_bounded(
         owner: Arc<dyn DeviceOwner>,
@@ -518,7 +519,8 @@ impl Pipeline {
         upload_capacity: u64,
         shaders: Option<PreparedShaders>,
     ) -> Result<Self> {
-        Self::build(owner, plan, upload_capacity, BUDGET, shaders)
+        let budget = plan.budget();
+        Self::build(owner, plan, upload_capacity, budget, shaders)
     }
     fn build(
         owner: Arc<dyn DeviceOwner>,
@@ -527,7 +529,7 @@ impl Pipeline {
         budget: u64,
         shaders: Option<PreparedShaders>,
     ) -> Result<Self> {
-        if budget == 0 || budget > BUDGET {
+        if budget == 0 || budget > plan.budget() {
             return Err(Error::Invalid("production external allocation budget"));
         }
         owner.check()?;
@@ -2356,6 +2358,7 @@ impl Drop for Pipeline {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::graph::BUDGET;
     use std::{
         cell::{Cell, RefCell},
         ffi::c_void,

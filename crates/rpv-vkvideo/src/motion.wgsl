@@ -25,12 +25,14 @@ var<immediate> pc: Params;
 @group(0) @binding(6) var bwd: texture_2d<i32>;
 @group(0) @binding(8) var<storage, read_write> stats: array<atomic<u32>>;
 @group(0) @binding(9) var<storage, read_write> out: array<u32>;
-// One word per flow vector: 1 where frame a has texture, the only places whose flow is evidence.
-@group(0) @binding(10) var<storage, read_write> evidence: array<u32>;
+// One word per flow vector: bit 0 where frame a has texture, the only places whose flow is evidence.
+@group(0) @binding(10) var<storage, read_write> evidence: array<atomic<u32>>;
 
-// The pair's mean luma difference between a(p) and b(p + camera), in 8-bit levels: [0] the sum of
-// each cell's mean in 1/64 level (129600 cells, 4K's flow, fit a u32 at 255), [1] the cells counted.
-@group(0) @binding(19) var<storage, read_write> hold: array<atomic<u32>, 2>;
+// The pair's mean luma difference that neither the camera nor a fixed drawing explains, in 8-bit
+// levels: [0] the sum of each cell's mean in 1/64 level (129600 cells, 4K's flow, fit a u32 at 255),
+// [1] the cells counted, [2] the shot was held before this pair, [3] the camera moves in this pair
+// (a hold shows); [4..8] the same four words of the pair before it in the shot, else zero.
+@group(0) @binding(19) var<storage, read_write> hold: array<atomic<u32>, 8>;
 @group(0) @binding(20) var target_rgb: texture_storage_2d<rgba32float, write>;
 const HOLD_UNIT: f32 = 64.0;
 
@@ -47,7 +49,7 @@ fn vector(t: u32, q: vec2<i32>) -> vec2<f32> {
 // tear them away from the textured parts of a pan).
 fn load_flow(t: u32, p: vec2<f32>) -> vec2<f32> {
  let i = clamp(vec2<i32>(floor(p / f32(pc.grid))), vec2<i32>(0), flow_size() - 1);
- if ((evidence[u32(i.y) * u32(flow_size().x) + u32(i.x)] & 1u) == 0u) {
+ if ((atomicLoad(&evidence[u32(i.y) * u32(flow_size().x) + u32(i.x)]) & 1u) == 0u) {
   return select(-1.0, 1.0, t == 0u) * global_flow();
  }
  return raw_flow(t, p);
@@ -116,7 +118,7 @@ fn pair(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_
   let gy = abs(block_mean(s + vec2<i32>(0, g), g) - block_mean(s - vec2<i32>(0, g), g));
   atomicAdd(&counted, 1u);
   let has = max(gx, gy) > TEXTURE;
-  evidence[id.y * size.x + id.x] = select(0u, 1u, has);
+  atomicStore(&evidence[id.y * size.x + id.x], select(0u, 1u, has));
   if (has) {
    atomicAdd(&textured, 1u);
    let f = raw_flow(0u, p);
@@ -260,7 +262,7 @@ fn moves_alone(frame: u32, qf: vec2<f32>) -> bool {
  for (var j = -1; j <= 1; j++) {
   for (var i = -1; i <= 1; i++) {
    let v = clamp(c + vec2<i32>(i, j), vec2<i32>(0), size - 1);
-   if ((evidence[u32(v.y) * u32(size.x) + u32(v.x)] & 1u) == 0u) { continue; }
+   if ((atomicLoad(&evidence[u32(v.y) * u32(size.x) + u32(v.x)]) & 1u) == 0u) { continue; }
    let pf = (vec2<f32>(v) + 0.5) * f32(pc.grid);
    let f = raw_flow(frame, pf);
    let b = raw_flow(1u - frame, pf + f);
@@ -268,87 +270,6 @@ fn moves_alone(frame: u32, qf: vec2<f32>) -> bool {
   }
  }
  return votes >= 5u;
-}
-// Luma of b at source point q, bilinear.
-fn b_luma(q: vec2<f32>) -> f32 {
- let u = q - 0.5;
- let i = vec2<i32>(floor(u));
- let f = u - floor(u);
- let m = vec2<i32>(i32(pc.w) - 1, i32(pc.h) - 1);
- let p00 = textureLoad(b_y, clamp(i, vec2<i32>(0), m), 0).x;
- let p10 = textureLoad(b_y, clamp(i + vec2<i32>(1, 0), vec2<i32>(0), m), 0).x;
- let p01 = textureLoad(b_y, clamp(i + vec2<i32>(0, 1), vec2<i32>(0), m), 0).x;
- let p11 = textureLoad(b_y, clamp(i + vec2<i32>(1, 1), vec2<i32>(0), m), 0).x;
- return mix(mix(p00, p10, f.x), mix(p01, p11, f.x), f.y);
-}
-// How much output point p shows something that stays on screen (a at p) rather than something the
-// camera brings there (a at pa), 0 to 1: each guess is checked against b in a 5 px square, pixel by
-// pixel, so the line between a still figure and the panning background follows the drawing, not the
-// 4 px grid. Flat areas look the same either way and go with the camera. Between clear wins the two
-// guesses mix: they lie a camera step apart, so a doubtful lip reads soft instead of torn.
-fn stays_at(p: vec2<f32>, pa: vec2<f32>) -> f32 {
- let g = global_flow() * f32(pc.scale);
- let m = vec2<i32>(i32(pc.w) - 1, i32(pc.h) - 1);
- let c = vec2<i32>(floor(p));
- let ca = vec2<i32>(floor(pa));
- var still = 0.0;
- var carried = 0.0;
- for (var y = -2; y <= 2; y++) {
-  for (var x = -2; x <= 2; x++) {
-   let d = vec2<i32>(x, y);
-   let q = clamp(c + d, vec2<i32>(0), m);
-   still += abs(textureLoad(a_y, q, 0).x - textureLoad(b_y, q, 0).x);
-   let qa = clamp(ca + d, vec2<i32>(0), m);
-   carried += abs(textureLoad(a_y, qa, 0).x - b_luma(vec2<f32>(qa) + 0.5 + g));
-  }
- }
- return smoothstep(1.2, 2.0, (carried + 0.1) / (still + 0.1));
-}
-// Whether a layer moving on its own is near flow point qf (its cell or a neighbour).
-fn near_layer(qf: vec2<f32>) -> bool {
- let c = vec2<i32>(floor(qf / f32(pc.grid)));
- let size = flow_size();
- for (var j = -1; j <= 1; j++) {
-  for (var i = -1; i <= 1; i++) {
-   let v = clamp(c + vec2<i32>(i, j), vec2<i32>(0), size - 1);
-   if ((evidence[u32(v.y) * u32(size.x) + u32(v.x)] & 2u) != 0u) { return true; }
-  }
- }
- return false;
-}
-// How near flow point qf is to a layer moving on its own, 0 to 1: near_layer blended between the
-// four nearest cell centres, so the area that may hold has no 4 px square edge.
-fn layer_share(qf: vec2<f32>) -> f32 {
- let g = f32(pc.grid);
- let u = qf / g - 0.5;
- let i = floor(u);
- let f = u - i;
- let n00 = select(0.0, 1.0, near_layer((i + 0.5) * g));
- let n10 = select(0.0, 1.0, near_layer((i + vec2<f32>(1.5, 0.5)) * g));
- let n01 = select(0.0, 1.0, near_layer((i + vec2<f32>(0.5, 1.5)) * g));
- let n11 = select(0.0, 1.0, near_layer((i + 1.5) * g));
- return mix(mix(n00, n10, f.x), mix(n01, n11, f.x), f.y);
-}
-// Whether a whole layer around flow point qf moves on its own: 17 of the 25 nearest vectors (a
-// 20 px square of source at 720p) agree both ways and differ from the camera. A caption or a figure
-// is that large; a mouth or an eye changing on a panning face is a thin strip, and holding its cells
-// while the face travels tears squares out of the face.
-fn layer_alone(qf: vec2<f32>) -> bool {
- let g = global_flow();
- let c = vec2<i32>(floor(qf / f32(pc.grid)));
- let size = flow_size();
- var votes = 0u;
- for (var j = -2; j <= 2; j++) {
-  for (var i = -2; i <= 2; i++) {
-   let v = clamp(c + vec2<i32>(i, j), vec2<i32>(0), size - 1);
-   if ((evidence[u32(v.y) * u32(size.x) + u32(v.x)] & 1u) == 0u) { continue; }
-   let pf = (vec2<f32>(v) + 0.5) * f32(pc.grid);
-   let f = raw_flow(0u, pf);
-   let b = raw_flow(1u, pf + f);
-   if (length(f + b) <= THRESHOLD && length(f - g) > THRESHOLD) { votes += 1u; }
-  }
- }
- return votes >= 17u;
 }
 // Luma of t at source point q, bilinear.
 fn bilinear(t: texture_2d<f32>, q: vec2<f32>) -> f32 {
@@ -362,8 +283,10 @@ fn bilinear(t: texture_2d<f32>, q: vec2<f32>) -> f32 {
  let p11 = textureLoad(t, clamp(i + vec2<i32>(1, 1), vec2<i32>(0), m), 0).x;
  return mix(mix(p00, p10, f.x), mix(p01, p11, f.x), f.y);
 }
-// One cell's share of the pair's camera-compensated difference: 4x4 samples of |a(p) - b(p + g)|
-// on the pair itself (bindings 11 and 13 in a synthesis), skipped where p + g leaves the picture.
+// One cell's share of the pair's unexplained difference: 4x4 samples on the pair itself (bindings
+// 11 and 13 in a synthesis) of the least of |a(p) - b(p + g)| (it travels with the camera),
+// |a(p) - b(p)| (it is fixed on screen) and |a(p + g) - b(p + g)| (the camera carries it behind
+// something fixed); skipped where p + g leaves the picture.
 fn hold_cell(cell: vec2<u32>) {
  let side = f32(pc.grid * pc.scale);
  let origin = vec2<f32>(cell) * side;
@@ -377,29 +300,214 @@ fn hold_cell(cell: vec2<u32>) {
  for (var j = 0u; j < 4u; j++) {
   for (var i = 0u; i < 4u; i++) {
    let q = floor(origin + vec2<f32>(f32(i), f32(j)) * 0.25 * side) + 0.5;
-   sum += abs(textureLoad(n1_y, vec2<i32>(q), 0).x - bilinear(n2_y, q + g));
+   let here = textureLoad(n1_y, vec2<i32>(q), 0).x;
+   let there = bilinear(n2_y, q + g);
+   sum += min(abs(here - there), min(abs(here - textureLoad(n2_y, vec2<i32>(q), 0).x), abs(bilinear(n1_y, q + g) - there)));
   }
  }
  atomicAdd(&hold[0], u32(round(sum / 16.0 * 255.0 * HOLD_UNIT)));
  atomicAdd(&hold[1], 1u);
 }
-// Once per pair: bit 1 of each vector's evidence word = a whole layer around it moves on its own;
-// and the pair's camera-compensated difference.
+// The smooth warp of the camera-only picture, written once per pair by the classification: two
+// runs of one word per flow vector (a cell). A unit is a quarter of a cell each way (1 px up to
+// 1080p, 2 px above), an entry half a cell.
+// [0, n): bit k where unit k of the cell (4 a row) matches along the camera's step; then one byte
+// per entry (2 a row), its distance in entries to the nearest seed of its row (255: none in reach).
+// [n, 2n): bits 0-3, the cell's entries that hold not-camera evidence (seeds); then one byte per
+// entry, the ramp: 0 on the grown evidence, 255 a ramp's length from it.
+// [2n]: the ramp's length (f32 bits). The pictures read the warp only when hold[3] says the
+// classification ran on a moving camera; the analysis zeroes `hold`, so a classification that
+// never ran leaves no weights to be read: everything travels.
+@group(0) @binding(21) var<storage, read_write> warp: array<u32>;
+const MATCH: f32 = 7.0 / 255.0; // luma plus half of each chroma, 3x3 means (the voted prototype)
+
+// The camera's step a -> b in source pixels.
+fn camera_step() -> vec2<f32> { return global_flow() * f32(pc.scale); }
+// Under half a pixel nothing tells fixed from carried, and everything travels.
+fn camera_moves() -> bool { let g = camera_step(); return dot(g, g) >= 0.25; }
+fn entry_size() -> f32 { return f32(pc.grid * pc.scale) * 0.5; }
+// The prototype's lengths are pixels of a 720-line picture. The evidence grows 3 of them, plus
+// what the entries' grid can hide of a distance (never under 3), and at least an entry and a half:
+// every pixel of a seed entry then reads a ramp of exactly zero.
+fn warp_grow() -> f32 { return max(3.0 * f32(pc.h) / 720.0 + 0.75 * entry_size(), 1.5 * entry_size()); }
+// The ramp's length: 2.8 camera steps (the stretch peaks at 1.5 * displacement / ramp, 0.27 at the
+// middle instant), within 8 to 128 px of 720 lines, and never under twice the largest displacement
+// the classifying picture tells of (a whole step plus its path correction). Classification only:
+// the pictures read the length it wrote, and warp_weight covers a displacement larger than that.
+// shortcut: a row distance is a byte, so past 250 entries (a 250 px step at 1080p) the ramp stops growing.
+fn warp_ramp() -> f32 { return warp_ramp_for(length(vec2<f32>(pc.shift_x, pc.shift_y))); }
+// The same for a pair whose classifying picture had a path correction `shift` long.
+fn warp_ramp_for(shift: f32) -> f32 {
+ let s = f32(pc.h) / 720.0;
+ let c = length(camera_step());
+ return min(max(clamp(2.8 * c, 8.0 * s, 128.0 * s), 2.0 * (c + shift)), 250.0 * entry_size() - warp_grow());
+}
+// How far the ramp reaches, in entries.
+fn warp_reach() -> i32 { return i32(ceil((warp_ramp() + warp_grow()) / entry_size())) + 1; }
+fn chroma_at(t: texture_2d<f32>, c: vec2<i32>) -> vec2<f32> {
+ let m = vec2<i32>(i32((pc.w + 1u) / 2u) - 1, i32((pc.h + 1u) / 2u) - 1);
+ return textureLoad(t, clamp(c, vec2<i32>(0), m), 0).xy;
+}
+// The cell's match bits, on the pair itself (bindings 11 to 14): a at the unit against b one camera
+// step on. Flat areas match. A unit whose step leaves the picture has nothing to compare and matches.
+fn match_bits(cell: vec2<u32>) -> u32 {
+ let g = camera_step();
+ let side = i32(pc.grid * pc.scale);
+ let unit = side / 4;
+ let size = vec2<f32>(f32(pc.w), f32(pc.h));
+ let m = vec2<i32>(i32(pc.w) - 1, i32(pc.h) - 1);
+ let hb = vec2<i32>(floor(g * 0.5));
+ let hf = g * 0.5 - floor(g * 0.5);
+ // a less b one step on, at the 6x6 units around the cell's inner 4x4; a 3x3 mean of it is the
+ // difference of the two 3x3 means.
+ var d: array<f32, 36>;
+ for (var k = 0; k < 36; k++) {
+  let c = vec2<i32>(cell) * side + vec2<i32>(k % 6 - 1, k / 6 - 1) * unit + unit / 2;
+  d[k] = textureLoad(n1_y, clamp(c, vec2<i32>(0), m), 0).x - bilinear(n2_y, vec2<f32>(c) + 0.5 + g);
+ }
+ var bits = 0u;
+ for (var k = 0; k < 16; k++) {
+  let c = vec2<i32>(cell) * side + vec2<i32>(k % 4, k / 4) * unit + unit / 2;
+  let at = vec2<f32>(c) + 0.5;
+  if (any(c > m) || any(at + g < vec2<f32>(0.0)) || any(at + g > size)) { bits |= 1u << u32(k); continue; }
+  var sum = 0.0;
+  for (var j = 0; j < 9; j++) { sum += d[(k / 4 + j / 3) * 6 + k % 4 + j % 3]; }
+  // Chroma pixel c / 2 of a against b half a step on, in chroma pixels.
+  let cc = c / 2 + hb;
+  let far = mix(mix(chroma_at(n2_uv, cc), chroma_at(n2_uv, cc + vec2<i32>(1, 0)), hf.x),
+   mix(chroma_at(n2_uv, cc + vec2<i32>(0, 1)), chroma_at(n2_uv, cc + vec2<i32>(1, 1)), hf.x), hf.y);
+  let tint = abs(chroma_at(n1_uv, c / 2) - far);
+  if (abs(sum) / 9.0 + 0.5 * (tint.x + tint.y) < MATCH) { bits |= 1u << u32(k); }
+ }
+ return bits;
+}
+// Once per pair: each cell's match bits, the pair's unexplained difference, and whether the shot
+// was already held (the pair before it was held and showed it).
 @compute @workgroup_size(8, 8)
 fn classify(@builtin(global_invocation_id) id: vec3<u32>) {
  let size = vec2<u32>(flow_size());
  if (id.x >= size.x || id.y >= size.y) { return; }
- let pf = (vec2<f32>(id.xy) + 0.5) * f32(pc.grid);
- let i = id.y * size.x + id.x;
- evidence[i] = (evidence[i] & 1u) | select(0u, 2u, layer_alone(pf));
+ if (camera_moves()) { warp[id.y * size.x + id.x] = match_bits(id.xy); }
  hold_cell(id.xy);
+ if (all(id.xy == vec2<u32>(0u))) {
+  atomicStore(&hold[3], select(0u, 1u, camera_moves()));
+  let n = atomicLoad(&hold[5]);
+  let over = n > 0u && f32(atomicLoad(&hold[4])) > pc.hold_above * HOLD_UNIT * f32(n);
+  atomicStore(&hold[2], select(0u, 1u, atomicLoad(&hold[6]) != 0u || (over && atomicLoad(&hold[7]) != 0u)));
+ }
+}
+// The cell's seeds. Not-camera evidence is a unit with no match within a unit of it (the
+// prototype's pixel of slack). The prototype drops blobs under about 6 px of a 720-line picture;
+// here a unit of evidence stays when the 7x7 units around it hold that much evidence (a thin line
+// stays, a speck goes).
+@compute @workgroup_size(8, 8)
+fn warp_seed(@builtin(global_invocation_id) id: vec3<u32>) {
+ let size = flow_size();
+ let c = vec2<i32>(id.xy);
+ if (c.x >= size.x || c.y >= size.y || !camera_moves()) { return; }
+ // Twelve rows of twelve units: the 3x3 cells around, the cell's own units at bits 4-7 of rows 4-7.
+ var rows: array<u32, 12>;
+ for (var k = 0; k < 9; k++) {
+  let v = clamp(c + vec2<i32>(k % 3 - 1, k / 3 - 1), vec2<i32>(0), size - 1);
+  let word = warp[u32(v.y * size.x + v.x)];
+  for (var r = 0; r < 4; r++) {
+   rows[(k / 3) * 4 + r] |= ((word >> u32(r * 4)) & 15u) << u32((k % 3) * 4);
+  }
+ }
+ var ev: array<u32, 12>;
+ for (var r = 1; r < 11; r++) {
+  let near = rows[r - 1] | rows[r] | rows[r + 1];
+  ev[r] = ~(near | (near << 1u) | (near >> 1u)) & 0x7feu;
+ }
+ let unit = f32(pc.grid * pc.scale) * 0.25;
+ let lines = f32(pc.h) / 720.0;
+ let enough = max(u32(round(6.0 * lines * lines / (unit * unit))), 1u);
+ var seeds = 0u;
+ for (var k = 0; k < 16; k++) {
+  let at = vec2<i32>(4 + k % 4, 4 + k / 4);
+  if ((ev[at.y] & (1u << u32(at.x))) == 0u) { continue; }
+  var n = 0u;
+  for (var j = -3; j <= 3; j++) { n += countOneBits((ev[at.y + j] >> u32(at.x - 3)) & 0x7fu); }
+  if (n >= enough) { seeds |= 1u << u32((k / 8) * 2 + (k % 4) / 2); }
+ }
+ warp[u32(size.x * size.y + c.y * size.x + c.x)] = seeds;
+}
+// Each entry's distance to the nearest seed of its row.
+@compute @workgroup_size(8, 8)
+fn warp_rows(@builtin(global_invocation_id) id: vec3<u32>) {
+ let size = flow_size();
+ let c = vec2<i32>(id.xy);
+ if (c.x >= size.x || c.y >= size.y || !camera_moves()) { return; }
+ let reach = warp_reach() / 2 + 1;
+ var best = array<i32, 4>(255, 255, 255, 255);
+ for (var j = -reach; j <= reach; j++) {
+  let x = c.x + j;
+  if (x < 0 || x >= size.x) { continue; }
+  let seeds = warp[u32(size.x * size.y + c.y * size.x + x)];
+  if (seeds == 0u) { continue; }
+  for (var e = 0; e < 4; e++) {
+   for (var s = 0; s < 2; s++) {
+    if ((seeds & (1u << u32((e / 2) * 2 + s))) != 0u) { best[e] = min(best[e], abs(2 * j + s - e % 2)); }
+   }
+  }
+ }
+ warp[u32(c.y * size.x + c.x)] = u32(best[0]) | (u32(best[1]) << 8u) | (u32(best[2]) << 16u) | (u32(best[3]) << 24u);
+}
+// Each entry's distance to the nearest seed (exact, from the row distances of its column), as the
+// ramp: 0 within the grown evidence, 1 a ramp's length from it.
+@compute @workgroup_size(8, 8)
+fn warp_cols(@builtin(global_invocation_id) id: vec3<u32>) {
+ let size = flow_size();
+ let c = vec2<i32>(id.xy);
+ if (c.x >= size.x || c.y >= size.y || !camera_moves()) { return; }
+ let reach = warp_reach();
+ var best = array<f32, 4>(1e9, 1e9, 1e9, 1e9);
+ for (var y = 2 * c.y - reach; y <= 2 * c.y + 1 + reach; y++) {
+  if (y < 0 || y >= 2 * size.y) { continue; }
+  let word = warp[u32((y / 2) * size.x + c.x)] >> u32((y % 2) * 16);
+  for (var e = 0; e < 4; e++) {
+   let across = (word >> u32((e % 2) * 8)) & 255u;
+   let dy = y - 2 * c.y - e / 2;
+   if (across != 255u) { best[e] = min(best[e], f32(dy * dy) + f32(across * across)); }
+  }
+ }
+ var packed = 0u;
+ for (var e = 0; e < 4; e++) {
+  let t = clamp((sqrt(best[e]) * entry_size() - warp_grow()) / warp_ramp(), 0.0, 1.0);
+  packed |= u32(round(t * 255.0)) << u32(e * 8);
+ }
+ warp[u32(size.x * size.y + c.y * size.x + c.x)] = packed;
+ if (all(c == vec2<i32>(0))) { warp[u32(2 * size.x * size.y)] = bitcast<u32>(warp_ramp()); }
+}
+// How much of the displacement d source point p takes, 0 (not-camera evidence, grown: the picture
+// stays frame a to the bit) to 1 a ramp's length from it, a smooth step of the distance.
+// A displacement over half the ramp would stretch the picture past 0.75 (1 is a fold): what is
+// over moves the evidence too, as one piece.
+fn warp_weight(p: vec2<f32>, d: vec2<f32>) -> f32 {
+ if (atomicLoad(&hold[3]) == 0u) { return 1.0; }
+ let size = flow_size();
+ let u = p / entry_size() - 0.5;
+ let i = vec2<i32>(floor(u));
+ let f = u - floor(u);
+ var v: array<f32, 4>;
+ for (var k = 0; k < 4; k++) {
+  let e = clamp(i + vec2<i32>(k % 2, k / 2), vec2<i32>(0), 2 * size - 1);
+  let word = warp[u32(size.x * size.y + (e.y / 2) * size.x + e.x / 2)];
+  v[k] = f32((word >> u32(((e.y % 2) * 2 + e.x % 2) * 8)) & 255u) / 255.0;
+ }
+ let w = smoothstep(0.0, 1.0, mix(mix(v[0], v[1], f.x), mix(v[2], v[3], f.x), f.y));
+ // The ramp is never under what a classifying picture without correction gives: no read then.
+ let over = 2.0 * length(d);
+ if (over <= warp_ramp_for(0.0)) { return w; }
+ return 1.0 - (1.0 - w) * min(bitcast<f32>(warp[u32(2 * size.x * size.y)]) / over, 1.0);
 }
 // The camera does not explain the pair (a figure moves on its own during a pan, or grain and old
-// compression swamp it): every in-between picture is a, never a torn guess.
+// compression swamp it): every in-between picture is a, never a torn guess. A shot held once stays
+// held to its end: smooth and held pairs taking turns read worse than either.
 fn held_pair() -> bool {
  if (pc.hold_above <= 0.0 || pc.alpha <= 0.0) { return false; }
  let n = atomicLoad(&hold[1]);
- return n > 0u && f32(atomicLoad(&hold[0])) > pc.hold_above * HOLD_UNIT * f32(n);
+ return atomicLoad(&hold[2]) != 0u || (n > 0u && f32(atomicLoad(&hold[0])) > pc.hold_above * HOLD_UNIT * f32(n));
 }
 // Forward-backward disagreement of the point q of frame a (0) or b (1), and whether it moves with the camera.
 fn check(frame: u32, q: vec2<f32>) -> vec2<f32> {
@@ -410,20 +518,10 @@ fn check(frame: u32, q: vec2<f32>) -> vec2<f32> {
  return vec2<f32>(e, select(1.0, 0.0, moves_alone(frame, q / s)));
 }
 // The source position of output point p in the chosen frame (xy) and its disagreement (z),
-// with the camera correction where the point moves with the camera.
+// with the camera correction where the point moves with the camera. All motion only: camera only
+// goes through warp_weight.
 fn source(frame: u32, p: vec2<f32>) -> vec3<f32> {
  let shift = vec2<f32>(pc.shift_x, pc.shift_y);
- if (pc.local == 0u) {
-  // Camera only: what moves with the camera moves rigidly by the camera's motion, so grain and
-  // line art travel as one piece; what moves on its own stays as drawn (z < 0).
-  let g = global_flow() * f32(pc.scale);
-  let pa = p - pc.alpha * g - shift;
-  // z = minus the share of the drawing held where it is (a at p).
-  let share = layer_share(p / f32(pc.scale));
-  let held = select(0.0, share * stays_at(p, pa), share > 0.0);
-  let carried = select(-pc.alpha * g, (1.0 - pc.alpha) * g, frame == 1u);
-  return vec3<f32>(p + carried - shift, -held);
- }
  let q = p + to_frame(frame, p);
  let c = check(frame, q);
  if (c.y > 0.0 && any(shift != vec2<f32>(0.0))) {
@@ -440,14 +538,21 @@ fn synth_point(plane: u32, p: vec2<f32>) -> vec2<f32> {
  // Held: a exactly where the camera's even path puts it, as the pairs around it are shown; whole
  // pixels jumped up to half a pixel off that path, a visible tremor on a standing camera.
  if (held_pair()) { return sample(0u, plane, p - pc.nb[0].xy); }
+ if (pc.local == 0u) {
+  // Camera only: frame a, carried by the camera's motion times the warp's weight. What is fixed
+  // on screen stays as drawn and the background bends smoothly around it. Where that leaves
+  // frame a (the side the pan enters by), b one camera step on is the same scene point: the only
+  // place a pixel of b enters, and never from what is fixed there (a's edge instead).
+  let carried = pc.alpha * camera_step() + vec2<f32>(pc.shift_x, pc.shift_y);
+  let q = p - carried * warp_weight(p, carried);
+  if (any(q < vec2<f32>(0.0)) || any(q > vec2<f32>(f32(pc.w), f32(pc.h)))) {
+   let far = q + camera_step();
+   if (warp_weight(far, carried) > 0.0) { return sample(1u, plane, far); }
+  }
+  return sample(0u, plane, q);
+ }
  let near = select(0u, 1u, pc.alpha > 0.5);
  let first = source(near, p);
- // Held drawing: the picture the file shows at this instant, a, until b's own time.
- if (first.z < 0.0) {
-  let held = sample(0u, plane, p);
-  if (first.z <= -1.0) { return held; }
-  return mix(sample(near, plane, first.xy), held, -first.z);
- }
  let d_near = min(pc.alpha, 1.0 - pc.alpha);
  if (first.z * d_near <= 0.5) { return sample(near, plane, first.xy); }
  let second = source(1u - near, p);
@@ -700,35 +805,8 @@ fn blend(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation
  out[id.x + id.y * 16384u] = word;
 }
 
-fn stays_at_pair(p: vec2<f32>, pa: vec2<f32>) -> f32 {
- let g = global_flow() * f32(pc.scale);
- let m = vec2<i32>(i32(pc.w) - 1, i32(pc.h) - 1);
- let c = vec2<i32>(floor(p));
- let ca = vec2<i32>(floor(pa));
- var still = 0.0;
- var carried = 0.0;
- for (var y = -2; y <= 2; y++) {
-  for (var x = -2; x <= 2; x++) {
-   let d = vec2<i32>(x, y);
-   let q = clamp(c + d, vec2<i32>(0), m);
-   still += abs(textureLoad(n1_uv, q, 0).x - textureLoad(n3_y, q, 0).x);
-   let qa = clamp(ca + d, vec2<i32>(0), m);
-   carried += abs(textureLoad(n1_uv, qa, 0).x - bilinear(n3_y, vec2<f32>(qa) + 0.5 + g));
-  }
- }
- return smoothstep(1.2, 2.0, (carried + 0.1) / (still + 0.1));
-}
-
 fn source_delta(frame: u32, p: vec2<f32>) -> vec3<f32> {
  let shift = vec2<f32>(pc.shift_x, pc.shift_y);
- if (pc.local == 0u) {
-  let g = global_flow() * f32(pc.scale);
-  let pa = p - pc.alpha * g - shift;
-  let share = layer_share(p / f32(pc.scale));
-  let held = select(0.0, share * stays_at_pair(p, pa), share > 0.0);
-  let carried = select(-pc.alpha * g, (1.0 - pc.alpha) * g, frame == 1u);
-  return vec3<f32>(carried - shift, -held);
- }
  let d = to_frame(frame, p);
  let q = p + d;
  let c = check(frame, q);
@@ -799,7 +877,8 @@ fn sample_rgb_shared(lid: vec2<u32>, frame: u32, local_px: vec2<i32>, delta: vec
 
 // Screen-space synthesis from already-restored target-linear images R_a (a_y) and R_b (b_y),
 // writing target-linear RGB across the full canvas into target_rgb.
-// pc.nb[1]: canvas_w, canvas_h, origin_x, origin_y (u32/i32 bits); pc.nb[2]: out_w, out_h (u32 bits), black_nits.
+// pc.nb[1]: canvas_w, canvas_h, origin_x, origin_y (u32/i32 bits); pc.nb[2]: out_w, out_h (u32 bits),
+// black_nits, and whether R_b is b's own picture (1) or R_a again (0: b is not restored yet).
 @compute @workgroup_size(8, 8)
 fn synth_canvas(
  @builtin(global_invocation_id) id: vec3<u32>,
@@ -819,13 +898,9 @@ fn synth_canvas(
  let wg_local0 = vec2<i32>(wg.xy * 8u) - origin;
  let wg_overlaps = wg_local0.x + 8 > 0 && wg_local0.y + 8 > 0
   && wg_local0.x < out_size.x && wg_local0.y < out_size.y;
- let sample_frame = select(select(0u, 1u, pc.alpha > 0.5), 0u, is_held);
+ // Held or camera only, the picture is frame a; `delta` is the camera's whole displacement.
  var delta = -pc.nb[0].xy * to_out;
- if (!is_held) {
-  let g = global_flow() * f32(pc.scale);
-  let carried = select(-pc.alpha * g, (1.0 - pc.alpha) * g, sample_frame == 1u);
-  delta = (carried - vec2<f32>(pc.shift_x, pc.shift_y)) * to_out;
- }
+ if (!is_held) { delta = -(pc.alpha * camera_step() + vec2<f32>(pc.shift_x, pc.shift_y)) * to_out; }
  let fdelta = floor(delta);
  let frac = delta - fdelta;
  let is_snap = min(frac.x, 1.0 - frac.x) < 1e-4 && min(frac.y, 1.0 - frac.y) < 1e-4;
@@ -839,7 +914,7 @@ fn synth_canvas(
   }
   for (var i = li; i < 225u; i += 64u) {
    let tap = base0 + vec2<i32>(i32(i % 15u) - 3, i32(i / 15u) - 3);
-   sc_tile[i] = fetch_rgb(sample_frame, tap, origin, out_size);
+   sc_tile[i] = fetch_rgb(0u, tap, origin, out_size);
   }
   workgroupBarrier();
   for (var i = li; i < 120u; i += 64u) {
@@ -867,17 +942,19 @@ fn synth_canvas(
  if (is_held) {
   rgb = sample_rgb_shared(lid.xy, 0u, local_px, delta, is_snap, origin, out_size);
  } else if (pc.local == 0u) {
-  let first = source_delta(sample_frame, p_src);
-  if (first.z <= -1.0) {
-   rgb = fetch_rgb(0u, local_px, origin, out_size);
+  // The same warp as synth_point. The shared tile serves the pixels that take the whole
+  // displacement from inside the picture; the others are sampled on their own (as drawn where
+  // the weight is zero, from b where a has nothing; without b's picture or on what is fixed, a's edge).
+  let weight = warp_weight(p_src, -delta * to_src);
+  let q = p_out + delta * weight;
+  let far = q + camera_step() * to_out;
+  if (pc.nb[2].w != 0.0 && (any(q < vec2<f32>(0.0)) || any(q > out_f))
+   && warp_weight(far * to_src, -delta * to_src) > 0.0) {
+   rgb = sample_rgb(1u, far, origin, out_size);
+  } else if (weight >= 1.0) {
+   rgb = sample_rgb_shared(lid.xy, 0u, local_px, delta, is_snap, origin, out_size);
   } else {
-   let s = sample_rgb_shared(lid.xy, sample_frame, local_px, delta, is_snap, origin, out_size);
-   if (first.z < 0.0) {
-    let held = fetch_rgb(0u, local_px, origin, out_size);
-    rgb = mix(s, held, -first.z);
-   } else {
-    rgb = s;
-   }
+   rgb = sample_rgb(0u, q, origin, out_size);
   }
  } else {
   let near = select(0u, 1u, pc.alpha > 0.5);

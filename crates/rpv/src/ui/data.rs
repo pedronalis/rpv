@@ -1103,7 +1103,7 @@ fn restoration_stage(stats: &crate::stats::Stats, hz: Option<f64>, lang: UiLang)
     use crate::neural::Net;
     let name = |net: Net| {
         let (kind, scale) = match net {
-            Net::Restore2xAnime => (Msg::Anime, "2x"),
+            Net::Restore2xAnime | Net::Restore2xAnimeSd => (Msg::Anime, "2x"),
             Net::Restore1xAnime => (Msg::Anime, "1x"),
             Net::Restore1xFilm => (Msg::Film, "1x"),
         };
@@ -1173,7 +1173,7 @@ fn net_off_text(
         NetOff::NoRoom => Msg::NoVideoMemory,
         NetOff::Slow | NetOff::StepAboveSlice(..) | NetOff::TooFewDraws => {
             let scale = match net {
-                Some(Net::Restore2xAnime) => "2x",
+                Some(Net::Restore2xAnime | Net::Restore2xAnimeSd) => "2x",
                 Some(Net::Restore1xAnime | Net::Restore1xFilm) => "1x",
                 None => "",
             };
@@ -1604,6 +1604,26 @@ mod tests {
         (facts, s)
     }
 
+    #[test]
+    fn the_2x_network_on_a_1080p_file_reads_2x_in_every_language() {
+        use crate::neural::Net;
+        let (mut facts, mut stats) = overlay_case(1);
+        stats.net = Some((Net::Restore2xAnime, [1920, 1080]));
+        stats.net_ms = Some(4.35);
+        facts.video.as_mut().unwrap().bits = Some(10);
+        for (lang, name, cost) in [
+            (UiLang::Pt, "Anime 2x", "4,3 ms"),
+            (UiLang::En, "Anime 2x", "4.3 ms"),
+            (UiLang::Zh, "动画 2x", "4.3 ms"),
+            (UiLang::Ja, "アニメ 2x", "4.3 ms"),
+        ] {
+            let p = pipeline(&facts, &stats, false, lang);
+            assert_eq!(p.stages[0].detail.as_deref(), Some("1920×1080"), "{lang:?}");
+            assert_eq!(p.stages[1].node, Node::On, "{lang:?}");
+            assert_eq!(p.stages[1].value.as_deref(), Some(name), "{lang:?}");
+            assert_eq!(p.stages[1].cost.as_ref().unwrap().text, cost, "{lang:?}");
+        }
+    }
     #[test]
     fn the_overlay_reads_each_stage_and_why_it_is_off() {
         use crate::stats::{InterpOff, QualityOff};

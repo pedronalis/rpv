@@ -50,6 +50,8 @@ pub enum Choice {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Available {
     pub restore2x_anime: bool,
+    /// The larger 2x network for sources up to [`UPSCALE_SD_MAX_LINES`].
+    pub restore2x_anime_sd: bool,
     pub restore1x_anime: bool,
     pub restore1x_film: bool,
 }
@@ -87,8 +89,29 @@ pub struct Situation {
     pub memory_ok: bool,
 }
 
-/// The 2x network serves sources up to this many lines.
+/// The 2x network serves sources up to this many lines when they are enlarged at least 1.5x.
 pub const UPSCALE_MAX_LINES: u32 = 800;
+/// Above [`UPSCALE_MAX_LINES`], the 2x network serves sources up to this many lines (1080p and
+/// its 1088-line coded size) shown larger than the source on both axes: the vote of 06/12 chose
+/// the 2x drawing reduced to 1440 lines over the 1x network.
+pub const UPSCALE_1080_MAX_LINES: u32 = 1088;
+/// The larger 2x network ([`Net::Restore2xAnimeSd`]) serves sources up to this many lines (PAL's
+/// 576 and below), enlarged as the 2x network is.
+pub const UPSCALE_SD_MAX_LINES: u32 = 576;
+
+/// The networks tried, in order, for a source of `lines` lines the 2x stage serves: the larger 2x
+/// network where it serves, the 2x network, then the 1x anime network (contract: 1x for anime
+/// always). A candidate refused for the file (memory, slices, late) gives way to the next.
+pub fn upscale_candidates(lines: u32, models: Available) -> Vec<Net> {
+    [
+        (models.restore2x_anime_sd && lines <= UPSCALE_SD_MAX_LINES, Net::Restore2xAnimeSd),
+        (models.restore2x_anime, Net::Restore2xAnime),
+        (models.restore1x_anime, Net::Restore1xAnime),
+    ]
+    .into_iter()
+    .filter_map(|(on, net)| on.then_some(net))
+    .collect()
+}
 
 pub fn decide(s: &Situation) -> Choice {
     let kind = match s.key {
@@ -101,9 +124,17 @@ pub fn decide(s: &Situation) -> Choice {
         return Choice::None;
     }
     let enlarged = (0..2).all(|i| u64::from(s.output[i]) * 2 >= u64::from(s.source[i]) * 3);
+    let larger = (0..2).all(|i| s.output[i] > s.source[i]);
+    let upscaled = if s.source[1] <= UPSCALE_MAX_LINES {
+        enlarged
+    } else {
+        s.source[1] <= UPSCALE_1080_MAX_LINES && larger
+    };
     match kind {
         Content::Anime
-            if s.source[1] <= UPSCALE_MAX_LINES && enlarged && s.models.restore2x_anime =>
+            if upscaled
+                && (s.models.restore2x_anime
+                    || (s.models.restore2x_anime_sd && s.source[1] <= UPSCALE_SD_MAX_LINES)) =>
         {
             Choice::Upscale2x
         }
@@ -500,7 +531,8 @@ pub fn rife2x_wanted(runner: bool, s: &Scope) -> bool {
 /// the source extent it was chosen for). Image quality wins (Pedro, 19/11): the in-between pictures
 /// go off beside a network that could not keep up with them in this file (`yielded`, filled by
 /// [`late_step`]) and beside no other. "all" beside the 2x network above 640x480 runs as the camera
-/// mode, the lighter one, which that network keeps up with at 1280x720 (166.7 Hz, 01/12).
+/// mode, the lighter one, which that network keeps up with at 1280x720 (166.7 Hz, 01/12); beside
+/// the larger 2x network, which takes up to all draws but one, always.
 pub fn interp_beside(
     decided: Option<(Net, [u32; 2])>,
     yielded: &[(Net, [u32; 2])],
@@ -514,8 +546,16 @@ pub fn interp_beside(
         {
             Mode::Camera
         }
+        Some((Net::Restore2xAnimeSd, _)) if mode == Mode::All => Mode::Camera,
         _ => mode,
     }
+}
+
+/// Whether "rife2x" may share the screen budget with `net` (the unified plan): not with the larger
+/// 2x network, which takes up to all draws but one; "all" beside it runs as the camera mode
+/// ([`interp_beside`]) at any source size, even where the unified cut would fit.
+pub fn rife2x_shares_with(net: Net) -> bool {
+    net != Net::Restore2xAnimeSd
 }
 
 /// What gives way when a network settles late.
@@ -540,21 +580,33 @@ pub fn late_step(
     }
 }
 
-/// The three network files of the contract.
+/// The network files of the contract.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Net {
     Restore2xAnime,
     Restore1xAnime,
     Restore1xFilm,
+    /// The larger 2x network (64 channels, 16 layers) for sources up to [`UPSCALE_SD_MAX_LINES`].
+    Restore2xAnimeSd,
 }
 impl Net {
-    pub const ALL: [Net; 3] = [Net::Restore2xAnime, Net::Restore1xAnime, Net::Restore1xFilm];
+    pub const ALL: [Net; 4] = [
+        Net::Restore2xAnime,
+        Net::Restore1xAnime,
+        Net::Restore1xFilm,
+        Net::Restore2xAnimeSd,
+    ];
     pub fn file_name(self) -> &'static str {
         match self {
-            Net::Restore2xAnime => "rpv-restore2x-anime-v1.rpvnn",
+            Net::Restore2xAnime => "rpv-restore2x-anime-v2.rpvnn",
+            Net::Restore2xAnimeSd => "rpv-restore2x-anime-sd-v1.rpvnn",
             Net::Restore1xAnime => "rpv-restore1x-anime-v1.rpvnn",
             Net::Restore1xFilm => "rpv-restore1x-film-v1.rpvnn",
         }
+    }
+    /// A 2x network: its own stage before the scaler, with the 2x picture.
+    pub fn is_2x(self) -> bool {
+        matches!(self, Net::Restore2xAnime | Net::Restore2xAnimeSd)
     }
 }
 /// Expected SHA-256 of each installed file, compiled in (the file may hold no entries yet).
@@ -629,7 +681,7 @@ pub fn load_net(dir: &Path, net: Net, table: &str) -> Result<rpv_nn::Model, Stri
 /// The networks that loaded. A missing, unlisted or broken one is off and said once.
 #[derive(Default)]
 pub struct Models {
-    nets: [Option<Arc<rpv_nn::Model>>; 3],
+    nets: [Option<Arc<rpv_nn::Model>>; 4],
 }
 impl Models {
     pub fn load(dir: &Path, table: &str) -> Models {
@@ -637,6 +689,8 @@ impl Models {
         for (slot, net) in models.nets.iter_mut().zip(Net::ALL) {
             match load_net(dir, net, table) {
                 Ok(m) => *slot = Some(Arc::new(m)),
+                // The larger 2x network is optional: its absence is the usual case, not news.
+                Err(_) if net == Net::Restore2xAnimeSd && !dir.join(net.file_name()).exists() => {}
                 Err(e) => say_once(format!("network off, {e}")),
             }
         }
@@ -648,6 +702,7 @@ impl Models {
     pub fn available(&self) -> Available {
         Available {
             restore2x_anime: self.get(Net::Restore2xAnime).is_some(),
+            restore2x_anime_sd: self.get(Net::Restore2xAnimeSd).is_some(),
             restore1x_anime: self.get(Net::Restore1xAnime).is_some(),
             restore1x_film: self.get(Net::Restore1xFilm).is_some(),
         }
@@ -736,6 +791,87 @@ mod tests {
     }
 
     #[test]
+    fn the_larger_2x_network_comes_first_up_to_576_lines_and_gives_way_to_the_2x_one() {
+        use crate::interp::Mode;
+        let (sd, two, one) = (Net::Restore2xAnimeSd, Net::Restore2xAnime, Net::Restore1xAnime);
+        let all = Available {
+            restore2x_anime: true,
+            restore2x_anime_sd: true,
+            restore1x_anime: true,
+            restore1x_film: true,
+        };
+        let without_sd = Available {
+            restore2x_anime_sd: false,
+            ..all
+        };
+        assert_eq!(upscale_candidates(480, all), [sd, two, one]);
+        assert_eq!(upscale_candidates(576, all), [sd, two, one], "576 lines is the limit");
+        assert_eq!(upscale_candidates(577, all), [two, one]);
+        assert_eq!(upscale_candidates(720, all), [two, one]);
+        // Its file missing or unlisted: the chain of today.
+        assert_eq!(upscale_candidates(480, without_sd), [two, one]);
+        assert_eq!(upscale_candidates(1080, without_sd), [two, one]);
+        let no_v2 = Available {
+            restore2x_anime: false,
+            ..all
+        };
+        assert_eq!(upscale_candidates(480, no_v2), [sd, one]);
+        assert_eq!(upscale_candidates(720, no_v2), [one]);
+        // The decision: the 2x stage where either 2x network serves, never the larger one above 576.
+        let mut s = Situation {
+            key: NeuralKey::Anime,
+            detected: Content::Unknown,
+            source: [720, 576],
+            output: [1800, 1440],
+            hdr: false,
+            strength: 1.0,
+            models: no_v2,
+            memory_ok: true,
+        };
+        assert_eq!(decide(&s), Choice::Upscale2x);
+        s.source = [1024, 577];
+        assert_eq!(decide(&s), Choice::Restore1x(Content::Anime));
+        s.models = without_sd;
+        for source in [[640, 480], [720, 576], [1024, 577], [1280, 720]] {
+            s.source = source;
+            let today = Situation {
+                models: Available {
+                    restore2x_anime_sd: false,
+                    ..s.models
+                },
+                ..s
+            };
+            assert_eq!(decide(&s), decide(&today));
+        }
+        // "all" beside it runs as the camera mode at every size; the other modes as they are.
+        let beside = |extent, mode| interp_beside(Some((sd, extent)), &[], mode);
+        assert_eq!(beside([640, 480], Mode::All), Mode::Camera);
+        assert_eq!(beside([720, 576], Mode::All), Mode::Camera);
+        assert_eq!(beside([720, 480], Mode::Steady), Mode::Steady);
+        assert_eq!(beside([720, 480], Mode::Camera), Mode::Camera);
+        assert!(sd.is_2x() && two.is_2x() && !one.is_2x() && !Net::Restore1xFilm.is_2x());
+        assert_eq!(sd.file_name(), "rpv-restore2x-anime-sd-v1.rpvnn");
+    }
+
+    #[test]
+    fn the_larger_2x_network_is_optional_and_off_without_its_file() {
+        let dir = std::env::temp_dir().join(format!("rpv-sd-models-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Listed but missing, and present but unlisted: neither loads.
+        let table = format!("{}  {}\n", "00".repeat(32), Net::Restore2xAnimeSd.file_name());
+        assert!(load_net(&dir, Net::Restore2xAnimeSd, &table).is_err());
+        std::fs::write(dir.join(Net::Restore2xAnimeSd.file_name()), b"x").unwrap();
+        assert!(
+            load_net(&dir, Net::Restore2xAnimeSd, "").is_err_and(|e| e.ends_with("not listed"))
+        );
+        let models = Models::load(&dir, "");
+        assert_eq!(models.available(), Available::default());
+        std::fs::remove_dir_all(&dir).unwrap();
+        // The table compiled in lists no file of it until its trained weights ship.
+        assert!(net_hash(Net::Restore2xAnimeSd).is_none());
+    }
+
+    #[test]
     fn a_late_network_takes_the_interpolation_down_before_itself() {
         use crate::interp::Mode;
         // The networks a file may run, best first, and what is on screen at each settled lateness.
@@ -800,6 +936,7 @@ mod tests {
                 strength: 1.0,
                 models: Available {
                     restore2x_anime: true,
+                    restore2x_anime_sd: false,
                     restore1x_anime: true,
                     restore1x_film: true,
                 },
@@ -812,6 +949,7 @@ mod tests {
         let none = Available::default();
         let all = Available {
             restore2x_anime: true,
+            restore2x_anime_sd: false,
             restore1x_anime: true,
             restore1x_film: true,
         };
@@ -896,14 +1034,12 @@ mod tests {
             restoration(Content::Film, false),
             Choice::Restore1x(Content::Film)
         );
-        // No shelf + scan anime: rife2x in scope; restoration unchanged, and its anime network
-        // keeps rife2x off the same way; without a restoration network rife2x runs.
+        // No shelf + scan anime: rife2x in scope; restoration unchanged (1080p shown at 1440p
+        // takes the 2x anime network), and its anime network keeps rife2x off the same way;
+        // without a restoration network rife2x runs.
         let c = rife2x_content(Content::Anime, false);
         assert_eq!(effective_mode(&scope(c)), Effective::Rife2x);
-        assert_eq!(
-            restoration(Content::Anime, false),
-            Choice::Restore1x(Content::Anime)
-        );
+        assert_eq!(restoration(Content::Anime, false), Choice::Upscale2x);
         assert_eq!(
             gpu(c, auto, Some(anime), false, true, all),
             Effective::Classic(Mode::Camera)
@@ -927,6 +1063,7 @@ mod tests {
         const KA: NeuralKey = NeuralKey::Anime;
         let all = Available {
             restore2x_anime: true,
+            restore2x_anime_sd: false,
             restore1x_anime: true,
             restore1x_film: true,
         };
@@ -1137,6 +1274,7 @@ mod tests {
     use super::*;
     const ALL: Available = Available {
         restore2x_anime: true,
+        restore2x_anime_sd: false,
         restore1x_anime: true,
         restore1x_film: true,
     };
@@ -1504,9 +1642,79 @@ mod tests {
         up.source = [1440, 800];
         up.output = [2880, 1600];
         assert_eq!(decide(&up), Choice::Upscale2x, "800 lines is the limit");
+        // Up to 800 lines the 1.5x rule stays: 720p shown at 1.33x keeps the 1x network.
+        up.source = [1280, 720];
+        up.output = [1706, 960];
+        assert_eq!(
+            decide(&up),
+            Choice::Restore1x(Content::Anime),
+            "720p at 1.33x"
+        );
+        up.source = [1440, 800];
+        up.output = [1920, 1067];
+        assert_eq!(
+            decide(&up),
+            Choice::Restore1x(Content::Anime),
+            "800 lines at 1.33x"
+        );
+        // 801 to 1088 lines: any enlargement on both axes takes the 2x network.
         up.source = [1442, 801];
-        up.output = [2884, 1602];
-        assert_eq!(decide(&up), Choice::Restore1x(Content::Anime), "801 lines");
+        up.output = [1443, 802];
+        assert_eq!(
+            decide(&up),
+            Choice::Upscale2x,
+            "801 lines, one pixel larger"
+        );
+        up.source = [1920, 1080];
+        for output in [[2560, 1440], [3840, 2160], [1921, 1081], [2560, 1080 + 1]] {
+            up.output = output;
+            assert_eq!(decide(&up), Choice::Upscale2x, "1080p at {output:?}");
+        }
+        // Shown at the source size or smaller, or larger on one axis only: the 1x network.
+        for output in [
+            [1920, 1080],
+            [1280, 720],
+            [2560, 1080],
+            [1920, 1200],
+            [1600, 1440],
+        ] {
+            up.output = output;
+            assert_eq!(
+                decide(&up),
+                Choice::Restore1x(Content::Anime),
+                "1080p at {output:?}"
+            );
+        }
+        up.source = [1920, 1088];
+        up.output = [2560, 1440];
+        assert_eq!(decide(&up), Choice::Upscale2x, "1088 lines is the limit");
+        up.source = [1920, 1089];
+        assert_eq!(decide(&up), Choice::Restore1x(Content::Anime), "1089 lines");
+        up.source = [3840, 2160];
+        up.output = [5120, 2880];
+        assert_eq!(
+            decide(&up),
+            Choice::Restore1x(Content::Anime),
+            "4K never takes 2x"
+        );
+        // Without the 2x file, 1080p shown larger keeps the 1x network.
+        up.source = [1920, 1080];
+        up.output = [2560, 1440];
+        up.models.restore2x_anime = false;
+        assert_eq!(
+            decide(&up),
+            Choice::Restore1x(Content::Anime),
+            "2x file missing"
+        );
+        up.models.restore2x_anime = true;
+        // Film never takes 2x, at any size.
+        up.key = NeuralKey::Film;
+        assert_eq!(
+            decide(&up),
+            Choice::Restore1x(Content::Film),
+            "film at 1080p"
+        );
+        up.key = NeuralKey::Anime;
         // Film: only with compression, never 2x.
         let mut f = situation(NeuralKey::Film, Content::Anime);
         assert_eq!(decide(&f), Choice::Restore1x(Content::Film));

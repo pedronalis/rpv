@@ -1240,9 +1240,16 @@ fn smooth_noise(x: f64, y: f64) -> f32 {
     top + (bottom - top) * s(ty)
 }
 
-/// What `synth` wrote before it took `shown_a` and `shown_b` (digest of the pictures below, recorded
-/// from the unchanged code), now with its own pictures shown.
-const SYNTH_BASELINE: u64 = 0x53ad994527180a8b;
+/// What `synth` writes for the pictures below with its own pictures shown. Recorded again when the
+/// camera mode began to keep what is fixed on screen by a cell mask (the still box here): the
+/// camera-only digests changed, those with local motion did not (0xa72b0a856ae40ec2 before), and
+/// again when doubt cells began to hold beside fixed ones (camera-only again; 0x5860a3646ca90274
+/// before), and again when the camera-only picture became the first picture alone, bent smoothly
+/// around what is fixed (plan 2026-12-05; camera-only again, the six digests with local motion did
+/// not change; 0xaf9c4ff97260037c before), and again when the picture border stopped lowering the
+/// warp and frame b began to fill the side the pan enters by (camera-only again, the six with local
+/// motion did not change; 0x44000a5b0ad6edd9 before).
+const SYNTH_BASELINE: u64 = 0xc03632c3a7dff621;
 
 #[test]
 #[ignore = "flow accelerator; run under the GPU guard"]
@@ -1383,6 +1390,571 @@ fn a_pair_the_camera_does_not_explain_is_held() {
                 assert_ne!(luma(&f).1, got, "ten={ten}: a fractional offset was rounded");
             }
         }
+    }
+}
+
+/// One change of state per shot: a shot held once stays held to its cut, also across the pairs the
+/// player analyses and builds nothing for (a stepped pan, a repeated picture), and when a later
+/// pair of it falls under the limit on its own. A cut releases; a shot never held stays free.
+#[test]
+#[ignore = "flow accelerator; run under the GPU guard"]
+fn a_held_shot_stays_held_to_its_cut() {
+    let ctx = Arc::new(DeviceContext::headless().unwrap());
+    let (w, h) = (1280usize, 720usize);
+    // Picture i of a 3 px pan; `walker`: a grain box moving against it, which the camera does not
+    // explain; `scene` 1 is other content altogether.
+    let frame = |i: usize, walker: bool, scene: usize| {
+        picture(
+            w,
+            h,
+            true,
+            i as i64,
+            &|x, y| {
+                let bx = 500 - 6 * i;
+                if scene == 1 {
+                    255.0 - smooth_noise(y as f64 + 3.0 * i as f64 + 4000.0, x as f64 + 900.0)
+                } else if walker && (bx..bx + 320).contains(&x) && (250..410).contains(&y) {
+                    grain(x as i64 + 6 * i as i64, y as i64, 5)
+                } else {
+                    smooth_noise(x as f64 - 3.0 * i as f64, y as f64)
+                }
+            },
+            &|p, x, _y| {
+                128.0 + 50.0 * ((x as f64 - 1.5 * i as f64 + p as f64 * 7.0) / 23.0).sin() as f32
+            },
+        )
+    };
+    for held_shot in [true, false] {
+        let mut motion = Motion::new(&ctx, w as u32, h as u32, 41_708_333).unwrap();
+        motion.set_hold_above(1.8); // the shipped limit, whatever RPV_CAMERA_HOLD says
+        // Pictures 0 and 1 carry the walker in the held shot; from 2 on the pan is clean.
+        let up = |m: &mut Motion, i: usize, scene: usize| {
+            m.upload(&frame(i, held_shot && i < 2, scene)).unwrap()
+        };
+        let f: Vec<GpuFrame> = (0..7).map(|i| up(&mut motion, i, 0)).collect();
+        // Whether the in-between of the pair is a itself, and the pair's own unexplained difference.
+        let built = |m: &mut Motion, a: &GpuFrame, b: &GpuFrame| {
+            let pair = m.analyze(a, b).unwrap();
+            assert_eq!(pair.stats.verdict(), PairVerdict::Motion, "{:?}", pair.stats);
+            let mid = m
+                .synth(&pair, a, b, a, b, 0.5, [0.0; 2], [0.0; 2], false)
+                .unwrap();
+            let hold = m.debug_hold(&pair).unwrap();
+            let own = hold[0] as f64 / 64.0 / hold[1].max(1) as f64;
+            (levels(&mid) == levels(a), own)
+        };
+        let (held, own) = built(&mut motion, &f[0], &f[1]);
+        println!("held_shot={held_shot} pair 0: held {held}, own {own:.2}");
+        assert_eq!(held, held_shot, "pair 0, own {own:.2}");
+        assert_eq!(own > 1.8, held_shot, "pair 0 own {own:.2}");
+        // Analysed, no picture built: a pair of the same shot.
+        let skipped = motion.analyze(&f[1], &f[2]).unwrap();
+        assert_ne!(skipped.stats.verdict(), PairVerdict::Cut, "{:?}", skipped.stats);
+        // The pair after it is clean on its own and follows the shot.
+        let (held, own) = built(&mut motion, &f[2], &f[3]);
+        println!("held_shot={held_shot} pair 2 (after a pair without picture): held {held}, own {own:.2}");
+        assert!(own < 1.8, "pair 2 own {own:.2}");
+        assert_eq!(held, held_shot, "pair 2 after a pair without picture, own {own:.2}");
+        // A repeated picture: the player keeps a and pairs it with the next distinct picture.
+        let again = up(&mut motion, 3, 0);
+        let repeat = motion.analyze(&f[3], &again).unwrap();
+        assert_eq!(repeat.stats.verdict(), PairVerdict::Duplicate, "{:?}", repeat.stats);
+        let (held, own) = built(&mut motion, &f[3], &f[4]);
+        println!("held_shot={held_shot} pair 3 (after a repeated picture): held {held}, own {own:.2}");
+        assert_eq!(held, held_shot, "pair 3 after a repeated picture, own {own:.2}");
+        // Built one after the other, as before.
+        let (held, own) = built(&mut motion, &f[4], &f[5]);
+        assert_eq!(held, held_shot, "pair 4, own {own:.2}");
+        // A cut, then two pairs without picture and a clean pan in the new shot: free.
+        let g: Vec<GpuFrame> = (0..4).map(|i| up(&mut motion, i, 1)).collect();
+        let cut = motion.analyze(&f[5], &g[0]).unwrap();
+        assert_eq!(cut.stats.verdict(), PairVerdict::Cut, "{:?}", cut.stats);
+        let (held, own) = built(&mut motion, &g[0], &g[1]);
+        println!("held_shot={held_shot} after the cut: held {held}, own {own:.2}");
+        assert!(!held, "the pair after a cut, own {own:.2}");
+        let skipped = motion.analyze(&g[1], &g[2]).unwrap();
+        assert_ne!(skipped.stats.verdict(), PairVerdict::Cut, "{:?}", skipped.stats);
+        let (held, own) = built(&mut motion, &g[2], &g[3]);
+        assert!(!held, "the new shot's later pair, own {own:.2}");
+    }
+}
+
+/// Mean |got - want| in 8-bit levels over the pixels `pick` selects, and how many it selected.
+fn mean_error(
+    got: &[f32],
+    w: usize,
+    h: usize,
+    want: &dyn Fn(usize, usize) -> f32,
+    pick: &dyn Fn(usize, usize) -> bool,
+) -> (f32, usize) {
+    let (mut sum, mut n) = (0.0f64, 0usize);
+    for y in 0..h {
+        for x in 0..w {
+            if pick(x, y) {
+                sum += (got[y * w + x] - want(x, y)).abs() as f64;
+                n += 1;
+            }
+        }
+    }
+    ((sum / n.max(1) as f64) as f32, n)
+}
+
+/// T1: thin strokes fixed on screen (a caption: bars 3 px wide, a frame 2 px thick) over a panning
+/// background stay as drawn, the background far from them lands on its middle position, and the
+/// background between them stays with them, as the first picture drew it (the smooth warp of plan
+/// 2026-12-05 carries nothing that close to what is fixed; before it, that background was carried
+/// to its middle position through the gaps).
+#[test]
+#[ignore = "flow accelerator; run under the GPU guard"]
+fn fixed_thin_strokes_stay_over_a_pan() {
+    let ctx = Arc::new(DeviceContext::headless().unwrap());
+    let (w, h) = (1280usize, 720usize);
+    const STEP: f64 = 7.0;
+    let stroke = |x: usize, y: usize| {
+        let inside = (400..800).contains(&x) && (300..420).contains(&y);
+        let frame = inside && !((402..798).contains(&x) && (302..418).contains(&y));
+        let bars = (420..780).contains(&x) && (330..390).contains(&y) && (x - 420) % 12 < 3;
+        let line = (420..780).contains(&x) && (400..402).contains(&y);
+        frame || bars || line
+    };
+    let ground = |x: f64, y: f64| 0.6 * smooth_noise(x, y) + 0.4 * waves(x * 0.5, y) * 0.8;
+    for ten in [false, true] {
+        let mut motion = Motion::new(&ctx, w as u32, h as u32, 41_708_333).unwrap();
+        motion.set_hold_above(1.8);
+        let frame = |i: usize| {
+            picture(
+                w,
+                h,
+                ten,
+                i as i64,
+                &|x, y| {
+                    if stroke(x, y) {
+                        235.0
+                    } else {
+                        ground(x as f64 - STEP * i as f64, y as f64)
+                    }
+                },
+                &|_, _, _| 128.0,
+            )
+        };
+        let a = motion.upload(&frame(0)).unwrap();
+        let b = motion.upload(&frame(1)).unwrap();
+        let pair = motion.analyze(&a, &b).unwrap();
+        assert!(
+            (pair.stats.global[0] - STEP as f32).abs() < 0.5,
+            "camera {:?}",
+            pair.stats.global
+        );
+        let f = motion
+            .synth(&pair, &a, &b, &a, &b, 0.5, [0.0; 2], [0.0; 2], false)
+            .unwrap();
+        let got = &levels(&f)[0];
+        let (on, n) = mean_error(got, w, h, &|_, _| 235.0, &stroke);
+        let torn = (0..w * h)
+            .filter(|&i| stroke(i % w, i / w) && (got[i] - 235.0).abs() > 16.0)
+            .count();
+        let middle = |x: usize, y: usize| ground(x as f64 - STEP * 0.5, y as f64);
+        let drawn = |x: usize, y: usize| ground(x as f64, y as f64);
+        let (around, _) = mean_error(got, w, h, &drawn, &|x, y| {
+            (420..780).contains(&x) && (330..390).contains(&y) && !stroke(x, y)
+        });
+        let (far, _) = mean_error(got, w, h, &middle, &|x, y| {
+            (40..w - 40).contains(&x)
+                && (40..h - 40).contains(&y)
+                && !((360..840).contains(&x) && (260..460).contains(&y))
+        });
+        println!(
+            "ten={ten} strokes {on:.2} ({torn} of {n} torn), background around {around:.2}, far {far:.2}"
+        );
+        assert!(
+            far <= 1.0,
+            "ten={ten}: background not at the middle position: {far}"
+        );
+        assert!(
+            on <= 1.0 && torn * 200 <= n,
+            "ten={ten}: strokes {on}, {torn} of {n} torn"
+        );
+        assert!(
+            around <= 0.5,
+            "ten={ten}: background between the strokes moved: {around}"
+        );
+    }
+}
+
+/// T2: an opaque object fixed on screen while the background pans 17 px (the camera follows it):
+/// the background far from it travels and the object stays as the first picture drew it, outline
+/// included. Around it the background is bent, not filled from the second picture (the smooth warp
+/// of plan 2026-12-05; `check_smooth_warp` covers the bend), so the old outline band is gone.
+#[test]
+#[ignore = "flow accelerator; run under the GPU guard"]
+fn a_followed_object_keeps_a_clean_outline() {
+    let ctx = Arc::new(DeviceContext::headless().unwrap());
+    let (w, h) = (1280usize, 720usize);
+    const STEP: f64 = 17.0;
+    let object = |x: usize, y: usize| (500..740).contains(&x) && (200..500).contains(&y);
+    // The bend reaches a ramp of 2.8 steps past the object and past where it stood a step ago.
+    let near = |x: usize, y: usize| (420..810).contains(&x) && (130..570).contains(&y);
+    for ten in [false, true] {
+        let mut motion = Motion::new(&ctx, w as u32, h as u32, 41_708_333).unwrap();
+        motion.set_hold_above(1.8);
+        let frame = |i: usize| {
+            picture(
+                w,
+                h,
+                ten,
+                i as i64,
+                &|x, y| {
+                    if object(x, y) {
+                        waves(x as f64 * 2.0, y as f64 * 2.0)
+                    } else {
+                        smooth_noise(x as f64 - STEP * i as f64, y as f64)
+                    }
+                },
+                &|_, _, _| 128.0,
+            )
+        };
+        let a = motion.upload(&frame(0)).unwrap();
+        let b = motion.upload(&frame(1)).unwrap();
+        let pair = motion.analyze(&a, &b).unwrap();
+        assert!(
+            (pair.stats.global[0] - STEP as f32).abs() < 0.5,
+            "camera {:?}",
+            pair.stats.global
+        );
+        let f = motion
+            .synth(&pair, &a, &b, &a, &b, 0.5, [0.0; 2], [0.0; 2], false)
+            .unwrap();
+        let got = &levels(&f)[0];
+        let middle = |x: usize, y: usize| {
+            if object(x, y) {
+                waves(x as f64 * 2.0, y as f64 * 2.0)
+            } else {
+                smooth_noise(x as f64 - STEP * 0.5, y as f64)
+            }
+        };
+        let (ground, _) = mean_error(got, w, h, &middle, &|x, y| {
+            (40..w - 40).contains(&x) && (40..h - 40).contains(&y) && !near(x, y)
+        });
+        let (inside, n) = mean_error(got, w, h, &middle, &object);
+        let moved = (0..w * h)
+            .filter(|&i| object(i % w, i / w) && (got[i] - middle(i % w, i / w)).abs() > 16.0)
+            .count();
+        println!("ten={ten} background {ground:.2}, object {inside:.2} ({moved} of {n} moved)");
+        assert!(
+            ground <= 1.5,
+            "ten={ten}: background not at the middle position: {ground}"
+        );
+        assert!(
+            inside <= 1.0 && moved * 200 <= n,
+            "ten={ten}: object {inside}, {moved} of {n} moved"
+        );
+    }
+}
+
+/// The camera-only picture at instant `t` of a background that pans `step` px a picture, with a
+/// soft-edged textured disc fixed on screen at `disc` (its centre's column) when given (plan
+/// 2026-12-05, the owner's vote of 06/12): frame a, bent by one smooth displacement field that is
+/// zero on the disc and the whole camera step far from it. Where that would bring frame a from
+/// outside the picture (the side the pan enters by), frame b gives the same scene point, so the
+/// picture is whole to its edge.
+/// Chroma carries the background's position as a phase (sine in one plane, cosine in the other)
+/// that pans with it, so the displacement of every chroma pixel is read back from the picture. The
+/// disc has a phase of its own that stays: no place of it looks like itself a camera step on.
+/// With a path correction `shift` only the displacement is checked: far from the disc it is whole,
+/// and it never folds.
+fn check_smooth_warp(step: f64, disc: Option<f64>, t: f32, shift: f32) {
+    use std::f64::consts::TAU;
+    const PERIOD: f64 = 40.0;
+    let ctx = Arc::new(DeviceContext::headless().unwrap());
+    let (w, h) = (1280usize, 720usize);
+    let (cw, ch) = (w / 2, h / 2);
+    // Signed distance to the disc's outer edge (its 2 px soft edge included), centre at `cx`.
+    let outside = |cx: f64, x: f64, y: f64| (x - cx).hypot(y - 360.0) - 111.0;
+    let cover = |x: f64, y: f64| {
+        disc.map_or(0.0, |cx| (-outside(cx, x, y) / 2.0).clamp(0.0, 1.0))
+    };
+    let texture = |x: f64, y: f64| {
+        128.0 + 50.0 * (x * TAU * 3.0 / 34.0).sin() + 25.0 * (y * TAU / 9.0).sin()
+    };
+    let mut motion = Motion::new(&ctx, w as u32, h as u32, 41_708_333).unwrap();
+    motion.set_hold_above(1.8);
+    let frame = |i: usize| {
+        picture(
+            w,
+            h,
+            true,
+            i as i64,
+            &|x, y| {
+                let (x, y) = (x as f64, y as f64);
+                let ground = smooth_noise(x - step * i as f64, y) as f64;
+                (ground + cover(x, y) * (texture(x, y) - ground)) as f32
+            },
+            &|p, x, y| {
+                let wave = |phase: f64| if p == 1 { phase.sin() } else { phase.cos() };
+                let ground = wave(TAU * (x as f64 - step * 0.5 * i as f64) / PERIOD);
+                let fixed = wave(TAU * x as f64 / 16.0);
+                let on = cover(x as f64 * 2.0 + 1.0, y as f64 * 2.0 + 1.0);
+                (128.0 + 80.0 * (ground + on * (fixed - ground))) as f32
+            },
+        )
+    };
+    let a = motion.upload(&frame(0)).unwrap();
+    let b = motion.upload(&frame(1)).unwrap();
+    let pair = motion.analyze(&a, &b).unwrap();
+    let g = pair.stats.global;
+    assert!(
+        (g[0] - step as f32).abs() < 0.5 && g[1].abs() < 0.3,
+        "camera {g:?}"
+    );
+    let f = motion
+        .synth(&pair, &a, &b, &a, &b, t, [shift, 0.0], [0.0; 2], false)
+        .unwrap();
+    let (src, next, got) = (levels(&a), levels(&b), levels(&f));
+    let carried = t * g[0] + shift;
+    let name = format!("step {step} disc {disc:?} t {t} shift {shift}");
+    let ramp = (2.8 * step).clamp(8.0, 128.0);
+    let reach = ramp + 3.0 + 6.0;
+    // Far from the disc and from the place the camera brings it from; the picture's own edges
+    // are far too (8 px off the three sides the pan does not enter by). A path correction carries
+    // the picture past what frame b has, and beside a disc by the entering edge what would enter
+    // is behind the disc in b: there the strip is a's edge pixel, no displacement to read.
+    let by_edge = disc.is_some_and(|cx| cx - 111.0 < reach);
+    let void = f64::from(if by_edge { carried } else { carried - g[0] }).max(0.0) + 4.0;
+    let far = |x: f64, y: f64| {
+        disc.is_none_or(|cx| outside(cx, x, y).min(outside(cx - step, x, y)) > reach)
+            && (shift == 0.0 || x > void)
+            && x < w as f64 - 8.0
+            && (8.0..h as f64 - 8.0).contains(&y)
+    };
+
+    if shift == 0.0 {
+        // 1. The disc, soft edge included, is frame a to the bit.
+        let mut changed = 0usize;
+        for y in 0..h {
+            for x in 0..w {
+                let on = cover(x as f64 + 0.5, y as f64 + 0.5) > 0.0;
+                changed += usize::from(on && got[0][y * w + x] != src[0][y * w + x]);
+            }
+        }
+        for y in 0..ch {
+            for x in 0..cw {
+                let on = cover(x as f64 * 2.0 + 1.0, y as f64 * 2.0 + 1.0) > 0.0;
+                let i = y * cw + x;
+                changed += usize::from(on && (got[1][i] != src[1][i] || got[2][i] != src[2][i]));
+            }
+        }
+        assert_eq!(changed, 0, "{name}: samples of the fixed disc differ from frame a");
+
+        // 2. Far from the disc the picture is the true in-between, up to the edge the pan enters
+        // by: frame a carried by the camera, and frame b carried back where a has nothing.
+        let want = cpu_shift(&src[0], w, h, [-carried, -t * g[1]]);
+        let enter = cpu_shift(&next[0], w, h, [g[0] - carried, (1.0 - t) * g[1]]);
+        let (mut worst, mut n) = (0.0f32, 0usize);
+        for y in 0..h {
+            for x in 0..w {
+                if far(x as f64 + 0.5, y as f64 + 0.5) {
+                    let i = y * w + x;
+                    let v = if x as f32 + 0.5 < carried { enter[i] } else { want[i] };
+                    worst = worst.max((got[0][i] - v).abs());
+                    n += 1;
+                }
+            }
+        }
+        assert!(n > w * h / 3, "{name}: {n} far pixels");
+        assert!(worst <= 0.5, "{name}: far background off the camera's path by {worst}");
+
+        // 3. No pixel leaves the range frame a has along its path (a row of slack each way) or,
+        // beside the entering edge, the range frame b's background has where the path comes from.
+        let back = carried.abs().ceil() as usize + 2;
+        let ahead = (g[0] - carried).floor() as usize;
+        let mut row = vec![(0.0f32, 0.0f32); w * h];
+        let mut row_b = vec![(f32::MAX, f32::MIN); w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let line = &src[0][y * w + x.saturating_sub(back)..=y * w + (x + 1).min(w - 1)];
+                row[y * w + x] = line
+                    .iter()
+                    .fold((f32::MAX, f32::MIN), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+                if x <= back {
+                    // b is read a step on from where a would be: up to a whole step from x.
+                    for k in (x + ahead).saturating_sub(2)..=x + g[0].ceil() as usize + 2 {
+                        if cover(k as f64 + 0.5, y as f64 + 0.5) == 0.0 {
+                            let (lo, hi) = row_b[y * w + x];
+                            let v = next[0][y * w + k];
+                            row_b[y * w + x] = (lo.min(v), hi.max(v));
+                        }
+                    }
+                }
+            }
+        }
+        let mut invented = 0usize;
+        for y in 0..h {
+            for x in 0..w {
+                let within = |rows: &[(f32, f32)], v: f32| {
+                    let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+                    for r in y.saturating_sub(1)..=(y + 1).min(h - 1) {
+                        lo = lo.min(rows[r * w + x].0);
+                        hi = hi.max(rows[r * w + x].1);
+                    }
+                    lo <= v && v <= hi
+                };
+                let v = got[0][y * w + x];
+                invented += usize::from(!within(&row, v) && !within(&row_b, v));
+            }
+        }
+        assert_eq!(invented, 0, "{name}: pixels outside what the pair has along their path");
+    }
+
+    // 4. The displacement, read from the chroma phase (none on the disc: it is frame a), is
+    // continuous, never folds, and far from the disc is the whole step, at the entering edge as
+    // in the middle of the picture.
+    let moved: Vec<f64> = (0..cw * ch)
+        .map(|i| {
+            if cover((i % cw) as f64 * 2.0 + 1.0, (i / cw) as f64 * 2.0 + 1.0) > 0.0 {
+                return 0.0;
+            }
+            let phase = (got[1][i] as f64 - 128.0).atan2(got[2][i] as f64 - 128.0);
+            let from = phase / TAU * PERIOD;
+            let d = ((i % cw) as f64 - from).rem_euclid(PERIOD);
+            2.0 * if d > PERIOD / 2.0 { d - PERIOD } else { d }
+        })
+        .collect();
+    let (mut stretch, mut off_range, mut off_far, mut edge) = (0.0f64, 0usize, 0usize, 0.0f64);
+    for y in 0..ch - 1 {
+        for x in 0..cw - 1 {
+            let d = moved[y * cw + x];
+            off_range += usize::from(d < -0.15 || d > carried as f64 + 0.15);
+            if far(x as f64 * 2.0 + 1.0, y as f64 * 2.0 + 1.0) {
+                off_far += usize::from((d - carried as f64).abs() > 0.15);
+                if x == 0 {
+                    edge = edge.max((d - carried as f64).abs());
+                }
+            }
+            if (shift != 0.0 || by_edge) && (x as f64 * 2.0 + 1.0) < void {
+                continue;
+            }
+            let across = (moved[y * cw + x + 1] - d) / 2.0;
+            let down = (moved[(y + 1) * cw + x] - d) / 2.0;
+            stretch = stretch.max(across.hypot(down));
+        }
+    }
+    println!("{name}: camera {g:?}, peak stretch {stretch:.3}, edge off by {edge:.3}");
+    if shift == 0.0 {
+        assert_eq!(off_range, 0, "{name}: displacement outside 0..{carried}");
+    }
+    assert_eq!(off_far, 0, "{name}: far background not carried {carried} px");
+    // The voted ramp peaks at 0.27 at the middle instant; a fold is 1.
+    let limit = if shift == 0.0 { 0.7 * t as f64 } else { 1.0 };
+    assert!(stretch < limit, "{name}: peak stretch {stretch}");
+}
+
+/// The screen-fixed disc of the robot scene's size of step: 17 px a picture.
+#[test]
+#[ignore = "flow accelerator; run under the GPU guard"]
+fn a_fixed_shape_bends_the_pan_smoothly_around_it() {
+    check_smooth_warp(17.0, Some(640.0), 0.5, 0.0);
+}
+
+/// The same with a small camera step, 3 px a picture.
+#[test]
+#[ignore = "flow accelerator; run under the GPU guard"]
+fn a_fixed_shape_bends_a_slow_pan_smoothly_around_it() {
+    check_smooth_warp(3.0, Some(640.0), 0.5, 0.0);
+}
+
+/// A pan with nothing fixed is the true in-between up to the edge it enters by, early and late in
+/// the pair: that strip must not wait on frame a and jump at the next picture.
+#[test]
+#[ignore = "flow accelerator; run under the GPU guard"]
+fn a_pan_is_whole_up_to_the_edge_it_enters_by() {
+    for step in [17.0, 3.0] {
+        for t in [0.5, 0.9] {
+            check_smooth_warp(step, None, t, 0.0);
+        }
+    }
+}
+
+/// A fixed disc 9 px from the edge the pan enters by, nearer than one camera step: it stays frame a
+/// to the bit and frame b brings none of it into the strip beside it.
+#[test]
+#[ignore = "flow accelerator; run under the GPU guard"]
+fn a_fixed_shape_by_the_entering_edge_stays_as_drawn() {
+    check_smooth_warp(17.0, Some(120.0), 0.5, 0.0);
+    check_smooth_warp(17.0, Some(120.0), 0.9, 0.0);
+}
+
+/// A 1 px step on the ramp's shortest length with a 4 px path correction does not fold.
+#[test]
+#[ignore = "flow accelerator; run under the GPU guard"]
+fn a_path_correction_over_a_tiny_step_does_not_fold() {
+    check_smooth_warp(1.0, Some(640.0), 0.5, 4.0);
+}
+
+/// What the camera-only picture costs at 1080p on a warm card: a 25 px pan (the robot scene's 17 px
+/// at 720p) around a fixed textured disc. The first picture of a pair classifies it; the second
+/// only samples. Prints, asserts no ceiling.
+#[test]
+#[ignore = "flow accelerator; run under the GPU guard"]
+fn camera_synth_cost_at_1080p() {
+    let ctx = Arc::new(DeviceContext::headless().unwrap());
+    let (w, h) = (1920usize, 1080usize);
+    let mut motion = Motion::new(&ctx, w as u32, h as u32, 41_708_333).unwrap();
+    motion.set_hold_above(1.8);
+    let frames: Vec<GpuFrame> = (0..4usize)
+        .map(|i| {
+            let f = picture(
+                w,
+                h,
+                true,
+                i as i64,
+                &|x, y| {
+                    let (x, y) = (x as f64, y as f64);
+                    if (x - 960.0).hypot(y - 540.0) < 165.0 {
+                        waves(x * 2.0, y * 2.0)
+                    } else {
+                        smooth_noise(x - 25.0 * i as f64, y)
+                    }
+                },
+                &|_, _, _| 128.0,
+            );
+            motion.upload(&f).unwrap()
+        })
+        .collect();
+    let (mut first, mut second) = (Vec::new(), Vec::new());
+    for round in 0..60usize {
+        let k = round % 3;
+        let pair = motion.analyze(&frames[k], &frames[k + 1]).unwrap();
+        for (alpha, times) in [(0.4f32, &mut first), (0.8, &mut second)] {
+            let t = std::time::Instant::now();
+            let f = motion
+                .synth(
+                    &pair,
+                    &frames[k],
+                    &frames[k + 1],
+                    &frames[k],
+                    &frames[k + 1],
+                    alpha,
+                    [0.0; 2],
+                    [0.0; 2],
+                    false,
+                )
+                .unwrap();
+            wait(&ctx, &f);
+            times.push(t.elapsed().as_secs_f64() * 1e3);
+            if round == 0 {
+                assert_ne!(digest(&f), digest(&frames[k]), "the pair is held");
+            }
+        }
+    }
+    for (name, times) in [("with classification", &mut first), ("sampling only", &mut second)] {
+        let times = &mut times[3..];
+        times.sort_by(f64::total_cmp);
+        println!(
+            "camera picture 1080p, {name}: p10 {:.2} ms, median {:.2} ms, worst {:.2} ms",
+            times[times.len() / 10],
+            times[times.len() / 2],
+            times[times.len() - 1]
+        );
     }
 }
 
@@ -1774,7 +2346,8 @@ fn cpu_blend(c: &[f32], w: usize, h: usize, neighbours: &[(Vec<f32>, f32)]) -> V
 #[test]
 #[ignore = "Vulkan device; run under the GPU guard"]
 fn blend_matches_the_cpu_reference_on_a_real_pan() {
-    let dir = Path::new("/home/pedro/dev/worktrees/rpv-ritmo/target/motion-f3");
+    // Written by `f3_pan_renders` with RPV_F3_ALL=1, its output saved as `sweep.log`.
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/motion-f3");
     let log = std::fs::read_to_string(dir.join("sweep.log")).unwrap();
     // Pair a-b: its tag and the camera motion a -> b.
     let pair = |a: u32| -> (String, [f32; 2]) {
@@ -2400,13 +2973,14 @@ fn synth_canvas_camera_matches_direct_lanczos_and_letterbox() {
         };
 
         let cases = [
-            // (hold_above, alpha, shift, shift_at_a, origin, output)
-            (0.0f32, 0.35f32, [0.27f32, -0.41f32], [0.0f32, 0.0], [9u32, 7u32], [312u32, 185u32]),
-            (0.0, 0.65, [-0.18, 0.44], [0.0, 0.0], [9, 7], [312, 185]),
-            (0.0001, 0.4, [0.0, 0.0], [0.33, -0.19], [9, 7], [312, 185]),
-            (0.0, 0.0, [2.0, -1.0], [0.0, 0.0], [5, 10], [320, 180]),
+            // (hold_above, alpha, shift, shift_at_a, origin, output, b's own picture is there)
+            (0.0f32, 0.35f32, [0.27f32, -0.41f32], [0.0f32, 0.0], [9u32, 7u32], [312u32, 185u32], true),
+            (0.0, 0.65, [-0.18, 0.44], [0.0, 0.0], [9, 7], [312, 185], true),
+            (0.0001, 0.4, [0.0, 0.0], [0.33, -0.19], [9, 7], [312, 185], true),
+            (0.0, 0.0, [2.0, -1.0], [0.0, 0.0], [5, 10], [320, 180], true),
+            (0.0, 0.35, [0.27, -0.41], [0.0, 0.0], [9, 7], [312, 185], false),
         ];
-        for (idx, &(hold_above, alpha, shift, shift_at_a, origin, output)) in cases.iter().enumerate() {
+        for (idx, &(hold_above, alpha, shift, shift_at_a, origin, output, own_b)) in cases.iter().enumerate() {
             motion.set_hold_above(hold_above);
             d.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()).unwrap();
             d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default()).unwrap();
@@ -2420,7 +2994,7 @@ fn synth_canvas_camera_matches_direct_lanczos_and_letterbox() {
                     &b,
                     CanvasTarget {
                         a_view: view_a,
-                        b_view: view_b,
+                        b_view: if own_b { view_b } else { view_a },
                         dst_image: img_dst,
                         dst_view: view_dst,
                         canvas: [cw, ch],
@@ -2496,41 +3070,44 @@ fn synth_canvas_camera_matches_direct_lanczos_and_letterbox() {
 
             let to_out = [output[0] as f32 / src_w as f32, output[1] as f32 / src_h as f32];
             let held = hold_above > 0.0 && alpha > 0.0;
-            let near_b = !held && alpha > 0.5;
-            let src = if near_b { &pixels_b } else { &pixels_a };
-            let delta = if held {
-                [-shift_at_a[0] * to_out[0], -shift_at_a[1] * to_out[1]]
+            // Frame a, whatever the instant (the smooth warp of plan 2026-12-05): nothing is fixed
+            // in this pan, so every pixel is carried whole. Where that leaves frame a (the side the
+            // picture enters by), b's own picture one camera step on, when it is there; else and
+            // where b has nothing either, a's edge.
+            let g = pair.stats.global;
+            let carried = if held {
+                shift_at_a
             } else {
-                let g = pair.stats.global;
-                let carried = if near_b {
-                    [(1.0 - alpha) * g[0], (1.0 - alpha) * g[1]]
-                } else {
-                    [-alpha * g[0], -alpha * g[1]]
-                };
-                [
-                    (carried[0] - shift[0]) * to_out[0],
-                    (carried[1] - shift[1]) * to_out[1],
-                ]
+                [alpha * g[0] + shift[0], alpha * g[1] + shift[1]]
             };
-
-            let mut worst = 0.0f32;
+            let delta = [-carried[0] * to_out[0], -carried[1] * to_out[1]];
+            let (mut worst, mut entered) = (0.0f32, 0usize);
             for y in 0..ch as i32 {
                 for x in 0..cw as i32 {
-                    let g = got[y as usize * cw as usize + x as usize];
+                    let g_px = got[y as usize * cw as usize + x as usize];
                     let lx = x - origin[0] as i32;
                     let ly = y - origin[1] as i32;
                     if lx < 0 || ly < 0 || lx >= output[0] as i32 || ly >= output[1] as i32 {
-                        assert_eq!(g, [0.0, 0.0, 0.0, 1.0], "case {idx} letterbox at ({x},{y})");
+                        assert_eq!(g_px, [0.0, 0.0, 0.0, 1.0], "case {idx} letterbox at ({x},{y})");
                     } else {
-                        let exp = sample_cpu(src, origin, output, lx, ly, delta[0], delta[1]);
+                        let q = [lx as f32 + 0.5 + delta[0], ly as f32 + 0.5 + delta[1]];
+                        let out = (0..2).any(|k| q[k] < 0.0 || q[k] > output[k] as f32);
+                        let exp = if out && own_b && !held {
+                            entered += 1;
+                            let far = [delta[0] + g[0] * to_out[0], delta[1] + g[1] * to_out[1]];
+                            sample_cpu(&pixels_b, origin, output, lx, ly, far[0], far[1])
+                        } else {
+                            sample_cpu(&pixels_a, origin, output, lx, ly, delta[0], delta[1])
+                        };
                         for c in 0..3 {
-                            worst = worst.max((g[c] - exp[c]).abs());
+                            worst = worst.max((g_px[c] - exp[c]).abs());
                         }
                     }
                 }
             }
             assert!(worst <= 1e-4, "case {idx}: worst diff {worst}");
-            println!("synth_canvas case {idx}: worst float diff {worst:.2e}");
+            assert_eq!(entered > 0, own_b && !held, "case {idx}: {entered} pixels from b");
+            println!("synth_canvas case {idx}: worst float diff {worst:.2e}, {entered} from b");
         }
 
         for (img, mem, view) in [
@@ -2596,3 +3173,125 @@ fn pair_diff_classifies_duplicate_pan_and_cut_without_nvof() {
     assert!(cut.stats.diff_mean > 32.7, "{:?}", cut.stats);
 }
 
+/// Bench aid (no assertion on the pictures): the camera-mode in-between of picture pairs read from
+/// files, as the player builds it (`local = false`, the process's hold level, so `RPV_CAMERA_HOLD`
+/// works for A/B). `RPV_CAMERA_PAIRS` names a TSV with one pair per line: width, height, a, b, out;
+/// a and b are raw `yuv420p10le` pictures, `out` receives the in-between in the same layout. An
+/// `out` of `-` is a pair the player analyses and builds no picture for: analysed only, no row.
+/// `RPV_CAMERA_RESULT` receives one TSV row per built pair: out, camera x and y, consistent, camera
+/// share, diff_mean, diff_max, verdict, whether the in-between equals a sample for sample, the
+/// analysis and synthesis times in ms (submission to completion, the first pair includes warm-up),
+/// the pair's own unexplained difference (8-bit levels, what the hold compares with its limit) and
+/// whether its shot was already held before it.
+/// `RPV_CAMERA_ALPHA` chooses the instant (default 0.5). Without `RPV_CAMERA_PAIRS` it does nothing.
+#[test]
+#[ignore = "flow accelerator and pictures from files; run under the GPU guard"]
+fn camera_pairs_from_files() {
+    use rpv_core::{PixelFormat, Plane, VideoFrame, VideoFrameParts};
+    use std::fmt::Write as _;
+    let Some(list) = std::env::var_os("RPV_CAMERA_PAIRS") else {
+        return;
+    };
+    let result = std::env::var_os("RPV_CAMERA_RESULT").expect("RPV_CAMERA_RESULT");
+    let alpha = std::env::var("RPV_CAMERA_ALPHA")
+        .ok()
+        .and_then(|v| v.parse::<f32>().ok())
+        .unwrap_or(0.5);
+    let list = std::fs::read_to_string(list).unwrap();
+    let ctx = Arc::new(DeviceContext::headless().unwrap());
+    let mut engine: Option<((usize, usize), Motion)> = None;
+    let mut rows = String::new();
+    // The second picture of the pair before, so consecutive pairs are one shot to the engine.
+    let mut last: Option<(String, GpuFrame)> = None;
+    for (n, line) in list.lines().filter(|l| !l.trim().is_empty()).enumerate() {
+        let f: Vec<&str> = line.split('\t').collect();
+        assert_eq!(f.len(), 5, "line {n}: width, height, a, b, out");
+        let (w, h): (usize, usize) = (f[0].parse().unwrap(), f[1].parse().unwrap());
+        if engine.as_ref().is_none_or(|(size, _)| *size != (w, h)) {
+            last = None;
+            drop(engine.take()); // one engine at a time on the card
+            let mut m = Motion::new(&ctx, w as u32, h as u32, 41_708_333).unwrap();
+            m.prepare(true, None).unwrap();
+            engine = Some(((w, h), m));
+        }
+        let motion = &mut engine.as_mut().unwrap().1;
+        let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+        let load = |path: &str, pts: i64| {
+            let bytes = std::fs::read(path).unwrap();
+            assert_eq!(bytes.len(), (w * h + 2 * cw * ch) * 2, "{path}");
+            let (y, uv) = bytes.split_at(w * h * 2);
+            let (u, v) = uv.split_at(cw * ch * 2);
+            let plane = |stride: usize, data: &[u8]| Plane {
+                stride,
+                data: data.to_vec(),
+            };
+            VideoFrame::new(VideoFrameParts {
+                pts,
+                width: w as u32,
+                height: h as u32,
+                format: PixelFormat::Yuv420p10,
+                color: rpv_core::ColorInfo {
+                    matrix: 1,
+                    primaries: 1,
+                    transfer: 1,
+                    full_range: false,
+                },
+                planes: vec![plane(w * 2, y), plane(cw * 2, u), plane(cw * 2, v)],
+            })
+        };
+        // The visible samples, plane after plane, without row padding.
+        let tight = |f: &GpuFrame| {
+            let v = f.download();
+            let mut out = Vec::with_capacity((w * h + 2 * cw * ch) * 2);
+            for (k, p) in v.planes.iter().enumerate() {
+                let (pw, ph) = if k == 0 { (w, h) } else { (cw, ch) };
+                for y in 0..ph {
+                    out.extend_from_slice(&p.data[y * p.stride..y * p.stride + pw * 2]);
+                }
+            }
+            out
+        };
+        let a = match last.take() {
+            Some((name, frame)) if name == f[2] => frame,
+            _ => motion.upload(&load(f[2], 2 * n as i64)).unwrap(),
+        };
+        let b = motion.upload(&load(f[3], 2 * n as i64 + 1)).unwrap();
+        wait(&ctx, &a);
+        wait(&ctx, &b);
+        let t = std::time::Instant::now();
+        let pair = motion.analyze(&a, &b).unwrap();
+        let analysis = t.elapsed().as_secs_f64() * 1e3;
+        if f[4] == "-" {
+            last = Some((f[3].to_string(), b));
+            continue;
+        }
+        let t = std::time::Instant::now();
+        let mid = motion
+            .synth(&pair, &a, &b, &a, &b, alpha, [0.0; 2], [0.0; 2], false)
+            .unwrap();
+        wait(&ctx, &mid);
+        let synthesis = t.elapsed().as_secs_f64() * 1e3;
+        let picture = tight(&mid);
+        let s = pair.stats;
+        let hold = motion.debug_hold(&pair).unwrap();
+        let unexplained = hold[0] as f64 / 64.0 / hold[1].max(1) as f64;
+        writeln!(
+            rows,
+            "{}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{:?}\t{}\t{analysis:.3}\t{synthesis:.3}\t{unexplained:.3}\t{}",
+            f[4],
+            s.global[0],
+            s.global[1],
+            s.consistent,
+            s.camera,
+            s.diff_mean,
+            s.diff_max,
+            s.verdict(),
+            u8::from(picture == tight(&a)),
+            hold[2],
+        )
+        .unwrap();
+        std::fs::write(f[4], picture).unwrap();
+        last = Some((f[3].to_string(), b));
+    }
+    std::fs::write(result, rows).unwrap();
+}

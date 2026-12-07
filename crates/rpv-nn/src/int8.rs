@@ -6,11 +6,15 @@ use crate::{Activation, ConvRole, Model, Op, Operand, Result, Skip, inv, variant
 /// the ones of a first convolution (a line with `f`).
 const SHAPES: &str = include_str!("../variants.txt");
 
-/// `(shape, split, px, tile)` of every line: `s2` is stride 2, `xN` the split-output form (0: not split), `pN` the
-/// output pixels per invocation (1 without it), `l` their input tile in workgroup memory.
-fn lines(float_input: bool) -> impl Iterator<Item = ([u32; 4], u32, u32, bool)> {
-    SHAPES
-        .lines()
+/// `(shape, split, px, tile)` of every line a model reads: `s2` is stride 2, `xN` the split-output form (0: not
+/// split), `pN` the output pixels per invocation (1 without it), `l` their input tile in workgroup memory. A line
+/// with `n` is read only by a model that is not a bundle part, and before the shared lines: a restoration
+/// network's shape never changes what a bundle part (RIFE) runs, and the reverse.
+fn lines(float_input: bool, bundle: bool) -> impl Iterator<Item = ([u32; 4], u32, u32, bool)> {
+    let own = |l: &&str| l.split_whitespace().any(|w| w == "n");
+    let standalone = SHAPES.lines().filter(move |l| !bundle && own(l));
+    standalone
+        .chain(SHAPES.lines().filter(move |l| !own(l)))
         .filter(move |l| l.split_whitespace().any(|w| w == "f") == float_input)
         .filter(|l| !l.trim().is_empty())
         .map(|l| {
@@ -29,29 +33,34 @@ fn lines(float_input: bool) -> impl Iterator<Item = ([u32; 4], u32, u32, bool)> 
         })
 }
 
-pub(crate) fn shapes() -> impl Iterator<Item = [u32; 4]> {
-    lines(false).map(|(s, ..)| s)
+pub(crate) fn shapes(bundle: bool) -> impl Iterator<Item = [u32; 4]> {
+    lines(false, bundle).map(|(s, ..)| s)
 }
 
 /// The split of the variant of `shape` (the first line that lists it).
-fn split_of(shape: [u32; 4], fin: bool) -> u32 {
-    lines(fin).find(|(s, ..)| *s == shape).map_or(0, |(_, x, ..)| x)
+fn split_of(shape: [u32; 4], fin: bool, bundle: bool) -> u32 {
+    lines(fin, bundle).find(|(s, ..)| *s == shape).map_or(0, |(_, x, ..)| x)
 }
 
 /// Whether the variant of `shape` reads its input tile from workgroup memory (the first line that lists it).
-fn tile_of(shape: [u32; 4], fin: bool) -> bool {
-    lines(fin).find(|(s, ..)| *s == shape).is_some_and(|(.., t)| t)
+fn tile_of(shape: [u32; 4], fin: bool, bundle: bool) -> bool {
+    lines(fin, bundle).find(|(s, ..)| *s == shape).is_some_and(|(.., t)| t)
 }
 
 /// The output pixels per invocation of the variant of `shape` (the first line that lists it).
-fn px_of(shape: [u32; 4], fin: bool) -> u32 {
-    lines(fin).find(|(s, ..)| *s == shape).map_or(1, |(_, _, p, _)| p)
+fn px_of(shape: [u32; 4], fin: bool, bundle: bool) -> u32 {
+    lines(fin, bundle).find(|(s, ..)| *s == shape).map_or(1, |(_, _, p, _)| p)
 }
 
-/// Whether a variant exists for the shape with this epilogue (every output form of it is compiled together).
-fn has_variant(shape: [u32; 4], fin: bool, epi: Epi) -> bool {
+/// Whether the variant of `shape` this model reads (its first line) has this epilogue (every output form of it is
+/// compiled together).
+fn has_variant(shape: [u32; 4], fin: bool, epi: Epi, bundle: bool) -> bool {
+    let (split, px, tile) = (split_of(shape, fin, bundle), px_of(shape, fin, bundle), tile_of(shape, fin, bundle));
     crate::exec::VARIANTS.iter().any(|(k, _)| {
-        [k.cin, k.cout, k.k, k.stride] == shape && k.fin == fin && k.epi == epi
+        [k.cin, k.cout, k.k, k.stride] == shape
+            && k.fin == fin
+            && k.epi == epi
+            && (k.split, k.px, k.tile) == (split, px, tile)
     })
 }
 
@@ -160,8 +169,8 @@ impl Forms {
                 }
             }
         }
-        let shapes: Vec<[u32; 4]> = shapes().collect();
-        let first_shapes: Vec<[u32; 4]> = lines(true).map(|(s, ..)| s).collect();
+        let shapes: Vec<[u32; 4]> = shapes(model.bundle).collect();
+        let first_shapes: Vec<[u32; 4]> = lines(true, model.bundle).map(|(s, ..)| s).collect();
         for (i, role) in model.conv_roles() {
             let node = &model.nodes[i];
             let Op::Conv2d {
@@ -182,7 +191,7 @@ impl Forms {
             let shape = [cin, cout, u32::from(k), u32::from(stride)];
             // A bundle part's output convolution runs a variant too (no other model's does), and only a bundle
             // part gets the variants ce9dd42 added (stride 2, even k, split output): other models keep their steps.
-            let original = stride == 1 && k % 2 == 1 && split_of(shape, role == ConvRole::FirstFloat) == 0;
+            let original = stride == 1 && k % 2 == 1 && split_of(shape, role == ConvRole::FirstFloat, model.bundle) == 0;
             let plain = use_variants
                 && (i + 1 != model.output || model.bundle)
                 && (original || model.bundle)
@@ -290,7 +299,7 @@ impl Forms {
             // PReLU: `Mul(y, c0)`, `Act relu`, `Act relu(y)`, `Mul(., c1)`, `Add(relu(y), .)`.
             if let [a, b] = readers[v][..]
                 && cout.is_multiple_of(4)
-                && has_variant(shape, fin, Epi::Prelu)
+                && has_variant(shape, fin, Epi::Prelu, model.bundle)
             {
                 let (m0, r1) = if constant(a).is_some() {
                     (a, b)
@@ -344,7 +353,7 @@ impl Forms {
                     (Skip::Int8, _, Some((a, s))) if a == j + 1 => (Epi::ResL, s),
                     _ => (Epi::None, 0),
                 };
-                if epi != Epi::None && has_variant(shape, fin, epi) {
+                if epi != Epi::None && has_variant(shape, fin, epi, model.bundle) {
                     fold(
                         &mut f,
                         Tail {
@@ -374,7 +383,7 @@ impl Forms {
                         j,
                     );
                 }
-                Op::Act(Activation::Lrelu(slope)) if has_variant(shape, fin, Epi::Lrelu) => {
+                Op::Act(Activation::Lrelu(slope)) if has_variant(shape, fin, Epi::Lrelu, model.bundle) => {
                     fold(
                         &mut f,
                         Tail {
@@ -396,7 +405,7 @@ impl Forms {
                         && stride == 1
                         && channels[0] == cout
                         && matches!(model.nodes[j].inputs[..], [Operand::Value(x), Operand::Value(y)] if (x, y) == (v, 0) || (x, y) == (0, v))
-                        && has_variant(shape, fin, Epi::Add) =>
+                        && has_variant(shape, fin, Epi::Add, model.bundle) =>
                 {
                     fold(
                         &mut f,
@@ -412,7 +421,7 @@ impl Forms {
                 // The SPAN attention tail: `Act tanh`, then `Mul(Add(a, b), tanh)`; `a` and `b` exist before
                 // this step.
                 Op::Act(Activation::Tanh)
-                    if cout.is_multiple_of(4) && has_variant(shape, fin, Epi::Attn) =>
+                    if cout.is_multiple_of(4) && has_variant(shape, fin, Epi::Attn, model.bundle) =>
                 {
                     if let Some(m) = only(j + 1)
                         && let (Op::Mul, [Operand::Value(x), Operand::Value(y)]) =
@@ -591,9 +600,9 @@ impl Forms {
             fout: self.float[e],
             pout: self.packed[e].is_some(),
             stride: stride.into(),
-            split: split_of([cin, cout, k.into(), stride.into()], self.fin[i]),
-            px: px_of([cin, cout, k.into(), stride.into()], self.fin[i]),
-            tile: tile_of([cin, cout, k.into(), stride.into()], self.fin[i]),
+            split: split_of([cin, cout, k.into(), stride.into()], self.fin[i], model.bundle),
+            px: px_of([cin, cout, k.into(), stride.into()], self.fin[i], model.bundle),
+            tile: tile_of([cin, cout, k.into(), stride.into()], self.fin[i], model.bundle),
         }
     }
 
