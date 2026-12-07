@@ -1,0 +1,62 @@
+# R2K: pilot of the larger 2x network for sources up to 576 lines (plan 2026-12-04, step 7a; choice in target/phase9/sd-net/viabilidade.md). R2S's recipe (losses, targets, 20k iterations, batch, crop, seed) on a compact_qat 64x16 trained from scratch: no checkpoint of that size exists and a 32-channel one cannot load into it, so the rate is the lab's from-scratch 2e-4 (D) instead of R2S's fine-tuning 5e-5, with the milestones past the end. Data: the three tjsd levels (32409 pairs, inputs at half of 996-1080-line frames, so 498-540 lines) plus only the 3800 real pairs decoded from sources of 352-576 lines (anime/real-sd576: links to the sd* tiles of real-sd, the 1900 720-line ones left out), listed 8 times: 30400 of 62809 samples, about half, are real, as in R2S.
+name: rpv-R2K
+scale: 2
+use_amp: true
+amp_bf16: false
+use_channels_last: true
+fast_matmul: false
+use_compile: false
+num_gpu: auto
+manual_seed: 1024
+
+datasets:
+  train:
+    name: anime-full-janai
+    type: pairedimagedataset
+    dataroot_gt: [/media/SSD/IA/rpv-nn/anime/full-janai/tjsd-light, /media/SSD/IA/rpv-nn/anime/full-janai/tjsd-medium, /media/SSD/IA/rpv-nn/anime/full-janai/tjsd-current, /media/SSD/IA/rpv-nn/anime/real-sd576/tjsd, /media/SSD/IA/rpv-nn/anime/real-sd576/tjsd, /media/SSD/IA/rpv-nn/anime/real-sd576/tjsd, /media/SSD/IA/rpv-nn/anime/real-sd576/tjsd, /media/SSD/IA/rpv-nn/anime/real-sd576/tjsd, /media/SSD/IA/rpv-nn/anime/real-sd576/tjsd, /media/SSD/IA/rpv-nn/anime/real-sd576/tjsd, /media/SSD/IA/rpv-nn/anime/real-sd576/tjsd]
+    dataroot_lq: [/media/SSD/IA/rpv-nn/anime/full-r1lchar/lq2x-light, /media/SSD/IA/rpv-nn/anime/full-r1lchar/lq2x-medium, /media/SSD/IA/rpv-nn/anime/full-r1lchar/lq2x-current, /media/SSD/IA/rpv-nn/anime/real-sd576/lq, /media/SSD/IA/rpv-nn/anime/real-sd576/lq, /media/SSD/IA/rpv-nn/anime/real-sd576/lq, /media/SSD/IA/rpv-nn/anime/real-sd576/lq, /media/SSD/IA/rpv-nn/anime/real-sd576/lq, /media/SSD/IA/rpv-nn/anime/real-sd576/lq, /media/SSD/IA/rpv-nn/anime/real-sd576/lq, /media/SSD/IA/rpv-nn/anime/real-sd576/lq]
+    lq_size: 96
+    use_hflip: true
+    use_rot: true
+    num_worker_per_gpu: 4
+    batch_size_per_gpu: 16
+    accum_iter: 1
+
+network_g:
+  type: compact_qat
+  num_feat: 64
+  num_conv: 16
+
+path:
+  param_key_g: ~
+  strict_load_g: true
+  resume_state: ~
+
+train:
+  ema_decay: 0.999
+  ema_power: 0.75
+  grad_clip: false
+  optim_g:
+    type: AdamW
+    lr: !!float 2e-4
+    weight_decay: 0
+    betas: [0.9, 0.99]
+  scheduler:
+    type: MultiStepLR
+    milestones: [50000, 80000]
+    gamma: 0.5
+  total_iter: 20000
+  warmup_iter: -1
+  losses:
+    - type: flatweightedcharbonnierloss
+      loss_weight: 1.0
+      flat_gain: 1.0
+    - type: mssimloss
+      loss_weight: 0.1
+      test_y_channel: false
+
+logger:
+  print_freq: 50
+  save_checkpoint_freq: 1000
+  save_checkpoint_format: safetensors
+  use_tb_logger: true
