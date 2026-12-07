@@ -551,6 +551,13 @@ pub fn interp_beside(
     }
 }
 
+/// Whether "rife2x" may share the screen budget with `net` (the unified plan): not with the larger
+/// 2x network, which takes up to all draws but one; "all" beside it runs as the camera mode
+/// ([`interp_beside`]) at any source size, even where the unified cut would fit.
+pub fn rife2x_shares_with(net: Net) -> bool {
+    net != Net::Restore2xAnimeSd
+}
+
 /// What gives way when a network settles late.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LateStep {

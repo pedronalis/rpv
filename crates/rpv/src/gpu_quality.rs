@@ -988,8 +988,29 @@ impl Gpu {
     pub fn full_motion_refused(&self) -> bool {
         self.rife2x_beside_ro() == neural::Beside::Off
     }
+    /// The network whose plan the unified cut shares the screen with: the plan running, else the
+    /// one decided for the file (its plan not built yet).
+    fn co_net(n: &NeuralState) -> Option<Net> {
+        n.plans
+            .as_ref()
+            .map(|(net, ..)| *net)
+            .or(n.decided.map(|(net, _)| net))
+    }
+    /// The unified cut of restoration and "rife2x" (`rife`: RIFE's step costs), every caller's:
+    /// none beside a network "rife2x" never shares the screen with ([`neural::rife2x_shares_with`]).
+    fn co_cut(
+        n: &NeuralState,
+        rife: &[f64],
+        draws: Option<u32>,
+        interval_ns: Option<u64>,
+    ) -> Option<neural_slices::UnifiedCut> {
+        if !Self::co_net(n).is_none_or(neural::rife2x_shares_with) {
+            return None;
+        }
+        neural_slices::unified_cut(&n.costs, rife, draws, interval_ns)
+    }
     fn co_fits_from_state(n: &NeuralState) -> Option<bool> {
-        if n.paired_co_refused {
+        if n.paired_co_refused || !Self::co_net(n).is_none_or(neural::rife2x_shares_with) {
             return Some(false);
         }
         if n.plans.is_none() {
@@ -997,10 +1018,7 @@ impl Gpu {
         }
         let (draws, interval) = (n.frame_draws?, n.present_ns?);
         if let Some(p) = &n.paired {
-            return Some(
-                neural_slices::unified_cut(&n.costs, &p.costs, Some(draws), Some(interval))
-                    .is_some(),
-            );
+            return Some(Self::co_cut(n, &p.costs, Some(draws), Some(interval)).is_some());
         }
         let room = neural_slices::unified_restore_room(&n.costs, Some(draws), Some(interval))?;
         if !room {
@@ -1009,7 +1027,7 @@ impl Gpu {
         if let Some(sz) = n.paired_size
             && let Some((cached_sz, Some(cached))) = &n.paired_cached_costs
             && *cached_sz == sz
-            && neural_slices::unified_cut(&n.costs, cached, Some(draws), Some(interval)).is_none()
+            && Self::co_cut(n, cached, Some(draws), Some(interval)).is_none()
         {
             return Some(false);
         }
@@ -1052,7 +1070,7 @@ impl Gpu {
             let cut = {
                 let n = &self.quality_neural;
                 let p = n.paired.as_ref().unwrap();
-                neural_slices::unified_cut(&n.costs, &p.costs, n.frame_draws, n.present_ns)
+                Self::co_cut(n, &p.costs, n.frame_draws, n.present_ns)
             };
             if let Some(cut) = cut {
                 let n = &mut self.quality_neural;
@@ -2111,7 +2129,7 @@ impl Gpu {
                 let (full_ms, after_new_ms, co_tag) = if restoring && neural::unified_co_enabled() {
                     let cut = {
                         let n = &self.quality_neural;
-                        neural_slices::unified_cut(&n.costs, &costs, n.frame_draws, n.present_ns)
+                        Self::co_cut(n, &costs, n.frame_draws, n.present_ns)
                     };
                     let Some(cut) = cut else {
                         self.quality_neural.paired_co_refused = true;
@@ -4681,6 +4699,45 @@ mod tests {
         assert!(measured.is_none());
         let _ = std::fs::remove_dir(&dir);
     }
+    #[test]
+    fn complete_motion_beside_the_larger_2x_network_runs_as_camera_mode_even_when_it_fits() {
+        // 640x360 anime at 24 fps on 165 Hz: the larger 2x network (~2.8 ms) and RIFE fit one
+        // unified cut, yet "all" beside that network runs as the camera mode.
+        let (draws, present) = (Some(6), Some(6_060_606));
+        let rife = vec![1.9 / 162.0; 162];
+        let state = |net| {
+            let mut n = NeuralState::new(neural::NeuralKey::Off);
+            n.restoration = Some(true);
+            n.decided = Some((net, [640, 360]));
+            n.costs = vec![2.8 / 18.0; 18];
+            (n.frame_draws, n.present_ns) = (draws, present);
+            n
+        };
+        let fits =
+            neural_slices::unified_cut(&state(Net::Restore2xAnime).costs, &rife, draws, present);
+        assert!(fits.is_some(), "the scenario fits a unified cut");
+        // The larger 2x network: no unified cut, Completa struck through, camera mode beside it.
+        let sd = state(Net::Restore2xAnimeSd);
+        assert_eq!(Gpu::co_cut(&sd, &rife, draws, present), None);
+        assert_eq!(Gpu::co_fits_from_state(&sd), Some(false));
+        let beside = neural::rife2x_beside_unified(sd.restoration, Gpu::co_fits_from_state(&sd));
+        assert_eq!(beside, neural::Beside::Off);
+        assert_eq!(
+            neural::interp_beside(sd.decided, &[], rpv::interp::Mode::All),
+            rpv::interp::Mode::Camera
+        );
+        // The 2x and 1x networks: the unified cut as before, bit for bit.
+        for net in [Net::Restore2xAnime, Net::Restore1xAnime] {
+            let n = state(net);
+            assert_eq!(Gpu::co_cut(&n, &rife, draws, present), fits);
+            assert_eq!(
+                Gpu::co_fits_from_state(&n),
+                None,
+                "no plan yet: waits, as before"
+            );
+        }
+    }
+
     #[test]
     fn a_fresh_paired_measurement_is_measured_again_after_give_up() {
         let root = std::env::temp_dir().join(format!("rpv-forget-fresh-{}", std::process::id()));
