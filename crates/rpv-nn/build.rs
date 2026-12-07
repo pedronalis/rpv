@@ -102,7 +102,7 @@ fn main() {
     }
     // One variant per base shape and epilogue (the epilogue is decided per convolution by the plan). A line of
     // `variants.txt` is `cin cout k [f] [prelu] [attn] [res] [lrelu] [add] [s2] [x1|x4]`: `f` reads float input; `res` the residual tails; `s2` stride 2;
-    // `xN` the split-output form with N output quads per invocation; `pN` N output pixels per invocation; `l` their input tile in workgroup memory; ReLU and no epilogue always exist.
+    // `xN` the split-output form with N output quads per invocation; `pN` N output pixels per invocation; `l` their input tile in workgroup memory; ReLU and no epilogue always exist; `n` marks a line only a model outside a bundle reads (`int8::lines`).
     let mut table =
         String::from("pub(crate) static VARIANTS: &[(crate::variant::Key, &[u8])] = &[\n");
     for line in std::fs::read_to_string("variants.txt").unwrap().lines() {

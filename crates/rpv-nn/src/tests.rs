@@ -1958,10 +1958,11 @@ fn frame_in_refuses_a_crop_past_the_views() {
     assert!(frame_in_crop(size, [1920, 1088], [0, 7]).is_err(), "odd crop");
 }
 
-/// A key-less model with a 64->64 3x3 convolution: ce9dd42 listed that shape for RIFE (split output); here it
-/// stays on the generic loop, as before ce9dd42 (no variant had that shape then).
+/// A key-less model with a 64->64 3x3 convolution: ce9dd42 listed that shape for RIFE (split output), a bundle
+/// part's form; a model outside a bundle reads its own line (`n` in `variants.txt`, the SD restoration network's),
+/// never RIFE's, and a bundle part never reads that one.
 #[test]
-fn a_rife_shape_outside_a_bundle_part_keeps_the_generic_loop() {
+fn a_rife_shape_outside_a_bundle_part_reads_its_own_line() {
     let conv = |i: &str, o: &str, cin: u32, cout: u32, w: &str| {
         json!({"op": "Conv2d", "in": [i], "out": o, "cin": cin, "cout": cout, "k": 3, "stride": 1, "pad": 1,
             "dilation": 1, "groups": 1, "weight": w, "bias": null})
@@ -1978,12 +1979,15 @@ fn a_rife_shape_outside_a_bundle_part_keeps_the_generic_loop() {
     let m = parse(&container(&keys, &ops, &[("w0", 64, 3, 3), ("w1", 64, 64, 3), ("w2", 4, 64, 3)])).unwrap();
     assert!(!m.bundle);
     let f = super::int8::Forms::int8(&m, true).unwrap();
-    assert!(!f.variant[2], "64->64 k3 is not a variant outside a bundle part");
-    let generic = super::int8::Forms::int8(&m, false).unwrap();
-    assert_eq!(f.generic_steps(&m), 2, "as at ce9dd42^ (measured there)");
-    assert!(generic.generic_steps(&m) >= f.generic_steps(&m));
-    // The shape is listed, for bundle parts.
-    assert!(super::int8::shapes().any(|s| s == [64, 64, 3, 1]));
+    assert!(f.variant[2], "64->64 k3 runs the standalone line");
+    let key = f.key(&m, 2);
+    assert_eq!((key.split, key.px, key.tile, key.epi), (0, 1, false, Epi::Relu), "{key:?}");
+    assert!(super::exec::VARIANTS.iter().any(|(k, _)| *k == key));
+    // The bundle's lines are what they were: RIFE's split form only, no standalone line.
+    assert!(super::int8::shapes(true).any(|s| s == [64, 64, 3, 1]));
+    assert_eq!(super::int8::shapes(true).filter(|s| *s == [64, 64, 3, 1]).count(), 1);
+    assert!(!super::int8::shapes(true).any(|s| s == [64, 12, 3, 1]));
+    assert!(super::int8::shapes(false).any(|s| s == [64, 12, 3, 1]));
 }
 
 #[test]
