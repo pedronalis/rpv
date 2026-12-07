@@ -2547,7 +2547,7 @@ impl Gpu {
     /// After the refresh's draw: unified arbiter when restoration and RIFE are both active
     /// (priority 1: restoration slice; priority 2: RIFE slice, never on `new_picture` and never
     /// overlapping fences), or solo RIFE submission when restoration slicing is inactive.
-    pub fn paired_submit(&mut self, motion: Option<&mut rpv_vkvideo::Motion>) {
+    pub fn paired_submit(&mut self, motion: Option<&mut rpv_vkvideo::Motion>, motion_failed: bool) {
         // A stopped build is collected and discarded here too: after quality falls back nothing
         // calls `paired_mode`, and its result would hold its memory until exit.
         if self
@@ -2596,6 +2596,14 @@ impl Gpu {
                 unsafe { self.submit_slice_checked() };
                 return;
             }
+        }
+        // The plan can be ready before the motion engine (cold shader cache): no RIFE slice until
+        // it is in, so the pair is not refused for the file.
+        if neural_slices::paired_waits_for_motion(motion.is_some(), motion_failed) {
+            if self.paired_engaged() {
+                trace(seq, format_args!("nomotion new {new_picture}"));
+            }
+            return;
         }
         let Some(step) = self
             .quality_neural

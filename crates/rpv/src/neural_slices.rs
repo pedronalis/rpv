@@ -1408,6 +1408,12 @@ pub fn paired_event_action(plan: Option<bool>, event: PairedEvent) -> PairedActi
         },
     }
 }
+/// Whether "rife2x" holds its slices this refresh: the motion engine its invented picture is
+/// copied into is still being built (`has_motion` false, not `failed`). The file's frames show
+/// meanwhile and the pair resumes once the engine is in; a failed engine is refused as before.
+pub fn paired_waits_for_motion(has_motion: bool, failed: bool) -> bool {
+    !has_motion && !failed
+}
 
 #[cfg(test)]
 #[allow(clippy::single_range_in_vec_init)]
@@ -1907,6 +1913,17 @@ mod tests {
         s.completed();
         assert!(s.step().is_none());
         assert_eq!(s.ready, Some(1));
+    }
+
+    #[test]
+    fn a_paired_slice_waits_for_a_motion_engine_still_being_built() {
+        // Plan ready, engine still building (s01/s11 on a cold cache): no slice, no refusal.
+        assert!(paired_waits_for_motion(false, false));
+        // Engine in: the slices run.
+        assert!(!paired_waits_for_motion(true, false));
+        // Engine failed (held until the next file): the slice goes on and is refused as before,
+        // once, never retried.
+        assert!(!paired_waits_for_motion(false, true));
     }
 
     #[test]

@@ -3127,7 +3127,8 @@ impl App {
                 gpu.paired_after_draw(media.current.iter().chain(media.upcoming()), |f| {
                     self.interp.device_frame(f)
                 });
-                gpu.paired_submit(self.interp.motion_mut());
+                let failed = self.interp.unavailable.is_some();
+                gpu.paired_submit(self.interp.motion_mut(), failed);
                 result
             } else {
                 gpu.draw_test_pattern(self.bar_x)
