@@ -711,7 +711,7 @@ class Measure(unittest.TestCase):
 JUDGED = ('R2J', 'R2Jg', 'R1J', 'R1Jg')   # the AnimeJaNai-target runs: pixel stage, then the stage with a judge
 SD = ('R2S', 'R2Sg', 'R2Sp', 'R2Sf')      # the same two stages on the AnimeJaNai SD Compact targets, the second one without the judge, and the full run of the first
 B1X = ('R1JB',)                          # R1L on target B of the 1080p diagnosis plus real 1080-line pairs
-SDNET = ('R2K',)                         # the larger 2x network for sources up to 576 lines (step 7a)
+SDNET = ('R2K', 'R2Kf')                  # the larger 2x network for sources up to 576 lines (step 7a) and its full run (7b)
 
 
 class Models(unittest.TestCase):
@@ -899,6 +899,17 @@ class SdNet(unittest.TestCase):
         # The 3800 real pairs from 352-576-line sources (links to real-sd's sd* tiles), listed 8 times: about half.
         real = '/media/SSD/IA/rpv-nn/anime/real-sd576/'
         self.assertEqual((gt[3:], lq[3:]), ([real + 'tjsd'] * 8, [real + 'lq'] * 8))
+
+    def test_r2kf_is_r2k_for_150k_iterations_with_the_rate_falling_twice(self):
+        keys = r'^(#|name:|    milestones:|  total_iter:|  save_checkpoint_freq:)'
+        body = lambda m: [l for l in lab.config_path(m).read_text().splitlines() if not re.match(keys, l)]
+        self.assertEqual(body('R2Kf'), body('R2K'))   # same network, data, losses, rate and seed: its first 20k are R2K's
+        config = lab.config_path('R2Kf')
+        self.assertEqual(lab.config_value(config, 'name'), 'rpv-R2Kf')
+        self.assertNotIn('pretrain_network_g', config.read_text())
+        self.assertEqual(lab.config_value(config, 'total_iter'), '150000')
+        self.assertEqual(lab.config_value(config, 'save_checkpoint_freq'), '5000')
+        self.assertIn('milestones: [75000, 120000]', config.read_text())   # both inside the run, past the 20k pilot point
 
 
 if __name__ == '__main__':

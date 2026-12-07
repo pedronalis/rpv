@@ -1,0 +1,62 @@
+# R2Kf: the full run of R2K (plan 2026-12-04, step 7b). R2K for 150k iterations from scratch instead of 20k: same compact_qat 64x16, data (tjsd-* plus the real pairs of sources up to 576 lines listed 8 times), losses, rate 2e-4 and seed. The MultiStepLR milestones move to [75000, 120000], inside the run, as in R2Sf; stored in the resume state, never edit them between resumes. The 20k checkpoint is the pilot's point, so the pilot is not run apart. A checkpoint every 5000 iterations.
+name: rpv-R2Kf
+scale: 2
+use_amp: true
+amp_bf16: false
+use_channels_last: true
+fast_matmul: false
+use_compile: false
+num_gpu: auto
+manual_seed: 1024
+
+datasets:
+  train:
+    name: anime-full-janai
+    type: pairedimagedataset
+    dataroot_gt: [/media/SSD/IA/rpv-nn/anime/full-janai/tjsd-light, /media/SSD/IA/rpv-nn/anime/full-janai/tjsd-medium, /media/SSD/IA/rpv-nn/anime/full-janai/tjsd-current, /media/SSD/IA/rpv-nn/anime/real-sd576/tjsd, /media/SSD/IA/rpv-nn/anime/real-sd576/tjsd, /media/SSD/IA/rpv-nn/anime/real-sd576/tjsd, /media/SSD/IA/rpv-nn/anime/real-sd576/tjsd, /media/SSD/IA/rpv-nn/anime/real-sd576/tjsd, /media/SSD/IA/rpv-nn/anime/real-sd576/tjsd, /media/SSD/IA/rpv-nn/anime/real-sd576/tjsd, /media/SSD/IA/rpv-nn/anime/real-sd576/tjsd]
+    dataroot_lq: [/media/SSD/IA/rpv-nn/anime/full-r1lchar/lq2x-light, /media/SSD/IA/rpv-nn/anime/full-r1lchar/lq2x-medium, /media/SSD/IA/rpv-nn/anime/full-r1lchar/lq2x-current, /media/SSD/IA/rpv-nn/anime/real-sd576/lq, /media/SSD/IA/rpv-nn/anime/real-sd576/lq, /media/SSD/IA/rpv-nn/anime/real-sd576/lq, /media/SSD/IA/rpv-nn/anime/real-sd576/lq, /media/SSD/IA/rpv-nn/anime/real-sd576/lq, /media/SSD/IA/rpv-nn/anime/real-sd576/lq, /media/SSD/IA/rpv-nn/anime/real-sd576/lq, /media/SSD/IA/rpv-nn/anime/real-sd576/lq]
+    lq_size: 96
+    use_hflip: true
+    use_rot: true
+    num_worker_per_gpu: 4
+    batch_size_per_gpu: 16
+    accum_iter: 1
+
+network_g:
+  type: compact_qat
+  num_feat: 64
+  num_conv: 16
+
+path:
+  param_key_g: ~
+  strict_load_g: true
+  resume_state: ~
+
+train:
+  ema_decay: 0.999
+  ema_power: 0.75
+  grad_clip: false
+  optim_g:
+    type: AdamW
+    lr: !!float 2e-4
+    weight_decay: 0
+    betas: [0.9, 0.99]
+  scheduler:
+    type: MultiStepLR
+    milestones: [75000, 120000]
+    gamma: 0.5
+  total_iter: 150000
+  warmup_iter: -1
+  losses:
+    - type: flatweightedcharbonnierloss
+      loss_weight: 1.0
+      flat_gain: 1.0
+    - type: mssimloss
+      loss_weight: 0.1
+      test_y_channel: false
+
+logger:
+  print_freq: 50
+  save_checkpoint_freq: 5000
+  save_checkpoint_format: safetensors
+  use_tb_logger: true
