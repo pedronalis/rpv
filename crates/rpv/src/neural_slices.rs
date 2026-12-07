@@ -116,6 +116,32 @@ pub fn restoration_cut(
 ) -> Option<(f64, Vec<Range<usize>>)> {
     cut_for_screen(costs, draws, interval_ns, override_ms())
 }
+/// [`restoration_cut`] for `net`. The larger 2x network ([`crate::neural::Net::Restore2xAnimeSd`])
+/// keeps the base budget (2 ms, or `RPV_NN_SLICE_MS`) and leaves one draw of each frame free: it
+/// never raises the slice, and where its cut needs every draw, or the draws are unknown, it has
+/// none and the 2x network takes its place (at 165 Hz a 30 fps frame gets 5 draws and it may take
+/// 4; at 60 Hz, or with a 60 fps source, a frame gets 2 and it may take 1).
+pub fn restoration_cut_for(
+    net: crate::neural::Net,
+    costs: &[f64],
+    draws: Option<u32>,
+    interval_ns: Option<u64>,
+) -> Option<(f64, Vec<Range<usize>>)> {
+    if net == crate::neural::Net::Restore2xAnimeSd {
+        sd_cut(costs, draws, override_ms())
+    } else {
+        restoration_cut(costs, draws, interval_ns)
+    }
+}
+fn sd_cut(
+    costs: &[f64],
+    draws: Option<u32>,
+    override_ms: Option<f64>,
+) -> Option<(f64, Vec<Range<usize>>)> {
+    let base = override_ms.unwrap_or(SLICE_BUDGET_MS);
+    let cut = slices(costs, base);
+    (cut.len() < draws? as usize).then_some((base, cut))
+}
 fn cut_for_screen(
     costs: &[f64],
     draws: Option<u32>,
@@ -273,7 +299,7 @@ fn unified_cut_with(
 
 /// The step costs of each restoration plan known (from a build, or stored costs read before
 /// one), kept across files: they belong to the card, the network and the size. A candidate is
-/// skipped only while no cut of its costs fits the screen ([`restoration_cut`], derived at
+/// skipped only while no cut of its costs fits the screen ([`restoration_cut_for`], derived at
 /// every decision).
 #[derive(Debug, Default)]
 pub struct Fit {
@@ -307,10 +333,14 @@ impl Fit {
             .iter()
             .find(|k| (k.0, k.1) == (net, extent))
             .and_then(|k| k.2.as_deref());
-        let (Some(costs), Some(draws)) = (costs, draws) else {
+        let Some(costs) = costs else {
             return (false, None);
         };
-        let cut = restoration_cut(costs, Some(draws), interval_ns);
+        // Unknown draws: no cut is checked, and the larger 2x network, which needs one, waits.
+        let Some(draws) = draws else {
+            return (net == crate::neural::Net::Restore2xAnimeSd, None);
+        };
+        let cut = restoration_cut_for(net, costs, Some(draws), interval_ns);
         let blocked = cut.is_none();
         // The fewest slices it can take here: at the cut in use, else at the 2 ms base.
         let slices = cut.map_or_else(
@@ -1487,6 +1517,52 @@ mod tests {
                 .copied()
                 .find(|n| !self.blocked(*n, P720, draws, Some(at)).0)
         }
+    }
+
+    #[test]
+    fn the_larger_2x_network_leaves_one_draw_free_and_never_raises_its_slice() {
+        const SD: Net = Net::Restore2xAnimeSd;
+        const P576: [u32; 2] = [1024, 576];
+        let hz = |n: u64| 1_000_000_000 / n;
+        let draws = |step, refresh| frame_draws(Some(step), None, Some(refresh));
+        let (at165_30, at165_24, at165_60, at60_24) = (
+            draws(fps(30_000, 1001), hz(165)),
+            draws(fps(24_000, 1001), hz(165)),
+            draws(fps(60_000, 1001), hz(165)),
+            draws(fps(24_000, 1001), hz(60)),
+        );
+        assert_eq!((at165_30, at165_24, at165_60, at60_24), (Some(5), Some(6), Some(2), Some(2)));
+        // 16 steps of 0.45 ms: 4 slices of 2 ms (the 1024x576 plan of 7a, 7.1-7.5 ms); 0.75 ms: one.
+        let sd = vec![0.45; 16];
+        let small = vec![0.75];
+        let cut = |net, costs: &[f64], d| restoration_cut_for(net, costs, d, Some(hz(165)));
+        assert_eq!(cut(SD, &sd, at165_30).map(|c| (c.0, c.1.len())), Some((2.0, 4)), "4 of 5 draws");
+        assert_eq!(cut(SD, &sd, at165_24).map(|c| c.1.len()), Some(4));
+        assert_eq!(cut(SD, &sd, Some(4)), None, "never every draw");
+        assert_eq!(cut(SD, &sd, at165_60), None, "60 fps");
+        assert_eq!(cut(SD, &sd, at60_24), None, "60 Hz");
+        assert_eq!(cut(SD, &sd, None), None, "draws unknown");
+        assert_eq!(cut(SD, &small, at60_24).map(|c| c.1.len()), Some(1));
+        // The other networks keep their rule: the same plan may take every one of 4 draws.
+        assert_eq!(cut(TWO, &sd, Some(4)), restoration_cut(&sd, Some(4), Some(hz(165))));
+        assert_eq!(cut(TWO, &sd, Some(4)).map(|c| (c.0, c.1.len())), Some((2.0, 4)));
+        // A 60 Hz screen or a 60 fps file: the candidate after it (the 2x network) runs.
+        let mut fit = Fit::default();
+        fit.learn(SD, P576, Some(sd.clone()));
+        fit.learn(TWO, P576, Some(vec![0.6, 0.6]));
+        let first = |fit: &mut Fit, d| {
+            [SD, TWO, ONE]
+                .into_iter()
+                .find(|n| !fit.blocked(*n, P576, d, Some(hz(165))).0)
+        };
+        assert_eq!(first(&mut fit, at165_30), Some(SD));
+        assert_eq!(first(&mut fit, at165_60), Some(TWO));
+        assert_eq!(first(&mut fit, at60_24), Some(TWO));
+        assert_eq!(first(&mut fit, None), Some(TWO), "draws unknown");
+        assert_eq!(first(&mut fit, at165_24), Some(SD), "back when the screen changes");
+        // Costs not known yet: it is built and measured, then the fit decides.
+        let mut fresh = Fit::default();
+        assert!(!fresh.blocked(SD, P576, at60_24, Some(hz(60))).0);
     }
 
     #[test]

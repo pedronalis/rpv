@@ -88,7 +88,7 @@ pub(super) struct NeuralState {
     /// plan proves wrong for the file, so the next open measures again.
     cost_entry: Option<std::path::PathBuf>,
     /// The slices of the plan above, its step costs cut for this screen
-    /// ([`neural_slices::restoration_cut`]); cut anew when the screen changes.
+    /// ([`neural_slices::restoration_cut_for`]); cut anew when the screen changes.
     cuts: Vec<std::ops::Range<usize>>,
     /// The step costs of the plan above, measured when it was created or read from the cache.
     costs: Vec<f64>,
@@ -656,7 +656,13 @@ fn build_plan(r: Request, stop: &std::sync::atomic::AtomicBool) -> Done {
             return Err("network off, the player is closing".to_string());
         }
         let [w, h] = r.extent;
-        let nn_budget = neural::effective_nn_budget(owner.available_vram_bytes(), 0);
+        // `RPV_PROOF_NN_BUDGET_MIB`: a smaller budget, to prove what follows a plan that does not fit.
+        let proof_cap = std::env::var("RPV_PROOF_NN_BUDGET_MIB")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .map_or(u64::MAX, |mib| mib << 20);
+        let nn_budget =
+            neural::effective_nn_budget(owner.available_vram_bytes(), 0).min(proof_cap);
         let mut plan = rpv_nn::Plan::new(
             owner.clone(),
             &r.model,
@@ -1090,7 +1096,7 @@ impl Gpu {
         let (net, extent, plan) = (*net, *extent, plan.clone());
         let n = &mut self.quality_neural;
         let Some((budget, cuts)) =
-            neural_slices::restoration_cut(&n.costs, n.frame_draws, n.present_ns)
+            neural_slices::restoration_cut_for(net, &n.costs, n.frame_draws, n.present_ns)
         else {
             return;
         };
@@ -1164,7 +1170,7 @@ impl Gpu {
                 // the plan for the candidate that fits.
                 let n = &self.quality_neural;
                 let (budget, cuts) =
-                    neural_slices::restoration_cut(&costs, n.frame_draws, n.present_ns)
+                    neural_slices::restoration_cut_for(job.net, &costs, n.frame_draws, n.present_ns)
                         .unwrap_or_else(|| (budget, neural_slices::slices(&costs, budget)));
                 eprintln!(
                     "rpv: neural plan {:?} {}x{} steps={} slices={} cached={} budget_ms={:.2} total_ms={:.2} step_ms={:.2?}",
@@ -1239,7 +1245,7 @@ impl Gpu {
             costs,
             prepare_render: {
                 let mut key = key.clone();
-                key.set_neural(true, net == Net::Restore2xAnime)
+                key.set_neural(true, net.is_2x())
                     .then_some(key.settings)
             },
         };
@@ -1374,25 +1380,19 @@ impl Gpu {
             memory_ok,
         };
         let choice = neural::decide(&situation);
-        // The 2x network first for what it serves; where it is refused, the 1x anime network
-        // (contract: 1x for anime always).
+        // The larger 2x network where it serves, the 2x network, then the 1x anime network
+        // (contract: 1x for anime always): each refused one gives way to the next.
         let mut candidates = match choice {
             Choice::Restore1x(Content::Anime) => vec![Net::Restore1xAnime],
             Choice::Restore1x(Content::Film) => vec![Net::Restore1xFilm],
-            Choice::Upscale2x => {
-                let mut v = vec![Net::Restore2xAnime];
-                if models.restore1x_anime {
-                    v.push(Net::Restore1xAnime);
-                }
-                v
-            }
+            Choice::Upscale2x => neural::upscale_candidates(situation.source[1], models),
             _ => {
                 self.quality_neural.off = neural::decide_off(&situation);
                 return Some(false);
             }
         };
         // A candidate with no cut that fits the draws a frame gets, at any budget under the
-        // ceiling ([`neural_slices::restoration_cut`]), would show some frames classic: skipped
+        // ceiling ([`neural_slices::restoration_cut_for`]), would show some frames classic: skipped
         // while that holds, and the next candidate is tried. Derived at every decision from
         // stable inputs, never latched, so a refresh, monitor or pacing change reaches it both
         // ways. Costs unknown yet are read from stored costs first, so a plan that does not fit
@@ -1429,7 +1429,7 @@ impl Gpu {
         }
         let blocked = |me: &Self, net: Net| {
             // The 2x picture did not fit before for this geometry: this file takes the classic path.
-            (net == Net::Restore2xAnime
+            (net.is_2x()
                 && me.quality_edge_blocked == Some((s.visible, key.settings.canvas)))
                 || me
                     .quality_neural
@@ -1458,7 +1458,19 @@ impl Gpu {
             }
         };
         // The first choice given up for the file, kept beside the network that runs in its place.
-        let (first, last) = (candidates[0], candidates[candidates.len() - 1]);
+        // The larger 2x network is a try in front of the 2x one: passing it over is no skip to
+        // report (the picture is the 2x one either way), so the report reads as without it.
+        let reported: Vec<Net> = candidates
+            .iter()
+            .copied()
+            .filter(|n| *n != Net::Restore2xAnimeSd)
+            .collect();
+        let reported = if reported.is_empty() {
+            &candidates[..]
+        } else {
+            &reported[..]
+        };
+        let (first, last) = (reported[0], reported[reported.len() - 1]);
         let first_off = blocked(self, first).then(|| why(self, first));
         let last_off = blocked(self, last).then(|| why(self, last));
         for net in &candidates {
@@ -3075,7 +3087,7 @@ impl Gpu {
         let wanted_net = self.neural_net(&key, 0.0);
         key.set_neural(
             wanted_net.is_some(),
-            wanted_net == Some(Net::Restore2xAnime),
+            wanted_net.is_some_and(Net::is_2x),
         );
         key.settings.linear_fp16 =
             self.quality_float16 && !matches!(key.settings.color.transfer, 16 | 18);
@@ -3132,7 +3144,7 @@ impl Gpu {
         let wanted_net = self.neural_net(&key, loss);
         key.set_neural(
             wanted_net.is_some(),
-            wanted_net == Some(Net::Restore2xAnime),
+            wanted_net.is_some_and(Net::is_2x),
         );
         key.settings.linear_fp16 =
             self.quality_float16 && !matches!(key.settings.color.transfer, 16 | 18);

@@ -1103,7 +1103,7 @@ fn restoration_stage(stats: &crate::stats::Stats, hz: Option<f64>, lang: UiLang)
     use crate::neural::Net;
     let name = |net: Net| {
         let (kind, scale) = match net {
-            Net::Restore2xAnime => (Msg::Anime, "2x"),
+            Net::Restore2xAnime | Net::Restore2xAnimeSd => (Msg::Anime, "2x"),
             Net::Restore1xAnime => (Msg::Anime, "1x"),
             Net::Restore1xFilm => (Msg::Film, "1x"),
         };
@@ -1173,7 +1173,7 @@ fn net_off_text(
         NetOff::NoRoom => Msg::NoVideoMemory,
         NetOff::Slow | NetOff::StepAboveSlice(..) | NetOff::TooFewDraws => {
             let scale = match net {
-                Some(Net::Restore2xAnime) => "2x",
+                Some(Net::Restore2xAnime | Net::Restore2xAnimeSd) => "2x",
                 Some(Net::Restore1xAnime | Net::Restore1xFilm) => "1x",
                 None => "",
             };
