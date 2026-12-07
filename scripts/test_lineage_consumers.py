@@ -133,23 +133,14 @@ class PreludeTests(unittest.TestCase):
             path=Path(manifest['post_fix_prerequisites']['short']);path.write_text('{}')
             with self.assertRaisesRegex(AssertionError,'receipt changed'):seq.post_fix_prelude(manifest)
 
-    def test_new_short_state_reaches_offscreen_admission_without_rewriting_history(self):
-        import datetime
+    def test_new_short_state_is_published_without_rewriting_history(self):
         seq,out,manifest=self.prepare();tools=out/'tools';tools.mkdir();path=tools/'wait-state.json'
         old=dict(state='STOPPED',candidate=self.policy.ORIGINAL,exit_code=0,outcome=dict(state='PASSED'))
         original=json.dumps(old).encode();path.write_bytes(original)
-        guard=load('phase7-offscreen-guard.py');now=datetime.datetime.now().astimezone()
-        waiting=dict(state='WAITING_FUNCTIONAL',candidate='new',time=now.isoformat())
-        finished=dict(state='PROOFS_FINISHED_NOT_PHASE_ACCEPTANCE',candidate='new')
-        monitors=[dict(name='DP-3',dpmsStatus=False),dict(name='HDMI-A-4',disabled=True)]
-        receipt=dict(state='SUBTITLE_PROOFS_FINISHED',candidate='new')
-        self.assertFalse(guard.finished_window(old,finished,monitors,receipt))
         with patch.object(seq,'OUT',out),patch.object(seq,'TOOLS',tools),patch.object(seq,'load',return_value=self.policy):
             prerequisites=seq.post_fix_prelude(manifest)
             getattr(seq,'publish_post_fix_short',lambda *_:None)(manifest,prerequisites)
         current=json.loads(path.read_text())
-        self.assertTrue(guard.admissible(current,waiting,monitors,now))
-        self.assertTrue(guard.finished_window(current,finished,monitors,receipt))
         self.assertEqual(seq.short_verdict(current,'new'),'passed')
         self.assertEqual(current['result'],manifest['post_fix_prerequisites']['short'])
         backups=list(tools.glob('wait-state.before-post-fix-*.json'))

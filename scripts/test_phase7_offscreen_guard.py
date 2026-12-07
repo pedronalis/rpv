@@ -14,48 +14,75 @@ guard=importlib.util.module_from_spec(spec);spec.loader.exec_module(guard)
 
 
 class AdmissionTests(unittest.TestCase):
-    def test_dark_waiting_is_admissible_but_not_a_running_proof(self):
-        now=datetime.datetime.now().astimezone();short=dict(state='WAITING',time=now.isoformat(),candidate='x');seq=dict(state='WAITING_SHORT',time=now.isoformat(),candidate='x')
-        monitors=[dict(name='DP-3',dpmsStatus=False),dict(name='HDMI-A-4',disabled=True)]
-        self.assertTrue(guard.admissible(short,seq,monitors,now))
-        for state in ['RUNNING','STOPPED','FAILED','unknown']:
-            self.assertFalse(guard.admissible(dict(short,state=state),seq,monitors,now))
-        for changed in [dict(seq,state='FUNCTIONAL_RUNNING'),dict(seq,candidate='y'),dict(seq,time=(now-datetime.timedelta(seconds=11)).isoformat())]:
-            self.assertFalse(guard.admissible(short,changed,monitors,now))
+    def live(self,folder,player=False,timing=False,isolate=False,units=None,ps=''):
+        """Patch every live signal require_available reads; nothing else exists under folder."""
+        root=Path(folder)
+        units=dict({'rpv-phase2-dpms-proof.service':'MainPID=0\nActiveState=inactive\nResult=success\n',
+                    'rpv-native-audio-wait.service':'MainPID=0\nActiveState=inactive\nResult=success\n'},**(units or {}))
+        def run(command,**_):
+            if command[:3]==['systemctl','--user','show']:out=units[command[3]]
+            elif command[0]=='ps':out=ps
+            else:raise AssertionError(command)
+            return subprocess.CompletedProcess(command,0,out,'')
+        return [patch.object(guard,'ROOT',root/'worktree'),patch.object(guard,'MAIN',root/'main'),
+                patch.object(guard,'LOCK',root/'hypr/.gpu.lock'),
+                patch.object(guard.cpu,'desktop_player_active',return_value=player),
+                patch.object(guard.cpu,'timing_pending',side_effect=lambda lock_root:timing is True or timing==lock_root),
+                patch.object(guard.phase3,'isolated_busy',return_value=isolate),
+                patch.object(guard.subprocess,'run',side_effect=run)]
+    def available(self,folder,**signals):
+        from contextlib import ExitStack
+        with ExitStack() as stack:
+            for item in self.live(folder,**signals):stack.enter_context(item)
+            guard.require_available()
 
-    def test_completed_short_can_yield_only_in_fresh_quiescent_sequence_states(self):
-        now=datetime.datetime.now().astimezone()
-        short=dict(state='STOPPED',time=(now-datetime.timedelta(hours=2)).isoformat(),candidate='x',exit_code=0,outcome=dict(state='PASSED'))
-        sequence=dict(state='WAITING_FUNCTIONAL',time=now.isoformat(),candidate='x')
-        monitors=[dict(name='DP-3',dpmsStatus=False),dict(name='HDMI-A-4',disabled=True)]
-        for state in ['WAITING_FUNCTIONAL','WAITING_NORMAL_RESOURCES']:
-            self.assertTrue(guard.admissible(short,dict(sequence,state=state),monitors,now))
-        for state in ['FUNCTIONAL_RUNNING','VALIDATED_INTEGRALS','NORMAL_RESOURCES_RUNNING','PROOFS_FINISHED_NOT_PHASE_ACCEPTANCE']:
-            self.assertFalse(guard.admissible(short,dict(sequence,state=state),monitors,now))
-        for changed in [dict(short,exit_code=1),dict(short,outcome=dict(state='FAILED')),dict(short,child_pid=42),dict(short,candidate='y')]:
-            self.assertFalse(guard.admissible(changed,sequence,monitors,now))
-        self.assertFalse(guard.admissible(short,dict(sequence,child_pid=42),monitors,now))
-        self.assertFalse(guard.admissible(short,dict(sequence,time=short['time']),monitors,now))
+    def test_quiet_live_signals_admit_without_the_removed_phase3_8_or_phase2_files(self):
+        # 23/11 cleanup removed target/phase3-8 and target/phase2-dpms-supervisor/run;
+        # before the fix this raised FileNotFoundError and every proof failed with exit 1.
+        with tempfile.TemporaryDirectory() as folder:
+            self.available(folder)
 
-    def test_unknown_or_lit_monitor_stale_state_and_child_close_gate(self):
-        now=datetime.datetime.now().astimezone();short=dict(state='WAITING',time=now.isoformat(),candidate='x');seq=dict(state='WAITING_SHORT',time=now.isoformat(),candidate='x')
-        for monitors in [[],[{}],[dict(dpmsStatus=True)],[dict(dpmsStatus=False),{}]]:
-            self.assertFalse(guard.admissible(short,seq,monitors,now))
-        self.assertFalse(guard.admissible(short,seq,[dict(name='DP-3',dpmsStatus=False)],now))
-        self.assertFalse(guard.admissible(dict(short,child_pid=123),seq,[dict(dpmsStatus=False)],now))
-        self.assertFalse(guard.admissible(dict(short,time='bad'),seq,[dict(dpmsStatus=False)],now))
+    def test_every_live_signal_yields(self):
+        active='MainPID=42\nActiveState=active\nResult=success\n'
+        cases=dict(player=dict(player=True),timing_main=dict(timing='main'),timing_worktree=dict(timing='worktree'),
+                   isolate=dict(isolate=True),probe=dict(ps='bash\nbb-probe\n'),
+                   phase2_unit=dict(units={'rpv-phase2-dpms-proof.service':active}),
+                   audio_unit_without_state=dict(units={'rpv-native-audio-wait.service':active}))
+        for name,signals in cases.items():
+            with self.subTest(name), tempfile.TemporaryDirectory() as folder:
+                if signals.get('timing') in ('main','worktree'):
+                    signals=dict(signals,timing=Path(folder)/signals['timing']/'target/cpu-proof-arbitration')
+                with self.assertRaises(guard.phase3.GpuUnavailable):self.available(folder,**signals)
 
-    def test_finished_sequence_requires_a_verified_matching_receipt_and_dark_outputs(self):
-        short=dict(state='STOPPED',candidate='x',exit_code=0,outcome=dict(state='PASSED'))
-        sequence=dict(state='PROOFS_FINISHED_NOT_PHASE_ACCEPTANCE',candidate='x')
-        monitors=[dict(name='DP-3',dpmsStatus=False),dict(name='HDMI-A-4',disabled=True)]
-        receipt=dict(state='SUBTITLE_PROOFS_FINISHED',candidate='x')
-        self.assertTrue(guard.finished_window(short,sequence,monitors,receipt))
-        for altered in [None,dict(receipt,candidate='old'),dict(receipt,state='WAITING')]:
-            self.assertFalse(guard.finished_window(short,sequence,monitors,altered))
-        self.assertFalse(guard.finished_window(short,dict(sequence,state='NORMAL_RESOURCES_RUNNING'),monitors,receipt))
-        self.assertFalse(guard.finished_window(short,sequence,[dict(name='DP-3',dpmsStatus=True),monitors[1]],receipt))
-        self.assertFalse(guard.finished_window(dict(short,child_pid=123),sequence,monitors,receipt))
+    def test_every_xid_latch_yields_including_the_main_checkout_one_from_a_worktree(self):
+        for latch in ['main/target/GPU-XID-STOP','worktree/target/GPU-XID-STOP','hypr/run/XID-ALERT']:
+            with self.subTest(latch), tempfile.TemporaryDirectory() as folder:
+                path=Path(folder)/latch;path.parent.mkdir(parents=True);path.write_text('Xid\n')
+                with self.assertRaisesRegex(guard.phase3.GpuUnavailable,'Xid'):self.available(folder)
+
+    def test_a_present_phase2_state_must_still_be_accepted_and_childless(self):
+        for text,admitted in [('{"state":"ACCEPTED","child_pid":null}',True),('{"state":"RUNNING","child_pid":null}',False),
+                              ('{"state":"ACCEPTED","child_pid":7}',False),('[]',False),('not json',False)]:
+            with self.subTest(text), tempfile.TemporaryDirectory() as folder:
+                path=Path(folder)/'main/target/phase2-dpms-supervisor/run/state.json'
+                path.parent.mkdir(parents=True);path.write_text(text)
+                if admitted:self.available(folder)
+                else:
+                    with self.assertRaises(guard.phase3.GpuUnavailable):self.available(folder)
+
+    def test_timing_intent_yields_through_run_before_any_spawn(self):
+        import fcntl
+        with tempfile.TemporaryDirectory() as folder:
+            items=self.live(folder);items[4]=patch.object(guard.cpu,'timing_pending',wraps=guard.cpu.timing_pending)
+            intent=Path(folder)/'main/target/cpu-proof-arbitration/timing-intent.lock';intent.parent.mkdir(parents=True)
+            (Path(folder)/'hypr').mkdir()
+            from contextlib import ExitStack
+            with ExitStack() as stack, intent.open('a+') as held:
+                for item in items:stack.enter_context(item)
+                spawn=stack.enter_context(patch.object(guard.subprocess,'Popen'))
+                fcntl.flock(held,fcntl.LOCK_EX)
+                self.assertEqual(guard.run(['true']),75)
+                spawn.assert_not_called()
 
     def test_audio_waiter_can_yield_only_with_a_fresh_pinned_waiting_state(self):
         now=datetime.datetime.now().astimezone()
