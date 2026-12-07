@@ -165,6 +165,15 @@ fn switching_every_track_while_buffered_rebuilds_active_cues_and_changes_generat
         media.cycle_subtitle().unwrap();
         assert_ne!(media.subtitle_revision().0, old);
         assert_eq!(media.subtitle_index, expected);
+        // The change returns at once: the old track's lines are gone, the new ones come
+        // when it lands.
+        assert!(media.subtitle_cues().is_empty());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while media.seeking().is_some() {
+            assert!(std::time::Instant::now() < deadline, "the change never landed");
+            media.advance(13.0).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         if expected.is_some() {
             assert!(
                 media

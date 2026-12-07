@@ -2,6 +2,21 @@
 use crate::{Error, Result};
 use rpv_image::{ColorSpec, Filter, Target, ToneDomain, ToneMap};
 pub const BUDGET: u64 = 256 * 1024 * 1024;
+/// The ceiling of a plan with the 2x network: its 3840x2160 picture from a 1080-line source
+/// (1088 coded lines), reduced to 1440 lines on a canvas up to 3440 wide, needs up to 389 MiB.
+/// A device that cannot allocate it fails the pipeline build, and the player then takes the 1x
+/// network (`build_settled` in the player).
+pub const NEURAL_2X_BUDGET: u64 = 400 * 1024 * 1024;
+/// The ceiling of a plan with these settings. Only the 2x network on a source above 800 lines
+/// (the 1080-line rule of the player's network choice) gets the larger ceiling: 480 and 720
+/// lines keep 256 MiB, so a large canvas still refuses them and they take the 1x network.
+pub fn budget_for(settings: &Settings) -> u64 {
+    if settings.neural && settings.edge && settings.source.visible[1] > 800 {
+        NEURAL_2X_BUDGET
+    } else {
+        BUDGET
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Packing {
     Planar,
@@ -131,6 +146,10 @@ impl Plan {
     }
     pub fn nominal_bytes(&self) -> u64 {
         self.nominal_bytes
+    }
+    /// The allocation ceiling of this plan ([`budget_for`]).
+    pub fn budget(&self) -> u64 {
+        budget_for(&self.settings)
     }
     /// Compact source planes: row-padded pairs of Y16 followed by co-sited CbCr16.
     /// No allocation/pass at all when disabled or outside 8/10-bit 4:2:0.
@@ -421,7 +440,7 @@ impl Plan {
             })
             .and_then(|v| v.checked_add(parameter_bytes as u64))
             .ok_or(Error::Invalid("production byte overflow"))?;
-        if nominal_bytes > BUDGET {
+        if nominal_bytes > budget_for(&settings) {
             return Err(Error::Invalid("production image budget"));
         }
         Ok(Self {
@@ -884,6 +903,68 @@ pub(crate) mod tests {
         assert!(Plan::new(s.clone(), 24_883_200).is_ok());
         s.neural = true;
         assert!(Plan::new(s, 24_883_200).is_err());
+    }
+    #[test]
+    fn the_2x_network_at_1080_lines_fits_its_own_ceiling_and_nothing_else_moves() {
+        let twice = |src: [u32; 2], out: [u32; 2], canvas: [u32; 2], upload: u64| {
+            let mut s = settings(src, out);
+            s.canvas = canvas;
+            s.neural = true;
+            s.edge = true;
+            Plan::new(s, upload)
+        };
+        // 1080p (and its 1088 coded lines) on 1440p, 4K and a 3440x1440 canvas, with the
+        // largest upload (10-bit 4:2:0 on the CPU path).
+        for (src, out, canvas) in [
+            ([1920, 1080], [2560, 1440], [2560, 1440]),
+            ([1920, 1080], [3840, 2160], [3840, 2160]),
+            ([1920, 1080], [2560, 1440], [3440, 1440]),
+            ([1920, 1088], [2560, 1451], [2560, 1451]),
+        ] {
+            let p = twice(src, out, canvas, 6_220_800).unwrap();
+            assert!(
+                p.nominal_bytes() > BUDGET || out[1] == 2160,
+                "{src:?} {canvas:?}"
+            );
+            assert!(p.nominal_bytes() <= NEURAL_2X_BUDGET, "{src:?} {canvas:?}");
+            assert_eq!(p.budget(), NEURAL_2X_BUDGET);
+            // The scaler reads the network's 2x picture.
+            assert_eq!(p.scaler_source(), [src[0] * 2, src[1] * 2]);
+        }
+        // 1080p on 5K or a 3440-wide 16:9 picture: refused, the 1x network takes it.
+        assert!(twice([1920, 1080], [5120, 2880], [5120, 2880], 6_220_800).is_err());
+        assert!(twice([1920, 1080], [3440, 1935], [3440, 1935], 6_220_800).is_err());
+        // 720 and 480 lines keep 256 MiB: on 4K (8- or 10-bit output) the 2x plan is refused
+        // as before and the 1x network takes it.
+        for (src, depth) in [([1280, 720], 8), ([1280, 720], 10), ([854, 480], 10)] {
+            let mut s = settings(src, [3840, 2160]);
+            s.canvas = [3840, 2160];
+            s.target.bit_depth = depth;
+            s.neural = true;
+            s.edge = true;
+            assert_eq!(budget_for(&s), BUDGET, "{src:?}");
+            assert!(
+                matches!(
+                    Plan::new(s, 1_382_400),
+                    Err(Error::Invalid("production image budget"))
+                ),
+                "{src:?} {depth}"
+            );
+        }
+        // Every plan without the 2x network keeps the old ceiling: 4K with the 1x network still
+        // does not fit, and a classic plan reports 256 MiB.
+        let mut s = settings([3840, 2160], [2560, 1440]);
+        s.neural = true;
+        assert!(Plan::new(s.clone(), 24_883_200).is_err());
+        s.edge = true;
+        s.neural = false;
+        assert_eq!(budget_for(&s), BUDGET);
+        assert_eq!(
+            Plan::new(settings([1920, 1080], [2560, 1440]), 0)
+                .unwrap()
+                .budget(),
+            BUDGET
+        );
     }
     #[test]
     fn edge_stage_doubles_what_the_scaler_reads_and_stays_within_the_budget_or_fails_cleanly() {

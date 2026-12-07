@@ -747,3 +747,266 @@ fn a_wake_is_kept_through_the_parks_of_the_decoder_itself() {
     rest.sleep(Duration::from_millis(20));
     assert!(start.elapsed() >= Duration::from_millis(20));
 }
+
+/// After a seek every packet takes `PACKET`, so the seek decodes over many slices; with `fail`,
+/// the read that many packets in fails.
+struct SlowPackets {
+    inner: Box<dyn Demuxer>,
+    after_seek: Option<usize>,
+    fail: Option<usize>,
+}
+const PACKET: Duration = Duration::from_millis(8);
+/// Far above a channel send or a queue drain, far below a seek of `PACKET`s.
+const AT_ONCE: Duration = Duration::from_millis(100);
+impl Demuxer for SlowPackets {
+    fn streams(&self) -> &[StreamInfo] {
+        self.inner.streams()
+    }
+    fn attachments(&self) -> &[Attachment] {
+        self.inner.attachments()
+    }
+    fn duration(&self) -> Option<Duration> {
+        self.inner.duration()
+    }
+    fn seek(&mut self, time: Duration, mode: SeekMode) -> Result<()> {
+        self.after_seek = Some(0);
+        self.inner.seek(time, mode)
+    }
+    fn read_packet(&mut self) -> Result<Option<Packet>> {
+        if let Some(read) = &mut self.after_seek {
+            thread::sleep(PACKET);
+            *read += 1;
+            if Some(*read) == self.fail {
+                return Err(Error::Invalid("broken packet".into()));
+            }
+        }
+        self.inner.read_packet()
+    }
+}
+
+fn slow_buffered(paused: bool, fail: Option<usize>) -> Playback {
+    let mut media = Decoder::open(&fixture()).unwrap();
+    media.audio.pause(paused);
+    media.advance(0.0).unwrap();
+    media.demux = Box::new(SlowPackets {
+        inner: media.demux,
+        after_seek: None,
+        fail,
+    });
+    let mut media = Playback::from_decoder(media);
+    media.start_buffering().unwrap();
+    until(|| {
+        media.advance(0.0).unwrap();
+        media.current.is_some()
+    });
+    media
+}
+
+/// Presents as the window does until the seek in flight lands: every presentation returns at
+/// once with a picture on screen. The jumps seen, in order, with the picture each put up.
+fn land(media: &mut Playback) -> Vec<(Jump, f64)> {
+    let mut jumps = Vec::new();
+    until(|| {
+        let started = std::time::Instant::now();
+        media.advance(media.audio.clock()).unwrap();
+        assert!(
+            started.elapsed() < AT_ONCE,
+            "presentation waited {:?} for the seek",
+            started.elapsed()
+        );
+        let shown = media
+            .current
+            .as_ref()
+            .expect("the seek blanked the screen")
+            .pts();
+        if let Some(jump) = media.take_jump() {
+            jumps.push((jump, seconds(shown, media.time_base)));
+        }
+        media.seeking().is_none()
+    });
+    jumps
+}
+
+#[test]
+fn an_async_seek_returns_at_once_shows_its_keyframe_then_lands_and_keeps_the_pause_state() {
+    for paused in [false, true] {
+        let mut media = slow_buffered(paused, None);
+        let started = std::time::Instant::now();
+        media.seek_async(1.0).unwrap();
+        assert!(
+            started.elapsed() < AT_ONCE,
+            "seek_async waited {:?}",
+            started.elapsed()
+        );
+        assert_eq!(media.seeking(), Some(1.0));
+        let jumps = land(&mut media);
+        let kinds: Vec<_> = jumps.iter().map(|j| j.0).collect();
+        assert_eq!(kinds, [Jump::Preview, Jump::Landed], "paused={paused}");
+        let (preview, landed) = (jumps[0].1, jumps[1].1);
+        assert!(
+            preview < landed,
+            "the preview {preview} is not before {landed}"
+        );
+        assert!((landed - 1.0).abs() < 0.05, "landed at {landed}");
+        assert_eq!(media.audio.paused(), paused);
+        assert!((media.audio.clock() - 1.0).abs() < 0.1);
+    }
+}
+
+#[test]
+fn a_newer_seek_cancels_the_one_in_flight_and_old_pictures_never_show() {
+    let mut media = slow_buffered(true, None);
+    media.seek_async(30.0).unwrap();
+    let past_end = media.seeking().unwrap();
+    assert!(
+        past_end < 2.1,
+        "the target past the end stayed at {past_end}"
+    );
+    media.seek_async(1.5).unwrap();
+    thread::sleep(Duration::from_millis(20));
+    media.seek_async(0.5).unwrap();
+    assert_eq!(media.seeking(), Some(0.5));
+    let jumps = land(&mut media);
+    assert_eq!(jumps.last().unwrap().0, Jump::Landed);
+    assert!((jumps.last().unwrap().1 - 0.5).abs() < 0.05);
+    for _ in 0..50 {
+        media.advance(0.5).unwrap();
+        let shown = seconds(media.current.as_ref().unwrap().pts(), media.time_base);
+        assert!(
+            (shown - 0.5).abs() < 0.05,
+            "a picture at {shown} replaced the target"
+        );
+        assert!(media.take_jump().is_none());
+        thread::sleep(Duration::from_millis(1));
+    }
+    // A blocking command right behind an async seek replaces it and answers.
+    media.seek_async(1.0).unwrap();
+    media.seek(0.0).unwrap();
+    assert_eq!(media.seeking(), None);
+    assert_eq!(
+        media.take_jump(),
+        Some(Jump::Landed),
+        "the replaced seek never settles"
+    );
+    assert_eq!(media.current.as_ref().unwrap().pts(), 0);
+}
+
+#[test]
+fn an_error_in_the_middle_of_a_seek_reaches_the_window() {
+    let mut media = slow_buffered(true, Some(5));
+    media.seek_async(1.0).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while media.advance(media.audio.clock()).is_ok() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the error never arrived"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn a_blocking_seek_through_the_worker_lands_on_the_same_picture_as_without_it() {
+    let picture = |buffered: bool| {
+        let mut media = Playback::open(&fixture()).unwrap();
+        media.audio.pause(true);
+        media.advance(0.0).unwrap();
+        if buffered {
+            media.start_buffering().unwrap();
+        }
+        media.seek(1.0).unwrap();
+        let Some(Frame::Cpu(f)) = media.current.take() else {
+            panic!("CPU fixture")
+        };
+        (
+            f.pts,
+            f.planes.into_iter().map(|p| p.data).collect::<Vec<_>>(),
+        )
+    };
+    assert_eq!(picture(true), picture(false));
+}
+
+#[test]
+fn a_track_change_returns_at_once_keeps_the_picture_and_lands_where_it_was() {
+    for paused in [true, false] {
+        let mut media = slow_buffered(paused, None);
+        // The fixture's one audio track: the cycle has nothing to change and never seeks.
+        let audio = media.audio_index;
+        media.cycle_audio().unwrap();
+        assert_eq!(media.audio_index, audio);
+        assert_eq!(media.seeking(), None);
+
+        let subtitle = media.subtitle_index;
+        let at = media.audio.clock();
+        let started = std::time::Instant::now();
+        media.cycle_subtitle().unwrap();
+        assert!(
+            started.elapsed() < AT_ONCE,
+            "the subtitle change waited {:?}",
+            started.elapsed()
+        );
+        assert_ne!(media.subtitle_index, subtitle, "the new track is not named at once");
+        assert!(media.subtitle_cues().is_empty(), "the old track's lines stayed");
+        let chosen = media.subtitle_index;
+        let jumps = land(&mut media);
+        let kinds: Vec<_> = jumps.iter().map(|j| j.0).collect();
+        assert_eq!(kinds, [Jump::Landed], "a track change flashed a keyframe");
+        assert!(
+            (jumps[0].1 - at).abs() < 0.1,
+            "landed at {} from {at}",
+            jumps[0].1
+        );
+        assert_eq!(media.subtitle_index, chosen);
+        assert_eq!(media.audio.paused(), paused);
+    }
+}
+
+#[test]
+fn a_track_change_during_a_seek_lands_on_the_seek_target_with_the_new_track() {
+    let mut media = slow_buffered(true, None);
+    media.seek_async(1.0).unwrap();
+    thread::sleep(Duration::from_millis(20));
+    let subtitle = media.subtitle_index;
+    media.cycle_subtitle().unwrap();
+    assert_eq!(media.seeking(), Some(1.0));
+    let jumps = land(&mut media);
+    let (last, shown) = *jumps.last().unwrap();
+    assert_eq!(last, Jump::Landed);
+    assert!((shown - 1.0).abs() < 0.05, "landed at {shown}");
+    assert_ne!(media.subtitle_index, subtitle);
+    assert!(media.audio.paused());
+    assert!((media.audio.clock() - 1.0).abs() < 0.1);
+}
+
+#[test]
+fn a_track_that_is_not_in_the_file_is_refused_before_anything_changes() {
+    let mut media = slow_buffered(true, None);
+    media.sidecar_shown = true;
+    let tracks = (media.audio_index, media.subtitle_index);
+    assert!(media.select_audio(u32::MAX).is_err());
+    assert!(media.select_subtitle(Some(u32::MAX)).is_err());
+    assert_eq!((media.audio_index, media.subtitle_index), tracks);
+    assert!(media.sidecar_shown, "a refused track hid the file beside the video");
+    assert_eq!(media.seeking(), None);
+}
+
+#[test]
+fn the_handle_cycles_tracks_in_the_decoder_order() {
+    let mut decoder = Decoder::open(&fixture()).unwrap();
+    decoder.audio.pause(true);
+    decoder.advance(0.0).unwrap();
+    let mut media = Playback::open(&fixture()).unwrap();
+    media.audio.pause(true);
+    media.advance(0.0).unwrap();
+    media.start_buffering().unwrap();
+    for _ in 0..4 {
+        decoder.cycle_audio().unwrap();
+        media.cycle_audio().unwrap();
+        land(&mut media);
+        assert_eq!(media.audio_index, decoder.audio_index);
+        decoder.cycle_subtitle().unwrap();
+        media.cycle_subtitle().unwrap();
+        land(&mut media);
+        assert_eq!(media.subtitle_index, decoder.subtitle_index);
+    }
+}

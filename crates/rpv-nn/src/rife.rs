@@ -16,8 +16,8 @@ use rpv_image_vk::production::DeviceOwner;
 use serde_json::Value;
 use std::{ops::Range, path::Path, sync::Arc};
 
-/// The compiled passes in pipeline order: colour, input 0..=4, final (`rife_wgsl::passes`).
-static PASSES: [&[u8]; 7] = [
+/// The compiled passes in pipeline order: colour, input 0..=4, final, fit, hold (`rife_wgsl::passes`).
+static PASSES: [&[u8]; 9] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-colour.spv.z")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-input0.spv.z")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-input1.spv.z")),
@@ -25,16 +25,37 @@ static PASSES: [&[u8]; 7] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-input3.spv.z")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-input4.spv.z")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-final.spv.z")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-fit.spv.z")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-hold.spv.z")),
 ];
 const BINDINGS: u32 = 12;
 /// Picture width and height, padded width and height, `zero`.
-const PUSH_BYTES: usize = 20;
+const PUSH_BYTES: usize = 24;
+/// Whether the final pass shows picture k where the two warps disagree (the hold pass, fix B). Off leaves the
+/// letter lock of the fit pass as it is. On by the owner's vote (6 screens won, 4 tied, none lost), large held
+/// areas included.
+pub(crate) const RIFE_HOLD: bool = true;
+
+/// [`RIFE_HOLD`], or `RPV_RIFE_HOLD` (`0` off, `1` on) read once per process, for A/B runs of one build.
+pub fn rife_hold() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_hold(std::env::var("RPV_RIFE_HOLD").ok().as_deref()))
+}
+pub(crate) fn parse_hold(v: Option<&str>) -> bool {
+    match v.map(str::trim) {
+        Some("0") => false,
+        Some("1") => true,
+        _ => RIFE_HOLD,
+    }
+}
 /// Indices into `Rife::buffers`: RGB of the two slots, head features of the two slots, the output, the five
 /// blocks' pass parameters.
 const RGB: usize = 0;
 const FEAT: usize = 2;
 const OUT: usize = 4;
 const PRM: usize = 5;
+const FIT: usize = 10;
+const HOLD: usize = 11;
 
 /// One file of the bundle and, for a block, the parameters of its input pass: per quad four gains, then the
 /// quad's scale four times.
@@ -329,7 +350,7 @@ impl Cache {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Step {
-    /// A pass: 0 colour, 1 + i block i's input, 6 final.
+    /// A pass: 0 colour, 1 + i block i's input, 6 final, 7 fit, 8 hold.
     Pass(usize),
     Head(usize),
     /// The copy of the head output into the newest slot.
@@ -339,7 +360,7 @@ pub(crate) enum Step {
 
 /// The steps for a head of `head` steps and blocks of `blocks` steps, and how many of them a pushed picture alone
 /// runs (colour, head, features); the rest is the pair.
-pub(crate) fn step_list(head: usize, blocks: [usize; 5]) -> (Vec<Step>, usize) {
+pub(crate) fn step_list(head: usize, blocks: [usize; 5], hold: bool) -> (Vec<Step>, usize) {
     let mut v = vec![Step::Pass(0)];
     v.extend((0..head).map(Step::Head));
     v.push(Step::Features);
@@ -347,6 +368,10 @@ pub(crate) fn step_list(head: usize, blocks: [usize; 5]) -> (Vec<Step>, usize) {
     for (i, &n) in blocks.iter().enumerate() {
         v.push(Step::Pass(1 + i));
         v.extend((0..n).map(|k| Step::Block(i, k)));
+    }
+    v.push(Step::Pass(7));
+    if hold {
+        v.push(Step::Pass(8));
     }
     v.push(Step::Pass(6));
     (v, push)
@@ -396,6 +421,19 @@ impl Rife {
         size: [u32; 2],
         source: (vk::Buffer, u64),
         budget: u64,
+    ) -> Result<Rife> {
+        Self::new_with_hold(owner, manifest, manifest_sha256, size, source, budget, rife_hold())
+    }
+
+    /// [`Rife::new_with_budget`] with the hold pass on or off whatever [`rife_hold`] says.
+    pub fn new_with_hold(
+        owner: Arc<dyn DeviceOwner>,
+        manifest: &Path,
+        manifest_sha256: &[u8; 32],
+        size: [u32; 2],
+        source: (vk::Buffer, u64),
+        budget: u64,
+        hold: bool,
     ) -> Result<Rife> {
         let [w, h] = size;
         if w == 0 || h == 0 || w > 16384 || h > 16384 {
@@ -457,12 +495,12 @@ impl Rife {
             }
             blocks.push(plan);
         }
-        let mut words = [w, h, pw, ph, 0].into_iter().flat_map(|x| x.to_le_bytes());
+        let mut words = [w, h, pw, ph, 0, u32::from(hold)].into_iter().flat_map(|x| x.to_le_bytes());
         let (head_steps, block_steps) = (
             head.steps(),
             blocks.iter().map(Plan::steps).collect::<Vec<_>>(),
         );
-        let (steps, push_steps) = step_list(head_steps, block_steps.try_into().unwrap());
+        let (steps, push_steps) = step_list(head_steps, block_steps.try_into().unwrap(), hold);
         let g = |a: u32, b: u32| [a.div_ceil(8), b.div_ceil(8), 1];
         let mut r = Rife {
             owner: owner.clone(),
@@ -476,7 +514,7 @@ impl Rife {
             sets: Vec::new(),
             groups: std::iter::once(g(pw, ph))
                 .chain(SCALES.iter().map(|&s| g(pw / s, ph / s)))
-                .chain([g(w, h)])
+                .chain([g(w, h), [pw / 8, ph / 8, 1], g(pw / 32, ph / 32)])
                 .collect(),
             steps,
             push_steps,
@@ -509,6 +547,13 @@ impl Rife {
                 std::ptr::copy_nonoverlapping(p.params.as_ptr(), ptr, p.params.len());
                 d.unmap_memory(b.1);
             }
+        }
+        // The fit pass's cells (four quads per 8x8 pixels) and the hold pass's texels (one per 32x32 pixels).
+        for bytes in [quads(pw / 8, ph / 8) * 4, quads(pw / 32, ph / 32)] {
+            r.buffers
+                .push((create_buffer(d, bytes)?, vk::DeviceMemory::null()));
+            let b = r.buffers.last_mut().unwrap();
+            b.1 = allocate_for(&*owner, b.0, &local)?;
         }
         unsafe {
             let bindings: Vec<_> = (0..BINDINGS)
@@ -576,7 +621,11 @@ impl Rife {
                     let outputs = |n: usize| (0..n).map(|j| (4 + j as u32, r.blocks[j].output().0));
                     match pass {
                         0 => of = vec![(11, source.0), (10, b(RGB + k)), (9, r.head.input().0)],
-                        6 => of.extend(outputs(5).chain([(10, b(OUT))])),
+                        6 => of.extend(
+                            outputs(5).chain([(2, b(FIT)), (3, b(HOLD)), (10, b(OUT))]),
+                        ),
+                        7 => of.extend(outputs(5).chain([(10, b(FIT))])),
+                        8 => of = vec![(2, b(FIT)), (10, b(HOLD))],
                         _ => {
                             let i = pass - 1;
                             of.extend([(2, b(FEAT + 1 - k)), (3, b(FEAT + k))]);
@@ -678,13 +727,20 @@ impl Rife {
         self.steps.len()
     }
 
-    /// A name per step: colour, head.N, features, inputI, blockI.N, final.
+    /// Whether this runner runs the hold pass ([`rife_hold`] when it was made).
+    pub fn hold(&self) -> bool {
+        self.steps.contains(&Step::Pass(8))
+    }
+
+    /// A name per step: colour, head.N, features, inputI, blockI.N, fit, hold, final.
     pub fn step_names(&self) -> Vec<String> {
         self.steps
             .iter()
             .map(|s| match *s {
                 Step::Pass(0) => "colour".into(),
                 Step::Pass(6) => "final".into(),
+                Step::Pass(7) => "fit".into(),
+                Step::Pass(8) => "hold".into(),
                 Step::Pass(p) => format!("input{}", p - 1),
                 Step::Head(k) => format!("head.{k}"),
                 Step::Features => "features".into(),
@@ -707,7 +763,7 @@ impl Rife {
 
     /// For tools and tests, the buffer behind a stored vector's name: rgb0/rgb1 and head0/head1 (the previous
     /// and the newest picture), blockI_codes (block I's input, clobbered when the block runs), blockI_k2 (its
-    /// output), final_ycc. In the activation layout (codes packed four per word).
+    /// output), fit, hold, final_ycc. In the activation layout (codes packed four per word).
     pub fn buffer(&self, name: &str) -> Option<(vk::Buffer, u64)> {
         let k = self.cache.newest;
         let own = |i: usize, len: u64| Some((self.buffers[i].0, len));
@@ -725,6 +781,8 @@ impl Rife {
             "head0" => own(FEAT + 1 - k, feat),
             "head1" => own(FEAT + k, feat),
             "final_ycc" => Some(self.output()),
+            "fit" => own(FIT, rgb / 16),
+            "hold" => own(HOLD, rgb / 1024),
             _ => {
                 let rest = name.strip_prefix("block")?;
                 if let Some(i) = rest.strip_suffix("_codes") {

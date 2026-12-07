@@ -1738,7 +1738,7 @@ fn rife_manifest_rules() {
 #[test]
 fn rife_steps_and_picture_cache() {
     use super::rife::{Cache, Counters, Step, step_list};
-    let (steps, push) = step_list(3, [2, 1, 1, 1, 4]);
+    let (steps, push) = step_list(3, [2, 1, 1, 1, 4], true);
     assert_eq!(push, 5);
     assert_eq!(
         steps[..push],
@@ -1750,12 +1750,16 @@ fn rife_steps_and_picture_cache() {
             Step::Features
         ]
     );
-    assert_eq!(steps.len(), push + 5 + 9 + 1);
+    assert_eq!(steps.len(), push + 5 + 9 + 3);
     assert_eq!(
         steps[push..push + 3],
         [Step::Pass(1), Step::Block(0, 0), Step::Block(0, 1)]
     );
-    assert_eq!(*steps.last().unwrap(), Step::Pass(6));
+    // The fit and hold passes feed the final pass.
+    assert_eq!(
+        steps[steps.len() - 3..],
+        [Step::Pass(7), Step::Pass(8), Step::Pass(6)]
+    );
     let mut c = Cache::default();
     // Every step the push handed out, recorded in order and submitted (what the player does).
     let all = |c: &mut Cache| {
@@ -1829,7 +1833,7 @@ fn record(
 #[test]
 fn rife_pair_steps_are_refused_after_open_reset_and_cut() {
     use super::rife::{Cache, step_list};
-    let (steps, push) = step_list(3, [2, 1, 1, 1, 4]);
+    let (steps, push) = step_list(3, [2, 1, 1, 1, 4], true);
     let n = steps.len();
     let mut c = Cache::default();
     // Before any push: nothing is admitted.
@@ -1866,7 +1870,7 @@ fn rife_pair_steps_are_refused_after_open_reset_and_cut() {
 #[test]
 fn rife_a_picture_pairs_only_once_its_submit_is_confirmed() {
     use super::rife::{Cache, Stored, step_list};
-    let (steps, push) = step_list(3, [2, 1, 1, 1, 4]);
+    let (steps, push) = step_list(3, [2, 1, 1, 1, 4], true);
     let n = steps.len();
     let stored = |c: &mut Cache| {
         c.push(false);
@@ -1915,7 +1919,7 @@ fn rife_a_picture_pairs_only_once_its_submit_is_confirmed() {
 #[test]
 fn rife_ranges_that_skip_or_go_back_are_refused() {
     use super::rife::{Cache, step_list};
-    let (steps, push) = step_list(3, [2, 1, 1, 1, 4]);
+    let (steps, push) = step_list(3, [2, 1, 1, 1, 4], true);
     let n = steps.len();
     let mut c = Cache::default();
     c.push(false);
@@ -1954,10 +1958,11 @@ fn frame_in_refuses_a_crop_past_the_views() {
     assert!(frame_in_crop(size, [1920, 1088], [0, 7]).is_err(), "odd crop");
 }
 
-/// A key-less model with a 64->64 3x3 convolution: ce9dd42 listed that shape for RIFE (split output); here it
-/// stays on the generic loop, as before ce9dd42 (no variant had that shape then).
+/// A key-less model with a 64->64 3x3 convolution: ce9dd42 listed that shape for RIFE (split output), a bundle
+/// part's form; a model outside a bundle reads its own line (`n` in `variants.txt`, the SD restoration network's),
+/// never RIFE's, and a bundle part never reads that one.
 #[test]
-fn a_rife_shape_outside_a_bundle_part_keeps_the_generic_loop() {
+fn a_rife_shape_outside_a_bundle_part_reads_its_own_line() {
     let conv = |i: &str, o: &str, cin: u32, cout: u32, w: &str| {
         json!({"op": "Conv2d", "in": [i], "out": o, "cin": cin, "cout": cout, "k": 3, "stride": 1, "pad": 1,
             "dilation": 1, "groups": 1, "weight": w, "bias": null})
@@ -1974,12 +1979,15 @@ fn a_rife_shape_outside_a_bundle_part_keeps_the_generic_loop() {
     let m = parse(&container(&keys, &ops, &[("w0", 64, 3, 3), ("w1", 64, 64, 3), ("w2", 4, 64, 3)])).unwrap();
     assert!(!m.bundle);
     let f = super::int8::Forms::int8(&m, true).unwrap();
-    assert!(!f.variant[2], "64->64 k3 is not a variant outside a bundle part");
-    let generic = super::int8::Forms::int8(&m, false).unwrap();
-    assert_eq!(f.generic_steps(&m), 2, "as at ce9dd42^ (measured there)");
-    assert!(generic.generic_steps(&m) >= f.generic_steps(&m));
-    // The shape is listed, for bundle parts.
-    assert!(super::int8::shapes().any(|s| s == [64, 64, 3, 1]));
+    assert!(f.variant[2], "64->64 k3 runs the standalone line");
+    let key = f.key(&m, 2);
+    assert_eq!((key.split, key.px, key.tile, key.epi), (0, 1, false, Epi::Relu), "{key:?}");
+    assert!(super::exec::VARIANTS.iter().any(|(k, _)| *k == key));
+    // The bundle's lines are what they were: RIFE's split form only, no standalone line.
+    assert!(super::int8::shapes(true).any(|s| s == [64, 64, 3, 1]));
+    assert_eq!(super::int8::shapes(true).filter(|s| *s == [64, 64, 3, 1]).count(), 1);
+    assert!(!super::int8::shapes(true).any(|s| s == [64, 12, 3, 1]));
+    assert!(super::int8::shapes(false).any(|s| s == [64, 12, 3, 1]));
 }
 
 #[test]
@@ -2064,4 +2072,23 @@ fn rife_bundle_manifest_parses_with_the_vectors_sha() {
         parts.iter().map(|p| p.params.len()).collect::<Vec<_>>(),
         [0, 32, 56, 56, 56, 56]
     );
+}
+
+#[test]
+fn the_hold_switch_drops_the_hold_pass_and_nothing_else() {
+    use super::rife::{RIFE_HOLD, Step, parse_hold, step_list};
+    let (on, push) = step_list(3, [2, 1, 1, 1, 4], true);
+    let (off, push_off) = step_list(3, [2, 1, 1, 1, 4], false);
+    assert_eq!(push, push_off);
+    assert_eq!(on.iter().filter(|s| **s != Step::Pass(8)).collect::<Vec<_>>(), off.iter().collect::<Vec<_>>());
+    assert_eq!(on.len(), off.len() + 1);
+    assert_eq!(off[off.len() - 2..], [Step::Pass(7), Step::Pass(6)]);
+    assert!(parse_hold(None) == RIFE_HOLD && parse_hold(Some(" 1 ")) && !parse_hold(Some("0")));
+    for bad in ["", "x", "2", "off"] {
+        assert_eq!(parse_hold(Some(bad)), RIFE_HOLD, "{bad:?}");
+    }
+    // The final pass reads the hold texels in one place, under the switch.
+    let wgsl = super::rife_wgsl::final_wgsl();
+    assert_eq!(wgsl.matches("holds(px, py)").count(), 1);
+    assert!(wgsl.contains("if (p.hold != 0u) { hs = holds(px, py); }"));
 }

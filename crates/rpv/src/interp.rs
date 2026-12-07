@@ -684,7 +684,8 @@ impl Interp {
                 Some(blend) if camera => blend.clone(),
                 _ => p.frame.clone(),
             };
-            let taps = self.pics[usize::from(alpha > 0.5)].taps;
+            // The profile counts the picture sampled: a alone in the camera modes, the nearer in All.
+            let taps = self.pics[usize::from(alpha > 0.5 && self.mode == Mode::All)].taps;
             let shift_at_a = self.path.shift(a_ns, b_ns, a_ns, self.mode != Mode::All);
             let synth = CanvasSynth {
                 id: rpv_core::next_picture_id(),
@@ -757,8 +758,8 @@ impl Interp {
             self.mode == Mode::All,
         ) {
             Ok(frame) => {
-                // The profile counts the picture the camera branch samples: the nearer one.
-                let taps = self.pics[usize::from(alpha > 0.5)].taps;
+                // The profile counts the picture sampled: a alone in the camera modes, the nearer in All.
+                let taps = self.pics[usize::from(alpha > 0.5 && self.mode == Mode::All)].taps;
                 self.last_taps = taps;
                 self.last_step = (alpha, shift);
                 self.last_instant_ns = Some(if self.mode == Mode::Steady {

@@ -1007,7 +1007,7 @@ fn picture(got: &[f32], want: &[f32], pixels: usize) -> (f64, f64, f64, bool) {
 
 /// `rife-equal --manifest <json> --vectors <dir> --report <tsv> [--cases a,b] [--cache <case>]`: per case the whole
 /// chain from the two restored pictures (colour, head and block outputs read back on the way), then each input
-/// pass and the final pass alone on the stored inputs; with `--cache`, the pairs (a, b), (b, a) on one runner
+/// pass, the fit, hold and final passes alone on the stored inputs; with `--cache`, the pairs (a, b), (b, a) on one runner
 /// against a fresh runner's (b, a).
 fn rife_equal(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
     let manifest = std::path::PathBuf::from(option(args, "--manifest")?);
@@ -1064,7 +1064,8 @@ fn rife_equal(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
         let pixels = (w * h) as usize;
         let src = source_buffer(gpu, u64::from(w * h) * 16)?;
         let source = (src.1, u64::from(w * h) * 16);
-        let new = || Rife::new(owner.clone(), &manifest, &msha, [w, h], source);
+        // The vectors are the chain with the hold on, whatever the default or the environment says.
+        let new = || Rife::new_with_hold(owner.clone(), &manifest, &msha, [w, h], source, NN_BUDGET, true);
         let push = |r: &mut Rife, input: &str, cut: bool| -> Res<u64> {
             let (data, shape) = tensor(input)?;
             upload(&*owner, q, f, source.0, &to_quads(&bytes_f32(&data), shape))?;
@@ -1166,6 +1167,17 @@ fn rife_equal(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
                     Some(x <= 1.0 && share <= 1e-4),
                 );
             }
+            // The fit and hold passes alone, each from the stored output of the pass before it; the gates are
+            // in the passes' own units (levels and sums of levels; shares of 1).
+            for (name, gate) in [("fit", 0.5), ("hold", 0.005)] {
+                let s = at(name)?;
+                r.run(q, f, g, s..s + 1)?;
+                let (want, shape) = tensor(name)?;
+                let (m, x) = mean_max(&read(&r, name, shape, false)?, &bytes_f32(&want));
+                row(&mut tsv, cname, name, m, x, 0.0, Some(x <= gate));
+                let (buffer, _) = r.buffer(name).ok_or("buffer")?;
+                upload(&*owner, q, f, buffer, &to_quads(&bytes_f32(&want), shape))?;
+            }
             let s = at("final")?;
             r.run(q, f, g, s..s + 1)?;
             let (want, shape) = tensor("final_ycc")?;
@@ -1218,10 +1230,12 @@ fn rife_equal(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
     Ok(i32::from(!all_ok))
 }
 
-/// `rife-pair --manifest <json> --input0 <f32> --input1 <f32> --size WxH [--dump <f32>] [--report <json>]
-/// [--runs W:R]`: pushes the two restored pictures (`(3, h, w)` floats) into one runner, runs the pair, writes
-/// the invented picture (`(3, h, w)` floats) and, with `--report`, the per-step medians of `W` warm-up and `R`
+/// `rife-pair --manifest <json> --input0 <f32> --input1 <f32> --size WxH [--dump <f32>] [--dump-maps <f32>]
+/// [--report <json>] [--runs W:R]`: pushes the two restored pictures (`(3, h, w)` floats) into one runner, runs
+/// the pair, writes the invented picture (`(3, h, w)` floats), with `--dump-maps` the fit and hold passes'
+/// outputs (`(16, ph / 8, pw / 8)` then `(2, ph / 32, pw / 32)` floats) and, with `--report`, the per-step medians of `W` warm-up and `R`
 /// measured runs of every step (cache in use: one colour pass and one head per pair).
+/// `RPV_RIFE_HOLD=0` in the environment runs it without the hold pass (the hold map is then written as zeros).
 fn rife_pair(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
     let manifest = std::path::PathBuf::from(option(args, "--manifest")?);
     let [w, h] = size_arg(option(args, "--size")?)?;
@@ -1237,6 +1251,12 @@ fn rife_pair(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
         (src.1, u64::from(w * h) * 16),
     )?;
     let shape = [3, h as usize, w as usize];
+    if !r.hold() {
+        // Texels that would hold the whole picture: an off run that still read them shows picture k everywhere.
+        let (buffer, len) = r.buffer("hold").ok_or("buffer")?;
+        let ones: Vec<u8> = std::iter::repeat_n(1f32.to_le_bytes(), len as usize / 4).flatten().collect();
+        upload(&*owner, q, f, buffer, &ones)?;
+    }
     for (i, input) in ["--input0", "--input1"].iter().enumerate() {
         let picture = floats(std::path::Path::new(option(args, input)?))?;
         if picture.len() != 3 * (w * h) as usize {
@@ -1249,6 +1269,24 @@ fn rife_pair(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
     if let Ok(path) = option(args, "--dump") {
         let (buffer, len) = r.output();
         let out = from_quads(&download(&*owner, q, f, buffer, len)?, shape, false);
+        std::fs::write(
+            path,
+            out.iter()
+                .flat_map(|x| x.to_le_bytes())
+                .collect::<Vec<u8>>(),
+        )?;
+    }
+    if let Ok(path) = option(args, "--dump-maps") {
+        // What decided where picture k shows: the fit cells then the hold texels, planar.
+        let (pw, ph) = (w.div_ceil(64) as usize * 64, h.div_ceil(64) as usize * 64);
+        let mut out = Vec::new();
+        for (name, shape) in [("fit", [16, ph / 8, pw / 8]), ("hold", [2, ph / 32, pw / 32])] {
+            let (buffer, len) = r.buffer(name).ok_or("buffer")?;
+            let map = from_quads(&download(&*owner, q, f, buffer, len)?, shape, false);
+            // With the hold off nothing is held: the map says so, whatever the unused texels contain.
+            let used = name != "hold" || r.hold();
+            out.extend(map.iter().map(|&x| if used { x } else { 0.0 }));
+        }
         std::fs::write(
             path,
             out.iter()

@@ -33,7 +33,7 @@ pub use exec::{
     BAND_GRAIN_MS, MAX_BANDS, Plan, Precision, SampleProbe, band_counts, download, upload,
 };
 pub use frame::{FRAME_IN_SETS, FrameIn, FrameOut};
-pub use rife::{Counters, Rife};
+pub use rife::{Counters, Rife, rife_hold};
 use serde_json::Value;
 pub use sha256::sha256;
 use std::collections::HashMap;

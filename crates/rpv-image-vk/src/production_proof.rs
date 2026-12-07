@@ -2,7 +2,7 @@
 use crate::{
     Context, Error, Result,
     engine::{Buffer, checked_queue, finish_wait},
-    graph::{BUDGET, Plan},
+    graph::Plan,
     production::{Input, Pipeline},
 };
 use ash::vk;
@@ -216,8 +216,9 @@ fn run_impl(
         )?;
     }
     // Upload and retire staging before allocating the large float intermediates.
-    // Every point in this sequence stays within the same256MiB envelope.
-    let mut remaining = BUDGET;
+    // Every point in this sequence stays within the plan's own ceiling (`budget_for`).
+    let budget = plan.budget();
+    let mut remaining = budget;
     let native = if native {
         let mut n = crate::native_proof::Native::new(ctx.clone(), source, bytes, &mut remaining)?;
         unsafe {
@@ -253,7 +254,7 @@ fn run_impl(
     } else {
         None
     };
-    let source_bytes = BUDGET - remaining;
+    let source_bytes = budget - remaining;
     let upload = if native.is_some() {
         4
     } else {
@@ -282,7 +283,7 @@ fn run_impl(
     let oracle_bytes = source_bytes
         + unsafe { d.get_buffer_memory_requirements(linear.info().buffer) }.size
         + unsafe { d.get_buffer_memory_requirements(encoded.info().buffer) }.size;
-    if pipeline.allocated_bytes() + oracle_bytes > BUDGET {
+    if pipeline.allocated_bytes() + oracle_bytes > budget {
         return Err(Error::Invalid(
             "production plus bounded oracle memory budget",
         ));

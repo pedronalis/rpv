@@ -88,7 +88,7 @@ pub(super) struct NeuralState {
     /// plan proves wrong for the file, so the next open measures again.
     cost_entry: Option<std::path::PathBuf>,
     /// The slices of the plan above, its step costs cut for this screen
-    /// ([`neural_slices::restoration_cut`]); cut anew when the screen changes.
+    /// ([`neural_slices::restoration_cut_for`]); cut anew when the screen changes.
     cuts: Vec<std::ops::Range<usize>>,
     /// The step costs of the plan above, measured when it was created or read from the cache.
     costs: Vec<f64>,
@@ -656,7 +656,13 @@ fn build_plan(r: Request, stop: &std::sync::atomic::AtomicBool) -> Done {
             return Err("network off, the player is closing".to_string());
         }
         let [w, h] = r.extent;
-        let nn_budget = neural::effective_nn_budget(owner.available_vram_bytes(), 0);
+        // `RPV_PROOF_NN_BUDGET_MIB`: a smaller budget, to prove what follows a plan that does not fit.
+        let proof_cap = std::env::var("RPV_PROOF_NN_BUDGET_MIB")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .map_or(u64::MAX, |mib| mib << 20);
+        let nn_budget =
+            neural::effective_nn_budget(owner.available_vram_bytes(), 0).min(proof_cap);
         let mut plan = rpv_nn::Plan::new(
             owner.clone(),
             &r.model,
@@ -982,8 +988,29 @@ impl Gpu {
     pub fn full_motion_refused(&self) -> bool {
         self.rife2x_beside_ro() == neural::Beside::Off
     }
+    /// The network whose plan the unified cut shares the screen with: the plan running, else the
+    /// one decided for the file (its plan not built yet).
+    fn co_net(n: &NeuralState) -> Option<Net> {
+        n.plans
+            .as_ref()
+            .map(|(net, ..)| *net)
+            .or(n.decided.map(|(net, _)| net))
+    }
+    /// The unified cut of restoration and "rife2x" (`rife`: RIFE's step costs), every caller's:
+    /// none beside a network "rife2x" never shares the screen with ([`neural::rife2x_shares_with`]).
+    fn co_cut(
+        n: &NeuralState,
+        rife: &[f64],
+        draws: Option<u32>,
+        interval_ns: Option<u64>,
+    ) -> Option<neural_slices::UnifiedCut> {
+        if !Self::co_net(n).is_none_or(neural::rife2x_shares_with) {
+            return None;
+        }
+        neural_slices::unified_cut(&n.costs, rife, draws, interval_ns)
+    }
     fn co_fits_from_state(n: &NeuralState) -> Option<bool> {
-        if n.paired_co_refused {
+        if n.paired_co_refused || !Self::co_net(n).is_none_or(neural::rife2x_shares_with) {
             return Some(false);
         }
         if n.plans.is_none() {
@@ -991,10 +1018,7 @@ impl Gpu {
         }
         let (draws, interval) = (n.frame_draws?, n.present_ns?);
         if let Some(p) = &n.paired {
-            return Some(
-                neural_slices::unified_cut(&n.costs, &p.costs, Some(draws), Some(interval))
-                    .is_some(),
-            );
+            return Some(Self::co_cut(n, &p.costs, Some(draws), Some(interval)).is_some());
         }
         let room = neural_slices::unified_restore_room(&n.costs, Some(draws), Some(interval))?;
         if !room {
@@ -1003,7 +1027,7 @@ impl Gpu {
         if let Some(sz) = n.paired_size
             && let Some((cached_sz, Some(cached))) = &n.paired_cached_costs
             && *cached_sz == sz
-            && neural_slices::unified_cut(&n.costs, cached, Some(draws), Some(interval)).is_none()
+            && Self::co_cut(n, cached, Some(draws), Some(interval)).is_none()
         {
             return Some(false);
         }
@@ -1046,7 +1070,7 @@ impl Gpu {
             let cut = {
                 let n = &self.quality_neural;
                 let p = n.paired.as_ref().unwrap();
-                neural_slices::unified_cut(&n.costs, &p.costs, n.frame_draws, n.present_ns)
+                Self::co_cut(n, &p.costs, n.frame_draws, n.present_ns)
             };
             if let Some(cut) = cut {
                 let n = &mut self.quality_neural;
@@ -1090,7 +1114,7 @@ impl Gpu {
         let (net, extent, plan) = (*net, *extent, plan.clone());
         let n = &mut self.quality_neural;
         let Some((budget, cuts)) =
-            neural_slices::restoration_cut(&n.costs, n.frame_draws, n.present_ns)
+            neural_slices::restoration_cut_for(net, &n.costs, n.frame_draws, n.present_ns)
         else {
             return;
         };
@@ -1164,7 +1188,7 @@ impl Gpu {
                 // the plan for the candidate that fits.
                 let n = &self.quality_neural;
                 let (budget, cuts) =
-                    neural_slices::restoration_cut(&costs, n.frame_draws, n.present_ns)
+                    neural_slices::restoration_cut_for(job.net, &costs, n.frame_draws, n.present_ns)
                         .unwrap_or_else(|| (budget, neural_slices::slices(&costs, budget)));
                 eprintln!(
                     "rpv: neural plan {:?} {}x{} steps={} slices={} cached={} budget_ms={:.2} total_ms={:.2} step_ms={:.2?}",
@@ -1239,7 +1263,7 @@ impl Gpu {
             costs,
             prepare_render: {
                 let mut key = key.clone();
-                key.set_neural(true, net == Net::Restore2xAnime)
+                key.set_neural(true, net.is_2x())
                     .then_some(key.settings)
             },
         };
@@ -1374,25 +1398,19 @@ impl Gpu {
             memory_ok,
         };
         let choice = neural::decide(&situation);
-        // The 2x network first for what it serves; where it is refused, the 1x anime network
-        // (contract: 1x for anime always).
+        // The larger 2x network where it serves, the 2x network, then the 1x anime network
+        // (contract: 1x for anime always): each refused one gives way to the next.
         let mut candidates = match choice {
             Choice::Restore1x(Content::Anime) => vec![Net::Restore1xAnime],
             Choice::Restore1x(Content::Film) => vec![Net::Restore1xFilm],
-            Choice::Upscale2x => {
-                let mut v = vec![Net::Restore2xAnime];
-                if models.restore1x_anime {
-                    v.push(Net::Restore1xAnime);
-                }
-                v
-            }
+            Choice::Upscale2x => neural::upscale_candidates(situation.source[1], models),
             _ => {
                 self.quality_neural.off = neural::decide_off(&situation);
                 return Some(false);
             }
         };
         // A candidate with no cut that fits the draws a frame gets, at any budget under the
-        // ceiling ([`neural_slices::restoration_cut`]), would show some frames classic: skipped
+        // ceiling ([`neural_slices::restoration_cut_for`]), would show some frames classic: skipped
         // while that holds, and the next candidate is tried. Derived at every decision from
         // stable inputs, never latched, so a refresh, monitor or pacing change reaches it both
         // ways. Costs unknown yet are read from stored costs first, so a plan that does not fit
@@ -1429,7 +1447,7 @@ impl Gpu {
         }
         let blocked = |me: &Self, net: Net| {
             // The 2x picture did not fit before for this geometry: this file takes the classic path.
-            (net == Net::Restore2xAnime
+            (net.is_2x()
                 && me.quality_edge_blocked == Some((s.visible, key.settings.canvas)))
                 || me
                     .quality_neural
@@ -1458,7 +1476,19 @@ impl Gpu {
             }
         };
         // The first choice given up for the file, kept beside the network that runs in its place.
-        let (first, last) = (candidates[0], candidates[candidates.len() - 1]);
+        // The larger 2x network is a try in front of the 2x one: passing it over is no skip to
+        // report (the picture is the 2x one either way), so the report reads as without it.
+        let reported: Vec<Net> = candidates
+            .iter()
+            .copied()
+            .filter(|n| *n != Net::Restore2xAnimeSd)
+            .collect();
+        let reported = if reported.is_empty() {
+            &candidates[..]
+        } else {
+            &reported[..]
+        };
+        let (first, last) = (reported[0], reported[reported.len() - 1]);
         let first_off = blocked(self, first).then(|| why(self, first));
         let last_off = blocked(self, last).then(|| why(self, last));
         for net in &candidates {
@@ -2099,7 +2129,7 @@ impl Gpu {
                 let (full_ms, after_new_ms, co_tag) = if restoring && neural::unified_co_enabled() {
                     let cut = {
                         let n = &self.quality_neural;
-                        neural_slices::unified_cut(&n.costs, &costs, n.frame_draws, n.present_ns)
+                        Self::co_cut(n, &costs, n.frame_draws, n.present_ns)
                     };
                     let Some(cut) = cut else {
                         self.quality_neural.paired_co_refused = true;
@@ -2535,7 +2565,7 @@ impl Gpu {
     /// After the refresh's draw: unified arbiter when restoration and RIFE are both active
     /// (priority 1: restoration slice; priority 2: RIFE slice, never on `new_picture` and never
     /// overlapping fences), or solo RIFE submission when restoration slicing is inactive.
-    pub fn paired_submit(&mut self, motion: Option<&mut rpv_vkvideo::Motion>) {
+    pub fn paired_submit(&mut self, motion: Option<&mut rpv_vkvideo::Motion>, motion_failed: bool) {
         // A stopped build is collected and discarded here too: after quality falls back nothing
         // calls `paired_mode`, and its result would hold its memory until exit.
         if self
@@ -2584,6 +2614,14 @@ impl Gpu {
                 unsafe { self.submit_slice_checked() };
                 return;
             }
+        }
+        // The plan can be ready before the motion engine (cold shader cache): no RIFE slice until
+        // it is in, so the pair is not refused for the file.
+        if neural_slices::paired_waits_for_motion(motion.is_some(), motion_failed) {
+            if self.paired_engaged() {
+                trace(seq, format_args!("nomotion new {new_picture}"));
+            }
+            return;
         }
         let Some(step) = self
             .quality_neural
@@ -3075,7 +3113,7 @@ impl Gpu {
         let wanted_net = self.neural_net(&key, 0.0);
         key.set_neural(
             wanted_net.is_some(),
-            wanted_net == Some(Net::Restore2xAnime),
+            wanted_net.is_some_and(Net::is_2x),
         );
         key.settings.linear_fp16 =
             self.quality_float16 && !matches!(key.settings.color.transfer, 16 | 18);
@@ -3132,7 +3170,7 @@ impl Gpu {
         let wanted_net = self.neural_net(&key, loss);
         key.set_neural(
             wanted_net.is_some(),
-            wanted_net == Some(Net::Restore2xAnime),
+            wanted_net.is_some_and(Net::is_2x),
         );
         key.settings.linear_fp16 =
             self.quality_float16 && !matches!(key.settings.color.transfer, 16 | 18);
@@ -3216,11 +3254,8 @@ impl Gpu {
         if built.is_ok() {
             self.ensure_osd_format()
                 .map_err(|_| rpv_image_vk::Error::Invalid("osd pipeline format"))?;
-            let overlay = self.overlay_format();
-            if self.subtitles.as_ref().is_some_and(|s| s.format != overlay) {
+            if self.ensure_subtitle_format().is_err() {
                 self.subtitles = None;
-                self.subtitles = self.create_subtitles().ok();
-                self.subtitle_dirty = true;
             }
             trace(
                 self.present_id + 1,
@@ -4665,6 +4700,45 @@ mod tests {
         let _ = std::fs::remove_dir(&dir);
     }
     #[test]
+    fn complete_motion_beside_the_larger_2x_network_runs_as_camera_mode_even_when_it_fits() {
+        // 640x360 anime at 24 fps on 165 Hz: the larger 2x network (~2.8 ms) and RIFE fit one
+        // unified cut, yet "all" beside that network runs as the camera mode.
+        let (draws, present) = (Some(6), Some(6_060_606));
+        let rife = vec![1.9 / 162.0; 162];
+        let state = |net| {
+            let mut n = NeuralState::new(neural::NeuralKey::Off);
+            n.restoration = Some(true);
+            n.decided = Some((net, [640, 360]));
+            n.costs = vec![2.8 / 18.0; 18];
+            (n.frame_draws, n.present_ns) = (draws, present);
+            n
+        };
+        let fits =
+            neural_slices::unified_cut(&state(Net::Restore2xAnime).costs, &rife, draws, present);
+        assert!(fits.is_some(), "the scenario fits a unified cut");
+        // The larger 2x network: no unified cut, Completa struck through, camera mode beside it.
+        let sd = state(Net::Restore2xAnimeSd);
+        assert_eq!(Gpu::co_cut(&sd, &rife, draws, present), None);
+        assert_eq!(Gpu::co_fits_from_state(&sd), Some(false));
+        let beside = neural::rife2x_beside_unified(sd.restoration, Gpu::co_fits_from_state(&sd));
+        assert_eq!(beside, neural::Beside::Off);
+        assert_eq!(
+            neural::interp_beside(sd.decided, &[], rpv::interp::Mode::All),
+            rpv::interp::Mode::Camera
+        );
+        // The 2x and 1x networks: the unified cut as before, bit for bit.
+        for net in [Net::Restore2xAnime, Net::Restore1xAnime] {
+            let n = state(net);
+            assert_eq!(Gpu::co_cut(&n, &rife, draws, present), fits);
+            assert_eq!(
+                Gpu::co_fits_from_state(&n),
+                None,
+                "no plan yet: waits, as before"
+            );
+        }
+    }
+
+    #[test]
     fn a_fresh_paired_measurement_is_measured_again_after_give_up() {
         let root = std::env::temp_dir().join(format!("rpv-forget-fresh-{}", std::process::id()));
         let pair = (
@@ -4730,6 +4804,108 @@ mod tests {
         )
         .unwrap();
         assert!(plan.settings().neural && refused.is_empty());
+    }
+    #[test]
+    fn the_2x_network_at_1080_lines_builds_and_a_refused_allocation_falls_to_the_1x() {
+        // 1080p on 1440p and 4K: the 2x plan fits its ceiling and builds at once.
+        for canvas in [[2560, 1440], [3840, 2160]] {
+            let mut key = big_key([1920, 1080], canvas);
+            assert!(key.set_neural(true, true));
+            let (mut refused, mut blocked) = (vec![], None);
+            let plan = build_settled(
+                &mut key,
+                Some(Net::Restore2xAnime),
+                &mut refused,
+                &mut blocked,
+                |k, _| Plan::new(k.settings.clone(), 6_220_800),
+            )
+            .unwrap();
+            assert!(plan.neural_2x(), "{canvas:?}");
+            assert!(refused.is_empty() && blocked.is_none());
+        }
+        // A card that cannot allocate the 2x picture: the network is refused for this size
+        // (the next decision takes the 1x candidate), the picture goes on classic meanwhile,
+        // and the edge stage is not blocked for the geometry.
+        let mut key = big_key([1920, 1080], [2560, 1440]);
+        assert!(key.set_neural(true, true));
+        let (mut refused, mut blocked) = (vec![], None);
+        let mut tries = vec![];
+        let built = build_settled(
+            &mut key,
+            Some(Net::Restore2xAnime),
+            &mut refused,
+            &mut blocked,
+            |k, with_net| {
+                tries.push((k.settings.neural, k.settings.edge, with_net));
+                if with_net {
+                    Err(rpv_image_vk::Error::Invalid("out of device memory"))
+                } else {
+                    Plan::new(k.settings.clone(), 6_220_800)
+                }
+            },
+        );
+        let plan = built.expect("image-quality survives");
+        assert!(!plan.neural());
+        assert_eq!(tries[0], (true, true, true));
+        assert_eq!(tries.len(), 2);
+        assert_eq!(
+            refused,
+            vec![(Net::Restore2xAnime, [1920, 1080], NetOff::NoRoom)]
+        );
+        assert_eq!(blocked, None);
+        // 1080p filling a 3440x1935 canvas: the 2x picture does not fit even its own ceiling;
+        // refused the same way.
+        let mut key = big_key([1920, 1080], [3440, 1935]);
+        assert!(key.set_neural(true, true));
+        let (mut refused, mut blocked) = (vec![], None);
+        let plan = build_settled(
+            &mut key,
+            Some(Net::Restore2xAnime),
+            &mut refused,
+            &mut blocked,
+            |k, _| Plan::new(k.settings.clone(), 6_220_800),
+        )
+        .unwrap();
+        assert!(!plan.neural());
+        assert_eq!(
+            refused,
+            vec![(Net::Restore2xAnime, [1920, 1080], NetOff::NoRoom)]
+        );
+    }
+    #[test]
+    fn the_overlays_keep_a_pipeline_for_both_canvases_the_2x_switches_between() {
+        // The classic 1080p picture on 1440p is fp16, the 2x plan's is fp32: the OSD and
+        // subtitle pipelines for the other one are built up front, never at the switch.
+        let fmt = |p: &Plan| {
+            if p.linear_fp16() {
+                vk::Format::R16G16B16A16_SFLOAT
+            } else {
+                vk::Format::R32G32B32A32_SFLOAT
+            }
+        };
+        let mut key = big_key([1920, 1080], [2560, 1440]);
+        key.settings.linear_fp16 = true;
+        let classic = Plan::new(key.settings.clone(), 6_220_800).unwrap();
+        assert!(key.set_neural(true, true));
+        let (mut refused, mut blocked) = (vec![], None);
+        let two = build_settled(
+            &mut key,
+            Some(Net::Restore2xAnime),
+            &mut refused,
+            &mut blocked,
+            |k, _| Plan::new(k.settings.clone(), 6_220_800),
+        )
+        .unwrap();
+        assert!(two.neural_2x());
+        assert_ne!(fmt(&classic), fmt(&two));
+        assert_eq!(
+            super::super::osd::other_linear(fmt(&classic)),
+            Some(fmt(&two))
+        );
+        assert_eq!(
+            super::super::osd::other_linear(fmt(&two)),
+            Some(fmt(&classic))
+        );
     }
     #[test]
     fn resize_never_coexists_with_the_previous_full_budget_graph() {

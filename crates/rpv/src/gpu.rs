@@ -671,11 +671,8 @@ impl Gpu {
         let size = self.sc.extent;
         if size.width != width || size.height != height {
             self.recreate(width, height)?;
-            let overlay = self.overlay_format();
-            if self.subtitles.as_ref().is_some_and(|s| s.format != overlay) {
+            if self.ensure_subtitle_format().is_err() {
                 self.subtitles = None;
-                self.subtitles = self.create_subtitles().ok();
-                self.subtitle_dirty = true;
             }
             self.present_black()?;
         }

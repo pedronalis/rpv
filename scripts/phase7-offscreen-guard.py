@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Run a short offscreen proof under the same GPU lock as hypr-isolado.
 
-No display is created. A dark display is admissible only while all protected
-proofs are waiting. Lighting a physical display immediately yields to phase3.
+No display is created. Admission and every watch tick use live signals only:
+Xid latches, Pedro's desktop player, a pending or running timing proof (the
+timing intent lock of the screen guard), the isolated Hyprland, the phase2 and
+native-audio units, and the GPU performance probe. Any of them yields (75).
 """
 import datetime
 import fcntl
 import importlib.util
-import hashlib
 import json
 import os
 import re
@@ -21,40 +22,73 @@ import uuid
 ROOT=Path(__file__).resolve().parents[1]
 spec=importlib.util.spec_from_file_location('phase3',ROOT/'scripts/check-phase3-episode.py')
 phase3=importlib.util.module_from_spec(spec);spec.loader.exec_module(phase3)
+spec=importlib.util.spec_from_file_location('offscreen_cpu_guard',ROOT/'scripts/cpu-proof-guard.py')
+cpu=importlib.util.module_from_spec(spec);spec.loader.exec_module(cpu)
 LOCK=Path.home()/'.local/share/hypr-isolado/.gpu.lock'
 
 
-def admissible(short,sequence,monitors,now,expected=('DP-3','HDMI-A-4')):
+# Same path check-phase3-episode.py reads; only ever read here, never written.
+KNOWN_MAIN_LATCH=Path('/home/pedro/dev/active/rpv/target/GPU-XID-STOP')
+MAIN=None    # explicit override; None derives the main checkout from ROOT
+_resolved={}
+
+
+def resolve_main(root):
+    """The main checkout of root (git common dir, as phase9-lab), or None if unknown."""
+    if root in _resolved:return _resolved[root]
+    if not (root/'.git').exists():return None
     try:
-        fresh=lambda a:abs((now-datetime.datetime.fromisoformat(a['time'])).total_seconds())<10
-        dark=(set(m.get('name') for m in monitors)==set(expected) and len(monitors)==len(expected)
-              and all(m.get('disabled') is True or m.get('dpmsStatus') is False for m in monitors))
-        short_waiting=(fresh(short) and short.get('state')=='WAITING'
-                       and sequence.get('state')=='WAITING_SHORT')
-        short_passed=(short.get('state')=='STOPPED' and short.get('exit_code')==0
-                      and isinstance(short.get('outcome'),dict)
-                      and short['outcome'].get('state')=='PASSED'
-                      and sequence.get('state') in ('WAITING_FUNCTIONAL','WAITING_NORMAL_RESOURCES'))
-        return (fresh(sequence) and (short_waiting or short_passed)
-                and short.get('child_pid') is None and sequence.get('child_pid') is None
-                and bool(short.get('candidate')) and short['candidate']==sequence['candidate'] and dark)
-    except (KeyError,ValueError,TypeError):return False
+        common=subprocess.run(['git','-C',str(root),'rev-parse','--path-format=absolute','--git-common-dir'],
+                              text=True,capture_output=True,check=True,timeout=10).stdout.strip()
+    except (OSError,subprocess.SubprocessError):return None
+    main=Path(common).parent if common else None
+    if main is None or not main.is_absolute() or not (main/'.git').is_dir():return None
+    _resolved[root]=main
+    return main
+
+
+def main_root():
+    # Timing proofs, their intent lock and the Xid latch the other guards read live
+    # in the main checkout even when this guard runs from a worktree. Unknown main:
+    # yield, never treat this checkout as the main one.
+    main=MAIN if MAIN is not None else resolve_main(ROOT)
+    if main is None:
+        raise phase3.GpuUnavailable('cannot resolve the main checkout of '+str(ROOT)+'; refusing to run offscreen')
+    return main
 
 
 def dark_outputs(monitors,expected=('DP-3','HDMI-A-4')):
+    # Still used by the phase9 lab guard; offscreen admission no longer needs dark outputs.
     return (len(monitors)==len(expected) and {m.get('name') for m in monitors}==set(expected)
             and all(m.get('disabled') is True or m.get('dpmsStatus') is False for m in monitors))
 
 
-def finished_window(short,sequence,monitors,receipt):
-    return (isinstance(receipt,dict) and receipt.get('state')=='SUBTITLE_PROOFS_FINISHED'
-            and sequence.get('state')=='PROOFS_FINISHED_NOT_PHASE_ACCEPTANCE'
-            and short.get('state')=='STOPPED' and short.get('exit_code')==0
-            and (short.get('outcome') or {}).get('state')=='PASSED'
-            and short.get('child_pid') is None and sequence.get('child_pid') is None
-            and bool(receipt.get('candidate'))
-            and receipt['candidate']==sequence.get('candidate')==short.get('candidate')
-            and dark_outputs(monitors))
+def checkouts():
+    return list(dict.fromkeys([main_root(),ROOT]))
+
+
+def xid_latches():
+    paths=[*(root/'target/GPU-XID-STOP' for root in checkouts()),KNOWN_MAIN_LATCH,LOCK.parent/'run/XID-ALERT']
+    return [path for path in dict.fromkeys(paths) if path.exists()]
+
+
+def validation_root():
+    # The local validation layer is unpacked once in the main checkout; a fresh
+    # worktree has none. Validation stays mandatory: a missing layer still fails.
+    own=ROOT/'target/vulkan-validation'
+    return own if own.exists() else main_root()/'target/vulkan-validation'
+
+
+def phase2_quiescent(fields):
+    # The supervisor's state file is optional (removed with phase2's run data);
+    # when present it must still say ACCEPTED with no child. The unit itself is
+    # the live signal and must be stopped either way (a missing unit reads so).
+    state_path=main_root()/'target/phase2-dpms-supervisor/run/state.json'
+    if state_path.exists():
+        accepted=json.loads(state_path.read_text())
+        if not isinstance(accepted,dict) or accepted.get('state')!='ACCEPTED' or accepted.get('child_pid') is not None:
+            return False
+    return fields.get('MainPID')=='0' and fields.get('ActiveState')=='inactive'
 
 
 def audio_quiescent(fields,state,candidate,now):
@@ -69,25 +103,16 @@ def audio_quiescent(fields,state,candidate,now):
 
 
 def require_available():
-    short=json.loads((ROOT/'target/phase3-8/startup-final-tools/wait-state.json').read_text())
-    sequence=json.loads((ROOT/'target/phase3-8/startup-sequence/state.json').read_text())
-    monitors=phase3.observe_physical_monitors()
-    if not admissible(short,sequence,monitors,datetime.datetime.now().astimezone()):
-        receipt=None
-        if sequence.get('state')=='PROOFS_FINISHED_NOT_PHASE_ACCEPTANCE' and dark_outputs(monitors):
-            spec=importlib.util.spec_from_file_location('audio_sequence_receipt',ROOT/'scripts/native-audio-after-startup.py')
-            adapter=importlib.util.module_from_spec(spec);spec.loader.exec_module(adapter)
-            candidate_path=ROOT/'target/phase3-8/startup-final-candidate/manifest.json'
-            try:
-                receipt=adapter.phase3_snapshot(dict(phase3_candidate=short['candidate'],
-                    phase3_manifest_sha256=hashlib.sha256(candidate_path.read_bytes()).hexdigest()))
-            except (OSError,ValueError,KeyError,adapter.base.episode.GpuUnavailable) as error:
-                raise phase3.GpuUnavailable('subtitle completion receipt unavailable') from error
-        if not finished_window(short,sequence,monitors,receipt):
-            raise phase3.GpuUnavailable('protected proof or physical display changed')
-    accepted=json.loads((ROOT/'target/phase2-dpms-supervisor/run/state.json').read_text())
-    if accepted.get('state')!='ACCEPTED' or accepted.get('child_pid') is not None:
-        raise phase3.GpuUnavailable('phase2 is not quiescent')
+    # The phase 3.8 startup-sequence files that once gated this guard are gone:
+    # timing proofs now run in the isolated Hyprland under the screen guard,
+    # which holds the timing intent lock for its whole run. Live signals only;
+    # anything unreadable yields.
+    if xid_latches():
+        raise phase3.GpuUnavailable('Xid latch present: '+', '.join(map(str,xid_latches())))
+    if cpu.desktop_player_active():
+        raise phase3.GpuUnavailable('Pedro\'s desktop player is open')
+    if any(cpu.timing_pending(root/'target/cpu-proof-arbitration') for root in checkouts()):
+        raise phase3.GpuUnavailable('a timing proof is pending or running')
     units=['rpv-phase2-dpms-proof.service','rpv-native-audio-wait.service']
     for unit in units:
         r=subprocess.run(['systemctl','--user','show',unit,'-p','MainPID','-p','ActiveState','-p','Result'],text=True,capture_output=True,check=True,timeout=2)
@@ -95,15 +120,17 @@ def require_available():
         if unit=='rpv-native-audio-wait.service':
             state=None;candidate=None
             if fields.get('MainPID')!='0':
-                folder=ROOT/'target/native-audio-integration/timing-after-startup'
+                folder=main_root()/'target/native-audio-integration/timing-after-startup'
                 try:
                     state=json.loads((folder/'wait-state.json').read_text())
                     candidate=json.loads((folder/'candidate/manifest.json').read_text())['sha256']
                 except (OSError,ValueError,KeyError):pass
             quiet=audio_quiescent(fields,state,candidate,datetime.datetime.now().astimezone())
-        else:quiet=fields.get('MainPID')=='0' and fields.get('ActiveState')=='inactive'
+        else:
+            try:quiet=phase2_quiescent(fields)
+            except (OSError,ValueError):quiet=False
         if not quiet:raise phase3.GpuUnavailable(unit+' active')
-    if phase3.isolated_busy() or (ROOT/'target/GPU-XID-STOP').exists() or (LOCK.parent/'run/XID-ALERT').exists():
+    if phase3.isolated_busy() or xid_latches():
         raise phase3.GpuUnavailable('isolate/Xid blocks offscreen')
     ps=subprocess.run(['ps','-u',str(os.getuid()),'-o','comm='],text=True,capture_output=True,check=True,timeout=2)
     if any('bb-probe' in line for line in ps.stdout.splitlines()):raise phase3.GpuUnavailable('GPU performance probe active')
@@ -114,8 +141,13 @@ class GpuFault(RuntimeError):
 
 
 def latch_fault(message):
-    # hi_up in every project observes the shared latch before acquiring GPU.
-    for latch in [LOCK.parent/'run/XID-ALERT',ROOT/'target/GPU-XID-STOP']:
+    # hi_up in every project observes the shared latch before acquiring GPU; the
+    # other guards also read the main checkout's GPU-XID-STOP. An unknown main
+    # cannot block the stop: the shared and own latches are written regardless.
+    try:main=main_root()
+    except phase3.GpuUnavailable:main=None
+    targets=[LOCK.parent/'run/XID-ALERT',ROOT/'target/GPU-XID-STOP']+([main/'target/GPU-XID-STOP'] if main else [])
+    for latch in dict.fromkeys(targets):
         latch.parent.mkdir(parents=True,exist_ok=True)
         try:
             with latch.open('x') as file:
@@ -205,13 +237,14 @@ def run(command):
     try:
         lock=LOCK.open('a+')
         try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-        except BlockingIOError:return 75
+        except BlockingIOError:
+            print('offscreen unavailable: the shared GPU lock is held by another session',file=sys.stderr);return 75
         require_available()
         watch=KernelWatch()
         environment=dict(os.environ,RPV_IMAGE_LEASE=str(path),RPV_IMAGE_NONCE=nonce,
                          RPV_IMAGE_LOCK_FD=str(lock.fileno()),VK_INSTANCE_LAYERS='VK_LAYER_KHRONOS_validation',
-                         VK_LAYER_PATH=str(ROOT/'target/vulkan-validation/usr/share/vulkan/explicit_layer.d'),
-                         LD_LIBRARY_PATH=str(ROOT/'target/vulkan-validation/usr/lib64'))
+                         VK_LAYER_PATH=str(validation_root()/'usr/share/vulkan/explicit_layer.d'),
+                         LD_LIBRARY_PATH=str(validation_root()/'usr/lib64'))
         def renew():
             data=dict(parent=os.getpid(),nonce=nonce,unix=time.time(),scope=unit)
             tmp=path.with_suffix('.tmp');tmp.write_text(json.dumps(data));tmp.replace(path)
