@@ -1,7 +1,7 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.28.0.schema.json
 
 PackageIdentifier: pedronalis.rpv
-PackageVersion: "2026.12.3"
+PackageVersion: "2026.12.4"
 InstallerLocale: en-US
 InstallerType: inno
 Scope: user
@@ -31,7 +31,7 @@ ProductCode: '{6B0F2D4E-9A57-4C1B-8E3A-52D7C1A0F7E1}_is1'
 ReleaseDate: 2026-12-04
 Installers:
   - Architecture: x64
-    InstallerUrl: https://github.com/pedronalis/rpv/releases/download/v2026.12.3/rpv-inno.exe
-    InstallerSha256: CF97112A5F1AAB8CF10469AA6745D2DB9C621904CC40A1F760D90ED20F7A6BA7
+    InstallerUrl: https://github.com/pedronalis/rpv/releases/download/v2026.12.4/rpv-inno.exe
+    InstallerSha256: E10FADCC1177D1F2FCF67A3771454DCA1C6EBC1BAD7B7DB2E819410044A000E3
 ManifestType: installer
 ManifestVersion: 1.28.0
