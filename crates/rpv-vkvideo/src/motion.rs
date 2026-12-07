@@ -181,11 +181,14 @@ pub struct PairFlow {
     fwd: Plane,
     bwd: Plane,
     evidence: Buffer,
-    /// Two words per flow vector (see `warp` in the shader): how much of the camera's displacement
-    /// each place of the camera-only picture takes.
+    /// Two words per flow vector and one more (see `warp` in the shader): how much of the camera's
+    /// displacement each place of the camera-only picture takes, and the ramp's length. Read only
+    /// when `hold` says the classification ran.
     warp: Buffer,
     /// Eight words (see `hold` in the shader): the pair's unexplained difference and the cells it
     /// counted, whether its shot was already held, and the same words of the pair before it.
+    /// The analysis zeroes them: a pair marked classified whose classification was never submitted
+    /// (its command buffer dropped on a later error) reads as not held, everything carried.
     hold: Buffer,
     /// The pair whose camera classification the evidence holds (set by the first synthesis).
     classified: std::sync::atomic::AtomicU64,
@@ -1136,7 +1139,7 @@ impl Motion {
                     )?,
                     warp: Buffer::device_local(
                         &self.ctx,
-                        self.vectors().width as u64 * self.vectors().height as u64 * 8,
+                        self.vectors().width as u64 * self.vectors().height as u64 * 8 + 4,
                         vk::BufferUsageFlags::STORAGE_BUFFER,
                     )?,
                     hold: Buffer::device_local(
@@ -1289,6 +1292,7 @@ impl Motion {
         self.record(cmd)?;
         unsafe {
             d.cmd_fill_buffer(cmd, self.stats.handle, 0, vk::WHOLE_SIZE, 0);
+            d.cmd_fill_buffer(cmd, flow.hold.handle, 0, vk::WHOLE_SIZE, 0);
             compute_barrier(&d, cmd);
             d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipelines[1]);
             d.cmd_bind_descriptor_sets(
@@ -1753,7 +1757,7 @@ impl Motion {
             f32::from_bits(target.output[0]),
             f32::from_bits(target.output[1]),
             target.black_nits,
-            0.0,
+            f32::from(target.b_view != target.a_view),
         ];
         let set = self.canvas_sets[self.next_canvas_set];
         self.next_canvas_set ^= 1;

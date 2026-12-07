@@ -315,6 +315,9 @@ fn hold_cell(cell: vec2<u32>) {
 // per entry (2 a row), its distance in entries to the nearest seed of its row (255: none in reach).
 // [n, 2n): bits 0-3, the cell's entries that hold not-camera evidence (seeds); then one byte per
 // entry, the ramp: 0 on the grown evidence, 255 a ramp's length from it.
+// [2n]: the ramp's length (f32 bits). The pictures read the warp only when hold[3] says the
+// classification ran on a moving camera; the analysis zeroes `hold`, so a classification that
+// never ran leaves no weights to be read: everything travels.
 @group(0) @binding(21) var<storage, read_write> warp: array<u32>;
 const MATCH: f32 = 7.0 / 255.0; // luma plus half of each chroma, 3x3 means (the voted prototype)
 
@@ -327,13 +330,17 @@ fn entry_size() -> f32 { return f32(pc.grid * pc.scale) * 0.5; }
 // what the entries' grid can hide of a distance (never under 3), and at least an entry and a half:
 // every pixel of a seed entry then reads a ramp of exactly zero.
 fn warp_grow() -> f32 { return max(3.0 * f32(pc.h) / 720.0 + 0.75 * entry_size(), 1.5 * entry_size()); }
-// The ramp's length: 2.8 camera steps (the stretch peaks at 1.5 * alpha * step / ramp, 0.27 at the
-// middle instant), within 8 to 128 px of 720 lines, and never under two steps: no fold on any pan.
+// The ramp's length: 2.8 camera steps (the stretch peaks at 1.5 * displacement / ramp, 0.27 at the
+// middle instant), within 8 to 128 px of 720 lines, and never under twice the largest displacement
+// the classifying picture tells of (a whole step plus its path correction). Classification only:
+// the pictures read the length it wrote, and warp_weight covers a displacement larger than that.
 // shortcut: a row distance is a byte, so past 250 entries (a 250 px step at 1080p) the ramp stops growing.
-fn warp_ramp() -> f32 {
+fn warp_ramp() -> f32 { return warp_ramp_for(length(vec2<f32>(pc.shift_x, pc.shift_y))); }
+// The same for a pair whose classifying picture had a path correction `shift` long.
+fn warp_ramp_for(shift: f32) -> f32 {
  let s = f32(pc.h) / 720.0;
  let c = length(camera_step());
- return min(max(clamp(2.8 * c, 8.0 * s, 128.0 * s), 2.0 * c), 250.0 * entry_size() - warp_grow());
+ return min(max(clamp(2.8 * c, 8.0 * s, 128.0 * s), 2.0 * (c + shift)), 250.0 * entry_size() - warp_grow());
 }
 // How far the ramp reaches, in entries.
 fn warp_reach() -> i32 { return i32(ceil((warp_ramp() + warp_grow()) / entry_size())) + 1; }
@@ -470,12 +477,14 @@ fn warp_cols(@builtin(global_invocation_id) id: vec3<u32>) {
   packed |= u32(round(t * 255.0)) << u32(e * 8);
  }
  warp[u32(size.x * size.y + c.y * size.x + c.x)] = packed;
+ if (all(c == vec2<i32>(0))) { warp[u32(2 * size.x * size.y)] = bitcast<u32>(warp_ramp()); }
 }
-// How much of the camera's displacement source point p takes, 0 (not-camera evidence, grown: the
-// picture stays frame a to the bit) to 1 a ramp's length from it, a smooth step of the distance.
-// A pixel whose source would fall outside the picture is evidence too.
-fn warp_weight(p: vec2<f32>) -> f32 {
- if (!camera_moves()) { return 1.0; }
+// How much of the displacement d source point p takes, 0 (not-camera evidence, grown: the picture
+// stays frame a to the bit) to 1 a ramp's length from it, a smooth step of the distance.
+// A displacement over half the ramp would stretch the picture past 0.75 (1 is a fold): what is
+// over moves the evidence too, as one piece.
+fn warp_weight(p: vec2<f32>, d: vec2<f32>) -> f32 {
+ if (atomicLoad(&hold[3]) == 0u) { return 1.0; }
  let size = flow_size();
  let u = p / entry_size() - 0.5;
  let i = vec2<i32>(floor(u));
@@ -486,10 +495,11 @@ fn warp_weight(p: vec2<f32>) -> f32 {
   let word = warp[u32(size.x * size.y + (e.y / 2) * size.x + e.x / 2)];
   v[k] = f32((word >> u32(((e.y % 2) * 2 + e.x % 2) * 8)) & 255u) / 255.0;
  }
- let d = pc.alpha * camera_step() + vec2<f32>(pc.shift_x, pc.shift_y);
- let edge = select(select(vec2<f32>(1e9), vec2<f32>(f32(pc.w), f32(pc.h)) + d - p, d < vec2<f32>(-0.5)), p - d, d > vec2<f32>(0.5));
- let t = min(mix(mix(v[0], v[1], f.x), mix(v[2], v[3], f.x), f.y), (min(edge.x, edge.y) - warp_grow()) / warp_ramp());
- return smoothstep(0.0, 1.0, t);
+ let w = smoothstep(0.0, 1.0, mix(mix(v[0], v[1], f.x), mix(v[2], v[3], f.x), f.y));
+ // The ramp is never under what a classifying picture without correction gives: no read then.
+ let over = 2.0 * length(d);
+ if (over <= warp_ramp_for(0.0)) { return w; }
+ return 1.0 - (1.0 - w) * min(bitcast<f32>(warp[u32(2 * size.x * size.y)]) / over, 1.0);
 }
 // The camera does not explain the pair (a figure moves on its own during a pan, or grain and old
 // compression swamp it): every in-between picture is a, never a torn guess. A shot held once stays
@@ -529,11 +539,17 @@ fn synth_point(plane: u32, p: vec2<f32>) -> vec2<f32> {
  // pixels jumped up to half a pixel off that path, a visible tremor on a standing camera.
  if (held_pair()) { return sample(0u, plane, p - pc.nb[0].xy); }
  if (pc.local == 0u) {
-  // Camera only: frame a alone, carried by the camera's motion times the warp's weight. What is
-  // fixed on screen stays as drawn, the background bends smoothly around it, and no pixel of b
-  // enters the picture.
+  // Camera only: frame a, carried by the camera's motion times the warp's weight. What is fixed
+  // on screen stays as drawn and the background bends smoothly around it. Where that leaves
+  // frame a (the side the pan enters by), b one camera step on is the same scene point: the only
+  // place a pixel of b enters, and never from what is fixed there (a's edge instead).
   let carried = pc.alpha * camera_step() + vec2<f32>(pc.shift_x, pc.shift_y);
-  return sample(0u, plane, p - carried * warp_weight(p));
+  let q = p - carried * warp_weight(p, carried);
+  if (any(q < vec2<f32>(0.0)) || any(q > vec2<f32>(f32(pc.w), f32(pc.h)))) {
+   let far = q + camera_step();
+   if (warp_weight(far, carried) > 0.0) { return sample(1u, plane, far); }
+  }
+  return sample(0u, plane, q);
  }
  let near = select(0u, 1u, pc.alpha > 0.5);
  let first = source(near, p);
@@ -861,7 +877,8 @@ fn sample_rgb_shared(lid: vec2<u32>, frame: u32, local_px: vec2<i32>, delta: vec
 
 // Screen-space synthesis from already-restored target-linear images R_a (a_y) and R_b (b_y),
 // writing target-linear RGB across the full canvas into target_rgb.
-// pc.nb[1]: canvas_w, canvas_h, origin_x, origin_y (u32/i32 bits); pc.nb[2]: out_w, out_h (u32 bits), black_nits.
+// pc.nb[1]: canvas_w, canvas_h, origin_x, origin_y (u32/i32 bits); pc.nb[2]: out_w, out_h (u32 bits),
+// black_nits, and whether R_b is b's own picture (1) or R_a again (0: b is not restored yet).
 @compute @workgroup_size(8, 8)
 fn synth_canvas(
  @builtin(global_invocation_id) id: vec3<u32>,
@@ -926,12 +943,18 @@ fn synth_canvas(
   rgb = sample_rgb_shared(lid.xy, 0u, local_px, delta, is_snap, origin, out_size);
  } else if (pc.local == 0u) {
   // The same warp as synth_point. The shared tile serves the pixels that take the whole
-  // displacement; the others are sampled on their own (as drawn where the weight is zero).
-  let weight = warp_weight(p_src);
-  if (weight >= 1.0) {
+  // displacement from inside the picture; the others are sampled on their own (as drawn where
+  // the weight is zero, from b where a has nothing; without b's picture or on what is fixed, a's edge).
+  let weight = warp_weight(p_src, -delta * to_src);
+  let q = p_out + delta * weight;
+  let far = q + camera_step() * to_out;
+  if (pc.nb[2].w != 0.0 && (any(q < vec2<f32>(0.0)) || any(q > out_f))
+   && warp_weight(far * to_src, -delta * to_src) > 0.0) {
+   rgb = sample_rgb(1u, far, origin, out_size);
+  } else if (weight >= 1.0) {
    rgb = sample_rgb_shared(lid.xy, 0u, local_px, delta, is_snap, origin, out_size);
   } else {
-   rgb = sample_rgb(0u, p_out + delta * weight, origin, out_size);
+   rgb = sample_rgb(0u, q, origin, out_size);
   }
  } else {
   let near = select(0u, 1u, pc.alpha > 0.5);
