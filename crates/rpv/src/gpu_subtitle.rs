@@ -112,6 +112,8 @@ pub(super) struct Subtitles {
     layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
     pub(super) format: vk::Format,
+    /// Pipelines for the other canvas formats, kept so a format switch never compiles.
+    spare: Vec<(vk::Format, vk::Pipeline)>,
     pub uploaded_bytes: u64,
     frame: Frame,
 }
@@ -123,6 +125,9 @@ impl Drop for Subtitles {
                     .unmap_memory(self.staging.as_ref().unwrap().memory);
             }
             self.device.destroy_pipeline(self.pipeline, None);
+            for (_, spare) in &self.spare {
+                self.device.destroy_pipeline(*spare, None);
+            }
             self.device.destroy_pipeline_layout(self.layout, None);
             self.device.destroy_descriptor_pool(self.pool, None);
             self.device
@@ -134,7 +139,115 @@ impl Drop for Subtitles {
         }
     }
 }
+/// The subtitle pipeline drawing into `format`; `linear` converts colors for the float canvas.
+fn pipeline(
+    device: &ash::Device,
+    layout: vk::PipelineLayout,
+    linear: bool,
+    format: vk::Format,
+) -> Res<vk::Pipeline> {
+    unsafe {
+        let shaders = super::resources::Shaders::new(
+            device,
+            &[
+                if linear {
+                    include_bytes!(concat!(env!("OUT_DIR"), "/subtitle-vertex-linear.spv"))
+                        .as_slice()
+                } else {
+                    include_bytes!(concat!(env!("OUT_DIR"), "/subtitle-vertex.spv")).as_slice()
+                },
+                if linear {
+                    include_bytes!(concat!(env!("OUT_DIR"), "/subtitle-fragment-linear.spv"))
+                        .as_slice()
+                } else {
+                    include_bytes!(concat!(env!("OUT_DIR"), "/subtitle-fragment.spv")).as_slice()
+                },
+            ],
+        )?;
+        let stages = [
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::VERTEX)
+                .module(shaders.handles[0])
+                .name(c"vertex"),
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::FRAGMENT)
+                .module(shaders.handles[1])
+                .name(c"fragment"),
+        ];
+        let vertex = vk::PipelineVertexInputStateCreateInfo::default();
+        let assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
+            .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+        let viewport = vk::PipelineViewportStateCreateInfo::default()
+            .viewport_count(1)
+            .scissor_count(1);
+        let raster = vk::PipelineRasterizationStateCreateInfo::default()
+            .polygon_mode(vk::PolygonMode::FILL)
+            .cull_mode(vk::CullModeFlags::NONE)
+            .line_width(1.0);
+        let ms = vk::PipelineMultisampleStateCreateInfo::default()
+            .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+        let attachments = [vk::PipelineColorBlendAttachmentState::default()
+            .blend_enable(true)
+            .src_color_blend_factor(vk::BlendFactor::ONE)
+            .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+            .color_blend_op(vk::BlendOp::ADD)
+            .src_alpha_blend_factor(vk::BlendFactor::ONE)
+            .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+            .alpha_blend_op(vk::BlendOp::ADD)
+            .color_write_mask(vk::ColorComponentFlags::RGBA)];
+        let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachments);
+        let dynamic = vk::PipelineDynamicStateCreateInfo::default()
+            .dynamic_states(&[vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR]);
+        let formats = [format];
+        let mut rendering =
+            vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&formats);
+        let pipeline = device
+            .create_graphics_pipelines(
+                vk::PipelineCache::null(),
+                &[vk::GraphicsPipelineCreateInfo::default()
+                    .stages(&stages)
+                    .vertex_input_state(&vertex)
+                    .input_assembly_state(&assembly)
+                    .viewport_state(&viewport)
+                    .rasterization_state(&raster)
+                    .multisample_state(&ms)
+                    .color_blend_state(&blend)
+                    .dynamic_state(&dynamic)
+                    .layout(layout)
+                    .push(&mut rendering)],
+                None,
+            )
+            .map_err(|(partial, error)| {
+                for pipeline in partial {
+                    device.destroy_pipeline(pipeline, None);
+                }
+                error
+            });
+        Ok(pipeline?[0])
+    }
+}
 impl Gpu {
+    /// Points the subtitle pass at the overlay format, reusing a kept pipeline: the
+    /// mask store stays, so nothing is reallocated or waited on.
+    pub(super) fn ensure_subtitle_format(&mut self) -> Res<()> {
+        let wanted = self.overlay_format();
+        let linear = self.quality_enabled;
+        let Some(s) = self.subtitles.as_mut() else {
+            return Ok(());
+        };
+        if s.format == wanted {
+            return Ok(());
+        }
+        let next = match s.spare.iter().position(|(f, _)| *f == wanted) {
+            Some(i) => s.spare.swap_remove(i).1,
+            None => pipeline(&self.device, s.layout, linear, wanted)?,
+        };
+        let old = std::mem::replace(&mut s.pipeline, next);
+        s.spare.push((s.format, old));
+        s.format = wanted;
+        self.subtitle_dirty = true;
+        Ok(())
+    }
     pub fn set_subtitles(&mut self, frame: Frame) {
         let new_rejection = frame.packed.as_ref().is_some_and(|p| {
             p.dropped > 0
@@ -166,6 +279,7 @@ impl Gpu {
                 layout: vk::PipelineLayout::null(),
                 pipeline: vk::Pipeline::null(),
                 format: self.overlay_format(),
+                spare: vec![],
                 uploaded_bytes: 0,
                 frame: Frame::default(),
             };
@@ -231,85 +345,17 @@ impl Gpu {
                     .buffer_info(&buffers)],
                 &[],
             );
-            let shaders = super::resources::Shaders::new(
-                &self.device,
-                &[
-                    if self.quality_enabled {
-                        include_bytes!(concat!(env!("OUT_DIR"), "/subtitle-vertex-linear.spv"))
-                            .as_slice()
-                    } else {
-                        include_bytes!(concat!(env!("OUT_DIR"), "/subtitle-vertex.spv")).as_slice()
-                    },
-                    if self.quality_enabled {
-                        include_bytes!(concat!(env!("OUT_DIR"), "/subtitle-fragment-linear.spv"))
-                            .as_slice()
-                    } else {
-                        include_bytes!(concat!(env!("OUT_DIR"), "/subtitle-fragment.spv"))
-                            .as_slice()
-                    },
-                ],
-            )?;
-            let stages = [
-                vk::PipelineShaderStageCreateInfo::default()
-                    .stage(vk::ShaderStageFlags::VERTEX)
-                    .module(shaders.handles[0])
-                    .name(c"vertex"),
-                vk::PipelineShaderStageCreateInfo::default()
-                    .stage(vk::ShaderStageFlags::FRAGMENT)
-                    .module(shaders.handles[1])
-                    .name(c"fragment"),
-            ];
-            let vertex = vk::PipelineVertexInputStateCreateInfo::default();
-            let assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
-                .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
-            let viewport = vk::PipelineViewportStateCreateInfo::default()
-                .viewport_count(1)
-                .scissor_count(1);
-            let raster = vk::PipelineRasterizationStateCreateInfo::default()
-                .polygon_mode(vk::PolygonMode::FILL)
-                .cull_mode(vk::CullModeFlags::NONE)
-                .line_width(1.0);
-            let ms = vk::PipelineMultisampleStateCreateInfo::default()
-                .rasterization_samples(vk::SampleCountFlags::TYPE_1);
-            let attachments = [vk::PipelineColorBlendAttachmentState::default()
-                .blend_enable(true)
-                .src_color_blend_factor(vk::BlendFactor::ONE)
-                .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
-                .color_blend_op(vk::BlendOp::ADD)
-                .src_alpha_blend_factor(vk::BlendFactor::ONE)
-                .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
-                .alpha_blend_op(vk::BlendOp::ADD)
-                .color_write_mask(vk::ColorComponentFlags::RGBA)];
-            let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachments);
-            let dynamic = vk::PipelineDynamicStateCreateInfo::default()
-                .dynamic_states(&[vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR]);
-            let formats = [self.overlay_format()];
-            let mut rendering =
-                vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&formats);
-            let pipeline = self
-                .device
-                .create_graphics_pipelines(
-                    vk::PipelineCache::null(),
-                    &[vk::GraphicsPipelineCreateInfo::default()
-                        .stages(&stages)
-                        .vertex_input_state(&vertex)
-                        .input_assembly_state(&assembly)
-                        .viewport_state(&viewport)
-                        .rasterization_state(&raster)
-                        .multisample_state(&ms)
-                        .color_blend_state(&blend)
-                        .dynamic_state(&dynamic)
-                        .layout(out.layout)
-                        .push(&mut rendering)],
-                    None,
-                )
-                .map_err(|(partial, error)| {
-                    for pipeline in partial {
-                        self.device.destroy_pipeline(pipeline, None);
-                    }
-                    error
-                });
-            out.pipeline = pipeline?[0];
+            out.pipeline = pipeline(&self.device, out.layout, self.quality_enabled, out.format)?;
+            // Prebuilt here, before the media clock: turning the 2x network on or off flips the
+            // canvas between fp16 and fp32, and compiling then cost a visible pause.
+            if let Some(other) =
+                super::osd::other_linear(out.format).filter(|_| self.quality_enabled)
+            {
+                out.spare = vec![(
+                    other,
+                    pipeline(&self.device, out.layout, self.quality_enabled, other)?,
+                )];
+            }
             Ok(out)
         }
     }

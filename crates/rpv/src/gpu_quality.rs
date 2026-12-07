@@ -3216,11 +3216,8 @@ impl Gpu {
         if built.is_ok() {
             self.ensure_osd_format()
                 .map_err(|_| rpv_image_vk::Error::Invalid("osd pipeline format"))?;
-            let overlay = self.overlay_format();
-            if self.subtitles.as_ref().is_some_and(|s| s.format != overlay) {
+            if self.ensure_subtitle_format().is_err() {
                 self.subtitles = None;
-                self.subtitles = self.create_subtitles().ok();
-                self.subtitle_dirty = true;
             }
             trace(
                 self.present_id + 1,
@@ -4796,6 +4793,41 @@ mod tests {
         assert_eq!(
             refused,
             vec![(Net::Restore2xAnime, [1920, 1080], NetOff::NoRoom)]
+        );
+    }
+    #[test]
+    fn the_overlays_keep_a_pipeline_for_both_canvases_the_2x_switches_between() {
+        // The classic 1080p picture on 1440p is fp16, the 2x plan's is fp32: the OSD and
+        // subtitle pipelines for the other one are built up front, never at the switch.
+        let fmt = |p: &Plan| {
+            if p.linear_fp16() {
+                vk::Format::R16G16B16A16_SFLOAT
+            } else {
+                vk::Format::R32G32B32A32_SFLOAT
+            }
+        };
+        let mut key = big_key([1920, 1080], [2560, 1440]);
+        key.settings.linear_fp16 = true;
+        let classic = Plan::new(key.settings.clone(), 6_220_800).unwrap();
+        assert!(key.set_neural(true, true));
+        let (mut refused, mut blocked) = (vec![], None);
+        let two = build_settled(
+            &mut key,
+            Some(Net::Restore2xAnime),
+            &mut refused,
+            &mut blocked,
+            |k, _| Plan::new(k.settings.clone(), 6_220_800),
+        )
+        .unwrap();
+        assert!(two.neural_2x());
+        assert_ne!(fmt(&classic), fmt(&two));
+        assert_eq!(
+            super::super::osd::other_linear(fmt(&classic)),
+            Some(fmt(&two))
+        );
+        assert_eq!(
+            super::super::osd::other_linear(fmt(&two)),
+            Some(fmt(&classic))
         );
     }
     #[test]

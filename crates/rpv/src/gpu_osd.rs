@@ -10,6 +10,8 @@ pub(super) struct OsdGpu {
     layout: vk::PipelineLayout,
     format: vk::Format,
     pipeline: vk::Pipeline,
+    /// Pipelines for the other canvas formats, kept so a format switch never compiles.
+    spare: Vec<(vk::Format, vk::Pipeline)>,
     /// With the quality path on an SDR swapchain: the interface kinds drawn after encoding,
     /// over the swapchain image, so they blend in encoded sRGB like the mockups' CSS.
     interface: Option<(vk::Format, vk::Pipeline)>,
@@ -32,6 +34,16 @@ pub struct Uploads {
 pub(super) const SUBTITLE_KINDS: u32 = 0b0011;
 pub(super) const INTERFACE_KINDS: u32 = 0b11100;
 const ALL_KINDS: u32 = SUBTITLE_KINDS | INTERFACE_KINDS;
+
+/// The other float canvas the image path can switch to: a separable 2D scale (the 2x
+/// network's plan) keeps its linear picture in fp32 where the others use fp16.
+pub(super) fn other_linear(format: vk::Format) -> Option<vk::Format> {
+    match format {
+        vk::Format::R16G16B16A16_SFLOAT => Some(vk::Format::R32G32B32A32_SFLOAT),
+        vk::Format::R32G32B32A32_SFLOAT => Some(vk::Format::R16G16B16A16_SFLOAT),
+        _ => None,
+    }
+}
 
 /// The OSD pipeline drawing into `format`; `linear` converts colors for the float canvas.
 fn pipeline(
@@ -138,6 +150,7 @@ impl OsdGpu {
             layout: vk::PipelineLayout::null(),
             format,
             pipeline: vk::Pipeline::null(),
+            spare: vec![],
             interface: None,
             count: 0,
             loaded: false,
@@ -195,6 +208,10 @@ impl OsdGpu {
                 &[],
             );
             owned.pipeline = pipeline(device, layout, quality_enabled, format)?;
+            // Built with the player, before the media clock: compiling at the switch was a pause.
+            if let Some(other) = other_linear(format).filter(|_| quality_enabled) {
+                owned.spare = vec![(other, pipeline(device, layout, quality_enabled, other)?)];
+            }
             Ok(owned)
         }
     }
@@ -203,6 +220,9 @@ impl Drop for OsdGpu {
     fn drop(&mut self) {
         unsafe {
             self.device.destroy_pipeline(self.pipeline, None);
+            for (_, spare) in &self.spare {
+                self.device.destroy_pipeline(*spare, None);
+            }
             if let Some((_, interface)) = self.interface {
                 self.device.destroy_pipeline(interface, None);
             }
@@ -228,20 +248,24 @@ impl Gpu {
             self.quality_enabled,
         )
     }
+    /// Points the OSD at the overlay format, reusing a kept pipeline. The previous one
+    /// is kept too, never destroyed, so no frame in flight has to be waited for.
     pub(super) fn ensure_osd_format(&mut self) -> Res<()> {
         let wanted = self.overlay_format();
-        if self.osd.as_ref().is_none_or(|o| o.format == wanted) {
+        let linear = self.quality_enabled;
+        let Some(osd) = self.osd.as_mut() else {
+            return Ok(());
+        };
+        if osd.format == wanted {
             return Ok(());
         }
-        self.wait_idle()?;
-        let new_pipe = {
-            let osd = self.osd.as_ref().unwrap();
-            pipeline(&self.device, osd.layout, self.quality_enabled, wanted)?
+        let next = match osd.spare.iter().position(|(f, _)| *f == wanted) {
+            Some(i) => osd.spare.swap_remove(i).1,
+            None => pipeline(&self.device, osd.layout, linear, wanted)?,
         };
-        let osd = self.osd.as_mut().unwrap();
-        let old = std::mem::replace(&mut osd.pipeline, new_pipe);
+        let old = std::mem::replace(&mut osd.pipeline, next);
+        osd.spare.push((osd.format, old));
         osd.format = wanted;
-        unsafe { self.device.destroy_pipeline(old, None) };
         Ok(())
     }
     pub(super) fn upload_osd(&mut self, words: Option<&[u32]>) -> Res<()> {
