@@ -1243,8 +1243,11 @@ fn smooth_noise(x: f64, y: f64) -> f32 {
 /// What `synth` writes for the pictures below with its own pictures shown. Recorded again when the
 /// camera mode began to keep what is fixed on screen by a cell mask (the still box here): the
 /// camera-only digests changed, those with local motion did not (0xa72b0a856ae40ec2 before), and
-/// again when doubt cells began to hold beside fixed ones (camera-only again; 0x5860a3646ca90274 before).
-const SYNTH_BASELINE: u64 = 0xaf9c4ff97260037c;
+/// again when doubt cells began to hold beside fixed ones (camera-only again; 0x5860a3646ca90274
+/// before), and again when the camera-only picture became the first picture alone, bent smoothly
+/// around what is fixed (plan 2026-12-05; camera-only again, the six digests with local motion did
+/// not change; 0xaf9c4ff97260037c before).
+const SYNTH_BASELINE: u64 = 0x44000a5b0ad6edd9;
 
 #[test]
 #[ignore = "flow accelerator; run under the GPU guard"]
@@ -1495,7 +1498,10 @@ fn mean_error(
 }
 
 /// T1: thin strokes fixed on screen (a caption: bars 3 px wide, a frame 2 px thick) over a panning
-/// background stay as drawn, and the background between them lands on its middle position.
+/// background stay as drawn, the background far from them lands on its middle position, and the
+/// background between them stays with them, as the first picture drew it (the smooth warp of plan
+/// 2026-12-05 carries nothing that close to what is fixed; before it, that background was carried
+/// to its middle position through the gaps).
 #[test]
 #[ignore = "flow accelerator; run under the GPU guard"]
 fn fixed_thin_strokes_stay_over_a_pan() {
@@ -1546,8 +1552,9 @@ fn fixed_thin_strokes_stay_over_a_pan() {
             .filter(|&i| stroke(i % w, i / w) && (got[i] - 235.0).abs() > 16.0)
             .count();
         let middle = |x: usize, y: usize| ground(x as f64 - STEP * 0.5, y as f64);
-        let (around, _) = mean_error(got, w, h, &middle, &|x, y| {
-            (380..820).contains(&x) && (280..440).contains(&y) && !stroke(x, y)
+        let drawn = |x: usize, y: usize| ground(x as f64, y as f64);
+        let (around, _) = mean_error(got, w, h, &drawn, &|x, y| {
+            (420..780).contains(&x) && (330..390).contains(&y) && !stroke(x, y)
         });
         let (far, _) = mean_error(got, w, h, &middle, &|x, y| {
             (40..w - 40).contains(&x)
@@ -1566,15 +1573,16 @@ fn fixed_thin_strokes_stay_over_a_pan() {
             "ten={ten}: strokes {on}, {torn} of {n} torn"
         );
         assert!(
-            around <= 1.5,
-            "ten={ten}: background between the strokes {around}"
+            around <= 0.5,
+            "ten={ten}: background between the strokes moved: {around}"
         );
     }
 }
 
 /// T2: an opaque object fixed on screen while the background pans 17 px (the camera follows it):
-/// the background travels, the object stays, and the band of one camera step around its outline is
-/// filled from the picture that shows what belongs there.
+/// the background far from it travels and the object stays as the first picture drew it, outline
+/// included. Around it the background is bent, not filled from the second picture (the smooth warp
+/// of plan 2026-12-05; `check_smooth_warp` covers the bend), so the old outline band is gone.
 #[test]
 #[ignore = "flow accelerator; run under the GPU guard"]
 fn a_followed_object_keeps_a_clean_outline() {
@@ -1582,11 +1590,8 @@ fn a_followed_object_keeps_a_clean_outline() {
     let (w, h) = (1280usize, 720usize);
     const STEP: f64 = 17.0;
     let object = |x: usize, y: usize| (500..740).contains(&x) && (200..500).contains(&y);
-    let band = |x: usize, y: usize| {
-        (483..757).contains(&x)
-            && (183..517).contains(&y)
-            && !((517..723).contains(&x) && (217..483).contains(&y))
-    };
+    // The bend reaches a ramp of 2.8 steps past the object and past where it stood a step ago.
+    let near = |x: usize, y: usize| (420..810).contains(&x) && (130..570).contains(&y);
     for ten in [false, true] {
         let mut motion = Motion::new(&ctx, w as u32, h as u32, 41_708_333).unwrap();
         motion.set_hold_above(1.8);
@@ -1625,20 +1630,22 @@ fn a_followed_object_keeps_a_clean_outline() {
                 smooth_noise(x as f64 - STEP * 0.5, y as f64)
             }
         };
+        // The left 70 px are the ramp beside the border the picture enters by.
         let (ground, _) = mean_error(got, w, h, &middle, &|x, y| {
-            (40..w - 40).contains(&x) && (40..h - 40).contains(&y) && !object(x, y) && !band(x, y)
+            (70..w - 40).contains(&x) && (40..h - 40).contains(&y) && !near(x, y)
         });
-        let (inside, _) = mean_error(got, w, h, &middle, &|x, y| object(x, y) && !band(x, y));
-        let (edge, _) = mean_error(got, w, h, &middle, &band);
-        println!("ten={ten} background {ground:.2}, object {inside:.2}, outline band {edge:.2}");
+        let (inside, n) = mean_error(got, w, h, &middle, &object);
+        let moved = (0..w * h)
+            .filter(|&i| object(i % w, i / w) && (got[i] - middle(i % w, i / w)).abs() > 16.0)
+            .count();
+        println!("ten={ten} background {ground:.2}, object {inside:.2} ({moved} of {n} moved)");
         assert!(
             ground <= 1.5,
             "ten={ten}: background not at the middle position: {ground}"
         );
-        assert!(inside <= 1.0, "ten={ten}: object {inside}");
         assert!(
-            edge <= 1.5 * ground,
-            "ten={ten}: outline band {edge} against background {ground}"
+            inside <= 1.0 && moved * 200 <= n,
+            "ten={ten}: object {inside}, {moved} of {n} moved"
         );
     }
 }
@@ -2988,24 +2995,38 @@ fn synth_canvas_camera_matches_direct_lanczos_and_letterbox() {
 
             let to_out = [output[0] as f32 / src_w as f32, output[1] as f32 / src_h as f32];
             let held = hold_above > 0.0 && alpha > 0.0;
-            let near_b = !held && alpha > 0.5;
-            let src = if near_b { &pixels_b } else { &pixels_a };
-            let delta = if held {
-                [-shift_at_a[0] * to_out[0], -shift_at_a[1] * to_out[1]]
+            // Frame a alone, whatever the instant (the smooth warp of plan 2026-12-05): nothing is
+            // fixed in this pan, so every pixel is carried whole, but for the ramp beside the
+            // border the picture enters by, whose source would fall outside it (`warp_weight`).
+            let g = pair.stats.global;
+            let carried = if held {
+                shift_at_a
             } else {
-                let g = pair.stats.global;
-                let carried = if near_b {
-                    [(1.0 - alpha) * g[0], (1.0 - alpha) * g[1]]
-                } else {
-                    [-alpha * g[0], -alpha * g[1]]
-                };
-                [
-                    (carried[0] - shift[0]) * to_out[0],
-                    (carried[1] - shift[1]) * to_out[1],
-                ]
+                [alpha * g[0] + shift[0], alpha * g[1] + shift[1]]
+            };
+            let weight = |lx: i32, ly: i32| {
+                if held {
+                    return 1.0;
+                }
+                let (step, lines) = (g[0].hypot(g[1]), src_h as f32 / 720.0);
+                let entry = 2.0f32;
+                let grow = (3.0 * lines + 0.75 * entry).max(1.5 * entry);
+                let ramp = (2.8 * step).clamp(8.0 * lines, 128.0 * lines).max(2.0 * step);
+                let at = [(lx as f32 + 0.5) / to_out[0], (ly as f32 + 0.5) / to_out[1]];
+                let size = [src_w as f32, src_h as f32];
+                let mut edge = f32::MAX;
+                for k in 0..2 {
+                    if carried[k] > 0.5 {
+                        edge = edge.min(at[k] - carried[k]);
+                    } else if carried[k] < -0.5 {
+                        edge = edge.min(size[k] + carried[k] - at[k]);
+                    }
+                }
+                let t = ((edge - grow) / ramp).clamp(0.0, 1.0);
+                t * t * (3.0 - 2.0 * t)
             };
 
-            let mut worst = 0.0f32;
+            let (mut worst, mut ramped) = (0.0f32, 0usize);
             for y in 0..ch as i32 {
                 for x in 0..cw as i32 {
                     let g = got[y as usize * cw as usize + x as usize];
@@ -3014,7 +3035,11 @@ fn synth_canvas_camera_matches_direct_lanczos_and_letterbox() {
                     if lx < 0 || ly < 0 || lx >= output[0] as i32 || ly >= output[1] as i32 {
                         assert_eq!(g, [0.0, 0.0, 0.0, 1.0], "case {idx} letterbox at ({x},{y})");
                     } else {
-                        let exp = sample_cpu(src, origin, output, lx, ly, delta[0], delta[1]);
+                        let k = weight(lx, ly);
+                        ramped += usize::from(k < 1.0);
+                        let delta = [-carried[0] * to_out[0] * k, -carried[1] * to_out[1] * k];
+                        let exp =
+                            sample_cpu(&pixels_a, origin, output, lx, ly, delta[0], delta[1]);
                         for c in 0..3 {
                             worst = worst.max((g[c] - exp[c]).abs());
                         }
@@ -3022,7 +3047,8 @@ fn synth_canvas_camera_matches_direct_lanczos_and_letterbox() {
                 }
             }
             assert!(worst <= 1e-4, "case {idx}: worst diff {worst}");
-            println!("synth_canvas case {idx}: worst float diff {worst:.2e}");
+            assert_eq!(ramped == 0, held, "case {idx}: {ramped} pixels in the border ramp");
+            println!("synth_canvas case {idx}: worst float diff {worst:.2e}, {ramped} in the border ramp");
         }
 
         for (img, mem, view) in [

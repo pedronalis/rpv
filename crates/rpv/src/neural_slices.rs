@@ -766,8 +766,9 @@ impl Kept {
         self.raw == raw && (self.network || !finished)
     }
 }
-/// Whether the in-between at `alpha` is drawn from the far picture. The rule of `synth_canvas` in
-/// motion.wgsl: Full mixes both, Camera moves the nearer one.
+/// Whether the in-between at `alpha` wants the far picture restored. Full mixes both. Camera draws
+/// from a alone (`synth_canvas` in motion.wgsl), and has the far one made ready from the middle on,
+/// as when it switched to it there: the next pair starts on it.
 pub fn needs_far(alpha: f32, local: bool) -> bool {
     alpha > if local { 0.0 } else { 0.5 }
 }
@@ -808,7 +809,7 @@ pub fn stores_ahead(other: Option<Kept>, next: u64) -> bool {
     })
 }
 /// The near picture where the in-between at `alpha` would be: the weight and the shift that draw
-/// it there. `synth_canvas` moves the near picture by `-alpha * global - shift`.
+/// it there. `synth_canvas` moves a by `-alpha * global - shift`, so this is the same picture.
 pub fn near_carried_on(alpha: f32, shift: [f32; 2], global: [f32; 2]) -> (f32, [f32; 2]) {
     let more = alpha - 0.5;
     (

@@ -181,6 +181,9 @@ pub struct PairFlow {
     fwd: Plane,
     bwd: Plane,
     evidence: Buffer,
+    /// Two words per flow vector (see `warp` in the shader): how much of the camera's displacement
+    /// each place of the camera-only picture takes.
+    warp: Buffer,
     /// Eight words (see `hold` in the shader): the pair's unexplained difference and the cells it
     /// counted, whether its shot was already held, and the same words of the pair before it.
     hold: Buffer,
@@ -250,7 +253,7 @@ pub struct Motion {
     flow_extent: vk::Extent2D,
     layout: vk::DescriptorSetLayout,
     pipeline_layout: vk::PipelineLayout,
-    pipelines: [vk::Pipeline; 13],
+    pipelines: [vk::Pipeline; 14],
     descriptors: vk::DescriptorPool,
     compute: CommandPool,
     _flow_commands: Option<CommandPool>,
@@ -500,7 +503,7 @@ impl Motion {
             flow_extent,
             layout: vk::DescriptorSetLayout::null(),
             pipeline_layout: vk::PipelineLayout::null(),
-            pipelines: [vk::Pipeline::null(); 13],
+            pipelines: [vk::Pipeline::null(); 14],
             descriptors: vk::DescriptorPool::null(),
             analysis,
             analysis_set: [vk::DescriptorSet::null(); 3],
@@ -582,9 +585,11 @@ impl Motion {
             vk::DescriptorType::SAMPLED_IMAGE,
             vk::DescriptorType::STORAGE_BUFFER,
             vk::DescriptorType::STORAGE_BUFFER,
-            // Binding 19: the pair's hold measure; binding 20: target linear RGB image.
+            // Binding 19: the pair's hold measure; binding 20: target linear RGB image; binding 21:
+            // the camera-only picture's warp.
             vk::DescriptorType::STORAGE_BUFFER,
             vk::DescriptorType::STORAGE_IMAGE,
+            vk::DescriptorType::STORAGE_BUFFER,
         ];
         let bindings: Vec<_> = kinds
             .iter()
@@ -628,7 +633,7 @@ impl Motion {
                 },
                 vk::DescriptorPoolSize {
                     ty: vk::DescriptorType::STORAGE_BUFFER,
-                    descriptor_count: 6 * sets,
+                    descriptor_count: 7 * sets,
                 },
             ];
             self.descriptors = ctx
@@ -690,14 +695,18 @@ impl Motion {
                 .chain([
                     (synth_canvas_spv, c"synth_canvas", true),
                     (
-                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-mask_fill.spv")).as_slice(),
-                        c"mask_fill",
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-warp_seed.spv")).as_slice(),
+                        c"warp_seed",
                         false,
                     ),
                     (
-                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-mask_smooth.spv"))
-                            .as_slice(),
-                        c"mask_smooth",
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-warp_rows.spv")).as_slice(),
+                        c"warp_rows",
+                        false,
+                    ),
+                    (
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-warp_cols.spv")).as_slice(),
+                        c"warp_cols",
                         false,
                     ),
                 ])
@@ -1123,6 +1132,11 @@ impl Motion {
                     evidence: Buffer::device_local(
                         &self.ctx,
                         self.vectors().width as u64 * self.vectors().height as u64 * 4,
+                        vk::BufferUsageFlags::STORAGE_BUFFER,
+                    )?,
+                    warp: Buffer::device_local(
+                        &self.ctx,
+                        self.vectors().width as u64 * self.vectors().height as u64 * 8,
                         vk::BufferUsageFlags::STORAGE_BUFFER,
                     )?,
                     hold: Buffer::device_local(
@@ -1569,12 +1583,15 @@ impl Motion {
                 (6, flow.bwd.shader),
                 // The pair itself for the hold measure, whatever is shown in its place.
                 (11, a.luma),
+                (12, a.chroma),
                 (13, b.luma),
+                (14, b.chroma),
             ],
             &[
                 (9, output),
                 (10, &flow.evidence),
                 (19, &flow.hold),
+                (21, &flow.warp),
             ],
         );
         let d = self.ctx.device.clone();
@@ -1609,8 +1626,8 @@ impl Motion {
                 let v = self.vectors();
                 d.cmd_dispatch(cmd, v.width.div_ceil(8), v.height.div_ceil(8), 1);
                 compute_barrier(&d, cmd);
-                // The fixed-on-screen mask: filled from the classification, then smoothed.
-                for pipeline in &self.pipelines[11..13] {
+                // The warp of the camera-only picture: seeds, then the distance to them, rows and columns.
+                for pipeline in &self.pipelines[11..14] {
                     d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, *pipeline);
                     d.cmd_dispatch(cmd, v.width.div_ceil(8), v.height.div_ceil(8), 1);
                     compute_barrier(&d, cmd);
@@ -1653,7 +1670,8 @@ impl Motion {
         slot.flow = Some(flow.clone());
         slot.earlier = earlier;
         image.initialized.store(true, Ordering::Release);
-        let near = if alpha > 0.5 { b } else { a };
+        // The camera-only picture is frame a alone.
+        let near = if local && alpha > 0.5 { b } else { a };
         let pts = a.pts + ((b.pts - a.pts) as f64 * alpha as f64).round() as i64;
         Ok(GpuFrame {
             identity: rpv_core::next_picture_id(),
@@ -1747,12 +1765,12 @@ impl Motion {
                 (5, flow.fwd.shader),
                 (6, flow.bwd.shader),
                 (11, a.luma),
-                (12, shown_a.luma),
+                (12, a.chroma),
                 (13, b.luma),
-                (15, shown_b.luma),
+                (14, b.chroma),
                 (20, target.dst_view),
             ],
-            &[(10, &flow.evidence), (19, &flow.hold)],
+            &[(10, &flow.evidence), (19, &flow.hold), (21, &flow.warp)],
         );
         let classify = flow.classified.swap(pair.a, Ordering::AcqRel) != pair.a;
         let earlier = if classify { self.same_shot(pair, flow) } else { None };
@@ -1814,8 +1832,8 @@ impl Motion {
                 let v = self.vectors();
                 d.cmd_dispatch(cb, v.width.div_ceil(8), v.height.div_ceil(8), 1);
                 compute_barrier(d, cb);
-                // The fixed-on-screen mask: filled from the classification, then smoothed.
-                for pipeline in &self.pipelines[11..13] {
+                // The warp of the camera-only picture: seeds, then the distance to them, rows and columns.
+                for pipeline in &self.pipelines[11..14] {
                     d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, *pipeline);
                     d.cmd_dispatch(cb, v.width.div_ceil(8), v.height.div_ceil(8), 1);
                     compute_barrier(d, cb);
