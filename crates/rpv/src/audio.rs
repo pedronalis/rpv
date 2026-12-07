@@ -246,8 +246,8 @@ fn start(
     let channels = config.channels;
     // A broken ALSA stream repeats its error in a tight loop until the watchdog replaces it.
     let mut reported = false;
-    let error = move |e: cpal::StreamError| {
-        let underrun = matches!(e, cpal::StreamError::BufferUnderrun);
+    let error = move |e: cpal::Error| {
+        let underrun = matches!(e.kind(), cpal::ErrorKind::Xrun);
         if underrun || !reported {
             reported |= !underrun;
             eprintln!("rpv: erro de áudio: {e}");
@@ -257,14 +257,14 @@ fn start(
         ($ty:ty) => {{
             let shared = state.clone();
             device.build_output_stream(
-                config,
+                *config,
                 move |data: &mut [$ty], info: &cpal::OutputCallbackInfo| {
                     let mut state = shared.lock().unwrap_or_else(|e| e.into_inner());
                     let latency = info
                         .timestamp()
                         .playback
-                        .duration_since(&info.timestamp().callback)
-                        .map_or(0.0, |d| d.as_secs_f64());
+                        .duration_since(info.timestamp().callback)
+                        .as_secs_f64();
                     fill(data, &mut state, rate, channels, latency);
                 },
                 error,
@@ -758,6 +758,41 @@ fn output_reopens_after_the_sound_server_drops_it() {
             "the output did not come back after its {kind} was cut"
         );
     }
+}
+
+/// Needs a sound server, silent like the test above; run it once more while another program plays
+/// (`pw-cat -p --raw - < /dev/zero`). Holding the lock the output callback takes runs the device
+/// dry: with a running sink PipeWire's ALSA answers with POLLERR, which left cpal 0.17's stream
+/// dead and the picture frozen for the watchdog's 1-2 s (07/12; cpal 0.18 prepares the stream).
+#[cfg(test)]
+#[test]
+#[ignore]
+fn output_recovers_quickly_from_an_underrun() {
+    let audio = Audio::new(false);
+    assert!(!audio.simulated, "no sound server");
+    let played = || audio.state.lock().unwrap().played;
+    // A settled stream, as in a film.
+    std::thread::sleep(STALLED + Duration::from_millis(500));
+    {
+        let _held = audio.state.lock().unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    let (mut last, mut since, mut longest) = (played(), Instant::now(), Duration::ZERO);
+    let end = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(5));
+        let now = played();
+        if now != last {
+            (last, since) = (now, Instant::now());
+        }
+        longest = longest.max(since.elapsed());
+    }
+    eprintln!("longest stand-still after the underrun: {longest:?}");
+    assert!(
+        longest < Duration::from_millis(400),
+        "the output stood still {longest:?} after an underrun"
+    );
 }
 
 #[cfg(test)]
