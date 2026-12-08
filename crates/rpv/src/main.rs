@@ -2489,7 +2489,9 @@ impl App {
                             .metadata;
                         // PQ or HLG.
                         let hdr = matches!(metadata.color.value.transfer, 16 | 18);
-                        let (mode, rife2x) = gpu.paired_mode(self.settings.interp, hdr, source);
+                        let interp_available = self.interp.unavailable.is_none();
+                        let (mode, rife2x) =
+                            gpu.paired_mode(self.settings.interp, hdr, source, interp_available);
                         if (mode, rife2x) != (self.interp.mode, self.interp.rife2x) {
                             self.interp.mode = mode;
                             self.interp.rife2x = rife2x;

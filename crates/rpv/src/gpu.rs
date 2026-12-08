@@ -733,6 +733,11 @@ impl Gpu {
         let size = self.sc.extent;
         self.target_extent = vk::Extent2D { width, height };
         if size.width != width || size.height != height || self.swapchain_suboptimal {
+            self.quality_neural.on_window_resize(
+                [size.width, size.height],
+                [width, height],
+                std::time::Instant::now(),
+            );
             self.recreate(width, height)?;
             if let Err(e) = self.ensure_subtitle_format() {
                 eprintln!("rpv: subtitle pipeline format: {e}");

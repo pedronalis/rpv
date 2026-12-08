@@ -85,8 +85,13 @@ pub(super) struct NeuralState {
     models: Option<Arc<std::sync::OnceLock<neural::Models>>>,
     /// Whether the int8 path works on this device; checked the first time a network is wanted.
     device_ok: Option<bool>,
-    /// Networks the memory budget refused at a source extent, with why.
+    /// Networks refused for non-room errors at a source extent, with why.
     refused: Vec<(Net, [u32; 2], NetOff)>,
+    /// Networks that ran out of room at a specific `(net, source_extent, canvas)` geometry.
+    /// Cleared on file change or 250 ms after a window shrink settles.
+    no_room: Vec<(Net, [u32; 2], [u32; 2])>,
+    /// Settle deadline after a window shrink before clearing `no_room`.
+    no_room_clear_at: Option<std::time::Instant>,
     /// Networks too slow for this file's frame rate (a step above the slice, or late three frames
     /// in a row): refused until the file changes. More slices than a frame gets draws is `fit`.
     slow: Vec<(Net, [u32; 2], NetOff)>,
@@ -539,6 +544,8 @@ impl NeuralState {
             models: (key != NeuralKey::Off).then(neural::load_in_background),
             device_ok: None,
             refused: vec![],
+            no_room: vec![],
+            no_room_clear_at: None,
             slow: vec![],
             off: None,
             skipped: None,
@@ -601,6 +608,35 @@ impl NeuralState {
         if let Some(job) = &mut self.job {
             job.accept_prepared = false;
         }
+    }
+    pub(super) fn note_no_room(&mut self, net: Net, source: [u32; 2], canvas: [u32; 2]) {
+        if !self.no_room.contains(&(net, source, canvas)) {
+            self.no_room.push((net, source, canvas));
+        }
+    }
+    pub(super) fn is_no_room(&self, net: Net, source: [u32; 2], canvas: [u32; 2]) -> bool {
+        self.no_room.contains(&(net, source, canvas))
+    }
+    /// Schedules a 250 ms debounced clear of `no_room` whenever the window shrinks.
+    pub(super) fn on_window_resize(
+        &mut self,
+        old: [u32; 2],
+        new: [u32; 2],
+        now: std::time::Instant,
+    ) {
+        let old_area = u64::from(old[0]) * u64::from(old[1]);
+        let new_area = u64::from(new[0]) * u64::from(new[1]);
+        if new_area < old_area && !self.no_room.is_empty() {
+            self.no_room_clear_at = Some(now + std::time::Duration::from_millis(250));
+        }
+    }
+    pub(super) fn poll_no_room_debounce(&mut self, now: std::time::Instant) -> bool {
+        if self.no_room_clear_at.is_some_and(|at| now >= at) {
+            self.no_room_clear_at = None;
+            self.no_room.clear();
+            return true;
+        }
+        false
     }
     fn cancel_plan(&mut self) {
         self.discard_prepared();
@@ -1015,13 +1051,18 @@ impl Gpu {
     pub fn full_motion_refused(&self) -> bool {
         self.rife2x_beside_ro() == neural::Beside::Off
     }
-    /// The network whose plan the unified cut shares the screen with: the plan running, else the
-    /// one decided for the file (its plan not built yet).
+    /// True only when `n.plans` belongs to the exact `(Net, extent)` currently decided for the file.
+    fn plan_matches_decided(n: &NeuralState) -> bool {
+        plan_entry_matches_decided(n.plans.as_ref().map(|(net, ext, _)| (*net, *ext)), n.decided)
+    }
+    /// The network whose plan the unified cut shares the screen with: only a plan that matches the
+    /// current decision, else the network decided for the file (its plan not built yet).
     fn co_net(n: &NeuralState) -> Option<Net> {
-        n.plans
-            .as_ref()
-            .map(|(net, ..)| *net)
-            .or(n.decided.map(|(net, _)| net))
+        if Self::plan_matches_decided(n) {
+            n.plans.as_ref().map(|(net, ..)| *net)
+        } else {
+            n.decided.map(|(net, _)| net)
+        }
     }
     /// The unified cut of restoration and "rife2x" (`rife`: RIFE's step costs), every caller's:
     /// none beside a network "rife2x" never shares the screen with ([`neural::rife2x_shares_with`]).
@@ -1040,7 +1081,7 @@ impl Gpu {
         if n.paired_co_refused || !Self::co_net(n).is_none_or(neural::rife2x_shares_with) {
             return Some(false);
         }
-        if n.plans.is_none() {
+        if !Self::plan_matches_decided(n) {
             return None;
         }
         let (draws, interval) = (n.frame_draws?, n.present_ns?);
@@ -1089,9 +1130,10 @@ impl Gpu {
     /// Recomputes restoration and paired slice budgets/cuts after unified engagement changes or
     /// frame draws change, falling back cleanly if they no longer fit together.
     fn sync_unified_cuts(&mut self) {
+        let plan_current = Self::plan_matches_decided(&self.quality_neural);
         let can_co = neural::unified_co_enabled()
             && self.paired_engaged()
-            && self.quality_neural.plans.is_some()
+            && plan_current
             && self.quality_neural.paired.is_some();
         if can_co {
             let cut = {
@@ -1134,6 +1176,9 @@ impl Gpu {
                 return;
             }
             self.paired_event(neural_slices::PairedEvent::Mode { rife2x: false });
+        }
+        if !Self::plan_matches_decided(&self.quality_neural) {
+            return;
         }
         let Some((net, extent, plan)) = &self.quality_neural.plans else {
             return;
@@ -1389,6 +1434,9 @@ impl Gpu {
     /// [`Self::neural_net`]'s decision: whether a restoration network is decided for the file (none
     /// while the models load), the network in `restoration_net` when its plan is ready.
     fn neural_net_decided(&mut self, key: &Key, loss: f64) -> Option<bool> {
+        self.quality_neural
+            .poll_no_room_debounce(std::time::Instant::now());
+        let plan_matches_prev = Self::plan_matches_decided(&self.quality_neural);
         self.quality_neural.restoration_net = None;
         self.quality_neural.decided = None;
         self.quality_neural.skipped = None;
@@ -1409,7 +1457,12 @@ impl Gpu {
         };
         let models = loaded.available();
         let s = key.settings.source;
-        let memory_ok = self.quality_neural.plans.is_some()
+        let memory_ok = (plan_matches_prev
+            && self
+                .quality_neural
+                .plans
+                .as_ref()
+                .is_some_and(|(_, e, _)| *e == s.extent))
             || neural::vram_has_room(
                 self.available_vram_bytes(),
                 0,
@@ -1473,10 +1526,11 @@ impl Gpu {
                 unfit.push(net);
             }
         }
+        let canvas = key.settings.canvas;
         let blocked = |me: &Self, net: Net| {
             // The 2x picture did not fit before for this geometry: this file takes the classic path.
-            (net.is_2x()
-                && me.quality_edge_blocked == Some((s.visible, key.settings.canvas)))
+            (net.is_2x() && me.quality_edge_blocked == Some((s.visible, canvas)))
+                || me.quality_neural.is_no_room(net, s.extent, canvas)
                 || me
                     .quality_neural
                     .refused
@@ -1489,9 +1543,12 @@ impl Gpu {
                     .any(|r| (r.0, r.1) == (net, s.extent))
                 || unfit.contains(&net)
         };
-        // Why a blocked candidate is: its refusal, else no cut fits, else the 2x picture's room.
+        // Why a blocked candidate is: its refusal, else no room for this geometry, else no cut fits.
         let why = |me: &Self, net: Net| {
             let n = &me.quality_neural;
+            if n.is_no_room(net, s.extent, canvas) {
+                return NetOff::NoRoom;
+            }
             match n
                 .refused
                 .iter()
@@ -1574,6 +1631,8 @@ impl Gpu {
     /// A file was closed: what was refused for being too slow for it is tried again.
     pub fn neural_new_file(&mut self) {
         self.quality_neural.discard_prepared();
+        self.quality_neural.no_room.clear();
+        self.quality_neural.no_room_clear_at = None;
         self.quality_neural.slow.clear();
         self.quality_neural.interp_yielded.clear();
         self.quality_neural.strength.reset();
@@ -1882,13 +1941,23 @@ impl Gpu {
     }
     /// "rife2x" for this refresh on `frame`, the file frame on screen: the interpolation mode to
     /// apply for `setting` and whether it is "rife2x". Starts the paired plan when the scope wants it.
+    /// When `interp_available` is false (motion engine failed), releases any paired plan and reports
+    /// `Mode::Off` so stats and pacing never treat interpolation as active.
     pub fn paired_mode(
         &mut self,
         setting: rpv::interp::Mode,
         hdr: bool,
         frame: &Frame,
+        interp_available: bool,
     ) -> (rpv::interp::Mode, bool) {
         use rpv::stats::InterpOff;
+        if let Some(off) = paired_mode_unavailable_guard(interp_available) {
+            self.paired_drop();
+            let n = &mut self.quality_neural;
+            n.interp = off.0;
+            n.mode_off = None;
+            return off;
+        }
         let (mode, rife2x) = self.paired_mode_of(setting, hdr, frame);
         let beside_state = self.rife2x_beside_ro();
         let n = &mut self.quality_neural;
@@ -2147,7 +2216,7 @@ impl Gpu {
             return;
         }
         let budget = neural_slices::slice_budget_ms(true);
-        let restoring = self.quality_neural.plans.is_some();
+        let restoring = Self::plan_matches_decided(&self.quality_neural);
         match got {
             Err(e) => self.paired_refuse(e),
             Ok((rife, frame_in, frame_out, receipt)) => {
@@ -2294,13 +2363,14 @@ impl Gpu {
     pub fn paired_source(&mut self) -> Option<&mut dyn rpv::interp::Invented> {
         self.quality_neural.paired.as_ref().filter(|p| p.engaged)?;
         self.poll_slices(self.present_id + 1, "pre");
+        let plan_active = Self::plan_matches_decided(&self.quality_neural);
         if let Some(p) = self
             .quality_neural
             .paired
             .as_mut()
             .filter(|p| p.scheduler.settled_late())
         {
-            if self.quality_neural.plans.is_some() {
+            if plan_active {
                 self.quality_neural.paired_co_refused = true;
                 self.paired_refuse("it could not keep up with the frames".into());
                 self.sync_unified_cuts();
@@ -2561,15 +2631,9 @@ impl Gpu {
         let Some(start) = p.scheduler.wants() else {
             return;
         };
-        let (mut run, mut before_pts) = (None, None);
-        for f in frames.take(3) {
-            if f.identity() == start.id {
-                run = Some(f);
-            }
-            if f.identity() == start.before {
-                before_pts = Some(f.pts());
-            }
-        }
+        let (run, before_pts) = find_paired_frames(frames, start.id, start.before, |f| {
+            (f.identity(), f.pts())
+        });
         let Some(run) = run.and_then(&mut device) else {
             trace(seq, format_args!("nostart {} device", start.id));
             return;
@@ -2626,6 +2690,27 @@ impl Gpu {
         }
         let new_picture = std::mem::take(&mut self.quality_neural.new_picture);
         let seq = self.present_id;
+        let pending = self
+            .quality_neural
+            .slices
+            .as_ref()
+            .is_some_and(|s| s.pending.is_some());
+        match paired_submit_gate(motion_failed, pending) {
+            PairedSubmitGate::ReleaseMotionFailed => {
+                if self.quality_neural.paired.is_some() || self.quality_neural.paired_job.is_some()
+                {
+                    self.paired_refuse("motion engine unavailable".into());
+                }
+                return;
+            }
+            PairedSubmitGate::WaitPending => {
+                if let Some(p) = self.quality_neural.paired.as_mut().filter(|p| p.engaged) {
+                    p.scheduler.note_refresh(new_picture);
+                }
+                return;
+            }
+            PairedSubmitGate::Proceed => {}
+        }
         let restoring = self
             .quality
             .as_ref()
@@ -2635,17 +2720,6 @@ impl Gpu {
             if new_picture {
                 if let Some(p) = self.quality_neural.paired.as_mut() {
                     p.scheduler.note_refresh(true);
-                }
-                return;
-            }
-            if self
-                .quality_neural
-                .slices
-                .as_ref()
-                .is_some_and(|s| s.pending.is_some())
-            {
-                if let Some(p) = self.quality_neural.paired.as_mut() {
-                    p.scheduler.note_refresh(false);
                 }
                 return;
             }
@@ -3023,7 +3097,7 @@ impl Gpu {
         self.quality_neural.paired_co_refused = true;
     }
 
-    fn release_neural_for_oom(&mut self, wanted: Option<Net>, extent: [u32; 2]) {
+    fn release_neural_for_oom(&mut self, wanted: Option<Net>, extent: [u32; 2], canvas: [u32; 2]) {
         eprintln!(
             "rpv: VRAM OOM — releasing neural restoration plan at {}x{}, keeping classic restoration",
             extent[0], extent[1]
@@ -3038,16 +3112,7 @@ impl Gpu {
         .into_iter()
         .flatten()
         {
-            if !self
-                .quality_neural
-                .refused
-                .iter()
-                .any(|r| (r.0, r.1) == (net, extent))
-            {
-                self.quality_neural
-                    .refused
-                    .push((net, extent, NetOff::NoRoom));
-            }
+            self.quality_neural.note_no_room(net, extent, canvas);
         }
         self.quality_neural.plans = None;
         self.quality_neural.prepared = None;
@@ -3091,7 +3156,8 @@ impl Gpu {
                         .decided
                         .map(|(n, _)| n)
                         .or_else(|| self.quality_neural.plans.as_ref().map(|(n, ..)| *n));
-                    self.release_neural_for_oom(wanted, [frame.width(), frame.height()]);
+                    let canvas = [self.sc.extent.width, self.sc.extent.height];
+                    self.release_neural_for_oom(wanted, [frame.width(), frame.height()], canvas);
                     self.quality.take();
                     return self.draw_video(frame, overlay, false);
                 }
@@ -3341,9 +3407,24 @@ impl Gpu {
             );
         }
     }
-    /// Computes a key for `frame` without advancing stateful per-frame ramps/latches.
+    /// Pure read-only lookup of the active restoration network for `key` (zero side effects).
+    fn peek_neural_net(&self, key: &Key) -> Option<Net> {
+        peek_active_net(
+            self.quality_options.neural,
+            self.quality_neural.plans.as_ref().map(|(n, e, _)| (*n, *e)),
+            self.quality_neural.decided,
+            key.settings.source.visible,
+            key.settings.source.extent,
+            key.settings.canvas,
+            self.quality_edge_blocked,
+            &self.quality_neural.no_room,
+            &self.quality_neural.refused,
+            &self.quality_neural.slow,
+        )
+    }
+    /// Computes a key for `frame` purely without mutating ramps, latches or neural state.
     fn inspect_quality_key(
-        &mut self,
+        &self,
         frame: &Frame,
         overlay_token: u64,
         allow_gentle_cleanup: bool,
@@ -3360,7 +3441,7 @@ impl Gpu {
         if self.quality_edge_blocked == Some((key.settings.source.visible, key.settings.canvas)) {
             key.forbid_edge();
         }
-        let wanted_net = self.neural_net(&key, 0.0);
+        let wanted_net = self.peek_neural_net(&key);
         key.set_neural(
             wanted_net.is_some(),
             wanted_net.is_some_and(Net::is_2x),
@@ -3485,7 +3566,7 @@ impl Gpu {
             let attempt = build_settled(
                 key,
                 wanted_net,
-                &mut self.quality_neural.refused,
+                &mut self.quality_neural.no_room,
                 &mut self.quality_edge_blocked,
                 is_fatal_quality_error,
                 |k, with_net| {
@@ -3522,7 +3603,11 @@ impl Gpu {
                         OomStep::DropNeural => {
                             net = None;
                             prepared = None;
-                            self.release_neural_for_oom(wanted_net, key.settings.source.extent);
+                            self.release_neural_for_oom(
+                                wanted_net,
+                                key.settings.source.extent,
+                                key.settings.canvas,
+                            );
                             key.set_neural(false, false);
                             continue;
                         }
@@ -4030,6 +4115,7 @@ impl Gpu {
         // seen complete here only when its fence says so (the first slice of a run is waited
         // for: the next draw rewrites the parameters it reads).
         self.poll_slices(self.present_id + 1, "draw");
+        self.neural_poll();
         if self.overlay_dirty || self.subtitle_dirty {
             self.quality_overlay_epoch = self.quality_overlay_epoch.wrapping_add(1);
         }
@@ -4992,10 +5078,87 @@ fn next_oom_step(has_paired: bool, has_neural: bool) -> OomStep {
     }
 }
 
+fn paired_mode_unavailable_guard(interp_available: bool) -> Option<(rpv::interp::Mode, bool)> {
+    (!interp_available).then_some((rpv::interp::Mode::Off, false))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PairedSubmitGate {
+    ReleaseMotionFailed,
+    WaitPending,
+    Proceed,
+}
+
+fn paired_submit_gate(motion_failed: bool, pending: bool) -> PairedSubmitGate {
+    if motion_failed {
+        PairedSubmitGate::ReleaseMotionFailed
+    } else if pending {
+        PairedSubmitGate::WaitPending
+    } else {
+        PairedSubmitGate::Proceed
+    }
+}
+
+fn plan_entry_matches_decided(plan: Option<(Net, [u32; 2])>, decided: Option<(Net, [u32; 2])>) -> bool {
+    matches!((plan, decided), (Some(p), Some(d)) if p == d)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn peek_active_net(
+    option: NeuralKey,
+    plan: Option<(Net, [u32; 2])>,
+    decided: Option<(Net, [u32; 2])>,
+    visible: [u32; 2],
+    extent: [u32; 2],
+    canvas: [u32; 2],
+    edge_blocked: Option<([u32; 2], [u32; 2])>,
+    no_room: &[(Net, [u32; 2], [u32; 2])],
+    refused: &[(Net, [u32; 2], NetOff)],
+    slow: &[(Net, [u32; 2], NetOff)],
+) -> Option<Net> {
+    if option == NeuralKey::Off {
+        return None;
+    }
+    let (net, plan_extent) = plan?;
+    if plan_extent != extent || decided != Some((net, extent)) {
+        return None;
+    }
+    if (net.is_2x() && edge_blocked == Some((visible, canvas)))
+        || no_room.contains(&(net, extent, canvas))
+        || refused.iter().any(|r| (r.0, r.1) == (net, extent))
+        || slow.iter().any(|r| (r.0, r.1) == (net, extent))
+    {
+        return None;
+    }
+    Some(net)
+}
+
+fn find_paired_frames<'a, T>(
+    frames: impl Iterator<Item = &'a T>,
+    id: u64,
+    before: u64,
+    info: impl Fn(&'a T) -> (u64, i64),
+) -> (Option<&'a T>, Option<i64>) {
+    let (mut run, mut before_pts) = (None, None);
+    for f in frames {
+        let (fid, pts) = info(f);
+        if fid == id {
+            run = Some(f);
+        }
+        if fid == before {
+            before_pts = Some(pts);
+        }
+        if run.is_some() && before_pts.is_some() {
+            break;
+        }
+    }
+    (run, before_pts)
+}
+
 fn build_settled<T, E>(
     key: &mut Key,
     wanted: Option<Net>,
-    refused: &mut Vec<(Net, [u32; 2], NetOff)>,
+    no_room: &mut Vec<(Net, [u32; 2], [u32; 2])>,
     edge_blocked: &mut Option<([u32; 2], [u32; 2])>,
     is_fatal: impl Fn(&E) -> bool,
     mut build: impl FnMut(&Key, bool) -> std::result::Result<T, E>,
@@ -5008,9 +5171,9 @@ fn build_settled<T, E>(
         if let Some(net) = wanted {
             let [w, h] = key.settings.source.extent;
             neural::say_once(format!("network off at {w}x{h}, the picture did not fit"));
-            let extent = key.settings.source.extent;
-            if !refused.iter().any(|r| (r.0, r.1) == (net, extent)) {
-                refused.push((net, extent, NetOff::NoRoom));
+            let entry = (net, key.settings.source.extent, key.settings.canvas);
+            if !no_room.contains(&entry) {
+                no_room.push(entry);
             }
         }
         key.set_neural(false, false);
@@ -5179,7 +5342,7 @@ mod tests {
         assert_eq!(tries, vec![(true, true), (false, false)]);
         assert_eq!(
             refused,
-            vec![(Net::Restore1xAnime, [3840, 2160], NetOff::NoRoom)]
+            vec![(Net::Restore1xAnime, [3840, 2160], [2560, 1440])]
         );
         assert_eq!(blocked, None, "the edge stage was never the problem");
         // A network that fits builds at once and refuses nothing.
@@ -5244,7 +5407,7 @@ mod tests {
         assert_eq!(tries.len(), 2);
         assert_eq!(
             refused,
-            vec![(Net::Restore2xAnime, [1920, 1080], NetOff::NoRoom)]
+            vec![(Net::Restore2xAnime, [1920, 1080], [2560, 1440])]
         );
         assert_eq!(blocked, None);
         // 1080p filling a 3440x1935 canvas: the 2x picture does not fit even its own ceiling;
@@ -5264,7 +5427,7 @@ mod tests {
         assert!(!plan.neural());
         assert_eq!(
             refused,
-            vec![(Net::Restore2xAnime, [1920, 1080], NetOff::NoRoom)]
+            vec![(Net::Restore2xAnime, [1920, 1080], [3440, 1935])]
         );
     }
     #[test]
@@ -5422,6 +5585,156 @@ mod tests {
         f.writing = Some((3, 4, frame.clone()));
         f.completed(Some(Ready { before: 5, id: 6 }));
         assert_eq!(Rc::strong_count(&frame), 1);
+    }
+
+    #[test]
+    fn etapa32_plan_matches_decided_rejects_stale_plan() {
+        let p = Some((Net::Restore1xAnime, [1280, 720]));
+        assert!(plan_entry_matches_decided(p, Some((Net::Restore1xAnime, [1280, 720]))));
+        assert!(!plan_entry_matches_decided(p, None));
+        assert!(!plan_entry_matches_decided(p, Some((Net::Restore2xAnime, [1280, 720]))));
+        assert!(!plan_entry_matches_decided(p, Some((Net::Restore1xAnime, [1920, 1080]))));
+        assert!(!plan_entry_matches_decided(None, Some((Net::Restore1xAnime, [1280, 720]))));
+        // `co_fits_from_state` waits (`None`) when `plans` is missing or mismatched.
+        let mut n = NeuralState::new(neural::NeuralKey::Off);
+        n.decided = Some((Net::Restore1xAnime, [1280, 720]));
+        n.frame_draws = Some(6);
+        n.present_ns = Some(6_060_606);
+        assert_eq!(Gpu::co_fits_from_state(&n), None);
+        assert_eq!(Gpu::co_net(&n), Some(Net::Restore1xAnime));
+    }
+
+    #[test]
+    fn etapa32_paired_submit_gate_covers_motion_failed_and_pending() {
+        assert_eq!(
+            paired_submit_gate(true, false),
+            PairedSubmitGate::ReleaseMotionFailed
+        );
+        assert_eq!(
+            paired_submit_gate(true, true),
+            PairedSubmitGate::ReleaseMotionFailed
+        );
+        assert_eq!(
+            paired_submit_gate(false, true),
+            PairedSubmitGate::WaitPending
+        );
+        assert_eq!(paired_submit_gate(false, false), PairedSubmitGate::Proceed);
+    }
+
+    #[test]
+    fn etapa32_no_room_scoped_by_canvas_and_debounced_on_shrink() {
+        use std::time::{Duration, Instant};
+        let mut n = NeuralState::new(neural::NeuralKey::Off);
+        let src = [1920, 1080];
+        n.note_no_room(Net::Restore2xAnime, src, [3840, 2160]);
+        assert!(n.is_no_room(Net::Restore2xAnime, src, [3840, 2160]));
+        assert!(
+            !n.is_no_room(Net::Restore2xAnime, src, [2560, 1440]),
+            "smaller canvas is not blocked by 4K NoRoom"
+        );
+        assert!(!n.is_no_room(Net::Restore1xAnime, src, [3840, 2160]));
+        let t0 = Instant::now();
+        // Growing never schedules a clear.
+        n.on_window_resize([2560, 1440], [3840, 2160], t0);
+        assert!(!n.poll_no_room_debounce(t0 + Duration::from_millis(500)));
+        assert!(n.is_no_room(Net::Restore2xAnime, src, [3840, 2160]));
+        // Shrinking schedules a 250 ms settle debounce.
+        n.on_window_resize([3840, 2160], [2560, 1440], t0);
+        assert!(!n.poll_no_room_debounce(t0 + Duration::from_millis(249)));
+        assert!(n.is_no_room(Net::Restore2xAnime, src, [3840, 2160]));
+        // A second shrink pushes the deadline forward.
+        n.on_window_resize([2560, 1440], [1920, 1080], t0 + Duration::from_millis(200));
+        assert!(!n.poll_no_room_debounce(t0 + Duration::from_millis(400)));
+        assert!(n.poll_no_room_debounce(t0 + Duration::from_millis(450)));
+        assert!(n.no_room.is_empty());
+    }
+
+    #[test]
+    fn etapa32_peek_active_net_is_pure_and_respects_no_room() {
+        let src = [1920, 1080];
+        let canvas = [3840, 2160];
+        let plan = Some((Net::Restore2xAnime, src));
+        let decided = Some((Net::Restore2xAnime, src));
+        assert_eq!(
+            peek_active_net(
+                NeuralKey::Auto,
+                plan,
+                decided,
+                src,
+                src,
+                canvas,
+                None,
+                &[],
+                &[],
+                &[],
+            ),
+            Some(Net::Restore2xAnime)
+        );
+        // Blocked for this canvas only:
+        assert_eq!(
+            peek_active_net(
+                NeuralKey::Auto,
+                plan,
+                decided,
+                src,
+                src,
+                canvas,
+                None,
+                &[(Net::Restore2xAnime, src, canvas)],
+                &[],
+                &[],
+            ),
+            None
+        );
+        // Unblocked at a smaller canvas:
+        assert_eq!(
+            peek_active_net(
+                NeuralKey::Auto,
+                plan,
+                decided,
+                src,
+                src,
+                [2560, 1440],
+                None,
+                &[(Net::Restore2xAnime, src, canvas)],
+                &[],
+                &[],
+            ),
+            Some(Net::Restore2xAnime)
+        );
+        // Mismatched plan/decided yields None:
+        assert_eq!(
+            peek_active_net(
+                NeuralKey::Auto,
+                Some((Net::Restore1xAnime, src)),
+                decided,
+                src,
+                src,
+                canvas,
+                None,
+                &[],
+                &[],
+                &[],
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn etapa32_paired_mode_unavailable_reports_off() {
+        assert_eq!(
+            paired_mode_unavailable_guard(false),
+            Some((rpv::interp::Mode::Off, false))
+        );
+        assert_eq!(paired_mode_unavailable_guard(true), None);
+    }
+
+    #[test]
+    fn etapa32_find_paired_frames_scans_beyond_first_three() {
+        let queue = [(10u64, 100i64), (11, 200), (12, 300), (13, 400), (14, 500)];
+        let (run, before_pts) = find_paired_frames(queue.iter(), 14, 13, |&(id, pts)| (id, pts));
+        assert_eq!(run, Some(&(14, 500)));
+        assert_eq!(before_pts, Some(400));
     }
 }
 
