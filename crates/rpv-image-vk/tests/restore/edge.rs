@@ -369,7 +369,7 @@ fn edge_with_guided_chroma_matches_the_guided_reference_at_the_enlarged_position
     for chroma in [&cb, &cr] {
         for y in 0..th {
             for x in 0..tw {
-                let v = rpv_image::restore::chroma_guided_at(
+                let v = rpv_image::restore::recon::chroma_cfl_at(
                     chroma,
                     &codes,
                     extent,

@@ -149,7 +149,7 @@ fn restore_extra_planes(at:vec2<u32>) {
  if all(at<chroma) {
   var cb=0.0;var cr=0.0;
   if dispatch.mode==17u {cb=guard_prev(1u,at.x,at.y)/maximum;cr=guard_prev(2u,at.x,at.y)/maximum;}
-  else if dispatch.mode==12u {cb=dering_source(1u,at.x,at.y)/maximum;cr=dering_source(2u,at.x,at.y)/maximum;}
+  else if dispatch.mode==12u {cb=restore_dering_chroma(1u,at,chroma,size);cr=restore_dering_chroma(2u,at,chroma,size);}
   else {cb=denoise_source(1u,at.x,at.y)/maximum;cr=denoise_source(2u,at.x,at.y)/maximum;}
   restored[base+params[41u]+at.y*params[40u]+at.x]=pack2x16unorm(vec2(cb,cr));
  }

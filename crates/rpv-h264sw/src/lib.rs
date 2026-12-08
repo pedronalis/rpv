@@ -150,6 +150,8 @@ pub(crate) struct Decoded {
     /// none) of its list 0 entries.
     lists: Vec<[u16; 32]>,
     bands: Vec<OnceLock<Band>>,
+    /// Per-macroblock (16x16) luma quantizer map captured during decode.
+    block_qp: OnceLock<Arc<rpv_core::BlockQpMap>>,
     /// Number of published rows; rows are published in order.
     published: AtomicUsize,
     /// The decode stopped before publishing every row.
@@ -171,6 +173,7 @@ impl Decoded {
             chroma_mb_height: if sps.chroma == 1 { 8 } else { 16 },
             lists,
             bands: (0..height_mbs).map(|_| OnceLock::new()).collect(),
+            block_qp: OnceLock::new(),
             published: AtomicUsize::new(0),
             failed: AtomicBool::new(false),
             lock: Mutex::new(()),
@@ -697,6 +700,20 @@ impl Job {
             x264_build,
         )?;
         let rows = frame.height_mbs;
+        let qp_bd = 6 * i32::from(sps.depth_luma.saturating_sub(8));
+        let qps: Vec<i32> = frame
+            .mb
+            .iter()
+            .map(|mb| i32::from(mb.qp) - qp_bd)
+            .collect();
+        if let Some(map) = rpv_core::BlockQpMap::from_h26x_qps(
+            rpv_core::video_metadata::CleanupCodec::H264,
+            frame.width_mbs as u32,
+            frame.height_mbs as u32,
+            &qps,
+        ) {
+            let _ = out.block_qp.set(Arc::new(map));
+        }
         deblock::deblock_row(&mut frame, rows - 1, offsets);
         for row in out.published.load(Ordering::Relaxed)..rows {
             out.publish(row, band_of(&frame, row));
@@ -799,7 +816,7 @@ fn crop(decoded: &Decoded, sps: &Sps, pts: i64) -> VideoFrame {
             data,
         });
     }
-    VideoFrame::new(rpv_core::VideoFrameParts {
+    let mut vf = VideoFrame::new(rpv_core::VideoFrameParts {
         pts,
         width: sps.width,
         height: sps.height,
@@ -814,7 +831,15 @@ fn crop(decoded: &Decoded, sps: &Sps, pts: i64) -> VideoFrame {
         color: color_info(sps),
         planes,
     })
-    .with_metadata(decoded.metadata)
+    .with_metadata(decoded.metadata);
+    if let Some(map) = decoded
+        .block_qp
+        .get()
+        .and_then(|m| m.crop_luma(luma_x, luma_y, w, h))
+    {
+        vf.set_block_qp(Some(Arc::new(map)));
+    }
+    vf
 }
 
 type HeldPicture = (Arc<Sps>, Arc<Decoded>, i64);

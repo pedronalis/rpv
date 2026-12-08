@@ -58,6 +58,17 @@ fn noise_reducer_matches_cpu_in_native_code_units_alone_and_in_every_stage_order
                         } else {
                             0.02
                         };
+                        let mut luma_guide = planes[0].clone();
+                        if clean {
+                            luma_guide =
+                                restore::clean(&planes[0], extent[0], extent[1], depth, step, strength)
+                                    .unwrap();
+                            unorm(&mut luma_guide, max);
+                            let limit = 0.25 * step * strength * scale;
+                            for (v, &p) in luma_guide.iter_mut().zip(&planes[0]) {
+                                *v = v.clamp(p - limit, p + limit);
+                            }
+                        }
                         for (c, plane) in planes.iter().enumerate() {
                             let [w, h] = if c == 0 {
                                 extent
@@ -93,6 +104,17 @@ fn noise_reducer_matches_cpu_in_native_code_units_alone_and_in_every_stage_order
                                     "the noise reducer changed nothing on a real compressed picture"
                                 );
                             } else {
+                                if dering {
+                                    reference = restore::dering_chroma(
+                                        &reference,
+                                        &luma_guide,
+                                        extent[0],
+                                        extent[1],
+                                        depth,
+                                        model.is_some(),
+                                    )
+                                    .unwrap();
+                                }
                                 unorm(&mut reference, max);
                             }
                             if deband {

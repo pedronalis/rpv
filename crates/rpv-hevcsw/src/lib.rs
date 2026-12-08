@@ -799,14 +799,22 @@ fn frame_from(decoded: &Frame, sps: &Sps, crop: decode::Crop) -> rpv_core::Video
         (3, 12) => PixelFormat::Yuv444p12,
         _ => PixelFormat::Yuv420p,
     };
-    rpv_core::VideoFrame::new(rpv_core::VideoFrameParts {
+    let mut vf = rpv_core::VideoFrame::new(rpv_core::VideoFrameParts {
         pts: 0,
         width: cw as u32,
         height: ch as u32,
         format,
         color,
         planes,
-    })
+    });
+    if let Some(map) = decoded
+        .block_qp
+        .as_ref()
+        .and_then(|m| m.crop_luma(crop.left, crop.top, cw, ch))
+    {
+        vf.set_block_qp(Some(std::sync::Arc::new(map)));
+    }
+    vf
 }
 
 impl VideoDecoder for Decoder {

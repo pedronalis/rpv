@@ -15,10 +15,23 @@ const ANIME_COMPRESSION: usize = 305;
 const LOCK_SHIFT: usize = 306;
 /// The shift the separable scaler's tables were drawn for (host only, never read by a stage).
 const LOCK_TABLES: usize = 308;
+/// Per-16x16-block QP map descriptor in the legacy gap: `[base_word, cols, rows]`.
+/// `base_word == 0` falls back transparently to scalar `params[833]` / `params[832]`.
+const BLOCK_QP_META: usize = 310;
 const GRAIN_PARAMS: usize = 840;
 const GRAIN_SCRATCH: usize = GRAIN_PARAMS + 180;
+fn grain_scratch_words(extent: [u32; 2]) -> usize {
+    10200 + extent[0].div_ceil(32) as usize * extent[1].div_ceil(32) as usize
+}
+fn block_qp_offset(extent: [u32; 2]) -> usize {
+    GRAIN_SCRATCH + grain_scratch_words(extent)
+}
+fn block_qp_words(extent: [u32; 2]) -> usize {
+    // 2 bytes per 16x16 block (step_q2: u8, strength_u8: u8), packed 2 blocks per u32 word.
+    (extent[0].div_ceil(16) as usize * extent[1].div_ceil(16) as usize).div_ceil(2)
+}
 pub(crate) fn parameter_count(extent: [u32; 2]) -> usize {
-    GRAIN_SCRATCH + 10200 + extent[0].div_ceil(32) as usize * extent[1].div_ceil(32) as usize
+    block_qp_offset(extent) + block_qp_words(extent)
 }
 fn host_buffer_types(memory: &vk::PhysicalDeviceMemoryProperties, bits: u32) -> Vec<u32> {
     let mut types = (0..memory.memory_type_count)
@@ -616,6 +629,8 @@ pub struct Pipeline {
     dering_grain: bool,
     /// Per frame: the file's flat-area floor is not all zeros (the guard has work to do).
     guard_floor: bool,
+    /// Per frame: at least one 16x16 block in the SW-decoder QP map has nonzero cleanup strength.
+    block_qp_active: bool,
     /// The network of the neural stage and the source frame whose output it holds.
     neural: Option<Box<dyn NeuralNet>>,
     neural_valid: Option<u64>,
@@ -709,6 +724,7 @@ impl Pipeline {
             gentle_cleanup_codec: false,
             dering_grain: false,
             guard_floor: false,
+            block_qp_active: false,
             neural: None,
             neural_valid: None,
             neural_pending: None,
@@ -1390,7 +1406,7 @@ impl Pipeline {
                     s.extent[1] as usize,
                 );
                 self.params[GRAIN_PARAMS..GRAIN_SCRATCH].copy_from_slice(&p);
-                self.params[GRAIN_SCRATCH..].copy_from_slice(&scratch);
+                self.params[GRAIN_SCRATCH..GRAIN_SCRATCH + scratch.len()].copy_from_slice(&scratch);
                 self.params[836] = 1;
             }
         }
@@ -1446,9 +1462,10 @@ impl Pipeline {
     fn clean_active(&self) -> bool {
         !self.neural_on()
             && self.plan.settings.clean
-            && self.compression.strength() > 0.0
-            && f32::from_bits(self.params[COMPRESSION_WORD + 1]) > 0.0
-            && self.params[COMPRESSION_WORD + 2] != 0
+            && (self.block_qp_active
+                || (self.compression.strength() > 0.0
+                    && f32::from_bits(self.params[COMPRESSION_WORD + 1]) > 0.0
+                    && self.params[COMPRESSION_WORD + 2] != 0))
     }
     fn restore_active(&self) -> bool {
         self.compression.strength() > 0.0 || self.params.get(836).is_some_and(|v| *v != 0)
@@ -1480,6 +1497,55 @@ impl Pipeline {
                 || self.dering_active()
                 || self.denoise_active())
     }
+    /// Publishes an optional 16x16 per-block QP map (from SW H.264/HEVC decoders) for bilinear
+    /// per-block cleanup strength in `restore_clean`. `None` resets to scalar QP fallback.
+    pub fn set_block_qp(
+        &mut self,
+        map: Option<(u32, u32, rpv_image::restore::level::Codec, &[u8])>,
+    ) {
+        self.params[BLOCK_QP_META..BLOCK_QP_META + 3].copy_from_slice(&[0, 0, 0]);
+        self.block_qp_active = false;
+        let Some((cols, rows, codec, step_q2)) = map else {
+            return;
+        };
+        let count = cols as usize * rows as usize;
+        if cols == 0 || rows == 0 || step_q2.len() != count {
+            return;
+        }
+        let base = block_qp_offset(self.plan.settings.source.extent);
+        let words_needed = count.div_ceil(2);
+        if base + words_needed > self.params.len() {
+            return;
+        }
+        let mut any_active = false;
+        for (wi, pair) in step_q2.chunks(2).enumerate() {
+            let mut pack = |q2: u8| -> u16 {
+                let step = f64::from(q2) * 0.25;
+                let s = rpv_image::restore::level::force(Some(
+                    rpv_image::restore::level::Quantizer { codec, step },
+                ));
+                let su8 = (s * 255.0).round().clamp(0.0, 255.0) as u8;
+                if su8 > 0 && q2 > 0 {
+                    any_active = true;
+                }
+                u16::from(q2) | (u16::from(su8) << 8)
+            };
+            let lo = u32::from(pack(pair[0]));
+            let hi = if pair.len() > 1 {
+                u32::from(pack(pair[1]))
+            } else {
+                0
+            };
+            self.params[base + wi] = lo | (hi << 16);
+        }
+        if any_active {
+            self.params[BLOCK_QP_META] = base as u32;
+            self.params[BLOCK_QP_META + 1] = cols;
+            self.params[BLOCK_QP_META + 2] = rows;
+            self.block_qp_active = true;
+        }
+    }
+
     /// The per-file flat-area texture floor of the grain guard, in eight-bit codes. Set before
     /// `prepare_frame`, which publishes it with the other parameter words; all zeros (or
     /// a key that is off) leaves the guard out of the frame.
@@ -2979,6 +3045,7 @@ mod tests {
             gentle_cleanup_codec: false,
             dering_grain: false,
             guard_floor: false,
+            block_qp_active: false,
             neural: None,
             neural_valid: None,
             neural_pending: None,
@@ -4008,5 +4075,44 @@ mod tests {
         assert!(p.shared_slot_buffers(true));
         p.upload_buffers = [2, 7];
         assert!(!p.shared_slot_buffers(true));
+    }
+
+    #[test]
+    fn block_qp_map_packs_per_block_step_and_strength_and_activates_clean() {
+        let (_, mut p) = fixture();
+        p.plan.settings.clean = true;
+        p.plan.settings.source.extent = [32, 16];
+        let extent = p.plan.settings.source.extent;
+        p.params = vec![0; parameter_count(extent)];
+        let cols = extent[0].div_ceil(16);
+        let rows = extent[1].div_ceil(16);
+        let mut qps = vec![16_i32; (cols * rows) as usize];
+        qps[0] = 40; // strong compression
+        qps[1] = 10; // below threshold (0 strength)
+        let codec = rpv_image::restore::level::Codec::Hevc;
+        let step_q2: Vec<u8> = qps
+            .iter()
+            .map(|&qp| {
+                (rpv_image::restore::level::Quantizer::h26x(codec, qp).step * 4.0)
+                    .round()
+                    .clamp(0.0, 255.0) as u8
+            })
+            .collect();
+        p.set_block_qp(Some((cols, rows, codec, &step_q2)));
+        assert!(p.clean_active(), "block QP map with strong blocks activates clean");
+        let off = block_qp_offset(extent);
+        assert_eq!(p.params[BLOCK_QP_META], off as u32);
+        assert_eq!(p.params[BLOCK_QP_META + 1], cols);
+        assert_eq!(p.params[BLOCK_QP_META + 2], rows);
+        let w0 = p.params[off];
+        let (step0, str0) = (w0 & 0xff, (w0 >> 8) & 0xff);
+        let (step1, str1) = ((w0 >> 16) & 0xff, (w0 >> 24) & 0xff);
+        assert_eq!(step0, 255);
+        assert_eq!(str0, 255);
+        assert!(step1 < step0);
+        assert_eq!(str1, 0);
+        p.set_block_qp(None);
+        assert_eq!(p.params[BLOCK_QP_META], 0);
+        assert!(!p.clean_active(), "clearing block QP map without scalar quantizer deactivates clean");
     }
 }

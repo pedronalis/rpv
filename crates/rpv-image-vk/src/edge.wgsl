@@ -115,46 +115,39 @@ fn edge_uv(pos:vec2<f32>)->vec2<f32> {
  }
  return mix(result,clamp(result,mean-below,mean+above),bitcast<f32>(params[13u]));
 }
-// Guided chroma (production.wgsl `chroma_guided`) at a fractional luma position, with the
-// enlarged luma as the guide value at that position; the taps keep the source guide.
+// Chroma-from-luma (CfL) at a fractional luma position (matches recon.rs `chroma_cfl_at`),
+// with the enlarged 2x luma as the target guide and 2:1 tent-reduced source luma at chroma taps.
 fn edge_guided(place:vec2<f32>,guide_luma:f32)->vec2<f32> {
  let offset=vec2(bitcast<f32>(params[18u]),bitcast<f32>(params[19u]));
  let center=(place-offset)*0.5;let base=vec2<i32>(floor(center));
- let reference=guided_uv_at(base);let k=polar_table();
- var positive=0.0;var mean_delta=vec2(0.0);
+ let maximum=vec2<i32>(i32((params[0u]+1u)/2u)-1,i32((params[1u]+1u)/2u)-1);
+ let ref_uv=guided_uv_at(base);
+ let ref_l=cfl_reduce_luma(vec2<u32>(clamp(base,vec2(0),maximum)),offset);
+ var total=0.0;var sl=0.0;var sc=vec2(0.0);var sll=0.0;var scc=vec2(0.0);var slc=vec2(0.0);
  var low=vec2(f32((1u<<params[8u])-1u));var high=vec2(0.0);
  for(var j=-1;j<=2;j++) {
   for(var i=-1;i<=2;i++) {
    let tap=base+vec2(i,j);let delta=vec2<f32>(tap)-center;
-   let w=polar_weight(k,dot(delta,delta));if w==0.0 {continue;}
-   let value=guided_uv_at(tap);let p=max(0.0,w);
-   mean_delta+=p*(value-reference);positive+=p;low=min(low,value);high=max(high,value);
+   let w=exp(-0.5*dot(delta,delta));
+   let xy=vec2<u32>(clamp(tap,vec2(0),maximum));
+   let uv=guided_uv_at(tap);
+   let l=cfl_reduce_luma(xy,offset);
+   low=min(low,uv);high=max(high,uv);
+   let dl=l-ref_l;let dc=uv-ref_uv;
+   total+=w;sl+=w*dl;sc+=w*dc;sll+=w*dl*dl;scc+=w*dc*dc;slc+=w*dl*dc;
   }
  }
- let mean=reference+mean_delta/positive;
- let legacy=clamp(edge_uv(place),low,high);
- let extreme=select(low,high,legacy>=mean);
- var alpha=vec2(0.0);
- if extreme.x!=mean.x {alpha.x=clamp((legacy.x-mean.x)/(extreme.x-mean.x),0.0,1.0);}
- if extreme.y!=mean.y {alpha.y=clamp((legacy.y-mean.y)/(extreme.y-mean.y),0.0,1.0);}
- let sigma=4.0*f32(1u<<(params[8u]-8u));
- let maximum=vec2<i32>(i32((params[0u]+1u)/2u)-1,i32((params[1u]+1u)/2u)-1);
- var psum=vec2(0.0);var ptotal=0.0;var esum=vec2(0.0);var etotal=vec2(0.0);var extrema=vec2(0.0);var flat=true;
- for(var j=-1;j<=2;j++) {
-  for(var i=-1;i<=2;i++) {
-   let tap=base+vec2(i,j);let delta=vec2<f32>(tap)-center;
-   let w=polar_weight(k,dot(delta,delta));if w==0.0 {continue;}
-   let xy=vec2<u32>(clamp(tap,vec2(0),maximum));let value=guided_uv_at(tap);
-   let luma=chroma_guide_at(vec2<f32>(xy*2u)+offset);let distance=(guide_luma-luma)/sigma;
-   let range=1.0/(1.0+distance*distance);flat=flat&&range==1.0;
-   let p=max(0.0,w)*range;let e=select(vec2(0.0),vec2(abs(w)),value==extreme);
-   psum+=p*(value-reference);ptotal+=p;esum+=e*range*(value-reference);etotal+=e*range;extrema+=e;
-  }
- }
- if flat {return legacy;}
- let numerator=(vec2(1.0)-alpha)*psum/positive+alpha*esum/extrema;
- let denominator=(vec2(1.0)-alpha)*ptotal/positive+alpha*etotal/extrema;
- return clamp(reference+numerator/denominator,low,high);
+ let scale=f32(1u<<(params[8u]-8u));
+ let floor_v=scale*scale;
+ let ml=sl/total;let mc=sc/total;
+ let vl=max(sll/total-ml*ml,0.0)+floor_v;
+ let vc=max(scc/total-mc*mc,vec2(0.0))+vec2(floor_v);
+ let cov=slc/total-ml*mc;
+ let alpha=cov/vl;
+ let predicted=(ref_uv+mc)+alpha*(guide_luma-(ref_l+ml));
+ let r2=clamp(cov*cov/(vl*vc),vec2(0.0),vec2(1.0));
+ let spatial=clamp(edge_uv(place),low,high);
+ return clamp(spatial+r2*(predicted-spatial),low,high);
 }
 // Measured grain at an enlarged pixel: the four nearest source grain samples, weighted
 // bilinearly at the pixel centre (source position at/2 - 1/4), so the four outputs of one

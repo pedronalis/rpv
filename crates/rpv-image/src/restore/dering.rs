@@ -44,24 +44,61 @@ pub fn dering(
     let at = |x: i32, y: i32| {
         input[(y.clamp(0, h - 1) as u32 * width + x.clamp(0, w - 1) as u32) as usize]
     };
-    let edge = |x: i32, y: i32| {
+    let edge_grad = |x: i32, y: i32| {
         let p = |dx: i32, dy: i32| at(x + dx, y + dy);
         let gx = (p(-1, -1) + p(-1, 0) + p(-1, 1)) - (p(1, -1) + p(1, 0) + p(1, 1));
         let gy = (p(-1, -1) + p(0, -1) + p(1, -1)) - (p(-1, 1) + p(0, 1) + p(1, 1));
-        gx * gx + gy * gy > EDGE * scale * scale
+        (gx, gy)
     };
+    let edge_limit = EDGE * scale * scale;
+    let edge = |x: i32, y: i32| {
+        let (gx, gy) = edge_grad(x, y);
+        gx * gx + gy * gy > edge_limit
+    };
+    // Distance-2 outer ring along the edge normal: only cardinal/diagonal 2 px offsets whose edge
+    // gradient aligns with the offset direction (`cos^2 >= 0.25`, i.e. within 60 degrees of normal)
+    // receive half-weight halo cleanup; pixels farther away remain 100% bit-exact.
+    const RING2: [(i32, i32); 8] = [
+        (-2, 0),
+        (2, 0),
+        (0, -2),
+        (0, 2),
+        (-2, -2),
+        (2, -2),
+        (-2, 2),
+        (2, 2),
+    ];
     let mut out = input.to_vec();
     for y in 0..h {
         for x in 0..w {
+            if edge(x, y) {
+                continue;
+            }
             // Only pixels of the plane can be edges; out-of-plane neighbours do not count.
-            let near = (-1..=1).any(|dy| {
+            let near1 = (-1..=1).any(|dy| {
                 (-1..=1).any(|dx| {
                     (0..w).contains(&(x + dx)) && (0..h).contains(&(y + dy)) && edge(x + dx, y + dy)
                 })
             });
-            if edge(x, y) || !near {
-                continue;
-            }
+            let ring_w = if near1 {
+                1.0
+            } else {
+                let near2 = RING2.iter().any(|&(dx, dy)| {
+                    let (nx, ny) = (x + dx, y + dy);
+                    if !(0..w).contains(&nx) || !(0..h).contains(&ny) {
+                        return false;
+                    }
+                    let (gx, gy) = edge_grad(nx, ny);
+                    let g2 = gx * gx + gy * gy;
+                    if g2 <= edge_limit {
+                        return false;
+                    }
+                    let dot = gx * f64::from(dx) + gy * f64::from(dy);
+                    let d2 = f64::from(dx * dx + dy * dy);
+                    dot * dot >= 0.25 * g2 * d2
+                });
+                if near2 { 0.5 } else { continue }
+            };
             let centre = at(x, y);
             let mut window = [0.0; 9];
             for (i, v) in window.iter_mut().enumerate() {
@@ -78,7 +115,8 @@ pub fn dering(
             };
             let t = if d < 0.0 { dark } else { light } * scale;
             let f = ((2.0 * t - d.abs()) / t).clamp(0.0, 1.0);
-            out[(y as u32 * width + x as u32) as usize] = (centre + d * f).clamp(0.0, max);
+            out[(y as u32 * width + x as u32) as usize] =
+                (centre + ring_w * d * f).clamp(0.0, max);
         }
     }
     Ok(out)

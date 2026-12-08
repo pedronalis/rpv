@@ -37,6 +37,12 @@ impl Frame {
             Self::Gpu(f) => f.metadata(),
         }
     }
+    pub fn block_qp(&self) -> Option<&std::sync::Arc<rpv_core::BlockQpMap>> {
+        match self {
+            Self::Cpu(f) => f.block_qp(),
+            Self::Gpu(_) => None,
+        }
+    }
     pub fn set_container_metadata(
         &mut self,
         metadata: Option<rpv_core::video_metadata::FrameMetadata>,

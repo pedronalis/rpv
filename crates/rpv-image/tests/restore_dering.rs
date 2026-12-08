@@ -44,8 +44,8 @@ fn edge_pixels_and_everything_outside_the_band_are_bit_exact() {
             let (mut band, mut changed) = (0, 0);
             for y in 0..h {
                 for x in 0..w {
-                    let near = (-1..=1_i32).any(|dy| {
-                        (-1..=1_i32).any(|dx| {
+                    let near = (-2..=2_i32).any(|dy| {
+                        (-2..=2_i32).any(|dx| {
                             let (sx, sy) = (x as i32 + dx, y as i32 + dy);
                             (0..w as i32).contains(&sx)
                                 && (0..h as i32).contains(&sy)

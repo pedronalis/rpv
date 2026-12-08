@@ -54,6 +54,17 @@ fn guard_matches_cpu_in_native_code_units_after_every_earlier_stage_with_and_wit
                 } else {
                     0.032
                 };
+                let mut luma_guide = planes[0].clone();
+                if clean {
+                    luma_guide =
+                        restore::clean(&planes[0], extent[0], extent[1], depth, step, strength)
+                            .unwrap();
+                    unorm(&mut luma_guide, max);
+                    let limit = 0.25 * step * strength * scale;
+                    for (v, &p) in luma_guide.iter_mut().zip(&planes[0]) {
+                        *v = v.clamp(p - limit, p + limit);
+                    }
+                }
                 for (c, plane) in planes.iter().enumerate() {
                     let [w, h] = if c == 0 {
                         extent
@@ -89,6 +100,17 @@ fn guard_matches_cpu_in_native_code_units_after_every_earlier_stage_with_and_wit
                         );
                         unorm(&mut reference, max);
                     } else {
+                        if dering {
+                            reference = restore::dering_chroma(
+                                &reference,
+                                &luma_guide,
+                                extent[0],
+                                extent[1],
+                                depth,
+                                false,
+                            )
+                            .unwrap();
+                        }
                         unorm(&mut reference, max);
                     }
                     if deband {

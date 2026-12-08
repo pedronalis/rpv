@@ -5,7 +5,7 @@ pub mod hdr;
 pub mod md5;
 pub mod video_metadata;
 pub use rpv_image::restore::level::{Codec as QuantizerCodec, Quantizer};
-pub use video_metadata::VideoMetadata;
+pub use video_metadata::{BlockQpMap, VideoMetadata};
 pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug)]
@@ -262,6 +262,7 @@ pub fn next_picture_id() -> u64 {
 pub struct VideoFrame {
     identity: u64,
     metadata: Box<VideoMetadata>,
+    block_qp: Option<std::sync::Arc<BlockQpMap>>,
     pub pts: i64,
     pub width: u32,
     pub height: u32,
@@ -277,6 +278,7 @@ impl VideoFrame {
         Self {
             identity: next_picture_id(),
             metadata: Box::new(VideoMetadata::legacy(parts.color, parts.format.bit_depth())),
+            block_qp: None,
             pts: parts.pts,
             width: parts.width,
             height: parts.height,
@@ -287,6 +289,12 @@ impl VideoFrame {
     }
     pub fn metadata(&self) -> VideoMetadata {
         *self.metadata
+    }
+    pub fn block_qp(&self) -> Option<&std::sync::Arc<BlockQpMap>> {
+        self.block_qp.as_ref()
+    }
+    pub fn set_block_qp(&mut self, map: Option<std::sync::Arc<BlockQpMap>>) {
+        self.block_qp = map;
     }
     pub fn with_metadata(mut self, metadata: VideoMetadata) -> Self {
         self.metadata = Box::new(metadata);

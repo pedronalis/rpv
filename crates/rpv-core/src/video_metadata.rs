@@ -6,6 +6,66 @@ pub use rpv_image::{
     color::{ContentLight, FrameMetadata, MasteringDisplay, Origin, Tagged},
     metadata::{ColorPresence, Resolved},
 };
+/// Per-16x16-block luma quantizer step map exported by software decoders where block QPs are
+/// computed during decode (hardware decode leaves this `None` and falls back to scalar QP).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlockQpMap {
+    pub cols: u32,
+    pub rows: u32,
+    pub codec: CleanupCodec,
+    /// Row-major `cols * rows` entries: `round(step * 4.0).clamp(0, 255)` where `step` is the
+    /// 8-bit luma quantizer step (`Quantizer::h26x`).
+    pub step_q2: Vec<u8>,
+}
+impl BlockQpMap {
+    /// Builds a 16x16 map from signed H.264/HEVC block QPs (without QpBdOffset).
+    pub fn from_h26x_qps(codec: CleanupCodec, cols: u32, rows: u32, qps: &[i32]) -> Option<Self> {
+        let count = (cols as usize).checked_mul(rows as usize)?;
+        if count == 0 || qps.len() != count {
+            return None;
+        }
+        let step_q2 = qps
+            .iter()
+            .map(|&qp| {
+                let step = rpv_image::restore::level::Quantizer::h26x(codec, qp).step;
+                (step * 4.0).round().clamp(0.0, 255.0) as u8
+            })
+            .collect();
+        Some(Self {
+            cols,
+            rows,
+            codec,
+            step_q2,
+        })
+    }
+    /// Crops the map to `[off_x, off_y, width, height]` in luma pixels (16-px block grid).
+    pub fn crop_luma(&self, off_x: usize, off_y: usize, width: usize, height: usize) -> Option<Self> {
+        let cols = width.div_ceil(16);
+        let rows = height.div_ceil(16);
+        if cols == 0 || rows == 0 {
+            return None;
+        }
+        let bx0 = off_x / 16;
+        let by0 = off_y / 16;
+        let max_x = self.cols.saturating_sub(1) as usize;
+        let max_y = self.rows.saturating_sub(1) as usize;
+        let mut step_q2 = Vec::with_capacity(cols * rows);
+        for by in 0..rows {
+            let sy = (by0 + by).min(max_y);
+            for bx in 0..cols {
+                let sx = (bx0 + bx).min(max_x);
+                step_q2.push(self.step_q2[sy * self.cols as usize + sx]);
+            }
+        }
+        Some(Self {
+            cols: cols as u32,
+            rows: rows as u32,
+            codec: self.codec,
+            step_q2,
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct VideoMetadata {
     pub decoded: FrameMetadata,
@@ -183,6 +243,23 @@ mod tests {
         assert_eq!(
             (tagged_sd.matrix, tagged_sd.primaries, tagged_sd.transfer),
             (1, 1, 1)
+        );
+    }
+    #[test]
+    fn block_qp_map_converts_h26x_qps_and_crops_to_visible_luma() {
+        let qps = [16_i32, 28, 34, 40, 22, 30, 38, 46];
+        let map = BlockQpMap::from_h26x_qps(CleanupCodec::Hevc, 4, 2, &qps).unwrap();
+        assert_eq!(map.cols, 4);
+        assert_eq!(map.rows, 2);
+        // QP 16 -> step 4.0 -> q2 = 16; QP 40 -> step 64.0 -> q2 = 255 (clamped u8)
+        assert_eq!(map.step_q2[0], 16);
+        assert_eq!(map.step_q2[3], 255);
+        assert!(map.step_q2[1] < map.step_q2[2]);
+        let cropped = map.crop_luma(16, 0, 32, 32).unwrap();
+        assert_eq!((cropped.cols, cropped.rows), (2, 2));
+        assert_eq!(
+            cropped.step_q2,
+            vec![map.step_q2[1], map.step_q2[2], map.step_q2[5], map.step_q2[6]]
         );
     }
 }

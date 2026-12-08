@@ -1326,7 +1326,7 @@ fn guided_chroma_matches_cpu_with_restored_pregrain_guide_and_flat_is_legacy_exa
                         planes.clone()
                     };
                     let uv: [Vec<f64>; 2] = std::array::from_fn(|p| {
-                        restore::chroma_guided(
+                        restore::recon::chroma_cfl(
                             &restored[p + 1],
                             &restored[0],
                             extent,

@@ -3709,6 +3709,11 @@ impl Gpu {
             }
         };
         q.pipeline.set_guard_floor(&key.grain_floor);
+        q.pipeline.set_block_qp(
+            frame
+                .block_qp()
+                .map(|m| (m.cols, m.rows, m.codec, m.step_q2.as_slice())),
+        );
         q.pipeline.set_cleanup_codec(key.metadata.cleanup_codec);
         unsafe {
             q.pipeline.prepare_frame(
