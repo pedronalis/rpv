@@ -136,7 +136,7 @@ impl Builder {
             if adaptation_len >= 1 {
                 packet[5] = (if pcr.is_some() { 0x10 } else { 0 }) | (if rai { 0x40 } else { 0 });
                 if let Some(pcr) = pcr {
-                    let value = (pcr * 300) & ((1i64 << 33) - 1);
+                    let value = pcr & ((1i64 << 33) - 1);
                     packet[6] = (value >> 25) as u8;
                     packet[7] = (value >> 17) as u8;
                     packet[8] = (value >> 9) as u8;
@@ -869,4 +869,87 @@ fn real_packet_runs_are_a_transport_stream_in_every_wrapper() {
             assert!(sniff(&dvhs));
         }
     }
+}
+
+#[test]
+fn pcr_90khz_base_is_not_divided_by_300() {
+    let mut b = base_builder(false);
+    // 10 seconds in 90 kHz ticks: 900_000 -> 1_800_000 (PCR-only clock, PES without PTS).
+    b.packet(VIDEO_PID, false, &[], Some(900_000), false);
+    let mid = b.out.len() as u64;
+    b.pes_packet(VIDEO_PID, 0xe0, &h264_frame(true), None, None, true);
+    let end_pcr = b.out.len() as u64;
+    b.packet(VIDEO_PID, false, &[], Some(1_800_000), false);
+    let mut demux = TsDemuxer::from_bytes(b.out).unwrap();
+    assert_eq!(demux.timestamp_at(0), Some(900_000));
+    assert_eq!(demux.timestamp_at(end_pcr), Some(1_800_000));
+    assert_eq!(demux.refine(0, 1_350_000), demux.probe_start.unwrap().0);
+    assert!(demux.refine(0, 1_800_000) >= mid);
+    // 5 packets total, 2-packet span between 900_000 and 1_800_000 (10 s) -> 25 s extrapolated
+    // (the old `pcr / 300` bug produced 0.083 s).
+    let dur = demux.duration().expect("duration from 90 kHz PCR").as_secs_f64();
+    assert!((dur - 25.0).abs() < 0.05, "expected 25.0s, got {dur}s");
+}
+
+#[test]
+fn exact_14_byte_pes_header_extracts_pts() {
+    let mut b = base_builder(false);
+    // Adaptation field of 169 bytes leaves exactly 14 bytes of payload (9-byte PES + 5-byte PTS).
+    let mut pes = vec![0, 0, 1, 0xe0, 0, 0, 0x80, 0x80, 5];
+    let pts = 90_000i64;
+    pes.push(0x21 | (((pts >> 30) & 7) << 1) as u8);
+    pes.push(((pts >> 22) & 0xff) as u8);
+    pes.push(1 | (((pts >> 15) & 0x7f) << 1) as u8);
+    pes.push(((pts >> 7) & 0xff) as u8);
+    pes.push(1 | ((pts & 0x7f) << 1) as u8);
+    assert_eq!(pes.len(), 14);
+    b.packet(VIDEO_PID, true, &pes, None, true);
+    b.packet(VIDEO_PID, false, &h264_frame(true), None, false);
+    let demux = TsDemuxer::from_bytes(b.out).unwrap();
+    assert_eq!(demux.first_pts.get(&VIDEO_PID), Some(&pts));
+}
+
+#[test]
+fn audio_splitter_survives_pes_boundary_and_false_sync() {
+    // 48 kHz AC-3 192 kbps (fscod=0, frmsizecod=20 -> 768 bytes).
+    let mut ac3 = vec![0x22; 768];
+    ac3[..5].copy_from_slice(&[0x0b, 0x77, 0x00, 0x00, 0x14]);
+
+    // Split across PES boundary leaving 2 sync bytes at end of first PES.
+    let mut s = split::Splitter::new(split::Kind::Ac3);
+    let mut out = Vec::new();
+    s.feed(&ac3[..2], Some(9000), Some(9000), &mut out);
+    assert!(out.is_empty());
+    s.feed(&ac3[2..], None, None, &mut out);
+    s.feed(&ac3, Some(11_880), Some(11_880), &mut out);
+    s.finish(&mut out);
+    assert_eq!(out.len(), 2);
+    assert_eq!(out[0].0, ac3);
+    assert_eq!(out[1].0, ac3);
+
+    // False sync inside junk before two real AC-3 frames must not wedge forever.
+    let mut s = split::Splitter::new(split::Kind::Ac3);
+    let mut out = Vec::new();
+    let mut bogus = vec![0x0b, 0x77, 0x00, 0x00, 0x14];
+    bogus.resize(32, 0xaa);
+    bogus.extend_from_slice(&ac3);
+    bogus.extend_from_slice(&ac3);
+    s.feed(&bogus, Some(9000), Some(9000), &mut out);
+    s.finish(&mut out);
+    assert_eq!(out.len(), 2);
+    assert_eq!(out[0].0, ac3);
+    assert_eq!(out[1].0, ac3);
+}
+
+#[test]
+fn au_splitter_caps_unbounded_accumulation() {
+    let mut s = au::Splitter::new(false);
+    let mut out = Vec::new();
+    let chunk = vec![0xaa; 8 << 20];
+    for _ in 0..6 {
+        s.feed(&chunk, Some(9000), Some(9000), &mut out);
+    }
+    s.finish(&mut out);
+    // The accumulated junk stayed bounded under 32 MiB.
+    assert!(out.iter().all(|(d, _, _)| d.len() <= 32 << 20));
 }

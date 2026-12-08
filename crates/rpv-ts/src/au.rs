@@ -21,6 +21,9 @@ struct Nal {
     first_slice: bool,
 }
 
+/// Upper bound for an access unit accumulated without a picture delimiter.
+const MAX_AU_BUF: usize = 32 << 20;
+
 impl Splitter {
     pub fn new(hevc: bool) -> Self {
         Self {
@@ -38,6 +41,14 @@ impl Splitter {
         dts: Option<i64>,
         out: &mut Vec<(Vec<u8>, Option<i64>, Option<i64>)>,
     ) {
+        if self.buf.len().saturating_add(data.len()) > MAX_AU_BUF {
+            self.buf.clear();
+            self.ts = (pts, dts);
+            self.incoming = None;
+            if data.len() > MAX_AU_BUF {
+                return;
+            }
+        }
         let at = self.buf.len();
         if at == 0 {
             self.ts = (pts, dts);
