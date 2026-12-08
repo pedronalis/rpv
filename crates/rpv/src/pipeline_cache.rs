@@ -1,26 +1,28 @@
 //! Persistent Vulkan `VkPipelineCache` storage keyed by physical device and driver UUID.
 //!
 //! Layout on disk (`~/.cache/rpv/vk-pipeline-cache.bin` or `%LOCALAPPDATA%\rpv\vk-pipeline-cache.bin`):
-//! - `[0..8]`   magic `b"RPVPC\0\x01\0"`
+//! - `[0..8]`   magic `b"RPVPC\0\x02\0"`
 //! - `[8..12]`  `vendor_id` (little-endian `u32`)
 //! - `[12..16]` `device_id` (little-endian `u32`)
 //! - `[16..20]` `driver_version` (little-endian `u32`)
 //! - `[20..36]` `pipeline_cache_uuid` (`[u8; 16]`)
-//! - `[36..]`   opaque driver blob returned by `vkGetPipelineCacheData`
+//! - `[36..68]` SHA-256 digest of the opaque driver payload
+//! - `[68..]`   opaque driver blob returned by `vkGetPipelineCacheData`
 
 use ash::vk;
 use std::{
-    fs::{self, File},
+    fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
     sync::{
         RwLock,
         atomic::{AtomicU64, Ordering},
     },
+    time::{Duration, SystemTime},
 };
 
-const MAGIC: &[u8; 8] = b"RPVPC\0\x01\0";
-const HEADER_LEN: usize = 8 + 4 + 4 + 4 + 16;
+const MAGIC: &[u8; 8] = b"RPVPC\0\x02\0";
+const HEADER_LEN: usize = 8 + 4 + 4 + 4 + 16 + 32;
 const MAX_BYTES: u64 = 64 * 1024 * 1024;
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -43,31 +45,48 @@ impl CacheKey {
     }
 }
 
-/// Default per-user cache file path (`XDG_CACHE_HOME` / `~/.cache` / `%LOCALAPPDATA%`).
+/// Default per-user cache file path (`%LOCALAPPDATA%` on Windows, `XDG_CACHE_HOME` / `~/.cache` on Unix).
 pub fn cache_path() -> Option<PathBuf> {
-    std::env::var_os("XDG_CACHE_HOME")
+    #[cfg(windows)]
+    let base = std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .filter(|v| !v.is_empty())
+                .map(|p| PathBuf::from(p).join(r"AppData\Local"))
+        })
+        .or_else(|| {
+            std::env::var_os("XDG_CACHE_HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".cache"))
+        });
+    #[cfg(not(windows))]
+    let base = std::env::var_os("XDG_CACHE_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .or_else(|| {
             std::env::var_os("HOME")
                 .filter(|v| !v.is_empty())
                 .map(|h| PathBuf::from(h).join(".cache"))
-        })
-        .or_else(|| {
-            std::env::var_os("LOCALAPPDATA")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-        })
-        .map(|p| p.join("rpv").join("vk-pipeline-cache.bin"))
+        });
+    base.map(|p| p.join("rpv").join("vk-pipeline-cache.bin"))
 }
 
 pub fn encode(key: CacheKey, payload: &[u8]) -> Vec<u8> {
+    let digest = rpv_nn::sha256(payload);
     let mut out = Vec::with_capacity(HEADER_LEN + payload.len());
     out.extend_from_slice(MAGIC);
     out.extend_from_slice(&key.vendor_id.to_le_bytes());
     out.extend_from_slice(&key.device_id.to_le_bytes());
     out.extend_from_slice(&key.driver_version.to_le_bytes());
     out.extend_from_slice(&key.pipeline_cache_uuid);
+    out.extend_from_slice(&digest);
     out.extend_from_slice(payload);
     out
 }
@@ -87,7 +106,14 @@ pub fn decode(bytes: &[u8], expected: CacheKey) -> Option<&[u8]> {
         driver_version,
         pipeline_cache_uuid: uuid,
     };
-    (found == expected).then_some(&bytes[HEADER_LEN..])
+    if found != expected {
+        return None;
+    }
+    let payload = &bytes[HEADER_LEN..];
+    if bytes[36..68] != rpv_nn::sha256(payload) {
+        return None;
+    }
+    Some(payload)
 }
 
 /// Reads and validates the cache blob for `expected`, returning empty on missing,
@@ -107,32 +133,79 @@ pub fn load_bytes(path: &Path, expected: CacheKey) -> Vec<u8> {
         .unwrap_or_default()
 }
 
+fn prune_stale_tmp(parent: &Path, file_name: &str, my_pid: u32, min_age: Duration) {
+    let Ok(entries) = fs::read_dir(parent) else {
+        return;
+    };
+    let prefix = format!("{file_name}.tmp.");
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Some(rest) = name_str.strip_prefix(&prefix) else {
+            continue;
+        };
+        let pid = rest.split('.').next().and_then(|s| s.parse::<u32>().ok());
+        if pid == Some(my_pid) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let old_enough = min_age.is_zero()
+            || meta
+                .modified()
+                .ok()
+                .and_then(|t| now.duration_since(t).ok())
+                .is_some_and(|age| age >= min_age);
+        if old_enough {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
 /// Atomically writes `payload` under `key` via a unique sibling temp file and `rename`.
 pub fn save_bytes(path: &Path, key: CacheKey, payload: &[u8]) -> std::io::Result<()> {
-    if payload.is_empty() || payload.len() as u64 + HEADER_LEN as u64 > MAX_BYTES {
+    if payload.is_empty() {
         return Ok(());
     }
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+    if payload.len() as u64 + HEADER_LEN as u64 > MAX_BYTES {
+        let _ = fs::remove_file(path);
+        return Ok(());
     }
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("vk-pipeline-cache.bin");
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+        prune_stale_tmp(
+            parent,
+            file_name,
+            std::process::id(),
+            Duration::from_secs(300),
+        );
+    }
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_file_name(format!("{file_name}.tmp.{}.{seq}", std::process::id()));
     let encoded = encode(key, payload);
     let write_res = (|| -> std::io::Result<()> {
-        let mut f = File::create(&tmp)?;
+        let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
         f.write_all(&encoded)?;
-        f.flush()?;
+        f.sync_all()?;
         Ok(())
     })();
     if let Err(e) = write_res {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
-    if let Err(e) = fs::rename(&tmp, path) {
+    if let Err(e) = crate::settings::atomic_rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
@@ -241,6 +314,10 @@ mod tests {
         let mut bad_magic = encoded.clone();
         bad_magic[0] = b'X';
         assert_eq!(decode(&bad_magic, key), None);
+
+        let mut tampered_payload = encoded.clone();
+        *tampered_payload.last_mut().unwrap() ^= 0xff;
+        assert_eq!(decode(&tampered_payload, key), None);
 
         assert_eq!(decode(&encoded[..HEADER_LEN], key), None);
         assert_eq!(decode(&encoded[..10], key), None);

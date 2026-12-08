@@ -126,6 +126,7 @@ pub(super) struct Subtitles {
     upload_len: u64,
     uploads: Vec<vk::BufferCopy>,
     resident: Option<Arc<PackedMasks>>,
+    pending_resident: Option<Arc<PackedMasks>>,
     set: vk::DescriptorSet,
     pool: vk::DescriptorPool,
     descriptor_layout: vk::DescriptorSetLayout,
@@ -307,6 +308,7 @@ impl Gpu {
                 upload_len: 0,
                 uploads: vec![],
                 resident: None,
+                pending_resident: None,
                 set: vk::DescriptorSet::null(),
                 pool: vk::DescriptorPool::null(),
                 descriptor_layout: vk::DescriptorSetLayout::null(),
@@ -380,15 +382,20 @@ impl Gpu {
     }
 
     pub(super) fn prepare_subtitles(&mut self) {
-        if let Some(s) = &mut self.subtitles {
-            s.upload_len = 0;
-            s.uploads.clear();
-        }
         if !self.subtitle_dirty {
             return;
         }
         // Single-buffered subtitle staging/storage: drain both slots before mutating masks.
         let _ = self.wait_all_fences();
+        if let Some(s) = &mut self.subtitles {
+            if s.pending_resident.take().is_some() {
+                // Previous staging writes never made it into a submitted command buffer; force a
+                // full diff against empty so VRAM never diverges from host staging.
+                s.resident = None;
+            }
+            s.upload_len = 0;
+            s.uploads.clear();
+        }
         self.subtitle_dirty = false;
         let frame = &self.subtitle_frame;
         if frame.images.is_empty() {
@@ -411,6 +418,17 @@ impl Gpu {
         if dropped > 0 {
             self.subtitle_degraded_frames = self.subtitle_degraded_frames.saturating_add(1);
             self.subtitle_dropped_images = self.subtitle_dropped_images.saturating_add(dropped);
+        }
+    }
+    /// Marks staged subtitle copy regions as submitted to the GPU so subsequent frames do not
+    /// re-upload them and incremental diffs know the masks are resident in device-local memory.
+    pub(super) fn commit_subtitle_uploads(&mut self) {
+        if let Some(s) = &mut self.subtitles {
+            s.upload_len = 0;
+            s.uploads.clear();
+            if let Some(packed) = s.pending_resident.take() {
+                s.resident = Some(packed);
+            }
         }
     }
     /// Lazily allocates or geometrically grows the subtitle mask store to fit `required` bytes.
@@ -486,6 +504,7 @@ impl Gpu {
         s.mapped = mapped;
         s.capacity = new_cap;
         s.resident = None;
+        s.pending_resident = None;
         s.frame = Frame::default();
         Ok(())
     }
@@ -547,7 +566,7 @@ impl Gpu {
                 s.uploaded_bytes += region.size;
                 s.upload_len = s.upload_len.max(region.dst_offset + region.size);
             }
-            s.resident = Some(packed.clone());
+            s.pending_resident = Some(packed.clone());
         }
         s.frame = frame.clone();
         Some(packed.dropped)

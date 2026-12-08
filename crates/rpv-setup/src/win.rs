@@ -369,6 +369,32 @@ fn player() -> PathBuf {
 }
 
 fn shell_open(target: &OsStr) {
+    const COINIT_APARTMENTTHREADED: u32 = 0x2;
+    const COINIT_DISABLE_OLE1DDE: u32 = 0x4;
+
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoInitializeEx(reserved: *mut core::ffi::c_void, coinit: u32) -> i32;
+        fn CoUninitialize();
+    }
+
+    struct ComStaGuard(bool);
+    impl Drop for ComStaGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    let hr = unsafe {
+        CoInitializeEx(
+            null_mut(),
+            COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE,
+        )
+    };
+    let _com = ComStaGuard(hr >= 0);
+
     let verb = wide("open");
     let target: Vec<u16> = target.encode_wide().chain(Some(0)).collect();
     unsafe {

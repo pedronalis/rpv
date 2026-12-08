@@ -645,19 +645,43 @@ pub fn packaged_path() -> Option<PathBuf> {
 pub fn path() -> PathBuf {
     #[cfg(windows)]
     let base = std::env::var_os("APPDATA")
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .or_else(|| {
             std::env::var_os("USERPROFILE")
+                .filter(|v| !v.is_empty())
                 .map(|profile| PathBuf::from(profile).join(r"AppData\Roaming"))
         })
         .unwrap_or_else(std::env::temp_dir);
     #[cfg(not(windows))]
     let base = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config")
-        });
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|home| PathBuf::from(home).join(".config"))
+        })
+        .unwrap_or_else(std::env::temp_dir);
     base.join("rpv/rpv.conf")
+}
+
+/// Replaces `to` with `from`, retrying transient Windows sharing/access violations caused by
+/// antivirus scanners or concurrent readers briefly holding the file open.
+pub fn atomic_rename(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        for attempt in 0..8u32 {
+            match fs::rename(from, to) {
+                Ok(()) => return Ok(()),
+                Err(e) if matches!(e.raw_os_error(), Some(5 | 32)) && attempt < 7 => {
+                    std::thread::sleep(std::time::Duration::from_millis(5u64 << attempt.min(5)));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    fs::rename(from, to)
 }
 
 /// `original` with each `(key, value)` set: the last line setting the key gets the new value
@@ -718,12 +742,7 @@ pub fn save(path: &Path, changes: &[(Key, String)]) -> io::Result<()> {
 /// Replaces the file at `path` with `edit` of its text, atomically and in turn with other
 /// players, as [`save`] does.
 pub fn replace(path: &Path, edit: impl FnOnce(&str) -> String) -> io::Result<()> {
-    replace_with(
-        path,
-        edit,
-        |from, to| fs::rename(from, to),
-        |dir| File::open(dir)?.sync_all(),
-    )
+    replace_with(path, edit, atomic_rename, |dir| File::open(dir)?.sync_all())
 }
 
 /// Where a write to `path` lands: the end of its chain of links, even one that points at a
@@ -791,7 +810,7 @@ fn replace_with(
         Err(e) => return Err(e),
     };
     let text = edit(&original);
-    if text == original && permissions.is_some() {
+    if text == original {
         return Ok(());
     }
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

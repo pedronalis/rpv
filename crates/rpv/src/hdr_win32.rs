@@ -141,9 +141,15 @@ mod win_dxgi {
         data4: [0xad, 0xd7, 0x13, 0x7f, 0x51, 0x3f, 0x77, 0xa1],
     };
 
+    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+
     #[link(name = "kernel32")]
     unsafe extern "system" {
-        fn LoadLibraryA(name: *const std::ffi::c_char) -> *mut c_void;
+        fn LoadLibraryExA(
+            name: *const std::ffi::c_char,
+            file: *mut c_void,
+            flags: u32,
+        ) -> *mut c_void;
         fn GetProcAddress(module: *mut c_void, proc_name: *const std::ffi::c_char)
         -> *const c_void;
         fn FreeLibrary(module: *mut c_void) -> i32;
@@ -206,7 +212,13 @@ mod win_dxgi {
         if hmonitor == 0 {
             return None;
         }
-        let module = unsafe { LoadLibraryA(c"dxgi.dll".as_ptr()) };
+        let module = unsafe {
+            LoadLibraryExA(
+                c"dxgi.dll".as_ptr(),
+                null_mut(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        };
         if module.is_null() {
             return None;
         }

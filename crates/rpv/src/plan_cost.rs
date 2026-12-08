@@ -17,12 +17,35 @@ const MAX_STEPS: usize = 4096;
 
 /// Only the application chooses the personal cache. Tests pass a temporary path.
 pub fn cache_dir() -> Option<PathBuf> {
-    std::env::var_os("XDG_CACHE_HOME")
+    #[cfg(windows)]
+    let base = std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
-        // Windows has no HOME; its per-user cache is LOCALAPPDATA.
-        .or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from))
-        .map(|p| p.join("rpv/rede"))
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .filter(|v| !v.is_empty())
+                .map(|p| PathBuf::from(p).join(r"AppData\Local"))
+        })
+        .or_else(|| {
+            std::env::var_os("XDG_CACHE_HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".cache"))
+        });
+    #[cfg(not(windows))]
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".cache"))
+        });
+    base.map(|p| p.join("rpv/rede"))
 }
 
 /// Everything that changes the costs.
@@ -203,19 +226,45 @@ impl Cache {
                 .collect::<String>()
         ))
     }
-    /// Removes retired `.cost1` cache files and orphaned `.tmp-*` write files from `self.root`.
+    /// Removes retired `.cost1` cache files and orphaned `.tmp-*` write files from `self.root`
+    /// that belong to another process and are older than 5 minutes.
     pub fn prune_stale(&self) -> usize {
+        self.prune_stale_with_age(std::time::Duration::from_secs(300))
+    }
+    fn prune_stale_with_age(&self, min_age: std::time::Duration) -> usize {
         let Ok(entries) = fs::read_dir(&self.root) else {
             return 0;
         };
+        let my_pid = std::process::id();
+        let now = std::time::SystemTime::now();
         let mut removed = 0usize;
         for entry in entries.flatten() {
             let path = entry.path();
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            let stale = name.ends_with(".cost1") || name.contains(".tmp-");
-            if stale && path.is_file() && fs::remove_file(&path).is_ok() {
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let stale = if name.ends_with(".cost1") {
+                true
+            } else if let Some((_, rest)) = name.split_once(".tmp-") {
+                let pid = rest.split('-').next().and_then(|s| s.parse::<u32>().ok());
+                let other_pid = pid != Some(my_pid);
+                let old_enough = min_age.is_zero()
+                    || meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| now.duration_since(t).ok())
+                        .is_some_and(|age| age >= min_age);
+                other_pid && old_enough
+            } else {
+                false
+            };
+            if stale && fs::remove_file(&path).is_ok() {
                 removed += 1;
             }
         }
@@ -261,7 +310,8 @@ impl Cache {
             file.write_all(&rpv_nn::sha256(&payload))?;
             file.write_all(&payload)?;
             file.sync_all()?;
-            fs::rename(&temporary, &path)?;
+            drop(file);
+            crate::settings::atomic_rename(&temporary, &path)?;
             Ok(())
         })();
         if result.is_err() {
@@ -590,11 +640,21 @@ mod tests {
         let keep = cache.path(&key());
         assert_eq!(keep.extension().and_then(|e| e.to_str()), Some("cost2"));
         fs::write(d.join("legacy.cost1"), b"old").unwrap();
-        fs::write(d.join("dead.tmp-999-0"), b"orphan").unwrap();
-        assert_eq!(cache.prune_stale(), 2);
-        assert!(keep.is_file());
+        let other_pid = std::process::id().wrapping_add(1);
+        let other_tmp = d.join(format!("dead.tmp-{other_pid}-0"));
+        let own_tmp = d.join(format!("live.tmp-{}-0", std::process::id()));
+        fs::write(&other_tmp, b"orphan").unwrap();
+        fs::write(&own_tmp, b"active").unwrap();
+        // Default 5-minute grace removes `.cost1` immediately while leaving fresh `.tmp-*` files alone.
+        assert_eq!(cache.prune_stale(), 1);
         assert!(!d.join("legacy.cost1").exists());
-        assert!(!d.join("dead.tmp-999-0").exists());
+        assert!(other_tmp.exists());
+        assert!(own_tmp.exists());
+        // Once past the grace period, another process's `.tmp-*` is pruned while our own PID stays intact.
+        assert_eq!(cache.prune_stale_with_age(std::time::Duration::ZERO), 1);
+        assert!(keep.is_file());
+        assert!(!other_tmp.exists());
+        assert!(own_tmp.exists());
         assert_eq!(cache.load(&key()), Some(entry()));
         let _ = fs::remove_dir_all(&d);
     }

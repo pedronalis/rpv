@@ -10,7 +10,8 @@ pub fn path() -> Option<PathBuf> {
 
 /// The key and value of a setting line, as the player splits it.
 fn setting(line: &str) -> Option<(&str, &str)> {
-    let (key, value) = line.split('#').next()?.split_once('=')?;
+    let clean = line.trim_start_matches('\u{feff}');
+    let (key, value) = clean.split('#').next()?.split_once('=')?;
     Some((key.trim(), value.trim()))
 }
 
@@ -73,11 +74,29 @@ pub fn set_ui_lang(path: &Path, code: &str) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let temp = path.with_extension("conf.new");
+    let temp = path.with_extension(format!("conf.new.{}", std::process::id()));
     std::fs::write(&temp, with_ui_lang(&old, code))?;
-    std::fs::rename(&temp, path).inspect_err(|_| {
+    let res = rename_with_retry(&temp, path);
+    if res.is_err() {
         let _ = std::fs::remove_file(&temp);
-    })
+    }
+    res
+}
+
+fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        for attempt in 0..8u32 {
+            match std::fs::rename(from, to) {
+                Ok(()) => return Ok(()),
+                Err(e) if matches!(e.raw_os_error(), Some(5 | 32)) && attempt < 7 => {
+                    std::thread::sleep(std::time::Duration::from_millis(5u64 << attempt.min(5)));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    std::fs::rename(from, to)
 }
 
 #[cfg(test)]

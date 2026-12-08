@@ -242,14 +242,24 @@ mod dbus_wire {
         }
         pub fn string(&mut self) -> Option<&'a str> {
             let len = self.u32()? as usize;
-            let s = self.data.get(self.pos..self.pos + len)?;
-            self.pos = self.pos.checked_add(len + 1)?;
+            let end = self.pos.checked_add(len)?;
+            let next = end.checked_add(1)?;
+            if next > self.data.len() || self.data[end] != 0 {
+                return None;
+            }
+            let s = &self.data[self.pos..end];
+            self.pos = next;
             std::str::from_utf8(s).ok()
         }
         pub fn signature(&mut self) -> Option<&'a str> {
             let len = self.u8()? as usize;
-            let s = self.data.get(self.pos..self.pos + len)?;
-            self.pos = self.pos.checked_add(len + 1)?;
+            let end = self.pos.checked_add(len)?;
+            let next = end.checked_add(1)?;
+            if next > self.data.len() || self.data[end] != 0 {
+                return None;
+            }
+            let s = &self.data[self.pos..end];
+            self.pos = next;
             std::str::from_utf8(s).ok()
         }
         /// Skips a single complete D-Bus value of type `sig`, advancing past it.
@@ -272,11 +282,21 @@ mod dbus_wire {
                 }
                 b's' | b'o' => {
                     let len = self.u32()? as usize;
-                    self.pos = self.pos.checked_add(len + 1)?;
+                    let end = self.pos.checked_add(len)?;
+                    let next = end.checked_add(1)?;
+                    if next > self.data.len() || self.data[end] != 0 {
+                        return None;
+                    }
+                    self.pos = next;
                 }
                 b'g' => {
                     let len = self.u8()? as usize;
-                    self.pos = self.pos.checked_add(len + 1)?;
+                    let end = self.pos.checked_add(len)?;
+                    let next = end.checked_add(1)?;
+                    if next > self.data.len() || self.data[end] != 0 {
+                        return None;
+                    }
+                    self.pos = next;
                 }
                 b'v' => {
                     let inner = self.signature()?;
@@ -754,6 +774,32 @@ fn pick_file_windows(title: &str) -> Option<PathBuf> {
         dw_reserved: 0,
         flags_ex: 0,
     };
+
+    const COINIT_APARTMENTTHREADED: u32 = 0x2;
+    const COINIT_DISABLE_OLE1DDE: u32 = 0x4;
+
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoInitializeEx(reserved: *mut core::ffi::c_void, coinit: u32) -> i32;
+        fn CoUninitialize();
+    }
+
+    struct ComStaGuard(bool);
+    impl Drop for ComStaGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                // SAFETY: balances a succeeding `CoInitializeEx` on this thread.
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+    let com_hr = unsafe {
+        CoInitializeEx(
+            core::ptr::null_mut(),
+            COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE,
+        )
+    };
+    let _com_guard = ComStaGuard(com_hr >= 0);
 
     // SAFETY: All pointers in `ofn` remain live and valid for the duration of the modal dialog.
     let ok = unsafe { GetOpenFileNameW(&mut ofn) };

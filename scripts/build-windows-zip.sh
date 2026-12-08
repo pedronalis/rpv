@@ -16,7 +16,9 @@ fi
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(git -C "$here" rev-parse --show-toplevel)
 models_dir=${2:-${RPV_MODELS_DIR:-$HOME/.local/share/rpv/models}}
-out_zip=${3:-$root/target/windows-zip/rpv-windows-$version.zip}
+out_zip_raw=${3:-$root/target/windows-zip/rpv-windows-$version.zip}
+mkdir -p -- "$(dirname -- "$out_zip_raw")"
+out_zip="$(cd -- "$(dirname -- "$out_zip_raw")" && pwd)/$(basename -- "$out_zip_raw")"
 objdump_bin=${OBJDUMP:-$(command -v x86_64-w64-mingw32-objdump || command -v objdump)}
 
 if [ ! -d "$models_dir" ]; then
@@ -39,7 +41,12 @@ trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage/rpv/bin" "$stage/rpv/share/rpv/models"
 x86_64-w64-mingw32-strip -o "$stage/rpv/bin/rpv.exe" "$built_exe"
 
-if "$objdump_bin" -p "$stage/rpv/bin/rpv.exe" | grep -iE 'DLL Name:.*\b(avcodec|avformat|avutil|swscale|swresample)' >/dev/null; then
+pe_info=$("$objdump_bin" -p "$stage/rpv/bin/rpv.exe")
+if [ -z "$pe_info" ]; then
+    echo "error: objdump produced empty PE header output" >&2
+    exit 1
+fi
+if printf '%s\n' "$pe_info" | grep -iE 'DLL Name:.*\b(avcodec|avformat|avutil|swscale|swresample)' >/dev/null; then
     echo "error: rpv.exe links an FFmpeg DLL" >&2
     exit 1
 fi
@@ -120,24 +127,24 @@ for name, want_sha in sorted(expected.items()):
 print(f"verified {len(expected)} model files")
 PY
 
-mkdir -p "$(dirname "$out_zip")"
-out_part="${out_zip}.part.$$"
-rm -f "$out_part"
+stage_zip="$stage/rpv-windows.zip"
 (
     cd "$stage"
-    find rpv -type f | LC_ALL=C sort | zip -q -9 -@ "$out_part"
+    find rpv -type f | LC_ALL=C sort | zip -q -9 -@ "$stage_zip"
 )
 
-if unzip -Z1 "$out_part" | grep -iE '(^|/)(abrir\.bat|leia\.txt)$' >/dev/null; then
-    rm -f "$out_part"
+if unzip -Z1 "$stage_zip" | grep -iE '(^|/)(abrir\.bat|leia\.txt)$' >/dev/null; then
     echo "error: zip contains forbidden legacy QA file" >&2
     exit 1
 fi
-if ! unzip -Z1 "$out_part" | grep -Fx 'rpv/share/rpv/rpv.conf' >/dev/null; then
-    rm -f "$out_part"
+if ! unzip -Z1 "$stage_zip" | grep -Fx 'rpv/share/rpv/rpv.conf' >/dev/null; then
     echo "error: zip missing rpv/share/rpv/rpv.conf" >&2
     exit 1
 fi
 
-mv "$out_part" "$out_zip"
-sha256sum "$stage/rpv/bin/rpv.exe" "$out_zip"
+out_part=$(mktemp -- "${out_zip}.part.XXXXXX")
+trap 'rm -rf -- "$stage" "$out_part"' EXIT
+cp -- "$stage_zip" "$out_part"
+chmod 644 -- "$out_part"
+mv -- "$out_part" "$out_zip"
+sha256sum -- "$stage/rpv/bin/rpv.exe" "$out_zip"

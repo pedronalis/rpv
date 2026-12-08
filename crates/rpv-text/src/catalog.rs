@@ -1266,6 +1266,18 @@ fn windows_registry_fonts(fonts: &FilePath) -> Vec<PathBuf> {
         fn RegCloseKey(hkey: Hkey) -> u32;
     }
 
+    struct RegKey(Hkey);
+    impl Drop for RegKey {
+        fn drop(&mut self) {
+            if self.0 != 0 {
+                // SAFETY: `self.0` was successfully opened by `RegOpenKeyExW`.
+                unsafe {
+                    let _ = RegCloseKey(self.0);
+                }
+            }
+        }
+    }
+
     let subkey: Vec<u16> = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Fonts\0"
         .encode_utf16()
         .collect();
@@ -1277,6 +1289,7 @@ fn windows_registry_fonts(fonts: &FilePath) -> Vec<PathBuf> {
         if opened != ERROR_SUCCESS || handle == 0 {
             continue;
         }
+        let key = RegKey(handle);
         let mut name_buf = vec![0u16; 512];
         let mut data_buf = vec![0u8; 2048];
         let mut index = 0u32;
@@ -1287,7 +1300,7 @@ fn windows_registry_fonts(fonts: &FilePath) -> Vec<PathBuf> {
             // SAFETY: buffers are valid for `name_len` u16s and `data_len` bytes respectively.
             let status = unsafe {
                 RegEnumValueW(
-                    handle,
+                    key.0,
                     index,
                     name_buf.as_mut_ptr(),
                     &mut name_len,
@@ -1301,18 +1314,24 @@ fn windows_registry_fonts(fonts: &FilePath) -> Vec<PathBuf> {
                 break;
             }
             if status == ERROR_MORE_DATA {
-                if (name_len as usize) >= name_buf.len() && name_buf.len() < 16384 {
-                    name_buf.resize((name_len as usize + 1).min(16384), 0);
-                }
+                let mut grew = false;
                 if (data_len as usize) > data_buf.len() && data_buf.len() < 65536 {
                     data_buf.resize((data_len as usize).min(65536), 0);
-                } else if (name_len as usize) < name_buf.len() {
+                    grew = true;
+                } else if name_buf.len() < 16384 {
+                    name_buf.resize((name_buf.len() * 2).min(16384), 0);
+                    grew = true;
+                }
+                if !grew {
                     index += 1;
                 }
                 continue;
             }
+            if status != ERROR_SUCCESS {
+                break;
+            }
             index += 1;
-            if status != ERROR_SUCCESS || !matches!(ty, REG_SZ | REG_EXPAND_SZ) {
+            if !matches!(ty, REG_SZ | REG_EXPAND_SZ) {
                 continue;
             }
             let Some(value) =
@@ -1320,7 +1339,11 @@ fn windows_registry_fonts(fonts: &FilePath) -> Vec<PathBuf> {
             else {
                 continue;
             };
-            let path = expand_windows_env(&value);
+            let path = if ty == REG_EXPAND_SZ {
+                expand_windows_env(&value)
+            } else {
+                PathBuf::from(&value)
+            };
             let path = if path.is_absolute() {
                 path
             } else {
@@ -1330,8 +1353,6 @@ fn windows_registry_fonts(fonts: &FilePath) -> Vec<PathBuf> {
                 found.push(path);
             }
         }
-        // SAFETY: `handle` was successfully opened by `RegOpenKeyExW`.
-        unsafe { RegCloseKey(handle) };
     }
     found
 }

@@ -3,14 +3,11 @@
 //! transport (WinHTTP on Windows, curl/wget on Linux).
 
 use std::fs::{self, File};
-use std::io::Read;
-#[cfg(not(windows))]
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-#[cfg(not(windows))]
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -30,6 +27,8 @@ pub const MAX_RELEASE_JSON_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_CHECKSUMS_BYTES: usize = 64 * 1024;
 /// Maximum accepted response body size for `SHA256SUMS.txt.sig` (64 KiB; verified payload must be 64 bytes).
 pub const MAX_SIGNATURE_BYTES: usize = 64 * 1024;
+/// Maximum accepted release binary download size (512 MiB).
+pub const MAX_ASSET_BYTES: usize = 512 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 5;
 #[cfg(not(windows))]
 const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
@@ -138,6 +137,8 @@ struct CancelToken {
     cancelled: Arc<AtomicBool>,
     #[cfg(not(windows))]
     active_pid: Arc<Mutex<Option<u32>>>,
+    #[cfg(windows)]
+    active_handle: Arc<Mutex<Option<usize>>>,
 }
 
 impl CancelToken {
@@ -154,10 +155,18 @@ impl CancelToken {
             && pid <= i32::MAX as u32
         {
             // SAFETY: PID belongs to our un-reaped child process (zombie holds the PID until
-            // cleared under this same lock before `child.wait()`).
+            // cleared under this same lock before `child.wait()`). SIGKILL ensures stateless
+            // curl/wget children exit immediately without hanging shutdown.
             unsafe {
-                libc::kill(pid as libc::pid_t, libc::SIGTERM);
+                libc::kill(pid as libc::pid_t, libc::SIGKILL);
             }
+        }
+        #[cfg(windows)]
+        if let Ok(mut guard) = self.active_handle.lock()
+            && let Some(raw) = guard.take()
+        {
+            // Closing the active WinHTTP request handle aborts any blocking WinHttp* call immediately.
+            win_http::close_raw_handle(raw as *mut std::ffi::c_void);
         }
     }
 
@@ -176,6 +185,28 @@ impl CancelToken {
         if let Ok(mut guard) = self.active_pid.lock() {
             *guard = None;
         }
+    }
+
+    #[cfg(windows)]
+    fn set_winhttp_handle(&self, handle: *mut std::ffi::c_void) -> bool {
+        if let Ok(mut guard) = self.active_handle.lock() {
+            if self.is_cancelled() {
+                return false;
+            }
+            *guard = Some(handle as usize);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[cfg(windows)]
+    fn take_winhttp_handle(&self) -> Option<*mut std::ffi::c_void> {
+        self.active_handle
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take())
+            .map(|raw| raw as *mut std::ffi::c_void)
     }
 }
 
@@ -304,11 +335,35 @@ fn api_endpoint() -> (String, bool) {
     }
 }
 
-/// Resolves an HTTP `Location` header against `current_url`, rejecting unsupported schemes
-/// and control characters. Callers must still pass the result through `validate_url()`.
+fn is_valid_ascii_url_chars(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| (0x21..=0x7E).contains(&b) && b != b'\\')
+}
+
+fn is_valid_dns_hostname(host: &str) -> bool {
+    if host.is_empty()
+        || host.len() > 253
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.contains("..")
+    {
+        return false;
+    }
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    })
+}
+
+/// Resolves an HTTP `Location` header against `current_url`, rejecting unsupported schemes,
+/// backslashes, non-ASCII, and control characters. Callers must still pass the result through `validate_url()`.
 pub fn resolve_redirect_url(current_url: &str, location: &str) -> Result<String, String> {
     let loc = location.trim();
-    if loc.is_empty() || loc.bytes().any(|b| b.is_ascii_control() || b == b' ') {
+    if !is_valid_ascii_url_chars(loc) {
         return Err("invalid redirect Location header".into());
     }
     if loc.starts_with("https://") || loc.starts_with("http://") {
@@ -326,7 +381,7 @@ pub fn resolve_redirect_url(current_url: &str, location: &str) -> Result<String,
     }
     if loc.starts_with('/') {
         let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-        if authority.is_empty() {
+        if authority.is_empty() || authority.contains('\\') {
             return Err("invalid current URL authority".into());
         }
         return Ok(format!("{scheme}://{authority}{loc}"));
@@ -334,9 +389,9 @@ pub fn resolve_redirect_url(current_url: &str, location: &str) -> Result<String,
     Err("unsupported redirect Location".into())
 }
 
-/// Enforces HTTPS on official GitHub hosts; `http://127.0.0.1` / `localhost` only under test override.
+/// Enforces HTTPS on official GitHub hosts; `http://127.0.0.1` / `localhost` / `[::1]` only under test override.
 pub fn validate_url(url: &str, allow_localhost: bool) -> Result<(), String> {
-    if url.is_empty() || url.bytes().any(|b| b.is_ascii_control() || b == b' ') {
+    if !is_valid_ascii_url_chars(url) {
         return Err("invalid update URL".into());
     }
     let (is_https, rest) = if let Some(r) = url.strip_prefix("https://") {
@@ -350,17 +405,26 @@ pub fn validate_url(url: &str, allow_localhost: bool) -> Result<(), String> {
     if authority.is_empty() || authority.contains('@') {
         return Err("invalid update URL host".into());
     }
-    let host = if let Some(bracket) = authority.strip_prefix('[') {
-        bracket
-            .split(']')
-            .next()
-            .filter(|h| !h.is_empty())
-            .ok_or_else(|| "invalid IPv6 host".to_owned())?
-    } else {
-        authority.split(':').next().unwrap_or("")
-    };
-    let lower = host.to_ascii_lowercase();
     if is_https {
+        if authority.contains('[') || authority.contains(']') {
+            return Err("invalid HTTPS host syntax".into());
+        }
+        let (host_raw, port_opt) = match authority.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        };
+        if let Some(p) = port_opt {
+            let port: u16 = p
+                .parse()
+                .map_err(|_| "invalid HTTPS update port".to_owned())?;
+            if port != 443 {
+                return Err(format!("untrusted HTTPS port: {port}"));
+            }
+        }
+        let lower = host_raw.to_ascii_lowercase();
+        if !is_valid_dns_hostname(&lower) {
+            return Err(format!("invalid update host: {lower}"));
+        }
         let ok = lower == "api.github.com"
             || lower == "github.com"
             || lower.ends_with(".github.com")
@@ -370,6 +434,35 @@ pub fn validate_url(url: &str, allow_localhost: bool) -> Result<(), String> {
         }
         return Err(format!("untrusted update host: {lower}"));
     }
+    // Localhost test override (`http://127.0.0.1[:port]`, `http://localhost[:port]`, `http://[::1][:port]`).
+    let (host_raw, port_opt) = if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((ipv6, tail)) = after_open.split_once(']') else {
+            return Err("invalid IPv6 host".into());
+        };
+        let port = if tail.is_empty() {
+            None
+        } else if let Some(p) = tail.strip_prefix(':') {
+            Some(p)
+        } else {
+            return Err("invalid IPv6 authority suffix".into());
+        };
+        (ipv6, port)
+    } else {
+        if authority.contains('[') || authority.contains(']') {
+            return Err("invalid localhost authority".into());
+        }
+        match authority.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        }
+    };
+    if let Some(p) = port_opt {
+        let port: u16 = p.parse().map_err(|_| "invalid localhost port".to_owned())?;
+        if port == 0 {
+            return Err("invalid localhost port".into());
+        }
+    }
+    let lower = host_raw.to_ascii_lowercase();
     if lower == "127.0.0.1" || lower == "localhost" || lower == "::1" {
         Ok(())
     } else {
@@ -653,7 +746,11 @@ pub fn parse_release_json_with(
     asset_name: &str,
     allow_localhost: bool,
 ) -> Result<Release, String> {
-    let root = JsonParser::new(json).parse_value(0)?;
+    let mut parser = JsonParser::new(json);
+    let root = parser.parse_value(0)?;
+    if parser.peek().is_some() {
+        return Err("trailing characters after json document".into());
+    }
     if root.get("draft").and_then(Json::as_bool) == Some(true) {
         return Err("release is draft".into());
     }
@@ -846,20 +943,36 @@ impl Sha256 {
     }
 }
 
-pub fn sha256_file(path: &Path) -> Result<String, String> {
-    let mut file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+fn sha256_reader(reader: &mut impl Read) -> Result<String, String> {
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
-        let n = file
-            .read(&mut buf)
-            .map_err(|e| format!("{}: {e}", path.display()))?;
+        let n = reader.read(&mut buf).map_err(|e| format!("sha256: {e}"))?;
         if n == 0 {
             break;
         }
         hasher.update(&buf[..n]);
     }
     Ok(hasher.finish_hex())
+}
+
+pub fn sha256_file(path: &Path) -> Result<String, String> {
+    let mut file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    sha256_reader(&mut file).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Optional signed version binding header (`# rpv-version: <ver>`) embedded in `SHA256SUMS.txt`.
+pub fn parse_signed_checksums_version(text: &str) -> Option<String> {
+    for raw_line in text.lines() {
+        let line = raw_line.trim().trim_start_matches('\u{feff}');
+        if let Some(rest) = line.strip_prefix("# rpv-version:") {
+            let v = strip_v(rest);
+            if !v.is_empty() && parse_version(v).is_some() {
+                return Some(v.to_owned());
+            }
+        }
+    }
+    None
 }
 
 /// Verifies a raw 64-byte RFC 8032 Ed25519 signature (`SHA256SUMS.txt.sig`) over `sums_bytes`
@@ -926,7 +1039,11 @@ fn parse_check_state(raw: &str) -> CheckState {
     let mut state = CheckState::default();
     let mut lines = raw.lines();
     if let Some(first) = lines.next() {
-        state.last_secs = first.trim().parse::<u64>().ok();
+        state.last_secs = first
+            .trim_start_matches('\u{feff}')
+            .trim()
+            .parse::<u64>()
+            .ok();
     }
     for line in lines {
         let line = line.trim();
@@ -1011,10 +1128,29 @@ fn save_check_state(now_secs: u64, etag: Option<&str>, up_to_date_version: Optio
     let Some(path) = check_state_path() else {
         return;
     };
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if fs::create_dir_all(parent).is_err() {
+        return;
     }
-    let _ = fs::write(path, format_check_state(now_secs, etag, up_to_date_version));
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".update-check-{}-{seq}.tmp", std::process::id()));
+    let body = format_check_state(now_secs, etag, up_to_date_version);
+    let res = (|| -> std::io::Result<()> {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        f.write_all(body.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        crate::settings::atomic_rename(&tmp, &path)
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1231,6 +1367,7 @@ fn fetch_hop_curl_strict(
     let mut curl = Command::new("curl");
     curl.args([
         "-sS",
+        "-g",
         "-i",
         "--max-redirs",
         "0",
@@ -1477,9 +1614,11 @@ fn fetch_hop_wget(
         if n == 0 {
             break;
         }
-        let next = total
-            .checked_add(n)
-            .ok_or_else(|| UpdateError::http_status("response size overflow"))?;
+        let Some(next) = total.checked_add(n) else {
+            kill_and_reap(&mut child, cancel);
+            let _ = stderr_handle.join();
+            return Err(UpdateError::http_status("response size overflow"));
+        };
         if let Some(limit) = max_bytes
             && next > limit
         {
@@ -1521,7 +1660,9 @@ fn fetch_hop_wget(
         })?;
         return Ok(HopOutcome::Redirect(loc));
     }
-    if let Some(loc) = location {
+    if status.is_none()
+        && let Some(loc) = location
+    {
         return Ok(HopOutcome::Redirect(loc));
     }
     if status == Some(304) {
@@ -1661,21 +1802,26 @@ fn http_get_bytes(
 }
 
 #[cfg(not(windows))]
-fn http_download_file(
+fn http_download_into_file(
     url: &str,
-    dest: &Path,
+    file: &mut File,
+    dest_label: &Path,
     expected_size: u64,
     allow_localhost: bool,
     cancel: &CancelToken,
     mut on_progress: impl FnMut(Option<u8>),
 ) -> Result<(), UpdateError> {
-    let mut file: Option<File> = None;
     let mut total = expected_size;
     let mut done: u64 = 0;
     let mut last_pct = None;
+    let limit = if expected_size > 0 {
+        (expected_size as usize).min(MAX_ASSET_BYTES)
+    } else {
+        MAX_ASSET_BYTES
+    };
     http_fetch_unix(
         url,
-        None,
+        Some(limit),
         "600",
         &[],
         allow_localhost,
@@ -1691,18 +1837,14 @@ fn http_download_file(
                 }
                 done = 0;
                 last_pct = None;
-                file = Some(
-                    File::create(dest)
-                        .map_err(|e| UpdateError::disk(format!("{}: {e}", dest.display())))?,
-                );
+                file.seek(SeekFrom::Start(0))
+                    .and_then(|_| file.set_len(0))
+                    .map_err(|e| UpdateError::disk(format!("{}: {e}", dest_label.display())))?;
                 Ok(())
             }
             HttpEvent::Chunk(chunk) => {
-                let f = file
-                    .as_mut()
-                    .ok_or_else(|| UpdateError::disk("download output not initialized"))?;
-                f.write_all(chunk)
-                    .map_err(|e| UpdateError::disk(format!("{}: {e}", dest.display())))?;
+                file.write_all(chunk)
+                    .map_err(|e| UpdateError::disk(format!("{}: {e}", dest_label.display())))?;
                 done += chunk.len() as u64;
                 if let Some(pct) = (done.min(total) * 100).checked_div(total) {
                     let pct = pct as u8;
@@ -1715,10 +1857,8 @@ fn http_download_file(
             }
         },
     )?;
-    if let Some(mut f) = file {
-        f.flush()
-            .map_err(|e| UpdateError::disk(format!("{}: {e}", dest.display())))?;
-    }
+    file.sync_all()
+        .map_err(|e| UpdateError::disk(format!("{}: {e}", dest_label.display())))?;
     on_progress(Some(100));
     Ok(())
 }
@@ -1726,14 +1866,15 @@ fn http_download_file(
 #[cfg(windows)]
 mod win_http {
     use super::{
-        CancelToken, ConditionalResponse, MAX_REDIRECTS, UpdateError, resolve_redirect_url,
-        sanitize_etag, validate_url,
+        CancelToken, ConditionalResponse, MAX_ASSET_BYTES, MAX_REDIRECTS, UpdateError,
+        resolve_redirect_url, sanitize_etag, validate_url,
     };
     use std::ffi::c_void;
     use std::fs::File;
-    use std::io::Write;
+    use std::io::{Seek, SeekFrom, Write};
     use std::path::Path;
     use std::ptr::{null, null_mut};
+    use std::time::{Duration, Instant};
 
     const WINHTTP_ACCESS_TYPE_DEFAULT_PROXY: u32 = 0;
     const WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY: u32 = 4;
@@ -1813,11 +1954,39 @@ mod win_http {
         fn WinHttpCloseHandle(handle: *mut c_void) -> i32;
     }
 
+    pub(super) fn close_raw_handle(handle: *mut c_void) {
+        if !handle.is_null() {
+            unsafe { WinHttpCloseHandle(handle) };
+        }
+    }
+
     struct Handle(*mut c_void);
     impl Drop for Handle {
         fn drop(&mut self) {
             if !self.0.is_null() {
                 unsafe { WinHttpCloseHandle(self.0) };
+            }
+        }
+    }
+
+    /// Request handle shared with `CancelToken` so `cancel()` closes it immediately without double-close.
+    struct CancelableHandle<'a> {
+        raw: *mut c_void,
+        cancel: &'a CancelToken,
+    }
+    impl<'a> CancelableHandle<'a> {
+        fn register(raw: *mut c_void, cancel: &'a CancelToken) -> Result<Self, UpdateError> {
+            if !cancel.set_winhttp_handle(raw) {
+                close_raw_handle(raw);
+                return Err(UpdateError::cancelled());
+            }
+            Ok(Self { raw, cancel })
+        }
+    }
+    impl Drop for CancelableHandle<'_> {
+        fn drop(&mut self) {
+            if let Some(h) = self.cancel.take_winhttp_handle() {
+                close_raw_handle(h);
             }
         }
     }
@@ -2019,19 +2188,23 @@ mod win_http {
             if req.is_null() {
                 return Err(UpdateError::network("WinHttpOpenRequest failed"));
             }
-            let req = Handle(req);
+            let req = CancelableHandle::register(req, cancel)?;
+            let deadline = Instant::now() + Duration::from_secs(600);
             unsafe {
                 WinHttpSetOption(
-                    req.0,
+                    req.raw,
                     WINHTTP_OPTION_REDIRECT_POLICY,
                     (&raw const policy).cast(),
                     size_of::<u32>() as u32,
                 );
-                WinHttpSetTimeouts(req.0, 10_000, 10_000, 30_000, receive_ms);
+                WinHttpSetTimeouts(req.raw, 10_000, 10_000, 30_000, receive_ms);
             }
             let ok =
-                unsafe { WinHttpSendRequest(req.0, headers_ptr, headers_len, null(), 0, 0, 0) };
-            if ok == 0 || unsafe { WinHttpReceiveResponse(req.0, null_mut()) } == 0 {
+                unsafe { WinHttpSendRequest(req.raw, headers_ptr, headers_len, null(), 0, 0, 0) };
+            if ok == 0 || unsafe { WinHttpReceiveResponse(req.raw, null_mut()) } == 0 {
+                if cancel.is_cancelled() {
+                    return Err(UpdateError::cancelled());
+                }
                 return Err(UpdateError::network("HTTP request failed"));
             }
             let mut status: u32 = 0;
@@ -2039,7 +2212,7 @@ mod win_http {
             let mut idx: u32 = 0;
             if unsafe {
                 WinHttpQueryHeaders(
-                    req.0,
+                    req.raw,
                     WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                     null(),
                     (&raw mut status).cast(),
@@ -2048,6 +2221,9 @@ mod win_http {
                 )
             } == 0
             {
+                if cancel.is_cancelled() {
+                    return Err(UpdateError::cancelled());
+                }
                 return Err(UpdateError::network("WinHttpQueryHeaders status failed"));
             }
             if matches!(status, 301 | 302 | 303 | 307 | 308) {
@@ -2056,7 +2232,7 @@ mod win_http {
                         "too many redirects (limit {MAX_REDIRECTS})"
                     )));
                 }
-                let loc = query_location_header(req.0)?;
+                let loc = query_location_header(req.raw)?;
                 let next =
                     resolve_redirect_url(&current_url, &loc).map_err(UpdateError::signature)?;
                 validate_url(&next, allow_localhost).map_err(UpdateError::signature)?;
@@ -2070,13 +2246,13 @@ mod win_http {
                 return Err(UpdateError::http_status(format!("HTTP {status}")));
             }
             let etag =
-                query_string_header(req.0, WINHTTP_QUERY_ETAG).and_then(|v| sanitize_etag(&v));
+                query_string_header(req.raw, WINHTTP_QUERY_ETAG).and_then(|v| sanitize_etag(&v));
             let mut content_len: u32 = 0;
             let mut cl_size = size_of::<u32>() as u32;
             let mut cl_idx: u32 = 0;
             if unsafe {
                 WinHttpQueryHeaders(
-                    req.0,
+                    req.raw,
                     WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
                     null(),
                     (&raw mut content_len).cast(),
@@ -2101,16 +2277,22 @@ mod win_http {
                 if cancel.is_cancelled() {
                     return Err(UpdateError::cancelled());
                 }
+                if Instant::now() > deadline {
+                    return Err(UpdateError::network("download timed out"));
+                }
                 let mut read: u32 = 0;
                 if unsafe {
                     WinHttpReadData(
-                        req.0,
+                        req.raw,
                         buf.as_mut_ptr().cast(),
                         buf.len() as u32,
                         &raw mut read,
                     )
                 } == 0
                 {
+                    if cancel.is_cancelled() {
+                        return Err(UpdateError::cancelled());
+                    }
                     return Err(UpdateError::network("WinHttpReadData failed"));
                 }
                 if read == 0 {
@@ -2179,24 +2361,31 @@ mod win_http {
         }
     }
 
-    pub fn download_file(
+    pub fn download_into_file(
         url: &str,
-        dest: &Path,
+        file: &mut File,
+        dest_label: &Path,
         expected_size: u64,
         allow_localhost: bool,
         cancel: &CancelToken,
         mut on_progress: impl FnMut(Option<u8>),
     ) -> Result<(), UpdateError> {
-        let mut file = File::create(dest)
-            .map_err(|e| UpdateError::disk(format!("{}: {e}", dest.display())))?;
+        file.seek(SeekFrom::Start(0))
+            .and_then(|_| file.set_len(0))
+            .map_err(|e| UpdateError::disk(format!("{}: {e}", dest_label.display())))?;
         let total = std::cell::Cell::new(expected_size);
         let mut done: u64 = 0;
         let mut last_pct = None;
+        let limit = if expected_size > 0 {
+            (expected_size as usize).min(MAX_ASSET_BYTES)
+        } else {
+            MAX_ASSET_BYTES
+        };
         fetch_into(
             url,
-            None,
+            Some(limit),
             allow_localhost,
-            600_000,
+            30_000,
             &[],
             cancel,
             |cl| {
@@ -2206,7 +2395,7 @@ mod win_http {
             },
             |chunk| {
                 file.write_all(chunk)
-                    .map_err(|e| UpdateError::disk(format!("{}: {e}", dest.display())))?;
+                    .map_err(|e| UpdateError::disk(format!("{}: {e}", dest_label.display())))?;
                 done += chunk.len() as u64;
                 let total = total.get();
                 if let Some(pct) = (done.min(total) * 100).checked_div(total) {
@@ -2219,8 +2408,8 @@ mod win_http {
                 Ok(())
             },
         )?;
-        file.flush()
-            .map_err(|e| UpdateError::disk(format!("{}: {e}", dest.display())))?;
+        file.sync_all()
+            .map_err(|e| UpdateError::disk(format!("{}: {e}", dest_label.display())))?;
         on_progress(Some(100));
         Ok(())
     }
@@ -2249,17 +2438,19 @@ fn http_get_bytes(
 }
 
 #[cfg(windows)]
-fn http_download_file(
+fn http_download_into_file(
     url: &str,
-    dest: &Path,
+    file: &mut File,
+    dest_label: &Path,
     expected_size: u64,
     allow_localhost: bool,
     cancel: &CancelToken,
     on_progress: impl FnMut(Option<u8>),
 ) -> Result<(), UpdateError> {
-    win_http::download_file(
+    win_http::download_into_file(
         url,
-        dest,
+        file,
+        dest_label,
         expected_size,
         allow_localhost,
         cancel,
@@ -2346,8 +2537,8 @@ pub fn is_inno_install() -> bool {
     use std::ffi::c_void;
     use std::ptr::null_mut;
 
-    const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as isize;
-    const HKEY_LOCAL_MACHINE: isize = 0x8000_0002u32 as isize;
+    const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as i32 as isize;
+    const HKEY_LOCAL_MACHINE: isize = 0x8000_0002u32 as i32 as isize;
     const RRF_RT_REG_SZ: u32 = 0x0000_0002;
     const SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{6B0F2D4E-9A57-4C1B-8E3A-52D7C1A0F7E1}_is1";
 
@@ -2387,7 +2578,7 @@ pub fn is_inno_install() -> bool {
                 )
             };
             if status == 0 && bytes >= 2 {
-                let units = (bytes as usize) / 2;
+                let units = ((bytes as usize) / 2).min(buf.len());
                 let text = String::from_utf16_lossy(&buf[..units]);
                 let clean = text.trim_end_matches('\0');
                 if install_location_matches(clean, &exe) {
@@ -2399,39 +2590,99 @@ pub fn is_inno_install() -> bool {
     false
 }
 
-/// Removes stale `rpv-update-<other_pid>-*` temp directories (and stale `.rpv-update-<other_pid>.part`
-/// files inside `dir`) left over by previous interrupted or completed updates.
-pub fn cleanup_stale_temp_in(dir: &Path, my_pid: u32) {
+fn parse_stale_update_dir(name: &str) -> Option<u32> {
+    let rest = name.strip_prefix("rpv-update-")?;
+    let mut parts = rest.split('-');
+    let pid_str = parts.next()?;
+    let stamp_str = parts.next()?;
+    let seq_ok = match parts.next() {
+        None => true,
+        Some(seq) => {
+            !seq.is_empty() && seq.bytes().all(|b| b.is_ascii_digit()) && parts.next().is_none()
+        }
+    };
+    if !seq_ok
+        || pid_str.is_empty()
+        || !pid_str.bytes().all(|b| b.is_ascii_digit())
+        || stamp_str.is_empty()
+        || !stamp_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    pid_str.parse().ok()
+}
+
+fn parse_stale_part_file(name: &str) -> Option<u32> {
+    let rest = name.strip_prefix(".rpv-update-")?.strip_suffix(".part")?;
+    let mut parts = rest.split('-');
+    let pid_str = parts.next()?;
+    if pid_str.is_empty() || !pid_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    for extra in parts {
+        if extra.is_empty() || !extra.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+    }
+    pid_str.parse().ok()
+}
+
+fn cleanup_stale_temp_in_with(dir: &Path, my_pid: u32, clean_dirs: bool, min_age: Duration) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
-    let my_dir_prefix = format!("rpv-update-{my_pid}-");
-    let my_part_name = format!(".rpv-update-{my_pid}.part");
+    let now = SystemTime::now();
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        if name_str.starts_with("rpv-update-") && !name_str.starts_with(&my_dir_prefix) {
-            let _ = fs::remove_dir_all(entry.path());
-        } else if name_str.starts_with(".rpv-update-")
-            && name_str.ends_with(".part")
-            && name_str != my_part_name
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !min_age.is_zero() {
+            let old_enough = meta
+                .modified()
+                .ok()
+                .and_then(|m| now.duration_since(m).ok())
+                .is_some_and(|age| age >= min_age);
+            if !old_enough {
+                continue;
+            }
+        }
+        if clean_dirs
+            && meta.is_dir()
+            && let Some(pid) = parse_stale_update_dir(name_str)
+            && pid != my_pid
         {
-            let _ = fs::remove_file(entry.path());
+            let _ = fs::remove_dir_all(&path);
+        } else if meta.is_file()
+            && let Some(pid) = parse_stale_part_file(name_str)
+            && pid != my_pid
+        {
+            let _ = fs::remove_file(&path);
         }
     }
 }
 
+/// Removes stale `rpv-update-<other_pid>-<stamp>` temp directories and stale
+/// `.rpv-update-<other_pid>*.part` files left over by previous updates.
+pub fn cleanup_stale_temp_in(dir: &Path, my_pid: u32) {
+    cleanup_stale_temp_in_with(dir, my_pid, true, Duration::ZERO);
+}
+
 /// Best-effort startup cleanup for stale update temp folders and partial AppImage downloads.
 pub fn cleanup_stale_temp() {
+    const STALE_AGE: Duration = Duration::from_secs(3600);
     let pid = std::process::id();
-    cleanup_stale_temp_in(&std::env::temp_dir(), pid);
+    cleanup_stale_temp_in_with(&std::env::temp_dir(), pid, true, STALE_AGE);
     #[cfg(not(windows))]
     if let Some(appimage) = writable_appimage_path()
         && let Some(parent) = appimage.parent()
     {
-        cleanup_stale_temp_in(parent, pid);
+        // Never remove directories inside the AppImage parent folder (e.g. `~/Downloads`).
+        cleanup_stale_temp_in_with(parent, pid, false, STALE_AGE);
     }
 }
 
@@ -2458,6 +2709,14 @@ fn open_browser(url: &str) -> Result<(), UpdateError> {
     use std::ptr::{null, null_mut};
 
     const SW_SHOWNORMAL: i32 = 1;
+    const COINIT_APARTMENTTHREADED: u32 = 0x2;
+    const COINIT_DISABLE_OLE1DDE: u32 = 0x4;
+
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoInitializeEx(pv_reserved: *mut c_void, dw_coinit: u32) -> i32;
+        fn CoUninitialize();
+    }
 
     #[link(name = "shell32")]
     unsafe extern "system" {
@@ -2471,7 +2730,22 @@ fn open_browser(url: &str) -> Result<(), UpdateError> {
         ) -> isize;
     }
 
+    struct ComStaGuard(bool);
+    impl Drop for ComStaGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
     validate_url(url, api_url_override().is_some()).map_err(UpdateError::signature)?;
+    let _com = ComStaGuard(unsafe {
+        CoInitializeEx(
+            null_mut(),
+            COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE,
+        ) >= 0
+    });
     let op: Vec<u16> = "open".encode_utf16().chain(Some(0)).collect();
     let target: Vec<u16> = url.encode_utf16().chain(Some(0)).collect();
     let rc = unsafe {
@@ -2513,13 +2787,26 @@ pub fn relaunch_appimage(_path: &Path) -> Result<(), String> {
 
 #[cfg(not(windows))]
 fn writable_appimage_path() -> Option<PathBuf> {
-    let raw = std::env::var_os("APPIMAGE")?;
+    let raw = std::env::var_os("APPIMAGE").filter(|v| !v.is_empty())?;
     let path = PathBuf::from(raw);
-    if !path.is_file() {
+    if !path.is_absolute() || !path.is_file() {
+        return None;
+    }
+    // Verify the running binary actually lives inside the mounted APPDIR so an inherited
+    // or spoofed APPIMAGE variable cannot redirect self-update writes elsewhere.
+    let appdir = std::env::var_os("APPDIR").filter(|v| !v.is_empty())?;
+    let exe = fs::canonicalize(std::env::current_exe().ok()?).ok()?;
+    let appdir_canon = fs::canonicalize(appdir).ok()?;
+    if !exe.starts_with(&appdir_canon) {
         return None;
     }
     let parent = path.parent()?;
-    let probe = parent.join(format!(".rpv-write-probe-{}", std::process::id()));
+    static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
+    let probe = parent.join(format!(
+        ".rpv-write-probe-{}-{}",
+        std::process::id(),
+        PROBE_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
     let ok = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -2577,6 +2864,14 @@ fn download_and_apply_inner(
     )?;
     let sums_text = verify_signed_checksums(&pubkey, &sums_bytes, &sig_bytes)
         .map_err(UpdateError::signature)?;
+    if let Some(signed_ver) = parse_signed_checksums_version(&sums_text)
+        && strip_v(&signed_ver) != strip_v(&release.version)
+    {
+        return Err(UpdateError::signature(format!(
+            "SHA256SUMS version {signed_ver} does not match release {}",
+            release.version
+        )));
+    }
     let expected_sha = parse_sha256sums(&sums_text, &release.asset_name).ok_or_else(|| {
         UpdateError::checksum(format!(
             "SHA256SUMS missing entry for {}",
@@ -2584,31 +2879,53 @@ fn download_and_apply_inner(
         ))
     })?;
 
+    static APPLY_SEQ: AtomicU64 = AtomicU64::new(0);
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let seq = APPLY_SEQ.fetch_add(1, Ordering::Relaxed);
+
     #[cfg(not(windows))]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         let parent = target
             .parent()
             .ok_or_else(|| UpdateError::disk("AppImage missing parent directory"))?;
-        let part = parent.join(format!(".rpv-update-{}.part", std::process::id()));
+        let part = parent.join(format!(
+            ".rpv-update-{}-{stamp}-{seq}.part",
+            std::process::id()
+        ));
         let result = (|| -> Result<ApplyOutcome, UpdateError> {
-            http_download_file(
+            let mut file = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&part)
+                .map_err(|e| UpdateError::disk(format!("{}: {e}", part.display())))?;
+            http_download_into_file(
                 &release.asset_url,
+                &mut file,
                 &part,
                 release.asset_size,
                 allow_localhost,
                 cancel,
                 &mut on_progress,
             )?;
-            let got_sha = sha256_file(&part).map_err(UpdateError::disk)?;
+            file.seek(SeekFrom::Start(0))
+                .map_err(|e| UpdateError::disk(format!("{}: {e}", part.display())))?;
+            let got_sha = sha256_reader(&mut file).map_err(UpdateError::disk)?;
             if got_sha != expected_sha {
                 return Err(UpdateError::checksum(format!(
                     "checksum mismatch for {}",
                     release.asset_name
                 )));
             }
-            fs::set_permissions(&part, fs::Permissions::from_mode(0o755))
+            file.set_permissions(fs::Permissions::from_mode(0o755))
                 .map_err(|e| UpdateError::disk(format!("chmod: {e}")))?;
+            file.sync_all()
+                .map_err(|e| UpdateError::disk(format!("sync: {e}")))?;
+            drop(file);
             on_installing();
             fs::rename(&part, &target)
                 .map_err(|e| UpdateError::disk(format!("replace AppImage: {e}")))?;
@@ -2622,28 +2939,38 @@ fn download_and_apply_inner(
 
     #[cfg(windows)]
     {
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let dir = std::env::temp_dir().join(format!("rpv-update-{}-{stamp}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("rpv-update-{}-{stamp}-{seq}", std::process::id()));
         fs::create_dir(&dir).map_err(|e| UpdateError::disk(format!("temp dir: {e}")))?;
         let setup = dir.join("rpv-setup.exe");
         let result = (|| -> Result<ApplyOutcome, UpdateError> {
-            http_download_file(
+            let mut file = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&setup)
+                .map_err(|e| UpdateError::disk(format!("{}: {e}", setup.display())))?;
+            http_download_into_file(
                 &release.asset_url,
+                &mut file,
                 &setup,
                 release.asset_size,
                 allow_localhost,
                 cancel,
                 &mut on_progress,
             )?;
-            let got_sha = sha256_file(&setup).map_err(UpdateError::disk)?;
+            file.seek(SeekFrom::Start(0))
+                .map_err(|e| UpdateError::disk(format!("{}: {e}", setup.display())))?;
+            let got_sha = sha256_reader(&mut file).map_err(UpdateError::disk)?;
             if got_sha != expected_sha {
                 return Err(UpdateError::checksum(format!(
                     "checksum mismatch for {}",
                     release.asset_name
                 )));
             }
+            file.sync_all()
+                .map_err(|e| UpdateError::disk(format!("sync: {e}")))?;
+            drop(file);
             on_installing();
             Command::new(&setup)
                 .args(["--update", "--wait-pid", &std::process::id().to_string()])
@@ -3220,10 +3547,20 @@ mod tests {
             .is_ok()
         );
         assert!(validate_url("https://github.com@evil.com/a", false).is_err());
+        assert!(validate_url("https://evil.com\\.github.com/a", false).is_err());
+        assert!(validate_url("https://[github.com].evil.com/a", false).is_err());
+        assert!(validate_url("https://github.com:8443/pedronalis/rpv", false).is_err());
+        assert!(validate_url("https://github.com:443/pedronalis/rpv", false).is_ok());
+        assert!(validate_url("https://g\u{00ed}thub.com/pedronalis/rpv", false).is_err());
         assert!(validate_url("http://github.com/pedronalis/rpv", false).is_err());
         assert!(validate_url("http://127.0.0.1:8080/latest", false).is_err());
         assert!(validate_url("http://127.0.0.1:8080/latest", true).is_ok());
         assert!(validate_url("http://evil.com/latest", true).is_err());
+        assert_eq!(
+            parse_signed_checksums_version("# rpv-version: v2026.12.9\nabc  rpv\n").as_deref(),
+            Some("2026.12.9")
+        );
+        assert_eq!(parse_signed_checksums_version("abc  rpv\n"), None);
     }
 
     #[test]
@@ -3341,15 +3678,26 @@ mod tests {
         fs::create_dir_all(dir.join("rpv-update-11111-999")).unwrap();
         fs::write(dir.join("rpv-update-11111-999/rpv-setup.exe"), b"old").unwrap();
         fs::create_dir_all(dir.join("rpv-update-22222-999")).unwrap();
-        fs::write(dir.join(".rpv-update-11111.part"), b"partial").unwrap();
+        fs::create_dir_all(dir.join("rpv-update-backup")).unwrap();
+        fs::write(dir.join("rpv-update-backup/keep.txt"), b"user").unwrap();
+        fs::write(dir.join(".rpv-update-11111-999-0.part"), b"partial").unwrap();
         fs::write(dir.join(".rpv-update-22222.part"), b"active").unwrap();
         fs::write(dir.join("keep-me.txt"), b"ok").unwrap();
 
+        // With `clean_dirs = false` (AppImage parent dir), directories are never deleted.
+        cleanup_stale_temp_in_with(&dir, 22222, false, Duration::ZERO);
+        assert!(dir.join("rpv-update-11111-999").exists());
+        assert!(dir.join("rpv-update-backup").exists());
+        assert!(!dir.join(".rpv-update-11111-999-0.part").exists());
+        assert!(dir.join(".rpv-update-22222.part").exists());
+
+        // With `clean_dirs = true` (temp dir), only strict `rpv-update-<pid>-<stamp>` dirs are removed;
+        // user directories like `rpv-update-backup` are preserved.
         cleanup_stale_temp_in(&dir, 22222);
 
         assert!(!dir.join("rpv-update-11111-999").exists());
         assert!(dir.join("rpv-update-22222-999").exists());
-        assert!(!dir.join(".rpv-update-11111.part").exists());
+        assert!(dir.join("rpv-update-backup/keep.txt").exists());
         assert!(dir.join(".rpv-update-22222.part").exists());
         assert!(dir.join("keep-me.txt").exists());
         let _ = fs::remove_dir_all(&dir);
@@ -3493,7 +3841,22 @@ mod tests {
         let part_dl = part.clone();
         let url_slow = format!("{base}/slow");
         let worker = std::thread::spawn(move || {
-            let res = http_download_file(&url_slow, &part_dl, 1_048_576, true, &cancel_dl, |_| {});
+            let mut file = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&part_dl)
+                .unwrap();
+            let res = http_download_into_file(
+                &url_slow,
+                &mut file,
+                &part_dl,
+                1_048_576,
+                true,
+                &cancel_dl,
+                |_| {},
+            );
+            drop(file);
             if res.is_err() {
                 let _ = fs::remove_file(&part_dl);
             }

@@ -210,10 +210,12 @@ def update_sitemap(text: str, date_str: str) -> str:
 
 
 def atomic_write(path: Path, content: str) -> None:
+    mode = (path.stat().st_mode & 0o777) if path.exists() else 0o644
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
             f.write(content)
+        os.chmod(tmp_name, mode)
         os.replace(tmp_name, path)
     except BaseException:
         if os.path.exists(tmp_name):
@@ -230,6 +232,11 @@ def main() -> int:
         help="Release date YYYY-MM-DD (default: today)",
     )
     parser.add_argument("--checksums", type=Path, help="Optional SHA256SUMS.txt to read hashes from")
+    parser.add_argument(
+        "--allow-missing-hashes",
+        action="store_true",
+        help="Allow --checksums that omit rpv-x86_64.AppImage or rpv-inno.exe",
+    )
     parser.add_argument("--appimage-sha256", help="Override AppImage SHA-256 for AUR PKGBUILD/.SRCINFO")
     parser.add_argument("--inno-sha256", help="Override rpv-inno.exe SHA-256 for Winget installer manifest")
     parser.add_argument("--root", type=Path, default=repo_root(), help="Repository root override")
@@ -237,11 +244,16 @@ def main() -> int:
     args = parser.parse_args()
 
     version = args.version.strip().lstrip("vV")
-    if not VERSION_RE.match(version):
+    if not VERSION_RE.fullmatch(version):
         print(f"error: invalid version {args.version!r}", file=sys.stderr)
         return 2
-    if not DATE_RE.match(args.date):
+    if not DATE_RE.fullmatch(args.date):
         print(f"error: invalid date {args.date!r} (expected YYYY-MM-DD)", file=sys.stderr)
+        return 2
+    try:
+        dt.date.fromisoformat(args.date)
+    except ValueError:
+        print(f"error: impossible calendar date {args.date!r}", file=sys.stderr)
         return 2
 
     appimage_sha = args.appimage_sha256
@@ -250,9 +262,25 @@ def main() -> int:
         sums = parse_checksums(args.checksums)
         appimage_sha = appimage_sha or sums.get("rpv-x86_64.AppImage")
         inno_sha = inno_sha or sums.get("rpv-inno.exe")
+        if not args.allow_missing_hashes:
+            missing = [
+                name
+                for name, val in [
+                    ("rpv-x86_64.AppImage", appimage_sha),
+                    ("rpv-inno.exe", inno_sha),
+                ]
+                if not val
+            ]
+            if missing:
+                print(
+                    f"error: --checksums missing required entries: {', '.join(missing)} "
+                    "(pass --allow-missing-hashes to override)",
+                    file=sys.stderr,
+                )
+                return 2
 
     for label, sha in [("appimage", appimage_sha), ("inno", inno_sha)]:
-        if sha and not SHA256_RE.match(sha):
+        if sha and not SHA256_RE.fullmatch(sha):
             print(f"error: invalid {label} SHA-256: {sha!r}", file=sys.stderr)
             return 2
 

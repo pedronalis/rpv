@@ -64,12 +64,35 @@ impl Report {
 }
 /// Only the application chooses the personal cache. Tests pass a temporary path.
 pub fn cache_dir() -> Option<PathBuf> {
-    std::env::var_os("XDG_CACHE_HOME")
+    #[cfg(windows)]
+    let base = std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
-        // Windows has no HOME; its per-user cache is LOCALAPPDATA.
-        .or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from))
-        .map(|p| p.join("rpv/grao"))
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .filter(|v| !v.is_empty())
+                .map(|p| PathBuf::from(p).join(r"AppData\Local"))
+        })
+        .or_else(|| {
+            std::env::var_os("XDG_CACHE_HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".cache"))
+        });
+    #[cfg(not(windows))]
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".cache"))
+        });
+    base.map(|p| p.join("rpv/grao"))
 }
 pub(crate) fn identity(path: &Path) -> std::io::Result<[u8; 16]> {
     let path = fs::canonicalize(path)?;
@@ -170,7 +193,8 @@ impl Cache {
             file.write_all(&rpv_core::md5::md5(&payload))?;
             file.write_all(&payload)?;
             file.sync_all()?;
-            fs::rename(&temporary, &path)?;
+            drop(file);
+            crate::settings::atomic_rename(&temporary, &path)?;
             Ok(())
         })();
         if result.is_err() {

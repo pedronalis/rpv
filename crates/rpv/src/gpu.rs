@@ -181,6 +181,9 @@ pub struct Gpu {
     cmds: Vec<vk::CommandBuffer>,
     acquired: Vec<vk::Semaphore>,
     fences: Vec<vk::Fence>,
+    /// Tracks whether each slot fence is signaled or owned by an accepted submit; prevents hanging
+    /// on an unsignaled fence if a submission fails after `reset_fences`.
+    fence_waitable: [std::cell::Cell<bool>; FRAMES_IN_FLIGHT],
     frame: usize,
     pub present_id: u64,
     clock: Clock,
@@ -647,6 +650,7 @@ impl Gpu {
             cmds,
             acquired,
             fences,
+            fence_waitable: std::array::from_fn(|_| std::cell::Cell::new(true)),
             frame: 0,
             present_id: 0,
             clock: Clock::Cpu,
@@ -755,12 +759,65 @@ impl Gpu {
         }
         Ok(())
     }
-    /// Waits for every in-flight presentation slot before mutating single-buffered GPU resources.
-    pub(super) fn wait_all_fences(&self) -> Res<()> {
-        unsafe {
-            self.device.wait_for_fences(&self.fences, true, u64::MAX)?;
+    /// Waits for a single presentation slot fence if it is signaled or has an in-flight submit.
+    pub(super) fn wait_slot_fence(&self, slot: usize) -> Result<(), vk::Result> {
+        if self.fence_waitable[slot].get() {
+            unsafe {
+                self.device
+                    .wait_for_fences(&[self.fences[slot]], true, u64::MAX)?;
+            }
         }
         Ok(())
+    }
+    /// Waits for every in-flight presentation slot before mutating single-buffered GPU resources.
+    pub(super) fn wait_all_fences(&self) -> Result<(), vk::Result> {
+        let mut waitable = [vk::Fence::null(); FRAMES_IN_FLIGHT];
+        let mut n = 0usize;
+        for (i, &fence) in self.fences.iter().enumerate() {
+            if self.fence_waitable[i].get() {
+                waitable[n] = fence;
+                n += 1;
+            }
+        }
+        if n > 0 {
+            unsafe {
+                self.device
+                    .wait_for_fences(&waitable[..n], true, u64::MAX)?;
+            }
+        }
+        Ok(())
+    }
+    /// Resets slot `slot`'s fence and submits `submits`, keeping `fence_waitable[slot]` false if
+    /// `queue_submit2` fails so subsequent fence waits never hang.
+    pub(super) fn reset_and_submit_slot(
+        &self,
+        slot: usize,
+        submits: &[vk::SubmitInfo2<'_>],
+    ) -> Result<(), vk::Result> {
+        let fence = self.fences[slot];
+        let _lock = self
+            .decode_context
+            .as_ref()
+            .map(|c| c.submit_lock.lock().unwrap_or_else(|e| e.into_inner()));
+        self.fence_waitable[slot].set(false);
+        unsafe {
+            self.device.reset_fences(&[fence])?;
+            self.device.queue_submit2(self.queue, submits, fence)?;
+        }
+        self.fence_waitable[slot].set(true);
+        Ok(())
+    }
+    /// Replaces `self.acquired[slot]` with a fresh unsignaled binary semaphore when an error
+    /// happens after `acquire_image(slot)` and before `queue_submit2` consumes the semaphore.
+    pub(super) fn recycle_acquired_semaphore(&mut self, slot: usize) {
+        let _ = self.wait_idle();
+        if let Ok(fresh) = unsafe {
+            self.device
+                .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
+        } {
+            let old = std::mem::replace(&mut self.acquired[slot], fresh);
+            unsafe { self.device.destroy_semaphore(old, None) };
+        }
     }
     /// Waits until the device has finished every submitted picture, decoded ones included.
     pub fn wait_idle(&self) -> Res<()> {
@@ -1095,14 +1152,12 @@ impl Gpu {
         };
         let aim = self.aim.take();
         let f = self.frame;
-        let fence = self.fences[f];
-        unsafe { self.device.wait_for_fences(&[fence], true, u64::MAX)? };
+        self.wait_slot_fence(f)?;
         let Some(index) = self.acquire_image(f)? else {
             self.must_present = true;
             self.aim = aim;
             return Ok(true);
         };
-        unsafe { self.device.reset_fences(&[fence])? };
         let cb = self.cmds[f];
         let dst_image = self.sc.images[index as usize];
         let e = self.sc.extent;
@@ -1112,92 +1167,95 @@ impl Gpu {
             base_array_layer: 0,
             layer_count: 1,
         };
-        unsafe {
-            self.device
-                .reset_command_buffer(cb, vk::CommandBufferResetFlags::empty())?;
-            self.device.begin_command_buffer(
-                cb,
-                &vk::CommandBufferBeginInfo::default()
-                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
-            )?;
-            barrier(
-                &self.device,
-                cb,
-                dst_image,
-                (
-                    vk::ImageLayout::UNDEFINED,
-                    vk::PipelineStageFlags2::TRANSFER,
-                    vk::AccessFlags2::NONE,
-                ),
-                (
+        let submit_res: Res<()> = (|| {
+            unsafe {
+                self.device
+                    .reset_command_buffer(cb, vk::CommandBufferResetFlags::empty())?;
+                self.device.begin_command_buffer(
+                    cb,
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )?;
+                barrier(
+                    &self.device,
+                    cb,
+                    dst_image,
+                    (
+                        vk::ImageLayout::UNDEFINED,
+                        vk::PipelineStageFlags2::TRANSFER,
+                        vk::AccessFlags2::NONE,
+                    ),
+                    (
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        vk::PipelineStageFlags2::TRANSFER,
+                        vk::AccessFlags2::TRANSFER_WRITE,
+                    ),
+                );
+                let blit = [vk::ImageBlit::default()
+                    .src_subresource(layers)
+                    .src_offsets([
+                        vk::Offset3D::default(),
+                        vk::Offset3D {
+                            x: src_extent[0] as i32,
+                            y: src_extent[1] as i32,
+                            z: 1,
+                        },
+                    ])
+                    .dst_subresource(layers)
+                    .dst_offsets([
+                        vk::Offset3D::default(),
+                        vk::Offset3D {
+                            x: e.width as i32,
+                            y: e.height as i32,
+                            z: 1,
+                        },
+                    ])];
+                self.device.cmd_blit_image(
+                    cb,
+                    src_image,
+                    src_layout,
+                    dst_image,
                     vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    vk::PipelineStageFlags2::TRANSFER,
-                    vk::AccessFlags2::TRANSFER_WRITE,
-                ),
-            );
-            let blit = [vk::ImageBlit::default()
-                .src_subresource(layers)
-                .src_offsets([
-                    vk::Offset3D::default(),
-                    vk::Offset3D {
-                        x: src_extent[0] as i32,
-                        y: src_extent[1] as i32,
-                        z: 1,
-                    },
-                ])
-                .dst_subresource(layers)
-                .dst_offsets([
-                    vk::Offset3D::default(),
-                    vk::Offset3D {
-                        x: e.width as i32,
-                        y: e.height as i32,
-                        z: 1,
-                    },
-                ])];
-            self.device.cmd_blit_image(
-                cb,
-                src_image,
-                src_layout,
-                dst_image,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                &blit,
-                filter,
-            );
-            barrier(
-                &self.device,
-                cb,
-                dst_image,
-                (
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    vk::PipelineStageFlags2::TRANSFER,
-                    vk::AccessFlags2::TRANSFER_WRITE,
-                ),
-                (
-                    vk::ImageLayout::PRESENT_SRC_KHR,
-                    vk::PipelineStageFlags2::NONE,
-                    vk::AccessFlags2::NONE,
-                ),
-            );
-            self.device.end_command_buffer(cb)?;
-            let wait = [vk::SemaphoreSubmitInfo::default()
-                .semaphore(self.acquired[f])
-                .stage_mask(vk::PipelineStageFlags2::TRANSFER)];
-            let signal = [vk::SemaphoreSubmitInfo::default()
-                .semaphore(self.sc.render_done[index as usize])
-                .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
-            let cbs = [vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
-            let _lock = self
-                .decode_context
-                .as_ref()
-                .map(|c| c.submit_lock.lock().unwrap_or_else(|e| e.into_inner()));
-            self.device.queue_submit2(
-                self.queue,
-                &[vk::SubmitInfo2::default()
-                    .wait_semaphore_infos(&wait)
-                    .command_buffer_infos(&cbs)
-                    .signal_semaphore_infos(&signal)],
-                fence,
-            )?;
+                    &blit,
+                    filter,
+                );
+                barrier(
+                    &self.device,
+                    cb,
+                    dst_image,
+                    (
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        vk::PipelineStageFlags2::TRANSFER,
+                        vk::AccessFlags2::TRANSFER_WRITE,
+                    ),
+                    (
+                        vk::ImageLayout::PRESENT_SRC_KHR,
+                        vk::PipelineStageFlags2::NONE,
+                        vk::AccessFlags2::NONE,
+                    ),
+                );
+                self.device.end_command_buffer(cb)?;
+                let wait = [vk::SemaphoreSubmitInfo::default()
+                    .semaphore(self.acquired[f])
+                    .stage_mask(vk::PipelineStageFlags2::TRANSFER)];
+                let signal = [vk::SemaphoreSubmitInfo::default()
+                    .semaphore(self.sc.render_done[index as usize])
+                    .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+                let cbs = [vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
+                self.reset_and_submit_slot(
+                    f,
+                    &[vk::SubmitInfo2::default()
+                        .wait_semaphore_infos(&wait)
+                        .command_buffer_infos(&cbs)
+                        .signal_semaphore_infos(&signal)],
+                )?;
+            }
+            Ok(())
+        })();
+        if let Err(err) = submit_res {
+            self.recycle_acquired_semaphore(f);
+            self.aim = aim;
+            return Err(err);
         }
         self.frame = (f + 1) % FRAMES_IN_FLIGHT;
         let _ = self.present(index)?;
@@ -1242,112 +1300,114 @@ impl Gpu {
 
     fn draw_fill(&mut self, background: f32, bar_x: Option<u32>) -> Res<Vec<Row>> {
         let f = self.frame;
-        let fence = self.fences[f];
-        unsafe { self.device.wait_for_fences(&[fence], true, u64::MAX)? };
+        self.wait_slot_fence(f)?;
         let Some(index) = self.acquire_image(f)? else {
             return Ok(vec![]);
         };
-        unsafe { self.device.reset_fences(&[fence])? };
         let cb = self.cmds[f];
         let image = self.sc.images[index as usize];
         let e = self.sc.extent;
-        unsafe {
-            self.device.begin_command_buffer(
-                cb,
-                &vk::CommandBufferBeginInfo::default()
-                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
-            )?;
-            barrier(
-                &self.device,
-                cb,
-                image,
-                (
-                    vk::ImageLayout::UNDEFINED,
-                    vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-                    vk::AccessFlags2::NONE,
-                ),
-                (
-                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                    vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-                    vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-                ),
-            );
-            let att = [vk::RenderingAttachmentInfo::default()
-                .image_view(self.sc.views[index as usize])
-                .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                .load_op(vk::AttachmentLoadOp::CLEAR)
-                .store_op(vk::AttachmentStoreOp::STORE)
-                .clear_value(color(background))];
-            let area = vk::Rect2D {
-                offset: vk::Offset2D::default(),
-                extent: e,
-            };
-            self.device.cmd_begin_rendering(
-                cb,
-                &vk::RenderingInfo::default()
-                    .render_area(area)
-                    .layer_count(1)
-                    .color_attachments(&att),
-            );
-            if let Some(bar_x) = bar_x {
-                let w = 32.min(e.width);
-                let x = bar_x % (e.width - w + 1);
-                self.device.cmd_clear_attachments(
+        let submit_res: Res<()> = (|| {
+            unsafe {
+                self.device
+                    .reset_command_buffer(cb, vk::CommandBufferResetFlags::empty())?;
+                self.device.begin_command_buffer(
                     cb,
-                    &[vk::ClearAttachment {
-                        aspect_mask: vk::ImageAspectFlags::COLOR,
-                        color_attachment: 0,
-                        clear_value: color(1.0),
-                    }],
-                    &[vk::ClearRect {
-                        rect: vk::Rect2D {
-                            offset: vk::Offset2D { x: x as i32, y: 0 },
-                            extent: vk::Extent2D {
-                                width: w,
-                                height: e.height,
-                            },
-                        },
-                        base_array_layer: 0,
-                        layer_count: 1,
-                    }],
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )?;
+                barrier(
+                    &self.device,
+                    cb,
+                    image,
+                    (
+                        vk::ImageLayout::UNDEFINED,
+                        vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                        vk::AccessFlags2::NONE,
+                    ),
+                    (
+                        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                        vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                        vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                    ),
                 );
+                let att = [vk::RenderingAttachmentInfo::default()
+                    .image_view(self.sc.views[index as usize])
+                    .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                    .load_op(vk::AttachmentLoadOp::CLEAR)
+                    .store_op(vk::AttachmentStoreOp::STORE)
+                    .clear_value(color(background))];
+                let area = vk::Rect2D {
+                    offset: vk::Offset2D::default(),
+                    extent: e,
+                };
+                self.device.cmd_begin_rendering(
+                    cb,
+                    &vk::RenderingInfo::default()
+                        .render_area(area)
+                        .layer_count(1)
+                        .color_attachments(&att),
+                );
+                if let Some(bar_x) = bar_x {
+                    let w = 32.min(e.width);
+                    let x = bar_x % (e.width - w + 1);
+                    self.device.cmd_clear_attachments(
+                        cb,
+                        &[vk::ClearAttachment {
+                            aspect_mask: vk::ImageAspectFlags::COLOR,
+                            color_attachment: 0,
+                            clear_value: color(1.0),
+                        }],
+                        &[vk::ClearRect {
+                            rect: vk::Rect2D {
+                                offset: vk::Offset2D { x: x as i32, y: 0 },
+                                extent: vk::Extent2D {
+                                    width: w,
+                                    height: e.height,
+                                },
+                            },
+                            base_array_layer: 0,
+                            layer_count: 1,
+                        }],
+                    );
+                }
+                self.device.cmd_end_rendering(cb);
+                barrier(
+                    &self.device,
+                    cb,
+                    image,
+                    (
+                        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                        vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                        vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                    ),
+                    (
+                        vk::ImageLayout::PRESENT_SRC_KHR,
+                        vk::PipelineStageFlags2::NONE,
+                        vk::AccessFlags2::NONE,
+                    ),
+                );
+                self.device.end_command_buffer(cb)?;
+                let wait = [vk::SemaphoreSubmitInfo::default()
+                    .semaphore(self.acquired[f])
+                    .stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)];
+                let signal = [vk::SemaphoreSubmitInfo::default()
+                    .semaphore(self.sc.render_done[index as usize])
+                    .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+                let cbs = [vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
+                self.reset_and_submit_slot(
+                    f,
+                    &[vk::SubmitInfo2::default()
+                        .wait_semaphore_infos(&wait)
+                        .command_buffer_infos(&cbs)
+                        .signal_semaphore_infos(&signal)],
+                )?;
             }
-            self.device.cmd_end_rendering(cb);
-            barrier(
-                &self.device,
-                cb,
-                image,
-                (
-                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                    vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-                    vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-                ),
-                (
-                    vk::ImageLayout::PRESENT_SRC_KHR,
-                    vk::PipelineStageFlags2::NONE,
-                    vk::AccessFlags2::NONE,
-                ),
-            );
-            self.device.end_command_buffer(cb)?;
-            let wait = [vk::SemaphoreSubmitInfo::default()
-                .semaphore(self.acquired[f])
-                .stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)];
-            let signal = [vk::SemaphoreSubmitInfo::default()
-                .semaphore(self.sc.render_done[index as usize])
-                .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
-            let cbs = [vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
-            let _lock = self
-                .decode_context
-                .as_ref()
-                .map(|c| c.submit_lock.lock().unwrap_or_else(|e| e.into_inner()));
-            self.device.queue_submit2(
-                self.queue,
-                &[vk::SubmitInfo2::default()
-                    .wait_semaphore_infos(&wait)
-                    .command_buffer_infos(&cbs)
-                    .signal_semaphore_infos(&signal)],
-                fence,
-            )?;
+            Ok(())
+        })();
+        if let Err(err) = submit_res {
+            self.recycle_acquired_semaphore(f);
+            return Err(err);
         }
         self.frame = (f + 1) % FRAMES_IN_FLIGHT;
         self.present(index)

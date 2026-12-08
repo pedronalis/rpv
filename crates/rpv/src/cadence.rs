@@ -416,7 +416,8 @@ fn save(root: &Path, key: &[u8; 16], yes: bool) -> std::io::Result<()> {
         file.write_all(key)?;
         file.write_all(&[u8::from(yes)])?;
         file.sync_all()?;
-        fs::rename(&temporary, &path)
+        drop(file);
+        crate::settings::atomic_rename(&temporary, &path)
     })();
     if result.is_err() {
         let _ = fs::remove_file(&temporary);

@@ -482,8 +482,14 @@ impl Playback {
             return Ok(());
         }
         self.drain_notices()?;
+        // While a seek is in flight or has just landed, `time` is still the caller's pre-seek
+        // clock; keep draining new-generation frames into `pending`, but wait for the caller to
+        // consume the landing and re-anchor the clock before advancing `self.current`.
+        let mut hold_seek = self.seeking.is_some() || self.jump == Some(Jump::Landed);
         for _ in 0..READY {
-            self.select_current(time);
+            if !hold_seek {
+                self.select_current(time);
+            }
             if self.pending.len() >= READY {
                 return Ok(());
             }
@@ -504,8 +510,11 @@ impl Playback {
                 Err(mpsc::TryRecvError::Disconnected) => return Err(disconnected()),
             }
             self.drain_notices()?;
+            hold_seek |= self.seeking.is_some() || self.jump == Some(Jump::Landed);
         }
-        self.select_current(time);
+        if !hold_seek {
+            self.select_current(time);
+        }
         Ok(())
     }
     pub fn duration(&self) -> Option<Duration> {

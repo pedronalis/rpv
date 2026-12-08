@@ -265,34 +265,25 @@ mod tests {
         assert!(queued.join().is_err());
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn repeated_batches_keep_os_thread_count_constant() {
-        fn thread_count() -> usize {
-            let status = std::fs::read_to_string("/proc/self/status").unwrap();
-            status
-                .lines()
-                .find_map(|l| l.strip_prefix("Threads:"))
-                .and_then(|v| v.trim().parse().ok())
-                .unwrap()
-        }
+        use std::collections::HashSet;
         let pool = WorkerPool::new("const-threads", 4).unwrap();
-        let warmup: Vec<_> = (0..8).map(|i| pool.submit(move || i)).collect();
-        for h in warmup {
-            let _ = h.join().unwrap();
-        }
-        let baseline = thread_count();
+        let mut seen: HashSet<thread::ThreadId> = HashSet::new();
         for _ in 0..25 {
-            let handles: Vec<_> = (0..16).map(|i| pool.submit(move || i * 3)).collect();
+            let handles: Vec<_> = (0..16)
+                .map(|_| pool.submit(|| thread::current().id()))
+                .collect();
             for h in handles {
-                let _ = h.join().unwrap();
+                seen.insert(h.join().unwrap());
             }
         }
-        // Pool itself creates zero new OS threads across 400 tasks.
+        // Pool reuses only its fixed 4 worker OS threads across all 400 tasks (works
+        // deterministically even when Cargo runs sibling tests concurrently in the same process).
         assert!(
-            thread_count() <= baseline,
-            "thread count grew from {baseline} to {}",
-            thread_count()
+            !seen.is_empty() && seen.len() <= 4,
+            "expected at most 4 distinct worker threads, observed {}",
+            seen.len()
         );
     }
 }

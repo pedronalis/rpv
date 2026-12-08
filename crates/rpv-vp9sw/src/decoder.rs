@@ -429,6 +429,25 @@ impl Decoder {
                 let w_segmap = segmap_arc.clone();
                 let w_bitstream = Arc::clone(&shared_bitstream);
                 handles.push(tile_pool.submit(move || -> Result<(Frame, Counts)> {
+                    // Notify the coordinator if this worker unwinds so sibling workers and the
+                    // filter thread are unblocked instead of deadlocking on channel recv.
+                    struct PanicNotify<'a> {
+                        tx: &'a std::sync::mpsc::Sender<RowMsg>,
+                        armed: bool,
+                    }
+                    impl Drop for PanicNotify<'_> {
+                        fn drop(&mut self) {
+                            if self.armed {
+                                let _ = self.tx.send(RowMsg::Failed(Error::Invalid(
+                                    "VP9 tile worker panicked".into(),
+                                )));
+                            }
+                        }
+                    }
+                    let mut panic_guard = PanicNotify {
+                        tx: &stripe_tx,
+                        armed: true,
+                    };
                     let mut part_counts = Counts::default();
                     let miw = col_end - col_start;
                     let wpx = miw * 8;
@@ -484,6 +503,7 @@ impl Decoder {
                         }
                         Ok(())
                     })();
+                    panic_guard.armed = false;
                     if let Err(e) = result {
                         let _ = stripe_tx.send(RowMsg::Failed(e));
                     }

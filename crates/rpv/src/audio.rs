@@ -183,7 +183,7 @@ fn adapt_queued_samples(s: &mut State, new_rate: u32, new_channels: u16) {
 
     s.queued_end = new_end;
     s.rate = new_rate;
-    s.channels = new_channels;
+    s.channels = new_channels.max(1);
     s.output_epoch = s.output_epoch.wrapping_add(1);
 }
 
@@ -202,11 +202,13 @@ fn reopen_stream(
         let attempt = query.and_then(|supported| {
             let new_format = supported.sample_format();
             let new_config: cpal::StreamConfig = supported.into();
+            let stream = build_stream(&new_config, new_format, state)?;
             {
                 let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
                 adapt_queued_samples(&mut s, new_config.sample_rate, new_config.channels);
             }
-            start(&new_config, new_format, state).map(|stream| (stream, new_config, new_format))
+            stream.play().map_err(|e| e.to_string())?;
+            Ok((stream, new_config, new_format))
         });
         match attempt {
             Ok((stream, new_config, new_format)) => {
@@ -361,8 +363,8 @@ impl Drop for Output {
         }
     }
 }
-/// Builds and starts a stream on the current default device.
-fn start(
+/// Builds a stream on the current default device without starting playback yet.
+fn build_stream(
     config: &cpal::StreamConfig,
     format: cpal::SampleFormat,
     state: &Arc<Mutex<State>>,
@@ -400,13 +402,22 @@ fn start(
             )
         }};
     }
-    let stream = match format {
+    match format {
         cpal::SampleFormat::F32 => stream!(f32),
         cpal::SampleFormat::I16 => stream!(i16),
         cpal::SampleFormat::U16 => stream!(u16),
         other => return Err(format!("unsupported device format {other}")),
     }
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| e.to_string())
+}
+
+/// Builds and starts a stream on the current default device.
+fn start(
+    config: &cpal::StreamConfig,
+    format: cpal::SampleFormat,
+    state: &Arc<Mutex<State>>,
+) -> Result<cpal::Stream, String> {
+    let stream = build_stream(config, format, state)?;
     stream.play().map_err(|e| e.to_string())?;
     Ok(stream)
 }
@@ -1457,8 +1468,7 @@ mod shared_reset_test {
     }
 }
 impl AudioControl {
-    pub fn clock(&self) -> f64 {
-        let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+    fn clock_locked(&self, s: &State) -> f64 {
         if s.paused {
             s.at_anchor
         } else if self.simulated {
@@ -1475,97 +1485,154 @@ impl AudioControl {
             }
         }
     }
+    pub fn clock(&self) -> f64 {
+        let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.clock_locked(&s)
+    }
     pub fn speed(&self) -> f64 {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).speed
     }
     /// Changes playback speed (`0.25..=4.0`), re-anchoring the media clock and resampling any
-    /// already-queued output blocks so speed changes are seamless.
+    /// already-queued output blocks off-lock so speed changes are seamless and never stall RT audio.
     pub fn set_speed(&mut self, speed: f64) {
+        if !speed.is_finite() {
+            return;
+        }
         let mut new_speed = speed.clamp(0.25, 4.0);
         if (new_speed - 1.0).abs() < 1e-4 {
             new_speed = 1.0;
         }
-        let clock = self.clock();
-        {
+        let (old_speed, ch, rate, old_played, generation, epoch, old_samples, old_blocks) = {
             let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let old_speed = s.speed;
             if (new_speed - old_speed).abs() < 1e-4 {
                 return;
             }
+            let clock = self.clock_locked(&s);
             let ch = s.channels.max(1) as usize;
             let rate = s.rate.max(1);
             let old_played = i64::try_from(s.played).unwrap_or(i64::MAX);
-            s.start = clock;
+            let played_time = if !self.simulated && s.initialized {
+                s.start + (s.played as f64 / f64::from(rate)) * old_speed
+            } else {
+                clock
+            };
+            s.start = played_time;
             s.played = 0;
-            s.at_anchor = clock;
+            s.at_anchor = if !s.paused && !self.simulated {
+                clock + s.latency * new_speed
+            } else {
+                clock
+            };
             s.anchor = Instant::now();
             s.speed = new_speed;
             s.generation = s.generation.wrapping_add(1);
+            s.queued_end = None;
+            (
+                old_speed,
+                ch,
+                rate,
+                old_played,
+                s.generation,
+                s.output_epoch,
+                std::mem::take(&mut s.samples),
+                std::mem::take(&mut s.blocks),
+            )
+        };
 
-            let old_samples = std::mem::take(&mut s.samples);
-            let old_blocks = std::mem::take(&mut s.blocks);
-            let ratio = old_speed / new_speed;
-            let resampler_in = (f64::from(rate) * new_speed)
-                .round()
-                .clamp(1000.0, 1_536_000.0) as u32;
-            let resampler_out = (f64::from(rate) * old_speed)
-                .round()
-                .clamp(1000.0, 1_536_000.0) as u32;
-            let mut cursor = 0usize;
-            let mut new_end: Option<i64> = None;
-            let mut chunk_in = Vec::new();
-            let mut chunk_out = Vec::new();
-            for (start, count) in old_blocks {
-                let block_samples = count.saturating_mul(ch);
-                let available = old_samples.len().saturating_sub(cursor).min(block_samples);
-                let avail_frames = available / ch;
-                let skip = if start < old_played {
-                    usize::try_from(old_played.saturating_sub(start))
-                        .unwrap_or(usize::MAX)
-                        .min(avail_frames)
+        // Coalesce contiguous queued blocks and resample outside the audio callback lock.
+        let mut stretches: Vec<(i64, Vec<f32>)> = Vec::new();
+        let mut cursor = 0usize;
+        for (start, count) in old_blocks {
+            let block_samples = count.saturating_mul(ch);
+            let available = old_samples.len().saturating_sub(cursor).min(block_samples);
+            let avail_frames = available / ch;
+            let skip = if start < old_played {
+                usize::try_from(old_played.saturating_sub(start))
+                    .unwrap_or(usize::MAX)
+                    .min(avail_frames)
+            } else {
+                0
+            };
+            let kept_frames = avail_frames.saturating_sub(skip);
+            if kept_frames > 0 {
+                let rel_start_old = start.saturating_add(skip as i64).saturating_sub(old_played);
+                let base = cursor + skip * ch;
+                let append_prev = stretches.last().is_some_and(|(s0, buf)| {
+                    let prev_end = s0.saturating_add((buf.len() / ch) as i64);
+                    rel_start_old.abs_diff(prev_end) <= 1
+                });
+                if append_prev {
+                    let (_, buf) = stretches.last_mut().unwrap();
+                    buf.extend((0..kept_frames * ch).map(|k| old_samples[base + k]));
                 } else {
-                    0
-                };
-                let kept_frames = avail_frames.saturating_sub(skip);
-                if kept_frames > 0 {
-                    let rel_start_old =
-                        start.saturating_add(skip as i64).saturating_sub(old_played);
-                    let rel_start_new = (rel_start_old as f64 * ratio).round() as i64;
-                    let base = cursor + skip * ch;
-                    chunk_in.clear();
-                    chunk_in.extend((0..kept_frames * ch).map(|k| old_samples[base + k]));
-                    chunk_out.clear();
-                    if let Ok(mut rs) = Resampler::new(resampler_in, resampler_out, ch)
-                        && rs.process(&chunk_in, &mut chunk_out).is_ok()
-                        && rs.finish(&mut chunk_out).is_ok()
-                        && !chunk_out.is_empty()
-                    {
-                        // sinc resampled cleanly
-                    } else {
-                        let out_frames = ((kept_frames as f64) * ratio).round().max(1.0) as usize;
-                        chunk_out.reserve(out_frames * ch);
-                        for i in 0..out_frames {
-                            let src = (i as f64 / ratio).min((kept_frames - 1) as f64);
-                            let idx = src.floor() as usize;
-                            let frac = (src - idx as f64) as f32;
-                            let next = (idx + 1).min(kept_frames - 1);
-                            for c in 0..ch {
-                                let a = chunk_in[idx * ch + c];
-                                let b = chunk_in[next * ch + c];
-                                chunk_out.push(a + (b - a) * frac);
-                            }
-                        }
-                    }
-                    let out_frames = chunk_out.len() / ch;
-                    if out_frames > 0 {
-                        let block_start = new_end.map_or(rel_start_new, |e| rel_start_new.max(e));
-                        push(&mut s, block_start, &chunk_out, ch);
-                        new_end = s.queued_end;
+                    let mut buf = Vec::with_capacity(kept_frames * ch);
+                    buf.extend((0..kept_frames * ch).map(|k| old_samples[base + k]));
+                    stretches.push((rel_start_old, buf));
+                }
+            }
+            cursor += available;
+        }
+
+        let ratio = old_speed / new_speed;
+        let resampler_in = (f64::from(rate) * new_speed)
+            .round()
+            .clamp(1000.0, 1_536_000.0) as u32;
+        let resampler_out = (f64::from(rate) * old_speed)
+            .round()
+            .clamp(1000.0, 1_536_000.0) as u32;
+        let mut resampled: Vec<(i64, Vec<f32>)> = Vec::with_capacity(stretches.len());
+        for (rel_start_old, chunk_in) in stretches {
+            let kept_frames = chunk_in.len() / ch;
+            if kept_frames == 0 {
+                continue;
+            }
+            let rel_start_new = (rel_start_old as f64 * ratio).round() as i64;
+            let mut chunk_out = Vec::new();
+            if let Ok(mut rs) = Resampler::new(resampler_in, resampler_out, ch)
+                && rs.process(&chunk_in, &mut chunk_out).is_ok()
+                && rs.finish(&mut chunk_out).is_ok()
+                && !chunk_out.is_empty()
+            {
+                // Sinc-resampled contiguously with one filter per stretch.
+            } else {
+                let out_frames = ((kept_frames as f64) * ratio).round().max(1.0) as usize;
+                chunk_out.reserve(out_frames * ch);
+                for i in 0..out_frames {
+                    let src = (i as f64 / ratio).min((kept_frames - 1) as f64);
+                    let idx = src.floor() as usize;
+                    let frac = (src - idx as f64) as f32;
+                    let next = (idx + 1).min(kept_frames - 1);
+                    for c in 0..ch {
+                        let a = chunk_in[idx * ch + c];
+                        let b = chunk_in[next * ch + c];
+                        chunk_out.push(a + (b - a) * frac);
                     }
                 }
-                cursor += available;
             }
-            s.queued_end = new_end;
+            if chunk_out.len() >= ch {
+                resampled.push((rel_start_new, chunk_out));
+            }
+        }
+
+        if !resampled.is_empty() {
+            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if s.generation == generation
+                && s.output_epoch == epoch
+                && s.rate.max(1) == rate
+                && s.channels.max(1) as usize == ch
+                && s.blocks.is_empty()
+            {
+                let played_now = i64::try_from(s.played).unwrap_or(0);
+                let mut new_end: Option<i64> = None;
+                for (rel_start_new, chunk_out) in resampled {
+                    let block_start = new_end
+                        .map_or(rel_start_new, |e| rel_start_new.max(e))
+                        .max(played_now);
+                    push(&mut s, block_start, &chunk_out, ch);
+                    new_end = s.queued_end;
+                }
+            }
         }
         self.wake.notify_all();
     }
@@ -1578,9 +1645,9 @@ impl AudioControl {
     /// background worker executes `demux.seek()`, preventing stale samples from playing during
     /// the seek or racing with user pause toggles.
     pub fn hold_for_seek(&mut self) {
-        let clock = self.clock();
         {
             let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let clock = self.clock_locked(&s);
             s.generation = s.generation.wrapping_add(1);
             s.blocks.clear();
             s.queued_end = None;
@@ -1596,9 +1663,9 @@ impl AudioControl {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).paused
     }
     pub fn pause(&mut self, paused: bool) {
-        let clock = self.clock();
         {
             let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let clock = self.clock_locked(&s);
             s.at_anchor = clock;
             s.anchor = Instant::now();
             s.paused = paused;
@@ -1608,9 +1675,9 @@ impl AudioControl {
     /// Unpauses so that the clock reaches its current position only once the frames already queued
     /// on the swapchain, which still show the paused image, are on screen.
     pub fn resume_after(&mut self, until_visible: f64) {
-        let clock = self.clock();
         {
             let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let clock = self.clock_locked(&s);
             let rate = f64::from(s.rate.max(1));
             // Real output already delays the first sample by its latency; only the remainder is padded.
             let latency = if self.simulated { 0.0 } else { s.latency };

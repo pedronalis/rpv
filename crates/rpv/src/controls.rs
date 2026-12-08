@@ -328,11 +328,13 @@ pub struct Position {
     pub sub_idx: i32,
 }
 fn read_positions(store: &Path) -> Result<Vec<Position>> {
-    let text = match fs::read_to_string(store) {
-        Ok(t) => t,
+    let bytes = match fs::read(store) {
+        Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
         Err(e) => return Err(e.into()),
     };
+    let text = String::from_utf8_lossy(&bytes);
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     Ok(text
         .lines()
         .filter_map(|line| {
@@ -416,15 +418,22 @@ pub fn save_position(store: &Path, position: &Position, duration: Option<f64>) -
             )?;
         }
         file.sync_all()?;
-        fs::rename(&temp, store)?;
-        #[cfg(unix)]
-        std::fs::File::open(parent)?.sync_all()?;
+        drop(file);
+        crate::settings::atomic_rename(&temp, store)?;
         Ok(())
     })();
     if result.is_err() {
         let _ = fs::remove_file(temp);
+        return result;
     }
-    result
+    #[cfg(unix)]
+    if let Err(e) = std::fs::File::open(parent).and_then(|d| d.sync_all()) {
+        eprintln!(
+            "rpv: {}: salvo sem confirmar a pasta no disco: {e}",
+            store.display()
+        );
+    }
+    Ok(())
 }
 /// Size of the last frame kept of each recent file, for the start screen's cards.
 pub const PICTURE: (u32, u32) = (384, 216);
@@ -433,13 +442,25 @@ pub const PICTURE: (u32, u32) = (384, 216);
 pub fn picture_path(video: &Path) -> PathBuf {
     #[cfg(windows)]
     let base = std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .filter(|v| !v.is_empty())
+                .map(|p| PathBuf::from(p).join(r"AppData\Local"))
+        })
         .unwrap_or_else(std::env::temp_dir);
     #[cfg(not(windows))]
     let base = std::env::var_os("XDG_CACHE_HOME")
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache")
+            PathBuf::from(
+                std::env::var_os("HOME")
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or_default(),
+            )
+            .join(".cache")
         });
     // FNV-1a: the same name for the same path in every build.
     let digest = video
@@ -511,13 +532,23 @@ pub fn save_picture(video: &Path, rgb: &[u8]) -> Result<()> {
         .parent()
         .ok_or_else(|| Error::Invalid("no cache directory".into()))?;
     fs::create_dir_all(parent)?;
-    let temp = path.with_extension(format!("{}.tmp", std::process::id()));
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let temp = path.with_extension(format!(
+        "{}-{}.tmp",
+        std::process::id(),
+        COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
     let result = (|| -> Result<()> {
-        let mut file = fs::File::create(&temp)?;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
         file.write_all(&w.to_le_bytes())?;
         file.write_all(&h.to_le_bytes())?;
         file.write_all(rgb)?;
-        fs::rename(&temp, &path)?;
+        file.sync_all()?;
+        drop(file);
+        crate::settings::atomic_rename(&temp, &path)?;
         Ok(())
     })();
     if result.is_err() {
@@ -539,18 +570,26 @@ pub fn load_picture(video: &Path) -> Option<(u32, u32, Vec<u8>)> {
 pub fn state_path() -> PathBuf {
     #[cfg(windows)]
     let base = std::env::var_os("LOCALAPPDATA")
-        .or_else(|| std::env::var_os("APPDATA"))
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("APPDATA").filter(|v| !v.is_empty()))
         .map(PathBuf::from)
         .or_else(|| {
             std::env::var_os("USERPROFILE")
+                .filter(|v| !v.is_empty())
                 .map(|profile| PathBuf::from(profile).join(r"AppData\Local"))
         })
         .unwrap_or_else(std::env::temp_dir);
     #[cfg(not(windows))]
     let base = std::env::var_os("XDG_STATE_HOME")
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/state")
+            PathBuf::from(
+                std::env::var_os("HOME")
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or_default(),
+            )
+            .join(".local/state")
         });
     base.join("rpv/posicoes.tsv")
 }

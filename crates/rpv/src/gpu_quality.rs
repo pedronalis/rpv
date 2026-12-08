@@ -3122,6 +3122,10 @@ impl Gpu {
         eprintln!("rpv: VRAM OOM — releasing RIFE (Completa -> Câmera) to keep image restoration");
         self.wait_slices();
         self.paired_event(neural_slices::PairedEvent::QualityOff);
+        if let Some(job) = self.quality_neural.paired_job.take() {
+            job.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            let _ = job.thread.join();
+        }
         self.quality_neural.paired_refused = Some(rpv::stats::EngineReason::OutOfMemory);
         self.quality_neural.paired_co_refused = true;
     }
@@ -3133,6 +3137,11 @@ impl Gpu {
         );
         self.wait_slices();
         self.quality_neural.cancel_plan();
+        if let Some(job) = self.quality_neural.job.take() {
+            job.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            let _ = job.thread.join();
+            drop(job.done);
+        }
         for net in [
             wanted,
             self.quality_neural.plans.as_ref().map(|(n, ..)| *n),
@@ -3576,11 +3585,8 @@ impl Gpu {
         }
         self.quality_neural.next = None;
         self.quality_neural.next_seen = None;
-        unsafe {
-            self.device
-                .wait_for_fences(&self.fences, true, u64::MAX)
-                .map_err(rpv_image_vk::Error::Vulkan)?;
-        }
+        self.wait_all_fences()
+            .map_err(rpv_image_vk::Error::Vulkan)?;
         self.wait_slices();
         let (old_source, began) = (
             self.quality.as_ref().map(|q| q.pipeline.settings().source),
@@ -3682,11 +3688,8 @@ impl Gpu {
             .as_ref()
             .is_some_and(|q| q.pipeline.shared_slot_buffers(is_cpu))
         {
-            unsafe {
-                self.device
-                    .wait_for_fences(&self.fences, true, u64::MAX)
-                    .map_err(rpv_image_vk::Error::Vulkan)?;
-            }
+            self.wait_all_fences()
+                .map_err(rpv_image_vk::Error::Vulkan)?;
         }
         let cpu_uploaded = if !same_picture && let Frame::Cpu(f) = frame {
             image_quality::canonical_into(f, &mut self.cpu_upload_scratch)?;
@@ -3772,11 +3775,8 @@ impl Gpu {
             reset_peak || held_ahead
         });
         if need_reset {
-            unsafe {
-                self.device
-                    .wait_for_fences(&self.fences, true, u64::MAX)
-                    .map_err(rpv_image_vk::Error::Vulkan)?;
-            }
+            self.wait_all_fences()
+                .map_err(rpv_image_vk::Error::Vulkan)?;
             self.wait_slices();
         }
         let q = self.quality.as_mut().unwrap();
@@ -3918,11 +3918,8 @@ impl Gpu {
         reset_peak: bool,
         allow_slicer_show: bool,
     ) -> ImageResult<()> {
-        unsafe {
-            self.device
-                .wait_for_fences(&self.fences, true, u64::MAX)
-                .map_err(rpv_image_vk::Error::Vulkan)?;
-        }
+        self.wait_all_fences()
+            .map_err(rpv_image_vk::Error::Vulkan)?;
         if !self.ensure_saved_slot(slot, key.settings.canvas) {
             return Err(rpv_image_vk::Error::Invalid(
                 "saved canvas allocation failed",
@@ -3988,25 +3985,14 @@ impl Gpu {
                 );
             }
             let cbs = [vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
-            let lock = self
-                .decode_context
-                .as_ref()
-                .map(|c| c.submit_lock.lock().unwrap_or_else(|e| e.into_inner()));
-            self.device
-                .reset_fences(&[self.fences[f]])
-                .map_err(rpv_image_vk::Error::Vulkan)?;
-            self.device
-                .queue_submit2(
-                    self.queue,
-                    &[vk::SubmitInfo2::default()
-                        .wait_semaphore_infos(&waits)
-                        .command_buffer_infos(&cbs)],
-                    self.fences[f],
-                )
-                .map_err(rpv_image_vk::Error::Vulkan)?;
-            drop(lock);
-            self.device
-                .wait_for_fences(&[self.fences[f]], true, u64::MAX)
+            self.reset_and_submit_slot(
+                f,
+                &[vk::SubmitInfo2::default()
+                    .wait_semaphore_infos(&waits)
+                    .command_buffer_infos(&cbs)],
+            )
+            .map_err(rpv_image_vk::Error::Vulkan)?;
+            self.wait_slot_fence(f)
                 .map_err(rpv_image_vk::Error::Vulkan)?;
         }
         let q = self.quality.as_mut().unwrap();
@@ -4126,10 +4112,7 @@ impl Gpu {
         hold: bool,
     ) -> Res<Vec<Row>> {
         let f = self.frame;
-        unsafe {
-            self.device
-                .wait_for_fences(&[self.fences[f]], true, u64::MAX)?;
-        }
+        self.wait_slot_fence(f)?;
         if let Some(q) = self.quality.as_mut() {
             q.synth_hold[f] = None;
             q.in_flight_gpu[f].clear();
@@ -4220,7 +4203,6 @@ impl Gpu {
                     return Ok(vec![]);
                 }
                 self.upload_osd(overlay)?;
-                self.overlay_dirty = false;
                 let f = self.frame;
                 if let Some(profile) = &mut self.profile {
                     profile.collect(&self.device, f)?;
@@ -4230,105 +4212,107 @@ impl Gpu {
                 };
                 let cb = self.cmds[f];
                 let image = self.sc.images[index as usize];
-                unsafe {
-                    self.device
-                        .reset_command_buffer(cb, vk::CommandBufferResetFlags::empty())?;
-                    self.device.begin_command_buffer(
-                        cb,
-                        &vk::CommandBufferBeginInfo::default()
-                            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
-                    )?;
-                    self.record_subtitle_uploads(cb);
-                    if let Some(p) = &mut self.profile {
-                        p.begin(
-                            &self.device,
+                let submit_res: Res<()> = (|| {
+                    unsafe {
+                        self.device
+                            .reset_command_buffer(cb, vk::CommandBufferResetFlags::empty())?;
+                        self.device.begin_command_buffer(
                             cb,
-                            f,
-                            self.present_id + 1,
-                            store.is_some(),
-                            true,
-                            need_encode,
-                        );
-                    }
-                    if let Some(p) = &self.profile {
-                        p.mark(&self.device, cb, f, 1);
-                    }
-                    if let Some(r) = &store {
-                        self.record_restore(cb, r)?;
-                    }
-                    if let Some(p) = &self.profile {
-                        p.mark(&self.device, cb, f, 2);
-                    }
-                    if need_encode {
-                        let q = self.quality.as_mut().unwrap();
-                        let saved_img = q.saved[slot_idx].canvas.as_ref().unwrap().image;
-                        let (linear, view, canvas) = q.pipeline.linear();
-                        self.record_copy_canvas(
-                            cb,
-                            saved_img,
-                            vk::ImageLayout::GENERAL,
-                            linear,
-                            vk::ImageLayout::UNDEFINED,
-                            canvas,
-                        );
+                            &vk::CommandBufferBeginInfo::default()
+                                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                        )?;
+                        self.record_subtitle_uploads(cb);
+                        if let Some(p) = &mut self.profile {
+                            p.begin(
+                                &self.device,
+                                cb,
+                                f,
+                                self.present_id + 1,
+                                store.is_some(),
+                                true,
+                                need_encode,
+                            );
+                        }
                         if let Some(p) = &self.profile {
+                            p.mark(&self.device, cb, f, 1);
+                        }
+                        if let Some(r) = &store {
+                            self.record_restore(cb, r)?;
+                        }
+                        if let Some(p) = &self.profile {
+                            p.mark(&self.device, cb, f, 2);
+                        }
+                        if need_encode {
+                            let q = self.quality.as_mut().unwrap();
+                            let saved_img = q.saved[slot_idx].canvas.as_ref().unwrap().image;
+                            let (linear, view, canvas) = q.pipeline.linear();
+                            self.record_copy_canvas(
+                                cb,
+                                saved_img,
+                                vk::ImageLayout::GENERAL,
+                                linear,
+                                vk::ImageLayout::UNDEFINED,
+                                canvas,
+                            );
+                            if let Some(p) = &self.profile {
+                                p.mark(&self.device, cb, f, 3);
+                                p.mark(&self.device, cb, f, 4);
+                            }
+                            self.quality
+                                .as_mut()
+                                .unwrap()
+                                .pipeline
+                                .record_dither_id(cb, base_key.picture)?;
+                            self.draw_osd(cb, linear, view, overlay.is_some())?;
+                            self.quality.as_ref().unwrap().pipeline.record_encode(cb)?;
+                        } else if let Some(p) = &self.profile {
                             p.mark(&self.device, cb, f, 3);
                             p.mark(&self.device, cb, f, 4);
                         }
-                        self.quality
-                            .as_mut()
-                            .unwrap()
-                            .pipeline
-                            .record_dither_id(cb, base_key.picture)?;
-                        self.draw_osd(cb, linear, view, overlay.is_some())?;
-                        self.quality.as_ref().unwrap().pipeline.record_encode(cb)?;
-                    } else if let Some(p) = &self.profile {
-                        p.mark(&self.device, cb, f, 3);
-                        p.mark(&self.device, cb, f, 4);
-                    }
-                    if let Some(p) = &self.profile {
-                        p.mark(&self.device, cb, f, 5);
-                    }
-                    self.blit_and_present_setup(cb, image, index, overlay.is_some())?;
-                    if let Some(p) = &self.profile {
-                        p.mark(&self.device, cb, f, 6);
-                    }
-                    self.device.end_command_buffer(cb)?;
-                    let mut waits = vec![
-                        vk::SemaphoreSubmitInfo::default()
-                            .semaphore(self.acquired[f])
-                            .stage_mask(vk::PipelineStageFlags2::TRANSFER),
-                    ];
-                    if let Some(g) = store.as_ref().and_then(|r| r.wait.as_ref()) {
-                        waits.push(
+                        if let Some(p) = &self.profile {
+                            p.mark(&self.device, cb, f, 5);
+                        }
+                        self.blit_and_present_setup(cb, image, index, overlay.is_some())?;
+                        if let Some(p) = &self.profile {
+                            p.mark(&self.device, cb, f, 6);
+                        }
+                        self.device.end_command_buffer(cb)?;
+                        let mut waits = vec![
                             vk::SemaphoreSubmitInfo::default()
-                                .semaphore(g.ready.0)
-                                .value(g.ready.1)
-                                .stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER),
-                        );
+                                .semaphore(self.acquired[f])
+                                .stage_mask(vk::PipelineStageFlags2::TRANSFER),
+                        ];
+                        if let Some(g) = store.as_ref().and_then(|r| r.wait.as_ref()) {
+                            waits.push(
+                                vk::SemaphoreSubmitInfo::default()
+                                    .semaphore(g.ready.0)
+                                    .value(g.ready.1)
+                                    .stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER),
+                            );
+                        }
+                        let signals = [vk::SemaphoreSubmitInfo::default()
+                            .semaphore(self.sc.render_done[index as usize])
+                            .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+                        let cbs = [vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
+                        self.reset_and_submit_slot(
+                            f,
+                            &[vk::SubmitInfo2::default()
+                                .wait_semaphore_infos(&waits)
+                                .signal_semaphore_infos(&signals)
+                                .command_buffer_infos(&cbs)],
+                        )?;
+                        if !self.paired_engaged() {
+                            self.submit_slice_checked();
+                        }
                     }
-                    let signals = [vk::SemaphoreSubmitInfo::default()
-                        .semaphore(self.sc.render_done[index as usize])
-                        .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
-                    let cbs = [vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
-                    let lock = self
-                        .decode_context
-                        .as_ref()
-                        .map(|c| c.submit_lock.lock().unwrap_or_else(|p| p.into_inner()));
-                    self.device.reset_fences(&[self.fences[f]])?;
-                    self.device.queue_submit2(
-                        self.queue,
-                        &[vk::SubmitInfo2::default()
-                            .wait_semaphore_infos(&waits)
-                            .signal_semaphore_infos(&signals)
-                            .command_buffer_infos(&cbs)],
-                        self.fences[f],
-                    )?;
-                    drop(lock);
-                    if !self.paired_engaged() {
-                        self.submit_slice_checked();
-                    }
+                    Ok(())
+                })();
+                if let Err(err) = submit_res {
+                    self.recycle_acquired_semaphore(f);
+                    return Err(err);
                 }
+                self.overlay_dirty = false;
+                self.commit_subtitle_uploads();
                 if let Some(r) = store {
                     self.commit_restore(f, r, source_ns);
                 }
@@ -4446,7 +4430,6 @@ impl Gpu {
                 return Ok(vec![]);
             }
             self.upload_osd(overlay)?;
-            self.overlay_dirty = false;
             let f = self.frame;
             if let Some(profile) = &mut self.profile {
                 profile.collect(&self.device, f)?;
@@ -4456,120 +4439,122 @@ impl Gpu {
             };
             let cb = self.cmds[f];
             let image = self.sc.images[index as usize];
-            unsafe {
-                self.device
-                    .reset_command_buffer(cb, vk::CommandBufferResetFlags::empty())?;
-                self.device.begin_command_buffer(
-                    cb,
-                    &vk::CommandBufferBeginInfo::default()
-                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
-                )?;
-                self.record_subtitle_uploads(cb);
-                let direct_encode = redraw
-                    && save_slot.is_none()
-                    && overlay.is_none()
-                    && self.subtitle_frame.images.is_empty()
-                    && self.lock_shift.is_none()
-                    && self
-                        .quality
-                        .as_ref()
-                        .is_some_and(|q| q.pipeline.can_direct_encode_2x());
-                if let Some(p) = &mut self.profile {
-                    p.begin(
-                        &self.device,
+            let submit_res: Res<()> = (|| {
+                unsafe {
+                    self.device
+                        .reset_command_buffer(cb, vk::CommandBufferResetFlags::empty())?;
+                    self.device.begin_command_buffer(
                         cb,
-                        f,
-                        self.present_id + 1,
-                        redraw,
-                        true,
-                        redraw && !direct_encode,
-                    );
-                }
-                if let Some(p) = &self.profile {
-                    p.mark(&self.device, cb, f, 1);
-                }
-                if redraw {
-                    let p = &mut self.quality.as_mut().unwrap().pipeline;
-                    if let Some(id) = adopt {
-                        p.sliced_adopt(cb, id)?;
-                    }
-                    if direct_encode {
-                        p.record_video_direct_encode(cb)?;
-                    } else {
-                        lock_moved(key.shift, p.record_shift(cb, key.shift)?);
-                        p.record_video(cb)?;
-                    }
-                    if let Some(slot) = save_slot {
-                        let q = self.quality.as_ref().unwrap();
-                        let (linear, _, canvas) = q.pipeline.linear();
-                        let c = q.saved[slot].canvas.as_ref().unwrap();
-                        self.record_copy_canvas(
+                        &vk::CommandBufferBeginInfo::default()
+                            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                    )?;
+                    self.record_subtitle_uploads(cb);
+                    let direct_encode = redraw
+                        && save_slot.is_none()
+                        && overlay.is_none()
+                        && self.subtitle_frame.images.is_empty()
+                        && self.lock_shift.is_none()
+                        && self
+                            .quality
+                            .as_ref()
+                            .is_some_and(|q| q.pipeline.can_direct_encode_2x());
+                    if let Some(p) = &mut self.profile {
+                        p.begin(
+                            &self.device,
                             cb,
-                            linear,
-                            vk::ImageLayout::GENERAL,
-                            c.image,
-                            if c.initialized {
-                                vk::ImageLayout::GENERAL
-                            } else {
-                                vk::ImageLayout::UNDEFINED
-                            },
-                            canvas,
+                            f,
+                            self.present_id + 1,
+                            redraw,
+                            true,
+                            redraw && !direct_encode,
                         );
                     }
-                }
-                if let Some(p) = &self.profile {
-                    p.mark(&self.device, cb, f, 2);
-                    p.mark(&self.device, cb, f, 3);
-                    p.mark(&self.device, cb, f, 4);
-                }
-                if redraw && !direct_encode {
-                    let (linear, view, _) = self.quality.as_ref().unwrap().pipeline.linear();
-                    self.draw_osd(cb, linear, view, overlay.is_some())?;
-                    self.quality.as_ref().unwrap().pipeline.record_encode(cb)?;
-                }
-                if let Some(p) = &self.profile {
-                    p.mark(&self.device, cb, f, 5);
-                }
-                self.blit_and_present_setup(cb, image, index, overlay.is_some())?;
-                if let Some(p) = &self.profile {
-                    p.mark(&self.device, cb, f, 6);
-                }
-                self.device.end_command_buffer(cb)?;
-                let mut waits = vec![
-                    vk::SemaphoreSubmitInfo::default()
-                        .semaphore(self.acquired[f])
-                        .stage_mask(vk::PipelineStageFlags2::TRANSFER),
-                ];
-                if redraw && let Frame::Gpu(src) = source {
-                    waits.push(
+                    if let Some(p) = &self.profile {
+                        p.mark(&self.device, cb, f, 1);
+                    }
+                    if redraw {
+                        let p = &mut self.quality.as_mut().unwrap().pipeline;
+                        if let Some(id) = adopt {
+                            p.sliced_adopt(cb, id)?;
+                        }
+                        if direct_encode {
+                            p.record_video_direct_encode(cb)?;
+                        } else {
+                            lock_moved(key.shift, p.record_shift(cb, key.shift)?);
+                            p.record_video(cb)?;
+                        }
+                        if let Some(slot) = save_slot {
+                            let q = self.quality.as_ref().unwrap();
+                            let (linear, _, canvas) = q.pipeline.linear();
+                            let c = q.saved[slot].canvas.as_ref().unwrap();
+                            self.record_copy_canvas(
+                                cb,
+                                linear,
+                                vk::ImageLayout::GENERAL,
+                                c.image,
+                                if c.initialized {
+                                    vk::ImageLayout::GENERAL
+                                } else {
+                                    vk::ImageLayout::UNDEFINED
+                                },
+                                canvas,
+                            );
+                        }
+                    }
+                    if let Some(p) = &self.profile {
+                        p.mark(&self.device, cb, f, 2);
+                        p.mark(&self.device, cb, f, 3);
+                        p.mark(&self.device, cb, f, 4);
+                    }
+                    if redraw && !direct_encode {
+                        let (linear, view, _) = self.quality.as_ref().unwrap().pipeline.linear();
+                        self.draw_osd(cb, linear, view, overlay.is_some())?;
+                        self.quality.as_ref().unwrap().pipeline.record_encode(cb)?;
+                    }
+                    if let Some(p) = &self.profile {
+                        p.mark(&self.device, cb, f, 5);
+                    }
+                    self.blit_and_present_setup(cb, image, index, overlay.is_some())?;
+                    if let Some(p) = &self.profile {
+                        p.mark(&self.device, cb, f, 6);
+                    }
+                    self.device.end_command_buffer(cb)?;
+                    let mut waits = vec![
                         vk::SemaphoreSubmitInfo::default()
-                            .semaphore(src.ready.0)
-                            .value(src.ready.1)
-                            .stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER),
-                    );
+                            .semaphore(self.acquired[f])
+                            .stage_mask(vk::PipelineStageFlags2::TRANSFER),
+                    ];
+                    if redraw && let Frame::Gpu(src) = source {
+                        waits.push(
+                            vk::SemaphoreSubmitInfo::default()
+                                .semaphore(src.ready.0)
+                                .value(src.ready.1)
+                                .stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER),
+                        );
+                    }
+                    let signals = [vk::SemaphoreSubmitInfo::default()
+                        .semaphore(self.sc.render_done[index as usize])
+                        .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+                    let cbs = [vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
+                    self.reset_and_submit_slot(
+                        f,
+                        &[vk::SubmitInfo2::default()
+                            .wait_semaphore_infos(&waits)
+                            .signal_semaphore_infos(&signals)
+                            .command_buffer_infos(&cbs)],
+                    )?;
+                    if !self.paired_engaged() {
+                        self.submit_slice_checked();
+                    }
                 }
-                let signals = [vk::SemaphoreSubmitInfo::default()
-                    .semaphore(self.sc.render_done[index as usize])
-                    .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
-                let cbs = [vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
-                let lock = self
-                    .decode_context
-                    .as_ref()
-                    .map(|c| c.submit_lock.lock().unwrap_or_else(|p| p.into_inner()));
-                self.device.reset_fences(&[self.fences[f]])?;
-                self.device.queue_submit2(
-                    self.queue,
-                    &[vk::SubmitInfo2::default()
-                        .wait_semaphore_infos(&waits)
-                        .signal_semaphore_infos(&signals)
-                        .command_buffer_infos(&cbs)],
-                    self.fences[f],
-                )?;
-                drop(lock);
-                if !self.paired_engaged() {
-                    self.submit_slice_checked();
-                }
+                Ok(())
+            })();
+            if let Err(err) = submit_res {
+                self.recycle_acquired_semaphore(f);
+                return Err(err);
             }
+            self.overlay_dirty = false;
+            self.commit_subtitle_uploads();
             if redraw {
                 let q = self.quality.as_mut().unwrap();
                 q.last_source_ns = source_ns;
@@ -4792,7 +4777,6 @@ impl Gpu {
             return Ok(vec![]);
         }
         self.upload_osd(overlay)?;
-        self.overlay_dirty = false;
         let f = self.frame;
         if let Some(profile) = &mut self.profile {
             profile.collect(&self.device, f)?;
@@ -4810,141 +4794,143 @@ impl Gpu {
             (synth.alpha, synth.shift)
         };
         let mut synth_hold = None;
-        unsafe {
-            self.device
-                .reset_command_buffer(cb, vk::CommandBufferResetFlags::empty())?;
-            self.device.begin_command_buffer(
-                cb,
-                &vk::CommandBufferBeginInfo::default()
-                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
-            )?;
-            self.record_subtitle_uploads(cb);
-            if let Some(p) = &mut self.profile {
-                p.begin(
-                    &self.device,
+        let submit_res: Res<()> = (|| {
+            unsafe {
+                self.device
+                    .reset_command_buffer(cb, vk::CommandBufferResetFlags::empty())?;
+                self.device.begin_command_buffer(
                     cb,
-                    f,
-                    self.present_id + 1,
-                    fresh,
-                    true,
-                    need_encode,
-                );
-            }
-            if let Some(p) = &self.profile {
-                p.mark(&self.device, cb, f, 1);
-            }
-            if let Some(r) = &prepared_miss {
-                self.record_restore(cb, r)?;
-            }
-            if let Some(p) = &self.profile {
-                p.mark(&self.device, cb, f, 2);
-                p.mark(&self.device, cb, f, 3);
-            }
-            if need_encode {
-                let q = self.quality.as_ref().unwrap();
-                let (linear, view, canvas) = q.pipeline.linear();
-                let settings = q.pipeline.settings();
-                let view_a = q.saved[sa].canvas.as_ref().unwrap().view;
-                let view_b = q.saved[sb].canvas.as_ref().unwrap().view;
-                synth_hold = Some(
-                    motion
-                        .record_synth_canvas(
-                            cb,
-                            &synth.pair,
-                            &synth.raw_a,
-                            &synth.raw_b,
-                            &synth.pic_a,
-                            &synth.pic_b,
-                            rpv_vkvideo::CanvasTarget {
-                                a_view: view_a,
-                                b_view: view_b,
-                                dst_image: linear,
-                                dst_view: view,
-                                canvas,
-                                origin: settings.origin,
-                                output: settings.output,
-                                black_nits: settings.target.black_nits as f32,
-                                dst_fp16: q.pipeline.linear_format()
-                                    == vk::Format::R16G16B16A16_SFLOAT,
-                            },
-                            alpha,
-                            shift,
-                            synth.shift_at_a,
-                            synth.local,
-                        )
-                        .map_err(|e| format!("motion synth_canvas: {e}"))?,
-                );
-            }
-            if let Some(p) = &self.profile {
-                p.mark(&self.device, cb, f, 4);
-            }
-            if need_encode {
-                let q = self.quality.as_mut().unwrap();
-                let (linear, view, _) = q.pipeline.linear();
-                q.pipeline.record_dither_id(cb, synth.id)?;
-                self.draw_osd(cb, linear, view, overlay.is_some())?;
-                self.quality.as_ref().unwrap().pipeline.record_encode(cb)?;
-            }
-            if let Some(p) = &self.profile {
-                p.mark(&self.device, cb, f, 5);
-            }
-            self.blit_and_present_setup(cb, image, index, overlay.is_some())?;
-            if let Some(p) = &self.profile {
-                p.mark(&self.device, cb, f, 6);
-            }
-            self.device.end_command_buffer(cb)?;
-            let mut waits = vec![
-                vk::SemaphoreSubmitInfo::default()
-                    .semaphore(self.acquired[f])
-                    .stage_mask(vk::PipelineStageFlags2::TRANSFER),
-            ];
-            let mut push_ready = |sem: vk::Semaphore, val: u64| {
-                if let Some(existing) = waits.iter_mut().find(|w| w.semaphore == sem) {
-                    existing.value = existing.value.max(val);
-                } else {
-                    waits.push(
-                        vk::SemaphoreSubmitInfo::default()
-                            .semaphore(sem)
-                            .value(val)
-                            .stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER),
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )?;
+                self.record_subtitle_uploads(cb);
+                if let Some(p) = &mut self.profile {
+                    p.begin(
+                        &self.device,
+                        cb,
+                        f,
+                        self.present_id + 1,
+                        fresh,
+                        true,
+                        need_encode,
                     );
                 }
-            };
-            if let Some(g) = prepared_miss.as_ref().and_then(|r| r.wait.as_ref()) {
-                push_ready(g.ready.0, g.ready.1);
-            }
-            if need_encode {
-                for src in [&synth.raw_a, &synth.raw_b, &synth.pic_a, &synth.pic_b] {
-                    push_ready(src.ready.0, src.ready.1);
+                if let Some(p) = &self.profile {
+                    p.mark(&self.device, cb, f, 1);
                 }
-                if let Some((sem, val)) =
-                    synth_hold.as_ref().and_then(rpv_vkvideo::CanvasHold::wait)
-                {
-                    push_ready(sem, val);
+                if let Some(r) = &prepared_miss {
+                    self.record_restore(cb, r)?;
+                }
+                if let Some(p) = &self.profile {
+                    p.mark(&self.device, cb, f, 2);
+                    p.mark(&self.device, cb, f, 3);
+                }
+                if need_encode {
+                    let q = self.quality.as_ref().unwrap();
+                    let (linear, view, canvas) = q.pipeline.linear();
+                    let settings = q.pipeline.settings();
+                    let view_a = q.saved[sa].canvas.as_ref().unwrap().view;
+                    let view_b = q.saved[sb].canvas.as_ref().unwrap().view;
+                    synth_hold = Some(
+                        motion
+                            .record_synth_canvas(
+                                cb,
+                                &synth.pair,
+                                &synth.raw_a,
+                                &synth.raw_b,
+                                &synth.pic_a,
+                                &synth.pic_b,
+                                rpv_vkvideo::CanvasTarget {
+                                    a_view: view_a,
+                                    b_view: view_b,
+                                    dst_image: linear,
+                                    dst_view: view,
+                                    canvas,
+                                    origin: settings.origin,
+                                    output: settings.output,
+                                    black_nits: settings.target.black_nits as f32,
+                                    dst_fp16: q.pipeline.linear_format()
+                                        == vk::Format::R16G16B16A16_SFLOAT,
+                                },
+                                alpha,
+                                shift,
+                                synth.shift_at_a,
+                                synth.local,
+                            )
+                            .map_err(|e| format!("motion synth_canvas: {e}"))?,
+                    );
+                }
+                if let Some(p) = &self.profile {
+                    p.mark(&self.device, cb, f, 4);
+                }
+                if need_encode {
+                    let q = self.quality.as_mut().unwrap();
+                    let (linear, view, _) = q.pipeline.linear();
+                    q.pipeline.record_dither_id(cb, synth.id)?;
+                    self.draw_osd(cb, linear, view, overlay.is_some())?;
+                    self.quality.as_ref().unwrap().pipeline.record_encode(cb)?;
+                }
+                if let Some(p) = &self.profile {
+                    p.mark(&self.device, cb, f, 5);
+                }
+                self.blit_and_present_setup(cb, image, index, overlay.is_some())?;
+                if let Some(p) = &self.profile {
+                    p.mark(&self.device, cb, f, 6);
+                }
+                self.device.end_command_buffer(cb)?;
+                let mut waits = vec![
+                    vk::SemaphoreSubmitInfo::default()
+                        .semaphore(self.acquired[f])
+                        .stage_mask(vk::PipelineStageFlags2::TRANSFER),
+                ];
+                let mut push_ready = |sem: vk::Semaphore, val: u64| {
+                    if let Some(existing) = waits.iter_mut().find(|w| w.semaphore == sem) {
+                        existing.value = existing.value.max(val);
+                    } else {
+                        waits.push(
+                            vk::SemaphoreSubmitInfo::default()
+                                .semaphore(sem)
+                                .value(val)
+                                .stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER),
+                        );
+                    }
+                };
+                if let Some(g) = prepared_miss.as_ref().and_then(|r| r.wait.as_ref()) {
+                    push_ready(g.ready.0, g.ready.1);
+                }
+                if need_encode {
+                    for src in [&synth.raw_a, &synth.raw_b, &synth.pic_a, &synth.pic_b] {
+                        push_ready(src.ready.0, src.ready.1);
+                    }
+                    if let Some((sem, val)) =
+                        synth_hold.as_ref().and_then(rpv_vkvideo::CanvasHold::wait)
+                    {
+                        push_ready(sem, val);
+                    }
+                }
+                let signals = [vk::SemaphoreSubmitInfo::default()
+                    .semaphore(self.sc.render_done[index as usize])
+                    .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+                let cbs = [vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
+                self.reset_and_submit_slot(
+                    f,
+                    &[vk::SubmitInfo2::default()
+                        .wait_semaphore_infos(&waits)
+                        .signal_semaphore_infos(&signals)
+                        .command_buffer_infos(&cbs)],
+                )?;
+                if !self.paired_engaged() {
+                    self.submit_slice_checked();
                 }
             }
-            let signals = [vk::SemaphoreSubmitInfo::default()
-                .semaphore(self.sc.render_done[index as usize])
-                .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
-            let cbs = [vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
-            let lock = self
-                .decode_context
-                .as_ref()
-                .map(|c| c.submit_lock.lock().unwrap_or_else(|p| p.into_inner()));
-            self.device.reset_fences(&[self.fences[f]])?;
-            self.device.queue_submit2(
-                self.queue,
-                &[vk::SubmitInfo2::default()
-                    .wait_semaphore_infos(&waits)
-                    .signal_semaphore_infos(&signals)
-                    .command_buffer_infos(&cbs)],
-                self.fences[f],
-            )?;
-            drop(lock);
-            if !self.paired_engaged() {
-                self.submit_slice_checked();
-            }
+            Ok(())
+        })();
+        if let Err(err) = submit_res {
+            self.recycle_acquired_semaphore(f);
+            return Err(err);
         }
+        self.overlay_dirty = false;
+        self.commit_subtitle_uploads();
         if let Some(r) = prepared_miss {
             self.commit_restore(f, r, source_ns);
         }

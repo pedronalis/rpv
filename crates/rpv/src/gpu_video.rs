@@ -674,10 +674,7 @@ impl Gpu {
             return drawn;
         }
         let f = self.frame;
-        unsafe {
-            self.device
-                .wait_for_fences(&[self.fences[f]], true, u64::MAX)?;
-        }
+        self.wait_slot_fence(f)?;
         if let Some(v) = self.video.as_mut() {
             v.retained[f] = None;
         }
@@ -891,7 +888,6 @@ impl Gpu {
             }
         }
         self.upload_osd(overlay)?;
-        self.overlay_dirty = false;
         if let Some(profile) = &mut self.profile {
             profile.collect(&self.device, f)?;
         }
@@ -900,43 +896,152 @@ impl Gpu {
         let Some(index) = self.acquire_image(f)? else {
             return Ok(vec![]);
         };
-        let v = self.video.as_ref().unwrap();
         let cb = self.cmds[f];
         let e = self.sc.extent;
         let image = self.sc.images[index as usize];
-        unsafe {
-            self.device.reset_fences(&[self.fences[f]])?;
-            self.device
-                .reset_command_buffer(cb, vk::CommandBufferResetFlags::empty())?;
-            self.device.begin_command_buffer(
-                cb,
-                &vk::CommandBufferBeginInfo::default()
-                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
-            )?;
-            self.record_subtitle_uploads(cb);
-            if let Some(profile) = &mut self.profile {
-                // Its uploads wait at the stage the swapchain wait holds: no picture cost here.
-                profile.begin(
-                    &self.device,
+        let submit_res: Res<()> = (|| {
+            unsafe {
+                self.device
+                    .reset_command_buffer(cb, vk::CommandBufferResetFlags::empty())?;
+                self.device.begin_command_buffer(
                     cb,
-                    f,
-                    self.present_id + 1,
-                    upload,
-                    false,
-                    compose,
-                );
-            }
-            if let Some(u) = &cpu {
-                let p = v.upload.as_ref().unwrap();
-                for i in 0..3 {
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )?;
+                self.record_subtitle_uploads(cb);
+                if let Some(profile) = &mut self.profile {
+                    // Its uploads wait at the stage the swapchain wait holds: no picture cost here.
+                    profile.begin(
+                        &self.device,
+                        cb,
+                        f,
+                        self.present_id + 1,
+                        upload,
+                        false,
+                        compose,
+                    );
+                }
+                let v = self.video.as_ref().unwrap();
+                if let Some(u) = &cpu {
+                    let p = v.upload.as_ref().unwrap();
+                    for i in 0..3 {
+                        barrier(
+                            &self.device,
+                            cb,
+                            p.images[i],
+                            (
+                                vk::ImageLayout::UNDEFINED,
+                                vk::PipelineStageFlags2::COMPUTE_SHADER
+                                    | vk::PipelineStageFlags2::TRANSFER,
+                                vk::AccessFlags2::TRANSFER_WRITE,
+                            ),
+                            (
+                                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                                vk::PipelineStageFlags2::TRANSFER,
+                                vk::AccessFlags2::TRANSFER_WRITE,
+                            ),
+                        );
+                        let copy = [vk::BufferImageCopy::default()
+                            .buffer_offset(u.offsets[i])
+                            .image_subresource(
+                                vk::ImageSubresourceLayers::default()
+                                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                                    .layer_count(1),
+                            )
+                            .image_extent(vk::Extent3D {
+                                width: u.widths[i],
+                                height: u.heights[i],
+                                depth: 1,
+                            })];
+                        self.device.cmd_copy_buffer_to_image(
+                            cb,
+                            p.staging[f].handle,
+                            p.images[i],
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            &copy,
+                        );
+                        barrier(
+                            &self.device,
+                            cb,
+                            p.images[i],
+                            (
+                                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                                vk::PipelineStageFlags2::TRANSFER,
+                                vk::AccessFlags2::TRANSFER_WRITE,
+                            ),
+                            (
+                                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                                vk::AccessFlags2::SHADER_SAMPLED_READ,
+                            ),
+                        );
+                    }
+                }
+                if let Some(profile) = &self.profile {
+                    profile.mark(&self.device, cb, f, 1);
+                }
+                if upload {
+                    let before_compute = [vk::MemoryBarrier2::default()
+                        .src_stage_mask(
+                            vk::PipelineStageFlags2::COMPUTE_SHADER
+                                | vk::PipelineStageFlags2::TRANSFER,
+                        )
+                        .src_access_mask(
+                            vk::AccessFlags2::SHADER_STORAGE_WRITE
+                                | vk::AccessFlags2::TRANSFER_WRITE,
+                        )
+                        .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                        .dst_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)];
+                    self.device.cmd_pipeline_barrier2(
+                        cb,
+                        &vk::DependencyInfo::default().memory_barriers(&before_compute),
+                    );
+                    self.device
+                        .cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, v.pipeline);
+                    self.device.cmd_bind_descriptor_sets(
+                        cb,
+                        vk::PipelineBindPoint::COMPUTE,
+                        v.layout,
+                        0,
+                        &[v.sets[f]],
+                        &[],
+                    );
+                    self.device.cmd_push_constants(
+                        cb,
+                        v.layout,
+                        vk::ShaderStageFlags::COMPUTE,
+                        0,
+                        std::slice::from_raw_parts(params.as_ptr().cast::<u8>(), PARAMS * 4),
+                    );
+                    self.device
+                        .cmd_dispatch(cb, width.div_ceil(8), height.div_ceil(8), 1);
+                }
+                if let Some(profile) = &self.profile {
+                    profile.mark(&self.device, cb, f, 2);
+                }
+                let layers = vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                };
+                if upload {
+                    let memory = [vk::MemoryBarrier2::default()
+                        .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                        .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
+                        .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                        .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)];
+                    self.device.cmd_pipeline_barrier2(
+                        cb,
+                        &vk::DependencyInfo::default().memory_barriers(&memory),
+                    );
                     barrier(
                         &self.device,
                         cb,
-                        p.images[i],
+                        v.image,
                         (
                             vk::ImageLayout::UNDEFINED,
-                            vk::PipelineStageFlags2::COMPUTE_SHADER
-                                | vk::PipelineStageFlags2::TRANSFER,
+                            vk::PipelineStageFlags2::TRANSFER,
                             vk::AccessFlags2::TRANSFER_WRITE,
                         ),
                         (
@@ -946,105 +1051,140 @@ impl Gpu {
                         ),
                     );
                     let copy = [vk::BufferImageCopy::default()
-                        .buffer_offset(u.offsets[i])
-                        .image_subresource(
-                            vk::ImageSubresourceLayers::default()
-                                .aspect_mask(vk::ImageAspectFlags::COLOR)
-                                .layer_count(1),
-                        )
+                        .image_subresource(layers)
                         .image_extent(vk::Extent3D {
-                            width: u.widths[i],
-                            height: u.heights[i],
+                            width: disp_w,
+                            height: disp_h,
                             depth: 1,
                         })];
                     self.device.cmd_copy_buffer_to_image(
                         cb,
-                        p.staging[f].handle,
-                        p.images[i],
+                        v.output.handle,
+                        v.image,
                         vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                         &copy,
                     );
                     barrier(
                         &self.device,
                         cb,
-                        p.images[i],
+                        v.image,
                         (
                             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                             vk::PipelineStageFlags2::TRANSFER,
                             vk::AccessFlags2::TRANSFER_WRITE,
                         ),
                         (
-                            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                            vk::PipelineStageFlags2::COMPUTE_SHADER,
-                            vk::AccessFlags2::SHADER_SAMPLED_READ,
+                            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                            vk::PipelineStageFlags2::TRANSFER,
+                            vk::AccessFlags2::TRANSFER_READ,
                         ),
                     );
                 }
-            }
-            if let Some(profile) = &self.profile {
-                profile.mark(&self.device, cb, f, 1);
-            }
-            if upload {
-                let before_compute = [vk::MemoryBarrier2::default()
-                    .src_stage_mask(
-                        vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::TRANSFER,
-                    )
-                    .src_access_mask(
-                        vk::AccessFlags2::SHADER_STORAGE_WRITE | vk::AccessFlags2::TRANSFER_WRITE,
-                    )
-                    .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
-                    .dst_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)];
-                self.device.cmd_pipeline_barrier2(
-                    cb,
-                    &vk::DependencyInfo::default().memory_barriers(&before_compute),
-                );
-                self.device
-                    .cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, v.pipeline);
-                self.device.cmd_bind_descriptor_sets(
-                    cb,
-                    vk::PipelineBindPoint::COMPUTE,
-                    v.layout,
-                    0,
-                    &[v.sets[f]],
-                    &[],
-                );
-                self.device.cmd_push_constants(
-                    cb,
-                    v.layout,
-                    vk::ShaderStageFlags::COMPUTE,
-                    0,
-                    std::slice::from_raw_parts(params.as_ptr().cast::<u8>(), PARAMS * 4),
-                );
-                self.device
-                    .cmd_dispatch(cb, width.div_ceil(8), height.div_ceil(8), 1);
-            }
-            if let Some(profile) = &self.profile {
-                profile.mark(&self.device, cb, f, 2);
-            }
-            let layers = vk::ImageSubresourceLayers {
-                aspect_mask: vk::ImageAspectFlags::COLOR,
-                mip_level: 0,
-                base_array_layer: 0,
-                layer_count: 1,
-            };
-            if upload {
-                let memory = [vk::MemoryBarrier2::default()
-                    .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
-                    .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
-                    .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
-                    .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)];
-                self.device.cmd_pipeline_barrier2(
-                    cb,
-                    &vk::DependencyInfo::default().memory_barriers(&memory),
-                );
+                if let Some(profile) = &self.profile {
+                    profile.mark(&self.device, cb, f, 3);
+                }
+                let cached = v.composition.as_ref().unwrap();
+                if compose {
+                    barrier(
+                        &self.device,
+                        cb,
+                        cached.image,
+                        (
+                            vk::ImageLayout::UNDEFINED,
+                            vk::PipelineStageFlags2::TRANSFER
+                                | vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                            vk::AccessFlags2::TRANSFER_WRITE
+                                | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                        ),
+                        (
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            vk::PipelineStageFlags2::TRANSFER,
+                            vk::AccessFlags2::TRANSFER_WRITE,
+                        ),
+                    );
+                    self.device.cmd_clear_color_image(
+                        cb,
+                        cached.image,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        &vk::ClearColorValue {
+                            float32: [0.0, 0.0, 0.0, 1.0],
+                        },
+                        &[COLOR_RANGE],
+                    );
+                    let memory = [vk::MemoryBarrier2::default()
+                        .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                        .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                        .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                        .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)];
+                    self.device.cmd_pipeline_barrier2(
+                        cb,
+                        &vk::DependencyInfo::default().memory_barriers(&memory),
+                    );
+                    // Source holds the rotated pixels; only the destination takes the display shape.
+                    let [x, y, w, h] =
+                        rpv::display_shape::rect([e.width, e.height], [disp_w, disp_h], shape);
+                    // The camera lock moves the picture by a fraction of a pixel: drawn at the
+                    // rectangle by the same bilinear filter, then blitted 1:1.
+                    let (source, size, filter) = match (self.lock_shift, cached.shifted.as_ref()) {
+                        (Some(shift), Some(moved)) => {
+                            let mut words = params;
+                            words[12..].copy_from_slice(&[
+                                w as u32,
+                                h as u32,
+                                (-shift[0]).to_bits(),
+                                (-shift[1]).to_bits(),
+                            ]);
+                            self.draw_shifted(cb, v, f, moved, &words);
+                            (moved.image, [w, h], vk::Filter::NEAREST)
+                        }
+                        _ => (v.image, [disp_w as i32, disp_h as i32], vk::Filter::LINEAR),
+                    };
+                    let blit = [vk::ImageBlit::default()
+                        .src_subresource(layers)
+                        .src_offsets([
+                            vk::Offset3D::default(),
+                            vk::Offset3D {
+                                x: size[0],
+                                y: size[1],
+                                z: 1,
+                            },
+                        ])
+                        .dst_subresource(layers)
+                        .dst_offsets([
+                            vk::Offset3D { x, y, z: 0 },
+                            vk::Offset3D {
+                                x: x + w,
+                                y: y + h,
+                                z: 1,
+                            },
+                        ])];
+                    self.device.cmd_blit_image(
+                        cb,
+                        source,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        cached.image,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        &blit,
+                        filter,
+                    );
+                }
+                if let Some(profile) = &self.profile {
+                    profile.mark(&self.device, cb, f, 4);
+                }
+                if compose {
+                    self.draw_osd(cb, cached.image, cached.view, overlay.is_some())?;
+                }
+                if let Some(profile) = &self.profile {
+                    profile.mark(&self.device, cb, f, 5);
+                }
                 barrier(
                     &self.device,
                     cb,
-                    v.image,
+                    image,
                     (
                         vk::ImageLayout::UNDEFINED,
                         vk::PipelineStageFlags2::TRANSFER,
-                        vk::AccessFlags2::TRANSFER_WRITE,
+                        vk::AccessFlags2::NONE,
                     ),
                     (
                         vk::ImageLayout::TRANSFER_DST_OPTIMAL,
@@ -1052,212 +1192,74 @@ impl Gpu {
                         vk::AccessFlags2::TRANSFER_WRITE,
                     ),
                 );
-                let copy = [vk::BufferImageCopy::default()
-                    .image_subresource(layers)
-                    .image_extent(vk::Extent3D {
-                        width: disp_w,
-                        height: disp_h,
+                let copy = [vk::ImageCopy::default()
+                    .src_subresource(layers)
+                    .dst_subresource(layers)
+                    .extent(vk::Extent3D {
+                        width: e.width,
+                        height: e.height,
                         depth: 1,
                     })];
-                self.device.cmd_copy_buffer_to_image(
+                self.device.cmd_copy_image(
                     cb,
-                    v.output.handle,
-                    v.image,
+                    cached.image,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    image,
                     vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                     &copy,
                 );
                 barrier(
                     &self.device,
                     cb,
-                    v.image,
+                    image,
                     (
                         vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                         vk::PipelineStageFlags2::TRANSFER,
                         vk::AccessFlags2::TRANSFER_WRITE,
                     ),
                     (
-                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                        vk::PipelineStageFlags2::TRANSFER,
-                        vk::AccessFlags2::TRANSFER_READ,
+                        vk::ImageLayout::PRESENT_SRC_KHR,
+                        vk::PipelineStageFlags2::NONE,
+                        vk::AccessFlags2::NONE,
                     ),
                 );
-            }
-            if let Some(profile) = &self.profile {
-                profile.mark(&self.device, cb, f, 3);
-            }
-            let cached = v.composition.as_ref().unwrap();
-            if compose {
-                barrier(
-                    &self.device,
-                    cb,
-                    cached.image,
-                    (
-                        vk::ImageLayout::UNDEFINED,
-                        vk::PipelineStageFlags2::TRANSFER
-                            | vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-                        vk::AccessFlags2::TRANSFER_WRITE | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-                    ),
-                    (
-                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                        vk::PipelineStageFlags2::TRANSFER,
-                        vk::AccessFlags2::TRANSFER_WRITE,
-                    ),
-                );
-                self.device.cmd_clear_color_image(
-                    cb,
-                    cached.image,
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    &vk::ClearColorValue {
-                        float32: [0.0, 0.0, 0.0, 1.0],
-                    },
-                    &[COLOR_RANGE],
-                );
-                let memory = [vk::MemoryBarrier2::default()
-                    .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
-                    .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-                    .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
-                    .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)];
-                self.device.cmd_pipeline_barrier2(
-                    cb,
-                    &vk::DependencyInfo::default().memory_barriers(&memory),
-                );
-                // Source holds the rotated pixels; only the destination takes the display shape.
-                let [x, y, w, h] =
-                    rpv::display_shape::rect([e.width, e.height], [disp_w, disp_h], shape);
-                // The camera lock moves the picture by a fraction of a pixel: drawn at the
-                // rectangle by the same bilinear filter, then blitted 1:1.
-                let (source, size, filter) = match (self.lock_shift, cached.shifted.as_ref()) {
-                    (Some(shift), Some(moved)) => {
-                        let mut words = params;
-                        words[12..].copy_from_slice(&[
-                            w as u32,
-                            h as u32,
-                            (-shift[0]).to_bits(),
-                            (-shift[1]).to_bits(),
-                        ]);
-                        self.draw_shifted(cb, v, f, moved, &words);
-                        (moved.image, [w, h], vk::Filter::NEAREST)
-                    }
-                    _ => (v.image, [disp_w as i32, disp_h as i32], vk::Filter::LINEAR),
-                };
-                let blit = [vk::ImageBlit::default()
-                    .src_subresource(layers)
-                    .src_offsets([
-                        vk::Offset3D::default(),
-                        vk::Offset3D {
-                            x: size[0],
-                            y: size[1],
-                            z: 1,
-                        },
-                    ])
-                    .dst_subresource(layers)
-                    .dst_offsets([
-                        vk::Offset3D { x, y, z: 0 },
-                        vk::Offset3D {
-                            x: x + w,
-                            y: y + h,
-                            z: 1,
-                        },
-                    ])];
-                self.device.cmd_blit_image(
-                    cb,
-                    source,
-                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    cached.image,
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    &blit,
-                    filter,
-                );
-            }
-            if let Some(profile) = &self.profile {
-                profile.mark(&self.device, cb, f, 4);
-            }
-            if compose {
-                self.draw_osd(cb, cached.image, cached.view, overlay.is_some())?;
-            }
-            if let Some(profile) = &self.profile {
-                profile.mark(&self.device, cb, f, 5);
-            }
-            barrier(
-                &self.device,
-                cb,
-                image,
-                (
-                    vk::ImageLayout::UNDEFINED,
-                    vk::PipelineStageFlags2::TRANSFER,
-                    vk::AccessFlags2::NONE,
-                ),
-                (
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    vk::PipelineStageFlags2::TRANSFER,
-                    vk::AccessFlags2::TRANSFER_WRITE,
-                ),
-            );
-            let copy = [vk::ImageCopy::default()
-                .src_subresource(layers)
-                .dst_subresource(layers)
-                .extent(vk::Extent3D {
-                    width: e.width,
-                    height: e.height,
-                    depth: 1,
-                })];
-            self.device.cmd_copy_image(
-                cb,
-                cached.image,
-                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                image,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                &copy,
-            );
-            barrier(
-                &self.device,
-                cb,
-                image,
-                (
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    vk::PipelineStageFlags2::TRANSFER,
-                    vk::AccessFlags2::TRANSFER_WRITE,
-                ),
-                (
-                    vk::ImageLayout::PRESENT_SRC_KHR,
-                    vk::PipelineStageFlags2::NONE,
-                    vk::AccessFlags2::NONE,
-                ),
-            );
-            if let Some(profile) = &self.profile {
-                profile.mark(&self.device, cb, f, 6);
-            }
-            self.device.end_command_buffer(cb)?;
-            let mut waits = vec![
-                vk::SemaphoreSubmitInfo::default()
-                    .semaphore(self.acquired[f])
-                    .stage_mask(vk::PipelineStageFlags2::TRANSFER),
-            ];
-            if upload && let Frame::Gpu(frame) = frame {
-                waits.push(
+                if let Some(profile) = &self.profile {
+                    profile.mark(&self.device, cb, f, 6);
+                }
+                self.device.end_command_buffer(cb)?;
+                let mut waits = vec![
                     vk::SemaphoreSubmitInfo::default()
-                        .semaphore(frame.ready.0)
-                        .value(frame.ready.1)
-                        .stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER),
-                );
+                        .semaphore(self.acquired[f])
+                        .stage_mask(vk::PipelineStageFlags2::TRANSFER),
+                ];
+                if upload && let Frame::Gpu(frame) = frame {
+                    waits.push(
+                        vk::SemaphoreSubmitInfo::default()
+                            .semaphore(frame.ready.0)
+                            .value(frame.ready.1)
+                            .stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER),
+                    );
+                }
+                let signals = [vk::SemaphoreSubmitInfo::default()
+                    .semaphore(self.sc.render_done[index as usize])
+                    .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+                let cbs = [vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
+                self.reset_and_submit_slot(
+                    f,
+                    &[vk::SubmitInfo2::default()
+                        .wait_semaphore_infos(&waits)
+                        .signal_semaphore_infos(&signals)
+                        .command_buffer_infos(&cbs)],
+                )?;
             }
-            let signals = [vk::SemaphoreSubmitInfo::default()
-                .semaphore(self.sc.render_done[index as usize])
-                .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
-            let cbs = [vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
-            let _lock = self
-                .decode_context
-                .as_ref()
-                .map(|c| c.submit_lock.lock().unwrap_or_else(|e| e.into_inner()));
-            self.device.queue_submit2(
-                self.queue,
-                &[vk::SubmitInfo2::default()
-                    .wait_semaphore_infos(&waits)
-                    .signal_semaphore_infos(&signals)
-                    .command_buffer_infos(&cbs)],
-                self.fences[f],
-            )?;
+            Ok(())
+        })();
+        if let Err(err) = submit_res {
+            self.recycle_acquired_semaphore(f);
+            return Err(err);
         }
+        self.overlay_dirty = false;
+        self.commit_subtitle_uploads();
         let c = self.video.as_mut().unwrap().composition.as_mut().unwrap();
         c.visible = Some(overlay.is_some());
         c.shift = self.lock_shift;
@@ -1405,7 +1407,7 @@ impl Gpu {
         source_image: Option<(vk::Image, [u32; 2])>,
     ) -> Res<Vec<u8>> {
         unsafe {
-            self.device.wait_for_fences(&self.fences, true, u64::MAX)?;
+            self.wait_all_fences()?;
             // Readback serves --dump-frame and the start screen's frame of a file left; normal
             // rendering never crosses host RGB memory.
             let readback = self.buffer(size, vk::BufferUsageFlags::TRANSFER_DST)?;
@@ -1455,23 +1457,14 @@ impl Gpu {
                     .dst_access_mask(vk::AccessFlags2::HOST_READ)]),
                 );
                 self.device.end_command_buffer(cb)?;
-                self.device.reset_fences(&[self.fences[0]])?;
-                {
-                    let _lock = self
-                        .decode_context
-                        .as_ref()
-                        .map(|c| c.submit_lock.lock().unwrap_or_else(|e| e.into_inner()));
-                    self.device.queue_submit2(
-                        self.queue,
-                        &[vk::SubmitInfo2::default().command_buffer_infos(&[
-                            vk::CommandBufferSubmitInfo::default().command_buffer(cb),
-                        ])],
-                        self.fences[0],
-                    )?;
-                }
+                self.reset_and_submit_slot(
+                    0,
+                    &[vk::SubmitInfo2::default().command_buffer_infos(&[
+                        vk::CommandBufferSubmitInfo::default().command_buffer(cb),
+                    ])],
+                )?;
                 submitted = true;
-                self.device
-                    .wait_for_fences(&[self.fences[0]], true, u64::MAX)?;
+                self.wait_slot_fence(0)?;
                 submitted = false;
                 let mapped = self.device.map_memory(
                     readback.memory,

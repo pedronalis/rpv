@@ -478,6 +478,8 @@ struct App {
     proof_dump: Option<ProofDump>,
     /// Background GitHub Releases update checker and downloader.
     updater: rpv::update::Updater,
+    /// Newly replaced AppImage to spawn only after position, HDR and Vulkan teardown complete.
+    relaunch_on_exit: Option<std::path::PathBuf>,
 }
 
 /// The start screen: the files left unfinished, newest first. Their episode totals and
@@ -1968,7 +1970,11 @@ impl App {
     /// of the image pipeline, which needs a new device.
     fn reopen(&mut self, new_gpu: bool, at: (std::path::PathBuf, Start)) -> Result<(), String> {
         if new_gpu {
-            // The decoder and the motion engine hold the old device; they go first.
+            // Drain any in-flight presentation command buffers before dropping the decoder and
+            // motion engine (which share the old Vulkan device).
+            if let Some(gpu) = &self.gpu {
+                let _ = gpu.wait_idle();
+            }
             self.close_media();
             self.interp.release();
             if let Some(gpu) = &mut self.gpu {
@@ -4764,19 +4770,11 @@ impl ApplicationHandler for App {
                     self.woken = true;
                 }
                 rpv::update::Event::ReadyToRelaunch(path) => {
-                    if self.opts.ui_test.is_none() && self.home.is_none() {
-                        self.save_position();
-                    }
-                    if let Err(e) = rpv::update::relaunch_appimage(&path) {
-                        eprintln!("rpv: update relaunch: {e}");
-                    }
+                    self.relaunch_on_exit = Some(path);
                     el.exit();
                     return;
                 }
                 rpv::update::Event::ReadyToExit => {
-                    if self.opts.ui_test.is_none() && self.home.is_none() {
-                        self.save_position();
-                    }
                     el.exit();
                     return;
                 }
@@ -4794,6 +4792,9 @@ impl ApplicationHandler for App {
             || self.ui.next.is_some()
             || (self.playback.is_some() && !self.subtitle_ready)
             || self.gpu.as_ref().is_some_and(|g| !g.neural_idle())
+            || self.hover_scan.is_some()
+            || self.font_scan.is_some()
+            || self.picker.is_some()
             || (!self.ui.update_dismissed && self.ui.update_toast_until.is_some_and(|t| now < t));
         if should_sleep_idle(
             self.is_minimized(),
@@ -5062,6 +5063,7 @@ fn main() -> ExitCode {
         asked_redraw: false,
         proof_dump: ProofDump::from_env(),
         updater: rpv::update::Updater::new(),
+        relaunch_on_exit: None,
     };
     if !app.opts.automated() {
         rpv::update::cleanup_stale_temp();
@@ -5124,8 +5126,14 @@ fn main() -> ExitCode {
         app.error
             .get_or_insert_with(|| format!("HDR restoration failed: {e}"));
     }
+    app.playback = None;
     app.gpu = None; // drain the GPU before the window goes away
     let flushed = app.log.as_mut().map_or(Ok(()), |l| l.flush());
+    if let Some(path) = app.relaunch_on_exit.take()
+        && let Err(e) = rpv::update::relaunch_appimage(&path)
+    {
+        eprintln!("rpv: update relaunch: {e}");
+    }
     match (result, app.error, flushed) {
         (Err(e), _, _) | (_, Some(e), _) => {
             eprintln!("rpv: {e}");

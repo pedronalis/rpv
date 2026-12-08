@@ -9,7 +9,8 @@ pub fn qpc_to_ns(count: i64, freq: i64) -> u64 {
     if count <= 0 || freq <= 0 {
         return 0;
     }
-    ((count as u128).saturating_mul(1_000_000_000) / (freq as u128)) as u64
+    let val = (count as u128).saturating_mul(1_000_000_000) / (freq as u128);
+    u64::try_from(val).unwrap_or(u64::MAX)
 }
 
 /// Converts nanoseconds into Windows `QueryPerformanceCounter` ticks using `u128` arithmetic.
@@ -17,7 +18,8 @@ pub fn ns_to_qpc(ns: u64, freq: i64) -> u64 {
     if freq <= 0 {
         return 0;
     }
-    ((ns as u128).saturating_mul(freq as u128) / 1_000_000_000) as u64
+    let val = (ns as u128).saturating_mul(freq as u128) / 1_000_000_000;
+    u64::try_from(val).unwrap_or(u64::MAX)
 }
 
 #[cfg(windows)]
