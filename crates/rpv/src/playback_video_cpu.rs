@@ -23,6 +23,11 @@ impl Native for rpv_av1sw::Decoder {
     fn finish(&mut self) -> Result<()> {
         self.drain()
     }
+    /// Up to `threads` reconstruction jobs run concurrently before the oldest is joined;
+    /// surfacing a worker error can lag by at most `threads + 1` packets.
+    fn error_delay(&self) -> usize {
+        self.threads() + 1
+    }
 }
 impl Native for rpv_h264sw::Decoder {
     /// Reports every error still pending from the frame threads at once.

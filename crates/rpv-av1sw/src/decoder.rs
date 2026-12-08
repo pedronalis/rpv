@@ -26,9 +26,9 @@ struct Pending {
     hdr: rpv_core::hdr::HdrState,
 }
 
-/// A frame reconstructed on its own thread.
+/// A frame reconstructed on a persistent pool worker.
 struct Job {
-    handle: std::thread::JoinHandle<Result<()>>,
+    handle: rpv_core::pool::TaskHandle<Result<()>>,
 }
 
 /// Marks the frame failed unless reconstruction completes, so that frames
@@ -58,6 +58,7 @@ pub struct Decoder {
     pending: VecDeque<Pending>,
     jobs: VecDeque<Job>,
     threads: usize,
+    pool: Option<rpv_core::pool::WorkerPool>,
 }
 
 impl Decoder {
@@ -70,34 +71,45 @@ impl Decoder {
             pending: VecDeque::new(),
             jobs: VecDeque::new(),
             threads: 1,
+            pool: None,
         })
     }
 
     /// Worker threads: 1 decodes each frame completely inside `send`; with
     /// more, the tile pass stays on the caller's thread and up to `threads`
     /// frames are reconstructed concurrently, each waiting on the published
-    /// rows of its references. 0 selects the available parallelism. The
-    /// output is identical for every count.
+    /// rows of its references. 0 selects the available parallelism (capped at 8).
+    /// The output is identical for every count.
     pub fn set_threads(&mut self, threads: usize) {
-        self.threads = if threads == 0 {
-            std::thread::available_parallelism().map_or(1, |n| n.get())
+        let target = if threads == 0 {
+            std::thread::available_parallelism()
+                .map_or(1, |n| n.get())
+                .clamp(1, rpv_core::pool::MAX_WORKERS)
         } else {
-            threads
+            threads.clamp(1, rpv_core::pool::MAX_WORKERS)
         };
+        if target <= 1 {
+            let _ = self.join_jobs(true);
+            self.pool = None;
+        } else if let Some(pool) = &mut self.pool {
+            let _ = pool.resize(target);
+        }
+        self.threads = target;
     }
 
     pub fn threads(&self) -> usize {
         self.threads
     }
 
-    /// Joins the oldest reconstruction job, surfacing its error or panic.
+    /// Joins the oldest reconstruction job, converting any worker panic into `Error::Invalid`
+    /// rather than unwinding across the decoder boundary.
     fn join_oldest(&mut self) -> Result<()> {
         let Some(job) = self.jobs.pop_front() else {
             return Ok(());
         };
         match job.handle.join() {
             Ok(r) => r,
-            Err(panic) => std::panic::resume_unwind(panic),
+            Err(panic_msg) => Err(Error::Invalid(format!("AV1 worker failed: {panic_msg}"))),
         }
     }
 
@@ -280,10 +292,21 @@ impl Decoder {
         while self.jobs.len() >= self.threads {
             self.join_oldest()?;
         }
-        let handle = std::thread::Builder::new()
-            .name("rpv-av1sw".into())
-            .spawn(move || reconstruct(fd, ops, refs, &frame))
-            .map_err(|e| Error::Invalid(format!("AV1 worker thread: {e}")))?;
+        if self.pool.is_none() {
+            let pool = rpv_core::pool::WorkerPool::new("rpv-av1sw", self.threads)
+                .map_err(|e| Error::Invalid(format!("AV1 worker pool: {e}")))?;
+            self.pool = Some(pool);
+        } else if let Some(pool) = &mut self.pool
+            && pool.len() != self.threads
+        {
+            pool.resize(self.threads)
+                .map_err(|e| Error::Invalid(format!("AV1 worker pool: {e}")))?;
+        }
+        let handle = self
+            .pool
+            .as_ref()
+            .unwrap()
+            .submit(move || reconstruct(fd, ops, refs, &frame));
         self.jobs.push_back(Job { handle });
         Ok(())
     }

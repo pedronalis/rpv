@@ -29,11 +29,16 @@ pub struct Decoder {
     last_frame: Option<Arc<Frame>>,
     // Section 7.3.4: the segmentation map only advances on frames where
     // segmentation is enabled; otherwise the previous map stays current.
-    last_segmap: Option<(usize, usize, Vec<u8>)>,
+    last_segmap: Option<(usize, usize, Arc<Vec<u8>>)>,
     last_key: bool,
     /// Worker count for independent tile columns; output is identical for any
     /// value.
     threads: usize,
+    /// Persistent pool for tile column workers and row-pipeline filter task.
+    tile_pool: Option<rpv_core::pool::WorkerPool>,
+    /// Separate persistent pool for plane-parallel loop filtering so nested
+    /// work never shares threads with the tile/filter pool.
+    lf_pool: Option<Arc<rpv_core::pool::WorkerPool>>,
     out: VecDeque<VideoFrame>,
     /// Frames whose last `Arc` was dropped. Their buffers are reused as-is;
     /// reconstruction overwrites every sample it later reads.
@@ -59,6 +64,8 @@ impl Decoder {
             last_segmap: None,
             last_key: false,
             threads: 1,
+            tile_pool: None,
+            lf_pool: None,
             out: VecDeque::new(),
             frame_pool: Vec::new(),
             part_pool: Vec::new(),
@@ -103,9 +110,32 @@ impl Decoder {
     }
 
     /// Sets the number of workers used for independent tile columns. Zero is
-    /// treated as one.
+    /// treated as one; values above `MAX_WORKERS` are clamped.
     pub fn set_threads(&mut self, threads: usize) {
-        self.threads = threads.max(1);
+        self.threads = threads.clamp(1, rpv_core::pool::MAX_WORKERS);
+        if self.threads == 1 {
+            self.tile_pool = None;
+            self.lf_pool = None;
+        }
+    }
+
+    fn ensure_pools(&mut self, tile_workers: usize, need_lf: bool) -> Result<()> {
+        if tile_workers > 0 {
+            match &mut self.tile_pool {
+                Some(pool) if pool.len() < tile_workers => {
+                    pool.resize(tile_workers)?;
+                }
+                Some(_) => {}
+                None => {
+                    self.tile_pool =
+                        Some(rpv_core::pool::WorkerPool::new("vp9-tile", tile_workers)?);
+                }
+            }
+        }
+        if need_lf && self.lf_pool.is_none() {
+            self.lf_pool = Some(Arc::new(rpv_core::pool::WorkerPool::new("vp9-lf", 2)?));
+        }
+        Ok(())
     }
 
     pub fn threads(&self) -> usize {
@@ -155,6 +185,24 @@ impl Decoder {
             return Err(Error::Unsupported(
                 "VP9 working picture exceeds allocation budget".into(),
             ));
+        }
+        let tile_cols = 1usize << h.data.tile_cols_log2;
+        let tile_rows = 1usize << h.data.tile_rows_log2;
+        let threads = if tile_cols > 1 && tile_rows == 1 {
+            self.threads
+                .min(tile_cols)
+                .min(rpv_core::pool::MAX_WORKERS - 1)
+        } else {
+            1
+        };
+        let chunk = tile_cols.div_ceil(threads);
+        let workers = tile_cols.div_ceil(chunk);
+        if threads > 1 {
+            self.ensure_pools(workers + 1, true)?;
+        } else if tile_rows > 1 && self.threads > 1 {
+            self.ensure_pools(0, true)?;
+        } else if self.threads > 1 {
+            self.ensure_pools(1, true)?;
         }
         let keyframe = h.data.frame_type == 0;
         let intra = keyframe || h.data.flags.intra_only() != 0;
@@ -305,17 +353,8 @@ impl Decoder {
         let refs = self.frames.clone();
         let prev = self.last_frame.clone();
         let mut counts = Counts::default();
-        let tile_cols = 1usize << h.data.tile_cols_log2;
-        let tile_rows = 1usize << h.data.tile_rows_log2;
         let mi_cols = frame.mi_cols;
         let mi_rows = frame.mi_rows;
-        let threads = if tile_cols > 1 && tile_rows == 1 {
-            self.threads.min(tile_cols)
-        } else {
-            1
-        };
-        let chunk = tile_cols.div_ceil(threads);
-        let workers = tile_cols.div_ceil(chunk);
         let mut parts: Vec<Frame> = if threads > 1 {
             (0..workers)
                 .map(|_| self.take_part(width, height, depth, ss_x, ss_y))
@@ -328,18 +367,19 @@ impl Decoder {
         } else {
             None
         };
-        let segmap = self
+        let segmap_arc = self
             .last_segmap
             .as_ref()
             .filter(|(cols, rows, _)| *cols == mi_cols && *rows == mi_rows)
-            .map(|(_, _, map)| map.as_slice());
+            .map(|(_, _, map)| Arc::clone(map));
+        let segmap = segmap_arc.as_deref().map(Vec::as_slice);
         if threads > 1 {
             // Row pipeline over tile columns: every worker reconstructs one
-            // superblock row of its stripe and the filter thread stitches and
+            // superblock row of its stripe and the filter task stitches and
             // filters the row while the workers advance to the next one.
             let sb_rows = mi_rows.div_ceil(8);
             frame.shadow_valid = false;
-            let bitstream = pic.bitstream.as_slice();
+            let shared_bitstream: Arc<[u8]> = Arc::from(pic.bitstream.as_slice());
             let offsets = &pic.offsets;
             let sizes = &pic.sizes;
             let log2 = h.data.tile_cols_log2;
@@ -354,150 +394,172 @@ impl Decoder {
                 back_txs.push(tx);
                 back_rxs.push(Some(rx));
             }
-            let frame_ref = &mut frame;
-            let cfg_ref = &cfg;
-            let mut failure: Option<Error> = None;
-            std::thread::scope(|scope| -> Result<()> {
-                let filter =
-                    std::thread::Builder::new().spawn_scoped(scope, move || -> Result<()> {
-                        while let Ok((row, stripes)) = row_rx.recv() {
-                            for (w, s) in stripes {
-                                frame_ref.merge_stripe(&s);
-                                let _ = back_txs[w].send(s);
+            let shared_cfg = Arc::new(cfg.clone());
+            let shared_probs = Arc::new(probs.clone());
+            let shared_refs = Arc::new(refs);
+            let tile_pool = self.tile_pool.as_ref().expect("VP9 tile pool");
+            let lf_pool = self.lf_pool.clone();
+            let filter_cfg = Arc::clone(&shared_cfg);
+            let filter = tile_pool.submit(move || -> Result<Frame> {
+                while let Ok((row, stripes)) = row_rx.recv() {
+                    for (w, s) in stripes {
+                        frame.merge_stripe(&s);
+                        let _ = back_txs[w].send(s);
+                    }
+                    loopfilter::apply_row(&mut frame, &filter_cfg, row, lf_pool.as_deref())?;
+                }
+                Ok(frame)
+            });
+            let mut handles = Vec::with_capacity(workers);
+            for w in 0..workers {
+                let tc0 = w * chunk;
+                let tc1 = (tc0 + chunk).min(tile_cols);
+                let col_start = tile_offset(tc0, mi_cols, log2);
+                let col_end = tile_offset(tc1, mi_cols, log2);
+                let tile_spans: Vec<(usize, usize)> = (tc0..tc1)
+                    .map(|tc| (offsets[tc] as usize, sizes[tc] as usize))
+                    .collect();
+                let stripe_tx = stripe_tx.clone();
+                let back_rx = back_rxs[w].take().expect("VP9 stripe channel");
+                let mut part = parts.pop().expect("VP9 tile part frame");
+                let w_cfg = Arc::clone(&shared_cfg);
+                let w_probs = Arc::clone(&shared_probs);
+                let w_refs = Arc::clone(&shared_refs);
+                let w_prev = prev.clone();
+                let w_segmap = segmap_arc.clone();
+                let w_bitstream = Arc::clone(&shared_bitstream);
+                handles.push(tile_pool.submit(move || -> Result<(Frame, Counts)> {
+                    let mut part_counts = Counts::default();
+                    let miw = col_end - col_start;
+                    let wpx = miw * 8;
+                    let uw = wpx >> ss_x;
+                    let mut bufs = [
+                        Some(crate::frame::Stripe::new(wpx, uw, miw)),
+                        Some(crate::frame::Stripe::new(wpx, uw, miw)),
+                    ];
+                    let result = (|| -> Result<()> {
+                        let mut decs = Vec::with_capacity(tile_spans.len());
+                        for &(off, size) in &tile_spans {
+                            if off + size > w_bitstream.len() {
+                                return Err(Error::Invalid("VP9 tile outside frame".into()));
                             }
-                            loopfilter::apply_row(frame_ref, cfg_ref, row)?;
+                            let mut d = RangeDecoder::new(&w_bitstream[off..off + size])?;
+                            if d.bit(128) {
+                                return Err(Error::Invalid("VP9 tile marker".into()));
+                            }
+                            decs.push(d);
+                        }
+                        {
+                            let mut state = TileState::new(&w_cfg, &part);
+                            let mut tile = Tile::new(
+                                &w_cfg,
+                                &w_probs,
+                                &mut part_counts,
+                                &mut part,
+                                &w_refs,
+                                w_prev.as_deref(),
+                                w_segmap.as_deref().map(Vec::as_slice),
+                                &mut state,
+                            );
+                            for row in 0..sb_rows {
+                                let slot = row % 2;
+                                if row >= 2 {
+                                    match back_rx.recv() {
+                                        Ok(s) => bufs[slot] = Some(s),
+                                        Err(_) => return Ok(()),
+                                    }
+                                }
+                                for (j, tc) in (tc0..tc1).enumerate() {
+                                    let cs = tile_offset(tc, mi_cols, log2);
+                                    let ce = tile_offset(tc + 1, mi_cols, log2);
+                                    tile.decode_row(&mut decs[j], row * 8, cs, ce)?;
+                                }
+                                tile.save_shadow(row);
+                                let mut buf = bufs[slot].take().expect("VP9 stripe buffer");
+                                tile.copy_stripe(&mut buf, row, col_start, col_end);
+                                if stripe_tx.send(RowMsg::Row(w, Box::new(buf))).is_err() {
+                                    return Ok(());
+                                }
+                            }
                         }
                         Ok(())
-                    })?;
-                let mut handles = Vec::with_capacity(workers);
-                for w in 0..workers {
-                    let tc0 = w * chunk;
-                    let tc1 = (tc0 + chunk).min(tile_cols);
-                    let col_start = tile_offset(tc0, mi_cols, log2);
-                    let col_end = tile_offset(tc1, mi_cols, log2);
-                    let stripe_tx = stripe_tx.clone();
-                    let back_rx = back_rxs[w].take().expect("VP9 stripe channel");
-                    let mut part = parts.pop().expect("VP9 tile part frame");
-                    let cfg = &cfg;
-                    let probs = &probs;
-                    let refs = &refs;
-                    let prev = prev.as_deref();
-                    handles.push(std::thread::Builder::new().spawn_scoped(
-                        scope,
-                        move || -> Result<(Frame, Counts)> {
-                            let mut part_counts = Counts::default();
-                            let miw = col_end - col_start;
-                            let wpx = miw * 8;
-                            let uw = wpx >> ss_x;
-                            let mut bufs = [
-                                Some(crate::frame::Stripe::new(wpx, uw, miw)),
-                                Some(crate::frame::Stripe::new(wpx, uw, miw)),
-                            ];
-                            let result = (|| -> Result<()> {
-                                let mut decs = Vec::with_capacity(tc1 - tc0);
-                                for tc in tc0..tc1 {
-                                    let off = offsets[tc] as usize;
-                                    let size = sizes[tc] as usize;
-                                    if off + size > bitstream.len() {
-                                        return Err(Error::Invalid(
-                                            "VP9 tile outside frame".into(),
-                                        ));
-                                    }
-                                    let mut d = RangeDecoder::new(&bitstream[off..off + size])?;
-                                    if d.bit(128) {
-                                        return Err(Error::Invalid("VP9 tile marker".into()));
-                                    }
-                                    decs.push(d);
-                                }
-                                {
-                                    let mut state = TileState::new(cfg, &part);
-                                    let mut tile = Tile::new(
-                                        cfg,
-                                        probs,
-                                        &mut part_counts,
-                                        &mut part,
-                                        refs,
-                                        prev,
-                                        segmap,
-                                        &mut state,
-                                    );
-                                    for row in 0..sb_rows {
-                                        let slot = row % 2;
-                                        if row >= 2 {
-                                            match back_rx.recv() {
-                                                Ok(s) => bufs[slot] = Some(s),
-                                                Err(_) => return Ok(()),
-                                            }
-                                        }
-                                        for (j, tc) in (tc0..tc1).enumerate() {
-                                            let cs = tile_offset(tc, mi_cols, log2);
-                                            let ce = tile_offset(tc + 1, mi_cols, log2);
-                                            tile.decode_row(&mut decs[j], row * 8, cs, ce)?;
-                                        }
-                                        tile.save_shadow(row);
-                                        let mut buf = bufs[slot].take().expect("VP9 stripe buffer");
-                                        tile.copy_stripe(&mut buf, row, col_start, col_end);
-                                        if stripe_tx.send(RowMsg::Row(w, Box::new(buf))).is_err() {
-                                            return Ok(());
-                                        }
-                                    }
-                                }
-                                Ok(())
-                            })();
-                            if let Err(e) = result {
-                                let _ = stripe_tx.send(RowMsg::Failed(e));
-                            }
-                            Ok((part, part_counts))
-                        },
-                    )?);
-                }
-                drop(stripe_tx);
-                let mut pending: Vec<Vec<Option<crate::frame::Stripe>>> = (0..sb_rows)
-                    .map(|_| (0..workers).map(|_| None).collect())
-                    .collect();
-                let mut next = 0usize;
-                while next < sb_rows && failure.is_none() {
-                    match stripe_rx.recv() {
-                        Ok(RowMsg::Row(w, buf)) => {
-                            let row = buf.row;
-                            pending[row][w] = Some(*buf);
-                        }
-                        Ok(RowMsg::Failed(e)) => {
-                            failure = Some(e);
-                            break;
-                        }
-                        Err(_) => break,
+                    })();
+                    if let Err(e) = result {
+                        let _ = stripe_tx.send(RowMsg::Failed(e));
                     }
-                    while next < sb_rows
-                        && pending[next].iter().all(|slot| slot.is_some())
-                        && failure.is_none()
-                    {
-                        let mut stripes = Vec::with_capacity(workers);
-                        for w in 0..workers {
-                            stripes.push((w, pending[next][w].take().expect("VP9 stripe")));
+                    Ok((part, part_counts))
+                }));
+            }
+            drop(stripe_tx);
+            let mut failure: Option<Error> = None;
+            let mut pending: Vec<Vec<Option<crate::frame::Stripe>>> = (0..sb_rows)
+                .map(|_| (0..workers).map(|_| None).collect())
+                .collect();
+            let mut next = 0usize;
+            while next < sb_rows && failure.is_none() {
+                match stripe_rx.recv() {
+                    Ok(RowMsg::Row(w, buf)) => {
+                        let row = buf.row;
+                        pending[row][w] = Some(*buf);
+                    }
+                    Ok(RowMsg::Failed(e)) => {
+                        failure = Some(e);
+                        break;
+                    }
+                    Err(_) => break,
+                }
+                while next < sb_rows
+                    && pending[next].iter().all(|slot| slot.is_some())
+                    && failure.is_none()
+                {
+                    let mut stripes = Vec::with_capacity(workers);
+                    for w in 0..workers {
+                        stripes.push((w, pending[next][w].take().expect("VP9 stripe")));
+                    }
+                    if row_tx.send((next, stripes)).is_err() {
+                        failure = Some(Error::Invalid("VP9 filter thread gone".into()));
+                        break;
+                    }
+                    next += 1;
+                }
+            }
+            drop(stripe_rx);
+            drop(row_tx);
+            let filter_res = filter.join();
+            let mut worker_err: Option<Error> = None;
+            for handle in handles {
+                match handle.join() {
+                    Ok(Ok((part, part_counts))) => {
+                        counts.merge(&part_counts);
+                        if self.part_pool.len() < 8 {
+                            self.part_pool.push(part);
                         }
-                        if row_tx.send((next, stripes)).is_err() {
-                            failure = Some(Error::Invalid("VP9 filter thread gone".into()));
-                            break;
+                    }
+                    Ok(Err(e)) => {
+                        if worker_err.is_none() {
+                            worker_err = Some(e);
                         }
-                        next += 1;
+                    }
+                    Err(msg) => {
+                        if worker_err.is_none() {
+                            worker_err =
+                                Some(Error::Invalid(format!("VP9 tile worker panicked: {msg}")));
+                        }
                     }
                 }
-                drop(stripe_rx);
-                drop(row_tx);
-                filter.join().expect("VP9 loop-filter worker panicked")?;
-                for handle in handles {
-                    let (part, part_counts) = handle.join().expect("VP9 tile worker panicked")?;
-                    counts.merge(&part_counts);
-                    if self.part_pool.len() < 8 {
-                        self.part_pool.push(part);
-                    }
+            }
+            let filtered = match filter_res {
+                Ok(res) => res?,
+                Err(msg) => {
+                    return Err(Error::Invalid(format!(
+                        "VP9 loop-filter worker panicked: {msg}"
+                    )));
                 }
-                if let Some(e) = failure {
-                    return Err(e);
-                }
-                Ok(())
-            })?;
+            };
+            if let Some(e) = failure.or(worker_err) {
+                return Err(e);
+            }
+            frame = filtered;
         } else if tile_rows > 1 || self.threads == 1 {
             // Multi-row tiles keep the whole-frame path.
             let mut state = TileState::new(&cfg, &frame);
@@ -534,10 +596,10 @@ impl Decoder {
                     tile.decode_tile(&mut decs[tc], row_start, row_end, col_start, col_end)?;
                 }
             }
-            loopfilter::apply(&mut frame, &cfg, self.threads)?;
+            loopfilter::apply(&mut frame, &cfg, self.threads, self.lf_pool.as_deref())?;
         } else {
             // One tile: reconstruct one superblock row and hand it to the
-            // filter thread while the next row is decoded. Intra prediction of
+            // filter task while the next row is decoded. Intra prediction of
             // the next row reads the saved pre-filter boundary row.
             let sb_rows = mi_rows.div_ceil(8);
             let mut scratch = pipeline_scratch.take().expect("pipeline scratch frame");
@@ -563,18 +625,18 @@ impl Decoder {
             let (job_tx, job_rx) =
                 std::sync::mpsc::sync_channel::<(crate::frame::RowBuf, usize)>(2);
             let (back_tx, back_rx) = std::sync::mpsc::sync_channel::<crate::frame::RowBuf>(2);
-            let frame_ref = &mut frame;
-            let cfg_ref = &cfg;
-            std::thread::scope(|scope| -> Result<()> {
-                let filter =
-                    std::thread::Builder::new().spawn_scoped(scope, move || -> Result<()> {
-                        while let Ok((buf, row)) = job_rx.recv() {
-                            frame_ref.copy_row_from(&buf, row);
-                            loopfilter::apply_row(frame_ref, cfg_ref, row)?;
-                            let _ = back_tx.send(buf);
-                        }
-                        Ok(())
-                    })?;
+            let tile_pool = self.tile_pool.as_ref().expect("VP9 tile pool");
+            let lf_pool = self.lf_pool.clone();
+            let filter_cfg = Arc::new(cfg.clone());
+            let filter = tile_pool.submit(move || -> Result<Frame> {
+                while let Ok((buf, row)) = job_rx.recv() {
+                    frame.copy_row_from(&buf, row);
+                    loopfilter::apply_row(&mut frame, &filter_cfg, row, lf_pool.as_deref())?;
+                    let _ = back_tx.send(buf);
+                }
+                Ok(frame)
+            });
+            let decode_res = (|| -> Result<()> {
                 let mut state = TileState::new(&cfg, &scratch);
                 let mut tile = Tile::new(
                     &cfg,
@@ -607,13 +669,23 @@ impl Decoder {
                         std::io::Error::new(std::io::ErrorKind::BrokenPipe, "VP9 row filter gone")
                     })?;
                 }
-                drop(job_tx);
-                filter.join().expect("VP9 loop-filter worker panicked")?;
                 Ok(())
-            })?;
+            })();
+            drop(job_tx);
+            let filter_res = filter.join();
             if self.frame_pool.len() < 8 {
                 self.frame_pool.push(scratch);
             }
+            let filtered = match filter_res {
+                Ok(res) => res?,
+                Err(msg) => {
+                    return Err(Error::Invalid(format!(
+                        "VP9 loop-filter worker panicked: {msg}"
+                    )));
+                }
+            };
+            decode_res?;
+            frame = filtered;
         }
 
         if refreshctx && !parallel {
@@ -645,7 +717,7 @@ impl Decoder {
         }
         self.last_key = keyframe;
         if cfg.seg_enabled {
-            self.last_segmap = Some((mi_cols, mi_rows, frame.segmap.clone()));
+            self.last_segmap = Some((mi_cols, mi_rows, Arc::new(frame.segmap.clone())));
         }
         let frame = Arc::new(frame);
         if let Some(old) = self.frames[pic.slot as usize].take() {
@@ -1374,8 +1446,12 @@ impl VideoDecoder for Decoder {
 
     fn flush(&mut self) {
         let threads = self.threads;
+        let tile_pool = self.tile_pool.take();
+        let lf_pool = self.lf_pool.take();
         *self = Self::new();
         self.threads = threads;
+        self.tile_pool = tile_pool;
+        self.lf_pool = lf_pool;
     }
 }
 

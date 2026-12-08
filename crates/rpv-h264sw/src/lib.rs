@@ -1000,11 +1000,13 @@ pub struct Decoder {
     /// Slots of pictures decoded but never output (see `SeekResume`).
     suppressed: HashSet<u8>,
     threads: usize,
+    /// Persistent worker pool shared across frames (`None` when `threads == 1`).
+    pool: Option<rpv_core::pool::WorkerPool>,
     /// Batch sequence number of the current call.
     seq: u64,
     batches: VecDeque<Batch>,
     /// Running pictures, with the scratch bytes each worker holds.
-    running: VecDeque<(std::thread::JoinHandle<()>, usize)>,
+    running: VecDeque<(rpv_core::pool::TaskHandle<()>, usize)>,
     /// Inputs are being replayed on the calling thread.
     replaying: bool,
     /// A worker failure was found where an error is being handled.
@@ -1038,6 +1040,7 @@ impl Decoder {
             seek_resume: None,
             suppressed: HashSet::new(),
             threads: 1,
+            pool: None,
             seq: 0,
             batches: VecDeque::new(),
             running: VecDeque::new(),
@@ -1067,6 +1070,9 @@ impl Decoder {
             // single-threaded path never performs; a failure among them
             // is reported by the next call.
             self.settle();
+            self.pool = None;
+        } else if let Some(pool) = &mut self.pool {
+            let _ = pool.resize(threads);
         }
         self.threads = threads;
         Ok(())
@@ -1509,14 +1515,23 @@ impl Decoder {
             return;
         };
         batch.pictures.push(job.out.0.clone());
-        // A job that cannot start is dropped, which marks its picture
-        // failed: the batch is then replayed on the calling thread.
-        if let Ok(handle) = std::thread::Builder::new()
-            .name("h264sw-picture".into())
-            .spawn(move || {
+        // Lazily initialize or resize the persistent pool; a failure drops `job`, marking its
+        // picture failed so the batch replays cleanly on the calling thread.
+        let pool_ok = match &mut self.pool {
+            Some(pool) if pool.len() == self.threads => true,
+            Some(pool) => pool.resize(self.threads).is_ok(),
+            None => match rpv_core::pool::WorkerPool::new("h264sw", self.threads) {
+                Ok(pool) => {
+                    self.pool = Some(pool);
+                    true
+                }
+                Err(_) => false,
+            },
+        };
+        if pool_ok && let Some(pool) = &self.pool {
+            let handle = pool.submit(move || {
                 let _ = job.run();
-            })
-        {
+            });
             self.running.push_back((handle, scratch));
         }
     }

@@ -1,5 +1,6 @@
 //! Decoded picture storage and VP9 per-mode-info bookkeeping.
 use rpv_core::{ColorInfo, PixelFormat, Plane, VideoFrame};
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub(crate) struct Mv {
@@ -38,7 +39,7 @@ pub(crate) struct Frame {
     pub u: Vec<u16>,
     pub v: Vec<u16>,
     pub segmap: Vec<u8>,
-    pub mi: Vec<Mi>,
+    pub mi: Arc<Vec<Mi>>,
     pub mv: Vec<[Mv; 2]>,
     pub sub_mv: Vec<[[Mv; 4]; 2]>,
     pub sub_mode: Vec<[u8; 4]>,
@@ -222,7 +223,7 @@ impl Frame {
             u: vec![0; uv_stride * uv_rows],
             v: vec![0; uv_stride * uv_rows],
             segmap: vec![0; mi_cols * mi_rows],
-            mi: vec![
+            mi: Arc::new(vec![
                 Mi {
                     skip: 0,
                     tx: 0,
@@ -232,7 +233,7 @@ impl Frame {
                     refs: [-1, -1],
                 };
                 mi_cols * mi_rows
-            ],
+            ]),
             mv: vec![[Mv::default(); 2]; mi_cols * mi_rows],
             sub_mv: vec![[[Mv::default(); 4]; 2]; mi_cols * mi_rows],
             sub_mode: vec![[0; 4]; mi_cols * mi_rows],
@@ -398,7 +399,7 @@ impl Frame {
             .copy_from_slice(&src.v[..(cy1 - cy0) * self.uv_stride]);
         let m0 = sb_row * 8;
         let m1 = (m0 + 8).min(self.mi_rows);
-        self.mi[m0 * self.mi_cols..m1 * self.mi_cols]
+        Arc::make_mut(&mut self.mi)[m0 * self.mi_cols..m1 * self.mi_cols]
             .copy_from_slice(&src.mi[..(m1 - m0) * self.mi_cols]);
         self.segmap[m0 * self.mi_cols..m1 * self.mi_cols]
             .copy_from_slice(&src.segmap[..(m1 - m0) * self.mi_cols]);
@@ -435,9 +436,10 @@ impl Frame {
         let m0 = s.row * 8;
         let m1 = (m0 + 8).min(self.mi_rows);
         let miw = s.col1 - s.col0;
+        let mi_dst = Arc::make_mut(&mut self.mi);
         for row in 0..(m1 - m0) {
             let at = (m0 + row) * self.mi_cols + s.col0;
-            self.mi[at..at + miw].copy_from_slice(&s.mi[row * miw..row * miw + miw]);
+            mi_dst[at..at + miw].copy_from_slice(&s.mi[row * miw..row * miw + miw]);
             self.segmap[at..at + miw].copy_from_slice(&s.segmap[row * miw..row * miw + miw]);
             self.mv[at..at + miw].copy_from_slice(&s.mv[row * miw..row * miw + miw]);
             self.sub_mv[at..at + miw].copy_from_slice(&s.sub_mv[row * miw..row * miw + miw]);

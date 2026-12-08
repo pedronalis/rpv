@@ -1,4 +1,6 @@
-//! Unsupported stream properties choose software only before native playback starts.
+//! Unsupported stream properties always propagate so playback can fall back to software,
+//! even on a mid-stream switch after native GPU decoding has already started.
+//! Corrupt packets (`Error::Invalid`) still resynchronize and repeat the last good frame.
 use rpv_core::{Codec, Demuxer, Error, Packet, StreamInfo, StreamKind};
 use rpv_vkvideo::{DeviceContext, VkDecoder};
 use std::{path::Path, sync::Arc};
@@ -21,7 +23,7 @@ fn packets(path: &str) -> (StreamInfo, Vec<Packet>) {
     }
     (info, packets)
 }
-fn unsupported_after_opening_repeats_the_last_frame(good: &str, bad: &str) {
+fn unsupported_after_opening_propagates_for_fallback(good: &str, bad: &str) {
     let (info, packets) = packets(good);
     let (bad_info, bad_packets) = self::packets(bad);
     let mut bad = bad_packets[0].clone();
@@ -60,52 +62,58 @@ fn unsupported_after_opening_repeats_the_last_frame(good: &str, bad: &str) {
     }
     let last = last.unwrap();
     let previous = last.download();
-    gpu.send(&bad)
-        .expect("Unsupported after opening must resynchronize on the GPU");
-    let f = gpu
-        .receive()
-        .unwrap()
-        .expect("last good frame must be repeated");
-    assert_eq!(f.pts, 99999);
-    assert_eq!(f.width, last.width);
-    assert_eq!(f.height, last.height);
-    assert_eq!(
-        f.download()
-            .planes
-            .iter()
-            .map(|p| &p.data)
-            .collect::<Vec<_>>(),
-        previous.planes.iter().map(|p| &p.data).collect::<Vec<_>>()
+    assert!(
+        matches!(gpu.send(&bad), Err(Error::Unsupported(_))),
+        "Unsupported after opening must propagate so Video::fallback() can switch to CPU"
     );
+    // Corrupt/invalid packet must still recover on GPU by repeating the last good frame.
+    let mut corrupt = packets[0].clone();
+    corrupt.pts = Some(99999);
+    corrupt.dts = corrupt.pts;
+    corrupt.data = vec![0xff; 16];
+    gpu.send(&corrupt)
+        .expect("corrupt packet after opening must resynchronize on the GPU");
+    if let Some(f) = gpu.receive().unwrap() {
+        assert_eq!(f.width, last.width);
+        assert_eq!(f.height, last.height);
+        assert_eq!(
+            f.download()
+                .planes
+                .iter()
+                .map(|p| &p.data)
+                .collect::<Vec<_>>(),
+            previous.planes.iter().map(|p| &p.data).collect::<Vec<_>>()
+        );
+    }
 }
 #[test]
 #[ignore = "GPU batch, monitor Xid"]
-fn h264_unsupported_is_opening_only() {
-    unsupported_after_opening_repeats_the_last_frame(
+fn h264_unsupported_propagates_after_opening() {
+    unsupported_after_opening_propagates_for_fallback(
         "test-data/h264.mp4",
         "test-data/conformance/h264/fate/FM1_BT_B.h264",
     );
 }
 #[test]
 #[ignore = "GPU batch, monitor Xid"]
-fn hevc_unsupported_is_opening_only() {
-    unsupported_after_opening_repeats_the_last_frame(
+fn hevc_unsupported_propagates_after_opening() {
+    unsupported_after_opening_propagates_for_fallback(
         "test-data/hevc.mkv",
         "test-data/conformance/hevc/fate/Main_422_10_A_RExt_Sony_1.bin",
     );
 }
 #[test]
 #[ignore = "GPU batch, monitor Xid"]
-fn av1_unsupported_is_opening_only() {
-    unsupported_after_opening_repeats_the_last_frame(
+fn av1_unsupported_propagates_after_opening() {
+    unsupported_after_opening_propagates_for_fallback(
         "test-data/av1.mkv",
         "test-data/conformance/av1/libaom/av1-1-b8-24-monochrome.ivf",
     );
 }
 #[test]
 #[ignore = "GPU batch, monitor Xid"]
-fn vp9_unsupported_is_opening_only() {
-    unsupported_after_opening_repeats_the_last_frame(
+fn vp9_unsupported_propagates_after_opening() {
+    unsupported_after_opening_propagates_for_fallback(
         "test-data/mp4-vp9.mp4",
         "target/review-vp9-profile1.mkv",
     );

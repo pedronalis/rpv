@@ -450,49 +450,49 @@ fn filter_plane(
 
 /// Applies the loop filter to one superblock row. Called by the pipeline
 /// thread while the decoder reconstructs the next row.
-pub(crate) fn apply_row(frame: &mut Frame, cfg: &Cfg, sb_row: usize) -> Result<()> {
+pub(crate) fn apply_row(
+    frame: &mut Frame,
+    cfg: &Cfg,
+    sb_row: usize,
+    pool: Option<&rpv_core::pool::WorkerPool>,
+) -> Result<()> {
     if cfg.lf_level == 0 {
         return Ok(());
     }
-    let Frame {
-        y,
-        u,
-        v,
-        mi,
-        mi_cols,
-        mi_rows,
-        stride,
-        uv_stride,
-        ss_x,
-        ss_y,
-        depth,
-        max,
-        ..
-    } = frame;
     let (mi_cols, mi_rows, stride, uv_stride, ss_x, ss_y, depth, max) = (
-        *mi_cols, *mi_rows, *stride, *uv_stride, *ss_x, *ss_y, *depth, *max,
+        frame.mi_cols,
+        frame.mi_rows,
+        frame.stride,
+        frame.uv_stride,
+        frame.ss_x,
+        frame.ss_y,
+        frame.depth,
+        frame.max,
     );
     let w = mi_cols * 8;
     let h = mi_rows * 8;
-    let mi = mi.as_slice();
     let sb_cols = mi_cols.div_ceil(8);
     let (cw, ch) = (w >> ss_x, h >> ss_y);
-    // Planes are independent; filtering them concurrently keeps one row of
-    // luma and both chroma planes inside a single row's budget.
-    std::thread::scope(|scope| -> Result<()> {
-        let ul = std::thread::Builder::new().spawn_scoped(scope, move || {
+    if let Some(pool) = pool {
+        let mut u_buf = std::mem::take(&mut frame.u);
+        let mut v_buf = std::mem::take(&mut frame.v);
+        let mi_u = std::sync::Arc::clone(&frame.mi);
+        let mi_v = std::sync::Arc::clone(&frame.mi);
+        let cfg_u = cfg.clone();
+        let cfg_v = cfg.clone();
+        let ul = pool.submit(move || {
             filter_plane(
-                u.as_mut_slice(),
+                u_buf.as_mut_slice(),
                 uv_stride,
                 cw,
                 ch,
                 ss_x,
                 ss_y,
                 true,
-                mi,
+                mi_u.as_slice(),
                 mi_cols,
                 mi_rows,
-                cfg,
+                &cfg_u,
                 depth,
                 max,
                 0,
@@ -501,20 +501,21 @@ pub(crate) fn apply_row(frame: &mut Frame, cfg: &Cfg, sb_row: usize) -> Result<(
                 sb_row,
                 sb_row + 1,
             );
-        })?;
-        let vl = std::thread::Builder::new().spawn_scoped(scope, move || {
+            u_buf
+        });
+        let vl = pool.submit(move || {
             filter_plane(
-                v.as_mut_slice(),
+                v_buf.as_mut_slice(),
                 uv_stride,
                 cw,
                 ch,
                 ss_x,
                 ss_y,
                 true,
-                mi,
+                mi_v.as_slice(),
                 mi_cols,
                 mi_rows,
-                cfg,
+                &cfg_v,
                 depth,
                 max,
                 0,
@@ -523,16 +524,17 @@ pub(crate) fn apply_row(frame: &mut Frame, cfg: &Cfg, sb_row: usize) -> Result<(
                 sb_row,
                 sb_row + 1,
             );
-        })?;
+            v_buf
+        });
         filter_plane(
-            y.as_mut_slice(),
+            frame.y.as_mut_slice(),
             stride,
             w,
             h,
             0,
             0,
             false,
-            mi,
+            frame.mi.as_slice(),
             mi_cols,
             mi_rows,
             cfg,
@@ -544,13 +546,82 @@ pub(crate) fn apply_row(frame: &mut Frame, cfg: &Cfg, sb_row: usize) -> Result<(
             sb_row,
             sb_row + 1,
         );
-        ul.join().expect("VP9 loop-filter worker panicked");
-        vl.join().expect("VP9 loop-filter worker panicked");
-        Ok(())
-    })
+        let u_res = ul.join();
+        let v_res = vl.join();
+        frame.u = u_res.map_err(|e| Error::Invalid(format!("VP9 loop-filter: {e}")))?;
+        frame.v = v_res.map_err(|e| Error::Invalid(format!("VP9 loop-filter: {e}")))?;
+        return Ok(());
+    }
+    let mi = frame.mi.as_slice();
+    filter_plane(
+        frame.y.as_mut_slice(),
+        stride,
+        w,
+        h,
+        0,
+        0,
+        false,
+        mi,
+        mi_cols,
+        mi_rows,
+        cfg,
+        depth,
+        max,
+        0,
+        sb_cols,
+        0,
+        sb_row,
+        sb_row + 1,
+    );
+    filter_plane(
+        frame.u.as_mut_slice(),
+        uv_stride,
+        cw,
+        ch,
+        ss_x,
+        ss_y,
+        true,
+        mi,
+        mi_cols,
+        mi_rows,
+        cfg,
+        depth,
+        max,
+        0,
+        sb_cols,
+        0,
+        sb_row,
+        sb_row + 1,
+    );
+    filter_plane(
+        frame.v.as_mut_slice(),
+        uv_stride,
+        cw,
+        ch,
+        ss_x,
+        ss_y,
+        true,
+        mi,
+        mi_cols,
+        mi_rows,
+        cfg,
+        depth,
+        max,
+        0,
+        sb_cols,
+        0,
+        sb_row,
+        sb_row + 1,
+    );
+    Ok(())
 }
 
-pub(crate) fn apply(frame: &mut Frame, cfg: &Cfg, threads: usize) -> Result<()> {
+pub(crate) fn apply(
+    frame: &mut Frame,
+    cfg: &Cfg,
+    threads: usize,
+    pool: Option<&rpv_core::pool::WorkerPool>,
+) -> Result<()> {
     if cfg.lf_level == 0 {
         return Ok(());
     }
@@ -641,20 +712,26 @@ pub(crate) fn apply(frame: &mut Frame, cfg: &Cfg, threads: usize) -> Result<()> 
         );
         return Ok(());
     }
-    std::thread::scope(|scope| {
-        let yl = std::thread::Builder::new().spawn_scoped(scope, move || {
+    if let Some(pool) = pool {
+        let mut y_buf = std::mem::take(&mut frame.y);
+        let mut u_buf = std::mem::take(&mut frame.u);
+        let mi_y = std::sync::Arc::clone(&frame.mi);
+        let mi_u = std::sync::Arc::clone(&frame.mi);
+        let cfg_y = cfg.clone();
+        let cfg_u = cfg.clone();
+        let yl = pool.submit(move || {
             filter_plane(
-                y.as_mut_slice(),
+                y_buf.as_mut_slice(),
                 stride,
                 w,
                 h,
                 0,
                 0,
                 false,
-                mi,
+                mi_y.as_slice(),
                 mi_cols,
                 mi_rows,
-                cfg,
+                &cfg_y,
                 depth,
                 max,
                 0,
@@ -663,20 +740,21 @@ pub(crate) fn apply(frame: &mut Frame, cfg: &Cfg, threads: usize) -> Result<()> 
                 0,
                 sb_rows,
             );
-        })?;
-        let ul = std::thread::Builder::new().spawn_scoped(scope, move || {
+            y_buf
+        });
+        let ul = pool.submit(move || {
             filter_plane(
-                u.as_mut_slice(),
+                u_buf.as_mut_slice(),
                 uv_stride,
                 cw,
                 ch,
                 ss_x,
                 ss_y,
                 true,
-                mi,
+                mi_u.as_slice(),
                 mi_cols,
                 mi_rows,
-                cfg,
+                &cfg_u,
                 depth,
                 max,
                 0,
@@ -685,16 +763,17 @@ pub(crate) fn apply(frame: &mut Frame, cfg: &Cfg, threads: usize) -> Result<()> 
                 0,
                 sb_rows,
             );
-        })?;
+            u_buf
+        });
         filter_plane(
-            v.as_mut_slice(),
+            frame.v.as_mut_slice(),
             uv_stride,
             cw,
             ch,
             ss_x,
             ss_y,
             true,
-            mi,
+            frame.mi.as_slice(),
             mi_cols,
             mi_rows,
             cfg,
@@ -706,10 +785,72 @@ pub(crate) fn apply(frame: &mut Frame, cfg: &Cfg, threads: usize) -> Result<()> 
             0,
             sb_rows,
         );
-        yl.join()
-            .map_err(|_| Error::Invalid("VP9 loop-filter worker panicked".into()))?;
-        ul.join()
-            .map_err(|_| Error::Invalid("VP9 loop-filter worker panicked".into()))?;
-        Ok(())
-    })
+        let y_res = yl.join();
+        let u_res = ul.join();
+        frame.y = y_res.map_err(|e| Error::Invalid(format!("VP9 loop-filter: {e}")))?;
+        frame.u = u_res.map_err(|e| Error::Invalid(format!("VP9 loop-filter: {e}")))?;
+        return Ok(());
+    }
+    let mi = frame.mi.as_slice();
+    filter_plane(
+        frame.y.as_mut_slice(),
+        stride,
+        w,
+        h,
+        0,
+        0,
+        false,
+        mi,
+        mi_cols,
+        mi_rows,
+        cfg,
+        depth,
+        max,
+        0,
+        sb_cols,
+        0,
+        0,
+        sb_rows,
+    );
+    filter_plane(
+        frame.u.as_mut_slice(),
+        uv_stride,
+        cw,
+        ch,
+        ss_x,
+        ss_y,
+        true,
+        mi,
+        mi_cols,
+        mi_rows,
+        cfg,
+        depth,
+        max,
+        0,
+        sb_cols,
+        0,
+        0,
+        sb_rows,
+    );
+    filter_plane(
+        frame.v.as_mut_slice(),
+        uv_stride,
+        cw,
+        ch,
+        ss_x,
+        ss_y,
+        true,
+        mi,
+        mi_cols,
+        mi_rows,
+        cfg,
+        depth,
+        max,
+        0,
+        sb_cols,
+        0,
+        0,
+        sb_rows,
+    );
+    Ok(())
 }

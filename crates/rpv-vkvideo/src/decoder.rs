@@ -282,11 +282,6 @@ impl H264Decoder {
             }
         }
     }
-    pub(crate) fn submitted(&self) -> bool {
-        self.session
-            .as_ref()
-            .is_some_and(|s| s.slots.iter().any(Option::is_some))
-    }
     pub(crate) fn recover_packet(&mut self, pkt: &Packet) {
         self.reject_batch();
         if let Some(mut f) = self.previous.clone() {
@@ -340,7 +335,6 @@ enum Backend {
 }
 pub struct VkDecoder {
     backend: Backend,
-    opened: bool,
 }
 impl VkDecoder {
     pub fn new(ctx: &Arc<DeviceContext>, info: &StreamInfo) -> Result<Self> {
@@ -355,10 +349,7 @@ impl VkDecoder {
                 ));
             }
         };
-        Ok(Self {
-            backend,
-            opened: false,
-        })
+        Ok(Self { backend })
     }
     pub fn send(&mut self, pkt: &Packet) -> Result<()> {
         let result = match &mut self.backend {
@@ -368,16 +359,8 @@ impl VkDecoder {
             Backend::Vp9(d) => d.send(pkt),
         };
         match result {
-            Ok(()) => {
-                self.opened |= match &self.backend {
-                    Backend::H264(d) => d.submitted(),
-                    Backend::Hevc(d) => d.submitted(),
-                    Backend::Av1(d) => d.submitted(),
-                    Backend::Vp9(d) => d.submitted(),
-                };
-                Ok(())
-            }
-            Err(e @ Error::Unsupported(_)) if !self.opened => Err(e),
+            Ok(()) => Ok(()),
+            Err(e @ Error::Unsupported(_)) => Err(e),
             Err(e) => {
                 eprintln!("rpv: Vulkan packet discarded: {e}");
                 match &mut self.backend {
@@ -405,10 +388,7 @@ impl VkDecoder {
             Backend::Av1(d) => d.finish(),
             Backend::Vp9(d) => d.finish(),
         };
-        match result {
-            Err(Error::Unsupported(message)) if self.opened => Err(Error::Invalid(message)),
-            other => other,
-        }
+        result
     }
     pub fn flush(&mut self) {
         match &mut self.backend {

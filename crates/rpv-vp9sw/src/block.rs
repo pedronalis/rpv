@@ -985,7 +985,7 @@ impl<'a> Tile<'a> {
         for y in 0..bh {
             for x in 0..bw {
                 let idx = (self.state.row + y) * self.frame.mi_cols + self.state.col + x;
-                let m = &mut self.frame.mi[idx];
+                let m = &mut std::sync::Arc::make_mut(&mut self.frame.mi)[idx];
                 m.skip = b.skip as u8;
                 m.tx = b.tx;
                 m.size = b.bs;

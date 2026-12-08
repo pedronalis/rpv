@@ -22,8 +22,7 @@ use rpv_core::{Codec, ColorInfo, Error, Packet, PixelFormat, Result, StreamInfo,
 use rpv_hevc::syntax::{Pps, Sps};
 use rpv_hevc::{Event, Params, Parser, Picture};
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::Arc;
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 
 /// How many pictures are decoded together before their events are applied to
 /// the DPB. Pictures are independent once their references are reconstructed,
@@ -46,6 +45,7 @@ pub struct Decoder {
     colors: BTreeMap<u8, (ColorInfo, rpv_core::VideoMetadata)>,
     threads: usize,
     budget: usize,
+    pool: Arc<Mutex<Option<rpv_core::pool::WorkerPool>>>,
 }
 
 impl Decoder {
@@ -77,7 +77,21 @@ impl Decoder {
             colors: BTreeMap::new(),
             threads: threads.clamp(1, 8),
             budget: BUDGET,
+            pool: Arc::new(Mutex::new(None)),
         })
+    }
+
+    /// Updates the worker count (1..=8), resizing the persistent pool when already created.
+    pub fn set_threads(&mut self, threads: usize) -> Result<()> {
+        let target = threads.clamp(1, 8);
+        self.threads = target;
+        let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        if target <= 1 {
+            *guard = None;
+        } else if let Some(pool) = guard.as_mut() {
+            pool.resize(target).map_err(Error::Io)?;
+        }
+        Ok(())
     }
 
     /// Raises (or lowers) the bytes the output queue and one parallel batch
@@ -277,8 +291,8 @@ impl Decoder {
             }
         }
         // Output conversion is independent per picture: spread it over the
-        // workers instead of running it on the caller after the batch.
-        for out in convert_outputs(outputs, self.threads) {
+        // persistent workers instead of spawning new threads after each batch.
+        for out in convert_outputs(outputs, self.threads, &self.pool)? {
             self.queue_frame(out)?;
         }
         Ok(())
@@ -389,77 +403,78 @@ impl Decoder {
         let mut completed: BTreeMap<usize, Arc<decode::Frame>> = BTreeMap::new();
         let (tx, rx) = mpsc::channel();
         let workers = self.threads.min(total.max(1));
+        let mut pool_guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        match pool_guard.as_mut() {
+            Some(pool) if pool.len() < workers => pool.resize(workers).map_err(Error::Io)?,
+            Some(_) => {}
+            None => {
+                *pool_guard = Some(
+                    rpv_core::pool::WorkerPool::new("hevcsw", self.threads.clamp(1, 8))
+                        .map_err(Error::Io)?,
+                );
+            }
+        }
+        let pool = pool_guard.as_ref().unwrap();
         let mut running = 0usize;
         let mut finished = 0usize;
         let mut failure: Option<Error> = None;
-        let mut panicked: Option<Box<dyn std::any::Any + Send>> = None;
-        std::thread::scope(|scope| {
-            'dispatch: while finished < total {
-                while running < workers {
-                    let Some(at) = (0..ready.len())
-                        .max_by_key(|&i| (height[ready[i]], std::cmp::Reverse(ready[i])))
-                    else {
-                        break;
-                    };
-                    let id = ready.swap_remove(at);
-                    let Some(job) = jobs[id].take() else { continue };
-                    let refs = build_refs(
-                        &job.picture,
-                        &job.ref_jobs,
-                        job.crop,
-                        &completed,
-                        &self.store,
-                    );
-                    let tx = tx.clone();
-                    let spawn = std::thread::Builder::new().spawn_scoped(scope, move || {
-                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            decode_picture(&job.sps, &job.pps, &job.picture, refs)
-                        }));
-                        let _ = tx.send((id, result));
-                    });
-                    if let Err(error) = spawn {
-                        failure = Some(Error::Io(error));
-                        break 'dispatch;
-                    }
-                    running += 1;
-                }
-                if running == 0 {
-                    break;
-                }
-                let Some((id, result)) = rx.recv().ok() else {
+        while finished < total {
+            while running < workers {
+                let Some(at) = (0..ready.len())
+                    .max_by_key(|&i| (height[ready[i]], std::cmp::Reverse(ready[i])))
+                else {
                     break;
                 };
-                running -= 1;
-                finished += 1;
-                match result {
-                    Ok(Ok(frame)) => {
-                        completed.insert(id, Arc::new(frame));
-                        for &child in &dependents[id] {
-                            dep_count[child] -= 1;
-                            if dep_count[child] == 0 {
-                                ready.push(child);
-                            }
+                let id = ready.swap_remove(at);
+                let Some(job) = jobs[id].take() else { continue };
+                let refs = build_refs(
+                    &job.picture,
+                    &job.ref_jobs,
+                    job.crop,
+                    &completed,
+                    &self.store,
+                );
+                let tx = tx.clone();
+                let _ = pool.submit(move || {
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        decode_picture(&job.sps, &job.pps, &job.picture, refs)
+                    }));
+                    let mapped = match result {
+                        Ok(r) => r,
+                        Err(_) => Err(Error::Invalid("HEVC worker panicked".into())),
+                    };
+                    let _ = tx.send((id, mapped));
+                });
+                running += 1;
+            }
+            if running == 0 {
+                break;
+            }
+            let Some((id, result)) = rx.recv().ok() else {
+                break;
+            };
+            running -= 1;
+            finished += 1;
+            match result {
+                Ok(frame) => {
+                    completed.insert(id, Arc::new(frame));
+                    for &child in &dependents[id] {
+                        dep_count[child] -= 1;
+                        if dep_count[child] == 0 {
+                            ready.push(child);
                         }
                     }
-                    Ok(Err(error)) => {
-                        failure = Some(error);
-                        break;
-                    }
-                    Err(payload) => {
-                        panicked = Some(payload);
-                        break;
-                    }
+                }
+                Err(error) => {
+                    failure = Some(error);
+                    break;
                 }
             }
-            // Every spawned worker must deliver its result before the scope
-            // joins the threads, otherwise a failing job could deadlock.
-            while running > 0 {
-                let _ = rx.recv();
-                running -= 1;
-            }
-        });
-        if let Some(payload) = panicked {
-            std::panic::resume_unwind(payload);
+        }
+        // Drain every submitted worker before returning so no job outlives the batch.
+        while running > 0 {
+            let _ = rx.recv();
+            running -= 1;
         }
         if let Some(error) = failure {
             return Err(error);
@@ -492,38 +507,41 @@ impl Pending {
     }
 }
 
-/// Converts deferred outputs in their original order, on up to `threads`
-/// scoped workers. A worker that cannot be created leaves its share to the
-/// calling thread.
-fn convert_outputs(outputs: Vec<Pending>, threads: usize) -> Vec<rpv_core::VideoFrame> {
+/// Converts deferred outputs in their original order on the persistent pool.
+fn convert_outputs(
+    outputs: Vec<Pending>,
+    threads: usize,
+    pool_slot: &Arc<Mutex<Option<rpv_core::pool::WorkerPool>>>,
+) -> Result<Vec<rpv_core::VideoFrame>> {
     if threads <= 1 || outputs.len() <= 1 {
-        return outputs.iter().map(Pending::convert).collect();
+        return Ok(outputs.iter().map(Pending::convert).collect());
     }
-    let per = outputs.len().div_ceil(threads.min(outputs.len()));
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = outputs
-            .chunks(per)
-            .map(|chunk| {
-                (
-                    chunk,
-                    std::thread::Builder::new().spawn_scoped(scope, move || {
-                        chunk.iter().map(Pending::convert).collect::<Vec<_>>()
-                    }),
-                )
-            })
-            .collect();
-        let mut frames = Vec::with_capacity(outputs.len());
-        for (chunk, handle) in handles {
-            match handle {
-                Ok(handle) => match handle.join() {
-                    Ok(part) => frames.extend(part),
-                    Err(payload) => std::panic::resume_unwind(payload),
-                },
-                Err(_) => frames.extend(chunk.iter().map(Pending::convert)),
-            }
+    let workers = threads.min(outputs.len());
+    let mut guard = pool_slot.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_none()
+        && let Ok(pool) = rpv_core::pool::WorkerPool::new("hevcsw", threads.clamp(1, 8))
+    {
+        *guard = Some(pool);
+    }
+    let Some(pool) = guard.as_ref() else {
+        return Ok(outputs.iter().map(Pending::convert).collect());
+    };
+    let per = outputs.len().div_ceil(workers);
+    let mut handles = Vec::new();
+    let mut iter = outputs.into_iter();
+    loop {
+        let chunk: Vec<Pending> = iter.by_ref().take(per).collect();
+        if chunk.is_empty() {
+            break;
         }
-        frames
-    })
+        handles.push(pool.submit(move || chunk.iter().map(Pending::convert).collect::<Vec<_>>()));
+    }
+    let mut frames = Vec::new();
+    for handle in handles {
+        let part = handle.join().map_err(Error::Invalid)?;
+        frames.extend(part);
+    }
+    Ok(frames)
 }
 
 /// Bytes of the u16 reconstruction planes one picture of `sps` retains.
