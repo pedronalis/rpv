@@ -976,9 +976,13 @@ struct Scratch {
     pool: vk::CommandPool,
     fence: vk::Fence,
     staging: Vec<(vk::Buffer, vk::DeviceMemory)>,
+    in_flight: bool,
 }
 impl Drop for Scratch {
     fn drop(&mut self) {
+        if self.in_flight {
+            return;
+        }
         let d = self.owner.device();
         unsafe {
             for &(b, m) in &self.staging {
@@ -1015,12 +1019,25 @@ pub(crate) fn one_shot(
     queue_family: u32,
     record: &mut dyn FnMut(vk::CommandBuffer) -> Result<()>,
 ) -> Result<()> {
+    one_shot_tracked(owner, queue, queue_family, record).0
+}
+
+fn one_shot_tracked(
+    owner: &dyn DeviceOwner,
+    queue: vk::Queue,
+    queue_family: u32,
+    record: &mut dyn FnMut(vk::CommandBuffer) -> Result<()>,
+) -> (Result<()>, bool) {
     let d = owner.device();
+    let mut in_flight = false;
     unsafe {
-        let pool = d.create_command_pool(
+        let pool = match d.create_command_pool(
             &vk::CommandPoolCreateInfo::default().queue_family_index(queue_family),
             None,
-        )?;
+        ) {
+            Ok(p) => p,
+            Err(e) => return (Err(Error::Vulkan(e)), false),
+        };
         let fence = d.create_fence(&vk::FenceCreateInfo::default(), None);
         let result = (|| -> Result<()> {
             let fence = *fence.as_ref().map_err(|e| Error::Vulkan(*e))?;
@@ -1043,14 +1060,18 @@ pub(crate) fn one_shot(
                 &[vk::SubmitInfo::default().command_buffers(&[cb])],
                 fence,
             )?;
+            in_flight = true;
             d.wait_for_fences(&[fence], true, u64::MAX)?;
+            in_flight = false;
             Ok(())
         })();
-        if let Ok(fence) = fence {
-            d.destroy_fence(fence, None);
+        if !in_flight {
+            if let Ok(fence) = fence {
+                d.destroy_fence(fence, None);
+            }
+            d.destroy_command_pool(pool, None);
         }
-        d.destroy_command_pool(pool, None);
-        result
+        (result, in_flight)
     }
 }
 
@@ -1095,6 +1116,7 @@ fn staged(
 ) -> Result<Vec<u8>> {
     let d = owner.device();
     let stage = create_buffer(d, len)?;
+    let mut in_flight = false;
     let result = allocate_for(owner, stage, &host_flags()).and_then(|memory| {
         let r = (|| unsafe {
             let ptr = d
@@ -1104,7 +1126,7 @@ fn staged(
                 std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
             }
             let region = [vk::BufferCopy::default().size(len)];
-            let copied = one_shot(owner, queue, queue_family, &mut |cb| {
+            let (copied, still_in_flight) = one_shot_tracked(owner, queue, queue_family, &mut |cb| {
                 let (from, to) = if up.is_some() {
                     (stage, buffer)
                 } else {
@@ -1113,6 +1135,10 @@ fn staged(
                 d.cmd_copy_buffer(cb, from, to, &region);
                 Ok(())
             });
+            in_flight = still_in_flight;
+            if in_flight {
+                return copied.map(|_| Vec::new());
+            }
             let out = if up.is_none() {
                 std::slice::from_raw_parts(ptr, len as usize).to_vec()
             } else {
@@ -1121,10 +1147,14 @@ fn staged(
             d.unmap_memory(memory);
             copied.map(|_| out)
         })();
-        unsafe { d.free_memory(memory, None) };
+        if !in_flight {
+            unsafe { d.free_memory(memory, None) };
+        }
         r
     });
-    unsafe { d.destroy_buffer(stage, None) };
+    if !in_flight {
+        unsafe { d.destroy_buffer(stage, None) };
+    }
     result
 }
 
@@ -1166,6 +1196,7 @@ impl Plan {
             pool: vk::CommandPool::null(),
             fence: vk::Fence::null(),
             staging: Vec::new(),
+            in_flight: false,
         };
         unsafe {
             scratch.pool = d.create_command_pool(
@@ -1240,8 +1271,10 @@ impl Plan {
                     &[vk::SubmitInfo::default().command_buffers(&[*cb])],
                     fence,
                 )?;
+                scratch.in_flight = true;
             }
             d.wait_for_fences(&[scratch.fence], true, u64::MAX)?;
+            scratch.in_flight = false;
             let ptr = d
                 .map_memory(stage_out.1, 0, self.output.1, vk::MemoryMapFlags::empty())?
                 .cast::<f32>();

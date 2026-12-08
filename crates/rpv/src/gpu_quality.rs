@@ -2405,10 +2405,13 @@ impl Gpu {
                 return Err(e);
             }
         };
-        let read = unsafe { self.paired_dump_copy(&ctx, host, memory, total) };
-        unsafe {
-            d.destroy_buffer(host, None);
-            d.free_memory(memory, None);
+        let mut in_flight = false;
+        let read = unsafe { self.paired_dump_copy(&ctx, host, memory, total, &mut in_flight) };
+        if !in_flight {
+            unsafe {
+                d.destroy_buffer(host, None);
+                d.free_memory(memory, None);
+            }
         }
         let bytes = read?;
         let bits = if ten { 10 } else { 8 };
@@ -2452,6 +2455,7 @@ impl Gpu {
         host: vk::Buffer,
         memory: vk::DeviceMemory,
         total: u64,
+        in_flight: &mut bool,
     ) -> Res<Vec<u8>> {
         let d = &self.device;
         let p = self.quality_neural.paired.as_ref().unwrap();
@@ -2502,13 +2506,17 @@ impl Gpu {
                         fence,
                     )?;
                 }
+                *in_flight = true;
                 d.wait_for_fences(&[fence], true, 2_000_000_000)?;
+                *in_flight = false;
             }
             Ok(())
         })();
-        unsafe {
-            d.destroy_fence(fence, None);
-            d.free_command_buffers(self.pool, &[cb]);
+        if !*in_flight {
+            unsafe {
+                d.destroy_fence(fence, None);
+                d.free_command_buffers(self.pool, &[cb]);
+            }
         }
         done?;
         let bytes = unsafe {
@@ -3538,14 +3546,14 @@ impl Gpu {
         unsafe {
             self.device
                 .reset_command_buffer(cb, vk::CommandBufferResetFlags::empty())
-                .map_err(|_| rpv_image_vk::Error::Invalid("reset sync cb"))?;
+                .map_err(rpv_image_vk::Error::Vulkan)?;
             self.device
                 .begin_command_buffer(
                     cb,
                     &vk::CommandBufferBeginInfo::default()
                         .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
                 )
-                .map_err(|_| rpv_image_vk::Error::Invalid("begin sync cb"))?;
+                .map_err(rpv_image_vk::Error::Vulkan)?;
             let p = &mut self.quality.as_mut().unwrap().pipeline;
             if let Some(id) = adopt {
                 p.sliced_adopt(cb, id)?;
@@ -3566,7 +3574,7 @@ impl Gpu {
             );
             self.device
                 .end_command_buffer(cb)
-                .map_err(|_| rpv_image_vk::Error::Invalid("end sync cb"))?;
+                .map_err(rpv_image_vk::Error::Vulkan)?;
             let mut waits = Vec::new();
             if let Some(g) = &gpu_wait {
                 waits.push(
@@ -3583,7 +3591,7 @@ impl Gpu {
                 .map(|c| c.submit_lock.lock().unwrap_or_else(|e| e.into_inner()));
             self.device
                 .reset_fences(&[self.fences[f]])
-                .map_err(|_| rpv_image_vk::Error::Invalid("reset sync fence"))?;
+                .map_err(rpv_image_vk::Error::Vulkan)?;
             self.device
                 .queue_submit2(
                     self.queue,
@@ -3592,11 +3600,11 @@ impl Gpu {
                         .command_buffer_infos(&cbs)],
                     self.fences[f],
                 )
-                .map_err(|_| rpv_image_vk::Error::Invalid("submit sync cb"))?;
+                .map_err(rpv_image_vk::Error::Vulkan)?;
             drop(lock);
             self.device
                 .wait_for_fences(&[self.fences[f]], true, u64::MAX)
-                .map_err(|_| rpv_image_vk::Error::Invalid("wait sync fence"))?;
+                .map_err(rpv_image_vk::Error::Vulkan)?;
         }
         let q = self.quality.as_mut().unwrap();
         q.last_source_ns = source_ns;
@@ -4555,7 +4563,7 @@ impl Gpu {
                 image,
                 (
                     vk::ImageLayout::UNDEFINED,
-                    vk::PipelineStageFlags2::NONE,
+                    vk::PipelineStageFlags2::TRANSFER,
                     vk::AccessFlags2::NONE,
                 ),
                 (

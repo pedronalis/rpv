@@ -799,12 +799,12 @@ impl Gpu {
         if timing && stage.is_some() {
             flags |= vk::SwapchainCreateFlagsKHR::PRESENT_TIMING_EXT;
         }
-        // Retire and destroy only after idle; failed creation can retry with NULL oldSwapchain.
-        // Passing a retired oldSwapchain again is invalid even if creation had failed.
+        // Pass oldSwapchain so the driver can reuse swapchain resources cleanly; Vulkan retires
+        // a non-null oldSwapchain even if creation fails, so release it right after the call and
+        // bump the surface generation so a retired handle is never passed again.
         let previous_generation = self.surface_state.generation;
-        self.sc.release();
-        self.surface_state.generation = self.surface_state.generation.wrapping_add(1);
-        let handle = unsafe {
+        let old_swapchain = self.sc.handle;
+        let created = unsafe {
             self.swapchain_fn.create_swapchain(
                 &vk::SwapchainCreateInfoKHR::default()
                     .flags(flags)
@@ -819,13 +819,21 @@ impl Gpu {
                     )
                     .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
                     .pre_transform(caps.current_transform)
-                    .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE)
+                    .composite_alpha(pick_composite_alpha(caps.supported_composite_alpha))
                     .present_mode(vk::PresentModeKHR::FIFO)
                     .clipped(true)
-                    .old_swapchain(vk::SwapchainKHR::null()),
+                    .old_swapchain(old_swapchain),
                 None,
-            )?
+            )
         };
+        if old_swapchain != vk::SwapchainKHR::null() {
+            self.sc.release();
+            self.surface_state.generation = self.surface_state.generation.wrapping_add(1);
+        }
+        let handle = created?;
+        if old_swapchain == vk::SwapchainKHR::null() {
+            self.surface_state.generation = self.surface_state.generation.wrapping_add(1);
+        }
         let next = Swapchain::from_handle(
             &self.device,
             &self.swapchain_fn,
@@ -1646,5 +1654,50 @@ unsafe fn create_surface(
                 return Err(format!("combinação de janela não suportada: {d:?} / {w:?}").into());
             }
         })
+    }
+}
+
+fn pick_composite_alpha(supported: vk::CompositeAlphaFlagsKHR) -> vk::CompositeAlphaFlagsKHR {
+    for mode in [
+        vk::CompositeAlphaFlagsKHR::OPAQUE,
+        vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED,
+        vk::CompositeAlphaFlagsKHR::POST_MULTIPLIED,
+        vk::CompositeAlphaFlagsKHR::INHERIT,
+    ] {
+        if supported.contains(mode) {
+            return mode;
+        }
+    }
+    vk::CompositeAlphaFlagsKHR::OPAQUE
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn composite_alpha_falls_back_to_supported_surface_flag() {
+        assert_eq!(
+            pick_composite_alpha(
+                vk::CompositeAlphaFlagsKHR::OPAQUE | vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED
+            ),
+            vk::CompositeAlphaFlagsKHR::OPAQUE
+        );
+        assert_eq!(
+            pick_composite_alpha(vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED),
+            vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED
+        );
+        assert_eq!(
+            pick_composite_alpha(vk::CompositeAlphaFlagsKHR::POST_MULTIPLIED),
+            vk::CompositeAlphaFlagsKHR::POST_MULTIPLIED
+        );
+        assert_eq!(
+            pick_composite_alpha(vk::CompositeAlphaFlagsKHR::INHERIT),
+            vk::CompositeAlphaFlagsKHR::INHERIT
+        );
+        assert_eq!(
+            pick_composite_alpha(vk::CompositeAlphaFlagsKHR::empty()),
+            vk::CompositeAlphaFlagsKHR::OPAQUE
+        );
     }
 }

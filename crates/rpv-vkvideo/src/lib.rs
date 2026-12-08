@@ -532,7 +532,9 @@ impl Drop for DeviceContext {
     fn drop(&mut self) {
         let _lock = self.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
-            let _ = self.device.device_wait_idle();
+            if self.device.device_wait_idle().is_err() {
+                return;
+            }
             self.device.destroy_device(None);
             drop(self.validation.take());
             self.instance.destroy_instance(None);

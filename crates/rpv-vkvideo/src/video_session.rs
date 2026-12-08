@@ -241,7 +241,7 @@ impl VideoSession {
         Ok(ok)
     }
     pub fn acquire(&mut self) -> Result<Arc<Image>> {
-        let _ = self.reclaim_completed();
+        self.reclaim_completed()?;
         loop {
             let oldest_in_flight = {
                 let mut pool = self
@@ -477,7 +477,19 @@ impl VideoSession {
         }
     }
     pub fn reset(&mut self) {
-        let _ = self.timeline.wait(self.value);
+        if self.timeline.wait(self.value).is_err() {
+            // Do not free resources still potentially referenced by the video decode queue.
+            self.uncertain = true;
+            for slot in &mut self.ring {
+                std::mem::forget(slot.bitstream.take());
+                std::mem::forget(std::mem::take(&mut slot.kept_images));
+            }
+            for frame in &mut self.slots {
+                std::mem::forget(frame.take());
+            }
+            self.initialized = false;
+            return;
+        }
         for slot in &mut self.ring {
             slot.value = 0;
             slot.checked = true;

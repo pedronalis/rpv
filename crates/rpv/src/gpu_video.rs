@@ -949,7 +949,7 @@ impl Gpu {
                 image,
                 (
                     vk::ImageLayout::UNDEFINED,
-                    vk::PipelineStageFlags2::NONE,
+                    vk::PipelineStageFlags2::TRANSFER,
                     vk::AccessFlags2::NONE,
                 ),
                 (
