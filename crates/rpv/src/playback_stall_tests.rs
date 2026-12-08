@@ -652,10 +652,23 @@ fn divx3_avi_plays_to_the_end_through_the_media_worker() {
     assert!((at - 30.0 / 25.0).abs() < 1e-6, "last picture at {at}");
 }
 
-/// How long the worker has had to fill every place and rest: most of the rest is still ahead.
-const SETTLE: Duration = Duration::from_millis(40);
-/// A wake is one scheduling away; a missed one waits the rest out.
-const PROMPT: Duration = Duration::from_millis(40);
+/// Maximum time to wait for the worker to enter `Rest::sleep`.
+const WAIT_REST: Duration = Duration::from_secs(5);
+/// In test builds `REST`/`PAUSED_REST` is 2 s; waking promptly under CPU guard load stays well
+/// under 500 ms (a missed wake would wait the full 2 s).
+const PROMPT: Duration = Duration::from_millis(500);
+
+fn wait_rest(media: &Playback) {
+    assert!(
+        media
+            .worker
+            .as_ref()
+            .unwrap()
+            .rest
+            .wait_until_sleeping(WAIT_REST),
+        "worker never entered rest"
+    );
+}
 
 fn paused_and_resting(name: &str) -> Playback {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -664,23 +677,17 @@ fn paused_and_resting(name: &str) -> Playback {
     let mut media = Playback::open(&path).unwrap();
     media.audio.pause(true);
     media.start_buffering().unwrap();
-    thread::sleep(SETTLE);
+    wait_rest(&media);
     media
-}
-/// The best of a few tries: a busy machine delays a try, a rest that is not cut short delays all.
-fn best(mut run: impl FnMut() -> Duration) -> Duration {
-    (0..5).map(|_| run()).min().unwrap()
 }
 
 #[test]
 fn a_resting_decoder_answers_a_command_at_once() {
     let mut media = paused_and_resting("matrix-h264-aac.mkv");
-    let seek = best(|| {
-        thread::sleep(SETTLE);
-        let start = std::time::Instant::now();
-        media.seek(0.0).unwrap();
-        start.elapsed()
-    });
+    wait_rest(&media);
+    let start = std::time::Instant::now();
+    media.seek(0.0).unwrap();
+    let seek = start.elapsed();
     assert!(seek < PROMPT, "a seek waited {seek:?}");
 }
 
@@ -688,46 +695,45 @@ fn a_resting_decoder_answers_a_command_at_once() {
 fn a_decoder_that_ended_answers_a_command_at_once() {
     // Without sound, which a paused clock would not let end.
     let mut media = paused_and_resting("h264.mkv");
-    let seek = best(|| {
-        // No frame left to take: only the command itself can wake the worker.
-        until(|| {
-            media.advance(1e9).unwrap();
-            media.eof
-        });
+    // No frame left to take: only the command itself can wake the worker.
+    until(|| {
         media.advance(1e9).unwrap();
-        media.advance(1e9).unwrap();
-        thread::sleep(SETTLE);
-        let start = std::time::Instant::now();
-        media.seek(0.0).unwrap();
-        start.elapsed()
+        media.eof
     });
+    media.advance(1e9).unwrap();
+    media.advance(1e9).unwrap();
+    wait_rest(&media);
+    let start = std::time::Instant::now();
+    media.seek(0.0).unwrap();
+    let seek = start.elapsed();
     assert!(seek < PROMPT, "a seek waited {seek:?}");
 }
 
 #[test]
 fn a_resting_decoder_fills_a_taken_place_at_once() {
+    let mut media = paused_and_resting("matrix-h264-aac.mkv");
+    // A full channel: taking every frame it holds never reports an empty one.
+    media.advance(0.0).unwrap();
+    let taken = media.pending.len() + usize::from(media.current.is_some());
+    assert_eq!(taken, READY);
+    let deadline = std::time::Instant::now() + PROMPT;
     let mut refilled = 0;
-    for _ in 0..5 {
-        let mut media = paused_and_resting("matrix-h264-aac.mkv");
-        // A full channel: taking every frame it holds never reports an empty one.
-        media.advance(0.0).unwrap();
-        let taken = media.pending.len() + usize::from(media.current.is_some());
-        assert_eq!(taken, READY);
-        thread::sleep(PROMPT);
+    while refilled == 0 && std::time::Instant::now() < deadline {
         let frames = media.worker.as_ref().unwrap().frames.as_ref().unwrap();
-        refilled = refilled.max(frames.try_iter().count());
+        refilled += frames.try_iter().count();
+        if refilled == 0 {
+            thread::sleep(Duration::from_millis(2));
+        }
     }
     assert!(refilled > 0, "the freed places stayed empty");
 }
 
 #[test]
 fn a_resting_decoder_is_dropped_at_once() {
-    let close = best(|| {
-        let media = paused_and_resting("matrix-h264-aac.mkv");
-        let start = std::time::Instant::now();
-        drop(media);
-        start.elapsed()
-    });
+    let media = paused_and_resting("matrix-h264-aac.mkv");
+    let start = std::time::Instant::now();
+    drop(media);
+    let close = start.elapsed();
     assert!(close < PROMPT, "closing waited {close:?}");
 }
 
@@ -839,6 +845,8 @@ fn an_async_seek_returns_at_once_shows_its_keyframe_then_lands_and_keeps_the_pau
             started.elapsed()
         );
         assert_eq!(media.seeking(), Some(1.0));
+        // Async seek holds audio immediately on the caller thread before worker demux.seek().
+        assert!(media.audio.paused(), "seek_async must hold audio at once");
         let jumps = land(&mut media);
         let kinds: Vec<_> = jumps.iter().map(|j| j.0).collect();
         assert_eq!(kinds, [Jump::Preview, Jump::Landed], "paused={paused}");
@@ -848,9 +856,24 @@ fn an_async_seek_returns_at_once_shows_its_keyframe_then_lands_and_keeps_the_pau
             "the preview {preview} is not before {landed}"
         );
         assert!((landed - 1.0).abs() < 0.05, "landed at {landed}");
-        assert_eq!(media.audio.paused(), paused);
+        // Async seek ends held so the UI thread resumes via resume_after(until) with zero race.
+        assert!(
+            media.audio.paused(),
+            "async seek must stay held until presentation resumes (paused={paused})"
+        );
         assert!((media.audio.clock() - 1.0).abs() < 0.1);
     }
+}
+
+#[test]
+fn space_during_async_seek_is_never_overwritten_by_worker() {
+    let mut media = slow_buffered(false, None);
+    media.seek_async(1.0).unwrap();
+    assert!(media.audio.paused());
+    // Even if audio started unpaused and the user pauses mid-seek, worker landing stays paused.
+    let jumps = land(&mut media);
+    assert_eq!(jumps.last().unwrap().0, Jump::Landed);
+    assert!(media.audio.paused());
 }
 
 #[test]
@@ -957,7 +980,10 @@ fn a_track_change_returns_at_once_keeps_the_picture_and_lands_where_it_was() {
             jumps[0].1
         );
         assert_eq!(media.subtitle_index, chosen);
-        assert_eq!(media.audio.paused(), paused);
+        assert!(
+            media.audio.paused(),
+            "async track change ends held until presentation resumes (paused={paused})"
+        );
     }
 }
 

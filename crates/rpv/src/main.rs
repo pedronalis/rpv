@@ -327,6 +327,7 @@ struct App {
     playback: Option<rpv::playback::Playback>,
     paused: bool,
     preroll: bool,
+    seek_resume_pending: bool,
     preroll_start_id: u64,
     /// When the first picture of the file was first presented, for the VRR wait.
     preroll_since: Option<Instant>,
@@ -943,6 +944,7 @@ impl App {
         self.pace.reset();
         self.interp.reset();
         self.info_panel = None;
+        self.seek_resume_pending = false;
         if let Some(p) = &mut self.playback {
             let time = time.max(0.0);
             if let Err(e) = p.seek_async(time) {
@@ -959,6 +961,9 @@ impl App {
         self.selection_clock.reset();
         self.pace.reset();
         self.paused = !self.paused;
+        if self.paused {
+            self.seek_resume_pending = false;
+        }
         // A seek in flight holds the clock until it lands, and then takes this state.
         if let Some(media) = &mut self.playback
             && media.seeking().is_none()
@@ -1619,6 +1624,7 @@ impl App {
         self.opts.file = Some(path);
         self.paused = paused;
         self.preroll = true;
+        self.seek_resume_pending = false;
         self.preroll_since = None;
         self.vrr_seen.reset();
         self.ui.next = None;
@@ -2366,7 +2372,7 @@ impl App {
             gpu.set_upscaled_master(media.upscaled_master());
             gpu.set_content(media.content());
             gpu.set_anime_shelf(media.anime_shelf());
-            let held = self.paused || self.preroll;
+            let held = self.paused || self.preroll || media.seeking().is_some();
             // At a file's start the clock reads 0 until the audio, still behind the queued
             // presents, reaches it: holding then keeps the anchor off a clamped clock.
             let held_exact = held || media.audio.clock() <= 0.0;
@@ -2412,12 +2418,12 @@ impl App {
                 let target = gpu.presentation_target_ns();
                 let clock = media.audio.clock();
                 let position = clock
-                    + if self.paused || self.preroll {
+                    + if held {
                         0.0
                     } else {
                         target.saturating_sub(rpv_core::clock::monotonic_ns()) as f64 / 1e9
                     };
-                let selection_position = if self.paused || self.preroll {
+                let selection_position = if held {
                     self.selection_clock.reset();
                     position
                 } else {
@@ -2438,7 +2444,7 @@ impl App {
                     phase as f64 / 1e9
                 };
                 let select_at = selection_position
-                    + if self.paused || self.preroll {
+                    + if held {
                         0.0
                     } else {
                         gpu.refresh_period_ns() as f64 / 2e9
@@ -2449,19 +2455,21 @@ impl App {
                 return self.fail(el, e);
             }
             // A seek in flight put its first picture or its target on screen: pacing and
-            // in-between pictures start over from it; at the target the clock takes the
-            // window's pause state again.
+            // in-between pictures start over from it; at the target, defer audio resume until
+            // after this landed frame is submitted via `resume_after(until)`.
             if let Some(jump) = media.take_jump() {
                 self.selection_clock.reset();
                 self.pace.reset();
                 self.interp.reset();
                 gpu.video_pts = None;
-                // Pausing a running clock re-anchors it a latency back: only a change touches it.
-                let held = self.paused || self.preroll;
-                if jump == rpv::playback::Jump::Landed && media.audio.paused() != held {
-                    media.audio.pause(held);
+                if jump == rpv::playback::Jump::Landed {
+                    self.seek_resume_pending = !self.paused && !self.preroll;
+                    if !self.seek_resume_pending && !media.audio.paused() {
+                        media.audio.pause(true);
+                    }
                 }
             }
+            let held = self.paused || self.preroll || media.seeking().is_some();
             decode_took = t0.elapsed();
             // Draws each source frame gets and the time between presents, for the network's
             // fit, from inputs that change only at discrete moments: the file's nominal step, the
@@ -2554,7 +2562,7 @@ impl App {
                     source_pts_us,
                     target,
                     (audio_at * 1e9) as i64,
-                    self.paused || self.preroll,
+                    held,
                 );
                 if self.last_picture != Some(source.identity()) {
                     self.last_picture = Some(source.identity());
@@ -3349,6 +3357,29 @@ impl App {
                             };
                             media.audio.resume_after(until as f64 / 1e9);
                         }
+                    }
+                }
+                if self.seek_resume_pending {
+                    self.seek_resume_pending = false;
+                    if let Some(media) = &mut self.playback
+                        && !self.paused
+                        && !self.preroll
+                        && media.seeking().is_none()
+                    {
+                        let now = rpv_core::clock::monotonic_ns();
+                        let until = match self.pace.last_target().filter(|_| self.pace_exact) {
+                            Some(target) => target.saturating_sub(now),
+                            None => rows
+                                .iter()
+                                .filter(|r| r.actual_ns > 0)
+                                .max_by_key(|r| r.seq)
+                                .map_or(0, |r| {
+                                    let queued = gpu.present_id.saturating_sub(r.seq);
+                                    (r.actual_ns + queued * gpu.refresh_period_ns())
+                                        .saturating_sub(now)
+                                }),
+                        };
+                        media.audio.resume_after(until as f64 / 1e9);
                     }
                 }
                 if let Some(log) = self.log.as_mut() {
@@ -4458,6 +4489,7 @@ fn main() -> ExitCode {
         hovered: None,
         paused: false,
         preroll: playback.is_some(),
+        seek_resume_pending: false,
         preroll_start_id: 1,
         preroll_since: None,
         settle_until: None,

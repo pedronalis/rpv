@@ -522,8 +522,10 @@ impl Decoder {
                 // cross the soft horizon before packets needed by the next video
                 // frame. Permit bounded extra audio until video has a reserve;
                 // the hard horizon also bounds audio-only tails and broken input.
-                || self.decoded_audio_end > time + 1.0
-                    && (self.decoded_end >= time + 0.5 || self.decoded_audio_end > time + 2.0)
+                || (self.decoded_audio_end > time + 1.0 || self.audio.queued_duration() > 2.0)
+                    && (self.decoded_end >= time + 0.5
+                        || self.decoded_audio_end > time + 2.0
+                        || self.audio.queued_duration() > 4.0)
                 || self.pending.len() >= limit
                 || present
                     && self
@@ -880,6 +882,16 @@ impl Decoder {
         let Some(paused) = self.seek_paused.take() else {
             return;
         };
+        self.finish_seek_video();
+        self.audio.pause(paused);
+    }
+    /// Ends an async seek without unpausing audio: the UI thread resumes via `resume_after(until)`
+    /// once the landed picture is actually submitted, eliminating worker-vs-Space races.
+    pub(crate) fn seek_end_held(&mut self) {
+        self.seek_paused = None;
+        self.finish_seek_video();
+    }
+    fn finish_seek_video(&mut self) {
         if let Some(video) = self.video.as_mut() {
             video.set_seek_discard_before(None);
             video.set_seeking(false);
@@ -887,7 +899,6 @@ impl Decoder {
                 (stats.packets, stats.discarded) = video.take_packet_counts();
             }
         }
-        self.audio.pause(paused);
     }
 }
 

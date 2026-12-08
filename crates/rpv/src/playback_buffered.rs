@@ -40,8 +40,14 @@ impl Metadata {
 /// with none wake it; what it alone notices is the audio and the subtitles running down. A paused
 /// file runs down nothing until it resumes, and the subtitles are read 0.2 s ahead: the rest is
 /// shorter than that.
+#[cfg(not(test))]
 const REST: Duration = Duration::from_millis(50);
+#[cfg(test)]
+const REST: Duration = Duration::from_secs(2);
+#[cfg(not(test))]
 const PAUSED_REST: Duration = Duration::from_millis(100);
+#[cfg(test)]
+const PAUSED_REST: Duration = Duration::from_secs(2);
 /// A presenter with no frame asks at most this often, as a decoder that polled would.
 const STARVED: Duration = Duration::from_millis(5);
 /// The longest a seek decodes before the worker looks for a newer command.
@@ -53,6 +59,7 @@ const SEEK_SLICE: Duration = Duration::from_millis(10);
 struct Rest {
     woken: std::sync::Mutex<bool>,
     wake: std::sync::Condvar,
+    sleeping: std::sync::atomic::AtomicBool,
 }
 impl Rest {
     fn wake(&self) {
@@ -62,16 +69,33 @@ impl Rest {
     /// Until a wake since the last rest, or `longest`.
     fn sleep(&self, longest: Duration) {
         let woken = self.woken.lock().unwrap_or_else(|e| e.into_inner());
+        if !*woken {
+            self.sleeping
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
         let (mut woken, _) = self
             .wake
             .wait_timeout_while(woken, longest, |woken| !*woken)
             .unwrap_or_else(|e| e.into_inner());
+        self.sleeping
+            .store(false, std::sync::atomic::Ordering::Release);
         *woken = false;
+    }
+    #[cfg(test)]
+    fn wait_until_sleeping(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while !self.sleeping.load(std::sync::atomic::Ordering::Acquire) {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        true
     }
 }
 
 enum Command {
-    Seek(f64),
+    Seek { time: f64, preview: bool },
     Restore(crate::controls::Position),
     /// The track and the instant it lands at, as the window read it.
     SelectAudio(u32, f64),
@@ -496,13 +520,17 @@ impl Playback {
             .chain(self.direct.iter().flat_map(|d| d.pending.iter()))
     }
     fn command(&mut self, command: Command) -> Result<()> {
+        let was_paused = self.audio.paused();
+        self.audio.hold_for_seek();
         self.pending.clear();
         self.current = None;
         // A seek this replaces never lands: the window still settles its clock and pacing.
         self.jump = self.seeking.take().map(|_| Jump::Landed);
         self.generation = self.generation.wrapping_add(1);
         if let Some(media) = &mut self.direct {
-            execute(media, command)?;
+            let res = execute(media, command);
+            self.audio.pause(was_paused);
+            res?;
             let state = Snapshot::take(media);
             self.apply(state);
             return Ok(());
@@ -538,7 +566,10 @@ impl Playback {
                         }
                     }
                     Err(mpsc::TryRecvError::Empty) => break,
-                    Err(mpsc::TryRecvError::Disconnected) => return Err(disconnected()),
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        self.audio.pause(was_paused);
+                        return Err(disconnected());
+                    }
                 }
             }
             let output = self
@@ -551,6 +582,7 @@ impl Playback {
                 .recv_timeout(Duration::from_millis(1));
             match output {
                 Ok(Output::Reply(generation, state)) if generation == self.generation => {
+                    self.audio.pause(was_paused);
                     let state = state?;
                     self.apply(state);
                     self.poll_cues();
@@ -558,12 +590,18 @@ impl Playback {
                 }
                 Ok(output) => self.notice(output)?,
                 Err(mpsc::RecvTimeoutError::Timeout) => (),
-                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(disconnected()),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    self.audio.pause(was_paused);
+                    return Err(disconnected());
+                }
             }
         }
     }
     pub fn seek(&mut self, time: f64) -> Result<()> {
-        self.command(Command::Seek(time))
+        self.command(Command::Seek {
+            time,
+            preview: false,
+        })
     }
     /// Seeks without waiting: the picture on screen stays until the seek's first picture, then
     /// its target, arrive through `advance` (`take_jump` tells which). A newer seek or command
@@ -573,13 +611,21 @@ impl Playback {
         let time = time
             .max(0.0)
             .min(self.duration.map_or(f64::MAX, |d| d.as_secs_f64()));
-        self.command_async(Command::Seek(time), time)
+        self.command_async(
+            Command::Seek {
+                time,
+                preview: true,
+            },
+            time,
+        )
     }
     /// Sends `command` without waiting, as `seek_async`; `time` is where it lands.
     fn command_async(&mut self, command: Command, time: f64) -> Result<()> {
-        let Some(worker) = &self.worker else {
+        if self.worker.is_none() {
             return self.command(command);
-        };
+        }
+        self.audio.hold_for_seek();
+        let worker = self.worker.as_ref().unwrap();
         worker
             .commands
             .as_ref()
@@ -829,7 +875,7 @@ fn disconnected() -> Error {
 }
 fn execute(media: &mut Decoder, command: Command) -> Result<()> {
     match command {
-        Command::Seek(time) => media.seek(time),
+        Command::Seek { time, .. } => media.seek(time),
         Command::Restore(position) => media.restore(&position),
         Command::SelectAudio(index, time) => {
             media.choose_audio(index)?;
@@ -842,14 +888,14 @@ fn execute(media: &mut Decoder, command: Command) -> Result<()> {
     }
 }
 /// Every command repositions: its tracks are chosen, then the seek to its target begins.
-/// True when the first picture is worth a preview: a track change stays at the picture on
-/// screen, which a keyframe before it would only replace for a moment.
+/// True when the first picture is worth a preview: a track change or synchronous seek stays off
+/// previews, avoiding unnecessary 6-12 MB frame clones.
 fn begin(media: &mut Decoder, command: Command) -> Result<(f64, bool)> {
     let (time, preview) = match command {
-        Command::Seek(time) => (time, true),
+        Command::Seek { time, preview } => (time, preview),
         Command::Restore(position) => {
             media.choose_saved_tracks(&position);
-            (position.seconds, true)
+            (position.seconds, false)
         }
         Command::SelectAudio(index, time) => {
             media.choose_audio(index)?;
@@ -909,7 +955,7 @@ fn decode(
                 // A track change sends no preview: it counts as already sent.
                 Ok((time, preview)) => seeking = Some((time, received, !preview)),
                 Err(error) => {
-                    media.seek_end();
+                    media.seek_end_held();
                     media.seek_stats = None;
                     if output.send(Output::Reply(generation, Err(error))).is_err() {
                         return;
@@ -935,7 +981,7 @@ fn decode(
             }
             let received = *received;
             seeking = None;
-            media.seek_end();
+            media.seek_end_held();
             let state = step.map(|_| Snapshot::take(&mut media));
             if let (Some(stats), true) = (media.seek_stats.take(), state.is_ok()) {
                 eprintln!("{}", stats.line(received, std::time::Instant::now()));
