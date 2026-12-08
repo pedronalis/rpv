@@ -40,7 +40,19 @@ fn edge_preload(gid:vec2<u32>,local:u32) {
  }
  workgroupBarrier();
 }
-fn edge_bucket(lx:u32,ly:u32)->u32 {
+struct EdgeTensor {bucket:u32,st:f32,mu:f32}
+fn edge_smoothstep(lo:f32,hi:f32,x:f32)->f32 {
+ let t=clamp((x-lo)/max(hi-lo,1e-6),0.0,1.0);
+ return t*t*(3.0-2.0*t);
+}
+fn edge_floor_level(brightness:f32)->f32 {
+ if (params[838u]&1024u)==0u {return 0.0;}
+ let at=clamp((brightness-16.0)/32.0,0.0,7.0);
+ let low=min(u32(floor(at)),6u);
+ let t=at-f32(low);
+ return 1.5*(bitcast<f32>(params[296u+low])*(1.0-t)+bitcast<f32>(params[297u+low])*t);
+}
+fn edge_tensor(lx:u32,ly:u32)->EdgeTensor {
  let b=ly*8u+lx;
  let t=EDGE_W2*(edge_th[b]+edge_th[b+32u])+EDGE_W1*(edge_th[b+8u]+edge_th[b+24u])+EDGE_W0*edge_th[b+16u];
  let half_sum=(t.x+t.z)/2.0;
@@ -53,7 +65,7 @@ fn edge_bucket(lx:u32,ly:u32)->u32 {
  let angle=u32(clamp(i32(floor((theta+1.5707964)/3.1415927*24.0)),0,23));
  let strength=u32(st>edge_word(0u))+u32(st>edge_word(1u));
  let coherence=u32(mu>edge_word(2u))+u32(mu>edge_word(3u));
- return (angle*3u+strength)*3u+coherence;
+ return EdgeTensor((angle*3u+strength)*3u+coherence,st,mu);
 }
 fn edge_word(i:u32)->f32 {return bitcast<f32>(tables[params[839u]+i]);}
 fn edge_luma(at:vec2<u32>) {
@@ -67,7 +79,8 @@ fn edge_luma(at:vec2<u32>) {
   }
  }
  let mean=sum/49.0;
- let weights=params[839u]+8u+edge_bucket(lx,ly)*196u;
+ let et=edge_tensor(lx,ly);
+ let weights=params[839u]+8u+et.bucket*196u;
  var acc=vec4<f32>(0.0);
  for(var dy=0u;dy<7u;dy++) {
   let row=(ly+dy)*14u+lx;let ky=dy*7u;
@@ -79,7 +92,23 @@ fn edge_luma(at:vec2<u32>) {
    acc.w+=d*bitcast<f32>(tables[weights+147u+k]);
   }
  }
- let out=clamp(acc+vec4(mean),vec4(lo),vec4(hi))/255.0;
+ let r2=(ly+2u)*14u+lx+2u;let r3=(ly+3u)*14u+lx+2u;let r4=(ly+4u)*14u+lx+2u;
+ let ul=edge_tile[r2];let top=edge_tile[r2+1u];let ur=edge_tile[r2+2u];
+ let left=edge_tile[r3];let center=edge_tile[r3+1u];let right=edge_tile[r3+2u];
+ let dl=edge_tile[r4];let bot=edge_tile[r4+1u];let dr=edge_tile[r4+2u];
+ let bilinear=vec4<f32>(
+  (9.0*center+3.0*left+3.0*top+ul)*0.0625,
+  (9.0*center+3.0*right+3.0*top+ur)*0.0625,
+  (9.0*center+3.0*left+3.0*bot+dl)*0.0625,
+  (9.0*center+3.0*right+3.0*bot+dr)*0.0625,
+ );
+ let s0=edge_word(0u);let c0=edge_word(2u);
+ let fl=edge_floor_level(center);
+ let st_lo=max(0.5*s0,1.5*fl);
+ let st_hi=max(s0,st_lo+2.0);
+ let w_edge=edge_smoothstep(st_lo,st_hi,et.st)*edge_smoothstep(0.30,c0,et.mu);
+ let edi=clamp(acc+vec4(mean),vec4(lo),vec4(hi));
+ let out=mix(bilinear,edi,w_edge)/255.0;
  let plane=tables[params[839u]+4u];
  let width=dispatch.width;
  restored[plane+(2u*at.y)*width+at.x]=pack2x16unorm(out.xy);

@@ -85,7 +85,7 @@ fn blur(a: &[f64], w: usize, h: usize) -> Vec<f64> {
     out
 }
 
-fn buckets(s: &[f64], w: usize, h: usize, m: &Model) -> Vec<usize> {
+fn tensor_field(s: &[f64], w: usize, h: usize, m: &Model) -> Vec<(usize, f64, f64)> {
     let px = |x: i64, y: i64| {
         s[y.clamp(0, h as i64 - 1) as usize * w + x.clamp(0, w as i64 - 1) as usize]
     };
@@ -114,9 +114,28 @@ fn buckets(s: &[f64], w: usize, h: usize, m: &Model) -> Vec<usize> {
                 .min(ANGLES - 1);
             let sb = usize::from(st > m.strength[0]) + usize::from(st > m.strength[1]);
             let cb = usize::from(mu > m.coherence[0]) + usize::from(mu > m.coherence[1]);
-            (q * STRENGTHS + sb) * COHERENCES + cb
+            ((q * STRENGTHS + sb) * COHERENCES + cb, st, mu)
         })
         .collect()
+}
+
+fn buckets(s: &[f64], w: usize, h: usize, m: &Model) -> Vec<usize> {
+    tensor_field(s, w, h, m)
+        .into_iter()
+        .map(|(b, _, _)| b)
+        .collect()
+}
+
+fn smoothstep(lo: f64, hi: f64, x: f64) -> f64 {
+    let t = ((x - lo) / (hi - lo).max(1e-6)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn floor_level(floor: &[f64; 8], brightness: f64) -> f64 {
+    let at = ((brightness - 16.0) / 32.0).clamp(0.0, 7.0);
+    let low = (at.floor() as usize).min(6);
+    let t = at - low as f64;
+    1.5 * (floor[low] * (1.0 - t) + floor[low + 1] * t)
 }
 
 /// The model as GPU words for the production shader: 0..4 the strength and coherence
@@ -185,6 +204,85 @@ pub fn edi_2x(input: &[f64], width: u32, height: u32) -> Result<Vec<f64>> {
     Ok(out)
 }
 
+/// Coherence-gated 2x edge-directed luma upscaler matching `edge.wgsl`:
+/// blends the 7x7 directional EDI prediction with the 3x3 bilinear 2x baseline via
+/// `w_edge = smoothstep(st_lo, st_hi, st) * smoothstep(0.30, c0, mu)` modulated by `floor`,
+/// keeping isotropic grain and flat regions free of painterly artifacts while preserving full
+/// contour sharpening on coherent edges.
+pub fn edi_2x_gated(input: &[f64], width: u32, height: u32, floor: &[f64; 8]) -> Result<Vec<f64>> {
+    let (w, h) = (width as usize, height as usize);
+    if w == 0
+        || h == 0
+        || width > 8192
+        || height > 8192
+        || w.checked_mul(h)
+            .is_none_or(|n| n != input.len() || n > crate::noise::MAX_PIXELS)
+    {
+        return Err(Error::Limit("edi plane"));
+    }
+    if input
+        .iter()
+        .any(|v| !v.is_finite() || !(0.0..=255.0).contains(v))
+        || floor.iter().any(|v| !v.is_finite() || *v < 0.0)
+    {
+        return Err(Error::Invalid("edi code"));
+    }
+    let m = model();
+    let field = tensor_field(input, w, h, m);
+    let px = |x: i64, y: i64| {
+        input[y.clamp(0, h as i64 - 1) as usize * w + x.clamp(0, w as i64 - 1) as usize]
+    };
+    let s0 = m.strength[0];
+    let c0 = m.coherence[0];
+    let mut out = vec![0.0; 4 * w * h];
+    let mut patch = [0.0_f32; K * K];
+    for y in 0..h {
+        for x in 0..w {
+            let (xi, yi) = (x as i64, y as i64);
+            for (i, p) in patch.iter_mut().enumerate() {
+                *p = px(xi + (i % K) as i64 - 3, yi + (i / K) as i64 - 3) as f32;
+            }
+            let mean = patch.iter().sum::<f32>() / (K * K) as f32;
+            let (mut lo, mut hi) = (f64::MAX, f64::MIN);
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    let v = px(xi + dx, yi + dy);
+                    (lo, hi) = (lo.min(v), hi.max(v));
+                }
+            }
+            let ul = px(xi - 1, yi - 1);
+            let t = px(xi, yi - 1);
+            let ur = px(xi + 1, yi - 1);
+            let l = px(xi - 1, yi);
+            let c = px(xi, yi);
+            let r = px(xi + 1, yi);
+            let dl = px(xi - 1, yi + 1);
+            let b = px(xi, yi + 1);
+            let dr = px(xi + 1, yi + 1);
+            let bilinear = [
+                (9.0 * c + 3.0 * l + 3.0 * t + ul) * 0.0625,
+                (9.0 * c + 3.0 * r + 3.0 * t + ur) * 0.0625,
+                (9.0 * c + 3.0 * l + 3.0 * b + dl) * 0.0625,
+                (9.0 * c + 3.0 * r + 3.0 * b + dr) * 0.0625,
+            ];
+            let (bucket, st, mu) = field[y * w + x];
+            let fl = floor_level(floor, c);
+            let st_lo = (0.5 * s0).max(1.5 * fl);
+            let st_hi = s0.max(st_lo + 2.0);
+            let w_edge = smoothstep(st_lo, st_hi, st) * smoothstep(0.30, c0, mu);
+            let base = bucket * 4 * K * K;
+            for o in 0..4 {
+                let wt = &m.weights[base + o * K * K..base + (o + 1) * K * K];
+                let acc: f32 = patch.iter().zip(wt).map(|(p, k)| (p - mean) * k).sum();
+                let edi = f64::from(acc + mean).clamp(lo, hi);
+                let v = bilinear[o] + w_edge * (edi - bilinear[o]);
+                out[(2 * y + o / 2) * 2 * w + 2 * x + o % 2] = v;
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Grain contribution of the enlarged picture: `delta` is the per-source-pixel grain
 /// contribution (`width` by `height`); every output pixel takes the four nearest source samples
 /// weighted bilinearly at its centre (source position `x/2 - 1/4`), edges clamped. The four
@@ -216,4 +314,60 @@ pub fn grain_2x(delta: &[f64], width: u32, height: u32) -> Result<Vec<f64>> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod coherence_gate_tests {
+    use super::*;
+
+    #[test]
+    fn gated_edi_matches_full_edi_on_coherent_stroke_and_falls_back_on_isotropic_grain() {
+        let (w, h) = (32_u32, 32_u32);
+        // Strong diagonal stroke: high strength and coherence -> w_edge == 1.0.
+        let stroke: Vec<f64> = (0..h)
+            .flat_map(|y| (0..w).map(move |x| if x > y { 220.0 } else { 30.0 }))
+            .collect();
+        let raw = edi_2x(&stroke, w, h).unwrap();
+        let gated = edi_2x_gated(&stroke, w, h, &[0.0; 8]).unwrap();
+        for k in 8..24_usize {
+            let idx = (2 * k) * (2 * w as usize) + (2 * k);
+            assert!(
+                (raw[idx] - gated[idx]).abs() < 1e-9,
+                "coherent stroke at {k} lost EDI: raw={} gated={}",
+                raw[idx],
+                gated[idx]
+            );
+        }
+
+        // Isotropic fine grain with measured floor: w_edge == 0.0 -> bilinear.
+        let mut s = 0x9e37_79b9_u32;
+        let grain: Vec<f64> = (0..w * h)
+            .map(|_| {
+                s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+                128.0 + ((s >> 8) as f64 / 16777215.0 - 0.5) * 6.0
+            })
+            .collect();
+        let gated_grain = edi_2x_gated(&grain, w, h, &[3.0; 8]).unwrap();
+        let px = |x: i64, y: i64| {
+            grain[y.clamp(0, h as i64 - 1) as usize * w as usize
+                + x.clamp(0, w as i64 - 1) as usize]
+        };
+        let mut worst = 0.0_f64;
+        for y in 4..h - 4 {
+            for x in 4..w - 4 {
+                let (xi, yi) = (x as i64, y as i64);
+                let expected_tl = (9.0 * px(xi, yi)
+                    + 3.0 * px(xi - 1, yi)
+                    + 3.0 * px(xi, yi - 1)
+                    + px(xi - 1, yi - 1))
+                    * 0.0625;
+                let got_tl = gated_grain[(2 * y as usize) * (2 * w as usize) + 2 * x as usize];
+                worst = worst.max((got_tl - expected_tl).abs());
+            }
+        }
+        assert!(
+            worst < 1e-6,
+            "grainy region with floor must follow bilinear baseline (worst={worst})"
+        );
+    }
 }
