@@ -215,7 +215,7 @@ fn is_language_word(word: &str, own_codes: &[&str]) -> bool {
         "spa",
         "jpn",
     ];
-    own_codes.contains(&word) || MORE.contains(&word) || language_words().any(|n| n == word)
+    own_codes.contains(&word) || MORE.contains(&word) || language_words().contains(word)
 }
 
 /// The words of a title with their byte spans; brackets, pipes, commas and underscores split

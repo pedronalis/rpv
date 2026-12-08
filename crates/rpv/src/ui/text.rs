@@ -509,11 +509,16 @@ pub fn language_entry(code: &str) -> Option<(&'static [&'static str], [&'static 
         .map(|&(codes, names)| (codes, names))
 }
 
-/// Every name the table gives a language, lowercased.
-pub fn language_words() -> impl Iterator<Item = String> {
-    LANGUAGES
-        .iter()
-        .flat_map(|(_, names)| names.iter().map(|n| n.to_lowercase()))
+/// Every name the table gives a language, lowercased and cached once for O(1) lookup.
+pub fn language_words() -> &'static std::collections::HashSet<String> {
+    static WORDS: std::sync::OnceLock<std::collections::HashSet<String>> =
+        std::sync::OnceLock::new();
+    WORDS.get_or_init(|| {
+        LANGUAGES
+            .iter()
+            .flat_map(|(_, names)| names.iter().map(|n| n.to_lowercase()))
+            .collect()
+    })
 }
 
 /// The name of an ISO 639 language code in `lang`; `None` for "undetermined" and the like,
