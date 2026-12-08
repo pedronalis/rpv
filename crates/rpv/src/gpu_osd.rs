@@ -336,6 +336,8 @@ impl Gpu {
         if !self.osd_changed && osd.loaded {
             return Ok(());
         }
+        // Single-buffered OSD atlas: wait for any other in-flight slot before overwriting it.
+        self.wait_all_fences()?;
         let needed = words.len() as u64 * 4;
         if words.len() < 2 || needed > OSD_MAX_BYTES || words[1] > 16384 {
             return Err("invalid OSD atlas size".into());

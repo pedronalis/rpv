@@ -171,6 +171,12 @@ pub struct Gpu {
     queue_family: u32,
     swapchain_fn: khr::swapchain::Device,
     sc: Swapchain,
+    /// Latest window size requested by the windowing system (used when Wayland reports u32::MAX).
+    target_extent: vk::Extent2D,
+    /// Set when `acquire_next_image` reports `SUBOPTIMAL_KHR`; triggers recreation after present.
+    swapchain_suboptimal: bool,
+    /// Reusable CPU planar staging scratch to avoid per-frame multi-MB allocations.
+    cpu_upload_scratch: Vec<u8>,
     pool: vk::CommandPool,
     cmds: Vec<vk::CommandBuffer>,
     acquired: Vec<vk::Semaphore>,
@@ -634,6 +640,12 @@ impl Gpu {
             queue_family: family,
             swapchain_fn,
             sc,
+            target_extent: vk::Extent2D {
+                width: size.width,
+                height: size.height,
+            },
+            swapchain_suboptimal: false,
+            cpu_upload_scratch: Vec::new(),
             pool,
             cmds,
             acquired,
@@ -719,18 +731,28 @@ impl Gpu {
     pub fn resize(&mut self, width: u32, height: u32, log_timing: bool) -> Res<()> {
         let old = self.sc.handle;
         let size = self.sc.extent;
-        if size.width != width || size.height != height {
+        self.target_extent = vk::Extent2D { width, height };
+        if size.width != width || size.height != height || self.swapchain_suboptimal {
             self.recreate(width, height)?;
             if let Err(e) = self.ensure_subtitle_format() {
                 eprintln!("rpv: subtitle pipeline format: {e}");
             }
-            self.present_black()?;
+            if !self.present_scaled_image()? {
+                self.present_black()?;
+            }
         }
         if log_timing {
             eprintln!(
                 "rpv: resize seq={} from={}x{} to={}x{} old={old:?} new={:?}",
                 self.present_id, size.width, size.height, width, height, self.sc.handle
             );
+        }
+        Ok(())
+    }
+    /// Waits for every in-flight presentation slot before mutating single-buffered GPU resources.
+    pub(super) fn wait_all_fences(&self) -> Res<()> {
+        unsafe {
+            self.device.wait_for_fences(&self.fences, true, u64::MAX)?;
         }
         Ok(())
     }
@@ -886,6 +908,7 @@ impl Gpu {
         )?;
         self.sc = next;
         self.sc.color_space = format.color_space;
+        self.swapchain_suboptimal = false;
         if let Some(metadata) = self.surface_state.config.metadata {
             let fp = self
                 .hdr_metadata
@@ -997,9 +1020,9 @@ impl Gpu {
     pub fn draw_test_pattern(&mut self, bar_x: u32) -> Res<Vec<Row>> {
         self.draw_fill(0.08, Some(bar_x))
     }
-    /// Presents one black frame at the swapchain's size. Until a resized window gets a buffer
-    /// of its new size the compositor shows the last one (Hyprland edge-clamps it into streaks),
-    /// and the next picture may first spend seconds building its pipeline.
+    /// Presents one black frame at the swapchain's size. Used at Hyprland startup bootstrap before
+    /// the first video frame exists (until a window gets a buffer of its new size the compositor
+    /// edge-clamps the old one into streaks).
     pub fn present_black(&mut self) -> Res<()> {
         let aim = self.aim.take();
         self.draw_fill(0.0, None)?;
@@ -1007,6 +1030,173 @@ impl Gpu {
         self.must_present = true;
         self.aim = aim;
         Ok(())
+    }
+    /// Re-presents the last rendered video canvas scaled into the new swapchain extent so live
+    /// window resizing never flashes black while the next native-resolution frame renders.
+    /// Returns `Ok(false)` when no rendered canvas exists yet (caller falls back to black).
+    fn present_scaled_image(&mut self) -> Res<bool> {
+        if self.video_pts.is_none() {
+            return Ok(false);
+        }
+        let source = if self.quality_enabled {
+            self.quality
+                .as_ref()
+                .and_then(|q| q.rendered_canvas())
+                .map(|(image, format, extent)| (image, vk::ImageLayout::GENERAL, format, extent))
+        } else {
+            self.video
+                .as_ref()
+                .and_then(|v| v.rendered_canvas())
+                .map(|(image, format, extent)| {
+                    (image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, format, extent)
+                })
+        };
+        let Some((src_image, src_layout, src_format, src_extent)) = source else {
+            return Ok(false);
+        };
+        if src_extent[0] == 0
+            || src_extent[1] == 0
+            || self.sc.extent.width == 0
+            || self.sc.extent.height == 0
+        {
+            return Ok(false);
+        }
+        let src_props = unsafe {
+            self.instance
+                .get_physical_device_format_properties(self.pdev, src_format)
+        };
+        let dst_props = unsafe {
+            self.instance
+                .get_physical_device_format_properties(self.pdev, self.sc.format)
+        };
+        if !src_props
+            .optimal_tiling_features
+            .contains(vk::FormatFeatureFlags::BLIT_SRC)
+            || !dst_props
+                .optimal_tiling_features
+                .contains(vk::FormatFeatureFlags::BLIT_DST)
+        {
+            return Ok(false);
+        }
+        let filter = if src_props
+            .optimal_tiling_features
+            .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR)
+        {
+            vk::Filter::LINEAR
+        } else {
+            vk::Filter::NEAREST
+        };
+        let aim = self.aim.take();
+        let f = self.frame;
+        let fence = self.fences[f];
+        unsafe { self.device.wait_for_fences(&[fence], true, u64::MAX)? };
+        let Some(index) = self.acquire_image(f)? else {
+            self.must_present = true;
+            self.aim = aim;
+            return Ok(true);
+        };
+        unsafe { self.device.reset_fences(&[fence])? };
+        let cb = self.cmds[f];
+        let dst_image = self.sc.images[index as usize];
+        let e = self.sc.extent;
+        let layers = vk::ImageSubresourceLayers {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            mip_level: 0,
+            base_array_layer: 0,
+            layer_count: 1,
+        };
+        unsafe {
+            self.device
+                .reset_command_buffer(cb, vk::CommandBufferResetFlags::empty())?;
+            self.device.begin_command_buffer(
+                cb,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )?;
+            barrier(
+                &self.device,
+                cb,
+                dst_image,
+                (
+                    vk::ImageLayout::UNDEFINED,
+                    vk::PipelineStageFlags2::TRANSFER,
+                    vk::AccessFlags2::NONE,
+                ),
+                (
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    vk::PipelineStageFlags2::TRANSFER,
+                    vk::AccessFlags2::TRANSFER_WRITE,
+                ),
+            );
+            let blit = [vk::ImageBlit::default()
+                .src_subresource(layers)
+                .src_offsets([
+                    vk::Offset3D::default(),
+                    vk::Offset3D {
+                        x: src_extent[0] as i32,
+                        y: src_extent[1] as i32,
+                        z: 1,
+                    },
+                ])
+                .dst_subresource(layers)
+                .dst_offsets([
+                    vk::Offset3D::default(),
+                    vk::Offset3D {
+                        x: e.width as i32,
+                        y: e.height as i32,
+                        z: 1,
+                    },
+                ])];
+            self.device.cmd_blit_image(
+                cb,
+                src_image,
+                src_layout,
+                dst_image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &blit,
+                filter,
+            );
+            barrier(
+                &self.device,
+                cb,
+                dst_image,
+                (
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    vk::PipelineStageFlags2::TRANSFER,
+                    vk::AccessFlags2::TRANSFER_WRITE,
+                ),
+                (
+                    vk::ImageLayout::PRESENT_SRC_KHR,
+                    vk::PipelineStageFlags2::NONE,
+                    vk::AccessFlags2::NONE,
+                ),
+            );
+            self.device.end_command_buffer(cb)?;
+            let wait = [vk::SemaphoreSubmitInfo::default()
+                .semaphore(self.acquired[f])
+                .stage_mask(vk::PipelineStageFlags2::TRANSFER)];
+            let signal = [vk::SemaphoreSubmitInfo::default()
+                .semaphore(self.sc.render_done[index as usize])
+                .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+            let cbs = [vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
+            let _lock = self
+                .decode_context
+                .as_ref()
+                .map(|c| c.submit_lock.lock().unwrap_or_else(|e| e.into_inner()));
+            self.device.queue_submit2(
+                self.queue,
+                &[vk::SubmitInfo2::default()
+                    .wait_semaphore_infos(&wait)
+                    .command_buffer_infos(&cbs)
+                    .signal_semaphore_infos(&signal)],
+                fence,
+            )?;
+        }
+        self.frame = (f + 1) % FRAMES_IN_FLIGHT;
+        let _ = self.present(index)?;
+        self.must_present = true;
+        self.aim = aim;
+        Ok(true)
     }
     pub(super) fn acquire_image(&mut self, slot: usize) -> Res<Option<u32>> {
         let acquired = unsafe {
@@ -1018,10 +1208,18 @@ impl Gpu {
             )
         };
         match acquired {
-            Ok((index, _)) => Ok(Some(index)),
+            Ok((index, suboptimal)) => {
+                if suboptimal {
+                    self.swapchain_suboptimal = true;
+                }
+                Ok(Some(index))
+            }
             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
-                let e = self.sc.extent;
+                let e = self.target_extent;
                 self.recreate(e.width, e.height)?;
+                if let Err(err) = self.ensure_subtitle_format() {
+                    eprintln!("rpv: subtitle pipeline format: {err}");
+                }
                 self.must_present = true;
                 Ok(None)
             }
@@ -1292,10 +1490,13 @@ impl Gpu {
             unsafe { self.swapchain_fn.queue_present(self.queue, &info) }
         };
         match result {
-            Ok(false) => {}
-            Ok(true) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
-                let e = self.sc.extent;
+            Ok(false) if !self.swapchain_suboptimal => {}
+            Ok(_) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+                let e = self.target_extent;
                 self.recreate(e.width, e.height)?;
+                if let Err(err) = self.ensure_subtitle_format() {
+                    eprintln!("rpv: subtitle pipeline format: {err}");
+                }
                 return Ok(vec![]);
             }
             Err(e) => return Err(e.into()),
@@ -1483,8 +1684,11 @@ impl Gpu {
         match result? {
             Some(rows) => Ok(rows),
             None => {
-                let e = self.sc.extent;
+                let e = self.target_extent;
                 self.recreate(e.width, e.height)?;
+                if let Err(err) = self.ensure_subtitle_format() {
+                    eprintln!("rpv: subtitle pipeline format: {err}");
+                }
                 self.must_present = true;
                 Ok(vec![])
             }

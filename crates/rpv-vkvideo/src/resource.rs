@@ -80,7 +80,12 @@ pub(crate) struct Buffer {
     pub handle: vk::Buffer,
     pub memory: vk::DeviceMemory,
     pub size: u64,
+    mapped: *mut u8,
 }
+// SAFETY: `mapped` points exclusively to this buffer's host-visible Vulkan allocation and is
+// dereferenced only while `Buffer` is live, synchronized by the owning decoder/queue.
+unsafe impl Send for Buffer {}
+unsafe impl Sync for Buffer {}
 impl Buffer {
     pub fn new(
         ctx: &Arc<DeviceContext>,
@@ -121,6 +126,7 @@ impl Buffer {
             handle: unsafe { ctx.device.create_buffer(&info, None) }.map_err(vk_error)?,
             memory: vk::DeviceMemory::null(),
             size,
+            mapped: std::ptr::null_mut(),
         };
         let req = unsafe { ctx.device.get_buffer_memory_requirements(b.handle) };
         b.memory = unsafe {
@@ -147,11 +153,31 @@ impl Buffer {
         }
         .map_err(vk_error)?;
         unsafe { ctx.device.bind_buffer_memory(b.handle, b.memory, 0) }.map_err(vk_error)?;
+        if !local {
+            b.mapped = unsafe {
+                ctx.device
+                    .map_memory(b.memory, 0, b.size, vk::MemoryMapFlags::empty())
+            }
+            .map_err(vk_error)?
+            .cast::<u8>();
+        }
         Ok(b)
     }
     pub fn write(&self, data: &[u8]) -> Result<()> {
         if data.len() as u64 > self.size {
             return Err(Error::Invalid("bitstream exceeds buffer".into()));
+        }
+        // Zero only the alignment tail (<= 256 B) past `data.len()` instead of clearing
+        // the entire multi-megabyte bitstream capacity on every packet.
+        let tail_end = data.len().next_multiple_of(256).min(self.size as usize);
+        if !self.mapped.is_null() {
+            unsafe {
+                std::ptr::copy_nonoverlapping(data.as_ptr(), self.mapped, data.len());
+                if tail_end > data.len() {
+                    std::ptr::write_bytes(self.mapped.add(data.len()), 0, tail_end - data.len());
+                }
+            }
+            return Ok(());
         }
         unsafe {
             let p = self
@@ -159,13 +185,21 @@ impl Buffer {
                 .device
                 .map_memory(self.memory, 0, self.size, vk::MemoryMapFlags::empty())
                 .map_err(vk_error)? as *mut u8;
-            std::ptr::write_bytes(p, 0, self.size as usize);
             std::ptr::copy_nonoverlapping(data.as_ptr(), p, data.len());
+            if tail_end > data.len() {
+                std::ptr::write_bytes(p.add(data.len()), 0, tail_end - data.len());
+            }
             self.ctx.device.unmap_memory(self.memory);
         }
         Ok(())
     }
     pub fn read(&self) -> Result<Vec<u8>> {
+        if !self.mapped.is_null() {
+            return Ok(
+                unsafe { std::slice::from_raw_parts(self.mapped as *const u8, self.size as usize) }
+                    .to_vec(),
+            );
+        }
         unsafe {
             let p = self
                 .ctx
@@ -181,6 +215,10 @@ impl Buffer {
 impl Drop for Buffer {
     fn drop(&mut self) {
         unsafe {
+            if !self.mapped.is_null() && self.memory != vk::DeviceMemory::null() {
+                self.ctx.device.unmap_memory(self.memory);
+                self.mapped = std::ptr::null_mut();
+            }
             self.ctx.device.destroy_buffer(self.handle, None);
             if self.memory != vk::DeviceMemory::null() {
                 self.ctx.device.free_memory(self.memory, None);

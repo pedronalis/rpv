@@ -871,8 +871,8 @@ struct Restore {
     wait: Option<rpv_vkvideo::GpuFrame>,
 }
 pub(super) struct Quality {
-    synth_hold: Option<rpv_vkvideo::CanvasHold>,
-    in_flight_gpu: Vec<rpv_vkvideo::GpuFrame>,
+    synth_hold: [Option<rpv_vkvideo::CanvasHold>; FRAMES_IN_FLIGHT],
+    in_flight_gpu: [Vec<rpv_vkvideo::GpuFrame>; FRAMES_IN_FLIGHT],
     saved: [SavedSlot; 2],
     saved_tick: u64,
     saved_disabled: bool,
@@ -933,8 +933,8 @@ impl Quality {
             slicer = Some(Scheduler::new(cuts));
         }
         Ok(Self {
-            synth_hold: None,
-            in_flight_gpu: Vec::new(),
+            synth_hold: std::array::from_fn(|_| None),
+            in_flight_gpu: std::array::from_fn(|_| Vec::new()),
             saved: Default::default(),
             saved_tick: 0,
             saved_disabled: false,
@@ -3065,6 +3065,7 @@ impl Gpu {
         if is_fatal_quality_error(&error) {
             return Err(Box::new(error));
         }
+        let _ = self.wait_all_fences();
         if is_oom(&error) {
             let has_paired = self.quality_neural.paired.is_some()
                 || self.quality_neural.paired_job.is_some();
@@ -3214,6 +3215,7 @@ impl Gpu {
         if !needs {
             return true;
         }
+        let _ = self.wait_all_fences();
         if let Some(q) = self.quality.as_mut() {
             q.saved[slot].invalidate();
             q.saved[slot].canvas = None;
@@ -3463,6 +3465,11 @@ impl Gpu {
         }
         self.quality_neural.next = None;
         self.quality_neural.next_seen = None;
+        unsafe {
+            self.device
+                .wait_for_fences(&self.fences, true, u64::MAX)
+                .map_err(rpv_image_vk::Error::Vulkan)?;
+        }
         self.wait_slices();
         let (old_source, began) = (
             self.quality.as_ref().map(|q| q.pipeline.settings().source),
@@ -3524,6 +3531,9 @@ impl Gpu {
             p.forget_cost();
         }
         if built.is_ok() {
+            if let Some(q) = self.quality.as_mut() {
+                q.pipeline.set_slot(self.frame);
+            }
             self.ensure_osd_format()
                 .map_err(|_| rpv_image_vk::Error::Invalid("osd pipeline format"))?;
             if let Err(e) = self.ensure_subtitle_format() {
@@ -3551,14 +3561,25 @@ impl Gpu {
         reset_peak: bool,
         allow_slicer_show: bool,
     ) -> ImageResult<(Option<u64>, u64, Option<rpv_vkvideo::GpuFrame>)> {
-        let bytes = if !same_picture {
-            if let Frame::Cpu(f) = frame {
-                Some(image_quality::canonical(f)?)
-            } else {
-                None
+        let is_cpu = !same_picture && matches!(frame, Frame::Cpu(_));
+        if self
+            .quality
+            .as_ref()
+            .is_some_and(|q| q.pipeline.shared_slot_buffers(is_cpu))
+        {
+            unsafe {
+                self.device
+                    .wait_for_fences(&self.fences, true, u64::MAX)
+                    .map_err(rpv_image_vk::Error::Vulkan)?;
             }
+        }
+        let cpu_uploaded = if !same_picture
+            && let Frame::Cpu(f) = frame
+        {
+            image_quality::canonical_into(f, &mut self.cpu_upload_scratch)?;
+            true
         } else {
-            None
+            false
         };
         let now_ns = rpv_core::clock::monotonic_ns();
         let refresh_ns = match self.known_refresh_ns() {
@@ -3574,7 +3595,7 @@ impl Gpu {
             Input::Retained
         } else {
             match frame {
-                Frame::Cpu(_) => Input::Cpu(bytes.as_deref().unwrap()),
+                Frame::Cpu(_) => Input::Cpu(&self.cpu_upload_scratch),
                 Frame::Gpu(f) => Input::Gpu(SourceViews {
                     views: [f.luma, f.chroma, f.chroma],
                     layout: vk::ImageLayout::GENERAL,
@@ -3633,6 +3654,11 @@ impl Gpu {
             reset_peak || held_ahead
         });
         if need_reset {
+            unsafe {
+                self.device
+                    .wait_for_fences(&self.fences, true, u64::MAX)
+                    .map_err(rpv_image_vk::Error::Vulkan)?;
+            }
             self.wait_slices();
         }
         let q = self.quality.as_mut().unwrap();
@@ -3662,10 +3688,12 @@ impl Gpu {
                 if shown == Shown::Classic && whole {
                     s.made_whole(key.picture);
                 } else if shown == Shown::Classic && paused && s.wants_own(key.picture) {
-                    let (cpu, gpu) = match (frame, &bytes) {
-                        (Frame::Gpu(g), _) => (None, Some(Frame::Gpu(g.clone()))),
-                        (Frame::Cpu(_), Some(b)) => (Some(b.clone()), None),
-                        (Frame::Cpu(f), None) => (Some(image_quality::canonical(f)?), None),
+                    let (cpu, gpu) = match frame {
+                        Frame::Gpu(g) => (None, Some(Frame::Gpu(g.clone()))),
+                        Frame::Cpu(_) if cpu_uploaded => {
+                            (Some(self.cpu_upload_scratch.clone()), None)
+                        }
+                        Frame::Cpu(f) => (Some(image_quality::canonical(f)?), None),
                     };
                     self.quality_neural.next = Some(Next {
                         id: key.picture,
@@ -3749,7 +3777,15 @@ impl Gpu {
             self.paired_refuse("it could not keep up beside restoration".into());
             self.sync_unified_cuts();
         }
-        Ok((adopt, bytes.map_or(0, |b| b.len() as u64), gpu_wait))
+        Ok((
+            adopt,
+            if cpu_uploaded {
+                self.cpu_upload_scratch.len() as u64
+            } else {
+                0
+            },
+            gpu_wait,
+        ))
     }
     /// Restores a missing endpoint into `saved[slot]` immediately when both `(A, B)` miss on
     /// a cold start, so the main command buffer can prepare the second endpoint cleanly.
@@ -3764,6 +3800,11 @@ impl Gpu {
         reset_peak: bool,
         allow_slicer_show: bool,
     ) -> ImageResult<()> {
+        unsafe {
+            self.device
+                .wait_for_fences(&self.fences, true, u64::MAX)
+                .map_err(rpv_image_vk::Error::Vulkan)?;
+        }
         if !self.ensure_saved_slot(slot, key.settings.canvas) {
             return Err(rpv_image_vk::Error::Invalid(
                 "saved canvas allocation failed",
@@ -3948,13 +3989,13 @@ impl Gpu {
         }
         Ok(())
     }
-    /// The command buffer that records `r` was submitted.
-    fn commit_restore(&mut self, r: Restore, source_ns: Option<i64>) {
+    /// The command buffer that records `r` was submitted on slot `slot`.
+    fn commit_restore(&mut self, slot: usize, r: Restore, source_ns: Option<i64>) {
         let grain_opt = self.quality_options.grain;
         let q = self.quality.as_mut().unwrap();
         q.last_source_ns = source_ns;
         q.pipeline.neural_committed();
-        q.in_flight_gpu.extend(r.wait);
+        q.in_flight_gpu[slot].extend(r.wait);
         q.keep(r.slot, &r.key, r.raw, grain_opt);
     }
 
@@ -3966,12 +4007,15 @@ impl Gpu {
         allow_gentle_cleanup: bool,
         hold: bool,
     ) -> Res<Vec<Row>> {
+        let f = self.frame;
         unsafe {
-            self.device.wait_for_fences(&self.fences, true, u64::MAX)?;
+            self.device
+                .wait_for_fences(&[self.fences[f]], true, u64::MAX)?;
         }
         if let Some(q) = self.quality.as_mut() {
-            q.synth_hold = None;
-            q.in_flight_gpu.clear();
+            q.synth_hold[f] = None;
+            q.in_flight_gpu[f].clear();
+            q.pipeline.set_slot(f);
         }
         // A seek or an open: "rife2x" starts over (the classic path does the same).
         if self.video_pts.is_none() {
@@ -4167,7 +4211,7 @@ impl Gpu {
                     }
                 }
                 if let Some(r) = store {
-                    self.commit_restore(r, source_ns);
+                    self.commit_restore(f, r, source_ns);
                 }
                 if need_encode {
                     let q = self.quality.as_mut().unwrap();
@@ -4233,8 +4277,8 @@ impl Gpu {
                     q.last_synth_id = None;
                 }
                 let upload_len = if !same_picture && let Frame::Cpu(f) = source {
-                    match image_quality::canonical(f) {
-                        Ok(v) => v.len() as u64,
+                    match image_quality::canonical_len(f) {
+                        Ok(len) => len,
                         Err(e) => return self.quality_fallback(e, frame, overlay),
                     }
                 } else {
@@ -4412,6 +4456,11 @@ impl Gpu {
                 let q = self.quality.as_mut().unwrap();
                 q.last_source_ns = source_ns;
                 q.pipeline.neural_committed();
+                if let Frame::Gpu(src) = source {
+                    q.in_flight_gpu[f].push(src.clone());
+                } else if same_picture && let Some(ret) = &q.retained {
+                    q.in_flight_gpu[f].push(ret.clone());
+                }
                 if ahead {
                     if let Some(slot) = save_slot {
                         q.keep(slot, &key, raw, self.quality_options.grain);
@@ -4774,10 +4823,10 @@ impl Gpu {
             }
         }
         if let Some(r) = prepared_miss {
-            self.commit_restore(r, source_ns);
+            self.commit_restore(f, r, source_ns);
         }
         let q = self.quality.as_mut().unwrap();
-        q.synth_hold = synth_hold;
+        q.synth_hold[f] = synth_hold;
         // A first and B second: A is the one overwritten when (B, C) arrives next.
         q.show_saved(sa);
         if need_b {
@@ -4873,6 +4922,12 @@ impl Gpu {
 impl Quality {
     fn cache_picture(&self) -> Option<u64> {
         self.cache.picture()
+    }
+    pub(super) fn rendered_canvas(&self) -> Option<(vk::Image, vk::Format, [u32; 2])> {
+        (self.encoded_id.is_some()
+            || self.last_synth_id.is_some()
+            || self.cache.picture().is_some())
+        .then(|| self.pipeline.encoded())
     }
 }
 

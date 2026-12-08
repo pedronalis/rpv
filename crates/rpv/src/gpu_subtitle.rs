@@ -379,6 +379,8 @@ impl Gpu {
         if !self.subtitle_dirty {
             return;
         }
+        // Single-buffered subtitle staging/storage: drain both slots before mutating masks.
+        let _ = self.wait_all_fences();
         self.subtitle_dirty = false;
         let frame = &self.subtitle_frame;
         if frame.images.is_empty() {
