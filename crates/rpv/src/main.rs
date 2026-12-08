@@ -3905,7 +3905,7 @@ fn update_toast_live(
             rpv::ui::UpdateUi::Downloading(..) | rpv::ui::UpdateUi::Installing(_)
         ) || (matches!(
             update_status,
-            rpv::ui::UpdateUi::Available(_) | rpv::ui::UpdateUi::Failed
+            rpv::ui::UpdateUi::Available(_) | rpv::ui::UpdateUi::Failed(_)
         ) && ui.update_toast_until.is_some_and(|t| now < t)))
 }
 
@@ -3919,7 +3919,7 @@ fn update_ui(status: &rpv::update::Status) -> rpv::ui::UpdateUi {
         Status::Available(r) => UpdateUi::Available(r.version.clone()),
         Status::Downloading { version, percent } => UpdateUi::Downloading(version.clone(), *percent),
         Status::Installing { version } => UpdateUi::Installing(version.clone()),
-        Status::Failed(_) => UpdateUi::Failed,
+        Status::Failed(kind) => UpdateUi::Failed(*kind),
     }
 }
 
@@ -4747,7 +4747,20 @@ impl ApplicationHandler for App {
                     }
                     self.woken = true;
                 }
+                rpv::update::Event::ReadyToRelaunch(path) => {
+                    if self.opts.ui_test.is_none() && self.home.is_none() {
+                        self.save_position();
+                    }
+                    if let Err(e) = rpv::update::relaunch_appimage(&path) {
+                        eprintln!("rpv: update relaunch: {e}");
+                    }
+                    el.exit();
+                    return;
+                }
                 rpv::update::Event::ReadyToExit => {
+                    if self.opts.ui_test.is_none() && self.home.is_none() {
+                        self.save_position();
+                    }
                     el.exit();
                     return;
                 }
@@ -5031,6 +5044,7 @@ fn main() -> ExitCode {
         updater: rpv::update::Updater::new(),
     };
     if !app.opts.automated() {
+        rpv::update::cleanup_stale_temp();
         app.updater.maybe_check_background(app.settings.auto_update);
     }
     if let Some(log) = app.log.as_mut()
@@ -5042,6 +5056,7 @@ fn main() -> ExitCode {
     let result = EventLoop::new()
         .map_err(|e| e.to_string())
         .and_then(|el| el.run_app(&mut app).map_err(|e| e.to_string()));
+    app.updater.cancel();
     // The start screen's picture was not watched: its place stays as it was.
     if app.opts.ui_test.is_none() && app.home.is_none() {
         app.save_position();

@@ -8,7 +8,10 @@ use std::io::Read;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
+#[cfg(not(windows))]
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const RELEASE_API_URL: &str = "https://api.github.com/repos/pedronalis/rpv/releases/latest";
@@ -45,6 +48,60 @@ pub struct Release {
     pub checksums_sig_url: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpdateErrorKind {
+    Network,
+    Signature,
+    Checksum,
+    HttpStatus,
+    Unsupported,
+    Disk,
+    Cancelled,
+    Unknown,
+}
+
+#[derive(Clone, Debug)]
+struct UpdateError {
+    kind: UpdateErrorKind,
+    detail: String,
+}
+
+impl UpdateError {
+    fn new(kind: UpdateErrorKind, detail: impl Into<String>) -> Self {
+        Self {
+            kind,
+            detail: detail.into(),
+        }
+    }
+    fn network(detail: impl Into<String>) -> Self {
+        Self::new(UpdateErrorKind::Network, detail)
+    }
+    fn signature(detail: impl Into<String>) -> Self {
+        Self::new(UpdateErrorKind::Signature, detail)
+    }
+    fn checksum(detail: impl Into<String>) -> Self {
+        Self::new(UpdateErrorKind::Checksum, detail)
+    }
+    fn http_status(detail: impl Into<String>) -> Self {
+        Self::new(UpdateErrorKind::HttpStatus, detail)
+    }
+    fn unsupported(detail: impl Into<String>) -> Self {
+        Self::new(UpdateErrorKind::Unsupported, detail)
+    }
+    fn disk(detail: impl Into<String>) -> Self {
+        Self::new(UpdateErrorKind::Disk, detail)
+    }
+    fn cancelled() -> Self {
+        Self::new(UpdateErrorKind::Cancelled, "update cancelled")
+    }
+}
+
+impl std::fmt::Display for UpdateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.detail)
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Status {
     #[default]
@@ -59,11 +116,12 @@ pub enum Status {
     Installing {
         version: String,
     },
-    Failed(String),
+    Failed(UpdateErrorKind),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ApplyOutcome {
+    ReadyToRelaunch(PathBuf),
     Relaunched,
     OpenedBrowser,
 }
@@ -71,7 +129,54 @@ pub enum ApplyOutcome {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
     StatusChanged(Status),
+    ReadyToRelaunch(PathBuf),
     ReadyToExit,
+}
+
+#[derive(Clone, Default)]
+struct CancelToken {
+    cancelled: Arc<AtomicBool>,
+    #[cfg(not(windows))]
+    active_pid: Arc<Mutex<Option<u32>>>,
+}
+
+impl CancelToken {
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        #[cfg(not(windows))]
+        if let Ok(guard) = self.active_pid.lock()
+            && let Some(pid) = *guard
+            && pid > 0
+            && pid <= i32::MAX as u32
+        {
+            // SAFETY: PID belongs to our un-reaped child process (zombie holds the PID until
+            // cleared under this same lock before `child.wait()`).
+            unsafe {
+                libc::kill(pid as libc::pid_t, libc::SIGTERM);
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn set_pid(&self, pid: u32) {
+        if let Ok(mut guard) = self.active_pid.lock() {
+            *guard = Some(pid);
+        }
+        if self.is_cancelled() {
+            self.cancel();
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn clear_pid(&self) {
+        if let Ok(mut guard) = self.active_pid.lock() {
+            *guard = None;
+        }
+    }
 }
 
 #[cfg(any(test, debug_assertions))]
@@ -320,20 +425,22 @@ impl Json {
 }
 
 struct JsonParser<'a> {
-    src: &'a [u8],
+    src: &'a str,
+    bytes: &'a [u8],
     pos: usize,
 }
 
 impl<'a> JsonParser<'a> {
     fn new(input: &'a str) -> Self {
         Self {
-            src: input.as_bytes(),
+            src: input,
+            bytes: input.as_bytes(),
             pos: 0,
         }
     }
     fn skip_ws(&mut self) {
         while self
-            .src
+            .bytes
             .get(self.pos)
             .is_some_and(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
         {
@@ -342,7 +449,7 @@ impl<'a> JsonParser<'a> {
     }
     fn peek(&mut self) -> Option<u8> {
         self.skip_ws();
-        self.src.get(self.pos).copied()
+        self.bytes.get(self.pos).copied()
     }
     fn parse_value(&mut self, depth: usize) -> Result<Json, String> {
         if depth > 32 {
@@ -360,7 +467,7 @@ impl<'a> JsonParser<'a> {
         }
     }
     fn expect_lit(&mut self, lit: &[u8]) -> Result<(), String> {
-        if self.src.get(self.pos..self.pos + lit.len()) == Some(lit) {
+        if self.bytes.get(self.pos..self.pos + lit.len()) == Some(lit) {
             self.pos += lit.len();
             Ok(())
         } else {
@@ -369,11 +476,11 @@ impl<'a> JsonParser<'a> {
     }
     fn parse_num(&mut self) -> Result<Json, String> {
         let start = self.pos;
-        if self.src.get(self.pos) == Some(&b'-') {
+        if self.bytes.get(self.pos) == Some(&b'-') {
             self.pos += 1;
         }
         let digits_start = self.pos;
-        while self.src.get(self.pos).is_some_and(u8::is_ascii_digit) {
+        while self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
             self.pos += 1;
         }
         if self.pos == digits_start {
@@ -381,91 +488,110 @@ impl<'a> JsonParser<'a> {
         }
         let int_end = self.pos;
         let mut is_float = false;
-        if self.src.get(self.pos) == Some(&b'.') {
+        if self.bytes.get(self.pos) == Some(&b'.') {
             is_float = true;
             self.pos += 1;
-            while self.src.get(self.pos).is_some_and(u8::is_ascii_digit) {
+            while self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
                 self.pos += 1;
             }
         }
-        if matches!(self.src.get(self.pos), Some(b'e' | b'E')) {
+        if matches!(self.bytes.get(self.pos), Some(b'e' | b'E')) {
             is_float = true;
             self.pos += 1;
-            if matches!(self.src.get(self.pos), Some(b'+' | b'-')) {
+            if matches!(self.bytes.get(self.pos), Some(b'+' | b'-')) {
                 self.pos += 1;
             }
-            while self.src.get(self.pos).is_some_and(u8::is_ascii_digit) {
+            while self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
                 self.pos += 1;
             }
         }
-        if is_float || self.src[start] == b'-' {
+        if is_float || self.bytes[start] == b'-' {
             return Ok(Json::Num(0));
         }
-        let s = std::str::from_utf8(&self.src[start..int_end]).map_err(|_| "utf8")?;
-        Ok(Json::Num(s.parse::<u64>().unwrap_or(0)))
+        Ok(Json::Num(self.src[start..int_end].parse::<u64>().unwrap_or(0)))
     }
     fn parse_str(&mut self) -> Result<String, String> {
-        if self.src.get(self.pos) != Some(&b'"') {
+        if self.bytes.get(self.pos) != Some(&b'"') {
             return Err("expected string".into());
         }
         self.pos += 1;
         let mut out = String::new();
-        while let Some(&b) = self.src.get(self.pos) {
+        while self.pos < self.bytes.len() {
+            let chunk_start = self.pos;
+            while let Some(&b) = self.bytes.get(self.pos) {
+                if b == b'"' || b == b'\\' {
+                    break;
+                }
+                if b < 0x20 {
+                    return Err("unescaped control character in json string".into());
+                }
+                self.pos += 1;
+            }
+            if self.pos > chunk_start {
+                out.push_str(&self.src[chunk_start..self.pos]);
+            }
+            let Some(&b) = self.bytes.get(self.pos) else {
+                break;
+            };
             if b == b'"' {
                 self.pos += 1;
                 return Ok(out);
             }
-            if b == b'\\' {
-                self.pos += 1;
-                let esc = *self
-                    .src
-                    .get(self.pos)
-                    .ok_or_else(|| "unterminated escape".to_owned())?;
-                self.pos += 1;
-                match esc {
-                    b'"' => out.push('"'),
-                    b'\\' => out.push('\\'),
-                    b'/' => out.push('/'),
-                    b'b' => out.push('\u{0008}'),
-                    b'f' => out.push('\u{000C}'),
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b't' => out.push('\t'),
-                    b'u' => {
-                        let code = self.read_hex4()?;
-                        if (0xD800..=0xDBFF).contains(&code)
-                            && self.src.get(self.pos..self.pos + 2) == Some(b"\\u")
-                        {
-                            self.pos += 2;
-                            let low = self.read_hex4()?;
-                            let combined = 0x10000
-                                + (((u32::from(code) - 0xD800) << 10) | (u32::from(low) - 0xDC00));
-                            if let Some(c) = char::from_u32(combined) {
-                                out.push(c);
-                            }
-                        } else if let Some(c) = char::from_u32(u32::from(code)) {
-                            out.push(c);
+            // Escape sequence (`\`).
+            self.pos += 1;
+            let esc = *self
+                .bytes
+                .get(self.pos)
+                .ok_or_else(|| "unterminated escape".to_owned())?;
+            self.pos += 1;
+            match esc {
+                b'"' => out.push('"'),
+                b'\\' => out.push('\\'),
+                b'/' => out.push('/'),
+                b'b' => out.push('\u{0008}'),
+                b'f' => out.push('\u{000C}'),
+                b'n' => out.push('\n'),
+                b'r' => out.push('\r'),
+                b't' => out.push('\t'),
+                b'u' => {
+                    let code = self.read_hex4()?;
+                    if (0xD800..=0xDBFF).contains(&code) {
+                        if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
+                            return Err("unpaired high UTF-16 surrogate in json".into());
                         }
+                        self.pos += 2;
+                        let low = self.read_hex4()?;
+                        if !(0xDC00..=0xDFFF).contains(&low) {
+                            return Err("invalid low UTF-16 surrogate in json".into());
+                        }
+                        let combined = 0x10000
+                            + (((u32::from(code) - 0xD800) << 10) | (u32::from(low) - 0xDC00));
+                        let c = char::from_u32(combined)
+                            .ok_or_else(|| "invalid unicode scalar in json".to_owned())?;
+                        out.push(c);
+                    } else if (0xDC00..=0xDFFF).contains(&code) {
+                        return Err("unpaired low UTF-16 surrogate in json".into());
+                    } else {
+                        let c = char::from_u32(u32::from(code))
+                            .ok_or_else(|| "invalid unicode escape in json".to_owned())?;
+                        out.push(c);
                     }
-                    _ => return Err("invalid escape".into()),
                 }
-            } else {
-                let rest =
-                    std::str::from_utf8(&self.src[self.pos..]).map_err(|_| "invalid utf8")?;
-                let ch = rest.chars().next().ok_or_else(|| "eof".to_owned())?;
-                out.push(ch);
-                self.pos += ch.len_utf8();
+                _ => return Err("invalid escape".into()),
             }
         }
         Err("unterminated string".into())
     }
     fn read_hex4(&mut self) -> Result<u16, String> {
         let bytes = self
-            .src
+            .bytes
             .get(self.pos..self.pos + 4)
             .ok_or_else(|| "truncated \\u escape".to_owned())?;
+        if !bytes.iter().all(u8::is_ascii_hexdigit) {
+            return Err("invalid hex escape".into());
+        }
+        let s = &self.src[self.pos..self.pos + 4];
         self.pos += 4;
-        let s = std::str::from_utf8(bytes).map_err(|_| "utf8")?;
         u16::from_str_radix(s, 16).map_err(|_| "invalid hex escape".to_owned())
     }
     fn parse_arr(&mut self, depth: usize) -> Result<Json, String> {
@@ -776,8 +902,66 @@ pub fn parse_sha256sums(text: &str, asset_name: &str) -> Option<String> {
 }
 
 // ---------------------------------------------------------------------------
-// Throttle state (`update-check.txt` beside `posicoes.tsv`)
+// Throttle & ETag state (`update-check.txt` beside `posicoes.tsv`)
 // ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct CheckState {
+    last_secs: Option<u64>,
+    etag: Option<String>,
+    up_to_date_version: Option<String>,
+}
+
+fn sanitize_etag(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 256
+        || trimmed.bytes().any(|b| b.is_ascii_control())
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+fn parse_check_state(raw: &str) -> CheckState {
+    let mut state = CheckState::default();
+    let mut lines = raw.lines();
+    if let Some(first) = lines.next() {
+        state.last_secs = first.trim().parse::<u64>().ok();
+    }
+    for line in lines {
+        let line = line.trim();
+        if let Some(val) = line.strip_prefix("etag=") {
+            state.etag = sanitize_etag(val);
+        } else if let Some(val) = line.strip_prefix("version=") {
+            let v = strip_v(val);
+            if !v.is_empty() && !v.bytes().any(|b| b.is_ascii_control()) {
+                state.up_to_date_version = Some(v.to_owned());
+            }
+        }
+    }
+    state
+}
+
+fn format_check_state(
+    now_secs: u64,
+    etag: Option<&str>,
+    up_to_date_version: Option<&str>,
+) -> String {
+    let mut out = format!("{now_secs}\n");
+    if let (Some(tag), Some(ver)) = (etag.and_then(sanitize_etag), up_to_date_version) {
+        let clean_ver = strip_v(ver);
+        if !clean_ver.is_empty() {
+            out.push_str("etag=");
+            out.push_str(&tag);
+            out.push('\n');
+            out.push_str("version=");
+            out.push_str(clean_ver);
+            out.push('\n');
+        }
+    }
+    out
+}
 
 fn check_state_path() -> Option<PathBuf> {
     crate::controls::state_path()
@@ -791,6 +975,12 @@ fn unix_now_secs() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+/// Returns `true` if `CHECK_INTERVAL` has elapsed since `last_secs`, or if the system clock
+/// jumped backward (`now_secs < last_secs`) so auto-check never stalls indefinitely.
+pub fn check_due(last_secs: u64, now_secs: u64) -> bool {
+    now_secs < last_secs || now_secs - last_secs >= CHECK_INTERVAL.as_secs()
+}
+
 pub fn should_auto_check(now_secs: u64) -> bool {
     if api_url_override().is_some() {
         return true;
@@ -801,20 +991,31 @@ pub fn should_auto_check(now_secs: u64) -> bool {
     let Ok(raw) = fs::read_to_string(path) else {
         return true;
     };
-    let Ok(last) = raw.trim().parse::<u64>() else {
+    let state = parse_check_state(&raw);
+    let Some(last) = state.last_secs else {
         return true;
     };
-    now_secs.saturating_sub(last) >= CHECK_INTERVAL.as_secs()
+    check_due(last, now_secs)
 }
 
-fn record_check_time(now_secs: u64) {
+fn load_check_state() -> CheckState {
+    let Some(path) = check_state_path() else {
+        return CheckState::default();
+    };
+    let Ok(raw) = fs::read_to_string(path) else {
+        return CheckState::default();
+    };
+    parse_check_state(&raw)
+}
+
+fn save_check_state(now_secs: u64, etag: Option<&str>, up_to_date_version: Option<&str>) {
     let Some(path) = check_state_path() else {
         return;
     };
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let _ = fs::write(path, format!("{now_secs}\n"));
+    let _ = fs::write(path, format_check_state(now_secs, etag, up_to_date_version));
 }
 
 // ---------------------------------------------------------------------------
@@ -834,14 +1035,21 @@ struct HttpHead {
     status: u16,
     reason: String,
     location: Option<String>,
+    etag: Option<String>,
     content_length: Option<u64>,
 }
 
 #[cfg(not(windows))]
 #[derive(Debug)]
 enum HopOutcome {
-    Done,
+    Done { etag: Option<String> },
+    NotModified,
     Redirect(String),
+}
+
+enum ConditionalResponse {
+    NotModified,
+    Body { bytes: Vec<u8>, etag: Option<String> },
 }
 
 #[cfg(not(windows))]
@@ -878,6 +1086,7 @@ fn parse_http_head(raw: &[u8]) -> Result<HttpHead, String> {
     let reason = parts.next().unwrap_or("").trim().to_owned();
 
     let mut location = None;
+    let mut etag = None;
     let mut content_length = None;
     for line in lines {
         let Some((name, val)) = line.split_once(':') else {
@@ -887,6 +1096,8 @@ fn parse_http_head(raw: &[u8]) -> Result<HttpHead, String> {
         let val = val.trim();
         if name.eq_ignore_ascii_case("location") && location.is_none() {
             location = Some(val.to_owned());
+        } else if name.eq_ignore_ascii_case("etag") && etag.is_none() {
+            etag = sanitize_etag(val);
         } else if name.eq_ignore_ascii_case("content-length") && content_length.is_none() {
             content_length = val.parse::<u64>().ok();
         }
@@ -895,6 +1106,7 @@ fn parse_http_head(raw: &[u8]) -> Result<HttpHead, String> {
         status,
         reason,
         location,
+        etag,
         content_length,
     })
 }
@@ -938,9 +1150,10 @@ fn read_curl_headers(
 }
 
 #[cfg(not(windows))]
-fn parse_wget_stderr(stderr: &str) -> (Option<u16>, Option<String>) {
+fn parse_wget_stderr(stderr: &str) -> (Option<u16>, Option<String>, Option<String>) {
     let mut status: Option<u16> = None;
     let mut location: Option<String> = None;
+    let mut etag: Option<String> = None;
     for raw_line in stderr.lines() {
         let line = raw_line.trim();
         if let Some(rest) = line.strip_prefix("HTTP response ") {
@@ -962,16 +1175,35 @@ fn parse_wget_stderr(stderr: &str) -> (Option<u16>, Option<String>) {
                     location = Some(target.to_owned());
                 }
             }
-        } else if let Some((k, v)) = line.split_once(':')
-            && k.trim().eq_ignore_ascii_case("location")
-        {
-            let target = v.split_whitespace().next().unwrap_or("");
-            if !target.is_empty() {
-                location = Some(target.to_owned());
+        } else if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim();
+            if key.eq_ignore_ascii_case("location") {
+                let target = v.split_whitespace().next().unwrap_or("");
+                if !target.is_empty() {
+                    location = Some(target.to_owned());
+                }
+            } else if key.eq_ignore_ascii_case("etag") && etag.is_none() {
+                etag = sanitize_etag(v);
             }
         }
     }
-    (status, location)
+    (status, location, etag)
+}
+
+#[cfg(not(windows))]
+fn kill_and_reap(child: &mut std::process::Child, cancel: &CancelToken) {
+    let _ = child.kill();
+    cancel.clear_pid();
+    let _ = child.wait();
+}
+
+#[cfg(not(windows))]
+fn reap_child(
+    child: &mut std::process::Child,
+    cancel: &CancelToken,
+) -> std::io::Result<std::process::ExitStatus> {
+    cancel.clear_pid();
+    child.wait()
 }
 
 #[cfg(not(windows))]
@@ -985,10 +1217,14 @@ fn fetch_hop_curl_strict(
     url: &str,
     max_bytes: Option<usize>,
     max_time_secs: &str,
-    accept: Option<&str>,
+    extra_headers: &[String],
     allow_localhost: bool,
-    on_event: &mut impl FnMut(HttpEvent<'_>) -> Result<(), String>,
-) -> Result<Option<HopOutcome>, String> {
+    cancel: &CancelToken,
+    on_event: &mut impl FnMut(HttpEvent<'_>) -> Result<(), UpdateError>,
+) -> Result<Option<HopOutcome>, UpdateError> {
+    if cancel.is_cancelled() {
+        return Err(UpdateError::cancelled());
+    }
     let ua = user_agent();
     let mut curl = Command::new("curl");
     curl.args([
@@ -1003,7 +1239,7 @@ fn fetch_hop_curl_strict(
         "-A",
         &ua,
     ]);
-    if let Some(hdr) = accept {
+    for hdr in extra_headers {
         curl.args(["-H", hdr]);
     }
     if !allow_localhost {
@@ -1017,66 +1253,83 @@ fn fetch_hop_curl_strict(
     let mut child = match curl.spawn() {
         Ok(c) => c,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("curl: {e}")),
+        Err(e) => return Err(UpdateError::network(format!("curl: {e}"))),
     };
+    cancel.set_pid(child.id());
 
-    let mut stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "curl stdout unavailable".to_owned())?;
+    let mut stdout = match child.stdout.take() {
+        Some(s) => s,
+        None => {
+            kill_and_reap(&mut child, cancel);
+            return Err(UpdateError::network("curl stdout unavailable"));
+        }
+    };
     let mut head_buf = Vec::new();
     let (head, initial_body) = match read_curl_headers(&mut stdout, &mut head_buf) {
         Ok(v) => v,
         Err(e) => {
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_and_reap(&mut child, cancel);
+            if cancel.is_cancelled() {
+                return Err(UpdateError::cancelled());
+            }
             let mut err_buf = String::new();
             if let Some(mut se) = child.stderr.take() {
                 let _ = se.read_to_string(&mut err_buf);
             }
             let detail = err_buf.trim();
-            return Err(if detail.is_empty() {
+            return Err(UpdateError::network(if detail.is_empty() {
                 e
             } else {
                 format!("curl failed: {detail}")
-            });
+            }));
         }
     };
 
     if is_redirect_status(head.status) {
-        let _ = child.kill();
-        let _ = child.wait();
+        kill_and_reap(&mut child, cancel);
         let loc = head
             .location
-            .ok_or_else(|| format!("HTTP {} missing Location header", head.status))?;
+            .ok_or_else(|| UpdateError::http_status(format!("HTTP {} missing Location header", head.status)))?;
         return Ok(Some(HopOutcome::Redirect(loc)));
     }
+    if head.status == 304 {
+        kill_and_reap(&mut child, cancel);
+        return Ok(Some(HopOutcome::NotModified));
+    }
     if head.status != 200 {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(format!("HTTP {}", head.status));
+        kill_and_reap(&mut child, cancel);
+        return Err(UpdateError::http_status(format!("HTTP {}", head.status)));
     }
     if let (Some(limit), Some(cl)) = (max_bytes, head.content_length)
         && cl > limit as u64
     {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(format!("response exceeds limit ({limit} bytes)"));
+        kill_and_reap(&mut child, cancel);
+        return Err(UpdateError::http_status(format!(
+            "response exceeds limit ({limit} bytes)"
+        )));
     }
 
-    on_event(HttpEvent::Start(head.content_length))?;
+    if let Err(e) = on_event(HttpEvent::Start(head.content_length)) {
+        kill_and_reap(&mut child, cancel);
+        return Err(e);
+    }
     let mut total: usize = 0;
-    let mut deliver = |data: &[u8]| -> Result<(), String> {
+    let mut deliver = |data: &[u8]| -> Result<(), UpdateError> {
+        if cancel.is_cancelled() {
+            return Err(UpdateError::cancelled());
+        }
         if data.is_empty() {
             return Ok(());
         }
         let next = total
             .checked_add(data.len())
-            .ok_or_else(|| "response size overflow".to_owned())?;
+            .ok_or_else(|| UpdateError::http_status("response size overflow"))?;
         if let Some(limit) = max_bytes
             && next > limit
         {
-            return Err(format!("response exceeds limit ({limit} bytes)"));
+            return Err(UpdateError::http_status(format!(
+                "response exceeds limit ({limit} bytes)"
+            )));
         }
         on_event(HttpEvent::Chunk(data))?;
         total = next;
@@ -1084,40 +1337,51 @@ fn fetch_hop_curl_strict(
     };
 
     if let Err(e) = deliver(&initial_body) {
-        let _ = child.kill();
-        let _ = child.wait();
+        kill_and_reap(&mut child, cancel);
         return Err(e);
     }
 
     let mut buf = [0u8; 64 * 1024];
     loop {
+        if cancel.is_cancelled() {
+            kill_and_reap(&mut child, cancel);
+            return Err(UpdateError::cancelled());
+        }
         let n = match stdout.read(&mut buf) {
             Ok(n) => n,
             Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("curl read: {e}"));
+                kill_and_reap(&mut child, cancel);
+                if cancel.is_cancelled() {
+                    return Err(UpdateError::cancelled());
+                }
+                return Err(UpdateError::network(format!("curl read: {e}")));
             }
         };
         if n == 0 {
             break;
         }
         if let Err(e) = deliver(&buf[..n]) {
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_and_reap(&mut child, cancel);
             return Err(e);
         }
     }
 
-    let exit = child.wait().map_err(|e| format!("curl wait: {e}"))?;
+    let exit = reap_child(&mut child, cancel)
+        .map_err(|e| UpdateError::network(format!("curl wait: {e}")))?;
+    if cancel.is_cancelled() {
+        return Err(UpdateError::cancelled());
+    }
     if !exit.success() {
         let mut err_buf = String::new();
         if let Some(mut se) = child.stderr.take() {
             let _ = se.read_to_string(&mut err_buf);
         }
-        return Err(format!("curl failed ({exit}): {}", err_buf.trim()));
+        return Err(UpdateError::network(format!(
+            "curl failed ({exit}): {}",
+            err_buf.trim()
+        )));
     }
-    Ok(Some(HopOutcome::Done))
+    Ok(Some(HopOutcome::Done { etag: head.etag }))
 }
 
 #[cfg(not(windows))]
@@ -1125,10 +1389,14 @@ fn fetch_hop_wget(
     url: &str,
     max_bytes: Option<usize>,
     timeout_secs: &str,
-    accept: Option<&str>,
+    extra_headers: &[String],
     allow_localhost: bool,
-    on_event: &mut impl FnMut(HttpEvent<'_>) -> Result<(), String>,
-) -> Result<HopOutcome, String> {
+    cancel: &CancelToken,
+    on_event: &mut impl FnMut(HttpEvent<'_>) -> Result<(), UpdateError>,
+) -> Result<HopOutcome, UpdateError> {
+    if cancel.is_cancelled() {
+        return Err(UpdateError::cancelled());
+    }
     let ua = user_agent();
     let mut wget = Command::new("wget");
     wget.args([
@@ -1140,7 +1408,7 @@ fn fetch_hop_wget(
         "-U",
         &ua,
     ]);
-    if let Some(hdr) = accept {
+    for hdr in extra_headers {
         wget.arg(format!("--header={hdr}"));
     }
     if !allow_localhost {
@@ -1151,11 +1419,18 @@ fn fetch_hop_wget(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let mut child = wget.spawn().map_err(|e| format!("wget: {e}"))?;
-    let mut stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "wget stdout unavailable".to_owned())?;
+    let mut child = wget
+        .spawn()
+        .map_err(|e| UpdateError::network(format!("wget: {e}")))?;
+    cancel.set_pid(child.id());
+
+    let mut stdout = match child.stdout.take() {
+        Some(s) => s,
+        None => {
+            kill_and_reap(&mut child, cancel);
+            return Err(UpdateError::network("wget stdout unavailable"));
+        }
+    };
     let stderr_pipe = child.stderr.take();
     let stderr_handle = std::thread::spawn(move || -> String {
         let Some(mut se) = stderr_pipe else {
@@ -1181,13 +1456,20 @@ fn fetch_hop_wget(
     let mut total: usize = 0;
     let mut buf = [0u8; 64 * 1024];
     loop {
+        if cancel.is_cancelled() {
+            kill_and_reap(&mut child, cancel);
+            let _ = stderr_handle.join();
+            return Err(UpdateError::cancelled());
+        }
         let n = match stdout.read(&mut buf) {
             Ok(n) => n,
             Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_and_reap(&mut child, cancel);
                 let _ = stderr_handle.join();
-                return Err(format!("wget read: {e}"));
+                if cancel.is_cancelled() {
+                    return Err(UpdateError::cancelled());
+                }
+                return Err(UpdateError::network(format!("wget read: {e}")));
             }
         };
         if n == 0 {
@@ -1195,58 +1477,69 @@ fn fetch_hop_wget(
         }
         let next = total
             .checked_add(n)
-            .ok_or_else(|| "response size overflow".to_owned())?;
+            .ok_or_else(|| UpdateError::http_status("response size overflow"))?;
         if let Some(limit) = max_bytes
             && next > limit
         {
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_and_reap(&mut child, cancel);
             let _ = stderr_handle.join();
-            return Err(format!("response exceeds limit ({limit} bytes)"));
+            return Err(UpdateError::http_status(format!(
+                "response exceeds limit ({limit} bytes)"
+            )));
         }
         if !started {
             started = true;
             if let Err(e) = on_event(HttpEvent::Start(None)) {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_and_reap(&mut child, cancel);
                 let _ = stderr_handle.join();
                 return Err(e);
             }
         }
         if let Err(e) = on_event(HttpEvent::Chunk(&buf[..n])) {
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_and_reap(&mut child, cancel);
             let _ = stderr_handle.join();
             return Err(e);
         }
         total = next;
     }
 
-    let exit = child.wait().map_err(|e| format!("wget wait: {e}"))?;
+    let exit = reap_child(&mut child, cancel)
+        .map_err(|e| UpdateError::network(format!("wget wait: {e}")))?;
     let stderr_text = stderr_handle.join().unwrap_or_default();
-    let (status, location) = parse_wget_stderr(&stderr_text);
+    if cancel.is_cancelled() {
+        return Err(UpdateError::cancelled());
+    }
+    let (status, location, etag) = parse_wget_stderr(&stderr_text);
 
     if let Some(code) = status
         && is_redirect_status(code)
     {
-        let loc = location.ok_or_else(|| format!("HTTP {code} missing Location header"))?;
+        let loc = location.ok_or_else(|| {
+            UpdateError::http_status(format!("HTTP {code} missing Location header"))
+        })?;
         return Ok(HopOutcome::Redirect(loc));
     }
     if let Some(loc) = location {
         return Ok(HopOutcome::Redirect(loc));
     }
+    if status == Some(304) {
+        return Ok(HopOutcome::NotModified);
+    }
     if let Some(code) = status
         && code != 200
     {
-        return Err(format!("HTTP {code}"));
+        return Err(UpdateError::http_status(format!("HTTP {code}")));
     }
     if !exit.success() {
-        return Err(format!("wget failed ({exit}): {}", stderr_text.trim()));
+        return Err(UpdateError::network(format!(
+            "wget failed ({exit}): {}",
+            stderr_text.trim()
+        )));
     }
     if !started {
         on_event(HttpEvent::Start(None))?;
     }
-    Ok(HopOutcome::Done)
+    Ok(HopOutcome::Done { etag })
 }
 
 #[cfg(not(windows))]
@@ -1254,21 +1547,26 @@ fn http_fetch_unix(
     url: &str,
     max_bytes: Option<usize>,
     max_time_secs: &str,
-    accept: Option<&str>,
+    extra_headers: &[String],
     allow_localhost: bool,
     prefer_wget_only: bool,
-    mut on_event: impl FnMut(HttpEvent<'_>) -> Result<(), String>,
-) -> Result<(), String> {
+    cancel: &CancelToken,
+    mut on_event: impl FnMut(HttpEvent<'_>) -> Result<(), UpdateError>,
+) -> Result<Option<Option<String>>, UpdateError> {
     let mut current_url = url.to_owned();
     for hop in 0..=MAX_REDIRECTS {
-        validate_url(&current_url, allow_localhost)?;
+        if cancel.is_cancelled() {
+            return Err(UpdateError::cancelled());
+        }
+        validate_url(&current_url, allow_localhost).map_err(UpdateError::signature)?;
         let outcome = if prefer_wget_only {
             fetch_hop_wget(
                 &current_url,
                 max_bytes,
                 max_time_secs,
-                accept,
+                extra_headers,
                 allow_localhost,
+                cancel,
                 &mut on_event,
             )?
         } else {
@@ -1276,8 +1574,9 @@ fn http_fetch_unix(
                 &current_url,
                 max_bytes,
                 max_time_secs,
-                accept,
+                extra_headers,
                 allow_localhost,
+                cancel,
                 &mut on_event,
             )? {
                 Some(outcome) => outcome,
@@ -1285,25 +1584,62 @@ fn http_fetch_unix(
                     &current_url,
                     max_bytes,
                     max_time_secs,
-                    accept,
+                    extra_headers,
                     allow_localhost,
+                    cancel,
                     &mut on_event,
                 )?,
             }
         };
         match outcome {
-            HopOutcome::Done => return Ok(()),
+            HopOutcome::Done { etag } => return Ok(Some(etag)),
+            HopOutcome::NotModified => return Ok(None),
             HopOutcome::Redirect(loc) => {
                 if hop == MAX_REDIRECTS {
-                    return Err(format!("too many redirects (limit {MAX_REDIRECTS})"));
+                    return Err(UpdateError::http_status(format!(
+                        "too many redirects (limit {MAX_REDIRECTS})"
+                    )));
                 }
-                let next = resolve_redirect_url(&current_url, &loc)?;
-                validate_url(&next, allow_localhost)?;
+                let next =
+                    resolve_redirect_url(&current_url, &loc).map_err(UpdateError::signature)?;
+                validate_url(&next, allow_localhost).map_err(UpdateError::signature)?;
                 current_url = next;
             }
         }
     }
-    Err(format!("too many redirects (limit {MAX_REDIRECTS})"))
+    Err(UpdateError::http_status(format!(
+        "too many redirects (limit {MAX_REDIRECTS})"
+    )))
+}
+
+#[cfg(not(windows))]
+fn http_get_conditional(
+    url: &str,
+    max_bytes: usize,
+    extra_headers: &[String],
+    allow_localhost: bool,
+    cancel: &CancelToken,
+) -> Result<ConditionalResponse, UpdateError> {
+    let mut out = Vec::new();
+    match http_fetch_unix(
+        url,
+        Some(max_bytes),
+        "30",
+        extra_headers,
+        allow_localhost,
+        false,
+        cancel,
+        |ev| {
+            match ev {
+                HttpEvent::Start(_) => out.clear(),
+                HttpEvent::Chunk(chunk) => out.extend_from_slice(chunk),
+            }
+            Ok(())
+        },
+    )? {
+        None => Ok(ConditionalResponse::NotModified),
+        Some(etag) => Ok(ConditionalResponse::Body { bytes: out, etag }),
+    }
 }
 
 #[cfg(not(windows))]
@@ -1312,24 +1648,13 @@ fn http_get_bytes(
     max_bytes: usize,
     accept: Option<&str>,
     allow_localhost: bool,
-) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
-    http_fetch_unix(
-        url,
-        Some(max_bytes),
-        "30",
-        accept,
-        allow_localhost,
-        false,
-        |ev| {
-            match ev {
-                HttpEvent::Start(_) => out.clear(),
-                HttpEvent::Chunk(chunk) => out.extend_from_slice(chunk),
-            }
-            Ok(())
-        },
-    )?;
-    Ok(out)
+    cancel: &CancelToken,
+) -> Result<Vec<u8>, UpdateError> {
+    let headers: Vec<String> = accept.into_iter().map(str::to_owned).collect();
+    match http_get_conditional(url, max_bytes, &headers, allow_localhost, cancel)? {
+        ConditionalResponse::Body { bytes, .. } => Ok(bytes),
+        ConditionalResponse::NotModified => Err(UpdateError::http_status("unexpected HTTP 304")),
+    }
 }
 
 #[cfg(not(windows))]
@@ -1338,8 +1663,9 @@ fn http_download_file(
     dest: &Path,
     expected_size: u64,
     allow_localhost: bool,
+    cancel: &CancelToken,
     mut on_progress: impl FnMut(Option<u8>),
-) -> Result<(), String> {
+) -> Result<(), UpdateError> {
     let mut file: Option<File> = None;
     let mut total = expected_size;
     let mut done: u64 = 0;
@@ -1348,9 +1674,10 @@ fn http_download_file(
         url,
         None,
         "600",
-        None,
+        &[],
         allow_localhost,
         false,
+        cancel,
         |ev| match ev {
             HttpEvent::Start(cl) => {
                 if total == 0
@@ -1361,15 +1688,18 @@ fn http_download_file(
                 }
                 done = 0;
                 last_pct = None;
-                file = Some(File::create(dest).map_err(|e| format!("{}: {e}", dest.display()))?);
+                file = Some(
+                    File::create(dest)
+                        .map_err(|e| UpdateError::disk(format!("{}: {e}", dest.display())))?,
+                );
                 Ok(())
             }
             HttpEvent::Chunk(chunk) => {
                 let f = file
                     .as_mut()
-                    .ok_or_else(|| "download output not initialized".to_owned())?;
+                    .ok_or_else(|| UpdateError::disk("download output not initialized"))?;
                 f.write_all(chunk)
-                    .map_err(|e| format!("{}: {e}", dest.display()))?;
+                    .map_err(|e| UpdateError::disk(format!("{}: {e}", dest.display())))?;
                 done += chunk.len() as u64;
                 if let Some(pct) = (done.min(total) * 100).checked_div(total) {
                     let pct = pct as u8;
@@ -1383,7 +1713,8 @@ fn http_download_file(
         },
     )?;
     if let Some(mut f) = file {
-        f.flush().map_err(|e| format!("{}: {e}", dest.display()))?;
+        f.flush()
+            .map_err(|e| UpdateError::disk(format!("{}: {e}", dest.display())))?;
     }
     on_progress(Some(100));
     Ok(())
@@ -1391,7 +1722,10 @@ fn http_download_file(
 
 #[cfg(windows)]
 mod win_http {
-    use super::{MAX_REDIRECTS, resolve_redirect_url, validate_url};
+    use super::{
+        CancelToken, ConditionalResponse, MAX_REDIRECTS, UpdateError, resolve_redirect_url,
+        sanitize_etag, validate_url,
+    };
     use std::ffi::c_void;
     use std::fs::File;
     use std::io::Write;
@@ -1409,6 +1743,7 @@ mod win_http {
     const WINHTTP_QUERY_CONTENT_LENGTH: u32 = 5;
     const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
     const WINHTTP_QUERY_LOCATION: u32 = 33;
+    const WINHTTP_QUERY_ETAG: u32 = 54;
     const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
 
     #[link(name = "winhttp")]
@@ -1534,14 +1869,14 @@ mod win_http {
         })
     }
 
-    fn query_location_header(req: *mut c_void) -> Result<String, String> {
+    fn query_string_header(req: *mut c_void, info_level: u32) -> Option<String> {
         let mut buf = vec![0u16; 4096];
         let mut byte_len = (buf.len() * 2) as u32;
         let mut idx: u32 = 0;
         let ok = unsafe {
             WinHttpQueryHeaders(
                 req,
-                WINHTTP_QUERY_LOCATION,
+                info_level,
                 null(),
                 buf.as_mut_ptr().cast(),
                 &raw mut byte_len,
@@ -1549,11 +1884,22 @@ mod win_http {
             )
         };
         if ok == 0 {
-            return Err("redirect missing Location header".into());
+            return None;
         }
         let units = (byte_len as usize) / 2;
         let s = String::from_utf16_lossy(&buf[..units]);
-        Ok(s.trim_end_matches('\0').trim().to_owned())
+        let trimmed = s.trim_end_matches('\0').trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    }
+
+    fn query_location_header(req: *mut c_void) -> Result<String, UpdateError> {
+        query_string_header(req, WINHTTP_QUERY_LOCATION)
+            .ok_or_else(|| UpdateError::http_status("redirect missing Location header"))
+    }
+
+    enum FetchOutcome {
+        NotModified,
+        Done { etag: Option<String> },
     }
 
     fn fetch_into(
@@ -1561,10 +1907,14 @@ mod win_http {
         max_bytes: Option<usize>,
         allow_localhost: bool,
         receive_ms: i32,
-        accept: Option<&str>,
+        extra_headers: &[String],
+        cancel: &CancelToken,
         mut on_total: impl FnMut(u64),
-        mut on_chunk: impl FnMut(&[u8]) -> Result<(), String>,
-    ) -> Result<(), String> {
+        mut on_chunk: impl FnMut(&[u8]) -> Result<(), UpdateError>,
+    ) -> Result<FetchOutcome, UpdateError> {
+        if cancel.is_cancelled() {
+            return Err(UpdateError::cancelled());
+        }
         let ua = wide(&super::user_agent());
         let session = unsafe {
             let h = WinHttpOpen(
@@ -1587,7 +1937,7 @@ mod win_http {
             }
         };
         if session.is_null() {
-            return Err("WinHttpOpen failed".into());
+            return Err(UpdateError::network("WinHttpOpen failed"));
         }
         let session = Handle(session);
         let policy: u32 = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
@@ -1625,19 +1975,28 @@ mod win_http {
 
         let mut current_url = url.to_owned();
         let verb = wide("GET");
-        let headers_w = accept.map(wide);
-        let (headers_ptr, headers_len) = match &headers_w {
+        let joined_headers = if extra_headers.is_empty() {
+            None
+        } else {
+            let mut s = extra_headers.join("\r\n");
+            s.push_str("\r\n");
+            Some(wide(&s))
+        };
+        let (headers_ptr, headers_len) = match &joined_headers {
             Some(w) => (w.as_ptr(), w.len().saturating_sub(1) as u32),
             None => (null(), 0),
         };
 
         for hop in 0..=MAX_REDIRECTS {
-            validate_url(&current_url, allow_localhost)?;
-            let parts = split_url(&current_url)?;
+            if cancel.is_cancelled() {
+                return Err(UpdateError::cancelled());
+            }
+            validate_url(&current_url, allow_localhost).map_err(UpdateError::signature)?;
+            let parts = split_url(&current_url).map_err(UpdateError::signature)?;
             let host_w = wide(&parts.host);
             let conn = unsafe { WinHttpConnect(session.0, host_w.as_ptr(), parts.port, 0) };
             if conn.is_null() {
-                return Err("WinHttpConnect failed".into());
+                return Err(UpdateError::network("WinHttpConnect failed"));
             }
             let conn = Handle(conn);
             let path_w = wide(parts.path);
@@ -1654,7 +2013,7 @@ mod win_http {
                 )
             };
             if req.is_null() {
-                return Err("WinHttpOpenRequest failed".into());
+                return Err(UpdateError::network("WinHttpOpenRequest failed"));
             }
             let req = Handle(req);
             unsafe {
@@ -1669,7 +2028,7 @@ mod win_http {
             let ok =
                 unsafe { WinHttpSendRequest(req.0, headers_ptr, headers_len, null(), 0, 0, 0) };
             if ok == 0 || unsafe { WinHttpReceiveResponse(req.0, null_mut()) } == 0 {
-                return Err("HTTP request failed".into());
+                return Err(UpdateError::network("HTTP request failed"));
             }
             let mut status: u32 = 0;
             let mut status_len = size_of::<u32>() as u32;
@@ -1685,21 +2044,29 @@ mod win_http {
                 )
             } == 0
             {
-                return Err("WinHttpQueryHeaders status failed".into());
+                return Err(UpdateError::network("WinHttpQueryHeaders status failed"));
             }
             if matches!(status, 301 | 302 | 303 | 307 | 308) {
                 if hop == MAX_REDIRECTS {
-                    return Err(format!("too many redirects (limit {MAX_REDIRECTS})"));
+                    return Err(UpdateError::http_status(format!(
+                        "too many redirects (limit {MAX_REDIRECTS})"
+                    )));
                 }
                 let loc = query_location_header(req.0)?;
-                let next = resolve_redirect_url(&current_url, &loc)?;
-                validate_url(&next, allow_localhost)?;
+                let next =
+                    resolve_redirect_url(&current_url, &loc).map_err(UpdateError::signature)?;
+                validate_url(&next, allow_localhost).map_err(UpdateError::signature)?;
                 current_url = next;
                 continue;
             }
-            if status != 200 {
-                return Err(format!("HTTP {status}"));
+            if status == 304 {
+                return Ok(FetchOutcome::NotModified);
             }
+            if status != 200 {
+                return Err(UpdateError::http_status(format!("HTTP {status}")));
+            }
+            let etag = query_string_header(req.0, WINHTTP_QUERY_ETAG)
+                .and_then(|v| sanitize_etag(&v));
             let mut content_len: u32 = 0;
             let mut cl_size = size_of::<u32>() as u32;
             let mut cl_idx: u32 = 0;
@@ -1717,7 +2084,9 @@ mod win_http {
                 if let Some(limit) = max_bytes
                     && u64::from(content_len) > limit as u64
                 {
-                    return Err(format!("response exceeds limit ({limit} bytes)"));
+                    return Err(UpdateError::http_status(format!(
+                        "response exceeds limit ({limit} bytes)"
+                    )));
                 }
                 on_total(u64::from(content_len));
             }
@@ -1725,6 +2094,9 @@ mod win_http {
             let mut total_read: usize = 0;
             let mut buf = [0u8; 64 * 1024];
             loop {
+                if cancel.is_cancelled() {
+                    return Err(UpdateError::cancelled());
+                }
                 let mut read: u32 = 0;
                 if unsafe {
                     WinHttpReadData(
@@ -1735,7 +2107,7 @@ mod win_http {
                     )
                 } == 0
                 {
-                    return Err("WinHttpReadData failed".into());
+                    return Err(UpdateError::network("WinHttpReadData failed"));
                 }
                 if read == 0 {
                     break;
@@ -1743,18 +2115,48 @@ mod win_http {
                 let n = read as usize;
                 let next = total_read
                     .checked_add(n)
-                    .ok_or_else(|| "response size overflow".to_owned())?;
+                    .ok_or_else(|| UpdateError::http_status("response size overflow"))?;
                 if let Some(limit) = max_bytes
                     && next > limit
                 {
-                    return Err(format!("response exceeds limit ({limit} bytes)"));
+                    return Err(UpdateError::http_status(format!(
+                        "response exceeds limit ({limit} bytes)"
+                    )));
                 }
                 on_chunk(&buf[..n])?;
                 total_read = next;
             }
-            return Ok(());
+            return Ok(FetchOutcome::Done { etag });
         }
-        Err(format!("too many redirects (limit {MAX_REDIRECTS})"))
+        Err(UpdateError::http_status(format!(
+            "too many redirects (limit {MAX_REDIRECTS})"
+        )))
+    }
+
+    pub fn get_conditional(
+        url: &str,
+        max_bytes: usize,
+        extra_headers: &[String],
+        allow_localhost: bool,
+        cancel: &CancelToken,
+    ) -> Result<ConditionalResponse, UpdateError> {
+        let mut out = Vec::new();
+        match fetch_into(
+            url,
+            Some(max_bytes),
+            allow_localhost,
+            30_000,
+            extra_headers,
+            cancel,
+            |_| {},
+            |chunk| {
+                out.extend_from_slice(chunk);
+                Ok(())
+            },
+        )? {
+            FetchOutcome::NotModified => Ok(ConditionalResponse::NotModified),
+            FetchOutcome::Done { etag } => Ok(ConditionalResponse::Body { bytes: out, etag }),
+        }
     }
 
     pub fn get_bytes(
@@ -1762,22 +2164,15 @@ mod win_http {
         max_bytes: usize,
         accept: Option<&str>,
         allow_localhost: bool,
-    ) -> Result<Vec<u8>, String> {
-        let mut out = Vec::new();
-        let hdr = accept.map(|h| format!("{h}\r\n"));
-        fetch_into(
-            url,
-            Some(max_bytes),
-            allow_localhost,
-            30_000,
-            hdr.as_deref(),
-            |_| {},
-            |chunk| {
-                out.extend_from_slice(chunk);
-                Ok(())
-            },
-        )?;
-        Ok(out)
+        cancel: &CancelToken,
+    ) -> Result<Vec<u8>, UpdateError> {
+        let headers: Vec<String> = accept.into_iter().map(str::to_owned).collect();
+        match get_conditional(url, max_bytes, &headers, allow_localhost, cancel)? {
+            ConditionalResponse::Body { bytes, .. } => Ok(bytes),
+            ConditionalResponse::NotModified => {
+                Err(UpdateError::http_status("unexpected HTTP 304"))
+            }
+        }
     }
 
     pub fn download_file(
@@ -1785,9 +2180,11 @@ mod win_http {
         dest: &Path,
         expected_size: u64,
         allow_localhost: bool,
+        cancel: &CancelToken,
         mut on_progress: impl FnMut(Option<u8>),
-    ) -> Result<(), String> {
-        let mut file = File::create(dest).map_err(|e| format!("{}: {e}", dest.display()))?;
+    ) -> Result<(), UpdateError> {
+        let mut file = File::create(dest)
+            .map_err(|e| UpdateError::disk(format!("{}: {e}", dest.display())))?;
         let total = std::cell::Cell::new(expected_size);
         let mut done: u64 = 0;
         let mut last_pct = None;
@@ -1796,7 +2193,8 @@ mod win_http {
             None,
             allow_localhost,
             600_000,
-            None,
+            &[],
+            cancel,
             |cl| {
                 if total.get() == 0 && cl > 0 {
                     total.set(cl);
@@ -1804,7 +2202,7 @@ mod win_http {
             },
             |chunk| {
                 file.write_all(chunk)
-                    .map_err(|e| format!("{}: {e}", dest.display()))?;
+                    .map_err(|e| UpdateError::disk(format!("{}: {e}", dest.display())))?;
                 done += chunk.len() as u64;
                 let total = total.get();
                 if let Some(pct) = (done.min(total) * 100).checked_div(total) {
@@ -1818,10 +2216,21 @@ mod win_http {
             },
         )?;
         file.flush()
-            .map_err(|e| format!("{}: {e}", dest.display()))?;
+            .map_err(|e| UpdateError::disk(format!("{}: {e}", dest.display())))?;
         on_progress(Some(100));
         Ok(())
     }
+}
+
+#[cfg(windows)]
+fn http_get_conditional(
+    url: &str,
+    max_bytes: usize,
+    extra_headers: &[String],
+    allow_localhost: bool,
+    cancel: &CancelToken,
+) -> Result<ConditionalResponse, UpdateError> {
+    win_http::get_conditional(url, max_bytes, extra_headers, allow_localhost, cancel)
 }
 
 #[cfg(windows)]
@@ -1830,8 +2239,9 @@ fn http_get_bytes(
     max_bytes: usize,
     accept: Option<&str>,
     allow_localhost: bool,
-) -> Result<Vec<u8>, String> {
-    win_http::get_bytes(url, max_bytes, accept, allow_localhost)
+    cancel: &CancelToken,
+) -> Result<Vec<u8>, UpdateError> {
+    win_http::get_bytes(url, max_bytes, accept, allow_localhost, cancel)
 }
 
 #[cfg(windows)]
@@ -1840,39 +2250,254 @@ fn http_download_file(
     dest: &Path,
     expected_size: u64,
     allow_localhost: bool,
+    cancel: &CancelToken,
     on_progress: impl FnMut(Option<u8>),
-) -> Result<(), String> {
-    win_http::download_file(url, dest, expected_size, allow_localhost, on_progress)
+) -> Result<(), UpdateError> {
+    win_http::download_file(url, dest, expected_size, allow_localhost, cancel, on_progress)
 }
 
 // ---------------------------------------------------------------------------
-// Release checking & atomic application
+// Release checking, stale temp cleanup & atomic application
 // ---------------------------------------------------------------------------
 
-pub fn check_latest(current: &str) -> Result<Option<Release>, String> {
+enum CheckOutcome {
+    NotModified,
+    UpToDate { etag: Option<String> },
+    Available(Release),
+}
+
+fn check_latest_inner(
+    current: &str,
+    if_none_match: Option<&str>,
+    cancel: &CancelToken,
+) -> Result<CheckOutcome, UpdateError> {
     let (url, allow_localhost) = api_endpoint();
-    let bytes = http_get_bytes(
+    let mut headers = vec!["Accept: application/vnd.github+json".to_owned()];
+    if let Some(etag) = if_none_match.and_then(sanitize_etag) {
+        headers.push(format!("If-None-Match: {etag}"));
+    }
+    let (bytes, etag) = match http_get_conditional(
         &url,
         MAX_RELEASE_JSON_BYTES,
-        Some("Accept: application/vnd.github+json"),
+        &headers,
         allow_localhost,
-    )?;
-    let text = String::from_utf8(bytes).map_err(|_| "release json is not UTF-8".to_owned())?;
-    let release = parse_release_json_with(&text, platform_asset_name(), allow_localhost)?;
-    Ok(is_newer(current, &release.version).then_some(release))
+        cancel,
+    )? {
+        ConditionalResponse::NotModified => return Ok(CheckOutcome::NotModified),
+        ConditionalResponse::Body { bytes, etag } => (bytes, etag),
+    };
+    let text = String::from_utf8(bytes)
+        .map_err(|_| UpdateError::unsupported("release json is not UTF-8"))?;
+    let release = parse_release_json_with(&text, platform_asset_name(), allow_localhost)
+        .map_err(UpdateError::unsupported)?;
+    if is_newer(current, &release.version) {
+        Ok(CheckOutcome::Available(release))
+    } else {
+        Ok(CheckOutcome::UpToDate { etag })
+    }
+}
+
+pub fn check_latest(current: &str) -> Result<Option<Release>, String> {
+    let cancel = CancelToken::default();
+    match check_latest_inner(current, None, &cancel) {
+        Ok(CheckOutcome::Available(r)) => Ok(Some(r)),
+        Ok(CheckOutcome::UpToDate { .. } | CheckOutcome::NotModified) => Ok(None),
+        Err(e) => Err(e.detail),
+    }
+}
+
+/// Normalizes a Windows or Unix directory path string for case-insensitive comparison.
+fn normalize_install_dir(raw: &str) -> String {
+    let trimmed = raw
+        .trim()
+        .trim_matches('"')
+        .strip_prefix(r"\\?\")
+        .unwrap_or(raw.trim().trim_matches('"'));
+    trimmed
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
+}
+
+/// Returns `true` when `exe_path` resides in the Inno Setup `InstallLocation` directory.
+pub fn install_location_matches(reg_location: &str, exe_path: &Path) -> bool {
+    let reg = normalize_install_dir(reg_location);
+    let exe_norm = normalize_install_dir(&exe_path.to_string_lossy());
+    let Some((exe_dir, _)) = exe_norm.rsplit_once('\\') else {
+        return false;
+    };
+    !reg.is_empty() && reg == exe_dir
+}
+
+#[cfg(windows)]
+pub fn is_inno_install() -> bool {
+    use std::ffi::c_void;
+    use std::ptr::null_mut;
+
+    const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as isize;
+    const HKEY_LOCAL_MACHINE: isize = 0x8000_0002u32 as isize;
+    const RRF_RT_REG_SZ: u32 = 0x0000_0002;
+    const SUBKEY: &str =
+        r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{6B0F2D4E-9A57-4C1B-8E3A-52D7C1A0F7E1}_is1";
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegGetValueW(
+            hkey: isize,
+            sub_key: *const u16,
+            value: *const u16,
+            flags: u32,
+            pdw_type: *mut u32,
+            pv_data: *mut c_void,
+            pcb_data: *mut u32,
+        ) -> i32;
+    }
+
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(Some(0)).collect() };
+    let subkey_w = wide(SUBKEY);
+
+    for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+        for value_name in ["InstallLocation", "Inno Setup: App Path"] {
+            let val_w = wide(value_name);
+            let mut buf = vec![0u16; 1024];
+            let mut bytes = (buf.len() * 2) as u32;
+            let status = unsafe {
+                RegGetValueW(
+                    root,
+                    subkey_w.as_ptr(),
+                    val_w.as_ptr(),
+                    RRF_RT_REG_SZ,
+                    null_mut(),
+                    buf.as_mut_ptr().cast(),
+                    &raw mut bytes,
+                )
+            };
+            if status == 0 && bytes >= 2 {
+                let units = (bytes as usize) / 2;
+                let text = String::from_utf16_lossy(&buf[..units]);
+                let clean = text.trim_end_matches('\0');
+                if install_location_matches(clean, &exe) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Removes stale `rpv-update-<other_pid>-*` temp directories (and stale `.rpv-update-<other_pid>.part`
+/// files inside `dir`) left over by previous interrupted or completed updates.
+pub fn cleanup_stale_temp_in(dir: &Path, my_pid: u32) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let my_dir_prefix = format!("rpv-update-{my_pid}-");
+    let my_part_name = format!(".rpv-update-{my_pid}.part");
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str.starts_with("rpv-update-") && !name_str.starts_with(&my_dir_prefix) {
+            let _ = fs::remove_dir_all(entry.path());
+        } else if name_str.starts_with(".rpv-update-")
+            && name_str.ends_with(".part")
+            && name_str != my_part_name
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Best-effort startup cleanup for stale update temp folders and partial AppImage downloads.
+pub fn cleanup_stale_temp() {
+    let pid = std::process::id();
+    cleanup_stale_temp_in(&std::env::temp_dir(), pid);
+    #[cfg(not(windows))]
+    if let Some(appimage) = writable_appimage_path()
+        && let Some(parent) = appimage.parent()
+    {
+        cleanup_stale_temp_in(parent, pid);
+    }
 }
 
 #[cfg(not(windows))]
-fn open_browser(url: &str) -> Result<(), String> {
-    validate_url(url, api_url_override().is_some())?;
+fn open_browser(url: &str) -> Result<(), UpdateError> {
+    validate_url(url, api_url_override().is_some()).map_err(UpdateError::signature)?;
     Command::new("xdg-open")
         .arg(url)
+        .env_remove("APPDIR")
+        .env_remove("APPIMAGE")
+        .env_remove("ARGV0")
+        .env_remove("OWD")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .map(|_| ())
-        .map_err(|e| format!("xdg-open: {e}"))
+        .map_err(|e| UpdateError::disk(format!("xdg-open: {e}")))
+}
+
+#[cfg(windows)]
+fn open_browser(url: &str) -> Result<(), UpdateError> {
+    use std::ffi::c_void;
+    use std::ptr::{null, null_mut};
+
+    const SW_SHOWNORMAL: i32 = 1;
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut c_void,
+            operation: *const u16,
+            file: *const u16,
+            parameters: *const u16,
+            directory: *const u16,
+            show_cmd: i32,
+        ) -> isize;
+    }
+
+    validate_url(url, api_url_override().is_some()).map_err(UpdateError::signature)?;
+    let op: Vec<u16> = "open".encode_utf16().chain(Some(0)).collect();
+    let target: Vec<u16> = url.encode_utf16().chain(Some(0)).collect();
+    let rc = unsafe {
+        ShellExecuteW(
+            null_mut(),
+            op.as_ptr(),
+            target.as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if rc <= 32 {
+        return Err(UpdateError::disk(format!("ShellExecuteW failed ({rc})")));
+    }
+    Ok(())
+}
+
+/// Spawns the newly replaced AppImage after the caller has persisted playback position.
+#[cfg(not(windows))]
+pub fn relaunch_appimage(path: &Path) -> Result<(), String> {
+    Command::new(path)
+        .env_remove("APPDIR")
+        .env_remove("APPIMAGE")
+        .env_remove("ARGV0")
+        .env_remove("OWD")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("relaunch: {e}"))
+}
+
+#[cfg(windows)]
+pub fn relaunch_appimage(_path: &Path) -> Result<(), String> {
+    Ok(())
 }
 
 #[cfg(not(windows))]
@@ -1893,11 +2518,12 @@ fn writable_appimage_path() -> Option<PathBuf> {
     ok.then_some(path)
 }
 
-pub fn download_and_apply(
+fn download_and_apply_inner(
     release: &Release,
+    cancel: &CancelToken,
     mut on_progress: impl FnMut(Option<u8>),
     on_installing: impl FnOnce(),
-) -> Result<ApplyOutcome, String> {
+) -> Result<ApplyOutcome, UpdateError> {
     let allow_localhost = api_url_override().is_some();
 
     #[cfg(not(windows))]
@@ -1909,60 +2535,69 @@ pub fn download_and_apply(
         }
     };
 
+    #[cfg(windows)]
+    if !is_inno_install() {
+        open_browser(&release.html_url)?;
+        return Ok(ApplyOutcome::OpenedBrowser);
+    }
+
     let checksums_url = release
         .checksums_url
         .as_deref()
-        .ok_or_else(|| "release missing SHA256SUMS.txt".to_owned())?;
+        .ok_or_else(|| UpdateError::checksum("release missing SHA256SUMS.txt"))?;
     let checksums_sig_url = release
         .checksums_sig_url
         .as_deref()
-        .ok_or_else(|| "release missing SHA256SUMS.txt.sig".to_owned())?;
-    let pubkey = signing_pubkey()?;
-    let sums_bytes = http_get_bytes(checksums_url, MAX_CHECKSUMS_BYTES, None, allow_localhost)?;
+        .ok_or_else(|| UpdateError::signature("release missing SHA256SUMS.txt.sig"))?;
+    let pubkey = signing_pubkey().map_err(UpdateError::signature)?;
+    let sums_bytes = http_get_bytes(
+        checksums_url,
+        MAX_CHECKSUMS_BYTES,
+        None,
+        allow_localhost,
+        cancel,
+    )?;
     let sig_bytes = http_get_bytes(
         checksums_sig_url,
         MAX_SIGNATURE_BYTES,
         None,
         allow_localhost,
+        cancel,
     )?;
-    let sums_text = verify_signed_checksums(&pubkey, &sums_bytes, &sig_bytes)?;
+    let sums_text = verify_signed_checksums(&pubkey, &sums_bytes, &sig_bytes)
+        .map_err(UpdateError::signature)?;
     let expected_sha = parse_sha256sums(&sums_text, &release.asset_name)
-        .ok_or_else(|| format!("SHA256SUMS missing entry for {}", release.asset_name))?;
+        .ok_or_else(|| UpdateError::checksum(format!("SHA256SUMS missing entry for {}", release.asset_name)))?;
 
     #[cfg(not(windows))]
     {
         use std::os::unix::fs::PermissionsExt;
         let parent = target
             .parent()
-            .ok_or_else(|| "AppImage missing parent directory".to_owned())?;
+            .ok_or_else(|| UpdateError::disk("AppImage missing parent directory"))?;
         let part = parent.join(format!(".rpv-update-{}.part", std::process::id()));
-        let result = (|| -> Result<ApplyOutcome, String> {
+        let result = (|| -> Result<ApplyOutcome, UpdateError> {
             http_download_file(
                 &release.asset_url,
                 &part,
                 release.asset_size,
                 allow_localhost,
+                cancel,
                 &mut on_progress,
             )?;
-            let got_sha = sha256_file(&part)?;
+            let got_sha = sha256_file(&part).map_err(UpdateError::disk)?;
             if got_sha != expected_sha {
-                return Err(format!("checksum mismatch for {}", release.asset_name));
+                return Err(UpdateError::checksum(format!(
+                    "checksum mismatch for {}",
+                    release.asset_name
+                )));
             }
             fs::set_permissions(&part, fs::Permissions::from_mode(0o755))
-                .map_err(|e| format!("chmod: {e}"))?;
+                .map_err(|e| UpdateError::disk(format!("chmod: {e}")))?;
             on_installing();
-            fs::rename(&part, &target).map_err(|e| format!("replace AppImage: {e}"))?;
-            Command::new(&target)
-                .env_remove("APPDIR")
-                .env_remove("APPIMAGE")
-                .env_remove("ARGV0")
-                .env_remove("OWD")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .map_err(|e| format!("relaunch: {e}"))?;
-            Ok(ApplyOutcome::Relaunched)
+            fs::rename(&part, &target)
+                .map_err(|e| UpdateError::disk(format!("replace AppImage: {e}")))?;
+            Ok(ApplyOutcome::ReadyToRelaunch(target))
         })();
         if result.is_err() {
             let _ = fs::remove_file(&part);
@@ -1976,19 +2611,23 @@ pub fn download_and_apply(
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
         let dir = std::env::temp_dir().join(format!("rpv-update-{}-{stamp}", std::process::id()));
-        fs::create_dir(&dir).map_err(|e| format!("temp dir: {e}"))?;
+        fs::create_dir(&dir).map_err(|e| UpdateError::disk(format!("temp dir: {e}")))?;
         let setup = dir.join("rpv-setup.exe");
-        let result = (|| -> Result<ApplyOutcome, String> {
+        let result = (|| -> Result<ApplyOutcome, UpdateError> {
             http_download_file(
                 &release.asset_url,
                 &setup,
                 release.asset_size,
                 allow_localhost,
+                cancel,
                 &mut on_progress,
             )?;
-            let got_sha = sha256_file(&setup)?;
+            let got_sha = sha256_file(&setup).map_err(UpdateError::disk)?;
             if got_sha != expected_sha {
-                return Err(format!("checksum mismatch for {}", release.asset_name));
+                return Err(UpdateError::checksum(format!(
+                    "checksum mismatch for {}",
+                    release.asset_name
+                )));
             }
             on_installing();
             Command::new(&setup)
@@ -1997,7 +2636,7 @@ pub fn download_and_apply(
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn()
-                .map_err(|e| format!("launch setup: {e}"))?;
+                .map_err(|e| UpdateError::disk(format!("launch setup: {e}")))?;
             Ok(ApplyOutcome::Relaunched)
         })();
         if result.is_err() {
@@ -2005,6 +2644,15 @@ pub fn download_and_apply(
         }
         result
     }
+}
+
+pub fn download_and_apply(
+    release: &Release,
+    on_progress: impl FnMut(Option<u8>),
+    on_installing: impl FnOnce(),
+) -> Result<ApplyOutcome, String> {
+    let cancel = CancelToken::default();
+    download_and_apply_inner(release, &cancel, on_progress, on_installing).map_err(|e| e.detail)
 }
 
 // ---------------------------------------------------------------------------
@@ -2015,6 +2663,8 @@ pub struct Updater {
     status: Status,
     last_release: Option<Release>,
     in_flight: bool,
+    cancel: CancelToken,
+    worker: Option<std::thread::JoinHandle<()>>,
     tx: mpsc::Sender<Event>,
     rx: mpsc::Receiver<Event>,
 }
@@ -2025,6 +2675,12 @@ impl Default for Updater {
     }
 }
 
+impl Drop for Updater {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
 impl Updater {
     pub fn new() -> Self {
         let (tx, rx) = mpsc::channel();
@@ -2032,9 +2688,19 @@ impl Updater {
             status: Status::Idle,
             last_release: None,
             in_flight: false,
+            cancel: CancelToken::default(),
+            worker: None,
             tx,
             rx,
         }
+    }
+
+    pub fn cancel(&mut self) {
+        self.cancel.cancel();
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+        self.in_flight = false;
     }
 
     pub fn status(&self) -> &Status {
@@ -2068,28 +2734,59 @@ impl Updater {
     }
 
     fn spawn_check(&mut self, current: String, now_secs: u64, quiet_errors: bool) {
+        if let Some(prev) = self.worker.take() {
+            let _ = prev.join();
+        }
+        self.cancel = CancelToken::default();
         self.in_flight = true;
         self.status = Status::Checking;
         let tx = self.tx.clone();
-        std::thread::spawn(move || {
-            let res = check_latest(&current);
+        let cancel = self.cancel.clone();
+        self.worker = Some(std::thread::spawn(move || {
+            let state = if api_url_override().is_none() {
+                load_check_state()
+            } else {
+                CheckState::default()
+            };
+            let if_none_match = if state.up_to_date_version.as_deref() == Some(strip_v(&current)) {
+                state.etag.as_deref()
+            } else {
+                None
+            };
+            let res = check_latest_inner(&current, if_none_match, &cancel);
             if api_url_override().is_none() {
-                record_check_time(now_secs);
+                match &res {
+                    Ok(CheckOutcome::NotModified) => {
+                        save_check_state(now_secs, if_none_match, Some(&current));
+                    }
+                    Ok(CheckOutcome::UpToDate { etag }) => {
+                        save_check_state(now_secs, etag.as_deref(), Some(&current));
+                    }
+                    Ok(CheckOutcome::Available(_)) => {
+                        // Do not cache ETag as up-to-date while a newer version is pending.
+                        save_check_state(now_secs, None, None);
+                    }
+                    Err(e) if e.kind != UpdateErrorKind::Cancelled => {
+                        save_check_state(now_secs, if_none_match, state.up_to_date_version.as_deref());
+                    }
+                    Err(_) => {}
+                }
             }
             let next = match res {
-                Ok(Some(release)) => Status::Available(release),
-                Ok(None) => Status::UpToDate,
+                Ok(CheckOutcome::Available(release)) => Status::Available(release),
+                Ok(CheckOutcome::UpToDate { .. } | CheckOutcome::NotModified) => Status::UpToDate,
+                Err(e) if e.kind == UpdateErrorKind::Cancelled => Status::Idle,
                 Err(e) if quiet_errors => {
                     eprintln!("rpv: auto-update check: {e}");
                     Status::Idle
                 }
                 Err(e) => {
                     eprintln!("rpv: update check: {e}");
-                    Status::Failed(e)
+                    Status::Failed(e.kind)
                 }
             };
             let _ = tx.send(Event::StatusChanged(next));
-        });
+        }));
     }
 
     pub fn start_install(&mut self) {
@@ -2105,6 +2802,10 @@ impl Updater {
             }
             _ => return,
         };
+        if let Some(prev) = self.worker.take() {
+            let _ = prev.join();
+        }
+        self.cancel = CancelToken::default();
         self.in_flight = true;
         let version = release.version.clone();
         self.status = Status::Downloading {
@@ -2112,11 +2813,13 @@ impl Updater {
             percent: None,
         };
         let tx = self.tx.clone();
-        std::thread::spawn(move || {
+        let cancel = self.cancel.clone();
+        self.worker = Some(std::thread::spawn(move || {
             let tx_prog = tx.clone();
             let v_prog = version.clone();
-            let res = download_and_apply(
+            let res = download_and_apply_inner(
                 &release,
+                &cancel,
                 move |percent| {
                     let _ = tx_prog.send(Event::StatusChanged(Status::Downloading {
                         version: v_prog.clone(),
@@ -2130,18 +2833,24 @@ impl Updater {
                 },
             );
             match res {
+                Ok(ApplyOutcome::ReadyToRelaunch(path)) => {
+                    let _ = tx.send(Event::ReadyToRelaunch(path));
+                }
                 Ok(ApplyOutcome::Relaunched) => {
                     let _ = tx.send(Event::ReadyToExit);
                 }
                 Ok(ApplyOutcome::OpenedBrowser) => {
                     let _ = tx.send(Event::StatusChanged(Status::Available(release)));
                 }
+                Err(e) if e.kind == UpdateErrorKind::Cancelled => {
+                    let _ = tx.send(Event::StatusChanged(Status::Available(release)));
+                }
                 Err(e) => {
                     eprintln!("rpv: update install: {e}");
-                    let _ = tx.send(Event::StatusChanged(Status::Failed(e)));
+                    let _ = tx.send(Event::StatusChanged(Status::Failed(e.kind)));
                 }
             }
-        });
+        }));
     }
 
     /// Drains pending background events into `self.status` and returns them for the caller.
@@ -2161,7 +2870,7 @@ impl Updater {
                     }
                     self.status = next.clone();
                 }
-                Event::ReadyToExit => {
+                Event::ReadyToRelaunch(_) | Event::ReadyToExit => {
                     self.in_flight = false;
                 }
             }
@@ -2417,13 +3126,15 @@ mod tests {
             }
             let fetch = |path: &str, max_bytes: usize| -> Result<Vec<u8>, String> {
                 let mut out = Vec::new();
+                let cancel = CancelToken::default();
                 http_fetch_unix(
                     &format!("{base}{path}"),
                     Some(max_bytes),
                     "10",
-                    None,
+                    &[],
                     true,
                     prefer_wget,
+                    &cancel,
                     |ev| {
                         match ev {
                             HttpEvent::Start(_) => out.clear(),
@@ -2431,7 +3142,8 @@ mod tests {
                         }
                         Ok(())
                     },
-                )?;
+                )
+                .map_err(|e| e.detail)?;
                 Ok(out)
             };
 
@@ -2521,5 +3233,247 @@ mod tests {
         fs::write(&file, &corrupted).unwrap();
         assert_ne!(sha256_file(&file).unwrap(), digest);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn json_parser_validates_surrogates_and_runs_linearly_on_large_strings() {
+        // Valid surrogate pair -> 😀 (U+1F600).
+        let ok = JsonParser::new(r#"{"s":"\uD83D\uDE00"}"#)
+            .parse_value(0)
+            .unwrap();
+        assert_eq!(ok.get("s").and_then(Json::as_str), Some("😀"));
+
+        // High surrogate followed by non-low escape must error (never underflow).
+        assert!(JsonParser::new(r#"{"s":"\uD83D\u0041"}"#).parse_value(0).is_err());
+        // High surrogate without following \u escape must error.
+        assert!(JsonParser::new(r#"{"s":"\uD83Dabc"}"#).parse_value(0).is_err());
+        // Lone low surrogate must error.
+        assert!(JsonParser::new(r#"{"s":"\uDC00"}"#).parse_value(0).is_err());
+        // Unescaped control character must error.
+        assert!(JsonParser::new("{\"s\":\"a\nb\"}").parse_value(0).is_err());
+
+        // Large 512 KiB string parses linearly well under 250 ms even in debug builds.
+        let big_payload = "é".repeat(256 * 1024);
+        let big_json = format!(r#"{{"body":"{big_payload}"}}"#);
+        let t0 = std::time::Instant::now();
+        let parsed = JsonParser::new(&big_json).parse_value(0).unwrap();
+        assert_eq!(parsed.get("body").and_then(Json::as_str), Some(big_payload.as_str()));
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "linear JSON string parse took {:?}",
+            t0.elapsed()
+        );
+    }
+
+    #[test]
+    fn clock_rollback_and_etag_state_roundtrip() {
+        let interval = CHECK_INTERVAL.as_secs();
+        assert!(!check_due(100_000, 100_000 + interval - 1));
+        assert!(check_due(100_000, 100_000 + interval));
+        // Clock jumped backward -> due immediately instead of stalling forever.
+        assert!(check_due(200_000, 100_000));
+
+        // Legacy 1-line timestamp file still parses cleanly.
+        let legacy = parse_check_state("1700000000\n");
+        assert_eq!(legacy.last_secs, Some(1_700_000_000));
+        assert_eq!(legacy.etag, None);
+
+        // Full ETag + version state round-trips.
+        let formatted = format_check_state(1_700_000_000, Some("W/\"abc123\""), Some("v2026.12.3"));
+        let parsed = parse_check_state(&formatted);
+        assert_eq!(parsed.last_secs, Some(1_700_000_000));
+        assert_eq!(parsed.etag.as_deref(), Some("W/\"abc123\""));
+        assert_eq!(parsed.up_to_date_version.as_deref(), Some("2026.12.3"));
+    }
+
+    #[test]
+    fn install_location_matching_and_stale_temp_cleanup() {
+        assert!(install_location_matches(
+            r"C:\Users\Pedro\AppData\Local\Programs\rpv\",
+            Path::new(r"\\?\c:\users\pedro\appdata\local\programs\rpv\rpv.exe")
+        ));
+        assert!(!install_location_matches(
+            r"C:\Users\Pedro\AppData\Local\Programs\rpv",
+            Path::new(r"D:\Downloads\rpv-portable\rpv.exe")
+        ));
+
+        let dir = std::env::temp_dir().join(format!("rpv-stale-cleanup-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("rpv-update-11111-999")).unwrap();
+        fs::write(dir.join("rpv-update-11111-999/rpv-setup.exe"), b"old").unwrap();
+        fs::create_dir_all(dir.join("rpv-update-22222-999")).unwrap();
+        fs::write(dir.join(".rpv-update-11111.part"), b"partial").unwrap();
+        fs::write(dir.join(".rpv-update-22222.part"), b"active").unwrap();
+        fs::write(dir.join("keep-me.txt"), b"ok").unwrap();
+
+        cleanup_stale_temp_in(&dir, 22222);
+
+        assert!(!dir.join("rpv-update-11111-999").exists());
+        assert!(dir.join("rpv-update-22222-999").exists());
+        assert!(!dir.join(".rpv-update-11111.part").exists());
+        assert!(dir.join(".rpv-update-22222.part").exists());
+        assert!(dir.join("keep-me.txt").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn http_transport_handles_etag_304_and_cancellation_cleans_part_file() {
+        use std::io::{BufRead, BufReader, Write as IoWrite};
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicBool;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+
+        let handle = std::thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            while !stop_srv.load(Ordering::Relaxed) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).is_err() {
+                    continue;
+                }
+                let mut if_none_match = None;
+                loop {
+                    let mut hdr = String::new();
+                    if reader.read_line(&mut hdr).is_err() || hdr.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = hdr.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("if-none-match")
+                    {
+                        if_none_match = Some(v.trim().to_owned());
+                    }
+                }
+                let path = req_line.split_whitespace().nth(1).unwrap_or("/");
+                match path {
+                    "/release" => {
+                        if if_none_match.as_deref() == Some("\"v1-tag\"") {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 304 Not Modified\r\nETag: \"v1-tag\"\r\nConnection: close\r\n\r\n",
+                            );
+                        } else {
+                            let body = b"{\"ok\":true}";
+                            let head = format!(
+                                "HTTP/1.1 200 OK\r\nETag: \"v1-tag\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = stream.write_all(head.as_bytes());
+                            let _ = stream.write_all(body);
+                        }
+                        let _ = stream.flush();
+                    }
+                    "/slow" => {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 1048576\r\nConnection: close\r\n\r\n",
+                        );
+                        let _ = stream.write_all(&[b'x'; 4096]);
+                        let _ = stream.flush();
+                        // Drip slowly until client cancels and closes.
+                        for _ in 0..100 {
+                            if stop_srv.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(50));
+                            if stream.write_all(&[b'y'; 64]).is_err() {
+                                break;
+                            }
+                            let _ = stream.flush();
+                        }
+                    }
+                    _ => {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                }
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let cancel = CancelToken::default();
+        for prefer_wget in [false, true] {
+            if prefer_wget && Command::new("wget").arg("--version").output().is_err() {
+                continue;
+            }
+            if !prefer_wget && Command::new("curl").arg("--version").output().is_err() {
+                continue;
+            }
+            // Initial fetch gets 200 + ETag.
+            let mut body = Vec::new();
+            let got = http_fetch_unix(
+                &format!("{base}/release"),
+                Some(4096),
+                "10",
+                &[],
+                true,
+                prefer_wget,
+                &cancel,
+                |ev| {
+                    if let HttpEvent::Chunk(c) = ev {
+                        body.extend_from_slice(c);
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(body, b"{\"ok\":true}");
+            let etag = got.flatten().expect("ETag should be parsed");
+            assert_eq!(etag, "\"v1-tag\"");
+
+            // Conditional fetch with If-None-Match gets None (304 Not Modified).
+            let cond = http_fetch_unix(
+                &format!("{base}/release"),
+                Some(4096),
+                "10",
+                &[format!("If-None-Match: {etag}")],
+                true,
+                prefer_wget,
+                &cancel,
+                |_| Ok(()),
+            )
+            .unwrap();
+            assert_eq!(cond, None, "backend wget={prefer_wget} should report 304");
+        }
+
+        // Cancel mid-download kills curl and cleans up the `.part` file promptly.
+        let part_dir = std::env::temp_dir().join(format!("rpv-cancel-test-{}", std::process::id()));
+        fs::create_dir_all(&part_dir).unwrap();
+        let part = part_dir.join(".rpv-update-cancel.part");
+        let cancel_dl = CancelToken::default();
+        let cancel_trigger = cancel_dl.clone();
+        let part_dl = part.clone();
+        let url_slow = format!("{base}/slow");
+        let worker = std::thread::spawn(move || {
+            let res = http_download_file(&url_slow, &part_dl, 1_048_576, true, &cancel_dl, |_| {});
+            if res.is_err() {
+                let _ = fs::remove_file(&part_dl);
+            }
+            res
+        });
+        // Wait briefly until partial bytes hit disk, then cancel.
+        for _ in 0..40 {
+            if part.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        cancel_trigger.cancel();
+        let err = worker.join().unwrap().unwrap_err();
+        assert_eq!(err.kind, UpdateErrorKind::Cancelled);
+        assert!(!part.exists(), "cancelled download must remove .part file");
+        let _ = fs::remove_dir_all(&part_dir);
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = handle.join();
     }
 }

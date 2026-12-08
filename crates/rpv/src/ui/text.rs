@@ -179,6 +179,12 @@ messages! {
     UpdateAction => ["Atualizar", "Update", "更新", "更新"],
     UpdateRetry => ["Tentar de novo", "Retry", "重试", "再試行"],
     UpdateFailedShort => ["Falha ao atualizar", "Update failed", "更新失败", "更新に失敗"],
+    UpdateErrNetwork => ["Sem conexão", "No connection", "无网络连接", "接続できません"],
+    UpdateErrSignature => ["Assinatura inválida", "Invalid signature", "签名无效", "署名が無効"],
+    UpdateErrChecksum => ["Arquivo corrompido", "Corrupted download", "文件已损坏", "ファイル破損"],
+    UpdateErrServer => ["Servidor indisponível", "Server unavailable", "服务器不可用", "サーバー応答なし"],
+    UpdateErrUnsupported => ["Pacote indisponível", "Build unavailable", "无可用安装包", "更新データなし"],
+    UpdateErrDisk => ["Erro ao salvar", "Could not save", "保存失败", "保存できません"],
     // The subtitle looks.
     Style => ["Estilo", "Style", "样式", "スタイル"],
     LookDefault => ["Padrão", "Default", "默认", "標準"],
@@ -531,6 +537,20 @@ pub fn language_name(code: &str, lang: UiLang) -> Option<String> {
     Some(language_entry(&code).map_or(code.clone(), |(_, names)| names[lang as usize].to_owned()))
 }
 
+/// Maps a typed update error to a short localized message.
+pub fn update_error_msg(kind: crate::update::UpdateErrorKind) -> Msg {
+    use crate::update::UpdateErrorKind::*;
+    match kind {
+        Network => Msg::UpdateErrNetwork,
+        Signature => Msg::UpdateErrSignature,
+        Checksum => Msg::UpdateErrChecksum,
+        HttpStatus => Msg::UpdateErrServer,
+        Unsupported => Msg::UpdateErrUnsupported,
+        Disk => Msg::UpdateErrDisk,
+        Cancelled | Unknown => Msg::UpdateFailedShort,
+    }
+}
+
 /// The desktop locale string: POSIX env vars first, then Windows user locale APIs.
 pub fn system_locale() -> Option<String> {
     if let Some(value) = ["LC_ALL", "LC_MESSAGES", "LANG"]
@@ -676,5 +696,33 @@ mod tests {
         assert_eq!(UiLang::Pt.grouped(1_204), "1.204");
         assert_eq!(UiLang::En.grouped(1_000_000), "1,000,000");
         assert_eq!(UiLang::En.grouped(12), "12");
+    }
+
+    #[test]
+    fn update_error_kinds_localize_in_all_four_languages() {
+        use crate::update::UpdateErrorKind::*;
+        let kinds = [
+            Network,
+            Signature,
+            Checksum,
+            HttpStatus,
+            Unsupported,
+            Disk,
+            Cancelled,
+            Unknown,
+        ];
+        for kind in kinds {
+            let msg = update_error_msg(kind);
+            let en = msg.text(UiLang::En);
+            assert!(!en.is_empty());
+            for lang in [UiLang::Pt, UiLang::Zh, UiLang::Ja] {
+                let text = msg.text(lang);
+                assert!(!text.is_empty());
+                assert_ne!(
+                    text, en,
+                    "update error {kind:?} in {lang:?} must be localized, not English"
+                );
+            }
+        }
     }
 }

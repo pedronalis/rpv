@@ -153,7 +153,7 @@ pub enum UpdateUi {
     Available(String),
     Downloading(String, Option<u8>),
     Installing(String),
-    Failed,
+    Failed(crate::update::UpdateErrorKind),
 }
 
 /// Everything the interface draws that comes from the player.

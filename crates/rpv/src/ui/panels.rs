@@ -833,8 +833,12 @@ fn update_row(
             None,
         ),
         UpdateUi::Installing(_) => (Msg::UpdateInstalling.text(lang).to_owned(), 0.0, Some(DIM), None),
-        UpdateUi::Failed => (
-            Msg::UpdateFailed.text(lang).to_owned(),
+        UpdateUi::Failed(kind) => (
+            format!(
+                "{} · {}",
+                super::text::update_error_msg(*kind).text(lang),
+                Msg::UpdateRetry.text(lang)
+            ),
             0.0,
             Some(1.0),
             Some(Action::UpdateApply),

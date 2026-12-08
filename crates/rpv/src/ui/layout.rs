@@ -729,8 +729,8 @@ pub(super) fn update_toast(
                 Some(1.0),
                 false,
             ),
-            UpdateUi::Failed => (
-                Msg::UpdateFailedShort.text(lang).to_owned(),
+            UpdateUi::Failed(kind) => (
+                super::text::update_error_msg(*kind).text(lang).to_owned(),
                 Some(Msg::UpdateRetry.text(lang)),
                 None,
                 true,
