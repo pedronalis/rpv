@@ -525,6 +525,21 @@ pub fn layout(
     }
     if let Some(home) = &data.home {
         super::home::layout(&mut p, state, data, home, measure);
+        if state.panel == Panel::Settings
+            && let Some(view) = &data.settings
+        {
+            p.fill(0.0, 0.0, w, h, rgba(6, 6, 9, 0.72));
+            let all = p.rect(0.0, 0.0, w, h);
+            p.hits.push(HitRect {
+                rect: all,
+                action: Action::ClosePanel,
+            });
+            window_controls(&mut p, state, data);
+            super::panels::settings(&mut p, state, view, data, measure);
+        }
+        if let Some((notice, _)) = state.notice {
+            quick_notice(&mut p, notice, data, measure);
+        }
         return (p.items, p.hits);
     }
     if let Some(next) = &data.next {
@@ -932,7 +947,7 @@ fn top_right_corner(p: &mut Page) {
 }
 
 /// Geometry of the top-right `−`, `□`/`❐`, `×` window controls: `(side, hit_pad, step, outer)`.
-fn window_controls_metrics(p: &Page) -> (f32, i32, f32, i32) {
+pub(super) fn window_controls_metrics(p: &Page) -> (f32, i32, f32, i32) {
     let side = p.f(40.0, FLOOR_ICON);
     let floor = FLOOR_TARGET * p.density();
     let pad = p.v(4.0).round().max(((floor - side) / 2.0).ceil()) as i32;
@@ -1856,6 +1871,34 @@ fn quick_notice(p: &mut Page, notice: Notice, data: &UiData, measure: &mut Measu
                 p.mid(baseline_in(664.0, 112.0, 112.0)),
                 0.0,
             );
+        }
+        Notice::Speed(hundredths) => {
+            let style = p.style(112.0, 360.0, white(1.0)).opsz(72.0);
+            let text = Notice::speed_text(hundredths, p.lang);
+            let x = right - measure(&style, &text, 0.0);
+            p.text(
+                style,
+                &text,
+                x,
+                p.mid(baseline_in(664.0, 112.0, 112.0)),
+                0.0,
+            );
+        }
+        Notice::SubDelay(ms) | Notice::AudioDelay(ms) => {
+            let label = if matches!(notice, Notice::SubDelay(_)) {
+                Msg::Subtitles.text(p.lang)
+            } else {
+                Msg::Audio.text(p.lang)
+            };
+            let value = Notice::delay_text(ms);
+            let top = 720.0 - (38.0 + 14.0 + 85.68) / 2.0;
+            let head = p.style(38.0, 400.0, white(DIM)).italic();
+            let x = right - measure(&head, label, 0.0);
+            p.text(head, label, x, p.mid(baseline_in(top, 38.0, 38.0)), 0.0);
+            let style = p.style(84.0, 350.0, white(1.0)).opsz(72.0);
+            let x = right - measure(&style, &value, 0.0);
+            let baseline = baseline_in(top + 52.0, 85.68, 84.0);
+            p.text(style, &value, x, p.mid(baseline), 0.0);
         }
         Notice::NotSaved | Notice::NotApplied | Notice::CannotOpen => {}
         Notice::Audio | Notice::Subtitle | Notice::Interp(_) | Notice::DolbyVisionProfile5 => {

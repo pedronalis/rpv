@@ -413,12 +413,24 @@ struct App {
     modifiers: winit::keyboard::ModifiersState,
     /// Scrollbar drag state when dragging the font-list thumb (`(track_rect, max)`).
     font_drag: Option<(rpv::ui::draw::Rect, f32)>,
+    /// Drag state on the timeline seek bar (`(bar_rect, last_target_s)`).
+    seek_drag: Option<(rpv::ui::draw::Rect, f64)>,
+    /// Drag state on the volume gauge (`gauge_rect`).
+    volume_drag: Option<rpv::ui::draw::Rect>,
+    /// Subtitle delay in milliseconds (`z`/`x`/`Shift+Z`, clamped `-30_000..=30_000`).
+    sub_delay_ms: i32,
+    /// Audio delay in milliseconds (`Ctrl+-`/`Ctrl+=`/`Ctrl+0`, clamped `-5_000..=5_000`).
+    audio_delay_ms: i32,
+    /// Playback speed (`0.25..=4.0`, `1.0` normal).
+    speed: f64,
     /// Current cursor shape over the frameless window, to skip redundant updates.
     cursor_icon: CursorIcon,
     /// Drag start anchor while holding left mouse button on empty background before threshold.
     pending_drag: Option<(f32, f32)>,
-    /// Last click on empty background `(time, pos)` for double-click maximize/restore.
-    last_bg_click: Option<(Instant, (f32, f32))>,
+    /// Active left-button press on video background `(time, pos, was_paused)` for single-click pause / double-click fullscreen.
+    bg_press: Option<(Instant, (f32, f32), bool)>,
+    /// Last click on empty background `(time, pos, pre_click_paused)` for double-click fullscreen/maximize.
+    last_bg_click: Option<(Instant, (f32, f32), bool)>,
     /// The file the running countdown opens.
     next_file: Option<std::path::PathBuf>,
     /// The countdown was cancelled: the player stays on the last picture until another
@@ -787,17 +799,43 @@ enum KeyAction {
     Continue,
     /// The start screen: choose a file to open.
     OpenPicker,
+    /// Adjust subtitle delay by delta ms (`z`/`x`).
+    SubDelay(i32),
+    /// Reset subtitle delay to 0 ms (`Shift+Z`).
+    SubDelayReset,
+    /// Adjust audio delay by delta ms (`Ctrl+-`/`Ctrl+=`).
+    AudioDelay(i32),
+    /// Reset audio delay to 0 ms (`Ctrl+0`).
+    AudioDelayReset,
+    /// Step one video frame forward (`1`, `.`) or backward (`-1`, `,`) while paused.
+    FrameStep(i32),
+    /// Step playback speed by delta hundredths (`[`/`]`, `-10`/`+10`).
+    SpeedStep(i32),
+    /// Reset playback speed to `1.0×` (`Backspace`).
+    SpeedReset,
+    /// Jump to next (`1`, `PageUp`) or previous (`-1`, `PageDown`) chapter.
+    Chapter(i32),
 }
 
-/// The start screen's keys: Enter or space continues, `o` opens the picker, `f` and Esc as
-/// while playing; the others wait for a file. Case-insensitive for Caps Lock tolerance.
+/// The start screen's keys: Enter or space continues, `o` opens the picker, `s`/`,` opens
+/// Settings, `f` and Esc as while playing; the others wait for a file.
+#[cfg(test)]
 fn home_key_action(key: Key<&str>) -> Option<KeyAction> {
+    home_key_action_with(key, rpv::ui::Panel::None)
+}
+
+fn home_key_action_with(key: Key<&str>, panel: rpv::ui::Panel) -> Option<KeyAction> {
     use KeyAction::*;
+    let panel_open = panel != rpv::ui::Panel::None;
     Some(match key {
-        Key::Named(NamedKey::Enter | NamedKey::Space) => Continue,
+        Key::Named(NamedKey::Escape) if panel_open => ClosePanel,
+        Key::Named(NamedKey::ArrowDown) if panel.holds_controls() => Scroll(1),
+        Key::Named(NamedKey::ArrowUp) if panel.holds_controls() => Scroll(-1),
+        Key::Named(NamedKey::Enter | NamedKey::Space) if !panel_open => Continue,
         Key::Named(NamedKey::Escape) => ExitFullscreen,
         Key::Character(c) => match c.to_ascii_lowercase().as_str() {
-            "o" => OpenPicker,
+            "o" if !panel_open => OpenPicker,
+            "s" | "," => Panel(rpv::ui::Panel::Settings),
             "q" => Quit,
             "f" => Fullscreen,
             _ => return None,
@@ -806,12 +844,37 @@ fn home_key_action(key: Key<&str>) -> Option<KeyAction> {
     })
 }
 
-/// mpv's keys for what the player does, plus `Tab` (tracks) and `i`/`I` (information). Esc
-/// closes an open panel, then stops a running countdown, before exiting fullscreen (never quits).
-/// The arrows scroll a panel, but seek as usual under the stats overlay.
+/// mpv's keys for what the player does, plus `Tab` (tracks), `i`/`I` (information), `s`
+/// (settings), `z`/`x`/`Shift+Z` (subtitle delay), `Ctrl+-`/`=`/`0` (audio delay), `.`/`,`
+/// (frame step), `[`/`]`/`Backspace` (speed) and `PageUp`/`PageDown` (chapters).
+#[cfg(test)]
 fn key_action(key: Key<&str>, panel: rpv::ui::Panel, counting_down: bool) -> Option<KeyAction> {
+    key_action_with(
+        key,
+        winit::keyboard::ModifiersState::empty(),
+        panel,
+        counting_down,
+    )
+}
+
+fn key_action_with(
+    key: Key<&str>,
+    mods: winit::keyboard::ModifiersState,
+    panel: rpv::ui::Panel,
+    counting_down: bool,
+) -> Option<KeyAction> {
     use KeyAction::*;
     let panel_open = panel != rpv::ui::Panel::None;
+    if mods.control_key()
+        && let Key::Character(c) = key
+    {
+        return match c {
+            "-" | "_" => Some(AudioDelay(-50)),
+            "=" | "+" => Some(AudioDelay(50)),
+            "0" => Some(AudioDelayReset),
+            _ => None,
+        };
+    }
     Some(match key {
         Key::Named(NamedKey::Escape) if panel_open => ClosePanel,
         Key::Named(NamedKey::ArrowDown) if panel.holds_controls() => Scroll(1),
@@ -824,6 +887,9 @@ fn key_action(key: Key<&str>, panel: rpv::ui::Panel, counting_down: bool) -> Opt
         Key::Named(NamedKey::ArrowDown) => Seek(-60),
         Key::Named(NamedKey::ArrowUp) => Seek(60),
         Key::Named(NamedKey::Tab) => Panel(rpv::ui::Panel::Tracks),
+        Key::Named(NamedKey::Backspace) => SpeedReset,
+        Key::Named(NamedKey::PageUp) => Chapter(1),
+        Key::Named(NamedKey::PageDown) => Chapter(-1),
         Key::Character(c) => match c.to_ascii_lowercase().as_str() {
             "q" => Quit,
             "p" => Pause,
@@ -838,6 +904,14 @@ fn key_action(key: Key<&str>, panel: rpv::ui::Panel, counting_down: bool) -> Opt
             "<" => Prev,
             "f" => Fullscreen,
             "i" => Panel(rpv::ui::Panel::Info),
+            "s" => Panel(rpv::ui::Panel::Settings),
+            "z" if mods.shift_key() => SubDelayReset,
+            "z" => SubDelay(-100),
+            "x" => SubDelay(100),
+            "." => FrameStep(1),
+            "," => FrameStep(-1),
+            "[" => SpeedStep(-10),
+            "]" => SpeedStep(10),
             _ => return None,
         },
         _ => return None,
@@ -1102,7 +1176,9 @@ impl App {
         match hit.action {
             Action::Seek => {
                 if let Some(d) = self.playback.as_ref().and_then(|p| p.duration()) {
-                    self.seek_to(el, hit.fraction(x) * d.as_secs_f64());
+                    let target = hit.fraction(x) * d.as_secs_f64();
+                    self.seek_drag = Some((hit.rect, target));
+                    self.seek_to(el, target);
                 }
             }
             Action::Prev => self.adjacent(el, -1),
@@ -1117,6 +1193,8 @@ impl App {
             Action::Volume => {
                 if let Some(p) = &mut self.playback {
                     p.audio.set_volume(hit.fraction(x) as f32);
+                    self.volume_drag = Some(hit.rect);
+                    self.ui.notify(rpv::ui::Notice::Volume, Instant::now());
                 }
             }
             Action::Fullscreen => self.toggle_fullscreen(),
@@ -1543,9 +1621,114 @@ impl App {
                 self.open_picker();
                 None
             }
+            KeyAction::SubDelay(delta) => {
+                self.sub_delay_ms = (self.sub_delay_ms + delta).clamp(-30_000, 30_000);
+                Some(Notice::SubDelay(self.sub_delay_ms))
+            }
+            KeyAction::SubDelayReset => {
+                self.sub_delay_ms = 0;
+                Some(Notice::SubDelay(0))
+            }
+            KeyAction::AudioDelay(delta) => {
+                self.audio_delay_ms = (self.audio_delay_ms + delta).clamp(-5_000, 5_000);
+                Some(Notice::AudioDelay(self.audio_delay_ms))
+            }
+            KeyAction::AudioDelayReset => {
+                self.audio_delay_ms = 0;
+                Some(Notice::AudioDelay(0))
+            }
+            KeyAction::FrameStep(dir) => {
+                self.step_frame(el, dir);
+                None
+            }
+            KeyAction::SpeedStep(delta_pct) => {
+                let current = (self.speed * 100.0).round() as i32;
+                let next = (current + delta_pct).clamp(25, 400);
+                self.set_speed(f64::from(next) / 100.0);
+                Some(Notice::Speed(next as u16))
+            }
+            KeyAction::SpeedReset => {
+                self.set_speed(1.0);
+                Some(Notice::Speed(100))
+            }
+            KeyAction::Chapter(dir) => {
+                self.jump_chapter(el, dir);
+                None
+            }
         };
         if let Some(notice) = notice {
             self.ui.notify(notice, Instant::now());
+        }
+    }
+    /// Sets playback speed (`0.25..=4.0`), suspending exact pacing/interpolation outside `1.0×`.
+    fn set_speed(&mut self, speed: f64) {
+        let mut s = speed.clamp(0.25, 4.0);
+        if (s - 1.0).abs() < 1e-4 {
+            s = 1.0;
+        }
+        self.speed = s;
+        self.selection_clock.reset();
+        self.pace.reset();
+        self.interp.reset();
+        if let Some(p) = &mut self.playback {
+            p.audio.set_speed(s);
+        }
+    }
+    /// Steps one frame forward (`dir > 0`) or backward (`dir < 0`), pausing playback first.
+    fn step_frame(&mut self, el: &ActiveEventLoop, dir: i32) {
+        if !self.paused {
+            self.toggle_pause();
+        }
+        let step_s = self
+            .frame_step_ns
+            .map_or(1.0 / 24.0, |ns| (ns as f64 / 1e9).clamp(0.005, 0.25));
+        let Some(p) = &mut self.playback else {
+            return;
+        };
+        let current_pts = p
+            .current
+            .as_ref()
+            .map_or(p.audio.clock(), |f| rpv::playback::seconds(f.pts(), p.time_base));
+        if dir > 0 {
+            if let Some(next_pts) = p.next_pts() {
+                if let Err(e) = p.advance(next_pts + 0.0005) {
+                    eprintln!("rpv: passo de quadro: {e}");
+                } else {
+                    p.audio.reset(next_pts);
+                    p.audio.pause(true);
+                    self.selection_clock.reset();
+                    self.pace.reset();
+                    self.interp.reset();
+                }
+            } else {
+                self.seek_to(el, current_pts + step_s);
+            }
+        } else {
+            self.seek_to(el, (current_pts - step_s * 1.1).max(0.0));
+        }
+    }
+    /// Jumps to the next (`dir > 0`) or previous (`dir < 0`) chapter boundary.
+    fn jump_chapter(&mut self, el: &ActiveEventLoop, dir: i32) {
+        let Some(p) = &self.playback else {
+            return;
+        };
+        let pos = p.seeking().unwrap_or(p.audio.clock());
+        let target = if dir > 0 {
+            p.demux
+                .chapters()
+                .iter()
+                .map(|c| c.start.as_secs_f64())
+                .find(|&t| t > pos + 0.5)
+        } else {
+            p.demux
+                .chapters()
+                .iter()
+                .map(|c| c.start.as_secs_f64())
+                .rfind(|&t| t < pos - 2.0)
+                .or_else(|| (pos > 2.0).then_some(0.0))
+        };
+        if let Some(target) = target {
+            self.seek_to(el, target);
         }
     }
     /// The file `delta` places from the open one in its folder.
@@ -1646,6 +1829,9 @@ impl App {
         }
         p.audio.pause(true);
         p.audio.reset(0.0);
+        p.audio.set_speed(self.speed);
+        self.sub_delay_ms = 0;
+        self.audio_delay_ms = 0;
         if let Some((volume, muted)) = self.level {
             p.audio.set_volume(volume);
             if p.audio.level().1 != muted {
@@ -2452,10 +2638,13 @@ impl App {
         }
         // In-between pictures take every refresh at the screen's top rate (the nearest path,
         // proven in I3); everything else paces exactly when the screen allows it.
-        let building = self.interp.mode.between()
+        // Non-1.0x playback speed suspends exact pacing and frame interpolation.
+        let normal_speed = (self.speed - 1.0).abs() < 1e-3;
+        let building = normal_speed
+            && self.interp.mode.between()
             && self.interp.unavailable.is_none()
             && gpu.image_quality_enabled();
-        let exact = if building {
+        let exact = if building || !normal_speed {
             None
         } else {
             self.settings.pacing.exact(caps)
@@ -2555,8 +2744,9 @@ impl App {
                         0.0
                     } else {
                         target.saturating_sub(rpv_core::clock::monotonic_ns()) as f64 / 1e9
+                            * self.speed
                     };
-                let selection_position = if held {
+                let selection_position = if held || !normal_speed {
                     self.selection_clock.reset();
                     position
                 } else {
@@ -2580,10 +2770,12 @@ impl App {
                     + if held {
                         0.0
                     } else {
-                        gpu.refresh_period_ns() as f64 / 2e9
+                        gpu.refresh_period_ns() as f64 / 2e9 * self.speed
                     };
                 (target, position, position, select_at, selection_position)
             };
+            let audio_delay_s = f64::from(self.audio_delay_ms) / 1000.0;
+            let select_at = (select_at + audio_delay_s).max(0.0);
             if let Err(e) = media.advance(select_at) {
                 return self.fail(el, e);
             }
@@ -2615,9 +2807,9 @@ impl App {
             );
             if let Some(source) = &media.current {
                 let interp_start = Instant::now();
-                let (between, canvas_synth, kind) = if !gpu.image_quality_enabled() {
-                    // Off for this device (the fallback): nothing calls `frame` again; the
-                    // camera lock still places the frame.
+                let (between, canvas_synth, kind) = if !gpu.image_quality_enabled() || !normal_speed
+                {
+                    // Off for this device or non-1.0x speed: nothing invents in-between pictures.
                     self.interp.hold(gpu.video_context(), media);
                     (None, None, rpv::interp::Kind::HoldOff)
                 } else {
@@ -2675,8 +2867,10 @@ impl App {
                     );
                 }
                 let frame = between.as_ref().unwrap_or(source);
-                let (mut source_pts_us, subtitle_ms) =
+                let (mut source_pts_us, raw_subtitle_ms) =
                     frame_times(frame.pts(), media.time_base, position);
+                let subtitle_ms = raw_subtitle_ms - i64::from(self.sub_delay_ms);
+                let sub_position = (position - f64::from(self.sub_delay_ms) / 1000.0).max(0.0);
                 if kind == rpv::interp::Kind::Interp
                     && let Some(ns) = self.interp.last_instant_ns
                 {
@@ -2740,7 +2934,7 @@ impl App {
                         if rich || fixture.is_some() || self.home.is_some() {
                             String::new()
                         } else {
-                            media.subtitle(position)
+                            media.subtitle(sub_position)
                         }
                     })
                 };
@@ -2761,18 +2955,32 @@ impl App {
                 let ui_frame = if let Some((state, data, _)) = fixture.clone() {
                     Some(rpv::overlay::UiFrame { state, data })
                 } else if let Some(home) = &self.home {
+                    let home_settings = (self.ui.panel == rpv::ui::Panel::Settings).then(|| {
+                        rpv::ui::SettingsView {
+                            full_refused: false,
+                            looks: rpv::sub_style::all(&self.sub_styles, self.settings.sub_size),
+                            families: if self.ui.looks == rpv::ui::LooksPage::Fonts {
+                                self.font_families.clone().unwrap_or_default()
+                            } else {
+                                Vec::new()
+                            },
+                            can_copy: false,
+                            ..rpv::ui::SettingsView::new(&self.settings, &[], self.ui_lang)
+                        }
+                    });
                     Some(home_frame(
                         home,
+                        &self.ui,
+                        home_settings,
                         self.dragging.as_ref(),
-                        self.ui.hover,
                         &self.hits,
+                        now,
                         self.ui_lang,
                         fullscreen,
                         maximized,
                         scale_factor,
                         rpv::update::current_version(),
                         update_status,
-                        self.ui.update_dismissed,
                     ))
                 } else if let Some(file) = &self.dragging {
                     Some(rpv::overlay::UiFrame {
@@ -3099,7 +3307,7 @@ impl App {
                     }
                 };
                 if ui_frame.is_none() && !rich {
-                    let future = media.subtitle(position + 0.25);
+                    let future = media.subtitle(sub_position + 0.25);
                     if !future.is_empty() && future != text {
                         let key = rpv::overlay::OverlayKey::playback(
                             screen.width,
@@ -3323,18 +3531,33 @@ impl App {
                 .as_ref()
                 .is_some_and(window_is_maximized);
             let scale_factor = self.window.as_ref().map_or(1.0, |w| w.scale_factor());
+            let now = Instant::now();
+            let home_settings = (self.ui.panel == rpv::ui::Panel::Settings).then(|| {
+                rpv::ui::SettingsView {
+                    full_refused: false,
+                    looks: rpv::sub_style::all(&self.sub_styles, self.settings.sub_size),
+                    families: if self.ui.looks == rpv::ui::LooksPage::Fonts {
+                        self.font_families.clone().unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    },
+                    can_copy: false,
+                    ..rpv::ui::SettingsView::new(&self.settings, &[], self.ui_lang)
+                }
+            });
             let interface = home_frame(
                 home,
+                &self.ui,
+                home_settings,
                 self.dragging.as_ref(),
-                self.ui.hover,
                 &self.hits,
+                now,
                 self.ui_lang,
                 fullscreen,
                 maximized,
                 scale_factor,
                 rpv::update::current_version(),
                 update_ui(self.updater.status()),
-                self.ui.update_dismissed,
             );
             let mut current = self.overlay_key.matches_home(
                 screen.width,
@@ -3824,29 +4047,41 @@ fn ui_frame(
     }
 }
 
-/// The start screen as the interface draws it.
+/// The start screen as the interface draws it (with optional Settings panel overlay).
 #[allow(clippy::too_many_arguments)]
 fn home_frame(
     home: &Home,
+    state: &rpv::ui::UiState,
+    settings: Option<rpv::ui::SettingsView>,
     dragging: Option<&Option<rpv::ui::Episode>>,
-    hover: Option<(f32, f32)>,
     hits: &[rpv::ui::HitRect],
+    now: Instant,
     lang: rpv::ui::UiLang,
     fullscreen: bool,
     maximized: bool,
     scale_factor: f64,
     version: Option<String>,
     update: rpv::ui::UpdateUi,
-    update_dismissed: bool,
 ) -> rpv::overlay::UiFrame {
     use rpv::ui::Action;
-    let hover = hover.and_then(|at| {
+    let hover = state.hover.and_then(|at| {
         let hit = rpv::ui::layout::hit(hits, at.0, at.1)?;
         matches!(
             hit.action,
             Action::Minimize
                 | Action::Maximize
                 | Action::Close
+                | Action::Settings
+                | Action::Setting(..)
+                | Action::Section(_)
+                | Action::Looks
+                | Action::LooksBack
+                | Action::Look(_)
+                | Action::LookOp(_)
+                | Action::Field(..)
+                | Action::Fonts
+                | Action::Family(_)
+                | Action::ScrollFontsTrack(_)
                 | Action::UpdateCheck
                 | Action::UpdateApply
                 | Action::UpdateDismiss
@@ -3859,11 +4094,21 @@ fn home_frame(
     rpv::overlay::UiFrame {
         state: rpv::ui::UiState {
             hover,
-            update_dismissed,
+            panel: state.panel,
+            notice: state.notice.filter(|(_, until)| now < *until),
+            section: state.section,
+            scroll: state.scroll,
+            looks: state.looks,
+            font_scroll: state.font_scroll,
+            font_query: state.font_query.clone(),
+            font_preedit: state.font_preedit.clone(),
+            name_edit: state.name_edit.clone(),
+            update_dismissed: state.update_dismissed,
             ..Default::default()
         },
         data: rpv::ui::UiData {
             home: Some(home.view()),
+            settings,
             dragging: dragging.cloned(),
             fullscreen,
             maximized,
@@ -4076,13 +4321,31 @@ impl ApplicationHandler for App {
             WindowEvent::CloseRequested => el.exit(),
             WindowEvent::CursorMoved { position, .. } => {
                 let pos = (position.x as f32, position.y as f32);
-                self.ui.moved(pos, Instant::now());
+                let now = Instant::now();
+                self.ui.moved(pos, now);
                 if self.ui.panel == rpv::ui::Panel::Settings
                     && self.ui.looks == rpv::ui::LooksPage::Fonts
                     && let Some((rect, max)) = self.font_drag
                 {
                     let frac = ((pos.1 - rect.y as f32) / rect.h.max(1) as f32).clamp(0.0, 1.0);
                     self.ui.font_scroll = (frac * max).round();
+                } else if let Some((rect, last_target)) = self.seek_drag {
+                    if let Some(d) = self.playback.as_ref().and_then(|p| p.duration()) {
+                        let frac =
+                            ((pos.0 - rect.x as f32) / rect.w.max(1) as f32).clamp(0.0, 1.0);
+                        let target = f64::from(frac) * d.as_secs_f64();
+                        if (target - last_target).abs() >= 0.05 {
+                            self.seek_drag = Some((rect, target));
+                            self.seek_to(el, target);
+                        }
+                    }
+                } else if let Some(rect) = self.volume_drag {
+                    if let Some(p) = &mut self.playback {
+                        let frac =
+                            ((pos.0 - rect.x as f32) / rect.w.max(1) as f32).clamp(0.0, 1.0);
+                        p.audio.set_volume(frac);
+                        self.ui.notify(rpv::ui::Notice::Volume, now);
+                    }
                 } else if let Some((sx, sy)) = self.pending_drag {
                     let scale = self
                         .window
@@ -4090,6 +4353,7 @@ impl ApplicationHandler for App {
                         .map_or(1.0, |w| w.scale_factor().max(1.0)) as f32;
                     if (pos.0 - sx).hypot(pos.1 - sy) >= 4.0 * scale {
                         self.pending_drag = None;
+                        self.bg_press = None;
                         self.set_cursor_icon(CursorIcon::Default);
                         if let Some(w) = &self.window
                             && w.fullscreen().is_none()
@@ -4101,7 +4365,10 @@ impl ApplicationHandler for App {
                 if let Some(w) = &self.window {
                     w.set_cursor_visible(true);
                 }
-                if self.font_drag.is_none() {
+                if self.font_drag.is_none()
+                    && self.seek_drag.is_none()
+                    && self.volume_drag.is_none()
+                {
                     let icon = resize_cursor(self.window_resize_dir(pos));
                     self.set_cursor_icon(icon);
                 }
@@ -4109,12 +4376,16 @@ impl ApplicationHandler for App {
             WindowEvent::CursorLeft { .. } => {
                 self.ui.hover = None;
                 self.pending_drag = None;
+                self.bg_press = None;
                 self.set_cursor_icon(CursorIcon::Default);
             }
             WindowEvent::Focused(focused) => {
                 self.focused = focused;
                 if !focused {
                     self.pending_drag = None;
+                    self.bg_press = None;
+                    self.seek_drag = None;
+                    self.volume_drag = None;
                     self.set_cursor_icon(CursorIcon::Default);
                 }
             }
@@ -4125,7 +4396,30 @@ impl ApplicationHandler for App {
                 ..
             } => {
                 self.font_drag = None;
+                self.seek_drag = None;
+                self.volume_drag = None;
                 self.pending_drag = None;
+                if let Some((_press_time, pos, was_paused)) = self.bg_press.take() {
+                    let now = Instant::now();
+                    let scale = self
+                        .window
+                        .as_ref()
+                        .map_or(1.0, |w| w.scale_factor().max(1.0)) as f32;
+                    if let Some((t0, p0, pre_paused)) = self.last_bg_click
+                        && now.duration_since(t0) <= Duration::from_millis(350)
+                        && (pos.0 - p0.0).hypot(pos.1 - p0.1) <= 6.0 * scale
+                    {
+                        self.last_bg_click = None;
+                        // Restore pre-double-click pause state and toggle fullscreen.
+                        if self.paused != pre_paused {
+                            self.toggle_pause();
+                        }
+                        self.toggle_fullscreen();
+                    } else {
+                        self.last_bg_click = Some((now, pos, was_paused));
+                        self.toggle_pause();
+                    }
+                }
             }
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
@@ -4139,6 +4433,7 @@ impl ApplicationHandler for App {
                         && let Some(dir) = self.window_resize_dir((x, y))
                     {
                         self.pending_drag = None;
+                        self.bg_press = None;
                         self.last_bg_click = None;
                         if let Some(w) = &self.window {
                             let _ = w.drag_resize_window(dir);
@@ -4160,22 +4455,28 @@ impl ApplicationHandler for App {
                     } else {
                         false
                     };
-                    let max = self.is_maximized();
-                    if !handled
-                        && let Some(w) = &self.window
-                        && w.fullscreen().is_none()
-                    {
-                        let scale = w.scale_factor().max(1.0) as f32;
-                        if self.last_bg_click.is_some_and(|(t, (px, py))| {
-                            now.duration_since(t) <= Duration::from_millis(400)
-                                && (x - px).hypot(y - py) <= 6.0 * scale
-                        }) {
-                            self.last_bg_click = None;
-                            self.pending_drag = None;
-                            w.set_maximized(!max);
-                        } else {
-                            self.last_bg_click = Some((now, (x, y)));
-                            self.pending_drag = Some((x, y));
+                    if !handled {
+                        if self.home.is_none() && self.playback.is_some() {
+                            self.bg_press = Some((now, (x, y), self.paused));
+                            if self.window.as_ref().is_some_and(|w| w.fullscreen().is_none()) {
+                                self.pending_drag = Some((x, y));
+                            }
+                        } else if let Some(w) = &self.window
+                            && w.fullscreen().is_none()
+                        {
+                            let max = self.is_maximized();
+                            let scale = w.scale_factor().max(1.0) as f32;
+                            if self.last_bg_click.is_some_and(|(t, (px, py), _)| {
+                                now.duration_since(t) <= Duration::from_millis(400)
+                                    && (x - px).hypot(y - py) <= 6.0 * scale
+                            }) {
+                                self.last_bg_click = None;
+                                self.pending_drag = None;
+                                w.set_maximized(!max);
+                            } else {
+                                self.last_bg_click = Some((now, (x, y), self.paused));
+                                self.pending_drag = Some((x, y));
+                            }
                         }
                     }
                 }
@@ -4305,7 +4606,6 @@ impl ApplicationHandler for App {
             },
             WindowEvent::KeyboardInput { event, .. }
                 if event.state == ElementState::Pressed
-                    && self.home.is_none()
                     && self.ui.panel == rpv::ui::Panel::Settings
                     && self.ui.looks == rpv::ui::LooksPage::Fonts =>
             {
@@ -4313,11 +4613,14 @@ impl ApplicationHandler for App {
             }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 if self.home.is_some() {
-                    if let Some(action) = home_key_action(event.logical_key.as_ref()) {
+                    if let Some(action) =
+                        home_key_action_with(event.logical_key.as_ref(), self.ui.panel)
+                    {
                         self.key(el, action);
                     }
-                } else if let Some(action) = key_action(
+                } else if let Some(action) = key_action_with(
                     event.logical_key.as_ref(),
+                    self.modifiers,
                     self.ui.panel,
                     self.ui.next.is_some(),
                 ) {
@@ -4663,8 +4966,14 @@ fn main() -> ExitCode {
         ime: (false, false),
         modifiers: Default::default(),
         font_drag: None,
+        seek_drag: None,
+        volume_drag: None,
+        sub_delay_ms: 0,
+        audio_delay_ms: 0,
+        speed: 1.0,
         cursor_icon: CursorIcon::Default,
         pending_drag: None,
+        bg_press: None,
         last_bg_click: None,
         next_file: None,
         stopped_at_end: false,
@@ -4946,6 +5255,74 @@ mod subtitle_clock_tests {
             window_title(std::path::Path::new("Bokurano 18 - Realidade.mkv")),
             "Bokurano 18 — Realidade · rpv"
         );
+        // Etapa 5.7 ergonomics shortcuts: Home Settings, subtitle/audio delay, frame step, speed, chapters.
+        assert_eq!(
+            home_key_action_with(Key::Character("s"), rpv::ui::Panel::None),
+            Some(Panel(rpv::ui::Panel::Settings))
+        );
+        assert_eq!(
+            home_key_action_with(Key::Character(","), rpv::ui::Panel::None),
+            Some(Panel(rpv::ui::Panel::Settings))
+        );
+        assert_eq!(
+            home_key_action_with(Key::Named(NamedKey::Escape), rpv::ui::Panel::Settings),
+            Some(ClosePanel)
+        );
+        let ctrl = winit::keyboard::ModifiersState::CONTROL;
+        let shift = winit::keyboard::ModifiersState::SHIFT;
+        let none = winit::keyboard::ModifiersState::empty();
+        assert_eq!(
+            key_action_with(Key::Character("z"), none, rpv::ui::Panel::None, false),
+            Some(SubDelay(-100))
+        );
+        assert_eq!(
+            key_action_with(Key::Character("x"), none, rpv::ui::Panel::None, false),
+            Some(SubDelay(100))
+        );
+        assert_eq!(
+            key_action_with(Key::Character("Z"), shift, rpv::ui::Panel::None, false),
+            Some(SubDelayReset)
+        );
+        assert_eq!(
+            key_action_with(Key::Character("-"), ctrl, rpv::ui::Panel::None, false),
+            Some(AudioDelay(-50))
+        );
+        assert_eq!(
+            key_action_with(Key::Character("="), ctrl, rpv::ui::Panel::None, false),
+            Some(AudioDelay(50))
+        );
+        assert_eq!(
+            key_action_with(Key::Character("0"), ctrl, rpv::ui::Panel::None, false),
+            Some(AudioDelayReset)
+        );
+        assert_eq!(
+            key_action_with(Key::Character("."), none, rpv::ui::Panel::None, false),
+            Some(FrameStep(1))
+        );
+        assert_eq!(
+            key_action_with(Key::Character(","), none, rpv::ui::Panel::None, false),
+            Some(FrameStep(-1))
+        );
+        assert_eq!(
+            key_action_with(Key::Character("["), none, rpv::ui::Panel::None, false),
+            Some(SpeedStep(-10))
+        );
+        assert_eq!(
+            key_action_with(Key::Character("]"), none, rpv::ui::Panel::None, false),
+            Some(SpeedStep(10))
+        );
+        assert_eq!(
+            key_action_with(Key::Named(NamedKey::Backspace), none, rpv::ui::Panel::None, false),
+            Some(SpeedReset)
+        );
+        assert_eq!(
+            key_action_with(Key::Named(NamedKey::PageUp), none, rpv::ui::Panel::None, false),
+            Some(Chapter(1))
+        );
+        assert_eq!(
+            key_action_with(Key::Named(NamedKey::PageDown), none, rpv::ui::Panel::None, false),
+            Some(Chapter(-1))
+        );
     }
     #[test]
     fn hdr_is_explicit_and_implies_the_float_pipeline_without_enabling_deband() {
@@ -5147,7 +5524,48 @@ mod subtitle_clock_tests {
             Some(ClosePanel)
         );
         assert_eq!(key_action(ch("q"), rpv::ui::Panel::None, true), Some(Quit));
-        assert_eq!(k(ch("x")), None);
+        // Etapa 5.7 ergonomics: subtitle delay, audio delay, frame step, speed, chapters, settings.
+        let ctrl = winit::keyboard::ModifiersState::CONTROL;
+        let shift = winit::keyboard::ModifiersState::SHIFT;
+        assert_eq!(k(ch("s")), Some(Panel(P::Settings)));
+        assert_eq!(k(ch("z")), Some(SubDelay(-100)));
+        assert_eq!(k(ch("x")), Some(SubDelay(100)));
+        assert_eq!(
+            key_action_with(ch("Z"), shift, rpv::ui::Panel::None, false),
+            Some(SubDelayReset)
+        );
+        assert_eq!(
+            key_action_with(ch("-"), ctrl, rpv::ui::Panel::None, false),
+            Some(AudioDelay(-50))
+        );
+        assert_eq!(
+            key_action_with(ch("="), ctrl, rpv::ui::Panel::None, false),
+            Some(AudioDelay(50))
+        );
+        assert_eq!(
+            key_action_with(ch("0"), ctrl, rpv::ui::Panel::None, false),
+            Some(AudioDelayReset)
+        );
+        assert_eq!(k(ch(".")), Some(FrameStep(1)));
+        assert_eq!(k(ch(",")), Some(FrameStep(-1)));
+        assert_eq!(k(ch("[")), Some(SpeedStep(-10)));
+        assert_eq!(k(ch("]")), Some(SpeedStep(10)));
+        assert_eq!(k(named(NamedKey::Backspace)), Some(SpeedReset));
+        assert_eq!(k(named(NamedKey::PageUp)), Some(Chapter(1)));
+        assert_eq!(k(named(NamedKey::PageDown)), Some(Chapter(-1)));
+        assert_eq!(
+            home_key_action_with(ch("s"), rpv::ui::Panel::None),
+            Some(Panel(P::Settings))
+        );
+        assert_eq!(
+            home_key_action_with(ch(","), rpv::ui::Panel::None),
+            Some(Panel(P::Settings))
+        );
+        assert_eq!(
+            home_key_action_with(named(NamedKey::Escape), rpv::ui::Panel::Settings),
+            Some(ClosePanel)
+        );
+        assert_eq!(k(ch("w")), None);
     }
     #[test]
     fn the_end_counts_down_to_the_next_file_or_closes_as_before() {

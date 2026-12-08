@@ -408,6 +408,12 @@ pub enum Notice {
     NotApplied,
     /// A file could not be opened; the currently playing video stays intact.
     CannotOpen,
+    /// Subtitle delay adjustment in milliseconds (`z`/`x`/`Shift+Z`).
+    SubDelay(i32),
+    /// Audio delay adjustment in milliseconds (`Ctrl+-`/`Ctrl+=`/`Ctrl+0`).
+    AudioDelay(i32),
+    /// Playback speed in hundredths (`100` = `1.0×`, `[`/`]`/`Backspace`).
+    Speed(u16),
     /// The interpolation mode `u` turned to; `None`: it cannot be built (image quality off).
     Interp(Option<crate::interp::Mode>),
     /// Dolby Vision Profile 5 (IPT-PQ-C2) is not decoded natively; colors may look wrong.
@@ -429,6 +435,22 @@ impl Notice {
         } else {
             format!("{sign}{}", Msg::SeekSeconds.fill(lang, magnitude))
         }
+    }
+
+    /// "+100 ms", "−50 ms", "0 ms": compact numeric text for subtitle/audio delay notices.
+    pub fn delay_text(ms: i32) -> String {
+        if ms == 0 {
+            "0 ms".into()
+        } else if ms > 0 {
+            format!("+{ms} ms")
+        } else {
+            format!("\u{2212}{} ms", ms.unsigned_abs())
+        }
+    }
+
+    /// "1,25×" in Portuguese, "1.25×" in the other languages.
+    pub fn speed_text(hundredths: u16, lang: UiLang) -> String {
+        format!("{}×", lang.decimal(f64::from(hundredths) / 100.0, 2))
     }
 }
 

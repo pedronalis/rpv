@@ -197,9 +197,7 @@ pub enum OverlayKey {
         height: u32,
         fullscreen: bool,
         maximized: bool,
-        hover: Option<(f32, f32)>,
-        update_dismissed: bool,
-        data: Box<crate::ui::UiData>,
+        ui: Box<UiStateKey>,
     },
 }
 
@@ -232,9 +230,7 @@ impl OverlayKey {
             height,
             fullscreen,
             maximized,
-            hover: ui.state.hover,
-            update_dismissed: ui.state.update_dismissed,
-            data: Box::new(ui.data.clone()),
+            ui: Box::new(UiStateKey::from_frame(ui)),
         }
     }
 
@@ -294,16 +290,12 @@ impl OverlayKey {
                 height: h,
                 fullscreen: fs,
                 maximized: mx,
-                hover,
-                update_dismissed,
-                data,
+                ui: k,
             } if *w == width
                 && *h == height
                 && *fs == fullscreen
                 && *mx == maximized
-                && *hover == ui.state.hover
-                && *update_dismissed == ui.state.update_dismissed
-                && **data == ui.data
+                && k.matches_frame(ui)
         )
     }
 }
