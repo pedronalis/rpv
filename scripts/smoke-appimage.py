@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+"""Smoke-tests an rpv-x86_64.AppImage without hardcoded user paths.
+
+Offline structural checks (always run):
+- Extracts the AppImage into a temporary directory.
+- Verifies AppRun, binary, desktop/appdata metadata, rpv.conf, and models.
+- Verifies zero FFmpeg DT_NEEDED entries via readelf -d and no /home/ leak.
+- Verifies all neural models against crates/rpv-nn/models.sha256 and rife426.json.
+
+Optional playback check (when --video is provided without --extract-only):
+- Launches the AppImage in an isolated XDG environment for a short timed run
+  (invoke under phase3-screen-guard.py / hypr-isolado when testing playback).
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+FFMPEG_RE = re.compile(r"NEEDED.*\blib(avcodec|avformat|avutil|swscale|swresample)\b", re.IGNORECASE)
+HOME_LEAK_RE = re.compile(rb"/home/[A-Za-z0-9._-]+/")
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def repo_root() -> Path:
+    return Path(__file__).resolve().parent.parent
+
+
+def load_expected_models(manifest: Path, models_dir: Path) -> dict[str, str]:
+    expected: dict[str, str] = {}
+    for raw in manifest.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        digest, name = line.split(None, 1)
+        expected[name.strip()] = digest.lower()
+    rife_path = models_dir / "rife426.json"
+    if not rife_path.is_file():
+        raise RuntimeError(f"AppImage missing {rife_path.name}")
+    if sha256_file(rife_path) != expected.get("rife426.json"):
+        raise RuntimeError("AppImage rife426.json SHA-256 mismatch")
+    rife = json.loads(rife_path.read_text(encoding="utf-8"))
+    for entry in [rife["head"], *rife["blocks"]]:
+        expected[entry["file"]] = entry["sha256"].lower()
+    return expected
+
+
+def verify_extracted(appdir: Path, root: Path, expect_version: str | None) -> None:
+    required = [
+        appdir / "AppRun",
+        appdir / "usr/bin/rpv",
+        appdir / "rpv.desktop",
+        appdir / "usr/share/metainfo/rpv.appdata.xml",
+        appdir / "usr/share/rpv/rpv.conf",
+        appdir / "usr/share/rpv/build-info.txt",
+        appdir / "usr/share/rpv/models",
+    ]
+    for path in required:
+        if not path.exists():
+            raise RuntimeError(f"AppImage missing required path: {path.relative_to(appdir)}")
+
+    binary = appdir / "usr/bin/rpv"
+    readelf = shutil.which("readelf")
+    if not readelf:
+        raise RuntimeError("readelf not found in PATH")
+    dyn = subprocess.check_output([readelf, "-d", str(binary)], text=True)
+    if FFMPEG_RE.search(dyn):
+        raise RuntimeError("AppImage usr/bin/rpv links an FFmpeg shared library")
+
+    raw_bin = binary.read_bytes()
+    leak = HOME_LEAK_RE.search(raw_bin)
+    if leak:
+        raise RuntimeError(f"AppImage usr/bin/rpv contains personal path leak: {leak.group(0)!r}")
+
+    if expect_version:
+        clean = expect_version.lstrip("vV")
+        if clean.encode("ascii") not in raw_bin:
+            raise RuntimeError(f"AppImage usr/bin/rpv does not contain expected version {clean!r}")
+
+    conf_got = (appdir / "usr/share/rpv/rpv.conf").read_text(encoding="utf-8")
+    conf_want = (root / "packaging/rpv.conf").read_text(encoding="utf-8")
+    if conf_got != conf_want:
+        raise RuntimeError("AppImage usr/share/rpv/rpv.conf diverges from packaging/rpv.conf")
+
+    models_dir = appdir / "usr/share/rpv/models"
+    expected = load_expected_models(root / "crates/rpv-nn/models.sha256", models_dir)
+    actual_files = sorted(p.name for p in models_dir.iterdir() if p.is_file())
+    if actual_files != sorted(expected):
+        raise RuntimeError(
+            f"AppImage models set mismatch: got {actual_files}, expected {sorted(expected)}"
+        )
+    for name, want_sha in sorted(expected.items()):
+        got_sha = sha256_file(models_dir / name)
+        if got_sha != want_sha:
+            raise RuntimeError(f"model SHA-256 mismatch for {name}: {got_sha} != {want_sha}")
+
+
+def run_playback_smoke(appimage: Path, video: Path, duration_s: int) -> None:
+    xid_alert = Path.home() / ".local/share/hypr-isolado/run/XID-ALERT"
+    if xid_alert.exists():
+        raise RuntimeError(f"refusing graphical smoke while XID-ALERT is active: {xid_alert}")
+    with tempfile.TemporaryDirectory(prefix="rpv-appimage-run-") as tmp:
+        tmp_path = Path(tmp)
+        timing = tmp_path / "timing.csv"
+        env = os.environ.copy()
+        env["XDG_CONFIG_HOME"] = str(tmp_path / "config")
+        env["XDG_STATE_HOME"] = str(tmp_path / "state")
+        env["XDG_CACHE_HOME"] = str(tmp_path / "cache")
+        cmd = [
+            str(appimage),
+            "--duration",
+            str(duration_s),
+            "--log-timing",
+            str(timing),
+            str(video),
+        ]
+        proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=duration_s + 45)
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"AppImage playback failed (exit {proc.returncode}): {proc.stderr.strip()}"
+            )
+        if not timing.is_file() or timing.stat().st_size == 0:
+            raise RuntimeError("AppImage playback produced no timing log")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Smoke-test an rpv-x86_64.AppImage")
+    parser.add_argument("appimage", type=Path, help="Path to rpv-x86_64.AppImage")
+    parser.add_argument("--expect-version", help="Expected embedded version string (e.g. 2026.12.6)")
+    parser.add_argument("--video", type=Path, help="Optional video file for live playback smoke")
+    parser.add_argument("--duration", type=int, default=3, help="Playback smoke duration in seconds")
+    parser.add_argument(
+        "--extract-only",
+        action="store_true",
+        help="Run only offline structural/ELF/model checks (no display or GPU)",
+    )
+    args = parser.parse_args()
+
+    appimage = args.appimage.resolve()
+    if not appimage.is_file():
+        print(f"error: AppImage not found: {appimage}", file=sys.stderr)
+        return 2
+
+    root = repo_root()
+    with tempfile.TemporaryDirectory(prefix="rpv-appimage-extract-") as tmp:
+        subprocess.run(
+            [str(appimage), "--appimage-extract"],
+            cwd=tmp,
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        verify_extracted(Path(tmp) / "squashfs-root", root, args.expect_version)
+    print(f"ok: AppImage structure, ELF, rpv.conf, and models verified ({appimage.name})")
+
+    if args.video and not args.extract_only:
+        video = args.video.resolve()
+        if not video.is_file():
+            print(f"error: video file not found: {video}", file=sys.stderr)
+            return 2
+        run_playback_smoke(appimage, video, args.duration)
+        print(f"ok: AppImage playback smoke passed ({args.duration}s)")
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
