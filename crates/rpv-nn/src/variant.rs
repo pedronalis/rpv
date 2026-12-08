@@ -153,25 +153,45 @@ fn wf(i: u32) -> f32 { return bitcast<f32>(wts[i]); }
     } else {
         (k * k * cq * coutp, "u32")
     };
-    // Up to 32 KiB, the workgroup memory every Direct3D 11 class card has; larger layers read the buffer.
+    // Up to 32 KiB, the workgroup memory every Direct3D 11 class card has.
+    // When a packed int8 layer exceeds 32 KiB (e.g. 64x64x3 = 36 KiB), tile along input-channel
+    // quads (`cq_tile` dividing `cq`, e.g. 8 -> 18 KiB <= 32 KiB) so weights still live in fast
+    // workgroup memory instead of hammering global VRAM per thread.
     let shared = nw * if fin { 16 } else { 4 } <= 32768;
+    let cq_tile = if !shared && !fin && cq > 1 {
+        (1..cq)
+            .rev()
+            .find(|&t| cq % t == 0 && k * k * t * coutp * 4 <= 32768)
+            .unwrap_or(0)
+    } else {
+        0
+    };
     let off = if fin { "p.w_off / 4u" } else { "p.w_off" };
-    s += &if shared {
-        format!(
+    if shared {
+        s += &format!(
             "var<workgroup> wt: array<{ty}, {nw}>;
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) li: u32) {{
 for (var i = li; i < {nw}u; i += 64u) {{ wt[i] = wts[{off} + i]; }}
 workgroupBarrier();
+if (id.x >= p.w || id.y >= p.h) {{ return; }}
 "
-        )
+        );
+    } else if cq_tile > 0 {
+        let tile_nw = k * k * cq_tile * coutp;
+        s += &format!(
+            "var<workgroup> wt: array<u32, {tile_nw}>;
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) li: u32) {{
+let in_bounds = id.x < p.w && id.y < p.h;
+"
+        );
     } else {
-        "@compute @workgroup_size(8, 8, 1)
+        s += "@compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-"
-        .into()
-    };
-    s += "if (id.x >= p.w || id.y >= p.h) { return; }\n";
+if (id.x >= p.w || id.y >= p.h) { return; }
+";
+    }
     let (wt, wbase) = if shared { ("wt", "") } else { ("wts", if fin { "p.w_off / 4u + " } else { "p.w_off + " }) };
     for j in 0..oq {
         s += &if fin {
@@ -198,6 +218,42 @@ let wi = {wbase}(u32(ky * {k} + kx) * {cin}u + ci) * {oq}u;
             s += &format!("a{j} = fma(v, {wt}[wi + {j}u], a{j});\n");
         }
         s += "}\n}\n}\n";
+    } else if cq_tile > 0 {
+        let tap_words = cq_tile * coutp;
+        let taps = k * k;
+        s += &format!(
+            "for (var q0 = 0u; q0 < {cq}u; q0 += {cq_tile}u) {{
+for (var tap = 0u; tap < {taps}u; tap++) {{
+let dst_b = tap * {tap_words}u;
+let src_b = p.w_off + (tap * {cq}u + q0) * {coutp}u;
+for (var i = li; i < {tap_words}u; i += 64u) {{ wt[dst_b + i] = wts[src_b + i]; }}
+}}
+workgroupBarrier();
+if (in_bounds) {{
+for (var ky = 0; ky < {k}; ky++) {{
+let y = i32(id.y) + ky - {pad};
+if (y < 0 || y >= i32(p.h)) {{ continue; }}
+for (var kx = 0; kx < {k}; kx++) {{
+let x = i32(id.x) + kx - {pad};
+if (x < 0 || x >= i32(p.w)) {{ continue; }}
+let b = (u32(y) * p.w + u32(x)) * {cq}u + q0;
+let tap = u32(ky * {k} + kx);
+for (var dq = 0u; dq < {cq_tile}u; dq++) {{
+let v = src[b + dq];
+let wi = (tap * {cq_tile}u + dq) * {coutp}u;
+"
+        );
+        for j in 0..oq {
+            let dot = |i: u32| format!("dot4I8Packed(wt[wi + {}u], v)", 4 * j + i);
+            s += &format!(
+                "a{j} += vec4<i32>({}, {}, {}, {});\n",
+                dot(0),
+                dot(1),
+                dot(2),
+                dot(3)
+            );
+        }
+        s += "}\n}\n}\n}\nworkgroupBarrier();\n}\nif (!in_bounds) { return; }\n";
     } else {
         s += &format!(
             "for (var ky = 0; ky < {k}; ky++) {{

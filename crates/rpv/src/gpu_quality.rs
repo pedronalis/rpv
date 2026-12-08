@@ -672,7 +672,7 @@ struct Request {
     queue: vk::Queue,
     queue_family: u32,
     timestamp_bits: u32,
-    model: Arc<rpv_nn::Model>,
+    model: neural::ValidatedNet,
     extent: [u32; 2],
     check_device: bool,
     /// Where the costs of a plan are kept and under which key; none: measure every time.
@@ -724,14 +724,20 @@ fn build_plan(r: Request, stop: &std::sync::atomic::AtomicBool) -> Done {
             .map_or(u64::MAX, |mib| mib << 20);
         let nn_budget =
             neural::effective_nn_budget(owner.available_vram_bytes(), 0).min(proof_cap);
+        let parsed = r
+            .model
+            .load()
+            .map_err(|e| format!("network off at {w}x{h}, {e}"))?;
         let mut plan = rpv_nn::Plan::new(
             owner.clone(),
-            &r.model,
+            &parsed,
             r.extent,
             rpv_nn::Precision::Int8,
             nn_budget,
         )
         .map_err(|e| format!("network off at {w}x{h}, {e}"))?;
+        // Free FP32 `Model::consts` from RAM as soon as weights are uploaded to GPU memory.
+        drop(parsed);
         if stop.load(Relaxed) {
             return Err("network off, the player is closing".to_string());
         }
@@ -1120,7 +1126,7 @@ impl Gpu {
                 .is_none_or(|(s, _)| *s != sz)
         {
             let cached = self
-                .cost_key(neural::rife2x_hash(), sz, true)
+                .cost_key(neural::rife2x_hash(), sz, true, [0; 32])
                 .and_then(|(c, k)| c.load(&k))
                 .map(|e| e.costs);
             self.quality_neural.paired_cached_costs = Some((sz, cached));
@@ -1318,7 +1324,7 @@ impl Gpu {
         self.quality_neural.plans = None;
         self.quality_neural.prepared = None;
         let timestamp_bits = self.timestamp_bits();
-        let costs = self.cost_key(neural::net_hash(net), extent, false);
+        let costs = self.cost_key(neural::net_hash(net), extent, false, model.plan_layout());
         let request = Request {
             ctx,
             net,
@@ -1381,11 +1387,17 @@ impl Gpu {
         model: Option<[u8; 32]>,
         extent: [u32; 2],
         paired: bool,
+        plan_layout: [u8; 32],
     ) -> Option<(plan_cost::Cache, plan_cost::Key)> {
         let properties = unsafe { self.instance.get_physical_device_properties(self.pdev) };
         plan_cost::cache_dir().zip(model).map(|(dir, model)| {
+            let cache = plan_cost::Cache::new(dir);
+            static PRUNED: std::sync::Once = std::sync::Once::new();
+            PRUNED.call_once(|| {
+                let _ = cache.prune_stale();
+            });
             (
-                plan_cost::Cache::new(dir),
+                cache,
                 plan_cost::Key {
                     model,
                     extent,
@@ -1396,10 +1408,11 @@ impl Gpu {
                         .unwrap_or_default(),
                     driver: properties.driver_version,
                     shaders: rpv_nn::shaders_digest(
-                        self.quality_coop
-                            && std::env::var_os("RPV_NN_NO_COOP").as_deref()
-                                != Some(std::ffi::OsStr::new("1")),
+                        self.quality_coop && !rpv_nn::coop_disabled(),
+                        rpv_nn::generic_forced(),
+                        paired,
                     ),
+                    plan_layout,
                     paired,
                 },
             )
@@ -1500,12 +1513,15 @@ impl Gpu {
         // refreshes and has its own late fallback, outside this stage's approved scope.
         let mut unfit = vec![];
         for &net in &candidates {
-            let steps = loader.get().and_then(|m| m.get(net)).map(|m| m.steps());
+            let info = loader
+                .get()
+                .and_then(|m| m.get(net))
+                .map(|m| (m.steps(), m.plan_layout()));
             if !self.quality_neural.fit.looked(net, s.extent)
-                && let Some(steps) = steps
+                && let Some((steps, plan_layout)) = info
             {
                 let stored = self
-                    .cost_key(neural::net_hash(net), s.extent, false)
+                    .cost_key(neural::net_hash(net), s.extent, false, plan_layout)
                     .and_then(|(cache, key)| cache.load(&key));
                 // The check `build_plan` makes before it uses an entry.
                 let costs = match plan_cost::source(stored, steps) {
@@ -2153,7 +2169,7 @@ impl Gpu {
             return;
         }
         let bits = self.timestamp_bits();
-        let costs = self.cost_key(Some(hash), size, true);
+        let costs = self.cost_key(Some(hash), size, true, [0; 32]);
         let (fma, coop, coop_subgroup, storage16, has_memory_budget, queue, family) = (
             self.quality_fma,
             self.quality_coop,
@@ -5302,7 +5318,8 @@ mod tests {
                 precision: rpv_nn::Precision::Int8,
                 device: "test".into(),
                 driver: 0,
-                shaders: 0,
+                shaders: [0; 32],
+                plan_layout: [0; 32],
                 paired: true,
             },
         );

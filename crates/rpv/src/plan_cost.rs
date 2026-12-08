@@ -9,8 +9,8 @@ use std::{
 };
 
 /// Magic of the entries; the last byte is the format version. A change of what the costs mean (the
-/// measuring runs, the band grain) is a change of the version: older entries are not read.
-const MAGIC: &[u8; 5] = b"RPVN\x01";
+/// measuring runs, the band grain, key layout) is a change of the version: older entries are not read.
+const MAGIC: &[u8; 5] = b"RPVN\x02";
 /// Entries are small (two numbers per step); anything larger is not one of ours.
 const MAX_FILE: u64 = 64 * 1024;
 const MAX_STEPS: usize = 4096;
@@ -34,8 +34,10 @@ pub struct Key {
     pub precision: rpv_nn::Precision,
     pub device: String,
     pub driver: u32,
-    /// The shaders the plan runs ([`rpv_nn::SHADERS_DIGEST`]).
-    pub shaders: u64,
+    /// SHA-256 of the shaders selected for this mode (`rpv_nn::shaders_digest(coop, generic, paired)`).
+    pub shaders: [u8; 32],
+    /// Structural SHA-256 of the plan's op graph/layout (separates layouts sharing a model hash).
+    pub plan_layout: [u8; 32],
     /// The "rife2x" RIFE plan, cut by its own slice budget: its entry is another file. An unpaired
     /// key's digest carries no mark.
     pub paired: bool,
@@ -51,7 +53,8 @@ impl Key {
             rpv_nn::Precision::Int8 => 1,
         });
         bytes.extend(self.driver.to_le_bytes());
-        bytes.extend(self.shaders.to_le_bytes());
+        bytes.extend(self.shaders);
+        bytes.extend(self.plan_layout);
         bytes.extend(self.device.as_bytes());
         if self.paired {
             // 0xFF never occurs in the UTF-8 device name: no unpaired key ends this way.
@@ -193,12 +196,30 @@ impl Cache {
     pub fn path(&self, key: &Key) -> PathBuf {
         let digest = key.digest();
         self.root.join(format!(
-            "{}.cost1",
+            "{}.cost2",
             digest[..16]
                 .iter()
                 .map(|b| format!("{b:02x}"))
                 .collect::<String>()
         ))
+    }
+    /// Removes retired `.cost1` cache files and orphaned `.tmp-*` write files from `self.root`.
+    pub fn prune_stale(&self) -> usize {
+        let Ok(entries) = fs::read_dir(&self.root) else {
+            return 0;
+        };
+        let mut removed = 0usize;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let stale = name.ends_with(".cost1") || name.contains(".tmp-");
+            if stale && path.is_file() && fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+        }
+        removed
     }
     pub fn load(&self, key: &Key) -> Option<Entry> {
         let mut bytes = Vec::new();
@@ -265,7 +286,8 @@ mod tests {
             precision: rpv_nn::Precision::Int8,
             device: "NVIDIA GeForce RTX 3080 Ti".into(),
             driver: 0x1234_5678,
-            shaders: 9,
+            shaders: [9; 32],
+            plan_layout: [3; 32],
             paired: false,
         }
     }
@@ -302,11 +324,17 @@ mod tests {
         let d = dir("shaders");
         let cache = Cache::new(d.clone());
         cache.save(&key(), &entry()).unwrap();
-        let updated = Key {
-            shaders: key().shaders + 1,
+        let mut shaders = key().shaders;
+        shaders[0] ^= 1;
+        let updated = Key { shaders, ..key() };
+        assert_eq!(cache.load(&updated), None);
+        let mut plan_layout = key().plan_layout;
+        plan_layout[0] ^= 1;
+        let other_layout = Key {
+            plan_layout,
             ..key()
         };
-        assert_eq!(cache.load(&updated), None);
+        assert_eq!(cache.load(&other_layout), None);
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -323,7 +351,7 @@ mod tests {
             ("header only", good[..20].to_vec()),
         ];
         let mut version = good.clone();
-        version[4] = 2;
+        version[4] = 1;
         cases.push(("wrong version", version));
         let mut flipped = good.clone();
         *flipped.last_mut().unwrap() ^= 1;
@@ -547,9 +575,39 @@ mod tests {
         bytes.extend(720u32.to_le_bytes());
         bytes.push(1);
         bytes.extend(unpaired.driver.to_le_bytes());
-        bytes.extend(unpaired.shaders.to_le_bytes());
+        bytes.extend(unpaired.shaders);
+        bytes.extend(unpaired.plan_layout);
         bytes.extend(unpaired.device.as_bytes());
         assert_eq!(unpaired.digest(), rpv_nn::sha256(&bytes));
         let _ = std::fs::remove_dir_all(dir("paired"));
+    }
+
+    #[test]
+    fn prune_stale_removes_cost1_and_tmp_files_only() {
+        let d = dir("prune");
+        let cache = Cache::new(d.clone());
+        cache.save(&key(), &entry()).unwrap();
+        let keep = cache.path(&key());
+        assert_eq!(keep.extension().and_then(|e| e.to_str()), Some("cost2"));
+        fs::write(d.join("legacy.cost1"), b"old").unwrap();
+        fs::write(d.join("dead.tmp-999-0"), b"orphan").unwrap();
+        assert_eq!(cache.prune_stale(), 2);
+        assert!(keep.is_file());
+        assert!(!d.join("legacy.cost1").exists());
+        assert!(!d.join("dead.tmp-999-0").exists());
+        assert_eq!(cache.load(&key()), Some(entry()));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn shaders_digest_separates_generic_coop_and_paired() {
+        let r_std = rpv_nn::shaders_digest(false, false, false);
+        let r_gen = rpv_nn::shaders_digest(false, true, false);
+        let r_coop = rpv_nn::shaders_digest(true, false, false);
+        let p_std = rpv_nn::shaders_digest(false, false, true);
+        assert_ne!(r_std, r_gen);
+        assert_ne!(r_std, r_coop);
+        assert_ne!(r_std, p_std);
+        assert_ne!(rpv_nn::RESTORE_SHADERS_DIGEST, rpv_nn::RIFE_SHADERS_DIGEST);
     }
 }

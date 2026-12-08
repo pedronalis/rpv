@@ -138,6 +138,11 @@ fn sd_cut(
     draws: Option<u32>,
     override_ms: Option<f64>,
 ) -> Option<(f64, Vec<Range<usize>>)> {
+    // At 60 Hz or 60 fps (`draws <= 2`), or while draws are unknown, the larger 2x SD network
+    // cannot leave a draw free under the normal 2 ms budget unless explicitly overridden.
+    if override_ms.is_none() && draws.is_none_or(|d| d <= 2) {
+        return None;
+    }
     let base = override_ms.unwrap_or(SLICE_BUDGET_MS);
     let cut = slices(costs, base);
     (cut.len() < draws? as usize).then_some((base, cut))
@@ -328,6 +333,14 @@ impl Fit {
         draws: Option<u32>,
         interval_ns: Option<u64>,
     ) -> (bool, Option<String>) {
+        // Reject Restore2xAnimeSd before compiling/measuring on 60 Hz / 60 fps (`draws <= 2`)
+        // or unknown refresh rate unless `RPV_NN_SLICE_MS` explicitly overrides the budget.
+        if net == crate::neural::Net::Restore2xAnimeSd
+            && override_ms().is_none()
+            && draws.is_none_or(|d| d <= 2)
+        {
+            return (true, None);
+        }
         let costs = self
             .known
             .iter()
@@ -1556,7 +1569,8 @@ mod tests {
         assert_eq!(cut(SD, &sd, at165_60), None, "60 fps");
         assert_eq!(cut(SD, &sd, at60_24), None, "60 Hz");
         assert_eq!(cut(SD, &sd, None), None, "draws unknown");
-        assert_eq!(cut(SD, &small, at60_24).map(|c| c.1.len()), Some(1));
+        assert_eq!(cut(SD, &small, at60_24), None, "60 Hz cut off pre-compile");
+        assert_eq!(sd_cut(&small, at60_24, Some(4.0)).map(|c| c.1.len()), Some(1), "override allows 60 Hz");
         // The other networks keep their rule: the same plan may take every one of 4 draws.
         assert_eq!(cut(TWO, &sd, Some(4)), restoration_cut(&sd, Some(4), Some(hz(165))));
         assert_eq!(cut(TWO, &sd, Some(4)).map(|c| (c.0, c.1.len())), Some((2.0, 4)));
@@ -1574,9 +1588,13 @@ mod tests {
         assert_eq!(first(&mut fit, at60_24), Some(TWO));
         assert_eq!(first(&mut fit, None), Some(TWO), "draws unknown");
         assert_eq!(first(&mut fit, at165_24), Some(SD), "back when the screen changes");
-        // Costs not known yet: it is built and measured, then the fit decides.
+        // Even before any cost is cached, 60 Hz / 60 fps / unknown draws reject SD pre-compile;
+        // 165 Hz builds and measures normally.
         let mut fresh = Fit::default();
-        assert!(!fresh.blocked(SD, P576, at60_24, Some(hz(60))).0);
+        assert!(fresh.blocked(SD, P576, at60_24, Some(hz(60))).0);
+        assert!(fresh.blocked(SD, P576, at165_60, Some(hz(165))).0);
+        assert!(fresh.blocked(SD, P576, None, None).0);
+        assert!(!fresh.blocked(SD, P576, at165_24, Some(hz(165))).0);
     }
 
     #[test]

@@ -661,6 +661,42 @@ pub fn say_once(message: String) {
 }
 /// The largest network file read.
 const MODEL_MAX_BYTES: u64 = 64 * 1024 * 1024;
+/// Validated network handle kept in RAM: holds only the verified path, SHA-256, step count and
+/// structural layout digest, never keeping FP32 `Model::consts` resident between builds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ValidatedNet {
+    pub path: PathBuf,
+    pub hash: [u8; 32],
+    steps: usize,
+    plan_layout: [u8; 32],
+}
+impl ValidatedNet {
+    pub fn steps(&self) -> usize {
+        self.steps
+    }
+    pub fn plan_layout(&self) -> [u8; 32] {
+        self.plan_layout
+    }
+    /// Re-reads and verifies the model on demand on the plan worker thread; the caller drops the
+    /// returned `Model` as soon as weights have been uploaded to GPU memory.
+    pub fn load(&self) -> Result<rpv_nn::Model, String> {
+        let name = self
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("model");
+        let size = std::fs::metadata(&self.path)
+            .map_err(|e| format!("{name}: {e}"))?
+            .len();
+        if size > MODEL_MAX_BYTES {
+            return Err(format!(
+                "{name}: {size} bytes is above the {MODEL_MAX_BYTES} cap"
+            ));
+        }
+        let bytes = std::fs::read(&self.path).map_err(|e| format!("{name}: {e}"))?;
+        rpv_nn::Model::parse(&bytes, &self.hash).map_err(|e| format!("{name}: {e}"))
+    }
+}
 /// Reads and checks one network: it must exist, be listed in `table`, match its hash and parse.
 pub fn load_net(dir: &Path, net: Net, table: &str) -> Result<rpv_nn::Model, String> {
     let name = net.file_name();
@@ -678,17 +714,27 @@ pub fn load_net(dir: &Path, net: Net, table: &str) -> Result<rpv_nn::Model, Stri
     let bytes = std::fs::read(&path).map_err(|e| format!("{name}: {e}"))?;
     rpv_nn::Model::parse(&bytes, &hash).map_err(|e| format!("{name}: {e}"))
 }
-/// The networks that loaded. A missing, unlisted or broken one is off and said once.
+/// The networks that passed startup validation without retaining FP32 weights in RAM.
 #[derive(Default)]
 pub struct Models {
-    nets: [Option<Arc<rpv_nn::Model>>; 4],
+    nets: [Option<ValidatedNet>; 4],
 }
 impl Models {
     pub fn load(dir: &Path, table: &str) -> Models {
         let mut models = Models::default();
         for (slot, net) in models.nets.iter_mut().zip(Net::ALL) {
             match load_net(dir, net, table) {
-                Ok(m) => *slot = Some(Arc::new(m)),
+                Ok(m) => {
+                    let hash = listed_hash(table, net.file_name()).unwrap();
+                    let validated = ValidatedNet {
+                        path: dir.join(net.file_name()),
+                        hash,
+                        steps: m.steps(),
+                        plan_layout: m.layout_digest(),
+                    };
+                    // `m` (and its FP32 const tensors) drops immediately after validation.
+                    *slot = Some(validated);
+                }
                 // The larger 2x network is optional: its absence is the usual case, not news.
                 Err(_) if net == Net::Restore2xAnimeSd && !dir.join(net.file_name()).exists() => {}
                 Err(e) => say_once(format!("network off, {e}")),
@@ -696,7 +742,7 @@ impl Models {
         }
         models
     }
-    pub fn get(&self, net: Net) -> Option<&Arc<rpv_nn::Model>> {
+    pub fn get(&self, net: Net) -> Option<&ValidatedNet> {
         self.nets[net as usize].as_ref()
     }
     pub fn available(&self) -> Available {
