@@ -29,7 +29,7 @@ a real Windows 10/11 machine before cutting a stable Windows release.
 - [ ] Install via `rpv-setup.exe`, delete the Desktop shortcut, plant a dummy retired model file (`rpv-restore2x-anime-v1.rpvnn`) in the install folder (`share\rpv\models\`), then run an in-place update (`rpv-setup.exe --update` or in-app auto-updater):
   - Confirm the Desktop shortcut is **not** recreated.
   - Confirm `rpv-restore2x-anime-v1.rpvnn` is removed by `[InstallDelete]`.
-  - Confirm `rpv.exe` relaunches cleanly and removes stale `%TEMP%\rpv-update-*` folders on startup.
+  - Confirm `rpv.exe` relaunches cleanly and removes stale `%TEMP%\rpv-update-<pid>-<stamp>` folders older than 1 hour on startup (fresh folders stay for the 1-hour grace window so an exiting `rpv-setup.exe` is never raced).
   - Confirm playback position is saved before closing for the update.
 - [ ] Verify Windows Settings → Apps & Features lists `rpv` with publisher `Pedro Guina Saltareli` and matching version.
 
