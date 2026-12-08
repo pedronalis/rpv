@@ -101,6 +101,7 @@ pub struct Gpu {
     quality_coop: bool,
     quality_coop_subgroup: bool,
     quality_float16: bool,
+    quality_storage16: bool,
     has_memory_budget: bool,
     quality_neural: quality::NeuralState,
     quality_grain_model: Option<rpv_image::restore::grain::Model>,
@@ -291,6 +292,7 @@ impl Gpu {
             feats = feats.push(&mut q_timing);
         }
         unsafe { instance.get_physical_device_features2(pdev, &mut feats) };
+        let has_storage16 = feats.features.shader_storage_image_extended_formats != 0;
         if q13.dynamic_rendering == 0 || q13.synchronization2 == 0 {
             return Err(
                 "a placa não tem dynamic rendering e synchronization2 do Vulkan 1.3".into(),
@@ -325,6 +327,7 @@ impl Gpu {
         };
         let quality_coop = quality_coop_support.enabled;
         let quality_coop_subgroup = quality_coop_support.need_subgroup_size_control;
+        let quality_storage16 = quality_enabled && has_storage16;
         let has_memory_budget = has(ext::memory_budget::NAME);
         let mut dev_exts = vec![khr::swapchain::NAME.as_ptr()];
         if quality_fma {
@@ -401,9 +404,12 @@ impl Gpu {
             .present_timing(true)
             .present_at_absolute_time(has_absolute);
         let mut f_fma = vk::PhysicalDeviceShaderFmaFeaturesKHR::default().shader_fma_float32(true);
+        let enabled_features = vk::PhysicalDeviceFeatures::default()
+            .shader_storage_image_extended_formats(quality_storage16);
         let mut dinfo = vk::DeviceCreateInfo::default()
             .queue_create_infos(&qinfo)
             .enabled_extension_names(&dev_exts)
+            .enabled_features(&enabled_features)
             .push(&mut f13)
             .push(&mut f12);
         if quality_fma {
@@ -550,6 +556,7 @@ impl Gpu {
             quality_coop,
             quality_coop_subgroup,
             quality_float16,
+            quality_storage16,
             has_memory_budget,
             quality_neural: quality::NeuralState::new(neural),
             quality_grain_model: None,
@@ -671,8 +678,8 @@ impl Gpu {
         let size = self.sc.extent;
         if size.width != width || size.height != height {
             self.recreate(width, height)?;
-            if self.ensure_subtitle_format().is_err() {
-                self.subtitles = None;
+            if let Err(e) = self.ensure_subtitle_format() {
+                eprintln!("rpv: subtitle pipeline format: {e}");
             }
             self.present_black()?;
         }
@@ -758,6 +765,7 @@ impl Gpu {
             &formats,
             self.hdr_metadata.is_some(),
             self.quality_enabled,
+            self.quality_storage16,
         );
         let format = match hdr::selection(
             self.surface_state.config.encoding,

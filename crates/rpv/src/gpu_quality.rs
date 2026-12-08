@@ -15,50 +15,61 @@ use rpv_image_vk::{
     production::{DeviceOwner, Input, NeuralNet, Pipeline, PreparedShaders, SourceViews},
 };
 use std::{cell::RefCell, rc::Rc, sync::Arc};
-struct Owner(Arc<rpv_vkvideo::DeviceContext>, bool, bool, bool, bool, bool);
+struct Owner {
+    ctx: Arc<rpv_vkvideo::DeviceContext>,
+    fma: bool,
+    int8: bool,
+    coop: bool,
+    coop_subgroup: bool,
+    storage16: bool,
+    has_memory_budget: bool,
+}
 // The adopted context owns the same enabled synchronization2 device and queues
 // as Gpu; Quality is destroyed only after the presentation fences/device idle.
 unsafe impl DeviceOwner for Owner {
     fn device(&self) -> &ash::Device {
-        &self.0.device
+        &self.ctx.device
     }
     fn memory(&self) -> vk::PhysicalDeviceMemoryProperties {
         unsafe {
-            self.0
+            self.ctx
                 .instance
-                .get_physical_device_memory_properties(self.0.pdev)
+                .get_physical_device_memory_properties(self.ctx.pdev)
         }
     }
     fn format(&self, f: vk::Format) -> vk::FormatProperties {
         unsafe {
-            self.0
+            self.ctx
                 .instance
-                .get_physical_device_format_properties(self.0.pdev, f)
+                .get_physical_device_format_properties(self.ctx.pdev, f)
         }
     }
     fn limits(&self) -> vk::PhysicalDeviceLimits {
-        unsafe { self.0.instance.get_physical_device_properties(self.0.pdev) }.limits
+        unsafe { self.ctx.instance.get_physical_device_properties(self.ctx.pdev) }.limits
     }
     fn fma32_enabled(&self) -> bool {
-        self.1
+        self.fma
     }
     fn int8_dot_enabled(&self) -> bool {
-        self.2
+        self.int8
     }
     fn coop_matrix_int8_16x16x32(&self) -> bool {
-        self.3
+        self.coop
     }
     fn coop_matrix_needs_subgroup_size_control(&self) -> bool {
-        self.4
+        self.coop_subgroup
+    }
+    fn storage16_enabled(&self) -> bool {
+        self.storage16
     }
     fn available_vram_bytes(&self) -> Option<u64> {
-        super::output::query_vram(&self.0.instance, self.0.pdev, self.5).0
+        super::output::query_vram(&self.ctx.instance, self.ctx.pdev, self.has_memory_budget).0
     }
     fn check(&self) -> ImageResult<()> {
         Ok(())
     }
     fn submit_lock(&self) -> Option<&std::sync::Mutex<()>> {
-        Some(&self.0.submit_lock)
+        Some(&self.ctx.submit_lock)
     }
 }
 /// The network side of the quality path: the models loading in the background, the one-time
@@ -608,6 +619,7 @@ struct Request {
     fma: bool,
     coop: bool,
     coop_subgroup: bool,
+    storage16: bool,
     has_memory_budget: bool,
     queue: vk::Queue,
     queue_family: u32,
@@ -621,14 +633,15 @@ struct Request {
 }
 fn build_plan(r: Request, stop: &std::sync::atomic::AtomicBool) -> Done {
     use std::sync::atomic::Ordering::Relaxed;
-    let owner: Arc<dyn DeviceOwner> = Arc::new(Owner(
-        r.ctx,
-        r.fma,
-        true,
-        r.coop,
-        r.coop_subgroup,
-        r.has_memory_budget,
-    ));
+    let owner: Arc<dyn DeviceOwner> = Arc::new(Owner {
+        ctx: r.ctx,
+        fma: r.fma,
+        int8: true,
+        coop: r.coop,
+        coop_subgroup: r.coop_subgroup,
+        storage16: r.storage16,
+        has_memory_budget: r.has_memory_budget,
+    });
     let mut device_ok = None;
     if r.check_device {
         let checked = rpv_nn::Plan::probe(&*owner).and_then(|()| {
@@ -883,19 +896,21 @@ impl Quality {
         int8_enabled: bool,
         coop_enabled: bool,
         coop_subgroup: bool,
+        storage16: bool,
         has_memory_budget: bool,
         net: Option<(Net, SlicedPlan)>,
         prepared: Option<PreparedShaders>,
     ) -> ImageResult<Self> {
         let mut pipeline = Pipeline::with_prepared_shaders(
-            Arc::new(Owner(
+            Arc::new(Owner {
                 ctx,
-                fma_enabled,
-                int8_enabled,
-                coop_enabled,
+                fma: fma_enabled,
+                int8: int8_enabled,
+                coop: coop_enabled,
                 coop_subgroup,
+                storage16,
                 has_memory_budget,
-            )),
+            }),
             Plan::new(key.settings.clone(), upload)?,
             upload,
             prepared,
@@ -1253,6 +1268,7 @@ impl Gpu {
             fma: self.quality_fma,
             coop: self.quality_coop,
             coop_subgroup: self.quality_coop_subgroup,
+            storage16: self.quality_storage16,
             has_memory_budget: self.has_memory_budget,
             queue: self.queue,
             queue_family: self.queue_family,
@@ -2057,10 +2073,11 @@ impl Gpu {
         }
         let bits = self.timestamp_bits();
         let costs = self.cost_key(Some(hash), size, true);
-        let (fma, coop, coop_subgroup, has_memory_budget, queue, family) = (
+        let (fma, coop, coop_subgroup, storage16, has_memory_budget, queue, family) = (
             self.quality_fma,
             self.quality_coop,
             self.quality_coop_subgroup,
+            self.quality_storage16,
             self.has_memory_budget,
             self.queue,
             self.queue_family,
@@ -2071,14 +2088,15 @@ impl Gpu {
         match std::thread::Builder::new()
             .name("rpv-nn-plan".into())
             .spawn(move || {
-                let owner: Arc<dyn DeviceOwner> = Arc::new(Owner(
+                let owner: Arc<dyn DeviceOwner> = Arc::new(Owner {
                     ctx,
                     fma,
-                    true,
+                    int8: true,
                     coop,
                     coop_subgroup,
+                    storage16,
                     has_memory_budget,
-                ));
+                });
                 let _ = tx.send(build_paired(
                     owner, queue, family, bits, &manifest, &hash, size, costs, &flag,
                 ));
@@ -2875,6 +2893,7 @@ impl Gpu {
         self.quality_enabled = false;
         self.quality_off = Some(rpv::stats::QualityOff::Failed(error.to_string()));
         self.subtitles.take();
+        self.subtitles = self.create_subtitles().ok();
         self.destroy_osd();
         self.osd = Some(self.create_osd()?);
         self.subtitle_dirty = true;
@@ -3241,6 +3260,7 @@ impl Gpu {
                         int8_enabled,
                         coop_enabled,
                         coop_subgroup,
+                        self.quality_storage16,
                         has_memory_budget,
                         net.clone().filter(|_| with_net),
                         if with_net { prepared.take() } else { None },
@@ -3254,8 +3274,8 @@ impl Gpu {
         if built.is_ok() {
             self.ensure_osd_format()
                 .map_err(|_| rpv_image_vk::Error::Invalid("osd pipeline format"))?;
-            if self.ensure_subtitle_format().is_err() {
-                self.subtitles = None;
+            if let Err(e) = self.ensure_subtitle_format() {
+                eprintln!("rpv: subtitle pipeline format: {e}");
             }
             trace(
                 self.present_id + 1,

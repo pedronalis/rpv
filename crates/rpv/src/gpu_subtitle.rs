@@ -233,6 +233,8 @@ impl Gpu {
         let wanted = self.overlay_format();
         let linear = self.quality_enabled;
         let Some(s) = self.subtitles.as_mut() else {
+            self.subtitles = Some(self.create_subtitles()?);
+            self.subtitle_dirty = true;
             return Ok(());
         };
         if s.format == wanted {
