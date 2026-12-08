@@ -673,8 +673,9 @@ pub fn force(script: &mut rpv_ass::Script, forced: &Forced) {
     }
 }
 
-/// `event` without the override tags that would undo a forced look: font, size, weight,
-/// slant, colours, outline and shadow. Placement, movement, clips, fades and drawings stay.
+/// `event` without the override tags that would undo a forced look: font, size,
+/// colours, outline and shadow. Placement, movement, clips, fades, drawings, and
+/// inline bold/italic emphasis (`\b`, `\i`) stay.
 pub fn strip(event: &mut rpv_ass::Event) {
     use rpv_ass::{Span, Tag};
     fn keep(tags: &mut Vec<Tag>) {
@@ -683,9 +684,7 @@ pub fn strip(event: &mut rpv_ass::Event) {
                 keep(&mut t.tags);
                 !t.tags.is_empty()
             }
-            Tag::Bold(_)
-            | Tag::Italic(_)
-            | Tag::FontName(_)
+            Tag::FontName(_)
             | Tag::FontSize(_)
             | Tag::ScaleX(_)
             | Tag::ScaleY(_)
@@ -1335,7 +1334,7 @@ mod tests {
         let rpv_ass::Span::Tags(tags) = &event.spans[0] else {
             panic!("{:?}", event.spans)
         };
-        assert_eq!(tags.len(), 2, "position and fade stay: {tags:?}");
+        assert_eq!(tags.len(), 4, "bold, italic, position and fade stay: {tags:?}");
     }
 
     #[test]
