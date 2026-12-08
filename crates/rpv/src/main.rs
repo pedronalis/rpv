@@ -319,6 +319,8 @@ struct App {
     opts: Opts,
     #[cfg(unix)]
     hdr_observer: Option<rpv::hdr_wayland::Observer>,
+    #[cfg(windows)]
+    hdr_win32: rpv::hdr_win32::Observer,
     window: Option<Window>,
     gpu: Option<gpu::Gpu>,
     log: Option<BufWriter<File>>,
@@ -521,6 +523,19 @@ impl Home {
             // SAFETY: setpriority on this thread's own id; the decoders' threads inherit it.
             unsafe {
                 libc::setpriority(libc::PRIO_PROCESS, libc::gettid() as libc::id_t, 10);
+            }
+            #[cfg(windows)]
+            {
+                const THREAD_PRIORITY_BELOW_NORMAL: i32 = -1;
+                #[link(name = "kernel32")]
+                unsafe extern "system" {
+                    fn GetCurrentThread() -> isize;
+                    fn SetThreadPriority(thread: isize, priority: i32) -> i32;
+                }
+                // SAFETY: lowers only this background thumbnail worker's priority.
+                unsafe {
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                }
             }
             for (i, path) in paths.iter().enumerate().skip(1) {
                 let missing = shared.lock().is_ok_and(|r| r[i].picture.is_none());
@@ -3410,7 +3425,15 @@ impl App {
                                         .and_then(|o| o.output(m.native_id()))
                                 })
                         }
-                        #[cfg(not(unix))]
+                        #[cfg(windows)]
+                        {
+                            use winit::platform::windows::MonitorHandleExtWindows;
+                            self.window
+                                .as_ref()
+                                .and_then(|w| w.current_monitor())
+                                .and_then(|m| self.hdr_win32.output(m.hmonitor()))
+                        }
+                        #[cfg(not(any(unix, windows)))]
                         {
                             None
                         }
@@ -5027,6 +5050,8 @@ fn main() -> ExitCode {
         playback,
         #[cfg(unix)]
         hdr_observer: opts.hdr.then(rpv::hdr_wayland::Observer::start),
+        #[cfg(windows)]
+        hdr_win32: rpv::hdr_win32::Observer::default(),
         opts,
         window: None,
         gpu: None,

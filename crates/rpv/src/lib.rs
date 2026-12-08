@@ -7,6 +7,7 @@ mod ffmpeg;
 pub mod file_picker;
 pub mod grain_scan;
 pub mod hdr_output;
+pub mod hdr_win32;
 pub mod image_quality;
 pub mod interp;
 pub mod interp_debug;

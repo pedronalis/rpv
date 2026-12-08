@@ -283,6 +283,23 @@ pub(crate) fn low_priority() {
         libc::sched_setscheduler(0, libc::SCHED_IDLE, &params);
         libc::syscall(libc::SYS_ioprio_set, 1, tid, 3 << 13);
     }
+    #[cfg(windows)]
+    {
+        const THREAD_MODE_BACKGROUND_BEGIN: i32 = 0x0001_0000;
+        const THREAD_PRIORITY_IDLE: i32 = -15;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentThread() -> isize;
+            fn SetThreadPriority(thread: isize, priority: i32) -> i32;
+        }
+        // SAFETY: only lowers the calling worker thread's CPU/I/O scheduling priority.
+        unsafe {
+            let thread = GetCurrentThread();
+            if SetThreadPriority(thread, THREAD_MODE_BACKGROUND_BEGIN) == 0 {
+                let _ = SetThreadPriority(thread, THREAD_PRIORITY_IDLE);
+            }
+        }
+    }
 }
 pub(crate) enum Software {
     H264(Box<rpv_h264sw::Decoder>),

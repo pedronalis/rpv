@@ -942,7 +942,8 @@ impl Gpu {
             Some(stage) if flags.contains(vk::SwapchainCreateFlagsKHR::PRESENT_TIMING_EXT) => {
                 let fp = ext::present_timing::Device::load(&self.instance, &self.device);
                 let (domain_id, domain) = unsafe { self.setup_timing(&fp, handle)? };
-                let native = domain == vk::TimeDomainKHR::CLOCK_MONOTONIC;
+                let qpc_freq = rpv_core::clock::qpc_frequency();
+                let native = is_native_host_domain(domain, qpc_freq);
                 self.mode = "present_timing";
                 self.absolute = absolute;
                 let calibrated = (!native).then(|| {
@@ -1006,9 +1007,10 @@ impl Gpu {
             (fp.fp().get_swapchain_time_domain_properties_ext)(d, sc, &mut props, &mut counter)
                 .result()?;
             let n = props.time_domain_count as usize;
+            let preferred = preferred_host_time_domain();
             let pick = domains[..n]
                 .iter()
-                .position(|&t| t == vk::TimeDomainKHR::CLOCK_MONOTONIC)
+                .position(|&t| t == preferred)
                 .unwrap_or(0);
             ids.get(pick)
                 .map(|&id| (id, domains[pick]))
@@ -1468,16 +1470,20 @@ impl Gpu {
         }
         // The compositor's steady delay; on a fixed refresh it settles at the mean rounding.
         let aim = aim.map(|t| t.saturating_add_signed(-self.aim_bias_ns));
+        let qpc_freq = rpv_core::clock::qpc_frequency();
         let timing_info = match &self.clock {
             Clock::PresentTiming {
                 stage,
                 domain_id,
+                domain,
                 offset_ns,
                 ..
             } => Some([vk::PresentTimingInfoEXT::default()
                 .present_stage_queries(*stage)
                 .time_domain_id(*domain_id)
-                .target_time(aim.map_or(0, |t| t.saturating_add_signed(*offset_ns)))
+                .target_time(aim.map_or(0, |t| {
+                    monotonic_ns_to_target_time(*domain, t, *offset_ns, qpc_freq)
+                }))
                 .target_time_domain_present_stage(*stage)]),
             _ => None,
         };
@@ -1676,7 +1682,12 @@ impl Gpu {
                                 // 0: the image never reached the screen.
                                 let monotonic = match s.time {
                                     0 => 0,
-                                    t => t.saturating_add_signed(-*offset_ns),
+                                    t => present_time_to_monotonic_ns(
+                                        *domain,
+                                        t,
+                                        *offset_ns,
+                                        rpv_core::clock::qpc_frequency(),
+                                    ),
                                 };
                                 rows.push(row(t.present_id, monotonic, self.refresh_ns));
                             }
@@ -1761,8 +1772,72 @@ const COLOR_RANGE: vk::ImageSubresourceRange = vk::ImageSubresourceRange {
     layer_count: 1,
 };
 
-/// Present-stage clock minus `CLOCK_MONOTONIC`, read together by the driver; `None` when the
-/// driver cannot calibrate them.
+fn preferred_host_time_domain() -> vk::TimeDomainKHR {
+    #[cfg(windows)]
+    {
+        vk::TimeDomainKHR::QUERY_PERFORMANCE_COUNTER
+    }
+    #[cfg(not(windows))]
+    {
+        vk::TimeDomainKHR::CLOCK_MONOTONIC
+    }
+}
+
+fn is_native_host_domain(domain: vk::TimeDomainKHR, qpc_freq: Option<i64>) -> bool {
+    if domain == vk::TimeDomainKHR::CLOCK_MONOTONIC {
+        cfg!(not(windows))
+    } else if domain == vk::TimeDomainKHR::QUERY_PERFORMANCE_COUNTER {
+        qpc_freq.is_some_and(|f| f > 0)
+    } else {
+        false
+    }
+}
+
+fn present_time_to_monotonic_ns(
+    domain: vk::TimeDomainKHR,
+    raw_time: u64,
+    offset_ns: i64,
+    qpc_freq: Option<i64>,
+) -> u64 {
+    if domain == vk::TimeDomainKHR::QUERY_PERFORMANCE_COUNTER
+        && let Some(freq) = qpc_freq
+    {
+        return rpv_core::clock::qpc_to_ns(raw_time as i64, freq);
+    }
+    raw_time.saturating_add_signed(-offset_ns)
+}
+
+fn monotonic_ns_to_target_time(
+    domain: vk::TimeDomainKHR,
+    target_ns: u64,
+    offset_ns: i64,
+    qpc_freq: Option<i64>,
+) -> u64 {
+    if domain == vk::TimeDomainKHR::QUERY_PERFORMANCE_COUNTER
+        && let Some(freq) = qpc_freq
+    {
+        return rpv_core::clock::ns_to_qpc(target_ns, freq);
+    }
+    target_ns.saturating_add_signed(offset_ns)
+}
+
+fn calibration_offset_ns(
+    stage_ns: u64,
+    host_raw: u64,
+    host_domain: vk::TimeDomainKHR,
+    qpc_freq: Option<i64>,
+) -> Option<i64> {
+    let host_ns = if host_domain == vk::TimeDomainKHR::QUERY_PERFORMANCE_COUNTER {
+        let freq = qpc_freq.filter(|&f| f > 0)?;
+        rpv_core::clock::qpc_to_ns(host_raw as i64, freq)
+    } else {
+        host_raw
+    };
+    Some(stage_ns as i64 - host_ns as i64)
+}
+
+/// Present-stage clock minus host monotonic clock (`CLOCK_MONOTONIC` on Unix,
+/// `QUERY_PERFORMANCE_COUNTER` converted to ns on Windows), read together by the driver.
 fn calibrate(
     fp: &khr::calibrated_timestamps::Device,
     swapchain: vk::SwapchainKHR,
@@ -1781,12 +1856,18 @@ fn calibrate(
     ) {
         clock = clock.push(&mut local);
     }
+    let host_domain = preferred_host_time_domain();
     let info = [
         clock,
-        vk::CalibratedTimestampInfoKHR::default().time_domain(vk::TimeDomainKHR::CLOCK_MONOTONIC),
+        vk::CalibratedTimestampInfoKHR::default().time_domain(host_domain),
     ];
     let (times, _deviation) = unsafe { fp.get_calibrated_timestamps(&info) }.ok()?;
-    Some(times[0] as i64 - times[1] as i64)
+    calibration_offset_ns(
+        times[0],
+        times[1],
+        host_domain,
+        rpv_core::clock::qpc_frequency(),
+    )
 }
 
 fn color(v: f32) -> vk::ClearValue {
@@ -1952,6 +2033,65 @@ mod tests {
         assert_eq!(
             pick_composite_alpha(vk::CompositeAlphaFlagsKHR::empty()),
             vk::CompositeAlphaFlagsKHR::OPAQUE
+        );
+    }
+
+    #[test]
+    fn qpc_domain_and_calibration_convert_between_ticks_and_monotonic_ns() {
+        let freq = Some(10_000_000_i64); // 10 MHz -> 100 ns/tick
+        assert!(is_native_host_domain(
+            vk::TimeDomainKHR::QUERY_PERFORMANCE_COUNTER,
+            freq
+        ));
+        assert!(!is_native_host_domain(
+            vk::TimeDomainKHR::QUERY_PERFORMANCE_COUNTER,
+            None
+        ));
+
+        // Direct QPC domain converts raw ticks <-> monotonic ns without extra offset.
+        let ns = present_time_to_monotonic_ns(
+            vk::TimeDomainKHR::QUERY_PERFORMANCE_COUNTER,
+            25_000_000,
+            0,
+            freq,
+        );
+        assert_eq!(ns, 2_500_000_000);
+        assert_eq!(
+            monotonic_ns_to_target_time(
+                vk::TimeDomainKHR::QUERY_PERFORMANCE_COUNTER,
+                ns,
+                0,
+                freq
+            ),
+            25_000_000
+        );
+
+        // Local swapchain domain (ns) calibrated against Windows QPC ticks.
+        let offset = calibration_offset_ns(
+            5_000_000_000,
+            25_000_000,
+            vk::TimeDomainKHR::QUERY_PERFORMANCE_COUNTER,
+            freq,
+        )
+        .unwrap();
+        assert_eq!(offset, 2_500_000_000);
+        assert_eq!(
+            present_time_to_monotonic_ns(
+                vk::TimeDomainKHR::PRESENT_STAGE_LOCAL_EXT,
+                5_016_666_000,
+                offset,
+                freq
+            ),
+            2_516_666_000
+        );
+        assert_eq!(
+            monotonic_ns_to_target_time(
+                vk::TimeDomainKHR::PRESENT_STAGE_LOCAL_EXT,
+                2_516_666_000,
+                offset,
+                freq
+            ),
+            5_016_666_000
         );
     }
 }

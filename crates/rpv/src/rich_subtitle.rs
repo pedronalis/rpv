@@ -305,6 +305,22 @@ fn render(input: mpsc::Receiver<Job>, output: mpsc::SyncSender<Ready>) {
             );
         }
     }
+    #[cfg(windows)]
+    {
+        const THREAD_PRIORITY_LOWEST: i32 = -2;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentThread() -> isize;
+            fn SetThreadPriority(thread: isize, priority: i32) -> i32;
+        }
+        // SAFETY: addresses only the calling subtitle raster thread, never the player thread.
+        if unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST) } == 0 {
+            eprintln!(
+                "rpv: could not lower subtitle raster priority (continuing at default priority): {}",
+                std::io::Error::last_os_error()
+            );
+        }
+    }
     let Ok(mut job) = input.recv() else { return };
     let mut renderer: Option<rpv_assrender::Renderer> = None;
     let mut config = None;
