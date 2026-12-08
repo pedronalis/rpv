@@ -335,15 +335,24 @@ fn warp_grow() -> f32 { return max(3.0 * f32(pc.h) / 720.0 + 0.75 * entry_size()
 // the classifying picture tells of (a whole step plus its path correction). Classification only:
 // the pictures read the length it wrote, and warp_weight covers a displacement larger than that.
 // shortcut: a row distance is a byte, so past 250 entries (a 250 px step at 1080p) the ramp stops growing.
-fn warp_ramp() -> f32 { return warp_ramp_for(length(vec2<f32>(pc.shift_x, pc.shift_y))); }
+// The ramp's length depends strictly on the pair's camera step (never on whichever picture's
+// path correction happened to classify the pair first). `warp_cols` stores grown Euclidean distance
+// normalized by `warp_store_max()` so `warp_weight` can deterministically widen the ramp per
+// picture whenever a path correction exceeds the base ramp without ever moving fixed evidence.
+fn warp_ramp() -> f32 { return warp_ramp_for(0.0); }
 // The same for a pair whose classifying picture had a path correction `shift` long.
 fn warp_ramp_for(shift: f32) -> f32 {
  let s = f32(pc.h) / 720.0;
  let c = length(camera_step());
  return min(max(clamp(2.8 * c, 8.0 * s, 128.0 * s), 2.0 * (c + shift)), 250.0 * entry_size() - warp_grow());
 }
-// How far the ramp reaches, in entries.
-fn warp_reach() -> i32 { return i32(ceil((warp_ramp() + warp_grow()) / entry_size())) + 1; }
+// Maximum grown distance stored in the warp field (in source pixels), independent of `pc.shift`.
+fn warp_store_max() -> f32 {
+ let s = f32(pc.h) / 720.0;
+ return min(max(warp_ramp_for(0.0), 32.0 * s), 250.0 * entry_size() - warp_grow());
+}
+// How far the stored distance field reaches, in entries.
+fn warp_reach() -> i32 { return i32(ceil((warp_store_max() + warp_grow()) / entry_size())) + 1; }
 fn chroma_at(t: texture_2d<f32>, c: vec2<i32>) -> vec2<f32> {
  let m = vec2<i32>(i32((pc.w + 1u) / 2u) - 1, i32((pc.h + 1u) / 2u) - 1);
  return textureLoad(t, clamp(c, vec2<i32>(0), m), 0).xy;
@@ -487,21 +496,27 @@ fn warp_cols(@builtin(global_invocation_id) id: vec3<u32>) {
    if (across != 255u) { best[e] = min(best[e], f32(dy * dy) + f32(across * across)); }
   }
  }
+ let store = warp_store_max();
  var packed = 0u;
  for (var e = 0; e < 4; e++) {
-  let t = clamp((sqrt(best[e]) * entry_size() - warp_grow()) / warp_ramp(), 0.0, 1.0);
+  let t = clamp((sqrt(best[e]) * entry_size() - warp_grow()) / store, 0.0, 1.0);
   packed |= u32(round(t * 255.0)) << u32(e * 8);
  }
  warp[u32(size.x * size.y + c.y * size.x + c.x)] = packed;
- if (all(c == vec2<i32>(0))) { warp[u32(2 * size.x * size.y)] = bitcast<u32>(warp_ramp()); }
+ if (all(c == vec2<i32>(0))) { warp[u32(2 * size.x * size.y)] = bitcast<u32>(store); }
 }
 // How much of the displacement d source point p takes, 0 (not-camera evidence, grown: the picture
 // stays frame a to the bit) to 1 a ramp's length from it, a smooth step of the distance.
-// A displacement over half the ramp would stretch the picture past 0.75 (1 is a fold): what is
-// over moves the evidence too, as one piece.
+// The effective ramp expands deterministically to at least 2 * length(d) within the stored distance
+// field so path corrections never fold or drag fixed evidence; beyond `store`, the excess moves
+// evidence too as one piece so stretch stays bounded below 0.75.
 fn warp_weight(p: vec2<f32>, d: vec2<f32>) -> f32 {
  if (atomicLoad(&hold[3]) == 0u) { return 1.0; }
  let size = flow_size();
+ let store = bitcast<f32>(warp[u32(2 * size.x * size.y)]);
+ let over = 2.0 * length(d);
+ let ramp = min(max(warp_ramp_for(0.0), over), store);
+ let ratio = store / ramp;
  let u = p / entry_size() - 0.5;
  let i = vec2<i32>(floor(u));
  let f = u - floor(u);
@@ -509,13 +524,12 @@ fn warp_weight(p: vec2<f32>, d: vec2<f32>) -> f32 {
  for (var k = 0; k < 4; k++) {
   let e = clamp(i + vec2<i32>(k % 2, k / 2), vec2<i32>(0), 2 * size - 1);
   let word = warp[u32(size.x * size.y + (e.y / 2) * size.x + e.x / 2)];
-  v[k] = f32((word >> u32(((e.y % 2) * 2 + e.x % 2) * 8)) & 255u) / 255.0;
+  let raw = f32((word >> u32(((e.y % 2) * 2 + e.x % 2) * 8)) & 255u) / 255.0;
+  v[k] = min(raw * ratio, 1.0);
  }
  let w = smoothstep(0.0, 1.0, mix(mix(v[0], v[1], f.x), mix(v[2], v[3], f.x), f.y));
- // The ramp is never under what a classifying picture without correction gives: no read then.
- let over = 2.0 * length(d);
- if (over <= warp_ramp_for(0.0)) { return w; }
- return 1.0 - (1.0 - w) * min(bitcast<f32>(warp[u32(2 * size.x * size.y)]) / over, 1.0);
+ if (over <= store) { return w; }
+ return 1.0 - (1.0 - w) * (store / over);
 }
 // The camera does not explain the pair (a figure moves on its own during a pan, or grain and old
 // compression swamp it): every in-between picture is a, never a torn guess. A shot held once stays

@@ -190,8 +190,10 @@ pub struct PairFlow {
     /// The analysis zeroes them: a pair marked classified whose classification was never submitted
     /// (its command buffer dropped on a later error) reads as not held, everything carried.
     hold: Buffer,
-    /// The pair whose camera classification the evidence holds (set by the first synthesis).
+    /// The pair whose camera classification the evidence holds (set by `Motion::finish`).
     classified: std::sync::atomic::AtomicU64,
+    /// Timeline counter value signaled when `classify` + `warp_*` finishes for this pair (0: none).
+    classify_ready: std::sync::atomic::AtomicU64,
 }
 #[derive(Clone)]
 pub struct Pair {
@@ -208,7 +210,15 @@ pub struct CanvasHold(
     #[allow(dead_code)] Arc<PairFlow>,
     #[allow(dead_code)] [Lease; 4],
     #[allow(dead_code)] Option<Arc<PairFlow>>,
+    Option<(vk::Semaphore, u64)>,
 );
+impl CanvasHold {
+    /// Timeline semaphore wait that ensures deterministic `classify` + `warp_*` finished before
+    /// the canvas synthesis command buffer reads `hold`/`warp`.
+    pub fn wait(&self) -> Option<(vk::Semaphore, u64)> {
+        self.3
+    }
+}
 
 pub struct CanvasTarget {
     pub a_view: vk::ImageView,
@@ -233,17 +243,33 @@ struct Slot {
     earlier: Option<Arc<PairFlow>>,
 }
 
-/// First and second picture, flow, the value awaited, the statistics pass still to submit, and
-/// the leases of the two pictures its passes read: a caller that drops them (a new file) does not
-/// take their views away from the card before the analysis completes.
-type Analysis = (
-    u64,
-    u64,
-    Option<Arc<PairFlow>>,
-    u64,
-    Option<vk::CommandBuffer>,
-    [Lease; 2],
-);
+/// Pending stage of an in-flight pair analysis (`Flow -> Stats`).
+enum AnalysisStage {
+    /// Waiting for NVOF optical flow to finish on `flow_timeline`, then submit `stats`.
+    Flow { stats: vk::CommandBuffer },
+    /// Waiting for `stats` (or diff) compute pass to finish on `timeline`.
+    Stats,
+}
+
+/// First and second picture, flow, the timeline value awaited, and the current stage.
+/// Retaining `GpuFrame`s keeps both image views and leases alive until stats finish.
+struct Analysis {
+    a: GpuFrame,
+    b: GpuFrame,
+    flow: Option<Arc<PairFlow>>,
+    value: u64,
+    stage: AnalysisStage,
+}
+
+/// Keeps input frame leases and flow buffers alive while the async `classify` + `warp_*`
+/// submission executes on the compute queue after `Motion::finish` already returned `Some(Pair)`.
+struct ClassifyInFlight {
+    value: u64,
+    _a: GpuFrame,
+    _b: GpuFrame,
+    _flow: Arc<PairFlow>,
+    _earlier: Option<Arc<PairFlow>>,
+}
 
 pub struct Motion {
     ctx: Arc<DeviceContext>,
@@ -262,6 +288,10 @@ pub struct Motion {
     _flow_commands: Option<CommandPool>,
     analysis: [vk::CommandBuffer; 3],
     analysis_set: [vk::DescriptorSet; 3],
+    /// Dedicated command buffer and descriptor set for async `classify` + `warp_*` so
+    /// `Motion::begin` can immediately record the next pair into `analysis[2]` without aliasing.
+    classify_cmd: vk::CommandBuffer,
+    classify_set: vk::DescriptorSet,
     canvas_sets: [vk::DescriptorSet; 2],
     next_canvas_set: usize,
     stats: Buffer,
@@ -269,6 +299,7 @@ pub struct Motion {
     /// still runs: submitted only then, so the compute queue (shared with the player's drawing)
     /// never waits on the flow accelerator.
     pending: Option<Analysis>,
+    classify: Option<ClassifyInFlight>,
     lumas: Vec<(u64, Plane)>,
     flows: Vec<Arc<PairFlow>>,
     /// The last pair classified: its shot and its flow. The next classified pair of the same shot
@@ -480,7 +511,7 @@ impl Motion {
         )>,
     ) -> Result<Self> {
         let compute = CommandPool::new(ctx, ctx.compute_family)?;
-        let c = compute.allocate(2)?;
+        let c = compute.allocate(3)?;
         let (of, session, flow_cmd, flow_commands) = match flow {
             Some((of, session, fc)) => {
                 let f = fc.allocate(1)?;
@@ -489,6 +520,7 @@ impl Motion {
             None => (None, vk::OpticalFlowSessionNV::null(), vk::CommandBuffer::null(), None),
         };
         let analysis = [c[0], flow_cmd, c[1]];
+        let classify_cmd = c[2];
         let stats = Buffer::new(
             ctx,
             (8 + 2 * BINS as u64) * 4,
@@ -510,12 +542,15 @@ impl Motion {
             descriptors: vk::DescriptorPool::null(),
             analysis,
             analysis_set: [vk::DescriptorSet::null(); 3],
+            classify_cmd,
+            classify_set: vk::DescriptorSet::null(),
             canvas_sets: [vk::DescriptorSet::null(); 2],
             next_canvas_set: 0,
             compute,
             _flow_commands: flow_commands,
             stats,
             pending: None,
+            classify: None,
             lumas: Vec::new(),
             flows: Vec::new(),
             shot: None,
@@ -552,8 +587,9 @@ impl Motion {
                 earlier: None,
             });
         }
-        let sets = m.allocate_sets(3)?;
-        m.analysis_set.copy_from_slice(&sets);
+        let sets = m.allocate_sets(4)?;
+        m.analysis_set.copy_from_slice(&sets[..3]);
+        m.classify_set = sets[3];
         let canvas_sets = m.allocate_sets(2)?;
         m.canvas_sets.copy_from_slice(&canvas_sets);
         m.uploads = m
@@ -605,7 +641,7 @@ impl Motion {
                     .stage_flags(vk::ShaderStageFlags::COMPUTE)
             })
             .collect();
-        let sets = (SLOTS + 5) as u32;
+        let sets = (SLOTS + 6) as u32;
         unsafe {
             self.layout = ctx
                 .device
@@ -952,16 +988,20 @@ impl Motion {
     pub fn analyze(&mut self, a: &GpuFrame, b: &GpuFrame) -> Result<Pair> {
         self.begin(a, b)?;
         loop {
-            let (_, _, _, value, stats, _) = self.pending.as_ref().unwrap();
-            let timeline = if stats.is_some() {
-                &self.flow_timeline
-            } else {
-                &self.timeline
+            let pending = self.pending.as_ref().unwrap();
+            let timeline = match &pending.stage {
+                AnalysisStage::Flow { .. } => &self.flow_timeline,
+                AnalysisStage::Stats => &self.timeline,
             };
             timeline
-                .wait(*value)
+                .wait(pending.value)
                 .inspect_err(|_| self.uncertain = true)?;
             if let Some(pair) = self.poll()? {
+                if let Some(c) = self.classify.take() {
+                    self.timeline
+                        .wait(c.value)
+                        .inspect_err(|_| self.uncertain = true)?;
+                }
                 return Ok(pair);
             }
         }
@@ -990,43 +1030,56 @@ impl Motion {
                 slot.held.clear();
             }
         }
+        if self.classify.as_ref().is_some_and(|c| c.value <= reached) {
+            self.classify = None;
+        }
     }
     /// The analysis begun last, once the device finished it; never waits.
     pub fn poll(&mut self) -> Result<Option<Pair>> {
         self.release_finished();
-        let Some((_, _, _, value, stats, _)) = &self.pending else {
+        let Some(pending) = &self.pending else {
             return Ok(None);
         };
-        // The flow first (its own counter), then the statistics pass (the compute counter).
-        let timeline = if stats.is_some() {
-            &self.flow_timeline
-        } else {
-            &self.timeline
+        // Flow waits on `flow_timeline`; Stats waits on the compute `timeline`.
+        let timeline = match &pending.stage {
+            AnalysisStage::Flow { .. } => &self.flow_timeline,
+            AnalysisStage::Stats => &self.timeline,
         };
         let reached = unsafe { self.ctx.device.get_semaphore_counter_value(timeline.handle) }
             .map_err(vk_error)?;
-        if reached < *value {
+        if reached < pending.value {
             return Ok(None);
         }
-        let (a, b, flow, value, stats, leases) = self.pending.take().unwrap();
-        if let Some(cmd) = stats {
-            // Already reached: never blocks the queue, and makes the flow's writes visible.
-            let flowed = [(self.flow_timeline.handle, value)];
-            let done = match self.submit(self.ctx.compute_family, cmd, &flowed) {
-                Ok(done) => done,
-                Err(e) => {
-                    // The engine is uncertain now: the analysis stays, leaked with the rest.
-                    self.pending = Some((a, b, flow, value, Some(cmd), leases));
-                    return Err(e);
-                }
-            };
-            self.pending = Some((a, b, flow, done, None, leases));
-            return Ok(None);
+        let analysis = self.pending.take().unwrap();
+        match analysis.stage {
+            AnalysisStage::Flow { stats: cmd } => {
+                // Already reached: never blocks the queue, and makes the flow's writes visible.
+                let flowed = [(self.flow_timeline.handle, analysis.value)];
+                let done = match self.submit(self.ctx.compute_family, cmd, &flowed) {
+                    Ok(done) => done,
+                    Err(e) => {
+                        // The engine is uncertain now: the analysis stays, leaked with the rest.
+                        self.pending = Some(Analysis {
+                            stage: AnalysisStage::Flow { stats: cmd },
+                            ..analysis
+                        });
+                        return Err(e);
+                    }
+                };
+                self.pending = Some(Analysis {
+                    value: done,
+                    stage: AnalysisStage::Stats,
+                    ..analysis
+                });
+                Ok(None)
+            }
+            AnalysisStage::Stats => match analysis.flow {
+                Some(flow) => self.finish(analysis.a, analysis.b, flow),
+                None => Ok(Some(
+                    self.finish_diff(analysis.a.identity(), analysis.b.identity())?,
+                )),
+            },
         }
-        Ok(Some(match flow {
-            Some(flow) => self.finish(a, b, flow)?,
-            None => self.finish_diff(a, b)?,
-        }))
     }
     /// Starts measuring luma difference between `a` and `b` via compute shader only (no NVOF).
     pub fn begin_diff(&mut self, a: &GpuFrame, b: &GpuFrame) -> Result<()> {
@@ -1037,6 +1090,11 @@ impl Motion {
         }
         if self.pending.is_some() {
             return Err(Error::Invalid("motion analysis already in flight".into()));
+        }
+        if let Some(prev) = self.classify.take() {
+            self.timeline
+                .wait(prev.value)
+                .inspect_err(|_| self.uncertain = true)?;
         }
         let d = self.ctx.device.clone();
         let p = self.params(a);
@@ -1073,16 +1131,21 @@ impl Motion {
             compute_barrier(&d, cmd);
             d.end_command_buffer(cmd).map_err(vk_error)?;
         }
-        let leases = [a.lease.clone(), b.lease.clone()];
         let compute_family = self.ctx.compute_family;
         match self.submit(compute_family, cmd, &[a.ready, b.ready]) {
             Ok(done) => {
-                self.pending = Some((a.identity(), b.identity(), None, done, None, leases));
+                self.pending = Some(Analysis {
+                    a: a.clone(),
+                    b: b.clone(),
+                    flow: None,
+                    value: done,
+                    stage: AnalysisStage::Stats,
+                });
                 Ok(())
             }
             Err(e) => {
                 let compute = self.value;
-                self.release_after(leases, compute, 0);
+                self.release_after([a.lease.clone(), b.lease.clone()], compute, 0);
                 Err(e)
             }
         }
@@ -1127,7 +1190,10 @@ impl Motion {
         }
         keep_two_idle(&mut self.flows);
         let flow = match self.flows.iter().find(|f| Arc::strong_count(f) == 1) {
-            Some(f) => f.clone(),
+            Some(f) => {
+                f.classify_ready.store(0, Ordering::Release);
+                f.clone()
+            }
             None => {
                 let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC;
                 let mk = |u, extent| {
@@ -1154,6 +1220,7 @@ impl Motion {
                             | vk::BufferUsageFlags::TRANSFER_SRC,
                     )?,
                     classified: std::sync::atomic::AtomicU64::new(0),
+                    classify_ready: std::sync::atomic::AtomicU64::new(0),
                 });
                 self.flows.push(f.clone());
                 f
@@ -1200,8 +1267,6 @@ impl Motion {
             }
         }
         unsafe { d.end_command_buffer(cmd) }.map_err(vk_error)?;
-        // From the first submit on, the passes read the pair's pictures: leased until they finish.
-        let leases = [a.lease.clone(), b.lease.clone()];
         let compute_family = self.ctx.compute_family;
         let run = self
             .submit(compute_family, cmd, &[a.ready, b.ready])
@@ -1211,20 +1276,19 @@ impl Motion {
         match run {
             Ok((flowed, cmd)) => {
                 flow.classified.store(0, Ordering::Release);
-                self.pending = Some((
-                    a.identity(),
-                    b.identity(),
-                    Some(flow),
-                    flowed,
-                    Some(cmd),
-                    leases,
-                ));
+                self.pending = Some(Analysis {
+                    a: a.clone(),
+                    b: b.clone(),
+                    flow: Some(flow),
+                    value: flowed,
+                    stage: AnalysisStage::Flow { stats: cmd },
+                });
                 Ok(())
             }
             Err(e) => {
                 // Everything submitted so far, this analysis's passes included.
                 let (compute, flowed) = (self.value, self.flow_value);
-                self.release_after(leases, compute, flowed);
+                self.release_after([a.lease.clone(), b.lease.clone()], compute, flowed);
                 Err(e)
             }
         }
@@ -1337,16 +1401,18 @@ impl Motion {
     /// waits for what the card already runs of it, never submits its statistics pass, then gives
     /// back the pair's pictures.
     pub fn cancel(&mut self) {
-        if let Some((_, _, _, value, stats, leases)) = self.pending.take() {
-            let (compute, flow) = if stats.is_some() {
-                (0, value)
-            } else {
-                (value, 0)
+        if let Some(analysis) = self.pending.take() {
+            let (compute, flow) = match analysis.stage {
+                AnalysisStage::Flow { .. } => (0, analysis.value),
+                AnalysisStage::Stats => (analysis.value, 0),
             };
-            self.release_after(leases, compute, flow);
+            self.release_after([analysis.a.lease, analysis.b.lease], compute, flow);
+        }
+        if let Some(c) = self.classify.take() {
+            self.release_after([c._a.lease, c._b.lease], c.value, 0);
         }
     }
-    fn finish(&mut self, a: u64, b: u64, flow: Arc<PairFlow>) -> Result<Pair> {
+    fn finish(&mut self, a: GpuFrame, b: GpuFrame, flow: Arc<PairFlow>) -> Result<Option<Pair>> {
         let raw = self.stats.read()?;
         let word = |i: usize| u32::from_le_bytes(raw[i * 4..i * 4 + 4].try_into().unwrap());
         let textured = word(2).max(1) as f32;
@@ -1365,13 +1431,94 @@ impl Motion {
             diff_mean: word(3) as f32 / word(5).max(1) as f32 / 4.0,
             diff_max: word(4) as f32 / 4.0,
         };
-        Ok(Pair {
-            a,
-            b,
+        let (a_id, b_id) = (a.identity(), b.identity());
+        let pair = Pair {
+            a: a_id,
+            b: b_id,
             stats,
-            flow: Some(flow),
-            shot: self.shot_of(a, b, &stats),
-        })
+            flow: Some(flow.clone()),
+            shot: self.shot_of(a_id, b_id, &stats),
+        };
+        if stats.verdict() != PairVerdict::Motion {
+            return Ok(Some(pair));
+        }
+        // Run `classify` + `warp_*` deterministically in strict analysis order so HOLD_CARRY
+        // and warp weights never depend on which synthesis alpha/shift reached the pair first.
+        // Submit asynchronously and return `Some(pair)` immediately (keeping 2-refresh analysis
+        // latency); synthesis waits on `flow.classify_ready` on the GPU.
+        if let Some(prev) = self.classify.take() {
+            self.timeline
+                .wait(prev.value)
+                .inspect_err(|_| self.uncertain = true)?;
+        }
+        let earlier = self.same_shot(&pair, &flow);
+        let mut p = self.params(&a);
+        p.glob_x = stats.global[0] / self.scale as f32;
+        p.glob_y = stats.global[1] / self.scale as f32;
+        p.hold_above = self.hold_above;
+        let cmd = self.classify_cmd;
+        let set = self.classify_set;
+        self.bind(
+            set,
+            &[
+                (5, flow.fwd.shader),
+                (6, flow.bwd.shader),
+                (11, a.luma),
+                (12, a.chroma),
+                (13, b.luma),
+                (14, b.chroma),
+            ],
+            &[
+                (10, &flow.evidence),
+                (19, &flow.hold),
+                (21, &flow.warp),
+            ],
+        );
+        self.record(cmd)?;
+        let d = self.ctx.device.clone();
+        let v = self.vectors();
+        unsafe {
+            d.cmd_fill_buffer(cmd, flow.hold.handle, 0, vk::WHOLE_SIZE, 0);
+            if let Some(e) = &earlier {
+                d.cmd_copy_buffer(cmd, e.hold.handle, flow.hold.handle, &[HOLD_CARRY]);
+            }
+            compute_barrier(&d, cmd);
+            d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipelines[3]);
+            d.cmd_bind_descriptor_sets(
+                cmd,
+                vk::PipelineBindPoint::COMPUTE,
+                self.pipeline_layout,
+                0,
+                &[set],
+                &[],
+            );
+            d.cmd_push_constants(
+                cmd,
+                self.pipeline_layout,
+                vk::ShaderStageFlags::COMPUTE,
+                0,
+                p.bytes(),
+            );
+            d.cmd_dispatch(cmd, v.width.div_ceil(8), v.height.div_ceil(8), 1);
+            compute_barrier(&d, cmd);
+            for pipeline in &self.pipelines[11..14] {
+                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, *pipeline);
+                d.cmd_dispatch(cmd, v.width.div_ceil(8), v.height.div_ceil(8), 1);
+                compute_barrier(&d, cmd);
+            }
+            d.end_command_buffer(cmd).map_err(vk_error)?;
+        }
+        let done = self.submit(self.ctx.compute_family, cmd, &[a.ready, b.ready])?;
+        flow.classify_ready.store(done, Ordering::Release);
+        flow.classified.store(pair.a, Ordering::Release);
+        self.classify = Some(ClassifyInFlight {
+            value: done,
+            _a: a,
+            _b: b,
+            _flow: flow,
+            _earlier: earlier,
+        });
+        Ok(Some(pair))
     }
     fn finish_diff(&mut self, a: u64, b: u64) -> Result<Pair> {
         let raw = self.stats.read()?;
@@ -1662,11 +1809,12 @@ impl Motion {
             d.end_command_buffer(cmd).map_err(vk_error)?;
         }
         let compute_family = self.ctx.compute_family;
-        let value = self.submit(
-            compute_family,
-            cmd,
-            &[a.ready, b.ready, shown_a.ready, shown_b.ready],
-        )?;
+        let mut waits = vec![a.ready, b.ready, shown_a.ready, shown_b.ready];
+        let classify_val = flow.classify_ready.load(Ordering::Acquire);
+        if classify_val > 0 {
+            waits.push((self.timeline.handle, classify_val));
+        }
+        let value = self.submit(compute_family, cmd, &waits)?;
         let slot = &mut self.slots[i];
         slot.value = value;
         slot.held = vec![
@@ -1882,6 +2030,8 @@ impl Motion {
                 &vk::DependencyInfo::default().memory_barriers(&mem_out),
             );
         }
+        let classify_val = flow.classify_ready.load(Ordering::Acquire);
+        let classify_wait = (classify_val > 0).then_some((self.timeline.handle, classify_val));
         Ok(CanvasHold(
             flow.clone(),
             [
@@ -1891,6 +2041,7 @@ impl Motion {
                 shown_b.lease.clone(),
             ],
             earlier,
+            classify_wait,
         ))
     }
 
@@ -2385,9 +2536,11 @@ impl Motion {
         if self.uncertain {
             return Err(Error::Invalid("motion engine lost a submission".into()));
         }
-        if let Some((_, _, _, value, Some(_), _)) = &self.pending {
+        if let Some(pending) = &self.pending
+            && matches!(pending.stage, AnalysisStage::Flow { .. })
+        {
             self.flow_timeline
-                .wait(*value)
+                .wait(pending.value)
                 .inspect_err(|_| self.uncertain = true)?;
             // Reached: submits the statistics pass and keeps the analysis for `poll`.
             self.poll()?;
@@ -2485,6 +2638,7 @@ impl Drop for Motion {
             // The device may still read these; leaking beats a use-after-free.
             std::mem::forget(std::mem::take(&mut self.lumas));
             std::mem::forget(self.pending.take());
+            std::mem::forget(self.classify.take());
             std::mem::forget(std::mem::take(&mut self.flows));
             std::mem::forget(std::mem::take(&mut self.slots));
             std::mem::forget(std::mem::take(&mut self.uploads));

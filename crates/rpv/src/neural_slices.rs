@@ -938,6 +938,9 @@ pub struct Pick {
     pub adopt: Adopt,
     /// The invented picture was wanted and is not ready: the frame's own picture instead.
     pub late_pair: bool,
+    /// An incomplete in-flight `PairedRun` was discarded because its target is no longer ahead;
+    /// the caller must call `rife.abandon()` so RIFE's internal slot stays consistent.
+    pub abandoned: bool,
 }
 
 /// How an upcoming frame relates to the picture right before it (`frame_2x` analysis).
@@ -1172,7 +1175,7 @@ impl PairedScheduler {
         invented: bool,
         paused: bool,
     ) -> Pick {
-        self.ahead_kind = [None; 2];
+        self.ahead_kind = ahead.map(|id| id.map(|_| PairKind::Motion));
         self.frame_inner(frame, ahead, invented, paused, true)
     }
     fn frame_inner(
@@ -1195,12 +1198,14 @@ impl PairedScheduler {
         self.ahead = ahead;
         // A run for the frame on screen or behind has no instant left; one whose every step is
         // handed out is left to complete, so that its pool frame comes back with its `Ready`.
+        let mut abandoned = false;
         if self
             .run
             .as_ref()
             .is_some_and(|r| !self.ahead_of_screen(r.id) && r.next < r.costs.len())
         {
             self.run = None;
+            abandoned = true;
         }
         // Ready for exactly the pair on screen: a picture made for another next frame (one dropped
         // or reordered) is not this pair's, and counts as missed. Also gated on `restored_ok`
@@ -1224,9 +1229,11 @@ impl PairedScheduler {
                 Adopt::Classic
             },
             late_pair: invented && !ready,
+            abandoned,
         }
     }
-    /// The run to start, if any: none while a run is in flight.
+    /// The run to start, if any: none while a run is in flight or while the next unstarted
+    /// frame's pair classification (`ahead_kind`) has not yet arrived.
     pub fn wants(&self) -> Option<Start> {
         if self.run.is_some() {
             return None;
@@ -1235,9 +1242,10 @@ impl PairedScheduler {
         for (id, kind) in self.ahead.into_iter().zip(self.ahead_kind) {
             let Some(id) = id else { continue };
             if !self.ran.contains(&id) {
+                let kind = kind?;
                 return Some(Start {
                     id,
-                    cut: self.last_begun != Some(before) || kind == Some(PairKind::Cut),
+                    cut: self.last_begun != Some(before) || kind == PairKind::Cut,
                     before,
                 });
             }
@@ -3991,6 +3999,36 @@ mod paired_tests {
                 before: 11,
             }
         );
+    }
+
+    #[test]
+    fn paired_wants_waits_for_ahead_kind_and_signals_abandoned_incomplete_run() {
+        let mut s = PairedScheduler::with_budget(100.0, 100.0);
+        // Unclassified upcoming pair: wants() stays None until ahead_kind arrives.
+        let p0 = s.frame_kinds(10, [Some(11), Some(12)], [None, None], false, false);
+        assert!(!p0.abandoned);
+        assert!(s.wants().is_none());
+
+        // Once classified, wants() emits the exact deterministic start.
+        s.frame_kinds(
+            10,
+            [Some(11), Some(12)],
+            [Some(PairKind::Motion), None],
+            false,
+            false,
+        );
+        let start = s.wants().unwrap();
+        assert_eq!(start, Start { id: 11, cut: true, before: 10 });
+        s.begin(start, 1, &[1.0, 1.0, 1.0], 0..3, true);
+        // Advance past 11 while run 11 still has steps remaining -> Pick::abandoned = true!
+        let p_drop = s.frame_kinds(
+            11,
+            [Some(12), Some(13)],
+            [Some(PairKind::Motion), Some(PairKind::Motion)],
+            true,
+            false,
+        );
+        assert!(p_drop.abandoned);
     }
 
     #[test]
