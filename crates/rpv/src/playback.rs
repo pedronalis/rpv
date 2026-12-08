@@ -590,8 +590,10 @@ impl Decoder {
                         let result = decoder.finish();
                         let result = recover_decode(result);
                         if result.is_ok() {
-                            while let Some(frame) = recover_decode(decoder.receive())?.flatten() {
-                                self.queue_audio(frame, decoder.time_base());
+                            while let Some((frame, mask)) =
+                                recover_decode(decoder.receive_with_mask())?.flatten()
+                            {
+                                self.queue_audio(frame, mask, decoder.time_base());
                             }
                         }
                         self.audio_decoder = Some(decoder);
@@ -642,12 +644,13 @@ impl Decoder {
         let Some(mut decoder) = self.audio_decoder.take() else {
             return Ok(false);
         };
-        let result = decoder.send_demuxed(packet, self.demux.as_ref(), |frame, tb| {
+        let result = decoder.send_demuxed_with_mask(packet, self.demux.as_ref(), |frame, mask, tb| {
             Self::enqueue_audio(
                 &mut self.audio,
                 &mut self.discard_audio_before,
                 &mut self.decoded_audio_end,
                 frame,
+                mask,
                 tb,
             );
         });
@@ -656,12 +659,13 @@ impl Decoder {
         self.audio_decoder = Some(decoder);
         Ok(recover_decode(result)?.unwrap_or(true))
     }
-    fn queue_audio(&mut self, frame: AudioFrame, tb: Rational) {
+    fn queue_audio(&mut self, frame: AudioFrame, mask: u64, tb: Rational) {
         Self::enqueue_audio(
             &mut self.audio,
             &mut self.discard_audio_before,
             &mut self.decoded_audio_end,
             frame,
+            mask,
             tb,
         );
     }
@@ -670,6 +674,7 @@ impl Decoder {
         discard_before: &mut Option<f64>,
         end: &mut f64,
         mut frame: AudioFrame,
+        mask: u64,
         tb: Rational,
     ) {
         let mut pts = seconds(frame.pts, tb);
@@ -684,7 +689,7 @@ impl Decoder {
                 / frame.channels.max(1) as f64
                 / frame.sample_rate.max(1) as f64,
         );
-        audio.enqueue(&frame, pts);
+        audio.enqueue_with_mask(&frame, mask, pts);
     }
     pub fn duration(&self) -> Option<Duration> {
         self.demux.duration().or_else(|| {

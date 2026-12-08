@@ -1,7 +1,7 @@
 //! Device-paced audio and an explicit silent clock when no output is available.
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use rpv_core::AudioFrame;
-use rpv_resample::Resampler;
+use rpv_resample::{Remix, Resampler};
 use std::{
     collections::VecDeque,
     sync::{Arc, Condvar, Mutex, mpsc},
@@ -108,8 +108,16 @@ fn adapt_queued_samples(s: &mut State, new_rate: u32, new_channels: u16) {
 
     let old_samples = std::mem::take(&mut s.samples);
     let old_blocks = std::mem::take(&mut s.blocks);
+    let remix = Remix::from_mask(
+        rpv_resample::remix::default_channel_mask(old_ch as u16),
+        new_ch,
+        true,
+    )
+    .ok();
     let mut cursor = 0usize;
     let mut new_end: Option<i64> = None;
+    let mut remixed = Vec::new();
+    let mut chunk_in = Vec::new();
 
     for (start, count) in old_blocks {
         let block_samples = count.saturating_mul(old_ch);
@@ -131,25 +139,33 @@ fn adapt_queued_samples(s: &mut State, new_rate: u32, new_channels: u16) {
                 .div_ceil(u128::from(old_rate))
                 .max(1) as usize;
             let base_sample = cursor + skip * old_ch;
+            chunk_in.clear();
+            chunk_in.extend((0..kept_frames * old_ch).map(|k| old_samples[base_sample + k]));
+            remixed.clear();
+            if let Some(r) = &remix {
+                let _ = r.process(&chunk_in, &mut remixed);
+            } else {
+                for f in 0..kept_frames {
+                    for ch in 0..new_ch {
+                        let v = if ch < old_ch {
+                            chunk_in[f * old_ch + ch]
+                        } else if ch == 1 && old_ch == 1 {
+                            chunk_in[f * old_ch]
+                        } else {
+                            0.0
+                        };
+                        remixed.push(v);
+                    }
+                }
+            }
             for out_f in 0..new_frames {
                 let pos = out_f as f64 * f64::from(old_rate) / f64::from(new_rate);
                 let a = (pos as usize).min(kept_frames.saturating_sub(1));
                 let b = (a + 1).min(kept_frames.saturating_sub(1));
                 let t = (pos - a as f64).clamp(0.0, 1.0) as f32;
-                let sample_at = |frame_idx: usize, ch: usize| -> f32 {
-                    let idx = base_sample + frame_idx * old_ch;
-                    let src = |c: usize| old_samples.get(idx + c).copied().unwrap_or(0.0);
-                    if ch < old_ch {
-                        src(ch)
-                    } else if ch == 1 && old_ch == 1 {
-                        src(0)
-                    } else {
-                        0.0
-                    }
-                };
                 for ch in 0..new_ch {
-                    let va = sample_at(a, ch);
-                    let vb = sample_at(b, ch);
+                    let va = remixed[a * new_ch + ch];
+                    let vb = remixed[b * new_ch + ch];
                     s.samples.push_back(va + (vb - va) * t);
                 }
             }
@@ -395,6 +411,8 @@ struct Converter {
     mapped: Vec<f32>,
     tail: Vec<f32>,
     converted: Vec<f32>,
+    /// Cached speaker-layout remix matrix for `(in_mask, out_channels)`.
+    remix: Option<(u64, usize, Remix)>,
     /// Filter tables designed so far; seeks and timestamp jumps must reuse them.
     designs: u64,
     /// Converter segments started so far.
@@ -594,6 +612,13 @@ impl Audio {
     /// at the block's own timestamp after the previous segment's filter tail. Input at the device
     /// rate is copied unchanged. The conversion runs without holding the callback's lock.
     pub fn enqueue(&mut self, frame: &AudioFrame, pts: f64) {
+        let mask = rpv_resample::remix::default_channel_mask(frame.channels);
+        self.enqueue_with_mask(frame, mask, pts);
+    }
+    /// Converts a decoded block with explicit `WAVE_FORMAT_EXTENSIBLE` speaker mask `channel_mask`
+    /// to the output device layout (native 5.1/7.1 passthrough or normalized peak-safe downmix)
+    /// and rate, then queues it at its timestamp.
+    pub fn enqueue_with_mask(&mut self, frame: &AudioFrame, channel_mask: u64, pts: f64) {
         if frame.channels == 0 || frame.sample_rate == 0 {
             return;
         }
@@ -651,21 +676,43 @@ impl Audio {
         if restarted {
             converter.retire(true);
         }
-        if source_channels == channels {
+        let valid_mask = channel_mask.count_ones() == u32::from(frame.channels)
+            && channel_mask & !rpv_resample::remix::MAX_CHANNEL_MASK == 0;
+        let mask = if valid_mask {
+            channel_mask
+        } else {
+            rpv_resample::remix::default_channel_mask(frame.channels)
+        };
+        let is_identity = (channels == 2 && mask == 0x3)
+            || (channels == 6 && matches!(mask, 0x3f | 0x60f))
+            || (channels == 8 && mask == 0x63f)
+            || (channels == 1 && source_channels == 1);
+        if is_identity && source_channels == channels {
             converter
                 .mapped
                 .extend_from_slice(&frame.samples[..frames * channels]);
         } else {
-            for index in 0..frames {
-                let input = &frame.samples[index * source_channels..][..source_channels];
-                // Device channels past the source's stay silent: stereo on a 5.1 device feeds
-                // the front pair only, never the centre or LFE. Mono feeds both fronts.
-                for channel in 0..channels {
-                    converter.mapped.push(match channel {
-                        c if c < source_channels => input[c],
-                        1 if source_channels == 1 => input[0],
-                        _ => 0.0,
-                    });
+            let need_new = converter
+                .remix
+                .as_ref()
+                .is_none_or(|(m, ch, _)| *m != mask || *ch != channels);
+            if need_new {
+                converter.remix = Remix::from_mask(mask, channels, true)
+                    .ok()
+                    .map(|r| (mask, channels, r));
+            }
+            if let Some((_, _, remix)) = &converter.remix {
+                let _ = remix.process(&frame.samples[..frames * source_channels], &mut converter.mapped);
+            } else {
+                for index in 0..frames {
+                    let input = &frame.samples[index * source_channels..][..source_channels];
+                    for channel in 0..channels {
+                        converter.mapped.push(match channel {
+                            c if c < source_channels => input[c],
+                            1 if source_channels == 1 => input[0],
+                            _ => 0.0,
+                        });
+                    }
                 }
             }
         }
@@ -1252,6 +1299,58 @@ mod shared_reset_test {
         assert!(s.samples.is_empty());
         assert!(s.blocks.is_empty());
         assert_ne!(s.generation, gen_before);
+    }
+    #[test]
+    fn enqueue_with_mask_passes_through_51_on_6ch_and_normalizes_downmix_on_2ch() {
+        // 6-channel output device: 5.1 passthrough is 1:1.
+        let mut surround = Audio::new(true);
+        surround.simulated = false;
+        surround.channels = 6;
+        {
+            let mut s = surround.state.lock().unwrap();
+            s.channels = 6;
+        }
+        let sample_51 = vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6];
+        surround.enqueue_with_mask(
+            &AudioFrame {
+                pts: 0,
+                sample_rate: 48000,
+                channels: 6,
+                samples: sample_51.clone(),
+            },
+            0x3f,
+            0.0,
+        );
+        let got_51: Vec<f32> = surround.state.lock().unwrap().samples.iter().copied().collect();
+        assert_eq!(got_51, sample_51);
+
+        // Hot-switch 6ch -> 2ch keeps center/surround energy without clipping.
+        {
+            let mut s = surround.state.lock().unwrap();
+            adapt_queued_samples(&mut s, 48000, 2);
+            assert_eq!(s.channels, 2);
+            assert_eq!(s.samples.len(), 2);
+            assert!(s.samples[0] > 0.1 && s.samples[0] <= 1.0);
+            assert!(s.samples[1] > 0.2 && s.samples[1] <= 1.0);
+        }
+
+        // 2-channel output device: full-scale 7.1.4 downmix peak <= 1.0.
+        let mut stereo = Audio::new(true);
+        stereo.simulated = false;
+        stereo.enqueue_with_mask(
+            &AudioFrame {
+                pts: 0,
+                sample_rate: 48000,
+                channels: 12,
+                samples: vec![1.0; 12],
+            },
+            0x2d63f,
+            0.0,
+        );
+        let got_2: Vec<f32> = stereo.state.lock().unwrap().samples.iter().copied().collect();
+        assert_eq!(got_2.len(), 2);
+        assert!(got_2[0] <= 1.0 + 1e-6 && got_2[1] <= 1.0 + 1e-6);
+        assert!(got_2[0] > 0.9 && got_2[1] > 0.9);
     }
 }
 impl AudioControl {

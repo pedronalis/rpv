@@ -64,9 +64,9 @@
 use rpv_core::{Error, Result};
 
 mod kernel;
-mod remix;
+pub mod remix;
 
-pub use remix::{Layout, Remix};
+pub use remix::{Layout, MAX_CHANNEL_MASK, Remix, default_channel_mask};
 
 use kernel::{Kernel, MAX_TAPS, STOPBAND_DB};
 
