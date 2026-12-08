@@ -263,7 +263,11 @@ pub fn language_list(value: &str) -> Vec<String> {
 
 /// The setting and value of one line, if it sets one of the player's keys.
 fn setting(line: &str) -> Option<(Key, &str)> {
-    let code = line.split('#').next().unwrap_or("");
+    let code = line
+        .trim_start_matches('\u{feff}')
+        .split('#')
+        .next()
+        .unwrap_or("");
     let (key, value) = code.split_once('=')?;
     Some((Key::from_name(key.trim())?, value.trim()))
 }
@@ -595,7 +599,7 @@ pub fn group(code: &str) -> String {
     let code = code.trim().to_lowercase();
     // The Portuguese name is only the grouping's identity: it does not follow the interface.
     crate::ui::data::language_name(&code, crate::ui::UiLang::Pt)
-        .unwrap_or_else(|| crate::tracks::canonical(&code).to_owned())
+        .unwrap_or_else(|| crate::tracks::canonical(&code).into_owned())
 }
 
 /// `list` with the codes of `code`'s language moved to the front, in their order; a language
@@ -769,10 +773,14 @@ fn replace_with(
         .filter(|p| !p.as_os_str().is_empty())
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no configuration folder"))?;
     fs::create_dir_all(parent)?;
-    // Two players saving at once take turns, so neither loses the other's change.
-    #[cfg(unix)]
-    let lock = File::open(parent)?;
-    #[cfg(unix)]
+    // Two players saving at once take turns on both Unix and Windows via a dedicated lock file.
+    let lock_path = parent.join(".rpv-settings.lock");
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)?;
     lock.lock()?;
     let (original, permissions) = match fs::read(&path) {
         Ok(bytes) => (
@@ -1189,10 +1197,11 @@ mod tests {
         assert!(text.ends_with("hwdec=auto\nautoplay-next=no\n"));
         let s = Settings::load(&path).unwrap();
         assert!(!s.autoplay_next && s.sub_size == SubSize::Small);
-        // No temporary file is left behind.
+        // No temporary file is left behind (only rpv.conf and the portable lock file).
         let names: Vec<_> = fs::read_dir(dir.join("rpv"))
             .unwrap()
             .map(|e| e.unwrap().file_name())
+            .filter(|n| n != ".rpv-settings.lock")
             .collect();
         assert_eq!(names, ["rpv.conf"]);
         fs::remove_dir_all(dir).unwrap();
@@ -1231,7 +1240,13 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.to_string(), "disk full");
         assert_eq!(fs::read_to_string(&path).unwrap(), FILE);
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        assert_eq!(
+            fs::read_dir(&dir)
+                .unwrap()
+                .filter(|e| e.as_ref().unwrap().file_name() != ".rpv-settings.lock")
+                .count(),
+            1
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1254,7 +1269,13 @@ mod tests {
         if !writable {
             assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
             assert_eq!(fs::read_to_string(&path).unwrap(), FILE);
-            assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+            assert_eq!(
+            fs::read_dir(&dir)
+                .unwrap()
+                .filter(|e| e.as_ref().unwrap().file_name() != ".rpv-settings.lock")
+                .count(),
+            1
+        );
         }
         fs::remove_dir_all(dir).unwrap();
     }
@@ -1411,5 +1432,25 @@ mod tests {
         assert_eq!(languages(&list), ["eng", "spa", "pob"]);
         // A code without a name groups by itself.
         assert_eq!(promote(&language_list("eng,tlh"), "tlh"), ["tlh", "eng"]);
+    }
+
+    #[test]
+    fn utf8_bom_is_stripped_and_portable_lock_file_is_created() {
+        let parsed = Settings::parse("\u{feff}resume=no\nhwdec=no\n");
+        assert!(!parsed.resume);
+        assert!(!parsed.hwdec);
+        let dir = folder("bom-lock");
+        let path = dir.join("rpv.conf");
+        fs::write(&path, "\u{feff}resume=yes\n").unwrap();
+        save_with(
+            &path,
+            &[(Key::Resume, "no".into())],
+            |from, to| fs::rename(from, to),
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert!(dir.join(".rpv-settings.lock").exists());
+        assert!(!Settings::parse(&fs::read_to_string(&path).unwrap()).resume);
+        fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -39,6 +39,8 @@ pub struct Rect {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DisplaySet {
     pub pts: i64,
+    /// Page composition `page_time_out` in seconds (0 means unspecified).
+    pub page_time_out: u8,
     pub rects: Vec<Rect>,
 }
 
@@ -223,6 +225,7 @@ pub struct Decoder {
     composition_id: Option<u16>,
     ancillary_id: Option<u16>,
     version: i32,
+    page_time_out: u8,
     regions: Vec<Region>,
     cluts: Vec<Clut>,
     objects: Vec<Object>,
@@ -250,6 +253,7 @@ impl Decoder {
             composition_id: None,
             ancillary_id: None,
             version: -1,
+            page_time_out: 0,
             regions: Vec::new(),
             cluts: Vec::new(),
             objects: Vec::new(),
@@ -380,6 +384,7 @@ impl Decoder {
             // state or timeout bytes differ.
             return Ok(());
         }
+        self.page_time_out = data[0];
         self.version = version;
         let state = (data[1] >> 2) & 3;
         if state == 1 || state == 2 {
@@ -557,9 +562,11 @@ impl Decoder {
             let clut = &mut self.cluts[index];
             if depth & 0x80 != 0 && entry_id < 4 {
                 clut.clut4[entry_id] = color;
-            } else if depth & 0x40 != 0 && entry_id < 16 {
+            }
+            if depth & 0x40 != 0 && entry_id < 16 {
                 clut.clut16[entry_id] = color;
-            } else if depth & 0x20 != 0 {
+            }
+            if depth & 0x20 != 0 {
                 clut.clut256[entry_id] = color;
             }
         }
@@ -871,7 +878,11 @@ impl Decoder {
                 forced: false,
             });
         }
-        DisplaySet { pts, rects }
+        DisplaySet {
+            pts,
+            page_time_out: self.page_time_out,
+            rects,
+        }
     }
 }
 
@@ -1043,14 +1054,16 @@ fn read_2bit(
         if value != 0 {
             if !non_modifying || value != 1 {
                 write(pbuf, destination, map.map_or(value as u8, |map| map[value]));
-                destination += 1;
             }
+            destination += 1;
             pixels += 1;
         } else if bits.read(1) == 1 {
             let run = bits.read(3) as usize + 3;
             let value = bits.read(2) as usize;
             if non_modifying && value == 1 {
-                pixels = pixels.saturating_add(run);
+                let step = run.min(width - pixels);
+                destination = destination.saturating_add(step);
+                pixels = pixels.saturating_add(step);
             } else {
                 let color = map.map_or(value as u8, |map| map[value]);
                 for _ in 0..run {
@@ -1068,7 +1081,9 @@ fn read_2bit(
                     let run = bits.read(4) as usize + 12;
                     let value = bits.read(2) as usize;
                     if non_modifying && value == 1 {
-                        pixels = pixels.saturating_add(run);
+                        let step = run.min(width - pixels);
+                        destination = destination.saturating_add(step);
+                        pixels = pixels.saturating_add(step);
                     } else {
                         let color = map.map_or(value as u8, |map| map[value]);
                         for _ in 0..run {
@@ -1085,7 +1100,9 @@ fn read_2bit(
                     let run = bits.read(8) as usize + 29;
                     let value = bits.read(2) as usize;
                     if non_modifying && value == 1 {
-                        pixels = pixels.saturating_add(run);
+                        let step = run.min(width - pixels);
+                        destination = destination.saturating_add(step);
+                        pixels = pixels.saturating_add(step);
                     } else {
                         let color = map.map_or(value as u8, |map| map[value]);
                         for _ in 0..run {
@@ -1144,8 +1161,8 @@ fn read_4bit(
         if value != 0 {
             if !non_modifying || value != 1 {
                 write(pbuf, destination, map.map_or(value as u8, |map| map[value]));
-                destination += 1;
             }
+            destination += 1;
             pixels += 1;
         } else if bits.read(1) == 0 {
             let run = bits.read(3) as usize;
@@ -1166,7 +1183,9 @@ fn read_4bit(
             let run = bits.read(2) as usize + 4;
             let value = bits.read(4) as usize;
             if non_modifying && value == 1 {
-                pixels = pixels.saturating_add(run);
+                let step = run.min(width - pixels);
+                destination = destination.saturating_add(step);
+                pixels = pixels.saturating_add(step);
             } else {
                 let color = map.map_or(value as u8, |map| map[value]);
                 for _ in 0..run {
@@ -1184,7 +1203,9 @@ fn read_4bit(
                     let run = bits.read(4) as usize + 9;
                     let value = bits.read(4) as usize;
                     if non_modifying && value == 1 {
-                        pixels = pixels.saturating_add(run);
+                        let step = run.min(width - pixels);
+                        destination = destination.saturating_add(step);
+                        pixels = pixels.saturating_add(step);
                     } else {
                         let color = map.map_or(value as u8, |map| map[value]);
                         for _ in 0..run {
@@ -1201,7 +1222,9 @@ fn read_4bit(
                     let run = bits.read(8) as usize + 25;
                     let value = bits.read(4) as usize;
                     if non_modifying && value == 1 {
-                        pixels = pixels.saturating_add(run);
+                        let step = run.min(width - pixels);
+                        destination = destination.saturating_add(step);
+                        pixels = pixels.saturating_add(step);
                     } else {
                         let color = map.map_or(value as u8, |map| map[value]);
                         for _ in 0..run {
@@ -1256,8 +1279,8 @@ fn read_8bit(
         if value != 0 {
             if !non_modifying || value != 1 {
                 write(pbuf, destination, value);
-                destination += 1;
             }
+            destination += 1;
             pixels += 1;
         } else {
             let next = checked_byte(data, &mut at);
@@ -1271,7 +1294,9 @@ fn read_8bit(
                 checked_byte(data, &mut at)
             };
             if non_modifying && value == 1 {
-                pixels = pixels.saturating_add(run);
+                let step = run.min(width - pixels);
+                destination = destination.saturating_add(step);
+                pixels = pixels.saturating_add(step);
             } else {
                 for _ in 0..run {
                     if pixels >= width {

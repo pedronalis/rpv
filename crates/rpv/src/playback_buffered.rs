@@ -208,7 +208,8 @@ pub struct Playback {
     seeking: Option<f64>,
     /// What the seek in flight has shown since the window last asked.
     jump: Option<Jump>,
-    sidecar: Vec<crate::subtitle::Cue>,
+    sidecar: Option<crate::subtitle::SidecarTrack>,
+    sidecar_version: u64,
     /// The `.srt` beside the video shows instead of any embedded track; on from the start
     /// when there is one.
     pub sidecar_shown: bool,
@@ -263,7 +264,8 @@ impl Playback {
             seeking: None,
             jump: None,
             cue_slot: None,
-            sidecar_shown: !media.sidecar.is_empty(),
+            sidecar_shown: media.sidecar.is_some(),
+            sidecar_version: u64::from(media.sidecar.is_some()),
             sidecar: media.sidecar.clone(),
             direct: Some(media),
             worker: None,
@@ -687,7 +689,7 @@ impl Playback {
     pub fn cycle_subtitle(&mut self) -> Result<()> {
         self.fresh_tracks()?;
         let embedded: Vec<u32> = self.stream_indices(StreamKind::Subtitle).collect();
-        if self.sidecar.is_empty() {
+        if self.sidecar.is_none() {
             // None, then each embedded track.
             let next = match self.subtitle_index {
                 None => embedded.first().copied(),
@@ -722,16 +724,32 @@ impl Playback {
             None => self.show_sidecar(),
         }
     }
-    /// The file beside the video exists.
+    /// The external subtitle beside or dropped onto the video exists.
     pub fn has_sidecar(&self) -> bool {
-        !self.sidecar.is_empty()
+        self.sidecar.is_some()
     }
-    /// Shows the file beside the video; the embedded track stops.
+    /// Shows the external subtitle; the embedded track stops.
     pub fn show_sidecar(&mut self) -> Result<()> {
-        if self.sidecar.is_empty() {
+        if self.sidecar.is_none() {
             return Err(Error::Invalid("no subtitle file beside the video".into()));
         }
         self.sidecar_shown = true;
+        if self.subtitle_index.is_some() {
+            self.change_subtitle(None)?;
+        }
+        Ok(())
+    }
+    /// Loads and activates an external subtitle file dropped onto an already-open video.
+    pub fn load_sidecar(&mut self, path: &std::path::Path) -> Result<()> {
+        let mut track = crate::subtitle::load_sidecar(path)?;
+        if track.cues.is_empty() {
+            return Err(Error::Invalid("subtitle file has no cues".into()));
+        }
+        self.sidecar_version = self.sidecar_version.wrapping_add(1).max(1);
+        track.version = self.sidecar_version;
+        self.sidecar = Some(track);
+        self.sidecar_shown = true;
+        self.subtitles_visible = true;
         if self.subtitle_index.is_some() {
             self.change_subtitle(None)?;
         }
@@ -786,9 +804,10 @@ impl Playback {
     pub fn subtitle_revision(&self) -> (u64, u64, bool, Option<u32>, bool) {
         (
             self.generation,
-            // The embedded track decoding under the file beside the video changes nothing shown.
+            // The embedded track decoding under the file beside the video changes nothing shown,
+            // while dropping a new sidecar bumps `sidecar_version` so the scene rebuilds.
             if self.sidecar_shown {
-                0
+                self.sidecar_version
             } else {
                 self.cues_version
             },
@@ -798,27 +817,34 @@ impl Playback {
         )
     }
     pub fn rich_subtitles(&self) -> bool {
-        !self.sidecar_shown
-            && self.subtitles_visible
-            && self.demux.streams.iter().any(|s| {
-                Some(s.index) == self.subtitle_index
-                    && matches!(
-                        s.codec,
-                        Codec::Ass | Codec::Pgs | Codec::VobSub | Codec::DvbSub | Codec::WebVtt
-                    )
-            })
+        if !self.subtitles_visible {
+            return false;
+        }
+        if self.sidecar_shown {
+            return self.sidecar.as_ref().is_some_and(|s| {
+                matches!(
+                    s.codec,
+                    Codec::Ass | Codec::Pgs | Codec::VobSub | Codec::DvbSub | Codec::WebVtt
+                )
+            });
+        }
+        self.demux.streams.iter().any(|s| {
+            Some(s.index) == self.subtitle_index
+                && matches!(
+                    s.codec,
+                    Codec::Ass | Codec::Pgs | Codec::VobSub | Codec::DvbSub | Codec::WebVtt
+                )
+        })
     }
-    /// Plain text on screen: a sidecar file, an SRT track, or a 3GPP/MP4 MovText track.
+    /// Plain text on screen: an SRT sidecar, an SRT track, or a 3GPP/MP4 MovText track.
     pub fn plain_subtitles(&self) -> bool {
         self.subtitles_visible
-            && (self.sidecar_shown
-                || matches!(self.subtitle_codec(), Some(Codec::Srt | Codec::MovText)))
+            && matches!(self.subtitle_codec(), Some(Codec::Srt | Codec::MovText))
     }
     /// The codec of the subtitle track on screen; `None` without one.
     pub fn subtitle_codec(&self) -> Option<&Codec> {
-        static SRT: Codec = Codec::Srt;
         if self.sidecar_shown {
-            return Some(&SRT);
+            return self.sidecar.as_ref().map(|s| &s.codec);
         }
         self.demux
             .streams
@@ -826,12 +852,35 @@ impl Playback {
             .find(|s| Some(s.index) == self.subtitle_index)
             .map(|s| &s.codec)
     }
+    /// ASS/WebVTT header for the active rich subtitle track (embedded or external sidecar).
+    pub fn subtitle_header(&self) -> String {
+        if self.sidecar_shown {
+            return self
+                .sidecar
+                .as_ref()
+                .map(|s| s.header.clone())
+                .unwrap_or_default();
+        }
+        self.demux
+            .streams()
+            .iter()
+            .find(|s| Some(s.index) == self.subtitle_index)
+            .map_or(String::new(), |s| {
+                if s.codec == Codec::Ass {
+                    String::from_utf8_lossy(&s.extradata).into_owned()
+                } else if s.codec == Codec::WebVtt {
+                    crate::subtitle_vtt::HEADER.to_owned()
+                } else {
+                    String::new()
+                }
+            })
+    }
     /// Selected subtitle data, retaining rich ASS events for the compositor.
     pub fn subtitle_cues(&self) -> &[crate::subtitle::Cue] {
         if !self.subtitles_visible {
             &[]
         } else if self.sidecar_shown {
-            &self.sidecar
+            self.sidecar.as_ref().map_or(&[], |s| s.cues.as_slice())
         } else {
             &self.cues
         }

@@ -10,6 +10,7 @@ enum State {
     Vob(Box<rpv_vobsub::Decoder>),
     Dvb(rpv_dvbsub::Decoder),
     Text,
+    Unsupported,
 }
 pub struct SubtitleDecoder {
     state: State,
@@ -41,11 +42,20 @@ impl SubtitleDecoder {
             order: 0,
             webvtt,
             webvtt_colors,
-            state: match stream.codec {
+            state: match &stream.codec {
                 Codec::Pgs => State::Pgs(rpv_pgs::Decoder::new()),
                 Codec::VobSub => State::Vob(Box::new(rpv_vobsub::Decoder::new(&stream.extradata))),
                 Codec::DvbSub => State::Dvb(rpv_dvbsub::Decoder::with_extradata(&stream.extradata)),
-                _ => State::Text,
+                Codec::Ass | Codec::Srt | Codec::WebVtt | Codec::MovText => State::Text,
+                Codec::Other(name)
+                    if matches!(
+                        name.to_ascii_lowercase().as_str(),
+                        "subrip" | "text" | "utf8" | "ssa" | "ass" | "webvtt" | "mov_text"
+                    ) =>
+                {
+                    State::Text
+                }
+                _ => State::Unsupported,
             },
         }
     }
@@ -90,8 +100,9 @@ impl SubtitleDecoder {
                     end = origin + set.end_display_time as f64 / 1000.0;
                 }
                 let (w, h) = d.dimensions();
+                let canvas = if w > 0 && h > 0 { [w, h] } else { [720, 480] };
                 (
-                    [w, h],
+                    canvas,
                     set.rects
                         .into_iter()
                         .filter(|r| r.width > 0 && r.height > 0)
@@ -101,6 +112,9 @@ impl SubtitleDecoder {
             }
             State::Dvb(d) => {
                 let set = d.decode_packet(packet)?;
+                if !end.is_finite() && set.page_time_out > 0 {
+                    end = start + f64::from(set.page_time_out);
+                }
                 let (w, h) = d.dimensions();
                 (
                     [w, h],
@@ -111,6 +125,7 @@ impl SubtitleDecoder {
                         .collect(),
                 )
             }
+            State::Unsupported => return None,
             State::Text => {
                 if stream.codec == Codec::Ass {
                     return crate::subtitle::ass_packet(packet, stream.time_base);
@@ -164,6 +179,7 @@ impl SubtitleDecoder {
                     event.spans = projection.spans;
                     event.margin_l = projection.margins[0];
                     event.margin_r = projection.margins[1];
+                    event.margin_v = projection.margin_v;
                     // Vertical ruby still uses the legacy projection until its
                     // side placement and upright glyph metrics are implemented.
                     cue.webvtt = if vtt.settings.vertical.is_none() {
@@ -628,5 +644,53 @@ mod replay_budget_tests {
         let cue = decoder.decode(&stream, &pkt).unwrap();
         assert_eq!(cue.text, "Hello MP4");
         assert!(cue.ass.is_some());
+    }
+
+    #[test]
+    fn unsupported_binary_subtitle_codecs_never_render_raw_bytes_as_text() {
+        for codec_name in ["dvb_teletext", "arib_caption", "hdmv_text_subtitle"] {
+            let stream = StreamInfo {
+                index: 0,
+                kind: StreamKind::Subtitle,
+                codec: Codec::Other(codec_name.into()),
+                time_base: Rational { num: 1, den: 1000 },
+                language: None,
+                title: None,
+                default: false,
+                forced: false,
+                extradata: vec![],
+                width: 0,
+                height: 0,
+                sample_rate: 0,
+                channels: 0,
+            };
+            let mut decoder = SubtitleDecoder::new(&stream);
+            let pkt = Packet {
+                stream: 0,
+                pts: Some(1000),
+                dts: None,
+                duration: Some(2000),
+                keyframe: true,
+                data: vec![0x10, 0x02, 0xff, 0xfe, 0x41, 0x42],
+            };
+            assert!(
+                decoder.decode(&stream, &pkt).is_none(),
+                "{codec_name} must be ignored as unsupported, not decoded as text"
+            );
+        }
+    }
+
+    #[test]
+    fn unpositioned_webvtt_omits_pos_for_collision_stacking() {
+        let doc = rpv_webvtt::parse_bytes(
+            b"WEBVTT\n\nREGION\nid:scroll\nwidth:80%\nlines:3\nscroll:up\n\n00:01.000 --> 00:03.000\nPlain line\n\n00:01.000 --> 00:03.000 region:scroll\nScrolling line\n",
+        )
+        .unwrap();
+        let p_plain = crate::subtitle_vtt::project(&doc.cues[0], &doc.regions);
+        assert!(!p_plain.text.contains("\\pos("), "{}", p_plain.text);
+        assert_eq!(p_plain.margin_v, 54);
+        let p_scroll = crate::subtitle_vtt::project(&doc.cues[1], &doc.regions);
+        assert!(!p_scroll.text.contains("\\pos("), "{}", p_scroll.text);
+        assert!(p_scroll.text.contains("\\clip("), "{}", p_scroll.text);
     }
 }

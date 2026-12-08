@@ -90,6 +90,72 @@ mod tests {
                 .is_none()
         );
     }
+
+    #[test]
+    fn srt_accepts_blank_lines_with_spaces_short_ms_and_utf16_bom() {
+        let srt = "1\n00:00:01,5 --> 00:00:02,25\nFirst\n   \t  \n2\n00:00:03,05 --> 00:00:04,500\nSecond\n";
+        let parsed = parse_srt(srt);
+        assert_eq!(parsed.rejected, 0);
+        assert_eq!(parsed.cues.len(), 2);
+        assert!((parsed.cues[0].start - 1.5).abs() < 1e-6);
+        assert!((parsed.cues[0].end - 2.25).abs() < 1e-6);
+        assert!((parsed.cues[1].start - 3.05).abs() < 1e-6);
+        assert_eq!(parsed.cues[1].text, "Second");
+
+        // UTF-16 LE BOM
+        let mut le = vec![0xff, 0xfe];
+        for u in "Olá\n".encode_utf16() {
+            le.extend_from_slice(&u.to_le_bytes());
+        }
+        assert_eq!(decode_text(le), "Olá\n");
+        // UTF-16 BE BOM
+        let mut be = vec![0xfe, 0xff];
+        for u in "日本語\n".encode_utf16() {
+            be.extend_from_slice(&u.to_be_bytes());
+        }
+        assert_eq!(decode_text(be), "日本語\n");
+    }
+
+    #[test]
+    fn discover_sidecar_finds_ass_lang_suffixes_and_subs_subfolder() {
+        let base = std::env::temp_dir().join(format!("rpv-multi-sidecar-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let subs = base.join("Subs");
+        std::fs::create_dir_all(&subs).unwrap();
+        let video = base.join("ep01.mkv");
+        std::fs::write(&video, b"").unwrap();
+        // Subs/ep01.pt-BR.srt found when no sibling exists
+        std::fs::write(
+            subs.join("ep01.pt-BR.srt"),
+            "1\n00:00:01,000 --> 00:00:02,000\nSubfolder\n",
+        )
+        .unwrap();
+        let found = discover_sidecar(&video).expect("Subs/ sidecar");
+        assert_eq!(found.codec, rpv_core::Codec::Srt);
+        assert_eq!(found.cues[0].text, "Subfolder");
+        // Language-suffixed .vtt beside video beats Subs/
+        std::fs::write(
+            base.join("ep01.en.vtt"),
+            "WEBVTT\n\n00:01.000 --> 00:02.000\nVttLang\n",
+        )
+        .unwrap();
+        let found = discover_sidecar(&video).expect("lang .vtt sidecar");
+        assert_eq!(found.codec, rpv_core::Codec::WebVtt);
+        assert_eq!(found.cues[0].text, "VttLang");
+        // Exact .ass beside video wins with rich ASS cues and preserved header
+        std::fs::write(
+            base.join("ep01.ass"),
+            "[Script Info]\nPlayResX: 1280\nPlayResY: 720\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize\nStyle: Default,Arial,40\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,Anime\n",
+        )
+        .unwrap();
+        let found = discover_sidecar(&video).expect("exact .ass sidecar");
+        assert_eq!(found.codec, rpv_core::Codec::Ass);
+        assert!(found.header.contains("PlayResX: 1280"));
+        assert!(!found.header.contains("Dialogue:"));
+        assert_eq!(found.cues.len(), 1);
+        assert!(found.cues[0].ass.is_some());
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -113,6 +179,310 @@ pub struct Parsed {
     pub cues: Vec<Cue>,
     pub rejected: usize,
 }
+#[derive(Clone, Debug)]
+pub struct SidecarTrack {
+    pub codec: rpv_core::Codec,
+    pub header: String,
+    pub cues: Vec<Cue>,
+    pub version: u64,
+}
+
+pub fn is_subtitle_path(path: &std::path::Path) -> bool {
+    path.extension().is_some_and(|e| {
+        matches!(
+            e.to_string_lossy().to_ascii_lowercase().as_str(),
+            "ass" | "ssa" | "srt" | "vtt" | "idx"
+        )
+    })
+}
+
+fn sidecar_ext_rank(path: &std::path::Path) -> u8 {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("ass") => 0,
+        Some("ssa") => 1,
+        Some("srt") => 2,
+        Some("vtt") => 3,
+        Some("idx") => 4,
+        _ => 9,
+    }
+}
+
+/// Discovers an external subtitle beside `video_path`: exact stem match first, then
+/// `<stem>.<lang>.<ext>` siblings, then matching files under `Subs/` or `Subtitles/`.
+pub fn discover_sidecar(video_path: &std::path::Path) -> Option<SidecarTrack> {
+    let dir = video_path.parent()?;
+    let stem = video_path.file_stem()?.to_string_lossy().to_ascii_lowercase();
+    let mut candidates: Vec<(u8, u8, std::path::PathBuf)> = Vec::new();
+    // 1. Exact stem matches beside the video (.ass/.ssa/.srt/.vtt/.idx).
+    for ext in ["ass", "ssa", "srt", "vtt", "idx"] {
+        let p = video_path.with_extension(ext);
+        if p.is_file() {
+            candidates.push((0, sidecar_ext_rank(&p), p));
+        }
+    }
+    // 2. Same-directory case-insensitive stem / language-suffix matches (`stem.pt-BR.srt`, etc.).
+    let prefix = format!("{stem}.");
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if !p.is_file() || !is_subtitle_path(&p) {
+                continue;
+            }
+            let Some(fstem) = p.file_stem().map(|s| s.to_string_lossy().to_ascii_lowercase()) else {
+                continue;
+            };
+            if fstem == stem {
+                candidates.push((0, sidecar_ext_rank(&p), p));
+            } else if fstem.starts_with(&prefix) {
+                candidates.push((1, sidecar_ext_rank(&p), p));
+            }
+        }
+    }
+    // 3. `Subs/` or `Subtitles/` subfolder beside the video (`Subs/<stem>.*` or `Subs/<stem>/*.ext`).
+    for sub_dir_name in ["Subs", "subs", "Subtitles", "subtitles"] {
+        let sub_dir = dir.join(sub_dir_name);
+        if !sub_dir.is_dir() {
+            continue;
+        }
+        if let Ok(entries) = std::fs::read_dir(&sub_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_file() && is_subtitle_path(&p) {
+                    let Some(fstem) = p.file_stem().map(|s| s.to_string_lossy().to_ascii_lowercase()) else {
+                        continue;
+                    };
+                    if fstem == stem || fstem.starts_with(&prefix) {
+                        candidates.push((2, sidecar_ext_rank(&p), p));
+                    }
+                } else if p.is_dir() {
+                    let dname = p
+                        .file_name()
+                        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+                        .unwrap_or_default();
+                    if dname == stem
+                        && let Ok(inner) = std::fs::read_dir(&p)
+                    {
+                        for sub in inner.flatten() {
+                            let sp = sub.path();
+                            if sp.is_file() && is_subtitle_path(&sp) {
+                                candidates.push((3, sidecar_ext_rank(&sp), sp));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    candidates.sort_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
+    candidates.dedup_by(|a, b| a.2 == b.2);
+    for (_, _, path) in candidates {
+        match load_sidecar(&path) {
+            Ok(track) if !track.cues.is_empty() => return Some(track),
+            Ok(_) => {}
+            Err(e) => eprintln!("rpv: sidecar subtitle ignored ({}): {e}", path.display()),
+        }
+    }
+    None
+}
+
+/// Loads an external subtitle file (`.ass`, `.ssa`, `.srt`, `.vtt`, or `.idx` + sibling `.sub`).
+pub fn load_sidecar(path: &std::path::Path) -> rpv_core::Result<SidecarTrack> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    match ext.as_str() {
+        "srt" => {
+            let bytes = std::fs::read(path)?;
+            let parsed = parse_srt(&decode_text(bytes));
+            Ok(SidecarTrack {
+                codec: rpv_core::Codec::Srt,
+                header: String::new(),
+                cues: parsed.cues,
+                version: 1,
+            })
+        }
+        "ass" | "ssa" => {
+            let bytes = std::fs::read(path)?;
+            let text = decode_text(bytes);
+            let script = rpv_ass::parse_script(&text);
+            let mut header = String::new();
+            for line in text.lines() {
+                let trimmed = line.trim_start_matches([' ', '\t', '\u{feff}']);
+                if trimmed
+                    .get(..9)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("Dialogue:"))
+                    || trimmed
+                        .get(..8)
+                        .is_some_and(|p| p.eq_ignore_ascii_case("Comment:"))
+                {
+                    continue;
+                }
+                header.push_str(line);
+                header.push('\n');
+            }
+            let mut cues = Vec::new();
+            for (read_order, event) in script.events.into_iter().enumerate() {
+                if event.kind != rpv_ass::EventKind::Dialogue {
+                    continue;
+                }
+                let start_ms = i64::from(event.start_cs) * 10;
+                let end_ms = i64::from(event.end_cs) * 10;
+                if end_ms <= start_ms {
+                    continue;
+                }
+                let plain = ass_text(&event.text);
+                let packet_event = std::sync::Arc::new(rpv_ass::PacketEvent {
+                    read_order: read_order as u32,
+                    start_ms,
+                    end_ms,
+                    event,
+                });
+                cues.push(Cue {
+                    start: start_ms as f64 / 1000.0,
+                    end: end_ms as f64 / 1000.0,
+                    text: plain,
+                    styled_text: None,
+                    ass: Some(packet_event),
+                    webvtt: None,
+                    bitmap: None,
+                });
+            }
+            cues.sort_by(|a, b| a.start.total_cmp(&b.start));
+            Ok(SidecarTrack {
+                codec: rpv_core::Codec::Ass,
+                header,
+                cues,
+                version: 1,
+            })
+        }
+        "vtt" => {
+            let bytes = std::fs::read(path)?;
+            let doc = rpv_webvtt::parse_bytes(&bytes)?;
+            let sheet = crate::subtitle_vtt::Sheet::new(&doc.styles);
+            let mut cues = Vec::new();
+            for (order, vtt) in doc.cues.iter().enumerate() {
+                if vtt.end_ms <= vtt.start_ms {
+                    continue;
+                }
+                let projection = crate::subtitle_vtt::project_with_sheet(vtt, &doc.regions, &sheet);
+                let pkt = rpv_core::Packet {
+                    stream: 0,
+                    pts: Some(vtt.start_ms as i64),
+                    dts: None,
+                    duration: Some((vtt.end_ms - vtt.start_ms) as i64),
+                    keyframe: true,
+                    data: format!("{order},0,Default,,0,0,0,,{}", projection.text).into_bytes(),
+                };
+                let Some(mut cue) = ass_packet(&pkt, rpv_core::Rational { num: 1, den: 1000 }) else {
+                    continue;
+                };
+                let event = &mut std::sync::Arc::make_mut(cue.ass.as_mut().unwrap()).event;
+                event.spans = projection.spans;
+                event.margin_l = projection.margins[0];
+                event.margin_r = projection.margins[1];
+                event.margin_v = projection.margin_v;
+                cue.webvtt = if vtt.settings.vertical.is_none() {
+                    crate::subtitle_vtt::RubyLayout::new(
+                        cue.ass.as_ref().unwrap(),
+                        projection.base_spans,
+                        projection.ruby,
+                        projection.base_sizing,
+                        projection.base_visibility,
+                    )
+                } else {
+                    crate::subtitle_vtt::RubyLayout::new(
+                        cue.ass.as_ref().unwrap(),
+                        cue.ass.as_ref().unwrap().event.spans.clone(),
+                        vec![],
+                        projection.sizing,
+                        projection.visibility,
+                    )
+                };
+                cue.text = vtt.plain_text();
+                cues.push(cue);
+            }
+            cues.sort_by(|a, b| a.start.total_cmp(&b.start));
+            Ok(SidecarTrack {
+                codec: rpv_core::Codec::WebVtt,
+                header: crate::subtitle_vtt::HEADER.to_owned(),
+                cues,
+                version: 1,
+            })
+        }
+        "idx" => {
+            let idx_bytes = std::fs::read(path)?;
+            let idx = rpv_vobsub::Idx::parse(&idx_bytes)?;
+            let sub_path = path.with_extension("sub");
+            let sub_bytes = std::fs::read(&sub_path).or_else(|_| {
+                let upper = path.with_extension("SUB");
+                std::fs::read(upper)
+            })?;
+            let stream_id = idx
+                .default_stream()
+                .or_else(|| idx.streams.first())
+                .map_or(0, |s| s.index);
+            let sets = rpv_vobsub::decode_idx_sub(&idx, &sub_bytes, stream_id);
+            let (w, h) = idx.size.unwrap_or((720, 480));
+            let canvas = if w > 0 && h > 0 { [w, h] } else { [720, 480] };
+            let mut cues = Vec::new();
+            for (i, set) in sets.iter().enumerate() {
+                let origin = set.pts as f64 / 1000.0;
+                let start = origin + f64::from(set.start_display_time) / 1000.0;
+                let end = if set.end_display_time > set.start_display_time {
+                    origin + f64::from(set.end_display_time) / 1000.0
+                } else {
+                    sets.get(i + 1)
+                        .map_or(start + 5.0, |next| next.pts as f64 / 1000.0)
+                };
+                let images: Vec<crate::rich_subtitle::Image> = set
+                    .rects
+                    .iter()
+                    .filter(|r| r.width > 0 && r.height > 0)
+                    .map(|r| crate::rich_subtitle::Image {
+                        x: r.x as i32,
+                        y: r.y as i32,
+                        width: r.width,
+                        height: r.height,
+                        stride: r.width.saturating_mul(4),
+                        display: [r.width, r.height],
+                        bytes: r.rgba.clone().into(),
+                        color: 0,
+                        format: crate::rich_subtitle::Format::Rgba,
+                    })
+                    .collect();
+                cues.push(Cue {
+                    start,
+                    end,
+                    text: String::new(),
+                    styled_text: None,
+                    ass: None,
+                    webvtt: None,
+                    bitmap: Some(Bitmap {
+                        canvas,
+                        images: std::sync::Arc::new(images),
+                    }),
+                });
+            }
+            Ok(SidecarTrack {
+                codec: rpv_core::Codec::VobSub,
+                header: String::new(),
+                cues,
+                version: 1,
+            })
+        }
+        _ => Err(rpv_core::Error::Unsupported(format!(
+            "unsupported subtitle extension: {ext}"
+        ))),
+    }
+}
+
 fn timestamp(text: &str) -> Option<f64> {
     let text = text.trim();
     let mut fields = text.split([':', ',', '.']);
@@ -120,10 +490,21 @@ fn timestamp(text: &str) -> Option<f64> {
     let m: u32 = fields.next()?.parse().ok()?;
     let s: u32 = fields.next()?.parse().ok()?;
     let fraction = fields.next()?;
-    if fields.next().is_some() || m >= 60 || s >= 60 || fraction.len() != 3 {
+    if fields.next().is_some()
+        || m >= 60
+        || s >= 60
+        || fraction.is_empty()
+        || fraction.len() > 3
+        || !fraction.bytes().all(|b| b.is_ascii_digit())
+    {
         return None;
     }
-    let ms: u32 = fraction.parse().ok()?;
+    let raw: u32 = fraction.parse().ok()?;
+    let ms = match fraction.len() {
+        1 => raw * 100,
+        2 => raw * 10,
+        _ => raw,
+    };
     Some(h as f64 * 3600.0 + m as f64 * 60.0 + s as f64 + ms as f64 / 1000.0)
 }
 fn decode_html_entities(input: &str) -> String {
@@ -446,7 +827,22 @@ pub fn parse_srt_markup(raw: &str) -> (String, Option<String>) {
 }
 /// Sidecar text as written: UTF-8 when it is valid, otherwise Windows-1252, the usual
 /// encoding of older Portuguese and Western subtitle files.
-pub fn decode_text(bytes: Vec<u8>) -> String {
+pub fn decode_text(mut bytes: Vec<u8>) -> String {
+    if bytes.starts_with(&[0xef, 0xbb, 0xbf]) {
+        bytes.drain(..3);
+    } else if bytes.starts_with(&[0xff, 0xfe]) && bytes.len() >= 2 {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    } else if bytes.starts_with(&[0xfe, 0xff]) && bytes.len() >= 2 {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
     String::from_utf8(bytes).unwrap_or_else(|error| {
         const HIGH: &str = "€\u{81}‚ƒ„…†‡ˆ‰Š‹Œ\u{8d}Ž\u{8f}\u{90}‘’“”•–—˜™š›œ\u{9d}žŸ";
         let high: Vec<char> = HIGH.chars().collect();
@@ -467,8 +863,22 @@ pub fn parse_srt(text: &str) -> Parsed {
         .replace("\r\n", "\n")
         .replace('\r', "\n");
     let mut parsed = Parsed::default();
-    for block in normalized.split("\n\n").filter(|b| !b.trim().is_empty()) {
-        let mut lines = block.lines();
+    let mut blocks: Vec<Vec<&str>> = Vec::new();
+    let mut current: Vec<&str> = Vec::new();
+    for line in normalized.split('\n') {
+        if line.trim().is_empty() {
+            if !current.is_empty() {
+                blocks.push(std::mem::take(&mut current));
+            }
+        } else {
+            current.push(line);
+        }
+    }
+    if !current.is_empty() {
+        blocks.push(current);
+    }
+    for block in blocks {
+        let mut lines = block.into_iter();
         let first = lines.next().unwrap_or("");
         let times = if first.contains("-->") {
             first

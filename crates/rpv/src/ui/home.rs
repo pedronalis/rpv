@@ -98,6 +98,7 @@ fn start(
         (p.v(159.02), p.v(103.13), 80.85),
         0.84,
     );
+    home_settings_button(p, state);
     super::layout::window_controls(p, state, data);
     let top = (super::layout::window_controls_bottom(p) + p.f(24.0, 14.0))
         .max(p.header + p.f(24.0, 12.0));
@@ -422,11 +423,37 @@ fn logo(p: &mut Page, icon: (f32, f32, f32), word: (f32, f32, f32), alpha: f32) 
     }
 }
 
+/// Subtle top-right `GEAR` button beside window controls on the start screen (no extra text).
+fn home_settings_button(p: &mut Page, state: &UiState) {
+    let (side, pad, step, outer) = super::layout::window_controls_metrics(p);
+    let inset = (outer + pad) as f32;
+    let close_x = (p.width - inset - side).floor();
+    let center = inset + side / 2.0;
+    let x = close_x - 3.0 * step - p.f(14.0, 8.0);
+    let hit_rect = super::draw::Rect {
+        x: x.round() as i32 - pad,
+        y: (center - side / 2.0).round() as i32 - pad,
+        w: side.round() as u32 + 2 * pad as u32,
+        h: side.round() as u32 + 2 * pad as u32,
+    };
+    let alpha = if super::panels::hovered(state, hit_rect) {
+        1.0
+    } else {
+        SOFT
+    };
+    p.icon_px(icons::GEAR, x, center, side, 3.0, white(alpha));
+    p.hits.push(super::layout::HitRect {
+        rect: hit_rect,
+        action: Action::Settings,
+    });
+}
+
 /// `variant-c-primeira`: nothing watched yet. The logo, the invitation to drop a file and
 /// "Abrir arquivo O", centered on black.
 fn first(p: &mut Page, state: &UiState, data: &UiData, measure: &mut Measure) {
     let (w, h) = (p.width, p.height);
     p.fill(0.0, 0.0, w, h, super::draw::black(1.0));
+    home_settings_button(p, state);
     super::layout::window_controls(p, state, data);
     let (cx, cy) = (w / 2.0, h / 2.0);
     // The 640 x 212 logo at (960, 476.4): positions from the page's center at (1280, 720).
@@ -778,5 +805,37 @@ mod tests {
         let words = texts(&items);
         assert!(!words.contains(&"de 24"));
         assert_eq!(words.iter().filter(|w| w.starts_with("Blade")).count(), 2);
+    }
+
+    #[test]
+    fn start_screens_expose_subtle_gear_button_without_extra_text_and_open_settings() {
+        for screen in [crate::ui::Screen::Primeira, crate::ui::Screen::Inicio] {
+            let mut data = home(screen);
+            let (_, hits) = layout(&Default::default(), &data, (1920, 1080), &mut fixed);
+            let gear = hits
+                .iter()
+                .find(|h| h.action == Action::Settings)
+                .expect("home screen should expose GEAR Action::Settings");
+            let minimize = hits
+                .iter()
+                .find(|h| h.action == Action::Minimize)
+                .expect("minimize button");
+            assert!(
+                gear.rect.x + gear.rect.w as i32 <= minimize.rect.x,
+                "gear must sit left of minimize without overlapping"
+            );
+
+            // Opening Panel::Settings on Home draws the settings panel and a ClosePanel backdrop.
+            let mut state = UiState::default();
+            state.toggle(crate::ui::Panel::Settings);
+            data.settings = Some(crate::ui::SettingsView::new(
+                &crate::settings::Settings::default(),
+                &[],
+                crate::ui::UiLang::Pt,
+            ));
+            let (_, open_hits) = layout(&state, &data, (1920, 1080), &mut fixed);
+            assert!(open_hits.iter().any(|h| h.action == Action::ClosePanel));
+            assert!(open_hits.iter().any(|h| matches!(h.action, Action::Setting(..))));
+        }
     }
 }

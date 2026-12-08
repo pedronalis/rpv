@@ -307,7 +307,7 @@ pub struct Interp {
     size: (u32, u32),
     /// The engine could not start on this device or failed, with its error; holds until the
     /// next file.
-    pub unavailable: Option<String>,
+    pub unavailable: Option<crate::stats::EngineReason>,
     /// `unavailable` came from the lock alone (interpolation off): a mode that interpolates tries
     /// the engine again instead of inheriting it.
     lock_failed: bool,
@@ -438,7 +438,7 @@ impl Interp {
         };
         if let Err(e) = self.pump(ctx, media) {
             eprintln!("rpv: trava da câmera desligada: {e}");
-            self.unavailable = Some(e.to_string());
+            self.unavailable = Some(crate::stats::EngineReason::classify(&e.to_string()));
             self.lock_failed = true;
             self.motion = None;
             self.reset();
@@ -480,7 +480,7 @@ impl Interp {
     fn collect_now(&mut self) -> Option<()> {
         if let Err(e) = self.collect(true) {
             eprintln!("rpv: interpolação desligada: {e}");
-            self.unavailable = Some(e.to_string());
+            self.unavailable = Some(crate::stats::EngineReason::classify(&e.to_string()));
             return None;
         }
         Some(())
@@ -573,7 +573,7 @@ impl Interp {
         };
         if let Err(e) = self.pump(ctx, media) {
             eprintln!("rpv: interpolação desligada: {e}");
-            self.unavailable = Some(e.to_string());
+            self.unavailable = Some(crate::stats::EngineReason::classify(&e.to_string()));
             self.motion = None;
             self.reset();
             return (None, None, Kind::HoldOff);
@@ -785,7 +785,7 @@ impl Interp {
             }
             Err(e) => {
                 eprintln!("rpv: interpolação desligada: {e}");
-                self.unavailable = Some(e.to_string());
+                self.unavailable = Some(crate::stats::EngineReason::classify(&e.to_string()));
                 self.motion = None;
                 self.reset();
                 self.encoded_dump_tag = None;

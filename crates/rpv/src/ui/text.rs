@@ -30,36 +30,45 @@ impl UiLang {
     /// The four languages in order.
     pub const ALL: [UiLang; 4] = [Self::Pt, Self::En, Self::Zh, Self::Ja];
 
-    /// The language of a POSIX locale such as `pt_BR.UTF-8`; English for any other.
+    /// The language of a POSIX or BCP 47 locale such as `pt_BR.UTF-8` or `pt-BR`; English for any other.
     pub fn from_locale(locale: &str) -> Self {
-        let code = locale.split(['_', '.', '@', '-']).next().unwrap_or("");
-        Self::parse(code).unwrap_or(Self::En)
+        let code = locale
+            .split(['_', '.', '@', '-'])
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        Self::parse(&code).unwrap_or(Self::En)
     }
 
-    /// The desktop's language: the first set of `LC_ALL`, `LC_MESSAGES` and `LANG`.
+    /// The desktop's language: POSIX env vars first, then Windows user locale when unset.
     pub fn from_env() -> Self {
-        ["LC_ALL", "LC_MESSAGES", "LANG"]
-            .iter()
-            .filter_map(|name| std::env::var(name).ok())
-            .find(|value| !value.is_empty())
-            .map_or(Self::En, |value| Self::from_locale(&value))
+        system_locale().map_or(Self::En, |value| Self::from_locale(&value))
     }
 
     /// System families for the characters the interface typeface lacks, the closest first:
-    /// Japanese forms of the Han characters unless the interface speaks Chinese.
-    pub fn cjk_families(self) -> [&'static str; 4] {
+    /// Japanese forms of the Han characters unless the interface speaks Chinese. Includes native
+    /// Windows CJK families alongside Noto CJK.
+    pub fn cjk_families(self) -> [&'static str; 8] {
         match self {
             Self::Zh => [
                 "Noto Serif CJK SC",
                 "Noto Sans CJK SC",
+                "Microsoft YaHei UI",
+                "Microsoft YaHei",
+                "SimHei",
                 "Noto Serif CJK JP",
                 "Noto Sans CJK JP",
+                "Yu Gothic UI",
             ],
             _ => [
                 "Noto Serif CJK JP",
                 "Noto Sans CJK JP",
+                "Yu Gothic UI",
+                "Meiryo",
                 "Noto Serif CJK SC",
                 "Noto Sans CJK SC",
+                "Microsoft YaHei UI",
+                "SimHei",
             ],
         }
     }
@@ -221,18 +230,20 @@ messages! {
     // Notices.
     NotSaved => ["Configurações não salvas", "Settings not saved", "设置未保存", "設定を保存できませんでした"],
     NotApplied => ["Configuração não aplicada", "Setting not applied", "设置未生效", "設定を適用できませんでした"],
+    CannotOpen => ["Não foi possível abrir o arquivo", "Could not open file", "无法打开文件", "ファイルを開けませんでした"],
     DolbyVision => ["Dolby Vision", "Dolby Vision", "杜比视界", "Dolby Vision"],
     DolbyVisionProfile5 => ["Sem suporte", "Unsupported", "不支持", "非対応"],
     DolbyVisionProfile5Detail => ["Perfil 5 · cores podem ficar erradas", "Profile 5 · colors may look wrong", "Profile 5 · 色彩可能异常", "プロファイル 5 · 色が異常になる場合があります"],
     Interpolation => ["Interpolação", "Interpolation", "插帧", "フレーム補間"],
     Unavailable => ["Indisponível", "Unavailable", "不可用", "利用不可"],
     Audio => ["Áudio", "Audio", "音频", "音声"],
+    NoAudio => ["Sem áudio", "No audio", "无音频", "音声なし"],
     NoSubtitles => ["Sem legenda", "No subtitles", "无字幕", "字幕なし"],
     Muted => ["Mudo", "Muted", "静音", "ミュート"],
     SeekMinutes => ["{} min", "{} min", "{} 分钟", "{} 分"],
     SeekSeconds => ["{} s", "{} s", "{} 秒", "{} 秒"],
     // Tracks and information.
-    Track => ["Faixa {}", "Track {}", "音轨 {}", "トラック {}"],
+    Track => ["Faixa {}", "Track {}", "轨道 {}", "トラック {}"],
     TagForced => ["Forçada", "Forced", "强制", "強制"],
     TagSdh => ["SDH", "SDH", "SDH", "SDH"],
     TagDialogue => ["Só falas", "Dialogue only", "仅对白", "台詞のみ"],
@@ -271,6 +282,11 @@ messages! {
     YieldsToNetwork => ["a placa não aguentou as duas", "the card couldn’t run both", "显卡无法同时运行两者", "GPU が両方を処理できず"],
     YieldsToRestoration => ["{} não cabe com a restauração", "{} doesn’t fit beside restoration", "{} 无法与修复同时运行", "{}は修復と同時に使えません"],
     CouldNotKeepUp => ["{} não deu conta", "{} couldn’t keep up", "{} 跟不上", "{} は追いつけず"],
+    CouldNotKeepUpPlain => ["não deu conta", "couldn’t keep up", "跟不上", "追いつけず"],
+    EngineFailed => ["erro no motor gráfico", "graphics engine error", "图形引擎出错", "描画エンジンでエラー"],
+    SelfTestFailed => ["falhou no autoteste da placa", "failed the card’s self-test", "显卡自检未通过", "GPU の自己診断に失敗"],
+    NoOpticalFlow => ["placa sem fluxo óptico", "no optical flow on this card", "显卡不支持光流", "GPU がオプティカルフロー非対応"],
+    EngineUnsupported => ["sem suporte nesta placa", "not supported on this card", "此显卡不支持", "この GPU では非対応"],
     Preparing => ["preparando", "preparing", "准备中", "準備中"],
     OffInSettings => ["desligada nas configurações", "off in the settings", "已在设置中关闭", "設定でオフ"],
     ImageQualityOff => ["qualidade de imagem desligada", "image quality off", "画质增强已关闭", "画質向上がオフ"],
@@ -393,7 +409,7 @@ const LANGUAGES: &[(&[&str], [&str; 4])] = &[
         ["Finlandês", "Finnish", "芬兰语", "フィンランド語"],
     ),
     (
-        &["nor", "nob", "no"],
+        &["nor", "nob", "nno", "nb", "nn", "no"],
         ["Norueguês", "Norwegian", "挪威语", "ノルウェー語"],
     ),
     (
@@ -493,11 +509,16 @@ pub fn language_entry(code: &str) -> Option<(&'static [&'static str], [&'static 
         .map(|&(codes, names)| (codes, names))
 }
 
-/// Every name the table gives a language, lowercased.
-pub fn language_words() -> impl Iterator<Item = String> {
-    LANGUAGES
-        .iter()
-        .flat_map(|(_, names)| names.iter().map(|n| n.to_lowercase()))
+/// Every name the table gives a language, lowercased and cached once for O(1) lookup.
+pub fn language_words() -> &'static std::collections::HashSet<String> {
+    static WORDS: std::sync::OnceLock<std::collections::HashSet<String>> =
+        std::sync::OnceLock::new();
+    WORDS.get_or_init(|| {
+        LANGUAGES
+            .iter()
+            .flat_map(|(_, names)| names.iter().map(|n| n.to_lowercase()))
+            .collect()
+    })
 }
 
 /// The name of an ISO 639 language code in `lang`; `None` for "undetermined" and the like,
@@ -510,6 +531,83 @@ pub fn language_name(code: &str, lang: UiLang) -> Option<String> {
     Some(language_entry(&code).map_or(code.clone(), |(_, names)| names[lang as usize].to_owned()))
 }
 
+/// The desktop locale string: POSIX env vars first, then Windows user locale APIs.
+pub fn system_locale() -> Option<String> {
+    if let Some(value) = ["LC_ALL", "LC_MESSAGES", "LANG"]
+        .iter()
+        .filter_map(|name| std::env::var(name).ok())
+        .find(|value| !value.is_empty())
+    {
+        return Some(value);
+    }
+    #[cfg(windows)]
+    {
+        windows_user_locale()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Maps a Windows primary LANGID (`langid & 0x03FF`) to its ISO 639-1 code.
+#[cfg(any(windows, test))]
+fn langid_to_code(langid: u16) -> Option<&'static str> {
+    match langid & 0x03FF {
+        0x01 => Some("ar"),
+        0x04 => Some("zh"),
+        0x05 => Some("cs"),
+        0x06 => Some("da"),
+        0x07 => Some("de"),
+        0x08 => Some("el"),
+        0x09 => Some("en"),
+        0x0A => Some("es"),
+        0x0B => Some("fi"),
+        0x0C => Some("fr"),
+        0x0D => Some("he"),
+        0x0E => Some("hu"),
+        0x10 => Some("it"),
+        0x11 => Some("ja"),
+        0x12 => Some("ko"),
+        0x13 => Some("nl"),
+        0x14 => Some("no"),
+        0x15 => Some("pl"),
+        0x16 => Some("pt"),
+        0x18 => Some("ro"),
+        0x19 => Some("ru"),
+        0x1D => Some("sv"),
+        0x1E => Some("th"),
+        0x1F => Some("tr"),
+        0x21 => Some("id"),
+        0x22 => Some("uk"),
+        0x2A => Some("vi"),
+        0x39 => Some("hi"),
+        _ => None,
+    }
+}
+
+#[cfg(windows)]
+fn windows_user_locale() -> Option<String> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetUserDefaultLocaleName(lp_locale_name: *mut u16, cch_locale_name: i32) -> i32;
+        fn GetUserDefaultUILanguage() -> u16;
+    }
+    let mut buf = [0u16; 85];
+    // SAFETY: `buf` is a writable UTF-16 buffer of `buf.len()` code units.
+    let len = unsafe { GetUserDefaultLocaleName(buf.as_mut_ptr(), buf.len() as i32) };
+    if len > 1 {
+        let slice = &buf[..(len as usize - 1).min(buf.len())];
+        let name = String::from_utf16_lossy(slice);
+        if !name.is_empty() {
+            return Some(name);
+        }
+    }
+    // SAFETY: `GetUserDefaultUILanguage` takes no pointers and has no preconditions.
+    let langid = unsafe { GetUserDefaultUILanguage() };
+    langid_to_code(langid).map(str::to_owned)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -517,6 +615,7 @@ mod tests {
     #[test]
     fn locales_map_to_the_four_languages_and_anything_else_to_english() {
         assert_eq!(UiLang::from_locale("pt_BR.UTF-8"), UiLang::Pt);
+        assert_eq!(UiLang::from_locale("PT-BR"), UiLang::Pt);
         assert_eq!(UiLang::from_locale("ja_JP.UTF-8"), UiLang::Ja);
         assert_eq!(UiLang::from_locale("zh_CN.UTF-8"), UiLang::Zh);
         assert_eq!(UiLang::from_locale("zh-TW"), UiLang::Zh);
@@ -525,6 +624,13 @@ mod tests {
         assert_eq!(UiLang::from_locale("C"), UiLang::En);
         assert_eq!(UiLang::parse("ja"), Some(UiLang::Ja));
         assert_eq!(UiLang::parse("jp"), None);
+        assert_eq!(langid_to_code(0x0416), Some("pt"));
+        assert_eq!(langid_to_code(0x0804), Some("zh"));
+        assert_eq!(langid_to_code(0x0411), Some("ja"));
+        assert_eq!(langid_to_code(0x0409), Some("en"));
+        assert_eq!(Msg::Track.fill(UiLang::Zh, 2), "轨道 2");
+        assert!(UiLang::Zh.cjk_families().contains(&"Microsoft YaHei UI"));
+        assert!(UiLang::Ja.cjk_families().contains(&"Yu Gothic UI"));
     }
 
     #[test]

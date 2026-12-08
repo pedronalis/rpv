@@ -4,6 +4,7 @@ pub mod controls;
 pub mod display_shape;
 pub mod ed25519;
 mod ffmpeg;
+pub mod file_picker;
 pub mod grain_scan;
 pub mod hdr_output;
 pub mod image_quality;

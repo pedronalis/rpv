@@ -520,25 +520,24 @@ fn reference(input: &[char], amp: usize, annotation: bool) -> Option<(String, us
     if at == start {
         return None;
     }
-    let run: String = input[start..at].iter().collect();
-    let (name, decoded) = [
-        ("amp", '&'),
-        ("AMP", '&'),
-        ("lt", '<'),
-        ("LT", '<'),
-        ("gt", '>'),
-        ("GT", '>'),
-        ("nbsp", '\u{a0}'),
-        ("lrm", '\u{200e}'),
-        ("rlm", '\u{200f}'),
-    ]
-    .into_iter()
-    .find(|(name, _)| run.starts_with(name))?;
-    at = start + name.len();
-    if input.get(at) == Some(&';') {
-        at += 1;
+    if input.get(at) != Some(&';') {
+        return None;
     }
-    Some((decoded.to_string(), at))
+    let run: String = input[start..at].iter().collect();
+    let decoded = match run.as_str() {
+        "amp" | "AMP" => '&',
+        "lt" | "LT" => '<',
+        "gt" | "GT" => '>',
+        "nbsp" => '\u{a0}',
+        "lrm" => '\u{200e}',
+        "rlm" => '\u{200f}',
+        "quot" | "QUOT" => '"',
+        "apos" => '\'',
+        "mdash" => '\u{2014}',
+        "ndash" => '\u{2013}',
+        _ => return None,
+    };
+    Some((decoded.to_string(), at + 1))
 }
 
 /// HTML numeric character reference mapping for the C1 range.
@@ -634,10 +633,10 @@ mod tests {
     #[test]
     fn entities_and_numeric_references_decode() {
         assert_eq!(
-            text("&amp;&lt;&gt;&nbsp;&lrm;&rlm;&#233;&#x1F600;"),
-            "&<>\u{a0}\u{200e}\u{200f}é😀"
+            text("&amp;&lt;&gt;&nbsp;&lrm;&rlm;&quot;&apos;&mdash;&ndash;&#233;&#x1F600;"),
+            "&<>\u{a0}\u{200e}\u{200f}\"'—–é😀"
         );
-        assert_eq!(text("&unknown; &ampx"), "&unknown; &x");
+        assert_eq!(text("&unknown; &ampx &amp"), "&unknown; &ampx &amp");
         assert_eq!(text("&#0;"), "\u{fffd}");
     }
 

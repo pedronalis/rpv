@@ -174,8 +174,8 @@ pub enum NetOff {
     TooFewDraws,
     /// The picture with the network does not fit the memory budget.
     NoRoom,
-    /// Any other failure: its text.
-    Failed(String),
+    /// Any other failure: its typed UI reason (raw detail logged to `stderr`).
+    Failed(crate::stats::EngineReason),
 }
 
 /// Why [`decide`] chooses no network for `s`; none exactly when it chooses one.
@@ -317,10 +317,10 @@ pub enum FullOff {
     Hdr,
     /// A restoration network runs on this file (image quality wins).
     Restoration,
-    /// The paired plan was refused for this file: its `rife2x off` reason.
-    Refused(String),
+    /// The paired plan was refused for this file: its typed `rife2x off` reason.
+    Refused(crate::stats::EngineReason),
     /// The paired plan cannot be built: no models directory or no RIFE manifest.
-    Missing(String),
+    Missing(crate::stats::EngineReason),
     /// The file's restoration decision is not final yet, or the plan is being built.
     Preparing,
 }
@@ -333,8 +333,8 @@ pub fn full_off(
     hdr: bool,
     applied: Effective,
     beside: Beside,
-    refused: Option<&str>,
-    missing: Option<&str>,
+    refused: Option<crate::stats::EngineReason>,
+    missing: Option<crate::stats::EngineReason>,
 ) -> Option<FullOff> {
     use crate::interp::Mode;
     if setting != Mode::All || applied != Effective::Classic(Mode::Camera) {
@@ -345,9 +345,9 @@ pub fn full_off(
     } else if beside == Beside::Off {
         FullOff::Restoration
     } else if let Some(why) = refused {
-        FullOff::Refused(why.into())
+        FullOff::Refused(why)
     } else if let Some(why) = missing {
-        FullOff::Missing(why.into())
+        FullOff::Missing(why)
     } else {
         FullOff::Preparing
     })
@@ -1454,17 +1454,28 @@ mod tests {
             None
         );
         // Each reason, in the order the scope reads them.
+        use crate::stats::EngineReason;
         let hdr = Scope { hdr: true, ..s };
         assert_eq!(
-            off(&hdr, effective_mode(&hdr), Beside::Off, Some("x"), None),
+            off(
+                &hdr,
+                effective_mode(&hdr),
+                Beside::Off,
+                Some(EngineReason::Failed),
+                None
+            ),
             Some(FullOff::Hdr)
         );
-        let net = "a restoration network runs on this file";
         assert_eq!(
-            off(&s, camera, Beside::Off, Some(net), None),
+            off(
+                &s,
+                camera,
+                Beside::Off,
+                Some(EngineReason::BesideRestoration),
+                None
+            ),
             Some(FullOff::Restoration)
         );
-        let late = "it could not keep up with the frames";
         let refused = Scope {
             paired: PairedPlan::Refused,
             ..s
@@ -1474,15 +1485,14 @@ mod tests {
                 &refused,
                 effective_mode(&refused),
                 Beside::Go,
-                Some(late),
+                Some(EngineReason::CouldNotKeepUp),
                 None
             ),
-            Some(FullOff::Refused(late.into()))
+            Some(FullOff::Refused(EngineReason::CouldNotKeepUp))
         );
-        let missing = "no rife426.json in /x";
         assert_eq!(
-            off(&s, camera, Beside::Go, None, Some(missing)),
-            Some(FullOff::Missing(missing.into()))
+            off(&s, camera, Beside::Go, None, Some(EngineReason::ModelMissing)),
+            Some(FullOff::Missing(EngineReason::ModelMissing))
         );
         assert_eq!(
             off(&s, camera, Beside::Wait, None, None),

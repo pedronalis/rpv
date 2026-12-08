@@ -339,7 +339,7 @@ pub(super) struct Decoder {
     subtitle_decoder: Option<(u32, crate::subtitle_decode::SubtitleDecoder)>,
     subtitle_source: Option<std::path::PathBuf>,
     subtitle_reader: Option<crate::subtitle_decode::SubtitleReader>,
-    sidecar: Vec<crate::subtitle::Cue>,
+    sidecar: Option<crate::subtitle::SidecarTrack>,
     pub audio: crate::audio::Audio,
     pub audio_decoder: Option<AudioDecoder>,
     pub audio_index: Option<u32>,
@@ -374,12 +374,15 @@ impl Decoder {
             .transpose()?;
         let still = info.is_none().then(|| Still::of(demux.as_ref()));
         let audio_index = crate::tracks::choose(demux.streams(), StreamKind::Audio, &prefs.audio);
-        let subtitle_index =
-            crate::tracks::choose(demux.streams(), StreamKind::Subtitle, &prefs.subtitle);
         let audio_info = demux
             .streams()
             .iter()
             .find(|s| Some(s.index) == audio_index);
+        let subtitle_index = crate::tracks::choose_subtitle(
+            demux.streams(),
+            &prefs.subtitle,
+            audio_info.and_then(|s| s.language.as_deref()),
+        );
         let audio_decoder = audio_info
             .map(|info| AudioDecoder::from_demux(info, demux.as_ref(), true))
             .transpose()?;
@@ -394,14 +397,7 @@ impl Decoder {
                 || std::env::var_os("RPV_TEST_AUDIO_CLOCK").is_some(),
         );
         // A sidecar that cannot be read never stops the video from opening.
-        let sidecar = match std::fs::read(path.with_extension("srt")) {
-            Ok(bytes) => crate::subtitle::parse_srt(&crate::subtitle::decode_text(bytes)).cues,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
-            Err(e) => {
-                eprintln!("rpv: sidecar subtitle ignored: {e}");
-                vec![]
-            }
-        };
+        let sidecar = crate::subtitle::discover_sidecar(path);
         Ok(Self {
             discard_audio_before: None,
             subtitle_cues: vec![],

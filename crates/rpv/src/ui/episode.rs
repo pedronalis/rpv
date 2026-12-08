@@ -79,20 +79,20 @@ fn dotted_film(core: &str) -> Option<Episode> {
     })
 }
 
-/// Drops release-group and quality tags: leading and trailing `[...]` and `(...)` groups.
+/// Drops release-group and quality tags: leading and trailing balanced `[...]` and `(...)` groups.
 fn strip_tags(mut s: &str) -> &str {
     loop {
         let t = s.trim();
         let pairs = [('[', ']'), ('(', ')')];
-        if let Some(&(_, close)) = pairs.iter().find(|(open, _)| t.starts_with(*open))
-            && let Some(end) = t.find(close)
-            && end + 1 < t.len()
+        if let Some(&(open, close)) = pairs.iter().find(|(open, _)| t.starts_with(*open))
+            && let Some(end) = matching_close(t, open, close)
+            && end + close.len_utf8() < t.len()
         {
-            s = &t[end + 1..];
+            s = &t[end + close.len_utf8()..];
             continue;
         }
-        if let Some(&(open, _)) = pairs.iter().find(|(_, close)| t.ends_with(*close))
-            && let Some(start) = t.rfind(open)
+        if let Some(&(open, close)) = pairs.iter().find(|(_, close)| t.ends_with(*close))
+            && let Some(start) = matching_open(t, open, close)
             && start > 0
         {
             s = &t[..start];
@@ -100,6 +100,36 @@ fn strip_tags(mut s: &str) -> &str {
         }
         return t;
     }
+}
+
+fn matching_close(s: &str, open: char, close: char) -> Option<usize> {
+    let mut depth = 0usize;
+    for (idx, c) in s.char_indices() {
+        if c == open {
+            depth += 1;
+        } else if c == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some(idx);
+            }
+        }
+    }
+    None
+}
+
+fn matching_open(s: &str, open: char, close: char) -> Option<usize> {
+    let mut depth = 0usize;
+    for (idx, c) in s.char_indices().rev() {
+        if c == close {
+            depth += 1;
+        } else if c == open {
+            depth -= 1;
+            if depth == 0 {
+                return Some(idx);
+            }
+        }
+    }
+    None
 }
 
 /// An episode number: one to four digits, optionally followed by a version (`18v2`).
@@ -123,7 +153,7 @@ fn title(parts: &[&str]) -> Option<String> {
     (!title.trim().is_empty()).then(|| title.trim().to_owned())
 }
 
-/// "Nome S01E18", "Nome.S01E18.Título.1080p", "Nome S01E18 - Título".
+/// "Nome S01E18", "Nome S01E18v2", "Nome.S01E18.Título.1080p", "Nome S01E18 - Título".
 fn season_episode(core: &str) -> Option<Episode> {
     let bytes = core.as_bytes();
     for at in 0..bytes.len() {
@@ -144,7 +174,15 @@ fn season_episode(core: &str) -> Option<Episode> {
         if count == 0 || count > 4 {
             continue;
         }
-        let end = e + 1 + count;
+        let num_end = e + 1 + count;
+        let mut end = num_end;
+        // Optional version tag such as `S01E18v2`.
+        if end < bytes.len() && bytes[end].eq_ignore_ascii_case(&b'v') {
+            let ver = digits(bytes, end + 1);
+            if ver > 0 {
+                end += 1 + ver;
+            }
+        }
         if end < bytes.len() && bytes[end].is_ascii_alphanumeric() {
             continue;
         }
@@ -158,14 +196,104 @@ fn season_episode(core: &str) -> Option<Episode> {
         let titulo = rest
             .strip_prefix("- ")
             .map(|t| t.trim().to_owned())
-            .filter(|t| !t.is_empty());
+            .filter(|t| !t.is_empty())
+            .or_else(|| dotted_episode_title(&core[end..]));
         return Some(Episode {
             serie: (!serie.is_empty()).then_some(serie),
-            numero: core[e + 1..end].parse().ok(),
+            numero: core[e + 1..num_end].parse().ok(),
             titulo,
         });
     }
     None
+}
+
+/// Extracts a dotted episode title after `S01E18` (e.g. `.Back.Burners.1080p` -> `"Back Burners"`),
+/// stopping before technical release tokens.
+fn dotted_episode_title(rest: &str) -> Option<String> {
+    let rest = rest.strip_prefix('.')?;
+    let mut words = Vec::new();
+    for tok in rest.split('.') {
+        if tok.is_empty() || is_release_token(tok) {
+            break;
+        }
+        words.push(tok);
+    }
+    (!words.is_empty()).then(|| words.join(" "))
+}
+
+fn is_release_token(tok: &str) -> bool {
+    let lower = tok.to_ascii_lowercase();
+    let head = lower.split('-').next().unwrap_or(&lower);
+    if matches!(
+        head,
+        "2160p"
+            | "1080p"
+            | "720p"
+            | "576p"
+            | "480p"
+            | "4k"
+            | "uhd"
+            | "bluray"
+            | "blu"
+            | "bdrip"
+            | "brrip"
+            | "web"
+            | "webrip"
+            | "webdl"
+            | "hdtv"
+            | "dvdrip"
+            | "remux"
+            | "x264"
+            | "x265"
+            | "h264"
+            | "h265"
+            | "hevc"
+            | "avc"
+            | "av1"
+            | "vp9"
+            | "10bit"
+            | "8bit"
+            | "hdr"
+            | "hdr10"
+            | "dv"
+            | "dovi"
+            | "aac"
+            | "ac3"
+            | "eac3"
+            | "ddp"
+            | "ddp5"
+            | "dd5"
+            | "dts"
+            | "truehd"
+            | "atmos"
+            | "flac"
+            | "opus"
+            | "repack"
+            | "proper"
+            | "dual"
+            | "multi"
+            | "uncut"
+            | "extended"
+            | "internal"
+            | "amzn"
+            | "nf"
+            | "dsnp"
+            | "cr"
+            | "atvp"
+            | "hmax"
+    ) {
+        return true;
+    }
+    // Resolution-like `1920x1080`, `24fps`, `ddp5`, etc.
+    if let Some((a, b)) = lower.split_once('x')
+        && !a.is_empty()
+        && !b.is_empty()
+        && a.bytes().all(|c| c.is_ascii_digit())
+        && b.bytes().all(|c| c.is_ascii_digit())
+    {
+        return true;
+    }
+    false
 }
 
 fn digits(bytes: &[u8], from: usize) -> usize {
@@ -185,6 +313,12 @@ pub fn of_path(path: &Path) -> Episode {
     if episode.serie.is_some() {
         return episode;
     }
+    if episode.numero.is_some() {
+        return Episode {
+            serie: folder_series(path),
+            ..episode
+        };
+    }
     let stem = Path::new(&name)
         .file_stem()
         .map_or(name.clone(), |s| s.to_string_lossy().into_owned());
@@ -195,21 +329,43 @@ pub fn of_path(path: &Path) -> Episode {
             numero: Some(numero),
             titulo: title(&parts[1..]),
         },
+        Some(numero) => match folder_series(path) {
+            Some(serie) => Episode {
+                serie: Some(serie),
+                numero: Some(numero),
+                titulo: None,
+            },
+            None => episode,
+        },
         _ => episode,
     }
 }
 
 /// The series a folder names: "Black Clover [WEBRip 1080p]" is "Black Clover"; "S1",
-/// "Season 2" and "Temporada 3" give their parent's name.
+/// "Season 2", "Season_02", "Temporada 3", "Cour 1", "Part 2" give their parent's name.
 fn folder_series(path: &Path) -> Option<String> {
     for folder in path.ancestors().skip(1) {
         let name = folder.file_name()?.to_string_lossy();
         let name = strip_tags(&name);
         let lower = name.to_lowercase();
-        let season = ["s", "season ", "temporada "].iter().any(|prefix| {
-            lower
-                .strip_prefix(prefix)
-                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        let season = [
+            "season",
+            "temporada",
+            "temp",
+            "cour",
+            "parte",
+            "part",
+            "disc",
+            "cd",
+            "s",
+            "t",
+        ]
+        .iter()
+        .any(|prefix| {
+            lower.strip_prefix(prefix).is_some_and(|rest| {
+                let n = rest.trim_start_matches([' ', '.', '_', '-']);
+                !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
+            })
         });
         if !season && !name.is_empty() {
             return Some(name.to_owned());
@@ -261,13 +417,26 @@ mod tests {
             ep("Nome", 18, None)
         );
         assert_eq!(parse("Nome S01E18.mkv"), ep("Nome", 18, None));
+        assert_eq!(parse("Nome S01E18v2.mkv"), ep("Nome", 18, None));
+        assert_eq!(
+            parse("[Group [2024]] Nome S01E18v2 - Final [1080p].mkv"),
+            ep("Nome", 18, Some("Final"))
+        );
         assert_eq!(
             parse("The.Wire.S03E07.Back.Burners.1080p.mkv"),
-            ep("The Wire", 7, None)
+            ep("The Wire", 7, Some("Back Burners"))
         );
         assert_eq!(
             parse("Nome s02e05 - O Retorno.mkv"),
             ep("Nome", 5, Some("O Retorno"))
+        );
+        assert_eq!(
+            of_path(Path::new("/m/Séries/Frieren/Season_02/05.mkv")),
+            ep("Frieren", 5, None)
+        );
+        assert_eq!(
+            of_path(Path::new("/m/Séries/Frieren/Cour 2/S01E15.mkv")),
+            ep("Frieren", 15, None)
         );
     }
 

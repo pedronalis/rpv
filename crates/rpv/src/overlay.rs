@@ -5,6 +5,8 @@ use rpv_core::Attachment;
 pub struct Overlay {
     pub words: Vec<u32>,
     pub hits: Vec<crate::ui::HitRect>,
+    /// Target surface `(width, height)` this overlay was packed for.
+    pub size: (u32, u32),
 }
 
 /// The interface of one overlay request.
@@ -86,6 +88,7 @@ impl TextRenderer {
             return Ok(Overlay {
                 words: words.unwrap_or_else(|| vec![1024, 0]),
                 hits: Vec::new(),
+                size: (width, height),
             });
         };
         let fonts = self
@@ -96,12 +99,15 @@ impl TextRenderer {
             Some(below) => crate::ui::draw::merge(&below, &interface)?,
             None => interface,
         };
-        Ok(Overlay { words, hits })
+        Ok(Overlay {
+            words,
+            hits,
+            size: (width, height),
+        })
     }
 }
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -109,8 +115,193 @@ use std::{
     },
     thread,
 };
+
+/// Visual-relevant projection of [`UiFrame`] used for structural `Eq` comparison without
+/// formatting `UiData` into a heap `String` on every refresh.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UiStateKey {
+    pub hover: Option<(f32, f32)>,
+    pub panel: crate::ui::Panel,
+    pub section: u8,
+    pub scroll: f32,
+    pub looks: crate::ui::LooksPage,
+    pub font_scroll: f32,
+    pub font_query: String,
+    pub font_preedit: String,
+    pub name_edit: Option<crate::ui::data::NameEdit>,
+    pub notice: Option<crate::ui::Notice>,
+    pub visible: bool,
+    pub update_dismissed: bool,
+    pub update_toast_live: bool,
+    pub data: crate::ui::UiData,
+}
+
+impl UiStateKey {
+    pub fn from_frame(f: &UiFrame) -> Self {
+        Self {
+            hover: f.state.hover,
+            panel: f.state.panel,
+            section: f.state.section,
+            scroll: f.state.scroll,
+            looks: f.state.looks,
+            font_scroll: f.state.font_scroll,
+            font_query: f.state.font_query.clone(),
+            font_preedit: f.state.font_preedit.clone(),
+            name_edit: f.state.name_edit.clone(),
+            notice: f.state.notice.map(|n| n.0),
+            visible: f.state.visible_until.is_some(),
+            update_dismissed: f.state.update_dismissed,
+            update_toast_live: f.state.update_toast_until.is_some(),
+            data: f.data.clone(),
+        }
+    }
+
+    pub fn matches_frame(&self, f: &UiFrame) -> bool {
+        self.hover == f.state.hover
+            && self.panel == f.state.panel
+            && self.section == f.state.section
+            && self.scroll == f.state.scroll
+            && self.looks == f.state.looks
+            && self.font_scroll == f.state.font_scroll
+            && self.font_query == f.state.font_query
+            && self.font_preedit == f.state.font_preedit
+            && self.name_edit == f.state.name_edit
+            && self.notice == f.state.notice.map(|n| n.0)
+            && self.visible == f.state.visible_until.is_some()
+            && self.update_dismissed == f.state.update_dismissed
+            && self.update_toast_live == f.state.update_toast_until.is_some()
+            && self.data == f.data
+    }
+}
+
+/// Structural cache/equality key for overlays; avoids per-frame `format!("{:?}", UiData)`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum OverlayKey {
+    #[default]
+    Empty,
+    Label(String),
+    UiTest {
+        width: u32,
+        height: u32,
+        screen: crate::ui::Screen,
+    },
+    Playback {
+        width: u32,
+        height: u32,
+        placement: Placement,
+        text: String,
+        ui: Option<Box<UiStateKey>>,
+    },
+    Home {
+        width: u32,
+        height: u32,
+        fullscreen: bool,
+        maximized: bool,
+        ui: Box<UiStateKey>,
+    },
+}
+
+impl OverlayKey {
+    pub fn playback(
+        width: u32,
+        height: u32,
+        placement: Placement,
+        text: &str,
+        ui: Option<&UiFrame>,
+    ) -> Self {
+        Self::Playback {
+            width,
+            height,
+            placement,
+            text: text.to_owned(),
+            ui: ui.map(|f| Box::new(UiStateKey::from_frame(f))),
+        }
+    }
+
+    pub fn home(
+        width: u32,
+        height: u32,
+        fullscreen: bool,
+        maximized: bool,
+        ui: &UiFrame,
+    ) -> Self {
+        Self::Home {
+            width,
+            height,
+            fullscreen,
+            maximized,
+            ui: Box::new(UiStateKey::from_frame(ui)),
+        }
+    }
+
+    pub fn matches_ui_test(&self, width: u32, height: u32, screen: crate::ui::Screen) -> bool {
+        matches!(
+            self,
+            Self::UiTest {
+                width: w,
+                height: h,
+                screen: s,
+            } if *w == width && *h == height && *s == screen
+        )
+    }
+
+    /// Allocation-free check against the current playback frame's overlay inputs.
+    pub fn matches_playback(
+        &self,
+        width: u32,
+        height: u32,
+        placement: Placement,
+        text: &str,
+        ui: Option<&UiFrame>,
+    ) -> bool {
+        matches!(
+            self,
+            Self::Playback {
+                width: w,
+                height: h,
+                placement: p,
+                text: t,
+                ui: u,
+            } if *w == width
+                && *h == height
+                && *p == placement
+                && t == text
+                && match (u.as_deref(), ui) {
+                    (None, None) => true,
+                    (Some(k), Some(f)) => k.matches_frame(f),
+                    _ => false,
+                }
+        )
+    }
+
+    /// Allocation-free check against the current start-screen overlay inputs.
+    pub fn matches_home(
+        &self,
+        width: u32,
+        height: u32,
+        fullscreen: bool,
+        maximized: bool,
+        ui: &UiFrame,
+    ) -> bool {
+        matches!(
+            self,
+            Self::Home {
+                width: w,
+                height: h,
+                fullscreen: fs,
+                maximized: mx,
+                ui: k,
+            } if *w == width
+                && *h == height
+                && *fs == fullscreen
+                && *mx == maximized
+                && k.matches_frame(ui)
+        )
+    }
+}
+
 struct Job {
-    key: String,
+    key: OverlayKey,
     text: String,
     width: u32,
     height: u32,
@@ -118,7 +309,7 @@ struct Job {
     ui: Option<Box<UiFrame>>,
     placement: Placement,
 }
-type Reply = (String, Result<Arc<Overlay>, String>);
+type Reply = (OverlayKey, Result<Arc<Overlay>, String>);
 
 /// Overlay packs done by the worker: how many and the time they took, for `--log-timing`.
 #[derive(Default)]
@@ -151,8 +342,8 @@ pub struct OverlayThread {
     jobs: Option<mpsc::SyncSender<Job>>,
     replies: mpsc::Receiver<Reply>,
     thread: Option<thread::JoinHandle<()>>,
-    cache: BTreeMap<String, Result<Arc<Overlay>, String>>,
-    in_flight: BTreeSet<String>,
+    cache: Vec<(OverlayKey, Result<Arc<Overlay>, String>)>,
+    in_flight: Vec<OverlayKey>,
     /// Where the next requests set plain-text subtitles; the request key must name it.
     pub placement: Placement,
     pub times: Arc<PackTimes>,
@@ -187,12 +378,55 @@ impl OverlayThread {
             jobs: Some(jobs),
             replies,
             thread: Some(thread),
-            cache: BTreeMap::new(),
-            in_flight: BTreeSet::new(),
+            cache: Vec::with_capacity(4),
+            in_flight: Vec::with_capacity(2),
             placement: Placement::default(),
             times,
         }
     }
+
+    pub fn request_key(
+        &mut self,
+        key: &OverlayKey,
+        text: &str,
+        width: u32,
+        height: u32,
+        video_height: u32,
+        ui: Option<&UiFrame>,
+    ) -> Option<Result<Arc<Overlay>, String>> {
+        while let Ok((done_key, result)) = self.replies.try_recv() {
+            if let Some(pos) = self.in_flight.iter().position(|k| k == &done_key) {
+                self.in_flight.swap_remove(pos);
+            }
+            if let Some(slot) = self.cache.iter_mut().find(|(k, _)| k == &done_key) {
+                slot.1 = result;
+            } else {
+                if self.cache.len() >= 4 {
+                    let _ = self.cache.remove(0);
+                }
+                self.cache.push((done_key, result));
+            }
+        }
+        if let Some((_, result)) = self.cache.iter().find(|(k, _)| k == key) {
+            return Some(result.clone());
+        }
+        if !self.in_flight.iter().any(|k| k == key) {
+            let job = Job {
+                key: key.clone(),
+                text: text.into(),
+                width,
+                height,
+                video_height,
+                ui: ui.map(|u| Box::new(u.clone())),
+                placement: self.placement,
+            };
+            if self.jobs.as_ref().unwrap().try_send(job).is_ok() {
+                self.in_flight.push(key.clone());
+            }
+        }
+        None
+    }
+
     pub fn request(
         &mut self,
         key: &str,
@@ -202,34 +436,14 @@ impl OverlayThread {
         video_height: u32,
         ui: Option<&UiFrame>,
     ) -> Option<Result<Arc<Overlay>, String>> {
-        while let Ok((key, result)) = self.replies.try_recv() {
-            self.in_flight.remove(&key);
-            self.cache.insert(key.clone(), result);
-            if self.cache.len() > 4 {
-                let victim = self.cache.keys().find(|k| k.as_str() != key).cloned();
-                if let Some(victim) = victim {
-                    self.cache.remove(&victim);
-                }
-            }
-        }
-        if let Some(result) = self.cache.get(key) {
-            return Some(result.clone());
-        }
-        if !self.in_flight.contains(key) {
-            let job = Job {
-                key: key.into(),
-                text: text.into(),
-                width,
-                height,
-                video_height,
-                ui: ui.map(|u| Box::new(u.clone())),
-                placement: self.placement,
-            };
-            if self.jobs.as_ref().unwrap().try_send(job).is_ok() {
-                self.in_flight.insert(key.into());
-            }
-        }
-        None
+        self.request_key(
+            &OverlayKey::Label(key.to_owned()),
+            text,
+            width,
+            height,
+            video_height,
+            ui,
+        )
     }
 }
 impl Drop for OverlayThread {
@@ -364,5 +578,33 @@ mod interface_tests {
                 .any(|h| h.action == crate::ui::Action::Seek)
         );
         assert_eq!(both.words[1], alone.words[1] + caption.words[1]);
+    }
+
+    #[test]
+    fn steady_165hz_overlay_key_performs_zero_rebuilds() {
+        let (state, data, _) = crate::ui::Screen::Pausa.fixture((1280, 720)).unwrap();
+        let ui = UiFrame { state, data };
+        let placement = Placement::default();
+        let mut worker = OverlayThread::new(&[], None);
+        let started = std::time::Instant::now();
+        let current_key = loop {
+            let key = OverlayKey::playback(1280, 720, placement, "Legenda", Some(&ui));
+            if let Some(res) = worker.request_key(&key, "Legenda", 1280, 720, 720, Some(&ui)) {
+                assert!(res.is_ok());
+                break key;
+            }
+            assert!(started.elapsed() < std::time::Duration::from_secs(10));
+            thread::yield_now();
+        };
+        assert_eq!(worker.times.read().0, 1);
+        // 165 steady refreshes at 165 Hz must perform zero overlay rebuilds.
+        let mut rebuilds = 0u64;
+        for _ in 0..165 {
+            if !current_key.matches_playback(1280, 720, placement, "Legenda", Some(&ui)) {
+                rebuilds += 1;
+            }
+        }
+        assert_eq!(rebuilds, 0);
+        assert_eq!(worker.times.read().0, 1);
     }
 }

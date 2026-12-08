@@ -187,7 +187,7 @@ fn malformed_cues_and_tags_do_not_stop_the_file() {
     );
     assert_eq!(document.cues.len(), 2);
     assert_eq!(document.cues[0].plain_text(), "unclosed text");
-    assert_eq!(document.cues[1].plain_text(), "&nope; &x &#xZZ;");
+    assert_eq!(document.cues[1].plain_text(), "&nope; &ampx &#xZZ;");
 }
 
 #[test]

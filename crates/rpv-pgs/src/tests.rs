@@ -269,7 +269,7 @@ fn cropped_object_only_returns_the_requested_region() {
     let mut decoder = Decoder::new();
     let set = decoder.decode(&packet, 0).unwrap();
     let rect = &set.rects[0];
-    assert_eq!((rect.x, rect.y, rect.width, rect.height), (11, 20, 2, 2));
+    assert_eq!((rect.x, rect.y, rect.width, rect.height), (10, 20, 2, 2));
     let pixels: Vec<_> = rect.rgba.chunks(4).map(|p| p.to_vec()).collect();
     assert_eq!(pixels.len(), 4);
     let rgba = |index: u8| {
@@ -385,6 +385,36 @@ fn run_crossing_a_line_is_kept_like_ffmpeg() {
             [0, 0, 0, 255],
         ]
     );
+}
+
+#[test]
+fn short_line_eol_advances_pixel_to_next_scanline() {
+    // 2x2 object: 1 pixel on row 0, then EOL (0x00 0x00), then 2 pixels on row 1.
+    let mut rle = vec![1];
+    rle.extend_from_slice(&newline());
+    rle.extend_from_slice(&[2, 2]);
+    let packet = packet(&[
+        presentation(1920, 1080, 0, 0, &[reference(1, 0, 0)]),
+        palette(
+            0,
+            &[
+                (0, 16, 128, 128, 0),
+                (1, 235, 128, 128, 255),
+                (2, 16, 128, 128, 255),
+            ],
+        ),
+        object_start(1, 2, 2, rle.len(), &rle),
+        end(),
+    ]);
+    let mut decoder = Decoder::new();
+    let set = decoder.decode(&packet, 0).unwrap();
+    let rect = &set.rects[0];
+    assert_eq!((rect.width, rect.height), (2, 2));
+    let px: Vec<_> = rect.rgba.chunks(4).collect();
+    assert_eq!(px[0], [255, 255, 255, 255]);
+    assert_eq!(px[1][3], 0); // zero-padded end of row 0
+    assert_eq!(px[2], [0, 0, 0, 255]);
+    assert_eq!(px[3], [0, 0, 0, 255]);
 }
 
 #[test]

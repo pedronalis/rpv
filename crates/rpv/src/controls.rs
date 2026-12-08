@@ -310,6 +310,16 @@ pub fn dropped(paths: &[PathBuf]) -> Option<PathBuf> {
             .find_map(|f| playable_in(f).ok()?.into_iter().next())
     })
 }
+/// Like [`dropped`], but also accepts an external subtitle file (`.ass`/`.ssa`/`.srt`/`.vtt`/`.idx`)
+/// so dragging a subtitle onto an active video loads it without closing playback.
+pub fn dropped_any(paths: &[PathBuf]) -> Option<PathBuf> {
+    dropped(paths).or_else(|| {
+        paths
+            .iter()
+            .find(|p| p.is_file() && crate::subtitle::is_subtitle_path(p))
+            .cloned()
+    })
+}
 #[derive(Clone, Debug)]
 pub struct Position {
     pub path: PathBuf,

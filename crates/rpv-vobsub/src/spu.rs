@@ -167,7 +167,7 @@ impl Decoder {
                 self.palette = parse_palette(rest);
                 self.has_palette = true;
             } else if let Some(rest) = line.strip_prefix("size:")
-                && let Some((width, height)) = rest.trim().split_once('x')
+                && let Some((width, height)) = rest.trim().split_once(['x', 'X'])
                 && let (Ok(width), Ok(height)) = (width.trim().parse(), height.trim().parse())
             {
                 self.width = width;
@@ -290,6 +290,17 @@ impl Decoder {
                         }
                         at += 256;
                     }
+                    0x07 => {
+                        // CHG_COLCON: 2-byte big-endian parameter area length (includes those 2 bytes).
+                        let Some(param_len) = read_be16(buf, at) else {
+                            break;
+                        };
+                        let param_len = usize::from(param_len);
+                        if param_len < 2 || at + param_len > buf.len() {
+                            break;
+                        }
+                        at += param_len;
+                    }
                     // 0xff ends the command list; unknown commands end it too.
                     0xff => break,
                     _ => break,
@@ -325,6 +336,10 @@ impl Decoder {
                         return Parsed::Failed;
                     };
                     rect = Some(raw);
+                    if self.width == 0 || self.height == 0 {
+                        self.width = 720;
+                        self.height = if y2 >= 480 { 576 } else { 480 };
+                    }
                 }
             }
 
