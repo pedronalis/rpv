@@ -244,11 +244,18 @@ impl Drop for SubtitleWorker {
         self.thread.take();
     }
 }
-/// `frame` moved up so nothing in it reaches below row `limit`.
-pub fn lift_above(frame: Frame, limit: i32) -> Frame {
+/// Lifts bottom-half subtitle images so none reaches below row `limit`, while leaving top-half
+/// signs pinned in place so they are never pushed off the top of the screen.
+pub fn lift_above(frame: Frame, limit: i32, screen_height: i32) -> Frame {
+    let half = screen_height / 2;
+    let is_bottom = |i: &Image| {
+        let bottom = i.y + i.display[1] as i32;
+        bottom > limit || i.y + (i.display[1] as i32) / 2 >= half
+    };
     let bottom = frame
         .images
         .iter()
+        .filter(|i| is_bottom(i))
         .map(|i| i.y + i.display[1] as i32)
         .max()
         .unwrap_or(limit);
@@ -261,9 +268,15 @@ pub fn lift_above(frame: Frame, limit: i32) -> Frame {
             frame
                 .images
                 .iter()
-                .map(|i| Image {
-                    y: i.y - up,
-                    ..i.clone()
+                .map(|i| {
+                    if is_bottom(i) {
+                        Image {
+                            y: (i.y - up).max(0),
+                            ..i.clone()
+                        }
+                    } else {
+                        i.clone()
+                    }
                 })
                 .collect(),
         ),
@@ -778,5 +791,26 @@ mod packing_tests {
         invalid.prepare(&Frame::default());
         assert!(invalid.images.is_empty());
         assert_eq!(invalid.packed.as_ref().unwrap().dropped, 1);
+    }
+
+    #[test]
+    fn lift_above_moves_bottom_dialogue_and_keeps_top_signs_pinned() {
+        let mut top_sign = image(&[255], 1, Format::R8);
+        top_sign.y = 40;
+        top_sign.display = [200, 40];
+        let mut bottom_line = image(&[255], 1, Format::R8);
+        bottom_line.y = 980;
+        bottom_line.display = [400, 60];
+        let frame = Frame {
+            images: Arc::new(vec![top_sign, bottom_line]),
+            ..Default::default()
+        };
+        let lifted = lift_above(frame, 920, 1080);
+        assert_eq!(lifted.images[0].y, 40, "top sign must stay pinned");
+        assert_eq!(
+            lifted.images[1].y + lifted.images[1].display[1] as i32,
+            920,
+            "bottom dialogue lifts above the bar"
+        );
     }
 }

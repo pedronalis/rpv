@@ -612,7 +612,7 @@ pub fn layout(
         }
         Panel::None => {}
     }
-    if !panel
+    if state.panel == Panel::None
         && data.next.is_none()
         && (shown
             || state.update_toast_until.is_some()
@@ -1822,14 +1822,15 @@ fn quick_notice(p: &mut Page, notice: Notice, data: &UiData, measure: &mut Measu
     let setting = match notice {
         Notice::NotSaved => Some(Msg::NotSaved.text(p.lang)),
         Notice::NotApplied => Some(Msg::NotApplied.text(p.lang)),
+        Notice::CannotOpen => Some(Msg::CannotOpen.text(p.lang)),
         _ => None,
     };
     if let Some(text) = setting {
-        // It comes from the settings panel, whose veil already sets the picture back: one
-        // line at the right edge between the panel and the time; the panel ends above it.
+        // One line at the right edge between the panel and the time, clamped to screen width.
         let (style, baseline) = setting_notice_line(p);
-        let x = w - p.v(EDGE) - measure(&style, text, 0.0);
-        p.text(style, text, x, baseline, 0.0);
+        let text = fit(text, &style, (w - 2.0 * p.v(EDGE)).max(0.0), measure);
+        let x = w - p.v(EDGE) - measure(&style, &text, 0.0);
+        p.text(style, &text, x, baseline, 0.0);
         return;
     }
     // `.vig.r`: 800 x 900 at the right edge, darkest at the edge, faded at top and bottom.
@@ -1856,7 +1857,7 @@ fn quick_notice(p: &mut Page, notice: Notice, data: &UiData, measure: &mut Measu
                 0.0,
             );
         }
-        Notice::NotSaved | Notice::NotApplied => {}
+        Notice::NotSaved | Notice::NotApplied | Notice::CannotOpen => {}
         Notice::Audio | Notice::Subtitle | Notice::Interp(_) | Notice::DolbyVisionProfile5 => {
             let (label, name, detail) = match notice {
                 Notice::DolbyVisionProfile5 => (
@@ -2168,8 +2169,21 @@ fn tracks_compact(
         action: Action::Inside,
     });
     let hover = state.hover;
+    let fade = p.f(48.0, 28.0);
+    let room = bottom - list_top;
     for &(head, items, audio) in columns {
-        let scrolls = p.v(PITCH) * items.len() as f32 > bottom - list_top + 0.5;
+        let total_h = p.v(PITCH) * items.len() as f32;
+        let scrolls = total_h > room + 0.5;
+        let max_scroll = if scrolls {
+            (total_h - room + fade).ceil()
+        } else {
+            0.0
+        };
+        let dy = if scrolls {
+            state.scroll.clamp(0.0, max_scroll).round()
+        } else {
+            0.0
+        };
         let style = p.style(HEAD, 400.0, white(DIM)).italic();
         let x = left + p.v(2.0);
         let baseline = top + p.v(baseline_in(0.0, HEAD, HEAD));
@@ -2184,7 +2198,7 @@ fn tracks_compact(
             let plain = p.style(HEAD, 400.0, white(DIM));
             p.text(plain, &format!(" · {count}"), x + width, baseline, 0.0);
         }
-        let mut rows = super::panels::Rows::new(p, list_top, bottom);
+        let mut rows = super::panels::Rows::new_scrolled(p, list_top, bottom, dy);
         let mut y = list_top;
         for item in items.iter() {
             let action = pick(item, audio);
@@ -2192,9 +2206,10 @@ fn tracks_compact(
                 rect: p.rect(left - p.v(60.0), y, left + column, y + p.v(PITCH)),
                 action: action.unwrap_or(Action::Inside),
             };
-            // The mouse meets the row where scrolling moved it.
-            let dy = if scrolls { state.scroll.round() } else { 0.0 };
-            let hovered = hover.is_some_and(|(hx, hy)| area.contains(hx, hy + dy));
+            // The mouse meets the row where scrolling moved it, only inside the visible viewport.
+            let hovered = hover.is_some_and(|(hx, hy)| {
+                hy >= list_top && hy <= bottom && area.contains(hx, hy + dy)
+            });
             let (name_alpha, detail_alpha) = entry_alphas(item.active, hovered);
             let name_top = y + p.v((PITCH - NAME) / 2.0);
             if item.active {
@@ -3962,6 +3977,31 @@ mod tests {
             let found: Vec<&str> = t.iter().map(|(s, ..)| s.as_str()).collect();
             assert!(found.contains(&"第"), "{lang:?} missing 第 in {found:?}");
             assert!(found.contains(&"19"), "{lang:?} missing 19 in {found:?}");
+        }
+    }
+
+    #[test]
+    fn update_toast_hides_under_info_panel_and_cannot_open_fits_narrow_screens() {
+        let mut state = shown();
+        state.panel = Panel::Info;
+        state.update_toast_until =
+            Some(std::time::Instant::now() + std::time::Duration::from_secs(10));
+        let mut d = crate::ui::Screen::Info.fixture((1280, 720)).unwrap().1;
+        d.version = Some("2026.12.2".into());
+        d.update = UpdateUi::Available("2026.12.9".into());
+        let (_, hits) = layout(&state, &d, (1280, 720), &mut fixed);
+        assert!(
+            !hits
+                .iter()
+                .any(|h| matches!(h.action, Action::UpdateApply | Action::UpdateDismiss)),
+            "update_toast must not overlap Panel::Info"
+        );
+
+        let mut notice_state = UiState::default();
+        notice_state.notify(Notice::CannotOpen, std::time::Instant::now());
+        let (items, _) = layout(&notice_state, &data(), (400, 300), &mut fixed);
+        for (text, x, _, _) in texts(&items) {
+            assert!(x >= 0.0, "notice overflowed left edge: {text} at x={x}");
         }
     }
 }

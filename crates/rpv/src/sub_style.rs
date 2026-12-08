@@ -253,7 +253,9 @@ pub fn line(style: &SubStyle) -> String {
 /// The look a line of the file holds; `None` for a comment, a blank line or a line it
 /// cannot read. A field it does not know, or cannot read, keeps "Default"'s value.
 pub fn parse_line(line: &str) -> Option<SubStyle> {
-    let line = line.trim_end_matches(['\n', '\r']);
+    let line = line
+        .trim_start_matches('\u{feff}')
+        .trim_end_matches(['\n', '\r']);
     if line.trim().is_empty() || line.starts_with('#') {
         return None;
     }

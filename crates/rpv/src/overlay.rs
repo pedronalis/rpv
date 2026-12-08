@@ -5,6 +5,8 @@ use rpv_core::Attachment;
 pub struct Overlay {
     pub words: Vec<u32>,
     pub hits: Vec<crate::ui::HitRect>,
+    /// Target surface `(width, height)` this overlay was packed for.
+    pub size: (u32, u32),
 }
 
 /// The interface of one overlay request.
@@ -86,6 +88,7 @@ impl TextRenderer {
             return Ok(Overlay {
                 words: words.unwrap_or_else(|| vec![1024, 0]),
                 hits: Vec::new(),
+                size: (width, height),
             });
         };
         let fonts = self
@@ -96,7 +99,11 @@ impl TextRenderer {
             Some(below) => crate::ui::draw::merge(&below, &interface)?,
             None => interface,
         };
-        Ok(Overlay { words, hits })
+        Ok(Overlay {
+            words,
+            hits,
+            size: (width, height),
+        })
     }
 }
 

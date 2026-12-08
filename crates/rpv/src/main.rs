@@ -566,33 +566,20 @@ fn black_frame() -> rpv::playback::Frame {
 
 /// The file the system's picker chooses; `None` when it is closed without one.
 fn pick_file(title: &str) -> Option<std::path::PathBuf> {
-    // shortcut: zenity as the file picker; switch to the FileChooser portal over D-Bus where
-    // zenity is missing.
-    let output = std::process::Command::new("zenity")
-        .args(["--file-selection", &format!("--title={title}")])
-        .output();
-    match output {
-        Ok(out) if out.status.success() => {
-            let mut bytes = out.stdout;
-            while bytes.last() == Some(&b'\n') {
-                bytes.pop();
-            }
-            if bytes.is_empty() {
-                return None;
-            }
-            #[cfg(unix)]
-            let path = std::path::PathBuf::from(
-                <std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(bytes),
-            );
-            #[cfg(not(unix))]
-            let path = std::path::PathBuf::from(String::from_utf8_lossy(&bytes).into_owned());
-            Some(path)
-        }
-        Ok(_) => None,
-        Err(e) => {
-            eprintln!("rpv: seletor de arquivos (zenity): {e}");
-            None
-        }
+    rpv::file_picker::pick_file(title)
+}
+
+/// Dynamic window title for an open media file.
+fn window_title(path: &std::path::Path) -> String {
+    let ep = rpv::ui::episode::of_path(path);
+    match (&ep.serie, ep.numero, &ep.titulo) {
+        (Some(s), Some(n), Some(t)) => format!("{s} {n:02} — {t} · rpv"),
+        (Some(s), Some(n), None) => format!("{s} {n:02} · rpv"),
+        (_, _, Some(t)) if !t.is_empty() => format!("{t} · rpv"),
+        _ => path
+            .file_name()
+            .map(|n| format!("{} · rpv", n.to_string_lossy()))
+            .unwrap_or_else(|| "rpv".into()),
     }
 }
 
@@ -613,12 +600,17 @@ enum Start {
 }
 
 /// A panel that opened at its own place (below zero: the page of looks at the active one)
-/// stays where it was drawn.
+/// stays where it was drawn; after a resize, clamp any over-scrolled offset back into range.
 fn settle_scroll(ui: &mut rpv::ui::UiState, hits: &[rpv::ui::layout::HitRect]) {
     if ui.scroll < 0.0
         && let Some(now) = rpv::ui::layout::scroll_shown(hits)
     {
         ui.scroll = now;
+    } else if ui.scroll > 0.0 {
+        let max = rpv::ui::layout::scroll_room(hits, None).unwrap_or(0.0);
+        if ui.scroll > max {
+            ui.scroll = max;
+        }
     }
     if ui.font_scroll < 0.0
         && let Some((_, now)) = rpv::ui::layout::font_room(hits, None)
@@ -721,15 +713,18 @@ enum KeyAction {
 }
 
 /// The start screen's keys: Enter or space continues, `o` opens the picker, `f` and Esc as
-/// while playing; the others wait for a file.
+/// while playing; the others wait for a file. Case-insensitive for Caps Lock tolerance.
 fn home_key_action(key: Key<&str>) -> Option<KeyAction> {
     use KeyAction::*;
     Some(match key {
         Key::Named(NamedKey::Enter | NamedKey::Space) => Continue,
-        Key::Character("o" | "O") => OpenPicker,
         Key::Named(NamedKey::Escape) => ExitFullscreen,
-        Key::Character("q") => Quit,
-        Key::Character("f") => Fullscreen,
+        Key::Character(c) => match c.to_ascii_lowercase().as_str() {
+            "o" => OpenPicker,
+            "q" => Quit,
+            "f" => Fullscreen,
+            _ => return None,
+        },
         _ => return None,
     })
 }
@@ -746,24 +741,28 @@ fn key_action(key: Key<&str>, panel: rpv::ui::Panel, counting_down: bool) -> Opt
         Key::Named(NamedKey::ArrowUp) if panel.holds_controls() => Scroll(-1),
         Key::Named(NamedKey::Escape) if counting_down => CancelNext,
         Key::Named(NamedKey::Escape) => ExitFullscreen,
-        Key::Character("q") => Quit,
-        Key::Named(NamedKey::Space) | Key::Character("p") => Pause,
+        Key::Named(NamedKey::Space) => Pause,
         Key::Named(NamedKey::ArrowLeft) => Seek(-5),
         Key::Named(NamedKey::ArrowRight) => Seek(5),
         Key::Named(NamedKey::ArrowDown) => Seek(-60),
         Key::Named(NamedKey::ArrowUp) => Seek(60),
-        Key::Character("#") => CycleAudio,
-        Key::Character("j") => CycleSubtitle,
-        Key::Character("v") => ToggleSubtitles,
-        Key::Character("u") => ToggleInterp,
-        Key::Character("m") => Mute,
-        Key::Character("9") => Volume(-1),
-        Key::Character("0") => Volume(1),
-        Key::Character(">") => Next,
-        Key::Character("<") => Prev,
-        Key::Character("f") => Fullscreen,
         Key::Named(NamedKey::Tab) => Panel(rpv::ui::Panel::Tracks),
-        Key::Character("i" | "I") => Panel(rpv::ui::Panel::Info),
+        Key::Character(c) => match c.to_ascii_lowercase().as_str() {
+            "q" => Quit,
+            "p" => Pause,
+            "#" => CycleAudio,
+            "j" => CycleSubtitle,
+            "v" => ToggleSubtitles,
+            "u" => ToggleInterp,
+            "m" => Mute,
+            "9" => Volume(-1),
+            "0" => Volume(1),
+            ">" => Next,
+            "<" => Prev,
+            "f" => Fullscreen,
+            "i" => Panel(rpv::ui::Panel::Info),
+            _ => return None,
+        },
         _ => return None,
     })
 }
@@ -1050,20 +1049,23 @@ impl App {
             Action::Setting(key, choice) => self.change_setting(el, key, choice),
             Action::Audio(index) => {
                 if let Err(e) = self.select_audio(index) {
-                    self.fail(el, e);
+                    eprintln!("rpv: áudio: {e}");
+                    self.ui.notify(rpv::ui::Notice::NotApplied, Instant::now());
                 }
             }
             Action::Subtitle(index) => {
                 if let Err(e) = self.select_subtitle(index) {
-                    self.fail(el, e);
+                    eprintln!("rpv: legenda: {e}");
+                    self.ui.notify(rpv::ui::Notice::NotApplied, Instant::now());
                 }
             }
             Action::Sidecar => {
                 if let Err(e) = self.show_sidecar() {
-                    self.fail(el, e);
+                    eprintln!("rpv: legenda externa: {e}");
+                    self.ui.notify(rpv::ui::Notice::NotApplied, Instant::now());
                 }
             }
-            Action::ClosePanel => self.ui.panel = Panel::None,
+            Action::ClosePanel => self.ui.close(),
             Action::Minimize => {
                 if let Some(w) = &self.window {
                     w.set_minimized(true);
@@ -1176,6 +1178,7 @@ impl App {
         if let Err(e) = self.open(path, start) {
             eprintln!("rpv: {e}");
             self.home = home;
+            self.ui.notify(rpv::ui::Notice::CannotOpen, Instant::now());
         }
     }
     /// Opens the system's file picker without stopping the player; the chosen file opens when
@@ -1248,6 +1251,7 @@ impl App {
     /// Opens a file the user chose with the picker or a drop.
     fn play_chosen(&mut self, path: std::path::PathBuf) {
         let Ok(path) = path.canonicalize() else {
+            self.ui.notify(rpv::ui::Notice::CannotOpen, Instant::now());
             return;
         };
         if self.home.is_some() {
@@ -1256,6 +1260,7 @@ impl App {
             self.save_position();
             if let Err(e) = self.open(path, Start::Saved) {
                 eprintln!("rpv: {e}");
+                self.ui.notify(rpv::ui::Notice::CannotOpen, Instant::now());
             }
         }
     }
@@ -1339,7 +1344,7 @@ impl App {
         let notice = match action {
             KeyAction::ClosePanel => {
                 if !self.ui.back() {
-                    self.ui.panel = rpv::ui::Panel::None;
+                    self.ui.close();
                 }
                 None
             }
@@ -1381,7 +1386,8 @@ impl App {
                 if let Some(p) = &mut self.playback
                     && let Err(e) = p.cycle_audio()
                 {
-                    return self.fail(el, e);
+                    eprintln!("rpv: áudio: {e}");
+                    return self.ui.notify(Notice::NotApplied, Instant::now());
                 }
                 self.log_tracks();
                 Some(Notice::Audio)
@@ -1390,7 +1396,8 @@ impl App {
                 if let Some(p) = &mut self.playback
                     && let Err(e) = p.cycle_subtitle()
                 {
-                    return self.fail(el, e);
+                    eprintln!("rpv: legenda: {e}");
+                    return self.ui.notify(Notice::NotApplied, Instant::now());
                 }
                 self.log_tracks();
                 Some(Notice::Subtitle)
@@ -1470,16 +1477,20 @@ impl App {
             .and_then(|i| files.get(i))
             .cloned())
     }
-    fn adjacent(&mut self, el: &ActiveEventLoop, delta: isize) {
+    fn adjacent(&mut self, _el: &ActiveEventLoop, delta: isize) {
         match self.sibling(delta) {
             Ok(Some(next)) => {
                 self.save_position();
                 if let Err(e) = self.open(next, Start::Saved) {
-                    self.fail(el, e);
+                    eprintln!("rpv: {e}");
+                    self.ui.notify(rpv::ui::Notice::CannotOpen, Instant::now());
                 }
             }
             Ok(None) => {}
-            Err(e) => self.fail(el, e),
+            Err(e) => {
+                eprintln!("rpv: {e}");
+                self.ui.notify(rpv::ui::Notice::CannotOpen, Instant::now());
+            }
         }
     }
     /// Closes the open file: the GPU finishes with its pictures before its decoder goes, and
@@ -1505,15 +1516,16 @@ impl App {
         drop(p);
     }
     /// Opens `path` in place of the playing file: next, previous, the countdown and a
-    /// setting that needs the file opened again.
+    /// setting that needs the file opened again. Opens the new media BEFORE closing the current
+    /// one so an unreadable/corrupt file preserves active playback.
     fn open(&mut self, path: std::path::PathBuf, start: Start) -> Result<(), String> {
+        let p = rpv::playback::Playback::open_with(&path, &self.settings.preferences())
+            .map_err(|e| e.to_string())?;
         self.close_media();
         if let Some(gpu) = &mut self.gpu {
             gpu.update_hdr(false, false, None, Default::default())
                 .map_err(|e| e.to_string())?;
         }
-        let p = rpv::playback::Playback::open_with(&path, &self.settings.preferences())
-            .map_err(|e| e.to_string())?;
         self.start(p, path, start)
     }
     /// Starts playing `p`, opened from `path`: the one way a file starts, the first one
@@ -1640,6 +1652,11 @@ impl App {
         }
         self.log_tracks();
         self.stopped_at_end = keeps_stop(self.stopped_at_end, self.opts.file.as_deref(), &path);
+        if self.home.is_none()
+            && let Some(w) = &self.window
+        {
+            w.set_title(&window_title(&path));
+        }
         self.opts.file = Some(path);
         self.paused = paused;
         self.preroll = true;
@@ -2655,15 +2672,7 @@ impl App {
                     .is_some_and(window_is_maximized);
                 let scale_factor = self.window.as_ref().map_or(1.0, |w| w.scale_factor());
                 let update_status = update_ui(self.updater.status());
-                let update_toast_live = !self.ui.update_dismissed
-                    && self.ui.next.is_none()
-                    && (matches!(
-                        update_status,
-                        rpv::ui::UpdateUi::Downloading(..) | rpv::ui::UpdateUi::Installing(_)
-                    ) || (matches!(
-                        update_status,
-                        rpv::ui::UpdateUi::Available(_) | rpv::ui::UpdateUi::Failed
-                    ) && self.ui.update_toast_until.is_some_and(|t| now < t)));
+                let update_toast_live = update_toast_live(&self.ui, &update_status, now);
                 let ui_frame = if let Some((state, data, _)) = fixture.clone() {
                     Some(rpv::overlay::UiFrame { state, data })
                 } else if let Some(home) = &self.home {
@@ -2901,8 +2910,7 @@ impl App {
                         .map(|h| h.rect.y)
                         .min()
                         .filter(|_| {
-                            synthetic
-                                && visible
+                            visible
                                 && self.settings.sub_position == rpv::settings::SubPosition::Bottom
                         });
                     let ready = match bar_top {
@@ -2910,6 +2918,7 @@ impl App {
                             rpv::rich_subtitle::lift_above(
                                 frame,
                                 top - (16.0 * scale_factor).round() as i32,
+                                screen.height as i32,
                             )
                         }),
                         None => ready,
@@ -2962,6 +2971,7 @@ impl App {
                             Ok(words) => Some(std::sync::Arc::new(rpv::overlay::Overlay {
                                 words,
                                 hits: Vec::new(),
+                                size: (screen.width, screen.height),
                             })),
                             Err(e) => {
                                 eprintln!("rpv: interface: {e}");
@@ -3132,6 +3142,7 @@ impl App {
                 } else {
                     self.overlay
                         .as_deref()
+                        .filter(|o| o.size == (screen.width, screen.height))
                         .map(|o| o.words.as_slice())
                         .or_else(|| self.preroll.then_some(warmup.as_slice()))
                 };
@@ -3277,7 +3288,10 @@ impl App {
             gpu.lock_shift = None;
             gpu.draw_video(
                 black,
-                self.overlay.as_deref().map(|o| o.words.as_slice()),
+                self.overlay
+                    .as_deref()
+                    .filter(|o| o.size == (screen.width, screen.height))
+                    .map(|o| o.words.as_slice()),
                 false,
             )
         } else {
@@ -3413,8 +3427,10 @@ impl App {
         self.bar_x = self.bar_x.wrapping_add(step);
         if self.playback.as_ref().is_some_and(|p| {
             p.eof
-                && p.duration()
-                    .is_some_and(|d| p.audio.clock() >= d.as_secs_f64())
+                && match p.duration() {
+                    Some(d) => p.audio.clock() >= d.as_secs_f64(),
+                    None => p.next_pts().is_none() && p.audio.queued_duration() <= 0.05,
+                }
         }) {
             self.at_end(el);
         } else if self.ui.next.is_some() {
@@ -3559,6 +3575,23 @@ fn media_facts(
     }
 }
 
+fn update_toast_live(
+    ui: &rpv::ui::UiState,
+    update_status: &rpv::ui::UpdateUi,
+    now: Instant,
+) -> bool {
+    !ui.update_dismissed
+        && ui.panel == rpv::ui::Panel::None
+        && ui.next.is_none()
+        && (matches!(
+            update_status,
+            rpv::ui::UpdateUi::Downloading(..) | rpv::ui::UpdateUi::Installing(_)
+        ) || (matches!(
+            update_status,
+            rpv::ui::UpdateUi::Available(_) | rpv::ui::UpdateUi::Failed
+        ) && ui.update_toast_until.is_some_and(|t| now < t)))
+}
+
 fn update_ui(status: &rpv::update::Status) -> rpv::ui::UpdateUi {
     use rpv::ui::UpdateUi;
     use rpv::update::Status;
@@ -3630,6 +3663,7 @@ fn ui_frame(
             hit.action,
             Action::Audio(_)
                 | Action::Subtitle(_)
+                | Action::Sidecar
                 | Action::Setting(..)
                 | Action::Section(_)
                 | Action::Looks
@@ -4032,9 +4066,15 @@ impl ApplicationHandler for App {
                         }
                         return;
                     }
+                    let toast_live = update_toast_live(
+                        &self.ui,
+                        &update_ui(self.updater.status()),
+                        now,
+                    );
                     let handled = if self.ui.visible(now, self.paused)
                         || self.ui.next.is_some()
                         || self.home.is_some()
+                        || toast_live
                     {
                         self.ui.moved((x, y), now);
                         self.click(el, x, y)
@@ -4119,8 +4159,10 @@ impl ApplicationHandler for App {
                         && let Some(p) = &mut self.playback
                     {
                         p.audio.volume(0.05 * steps as f32);
+                        let now = Instant::now();
+                        self.ui.notify(rpv::ui::Notice::Volume, now);
                         if let Some(at) = self.ui.hover {
-                            self.ui.moved(at, Instant::now());
+                            self.ui.moved(at, now);
                         }
                     }
                 }
@@ -4744,6 +4786,33 @@ mod subtitle_clock_tests {
         assert_eq!(
             key_action(Key::Character("o"), rpv::ui::Panel::None, false),
             None
+        );
+        // Caps Lock uppercase shortcuts still trigger the same actions.
+        assert_eq!(key(Key::Character("Q")), Some(Quit));
+        assert_eq!(key(Key::Character("F")), Some(Fullscreen));
+        assert_eq!(
+            key_action(Key::Character("P"), rpv::ui::Panel::None, false),
+            Some(Pause)
+        );
+        assert_eq!(
+            key_action(Key::Character("J"), rpv::ui::Panel::None, false),
+            Some(CycleSubtitle)
+        );
+        assert_eq!(
+            key_action(Key::Character("V"), rpv::ui::Panel::None, false),
+            Some(ToggleSubtitles)
+        );
+        assert_eq!(
+            key_action(Key::Character("U"), rpv::ui::Panel::None, false),
+            Some(ToggleInterp)
+        );
+        assert_eq!(
+            key_action(Key::Character("M"), rpv::ui::Panel::None, false),
+            Some(Mute)
+        );
+        assert_eq!(
+            window_title(std::path::Path::new("Bokurano 18 - Realidade.mkv")),
+            "Bokurano 18 — Realidade · rpv"
         );
     }
     #[test]

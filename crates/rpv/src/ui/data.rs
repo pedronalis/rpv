@@ -406,6 +406,8 @@ pub enum Notice {
     NotSaved,
     /// A changed setting could not be put to work; the previous one is back.
     NotApplied,
+    /// A file could not be opened; the currently playing video stays intact.
+    CannotOpen,
     /// The interpolation mode `u` turned to; `None`: it cannot be built (image quality off).
     Interp(Option<crate::interp::Mode>),
     /// Dolby Vision Profile 5 (IPT-PQ-C2) is not decoded natively; colors may look wrong.
@@ -582,6 +584,12 @@ impl UiState {
         } else {
             panel
         };
+        (self.section, self.scroll) = (0, 0.0);
+        self.close_looks();
+    }
+    /// Closes any open panel and clears transient looks/font-search/rename state.
+    pub fn close(&mut self) {
+        self.panel = Panel::None;
         (self.section, self.scroll) = (0, 0.0);
         self.close_looks();
     }
