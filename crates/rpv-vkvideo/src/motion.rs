@@ -750,9 +750,13 @@ impl Motion {
                             .name(name),
                     )
                     .layout(self.pipeline_layout);
-                let result =
-                    ctx.device
-                        .create_compute_pipelines(vk::PipelineCache::null(), &[info], None);
+                let cache_guard = ctx.pipeline_cache_read();
+                let cache = cache_guard
+                    .as_deref()
+                    .copied()
+                    .unwrap_or(vk::PipelineCache::null());
+                let result = ctx.device.create_compute_pipelines(cache, &[info], None);
+                drop(cache_guard);
                 ctx.device.destroy_shader_module(module, None);
                 match result {
                     Ok(v) => self.pipelines[i] = v[0],

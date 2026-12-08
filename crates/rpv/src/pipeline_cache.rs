@@ -1,0 +1,287 @@
+//! Persistent Vulkan `VkPipelineCache` storage keyed by physical device and driver UUID.
+//!
+//! Layout on disk (`~/.cache/rpv/vk-pipeline-cache.bin` or `%LOCALAPPDATA%\rpv\vk-pipeline-cache.bin`):
+//! - `[0..8]`   magic `b"RPVPC\0\x01\0"`
+//! - `[8..12]`  `vendor_id` (little-endian `u32`)
+//! - `[12..16]` `device_id` (little-endian `u32`)
+//! - `[16..20]` `driver_version` (little-endian `u32`)
+//! - `[20..36]` `pipeline_cache_uuid` (`[u8; 16]`)
+//! - `[36..]`   opaque driver blob returned by `vkGetPipelineCacheData`
+
+use ash::vk;
+use std::{
+    fs::{self, File},
+    io::Write,
+    path::{Path, PathBuf},
+    sync::{
+        RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+
+const MAGIC: &[u8; 8] = b"RPVPC\0\x01\0";
+const HEADER_LEN: usize = 8 + 4 + 4 + 4 + 16;
+const MAX_BYTES: u64 = 64 * 1024 * 1024;
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CacheKey {
+    pub vendor_id: u32,
+    pub device_id: u32,
+    pub driver_version: u32,
+    pub pipeline_cache_uuid: [u8; 16],
+}
+
+impl CacheKey {
+    pub fn from_properties(props: &vk::PhysicalDeviceProperties) -> Self {
+        Self {
+            vendor_id: props.vendor_id,
+            device_id: props.device_id,
+            driver_version: props.driver_version,
+            pipeline_cache_uuid: props.pipeline_cache_uuid,
+        }
+    }
+}
+
+/// Default per-user cache file path (`XDG_CACHE_HOME` / `~/.cache` / `%LOCALAPPDATA%`).
+pub fn cache_path() -> Option<PathBuf> {
+    std::env::var_os("XDG_CACHE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".cache"))
+        })
+        .or_else(|| {
+            std::env::var_os("LOCALAPPDATA")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
+        .map(|p| p.join("rpv").join("vk-pipeline-cache.bin"))
+}
+
+pub fn encode(key: CacheKey, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(HEADER_LEN + payload.len());
+    out.extend_from_slice(MAGIC);
+    out.extend_from_slice(&key.vendor_id.to_le_bytes());
+    out.extend_from_slice(&key.device_id.to_le_bytes());
+    out.extend_from_slice(&key.driver_version.to_le_bytes());
+    out.extend_from_slice(&key.pipeline_cache_uuid);
+    out.extend_from_slice(payload);
+    out
+}
+
+pub fn decode(bytes: &[u8], expected: CacheKey) -> Option<&[u8]> {
+    if bytes.len() <= HEADER_LEN || &bytes[..8] != MAGIC {
+        return None;
+    }
+    let vendor_id = u32::from_le_bytes(bytes[8..12].try_into().ok()?);
+    let device_id = u32::from_le_bytes(bytes[12..16].try_into().ok()?);
+    let driver_version = u32::from_le_bytes(bytes[16..20].try_into().ok()?);
+    let mut uuid = [0u8; 16];
+    uuid.copy_from_slice(&bytes[20..36]);
+    let found = CacheKey {
+        vendor_id,
+        device_id,
+        driver_version,
+        pipeline_cache_uuid: uuid,
+    };
+    (found == expected).then_some(&bytes[HEADER_LEN..])
+}
+
+/// Reads and validates the cache blob for `expected`, returning empty on missing,
+/// oversized, mismatched, or corrupted files.
+pub fn load_bytes(path: &Path, expected: CacheKey) -> Vec<u8> {
+    let Ok(meta) = fs::metadata(path) else {
+        return Vec::new();
+    };
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_BYTES {
+        return Vec::new();
+    }
+    let Ok(raw) = fs::read(path) else {
+        return Vec::new();
+    };
+    decode(&raw, expected).map(<[u8]>::to_vec).unwrap_or_default()
+}
+
+/// Atomically writes `payload` under `key` via a unique sibling temp file and `rename`.
+pub fn save_bytes(path: &Path, key: CacheKey, payload: &[u8]) -> std::io::Result<()> {
+    if payload.is_empty() || payload.len() as u64 + HEADER_LEN as u64 > MAX_BYTES {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("vk-pipeline-cache.bin");
+    let tmp = path.with_file_name(format!("{file_name}.tmp.{}.{seq}", std::process::id()));
+    let encoded = encode(key, payload);
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = File::create(&tmp)?;
+        f.write_all(&encoded)?;
+        f.flush()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Creates a `VkPipelineCache` seeded from `path` if valid for `props`.
+/// Never fails device initialization: falls back to an empty cache or `VK_NULL_HANDLE`.
+pub fn create(
+    device: &ash::Device,
+    props: &vk::PhysicalDeviceProperties,
+    path: Option<&Path>,
+) -> (vk::PipelineCache, CacheKey) {
+    let key = CacheKey::from_properties(props);
+    let initial = path.map(|p| load_bytes(p, key)).unwrap_or_default();
+    if !initial.is_empty() {
+        let info = vk::PipelineCacheCreateInfo::default().initial_data(&initial);
+        if let Ok(cache) = unsafe { device.create_pipeline_cache(&info, None) } {
+            return (cache, key);
+        }
+    }
+    let empty = vk::PipelineCacheCreateInfo::default();
+    let cache = unsafe { device.create_pipeline_cache(&empty, None) }
+        .unwrap_or(vk::PipelineCache::null());
+    (cache, key)
+}
+
+/// Reads the current driver cache bytes under a read lock and writes them atomically to `path`.
+pub fn save(
+    device: &ash::Device,
+    cache_lock: &RwLock<vk::PipelineCache>,
+    key: CacheKey,
+    path: &Path,
+) {
+    let data = {
+        let guard = cache_lock.read().unwrap_or_else(|e| e.into_inner());
+        let handle = *guard;
+        if handle == vk::PipelineCache::null() {
+            return;
+        }
+        unsafe { device.get_pipeline_cache_data(handle) }
+    };
+    if let Ok(bytes) = data
+        && let Err(e) = save_bytes(path, key, &bytes)
+    {
+        eprintln!("rpv: pipeline cache save failed ({}): {e}", path.display());
+    }
+}
+
+/// Destroys the pipeline cache under a write lock, swapping in `VK_NULL_HANDLE` first.
+pub fn destroy(device: &ash::Device, cache_lock: &RwLock<vk::PipelineCache>) {
+    let handle = {
+        let mut guard = cache_lock.write().unwrap_or_else(|e| e.into_inner());
+        std::mem::replace(&mut *guard, vk::PipelineCache::null())
+    };
+    if handle != vk::PipelineCache::null() {
+        unsafe { device.destroy_pipeline_cache(handle, None) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_key() -> CacheKey {
+        CacheKey {
+            vendor_id: 0x10de,
+            device_id: 0x2208,
+            driver_version: 0x9100_0000,
+            pipeline_cache_uuid: [
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+            ],
+        }
+    }
+
+    fn temp_path(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rpv-pc-test-{}-{}-{name}",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        dir.join("vk-pipeline-cache.bin")
+    }
+
+    #[test]
+    fn encode_decode_roundtrip_and_mismatch_rejection() {
+        let key = sample_key();
+        let payload = b"driver-cache-blob-1234";
+        let encoded = encode(key, payload);
+        assert_eq!(decode(&encoded, key), Some(payload.as_slice()));
+
+        let mut wrong_vendor = key;
+        wrong_vendor.vendor_id ^= 1;
+        assert_eq!(decode(&encoded, wrong_vendor), None);
+
+        let mut wrong_device = key;
+        wrong_device.device_id ^= 1;
+        assert_eq!(decode(&encoded, wrong_device), None);
+
+        let mut wrong_driver = key;
+        wrong_driver.driver_version ^= 1;
+        assert_eq!(decode(&encoded, wrong_driver), None);
+
+        let mut wrong_uuid = key;
+        wrong_uuid.pipeline_cache_uuid[15] ^= 0xff;
+        assert_eq!(decode(&encoded, wrong_uuid), None);
+
+        let mut bad_magic = encoded.clone();
+        bad_magic[0] = b'X';
+        assert_eq!(decode(&bad_magic, key), None);
+
+        assert_eq!(decode(&encoded[..HEADER_LEN], key), None);
+        assert_eq!(decode(&encoded[..10], key), None);
+    }
+
+    #[test]
+    fn atomic_save_and_load_roundtrip_leaves_no_temp_files() {
+        let path = temp_path("roundtrip");
+        let dir = path.parent().unwrap().to_path_buf();
+        let key = sample_key();
+        let payload = vec![0xab; 4096];
+
+        save_bytes(&path, key, &payload).unwrap();
+        assert_eq!(load_bytes(&path, key), payload);
+
+        let mut wrong = key;
+        wrong.driver_version += 1;
+        assert!(load_bytes(&path, wrong).is_empty());
+
+        let entries: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["vk-pipeline-cache.bin"]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_payload_is_not_written_and_corrupt_file_returns_empty() {
+        let path = temp_path("empty-and-corrupt");
+        let dir = path.parent().unwrap().to_path_buf();
+        let key = sample_key();
+
+        save_bytes(&path, key, &[]).unwrap();
+        assert!(!path.exists());
+
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&path, b"not a valid cache").unwrap();
+        assert!(load_bytes(&path, key).is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

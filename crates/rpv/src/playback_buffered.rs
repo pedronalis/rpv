@@ -16,6 +16,7 @@ pub struct Metadata {
     attachments: Vec<Attachment>,
     streams: Vec<StreamInfo>,
     chapters: Vec<Chapter>,
+    dolby_vision_profiles: Vec<(u32, u8)>,
 }
 impl Metadata {
     pub fn streams(&self) -> &[StreamInfo] {
@@ -26,6 +27,12 @@ impl Metadata {
     }
     pub fn chapters(&self) -> &[Chapter] {
         &self.chapters
+    }
+    pub fn dolby_vision_profile(&self, stream: u32) -> Option<u8> {
+        self.dolby_vision_profiles
+            .iter()
+            .find(|(idx, _)| *idx == stream)
+            .map(|(_, profile)| *profile)
     }
 }
 
@@ -204,6 +211,17 @@ impl Playback {
                 attachments: media.demux.attachments().to_vec(),
                 streams: media.demux.streams().to_vec(),
                 chapters: media.demux.chapters().to_vec(),
+                dolby_vision_profiles: media
+                    .demux
+                    .streams()
+                    .iter()
+                    .filter_map(|s| {
+                        media
+                            .demux
+                            .dolby_vision_profile(s.index)
+                            .map(|p| (s.index, p))
+                    })
+                    .collect(),
             },
             audio: media.audio.control(),
             current: media.current.take(),

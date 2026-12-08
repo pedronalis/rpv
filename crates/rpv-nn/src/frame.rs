@@ -84,8 +84,15 @@ impl Pass {
             let words = crate::decode_spv(spv)?;
             let module =
                 d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)?;
+            let cache_guard = owner
+                .pipeline_cache()
+                .map(|c| c.read().unwrap_or_else(|e| e.into_inner()));
+            let cache = cache_guard
+                .as_deref()
+                .copied()
+                .unwrap_or(vk::PipelineCache::null());
             let made = d.create_compute_pipelines(
-                vk::PipelineCache::null(),
+                cache,
                 &[vk::ComputePipelineCreateInfo::default()
                     .layout(pass.layout)
                     .stage(
@@ -96,6 +103,7 @@ impl Pass {
                     )],
                 None,
             );
+            drop(cache_guard);
             d.destroy_shader_module(module, None);
             pass.pipeline = made.map_err(|(_, e)| e)?[0];
             let sizes: Vec<_> = kinds

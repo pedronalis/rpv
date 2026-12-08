@@ -1545,6 +1545,7 @@ impl App {
                 _ => Err(e(error)),
             };
         }
+        let is_still = matches!(start, Start::Still(_));
         let sidecar = match &start {
             Start::At { sidecar, .. } => *sidecar,
             _ => None,
@@ -1606,7 +1607,7 @@ impl App {
         self.pace.reset();
         self.interp.reset();
         eprintln!("rpv: aberto {}", path.display());
-        if dv_profile == Some(5) && !matches!(start, Start::Still(_)) {
+        if dv_profile == Some(5) && !is_still {
             eprintln!("rpv: aviso: Dolby Vision Profile 5 (IPT-PQ-C2) não suportado");
             self.ui.notice = Some((
                 rpv::ui::Notice::DolbyVisionProfile5,
@@ -1710,12 +1711,46 @@ impl App {
                 };
                 return result.map_err(|e| e.to_string());
             }
-            Key::ImageQuality => Some(true),
-            // The network and the contour upscale are built with the device.
-            Key::ImageDeband | Key::ImageNeural | Key::ImageEdgeUpscale
-                if self.settings.image_quality =>
-            {
-                Some(true)
+            Key::ImageQuality
+            | Key::ImageDeband
+            | Key::ImageClean
+            | Key::ImageDering
+            | Key::ImageDenoise
+            | Key::ImageGrainGuard
+            | Key::ImageEdgeUpscale
+            | Key::ImageNeural
+            | Key::ImageGrain
+            | Key::ImageChromaGuided => {
+                if simulated_failure() {
+                    return Err("falha simulada (RPV_TEST_FAIL_APPLY)".into());
+                }
+                if let Some(gpu) = &mut self.gpu
+                    && (gpu.quality_supported() || !self.settings.image_quality)
+                {
+                    let opts = rpv::image_quality::Options {
+                        deband: self.settings.image_deband,
+                        clean: self.settings.image_clean,
+                        dering: self.settings.image_dering,
+                        denoise: self.settings.image_denoise,
+                        grain_guard: self.settings.image_grain_guard,
+                        edge_upscale: self.settings.image_edge_upscale,
+                        neural: self.settings.image_neural,
+                        grain: self.settings.image_grain,
+                        chroma_guided: self.settings.image_chroma_guided,
+                        ..Default::default()
+                    };
+                    gpu.apply_image_options(self.settings.image_quality, opts)
+                        .map_err(|e| e.to_string())?;
+                    if !gpu.image_quality_enabled() {
+                        self.interp.reset();
+                    }
+                    return Ok(());
+                }
+                if key == Key::ImageQuality || self.settings.image_quality {
+                    Some(true)
+                } else {
+                    None
+                }
             }
             // Read once, when the file opens.
             Key::Hwdec | Key::CadenceDedup => Some(false),

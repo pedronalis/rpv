@@ -480,12 +480,14 @@ impl Rife {
         let load = |p: &Part| Model::parse(&read(&dir.join(&p.file))?, &p.sha256);
         let (pw, ph) = (w.div_ceil(64) * 64, h.div_ceil(64) * 64);
         let mut used = 0u64;
-        let head = Plan::new(
+        let bank = Arc::new(crate::exec::PipelineBank::new(owner.clone())?);
+        let head = Plan::new_with_bank(
             owner.clone(),
             &load(&parts[0])?,
             [pw, ph],
             Precision::Int8,
             budget,
+            bank.clone(),
         )?;
         used = used.saturating_add(head.allocated_bytes());
         if head.input_shape() != [3, ph, pw]
@@ -498,12 +500,13 @@ impl Rife {
         let mut blocks = Vec::new();
         for (i, &s) in SCALES.iter().enumerate() {
             let (gw, gh) = (pw / s, ph / s);
-            let plan = Plan::new(
+            let plan = Plan::new_with_bank(
                 owner.clone(),
                 &load(&parts[1 + i])?,
                 [gw, gh],
                 Precision::Int8,
                 budget.saturating_sub(used),
+                bank.clone(),
             )?;
             used = used.saturating_add(plan.allocated_bytes());
             let cin = rife_wgsl::kinds(i).len() as u32;
@@ -602,6 +605,13 @@ impl Rife {
                         .size(PUSH_BYTES as u32)]),
                 None,
             )?;
+            let cache_guard = owner
+                .pipeline_cache()
+                .map(|c| c.read().unwrap_or_else(|e| e.into_inner()));
+            let cache = cache_guard
+                .as_deref()
+                .copied()
+                .unwrap_or(vk::PipelineCache::null());
             for code in PASSES {
                 let words = crate::decode_spv(code)?;
                 let module = d.create_shader_module(
@@ -609,7 +619,7 @@ impl Rife {
                     None,
                 )?;
                 let made = d.create_compute_pipelines(
-                    vk::PipelineCache::null(),
+                    cache,
                     &[vk::ComputePipelineCreateInfo::default()
                         .layout(r.layout)
                         .stage(
@@ -623,6 +633,7 @@ impl Rife {
                 d.destroy_shader_module(module, None);
                 r.pipelines.push(made.map_err(|(_, e)| e)?[0]);
             }
+            drop(cache_guard);
             let sets = 2 * PASSES.len() as u32;
             r.pool = d.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
@@ -684,6 +695,11 @@ impl Rife {
             }
         }
         Ok(r)
+    }
+
+    /// Number of unique compute pipelines compiled in the shared bank across head and all 5 blocks.
+    pub fn shared_plan_pipeline_count(&self) -> usize {
+        self.head.compiled_pipeline_count()
     }
 
     /// Sets the Y'CbCr matrix and range used by the colour and final passes on subsequent pushes.

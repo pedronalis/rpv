@@ -116,6 +116,11 @@ pub unsafe trait DeviceOwner: Send + Sync {
     fn submit_lock(&self) -> Option<&std::sync::Mutex<()>> {
         None
     }
+    /// Optional shared `VkPipelineCache` guarded by an `RwLock`. Pipeline creation takes a
+    /// read lock so parallel shader builds run concurrently while destruction stays exclusive.
+    fn pipeline_cache(&self) -> Option<&std::sync::RwLock<vk::PipelineCache>> {
+        None
+    }
 }
 unsafe impl DeviceOwner for crate::Context {
     fn device(&self) -> &ash::Device {
@@ -239,6 +244,57 @@ fn pipeline_targets_linear(settings: &crate::graph::Settings, index: usize) -> b
     out_index == linear_index
 }
 
+/// Which compute pipelines in `0..PIPELINE_COUNT` can be dispatched for `settings`.
+/// Pass 5 (linear overlay) is compiled lazily in `Pipeline::set_overlay`.
+pub(crate) fn required_passes(settings: &crate::graph::Settings) -> [bool; PIPELINE_COUNT] {
+    let seen = if settings.edge {
+        settings.source.visible.map(|n| n * 2)
+    } else {
+        settings.source.visible
+    };
+    let dst = settings.output;
+    let horizontal = seen[0] != dst[0];
+    let vertical = seen[1] != dst[1];
+    let polar = settings.filter == rpv_image::Filter::PolarCubic;
+    let polar_scale = polar && (horizontal || vertical) && dst[0] >= seen[0] && dst[1] >= seen[1];
+    let tone_clamp = crate::graph::tone_is_clamp(settings);
+    let has_restore = crate::graph::restore_bytes(settings) != 0;
+    let dering = has_restore && settings.dering;
+    // Pass 10 runs dering when neither denoise nor guard follows it; pass 12 runs when either
+    // can follow. When `guard` is enabled, `guard_floor` can turn on mid-file, so keep both.
+    let dering_plain = dering && !(settings.denoise && !settings.guard && !settings.neural);
+    let dering_handoff = dering && (settings.denoise || settings.guard);
+    let can_direct_2x = settings.edge
+        && settings.neural
+        && seen == dst
+        && settings.origin == [0, 0]
+        && dst == settings.canvas
+        && tone_clamp;
+
+    [
+        !settings.edge,                                // 0: plain conversion
+        polar_scale || horizontal,                     // 1: horizontal or polar scale
+        !polar_scale && vertical,                      // 2: vertical scale
+        !tone_clamp,                                   // 3: tone map
+        true,                                          // 4: final encode
+        false,                                         // 5: linear overlay (lazy in set_overlay)
+        settings.measure_peak,                         // 6: peak histogram
+        settings.measure_peak,                         // 7: peak reduce
+        has_restore && settings.deband.enabled,        // 8: deband
+        has_restore && settings.clean,                 // 9: compression cleanup
+        dering_plain,                                  // 10: dering (terminal)
+        has_restore && settings.denoise,               // 11: light denoise
+        dering_handoff,                                // 12: dering (handoff to denoise/guard)
+        settings.edge && !settings.neural,             // 13: edge-directed 2x luma
+        settings.edge,                                 // 14: 2x conversion (edge or neural)
+        settings.neural,                               // 15: neural input prepare
+        settings.neural && !settings.edge,             // 16: neural 1x output integrate
+        has_restore && settings.guard,                 // 17: grain guard
+        !settings.edge && settings.guides_chroma(),    // 18: guided chroma conversion
+        can_direct_2x,                                 // 19: fused 2x neural direct encode
+    ]
+}
+
 /// Compiled compute pipelines and layouts. Preparing them allocates no frame buffers.
 pub struct PreparedShaders {
     owner: Arc<dyn DeviceOwner>,
@@ -319,16 +375,17 @@ impl PreparedShaders {
                     }
                 };
             }
-            // One shader with the guided chroma and one without compile in parallel. The edge
-            // stage has its own conversion.
-            let mut conversion = Some(convert!("plain"; 1, 4, 5, 6, 8, 13, 14, 15, 16, 18));
-            let mut guided = Some(convert!("guided"; 1, 4, 5, 6, 8, 13, 14, 15, 16, 18));
-            if self.settings.edge {
-                conversion = None;
-            }
-            if self.settings.edge || !self.settings.guides_chroma() {
-                guided = None;
-            }
+            let req = required_passes(&self.settings);
+            let conversion = if req[0] {
+                Some(convert!("plain"; 1, 4, 5, 6, 8, 13, 14, 15, 16, 18))
+            } else {
+                None
+            };
+            let guided = if req[GUIDED_CONVERSION] {
+                Some(convert!("guided"; 1, 4, 5, 6, 8, 13, 14, 15, 16, 18))
+            } else {
+                None
+            };
             let encode = if self.settings.target.bit_depth <= 8 {
                 shader!("production-encode-8")
             } else {
@@ -346,39 +403,36 @@ impl PreparedShaders {
                     }
                 };
             }
-            let edge_convert = if self.settings.edge {
+            let edge_convert = if req[14] {
                 Some(convert_2x!(1, 4, 5, 6, 8, 13, 14, 15))
             } else {
                 None
             };
-            let direct_encode_2x = (self.settings.edge && self.settings.neural).then(|| {
+            let direct_encode_2x = req[DIRECT_ENCODE_2X].then(|| {
                 if self.settings.target.bit_depth <= 8 {
                     shader!("production-neural-convert-encode-8")
                 } else {
                     shader!("production-neural-convert-encode-16")
                 }
             });
-            let edge_luma = (self.settings.edge && !self.settings.neural)
-                .then(|| shader_plain!("production-pass-13"));
-            let neural_pre = self.settings.neural.then(|| shader!("production-pass-15"));
-            let neural_post = (self.settings.neural && !self.settings.edge)
-                .then(|| shader!("production-pass-16"));
-            let guard = self.settings.guard.then(|| shader_plain!("production-pass-17"));
+            let edge_luma = req[13].then(|| shader_plain!("production-pass-13"));
+            let neural_pre = req[15].then(|| shader!("production-pass-15"));
+            let neural_post = req[16].then(|| shader!("production-pass-16"));
+            let guard = req[17].then(|| shader_plain!("production-pass-17"));
             let passes = [
-                shader!("production-pass-1"),
-                shader!("production-pass-2"),
-                shader!("production-pass-3"),
-                encode,
-                shader_plain!("production-pass-5"),
-                shader_plain!("production-pass-6"),
-                shader!("production-pass-7"),
-                shader_plain!("production-pass-8"),
-                shader_plain!("production-pass-9"),
-                shader_plain!("production-pass-10"),
-                shader_plain!("production-pass-11"),
-                shader_plain!("production-pass-12"),
-            ]
-            .map(Some);
+                req[1].then(|| shader!("production-pass-1")),
+                req[2].then(|| shader!("production-pass-2")),
+                req[3].then(|| shader!("production-pass-3")),
+                Some(encode),
+                None, // pass-5 compiled lazily on demand in `Pipeline::set_overlay`
+                req[6].then(|| shader_plain!("production-pass-6")),
+                req[7].then(|| shader!("production-pass-7")),
+                req[8].then(|| shader_plain!("production-pass-8")),
+                req[9].then(|| shader_plain!("production-pass-9")),
+                req[10].then(|| shader_plain!("production-pass-10")),
+                req[11].then(|| shader_plain!("production-pass-11")),
+                req[12].then(|| shader_plain!("production-pass-12")),
+            ];
             let jobs: Vec<(usize, &[u8])> = std::iter::once(conversion)
                 .chain(passes)
                 .chain([
@@ -396,8 +450,9 @@ impl PreparedShaders {
             let fp16_linear = linear_fp16_for(&self.settings);
             let settings = &self.settings;
             let layout = self.layout;
-            // Neither call synchronizes the device externally, and with VK_NULL_HANDLE as the
-            // cache no parameter needs host synchronization: the passes compile in parallel.
+            let cache_lock = self.owner.pipeline_cache();
+            // `vkCreateComputePipelines` does not externally synchronize `pipelineCache`;
+            // taking the shared read lock keeps parallel compilation safe alongside teardown.
             let built = build_concurrently(
                 &jobs,
                 |(index, bytes)| {
@@ -409,8 +464,14 @@ impl PreparedShaders {
                         &vk::ShaderModuleCreateInfo::default().code(&words),
                         None,
                     )?;
+                    let cache_guard = cache_lock
+                        .map(|c| c.read().unwrap_or_else(|e| e.into_inner()));
+                    let cache = cache_guard
+                        .as_deref()
+                        .copied()
+                        .unwrap_or(vk::PipelineCache::null());
                     let result = d.create_compute_pipelines(
-                        vk::PipelineCache::null(),
+                        cache,
                         &[vk::ComputePipelineCreateInfo::default()
                             .layout(layout)
                             .stage(
@@ -421,6 +482,7 @@ impl PreparedShaders {
                             )],
                         None,
                     );
+                    drop(cache_guard);
                     d.destroy_shader_module(shader, None);
                     match result {
                         Ok(p) => Ok(p[0]),
@@ -439,6 +501,57 @@ impl PreparedShaders {
             }
         }
         Ok(())
+    }
+    fn ensure_overlay(&mut self) -> Result<()> {
+        if self.pipelines[5] != vk::Pipeline::null() {
+            return Ok(());
+        }
+        let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-5.spv.z")).as_slice();
+        let mut words = crate::decompress_spv(bytes)?;
+        if linear_fp16_for(&self.settings) && pipeline_targets_linear(&self.settings, 5) {
+            crate::patch_storage_format_rgba16f(&mut words);
+        }
+        let d = self.owner.device();
+        unsafe {
+            let shader = d.create_shader_module(
+                &vk::ShaderModuleCreateInfo::default().code(&words),
+                None,
+            )?;
+            let cache_guard = self
+                .owner
+                .pipeline_cache()
+                .map(|c| c.read().unwrap_or_else(|e| e.into_inner()));
+            let cache = cache_guard
+                .as_deref()
+                .copied()
+                .unwrap_or(vk::PipelineCache::null());
+            let result = d.create_compute_pipelines(
+                cache,
+                &[vk::ComputePipelineCreateInfo::default()
+                    .layout(self.layout)
+                    .stage(
+                        vk::PipelineShaderStageCreateInfo::default()
+                            .stage(vk::ShaderStageFlags::COMPUTE)
+                            .module(shader)
+                            .name(c"main"),
+                    )],
+                None,
+            );
+            drop(cache_guard);
+            d.destroy_shader_module(shader, None);
+            match result {
+                Ok(p) => {
+                    self.pipelines[5] = p[0];
+                    Ok(())
+                }
+                Err((partial, e)) => {
+                    for p in partial {
+                        d.destroy_pipeline(p, None);
+                    }
+                    Err(e.into())
+                }
+            }
+        }
     }
 }
 impl Drop for PreparedShaders {
@@ -1959,6 +2072,7 @@ impl Pipeline {
         {
             return Err(Error::Invalid("production linear overlay"));
         }
+        self.shaders.ensure_overlay()?;
         self.params[35..39].copy_from_slice(&rgba.map(f32::to_bits));
         self.write(0, &bytemap(&self.params))
     }
@@ -1967,6 +2081,9 @@ impl Pipeline {
     /// by `set_overlay` and the retained target-linear image is in GENERAL.
     pub unsafe fn record_overlay(&self, cb: vk::CommandBuffer) -> Result<()> {
         self.owner.check()?;
+        if self.shaders.pipelines[5] == vk::Pipeline::null() {
+            return Err(Error::Invalid("production linear overlay not prepared"));
+        }
         unsafe {
             self.stage(cb, 5, self.plan.settings.canvas);
         }
@@ -3461,5 +3578,58 @@ mod tests {
         let pol_plan = Plan::new(pol, 0).unwrap();
         assert!(!pol_plan.separable_2d());
         assert!(pol_plan.linear_fp16());
+    }
+
+    #[test]
+    fn required_passes_skips_inactive_stages_and_lazy_overlay() {
+        // Basic polar SDR upscale: only conversion (0), polar scale (1), and encode (4).
+        let mut basic = crate::graph::tests::settings([1920, 1080], [2560, 1440]);
+        basic.filter = rpv_image::Filter::PolarCubic;
+        basic.deband.enabled = false;
+        basic.clean = false;
+        basic.dering = false;
+        basic.denoise = false;
+        basic.guard = false;
+        basic.edge = false;
+        basic.neural = false;
+        basic.chroma_guided = false;
+        basic.measure_peak = false;
+        let r = required_passes(&basic);
+        assert!(r[0] && r[1] && r[4]);
+        assert!(!r[2] && !r[3] && !r[5] && !r[6] && !r[7]);
+        assert!(!r[8] && !r[9] && !r[10] && !r[11] && !r[12] && !r[17]);
+        assert_eq!(r.iter().filter(|&&b| b).count(), 3);
+
+        // HDR peak measurement enables passes 3, 6, 7 while still keeping pass 5 lazy.
+        let mut hdr = basic.clone();
+        hdr.measure_peak = true;
+        hdr.source_peak_nits = 1000.0;
+        let r_hdr = required_passes(&hdr);
+        assert!(r_hdr[3] && r_hdr[6] && r_hdr[7] && !r_hdr[5]);
+
+        // Restored without denoise skips pass 11, keeps 8, 9, 10, 12, 17, 18.
+        let mut restored = basic.clone();
+        restored.deband.enabled = true;
+        restored.clean = true;
+        restored.dering = true;
+        restored.guard = true;
+        restored.chroma_guided = true;
+        let r_res = required_passes(&restored);
+        assert!(r_res[8] && r_res[9] && r_res[10] && r_res[12] && r_res[17] && r_res[18]);
+        assert!(!r_res[11] && !r_res[5] && !r_res[6] && !r_res[7]);
+
+        // 2x neural skips all classic restore passes (8..13, 16, 17).
+        let mut n2x = restored.clone();
+        n2x.source.extent = [1280, 720];
+        n2x.source.visible = [1280, 720];
+        n2x.output = [2560, 1440];
+        n2x.canvas = [2560, 1440];
+        n2x.edge = true;
+        n2x.neural = true;
+        let r_2x = required_passes(&n2x);
+        assert!(r_2x[4] && r_2x[14] && r_2x[15] && r_2x[DIRECT_ENCODE_2X]);
+        assert!(!r_2x[0] && !r_2x[1] && !r_2x[2] && !r_2x[3] && !r_2x[5]);
+        assert!(!r_2x[8] && !r_2x[9] && !r_2x[10] && !r_2x[11] && !r_2x[12] && !r_2x[13]);
+        assert!(!r_2x[16] && !r_2x[17] && !r_2x[GUIDED_CONVERSION]);
     }
 }

@@ -49,6 +49,7 @@ struct Gpu {
     instance: ash::Instance,
     physical: vk::PhysicalDevice,
     device: ash::Device,
+    pipeline_cache: std::sync::RwLock<vk::PipelineCache>,
     debug: Option<(ash::ext::debug_utils::Instance, vk::DebugUtilsMessengerEXT)>,
     queue: vk::Queue,
     family: u32,
@@ -91,10 +92,17 @@ unsafe impl DeviceOwner for Gpu {
     fn check(&self) -> rpv_image_vk::Result<()> {
         Ok(())
     }
+    fn pipeline_cache(&self) -> Option<&std::sync::RwLock<vk::PipelineCache>> {
+        Some(&self.pipeline_cache)
+    }
 }
 impl Drop for Gpu {
     fn drop(&mut self) {
         unsafe {
+            let cache = *self.pipeline_cache.get_mut().unwrap_or_else(|e| e.into_inner());
+            if cache != vk::PipelineCache::null() {
+                self.device.destroy_pipeline_cache(cache, None);
+            }
             self.device.destroy_device(None);
             if let Some((utils, messenger)) = &self.debug {
                 utils.destroy_debug_utils_messenger(*messenger, None);
@@ -191,6 +199,11 @@ fn open_gpu() -> Res<Arc<Gpu>> {
             create = create.push(&mut on_coop);
         }
         let device = instance.create_device(physical, &create, None)?;
+        let pipeline_cache = std::sync::RwLock::new(
+            device
+                .create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None)
+                .unwrap_or(vk::PipelineCache::null()),
+        );
         let debug = if validate {
             let utils = ash::ext::debug_utils::Instance::load(&entry, &instance);
             let messenger = utils.create_debug_utils_messenger(
@@ -241,6 +254,7 @@ fn open_gpu() -> Res<Arc<Gpu>> {
             instance,
             physical,
             device,
+            pipeline_cache,
             debug,
         }))
     }

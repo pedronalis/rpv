@@ -91,6 +91,7 @@ mod hdr;
 pub struct Gpu {
     quality: Option<quality::Quality>,
     quality_enabled: bool,
+    quality_float_ok: bool,
     /// Why the image graph does not draw (the compatibility renderer), for the stats overlay.
     quality_off: Option<rpv::stats::QualityOff>,
     quality_options: rpv::image_quality::Options,
@@ -125,6 +126,9 @@ pub struct Gpu {
     profile: Option<profile::Profile>,
     video: Option<video::VideoGpu>,
     decode_context: Option<std::sync::Arc<rpv_vkvideo::DeviceContext>>,
+    pipeline_cache: std::sync::Arc<std::sync::RwLock<vk::PipelineCache>>,
+    pipeline_cache_key: rpv::pipeline_cache::CacheKey,
+    pipeline_cache_path: Option<std::path::PathBuf>,
     pub uploaded_bytes: u64,
     osd: Option<osd::OsdGpu>,
     subtitles: Option<subtitle::Subtitles>,
@@ -269,7 +273,7 @@ impl Gpu {
                 .collect();
         let has = |name: &CStr| available.iter().any(|a| a.as_bytes() == name.to_bytes());
 
-        let has_hdr_metadata = quality_enabled && has(ext::hdr_metadata::NAME);
+        let has_hdr_metadata = has(ext::hdr_metadata::NAME);
         let mut q_id2 = vk::PhysicalDevicePresentId2FeaturesKHR::default();
         let mut q_wait2 = vk::PhysicalDevicePresentWait2FeaturesKHR::default();
         let mut q_timing = vk::PhysicalDevicePresentTimingFeaturesEXT::default();
@@ -279,7 +283,7 @@ impl Gpu {
         let mut feats = vk::PhysicalDeviceFeatures2::default()
             .push(&mut q13)
             .push(&mut q12);
-        if quality_enabled && has(khr::shader_fma::NAME) {
+        if has(khr::shader_fma::NAME) {
             feats = feats.push(&mut q_fma);
         }
         if has(khr::present_id2::NAME) {
@@ -311,13 +315,14 @@ impl Gpu {
         unsafe {
             instance.get_physical_device_properties2(pdev, &mut properties);
         }
-        let api_version = properties.properties.api_version;
-        let quality_fma = quality_enabled
-            && has(khr::shader_fma::NAME)
+        let device_props = properties.properties;
+        let api_version = device_props.api_version;
+        // Enable optional quality/neural device features whenever the hardware supports them so
+        // switching between Original and Restored/Redrawn never recreates the Vulkan device.
+        let quality_fma = has(khr::shader_fma::NAME)
             && q_fma.shader_fma_float32 != 0
             && controls.shader_rounding_mode_rte_float32 != 0;
-        let quality_int8 = quality_enabled
-            && api_version >= vk::API_VERSION_1_3
+        let quality_int8 = api_version >= vk::API_VERSION_1_3
             && q12.shader_int8 != 0
             && q13.shader_integer_dot_product != 0;
         let quality_coop_support = if quality_int8 {
@@ -327,7 +332,7 @@ impl Gpu {
         };
         let quality_coop = quality_coop_support.enabled;
         let quality_coop_subgroup = quality_coop_support.need_subgroup_size_control;
-        let quality_storage16 = quality_enabled && has_storage16;
+        let quality_storage16 = has_storage16;
         let has_memory_budget = has(ext::memory_budget::NAME);
         let mut dev_exts = vec![khr::swapchain::NAME.as_ptr()];
         if quality_fma {
@@ -439,7 +444,14 @@ impl Gpu {
             }
         }
         let device = unsafe { instance.create_device(pdev, &dinfo, None)? };
-        let decode_context = video_requirements
+        let pipeline_cache_path = rpv::pipeline_cache::cache_path();
+        let (raw_cache, pipeline_cache_key) = rpv::pipeline_cache::create(
+            &device,
+            &device_props,
+            pipeline_cache_path.as_deref(),
+        );
+        let pipeline_cache = std::sync::Arc::new(std::sync::RwLock::new(raw_cache));
+        let decode_context = match video_requirements
             .map(|r| unsafe {
                 rpv_vkvideo::DeviceContext::adopt(
                     entry.clone(),
@@ -449,9 +461,16 @@ impl Gpu {
                     family,
                     r,
                 )
-                .map(std::sync::Arc::new)
+                .map(|c| std::sync::Arc::new(c.with_pipeline_cache(pipeline_cache.clone())))
             })
-            .transpose()?;
+            .transpose()
+        {
+            Ok(ctx) => ctx,
+            Err(e) => {
+                rpv::pipeline_cache::destroy(&device, &pipeline_cache);
+                return Err(e.into());
+            }
+        };
         let queue = unsafe { device.get_device_queue(family, 0) };
         let swapchain_fn = khr::swapchain::Device::load(&instance, &device);
 
@@ -504,8 +523,7 @@ impl Gpu {
                 | vk::FormatFeatureFlags::TRANSFER_SRC
                 | vk::FormatFeatureFlags::TRANSFER_DST,
         );
-        let quality_float16 =
-            quality_enabled && fp16_ok && std::env::var_os("RPV_LINEAR_FP32").is_none();
+        let quality_float16 = fp16_ok && std::env::var_os("RPV_LINEAR_FP32").is_none();
         let quality_off =
             rpv::stats::quality_off(quality_requested, decode_context.is_some(), float_ok);
         let quality_enabled = quality_off.is_none();
@@ -538,6 +556,7 @@ impl Gpu {
         let mut gpu = Gpu {
             quality: None,
             quality_enabled,
+            quality_float_ok: float_ok,
             quality_off,
             quality_options: rpv::image_quality::Options {
                 deband,
@@ -579,6 +598,9 @@ impl Gpu {
             profile,
             video: None,
             decode_context,
+            pipeline_cache,
+            pipeline_cache_key,
+            pipeline_cache_path,
             uploaded_bytes: 0,
             osd: None,
             subtitles: None,
@@ -642,6 +664,27 @@ impl Gpu {
     /// The image graph draws the video (the path in-between pictures are built for).
     pub fn image_quality_enabled(&self) -> bool {
         self.quality_enabled
+    }
+
+    /// Whether this device can toggle the float image graph on in-place without recreating Vulkan.
+    pub fn quality_supported(&self) -> bool {
+        self.decode_context.is_some() && self.quality_float_ok
+    }
+
+    pub(super) fn with_pipeline_cache<T>(&self, f: impl FnOnce(vk::PipelineCache) -> T) -> T {
+        let guard = self.pipeline_cache.read().unwrap_or_else(|e| e.into_inner());
+        f(*guard)
+    }
+
+    pub(super) fn save_pipeline_cache(&self) {
+        if let Some(path) = &self.pipeline_cache_path {
+            rpv::pipeline_cache::save(
+                &self.device,
+                &self.pipeline_cache,
+                self.pipeline_cache_key,
+                path,
+            );
+        }
     }
 
     pub fn video_context(&self) -> Option<&std::sync::Arc<rpv_vkvideo::DeviceContext>> {
@@ -1488,6 +1531,8 @@ impl Drop for Gpu {
                 self.device.destroy_fence(f, None);
             }
             self.device.destroy_command_pool(self.pool, None);
+            self.save_pipeline_cache();
+            rpv::pipeline_cache::destroy(&self.device, &self.pipeline_cache);
             if self.decode_context.is_none() {
                 self.device.destroy_device(None);
             }

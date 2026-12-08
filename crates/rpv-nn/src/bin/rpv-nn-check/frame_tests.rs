@@ -538,3 +538,34 @@ fn rife_color_matrix_range_and_hold_bounds_4320p_and_8x8() {
     run_flat([64, 4320], ColorMatrix::Bt709, false, [128.0 / 255.0, 128.0 / 255.0, 128.0 / 255.0]);
     assert_eq!(FINDINGS.load(Ordering::Relaxed), 0, "validation findings");
 }
+
+#[test]
+#[ignore = "needs a Vulkan device and installed rife426.json; run via phase7-offscreen-guard.py"]
+fn rife_shared_pipeline_bank_and_pipeline_cache_validation() {
+    use rpv_nn::{NN_BUDGET, Rife, sha256};
+    FINDINGS.store(0, Ordering::Relaxed);
+    let home = std::env::var_os("HOME").expect("HOME");
+    let manifest = std::path::PathBuf::from(home).join(".local/share/rpv/models/rife426.json");
+    let msha = sha256(&std::fs::read(&manifest).expect("installed rife426.json"));
+    let g = open_gpu().unwrap();
+    let d = g.device();
+    let bytes = 64u64 * 64 * 16;
+    let src = super::source_buffer(&g, bytes).unwrap();
+    let r = Rife::new_with_hold(g.clone(), &manifest, &msha, [64, 64], (src.1, bytes), NN_BUDGET, true)
+        .unwrap();
+    let unique = r.shared_plan_pipeline_count();
+    eprintln!("rife shared PipelineBank unique pipelines across 6 plans: {unique}");
+    // Without sharing/lazy base shaders, 6 plans compiled >= 48 base pipelines + duplicate variants (~60+).
+    assert!(
+        unique > 0 && unique <= 24,
+        "expected shared PipelineBank to deduplicate across head+5 blocks, got {unique}"
+    );
+    drop(r);
+    drop(src);
+    let cache = *g.pipeline_cache.read().unwrap();
+    assert_ne!(cache, vk::PipelineCache::null());
+    let data = unsafe { d.get_pipeline_cache_data(cache) }.unwrap();
+    assert!(!data.is_empty(), "driver pipeline cache blob must be populated");
+    eprintln!("pipeline cache blob size: {} bytes", data.len());
+    assert_eq!(FINDINGS.load(Ordering::Relaxed), 0, "validation findings");
+}

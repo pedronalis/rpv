@@ -71,6 +71,9 @@ unsafe impl DeviceOwner for Owner {
     fn submit_lock(&self) -> Option<&std::sync::Mutex<()>> {
         Some(&self.ctx.submit_lock)
     }
+    fn pipeline_cache(&self) -> Option<&std::sync::RwLock<vk::PipelineCache>> {
+        self.ctx.pipeline_cache.as_deref()
+    }
 }
 /// The network side of the quality path: the models loading in the background, the one-time
 /// check of the device, and the plan kept across pipeline rebuilds (its memory is the big one).
@@ -2887,6 +2890,120 @@ impl Gpu {
     }
     pub fn set_anime_shelf(&mut self, shelf: bool) {
         self.quality_anime_shelf = shelf;
+    }
+
+    /// Applies image-quality and restoration options in place without tearing down the Vulkan
+    /// device, audio stream, or demuxer. Drains in-flight slices and device work before dropping
+    /// the active graph so the next frame builds only the passes needed for the new mode.
+    pub fn apply_image_options(
+        &mut self,
+        requested: bool,
+        opts: rpv::image_quality::Options,
+    ) -> Res<()> {
+        let started = std::time::Instant::now();
+        let new_off =
+            rpv::stats::quality_off(requested, self.decode_context.is_some(), self.quality_float_ok);
+        let new_enabled = new_off.is_none();
+        let was_enabled = self.quality_enabled;
+        let old_neural = self.quality_options.neural;
+        let old_edge = self.quality_options.edge_upscale;
+
+        self.wait_slices();
+        self.wait_idle()?;
+
+        if was_enabled && !new_enabled {
+            self.restore_hdr()?;
+            self.paired_event(neural_slices::PairedEvent::QualityOff);
+        }
+        if !was_enabled && new_enabled {
+            // Leaving compatibility renderer: free its staging/output buffers immediately.
+            self.destroy_video();
+        }
+        if was_enabled != new_enabled {
+            self.hdr_support_cache.invalidate();
+        }
+
+        // Preserve active HDR target when staying on the float path; `restore_hdr()` already
+        // reset `surface_state.config.target` to SDR when turning quality off.
+        let target = self.surface_state.config.target;
+        self.quality_enabled = new_enabled;
+        self.quality_off = new_off;
+        self.quality_options = rpv::image_quality::Options { target, ..opts };
+
+        // Drop the current graph so the next draw builds for the updated options (hitting
+        // `VkPipelineCache` and skipping inactive passes).
+        if let Some(s) = self.quality.as_ref().and_then(|q| q.slicer.as_ref()) {
+            let (done, late) = s.counts();
+            self.quality_neural.base.0 += done;
+            self.quality_neural.base.1 += late;
+        }
+        self.quality.take();
+        self.quality_neural.next = None;
+        self.quality_neural.next_seen = None;
+        self.quality_neural.discard_prepared();
+        if old_edge != opts.edge_upscale {
+            self.quality_edge_blocked = None;
+        }
+
+        if !new_enabled || opts.neural == NeuralKey::Off {
+            self.quality_neural.cancel_plan();
+            self.quality_neural.plans = None;
+            self.quality_neural.costs.clear();
+            self.quality_neural.cuts.clear();
+            self.quality_neural.cost_entry = None;
+            self.quality_neural.want = None;
+            self.quality_neural.off = None;
+            self.quality_neural.skipped = None;
+            self.quality_neural.decided = None;
+            self.quality_neural.restoration = None;
+            self.quality_neural.restoration_net = None;
+            self.quality_neural.unified_logged = None;
+            if old_neural != opts.neural {
+                self.quality_neural.paired_aside = false;
+                self.quality_neural.paired_turned = false;
+                self.quality_neural.paired_said = false;
+                self.quality_neural.paired_co_refused = false;
+            }
+        } else {
+            if self.quality_neural.models.is_none() {
+                self.quality_neural.models = Some(neural::load_in_background());
+            }
+            if old_neural != opts.neural {
+                self.quality_neural.cancel_plan();
+                self.quality_neural.paired_aside = false;
+                self.quality_neural.paired_turned = false;
+                self.quality_neural.paired_said = false;
+                self.quality_neural.paired_co_refused = false;
+            }
+            self.quality_neural.off = None;
+            self.quality_neural.skipped = None;
+            self.quality_neural.decided = None;
+            self.quality_neural.restoration = None;
+            self.quality_neural.restoration_net = None;
+            self.quality_neural.unified_logged = None;
+        }
+
+        self.ensure_osd_format()?;
+        if let Err(e) = self.ensure_subtitle_format() {
+            eprintln!("rpv: subtitle pipeline format: {e}");
+        }
+        self.subtitle_dirty = true;
+        self.overlay_dirty = true;
+        self.must_present = true;
+        self.video_pts = None;
+        if let Some(p) = &mut self.profile {
+            p.forget_cost();
+        }
+        eprintln!(
+            "rpv: image-mode switch {:.1} ms enabled={} deband={} clean={} dering={} neural={:?}",
+            started.elapsed().as_secs_f64() * 1e3,
+            self.quality_enabled,
+            self.quality_options.deband,
+            self.quality_options.clean,
+            self.quality_options.dering,
+            self.quality_options.neural,
+        );
+        Ok(())
     }
 
     fn quality_fallback(

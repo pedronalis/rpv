@@ -328,11 +328,13 @@ impl Gpu {
                     )
                     .layout(layout)
             };
-            let result = self.device.create_compute_pipelines(
-                vk::PipelineCache::null(),
-                &[stage(shader, c"main"), stage(scaled_shader, c"scaled")],
-                None,
-            );
+            let result = self.with_pipeline_cache(|cache| {
+                self.device.create_compute_pipelines(
+                    cache,
+                    &[stage(shader, c"main"), stage(scaled_shader, c"scaled")],
+                    None,
+                )
+            });
             self.device.destroy_shader_module(shader, None);
             self.device.destroy_shader_module(scaled_shader, None);
             let pipelines = result.map_err(|(_, e)| e)?;

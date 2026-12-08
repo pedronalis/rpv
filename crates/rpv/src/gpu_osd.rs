@@ -9,9 +9,10 @@ pub(super) struct OsdGpu {
     descriptor_layout: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
     format: vk::Format,
+    linear: bool,
     pipeline: vk::Pipeline,
-    /// Pipelines for the other canvas formats, kept so a format switch never compiles.
-    spare: Vec<(vk::Format, vk::Pipeline)>,
+    /// Pipelines for the other `(format, linear)` canvas combinations, kept so a switch never compiles.
+    spare: Vec<((vk::Format, bool), vk::Pipeline)>,
     /// With the quality path on an SDR swapchain: the interface kinds drawn after encoding,
     /// over the swapchain image, so they blend in encoded sRGB like the mockups' CSS.
     interface: Option<(vk::Format, vk::Pipeline)>,
@@ -48,6 +49,7 @@ pub(super) fn other_linear(format: vk::Format) -> Option<vk::Format> {
 /// The OSD pipeline drawing into `format`; `linear` converts colors for the float canvas.
 fn pipeline(
     device: &ash::Device,
+    cache: vk::PipelineCache,
     layout: vk::PipelineLayout,
     linear: bool,
     format: vk::Format,
@@ -106,7 +108,7 @@ fn pipeline(
         let mut rendering =
             vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&formats);
         let pipeline = device.create_graphics_pipelines(
-            vk::PipelineCache::null(),
+            cache,
             &[vk::GraphicsPipelineCreateInfo::default()
                 .stages(&stages)
                 .vertex_input_state(&vertex)
@@ -136,6 +138,7 @@ fn pipeline(
 impl OsdGpu {
     fn new(
         device: &ash::Device,
+        cache: vk::PipelineCache,
         buffer: Buffer,
         format: vk::Format,
         quality_enabled: bool,
@@ -149,6 +152,7 @@ impl OsdGpu {
             descriptor_layout: vk::DescriptorSetLayout::null(),
             layout: vk::PipelineLayout::null(),
             format,
+            linear: quality_enabled,
             pipeline: vk::Pipeline::null(),
             spare: vec![],
             interface: None,
@@ -207,10 +211,13 @@ impl OsdGpu {
                     .buffer_info(&info)],
                 &[],
             );
-            owned.pipeline = pipeline(device, layout, quality_enabled, format)?;
+            owned.pipeline = pipeline(device, cache, layout, quality_enabled, format)?;
             // Built with the player, before the media clock: compiling at the switch was a pause.
             if let Some(other) = other_linear(format).filter(|_| quality_enabled) {
-                owned.spare = vec![(other, pipeline(device, layout, quality_enabled, other)?)];
+                owned.spare = vec![(
+                    (other, quality_enabled),
+                    pipeline(device, cache, layout, quality_enabled, other)?,
+                )];
             }
             Ok(owned)
         }
@@ -241,12 +248,10 @@ impl Drop for OsdGpu {
 }
 impl Gpu {
     pub(super) fn create_osd(&self) -> Res<OsdGpu> {
-        OsdGpu::new(
-            &self.device,
-            self.buffer(32 * 1024 * 1024, vk::BufferUsageFlags::STORAGE_BUFFER)?,
-            self.overlay_format(),
-            self.quality_enabled,
-        )
+        let buffer = self.buffer(32 * 1024 * 1024, vk::BufferUsageFlags::STORAGE_BUFFER)?;
+        let format = self.overlay_format();
+        let linear = self.quality_enabled;
+        self.with_pipeline_cache(|cache| OsdGpu::new(&self.device, cache, buffer, format, linear))
     }
     /// Points the OSD at the overlay format, reusing a kept pipeline. The previous one
     /// is kept too, never destroyed, so no frame in flight has to be waited for.
@@ -256,16 +261,22 @@ impl Gpu {
         let Some(osd) = self.osd.as_mut() else {
             return Ok(());
         };
-        if osd.format == wanted {
+        if osd.format == wanted && osd.linear == linear {
             return Ok(());
         }
-        let next = match osd.spare.iter().position(|(f, _)| *f == wanted) {
+        let next = match osd.spare.iter().position(|(k, _)| *k == (wanted, linear)) {
             Some(i) => osd.spare.swap_remove(i).1,
-            None => pipeline(&self.device, osd.layout, linear, wanted)?,
+            None => {
+                let layout = osd.layout;
+                let guard = self.pipeline_cache.read().unwrap_or_else(|e| e.into_inner());
+                pipeline(&self.device, *guard, layout, linear, wanted)?
+            }
         };
+        let osd = self.osd.as_mut().unwrap();
         let old = std::mem::replace(&mut osd.pipeline, next);
-        osd.spare.push((osd.format, old));
+        osd.spare.push(((osd.format, osd.linear), old));
         osd.format = wanted;
+        osd.linear = linear;
         Ok(())
     }
     pub(super) fn upload_osd(&mut self, words: Option<&[u32]>) -> Res<()> {
@@ -292,8 +303,12 @@ impl Gpu {
                     self.wait_idle()?;
                     unsafe { self.device.destroy_pipeline(old, None) };
                 }
+                let layout = self.osd.as_ref().unwrap().layout;
+                let built = self.with_pipeline_cache(|cache| {
+                    pipeline(&self.device, cache, layout, false, format)
+                })?;
                 let osd = self.osd.as_mut().unwrap();
-                osd.interface = Some((format, pipeline(&self.device, osd.layout, false, format)?));
+                osd.interface = Some((format, built));
             }
         }
         // Only new words are copied: a subtitle or HDR change recomposes the picture
@@ -767,6 +782,7 @@ mod tests {
             });
             let result = OsdGpu::new(
                 &device,
+                vk::PipelineCache::null(),
                 Buffer {
                     handle: vk::Buffer::from_raw(1),
                     memory: vk::DeviceMemory::from_raw(2),

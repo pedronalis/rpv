@@ -196,9 +196,11 @@ impl Plan {
         self.settings.linear_fp16 && !self.separable_2d()
     }
     pub fn tone_is_clamp(&self) -> bool {
-        !self.settings.measure_peak
+        let by_words = !self.settings.measure_peak
             && self.parameter_words[2][4] == 0
-            && self.parameter_words[2][3] == self.parameter_words[2][5]
+            && self.parameter_words[2][3] == self.parameter_words[2][5];
+        debug_assert_eq!(by_words, tone_is_clamp(&self.settings));
+        by_words
     }
     pub fn has_margins(&self) -> bool {
         self.settings.origin != [0, 0] || self.settings.output != self.settings.canvas
@@ -472,7 +474,13 @@ fn edge_plane_bytes(settings: &Settings) -> u64 {
         0
     }
 }
-fn restore_bytes(settings: &Settings) -> u64 {
+pub(crate) fn tone_is_clamp(settings: &Settings) -> bool {
+    !settings.measure_peak
+        && (settings.target.black_nits as f32).to_bits() == 0
+        && (settings.source_peak_nits as f32).to_bits()
+            == (settings.source_peak_nits.min(settings.target.peak_nits) as f32).to_bits()
+}
+pub(crate) fn restore_bytes(settings: &Settings) -> u64 {
     let s = settings.source;
     // The 2x network reads the raw planes and hands a finished picture to the conversion.
     if settings.neural && settings.edge {

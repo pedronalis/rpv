@@ -112,8 +112,9 @@ pub(super) struct Subtitles {
     layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
     pub(super) format: vk::Format,
-    /// Pipelines for the other canvas formats, kept so a format switch never compiles.
-    spare: Vec<(vk::Format, vk::Pipeline)>,
+    linear: bool,
+    /// Pipelines for the other `(format, linear)` canvas combinations, kept so a switch never compiles.
+    spare: Vec<((vk::Format, bool), vk::Pipeline)>,
     pub uploaded_bytes: u64,
     frame: Frame,
 }
@@ -142,6 +143,7 @@ impl Drop for Subtitles {
 /// The subtitle pipeline drawing into `format`; `linear` converts colors for the float canvas.
 fn pipeline(
     device: &ash::Device,
+    cache: vk::PipelineCache,
     layout: vk::PipelineLayout,
     linear: bool,
     format: vk::Format,
@@ -203,7 +205,7 @@ fn pipeline(
             vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&formats);
         let pipeline = device
             .create_graphics_pipelines(
-                vk::PipelineCache::null(),
+                cache,
                 &[vk::GraphicsPipelineCreateInfo::default()
                     .stages(&stages)
                     .vertex_input_state(&vertex)
@@ -237,16 +239,22 @@ impl Gpu {
             self.subtitle_dirty = true;
             return Ok(());
         };
-        if s.format == wanted {
+        if s.format == wanted && s.linear == linear {
             return Ok(());
         }
-        let next = match s.spare.iter().position(|(f, _)| *f == wanted) {
+        let next = match s.spare.iter().position(|(k, _)| *k == (wanted, linear)) {
             Some(i) => s.spare.swap_remove(i).1,
-            None => pipeline(&self.device, s.layout, linear, wanted)?,
+            None => {
+                let layout = s.layout;
+                let guard = self.pipeline_cache.read().unwrap_or_else(|e| e.into_inner());
+                pipeline(&self.device, *guard, layout, linear, wanted)?
+            }
         };
+        let s = self.subtitles.as_mut().unwrap();
         let old = std::mem::replace(&mut s.pipeline, next);
-        s.spare.push((s.format, old));
+        s.spare.push(((s.format, s.linear), old));
         s.format = wanted;
+        s.linear = linear;
         self.subtitle_dirty = true;
         Ok(())
     }
@@ -281,6 +289,7 @@ impl Gpu {
                 layout: vk::PipelineLayout::null(),
                 pipeline: vk::Pipeline::null(),
                 format: self.overlay_format(),
+                linear: self.quality_enabled,
                 spare: vec![],
                 uploaded_bytes: 0,
                 frame: Frame::default(),
@@ -347,17 +356,21 @@ impl Gpu {
                     .buffer_info(&buffers)],
                 &[],
             );
-            out.pipeline = pipeline(&self.device, out.layout, self.quality_enabled, out.format)?;
-            // Prebuilt here, before the media clock: turning the 2x network on or off flips the
-            // canvas between fp16 and fp32, and compiling then cost a visible pause.
-            if let Some(other) =
-                super::osd::other_linear(out.format).filter(|_| self.quality_enabled)
-            {
-                out.spare = vec![(
-                    other,
-                    pipeline(&self.device, out.layout, self.quality_enabled, other)?,
-                )];
-            }
+            self.with_pipeline_cache(|cache| -> Res<()> {
+                out.pipeline =
+                    pipeline(&self.device, cache, out.layout, self.quality_enabled, out.format)?;
+                // Prebuilt here, before the media clock: turning the 2x network on or off flips the
+                // canvas between fp16 and fp32, and compiling then cost a visible pause.
+                if let Some(other) =
+                    super::osd::other_linear(out.format).filter(|_| self.quality_enabled)
+                {
+                    out.spare = vec![(
+                        (other, self.quality_enabled),
+                        pipeline(&self.device, cache, out.layout, self.quality_enabled, other)?,
+                    )];
+                }
+                Ok(())
+            })?;
             Ok(out)
         }
     }
