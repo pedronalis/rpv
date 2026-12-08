@@ -907,11 +907,20 @@ impl Decoder {
     /// Create a decoder from the container stream description. A non-empty
     /// `extradata` is an AudioSpecificConfig; otherwise the input is ADTS.
     pub fn new(stream: &StreamInfo) -> Result<Self> {
+        if stream.time_base.num <= 0 || stream.time_base.den <= 0 {
+            return Err(Error::Invalid(format!(
+                "aac: invalid time_base {}/{}",
+                stream.time_base.num, stream.time_base.den
+            )));
+        }
         let config = if stream.extradata.is_empty() {
             None
         } else {
             Some(parse_audio_specific_config(&stream.extradata)?)
         };
+        if config.as_ref().is_some_and(|c| c.sample_rate == 0) {
+            return Err(Error::Unsupported("aac: sample rate 0".into()));
+        }
         let core_sample_rate = config
             .as_ref()
             .map_or(stream.sample_rate, |c| c.sample_rate);
@@ -1068,10 +1077,10 @@ impl Decoder {
     }
 
     fn apply_audio_config(&mut self, config: AudioConfig) -> Result<()> {
-        if config.sampling_index >= 13 {
+        if config.sampling_index >= 13 || config.sample_rate == 0 {
             return Err(Error::Unsupported(format!(
-                "aac: sampling index {}",
-                config.sampling_index
+                "aac: sampling index {} rate {}",
+                config.sampling_index, config.sample_rate
             )));
         }
         self.core_sample_rate = config.sample_rate;
@@ -1105,6 +1114,17 @@ impl Decoder {
     fn adts_configure(&mut self, header: &AdtsHeader) -> Result<()> {
         // Profiles 0-3 are AAC Main, LC, SSR and LTP.
         if header.channel_config == 0 {
+            if header.sampling_index >= 13 || header.sample_rate == 0 {
+                return Err(Error::Unsupported(format!(
+                    "aac: adts sampling index {} rate {}",
+                    header.sampling_index, header.sample_rate
+                )));
+            }
+            self.core_sample_rate = header.sample_rate;
+            if !self.sbr_enabled {
+                self.sample_rate = header.sample_rate;
+            }
+            self.sampling_index = header.sampling_index;
             return self.set_object_type(header.object_type);
         }
         self.apply_audio_config(AudioConfig {
@@ -1342,11 +1362,12 @@ impl Decoder {
                         .into_iter()
                         .filter(|&(_, _, pos, _)| pos != OFF)
                         .collect();
-                    let sample_rate = if sampling_index < 13 {
-                        SAMPLE_RATES[sampling_index]
-                    } else {
-                        self.sample_rate
-                    };
+                    if sampling_index >= 13 {
+                        return Err(Error::Unsupported(format!(
+                            "aac: pce sampling index {sampling_index}"
+                        )));
+                    }
+                    let sample_rate = SAMPLE_RATES[sampling_index];
                     self.apply_audio_config(AudioConfig {
                         object_type: self.object_type,
                         sampling_index,
@@ -1635,9 +1656,12 @@ impl Decoder {
         }
         let begin = (from - first) * channels;
         let stop = (to - first) * channels;
-        let pts = base
-            + (offset + from - first) as i64 * self.time_base.den
-                / (self.sample_rate as i64 * self.time_base.num);
+        let pts = scale_pts(
+            base,
+            offset + from - first,
+            self.time_base,
+            self.sample_rate,
+        );
         self.queue.push_back((
             AudioFrame {
                 pts,
@@ -1724,9 +1748,7 @@ impl AudioDecoder for Decoder {
                 pos += header.frame_length;
             }
             if consumed > 0 {
-                self.next_pts = base
-                    + consumed as i64 * self.time_base.den
-                        / (self.sample_rate as i64 * self.time_base.num);
+                self.next_pts = scale_pts(base, consumed, self.time_base, self.sample_rate);
             }
         } else {
             let samples = if self.er_elements.is_empty() {
@@ -1736,9 +1758,7 @@ impl AudioDecoder for Decoder {
             };
             let frame_samples = samples.len() / self.output_channels.max(1);
             self.push_frame(samples, base, 0);
-            self.next_pts = base
-                + frame_samples as i64 * self.time_base.den
-                    / (self.sample_rate as i64 * self.time_base.num);
+            self.next_pts = scale_pts(base, frame_samples, self.time_base, self.sample_rate);
         }
         Ok(())
     }
@@ -1755,6 +1775,16 @@ impl AudioDecoder for Decoder {
         // delayed samples beyond the overlap already held in the channel state.
         self.next_pts = 0;
     }
+}
+
+fn scale_pts(base: i64, samples: usize, time_base: Rational, sample_rate: u32) -> i64 {
+    if sample_rate == 0 || time_base.num <= 0 || time_base.den <= 0 {
+        return base;
+    }
+    let denom = i128::from(sample_rate) * i128::from(time_base.num);
+    let delta = (samples as i128 * i128::from(time_base.den)) / denom;
+    let delta = delta.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
+    base.saturating_add(delta)
 }
 
 /// Samples per frame: 1024 or 960, halved for the low-delay coder.
@@ -1956,5 +1986,47 @@ mod asc_tests {
             assert!((out[i] - (down * scale) as f32).abs() < 1e-9);
             assert!((out[i + half] - (-up * scale) as f32).abs() < 1e-9);
         }
+    }
+
+    #[test]
+    fn zero_sample_rate_or_non_positive_time_base_never_panics() {
+        let bad_tb = StreamInfo {
+            index: 0,
+            kind: rpv_core::StreamKind::Audio,
+            codec: rpv_core::Codec::Aac,
+            time_base: Rational { num: 0, den: 90_000 },
+            extradata: Vec::new(),
+            width: 0,
+            height: 0,
+            sample_rate: 48_000,
+            channels: 2,
+            language: None,
+            title: None,
+            default: false,
+            forced: false,
+        };
+        assert!(Decoder::new(&bad_tb).is_err());
+        let mut neg_tb = bad_tb.clone();
+        neg_tb.time_base.num = -1;
+        assert!(Decoder::new(&neg_tb).is_err());
+
+        // ADTS mode with stream.sample_rate == 0 and channel_config == 0 must populate sample_rate.
+        let mut adts_zero = bad_tb;
+        adts_zero.time_base = Rational { num: 1, den: 90_000 };
+        adts_zero.sample_rate = 0;
+        let mut dec = Decoder::new(&adts_zero).unwrap();
+        let hdr = AdtsHeader {
+            object_type: AOT_LC,
+            sampling_index: 3, // 48 kHz
+            sample_rate: 48_000,
+            channel_config: 0,
+            crc_absent: true,
+            header_len: 7,
+            frame_length: 7,
+            raw_blocks: 1,
+        };
+        dec.adts_configure(&hdr).unwrap();
+        assert_eq!(dec.sample_rate, 48_000);
+        assert_eq!(scale_pts(100, 1024, Rational { num: 1, den: 90_000 }, 0), 100);
     }
 }
