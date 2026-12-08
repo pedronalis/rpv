@@ -64,13 +64,13 @@ struct RingSlot {
 }
 
 /// Right-sizes the DPB image array to the stream's actual reference depth plus downstream
-/// headroom (`READY = 6` buffered frames + active display/RIFE leases), avoiding 64-layer
-/// (~1.6 GiB at 4K 10-bit) allocations.
+/// headroom (`sync_channel(6)` + `pending(6)` + `current` + `FRAMES_IN_FLIGHT = 2` + decode target),
+/// avoiding 64-layer (~1.6 GiB at 4K 10-bit) allocations without starving playback leases.
 pub(crate) fn dpb_pool_layers(codec: Codec, sps_dpb: Option<u32>) -> u32 {
     match codec {
-        Codec::H264 | Codec::Hevc => sps_dpb.unwrap_or(16).saturating_add(6).clamp(16, 24),
-        Codec::Av1 | Codec::Vp9 => 16,
-        _ => 16,
+        Codec::H264 | Codec::Hevc => sps_dpb.unwrap_or(16).saturating_add(16).clamp(20, 32),
+        Codec::Av1 | Codec::Vp9 => 22,
+        _ => 20,
     }
 }
 
@@ -260,6 +260,7 @@ impl VideoSession {
     }
     pub fn acquire(&mut self) -> Result<Arc<Image>> {
         self.reclaim_completed()?;
+        let mut external_waits = 0u32;
         loop {
             let oldest_in_flight = {
                 let mut pool = self
@@ -292,10 +293,18 @@ impl VideoSession {
                     .min()
             };
             let Some(wait_val) = oldest_in_flight else {
+                // Transient downstream backpressure (presenter/interpolation still retiring a
+                // frame): wait briefly on this background decode thread before discarding a packet.
+                if external_waits < 150 {
+                    external_waits += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    continue;
+                }
                 return Err(Error::Invalid(
                     "all video image leases are still in use".into(),
                 ));
             };
+            external_waits = 0;
             self.timeline
                 .wait(wait_val)
                 .inspect_err(|_| self.uncertain = true)?;
@@ -556,13 +565,13 @@ mod tests {
 
     #[test]
     fn dpb_pool_layers_right_sizes_by_codec_and_sps_depth() {
-        assert_eq!(dpb_pool_layers(Codec::H264, Some(1)), 16);
-        assert_eq!(dpb_pool_layers(Codec::H264, Some(4)), 16);
-        assert_eq!(dpb_pool_layers(Codec::Hevc, Some(10)), 16);
-        assert_eq!(dpb_pool_layers(Codec::Hevc, Some(12)), 18);
-        assert_eq!(dpb_pool_layers(Codec::Hevc, Some(16)), 22);
-        assert_eq!(dpb_pool_layers(Codec::H264, Some(20)), 24);
-        assert_eq!(dpb_pool_layers(Codec::Av1, None), 16);
-        assert_eq!(dpb_pool_layers(Codec::Vp9, None), 16);
+        assert_eq!(dpb_pool_layers(Codec::H264, Some(1)), 20);
+        assert_eq!(dpb_pool_layers(Codec::H264, Some(4)), 20);
+        assert_eq!(dpb_pool_layers(Codec::Hevc, Some(8)), 24);
+        assert_eq!(dpb_pool_layers(Codec::Hevc, Some(12)), 28);
+        assert_eq!(dpb_pool_layers(Codec::Hevc, Some(16)), 32);
+        assert_eq!(dpb_pool_layers(Codec::H264, Some(20)), 32);
+        assert_eq!(dpb_pool_layers(Codec::Av1, None), 22);
+        assert_eq!(dpb_pool_layers(Codec::Vp9, None), 22);
     }
 }
