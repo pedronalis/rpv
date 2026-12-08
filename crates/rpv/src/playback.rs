@@ -1037,6 +1037,10 @@ mod seek_parity_tests {
     fn skipping_disposable_packets_during_seek_preserves_exact_landing_frame() {
         for (rel, times) in [
             ("../../test-data/hevc.mkv", [0.6, 1.2, 1.8].as_slice()),
+            ("../../test-data/h264.mkv", [0.6, 1.2, 1.8].as_slice()),
+            ("../../test-data/av1.mkv", [0.6, 1.2, 1.8].as_slice()),
+            ("../../test-data/matrix-av1-aac.mkv", [1.0, 2.5, 4.0].as_slice()),
+            ("../../test-data/mp4-vp9.mp4", [0.6, 1.2, 1.8].as_slice()),
             ("../../test-data/controls.mkv", [15.0, 55.0, 100.0].as_slice()),
         ] {
             let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);

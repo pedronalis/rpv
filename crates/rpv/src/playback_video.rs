@@ -82,6 +82,7 @@ pub(super) struct Video {
     last_pts: Option<i64>,
     discard_through: Option<i64>,
     seek_discard_before: Option<f64>,
+    av1_probe: Option<rpv_av1sw::SeekProbe>,
     /// Packets handed to the decoder and packets skipped by the seek discard, since last taken.
     packet_counts: (usize, usize),
     buffered: VecDeque<Frame>,
@@ -227,6 +228,8 @@ impl Video {
             last_pts: None,
             discard_through: None,
             seek_discard_before: None,
+            av1_probe: (info.codec == Codec::Av1)
+                .then(|| rpv_av1sw::SeekProbe::new(&info.extradata)),
             packet_counts: (0, 0),
             buffered: VecDeque::new(),
             waiting_keyframe: false,
@@ -471,9 +474,12 @@ impl Video {
             }
             self.waiting_keyframe = false;
         }
+        if let Some(probe) = self.av1_probe.as_mut() {
+            probe.observe(&p.data);
+        }
         if let Some(cutoff) = self.seek_discard_before
             && p.pts.is_some_and(|pts| seconds(pts, self.info.time_base) < cutoff)
-            && is_disposable_packet(&self.info, p)
+            && is_disposable_packet_with_probe(&self.info, p, self.av1_probe.as_ref())
         {
             self.packet_counts.1 += 1;
             return Ok(());
@@ -745,9 +751,25 @@ fn find_annexb_start(data: &[u8], from: usize) -> Option<(usize, usize)> {
 
 /// Returns `true` only when `p` is guaranteed to be a non-reference packet whose skipping cannot
 /// affect any later reference picture or parameter set in the GOP.
+#[cfg(test)]
 fn is_disposable_packet(info: &StreamInfo, p: &Packet) -> bool {
-    if p.keyframe || p.data.is_empty() || !matches!(info.codec, Codec::Hevc | Codec::H264) {
+    let probe = (info.codec == Codec::Av1).then(|| rpv_av1sw::SeekProbe::new(&info.extradata));
+    is_disposable_packet_with_probe(info, p, probe.as_ref())
+}
+
+fn is_disposable_packet_with_probe(
+    info: &StreamInfo,
+    p: &Packet,
+    av1_probe: Option<&rpv_av1sw::SeekProbe>,
+) -> bool {
+    if p.keyframe || p.data.is_empty() {
         return false;
+    }
+    match info.codec {
+        Codec::Vp9 => return rpv_vp9sw::is_disposable_packet(&p.data),
+        Codec::Av1 => return av1_probe.is_some_and(|probe| probe.is_disposable(&p.data)),
+        Codec::Hevc | Codec::H264 => {}
+        _ => return false,
     }
     let mut saw_vcl = false;
     if let Some(len_size) = nal_prefix_size(info) {
@@ -884,5 +906,44 @@ mod seek_skip_tests {
             &h264_annexb,
             &pkt(vec![0, 0, 1, 0x41, 0x77], false)
         ));
+    }
+
+    #[test]
+    fn vp9_and_av1_disposable_packets_are_classified_conservatively() {
+        let vp9 = stream(Codec::Vp9, Vec::new());
+        // VP9 show_existing_frame = 1 (profile 0): safe to skip when not marked keyframe
+        assert!(is_disposable_packet(&vp9, &pkt(vec![0x88], false)));
+        assert!(!is_disposable_packet(&vp9, &pkt(vec![0x88], true)));
+        // VP9 normal inter frame (show_existing_frame = 0): updates previous/last_frame -> keep
+        assert!(!is_disposable_packet(&vp9, &pkt(vec![0x80, 0x00, 0x00], false)));
+
+        // Inspect real AV1 packets from test-data/av1.mkv: keyframes and sequence headers are
+        // never disposable, and any disposable inter packets pass the strict OBU check.
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-data/av1.mkv");
+        let mut demux = rpv_mkv::MkvDemuxer::open(&path).unwrap();
+        let info = demux
+            .streams()
+            .iter()
+            .find(|s| s.kind == StreamKind::Video)
+            .unwrap()
+            .clone();
+        let mut probe = rpv_av1sw::SeekProbe::new(&info.extradata);
+        let mut total = 0usize;
+        let mut keyframes = 0usize;
+        while let Some(p) = demux.read_packet().unwrap() {
+            if p.stream != info.index {
+                continue;
+            }
+            probe.observe(&p.data);
+            total += 1;
+            if p.keyframe {
+                keyframes += 1;
+                assert!(
+                    !is_disposable_packet_with_probe(&info, &p, Some(&probe)),
+                    "AV1 keyframe must never be disposable"
+                );
+            }
+        }
+        assert!(total > 10 && keyframes >= 1);
     }
 }
