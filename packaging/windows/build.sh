@@ -6,14 +6,21 @@
 set -euo pipefail
 zip=$(realpath "${1:?released zip}")
 version=${2:?version}
+version=${version#v}
+version=${version#V}
 root=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
 work=$root/target/windows-setup
 prefix=${INNO_PREFIX:-$HOME/.cache/rpv-windows/wine-inno}
+objdump_bin=${OBJDUMP:-$(command -v x86_64-w64-mingw32-objdump || command -v objdump)}
 
 rm -rf "$work"
 mkdir -p "$work/stage" "$work/unzip"
 unzip -q "$zip" -d "$work/unzip"
 cp "$work/unzip/rpv/bin/rpv.exe" "$work/stage/"
+if "$objdump_bin" -p "$work/stage/rpv.exe" | grep -iE 'DLL Name:.*\b(avcodec|avformat|avutil|swscale|swresample)' >/dev/null; then
+    echo "error: rpv.exe links an FFmpeg DLL" >&2
+    exit 1
+fi
 # Always source the clean versioned config (never recycle old zip configs or QA scripts).
 sed 's/$/\r/' "$root/packaging/rpv.conf" > "$work/stage/rpv.conf"
 cp -r "$work/unzip/rpv/share/rpv/models" "$work/stage/"
@@ -26,7 +33,11 @@ cp "$root/packaging/windows/rpv.iss" "$work/"
 test -s "$work/out/rpv-inno.exe"
 [ "${3:-}" = inno ] && exit 0
 
-RPV_SETUP_PAYLOAD=$work/out/rpv-inno.exe RPV_SETUP_VERSION=$version cargo build --release --target x86_64-pc-windows-gnu -p rpv-setup
+RPV_SETUP_PAYLOAD=$work/out/rpv-inno.exe RPV_SETUP_VERSION=$version cargo build --release --locked --target x86_64-pc-windows-gnu -p rpv-setup
 # The CPU guard gives each checkout its own target folder; the release profile keeps debug info.
 x86_64-w64-mingw32-strip -o "$work/rpv-setup.exe" "${CARGO_TARGET_DIR:-$root/target}/x86_64-pc-windows-gnu/release/rpv-setup.exe"
+if "$objdump_bin" -p "$work/rpv-setup.exe" | grep -iE 'DLL Name:.*\b(avcodec|avformat|avutil|swscale|swresample)' >/dev/null; then
+    echo "error: rpv-setup.exe links an FFmpeg DLL" >&2
+    exit 1
+fi
 sha256sum "$work/stage/rpv.exe" "$work/out/rpv-inno.exe" "$work/rpv-setup.exe"

@@ -34,6 +34,13 @@ pub enum Lang {
     Ja,
 }
 
+/// Internal wrapper exit codes (100..=104), kept separate from Inno Setup's own codes (1..=8).
+pub const EXIT_EMPTY_PAYLOAD: u32 = 100;
+pub const EXIT_TEMP_DIR: u32 = 101;
+pub const EXIT_EXTRACT: u32 = 102;
+pub const EXIT_LAUNCH: u32 = 103;
+pub const EXIT_INTERRUPTED: u32 = 104;
+
 struct Words {
     name: &'static str,
     welcome: [&'static str; 2],
@@ -41,6 +48,11 @@ struct Words {
     done: [&'static str; 2],
     confirm: &'static str,
     error: [&'static str; 2],
+    err_empty_payload: &'static str,
+    err_temp_dir: &'static str,
+    err_extract: &'static str,
+    err_launch: &'static str,
+    err_interrupted: &'static str,
     install: &'static str,
     open: &'static str,
     retry: &'static str,
@@ -54,6 +66,11 @@ static PT: Words = Words {
     done: ["Pronto", ""],
     confirm: "Confirme o rpv como padrão no Windows.",
     error: ["Não deu para instalar", "Feche o rpv e tente de novo."],
+    err_empty_payload: "Instalador incompleto. Baixe de novo.",
+    err_temp_dir: "Sem permissão na pasta temporária.",
+    err_extract: "Não deu para extrair. Verifique o espaço em disco.",
+    err_launch: "Não deu para iniciar o instalador. Veja rpv-setup.log.",
+    err_interrupted: "A instalação foi interrompida. Tente de novo.",
     install: "Instalar",
     open: "Abrir o rpv",
     retry: "Tentar de novo",
@@ -66,6 +83,11 @@ static EN: Words = Words {
     done: ["Done", ""],
     confirm: "Confirm rpv as the default in Windows.",
     error: ["Couldn’t install", "Close rpv and try again."],
+    err_empty_payload: "Installer is incomplete. Download it again.",
+    err_temp_dir: "Could not create a temporary folder.",
+    err_extract: "Could not unpack files. Check free disk space.",
+    err_launch: "Could not start the installer. See rpv-setup.log.",
+    err_interrupted: "Installation was interrupted. Try again.",
     install: "Install",
     open: "Open rpv",
     retry: "Try again",
@@ -78,6 +100,11 @@ static ZH: Words = Words {
     done: ["完成", ""],
     confirm: "请在 Windows 中将 rpv 设为默认。",
     error: ["无法安装", "请关闭 rpv 后重试。"],
+    err_empty_payload: "安装程序不完整，请重新下载。",
+    err_temp_dir: "无法创建临时文件夹。",
+    err_extract: "无法解压文件，请检查磁盘空间。",
+    err_launch: "无法启动安装程序，请查看 rpv-setup.log。",
+    err_interrupted: "安装已中断，请重试。",
     install: "安装",
     open: "打开 rpv",
     retry: "重试",
@@ -90,6 +117,11 @@ static JA: Words = Words {
     done: ["完了", ""],
     confirm: "Windows で rpv を既定に設定してください。",
     error: ["インストールできませんでした", "rpv を閉じて、もう一度お試しください。"],
+    err_empty_payload: "インストーラーが不完全です。もう一度ダウンロードしてください。",
+    err_temp_dir: "一時フォルダーを作成できませんでした。",
+    err_extract: "ファイルを展開できませんでした。空き容量を確認してください。",
+    err_launch: "インストーラーを起動できませんでした。rpv-setup.log を確認してください。",
+    err_interrupted: "インストールが中断されました。もう一度お試しください。",
     install: "インストール",
     open: "rpv を開く",
     retry: "もう一度",
@@ -261,13 +293,27 @@ impl Scene {
         }
     }
 
+    /// Localized error subtitle for `exit` (distinguishing internal wrapper codes 100..=104
+    /// from Inno Setup's own exit codes 1..=8).
+    pub fn error_subtitle(lang: Lang, exit: Option<u32>) -> &'static str {
+        let w = lang.words();
+        match exit {
+            Some(EXIT_EMPTY_PAYLOAD) => w.err_empty_payload,
+            Some(EXIT_TEMP_DIR) => w.err_temp_dir,
+            Some(EXIT_EXTRACT) => w.err_extract,
+            Some(EXIT_LAUNCH) => w.err_launch,
+            Some(EXIT_INTERRUPTED) => w.err_interrupted,
+            _ => w.error[1],
+        }
+    }
+
     fn words(&self, s: State) -> [&'static str; 2] {
         let w = self.lang.words();
         match s {
             State::Welcome => w.welcome,
             State::Installing => w.installing,
             State::Done | State::Closing => [w.done[0], if self.as_default { w.confirm } else { "" }],
-            State::Error => w.error,
+            State::Error => [w.error[0], Self::error_subtitle(self.lang, self.exit)],
         }
     }
 
@@ -752,5 +798,36 @@ mod tests {
         assert!(now > 4.4);
         assert_eq!(scene.press(Some(Hit::Close), now), Some(Action::Hide));
         assert_eq!(scene.press(Some(Hit::Close), now), None);
+    }
+
+    #[test]
+    fn internal_error_codes_map_distinct_localized_subtitles_within_window_width() {
+        let mut fonts = Fonts::new();
+        let codes = [
+            EXIT_EMPTY_PAYLOAD,
+            EXIT_TEMP_DIR,
+            EXIT_EXTRACT,
+            EXIT_LAUNCH,
+            EXIT_INTERRUPTED,
+        ];
+        for lang in Lang::ALL {
+            let fallback = Scene::error_subtitle(lang, Some(2));
+            let mut seen = std::collections::HashSet::new();
+            seen.insert(fallback);
+            for code in codes {
+                let sub = Scene::error_subtitle(lang, Some(code));
+                assert!(!sub.is_empty(), "{lang:?} code {code}");
+                assert!(
+                    seen.insert(sub),
+                    "{lang:?} code {code} duplicated subtitle: {sub}"
+                );
+                let run = fonts.run(sub, Style { italic: true, ..Style::new(18.0).sc(lang == Lang::Zh) }, 1.0);
+                assert!(
+                    run.width <= 680.0,
+                    "{lang:?} code {code} subtitle too wide ({:.1} px): {sub}",
+                    run.width
+                );
+            }
+        }
     }
 }

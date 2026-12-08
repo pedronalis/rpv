@@ -28,6 +28,12 @@ FileExtensions:
   - mpeg
   - vob
 ProductCode: '{6B0F2D4E-9A57-4C1B-8E3A-52D7C1A0F7E1}_is1'
+AppsAndFeaturesEntries:
+  - DisplayName: rpv
+    Publisher: Pedro Guina Saltareli
+    DisplayVersion: "2026.12.5"
+    ProductCode: '{6B0F2D4E-9A57-4C1B-8E3A-52D7C1A0F7E1}_is1'
+    InstallerType: inno
 ReleaseDate: 2026-12-07
 Installers:
   - Architecture: x64

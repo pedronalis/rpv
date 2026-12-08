@@ -249,9 +249,9 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
 }
 /// Extensions that next and previous step through: video, then audio-only music files.
 const PLAYABLE: &[&str] = &[
-    "mkv", "mp4", "m4v", "avi", "mov", "webm", "ts", "m2ts", "mpg", "mpeg", "wmv", "flv", "ogv",
-    "mka", "mp3", "flac", "ogg", "oga", "opus", "m4a", "m4b", "aac", "wav", "ape", "wv", "tta",
-    "dsf", "dff", "amr", "awb", "wma", "aif", "aiff", "ac3", "dts", "mp2",
+    "mkv", "mp4", "m4v", "avi", "mov", "webm", "ts", "m2ts", "mts", "mpg", "mpeg", "vob", "wmv",
+    "asf", "flv", "ogv", "mka", "mp3", "flac", "ogg", "oga", "opus", "m4a", "m4b", "aac", "wav",
+    "ape", "wv", "tta", "dsf", "dff", "amr", "awb", "wma", "aif", "aiff", "ac3", "dts", "mp2",
 ];
 /// A media file by its extension; hidden names are not (`._01.mkv` is the Mac's resource
 /// fork beside `01.mkv` on a drive it once wrote).
@@ -543,4 +543,25 @@ pub fn state_path() -> PathBuf {
             PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/state")
         });
     base.join("rpv/posicoes.tsv")
+}
+
+#[cfg(test)]
+mod playable_tests {
+    use super::*;
+
+    #[test]
+    fn playable_includes_asf_mts_and_vob() {
+        let dir = std::env::temp_dir().join(format!("rpv-playable-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        for name in ["ep01.asf", "ep02.MTS", "ep03.vob", "notes.txt"] {
+            fs::write(dir.join(name), b"").unwrap();
+        }
+        let found = playable_in(&dir).unwrap();
+        let names: Vec<String> = found
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["ep01.asf", "ep02.MTS", "ep03.vob"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

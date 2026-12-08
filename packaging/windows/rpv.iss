@@ -13,7 +13,7 @@ AppId={{6B0F2D4E-9A57-4C1B-8E3A-52D7C1A0F7E1}
 AppName=rpv
 AppVersion={#AppVersion}
 AppVerName=rpv
-AppPublisher=rpv
+AppPublisher=Pedro Guina Saltareli
 VersionInfoVersion={#AppVersion}
 DefaultDirName={autopf}\rpv
 DisableDirPage=yes
@@ -45,9 +45,13 @@ Source: "{#Stage}\models\*"; DestDir: "{app}\share\rpv\models"; Flags: ignorever
 ; The tested defaults; a config the person already has is never replaced.
 Source: "{#Stage}\rpv.conf"; DestDir: "{userappdata}\rpv"; Flags: onlyifdoesntexist uninsneveruninstall
 
+[InstallDelete]
+; Remove retired neural model files on upgrade so old weights do not linger.
+Type: files; Name: "{app}\share\rpv\models\rpv-restore2x-anime-v1.rpvnn"
+
 [Icons]
 Name: "{autoprograms}\rpv"; Filename: "{app}\bin\rpv.exe"
-Name: "{autodesktop}\rpv"; Filename: "{app}\bin\rpv.exe"
+Name: "{autodesktop}\rpv"; Filename: "{app}\bin\rpv.exe"; Check: not IsRpvUpdate
 
 ; "Open with" for the containers the player reads, and the same list under the app's
 ; capabilities, so Settings > Default apps has a page for rpv. The choice stays with the person.
@@ -73,6 +77,11 @@ Root: HKA; Subkey: "Software\RegisteredApplications"; ValueType: string; ValueNa
 var
   ProgressWnd: Integer;
   LastPercent: Integer;
+
+function IsRpvUpdate: Boolean;
+begin
+  Result := ExpandConstant('{param:RPVUPDATE|0}') = '1';
+end;
 
 function InitializeSetup(): Boolean;
 begin

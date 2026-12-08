@@ -4,7 +4,10 @@
 
 use crate::conf;
 use crate::paint::Painter;
-use crate::scene::{Action, Frame, Hit, Lang, Scene, State};
+use crate::scene::{
+    Action, EXIT_EMPTY_PAYLOAD, EXIT_EXTRACT, EXIT_INTERRUPTED, EXIT_LAUNCH, EXIT_TEMP_DIR, Frame,
+    Hit, Lang, Scene, State,
+};
 use crate::text::Fonts;
 use std::cell::{Cell, RefCell};
 use std::ffi::OsStr;
@@ -200,20 +203,48 @@ fn wait_for_pid(pid: u32) {
     }
 }
 
+fn append_setup_log(path: &std::path::Path, msg: &str) {
+    use std::io::Write;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(f, "[{stamp}] rpv-setup: {msg}");
+    }
+}
+
 /// One install attempt: the carried setup written to a fresh private folder, run silently,
-/// then removed. Any failure is a nonzero code.
-fn attempt(hwnd: isize, lang: &str, wait_pid: Option<u32>) -> u32 {
+/// then removed. Internal wrapper failures use codes `100..=104` so they never collide with
+/// Inno Setup's own exit codes (`1..=8`). Diagnostic lines are recorded in `%TEMP%\rpv-setup.log`.
+fn attempt(hwnd: isize, lang: &str, wait_pid: Option<u32>, update: bool) -> u32 {
+    let log_path = std::env::temp_dir().join("rpv-setup.log");
+    append_setup_log(
+        &log_path,
+        &format!(
+            "start lang={lang} update={update} wait_pid={:?} payload_bytes={}",
+            wait_pid,
+            PAYLOAD.len()
+        ),
+    );
     if PAYLOAD.is_empty() {
-        return 2;
+        append_setup_log(&log_path, "error code=100 embedded payload is empty");
+        return EXIT_EMPTY_PAYLOAD;
     }
     if let Some(pid) = wait_pid {
         wait_for_pid(pid);
     }
-    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
     let dir = std::env::temp_dir().join(format!("rpv-setup-{}-{stamp}", std::process::id()));
     // A folder that already exists is not ours: never run a setup from it.
-    if std::fs::create_dir(&dir).is_err() {
-        return 3;
+    if let Err(e) = std::fs::create_dir(&dir) {
+        append_setup_log(&log_path, &format!("error code=101 create_dir {}: {e}", dir.display()));
+        return EXIT_TEMP_DIR;
     }
     let exe = dir.join("rpv-inno.exe");
     let written = std::fs::OpenOptions::new()
@@ -222,15 +253,38 @@ fn attempt(hwnd: isize, lang: &str, wait_pid: Option<u32>) -> u32 {
         .open(&exe)
         .and_then(|mut f| std::io::Write::write_all(&mut f, PAYLOAD));
     let code = match written {
-        Err(_) => 4,
-        Ok(()) => std::process::Command::new(&exe)
-            .args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CLOSEAPPLICATIONS"])
-            .arg(format!("/LANG={lang}"))
-            // Inno reads it as a 32-bit Integer; window handles fit.
-            .arg(format!("/RPVHWND={}", hwnd as i32))
-            .arg(format!("/LOG={}", std::env::temp_dir().join("rpv-setup.log").display()))
-            .status()
-            .map_or(5, |s| s.code().map_or(6, |c| c as u32)),
+        Err(e) => {
+            append_setup_log(&log_path, &format!("error code=102 extract {}: {e}", exe.display()));
+            EXIT_EXTRACT
+        }
+        Ok(()) => {
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CLOSEAPPLICATIONS"])
+                .arg(format!("/LANG={lang}"))
+                // Inno reads it as a 32-bit Integer; window handles fit.
+                .arg(format!("/RPVHWND={}", hwnd as i32))
+                .arg(format!("/LOG={}", log_path.display()));
+            if update {
+                cmd.arg("/RPVUPDATE=1");
+            }
+            match cmd.status() {
+                Err(e) => {
+                    append_setup_log(&log_path, &format!("error code=103 launch {}: {e}", exe.display()));
+                    EXIT_LAUNCH
+                }
+                Ok(status) => match status.code() {
+                    Some(c) => {
+                        let code = c as u32;
+                        append_setup_log(&log_path, &format!("inno exited code={code} update={update}"));
+                        code
+                    }
+                    None => {
+                        append_setup_log(&log_path, "error code=104 inno terminated without exit code");
+                        EXIT_INTERRUPTED
+                    }
+                },
+            }
+        }
     };
     let _ = std::fs::remove_dir_all(&dir);
     code
@@ -316,9 +370,9 @@ impl App {
             return;
         }
         self.running = true;
-        let (hwnd, lang) = (self.hwnd as isize, self.scene.lang.code());
+        let (hwnd, lang, update) = (self.hwnd as isize, self.scene.lang.code(), self.update);
         std::thread::spawn(move || {
-            let code = attempt(hwnd, lang, wait_pid);
+            let code = attempt(hwnd, lang, wait_pid, update);
             unsafe { PostMessageW(hwnd as HWND, WM_EXITED, code as usize, 0) };
         });
     }
