@@ -6,6 +6,7 @@
   <title>rpv | Local Anime Video Player with Vulkan 2x Restoration &amp; Grain Preservation</title>
   <meta name="description" content="rpv is a local Windows 10/11 and Linux anime video player built in Rust and Vulkan 1.3: real-time 2x neural restoration, grain preservation, and camera-aware frame interpolation with an interactive 1440p comparison.">
   <link rel="canonical" href="https://pedronalis.github.io/rpv/">
+  <link rel="icon" type="image/svg+xml" href="assets/favicon.svg">
   <meta name="google-site-verification" content="Rg0KQNUtUpZ5KAF1kW5YaAchc1JVBvzHSTTlW3v5wJs">
   <meta property="og:title" content="rpv | Local Anime Video Player in Rust &amp; Vulkan">
   <meta property="og:description" content="Clean compression artifacts and redraw 480p and 720p anime contours at 2x on your GPU while keeping native animation grain intact.">
@@ -28,13 +29,13 @@
         "applicationCategory": "MultimediaApplication",
         "applicationSubCategory": "VideoPlayer",
         "operatingSystem": "Windows 10, Windows 11, Linux x86_64",
-        "softwareVersion": "2026.12.4",
+        "softwareVersion": "2026.12.5",
         "dateModified": "2026-12-07",
         "fileSize": "41.3 MiB",
         "softwareRequirements": "Vulkan 1.3 capable GPU, 64-bit Windows 10/11 or Linux with glibc 2.35+",
         "inLanguage": ["en", "pt-BR", "zh-CN", "ja"],
         "url": "https://pedronalis.github.io/rpv/",
-        "downloadUrl": "https://github.com/pedronalis/rpv/releases/tag/v2026.12.4",
+        "downloadUrl": "https://github.com/pedronalis/rpv/releases/tag/v2026.12.5",
         "codeRepository": "https://github.com/pedronalis/rpv",
         "license": "https://github.com/pedronalis/rpv/blob/main/LICENSE",
         "screenshot": "https://pedronalis.github.io/rpv/assets/og-preview.png",
@@ -273,9 +274,14 @@
     }
     .badge.left { left: 14px; color: #e2dfd7; }
     .badge.right { right: 14px; color: var(--accent); border-color: var(--border-accent); }
+    @media (max-width: 480px) {
+      .badge { top: 8px; padding: 3px 6px; font-size: 10px; }
+      .badge.left { left: 8px; }
+      .badge.right { right: 8px; }
+    }
     .cards {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+      grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr));
       gap: 12px;
       margin-top: 22px;
     }
@@ -305,7 +311,7 @@
     }
     .specs-grid {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+      grid-template-columns: repeat(auto-fit, minmax(min(300px, 100%), 1fr));
       gap: 10px;
     }
     .spec-item {
@@ -354,6 +360,13 @@
       gap: 8px;
     }
     footer a { color: var(--text); }
+    .btn:focus-visible,
+    .seg button:focus-visible,
+    .compare:focus-visible,
+    footer a:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
   </style>
 </head>
 <body>
@@ -379,6 +392,7 @@
       </div>
     </header>
 
+    <main>
     <div class="toolbar">
       <div class="seg" role="group" aria-label="Comparison scene">
         <button type="button" data-scene="480p" aria-pressed="true">480p Compressed Anime</button>
@@ -391,8 +405,8 @@
     </div>
 
     <div class="compare" id="compare" tabindex="0" role="slider" aria-label="Before and after slider" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50">
-      <div class="layer after"><img id="img-after" src="assets/480p-rpv.webp" alt="rpv Redrawn 1440p frame"></div>
-      <div class="layer before"><img id="img-before" src="assets/480p-orig.webp" alt="Original linear upscale 1440p frame"></div>
+      <div class="layer after"><img id="img-after" src="assets/480p-rpv.webp" alt="rpv Redrawn 1440p frame" width="2560" height="1440" draggable="false"></div>
+      <div class="layer before"><img id="img-before" src="assets/480p-orig.webp" alt="Original linear upscale 1440p frame" width="2560" height="1440" draggable="false"></div>
       <div class="handle"><div class="knob">&harr;</div></div>
       <span class="badge left">Original · Linear</span>
       <span class="badge right">rpv · Redrawn 2x</span>
@@ -414,11 +428,11 @@
     </section>
 
     <section class="panel-section" aria-labelledby="specs-heading">
-      <h2 class="section-title" id="specs-heading">Technical specifications (v2026.12.4)</h2>
+      <h2 class="section-title" id="specs-heading">Technical specifications (v2026.12.5)</h2>
       <dl class="specs-grid">
         <div class="spec-item">
           <dt>Release &amp; installers</dt>
-          <dd>v2026.12.4 (2026-12-07) with SHA256SUMS.txt: Windows installer 41.3 MiB, Windows portable zip 34.2 MiB, Linux AppImage 33.7 MiB.</dd>
+          <dd>v2026.12.5 (2026-12-07) with SHA256SUMS.txt: Windows installer 41.3 MiB, Windows portable zip 34.2 MiB, Linux AppImage 33.7 MiB.</dd>
         </div>
         <div class="spec-item">
           <dt>Containers &amp; video formats</dt>
@@ -468,6 +482,7 @@
         </article>
       </div>
     </section>
+    </main>
 
     <footer>
       <span>Source-Available (All Rights Reserved, free for personal use). Frames captured directly from rpv's 1440p GPU output for demonstration.</span>
@@ -489,13 +504,19 @@
     function setPos(next) {
       pct = Math.max(0, Math.min(100, next));
       compare.style.setProperty("--pos", pct + "%");
-      compare.setAttribute("aria-valuenow", Math.round(pct));
+      const rounded = Math.round(pct);
+      compare.setAttribute("aria-valuenow", rounded);
+      compare.setAttribute("aria-valuetext", rounded + "% Original, " + (100 - rounded) + "% rpv");
     }
     function updateFromClientX(clientX) {
       const rect = compare.getBoundingClientRect();
+      if (rect.width <= 0) return;
       setPos(((clientX - rect.left) / rect.width) * 100);
     }
     compare.addEventListener("pointerdown", e => {
+      if (e.pointerType === "mouse" && e.button !== 0) return;
+      e.preventDefault();
+      compare.focus();
       dragging = true;
       compare.setPointerCapture(e.pointerId);
       updateFromClientX(e.clientX);
@@ -506,8 +527,13 @@
     compare.addEventListener("pointerup", () => { dragging = false; });
     compare.addEventListener("pointercancel", () => { dragging = false; });
     compare.addEventListener("keydown", e => {
-      if (e.key === "ArrowLeft") { e.preventDefault(); setPos(pct - 4); }
-      if (e.key === "ArrowRight") { e.preventDefault(); setPos(pct + 4); }
+      const step = e.shiftKey ? 10 : 4;
+      if (e.key === "ArrowLeft") { e.preventDefault(); setPos(pct - step); }
+      else if (e.key === "ArrowRight") { e.preventDefault(); setPos(pct + step); }
+      else if (e.key === "PageDown") { e.preventDefault(); setPos(pct - 10); }
+      else if (e.key === "PageUp") { e.preventDefault(); setPos(pct + 10); }
+      else if (e.key === "Home") { e.preventDefault(); setPos(0); }
+      else if (e.key === "End") { e.preventDefault(); setPos(100); }
     });
 
     document.querySelectorAll("button[data-scene]").forEach(btn => {

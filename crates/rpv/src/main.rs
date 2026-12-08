@@ -4310,7 +4310,11 @@ fn main() -> ExitCode {
     }
     let settings_path = rpv::settings::path();
     let settings = run_settings(
-        rpv::settings::Settings::load(&settings_path).unwrap_or_else(|e| {
+        rpv::settings::Settings::load_with_base(
+            rpv::settings::packaged_path().as_deref(),
+            &settings_path,
+        )
+        .unwrap_or_else(|e| {
             eprintln!("rpv: {}: {e}", settings_path.display());
             Default::default()
         }),

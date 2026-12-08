@@ -1,16 +1,16 @@
 # Maintainer: Pedro Guina Saltareli <pedroguinasaltareli@gmail.com>
 pkgname=rpv-bin
 pkgver=2026.12.5
-pkgrel=1
+pkgrel=2
 pkgdesc="Local anime video player in Rust and Vulkan — no FFmpeg, 2x neural restoration, grain preservation & frame interpolation"
 arch=('x86_64')
 url="https://github.com/pedronalis/rpv"
 license=('LicenseRef-custom')
-depends=('alsa-lib' 'vulkan-icd-loader' 'glibc' 'zlib')
+depends=('alsa-lib' 'vulkan-icd-loader' 'glibc' 'zlib' 'libxkbcommon')
 provides=('rpv')
 conflicts=('rpv')
 options=('!strip')
-_license_commit="6dc1ea642e487a8f86085ce62eb63846a8b546e5"
+_license_commit="d29e1be36f2e6e2889b1dff329fe19919881bcdb"
 source=(
   "rpv-${pkgver}-x86_64.AppImage::https://github.com/pedronalis/rpv/releases/download/v${pkgver}/rpv-x86_64.AppImage"
   "LICENSE-${_license_commit}::https://raw.githubusercontent.com/pedronalis/rpv/${_license_commit}/LICENSE"
@@ -18,7 +18,7 @@ source=(
 noextract=("rpv-${pkgver}-x86_64.AppImage")
 sha256sums=(
   '57f5a037c7eb135c8efd8ecc903e4fd0d320469957e1d72c29521b28218adbc9'
-  '0b70898469401b4c31828afb717332c4a4cbc8e3948a918cfe14388eca272275'
+  'b343e5d9cd38d35d76eb33eb31bdf35c10d734466970a6d8c85bda92f2026f11'
 )
 
 package() {
@@ -27,13 +27,20 @@ package() {
   rm -rf squashfs-root
   "./rpv-${pkgver}-x86_64.AppImage" --appimage-extract >/dev/null
 
-  install -Dm755 "rpv-${pkgver}-x86_64.AppImage" "${pkgdir}/opt/rpv/rpv.AppImage"
-  install -dm755 "${pkgdir}/usr/bin"
-  cat << 'EOF' > "${pkgdir}/usr/bin/rpv"
-#!/bin/sh
-exec /opt/rpv/rpv.AppImage "$@"
-EOF
-  chmod 755 "${pkgdir}/usr/bin/rpv"
+  install -Dm755 "squashfs-root/usr/bin/rpv" "${pkgdir}/usr/bin/rpv"
+  install -dm755 "${pkgdir}/usr/share/rpv/models"
+  cp -a squashfs-root/usr/share/rpv/models/. "${pkgdir}/usr/share/rpv/models/"
+  if [ -f "squashfs-root/usr/share/rpv/build-info.txt" ]; then
+    install -Dm644 "squashfs-root/usr/share/rpv/build-info.txt" "${pkgdir}/usr/share/rpv/build-info.txt"
+  fi
+  if [ -f "squashfs-root/usr/share/rpv/rpv.conf" ]; then
+    sed 's/^auto-update=yes$/auto-update=no/' "squashfs-root/usr/share/rpv/rpv.conf" > "${srcdir}/rpv-aur.conf"
+    grep -q '^auto-update=' "${srcdir}/rpv-aur.conf" || printf '\nauto-update=no\n' >> "${srcdir}/rpv-aur.conf"
+    install -Dm644 "${srcdir}/rpv-aur.conf" "${pkgdir}/usr/share/rpv/rpv.conf"
+  fi
+  if [ -f "squashfs-root/usr/share/metainfo/rpv.appdata.xml" ]; then
+    install -Dm644 "squashfs-root/usr/share/metainfo/rpv.appdata.xml" "${pkgdir}/usr/share/metainfo/rpv.appdata.xml"
+  fi
 
   install -Dm644 "squashfs-root/rpv.desktop" "${pkgdir}/usr/share/applications/rpv.desktop"
   for size in 16 24 32 48 64 128 256 512; do

@@ -269,10 +269,14 @@ fn setting(line: &str) -> Option<(Key, &str)> {
 }
 
 impl Settings {
-    /// Reads `text`; a later line wins over an earlier one, and a value the player does not
-    /// know leaves the default.
+    /// Reads `text` starting from `Settings::default()`.
     pub fn parse(text: &str) -> Settings {
-        let mut s = Settings::default();
+        Self::parse_onto(Settings::default(), text)
+    }
+
+    /// Applies `text` onto `s`; a later line wins over an earlier one, and a value the player does
+    /// not know leaves the previous value intact.
+    pub fn parse_onto(mut s: Settings, text: &str) -> Settings {
         for line in text.lines() {
             let Some((key, value)) = setting(line) else {
                 continue;
@@ -357,9 +361,23 @@ impl Settings {
 
     /// The settings in `path`; a missing file is the defaults.
     pub fn load(path: &Path) -> io::Result<Settings> {
+        Self::load_with_base(None, path)
+    }
+
+    /// Loads an optional packaged base config (`<prefix>/share/rpv/rpv.conf`) and overlays the
+    /// user's `path` on top. Missing files fall back cleanly to the previous layer.
+    pub fn load_with_base(base: Option<&Path>, path: &Path) -> io::Result<Settings> {
+        let mut s = Settings::default();
+        if let Some(base) = base {
+            match fs::read_to_string(base) {
+                Ok(text) => s = Self::parse_onto(s, &text),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
         match fs::read_to_string(path) {
-            Ok(text) => Ok(Settings::parse(&text)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Settings::default()),
+            Ok(text) => Ok(Self::parse_onto(s, &text)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(s),
             Err(e) => Err(e),
         }
     }
@@ -605,6 +623,18 @@ pub fn languages(list: &[String]) -> Vec<String> {
         }
     }
     out
+}
+
+/// `<prefix>/share/rpv/rpv.conf` beside the executable's `bin` directory.
+pub fn packaged_path_for(exe: Option<&Path>) -> Option<PathBuf> {
+    let bin = exe?.parent()?;
+    let prefix = bin.parent()?;
+    Some(prefix.join("share/rpv/rpv.conf"))
+}
+
+/// Optional packaged base configuration beside the running binary.
+pub fn packaged_path() -> Option<PathBuf> {
+    packaged_path_for(std::env::current_exe().ok().as_deref())
 }
 
 /// `rpv.conf` in the user's configuration folder.
@@ -994,6 +1024,32 @@ mod tests {
         assert_eq!(packaged.interp, crate::interp::Mode::Camera);
         assert_eq!(packaged.audio_lang, Settings::default().audio_lang);
         assert!(packaged.auto_update);
+    }
+    #[test]
+    fn packaged_base_config_overlays_cleanly_under_user_config() {
+        let dir = folder("base-overlay");
+        let base = dir.join("base.conf");
+        let user = dir.join("user.conf");
+        fs::write(&base, "image-quality=yes\nauto-update=no\ninterp=camera\n").unwrap();
+
+        // Missing user config inherits the packaged base (e.g. AUR auto-update=no).
+        let inherited = Settings::load_with_base(Some(&base), &user).unwrap();
+        assert!(inherited.image_quality);
+        assert!(!inherited.auto_update);
+        assert_eq!(inherited.interp, crate::interp::Mode::Camera);
+
+        // User config overrides only the keys it mentions.
+        fs::write(&user, "auto-update=yes\n").unwrap();
+        let overlaid = Settings::load_with_base(Some(&base), &user).unwrap();
+        assert!(overlaid.image_quality);
+        assert!(overlaid.auto_update);
+        assert_eq!(overlaid.interp, crate::interp::Mode::Camera);
+
+        assert_eq!(
+            packaged_path_for(Some(Path::new("/usr/bin/rpv"))),
+            Some(PathBuf::from("/usr/share/rpv/rpv.conf"))
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
     #[test]
     fn restoration_row_sets_and_writes_all_its_keys() {
