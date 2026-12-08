@@ -112,3 +112,69 @@ fn fp32_color_domain_rejects_collapsed_luminance_parameters() {
     .unwrap();
     assert!(Job::color(&[[0.0; 3]], &transform, false).is_err());
 }
+#[test]
+fn extended_h273_matrices_primaries_and_gbr_matrix_normalization_build_cleanly() {
+    use rpv_image::{ColorSpec, Range, Target, color::Transform};
+    use rpv_image_vk::graph::{Packing, Plan, Settings, Source};
+    for matrix in [4, 8, 10] {
+        let spec = ColorSpec {
+            matrix,
+            primaries: 9,
+            transfer: 14,
+            range: Range::Limited,
+            chroma_location: None,
+            bit_depth: 10,
+        };
+        assert!(Job::ycbcr(&[[512.0, 512.0, 512.0]], spec).is_ok());
+    }
+    for primaries in [4, 7, 8, 11, 22] {
+        let spec = ColorSpec {
+            matrix: 1,
+            primaries,
+            transfer: 1,
+            range: Range::Limited,
+            chroma_location: None,
+            bit_depth: 8,
+        };
+        let tr = Transform::new(spec, Target::sdr(203.0)).unwrap();
+        assert!(Job::color(&[[0.5; 3]], &tr, false).is_ok());
+    }
+    let mut gbr_color = rpv_image::metadata::sdr_preset(10);
+    gbr_color.matrix = 2;
+    let plan = Plan::new(
+        Settings {
+            source: Source {
+                extent: [64, 64],
+                crop: [0, 0],
+                visible: [64, 64],
+                subsampling: [0, 0],
+                packing: Packing::Gbr,
+                depth: 10,
+            },
+            output: [64, 64],
+            canvas: [64, 64],
+            origin: [0, 0],
+            color: gbr_color,
+            target: Target::sdr(203.0),
+            source_peak_nits: 203.0,
+            filter: rpv_image::Filter::CatmullRom,
+            tone: rpv_image::ToneMap::Bt2390,
+            tone_domain: rpv_image::ToneDomain::Channel,
+            antiring: 1.0,
+            dither: false,
+            deband: Default::default(),
+            clean: false,
+            dering: false,
+            denoise: false,
+            guard: false,
+            edge: false,
+            neural: false,
+            chroma_guided: false,
+            measure_peak: false,
+            linear_fp16: false,
+        },
+        0,
+    )
+    .unwrap();
+    assert_eq!(plan.settings().color.matrix, 0);
+}

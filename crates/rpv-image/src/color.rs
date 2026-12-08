@@ -26,7 +26,7 @@ pub(crate) fn validate_transfer(code: u16) -> Result<()> {
     }
 }
 pub(crate) fn validate_primaries(code: u16) -> Result<()> {
-    if matches!(code, 1 | 5 | 6 | 9 | 12) {
+    if matches!(code, 1 | 4 | 5 | 6 | 7 | 8 | 9 | 11 | 12 | 22) {
         Ok(())
     } else {
         Err(Error::Unsupported {
@@ -56,7 +56,7 @@ impl Transform {
         if let Some(location) = source.chroma_location {
             location.offset([1, 1])?;
         }
-        if !matches!(source.matrix, 0 | 1 | 5 | 6 | 7 | 9) {
+        if !matches!(source.matrix, 0 | 1 | 4 | 5 | 6 | 7 | 8 | 9 | 10) {
             return Err(Error::Unsupported {
                 field: "matrix",
                 code: source.matrix,
@@ -165,8 +165,21 @@ impl Transform {
         };
         let cb = (codes[1] - 128.0 * shift) / if full { max } else { 224.0 * shift };
         let cr = (codes[2] - 128.0 * shift) / if full { max } else { 224.0 * shift };
+        if self.source.matrix == 8 {
+            let tmp = y - cb;
+            return [tmp + cr, y + cb, tmp - cr];
+        }
+        if self.source.matrix == 10 {
+            let b = y + if cb <= 0.0 { 1.9404 } else { 1.5816 } * cb;
+            let r = y + if cr <= 0.0 { 1.7184 } else { 0.9936 } * cr;
+            let g_lin =
+                (bt2020_oetf_inv(y) - 0.2627 * bt2020_oetf_inv(r) - 0.0593 * bt2020_oetf_inv(b))
+                    / 0.6780;
+            return [r, bt2020_oetf(g_lin), b];
+        }
         let (kr, kb) = match self.source.matrix {
             1 => (0.2126, 0.0722),
+            4 => (0.30, 0.11),
             7 => (0.212, 0.087),
             9 => (0.2627, 0.0593),
             _ => (0.299, 0.114),
@@ -340,13 +353,43 @@ pub fn inverse(m: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
     }
     a.map(|r| [r[3], r[4], r[5]])
 }
+fn bt2020_oetf(e: f64) -> f64 {
+    const ALPHA: f64 = 1.09929682680944;
+    const BETA: f64 = 0.018053968510807;
+    if e < BETA {
+        4.5 * e
+    } else {
+        ALPHA * e.powf(0.45) - (ALPHA - 1.0)
+    }
+}
+fn bt2020_oetf_inv(ep: f64) -> f64 {
+    const ALPHA: f64 = 1.09929682680944;
+    const BETA: f64 = 0.018053968510807;
+    if ep < 4.5 * BETA {
+        ep / 4.5
+    } else {
+        ((ep + (ALPHA - 1.0)) / ALPHA).powf(1.0 / 0.45)
+    }
+}
 pub(crate) fn rgb_to_xyz(code: u16) -> [[f64; 3]; 3] {
-    let xy = match code {
-        1 => [[0.640, 0.330], [0.300, 0.600], [0.150, 0.060]],
-        5 => [[0.640, 0.330], [0.290, 0.600], [0.150, 0.060]],
-        6 => [[0.630, 0.340], [0.310, 0.595], [0.155, 0.070]],
-        9 => [[0.708, 0.292], [0.170, 0.797], [0.131, 0.046]],
-        12 => [[0.680, 0.320], [0.265, 0.690], [0.150, 0.060]],
+    const D65: [f64; 2] = [0.3127, 0.329];
+    const ILL_C: [f64; 2] = [0.310, 0.316];
+    const DCI_WHITE: [f64; 2] = [0.314, 0.351];
+    const BRADFORD: [[f64; 3]; 3] = [
+        [0.8951, 0.2664, -0.1614],
+        [-0.7502, 1.7135, 0.0367],
+        [0.0389, -0.0685, 1.0296],
+    ];
+    let (xy, white) = match code {
+        1 => ([[0.640, 0.330], [0.300, 0.600], [0.150, 0.060]], D65),
+        4 => ([[0.670, 0.330], [0.210, 0.710], [0.140, 0.080]], ILL_C),
+        5 => ([[0.640, 0.330], [0.290, 0.600], [0.150, 0.060]], D65),
+        6 | 7 => ([[0.630, 0.340], [0.310, 0.595], [0.155, 0.070]], D65),
+        8 => ([[0.681, 0.319], [0.243, 0.692], [0.145, 0.049]], ILL_C),
+        9 => ([[0.708, 0.292], [0.170, 0.797], [0.131, 0.046]], D65),
+        11 => ([[0.680, 0.320], [0.265, 0.690], [0.150, 0.060]], DCI_WHITE),
+        12 => ([[0.680, 0.320], [0.265, 0.690], [0.150, 0.060]], D65),
+        22 => ([[0.630, 0.340], [0.295, 0.605], [0.155, 0.077]], D65),
         _ => unreachable!(),
     };
     let m = std::array::from_fn(|i| {
@@ -356,11 +399,22 @@ pub(crate) fn rgb_to_xyz(code: u16) -> [[f64; 3]; 3] {
             _ => (1.0 - xy[j][0] - xy[j][1]) / xy[j][1],
         })
     });
-    let s = apply(
-        inverse(m),
-        [0.3127 / 0.329, 1.0, (1.0 - 0.3127 - 0.329) / 0.329],
-    );
-    m.map(|r| std::array::from_fn(|j| r[j] * s[j]))
+    let white_xyz = |w: [f64; 2]| [w[0] / w[1], 1.0, (1.0 - w[0] - w[1]) / w[1]];
+    let src_white = white_xyz(white);
+    let s = apply(inverse(m), src_white);
+    let raw = m.map(|r| std::array::from_fn(|j| r[j] * s[j]));
+    if white == D65 {
+        return raw;
+    }
+    let cone_src = apply(BRADFORD, src_white);
+    let cone_dst = apply(BRADFORD, white_xyz(D65));
+    let scale = [
+        [cone_dst[0] / cone_src[0], 0.0, 0.0],
+        [0.0, cone_dst[1] / cone_src[1], 0.0],
+        [0.0, 0.0, cone_dst[2] / cone_src[2]],
+    ];
+    let adapt = multiply(inverse(BRADFORD), multiply(scale, BRADFORD));
+    multiply(adapt, raw)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

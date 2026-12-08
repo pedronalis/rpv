@@ -2440,7 +2440,10 @@ impl App {
                     let ctx = gpu.video_context().cloned();
                     let period = gpu.refresh_period_ns();
                     if rpv::neural::RIFE2X_RUNNER {
-                        let metadata = source.metadata().resolve(frame_bits(source)).metadata;
+                        let metadata = source
+                            .metadata()
+                            .resolve_for(frame_bits(source), source.height())
+                            .metadata;
                         // PQ or HLG.
                         let hdr = matches!(metadata.color.value.transfer, 16 | 18);
                         let (mode, rife2x) = gpu.paired_mode(self.settings.interp, hdr, source);
@@ -3033,7 +3036,10 @@ impl App {
                             None
                         }
                     };
-                    let metadata = frame.metadata().resolve(frame_bits(source)).metadata;
+                    let metadata = frame
+                        .metadata()
+                        .resolve_for(frame_bits(source), frame.height())
+                        .metadata;
                     let source = rpv::hdr_output::Source {
                         transfer: metadata.color.value.transfer,
                         max_cll: metadata.light.and_then(|l| l.value.max_cll).map(u32::from),
@@ -3417,7 +3423,12 @@ fn media_facts(
     let stream = |index: Option<u32>| index.and_then(|i| streams.iter().find(|s| s.index == i));
     let video = stream(Some(media.video_index)).map(|s| {
         let bits = frame_bits(frame);
-        let color = frame.metadata().resolve(bits).metadata.color.value;
+        let color = frame
+            .metadata()
+            .resolve_for(bits, frame.height())
+            .metadata
+            .color
+            .value;
         VideoFacts {
             codec: video_codec(s),
             width: frame.width(),

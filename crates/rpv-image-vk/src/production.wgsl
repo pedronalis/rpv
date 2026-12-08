@@ -395,6 +395,24 @@ fn wide_matrix(samples:mat3x2<f32>)->mat3x2<f32>{
  let y=wide_mul(wide_add(samples[0u],offset),y_factor);
  let cb=wide_mul(wide_add(samples[1u],wide(-128.0*shift)),uv_factor);
  let cr=wide_mul(wide_add(samples[2u],wide(-128.0*shift)),uv_factor);
+ if params[66u]==8u {
+  let tmp=wide_add(y,-cb);
+  rgb[0u]=wide_add(tmp,cr);
+  rgb[1u]=wide_add(y,cb);
+  rgb[2u]=wide_add(tmp,-cr);
+  return rgb;
+ }
+ if params[66u]==10u {
+  let kb=select(1.9404,1.5816,cb.x>0.0||(cb.x==0.0&&cb.y>0.0));
+  let kr=select(1.7184,0.9936,cr.x>0.0||(cr.x==0.0&&cr.y>0.0));
+  let b=wide_add(y,wide_mul(wide(kb),cb));
+  let r=wide_add(y,wide_mul(wide(kr),cr));
+  let g_lin=(bt2020_oetf_inv(y.x+y.y)-0.2627*bt2020_oetf_inv(r.x+r.y)-0.0593*bt2020_oetf_inv(b.x+b.y))/0.6780;
+  rgb[0u]=r;
+  rgb[1u]=wide(bt2020_oetf(g_lin));
+  rgb[2u]=b;
+  return rgb;
+ }
  let red=vec2(bitcast<f32>(params[77u]),bitcast<f32>(params[78u]));let blue=vec2(bitcast<f32>(params[79u]),bitcast<f32>(params[80u]));
  let green_cb=vec2(bitcast<f32>(params[81u]),bitcast<f32>(params[82u]));let green_cr=vec2(bitcast<f32>(params[83u]),bitcast<f32>(params[84u]));
  rgb[0u]=wide_add(y,wide_mul(red,cr));rgb[2u]=wide_add(y,wide_mul(blue,cb));
@@ -439,11 +457,11 @@ fn wide_power(value:vec2<f32>,power:vec2<f32>)->vec2<f32>{
 fn wide_transfer(value:vec2<f32>)->vec2<f32>{
  let code=params[130u];var v=wide_min(wide_max(value,wide(0.0)),wide(1.0));
  // Power curves and linear keep super-whites (libplacebo clamps only at 0).
- if code==1u||code==4u||code==5u||code==6u||code==8u||code==14u||code==15u {v=wide_max(value,wide(0.0));}
+ if code==1u||code==4u||code==5u||code==6u||code==7u||code==8u||code==14u||code==15u {v=wide_max(value,wide(0.0));}
  var result=v;
  switch code {
   // BT.1886 with zero black, as the CPU reference.
-  case 1u,6u,14u,15u:{result=wide_power(v,vec2<f32>(2.4000000953674316,-9.5367431729442842e-08));}
+  case 1u,6u,7u,14u,15u:{result=wide_power(v,vec2<f32>(2.4000000953674316,-9.5367431729442842e-08));}
   case 4u:{result=wide_power(v,vec2<f32>(2.2000000476837158,-4.7683715642676816e-08));}
   case 5u:{result=wide_power(v,vec2<f32>(2.7999999523162842,4.7683715642676816e-08));}
   case 13u:{
@@ -603,8 +621,10 @@ fn aperture_luma(rgb: vec3<f32>) -> f32 {
  var rb=vec2(0.299,0.114);
  switch matrix {
   case 1u:{rb=vec2(0.2126,0.0722);}
+  case 4u:{rb=vec2(0.30,0.11);}
   case 7u:{rb=vec2(0.212,0.087);}
-  case 9u:{rb=vec2(0.2627,0.0593);}
+  case 8u:{rb=vec2(0.25,0.25);}
+  case 9u,10u:{rb=vec2(0.2627,0.0593);}
   default:{}
  }
  return dot(rgb,vec3(rb.x,1.0-rb.x-rb.y,rb.y));

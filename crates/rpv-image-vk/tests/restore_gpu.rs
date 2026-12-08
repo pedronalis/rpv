@@ -1535,3 +1535,62 @@ fn lock_shift_case(ctx: Arc<Device>, filter: Filter) {
         "{filter:?}: {steps:?}"
     );
 }
+
+#[test]
+#[ignore = "GPU proof; run only through phase7-offscreen-guard.py"]
+fn extended_h273_matrices_and_primaries_match_cpu_reference() {
+    let Some(ctx) = guarded_device("extended_h273_matrices_and_primaries_match_cpu_reference")
+    else {
+        return;
+    };
+    let extent = [16u32, 16u32];
+    let cases = [
+        (4u16, 4u16, 1u16),
+        (8u16, 1u16, 1u16),
+        (10u16, 9u16, 14u16),
+        (1u16, 7u16, 7u16),
+        (1u16, 8u16, 1u16),
+        (1u16, 11u16, 1u16),
+        (1u16, 22u16, 1u16),
+    ];
+    let samples = [
+        [512.0f64, 512.0, 512.0],
+        [420.0, 340.0, 680.0],
+        [620.0, 660.0, 380.0],
+    ];
+    for (matrix, primaries, transfer) in cases {
+        for codes in samples {
+            let mut bytes = Vec::with_capacity(16 * 16 * 2 + 8 * 8 * 4);
+            let y10 = ((codes[0] as u16) << 6).to_le_bytes();
+            let u10 = ((codes[1] as u16) << 6).to_le_bytes();
+            let v10 = ((codes[2] as u16) << 6).to_le_bytes();
+            for _ in 0..(16 * 16) {
+                bytes.extend_from_slice(&y10);
+            }
+            for _ in 0..(8 * 8) {
+                bytes.extend_from_slice(&u10);
+                bytes.extend_from_slice(&v10);
+            }
+            let mut s = settings(extent, 10, false);
+            s.color.matrix = matrix;
+            s.color.primaries = primaries;
+            s.color.transfer = transfer;
+            s.filter = Filter::CatmullRom;
+            let (_restored, out_gpu, _read) =
+                run_quantized(ctx.clone(), s.clone(), &bytes, 0, false, None);
+            let tr = rpv_image::color::Transform::new(s.color, s.target).unwrap();
+            let linear = tr.decode_rgb(tr.ycbcr_to_rgb(codes));
+            let encoded = tr.encode_rgb(linear);
+            let at = (8 * 16 + 8) * 4;
+            for c in 0..3 {
+                let expected = (encoded[c].clamp(0.0, 1.0) * 255.0).round() as i32;
+                let actual = i32::from(out_gpu[at + c]);
+                assert!(
+                    (actual - expected).abs() <= 1,
+                    "matrix={matrix} primaries={primaries} transfer={transfer} codes={codes:?} ch={c}: gpu={actual} cpu={expected}"
+                );
+            }
+        }
+    }
+    assert_eq!(ctx.errors.load(Ordering::Relaxed), 0);
+}

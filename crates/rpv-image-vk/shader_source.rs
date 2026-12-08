@@ -15,6 +15,8 @@ fn function(source: &str, name: &str) -> String {
 }
 pub fn production(kernels: &str, template: &str) -> String {
     let common = [
+        "bt2020_oetf",
+        "bt2020_oetf_inv",
         "matrix_sample",
         "pf",
         "wide",

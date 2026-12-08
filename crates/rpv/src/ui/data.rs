@@ -955,9 +955,13 @@ pub fn size_text(bytes: u64, lang: UiLang) -> String {
 pub fn color_text(primaries: u16, transfer: u16) -> Option<String> {
     let primaries = match primaries {
         1 => "BT.709",
+        4 => "BT.470M",
         5 | 6 => "BT.601",
+        7 => "SMPTE 240M",
+        8 => "Film",
         9 => "BT.2020",
         11 | 12 => "P3",
+        22 => "EBU 3213",
         _ => return None,
     };
     Some(match transfer {

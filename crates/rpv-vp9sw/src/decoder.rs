@@ -723,19 +723,19 @@ fn tile_offset(tile: usize, mis: usize, log2: u8) -> usize {
 }
 
 fn color_info(c: &ash::vk::native::StdVideoVP9ColorConfig) -> ColorInfo {
-    let matrix = match c.color_space {
-        2 => 1,
-        3 => 6,
-        4 => 7,
-        5 => 9,
-        7 => 0,
-        _ => 5,
+    let (matrix, primaries, transfer) = match c.color_space {
+        1 | 3 => (6, 6, 6),
+        2 => (1, 1, 1),
+        4 => (7, 7, 7),
+        5 => (9, 9, 2),
+        7 => (0, 1, 13),
+        _ => (2, 2, 2),
     };
     ColorInfo {
         matrix,
-        primaries: 2,
-        transfer: 2,
-        full_range: c.flags.color_range() != 0,
+        primaries,
+        transfer,
+        full_range: c.color_space == 7 || c.flags.color_range() != 0,
     }
 }
 
@@ -1440,5 +1440,20 @@ mod queue_tests {
         decoder.flush();
         decoder.send(&packet).unwrap();
         assert!(decoder.receive().unwrap().is_some());
+    }
+
+    #[test]
+    fn vp9_color_info_maps_unknown_to_unspecified_and_bt2020_transfer_to_unspecified() {
+        let mut c = rpv_vp9::data::color();
+        c.color_space = 0;
+        let unk = color_info(&c);
+        assert_eq!((unk.matrix, unk.primaries, unk.transfer, unk.full_range), (2, 2, 2, false));
+        c.color_space = 5;
+        let bt2020 = color_info(&c);
+        assert_eq!((bt2020.matrix, bt2020.primaries, bt2020.transfer), (9, 9, 2));
+        c.color_space = 2;
+        c.flags.set_color_range(1);
+        let bt709 = color_info(&c);
+        assert_eq!((bt709.matrix, bt709.primaries, bt709.transfer, bt709.full_range), (1, 1, 1, true));
     }
 }

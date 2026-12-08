@@ -199,10 +199,14 @@ pub fn resolve(
     }
 }
 pub fn sdr_preset(depth: u8) -> ColorSpec {
+    sdr_preset_for(depth, 720)
+}
+pub fn sdr_preset_for(depth: u8, height: u32) -> ColorSpec {
+    let code = if height > 0 && height <= 576 { 6 } else { 1 };
     ColorSpec {
-        matrix: 1,
-        primaries: 1,
-        transfer: 1,
+        matrix: code,
+        primaries: code,
+        transfer: code,
         range: Range::Limited,
         chroma_location: Some(ChromaLocation::Left),
         bit_depth: depth,

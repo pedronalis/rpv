@@ -23,6 +23,7 @@ struct Pending {
     frame: Arc<RefFrame>,
     pts: i64,
     seq: rpv_av1::Params,
+    hdr: rpv_core::hdr::HdrState,
 }
 
 /// A frame reconstructed on its own thread.
@@ -138,8 +139,8 @@ impl Decoder {
                 crate::grain::apply(&p.frame, p.seq.color.matrix_coefficients as u32 == 0)
             });
             let video = match &grained {
-                Some(planes) => to_video(&p.frame, planes, p.pts, &p.seq),
-                None => to_video(&p.frame, &p.frame.planes, p.pts, &p.seq),
+                Some(planes) => to_video(&p.frame, planes, p.pts, &p.seq, p.hdr),
+                None => to_video(&p.frame, &p.frame.planes, p.pts, &p.seq, p.hdr),
             };
             self.out.push_back(video);
         }
@@ -287,7 +288,7 @@ impl Decoder {
         Ok(())
     }
 
-    fn output(&mut self, slot: u8, pts: i64) -> Result<()> {
+    fn output(&mut self, slot: u8, pts: i64, hdr: rpv_core::hdr::HdrState) -> Result<()> {
         let frame = self.frames[slot as usize]
             .clone()
             .ok_or_else(|| Error::Invalid("AV1 output of an empty slot".into()))?;
@@ -295,7 +296,12 @@ impl Decoder {
             .seq
             .clone()
             .ok_or_else(|| Error::Invalid("AV1 output before sequence header".into()))?;
-        self.pending.push_back(Pending { frame, pts, seq });
+        self.pending.push_back(Pending {
+            frame,
+            pts,
+            seq,
+            hdr,
+        });
         Ok(())
     }
 
@@ -303,8 +309,8 @@ impl Decoder {
     /// for seek and reset.
     pub fn drain(&mut self) -> Result<()> {
         for event in self.parser.flush() {
-            if let Event::Output { slot, pts, .. } = event {
-                self.output(slot, pts)?;
+            if let Event::Output { slot, pts, hdr } = event {
+                self.output(slot, pts, hdr)?;
             }
         }
         self.collect(true)
@@ -324,7 +330,7 @@ impl Decoder {
             match event {
                 Event::Params(p) => self.seq = Some(p),
                 Event::Decode(pic) => self.decode_picture(&pic)?,
-                Event::Output { slot, pts, .. } => self.output(slot, pts)?,
+                Event::Output { slot, pts, hdr } => self.output(slot, pts, hdr)?,
                 Event::Free { slot } => self.frames[slot as usize] = None,
             }
         }
@@ -357,11 +363,51 @@ fn format(f: &RefFrame) -> PixelFormat {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn av1_color_metadata(
+    described: bool,
+    matrix: u8,
+    primaries: u8,
+    transfer: u8,
+    full_range: bool,
+    chroma_sample_position: u32,
+    depth: u8,
+    hdr: rpv_core::hdr::HdrState,
+) -> (ColorInfo, rpv_core::VideoMetadata) {
+    let (matrix, primaries, transfer) = if described {
+        (matrix, primaries, transfer)
+    } else {
+        (2, 2, 2)
+    };
+    let color = ColorInfo {
+        matrix,
+        primaries,
+        transfer,
+        full_range,
+    };
+    let mut m = rpv_core::VideoMetadata::decoded(color, depth);
+    m.decoded.color.origin = rpv_core::video_metadata::Origin::Bitstream;
+    m.decoded.presence.matrix = described && matrix != 2;
+    m.decoded.presence.primaries = described && primaries != 2;
+    m.decoded.presence.transfer = described && transfer != 2;
+    m.decoded.presence.range = described || color.full_range;
+    m.decoded.color.value.chroma_location = match chroma_sample_position {
+        1 => Some(rpv_core::video_metadata::ChromaLocation::Left),
+        2 => Some(rpv_core::video_metadata::ChromaLocation::TopLeft),
+        3 => Some(rpv_core::video_metadata::ChromaLocation::Unknown(3)),
+        _ => None,
+    };
+    m.decoded.presence.chroma_location = m.decoded.color.value.chroma_location.is_some();
+    hdr.apply_to(&mut m.decoded, rpv_core::video_metadata::Origin::Bitstream);
+    (color, m)
+}
+
 fn to_video<R: Rows>(
     f: &RefFrame,
     src_planes: &[R; 3],
     pts: i64,
     seq: &rpv_av1::sequence::Sequence,
+    hdr: rpv_core::hdr::HdrState,
 ) -> VideoFrame {
     let bytes = if f.bit_depth > 8 { 2 } else { 1 };
     let mut planes = Vec::with_capacity(3);
@@ -376,12 +422,18 @@ fn to_video<R: Rows>(
         planes.push(pack(src, w, h, bytes));
     }
     let c = &seq.color;
-    let color = ColorInfo {
-        matrix: c.matrix_coefficients as u8,
-        primaries: c.color_primaries as u8,
-        transfer: c.transfer_characteristics as u8,
-        full_range: c.flags.color_range() != 0,
-    };
+    let (color, mut m) = av1_color_metadata(
+        c.flags.color_description_present_flag() != 0,
+        c.matrix_coefficients as u8,
+        c.color_primaries as u8,
+        c.transfer_characteristics as u8,
+        c.flags.color_range() != 0,
+        c.chroma_sample_position,
+        f.bit_depth,
+        hdr,
+    );
+    m.quantizer = f.header.quantizer(f.bit_depth);
+    m.stream_grain = f.header.data.flags.apply_grain() != 0;
     VideoFrame::new(VideoFrameParts {
         pts,
         width: f.upscaled_width as u32,
@@ -390,13 +442,7 @@ fn to_video<R: Rows>(
         color,
         planes,
     })
-    .with_metadata({
-        let mut m = rpv_core::VideoMetadata::decoded(color, f.bit_depth);
-        m.quantizer = f.header.quantizer(f.bit_depth);
-        m.stream_grain = f.header.data.flags.apply_grain() != 0;
-        m.decoded.color.origin = rpv_core::video_metadata::Origin::Bitstream;
-        m
-    })
+    .with_metadata(m)
 }
 
 fn pack<R: Rows>(src: &R, w: usize, h: usize, bytes: usize) -> rpv_core::Plane {
@@ -456,5 +502,45 @@ impl VideoDecoder for Decoder {
     fn flush(&mut self) {
         self.out.clear();
         self.reset();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn av1sw_propagates_hdr_chroma_and_honors_missing_color_description_flag() {
+        let mut c = rpv_av1::data::color();
+        c.color_primaries = 9;
+        c.transfer_characteristics = 16;
+        c.matrix_coefficients = 9;
+        c.chroma_sample_position = 2;
+        c.flags.set_color_description_present_flag(0);
+        c.flags.set_color_range(0);
+        let mut hdr = rpv_core::hdr::HdrState::default();
+        hdr.light = Some(rpv_core::video_metadata::ContentLight {
+            max_cll: Some(1000),
+            max_fall: Some(400),
+        });
+        let (color, m) = av1_color_metadata(
+            c.flags.color_description_present_flag() != 0,
+            c.matrix_coefficients as u8,
+            c.color_primaries as u8,
+            c.transfer_characteristics as u8,
+            c.flags.color_range() != 0,
+            c.chroma_sample_position,
+            10,
+            hdr,
+        );
+        assert_eq!((color.matrix, color.primaries, color.transfer), (2, 2, 2));
+        assert!(!m.decoded.presence.matrix);
+        assert!(!m.decoded.presence.primaries);
+        assert!(!m.decoded.presence.transfer);
+        assert!(!m.decoded.presence.range);
+        assert_eq!(
+            m.decoded.color.value.chroma_location,
+            Some(rpv_core::video_metadata::ChromaLocation::TopLeft)
+        );
+        assert_eq!(m.decoded.light.unwrap().value.max_cll, Some(1000));
     }
 }

@@ -261,8 +261,14 @@ pub fn request_with(
         }
     };
     let metadata = frame.metadata();
-    let resolved = metadata.resolve(source.depth).metadata;
-    let color = resolved.color.value;
+    let resolved_all = metadata.resolve_for(source.depth, visible[1]);
+    let resolved = resolved_all.metadata;
+    let mut color = resolved.color.value;
+    if source.packing == Packing::Gbr
+        && resolved_all.origins.matrix == rpv_core::video_metadata::Origin::Preset
+    {
+        color.matrix = 0;
+    }
     let source_peak_nits = if matches!(color.transfer, 16 | 18) {
         resolved
             .light

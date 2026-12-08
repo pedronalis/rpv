@@ -312,3 +312,99 @@ fn smpte_240m_matrix_and_transfer_are_supported() {
         );
     }
 }
+#[test]
+fn extended_h273_primaries_adapt_white_to_d65_and_new_matrices_roundtrip() {
+    // Primaries 4, 7, 8, 11, 22 keep neutral white fixed on a D65 BT.709 target.
+    for primaries in [4, 7, 8, 11, 22] {
+        let mut s = spec(8);
+        s.primaries = primaries;
+        let tr = Transform::new(s, Target::sdr(203.0)).unwrap();
+        let white = tr.decode_rgb([1.0; 3]);
+        for c in white {
+            close(c, 203.0, 1e-9);
+        }
+        // Identity when source == target primaries.
+        let mut same = Target::sdr(203.0);
+        same.primaries = primaries;
+        let id = Transform::new(s, same).unwrap();
+        let probe = id.decode_rgb([0.2, 0.5, 0.8]);
+        for (a, b) in probe.into_iter().zip([40.6, 101.5, 162.4]) {
+            close(a, b, 1e-9);
+        }
+    }
+    // SMPTE 240M primaries (7) match SMPTE 170M (6).
+    let mut s6 = spec(8);
+    s6.primaries = 6;
+    let mut s7 = spec(8);
+    s7.primaries = 7;
+    assert_eq!(
+        Transform::new(s6, Target::sdr(203.0)).unwrap().gamut_matrix(),
+        Transform::new(s7, Target::sdr(203.0)).unwrap().gamut_matrix()
+    );
+    // Matrix 4 (FCC: Kr = 0.30, Kb = 0.11).
+    let mut fcc = spec(1);
+    fcc.matrix = 4;
+    fcc.bit_depth = 10;
+    let tr_fcc = Transform::new(fcc, Target::sdr(203.0)).unwrap();
+    for rgb in [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.2, 0.6, 0.8]] {
+        let y = 0.30 * rgb[0] + 0.59 * rgb[1] + 0.11 * rgb[2];
+        let codes = [
+            64.0 + 876.0 * y,
+            512.0 + 896.0 * (rgb[2] - y) / 1.78,
+            512.0 + 896.0 * (rgb[0] - y) / 1.40,
+        ];
+        let back = tr_fcc.ycbcr_to_rgb(codes);
+        for i in 0..3 {
+            close(back[i], rgb[i], 1e-12);
+        }
+    }
+    // Matrix 8 (YCgCo) full and limited range.
+    for (range, depth) in [(Range::Limited, 10), (Range::Full, 8)] {
+        let mut ycgco = spec(1);
+        ycgco.matrix = 8;
+        ycgco.range = range;
+        ycgco.bit_depth = depth;
+        let tr = Transform::new(ycgco, Target::sdr(203.0)).unwrap();
+        let shift = (1u32 << (depth - 8)) as f64;
+        let max = ((1u32 << depth) - 1) as f64;
+        for rgb in [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.25, 0.75, 0.5]] {
+            let y = 0.25 * rgb[0] + 0.5 * rgb[1] + 0.25 * rgb[2];
+            let cg = -0.25 * rgb[0] + 0.5 * rgb[1] - 0.25 * rgb[2];
+            let co = 0.5 * rgb[0] - 0.5 * rgb[2];
+            let codes = if range == Range::Full {
+                [y * max, 128.0 * shift + cg * max, 128.0 * shift + co * max]
+            } else {
+                [
+                    16.0 * shift + 219.0 * shift * y,
+                    128.0 * shift + 224.0 * shift * cg,
+                    128.0 * shift + 224.0 * shift * co,
+                ]
+            };
+            let back = tr.ycbcr_to_rgb(codes);
+            for i in 0..3 {
+                close(back[i], rgb[i], 1e-12);
+            }
+        }
+    }
+    // Matrix 10 (BT.2020 Constant Luminance).
+    let mut cl = spec(14);
+    cl.matrix = 10;
+    cl.primaries = 9;
+    cl.bit_depth = 10;
+    let tr_cl = Transform::new(cl, Target::sdr(203.0)).unwrap();
+    let oetf = |e: f64| {
+        const A: f64 = 1.09929682680944;
+        const B: f64 = 0.018053968510807;
+        if e < B { 4.5 * e } else { A * e.powf(0.45) - (A - 1.0) }
+    };
+    for lin in [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.2, 0.5, 0.8], [0.01, 0.005, 0.015]] {
+        let [rp, gp, bp] = lin.map(oetf);
+        let yc = oetf(0.2627 * lin[0] + 0.6780 * lin[1] + 0.0593 * lin[2]);
+        let cb = if bp - yc <= 0.0 { (bp - yc) / 1.9404 } else { (bp - yc) / 1.5816 };
+        let cr = if rp - yc <= 0.0 { (rp - yc) / 1.7184 } else { (rp - yc) / 0.9936 };
+        let back = tr_cl.ycbcr_to_rgb([64.0 + 876.0 * yc, 512.0 + 896.0 * cb, 512.0 + 896.0 * cr]);
+        for (a, b) in back.into_iter().zip([rp, gp, bp]) {
+            close(a, b, 1e-11);
+        }
+    }
+}

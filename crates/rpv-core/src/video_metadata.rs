@@ -84,6 +84,14 @@ impl VideoMetadata {
             rpv_image::metadata::sdr_preset(depth),
         )
     }
+    pub fn resolve_for(self, depth: u8, height: u32) -> Resolved {
+        rpv_image::metadata::resolve(
+            &self.decoded,
+            self.container.as_ref(),
+            depth,
+            rpv_image::metadata::sdr_preset_for(depth, height),
+        )
+    }
 }
 impl PixelFormat {
     pub fn bit_depth(self) -> u8 {
@@ -144,6 +152,38 @@ mod tests {
         assert_eq!(raw.decoded.color.value.transfer, 1);
         assert_eq!(raw.resolve(8).metadata.color.value.transfer, 16);
         assert_eq!(f.color.transfer, 1);
+    }
+    #[test]
+    fn resolve_for_defaults_untagged_sd_to_bt601_and_hd_to_bt709_without_overriding_tags() {
+        let untagged = VideoMetadata::legacy(
+            ColorInfo {
+                matrix: 2,
+                primaries: 2,
+                transfer: 2,
+                full_range: false,
+            },
+            8,
+        );
+        let sd480 = untagged.resolve_for(8, 480).metadata.color.value;
+        assert_eq!((sd480.matrix, sd480.primaries, sd480.transfer), (6, 6, 6));
+        let sd576 = untagged.resolve_for(8, 576).metadata.color.value;
+        assert_eq!((sd576.matrix, sd576.primaries, sd576.transfer), (6, 6, 6));
+        let hd720 = untagged.resolve_for(8, 720).metadata.color.value;
+        assert_eq!((hd720.matrix, hd720.primaries, hd720.transfer), (1, 1, 1));
+        let explicit = VideoMetadata::decoded(
+            ColorInfo {
+                matrix: 1,
+                primaries: 1,
+                transfer: 1,
+                full_range: false,
+            },
+            8,
+        );
+        let tagged_sd = explicit.resolve_for(8, 480).metadata.color.value;
+        assert_eq!(
+            (tagged_sd.matrix, tagged_sd.primaries, tagged_sd.transfer),
+            (1, 1, 1)
+        );
     }
 }
 

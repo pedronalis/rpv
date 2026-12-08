@@ -374,6 +374,10 @@ impl Frame {
             let mut m = rpv_core::VideoMetadata::decoded(color, self.depth);
             m.quantizer = self.quantizer;
             m.decoded.color.origin = rpv_core::video_metadata::Origin::Bitstream;
+            m.decoded.presence.matrix = color.matrix != 2;
+            m.decoded.presence.primaries = color.primaries != 2;
+            m.decoded.presence.transfer = color.transfer != 2;
+            m.decoded.presence.range = color.full_range;
             m
         })
     }

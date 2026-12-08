@@ -703,16 +703,28 @@ fn crop_of(sps: &Sps) -> decode::Crop {
 fn color_of(sps: &rpv_hevc::syntax::Sps) -> ColorInfo {
     sps.vui.as_ref().map_or(
         ColorInfo {
-            matrix: 1,
-            primaries: 1,
-            transfer: 1,
+            matrix: 2,
+            primaries: 2,
+            transfer: 2,
             full_range: false,
         },
-        |v| ColorInfo {
-            matrix: v.data.matrix_coeffs,
-            primaries: v.data.colour_primaries,
-            transfer: v.data.transfer_characteristics,
-            full_range: v.data.flags.video_full_range_flag() != 0,
+        |v| {
+            let described = v.data.flags.colour_description_present_flag() != 0;
+            ColorInfo {
+                matrix: if described { v.data.matrix_coeffs } else { 2 },
+                primaries: if described {
+                    v.data.colour_primaries
+                } else {
+                    2
+                },
+                transfer: if described {
+                    v.data.transfer_characteristics
+                } else {
+                    2
+                },
+                full_range: v.data.flags.video_signal_type_present_flag() != 0
+                    && v.data.flags.video_full_range_flag() != 0,
+            }
         },
     )
 }
@@ -1248,5 +1260,25 @@ mod contracts {
                 "luma {luma}/chroma {chroma}"
             );
         }
+    }
+    #[test]
+    fn missing_vui_reports_unspecified_color_codes() {
+        let mut parser = Parser::new(&info()).unwrap();
+        let params = parser
+            .push(&packet())
+            .unwrap()
+            .into_iter()
+            .find_map(|e| {
+                if let Event::Params(p) = e {
+                    Some(p)
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        let mut sps = params.sps.as_ref().clone();
+        sps.vui = None;
+        let c = color_of(&sps);
+        assert_eq!((c.matrix, c.primaries, c.transfer, c.full_range), (2, 2, 2, false));
     }
 }

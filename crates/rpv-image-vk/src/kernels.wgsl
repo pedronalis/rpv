@@ -23,6 +23,14 @@ fn unpack_sample(i:u32)->f32 {
  if p[6]==2u {code|=byte_at(address+1u)<<8u;}
  return f32(code>>p[7]);
 }
+fn bt2020_oetf(e:f32)->f32 {
+ if e<0.018053968510807 {return 4.5*e;}
+ return 1.09929682680944*pow(e,0.45)-0.09929682680944;
+}
+fn bt2020_oetf_inv(ep:f32)->f32 {
+ if ep<0.0812428582986315 {return ep/4.5;}
+ return pow((ep+0.09929682680944)/1.09929682680944,1.0/0.45);
+}
 fn matrix_sample(i:u32)->f32 {
  let k=i%3u;let base=i-k;let ycode=value(base);let u=value(base+1u);let v=value(base+2u);
  let shift=f32(1u<<(p[4]-8u));let maxcode=f32((1u<<p[4])-1u);let full=p[3]!=0u;
@@ -30,8 +38,22 @@ fn matrix_sample(i:u32)->f32 {
  let y=select((ycode-16.0*shift)/(219.0*shift),ycode/maxcode,full);
  let cb=(u-128.0*shift)/select(224.0*shift,maxcode,full);
  let cr=(v-128.0*shift)/select(224.0*shift,maxcode,full);
+ if p[2]==8u {
+  let tmp=y-cb;
+  if k==0u {return tmp+cr;}
+  if k==1u {return y+cb;}
+  return tmp-cr;
+ }
+ if p[2]==10u {
+  let b=y+select(1.9404,1.5816,cb>0.0)*cb;
+  let r=y+select(1.7184,0.9936,cr>0.0)*cr;
+  if k==0u {return r;}
+  if k==2u {return b;}
+  let g_lin=(bt2020_oetf_inv(y)-0.2627*bt2020_oetf_inv(r)-0.0593*bt2020_oetf_inv(b))/0.6780;
+  return bt2020_oetf(g_lin);
+ }
  var kr=0.299;var kb=0.114;
- if p[2]==1u {kr=0.2126;kb=0.0722;}else if p[2]==7u {kr=0.212;kb=0.087;}else if p[2]==9u {kr=0.2627;kb=0.0593;}
+ if p[2]==1u {kr=0.2126;kb=0.0722;}else if p[2]==4u {kr=0.30;kb=0.11;}else if p[2]==7u {kr=0.212;kb=0.087;}else if p[2]==9u {kr=0.2627;kb=0.0593;}
  if k==0u {return y+2.0*(1.0-kr)*cr;}
  if k==1u {return y-2.0*(kb*(1.0-kb)*cb+kr*(1.0-kr)*cr)/(1.0-kr-kb);}
  return y+2.0*(1.0-kb)*cb;

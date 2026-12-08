@@ -227,7 +227,10 @@ impl Plan {
             _ => (self.linear_index, self.float_extents.len()),
         }
     }
-    pub fn new(settings: Settings, upload_bytes: u64) -> Result<Self> {
+    pub fn new(mut settings: Settings, upload_bytes: u64) -> Result<Self> {
+        if settings.source.packing == Packing::Gbr && settings.color.matrix == 2 {
+            settings.color.matrix = 0;
+        }
         let s = settings.source;
         let dst = settings.output;
         for [w, h] in [s.extent, s.visible, dst, settings.canvas] {
