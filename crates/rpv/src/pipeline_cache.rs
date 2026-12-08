@@ -102,7 +102,9 @@ pub fn load_bytes(path: &Path, expected: CacheKey) -> Vec<u8> {
     let Ok(raw) = fs::read(path) else {
         return Vec::new();
     };
-    decode(&raw, expected).map(<[u8]>::to_vec).unwrap_or_default()
+    decode(&raw, expected)
+        .map(<[u8]>::to_vec)
+        .unwrap_or_default()
 }
 
 /// Atomically writes `payload` under `key` via a unique sibling temp file and `rename`.
@@ -153,8 +155,8 @@ pub fn create(
         }
     }
     let empty = vk::PipelineCacheCreateInfo::default();
-    let cache = unsafe { device.create_pipeline_cache(&empty, None) }
-        .unwrap_or(vk::PipelineCache::null());
+    let cache =
+        unsafe { device.create_pipeline_cache(&empty, None) }.unwrap_or(vk::PipelineCache::null());
     (cache, key)
 }
 
@@ -200,9 +202,7 @@ mod tests {
             vendor_id: 0x10de,
             device_id: 0x2208,
             driver_version: 0x9100_0000,
-            pipeline_cache_uuid: [
-                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
-            ],
+            pipeline_cache_uuid: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
         }
     }
 

@@ -60,9 +60,10 @@ fn noise_reducer_matches_cpu_in_native_code_units_alone_and_in_every_stage_order
                         };
                         let mut luma_guide = planes[0].clone();
                         if clean {
-                            luma_guide =
-                                restore::clean(&planes[0], extent[0], extent[1], depth, step, strength)
-                                    .unwrap();
+                            luma_guide = restore::clean(
+                                &planes[0], extent[0], extent[1], depth, step, strength,
+                            )
+                            .unwrap();
                             unorm(&mut luma_guide, max);
                             let limit = 0.25 * step * strength * scale;
                             for (v, &p) in luma_guide.iter_mut().zip(&planes[0]) {

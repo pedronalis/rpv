@@ -1994,7 +1994,10 @@ mod asc_tests {
             index: 0,
             kind: rpv_core::StreamKind::Audio,
             codec: rpv_core::Codec::Aac,
-            time_base: Rational { num: 0, den: 90_000 },
+            time_base: Rational {
+                num: 0,
+                den: 90_000,
+            },
             extradata: Vec::new(),
             width: 0,
             height: 0,
@@ -2012,7 +2015,10 @@ mod asc_tests {
 
         // ADTS mode with stream.sample_rate == 0 and channel_config == 0 must populate sample_rate.
         let mut adts_zero = bad_tb;
-        adts_zero.time_base = Rational { num: 1, den: 90_000 };
+        adts_zero.time_base = Rational {
+            num: 1,
+            den: 90_000,
+        };
         adts_zero.sample_rate = 0;
         let mut dec = Decoder::new(&adts_zero).unwrap();
         let hdr = AdtsHeader {
@@ -2027,6 +2033,17 @@ mod asc_tests {
         };
         dec.adts_configure(&hdr).unwrap();
         assert_eq!(dec.sample_rate, 48_000);
-        assert_eq!(scale_pts(100, 1024, Rational { num: 1, den: 90_000 }, 0), 100);
+        assert_eq!(
+            scale_pts(
+                100,
+                1024,
+                Rational {
+                    num: 1,
+                    den: 90_000
+                },
+                0
+            ),
+            100
+        );
     }
 }

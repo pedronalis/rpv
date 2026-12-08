@@ -452,13 +452,11 @@ fn rife_color_matrix_range_and_hold_bounds_4320p_and_8x8() {
         let bytes = u64::from(size[0]) * u64::from(size[1]) * 16;
         let buf = unsafe {
             d.create_buffer(
-                &vk::BufferCreateInfo::default()
-                    .size(bytes)
-                    .usage(
-                        vk::BufferUsageFlags::STORAGE_BUFFER
-                            | vk::BufferUsageFlags::TRANSFER_SRC
-                            | vk::BufferUsageFlags::TRANSFER_DST,
-                    ),
+                &vk::BufferCreateInfo::default().size(bytes).usage(
+                    vk::BufferUsageFlags::STORAGE_BUFFER
+                        | vk::BufferUsageFlags::TRANSFER_SRC
+                        | vk::BufferUsageFlags::TRANSFER_DST,
+                ),
                 None,
             )
             .unwrap()
@@ -495,9 +493,16 @@ fn rife_color_matrix_range_and_hold_bounds_4320p_and_8x8() {
             }
         }
         upload(&*g, g.queue, g.family, buf, &data).unwrap();
-        let mut r =
-            Rife::new_with_hold(g.clone(), &manifest, &msha, size, (buf, bytes), NN_BUDGET, true)
-                .unwrap();
+        let mut r = Rife::new_with_hold(
+            g.clone(),
+            &manifest,
+            &msha,
+            size,
+            (buf, bytes),
+            NN_BUDGET,
+            true,
+        )
+        .unwrap();
         r.set_color(matrix, full);
         let (g0, s0) = r.push(true);
         r.run(g.queue, g.family, g0, s0).unwrap();
@@ -511,7 +516,10 @@ fn rife_color_matrix_range_and_hold_bounds_4320p_and_8x8() {
             .chunks_exact(4)
             .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
             .collect();
-        assert!(out.iter().all(|v| v.is_finite()), "NaN/Inf in RIFE output for {size:?}");
+        assert!(
+            out.iter().all(|v| v.is_finite()),
+            "NaN/Inf in RIFE output for {size:?}"
+        );
         let mid = ((size[1] / 2) * size[0] + size[0] / 2) as usize * 4;
         for c in 0..3 {
             let diff = (out[mid + c] - ycc[c]).abs();
@@ -529,13 +537,38 @@ fn rife_color_matrix_range_and_hold_bounds_4320p_and_8x8() {
         }
     };
     // 1. Color matrix & full/limited range roundtrip on saturated Y'CbCr.
-    run_flat([64, 64], ColorMatrix::Bt601, false, [140.0 / 255.0, 96.0 / 255.0, 176.0 / 255.0]);
-    run_flat([64, 64], ColorMatrix::Bt601, true, [140.0 / 255.0, 96.0 / 255.0, 176.0 / 255.0]);
-    run_flat([64, 64], ColorMatrix::Bt709, false, [140.0 / 255.0, 96.0 / 255.0, 176.0 / 255.0]);
+    run_flat(
+        [64, 64],
+        ColorMatrix::Bt601,
+        false,
+        [140.0 / 255.0, 96.0 / 255.0, 176.0 / 255.0],
+    );
+    run_flat(
+        [64, 64],
+        ColorMatrix::Bt601,
+        true,
+        [140.0 / 255.0, 96.0 / 255.0, 176.0 / 255.0],
+    );
+    run_flat(
+        [64, 64],
+        ColorMatrix::Bt709,
+        false,
+        [140.0 / 255.0, 96.0 / 255.0, 176.0 / 255.0],
+    );
     // 2. Tiny <=16px picture (mw == 0, mh == 0): no division-by-zero NaN in hold pass.
-    run_flat([8, 8], ColorMatrix::Bt709, false, [128.0 / 255.0, 128.0 / 255.0, 128.0 / 255.0]);
+    run_flat(
+        [8, 8],
+        ColorMatrix::Bt709,
+        false,
+        [128.0 / 255.0, 128.0 / 255.0, 128.0 / 255.0],
+    );
     // 3. >4096p height (mh == 135 > 128): no workgroup array OOB in hold pass.
-    run_flat([64, 4320], ColorMatrix::Bt709, false, [128.0 / 255.0, 128.0 / 255.0, 128.0 / 255.0]);
+    run_flat(
+        [64, 4320],
+        ColorMatrix::Bt709,
+        false,
+        [128.0 / 255.0, 128.0 / 255.0, 128.0 / 255.0],
+    );
     assert_eq!(FINDINGS.load(Ordering::Relaxed), 0, "validation findings");
 }
 
@@ -551,8 +584,16 @@ fn rife_shared_pipeline_bank_and_pipeline_cache_validation() {
     let d = g.device();
     let bytes = 64u64 * 64 * 16;
     let src = super::source_buffer(&g, bytes).unwrap();
-    let r = Rife::new_with_hold(g.clone(), &manifest, &msha, [64, 64], (src.1, bytes), NN_BUDGET, true)
-        .unwrap();
+    let r = Rife::new_with_hold(
+        g.clone(),
+        &manifest,
+        &msha,
+        [64, 64],
+        (src.1, bytes),
+        NN_BUDGET,
+        true,
+    )
+    .unwrap();
     let unique = r.shared_plan_pipeline_count();
     eprintln!("rife shared PipelineBank unique pipelines across 6 plans: {unique}");
     // Without sharing/lazy base shaders, 6 plans compiled >= 48 base pipelines + duplicate variants (~60+).
@@ -584,7 +625,10 @@ fn rife_shared_pipeline_bank_and_pipeline_cache_validation() {
     let cache = *g.pipeline_cache.read().unwrap();
     assert_ne!(cache, vk::PipelineCache::null());
     let data = unsafe { d.get_pipeline_cache_data(cache) }.unwrap();
-    assert!(!data.is_empty(), "driver pipeline cache blob must be populated");
+    assert!(
+        !data.is_empty(),
+        "driver pipeline cache blob must be populated"
+    );
     eprintln!("pipeline cache blob size: {} bytes", data.len());
     assert_eq!(FINDINGS.load(Ordering::Relaxed), 0, "validation findings");
 }

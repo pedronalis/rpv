@@ -257,7 +257,10 @@ mod tests {
         container.presence.range = true;
         m.container = Some(container);
         let resolved = m.resolve_for(10, 2160).metadata.color.value;
-        assert_eq!((resolved.matrix, resolved.primaries, resolved.transfer), (9, 9, 16));
+        assert_eq!(
+            (resolved.matrix, resolved.primaries, resolved.transfer),
+            (9, 9, 16)
+        );
         assert_eq!(resolved.range, rpv_core::video_metadata::Range::Full);
 
         let mut unk = rpv_vp9::data::color();

@@ -19,7 +19,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         let n = (pw * ph) as usize;
         let plane: Vec<f64> = bytes[at..at + n].iter().map(|&b| f64::from(b)).collect();
         at += n;
-        let d = Descaled { plane, width: pw, height: ph, span: f64::from(pw) };
+        let d = Descaled {
+            plane,
+            width: pw,
+            height: ph,
+            span: f64::from(pw),
+        };
         let big = enlarge(&d, qw, qh, kernel)?;
         out.extend(big.iter().map(|v| v.round().clamp(0.0, 255.0) as u8));
     }

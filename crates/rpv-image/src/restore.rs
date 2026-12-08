@@ -8,8 +8,8 @@ mod dering;
 pub use dering::{dering, dering_chroma};
 mod guard;
 pub use guard::guard;
-pub mod grain;
 pub mod clean_qp;
+pub mod grain;
 pub mod level;
 pub mod recon;
 

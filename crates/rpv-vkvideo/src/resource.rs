@@ -195,10 +195,10 @@ impl Buffer {
     }
     pub fn read(&self) -> Result<Vec<u8>> {
         if !self.mapped.is_null() {
-            return Ok(
-                unsafe { std::slice::from_raw_parts(self.mapped as *const u8, self.size as usize) }
-                    .to_vec(),
-            );
+            return Ok(unsafe {
+                std::slice::from_raw_parts(self.mapped as *const u8, self.size as usize)
+            }
+            .to_vec());
         }
         unsafe {
             let p = self

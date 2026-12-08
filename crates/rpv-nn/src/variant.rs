@@ -192,7 +192,11 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 if (id.x >= p.w || id.y >= p.h) { return; }
 ";
     }
-    let (wt, wbase) = if shared { ("wt", "") } else { ("wts", if fin { "p.w_off / 4u + " } else { "p.w_off + " }) };
+    let (wt, wbase) = if shared {
+        ("wt", "")
+    } else {
+        ("wts", if fin { "p.w_off / 4u + " } else { "p.w_off + " })
+    };
     for j in 0..oq {
         s += &if fin {
             format!("var a{j} = vec4<f32>();\n")
@@ -317,7 +321,9 @@ y{j} = max(y{j}, vec4<f32>()) + n{j} * {};\n",
             }
             Epi::Attn => s += &format!("y{j} = (sa[o + {j}u] + sb[o + {j}u]) * tanh(y{j});\n"),
             Epi::Lrelu => {
-                s += &format!("y{j} = select(y{j} * bitcast<f32>(p.c0), y{j}, y{j} > vec4<f32>());\n")
+                s += &format!(
+                    "y{j} = select(y{j} * bitcast<f32>(p.c0), y{j}, y{j} > vec4<f32>());\n"
+                )
             }
             Epi::Add => {
                 s += &format!("y{j} += sa[o + {j}u];\n");
@@ -344,7 +350,16 @@ y{j} = max(y{j}, vec4<f32>()) + n{j} * {};\n",
 /// tap); a pixel outside the picture reads as zero, which the fused multiply-add leaves the sum at. Same floats.
 #[allow(dead_code)]
 fn wgsl_first(key: Key) -> String {
-    let Key { cin, cout, k, epi, fout, pout, px, .. } = key;
+    let Key {
+        cin,
+        cout,
+        k,
+        epi,
+        fout,
+        pout,
+        px,
+        ..
+    } = key;
     assert!(
         cin <= 4 && cout.is_multiple_of(4) && matches!(epi, Epi::None | Epi::Relu | Epi::Prelu),
         "{key:?}: not a first convolution"
@@ -476,10 +491,16 @@ fn wgsl_general(key: Key) -> String {
         k / 2,
     );
     if matches!(epi, Epi::Res | Epi::ResF | Epi::ResL) {
-        assert!(stride == 1 && cin == cout && !fin, "{key:?}: a residual tail needs h's shape");
+        assert!(
+            stride == 1 && cin == cout && !fin,
+            "{key:?}: a residual tail needs h's shape"
+        );
     }
     let sq = if split == 0 { oq } else { split };
-    assert!(oq % sq == 0, "{key:?}: output quads not divisible by the split");
+    assert!(
+        oq % sq == 0,
+        "{key:?}: output quads not divisible by the split"
+    );
     let nw4 = k * k * cq * sq;
     let cache_wt = !fin && nw4 * 16 <= 32768;
     let mut s = String::from(
@@ -643,7 +664,9 @@ y{j} = max(y{j}, vec4<f32>()) + n{j} * {};\n",
             }
             Epi::ResF => s += &format!("y{j} = max(y{j} + sa[o + {j}u], vec4<f32>());\n"),
             Epi::Lrelu => {
-                s += &format!("y{j} = select(y{j} * bitcast<f32>(p.c0), y{j}, y{j} > vec4<f32>());\n")
+                s += &format!(
+                    "y{j} = select(y{j} * bitcast<f32>(p.c0), y{j}, y{j} > vec4<f32>());\n"
+                )
             }
             Epi::Add => unreachable!("{key:?}: the sum with the input is of the original form"),
             // `z = y + q_h s_a` (the codes this convolution read, its activation scale), then the leaky ReLU.
@@ -683,9 +706,15 @@ fn wgsl_px(key: Key) -> String {
         tile,
         ..
     } = key;
-    assert!(!fin && px > 1, "{key:?}: the multi-pixel form reads packed input");
+    assert!(
+        !fin && px > 1,
+        "{key:?}: the multi-pixel form reads packed input"
+    );
     if matches!(epi, Epi::Res | Epi::ResF | Epi::ResL) {
-        assert!(key.stride == 1 && cin == cout && !fin, "{key:?}: a residual tail needs h's shape");
+        assert!(
+            key.stride == 1 && cin == cout && !fin,
+            "{key:?}: a residual tail needs h's shape"
+        );
     }
     let (cq, oq, coutp, pad) = (
         cin.div_ceil(4),
@@ -701,7 +730,10 @@ fn wgsl_px(key: Key) -> String {
     let nw4 = nw / 4;
     // 32 KiB: the workgroup memory every Direct3D 11 class card has (Vulkan only promises 16 KiB).
     let shared = 4 * (nw + if tile { cq * th * tp } else { 0 });
-    assert!(shared <= 32768, "{key:?}: {shared} bytes of workgroup memory");
+    assert!(
+        shared <= 32768,
+        "{key:?}: {shared} bytes of workgroup memory"
+    );
     let p_fields = if key.original() {
         "struct P { w: u32, h: u32, w_off: u32, m_off: u32, b_off: u32, out_scale: f32, c0: u32, c0s: u32, c1: u32, c1s: u32 }"
     } else {
@@ -815,7 +847,10 @@ let wi = (tap * {cq}u + q) * {coutp}u;
             if i == 0 {
                 s += &format!("let w{j} = wt[(wi >> 2u) + {j}u];\n");
             }
-            s += &format!("let w{j}_{i} = w{j}.{};\n", ["x", "y", "z", "w"][i as usize]);
+            s += &format!(
+                "let w{j}_{i} = w{j}.{};\n",
+                ["x", "y", "z", "w"][i as usize]
+            );
         }
         for n in 0..px {
             let dot = |i: u32| format!("dot4I8Packed(w{j}_{i}, v{n})");
@@ -831,7 +866,11 @@ let wi = (tap * {cq}u + q) * {coutp}u;
     s += "}\n}\n}\n";
     for n in 0..px {
         s += &if tile {
-            format!("if (xb + l.x + {}u < p.w && y < p.h) {{\nlet o = (y * p.w + xb + l.x + {}u) * {oq}u;\n", 8 * n, 8 * n)
+            format!(
+                "if (xb + l.x + {}u < p.w && y < p.h) {{\nlet o = (y * p.w + xb + l.x + {}u) * {oq}u;\n",
+                8 * n,
+                8 * n
+            )
         } else {
             format!("if (x0 + {n}u < p.w) {{\nlet o = (id.y * p.w + x0 + {n}u) * {oq}u;\n")
         };
@@ -864,11 +903,16 @@ y{j} = max(y{j}, vec4<f32>()) + n{j} * {};\n",
                 }
                 Epi::Attn => s += &format!("y{j} = (sa[o + {j}u] + sb[o + {j}u]) * tanh(y{j});\n"),
                 Epi::Lrelu => {
-                    s += &format!("y{j} = select(y{j} * bitcast<f32>(p.c0), y{j}, y{j} > vec4<f32>());\n")
+                    s += &format!(
+                        "y{j} = select(y{j} * bitcast<f32>(p.c0), y{j}, y{j} > vec4<f32>());\n"
+                    )
                 }
                 Epi::Res => {
                     let h = if tile {
-                        format!("tile[({j}u * {th}u + l.y + {pad}u) * {tp}u + l.x + {}u]", 8 * n + pad)
+                        format!(
+                            "tile[({j}u * {th}u + l.y + {pad}u) * {tp}u + l.x + {}u]",
+                            8 * n + pad
+                        )
                     } else {
                         format!("src[o + {j}u]")
                     };
@@ -881,7 +925,10 @@ y{j} = max(y{j}, vec4<f32>()) + n{j} * {};\n",
                 }
                 Epi::ResL => {
                     let h = if tile {
-                        format!("tile[({j}u * {th}u + l.y + {pad}u) * {tp}u + l.x + {}u]", 8 * n + pad)
+                        format!(
+                            "tile[({j}u * {th}u + l.y + {pad}u) * {tp}u + l.x + {}u]",
+                            8 * n + pad
+                        )
                     } else {
                         format!("src[o + {j}u]")
                     };

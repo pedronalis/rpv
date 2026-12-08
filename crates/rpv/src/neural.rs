@@ -104,7 +104,10 @@ pub const UPSCALE_SD_MAX_LINES: u32 = 576;
 /// always). A candidate refused for the file (memory, slices, late) gives way to the next.
 pub fn upscale_candidates(lines: u32, models: Available) -> Vec<Net> {
     [
-        (models.restore2x_anime_sd && lines <= UPSCALE_SD_MAX_LINES, Net::Restore2xAnimeSd),
+        (
+            models.restore2x_anime_sd && lines <= UPSCALE_SD_MAX_LINES,
+            Net::Restore2xAnimeSd,
+        ),
         (models.restore2x_anime, Net::Restore2xAnime),
         (models.restore1x_anime, Net::Restore1xAnime),
     ]
@@ -839,7 +842,11 @@ mod tests {
     #[test]
     fn the_larger_2x_network_comes_first_up_to_576_lines_and_gives_way_to_the_2x_one() {
         use crate::interp::Mode;
-        let (sd, two, one) = (Net::Restore2xAnimeSd, Net::Restore2xAnime, Net::Restore1xAnime);
+        let (sd, two, one) = (
+            Net::Restore2xAnimeSd,
+            Net::Restore2xAnime,
+            Net::Restore1xAnime,
+        );
         let all = Available {
             restore2x_anime: true,
             restore2x_anime_sd: true,
@@ -851,7 +858,11 @@ mod tests {
             ..all
         };
         assert_eq!(upscale_candidates(480, all), [sd, two, one]);
-        assert_eq!(upscale_candidates(576, all), [sd, two, one], "576 lines is the limit");
+        assert_eq!(
+            upscale_candidates(576, all),
+            [sd, two, one],
+            "576 lines is the limit"
+        );
         assert_eq!(upscale_candidates(577, all), [two, one]);
         assert_eq!(upscale_candidates(720, all), [two, one]);
         // Its file missing or unlisted: the chain of today.
@@ -904,7 +915,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rpv-sd-models-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         // Listed but missing, and present but unlisted: neither loads.
-        let table = format!("{}  {}\n", "00".repeat(32), Net::Restore2xAnimeSd.file_name());
+        let table = format!(
+            "{}  {}\n",
+            "00".repeat(32),
+            Net::Restore2xAnimeSd.file_name()
+        );
         assert!(load_net(&dir, Net::Restore2xAnimeSd, &table).is_err());
         std::fs::write(dir.join(Net::Restore2xAnimeSd.file_name()), b"x").unwrap();
         assert!(
@@ -1491,7 +1506,13 @@ mod tests {
             Some(FullOff::Refused(EngineReason::CouldNotKeepUp))
         );
         assert_eq!(
-            off(&s, camera, Beside::Go, None, Some(EngineReason::ModelMissing)),
+            off(
+                &s,
+                camera,
+                Beside::Go,
+                None,
+                Some(EngineReason::ModelMissing)
+            ),
             Some(FullOff::Missing(EngineReason::ModelMissing))
         );
         assert_eq!(
@@ -2029,16 +2050,17 @@ mod effective_tests {
     #[test]
     fn effective_nn_budget_respects_vram_headroom_and_fallback() {
         assert_eq!(effective_nn_budget(None, 0), rpv_nn::NN_BUDGET);
-        assert_eq!(
-            effective_nn_budget(Some(12 << 30), 0),
-            rpv_nn::NN_BUDGET
-        );
+        assert_eq!(effective_nn_budget(Some(12 << 30), 0), rpv_nn::NN_BUDGET);
         assert_eq!(effective_nn_budget(Some(300 << 20), 0), 44 << 20);
         assert_eq!(effective_nn_budget(Some(200 << 20), 0), 0);
         assert!(vram_has_room(None, 0, MIN_NEURAL_PLAN_BYTES));
         assert!(vram_has_room(Some(300 << 20), 0, MIN_NEURAL_PLAN_BYTES));
         assert!(!vram_has_room(Some(200 << 20), 0, MIN_NEURAL_PLAN_BYTES));
-        assert!(vram_has_room(Some(200 << 20), 100 << 20, MIN_NEURAL_PLAN_BYTES));
+        assert!(vram_has_room(
+            Some(200 << 20),
+            100 << 20,
+            MIN_NEURAL_PLAN_BYTES
+        ));
     }
 
     #[test]

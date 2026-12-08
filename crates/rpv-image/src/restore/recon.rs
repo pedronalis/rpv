@@ -172,7 +172,13 @@ fn reduce_luma(guide: &[f64], [w, h]: [u32; 2], offset: [f64; 2]) -> Vec<f64> {
 }
 
 #[allow(clippy::needless_range_loop)]
-fn cfl_eval(plane: &Plane<'_>, polar: &Polar, s: &Support, guide_luma: f64, floor: f64) -> Result<f64> {
+fn cfl_eval(
+    plane: &Plane<'_>,
+    polar: &Polar,
+    s: &Support,
+    guide_luma: f64,
+    floor: f64,
+) -> Result<f64> {
     let spatial = s.clamp(polar.sample(plane.chroma, plane.chroma_size(), s.center, 1.0)?);
     let (mut total, mut ml, mut mc) = (0.0, 0.0, 0.0);
     let mut weights = [0.0; 16];
@@ -217,7 +223,13 @@ pub fn chroma_cfl(
     for y in 0..h {
         for x in 0..w {
             let s = plane.support(x, y);
-            out.push(cfl_eval(&plane, &polar, &s, guide[(y * w + x) as usize], floor)?);
+            out.push(cfl_eval(
+                &plane,
+                &polar,
+                &s,
+                guide[(y * w + x) as usize],
+                floor,
+            )?);
         }
     }
     Ok(out)

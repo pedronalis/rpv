@@ -395,7 +395,8 @@ impl VideoSession {
                 );
             }
             if self.query != vk::QueryPool::null() {
-                ctx.device.cmd_reset_query_pool(cmd, self.query, query_idx, 1);
+                ctx.device
+                    .cmd_reset_query_pool(cmd, self.query, query_idx, 1);
             }
             self.api.cmd_begin_video_coding(
                 cmd,

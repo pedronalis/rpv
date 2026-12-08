@@ -1111,7 +1111,8 @@ fn listed_network_files_run_every_convolution_in_a_variant() {
     let dir = PathBuf::from(std::env::var_os("RPV_MODELS_DIR").expect("RPV_MODELS_DIR"));
     let mut seen = 0;
     for line in include_str!("../models.sha256").lines() {
-        let Some((hash, name)) = line.split_once("  ").filter(|(_, n)| n.ends_with(".rpvnn")) else {
+        let Some((hash, name)) = line.split_once("  ").filter(|(_, n)| n.ends_with(".rpvnn"))
+        else {
             continue;
         };
         let Ok(bytes) = std::fs::read(dir.join(name)) else {
@@ -1122,7 +1123,11 @@ fn listed_network_files_run_every_convolution_in_a_variant() {
         let m = parse(&bytes).unwrap_or_else(|e| panic!("{name}: {e:?}"));
         assert!(m.has_int8(), "{name}: no int8 form");
         let f = super::int8::Forms::int8(&m, true).unwrap_or_else(|e| panic!("{name}: {e:?}"));
-        assert_eq!(f.generic_steps(&m), 0, "{name}: a convolution has no variant");
+        assert_eq!(
+            f.generic_steps(&m),
+            0,
+            "{name}: a convolution has no variant"
+        );
         let variants: Vec<usize> = (0..m.nodes.len()).filter(|&i| f.variant[i]).collect();
         for &i in &variants {
             let key = f.key(&m, i);
@@ -1337,7 +1342,8 @@ fn band_counts_are_the_cost_over_the_grain_rounded_up_and_capped() {
 /// A container of the given header keys and ops; `convs` lists (weight name, cout, cin, k), stored in that order.
 fn container(keys: &Value, ops: &Value, convs: &[(&str, u32, u32, u32)]) -> Vec<u8> {
     let header_len = 4096usize;
-    let (mut tensors, mut data, mut offset, mut end) = (Vec::new(), Vec::new(), header_len, header_len);
+    let (mut tensors, mut data, mut offset, mut end) =
+        (Vec::new(), Vec::new(), header_len, header_len);
     for &(name, cout, cin, k) in convs {
         let len = (cout * cin * k * k) as usize;
         tensors.push(json!({"name": name, "dtype": "f32", "shape": [cout, cin, k, k], "offset": offset, "len": len * 4}));
@@ -1367,8 +1373,10 @@ fn container(keys: &Value, ops: &Value, convs: &[(&str, u32, u32, u32)]) -> Vec<
 
 /// A block-shaped part: codes in, conv 32->32 + lrelu, a residual conv (`Add(conv(h), h)` + lrelu), the k2 output.
 fn part_ops(slope: Value) -> Value {
-    let conv = |i: &str, o: &str, w: &str, cout: u32, k: u32| json!({"op": "Conv2d", "in": [i], "out": o,
-        "cin": 32, "cout": cout, "k": k, "stride": 1, "pad": 1, "dilation": 1, "groups": 1, "weight": w, "bias": null});
+    let conv = |i: &str, o: &str, w: &str, cout: u32, k: u32| {
+        json!({"op": "Conv2d", "in": [i], "out": o,
+        "cin": 32, "cout": cout, "k": k, "stride": 1, "pad": 1, "dilation": 1, "groups": 1, "weight": w, "bias": null})
+    };
     json!([
         conv("x", "a", "w0", 32, 3),
         {"op": "Act", "in": ["a"], "out": "a1", "kind": "lrelu", "slope": slope},
@@ -1378,7 +1386,8 @@ fn part_ops(slope: Value) -> Value {
         conv("r1", "y", "w2", 208, 2),
     ])
 }
-const PART_CONVS: [(&str, u32, u32, u32); 3] = [("w0", 32, 32, 3), ("w1", 32, 32, 3), ("w2", 208, 32, 2)];
+const PART_CONVS: [(&str, u32, u32, u32); 3] =
+    [("w0", 32, 32, 3), ("w1", 32, 32, 3), ("w2", 208, 32, 2)];
 fn part_keys(extra: Value) -> Value {
     let mut k = json!({"domain": "bundle-part", "crop_to_scale": false, "input_channels": 32,
         "input_form": "int8-codes", "residual_skip": "int8", "int8": {"a": 1.0, "b": 0.05, "y": 0.04}});
@@ -1392,7 +1401,11 @@ fn part_keys(extra: Value) -> Value {
     k
 }
 fn part(extra: Value) -> crate::Result<Model> {
-    parse(&container(&part_keys(extra), &part_ops(json!(0.2)), &PART_CONVS))
+    parse(&container(
+        &part_keys(extra),
+        &part_ops(json!(0.2)),
+        &PART_CONVS,
+    ))
 }
 
 #[test]
@@ -1401,9 +1414,21 @@ fn bundle_part_keys_are_checked() {
         reject_bytes(&container(&part_keys(extra), &ops, &PART_CONVS), fragment)
     };
     let ops = part_ops(json!(0.2));
-    refused(json!({"input_form": "codes"}), ops.clone(), "unknown input_form");
-    refused(json!({"residual_skip": "half"}), ops.clone(), "unknown residual_skip");
-    refused(json!({"crop_to_scale": true}), ops.clone(), "crop_to_scale false");
+    refused(
+        json!({"input_form": "codes"}),
+        ops.clone(),
+        "unknown input_form",
+    );
+    refused(
+        json!({"residual_skip": "half"}),
+        ops.clone(),
+        "unknown residual_skip",
+    );
+    refused(
+        json!({"crop_to_scale": true}),
+        ops.clone(),
+        "crop_to_scale false",
+    );
     refused(json!({"domain": "rgb"}), ops.clone(), "unsupported domain");
     for slope in [json!(0.0), json!(1.0), json!("0.2"), Value::Null] {
         refused(json!({}), part_ops(slope), "slope");
@@ -1411,12 +1436,22 @@ fn bundle_part_keys_are_checked() {
     // int8-codes needs the int8 key (and four-channel quads, which 32 has).
     let mut no_int8 = part_keys(json!({}));
     no_int8.as_object_mut().unwrap().remove("int8");
-    reject_bytes(&container(&no_int8, &ops, &PART_CONVS), "int8-codes input needs");
+    reject_bytes(
+        &container(&no_int8, &ops, &PART_CONVS),
+        "int8-codes input needs",
+    );
     let m = part(json!({})).unwrap();
     assert!(m.bundle && m.input_codes && m.residual_skip == Some(crate::Skip::Int8));
-    assert_eq!(m.nodes[1].op, Op::Act(crate::Activation::Lrelu(0.2f32.to_bits())));
+    assert_eq!(
+        m.nodes[1].op,
+        Op::Act(crate::Activation::Lrelu(0.2f32.to_bits()))
+    );
     // No convolution counts as the first: every one reads codes.
-    assert!(m.conv_roles().iter().all(|(_, r)| *r == super::ConvRole::Quantised));
+    assert!(
+        m.conv_roles()
+            .iter()
+            .all(|(_, r)| *r == super::ConvRole::Quantised)
+    );
     // Any other domain ignores the bundle keys, as it always did.
     let other = parse(&container(
         &part_keys(json!({"domain": "ycbcr444-coded", "crop_to_scale": true})),
@@ -1433,9 +1468,18 @@ fn bundle_part_forms_fold_lrelu_and_the_int8_skip() {
     let m = part(json!({})).unwrap();
     let f = super::int8::Forms::int8(&m, true).unwrap();
     assert_eq!(f.generic_steps(&m), 0);
-    assert!(f.variant[0] && f.variant[2] && f.variant[5], "the output convolution runs a variant");
-    assert_eq!((f.tail[0].epi, f.tail[2].epi, f.tail[5].epi), (Epi::Lrelu, Epi::ResL, Epi::None));
-    assert_eq!((f.tail[0].slope, f.tail[2].slope), (0.2f32.to_bits(), 0.2f32.to_bits()));
+    assert!(
+        f.variant[0] && f.variant[2] && f.variant[5],
+        "the output convolution runs a variant"
+    );
+    assert_eq!(
+        (f.tail[0].epi, f.tail[2].epi, f.tail[5].epi),
+        (Epi::Lrelu, Epi::ResL, Epi::None)
+    );
+    assert_eq!(
+        (f.tail[0].slope, f.tail[2].slope),
+        (0.2f32.to_bits(), 0.2f32.to_bits())
+    );
     assert!(f.skipped[1] && f.skipped[3] && f.skipped[4]);
     // The input is only read packed: no float form, the plan's input buffer is the packed one.
     assert!(!f.float[0] && f.packed[0] == Some(1.0));
@@ -1445,7 +1489,10 @@ fn bundle_part_forms_fold_lrelu_and_the_int8_skip() {
     assert_forms_sane(&m, &f, &p);
     for i in (0..m.nodes.len()).filter(|&i| f.variant[i]) {
         let key = f.key(&m, i);
-        assert!(super::exec::VARIANTS.iter().any(|(k, _)| *k == key), "node {i}: {key:?}");
+        assert!(
+            super::exec::VARIANTS.iter().any(|(k, _)| *k == key),
+            "node {i}: {key:?}"
+        );
     }
     // The generic loop adds the codes of h too: the Add knows its skip operand and scale.
     let g = super::int8::Forms::int8(&m, false).unwrap();
@@ -1464,8 +1511,10 @@ fn bundle_part_forms_fold_lrelu_and_the_int8_skip() {
 /// reads both convolutions' outputs; the shuffles have no step and no buffer.
 #[test]
 fn a_sum_of_two_pixel_shuffles_runs_as_one_step() {
-    let conv = |i: &str, o: &str, w: &str, cin: u32| json!({"op": "Conv2d", "in": [i], "out": o, "cin": cin,
-        "cout": 12, "k": 3, "stride": 1, "pad": 1, "dilation": 1, "groups": 1, "weight": w, "bias": null});
+    let conv = |i: &str, o: &str, w: &str, cin: u32| {
+        json!({"op": "Conv2d", "in": [i], "out": o, "cin": cin,
+        "cout": 12, "k": 3, "stride": 1, "pad": 1, "dilation": 1, "groups": 1, "weight": w, "bias": null})
+    };
     let ops = json!([
         conv("x", "a", "w0", 3),
         conv("a", "b", "w1", 12),
@@ -1486,12 +1535,19 @@ fn a_sum_of_two_pixel_shuffles_runs_as_one_step() {
     // Another reader of a shuffle keeps the separate steps.
     let mut two = ops.clone();
     two[4]["out"] = json!("y0");
-    two.as_array_mut().unwrap().push(json!({"op": "Add", "in": ["y0", "sa"], "out": "y"}));
+    two.as_array_mut()
+        .unwrap()
+        .push(json!({"op": "Add", "in": ["y0", "sa"], "out": "y"}));
     let m2 = parse(&container(&keys, &two, &convs)).unwrap();
     let f2 = super::int8::Forms::int8(&m2, true).unwrap();
     assert!(f2.shuffle_add.iter().all(Option::is_none) && !f2.skipped[2]);
     // The float path keeps every step.
-    assert!(super::int8::Forms::floats(&m).shuffle_add.iter().all(Option::is_none));
+    assert!(
+        super::int8::Forms::floats(&m)
+            .shuffle_add
+            .iter()
+            .all(Option::is_none)
+    );
     // A side made by a 1x1 convolution of the float input is computed in the pass (and goes second): the
     // convolution has no step and its output no buffer; the pass reads the input.
     let ops = json!([
@@ -1504,9 +1560,17 @@ fn a_sum_of_two_pixel_shuffles_runs_as_one_step() {
     ]);
     let keys = json!({"domain": "ycbcr444-coded", "crop_to_scale": true, "input_channels": 3, "scale": 2,
         "int8": {"a": 0.05}});
-    let m = parse(&container(&keys, &ops, &[("w0", 12, 3, 1), ("w1", 12, 3, 3)])).unwrap();
+    let m = parse(&container(
+        &keys,
+        &ops,
+        &[("w0", 12, 3, 1), ("w1", 12, 3, 3)],
+    ))
+    .unwrap();
     let f = super::int8::Forms::int8(&m, true).unwrap();
-    assert_eq!((f.shuffle_add[4], f.shuffle_conv[4]), (Some(([2, 0], 2)), Some(0)));
+    assert_eq!(
+        (f.shuffle_add[4], f.shuffle_conv[4]),
+        (Some(([2, 0], 2)), Some(0))
+    );
     assert!(f.skipped[0] && f.absent[1] && !f.float[1] && f.float[0] && f.float[2]);
     let p = m.plan_with([13, 7], u64::MAX, &f).unwrap();
     assert_forms_sane(&m, &f, &p);
@@ -1528,9 +1592,17 @@ fn a_residual_add_outside_a_bundle_part_is_not_folded() {
     ]);
     let keys = json!({"domain": "ycbcr444-coded", "crop_to_scale": true, "input_channels": 3,
         "residual_skip": "int8", "int8": {"b": 0.05, "y": 0.04}});
-    let m = parse(&container(&keys, &ops, &[("w0", 32, 3, 3), ("w1", 32, 32, 3), ("w2", 32, 32, 3)])).unwrap();
+    let m = parse(&container(
+        &keys,
+        &ops,
+        &[("w0", 32, 3, 3), ("w1", 32, 32, 3), ("w2", 32, 32, 3)],
+    ))
+    .unwrap();
     let f = super::int8::Forms::int8(&m, true).unwrap();
-    assert!(f.variant[2] && !f.variant[5], "the output convolution keeps the generic loop");
+    assert!(
+        f.variant[2] && !f.variant[5],
+        "the output convolution keeps the generic loop"
+    );
     assert_eq!((f.tail[2].epi, f.skip[3]), (Epi::None, None));
 }
 
@@ -1539,8 +1611,10 @@ fn a_residual_add_outside_a_bundle_part_is_not_folded() {
 #[test]
 fn a_1x_models_last_sum_runs_in_its_output_convolution() {
     let forms = |sum: [&str; 2], scale: u32| {
-        let conv = |i: &str, o: &str, w: &str, cin: u32, cout: u32| json!({"op": "Conv2d", "in": [i], "out": o,
-            "cin": cin, "cout": cout, "k": 3, "stride": 1, "pad": 1, "dilation": 1, "groups": 1, "weight": w, "bias": null});
+        let conv = |i: &str, o: &str, w: &str, cin: u32, cout: u32| {
+            json!({"op": "Conv2d", "in": [i], "out": o,
+            "cin": cin, "cout": cout, "k": 3, "stride": 1, "pad": 1, "dilation": 1, "groups": 1, "weight": w, "bias": null})
+        };
         let ops = json!([
             conv("x", "a", "w0", 3, 24),
             {"op": "Act", "in": ["a"], "out": "r", "kind": "relu"},
@@ -1550,7 +1624,12 @@ fn a_1x_models_last_sum_runs_in_its_output_convolution() {
         ]);
         let keys = json!({"domain": "ycbcr444-coded", "crop_to_scale": true, "input_channels": 3, "scale": scale,
             "int8": {"b": 0.05}});
-        let m = parse(&container(&keys, &ops, &[("w0", 24, 3, 3), ("w1", 3, 24, 3)])).unwrap();
+        let m = parse(&container(
+            &keys,
+            &ops,
+            &[("w0", 24, 3, 3), ("w1", 3, 24, 3)],
+        ))
+        .unwrap();
         let f = super::int8::Forms::int8(&m, true).unwrap();
         let p = m.plan_with([37, 21], u64::MAX, &f).unwrap();
         assert_forms_sane(&m, &f, &p);
@@ -1558,8 +1637,14 @@ fn a_1x_models_last_sum_runs_in_its_output_convolution() {
     };
     for sum in [["b", "x"], ["x", "b"]] {
         let (epi, skipped, key) = forms(sum, 1);
-        assert_eq!((epi, skipped, key.fout, key.pout), (Epi::Add, true, true, false));
-        assert!(super::exec::VARIANTS.iter().any(|(k, _)| *k == key), "{key:?}");
+        assert_eq!(
+            (epi, skipped, key.fout, key.pout),
+            (Epi::Add, true, true, false)
+        );
+        assert!(
+            super::exec::VARIANTS.iter().any(|(k, _)| *k == key),
+            "{key:?}"
+        );
     }
     assert_eq!(forms(["b", "z"], 1).1, false);
     assert_eq!(forms(["b", "x"], 2).1, false);
@@ -1568,10 +1653,15 @@ fn a_1x_models_last_sum_runs_in_its_output_convolution() {
 fn bundle_dirs() -> (PathBuf, PathBuf) {
     let at = |var: &str, default: &str| {
         std::env::var_os(var).map(PathBuf::from).unwrap_or_else(|| {
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/completa-anime/motor").join(default)
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../target/completa-anime/motor")
+                .join(default)
         })
     };
-    let (b, v) = (at("RPV_NN_BUNDLE", "bundle"), at("RPV_NN_BUNDLE_VECTORS", "vectors-4b"));
+    let (b, v) = (
+        at("RPV_NN_BUNDLE", "bundle"),
+        at("RPV_NN_BUNDLE_VECTORS", "vectors-4b"),
+    );
     assert!(
         b.join("rife426.json").is_file() && v.join("index.json").is_file(),
         "no bundle at {} or vectors at {}; write them with lab/nn/rife/rife_export.py and rife_vectors.py",
@@ -1589,9 +1679,16 @@ fn bundle_dirs() -> (PathBuf, PathBuf) {
 #[ignore]
 fn rife_bundle_parts_run_in_the_fast_path_on_the_crop_cases() {
     let (bdir, vdir) = bundle_dirs();
-    let man: Value = serde_json::from_slice(&std::fs::read(bdir.join("rife426.json")).unwrap()).unwrap();
-    let idx: Value = serde_json::from_slice(&std::fs::read(vdir.join("index.json")).unwrap()).unwrap();
-    let crops: Vec<&Value> = idx["cases"].as_array().unwrap().iter().filter(|c| !c["crop"].is_null()).collect();
+    let man: Value =
+        serde_json::from_slice(&std::fs::read(bdir.join("rife426.json")).unwrap()).unwrap();
+    let idx: Value =
+        serde_json::from_slice(&std::fs::read(vdir.join("index.json")).unwrap()).unwrap();
+    let crops: Vec<&Value> = idx["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| !c["crop"].is_null())
+        .collect();
     assert_eq!(crops.len(), 3);
     let mut files = vec![("head".to_owned(), &man["head"])];
     for b in man["blocks"].as_array().unwrap() {
@@ -1599,40 +1696,87 @@ fn rife_bundle_parts_run_in_the_fast_path_on_the_crop_cases() {
     }
     for (name, entry) in files {
         let bytes = std::fs::read(bdir.join(format!("{name}.rpvnn"))).unwrap();
-        assert_eq!(hex(sha256(&bytes)), entry["sha256"].as_str().unwrap(), "{name}: sha256");
+        assert_eq!(
+            hex(sha256(&bytes)),
+            entry["sha256"].as_str().unwrap(),
+            "{name}: sha256"
+        );
         let m = parse(&bytes).unwrap_or_else(|e| panic!("{name}: {e:?}"));
         let head = name == "head";
         assert!(m.bundle && m.input_codes == !head, "{name}");
         let f = super::int8::Forms::int8(&m, true).unwrap_or_else(|e| panic!("{name}: {e:?}"));
-        assert_eq!(f.generic_steps(&m), 0, "{name}: a convolution has no variant");
+        assert_eq!(
+            f.generic_steps(&m),
+            0,
+            "{name}: a convolution has no variant"
+        );
         let convs: Vec<usize> = m.conv_roles().iter().map(|r| r.0).collect();
-        assert!(convs.iter().all(|&i| f.variant[i]), "{name}: every convolution runs a variant");
-        assert!(f.fin[0] == head, "{name}: float input only for the head's cnn0");
+        assert!(
+            convs.iter().all(|&i| f.variant[i]),
+            "{name}: every convolution runs a variant"
+        );
+        assert!(
+            f.fin[0] == head,
+            "{name}: float input only for the head's cnn0"
+        );
         let count = |e: Epi| convs.iter().filter(|&&i| f.tail[i].epi == e).count();
-        let adds = (0..m.nodes.len()).filter(|&i| matches!(m.nodes[i].op, Op::Add)).count();
+        let adds = (0..m.nodes.len())
+            .filter(|&i| matches!(m.nodes[i].op, Op::Add))
+            .count();
         if head {
-            assert_eq!((count(Epi::Lrelu), count(Epi::None), adds), (3, 1, 0), "{name}");
+            assert_eq!(
+                (count(Epi::Lrelu), count(Epi::None), adds),
+                (3, 1, 0),
+                "{name}"
+            );
         } else {
-            assert_eq!((count(Epi::Lrelu), count(Epi::ResL), count(Epi::None)), (2, 8, 1), "{name}");
-            assert_eq!(f.skip.iter().filter(|s| s.is_some()).count(), 8, "{name}: int8 skips");
-            assert!(!f.float[0] && f.packed[0] == Some(1.0), "{name}: packed codes in");
+            assert_eq!(
+                (count(Epi::Lrelu), count(Epi::ResL), count(Epi::None)),
+                (2, 8, 1),
+                "{name}"
+            );
+            assert_eq!(
+                f.skip.iter().filter(|s| s.is_some()).count(),
+                8,
+                "{name}: int8 skips"
+            );
+            assert!(
+                !f.float[0] && f.packed[0] == Some(1.0),
+                "{name}: packed codes in"
+            );
         }
         for i in (0..m.nodes.len()).filter(|&i| f.variant[i]) {
             let key = f.key(&m, i);
-            assert!(super::exec::VARIANTS.iter().any(|(k, _)| *k == key), "{name}: node {i} needs {key:?}");
+            assert!(
+                super::exec::VARIANTS.iter().any(|(k, _)| *k == key),
+                "{name}: node {i} needs {key:?}"
+            );
         }
         for case in &crops {
             let shape = |t: &str| -> Vec<u32> {
-                let t = case["tensors"].as_array().unwrap().iter().find(|x| x["name"] == t).unwrap();
+                let t = case["tensors"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|x| x["name"] == t)
+                    .unwrap();
                 dims(&t["shape"])
             };
             let (i, o) = if head {
                 (shape("rgb0"), shape("head0_k2"))
             } else {
-                (shape(&format!("{name}_codes")), shape(&format!("{name}_k2")))
+                (
+                    shape(&format!("{name}_codes")),
+                    shape(&format!("{name}_k2")),
+                )
             };
             let p = m.plan_with([i[2], i[1]], NN_BUDGET, &f).unwrap();
-            assert_eq!((p.shapes[0].to_vec(), p.output_shape.to_vec()), (i, o), "{name} {}", case["name"]);
+            assert_eq!(
+                (p.shapes[0].to_vec(), p.output_shape.to_vec()),
+                (i, o),
+                "{name} {}",
+                case["name"]
+            );
             assert_forms_sane(&m, &f, &p);
         }
     }
@@ -1763,7 +1907,11 @@ fn rife_steps_and_picture_cache() {
     let mut c = Cache::default();
     // Every step the push handed out, recorded in order and submitted (what the player does).
     let all = |c: &mut Cache| {
-        let n = if c.pair_handed_out() { steps.len() } else { push };
+        let n = if c.pair_handed_out() {
+            steps.len()
+        } else {
+            push
+        };
         let g = c.generation;
         record(c, &steps, push, g, 0..n).unwrap();
         c.confirm(g);
@@ -1796,8 +1944,15 @@ fn rife_steps_and_picture_cache() {
     let abandoned = c.generation;
     record(&mut c, &steps, push, abandoned, 0..push - 1).unwrap();
     c.confirm(abandoned);
-    assert!(!c.push(false), "a push after an abandoned prefix pairs nothing");
-    assert_eq!(c.counters, counted(8, 6, 3), "nothing of the abandoned pair ran");
+    assert!(
+        !c.push(false),
+        "a push after an abandoned prefix pairs nothing"
+    );
+    assert_eq!(
+        c.counters,
+        counted(8, 6, 3),
+        "nothing of the abandoned pair ran"
+    );
     // A stale range is refused, the latest accepted.
     assert!(record(&mut c, &steps, push, abandoned, 0..1).is_err());
     all(&mut c);
@@ -1809,7 +1964,10 @@ fn rife_steps_and_picture_cache() {
         record(&mut c, &steps, push, before, 0..1).is_err(),
         "a reset refuses the ranges handed out before it"
     );
-    assert!(!c.push(false), "a seek keeps nothing, even if old steps were recorded");
+    assert!(
+        !c.push(false),
+        "a seek keeps nothing, even if old steps were recorded"
+    );
     assert_eq!(c.counters.pairs, 3);
 }
 
@@ -1842,7 +2000,10 @@ fn rife_pair_steps_are_refused_after_open_reset_and_cut() {
     // First picture after open: its own steps only.
     assert!(!c.push(false));
     let g = c.generation;
-    assert!(record(&mut c, &steps, push, g, 0..n).is_err(), "pair steps after open");
+    assert!(
+        record(&mut c, &steps, push, g, 0..n).is_err(),
+        "pair steps after open"
+    );
     assert_eq!(c.counters.heads, 0, "a refused range records nothing");
     record(&mut c, &steps, push, g, 0..push).unwrap();
     assert!(record(&mut c, &steps, push, g, push..push + 1).is_err());
@@ -1850,7 +2011,10 @@ fn rife_pair_steps_are_refused_after_open_reset_and_cut() {
     // A cut push pairs nothing even with a stored picture.
     assert!(!c.push(true));
     let g = c.generation;
-    assert!(record(&mut c, &steps, push, g, 0..n).is_err(), "pair steps after a cut");
+    assert!(
+        record(&mut c, &steps, push, g, 0..n).is_err(),
+        "pair steps after a cut"
+    );
     record(&mut c, &steps, push, g, 0..push).unwrap();
     c.confirm(g);
     // With a pair the whole range is admitted.
@@ -1862,7 +2026,10 @@ fn rife_pair_steps_are_refused_after_open_reset_and_cut() {
     c.reset();
     assert!(!c.push(false));
     let g = c.generation;
-    assert!(record(&mut c, &steps, push, g, 0..n).is_err(), "pair steps after a reset");
+    assert!(
+        record(&mut c, &steps, push, g, 0..n).is_err(),
+        "pair steps after a reset"
+    );
     assert!(record(&mut c, &steps, push, g, 0..push).is_ok());
     assert_eq!(c.counters.pairs, 1);
 }
@@ -1886,7 +2053,10 @@ fn rife_a_picture_pairs_only_once_its_submit_is_confirmed() {
     assert_eq!(c.stored, Stored::Recorded);
     c.abandon();
     assert_eq!(c.stored, Stored::Nothing);
-    assert!(record(&mut c, &steps, push, g, push..push).is_err(), "nothing after an abandon");
+    assert!(
+        record(&mut c, &steps, push, g, push..push).is_err(),
+        "nothing after an abandon"
+    );
     c.confirm(g);
     assert!(!c.push(false), "an abandoned picture does not pair");
     // Recorded, neither confirmed nor abandoned: no pair either.
@@ -1913,7 +2083,10 @@ fn rife_a_picture_pairs_only_once_its_submit_is_confirmed() {
     assert_eq!(c.stored, Stored::Confirmed);
     assert!(record(&mut c, &steps, push, g, n - 1..n).is_err());
     assert_eq!(c.counters.pairs, 0);
-    assert!(c.push(false), "the stored picture still pairs with the next one");
+    assert!(
+        c.push(false),
+        "the stored picture still pairs with the next one"
+    );
 }
 
 #[test]
@@ -1928,19 +2101,40 @@ fn rife_ranges_that_skip_or_go_back_are_refused() {
     c.confirm(g);
     assert!(c.push(false));
     let g = c.generation;
-    assert!(record(&mut c, &steps, push, g, 1..push).is_err(), "skips the first step");
+    assert!(
+        record(&mut c, &steps, push, g, 1..push).is_err(),
+        "skips the first step"
+    );
     record(&mut c, &steps, push, g, 0..2).unwrap();
     record(&mut c, &steps, push, g, 2..2).unwrap();
-    assert!(record(&mut c, &steps, push, g, 3..push).is_err(), "skips a step");
-    assert!(record(&mut c, &steps, push, g, 1..push).is_err(), "goes back");
-    assert!(record(&mut c, &steps, push, g, 0..n).is_err(), "starts over");
+    assert!(
+        record(&mut c, &steps, push, g, 3..push).is_err(),
+        "skips a step"
+    );
+    assert!(
+        record(&mut c, &steps, push, g, 1..push).is_err(),
+        "goes back"
+    );
+    assert!(
+        record(&mut c, &steps, push, g, 0..n).is_err(),
+        "starts over"
+    );
     #[allow(clippy::reversed_empty_ranges)]
     let backwards = 3..2;
-    assert!(c.admit(g, &backwards, n, push, false).is_err(), "backwards range");
-    assert!(c.admit(g, &(2..n + 1), n, push, false).is_err(), "past the steps");
+    assert!(
+        c.admit(g, &backwards, n, push, false).is_err(),
+        "backwards range"
+    );
+    assert!(
+        c.admit(g, &(2..n + 1), n, push, false).is_err(),
+        "past the steps"
+    );
     // A tool's replay runs steps already run, wholly before the next range.
     assert!(c.admit(g, &(0..2), n, push, true).is_ok());
-    assert!(c.admit(g, &(1..3), n, push, true).is_err(), "a replay of steps not yet run");
+    assert!(
+        c.admit(g, &(1..3), n, push, true).is_err(),
+        "a replay of steps not yet run"
+    );
     record(&mut c, &steps, push, g, 2..n).unwrap();
     assert_eq!(c.counters.pairs, 1);
 }
@@ -1950,12 +2144,30 @@ fn frame_in_refuses_a_crop_past_the_views() {
     use super::frame::frame_in_crop;
     let size = [1920, 1080];
     assert!(frame_in_crop(size, [1920, 1088], [0, 0]).is_ok());
-    assert!(frame_in_crop(size, [1920, 1088], [0, 8]).is_ok(), "the last rows of a 1088 frame");
-    assert!(frame_in_crop(size, [1920, 1088], [0, 10]).is_err(), "two rows past the bottom");
-    assert!(frame_in_crop(size, [1920, 1088], [2, 0]).is_err(), "two columns past the right");
-    assert!(frame_in_crop(size, [1918, 1080], [0, 0]).is_err(), "views smaller than the picture");
-    assert!(frame_in_crop(size, [u32::MAX, 1088], [u32::MAX - 1, 0]).is_err(), "overflow");
-    assert!(frame_in_crop(size, [1920, 1088], [0, 7]).is_err(), "odd crop");
+    assert!(
+        frame_in_crop(size, [1920, 1088], [0, 8]).is_ok(),
+        "the last rows of a 1088 frame"
+    );
+    assert!(
+        frame_in_crop(size, [1920, 1088], [0, 10]).is_err(),
+        "two rows past the bottom"
+    );
+    assert!(
+        frame_in_crop(size, [1920, 1088], [2, 0]).is_err(),
+        "two columns past the right"
+    );
+    assert!(
+        frame_in_crop(size, [1918, 1080], [0, 0]).is_err(),
+        "views smaller than the picture"
+    );
+    assert!(
+        frame_in_crop(size, [u32::MAX, 1088], [u32::MAX - 1, 0]).is_err(),
+        "overflow"
+    );
+    assert!(
+        frame_in_crop(size, [1920, 1088], [0, 7]).is_err(),
+        "odd crop"
+    );
 }
 
 /// A key-less model with a 64->64 3x3 convolution: ce9dd42 listed that shape for RIFE (split output), a bundle
@@ -1976,16 +2188,30 @@ fn a_rife_shape_outside_a_bundle_part_reads_its_own_line() {
     ]);
     let keys = json!({"domain": "ycbcr444-coded", "crop_to_scale": true, "input_channels": 3,
         "int8": {"b": 0.05, "y": 0.04}});
-    let m = parse(&container(&keys, &ops, &[("w0", 64, 3, 3), ("w1", 64, 64, 3), ("w2", 4, 64, 3)])).unwrap();
+    let m = parse(&container(
+        &keys,
+        &ops,
+        &[("w0", 64, 3, 3), ("w1", 64, 64, 3), ("w2", 4, 64, 3)],
+    ))
+    .unwrap();
     assert!(!m.bundle);
     let f = super::int8::Forms::int8(&m, true).unwrap();
     assert!(f.variant[2], "64->64 k3 runs the standalone line");
     let key = f.key(&m, 2);
-    assert_eq!((key.split, key.px, key.tile, key.epi), (0, 1, false, Epi::Relu), "{key:?}");
+    assert_eq!(
+        (key.split, key.px, key.tile, key.epi),
+        (0, 1, false, Epi::Relu),
+        "{key:?}"
+    );
     assert!(super::exec::VARIANTS.iter().any(|(k, _)| *k == key));
     // The bundle's lines are what they were: RIFE's split form only, no standalone line.
     assert!(super::int8::shapes(true).any(|s| s == [64, 64, 3, 1]));
-    assert_eq!(super::int8::shapes(true).filter(|s| *s == [64, 64, 3, 1]).count(), 1);
+    assert_eq!(
+        super::int8::shapes(true)
+            .filter(|s| *s == [64, 64, 3, 1])
+            .count(),
+        1
+    );
     assert!(!super::int8::shapes(true).any(|s| s == [64, 12, 3, 1]));
     assert!(super::int8::shapes(false).any(|s| s == [64, 12, 3, 1]));
 }
@@ -2080,7 +2306,12 @@ fn the_hold_switch_drops_the_hold_pass_and_nothing_else() {
     let (on, push) = step_list(3, [2, 1, 1, 1, 4], true);
     let (off, push_off) = step_list(3, [2, 1, 1, 1, 4], false);
     assert_eq!(push, push_off);
-    assert_eq!(on.iter().filter(|s| **s != Step::Pass(8)).collect::<Vec<_>>(), off.iter().collect::<Vec<_>>());
+    assert_eq!(
+        on.iter()
+            .filter(|s| **s != Step::Pass(8))
+            .collect::<Vec<_>>(),
+        off.iter().collect::<Vec<_>>()
+    );
     assert_eq!(on.len(), off.len() + 1);
     assert_eq!(off[off.len() - 2..], [Step::Pass(7), Step::Pass(6)]);
     assert!(parse_hold(None) == RIFE_HOLD && parse_hold(Some(" 1 ")) && !parse_hold(Some("0")));

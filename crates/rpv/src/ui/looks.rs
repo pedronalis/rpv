@@ -719,7 +719,14 @@ fn fields(
         Field::OutlineColor.active(look),
         copied(Field::OutlineColor, look),
     );
-    swatches(p, rows, state, sizes, ring, (x + width, second, sizes.swatch));
+    swatches(
+        p,
+        rows,
+        state,
+        sizes,
+        ring,
+        (x + width, second, sizes.swatch),
+    );
     let bottom = second + sizes.swatch + cfg.pad;
     rows.end(p, second, second + sizes.swatch, bottom);
     y = bottom;

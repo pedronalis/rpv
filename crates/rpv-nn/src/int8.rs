@@ -1,6 +1,8 @@
 //! How the int8 path runs a model: which convolutions use a packed variant, which ReLU is fused into one, and in
 //! which forms (float, packed int8) each value exists. A value exists in a form only when something reads it so.
-use crate::{Activation, ConvRole, Model, Op, Operand, Result, Skip, inv, variant::Epi, variant::Key};
+use crate::{
+    Activation, ConvRole, Model, Op, Operand, Result, Skip, inv, variant::Epi, variant::Key,
+};
 
 /// Base shapes `(cin, cout, k, stride)` with a variant (`variants.txt`, the file `build.rs` compiles): the packed ones, and
 /// the ones of a first convolution (a line with `f`).
@@ -39,23 +41,33 @@ pub(crate) fn shapes(bundle: bool) -> impl Iterator<Item = [u32; 4]> {
 
 /// The split of the variant of `shape` (the first line that lists it).
 fn split_of(shape: [u32; 4], fin: bool, bundle: bool) -> u32 {
-    lines(fin, bundle).find(|(s, ..)| *s == shape).map_or(0, |(_, x, ..)| x)
+    lines(fin, bundle)
+        .find(|(s, ..)| *s == shape)
+        .map_or(0, |(_, x, ..)| x)
 }
 
 /// Whether the variant of `shape` reads its input tile from workgroup memory (the first line that lists it).
 fn tile_of(shape: [u32; 4], fin: bool, bundle: bool) -> bool {
-    lines(fin, bundle).find(|(s, ..)| *s == shape).is_some_and(|(.., t)| t)
+    lines(fin, bundle)
+        .find(|(s, ..)| *s == shape)
+        .is_some_and(|(.., t)| t)
 }
 
 /// The output pixels per invocation of the variant of `shape` (the first line that lists it).
 fn px_of(shape: [u32; 4], fin: bool, bundle: bool) -> u32 {
-    lines(fin, bundle).find(|(s, ..)| *s == shape).map_or(1, |(_, _, p, _)| p)
+    lines(fin, bundle)
+        .find(|(s, ..)| *s == shape)
+        .map_or(1, |(_, _, p, _)| p)
 }
 
 /// Whether the variant of `shape` this model reads (its first line) has this epilogue (every output form of it is
 /// compiled together).
 fn has_variant(shape: [u32; 4], fin: bool, epi: Epi, bundle: bool) -> bool {
-    let (split, px, tile) = (split_of(shape, fin, bundle), px_of(shape, fin, bundle), tile_of(shape, fin, bundle));
+    let (split, px, tile) = (
+        split_of(shape, fin, bundle),
+        px_of(shape, fin, bundle),
+        tile_of(shape, fin, bundle),
+    );
     crate::exec::VARIANTS.iter().any(|(k, _)| {
         [k.cin, k.cout, k.k, k.stride] == shape
             && k.fin == fin
@@ -191,7 +203,9 @@ impl Forms {
             let shape = [cin, cout, u32::from(k), u32::from(stride)];
             // A bundle part's output convolution runs a variant too (no other model's does), and only a bundle
             // part gets the variants ce9dd42 added (stride 2, even k, split output): other models keep their steps.
-            let original = stride == 1 && k % 2 == 1 && split_of(shape, role == ConvRole::FirstFloat, model.bundle) == 0;
+            let original = stride == 1
+                && k % 2 == 1
+                && split_of(shape, role == ConvRole::FirstFloat, model.bundle) == 0;
             let plain = use_variants
                 && (i + 1 != model.output || model.bundle)
                 && (original || model.bundle)
@@ -215,9 +229,15 @@ impl Forms {
         // adds the codes of `h` that convolution read, times its activation scale.
         if model.residual_skip == Some(Skip::Int8) {
             let roles = model.conv_roles();
-            let quantised = |c: usize| roles.iter().any(|&(r, role)| r == c && role == ConvRole::Quantised);
+            let quantised = |c: usize| {
+                roles
+                    .iter()
+                    .any(|&(r, role)| r == c && role == ConvRole::Quantised)
+            };
             for (j, node) in model.nodes.iter().enumerate() {
-                let (Op::Add, [Operand::Value(x), Operand::Value(y)]) = (&node.op, &node.inputs[..]) else {
+                let (Op::Add, [Operand::Value(x), Operand::Value(y)]) =
+                    (&node.op, &node.inputs[..])
+                else {
                     continue;
                 };
                 for (conv_out, other, at) in [(*x, *y, 1), (*y, *x, 0)] {
@@ -225,7 +245,12 @@ impl Forms {
                         && quantised(conv_out - 1)
                         && model.nodes[conv_out - 1].inputs[0] == Operand::Value(other)
                     {
-                        f.skip[j] = Some((at, model.nodes[conv_out - 1].int8.expect("parse checks the scale")));
+                        f.skip[j] = Some((
+                            at,
+                            model.nodes[conv_out - 1]
+                                .int8
+                                .expect("parse checks the scale"),
+                        ));
                         break;
                     }
                 }
@@ -383,7 +408,9 @@ impl Forms {
                         j,
                     );
                 }
-                Op::Act(Activation::Lrelu(slope)) if has_variant(shape, fin, Epi::Lrelu, model.bundle) => {
+                Op::Act(Activation::Lrelu(slope))
+                    if has_variant(shape, fin, Epi::Lrelu, model.bundle) =>
+                {
                     fold(
                         &mut f,
                         Tail {
@@ -421,7 +448,8 @@ impl Forms {
                 // The SPAN attention tail: `Act tanh`, then `Mul(Add(a, b), tanh)`; `a` and `b` exist before
                 // this step.
                 Op::Act(Activation::Tanh)
-                    if cout.is_multiple_of(4) && has_variant(shape, fin, Epi::Attn, model.bundle) =>
+                    if cout.is_multiple_of(4)
+                        && has_variant(shape, fin, Epi::Attn, model.bundle) =>
                 {
                     if let Some(m) = only(j + 1)
                         && let (Op::Mul, [Operand::Value(x), Operand::Value(y)]) =
@@ -459,9 +487,13 @@ impl Forms {
         // that sums the two shuffled reads writes the same floats.
         for (i, node) in model.nodes.iter().enumerate() {
             let shuffled = |o: &Operand| match *o {
-                Operand::Value(x) if x > 0 && readers[x] == [i] && !f.skipped[x - 1] && !f.absent[x] => {
+                Operand::Value(x)
+                    if x > 0 && readers[x] == [i] && !f.skipped[x - 1] && !f.absent[x] =>
+                {
                     match (&model.nodes[x - 1].op, &model.nodes[x - 1].inputs[..]) {
-                        (Op::PixelShuffle { r }, [Operand::Value(src)]) if !f.absent[*src] => Some((*src, *r)),
+                        (Op::PixelShuffle { r }, [Operand::Value(src)]) if !f.absent[*src] => {
+                            Some((*src, *r))
+                        }
                         _ => None,
                     }
                 }
@@ -474,7 +506,9 @@ impl Forms {
                 && r == rb
             {
                 for o in [x, y] {
-                    let Operand::Value(v) = *o else { unreachable!() };
+                    let Operand::Value(v) = *o else {
+                        unreachable!()
+                    };
                     f.skipped[v - 1] = true;
                     f.absent[v] = true;
                 }
@@ -490,12 +524,23 @@ impl Forms {
             };
             let fusable = |s: usize| {
                 let c = s.checked_sub(1)?;
-                let (Op::Conv2d { k: 1, stride: 1, pad: 0, dilation: 1, groups: 1, .. }, [Operand::Value(src)]) =
-                    (&model.nodes[c].op, &model.nodes[c].inputs[..])
+                let (
+                    Op::Conv2d {
+                        k: 1,
+                        stride: 1,
+                        pad: 0,
+                        dilation: 1,
+                        groups: 1,
+                        ..
+                    },
+                    [Operand::Value(src)],
+                ) = (&model.nodes[c].op, &model.nodes[c].inputs[..])
                 else {
                     return None;
                 };
-                let float_in = roles.iter().any(|&(j, role)| j == c && role != ConvRole::Quantised);
+                let float_in = roles
+                    .iter()
+                    .any(|&(j, role)| j == c && role != ConvRole::Quantised);
                 (float_in
                     && readers[s].len() == 1
                     && s != model.output
@@ -600,9 +645,21 @@ impl Forms {
             fout: self.float[e],
             pout: self.packed[e].is_some(),
             stride: stride.into(),
-            split: split_of([cin, cout, k.into(), stride.into()], self.fin[i], model.bundle),
-            px: px_of([cin, cout, k.into(), stride.into()], self.fin[i], model.bundle),
-            tile: tile_of([cin, cout, k.into(), stride.into()], self.fin[i], model.bundle),
+            split: split_of(
+                [cin, cout, k.into(), stride.into()],
+                self.fin[i],
+                model.bundle,
+            ),
+            px: px_of(
+                [cin, cout, k.into(), stride.into()],
+                self.fin[i],
+                model.bundle,
+            ),
+            tile: tile_of(
+                [cin, cout, k.into(), stride.into()],
+                self.fin[i],
+                model.bundle,
+            ),
         }
     }
 

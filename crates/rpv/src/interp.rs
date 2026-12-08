@@ -324,6 +324,7 @@ pub struct Interp {
     /// The last built picture, for the refreshes that reuse it.
     last: Option<Built>,
     /// The last screen-space synthesis spec, for refreshes that reuse it (`chain_ahead`).
+    #[allow(clippy::type_complexity)]
     last_canvas: Option<(u64, CanvasSynth, i64, (f32, [f32; 2]), u8)>,
     /// Refreshes since a picture was built, while every one since showed a built picture.
     built_ago: Option<u64>,
@@ -352,6 +353,7 @@ pub struct Interp {
     /// `RPV_INTERP_DUMP_ENCODED`: deterministic `2560x1440` encoded dumps at `alpha = 0.5`.
     encoded_dump: Option<EncodedDump>,
     /// Set for one refresh when `encoded_dump` triggers a capture `(a_ns, b_ns, global, shift, taps_a, taps_b)`.
+    #[allow(clippy::type_complexity)]
     pub encoded_dump_tag: Option<(i64, i64, [f32; 2], [f32; 2], u8, u8)>,
     /// The camera lock's offset of the frame of the file drawn this refresh (source pixels), when
     /// the frame is drawn as decoded with the lock on; the scaler moves it.

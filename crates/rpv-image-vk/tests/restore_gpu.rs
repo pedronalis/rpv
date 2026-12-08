@@ -124,7 +124,10 @@ unsafe impl DeviceOwner for Device {
         }
     }
     fn transfer_queue(&self) -> Option<(vk::Queue, u32)> {
-        Some((unsafe { self.device.get_device_queue(self.family, 0) }, self.family))
+        Some((
+            unsafe { self.device.get_device_queue(self.family, 0) },
+            self.family,
+        ))
     }
 }
 impl Device {

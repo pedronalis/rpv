@@ -320,9 +320,9 @@ fn hrow<const W: usize>(r: &[u16; TILE_W]) -> [i32; W] {
 fn vrow<const W: usize>(t: &[[u16; TILE_W]; TILE], top: usize, c0: usize) -> [i32; W] {
     let rows: &[[u16; TILE_W]; 6] = t[top..top + 6].try_into().unwrap();
     let mut o = [0i32; W];
-    for dx in 0..W {
+    for (dx, slot) in o.iter_mut().enumerate() {
         let c = dx + c0;
-        o[dx] = tap6(
+        *slot = tap6(
             rows[0][c].into(),
             rows[1][c].into(),
             rows[2][c].into(),
@@ -361,9 +361,7 @@ fn luma_filter<const W: usize>(
     max: i32,
     out: &mut [u16],
 ) {
-    let out = out[..W * h]
-        .chunks_exact_mut(W)
-        .map(|d| <&mut [u16; W]>::try_from(d).unwrap());
+    let out = out[..W * h].as_chunks_mut::<W>().0.iter_mut();
     let (qx, qy) = (2 + usize::from(fx == 3), 2 + usize::from(fy == 3));
     match (fx, fy) {
         (0, 0) => {
@@ -492,8 +490,7 @@ fn chroma_filter<const W: usize>(
 ) {
     // The weights sum to 64 and samples have at most 10 bits: 64 * 1023 + 32 fits sixteen.
     let [wa, wb, wc, wd] = [wa as u16, wb as u16, wc as u16, wd as u16];
-    for (dy, dst) in out[..W * h].chunks_exact_mut(W).enumerate() {
-        let dst: &mut [u16; W] = dst.try_into().unwrap();
+    for (dy, dst) in out[..W * h].as_chunks_mut::<W>().0.iter_mut().enumerate() {
         let (a, b): (&[u16; W], &[u16; W]) = (at(&t[dy], 0), at(&t[dy], 1));
         let (c, d): (&[u16; W], &[u16; W]) = (at(&t[dy + 1], 0), at(&t[dy + 1], 1));
         for dx in 0..W {

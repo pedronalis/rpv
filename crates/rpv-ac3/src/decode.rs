@@ -2348,7 +2348,15 @@ mod tests {
         assert_eq!(scale_pts(100, 48_000, tb, 48_000), 100 + 90_000 / 1001);
         assert_eq!(scale_pts(i64::MAX - 5, 48_000, tb, 48_000), i64::MAX);
         assert_eq!(
-            scale_pts(42, 1536, rpv_core::Rational { num: 0, den: 90_000 }, 48_000),
+            scale_pts(
+                42,
+                1536,
+                rpv_core::Rational {
+                    num: 0,
+                    den: 90_000
+                },
+                48_000
+            ),
             42
         );
     }

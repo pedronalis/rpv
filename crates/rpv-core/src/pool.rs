@@ -69,10 +69,8 @@ impl WorkerPool {
             shared,
             workers: Vec::with_capacity(count),
         };
-        if let Err(err) = pool.spawn_range(0..count) {
-            // `Drop` shuts down and joins any workers spawned before the failure.
-            return Err(err);
-        }
+        // `Drop` shuts down and joins any workers spawned before the failure.
+        pool.spawn_range(0..count)?;
         Ok(pool)
     }
 

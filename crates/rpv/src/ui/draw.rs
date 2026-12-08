@@ -522,6 +522,7 @@ pub struct Canvas {
     items: Vec<Item>,
     glyphs: Vec<u8>,
     glyph_shelf: (u32, u32, u32),
+    #[allow(clippy::type_complexity)]
     glyph_map: std::collections::HashMap<(usize, u32, u32, u32, u32), (u32, u32)>,
     icons: Vec<u8>,
     shelf: (u32, u32, u32),

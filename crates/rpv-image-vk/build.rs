@@ -170,7 +170,9 @@ fn main() {
     }
     for (depth, format) in [(8, "rgba8unorm"), (16, "rgba16unorm")] {
         compile(
-            &upscale.replace("dispatch.mode", "19u").replace("FORMAT", format),
+            &upscale
+                .replace("dispatch.mode", "19u")
+                .replace("FORMAT", format),
             &format!("production-neural-convert-encode-{depth}"),
         );
     }

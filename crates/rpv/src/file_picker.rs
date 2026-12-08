@@ -468,7 +468,10 @@ mod dbus_wire {
                 return Ok(String::from_utf8_lossy(&buf).into_owned());
             }
         }
-        Err(io::Error::new(io::ErrorKind::InvalidData, "sasl line too long"))
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "sasl line too long",
+        ))
     }
 
     #[cfg(target_os = "linux")]
@@ -757,7 +760,10 @@ fn pick_file_windows(title: &str) -> Option<PathBuf> {
     if ok == 0 {
         return None;
     }
-    let len = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
+    let len = file_buf
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(file_buf.len());
     if len == 0 {
         return None;
     }
@@ -770,9 +776,14 @@ mod tests {
 
     #[test]
     fn file_uri_decodes_utf8_and_percent_escapes() {
-        let p = decode_file_uri("file:///home/pedro/Animes/Ep%2001%20-%20S%C3%A3o%20Paulo%20%5B1080p%5D.mkv")
-            .unwrap();
-        assert_eq!(p, PathBuf::from("/home/pedro/Animes/Ep 01 - São Paulo [1080p].mkv"));
+        let p = decode_file_uri(
+            "file:///home/pedro/Animes/Ep%2001%20-%20S%C3%A3o%20Paulo%20%5B1080p%5D.mkv",
+        )
+        .unwrap();
+        assert_eq!(
+            p,
+            PathBuf::from("/home/pedro/Animes/Ep 01 - São Paulo [1080p].mkv")
+        );
         let p2 = decode_file_uri("file://localhost/tmp/test.mp4").unwrap();
         assert_eq!(p2, PathBuf::from("/tmp/test.mp4"));
         assert_eq!(decode_file_uri("https://example.com/a.mkv"), None);

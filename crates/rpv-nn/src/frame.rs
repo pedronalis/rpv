@@ -294,7 +294,11 @@ pub(crate) fn frame_in_crop(size: [u32; 2], extent: [u32; 2], crop: [u32; 2]) ->
     if !crop[0].is_multiple_of(2) || !crop[1].is_multiple_of(2) {
         return Err(inv("frame crop must be even"));
     }
-    let inside = (0..2).all(|i| crop[i].checked_add(size[i]).is_some_and(|end| end <= extent[i]));
+    let inside = (0..2).all(|i| {
+        crop[i]
+            .checked_add(size[i])
+            .is_some_and(|end| end <= extent[i])
+    });
     if inside {
         Ok(())
     } else {

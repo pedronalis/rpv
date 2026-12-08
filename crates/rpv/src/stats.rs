@@ -274,12 +274,7 @@ mod tests {
         let gpu = InterpOff::BesideNetwork;
         // The setting off wins over everything after it.
         assert_eq!(
-            interp_off(
-                Mode::Off,
-                Some(&q),
-                Some(EngineReason::Failed),
-                Some(&gpu)
-            ),
+            interp_off(Mode::Off, Some(&q), Some(EngineReason::Failed), Some(&gpu)),
             Some(InterpOff::Setting)
         );
         assert_eq!(

@@ -39,7 +39,13 @@ impl BlockQpMap {
         })
     }
     /// Crops the map to `[off_x, off_y, width, height]` in luma pixels (16-px block grid).
-    pub fn crop_luma(&self, off_x: usize, off_y: usize, width: usize, height: usize) -> Option<Self> {
+    pub fn crop_luma(
+        &self,
+        off_x: usize,
+        off_y: usize,
+        width: usize,
+        height: usize,
+    ) -> Option<Self> {
         let cols = width.div_ceil(16);
         let rows = height.div_ceil(16);
         if cols == 0 || rows == 0 {
@@ -265,7 +271,12 @@ mod tests {
         assert_eq!((cropped.cols, cropped.rows), (2, 2));
         assert_eq!(
             cropped.step_q2,
-            vec![map.step_q2[1], map.step_q2[2], map.step_q2[5], map.step_q2[6]]
+            vec![
+                map.step_q2[1],
+                map.step_q2[2],
+                map.step_q2[5],
+                map.step_q2[6]
+            ]
         );
     }
 }

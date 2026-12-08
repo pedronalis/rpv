@@ -19,7 +19,10 @@ fn setting(line: &str) -> Option<(&str, &str)> {
 /// appended. Every other byte stays.
 pub fn with_ui_lang(text: &str, code: &str) -> String {
     let mut lines: Vec<String> = text.split_inclusive('\n').map(str::to_owned).collect();
-    let Some(last) = lines.iter().rposition(|l| setting(l).is_some_and(|(k, _)| k == "ui-lang")) else {
+    let Some(last) = lines
+        .iter()
+        .rposition(|l| setting(l).is_some_and(|(k, _)| k == "ui-lang"))
+    else {
         let mut out = text.to_owned();
         if !out.is_empty() && !out.ends_with('\n') {
             out.push('\n');
@@ -34,7 +37,11 @@ pub fn with_ui_lang(text: &str, code: &str) -> String {
     let lead = &old[..old.len() - old.trim_start().len()];
     let trail = &old[old.trim_end().len()..];
     // `key=` followed directly by a comment keeps a space before it.
-    let trail = if trail.is_empty() && !comment.is_empty() { " " } else { trail };
+    let trail = if trail.is_empty() && !comment.is_empty() {
+        " "
+    } else {
+        trail
+    };
     lines[last] = format!("{head}{lead}{code}{trail}{comment}{ending}");
     lines.concat()
 }
@@ -42,10 +49,17 @@ pub fn with_ui_lang(text: &str, code: &str) -> String {
 /// The language `text` sets, read as the player reads it: later lines win, case does not
 /// matter, `auto` means none, and a value it does not know is skipped.
 pub fn ui_lang(text: &str) -> Option<Lang> {
-    text.lines().filter_map(setting).filter(|(k, _)| *k == "ui-lang").fold(None, |lang, (_, value)| {
-        let value = value.to_ascii_lowercase();
-        if value == "auto" { None } else { Lang::from_code(&value).or(lang) }
-    })
+    text.lines()
+        .filter_map(setting)
+        .filter(|(k, _)| *k == "ui-lang")
+        .fold(None, |lang, (_, value)| {
+            let value = value.to_ascii_lowercase();
+            if value == "auto" {
+                None
+            } else {
+                Lang::from_code(&value).or(lang)
+            }
+        })
 }
 
 /// Sets the language in the file at `path`, creating it when missing. The new text goes to a
@@ -84,13 +98,22 @@ mod tests {
     fn appends_when_absent_and_keeps_line_endings() {
         assert_eq!(with_ui_lang("a=1\r\nb=2", "zh"), "a=1\r\nb=2\nui-lang=zh\n");
         assert_eq!(with_ui_lang("", "pt"), "ui-lang=pt\n");
-        assert_eq!(with_ui_lang("# ui-lang=en\n", "pt"), "# ui-lang=en\nui-lang=pt\n");
-        assert_eq!(with_ui_lang("x=1\r\nui-lang=en\r\n", "pt"), "x=1\r\nui-lang=pt\r\n");
+        assert_eq!(
+            with_ui_lang("# ui-lang=en\n", "pt"),
+            "# ui-lang=en\nui-lang=pt\n"
+        );
+        assert_eq!(
+            with_ui_lang("x=1\r\nui-lang=en\r\n", "pt"),
+            "x=1\r\nui-lang=pt\r\n"
+        );
     }
 
     #[test]
     fn reads_the_language_the_player_obeys() {
-        assert_eq!(ui_lang("ui-lang=en\r\nx=1\n ui-lang = ja # mine\n"), Some(Lang::Ja));
+        assert_eq!(
+            ui_lang("ui-lang=en\r\nx=1\n ui-lang = ja # mine\n"),
+            Some(Lang::Ja)
+        );
         assert_eq!(ui_lang("# ui-lang=en\n"), None);
         assert_eq!(ui_lang("ui-lang=ja\nui-lang=auto"), None);
         assert_eq!(ui_lang("ui-lang=JA"), Some(Lang::Ja));
@@ -107,7 +130,10 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "ui-lang=en\n");
         std::fs::write(&path, "interp=all\nui-lang=en\n").unwrap();
         set_ui_lang(&path, "ja").unwrap();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "interp=all\nui-lang=ja\n");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "interp=all\nui-lang=ja\n"
+        );
         assert!(!path.with_extension("conf.new").exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }

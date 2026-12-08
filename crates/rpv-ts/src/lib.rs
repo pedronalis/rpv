@@ -1570,7 +1570,8 @@ impl TsDemuxer {
                 if packet_pid == pid && ts[1] & 0x40 != 0 {
                     let (adaptation, payload_at) = Adaptation::parse(ts).ok()?;
                     let payload = &ts[payload_at..];
-                    if payload.len() >= 14 && payload[..3] == [0, 0, 1] && (payload[7] & 0x80) != 0 {
+                    if payload.len() >= 14 && payload[..3] == [0, 0, 1] && (payload[7] & 0x80) != 0
+                    {
                         let header = 9 + payload[8] as usize;
                         let Some(pts) = read_timestamp(&payload[9..14]) else {
                             if at == self.start {

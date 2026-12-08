@@ -254,7 +254,9 @@ fn decode_mov_text(data: &[u8]) -> Option<String> {
 /// Returns `None` when `data` is not an ISO BMFF `wvtt` box sequence (e.g. Matroska/WebM raw text),
 /// `Some(None)` for empty cue samples (`vtte`), or `Some(Some((payload, addition)))` with
 /// the `payl` UTF-8 text and optional Matroska-format `sttg\niden\n` side data.
-fn parse_mp4_wvtt(data: &[u8]) -> Option<Option<(Vec<u8>, Option<Vec<u8>>)>> {
+type Mp4WvttCue = (Vec<u8>, Option<Vec<u8>>);
+
+fn parse_mp4_wvtt(data: &[u8]) -> Option<Option<Mp4WvttCue>> {
     if data.len() < 8 {
         return None;
     }
@@ -293,7 +295,11 @@ fn parse_mp4_wvtt(data: &[u8]) -> Option<Option<(Vec<u8>, Option<Vec<u8>>)>> {
             while inner + 8 <= body.len() {
                 let csize = u32::from_be_bytes(body[inner..inner + 4].try_into().ok()?) as usize;
                 let ckind: [u8; 4] = body[inner + 4..inner + 8].try_into().ok()?;
-                let csize = if csize == 0 { body.len() - inner } else { csize };
+                let csize = if csize == 0 {
+                    body.len() - inner
+                } else {
+                    csize
+                };
                 if csize < 8 || inner + csize > body.len() {
                     break;
                 }
@@ -301,7 +307,9 @@ fn parse_mp4_wvtt(data: &[u8]) -> Option<Option<(Vec<u8>, Option<Vec<u8>>)>> {
                 match &ckind {
                     b"payl" if !cbody.is_empty() => payloads.push(cbody),
                     b"sttg" if settings.is_none() && !cbody.is_empty() => settings = Some(cbody),
-                    b"iden" if identifier.is_none() && !cbody.is_empty() => identifier = Some(cbody),
+                    b"iden" if identifier.is_none() && !cbody.is_empty() => {
+                        identifier = Some(cbody)
+                    }
                     _ => (),
                 }
                 inner += csize;

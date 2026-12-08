@@ -349,8 +349,8 @@ mod coherence_gate_tests {
             .collect();
         let gated_grain = edi_2x_gated(&grain, w, h, &[3.0; 8]).unwrap();
         let px = |x: i64, y: i64| {
-            grain[y.clamp(0, h as i64 - 1) as usize * w as usize
-                + x.clamp(0, w as i64 - 1) as usize]
+            grain
+                [y.clamp(0, h as i64 - 1) as usize * w as usize + x.clamp(0, w as i64 - 1) as usize]
         };
         let mut worst = 0.0_f64;
         for y in 4..h - 4 {

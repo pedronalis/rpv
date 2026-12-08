@@ -805,7 +805,15 @@ impl Gpu {
                     .upload
                     .as_ref()
                     .ok_or("missing software planes")?;
-                (p.widths[1], p.heights[1], p.depth, 0, [0, 0], u32::from(p.top), p.gbr)
+                (
+                    p.widths[1],
+                    p.heights[1],
+                    p.depth,
+                    0,
+                    [0, 0],
+                    u32::from(p.top),
+                    p.gbr,
+                )
             }
             Frame::Gpu(f) => (
                 width.div_ceil(2),
@@ -1087,8 +1095,7 @@ impl Gpu {
                         vk::ImageLayout::UNDEFINED,
                         vk::PipelineStageFlags2::TRANSFER
                             | vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-                        vk::AccessFlags2::TRANSFER_WRITE
-                            | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                        vk::AccessFlags2::TRANSFER_WRITE | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
                     ),
                     (
                         vk::ImageLayout::TRANSFER_DST_OPTIMAL,
@@ -1752,7 +1759,7 @@ mod tests {
 
     #[test]
     fn recoverable_video_creation_failure_releases_every_partial_resource_and_preserves_foreign_handles()
-    {
+     {
         let device = fake_device();
         // 8 creation steps: dsl(1), layout(2), shader1(3), shader2(4), pipeline1(5), pipeline2(6), pool(7), set(8).
         for fail in 0..=8 {

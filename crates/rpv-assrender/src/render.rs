@@ -1002,7 +1002,11 @@ fn prepare_glyph(
         let adv_local = glyph.advance / glyph.scale_x.abs().max(1e-4);
         let asc_local = glyph.asc / glyph.scale_y.abs().max(1e-4);
         let desc_local = glyph.desc / glyph.scale_y.abs().max(1e-4);
-        rotate_outline_ccw90(&mut outline, adv_local * 0.5, (desc_local - asc_local) * 0.5);
+        rotate_outline_ccw90(
+            &mut outline,
+            adv_local * 0.5,
+            (desc_local - asc_local) * 0.5,
+        );
     }
     if glyph.drawing.is_none() && (glyph.underline || glyph.strikeout) {
         let adv_local = glyph.advance / glyph.scale_x.abs().max(1e-4);
@@ -1254,7 +1258,11 @@ fn build_run_masks(first: &GlyphLayout, raw: &[RawMasks], scales: Scales, flags:
     let mut shadow = Mask::empty();
     if has_shadow {
         // An opaque box casts its shadow even with a zero border.
-        let base = if has_border || first.border_style == 3 { &outline } else { &fill };
+        let base = if has_border || first.border_style == 3 {
+            &outline
+        } else {
+            &fill
+        };
         shadow = shift_quantized(
             base,
             first.shadow.0 * scales.border_x,
@@ -1954,10 +1962,8 @@ mod tests {
 Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{{\\an7\\pos(10,10)}}A\n\
 Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{{\\an7\\pos(10,10)\\b1\\i1\\u1\\s1}}A\n"
         );
-        let mut engine = LayoutEngine::new(
-            &rpv_ass::parse_script(&script),
-            FontSelector::new(&[], &[]),
-        );
+        let mut engine =
+            LayoutEngine::new(&rpv_ass::parse_script(&script), FontSelector::new(&[], &[]));
         let frame = engine.layout(1500);
         let k0 = GlyphKey::new(&frame.events[0].glyphs[0]);
         let k1 = GlyphKey::new(&frame.events[1].glyphs[0]);

@@ -94,9 +94,7 @@ impl SeekProbe {
             }
             match o.kind {
                 2 => {
-                    if !o.payload.is_empty()
-                        || (frame_header_active && !frame_header_got_tiles)
-                    {
+                    if !o.payload.is_empty() || (frame_header_active && !frame_header_got_tiles) {
                         return false;
                     }
                     frame_header_active = false;

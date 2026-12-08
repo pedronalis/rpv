@@ -838,27 +838,66 @@ mod tests {
             f.height = 4;
             f.planes = match fmt {
                 PixelFormat::Yuv420p => vec![
-                    Plane { stride: 6, data: (0u8..24).collect() },
-                    Plane { stride: 4, data: (100u8..108).collect() },
-                    Plane { stride: 4, data: (200u8..208).collect() },
+                    Plane {
+                        stride: 6,
+                        data: (0u8..24).collect(),
+                    },
+                    Plane {
+                        stride: 4,
+                        data: (100u8..108).collect(),
+                    },
+                    Plane {
+                        stride: 4,
+                        data: (200u8..208).collect(),
+                    },
                 ],
                 PixelFormat::Yuv420p10 => vec![
-                    Plane { stride: 10, data: (0u8..40).collect() },
-                    Plane { stride: 6, data: (100u8..112).collect() },
-                    Plane { stride: 6, data: (200u8..212).collect() },
+                    Plane {
+                        stride: 10,
+                        data: (0u8..40).collect(),
+                    },
+                    Plane {
+                        stride: 6,
+                        data: (100u8..112).collect(),
+                    },
+                    Plane {
+                        stride: 6,
+                        data: (200u8..212).collect(),
+                    },
                 ],
                 PixelFormat::Nv12 => vec![
-                    Plane { stride: 6, data: (0u8..24).collect() },
-                    Plane { stride: 6, data: (100u8..112).collect() },
+                    Plane {
+                        stride: 6,
+                        data: (0u8..24).collect(),
+                    },
+                    Plane {
+                        stride: 6,
+                        data: (100u8..112).collect(),
+                    },
                 ],
                 PixelFormat::P010 => vec![
-                    Plane { stride: 10, data: (0u8..40).collect() },
-                    Plane { stride: 10, data: (100u8..120).collect() },
+                    Plane {
+                        stride: 10,
+                        data: (0u8..40).collect(),
+                    },
+                    Plane {
+                        stride: 10,
+                        data: (100u8..120).collect(),
+                    },
                 ],
                 PixelFormat::Gbrp10 => vec![
-                    Plane { stride: 10, data: (0u8..40).collect() },
-                    Plane { stride: 10, data: (40u8..80).collect() },
-                    Plane { stride: 10, data: (80u8..120).collect() },
+                    Plane {
+                        stride: 10,
+                        data: (0u8..40).collect(),
+                    },
+                    Plane {
+                        stride: 10,
+                        data: (40u8..80).collect(),
+                    },
+                    Plane {
+                        stride: 10,
+                        data: (80u8..120).collect(),
+                    },
                 ],
                 _ => unreachable!(),
             };

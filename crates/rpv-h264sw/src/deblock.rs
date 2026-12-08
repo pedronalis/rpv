@@ -203,6 +203,7 @@ fn filter_positions<const N: usize>(
 ) {
     let (alpha, beta, max) = (t[0].alpha as i16, t[0].beta as i16, t[0].max as i16);
     let mut tc0 = [0i16; N];
+    #[allow(clippy::chunks_exact_to_as_chunks)]
     for (c, &b) in tc0.chunks_exact_mut(N / 4).zip(b_s) {
         c.fill(match b {
             0 => -1,

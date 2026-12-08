@@ -100,7 +100,8 @@ mod coop_pack_tests {
         let packed = pack_int8_conv_coop(&q, cout, cin, k);
         assert_eq!(packed.len(), k * k * 1 * 2 * 128);
         let read_byte = |tap: usize, o: usize, ci: usize| -> i8 {
-            let idx = (((tap * 1 + (ci / 32)) * 2 + (o / 16)) * 16 + (o % 16)) * 8 + ((ci % 32) / 4);
+            let idx =
+                (((tap * 1 + (ci / 32)) * 2 + (o / 16)) * 16 + (o % 16)) * 8 + ((ci % 32) / 4);
             ((packed[idx] >> (8 * (ci % 4))) & 0xff) as u8 as i8
         };
         for o in 0..32 {

@@ -1336,7 +1336,11 @@ mod tests {
         let rpv_ass::Span::Tags(tags) = &event.spans[0] else {
             panic!("{:?}", event.spans)
         };
-        assert_eq!(tags.len(), 4, "bold, italic, position and fade stay: {tags:?}");
+        assert_eq!(
+            tags.len(),
+            4,
+            "bold, italic, position and fade stay: {tags:?}"
+        );
     }
 
     #[test]
@@ -1530,9 +1534,8 @@ mod tests {
 
     #[test]
     fn srt_italic_markup_renders_italic_glyphs_without_literal_tags_on_default_and_custom_looks() {
-        let parsed = crate::subtitle::parse_srt(
-            "1\n00:00:00,000 --> 00:00:02,000\n<i>Este...</i>\n",
-        );
+        let parsed =
+            crate::subtitle::parse_srt("1\n00:00:00,000 --> 00:00:02,000\n<i>Este...</i>\n");
         let cues = plain_as_ass(&parsed.cues, &[]);
         assert_eq!(cues.len(), 1);
         assert_eq!(cues[0].text, "Este...");

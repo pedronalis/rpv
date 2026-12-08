@@ -1,7 +1,6 @@
 //! The GPU executor: one set of compute dispatches per op, everything created in `Plan::new`.
 use crate::{
-    Activation, Error, Model, NN_BUDGET, Op, Operand, Result,
-    coop_spv,
+    Activation, Error, Model, NN_BUDGET, Op, Operand, Result, coop_spv,
     int8::Forms,
     inv, pack,
     plan::tensor_bytes,
@@ -159,10 +158,8 @@ impl PipelineBank {
             }
         };
         let pipeline = unsafe {
-            let module = d.create_shader_module(
-                &vk::ShaderModuleCreateInfo::default().code(&words),
-                None,
-            )?;
+            let module =
+                d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)?;
             let mut sg32_info = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
                 .required_subgroup_size(32);
             let mut stage = vk::PipelineShaderStageCreateInfo::default()
@@ -391,6 +388,7 @@ fn no_coop() -> bool {
 }
 
 /// The dispatches of every op, with their buffers still as indices.
+#[allow(clippy::too_many_arguments)]
 fn build_steps(
     model: &Model,
     layout: &crate::plan::Layout,
@@ -467,7 +465,8 @@ fn build_steps(
             let dummy = |b: usize, used: bool| if used { b } else { src };
             // Float sources: both of an attention tail, the first of a float residual tail.
             let extra = |at: usize| {
-                let used = tail.epi == Epi::Attn || (matches!(tail.epi, Epi::ResF | Epi::Add) && at == 0);
+                let used =
+                    tail.epi == Epi::Attn || (matches!(tail.epi, Epi::ResF | Epi::Add) && at == 0);
                 dummy(if used { buf(tail.sources[at]) } else { 0 }, used)
             };
             steps.push(vec![Dispatch {
@@ -625,30 +624,30 @@ fn build_steps(
                     let b = [buf(y), buf(h), buf(y), buf(y)];
                     vec![one(BUNDLE, b, &[iw, ow, oh, oq, oc, 1, scale.to_bits()])]
                 } else {
-                match n.inputs[1] {
-                    Operand::Value(b) => vec![one(
-                        ELEMENTWISE,
-                        [a_buf, buf(b), a_buf, a_buf],
-                        &[iw, ow, oh, oq, oc, if add { 2 } else { 3 }, 0, 0],
-                    )],
-                    Operand::Const(c) => {
-                        let scalar = u32::from(model.consts[c].shape == [1]);
-                        vec![one(
+                    match n.inputs[1] {
+                        Operand::Value(b) => vec![one(
                             ELEMENTWISE,
-                            same,
-                            &[
-                                iw,
-                                ow,
-                                oh,
-                                oq,
-                                oc,
-                                if add { 4 } else { 5 },
-                                scalar,
-                                offsets[i][0],
-                            ],
-                        )]
+                            [a_buf, buf(b), a_buf, a_buf],
+                            &[iw, ow, oh, oq, oc, if add { 2 } else { 3 }, 0, 0],
+                        )],
+                        Operand::Const(c) => {
+                            let scalar = u32::from(model.consts[c].shape == [1]);
+                            vec![one(
+                                ELEMENTWISE,
+                                same,
+                                &[
+                                    iw,
+                                    ow,
+                                    oh,
+                                    oq,
+                                    oc,
+                                    if add { 4 } else { 5 },
+                                    scalar,
+                                    offsets[i][0],
+                                ],
+                            )]
+                        }
                     }
-                }
                 }
             }
             Op::Concat => {
@@ -755,14 +754,7 @@ impl Plan {
             }
         }
         let mut steps = build_steps(
-            model,
-            &layout,
-            &offsets,
-            &in_scales,
-            &forms,
-            &coop_conv,
-            &used,
-            weights,
+            model, &layout, &offsets, &in_scales, &forms, &coop_conv, &used, weights,
         );
         let mut plan = Plan {
             owner: owner.clone(),
@@ -857,7 +849,8 @@ impl Plan {
         }
         for (idx, &needed) in base_used.iter().enumerate() {
             if needed {
-                plan.pipelines.push(plan.bank.get_or_create(PipelineId::Base(idx))?);
+                plan.pipelines
+                    .push(plan.bank.get_or_create(PipelineId::Base(idx))?);
             } else {
                 plan.pipelines.push(vk::Pipeline::null());
             }
@@ -1265,15 +1258,16 @@ fn staged(
                 std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
             }
             let region = [vk::BufferCopy::default().size(len)];
-            let (copied, still_in_flight) = one_shot_tracked(owner, queue, queue_family, &mut |cb| {
-                let (from, to) = if up.is_some() {
-                    (stage, buffer)
-                } else {
-                    (buffer, stage)
-                };
-                d.cmd_copy_buffer(cb, from, to, &region);
-                Ok(())
-            });
+            let (copied, still_in_flight) =
+                one_shot_tracked(owner, queue, queue_family, &mut |cb| {
+                    let (from, to) = if up.is_some() {
+                        (stage, buffer)
+                    } else {
+                        (buffer, stage)
+                    };
+                    d.cmd_copy_buffer(cb, from, to, &region);
+                    Ok(())
+                });
             in_flight = still_in_flight;
             if in_flight {
                 return copied.map(|_| Vec::new());
@@ -1495,7 +1489,15 @@ impl Plan {
         warmup: usize,
         runs: usize,
     ) -> Result<Vec<f64>> {
-        self.measure_step_batches(queue, queue_family, valid_bits, warmup, runs, self.steps(), || false)
+        self.measure_step_batches(
+            queue,
+            queue_family,
+            valid_bits,
+            warmup,
+            runs,
+            self.steps(),
+            || false,
+        )
     }
 
     /// Measure complete passes through the plan, allowing other work between batches.
@@ -1721,7 +1723,11 @@ impl SampleProbe {
             .sum();
         let sizes = match key.0 {
             0 => [pixels(grid) * 16, 16, pixels(grid) * 16],
-            900.. => [coarse, pixels(grid) * 16 * u64::from(key.0 - 900), pixels(grid) * 16],
+            900.. => [
+                coarse,
+                pixels(grid) * 16 * u64::from(key.0 - 900),
+                pixels(grid) * 16,
+            ],
             _ => [
                 pixels(source) * 64,
                 pixels(grid) * 8,
@@ -1735,7 +1741,11 @@ impl SampleProbe {
         for (i, size) in sizes.into_iter().enumerate() {
             let buffer = create_buffer(d, size)?;
             probe.buffers.push((buffer, vk::DeviceMemory::null()));
-            let prefs: &[vk::MemoryPropertyFlags] = if i == 1 && block { &host_flags() } else { &local };
+            let prefs: &[vk::MemoryPropertyFlags] = if i == 1 && block {
+                &host_flags()
+            } else {
+                &local
+            };
             probe.buffers[i].1 = allocate_for(&*owner, buffer, prefs)?;
         }
         unsafe {
@@ -1777,10 +1787,8 @@ impl SampleProbe {
                 None,
             )?;
             let words = crate::decode_spv(code)?;
-            let module = d.create_shader_module(
-                &vk::ShaderModuleCreateInfo::default().code(&words),
-                None,
-            )?;
+            let module =
+                d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)?;
             let cache_guard = owner
                 .pipeline_cache()
                 .map(|c| c.read().unwrap_or_else(|e| e.into_inner()));

@@ -2453,7 +2453,9 @@ fn wrap_line(
         lines.push((start, indexes.len()));
     }
     if wrap_style != 1 {
-        rebalance_lines(&mut lines, chars, indexes, ink, &pens, max_width, wrap_style);
+        rebalance_lines(
+            &mut lines, chars, indexes, ink, &pens, max_width, wrap_style,
+        );
     }
     lines
 }
@@ -2636,31 +2638,27 @@ fn resolved_scripts(chars: &[StyledChar]) -> Vec<u8> {
 
 fn script_of(ch: char) -> u8 {
     match ch as u32 {
-        0x0041..=0x024F
-        | 0x1D00..=0x1DBF
-        | 0x1E00..=0x1EFF
-        | 0x2C60..=0x2C7F
-        | 0xA720..=0xA7FF => 1, // Latin
+        0x0041..=0x024F | 0x1D00..=0x1DBF | 0x1E00..=0x1EFF | 0x2C60..=0x2C7F | 0xA720..=0xA7FF => {
+            1
+        } // Latin
         0x0370..=0x03FF | 0x1F00..=0x1FFF => 2, // Greek
         0x0400..=0x052F | 0x2DE0..=0x2DFF | 0xA640..=0xA69F => 3, // Cyrillic
         0x0590..=0x05FF | 0xFB1D..=0xFB4F => 4, // Hebrew
         0x0600..=0x08FF | 0xFB50..=0xFDFF | 0xFE70..=0xFEFF => 5, // Arabic / Syriac / Thaana
-        0x0900..=0x0DFF => 6, // Indic
-        0x0E00..=0x0E7F => 7, // Thai
-        0x1100..=0x11FF
-        | 0x3130..=0x318F
-        | 0xA960..=0xA97F
-        | 0xAC00..=0xD7AF
-        | 0xD7B0..=0xD7FF => 8, // Hangul
+        0x0900..=0x0DFF => 6,                   // Indic
+        0x0E00..=0x0E7F => 7,                   // Thai
+        0x1100..=0x11FF | 0x3130..=0x318F | 0xA960..=0xA97F | 0xAC00..=0xD7AF | 0xD7B0..=0xD7FF => {
+            8
+        } // Hangul
         0x3040..=0x30FF | 0x31F0..=0x31FF => 9, // Hiragana / Katakana
         0x3400..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x2FA1F => 10, // Han
-        0x0530..=0x058F => 11, // Armenian
+        0x0530..=0x058F => 11,                  // Armenian
         0x10A0..=0x10FF | 0x1C90..=0x1CBF | 0x2D00..=0x2D2F => 12, // Georgian
-        0x1200..=0x139F => 13, // Ethiopic
-        0x0E80..=0x0EFF => 14, // Lao
-        0x0F00..=0x0FFF => 15, // Tibetan
-        0x1000..=0x109F => 16, // Myanmar
-        0x1780..=0x17FF => 17, // Khmer
+        0x1200..=0x139F => 13,                  // Ethiopic
+        0x0E80..=0x0EFF => 14,                  // Lao
+        0x0F00..=0x0FFF => 15,                  // Tibetan
+        0x1000..=0x109F => 16,                  // Myanmar
+        0x1780..=0x17FF => 17,                  // Khmer
         0x3100..=0x312F | 0x31A0..=0x31BF => 18, // Bopomofo
         _ => 0,
     }
@@ -3825,7 +3823,8 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,second\n"
                     .collect::<Vec<_>>()
             );
             assert!(
-                (frame.events[0].glyphs[0].center_y - frame.events[1].glyphs[0].center_y
+                (frame.events[0].glyphs[0].center_y
+                    - frame.events[1].glyphs[0].center_y
                     - f64::from(frame.events[0].shift_y))
                 .abs()
                     < 1.0

@@ -1179,7 +1179,8 @@ fn a_source_frame_through_the_2x_stage_dumps_the_network_output() {
 #[test]
 #[ignore = "GPU proof; run only through placa.sh run"]
 fn direct_2x_encode_matches_unfused_stage_14_and_encode_bit_for_bit() {
-    let Some(ctx) = guarded_device("neural::direct_2x_encode_matches_unfused_stage_14_and_encode_bit_for_bit")
+    let Some(ctx) =
+        guarded_device("neural::direct_2x_encode_matches_unfused_stage_14_and_encode_bit_for_bit")
     else {
         return;
     };
@@ -1224,11 +1225,12 @@ fn direct_2x_encode_matches_unfused_stage_14_and_encode_bit_for_bit() {
                 );
                 ctx.device.cmd_pipeline_barrier2(
                     cb,
-                    &vk::DependencyInfo::default().memory_barriers(&[vk::MemoryBarrier2::default()
-                        .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-                        .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
-                        .dst_stage_mask(vk::PipelineStageFlags2::HOST)
-                        .dst_access_mask(vk::AccessFlags2::HOST_READ)]),
+                    &vk::DependencyInfo::default().memory_barriers(&[vk::MemoryBarrier2::default(
+                    )
+                    .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                    .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+                    .dst_access_mask(vk::AccessFlags2::HOST_READ)]),
                 );
             });
             assert_eq!(output.bytes(), want, "depth={depth} dither={dither}");
@@ -1240,7 +1242,8 @@ fn direct_2x_encode_matches_unfused_stage_14_and_encode_bit_for_bit() {
 #[test]
 #[ignore = "GPU proof; run only through placa.sh run"]
 fn sliced_first_step_is_isolated_from_subsequent_prepare_frame() {
-    let Some(ctx) = guarded_device("neural::sliced_first_step_is_isolated_from_subsequent_prepare_frame")
+    let Some(ctx) =
+        guarded_device("neural::sliced_first_step_is_isolated_from_subsequent_prepare_frame")
     else {
         return;
     };
@@ -1269,16 +1272,27 @@ fn sliced_first_step_is_isolated_from_subsequent_prepare_frame() {
     unsafe { p.sliced_begin(Input::Cpu(&bytes_a)).unwrap() };
     let steps = p.neural_steps();
     let mid = (steps / 2).max(1);
-    submit(&ctx, |cb| unsafe { p.sliced_record(cb, 0..mid, true).unwrap() });
+    submit(&ctx, |cb| unsafe {
+        p.sliced_record(cb, 0..mid, true).unwrap()
+    });
     // Overwrite `buffers[0]` and `buffers[2]` with frame B on CPU path via prepare_frame.
-    unsafe { p.prepare_frame(Input::Cpu(&bytes_b), 99, None, 0.0, false).unwrap() };
+    unsafe {
+        p.prepare_frame(Input::Cpu(&bytes_b), 99, None, 0.0, false)
+            .unwrap()
+    };
     submit(&ctx, |cb| unsafe {
         p.sliced_record(cb, mid..steps, false).unwrap()
     });
     // Now prepare back for frame A (id 1) and adopt its finished neural output.
-    unsafe { p.prepare_frame(Input::Cpu(&bytes_a), 1, None, 0.0, false).unwrap() };
+    unsafe {
+        p.prepare_frame(Input::Cpu(&bytes_a), 1, None, 0.0, false)
+            .unwrap()
+    };
     p.sliced_show(true).unwrap();
     let got = picture_after(&ctx, p, extent, Some(1));
-    assert_eq!(got, want, "sliced first step was corrupted by prepare_frame");
+    assert_eq!(
+        got, want,
+        "sliced first step was corrupted by prepare_frame"
+    );
     assert_eq!(ctx.errors.load(Ordering::SeqCst), 0);
 }

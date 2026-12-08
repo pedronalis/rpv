@@ -1270,12 +1270,12 @@ mod tests {
             assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
             assert_eq!(fs::read_to_string(&path).unwrap(), FILE);
             assert_eq!(
-            fs::read_dir(&dir)
-                .unwrap()
-                .filter(|e| e.as_ref().unwrap().file_name() != ".rpv-settings.lock")
-                .count(),
-            1
-        );
+                fs::read_dir(&dir)
+                    .unwrap()
+                    .filter(|e| e.as_ref().unwrap().file_name() != ".rpv-settings.lock")
+                    .count(),
+                1
+            );
         }
         fs::remove_dir_all(dir).unwrap();
     }

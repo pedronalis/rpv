@@ -1812,11 +1812,29 @@ mod tests {
             }
         }
         // `und` + forced track never duplicates title tags and still surfaces Forced when unnamed.
-        let mut und_unnamed = stream(10, rpv_core::StreamKind::Subtitle, rpv_core::Codec::Srt, Some("und"), None);
+        let mut und_unnamed = stream(
+            10,
+            rpv_core::StreamKind::Subtitle,
+            rpv_core::Codec::Srt,
+            Some("und"),
+            None,
+        );
         und_unnamed.forced = true;
-        let mut und_titled = stream(11, rpv_core::StreamKind::Subtitle, rpv_core::Codec::Srt, Some("und"), Some("Signs"));
+        let mut und_titled = stream(
+            11,
+            rpv_core::StreamKind::Subtitle,
+            rpv_core::Codec::Srt,
+            Some("und"),
+            Some("Signs"),
+        );
         und_titled.forced = true;
-        let mut und_forced_title = stream(12, rpv_core::StreamKind::Subtitle, rpv_core::Codec::Srt, Some("und"), Some("Forced"));
+        let mut und_forced_title = stream(
+            12,
+            rpv_core::StreamKind::Subtitle,
+            rpv_core::Codec::Srt,
+            Some("und"),
+            Some("Forced"),
+        );
         und_forced_title.forced = true;
         let und_items = track_items(
             &[und_unnamed, und_titled, und_forced_title],

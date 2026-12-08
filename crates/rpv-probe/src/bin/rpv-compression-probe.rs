@@ -187,8 +187,7 @@ fn probe(path: &Path, windows: usize, frames: usize, at: Option<f64>) -> Result<
                         }
                         count += 1;
                         if at.is_some_and(|at| {
-                            pts as f64 * info.time_base.num as f64 / info.time_base.den as f64
-                                >= at
+                            pts as f64 * info.time_base.num as f64 / info.time_base.den as f64 >= at
                         }) {
                             return Ok(());
                         }

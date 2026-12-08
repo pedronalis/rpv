@@ -1523,13 +1523,27 @@ mod queue_tests {
         let mut c = rpv_vp9::data::color();
         c.color_space = 0;
         let unk = color_info(&c);
-        assert_eq!((unk.matrix, unk.primaries, unk.transfer, unk.full_range), (2, 2, 2, false));
+        assert_eq!(
+            (unk.matrix, unk.primaries, unk.transfer, unk.full_range),
+            (2, 2, 2, false)
+        );
         c.color_space = 5;
         let bt2020 = color_info(&c);
-        assert_eq!((bt2020.matrix, bt2020.primaries, bt2020.transfer), (9, 9, 2));
+        assert_eq!(
+            (bt2020.matrix, bt2020.primaries, bt2020.transfer),
+            (9, 9, 2)
+        );
         c.color_space = 2;
         c.flags.set_color_range(1);
         let bt709 = color_info(&c);
-        assert_eq!((bt709.matrix, bt709.primaries, bt709.transfer, bt709.full_range), (1, 1, 1, true));
+        assert_eq!(
+            (
+                bt709.matrix,
+                bt709.primaries,
+                bt709.transfer,
+                bt709.full_range
+            ),
+            (1, 1, 1, true)
+        );
     }
 }

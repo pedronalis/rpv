@@ -216,7 +216,10 @@ fn sidecar_ext_rank(path: &std::path::Path) -> u8 {
 /// `<stem>.<lang>.<ext>` siblings, then matching files under `Subs/` or `Subtitles/`.
 pub fn discover_sidecar(video_path: &std::path::Path) -> Option<SidecarTrack> {
     let dir = video_path.parent()?;
-    let stem = video_path.file_stem()?.to_string_lossy().to_ascii_lowercase();
+    let stem = video_path
+        .file_stem()?
+        .to_string_lossy()
+        .to_ascii_lowercase();
     let mut candidates: Vec<(u8, u8, std::path::PathBuf)> = Vec::new();
     // 1. Exact stem matches beside the video (.ass/.ssa/.srt/.vtt/.idx).
     for ext in ["ass", "ssa", "srt", "vtt", "idx"] {
@@ -233,7 +236,10 @@ pub fn discover_sidecar(video_path: &std::path::Path) -> Option<SidecarTrack> {
             if !p.is_file() || !is_subtitle_path(&p) {
                 continue;
             }
-            let Some(fstem) = p.file_stem().map(|s| s.to_string_lossy().to_ascii_lowercase()) else {
+            let Some(fstem) = p
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_ascii_lowercase())
+            else {
                 continue;
             };
             if fstem == stem {
@@ -253,7 +259,10 @@ pub fn discover_sidecar(video_path: &std::path::Path) -> Option<SidecarTrack> {
             for entry in entries.flatten() {
                 let p = entry.path();
                 if p.is_file() && is_subtitle_path(&p) {
-                    let Some(fstem) = p.file_stem().map(|s| s.to_string_lossy().to_ascii_lowercase()) else {
+                    let Some(fstem) = p
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+                    else {
                         continue;
                     };
                     if fstem == stem || fstem.starts_with(&prefix) {
@@ -380,7 +389,8 @@ pub fn load_sidecar(path: &std::path::Path) -> rpv_core::Result<SidecarTrack> {
                     keyframe: true,
                     data: format!("{order},0,Default,,0,0,0,,{}", projection.text).into_bytes(),
                 };
-                let Some(mut cue) = ass_packet(&pkt, rpv_core::Rational { num: 1, den: 1000 }) else {
+                let Some(mut cue) = ass_packet(&pkt, rpv_core::Rational { num: 1, den: 1000 })
+                else {
                     continue;
                 };
                 let event = &mut std::sync::Arc::make_mut(cue.ass.as_mut().unwrap()).event;
@@ -531,7 +541,9 @@ fn decode_html_entities(input: &str) -> String {
                     .ok()
                     .and_then(char::from_u32)
             }
-            _ if entity.starts_with('#') => entity[1..].parse::<u32>().ok().and_then(char::from_u32),
+            _ if entity.starts_with('#') => {
+                entity[1..].parse::<u32>().ok().and_then(char::from_u32)
+            }
             _ => None,
         };
         if let Some(ch) = decoded {
@@ -632,14 +644,12 @@ fn is_srt_ass_block(inside: &str) -> bool {
         return false;
     };
     !s.contains('\n')
-        && [
-            "an", "a", "i", "b", "u", "s", "fn", "fs", "c", "1c", "pos",
-        ]
-        .iter()
-        .any(|prefix| {
-            cmd.strip_prefix(prefix)
-                .is_some_and(|rest| rest.is_empty() || !rest.starts_with(char::is_alphabetic))
-        })
+        && ["an", "a", "i", "b", "u", "s", "fn", "fs", "c", "1c", "pos"]
+            .iter()
+            .any(|prefix| {
+                cmd.strip_prefix(prefix)
+                    .is_some_and(|rest| rest.is_empty() || !rest.starts_with(char::is_alphabetic))
+            })
 }
 
 /// Parses SubRip/SRT text with inline HTML (`<i>`, `<b>`, `<u>`, `<s>`, `<font>`, `<br>`)
@@ -781,9 +791,8 @@ pub fn parse_srt_markup(raw: &str) -> (String, Option<String>) {
                             if let Some((had_color, had_face)) = font_stack.pop() {
                                 if had_color.is_some() {
                                     match font_stack.iter().rev().find_map(|(c, _)| *c) {
-                                        Some([r, g, b]) => {
-                                            ass.push_str(&format!("{{\\c&H{b:02X}{g:02X}{r:02X}&}}"))
-                                        }
+                                        Some([r, g, b]) => ass
+                                            .push_str(&format!("{{\\c&H{b:02X}{g:02X}{r:02X}&}}")),
                                         None => ass.push_str("{\\c}"),
                                     }
                                     has_tags = true;
@@ -832,14 +841,18 @@ pub fn decode_text(mut bytes: Vec<u8>) -> String {
         bytes.drain(..3);
     } else if bytes.starts_with(&[0xff, 0xfe]) && bytes.len() >= 2 {
         let units: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
             .collect();
         return String::from_utf16_lossy(&units);
     } else if bytes.starts_with(&[0xfe, 0xff]) && bytes.len() >= 2 {
         let units: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
-            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_be_bytes(c))
             .collect();
         return String::from_utf16_lossy(&units);
     }

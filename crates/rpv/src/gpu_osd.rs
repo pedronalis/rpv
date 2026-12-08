@@ -12,7 +12,7 @@ fn osd_buffer_capacity(current: u64, required: u64) -> Option<u64> {
     if required <= current {
         return Some(current);
     }
-    let mut cap = current.max(OSD_INITIAL_BYTES).min(OSD_MAX_BYTES);
+    let mut cap = current.clamp(OSD_INITIAL_BYTES, OSD_MAX_BYTES);
     while cap < required {
         cap = cap.saturating_mul(2).min(OSD_MAX_BYTES);
     }
@@ -286,7 +286,10 @@ impl Gpu {
             Some(i) => osd.spare.swap_remove(i).1,
             None => {
                 let layout = osd.layout;
-                let guard = self.pipeline_cache.read().unwrap_or_else(|e| e.into_inner());
+                let guard = self
+                    .pipeline_cache
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner());
                 pipeline(&self.device, *guard, layout, linear, wanted)?
             }
         };
@@ -344,8 +347,7 @@ impl Gpu {
         }
         if needed > self.osd.as_ref().unwrap().buffer.size {
             let current = self.osd.as_ref().unwrap().buffer.size;
-            let new_cap =
-                osd_buffer_capacity(current, needed).ok_or("invalid OSD atlas size")?;
+            let new_cap = osd_buffer_capacity(current, needed).ok_or("invalid OSD atlas size")?;
             self.wait_idle()?;
             let new_buf = self.buffer(new_cap, vk::BufferUsageFlags::STORAGE_BUFFER)?;
             let new_mapped = match unsafe {
@@ -886,6 +888,9 @@ mod tests {
             osd_buffer_capacity(OSD_INITIAL_BYTES, 17 * 1024 * 1024),
             Some(32 * 1024 * 1024)
         );
-        assert_eq!(osd_buffer_capacity(OSD_INITIAL_BYTES, OSD_MAX_BYTES + 4), None);
+        assert_eq!(
+            osd_buffer_capacity(OSD_INITIAL_BYTES, OSD_MAX_BYTES + 4),
+            None
+        );
     }
 }

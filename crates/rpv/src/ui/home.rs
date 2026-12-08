@@ -13,8 +13,7 @@ use super::draw::{GradientDir, Shape, TextStyle, rgba, white};
 use super::episode::Episode;
 use super::icons;
 use super::layout::{
-    ASCENT, Action, Class, DIM, FLOOR_PRIMARY, FLOOR_TARGET, FLOOR_TIME, Measure, Page,
-    SOFT, fit,
+    ASCENT, Action, Class, DIM, FLOOR_PRIMARY, FLOOR_TARGET, FLOOR_TIME, Measure, Page, SOFT, fit,
 };
 use super::text::Msg;
 
@@ -493,7 +492,10 @@ fn first(p: &mut Page, state: &UiState, data: &UiData, measure: &mut Measure) {
         (folder.y + folder.h as i32) as f32,
     );
     p.hit(rect, 12.0, Action::OpenPicker);
-    let open_bottom = folder.y as f32 + folder.h as f32 + p.v(12.0).max((FLOOR_TARGET * p.density() - folder.h as f32) / 2.0);
+    let open_bottom = folder.y as f32
+        + folder.h as f32
+        + p.v(12.0)
+            .max((FLOOR_TARGET * p.density() - folder.h as f32) / 2.0);
     let pill_h = super::layout::update_toast_height(p);
     let center_y = (h - p.f(32.0, 8.0) - pill_h / 2.0)
         .max(open_bottom + pill_h / 2.0 + 4.0 * p.density())
@@ -835,7 +837,11 @@ mod tests {
             ));
             let (_, open_hits) = layout(&state, &data, (1920, 1080), &mut fixed);
             assert!(open_hits.iter().any(|h| h.action == Action::ClosePanel));
-            assert!(open_hits.iter().any(|h| matches!(h.action, Action::Setting(..))));
+            assert!(
+                open_hits
+                    .iter()
+                    .any(|h| matches!(h.action, Action::Setting(..)))
+            );
         }
     }
 }

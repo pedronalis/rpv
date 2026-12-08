@@ -67,11 +67,7 @@ impl Default for DxgiOutputDesc1 {
 pub fn monitor_output_id(hmonitor: isize) -> u32 {
     let raw = hmonitor as u64;
     let folded = (raw as u32) ^ ((raw >> 32) as u32);
-    if folded == 0 && raw != 0 {
-        1
-    } else {
-        folded
-    }
+    if folded == 0 && raw != 0 { 1 } else { folded }
 }
 
 fn valid_hdr_peak(nits: f32) -> Option<f64> {
@@ -95,8 +91,8 @@ pub fn desc1_to_output(desc: &DxgiOutputDesc1, revision: u64) -> Option<OutputDe
         DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 | DXGI_COLOR_SPACE_RGB_STUDIO_G2084_NONE_P2020
     );
     if is_hdr10 && desc.bits_per_color >= 10 {
-        let peak_nits =
-            valid_hdr_peak(desc.max_luminance).or_else(|| valid_hdr_peak(desc.max_full_frame_luminance))?;
+        let peak_nits = valid_hdr_peak(desc.max_luminance)
+            .or_else(|| valid_hdr_peak(desc.max_full_frame_luminance))?;
         return Some(OutputDescription {
             key,
             ready: true,
@@ -147,8 +143,9 @@ mod win_dxgi {
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
-        fn LoadLibraryA(name: *const u8) -> *mut c_void;
-        fn GetProcAddress(module: *mut c_void, proc_name: *const u8) -> *const c_void;
+        fn LoadLibraryA(name: *const std::ffi::c_char) -> *mut c_void;
+        fn GetProcAddress(module: *mut c_void, proc_name: *const std::ffi::c_char)
+        -> *const c_void;
         fn FreeLibrary(module: *mut c_void) -> i32;
     }
 
@@ -209,12 +206,12 @@ mod win_dxgi {
         if hmonitor == 0 {
             return None;
         }
-        let module = unsafe { LoadLibraryA(b"dxgi.dll\0".as_ptr()) };
+        let module = unsafe { LoadLibraryA(c"dxgi.dll".as_ptr()) };
         if module.is_null() {
             return None;
         }
         let _lib = Lib(module);
-        let sym = unsafe { GetProcAddress(module, b"CreateDXGIFactory1\0".as_ptr()) };
+        let sym = unsafe { GetProcAddress(module, c"CreateDXGIFactory1".as_ptr()) };
         if sym.is_null() {
             return None;
         }
@@ -226,7 +223,8 @@ mod win_dxgi {
             return None;
         }
         let factory = ComPtr(factory_raw);
-        let enum_adapters1: EnumAdapters1Fn = unsafe { std::mem::transmute(factory.vtable_entry(12)) };
+        let enum_adapters1: EnumAdapters1Fn =
+            unsafe { std::mem::transmute(factory.vtable_entry(12)) };
 
         for adapter_idx in 0..16u32 {
             let mut adapter_raw: *mut c_void = null_mut();
@@ -372,7 +370,10 @@ mod tests {
 
     #[test]
     fn hdr10_desc_satisfies_hdr_output_reconcile_gate() {
-        use crate::hdr_output::{self, Backend, Config, Encoding, HdrOutput, Outcome, Request, Source, SurfaceState, SurfaceSupport};
+        use crate::hdr_output::{
+            self, Backend, Config, Encoding, HdrOutput, Outcome, Request, Source, SurfaceState,
+            SurfaceSupport,
+        };
 
         struct MockBackend(SurfaceState);
         impl Backend for MockBackend {

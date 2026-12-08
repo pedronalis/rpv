@@ -95,9 +95,10 @@ fn scan_siblings(primary_path: &Path) -> Vec<SiblingEntry> {
     let mut candidates: Vec<PathBuf> = read_dir
         .filter_map(|entry| entry.ok().map(|e| e.path()))
         .filter(|p| {
-            let ext_ok = p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
-                e.eq_ignore_ascii_case("mkv") || e.eq_ignore_ascii_case("mka")
-            });
+            let ext_ok = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("mkv") || e.eq_ignore_ascii_case("mka"));
             if !ext_ok || !p.is_file() {
                 return false;
             }
@@ -132,11 +133,9 @@ fn map_segment(demux: MkvDemuxer, canonical: &[StreamInfo]) -> LinkedSegment {
 
     // Pass 1: exact (kind, language) match.
     for (li, ls) in local_streams.iter().enumerate() {
-        if let Some((ci, cs)) = canonical
-            .iter()
-            .enumerate()
-            .find(|(ci, cs)| !used_canonical[*ci] && cs.kind == ls.kind && cs.language == ls.language)
-        {
+        if let Some((ci, cs)) = canonical.iter().enumerate().find(|(ci, cs)| {
+            !used_canonical[*ci] && cs.kind == ls.kind && cs.language == ls.language
+        }) {
             used_canonical[ci] = true;
             local_to_canonical[li] = Some(cs.index);
             canonical_to_local[ci] = Some(ls.index);
@@ -319,10 +318,8 @@ impl LinkedMkvDemuxer {
         } else {
             vec![]
         };
-        let by_uid: HashMap<[u8; 16], &Path> = siblings
-            .iter()
-            .map(|s| (s.uid, s.path.as_path()))
-            .collect();
+        let by_uid: HashMap<[u8; 16], &Path> =
+            siblings.iter().map(|s| (s.uid, s.path.as_path())).collect();
 
         let streams = primary.streams().to_vec();
         let mut segments = vec![map_segment(primary, &streams)];
@@ -396,8 +393,9 @@ impl LinkedMkvDemuxer {
             if !atom.hidden {
                 chapters.push(Chapter {
                     start: Duration::from_nanos(virtual_cursor_ns),
-                    end: (duration_ns > 0)
-                        .then(|| Duration::from_nanos(virtual_cursor_ns.saturating_add(duration_ns))),
+                    end: (duration_ns > 0).then(|| {
+                        Duration::from_nanos(virtual_cursor_ns.saturating_add(duration_ns))
+                    }),
                     name: atom.name.clone(),
                 });
             }
@@ -415,7 +413,9 @@ impl LinkedMkvDemuxer {
         }
 
         if slices.is_empty() {
-            eprintln!("rpv-mkv: no playable ordered chapters resolved; falling back to primary file");
+            eprintln!(
+                "rpv-mkv: no playable ordered chapters resolved; falling back to primary file"
+            );
             let primary = segments.into_iter().next().unwrap().demux;
             return Self::plain(primary, missing);
         }
@@ -592,9 +592,7 @@ impl LinkedMkvDemuxer {
     }
 
     fn active_segment_index(&self) -> usize {
-        self.slices
-            .get(self.current_slice)
-            .map_or(0, |s| s.segment)
+        self.slices.get(self.current_slice).map_or(0, |s| s.segment)
     }
 
     fn position_current_slice(&mut self) -> Result<()> {
@@ -646,10 +644,7 @@ impl Demuxer for LinkedMkvDemuxer {
         }
         let slice = self.slices.get(last.slice)?;
         let seg = self.segments.get(slice.segment)?;
-        let info = seg
-            .canonical_info
-            .get(selected as usize)?
-            .as_ref()?;
+        let info = seg.canonical_info.get(selected as usize)?.as_ref()?;
         Some(PacketStreamInfo {
             epoch: slice.epoch,
             info,
@@ -739,11 +734,7 @@ impl Demuxer for LinkedMkvDemuxer {
                 continue;
             };
             let local_idx = packet.stream as usize;
-            let Some(canonical_idx) = seg
-                .local_to_canonical
-                .get(local_idx)
-                .copied()
-                .flatten()
+            let Some(canonical_idx) = seg.local_to_canonical.get(local_idx).copied().flatten()
             else {
                 continue;
             };
@@ -766,10 +757,12 @@ impl Demuxer for LinkedMkvDemuxer {
                         *flag = true;
                     }
                     let all_av_done = !seg.av_local.is_empty()
-                        && seg
-                            .av_local
-                            .iter()
-                            .all(|&idx| self.past_end_local.get(idx as usize).copied().unwrap_or(false));
+                        && seg.av_local.iter().all(|&idx| {
+                            self.past_end_local
+                                .get(idx as usize)
+                                .copied()
+                                .unwrap_or(false)
+                        });
                     let far_past = p_ns >= end_i128 + 2_000_000_000;
                     if all_av_done || far_past {
                         self.current_slice += 1;

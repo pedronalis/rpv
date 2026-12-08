@@ -42,7 +42,11 @@ impl Native for rpv_h264sw::Decoder {
         H264_SEEK_THREADS + 2
     }
     fn set_seeking(&mut self, seeking: bool) {
-        let threads = if seeking { H264_SEEK_THREADS } else { H264_THREADS };
+        let threads = if seeking {
+            H264_SEEK_THREADS
+        } else {
+            H264_THREADS
+        };
         // Both counts are in range, the only failure `set_threads` has.
         let _ = self.set_threads(threads);
     }

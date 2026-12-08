@@ -174,9 +174,8 @@ impl Decoder {
             if !(frame.channels == 2 && mask == 3)
                 && let Ok(remix) = rpv_resample::Remix::from_mask(mask, 2, false)
             {
-                let mut samples = Vec::with_capacity(
-                    frame.samples.len() / frame.channels.max(1) as usize * 2,
-                );
+                let mut samples =
+                    Vec::with_capacity(frame.samples.len() / frame.channels.max(1) as usize * 2);
                 if remix.process(&frame.samples, &mut samples).is_ok() {
                     frame.channels = 2;
                     frame.samples = samples;
@@ -528,8 +527,11 @@ impl Decoder {
             }
         }
         self.packet_padding = None;
-        self.pending
-            .extend(frames.into_iter().filter(|(frame, _)| !frame.samples.is_empty()));
+        self.pending.extend(
+            frames
+                .into_iter()
+                .filter(|(frame, _)| !frame.samples.is_empty()),
+        );
         Ok(())
     }
     /// Returns the next decoded frame together with its `WAVE_FORMAT_EXTENSIBLE` speaker mask,
@@ -546,7 +548,8 @@ impl Decoder {
         };
         if !(frame.channels == 2 && mask == 3) {
             let remix = rpv_resample::Remix::from_mask(mask, 2, false)?;
-            let mut samples = Vec::with_capacity(frame.samples.len() / frame.channels.max(1) as usize * 2);
+            let mut samples =
+                Vec::with_capacity(frame.samples.len() / frame.channels.max(1) as usize * 2);
             remix.process(&frame.samples, &mut samples)?;
             frame.channels = 2;
             frame.samples = samples;
@@ -1107,10 +1110,7 @@ mod tests {
     #[test]
     fn receive_with_mask_preserves_multichannel_frames_for_surround_output() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio");
-        for (name, min_channels) in [
-            ("center51.mka", 6_u16),
-            ("center30.mka", 3_u16),
-        ] {
+        for (name, min_channels) in [("center51.mka", 6_u16), ("center30.mka", 3_u16)] {
             let path = root.join(name);
             let mut demux = rpv_mkv::MkvDemuxer::open(&path).unwrap();
             let stream = demux.streams()[0].clone();

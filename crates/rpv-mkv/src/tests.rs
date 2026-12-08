@@ -895,10 +895,7 @@ fn detects_dolby_vision_profile_from_block_addition_mapping() {
     );
     let bytes = file(&[
         info(),
-        el(
-            TRACKS,
-            &track(1, 1, "V_MPEGH/ISO/HEVC", &[mapping]),
-        ),
+        el(TRACKS, &track(1, 1, "V_MPEGH/ISO/HEVC", &[mapping])),
         cluster(0, &[block(1, 0, 0x80, b"key0")]),
     ]);
     let demux = MkvDemuxer::from_bytes(bytes).unwrap();
@@ -1252,10 +1249,7 @@ fn seek_uses_cue_relative_position_and_cue_block_number_within_cluster() {
     let b5 = block(1, 2000, 0x80, b"k4");
     let rel_b3 = (ts_el.len() + b1.len() + b2.len()) as u64;
     let rel_b5 = rel_b3 + (b3.len() + b4.len()) as u64;
-    let single_cluster = el(
-        CLUSTER,
-        &[ts_el, b1, b2, b3, b4, b5].concat(),
-    );
+    let single_cluster = el(CLUSTER, &[ts_el, b1, b2, b3, b4, b5].concat());
     let seek_head = |at: u64| {
         el(
             SEEK_HEAD,
@@ -1274,7 +1268,10 @@ fn seek_uses_cue_relative_position_and_cue_block_number_within_cluster() {
             0xbb,
             &[
                 u(0xb3, t),
-                el(0xb7, &[u(0xf7, 1), u(0xf1, cluster_off), u(0xf0, rel)].concat()),
+                el(
+                    0xb7,
+                    &[u(0xf7, 1), u(0xf1, cluster_off), u(0xf0, rel)].concat(),
+                ),
             ]
             .concat(),
         )
@@ -1291,10 +1288,14 @@ fn seek_uses_cue_relative_position_and_cue_block_number_within_cluster() {
         cues_rel,
     ]))
     .unwrap();
-    demux.seek(Duration::from_millis(1200), SeekMode::Keyframe).unwrap();
+    demux
+        .seek(Duration::from_millis(1200), SeekMode::Keyframe)
+        .unwrap();
     let first = demux.read_packet().unwrap().unwrap();
     assert_eq!((first.pts, first.data.as_slice()), (Some(1000), &b"k2"[..]));
-    demux.seek(Duration::from_millis(2000), SeekMode::Keyframe).unwrap();
+    demux
+        .seek(Duration::from_millis(2000), SeekMode::Keyframe)
+        .unwrap();
     let first = demux.read_packet().unwrap().unwrap();
     assert_eq!((first.pts, first.data.as_slice()), (Some(2000), &b"k4"[..]));
 
@@ -1312,7 +1313,10 @@ fn seek_uses_cue_relative_position_and_cue_block_number_within_cluster() {
             .concat(),
         )
     };
-    let cues_num = el(CUES, &[cue_num(0, 1), cue_num(1000, 3), cue_num(2000, 5)].concat());
+    let cues_num = el(
+        CUES,
+        &[cue_num(0, 1), cue_num(1000, 3), cue_num(2000, 5)].concat(),
+    );
     let mut demux = MkvDemuxer::from_bytes(file(&[
         seek_head(cues_off),
         info(),
@@ -1321,10 +1325,14 @@ fn seek_uses_cue_relative_position_and_cue_block_number_within_cluster() {
         cues_num,
     ]))
     .unwrap();
-    demux.seek(Duration::from_millis(1000), SeekMode::Keyframe).unwrap();
+    demux
+        .seek(Duration::from_millis(1000), SeekMode::Keyframe)
+        .unwrap();
     let first = demux.read_packet().unwrap().unwrap();
     assert_eq!((first.pts, first.data.as_slice()), (Some(1000), &b"k2"[..]));
-    demux.seek(Duration::from_millis(2000), SeekMode::Keyframe).unwrap();
+    demux
+        .seek(Duration::from_millis(2000), SeekMode::Keyframe)
+        .unwrap();
     let first = demux.read_packet().unwrap().unwrap();
     assert_eq!((first.pts, first.data.as_slice()), (Some(2000), &b"k4"[..]));
 
@@ -1338,7 +1346,9 @@ fn seek_uses_cue_relative_position_and_cue_block_number_within_cluster() {
         cues_bad,
     ]))
     .unwrap();
-    demux.seek(Duration::from_millis(1000), SeekMode::Keyframe).unwrap();
+    demux
+        .seek(Duration::from_millis(1000), SeekMode::Keyframe)
+        .unwrap();
     let first = demux.read_packet().unwrap().unwrap();
     assert_eq!((first.pts, first.data.as_slice()), (Some(0), &b"k0"[..]));
 }
@@ -1505,7 +1515,11 @@ fn linked_mkv_ordered_chapters_plays_op_ep_ed_merges_fonts_and_degrades_on_missi
     assert_eq!(
         chs,
         [
-            (Duration::from_millis(0), Some(Duration::from_millis(1000)), "OP"),
+            (
+                Duration::from_millis(0),
+                Some(Duration::from_millis(1000)),
+                "OP"
+            ),
             (
                 Duration::from_millis(1000),
                 Some(Duration::from_millis(3000)),
@@ -1518,7 +1532,11 @@ fn linked_mkv_ordered_chapters_plays_op_ep_ed_merges_fonts_and_degrades_on_missi
             ),
         ]
     );
-    let att_names: Vec<&str> = linked.attachments().iter().map(|a| a.name.as_str()).collect();
+    let att_names: Vec<&str> = linked
+        .attachments()
+        .iter()
+        .map(|a| a.name.as_str())
+        .collect();
     assert_eq!(att_names, ["ep.ttf", "shared.ttf", "op.ttf", "ed.ttf"]);
 
     let mut video_timeline = Vec::new();
@@ -1548,12 +1566,18 @@ fn linked_mkv_ordered_chapters_plays_op_ep_ed_merges_fonts_and_degrades_on_missi
         .seek(Duration::from_millis(3500), SeekMode::Keyframe)
         .unwrap();
     let pkt = linked.read_packet().unwrap().unwrap();
-    assert_eq!((pkt.stream, pkt.pts, &pkt.data[..2]), (0, Some(3500), &b"ED"[..]));
+    assert_eq!(
+        (pkt.stream, pkt.pts, &pkt.data[..2]),
+        (0, Some(3500), &b"ED"[..])
+    );
     linked
         .seek(Duration::from_millis(500), SeekMode::Keyframe)
         .unwrap();
     let pkt = linked.read_packet().unwrap().unwrap();
-    assert_eq!((pkt.stream, pkt.pts, &pkt.data[..2]), (0, Some(500), &b"OP"[..]));
+    assert_eq!(
+        (pkt.stream, pkt.pts, &pkt.data[..2]),
+        (0, Some(500), &b"OP"[..])
+    );
 
     // 2. Remove OP sibling: must degrade gracefully without erroring and play EP + ED.
     std::fs::remove_file(&op_path).unwrap();
@@ -1592,19 +1616,41 @@ fn linked_mkv_ordered_chapters_plays_op_ep_ed_merges_fonts_and_degrades_on_missi
     let p2_path = dir2.join("part2.mkv");
     std::fs::write(
         &p1_path,
-        make_linked_segment(p1_uid, None, Some(p2_uid), 1000.0, b"P1", &[("p1.ttf", b"1")], None, &[0, 500]),
+        make_linked_segment(
+            p1_uid,
+            None,
+            Some(p2_uid),
+            1000.0,
+            b"P1",
+            &[("p1.ttf", b"1")],
+            None,
+            &[0, 500],
+        ),
     )
     .unwrap();
     std::fs::write(
         &p2_path,
-        make_linked_segment(p2_uid, Some(p1_uid), None, 1000.0, b"P2", &[("p2.ttf", b"2")], None, &[0, 500]),
+        make_linked_segment(
+            p2_uid,
+            Some(p1_uid),
+            None,
+            1000.0,
+            b"P2",
+            &[("p2.ttf", b"2")],
+            None,
+            &[0, 500],
+        ),
     )
     .unwrap();
     let mut chained = LinkedMkvDemuxer::open(&p2_path).unwrap();
     assert!(chained.is_linked());
     assert_eq!(chained.duration(), Some(Duration::from_millis(2000)));
     assert_eq!(
-        chained.attachments().iter().map(|a| a.name.as_str()).collect::<Vec<_>>(),
+        chained
+            .attachments()
+            .iter()
+            .map(|a| a.name.as_str())
+            .collect::<Vec<_>>(),
         ["p1.ttf", "p2.ttf"]
     );
     let chain_video: Vec<(i64, Vec<u8>)> = all(&mut chained)

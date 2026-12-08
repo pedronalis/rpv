@@ -288,7 +288,7 @@ impl MkvDemuxer {
     }
     /// Probes only EBML header + Segment Info to read `SegmentUID`, `PrevUID`, and `NextUID`
     /// without parsing tracks, attachments, cues, or clusters.
-    pub(crate) fn probe_segment_ids(path: &Path) -> Result<(Option<[u8; 16]>, Option<[u8; 16]>, Option<[u8; 16]>)> {
+    pub(crate) fn probe_segment_ids(path: &Path) -> Result<SegmentUids> {
         let mut input = Input::open(path)?;
         let len = input.len;
         let (head, truncated) = header(&mut input, 0, len)?;
@@ -343,7 +343,8 @@ impl MkvDemuxer {
                     }
                     if target == Some(INFO)
                         && let Some(off) = off
-                        && let Some(abs) = segment.data.checked_add(off).filter(|&p| p < segment.end)
+                        && let Some(abs) =
+                            segment.data.checked_add(off).filter(|&p| p < segment.end)
                     {
                         seek_info.push(abs);
                     }
@@ -1312,7 +1313,8 @@ impl MkvDemuxer {
             .iter()
             .filter(|t| t.info.kind == StreamKind::Audio && t.seek_pre_roll_ns > 0)
             .filter_map(|t| {
-                let roll_ticks = t.seek_pre_roll_ns.min(MAX_PRE_ROLL_NS).div_ceil(self.scale) as i64;
+                let roll_ticks =
+                    t.seek_pre_roll_ns.min(MAX_PRE_ROLL_NS).div_ceil(self.scale) as i64;
                 let roll_start = target_ticks.saturating_sub(roll_ticks);
                 (roll_start < cue_time).then_some((
                     t.number,
@@ -1462,14 +1464,8 @@ impl MkvDemuxer {
                                 .map(|ns| ns as u64);
                             if let Some((_, block)) = children.iter().find(|(id, _)| *id == 0xa1) {
                                 let additions = parse_additions(&children);
-                                let _ = self.block(
-                                    block,
-                                    time,
-                                    key,
-                                    duration,
-                                    &additions,
-                                    discard_ns,
-                                );
+                                let _ =
+                                    self.block(block, time, key, duration, &additions, discard_ns);
                             }
                         }
                     }
@@ -1753,8 +1749,10 @@ impl Demuxer for MkvDemuxer {
         Ok(())
     }
 }
+pub(crate) type SegmentUids = (Option<[u8; 16]>, Option<[u8; 16]>, Option<[u8; 16]>);
+
 /// Reads an EBML signed integer (two's complement in its declared width).
-fn parse_info_uids(data: &[u8]) -> Result<(Option<[u8; 16]>, Option<[u8; 16]>, Option<[u8; 16]>)> {
+fn parse_info_uids(data: &[u8]) -> Result<SegmentUids> {
     let (mut seg, mut prev, mut next) = (None, None, None);
     for (id, value) in elements(data)? {
         if value.len() != 16 {
@@ -1856,7 +1854,10 @@ fn read_chapters(data: &[u8]) -> (Vec<Chapter>, Option<Vec<OrderedChapter>>) {
     if !is_ordered {
         chapters.sort_by_key(|c| c.start);
     }
-    (chapters, (is_ordered && !ordered.is_empty()).then_some(ordered))
+    (
+        chapters,
+        (is_ordered && !ordered.is_empty()).then_some(ordered),
+    )
 }
 
 fn signed(data: &[u8]) -> Option<i64> {
@@ -1996,9 +1997,7 @@ fn parse_track(entry: &[u8]) -> Result<Option<Track>> {
                         _ => (),
                     }
                 }
-                if matches!(add_type, 0x6476_6343 | 0x6476_7643 | 0x6476_7743)
-                    && extra.len() >= 4
-                {
+                if matches!(add_type, 0x6476_6343 | 0x6476_7643 | 0x6476_7743) && extra.len() >= 4 {
                     dolby_vision_profile = Some((extra[2] >> 1) & 0x7f);
                 }
             }

@@ -174,7 +174,10 @@ unsafe impl DeviceOwner for crate::Context {
         Some(&self.queue_lock)
     }
     fn transfer_queue(&self) -> Option<(vk::Queue, u32)> {
-        Some((unsafe { self.dev().get_device_queue(self.family, 0) }, self.family))
+        Some((
+            unsafe { self.dev().get_device_queue(self.family, 0) },
+            self.family,
+        ))
     }
 }
 struct Image {
@@ -301,26 +304,26 @@ pub(crate) fn required_passes(settings: &crate::graph::Settings) -> [bool; PIPEL
         && tone_clamp;
 
     [
-        !settings.edge,                                // 0: plain conversion
-        polar_scale || horizontal,                     // 1: horizontal or polar scale
-        !polar_scale && vertical,                      // 2: vertical scale
-        !tone_clamp,                                   // 3: tone map
-        true,                                          // 4: final encode
-        false,                                         // 5: linear overlay (lazy in set_overlay)
-        settings.measure_peak,                         // 6: peak histogram
-        settings.measure_peak,                         // 7: peak reduce
-        has_restore && settings.deband.enabled,        // 8: deband
-        has_restore && settings.clean,                 // 9: compression cleanup
-        dering_plain,                                  // 10: dering (terminal)
-        has_restore && settings.denoise,               // 11: light denoise
-        dering_handoff,                                // 12: dering (handoff to denoise/guard)
-        settings.edge && !settings.neural,             // 13: edge-directed 2x luma
-        settings.edge,                                 // 14: 2x conversion (edge or neural)
-        settings.neural,                               // 15: neural input prepare
-        settings.neural && !settings.edge,             // 16: neural 1x output integrate
-        has_restore && settings.guard,                 // 17: grain guard
-        !settings.edge && settings.guides_chroma(),    // 18: guided chroma conversion
-        can_direct_2x,                                 // 19: fused 2x neural direct encode
+        !settings.edge,                             // 0: plain conversion
+        polar_scale || horizontal,                  // 1: horizontal or polar scale
+        !polar_scale && vertical,                   // 2: vertical scale
+        !tone_clamp,                                // 3: tone map
+        true,                                       // 4: final encode
+        false,                                      // 5: linear overlay (lazy in set_overlay)
+        settings.measure_peak,                      // 6: peak histogram
+        settings.measure_peak,                      // 7: peak reduce
+        has_restore && settings.deband.enabled,     // 8: deband
+        has_restore && settings.clean,              // 9: compression cleanup
+        dering_plain,                               // 10: dering (terminal)
+        has_restore && settings.denoise,            // 11: light denoise
+        dering_handoff,                             // 12: dering (handoff to denoise/guard)
+        settings.edge && !settings.neural,          // 13: edge-directed 2x luma
+        settings.edge,                              // 14: 2x conversion (edge or neural)
+        settings.neural,                            // 15: neural input prepare
+        settings.neural && !settings.edge,          // 16: neural 1x output integrate
+        has_restore && settings.guard,              // 17: grain guard
+        !settings.edge && settings.guides_chroma(), // 18: guided chroma conversion
+        can_direct_2x,                              // 19: fused 2x neural direct encode
     ]
 }
 
@@ -380,7 +383,8 @@ impl PreparedShaders {
             macro_rules! shader {
                 ($name:expr) => {
                     if self.owner.fma32_enabled() {
-                        include_bytes!(concat!(env!("OUT_DIR"), "/", $name, "-fma.spv.z")).as_slice()
+                        include_bytes!(concat!(env!("OUT_DIR"), "/", $name, "-fma.spv.z"))
+                            .as_slice()
                     } else {
                         include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".spv.z")).as_slice()
                     }
@@ -493,8 +497,8 @@ impl PreparedShaders {
                         &vk::ShaderModuleCreateInfo::default().code(&words),
                         None,
                     )?;
-                    let cache_guard = cache_lock
-                        .map(|c| c.read().unwrap_or_else(|e| e.into_inner()));
+                    let cache_guard =
+                        cache_lock.map(|c| c.read().unwrap_or_else(|e| e.into_inner()));
                     let cache = cache_guard
                         .as_deref()
                         .copied()
@@ -542,10 +546,8 @@ impl PreparedShaders {
         }
         let d = self.owner.device();
         unsafe {
-            let shader = d.create_shader_module(
-                &vk::ShaderModuleCreateInfo::default().code(&words),
-                None,
-            )?;
+            let shader =
+                d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)?;
             let cache_guard = self
                 .owner
                 .pipeline_cache()
@@ -1524,17 +1526,18 @@ impl Pipeline {
         }
         let mut any_active = false;
         for (wi, pair) in step_q2.chunks(2).enumerate() {
-            let mut pack = |q2: u8| -> u16 {
-                let step = f64::from(q2) * 0.25;
-                let s = rpv_image::restore::level::force(Some(
-                    rpv_image::restore::level::Quantizer { codec, step },
-                ));
-                let su8 = (s * 255.0).round().clamp(0.0, 255.0) as u8;
-                if su8 > 0 && q2 > 0 {
-                    any_active = true;
-                }
-                u16::from(q2) | (u16::from(su8) << 8)
-            };
+            let mut pack =
+                |q2: u8| -> u16 {
+                    let step = f64::from(q2) * 0.25;
+                    let s = rpv_image::restore::level::force(Some(
+                        rpv_image::restore::level::Quantizer { codec, step },
+                    ));
+                    let su8 = (s * 255.0).round().clamp(0.0, 255.0) as u8;
+                    if su8 > 0 && q2 > 0 {
+                        any_active = true;
+                    }
+                    u16::from(q2) | (u16::from(su8) << 8)
+                };
             let lo = u32::from(pack(pair[0]));
             let hi = if pair.len() > 1 {
                 u32::from(pack(pair[1]))
@@ -1568,15 +1571,12 @@ impl Pipeline {
         let deband = self.deband_active();
         let preserve_anime = self.anime_detail_active();
         let s = self.plan.settings.source;
-        self.params[835] = u32::from(deband)
-            | (u32::from(self.plan.settings.clean || self.neural_on()) << 1);
+        self.params[835] =
+            u32::from(deband) | (u32::from(self.plan.settings.clean || self.neural_on()) << 1);
         // Bit 2: the restored luma sits in compact region 0 (deband, guard, noise reducer or
         // contour last).
         self.params[835] |= u32::from(
-            deband
-                || self.dering_active()
-                || self.denoise_active()
-                || self.guard_active(),
+            deband || self.dering_active() || self.denoise_active() || self.guard_active(),
         ) << 2;
         self.params[837] = u32::from(
             (active || deband || self.dering_active() || self.denoise_active() || self.plan.edge())
@@ -2664,9 +2664,7 @@ impl Pipeline {
 }
 fn words_as_le_bytes(words: &[u32]) -> &[u8] {
     const _: () = assert!(cfg!(target_endian = "little"));
-    unsafe {
-        std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), std::mem::size_of_val(words))
-    }
+    unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), std::mem::size_of_val(words)) }
 }
 fn range() -> vk::ImageSubresourceRange {
     vk::ImageSubresourceRange::default()
@@ -2901,10 +2899,7 @@ mod tests {
         let info = unsafe { &*info };
         let forbidden = vk::PipelineStageFlags2::ALL_COMMANDS | vk::PipelineStageFlags2::HOST;
         for m in unsafe {
-            std::slice::from_raw_parts(
-                info.p_memory_barriers,
-                info.memory_barrier_count as usize,
-            )
+            std::slice::from_raw_parts(info.p_memory_barriers, info.memory_barrier_count as usize)
         } {
             if m.src_stage_mask.intersects(forbidden) || m.dst_stage_mask.intersects(forbidden) {
                 BAD_STAGES.with(|n| n.set(n.get() + 1));
@@ -3133,9 +3128,7 @@ mod tests {
             unsafe {
                 p.record_video(vk::CommandBuffer::null()).unwrap();
             }
-            BINDS.with(|v| {
-                assert_eq!(*v.borrow(), [vk::Pipeline::from_raw(1)])
-            });
+            BINDS.with(|v| assert_eq!(*v.borrow(), [vk::Pipeline::from_raw(1)]));
         }
     }
     #[test]
@@ -3570,12 +3563,7 @@ mod tests {
         unsafe {
             p.record_video(vk::CommandBuffer::null()).unwrap();
         }
-        BINDS.with(|v| {
-            assert_eq!(
-                *v.borrow(),
-                [14, 15].map(vk::Pipeline::from_raw).to_vec()
-            )
-        });
+        BINDS.with(|v| assert_eq!(*v.borrow(), [14, 15].map(vk::Pipeline::from_raw).to_vec()));
         // Off: the pass list of today.
         s.edge = false;
         s.output = [8, 8];
@@ -3825,12 +3813,7 @@ mod tests {
         unsafe {
             p.record_video(vk::CommandBuffer::null()).unwrap();
         }
-        BINDS.with(|v| {
-            assert_eq!(
-                *v.borrow(),
-                vec![vk::Pipeline::from_raw(1)]
-            )
-        });
+        BINDS.with(|v| assert_eq!(*v.borrow(), vec![vk::Pipeline::from_raw(1)]));
         let mut settings = p.plan.settings.clone();
         settings.deband.enabled = true;
         p.plan = Plan::new(settings, 0).unwrap();
@@ -3850,10 +3833,7 @@ mod tests {
         BINDS.with(|v| {
             assert_eq!(
                 *v.borrow(),
-                vec![
-                    vk::Pipeline::from_raw(9),
-                    vk::Pipeline::from_raw(1),
-                ]
+                vec![vk::Pipeline::from_raw(9), vk::Pipeline::from_raw(1),]
             )
         });
     }
@@ -4139,7 +4119,10 @@ mod tests {
             })
             .collect();
         p.set_block_qp(Some((cols, rows, codec, &step_q2)));
-        assert!(p.clean_active(), "block QP map with strong blocks activates clean");
+        assert!(
+            p.clean_active(),
+            "block QP map with strong blocks activates clean"
+        );
         let off = block_qp_offset(extent);
         assert_eq!(p.params[BLOCK_QP_META], off as u32);
         assert_eq!(p.params[BLOCK_QP_META + 1], cols);
@@ -4153,6 +4136,9 @@ mod tests {
         assert_eq!(str1, 0);
         p.set_block_qp(None);
         assert_eq!(p.params[BLOCK_QP_META], 0);
-        assert!(!p.clean_active(), "clearing block QP map without scalar quantizer deactivates clean");
+        assert!(
+            !p.clean_active(),
+            "clearing block QP map without scalar quantizer deactivates clean"
+        );
     }
 }

@@ -1,20 +1,20 @@
 //! Compiles `src/shaders/*.wgsl` and the generated int8 convolution variants to SPIR-V with naga, normalised
 //! as in `rpv-image-vk`. A shader that fails naga's validation fails the build.
 #[allow(dead_code)]
-#[path = "../rpv-image-vk/shader_source.rs"]
-mod shader_source;
-#[allow(dead_code)]
-#[path = "src/sha256.rs"]
-mod sha256;
-#[allow(dead_code)]
-#[path = "src/variant.rs"]
-mod variant;
+#[path = "src/rife_wgsl.rs"]
+mod rife_wgsl;
 #[allow(dead_code)]
 #[path = "src/sample.rs"]
 mod sample;
 #[allow(dead_code)]
-#[path = "src/rife_wgsl.rs"]
-mod rife_wgsl;
+#[path = "src/sha256.rs"]
+mod sha256;
+#[allow(dead_code)]
+#[path = "../rpv-image-vk/shader_source.rs"]
+mod shader_source;
+#[allow(dead_code)]
+#[path = "src/variant.rs"]
+mod variant;
 
 /// The fused block-input stand-ins RIFE 4.26 at full scale needs (`sample.rs`): blocks 0-4 (16, 20, 24, 28 and 8
 /// fetches; 32 for block 4 at a scale under 1, timed for comparison), packed and float (for a block whose first
@@ -70,7 +70,8 @@ fn compile(source: &str, label: &str, version: (u8, u8)) -> (Vec<u8>, [u8; 32]) 
             force_loop_bounding: false,
             // The only workgroup memory here is the multi-pixel variants' weight words and input tile, written whole
             // before any read.
-            zero_initialize_workgroup_memory: naga::back::spv::ZeroInitializeWorkgroupMemoryMode::None,
+            zero_initialize_workgroup_memory:
+                naga::back::spv::ZeroInitializeWorkgroupMemoryMode::None,
             ..Default::default()
         },
         Some(&naga::back::spv::PipelineOptions {
@@ -191,13 +192,22 @@ fn main() {
     }
     std::fs::write(out.join("nn-variants.rs"), table + "];\n").unwrap();
     println!("cargo:rerun-if-changed=src/sample.rs");
-    let mut table = String::from("pub(crate) static SAMPLES: &[(crate::sample::SampleKey, &[u8])] = &[\n");
+    let mut table =
+        String::from("pub(crate) static SAMPLES: &[(crate::sample::SampleKey, &[u8])] = &[\n");
     for key in SAMPLES {
         let (f, q, previous, packed) = key;
-        let file = out.join(format!("nn-sample-{f}-{q}-{}{}.spv.z", u8::from(previous), u8::from(packed)));
+        let file = out.join(format!(
+            "nn-sample-{f}-{q}-{}{}.spv.z",
+            u8::from(previous),
+            u8::from(packed)
+        ));
         let label = file.to_str().unwrap().to_owned();
         let (spv, hash) = compile(&sample::sample_wgsl(key), &label, (1, 6));
-        push_hash(&mut rife_acc, &format!("sample-{f}-{q}-{}-{}", u8::from(previous), u8::from(packed)), &hash);
+        push_hash(
+            &mut rife_acc,
+            &format!("sample-{f}-{q}-{}-{}", u8::from(previous), u8::from(packed)),
+            &hash,
+        );
         std::fs::write(&file, spv).unwrap();
         table += &format!("(({f}, {q}, {previous}, {packed}), include_bytes!({label:?})),\n");
     }

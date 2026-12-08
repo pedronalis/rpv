@@ -15,17 +15,23 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 use std::time::{Duration, Instant};
-use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
+};
 use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;
 use windows_sys::Win32::Graphics::Dwm::DwmFlush;
 use windows_sys::Win32::Graphics::Gdi::{
-    AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, CreateCompatibleDC,
-    CreateDIBSection, DIB_RGB_COLORS, DeleteObject, GetDC, GetMonitorInfoW, HBITMAP, HDC, MONITOR_DEFAULTTOPRIMARY,
-    MONITORINFO, MonitorFromPoint, ReleaseDC, SelectObject,
+    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
+    CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteObject, GetDC, GetMonitorInfoW,
+    HBITMAP, HDC, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, ReleaseDC, SelectObject,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::Registry::{HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
-use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
+use windows_sys::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW,
+};
+use windows_sys::Win32::System::Threading::{
+    OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+};
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE, VK_RETURN,
@@ -76,7 +82,10 @@ fn wide(s: &str) -> Vec<u16> {
 }
 
 fn point(l: LPARAM) -> (i32, i32) {
-    (i32::from((l & 0xffff) as u16 as i16), i32::from(((l >> 16) & 0xffff) as u16 as i16))
+    (
+        i32::from((l & 0xffff) as u16 as i16),
+        i32::from(((l >> 16) & 0xffff) as u16 as i16),
+    )
 }
 
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -94,7 +103,15 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             // SAFETY: Windows passes the suggested window rectangle with this message.
             let r = unsafe { &*(l as *const RECT) };
             unsafe {
-                SetWindowPos(hwnd, null_mut(), r.left, r.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                SetWindowPos(
+                    hwnd,
+                    null_mut(),
+                    r.left,
+                    r.top,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
             }
             Some(Event::Dpi(((w >> 16) & 0xffff) as u32))
         }
@@ -151,7 +168,12 @@ impl Surface {
                 return None;
             }
             SelectObject(dc, bitmap);
-            Some(Self { dc, bitmap, bits: bits.cast(), len: width * height * 4 })
+            Some(Self {
+                dc,
+                bitmap,
+                bits: bits.cast(),
+                len: width * height * 4,
+            })
         }
     }
 
@@ -243,7 +265,10 @@ fn attempt(hwnd: isize, lang: &str, wait_pid: Option<u32>, update: bool) -> u32 
     let dir = std::env::temp_dir().join(format!("rpv-setup-{}-{stamp}", std::process::id()));
     // A folder that already exists is not ours: never run a setup from it.
     if let Err(e) = std::fs::create_dir(&dir) {
-        append_setup_log(&log_path, &format!("error code=101 create_dir {}: {e}", dir.display()));
+        append_setup_log(
+            &log_path,
+            &format!("error code=101 create_dir {}: {e}", dir.display()),
+        );
         return EXIT_TEMP_DIR;
     }
     let exe = dir.join("rpv-inno.exe");
@@ -254,32 +279,49 @@ fn attempt(hwnd: isize, lang: &str, wait_pid: Option<u32>, update: bool) -> u32 
         .and_then(|mut f| std::io::Write::write_all(&mut f, PAYLOAD));
     let code = match written {
         Err(e) => {
-            append_setup_log(&log_path, &format!("error code=102 extract {}: {e}", exe.display()));
+            append_setup_log(
+                &log_path,
+                &format!("error code=102 extract {}: {e}", exe.display()),
+            );
             EXIT_EXTRACT
         }
         Ok(()) => {
             let mut cmd = std::process::Command::new(&exe);
-            cmd.args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CLOSEAPPLICATIONS"])
-                .arg(format!("/LANG={lang}"))
-                // Inno reads it as a 32-bit Integer; window handles fit.
-                .arg(format!("/RPVHWND={}", hwnd as i32))
-                .arg(format!("/LOG={}", log_path.display()));
+            cmd.args([
+                "/VERYSILENT",
+                "/SUPPRESSMSGBOXES",
+                "/NORESTART",
+                "/CLOSEAPPLICATIONS",
+            ])
+            .arg(format!("/LANG={lang}"))
+            // Inno reads it as a 32-bit Integer; window handles fit.
+            .arg(format!("/RPVHWND={}", hwnd as i32))
+            .arg(format!("/LOG={}", log_path.display()));
             if update {
                 cmd.arg("/RPVUPDATE=1");
             }
             match cmd.status() {
                 Err(e) => {
-                    append_setup_log(&log_path, &format!("error code=103 launch {}: {e}", exe.display()));
+                    append_setup_log(
+                        &log_path,
+                        &format!("error code=103 launch {}: {e}", exe.display()),
+                    );
                     EXIT_LAUNCH
                 }
                 Ok(status) => match status.code() {
                     Some(c) => {
                         let code = c as u32;
-                        append_setup_log(&log_path, &format!("inno exited code={code} update={update}"));
+                        append_setup_log(
+                            &log_path,
+                            &format!("inno exited code={code} update={update}"),
+                        );
                         code
                     }
                     None => {
-                        append_setup_log(&log_path, "error code=104 inno terminated without exit code");
+                        append_setup_log(
+                            &log_path,
+                            "error code=104 inno terminated without exit code",
+                        );
                         EXIT_INTERRUPTED
                     }
                 },
@@ -295,7 +337,15 @@ fn registry_string(root: HKEY, key: &str, value: &str) -> Option<String> {
     let mut buf = vec![0u16; 1024];
     let mut bytes = (buf.len() * 2) as u32;
     let status = unsafe {
-        RegGetValueW(root, key.as_ptr(), value.as_ptr(), RRF_RT_REG_SZ, null_mut(), buf.as_mut_ptr().cast(), &mut bytes)
+        RegGetValueW(
+            root,
+            key.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_SZ,
+            null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut bytes,
+        )
     };
     if status != 0 {
         return None;
@@ -312,7 +362,8 @@ fn player() -> PathBuf {
         .find_map(|root| registry_string(root, UNINSTALL, "InstallLocation"))
         .filter(|dir| !dir.is_empty());
     let dir = recorded.map(PathBuf::from).or_else(|| {
-        std::env::var_os("LOCALAPPDATA").map(|base| PathBuf::from(base).join("Programs").join("rpv"))
+        std::env::var_os("LOCALAPPDATA")
+            .map(|base| PathBuf::from(base).join("Programs").join("rpv"))
     });
     dir.unwrap_or_default().join("bin").join("rpv.exe")
 }
@@ -320,7 +371,16 @@ fn player() -> PathBuf {
 fn shell_open(target: &OsStr) {
     let verb = wide("open");
     let target: Vec<u16> = target.encode_wide().chain(Some(0)).collect();
-    unsafe { ShellExecuteW(null_mut(), verb.as_ptr(), target.as_ptr(), null(), null(), SW_SHOWNORMAL) };
+    unsafe {
+        ShellExecuteW(
+            null_mut(),
+            verb.as_ptr(),
+            target.as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        )
+    };
 }
 
 /// Waits out the rest of a frame on the compositor's clock; where `DwmFlush` does not wait
@@ -405,7 +465,15 @@ impl App {
                     let mut p = POINT { x: 0, y: 0 };
                     unsafe {
                         GetCursorPos(&mut p);
-                        SetWindowPos(self.hwnd, null_mut(), p.x - dx, p.y - dy, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                        SetWindowPos(
+                            self.hwnd,
+                            null_mut(),
+                            p.x - dx,
+                            p.y - dy,
+                            0,
+                            0,
+                            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
                     }
                     return;
                 }
@@ -426,7 +494,12 @@ impl App {
                 self.pressed = Some(hit);
                 if hit.is_none() && !self.scene.menu_open {
                     let mut p = POINT { x: 0, y: 0 };
-                    let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+                    let mut r = RECT {
+                        left: 0,
+                        top: 0,
+                        right: 0,
+                        bottom: 0,
+                    };
                     unsafe {
                         GetCursorPos(&mut p);
                         GetWindowRect(self.hwnd, &mut r);
@@ -468,7 +541,10 @@ impl App {
                 self.running = false;
                 // After the setup, so its tested defaults land first in a new config;
                 // `--update` preserves existing user config.
-                if !self.update && code == 0 && let Some(path) = conf::path() {
+                if !self.update
+                    && code == 0
+                    && let Some(path) = conf::path()
+                {
                     let _ = conf::set_ui_lang(&path, self.scene.lang.code());
                 }
                 self.scene.exit = Some(code);
@@ -513,10 +589,20 @@ impl App {
             return;
         }
         let frame = self.scene.frame(self.now(), &mut self.fonts, s);
-        self.painter.render(&frame.ops, &self.fonts, frame.opacity, self.surface.pixels());
-        HAND.set(self.scene.hover.is_some() && frame.hits.iter().any(|h| Some(h.1) == self.scene.hover));
+        self.painter.render(
+            &frame.ops,
+            &self.fonts,
+            frame.opacity,
+            self.surface.pixels(),
+        );
+        HAND.set(
+            self.scene.hover.is_some() && frame.hits.iter().any(|h| Some(h.1) == self.scene.hover),
+        );
         self.hits = frame;
-        let size = SIZE { cx: self.painter.width as i32, cy: self.painter.height as i32 };
+        let size = SIZE {
+            cx: self.painter.width as i32,
+            cy: self.painter.height as i32,
+        };
         let origin = POINT { x: 0, y: 0 };
         let blend = BLENDFUNCTION {
             BlendOp: AC_SRC_OVER as u8,
@@ -525,7 +611,17 @@ impl App {
             AlphaFormat: AC_SRC_ALPHA as u8,
         };
         unsafe {
-            UpdateLayeredWindow(self.hwnd, null_mut(), null(), &size, self.surface.dc, &origin, 0, &blend, ULW_ALPHA);
+            UpdateLayeredWindow(
+                self.hwnd,
+                null_mut(),
+                null(),
+                &size,
+                self.surface.dc,
+                &origin,
+                0,
+                &blend,
+                ULW_ALPHA,
+            );
             if !self.shown {
                 self.shown = true;
                 ShowWindow(self.hwnd, SW_SHOW);
@@ -607,13 +703,18 @@ pub fn run(update: UpdateMode) {
     }
     let s = (unsafe { GetDpiForWindow(hwnd) }.clamp(48, 384) as f32 / 96.0).clamp(0.5, 4.0);
     let painter = Painter::new(s);
-    let Some(surface) = Surface::new(painter.width, painter.height) else { return };
+    let Some(surface) = Surface::new(painter.width, painter.height) else {
+        return;
+    };
     unsafe {
         let mut cursor = POINT { x: 0, y: 0 };
         GetCursorPos(&mut cursor);
         let mut info: MONITORINFO = std::mem::zeroed();
         info.cbSize = size_of::<MONITORINFO>() as u32;
-        GetMonitorInfoW(MonitorFromPoint(cursor, MONITOR_DEFAULTTOPRIMARY), &mut info);
+        GetMonitorInfoW(
+            MonitorFromPoint(cursor, MONITOR_DEFAULTTOPRIMARY),
+            &mut info,
+        );
         let work = info.rcWork;
         let (w, h) = (painter.width as i32, painter.height as i32);
         let x = work.left + (work.right - work.left - w) / 2;
@@ -635,7 +736,11 @@ pub fn run(update: UpdateMode) {
         painter,
         surface,
         clock,
-        hits: Frame { ops: Vec::new(), opacity: 0.0, hits: Vec::new() },
+        hits: Frame {
+            ops: Vec::new(),
+            opacity: 0.0,
+            hits: Vec::new(),
+        },
         tracking: false,
         pressed: None,
         drag: None,

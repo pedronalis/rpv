@@ -218,13 +218,7 @@ impl OverlayKey {
         }
     }
 
-    pub fn home(
-        width: u32,
-        height: u32,
-        fullscreen: bool,
-        maximized: bool,
-        ui: &UiFrame,
-    ) -> Self {
+    pub fn home(width: u32, height: u32, fullscreen: bool, maximized: bool, ui: &UiFrame) -> Self {
         Self::Home {
             width,
             height,

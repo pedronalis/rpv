@@ -280,9 +280,7 @@ impl Output {
                         }
                         let wait_for = if s.paused {
                             let since = *paused_since.get_or_insert_with(Instant::now);
-                            PAUSE_RELEASE
-                                .saturating_sub(since.elapsed())
-                                .min(STALLED)
+                            PAUSE_RELEASE.saturating_sub(since.elapsed()).min(STALLED)
                         } else if stream.is_some() {
                             paused_since = None;
                             STALLED
@@ -300,15 +298,23 @@ impl Output {
                         }
                         (s.paused, s.fills)
                     };
-                    match pause_action(stream.is_some(), is_paused, &mut paused_since, Instant::now())
-                    {
+                    match pause_action(
+                        stream.is_some(),
+                        is_paused,
+                        &mut paused_since,
+                        Instant::now(),
+                    ) {
                         OutputAction::Release => {
                             stream = None;
                             continue;
                         }
                         OutputAction::Reopen => {
-                            stream =
-                                reopen_stream(&mut config, &mut format, &thread_state, &thread_wake);
+                            stream = reopen_stream(
+                                &mut config,
+                                &mut format,
+                                &thread_state,
+                                &thread_wake,
+                            );
                             if stream.is_some() {
                                 (seen, played, silent) = (fills(), false, 0);
                             }
@@ -721,7 +727,10 @@ impl Audio {
                     .map(|r| (mask, channels, r));
             }
             if let Some((_, _, remix)) = &converter.remix {
-                let _ = remix.process(&frame.samples[..frames * source_channels], &mut converter.mapped);
+                let _ = remix.process(
+                    &frame.samples[..frames * source_channels],
+                    &mut converter.mapped,
+                );
             } else {
                 for index in 0..frames {
                     let input = &frame.samples[index * source_channels..][..source_channels];
@@ -1203,12 +1212,22 @@ mod shared_reset_test {
             OutputAction::Release
         );
         assert_eq!(
-            pause_action(false, true, &mut since, t0 + PAUSE_RELEASE + Duration::from_secs(10)),
+            pause_action(
+                false,
+                true,
+                &mut since,
+                t0 + PAUSE_RELEASE + Duration::from_secs(10)
+            ),
             OutputAction::Keep
         );
         // Unpausing with no stream triggers immediate reopen.
         assert_eq!(
-            pause_action(false, false, &mut since, t0 + PAUSE_RELEASE + Duration::from_secs(11)),
+            pause_action(
+                false,
+                false,
+                &mut since,
+                t0 + PAUSE_RELEASE + Duration::from_secs(11)
+            ),
             OutputAction::Reopen
         );
         assert!(since.is_none());
@@ -1277,7 +1296,10 @@ mod shared_reset_test {
             },
             1.1,
         );
-        assert_eq!((audio.rate, audio.channels, audio.output_epoch), (96000, 6, 1));
+        assert_eq!(
+            (audio.rate, audio.channels, audio.output_epoch),
+            (96000, 6, 1)
+        );
     }
     #[test]
     fn fill_handles_extreme_negative_start_without_overflow() {
@@ -1347,7 +1369,14 @@ mod shared_reset_test {
             0x3f,
             0.0,
         );
-        let got_51: Vec<f32> = surround.state.lock().unwrap().samples.iter().copied().collect();
+        let got_51: Vec<f32> = surround
+            .state
+            .lock()
+            .unwrap()
+            .samples
+            .iter()
+            .copied()
+            .collect();
         assert_eq!(got_51, sample_51);
 
         // Hot-switch 6ch -> 2ch keeps center/surround energy without clipping.
@@ -1373,7 +1402,14 @@ mod shared_reset_test {
             0x2d63f,
             0.0,
         );
-        let got_2: Vec<f32> = stereo.state.lock().unwrap().samples.iter().copied().collect();
+        let got_2: Vec<f32> = stereo
+            .state
+            .lock()
+            .unwrap()
+            .samples
+            .iter()
+            .copied()
+            .collect();
         assert_eq!(got_2.len(), 2);
         assert!(got_2[0] <= 1.0 + 1e-6 && got_2[1] <= 1.0 + 1e-6);
         assert!(got_2[0] > 0.9 && got_2[1] > 0.9);
@@ -1469,8 +1505,12 @@ impl AudioControl {
             let old_samples = std::mem::take(&mut s.samples);
             let old_blocks = std::mem::take(&mut s.blocks);
             let ratio = old_speed / new_speed;
-            let resampler_in = (f64::from(rate) * new_speed).round().clamp(1000.0, 1_536_000.0) as u32;
-            let resampler_out = (f64::from(rate) * old_speed).round().clamp(1000.0, 1_536_000.0) as u32;
+            let resampler_in = (f64::from(rate) * new_speed)
+                .round()
+                .clamp(1000.0, 1_536_000.0) as u32;
+            let resampler_out = (f64::from(rate) * old_speed)
+                .round()
+                .clamp(1000.0, 1_536_000.0) as u32;
             let mut cursor = 0usize;
             let mut new_end: Option<i64> = None;
             let mut chunk_in = Vec::new();
@@ -1488,7 +1528,8 @@ impl AudioControl {
                 };
                 let kept_frames = avail_frames.saturating_sub(skip);
                 if kept_frames > 0 {
-                    let rel_start_old = start.saturating_add(skip as i64).saturating_sub(old_played);
+                    let rel_start_old =
+                        start.saturating_add(skip as i64).saturating_sub(old_played);
                     let rel_start_new = (rel_start_old as f64 * ratio).round() as i64;
                     let base = cursor + skip * ch;
                     chunk_in.clear();

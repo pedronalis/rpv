@@ -639,15 +639,9 @@ pub(super) fn settings(
                             measure,
                         )
                     }
-                    Block::Update => update_row(
-                        p,
-                        &mut rows,
-                        state,
-                        data,
-                        &cfg,
-                        (*x, *width, y),
-                        measure,
-                    ),
+                    Block::Update => {
+                        update_row(p, &mut rows, state, data, &cfg, (*x, *width, y), measure)
+                    }
                 };
             }
         }
@@ -821,7 +815,7 @@ fn update_row(
             Some(Action::UpdateApply),
         ),
         UpdateUi::Downloading(v, Some(pct)) => (
-            Msg::UpdateDownloading.fill(lang, &format!("{v} · {pct}%")),
+            Msg::UpdateDownloading.fill(lang, format!("{v} · {pct}%")),
             0.0,
             Some(DIM),
             None,
@@ -832,7 +826,12 @@ fn update_row(
             Some(DIM),
             None,
         ),
-        UpdateUi::Installing(_) => (Msg::UpdateInstalling.text(lang).to_owned(), 0.0, Some(DIM), None),
+        UpdateUi::Installing(_) => (
+            Msg::UpdateInstalling.text(lang).to_owned(),
+            0.0,
+            Some(DIM),
+            None,
+        ),
         UpdateUi::Failed(kind) => (
             format!(
                 "{} · {}",
@@ -843,7 +842,12 @@ fn update_row(
             Some(1.0),
             Some(Action::UpdateApply),
         ),
-        UpdateUi::Checking => (Msg::UpdateChecking.text(lang).to_owned(), 0.0, Some(DIM), None),
+        UpdateUi::Checking => (
+            Msg::UpdateChecking.text(lang).to_owned(),
+            0.0,
+            Some(DIM),
+            None,
+        ),
         UpdateUi::UpToDate => (
             Msg::UpdateUpToDate.text(lang).to_owned(),
             0.0,
@@ -1230,7 +1234,12 @@ pub(super) fn tracks_one(
     } else {
         0.0
     };
-    let mut rows = Rows::new_scrolled(p, list_top, list_bottom, state.scroll.clamp(0.0, max_scroll));
+    let mut rows = Rows::new_scrolled(
+        p,
+        list_top,
+        list_bottom,
+        state.scroll.clamp(0.0, max_scroll),
+    );
     let mut y = list_top;
     for item in items {
         let height = entry(item);

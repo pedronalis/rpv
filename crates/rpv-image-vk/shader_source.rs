@@ -263,7 +263,10 @@ pub fn with_guided_chroma(source: &str, guided: bool) -> String {
         .replace("params[837u]==0u", if guided { "false" } else { "true" });
     if guided {
         source
-            .replace("{wide_preload_uv(gid.xy,local);}", "{guided_preload_uv(gid.xy,local);}")
+            .replace(
+                "{wide_preload_uv(gid.xy,local);}",
+                "{guided_preload_uv(gid.xy,local);}",
+            )
             .replace(
                 "fn guided_tiled()->bool {return false;}",
                 "fn guided_tiled()->bool {return true;}",
@@ -485,41 +488,101 @@ fn built_shaders() -> Vec<Vec<u8>> {
         include_bytes!(concat!(env!("OUT_DIR"), "/production32.spv.z")).as_slice(),
         include_bytes!(concat!(env!("OUT_DIR"), "/production8.spv.z")).as_slice(),
         include_bytes!(concat!(env!("OUT_DIR"), "/production16.spv.z")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-plain-1.spv.z")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-guided-1.spv.z")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-plain-4.spv.z")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-guided-4.spv.z")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-plain-5.spv.z")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-guided-5.spv.z")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-plain-6.spv.z")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-guided-6.spv.z")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-plain-8.spv.z")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-guided-8.spv.z")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-plain-13.spv.z")).as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-convert-plain-1.spv.z"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-convert-guided-1.spv.z"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-convert-plain-4.spv.z"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-convert-guided-4.spv.z"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-convert-plain-5.spv.z"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-convert-guided-5.spv.z"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-convert-plain-6.spv.z"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-convert-guided-6.spv.z"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-convert-plain-8.spv.z"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-convert-guided-8.spv.z"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-convert-plain-13.spv.z"
+        ))
+        .as_slice(),
         include_bytes!(concat!(
             env!("OUT_DIR"),
             "/production-convert-guided-13.spv.z"
         ))
         .as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-plain-14.spv.z")).as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-convert-plain-14.spv.z"
+        ))
+        .as_slice(),
         include_bytes!(concat!(
             env!("OUT_DIR"),
             "/production-convert-guided-14.spv.z"
         ))
         .as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-plain-15.spv.z")).as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-convert-plain-15.spv.z"
+        ))
+        .as_slice(),
         include_bytes!(concat!(
             env!("OUT_DIR"),
             "/production-convert-guided-15.spv.z"
         ))
         .as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-plain-16.spv.z")).as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-convert-plain-16.spv.z"
+        ))
+        .as_slice(),
         include_bytes!(concat!(
             env!("OUT_DIR"),
             "/production-convert-guided-16.spv.z"
         ))
         .as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-plain-18.spv.z")).as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-convert-plain-18.spv.z"
+        ))
+        .as_slice(),
         include_bytes!(concat!(
             env!("OUT_DIR"),
             "/production-convert-guided-18.spv.z"
@@ -1023,8 +1086,11 @@ mod tests {
             );
         }
         for bytes in [
-            include_bytes!(concat!(env!("OUT_DIR"), "/production-convert-plain-16.spv.z"))
-                .as_slice(),
+            include_bytes!(concat!(
+                env!("OUT_DIR"),
+                "/production-convert-plain-16.spv.z"
+            ))
+            .as_slice(),
             include_bytes!(concat!(
                 env!("OUT_DIR"),
                 "/production-convert-guided-16.spv.z"

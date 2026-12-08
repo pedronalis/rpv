@@ -115,8 +115,7 @@ pub fn dering(
             };
             let t = if d < 0.0 { dark } else { light } * scale;
             let f = ((2.0 * t - d.abs()) / t).clamp(0.0, 1.0);
-            out[(y as u32 * width + x as u32) as usize] =
-                (centre + ring_w * d * f).clamp(0.0, max);
+            out[(y as u32 * width + x as u32) as usize] = (centre + ring_w * d * f).clamp(0.0, max);
         }
     }
     Ok(out)

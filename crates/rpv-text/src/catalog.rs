@@ -182,7 +182,9 @@ fn weight_instances(font: &FontRef, base: &Face) -> Vec<Face> {
         if !others_default || weight == default || i > usize::from(u16::MAX) {
             continue;
         }
-        let Some(subfamily) = localized_names(font, instance.subfamily_name_id()).into_iter().next()
+        let Some(subfamily) = localized_names(font, instance.subfamily_name_id())
+            .into_iter()
+            .next()
         else {
             continue;
         };
@@ -471,19 +473,11 @@ const FONTCONFIG_ALIASES: &[(&str, &[&str])] = &[
     ),
     (
         "malgun gothic",
-        &[
-            "Malgun Gothic",
-            "Noto Sans CJK KR",
-            "Source Han Sans KR",
-        ],
+        &["Malgun Gothic", "Noto Sans CJK KR", "Source Han Sans KR"],
     ),
     (
         "맑은 고딕",
-        &[
-            "Malgun Gothic",
-            "Noto Sans CJK KR",
-            "Source Han Sans KR",
-        ],
+        &["Malgun Gothic", "Noto Sans CJK KR", "Source Han Sans KR"],
     ),
     // fc-match monospace -> JetBrainsMonoNerdFontMono-Regular.ttf. fontconfig reports its
     // typographic family (ID 16, "JetBrainsMono Nerd Font Mono"), but the catalog matches the
@@ -948,7 +942,7 @@ fn tables(file: &mut File, len: u64) -> Option<Vec<Vec<u8>>> {
         )?;
         let mut kept = Vec::new();
         let mut last: Option<&[u8]> = None;
-        for record in records.chunks_exact(16) {
+        for record in records.as_chunks::<16>().0 {
             let tag = &record[..4];
             if last.is_some_and(|last| last >= tag) {
                 return None;
@@ -1211,8 +1205,10 @@ fn decode_utf16_reg_string(bytes: &[u8]) -> Option<String> {
         return None;
     }
     let units: Vec<u16> = bytes
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| u16::from_le_bytes(c))
         .take_while(|&u| u != 0)
         .collect();
     let s = String::from_utf16_lossy(&units);
@@ -1319,7 +1315,9 @@ fn windows_registry_fonts(fonts: &FilePath) -> Vec<PathBuf> {
             if status != ERROR_SUCCESS || !matches!(ty, REG_SZ | REG_EXPAND_SZ) {
                 continue;
             }
-            let Some(value) = decode_utf16_reg_string(&data_buf[..(data_len as usize).min(data_buf.len())]) else {
+            let Some(value) =
+                decode_utf16_reg_string(&data_buf[..(data_len as usize).min(data_buf.len())])
+            else {
                 continue;
             };
             let path = expand_windows_env(&value);
@@ -1838,9 +1836,13 @@ mod tests {
             loaded: BTreeMap::new(),
             selected: vec![],
         };
-        let jp = catalog.select("NonExistentFamily", 400, false, '漢').unwrap();
+        let jp = catalog
+            .select("NonExistentFamily", 400, false, '漢')
+            .unwrap();
         assert_eq!(jp.full_name, "Noto Sans CJK JP");
-        let kr = catalog.select("NonExistentFamily", 400, false, '한').unwrap();
+        let kr = catalog
+            .select("NonExistentFamily", 400, false, '한')
+            .unwrap();
         assert_eq!(kr.full_name, "Noto Sans CJK KR");
         assert!(family_candidates("MS Gothic").contains(&"Noto Sans CJK JP"));
         assert!(family_candidates("Consolas").contains(&"Liberation Mono"));

@@ -10,8 +10,7 @@
 //! and dither to 8 bits. Source-resolution stages run on the whole frame; scaling, tone and
 //! dither are evaluated only for the crop rectangle. Output: raw rgb24, 8 bits.
 use rpv_image::{
-    ChromaLocation, Filter, OutputTransfer, Target, ToneMap, color,
-    descale, edi,
+    ChromaLocation, Filter, OutputTransfer, Target, ToneMap, color, descale, edi,
     filter::{self, Domain, EwaLanczosSharp, Polar},
     master, metadata, noise,
     restore::{self, clean_qp::clean_qp, grain, level},
@@ -104,10 +103,10 @@ const KNOWN: &[&str] = &[
     "image-scaler",
     "image-clean-qp",
     // Vote-only inputs the player gets from the file instead of the command line.
-    "quantizer", // h264:<slice qp> | hevc:<slice qp>
+    "quantizer",      // h264:<slice qp> | hevc:<slice qp>
     "quantizer-step", // h264|hevc|av1|vp9:<step>, as the player's reader reports it; wins over quantizer
     "strength",       // 0..1, replaces the strength computed from the quantizer
-    "master",    // yes | no | auto (measured on this frame)
+    "master",         // yes | no | auto (measured on this frame)
     // Sibling stages: accepted only switched off until their slice is merged.
     "image-descale",
     "image-deband-detail",
@@ -129,7 +128,12 @@ fn load(a: &Args) -> Result<Planes, Fail> {
     let bytes = std::fs::read(&a.frame)?;
     let per = if a.depth == 8 { 1 } else { 2 };
     if bytes.len() != counts.iter().sum::<usize>() * per {
-        return Err(format!("frame has {} bytes, expected {}", bytes.len(), counts.iter().sum::<usize>() * per).into());
+        return Err(format!(
+            "frame has {} bytes, expected {}",
+            bytes.len(),
+            counts.iter().sum::<usize>() * per
+        )
+        .into());
     }
     let mut at = 0;
     let mut plane = |n: usize| -> Vec<f64> {
@@ -138,7 +142,10 @@ fn load(a: &Args) -> Result<Planes, Fail> {
                 if per == 1 {
                     f64::from(bytes[at + i])
                 } else {
-                    f64::from(u16::from_le_bytes([bytes[at + 2 * i], bytes[at + 2 * i + 1]]))
+                    f64::from(u16::from_le_bytes([
+                        bytes[at + 2 * i],
+                        bytes[at + 2 * i + 1],
+                    ]))
                 }
             })
             .collect();
@@ -165,14 +172,20 @@ fn read_map(path: &str) -> Result<([u32; 2], u32, Vec<f64>), Fail> {
         return Err("qp map: wrong size".into());
     }
     let qp = (0..(cols * rows) as usize)
-        .map(|i| f64::from(f32::from_le_bytes(b[16 + 4 * i..20 + 4 * i].try_into().unwrap())))
+        .map(|i| {
+            f64::from(f32::from_le_bytes(
+                b[16 + 4 * i..20 + 4 * i].try_into().unwrap(),
+            ))
+        })
         .collect();
     Ok(([cols, rows], block, qp))
 }
 
 fn quantizer(set: &BTreeMap<String, String>) -> Result<Option<level::Quantizer>, Fail> {
     if let Some(v) = set.get("quantizer-step") {
-        let (codec, step) = v.split_once(':').ok_or("quantizer-step=<h264|hevc|av1|vp9>:<step>")?;
+        let (codec, step) = v
+            .split_once(':')
+            .ok_or("quantizer-step=<h264|hevc|av1|vp9>:<step>")?;
         let codec = match codec {
             "h264" => level::Codec::H264,
             "hevc" => level::Codec::Hevc,
@@ -209,7 +222,14 @@ fn run() -> Result<(), Fail> {
     let [w, h] = a.size;
     let [dw, dh] = a.out;
     let [cx, cy, cwid, chei] = a.crop;
-    if !matches!(a.depth, 8 | 10) || w < 2 || h < 2 || cwid == 0 || chei == 0 || cx + cwid > dw || cy + chei > dh {
+    if !matches!(a.depth, 8 | 10)
+        || w < 2
+        || h < 2
+        || cwid == 0
+        || chei == 0
+        || cx + cwid > dw
+        || cy + chei > dh
+    {
         return Err("size, depth or crop out of range".into());
     }
     // image-quality gates every other key, as in the player.
@@ -232,7 +252,13 @@ fn run() -> Result<(), Fail> {
                 "edi" => true,
                 _ => return Err("image-descale path must be polar or edi".into()),
             };
-            Some((descale::Native { height: height.parse()?, kernel }, edi))
+            Some((
+                descale::Native {
+                    height: height.parse()?,
+                    kernel,
+                },
+                edi,
+            ))
         }
     };
     let deband_detail = flag(set, "image-deband-detail")?;
@@ -255,7 +281,10 @@ fn run() -> Result<(), Fail> {
         return Err(format!("image-scaler={scaler}").into());
     }
     if descale_spec.is_some() && (recon != "joint" || scaler != "polar") {
-        return Err("image-descale is not combined with image-chroma-recon or image-scaler in the vote".into());
+        return Err(
+            "image-descale is not combined with image-chroma-recon or image-scaler in the vote"
+                .into(),
+        );
     }
     if flag(set, "image-grain")? {
         eprintln!("note: image-grain left out (it needs the scan's measured grain model)");
@@ -297,7 +326,10 @@ fn run() -> Result<(), Fail> {
         let strengths: Vec<f64> = steps
             .iter()
             .map(|&step| {
-                let q = level::Quantizer { codec: level::Codec::H264, step };
+                let q = level::Quantizer {
+                    codec: level::Codec::H264,
+                    step,
+                };
                 (level::force(Some(q)) * 8.0).round() / 8.0
             })
             .collect();
@@ -395,8 +427,20 @@ fn run() -> Result<(), Fail> {
         )
     } else if recon == "krig" {
         (
-            Some(restore::recon::chroma_krig(&u, &y, [w, h], location, depth)?),
-            Some(restore::recon::chroma_krig(&v, &y, [w, h], location, depth)?),
+            Some(restore::recon::chroma_krig(
+                &u,
+                &y,
+                [w, h],
+                location,
+                depth,
+            )?),
+            Some(restore::recon::chroma_krig(
+                &v,
+                &y,
+                [w, h],
+                location,
+                depth,
+            )?),
         )
     } else if guided {
         (
@@ -454,7 +498,12 @@ fn run() -> Result<(), Fail> {
     let mut edge_luma: Option<Vec<f64>> = None;
     if edge {
         let eight: Vec<f64> = y.iter().map(|v| v / scale8).collect();
-        edge_luma = Some(edi::edi_2x(&eight, w, h)?.into_iter().map(|v| v * scale8).collect());
+        edge_luma = Some(
+            edi::edi_2x(&eight, w, h)?
+                .into_iter()
+                .map(|v| v * scale8)
+                .collect(),
+        );
     }
     for sy in r0..=r1 {
         for sx in 0..vw {
@@ -466,10 +515,7 @@ fn run() -> Result<(), Fail> {
                     if guided {
                         restore::chroma_guided_at(p, &y, [w, h], location, depth, pos, luma)
                     } else {
-                        let center = [
-                            (pos[0] - siting[0]) * 0.5,
-                            (pos[1] - siting[1]) * 0.5,
-                        ];
+                        let center = [(pos[0] - siting[0]) * 0.5, (pos[1] - siting[1]) * 0.5];
                         polar.sample(p, [cw, ch], center, 1.0)
                     }
                 };
@@ -521,7 +567,12 @@ fn run() -> Result<(), Fail> {
                 let mut px = [0.0; 3];
                 for c in 0..3 {
                     px[c] = if scaler == "ewa-lanczossharp" {
-                        ewa.sample(&planes[c], [vw, rows as u32], center, filter::EWA_LANCZOS_ANTIRING)?
+                        ewa.sample(
+                            &planes[c],
+                            [vw, rows as u32],
+                            center,
+                            filter::EWA_LANCZOS_ANTIRING,
+                        )?
                     } else {
                         polar.sample(&planes[c], [vw, rows as u32], center, 1.0)?
                     };
@@ -539,7 +590,11 @@ fn run() -> Result<(), Fail> {
                 Filter::PolarCubic.separable()
             }
         };
-        let antiring = if scaler == "lanczos3" && polar_scale { 0.6 } else { 1.0 };
+        let antiring = if scaler == "lanczos3" && polar_scale {
+            0.6
+        } else {
+            1.0
+        };
         let wx = filter::weights(pick(dw < vw), vw, dw, 0.0)?;
         let wy = filter::weights(pick(dh < vh), vh, dh, 0.0)?;
         // Horizontal pass on the needed rows, then the vertical pass per output column.
@@ -572,7 +627,6 @@ fn run() -> Result<(), Fail> {
         }
         scaled.extend(columns.into_iter().map(back));
     }
-
 
     // Descale mix, in linear RGB after scaling and before the tone map (the colour path scales
     // RGB, so luma alone is not available at the output size): out = keep * A + (1 - keep) * B,
@@ -613,10 +667,15 @@ fn run() -> Result<(), Fail> {
                 ]
             } else {
                 let c = [(xs - siting[0]) * 0.5, (ys - siting[1]) * 0.5];
-                [polar.sample(&u, [cw, ch], c, 1.0)?, polar.sample(&v, [cw, ch], c, 1.0)?]
+                [
+                    polar.sample(&u, [cw, ch], c, 1.0)?,
+                    polar.sample(&v, [cw, ch], c, 1.0)?,
+                ]
             })
         };
-        let to_linear = |luma: f64, c: [f64; 2]| transform.decode_rgb(transform.ycbcr_to_rgb([luma, c[0], c[1]]));
+        let to_linear = |luma: f64, c: [f64; 2]| {
+            transform.decode_rgb(transform.ycbcr_to_rgb([luma, c[0], c[1]]))
+        };
         let src_x = |ox: u32| (f64::from(ox) + 0.5) * f64::from(w) / f64::from(dw) - 0.5;
         let src_y = |oy: u32| (f64::from(oy) + 0.5) * f64::from(h) / f64::from(dh) - 0.5;
         let mut b: Vec<[f64; 3]> = Vec::with_capacity(scaled.len());
@@ -624,7 +683,8 @@ fn run() -> Result<(), Fail> {
             for oy in cy..cy + chei {
                 for ox in cx..cx + cwid {
                     let nat = [
-                        (f64::from(ox) + 0.5) * span / f64::from(dw) + (f64::from(nw) - span) / 2.0 - 0.5,
+                        (f64::from(ox) + 0.5) * span / f64::from(dw) + (f64::from(nw) - span) / 2.0
+                            - 0.5,
                         (f64::from(oy) + 0.5) * f64::from(nh) / f64::from(dh) - 0.5,
                     ];
                     let luma = polar.sample(&yb, [nw, nh], nat, 1.0)?;
@@ -633,16 +693,28 @@ fn run() -> Result<(), Fail> {
             }
         } else {
             let eight: Vec<f64> = yb.iter().map(|v| v / scale8).collect();
-            let big: Vec<f64> = edi::edi_2x(&eight, nw, nh)?.into_iter().map(|v| v * scale8).collect();
+            let big: Vec<f64> = edi::edi_2x(&eight, nw, nh)?
+                .into_iter()
+                .map(|v| v * scale8)
+                .collect();
             let (gw, gh) = (nw * 2, nh * 2);
             let gspan = span * 2.0;
-            let xcenter = |ox: u32| (f64::from(ox) + 0.5) * gspan / f64::from(dw) + (f64::from(gw) - gspan) / 2.0 - 0.5;
+            let xcenter = |ox: u32| {
+                (f64::from(ox) + 0.5) * gspan / f64::from(dw) + (f64::from(gw) - gspan) / 2.0 - 0.5
+            };
             let ycenter = |oy: u32| (f64::from(oy) + 0.5) * f64::from(gh) / f64::from(dh) - 0.5;
             let (sxr, syr) = (gspan / f64::from(dw), f64::from(gh) / f64::from(dh));
-            let xt: Vec<Vec<(usize, f64)>> = (cx..cx + cwid).map(|ox| lanczos3_taps(gw as usize, xcenter(ox), sxr)).collect();
-            let yt: Vec<Vec<(usize, f64)>> = (cy..cy + chei).map(|oy| lanczos3_taps(gh as usize, ycenter(oy), syr)).collect();
+            let xt: Vec<Vec<(usize, f64)>> = (cx..cx + cwid)
+                .map(|ox| lanczos3_taps(gw as usize, xcenter(ox), sxr))
+                .collect();
+            let yt: Vec<Vec<(usize, f64)>> = (cy..cy + chei)
+                .map(|oy| lanczos3_taps(gh as usize, ycenter(oy), syr))
+                .collect();
             let rows_of = |t: &Vec<Vec<(usize, f64)>>| {
-                (t.iter().flatten().map(|p| p.0).min().unwrap(), t.iter().flatten().map(|p| p.0).max().unwrap())
+                (
+                    t.iter().flatten().map(|p| p.0).min().unwrap(),
+                    t.iter().flatten().map(|p| p.0).max().unwrap(),
+                )
             };
             let (gx0, gx1) = rows_of(&xt);
             let (gy0, gy1) = rows_of(&yt);
@@ -651,7 +723,9 @@ fn run() -> Result<(), Fail> {
             for gy in gy0..=gy1 {
                 let ys = (gy as f64 + 0.5) * f64::from(h) / f64::from(gh) - 0.5;
                 for gx in gx0..=gx1 {
-                    let xs = ((gx as f64 + 0.5) - (f64::from(gw) - gspan) / 2.0) * f64::from(w) / gspan - 0.5;
+                    let xs = ((gx as f64 + 0.5) - (f64::from(gw) - gspan) / 2.0) * f64::from(w)
+                        / gspan
+                        - 0.5;
                     grid.push(to_linear(big[gy * gw as usize + gx], chroma_at(xs, ys)?));
                 }
             }
@@ -688,7 +762,10 @@ fn run() -> Result<(), Fail> {
                 px[c] = k * px[c] + (1.0 - k) * b[i][c];
             }
         }
-        eprintln!("descale: keep<0.5 share={:.6}", below as f64 / scaled.len() as f64);
+        eprintln!(
+            "descale: keep<0.5 share={:.6}",
+            below as f64 / scaled.len() as f64
+        );
     }
 
     // Tone map (identity-like for SDR to SDR), output encoding, dither to 8 bits.
@@ -714,7 +791,11 @@ fn run() -> Result<(), Fail> {
 /// normalised, indices clamped to the plane.
 fn lanczos3_taps(len: usize, center: f64, scale: f64) -> Vec<(usize, f64)> {
     fn sinc(x: f64) -> f64 {
-        if x == 0.0 { 1.0 } else { (std::f64::consts::PI * x).sin() / (std::f64::consts::PI * x) }
+        if x == 0.0 {
+            1.0
+        } else {
+            (std::f64::consts::PI * x).sin() / (std::f64::consts::PI * x)
+        }
     }
     let s = scale.max(1.0);
     let r = 3.0 * s;
@@ -722,7 +803,11 @@ fn lanczos3_taps(len: usize, center: f64, scale: f64) -> Vec<(usize, f64)> {
     let mut total = 0.0;
     for i in (center - r).ceil() as i64..=(center + r).floor() as i64 {
         let x = (i as f64 - center) / s;
-        let wgt = if x.abs() < 3.0 { sinc(x) * sinc(x / 3.0) } else { 0.0 };
+        let wgt = if x.abs() < 3.0 {
+            sinc(x) * sinc(x / 3.0)
+        } else {
+            0.0
+        };
         let idx = i.clamp(0, len as i64 - 1) as usize;
         match taps.iter_mut().find(|t| t.0 == idx) {
             Some(t) => t.1 += wgt,
@@ -736,7 +821,10 @@ fn lanczos3_taps(len: usize, center: f64, scale: f64) -> Vec<(usize, f64)> {
 
 /// Bilinear sample of a `w` x `h` plane at pixel-centre coordinates, clamped at the edges.
 fn bilinear(plane: &[f64], w: u32, h: u32, x: f64, y: f64) -> f64 {
-    let (x, y) = (x.clamp(0.0, f64::from(w - 1)), y.clamp(0.0, f64::from(h - 1)));
+    let (x, y) = (
+        x.clamp(0.0, f64::from(w - 1)),
+        y.clamp(0.0, f64::from(h - 1)),
+    );
     let (x0, y0) = (x.floor() as usize, y.floor() as usize);
     let (x1, y1) = ((x0 + 1).min(w as usize - 1), (y0 + 1).min(h as usize - 1));
     let (fx, fy) = (x - x0 as f64, y - y0 as f64);
@@ -759,7 +847,10 @@ fn high_band(args: &[String]) -> Result<(), Fail> {
     let luma: Vec<f64> = if depth == 8 {
         bytes.iter().map(|&b| f64::from(b)).collect()
     } else {
-        bytes.chunks_exact(2).map(|c| f64::from(u16::from_le_bytes([c[0], c[1]])) / scale).collect()
+        bytes
+            .chunks_exact(2)
+            .map(|c| f64::from(u16::from_le_bytes([c[0], c[1]])) / scale)
+            .collect()
     };
     match master::high_band_db(&luma, w, h)? {
         Some(db) => println!("{db}"),

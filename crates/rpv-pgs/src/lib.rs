@@ -389,13 +389,7 @@ impl Decoder {
                     }
                     // `crop.x`/`crop.y` select the sub-rectangle inside the object bitmap;
                     // `reference.x`/`reference.y` is already the screen destination.
-                    (
-                        reference.x,
-                        reference.y,
-                        crop.width,
-                        crop.height,
-                        cropped,
-                    )
+                    (reference.x, reference.y, crop.width, crop.height, cropped)
                 }
                 _ => (
                     reference.x,

@@ -478,7 +478,8 @@ impl Video {
             probe.observe(&p.data);
         }
         if let Some(cutoff) = self.seek_discard_before
-            && p.pts.is_some_and(|pts| seconds(pts, self.info.time_base) < cutoff)
+            && p.pts
+                .is_some_and(|pts| seconds(pts, self.info.time_base) < cutoff)
             && is_disposable_packet_with_probe(&self.info, p, self.av1_probe.as_ref())
         {
             self.packet_counts.1 += 1;
@@ -875,14 +876,20 @@ mod seek_skip_tests {
         let sps_mix = len4_pack(&[&[0x42, 0x01, 0x01], &[0x00, 0x01, 0xAA]]);
         assert!(!is_disposable_packet(&hevc, &pkt(sps_mix, false)));
         // Truncated length prefix -> must keep
-        assert!(!is_disposable_packet(&hevc, &pkt(vec![0, 0, 0, 10, 0, 1], false)));
+        assert!(!is_disposable_packet(
+            &hevc,
+            &pkt(vec![0, 0, 0, 10, 0, 1], false)
+        ));
 
         // Annex-B HEVC
         let hevc_annexb = stream(Codec::Hevc, Vec::new());
         let annexb_disp = vec![0, 0, 0, 1, 0x0C, 0x01, 0x99]; // type 6 (RADL_N)
         assert!(is_disposable_packet(&hevc_annexb, &pkt(annexb_disp, false)));
         let annexb_sei_only = vec![0, 0, 1, 0x4E, 0x01, 0x05]; // prefix SEI without VCL
-        assert!(!is_disposable_packet(&hevc_annexb, &pkt(annexb_sei_only, false)));
+        assert!(!is_disposable_packet(
+            &hevc_annexb,
+            &pkt(annexb_sei_only, false)
+        ));
     }
 
     #[test]
@@ -915,7 +922,10 @@ mod seek_skip_tests {
         assert!(is_disposable_packet(&vp9, &pkt(vec![0x88], false)));
         assert!(!is_disposable_packet(&vp9, &pkt(vec![0x88], true)));
         // VP9 normal inter frame (show_existing_frame = 0): updates previous/last_frame -> keep
-        assert!(!is_disposable_packet(&vp9, &pkt(vec![0x80, 0x00, 0x00], false)));
+        assert!(!is_disposable_packet(
+            &vp9,
+            &pkt(vec![0x80, 0x00, 0x00], false)
+        ));
 
         // Inspect real AV1 packets from test-data/av1.mkv: keyframes and sequence headers are
         // never disposable, and any disposable inter packets pass the strict OBU check.

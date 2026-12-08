@@ -508,7 +508,9 @@ impl<'a> JsonParser<'a> {
         if is_float || self.bytes[start] == b'-' {
             return Ok(Json::Num(0));
         }
-        Ok(Json::Num(self.src[start..int_end].parse::<u64>().unwrap_or(0)))
+        Ok(Json::Num(
+            self.src[start..int_end].parse::<u64>().unwrap_or(0),
+        ))
     }
     fn parse_str(&mut self) -> Result<String, String> {
         if self.bytes.get(self.pos) != Some(&b'"') {
@@ -914,10 +916,7 @@ struct CheckState {
 
 fn sanitize_etag(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > 256
-        || trimmed.bytes().any(|b| b.is_ascii_control())
-    {
+    if trimmed.is_empty() || trimmed.len() > 256 || trimmed.bytes().any(|b| b.is_ascii_control()) {
         return None;
     }
     Some(trimmed.to_owned())
@@ -1049,7 +1048,10 @@ enum HopOutcome {
 
 enum ConditionalResponse {
     NotModified,
-    Body { bytes: Vec<u8>, etag: Option<String> },
+    Body {
+        bytes: Vec<u8>,
+        etag: Option<String>,
+    },
 }
 
 #[cfg(not(windows))]
@@ -1287,9 +1289,9 @@ fn fetch_hop_curl_strict(
 
     if is_redirect_status(head.status) {
         kill_and_reap(&mut child, cancel);
-        let loc = head
-            .location
-            .ok_or_else(|| UpdateError::http_status(format!("HTTP {} missing Location header", head.status)))?;
+        let loc = head.location.ok_or_else(|| {
+            UpdateError::http_status(format!("HTTP {} missing Location header", head.status))
+        })?;
         return Ok(Some(HopOutcome::Redirect(loc)));
     }
     if head.status == 304 {
@@ -1543,6 +1545,7 @@ fn fetch_hop_wget(
 }
 
 #[cfg(not(windows))]
+#[allow(clippy::too_many_arguments)]
 fn http_fetch_unix(
     url: &str,
     max_bytes: Option<usize>,
@@ -1902,6 +1905,7 @@ mod win_http {
         Done { etag: Option<String> },
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn fetch_into(
         url: &str,
         max_bytes: Option<usize>,
@@ -2065,8 +2069,8 @@ mod win_http {
             if status != 200 {
                 return Err(UpdateError::http_status(format!("HTTP {status}")));
             }
-            let etag = query_string_header(req.0, WINHTTP_QUERY_ETAG)
-                .and_then(|v| sanitize_etag(&v));
+            let etag =
+                query_string_header(req.0, WINHTTP_QUERY_ETAG).and_then(|v| sanitize_etag(&v));
             let mut content_len: u32 = 0;
             let mut cl_size = size_of::<u32>() as u32;
             let mut cl_idx: u32 = 0;
@@ -2253,7 +2257,14 @@ fn http_download_file(
     cancel: &CancelToken,
     on_progress: impl FnMut(Option<u8>),
 ) -> Result<(), UpdateError> {
-    win_http::download_file(url, dest, expected_size, allow_localhost, cancel, on_progress)
+    win_http::download_file(
+        url,
+        dest,
+        expected_size,
+        allow_localhost,
+        cancel,
+        on_progress,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -2337,8 +2348,7 @@ pub fn is_inno_install() -> bool {
     const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as isize;
     const HKEY_LOCAL_MACHINE: isize = 0x8000_0002u32 as isize;
     const RRF_RT_REG_SZ: u32 = 0x0000_0002;
-    const SUBKEY: &str =
-        r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{6B0F2D4E-9A57-4C1B-8E3A-52D7C1A0F7E1}_is1";
+    const SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{6B0F2D4E-9A57-4C1B-8E3A-52D7C1A0F7E1}_is1";
 
     #[link(name = "advapi32")]
     unsafe extern "system" {
@@ -2566,8 +2576,12 @@ fn download_and_apply_inner(
     )?;
     let sums_text = verify_signed_checksums(&pubkey, &sums_bytes, &sig_bytes)
         .map_err(UpdateError::signature)?;
-    let expected_sha = parse_sha256sums(&sums_text, &release.asset_name)
-        .ok_or_else(|| UpdateError::checksum(format!("SHA256SUMS missing entry for {}", release.asset_name)))?;
+    let expected_sha = parse_sha256sums(&sums_text, &release.asset_name).ok_or_else(|| {
+        UpdateError::checksum(format!(
+            "SHA256SUMS missing entry for {}",
+            release.asset_name
+        ))
+    })?;
 
     #[cfg(not(windows))]
     {
@@ -2767,7 +2781,11 @@ impl Updater {
                         save_check_state(now_secs, None, None);
                     }
                     Err(e) if e.kind != UpdateErrorKind::Cancelled => {
-                        save_check_state(now_secs, if_none_match, state.up_to_date_version.as_deref());
+                        save_check_state(
+                            now_secs,
+                            if_none_match,
+                            state.up_to_date_version.as_deref(),
+                        );
                     }
                     Err(_) => {}
                 }
@@ -3244,9 +3262,17 @@ mod tests {
         assert_eq!(ok.get("s").and_then(Json::as_str), Some("😀"));
 
         // High surrogate followed by non-low escape must error (never underflow).
-        assert!(JsonParser::new(r#"{"s":"\uD83D\u0041"}"#).parse_value(0).is_err());
+        assert!(
+            JsonParser::new(r#"{"s":"\uD83D\u0041"}"#)
+                .parse_value(0)
+                .is_err()
+        );
         // High surrogate without following \u escape must error.
-        assert!(JsonParser::new(r#"{"s":"\uD83Dabc"}"#).parse_value(0).is_err());
+        assert!(
+            JsonParser::new(r#"{"s":"\uD83Dabc"}"#)
+                .parse_value(0)
+                .is_err()
+        );
         // Lone low surrogate must error.
         assert!(JsonParser::new(r#"{"s":"\uDC00"}"#).parse_value(0).is_err());
         // Unescaped control character must error.
@@ -3257,7 +3283,10 @@ mod tests {
         let big_json = format!(r#"{{"body":"{big_payload}"}}"#);
         let t0 = std::time::Instant::now();
         let parsed = JsonParser::new(&big_json).parse_value(0).unwrap();
-        assert_eq!(parsed.get("body").and_then(Json::as_str), Some(big_payload.as_str()));
+        assert_eq!(
+            parsed.get("body").and_then(Json::as_str),
+            Some(big_payload.as_str())
+        );
         assert!(
             t0.elapsed() < Duration::from_secs(2),
             "linear JSON string parse took {:?}",

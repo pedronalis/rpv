@@ -68,20 +68,20 @@ pub fn default_channel_mask(channels: u16) -> u64 {
 /// ITU-R BS.775 + height-channel stereo downmix weights for one `WAVE_FORMAT_EXTENSIBLE` bit.
 fn stereo_weights(bit: u32) -> (f32, f32) {
     match bit {
-        0 | 6 => (1.0, 0.0),          // FL, FLC
-        1 | 7 => (0.0, 1.0),          // FR, FRC
-        2 => (SQRT_HALF, SQRT_HALF),  // FC
-        3 => (0.0, 0.0),              // LFE (dropped in stereo/mono)
-        4 | 9 => (SQRT_HALF, 0.0),    // BL, SL
-        5 | 10 => (0.0, SQRT_HALF),   // BR, SR
-        8 => (0.5, 0.5),              // BC
-        11 => (0.5, 0.5),             // TC
-        12 => (SQRT_HALF, 0.0),       // TFL
-        13 => (0.5, 0.5),             // TFC
-        14 => (0.0, SQRT_HALF),       // TFR
-        15 => (0.5, 0.0),             // TBL
-        16 => (0.5, 0.5),             // TBC
-        17 => (0.0, 0.5),             // TBR
+        0 | 6 => (1.0, 0.0),         // FL, FLC
+        1 | 7 => (0.0, 1.0),         // FR, FRC
+        2 => (SQRT_HALF, SQRT_HALF), // FC
+        3 => (0.0, 0.0),             // LFE (dropped in stereo/mono)
+        4 | 9 => (SQRT_HALF, 0.0),   // BL, SL
+        5 | 10 => (0.0, SQRT_HALF),  // BR, SR
+        8 => (0.5, 0.5),             // BC
+        11 => (0.5, 0.5),            // TC
+        12 => (SQRT_HALF, 0.0),      // TFL
+        13 => (0.5, 0.5),            // TFC
+        14 => (0.0, SQRT_HALF),      // TFR
+        15 => (0.5, 0.0),            // TBL
+        16 => (0.5, 0.5),            // TBC
+        17 => (0.0, 0.5),            // TBR
         _ => (0.0, 0.0),
     }
 }
@@ -218,11 +218,19 @@ impl Remix {
                         9 if has_side_slots => add(&mut matrix, in_channels, 6, col, 1.0),
                         10 if has_side_slots => add(&mut matrix, in_channels, 7, col, 1.0),
                         9 if has_back_slots => {
-                            let w = if in_mask & (1 << 4) != 0 { SQRT_HALF } else { 1.0 };
+                            let w = if in_mask & (1 << 4) != 0 {
+                                SQRT_HALF
+                            } else {
+                                1.0
+                            };
                             add(&mut matrix, in_channels, 4, col, w);
                         }
                         10 if has_back_slots => {
-                            let w = if in_mask & (1 << 5) != 0 { SQRT_HALF } else { 1.0 };
+                            let w = if in_mask & (1 << 5) != 0 {
+                                SQRT_HALF
+                            } else {
+                                1.0
+                            };
                             add(&mut matrix, in_channels, 5, col, w);
                         }
                         other => {
@@ -425,7 +433,10 @@ mod tests {
                 out[0] <= 1.0 + 1e-6 && out[1] <= 1.0 + 1e-6,
                 "mask 0x{mask:x} clipped: {out:?}"
             );
-            assert!(out[0] > 0.9 && out[1] > 0.9, "mask 0x{mask:x} too quiet: {out:?}");
+            assert!(
+                out[0] > 0.9 && out[1] > 0.9,
+                "mask 0x{mask:x} too quiet: {out:?}"
+            );
         }
     }
 

@@ -701,11 +701,7 @@ impl Job {
         )?;
         let rows = frame.height_mbs;
         let qp_bd = 6 * i32::from(sps.depth_luma.saturating_sub(8));
-        let qps: Vec<i32> = frame
-            .mb
-            .iter()
-            .map(|mb| i32::from(mb.qp) - qp_bd)
-            .collect();
+        let qps: Vec<i32> = frame.mb.iter().map(|mb| i32::from(mb.qp) - qp_bd).collect();
         if let Some(map) = rpv_core::BlockQpMap::from_h26x_qps(
             rpv_core::video_metadata::CleanupCodec::H264,
             frame.width_mbs as u32,

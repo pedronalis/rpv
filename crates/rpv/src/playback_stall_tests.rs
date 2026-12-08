@@ -968,8 +968,14 @@ fn a_track_change_returns_at_once_keeps_the_picture_and_lands_where_it_was() {
             "the subtitle change waited {:?}",
             started.elapsed()
         );
-        assert_ne!(media.subtitle_index, subtitle, "the new track is not named at once");
-        assert!(media.subtitle_cues().is_empty(), "the old track's lines stayed");
+        assert_ne!(
+            media.subtitle_index, subtitle,
+            "the new track is not named at once"
+        );
+        assert!(
+            media.subtitle_cues().is_empty(),
+            "the old track's lines stayed"
+        );
         let chosen = media.subtitle_index;
         let jumps = land(&mut media);
         let kinds: Vec<_> = jumps.iter().map(|j| j.0).collect();
@@ -1012,7 +1018,10 @@ fn a_track_that_is_not_in_the_file_is_refused_before_anything_changes() {
     assert!(media.select_audio(u32::MAX).is_err());
     assert!(media.select_subtitle(Some(u32::MAX)).is_err());
     assert_eq!((media.audio_index, media.subtitle_index), tracks);
-    assert!(media.sidecar_shown, "a refused track hid the file beside the video");
+    assert!(
+        media.sidecar_shown,
+        "a refused track hid the file beside the video"
+    );
     assert_eq!(media.seeking(), None);
 }
 

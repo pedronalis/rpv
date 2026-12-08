@@ -446,7 +446,15 @@ impl Rife {
         source: (vk::Buffer, u64),
         budget: u64,
     ) -> Result<Rife> {
-        Self::new_with_hold(owner, manifest, manifest_sha256, size, source, budget, rife_hold())
+        Self::new_with_hold(
+            owner,
+            manifest,
+            manifest_sha256,
+            size,
+            source,
+            budget,
+            rife_hold(),
+        )
     }
 
     /// [`Rife::new_with_budget`] with the hold pass on or off whatever [`rife_hold`] says.
@@ -472,7 +480,10 @@ impl Rife {
             // Checked before opening: a FIFO would block, a huge file would be read whole before its hash fails.
             let m = std::fs::metadata(p).map_err(e)?;
             if !m.is_file() || m.len() > MAX_FILE {
-                return Err(inv(format!("{}: not a regular file of at most 64 MiB", p.display())));
+                return Err(inv(format!(
+                    "{}: not a regular file of at most 64 MiB",
+                    p.display()
+                )));
             }
             std::fs::read(p).map_err(e)
         };
@@ -591,7 +602,8 @@ impl Rife {
             let bytes = unsafe {
                 std::slice::from_raw_parts(p.params.as_ptr().cast::<u8>(), p.params.len() * 4)
             };
-            r.buffers[PRM + i].1 = crate::exec::upload_initial(&*owner, r.buffers[PRM + i].0, bytes)?;
+            r.buffers[PRM + i].1 =
+                crate::exec::upload_initial(&*owner, r.buffers[PRM + i].0, bytes)?;
         }
         for i in [FIT, HOLD] {
             r.buffers[i].1 = allocate_for(&*owner, r.buffers[i].0, &local)?;
@@ -670,9 +682,7 @@ impl Rife {
                     let outputs = |n: usize| (0..n).map(|j| (4 + j as u32, r.blocks[j].output().0));
                     match pass {
                         0 => of = vec![(11, source.0), (10, b(RGB + k)), (9, r.head.input().0)],
-                        6 => of.extend(
-                            outputs(5).chain([(2, b(FIT)), (3, b(HOLD)), (10, b(OUT))]),
-                        ),
+                        6 => of.extend(outputs(5).chain([(2, b(FIT)), (3, b(HOLD)), (10, b(OUT))])),
                         7 => of.extend(outputs(5).chain([(10, b(FIT))])),
                         8 => of = vec![(2, b(FIT)), (10, b(HOLD))],
                         _ => {
@@ -971,7 +981,8 @@ impl Rife {
                     );
                 }
                 for i in at..end {
-                    self.cache.recorded(self.steps[i], i + 1 == self.steps.len());
+                    self.cache
+                        .recorded(self.steps[i], i + 1 == self.steps.len());
                 }
                 at = end;
             }

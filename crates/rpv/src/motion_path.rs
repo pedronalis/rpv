@@ -436,9 +436,9 @@ impl CameraPath {
             for (i, m) in sw.iter_mut().enumerate() {
                 *m += w * d.powi(i as i32);
             }
-            for k in 0..2 {
-                for i in 0..3 {
-                    sy[k][i] += w * d.powi(i as i32) * pos[k];
+            for (row, &coord) in sy.iter_mut().zip(pos) {
+                for (i, slot) in row.iter_mut().enumerate() {
+                    *slot += w * d.powi(i as i32) * coord;
                 }
             }
         }

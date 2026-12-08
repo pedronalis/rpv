@@ -377,6 +377,7 @@ struct App {
     ui_file: Option<UiFile>,
     /// Throttled info-panel snapshot (`4 Hz` during steady playback) to avoid rebuilding the
     /// overlay key and re-packing strings at 165 Hz.
+    #[allow(clippy::type_complexity)]
     info_panel: Option<(
         std::time::Instant,
         (
@@ -404,6 +405,7 @@ struct App {
     /// The fonts a look can take, the episode's first; read on a background thread when the font list opens.
     font_families: Option<Vec<String>>,
     font_scan: Option<std::sync::mpsc::Receiver<Vec<String>>>,
+    #[allow(clippy::type_complexity)]
     hover_scan: Option<(
         u64,
         std::sync::mpsc::Receiver<(u64, Option<std::path::PathBuf>)>,
@@ -708,8 +710,7 @@ impl TrackCache {
         } else {
             track(key.shown_subtitle)
         };
-        self.tracks_text =
-            rpv::ui::data::tracks_text(track(key.audio_index), subtitle, key.lang);
+        self.tracks_text = rpv::ui::data::tracks_text(track(key.audio_index), subtitle, key.lang);
         self.audio = rpv::ui::data::track_items(
             streams,
             rpv_core::StreamKind::Audio,
@@ -1000,7 +1001,10 @@ fn window_is_maximized(w: &Window) -> bool {
     }
     #[cfg(not(windows))]
     {
-        let Some(mon) = w.current_monitor().or_else(|| w.available_monitors().next()) else {
+        let Some(mon) = w
+            .current_monitor()
+            .or_else(|| w.available_monitors().next())
+        else {
             return true;
         };
         let inner = w.inner_size();
@@ -1167,7 +1171,9 @@ impl App {
     }
     fn is_minimized(&self) -> bool {
         self.window.as_ref().is_some_and(|w| {
-            w.is_minimized() == Some(true) || w.inner_size().width == 0 || w.inner_size().height == 0
+            w.is_minimized() == Some(true)
+                || w.inner_size().width == 0
+                || w.inner_size().height == 0
         })
     }
     /// A left click at `(x, y)`: returns whether an interface target handled it.
@@ -1700,10 +1706,9 @@ impl App {
         let Some(p) = &mut self.playback else {
             return;
         };
-        let current_pts = p
-            .current
-            .as_ref()
-            .map_or(p.audio.clock(), |f| rpv::playback::seconds(f.pts(), p.time_base));
+        let current_pts = p.current.as_ref().map_or(p.audio.clock(), |f| {
+            rpv::playback::seconds(f.pts(), p.time_base)
+        });
         if dir > 0 {
             if let Some(next_pts) = p.next_pts() {
                 if let Err(e) = p.advance(next_pts + 0.0005) {
@@ -2507,9 +2512,7 @@ impl App {
         if !typing {
             self.ui.name_edit = None;
         }
-        if self.ui.panel != rpv::ui::Panel::Settings
-            || self.ui.looks != rpv::ui::LooksPage::Fonts
-        {
+        if self.ui.panel != rpv::ui::Panel::Settings || self.ui.looks != rpv::ui::LooksPage::Fonts {
             self.ui.font_query.clear();
             self.ui.font_preedit.clear();
             self.font_drag = None;
@@ -2900,12 +2903,7 @@ impl App {
                     self.paused = true;
                     media.audio.pause(true);
                 }
-                gpu.stamp(
-                    source_pts_us,
-                    target,
-                    (audio_at * 1e9) as i64,
-                    held,
-                );
+                gpu.stamp(source_pts_us, target, (audio_at * 1e9) as i64, held);
                 if self.last_picture != Some(source.identity()) {
                     self.last_picture = Some(source.identity());
                     self.rate
@@ -2931,15 +2929,12 @@ impl App {
                             Some(rpv_core::Codec::Ass | rpv_core::Codec::WebVtt)
                         )))
                 .then_some(look);
-                let proof_text = self
-                    .proof_dump
-                    .as_ref()
-                    .and_then(|p| match (p.stage, p.mode) {
-                        (0 | 1, _) => Some("Prova 2.1 antes".to_string()),
-                        (_, ProofOsdMode::Flip) => Some("Prova 2.1 depois".to_string()),
-                        (_, ProofOsdMode::Clear) => Some(String::new()),
-                        (_, ProofOsdMode::Keep) => Some("Prova 2.1 antes".to_string()),
-                    });
+                let proof_text = self.proof_dump.as_ref().map(|p| match (p.stage, p.mode) {
+                    (0 | 1, _) => "Prova 2.1 antes".to_string(),
+                    (_, ProofOsdMode::Flip) => "Prova 2.1 depois".to_string(),
+                    (_, ProofOsdMode::Clear) => String::new(),
+                    (_, ProofOsdMode::Keep) => "Prova 2.1 antes".to_string(),
+                });
                 let text = if dump_tag.is_some() {
                     String::new()
                 } else if let Some(t) = proof_text {
@@ -2960,10 +2955,7 @@ impl App {
                     .window
                     .as_ref()
                     .is_some_and(|w| w.fullscreen().is_some());
-                let maximized = self
-                    .window
-                    .as_ref()
-                    .is_some_and(window_is_maximized);
+                let maximized = self.window.as_ref().is_some_and(window_is_maximized);
                 let scale_factor = self.window.as_ref().map_or(1.0, |w| w.scale_factor());
                 let update_status = update_ui(self.updater.status());
                 let update_toast_live = update_toast_live(&self.ui, &update_status, now);
@@ -3092,7 +3084,9 @@ impl App {
                         remaining: countdown.remaining(now),
                     });
                     let ui_clock = if self.paused && !self.focused {
-                        *self.paused_clock.get_or_insert_with(rpv::ui::ClockTime::now)
+                        *self
+                            .paused_clock
+                            .get_or_insert_with(rpv::ui::ClockTime::now)
                     } else {
                         self.paused_clock = None;
                         rpv::ui::ClockTime::now()
@@ -3242,7 +3236,8 @@ impl App {
                     [frame.width(), frame.height()],
                     frame.display_shape(),
                 )[3] as u32;
-                let overlay_matches = if let Some(ui) = self.opts.ui_test.filter(|_| fixture.is_none())
+                let overlay_matches = if let Some(ui) =
+                    self.opts.ui_test.filter(|_| fixture.is_none())
                 {
                     if !self
                         .overlay_key
@@ -3549,14 +3544,11 @@ impl App {
                 .window
                 .as_ref()
                 .is_some_and(|w| w.fullscreen().is_some());
-            let maximized = self
-                .window
-                .as_ref()
-                .is_some_and(window_is_maximized);
+            let maximized = self.window.as_ref().is_some_and(window_is_maximized);
             let scale_factor = self.window.as_ref().map_or(1.0, |w| w.scale_factor());
             let now = Instant::now();
-            let home_settings = (self.ui.panel == rpv::ui::Panel::Settings).then(|| {
-                rpv::ui::SettingsView {
+            let home_settings =
+                (self.ui.panel == rpv::ui::Panel::Settings).then(|| rpv::ui::SettingsView {
                     full_refused: false,
                     looks: rpv::sub_style::all(&self.sub_styles, self.settings.sub_size),
                     families: if self.ui.looks == rpv::ui::LooksPage::Fonts {
@@ -3566,8 +3558,7 @@ impl App {
                     },
                     can_copy: false,
                     ..rpv::ui::SettingsView::new(&self.settings, &[], self.ui_lang)
-                }
-            });
+                });
             let interface = home_frame(
                 home,
                 &self.ui,
@@ -3940,7 +3931,9 @@ fn update_ui(status: &rpv::update::Status) -> rpv::ui::UpdateUi {
         Status::Checking => UpdateUi::Checking,
         Status::UpToDate => UpdateUi::UpToDate,
         Status::Available(r) => UpdateUi::Available(r.version.clone()),
-        Status::Downloading { version, percent } => UpdateUi::Downloading(version.clone(), *percent),
+        Status::Downloading { version, percent } => {
+            UpdateUi::Downloading(version.clone(), *percent)
+        }
         Status::Installing { version } => UpdateUi::Installing(version.clone()),
         Status::Failed(kind) => UpdateUi::Failed(*kind),
     }
@@ -4354,8 +4347,7 @@ impl ApplicationHandler for App {
                     self.ui.font_scroll = (frac * max).round();
                 } else if let Some((rect, last_target)) = self.seek_drag {
                     if let Some(d) = self.playback.as_ref().and_then(|p| p.duration()) {
-                        let frac =
-                            ((pos.0 - rect.x as f32) / rect.w.max(1) as f32).clamp(0.0, 1.0);
+                        let frac = ((pos.0 - rect.x as f32) / rect.w.max(1) as f32).clamp(0.0, 1.0);
                         let target = f64::from(frac) * d.as_secs_f64();
                         if (target - last_target).abs() >= 0.05 {
                             self.seek_drag = Some((rect, target));
@@ -4364,8 +4356,7 @@ impl ApplicationHandler for App {
                     }
                 } else if let Some(rect) = self.volume_drag {
                     if let Some(p) = &mut self.playback {
-                        let frac =
-                            ((pos.0 - rect.x as f32) / rect.w.max(1) as f32).clamp(0.0, 1.0);
+                        let frac = ((pos.0 - rect.x as f32) / rect.w.max(1) as f32).clamp(0.0, 1.0);
                         p.audio.set_volume(frac);
                         self.ui.notify(rpv::ui::Notice::Volume, now);
                     }
@@ -4373,7 +4364,8 @@ impl ApplicationHandler for App {
                     let scale = self
                         .window
                         .as_ref()
-                        .map_or(1.0, |w| w.scale_factor().max(1.0)) as f32;
+                        .map_or(1.0, |w| w.scale_factor().max(1.0))
+                        as f32;
                     if (pos.0 - sx).hypot(pos.1 - sy) >= 4.0 * scale {
                         self.pending_drag = None;
                         self.bg_press = None;
@@ -4427,7 +4419,8 @@ impl ApplicationHandler for App {
                     let scale = self
                         .window
                         .as_ref()
-                        .map_or(1.0, |w| w.scale_factor().max(1.0)) as f32;
+                        .map_or(1.0, |w| w.scale_factor().max(1.0))
+                        as f32;
                     if let Some((t0, p0, pre_paused)) = self.last_bg_click
                         && now.duration_since(t0) <= Duration::from_millis(350)
                         && (pos.0 - p0.0).hypot(pos.1 - p0.1) <= 6.0 * scale
@@ -4463,11 +4456,8 @@ impl ApplicationHandler for App {
                         }
                         return;
                     }
-                    let toast_live = update_toast_live(
-                        &self.ui,
-                        &update_ui(self.updater.status()),
-                        now,
-                    );
+                    let toast_live =
+                        update_toast_live(&self.ui, &update_ui(self.updater.status()), now);
                     let handled = if self.ui.visible(now, self.paused)
                         || self.ui.next.is_some()
                         || self.home.is_some()
@@ -4481,7 +4471,11 @@ impl ApplicationHandler for App {
                     if !handled {
                         if self.home.is_none() && self.playback.is_some() {
                             self.bg_press = Some((now, (x, y), self.paused));
-                            if self.window.as_ref().is_some_and(|w| w.fullscreen().is_none()) {
+                            if self
+                                .window
+                                .as_ref()
+                                .is_some_and(|w| w.fullscreen().is_none())
+                            {
                                 self.pending_drag = Some((x, y));
                             }
                         } else if let Some(w) = &self.window
@@ -4509,8 +4503,7 @@ impl ApplicationHandler for App {
                     .gpu
                     .as_ref()
                     .map_or(1440.0, |g| g.extent().height.max(1) as f32);
-                let font_step =
-                    (PANEL_STEP_PX * 3.0 * (screen_h / 1440.0).clamp(0.6, 1.5)).round();
+                let font_step = (PANEL_STEP_PX * 3.0 * (screen_h / 1440.0).clamp(0.6, 1.5)).round();
                 let delta_px = |step: f32| match delta {
                     MouseScrollDelta::LineDelta(_, y) => -y * step,
                     MouseScrollDelta::PixelDelta(p) => -p.y as f32,
@@ -4790,7 +4783,10 @@ impl ApplicationHandler for App {
             }
         }
         // A seek in flight draws its pictures as they arrive, paused or not.
-        let seeking = self.playback.as_ref().is_some_and(|p| p.seeking().is_some());
+        let seeking = self
+            .playback
+            .as_ref()
+            .is_some_and(|p| p.seeking().is_some());
         let woken = std::mem::take(&mut self.woken) || seeking;
         let now = Instant::now();
         let gpu_still = self.gpu.as_ref().is_some_and(|g| g.still);
@@ -4798,8 +4794,7 @@ impl ApplicationHandler for App {
             || self.ui.next.is_some()
             || (self.playback.is_some() && !self.subtitle_ready)
             || self.gpu.as_ref().is_some_and(|g| !g.neural_idle())
-            || (!self.ui.update_dismissed
-                && self.ui.update_toast_until.is_some_and(|t| now < t));
+            || (!self.ui.update_dismissed && self.ui.update_toast_until.is_some_and(|t| now < t));
         if should_sleep_idle(
             self.is_minimized(),
             self.occluded,
@@ -5352,15 +5347,30 @@ mod subtitle_clock_tests {
             Some(SpeedStep(10))
         );
         assert_eq!(
-            key_action_with(Key::Named(NamedKey::Backspace), none, rpv::ui::Panel::None, false),
+            key_action_with(
+                Key::Named(NamedKey::Backspace),
+                none,
+                rpv::ui::Panel::None,
+                false
+            ),
             Some(SpeedReset)
         );
         assert_eq!(
-            key_action_with(Key::Named(NamedKey::PageUp), none, rpv::ui::Panel::None, false),
+            key_action_with(
+                Key::Named(NamedKey::PageUp),
+                none,
+                rpv::ui::Panel::None,
+                false
+            ),
             Some(Chapter(1))
         );
         assert_eq!(
-            key_action_with(Key::Named(NamedKey::PageDown), none, rpv::ui::Panel::None, false),
+            key_action_with(
+                Key::Named(NamedKey::PageDown),
+                none,
+                rpv::ui::Panel::None,
+                false
+            ),
             Some(Chapter(-1))
         );
     }
@@ -5714,7 +5724,10 @@ mod subtitle_clock_tests {
         assert_eq!(resize_direction((10.0, 2.0), size, 1.0), Some(NorthWest));
         assert_eq!(resize_direction((1277.0, 10.0), size, 1.0), Some(NorthEast));
         assert_eq!(resize_direction((2.0, 710.0), size, 1.0), Some(SouthWest));
-        assert_eq!(resize_direction((1270.0, 717.0), size, 1.0), Some(SouthEast));
+        assert_eq!(
+            resize_direction((1270.0, 717.0), size, 1.0),
+            Some(SouthEast)
+        );
         assert_eq!(resize_direction((10.0, 360.0), size, 2.0), Some(West));
         assert_eq!(resize_direction((16.0, 360.0), size, 2.0), None);
         assert_eq!(resize_cursor(None), CursorIcon::Default);

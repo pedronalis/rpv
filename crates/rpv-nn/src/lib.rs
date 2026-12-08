@@ -6,14 +6,14 @@ mod frame;
 mod int8;
 mod pack;
 mod plan;
+mod quant;
 mod rife;
 #[allow(dead_code)] // the generators run in build.rs and the tests
 mod rife_wgsl;
-mod quant;
+mod sample;
 mod sha256;
 #[cfg(test)]
 mod tests;
-mod sample;
 mod variant;
 
 include!(concat!(env!("OUT_DIR"), "/nn-digest.rs"));

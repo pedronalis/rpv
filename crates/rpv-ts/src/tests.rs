@@ -887,7 +887,10 @@ fn pcr_90khz_base_is_not_divided_by_300() {
     assert!(demux.refine(0, 1_800_000) >= mid);
     // 5 packets total, 2-packet span between 900_000 and 1_800_000 (10 s) -> 25 s extrapolated
     // (the old `pcr / 300` bug produced 0.083 s).
-    let dur = demux.duration().expect("duration from 90 kHz PCR").as_secs_f64();
+    let dur = demux
+        .duration()
+        .expect("duration from 90 kHz PCR")
+        .as_secs_f64();
     assert!((dur - 25.0).abs() < 0.05, "expected 25.0s, got {dur}s");
 }
 

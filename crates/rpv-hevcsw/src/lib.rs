@@ -1305,6 +1305,9 @@ mod contracts {
         let mut sps = params.sps.as_ref().clone();
         sps.vui = None;
         let c = color_of(&sps);
-        assert_eq!((c.matrix, c.primaries, c.transfer, c.full_range), (2, 2, 2, false));
+        assert_eq!(
+            (c.matrix, c.primaries, c.transfer, c.full_range),
+            (2, 2, 2, false)
+        );
     }
 }

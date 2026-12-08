@@ -382,13 +382,12 @@ impl VkDecoder {
         }
     }
     pub fn finish(&mut self) -> Result<()> {
-        let result = match &mut self.backend {
+        match &mut self.backend {
             Backend::H264(d) => d.finish(),
             Backend::Hevc(d) => d.finish(),
             Backend::Av1(d) => d.finish(),
             Backend::Vp9(d) => d.finish(),
-        };
-        result
+        }
     }
     pub fn flush(&mut self) {
         match &mut self.backend {

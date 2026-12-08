@@ -279,16 +279,28 @@ mod tests {
         nv12.height = 2;
         nv12.format = PixelFormat::Nv12;
         nv12.planes = vec![
-            Plane { stride: 4, data: vec![1, 2, 3, 4, 5, 6, 7, 8] },
-            Plane { stride: 4, data: vec![10, 20, 30, 40] },
+            Plane {
+                stride: 4,
+                data: vec![1, 2, 3, 4, 5, 6, 7, 8],
+            },
+            Plane {
+                stride: 4,
+                data: vec![10, 20, 30, 40],
+            },
         ];
         let u = Upload::new(&nv12).unwrap();
         assert_eq!(u.depth, 8);
         assert!(!u.top && !u.gbr);
         assert_eq!(u.widths, [4, 2, 2]);
         assert_eq!(u.heights, [2, 1, 1]);
-        assert_eq!(&u.bytes[u.offsets[1] as usize..u.offsets[1] as usize + 2], &[10, 30]);
-        assert_eq!(&u.bytes[u.offsets[2] as usize..u.offsets[2] as usize + 2], &[20, 40]);
+        assert_eq!(
+            &u.bytes[u.offsets[1] as usize..u.offsets[1] as usize + 2],
+            &[10, 30]
+        );
+        assert_eq!(
+            &u.bytes[u.offsets[2] as usize..u.offsets[2] as usize + 2],
+            &[20, 40]
+        );
 
         // P010 sets top=true and deinterleaves 16-bit UV samples.
         let mut p010 = frame();
@@ -296,14 +308,26 @@ mod tests {
         p010.height = 2;
         p010.format = PixelFormat::P010;
         p010.planes = vec![
-            Plane { stride: 4, data: vec![0, 1, 0, 2, 0, 3, 0, 4] },
-            Plane { stride: 4, data: vec![0, 10, 0, 20] },
+            Plane {
+                stride: 4,
+                data: vec![0, 1, 0, 2, 0, 3, 0, 4],
+            },
+            Plane {
+                stride: 4,
+                data: vec![0, 10, 0, 20],
+            },
         ];
         let u = Upload::new(&p010).unwrap();
         assert_eq!(u.depth, 10);
         assert!(u.top && !u.gbr);
-        assert_eq!(&u.bytes[u.offsets[1] as usize..u.offsets[1] as usize + 2], &[0, 10]);
-        assert_eq!(&u.bytes[u.offsets[2] as usize..u.offsets[2] as usize + 2], &[0, 20]);
+        assert_eq!(
+            &u.bytes[u.offsets[1] as usize..u.offsets[1] as usize + 2],
+            &[0, 10]
+        );
+        assert_eq!(
+            &u.bytes[u.offsets[2] as usize..u.offsets[2] as usize + 2],
+            &[0, 20]
+        );
 
         // Gbrp10 reorders (G, B, R) planes to (R, G, B) and flags gbr=true.
         let mut gbr = frame();
@@ -311,16 +335,34 @@ mod tests {
         gbr.height = 1;
         gbr.format = PixelFormat::Gbrp10;
         gbr.planes = vec![
-            Plane { stride: 4, data: vec![1, 0, 2, 0] }, // G
-            Plane { stride: 4, data: vec![3, 0, 4, 0] }, // B
-            Plane { stride: 4, data: vec![5, 0, 6, 0] }, // R
+            Plane {
+                stride: 4,
+                data: vec![1, 0, 2, 0],
+            }, // G
+            Plane {
+                stride: 4,
+                data: vec![3, 0, 4, 0],
+            }, // B
+            Plane {
+                stride: 4,
+                data: vec![5, 0, 6, 0],
+            }, // R
         ];
         let u = Upload::new(&gbr).unwrap();
         assert_eq!(u.depth, 10);
         assert!(u.gbr && !u.top);
-        assert_eq!(&u.bytes[u.offsets[0] as usize..u.offsets[0] as usize + 4], &[5, 0, 6, 0]);
-        assert_eq!(&u.bytes[u.offsets[1] as usize..u.offsets[1] as usize + 4], &[1, 0, 2, 0]);
-        assert_eq!(&u.bytes[u.offsets[2] as usize..u.offsets[2] as usize + 4], &[3, 0, 4, 0]);
+        assert_eq!(
+            &u.bytes[u.offsets[0] as usize..u.offsets[0] as usize + 4],
+            &[5, 0, 6, 0]
+        );
+        assert_eq!(
+            &u.bytes[u.offsets[1] as usize..u.offsets[1] as usize + 4],
+            &[1, 0, 2, 0]
+        );
+        assert_eq!(
+            &u.bytes[u.offsets[2] as usize..u.offsets[2] as usize + 4],
+            &[3, 0, 4, 0]
+        );
     }
 
     #[test]
@@ -330,8 +372,14 @@ mod tests {
         f.height = 2;
         f.format = PixelFormat::Nv12;
         f.planes = vec![
-            Plane { stride: 4, data: vec![1, 2, 3, 4, 5, 6, 7, 8] },
-            Plane { stride: 4, data: vec![10, 20, 30, 40] },
+            Plane {
+                stride: 4,
+                data: vec![1, 2, 3, 4, 5, 6, 7, 8],
+            },
+            Plane {
+                stride: 4,
+                data: vec![10, 20, 30, 40],
+            },
         ];
         let expected = Upload::new(&f).unwrap();
         let mut scratch = Vec::new();

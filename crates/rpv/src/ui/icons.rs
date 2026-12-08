@@ -48,8 +48,7 @@ pub const RESTORE: &str =
     "m 11 17 l 31 17 l 31 37 l 11 37 l 11 17 m 17 17 l 17 11 l 37 11 l 37 31 l 31 31";
 
 /// Download arrow over tray, for update notifications.
-pub const UPDATE: &str =
-    "m 24 10 l 24 30 m 15 21 l 24 30 l 33 21 m 12 36 l 36 36";
+pub const UPDATE: &str = "m 24 10 l 24 30 m 15 21 l 24 30 l 33 21 m 12 36 l 36 36";
 
 /// A folder, from the start screen's "Abrir".
 pub const FOLDER: &str = "m 6 35.5 l 6 12.5 b 6 11.167 6.667 10.5 8 10.5 l 18 10.5 \

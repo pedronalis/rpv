@@ -699,8 +699,8 @@ impl Demuxer for Mp4Demuxer {
 
         // Binary search for the latest sync sample in `anchor_slot` with `pts <= target`.
         let anchor = &self.tracks[anchor_slot];
-        let key_idx = find_sync_sample(anchor, target)
-            .ok_or_else(|| invalid("no video sync sample"))?;
+        let key_idx =
+            find_sync_sample(anchor, target).ok_or_else(|| invalid("no video sync sample"))?;
         let key_time = seconds(anchor.samples[key_idx].pts, anchor_tb);
 
         // Position every track in O(log N).
@@ -724,9 +724,7 @@ impl Demuxer for Mp4Demuxer {
                 t.cursor = pos;
             } else {
                 // First sample with `pts >= key_time` (binary search over monotonic audio/sample timeline).
-                let pos = t
-                    .samples
-                    .partition_point(|s| seconds(s.pts, tb) < key_time);
+                let pos = t.samples.partition_point(|s| seconds(s.pts, tb) < key_time);
                 t.cursor = pos;
             }
         }
@@ -948,14 +946,14 @@ fn parse_track(
             }
         } else {
             uses_edit_list = true;
-            if let Some(first_media) = edits.iter().find(|e| e.media_time >= 0) {
-                if info.kind == StreamKind::Audio {
-                    trim_start = ((first_media.media_time as u128 * info.sample_rate as u128
-                        + scale as u128 / 2)
-                        / scale as u128)
-                        .min(u64::MAX as u128) as u64;
-                    edit_end = Some(timeline_pos);
-                }
+            if let Some(first_media) = edits.iter().find(|e| e.media_time >= 0)
+                && info.kind == StreamKind::Audio
+            {
+                trim_start = ((first_media.media_time as u128 * info.sample_rate as u128
+                    + scale as u128 / 2)
+                    / scale as u128)
+                    .min(u64::MAX as u128) as u64;
+                edit_end = Some(timeline_pos);
             }
         }
     }
@@ -1593,8 +1591,7 @@ fn probe_mfra(input: &mut Input, tracks: &[Track], out: &mut Vec<FragEntry>) {
         let Ok(count) = u32at(child.data, 12) else {
             continue;
         };
-        let skip_tail =
-            (((lens >> 4) & 3) + 1 + ((lens >> 2) & 3) + 1 + (lens & 3) + 1) as usize;
+        let skip_tail = (((lens >> 4) & 3) + 1 + ((lens >> 2) & 3) + 1 + (lens & 3) + 1) as usize;
         let field_bytes = if version == 1 { 8 } else { 4 };
         let stride = field_bytes * 2 + skip_tail;
         let mut at = 16usize;
@@ -1697,7 +1694,10 @@ fn parse_sidx(data: &[u8], box_end: u64, tracks: &[Track], out: &mut Vec<FragEnt
         at += 12;
         let ref_type = w0 >> 31;
         let ref_size = u64::from(w0 & 0x7fff_ffff);
-        if ref_type == 0 && !out.iter().any(|e| e.track_id == ref_id && e.moof_offset == cur_offset)
+        if ref_type == 0
+            && !out
+                .iter()
+                .any(|e| e.track_id == ref_id && e.moof_offset == cur_offset)
         {
             out.push(FragEntry {
                 track_id: ref_id,
@@ -2288,7 +2288,12 @@ mod tests {
         out
     }
     fn full_atom(tag: &[u8; 4], version: u8, flags: u32, body: &[u8]) -> Vec<u8> {
-        let mut v = vec![version, (flags >> 16) as u8, (flags >> 8) as u8, flags as u8];
+        let mut v = vec![
+            version,
+            (flags >> 16) as u8,
+            (flags >> 8) as u8,
+            flags as u8,
+        ];
         v.extend_from_slice(body);
         atom(tag, &v)
     }
@@ -2398,7 +2403,23 @@ mod tests {
         // ES_Descriptor (tag 3) -> DecoderConfigDescriptor (tag 4, objectType=0x40) -> DecoderSpecificInfo (tag 5)
         let mut dsi = vec![5, asc.len() as u8];
         dsi.extend_from_slice(asc);
-        let mut dcd = vec![4, (13 + dsi.len()) as u8, 0x40, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let mut dcd = vec![
+            4,
+            (13 + dsi.len()) as u8,
+            0x40,
+            0x15,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ];
         dcd.extend_from_slice(&dsi);
         let mut esd = vec![3, (3 + dcd.len()) as u8, 0, 1, 0];
         esd.extend_from_slice(&dcd);
@@ -2548,7 +2569,12 @@ mod tests {
         assert_eq!(aac_sample_rate(&asc_192k), Some(192_000));
         assert_eq!(
             parse_rate(
-                audio_entry_v0(b"mp4a", 2, (192_000u32 & 0xffff) as u16, &esds_aac(&asc_192k)),
+                audio_entry_v0(
+                    b"mp4a",
+                    2,
+                    (192_000u32 & 0xffff) as u16,
+                    &esds_aac(&asc_192k)
+                ),
                 48_000
             ),
             192_000
@@ -2601,12 +2627,7 @@ mod tests {
                 edts,
                 atom(
                     b"mdia",
-                    &[
-                        mdhd_v0(1000, 6000),
-                        hdlr(b"soun"),
-                        atom(b"minf", &stbl),
-                    ]
-                    .concat(),
+                    &[mdhd_v0(1000, 6000), hdlr(b"soun"), atom(b"minf", &stbl)].concat(),
                 ),
             ]
             .concat(),
@@ -2692,7 +2713,10 @@ mod tests {
 
     #[test]
     fn parses_pasp_display_shape_tkhd_rotation_and_chpl_chapters() {
-        let pasp = atom(b"pasp", &[40u32.to_be_bytes(), 33u32.to_be_bytes()].concat());
+        let pasp = atom(
+            b"pasp",
+            &[40u32.to_be_bytes(), 33u32.to_be_bytes()].concat(),
+        );
         let entry = video_entry(b"vp09", 704, 480, &pasp);
         let stbl = atom(
             b"stbl",
@@ -2834,7 +2858,10 @@ mod tests {
         let p0 = demux.read_packet().unwrap().unwrap();
         let p1 = demux.read_packet().unwrap().unwrap();
         assert_eq!((p0.stream, p0.data.as_slice()), (0, tx3g_sample.as_slice()));
-        assert_eq!((p1.stream, p1.data.as_slice()), (1, vttc_payload.as_slice()));
+        assert_eq!(
+            (p1.stream, p1.data.as_slice()),
+            (1, vttc_payload.as_slice())
+        );
     }
 
     #[test]
@@ -2918,7 +2945,11 @@ mod tests {
                 body.extend_from_slice(&0u32.to_be_bytes()); // first_offset
                 body.extend_from_slice(&0u16.to_be_bytes()); // reserved
                 body.extend_from_slice(&3u16.to_be_bytes()); // ref_count
-                for (sz, dur) in [(f0.len(), 10_000u32), (f1.len(), 10_000), (f2.len(), 10_000)] {
+                for (sz, dur) in [
+                    (f0.len(), 10_000u32),
+                    (f1.len(), 10_000),
+                    (f2.len(), 10_000),
+                ] {
                     body.extend_from_slice(&(sz as u32).to_be_bytes());
                     body.extend_from_slice(&dur.to_be_bytes());
                     body.extend_from_slice(&0x8000_0000u32.to_be_bytes()); // starts_with_SAP
@@ -2957,13 +2988,11 @@ mod tests {
         for (use_sidx, use_mfra) in [(true, false), (false, true)] {
             let bytes = make_fmp4(use_sidx, use_mfra);
             let mut demux = Mp4Demuxer::from_bytes(bytes).unwrap();
-            assert_eq!(
-                demux.frag_index.len(),
-                3,
-                "sidx={use_sidx} mfra={use_mfra}"
-            );
+            assert_eq!(demux.frag_index.len(), 3, "sidx={use_sidx} mfra={use_mfra}");
             // Jump straight to fragment 2 (20 s), proving fragment 0 and 1 were NOT scanned.
-            demux.seek(Duration::from_secs(20), SeekMode::Keyframe).unwrap();
+            demux
+                .seek(Duration::from_secs(20), SeekMode::Keyframe)
+                .unwrap();
             assert_eq!(
                 demux.tracks[0].samples.len(),
                 1,
@@ -2972,12 +3001,16 @@ mod tests {
             let p = demux.read_packet().unwrap().unwrap();
             assert_eq!((p.pts, p.data.as_slice()), (Some(20_000), &b"FRG2"[..]));
 
-            demux.seek(Duration::from_secs(0), SeekMode::Keyframe).unwrap();
+            demux
+                .seek(Duration::from_secs(0), SeekMode::Keyframe)
+                .unwrap();
             assert_eq!(demux.tracks[0].samples.len(), 1);
             let p = demux.read_packet().unwrap().unwrap();
             assert_eq!((p.pts, p.data.as_slice()), (Some(0), &b"FRG0"[..]));
 
-            demux.seek(Duration::from_secs(10), SeekMode::Keyframe).unwrap();
+            demux
+                .seek(Duration::from_secs(10), SeekMode::Keyframe)
+                .unwrap();
             assert_eq!(demux.tracks[0].samples.len(), 1);
             let p = demux.read_packet().unwrap().unwrap();
             assert_eq!((p.pts, p.data.as_slice()), (Some(10_000), &b"FRG1"[..]));
@@ -3030,6 +3063,14 @@ mod tests {
         }
         // Segment 1 emits sample 0 (pts 0, key). Segment 2 starts at media 4000ms, so it backs
         // up to keyframe sample 3 (media 3000ms -> shifted pts 0, key) followed by samples 4, 5.
-        assert_eq!(got, [(0, true, 0), (0, true, 3), (1000, false, 4), (2000, false, 5)]);
+        assert_eq!(
+            got,
+            [
+                (0, true, 0),
+                (0, true, 3),
+                (1000, false, 4),
+                (2000, false, 5)
+            ]
+        );
     }
 }

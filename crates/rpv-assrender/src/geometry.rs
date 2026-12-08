@@ -412,7 +412,13 @@ mod tests {
         t.scale_y = 1.0;
         t.offset_y = 0.0;
         let p_unit = t.transform_points(&[Point::new(20.0, 40.0)])[0];
-        assert!((p_scaled.x - p_unit.x).abs() < 1e-6, "{p_scaled:?} vs {p_unit:?}");
-        assert!((p_scaled.y - p_unit.y).abs() < 1e-6, "{p_scaled:?} vs {p_unit:?}");
+        assert!(
+            (p_scaled.x - p_unit.x).abs() < 1e-6,
+            "{p_scaled:?} vs {p_unit:?}"
+        );
+        assert!(
+            (p_scaled.y - p_unit.y).abs() < 1e-6,
+            "{p_scaled:?} vs {p_unit:?}"
+        );
     }
 }

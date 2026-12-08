@@ -517,7 +517,12 @@ impl Motion {
                 let f = fc.allocate(1)?;
                 (Some(of), session, f[0], Some(fc))
             }
-            None => (None, vk::OpticalFlowSessionNV::null(), vk::CommandBuffer::null(), None),
+            None => (
+                None,
+                vk::OpticalFlowSessionNV::null(),
+                vk::CommandBuffer::null(),
+                None,
+            ),
         };
         let analysis = [c[0], flow_cmd, c[1]];
         let classify_cmd = c[2];
@@ -734,17 +739,20 @@ impl Motion {
                 .chain([
                     (synth_canvas_spv, c"synth_canvas", true),
                     (
-                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-warp_seed.spv")).as_slice(),
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-warp_seed.spv"))
+                            .as_slice(),
                         c"warp_seed",
                         false,
                     ),
                     (
-                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-warp_rows.spv")).as_slice(),
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-warp_rows.spv"))
+                            .as_slice(),
                         c"warp_rows",
                         false,
                     ),
                     (
-                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-warp_cols.spv")).as_slice(),
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-warp_cols.spv"))
+                            .as_slice(),
                         c"warp_cols",
                         false,
                     ),
@@ -1468,11 +1476,7 @@ impl Motion {
                 (13, b.luma),
                 (14, b.chroma),
             ],
-            &[
-                (10, &flow.evidence),
-                (19, &flow.hold),
-                (21, &flow.warp),
-            ],
+            &[(10, &flow.evidence), (19, &flow.hold), (21, &flow.warp)],
         );
         self.record(cmd)?;
         let d = self.ctx.device.clone();
@@ -1754,7 +1758,11 @@ impl Motion {
         self.record(cmd)?;
         // The camera classification needs the pair's camera motion: once, before its first picture.
         let classify = flow.classified.swap(pair.a, Ordering::AcqRel) != pair.a;
-        let earlier = if classify { self.same_shot(pair, flow) } else { None };
+        let earlier = if classify {
+            self.same_shot(pair, flow)
+        } else {
+            None
+        };
         unsafe {
             if classify {
                 d.cmd_fill_buffer(cmd, flow.hold.handle, 0, vk::WHOLE_SIZE, 0);
@@ -1929,7 +1937,11 @@ impl Motion {
             &[(10, &flow.evidence), (19, &flow.hold), (21, &flow.warp)],
         );
         let classify = flow.classified.swap(pair.a, Ordering::AcqRel) != pair.a;
-        let earlier = if classify { self.same_shot(pair, flow) } else { None };
+        let earlier = if classify {
+            self.same_shot(pair, flow)
+        } else {
+            None
+        };
         let d = &self.ctx.device;
         unsafe {
             let mem_in = [vk::MemoryBarrier2::default()
@@ -1938,9 +1950,7 @@ impl Motion {
                 .dst_stage_mask(
                     vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::TRANSFER,
                 )
-                .dst_access_mask(
-                    vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
-                )];
+                .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
             let dst_barrier = [vk::ImageMemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
                 .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
@@ -2022,13 +2032,8 @@ impl Motion {
                 .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
                 .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
                 .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-                .dst_access_mask(
-                    vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
-                )];
-            d.cmd_pipeline_barrier2(
-                cb,
-                &vk::DependencyInfo::default().memory_barriers(&mem_out),
-            );
+                .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
+            d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&mem_out));
         }
         let classify_val = flow.classify_ready.load(Ordering::Acquire);
         let classify_wait = (classify_val > 0).then_some((self.timeline.handle, classify_val));

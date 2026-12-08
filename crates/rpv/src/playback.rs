@@ -650,16 +650,17 @@ impl Decoder {
         let Some(mut decoder) = self.audio_decoder.take() else {
             return Ok(false);
         };
-        let result = decoder.send_demuxed_with_mask(packet, self.demux.as_ref(), |frame, mask, tb| {
-            Self::enqueue_audio(
-                &mut self.audio,
-                &mut self.discard_audio_before,
-                &mut self.decoded_audio_end,
-                frame,
-                mask,
-                tb,
-            );
-        });
+        let result =
+            decoder.send_demuxed_with_mask(packet, self.demux.as_ref(), |frame, mask, tb| {
+                Self::enqueue_audio(
+                    &mut self.audio,
+                    &mut self.discard_audio_before,
+                    &mut self.decoded_audio_end,
+                    frame,
+                    mask,
+                    tb,
+                );
+            });
         self.audio_index = Some(decoder.stream_index());
         self.audio_time_base = decoder.time_base();
         self.audio_decoder = Some(decoder);
@@ -873,10 +874,12 @@ impl Decoder {
         let allow_skip = !self.disable_seek_skip;
         #[cfg(not(test))]
         let allow_skip = true;
-        if allow_skip && self.cadence.is_none() && time > 0.25 {
-            if let Some(video) = self.video.as_mut() {
-                video.set_seek_discard_before(Some(time - 0.25));
-            }
+        if allow_skip
+            && self.cadence.is_none()
+            && time > 0.25
+            && let Some(video) = self.video.as_mut()
+        {
+            video.set_seek_discard_before(Some(time - 0.25));
         }
         // Set last, after every step that can fail: only a begun seek ever ends it.
         if let Some(video) = self.video.as_mut() {
@@ -1046,9 +1049,15 @@ mod seek_parity_tests {
             ("../../test-data/hevc.mkv", [0.6, 1.2, 1.8].as_slice()),
             ("../../test-data/h264.mkv", [0.6, 1.2, 1.8].as_slice()),
             ("../../test-data/av1.mkv", [0.6, 1.2, 1.8].as_slice()),
-            ("../../test-data/matrix-av1-aac.mkv", [1.0, 2.5, 4.0].as_slice()),
+            (
+                "../../test-data/matrix-av1-aac.mkv",
+                [1.0, 2.5, 4.0].as_slice(),
+            ),
             ("../../test-data/mp4-vp9.mp4", [0.6, 1.2, 1.8].as_slice()),
-            ("../../test-data/controls.mkv", [15.0, 55.0, 100.0].as_slice()),
+            (
+                "../../test-data/controls.mkv",
+                [15.0, 55.0, 100.0].as_slice(),
+            ),
         ] {
             let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
             let mut fast = Decoder::open(&path).unwrap();
@@ -1151,7 +1160,10 @@ mod seek_stats_tests {
         for t in [15.0, 55.0] {
             fast.seek(t).unwrap();
             full.seek(t).unwrap();
-            let (fast, full) = (fast.seek_stats.take().unwrap(), full.seek_stats.take().unwrap());
+            let (fast, full) = (
+                fast.seek_stats.take().unwrap(),
+                full.seek_stats.take().unwrap(),
+            );
             assert_eq!(fast.time, t);
             assert!(fast.first_picture.is_some());
             assert!(full.packets > 0);
@@ -1159,7 +1171,11 @@ mod seek_stats_tests {
             // Frame threads finish the horizon picture at their own pace, up to one packet per
             // thread (8 in a seek) apart.
             let counted = fast.packets + fast.discarded;
-            assert!(counted.abs_diff(full.packets) <= 8, "at {t}s: {counted} vs {}", full.packets);
+            assert!(
+                counted.abs_diff(full.packets) <= 8,
+                "at {t}s: {counted} vs {}",
+                full.packets
+            );
         }
     }
 }

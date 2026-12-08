@@ -27,7 +27,14 @@ const STILLS: [(&str, State, Lang, f32, bool, bool); 11] = [
     ("rpv-ja", State::Welcome, Lang::Ja, 0.0, true, false),
     ("rpv-zh", State::Welcome, Lang::Zh, 0.0, true, false),
     ("rpv-off", State::Welcome, Lang::Pt, 0.0, false, false),
-    ("rpv-installing", State::Installing, Lang::Pt, 0.55, true, false),
+    (
+        "rpv-installing",
+        State::Installing,
+        Lang::Pt,
+        0.55,
+        true,
+        false,
+    ),
     ("rpv-done", State::Done, Lang::Pt, 1.0, true, false),
     ("rpv-done-ja", State::Done, Lang::Ja, 1.0, true, false),
     ("rpv-error", State::Error, Lang::Pt, 0.0, true, false),
@@ -100,12 +107,21 @@ fn frames(dir: &Path, scale: f32) -> std::io::Result<()> {
         let frame = frame.expect("at least one frame");
         // Where a test can click, CSS px.
         for (r, hit) in &frame.hits {
-            println!("{name} hit {hit:?} at {:.0},{:.0}", r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
+            println!(
+                "{name} hit {hit:?} at {:.0},{:.0}",
+                r[0] + r[2] / 2.0,
+                r[1] + r[3] / 2.0
+            );
         }
         let first = Instant::now();
         painter.render(&frame.ops, &fonts, frame.opacity, &mut out);
         let first = first.elapsed();
-        write_pam(&dir.join(format!("{name}.pam")), painter.width, painter.height, &out)?;
+        write_pam(
+            &dir.join(format!("{name}.pam")),
+            painter.width,
+            painter.height,
+            &out,
+        )?;
         let mut times = Vec::new();
         for _ in 0..15 {
             let start = Instant::now();
@@ -127,11 +143,20 @@ fn frames(dir: &Path, scale: f32) -> std::io::Result<()> {
 
 /// Premultiplied BGRA to a straight-alpha RGBA PAM.
 fn write_pam(path: &Path, width: usize, height: usize, bgra: &[u8]) -> std::io::Result<()> {
-    let mut data = format!("P7\nWIDTH {width}\nHEIGHT {height}\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n").into_bytes();
+    let mut data = format!(
+        "P7\nWIDTH {width}\nHEIGHT {height}\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n"
+    )
+    .into_bytes();
     data.reserve(bgra.len());
     for p in bgra.as_chunks::<4>().0 {
         let a = p[3];
-        let un = |v: u8| if a == 0 { 0 } else { ((u32::from(v) * 255 + u32::from(a) / 2) / u32::from(a)).min(255) as u8 };
+        let un = |v: u8| {
+            if a == 0 {
+                0
+            } else {
+                ((u32::from(v) * 255 + u32::from(a) / 2) / u32::from(a)).min(255) as u8
+            }
+        };
         data.extend_from_slice(&[un(p[2]), un(p[1]), un(p[0]), a]);
     }
     std::fs::write(path, data)

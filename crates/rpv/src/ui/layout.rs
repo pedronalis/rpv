@@ -712,7 +712,7 @@ pub(super) fn update_toast(
                 false,
             ),
             UpdateUi::Downloading(v, Some(pct)) => (
-                Msg::UpdateDownloading.fill(lang, &format!("{v} · {pct}%")),
+                Msg::UpdateDownloading.fill(lang, format!("{v} · {pct}%")),
                 None,
                 Some(f32::from(*pct) / 100.0),
                 false,
@@ -953,7 +953,7 @@ pub(super) fn window_controls_metrics(p: &Page) -> (f32, i32, f32, i32) {
     let pad = p.v(4.0).round().max(((floor - side) / 2.0).ceil()) as i32;
     // Keep hit targets outside the 7 * scale frameless resize border in main.rs.
     let outer = p.f(10.0, 8.0).ceil() as i32;
-    let hit_w = side.round() as f32 + 2.0 * pad as f32;
+    let hit_w = side.round() + 2.0 * pad as f32;
     let step = (side + p.f(20.0, 14.0)).max(hit_w + 2.0 * p.density());
     (side, pad, step, outer)
 }
@@ -3878,7 +3878,10 @@ mod tests {
         // Info overlay with idle cursor has no window controls.
         let (state, data, _) = crate::ui::Screen::Info.fixture((2560, 1440)).unwrap();
         let (_, hits) = layout(&state, &data, (2560, 1440), &mut fixed);
-        assert!(!hits.iter().any(|h| matches!(h.action, Action::Minimize | Action::Maximize | Action::Close)));
+        assert!(!hits.iter().any(|h| matches!(
+            h.action,
+            Action::Minimize | Action::Maximize | Action::Close
+        )));
         // Info overlay with visible controls keeps window controls above bar_from, so the panel keeps its room.
         let mut state_shown = state.clone();
         state_shown.visible_until = Some(std::time::Instant::now());
@@ -3908,7 +3911,11 @@ mod tests {
             .collect();
         assert_eq!(font_hits, vec![target_idx as u16]);
         // Clicking the "Fonte" heading hits Action::Fonts rather than being shadowed by ScrollFonts.
-        let heading = hits.iter().find(|h| h.action == Action::Fonts).unwrap().rect;
+        let heading = hits
+            .iter()
+            .find(|h| h.action == Action::Fonts)
+            .unwrap()
+            .rect;
         assert_eq!(
             hit(
                 &hits,
@@ -3921,13 +3928,21 @@ mod tests {
         // Searching an empty match leaves zero family hits cleanly without panicking.
         state.font_query = "zzzz-nonexistent".into();
         let (_, empty_hits) = layout(&state, &data, (2560, 1440), &mut fixed);
-        assert!(!empty_hits.iter().any(|h| matches!(h.action, Action::Family(_))));
+        assert!(
+            !empty_hits
+                .iter()
+                .any(|h| matches!(h.action, Action::Family(_)))
+        );
         // Scrollbar appears when the family list overflows.
         state.font_query.clear();
         let view = data.settings.as_mut().unwrap();
         view.families = (0..60).map(|i| format!("Font {i:02}")).collect();
         let (_, scroll_hits) = layout(&state, &data, (1280, 720), &mut fixed);
-        assert!(scroll_hits.iter().any(|h| matches!(h.action, Action::ScrollFontsTrack(_))));
+        assert!(
+            scroll_hits
+                .iter()
+                .any(|h| matches!(h.action, Action::ScrollFontsTrack(_)))
+        );
         let _ = items;
     }
 
@@ -3937,27 +3952,46 @@ mod tests {
             let mut y_seen: Option<(i32, i32)> = None;
             for visible in [false, true] {
                 let mut state = if visible { shown() } else { UiState::default() };
-                state.update_toast_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(10));
+                state.update_toast_until =
+                    Some(std::time::Instant::now() + std::time::Duration::from_secs(10));
                 let mut data = crate::ui::Screen::Pausa.fixture(screen).unwrap().1;
                 data.paused = visible;
                 data.version = Some("2026.12.2".into());
                 data.update = UpdateUi::Available("2026.12.9".into());
                 let (_, hits) = layout(&state, &data, screen, &mut fixed);
-                let apply = hits.iter().find(|h| h.action == Action::UpdateApply).unwrap().rect;
-                let dismiss = hits.iter().find(|h| h.action == Action::UpdateDismiss).unwrap().rect;
+                let apply = hits
+                    .iter()
+                    .find(|h| h.action == Action::UpdateApply)
+                    .unwrap()
+                    .rect;
+                let dismiss = hits
+                    .iter()
+                    .find(|h| h.action == Action::UpdateDismiss)
+                    .unwrap()
+                    .rect;
                 if let Some((ay, dy)) = y_seen {
-                    assert_eq!((apply.y, dismiss.y), (ay, dy), "toast shifted vertically at {screen:?}");
+                    assert_eq!(
+                        (apply.y, dismiss.y),
+                        (ay, dy),
+                        "toast shifted vertically at {screen:?}"
+                    );
                 } else {
                     y_seen = Some((apply.y, dismiss.y));
                 }
                 assert!(apply.x >= 0 && apply.y >= 0);
                 assert!(dismiss.x + dismiss.w as i32 <= screen.0 as i32);
-                assert!(apply.x + apply.w as i32 <= dismiss.x, "{apply:?} vs {dismiss:?}");
+                assert!(
+                    apply.x + apply.w as i32 <= dismiss.x,
+                    "{apply:?} vs {dismiss:?}"
+                );
                 if let Some(close) = hits.iter().find(|h| h.action == Action::Close) {
                     assert!(apply.y >= close.rect.y + close.rect.h as i32);
                 }
                 for other in &hits {
-                    if matches!(other.action, Action::UpdateApply | Action::UpdateDismiss | Action::ClosePanel) {
+                    if matches!(
+                        other.action,
+                        Action::UpdateApply | Action::UpdateDismiss | Action::ClosePanel
+                    ) {
                         continue;
                     }
                     let b = other.rect;
@@ -3967,14 +4001,26 @@ mod tests {
                             || a.y + a.h as i32 <= b.y
                             || b.y + b.h as i32 <= a.y
                     };
-                    assert!(apart(apply, b), "{apply:?} overlapped {:?} ({b:?}) at {screen:?}", other.action);
-                    assert!(apart(dismiss, b), "{dismiss:?} overlapped {:?} ({b:?}) at {screen:?}", other.action);
+                    assert!(
+                        apart(apply, b),
+                        "{apply:?} overlapped {:?} ({b:?}) at {screen:?}",
+                        other.action
+                    );
+                    assert!(
+                        apart(dismiss, b),
+                        "{dismiss:?} overlapped {:?} ({b:?}) at {screen:?}",
+                        other.action
+                    );
                 }
 
                 // Dismissed state removes both toast hits.
                 state.update_dismissed = true;
                 let (_, dismissed_hits) = layout(&state, &data, screen, &mut fixed);
-                assert!(!dismissed_hits.iter().any(|h| matches!(h.action, Action::UpdateApply | Action::UpdateDismiss)));
+                assert!(
+                    !dismissed_hits
+                        .iter()
+                        .any(|h| matches!(h.action, Action::UpdateApply | Action::UpdateDismiss))
+                );
             }
 
             // Downloading state renders progress bar cleanly without dismiss hit.
@@ -3982,7 +4028,11 @@ mod tests {
             dl_data.paused = false;
             dl_data.update = UpdateUi::Downloading("2026.12.9".into(), Some(64));
             let (_, dl_hits) = layout(&UiState::default(), &dl_data, screen, &mut fixed);
-            assert!(!dl_hits.iter().any(|h| matches!(h.action, Action::UpdateApply | Action::UpdateDismiss)));
+            assert!(
+                !dl_hits
+                    .iter()
+                    .any(|h| matches!(h.action, Action::UpdateApply | Action::UpdateDismiss))
+            );
         }
     }
 
@@ -4001,7 +4051,10 @@ mod tests {
         assert!(!found.contains(&"Sem legenda"), "got {found:?}");
 
         // AutoUpdate uses feminine "Ligada"/"Desligada" in Portuguese.
-        assert_eq!(choice_names(Key::AutoUpdate, UiLang::Pt), ["Ligada", "Desligada"]);
+        assert_eq!(
+            choice_names(Key::AutoUpdate, UiLang::Pt),
+            ["Ligada", "Desligada"]
+        );
 
         // next_up includes "第" prefix in Chinese and Japanese.
         for lang in [UiLang::Zh, UiLang::Ja] {

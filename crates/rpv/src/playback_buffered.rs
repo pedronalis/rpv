@@ -95,7 +95,10 @@ impl Rest {
 }
 
 enum Command {
-    Seek { time: f64, preview: bool },
+    Seek {
+        time: f64,
+        preview: bool,
+    },
     Restore(crate::controls::Position),
     /// The track and the instant it lands at, as the window read it.
     SelectAudio(u32, f64),
@@ -784,7 +787,11 @@ impl Playback {
     }
     fn check_subtitle(&self, index: Option<u32>) -> Result<()> {
         match index {
-            Some(index) if !self.stream_indices(StreamKind::Subtitle).any(|i| i == index) => {
+            Some(index)
+                if !self
+                    .stream_indices(StreamKind::Subtitle)
+                    .any(|i| i == index) =>
+            {
                 Err(Error::Invalid("subtitle stream index".into()))
             }
             _ => Ok(()),
@@ -838,8 +845,7 @@ impl Playback {
     }
     /// Plain text on screen: an SRT sidecar, an SRT track, or a 3GPP/MP4 MovText track.
     pub fn plain_subtitles(&self) -> bool {
-        self.subtitles_visible
-            && matches!(self.subtitle_codec(), Some(Codec::Srt | Codec::MovText))
+        self.subtitles_visible && matches!(self.subtitle_codec(), Some(Codec::Srt | Codec::MovText))
     }
     /// The codec of the subtitle track on screen; `None` without one.
     pub fn subtitle_codec(&self) -> Option<&Codec> {
@@ -990,13 +996,13 @@ fn decode(
         };
         if let Some((next, command)) = command {
             // A newer command seeks too: it takes over the held clock.
-            if let Some((_, received, _)) = seeking.take() {
-                if let Some(stats) = media.seek_stats.take() {
-                    eprintln!(
-                        "{}",
-                        stats.cancelled_line(received, std::time::Instant::now())
-                    );
-                }
+            if let Some((_, received, _)) = seeking.take()
+                && let Some(stats) = media.seek_stats.take()
+            {
+                eprintln!(
+                    "{}",
+                    stats.cancelled_line(received, std::time::Instant::now())
+                );
             }
             generation = next;
             let received = std::time::Instant::now();

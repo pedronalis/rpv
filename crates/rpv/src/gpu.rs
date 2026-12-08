@@ -451,11 +451,8 @@ impl Gpu {
         }
         let device = unsafe { instance.create_device(pdev, &dinfo, None)? };
         let pipeline_cache_path = rpv::pipeline_cache::cache_path();
-        let (raw_cache, pipeline_cache_key) = rpv::pipeline_cache::create(
-            &device,
-            &device_props,
-            pipeline_cache_path.as_deref(),
-        );
+        let (raw_cache, pipeline_cache_key) =
+            rpv::pipeline_cache::create(&device, &device_props, pipeline_cache_path.as_deref());
         let pipeline_cache = std::sync::Arc::new(std::sync::RwLock::new(raw_cache));
         let decode_context = match video_requirements
             .map(|r| unsafe {
@@ -684,7 +681,10 @@ impl Gpu {
     }
 
     pub(super) fn with_pipeline_cache<T>(&self, f: impl FnOnce(vk::PipelineCache) -> T) -> T {
-        let guard = self.pipeline_cache.read().unwrap_or_else(|e| e.into_inner());
+        let guard = self
+            .pipeline_cache
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         f(*guard)
     }
 
@@ -719,9 +719,10 @@ impl Gpu {
     /// path enabled overlays target the float intermediate, never the swapchain.
     pub(super) fn overlay_format(&self) -> vk::Format {
         if self.quality_enabled {
-            self.quality
-                .as_ref()
-                .map_or_else(|| self.default_linear_format(), |q| q.pipeline.linear_format())
+            self.quality.as_ref().map_or_else(
+                || self.default_linear_format(),
+                |q| q.pipeline.linear_format(),
+            )
         } else {
             self.sc.format
         }
@@ -1045,19 +1046,18 @@ impl Gpu {
         if self.video_pts.is_none() {
             return Ok(false);
         }
-        let source = if self.quality_enabled {
-            self.quality
-                .as_ref()
-                .and_then(|q| q.rendered_canvas())
-                .map(|(image, format, extent)| (image, vk::ImageLayout::GENERAL, format, extent))
-        } else {
-            self.video
-                .as_ref()
-                .and_then(|v| v.rendered_canvas())
-                .map(|(image, format, extent)| {
-                    (image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, format, extent)
-                })
-        };
+        let source =
+            if self.quality_enabled {
+                self.quality.as_ref().and_then(|q| q.rendered_canvas()).map(
+                    |(image, format, extent)| (image, vk::ImageLayout::GENERAL, format, extent),
+                )
+            } else {
+                self.video.as_ref().and_then(|v| v.rendered_canvas()).map(
+                    |(image, format, extent)| {
+                        (image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, format, extent)
+                    },
+                )
+            };
         let Some((src_image, src_layout, src_format, src_extent)) = source else {
             return Ok(false);
         };
@@ -2057,12 +2057,7 @@ mod tests {
         );
         assert_eq!(ns, 2_500_000_000);
         assert_eq!(
-            monotonic_ns_to_target_time(
-                vk::TimeDomainKHR::QUERY_PERFORMANCE_COUNTER,
-                ns,
-                0,
-                freq
-            ),
+            monotonic_ns_to_target_time(vk::TimeDomainKHR::QUERY_PERFORMANCE_COUNTER, ns, 0, freq),
             25_000_000
         );
 

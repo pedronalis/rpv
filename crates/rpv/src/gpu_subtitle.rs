@@ -19,7 +19,7 @@ fn subtitle_buffer_capacity(current: u64, required: u64) -> Option<u64> {
     if required <= current {
         return Some(current);
     }
-    let mut cap = current.max(INITIAL_CAPACITY).min(LIMIT);
+    let mut cap = current.clamp(INITIAL_CAPACITY, LIMIT);
     while cap < required {
         cap = cap.saturating_mul(2).min(LIMIT);
     }
@@ -266,7 +266,10 @@ impl Gpu {
             Some(i) => s.spare.swap_remove(i).1,
             None => {
                 let layout = s.layout;
-                let guard = self.pipeline_cache.read().unwrap_or_else(|e| e.into_inner());
+                let guard = self
+                    .pipeline_cache
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner());
                 pipeline(&self.device, *guard, layout, linear, wanted)?
             }
         };
@@ -353,8 +356,13 @@ impl Gpu {
             // Storage and staging buffers stay unallocated (0 B) until the first subtitle frame
             // arrives, then grow geometrically from 4 MiB up to `LIMIT` (128 MiB).
             self.with_pipeline_cache(|cache| -> Res<()> {
-                out.pipeline =
-                    pipeline(&self.device, cache, out.layout, self.quality_enabled, out.format)?;
+                out.pipeline = pipeline(
+                    &self.device,
+                    cache,
+                    out.layout,
+                    self.quality_enabled,
+                    out.format,
+                )?;
                 // Prebuilt here, before the media clock: turning the 2x network on or off flips the
                 // canvas between fp16 and fp32, and compiling then cost a visible pause.
                 if let Some(other) =
@@ -466,8 +474,7 @@ impl Gpu {
                 &[],
             );
             if !s.mapped.is_null() {
-                self.device
-                    .unmap_memory(s.staging.as_ref().unwrap().memory);
+                self.device.unmap_memory(s.staging.as_ref().unwrap().memory);
             }
             for old in [s.staging.take(), s.storage.take()].into_iter().flatten() {
                 self.device.destroy_buffer(old.handle, None);
@@ -989,7 +996,10 @@ mod tests {
                     gpu.subtitle_dirty = true;
                     gpu.prepare_subtitles();
                     assert_eq!(gpu.subtitle_degradation(), (0, 0));
-                    assert!(gpu.subtitles.as_ref().unwrap().capacity >= batch.packed.as_ref().unwrap().bytes.len() as u64);
+                    assert!(
+                        gpu.subtitles.as_ref().unwrap().capacity
+                            >= batch.packed.as_ref().unwrap().bytes.len() as u64
+                    );
                     // Subsequent steady-state prepares with the same or smaller batch allocate nothing.
                     gpu.device = unsafe {
                         ash::Device::load_with(
