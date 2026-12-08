@@ -97,9 +97,14 @@ fn detect(path: &Path) -> Result<Option<Kind>> {
         None
     })
 }
-fn native(kind: Kind, path: &Path) -> Result<Box<dyn Demuxer>> {
-    Ok(match kind {
-        Kind::Mkv => Box::new(rpv_mkv::MkvDemuxer::open(path)?),
+fn native(kind: Kind, path: &Path) -> Result<Source> {
+    let mut matroska = false;
+    let demux: Box<dyn Demuxer> = match kind {
+        Kind::Mkv => {
+            let demux = rpv_mkv::LinkedMkvDemuxer::open(path)?;
+            matroska = !demux.is_linked();
+            Box::new(demux)
+        }
         Kind::Mp4 => {
             let demux = rpv_mp4::Mp4Demuxer::open(path)?;
             if demux.has_unsupported_edits() {
@@ -130,6 +135,11 @@ fn native(kind: Kind, path: &Path) -> Result<Box<dyn Demuxer>> {
             }
             Box::new(demux)
         }
+    };
+    Ok(Source {
+        demux,
+        matroska,
+        backend: "native",
     })
 }
 /// `start` in ticks of `time_base`, rounded to the nearest tick.
@@ -279,13 +289,7 @@ pub(super) fn open(path: &Path) -> Result<Source> {
     let mut refused = None;
     if let Some(kind) = detect(path)? {
         match native(kind, path) {
-            Ok(demux) => {
-                return Ok(Source {
-                    demux,
-                    matroska: matches!(kind, Kind::Mkv),
-                    backend: "native",
-                });
-            }
+            Ok(source) => return Ok(source),
             Err(Error::Unsupported(reason)) => refused = Some(reason),
             Err(error) => return Err(error),
         }
