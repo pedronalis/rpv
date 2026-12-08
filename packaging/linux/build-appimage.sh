@@ -52,11 +52,10 @@ echo "$runtime_sha  $runtime" | sha256sum -c --quiet
 app=$out/AppDir
 rm -rf "$app" "$out/unzip"
 mkdir -p "$app/usr/bin" "$app/usr/share/rpv" "$out/unzip"
-unzip -q "$zip" 'rpv/share/rpv/models/*' rpv/rpv.conf -d "$out/unzip"
+unzip -q "$zip" 'rpv/share/rpv/models/*' -d "$out/unzip"
 install -m 755 "$cache/out/rpv" "$app/usr/bin/rpv"
 cp -r "$out/unzip/rpv/share/rpv/models" "$app/usr/share/rpv/"
-tr -d '\r' < "$out/unzip/rpv/rpv.conf" > "$app/usr/share/rpv/rpv.conf"
-grep -q '^auto-update=' "$app/usr/share/rpv/rpv.conf" || printf '\nauto-update=yes\n' >> "$app/usr/share/rpv/rpv.conf"
+install -m 644 "$root/packaging/rpv.conf" "$app/usr/share/rpv/rpv.conf"
 install -m 755 "$here/AppRun" "$app/AppRun"
 cp "$here/rpv.desktop" "$app/rpv.desktop"
 install -D -m 644 "$here/rpv.appdata.xml" "$app/usr/share/metainfo/rpv.appdata.xml"

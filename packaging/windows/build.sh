@@ -13,8 +13,9 @@ prefix=${INNO_PREFIX:-$HOME/.cache/rpv-windows/wine-inno}
 rm -rf "$work"
 mkdir -p "$work/stage" "$work/unzip"
 unzip -q "$zip" -d "$work/unzip"
-cp "$work/unzip/rpv/bin/rpv.exe" "$work/unzip/rpv/rpv.conf" "$work/stage/"
-grep -q '^auto-update=' "$work/stage/rpv.conf" || printf '\r\nauto-update=yes\r\n' >> "$work/stage/rpv.conf"
+cp "$work/unzip/rpv/bin/rpv.exe" "$work/stage/"
+# Always source the clean versioned config (never recycle old zip configs or QA scripts).
+sed 's/$/\r/' "$root/packaging/rpv.conf" > "$work/stage/rpv.conf"
 cp -r "$work/unzip/rpv/share/rpv/models" "$work/stage/"
 cp "$root/assets/icon/rpv.ico" "$work/stage/"
 cp "$root/packaging/windows/rpv.iss" "$work/"

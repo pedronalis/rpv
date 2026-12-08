@@ -301,7 +301,11 @@ pub fn read(language: Option<&str>, title: Option<&str>, forced: bool, subtitle:
         for lead in [
             "track ", "with ", "by ", "com ", "de ", "por ", "avec ", "mit ",
         ] {
-            if tail.len() >= lead.len() && tail[..lead.len()].eq_ignore_ascii_case(lead) {
+            if tail
+                .as_bytes()
+                .get(..lead.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(lead.as_bytes()))
+            {
                 tail = &tail[lead.len()..];
             }
         }
@@ -461,6 +465,21 @@ mod tests {
         );
         // A forced audio track is no "Forçada".
         assert!(read(Some("eng"), None, true, false).tags.is_empty());
+    }
+
+    #[test]
+    fn multibyte_commentary_tail_never_panics() {
+        let a = read(Some("por"), Some("Comentário: Ação"), false, false);
+        assert_eq!(a.tags, vec![Msg::TagCommentary]);
+        assert_eq!(a.rest.as_deref(), Some("Ação"));
+
+        let b = read(Some("jpn"), Some("Commentary: 監督 山田"), false, false);
+        assert_eq!(b.tags, vec![Msg::TagCommentary]);
+        assert_eq!(b.rest.as_deref(), Some("監督 山田"));
+
+        let c = read(Some("por"), Some("Comentário - Édouard"), false, false);
+        assert_eq!(c.tags, vec![Msg::TagCommentary]);
+        assert_eq!(c.rest.as_deref(), Some("Édouard"));
     }
 
     #[test]

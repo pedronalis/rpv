@@ -1195,9 +1195,13 @@ impl Pipeline {
     fn dering_active(&self) -> bool {
         !self.neural_on() && self.plan.settings.dering && self.plan.restore_bytes() != 0
     }
-    /// Like the contour: independent of the quantizer, so it runs at zero strength too.
+    /// Like the contour: independent of the quantizer, so it runs at zero strength too,
+    /// but never unguarded before the grain guard has a measured floor.
     fn denoise_active(&self) -> bool {
-        self.plan.settings.denoise && self.plan.restore_bytes() != 0 && !self.anime_detail_active()
+        self.plan.settings.denoise
+            && self.plan.restore_bytes() != 0
+            && !self.anime_detail_active()
+            && (!self.plan.settings.guard || self.guard_floor)
     }
     fn anime_detail_active(&self) -> bool {
         self.params[ANIME_SOURCE_DETAIL] == 1 && self.neural_on()
@@ -2856,6 +2860,8 @@ mod tests {
                     p.restore_flags();
                     let c = p.clean_active();
                     let d = deband && p.restore_active();
+                    let denoise = denoise && (!key || floor);
+                    assert_eq!(p.denoise_active(), denoise, "mask {mask}");
                     let guard = key && floor && (c || dering || denoise);
                     assert_eq!(p.guard_active(), guard, "mask {mask}");
                     // (stage, mode) in order; the contour takes mode 12 when a stage follows it.
@@ -2936,6 +2942,21 @@ mod tests {
                 .iter()
                 .all(|w| *w == 0)
         );
+    }
+    #[test]
+    fn denoise_waits_for_guard_floor_when_grain_guard_is_enabled() {
+        let (_, mut p) = fixture();
+        p.params = vec![0; 840];
+        let mut s = p.plan.settings.clone();
+        s.denoise = true;
+        s.guard = true;
+        p.plan = Plan::new(s, 0).unwrap();
+        p.set_guard_floor(&[0.0; 8]);
+        assert!(!p.denoise_active());
+        assert!(!p.guard_active());
+        p.set_guard_floor(&[1.5; 8]);
+        assert!(p.denoise_active());
+        assert!(p.guard_active());
     }
     #[test]
     fn edge_stage_replaces_the_conversion_and_the_scaler_reads_twice_the_source() {
