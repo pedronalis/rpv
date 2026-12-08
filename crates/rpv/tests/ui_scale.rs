@@ -499,15 +499,9 @@ fn the_stats_overlay_fits_every_state_language_and_shape() {
             3 => s.net_skipped = Some((Net::Restore2xAnime, NetOff::Slow)),
             _ => {
                 s.net = None;
-                s.net_off = Some(NetOff::Failed(
-                    "vkCreateComputePipelines returned ERROR_OUT_OF_DEVICE_MEMORY for the \
-                     restore pass at 3840x2160"
-                        .into(),
-                ));
+                s.net_off = Some(NetOff::Failed(rpv::stats::EngineReason::OutOfMemory));
                 s.interp = Mode::Off;
-                s.interp_off = Some(InterpOff::Engine(
-                    "motion engine: shader module rejected by the driver (VK_ERROR_UNKNOWN)".into(),
-                ));
+                s.interp_off = Some(InterpOff::Engine(rpv::stats::EngineReason::Failed));
             }
         }
         s.net_ms_recent = [3.7, 4.1, 2.0, 9.9].into();

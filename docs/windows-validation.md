@@ -26,9 +26,9 @@ a real Windows 10/11 machine before cutting a stable Windows release.
 
 ## 5. Portable `.zip` vs Inno Setup (`rpv-setup.exe`) & auto-updater
 - [ ] Extract `rpv-windows-x86_64.zip` to a non-installed folder, run `rpv.exe`, trigger update apply: confirm it opens the GitHub release page in the default browser instead of running Inno Setup (`is_inno_install() == false`).
-- [ ] Install via `rpv-setup.exe`, delete the Desktop shortcut, plant a dummy retired model file (`2x-v1.rpvnn`) in the install folder, then run an in-place update (`rpv-setup.exe --update` or in-app auto-updater):
+- [ ] Install via `rpv-setup.exe`, delete the Desktop shortcut, plant a dummy retired model file (`rpv-restore2x-anime-v1.rpvnn`) in the install folder (`share\rpv\models\`), then run an in-place update (`rpv-setup.exe --update` or in-app auto-updater):
   - Confirm the Desktop shortcut is **not** recreated.
-  - Confirm `2x-v1.rpvnn` is removed by `[InstallDelete]`.
+  - Confirm `rpv-restore2x-anime-v1.rpvnn` is removed by `[InstallDelete]`.
   - Confirm `rpv.exe` relaunches cleanly and removes stale `%TEMP%\rpv-update-*` folders on startup.
   - Confirm playback position is saved before closing for the update.
 - [ ] Verify Windows Settings → Apps & Features lists `rpv` with publisher `Pedro Guina Saltareli` and matching version.

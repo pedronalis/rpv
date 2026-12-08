@@ -36,8 +36,24 @@ package() {
   if [ -f "squashfs-root/usr/share/rpv/rpv.conf" ]; then
     sed 's/^auto-update=yes$/auto-update=no/' "squashfs-root/usr/share/rpv/rpv.conf" > "${srcdir}/rpv-aur.conf"
     grep -q '^auto-update=' "${srcdir}/rpv-aur.conf" || printf '\nauto-update=no\n' >> "${srcdir}/rpv-aur.conf"
-    install -Dm644 "${srcdir}/rpv-aur.conf" "${pkgdir}/usr/share/rpv/rpv.conf"
+  else
+    cat > "${srcdir}/rpv-aur.conf" <<'EOF'
+# Managed by pacman/AUR (rpv-bin). Disable in-app AppImage auto-update.
+image-quality=yes
+image-deband=yes
+image-clean=yes
+image-dering=yes
+image-grain-guard=yes
+image-chroma-guided=yes
+image-denoise=no
+interp=camera
+cadence-dedup=auto
+autoplay-next=yes
+resume-position=yes
+auto-update=no
+EOF
   fi
+  install -Dm644 "${srcdir}/rpv-aur.conf" "${pkgdir}/usr/share/rpv/rpv.conf"
   if [ -f "squashfs-root/usr/share/metainfo/rpv.appdata.xml" ]; then
     install -Dm644 "squashfs-root/usr/share/metainfo/rpv.appdata.xml" "${pkgdir}/usr/share/metainfo/rpv.appdata.xml"
   fi

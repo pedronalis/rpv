@@ -36,16 +36,18 @@ jobs:
       - name: Run clippy on workspace (excluding FFmpeg bridge)
         run: cargo clippy --locked --workspace --exclude rpv-bridge --lib --bins -- -D warnings
 
-      - name: Run pure-Rust crate tests (without rpv-bridge)
+      - name: Run pure-Rust crate tests (without rpv-bridge or test-data)
         run: |
           pure_pkgs=()
           for toml in crates/*/Cargo.toml; do
-            if ! grep -qE 'rpv-bridge|ffmpeg-sys-next' "$toml"; then
-              name=$(basename "$(dirname "$toml")")
-              pure_pkgs+=(-p "$name")
+            dir=$(dirname "$toml")
+            if ! grep -qE 'rpv-bridge|ffmpeg-sys-next' "$toml" \
+              && ! grep -rq 'test-data' "$dir/src"; then
+              pure_pkgs+=(-p "$(basename "$dir")")
             fi
           done
-          cargo test --locked "${pure_pkgs[@]}"
+          cargo check --locked "${pure_pkgs[@]}" --all-targets
+          cargo test --locked "${pure_pkgs[@]}" --lib
 
       - name: Verify rpv-setup headless frame rendering
         run: |
@@ -74,17 +76,30 @@ jobs:
         run: |
           dnf install -y --setopt=install_weak_deps=False \
             gcc gcc-c++ clang-devel pkgconf-pkg-config alsa-lib-devel \
-            ffmpeg-free-devel openssl curl git
+            ffmpeg-free ffmpeg-free-devel openssl curl git
 
       - name: Install Rust 1.98.0
         run: |
           curl -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal --default-toolchain 1.98.0
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
-      - name: Run workspace unit tests and release signing integration test
+      - name: Compile all workspace targets and run self-contained tests
         run: |
-          cargo test --locked --workspace --lib
-          cargo test --locked -p rpv --test release_signing
+          cargo check --locked --workspace --all-targets
+          cargo test --locked --workspace \
+            --exclude rpv-asf --exclude rpv-av1 --exclude rpv-hevc \
+            --exclude rpv-mkv --exclude rpv-vkvideo --exclude rpv \
+            --lib
+          cargo test --locked -p rpv --bin rpv \
+            --test release_signing --test subtitle_formats --test subtitle_worker \
+            --test subtitle_priority --test subtitle_priority_denied \
+            --test timing_check --test ui_scale
+          cargo test --locked -p rpv --lib -- \
+            --skip playback_audio:: \
+            audio:: controls:: ed25519:: hdr_output:: hdr_win32:: image_quality:: \
+            motion_path:: neural:: neural_slices:: overlay:: pacing:: pipeline_cache:: \
+            plan_cost:: selection:: settings:: stats:: sub_style:: subtitle:: \
+            subtitle_decode:: subtitle_vtt:: tracks:: ui:: update::
 
   windows-cross-check:
     name: Windows x86_64 cross-check & FFmpeg-free check

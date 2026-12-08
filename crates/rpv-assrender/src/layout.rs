@@ -1496,21 +1496,33 @@ impl LayoutEngine {
         let mut fill_ink: Option<Rect> = None;
         let mut outline_ink: Option<Rect> = None;
         let mut shadow_ink: Option<Rect> = None;
-        // Assign runs in visual order. A line start breaks the run just like libass's
-        // `trim_whitespace`, and a karaoke word start is already marked in `starts_new_run`.
+        // Assign logical runs first from `starts_new_run` (computed in logical order), then map
+        // to visual runs while walking `placed` in visual order. Walking `placed` directly with
+        // `starts_new_run` fails on RTL/BiDi lines where a logical continuation glyph lands next
+        // to a different-styled run (e.g. Arabic followed by colored Latin).
+        let mut logical_run = vec![0u32; chars.len()];
+        let mut lrun = 0u32;
+        for (i, ch) in chars.iter().enumerate() {
+            if i > 0
+                && (ch.starts_new_run || ch.drawing.is_some() || chars[i - 1].drawing.is_some())
+            {
+                lrun = lrun.saturating_add(1);
+            }
+            logical_run[i] = lrun;
+        }
         let mut char_run = vec![0u32; chars.len()];
         let mut run = 0u32;
-        let mut previous_line: Option<usize> = None;
+        let mut previous: Option<(Option<usize>, Option<u32>)> = None;
         for glyph in &placed {
             let line = line_of_char.get(&glyph.char_index).copied();
-            let starts = chars
-                .get(glyph.char_index)
-                .is_none_or(|ch| ch.starts_new_run);
-            if previous_line.is_some() && (line != previous_line || starts) {
+            let cur_logical = logical_run.get(glyph.char_index).copied();
+            if let Some((prev_line, prev_logical)) = previous
+                && (line != prev_line || cur_logical != prev_logical)
+            {
                 run = run.saturating_add(1);
             }
             char_run[glyph.char_index] = run;
-            previous_line = line;
+            previous = Some((line, cur_logical));
         }
         let mut glyphs = Vec::with_capacity(placed.len());
         let mut text_indexes = Vec::with_capacity(placed.len());

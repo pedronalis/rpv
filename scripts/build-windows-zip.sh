@@ -59,8 +59,9 @@ if not (has_ascii and has_utf16):
     sys.exit(1)
 PY
 
-# Clean CRLF config directly from packaging/rpv.conf (never legacy abrir.bat / LEIA.txt).
-sed 's/$/\r/' "$root/packaging/rpv.conf" > "$stage/rpv/rpv.conf"
+# Clean CRLF config directly from packaging/rpv.conf at `<prefix>/share/rpv/rpv.conf` so
+# `settings::packaged_path_for("<prefix>/bin/rpv.exe")` loads it automatically (never abrir.bat / LEIA.txt).
+sed 's/$/\r/' "$root/packaging/rpv.conf" > "$stage/rpv/share/rpv/rpv.conf"
 
 # Copy ONLY verified models listed in crates/rpv-nn/models.sha256 and rife426.json.
 python3 - "$root/crates/rpv-nn/models.sha256" "$models_dir" "$stage/rpv/share/rpv/models" <<'PY'
@@ -130,6 +131,11 @@ rm -f "$out_part"
 if unzip -Z1 "$out_part" | grep -iE '(^|/)(abrir\.bat|leia\.txt)$' >/dev/null; then
     rm -f "$out_part"
     echo "error: zip contains forbidden legacy QA file" >&2
+    exit 1
+fi
+if ! unzip -Z1 "$out_part" | grep -Fx 'rpv/share/rpv/rpv.conf' >/dev/null; then
+    rm -f "$out_part"
+    echo "error: zip missing rpv/share/rpv/rpv.conf" >&2
     exit 1
 fi
 

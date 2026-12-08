@@ -2330,14 +2330,15 @@ fn normalize_install_dir(raw: &str) -> String {
         .to_ascii_lowercase()
 }
 
-/// Returns `true` when `exe_path` resides in the Inno Setup `InstallLocation` directory.
+/// Returns `true` when `exe_path` resides inside the Inno Setup `InstallLocation` directory
+/// (`{app}\rpv.exe` or `{app}\bin\rpv.exe`, as installed by `packaging/windows/rpv.iss`).
 pub fn install_location_matches(reg_location: &str, exe_path: &Path) -> bool {
     let reg = normalize_install_dir(reg_location);
     let exe_norm = normalize_install_dir(&exe_path.to_string_lossy());
     let Some((exe_dir, _)) = exe_norm.rsplit_once('\\') else {
         return false;
     };
-    !reg.is_empty() && reg == exe_dir
+    !reg.is_empty() && (exe_dir == reg || exe_dir == format!("{reg}\\bin"))
 }
 
 #[cfg(windows)]
@@ -3317,9 +3318,18 @@ mod tests {
 
     #[test]
     fn install_location_matching_and_stale_temp_cleanup() {
+        // Inno Setup installs to `{app}\bin\rpv.exe` while `InstallLocation` stores `{app}`.
+        assert!(install_location_matches(
+            r"C:\Users\Pedro\AppData\Local\Programs\rpv\",
+            Path::new(r"\\?\c:\users\pedro\appdata\local\programs\rpv\bin\rpv.exe")
+        ));
         assert!(install_location_matches(
             r"C:\Users\Pedro\AppData\Local\Programs\rpv\",
             Path::new(r"\\?\c:\users\pedro\appdata\local\programs\rpv\rpv.exe")
+        ));
+        assert!(!install_location_matches(
+            r"C:\Users\Pedro\AppData\Local\Programs\rpv",
+            Path::new(r"D:\Downloads\rpv-portable\bin\rpv.exe")
         ));
         assert!(!install_location_matches(
             r"C:\Users\Pedro\AppData\Local\Programs\rpv",
