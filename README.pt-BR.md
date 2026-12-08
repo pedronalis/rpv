@@ -53,11 +53,17 @@ https://github.com/user-attachments/assets/54205dc0-38c2-45b1-9b82-9be3327b5637
 
 ## Instalar
 
-**Windows:** baixe o `rpv-setup.exe` e abra. Como o instalador ainda não é assinado, o SmartScreen avisa na primeira vez: clique em **Mais informações** e depois em **Executar assim mesmo**. Todos os lançamentos trazem `SHA256SUMS.txt` para conferência.
+**Windows:** baixe o `rpv-setup.exe` e abra, ou instale pelo Winget:
+
+```powershell
+winget install pedronalis.rpv
+```
+
+Como o instalador ainda não tem certificado Authenticode, o SmartScreen avisa na primeira vez: clique em **Mais informações** e depois em **Executar assim mesmo**.
 
 <p align="center"><img alt="Instalador do rpv" src="docs/readme/setup-pt.png" width="560"></p>
 
-**Linux:** baixe o `rpv-x86_64.AppImage` e rode:
+**Linux:** baixe o `rpv-x86_64.AppImage`, ou instale o pacote `rpv-bin` do AUR no Arch Linux (`yay -S rpv-bin`):
 
 ```sh
 chmod +x rpv-x86_64.AppImage
@@ -65,6 +71,18 @@ chmod +x rpv-x86_64.AppImage
 ```
 
 A primeira abertura já vem com a restauração ligada, como no Windows. As configurações ficam em `~/.config/rpv/rpv.conf`.
+
+**Verificar lançamentos:** cada versão traz `SHA256SUMS.txt` e a assinatura Ed25519 de 64 bytes `SHA256SUMS.txt.sig`. Salve a chave pública abaixo em `rpv-release.pub` e confira assinatura e hash:
+
+```sh
+cat <<'EOF' > rpv-release.pub
+-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEAc8Nx4iWH1BA0Ft6QHx1b8Q4crQyF2TD/KbBuHjAZFuA=
+-----END PUBLIC KEY-----
+EOF
+openssl pkeyutl -verify -pubin -inkey rpv-release.pub -rawin -in SHA256SUMS.txt -sigfile SHA256SUMS.txt.sig
+sha256sum -c --ignore-missing SHA256SUMS.txt
+```
 
 ## Compilar do código
 
@@ -75,7 +93,7 @@ cargo build --release -p rpv
 ./target/release/rpv video.mkv
 ```
 
-Os arquivos das redes não estão no repositório: extraia `usr/share/rpv/models` do AppImage (`./rpv-x86_64.AppImage --appimage-extract`) e aponte `RPV_MODELS_DIR` para essa pasta. O `scripts/install.sh` instala uma build em `~/.local`; `packaging/windows/build.sh` e `packaging/linux/build-appimage.sh` geram os arquivos da versão.
+Os arquivos das redes não estão no repositório: extraia `usr/share/rpv/models` do AppImage (`./rpv-x86_64.AppImage --appimage-extract`) e aponte `RPV_MODELS_DIR` para essa pasta. O `scripts/install.sh` instala uma build em `~/.local`; `scripts/build-windows-zip.sh`, `packaging/windows/build.sh` e `packaging/linux/build-appimage.sh` geram os arquivos da versão.
 
 ## Guia de recursos
 

@@ -91,7 +91,7 @@
             "name": "Why does Windows SmartScreen warn on rpv-setup.exe?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "The installer does not yet carry a paid Authenticode signing certificate. Every release publishes verified SHA256SUMS.txt hashes alongside the executable so you can confirm the file matches the GitHub build."
+              "text": "The installer does not yet carry a paid Authenticode signing certificate. Every release publishes SHA256SUMS.txt signed with Ed25519 (SHA256SUMS.txt.sig) alongside the installer so you can verify both the signature and file hash before running it."
             }
           }
         ]
@@ -330,6 +330,31 @@
       font-size: 13px;
       color: var(--muted);
     }
+    @media (min-width: 960px) {
+      .spec-item.wide { grid-column: span 2; }
+    }
+    .spec-item code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+      color: var(--text);
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      padding: 1px 5px;
+    }
+    .code-box {
+      margin-top: 8px;
+      padding: 10px 12px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+      color: var(--text);
+      overflow-x: auto;
+      white-space: pre;
+      line-height: 1.45;
+    }
     .faq-list {
       display: grid;
       gap: 10px;
@@ -432,7 +457,11 @@
       <dl class="specs-grid">
         <div class="spec-item">
           <dt>Release &amp; installers</dt>
-          <dd>v2026.12.5 (2026-12-07) with SHA256SUMS.txt: Windows installer 41.3 MiB, Windows portable zip 34.2 MiB, Linux AppImage 33.7 MiB.</dd>
+          <dd>v2026.12.5 (2026-12-07) with SHA256SUMS.txt and Ed25519 signature (<code>SHA256SUMS.txt.sig</code>): Windows installer 41.3 MiB, Windows portable zip 34.2 MiB, Linux AppImage 33.7 MiB.</dd>
+        </div>
+        <div class="spec-item">
+          <dt>Package managers</dt>
+          <dd>Windows via Winget: <code>winget install pedronalis.rpv</code>. Arch Linux via AUR: <code>yay -S rpv-bin</code>.</dd>
         </div>
         <div class="spec-item">
           <dt>Containers &amp; video formats</dt>
@@ -453,6 +482,13 @@
         <div class="spec-item">
           <dt>License &amp; privacy</dt>
           <dd>Free for personal use with no ads, telemetry, or account. Public Source-Available repository (All Rights Reserved, not OSI open-source).</dd>
+        </div>
+        <div class="spec-item wide">
+          <dt>Verify release signature</dt>
+          <dd>Every release signs <code>SHA256SUMS.txt</code> with Ed25519 (<code>SHA256SUMS.txt.sig</code>, pinned public key <code>MCowBQYDK2VwAyEAc8Nx4iWH1BA0Ft6QHx1b8Q4crQyF2TD/KbBuHjAZFuA=</code>).
+            <pre class="code-box">openssl pkeyutl -verify -pubin -inkey rpv-release.pub -rawin -in SHA256SUMS.txt -sigfile SHA256SUMS.txt.sig
+sha256sum -c --ignore-missing SHA256SUMS.txt</pre>
+          </dd>
         </div>
       </dl>
     </section>
@@ -478,7 +514,7 @@
         </article>
         <article class="faq-item">
           <h3>Why does Windows SmartScreen warn on rpv-setup.exe?</h3>
-          <p>The installer does not yet carry a paid Authenticode signing certificate. Every release publishes verified SHA256SUMS.txt hashes alongside the executable so you can confirm the file matches the GitHub build.</p>
+          <p>The installer does not yet carry a paid Authenticode signing certificate. Every release publishes <code>SHA256SUMS.txt</code> signed with Ed25519 (<code>SHA256SUMS.txt.sig</code>) alongside the installer so you can verify both the signature and file hash before running it.</p>
         </article>
       </div>
     </section>

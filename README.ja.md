@@ -53,11 +53,17 @@ https://github.com/user-attachments/assets/54205dc0-38c2-45b1-9b82-9be3327b5637
 
 ## インストール
 
-**Windows：** `rpv-setup.exe` をダウンロードして開きます。インストーラーにコード署名がないため、初回は SmartScreen の警告が出ます。**詳細情報** をクリックしてから **実行** を押してください。各リリースには検証用の `SHA256SUMS.txt` が同梱されています。
+**Windows：** `rpv-setup.exe` をダウンロードして開くか、Winget でインストールします。
+
+```powershell
+winget install pedronalis.rpv
+```
+
+インストーラーに Authenticode コード署名がないため、初回は SmartScreen の警告が出ます。**詳細情報** をクリックしてから **実行** を押してください。
 
 <p align="center"><img alt="rpv のインストーラー" src="docs/readme/setup-ja.png" width="560"></p>
 
-**Linux：** `rpv-x86_64.AppImage` をダウンロードして、次を実行します。
+**Linux：** `rpv-x86_64.AppImage` をダウンロードして実行するか、Arch Linux の AUR から `rpv-bin` をインストールします（`yay -S rpv-bin`）。
 
 ```sh
 chmod +x rpv-x86_64.AppImage
@@ -65,6 +71,18 @@ chmod +x rpv-x86_64.AppImage
 ```
 
 初回起動から修復が有効です（Windows と同じ）。設定は `~/.config/rpv/rpv.conf` に保存されます。
+
+**リリース検証：** 各リリースには `SHA256SUMS.txt` と 64 バイトの Ed25519 署名 `SHA256SUMS.txt.sig` が同梱されています。下の公開鍵を `rpv-release.pub` に保存して署名とハッシュを検証できます。
+
+```sh
+cat <<'EOF' > rpv-release.pub
+-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEAc8Nx4iWH1BA0Ft6QHx1b8Q4crQyF2TD/KbBuHjAZFuA=
+-----END PUBLIC KEY-----
+EOF
+openssl pkeyutl -verify -pubin -inkey rpv-release.pub -rawin -in SHA256SUMS.txt -sigfile SHA256SUMS.txt.sig
+sha256sum -c --ignore-missing SHA256SUMS.txt
+```
 
 ## ソースからビルド
 
@@ -75,7 +93,7 @@ cargo build --release -p rpv
 ./target/release/rpv video.mkv
 ```
 
-ネットワークのファイルはリポジトリに含まれていません。AppImage から `usr/share/rpv/models` を取り出し（`./rpv-x86_64.AppImage --appimage-extract`）、`RPV_MODELS_DIR` にそのフォルダーを指定してください。`scripts/install.sh` はビルドを `~/.local` にインストールし、`packaging/windows/build.sh` と `packaging/linux/build-appimage.sh` はリリース用のファイルを作ります。
+ネットワークのファイルはリポジトリに含まれていません。AppImage から `usr/share/rpv/models` を取り出し（`./rpv-x86_64.AppImage --appimage-extract`）、`RPV_MODELS_DIR` にそのフォルダーを指定してください。`scripts/install.sh` はビルドを `~/.local` にインストールし、`scripts/build-windows-zip.sh`、`packaging/windows/build.sh`、`packaging/linux/build-appimage.sh` はリリース用のファイルを作ります。
 
 ## ガイド
 

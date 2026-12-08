@@ -1,0 +1,145 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint-and-pure-tests:
+    name: Lint, pure tests & Linux FFmpeg-free check
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config binutils
+
+      - name: Install Rust 1.98.0
+        run: |
+          rustup toolchain install 1.98.0 --profile minimal --component rustfmt --component clippy
+          rustup default 1.98.0
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run clippy on workspace (excluding FFmpeg bridge)
+        run: cargo clippy --locked --workspace --exclude rpv-bridge --lib --bins -- -D warnings
+
+      - name: Run pure-Rust crate tests (without rpv-bridge)
+        run: |
+          pure_pkgs=()
+          for toml in crates/*/Cargo.toml; do
+            if ! grep -qE 'rpv-bridge|ffmpeg-sys-next' "$toml"; then
+              name=$(basename "$(dirname "$toml")")
+              pure_pkgs+=(-p "$name")
+            fi
+          done
+          cargo test --locked "${pure_pkgs[@]}"
+
+      - name: Verify rpv-setup headless frame rendering
+        run: |
+          frames_dir=$(mktemp -d)
+          cargo run --locked -p rpv-setup -- --frames "$frames_dir" --scale 1.0
+          test "$(find "$frames_dir" -maxdepth 1 -name '*.pam' | wc -l)" -eq 11
+          rm -rf "$frames_dir"
+
+      - name: Build rpv binary and verify zero FFmpeg linkage
+        run: |
+          cargo build --locked -p rpv --bin rpv
+          if readelf -d target/debug/rpv | grep -iE 'NEEDED.*\blib(avcodec|avformat|avutil|swscale|swresample)\b'; then
+            echo "error: target/debug/rpv links an FFmpeg shared library" >&2
+            exit 1
+          fi
+
+  workspace-tests:
+    name: Full workspace & bridge tests (Fedora)
+    runs-on: ubuntu-24.04
+    container:
+      image: fedora:latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Fedora toolchain and FFmpeg dev headers
+        run: |
+          dnf install -y --setopt=install_weak_deps=False \
+            gcc gcc-c++ clang-devel pkgconf-pkg-config alsa-lib-devel \
+            ffmpeg-free-devel openssl curl git
+
+      - name: Install Rust 1.98.0
+        run: |
+          curl -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal --default-toolchain 1.98.0
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Run workspace unit tests and release signing integration test
+        run: |
+          cargo test --locked --workspace --lib
+          cargo test --locked -p rpv --test release_signing
+
+  windows-cross-check:
+    name: Windows x86_64 cross-check & FFmpeg-free check
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install MinGW-w64 toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64
+
+      - name: Install Rust 1.98.0 with Windows GNU target
+        run: |
+          rustup toolchain install 1.98.0 --profile minimal --target x86_64-pc-windows-gnu
+          rustup default 1.98.0
+
+      - name: Cross-build rpv.exe and rpv-setup.exe
+        env:
+          RPV_VERSION: "2026.12.5"
+          RPV_SETUP_VERSION: "2026.12.5"
+          RPV_SETUP_ALLOW_EMPTY: "1"
+        run: |
+          cargo build --release --locked --target x86_64-pc-windows-gnu -p rpv --bin rpv
+          cargo build --release --locked --target x86_64-pc-windows-gnu -p rpv-setup
+
+      - name: Verify Windows binaries link zero FFmpeg DLLs
+        run: |
+          for exe in target/x86_64-pc-windows-gnu/release/rpv.exe target/x86_64-pc-windows-gnu/release/rpv-setup.exe; do
+            test -s "$exe"
+            if x86_64-w64-mingw32-objdump -p "$exe" | grep -iE 'DLL Name:.*\b(avcodec|avformat|avutil|swscale|swresample)'; then
+              echo "error: $exe links an FFmpeg DLL" >&2
+              exit 1
+            fi
+          done
+
+  packaging-and-metadata:
+    name: Packaging, AppStream, desktop & metadata checks
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install metadata validators
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends appstream desktop-file-utils python3
+
+      - name: Validate AppStream and desktop entry
+        run: |
+          appstreamcli validate --no-net packaging/linux/rpv.appdata.xml
+          desktop-file-validate packaging/linux/rpv.desktop
+
+      - name: Verify release metadata and scripts
+        run: |
+          python3 scripts/check-release-metadata.py
+          bash -n packaging/linux/build-appimage.sh packaging/windows/build.sh scripts/build-windows-zip.sh scripts/release-checksums.sh
+          python3 -m py_compile scripts/release-bump.py scripts/check-release-metadata.py scripts/smoke-appimage.py
+          python3 scripts/release-bump.py 2026.12.99 --date 2026-12-31 --dry-run

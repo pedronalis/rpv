@@ -13,13 +13,13 @@ When opening an issue, include what is needed to reproduce the problem:
 - Operating system and version (Windows 10/11 or Linux distro and compositor).
 - Graphics card and driver version.
 - Container, video codec, audio codec, and subtitle format if the issue happens on a specific file.
-- Terminal output (Linux) or `%LOCALAPPDATA%\rpv\log.txt` (Windows).
+- Terminal output (Linux), `%LOCALAPPDATA%\rpv\log.txt` (Windows player), or `%TEMP%\rpv-setup.log` (Windows installer).
 
 ## Opening a Pull Request
 
 1. Fork `pedronalis/rpv` on GitHub and work on a focused branch.
 2. Keep changes scoped to one problem or feature, without unrelated rewrites.
-3. Run the relevant test suite (`cargo test -p rpv-text -p rpv`) and make sure everything passes without new warnings.
+3. Run the relevant test suite (`cargo test --locked -p rpv-text -p rpv-setup -p rpv --lib`) and, when touching packaging or site files, `python3 scripts/check-release-metadata.py`. Make sure everything passes without new warnings.
 4. If you add or change interface copy, update all four languages (`pt`, `en`, `zh`, `ja`).
 5. **No third-party restoration code, shaders, or model weights.** Video restoration and motion analysis in `rpv` run on in-house Rust code and WGSL shaders. Do not submit external restoration pipelines, shaders, models, or new third-party dependencies for image processing.
 
@@ -44,13 +44,13 @@ Ao abrir uma issue, inclua os dados para reproduzir o problema:
 - Sistema operacional e versão (Windows 10/11 ou distribuição Linux e compositor).
 - Placa de vídeo e versão do driver.
 - Contêiner, codec de vídeo, áudio e formato de legenda quando acontecer em um arquivo específico.
-- Saída do terminal (Linux) ou `%LOCALAPPDATA%\rpv\log.txt` (Windows).
+- Saída do terminal (Linux), `%LOCALAPPDATA%\rpv\log.txt` (player no Windows) ou `%TEMP%\rpv-setup.log` (instalador no Windows).
 
 ## Como enviar um Pull Request
 
 1. Faça o fork de `pedronalis/rpv` no GitHub e trabalhe em uma branch dedicada.
 2. Mantenha o diff focado em um único problema ou melhoria, sem refatorações fora de escopo.
-3. Rode os testes (`cargo test -p rpv-text -p rpv`) e garanta que passem sem novos avisos.
+3. Rode os testes (`cargo test --locked -p rpv-text -p rpv-setup -p rpv --lib`) e, quando mexer em empacotamento ou no site, `python3 scripts/check-release-metadata.py`. Garanta que tudo passe sem novos avisos.
 4. Se alterar ou criar textos de interface, atualize os quatro idiomas (`pt`, `en`, `zh`, `ja`).
 5. **Sem código, shaders ou pesos de terceiros para restauração.** A restauração de imagem e a análise de movimento do `rpv` rodam em código próprio em Rust e shaders WGSL. Não envie pipelines externos, shaders, modelos ou dependências de terceiros para processamento de imagem.
 
