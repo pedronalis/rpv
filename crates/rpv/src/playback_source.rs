@@ -237,6 +237,9 @@ impl Demuxer for Rebased {
     fn display_shape(&self, stream: u32) -> Option<[u32; 2]> {
         self.inner.display_shape(stream)
     }
+    fn rotation_degrees(&self, stream: u32) -> u16 {
+        self.inner.rotation_degrees(stream)
+    }
     fn audio_coding(&self, stream: u32) -> AudioCoding {
         self.inner.audio_coding(stream)
     }

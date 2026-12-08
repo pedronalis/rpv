@@ -674,6 +674,15 @@ impl Demuxer for LinkedMkvDemuxer {
             .and_then(|local| seg.demux.display_shape(local))
             .or_else(|| self.segments[0].demux.display_shape(stream))
     }
+    fn rotation_degrees(&self, stream: u32) -> u16 {
+        let seg = &self.segments[self.active_segment_index()];
+        seg.canonical_to_local
+            .get(stream as usize)
+            .copied()
+            .flatten()
+            .map(|local| seg.demux.rotation_degrees(local))
+            .unwrap_or_else(|| self.segments[0].demux.rotation_degrees(stream))
+    }
     fn dolby_vision_profile(&self, stream: u32) -> Option<u8> {
         let seg = &self.segments[self.active_segment_index()];
         seg.canonical_to_local

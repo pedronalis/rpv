@@ -79,6 +79,8 @@ pub struct VideoMetadata {
     /// Picture shape (width:height) the container declares for non-square pixels;
     /// None draws the stored pixels square.
     pub display_shape: Option<[u32; 2]>,
+    /// Clockwise display rotation in degrees (0, 90, 180, or 270).
+    pub rotation: u16,
 }
 impl VideoMetadata {
     pub fn decoded(color: ColorInfo, depth: u8) -> Self {
@@ -103,6 +105,7 @@ impl VideoMetadata {
             cleanup_codec: None,
             stream_grain: false,
             display_shape: None,
+            rotation: 0,
         }
     }
     /// Preserve legacy raw codes without claiming that defaults were signaled.
@@ -212,6 +215,9 @@ mod tests {
         assert_eq!(raw.decoded.color.value.transfer, 1);
         assert_eq!(raw.resolve(8).metadata.color.value.transfer, 16);
         assert_eq!(f.color.transfer, 1);
+        assert_eq!(f.metadata().rotation, 0);
+        f.set_rotation(90);
+        assert_eq!(f.metadata().rotation, 90);
     }
     #[test]
     fn resolve_for_defaults_untagged_sd_to_bt601_and_hd_to_bt709_without_overriding_tags() {

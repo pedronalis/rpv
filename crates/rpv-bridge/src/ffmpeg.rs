@@ -68,6 +68,7 @@ pub fn codec(name: &str) -> Codec {
         "alac" => Codec::Alac,
         "ass" | "ssa" => Codec::Ass,
         "subrip" | "srt" => Codec::Srt,
+        "mov_text" => Codec::MovText,
         "hdmv_pgs_subtitle" => Codec::Pgs,
         "dvd_subtitle" => Codec::VobSub,
         "webvtt" => Codec::WebVtt,

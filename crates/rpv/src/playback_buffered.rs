@@ -762,9 +762,11 @@ impl Playback {
                     )
             })
     }
-    /// Plain text on screen: a sidecar file or an SRT track, drawn with a subtitle look.
+    /// Plain text on screen: a sidecar file, an SRT track, or a 3GPP/MP4 MovText track.
     pub fn plain_subtitles(&self) -> bool {
-        self.subtitles_visible && (self.sidecar_shown || self.subtitle_codec() == Some(&Codec::Srt))
+        self.subtitles_visible
+            && (self.sidecar_shown
+                || matches!(self.subtitle_codec(), Some(Codec::Srt | Codec::MovText)))
     }
     /// The codec of the subtitle track on screen; `None` without one.
     pub fn subtitle_codec(&self) -> Option<&Codec> {

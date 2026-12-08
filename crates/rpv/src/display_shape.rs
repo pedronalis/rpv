@@ -17,6 +17,28 @@ pub fn shape(visible: [u32; 2], declared: Option<[u32; 2]>) -> [u32; 2] {
     }
 }
 
+/// Displayed dimensions after applying clockwise rotation (`0`, `90`, `180`, or `270` degrees).
+/// Swaps width and height for quarter-turn rotations (`90` and `270`).
+pub fn rotated_dimensions(dims: [u32; 2], rotation_degrees: u16) -> [u32; 2] {
+    match rotation_degrees % 360 {
+        90 | 270 => [dims[1], dims[0]],
+        _ => dims,
+    }
+}
+
+/// Picture screen rectangle `[x, y, width, height]` after applying container rotation
+/// (`0`, `90`, `180`, or `270` degrees clockwise).
+pub fn rect_rotated(
+    screen: [u32; 2],
+    visible: [u32; 2],
+    declared: Option<[u32; 2]>,
+    rotation_degrees: u16,
+) -> [i32; 4] {
+    let rotated_visible = rotated_dimensions(visible, rotation_degrees);
+    let rotated_declared = declared.map(|d| rotated_dimensions(d, rotation_degrees));
+    rect(screen, rotated_visible, rotated_declared)
+}
+
 /// The picture's screen rectangle `[x, y, width, height]`: the shape fitted whole into
 /// `screen` and centred. Every site that draws the picture or something aligned to it
 /// (blit, image-quality output, subtitles, interface text) uses this one rectangle.
@@ -107,6 +129,28 @@ mod tests {
         assert_eq!(seen_size([704, 480], Some([853, 480])), [853, 480]);
         assert_eq!(seen_size([720, 480], Some([4, 3])), [640, 480]);
         assert_eq!(seen_size([720, 480], None), [720, 480]);
+    }
+
+    #[test]
+    fn rotation_swaps_axes_for_90_and_270_degrees() {
+        assert_eq!(rotated_dimensions([1920, 1080], 0), [1920, 1080]);
+        assert_eq!(rotated_dimensions([1920, 1080], 90), [1080, 1920]);
+        assert_eq!(rotated_dimensions([1920, 1080], 180), [1920, 1080]);
+        assert_eq!(rotated_dimensions([1920, 1080], 270), [1080, 1920]);
+        // Landscape 1920x1080 rotated 90 degrees CW becomes portrait 1080x1920 fitted into 2560x1440.
+        assert_eq!(
+            rect_rotated([2560, 1440], [1920, 1080], None, 90),
+            [875, 0, 810, 1440]
+        );
+        // Anamorphic shape rotates alongside stored pixels.
+        assert_eq!(
+            rect_rotated([2560, 1440], [720, 480], Some([16, 9]), 270),
+            [875, 0, 810, 1440]
+        );
+        assert_eq!(
+            rect_rotated([2560, 1440], [1920, 1080], None, 180),
+            rect([2560, 1440], [1920, 1080], None)
+        );
     }
 
     fn gcd(a: u32, b: u32) -> u32 {
