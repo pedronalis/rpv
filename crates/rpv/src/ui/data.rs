@@ -674,6 +674,7 @@ pub fn codec_name(codec: &rpv_core::Codec) -> String {
         Pcm => "PCM",
         Ass => "ASS",
         Srt => "SRT",
+        MovText => "TX3G",
         Pgs => "PGS",
         VobSub => "VobSub",
         WebVtt => "WebVTT",

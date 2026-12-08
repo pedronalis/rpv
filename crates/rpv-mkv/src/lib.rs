@@ -6,7 +6,9 @@ use rpv_core::{container::*, *};
 use std::{collections::VecDeque, path::Path, time::Duration};
 mod codec;
 mod color;
+pub mod linked;
 mod reorder;
+pub use linked::LinkedMkvDemuxer;
 #[cfg(test)]
 mod tests;
 
@@ -84,17 +86,38 @@ struct Cluster {
     end: u64,
     time: i64,
 }
+#[derive(Clone, Copy, Debug)]
+struct Cue {
+    time: i64,
+    track: u64,
+    cluster_pos: u64,
+    relative_pos: Option<u64>,
+    block_number: Option<u64>,
+}
+/// One enabled chapter atom from an ordered Matroska edition (`EditionFlagOrdered = 1`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OrderedChapter {
+    pub start_ns: u64,
+    pub end_ns: Option<u64>,
+    pub name: String,
+    pub segment_uid: Option<[u8; 16]>,
+    pub hidden: bool,
+}
 pub struct MkvDemuxer {
     input: Input,
     tracks: Vec<Track>,
     streams: Vec<StreamInfo>,
     attachments: Vec<Attachment>,
     chapters: Vec<Chapter>,
+    segment_uid: Option<[u8; 16]>,
+    prev_uid: Option<[u8; 16]>,
+    next_uid: Option<[u8; 16]>,
+    ordered_chapters: Option<Vec<OrderedChapter>>,
     segment_start: u64,
     segment_end: u64,
     first_cluster: u64,
-    /// (time, track number, absolute cluster position) from Cues, filtered to the seek track.
-    cues: Vec<(i64, u64, u64)>,
+    /// Cues filtered to the seek track, sorted by timestamp.
+    cues: Vec<Cue>,
     /// Cluster (time, position) list, built only when a seek finds no usable Cues.
     index: Option<Vec<(i64, u64)>>,
     /// Stream whose keyframes anchor seeking: the first video track, else the first audio track.
@@ -251,6 +274,94 @@ impl MkvDemuxer {
             .map(|track| track.seek_pre_roll_ns)
             .filter(|roll| *roll > 0)
     }
+    pub(crate) fn segment_uid(&self) -> Option<[u8; 16]> {
+        self.segment_uid
+    }
+    pub(crate) fn prev_uid(&self) -> Option<[u8; 16]> {
+        self.prev_uid
+    }
+    pub(crate) fn next_uid(&self) -> Option<[u8; 16]> {
+        self.next_uid
+    }
+    pub(crate) fn ordered_chapters(&self) -> Option<&[OrderedChapter]> {
+        self.ordered_chapters.as_deref()
+    }
+    /// Probes only EBML header + Segment Info to read `SegmentUID`, `PrevUID`, and `NextUID`
+    /// without parsing tracks, attachments, cues, or clusters.
+    pub(crate) fn probe_segment_ids(path: &Path) -> Result<(Option<[u8; 16]>, Option<[u8; 16]>, Option<[u8; 16]>)> {
+        let mut input = Input::open(path)?;
+        let len = input.len;
+        let (head, truncated) = header(&mut input, 0, len)?;
+        if head.id != EBML || head.unknown || truncated {
+            return Err(invalid("missing EBML header"));
+        }
+        let bytes = input.read(head.data, head.end - head.data)?;
+        if !elements(&bytes)?
+            .iter()
+            .any(|(id, data)| *id == 0x4282 && ["matroska", "webm"].contains(&text(data).as_str()))
+        {
+            return Err(invalid("not Matroska/WebM"));
+        }
+        let mut at = head.end;
+        let segment = loop {
+            let (e, _) = header(&mut input, at, len)?;
+            if e.id == SEGMENT {
+                break e;
+            }
+            if e.unknown || e.end <= at {
+                return Err(invalid("missing Segment"));
+            }
+            at = e.end;
+        };
+        let mut seek_info: Vec<u64> = Vec::new();
+        let mut pos = segment.data;
+        while pos < segment.end {
+            let Ok((e, truncated)) = header(&mut input, pos, segment.end) else {
+                break;
+            };
+            if e.id == CLUSTER || truncated || e.unknown {
+                break;
+            }
+            if e.id == INFO {
+                let data = input.read(e.data, e.end - e.data)?;
+                return parse_info_uids(&data);
+            }
+            if e.id == SEEK_HEAD
+                && let Ok(data) = input.read(e.data, e.end - e.data)
+            {
+                for (id, seek) in elements(&data).unwrap_or_default() {
+                    if id != 0x4dbb || seek_info.len() >= 16 {
+                        continue;
+                    }
+                    let (mut target, mut off) = (None, None);
+                    for (id, v) in elements(seek).unwrap_or_default() {
+                        match id {
+                            0x53ab => target = uint(v).ok(),
+                            0x53ac => off = uint(v).ok(),
+                            _ => (),
+                        }
+                    }
+                    if target == Some(INFO)
+                        && let Some(off) = off
+                        && let Some(abs) = segment.data.checked_add(off).filter(|&p| p < segment.end)
+                    {
+                        seek_info.push(abs);
+                    }
+                }
+            }
+            pos = e.end;
+        }
+        for info_at in seek_info {
+            if let Ok((e, false)) = header(&mut input, info_at, segment.end)
+                && e.id == INFO
+                && !e.unknown
+                && let Ok(data) = input.read(e.data, e.end - e.data)
+            {
+                return parse_info_uids(&data);
+            }
+        }
+        Ok((None, None, None))
+    }
     fn parse(mut input: Input) -> Result<Self> {
         let len = input.len;
         let (head, truncated) = header(&mut input, 0, len)?;
@@ -282,6 +393,10 @@ impl MkvDemuxer {
             streams: vec![],
             attachments: vec![],
             chapters: vec![],
+            segment_uid: None,
+            prev_uid: None,
+            next_uid: None,
+            ordered_chapters: None,
             segment_start: segment.data,
             segment_end: segment.end,
             first_cluster: segment.end,
@@ -365,46 +480,179 @@ impl MkvDemuxer {
         if let Some(track) = anchor {
             this.seek_stream = Some(track.info.index);
             let number = track.number;
-            if this.cues.iter().any(|c| c.1 == number) {
-                this.cues.retain(|c| c.1 == number);
+            if this.cues.iter().any(|c| c.track == number) {
+                this.cues.retain(|c| c.track == number);
             }
         }
-        this.cues.sort_unstable_by_key(|c| c.0);
+        this.cues.sort_unstable_by_key(|c| c.time);
         this.top = this.first_cluster;
         this.start = this.first_ticks().filter(|&ticks| ticks > 0);
         if let (Some(start), Some(duration)) = (this.start_time(), this.duration)
-            && this.duration_is_end_time(duration)
+            && this.duration_is_end_time(duration, start)
         {
             this.duration = Some(duration.saturating_sub(start));
         }
         Ok(this)
     }
     /// Muxers disagree on `Duration` when the clock does not start at zero: FFmpeg writes
-    /// the end time, mkvmerge (`--split ... --link`, `--sync`) the length. Cue times are on
-    /// the absolute clock, so a Duration that reaches the last cue is an end time; one that
-    /// falls short of it, or a file without Cues, is a length, as FFmpeg reads it.
-    fn duration_is_end_time(&self, duration: Duration) -> bool {
-        self.cues.last().is_some_and(|&(time, _, _)| {
-            duration.as_nanos() >= time.max(0) as u128 * self.scale as u128
-        })
+    /// the end time, mkvmerge (`--split ... --link`, `--sync`) the length. Measure the actual
+    /// last cluster's end timestamp and compare `duration` against `end` vs `end - start`.
+    fn duration_is_end_time(&mut self, duration: Duration, start: Duration) -> bool {
+        let Some(last_ticks) = self.last_cluster_end_ticks() else {
+            return false;
+        };
+        if last_ticks <= 0 {
+            return false;
+        }
+        let end_ns = (last_ticks as u128).saturating_mul(self.scale as u128);
+        let start_ns = start.as_nanos();
+        if end_ns < start_ns {
+            return false;
+        }
+        let length_ns = end_ns - start_ns;
+        let dur_ns = duration.as_nanos();
+        dur_ns.abs_diff(end_ns) < dur_ns.abs_diff(length_ns)
     }
-    /// FFmpeg's `start_time`: the earliest audio or video block of the first cluster. A
-    /// `CodecDelay` moves the packet earlier but its priming is never heard, so, as in FFmpeg,
-    /// the block time itself is where sound starts. Only block headers are read.
-    fn first_ticks(&mut self) -> Option<i64> {
-        let (cluster, _) = header(&mut self.input, self.first_cluster, self.segment_end).ok()?;
+    /// Finds the last cluster in the segment (starting from the last valid cue, else a bounded
+    /// tail/cluster scan) and returns the greatest block end timestamp in ticks.
+    fn last_cluster_end_ticks(&mut self) -> Option<i64> {
+        let mut last_cluster = None;
+        for i in (0..self.cues.len()).rev() {
+            let pos = self.cues[i].cluster_pos;
+            if self.is_cluster(pos) {
+                last_cluster = Some(pos);
+                break;
+            }
+        }
+        if let Some(start_at) = last_cluster {
+            let mut at = start_at;
+            for _ in 0..4096 {
+                if at >= self.segment_end {
+                    break;
+                }
+                let Ok((e, _)) = header(&mut self.input, at, self.segment_end) else {
+                    break;
+                };
+                if e.id == CLUSTER {
+                    last_cluster = Some(at);
+                    if e.unknown {
+                        let mut child = e.data;
+                        let mut next = self.segment_end;
+                        for _ in 0..8192 {
+                            if child >= e.end {
+                                break;
+                            }
+                            let Ok((c, truncated)) = header(&mut self.input, child, e.end) else {
+                                break;
+                            };
+                            if LEVEL1.contains(&c.id) {
+                                next = child;
+                                break;
+                            }
+                            if truncated || c.unknown || c.end <= child {
+                                break;
+                            }
+                            child = c.end;
+                        }
+                        if next <= at {
+                            break;
+                        }
+                        at = next;
+                    } else if e.end > at {
+                        at = e.end;
+                    } else {
+                        break;
+                    }
+                } else if !e.unknown && e.end > at {
+                    at = e.end;
+                } else {
+                    break;
+                }
+            }
+        } else if self.first_cluster < self.segment_end {
+            const SMALL_SEGMENT: u64 = 8 << 20;
+            const TAIL_WINDOW: u64 = 4 << 20;
+            if self.segment_end - self.first_cluster <= SMALL_SEGMENT {
+                let mut at = self.first_cluster;
+                for _ in 0..4096 {
+                    if at >= self.segment_end {
+                        break;
+                    }
+                    let Ok((e, _)) = header(&mut self.input, at, self.segment_end) else {
+                        break;
+                    };
+                    if e.id == CLUSTER {
+                        last_cluster = Some(at);
+                        if e.unknown {
+                            let mut child = e.data;
+                            let mut next = self.segment_end;
+                            for _ in 0..8192 {
+                                if child >= e.end {
+                                    break;
+                                }
+                                let Ok((c, truncated)) = header(&mut self.input, child, e.end)
+                                else {
+                                    break;
+                                };
+                                if LEVEL1.contains(&c.id) {
+                                    next = child;
+                                    break;
+                                }
+                                if truncated || c.unknown || c.end <= child {
+                                    break;
+                                }
+                                child = c.end;
+                            }
+                            if next <= at {
+                                break;
+                            }
+                            at = next;
+                        } else if e.end > at {
+                            at = e.end;
+                        } else {
+                            break;
+                        }
+                    } else if !e.unknown && e.end > at {
+                        at = e.end;
+                    } else {
+                        break;
+                    }
+                }
+            } else {
+                let mut at = self
+                    .segment_end
+                    .saturating_sub(TAIL_WINDOW)
+                    .max(self.first_cluster);
+                while at + 4 <= self.segment_end {
+                    let n = (self.segment_end - at).min(1 << 16);
+                    let Ok(chunk) = self.input.read(at, n) else {
+                        break;
+                    };
+                    for i in 0..chunk.len().saturating_sub(3) {
+                        if chunk[i..i + 4] == [0x1f, 0x43, 0xb6, 0x75]
+                            && self.plausible_cluster(at + i as u64)
+                        {
+                            last_cluster = Some(at + i as u64);
+                        }
+                    }
+                    if n < 4 {
+                        break;
+                    }
+                    at += n - 3;
+                }
+            }
+        }
+        let cluster_at = last_cluster?;
+        self.measure_cluster_end(cluster_at)
+    }
+    fn measure_cluster_end(&mut self, cluster_at: u64) -> Option<i64> {
+        let (cluster, _) = header(&mut self.input, cluster_at, self.segment_end).ok()?;
         if cluster.id != CLUSTER {
             return None;
         }
-        let mut wanted: Vec<u64> = self
-            .tracks
-            .iter()
-            .filter(|t| matches!(t.info.kind, StreamKind::Video | StreamKind::Audio))
-            .map(|t| t.number)
-            .collect();
-        let (mut time, mut first, mut at) = (0i64, None::<i64>, cluster.data);
-        for _ in 0..256 {
-            if wanted.is_empty() {
+        let (mut time, mut max_end, mut at) = (0i64, None::<i64>, cluster.data);
+        for _ in 0..8192 {
+            if at >= cluster.end {
                 break;
             }
             let Ok((e, truncated)) = header(&mut self.input, at, cluster.end) else {
@@ -414,15 +662,24 @@ impl MkvDemuxer {
                 break;
             }
             at = e.end;
-            let block = match e.id {
+            let (block, explicit_dur) = match e.id {
                 TIMESTAMP => {
-                    time = uint(&self.input.read(e.data, e.end - e.data).ok()?).ok()? as i64;
+                    let Ok(bytes) = self.input.read(e.data, e.end - e.data) else {
+                        continue;
+                    };
+                    let Ok(raw) = uint(&bytes) else {
+                        continue;
+                    };
+                    if let Ok(t) = i64::try_from(raw) {
+                        time = t;
+                        max_end = Some(max_end.map_or(t, |m| m.max(t)));
+                    }
                     continue;
                 }
-                0xa3 => e,
+                0xa3 => (e, None),
                 0xa0 => {
                     let mut child_at = e.data;
-                    let mut found = None;
+                    let (mut found, mut dur) = (None, None);
                     while child_at < e.end {
                         let Ok((child, bad)) = header(&mut self.input, child_at, e.end) else {
                             break;
@@ -431,23 +688,31 @@ impl MkvDemuxer {
                             break;
                         }
                         child_at = child.end;
-                        if child.id == 0xa1 {
-                            found = Some(child);
-                            break;
+                        match child.id {
+                            0xa1 => found = Some(child),
+                            0x9b => {
+                                dur = self
+                                    .input
+                                    .read(child.data, child.end - child.data)
+                                    .ok()
+                                    .and_then(|v| uint(&v).ok())
+                                    .and_then(|v| i64::try_from(v).ok());
+                            }
+                            _ => (),
                         }
                     }
                     let Some(block) = found else {
                         continue;
                     };
-                    block
+                    (block, dur)
                 }
                 _ => continue,
             };
             let Ok(bytes) = self
                 .input
-                .read(block.data, (block.end - block.data).min(11))
+                .read(block.data, (block.end - block.data).min(13))
             else {
-                break;
+                continue;
             };
             let mut cursor = 0;
             let Ok((number, _)) = vint(&bytes, &mut cursor, false) else {
@@ -456,12 +721,144 @@ impl MkvDemuxer {
             let Some(rel) = bytes.get(cursor..cursor + 2) else {
                 continue;
             };
-            let Some(position) = wanted.iter().position(|&n| n == number) else {
+            let flags = bytes.get(cursor + 2).copied().unwrap_or(0);
+            let rel_ticks = i16::from_be_bytes([rel[0], rel[1]]) as i64;
+            let Some(pts) = time.checked_add(rel_ticks) else {
                 continue;
             };
-            wanted.swap_remove(position);
-            let pts = time + i16::from_be_bytes([rel[0], rel[1]]) as i64;
-            first = Some(first.map_or(pts, |f| f.min(pts)));
+            let dur = explicit_dur.unwrap_or_else(|| {
+                let Some(track) = self.tracks.iter().find(|t| t.number == number) else {
+                    return 0;
+                };
+                if track.default_ns == 0 {
+                    return 0;
+                }
+                let count = if (flags >> 1) & 3 != 0 {
+                    bytes.get(cursor + 3).map_or(1u64, |&c| c as u64 + 1)
+                } else {
+                    1
+                };
+                ((track.default_ns as u128 * count as u128) / self.scale as u128)
+                    .min(i64::MAX as u128) as i64
+            });
+            let end = pts.saturating_add(dur.max(0));
+            max_end = Some(max_end.map_or(end, |m| m.max(end)));
+        }
+        max_end
+    }
+    /// FFmpeg's `start_time`: the earliest audio or video block at the start of the stream,
+    /// inspecting up to `reorder + 1` (capped at 16) blocks per track so B-frames do not
+    /// inflate the start timestamp. A `CodecDelay` moves the packet earlier but its priming
+    /// is never heard, so, as in FFmpeg, the block time itself is where sound starts.
+    fn first_ticks(&mut self) -> Option<i64> {
+        let mut wanted: Vec<(u64, usize)> = self
+            .tracks
+            .iter()
+            .filter(|t| matches!(t.info.kind, StreamKind::Video | StreamKind::Audio))
+            .map(|t| (t.number, (t.reorder + 1).min(16)))
+            .collect();
+        if wanted.is_empty() {
+            return None;
+        }
+        let mut first = None::<i64>;
+        let mut cluster_at = self.first_cluster;
+        let mut steps = 0usize;
+        while !wanted.is_empty() && cluster_at < self.segment_end && steps < 256 {
+            let Ok((cluster, _)) = header(&mut self.input, cluster_at, self.segment_end) else {
+                break;
+            };
+            if cluster.id != CLUSTER {
+                if cluster.unknown || cluster.end <= cluster_at {
+                    break;
+                }
+                cluster_at = cluster.end;
+                steps += 1;
+                continue;
+            }
+            let (mut time, mut at, mut next_cluster) = (0i64, cluster.data, cluster.end);
+            while at < cluster.end && !wanted.is_empty() && steps < 256 {
+                steps += 1;
+                let Ok((e, truncated)) = header(&mut self.input, at, cluster.end) else {
+                    next_cluster = self.segment_end;
+                    break;
+                };
+                if LEVEL1.contains(&e.id) {
+                    next_cluster = at;
+                    break;
+                }
+                if truncated || e.unknown || e.end <= at {
+                    next_cluster = self.segment_end;
+                    break;
+                }
+                at = e.end;
+                let block = match e.id {
+                    TIMESTAMP => {
+                        let Ok(bytes) = self.input.read(e.data, e.end - e.data) else {
+                            break;
+                        };
+                        let Ok(raw) = uint(&bytes) else {
+                            break;
+                        };
+                        let Ok(t) = i64::try_from(raw) else {
+                            break;
+                        };
+                        time = t;
+                        continue;
+                    }
+                    0xa3 => e,
+                    0xa0 => {
+                        let mut child_at = e.data;
+                        let mut found = None;
+                        while child_at < e.end {
+                            let Ok((child, bad)) = header(&mut self.input, child_at, e.end) else {
+                                break;
+                            };
+                            if bad || child.unknown || child.end <= child_at {
+                                break;
+                            }
+                            child_at = child.end;
+                            if child.id == 0xa1 {
+                                found = Some(child);
+                                break;
+                            }
+                        }
+                        let Some(block) = found else {
+                            continue;
+                        };
+                        block
+                    }
+                    _ => continue,
+                };
+                let Ok(bytes) = self
+                    .input
+                    .read(block.data, (block.end - block.data).min(11))
+                else {
+                    break;
+                };
+                let mut cursor = 0;
+                let Ok((number, _)) = vint(&bytes, &mut cursor, false) else {
+                    continue;
+                };
+                let Some(rel) = bytes.get(cursor..cursor + 2) else {
+                    continue;
+                };
+                let Some(position) = wanted.iter().position(|&(n, _)| n == number) else {
+                    continue;
+                };
+                let rel_ticks = i16::from_be_bytes([rel[0], rel[1]]) as i64;
+                let Some(pts) = time.checked_add(rel_ticks) else {
+                    continue;
+                };
+                first = Some(first.map_or(pts, |f| f.min(pts)));
+                wanted[position].1 -= 1;
+                if wanted[position].1 == 0 {
+                    wanted.swap_remove(position);
+                }
+            }
+            if next_cluster <= cluster_at {
+                break;
+            }
+            cluster_at = next_cluster;
         }
         first
     }
@@ -505,6 +902,15 @@ impl MkvDemuxer {
                     match id {
                         0x2ad7b1 => self.scale = uint(value)?,
                         0x4489 => meta.duration_ticks = float(value).ok(),
+                        0x73a4 if value.len() == 16 => {
+                            self.segment_uid = value.try_into().ok();
+                        }
+                        0x3cb923 if value.len() == 16 => {
+                            self.prev_uid = value.try_into().ok();
+                        }
+                        0x3eb923 if value.len() == 16 => {
+                            self.next_uid = value.try_into().ok();
+                        }
                         _ => (),
                     }
                 }
@@ -534,7 +940,9 @@ impl MkvDemuxer {
                 if e.end - e.data <= MAX_ELEMENT
                     && let Ok(data) = self.input.read(e.data, e.end - e.data)
                 {
-                    self.chapters = read_chapters(&data);
+                    let (chapters, ordered) = read_chapters(&data);
+                    self.chapters = chapters;
+                    self.ordered_chapters = ordered;
                 }
             }
             CUES => {
@@ -596,29 +1004,38 @@ impl MkvDemuxer {
                 match id {
                     0xb3 => time = Some(uint(value)? as i64),
                     0xb7 => {
-                        let (mut track, mut position) = (0, None);
+                        let (mut track, mut position, mut relative, mut block_num) =
+                            (0, None, None, None);
                         for (id, value) in elements(value)? {
                             match id {
                                 0xf7 => track = uint(value)?,
                                 0xf1 => position = Some(uint(value)?),
+                                0xf0 => relative = uint(value).ok(),
+                                0x5378 => block_num = uint(value).ok(),
                                 _ => (),
                             }
                         }
                         if let Some(position) = position {
-                            positions.push((track, position));
+                            positions.push((track, position, relative, block_num));
                         }
                     }
                     _ => (),
                 }
             }
             let Some(time) = time else { continue };
-            for (track, position) in positions {
-                if let Some(at) = self
+            for (track, position, relative_pos, block_number) in positions {
+                if let Some(cluster_pos) = self
                     .segment_start
                     .checked_add(position)
                     .filter(|&p| p < self.segment_end)
                 {
-                    self.cues.push((time, track, at));
+                    self.cues.push(Cue {
+                        time,
+                        track,
+                        cluster_pos,
+                        relative_pos,
+                        block_number,
+                    });
                 }
             }
         }
@@ -790,6 +1207,315 @@ impl MkvDemuxer {
             self.index = Some(list);
         }
         self.index.as_deref().unwrap_or_default()
+    }
+    fn resolve_cue_position(&mut self, cue: Cue) -> Option<(Cluster, u64)> {
+        if cue.relative_pos.is_none() && cue.block_number.is_none_or(|n| n <= 1) {
+            return None;
+        }
+        let (ce, _) = header(&mut self.input, cue.cluster_pos, self.segment_end).ok()?;
+        if ce.id != CLUSTER {
+            return None;
+        }
+        // Read the cluster's Timestamp element (almost always the first child).
+        let mut cluster_time = 0i64;
+        let mut scan = ce.data;
+        for _ in 0..16 {
+            if scan >= ce.end {
+                break;
+            }
+            let Ok((c, truncated)) = header(&mut self.input, scan, ce.end) else {
+                break;
+            };
+            if LEVEL1.contains(&c.id) || truncated || c.unknown || c.end <= scan {
+                break;
+            }
+            if c.id == TIMESTAMP {
+                if let Ok(v) = self.input.read(c.data, c.end - c.data)
+                    && let Ok(raw) = uint(&v)
+                    && let Ok(t) = i64::try_from(raw)
+                {
+                    cluster_time = t;
+                }
+                break;
+            }
+            if matches!(c.id, 0xa3 | 0xa0) {
+                break;
+            }
+            scan = c.end;
+        }
+        if let Some(rel) = cue.relative_pos
+            && let Some(block_at) = ce.data.checked_add(rel).filter(|&p| p < ce.end)
+            && let Ok((be, false)) = header(&mut self.input, block_at, ce.end)
+            && !be.unknown
+            && matches!(be.id, 0xa3 | 0xa0)
+        {
+            return Some((
+                Cluster {
+                    end: ce.end,
+                    time: cluster_time,
+                },
+                block_at,
+            ));
+        }
+        if let Some(block_num) = cue.block_number.filter(|&n| n > 1) {
+            let mut at = ce.data;
+            let mut seen = 0u64;
+            for _ in 0..65536 {
+                if at >= ce.end {
+                    break;
+                }
+                let Ok((c, truncated)) = header(&mut self.input, at, ce.end) else {
+                    break;
+                };
+                if LEVEL1.contains(&c.id) || truncated || c.unknown || c.end <= at {
+                    break;
+                }
+                if c.id == TIMESTAMP {
+                    if let Ok(v) = self.input.read(c.data, c.end - c.data)
+                        && let Ok(raw) = uint(&v)
+                        && let Ok(t) = i64::try_from(raw)
+                    {
+                        cluster_time = t;
+                    }
+                } else if matches!(c.id, 0xa3 | 0xa0) {
+                    seen += 1;
+                    if seen == block_num {
+                        return Some((
+                            Cluster {
+                                end: ce.end,
+                                time: cluster_time,
+                            },
+                            at,
+                        ));
+                    }
+                }
+                at = c.end;
+            }
+        }
+        None
+    }
+    /// Pre-enqueues only audio packets in `[target - SeekPreRoll, cue_time)` from blocks
+    /// strictly preceding `stop_at` without backing up the video GOP keyframe.
+    fn enqueue_audio_pre_roll(
+        &mut self,
+        target_ticks: i64,
+        cue_time: i64,
+        target_cluster: u64,
+        stop_in_target: Option<u64>,
+    ) {
+        if self.only_track.is_some() {
+            return;
+        }
+        const MAX_PRE_ROLL_NS: u64 = 5_000_000_000;
+        let pre_roll_tracks: Vec<(u64, u32, i64, i64)> = self
+            .tracks
+            .iter()
+            .filter(|t| t.info.kind == StreamKind::Audio && t.seek_pre_roll_ns > 0)
+            .filter_map(|t| {
+                let roll_ticks = t.seek_pre_roll_ns.min(MAX_PRE_ROLL_NS).div_ceil(self.scale) as i64;
+                let roll_start = target_ticks.saturating_sub(roll_ticks);
+                (roll_start < cue_time).then_some((
+                    t.number,
+                    t.info.index,
+                    roll_start,
+                    t.delay_ticks(self.scale).max(0),
+                ))
+            })
+            .collect();
+        if pre_roll_tracks.is_empty() {
+            return;
+        }
+        let earliest_roll = pre_roll_tracks
+            .iter()
+            .map(|&(_, _, start, delay)| start.saturating_sub(delay))
+            .min()
+            .unwrap();
+        let search_from = self
+            .cues
+            .iter()
+            .rev()
+            .find(|c| c.time <= earliest_roll && c.cluster_pos <= target_cluster)
+            .map(|c| c.cluster_pos)
+            .filter(|&pos| self.is_cluster(pos))
+            .unwrap_or(self.first_cluster);
+        let mut prior_clusters: Vec<(u64, i64)> = Vec::new();
+        let mut at = search_from;
+        for _ in 0..4096 {
+            if at >= target_cluster || at >= self.segment_end {
+                break;
+            }
+            let Ok((ce, _)) = header(&mut self.input, at, self.segment_end) else {
+                break;
+            };
+            if ce.id != CLUSTER {
+                if ce.unknown || ce.end <= at {
+                    break;
+                }
+                at = ce.end;
+                continue;
+            }
+            let (mut time, mut child, mut next) = (0i64, ce.data, ce.end);
+            while child < ce.end {
+                let Ok((c, truncated)) = header(&mut self.input, child, ce.end) else {
+                    break;
+                };
+                if LEVEL1.contains(&c.id) {
+                    next = child;
+                    break;
+                }
+                if c.id == TIMESTAMP {
+                    if let Ok(v) = self.input.read(c.data, c.end - c.data)
+                        && let Ok(raw) = uint(&v)
+                        && let Ok(t) = i64::try_from(raw)
+                    {
+                        time = t;
+                    }
+                    if !ce.unknown {
+                        break;
+                    }
+                }
+                if truncated || c.unknown || c.end <= child {
+                    break;
+                }
+                child = c.end;
+            }
+            prior_clusters.push((at, time));
+            if next <= at {
+                break;
+            }
+            at = next;
+        }
+        let start_idx = prior_clusters
+            .iter()
+            .rposition(|&(_, t)| t <= earliest_roll)
+            .unwrap_or(0);
+        let mut clusters_to_scan: Vec<(u64, Option<u64>)> = prior_clusters[start_idx..]
+            .iter()
+            .map(|&(pos, _)| (pos, None))
+            .collect();
+        if let Some(stop_block) = stop_in_target {
+            clusters_to_scan.push((target_cluster, Some(stop_block)));
+        }
+        let mut kept: VecDeque<Queued> = VecDeque::new();
+        let mut blocks_checked = 0usize;
+        for (cluster_pos, stop_at) in clusters_to_scan {
+            if blocks_checked >= 4096 {
+                break;
+            }
+            let Ok((ce, _)) = header(&mut self.input, cluster_pos, self.segment_end) else {
+                continue;
+            };
+            if ce.id != CLUSTER {
+                continue;
+            }
+            let limit = stop_at.map_or(ce.end, |s| s.min(ce.end));
+            let (mut time, mut pos) = (0i64, ce.data);
+            while pos < limit && blocks_checked < 4096 {
+                let Ok((e, truncated)) = header(&mut self.input, pos, limit) else {
+                    break;
+                };
+                if LEVEL1.contains(&e.id) || truncated || e.unknown || e.end <= pos {
+                    break;
+                }
+                pos = e.end;
+                if e.id == TIMESTAMP {
+                    if let Ok(v) = self.input.read(e.data, e.end - e.data)
+                        && let Ok(raw) = uint(&v)
+                        && let Ok(t) = i64::try_from(raw)
+                    {
+                        time = t;
+                    }
+                    continue;
+                }
+                if !matches!(e.id, 0xa3 | 0xa0) {
+                    continue;
+                }
+                blocks_checked += 1;
+                let Some(track_num) = self.peek_block_track(e) else {
+                    continue;
+                };
+                let Some(&(_, stream_idx, roll_start, _)) =
+                    pre_roll_tracks.iter().find(|&&(n, _, _, _)| n == track_num)
+                else {
+                    continue;
+                };
+                let Ok(data) = self.input.read(e.data, e.end - e.data) else {
+                    continue;
+                };
+                let before = self.pending.len();
+                match e.id {
+                    0xa3 => {
+                        let _ = self.block(&data, time, false, None, &[], None);
+                    }
+                    0xa0 => {
+                        if let Ok(children) = elements(&data) {
+                            let key = !children.iter().any(|(id, _)| *id == 0xfb);
+                            let duration = children
+                                .iter()
+                                .find(|(id, _)| *id == 0x9b)
+                                .and_then(|(_, v)| uint(v).ok());
+                            let discard_ns = children
+                                .iter()
+                                .find(|(id, _)| *id == 0x75a2)
+                                .and_then(|(_, v)| signed(v))
+                                .filter(|&ns| ns > 0)
+                                .map(|ns| ns as u64);
+                            if let Some((_, block)) = children.iter().find(|(id, _)| *id == 0xa1) {
+                                let additions = parse_additions(&children);
+                                let _ = self.block(
+                                    block,
+                                    time,
+                                    key,
+                                    duration,
+                                    &additions,
+                                    discard_ns,
+                                );
+                            }
+                        }
+                    }
+                    _ => (),
+                }
+                for queued in self.pending.drain(before..) {
+                    if queued.packet.stream == stream_idx
+                        && let Some(pts) = queued.packet.pts
+                        && pts < cue_time
+                        && (pts >= roll_start
+                            || queued
+                                .packet
+                                .duration
+                                .is_some_and(|d| d > 0 && pts.saturating_add(d) > roll_start))
+                    {
+                        kept.push_back(queued);
+                    }
+                }
+            }
+        }
+        self.pending = kept;
+    }
+    fn peek_block_track(&mut self, e: Element) -> Option<u64> {
+        let block = if e.id == 0xa3 {
+            e
+        } else {
+            let mut at = e.data;
+            let mut found = None;
+            while at < e.end {
+                let (child, truncated) = header(&mut self.input, at, e.end).ok()?;
+                if truncated || child.unknown || child.end <= at {
+                    return None;
+                }
+                at = child.end;
+                if child.id == 0xa1 {
+                    found = Some(child);
+                    break;
+                }
+            }
+            found?
+        };
+        let bytes = self
+            .input
+            .read(block.data, (block.end - block.data).min(8))
+            .ok()?;
+        vint(&bytes, &mut 0, false).ok().map(|(n, _)| n)
     }
 }
 #[derive(Default)]
@@ -981,40 +1707,74 @@ impl Demuxer for MkvDemuxer {
             .cues
             .iter()
             .rev()
-            .find(|c| c.0 <= ticks)
+            .find(|c| c.time <= ticks)
             .or(self.cues.first())
-            .map(|c| c.2);
-        let (target, need_key) = match cue {
-            Some(at) if self.is_cluster(at) => (at, false),
+            .copied();
+        let (target_cluster, cue_time, block_cursor, need_key) = match cue {
+            Some(c) if self.is_cluster(c.cluster_pos) => {
+                let resolved = self.resolve_cue_position(c);
+                (c.cluster_pos, c.time, resolved, false)
+            }
             _ => {
                 let first = self.first_cluster;
                 let index = self.index();
-                let at = index
+                let (time, at) = index
                     .iter()
                     .rev()
                     .find(|c| c.0 <= ticks)
                     .or(index.first())
-                    .map_or(first, |c| c.1);
-                (at, true)
+                    .copied()
+                    .unwrap_or((0, first));
+                (at, time, None, true)
             }
         };
-        self.top = target;
-        self.cluster = None;
         self.pending.clear();
         self.last_additions.clear();
         self.last_discard_ns = None;
-        self.need_key = need_key && self.seek_stream.is_some();
         for track in &mut self.tracks {
             track.pts.clear();
         }
+        self.enqueue_audio_pre_roll(
+            ticks,
+            cue_time,
+            target_cluster,
+            block_cursor.map(|(_, block_at)| block_at),
+        );
+        if let Some((cluster, block_at)) = block_cursor {
+            self.cluster = Some(cluster);
+            self.cursor = block_at;
+            self.top = cluster.end;
+        } else {
+            self.top = target_cluster;
+            self.cluster = None;
+            self.cursor = 0;
+        }
+        self.need_key = need_key && self.seek_stream.is_some();
         Ok(())
     }
 }
 /// Reads an EBML signed integer (two's complement in its declared width).
-/// Chapters of the edition marked default, else the first edition: the top-level atoms that are
-/// neither hidden nor disabled, named by the first string of their first `ChapterDisplay`.
+fn parse_info_uids(data: &[u8]) -> Result<(Option<[u8; 16]>, Option<[u8; 16]>, Option<[u8; 16]>)> {
+    let (mut seg, mut prev, mut next) = (None, None, None);
+    for (id, value) in elements(data)? {
+        if value.len() != 16 {
+            continue;
+        }
+        match id {
+            0x73a4 => seg = value.try_into().ok(),
+            0x3cb923 => prev = value.try_into().ok(),
+            0x3eb923 => next = value.try_into().ok(),
+            _ => (),
+        }
+    }
+    Ok((seg, prev, next))
+}
+
+/// Chapters of the edition marked default (and not hidden), else the first non-hidden edition:
+/// returns the plain `Chapter` list and, when `EditionFlagOrdered = 1`, the ordered chapter
+/// atoms in document order so `LinkedMkvDemuxer` can build the virtual timeline.
 /// Times are nanoseconds on the segment clock, whatever the `TimestampScale`.
-fn read_chapters(data: &[u8]) -> Vec<Chapter> {
+fn read_chapters(data: &[u8]) -> (Vec<Chapter>, Option<Vec<OrderedChapter>>) {
     let editions: Vec<&[u8]> = elements(data)
         .unwrap_or_default()
         .into_iter()
@@ -1028,19 +1788,31 @@ fn read_chapters(data: &[u8]) -> Vec<Chapter> {
             .find(|(id, _)| *id == wanted)
             .and_then(|(_, value)| uint(value).ok())
     };
-    let Some(edition) = editions
+    let visible: Vec<&[u8]> = editions
+        .iter()
+        .copied()
+        .filter(|e| flag(e, 0x45bd).unwrap_or(0) == 0)
+        .collect();
+    let pool = if visible.is_empty() {
+        &editions
+    } else {
+        &visible
+    };
+    let Some(edition) = pool
         .iter()
         .find(|e| flag(e, 0x45db) == Some(1))
-        .or(editions.first())
+        .or(pool.first())
     else {
-        return vec![];
+        return (vec![], None);
     };
+    let is_ordered = flag(edition, 0x45dd) == Some(1);
     let mut chapters = Vec::new();
+    let mut ordered = Vec::new();
     for (id, atom) in elements(edition).unwrap_or_default() {
-        if id != 0xb6 || chapters.len() >= 4096 {
+        if id != 0xb6 || (chapters.len() >= 4096 && ordered.len() >= 4096) {
             continue;
         }
-        let (mut start, mut end, mut name) = (None, None, None);
+        let (mut start, mut end, mut name, mut segment_uid) = (None, None, None, None);
         let (mut hidden, mut enabled) = (false, true);
         for (id, value) in elements(atom).unwrap_or_default() {
             match id {
@@ -1048,6 +1820,7 @@ fn read_chapters(data: &[u8]) -> Vec<Chapter> {
                 0x92 => end = uint(value).ok(),
                 0x98 => hidden = uint(value).is_ok_and(|v| v != 0),
                 0x4598 => enabled = uint(value).map_or(true, |v| v != 0),
+                0x6e67 if value.len() == 16 => segment_uid = value.try_into().ok(),
                 0x80 if name.is_none() => {
                     name = elements(value)
                         .unwrap_or_default()
@@ -1058,17 +1831,32 @@ fn read_chapters(data: &[u8]) -> Vec<Chapter> {
                 _ => (),
             }
         }
-        let Some(start) = start.filter(|_| !hidden && enabled) else {
+        let Some(start) = start.filter(|_| enabled) else {
             continue;
         };
-        chapters.push(Chapter {
-            start: Duration::from_nanos(start),
-            end: end.filter(|&e| e > start).map(Duration::from_nanos),
-            name: name.unwrap_or_default(),
-        });
+        let end = end.filter(|&e| e > start);
+        let name = name.unwrap_or_default();
+        if is_ordered {
+            ordered.push(OrderedChapter {
+                start_ns: start,
+                end_ns: end,
+                name: name.clone(),
+                segment_uid,
+                hidden,
+            });
+        }
+        if !hidden {
+            chapters.push(Chapter {
+                start: Duration::from_nanos(start),
+                end: end.map(Duration::from_nanos),
+                name,
+            });
+        }
     }
-    chapters.sort_by_key(|c| c.start);
-    chapters
+    if !is_ordered {
+        chapters.sort_by_key(|c| c.start);
+    }
+    (chapters, (is_ordered && !ordered.is_empty()).then_some(ordered))
 }
 
 fn signed(data: &[u8]) -> Option<i64> {
@@ -1445,13 +2233,32 @@ fn lacing(data: &[u8], at: &mut usize, mode: u8) -> Result<Vec<usize>> {
     );
     Ok(sizes)
 }
+/// Extracts the sample count of an E-AC-3 syncframe from its header (ATSC A/52 Annex E):
+/// 1, 2, 3, or 6 audio blocks of 256 samples (256, 512, 768, or 1536 samples). Half-rate
+/// E-AC-3 (`fscod == 3`) and AC-3 cores (`bsid <= 10`) always carry 6 blocks (1536 samples).
+fn eac3_samples(data: &[u8]) -> u64 {
+    if data.len() < 6 || data[0] != 0x0b || data[1] != 0x77 {
+        return 1536;
+    }
+    let bsid = (data[5] >> 3) & 0x1f;
+    if !(11..=16).contains(&bsid) {
+        return 1536;
+    }
+    let fscod = (data[4] >> 6) & 3;
+    if fscod == 3 {
+        return 1536;
+    }
+    let numblkscod = ((data[4] >> 4) & 3) as usize;
+    [256, 512, 768, 1536][numblkscod]
+}
 fn packet_duration(track: &Track, data: &[u8], scale: u64) -> Option<i64> {
     if track.default_ns > 0 {
         return Some((track.default_ns / scale) as i64);
     }
     let (samples, rate) = match track.info.codec {
         Codec::Aac => (1024, track.core_rate),
-        Codec::Ac3 | Codec::Eac3 => (1536, track.info.sample_rate),
+        Codec::Ac3 => (1536, track.info.sample_rate),
+        Codec::Eac3 => (eac3_samples(data), track.info.sample_rate),
         Codec::Mp2 => (1152, track.info.sample_rate),
         Codec::Mp3 => {
             // MPEG-1 Layer III frames hold 1152 samples; MPEG-2 and 2.5 hold 576.
@@ -1504,5 +2311,5 @@ fn packet_duration(track: &Track, data: &[u8], scale: u64) -> Option<i64> {
         }
         _ => return None,
     };
-    (rate > 0).then(|| (samples * 1_000_000_000 / rate as u64 / scale) as i64)
+    (rate > 0).then(|| (samples as u128 * 1_000_000_000 / rate as u128 / scale as u128) as i64)
 }

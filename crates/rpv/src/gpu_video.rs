@@ -27,6 +27,8 @@ pub(super) struct VideoGpu {
     pub(super) height: u32,
     /// Shape the container declares for these pictures (see `rpv::display_shape`).
     pub(super) shape: Option<[u32; 2]>,
+    /// Clockwise display rotation in degrees (0, 90, 180, or 270).
+    pub(super) rotation: u16,
 }
 impl VideoGpu {
     pub(super) fn rendered_canvas(&self) -> Option<(vk::Image, vk::Format, [u32; 2])> {
@@ -341,6 +343,7 @@ impl<'a> VideoBuildGuard<'a> {
             width,
             height,
             shape: None,
+            rotation: 0,
         };
         // Destroy temporary shader modules via Drop of the disarmed guard.
         video
@@ -661,7 +664,7 @@ impl Gpu {
     ) -> Res<Vec<Row>> {
         let hold = std::mem::take(&mut self.hold_still);
         self.still = false;
-        if self.quality_enabled {
+        if self.quality_enabled && frame.rotation_degrees() == 0 {
             let drawn = self.draw_quality(frame, synth, overlay, allow_gentle_cleanup, hold);
             if drawn.is_err()
                 && let Some(q) = self.quality.as_mut()
@@ -684,17 +687,20 @@ impl Gpu {
         }
         self.prepare_subtitles();
         let (width, height, pts) = (frame.width(), frame.height(), frame.pts());
-        let shape = frame.display_shape();
-        // A new shape redraws the picture in another rectangle: start over as for a new size.
-        if self
-            .video
-            .as_ref()
-            .is_none_or(|v| v.width != width || v.height != height || v.shape != shape)
-        {
+        let rotation = frame.rotation_degrees();
+        let [disp_w, disp_h] = rpv::display_shape::rotated_dimensions([width, height], rotation);
+        let shape = frame
+            .display_shape()
+            .map(|d| rpv::display_shape::rotated_dimensions(d, rotation));
+        // A new shape or rotation redraws the picture in another rectangle: start over as for a new size.
+        if self.video.as_ref().is_none_or(|v| {
+            v.width != disp_w || v.height != disp_h || v.shape != shape || v.rotation != rotation
+        }) {
             self.wait_all_fences()?;
             self.destroy_video();
-            let mut video = self.create_video(width, height)?;
+            let mut video = self.create_video(disp_w, disp_h)?;
             video.shape = shape;
+            video.rotation = rotation;
             self.video = Some(video);
         }
         let upload = self.video_pts != Some(pts);
@@ -832,7 +838,7 @@ impl Gpu {
             crop[0],
             crop[1],
             top,
-            0,
+            u32::from(rotation),
             0,
             0,
             0,
@@ -1041,8 +1047,8 @@ impl Gpu {
                 let copy = [vk::BufferImageCopy::default()
                     .image_subresource(layers)
                     .image_extent(vk::Extent3D {
-                        width,
-                        height,
+                        width: disp_w,
+                        height: disp_h,
                         depth: 1,
                     })];
                 self.device.cmd_copy_buffer_to_image(
@@ -1108,9 +1114,9 @@ impl Gpu {
                     cb,
                     &vk::DependencyInfo::default().memory_barriers(&memory),
                 );
-                // Source stays the stored pixels; only the destination takes the shape.
+                // Source holds the rotated pixels; only the destination takes the display shape.
                 let [x, y, w, h] =
-                    rpv::display_shape::rect([e.width, e.height], [width, height], shape);
+                    rpv::display_shape::rect([e.width, e.height], [disp_w, disp_h], shape);
                 // The camera lock moves the picture by a fraction of a pixel: drawn at the
                 // rectangle by the same bilinear filter, then blitted 1:1.
                 let (source, size, filter) = match (self.lock_shift, cached.shifted.as_ref()) {
@@ -1125,7 +1131,7 @@ impl Gpu {
                         self.draw_shifted(cb, v, f, moved, &words);
                         (moved.image, [w, h], vk::Filter::NEAREST)
                     }
-                    _ => (v.image, [width as i32, height as i32], vk::Filter::LINEAR),
+                    _ => (v.image, [disp_w as i32, disp_h as i32], vk::Filter::LINEAR),
                 };
                 let blit = [vk::ImageBlit::default()
                     .src_subresource(layers)

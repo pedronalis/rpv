@@ -69,6 +69,16 @@ impl Frame {
     pub fn display_shape(&self) -> Option<[u32; 2]> {
         self.metadata().display_shape
     }
+    pub fn set_rotation(&mut self, degrees: u16) {
+        match self {
+            Self::Cpu(f) => f.set_rotation(degrees),
+            Self::Gpu(f) => f.set_rotation(degrees),
+        }
+    }
+    /// Clockwise display rotation in degrees (`0`, `90`, `180`, or `270`).
+    pub fn rotation_degrees(&self) -> u16 {
+        self.metadata().rotation
+    }
     pub fn pts(&self) -> i64 {
         match self {
             Self::Cpu(f) => f.pts,
@@ -704,6 +714,7 @@ impl Decoder {
         frame.set_cleanup_codec(self.video.as_ref().and_then(Video::cleanup_codec));
         frame.set_container_metadata(self.demux.video_metadata(self.video_index));
         frame.set_display_shape(self.demux.display_shape(self.video_index));
+        frame.set_rotation(self.demux.rotation_degrees(self.video_index));
         if self.video_time_base != self.time_base {
             let pts = (seconds(frame.pts(), self.video_time_base) * self.time_base.den as f64
                 / self.time_base.num as f64)

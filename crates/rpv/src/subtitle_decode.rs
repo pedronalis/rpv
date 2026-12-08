@@ -122,7 +122,16 @@ impl SubtitleDecoder {
                     let document = self.webvtt.as_ref()?;
                     let first = (start * 1000.0).round().max(0.0) as u64;
                     let last = (end * 1000.0).round().max(0.0) as u64;
-                    let vtt = if webm {
+                    let vtt = if let Some(mp4_cue) = parse_mp4_wvtt(&packet.data) {
+                        let (payload, mp4_addition) = mp4_cue?;
+                        rpv_webvtt::parse_mkv_cue(
+                            &payload,
+                            mp4_addition.as_deref().or(addition),
+                            &document.regions,
+                            first,
+                            last,
+                        )
+                    } else if webm {
                         rpv_webvtt::parse_webm_cue(&packet.data, first, last)
                     } else {
                         rpv_webvtt::parse_mkv_cue(
@@ -177,7 +186,11 @@ impl SubtitleDecoder {
                     cue.text = text;
                     return Some(cue);
                 }
-                let raw = crate::subtitle::decode_text(packet.data.clone());
+                let raw = if stream.codec == Codec::MovText {
+                    decode_mov_text(&packet.data)?
+                } else {
+                    crate::subtitle::decode_text(packet.data.clone())
+                };
                 let (text, styled_text) = crate::subtitle::parse_srt_markup(&raw);
                 return Some(Cue {
                     start,
@@ -203,6 +216,111 @@ impl SubtitleDecoder {
             }),
         })
     }
+}
+
+/// Decodes a 3GPP Timed Text (`tx3g` / `mov_text`) sample: a 2-byte big-endian text byte
+/// length followed by UTF-8 text and optional trailing modifier boxes (e.g. `styl`).
+/// Empty samples (`len == 0`) represent cue gaps and return `None`.
+fn decode_mov_text(data: &[u8]) -> Option<String> {
+    if data.len() < 2 {
+        return None;
+    }
+    let len = u16::from_be_bytes([data[0], data[1]]) as usize;
+    if len == 0 {
+        return None;
+    }
+    let slice = &data[2..(2 + len).min(data.len())];
+    let text = crate::subtitle::decode_text(slice.to_vec());
+    (!text.is_empty()).then_some(text)
+}
+
+/// Parses an ISO/IEC 14496-30 MP4 `wvtt` sample made of `vttc`/`vtte`/`vtta` boxes.
+/// Returns `None` when `data` is not an ISO BMFF `wvtt` box sequence (e.g. Matroska/WebM raw text),
+/// `Some(None)` for empty cue samples (`vtte`), or `Some(Some((payload, addition)))` with
+/// the `payl` UTF-8 text and optional Matroska-format `sttg\niden\n` side data.
+fn parse_mp4_wvtt(data: &[u8]) -> Option<Option<(Vec<u8>, Option<Vec<u8>>)>> {
+    if data.len() < 8 {
+        return None;
+    }
+    let mut at = 0usize;
+    let mut box_count = 0usize;
+    let mut payloads: Vec<&[u8]> = Vec::new();
+    let mut settings: Option<&[u8]> = None;
+    let mut identifier: Option<&[u8]> = None;
+    while at < data.len() {
+        if data.len() - at < 8 {
+            return None;
+        }
+        let raw_size = u32::from_be_bytes(data[at..at + 4].try_into().ok()?) as usize;
+        let kind: [u8; 4] = data[at + 4..at + 8].try_into().ok()?;
+        let (size, header) = if raw_size == 1 {
+            if data.len() - at < 16 {
+                return None;
+            }
+            let ext = u64::from_be_bytes(data[at + 8..at + 16].try_into().ok()?);
+            (usize::try_from(ext).ok()?, 16)
+        } else if raw_size == 0 {
+            (data.len() - at, 8)
+        } else {
+            (raw_size, 8)
+        };
+        if size < header || at.checked_add(size).is_none_or(|end| end > data.len()) {
+            return None;
+        }
+        if !matches!(&kind, b"vttc" | b"vtte" | b"vtta") {
+            return None;
+        }
+        box_count += 1;
+        let body = &data[at + header..at + size];
+        if &kind == b"vttc" {
+            let mut inner = 0usize;
+            while inner + 8 <= body.len() {
+                let csize = u32::from_be_bytes(body[inner..inner + 4].try_into().ok()?) as usize;
+                let ckind: [u8; 4] = body[inner + 4..inner + 8].try_into().ok()?;
+                let csize = if csize == 0 { body.len() - inner } else { csize };
+                if csize < 8 || inner + csize > body.len() {
+                    break;
+                }
+                let cbody = &body[inner + 8..inner + csize];
+                match &ckind {
+                    b"payl" if !cbody.is_empty() => payloads.push(cbody),
+                    b"sttg" if settings.is_none() && !cbody.is_empty() => settings = Some(cbody),
+                    b"iden" if identifier.is_none() && !cbody.is_empty() => identifier = Some(cbody),
+                    _ => (),
+                }
+                inner += csize;
+            }
+        }
+        at += size;
+    }
+    if box_count == 0 {
+        return None;
+    }
+    if payloads.is_empty() {
+        return Some(None);
+    }
+    let mut merged = Vec::new();
+    for (i, p) in payloads.iter().enumerate() {
+        if i > 0 {
+            merged.push(b'\n');
+        }
+        merged.extend_from_slice(p);
+    }
+    let addition = if settings.is_some() || identifier.is_some() {
+        let mut side = Vec::new();
+        if let Some(sttg) = settings {
+            side.extend_from_slice(sttg);
+        }
+        side.push(b'\n');
+        if let Some(iden) = identifier {
+            side.extend_from_slice(iden);
+        }
+        side.push(b'\n');
+        Some(side)
+    } else {
+        None
+    };
+    Some(Some((merged, addition)))
 }
 
 /// Independent native subtitle stream. Only the media worker accesses its demux and decoder.
@@ -406,5 +524,109 @@ mod replay_budget_tests {
         let cue = decoder.decode(&stream, &packet).unwrap();
         assert_eq!(cue.text, "Este...");
         assert_eq!(cue.styled_text.as_deref(), Some("{\\i1}Este...{\\i}"));
+    }
+
+    #[test]
+    fn mov_text_decodes_length_prefixed_utf8_and_ignores_empty_or_style_boxes() {
+        let stream = StreamInfo {
+            index: 0,
+            kind: StreamKind::Subtitle,
+            codec: Codec::MovText,
+            time_base: Rational { num: 1, den: 1000 },
+            language: None,
+            title: None,
+            default: false,
+            forced: false,
+            extradata: vec![],
+            width: 0,
+            height: 0,
+            sample_rate: 0,
+            channels: 0,
+        };
+        let mut decoder = SubtitleDecoder::new(&stream);
+        // Empty gap sample ([0, 0]) returns None.
+        let empty = Packet {
+            stream: 0,
+            pts: Some(0),
+            dts: None,
+            duration: Some(1000),
+            keyframe: true,
+            data: vec![0, 0],
+        };
+        assert!(decoder.decode(&stream, &empty).is_none());
+
+        // UTF-8 text prefixed with 2-byte BE length, followed by a trailing `styl` modifier box.
+        let text = "Olá, mundo!".as_bytes();
+        let mut payload = (text.len() as u16).to_be_bytes().to_vec();
+        payload.extend_from_slice(text);
+        payload.extend_from_slice(&[0, 0, 0, 12, b's', b't', b'y', b'l', 0, 0, 0, 0]);
+        let pkt = Packet {
+            stream: 0,
+            pts: Some(1000),
+            dts: None,
+            duration: Some(2500),
+            keyframe: true,
+            data: payload,
+        };
+        let cue = decoder.decode(&stream, &pkt).unwrap();
+        assert_eq!(cue.text, "Olá, mundo!");
+        assert!((cue.start - 1.0).abs() < 1e-6);
+        assert!((cue.end - 3.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn mp4_wvtt_decodes_vttc_payl_sttg_and_skips_vtte_empty_cues() {
+        let box_of = |tag: &[u8; 4], body: &[u8]| -> Vec<u8> {
+            let mut out = ((8 + body.len()) as u32).to_be_bytes().to_vec();
+            out.extend_from_slice(tag);
+            out.extend_from_slice(body);
+            out
+        };
+        let stream = StreamInfo {
+            index: 0,
+            kind: StreamKind::Subtitle,
+            codec: Codec::WebVtt,
+            time_base: Rational { num: 1, den: 1000 },
+            language: None,
+            title: None,
+            default: false,
+            forced: false,
+            extradata: b"WEBVTT\n".to_vec(),
+            width: 0,
+            height: 0,
+            sample_rate: 0,
+            channels: 0,
+        };
+        let mut decoder = SubtitleDecoder::new(&stream);
+
+        // Empty `vtte` box returns None.
+        let vtte = Packet {
+            stream: 0,
+            pts: Some(0),
+            dts: None,
+            duration: Some(500),
+            keyframe: true,
+            data: box_of(b"vtte", &[]),
+        };
+        assert!(decoder.decode(&stream, &vtte).is_none());
+
+        // `vttc` containing `iden`, `sttg`, and `payl` decodes through the WebVTT pipeline.
+        let vttc_body = [
+            box_of(b"iden", b"cue-1"),
+            box_of(b"sttg", b"align:start"),
+            box_of(b"payl", b"Hello <i>MP4</i>"),
+        ]
+        .concat();
+        let pkt = Packet {
+            stream: 0,
+            pts: Some(1000),
+            dts: None,
+            duration: Some(2000),
+            keyframe: true,
+            data: box_of(b"vttc", &vttc_body),
+        };
+        let cue = decoder.decode(&stream, &pkt).unwrap();
+        assert_eq!(cue.text, "Hello MP4");
+        assert!(cue.ass.is_some());
     }
 }

@@ -57,6 +57,7 @@ pub enum Codec {
     Pcm,
     Ass,
     Srt,
+    MovText,
     Pgs,
     VobSub,
     WebVtt,
@@ -175,6 +176,11 @@ pub trait Demuxer: Send {
     /// pixels are not square (Matroska DisplayWidth:DisplayHeight).
     fn display_shape(&self, _stream: u32) -> Option<[u32; 2]> {
         None
+    }
+    /// Clockwise display rotation in degrees (0, 90, 180, or 270) declared by the container
+    /// (for example, MP4 `tkhd` transformation matrix).
+    fn rotation_degrees(&self, _stream: u32) -> u16 {
+        0
     }
     /// Block alignment and coded bitrate; absent when the codec carries them itself.
     fn audio_coding(&self, _stream: u32) -> AudioCoding {
@@ -309,6 +315,9 @@ impl VideoFrame {
     }
     pub fn set_display_shape(&mut self, shape: Option<[u32; 2]>) {
         self.metadata.display_shape = shape;
+    }
+    pub fn set_rotation(&mut self, degrees: u16) {
+        self.metadata.rotation = degrees;
     }
 }
 
