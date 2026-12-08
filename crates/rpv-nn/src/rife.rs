@@ -6,7 +6,7 @@
 //! and the head run once per picture and the pair (previous, new) runs the five blocks and the final pass.
 use crate::{
     Error, Model, NN_BUDGET, Plan, Precision, Result,
-    exec::{allocate_for, barrier, create_buffer, host_flags, measure, one_shot},
+    exec::{allocate_for, barrier, create_buffer, measure, one_shot},
     inv,
     rife_wgsl::{self, SCALES},
     sha256,
@@ -418,6 +418,7 @@ pub struct Rife {
     push_steps: usize,
     push: [u8; PUSH_BYTES],
     size: [u32; 2],
+    allocated: u64,
     cache: Cache,
 }
 
@@ -548,40 +549,52 @@ impl Rife {
             push_steps,
             push: std::array::from_fn(|_| words.next().unwrap()),
             size,
+            allocated: used,
             cache: Cache::default(),
         };
         let d = owner.device();
+        let limits = owner.limits();
         let feat = r.head.output().1;
+        // Create all 12 RIFE-owned buffers first (5 image/feature, 5 PRM, 2 fit/hold) and
+        // check their combined memory requirements against `budget` before allocating VRAM.
+        let aux_sizes: Vec<u64> = [quads(pw, ph), quads(pw, ph), feat, feat, quads(w, h)]
+            .into_iter()
+            .chain(parts[1..].iter().map(|p| p.params.len() as u64 * 4))
+            .chain([quads(pw / 8, ph / 8) * 4, quads(pw / 32, ph / 32)])
+            .collect();
+        for bytes in aux_sizes {
+            let buf = create_buffer(d, bytes)?;
+            r.buffers.push((buf, vk::DeviceMemory::null()));
+            let req = unsafe { d.get_buffer_memory_requirements(buf) };
+            if req.size > u64::from(limits.max_storage_buffer_range) {
+                return Err(inv(
+                    "a RIFE buffer exceeds the storage buffer range of the device",
+                ));
+            }
+            used = used.saturating_add(req.size);
+        }
+        if used > budget {
+            return Err(Error::TooLarge {
+                needed: used,
+                budget,
+            });
+        }
+        r.allocated = used;
         let local = [
             vk::MemoryPropertyFlags::DEVICE_LOCAL,
             vk::MemoryPropertyFlags::empty(),
         ];
-        for bytes in [quads(pw, ph), quads(pw, ph), feat, feat, quads(w, h)] {
-            r.buffers
-                .push((create_buffer(d, bytes)?, vk::DeviceMemory::null()));
-            let b = r.buffers.last_mut().unwrap();
-            b.1 = allocate_for(&*owner, b.0, &local)?;
+        for i in 0..5 {
+            r.buffers[i].1 = allocate_for(&*owner, r.buffers[i].0, &local)?;
         }
-        for p in &parts[1..] {
-            let bytes = p.params.len() as u64 * 4;
-            r.buffers
-                .push((create_buffer(d, bytes)?, vk::DeviceMemory::null()));
-            let b = r.buffers.last_mut().unwrap();
-            b.1 = allocate_for(&*owner, b.0, &host_flags())?;
-            unsafe {
-                let ptr = d
-                    .map_memory(b.1, 0, bytes, vk::MemoryMapFlags::empty())?
-                    .cast::<f32>();
-                std::ptr::copy_nonoverlapping(p.params.as_ptr(), ptr, p.params.len());
-                d.unmap_memory(b.1);
-            }
+        for (i, p) in parts[1..].iter().enumerate() {
+            let bytes = unsafe {
+                std::slice::from_raw_parts(p.params.as_ptr().cast::<u8>(), p.params.len() * 4)
+            };
+            r.buffers[PRM + i].1 = crate::exec::upload_initial(&*owner, r.buffers[PRM + i].0, bytes)?;
         }
-        // The fit pass's cells (four quads per 8x8 pixels) and the hold pass's texels (one per 32x32 pixels).
-        for bytes in [quads(pw / 8, ph / 8) * 4, quads(pw / 32, ph / 32)] {
-            r.buffers
-                .push((create_buffer(d, bytes)?, vk::DeviceMemory::null()));
-            let b = r.buffers.last_mut().unwrap();
-            b.1 = allocate_for(&*owner, b.0, &local)?;
+        for i in [FIT, HOLD] {
+            r.buffers[i].1 = allocate_for(&*owner, r.buffers[i].0, &local)?;
         }
         unsafe {
             let bindings: Vec<_> = (0..BINDINGS)
@@ -695,6 +708,12 @@ impl Rife {
             }
         }
         Ok(r)
+    }
+
+    /// Total bytes required by `head`, all 5 `blocks`, and RIFE's 12 own buffers (`RGB`, `FEAT`,
+    /// `OUT`, `PRM`, `FIT`, `HOLD`), checked against `budget` before allocation.
+    pub fn allocated_bytes(&self) -> u64 {
+        self.allocated
     }
 
     /// Number of unique compute pipelines compiled in the shared bank across head and all 5 blocks.

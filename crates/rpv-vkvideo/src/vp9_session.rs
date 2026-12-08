@@ -63,7 +63,12 @@ impl Session {
     pub fn new(ctx: &Arc<DeviceContext>, params: Params) -> Result<Self> {
         let caps = capabilities(ctx, &params)?;
         let reserved = reservation(caps.max_extent, params.width, params.height);
-        let gpu = VideoSession::new(ctx, caps, reserved)?;
+        let gpu = VideoSession::new(
+            ctx,
+            caps,
+            reserved,
+            crate::video_session::dpb_pool_layers(Codec::Vp9, None),
+        )?;
         Ok(Self {
             gpu,
             params,

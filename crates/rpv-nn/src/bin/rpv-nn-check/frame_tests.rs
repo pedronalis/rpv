@@ -560,7 +560,26 @@ fn rife_shared_pipeline_bank_and_pipeline_cache_validation() {
         unique > 0 && unique <= 24,
         "expected shared PipelineBank to deduplicate across head+5 blocks, got {unique}"
     );
+    let total_bytes = r.allocated_bytes();
+    eprintln!("rife total allocated_bytes (head + 5 blocks + 12 RIFE buffers): {total_bytes}");
+    assert!(total_bytes > 0);
     drop(r);
+    // Tight budget (1 byte below total_bytes) must be rejected cleanly with Error::TooLarge.
+    let too_tight = Rife::new_with_hold(
+        g.clone(),
+        &manifest,
+        &msha,
+        [64, 64],
+        (src.1, bytes),
+        total_bytes - 1,
+        true,
+    );
+    assert!(
+        matches!(too_tight, Err(rpv_nn::Error::TooLarge { needed, budget }) if needed == total_bytes && budget == total_bytes - 1),
+        "expected TooLarge for budget {}, got {:?}",
+        total_bytes - 1,
+        too_tight.err()
+    );
     drop(src);
     let cache = *g.pipeline_cache.read().unwrap();
     assert_ne!(cache, vk::PipelineCache::null());

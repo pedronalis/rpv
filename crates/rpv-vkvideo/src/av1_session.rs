@@ -82,7 +82,12 @@ impl std::ops::DerefMut for Session {
 impl Session {
     pub fn new(ctx: &Arc<DeviceContext>, params: Params) -> Result<Self> {
         let caps = capabilities(ctx, &params)?;
-        let gpu = VideoSession::new(ctx, caps, extent(&params))?;
+        let gpu = VideoSession::new(
+            ctx,
+            caps,
+            extent(&params),
+            crate::video_session::dpb_pool_layers(Codec::Av1, None),
+        )?;
         let mut s = Self { gpu, params };
         s.set_params(s.params.clone())?;
         Ok(s)

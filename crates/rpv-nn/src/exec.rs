@@ -292,6 +292,47 @@ pub(crate) fn create_buffer(d: &ash::Device, size: u64) -> Result<vk::Buffer> {
     })
 }
 
+/// Allocates memory for a read-only GPU buffer (`weights` or RIFE `PRM`) and fills it with
+/// `bytes`. Prefers pure `DEVICE_LOCAL` uploaded via a temporary staging buffer when the owner
+/// exposes a transfer queue, avoiding PCIe/BAR spillover on GPUs without ReBAR.
+pub(crate) fn upload_initial(
+    owner: &dyn DeviceOwner,
+    buffer: vk::Buffer,
+    bytes: &[u8],
+) -> Result<vk::DeviceMemory> {
+    let d = owner.device();
+    if let Some((queue, family)) = owner.transfer_queue() {
+        let local = [
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            vk::MemoryPropertyFlags::empty(),
+        ];
+        let memory = allocate_for(owner, buffer, &local)?;
+        if !bytes.is_empty()
+            && let Err(e) = upload(owner, queue, family, buffer, bytes)
+        {
+            unsafe { d.free_memory(memory, None) };
+            return Err(e);
+        }
+        return Ok(memory);
+    }
+    let memory = allocate_for(owner, buffer, &host_flags())?;
+    if !bytes.is_empty() {
+        unsafe {
+            let size = d.get_buffer_memory_requirements(buffer).size;
+            let ptr = match d.map_memory(memory, 0, size, vk::MemoryMapFlags::empty()) {
+                Ok(p) => p.cast::<u8>(),
+                Err(e) => {
+                    d.free_memory(memory, None);
+                    return Err(e.into());
+                }
+            };
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+            d.unmap_memory(memory);
+        }
+    }
+    Ok(memory)
+}
+
 /// Memory for `buffer` from the first preferred type; mapped contents are not touched.
 pub(crate) fn allocate_for(
     owner: &dyn DeviceOwner,
@@ -767,26 +808,19 @@ impl Plan {
                 budget,
             });
         }
-        let host = host_flags();
+        let local = [
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            vk::MemoryPropertyFlags::empty(),
+        ];
         for i in 0..plan.buffers.len() {
-            let prefs: &[vk::MemoryPropertyFlags] = if i == weights {
-                &host
+            if i == weights {
+                let blob_bytes = unsafe {
+                    std::slice::from_raw_parts(blob.as_ptr().cast::<u8>(), blob.len() * 4)
+                };
+                plan.buffers[i].1 = upload_initial(&*owner, plan.buffers[i].0, blob_bytes)?;
             } else {
-                &[
-                    vk::MemoryPropertyFlags::DEVICE_LOCAL,
-                    vk::MemoryPropertyFlags::empty(),
-                ]
-            };
-            plan.buffers[i].1 = allocate_for(&*owner, plan.buffers[i].0, prefs)?;
-        }
-        unsafe {
-            let (buffer, memory) = plan.buffers[weights];
-            let size = d.get_buffer_memory_requirements(buffer).size;
-            let ptr = d
-                .map_memory(memory, 0, size, vk::MemoryMapFlags::empty())?
-                .cast::<u32>();
-            std::ptr::copy_nonoverlapping(blob.as_ptr(), ptr, blob.len());
-            d.unmap_memory(memory);
+                plan.buffers[i].1 = allocate_for(&*owner, plan.buffers[i].0, &local)?;
+            }
         }
         plan.input = if plan.input_packed {
             let [c, h, w] = layout.shapes[0];

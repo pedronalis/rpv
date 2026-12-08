@@ -1,5 +1,23 @@
 use super::video::Buffer;
 use super::*;
+
+const OSD_INITIAL_BYTES: u64 = 4 * 1024 * 1024;
+const OSD_MAX_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Geometric growth from 4 MiB -> 8 -> 16 -> 32 MiB (`OSD_MAX_BYTES`).
+fn osd_buffer_capacity(current: u64, required: u64) -> Option<u64> {
+    if required > OSD_MAX_BYTES {
+        return None;
+    }
+    if required <= current {
+        return Some(current);
+    }
+    let mut cap = current.max(OSD_INITIAL_BYTES).min(OSD_MAX_BYTES);
+    while cap < required {
+        cap = cap.saturating_mul(2).min(OSD_MAX_BYTES);
+    }
+    Some(cap)
+}
 pub(super) struct OsdGpu {
     device: ash::Device,
     buffer: Buffer,
@@ -248,7 +266,7 @@ impl Drop for OsdGpu {
 }
 impl Gpu {
     pub(super) fn create_osd(&self) -> Res<OsdGpu> {
-        let buffer = self.buffer(32 * 1024 * 1024, vk::BufferUsageFlags::STORAGE_BUFFER)?;
+        let buffer = self.buffer(OSD_INITIAL_BYTES, vk::BufferUsageFlags::STORAGE_BUFFER)?;
         let format = self.overlay_format();
         let linear = self.quality_enabled;
         self.with_pipeline_cache(|cache| OsdGpu::new(&self.device, cache, buffer, format, linear))
@@ -318,9 +336,54 @@ impl Gpu {
         if !self.osd_changed && osd.loaded {
             return Ok(());
         }
-        if words.len() < 2 || words.len() as u64 * 4 > osd.buffer.size || words[1] > 16384 {
+        let needed = words.len() as u64 * 4;
+        if words.len() < 2 || needed > OSD_MAX_BYTES || words[1] > 16384 {
             return Err("invalid OSD atlas size".into());
         }
+        if needed > self.osd.as_ref().unwrap().buffer.size {
+            let current = self.osd.as_ref().unwrap().buffer.size;
+            let new_cap =
+                osd_buffer_capacity(current, needed).ok_or("invalid OSD atlas size")?;
+            self.wait_idle()?;
+            let new_buf = self.buffer(new_cap, vk::BufferUsageFlags::STORAGE_BUFFER)?;
+            let new_mapped = match unsafe {
+                self.device
+                    .map_memory(new_buf.memory, 0, new_buf.size, vk::MemoryMapFlags::empty())
+            } {
+                Ok(p) => p.cast::<u32>(),
+                Err(e) => {
+                    unsafe {
+                        self.device.destroy_buffer(new_buf.handle, None);
+                        self.device.free_memory(new_buf.memory, None);
+                    }
+                    return Err(e.into());
+                }
+            };
+            let osd = self.osd.as_mut().unwrap();
+            let info = [vk::DescriptorBufferInfo {
+                buffer: new_buf.handle,
+                offset: 0,
+                range: new_buf.size,
+            }];
+            unsafe {
+                self.device.update_descriptor_sets(
+                    &[vk::WriteDescriptorSet::default()
+                        .dst_set(osd.set)
+                        .dst_binding(0)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .buffer_info(&info)],
+                    &[],
+                );
+                if !osd.mapped.is_null() {
+                    self.device.unmap_memory(osd.buffer.memory);
+                }
+                self.device.destroy_buffer(osd.buffer.handle, None);
+                self.device.free_memory(osd.buffer.memory, None);
+            }
+            osd.buffer = new_buf;
+            osd.mapped = new_mapped;
+        }
+        let osd = self.osd.as_mut().unwrap();
         let started = std::time::Instant::now();
         unsafe {
             if osd.mapped.is_null() {
@@ -805,5 +868,22 @@ mod tests {
                 )
             });
         }
+    }
+
+    #[test]
+    fn osd_buffer_grows_geometrically_and_caps_at_32_mib() {
+        assert_eq!(
+            osd_buffer_capacity(OSD_INITIAL_BYTES, 1024),
+            Some(OSD_INITIAL_BYTES)
+        );
+        assert_eq!(
+            osd_buffer_capacity(OSD_INITIAL_BYTES, 5 * 1024 * 1024),
+            Some(8 * 1024 * 1024)
+        );
+        assert_eq!(
+            osd_buffer_capacity(OSD_INITIAL_BYTES, 17 * 1024 * 1024),
+            Some(32 * 1024 * 1024)
+        );
+        assert_eq!(osd_buffer_capacity(OSD_INITIAL_BYTES, OSD_MAX_BYTES + 4), None);
     }
 }

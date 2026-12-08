@@ -6,6 +6,25 @@ use rpv::rich_subtitle::{Format, Frame, PackedMasks};
 use std::collections::HashSet;
 use std::sync::Arc;
 const LIMIT: u64 = rpv_assrender::MAX_FRAME_MASK_BYTES as u64;
+const INITIAL_CAPACITY: u64 = 4 * 1024 * 1024;
+
+/// Geometric growth from 0 B -> 4 MiB -> 8 -> 16 -> 32 -> 64 -> 128 MiB (`LIMIT`).
+fn subtitle_buffer_capacity(current: u64, required: u64) -> Option<u64> {
+    if required == 0 {
+        return Some(current);
+    }
+    if required > LIMIT {
+        return None;
+    }
+    if required <= current {
+        return Some(current);
+    }
+    let mut cap = current.max(INITIAL_CAPACITY).min(LIMIT);
+    while cap < required {
+        cap = cap.saturating_mul(2).min(LIMIT);
+    }
+    Some(cap)
+}
 #[cfg(test)]
 use rpv_assrender::{MAX_FRAME_MASK_BYTES, MAX_IMAGES};
 #[cfg(test)]
@@ -102,6 +121,7 @@ pub(super) struct Subtitles {
     device: ash::Device,
     staging: Option<super::video::Buffer>,
     storage: Option<super::video::Buffer>,
+    capacity: u64,
     mapped: *mut u8,
     upload_len: u64,
     uploads: Vec<vk::BufferCopy>,
@@ -279,6 +299,7 @@ impl Gpu {
                 device: self.device.clone(),
                 staging: None,
                 storage: None,
+                capacity: 0,
                 mapped: std::ptr::null_mut(),
                 upload_len: 0,
                 uploads: vec![],
@@ -324,38 +345,13 @@ impl Gpu {
                     .pool_sizes(&sizes),
                 None,
             )?;
-            out.storage = Some(super::resources::buffer(
-                &self.device,
-                LIMIT,
-                vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
-                |bits| self.memory_type(bits, vk::MemoryPropertyFlags::DEVICE_LOCAL),
-            )?);
-            out.staging = Some(self.buffer(LIMIT, vk::BufferUsageFlags::TRANSFER_SRC)?);
-            out.mapped = self
-                .device
-                .map_memory(
-                    out.staging.as_ref().unwrap().memory,
-                    0,
-                    LIMIT,
-                    vk::MemoryMapFlags::empty(),
-                )?
-                .cast();
             out.set = self.device.allocate_descriptor_sets(
                 &vk::DescriptorSetAllocateInfo::default()
                     .descriptor_pool(out.pool)
                     .set_layouts(&[out.descriptor_layout]),
             )?[0];
-            let buffers = [vk::DescriptorBufferInfo::default()
-                .buffer(out.storage.as_ref().unwrap().handle)
-                .range(LIMIT)];
-            self.device.update_descriptor_sets(
-                &[vk::WriteDescriptorSet::default()
-                    .dst_set(out.set)
-                    .dst_binding(0)
-                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                    .buffer_info(&buffers)],
-                &[],
-            );
+            // Storage and staging buffers stay unallocated (0 B) until the first subtitle frame
+            // arrives, then grow geometrically from 4 MiB up to `LIMIT` (128 MiB).
             self.with_pipeline_cache(|cache| -> Res<()> {
                 out.pipeline =
                     pipeline(&self.device, cache, out.layout, self.quality_enabled, out.format)?;
@@ -407,27 +403,113 @@ impl Gpu {
             self.subtitle_dropped_images = self.subtitle_dropped_images.saturating_add(dropped);
         }
     }
-    fn prepare_packed_subtitles(&mut self) -> Option<u64> {
-        let frame = &self.subtitle_frame;
-        let packed = frame.packed.as_ref()?;
-        let overlay = self.overlay_format();
-        let s = self.subtitles.as_mut()?;
-        // The store was built for the overlay target; comparing against the
-        // swapchain format rejected every batch once the image path was on.
-        if s.format != overlay
-            || packed.bytes.len() as u64 > LIMIT
-            || packed.bytes.len() % 4 != 0
-            || packed.offsets.len() != frame.images.len()
-            || frame.images.len() > rpv_assrender::MAX_IMAGES
-        {
-            return None;
+    /// Lazily allocates or geometrically grows the subtitle mask store to fit `required` bytes.
+    /// Waits for GPU idle before retiring an existing store so in-flight draws stay valid, and
+    /// rolls back cleanly if allocation or mapping fails (degrading subtitles, never video).
+    fn ensure_subtitle_storage(&mut self, required: u64) -> Res<()> {
+        let Some(s) = self.subtitles.as_ref() else {
+            return Err("subtitle renderer unavailable".into());
+        };
+        let Some(new_cap) = subtitle_buffer_capacity(s.capacity, required) else {
+            return Err("subtitle batch exceeds mask limit".into());
+        };
+        if new_cap == s.capacity {
+            return Ok(());
         }
-        for (image, &offset) in frame.images.iter().zip(&packed.offsets) {
-            let size = image.packed_len().ok()?;
-            if offset % 4 != 0 || (offset as usize).checked_add(size)? > packed.bytes.len() {
-                return None;
+        if s.capacity > 0 {
+            self.wait_idle()?;
+        }
+        let storage = super::resources::buffer(
+            &self.device,
+            new_cap,
+            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+            |bits| self.memory_type(bits, vk::MemoryPropertyFlags::DEVICE_LOCAL),
+        )?;
+        let staging = match self.buffer(new_cap, vk::BufferUsageFlags::TRANSFER_SRC) {
+            Ok(b) => b,
+            Err(e) => {
+                unsafe {
+                    self.device.destroy_buffer(storage.handle, None);
+                    self.device.free_memory(storage.memory, None);
+                }
+                return Err(e);
+            }
+        };
+        let mapped = match unsafe {
+            self.device
+                .map_memory(staging.memory, 0, new_cap, vk::MemoryMapFlags::empty())
+        } {
+            Ok(p) => p.cast::<u8>(),
+            Err(e) => {
+                unsafe {
+                    self.device.destroy_buffer(staging.handle, None);
+                    self.device.free_memory(staging.memory, None);
+                    self.device.destroy_buffer(storage.handle, None);
+                    self.device.free_memory(storage.memory, None);
+                }
+                return Err(e.into());
+            }
+        };
+        let s = self.subtitles.as_mut().unwrap();
+        let buffers = [vk::DescriptorBufferInfo::default()
+            .buffer(storage.handle)
+            .range(new_cap)];
+        unsafe {
+            self.device.update_descriptor_sets(
+                &[vk::WriteDescriptorSet::default()
+                    .dst_set(s.set)
+                    .dst_binding(0)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(&buffers)],
+                &[],
+            );
+            if !s.mapped.is_null() {
+                self.device
+                    .unmap_memory(s.staging.as_ref().unwrap().memory);
+            }
+            for old in [s.staging.take(), s.storage.take()].into_iter().flatten() {
+                self.device.destroy_buffer(old.handle, None);
+                self.device.free_memory(old.memory, None);
             }
         }
+        s.storage = Some(storage);
+        s.staging = Some(staging);
+        s.mapped = mapped;
+        s.capacity = new_cap;
+        s.resident = None;
+        s.frame = Frame::default();
+        Ok(())
+    }
+    fn prepare_packed_subtitles(&mut self) -> Option<u64> {
+        let required = {
+            let frame = &self.subtitle_frame;
+            let packed = frame.packed.as_ref()?;
+            let overlay = self.overlay_format();
+            let s = self.subtitles.as_ref()?;
+            // The store was built for the overlay target; comparing against the
+            // swapchain format rejected every batch once the image path was on.
+            if s.format != overlay
+                || packed.bytes.len() as u64 > LIMIT
+                || packed.bytes.len() % 4 != 0
+                || packed.offsets.len() != frame.images.len()
+                || frame.images.len() > rpv_assrender::MAX_IMAGES
+            {
+                return None;
+            }
+            for (image, &offset) in frame.images.iter().zip(&packed.offsets) {
+                let size = image.packed_len().ok()?;
+                if offset % 4 != 0 || (offset as usize).checked_add(size)? > packed.bytes.len() {
+                    return None;
+                }
+            }
+            packed.bytes.len() as u64
+        };
+        if required > 0 && self.ensure_subtitle_storage(required).is_err() {
+            return None;
+        }
+        let frame = &self.subtitle_frame;
+        let packed = frame.packed.as_ref()?;
+        let s = self.subtitles.as_mut()?;
         if s.resident
             .as_ref()
             .is_none_or(|old| !Arc::ptr_eq(old, packed))
@@ -502,12 +584,15 @@ impl Gpu {
     }
     pub(super) fn draw_subtitles(&self, cb: vk::CommandBuffer) {
         let Some(s) = &self.subtitles else { return };
+        let Some(packed) = &s.frame.packed else {
+            return;
+        };
+        if s.storage.is_none() || s.frame.images.is_empty() {
+            return;
+        }
         unsafe {
             self.device
                 .cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, s.pipeline);
-            let Some(packed) = &s.frame.packed else {
-                return;
-            };
             self.device.cmd_bind_descriptor_sets(
                 cb,
                 vk::PipelineBindPoint::GRAPHICS,
@@ -557,6 +642,31 @@ impl Gpu {
 #[cfg(test)]
 fn needs_eviction(used: u64, required: u64, entries: usize) -> bool {
     used.saturating_add(required) > LIMIT || entries >= MAX_IMAGES
+}
+
+#[cfg(test)]
+mod capacity_tests {
+    use super::*;
+
+    #[test]
+    fn subtitle_buffer_grows_geometrically_and_caps_at_limit() {
+        assert_eq!(subtitle_buffer_capacity(0, 0), Some(0));
+        assert_eq!(subtitle_buffer_capacity(0, 1024), Some(4 * 1024 * 1024));
+        assert_eq!(
+            subtitle_buffer_capacity(4 * 1024 * 1024, 4 * 1024 * 1024),
+            Some(4 * 1024 * 1024)
+        );
+        assert_eq!(
+            subtitle_buffer_capacity(4 * 1024 * 1024, 5 * 1024 * 1024),
+            Some(8 * 1024 * 1024)
+        );
+        assert_eq!(
+            subtitle_buffer_capacity(0, 17 * 1024 * 1024),
+            Some(32 * 1024 * 1024)
+        );
+        assert_eq!(subtitle_buffer_capacity(0, LIMIT), Some(LIMIT));
+        assert_eq!(subtitle_buffer_capacity(0, LIMIT + 1), None);
+    }
 }
 #[cfg(test)]
 mod tests {
@@ -826,6 +936,27 @@ mod tests {
                         false,
                     )
                     .unwrap();
+                    assert_eq!(
+                        gpu.subtitles.as_ref().unwrap().capacity,
+                        0,
+                        "subtitle store starts unallocated until the first subtitle arrives"
+                    );
+                    let images: Vec<_> = (0..8192)
+                        .map(|n| Image {
+                            width: 129,
+                            height: 65,
+                            stride: 129,
+                            display: [129, 65],
+                            bytes: Arc::from(vec![(n % 255) as u8; 129 * 65]),
+                            ..masks(1).images[0].clone()
+                        })
+                        .collect();
+                    let mut batch = Frame {
+                        packed: None,
+                        images: Arc::new(images),
+                    };
+                    batch.prepare(&Frame::default());
+                    gpu.set_subtitles(batch.clone());
                     let original = gpu.device.clone();
                     gpu.device = unsafe {
                         ash::Device::load_with(
@@ -843,28 +974,21 @@ mod tests {
                             original.handle(),
                         )
                     };
+                    gpu.prepare_subtitles();
                     assert!(
-                        gpu.create_subtitles().is_err(),
-                        "failed prewarm must roll back"
+                        gpu.subtitles.as_ref().unwrap().storage.is_none(),
+                        "failed lazy storage map must roll back cleanly"
                     );
-                    gpu.device = original;
-                    let images: Vec<_> = (0..8192)
-                        .map(|n| Image {
-                            width: 129,
-                            height: 65,
-                            stride: 129,
-                            display: [129, 65],
-                            bytes: Arc::from(vec![(n % 255) as u8; 129 * 65]),
-                            ..masks(1).images[0].clone()
-                        })
-                        .collect();
-                    let mut batch = Frame {
-                        packed: None,
-                        images: Arc::new(images),
-                    };
-                    batch.prepare(&Frame::default());
-                    gpu.set_subtitles(batch);
-                    let original = gpu.device.clone();
+                    assert_eq!(gpu.subtitle_degradation().0, 1);
+                    gpu.subtitle_degraded_frames = 0;
+                    gpu.subtitle_dropped_images = 0;
+                    gpu.device = original.clone();
+                    // First real prepare grows the store once to cover the 8192-mask batch.
+                    gpu.subtitle_dirty = true;
+                    gpu.prepare_subtitles();
+                    assert_eq!(gpu.subtitle_degradation(), (0, 0));
+                    assert!(gpu.subtitles.as_ref().unwrap().capacity >= batch.packed.as_ref().unwrap().bytes.len() as u64);
+                    // Subsequent steady-state prepares with the same or smaller batch allocate nothing.
                     gpu.device = unsafe {
                         ash::Device::load_with(
                             |name| {
@@ -881,11 +1005,13 @@ mod tests {
                             original.handle(),
                         )
                     };
+                    gpu.subtitles.as_mut().unwrap().resident = None;
+                    gpu.subtitle_dirty = true;
                     gpu.prepare_subtitles();
                     assert_eq!(
                         gpu.subtitle_degradation(),
                         (0, 0),
-                        "presentation tried allocating mask memory"
+                        "steady-state presentation tried allocating mask memory"
                     );
                     assert!(gpu.subtitle_uploaded_bytes() > 0);
                     gpu.device = original;

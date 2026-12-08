@@ -121,6 +121,11 @@ pub unsafe trait DeviceOwner: Send + Sync {
     fn pipeline_cache(&self) -> Option<&std::sync::RwLock<vk::PipelineCache>> {
         None
     }
+    /// Optional `(queue, queue_family)` for one-shot staging-to-`DEVICE_LOCAL` uploads during
+    /// initialization (weights/constants). Submissions take `submit_lock()` when present.
+    fn transfer_queue(&self) -> Option<(vk::Queue, u32)> {
+        None
+    }
 }
 unsafe impl DeviceOwner for crate::Context {
     fn device(&self) -> &ash::Device {
@@ -151,6 +156,12 @@ unsafe impl DeviceOwner for crate::Context {
     }
     fn check(&self) -> Result<()> {
         self.check()
+    }
+    fn submit_lock(&self) -> Option<&std::sync::Mutex<()>> {
+        Some(&self.queue_lock)
+    }
+    fn transfer_queue(&self) -> Option<(vk::Queue, u32)> {
+        Some((unsafe { self.dev().get_device_queue(self.family, 0) }, self.family))
     }
 }
 struct Image {

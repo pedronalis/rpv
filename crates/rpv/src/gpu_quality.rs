@@ -74,6 +74,10 @@ unsafe impl DeviceOwner for Owner {
     fn pipeline_cache(&self) -> Option<&std::sync::RwLock<vk::PipelineCache>> {
         self.ctx.pipeline_cache.as_deref()
     }
+    fn transfer_queue(&self) -> Option<(vk::Queue, u32)> {
+        let q = unsafe { self.ctx.device.get_device_queue(self.ctx.compute_family, 0) };
+        Some((q, self.ctx.compute_family))
+    }
 }
 /// The network side of the quality path: the models loading in the background, the one-time
 /// check of the device, and the plan kept across pipeline rebuilds (its memory is the big one).

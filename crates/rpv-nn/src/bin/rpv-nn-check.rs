@@ -95,6 +95,9 @@ unsafe impl DeviceOwner for Gpu {
     fn pipeline_cache(&self) -> Option<&std::sync::RwLock<vk::PipelineCache>> {
         Some(&self.pipeline_cache)
     }
+    fn transfer_queue(&self) -> Option<(vk::Queue, u32)> {
+        Some((self.queue, self.family))
+    }
 }
 impl Drop for Gpu {
     fn drop(&mut self) {
