@@ -3010,17 +3010,87 @@ impl Gpu {
         Ok(())
     }
 
+    fn release_paired_for_oom(&mut self) {
+        eprintln!("rpv: VRAM OOM — releasing RIFE (Completa -> Câmera) to keep image restoration");
+        self.wait_slices();
+        self.paired_event(neural_slices::PairedEvent::QualityOff);
+        self.quality_neural.paired_refused = Some("out of device memory".into());
+        self.quality_neural.paired_co_refused = true;
+    }
+
+    fn release_neural_for_oom(&mut self, wanted: Option<Net>, extent: [u32; 2]) {
+        eprintln!(
+            "rpv: VRAM OOM — releasing neural restoration plan at {}x{}, keeping classic restoration",
+            extent[0], extent[1]
+        );
+        self.wait_slices();
+        self.quality_neural.cancel_plan();
+        for net in [
+            wanted,
+            self.quality_neural.plans.as_ref().map(|(n, ..)| *n),
+            self.quality_neural.decided.map(|(n, _)| n),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !self
+                .quality_neural
+                .refused
+                .iter()
+                .any(|r| (r.0, r.1) == (net, extent))
+            {
+                self.quality_neural
+                    .refused
+                    .push((net, extent, NetOff::NoRoom));
+            }
+        }
+        self.quality_neural.plans = None;
+        self.quality_neural.prepared = None;
+        self.quality_neural.costs.clear();
+        self.quality_neural.cuts.clear();
+        self.quality_neural.cost_entry = None;
+        self.quality_neural.next = None;
+        self.quality_neural.next_seen = None;
+        self.quality_neural.decided = None;
+        self.quality_neural.restoration = Some(false);
+        self.quality_neural.restoration_net = None;
+    }
+
     fn quality_fallback(
         &mut self,
         error: rpv_image_vk::Error,
         frame: &Frame,
         overlay: Option<&[u32]>,
     ) -> Res<Vec<Row>> {
-        if matches!(
-            error,
-            rpv_image_vk::Error::Vulkan(_) | rpv_image_vk::Error::Guard(_)
-        ) {
+        if is_fatal_quality_error(&error) {
             return Err(Box::new(error));
+        }
+        if is_oom(&error) {
+            let has_paired = self.quality_neural.paired.is_some()
+                || self.quality_neural.paired_job.is_some();
+            let has_neural = self.quality_neural.plans.is_some()
+                || self.quality_neural.job.is_some()
+                || self
+                    .quality
+                    .as_ref()
+                    .is_some_and(|q| q.pipeline.settings().neural);
+            match next_oom_step(has_paired, has_neural) {
+                OomStep::DropPaired => {
+                    self.release_paired_for_oom();
+                    return self.draw_video(frame, overlay, false);
+                }
+                OomStep::DropNeural => {
+                    let wanted = self
+                        .quality_neural
+                        .decided
+                        .map(|(n, _)| n)
+                        .or_else(|| self.quality_neural.plans.as_ref().map(|(n, ..)| *n));
+                    self.release_neural_for_oom(wanted, [frame.width(), frame.height()]);
+                    self.quality.take();
+                    return self.draw_video(frame, overlay, false);
+                }
+                OomStep::CompatibilityFallback => {}
+            }
         }
         self.restore_hdr()?;
         eprintln!("rpv: image-quality unsupported: {error}; using compatibility renderer");
@@ -3028,13 +3098,28 @@ impl Gpu {
         self.paired_event(neural_slices::PairedEvent::QualityOff);
         self.quality.take();
         self.quality_neural.cancel_plan();
+        self.quality_neural.plans = None;
+        self.quality_neural.prepared = None;
+        self.quality_neural.costs.clear();
+        self.quality_neural.cuts.clear();
+        self.quality_neural.cost_entry = None;
+        self.quality_neural.next = None;
+        self.quality_neural.next_seen = None;
         self.quality_neural.decided = None;
+        self.quality_neural.restoration = None;
+        self.quality_neural.restoration_net = None;
         self.quality_enabled = false;
         self.quality_off = Some(rpv::stats::QualityOff::Failed(error.to_string()));
-        self.subtitles.take();
-        self.subtitles = self.create_subtitles().ok();
-        self.destroy_osd();
-        self.osd = Some(self.create_osd()?);
+        if self.subtitles.is_some() {
+            let _ = self.ensure_subtitle_format();
+        } else {
+            self.subtitles = self.create_subtitles().ok();
+        }
+        if self.osd.is_some() {
+            self.ensure_osd_format()?;
+        } else {
+            self.osd = Some(self.create_osd()?);
+        }
         self.subtitle_dirty = true;
         self.overlay_dirty = true;
         self.video_pts = None;
@@ -3361,7 +3446,7 @@ impl Gpu {
         let coop_subgroup = self.quality_coop_subgroup;
         let has_memory_budget = self.has_memory_budget;
         let upload = bytes_len.max(4);
-        let net = match wanted_net.filter(|_| key.settings.neural) {
+        let mut net = match wanted_net.filter(|_| key.settings.neural) {
             Some(n) => {
                 let plan = self.neural_plan(n, key.settings.source.extent);
                 if plan.is_none() {
@@ -3384,29 +3469,57 @@ impl Gpu {
             std::time::Instant::now(),
         );
         let mut prepared = self.quality_neural.prepared.take();
-        let built = build_settled(
-            key,
-            wanted_net,
-            &mut self.quality_neural.refused,
-            &mut self.quality_edge_blocked,
-            |k, with_net| {
-                replace_completed(&mut self.quality, || {
-                    Quality::new(
-                        ctx.clone(),
-                        k,
-                        upload,
-                        fma_enabled,
-                        int8_enabled,
-                        coop_enabled,
-                        coop_subgroup,
-                        self.quality_storage16,
-                        has_memory_budget,
-                        net.clone().filter(|_| with_net),
-                        if with_net { prepared.take() } else { None },
-                    )
-                })
-            },
-        );
+        let built = loop {
+            let attempt = build_settled(
+                key,
+                wanted_net,
+                &mut self.quality_neural.refused,
+                &mut self.quality_edge_blocked,
+                is_fatal_quality_error,
+                |k, with_net| {
+                    replace_completed(&mut self.quality, is_oom, || {
+                        Quality::new(
+                            ctx.clone(),
+                            k,
+                            upload,
+                            fma_enabled,
+                            int8_enabled,
+                            coop_enabled,
+                            coop_subgroup,
+                            self.quality_storage16,
+                            has_memory_budget,
+                            net.clone().filter(|_| with_net),
+                            if with_net { prepared.take() } else { None },
+                        )
+                    })
+                },
+            );
+            match attempt {
+                Err(ref e) if is_oom(e) => {
+                    let has_paired = self.quality_neural.paired.is_some()
+                        || self.quality_neural.paired_job.is_some();
+                    let has_neural = net.is_some()
+                        || self.quality_neural.plans.is_some()
+                        || self.quality_neural.job.is_some()
+                        || key.settings.neural;
+                    match next_oom_step(has_paired, has_neural) {
+                        OomStep::DropPaired => {
+                            self.release_paired_for_oom();
+                            continue;
+                        }
+                        OomStep::DropNeural => {
+                            net = None;
+                            prepared = None;
+                            self.release_neural_for_oom(wanted_net, key.settings.source.extent);
+                            key.set_neural(false, false);
+                            continue;
+                        }
+                        OomStep::CompatibilityFallback => break attempt,
+                    }
+                }
+                other => break other,
+            }
+        };
         if let Some(p) = &mut self.profile {
             p.forget_cost();
         }
@@ -4780,14 +4893,53 @@ fn forget_costs(entry: &mut Option<std::path::PathBuf>) {
         plan_cost::remove(&path);
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OomStep {
+    /// Step 1: release RIFE (`Completa` -> `Câmera`), keeping restoration on.
+    DropPaired,
+    /// Step 2: release neural restoration plan, falling back to classic restoration.
+    DropNeural,
+    /// Step 3: fall back to the compatibility renderer (never exit on OOM).
+    CompatibilityFallback,
+}
+
+fn is_oom(error: &rpv_image_vk::Error) -> bool {
+    matches!(
+        error,
+        rpv_image_vk::Error::Vulkan(
+            vk::Result::ERROR_OUT_OF_DEVICE_MEMORY | vk::Result::ERROR_OUT_OF_HOST_MEMORY
+        )
+    )
+}
+
+/// Fatal Vulkan/guard errors (`ERROR_DEVICE_LOST`, etc.) still propagate; OOM degrades gracefully.
+fn is_fatal_quality_error(error: &rpv_image_vk::Error) -> bool {
+    matches!(error, rpv_image_vk::Error::Guard(_))
+        || (matches!(error, rpv_image_vk::Error::Vulkan(_)) && !is_oom(error))
+}
+
+fn next_oom_step(has_paired: bool, has_neural: bool) -> OomStep {
+    if has_paired {
+        OomStep::DropPaired
+    } else if has_neural {
+        OomStep::DropNeural
+    } else {
+        OomStep::CompatibilityFallback
+    }
+}
+
 fn build_settled<T, E>(
     key: &mut Key,
     wanted: Option<Net>,
     refused: &mut Vec<(Net, [u32; 2], NetOff)>,
     edge_blocked: &mut Option<([u32; 2], [u32; 2])>,
+    is_fatal: impl Fn(&E) -> bool,
     mut build: impl FnMut(&Key, bool) -> std::result::Result<T, E>,
 ) -> std::result::Result<T, E> {
     let mut built = build(key, true);
+    if built.as_ref().is_err_and(&is_fatal) {
+        return built;
+    }
     if built.is_err() && key.settings.neural {
         if let Some(net) = wanted {
             let [w, h] = key.settings.source.extent;
@@ -4799,6 +4951,9 @@ fn build_settled<T, E>(
         }
         key.set_neural(false, false);
         built = build(key, false);
+        if built.as_ref().is_err_and(&is_fatal) {
+            return built;
+        }
     }
     if built.is_err() && key.settings.edge {
         // The 2x picture did not fit the budget: keep the normal path for this geometry rather
@@ -4811,13 +4966,25 @@ fn build_settled<T, E>(
 }
 
 // All presentation fences have completed before reaching this replacement.
+// Build the new graph before discarding a valid previous one so non-OOM failures leave `slot`
+// intact; only on OOM while an old graph holds VRAM do we release it first and retry once.
 fn replace_completed<T, E>(
     slot: &mut Option<T>,
-    create: impl FnOnce() -> std::result::Result<T, E>,
+    is_oom_err: impl Fn(&E) -> bool,
+    mut create: impl FnMut() -> std::result::Result<T, E>,
 ) -> std::result::Result<(), E> {
-    drop(slot.take());
-    *slot = Some(create()?);
-    Ok(())
+    match create() {
+        Ok(new) => {
+            *slot = Some(new);
+            Ok(())
+        }
+        Err(e) if is_oom_err(&e) && slot.is_some() => {
+            drop(slot.take());
+            *slot = Some(create()?);
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
 }
 #[cfg(test)]
 #[allow(clippy::items_after_test_module)]
@@ -4937,6 +5104,7 @@ mod tests {
             Some(Net::Restore1xAnime),
             &mut refused,
             &mut blocked,
+            is_fatal_quality_error,
             |k, with_net| {
                 tries.push((k.settings.neural, with_net));
                 Plan::new(k.settings.clone(), upload)
@@ -4959,6 +5127,7 @@ mod tests {
             Some(Net::Restore1xAnime),
             &mut refused,
             &mut blocked,
+            is_fatal_quality_error,
             |k, _| Plan::new(k.settings.clone(), 3_110_400),
         )
         .unwrap();
@@ -4976,6 +5145,7 @@ mod tests {
                 Some(Net::Restore2xAnime),
                 &mut refused,
                 &mut blocked,
+                is_fatal_quality_error,
                 |k, _| Plan::new(k.settings.clone(), 6_220_800),
             )
             .unwrap();
@@ -4994,6 +5164,7 @@ mod tests {
             Some(Net::Restore2xAnime),
             &mut refused,
             &mut blocked,
+            is_fatal_quality_error,
             |k, with_net| {
                 tries.push((k.settings.neural, k.settings.edge, with_net));
                 if with_net {
@@ -5022,6 +5193,7 @@ mod tests {
             Some(Net::Restore2xAnime),
             &mut refused,
             &mut blocked,
+            is_fatal_quality_error,
             |k, _| Plan::new(k.settings.clone(), 6_220_800),
         )
         .unwrap();
@@ -5052,6 +5224,7 @@ mod tests {
             Some(Net::Restore2xAnime),
             &mut refused,
             &mut blocked,
+            is_fatal_quality_error,
             |k, _| Plan::new(k.settings.clone(), 6_220_800),
         )
         .unwrap();
@@ -5068,27 +5241,95 @@ mod tests {
     }
     #[test]
     fn resize_never_coexists_with_the_previous_full_budget_graph() {
-        struct Allocation<'a>(&'a Cell<u64>);
+        struct Allocation<'a>(&'a Cell<u64>, u32);
         impl Drop for Allocation<'_> {
             fn drop(&mut self) {
                 self.0.set(self.0.get() - 256);
             }
         }
         let used = Cell::new(256);
-        let mut slot = Some(Allocation(&used));
-        replace_completed::<_, ()>(&mut slot, || {
-            assert_eq!(
-                used.get(),
-                0,
-                "new graph allocated while old memory still exists"
-            );
-            used.set(256);
-            Ok(Allocation(&used))
+        let mut slot = Some(Allocation(&used, 1));
+        // Non-OOM failure preserves the existing valid graph intact.
+        let err = replace_completed(
+            &mut slot,
+            is_oom,
+            || -> std::result::Result<Allocation<'_>, rpv_image_vk::Error> {
+                Err(rpv_image_vk::Error::Invalid("bad format"))
+            },
+        );
+        assert!(err.is_err());
+        assert_eq!(slot.as_ref().map(|a| a.1), Some(1));
+        assert_eq!(used.get(), 256);
+
+        // Tight-VRAM OOM drops the old graph before retrying so full-budget graphs never coexist.
+        replace_completed(&mut slot, is_oom, || {
+            if used.get() + 256 > 256 {
+                return Err(rpv_image_vk::Error::Vulkan(
+                    vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
+                ));
+            }
+            used.set(used.get() + 256);
+            Ok(Allocation(&used, 2))
         })
         .unwrap();
+        assert_eq!(slot.as_ref().map(|a| a.1), Some(2));
         assert_eq!(used.get(), 256);
         drop(slot);
         assert_eq!(used.get(), 0);
+    }
+
+    #[test]
+    fn oom_ladder_drops_paired_then_neural_then_compat_while_device_lost_is_fatal() {
+        let oom = rpv_image_vk::Error::Vulkan(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
+        let host_oom = rpv_image_vk::Error::Vulkan(vk::Result::ERROR_OUT_OF_HOST_MEMORY);
+        let lost = rpv_image_vk::Error::Vulkan(vk::Result::ERROR_DEVICE_LOST);
+        assert!(is_oom(&oom) && !is_fatal_quality_error(&oom));
+        assert!(is_oom(&host_oom) && !is_fatal_quality_error(&host_oom));
+        assert!(!is_oom(&lost) && is_fatal_quality_error(&lost));
+
+        // 3-step ladder priority: restoration always beats interpolation.
+        let (mut has_paired, mut has_neural) = (true, true);
+        let mut steps = Vec::new();
+        loop {
+            let step = next_oom_step(has_paired, has_neural);
+            steps.push(step);
+            match step {
+                OomStep::DropPaired => has_paired = false,
+                OomStep::DropNeural => has_neural = false,
+                OomStep::CompatibilityFallback => break,
+            }
+        }
+        assert_eq!(
+            steps,
+            vec![
+                OomStep::DropPaired,
+                OomStep::DropNeural,
+                OomStep::CompatibilityFallback,
+            ]
+        );
+
+        // ERROR_DEVICE_LOST short-circuits `build_settled` immediately without retry.
+        let mut key = big_key([1920, 1080], [2560, 1440]);
+        assert!(key.set_neural(true, true));
+        let (mut refused, mut blocked) = (vec![], None);
+        let mut calls = 0usize;
+        let res: ImageResult<()> = build_settled(
+            &mut key,
+            Some(Net::Restore2xAnime),
+            &mut refused,
+            &mut blocked,
+            is_fatal_quality_error,
+            |_, _| {
+                calls += 1;
+                Err(rpv_image_vk::Error::Vulkan(vk::Result::ERROR_DEVICE_LOST))
+            },
+        );
+        assert!(matches!(
+            res,
+            Err(rpv_image_vk::Error::Vulkan(vk::Result::ERROR_DEVICE_LOST))
+        ));
+        assert_eq!(calls, 1, "DEVICE_LOST must never be retried or downgraded");
+        assert!(refused.is_empty() && blocked.is_none());
     }
 
     #[test]
