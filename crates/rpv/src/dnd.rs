@@ -180,7 +180,7 @@ impl State {
                 let mut list = Vec::new();
                 let _ = (&mut from).take(1 << 20).read_to_end(&mut list);
                 let paths = uri_list(&list);
-                let _ = send.send((paths.len(), crate::controls::dropped(&paths)));
+                let _ = send.send((paths.len(), crate::controls::dropped_any(&paths)));
             });
         self.reading.push(Reading {
             data,

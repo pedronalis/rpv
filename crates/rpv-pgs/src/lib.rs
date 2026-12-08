@@ -387,9 +387,11 @@ impl Decoder {
                         let start = (row * object.width + crop.x) as usize;
                         cropped.extend_from_slice(&indices[start..start + crop.width as usize]);
                     }
+                    // `crop.x`/`crop.y` select the sub-rectangle inside the object bitmap;
+                    // `reference.x`/`reference.y` is already the screen destination.
                     (
-                        reference.x + crop.x,
-                        reference.y + crop.y,
+                        reference.x,
+                        reference.y,
                         crop.width,
                         crop.height,
                         cropped,
@@ -467,9 +469,12 @@ fn decode_rle(data: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
             pixels[pixel..pixel + run].fill(color);
             pixel += run;
         } else if run == 0 {
-            // FFmpeg only warns when the previous line was short; it keeps
-            // filling at the current pixel offset.
+            // End-of-line advances a short row to the next scanline without rewinding a
+            // run that already crossed into the next row.
             line += 1;
+            pixel = pixel
+                .max((line as usize).saturating_mul(width as usize))
+                .min(area);
         }
     }
     (pixel >= area).then_some(pixels)

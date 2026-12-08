@@ -339,7 +339,7 @@ pub(super) struct Decoder {
     subtitle_decoder: Option<(u32, crate::subtitle_decode::SubtitleDecoder)>,
     subtitle_source: Option<std::path::PathBuf>,
     subtitle_reader: Option<crate::subtitle_decode::SubtitleReader>,
-    sidecar: Vec<crate::subtitle::Cue>,
+    sidecar: Option<crate::subtitle::SidecarTrack>,
     pub audio: crate::audio::Audio,
     pub audio_decoder: Option<AudioDecoder>,
     pub audio_index: Option<u32>,
@@ -394,14 +394,7 @@ impl Decoder {
                 || std::env::var_os("RPV_TEST_AUDIO_CLOCK").is_some(),
         );
         // A sidecar that cannot be read never stops the video from opening.
-        let sidecar = match std::fs::read(path.with_extension("srt")) {
-            Ok(bytes) => crate::subtitle::parse_srt(&crate::subtitle::decode_text(bytes)).cues,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
-            Err(e) => {
-                eprintln!("rpv: sidecar subtitle ignored: {e}");
-                vec![]
-            }
-        };
+        let sidecar = crate::subtitle::discover_sidecar(path);
         Ok(Self {
             discard_audio_before: None,
             subtitle_cues: vec![],

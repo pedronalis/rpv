@@ -1218,11 +1218,30 @@ impl App {
     fn drag_over(&mut self, file: Option<&std::path::Path>) {
         self.dragging = Some(file.map(rpv::ui::episode::of_path));
     }
-    /// Files let go over the window: `file` (the first playable one, or the first episode of
-    /// a folder) opens in place of the start screen or of the playing file.
+    /// Files let go over the window: a subtitle file loads onto the playing video without
+    /// reopening it; otherwise `file` (playable file or first episode of a folder) opens.
     fn drop_file(&mut self, file: Option<std::path::PathBuf>) {
         self.dragging = None;
         if let Some(path) = file {
+            if rpv::subtitle::is_subtitle_path(&path) {
+                if let Some(p) = &mut self.playback {
+                    match p.load_sidecar(&path) {
+                        Ok(()) => {
+                            self.subtitle_worker = Default::default();
+                            self.subtitle_revision = None;
+                            self.subtitle_scene = None;
+                            self.ui_file = None;
+                            self.overlay_key.clear();
+                            self.ui.notify(rpv::ui::Notice::Subtitle, Instant::now());
+                        }
+                        Err(e) => {
+                            eprintln!("rpv: dropped subtitle ignored ({}): {e}", path.display());
+                            self.ui.notify(rpv::ui::Notice::NotApplied, Instant::now());
+                        }
+                    }
+                }
+                return;
+            }
             self.play_chosen(path);
         }
     }
@@ -2809,20 +2828,7 @@ impl App {
                                 rpv::sub_style::plain_as_ass(media.subtitle_cues(), previous),
                             )
                         } else {
-                            let header = media
-                                .demux
-                                .streams()
-                                .iter()
-                                .find(|s| Some(s.index) == media.subtitle_index)
-                                .map_or(String::new(), |s| {
-                                    if s.codec == rpv_core::Codec::Ass {
-                                        String::from_utf8_lossy(&s.extradata).into_owned()
-                                    } else if s.codec == rpv_core::Codec::WebVtt {
-                                        rpv::subtitle_vtt::HEADER.to_owned()
-                                    } else {
-                                        String::new()
-                                    }
-                                });
+                            let header = media.subtitle_header();
                             let main = revision.4.as_ref().map(|_| {
                                 self.main_style
                                     .update(media.subtitle_index, media.subtitle_cues())
@@ -4207,7 +4213,7 @@ impl ApplicationHandler for App {
             WindowEvent::HoveredFile(path) => {
                 let hovered = self.hovered.get_or_insert_default();
                 hovered.push(path);
-                match rpv::controls::dropped(hovered) {
+                match rpv::controls::dropped_any(hovered) {
                     Some(file) => self.drag_over(Some(&file)),
                     None => self.dragging = None,
                 }
@@ -4216,15 +4222,14 @@ impl ApplicationHandler for App {
                 self.hovered = None;
                 self.dragging = None;
             }
-            // The first drop takes the files named over the window; the drops after it are the
-            // same files.
+            // The first drop takes the files named over the window; if the platform skipped
+            // `HoveredFile` (Wayland/Windows direct drop), still open the dropped path directly.
             WindowEvent::DroppedFile(path) => {
-                if let Some(mut files) = self.hovered.take() {
-                    if !files.contains(&path) {
-                        files.push(path);
-                    }
-                    self.drop_file(rpv::controls::dropped(&files));
+                let mut files = self.hovered.take().unwrap_or_default();
+                if !files.contains(&path) {
+                    files.push(path);
                 }
+                self.drop_file(rpv::controls::dropped_any(&files));
             }
             _ => {}
         }
