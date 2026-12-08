@@ -1599,12 +1599,20 @@ impl App {
         } else {
             p.no_grain_scan();
         }
+        let dv_profile = p.demux.dolby_vision_profile(p.video_index);
         self.playback = Some(p);
         self.interp.unavailable = None;
         self.selection_clock.reset();
         self.pace.reset();
         self.interp.reset();
         eprintln!("rpv: aberto {}", path.display());
+        if dv_profile == Some(5) && !matches!(start, Start::Still(_)) {
+            eprintln!("rpv: aviso: Dolby Vision Profile 5 (IPT-PQ-C2) não suportado");
+            self.ui.notice = Some((
+                rpv::ui::Notice::DolbyVisionProfile5,
+                Instant::now() + std::time::Duration::from_secs(5),
+            ));
+        }
         self.log_tracks();
         self.stopped_at_end = keeps_stop(self.stopped_at_end, self.opts.file.as_deref(), &path);
         self.opts.file = Some(path);

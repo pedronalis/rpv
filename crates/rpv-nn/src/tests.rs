@@ -2092,3 +2092,25 @@ fn the_hold_switch_drops_the_hold_pass_and_nothing_else() {
     assert_eq!(wgsl.matches("holds(px, py)").count(), 1);
     assert!(wgsl.contains("if (p.hold != 0u) { hs = holds(px, py); }"));
 }
+
+#[test]
+fn rife_color_matrix_mapping_and_hold_reduction_bounds() {
+    use super::rife::ColorMatrix;
+    assert_eq!(ColorMatrix::from_h273(1), ColorMatrix::Bt709);
+    assert_eq!(ColorMatrix::from_h273(4), ColorMatrix::Fcc);
+    assert_eq!(ColorMatrix::from_h273(5), ColorMatrix::Bt601);
+    assert_eq!(ColorMatrix::from_h273(6), ColorMatrix::Bt601);
+    assert_eq!(ColorMatrix::from_h273(7), ColorMatrix::Smpte240m);
+    assert_eq!(ColorMatrix::from_h273(9), ColorMatrix::Bt2020);
+    assert_eq!(ColorMatrix::from_h273(10), ColorMatrix::Bt2020);
+    let hold = super::rife_wgsl::hold_wgsl();
+    assert!(hold.contains("mean_part: array<vec4<f32>, 64>"));
+    assert!(!hold.contains("mean_rows"));
+    assert!(hold.contains("if (count == 0u)"));
+    let colour = super::rife_wgsl::colour_wgsl();
+    assert!(colour.contains("if (p.full == 0u)"));
+    assert!(colour.contains("p.matrix == 1u"));
+    let final_s = super::rife_wgsl::final_wgsl();
+    assert!(final_s.contains("if (p.full == 0u)"));
+    assert!(final_s.contains("p.matrix == 1u"));
+}

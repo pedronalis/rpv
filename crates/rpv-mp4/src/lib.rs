@@ -103,6 +103,7 @@ struct Defaults {
 }
 struct Track {
     video_metadata: Option<rpv_core::video_metadata::FrameMetadata>,
+    dolby_vision_profile: Option<u8>,
     id: u32,
     info: StreamInfo,
     shift: i64,
@@ -352,6 +353,12 @@ impl Demuxer for Mp4Demuxer {
             .find(|t| t.info.index == stream)?
             .video_metadata
     }
+    fn dolby_vision_profile(&self, stream: u32) -> Option<u8> {
+        self.tracks
+            .iter()
+            .find(|t| t.info.index == stream)?
+            .dolby_vision_profile
+    }
     fn streams(&self) -> &[StreamInfo] {
         &self.streams
     }
@@ -556,7 +563,13 @@ fn parse_track(data: &[u8], index: u32, movie_scale: u32) -> Result<Track> {
     };
     let stbl = child(child(mdia, b"minf")?, b"stbl")?;
     let mut video_metadata = None;
-    parse_description(child(stbl, b"stsd")?, &mut info, &mut video_metadata)?;
+    let mut dolby_vision_profile = None;
+    parse_description(
+        child(stbl, b"stsd")?,
+        &mut info,
+        &mut video_metadata,
+        &mut dolby_vision_profile,
+    )?;
     let mut shift = 0;
     let mut trim_start = 0u64;
     let mut edit_end = None;
@@ -613,6 +626,7 @@ fn parse_track(data: &[u8], index: u32, movie_scale: u32) -> Result<Track> {
     }
     let mut track = Track {
         video_metadata,
+        dolby_vision_profile,
         id,
         info,
         shift,
@@ -710,6 +724,7 @@ fn parse_description(
     data: &[u8],
     info: &mut StreamInfo,
     metadata: &mut Option<rpv_core::video_metadata::FrameMetadata>,
+    dolby_vision_profile: &mut Option<u8>,
 ) -> Result<()> {
     // With several descriptions the first one decides the codec, as most players do.
     let list = atoms(
@@ -734,9 +749,9 @@ fn parse_description(
         }
     }
     info.codec = match &a.kind {
-        b"avc1" | b"avc3" => Codec::H264,
-        b"hev1" | b"hvc1" => Codec::Hevc,
-        b"av01" => Codec::Av1,
+        b"avc1" | b"avc3" | b"dva1" | b"dvav" => Codec::H264,
+        b"hev1" | b"hvc1" | b"dvh1" | b"dvhe" => Codec::Hevc,
+        b"av01" | b"dav1" => Codec::Av1,
         b"vp09" => Codec::Vp9,
         b"apch" | b"apcn" | b"apcs" | b"apco" | b"ap4h" | b"ap4x" => Codec::ProRes,
         b"AVdn" | b"AVdh" => Codec::Other("dnxhd".into()),
@@ -805,6 +820,9 @@ fn parse_description(
         color::update(&c.kind, c.data, metadata);
         match &c.kind {
             b"avcC" | b"hvcC" | b"av1C" => info.extradata = c.data.to_vec(),
+            b"dvcC" | b"dvvC" | b"dvwC" if c.data.len() >= 4 => {
+                *dolby_vision_profile = Some((c.data[2] >> 1) & 0x7f);
+            }
             b"alac" => {
                 // FFmpeg's ALAC decoder takes the whole atom, header included.
                 info.extradata = [
@@ -1447,5 +1465,45 @@ mod tests {
         assert!(!valid_sample(&[0, 0, 0, 0], &info));
         assert!(!valid_sample(&[0, 0, 0, 9, 0x65], &info));
         assert!(!valid_sample(&[0, 0, 0, 1, 0x80], &info));
+    }
+    #[test]
+    fn detects_dolby_vision_profile_from_dvcc_box() {
+        let mut entry = vec![0u8; 78];
+        entry[24..26].copy_from_slice(&3840u16.to_be_bytes());
+        entry[26..28].copy_from_slice(&2160u16.to_be_bytes());
+        // dvcC payload: version 1.0, dv_profile = 5 -> byte 2 = (5 << 1) = 0x0a.
+        let dvcc_payload = [1u8, 0, 5 << 1, 0x01, 0x00, 0, 0, 0];
+        let mut dvcc = Vec::new();
+        dvcc.extend_from_slice(&((8 + dvcc_payload.len()) as u32).to_be_bytes());
+        dvcc.extend_from_slice(b"dvcC");
+        dvcc.extend_from_slice(&dvcc_payload);
+        entry.extend_from_slice(&dvcc);
+        let mut sample_entry = Vec::new();
+        sample_entry.extend_from_slice(&((8 + entry.len()) as u32).to_be_bytes());
+        sample_entry.extend_from_slice(b"dvh1");
+        sample_entry.extend_from_slice(&entry);
+        let mut stsd = vec![0u8; 8];
+        stsd[4..8].copy_from_slice(&1u32.to_be_bytes());
+        stsd.extend_from_slice(&sample_entry);
+        let mut info = StreamInfo {
+            index: 0,
+            kind: StreamKind::Video,
+            codec: Codec::Other(String::new()),
+            time_base: Rational { num: 1, den: 1 },
+            language: None,
+            title: None,
+            default: true,
+            forced: false,
+            extradata: vec![],
+            width: 0,
+            height: 0,
+            sample_rate: 0,
+            channels: 0,
+        };
+        let mut meta = None;
+        let mut dv = None;
+        parse_description(&stsd, &mut info, &mut meta, &mut dv).unwrap();
+        assert_eq!(info.codec, Codec::Hevc);
+        assert_eq!(dv, Some(5));
     }
 }

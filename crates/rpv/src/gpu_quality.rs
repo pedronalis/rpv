@@ -2576,6 +2576,16 @@ impl Gpu {
         // Without the earlier frame's time there is no instant for the pair: the run only loads
         // its frame (a cut), never a picture stamped with the run frame's own time.
         let (start, pts) = neural_slices::timed_start(start, before_pts, run.pts);
+        let depth = if run.format == vk::Format::G8_B8R8_2PLANE_420_UNORM {
+            8
+        } else {
+            10
+        };
+        let resolved = run.metadata().resolve_for(depth, run.height).metadata.color.value;
+        p.rife.set_color(
+            rpv_nn::ColorMatrix::from_h273(resolved.matrix),
+            resolved.range == rpv_core::video_metadata::Range::Full,
+        );
         let (generation, steps) = p.rife.push(start.cut);
         let pair = steps.end == p.rife.steps();
         trace(

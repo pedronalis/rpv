@@ -34,6 +34,8 @@ struct PlanarGpu {
     widths: [u32; 3],
     heights: [u32; 3],
     depth: u32,
+    top: bool,
+    gbr: bool,
 }
 
 struct Composition {
@@ -397,6 +399,8 @@ impl Gpu {
             widths: u.widths,
             heights: u.heights,
             depth: u.depth,
+            top: u.top,
+            gbr: u.gbr,
         };
         let result = (|| {
             unsafe {
@@ -573,6 +577,10 @@ impl Gpu {
                 }
                 let p = self.create_planes(u)?;
                 self.video.as_mut().unwrap().upload = Some(p);
+            } else {
+                let p = self.video.as_mut().unwrap().upload.as_mut().unwrap();
+                p.top = u.top;
+                p.gbr = u.gbr;
             }
             let p = self.video.as_ref().unwrap().upload.as_ref().unwrap();
             unsafe {
@@ -587,8 +595,8 @@ impl Gpu {
             }
             self.uploaded_bytes += u.payload;
         }
-        let (color, cw, ch, depth, packed, crop, top) = match frame {
-            Frame::Cpu(f) => {
+        let (cw, ch, depth, packed, crop, top, gbr) = match frame {
+            Frame::Cpu(_) => {
                 let p = self
                     .video
                     .as_ref()
@@ -596,10 +604,9 @@ impl Gpu {
                     .upload
                     .as_ref()
                     .ok_or("missing software planes")?;
-                (f.color, p.widths[1], p.heights[1], p.depth, 0, [0, 0], 0)
+                (p.widths[1], p.heights[1], p.depth, 0, [0, 0], u32::from(p.top), p.gbr)
             }
             Frame::Gpu(f) => (
-                f.color,
                 width.div_ceil(2),
                 height.div_ceil(2),
                 if f.format == vk::Format::G8_B8R8_2PLANE_420_UNORM {
@@ -610,16 +617,22 @@ impl Gpu {
                 1,
                 f.crop,
                 1,
+                false,
             ),
         };
+        let resolved = frame.metadata().resolve_for(depth as u8, height);
+        let mut color = resolved.metadata.color.value;
+        if gbr && resolved.origins.matrix == rpv_core::video_metadata::Origin::Preset {
+            color.matrix = 0;
+        }
         let params = [
             width,
             height,
             cw,
             ch,
             depth,
-            u32::from(color.full_range),
-            color.matrix as u32,
+            u32::from(color.range == rpv_core::video_metadata::Range::Full),
+            u32::from(color.matrix),
             packed,
             crop[0],
             crop[1],

@@ -29,8 +29,31 @@ static PASSES: [&[u8]; 9] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-hold.spv.z")),
 ];
 const BINDINGS: u32 = 12;
-/// Picture width and height, padded width and height, `zero`.
-const PUSH_BYTES: usize = 24;
+/// Picture width and height, padded width and height, `zero`, `hold`, `matrix`, `full`.
+const PUSH_BYTES: usize = 32;
+
+/// Y'CbCr color matrix used by RIFE's colour and final passes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u32)]
+pub enum ColorMatrix {
+    #[default]
+    Bt709 = 0,
+    Bt601 = 1,
+    Bt2020 = 2,
+    Smpte240m = 3,
+    Fcc = 4,
+}
+impl ColorMatrix {
+    pub fn from_h273(code: u16) -> Self {
+        match code {
+            4 => Self::Fcc,
+            5 | 6 => Self::Bt601,
+            7 => Self::Smpte240m,
+            9 | 10 => Self::Bt2020,
+            _ => Self::Bt709,
+        }
+    }
+}
 /// Whether the final pass shows picture k where the two warps disagree (the hold pass, fix B). Off leaves the
 /// letter lock of the fit pass as it is. On by the owner's vote (6 screens won, 4 tied, none lost), large held
 /// areas included.
@@ -495,7 +518,9 @@ impl Rife {
             }
             blocks.push(plan);
         }
-        let mut words = [w, h, pw, ph, 0, u32::from(hold)].into_iter().flat_map(|x| x.to_le_bytes());
+        let mut words = [w, h, pw, ph, 0, u32::from(hold), 0, 0]
+            .into_iter()
+            .flat_map(|x| x.to_le_bytes());
         let (head_steps, block_steps) = (
             head.steps(),
             blocks.iter().map(Plan::steps).collect::<Vec<_>>(),
@@ -659,6 +684,12 @@ impl Rife {
             }
         }
         Ok(r)
+    }
+
+    /// Sets the Y'CbCr matrix and range used by the colour and final passes on subsequent pushes.
+    pub fn set_color(&mut self, matrix: ColorMatrix, full_range: bool) {
+        self.push[24..28].copy_from_slice(&(matrix as u32).to_le_bytes());
+        self.push[28..32].copy_from_slice(&u32::from(full_range).to_le_bytes());
     }
 
     /// The caller's source buffer holds a new restored picture (when the first returned step runs). Returns

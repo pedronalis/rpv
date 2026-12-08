@@ -202,6 +202,11 @@ pub trait Demuxer: Send {
     fn audio_channel_mask(&self, _stream: u32) -> Option<u64> {
         None
     }
+    /// Dolby Vision profile (`dv_profile` in `dvcC`/`dvvC`/`dvwC` or Matroska
+    /// `BlockAdditionMapping`), when declared by the container for this video stream.
+    fn dolby_vision_profile(&self, _stream: u32) -> Option<u8> {
+        None
+    }
 }
 
 #[derive(Clone, Copy, Debug)]

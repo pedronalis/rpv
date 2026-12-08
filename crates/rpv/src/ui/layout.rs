@@ -1857,8 +1857,13 @@ fn quick_notice(p: &mut Page, notice: Notice, data: &UiData, measure: &mut Measu
             );
         }
         Notice::NotSaved | Notice::NotApplied => {}
-        Notice::Audio | Notice::Subtitle | Notice::Interp(_) => {
+        Notice::Audio | Notice::Subtitle | Notice::Interp(_) | Notice::DolbyVisionProfile5 => {
             let (label, name, detail) = match notice {
+                Notice::DolbyVisionProfile5 => (
+                    Msg::DolbyVision.text(p.lang),
+                    Msg::DolbyVisionProfile5.text(p.lang),
+                    Some(Msg::DolbyVisionProfile5Detail.text(p.lang)),
+                ),
                 Notice::Interp(on) => (
                     Msg::Interpolation.text(p.lang),
                     match on {
@@ -3689,6 +3694,14 @@ mod tests {
         assert_eq!(t[0].0, "Mudo");
         for (notice, words) in [
             (Notice::Audio, ["Áudio", "Português", "Álamo AC3 2.0"]),
+            (
+                Notice::DolbyVisionProfile5,
+                [
+                    "Dolby Vision",
+                    "Sem suporte",
+                    "Perfil 5 · cores podem ficar erradas",
+                ],
+            ),
             (
                 Notice::Subtitle,
                 ["Legenda", "Português", "Joseph, Hakamatsu & markubex"],

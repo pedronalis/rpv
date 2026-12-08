@@ -246,6 +246,9 @@ impl Demuxer for Rebased {
     fn audio_channel_mask(&self, stream: u32) -> Option<u64> {
         self.inner.audio_channel_mask(stream)
     }
+    fn dolby_vision_profile(&self, stream: u32) -> Option<u8> {
+        self.inner.dolby_vision_profile(stream)
+    }
 }
 
 /// The container format of `path` by its leading bytes, as the player names it; `None` when

@@ -45,6 +45,7 @@ enum Encoding {
 }
 struct Track {
     video_metadata: Option<rpv_core::video_metadata::FrameMetadata>,
+    dolby_vision_profile: Option<u8>,
     display_shape: Option<[u32; 2]>,
     codec_id: String,
     audio_coding: AudioCoding,
@@ -811,6 +812,12 @@ impl Demuxer for MkvDemuxer {
             .find(|t| t.info.index == stream)?
             .display_shape
     }
+    fn dolby_vision_profile(&self, stream: u32) -> Option<u8> {
+        self.tracks
+            .iter()
+            .find(|t| t.info.index == stream)?
+            .dolby_vision_profile
+    }
     fn audio_coding(&self, stream: u32) -> AudioCoding {
         self.tracks
             .iter()
@@ -1118,6 +1125,7 @@ fn parse_additions(children: &[(u64, &[u8])]) -> Vec<BlockAddition> {
 }
 fn parse_track(entry: &[u8]) -> Result<Option<Track>> {
     let mut video_metadata = None;
+    let mut dolby_vision_profile = None;
     // DisplayWidth, DisplayHeight, DisplayUnit (0 pixels, 1 cm, 2 inches, 3 aspect ratio, 4 unknown).
     let (mut display_w, mut display_h, mut display_unit) = (0, 0, 0);
     let mut info = StreamInfo {
@@ -1188,6 +1196,22 @@ fn parse_track(entry: &[u8]) -> Result<Option<Track>> {
                         0x6264 => bit_depth = uint(value)?,
                         _ => (),
                     }
+                }
+            }
+            0x41e4 => {
+                // BlockAdditionMapping: detect Dolby Vision configuration record (`dvcC`/`dvvC`/`dvwC`).
+                let (mut add_type, mut extra) = (0u64, &[][..]);
+                for (id, value) in elements(value)? {
+                    match id {
+                        0x41e7 => add_type = uint(value).unwrap_or(0),
+                        0x41ed => extra = value,
+                        _ => (),
+                    }
+                }
+                if matches!(add_type, 0x6476_6343 | 0x6476_7643 | 0x6476_7743)
+                    && extra.len() >= 4
+                {
+                    dolby_vision_profile = Some((extra[2] >> 1) & 0x7f);
                 }
             }
             0x6d80 => {
@@ -1296,6 +1320,7 @@ fn parse_track(entry: &[u8]) -> Result<Option<Track>> {
     };
     Ok(Some(Track {
         video_metadata,
+        dolby_vision_profile,
         display_shape,
         codec_id,
         audio_coding,

@@ -437,3 +437,104 @@ fn frame_round_trip_of_1088_coded_frames_with_crop() {
         round_trip(ten, [1920, 1088], [0, 8], [1920, 1080]);
     }
 }
+
+#[test]
+#[ignore = "needs a Vulkan device and installed rife426.json; run via phase7-offscreen-guard.py"]
+fn rife_color_matrix_range_and_hold_bounds_4320p_and_8x8() {
+    use rpv_nn::{ColorMatrix, NN_BUDGET, Rife, sha256, upload};
+    FINDINGS.store(0, Ordering::Relaxed);
+    let home = std::env::var_os("HOME").expect("HOME");
+    let manifest = std::path::PathBuf::from(home).join(".local/share/rpv/models/rife426.json");
+    let msha = sha256(&std::fs::read(&manifest).expect("installed rife426.json"));
+    let g = open_gpu().unwrap();
+    let d = g.device();
+    let make_src = |size: [u32; 2]| -> (vk::Buffer, vk::DeviceMemory, u64) {
+        let bytes = u64::from(size[0]) * u64::from(size[1]) * 16;
+        let buf = unsafe {
+            d.create_buffer(
+                &vk::BufferCreateInfo::default()
+                    .size(bytes)
+                    .usage(
+                        vk::BufferUsageFlags::STORAGE_BUFFER
+                            | vk::BufferUsageFlags::TRANSFER_SRC
+                            | vk::BufferUsageFlags::TRANSFER_DST,
+                    ),
+                None,
+            )
+            .unwrap()
+        };
+        let req = unsafe { d.get_buffer_memory_requirements(buf) };
+        let mem_props = g.memory();
+        let ty = (0..mem_props.memory_type_count)
+            .find(|&i| {
+                req.memory_type_bits & (1 << i) != 0
+                    && mem_props.memory_types[i as usize]
+                        .property_flags
+                        .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+            })
+            .unwrap();
+        let mem = unsafe {
+            d.allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(req.size)
+                    .memory_type_index(ty),
+                None,
+            )
+            .unwrap()
+        };
+        unsafe { d.bind_buffer_memory(buf, mem, 0).unwrap() };
+        (buf, mem, bytes)
+    };
+    let run_flat = |size: [u32; 2], matrix: ColorMatrix, full: bool, ycc: [f32; 3]| {
+        let (buf, mem, bytes) = make_src(size);
+        let n = (size[0] * size[1]) as usize;
+        let mut data = Vec::with_capacity(n * 16);
+        for _ in 0..n {
+            for f in [ycc[0], ycc[1], ycc[2], 0.0f32] {
+                data.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        upload(&*g, g.queue, g.family, buf, &data).unwrap();
+        let mut r =
+            Rife::new_with_hold(g.clone(), &manifest, &msha, size, (buf, bytes), NN_BUDGET, true)
+                .unwrap();
+        r.set_color(matrix, full);
+        let (g0, s0) = r.push(true);
+        r.run(g.queue, g.family, g0, s0).unwrap();
+        r.confirm(g0);
+        let (g1, s1) = r.push(false);
+        r.run(g.queue, g.family, g1, s1).unwrap();
+        r.confirm(g1);
+        let (out_buf, out_bytes) = r.output();
+        let out_raw = download(&*g, g.queue, g.family, out_buf, out_bytes).unwrap();
+        let out: Vec<f32> = out_raw
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert!(out.iter().all(|v| v.is_finite()), "NaN/Inf in RIFE output for {size:?}");
+        let mid = ((size[1] / 2) * size[0] + size[0] / 2) as usize * 4;
+        for c in 0..3 {
+            let diff = (out[mid + c] - ycc[c]).abs();
+            assert!(
+                diff <= 2e-3,
+                "size={size:?} matrix={matrix:?} full={full} ch={c}: got {} expected {} diff={diff}",
+                out[mid + c],
+                ycc[c]
+            );
+        }
+        drop(r);
+        unsafe {
+            d.destroy_buffer(buf, None);
+            d.free_memory(mem, None);
+        }
+    };
+    // 1. Color matrix & full/limited range roundtrip on saturated Y'CbCr.
+    run_flat([64, 64], ColorMatrix::Bt601, false, [140.0 / 255.0, 96.0 / 255.0, 176.0 / 255.0]);
+    run_flat([64, 64], ColorMatrix::Bt601, true, [140.0 / 255.0, 96.0 / 255.0, 176.0 / 255.0]);
+    run_flat([64, 64], ColorMatrix::Bt709, false, [140.0 / 255.0, 96.0 / 255.0, 176.0 / 255.0]);
+    // 2. Tiny <=16px picture (mw == 0, mh == 0): no division-by-zero NaN in hold pass.
+    run_flat([8, 8], ColorMatrix::Bt709, false, [128.0 / 255.0, 128.0 / 255.0, 128.0 / 255.0]);
+    // 3. >4096p height (mh == 135 > 128): no workgroup array OOB in hold pass.
+    run_flat([64, 4320], ColorMatrix::Bt709, false, [128.0 / 255.0, 128.0 / 255.0, 128.0 / 255.0]);
+    assert_eq!(FINDINGS.load(Ordering::Relaxed), 0, "validation findings");
+}

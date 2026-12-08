@@ -221,6 +221,9 @@ messages! {
     // Notices.
     NotSaved => ["Configurações não salvas", "Settings not saved", "设置未保存", "設定を保存できませんでした"],
     NotApplied => ["Configuração não aplicada", "Setting not applied", "设置未生效", "設定を適用できませんでした"],
+    DolbyVision => ["Dolby Vision", "Dolby Vision", "杜比视界", "Dolby Vision"],
+    DolbyVisionProfile5 => ["Sem suporte", "Unsupported", "不支持", "非対応"],
+    DolbyVisionProfile5Detail => ["Perfil 5 · cores podem ficar erradas", "Profile 5 · colors may look wrong", "Profile 5 · 色彩可能异常", "プロファイル 5 · 色が異常になる場合があります"],
     Interpolation => ["Interpolação", "Interpolation", "插帧", "フレーム補間"],
     Unavailable => ["Indisponível", "Unavailable", "不可用", "利用不可"],
     Audio => ["Áudio", "Audio", "音频", "音声"],

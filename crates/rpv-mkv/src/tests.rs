@@ -882,3 +882,25 @@ fn display_width_and_height_declare_the_picture_shape() {
         (704, 480)
     );
 }
+
+#[test]
+fn detects_dolby_vision_profile_from_block_addition_mapping() {
+    let mapping = el(
+        0x41e4,
+        &[
+            u(0x41e7, u32::from_be_bytes(*b"dvvC") as u64),
+            el(0x41ed, &[1, 0, 5 << 1, 0x01, 0x00, 0, 0, 0]),
+        ]
+        .concat(),
+    );
+    let bytes = file(&[
+        info(),
+        el(
+            TRACKS,
+            &track(1, 1, "V_MPEGH/ISO/HEVC", &[mapping]),
+        ),
+        cluster(0, &[block(1, 0, 0x80, b"key0")]),
+    ]);
+    let demux = MkvDemuxer::from_bytes(bytes).unwrap();
+    assert_eq!(demux.dolby_vision_profile(0), Some(5));
+}

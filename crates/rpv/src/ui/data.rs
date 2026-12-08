@@ -408,6 +408,8 @@ pub enum Notice {
     NotApplied,
     /// The interpolation mode `u` turned to; `None`: it cannot be built (image quality off).
     Interp(Option<crate::interp::Mode>),
+    /// Dolby Vision Profile 5 (IPT-PQ-C2) is not decoded natively; colors may look wrong.
+    DolbyVisionProfile5,
 }
 
 /// How long a notice stays on screen.

@@ -36,7 +36,7 @@ pub fn kinds(i: usize) -> &'static [&'static str] {
     if i == 0 { &KINDS0 } else { &KINDS }
 }
 
-const HEADER: &str = "struct P { w: u32, h: u32, pw: u32, ph: u32, zero: u32, hold: u32 }
+const HEADER: &str = "struct P { w: u32, h: u32, pw: u32, ph: u32, zero: u32, hold: u32, matrix: u32, full: u32 }
 var<immediate> p: P;
 fn nc(x: f32) -> f32 { return bitcast<f32>(bitcast<u32>(x) ^ p.zero); }
 fn nc4(x: vec4<f32>) -> vec4<f32> { return bitcast<vec4<f32>>(bitcast<vec4<u32>>(x) ^ vec4<u32>(p.zero)); }
@@ -181,12 +181,42 @@ pub fn colour_wgsl() -> String {
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 if (id.x >= p.pw || id.y >= p.ph) { return; }
 let c = src[min(id.y, p.h - 1u) * p.w + min(id.x, p.w - 1u)];
-let y = (nc(c.x * 255.0) - 16.0) / 219.0;
-let cb = (nc(c.y * 255.0) - 128.0) / 224.0;
-let cr = (nc(c.z * 255.0) - 128.0) / 224.0;
-let r = y + nc(1.5748 * cr);
-let g = (y - nc(0.187324 * cb)) - nc(0.468124 * cr);
-let b = y + nc(1.8556 * cb);
+var y: f32;
+var cb: f32;
+var cr: f32;
+if (p.full == 0u) {
+y = (nc(c.x * 255.0) - 16.0) / 219.0;
+cb = (nc(c.y * 255.0) - 128.0) / 224.0;
+cr = (nc(c.z * 255.0) - 128.0) / 224.0;
+} else {
+y = c.x;
+cb = (nc(c.y * 255.0) - 128.0) / 255.0;
+cr = (nc(c.z * 255.0) - 128.0) / 255.0;
+}
+var r: f32;
+var g: f32;
+var b: f32;
+if (p.matrix == 0u) {
+r = y + nc(1.5748 * cr);
+g = (y - nc(0.187324 * cb)) - nc(0.468124 * cr);
+b = y + nc(1.8556 * cb);
+} else if (p.matrix == 1u) {
+r = y + nc(1.402 * cr);
+g = (y - nc(0.344136286 * cb)) - nc(0.714136286 * cr);
+b = y + nc(1.772 * cb);
+} else if (p.matrix == 2u) {
+r = y + nc(1.4746 * cr);
+g = (y - nc(0.164553127 * cb)) - nc(0.571353127 * cr);
+b = y + nc(1.8814 * cb);
+} else if (p.matrix == 3u) {
+r = y + nc(1.576 * cr);
+g = (y - nc(0.226621969 * cb)) - nc(0.476621969 * cr);
+b = y + nc(1.826 * cb);
+} else {
+r = y + nc(1.40 * cr);
+g = (y - nc(0.331864407 * cb)) - nc(0.711864407 * cr);
+b = y + nc(1.78 * cb);
+}
 let o = clamp(vec4<f32>(r, g, b, 0.0), vec4<f32>(0.0), vec4<f32>(1.0));
 let k = id.y * p.pw + id.x;
 dst[k] = o;
@@ -469,7 +499,7 @@ pub fn hold_wgsl() -> String {
         + "@group(0) @binding(2) var<storage, read> fit: array<vec4<f32>>;
 @group(0) @binding(10) var<storage, read_write> dst: array<vec4<f32>>;
 var<workgroup> mean: vec4<f32>;
-var<workgroup> mean_rows: array<vec4<f32>, 128>;
+var<workgroup> mean_part: array<vec4<f32>, 64>;
 var<workgroup> rows: array<vec2<f32>, 480>;
 @compute @workgroup_size(8, 8, 1)
 fn main(
@@ -486,18 +516,24 @@ let hw = cw / 4u;
 let hh = ch / 4u;
 let mw = (rw + 1u) / 4u;
 let mh = (rh + 1u) / 4u;
+var part = vec4<f32>(0.0);
 for (var y = li; y < mh; y += 64u) {
-var sum = vec4<f32>(0.0);
 for (var x = 0u; x < mw; x++) {
-sum = sum + fit[((4u * y + 2u) * cw + 4u * x + 2u) * 4u];
+part = part + fit[((4u * y + 2u) * cw + 4u * x + 2u) * 4u];
 }
-mean_rows[y] = sum;
 }
+mean_part[li] = part;
 workgroupBarrier();
 if (li == 0u) {
+let count = mw * mh;
+if (count == 0u) {
+mean = vec4<f32>(0.0);
+} else {
 var sum = vec4<f32>(0.0);
-for (var y = 0u; y < mh; y++) { sum = sum + mean_rows[y]; }
-mean = sum / f32(mw * mh);
+let n = min(mh, 64u);
+for (var i = 0u; i < n; i++) { sum = sum + mean_part[i]; }
+mean = sum / f32(count);
+}
 }
 workgroupBarrier();
 let mu = mean;
@@ -657,9 +693,37 @@ if (fr > 0.0) { o = nc4(o * (1.0 - fr)) + nc4((0.5 * (a + pic1(id.x, id.y))) * f
 }
 let h = max(clamp(nc((hs.x - 0.34) * 10.0), 0.0, 1.0), clamp((hs.y - 0.32) * 8.0, 0.0, 1.0));
 if (h > 0.0) { o = nc4(o * (1.0 - h)) + nc4(a * h); }
-let yv = (nc(0.2126 * o.x) + nc(0.7152 * o.y)) + nc(0.0722 * o.z);
+var yv: f32;
+var kb2: f32;
+var kr2: f32;
+if (p.matrix == 0u) {
+yv = (nc(0.2126 * o.x) + nc(0.7152 * o.y)) + nc(0.0722 * o.z);
+kb2 = 1.8556;
+kr2 = 1.5748;
+} else if (p.matrix == 1u) {
+yv = (nc(0.299 * o.x) + nc(0.587 * o.y)) + nc(0.114 * o.z);
+kb2 = 1.772;
+kr2 = 1.402;
+} else if (p.matrix == 2u) {
+yv = (nc(0.2627 * o.x) + nc(0.6780 * o.y)) + nc(0.0593 * o.z);
+kb2 = 1.8814;
+kr2 = 1.4746;
+} else if (p.matrix == 3u) {
+yv = (nc(0.212 * o.x) + nc(0.701 * o.y)) + nc(0.087 * o.z);
+kb2 = 1.826;
+kr2 = 1.576;
+} else {
+yv = (nc(0.30 * o.x) + nc(0.59 * o.y)) + nc(0.11 * o.z);
+kb2 = 1.78;
+kr2 = 1.40;
+}
+if (p.full == 0u) {
 dst[id.y * p.w + id.x] = vec4<f32>((16.0 + nc(219.0 * yv)) / 255.0,
-  (128.0 + nc(224.0 * (o.z - yv)) / 1.8556) / 255.0, (128.0 + nc(224.0 * (o.x - yv)) / 1.5748) / 255.0, 0.0);
+  (128.0 + nc(224.0 * (o.z - yv)) / kb2) / 255.0, (128.0 + nc(224.0 * (o.x - yv)) / kr2) / 255.0, 0.0);
+} else {
+dst[id.y * p.w + id.x] = vec4<f32>(yv,
+  (128.0 + nc(255.0 * (o.z - yv)) / kb2) / 255.0, (128.0 + nc(255.0 * (o.x - yv)) / kr2) / 255.0, 0.0);
+}
 }
 "
 }
