@@ -115,7 +115,7 @@ fn guard_matches_cpu_in_native_code_units_after_every_earlier_stage_with_and_wit
                     }
                     if deband {
                         unorm(&mut reference, max);
-                        reference = restore::deband(
+                        reference = restore::deband_guarded(
                             &reference,
                             w,
                             h,
@@ -125,6 +125,7 @@ fn guard_matches_cpu_in_native_code_units_after_every_earlier_stage_with_and_wit
                                 grain: Deband::for_transfer(1).grain,
                                 ..Deband::for_transfer(1)
                             },
+                            &FLOOR,
                         )
                         .unwrap();
                     }

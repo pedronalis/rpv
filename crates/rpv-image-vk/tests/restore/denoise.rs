@@ -119,7 +119,7 @@ fn noise_reducer_matches_cpu_in_native_code_units_alone_and_in_every_stage_order
                             }
                             if deband {
                                 unorm(&mut reference, max);
-                                reference = restore::deband(
+                                reference = restore::deband_guarded(
                                     &reference,
                                     w,
                                     h,
@@ -134,6 +134,7 @@ fn noise_reducer_matches_cpu_in_native_code_units_alone_and_in_every_stage_order
                                         },
                                         ..Deband::for_transfer(1)
                                     },
+                                    &[0.0; 8],
                                 )
                                 .unwrap();
                             }

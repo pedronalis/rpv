@@ -1470,6 +1470,11 @@ impl Pipeline {
     fn restore_active(&self) -> bool {
         self.compression.strength() > 0.0 || self.params.get(836).is_some_and(|v| *v != 0)
     }
+    /// Deband runs whenever enabled on a restorable source, independent of the quantizer:
+    /// 8-bit Blu-rays and HW-decoded frames without QP metadata still suffer from sky banding.
+    fn deband_active(&self) -> bool {
+        self.plan.settings.deband.enabled && self.plan.restore_bytes() != 0
+    }
     /// The contour cleanup runs whenever it is set and the source can be restored: it
     /// does not depend on the quantizer, so the zero-strength shortcut never skips it.
     fn dering_active(&self) -> bool {
@@ -1560,20 +1565,23 @@ impl Pipeline {
     }
     fn restore_flags(&mut self) {
         let active = self.restore_active();
+        let deband = self.deband_active();
         let preserve_anime = self.anime_detail_active();
         let s = self.plan.settings.source;
-        self.params[835] = u32::from(active && self.plan.settings.deband.enabled)
+        self.params[835] = u32::from(deband)
             | (u32::from(self.plan.settings.clean || self.neural_on()) << 1);
         // Bit 2: the restored luma sits in compact region 0 (deband, guard, noise reducer or
         // contour last).
         self.params[835] |= u32::from(
-            self.params[835] & 1 != 0
+            deband
                 || self.dering_active()
                 || self.denoise_active()
                 || self.guard_active(),
         ) << 2;
-        self.params[837] =
-            u32::from((active || self.plan.edge()) && self.plan.settings.guides_chroma());
+        self.params[837] = u32::from(
+            (active || deband || self.dering_active() || self.denoise_active() || self.plan.edge())
+                && self.plan.settings.guides_chroma(),
+        );
         // Stages run cleanup, contour, noise reducer, guard, deband. The last active one writes
         // region 0 and each earlier one the other region, so two regions serve all five.
         let stages = [
@@ -1581,7 +1589,7 @@ impl Pipeline {
             self.dering_active(),
             self.denoise_active(),
             self.guard_active(),
-            self.params[835] & 1 != 0,
+            deband,
         ];
         let settings = &self.plan.settings;
         let [width, height] = s.visible;
@@ -1633,7 +1641,8 @@ impl Pipeline {
             | (region(2) << 6)
             | (u32::from(stages[2]) << 7)
             | (u32::from(preserve_anime) << 8)
-            | (u32::from(gentle) << 9);
+            | (u32::from(gentle) << 9)
+            | (u32::from(self.plan.settings.guard && self.guard_floor) << 10);
     }
     fn cpu_upload_words(&self, bytes_len: u64) -> Result<[u32; 10]> {
         let s = self.plan.settings.source;
@@ -1879,7 +1888,7 @@ impl Pipeline {
                 if self.guard_active() {
                     self.stage(cb, 17, extent);
                 }
-                if self.plan.settings.deband.enabled && self.restore_active() {
+                if self.deband_active() {
                     self.stage(cb, 8, extent);
                 }
             }
@@ -3083,7 +3092,7 @@ mod tests {
                 if p.compression_strength() > 0.0 {
                     expected.push(vk::Pipeline::from_raw(10));
                 }
-                if deband && p.restore_active() {
+                if deband {
                     expected.push(vk::Pipeline::from_raw(9));
                 }
                 expected.push(vk::Pipeline::from_raw(1));
@@ -3096,11 +3105,11 @@ mod tests {
         }
     }
     #[test]
-    fn zero_compression_and_no_model_omit_both_restore_dispatches_and_guidance() {
+    fn zero_compression_and_no_model_omit_cleanup_and_guidance_when_deband_is_off() {
         use ash::vk::Handle;
         let (_, mut p) = fixture();
         let mut s = p.plan.settings.clone();
-        s.deband.enabled = true;
+        s.deband.enabled = false;
         s.clean = true;
         s.chroma_guided = true;
         p.plan = Plan::new(s, 0).unwrap();
@@ -3130,6 +3139,37 @@ mod tests {
         }
     }
     #[test]
+    fn deband_runs_without_quantizer_while_cleanup_stays_bypassed() {
+        use ash::vk::Handle;
+        let (_, mut p) = fixture();
+        let mut s = p.plan.settings.clone();
+        s.deband.enabled = true;
+        s.clean = true;
+        s.chroma_guided = true;
+        p.plan = Plan::new(s, 0).unwrap();
+        p.params = vec![0; 840];
+        for (i, pipeline) in p.shaders.pipelines.iter_mut().enumerate() {
+            *pipeline = vk::Pipeline::from_raw(i as u64 + 1);
+        }
+        p.prepare_compression(1, None, 0.0);
+        p.restore_flags();
+        assert!(!p.clean_active());
+        assert!(p.deband_active());
+        assert_eq!(p.params[835] & 1, 1);
+        assert_eq!(p.params[837], 1);
+        BINDS.with(|v| v.borrow_mut().clear());
+        unsafe {
+            p.record_video(vk::CommandBuffer::null()).unwrap();
+        }
+        // Deband (pipeline 8 -> raw 9) + guided conversion (GUIDED_CONVERSION=18 -> raw 19).
+        BINDS.with(|v| {
+            assert_eq!(
+                *v.borrow(),
+                [vk::Pipeline::from_raw(9), vk::Pipeline::from_raw(19)]
+            )
+        });
+    }
+    #[test]
     fn contour_runs_at_zero_compression_and_orders_between_cleanup_and_deband() {
         use ash::vk::Handle;
         let quantizer = |qp| {
@@ -3155,7 +3195,7 @@ mod tests {
                     p.prepare_compression(1, q, 0.0);
                     p.restore_flags();
                     let c = p.clean_active();
-                    let d = deband && p.restore_active();
+                    let d = p.deband_active();
                     assert_eq!(p.params[838] & 3, 1 | (u32::from(grain_model) << 1));
                     // The last active stage writes region 0; each earlier one alternates.
                     let after = u32::from(d);
@@ -3214,7 +3254,7 @@ mod tests {
                 p.prepare_compression(1, q, 0.0);
                 p.restore_flags();
                 let c = p.clean_active();
-                let d = deband && p.restore_active();
+                let d = p.deband_active();
                 // (stage, mode) in order; the contour takes mode 12 when the reducer follows.
                 let mut chain = vec![];
                 if c {
@@ -3400,7 +3440,7 @@ mod tests {
                     p.prepare_compression(1, q, 0.0);
                     p.restore_flags();
                     let c = p.clean_active();
-                    let d = deband && p.restore_active();
+                    let d = p.deband_active();
                     let denoise = denoise && (!key || floor);
                     assert_eq!(p.denoise_active(), denoise, "mask {mask}");
                     let guard = key && floor && (c || dering || denoise);

@@ -220,6 +220,123 @@ pub fn deband(
     Ok(out)
 }
 
+fn deband_guard_level(floor: &[f64; 8], brightness: f64) -> f64 {
+    let at = ((brightness - 16.0) / 32.0).clamp(0.0, 7.0);
+    let low = (at.floor() as usize).min(6);
+    let t = at - low as f64;
+    1.5 * (floor[low] * (1.0 - t) + floor[low + 1] * t)
+}
+
+/// Guarded two-pass deband matching `production.wgsl::restore_deband`:
+/// pass 1 is the standard libplacebo iteration (`threshold = 3/1000`, radius 16 px);
+/// pass 2 adds a second 2x-radius iteration (`threshold2 = 12/1000`, covering 1-3 code
+/// banding steps) modulated by the 5x5 local variance against `floor` (`guard_level`) so
+/// native film grain and fine detail stay untouched.
+pub fn deband_guarded(
+    input: &[f64],
+    width: u32,
+    height: u32,
+    depth: u8,
+    frame: u64,
+    params: Deband,
+    floor: &[f64; 8],
+) -> Result<Vec<f64>> {
+    if width == 0
+        || height == 0
+        || width > 8192
+        || height > 8192
+        || (width as usize)
+            .checked_mul(height as usize)
+            .is_none_or(|n| n != input.len() || n > crate::noise::MAX_PIXELS)
+    {
+        return Err(Error::Limit("restore plane"));
+    }
+    if !matches!(depth, 8 | 10)
+        || params.iterations > 8
+        || !params.threshold.is_finite()
+        || !(0.0..=1000.0).contains(&params.threshold)
+        || !params.radius.is_finite()
+        || !(0.0..=64.0).contains(&params.radius)
+        || !params.grain.is_finite()
+        || !(0.0..=1000.0).contains(&params.grain)
+        || floor.iter().any(|v| !v.is_finite() || *v < 0.0)
+    {
+        return Err(Error::Invalid("restore deband parameters"));
+    }
+    let max = ((1u32 << depth) - 1) as f64;
+    if input
+        .iter()
+        .any(|v| !v.is_finite() || !(0.0..=max).contains(v))
+    {
+        return Err(Error::Invalid("restore code"));
+    }
+    let scale = f64::from(1u32 << (depth - 8));
+    let mut out = input.to_vec();
+    let radius = (params.radius * 256.0).round() as u32;
+    let (wi, hi) = (width as i32, height as i32);
+    let at = |x: i32, y: i32| {
+        input[(y.clamp(0, hi - 1) as u32 * width + x.clamp(0, wi - 1) as u32) as usize]
+    };
+    for y in 0..height {
+        for x in 0..width {
+            let mut state = seed(x, y, frame);
+            let centre = input[(y * width + x) as usize];
+            let mut res = centre;
+            for iteration in 1..=params.iterations {
+                let distance = (((random(&mut state) >> 16) * radius) >> 16) * iteration;
+                let direction = DIRECTIONS[(random(&mut state) & 15) as usize];
+                let [dx, dy] = direction.map(|v| ((distance * v + (1 << 21)) >> 22) as i32);
+                let mut sum = 0.0;
+                for (ox, oy) in [(dx, dy), (-dx, dy), (-dx, -dy), (dx, -dy)] {
+                    sum += at(x as i32 + ox, y as i32 + oy);
+                }
+                let avg = sum * 0.25;
+                if (res - avg).abs() <= params.threshold * max / (1000.0 * iteration as f64) {
+                    res = avg;
+                }
+            }
+            if params.iterations >= 1 {
+                let mut state2 = state ^ 0x6a09e667;
+                let distance2 = (((random(&mut state2) >> 16) * radius) >> 16) * 2;
+                let direction2 = DIRECTIONS[(random(&mut state2) & 15) as usize];
+                let [dx, dy] = direction2.map(|v| ((distance2 * v + (1 << 21)) >> 22) as i32);
+                let mut sum2 = 0.0;
+                for (ox, oy) in [(dx, dy), (-dx, dy), (-dx, -dy), (dx, -dy)] {
+                    sum2 += at(x as i32 + ox, y as i32 + oy);
+                }
+                let avg2 = sum2 * 0.25;
+                if (res - avg2).abs() <= 12.0 * max / 1000.0 {
+                    let (mut vsum, mut vsq) = (0.0, 0.0);
+                    for oy in -2..=2 {
+                        for ox in -2..=2 {
+                            let d = (at(x as i32 + ox, y as i32 + oy) - centre) / scale;
+                            vsum += d;
+                            vsq += d * d;
+                        }
+                    }
+                    let mean = vsum / 25.0;
+                    let energy = (vsq / 25.0 - mean * mean).max(0.0);
+                    let level = deband_guard_level(floor, centre / scale + mean);
+                    let (lo, hi_cap) = if level > 0.0 {
+                        let gh = (0.35 * level) * (0.35 * level);
+                        ((0.25 * gh).min(1.5), gh.min(3.0))
+                    } else {
+                        (1.5, 3.0)
+                    };
+                    let w2 = ((hi_cap - energy) / (hi_cap - lo).max(1e-6)).clamp(0.0, 1.0);
+                    res += w2 * (avg2 - res);
+                }
+            }
+            if params.grain > 0.0 {
+                let noise = (random(&mut state) >> 8) as f64 / 16777216.0 - 0.5;
+                res += res.abs().min(params.grain * max / 1000.0) * noise;
+            }
+            out[(y * width + x) as usize] = res.clamp(0.0, max);
+        }
+    }
+    Ok(out)
+}
+
 /// Local 3x3 range, in eight-bit codes, above which a luma pixel counts as detail.
 pub const DETAIL_RANGE: f64 = 2.0;
 
@@ -320,4 +437,68 @@ pub fn deband_masked(
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod deband_guarded_tests {
+    use super::*;
+
+    #[test]
+    fn second_pass_smooths_two_and_three_code_banding_steps() {
+        let (w, h) = (96_u32, 32_u32);
+        // Vertical 3-code banding staircase (24 px wide bands: 100, 103, 106, 109).
+        let input: Vec<f64> = (0..h)
+            .flat_map(|_| (0..w).map(|x| 100.0 + 3.0 * f64::from(x / 24)))
+            .collect();
+        let params = Deband {
+            grain: 0.0,
+            ..Deband::default()
+        };
+        let one_pass = deband(&input, w, h, 8, 7, params).unwrap();
+        let two_pass = deband_guarded(&input, w, h, 8, 7, params, &[0.0; 8]).unwrap();
+        let changed_1 = one_pass
+            .iter()
+            .zip(&input)
+            .filter(|(a, b)| (*a - *b).abs() > 1e-6)
+            .count();
+        let changed_2 = two_pass
+            .iter()
+            .zip(&input)
+            .filter(|(a, b)| (*a - *b).abs() > 1e-6)
+            .count();
+        // Pass 1 threshold is 0.765 codes, so 3-code bands mostly escape it; pass 2 catches them.
+        assert!(
+            changed_2 > changed_1 + 100,
+            "expected pass 2 to smooth 3-code banding steps: pass1={changed_1}, pass2={changed_2}"
+        );
+    }
+
+    #[test]
+    fn second_pass_preserves_native_grain_when_floor_is_present() {
+        let (w, h) = (64_u32, 64_u32);
+        let mut s = 0x1234_5678_u32;
+        let input: Vec<f64> = (0..w * h)
+            .map(|_| {
+                let r = random(&mut s) as f64 / u32::MAX as f64;
+                // Deterministic native grain of ~+-3 codes around 128 (variance ~3 codes^2).
+                (128.0 + (r - 0.5) * 6.0).round()
+            })
+            .collect();
+        let params = Deband {
+            grain: 0.0,
+            ..Deband::default()
+        };
+        let floor = [1.5_f64; 8];
+        let one_pass = deband(&input, w, h, 8, 9, params).unwrap();
+        let two_pass = deband_guarded(&input, w, h, 8, 9, params, &floor).unwrap();
+        let worst = one_pass
+            .iter()
+            .zip(&two_pass)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            worst < 1e-9,
+            "pass 2 must leave grainy patches bit-exact vs pass 1 when floor is present (worst={worst})"
+        );
+    }
 }

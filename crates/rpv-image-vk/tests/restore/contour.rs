@@ -133,7 +133,7 @@ fn contour_matches_cpu_in_native_code_units_in_every_stage_order_and_off_is_byte
                             }
                             if deband {
                                 unorm(&mut reference, max);
-                                reference = restore::deband(
+                                reference = restore::deband_guarded(
                                     &reference,
                                     w,
                                     h,
@@ -148,6 +148,7 @@ fn contour_matches_cpu_in_native_code_units_in_every_stage_order_and_off_is_byte
                                         },
                                         ..Deband::for_transfer(1)
                                     },
+                                    &[0.0; 8],
                                 )
                                 .unwrap();
                             }

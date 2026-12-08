@@ -851,13 +851,14 @@ fn cleanup_matches_cpu_before_deband_and_zero_strength_is_byte_exact() {
                                     *value = ((*value / max * 65535.0).round() / 65535.0 * max)
                                         .clamp(plane[i] - limit, plane[i] + limit);
                                 }
-                                reference = restore::deband(
+                                reference = restore::deband_guarded(
                                     &reference,
                                     w,
                                     h,
                                     depth,
                                     seed,
                                     Deband::for_transfer(s.color.transfer),
+                                    &[0.0; 8],
                                 )
                                 .unwrap();
                             }
@@ -928,13 +929,14 @@ fn shader_matches_cpu_in_native_code_units_for_cpu_gpu_and_retained_frames() {
                         } else {
                             (extent[0].div_ceil(2), extent[1].div_ceil(2))
                         };
-                        let reference = restore::deband(
+                        let reference = restore::deband_guarded(
                             plane,
                             w,
                             h,
                             depth,
                             seed,
                             Deband::for_transfer(transfer),
+                            &[0.0; 8],
                         )
                         .unwrap();
                         for (i, &expected) in reference.iter().enumerate() {

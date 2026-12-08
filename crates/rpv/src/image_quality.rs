@@ -364,10 +364,10 @@ pub fn request_with(
             },
             clean: options.clean,
             dering: options.dering,
-            // Measured on the card (16/11): with both, a 4K picture costs 19.6 ms against 4.8 at
-            // 1080p and the whole player loses its cadence, so above 1080p they stay off.
+            // Denoise remains capped at 1080p (and off by default); grain guard protects
+            // native film grain after cleanup/contour at every resolution including 4K.
             denoise: options.denoise && full_hd,
-            guard: options.grain_guard && full_hd,
+            guard: options.grain_guard,
             edge: false,
             neural: false,
             chroma_guided: options.chroma_guided,
@@ -424,13 +424,13 @@ mod tests {
         assert!(cache.needs_redraw(&off));
     }
     #[test]
-    fn noise_reducer_and_grain_guard_stay_off_above_1080p() {
+    fn noise_reducer_stays_off_above_1080p_while_grain_guard_stays_active() {
         let on = Options {
             denoise: true,
             grain_guard: true,
             ..Default::default()
         };
-        for (size, expected) in [
+        for (size, expected_denoise) in [
             ([1920, 1080], true),
             ([1920, 1088], true),
             ([3840, 2160], false),
@@ -439,7 +439,7 @@ mod tests {
             let key = request_with(&f, size, 0, on).unwrap();
             assert_eq!(
                 (key.settings.denoise, key.settings.guard),
-                (expected, expected)
+                (expected_denoise, true)
             );
         }
     }
