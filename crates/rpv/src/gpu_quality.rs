@@ -139,10 +139,10 @@ pub(super) struct NeuralState {
     paired_job: Option<PairedJob>,
     paired_size: Option<[u32; 2]>,
     paired_tried: bool,
-    /// The paired plan is refused for this file and frame size: its `rife2x off` reason.
-    paired_refused: Option<String>,
+    /// The paired plan is refused for this file and frame size: its typed reason.
+    paired_refused: Option<rpv::stats::EngineReason>,
     /// The paired plan could not be built: no models directory or no RIFE manifest.
-    paired_missing: Option<String>,
+    paired_missing: Option<rpv::stats::EngineReason>,
     /// Why the mode the last `paired_mode` applied is not the setting.
     pub(super) mode_off: Option<rpv::stats::InterpOff>,
     /// This file's `rife2x off` line for a reason of the file (content, HDR, size) was printed.
@@ -1234,7 +1234,7 @@ impl Gpu {
         let job = self.quality_neural.job.take().unwrap();
         let _ = job.thread.join();
         let refuse = |me: &mut Self, message: String| {
-            let why = NetOff::Failed(off_text(&message));
+            let why = NetOff::Failed(rpv::stats::EngineReason::classify(&message));
             neural::say_once(message);
             me.quality_neural.refused.push((job.net, job.extent, why));
         };
@@ -1366,7 +1366,7 @@ impl Gpu {
             }
             Err(e) => {
                 let message = format!("network off, no thread for the plan: {e}");
-                let why = NetOff::Failed(off_text(&message));
+                let why = NetOff::Failed(rpv::stats::EngineReason::classify(&message));
                 neural::say_once(message);
                 self.quality_neural.refused.push((net, extent, why));
             }
@@ -1622,7 +1622,7 @@ impl Gpu {
                 Some(if self.decode_context.is_none() || !self.quality_int8 {
                     NetOff::NoInt8
                 } else {
-                    NetOff::Failed("the device failed the network's self-test".into())
+                    NetOff::Failed(rpv::stats::EngineReason::SelfTestFailed)
                 });
             return Some(false);
         }
@@ -1992,8 +1992,8 @@ impl Gpu {
                 hdr,
                 neural::Effective::Classic(mode),
                 beside_state,
-                n.paired_refused.as_deref(),
-                n.paired_missing.as_deref(),
+                n.paired_refused,
+                n.paired_missing,
             )
             .map(InterpOff::Full)
         } else if beside == rpv::interp::Mode::Off {
@@ -2158,14 +2158,14 @@ impl Gpu {
         self.quality_neural.paired_tried = true;
         let (Some(dir), Some(hash)) = (neural::models_dir(), neural::rife2x_hash()) else {
             eprintln!("rpv: rife2x off, no models directory");
-            self.quality_neural.paired_missing = Some("no models directory".into());
+            self.quality_neural.paired_missing = Some(rpv::stats::EngineReason::ModelMissing);
             return;
         };
         let manifest = dir.join(neural::RIFE2X_MANIFEST);
         if !manifest.is_file() {
             let why = format!("no {} in {}", neural::RIFE2X_MANIFEST, dir.display());
             eprintln!("rpv: rife2x off, {why}");
-            self.quality_neural.paired_missing = Some(why);
+            self.quality_neural.paired_missing = Some(rpv::stats::EngineReason::ModelMissing);
             return;
         }
         let bits = self.timestamp_bits();
@@ -2323,7 +2323,7 @@ impl Gpu {
         // below, cleared by a new file or size), so the next one that gives up says so too.
         if self.quality_neural.paired_refused.is_none() {
             eprintln!("rpv: image-neural: rife2x off, {why}");
-            self.quality_neural.paired_refused = Some(why);
+            self.quality_neural.paired_refused = Some(rpv::stats::EngineReason::classify(&why));
         }
         self.paired_drop();
     }
@@ -3109,7 +3109,7 @@ impl Gpu {
         eprintln!("rpv: VRAM OOM — releasing RIFE (Completa -> Câmera) to keep image restoration");
         self.wait_slices();
         self.paired_event(neural_slices::PairedEvent::QualityOff);
-        self.quality_neural.paired_refused = Some("out of device memory".into());
+        self.quality_neural.paired_refused = Some(rpv::stats::EngineReason::OutOfMemory);
         self.quality_neural.paired_co_refused = true;
     }
 
@@ -3197,7 +3197,9 @@ impl Gpu {
         self.quality_neural.restoration = None;
         self.quality_neural.restoration_net = None;
         self.quality_enabled = false;
-        self.quality_off = Some(rpv::stats::QualityOff::Failed(error.to_string()));
+        self.quality_off = Some(rpv::stats::QualityOff::Failed(
+            rpv::stats::EngineReason::classify(&error.to_string()),
+        ));
         if self.subtitles.is_some() {
             let _ = self.ensure_subtitle_format();
         } else {
@@ -5027,7 +5029,7 @@ impl Gpu {
     unsafe fn submit_slice_checked(&mut self) {
         if let Err(e) = unsafe { self.submit_slice() } {
             let message = format!("network off, a slice could not be submitted: {e}");
-            let why = NetOff::Failed(off_text(&message));
+            let why = NetOff::Failed(rpv::stats::EngineReason::classify(&message));
             neural::say_once(message);
             if let Some((n, x, _)) = &self.quality_neural.plans {
                 self.quality_neural.slow.push((*n, *x, why));
@@ -5047,17 +5049,6 @@ impl Quality {
     }
 }
 
-/// Builds with `build(key, network)`; a failure falls back one step at a time, never to the
-/// compatibility renderer while a smaller picture works. With the network set, the network is
-/// cleared and refused for this (network, extent), and the classic picture is built; then, with
-/// the edge stage set, the edge stage is blocked for this geometry and forbidden.
-/// A `network off, …` line as the stats overlay keeps it: without its prefix.
-fn off_text(message: &str) -> String {
-    message
-        .strip_prefix("network off, ")
-        .unwrap_or(message)
-        .to_string()
-}
 /// Drop the cost entry after a slow plan gives up so the next open measures again.
 fn forget_costs(entry: &mut Option<std::path::PathBuf>) {
     if let Some(path) = entry.take() {

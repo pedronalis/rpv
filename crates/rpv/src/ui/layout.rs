@@ -1877,13 +1877,21 @@ fn quick_notice(p: &mut Page, notice: Notice, data: &UiData, measure: &mut Measu
                     None,
                 ),
                 _ => {
-                    let (label, items) = if notice == Notice::Audio {
-                        (Msg::Audio.text(p.lang), &data.audio)
+                    let (label, items, empty) = if notice == Notice::Audio {
+                        (
+                            Msg::Audio.text(p.lang),
+                            &data.audio,
+                            Msg::NoAudio.text(p.lang),
+                        )
                     } else {
-                        (Msg::Subtitles.text(p.lang), &data.subtitles)
+                        (
+                            Msg::Subtitles.text(p.lang),
+                            &data.subtitles,
+                            Msg::NoSubtitles.text(p.lang),
+                        )
                     };
                     let active = items.iter().find(|t| t.active);
-                    let name = active.map_or(Msg::NoSubtitles.text(p.lang), |t| t.name.as_str());
+                    let name = active.map_or(empty, |t| t.name.as_str());
                     (label, name, active.and_then(|t| t.detail.as_deref()))
                 }
             };
@@ -2577,9 +2585,8 @@ pub fn choice_names(key: Key, lang: UiLang) -> Vec<&'static str> {
         | Key::ImageChromaGuided
         | Key::Resume
         | Key::StillLock
-        | Key::SubStyleAss
-        | Key::AutoUpdate => &[OnMasc, OffMasc],
-        Key::ImageEdgeUpscale => &[OnFem, OffFem],
+        | Key::SubStyleAss => &[OnMasc, OffMasc],
+        Key::ImageEdgeUpscale | Key::AutoUpdate => &[OnFem, OffFem],
         Key::Hwdec => &[Auto, Never],
         Key::CadenceDedup => &[Auto, OffMasc],
         Key::SubSize => &[Small, Medium, Large],
@@ -2637,6 +2644,11 @@ fn next_up(p: &mut Page, next: &NextUp, measure: &mut Measure) {
     let mut x = left;
     if let Some(number) = next.episode.numero {
         let tracking = -0.02 * n;
+        if let Some(prefix) = p.lang.episode_prefix() {
+            let pre_style = p.style(26.0, 400.0, white(SOFT));
+            p.text(pre_style, prefix, x, baseline, 0.0);
+            x += measure(&pre_style, prefix, 0.0);
+        }
         let text = number.to_string();
         p.text(number_style, &text, x, baseline, tracking);
         x += measure(&number_style, &text, tracking) + p.f(30.0, 8.0);
@@ -3913,6 +3925,43 @@ mod tests {
             dl_data.update = UpdateUi::Downloading("2026.12.9".into(), Some(64));
             let (_, dl_hits) = layout(&UiState::default(), &dl_data, screen, &mut fixed);
             assert!(!dl_hits.iter().any(|h| matches!(h.action, Action::UpdateApply | Action::UpdateDismiss)));
+        }
+    }
+
+    #[test]
+    fn i18n_audio_notice_auto_update_gender_and_next_up_prefix() {
+        // Notice::Audio with no active audio track shows Msg::NoAudio, never Msg::NoSubtitles.
+        let mut state = UiState::default();
+        let now = std::time::Instant::now();
+        state.notify(Notice::Audio, now);
+        let mut d = data();
+        d.audio.clear();
+        let (items, _) = layout(&state, &d, (1920, 1080), &mut fixed);
+        let t = texts(&items);
+        let found: Vec<&str> = t.iter().map(|(s, ..)| s.as_str()).collect();
+        assert!(found.contains(&"Sem áudio"), "got {found:?}");
+        assert!(!found.contains(&"Sem legenda"), "got {found:?}");
+
+        // AutoUpdate uses feminine "Ligada"/"Desligada" in Portuguese.
+        assert_eq!(choice_names(Key::AutoUpdate, UiLang::Pt), ["Ligada", "Desligada"]);
+
+        // next_up includes "第" prefix in Chinese and Japanese.
+        for lang in [UiLang::Zh, UiLang::Ja] {
+            let mut d = data();
+            d.lang = lang;
+            d.next = Some(NextUp {
+                episode: Episode {
+                    serie: Some("Bokurano".into()),
+                    numero: Some(19),
+                    titulo: Some("Next".into()),
+                },
+                remaining: 8.0,
+            });
+            let (items, _) = layout(&UiState::default(), &d, (1920, 1080), &mut fixed);
+            let t = texts(&items);
+            let found: Vec<&str> = t.iter().map(|(s, ..)| s.as_str()).collect();
+            assert!(found.contains(&"第"), "{lang:?} missing 第 in {found:?}");
+            assert!(found.contains(&"19"), "{lang:?} missing 19 in {found:?}");
         }
     }
 }

@@ -6,6 +6,72 @@ use crate::{
 };
 use std::time::{Duration, Instant};
 
+/// Typed engine failure or refusal reason surfaced to the UI (technical details go to `stderr`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EngineReason {
+    OutOfMemory,
+    ModelMissing,
+    SelfTestFailed,
+    CouldNotKeepUp,
+    BesideRestoration,
+    MotionUnavailable,
+    NoOpticalFlow,
+    Unsupported,
+    Failed,
+}
+
+impl EngineReason {
+    pub const ALL: &'static [Self] = &[
+        Self::OutOfMemory,
+        Self::ModelMissing,
+        Self::SelfTestFailed,
+        Self::CouldNotKeepUp,
+        Self::BesideRestoration,
+        Self::MotionUnavailable,
+        Self::NoOpticalFlow,
+        Self::Unsupported,
+        Self::Failed,
+    ];
+
+    /// Maps an engine/Vulkan error string into a localized UI reason while keeping raw text on `stderr`.
+    pub fn classify(message: &str) -> Self {
+        let lower = message.to_ascii_lowercase();
+        if lower.contains("out of device memory")
+            || lower.contains("out_of_device_memory")
+            || lower.contains("out_of_host_memory")
+            || lower.contains("out of video memory")
+            || lower.contains("out of memory")
+        {
+            Self::OutOfMemory
+        } else if lower.contains("self-test") {
+            Self::SelfTestFailed
+        } else if lower.contains("optical flow") || lower.contains("no flow") {
+            Self::NoOpticalFlow
+        } else if lower.contains("beside restoration") || lower.contains("restoration network runs")
+        {
+            Self::BesideRestoration
+        } else if lower.contains("keep up")
+            || lower.contains("above the")
+            || lower.contains("slice refreshes")
+        {
+            Self::CouldNotKeepUp
+        } else if lower.contains("models directory")
+            || lower.contains("manifest")
+            || lower.contains(".json")
+            || lower.contains(".rpvnn")
+            || lower.contains("model missing")
+        {
+            Self::ModelMissing
+        } else if lower.contains("motion engine") {
+            Self::MotionUnavailable
+        } else if lower.contains("unsupported") || lower.contains("not supported") {
+            Self::Unsupported
+        } else {
+            Self::Failed
+        }
+    }
+}
+
 /// Why the image graph does not draw the video (the compatibility renderer): no in-between
 /// pictures and no network either.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -16,8 +82,8 @@ pub enum QualityOff {
     NoVideoDecode,
     /// The device cannot draw into float images.
     NoFloat,
-    /// The graph failed while playing: its error.
-    Failed(String),
+    /// The graph failed while playing: its typed reason.
+    Failed(EngineReason),
 }
 
 /// Why the image graph is off when the device is made: none when it draws.
@@ -40,8 +106,8 @@ pub enum InterpOff {
     Setting,
     /// The image graph does not draw: in-between pictures are built only there.
     Quality(QualityOff),
-    /// The motion engine could not start or failed: its error.
-    Engine(String),
+    /// The motion engine could not start or failed: its typed reason.
+    Engine(EngineReason),
     /// The restoration network could not keep up beside it (image quality wins:
     /// `neural::late_step`).
     BesideNetwork,
@@ -54,7 +120,7 @@ pub enum InterpOff {
 pub fn interp_off(
     setting: Mode,
     quality: Option<&QualityOff>,
-    engine: Option<&str>,
+    engine: Option<EngineReason>,
     applied: Option<&InterpOff>,
 ) -> Option<InterpOff> {
     if setting == Mode::Off {
@@ -62,7 +128,7 @@ pub fn interp_off(
     } else if let Some(q) = quality {
         Some(InterpOff::Quality(q.clone()))
     } else if let Some(e) = engine {
-        Some(InterpOff::Engine(e.into()))
+        Some(InterpOff::Engine(e))
     } else {
         applied.cloned()
     }
@@ -208,16 +274,31 @@ mod tests {
         let gpu = InterpOff::BesideNetwork;
         // The setting off wins over everything after it.
         assert_eq!(
-            interp_off(Mode::Off, Some(&q), Some("e"), Some(&gpu)),
+            interp_off(
+                Mode::Off,
+                Some(&q),
+                Some(EngineReason::Failed),
+                Some(&gpu)
+            ),
             Some(InterpOff::Setting)
         );
         assert_eq!(
-            interp_off(Mode::Camera, Some(&q), Some("e"), Some(&gpu)),
+            interp_off(
+                Mode::Camera,
+                Some(&q),
+                Some(EngineReason::Failed),
+                Some(&gpu)
+            ),
             Some(InterpOff::Quality(q.clone()))
         );
         assert_eq!(
-            interp_off(Mode::Camera, None, Some("no flow"), Some(&gpu)),
-            Some(InterpOff::Engine("no flow".into()))
+            interp_off(
+                Mode::Camera,
+                None,
+                Some(EngineReason::NoOpticalFlow),
+                Some(&gpu)
+            ),
+            Some(InterpOff::Engine(EngineReason::NoOpticalFlow))
         );
         assert_eq!(interp_off(Mode::Camera, None, None, Some(&gpu)), Some(gpu));
         let full = InterpOff::Full(FullOff::Restoration);

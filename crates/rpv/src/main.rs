@@ -1719,12 +1719,24 @@ impl App {
                     return Ok(());
                 };
                 let audio = key == Key::AudioLang;
-                let (kind, list) = if audio {
-                    (rpv_core::StreamKind::Audio, &self.settings.audio_lang)
+                let index = if audio {
+                    rpv::tracks::choose(
+                        p.demux.streams(),
+                        rpv_core::StreamKind::Audio,
+                        &self.settings.audio_lang,
+                    )
                 } else {
-                    (rpv_core::StreamKind::Subtitle, &self.settings.sub_lang)
+                    let audio_lang = p
+                        .audio_index
+                        .and_then(|i| p.demux.streams().iter().find(|s| s.index == i))
+                        .and_then(|s| s.language.as_deref());
+                    rpv::tracks::choose_subtitle(
+                        p.demux.streams(),
+                        &self.settings.sub_lang,
+                        audio_lang,
+                    )
                 };
-                let Some(index) = rpv::tracks::choose(p.demux.streams(), kind, list) else {
+                let Some(index) = index else {
                     return Ok(());
                 };
                 let result = if audio {
@@ -3775,7 +3787,7 @@ fn fill_stats(
     let off = rpv::stats::interp_off(
         setting,
         gpu.quality_off(),
-        interp.unavailable.as_deref(),
+        interp.unavailable,
         gpu.interp_mode_off(),
     );
     let runs = gpu.image_quality_enabled() && interp.unavailable.is_none();

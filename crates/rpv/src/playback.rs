@@ -374,12 +374,15 @@ impl Decoder {
             .transpose()?;
         let still = info.is_none().then(|| Still::of(demux.as_ref()));
         let audio_index = crate::tracks::choose(demux.streams(), StreamKind::Audio, &prefs.audio);
-        let subtitle_index =
-            crate::tracks::choose(demux.streams(), StreamKind::Subtitle, &prefs.subtitle);
         let audio_info = demux
             .streams()
             .iter()
             .find(|s| Some(s.index) == audio_index);
+        let subtitle_index = crate::tracks::choose_subtitle(
+            demux.streams(),
+            &prefs.subtitle,
+            audio_info.and_then(|s| s.language.as_deref()),
+        );
         let audio_decoder = audio_info
             .map(|info| AudioDecoder::from_demux(info, demux.as_ref(), true))
             .transpose()?;

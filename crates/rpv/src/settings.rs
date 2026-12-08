@@ -595,7 +595,7 @@ pub fn group(code: &str) -> String {
     let code = code.trim().to_lowercase();
     // The Portuguese name is only the grouping's identity: it does not follow the interface.
     crate::ui::data::language_name(&code, crate::ui::UiLang::Pt)
-        .unwrap_or_else(|| crate::tracks::canonical(&code).to_owned())
+        .unwrap_or_else(|| crate::tracks::canonical(&code).into_owned())
 }
 
 /// `list` with the codes of `code`'s language moved to the front, in their order; a language

@@ -783,20 +783,28 @@ pub fn track_items(
             let code = s.language.as_deref();
             let language = code.and_then(|c| language_name(c, lang));
             let title = s.title.clone().filter(|t| !t.trim().is_empty());
-            let name = match (language, title) {
-                (Some(language), _) => match reading.region {
-                    Some(region) if region.is_script() || code.and_then(key).is_some_and(split) => {
-                        format!("{language} ({})", region.msg().text(lang))
-                    }
-                    _ => language,
-                },
-                (None, Some(title)) => title,
-                (None, None) => Msg::Track.fill(lang, n + 1),
-            };
-            let detail = if s.language.is_some() {
-                detail(reading, lang)
-            } else {
-                None
+            let (name, detail) = match (language, title) {
+                (Some(language), _) => {
+                    let name = match reading.region {
+                        Some(region)
+                            if region.is_script() || code.and_then(key).is_some_and(split) =>
+                        {
+                            format!("{language} ({})", region.msg().text(lang))
+                        }
+                        _ => language,
+                    };
+                    (name, detail(reading, lang))
+                }
+                (None, Some(title)) => {
+                    let title_reading = read(None, Some(&title), false, subtitle);
+                    let detail = if s.forced && !title_reading.tags.contains(&Msg::TagForced) {
+                        Some(Msg::TagForced.text(lang).to_owned())
+                    } else {
+                        None
+                    };
+                    (title, detail)
+                }
+                (None, None) => (Msg::Track.fill(lang, n + 1), detail(reading, lang)),
             };
             let rank = code
                 .and_then(key)
@@ -1151,6 +1159,24 @@ fn restoration_stage(stats: &crate::stats::Stats, hz: Option<f64>, lang: UiLang)
     }
 }
 
+/// Localized UI text for a typed engine failure/refusal reason.
+fn engine_reason_text(reason: crate::stats::EngineReason, lang: UiLang) -> String {
+    use crate::stats::EngineReason;
+    match reason {
+        EngineReason::OutOfMemory => Msg::NoVideoMemory.text(lang).into(),
+        EngineReason::ModelMissing => Msg::ModelMissing.text(lang).into(),
+        EngineReason::SelfTestFailed => Msg::SelfTestFailed.text(lang).into(),
+        EngineReason::CouldNotKeepUp => Msg::CouldNotKeepUpPlain.text(lang).into(),
+        EngineReason::BesideRestoration => {
+            Msg::YieldsToRestoration.fill(lang, Msg::Full.text(lang))
+        }
+        EngineReason::MotionUnavailable => Msg::InterpUnavailable.text(lang).into(),
+        EngineReason::NoOpticalFlow => Msg::NoOpticalFlow.text(lang).into(),
+        EngineReason::Unsupported => Msg::EngineUnsupported.text(lang).into(),
+        EngineReason::Failed => Msg::EngineFailed.text(lang).into(),
+    }
+}
+
 /// Why the image graph is off, in the overlay's words.
 fn quality_off_text(off: &crate::stats::QualityOff, lang: UiLang) -> String {
     use crate::stats::QualityOff;
@@ -1158,7 +1184,7 @@ fn quality_off_text(off: &crate::stats::QualityOff, lang: UiLang) -> String {
         QualityOff::Setting => Msg::ImageQualityOff.text(lang).into(),
         QualityOff::NoVideoDecode => Msg::NoVideoDecode.text(lang).into(),
         QualityOff::NoFloat => Msg::NoFloatImages.text(lang).into(),
-        QualityOff::Failed(engine) => engine.clone(),
+        QualityOff::Failed(reason) => engine_reason_text(*reason, lang),
     }
 }
 
@@ -1179,14 +1205,17 @@ fn net_off_text(
         NetOff::NoInt8 => Msg::NoInt8,
         NetOff::NoRoom => Msg::NoVideoMemory,
         NetOff::Slow | NetOff::StepAboveSlice(..) | NetOff::TooFewDraws => {
-            let scale = match net {
-                Some(Net::Restore2xAnime | Net::Restore2xAnimeSd) => "2x",
-                Some(Net::Restore1xAnime | Net::Restore1xFilm) => "1x",
-                None => "",
+            return match net {
+                Some(Net::Restore2xAnime | Net::Restore2xAnimeSd) => {
+                    Msg::CouldNotKeepUp.fill(lang, "2x")
+                }
+                Some(Net::Restore1xAnime | Net::Restore1xFilm) => {
+                    Msg::CouldNotKeepUp.fill(lang, "1x")
+                }
+                None => Msg::CouldNotKeepUpPlain.text(lang).to_owned(),
             };
-            return Msg::CouldNotKeepUp.fill(lang, scale).trim().to_owned();
         }
-        NetOff::Failed(engine) => return engine.clone(),
+        NetOff::Failed(reason) => return engine_reason_text(*reason, lang),
     };
     msg.text(lang).into()
 }
@@ -1197,7 +1226,7 @@ fn interp_off_text(off: &crate::stats::InterpOff, lang: UiLang) -> String {
     match off {
         InterpOff::Setting => Msg::OffInSettings.text(lang).into(),
         InterpOff::Quality(q) => quality_off_text(q, lang),
-        InterpOff::Engine(engine) => engine.clone(),
+        InterpOff::Engine(reason) => engine_reason_text(*reason, lang),
         InterpOff::BesideNetwork => Msg::YieldsToNetwork.text(lang).into(),
         InterpOff::Full(why) => full_off_text(why, lang),
     }
@@ -1209,7 +1238,7 @@ fn full_off_text(off: &crate::neural::FullOff, lang: UiLang) -> String {
     match off {
         FullOff::Hdr => Msg::HdrVideo.text(lang).into(),
         FullOff::Restoration => Msg::YieldsToRestoration.fill(lang, Msg::Full.text(lang)),
-        FullOff::Refused(engine) | FullOff::Missing(engine) => engine.clone(),
+        FullOff::Refused(reason) | FullOff::Missing(reason) => engine_reason_text(*reason, lang),
         FullOff::Preparing => Msg::Preparing.text(lang).into(),
     }
 }
@@ -1730,13 +1759,50 @@ mod tests {
             assert_eq!(stage.why.as_deref(), Some("qualidade de imagem desligada"));
         }
         assert!(p.stages[1].cost.is_none());
-        // The engine's own words, as it said them.
-        stats.interp_off = Some(InterpOff::Engine("no optical flow on this device".into()));
+        // Typed engine reasons are localized in every interface language.
+        stats.interp_off = Some(InterpOff::Engine(crate::stats::EngineReason::NoOpticalFlow));
         let p = pipeline(&facts, &stats, false, UiLang::Zh);
+        assert_eq!(p.stages[2].why.as_deref(), Some("显卡不支持光流"));
+
+        // NetOff::Slow without a known network uses CouldNotKeepUpPlain (never "は追いつけず").
         assert_eq!(
-            p.stages[2].why.as_deref(),
-            Some("no optical flow on this device")
+            net_off_text(&crate::neural::NetOff::Slow, None, UiLang::Ja),
+            "追いつけず"
         );
+        // No raw English engine reason leaks into Pt/Zh/Ja.
+        for reason in crate::stats::EngineReason::ALL {
+            let en = engine_reason_text(*reason, UiLang::En);
+            for lang in [UiLang::Pt, UiLang::Zh, UiLang::Ja] {
+                let localized = engine_reason_text(*reason, lang);
+                assert!(!localized.is_empty());
+                assert_ne!(
+                    localized, en,
+                    "EngineReason::{reason:?} leaked English into {lang:?}"
+                );
+            }
+        }
+        // `und` + forced track never duplicates title tags and still surfaces Forced when unnamed.
+        let mut und_unnamed = stream(10, rpv_core::StreamKind::Subtitle, rpv_core::Codec::Srt, Some("und"), None);
+        und_unnamed.forced = true;
+        let mut und_titled = stream(11, rpv_core::StreamKind::Subtitle, rpv_core::Codec::Srt, Some("und"), Some("Signs"));
+        und_titled.forced = true;
+        let mut und_forced_title = stream(12, rpv_core::StreamKind::Subtitle, rpv_core::Codec::Srt, Some("und"), Some("Forced"));
+        und_forced_title.forced = true;
+        let und_items = track_items(
+            &[und_unnamed, und_titled, und_forced_title],
+            rpv_core::StreamKind::Subtitle,
+            None,
+            &[],
+            None,
+            UiLang::Pt,
+        );
+        let find = |id| und_items.iter().find(|it| it.id == Some(id)).unwrap();
+        assert_eq!(find(10).name, "Faixa 1");
+        assert_eq!(find(10).detail.as_deref(), Some("Forçada"));
+        assert_eq!(find(11).name, "Signs");
+        assert_eq!(find(11).detail.as_deref(), Some("Forçada"));
+        assert_eq!(find(12).name, "Forced");
+        assert_eq!(find(12).detail, None);
 
         assert_eq!(missed_text(1204, UiLang::Pt), "1.204 quadros perdidos");
         assert_eq!(color_text(9, 16).as_deref(), Some("BT.2020 PQ"));
