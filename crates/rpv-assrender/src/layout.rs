@@ -116,6 +116,10 @@ pub struct GlyphLayout {
     /// lack that style, in which case the rasterizer fakes it like libass.
     pub bold_weight: u16,
     pub italic: bool,
+    pub underline: bool,
+    pub strikeout: bool,
+    /// Leading `@` font vertical rotation for CJK glyphs.
+    pub vertical: bool,
     /// libass run index inside the event. Glyphs of a run share one combined bitmap before
     /// border, `\be` and `\blur`; a new run starts at a style change, a line start, a karaoke
     /// word or a vector drawing.
@@ -177,6 +181,8 @@ pub struct EventLayout {
     pub clip: Option<Clip>,
     /// Whether libass would push this event away from earlier events in its layer.
     pub collides: bool,
+    /// True when the event specified an explicit `\org(x,y)` rotation origin.
+    pub has_origin: bool,
     /// libass internal alignment of the event (`\an`/`\a` applied).
     pub alignment: i32,
     /// Vertical shift applied by collision resolution.
@@ -198,7 +204,9 @@ pub struct LayoutEngine {
     events: Vec<EventData>,
     play_res: (u32, u32),
     layout_res: (u32, u32),
+    has_layout_res: bool,
     scaled_border_and_shadow: bool,
+    collisions_reverse: bool,
     kerning: bool,
     wrap_style: u8,
     width: u32,
@@ -925,9 +933,17 @@ impl LayoutEngine {
     /// through `fonts`.
     pub fn new(script: &Script, fonts: FontSelector) -> Self {
         let play_res = script.info.play_res();
-        let layout_res = match (script.info.layout_res_x, script.info.layout_res_y) {
-            (Some(x), Some(y)) if x > 0 && y > 0 => (x, y),
-            _ => play_res,
+        let has_layout_res = matches!(
+            (script.info.layout_res_x, script.info.layout_res_y),
+            (Some(x), Some(y)) if x > 0 && y > 0
+        );
+        let layout_res = if has_layout_res {
+            (
+                script.info.layout_res_x.unwrap(),
+                script.info.layout_res_y.unwrap(),
+            )
+        } else {
+            play_res
         };
         let styles: Vec<Arc<StyleData>> = script
             .styles
@@ -945,11 +961,7 @@ impl LayoutEngine {
                 end_ms: i64::from(event.end_cs) * 10,
                 read_order,
                 spans: event.spans.clone(),
-                style: script
-                    .styles
-                    .iter()
-                    .position(|style| style.name == event.style)
-                    .unwrap_or(usize::MAX),
+                style: crate::state::find_style_index(&styles, &event.style).unwrap_or(usize::MAX),
                 margin_l: event.margin_l,
                 margin_r: event.margin_r,
                 margin_v: event.margin_v,
@@ -965,7 +977,9 @@ impl LayoutEngine {
             events,
             play_res,
             layout_res,
-            scaled_border_and_shadow: script.info.scaled_border_and_shadow.unwrap_or(false),
+            has_layout_res,
+            scaled_border_and_shadow: script.info.scaled_border_and_shadow.unwrap_or(true),
+            collisions_reverse: script.info.collisions == Some(rpv_ass::Collisions::Reverse),
             kerning: script.info.kerning.unwrap_or(false),
             wrap_style: script.info.wrap_style.unwrap_or(0),
             width: play_res.0,
@@ -1001,8 +1015,16 @@ impl LayoutEngine {
         self.settled_cache.clear();
         self.screen_scale_x = video_w / f64::from(self.play_res.0.max(1));
         self.screen_scale_y = video_h / f64::from(self.play_res.1.max(1));
-        self.blur_scale_x = video_w / f64::from(self.layout_res.0.max(1));
-        self.blur_scale_y = video_h / f64::from(self.layout_res.1.max(1));
+        if self.has_layout_res {
+            self.blur_scale_x = video_w / f64::from(self.layout_res.0.max(1));
+            self.blur_scale_y = video_h / f64::from(self.layout_res.1.max(1));
+        } else if self.scaled_border_and_shadow {
+            self.blur_scale_x = self.screen_scale_x;
+            self.blur_scale_y = self.screen_scale_y;
+        } else {
+            self.blur_scale_x = 1.0;
+            self.blur_scale_y = 1.0;
+        }
         if self.scaled_border_and_shadow {
             self.border_scale_x = self.screen_scale_x;
             self.border_scale_y = self.screen_scale_y;
@@ -1083,7 +1105,13 @@ impl LayoutEngine {
                 end += 1;
             }
             let mut used: Vec<Rect> = Vec::new();
-            for event in &mut events[start..end] {
+            let order: Vec<usize> = if self.collisions_reverse {
+                (start..end).rev().collect()
+            } else {
+                (start..end).collect()
+            };
+            for idx in order {
+                let event = &mut events[idx];
                 if !event.collides || event.rect.is_empty() {
                     continue;
                 }
@@ -1096,6 +1124,9 @@ impl LayoutEngine {
                     event.ink = event.ink.shift_y(shift);
                     for glyph in &mut event.glyphs {
                         glyph.y += f64::from(shift);
+                        if !event.has_origin {
+                            glyph.center_y += f64::from(shift);
+                        }
                         if let Some(ink) = &mut glyph.ink {
                             *ink = ink.shift_y(shift);
                         }
@@ -1206,11 +1237,12 @@ impl LayoutEngine {
         let mut line_of_char: HashMap<usize, usize> = HashMap::new();
 
         for explicit_line in explicit_lines(&chars) {
+            let line_rtl = base_rtl || detect_line_rtl(&chars, &explicit_line.content);
             let shape = shape_line(
                 &mut self.fonts,
                 &chars,
                 &explicit_line.content,
-                base_rtl,
+                line_rtl,
                 self.screen_scale_x,
                 self.kerning,
             );
@@ -1489,7 +1521,7 @@ impl LayoutEngine {
             }
             let glyph_style = &char.style;
             let x = device_x + glyph.x;
-            let y = device_y + line_y[line_of_char[&glyph.char_index]];
+            let y = device_y + line_y[line_of_char[&glyph.char_index]] - glyph.offset_y;
             let unit = drawing_unit(glyph.drawing_scale);
             let (ink_scale_x, ink_scale_y, asc, desc, bounds) =
                 if let Some(drawing) = &glyph.drawing {
@@ -1553,6 +1585,11 @@ impl LayoutEngine {
                 font: glyph.face.clone(),
                 bold_weight: glyph_style.weight(),
                 italic: glyph_style.italic(),
+                underline: glyph_style.flags.underline,
+                strikeout: glyph_style.flags.strikeout,
+                vertical: glyph.drawing.is_none()
+                    && glyph_style.family.starts_with('@')
+                    && is_vertical_cjk(char.ch),
                 run: char_run.get(glyph.char_index).copied().unwrap_or(0),
                 x,
                 y,
@@ -1637,6 +1674,7 @@ impl LayoutEngine {
                 ink: ink.unwrap_or(rect),
                 clip,
                 collides: state.detect_collisions,
+                has_origin: state.origin.is_some(),
                 alignment,
                 shift_y: 0,
                 glyphs,
@@ -1837,6 +1875,10 @@ fn apply_style(glyph: &mut GlyphLayout, ch: &StyledChar) {
     let style = &ch.style;
     glyph.bold_weight = style.weight();
     glyph.italic = style.italic();
+    glyph.underline = style.flags.underline;
+    glyph.strikeout = style.flags.strikeout;
+    glyph.vertical =
+        ch.drawing.is_none() && style.family.starts_with('@') && is_vertical_cjk(ch.ch);
     glyph.scale_x = style.scale_x;
     glyph.scale_y = style.scale_y;
     glyph.rotate_x = style.frx;
@@ -1866,8 +1908,10 @@ fn translate_layout(layout: &mut EventLayout, dx: f64, dy: f64) {
     for glyph in &mut layout.glyphs {
         glyph.x += dx;
         glyph.y += dy;
-        glyph.center_x += dx;
-        glyph.center_y += dy;
+        if !layout.has_origin {
+            glyph.center_x += dx;
+            glyph.center_y += dy;
+        }
         if let Some(ink) = &mut glyph.ink {
             ink.x += shift_x;
             ink.y += shift_y;
@@ -2035,6 +2079,7 @@ struct RunGlyph {
     face: FaceRef,
     size: f64,
     offset_x: f64,
+    offset_y: f64,
     advance: f64,
     drawing: Option<Arc<Drawing>>,
     drawing_scale: u32,
@@ -2049,6 +2094,7 @@ struct PlacedGlyph {
     size: f64,
     x: f64,
     offset_x: f64,
+    offset_y: f64,
     advance: f64,
     drawing: Option<Arc<Drawing>>,
     drawing_scale: u32,
@@ -2160,6 +2206,7 @@ fn shape_line(
                 face,
                 size: 0.0,
                 offset_x: 0.0,
+                offset_y: 0.0,
                 advance,
                 drawing: Some(drawing.clone()),
                 drawing_scale: first.drawing_scale,
@@ -2173,19 +2220,24 @@ fn shape_line(
             });
             continue;
         }
-        let text: String = run_chars.iter().map(|&index| chars[index].ch).collect();
+        let mut text = String::with_capacity(run_chars.len());
+        let mut cluster_starts: Vec<(usize, usize)> = Vec::with_capacity(run_chars.len());
+        for &index in run_chars {
+            let ch = chars[index].ch;
+            if is_bidi_control(ch) {
+                continue;
+            }
+            cluster_starts.push((text.len(), index));
+            text.push(ch);
+        }
+        if text.is_empty() {
+            continue;
+        }
         let size = first.size;
         let rtl = level % 2 == 1;
         let spacing_enabled = first.style.spacing != 0.0;
         let shaped = fonts.shape(&face, &text, rtl, spacing_enabled, kerning);
         let size_scale = size / 256.0;
-        // Byte offsets in `text` back to character indexes (HarfRust clusters are byte offsets).
-        let mut cluster_starts: Vec<(usize, usize)> = Vec::with_capacity(run_chars.len());
-        let mut byte = 0;
-        for &index in run_chars {
-            cluster_starts.push((byte, index));
-            byte += chars[index].ch.len_utf8();
-        }
         for glyph in shaped {
             let char_index = cluster_starts
                 .iter()
@@ -2202,6 +2254,8 @@ fn shape_line(
                 + (style.spacing * screen_scale_x * style.scale_x * 64.0).round_ties_even() / 64.0;
             let offset_x =
                 (glyph.offset_x * size_scale * style.scale_x * 64.0).round_ties_even() / 64.0;
+            let offset_y =
+                (glyph.offset_y * size_scale * style.scale_y * 64.0).round_ties_even() / 64.0;
             *char_widths.entry(char_index).or_insert(0.0) += advance;
             let first_pen = *char_first_pen.entry(char_index).or_insert(pen);
             let (mut ink_left, mut ink_right) = (0.0, 0.0);
@@ -2223,6 +2277,7 @@ fn shape_line(
                 face: face.clone(),
                 size,
                 offset_x,
+                offset_y,
                 advance,
                 drawing: None,
                 drawing_scale: 0,
@@ -2241,6 +2296,97 @@ fn shape_line(
         char_widths,
         char_ink,
     }
+}
+
+fn is_vertical_cjk(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x3000..=0x9FFF
+            | 0xAC00..=0xD7AF
+            | 0xF900..=0xFAFF
+            | 0xFE30..=0xFE4F
+            | 0xFF00..=0xFFEF
+            | 0x20000..=0x2FA1F
+    )
+}
+
+fn is_cjk_or_thai_break(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x0E00..=0x0E7F
+            | 0x3000..=0x30FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xAC00..=0xD7AF
+            | 0xF900..=0xFAFF
+            | 0xFF00..=0xFFEF
+            | 0x20000..=0x2FA1F
+    )
+}
+
+fn is_no_break_before(ch: char) -> bool {
+    matches!(
+        ch,
+        '。' | '、'
+            | '，'
+            | '．'
+            | '！'
+            | '？'
+            | '：'
+            | '；'
+            | '）'
+            | '」'
+            | '』'
+            | '】'
+            | '》'
+            | '〉'
+            | '］'
+            | '｝'
+            | 'ー'
+            | '々'
+            | 'ぁ'
+            | 'ぃ'
+            | 'ぅ'
+            | 'ぇ'
+            | 'ぉ'
+            | 'っ'
+            | 'ゃ'
+            | 'ゅ'
+            | 'ょ'
+            | 'ァ'
+            | 'ィ'
+            | 'ゥ'
+            | 'ェ'
+            | 'ォ'
+            | 'ッ'
+            | 'ャ'
+            | 'ュ'
+            | 'ョ'
+            | '!'
+            | '?'
+            | '.'
+            | ','
+            | ':'
+            | ';'
+            | ')'
+            | ']'
+            | '}'
+    )
+}
+
+fn is_no_break_after(ch: char) -> bool {
+    matches!(
+        ch,
+        '（' | '「' | '『' | '【' | '《' | '〈' | '［' | '｛' | '(' | '[' | '{'
+    )
+}
+
+fn can_break_before_cjk(prev: char, curr: char) -> bool {
+    prev != ' '
+        && curr != ' '
+        && (is_cjk_or_thai_break(prev) || is_cjk_or_thai_break(curr))
+        && !is_no_break_after(prev)
+        && !is_no_break_before(curr)
 }
 
 /// Wraps one explicit line into `(start, end)` positions of `indexes`.
@@ -2268,26 +2414,31 @@ fn wrap_line(
     let right = |i: usize| pens[i] + ink[i].1;
 
     let mut breaks = vec![false; indexes.len()];
-    let mut last_breakable: Option<usize> = None;
+    // Stores the start index of the next line at the most recent valid break opportunity.
+    let mut last_break_next: Option<usize> = None;
     let mut line_start = 0usize;
     for i in 0..indexes.len() {
-        let breakable = chars[indexes[i]].ch == ' ';
-        let at = if right(i) - left(line_start) >= max_width
-            && !breakable
+        let ch = chars[indexes[i]].ch;
+        let is_space = ch == ' ';
+        if i > line_start && can_break_before_cjk(chars[indexes[i - 1]].ch, ch) {
+            last_break_next = Some(i);
+        }
+        let next_start = if right(i) - left(line_start) >= max_width
+            && !is_space
             && wrap_style != 2
-            && last_breakable.is_some()
+            && last_break_next.is_some_and(|pos| pos > line_start && pos <= i)
         {
-            last_breakable
+            last_break_next
         } else {
             None
         };
-        if breakable {
-            last_breakable = Some(i);
+        if let Some(pos) = next_start {
+            breaks[pos] = true;
+            last_break_next = None;
+            line_start = pos;
         }
-        if let Some(at) = at {
-            breaks[at + 1] = true;
-            last_breakable = None;
-            line_start = at + 1;
+        if is_space && i + 1 < indexes.len() {
+            last_break_next = Some(i + 1);
         }
     }
     let mut lines = Vec::new();
@@ -2302,19 +2453,22 @@ fn wrap_line(
         lines.push((start, indexes.len()));
     }
     if wrap_style != 1 {
-        rebalance_lines(&mut lines, chars, indexes, ink, &pens);
+        rebalance_lines(&mut lines, chars, indexes, ink, &pens, max_width, wrap_style);
     }
     lines
 }
 
-/// Port of libass's `wrap_lines_rebalance`: move the last word of a line down while that makes
-/// the two lines more even. Applies to every wrap style except 1.
+/// Port of libass's `wrap_lines_rebalance`: move the last word (or CJK/Thai unit) of a line down
+/// while that makes the two lines better balanced (`wrap_style == 0` prefers top wider,
+/// `wrap_style == 3` prefers bottom wider within `max_width`).
 fn rebalance_lines(
     lines: &mut [(usize, usize)],
     chars: &[StyledChar],
     indexes: &[usize],
     ink: &[(f64, f64)],
     pens: &[f64],
+    max_width: f64,
+    wrap_style: u8,
 ) {
     let left = |i: usize| pens[i] + ink[i].0;
     let right = |i: usize| pens[i] + ink[i].1;
@@ -2324,26 +2478,34 @@ fn rebalance_lines(
         for i in 0..lines.len().saturating_sub(1) {
             let (start1, end1) = lines[i];
             let (start2, end2) = lines[i + 1];
-            // libass rewinds the trailing spaces first and then finds the space that starts the
-            // last word, so this is the *previous* space, not the one the naive wrap broke at.
             let mut content_end = end1;
             while content_end > start1 && chars[indexes[content_end - 1]].ch == ' ' {
                 content_end -= 1;
             }
-            let e1_old = content_end.saturating_sub(1).max(start1);
-            let Some(at) = (start1..content_end)
-                .rev()
-                .find(|&i| chars[indexes[i]].ch == ' ')
-            else {
+            if content_end <= start1 + 1 {
+                continue;
+            }
+            let e1_old = content_end - 1;
+            // Find the last break boundary inside `start1..content_end`: either a space or a
+            // valid CJK/Thai character boundary.
+            let mut break_split: Option<(usize, usize)> = None;
+            for pos in (start1 + 1..content_end).rev() {
+                if chars[indexes[pos - 1]].ch == ' ' {
+                    break_split = Some((pos - 1, pos));
+                    break;
+                }
+                if can_break_before_cjk(chars[indexes[pos - 1]].ch, chars[indexes[pos]].ch) {
+                    break_split = Some((pos, pos));
+                    break;
+                }
+            }
+            let Some((new_end1, word)) = break_split else {
                 continue;
             };
-            let word = at + 1;
             if word >= content_end {
                 continue;
             }
-            // libass trims spaces before the break (`e1`), so the new first-line extent ends at
-            // the last non-space glyph.
-            let mut e1 = at.saturating_sub(1).max(start1);
+            let mut e1 = new_end1.saturating_sub(1).max(start1);
             while e1 > start1 && chars[indexes[e1]].ch == ' ' {
                 e1 -= 1;
             }
@@ -2357,8 +2519,15 @@ fn rebalance_lines(
             let l1_new = right(e1) - left(start1);
             let l2_new = right(e2) - left(word);
             let diff = |a: f64, b: f64| (a - b).abs();
-            if diff(l1_new, l2_new) < diff(l1, l2) {
-                lines[i] = (start1, at);
+            let better = if wrap_style == 3 {
+                l2_new <= max_width
+                    && (diff(l1_new, l2_new) < diff(l1, l2)
+                        || (l1 > l2 && l2_new >= l1_new && l1_new > 0.0))
+            } else {
+                diff(l1_new, l2_new) < diff(l1, l2)
+            };
+            if better {
+                lines[i] = (start1, new_end1);
                 lines[i + 1] = (word, end2);
                 changed = true;
                 break;
@@ -2426,6 +2595,7 @@ fn place_line(shape: &LineShape, chars: &[StyledChar], segment: &[usize]) -> Pla
                 size: glyph.size,
                 x: pen + glyph.offset_x,
                 offset_x: glyph.offset_x,
+                offset_y: glyph.offset_y,
                 advance: glyph.advance,
                 drawing: glyph.drawing.clone(),
                 drawing_scale: glyph.drawing_scale,
@@ -2466,36 +2636,163 @@ fn resolved_scripts(chars: &[StyledChar]) -> Vec<u8> {
 
 fn script_of(ch: char) -> u8 {
     match ch as u32 {
-        0x0041..=0x024F => 1,                                        // Latin
-        0x0370..=0x03FF => 2,                                        // Greek
-        0x0400..=0x04FF => 3,                                        // Cyrillic
-        0x0590..=0x05FF => 4,                                        // Hebrew
-        0x0600..=0x08FF | 0xFB50..=0xFDFF | 0xFE70..=0xFEFF => 5,    // Arabic
-        0x0900..=0x0DFF => 6,                                        // Indic
-        0x0E00..=0x0E7F => 7,                                        // Thai/Lao
-        0x1100..=0x11FF | 0xAC00..=0xD7AF => 8,                      // Hangul
-        0x3040..=0x30FF => 9,                                        // Hiragana/Katakana
+        0x0041..=0x024F
+        | 0x1D00..=0x1DBF
+        | 0x1E00..=0x1EFF
+        | 0x2C60..=0x2C7F
+        | 0xA720..=0xA7FF => 1, // Latin
+        0x0370..=0x03FF | 0x1F00..=0x1FFF => 2, // Greek
+        0x0400..=0x052F | 0x2DE0..=0x2DFF | 0xA640..=0xA69F => 3, // Cyrillic
+        0x0590..=0x05FF | 0xFB1D..=0xFB4F => 4, // Hebrew
+        0x0600..=0x08FF | 0xFB50..=0xFDFF | 0xFE70..=0xFEFF => 5, // Arabic / Syriac / Thaana
+        0x0900..=0x0DFF => 6, // Indic
+        0x0E00..=0x0E7F => 7, // Thai
+        0x1100..=0x11FF
+        | 0x3130..=0x318F
+        | 0xA960..=0xA97F
+        | 0xAC00..=0xD7AF
+        | 0xD7B0..=0xD7FF => 8, // Hangul
+        0x3040..=0x30FF | 0x31F0..=0x31FF => 9, // Hiragana / Katakana
         0x3400..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x2FA1F => 10, // Han
+        0x0530..=0x058F => 11, // Armenian
+        0x10A0..=0x10FF | 0x1C90..=0x1CBF | 0x2D00..=0x2D2F => 12, // Georgian
+        0x1200..=0x139F => 13, // Ethiopic
+        0x0E80..=0x0EFF => 14, // Lao
+        0x0F00..=0x0FFF => 15, // Tibetan
+        0x1000..=0x109F => 16, // Myanmar
+        0x1780..=0x17FF => 17, // Khmer
+        0x3100..=0x312F | 0x31A0..=0x31BF => 18, // Bopomofo
         _ => 0,
     }
 }
 
+fn is_bidi_control(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x061C | 0x200E | 0x200F | 0x202A..=0x202E | 0x2066..=0x2069
+    )
+}
+
+/// UAX #9 P2/P3 paragraph direction auto-detection (first strong character outside isolates).
+fn detect_line_rtl(chars: &[StyledChar], indexes: &[usize]) -> bool {
+    let mut isolate_depth = 0usize;
+    for &index in indexes {
+        let ch = chars[index].ch;
+        match ch as u32 {
+            0x2066..=0x2068 => {
+                isolate_depth += 1;
+                continue;
+            }
+            0x2069 => {
+                isolate_depth = isolate_depth.saturating_sub(1);
+                continue;
+            }
+            _ => {}
+        }
+        if isolate_depth > 0 {
+            continue;
+        }
+        match bidi_class(ch) {
+            BidiClass::R | BidiClass::Al => return true,
+            BidiClass::L => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
 fn bidi_levels(chars: &[StyledChar], indexes: &[usize], base_rtl: bool) -> Vec<u8> {
     let base: u8 = if base_rtl { 1 } else { 0 };
+    let next_even = |l: u8| ((l + 2) & !1).min(124);
+    let next_odd = |l: u8| ((l + 1) | 1).min(125);
+    let mut stack: Vec<(u8, Option<BidiClass>)> = vec![(base, None)];
     let mut levels: Vec<Option<u8>> = Vec::with_capacity(indexes.len());
+    let mut last_strong = if base_rtl { BidiClass::R } else { BidiClass::L };
     for &index in indexes {
-        levels.push(match bidi_class(chars[index].ch) {
-            BidiClass::L => Some(base),
-            BidiClass::R | BidiClass::Al => Some(if base.is_multiple_of(2) {
-                base + 1
+        let ch = chars[index].ch;
+        match ch as u32 {
+            0x202A | 0x2066 => {
+                let cur = stack.last().unwrap().0;
+                if stack.len() < 62 {
+                    stack.push((next_even(cur), None));
+                }
+                levels.push(Some(cur));
+                continue;
+            }
+            0x202B | 0x2067 => {
+                let cur = stack.last().unwrap().0;
+                if stack.len() < 62 {
+                    stack.push((next_odd(cur), None));
+                }
+                levels.push(Some(cur));
+                continue;
+            }
+            0x202D => {
+                let cur = stack.last().unwrap().0;
+                if stack.len() < 62 {
+                    stack.push((next_even(cur), Some(BidiClass::L)));
+                }
+                levels.push(Some(cur));
+                continue;
+            }
+            0x202E => {
+                let cur = stack.last().unwrap().0;
+                if stack.len() < 62 {
+                    stack.push((next_odd(cur), Some(BidiClass::R)));
+                }
+                levels.push(Some(cur));
+                continue;
+            }
+            0x2068 => {
+                let cur = stack.last().unwrap().0;
+                if stack.len() < 62 {
+                    stack.push((cur, None));
+                }
+                levels.push(Some(cur));
+                continue;
+            }
+            0x202C | 0x2069 => {
+                if stack.len() > 1 {
+                    stack.pop();
+                }
+                levels.push(Some(stack.last().unwrap().0));
+                continue;
+            }
+            _ => {}
+        }
+        let (cur, override_dir) = *stack.last().unwrap();
+        let class = override_dir.unwrap_or_else(|| bidi_class(ch));
+        let resolved = match class {
+            BidiClass::L => {
+                last_strong = BidiClass::L;
+                Some(if cur.is_multiple_of(2) { cur } else { cur + 1 })
+            }
+            BidiClass::R | BidiClass::Al => {
+                last_strong = class;
+                Some(if cur.is_multiple_of(2) { cur + 1 } else { cur })
+            }
+            BidiClass::En => {
+                let lvl = if cur.is_multiple_of(2) {
+                    if last_strong == BidiClass::Al {
+                        cur + 2
+                    } else {
+                        cur
+                    }
+                } else {
+                    cur + 1
+                };
+                Some(lvl)
+            }
+            BidiClass::An => Some(if cur.is_multiple_of(2) {
+                cur + 2
             } else {
-                base
+                cur + 1
             }),
-            BidiClass::En | BidiClass::An => Some(2),
             BidiClass::Nsm => None,
             BidiClass::B => Some(base),
             BidiClass::On | BidiClass::Ws => None,
-        });
+        };
+        levels.push(resolved);
     }
     // Combining marks take the previous character's level.
     let mut previous = base;
@@ -2589,6 +2886,9 @@ fn bidi_class(ch: char) -> BidiClass {
         | 0x06E7
         | 0x06E8
         | 0x06EA..=0x06ED => BidiClass::Nsm,
+        0x200E => BidiClass::L,
+        0x200F => BidiClass::R,
+        0x061C => BidiClass::Al,
         0x0590..=0x05FF | 0x07C0..=0x085F | 0xFB1D..=0xFB4F => BidiClass::R,
         0x0600..=0x06FF | 0x0750..=0x077F | 0x08A0..=0x08FF | 0xFB50..=0xFDFF | 0xFE70..=0xFEFF => {
             BidiClass::Al
@@ -2805,7 +3105,8 @@ fn be_padding(be: u8) -> u8 {
     match be {
         0..=3 => be,
         4..=7 => 4,
-        _ => 5,
+        8 => 5,
+        n => ((3.0 * (0.5 * f64::from(n.min(127))).sqrt()).ceil() as u32 + 2).min(255) as u8,
     }
 }
 
@@ -2855,11 +3156,7 @@ impl LayoutEngine {
             end_ms: packet.end_ms,
             read_order,
             spans: event.spans.clone(),
-            style: self
-                .styles
-                .iter()
-                .position(|style| style.name == event.style)
-                .unwrap_or(usize::MAX),
+            style: crate::state::find_style_index(&self.styles, &event.style).unwrap_or(usize::MAX),
             margin_l: event.margin_l,
             margin_r: event.margin_r,
             margin_v: event.margin_v,
@@ -3377,5 +3674,178 @@ Dialogue: 0,0:00:09.00,0:00:09.00,Default,,0,0,0,,never
                 .collect();
             assert_eq!(engine.visible_indices(time), want, "at {time} ms");
         }
+    }
+
+    #[test]
+    fn scaled_border_and_shadow_no_without_layout_res_keeps_unit_border_scale() {
+        let script = rpv_ass::parse_script(
+            "[Script Info]\nScriptType: v4.00+\nPlayResX: 384\nPlayResY: 288\nScaledBorderAndShadow: no\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize\nStyle: Default,Arial,20\n",
+        );
+        let mut engine = LayoutEngine::new(&script, FontSelector::new(&[], &[]));
+        engine.set_frame_size(1920, 1080, 1920, 1080);
+        let scales = engine.scales();
+        assert!((scales.screen_x - 5.0).abs() < 1e-6);
+        assert!((scales.border_x - 1.0).abs() < 1e-6);
+        assert!((scales.border_y - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn bidi_rtl_paragraph_keeps_embedded_latin_at_even_level_two_and_auto_detects() {
+        let style = GlyphStyle {
+            family: "Arial".into(),
+            font_size: 20.0,
+            font_size_em: false,
+            bold: 400,
+            italic: 0,
+            colors: [rpv_ass::Color::default(); 4],
+            pre_fade: [rpv_ass::Color::default(); 4],
+            fade: 0,
+            flags: crate::state::Flags::default(),
+            border_style: 1,
+            border_x: 0.0,
+            border_y: 0.0,
+            shadow_x: 0.0,
+            shadow_y: 0.0,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            spacing: 0.0,
+            blur: 0.0,
+            be: 0,
+            frx: 0.0,
+            fry: 0.0,
+            frz: 0.0,
+            fax: 0.0,
+            fay: 0.0,
+            effect_kind: EffectKind::None,
+            effect_timing: 0,
+            effect_skip_timing: 0,
+            reset_effect: false,
+            encoding: 1,
+        };
+        let chars: Vec<StyledChar> = "مرحبا ABC عالم"
+            .chars()
+            .map(|ch| StyledChar {
+                ch,
+                style: style.clone(),
+                starts_new_run: false,
+                face: None,
+                size: 20.0,
+                drawing: None,
+                drawing_scale: 0,
+                pbo: 0.0,
+            })
+            .collect();
+        let indexes: Vec<usize> = (0..chars.len()).collect();
+        assert!(detect_line_rtl(&chars, &indexes));
+        let levels = bidi_levels(&chars, &indexes, true);
+        // Arabic chars at level 1, embedded Latin "ABC" at even level 2!
+        assert_eq!(levels[0], 1);
+        assert_eq!(levels[6], 2);
+        assert_eq!(levels[7], 2);
+        assert_eq!(levels[8], 2);
+        assert_eq!(*levels.last().unwrap(), 1);
+    }
+
+    #[test]
+    fn cjk_wraps_without_spaces_and_collisions_reverse_keeps_newer_event_on_baseline() {
+        let style = GlyphStyle {
+            family: "Arial".into(),
+            font_size: 20.0,
+            font_size_em: false,
+            bold: 400,
+            italic: 0,
+            colors: [rpv_ass::Color::default(); 4],
+            pre_fade: [rpv_ass::Color::default(); 4],
+            fade: 0,
+            flags: crate::state::Flags::default(),
+            border_style: 1,
+            border_x: 0.0,
+            border_y: 0.0,
+            shadow_x: 0.0,
+            shadow_y: 0.0,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            spacing: 0.0,
+            blur: 0.0,
+            be: 0,
+            frx: 0.0,
+            fry: 0.0,
+            frz: 0.0,
+            fax: 0.0,
+            fay: 0.0,
+            effect_kind: EffectKind::None,
+            effect_timing: 0,
+            effect_skip_timing: 0,
+            reset_effect: false,
+            encoding: 1,
+        };
+        let chars: Vec<StyledChar> = "日本語の字幕はスペースなしで折り返す。"
+            .chars()
+            .map(|ch| StyledChar {
+                ch,
+                style: style.clone(),
+                starts_new_run: false,
+                face: None,
+                size: 20.0,
+                drawing: None,
+                drawing_scale: 0,
+                pbo: 0.0,
+            })
+            .collect();
+        let indexes: Vec<usize> = (0..chars.len()).collect();
+        let widths = vec![20.0; chars.len()];
+        let ink = vec![(0.0, 20.0); chars.len()];
+        let lines = wrap_line(&chars, &indexes, &widths, &ink, 120.0, 0);
+        assert!(lines.len() >= 3, "CJK without spaces must wrap: {lines:?}");
+        // Kinsoku: closing period '。' must not start a line on its own.
+        assert!(
+            lines
+                .iter()
+                .all(|&(start, _)| chars[indexes[start]].ch != '。'),
+            "{lines:?}"
+        );
+        // Collisions: Reverse keeps event 1 at the bottom and shifts event 0 up, updating center_y.
+        if has_arial() {
+            let script = format!(
+                "{HEADER}\
+Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,first\n\
+Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,second\n"
+            )
+            .replace("PlayResY: 288", "PlayResY: 288\nCollisions: Reverse");
+            let mut engine = renderer(&script, 0);
+            let frame = engine.layout(1500);
+            assert_eq!(frame.events.len(), 2);
+            assert!(
+                frame.events[0].shift_y < 0 && frame.events[1].shift_y == 0,
+                "Collisions: Reverse must shift the older line up: {:?}",
+                frame
+                    .events
+                    .iter()
+                    .map(|e| (e.read_order, e.shift_y))
+                    .collect::<Vec<_>>()
+            );
+            assert!(
+                (frame.events[0].glyphs[0].center_y - frame.events[1].glyphs[0].center_y
+                    - f64::from(frame.events[0].shift_y))
+                .abs()
+                    < 1.0
+            );
+        }
+    }
+
+    #[test]
+    fn move_preserves_explicit_origin_while_default_center_moves() {
+        if !has_arial() {
+            return;
+        }
+        let mut with_org = event(r"{\move(20,20,120,80,0,1000)\org(50,50)\frz15}hi", 0);
+        let a = one(&mut with_org, 1000);
+        let b = one(&mut with_org, 1500);
+        assert!(b.has_origin);
+        assert!(
+            (a.glyphs[0].center_x - b.glyphs[0].center_x).abs() < 1e-6
+                && (a.glyphs[0].center_y - b.glyphs[0].center_y).abs() < 1e-6,
+            "explicit \\org must not translate during \\move"
+        );
     }
 }

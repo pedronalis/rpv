@@ -3,7 +3,8 @@
 use crate::tags::{parse_double, parse_int_radix};
 use crate::uuencode::decode_uuencode;
 use crate::{
-    Color, Event, EventKind, Font, Graphic, Script, ScriptFormat, Style, YcbcrMatrix, parse_text,
+    Collisions, Color, Event, EventKind, Font, Graphic, Script, ScriptFormat, Style, YcbcrMatrix,
+    parse_text,
 };
 
 const ASS_STYLE_FORMAT: &[&str] = &[
@@ -194,6 +195,12 @@ fn parse_info(line: &str, script: &mut Script) {
         script.info.kerning = Some(parse_bool(value));
     } else if key.eq_ignore_ascii_case("WrapStyle") {
         script.info.wrap_style = u8::try_from(parse_int_header(value)).ok();
+    } else if key.eq_ignore_ascii_case("Collisions") {
+        if value.eq_ignore_ascii_case("Reverse") {
+            script.info.collisions = Some(Collisions::Reverse);
+        } else if value.eq_ignore_ascii_case("Normal") {
+            script.info.collisions = Some(Collisions::Normal);
+        }
     } else if key.eq_ignore_ascii_case("YCbCr Matrix") {
         if !value.is_empty() {
             script.info.ycbcr_matrix = Some(parse_ycbcr(value));
@@ -622,5 +629,20 @@ fn expect(bytes: &[u8], position: &mut usize, byte: u8) -> Option<()> {
         Some(())
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod collisions_tests {
+    use crate::{Collisions, parse_script};
+
+    #[test]
+    fn parses_collisions_normal_and_reverse() {
+        let rev = parse_script("[Script Info]\nCollisions: Reverse\n");
+        assert_eq!(rev.info.collisions, Some(Collisions::Reverse));
+        let norm = parse_script("[Script Info]\nCollisions: normal\n");
+        assert_eq!(norm.info.collisions, Some(Collisions::Normal));
+        let none = parse_script("[Script Info]\nPlayResX: 1280\n");
+        assert_eq!(none.info.collisions, None);
     }
 }

@@ -287,10 +287,9 @@ fn render(input: mpsc::Receiver<Job>, output: mpsc::SyncSender<Ready>) {
         // SAFETY: setpriority takes scalar arguments and retains no memory.
         if unsafe { setpriority(0, 0, 19) } != 0 {
             eprintln!(
-                "rpv: subtitles disabled; could not lower raster priority: {}",
+                "rpv: could not lower subtitle raster priority (continuing at default priority): {}",
                 std::io::Error::last_os_error()
             );
-            return;
         }
     }
     let Ok(mut job) = input.recv() else { return };

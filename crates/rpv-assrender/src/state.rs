@@ -487,14 +487,6 @@ impl RenderState {
                 self.family = name.clone().unwrap_or_else(|| self.style.font_name.clone());
             }
             Tag::Alpha { target, alpha } => {
-                let index = alpha_slot(*target);
-                if let Some(alpha) = alpha {
-                    change_alpha(&mut self.colors[index], *alpha, pwr);
-                    self.pre_fade[index].alpha = self.colors[index].alpha;
-                } else {
-                    self.colors[index].alpha = self.style.colors[index].alpha;
-                    self.pre_fade[index].alpha = self.style.colors[index].alpha;
-                }
                 if *target == AlphaTarget::All {
                     for index in 0..4 {
                         if let Some(alpha) = alpha {
@@ -504,6 +496,15 @@ impl RenderState {
                             self.colors[index].alpha = self.style.colors[index].alpha;
                             self.pre_fade[index].alpha = self.style.colors[index].alpha;
                         }
+                    }
+                } else {
+                    let index = alpha_slot(*target);
+                    if let Some(alpha) = alpha {
+                        change_alpha(&mut self.colors[index], *alpha, pwr);
+                        self.pre_fade[index].alpha = self.colors[index].alpha;
+                    } else {
+                        self.colors[index].alpha = self.style.colors[index].alpha;
+                        self.pre_fade[index].alpha = self.style.colors[index].alpha;
                     }
                 }
             }
@@ -623,13 +624,10 @@ impl RenderState {
             Tag::DrawingScale(scale) => self.drawing_scale = *scale,
             Tag::BaselineOffset(offset) => self.pbo = *offset,
             Tag::Reset(name) => {
-                let target = name.as_deref().and_then(|name| {
-                    styles
-                        .iter()
-                        .rev()
-                        .find(|style| style.name == name)
-                        .cloned()
-                });
+                let target = name
+                    .as_deref()
+                    .and_then(|name| find_style_index(styles, name))
+                    .map(|idx| styles[idx].clone());
                 self.reset_to_style(target.or_else(|| Some(style_of_event.clone())));
             }
             Tag::Bold(value) => {
@@ -737,6 +735,16 @@ fn set_rotation(state: &mut RenderState, axis: RotationAxis, value: f64) {
         RotationAxis::Y => state.fry = value,
         RotationAxis::Z => state.frz = value,
     }
+}
+
+/// libass's `lookup_style`: ignores a leading `*`, compares ASCII case-insensitively,
+/// and prefers the last matching style when duplicate names exist.
+pub(crate) fn find_style_index(styles: &[Arc<StyleData>], name: &str) -> Option<usize> {
+    let want = name.strip_prefix('*').unwrap_or(name);
+    styles.iter().rposition(|style| {
+        let candidate = style.name.strip_prefix('*').unwrap_or(&style.name);
+        candidate.eq_ignore_ascii_case(want)
+    })
 }
 
 fn color_index(target: ColorTarget) -> usize {
@@ -1070,5 +1078,43 @@ mod tests {
         assert_eq!(state.colors[0].red, 255);
         assert_eq!(state.colors[0].alpha, 128);
         assert_eq!(state.colors[0].blue, 0);
+    }
+
+    #[test]
+    fn alpha_all_in_transform_interpolates_primary_once_not_twice() {
+        let mut state = new_state();
+        for c in &mut state.colors {
+            c.alpha = 0;
+        }
+        let styles = vec![style()];
+        state.apply_tags(
+            &[Tag::Alpha {
+                target: rpv_ass::AlphaTarget::All,
+                alpha: Some(200),
+            }],
+            0.5,
+            &styles,
+            &style(),
+        );
+        // All four channels must interpolate identically from 0 toward 200 at pwr=0.5 (100).
+        for c in &state.colors {
+            assert_eq!(c.alpha, 100, "{:?}", state.colors);
+        }
+    }
+
+    #[test]
+    fn style_lookup_is_case_insensitive_strips_star_and_prefers_last() {
+        let mut s1 = rpv_ass::Style::default();
+        s1.name = "Default".into();
+        s1.font_size = 20.0;
+        let mut s2 = rpv_ass::Style::default();
+        s2.name = "*default".into();
+        s2.font_size = 40.0;
+        let styles = vec![
+            Arc::new(StyleData::from_ass(&s1, rpv_ass::ScriptFormat::Ass)),
+            Arc::new(StyleData::from_ass(&s2, rpv_ass::ScriptFormat::Ass)),
+        ];
+        assert_eq!(find_style_index(&styles, "DEFAULT"), Some(1));
+        assert_eq!(find_style_index(&styles, "*Default"), Some(1));
     }
 }
