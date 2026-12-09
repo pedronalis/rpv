@@ -4967,10 +4967,9 @@ impl ApplicationHandler for App {
                             {
                                 self.pending_drag = Some((x, y));
                             }
-                        } else if let Some(w) = &self.window
-                            && w.fullscreen().is_none()
-                        {
-                            let max = self.is_maximized();
+                        } else if let Some(w) = &self.window {
+                            // Double-click toggles fullscreen here too, as on the video.
+                            let fullscreen = w.fullscreen().is_some();
                             let scale = w.scale_factor().max(1.0) as f32;
                             if self.last_bg_click.is_some_and(|(t, (px, py), _)| {
                                 now.duration_since(t) <= Duration::from_millis(400)
@@ -4978,10 +4977,12 @@ impl ApplicationHandler for App {
                             }) {
                                 self.last_bg_click = None;
                                 self.pending_drag = None;
-                                w.set_maximized(!max);
+                                self.toggle_fullscreen();
                             } else {
                                 self.last_bg_click = Some((now, (x, y), self.paused));
-                                self.pending_drag = Some((x, y));
+                                if !fullscreen {
+                                    self.pending_drag = Some((x, y));
+                                }
                             }
                         }
                     }
@@ -5053,6 +5054,8 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::Resized(size) if size.width > 0 && size.height > 0 => {
+                #[cfg(windows)]
+                log_window_geometry(self.window.as_ref(), "resized", None);
                 let log = self.opts.log_timing.is_some();
                 let resized = self.gpu.as_mut().map(|g| {
                     let before = g.present_id;
@@ -5146,7 +5149,15 @@ impl ApplicationHandler for App {
                     gpu.expose();
                 }
             }
-            WindowEvent::ScaleFactorChanged { .. } => {
+            #[cfg(windows)]
+            WindowEvent::Resized(_) => log_window_geometry(self.window.as_ref(), "resized", None),
+            WindowEvent::ScaleFactorChanged {
+                #[cfg(windows)]
+                scale_factor,
+                ..
+            } => {
+                #[cfg(windows)]
+                log_window_geometry(self.window.as_ref(), "scale changed", Some(scale_factor));
                 if let Some(gpu) = &mut self.gpu {
                     gpu.expose();
                 }
@@ -5365,6 +5376,38 @@ fn log_without_console() {
         let handle = file.into_raw_handle();
         SetStdHandle(STD_ERROR_HANDLE, handle);
         SetStdHandle(STD_OUTPUT_HANDLE, handle);
+    }
+}
+
+/// One line per window resize or scale change, so a tester's `log.txt` shows how the window moved
+/// between monitors. A drag sends a resize per mouse move, so resize lines stop after 500 per
+/// session; scale changes are always written.
+#[cfg(windows)]
+fn log_window_geometry(window: Option<&Window>, event: &str, scale: Option<f64>) {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    const RESIZE_LINES_MAX: u32 = 500;
+    static RESIZE_LINES: AtomicU32 = AtomicU32::new(0);
+    let Some(w) = window else {
+        return;
+    };
+    let resize_line = scale
+        .is_none()
+        .then(|| RESIZE_LINES.fetch_add(1, Ordering::Relaxed) + 1);
+    if resize_line.is_some_and(|n| n > RESIZE_LINES_MAX) {
+        return;
+    }
+    let size = w.inner_size();
+    let pos = w
+        .outer_position()
+        .map_or_else(|_| "unknown".to_owned(), |p| format!("{},{}", p.x, p.y));
+    eprintln!(
+        "rpv: window {event}: scale={:.3} inner={}x{} outer_pos={pos}",
+        scale.unwrap_or_else(|| w.scale_factor()),
+        size.width,
+        size.height
+    );
+    if resize_line == Some(RESIZE_LINES_MAX) {
+        eprintln!("rpv: window: resize lines stop here ({RESIZE_LINES_MAX} per session)");
     }
 }
 
