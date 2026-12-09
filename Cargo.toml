@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+# Local copy of winit (see [patch.crates-io]).
+exclude = ["vendor"]
 
 [workspace.package]
 edition = "2024"
@@ -11,6 +13,10 @@ publish = false
 [workspace.dependencies]
 ash = { git = "https://github.com/ash-rs/ash", rev = "8844f6b4eefb16d08cd73c8f3d340e1ac12deb16", default-features = false, features = ["loaded", "debug", "std"] }
 winit = "0.30"
+
+[patch.crates-io]
+# Local copy of winit 0.30.13, so Windows window-management fixes can be applied.
+winit = { path = "vendor/winit-0.30.13" }
 
 [profile.release]
 debug = "line-tables-only"
