@@ -47,6 +47,21 @@ pub fn canonical(lang: &str) -> Cow<'_, str> {
     }
 }
 
+/// The canonical language of a track: its tag, or for an untagged one (`und`, empty or none) the
+/// language its title names ("Português"). A real tag wins over a title that says otherwise.
+pub fn track_language(stream: &StreamInfo) -> Option<String> {
+    let tag = stream.language.as_deref().map(str::trim).unwrap_or("");
+    if !is_undetermined(tag) {
+        return Some(canonical(tag).into_owned());
+    }
+    if !(tag.is_empty() || tag.eq_ignore_ascii_case("und")) {
+        // "zxx" (no speech) and "mul" (several) say what they are.
+        return None;
+    }
+    let title = stream.title.as_deref()?;
+    crate::ui::track_names::title_language(title).map(str::to_owned)
+}
+
 /// Picks the best stream of `kind` for `preferences`. For subtitles without audio context, full
 /// dialogue is preferred over forced tracks; pass the chosen audio language to [`choose_subtitle`]
 /// to prefer forced subtitles when audio already matches the subtitle language.
@@ -58,14 +73,8 @@ pub fn choose(streams: &[StreamInfo], kind: StreamKind, preferences: &[String]) 
         .iter()
         .filter(|s| s.kind == kind)
         .min_by_key(|s| {
-            let rank = s
-                .language
-                .as_deref()
-                .filter(|l| !is_undetermined(l))
-                .and_then(|l| {
-                    let lc = canonical(l);
-                    preferences.iter().position(|p| canonical(p) == lc)
-                })
+            let rank = track_language(s)
+                .and_then(|lc| preferences.iter().position(|p| canonical(p) == lc))
                 .unwrap_or(usize::MAX);
             (rank, !s.default, s.index)
         })
@@ -86,11 +95,7 @@ pub fn choose_subtitle(
         .iter()
         .filter(|s| s.kind == StreamKind::Subtitle)
         .min_by_key(|s| {
-            let sub_canon = s
-                .language
-                .as_deref()
-                .filter(|l| !is_undetermined(l))
-                .map(|l| canonical(l).into_owned());
+            let sub_canon = track_language(s);
             let rank = sub_canon
                 .as_deref()
                 .and_then(|sc| preferences.iter().position(|p| canonical(p) == sc))
@@ -190,5 +195,82 @@ mod tests {
         assert_eq!(choose(&tracks, StreamKind::Audio, &["zho".into()]), Some(2));
         assert_eq!(choose(&tracks, StreamKind::Audio, &["es".into()]), Some(3));
         assert_eq!(choose(&tracks, StreamKind::Audio, &["deu".into()]), Some(0));
+    }
+    fn titled(index: u32, kind: StreamKind, lang: Option<&str>, title: &str) -> StreamInfo {
+        StreamInfo {
+            language: lang.map(Into::into),
+            title: Some(title.into()),
+            ..track(index, kind, "und", false, false)
+        }
+    }
+    #[test]
+    fn an_untagged_track_takes_the_language_its_title_names() {
+        let por = ["por".to_owned(), "pt".to_owned()];
+        // Each spelling the title reader knows, on an "und", empty or missing tag.
+        for (tag, title) in [
+            (Some("und"), "Português"),
+            (Some("UND"), "Portuguese"),
+            (Some(""), "Portugues (Brasil)"),
+            (None, "[PT-BR] Legendas completas"),
+            (Some("und"), "Português Brasileiro SDH"),
+            (Some("und"), "Brazilian Portuguese - Full"),
+        ] {
+            let tracks = [
+                track(0, StreamKind::Subtitle, "eng", true, false),
+                titled(1, StreamKind::Subtitle, tag, title),
+            ];
+            assert_eq!(choose_subtitle(&tracks, &por, None), Some(1), "{title}");
+            let audio = [
+                track(0, StreamKind::Audio, "jpn", true, false),
+                titled(1, StreamKind::Audio, tag, title),
+            ];
+            assert_eq!(choose(&audio, StreamKind::Audio, &por), Some(1), "{title}");
+        }
+        // A real tag wins over a title that says otherwise.
+        let tracks = [
+            titled(0, StreamKind::Subtitle, Some("eng"), "Português"),
+            titled(1, StreamKind::Subtitle, Some("und"), "Português"),
+        ];
+        assert_eq!(choose_subtitle(&tracks, &por, None), Some(1));
+        assert_eq!(track_language(&tracks[0]).as_deref(), Some("eng"));
+        // "zxx" and "mul" say what they are; no clue at all ranks as before.
+        for (tag, title) in [
+            (Some("zxx"), "Português"),
+            (Some("mul"), "Português"),
+            (Some("und"), "Signs & Songs"),
+            (Some("und"), "Commentary"),
+            (Some("und"), "E-AC-3 5.1"),
+        ] {
+            assert_eq!(
+                track_language(&titled(0, StreamKind::Audio, tag, title)),
+                None,
+                "{tag:?} {title}"
+            );
+        }
+        let tracks = [
+            track(0, StreamKind::Subtitle, "und", false, false),
+            track(1, StreamKind::Subtitle, "und", true, false),
+        ];
+        assert_eq!(choose_subtitle(&tracks, &por, None), Some(1));
+        // The audio's language read from its title makes a forced subtitle of it win.
+        let tracks = [
+            titled(0, StreamKind::Audio, Some("und"), "Português"),
+            track(1, StreamKind::Subtitle, "por", false, false),
+            track(2, StreamKind::Subtitle, "por", false, true),
+        ];
+        let audio = track_language(&tracks[0]);
+        assert_eq!(choose_subtitle(&tracks, &por, audio.as_deref()), Some(2));
+        // Other languages and spellings: endonyms, region words aside, CJK names.
+        for (title, code) in [
+            ("Latin American Spanish", "spa"),
+            ("Español (Latinoamérica)", "spa"),
+            ("English SDH", "eng"),
+            ("日本語", "jpn"),
+            ("Japonês", "jpn"),
+            ("es-419", "spa"),
+        ] {
+            let t = titled(0, StreamKind::Subtitle, Some("und"), title);
+            assert_eq!(track_language(&t).as_deref(), Some(code), "{title}");
+        }
     }
 }

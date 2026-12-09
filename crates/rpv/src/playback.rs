@@ -396,7 +396,9 @@ impl Decoder {
         let subtitle_index = crate::tracks::choose_subtitle(
             demux.streams(),
             &prefs.subtitle,
-            audio_info.and_then(|s| s.language.as_deref()),
+            audio_info
+                .and_then(crate::tracks::track_language)
+                .as_deref(),
         );
         let audio_decoder = audio_info
             .map(|info| AudioDecoder::from_demux(info, demux.as_ref(), true))

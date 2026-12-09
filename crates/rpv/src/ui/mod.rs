@@ -11,7 +11,7 @@ pub mod layout;
 mod looks;
 mod panels;
 pub mod text;
-mod track_names;
+pub(crate) mod track_names;
 
 pub use data::{
     Chapter, ClockTime, Countdown, HomeView, LanguageChoice, LooksPage, NameEdit, NextUp, Notice,

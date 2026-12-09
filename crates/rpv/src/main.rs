@@ -2441,11 +2441,11 @@ impl App {
                     let audio_lang = p
                         .audio_index
                         .and_then(|i| p.demux.streams().iter().find(|s| s.index == i))
-                        .and_then(|s| s.language.as_deref());
+                        .and_then(rpv::tracks::track_language);
                     rpv::tracks::choose_subtitle(
                         p.demux.streams(),
                         &self.settings.sub_lang,
-                        audio_lang,
+                        audio_lang.as_deref(),
                     )
                 };
                 let Some(index) = index else {

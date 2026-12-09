@@ -527,6 +527,14 @@ pub fn language_words() -> &'static std::collections::HashSet<String> {
     })
 }
 
+/// The first code of the language whose name, in any interface language, is `word` (lowercase).
+pub fn language_named(word: &str) -> Option<&'static str> {
+    LANGUAGES
+        .iter()
+        .find(|(_, names)| names.iter().any(|n| n.to_lowercase() == word))
+        .map(|(codes, _)| codes[0])
+}
+
 /// The name of an ISO 639 language code in `lang`; `None` for "undetermined" and the like,
 /// and an unknown code as written.
 pub fn language_name(code: &str, lang: UiLang) -> Option<String> {
