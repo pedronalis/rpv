@@ -6,11 +6,15 @@ use std::{
     path::Path,
 };
 pub const MAX_ELEMENT: u64 = 64 * 1024 * 1024;
+const READ_AHEAD: usize = 256 * 1024;
 trait ReadSeek: Read + Seek + Send {}
 impl<T: Read + Seek + Send> ReadSeek for T {}
 pub struct Input {
     reader: Box<dyn ReadSeek>,
     pub len: u64,
+    buffered: bool,
+    buf_at: u64,
+    buf: Vec<u8>,
 }
 impl Input {
     pub fn open(path: &Path) -> Result<Self> {
@@ -19,6 +23,9 @@ impl Input {
         Ok(Self {
             reader: Box::new(file),
             len,
+            buffered: true,
+            buf_at: 0,
+            buf: Vec::new(),
         })
     }
     pub fn memory(data: Vec<u8>) -> Self {
@@ -26,11 +33,39 @@ impl Input {
         Self {
             reader: Box::new(Cursor::new(data)),
             len,
+            buffered: false,
+            buf_at: 0,
+            buf: Vec::new(),
         }
     }
     pub fn read(&mut self, at: u64, len: u64) -> Result<Vec<u8>> {
         if len > MAX_ELEMENT || at.checked_add(len).is_none_or(|end| end > self.len) {
             return Err(invalid("element exceeds input or allocation limit"));
+        }
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let end = at + len;
+        if self.buffered
+            && at >= self.buf_at
+            && end <= self.buf_at.saturating_add(self.buf.len() as u64)
+        {
+            let off = (at - self.buf_at) as usize;
+            return Ok(self.buf[off..off + len as usize].to_vec());
+        }
+        if self.buffered && len <= READ_AHEAD as u64 {
+            let avail = (self.len - at).min(READ_AHEAD as u64) as usize;
+            self.buf.resize(avail, 0);
+            if let Err(err) = self
+                .reader
+                .seek(SeekFrom::Start(at))
+                .and_then(|_| self.reader.read_exact(&mut self.buf))
+            {
+                self.buf.clear();
+                return Err(err.into());
+            }
+            self.buf_at = at;
+            return Ok(self.buf[..len as usize].to_vec());
         }
         let mut bytes = vec![0; len as usize];
         self.reader.seek(SeekFrom::Start(at))?;
@@ -158,5 +193,34 @@ mod tests {
             ((1u64 << 56) - 1, 8)
         );
         assert!(vint(&[0], &mut 0, false).is_err());
+    }
+
+    #[test]
+    fn buffered_file_input_matches_memory_across_hits_misses_and_large_reads() {
+        let len = READ_AHEAD * 2 + 1234;
+        let data: Vec<u8> = (0..len).map(|i| ((i * 31 + 17) & 0xff) as u8).collect();
+        let path = std::env::temp_dir().join(format!("rpv-input-buf-{}.bin", std::process::id()));
+        std::fs::write(&path, &data).unwrap();
+        let mut file_in = Input::open(&path).unwrap();
+        let mut mem_in = Input::memory(data);
+        for &(at, count) in &[
+            (0_u64, 0_u64),
+            (0, 12),
+            (12, 8),
+            (4096, 16),
+            (READ_AHEAD as u64 - 8, 24),
+            (READ_AHEAD as u64 + 100, 32),
+            (10, (READ_AHEAD + 512) as u64),
+            (64, 16),
+            ((len - 7) as u64, 7),
+        ] {
+            assert_eq!(
+                file_in.read(at, count).unwrap(),
+                mem_in.read(at, count).unwrap(),
+                "mismatch at ({at}, {count})"
+            );
+        }
+        assert!(file_in.read(len as u64, 1).is_err());
+        let _ = std::fs::remove_file(&path);
     }
 }

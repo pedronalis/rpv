@@ -496,8 +496,9 @@ impl Decoder {
                 .as_ref()
                 .is_none_or(|r| r.index() != index)
             {
-                self.subtitle_reader =
-                    Some(crate::subtitle_decode::SubtitleReader::open(path, index)?);
+                self.subtitle_reader = Some(crate::subtitle_decode::SubtitleReader::open_at(
+                    path, index, time,
+                )?);
             }
             match self
                 .subtitle_reader

@@ -347,6 +347,19 @@ fn parse_mp4_wvtt(data: &[u8]) -> Option<Option<Mp4WvttCue>> {
     Some(Some((merged, addition)))
 }
 
+/// How far before a seek/resume timestamp the native MKV subtitle reader starts scanning via Cues.
+/// Covers overlapping dialogue, signs, karaoke, and PGS/VobSub/DVBSub display sets without
+/// scanning gigabytes of earlier clusters from byte 0 on large files or spinning disks.
+const SUBTITLE_LOOKBACK_SECS: f64 = 20.0;
+
+fn secs_to_dur(secs: f64) -> std::time::Duration {
+    if !secs.is_finite() || secs <= 0.0 {
+        std::time::Duration::ZERO
+    } else {
+        std::time::Duration::from_secs_f64(secs.min(1e9))
+    }
+}
+
 /// Independent native subtitle stream. Only the media worker accesses its demux and decoder.
 /// Future encoded packets stay in the reader until due, never in the decoded bitmap budget.
 pub struct SubtitleReader {
@@ -358,9 +371,14 @@ pub struct SubtitleReader {
     failed: bool,
     /// The file's start time, as the player's main demuxer subtracts it.
     start: std::time::Duration,
+    /// Last playback timestamp covered by `read`, used to jump over large forward gaps via Cues.
+    last_time: f64,
 }
 impl SubtitleReader {
     pub fn open(path: &std::path::Path, index: u32) -> Result<Self> {
+        Self::open_at(path, index, 0.0)
+    }
+    pub fn open_at(path: &std::path::Path, index: u32, time: f64) -> Result<Self> {
         let mut source = rpv_mkv::MkvDemuxer::open(path)?;
         let info = source
             .streams()
@@ -372,7 +390,11 @@ impl SubtitleReader {
             .codec_id(index)
             .is_some_and(|id| id.starts_with("D_WEBVTT"));
         let start = source.start_time().unwrap_or_default();
-        source.subtitle_only(index, start)?;
+        let safe_time = if time.is_finite() { time.max(0.0) } else { 0.0 };
+        let from_secs = (safe_time - SUBTITLE_LOOKBACK_SECS).max(0.0);
+        let from = secs_to_dur(from_secs).saturating_add(start);
+        let through = secs_to_dur(safe_time + 0.2).saturating_add(start);
+        source.subtitle_only_from(index, from, through)?;
         Ok(Self {
             start,
             source,
@@ -381,6 +403,7 @@ impl SubtitleReader {
             pending: None,
             webm,
             failed: false,
+            last_time: from_secs,
         })
     }
     pub(crate) fn index(&self) -> u32 {
@@ -399,10 +422,19 @@ impl SubtitleReader {
     }
     fn read(&mut self, time: f64, cues: &mut Vec<Cue>) -> Result<bool> {
         let ahead = time + 0.2;
-        self.source.subtitle_until(
-            std::time::Duration::from_millis((ahead * 1000.0).ceil().max(0.0) as u64)
-                .saturating_add(self.start),
-        );
+        let through = std::time::Duration::from_millis((ahead * 1000.0).ceil().max(0.0) as u64)
+            .saturating_add(self.start);
+        if self.source.has_cues() && time > self.last_time + 2.0 * SUBTITLE_LOOKBACK_SECS {
+            let from_secs = (time - SUBTITLE_LOOKBACK_SECS).max(0.0);
+            let from = secs_to_dur(from_secs).saturating_add(self.start);
+            self.source
+                .subtitle_only_from(self.info.index, from, through)?;
+            self.decoder = SubtitleDecoder::new(&self.info);
+            self.pending = None;
+        } else {
+            self.source.subtitle_until(through);
+        }
+        self.last_time = time.max(self.last_time);
         let offset = crate::playback_source::start_ticks(self.start, self.info.time_base);
         let mut changed = false;
         loop {
@@ -700,5 +732,115 @@ mod replay_budget_tests {
         let p_scroll = crate::subtitle_vtt::project(&doc.cues[1], &doc.regions);
         assert!(!p_scroll.text.contains("\\pos("), "{}", p_scroll.text);
         assert!(p_scroll.text.contains("\\clip("), "{}", p_scroll.text);
+    }
+
+    #[test]
+    fn open_at_jumps_via_cues_and_recovers_overlapping_cue() {
+        let info = el(0x1549a966, &u(0x2ad7b1, 1_000_000));
+        let tracks = el(
+            0x1654ae6b,
+            &[
+                el(
+                    0xae,
+                    &[u(0xd7, 1), u(0x83, 1), el(0x86, b"V_MPEG4/ISO/AVC")].concat(),
+                ),
+                el(
+                    0xae,
+                    &[u(0xd7, 2), u(0x83, 17), el(0x86, b"S_TEXT/UTF8")].concat(),
+                ),
+            ]
+            .concat(),
+        );
+        let vid = |ts: i16| {
+            el(
+                0xa3,
+                &[&[0x81][..], &ts.to_be_bytes(), &[0x80], &[0u8; 64]].concat(),
+            )
+        };
+        let sub = |ts: i16, dur: u64, text: &[u8]| {
+            el(
+                0xa0,
+                &[
+                    el(
+                        0xa1,
+                        &[&[0x82][..], &ts.to_be_bytes(), &[0x80], text].concat(),
+                    ),
+                    u(0x9b, dur),
+                ]
+                .concat(),
+            )
+        };
+        let c0 = el(
+            0x1f43b675,
+            &[u(0xe7, 0), vid(0), sub(1000, 120_000, b"skipped-early")].concat(),
+        );
+        let c1 = el(
+            0x1f43b675,
+            &[u(0xe7, 60_000), vid(0), sub(5000, 25_000, b"active-at-85s")].concat(),
+        );
+        let c2 = el(
+            0x1f43b675,
+            &[u(0xe7, 120_000), vid(0), sub(0, 5000, b"future")].concat(),
+        );
+        let cue = |time: u64, pos: u64| {
+            el(
+                0xbb,
+                &[
+                    u(0xb3, time),
+                    el(0xb7, &[u(0xf7, 1), u(0xf1, pos)].concat()),
+                ]
+                .concat(),
+            )
+        };
+        let seek_head = |at: u64| {
+            el(
+                0x114d9b74,
+                &el(
+                    0x4dbb,
+                    &[el(0x53ab, &[0x1c, 0x53, 0xbb, 0x6b]), u(0x53ac, at)].concat(),
+                ),
+            )
+        };
+        let off0 = (seek_head(0).len() + info.len() + tracks.len()) as u64;
+        let off1 = off0 + c0.len() as u64;
+        let off2 = off1 + c1.len() as u64;
+        let cues_off = off2 + c2.len() as u64;
+        let cues = el(
+            0x1c53bb6b,
+            &[cue(0, off0), cue(60_000, off1), cue(120_000, off2)].concat(),
+        );
+        let head = el(
+            0x1a45dfa3,
+            &[
+                u(0x4286, 1),
+                el(0x4282, b"matroska"),
+                u(0x4287, 4),
+                u(0x4285, 2),
+            ]
+            .concat(),
+        );
+        let bytes = [
+            head,
+            el(
+                0x18538067,
+                &[seek_head(cues_off), info, tracks, c0, c1, c2, cues].concat(),
+            ),
+        ]
+        .concat();
+        let path = std::env::temp_dir().join(format!("rpv-sub-cues-{}.mkv", std::process::id()));
+        std::fs::write(&path, bytes).unwrap();
+        // `from = 85 - 20 = 65s`, so the last Cue <= 65s is cluster 1 at 60s (skipping cluster 0).
+        let mut reader = SubtitleReader::open_at(&path, 1, 85.0).unwrap();
+        let mut active = vec![];
+        reader.read_until(85.0, &mut active).unwrap();
+        assert!(
+            active.iter().any(|c| c.text == "active-at-85s"),
+            "missing overlapping cue at 85s: {active:?}"
+        );
+        assert!(
+            active.iter().all(|c| c.text != "skipped-early"),
+            "open_at scanned before lookback cue cluster: {active:?}"
+        );
+        let _ = std::fs::remove_file(path);
     }
 }

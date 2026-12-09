@@ -173,8 +173,22 @@ impl MkvDemuxer {
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self> {
         Self::parse(Input::memory(bytes))
     }
+    /// Whether this Matroska container has parsed seek `Cues`.
+    pub fn has_cues(&self) -> bool {
+        !self.cues.is_empty()
+    }
     /// Rewinds a subtitle-only scan; other blocks are skipped before reading their payloads.
     pub fn subtitle_only(&mut self, index: u32, through: Duration) -> Result<()> {
+        self.subtitle_only_from(index, Duration::ZERO, through)
+    }
+    /// Positions a subtitle-only scan near `from` (via Matroska Cues when present) and stops past
+    /// `through`; other blocks are skipped before reading their payloads.
+    pub fn subtitle_only_from(
+        &mut self,
+        index: u32,
+        from: Duration,
+        through: Duration,
+    ) -> Result<()> {
         let track = self
             .tracks
             .iter()
@@ -182,7 +196,21 @@ impl MkvDemuxer {
             .ok_or_else(|| invalid("subtitle scan stream index"))?;
         self.only_track = Some(track.number);
         self.subtitle_until(through);
-        self.top = self.first_cluster;
+        let from_ticks = (from.as_nanos() / self.scale as u128).min(i64::MAX as u128) as i64;
+        let cue_pos = if from_ticks > 0 {
+            self.cues
+                .iter()
+                .rev()
+                .find(|c| c.time <= from_ticks)
+                .map(|c| c.cluster_pos)
+        } else {
+            None
+        };
+        let start_pos = match cue_pos {
+            Some(pos) if self.is_cluster(pos) => pos,
+            _ => self.first_cluster,
+        };
+        self.top = start_pos;
         self.cluster = None;
         self.cursor = 0;
         self.pending.clear();

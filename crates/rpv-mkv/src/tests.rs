@@ -700,6 +700,78 @@ fn short_subtitle_replay_does_not_scan_the_rest_of_a_sparse_movie() {
 }
 
 #[test]
+fn subtitle_only_from_jumps_via_cues_without_scanning_earlier_clusters() {
+    let tracks = el(
+        TRACKS,
+        &[
+            track(1, 1, "V_MPEG4/ISO/AVC", &[]),
+            track(2, 17, "S_TEXT/UTF8", &[]),
+        ]
+        .concat(),
+    );
+    let clusters = [
+        cluster(
+            0,
+            &[block(1, 0, 0x80, &[1; 1024]), block(2, 500, 0x80, b"early")],
+        ),
+        cluster(
+            60_000,
+            &[
+                block(1, 0, 0x80, &[2; 1024]),
+                block(2, 5_000, 0x80, b"target"),
+            ],
+        ),
+        cluster(
+            120_000,
+            &[block(1, 0, 0x80, &[3; 1024]), block(2, 0, 0x80, b"late")],
+        ),
+    ];
+    let cue = |time: u64, track: u64, pos: u64| {
+        el(
+            0xbb,
+            &[
+                u(0xb3, time),
+                el(0xb7, &[u(0xf7, track), u(0xf1, pos)].concat()),
+            ]
+            .concat(),
+        )
+    };
+    let seek_head = |at: u64| {
+        el(
+            SEEK_HEAD,
+            &el(
+                0x4dbb,
+                &[el(0x53ab, &id_bytes(CUES)), u(0x53ac, at)].concat(),
+            ),
+        )
+    };
+    let mut at = (seek_head(0).len() + info().len() + tracks.len()) as u64;
+    let mut starts = vec![];
+    for c in &clusters {
+        starts.push(at);
+        at += c.len() as u64;
+    }
+    let cues = el(
+        CUES,
+        &[
+            cue(0, 1, starts[0]),
+            cue(60_000, 1, starts[1]),
+            cue(120_000, 1, starts[2]),
+        ]
+        .concat(),
+    );
+    let bytes = file(&[&[seek_head(at), info(), tracks][..], &clusters, &[cues]].concat());
+    let mut demux = MkvDemuxer::from_bytes(bytes).unwrap();
+    assert!(demux.has_cues());
+    demux
+        .subtitle_only_from(1, Duration::from_secs(60), Duration::from_secs(70))
+        .unwrap();
+    let p = demux.read_packet().unwrap().expect("expected target cue");
+    assert_eq!(p.data, b"target");
+    assert!(demux.read_packet().unwrap().is_none());
+}
+
+#[test]
 fn subtitle_replay_bound_includes_the_tracks_codec_delay() {
     let bytes = file(&[
         info(),
@@ -1353,6 +1425,7 @@ fn seek_uses_cue_relative_position_and_cue_block_number_within_cluster() {
     assert_eq!((first.pts, first.data.as_slice()), (Some(0), &b"k0"[..]));
 }
 
+#[allow(clippy::too_many_arguments)]
 fn make_linked_segment(
     uid: [u8; 16],
     prev: Option<[u8; 16]>,
