@@ -311,8 +311,15 @@ impl Gpu {
                 "a placa não tem dynamic rendering e synchronization2 do Vulkan 1.3".into(),
             );
         }
-        let video_requirements =
+        let mut video_requirements =
             rpv_vkvideo::probe(&entry, &instance, pdev).filter(|_| q12.timeline_semaphore != 0);
+        // Test hook: a card without the optical-flow accelerator (an RTX 2070 tester's case).
+        if std::env::var_os("RPV_TEST_NO_OPTICAL_FLOW").is_some()
+            && let Some(r) = video_requirements.as_mut()
+        {
+            r.optical_flow = None;
+            r.extensions.retain(|e| *e != ash::nv::optical_flow::NAME);
+        }
         let has_id2 = q_id2.present_id2 != 0;
         let has_wait2 = has_id2 && q_wait2.present_wait2 != 0;
         let has_timing =
@@ -320,11 +327,39 @@ impl Gpu {
         let has_absolute = has_timing && q_timing.present_at_absolute_time != 0;
 
         let mut controls = vk::PhysicalDeviceFloatControlsProperties::default();
-        let mut properties = vk::PhysicalDeviceProperties2::default().push(&mut controls);
+        let mut driver = vk::PhysicalDeviceDriverProperties::default();
+        let mut properties = vk::PhysicalDeviceProperties2::default()
+            .push(&mut controls)
+            .push(&mut driver);
         unsafe {
             instance.get_physical_device_properties2(pdev, &mut properties);
         }
         let device_props = properties.properties;
+        // The card in a tester's log: which one, which driver, and whether interpolation can run.
+        eprintln!(
+            "rpv: gpu: {} driver={} {} (0x{:x}) optical_flow={}",
+            device_props
+                .device_name_as_c_str()
+                .unwrap_or(c"?")
+                .to_string_lossy(),
+            driver
+                .driver_name_as_c_str()
+                .unwrap_or(c"?")
+                .to_string_lossy(),
+            driver
+                .driver_info_as_c_str()
+                .unwrap_or(c"?")
+                .to_string_lossy(),
+            device_props.driver_version,
+            if video_requirements
+                .as_ref()
+                .is_some_and(|r| r.optical_flow.is_some())
+            {
+                "yes"
+            } else {
+                "no"
+            },
+        );
         let api_version = device_props.api_version;
         // Enable optional quality/neural device features whenever the hardware supports them so
         // switching between Original and Restored/Redrawn never recreates the Vulkan device.
@@ -705,6 +740,13 @@ impl Gpu {
 
     pub fn video_context(&self) -> Option<&std::sync::Arc<rpv_vkvideo::DeviceContext>> {
         self.decode_context.as_ref()
+    }
+
+    /// The card decodes video but has no optical-flow accelerator: no interpolation mode can run.
+    pub fn no_optical_flow(&self) -> bool {
+        self.decode_context
+            .as_ref()
+            .is_some_and(|c| c.optical_flow.is_none())
     }
 
     fn default_linear_format(&self) -> vk::Format {

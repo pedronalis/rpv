@@ -1776,9 +1776,10 @@ impl App {
                 // The panel's path: the engine changes and the choice is written to `rpv.conf`.
                 self.change_setting(el, rpv::settings::Key::Interp, None);
                 let quality = self.gpu.as_ref().is_some_and(|g| g.image_quality_enabled());
+                let no_flow = self.gpu.as_ref().is_some_and(|g| g.no_optical_flow());
                 let mode = self.interp.mode;
                 Some(Notice::Interp(
-                    (quality || mode == Mode::Off).then_some(mode),
+                    (!no_flow && (quality || mode == Mode::Off)).then_some(mode),
                 ))
             }
             KeyAction::Mute => {
@@ -2566,6 +2567,13 @@ impl App {
                 ) else {
                     return;
                 };
+                // No interpolation mode runs on a card without optical flow: only "off" is taken.
+                if key == Key::Interp
+                    && index != 0
+                    && self.gpu.as_ref().is_some_and(|g| g.no_optical_flow())
+                {
+                    return;
+                }
                 self.settings.choose(key, index);
             }
         }
@@ -3269,7 +3277,9 @@ impl App {
                             .metadata;
                         // PQ or HLG.
                         let hdr = matches!(metadata.color.value.transfer, 16 | 18);
-                        let interp_available = self.interp.unavailable.is_none();
+                        // Without optical flow no mode runs: the engine is never built.
+                        let interp_available =
+                            self.interp.unavailable.is_none() && !gpu.no_optical_flow();
                         let (mode, rife2x) =
                             gpu.paired_mode(self.settings.interp, hdr, source, interp_available);
                         if (mode, rife2x) != (self.interp.mode, self.interp.rife2x) {
@@ -3394,6 +3404,7 @@ impl App {
                     let home_settings = (self.ui.panel == rpv::ui::Panel::Settings).then(|| {
                         rpv::ui::SettingsView {
                             full_refused: false,
+                            no_optical_flow: gpu.no_optical_flow(),
                             looks: rpv::sub_style::all(&self.sub_styles, self.settings.sub_size),
                             families: if self.ui.looks == rpv::ui::LooksPage::Fonts {
                                 self.font_families.clone().unwrap_or_default()
@@ -3491,6 +3502,7 @@ impl App {
                     let settings = (self.ui.panel == rpv::ui::Panel::Settings).then(|| {
                         rpv::ui::SettingsView {
                             full_refused: gpu.full_motion_refused(),
+                            no_optical_flow: gpu.no_optical_flow(),
                             looks: rpv::sub_style::all(&self.sub_styles, self.settings.sub_size),
                             families: if self.ui.looks == rpv::ui::LooksPage::Fonts {
                                 self.font_families.clone().unwrap_or_default()
@@ -3979,6 +3991,7 @@ impl App {
             let home_settings =
                 (self.ui.panel == rpv::ui::Panel::Settings).then(|| rpv::ui::SettingsView {
                     full_refused: false,
+                    no_optical_flow: gpu.no_optical_flow(),
                     looks: rpv::sub_style::all(&self.sub_styles, self.settings.sub_size),
                     families: if self.ui.looks == rpv::ui::LooksPage::Fonts {
                         self.font_families.clone().unwrap_or_default()
@@ -4620,13 +4633,21 @@ fn fill_stats(
     (interp, setting): (&rpv::interp::Interp, rpv::interp::Mode),
     gpu: &gpu::Gpu,
 ) {
-    let off = rpv::stats::interp_off(
-        setting,
-        gpu.quality_off(),
-        interp.unavailable,
-        gpu.interp_mode_off(),
-    );
-    let runs = gpu.image_quality_enabled() && interp.unavailable.is_none();
+    // A card without optical flow runs no mode, whatever the setting: that is the reason shown.
+    let no_flow = gpu.no_optical_flow();
+    let off = if no_flow {
+        Some(rpv::stats::InterpOff::Engine(
+            rpv::stats::EngineReason::NoOpticalFlow,
+        ))
+    } else {
+        rpv::stats::interp_off(
+            setting,
+            gpu.quality_off(),
+            interp.unavailable,
+            gpu.interp_mode_off(),
+        )
+    };
+    let runs = gpu.image_quality_enabled() && interp.unavailable.is_none() && !no_flow;
     stats.interp_setting = setting;
     stats.interp = if runs {
         interp.mode

@@ -239,6 +239,8 @@ pub struct SettingsView {
     pub values: crate::settings::Settings,
     /// The engine refuses complete motion for this file (a restoration network runs).
     pub full_refused: bool,
+    /// The card has no optical-flow accelerator: every interpolation mode is unavailable.
+    pub no_optical_flow: bool,
     /// Every subtitle look, the player's own first; the active one is `values.sub_style`.
     pub looks: Vec<crate::sub_style::SubStyle>,
     /// The system's font families for the font list: the episode's attached ones first.
@@ -295,6 +297,7 @@ impl SettingsView {
             subtitle: language_choices(&values.sub_lang, streams, StreamKind::Subtitle, lang),
             values: values.clone(),
             full_refused: false,
+            no_optical_flow: false,
             looks: Vec::new(),
             families: Vec::new(),
             can_copy: false,
@@ -1066,6 +1069,7 @@ pub fn pipeline(
         .map(|m| m.text(lang).to_owned())
     };
     let interp_on = stats.interp != Mode::Off && !stats.interp_preparing;
+    let no_flow = crate::stats::InterpOff::Engine(crate::stats::EngineReason::NoOpticalFlow);
     let interpolation = if interp_on {
         let stepped = match &stats.interp_off {
             Some(crate::stats::InterpOff::Full(why)) => Some(full_off_text(why, lang)),
@@ -1105,7 +1109,12 @@ pub fn pipeline(
         Stage {
             label: Msg::Interpolation.text(lang).into(),
             node: Node::Off,
-            value: mode_name(stats.interp_setting),
+            // A card without optical flow has no mode to name.
+            value: if stats.interp_off == Some(no_flow) {
+                Some(Msg::Unavailable.text(lang).into())
+            } else {
+                mode_name(stats.interp_setting)
+            },
             detail: None,
             cost: None,
             why: if stats.interp_preparing && stats.interp != Mode::Off {
@@ -1620,6 +1629,38 @@ mod tests {
 
     /// The three states of the v2 mock: all working at 1080p, the interpolation off beside the
     /// 2x network at 720p, and the 2x network fallen back to 1x.
+    #[test]
+    fn a_card_without_optical_flow_shows_interpolation_unavailable_with_its_reason() {
+        use crate::stats::{EngineReason, InterpOff};
+        let (facts, mut stats) = overlay_case(1);
+        stats.interp_setting = crate::interp::Mode::Camera;
+        stats.interp = crate::interp::Mode::Off;
+        stats.interp_off = Some(InterpOff::Engine(EngineReason::NoOpticalFlow));
+        let mut reasons = Vec::new();
+        for lang in UiLang::ALL {
+            let p = pipeline(&facts, &stats, false, lang);
+            let stage = &p.stages[2];
+            assert_eq!(stage.label, Msg::Interpolation.text(lang));
+            assert_eq!(stage.node, Node::Off);
+            assert_eq!(stage.value.as_deref(), Some(Msg::Unavailable.text(lang)));
+            assert_eq!(stage.why.as_deref(), Some(Msg::NoOpticalFlow.text(lang)));
+            reasons.push(Msg::NoOpticalFlow.text(lang));
+        }
+        assert_eq!(
+            reasons,
+            [
+                "placa sem fluxo óptico",
+                "no optical flow on this card",
+                "显卡不支持光流",
+                "GPU がオプティカルフロー非対応",
+            ]
+        );
+        // The interpolation the card can run names its mode, as before.
+        stats.interp_off = Some(InterpOff::Engine(EngineReason::Failed));
+        let p = pipeline(&facts, &stats, false, UiLang::Pt);
+        assert_eq!(p.stages[2].value.as_deref(), Some("Câmera"));
+    }
+
     fn overlay_case(state: u8) -> (MediaFacts, crate::stats::Stats) {
         use crate::{interp::Mode, neural::Net, neural::NetOff, stats::InterpOff};
         let (w, h, bits) = if state == 1 {
