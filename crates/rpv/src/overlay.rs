@@ -33,7 +33,8 @@ impl Placement {
 }
 
 pub struct TextRenderer {
-    catalog: rpv_text::catalog::Catalog,
+    catalog: Option<rpv_text::catalog::Catalog>,
+    attachments: Vec<(String, Vec<u8>)>,
     override_font: Option<std::path::PathBuf>,
     ui_fonts: Option<crate::ui::Fonts>,
     pub placement: Placement,
@@ -45,7 +46,8 @@ impl TextRenderer {
             .map(|a| (a.name.clone(), a.data.clone()))
             .collect();
         Self {
-            catalog: rpv_text::catalog::Catalog::discover(&attachments, override_font),
+            catalog: None,
+            attachments,
             override_font: override_font.map(Into::into),
             ui_fonts: None,
             placement: Placement::default(),
@@ -77,10 +79,16 @@ impl TextRenderer {
                         + (size * 1.4 * (lines - 1) as f32).ceil() as i32
                 }
             };
-            let (mut words, text_width) = self.catalog.pack(text, size, width, baseline(size))?;
+            let catalog = self.catalog.get_or_insert_with(|| {
+                rpv_text::catalog::Catalog::discover(
+                    &self.attachments,
+                    self.override_font.as_deref(),
+                )
+            });
+            let (mut words, text_width) = catalog.pack(text, size, width, baseline(size))?;
             if text_width > width.saturating_sub(24) {
                 let size = (size * width.saturating_sub(24) as f32 / text_width as f32).max(1.0);
-                words = self.catalog.pack(text, size, width, baseline(size))?.0;
+                words = catalog.pack(text, size, width, baseline(size))?.0;
             }
             Some(words)
         };

@@ -423,7 +423,27 @@ impl SubtitleReader {
         end_byte: u64,
         cues: &mut Vec<Cue>,
     ) -> Result<SubtitleRecovery> {
+        Self::recover_before_cancellable(path, index, time, end_byte, cues, None)
+    }
+    /// Same as [`Self::recover_before`], aborting immediately inside the demuxer when
+    /// `cancel`'s atomic epoch advances (player quit or newer seek command).
+    pub fn recover_before_cancellable(
+        path: &std::path::Path,
+        index: u32,
+        time: f64,
+        end_byte: u64,
+        cues: &mut Vec<Cue>,
+        cancel: Option<(std::sync::Arc<std::sync::atomic::AtomicU64>, u64)>,
+    ) -> Result<SubtitleRecovery> {
+        let is_cancelled = || {
+            cancel
+                .as_ref()
+                .is_some_and(|(c, epoch)| c.load(std::sync::atomic::Ordering::Acquire) != *epoch)
+        };
         let mut source = rpv_mkv::MkvDemuxer::open_subtitle_only(path)?;
+        if let Some((c, epoch)) = cancel.as_ref() {
+            source.set_cancel(c.clone(), *epoch);
+        }
         let info = source
             .streams()
             .iter()
@@ -432,7 +452,7 @@ impl SubtitleReader {
             .clone();
         let mut decoder = SubtitleDecoder::new(&info);
         let mut future = std::collections::VecDeque::new();
-        if end_byte <= source.first_cluster_pos() {
+        if end_byte <= source.first_cluster_pos() || is_cancelled() {
             return Ok(SubtitleRecovery {
                 decoder,
                 future,
@@ -450,7 +470,9 @@ impl SubtitleReader {
         let offset = crate::playback_source::start_ticks(start, info.time_base);
         let ahead = safe_time + 0.2;
         let mut changed = false;
-        while let Some(mut packet) = source.read_packet()? {
+        while !is_cancelled()
+            && let Some(mut packet) = source.read_packet()?
+        {
             packet.pts = packet.pts.map(|t| t.saturating_sub(offset));
             packet.dts = packet.dts.map(|t| t.saturating_sub(offset));
             let addition = source

@@ -29,15 +29,17 @@ enum Kind {
     Raw,
 }
 
-/// The first 4 KiB after any ID3v2 tags at the start of the file.
-fn after_id3(path: &Path) -> Result<Vec<u8>> {
+/// The first 4 KiB after any ID3v2 tags at the start of an already-opened file.
+fn after_id3_file(file: &mut std::fs::File, initial: &[u8]) -> Result<Vec<u8>> {
     use std::io::{Read, Seek, SeekFrom};
-    let mut file = std::fs::File::open(path)?;
-    let (mut at, mut bytes) = (0, Vec::new());
-    for _ in 0..16 {
+    let Some(mut at) = rpv_core::cover::id3v2_size(initial) else {
+        return Ok(initial.to_vec());
+    };
+    let mut bytes = Vec::new();
+    for _ in 0..15 {
         bytes.clear();
         file.seek(SeekFrom::Start(at as u64))?;
-        (&mut file).take(4096).read_to_end(&mut bytes)?;
+        file.take(4096).read_to_end(&mut bytes)?;
         match rpv_core::cover::id3v2_size(&bytes) {
             Some(size) => at += size,
             None => break,
@@ -48,10 +50,16 @@ fn after_id3(path: &Path) -> Result<Vec<u8>> {
 
 fn detect(path: &Path) -> Result<Option<Kind>> {
     use std::io::Read;
-    let mut header = [0; 512];
-    let length = std::fs::File::open(path)?.read(&mut header)?;
-    let header = &header[..length];
-    let audio = after_id3(path)?;
+    let mut file = std::fs::File::open(path)?;
+    let mut buf = [0u8; 4096];
+    let length = file.read(&mut buf)?;
+    let initial = &buf[..length];
+    let header = &initial[..length.min(512)];
+    let audio = if rpv_core::cover::id3v2_size(initial).is_some() {
+        after_id3_file(&mut file, initial)?
+    } else {
+        initial.to_vec()
+    };
     Ok(if audio.starts_with(b"fLaC") {
         Some(Kind::Flac)
     } else if header.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) {
@@ -270,6 +278,9 @@ impl Demuxer for Rebased {
     }
     fn stream_byte_position(&self) -> Option<u64> {
         self.inner.stream_byte_position()
+    }
+    fn default_frame_duration(&self, stream: u32) -> Option<Duration> {
+        self.inner.default_frame_duration(stream)
     }
 }
 

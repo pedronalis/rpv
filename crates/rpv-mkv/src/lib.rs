@@ -140,6 +140,7 @@ pub struct MkvDemuxer {
     only_track: Option<u64>,
     scan_until: Option<i64>,
     scan_until_byte: Option<u64>,
+    cancel: Option<(std::sync::Arc<std::sync::atomic::AtomicU64>, u64)>,
 }
 /// Reads an element header; a declared size running past `end` is clamped and reported as truncated.
 fn header(input: &mut Input, at: u64, end: u64) -> Result<(Element, bool)> {
@@ -273,6 +274,15 @@ impl MkvDemuxer {
         self.last_additions.clear();
         self.last_discard_ns = None;
         Ok(())
+    }
+    /// Aborts a long `only_track` scan cleanly when `cancel` advances past `epoch`.
+    pub fn set_cancel(&mut self, cancel: std::sync::Arc<std::sync::atomic::AtomicU64>, epoch: u64) {
+        self.cancel = Some((cancel, epoch));
+    }
+    fn is_cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(|(c, epoch)| c.load(std::sync::atomic::Ordering::Acquire) != *epoch)
     }
     /// Advances the time limit of a subtitle scan without losing its current position.
     pub fn subtitle_until(&mut self, through: Duration) {
@@ -500,6 +510,7 @@ impl MkvDemuxer {
             only_track: None,
             scan_until: None,
             scan_until_byte: None,
+            cancel: None,
         };
         let mut meta = Meta::default();
         // Read the metadata in front of the first cluster; the clusters themselves are never scanned here.
@@ -1632,6 +1643,12 @@ impl Demuxer for MkvDemuxer {
             .find(|t| t.info.index == stream)?
             .dolby_vision_profile
     }
+    fn default_frame_duration(&self, stream: u32) -> Option<Duration> {
+        self.tracks
+            .iter()
+            .find(|t| t.info.index == stream && t.default_ns > 0)
+            .map(|t| Duration::from_nanos(t.default_ns))
+    }
     fn audio_coding(&self, stream: u32) -> AudioCoding {
         self.tracks
             .iter()
@@ -1694,6 +1711,7 @@ impl Demuxer for MkvDemuxer {
             let Some(mut cluster) = self.cluster else {
                 if self.top >= self.segment_end
                     || self.scan_until_byte.is_some_and(|max| self.top >= max)
+                    || self.is_cancelled()
                 {
                     self.last_additions.clear();
                     self.last_discard_ns = None;
@@ -1719,7 +1737,7 @@ impl Demuxer for MkvDemuxer {
                 continue;
             }
             let at = self.cursor;
-            if self.scan_until_byte.is_some_and(|max| at >= max) {
+            if self.scan_until_byte.is_some_and(|max| at >= max) || self.is_cancelled() {
                 self.last_additions.clear();
                 self.last_discard_ns = None;
                 return Ok(None);

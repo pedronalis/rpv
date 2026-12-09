@@ -17,6 +17,7 @@ pub struct Metadata {
     streams: Vec<StreamInfo>,
     chapters: Vec<Chapter>,
     dolby_vision_profiles: Vec<(u32, u8)>,
+    default_frame_step_ns: Option<u64>,
 }
 impl Metadata {
     pub fn streams(&self) -> &[StreamInfo] {
@@ -33,6 +34,10 @@ impl Metadata {
             .iter()
             .find(|(idx, _)| *idx == stream)
             .map(|(_, profile)| *profile)
+    }
+    /// Nominal video frame step in nanoseconds from container metadata (`DefaultDuration`), if set.
+    pub fn default_frame_step_ns(&self) -> Option<u64> {
+        self.default_frame_step_ns
     }
 }
 
@@ -99,7 +104,10 @@ enum Command {
         time: f64,
         preview: bool,
     },
-    Restore(crate::controls::Position),
+    Restore {
+        position: crate::controls::Position,
+        preview: bool,
+    },
     /// The track and the instant it lands at, as the window read it.
     SelectAudio(u32, f64),
     SelectSubtitle(Option<u32>, f64),
@@ -146,6 +154,9 @@ struct Pump {
     frames: Option<mpsc::Receiver<ReadyFrame>>,
     thread: Option<thread::JoinHandle<()>>,
     rest: Arc<Rest>,
+    /// Bumped on every new command and on drop so long background I/O (pre-seek subtitle lookback)
+    /// aborts immediately instead of blocking quit or a newer seek.
+    cancel: Arc<std::sync::atomic::AtomicU64>,
     starved: std::cell::Cell<Option<std::time::Instant>>,
 }
 impl Pump {
@@ -163,6 +174,8 @@ impl Pump {
 }
 impl Drop for Pump {
     fn drop(&mut self) {
+        self.cancel
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
         self.commands.take();
         // Unblock a full output queue before joining; old image leases stay with the renderer.
         self.output.take();
@@ -250,6 +263,15 @@ impl Playback {
                             .map(|p| (s.index, p))
                     })
                     .collect(),
+                default_frame_step_ns: (media.video_index != u32::MAX)
+                    .then(|| {
+                        media
+                            .demux
+                            .default_frame_duration(media.video_index)
+                            .and_then(|d| u64::try_from(d.as_nanos()).ok())
+                            .filter(|&ns| ns > 0)
+                    })
+                    .flatten(),
             },
             audio: media.audio.control(),
             current: media.current.take(),
@@ -378,15 +400,28 @@ impl Playback {
         let generation = self.generation;
         let rest = Arc::<Rest>::default();
         let worker_rest = rest.clone();
+        let cancel = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let worker_cancel = cancel.clone();
         let worker = thread::Builder::new()
             .name("rpv-media".into())
-            .spawn(move || decode(media, generation, input, frames, output, worker_rest))?;
+            .spawn(move || {
+                decode(
+                    media,
+                    generation,
+                    input,
+                    frames,
+                    output,
+                    worker_rest,
+                    worker_cancel,
+                )
+            })?;
         self.worker = Some(Pump {
             commands: Some(commands),
             output: Some(replies),
             frames: Some(ready),
             thread: Some(worker),
             rest,
+            cancel,
             starved: Default::default(),
         });
         Ok(())
@@ -551,6 +586,9 @@ impl Playback {
         }
         let worker = self.worker.as_ref().ok_or_else(disconnected)?;
         worker
+            .cancel
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        worker
             .commands
             .as_ref()
             .unwrap()
@@ -641,6 +679,9 @@ impl Playback {
         self.audio.hold_for_seek();
         let worker = self.worker.as_ref().unwrap();
         worker
+            .cancel
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        worker
             .commands
             .as_ref()
             .unwrap()
@@ -663,7 +704,49 @@ impl Playback {
         self.jump.take()
     }
     pub fn restore(&mut self, saved: &crate::controls::Position) -> Result<()> {
-        self.command(Command::Restore(saved.clone()))
+        self.command(Command::Restore {
+            position: saved.clone(),
+            preview: false,
+        })
+    }
+    /// Restores saved tracks and seeks to `saved.seconds` asynchronously on the media worker,
+    /// mirroring `seek_async` + track selection. Without the read-ahead worker it waits, as `restore`.
+    pub fn restore_async(
+        &mut self,
+        saved: &crate::controls::Position,
+        preview: bool,
+    ) -> Result<()> {
+        let time = saved
+            .seconds
+            .max(0.0)
+            .min(self.duration.map_or(f64::MAX, |d| d.as_secs_f64()));
+        let audio = self
+            .demux
+            .streams
+            .iter()
+            .find(|s| s.index as i32 == saved.audio_idx && s.kind == StreamKind::Audio)
+            .map(|s| s.index);
+        let subtitle = self
+            .demux
+            .streams
+            .iter()
+            .find(|s| s.index as i32 == saved.sub_idx && s.kind == StreamKind::Subtitle)
+            .map(|s| s.index);
+        self.command_async(
+            Command::Restore {
+                position: saved.clone(),
+                preview,
+            },
+            time,
+        )?;
+        if let Some(index) = audio {
+            self.audio_index = Some(index);
+        }
+        self.subtitle_index = subtitle;
+        if self.seeking.is_some() {
+            self.cues.clear();
+        }
+        Ok(())
     }
     pub fn cycle_audio(&mut self) -> Result<()> {
         self.fresh_tracks()?;
@@ -942,7 +1025,7 @@ fn disconnected() -> Error {
 fn execute(media: &mut Decoder, command: Command) -> Result<()> {
     match command {
         Command::Seek { time, .. } => media.seek(time),
-        Command::Restore(position) => media.restore(&position),
+        Command::Restore { position, .. } => media.restore(&position),
         Command::SelectAudio(index, time) => {
             media.choose_audio(index)?;
             media.seek(time)
@@ -959,9 +1042,9 @@ fn execute(media: &mut Decoder, command: Command) -> Result<()> {
 fn begin(media: &mut Decoder, command: Command) -> Result<(f64, bool)> {
     let (time, preview) = match command {
         Command::Seek { time, preview } => (time, preview),
-        Command::Restore(position) => {
+        Command::Restore { position, preview } => {
             media.choose_saved_tracks(&position);
-            (position.seconds, false)
+            (position.seconds, preview)
         }
         Command::SelectAudio(index, time) => {
             media.choose_audio(index)?;
@@ -981,7 +1064,9 @@ fn decode(
     frames: mpsc::SyncSender<ReadyFrame>,
     output: mpsc::Sender<Output>,
     rest: Arc<Rest>,
+    cancel: Arc<std::sync::atomic::AtomicU64>,
 ) {
+    media.cancel = Some(cancel.clone());
     let mut ended = false;
     let mut backpressure = false;
     let mut cues_version = None;
@@ -1014,6 +1099,7 @@ fn decode(
                 );
             }
             generation = next;
+            media.cancel_epoch = cancel.load(std::sync::atomic::Ordering::Acquire);
             let received = std::time::Instant::now();
             ended = false;
             backpressure = false;
@@ -1059,6 +1145,7 @@ fn decode(
             }
             continue;
         }
+        media.cancel_epoch = cancel.load(std::sync::atomic::Ordering::Acquire);
         if let Err(error) = media.fill_one(ended || backpressure) {
             let _ = output.send(Output::Error(error));
             return;
@@ -1151,5 +1238,39 @@ mod scan_over_tests {
         playback.no_grain_scan();
         assert!(playback.scan_over());
         let _ = std::fs::remove_dir_all(cache);
+    }
+    #[test]
+    fn restore_async_lands_on_saved_position_and_tracks_without_blocking() {
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-data/matrix-h264-aac.mkv");
+        let mut playback = Playback::open(&path).unwrap();
+        playback.audio.pause(true);
+        playback.start_buffering().unwrap();
+        let saved = crate::controls::Position {
+            path: path.clone(),
+            seconds: 1.5,
+            audio_idx: playback.audio_index.map_or(-1, |i| i as i32),
+            sub_idx: -1,
+        };
+        playback.restore_async(&saved, true).unwrap();
+        assert!(playback.seeking().is_some());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut landed = false;
+        while Instant::now() < deadline {
+            playback.advance(1.5).unwrap();
+            if playback.take_jump() == Some(super::Jump::Landed) {
+                landed = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(landed, "restore_async did not land before deadline");
+        assert!(playback.seeking().is_none());
+        let frame = playback.current.as_ref().expect("landed frame missing");
+        let pts = crate::playback::seconds(frame.pts(), playback.time_base);
+        assert!(
+            (pts - 1.5).abs() < 0.25,
+            "expected landed frame near 1.5s, got {pts:.3}s"
+        );
     }
 }

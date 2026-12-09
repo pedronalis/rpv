@@ -85,10 +85,28 @@ fn too_coarse(time_base: rpv_core::Rational, step: f64) -> bool {
     crate::playback::seconds(1, time_base) > step / 16.0
 }
 
+/// True when `path` starts with the Matroska/WebM EBML header.
+pub(crate) fn is_mkv(path: &Path) -> bool {
+    let mut magic = [0u8; 4];
+    File::open(path)
+        .and_then(|mut f| f.read_exact(&mut magic))
+        .is_ok_and(|()| magic == [0x1a, 0x45, 0xdf, 0xa3])
+}
+
 /// The file's demuxer and its video stream (not an attached picture).
+/// For Matroska files this uses the lightweight open that skips font attachments, chapters and
+/// tail duration probes, avoiding tens of megabytes of extra disk I/O just to inspect packet timing.
 fn video(path: &Path) -> Result<(Box<dyn Demuxer>, StreamInfo), String> {
-    let source = crate::playback_source::open(path).map_err(|e| e.to_string())?;
-    let demux = crate::playback_source::rebase(source.demux);
+    let demux: Box<dyn Demuxer> = match is_mkv(path)
+        .then(|| rpv_mkv::MkvDemuxer::open_subtitle_only(path))
+        .transpose()
+    {
+        Ok(Some(mkv)) => crate::playback_source::rebase(Box::new(mkv)),
+        _ => {
+            let source = crate::playback_source::open(path).map_err(|e| e.to_string())?;
+            crate::playback_source::rebase(source.demux)
+        }
+    };
     let stream = demux
         .streams()
         .iter()

@@ -687,6 +687,15 @@ impl Demuxer for LinkedMkvDemuxer {
             .and_then(|local| seg.demux.dolby_vision_profile(local))
             .or_else(|| self.segments[0].demux.dolby_vision_profile(stream))
     }
+    fn default_frame_duration(&self, stream: u32) -> Option<Duration> {
+        let seg = &self.segments[self.active_segment_index()];
+        seg.canonical_to_local
+            .get(stream as usize)
+            .copied()
+            .flatten()
+            .and_then(|local| seg.demux.default_frame_duration(local))
+            .or_else(|| self.segments[0].demux.default_frame_duration(stream))
+    }
     fn audio_coding(&self, stream: u32) -> AudioCoding {
         let seg = &self.segments[self.active_segment_index()];
         seg.canonical_to_local

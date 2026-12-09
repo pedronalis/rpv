@@ -306,8 +306,17 @@ fn unchanged_five_thousand_cues_leave_four_frame_slots_available() {
     let (commands, input) = mpsc::channel();
     let (frames_tx, frames_rx) = mpsc::sync_channel(READY);
     let (output, replies) = mpsc::channel();
-    let worker =
-        thread::spawn(move || decode(media, 0, input, frames_tx, output, Default::default()));
+    let worker = thread::spawn(move || {
+        decode(
+            media,
+            0,
+            input,
+            frames_tx,
+            output,
+            Default::default(),
+            Default::default(),
+        )
+    });
     // Reaching the next read proves that all four initial frames fit without consuming the channel.
     let entered = entered_rx.recv_timeout(Duration::from_secs(5));
     let messages: Vec<_> = replies.try_iter().collect();
@@ -450,6 +459,7 @@ fn captions_advance_with_a_stalled_frame_queue(eof: bool) {
             frames_tx,
             output_tx,
             Default::default(),
+            Default::default(),
         )
     });
     let mut cue_slot: Option<CueSlot> = None;
@@ -519,6 +529,7 @@ fn unread_caption_notifications_do_not_keep_expired_bitmap_snapshots_alive() {
             command_rx,
             frame_tx,
             output_tx,
+            Default::default(),
             Default::default(),
         )
     });

@@ -229,6 +229,11 @@ pub trait Demuxer: Send {
     fn stream_byte_position(&self) -> Option<u64> {
         None
     }
+    /// Nominal picture duration declared by the container header (e.g. Matroska `DefaultDuration`),
+    /// avoiding a second file open just to inspect frame step.
+    fn default_frame_duration(&self, _stream: u32) -> Option<std::time::Duration> {
+        None
+    }
 }
 
 #[derive(Clone, Copy, Debug)]

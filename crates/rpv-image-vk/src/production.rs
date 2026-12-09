@@ -617,6 +617,9 @@ pub struct Pipeline {
     slot: usize,
     params_buffers: [usize; FRAME_SLOTS],
     upload_buffers: [usize; FRAME_SLOTS],
+    /// `(slot, byte_len)` of the most recent `Input::Cpu` upload so `Input::Retained` on the
+    /// alternate frame-in-flight slot copies the current picture instead of reading stale/zero bytes.
+    cpu_upload_slot: Option<(usize, usize)>,
     slot_initialized: [bool; FRAME_SLOTS],
     slot_sources: [Option<SourceViews>; FRAME_SLOTS],
     params_epoch: u64,
@@ -715,6 +718,7 @@ impl Pipeline {
             slot: 0,
             params_buffers: [0, 0],
             upload_buffers: [2, 2],
+            cpu_upload_slot: None,
             slot_initialized: [false; FRAME_SLOTS],
             slot_sources: [None; FRAME_SLOTS],
             params_epoch: 0,
@@ -1268,6 +1272,34 @@ impl Pipeline {
         }
         Ok(())
     }
+    fn copy_buffer_host(&self, src_idx: usize, dst_idx: usize, len: usize) -> Result<()> {
+        if src_idx == dst_idx || len == 0 {
+            return Ok(());
+        }
+        let src = &self.buffers[src_idx];
+        let dst = &self.buffers[dst_idx];
+        if len as u64 > src.size || len as u64 > dst.size {
+            return Err(Error::Invalid("production upload bound"));
+        }
+        if !src.mapped.is_null() && !dst.mapped.is_null() {
+            unsafe {
+                std::ptr::copy_nonoverlapping(src.mapped, dst.mapped, len);
+            }
+            return Ok(());
+        }
+        let d = self.owner.device();
+        let bytes = if !src.mapped.is_null() {
+            unsafe { std::slice::from_raw_parts(src.mapped, len) }.to_vec()
+        } else {
+            unsafe {
+                let p = d.map_memory(src.memory, 0, src.size, vk::MemoryMapFlags::empty())?;
+                let copy = std::slice::from_raw_parts(p.cast::<u8>(), len).to_vec();
+                d.unmap_memory(src.memory);
+                copy
+            }
+        };
+        self.write(dst_idx, &bytes)
+    }
     fn write_words(&self, index: usize, words: &[u32]) -> Result<()> {
         let bytes = unsafe {
             std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), std::mem::size_of_val(words))
@@ -1335,6 +1367,16 @@ impl Pipeline {
                 if self.source.is_none() && self.params[10] == 0 {
                     return Err(Error::Invalid("no retained production input"));
                 }
+                if self.params[10] != 0
+                    && let Some((src_slot, len)) = self.cpu_upload_slot
+                {
+                    let src_buf = self.upload_buffers[src_slot];
+                    let dst_buf = self.active_upload_buf();
+                    if src_buf != dst_buf && len > 0 {
+                        self.copy_buffer_host(src_buf, dst_buf, len)?;
+                        self.cpu_upload_slot = Some((self.slot, len));
+                    }
+                }
             }
             Input::Gpu(views) => {
                 if views.views.iter().any(|v| *v == vk::ImageView::null())
@@ -1347,6 +1389,7 @@ impl Pipeline {
                 }
                 self.params[10] = 0;
                 self.source = Some(views);
+                self.cpu_upload_slot = None;
             }
             Input::Cpu(bytes) => {
                 let words = self.cpu_upload_words(bytes.len() as u64)?;
@@ -1354,6 +1397,7 @@ impl Pipeline {
                 self.write(self.active_upload_buf(), bytes)?;
                 self.params[10] = 1;
                 self.source = None;
+                self.cpu_upload_slot = Some((self.slot, bytes.len()));
             }
         }
         self.prepare_compression(source_id, quantizer, delta_seconds);
@@ -3038,6 +3082,7 @@ mod tests {
             slot: 0,
             params_buffers: [0, 0],
             upload_buffers: [2, 2],
+            cpu_upload_slot: None,
             slot_initialized: [false; FRAME_SLOTS],
             slot_sources: [None; FRAME_SLOTS],
             params_epoch: 0,
@@ -4159,5 +4204,36 @@ mod tests {
                 "mode {mode} does not sample source views"
             );
         }
+    }
+
+    #[test]
+    fn retained_cpu_upload_syncs_across_frame_in_flight_slots() {
+        let (_, mut p) = fixture();
+        let mut slot0_mem = vec![0u8; 64];
+        let mut slot1_mem = vec![0u8; 64];
+        let make_buf = |ptr: *mut u8, size: u64| Buffer {
+            handle: vk::Buffer::null(),
+            memory: vk::DeviceMemory::null(),
+            owns_memory: false,
+            size,
+            memory_type: 0,
+            mapped: ptr,
+        };
+        p.buffers = vec![
+            make_buf(slot0_mem.as_mut_ptr(), 64),
+            make_buf(slot1_mem.as_mut_ptr(), 64),
+        ];
+        p.upload_buffers = [0, 1];
+        let payload: Vec<u8> = (0u8..48).map(|i| i.wrapping_add(128)).collect();
+        p.write(0, &payload).unwrap();
+        p.cpu_upload_slot = Some((0, payload.len()));
+        assert!(slot1_mem.iter().all(|&b| b == 0));
+
+        // Switching to slot 1 and syncing via copy_buffer_host copies slot 0's payload into slot 1.
+        p.slot = 1;
+        let (src_slot, len) = p.cpu_upload_slot.unwrap();
+        p.copy_buffer_host(p.upload_buffers[src_slot], p.active_upload_buf(), len)
+            .unwrap();
+        assert_eq!(&slot1_mem[..payload.len()], payload.as_slice());
     }
 }

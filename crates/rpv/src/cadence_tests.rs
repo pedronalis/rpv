@@ -493,3 +493,16 @@ fn a_time_base_too_coarse_for_the_new_step_is_outside_the_gate() {
     assert!(!too_coarse(base(30000, 1), step));
     assert!(!too_coarse(base(90000, 1), step));
 }
+
+#[test]
+fn nominal_step_and_duration_use_fast_mkv_open() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-data/matrix-h264-aac.mkv");
+    assert!(is_mkv(&path));
+    let step = nominal_step(&path).expect("matrix-h264-aac.mkv nominal step");
+    assert!(
+        step > 0.01 && step < 0.1,
+        "unexpected MKV frame step: {step}"
+    );
+    let dur = crate::playback::duration_of(&path).expect("matrix-h264-aac.mkv duration");
+    assert!(dur > 1.0, "unexpected MKV duration: {dur}");
+}

@@ -253,15 +253,17 @@ const PLAYABLE: &[&str] = &[
     "asf", "flv", "ogv", "mka", "mp3", "flac", "ogg", "oga", "opus", "m4a", "m4b", "aac", "wav",
     "ape", "wv", "tta", "dsf", "dff", "amr", "awb", "wma", "aif", "aiff", "ac3", "dts", "mp2",
 ];
-/// A media file by its extension; hidden names are not (`._01.mkv` is the Mac's resource
-/// fork beside `01.mkv` on a drive it once wrote).
-fn playable(path: &Path) -> bool {
+/// A media file by its extension alone (no `stat` syscall); hidden names are ignored
+/// (`._01.mkv` is the Mac's resource fork beside `01.mkv` on a drive it once wrote).
+fn playable_name(path: &Path) -> bool {
     path.file_name()
         .is_some_and(|n| !n.as_encoded_bytes().starts_with(b"."))
-        && path.is_file()
         && path
             .extension()
             .is_some_and(|e| PLAYABLE.contains(&e.to_string_lossy().to_ascii_lowercase().as_str()))
+}
+fn playable(path: &Path) -> bool {
+    playable_name(path) && path.is_file()
 }
 fn by_name(paths: &mut [PathBuf]) {
     paths.sort_by(|a, b| {
@@ -271,12 +273,22 @@ fn by_name(paths: &mut [PathBuf]) {
         )
     });
 }
-/// The playable files of `dir`, in episode order.
+/// The playable files of `dir`, in episode order. Uses directory entry `file_type()` (`d_type`)
+/// to avoid issuing a separate `statx` syscall per sibling file on slow/FUSE drives.
 fn playable_in(dir: &Path) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     for entry in fs::read_dir(dir)? {
-        let path = entry?.path();
-        if playable(&path) {
+        let entry = entry?;
+        let path = entry.path();
+        if !playable_name(&path) {
+            continue;
+        }
+        let is_file = match entry.file_type() {
+            Ok(ft) if ft.is_file() => true,
+            Ok(ft) if ft.is_dir() => false,
+            _ => path.is_file(),
+        };
+        if is_file {
             files.push(path);
         }
     }
@@ -367,6 +379,11 @@ pub fn recent(store: &Path, n: usize) -> Result<Vec<Position>> {
         .filter(|p| p.path.is_file())
         .take(n)
         .collect())
+}
+/// Fast variant of [`recent`] for interactive startup: reads only `posicoes.tsv` without
+/// calling `stat()` on media drives that may be sleeping or under heavy I/O.
+pub fn recent_unchecked(store: &Path, n: usize) -> Result<Vec<Position>> {
+    Ok(read_positions(store)?.into_iter().rev().take(n).collect())
 }
 pub fn save_position(store: &Path, position: &Position, duration: Option<f64>) -> Result<()> {
     let path = position

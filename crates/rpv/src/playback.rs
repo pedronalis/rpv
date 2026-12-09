@@ -100,7 +100,15 @@ impl Frame {
 }
 
 /// The length of the file at `path`, read from its container without decoding.
+/// For Matroska files starting at 0, uses the lightweight open that skips font attachments.
 pub fn duration_of(path: &Path) -> Option<f64> {
+    if crate::cadence::is_mkv(path)
+        && let Ok(mkv) = rpv_mkv::MkvDemuxer::open_subtitle_only(path)
+        && mkv.start_time().is_none()
+        && let Some(d) = mkv.duration()
+    {
+        return Some(d.as_secs_f64());
+    }
     let source = crate::playback_source::open(path).ok()?;
     crate::playback_source::rebase(source.demux)
         .duration()
@@ -342,6 +350,8 @@ pub(super) struct Decoder {
     subtitle_lookback_end: Option<u64>,
     subtitle_pending: VecDeque<(Packet, Option<Vec<u8>>)>,
     subtitle_demux_deferred: VecDeque<(Packet, Option<Vec<u8>>)>,
+    pub(super) cancel: Option<Arc<std::sync::atomic::AtomicU64>>,
+    pub(super) cancel_epoch: u64,
     demux_horizon: f64,
     demux_eof: bool,
     sidecar: Option<crate::subtitle::SidecarTrack>,
@@ -413,6 +423,8 @@ impl Decoder {
             subtitle_lookback_end: None,
             subtitle_pending: VecDeque::new(),
             subtitle_demux_deferred: VecDeque::new(),
+            cancel: None,
+            cancel_epoch: 0,
             demux_horizon: 0.0,
             demux_eof: false,
             sidecar,
@@ -527,12 +539,21 @@ impl Decoder {
             self.subtitle_demux_deferred.clear();
             return;
         };
-        match crate::subtitle_decode::SubtitleReader::recover_before(
+        let cancel = self.cancel.as_ref().map(|c| (c.clone(), self.cancel_epoch));
+        if cancel
+            .as_ref()
+            .is_some_and(|(c, epoch)| c.load(std::sync::atomic::Ordering::Acquire) != *epoch)
+        {
+            self.subtitle_demux_deferred.clear();
+            return;
+        }
+        match crate::subtitle_decode::SubtitleReader::recover_before_cancellable(
             path,
             index,
             time,
             end_byte,
             &mut self.subtitle_cues,
+            cancel,
         ) {
             Ok(rec) => {
                 self.subtitle_decoder = Some((index, rec.decoder));
@@ -649,7 +670,8 @@ impl Decoder {
                 .push_back(Frame::Cpu(self.still.as_ref().unwrap().frame()));
         }
         // Defer pre-seek subtitle lookback until the first preview picture is decoded so seek
-        // previews never stall behind disk scans of prior clusters.
+        // previews never stall behind disk scans of prior clusters; lookback still completes
+        // before landing (cancellably on quit or newer seek).
         if until.is_none() || self.current.is_some() {
             self.maybe_recover_subtitles(time);
         }
