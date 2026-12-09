@@ -35,6 +35,14 @@ struct State {
     generation: u64,
     /// Output callbacks so far, for the watchdog that notices a stream gone silent.
     fills: u64,
+    /// Output gain in steps of [`ramp_frames`]: it rises one step per frame of real sound after
+    /// silence and falls one per frame on pause or stop, so the sound never jumps mid-wave.
+    ramp: u32,
+}
+
+/// Frames the output gain takes to rise from silence to full or fall back: about 5 ms.
+fn ramp_frames(rate: u32) -> u32 {
+    (rate / 200).max(1)
 }
 pub struct Audio {
     state: Arc<Mutex<State>>,
@@ -63,6 +71,11 @@ const FIRST_CALLBACK_SPANS: u32 = 5;
 /// Release the PipeWire/ALSA output stream after staying paused this long so pause keeps zero
 /// audio callbacks and zero `POLLERR` retries while quick Space toggles stay instant.
 const PAUSE_RELEASE: Duration = Duration::from_secs(2);
+/// Whether a long pause releases the stream at all. Windows keeps it: reopening a WASAPI
+/// device on resume is a likely source of the click testers hear there.
+const RELEASE_WHEN_PAUSED: bool = !cfg!(windows);
+/// Longest a stopping output waits for its callback to fade the sound out.
+const STOP_FADE: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OutputAction {
@@ -79,7 +92,10 @@ fn pause_action(
 ) -> OutputAction {
     if paused {
         let since = *paused_since.get_or_insert(now);
-        if has_stream && now.saturating_duration_since(since) >= PAUSE_RELEASE {
+        if RELEASE_WHEN_PAUSED
+            && has_stream
+            && now.saturating_duration_since(since) >= PAUSE_RELEASE
+        {
             OutputAction::Release
         } else {
             OutputAction::Keep
@@ -206,6 +222,8 @@ fn reopen_stream(
             {
                 let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
                 adapt_queued_samples(&mut s, new_config.sample_rate, new_config.channels);
+                // A new stream starts from silence.
+                s.ramp = 0;
             }
             stream.play().map_err(|e| e.to_string())?;
             Ok((stream, new_config, new_format))
@@ -278,11 +296,15 @@ impl Output {
                             s = thread_wake.wait(s).unwrap_or_else(|e| e.into_inner());
                         }
                         if s.stopping {
-                            return;
+                            break;
                         }
                         let wait_for = if s.paused {
                             let since = *paused_since.get_or_insert_with(Instant::now);
-                            PAUSE_RELEASE.saturating_sub(since.elapsed()).min(STALLED)
+                            if RELEASE_WHEN_PAUSED {
+                                PAUSE_RELEASE.saturating_sub(since.elapsed()).min(STALLED)
+                            } else {
+                                STALLED
+                            }
                         } else if stream.is_some() {
                             paused_since = None;
                             STALLED
@@ -296,7 +318,7 @@ impl Output {
                             s = ns;
                         }
                         if s.stopping {
-                            return;
+                            break;
                         }
                         (s.paused, s.fills)
                     };
@@ -341,6 +363,17 @@ impl Output {
                         (seen, played, silent) = (fills(), false, 0);
                     }
                 }
+                // The callback ramps the sound down once it sees `stopping`; the stream goes after.
+                if stream.is_some() {
+                    let deadline = Instant::now() + STOP_FADE;
+                    let mut s = thread_state.lock().unwrap_or_else(|e| e.into_inner());
+                    while s.ramp > 0 && Instant::now() < deadline {
+                        s = thread_wake
+                            .wait_timeout(s, Duration::from_millis(5))
+                            .unwrap_or_else(|e| e.into_inner())
+                            .0;
+                    }
+                }
             })?;
         let (rate, channels) = opened.recv()??;
         let output = Self {
@@ -358,9 +391,9 @@ impl Drop for Output {
             s.stopping = true;
         }
         self.wake.notify_all();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        // Not joined: the thread waits for the fade-out before it drops the stream, and the
+        // caller is often the UI thread.
+        drop(self.thread.take());
     }
 }
 /// Builds a stream on the current default device without starting playback yet.
@@ -603,6 +636,7 @@ impl Audio {
                 eof: false,
                 generation: 0,
                 fills: 0,
+                ramp: 0,
             })),
             wake: Arc::new(Condvar::new()),
             _output: None,
@@ -878,15 +912,15 @@ fn fill<T: cpal::SizedSample + cpal::FromSample<f32>>(
 ) {
     s.fills += 1;
     s.latency = latency;
-    if s.paused || (s.eof && s.samples.is_empty()) {
-        for out in data {
-            *out = T::from_sample(0.0);
-        }
+    let ch = channels.max(1) as usize;
+    let steps = ramp_frames(rate);
+    s.ramp = s.ramp.min(steps);
+    if s.paused || s.stopping || (s.eof && s.samples.is_empty()) {
+        fade_out(data, s, ch, steps);
         return;
     }
     s.at_anchor = s.start + (s.played as f64 / f64::from(rate.max(1))) * s.speed;
     s.anchor = Instant::now();
-    let ch = channels.max(1) as usize;
     for frame in data.chunks_mut(ch) {
         let played = i64::try_from(s.played).unwrap_or(i64::MAX);
         while let Some(&(start, count)) = s.blocks.front() {
@@ -907,13 +941,20 @@ fn fill<T: cpal::SizedSample + cpal::FromSample<f32>>(
             }
         }
         let ready = s.blocks.front().is_some_and(|&(start, _)| start == played);
+        // Sound after silence rises from zero; the gain is exactly 1 once the ramp is done.
+        s.ramp = if ready { (s.ramp + 1).min(steps) } else { 0 };
+        let gain = s.ramp as f32 / steps as f32;
         for out in frame {
             let value = if ready {
                 s.samples.pop_front().unwrap_or(0.0)
             } else {
                 0.0
             };
-            *out = T::from_sample(if s.muted { 0.0 } else { value * s.volume });
+            *out = T::from_sample(if s.muted {
+                0.0
+            } else {
+                value * s.volume * gain
+            });
         }
         if ready {
             let block = s.blocks.front_mut().unwrap();
@@ -924,6 +965,53 @@ fn fill<T: cpal::SizedSample + cpal::FromSample<f32>>(
             }
         }
         s.played = s.played.saturating_add(1);
+    }
+}
+
+/// Plays the frames due next with a falling gain, then silence. The frames stay queued and
+/// `played` stays put, so a pause or stop moves neither the clock nor what resuming plays.
+fn fade_out<T: cpal::SizedSample + cpal::FromSample<f32>>(
+    data: &mut [T],
+    s: &mut State,
+    ch: usize,
+    steps: u32,
+) {
+    if s.ramp == 0 {
+        data.fill(T::from_sample(0.0));
+        return;
+    }
+    let played = i64::try_from(s.played).unwrap_or(i64::MAX);
+    // Walks the queue once: the block holding the current frame and its first sample's index.
+    let (mut block, mut offset) = (0usize, 0usize);
+    for (k, frame) in data.chunks_mut(ch).enumerate() {
+        s.ramp = s.ramp.saturating_sub(1);
+        let gain = s.ramp as f32 / steps as f32;
+        let at = played.saturating_add(k as i64);
+        while let Some(&(start, count)) = s.blocks.get(block) {
+            if at < start.saturating_add(count as i64) {
+                break;
+            }
+            offset = offset.saturating_add(count.saturating_mul(ch));
+            block += 1;
+        }
+        let first = match s.blocks.get(block) {
+            Some(&(start, _)) if at >= start => usize::try_from(at - start)
+                .ok()
+                .and_then(|f| f.checked_mul(ch))
+                .and_then(|i| i.checked_add(offset)),
+            _ => None,
+        };
+        for (c, out) in frame.iter_mut().enumerate() {
+            let value = first
+                .and_then(|i| s.samples.get(i + c))
+                .copied()
+                .unwrap_or(0.0);
+            *out = T::from_sample(if s.muted {
+                0.0
+            } else {
+                value * s.volume * gain
+            });
+        }
     }
 }
 
@@ -1024,6 +1112,10 @@ fn output_recovers_quickly_from_an_underrun() {
 mod resample_tests;
 
 #[cfg(test)]
+#[path = "audio_click_tests.rs"]
+mod click_tests;
+
+#[cfg(test)]
 #[path = "audio_episode_oracle.rs"]
 mod episode_oracle;
 
@@ -1053,7 +1145,8 @@ mod tests {
         s.blocks.push_back((0, 480));
         let mut out = [0f32; 960];
         fill(&mut out, &mut s, 48000, 2, 0.005);
-        assert_eq!(out[0], 0.25);
+        // Past the fade-in from silence.
+        assert_eq!(out[959], 0.25);
         assert_eq!(s.played, 480);
         s.at_anchor = 0.1;
         s.start = 0.1;
@@ -1162,7 +1255,9 @@ mod delayed_audio_test {
         assert!(first.iter().all(|&x| x == 0.0));
         let mut second = [0f32; 960];
         fill(&mut second, &mut s, 48000, 2, 0.0);
-        assert!(second.iter().all(|&x| x == 0.5));
+        // It rises from the silence, then plays at full level.
+        assert!(second[0] > 0.0 && second[0] < 0.01);
+        assert!(second[480..].iter().all(|&x| x == 0.5));
     }
 }
 
@@ -1220,7 +1315,11 @@ mod shared_reset_test {
         assert_eq!(pause_action(true, true, &mut since, t0), OutputAction::Keep);
         assert_eq!(
             pause_action(true, true, &mut since, t0 + PAUSE_RELEASE),
-            OutputAction::Release
+            if RELEASE_WHEN_PAUSED {
+                OutputAction::Release
+            } else {
+                OutputAction::Keep
+            }
         );
         assert_eq!(
             pause_action(
@@ -1265,7 +1364,9 @@ mod shared_reset_test {
         assert_eq!(s.played, 0);
         let mut out = [0.0f32; 960];
         fill(&mut out, &mut s, 48000, 2, 0.0);
-        assert!(out.iter().all(|&v| (v - 0.25).abs() < 1e-6));
+        // Sounding from the first frame, past the fade-in at the queued level.
+        assert!(out[0] > 0.0);
+        assert!(out[480..].iter().all(|&v| (v - 0.25).abs() < 1e-6));
     }
     #[test]
     fn adapt_queued_samples_resamples_and_remixes_on_device_change() {
@@ -1656,6 +1757,7 @@ impl AudioControl {
             s.at_anchor = clock;
             s.anchor = Instant::now();
             s.paused = true;
+            s.ramp = 0;
         }
         self.wake.notify_all();
     }
@@ -1694,6 +1796,8 @@ impl AudioControl {
             s.at_anchor = clock - shift;
             s.anchor = Instant::now();
             s.paused = false;
+            // The sound comes back from silence, so it rises again.
+            s.ramp = 0;
         }
         self.wake.notify_all();
     }
@@ -1727,5 +1831,6 @@ impl AudioControl {
         s.at_anchor = time;
         s.anchor = Instant::now();
         s.initialized = true;
+        s.ramp = 0;
     }
 }

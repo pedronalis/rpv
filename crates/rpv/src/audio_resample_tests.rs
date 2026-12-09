@@ -32,6 +32,8 @@ fn drain(audio: &Audio, frames: usize) -> Vec<f32> {
     let channels = audio.channels as usize;
     let mut state = audio.state.lock().unwrap();
     let mut output = vec![0f32; frames * channels];
+    // Already sounding: these tests compare samples, not the fade-in after silence.
+    state.ramp = u32::MAX;
     for chunk in output.chunks_mut(480 * channels) {
         fill(chunk, &mut state, audio.rate, audio.channels, 0.0);
     }
