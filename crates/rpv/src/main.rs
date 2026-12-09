@@ -5698,6 +5698,8 @@ fn main() -> ExitCode {
     app.pending_open = None;
     app.playback = None;
     app.gpu = None; // drain the GPU before the window goes away
+    // The sound fades out instead of being cut when the process ends.
+    rpv::audio::wait_for_stopped_outputs();
     let flushed = app.log.as_mut().map_or(Ok(()), |l| l.flush());
     if let Some(path) = app.relaunch_on_exit.take()
         && let Err(e) = rpv::update::relaunch_appimage(&path)

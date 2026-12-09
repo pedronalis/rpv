@@ -69,13 +69,12 @@ const STALLED: Duration = Duration::from_secs(1);
 /// A new stream gets this many [`STALLED`] spans for its first callback: a sink waking up is slow.
 const FIRST_CALLBACK_SPANS: u32 = 5;
 /// Release the PipeWire/ALSA output stream after staying paused this long so pause keeps zero
-/// audio callbacks and zero `POLLERR` retries while quick Space toggles stay instant.
-const PAUSE_RELEASE: Duration = Duration::from_secs(2);
-/// Whether a long pause releases the stream at all. Windows keeps it: reopening a WASAPI
-/// device on resume is a likely source of the click testers hear there.
-const RELEASE_WHEN_PAUSED: bool = !cfg!(windows);
-/// Longest a stopping output waits for its callback to fade the sound out.
-const STOP_FADE: Duration = Duration::from_millis(100);
+/// audio callbacks and zero `POLLERR` retries while quick Space toggles stay instant. Windows
+/// keeps it two minutes: reopening a WASAPI device is a likely source of the click testers hear
+/// on resume, but an open stream there also keeps the PC from sleeping.
+const PAUSE_RELEASE: Duration = Duration::from_secs(if cfg!(windows) { 120 } else { 2 });
+/// Longest a stopping output keeps its stream for the fade-out to reach the speaker.
+const STOP_LIMIT: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OutputAction {
@@ -92,10 +91,7 @@ fn pause_action(
 ) -> OutputAction {
     if paused {
         let since = *paused_since.get_or_insert(now);
-        if RELEASE_WHEN_PAUSED
-            && has_stream
-            && now.saturating_duration_since(since) >= PAUSE_RELEASE
-        {
+        if has_stream && now.saturating_duration_since(since) >= PAUSE_RELEASE {
             OutputAction::Release
         } else {
             OutputAction::Keep
@@ -300,11 +296,7 @@ impl Output {
                         }
                         let wait_for = if s.paused {
                             let since = *paused_since.get_or_insert_with(Instant::now);
-                            if RELEASE_WHEN_PAUSED {
-                                PAUSE_RELEASE.saturating_sub(since.elapsed()).min(STALLED)
-                            } else {
-                                STALLED
-                            }
+                            PAUSE_RELEASE.saturating_sub(since.elapsed()).min(STALLED)
                         } else if stream.is_some() {
                             paused_since = None;
                             STALLED
@@ -365,14 +357,7 @@ impl Output {
                 }
                 // The callback ramps the sound down once it sees `stopping`; the stream goes after.
                 if stream.is_some() {
-                    let deadline = Instant::now() + STOP_FADE;
-                    let mut s = thread_state.lock().unwrap_or_else(|e| e.into_inner());
-                    while s.ramp > 0 && Instant::now() < deadline {
-                        s = thread_wake
-                            .wait_timeout(s, Duration::from_millis(5))
-                            .unwrap_or_else(|e| e.into_inner())
-                            .0;
-                    }
+                    wait_for_fade(&thread_state, &thread_wake);
                 }
             })?;
         let (rate, channels) = opened.recv()??;
@@ -384,6 +369,48 @@ impl Output {
         Ok((output, rate, channels))
     }
 }
+/// Returns once the callback has faded the sound out and the device has played the fade: its
+/// buffer goes out when the next callback asks for more and reaches the speaker the device
+/// latency after that. Neither ALSA nor WASAPI drains a dropped stream, so dropping it sooner
+/// discards the fade. Never past [`STOP_LIMIT`], so a stalled callback cannot hold the thread.
+fn wait_for_fade(state: &Mutex<State>, wake: &Condvar) {
+    let deadline = Instant::now() + STOP_LIMIT;
+    let nap = |s, until: Instant| {
+        let left = until.saturating_duration_since(Instant::now());
+        wake.wait_timeout(s, left.min(Duration::from_millis(5)))
+            .unwrap_or_else(|e| e.into_inner())
+            .0
+    };
+    let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+    while s.ramp > 0 && Instant::now() < deadline {
+        s = nap(s, deadline);
+    }
+    let faded = s.fills;
+    while s.fills == faded && Instant::now() < deadline {
+        s = nap(s, deadline);
+    }
+    let heard = Instant::now()
+        .checked_add(Duration::from_secs_f64(s.latency.clamp(0.0, 1.0)))
+        .map_or(deadline, |at| at.min(deadline));
+    while Instant::now() < heard {
+        s = nap(s, heard);
+    }
+}
+
+/// Output threads still fading out after their [`Audio`] went, for the program's exit.
+static STOPPING: Mutex<Vec<std::thread::JoinHandle<()>>> = Mutex::new(Vec::new());
+
+/// Waits up to [`STOP_LIMIT`] for dropped outputs to finish their fade-out, so quitting does not
+/// cut the sound mid-fade. Only the program's exit calls this; closing a file never waits.
+pub fn wait_for_stopped_outputs() {
+    let deadline = Instant::now() + STOP_LIMIT;
+    let threads = std::mem::take(&mut *STOPPING.lock().unwrap_or_else(|e| e.into_inner()));
+    for thread in threads {
+        while !thread.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
 impl Drop for Output {
     fn drop(&mut self) {
         {
@@ -392,8 +419,12 @@ impl Drop for Output {
         }
         self.wake.notify_all();
         // Not joined: the thread waits for the fade-out before it drops the stream, and the
-        // caller is often the UI thread.
-        drop(self.thread.take());
+        // caller is often the UI thread. The program's exit waits for it.
+        if let Some(thread) = self.thread.take() {
+            let mut stopping = STOPPING.lock().unwrap_or_else(|e| e.into_inner());
+            stopping.retain(|t| !t.is_finished());
+            stopping.push(thread);
+        }
     }
 }
 /// Builds a stream on the current default device without starting playback yet.
@@ -1315,11 +1346,7 @@ mod shared_reset_test {
         assert_eq!(pause_action(true, true, &mut since, t0), OutputAction::Keep);
         assert_eq!(
             pause_action(true, true, &mut since, t0 + PAUSE_RELEASE),
-            if RELEASE_WHEN_PAUSED {
-                OutputAction::Release
-            } else {
-                OutputAction::Keep
-            }
+            OutputAction::Release
         );
         assert_eq!(
             pause_action(
@@ -1341,6 +1368,23 @@ mod shared_reset_test {
             OutputAction::Reopen
         );
         assert!(since.is_none());
+    }
+    #[test]
+    fn a_pause_releases_after_two_seconds_on_linux_and_two_minutes_on_windows() {
+        let limit = Duration::from_secs(if cfg!(windows) { 120 } else { 2 });
+        assert_eq!(PAUSE_RELEASE, limit);
+        let t0 = Instant::now();
+        let mut since = None;
+        assert_eq!(pause_action(true, true, &mut since, t0), OutputAction::Keep);
+        let just_before = t0 + limit - Duration::from_millis(1);
+        assert_eq!(
+            pause_action(true, true, &mut since, just_before),
+            OutputAction::Keep
+        );
+        assert_eq!(
+            pause_action(true, true, &mut since, t0 + limit),
+            OutputAction::Release
+        );
     }
     #[test]
     fn first_enqueue_zeroes_played_so_pre_start_ticks_do_not_shift_audio() {

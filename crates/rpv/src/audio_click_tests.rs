@@ -144,3 +144,65 @@ fn the_rise_ends_at_unity_gain_and_leaves_the_clock_alone() {
     assert_eq!(clocks(&ramped).0, 960);
     assert_eq!(ramped.clock(), paused);
 }
+
+/// Runs the stopping thread's wait for the fade on its own thread; yields when it let go.
+fn stop_wait(audio: &Audio) -> std::thread::JoinHandle<Instant> {
+    let (state, wake) = (audio.state.clone(), audio.wake.clone());
+    audio.state.lock().unwrap().stopping = true;
+    std::thread::spawn(move || {
+        wait_for_fade(&state, &wake);
+        Instant::now()
+    })
+}
+
+#[test]
+fn a_stopping_stream_outlives_its_fade_and_the_device_latency() {
+    let audio = playing();
+    play(&audio, 480);
+    let start = Instant::now();
+    let waited = stop_wait(&audio);
+    let latency = 0.030;
+    let mut out = vec![0f32; 480 * 2];
+    // Device callbacks every 10 ms, each 30 ms ahead of the speaker: the first one fades out.
+    while !waited.is_finished() && start.elapsed() < Duration::from_secs(1) {
+        fill(&mut out, &mut audio.state.lock().unwrap(), RATE, 2, latency);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let waited = waited.join().unwrap() - start;
+    eprintln!("stop with 30 ms latency: stream kept {waited:?}");
+    // The fade's buffer leaves the speaker one period after its callback plus the latency.
+    assert!(
+        waited >= Duration::from_millis(40),
+        "dropped after {waited:?}"
+    );
+    assert!(waited < STOP_LIMIT, "held {waited:?}");
+}
+
+#[test]
+fn a_stopping_stream_whose_callback_stopped_goes_at_the_limit() {
+    let audio = playing();
+    play(&audio, 480);
+    let start = Instant::now();
+    let waited = stop_wait(&audio).join().unwrap() - start;
+    eprintln!("stop with no callback: stream kept {waited:?}");
+    assert!(waited >= STOP_LIMIT && waited < STOP_LIMIT + Duration::from_millis(50));
+}
+
+#[test]
+fn quitting_waits_for_fading_outputs_but_never_past_the_limit() {
+    let push = |work: Duration| {
+        let thread = std::thread::spawn(move || std::thread::sleep(work));
+        STOPPING.lock().unwrap().push(thread);
+    };
+    push(Duration::from_millis(30));
+    let start = Instant::now();
+    wait_for_stopped_outputs();
+    let quick = start.elapsed();
+    push(Duration::from_secs(2));
+    let start = Instant::now();
+    wait_for_stopped_outputs();
+    let stuck = start.elapsed();
+    eprintln!("quit: waited {quick:?} for a fading output, {stuck:?} for a stuck one");
+    assert!(quick >= Duration::from_millis(25) && quick < STOP_LIMIT);
+    assert!(stuck >= STOP_LIMIT && stuck < STOP_LIMIT + Duration::from_millis(50));
+}
