@@ -478,14 +478,15 @@ impl Interp {
         self.reset();
         Ok(())
     }
-    /// [`Interp::collect`] for a picture that needs the engine now; a failure turns it off.
-    fn collect_now(&mut self) -> Option<()> {
-        if let Err(e) = self.collect(true) {
+    /// Non-blocking [`Interp::collect`]: collects a finished background build without stalling
+    /// the UI thread while shaders compile, and turns interpolation off on failure.
+    fn collect_ready(&mut self) -> Option<()> {
+        if let Err(e) = self.collect(false) {
             eprintln!("rpv: interpolação desligada: {e}");
             self.unavailable = Some(crate::stats::EngineReason::classify(&e.to_string()));
             return None;
         }
-        Some(())
+        self.motion.is_some().then_some(())
     }
 
     /// The motion engine, for the copy of RIFE's output into one of its pool frames.
@@ -865,12 +866,13 @@ impl Interp {
     }
 
     /// The player's own picture when it was decoded on the processor: its device copy (uploaded
-    /// once), so the image graph keeps one input layout; switching rebuilds it (about 3 s).
+    /// once), so the image graph keeps one input layout once the motion engine is ready. Never
+    /// blocks the UI thread while `Motion::new` compiles shaders in the background.
     fn own(&mut self, media: &Playback) -> Option<GpuFrame> {
         let Some(Frame::Cpu(current)) = &media.current else {
             return None;
         };
-        self.collect_now()?;
+        self.collect_ready()?;
         let motion = self.motion.as_mut()?;
         copy_of(&mut self.copies, current.identity(), || {
             motion.upload(current)
@@ -879,12 +881,12 @@ impl Interp {
     }
     /// The device frame a "rife2x" run reads for `frame`: a decoded one as it is, a processor one
     /// as its device copy, uploaded now only if neither the analysis nor the screen asked first.
-    /// `None` when that upload fails or the engine is not built for the frame's size.
+    /// `None` when that upload fails or the engine is not built for the frame's size yet.
     pub fn device_frame(&mut self, frame: &Frame) -> Option<GpuFrame> {
         match frame {
             Frame::Gpu(g) => Some(g.clone()),
             Frame::Cpu(c) => {
-                self.collect_now()?;
+                self.collect_ready()?;
                 let motion = self
                     .motion
                     .as_mut()

@@ -344,12 +344,14 @@ pub struct OverlayThread {
 }
 impl OverlayThread {
     pub fn new(attachments: &[Attachment], font: Option<&std::path::Path>) -> Self {
-        let mut renderer = TextRenderer::new(attachments, font);
+        let owned_attachments = attachments.to_vec();
+        let owned_font = font.map(std::path::Path::to_path_buf);
         let (jobs, input) = mpsc::sync_channel::<Job>(1);
         let (output, replies) = mpsc::channel();
         let times = Arc::new(PackTimes::default());
         let worker_times = times.clone();
         let thread = thread::spawn(move || {
+            let mut renderer = TextRenderer::new(&owned_attachments, owned_font.as_deref());
             while let Ok(job) = input.recv() {
                 renderer.placement = job.placement;
                 let started = std::time::Instant::now();

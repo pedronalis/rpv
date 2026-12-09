@@ -6,7 +6,10 @@ use std::{
     path::Path,
 };
 pub const MAX_ELEMENT: u64 = 64 * 1024 * 1024;
-const READ_AHEAD: usize = 256 * 1024;
+/// Initial read-ahead for random seeks / header probes, doubling up to `READ_AHEAD_MAX` on
+/// sequential forward streaming to amortize spinning-HDD and FUSE/NTFS read latency.
+const READ_AHEAD_MIN: usize = 64 * 1024;
+const READ_AHEAD_MAX: usize = 2 * 1024 * 1024;
 trait ReadSeek: Read + Seek + Send {}
 impl<T: Read + Seek + Send> ReadSeek for T {}
 pub struct Input {
@@ -15,6 +18,7 @@ pub struct Input {
     buffered: bool,
     buf_at: u64,
     buf: Vec<u8>,
+    window: usize,
 }
 impl Input {
     pub fn open(path: &Path) -> Result<Self> {
@@ -26,6 +30,7 @@ impl Input {
             buffered: true,
             buf_at: 0,
             buf: Vec::new(),
+            window: READ_AHEAD_MIN,
         })
     }
     pub fn memory(data: Vec<u8>) -> Self {
@@ -36,6 +41,7 @@ impl Input {
             buffered: false,
             buf_at: 0,
             buf: Vec::new(),
+            window: READ_AHEAD_MIN,
         }
     }
     pub fn read(&mut self, at: u64, len: u64) -> Result<Vec<u8>> {
@@ -46,15 +52,25 @@ impl Input {
             return Ok(Vec::new());
         }
         let end = at + len;
-        if self.buffered
-            && at >= self.buf_at
-            && end <= self.buf_at.saturating_add(self.buf.len() as u64)
-        {
+        let buf_end = self.buf_at.saturating_add(self.buf.len() as u64);
+        if self.buffered && at >= self.buf_at && end <= buf_end {
             let off = (at - self.buf_at) as usize;
             return Ok(self.buf[off..off + len as usize].to_vec());
         }
-        if self.buffered && len <= READ_AHEAD as u64 {
-            let avail = (self.len - at).min(READ_AHEAD as u64) as usize;
+        if self.buffered && len <= READ_AHEAD_MAX as u64 {
+            // Sequential forward progress (overlapping tail or advancing within 64 KiB past
+            // the previous window) doubles the read-ahead up to 2 MiB; random seeks reset to
+            // 64 KiB so metadata/Cues probes never over-read.
+            let sequential = !self.buf.is_empty()
+                && at >= self.buf_at
+                && at <= buf_end.saturating_add(READ_AHEAD_MIN as u64);
+            self.window = if sequential {
+                (self.window.saturating_mul(2)).min(READ_AHEAD_MAX)
+            } else {
+                READ_AHEAD_MIN
+            };
+            let want = self.window.max(len as usize).min(READ_AHEAD_MAX);
+            let avail = (self.len - at).min(want as u64) as usize;
             self.buf.resize(avail, 0);
             if let Err(err) = self
                 .reader
@@ -197,20 +213,30 @@ mod tests {
 
     #[test]
     fn buffered_file_input_matches_memory_across_hits_misses_and_large_reads() {
-        let len = READ_AHEAD * 2 + 1234;
+        let len = READ_AHEAD_MAX + 128 * 1024;
         let data: Vec<u8> = (0..len).map(|i| ((i * 31 + 17) & 0xff) as u8).collect();
         let path = std::env::temp_dir().join(format!("rpv-input-buf-{}.bin", std::process::id()));
         std::fs::write(&path, &data).unwrap();
         let mut file_in = Input::open(&path).unwrap();
         let mut mem_in = Input::memory(data);
+        // Sequential misses grow the read-ahead window up to READ_AHEAD_MAX; random seeks reset.
+        let mut seq_at = 0_u64;
+        while seq_at < (READ_AHEAD_MIN * 8) as u64 {
+            assert_eq!(
+                file_in.read(seq_at, 32).unwrap(),
+                mem_in.read(seq_at, 32).unwrap()
+            );
+            seq_at += READ_AHEAD_MIN as u64;
+        }
+        assert!(file_in.window > READ_AHEAD_MIN);
         for &(at, count) in &[
             (0_u64, 0_u64),
             (0, 12),
             (12, 8),
             (4096, 16),
-            (READ_AHEAD as u64 - 8, 24),
-            (READ_AHEAD as u64 + 100, 32),
-            (10, (READ_AHEAD + 512) as u64),
+            (READ_AHEAD_MIN as u64 - 8, 24),
+            (READ_AHEAD_MIN as u64 + 100, 32),
+            (10, (READ_AHEAD_MAX + 512) as u64),
             (64, 16),
             ((len - 7) as u64, 7),
         ] {
@@ -220,6 +246,7 @@ mod tests {
                 "mismatch at ({at}, {count})"
             );
         }
+        assert_eq!(file_in.window, READ_AHEAD_MIN);
         assert!(file_in.read(len as u64, 1).is_err());
         let _ = std::fs::remove_file(&path);
     }

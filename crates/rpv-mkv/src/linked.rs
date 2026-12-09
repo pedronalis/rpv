@@ -707,6 +707,24 @@ impl Demuxer for LinkedMkvDemuxer {
     fn packet_discard_padding(&self) -> Option<u64> {
         self.last_discard_ns
     }
+    fn packet_block_addition(&self, id: u64) -> Option<&[u8]> {
+        self.last_additions
+            .iter()
+            .find(|a| a.id == id)
+            .map(|a| a.data.as_slice())
+    }
+    fn is_webm_subtitle(&self, stream: u32) -> bool {
+        let seg = &self.segments[self.active_segment_index()];
+        seg.canonical_to_local
+            .get(stream as usize)
+            .copied()
+            .flatten()
+            .map(|local| seg.demux.is_webm_subtitle(local))
+            .unwrap_or_else(|| self.segments[0].demux.is_webm_subtitle(stream))
+    }
+    fn stream_byte_position(&self) -> Option<u64> {
+        (!self.linked).then(|| self.segments[0].demux.byte_position())
+    }
 
     fn read_packet(&mut self) -> Result<Option<Packet>> {
         if !self.linked {

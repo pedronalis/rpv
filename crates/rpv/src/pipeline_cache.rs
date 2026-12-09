@@ -233,6 +233,21 @@ pub fn create(
     (cache, key)
 }
 
+/// Writes `bytes` for `key` unless a larger valid cache already exists for the exact same key.
+/// NVIDIA's driver can return a smaller cache blob when a short session touched fewer pipelines
+/// than were previously warmed on disk.
+pub fn save_preserving_larger(path: &Path, key: CacheKey, bytes: &[u8]) -> std::io::Result<bool> {
+    if bytes.is_empty() {
+        return Ok(false);
+    }
+    let existing_len = load_bytes(path, key).len();
+    if bytes.len() < existing_len {
+        return Ok(false);
+    }
+    save_bytes(path, key, bytes)?;
+    Ok(true)
+}
+
 /// Reads the current driver cache bytes under a read lock and writes them atomically to `path`.
 pub fn save(
     device: &ash::Device,
@@ -249,7 +264,7 @@ pub fn save(
         unsafe { device.get_pipeline_cache_data(handle) }
     };
     if let Ok(bytes) = data
-        && let Err(e) = save_bytes(path, key, &bytes)
+        && let Err(e) = save_preserving_larger(path, key, &bytes)
     {
         eprintln!("rpv: pipeline cache save failed ({}): {e}", path.display());
     }
@@ -358,6 +373,35 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         fs::write(&path, b"not a valid cache").unwrap();
         assert!(load_bytes(&path, key).is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_preserving_larger_does_not_shrink_same_key_cache() {
+        let path = temp_path("no-shrink");
+        let dir = path.parent().unwrap().to_path_buf();
+        let key = sample_key();
+        let large = vec![0x11; 8192];
+        let small = vec![0x22; 2048];
+        let larger = vec![0x33; 12288];
+
+        assert!(save_preserving_larger(&path, key, &large).unwrap());
+        assert_eq!(load_bytes(&path, key), large);
+
+        // Smaller blob for the same driver/device key is ignored to preserve warmed pipelines.
+        assert!(!save_preserving_larger(&path, key, &small).unwrap());
+        assert_eq!(load_bytes(&path, key), large);
+
+        // Larger blob for the same key updates the cache.
+        assert!(save_preserving_larger(&path, key, &larger).unwrap());
+        assert_eq!(load_bytes(&path, key), larger);
+
+        // Different driver key replaces the stale cache even when smaller.
+        let mut new_driver = key;
+        new_driver.driver_version += 1;
+        assert!(save_preserving_larger(&path, new_driver, &small).unwrap());
+        assert_eq!(load_bytes(&path, new_driver), small);
 
         let _ = fs::remove_dir_all(&dir);
     }

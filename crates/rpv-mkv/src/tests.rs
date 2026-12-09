@@ -808,6 +808,73 @@ fn subtitle_scan_can_resume_after_its_temporary_time_limit() {
 }
 
 #[test]
+fn subtitle_only_until_byte_stops_strictly_before_main_demux_position_and_skips_attachments() {
+    let info = info();
+    let tracks = el(
+        TRACKS,
+        &[
+            track(1, 1, "V_MPEG4/ISO/AVC", &[]),
+            track(2, 17, "S_TEXT/UTF8", &[]),
+        ]
+        .concat(),
+    );
+    let attach = el(
+        ATTACHMENTS,
+        &el(
+            0x61a7,
+            &[
+                el(0x466e, b"font.ttf"),
+                el(0x4660, b"font/ttf"),
+                el(0x465c, &[0xaa; 256]),
+            ]
+            .concat(),
+        ),
+    );
+    let c0 = cluster(0, &[block(1, 0, 0x80, b"v0"), block(2, 0, 0x80, b"sub-0")]);
+    let c1 = cluster(
+        20_000,
+        &[block(1, 0, 0x80, b"v1"), block(2, 0, 0x80, b"sub-20")],
+    );
+    let c2 = cluster(
+        40_000,
+        &[block(1, 0, 0x80, b"v2"), block(2, 0, 0x80, b"sub-40")],
+    );
+    let bytes = file(&[info, tracks, attach, c0, c1, c2]);
+    let path = std::env::temp_dir().join(format!("rpv-mkv-sub-byte-{}.mkv", std::process::id()));
+    std::fs::write(&path, &bytes).unwrap();
+
+    let mut main = MkvDemuxer::open(&path).unwrap();
+    assert_eq!(main.attachments().len(), 1);
+    main.seek(Duration::from_secs(40), SeekMode::Keyframe)
+        .unwrap();
+    let boundary = main.byte_position();
+    assert!(boundary > main.first_cluster_pos());
+
+    let mut sub = MkvDemuxer::open_subtitle_only(&path).unwrap();
+    assert!(
+        sub.attachments().is_empty(),
+        "open_subtitle_only must skip attachment payloads"
+    );
+    sub.subtitle_only_until_byte(1, Duration::ZERO, boundary)
+        .unwrap();
+    let mut pre = vec![];
+    while let Some(pkt) = sub.read_packet().unwrap() {
+        pre.push(pkt.data);
+    }
+    assert_eq!(pre, vec![b"sub-0".to_vec(), b"sub-20".to_vec()]);
+
+    // Main demuxer owns everything from `boundary` onward with no overlap or gap.
+    let mut post = vec![];
+    while let Some(pkt) = main.read_packet().unwrap() {
+        if pkt.stream == 1 {
+            post.push(pkt.data);
+        }
+    }
+    assert_eq!(post, vec![b"sub-40".to_vec()]);
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
 fn wavpack_frames_regain_their_block_headers() {
     use codec::resolve;
     assert_eq!(

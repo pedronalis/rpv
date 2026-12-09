@@ -767,7 +767,7 @@ impl Motion {
             ];
             let synth_canvas_spv =
                 include_bytes!(concat!(env!("OUT_DIR"), "/motion-synth_canvas.spv")).as_slice();
-            for (i, (bytes, name, patch_fp16)) in pipelines_src
+            let jobs: Vec<(&[u8], &std::ffi::CStr, bool)> = pipelines_src
                 .iter()
                 .map(|(b, n)| (*b, *n, false))
                 .chain([
@@ -791,60 +791,95 @@ impl Motion {
                         false,
                     ),
                 ])
-                .enumerate()
-            {
-                let mut words: Vec<_> = bytes
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|x| u32::from_le_bytes(*x))
-                    .collect();
-                if patch_fp16 {
-                    let mut at = 5;
-                    while at < words.len() {
-                        let wc = (words[at] >> 16) as usize;
-                        if wc == 0 || at + wc > words.len() {
-                            break;
+                .collect();
+            let pipeline_layout = res.pipeline_layout;
+            let next_job = std::sync::atomic::AtomicUsize::new(0);
+            let slots: Vec<std::sync::Mutex<Option<Result<vk::Pipeline>>>> = (0..jobs.len())
+                .map(|_| std::sync::Mutex::new(None))
+                .collect();
+            let workers = jobs.len().min(4);
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    scope.spawn(|| {
+                        loop {
+                            let i = next_job.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if i >= jobs.len() {
+                                break;
+                            }
+                            let (bytes, name, patch_fp16) = jobs[i];
+                            let built = (|| -> Result<vk::Pipeline> {
+                                let mut words: Vec<_> = bytes
+                                    .as_chunks::<4>()
+                                    .0
+                                    .iter()
+                                    .map(|x| u32::from_le_bytes(*x))
+                                    .collect();
+                                if patch_fp16 {
+                                    let mut at = 5;
+                                    while at < words.len() {
+                                        let wc = (words[at] >> 16) as usize;
+                                        if wc == 0 || at + wc > words.len() {
+                                            break;
+                                        }
+                                        if (words[at] & 0xffff) == 25
+                                            && wc >= 9
+                                            && words[at + 7] == 2
+                                            && words[at + 8] == 1
+                                        {
+                                            words[at + 8] = 2; // ImageFormat::Rgba16f
+                                        }
+                                        at += wc;
+                                    }
+                                }
+                                let module = ctx
+                                    .device
+                                    .create_shader_module(
+                                        &vk::ShaderModuleCreateInfo::default().code(&words),
+                                        None,
+                                    )
+                                    .map_err(vk_error)?;
+                                let info = vk::ComputePipelineCreateInfo::default()
+                                    .stage(
+                                        vk::PipelineShaderStageCreateInfo::default()
+                                            .stage(vk::ShaderStageFlags::COMPUTE)
+                                            .module(module)
+                                            .name(name),
+                                    )
+                                    .layout(pipeline_layout);
+                                let cache_guard = ctx.pipeline_cache_read();
+                                let cache = cache_guard
+                                    .as_deref()
+                                    .copied()
+                                    .unwrap_or(vk::PipelineCache::null());
+                                let result =
+                                    ctx.device.create_compute_pipelines(cache, &[info], None);
+                                drop(cache_guard);
+                                ctx.device.destroy_shader_module(module, None);
+                                match result {
+                                    Ok(v) => Ok(v[0]),
+                                    Err((v, e)) => {
+                                        for p in v {
+                                            ctx.device.destroy_pipeline(p, None);
+                                        }
+                                        Err(vk_error(e))
+                                    }
+                                }
+                            })();
+                            *slots[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(built);
                         }
-                        if (words[at] & 0xffff) == 25
-                            && wc >= 9
-                            && words[at + 7] == 2
-                            && words[at + 8] == 1
-                        {
-                            words[at + 8] = 2; // ImageFormat::Rgba16f
-                        }
-                        at += wc;
-                    }
+                    });
                 }
-                let module = ctx
-                    .device
-                    .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)
-                    .map_err(vk_error)?;
-                let info = vk::ComputePipelineCreateInfo::default()
-                    .stage(
-                        vk::PipelineShaderStageCreateInfo::default()
-                            .stage(vk::ShaderStageFlags::COMPUTE)
-                            .module(module)
-                            .name(name),
-                    )
-                    .layout(res.pipeline_layout);
-                let cache_guard = ctx.pipeline_cache_read();
-                let cache = cache_guard
-                    .as_deref()
-                    .copied()
-                    .unwrap_or(vk::PipelineCache::null());
-                let result = ctx.device.create_compute_pipelines(cache, &[info], None);
-                drop(cache_guard);
-                ctx.device.destroy_shader_module(module, None);
-                match result {
-                    Ok(v) => res.pipelines[i] = v[0],
-                    Err((v, e)) => {
-                        for p in v {
-                            ctx.device.destroy_pipeline(p, None);
-                        }
-                        return Err(vk_error(e));
-                    }
+            });
+            let mut first_err = None;
+            for (i, slot) in slots.into_iter().enumerate() {
+                match slot.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                    Some(Ok(p)) => res.pipelines[i] = p,
+                    Some(Err(e)) if first_err.is_none() => first_err = Some(e),
+                    Some(Err(_)) | None => {}
                 }
+            }
+            if let Some(err) = first_err {
+                return Err(err);
             }
         }
         Ok(Arc::new(res))

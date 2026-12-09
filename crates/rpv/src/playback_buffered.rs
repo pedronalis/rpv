@@ -1059,7 +1059,7 @@ fn decode(
             }
             continue;
         }
-        if let Err(error) = media.fill_one() {
+        if let Err(error) = media.fill_one(ended || backpressure) {
             let _ = output.send(Output::Error(error));
             return;
         }

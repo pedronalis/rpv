@@ -360,6 +360,13 @@ fn secs_to_dur(secs: f64) -> std::time::Duration {
     }
 }
 
+/// Result of a bounded pre-seek Matroska subtitle lookback, ready to hand off to the main demuxer.
+pub struct SubtitleRecovery {
+    pub decoder: SubtitleDecoder,
+    pub future: std::collections::VecDeque<(Packet, Option<Vec<u8>>)>,
+    pub changed: bool,
+}
+
 /// Independent native subtitle stream. Only the media worker accesses its demux and decoder.
 /// Future encoded packets stay in the reader until due, never in the decoded bitmap budget.
 pub struct SubtitleReader {
@@ -379,7 +386,7 @@ impl SubtitleReader {
         Self::open_at(path, index, 0.0)
     }
     pub fn open_at(path: &std::path::Path, index: u32, time: f64) -> Result<Self> {
-        let mut source = rpv_mkv::MkvDemuxer::open(path)?;
+        let mut source = rpv_mkv::MkvDemuxer::open_subtitle_only(path)?;
         let info = source
             .streams()
             .iter()
@@ -404,6 +411,69 @@ impl SubtitleReader {
             webm,
             failed: false,
             last_time: from_secs,
+        })
+    }
+    /// Scans subtitle packets strictly before `end_byte` (starting up to `SUBTITLE_LOOKBACK_SECS`
+    /// before `time` via Matroska Cues) to reconstruct active cues and stateful bitmap decoders
+    /// (PGS/VobSub/DVBSub), then drops the reader so the main demuxer continues in a single pass.
+    pub fn recover_before(
+        path: &std::path::Path,
+        index: u32,
+        time: f64,
+        end_byte: u64,
+        cues: &mut Vec<Cue>,
+    ) -> Result<SubtitleRecovery> {
+        let mut source = rpv_mkv::MkvDemuxer::open_subtitle_only(path)?;
+        let info = source
+            .streams()
+            .iter()
+            .find(|s| s.index == index)
+            .ok_or_else(|| Error::Invalid("subtitle stream index".into()))?
+            .clone();
+        let mut decoder = SubtitleDecoder::new(&info);
+        let mut future = std::collections::VecDeque::new();
+        if end_byte <= source.first_cluster_pos() {
+            return Ok(SubtitleRecovery {
+                decoder,
+                future,
+                changed: false,
+            });
+        }
+        let webm = source
+            .codec_id(index)
+            .is_some_and(|id| id.starts_with("D_WEBVTT"));
+        let start = source.start_time().unwrap_or_default();
+        let safe_time = if time.is_finite() { time.max(0.0) } else { 0.0 };
+        let from_secs = (safe_time - SUBTITLE_LOOKBACK_SECS).max(0.0);
+        let from = secs_to_dur(from_secs).saturating_add(start);
+        source.subtitle_only_until_byte(index, from, end_byte)?;
+        let offset = crate::playback_source::start_ticks(start, info.time_base);
+        let ahead = safe_time + 0.2;
+        let mut changed = false;
+        while let Some(mut packet) = source.read_packet()? {
+            packet.pts = packet.pts.map(|t| t.saturating_sub(offset));
+            packet.dts = packet.dts.map(|t| t.saturating_sub(offset));
+            let addition = source
+                .block_additions()
+                .iter()
+                .find(|a| a.id == 1)
+                .map(|a| a.data.clone());
+            if packet
+                .pts
+                .is_some_and(|pts| crate::playback::seconds(pts, info.time_base) > ahead)
+            {
+                future.push_back((packet, addition));
+                continue;
+            }
+            if let Some(cue) = decoder.decode_with_side(&info, &packet, addition.as_deref(), webm) {
+                crate::subtitle::push_cue(cues, cue, safe_time);
+                changed = true;
+            }
+        }
+        Ok(SubtitleRecovery {
+            decoder,
+            future,
+            changed,
         })
     }
     pub(crate) fn index(&self) -> u32 {
@@ -841,6 +911,18 @@ mod replay_budget_tests {
             active.iter().all(|c| c.text != "skipped-early"),
             "open_at scanned before lookback cue cluster: {active:?}"
         );
+        // `recover_before` stops strictly at cluster 2's byte offset and hands off any future cue
+        // stored before that cluster without touching cluster 2 itself.
+        let mut main = rpv_mkv::MkvDemuxer::open(&path).unwrap();
+        main.seek(std::time::Duration::from_secs(120), SeekMode::Keyframe)
+            .unwrap();
+        let end_byte = main.byte_position();
+        let mut recovered = vec![];
+        let rec = SubtitleReader::recover_before(&path, 1, 85.0, end_byte, &mut recovered).unwrap();
+        assert!(rec.changed);
+        assert!(recovered.iter().any(|c| c.text == "active-at-85s"));
+        assert!(recovered.iter().all(|c| c.text != "later-at-120s"));
+        assert!(rec.future.is_empty());
         let _ = std::fs::remove_file(path);
     }
 }

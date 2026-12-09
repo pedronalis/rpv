@@ -229,7 +229,9 @@ const PIPELINE_COUNT: usize = 20;
 const FRAME_SLOTS: usize = 2;
 /// Modes whose shaders sample bindings 1..=3 (`source.views`); all other modes read only
 /// immutable internal images/buffers and never need per-frame descriptor updates.
-const SOURCE_MODES: [usize; 10] = [0, 8, 9, 10, 11, 12, 13, 14, 15, DIRECT_ENCODE_2X];
+/// Mode 16 (`neural_output`) reads source luma/chroma for anime detail preservation and chroma;
+/// mode 17 (`guard`) reads source luma to restore texture below the grain floor.
+const SOURCE_MODES: [usize; 12] = [0, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, DIRECT_ENCODE_2X];
 
 fn linear_fp16_for(settings: &crate::graph::Settings) -> bool {
     if !settings.linear_fp16 {
@@ -1720,7 +1722,7 @@ impl Pipeline {
         ];
         let mut writes = Vec::with_capacity(SOURCE_MODES.len() * 3);
         for &mode in &SOURCE_MODES {
-            if mode == 15 && !self.plan.neural() {
+            if matches!(mode, 15 | 16) && !self.plan.neural() {
                 continue;
             }
             if mode == DIRECT_ENCODE_2X && !self.plan.neural_2x() {
@@ -4140,5 +4142,22 @@ mod tests {
             !p.clean_active(),
             "clearing block QP map without scalar quantizer deactivates clean"
         );
+    }
+
+    #[test]
+    fn source_modes_include_every_source_sampling_pass() {
+        for mode in [0, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, DIRECT_ENCODE_2X] {
+            assert!(
+                SOURCE_MODES.contains(&mode),
+                "mode {mode} samples bindings 1..=3 and must be updated on Input::Gpu switches"
+            );
+        }
+        // Modes 1..=7 only read internal rgb_input/buffers and must not be in SOURCE_MODES.
+        for mode in 1..=7 {
+            assert!(
+                !SOURCE_MODES.contains(&mode),
+                "mode {mode} does not sample source views"
+            );
+        }
     }
 }

@@ -214,6 +214,21 @@ pub trait Demuxer: Send {
     fn dolby_vision_profile(&self, _stream: u32) -> Option<u8> {
         None
     }
+    /// `BlockAdditions` payload for `BlockAddID == id` on the packet returned by the last
+    /// `read_packet` call (used by Matroska WebVTT cue settings/identifiers).
+    fn packet_block_addition(&self, _id: u64) -> Option<&[u8]> {
+        None
+    }
+    /// True when `stream` uses WebM WebVTT packet framing (`D_WEBVTT/*`) rather than
+    /// Matroska (`S_TEXT/WEBVTT`).
+    fn is_webm_subtitle(&self, _stream: u32) -> bool {
+        false
+    }
+    /// Byte offset where the next unread cluster or block begins, when the container
+    /// supports byte-bounded pre-seek subtitle recovery.
+    fn stream_byte_position(&self) -> Option<u64> {
+        None
+    }
 }
 
 #[derive(Clone, Copy, Debug)]

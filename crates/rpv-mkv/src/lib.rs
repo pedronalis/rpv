@@ -139,6 +139,7 @@ pub struct MkvDemuxer {
     need_key: bool,
     only_track: Option<u64>,
     scan_until: Option<i64>,
+    scan_until_byte: Option<u64>,
 }
 /// Reads an element header; a declared size running past `end` is clamped and reported as truncated.
 fn header(input: &mut Input, at: u64, end: u64) -> Result<(Element, bool)> {
@@ -168,10 +169,23 @@ fn header(input: &mut Input, at: u64, end: u64) -> Result<(Element, bool)> {
 }
 impl MkvDemuxer {
     pub fn open(path: &Path) -> Result<Self> {
-        Self::parse(Input::open(path)?)
+        Self::parse_inner(Input::open(path)?, false)
+    }
+    /// Lightweight open for subtitle-only scans: skips attachments, chapters, and tail
+    /// duration probes while preserving tracks, Cues, and `start_time`.
+    pub fn open_subtitle_only(path: &Path) -> Result<Self> {
+        Self::parse_inner(Input::open(path)?, true)
     }
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self> {
-        Self::parse(Input::memory(bytes))
+        Self::parse_inner(Input::memory(bytes), false)
+    }
+    /// Current byte offset where the next unread cluster or block starts.
+    pub fn byte_position(&self) -> u64 {
+        self.cluster.map_or(self.top, |_| self.cursor)
+    }
+    /// Byte offset of the segment's first cluster (or `segment_end` when none exist).
+    pub fn first_cluster_pos(&self) -> u64 {
+        self.first_cluster
     }
     /// Whether this Matroska container has parsed seek `Cues`.
     pub fn has_cues(&self) -> bool {
@@ -195,6 +209,7 @@ impl MkvDemuxer {
             .find(|t| t.info.index == index && t.info.kind == StreamKind::Subtitle)
             .ok_or_else(|| invalid("subtitle scan stream index"))?;
         self.only_track = Some(track.number);
+        self.scan_until_byte = None;
         self.subtitle_until(through);
         let from_ticks = (from.as_nanos() / self.scale as u128).min(i64::MAX as u128) as i64;
         let cue_pos = if from_ticks > 0 {
@@ -202,6 +217,46 @@ impl MkvDemuxer {
                 .iter()
                 .rev()
                 .find(|c| c.time <= from_ticks)
+                .map(|c| c.cluster_pos)
+        } else {
+            None
+        };
+        let start_pos = match cue_pos {
+            Some(pos) if self.is_cluster(pos) => pos,
+            _ => self.first_cluster,
+        };
+        self.top = start_pos;
+        self.cluster = None;
+        self.cursor = 0;
+        self.pending.clear();
+        self.need_key = false;
+        self.last_additions.clear();
+        self.last_discard_ns = None;
+        Ok(())
+    }
+    /// Positions a subtitle-only scan near `from` (via Matroska Cues when present) and stops
+    /// strictly before byte offset `max_byte`; never reads any cluster or block at or past
+    /// `max_byte`.
+    pub fn subtitle_only_until_byte(
+        &mut self,
+        index: u32,
+        from: Duration,
+        max_byte: u64,
+    ) -> Result<()> {
+        let track = self
+            .tracks
+            .iter()
+            .find(|t| t.info.index == index && t.info.kind == StreamKind::Subtitle)
+            .ok_or_else(|| invalid("subtitle scan stream index"))?;
+        self.only_track = Some(track.number);
+        self.scan_until = None;
+        self.scan_until_byte = Some(max_byte);
+        let from_ticks = (from.as_nanos() / self.scale as u128).min(i64::MAX as u128) as i64;
+        let cue_pos = if from_ticks > 0 {
+            self.cues
+                .iter()
+                .rev()
+                .find(|c| c.time <= from_ticks && c.cluster_pos <= max_byte)
                 .map(|c| c.cluster_pos)
         } else {
             None
@@ -391,7 +446,7 @@ impl MkvDemuxer {
         }
         Ok((None, None, None))
     }
-    fn parse(mut input: Input) -> Result<Self> {
+    fn parse_inner(mut input: Input, skip_attachments: bool) -> Result<Self> {
         let len = input.len;
         let (head, truncated) = header(&mut input, 0, len)?;
         if head.id != EBML || head.unknown || truncated {
@@ -444,6 +499,7 @@ impl MkvDemuxer {
             need_key: false,
             only_track: None,
             scan_until: None,
+            scan_until_byte: None,
         };
         let mut meta = Meta::default();
         // Read the metadata in front of the first cluster; the clusters themselves are never scanned here.
@@ -459,7 +515,7 @@ impl MkvDemuxer {
             if truncated || e.unknown {
                 break;
             }
-            this.top_level(at, e, &mut meta)?;
+            this.top_level(at, e, &mut meta, skip_attachments)?;
             at = e.end;
         }
         // Cues, and often Attachments, sit after the clusters: reach them through the SeekHead.
@@ -480,7 +536,7 @@ impl MkvDemuxer {
                 continue;
             };
             if e.id == id && !truncated && !e.unknown {
-                this.top_level(at, e, &mut meta)?;
+                this.top_level(at, e, &mut meta, skip_attachments)?;
             }
         }
         if this.tracks.is_empty() {
@@ -516,7 +572,8 @@ impl MkvDemuxer {
         this.cues.sort_unstable_by_key(|c| c.time);
         this.top = this.first_cluster;
         this.start = this.first_ticks().filter(|&ticks| ticks > 0);
-        if let (Some(start), Some(duration)) = (this.start_time(), this.duration)
+        if !skip_attachments
+            && let (Some(start), Some(duration)) = (this.start_time(), this.duration)
             && this.duration_is_end_time(duration, start)
         {
             this.duration = Some(duration.saturating_sub(start));
@@ -892,7 +949,13 @@ impl MkvDemuxer {
         first
     }
     /// Handles one metadata element; only Info and Tracks are essential, the rest degrade silently.
-    fn top_level(&mut self, at: u64, e: Element, meta: &mut Meta) -> Result<()> {
+    fn top_level(
+        &mut self,
+        at: u64,
+        e: Element,
+        meta: &mut Meta,
+        skip_attachments: bool,
+    ) -> Result<()> {
         meta.visited.push(at);
         if e.id != SEEK_HEAD {
             if meta.done.contains(&e.id) {
@@ -919,6 +982,7 @@ impl MkvDemuxer {
                         }
                     }
                     if let (Some(target), Some(position)) = (target, position)
+                        && (!skip_attachments || !matches!(target, ATTACHMENTS | CHAPTERS))
                         && [SEEK_HEAD, INFO, TRACKS, ATTACHMENTS, CUES, CHAPTERS].contains(&target)
                     {
                         meta.seeks.push((target, position));
@@ -964,8 +1028,8 @@ impl MkvDemuxer {
                     self.tracks.push(track);
                 }
             }
-            ATTACHMENTS => self.read_attachments(e),
-            CHAPTERS => {
+            ATTACHMENTS if !skip_attachments => self.read_attachments(e),
+            CHAPTERS if !skip_attachments => {
                 if e.end - e.data <= MAX_ELEMENT
                     && let Ok(data) = self.input.read(e.data, e.end - e.data)
                 {
@@ -1628,7 +1692,9 @@ impl Demuxer for MkvDemuxer {
                 return Ok(Some(packet));
             }
             let Some(mut cluster) = self.cluster else {
-                if self.top >= self.segment_end {
+                if self.top >= self.segment_end
+                    || self.scan_until_byte.is_some_and(|max| self.top >= max)
+                {
                     self.last_additions.clear();
                     self.last_discard_ns = None;
                     return Ok(None);
@@ -1653,6 +1719,11 @@ impl Demuxer for MkvDemuxer {
                 continue;
             }
             let at = self.cursor;
+            if self.scan_until_byte.is_some_and(|max| at >= max) {
+                self.last_additions.clear();
+                self.last_discard_ns = None;
+                return Ok(None);
+            }
             let (e, truncated) = match header(&mut self.input, at, cluster.end) {
                 Ok(h) => h,
                 Err(_) => {
@@ -1725,7 +1796,21 @@ impl Demuxer for MkvDemuxer {
     fn packet_discard_padding(&self) -> Option<u64> {
         self.last_discard_ns
     }
+    fn packet_block_addition(&self, id: u64) -> Option<&[u8]> {
+        self.last_additions
+            .iter()
+            .find(|a| a.id == id)
+            .map(|a| a.data.as_slice())
+    }
+    fn is_webm_subtitle(&self, stream: u32) -> bool {
+        self.codec_id(stream)
+            .is_some_and(|id| id.starts_with("D_WEBVTT"))
+    }
+    fn stream_byte_position(&self) -> Option<u64> {
+        Some(self.byte_position())
+    }
     fn seek(&mut self, to: Duration, _mode: SeekMode) -> Result<()> {
+        self.scan_until_byte = None;
         let ticks = (to.as_nanos() / self.scale as u128).min(i64::MAX as u128) as i64;
         let cue = self
             .cues

@@ -262,6 +262,15 @@ impl Demuxer for Rebased {
     fn dolby_vision_profile(&self, stream: u32) -> Option<u8> {
         self.inner.dolby_vision_profile(stream)
     }
+    fn packet_block_addition(&self, id: u64) -> Option<&[u8]> {
+        self.inner.packet_block_addition(id)
+    }
+    fn is_webm_subtitle(&self, stream: u32) -> bool {
+        self.inner.is_webm_subtitle(stream)
+    }
+    fn stream_byte_position(&self) -> Option<u64> {
+        self.inner.stream_byte_position()
+    }
 }
 
 /// The container format of `path` by its leading bytes, as the player names it; `None` when
