@@ -43,7 +43,7 @@ use windows_sys::Win32::UI::Input::Touch::{
 };
 use windows_sys::Win32::UI::Input::{RAWINPUT, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
     GetMenu, LoadCursorW, MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW,
     RegisterClassExW, RegisterWindowMessageA, SetCursor, SetWindowPos, TranslateMessage,
     CREATESTRUCTW, GIDC_ARRIVAL, GIDC_REMOVAL, GWL_STYLE, GWL_USERDATA, HTCAPTION, HTCLIENT,
@@ -1160,7 +1160,10 @@ unsafe fn public_window_callback_inner(
     // the git blame and history would be preserved.
     let callback = || match msg {
         WM_NCCALCSIZE => {
-            let window_flags = userdata.window_state_lock().window_flags;
+            let (window_flags, fullscreen) = {
+                let window_state = userdata.window_state_lock();
+                (window_state.window_flags, window_state.fullscreen.is_some())
+            };
             if wparam == 0 || window_flags.contains(WindowFlags::MARKER_DECORATIONS) {
                 result = ProcResult::DefWindowProc(wparam);
                 return;
@@ -1172,12 +1175,19 @@ unsafe fn public_window_callback_inner(
                 // Limit the window size when maximized to the current monitor.
                 // Otherwise it would include the non-existent decorations.
                 //
+                // A fullscreen window keeps the maximized placement it had before entering
+                // fullscreen, so it must not be clamped to the work area: that would leave the
+                // taskbar strip uncovered.
+                //
                 // Use `MonitorFromRect` instead of `MonitorFromWindow` to select
                 // the correct monitor here.
                 // See https://github.com/MicrosoftEdge/WebView2Feedback/issues/2549
-                let monitor = unsafe { MonitorFromRect(&params.rgrc[0], MONITOR_DEFAULTTONULL) };
-                if let Ok(monitor_info) = monitor::get_monitor_info(monitor) {
-                    params.rgrc[0] = monitor_info.monitorInfo.rcWork;
+                if !fullscreen {
+                    let monitor =
+                        unsafe { MonitorFromRect(&params.rgrc[0], MONITOR_DEFAULTTONULL) };
+                    if let Ok(monitor_info) = monitor::get_monitor_info(monitor) {
+                        params.rgrc[0] = monitor_info.monitorInfo.rcWork;
+                    }
                 }
             } else if window_flags.contains(WindowFlags::MARKER_UNDECORATED_SHADOW) {
                 // Extend the client area to cover the whole non-client area.
@@ -2305,8 +2315,32 @@ unsafe fn public_window_callback_inner(
                 }
             }
 
+            // Same Windows build query as `dark_mode`, kept local so only this file changes.
+            static WIN10_BUILD_VERSION: Lazy<Option<u32>> = Lazy::new(|| {
+                type RtlGetVersion = unsafe extern "system" fn(
+                    *mut windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW,
+                ) -> windows_sys::Win32::Foundation::NTSTATUS;
+                let rtl_get_version = get_function!("ntdll.dll", RtlGetVersion)?;
+                let mut vi: windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW =
+                    unsafe { mem::zeroed() };
+                vi.dwOSVersionInfoSize = mem::size_of_val(&vi) as u32;
+                let status = unsafe { (rtl_get_version)(&mut vi) };
+                if status >= 0 && vi.dwMajorVersion == 10 && vi.dwMinorVersion == 0 {
+                    Some(vi.dwBuildNumber)
+                } else {
+                    None
+                }
+            });
+
             let new_outer_rect: RECT;
-            {
+            if dragging_window || !WIN10_BUILD_VERSION.is_some_and(|build| build < 22000) {
+                // Apply the rectangle suggested by Windows (upstream winit #4694 and #4341).
+                // During a live move, Windows 11 24H2 can move a conservatively adjusted
+                // rectangle back to the old monitor, which fires `WM_DPICHANGED` again and makes
+                // the window grow or shrink without end. On Windows 11 the suggested rectangle
+                // is correct without adjustment.
+                new_outer_rect = suggested_rect;
+            } else {
                 let suggested_ul =
                     (suggested_rect.left + margin_left, suggested_rect.top + margin_top);
 
@@ -2320,29 +2354,6 @@ unsafe fn public_window_callback_inner(
                 conservative_rect = window_flags
                     .adjust_rect(window, conservative_rect)
                     .unwrap_or(conservative_rect);
-
-                // If we're dragging the window, offset the window so that the cursor's
-                // relative horizontal position in the title bar is preserved.
-                if dragging_window {
-                    let bias = {
-                        let cursor_pos = {
-                            let mut pos = unsafe { mem::zeroed() };
-                            unsafe { GetCursorPos(&mut pos) };
-                            pos
-                        };
-                        let suggested_cursor_horizontal_ratio = (cursor_pos.x - suggested_rect.left)
-                            as f64
-                            / (suggested_rect.right - suggested_rect.left) as f64;
-
-                        (cursor_pos.x
-                            - (suggested_cursor_horizontal_ratio
-                                * (conservative_rect.right - conservative_rect.left) as f64)
-                                as i32)
-                            - conservative_rect.left
-                    };
-                    conservative_rect.left += bias;
-                    conservative_rect.right += bias;
-                }
 
                 // Check to see if the new window rect is on the monitor with the new DPI factor.
                 // If it isn't, offset the window so that it is.
