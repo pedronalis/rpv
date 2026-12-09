@@ -854,15 +854,27 @@ fn cleanup_matches_cpu_before_deband_and_zero_strength_is_byte_exact() {
                                     *value = ((*value / max * 65535.0).round() / 65535.0 * max)
                                         .clamp(plane[i] - limit, plane[i] + limit);
                                 }
-                                reference = restore::deband_guarded(
-                                    &reference,
-                                    w,
-                                    h,
-                                    depth,
-                                    seed,
-                                    Deband::for_transfer(s.color.transfer),
-                                    &[0.0; 8],
-                                )
+                                reference = if c == 0 {
+                                    restore::deband_guarded(
+                                        &reference,
+                                        w,
+                                        h,
+                                        depth,
+                                        seed,
+                                        Deband::for_transfer(s.color.transfer),
+                                        &[0.0; 8],
+                                    )
+                                } else {
+                                    restore::deband_guarded_chroma(
+                                        &reference,
+                                        w,
+                                        h,
+                                        depth,
+                                        seed,
+                                        Deband::for_transfer(s.color.transfer),
+                                        &[0.0; 8],
+                                    )
+                                }
                                 .unwrap();
                             }
                             for (i, &expected) in reference.iter().enumerate() {
@@ -932,15 +944,27 @@ fn shader_matches_cpu_in_native_code_units_for_cpu_gpu_and_retained_frames() {
                         } else {
                             (extent[0].div_ceil(2), extent[1].div_ceil(2))
                         };
-                        let reference = restore::deband_guarded(
-                            plane,
-                            w,
-                            h,
-                            depth,
-                            seed,
-                            Deband::for_transfer(transfer),
-                            &[0.0; 8],
-                        )
+                        let reference = if c == 0 {
+                            restore::deband_guarded(
+                                plane,
+                                w,
+                                h,
+                                depth,
+                                seed,
+                                Deband::for_transfer(transfer),
+                                &[0.0; 8],
+                            )
+                        } else {
+                            restore::deband_guarded_chroma(
+                                plane,
+                                w,
+                                h,
+                                depth,
+                                seed,
+                                Deband::for_transfer(transfer),
+                                &[0.0; 8],
+                            )
+                        }
                         .unwrap();
                         for (i, &expected) in reference.iter().enumerate() {
                             let (word, lane) = if c == 0 {
@@ -1341,7 +1365,6 @@ fn guided_chroma_matches_cpu_with_restored_pregrain_guide_and_flat_is_legacy_exa
                         .unwrap()
                     });
                     let mut luma = restored[0].clone();
-                    let mut uv = uv;
                     if let Some(model) = model {
                         let frame = Frame {
                             planes: std::array::from_fn(|p| Plane {
@@ -1357,28 +1380,22 @@ fn guided_chroma_matches_cpu_with_restored_pregrain_guide_and_flat_is_legacy_exa
                     } else if mode == 1 {
                         // The unchanged deband generator supplies the deferred grain.
                         // These signals are away from clipping and above its amplitude cap.
-                        let noise: [Vec<f64>; 2] = std::array::from_fn(|p| {
-                            let [w, h] = if p == 0 { extent } else { [17, 13] };
-                            restore::deband(
-                                &vec![128.0 * scale; (w * h) as usize],
-                                w,
-                                h,
-                                depth,
-                                seed,
-                                Deband::default(),
-                            )
-                            .unwrap()
-                            .into_iter()
-                            .map(|v| v - 128.0 * scale)
-                            .collect()
-                        });
+                        let noise = restore::deband(
+                            &vec![128.0 * scale; (extent[0] * extent[1]) as usize],
+                            extent[0],
+                            extent[1],
+                            depth,
+                            seed,
+                            Deband::default(),
+                        )
+                        .unwrap()
+                        .into_iter()
+                        .map(|v| v - 128.0 * scale)
+                        .collect::<Vec<_>>();
                         for y in 0..25 {
                             for x in 0..33 {
                                 let i = (y * 33 + x) as usize;
-                                luma[i] += noise[0][i];
-                                for plane in &mut uv {
-                                    plane[i] += noise[1][(y / 2 * 17 + x / 2) as usize];
-                                }
+                                luma[i] += noise[i];
                             }
                         }
                     }

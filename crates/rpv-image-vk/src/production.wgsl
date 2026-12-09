@@ -376,49 +376,66 @@ fn restore_deband(plane:u32,at:vec2<u32>,size:vec2<u32>)->f32 {
  let distance=((restore_random(&state)>>16u)*4096u)>>16u;
  let direction=restore_direction(restore_random(&state)&15u);
  let delta=vec2<i32>((distance*direction+vec2(2097152u))>>vec2(22u));
- var avg=0.0;
+ var avg=0.0;var max_d1=0.0;
  for(var k=0u;k<4u;k++) {
   let sign=vec2<i32>(select(1,-1,k==1u||k==2u),select(1,-1,k>=2u));
   let pos=vec2<u32>(clamp(origin+delta*sign,vec2(0),high));
-  avg+=deband_source(plane,pos.x,pos.y);
+  let s=deband_source(plane,pos.x,pos.y);
+  avg+=s;max_d1=max(max_d1,abs(s-centre));
  }
  avg*=0.25;
- if abs(res-avg)<=3.0*maximum/1000.0 {res=mix(res,avg,select(1.0,0.25,source_detail));}
- // Pass 2: 2x-radius deband covering 1-3 code banding steps, gated by 5x5 local variance
- // against the measured texture floor so native grain and real detail stay untouched.
- var state2=state^0x6a09e667u;
- let distance2=(((restore_random(&state2)>>16u)*4096u)>>16u)*2u;
- let direction2=restore_direction(restore_random(&state2)&15u);
- let delta2=vec2<i32>((distance2*direction2+vec2(2097152u))>>vec2(22u));
- var avg2=0.0;
- for(var k=0u;k<4u;k++) {
-  let sign=vec2<i32>(select(1,-1,k==1u||k==2u),select(1,-1,k>=2u));
-  let pos=vec2<u32>(clamp(origin+delta2*sign,vec2(0),high));
-  avg2+=deband_source(plane,pos.x,pos.y);
+ let t1=3.0*maximum/1000.0;
+ let diff1=abs(res-avg);
+ if diff1<1.25*t1&&max_d1<2.5*t1 {
+  let w_diff1=clamp((1.25*t1-diff1)/(0.5*t1),0.0,1.0);
+  let w_edge1=clamp((2.5*t1-max_d1)/t1,0.0,1.0);
+  res=mix(res,avg,w_diff1*w_edge1*select(1.0,0.25,source_detail));
  }
- avg2*=0.25;
- if abs(res-avg2)<=12.0*maximum/1000.0 {
-  var vsum=0.0;var vsq=0.0;
-  for(var oy=-2;oy<=2;oy++) {
-   for(var ox=-2;ox<=2;ox++) {
-    let p=vec2<u32>(clamp(origin+vec2(ox,oy),vec2(0),high));
-    let d=(deband_source(plane,p.x,p.y)-centre)/scale;
-    vsum+=d;vsq+=d*d;
+ // Pass 2 (luma only): 2x-radius deband covering 1-3 code banding steps, with smooth
+ // per-tap max-diff rolloff (prevents cross-edge bleed/speckle) and 5x5 local variance
+ // against the measured texture floor so native grain and real detail stay untouched.
+ // Chroma skips pass 2 (pass 1 already spans 32 luma px) and never receives synthetic grain.
+ if plane==0u {
+  var state2=state^0x6a09e667u;
+  let distance2=(((restore_random(&state2)>>16u)*4096u)>>16u)*2u;
+  let direction2=restore_direction(restore_random(&state2)&15u);
+  let delta2=vec2<i32>((distance2*direction2+vec2(2097152u))>>vec2(22u));
+  var avg2=0.0;var max_d2=0.0;
+  for(var k=0u;k<4u;k++) {
+   let sign=vec2<i32>(select(1,-1,k==1u||k==2u),select(1,-1,k>=2u));
+   let pos=vec2<u32>(clamp(origin+delta2*sign,vec2(0),high));
+   let s=deband_source(plane,pos.x,pos.y);
+   avg2+=s;max_d2=max(max_d2,abs(s-centre));
+  }
+  avg2*=0.25;
+  let t2=12.0*maximum/1000.0;
+  let diff2=abs(res-avg2);
+  if diff2<1.25*t2&&max_d2<1.25*t2 {
+   var vsum=0.0;var vsq=0.0;
+   for(var oy=-2;oy<=2;oy++) {
+    for(var ox=-2;ox<=2;ox++) {
+     let p=vec2<u32>(clamp(origin+vec2(ox,oy),vec2(0),high));
+     let d=(deband_source(plane,p.x,p.y)-centre)/scale;
+     vsum+=d;vsq+=d*d;
+    }
    }
+   let mean=vsum/25.0;
+   let energy=max(vsq/25.0-mean*mean,0.0);
+   let level=deband_floor_level(centre/scale+mean);
+   var lo=1.5;var hi_cap=3.0;
+   if level>0.0 {
+    let gh=(0.35*level)*(0.35*level);
+    lo=min(0.25*gh,1.5);hi_cap=min(gh,3.0);
+   }
+   let w_diff2=clamp((1.25*t2-diff2)/(0.5*t2),0.0,1.0);
+   let w_edge2=clamp((1.25*t2-max_d2)/(0.5*t2),0.0,1.0);
+   let w_var=clamp((hi_cap-energy)/max(hi_cap-lo,1e-6),0.0,1.0);
+   let w2=w_diff2*w_edge2*w_var*select(1.0,0.25,source_detail);
+   res=mix(res,avg2,w2);
   }
-  let mean=vsum/25.0;
-  let energy=max(vsq/25.0-mean*mean,0.0);
-  let level=deband_floor_level(centre/scale+mean);
-  var lo=1.5;var hi_cap=3.0;
-  if level>0.0 {
-   let gh=(0.35*level)*(0.35*level);
-   lo=min(0.25*gh,1.5);hi_cap=min(gh,3.0);
-  }
-  let w2=clamp((hi_cap-energy)/max(hi_cap-lo,1e-6),0.0,1.0)*select(1.0,0.25,source_detail);
-  res=mix(res,avg2,w2);
  }
  let grain=bitcast<f32>(params[42u]);
- if grain>0.0&&params[837u]==0u {
+ if plane==0u&&grain>0.0&&params[837u]==0u {
   if source_detail {
    state=position^frame;
    let distance_seed=restore_random(&state);let direction_seed=restore_random(&state);
@@ -1222,11 +1239,9 @@ fn main(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(local_invocation_i
    else{samples=mat3x2(wide(sample_code(0u,pos.x,pos.y)),wide_uv(1u,pos.x,pos.y),wide_uv(2u,pos.x,pos.y));}
    let grain_planes=select(3,1,anime_source_detail());
    if params[837u]!=0u&&(params[835u]&1u)!=0u&&bitcast<f32>(params[42u])>0.0 {
-    for(var plane=0;plane<grain_planes;plane++) {
-     let original=samples[plane].x+samples[plane].y;
-     let xy=select(pos/2u,pos,plane==0);
-     samples[plane]=wide_add(samples[plane],wide(deferred_deband_grain(xy,original)));
-    }
+    // Luma only: synthetic chroma dither produces visible 2x2 color blotches.
+    let original=samples[0].x+samples[0].y;
+    samples[0]=wide_add(samples[0],wide(deferred_deband_grain(pos,original)));
    }
    if params[836u]!=0u {
     for(var plane=0;plane<grain_planes;plane++) {

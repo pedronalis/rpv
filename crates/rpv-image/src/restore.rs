@@ -227,11 +227,12 @@ fn deband_guard_level(floor: &[f64; 8], brightness: f64) -> f64 {
     1.5 * (floor[low] * (1.0 - t) + floor[low + 1] * t)
 }
 
-/// Guarded two-pass deband matching `production.wgsl::restore_deband`:
-/// pass 1 is the standard libplacebo iteration (`threshold = 3/1000`, radius 16 px);
-/// pass 2 adds a second 2x-radius iteration (`threshold2 = 12/1000`, covering 1-3 code
-/// banding steps) modulated by the 5x5 local variance against `floor` (`guard_level`) so
-/// native film grain and fine detail stay untouched.
+/// Guarded two-pass luma deband matching `production.wgsl::restore_deband` (`plane == 0`):
+/// pass 1 is the libplacebo iteration (`threshold = 3/1000`, radius 16 px) with smooth
+/// threshold and per-tap max-diff rolloffs so opposing high-contrast edges and strong film
+/// grain never cancel out in the mean; pass 2 adds a 2x-radius iteration (`threshold2 =
+/// 12/1000`, smooth per-tap rolloff, covering 1-3 code banding steps) modulated by 5x5 local
+/// variance against `floor` (`guard_level`).
 pub fn deband_guarded(
     input: &[f64],
     width: u32,
@@ -240,6 +241,36 @@ pub fn deband_guarded(
     frame: u64,
     params: Deband,
     floor: &[f64; 8],
+) -> Result<Vec<f64>> {
+    deband_guarded_plane(input, width, height, depth, frame, params, floor, false)
+}
+
+/// Guarded chroma deband matching `production.wgsl::restore_deband` (`plane > 0`):
+/// runs pass 1 with the per-tap edge guard (16 chroma samples = 32 luma px already), skips
+/// pass 2 (preventing 64-luma-px color bleed across anime regions), and never injects synthetic
+/// chroma dither grain.
+pub fn deband_guarded_chroma(
+    input: &[f64],
+    width: u32,
+    height: u32,
+    depth: u8,
+    frame: u64,
+    params: Deband,
+    floor: &[f64; 8],
+) -> Result<Vec<f64>> {
+    deband_guarded_plane(input, width, height, depth, frame, params, floor, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn deband_guarded_plane(
+    input: &[f64],
+    width: u32,
+    height: u32,
+    depth: u8,
+    frame: u64,
+    params: Deband,
+    floor: &[f64; 8],
+    chroma: bool,
 ) -> Result<Vec<f64>> {
     if width == 0
         || height == 0
@@ -287,25 +318,37 @@ pub fn deband_guarded(
                 let direction = DIRECTIONS[(random(&mut state) & 15) as usize];
                 let [dx, dy] = direction.map(|v| ((distance * v + (1 << 21)) >> 22) as i32);
                 let mut sum = 0.0;
+                let mut max_d1 = 0.0_f64;
                 for (ox, oy) in [(dx, dy), (-dx, dy), (-dx, -dy), (dx, -dy)] {
-                    sum += at(x as i32 + ox, y as i32 + oy);
+                    let s = at(x as i32 + ox, y as i32 + oy);
+                    sum += s;
+                    max_d1 = max_d1.max((s - centre).abs());
                 }
                 let avg = sum * 0.25;
-                if (res - avg).abs() <= params.threshold * max / (1000.0 * iteration as f64) {
-                    res = avg;
+                let t1 = params.threshold * max / (1000.0 * iteration as f64);
+                let diff1 = (res - avg).abs();
+                if t1 > 0.0 && diff1 < 1.25 * t1 && max_d1 < 2.5 * t1 {
+                    let w_diff1 = ((1.25 * t1 - diff1) / (0.5 * t1)).clamp(0.0, 1.0);
+                    let w_edge1 = ((2.5 * t1 - max_d1) / t1).clamp(0.0, 1.0);
+                    res += (w_diff1 * w_edge1) * (avg - res);
                 }
             }
-            if params.iterations >= 1 {
+            if !chroma && params.iterations >= 1 {
                 let mut state2 = state ^ 0x6a09e667;
                 let distance2 = (((random(&mut state2) >> 16) * radius) >> 16) * 2;
                 let direction2 = DIRECTIONS[(random(&mut state2) & 15) as usize];
                 let [dx, dy] = direction2.map(|v| ((distance2 * v + (1 << 21)) >> 22) as i32);
                 let mut sum2 = 0.0;
+                let mut max_d2 = 0.0_f64;
                 for (ox, oy) in [(dx, dy), (-dx, dy), (-dx, -dy), (dx, -dy)] {
-                    sum2 += at(x as i32 + ox, y as i32 + oy);
+                    let s = at(x as i32 + ox, y as i32 + oy);
+                    sum2 += s;
+                    max_d2 = max_d2.max((s - centre).abs());
                 }
                 let avg2 = sum2 * 0.25;
-                if (res - avg2).abs() <= 12.0 * max / 1000.0 {
+                let t2 = 12.0 * max / 1000.0;
+                let diff2 = (res - avg2).abs();
+                if diff2 < 1.25 * t2 && max_d2 < 1.25 * t2 {
                     let (mut vsum, mut vsq) = (0.0, 0.0);
                     for oy in -2..=2 {
                         for ox in -2..=2 {
@@ -323,11 +366,14 @@ pub fn deband_guarded(
                     } else {
                         (1.5, 3.0)
                     };
-                    let w2 = ((hi_cap - energy) / (hi_cap - lo).max(1e-6)).clamp(0.0, 1.0);
+                    let w_diff2 = ((1.25 * t2 - diff2) / (0.5 * t2)).clamp(0.0, 1.0);
+                    let w_edge2 = ((1.25 * t2 - max_d2) / (0.5 * t2)).clamp(0.0, 1.0);
+                    let w_var = ((hi_cap - energy) / (hi_cap - lo).max(1e-6)).clamp(0.0, 1.0);
+                    let w2 = w_diff2 * w_edge2 * w_var;
                     res += w2 * (avg2 - res);
                 }
             }
-            if params.grain > 0.0 {
+            if !chroma && params.grain > 0.0 {
                 let noise = (random(&mut state) >> 8) as f64 / 16777216.0 - 0.5;
                 res += res.abs().min(params.grain * max / 1000.0) * noise;
             }
@@ -489,16 +535,67 @@ mod deband_guarded_tests {
             ..Deband::default()
         };
         let floor = [1.5_f64; 8];
-        let one_pass = deband(&input, w, h, 8, 9, params).unwrap();
+        let unguarded = deband(&input, w, h, 8, 9, params).unwrap();
+        let guarded_pass1 = deband_guarded_chroma(&input, w, h, 8, 9, params, &floor).unwrap();
         let two_pass = deband_guarded(&input, w, h, 8, 9, params, &floor).unwrap();
-        let worst = one_pass
+        // Per-tap guard in pass 1 must preserve strictly more native grain than unguarded deband.
+        let drift = |v: &[f64]| -> f64 {
+            v.iter()
+                .zip(&input)
+                .map(|(a, b)| (a - b).abs())
+                .sum::<f64>()
+        };
+        assert!(
+            drift(&two_pass) < drift(&unguarded),
+            "guarded deband must preserve more grain than unguarded pass 1"
+        );
+        // Pass 2 must leave grainy patches bit-exact vs guarded pass 1 when floor is present.
+        let worst = guarded_pass1
             .iter()
             .zip(&two_pass)
             .map(|(a, b)| (a - b).abs())
             .fold(0.0_f64, f64::max);
         assert!(
             worst < 1e-9,
-            "pass 2 must leave grainy patches bit-exact vs pass 1 when floor is present (worst={worst})"
+            "pass 2 must leave grainy patches bit-exact vs guarded pass 1 when floor is present (worst={worst})"
         );
+    }
+
+    #[test]
+    fn per_tap_guard_rejects_canceling_high_contrast_edges() {
+        // Three vertical stripes (80 | 100 | 120): the center stripe has opposing +20/-20
+        // neighbors whose mean equals 100, which fooled an average-only check into speckling.
+        let (w, h) = (48_u32, 32_u32);
+        let input: Vec<f64> = (0..h)
+            .flat_map(|_| {
+                (0..w).map(|x| {
+                    if x < 16 {
+                        80.0
+                    } else if x < 32 {
+                        100.0
+                    } else {
+                        120.0
+                    }
+                })
+            })
+            .collect();
+        let params = Deband {
+            grain: 0.0,
+            ..Deband::default()
+        };
+        let out = deband_guarded(&input, w, h, 8, 11, params, &[0.0; 8]).unwrap();
+        assert_eq!(out, input);
+    }
+
+    #[test]
+    fn chroma_deband_skips_pass2_and_adds_no_synthetic_chroma_grain() {
+        let (w, h) = (96_u32, 32_u32);
+        // 3-code chroma staircase: pass 1 threshold (0.765 codes) leaves 3-code steps intact,
+        // and chroma must neither run pass 2 nor inject synthetic color noise.
+        let input: Vec<f64> = (0..h)
+            .flat_map(|_| (0..w).map(|x| 120.0 + 3.0 * f64::from(x / 24)))
+            .collect();
+        let out = deband_guarded_chroma(&input, w, h, 8, 7, Deband::default(), &[0.0; 8]).unwrap();
+        assert_eq!(out, input);
     }
 }

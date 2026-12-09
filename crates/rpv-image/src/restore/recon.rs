@@ -395,11 +395,11 @@ mod tests {
 
     #[test]
     fn chroma_cfl_at_matches_chroma_cfl_at_integer_positions() {
-        let extent = [16, 12];
+        let extent: [u32; 2] = [16, 12];
         let [w, h] = extent;
         let guide: Vec<f64> = (0..w * h)
             .map(|i| {
-                let (x, y) = (i % w as u32, i / w as u32);
+                let (x, y) = (i % w, i / w);
                 40.0 + f64::from((x * 13 + y * 7) % 160)
             })
             .collect();

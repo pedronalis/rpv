@@ -120,23 +120,24 @@ fn noise_reducer_matches_cpu_in_native_code_units_alone_and_in_every_stage_order
                             }
                             if deband {
                                 unorm(&mut reference, max);
-                                reference = restore::deband_guarded(
-                                    &reference,
-                                    w,
-                                    h,
-                                    depth,
-                                    seed,
-                                    Deband {
-                                        // A measured model replaces the generic grain.
-                                        grain: if model.is_some() {
-                                            0.0
-                                        } else {
-                                            Deband::for_transfer(1).grain
-                                        },
-                                        ..Deband::for_transfer(1)
+                                let db = Deband {
+                                    // A measured model replaces the generic grain.
+                                    grain: if model.is_some() {
+                                        0.0
+                                    } else {
+                                        Deband::for_transfer(1).grain
                                     },
-                                    &[0.0; 8],
-                                )
+                                    ..Deband::for_transfer(1)
+                                };
+                                reference = if c == 0 {
+                                    restore::deband_guarded(
+                                        &reference, w, h, depth, seed, db, &[0.0; 8],
+                                    )
+                                } else {
+                                    restore::deband_guarded_chroma(
+                                        &reference, w, h, depth, seed, db, &[0.0; 8],
+                                    )
+                                }
                                 .unwrap();
                             }
                             let mut worst = 0.0_f64;

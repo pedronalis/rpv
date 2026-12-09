@@ -115,18 +115,17 @@ fn guard_matches_cpu_in_native_code_units_after_every_earlier_stage_with_and_wit
                     }
                     if deband {
                         unorm(&mut reference, max);
-                        reference = restore::deband_guarded(
-                            &reference,
-                            w,
-                            h,
-                            depth,
-                            seed,
-                            Deband {
-                                grain: Deband::for_transfer(1).grain,
-                                ..Deband::for_transfer(1)
-                            },
-                            &FLOOR,
-                        )
+                        let db = Deband {
+                            grain: Deband::for_transfer(1).grain,
+                            ..Deband::for_transfer(1)
+                        };
+                        reference = if c == 0 {
+                            restore::deband_guarded(&reference, w, h, depth, seed, db, &FLOOR)
+                        } else {
+                            restore::deband_guarded_chroma(
+                                &reference, w, h, depth, seed, db, &FLOOR,
+                            )
+                        }
                         .unwrap();
                     }
                     let mut worst = 0.0_f64;
