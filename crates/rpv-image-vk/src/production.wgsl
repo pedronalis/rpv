@@ -14,6 +14,9 @@ var<workgroup> local_histogram:array<atomic<u32>,256>;
 var<workgroup> tile_u:array<vec2<f32>,128>;
 var<workgroup> tile_v:array<vec2<f32>,128>;
 var<workgroup> tile_bounds:vec2<u32>;
+var<workgroup> dering_tile:array<f32,484>;
+var<workgroup> dering_grad:array<vec2<f32>,240>;
+var<workgroup> dering_cedge:array<u32,100>;
 var<private> tile_row_base:u32;
 struct Push {mode:u32,width:u32,height:u32,pad:u32}
 var<immediate> dispatch:Push;
@@ -139,32 +142,79 @@ fn restore_clean(plane:u32,at:vec2<u32>,size:vec2<u32>)->f32 {
 // Stroke-contour cleanup, matching restore/dering.rs: Prewitt edges (60 codes), weighted 2 px ring
 // along the edge normal for luma (1.0 at 1 px, 0.5 at 2 px normal-aligned, bit-exact on edges and
 // >= 3 px away) and 1-sample luma-steered chroma deringing, MinBlur of 3x3 median/mean, elastic cap.
-fn dering_luma(p:vec2<i32>,high:vec2<i32>)->f32 {
- let q=vec2<u32>(clamp(p,vec2(0),high));
- return dering_source(0u,q.x,q.y);
+// Workgroup-shared preloading avoids redundant dering_source/clean_code reads across 7x7 luma
+// neighborhoods and computes the 2x2-luma chroma edge mask once for both Cb and Cr.
+fn dering_preload(gid:vec2<u32>,local:u32) {
+ let size=vec2(params[0u],params[1u]);
+ let lhigh=vec2<i32>(size)-vec2(1);
+ let chroma=(size+vec2(1u))/2u;
+ let chigh=vec2<i32>(chroma)-vec2(1);
+ let scale=f32(1u<<(params[8u]-8u));
+ let limit=3600.0*scale*scale;
+ let wg_x=(gid.x/8u)*8u;
+ let wg_y=(gid.y/8u)*8u;
+ if wg_y<chroma.y {
+  let cox=i32(wg_x*2u)-3;
+  let coy=i32(wg_y*2u)-3;
+  for(var i=local;i<484u;i+=64u) {
+   let pos=vec2<u32>(clamp(vec2(cox+i32(i%22u),coy+i32(i/22u)),vec2(0),lhigh));
+   dering_tile[i]=dering_source(0u,pos.x,pos.y);
+  }
+ }
+ workgroupBarrier();
+ if wg_y<chroma.y {
+  for(var k=local;k<100u;k+=64u) {
+   let ix=i32(k%10u);let iy=i32(k/10u);
+   let cx=i32(wg_x)-1+ix;let cy=i32(wg_y)-1+iy;
+   var hit=0u;
+   if cx>=0&&cx<=chigh.x&&cy>=0&&cy<=chigh.y {
+    for(var j=0;j<2;j++) {
+     for(var i=0;i<2;i++) {
+      let lx=2*cx+i;let ly=2*cy+j;
+      if lx<=lhigh.x&&ly<=lhigh.y {
+       let tx=u32(2*ix+1+i);let ty=u32(2*iy+1+j);
+       let r0=(ty-1u)*22u+(tx-1u);let r1=r0+22u;let r2=r1+22u;
+       let a=dering_tile[r0];let b=dering_tile[r0+1u];let c=dering_tile[r0+2u];
+       let d=dering_tile[r1];let f=dering_tile[r1+2u];
+       let g=dering_tile[r2];let h=dering_tile[r2+1u];let ii=dering_tile[r2+2u];
+       let gx=(a+d+g)-(c+f+ii);let gy=(a+b+c)-(g+h+ii);
+       if gx*gx+gy*gy>limit {hit=1u;}
+      }
+     }
+    }
+   }
+   dering_cedge[k]=hit;
+  }
+ }
+ workgroupBarrier();
+ let lox=i32(wg_x*2u)-3;
+ let loy=i32(wg_y)-3;
+ for(var i=local;i<308u;i+=64u) {
+  let pos=vec2<u32>(clamp(vec2(lox+i32(i%22u),loy+i32(i/22u)),vec2(0),lhigh));
+  dering_tile[i]=dering_source(0u,pos.x,pos.y);
+ }
+ workgroupBarrier();
+ for(var i=local;i<240u;i+=64u) {
+  let gx_i=i%20u;let gy_i=i/20u;
+  let px=lox+1+i32(gx_i);let py=loy+1+i32(gy_i);
+  if px<0||px>lhigh.x||py<0||py>lhigh.y {
+   dering_grad[i]=vec2(0.0);
+  } else {
+   let r0=gy_i*22u+gx_i;let r1=r0+22u;let r2=r1+22u;
+   let a=dering_tile[r0];let b=dering_tile[r0+1u];let c=dering_tile[r0+2u];
+   let d=dering_tile[r1];let f=dering_tile[r1+2u];
+   let g=dering_tile[r2];let h=dering_tile[r2+1u];let ii=dering_tile[r2+2u];
+   let grad=vec2((a+d+g)-(c+f+ii),(a+b+c)-(g+h+ii));
+   dering_grad[i]=select(vec2(0.0),grad,dot(grad,grad)>limit);
+  }
+ }
+ workgroupBarrier();
 }
-fn dering_luma_grad(p:vec2<i32>,high:vec2<i32>)->vec2<f32> {
- let a=dering_luma(p+vec2(-1,-1),high);let b=dering_luma(p+vec2(0,-1),high);let c=dering_luma(p+vec2(1,-1),high);
- let d=dering_luma(p+vec2(-1,0),high);let f=dering_luma(p+vec2(1,0),high);
- let g=dering_luma(p+vec2(-1,1),high);let h=dering_luma(p+vec2(0,1),high);let i=dering_luma(p+vec2(1,1),high);
- return vec2((a+d+g)-(c+f+i),(a+b+c)-(g+h+i));
-}
-fn dering_tap(origin:vec2<i32>,high:vec2<i32>,i:i32,j:i32)->f32 {
- let pos=vec2<u32>(clamp(origin+vec2(i-2,j-2),vec2(0),high));
- return dering_source(0u,pos.x,pos.y);
-}
-fn strong(a:f32,b:f32,c:f32,d:f32,f:f32,g:f32,h:f32,i:f32,limit:f32)->bool {
- let gx=(a+d+g)-(c+f+i);let gy=(a+b+c)-(g+h+i);
- return gx*gx+gy*gy>limit;
-}
-fn dering_ring2_hit(origin:vec2<i32>,high:vec2<i32>,dx:i32,dy:i32,limit:f32)->bool {
- let n=origin+vec2(dx,dy);
- if n.x<0||n.x>high.x||n.y<0||n.y>high.y {return false;}
- let g=dering_luma_grad(n,high);
+fn dering_ring2_cached(g:vec2<f32>,dx:f32,dy:f32)->bool {
  let g2=dot(g,g);
- if g2<=limit {return false;}
- let proj=g.x*f32(dx)+g.y*f32(dy);
- return proj*proj>=0.25*g2*f32(dx*dx+dy*dy);
+ if g2==0.0 {return false;}
+ let proj=g.x*dx+g.y*dy;
+ return proj*proj>=0.25*g2*(dx*dx+dy*dy);
 }
 fn dering_median9(m0_0:f32,m0_1:f32,m0_2:f32,m0_3:f32,m0_4:f32,m0_5:f32,m0_6:f32,m0_7:f32,m0_8:f32)->f32 {
  let lo1=min(m0_1,m0_2);let hi1=max(m0_1,m0_2);
@@ -187,64 +237,41 @@ fn dering_median9(m0_0:f32,m0_1:f32,m0_2:f32,m0_3:f32,m0_4:f32,m0_5:f32,m0_6:f32
  let lo18=min(hi13,lo17);let hi18=max(hi13,lo17);
  return min(hi18,hi17);
 }
-fn restore_dering(at:vec2<u32>,size:vec2<u32>)->f32 {
+fn restore_dering(lx:u32,ly:u32)->f32 {
  let maximum=f32((1u<<params[8u])-1u);
  let scale=f32(1u<<(params[8u]-8u));
- let high=vec2<i32>(size)-vec2(1);let origin=vec2<i32>(at);
- let limit=3600.0*scale*scale;
- let w00=dering_tap(origin,high,0,0);
- let w01=dering_tap(origin,high,1,0);
- let w02=dering_tap(origin,high,2,0);
- let w03=dering_tap(origin,high,3,0);
- let w04=dering_tap(origin,high,4,0);
- let w10=dering_tap(origin,high,0,1);
- let w11=dering_tap(origin,high,1,1);
- let w12=dering_tap(origin,high,2,1);
- let w13=dering_tap(origin,high,3,1);
- let w14=dering_tap(origin,high,4,1);
- let w20=dering_tap(origin,high,0,2);
- let w21=dering_tap(origin,high,1,2);
- let w22=dering_tap(origin,high,2,2);
- let w23=dering_tap(origin,high,3,2);
- let w24=dering_tap(origin,high,4,2);
- let w30=dering_tap(origin,high,0,3);
- let w31=dering_tap(origin,high,1,3);
- let w32=dering_tap(origin,high,2,3);
- let w33=dering_tap(origin,high,3,3);
- let w34=dering_tap(origin,high,4,3);
- let w40=dering_tap(origin,high,0,4);
- let w41=dering_tap(origin,high,1,4);
- let w42=dering_tap(origin,high,2,4);
- let w43=dering_tap(origin,high,3,4);
- let w44=dering_tap(origin,high,4,4);
- let centre=w22;
- let own=strong(w11,w12,w13,w21,w23,w31,w32,w33,limit);
- if own {return centre/maximum;}
- var band1=false;
- band1=band1||(origin.x>0 && origin.y>0 && strong(w00,w01,w02,w10,w12,w20,w21,w22,limit));
- band1=band1||(origin.y>0 && strong(w01,w02,w03,w11,w13,w21,w22,w23,limit));
- band1=band1||(origin.x<high.x && origin.y>0 && strong(w02,w03,w04,w12,w14,w22,w23,w24,limit));
- band1=band1||(origin.x>0 && strong(w10,w11,w12,w20,w22,w30,w31,w32,limit));
- band1=band1||(origin.x<high.x && strong(w12,w13,w14,w22,w24,w32,w33,w34,limit));
- band1=band1||(origin.x>0 && origin.y<high.y && strong(w20,w21,w22,w30,w32,w40,w41,w42,limit));
- band1=band1||(origin.y<high.y && strong(w21,w22,w23,w31,w33,w41,w42,w43,limit));
- band1=band1||(origin.x<high.x && origin.y<high.y && strong(w22,w23,w24,w32,w34,w42,w43,w44,limit));
+ let t0=(ly+2u)*22u+(lx+2u);let t1=t0+22u;let t2=t1+22u;
+ let centre=dering_tile[t1+1u];
+ let g0=dering_grad[(ly+2u)*20u+(lx+2u)];
+ if any(g0!=vec2(0.0)) {return centre/maximum;}
+ let r0=(ly+1u)*20u+(lx+1u);let r1=r0+20u;let r2=r1+20u;
+ let band1=any(dering_grad[r0]!=vec2(0.0))
+  ||any(dering_grad[r0+1u]!=vec2(0.0))
+  ||any(dering_grad[r0+2u]!=vec2(0.0))
+  ||any(dering_grad[r1]!=vec2(0.0))
+  ||any(dering_grad[r1+2u]!=vec2(0.0))
+  ||any(dering_grad[r2]!=vec2(0.0))
+  ||any(dering_grad[r2+1u]!=vec2(0.0))
+  ||any(dering_grad[r2+2u]!=vec2(0.0));
  var ring_w=1.0;
  if !band1 {
-  var band2=false;
-  band2=band2||dering_ring2_hit(origin,high,-2,0,limit);
-  band2=band2||dering_ring2_hit(origin,high,2,0,limit);
-  band2=band2||dering_ring2_hit(origin,high,0,-2,limit);
-  band2=band2||dering_ring2_hit(origin,high,0,2,limit);
-  band2=band2||dering_ring2_hit(origin,high,-2,-2,limit);
-  band2=band2||dering_ring2_hit(origin,high,2,-2,limit);
-  band2=band2||dering_ring2_hit(origin,high,-2,2,limit);
-  band2=band2||dering_ring2_hit(origin,high,2,2,limit);
+  let g_top=ly*20u+lx;let g_mid=g_top+40u;let g_bot=g_mid+40u;
+  let band2=dering_ring2_cached(dering_grad[g_mid],-2.0,0.0)
+   ||dering_ring2_cached(dering_grad[g_mid+4u],2.0,0.0)
+   ||dering_ring2_cached(dering_grad[g_top+2u],0.0,-2.0)
+   ||dering_ring2_cached(dering_grad[g_bot+2u],0.0,2.0)
+   ||dering_ring2_cached(dering_grad[g_top],-2.0,-2.0)
+   ||dering_ring2_cached(dering_grad[g_top+4u],2.0,-2.0)
+   ||dering_ring2_cached(dering_grad[g_bot],-2.0,2.0)
+   ||dering_ring2_cached(dering_grad[g_bot+4u],2.0,2.0);
   if !band2 {return centre/maximum;}
   ring_w=0.5;
  }
- let sum=w11+w12+w13+w21+w22+w23+w31+w32+w33;
- let median=dering_median9(w11,w12,w13,w21,w22,w23,w31,w32,w33);
+ let w11=dering_tile[t0];let w12=dering_tile[t0+1u];let w13=dering_tile[t0+2u];
+ let w21=dering_tile[t1];let w23=dering_tile[t1+2u];
+ let w31=dering_tile[t2];let w32=dering_tile[t2+1u];let w33=dering_tile[t2+2u];
+ let sum=w11+w12+w13+w21+centre+w23+w31+w32+w33;
+ let median=dering_median9(w11,w12,w13,w21,centre,w23,w31,w32,w33);
  let dm=median-centre;let db=(sum-9.0*centre)/9.0;
  var d=0.0;
  if dm*db>0.0 {d=select(db,dm,abs(dm)<abs(db));}
@@ -255,40 +282,12 @@ fn restore_dering(at:vec2<u32>,size:vec2<u32>)->f32 {
  let step_scale=select(ring_w,0.5*ring_w,gentle_sd_cleanup());
  return clamp(centre+step_scale*d*f,0.0,maximum)/maximum;
 }
-fn dering_chroma_edge(c:vec2<i32>,luma_high:vec2<i32>,limit:f32)->bool {
- for(var j=0;j<2;j++) {
-  for(var i=0;i<2;i++) {
-   let lp=vec2(2*c.x+i,2*c.y+j);
-   if lp.x<=luma_high.x&&lp.y<=luma_high.y {
-    let g=dering_luma_grad(lp,luma_high);
-    if dot(g,g)>limit {return true;}
-   }
-  }
- }
- return false;
-}
 fn dering_chroma_tap(plane:u32,p:vec2<i32>,chigh:vec2<i32>)->f32 {
  let q=vec2<u32>(clamp(p,vec2(0),chigh));
  return dering_source(plane,q.x,q.y);
 }
-fn restore_dering_chroma(plane:u32,at:vec2<u32>,csize:vec2<u32>,lsize:vec2<u32>)->f32 {
- let maximum=f32((1u<<params[8u])-1u);
- let scale=f32(1u<<(params[8u]-8u));
- let limit=3600.0*scale*scale;
- let lhigh=vec2<i32>(lsize)-vec2(1);
- let chigh=vec2<i32>(csize)-vec2(1);
- let origin=vec2<i32>(at);
+fn dering_chroma_plane(plane:u32,origin:vec2<i32>,chigh:vec2<i32>,maximum:f32,cap:f32,step_scale:f32)->f32 {
  let centre=dering_chroma_tap(plane,origin,chigh);
- if dering_chroma_edge(origin,lhigh,limit) {return centre/maximum;}
- var near=false;
- for(var dy=-1;dy<=1;dy++) {
-  for(var dx=-1;dx<=1;dx++) {
-   if dx==0&&dy==0 {continue;}
-   let n=origin+vec2(dx,dy);
-   if n.x>=0&&n.x<=chigh.x&&n.y>=0&&n.y<=chigh.y&&dering_chroma_edge(n,lhigh,limit) {near=true;}
-  }
- }
- if !near {return centre/maximum;}
  let c00=dering_chroma_tap(plane,origin+vec2(-1,-1),chigh);
  let c01=dering_chroma_tap(plane,origin+vec2(0,-1),chigh);
  let c02=dering_chroma_tap(plane,origin+vec2(1,-1),chigh);
@@ -302,10 +301,29 @@ fn restore_dering_chroma(plane:u32,at:vec2<u32>,csize:vec2<u32>,lsize:vec2<u32>)
  let dm=median-centre;let db=(sum-9.0*centre)/9.0;
  var d=0.0;
  if dm*db>0.0 {d=select(db,dm,abs(dm)<abs(db));}
- let cap=select(12.0,6.0,((params[838u]>>1u)&1u)!=0u)*scale;
  let f=clamp((2.0*cap-abs(d))/cap,0.0,1.0);
- let step_scale=select(1.0,0.5,gentle_sd_cleanup());
  return clamp(centre+step_scale*d*f,0.0,maximum)/maximum;
+}
+fn restore_dering_chroma_pair(at:vec2<u32>,csize:vec2<u32>)->vec2<f32> {
+ let maximum=f32((1u<<params[8u])-1u);
+ let cx=(at.x%8u)+1u;let cy=(at.y%8u)+1u;
+ let cr0=(cy-1u)*10u+(cx-1u);let cr1=cr0+10u;let cr2=cr1+10u;
+ let own=dering_cedge[cr1+1u]!=0u;
+ let near=(dering_cedge[cr0]|dering_cedge[cr0+1u]|dering_cedge[cr0+2u]
+  |dering_cedge[cr1]|dering_cedge[cr1+2u]
+  |dering_cedge[cr2]|dering_cedge[cr2+1u]|dering_cedge[cr2+2u])!=0u;
+ if own||!near {
+  return vec2(dering_source(1u,at.x,at.y)/maximum,dering_source(2u,at.x,at.y)/maximum);
+ }
+ let scale=f32(1u<<(params[8u]-8u));
+ let chigh=vec2<i32>(csize)-vec2(1);
+ let origin=vec2<i32>(at);
+ let cap=select(12.0,6.0,((params[838u]>>1u)&1u)!=0u)*scale;
+ let step_scale=select(1.0,0.5,gentle_sd_cleanup());
+ return vec2(
+  dering_chroma_plane(1u,origin,chigh,maximum,cap,step_scale),
+  dering_chroma_plane(2u,origin,chigh,maximum,cap,step_scale),
+ );
 }
 
 // libplacebo v7.360.0 pl_shader_deband: nearest samples, threshold/1000,
@@ -425,8 +443,11 @@ fn restore_planes(at:vec2<u32>) {
  var base=0u;var a=0.0;var b=0.0;
  if dispatch.mode==10u {
   base=region_base(4u);
-  a=restore_dering(vec2(x,at.y),size);
-  b=restore_dering(second,size);
+  let lx_a=(at.x%8u)*2u;
+  let lx_b=select(lx_a+1u,lx_a,x+1u>=size.x);
+  let ly=at.y%8u;
+  a=restore_dering(lx_a,ly);
+  b=restore_dering(lx_b,ly);
  } else if dispatch.mode==9u {
   base=region_base(8u);
   a=restore_clean(0u,vec2(x,at.y),size);
@@ -439,7 +460,7 @@ fn restore_planes(at:vec2<u32>) {
  let chroma=(size+vec2(1u))/2u;
  if all(at<chroma) {
   var cb=0.0;var cr=0.0;
-  if dispatch.mode==10u {cb=restore_dering_chroma(1u,at,chroma,size);cr=restore_dering_chroma(2u,at,chroma,size);}
+  if dispatch.mode==10u {let uv=restore_dering_chroma_pair(at,chroma);cb=uv.x;cr=uv.y;}
   else if dispatch.mode==9u {cb=restore_clean(1u,at,chroma);cr=restore_clean(2u,at,chroma);}
   else if anime_source_detail() {cb=source_code(1u,at.x,at.y)/maximum;cr=source_code(2u,at.x,at.y)/maximum;}
   else {cb=restore_deband(1u,at,chroma);cr=restore_deband(2u,at,chroma);}
@@ -1185,6 +1206,7 @@ fn main(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(local_invocation_i
  }
  if dispatch.mode==0u {wide_preload_uv(gid.xy,local);}
  if dispatch.mode==1u {polar_preload_rgb(gid.xy,local);}
+ if dispatch.mode==10u {dering_preload(gid.xy,local);}
  let at=gid.xy;if at.x>=dispatch.width||at.y>=dispatch.height{return;}
  if dispatch.mode==8u||dispatch.mode==9u||dispatch.mode==10u {restore_planes(at);return;}
  var result=vec3<f32>(0.0);var destination_at=at;

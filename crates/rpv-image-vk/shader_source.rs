@@ -181,7 +181,7 @@ pub fn with_denoise(production: &str) -> String {
             .replace(
                 preload,
                 &format!(
-                    "{preload}\n if dispatch.mode==17u {{guard_preload(gid.xy,local);}}\n if dispatch.mode==11u {{denoise_preload(gid.xy,local);}}"
+                    "{preload}\n if dispatch.mode==17u {{guard_preload(gid.xy,local);}}\n if dispatch.mode==11u {{denoise_preload(gid.xy,local);}}\n if dispatch.mode==12u {{dering_preload(gid.xy,local);}}"
                 ),
             )
             .replace(
@@ -1182,8 +1182,8 @@ mod tests {
         let normalized = workgroup_layout(&raw);
         assert_eq!(
             strides(&raw).len(),
-            // Two storage arrays plus three workgroup arrays (chroma tiles, polar tile).
-            5,
+            // Two storage arrays plus six workgroup arrays (chroma tiles, polar tile, dering tiles).
+            8,
             "negative control no longer reproduces Naga workgroup decoration"
         );
         assert_eq!(

@@ -82,8 +82,8 @@ fn contour_matches_cpu_in_native_code_units_in_every_stage_order_and_off_is_byte
                         );
                         assert_eq!(output, retained);
                         let packed = packed.unwrap();
-                        // Cleanup feeds the contour through UNORM16 and its own cap.
-                        let tolerance = if clean { 0.1 } else { 0.0081 };
+                        // Cleanup and 2-pass continuous-variance deband feed through UNORM16.
+                        let tolerance = if clean || deband { 0.1 } else { 0.0081 };
                         let mut luma_guide = planes[0].clone();
                         if clean {
                             luma_guide = restore::clean(
