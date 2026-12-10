@@ -2179,8 +2179,9 @@ impl Gpu {
         }
         let bits = self.timestamp_bits();
         let costs = self.cost_key(Some(hash), size, true, [0; 32]);
-        let (fma, coop, coop_subgroup, storage16, has_memory_budget, queue, family) = (
+        let (fma, int8, coop, coop_subgroup, storage16, has_memory_budget, queue, family) = (
             self.quality_fma,
+            self.quality_int8,
             self.quality_coop,
             self.quality_coop_subgroup,
             self.quality_storage16,
@@ -2197,7 +2198,7 @@ impl Gpu {
                 let owner: Arc<dyn DeviceOwner> = Arc::new(Owner {
                     ctx,
                     fma,
-                    int8: true,
+                    int8,
                     coop,
                     coop_subgroup,
                     storage16,

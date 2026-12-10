@@ -726,12 +726,15 @@ impl Plan {
         owner
             .check()
             .map_err(|e| inv(format!("device is not usable: {e}")))?;
+        // A device created without shaderInt8 and shaderIntegerDotProduct never gets a packed variant (its
+        // pipelines would need them); the generic loop is the same arithmetic in float, 80-300 times slower.
+        let variants = !generic_only() && owner.int8_dot_enabled();
         let forms = if int8 {
-            Forms::int8(model, !generic_only())?
+            Forms::int8(model, variants)?
         } else {
             Forms::floats(model)
         };
-        let use_coop = int8 && owner.coop_matrix_int8_16x16x32() && !no_coop() && !generic_only();
+        let use_coop = int8 && variants && owner.coop_matrix_int8_16x16x32() && !no_coop();
         let layout = model.plan_with(input, budget, &forms)?;
         // The first convolution of a variant keeps the float layout of the weights (dequantised).
         let packed_weights: Vec<bool> = forms

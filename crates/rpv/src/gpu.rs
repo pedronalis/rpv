@@ -373,7 +373,9 @@ impl Gpu {
         let quality_fma = has(khr::shader_fma::NAME)
             && q_fma.shader_fma_float32 != 0
             && controls.shader_rounding_mode_rte_float32 != 0;
-        let quality_int8 = api_version >= vk::API_VERSION_1_3
+        // Test hook `RPV_TEST_NO_INT8`: a card without int8 dot products (the network's generic loop).
+        let quality_int8 = std::env::var_os("RPV_TEST_NO_INT8").is_none()
+            && api_version >= vk::API_VERSION_1_3
             && q12.shader_int8 != 0
             && q13.shader_integer_dot_product != 0;
         let quality_coop_support = if quality_int8 {
