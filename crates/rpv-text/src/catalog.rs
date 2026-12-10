@@ -1448,6 +1448,10 @@ mod tests {
 
     #[test]
     fn system_discovery_falls_back_by_cmap_for_japanese_and_arabic() {
+        if !has_arial() || !Path::new(CJK).exists() {
+            eprintln!("skipping: Arial or Noto Sans CJK not installed");
+            return;
+        }
         let mut catalog = Catalog::discover(&[], None);
         let (packed, width) = catalog.pack("字幕 مرحبا", 48.0, 1200, 80).unwrap();
         assert!(width > 100);
@@ -1667,6 +1671,10 @@ mod tests {
     #[test]
     fn requested_family_is_tried_before_its_alias() {
         // A face named `Arial` exists, so the Arial alias list must not jump to Liberation Sans.
+        if !has_arial() {
+            eprintln!("skipping: Arial not installed");
+            return;
+        }
         let catalog = Catalog::discover(&[], None);
         let Some(face) = catalog.select("Arial", 400, false, 'A') else {
             eprintln!("skipping: Arial not installed");

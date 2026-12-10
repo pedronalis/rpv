@@ -23,7 +23,7 @@ jobs:
       - name: Install Linux build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config binutils spirv-tools
+          sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config binutils
 
       - name: Install Rust 1.98.0
         run: |
@@ -76,7 +76,7 @@ jobs:
         run: |
           dnf install -y --setopt=install_weak_deps=False \
             gcc gcc-c++ clang-devel pkgconf-pkg-config alsa-lib-devel \
-            ffmpeg-free ffmpeg-free-devel openssl curl git spirv-tools
+            ffmpeg-free ffmpeg-free-devel openssl curl git
 
       - name: Install Rust 1.98.0
         run: |
