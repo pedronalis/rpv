@@ -1656,7 +1656,10 @@ mod tests {
             ("serif", "Noto Serif"),
             ("monospace", "JetBrainsMono NFM"),
         ] {
-            let Some(expected) = catalog.select(target, 400, false, 'A') else {
+            let Some(expected) = catalog
+                .select(target, 400, false, 'A')
+                .filter(|face| face.family.eq_ignore_ascii_case(target))
+            else {
                 eprintln!("skipping alias {alias}: target family {target} not installed");
                 continue;
             };
