@@ -319,7 +319,8 @@ const LEVELS: usize = 4;
 /// reaches 64 pixels either side of the block vote's camera (a whip pan of 40 pixels a frame
 /// blurs the blocks' vote away); level 0 settles the fraction.
 const GLOBAL_SEARCH: [(usize, u32, u32); 3] = [(3, 8, 1), (1, 2, 1), (0, 2, 2)];
-const GLOBAL_CANDIDATES: u64 = 289;
+// The largest square of candidates, and no motion after it.
+const GLOBAL_CANDIDATES: u64 = 17 * 17 + 1;
 /// The statistics word holding our estimator's camera (S10.5 pair, x low).
 const CAMERA_WORD: usize = 6;
 /// Our estimator's working memory: the pyramid levels below the flow resolution (one buffer per
@@ -373,7 +374,7 @@ impl Estimator {
     fn sums_at(&self) -> u64 {
         2 * self.per_direction + 2
     }
-    /// The word of `vectors` holding one direction's camera (`est_peak`, then `est_pick`).
+    /// The word of `vectors` holding one direction's camera (`est_pick`).
     fn camera_at(&self, direction: u32) -> u64 {
         2 * self.per_direction + direction as u64
     }
@@ -899,11 +900,6 @@ impl Motion {
                         false,
                     ),
                     (
-                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-est_peak.spv")).as_slice(),
-                        c"est_peak",
-                        false,
-                    ),
-                    (
                         include_bytes!(concat!(env!("OUT_DIR"), "/motion-est_global.spv"))
                             .as_slice(),
                         c"est_global",
@@ -912,6 +908,12 @@ impl Motion {
                     (
                         include_bytes!(concat!(env!("OUT_DIR"), "/motion-est_pick.spv")).as_slice(),
                         c"est_pick",
+                        false,
+                    ),
+                    (
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-est_settle.spv"))
+                            .as_slice(),
+                        c"est_settle",
                         false,
                     ),
                 ])
@@ -1645,6 +1647,55 @@ impl Motion {
                 d.cmd_dispatch(cmd, dst.width.div_ceil(8), dst.height.div_ceil(8), 1);
                 compute_barrier(&d, cmd);
             }
+            // The camera by the whole picture first, coarsest level from no motion: every level
+            // of the block search then tries it.
+            for (n, (level, radius, step)) in GLOBAL_SEARCH.into_iter().enumerate() {
+                let (e, at) = est.levels[level];
+                let mut p = *base;
+                p.count = level as u32;
+                let [w, h] = size(e);
+                p.nb[0] = [w, h, 0.0, 0.0];
+                p.nb[1] = [
+                    at as f32,
+                    est.camera_at(0) as f32,
+                    est.sums_at() as f32,
+                    0.0,
+                ];
+                p.nb[2] = [radius as f32, step as f32, f32::from(n == 0), 0.0];
+                push(&p);
+                d.cmd_bind_pipeline(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.resources.pipelines[16],
+                );
+                d.cmd_dispatch(cmd, (2 * radius + 1).pow(2) + 1, 1, 1);
+                compute_barrier(&d, cmd);
+                d.cmd_bind_pipeline(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.resources.pipelines[17],
+                );
+                d.cmd_dispatch(cmd, 1, 1, 1);
+                compute_barrier(&d, cmd);
+            }
+            // Blocks vote on the camera, before the block search tries it.
+            {
+                let mut p = *base;
+                p.count = 0;
+                let grid = Estimator::grid(est.levels[0].0);
+                let [w, h] = size(est.levels[0].0);
+                p.nb[0] = [w, h, 0.0, 0.0];
+                p.nb[1] = [0.0, est.camera_at(0) as f32, 0.0, 0.0];
+                p.nb[2] = [grid.0 as f32, grid.1 as f32, 0.0, 0.0];
+                push(&p);
+                d.cmd_bind_pipeline(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.resources.pipelines[18],
+                );
+                d.cmd_dispatch(cmd, 1, 1, 1);
+                compute_barrier(&d, cmd);
+            }
             // The search, coarsest level first: a full search there, then each finer level
             // refines its parent's vectors.
             d.cmd_bind_pipeline(
@@ -1690,66 +1741,6 @@ impl Motion {
                     d.cmd_dispatch(cmd, grid.0.div_ceil(8), grid.1.div_ceil(8), 1);
                 }
                 compute_barrier(&d, cmd);
-                // The camera from the level above the finest, which the finest tries everywhere.
-                if k == 1 {
-                    d.cmd_bind_pipeline(
-                        cmd,
-                        vk::PipelineBindPoint::COMPUTE,
-                        self.resources.pipelines[16],
-                    );
-                    for direction in 0..2 {
-                        let mut p = *base;
-                        p.count = 1;
-                        p.local = direction;
-                        let [w, h] = size(e);
-                        p.nb[0] = [w, h, 0.0, 0.0];
-                        p.nb[1] = [
-                            at as f32,
-                            est.vectors_at(direction, 1) as f32,
-                            est.camera_at(direction) as f32,
-                            0.0,
-                        ];
-                        p.nb[2] = [grid.0 as f32, grid.1 as f32, 0.0, 0.0];
-                        push(&p);
-                        d.cmd_dispatch(cmd, 1, 1, 1);
-                    }
-                    compute_barrier(&d, cmd);
-                    // Then the forward camera by the whole picture, which the pair keeps.
-                    for (level, radius, step) in GLOBAL_SEARCH {
-                        let (e, at) = est.levels[level];
-                        let mut p = *base;
-                        p.count = level as u32;
-                        let [w, h] = size(e);
-                        p.nb[0] = [w, h, 0.0, 0.0];
-                        p.nb[1] = [
-                            at as f32,
-                            est.camera_at(0) as f32,
-                            est.sums_at() as f32,
-                            0.0,
-                        ];
-                        p.nb[2] = [radius as f32, step as f32, 0.0, 0.0];
-                        push(&p);
-                        d.cmd_bind_pipeline(
-                            cmd,
-                            vk::PipelineBindPoint::COMPUTE,
-                            self.resources.pipelines[17],
-                        );
-                        d.cmd_dispatch(cmd, (2 * radius + 1).pow(2), 1, 1);
-                        compute_barrier(&d, cmd);
-                        d.cmd_bind_pipeline(
-                            cmd,
-                            vk::PipelineBindPoint::COMPUTE,
-                            self.resources.pipelines[18],
-                        );
-                        d.cmd_dispatch(cmd, 1, 1, 1);
-                        compute_barrier(&d, cmd);
-                    }
-                    d.cmd_bind_pipeline(
-                        cmd,
-                        vk::PipelineBindPoint::COMPUTE,
-                        self.resources.pipelines[15],
-                    );
-                }
             }
             // The finest vectors into the flow images, where the accelerator would write them.
             let v = self.vectors();

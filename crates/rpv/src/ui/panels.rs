@@ -673,17 +673,10 @@ fn ladder(
     }
     let names = choice_names(key, p.lang);
     let refused = key == Key::Interp && view.full_refused;
-    // Without the flow only "Câmera" is struck through ("Leve" runs on our estimator, "Completa"
-    // through rife2x), and the card does "Desligada" when `rpv.conf` asks for it.
-    let no_flow = key == Key::Interp && view.no_optical_flow;
-    let needs_flow = |i: usize| no_flow && !crate::settings::INTERP[i].runs_without_optical_flow();
     let mut active = view.values.active(key);
     if refused && active == FULL_MOTION {
         // The engine runs the camera mode instead.
         active = FULL_MOTION - 1;
-    }
-    if needs_flow(active) {
-        active = 0;
     }
     let (lk, d) = (cfg.word.size / 58.0, p.density());
     let line = (84.0 * lk).max(FLOOR_TARGET * d);
@@ -694,7 +687,7 @@ fn ladder(
     let word_x = x + 60.0 * lk;
     let (mut y, mut above): (f32, Option<f32>) = (top, None);
     for (i, name) in names.iter().enumerate() {
-        let step = if (refused && i == FULL_MOTION) || needs_flow(i) {
+        let step = if refused && i == FULL_MOTION {
             Step::Refused
         } else if i == active {
             Step::Active
@@ -745,7 +738,6 @@ fn ladder(
         let area = p.rect(x, y, x + width, y + line);
         let alpha = match step {
             Step::Active => 1.0,
-            Step::Refused if no_flow => 0.26,
             _ if rows.hovered(state, area) => DIM,
             Step::Passed => SOFT,
             Step::Ahead => 0.40,
@@ -772,31 +764,10 @@ fn ladder(
         }
         p.hits.push(HitRect {
             rect: area,
-            action: if no_flow && step == Step::Refused {
-                Action::Inside
-            } else {
-                Action::Setting(key, Some(i as u8))
-            },
+            action: Action::Setting(key, Some(i as u8)),
         });
         rows.end(p, y, baseline, y + line);
         y += line;
-        if no_flow && i + 1 == FULL_MOTION {
-            // The reason under the struck modes, as the network's kinds under "Redesenhada".
-            let reason = [Msg::NoOpticalFlow.text(p.lang)];
-            let (baseline, bottom) = cfg.kinds.draw_in(
-                p,
-                Some(rows),
-                state,
-                &reason,
-                None,
-                (word_x, x + width, y),
-                &|_| Action::Inside,
-                measure,
-            );
-            let bottom = bottom + p.f(6.0, 2.0);
-            rows.end(p, y, baseline, bottom);
-            y = bottom;
-        }
         if key == Key::ImageQuality && i == REDRAWN && step == Step::Active {
             // `.kind`: the network's kinds; "Desligada" is the steps above.
             let kinds = &choice_names(Key::ImageNeural, p.lang)[1..];

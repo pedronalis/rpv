@@ -1971,7 +1971,6 @@ impl Gpu {
         hdr: bool,
         frame: &Frame,
         interp_available: bool,
-        optical_flow: bool,
     ) -> (rpv::interp::Mode, bool) {
         use rpv::stats::InterpOff;
         if let Some(off) = paired_mode_unavailable_guard(interp_available) {
@@ -1982,12 +1981,6 @@ impl Gpu {
             return off;
         }
         let (mode, rife2x) = self.paired_mode_of(setting, hdr, frame);
-        if let Some(why) = without_flow(optical_flow, rife2x, mode, setting) {
-            let n = &mut self.quality_neural;
-            n.interp = rpv::interp::Mode::Off;
-            n.mode_off = why;
-            return (rpv::interp::Mode::Off, false);
-        }
         let beside_state = self.rife2x_beside_ro();
         let n = &mut self.quality_neural;
         if rife2x {
@@ -5092,22 +5085,6 @@ fn paired_mode_unavailable_guard(interp_available: bool) -> Option<(rpv::interp:
     (!interp_available).then_some((rpv::interp::Mode::Off, false))
 }
 
-/// Without the optical-flow accelerator only rife2x and the light mode (the camera alone, from
-/// our estimator) interpolate: any other answer turns off, with the card as the reason when the
-/// setting asked for a mode.
-fn without_flow(
-    optical_flow: bool,
-    rife2x: bool,
-    mode: rpv::interp::Mode,
-    setting: rpv::interp::Mode,
-) -> Option<Option<rpv::stats::InterpOff>> {
-    (!optical_flow && !rife2x && mode != rpv::interp::Mode::Steady).then(|| {
-        (setting != rpv::interp::Mode::Off).then_some(rpv::stats::InterpOff::Engine(
-            rpv::stats::EngineReason::NoOpticalFlow,
-        ))
-    })
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PairedSubmitGate {
     ReleaseMotionFailed,
@@ -5769,24 +5746,6 @@ mod tests {
             Some((rpv::interp::Mode::Off, false))
         );
         assert_eq!(paired_mode_unavailable_guard(true), None);
-    }
-
-    #[test]
-    fn without_optical_flow_only_rife2x_interpolates() {
-        use rpv::interp::Mode;
-        use rpv::stats::{EngineReason, InterpOff};
-        let card = Some(Some(InterpOff::Engine(EngineReason::NoOpticalFlow)));
-        // rife2x needs no flow: it runs whatever the card.
-        assert_eq!(without_flow(false, true, Mode::All, Mode::All), None);
-        // The light mode needs only the camera, which our estimator measures.
-        assert_eq!(without_flow(false, false, Mode::Steady, Mode::Steady), None);
-        assert_eq!(without_flow(false, false, Mode::Steady, Mode::Camera), None);
-        // Every other classic answer turns off on such a card, with the card as the reason.
-        assert_eq!(without_flow(false, false, Mode::All, Mode::All), card);
-        assert_eq!(without_flow(false, false, Mode::Camera, Mode::Camera), card);
-        assert_eq!(without_flow(false, false, Mode::Off, Mode::Off), Some(None));
-        // With the accelerator nothing changes.
-        assert_eq!(without_flow(true, false, Mode::Camera, Mode::Camera), None);
     }
 
     #[test]

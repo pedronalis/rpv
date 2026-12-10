@@ -742,13 +742,6 @@ impl Gpu {
         self.decode_context.as_ref()
     }
 
-    /// The card decodes video but has no optical-flow accelerator: no interpolation mode can run.
-    pub fn no_optical_flow(&self) -> bool {
-        self.decode_context
-            .as_ref()
-            .is_some_and(|c| c.optical_flow.is_none())
-    }
-
     fn default_linear_format(&self) -> vk::Format {
         if self.quality_float16 {
             vk::Format::R16G16B16A16_SFLOAT

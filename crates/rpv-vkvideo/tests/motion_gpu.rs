@@ -1897,9 +1897,13 @@ fn check_smooth_warp(step: f64, disc: Option<f64>, t: f32, shift: f32) {
     for y in 0..ch - 1 {
         for x in 0..cw - 1 {
             let d = moved[y * cw + x];
-            off_range += usize::from(d < -0.15 || d > carried as f64 + 0.15);
+            // Where a's chroma kernel (taps 3 samples back) reaches past its entering edge, the
+            // clamped taps shift the phase up to ~0.17 px; elsewhere 0.15.
+            let clamped = (x as f64 * 2.0 + 1.0 - carried as f64) < 7.0;
+            let slack = if clamped { 0.2 } else { 0.15 };
+            off_range += usize::from(d < -0.15 || d > carried as f64 + slack);
             if far(x as f64 * 2.0 + 1.0, y as f64 * 2.0 + 1.0) {
-                off_far += usize::from((d - carried as f64).abs() > 0.15);
+                off_far += usize::from((d - carried as f64).abs() > slack);
                 if x == 0 {
                     edge = edge.max((d - carried as f64).abs());
                 }
@@ -2781,7 +2785,9 @@ fn synth_canvas_camera_matches_direct_lanczos_and_letterbox() {
         )
     };
     let a = motion.upload(&make_frame(0.0)).unwrap();
-    let b = motion.upload(&make_frame(3.0)).unwrap();
+    // A fraction of a pixel: a whole-pixel pan read exactly leaves no residual, and case 2's hold
+    // would have nothing to hold on.
+    let b = motion.upload(&make_frame(3.25)).unwrap();
     let pair = motion.analyze(&a, &b).unwrap();
 
     let d = &ctx.device;
@@ -3712,6 +3718,41 @@ fn estimator_vectors_on_one_pair() {
     println!("textured y [nv, ours]: {:?}", top(&ty));
     for (x, y) in [(960, 520), (400, 300), (1500, 700), (700, 800), (1200, 200)] {
         let i = y / 4 * vw + x / 4;
-        println!("({x},{y}): nv {:?} ours {:?}", fnv[i], fo[i]);
+        if i < fo.len() {
+            println!("({x},{y}): nv {:?} ours {:?}", fnv[i], fo[i]);
+        }
+    }
+    // Where forward and backward disagree (f + b(p + f) over 1.5 px), in 64-pixel cells.
+    let bnv = nv.debug_flow(&pn, 1).unwrap();
+    let bo = ours.debug_flow(&po, 1).unwrap();
+    let vh = fo.len() / vw;
+    for (name, f, b) in [("nv", &fnv, &bnv), ("ours", &fo, &bo)] {
+        let (cw, ch) = (vw.div_ceil(16), vh.div_ceil(16));
+        let mut cells = vec![0usize; cw * ch];
+        let mut off = 0;
+        for (i, v) in f.iter().enumerate() {
+            let (x, y) = (i % vw, i / vw);
+            let to = |c: usize, d: i16, n: usize| {
+                (c as f32 + d as f32 / 32.0 / 4.0)
+                    .round()
+                    .clamp(0.0, n as f32 - 1.0) as usize
+            };
+            let j = to(y, v[1], vh) * vw + to(x, v[0], vw);
+            let e = (v[0] as f32 + b[j][0] as f32).hypot(v[1] as f32 + b[j][1] as f32) / 32.0;
+            if e > 1.5 {
+                off += 1;
+                cells[y / 16 * cw + x / 16] += 1;
+            }
+        }
+        println!("{name}: {off}/{} blocks disagree", f.len());
+        for r in 0..ch {
+            let row: String = (0..cw)
+                .map(|c| match cells[r * cw + c] * 10 / 256 {
+                    0 => '.',
+                    n => char::from_digit(n.min(9) as u32, 10).unwrap(),
+                })
+                .collect();
+            println!("  {row}");
+        }
     }
 }

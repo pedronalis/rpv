@@ -1778,11 +1778,9 @@ impl App {
                 // The panel's path: the engine changes and the choice is written to `rpv.conf`.
                 self.change_setting(el, rpv::settings::Key::Interp, None);
                 let quality = self.gpu.as_ref().is_some_and(|g| g.image_quality_enabled());
-                let no_flow = self.gpu.as_ref().is_some_and(|g| g.no_optical_flow());
                 Some(Notice::Interp(interp_notice(
                     self.settings.interp,
                     quality,
-                    no_flow,
                     self.interp.unavailable.is_some(),
                 )))
             }
@@ -2569,24 +2567,10 @@ impl App {
             }
             _ => {
                 let active = self.settings.active(key);
-                let Some(mut index) =
-                    picked(active, choice.map(usize::from), Settings::choices(key))
+                let Some(index) = picked(active, choice.map(usize::from), Settings::choices(key))
                 else {
                     return;
                 };
-                // A card without optical flow takes only the modes that run without it: a click
-                // on another does nothing, the key steps over them.
-                if key == Key::Interp && self.gpu.as_ref().is_some_and(|g| g.no_optical_flow()) {
-                    let runs = |i: usize| rpv::settings::INTERP[i].runs_without_optical_flow();
-                    if choice.is_none() {
-                        while !runs(index) {
-                            index = (index + 1) % rpv::settings::INTERP.len();
-                        }
-                    }
-                    if !runs(index) || index == active {
-                        return;
-                    }
-                }
                 self.settings.choose(key, index);
             }
         }
@@ -3297,13 +3281,11 @@ impl App {
                             .metadata;
                         // PQ or HLG.
                         let hdr = matches!(metadata.color.value.transfer, 16 | 18);
-                        // Without optical flow only rife2x runs: `paired_mode` turns the rest off.
                         let (mode, rife2x) = gpu.paired_mode(
                             self.settings.interp,
                             hdr,
                             source,
                             self.interp.unavailable.is_none(),
-                            !gpu.no_optical_flow(),
                         );
                         if (mode, rife2x) != (self.interp.mode, self.interp.rife2x) {
                             self.interp.mode = mode;
@@ -3427,7 +3409,6 @@ impl App {
                     let home_settings = (self.ui.panel == rpv::ui::Panel::Settings).then(|| {
                         rpv::ui::SettingsView {
                             full_refused: false,
-                            no_optical_flow: gpu.no_optical_flow(),
                             looks: rpv::sub_style::all(&self.sub_styles, self.settings.sub_size),
                             families: if self.ui.looks == rpv::ui::LooksPage::Fonts {
                                 self.font_families.clone().unwrap_or_default()
@@ -3525,7 +3506,6 @@ impl App {
                     let settings = (self.ui.panel == rpv::ui::Panel::Settings).then(|| {
                         rpv::ui::SettingsView {
                             full_refused: gpu.full_motion_refused(),
-                            no_optical_flow: gpu.no_optical_flow(),
                             looks: rpv::sub_style::all(&self.sub_styles, self.settings.sub_size),
                             families: if self.ui.looks == rpv::ui::LooksPage::Fonts {
                                 self.font_families.clone().unwrap_or_default()
@@ -4014,7 +3994,6 @@ impl App {
             let home_settings =
                 (self.ui.panel == rpv::ui::Panel::Settings).then(|| rpv::ui::SettingsView {
                     full_refused: false,
-                    no_optical_flow: gpu.no_optical_flow(),
                     looks: rpv::sub_style::all(&self.sub_styles, self.settings.sub_size),
                     families: if self.ui.looks == rpv::ui::LooksPage::Fonts {
                         self.font_families.clone().unwrap_or_default()
@@ -4344,11 +4323,10 @@ fn is_double_click(
 fn interp_notice(
     asked: rpv::interp::Mode,
     quality: bool,
-    no_flow: bool,
     unavailable: bool,
 ) -> Option<rpv::interp::Mode> {
     use rpv::interp::Mode;
-    let runs = quality && !unavailable && (!no_flow || asked.runs_without_optical_flow());
+    let runs = quality && !unavailable;
     (asked == Mode::Off || runs).then_some(asked)
 }
 
@@ -4695,24 +4673,13 @@ fn fill_stats(
     (interp, setting): (&rpv::interp::Interp, rpv::interp::Mode),
     gpu: &gpu::Gpu,
 ) {
-    // A card without optical flow runs rife2x and the light mode: a mode that needs the flow
-    // says so.
-    let no_flow = gpu.no_optical_flow();
-    let off = if no_flow && !setting.runs_without_optical_flow() {
-        Some(rpv::stats::InterpOff::Engine(
-            rpv::stats::EngineReason::NoOpticalFlow,
-        ))
-    } else {
-        rpv::stats::interp_off(
-            setting,
-            gpu.quality_off(),
-            interp.unavailable,
-            gpu.interp_mode_off(),
-        )
-    };
-    let runs = gpu.image_quality_enabled()
-        && interp.unavailable.is_none()
-        && (!no_flow || interp.rife2x || interp.mode == rpv::interp::Mode::Steady);
+    let off = rpv::stats::interp_off(
+        setting,
+        gpu.quality_off(),
+        interp.unavailable,
+        gpu.interp_mode_off(),
+    );
+    let runs = gpu.image_quality_enabled() && interp.unavailable.is_none();
     stats.interp_setting = setting;
     stats.interp = if runs {
         interp.mode
@@ -5829,26 +5796,13 @@ mod interp_notice_tests {
     #[test]
     fn the_notice_names_the_mode_asked_for_or_unavailable() {
         // The asked mode, whatever the engine still runs.
-        assert_eq!(
-            interp_notice(Mode::Camera, true, false, false),
-            Some(Mode::Camera)
-        );
-        assert_eq!(
-            interp_notice(Mode::Off, true, false, false),
-            Some(Mode::Off)
-        );
+        assert_eq!(interp_notice(Mode::Camera, true, false), Some(Mode::Camera));
+        assert_eq!(interp_notice(Mode::Off, true, false), Some(Mode::Off));
         // An engine that failed on this file: unavailable, except "off".
-        assert_eq!(interp_notice(Mode::All, true, false, true), None);
-        assert_eq!(interp_notice(Mode::Off, true, false, true), Some(Mode::Off));
-        // Without the flow "off", "steady" (our estimator) and "all" (rife2x) run; "camera" not.
-        assert_eq!(interp_notice(Mode::All, true, true, false), Some(Mode::All));
-        assert_eq!(
-            interp_notice(Mode::Steady, true, true, false),
-            Some(Mode::Steady)
-        );
-        assert_eq!(interp_notice(Mode::Camera, true, true, false), None);
+        assert_eq!(interp_notice(Mode::All, true, true), None);
+        assert_eq!(interp_notice(Mode::Off, true, true), Some(Mode::Off));
         // Without the image chain nothing interpolates.
-        assert_eq!(interp_notice(Mode::All, false, false, false), None);
+        assert_eq!(interp_notice(Mode::All, false, false), None);
     }
 }
 
