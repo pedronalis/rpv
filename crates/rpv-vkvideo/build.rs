@@ -55,6 +55,11 @@ fn main() {
             "warp_seed",
             "warp_rows",
             "warp_cols",
+            "est_down",
+            "est_search",
+            "est_peak",
+            "est_global",
+            "est_pick",
         ],
     );
     let files = ["src/grain-gaussian.wgsl", "src/grain.wgsl"];

@@ -673,10 +673,10 @@ fn ladder(
     }
     let names = choice_names(key, p.lang);
     let refused = key == Key::Interp && view.full_refused;
-    // Only "Desligada" and "Completa" (through rife2x) run without the flow: a mode that needs it
-    // is struck through, and the card does "Desligada" when `rpv.conf` asks for one.
+    // Without the flow only "Câmera" is struck through ("Leve" runs on our estimator, "Completa"
+    // through rife2x), and the card does "Desligada" when `rpv.conf` asks for it.
     let no_flow = key == Key::Interp && view.no_optical_flow;
-    let needs_flow = |i: usize| no_flow && (1..FULL_MOTION).contains(&i);
+    let needs_flow = |i: usize| no_flow && !crate::settings::INTERP[i].runs_without_optical_flow();
     let mut active = view.values.active(key);
     if refused && active == FULL_MOTION {
         // The engine runs the camera mode instead.

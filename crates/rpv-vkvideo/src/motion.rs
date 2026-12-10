@@ -89,7 +89,13 @@ impl Plane {
         flow_usage: vk::OpticalFlowUsageFlagsNV,
         usage: vk::ImageUsageFlags,
     ) -> Result<Self> {
-        let families = [ctx.compute_family, ctx.optical_flow.map_or(0, |f| f.0)];
+        let accelerated = !flow_usage.is_empty();
+        let families = [
+            ctx.compute_family,
+            ctx.optical_flow
+                .filter(|_| accelerated)
+                .map_or(ctx.compute_family, |f| f.0),
+        ];
         let mut of = vk::OpticalFlowImageFormatInfoNV::default().usage(flow_usage);
         let mut info = vk::ImageCreateInfo::default()
             .flags(if shader_format != format {
@@ -109,8 +115,10 @@ impl Plane {
             .samples(vk::SampleCountFlags::TYPE_1)
             .tiling(vk::ImageTiling::OPTIMAL)
             .usage(usage)
-            .initial_layout(vk::ImageLayout::UNDEFINED)
-            .push(&mut of);
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        if accelerated {
+            info = info.push(&mut of);
+        }
         info = if families[0] != families[1] {
             info.sharing_mode(vk::SharingMode::CONCURRENT)
                 .queue_family_indices(&families)
@@ -212,7 +220,7 @@ struct MotionPipelines {
     ctx: Arc<DeviceContext>,
     layout: vk::DescriptorSetLayout,
     pipeline_layout: vk::PipelineLayout,
-    pipelines: [vk::Pipeline; 14],
+    pipelines: [vk::Pipeline; 19],
     descriptors: vk::DescriptorPool,
 }
 impl Drop for MotionPipelines {
@@ -305,10 +313,86 @@ struct ClassifyInFlight {
     _earlier: Option<Arc<PairFlow>>,
 }
 
+/// Levels of our estimator's luma pyramid: the flow resolution and three halvings.
+const LEVELS: usize = 4;
+/// The whole-picture camera search: (level, radius, sampling step), coarse to fine. Level 3
+/// reaches 64 pixels either side of the block vote's camera (a whip pan of 40 pixels a frame
+/// blurs the blocks' vote away); level 0 settles the fraction.
+const GLOBAL_SEARCH: [(usize, u32, u32); 3] = [(3, 8, 1), (1, 2, 1), (0, 2, 2)];
+const GLOBAL_CANDIDATES: u64 = 289;
+/// The statistics word holding our estimator's camera (S10.5 pair, x low).
+const CAMERA_WORD: usize = 6;
+/// Our estimator's working memory: the pyramid levels below the flow resolution (one buffer per
+/// picture) and the vectors of every level, both directions.
+struct Estimator {
+    set: vk::DescriptorSet,
+    pyramid: [Buffer; 2],
+    vectors: Buffer,
+    /// Per level: its extent and where it starts in `pyramid` (level 0 is the luma image).
+    levels: [(vk::Extent2D, u64); LEVELS],
+    /// Vectors per direction, all levels.
+    per_direction: u64,
+}
+impl Estimator {
+    fn new(ctx: &Arc<DeviceContext>, extent: vk::Extent2D, set: vk::DescriptorSet) -> Result<Self> {
+        let mut levels = [(extent, 0); LEVELS];
+        let mut pixels = 0;
+        for k in 1..LEVELS {
+            let (e, _) = levels[k - 1];
+            let e = vk::Extent2D {
+                width: e.width.div_ceil(2),
+                height: e.height.div_ceil(2),
+            };
+            levels[k] = (e, pixels);
+            pixels += e.width as u64 * e.height as u64;
+        }
+        let storage = vk::BufferUsageFlags::STORAGE_BUFFER;
+        let mut est = Self {
+            set,
+            pyramid: [
+                Buffer::device_local(ctx, pixels.max(1) * 4, storage)?,
+                Buffer::device_local(ctx, pixels.max(1) * 4, storage)?,
+            ],
+            vectors: Buffer::device_local(ctx, 4, storage)?,
+            levels,
+            per_direction: 0,
+        };
+        est.per_direction = est.vectors_at(0, LEVELS);
+        est.vectors = Buffer::device_local(
+            ctx,
+            (2 * est.per_direction + 2 + GLOBAL_CANDIDATES) * 4,
+            storage | vk::BufferUsageFlags::TRANSFER_SRC,
+        )?;
+        Ok(est)
+    }
+    /// Vectors of a level: one per 4x4 block.
+    fn grid(e: vk::Extent2D) -> (u32, u32) {
+        (e.width.div_ceil(4), e.height.div_ceil(4))
+    }
+    /// Where `est_global` leaves its means, in words of `vectors`.
+    fn sums_at(&self) -> u64 {
+        2 * self.per_direction + 2
+    }
+    /// The word of `vectors` holding one direction's camera (`est_peak`, then `est_pick`).
+    fn camera_at(&self, direction: u32) -> u64 {
+        2 * self.per_direction + direction as u64
+    }
+    /// Where a level's vectors of one direction start in `vectors`, in words.
+    fn vectors_at(&self, direction: u32, level: usize) -> u64 {
+        direction as u64 * self.per_direction
+            + self.levels[..level]
+                .iter()
+                .map(|(e, _)| Self::grid(*e).0 as u64 * Self::grid(*e).1 as u64)
+                .sum::<u64>()
+    }
+}
+
 pub struct Motion {
     ctx: Arc<DeviceContext>,
     of: Option<ash::nv::optical_flow::Device>,
     session: vk::OpticalFlowSessionNV,
+    /// Our block-matching estimator, where the card has no flow accelerator.
+    estimator: Option<Estimator>,
     width: u32,
     height: u32,
     scale: u32,
@@ -458,16 +542,17 @@ impl Motion {
         height: u32,
         interval_ns: u64,
     ) -> Result<Self> {
-        let Some((flow_family, _)) = ctx.optical_flow else {
-            return Err(Error::Unsupported("optical flow unavailable".into()));
-        };
         let scale = Self::scale_for(width, height);
-        let flow_extent = vk::Extent2D {
-            width: width.div_ceil(scale).max(32),
-            height: height.div_ceil(scale).max(32),
-        };
+        let flow_extent = Self::flow_extent(width, height, scale);
         // 4x4 vectors, bilinear between them: 6x faster than 1x1 and steadier on camera motion.
         let grid = 4;
+        // Test hook: our estimator on a card that has the accelerator.
+        let accelerator = ctx
+            .optical_flow
+            .filter(|_| std::env::var_os("RPV_TEST_NO_OPTICAL_FLOW").is_none());
+        let Some((flow_family, _)) = accelerator else {
+            return Self::init(ctx, width, height, scale, grid, None, true);
+        };
         // Measured 12/11 on the 3080 Ti, both directions, per million flow pixels.
         let pixels = flow_extent.width as f64 * flow_extent.height as f64 / 1e6;
         let level = if pixels * 5.6e6 <= interval_ns as f64 * 0.5 {
@@ -507,8 +592,8 @@ impl Motion {
             height,
             scale,
             grid,
-            flow_extent,
             Some((of, session, flow_commands)),
+            false,
         )
     }
 
@@ -516,16 +601,19 @@ impl Motion {
     /// flow hardware or queue and skips vector/pyramid allocations.
     pub fn new_diff_only(ctx: &Arc<DeviceContext>, width: u32, height: u32) -> Result<Self> {
         let scale = Self::scale_for(width, height);
-        let flow_extent = vk::Extent2D {
-            width: width.div_ceil(scale).max(32),
-            height: height.div_ceil(scale).max(32),
-        };
-        Self::init(ctx, width, height, scale, 4, flow_extent, None)
+        Self::init(ctx, width, height, scale, 4, None, false)
     }
 
-    /// Whether this engine has an active optical-flow session (`Motion::new` vs `new_diff_only`).
+    fn flow_extent(width: u32, height: u32, scale: u32) -> vk::Extent2D {
+        vk::Extent2D {
+            width: width.div_ceil(scale).max(32),
+            height: height.div_ceil(scale).max(32),
+        }
+    }
+
+    /// Whether this engine measures motion vectors (`Motion::new` vs `new_diff_only`).
     pub fn has_flow(&self) -> bool {
-        self.of.is_some()
+        self.of.is_some() || self.estimator.is_some()
     }
 
     fn init(
@@ -534,15 +622,16 @@ impl Motion {
         height: u32,
         scale: u32,
         grid: u32,
-        flow_extent: vk::Extent2D,
         flow: Option<(
             ash::nv::optical_flow::Device,
             vk::OpticalFlowSessionNV,
             CommandPool,
         )>,
+        estimate: bool,
     ) -> Result<Self> {
+        let flow_extent = Self::flow_extent(width, height, scale);
         let compute = CommandPool::new(ctx, ctx.compute_family)?;
-        let c = compute.allocate(3)?;
+        let c = compute.allocate(if estimate { 4 } else { 3 })?;
         let (of, session, flow_cmd, flow_commands) = match flow {
             Some((of, session, fc)) => {
                 let f = fc.allocate(1)?;
@@ -551,7 +640,11 @@ impl Motion {
             None => (
                 None,
                 vk::OpticalFlowSessionNV::null(),
-                vk::CommandBuffer::null(),
+                if estimate {
+                    c[3]
+                } else {
+                    vk::CommandBuffer::null()
+                },
                 None,
             ),
         };
@@ -568,6 +661,7 @@ impl Motion {
             ctx: ctx.clone(),
             of,
             session,
+            estimator: None,
             width,
             height,
             scale,
@@ -625,6 +719,9 @@ impl Motion {
         m.classify_set = sets[3];
         let canvas_sets = m.allocate_sets(2)?;
         m.canvas_sets.copy_from_slice(&canvas_sets);
+        if estimate {
+            m.estimator = Some(Estimator::new(ctx, flow_extent, m.allocate_sets(1)?[0])?);
+        }
         m.uploads = m
             .compute
             .allocate(4)?
@@ -639,7 +736,7 @@ impl Motion {
             ctx: ctx.clone(),
             layout: vk::DescriptorSetLayout::null(),
             pipeline_layout: vk::PipelineLayout::null(),
-            pipelines: [vk::Pipeline::null(); 14],
+            pipelines: [vk::Pipeline::null(); 19],
             descriptors: vk::DescriptorPool::null(),
         };
         let kinds = [
@@ -680,7 +777,7 @@ impl Motion {
                     .stage_flags(vk::ShaderStageFlags::COMPUTE)
             })
             .collect();
-        let sets = (SLOTS + 6) as u32;
+        let sets = (SLOTS + 7) as u32;
         unsafe {
             res.layout = ctx
                 .device
@@ -788,6 +885,33 @@ impl Motion {
                         include_bytes!(concat!(env!("OUT_DIR"), "/motion-warp_cols.spv"))
                             .as_slice(),
                         c"warp_cols",
+                        false,
+                    ),
+                    (
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-est_down.spv")).as_slice(),
+                        c"est_down",
+                        false,
+                    ),
+                    (
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-est_search.spv"))
+                            .as_slice(),
+                        c"est_search",
+                        false,
+                    ),
+                    (
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-est_peak.spv")).as_slice(),
+                        c"est_peak",
+                        false,
+                    ),
+                    (
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-est_global.spv"))
+                            .as_slice(),
+                        c"est_global",
+                        false,
+                    ),
+                    (
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-est_pick.spv")).as_slice(),
+                        c"est_pick",
                         false,
                     ),
                 ])
@@ -1233,7 +1357,7 @@ impl Motion {
     }
     /// Starts measuring the pair a → b without waiting; `poll` returns it.
     pub fn begin(&mut self, a: &GpuFrame, b: &GpuFrame) -> Result<()> {
-        if self.of.is_none() {
+        if !self.has_flow() {
             return self.begin_diff(a, b);
         }
         self.check(a)?;
@@ -1261,7 +1385,11 @@ impl Motion {
                         self.flow_extent,
                         vk::Format::R8_UNORM,
                         vk::Format::R8_UNORM,
-                        vk::OpticalFlowUsageFlagsNV::INPUT,
+                        if self.of.is_some() {
+                            vk::OpticalFlowUsageFlagsNV::INPUT
+                        } else {
+                            vk::OpticalFlowUsageFlagsNV::empty()
+                        },
                         vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::SAMPLED,
                     )?,
                 };
@@ -1276,13 +1404,35 @@ impl Motion {
                 f.clone()
             }
             None => {
-                let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC;
-                let mk = |u, extent| {
-                    Plane::new(&self.ctx, extent, FLOW, vk::Format::R16G16_SINT, u, usage)
+                // Our estimator copies its vectors in, in the shader format.
+                let (format, nv, usage) = if self.of.is_some() {
+                    (
+                        FLOW,
+                        vk::OpticalFlowUsageFlagsNV::OUTPUT,
+                        vk::ImageUsageFlags::empty(),
+                    )
+                } else {
+                    (
+                        vk::Format::R16G16_SINT,
+                        vk::OpticalFlowUsageFlagsNV::empty(),
+                        vk::ImageUsageFlags::TRANSFER_DST,
+                    )
+                };
+                let usage =
+                    usage | vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC;
+                let mk = || {
+                    Plane::new(
+                        &self.ctx,
+                        self.vectors(),
+                        format,
+                        vk::Format::R16G16_SINT,
+                        nv,
+                        usage,
+                    )
                 };
                 let f = Arc::new(PairFlow {
-                    fwd: mk(vk::OpticalFlowUsageFlagsNV::OUTPUT, self.vectors())?,
-                    bwd: mk(vk::OpticalFlowUsageFlagsNV::OUTPUT, self.vectors())?,
+                    fwd: mk()?,
+                    bwd: mk()?,
                     evidence: Buffer::device_local(
                         &self.ctx,
                         self.vectors().width as u64 * self.vectors().height as u64 * 4,
@@ -1389,8 +1539,21 @@ impl Motion {
         lumas_done: u64,
         p: &Params,
     ) -> Result<(u64, vk::CommandBuffer)> {
+        // 2. Flow both ways, on the accelerator or with our estimator on the compute queue.
+        let flowed = match self.of.as_ref() {
+            Some(_) => self.accelerated_flow(flow, [luma_a, luma_b], lumas_done)?,
+            None => self.estimated_flow(flow, [luma_a, luma_b], lumas_done, p)?,
+        };
+        Ok((flowed, self.record_stats(a, b, flow, p)?))
+    }
+    /// The accelerator's flow both ways; returns the flow counter's value.
+    fn accelerated_flow(
+        &mut self,
+        flow: &Arc<PairFlow>,
+        [luma_a, luma_b]: [vk::ImageView; 2],
+        lumas_done: u64,
+    ) -> Result<u64> {
         let d = self.ctx.device.clone();
-        // 2. Flow both ways on the accelerator.
         let Some(of) = self.of.as_ref() else {
             return Err(Error::Unsupported("optical flow unavailable".into()));
         };
@@ -1428,8 +1591,203 @@ impl Motion {
             &[(self.timeline.handle, lumas_done)],
             true,
         )?;
-
-        // 3. Pair statistics.
+        Ok(flowed)
+    }
+    /// Our estimator's flow both ways on the compute queue, where the card has no accelerator:
+    /// block matching on a luma pyramid, coarse to fine, written as the accelerator's vectors.
+    /// Returns the flow counter's value.
+    fn estimated_flow(
+        &mut self,
+        flow: &Arc<PairFlow>,
+        [luma_a, luma_b]: [vk::ImageView; 2],
+        lumas_done: u64,
+        base: &Params,
+    ) -> Result<u64> {
+        let d = self.ctx.device.clone();
+        let Some(est) = self.estimator.as_ref() else {
+            return Err(Error::Unsupported("motion estimator unavailable".into()));
+        };
+        let set = est.set;
+        self.bind(
+            set,
+            &[(11, luma_a), (13, luma_b)],
+            &[
+                (17, &est.pyramid[0]),
+                (18, &est.pyramid[1]),
+                (9, &est.vectors),
+            ],
+        );
+        let cmd = self.analysis[1];
+        self.record(cmd)?;
+        let est = self.estimator.as_ref().unwrap();
+        let size = |e: vk::Extent2D| [e.width as f32, e.height as f32];
+        let layout = self.resources.pipeline_layout;
+        let push = |p: &Params| unsafe {
+            d.cmd_push_constants(cmd, layout, vk::ShaderStageFlags::COMPUTE, 0, p.bytes())
+        };
+        unsafe {
+            d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, layout, 0, &[set], &[]);
+            // The pyramid: each level the 2x2 mean of the one above, both pictures.
+            d.cmd_bind_pipeline(
+                cmd,
+                vk::PipelineBindPoint::COMPUTE,
+                self.resources.pipelines[14],
+            );
+            for k in 0..LEVELS - 1 {
+                let ((src, src_at), (dst, dst_at)) = (est.levels[k], est.levels[k + 1]);
+                let mut p = *base;
+                p.count = k as u32;
+                let [sw, sh] = size(src);
+                let [dw, dh] = size(dst);
+                p.nb[0] = [sw, sh, dw, dh];
+                p.nb[1] = [src_at as f32, dst_at as f32, 0.0, 0.0];
+                push(&p);
+                d.cmd_dispatch(cmd, dst.width.div_ceil(8), dst.height.div_ceil(8), 1);
+                compute_barrier(&d, cmd);
+            }
+            // The search, coarsest level first: a full search there, then each finer level
+            // refines its parent's vectors.
+            d.cmd_bind_pipeline(
+                cmd,
+                vk::PipelineBindPoint::COMPUTE,
+                self.resources.pipelines[15],
+            );
+            for k in (0..LEVELS).rev() {
+                let (e, at) = est.levels[k];
+                let grid = Estimator::grid(e);
+                let coarsest = k + 1 == LEVELS;
+                let parent = Estimator::grid(est.levels[(k + 1).min(LEVELS - 1)].0);
+                for direction in 0..2 {
+                    let mut p = *base;
+                    p.count = k as u32;
+                    p.local = direction;
+                    let [w, h] = size(e);
+                    p.nb[0] = [w, h, 0.0, 0.0];
+                    let parent_at = if coarsest {
+                        0
+                    } else {
+                        est.vectors_at(direction, k + 1)
+                    };
+                    p.nb[1] = [
+                        at as f32,
+                        parent_at as f32,
+                        est.vectors_at(direction, k) as f32,
+                        0.0,
+                    ];
+                    p.nb[2] = [
+                        grid.0 as f32,
+                        grid.1 as f32,
+                        parent.0 as f32,
+                        parent.1 as f32,
+                    ];
+                    p.nb[3] = [
+                        if coarsest { 8.0 } else { 0.0 },
+                        est.camera_at(direction) as f32,
+                        0.0,
+                        0.0,
+                    ];
+                    push(&p);
+                    d.cmd_dispatch(cmd, grid.0.div_ceil(8), grid.1.div_ceil(8), 1);
+                }
+                compute_barrier(&d, cmd);
+                // The camera from the level above the finest, which the finest tries everywhere.
+                if k == 1 {
+                    d.cmd_bind_pipeline(
+                        cmd,
+                        vk::PipelineBindPoint::COMPUTE,
+                        self.resources.pipelines[16],
+                    );
+                    for direction in 0..2 {
+                        let mut p = *base;
+                        p.count = 1;
+                        p.local = direction;
+                        let [w, h] = size(e);
+                        p.nb[0] = [w, h, 0.0, 0.0];
+                        p.nb[1] = [
+                            at as f32,
+                            est.vectors_at(direction, 1) as f32,
+                            est.camera_at(direction) as f32,
+                            0.0,
+                        ];
+                        p.nb[2] = [grid.0 as f32, grid.1 as f32, 0.0, 0.0];
+                        push(&p);
+                        d.cmd_dispatch(cmd, 1, 1, 1);
+                    }
+                    compute_barrier(&d, cmd);
+                    // Then the forward camera by the whole picture, which the pair keeps.
+                    for (level, radius, step) in GLOBAL_SEARCH {
+                        let (e, at) = est.levels[level];
+                        let mut p = *base;
+                        p.count = level as u32;
+                        let [w, h] = size(e);
+                        p.nb[0] = [w, h, 0.0, 0.0];
+                        p.nb[1] = [
+                            at as f32,
+                            est.camera_at(0) as f32,
+                            est.sums_at() as f32,
+                            0.0,
+                        ];
+                        p.nb[2] = [radius as f32, step as f32, 0.0, 0.0];
+                        push(&p);
+                        d.cmd_bind_pipeline(
+                            cmd,
+                            vk::PipelineBindPoint::COMPUTE,
+                            self.resources.pipelines[17],
+                        );
+                        d.cmd_dispatch(cmd, (2 * radius + 1).pow(2), 1, 1);
+                        compute_barrier(&d, cmd);
+                        d.cmd_bind_pipeline(
+                            cmd,
+                            vk::PipelineBindPoint::COMPUTE,
+                            self.resources.pipelines[18],
+                        );
+                        d.cmd_dispatch(cmd, 1, 1, 1);
+                        compute_barrier(&d, cmd);
+                    }
+                    d.cmd_bind_pipeline(
+                        cmd,
+                        vk::PipelineBindPoint::COMPUTE,
+                        self.resources.pipelines[15],
+                    );
+                }
+            }
+            // The finest vectors into the flow images, where the accelerator would write them.
+            let v = self.vectors();
+            for (direction, plane) in [(0, &flow.fwd), (1, &flow.bwd)] {
+                d.cmd_copy_buffer_to_image(
+                    cmd,
+                    est.vectors.handle,
+                    plane.image,
+                    vk::ImageLayout::GENERAL,
+                    &[vk::BufferImageCopy::default()
+                        .buffer_offset(est.vectors_at(direction, 0) * 4)
+                        .image_subresource(
+                            vk::ImageSubresourceLayers::default()
+                                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                                .layer_count(1),
+                        )
+                        .image_extent(vk::Extent3D {
+                            width: v.width,
+                            height: v.height,
+                            depth: 1,
+                        })],
+                );
+            }
+            compute_barrier(&d, cmd);
+            d.end_command_buffer(cmd).map_err(vk_error)?;
+        }
+        let family = self.ctx.compute_family;
+        self.submit_counted(family, cmd, &[(self.timeline.handle, lumas_done)], true)
+    }
+    /// Step 3 of [`Motion::begin`], recorded only: the pair statistics.
+    fn record_stats(
+        &mut self,
+        a: &GpuFrame,
+        b: &GpuFrame,
+        flow: &Arc<PairFlow>,
+        p: &Params,
+    ) -> Result<vk::CommandBuffer> {
+        let d = self.ctx.device.clone();
         let cmd = self.analysis[2];
         let set = self.analysis_set[2];
         self.bind(
@@ -1447,6 +1805,20 @@ impl Motion {
             d.cmd_fill_buffer(cmd, self.stats.handle, 0, vk::WHOLE_SIZE, 0);
             d.cmd_fill_buffer(cmd, flow.hold.handle, 0, vk::WHOLE_SIZE, 0);
             compute_barrier(&d, cmd);
+            // Our estimator's camera (whole-picture match) into the spare word 6.
+            if let Some(est) = &self.estimator {
+                d.cmd_copy_buffer(
+                    cmd,
+                    est.vectors.handle,
+                    self.stats.handle,
+                    &[vk::BufferCopy {
+                        src_offset: est.camera_at(0) * 4,
+                        dst_offset: CAMERA_WORD as u64 * 4,
+                        size: 4,
+                    }],
+                );
+                compute_barrier(&d, cmd);
+            }
             d.cmd_bind_pipeline(
                 cmd,
                 vk::PipelineBindPoint::COMPUTE,
@@ -1472,7 +1844,7 @@ impl Motion {
             compute_barrier(&d, cmd);
             d.end_command_buffer(cmd).map_err(vk_error)?;
         }
-        Ok((flowed, cmd))
+        Ok(cmd)
     }
     /// Drops `leases` once the compute counter reached `compute` and the flow counter `flow` (the
     /// last passes reading their pictures); an engine that lost a submission, or cannot wait,
@@ -1509,7 +1881,14 @@ impl Motion {
             |axis: usize| -> Vec<u32> { (0..BINS).map(|i| word(8 + axis * BINS + i)).collect() };
         let (hx, hy) = (hist(0), hist(1));
         let s = self.scale as f32;
-        let (gx, gy) = (peak(&hx), peak(&hy));
+        let (mut gx, mut gy) = (peak(&hx), peak(&hy));
+        if self.estimator.is_some() {
+            // The whole-picture match, not the block vote: grain wins an 8x8 block, not a half
+            // picture (videodrome-530: 2.5 pixels up, the blocks said 0.4).
+            let w = word(CAMERA_WORD);
+            gx = (w as u16 as i16) as f32 / 32.0;
+            gy = ((w >> 16) as u16 as i16) as f32 / 32.0;
+        }
         let consistent = word(0) as f32 / textured;
         // Share of agreeing textured points near the camera, times the agreeing share.
         let camera = near(&hx, gx).min(near(&hy, gy)) as f32 / word(1).max(1) as f32 * consistent;
@@ -2754,6 +3133,7 @@ impl Drop for Motion {
             std::mem::forget(std::mem::take(&mut self.flows));
             std::mem::forget(std::mem::take(&mut self.slots));
             std::mem::forget(std::mem::take(&mut self.uploads));
+            std::mem::forget(self.estimator.take());
             // Idle pool images too: only the pool owns them, and the card may still use them.
             if let Ok(mut pool) = self.pool.lock() {
                 std::mem::forget(std::mem::take(&mut *pool));

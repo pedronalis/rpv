@@ -1015,3 +1015,263 @@ fn synth_canvas(
  }
  textureStore(target_rgb, vec2<i32>(id.xy), vec4<f32>(rgb, 1.0));
 }
+
+// Our motion estimator, for cards without the flow accelerator: block matching on a luma pyramid,
+// coarse to fine, written as the accelerator's vectors (one per 4x4 block, S10.5).
+// Level 0 is the flow-resolution luma (a at binding 11, b at 13); levels 1 to 3 halve it, a's in
+// `sa`, b's in `sb`. Vectors go to `out`, two 16-bit halves per word.
+// est_down: nb[0] source w, h and destination w, h; nb[1].x source offset, .y destination offset;
+// count, the source level.
+// est_search: nb[0] level w, h; nb[1].x level offset, .y parent vectors offset, .z own vectors
+// offset; nb[2] own grid w, h, parent grid w, h; count, the level; local, 0 a to b, 1 b to a;
+// nb[3].x, the full-search radius at the coarsest level (0 elsewhere).
+fn est_at(img: u32, level: u32, q: vec2<i32>, size: vec2<i32>, off: u32) -> f32 {
+ let c = clamp(q, vec2<i32>(0), size - 1);
+ if (level == 0u) {
+  if (img == 0u) { return textureLoad(n1_y, c, 0).x; }
+  return textureLoad(n2_y, c, 0).x;
+ }
+ let at = off + u32(c.y) * u32(size.x) + u32(c.x);
+ if (img == 0u) { return sa[at]; }
+ return sb[at];
+}
+fn est_pack(v: vec2<i32>) -> u32 { return (u32(v.x) & 0xffffu) | (u32(v.y) << 16u); }
+fn est_unpack(w: u32) -> vec2<i32> { return vec2<i32>(i32(w << 16u) >> 16u, i32(w) >> 16u); }
+
+@compute @workgroup_size(8, 8)
+fn est_down(@builtin(global_invocation_id) id: vec3<u32>) {
+ let src = vec2<i32>(i32(pc.nb[0].x), i32(pc.nb[0].y));
+ let dst = vec2<u32>(u32(pc.nb[0].z), u32(pc.nb[0].w));
+ if (id.x >= dst.x || id.y >= dst.y) { return; }
+ let off = u32(pc.nb[1].x);
+ let p = vec2<i32>(id.xy) * 2;
+ let at = u32(pc.nb[1].y) + id.y * dst.x + id.x;
+ for (var img = 0u; img < 2u; img++) {
+  let s = est_at(img, pc.count, p, src, off) + est_at(img, pc.count, p + vec2<i32>(1, 0), src, off)
+   + est_at(img, pc.count, p + vec2<i32>(0, 1), src, off) + est_at(img, pc.count, p + vec2<i32>(1, 1), src, off);
+  if (img == 0u) { sa[at] = s * 0.25; } else { sb[at] = s * 0.25; }
+ }
+}
+
+// Sum of absolute differences of the 8x8 window around a block (its 4x4 and 2 pixels about),
+// source picture s against the other one moved by v.
+fn est_sad(s: u32, origin: vec2<i32>, v: vec2<i32>) -> f32 {
+ let size = vec2<i32>(i32(pc.nb[0].x), i32(pc.nb[0].y));
+ let off = u32(pc.nb[1].x);
+ var sum = 0.0;
+ for (var j = -2; j < 6; j++) {
+  for (var i = -2; i < 6; i++) {
+   let p = origin + vec2<i32>(i, j);
+   sum += abs(est_at(s, pc.count, p, size, off) - est_at(1u - s, pc.count, p + v, size, off));
+  }
+ }
+ return sum;
+}
+// A vector costs a little per pixel it moves away from its prediction: flat blocks, where every
+// vector matches, keep their neighbourhood's motion.
+const EST_SLOPE: f32 = 0.02;
+fn est_cost(s: u32, origin: vec2<i32>, v: vec2<i32>, pred: vec2<f32>) -> f32 {
+ let d = abs(vec2<f32>(v) - pred);
+ return est_sad(s, origin, v) + EST_SLOPE * (d.x + d.y);
+}
+
+// Every level keeps its vectors to a fraction (S10.5): a camera of 2 pixels is a quarter pixel
+// three levels up, and rounding it there would lose it for good.
+@compute @workgroup_size(8, 8)
+fn est_search(@builtin(global_invocation_id) id: vec3<u32>) {
+ let grid = vec2<u32>(u32(pc.nb[2].x), u32(pc.nb[2].y));
+ if (id.x >= grid.x || id.y >= grid.y) { return; }
+ let s = pc.local;
+ let origin = vec2<i32>(id.xy) * 4;
+ let radius = i32(pc.nb[3].x);
+ var best = vec2<i32>(0);
+ var pred = vec2<f32>(0.0);
+ var lowest = 0.0;
+ if (radius > 0) {
+  lowest = est_cost(s, origin, best, pred);
+  for (var y = -radius; y <= radius; y++) {
+   for (var x = -radius; x <= radius; x++) {
+    let c = est_cost(s, origin, vec2<i32>(x, y), pred);
+    if (c < lowest) { lowest = c; best = vec2<i32>(x, y); }
+   }
+  }
+ } else {
+  // Candidates: the parent block's vector and its eight neighbours', doubled, and no motion.
+  let pgrid = vec2<i32>(i32(pc.nb[2].z), i32(pc.nb[2].w));
+  let parent = vec2<i32>(id.xy / 2u);
+  let poff = u32(pc.nb[1].y);
+  pred = est_parent(parent, pgrid, poff);
+  best = vec2<i32>(round(pred));
+  lowest = est_cost(s, origin, best, pred);
+  var cands = array<vec2<f32>, 9>();
+  var n = 0;
+  for (var y = -1; y <= 1; y++) {
+   for (var x = -1; x <= 1; x++) {
+    if (x != 0 || y != 0) { cands[n] = est_parent(parent + vec2<i32>(x, y), pgrid, poff); n++; }
+   }
+  }
+  cands[8] = vec2<f32>(0.0);
+  for (var k = 0; k < 9; k++) {
+   let c = vec2<i32>(round(cands[k]));
+   let cost = est_cost(s, origin, c, pred);
+   if (cost < lowest) { lowest = cost; best = c; }
+  }
+  let centre = best;
+  for (var y = -2; y <= 2; y++) {
+   for (var x = -2; x <= 2; x++) {
+    let c = centre + vec2<i32>(x, y);
+    let cost = est_cost(s, origin, c, pred);
+    if (cost < lowest) { lowest = cost; best = c; }
+   }
+  }
+ }
+ // The finest level also tries the camera, measured one level up (`est_peak`).
+ var camera = pred;
+ if (pc.count == 0u) {
+  camera = vec2<f32>(est_unpack(out[u32(pc.nb[3].y)])) / 32.0;
+  let c = vec2<i32>(round(camera));
+  let cost = est_cost(s, origin, c, pred);
+  if (cost <= lowest) { lowest = cost; best = c; }
+ }
+ // A parabola through the costs either side places the vector to a fraction; where the picture
+ // says nothing along an axis (an edge parallel to it), the camera's motion (else the parent's)
+ // stands there: that axis matches equally well everywhere.
+ let c0 = est_sad(s, origin, best);
+ var f = vec2<f32>(best);
+ let l = vec2<f32>(est_sad(s, origin, best - vec2<i32>(1, 0)), est_sad(s, origin, best - vec2<i32>(0, 1)));
+ let r = vec2<f32>(est_sad(s, origin, best + vec2<i32>(1, 0)), est_sad(s, origin, best + vec2<i32>(0, 1)));
+ let curve = l - 2.0 * c0 + r;
+ let fit = clamp(0.5 * (l - r) / max(curve, vec2<f32>(1e-4)), vec2<f32>(-0.5), vec2<f32>(0.5));
+ let flat = curve < vec2<f32>(EST_FLAT);
+ let near_camera = abs(camera - f) <= vec2<f32>(2.0);
+ let near_parent = abs(pred - f) <= vec2<f32>(1.0);
+ let fallback = select(f + fit, select(pred, camera, near_camera), near_camera | near_parent);
+ f = select(f + fit, fallback, flat);
+ let at = u32(pc.nb[1].z) + id.y * grid.x + id.x;
+ out[at] = est_pack(vec2<i32>(round(f * 32.0)));
+}
+// Below this curvature (SAD of the 8x8 window, luma 0..1) an axis carries no position.
+const EST_FLAT: f32 = 0.5;
+fn est_parent(q: vec2<i32>, pgrid: vec2<i32>, poff: u32) -> vec2<f32> {
+ let c = clamp(q, vec2<i32>(0), pgrid - 1);
+ return vec2<f32>(est_unpack(out[poff + u32(c.y) * u32(pgrid.x) + u32(c.x)])) / 16.0;
+}
+
+// The camera of one direction from a level's vectors (nb[0] level w, h; nb[1].x its pyramid
+// offset, .y its vectors offset, .z the word the camera goes to, in finest-level pixels, S10.5;
+// nb[2] the level's grid w, h; count, the level; local, the direction). Each axis votes only
+// where the picture has an edge across it: a block of vertical lines says nothing of vertical
+// motion. One workgroup.
+const PEAK_BINS: u32 = 512u;
+var<workgroup> peak_votes: array<atomic<u32>, 1024>;
+fn est_texture(s: u32, origin: vec2<i32>) -> vec2<f32> {
+ let size = vec2<i32>(i32(pc.nb[0].x), i32(pc.nb[0].y));
+ let off = u32(pc.nb[1].x);
+ var g = vec2<f32>(0.0);
+ for (var j = 0; j < 4; j++) {
+  for (var i = 0; i < 4; i++) {
+   let p = origin + vec2<i32>(i, j);
+   let here = est_at(s, pc.count, p, size, off);
+   g += abs(vec2<f32>(est_at(s, pc.count, p + vec2<i32>(1, 0), size, off), est_at(s, pc.count, p + vec2<i32>(0, 1), size, off)) - here);
+  }
+ }
+ return g / 16.0;
+}
+@compute @workgroup_size(256)
+fn est_peak(@builtin(local_invocation_index) li: u32) {
+ for (var i = li; i < 2u * PEAK_BINS; i += 256u) { atomicStore(&peak_votes[i], 0u); }
+ workgroupBarrier();
+ let grid = vec2<u32>(u32(pc.nb[2].x), u32(pc.nb[2].y));
+ let scale = f32(1u << pc.count);
+ for (var i = li; i < grid.x * grid.y; i += 256u) {
+  let q = vec2<u32>(i % grid.x, i / grid.x);
+  let v = vec2<f32>(est_unpack(out[u32(pc.nb[1].y) + i])) / 32.0 * scale;
+  let edge = est_texture(pc.local, vec2<i32>(q) * 4) > vec2<f32>(TEXTURE);
+  let b = vec2<i32>(round(v)) + i32(PEAK_BINS / 2u);
+  for (var axis = 0; axis < 2; axis++) {
+   if (edge[axis] && b[axis] >= 0 && b[axis] < i32(PEAK_BINS)) {
+    atomicAdd(&peak_votes[u32(axis) * PEAK_BINS + u32(b[axis])], 1u);
+   }
+  }
+ }
+ workgroupBarrier();
+ if (li != 0u) { return; }
+ var camera = vec2<f32>(0.0);
+ for (var axis = 0u; axis < 2u; axis++) {
+  var most = 0u;
+  var at = 0u;
+  for (var i = 1u; i + 1u < PEAK_BINS; i++) {
+   let n = atomicLoad(&peak_votes[axis * PEAK_BINS + i - 1u]) + atomicLoad(&peak_votes[axis * PEAK_BINS + i]) + atomicLoad(&peak_votes[axis * PEAK_BINS + i + 1u]);
+   if (n > most) { most = n; at = i; }
+  }
+  if (most > 0u) {
+   var sum = 0.0;
+   for (var i = at - 1u; i <= at + 1u; i++) {
+    sum += f32(atomicLoad(&peak_votes[axis * PEAK_BINS + i])) * (f32(i) - f32(PEAK_BINS / 2u));
+   }
+   camera[axis] = sum / f32(most);
+  }
+ }
+ out[u32(pc.nb[1].z)] = est_pack(vec2<i32>(round(camera * 32.0)));
+}
+
+// The camera by the whole picture, as a viewer judges it: the mean difference of the central half
+// against the other picture moved by each candidate, the candidates a square of side 2r+1 around
+// the current camera (nb[0] level w, h; nb[1].x the level's pyramid offset, .y the camera word,
+// .z where the means go; nb[2].x r, .y the sampling step; count, the level). One workgroup per
+// candidate. Grain cancels over the half picture where it decides an 8x8 block.
+var<workgroup> global_sums: array<f32, 256>;
+fn est_centre(level: u32) -> vec2<i32> {
+ return vec2<i32>(round(vec2<f32>(est_unpack(out[u32(pc.nb[1].y)])) / 32.0 / f32(1u << level)));
+}
+@compute @workgroup_size(256)
+fn est_global(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+ let r = i32(pc.nb[2].x);
+ let side = 2 * r + 1;
+ let v = est_centre(pc.count) + vec2<i32>(i32(wg.x) % side - r, i32(wg.x) / side - r);
+ let size = vec2<i32>(i32(pc.nb[0].x), i32(pc.nb[0].y));
+ let off = u32(pc.nb[1].x);
+ let step = i32(pc.nb[2].y);
+ let lo = size / 4;
+ let cols = max(size.x / 2 / step, 1);
+ let n = u32(cols * max(size.y / 2 / step, 1));
+ var sum = 0.0;
+ for (var i = li; i < n; i += 256u) {
+  let p = lo + vec2<i32>(i32(i) % cols, i32(i) / cols) * step;
+  sum += abs(est_at(0u, pc.count, p, size, off) - est_at(1u, pc.count, p + v, size, off));
+ }
+ global_sums[li] = sum;
+ workgroupBarrier();
+ for (var k = 128u; k > 0u; k >>= 1u) {
+  if (li < k) { global_sums[li] += global_sums[li + k]; }
+  workgroupBarrier();
+ }
+ if (li == 0u) { out[u32(pc.nb[1].z) + wg.x] = bitcast<u32>(global_sums[0] / f32(n)); }
+}
+// The lowest of `est_global`'s means, placed to a fraction by a parabola on each axis, becomes the
+// camera (same push constants). One invocation.
+@compute @workgroup_size(1)
+fn est_pick() {
+ let r = i32(pc.nb[2].x);
+ let side = 2 * r + 1;
+ let sums = u32(pc.nb[1].z);
+ var best = vec2<i32>(0);
+ var lowest = bitcast<f32>(out[sums]);
+ for (var i = 1; i < side * side; i++) {
+  let m = bitcast<f32>(out[sums + u32(i)]);
+  if (m < lowest) { lowest = m; best = vec2<i32>(i % side, i / side); }
+ }
+ var f = vec2<f32>(best - r);
+ if (best.x > 0 && best.x < side - 1) {
+  f.x += est_fit(est_mean(sums, side, best - vec2<i32>(1, 0)), lowest, est_mean(sums, side, best + vec2<i32>(1, 0)));
+ }
+ if (best.y > 0 && best.y < side - 1) {
+  f.y += est_fit(est_mean(sums, side, best - vec2<i32>(0, 1)), lowest, est_mean(sums, side, best + vec2<i32>(0, 1)));
+ }
+ let camera = (vec2<f32>(est_centre(pc.count)) + f) * f32(1u << pc.count);
+ out[u32(pc.nb[1].y)] = est_pack(vec2<i32>(round(camera * 32.0)));
+}
+fn est_mean(sums: u32, side: i32, q: vec2<i32>) -> f32 { return bitcast<f32>(out[sums + u32(q.y * side + q.x)]); }
+fn est_fit(l: f32, c: f32, r: f32) -> f32 {
+ return clamp(0.5 * (l - r) / max(l - 2.0 * c + r, 1e-6), -0.5, 0.5);
+}

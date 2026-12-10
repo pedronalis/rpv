@@ -3357,8 +3357,10 @@ mod tests {
             let t = texts(&items);
             let at = |name: &str| t.iter().find(|r| r.0 == name).unwrap().clone();
             let names = choice_names(Key::Interp, lang);
-            // "Leve" and "Câmera" need the flow: struck through. "Completa" runs through rife2x.
-            for name in &names[1..3] {
+            // "Câmera" needs the flow: struck through. "Leve" runs on our estimator, "Completa"
+            // through rife2x.
+            assert_ne!(at(names[1]).3, white(0.26), "{lang:?}");
+            for name in &names[2..3] {
                 let step = at(name);
                 assert_eq!(step.3, white(0.26), "{lang:?} {name}");
                 assert!(items.iter().any(|i| matches!(i, DrawItem::Shape(s)
@@ -3370,16 +3372,17 @@ mod tests {
             let reason = at(Msg::NoOpticalFlow.text(lang));
             assert!(reason.2 > at(names[2]).2, "{lang:?}");
             assert!(reason.2 < at(names[3]).2, "{lang:?}");
-            // A click on a struck mode changes nothing; "Desligada" and "Completa" answer.
+            // A click on the struck mode changes nothing; the others answer.
             assert!(
                 !hits
                     .iter()
-                    .any(|h| matches!(h.action, Action::Setting(Key::Interp, Some(1 | 2))))
+                    .any(|h| matches!(h.action, Action::Setting(Key::Interp, Some(2))))
             );
             answers(
                 &hits,
                 &[
                     Action::Setting(Key::Interp, Some(0)),
+                    Action::Setting(Key::Interp, Some(1)),
                     Action::Setting(Key::Interp, Some(3)),
                 ],
             );

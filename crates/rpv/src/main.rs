@@ -4695,7 +4695,8 @@ fn fill_stats(
     (interp, setting): (&rpv::interp::Interp, rpv::interp::Mode),
     gpu: &gpu::Gpu,
 ) {
-    // A card without optical flow runs only rife2x: a mode that needs the flow says so.
+    // A card without optical flow runs rife2x and the light mode: a mode that needs the flow
+    // says so.
     let no_flow = gpu.no_optical_flow();
     let off = if no_flow && !setting.runs_without_optical_flow() {
         Some(rpv::stats::InterpOff::Engine(
@@ -4709,8 +4710,9 @@ fn fill_stats(
             gpu.interp_mode_off(),
         )
     };
-    let runs =
-        gpu.image_quality_enabled() && interp.unavailable.is_none() && (!no_flow || interp.rife2x);
+    let runs = gpu.image_quality_enabled()
+        && interp.unavailable.is_none()
+        && (!no_flow || interp.rife2x || interp.mode == rpv::interp::Mode::Steady);
     stats.interp_setting = setting;
     stats.interp = if runs {
         interp.mode
@@ -5838,9 +5840,13 @@ mod interp_notice_tests {
         // An engine that failed on this file: unavailable, except "off".
         assert_eq!(interp_notice(Mode::All, true, false, true), None);
         assert_eq!(interp_notice(Mode::Off, true, false, true), Some(Mode::Off));
-        // Without the flow only "all" (rife2x) and "off" run.
+        // Without the flow "off", "steady" (our estimator) and "all" (rife2x) run; "camera" not.
         assert_eq!(interp_notice(Mode::All, true, true, false), Some(Mode::All));
-        assert_eq!(interp_notice(Mode::Steady, true, true, false), None);
+        assert_eq!(
+            interp_notice(Mode::Steady, true, true, false),
+            Some(Mode::Steady)
+        );
+        assert_eq!(interp_notice(Mode::Camera, true, true, false), None);
         // Without the image chain nothing interpolates.
         assert_eq!(interp_notice(Mode::All, false, false, false), None);
     }
