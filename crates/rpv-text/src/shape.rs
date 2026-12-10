@@ -59,6 +59,7 @@ pub struct GlyphBounds {
 pub struct FaceShaper {
     data: Arc<[u8]>,
     index: u32,
+    shaper_data: Arc<harfrust::ShaperData>,
     /// A named instance of a variable font, and where it sits in variation space.
     instance: Option<(usize, Location)>,
 }
@@ -71,6 +72,9 @@ impl FaceShaper {
     /// The face drawn at a named instance of its variable font (`None`: the default one).
     pub fn with_instance(data: Arc<[u8]>, index: u32, instance: Option<u16>) -> Result<Self> {
         let font = FontRef::from_index(&data, index).map_err(|error| error.to_string())?;
+        let hf_face =
+            harfrust::FontRef::from_index(&data, index).map_err(|error| error.to_string())?;
+        let shaper_data = Arc::new(harfrust::ShaperData::new(&hf_face));
         let instance = match instance {
             Some(i) => {
                 let named = font
@@ -84,6 +88,7 @@ impl FaceShaper {
         Ok(Self {
             data,
             index,
+            shaper_data,
             instance,
         })
     }
@@ -149,12 +154,15 @@ impl FaceShaper {
         // bytes with its own `FontRef`.
         let face = harfrust::FontRef::from_index(&self.data, self.index)
             .map_err(|error| error.to_string())?;
-        let data = harfrust::ShaperData::new(&face);
         let instance = self
             .instance
             .as_ref()
             .map(|(i, _)| harfrust::ShaperInstance::from_named_instance(&face, *i));
-        let shaper = data.shaper(&face).instance(instance.as_ref()).build();
+        let shaper = self
+            .shaper_data
+            .shaper(&face)
+            .instance(instance.as_ref())
+            .build();
         // libass asks FreeType for a `REAL_DIM` size, which scales the ascender-minus-descender
         // span to the requested *font size*. `set_font_metrics` has already replaced that span
         // with the OS/2 win pair. With hinting disabled in libass's settings it then shapes at a

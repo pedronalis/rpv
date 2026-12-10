@@ -23,6 +23,11 @@ impl Native for rpv_av1sw::Decoder {
     fn finish(&mut self) -> Result<()> {
         self.drain()
     }
+    /// Up to `threads` reconstruction jobs run concurrently before the oldest is joined;
+    /// surfacing a worker error can lag by at most `threads + 1` packets.
+    fn error_delay(&self) -> usize {
+        self.threads() + 1
+    }
 }
 impl Native for rpv_h264sw::Decoder {
     /// Reports every error still pending from the frame threads at once.
@@ -37,7 +42,11 @@ impl Native for rpv_h264sw::Decoder {
         H264_SEEK_THREADS + 2
     }
     fn set_seeking(&mut self, seeking: bool) {
-        let threads = if seeking { H264_SEEK_THREADS } else { H264_THREADS };
+        let threads = if seeking {
+            H264_SEEK_THREADS
+        } else {
+            H264_THREADS
+        };
         // Both counts are in range, the only failure `set_threads` has.
         let _ = self.set_threads(threads);
     }
@@ -69,9 +78,14 @@ struct HevcBatch {
     pending: Vec<Packet>,
     limit: usize,
     draining: bool,
+    seeking: bool,
+    seek_preview_pending: bool,
 }
 /// Most access units one batch holds.
 const HEVC_BATCH: usize = 24;
+/// Smaller batch ceiling while seeking so decoding finishes right after the target without
+/// stalling behind 24-packet barriers.
+const HEVC_SEEK_BATCH: usize = 8;
 /// Decoder output queue and per-batch reconstruction budget. Fewer, larger
 /// batches mean fewer barriers between frame-parallel decodes; 1080p 10-bit
 /// fits 24 pictures, 4K 10-bit six.
@@ -92,7 +106,16 @@ impl HevcBatch {
             pending: Vec::new(),
             limit: Self::limit_for(worst),
             draining: false,
+            seeking: false,
+            seek_preview_pending: false,
         })
+    }
+    fn effective_limit(&self) -> usize {
+        if self.seeking {
+            self.limit.min(HEVC_SEEK_BATCH)
+        } else {
+            self.limit
+        }
     }
     fn limit_for(frame_bytes: usize) -> usize {
         if frame_bytes == 0 {
@@ -125,7 +148,10 @@ impl VideoDecoder for HevcBatch {
         }
         self.draining = false;
         self.pending.push(packet.clone());
-        if self.pending.len() >= self.limit {
+        if self.seeking && self.seek_preview_pending && packet.keyframe {
+            self.seek_preview_pending = false;
+            self.submit()?;
+        } else if self.pending.len() >= self.effective_limit() {
             self.submit()?;
         }
         Ok(())
@@ -148,6 +174,7 @@ impl VideoDecoder for HevcBatch {
     fn flush(&mut self) {
         self.pending.clear();
         self.draining = false;
+        self.seek_preview_pending = self.seeking;
         self.inner.flush();
     }
 }
@@ -162,10 +189,22 @@ impl Native for HevcBatch {
     fn error_delay(&self) -> usize {
         1
     }
+    fn set_seeking(&mut self, seeking: bool) {
+        self.seeking = seeking;
+        self.seek_preview_pending = seeking;
+        let threads = if seeking {
+            HEVC_SEEK_THREADS
+        } else {
+            HEVC_THREADS
+        };
+        let _ = self.inner.set_threads(threads);
+    }
 }
 
 /// Fixed like VP9: the player must not depend on `RPV_THREADS`.
 const HEVC_THREADS: usize = 4;
+/// Extra threads while seeking toward a target in software HEVC; playback keeps 4.
+const HEVC_SEEK_THREADS: usize = 8;
 /// Frame threads of `rpv-h264sw`: the Hi10p real-time acceptance (77 fps on
 /// a 1440x1080 episode) was measured with 4; the output equals one thread.
 const H264_THREADS: usize = 4;
@@ -546,5 +585,33 @@ mod selection {
             let (info, _) = oracle::inputs(path);
             assert!(Software::new(&info).unwrap().is_native(), "{path}");
         }
+    }
+    #[test]
+    fn hevc_batch_submits_first_seek_keyframe_immediately_and_caps_seek_batch() {
+        let (info, packets) = oracle::inputs("../test-data/hevc.mkv");
+        let mut batch = HevcBatch::new(&info).unwrap();
+        assert!(packets[0].keyframe);
+        batch.set_seeking(true);
+        assert_eq!(batch.effective_limit(), batch.limit.min(HEVC_SEEK_BATCH));
+        // First keyframe during seek flushes immediately (batch size 1) for instant preview.
+        batch.send(&packets[0]).unwrap();
+        assert!(
+            batch.pending.is_empty(),
+            "first seek keyframe must submit immediately"
+        );
+        // Feed packets until the first picture is available (reordering delay only, not 24-packet batch).
+        let mut got_preview = batch.receive().unwrap().is_some();
+        let mut sent = 1;
+        while !got_preview && sent < packets.len().min(10) {
+            batch.send(&packets[sent]).unwrap();
+            sent += 1;
+            got_preview = batch.receive().unwrap().is_some();
+        }
+        assert!(
+            got_preview,
+            "seek preview must emerge within the smaller seek batch (sent {sent} packets)"
+        );
+        batch.set_seeking(false);
+        assert_eq!(batch.effective_limit(), batch.limit);
     }
 }

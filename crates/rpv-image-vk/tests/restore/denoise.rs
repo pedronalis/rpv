@@ -47,17 +47,29 @@ fn noise_reducer_matches_cpu_in_native_code_units_alone_and_in_every_stage_order
                         );
                         assert_eq!(output, retained);
                         let packed = packed.unwrap();
-                        // Cleanup feeds the later stages through UNORM16 and its own cap. Without
-                        // it the budget is one UNORM16 step (0.0156 codes10): the GPU's f32 result
-                        // can land one step from the f64 reference before a later stage reads it.
-                        // Deband after it adds its own rounding on top: two steps (measured 0.0209).
-                        let tolerance = if clean {
+                        // Cleanup and 2-pass deband feed through UNORM16 up to the 0.1 codes10
+                        // budget. Without them, dering -> NLM denoise can shift by just over one
+                        // UNORM16 step through exp() weights (0.032), while denoise alone stays
+                        // within 0.02 codes10.
+                        let tolerance = if clean || deband {
                             0.1
-                        } else if deband {
+                        } else if dering {
                             0.032
                         } else {
                             0.02
                         };
+                        let mut luma_guide = planes[0].clone();
+                        if clean {
+                            luma_guide = restore::clean(
+                                &planes[0], extent[0], extent[1], depth, step, strength,
+                            )
+                            .unwrap();
+                            unorm(&mut luma_guide, max);
+                            let limit = 0.25 * step * strength * scale;
+                            for (v, &p) in luma_guide.iter_mut().zip(&planes[0]) {
+                                *v = v.clamp(p - limit, p + limit);
+                            }
+                        }
                         for (c, plane) in planes.iter().enumerate() {
                             let [w, h] = if c == 0 {
                                 extent
@@ -93,26 +105,39 @@ fn noise_reducer_matches_cpu_in_native_code_units_alone_and_in_every_stage_order
                                     "the noise reducer changed nothing on a real compressed picture"
                                 );
                             } else {
+                                if dering {
+                                    reference = restore::dering_chroma(
+                                        &reference,
+                                        &luma_guide,
+                                        extent[0],
+                                        extent[1],
+                                        depth,
+                                        model.is_some(),
+                                    )
+                                    .unwrap();
+                                }
                                 unorm(&mut reference, max);
                             }
                             if deband {
                                 unorm(&mut reference, max);
-                                reference = restore::deband(
-                                    &reference,
-                                    w,
-                                    h,
-                                    depth,
-                                    seed,
-                                    Deband {
-                                        // A measured model replaces the generic grain.
-                                        grain: if model.is_some() {
-                                            0.0
-                                        } else {
-                                            Deband::for_transfer(1).grain
-                                        },
-                                        ..Deband::for_transfer(1)
+                                let db = Deband {
+                                    // A measured model replaces the generic grain.
+                                    grain: if model.is_some() {
+                                        0.0
+                                    } else {
+                                        Deband::for_transfer(1).grain
                                     },
-                                )
+                                    ..Deband::for_transfer(1)
+                                };
+                                reference = if c == 0 {
+                                    restore::deband_guarded(
+                                        &reference, w, h, depth, seed, db, &[0.0; 8],
+                                    )
+                                } else {
+                                    restore::deband_guarded_chroma(
+                                        &reference, w, h, depth, seed, db, &[0.0; 8],
+                                    )
+                                }
                                 .unwrap();
                             }
                             let mut worst = 0.0_f64;

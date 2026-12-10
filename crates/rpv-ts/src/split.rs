@@ -144,9 +144,11 @@ impl Splitter {
     }
 
     fn drain(&mut self, out: &mut Vec<Frame>) {
+        let min_sync = if self.kind == Kind::Latm { 3 } else { 4 };
         loop {
-            // Skip junk until a header that parses. FFmpeg's parser searches byte by byte as well.
-            while !self.buf.is_empty() && !self.valid_at(0) {
+            // Skip junk until a header that parses, keeping a trailing 1-3 byte partial sync
+            // header intact across PES boundaries.
+            while self.buf.len() >= min_sync && !self.valid_at(0) {
                 self.buf.remove(0);
                 self.shift_incoming(1);
                 self.ts = (None, None);
@@ -174,7 +176,10 @@ impl Splitter {
                     return;
                 }
                 if !self.valid_at(size) {
-                    return;
+                    self.buf.remove(0);
+                    self.shift_incoming(1);
+                    self.ts = (None, None);
+                    continue;
                 }
             } else if self.buf.len() < size {
                 return;
@@ -222,7 +227,8 @@ fn needs_next_header(kind: Kind) -> bool {
 }
 
 fn sync(kind: Kind, b: &[u8]) -> bool {
-    if b.len() < 4 {
+    let min_sync = if kind == Kind::Latm { 3 } else { 4 };
+    if b.len() < min_sync {
         return false;
     }
     match kind {
@@ -436,20 +442,23 @@ fn latm_sample_rate(b: &[u8]) -> Option<i64> {
             if object_type == 31 {
                 object_type = 32 + bits.read(6)?;
             }
-            let mut index = bits.read(4)?;
-            if index == 15 {
-                index = bits.read(24)?;
-            }
+            let index = bits.read(4)?;
+            let parsed_rate = if index == 15 {
+                let hz = i64::from(bits.read(24)?);
+                (hz > 0).then_some(hz)
+            } else {
+                const RATES: [i64; 13] = [
+                    96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000,
+                    11_025, 8_000, 7_350,
+                ];
+                RATES.get(index as usize).copied()
+            };
             bits.read(4)?; // channel configuration
             if object_type == 5 || object_type == 29 {
                 return None; // SBR/PS changes the effective rate
             }
-            const RATES: [i64; 13] = [
-                96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000,
-                11_025, 8_000, 7_350,
-            ];
             if rate.is_none() {
-                rate = RATES.get(index as usize).copied();
+                rate = parsed_rate;
             }
             if program == 0 && layer == 0 {
                 break;

@@ -661,11 +661,17 @@ struct RunKey {
     phase_y: u8,
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct GlyphKey {
     font: u32,
     glyph: u32,
+    bold_weight: u16,
+    italic: bool,
+    underline: bool,
+    strikeout: bool,
+    vertical: bool,
     size: u64,
+    advance: u64,
     x: u64,
     y: u64,
     center_x: u64,
@@ -714,7 +720,13 @@ impl GlyphKey {
         GlyphKey {
             font: glyph.font.order,
             glyph: glyph.glyph_id,
+            bold_weight: glyph.bold_weight,
+            italic: glyph.italic,
+            underline: glyph.underline,
+            strikeout: glyph.strikeout,
+            vertical: glyph.vertical,
             size: glyph.size.to_bits(),
+            advance: glyph.advance.to_bits(),
             x: position_key(glyph.x),
             y: position_key(glyph.y),
             center_x: position_key(glyph.center_x),
@@ -986,6 +998,32 @@ fn prepare_glyph(
         let per_side = (strength / 2.0).floor() / 64.0;
         embolden_outline(&mut outline, per_side);
     }
+    if glyph.drawing.is_none() && glyph.vertical {
+        let adv_local = glyph.advance / glyph.scale_x.abs().max(1e-4);
+        let asc_local = glyph.asc / glyph.scale_y.abs().max(1e-4);
+        let desc_local = glyph.desc / glyph.scale_y.abs().max(1e-4);
+        rotate_outline_ccw90(
+            &mut outline,
+            adv_local * 0.5,
+            (desc_local - asc_local) * 0.5,
+        );
+    }
+    if glyph.drawing.is_none() && (glyph.underline || glyph.strikeout) {
+        let adv_local = glyph.advance / glyph.scale_x.abs().max(1e-4);
+        let asc_local = glyph.asc / glyph.scale_y.abs().max(1e-4);
+        let desc_local = glyph.desc / glyph.scale_y.abs().max(1e-4);
+        let thickness = (glyph.size / 18.0).max(1.0);
+        if adv_local > 0.0 {
+            if glyph.underline {
+                let y0 = desc_local * 0.35;
+                push_rect_contour(&mut outline, 0.0, y0, adv_local, y0 + thickness);
+            }
+            if glyph.strikeout {
+                let y0 = -asc_local * 0.30 - thickness * 0.5;
+                push_rect_contour(&mut outline, 0.0, y0, adv_local, y0 + thickness);
+            }
+        }
+    }
     if transform
         .matrix()
         .iter()
@@ -1015,11 +1053,8 @@ fn rasterize_glyph(glyph: &GlyphLayout, scales: Scales, prepared: &PreparedGlyph
     let has_border = border_x > 0.0 || border_y > 0.0;
     let has_shadow = glyph.shadow.0 != 0.0 || glyph.shadow.1 != 0.0;
     if glyph.border_style == 3 {
-        // libass's `draw_opaque_box`: the glyph keeps its own fill and the box is its border.
-        let x0 = glyph.x;
-        let x1 = glyph.x + glyph.advance.max(1.0);
-        let y0 = glyph.y - glyph.asc;
-        let y1 = glyph.y + glyph.desc;
+        // libass's `draw_opaque_box`: the glyph keeps its own fill and the box is its border,
+        // transformed by the glyph's 3D/rotation/shear matrix.
         let fill = if polylines.is_empty() {
             Mask::empty()
         } else {
@@ -1037,7 +1072,38 @@ fn rasterize_glyph(glyph: &GlyphLayout, scales: Scales, prepared: &PreparedGlyph
             0.0
         };
         let outline = if bx > 0.0 || by > 0.0 {
-            rect_mask(x0 - bx, y0 - by, x1 + bx, y1 + by)
+            let rotated_or_sheared = glyph.rotate_x != 0.0
+                || glyph.rotate_y != 0.0
+                || glyph.rotate_z != 0.0
+                || glyph.shear_x != 0.0
+                || glyph.shear_y != 0.0;
+            if rotated_or_sheared && glyph.scale_x.abs() > 1e-4 && glyph.scale_y.abs() > 1e-4 {
+                let bx_local = bx / glyph.scale_x.abs();
+                let by_local = by / glyph.scale_y.abs();
+                let adv_local = glyph.advance.max(1.0) / glyph.scale_x.abs();
+                let asc_local = glyph.asc / glyph.scale_y.abs();
+                let desc_local = glyph.desc / glyph.scale_y.abs();
+                let mut box_outline = Outline {
+                    contours: Vec::new(),
+                };
+                push_rect_contour(
+                    &mut box_outline,
+                    -bx_local,
+                    -asc_local - by_local,
+                    adv_local + bx_local,
+                    desc_local + by_local,
+                );
+                let box_poly = box_outline
+                    .transform(&prepared.transform.matrix())
+                    .flatten(0.25);
+                rasterize(&box_poly, 0)
+            } else {
+                let x0 = glyph.x;
+                let x1 = glyph.x + glyph.advance.max(1.0);
+                let y0 = glyph.y - glyph.asc;
+                let y1 = glyph.y + glyph.desc;
+                rect_mask(x0 - bx, y0 - by, x1 + bx, y1 + by)
+            }
         } else {
             Mask::empty()
         };
@@ -1122,7 +1188,7 @@ fn combine_masks(masks: &[&Mask]) -> Mask {
     }
     let w = (x1 - x0) as u32;
     let h = (y1 - y0) as u32;
-    if u64::from(w) * u64::from(h) > 4 * 1024 * 1024 {
+    if u64::from(w) * u64::from(h) > 16 * 1024 * 1024 {
         return Mask::empty();
     }
     let mut data = vec![0u8; w as usize * h as usize];
@@ -1156,7 +1222,7 @@ fn build_run_masks(first: &GlyphLayout, raw: &[RawMasks], scales: Scales, flags:
     // are deterministic, so one pass produces both. Running the second pass over an identical
     // copy was pure duplicate work on every borderless sign and dialogue line.
     let shared_masks = !has_border && first.border_style != 3;
-    let blur = first.blur.min(64.0);
+    let blur = first.blur.min(100.0);
     if blur > 0.0 {
         let radius_x = blur * scales.blur_x * BLUR_RADIUS_SCALE;
         let radius_y = blur * scales.blur_y * BLUR_RADIUS_SCALE;
@@ -1174,7 +1240,7 @@ fn build_run_masks(first: &GlyphLayout, raw: &[RawMasks], scales: Scales, flags:
             gaussian_blur(&outline, sigma_x, sigma_y)
         };
     }
-    let bevel = first.bevel.min(8);
+    let bevel = first.bevel.min(127);
     if bevel > 0 {
         if blur_fill {
             fill = be_blur(&fill, bevel);
@@ -1192,7 +1258,11 @@ fn build_run_masks(first: &GlyphLayout, raw: &[RawMasks], scales: Scales, flags:
     let mut shadow = Mask::empty();
     if has_shadow {
         // An opaque box casts its shadow even with a zero border.
-        let base = if has_border || first.border_style == 3 { &outline } else { &fill };
+        let base = if has_border || first.border_style == 3 {
+            &outline
+        } else {
+            &fill
+        };
         shadow = shift_quantized(
             base,
             first.shadow.0 * scales.border_x,
@@ -1269,6 +1339,56 @@ fn glyph_outline(
         distance,
     };
     Some(((*outline).clone(), transform))
+}
+
+fn rotate_outline_ccw90(outline: &mut Outline, cx: f64, cy: f64) {
+    let rot = |p: &mut Point| {
+        let dx = p.x - cx;
+        let dy = p.y - cy;
+        p.x = cx + dy;
+        p.y = cy - dx;
+    };
+    for contour in &mut outline.contours {
+        rot(&mut contour.start);
+        for segment in &mut contour.segments {
+            match segment {
+                Segment::Line { to } => rot(to),
+                Segment::Quad { control, to } => {
+                    rot(control);
+                    rot(to);
+                }
+                Segment::Cubic {
+                    control1,
+                    control2,
+                    to,
+                } => {
+                    rot(control1);
+                    rot(control2);
+                    rot(to);
+                }
+            }
+        }
+    }
+}
+
+fn push_rect_contour(outline: &mut Outline, x0: f64, y0: f64, x1: f64, y1: f64) {
+    outline.contours.push(rpv_text::outline::Contour {
+        start: Point::new(x0, y0),
+        segments: vec![
+            Segment::Line {
+                to: Point::new(x1, y0),
+            },
+            Segment::Line {
+                to: Point::new(x1, y1),
+            },
+            Segment::Line {
+                to: Point::new(x0, y1),
+            },
+            Segment::Line {
+                to: Point::new(x0, y0),
+            },
+        ],
+    });
 }
 
 fn rect_mask(x0: f64, y0: f64, x1: f64, y1: f64) -> Mask {
@@ -1829,6 +1949,54 @@ mod tests {
         for image in frame.images.iter() {
             assert!(image.x >= 20 && image.x + image.w as i32 <= 40, "{image:?}");
             assert!(image.y >= 20 && image.y + image.h as i32 <= 60, "{image:?}");
+        }
+    }
+
+    #[test]
+    fn glyph_key_distinguishes_bold_italic_underline_strikeout_and_vertical() {
+        if !has_arial() {
+            return;
+        }
+        let script = format!(
+            "{HEADER}\
+Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{{\\an7\\pos(10,10)}}A\n\
+Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{{\\an7\\pos(10,10)\\b1\\i1\\u1\\s1}}A\n"
+        );
+        let mut engine =
+            LayoutEngine::new(&rpv_ass::parse_script(&script), FontSelector::new(&[], &[]));
+        let frame = engine.layout(1500);
+        let k0 = GlyphKey::new(&frame.events[0].glyphs[0]);
+        let k1 = GlyphKey::new(&frame.events[1].glyphs[0]);
+        assert_ne!(k0, k1);
+    }
+
+    #[test]
+    fn high_bevel_spreads_beyond_eight_and_rotated_opaque_box_transforms() {
+        let box_mask = rect_mask(50.0, 50.0, 60.0, 60.0);
+        let be8 = be_blur(&box_mask, 8);
+        let be24 = be_blur(&box_mask, 24);
+        assert!(
+            be24.w > be8.w && be24.h > be8.h,
+            "\\be24 must spread wider than \\be8: {}x{} vs {}x{}",
+            be24.w,
+            be24.h,
+            be8.w,
+            be8.h
+        );
+        if has_arial() {
+            let script = format!(
+                "{HEADER}Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{{\\an7\\pos(100,100)\\bord4\\frz45}}MMM"
+            )
+            .replace(",1,2,0,2,", ",3,4,0,2,");
+            let mut r = renderer(&script, 384, 288);
+            let frame = r.render(1500);
+            let box_img = frame
+                .images
+                .iter()
+                .find(|img| img.color == 0x0000_0000)
+                .expect("rotated opaque box");
+            // A 45-degree rotated wide box grows significantly taller than an unrotated line.
+            assert!(box_img.h > 35, "rotated box too flat: {box_img:?}");
         }
     }
 }

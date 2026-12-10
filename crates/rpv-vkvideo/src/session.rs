@@ -74,17 +74,33 @@ impl std::ops::DerefMut for Session {
         &mut self.gpu
     }
 }
+fn pool_layers(p: &Params) -> u32 {
+    let sps_dpb = p
+        .sps
+        .vui
+        .as_ref()
+        .map_or(p.sps.max_refs, |v| v.max_dpb.max(p.sps.max_refs)) as u32;
+    crate::video_session::dpb_pool_layers(rpv_core::Codec::H264, Some(sps_dpb))
+}
 impl Session {
     pub fn new(ctx: &Arc<DeviceContext>, params: Params) -> Result<Self> {
         let caps = capabilities(ctx, &params)?;
-        let gpu = crate::video_session::VideoSession::new(ctx, caps, extent(&params))?;
+        let gpu = crate::video_session::VideoSession::new(
+            ctx,
+            caps,
+            extent(&params),
+            pool_layers(&params),
+        )?;
         let mut s = Self { gpu, params };
         s.set_params(s.params.clone())?;
         Ok(s)
     }
     pub fn set_params(&mut self, params: Params) -> Result<()> {
         let caps = capabilities(&self.ctx, &params)?;
-        if extent(&params) != extent(&self.params) || caps.profile != self.caps.profile {
+        if extent(&params) != extent(&self.params)
+            || caps.profile != self.caps.profile
+            || pool_layers(&params) > self.pool_layers()
+        {
             if self.slots.iter().any(Option::is_some) {
                 return Err(Error::Invalid(
                     "H.264 coded format changed with live DPB slots".into(),

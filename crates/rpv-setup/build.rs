@@ -5,18 +5,62 @@ use std::path::{Path, PathBuf};
 
 fn main() {
     let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    let is_windows = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows");
+    let allow_empty = std::env::var("RPV_SETUP_ALLOW_EMPTY").as_deref() == Ok("1");
     println!("cargo:rerun-if-env-changed=RPV_SETUP_PAYLOAD");
+    println!("cargo:rerun-if-env-changed=RPV_SETUP_ALLOW_EMPTY");
     let payload = out.join("payload.bin");
-    match std::env::var_os("RPV_SETUP_PAYLOAD") {
+    let payload_env = std::env::var_os("RPV_SETUP_PAYLOAD").filter(|p| !p.is_empty());
+    match payload_env {
         Some(path) => {
-            println!("cargo:rerun-if-changed={}", Path::new(&path).display());
-            std::fs::copy(&path, &payload).expect("RPV_SETUP_PAYLOAD");
+            let src = Path::new(&path);
+            println!("cargo:rerun-if-changed={}", src.display());
+            let meta = std::fs::metadata(src).unwrap_or_else(|e| {
+                panic!("RPV_SETUP_PAYLOAD ({}) unreadable: {e}", src.display())
+            });
+            if is_windows && meta.len() == 0 && !allow_empty {
+                panic!(
+                    "RPV_SETUP_PAYLOAD ({}) is empty; pass a built rpv-inno.exe or set RPV_SETUP_ALLOW_EMPTY=1 for check-only builds",
+                    src.display()
+                );
+            }
+            std::fs::copy(src, &payload).expect("RPV_SETUP_PAYLOAD");
         }
-        None => std::fs::write(&payload, []).unwrap(),
+        None => {
+            if is_windows && !allow_empty {
+                panic!(
+                    "RPV_SETUP_PAYLOAD is required on Windows builds (set RPV_SETUP_ALLOW_EMPTY=1 for check-only builds)"
+                );
+            }
+            std::fs::write(&payload, []).unwrap();
+        }
     }
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+    if is_windows {
         windows_resources(&out);
     }
+}
+
+fn normalize_version(raw: &str) -> (String, String) {
+    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+    let clean = if trimmed.is_empty() {
+        env!("CARGO_PKG_VERSION")
+    } else {
+        trimmed
+    };
+    let mut nums = [0u16; 4];
+    let parts: Vec<&str> = clean.split('.').collect();
+    assert!(
+        (2..=4).contains(&parts.len())
+            && parts
+                .iter()
+                .all(|p| !p.is_empty() && p.parse::<u16>().is_ok()),
+        "RPV_SETUP_VERSION must be numeric dotted version (got `{raw}`)"
+    );
+    for (i, part) in parts.iter().enumerate() {
+        nums[i] = part.parse::<u16>().unwrap();
+    }
+    let commas = format!("{},{},{},{}", nums[0], nums[1], nums[2], nums[3]);
+    (clean.to_owned(), commas)
 }
 
 fn windows_resources(out: &Path) {
@@ -24,8 +68,9 @@ fn windows_resources(out: &Path) {
     println!("cargo:rerun-if-changed={}", icon.display());
     // The release's version (build.sh passes it), so File Properties match the setup inside.
     println!("cargo:rerun-if-env-changed=RPV_SETUP_VERSION");
-    let version = std::env::var("RPV_SETUP_VERSION").unwrap_or_else(|_| env!("CARGO_PKG_VERSION").into());
-    let commas = version.replace('.', ",");
+    let raw_version =
+        std::env::var("RPV_SETUP_VERSION").unwrap_or_else(|_| env!("CARGO_PKG_VERSION").into());
+    let (version, commas) = normalize_version(&raw_version);
     let manifest = out.join("rpv-setup.manifest");
     // "setup" in the name makes Windows ask for elevation unless the manifest says otherwise.
     std::fs::write(
@@ -56,13 +101,14 @@ fn windows_resources(out: &Path) {
             r#"1 ICON "{icon}"
 1 24 "{manifest}"
 1 VERSIONINFO
-FILEVERSION {commas},0
-PRODUCTVERSION {commas},0
+FILEVERSION {commas}
+PRODUCTVERSION {commas}
 BEGIN
   BLOCK "StringFileInfo"
   BEGIN
     BLOCK "040904B0"
     BEGIN
+      VALUE "CompanyName", "Pedro Guina Saltareli"
       VALUE "FileDescription", "rpv"
       VALUE "ProductName", "rpv"
       VALUE "FileVersion", "{version}"

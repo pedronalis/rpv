@@ -525,6 +525,21 @@ pub fn layout(
     }
     if let Some(home) = &data.home {
         super::home::layout(&mut p, state, data, home, measure);
+        if state.panel == Panel::Settings
+            && let Some(view) = &data.settings
+        {
+            p.fill(0.0, 0.0, w, h, rgba(6, 6, 9, 0.72));
+            let all = p.rect(0.0, 0.0, w, h);
+            p.hits.push(HitRect {
+                rect: all,
+                action: Action::ClosePanel,
+            });
+            window_controls(&mut p, state, data);
+            super::panels::settings(&mut p, state, view, data, measure);
+        }
+        if let Some((notice, _)) = state.notice {
+            quick_notice(&mut p, notice, data, measure);
+        }
         return (p.items, p.hits);
     }
     if let Some(next) = &data.next {
@@ -612,7 +627,7 @@ pub fn layout(
         }
         Panel::None => {}
     }
-    if !panel
+    if state.panel == Panel::None
         && data.next.is_none()
         && (shown
             || state.update_toast_until.is_some()
@@ -697,7 +712,7 @@ pub(super) fn update_toast(
                 false,
             ),
             UpdateUi::Downloading(v, Some(pct)) => (
-                Msg::UpdateDownloading.fill(lang, &format!("{v} · {pct}%")),
+                Msg::UpdateDownloading.fill(lang, format!("{v} · {pct}%")),
                 None,
                 Some(f32::from(*pct) / 100.0),
                 false,
@@ -714,8 +729,8 @@ pub(super) fn update_toast(
                 Some(1.0),
                 false,
             ),
-            UpdateUi::Failed => (
-                Msg::UpdateFailedShort.text(lang).to_owned(),
+            UpdateUi::Failed(kind) => (
+                super::text::update_error_msg(*kind).text(lang).to_owned(),
                 Some(Msg::UpdateRetry.text(lang)),
                 None,
                 true,
@@ -932,13 +947,13 @@ fn top_right_corner(p: &mut Page) {
 }
 
 /// Geometry of the top-right `−`, `□`/`❐`, `×` window controls: `(side, hit_pad, step, outer)`.
-fn window_controls_metrics(p: &Page) -> (f32, i32, f32, i32) {
+pub(super) fn window_controls_metrics(p: &Page) -> (f32, i32, f32, i32) {
     let side = p.f(40.0, FLOOR_ICON);
     let floor = FLOOR_TARGET * p.density();
     let pad = p.v(4.0).round().max(((floor - side) / 2.0).ceil()) as i32;
     // Keep hit targets outside the 7 * scale frameless resize border in main.rs.
     let outer = p.f(10.0, 8.0).ceil() as i32;
-    let hit_w = side.round() as f32 + 2.0 * pad as f32;
+    let hit_w = side.round() + 2.0 * pad as f32;
     let step = (side + p.f(20.0, 14.0)).max(hit_w + 2.0 * p.density());
     (side, pad, step, outer)
 }
@@ -1822,14 +1837,15 @@ fn quick_notice(p: &mut Page, notice: Notice, data: &UiData, measure: &mut Measu
     let setting = match notice {
         Notice::NotSaved => Some(Msg::NotSaved.text(p.lang)),
         Notice::NotApplied => Some(Msg::NotApplied.text(p.lang)),
+        Notice::CannotOpen => Some(Msg::CannotOpen.text(p.lang)),
         _ => None,
     };
     if let Some(text) = setting {
-        // It comes from the settings panel, whose veil already sets the picture back: one
-        // line at the right edge between the panel and the time; the panel ends above it.
+        // One line at the right edge between the panel and the time, clamped to screen width.
         let (style, baseline) = setting_notice_line(p);
-        let x = w - p.v(EDGE) - measure(&style, text, 0.0);
-        p.text(style, text, x, baseline, 0.0);
+        let text = fit(text, &style, (w - 2.0 * p.v(EDGE)).max(0.0), measure);
+        let x = w - p.v(EDGE) - measure(&style, &text, 0.0);
+        p.text(style, &text, x, baseline, 0.0);
         return;
     }
     // `.vig.r`: 800 x 900 at the right edge, darkest at the edge, faded at top and bottom.
@@ -1856,9 +1872,42 @@ fn quick_notice(p: &mut Page, notice: Notice, data: &UiData, measure: &mut Measu
                 0.0,
             );
         }
-        Notice::NotSaved | Notice::NotApplied => {}
-        Notice::Audio | Notice::Subtitle | Notice::Interp(_) => {
+        Notice::Speed(hundredths) => {
+            let style = p.style(112.0, 360.0, white(1.0)).opsz(72.0);
+            let text = Notice::speed_text(hundredths, p.lang);
+            let x = right - measure(&style, &text, 0.0);
+            p.text(
+                style,
+                &text,
+                x,
+                p.mid(baseline_in(664.0, 112.0, 112.0)),
+                0.0,
+            );
+        }
+        Notice::SubDelay(ms) | Notice::AudioDelay(ms) => {
+            let label = if matches!(notice, Notice::SubDelay(_)) {
+                Msg::Subtitles.text(p.lang)
+            } else {
+                Msg::Audio.text(p.lang)
+            };
+            let value = Notice::delay_text(ms);
+            let top = 720.0 - (38.0 + 14.0 + 85.68) / 2.0;
+            let head = p.style(38.0, 400.0, white(DIM)).italic();
+            let x = right - measure(&head, label, 0.0);
+            p.text(head, label, x, p.mid(baseline_in(top, 38.0, 38.0)), 0.0);
+            let style = p.style(84.0, 350.0, white(1.0)).opsz(72.0);
+            let x = right - measure(&style, &value, 0.0);
+            let baseline = baseline_in(top + 52.0, 85.68, 84.0);
+            p.text(style, &value, x, p.mid(baseline), 0.0);
+        }
+        Notice::NotSaved | Notice::NotApplied | Notice::CannotOpen => {}
+        Notice::Audio | Notice::Subtitle | Notice::Interp(_) | Notice::DolbyVisionProfile5 => {
             let (label, name, detail) = match notice {
+                Notice::DolbyVisionProfile5 => (
+                    Msg::DolbyVision.text(p.lang),
+                    Msg::DolbyVisionProfile5.text(p.lang),
+                    Some(Msg::DolbyVisionProfile5Detail.text(p.lang)),
+                ),
                 Notice::Interp(on) => (
                     Msg::Interpolation.text(p.lang),
                     match on {
@@ -1872,13 +1921,21 @@ fn quick_notice(p: &mut Page, notice: Notice, data: &UiData, measure: &mut Measu
                     None,
                 ),
                 _ => {
-                    let (label, items) = if notice == Notice::Audio {
-                        (Msg::Audio.text(p.lang), &data.audio)
+                    let (label, items, empty) = if notice == Notice::Audio {
+                        (
+                            Msg::Audio.text(p.lang),
+                            &data.audio,
+                            Msg::NoAudio.text(p.lang),
+                        )
                     } else {
-                        (Msg::Subtitles.text(p.lang), &data.subtitles)
+                        (
+                            Msg::Subtitles.text(p.lang),
+                            &data.subtitles,
+                            Msg::NoSubtitles.text(p.lang),
+                        )
                     };
                     let active = items.iter().find(|t| t.active);
-                    let name = active.map_or(Msg::NoSubtitles.text(p.lang), |t| t.name.as_str());
+                    let name = active.map_or(empty, |t| t.name.as_str());
                     (label, name, active.and_then(|t| t.detail.as_deref()))
                 }
             };
@@ -2155,8 +2212,21 @@ fn tracks_compact(
         action: Action::Inside,
     });
     let hover = state.hover;
+    let fade = p.f(48.0, 28.0);
+    let room = bottom - list_top;
     for &(head, items, audio) in columns {
-        let scrolls = p.v(PITCH) * items.len() as f32 > bottom - list_top + 0.5;
+        let total_h = p.v(PITCH) * items.len() as f32;
+        let scrolls = total_h > room + 0.5;
+        let max_scroll = if scrolls {
+            (total_h - room + fade).ceil()
+        } else {
+            0.0
+        };
+        let dy = if scrolls {
+            state.scroll.clamp(0.0, max_scroll).round()
+        } else {
+            0.0
+        };
         let style = p.style(HEAD, 400.0, white(DIM)).italic();
         let x = left + p.v(2.0);
         let baseline = top + p.v(baseline_in(0.0, HEAD, HEAD));
@@ -2171,7 +2241,7 @@ fn tracks_compact(
             let plain = p.style(HEAD, 400.0, white(DIM));
             p.text(plain, &format!(" · {count}"), x + width, baseline, 0.0);
         }
-        let mut rows = super::panels::Rows::new(p, list_top, bottom);
+        let mut rows = super::panels::Rows::new_scrolled(p, list_top, bottom, dy);
         let mut y = list_top;
         for item in items.iter() {
             let action = pick(item, audio);
@@ -2179,9 +2249,10 @@ fn tracks_compact(
                 rect: p.rect(left - p.v(60.0), y, left + column, y + p.v(PITCH)),
                 action: action.unwrap_or(Action::Inside),
             };
-            // The mouse meets the row where scrolling moved it.
-            let dy = if scrolls { state.scroll.round() } else { 0.0 };
-            let hovered = hover.is_some_and(|(hx, hy)| area.contains(hx, hy + dy));
+            // The mouse meets the row where scrolling moved it, only inside the visible viewport.
+            let hovered = hover.is_some_and(|(hx, hy)| {
+                hy >= list_top && hy <= bottom && area.contains(hx, hy + dy)
+            });
             let (name_alpha, detail_alpha) = entry_alphas(item.active, hovered);
             let name_top = y + p.v((PITCH - NAME) / 2.0);
             if item.active {
@@ -2572,9 +2643,8 @@ pub fn choice_names(key: Key, lang: UiLang) -> Vec<&'static str> {
         | Key::ImageChromaGuided
         | Key::Resume
         | Key::StillLock
-        | Key::SubStyleAss
-        | Key::AutoUpdate => &[OnMasc, OffMasc],
-        Key::ImageEdgeUpscale => &[OnFem, OffFem],
+        | Key::SubStyleAss => &[OnMasc, OffMasc],
+        Key::ImageEdgeUpscale | Key::AutoUpdate => &[OnFem, OffFem],
         Key::Hwdec => &[Auto, Never],
         Key::CadenceDedup => &[Auto, OffMasc],
         Key::SubSize => &[Small, Medium, Large],
@@ -2632,6 +2702,11 @@ fn next_up(p: &mut Page, next: &NextUp, measure: &mut Measure) {
     let mut x = left;
     if let Some(number) = next.episode.numero {
         let tracking = -0.02 * n;
+        if let Some(prefix) = p.lang.episode_prefix() {
+            let pre_style = p.style(26.0, 400.0, white(SOFT));
+            p.text(pre_style, prefix, x, baseline, 0.0);
+            x += measure(&pre_style, prefix, 0.0);
+        }
         let text = number.to_string();
         p.text(number_style, &text, x, baseline, tracking);
         x += measure(&number_style, &text, tracking) + p.f(30.0, 8.0);
@@ -3262,6 +3337,48 @@ mod tests {
     }
 
     #[test]
+    fn without_optical_flow_every_interpolation_mode_is_struck_through_with_its_reason() {
+        let (state, mut data, _) = crate::ui::Screen::Config.fixture((2560, 1440)).unwrap();
+        // With the accelerator the motion ladder is today's: no reason, every step clickable.
+        let (items, hits) = layout(&state, &data, (2560, 1440), &mut fixed);
+        let reason_pt = Msg::NoOpticalFlow.text(UiLang::Pt);
+        assert!(!texts(&items).iter().any(|r| r.0 == reason_pt));
+        answers(
+            &hits,
+            &(0..4)
+                .map(|i| Action::Setting(Key::Interp, Some(i)))
+                .collect::<Vec<_>>(),
+        );
+        data.settings.as_mut().unwrap().no_optical_flow = true;
+        for lang in UiLang::ALL {
+            data.lang = lang;
+            let (items, hits) = layout(&state, &data, (2560, 1440), &mut fixed);
+            let t = texts(&items);
+            let at = |name: &str| t.iter().find(|r| r.0 == name).unwrap().clone();
+            let names = choice_names(Key::Interp, lang);
+            // "Desligada" is what runs, the three modes the refused step, struck through.
+            assert_eq!(at(names[0]).3, white(1.0), "{lang:?}");
+            for name in &names[1..] {
+                let step = at(name);
+                assert_eq!(step.3, white(0.26), "{lang:?} {name}");
+                assert!(items.iter().any(|i| matches!(i, DrawItem::Shape(s)
+                    if s.color_a == white(0.66) && s.rect.x as f32 <= step.1 + 1.0
+                        && (s.rect.y - step.2).abs() < 30)));
+            }
+            // The reason under the last step, in this language.
+            let reason = at(Msg::NoOpticalFlow.text(lang));
+            assert!(reason.2 > at(names[3]).2, "{lang:?}");
+            // A click on a mode changes nothing; "Desligada" still answers.
+            assert!(
+                !hits
+                    .iter()
+                    .any(|h| matches!(h.action, Action::Setting(Key::Interp, Some(1..))))
+            );
+            answers(&hits, &[Action::Setting(Key::Interp, Some(0))]);
+        }
+    }
+
+    #[test]
     fn the_settings_panel_draws_variant_c_in_three_columns_with_each_choice_under_its_click() {
         let (state, data, _) = crate::ui::Screen::Config.fixture((2560, 1440)).unwrap();
         let (items, hits) = layout(&state, &data, (2560, 1440), &mut fixed);
@@ -3690,6 +3807,14 @@ mod tests {
         for (notice, words) in [
             (Notice::Audio, ["Áudio", "Português", "Álamo AC3 2.0"]),
             (
+                Notice::DolbyVisionProfile5,
+                [
+                    "Dolby Vision",
+                    "Sem suporte",
+                    "Perfil 5 · cores podem ficar erradas",
+                ],
+            ),
+            (
                 Notice::Subtitle,
                 ["Legenda", "Português", "Joseph, Hakamatsu & markubex"],
             ),
@@ -3795,7 +3920,10 @@ mod tests {
         // Info overlay with idle cursor has no window controls.
         let (state, data, _) = crate::ui::Screen::Info.fixture((2560, 1440)).unwrap();
         let (_, hits) = layout(&state, &data, (2560, 1440), &mut fixed);
-        assert!(!hits.iter().any(|h| matches!(h.action, Action::Minimize | Action::Maximize | Action::Close)));
+        assert!(!hits.iter().any(|h| matches!(
+            h.action,
+            Action::Minimize | Action::Maximize | Action::Close
+        )));
         // Info overlay with visible controls keeps window controls above bar_from, so the panel keeps its room.
         let mut state_shown = state.clone();
         state_shown.visible_until = Some(std::time::Instant::now());
@@ -3825,7 +3953,11 @@ mod tests {
             .collect();
         assert_eq!(font_hits, vec![target_idx as u16]);
         // Clicking the "Fonte" heading hits Action::Fonts rather than being shadowed by ScrollFonts.
-        let heading = hits.iter().find(|h| h.action == Action::Fonts).unwrap().rect;
+        let heading = hits
+            .iter()
+            .find(|h| h.action == Action::Fonts)
+            .unwrap()
+            .rect;
         assert_eq!(
             hit(
                 &hits,
@@ -3838,13 +3970,21 @@ mod tests {
         // Searching an empty match leaves zero family hits cleanly without panicking.
         state.font_query = "zzzz-nonexistent".into();
         let (_, empty_hits) = layout(&state, &data, (2560, 1440), &mut fixed);
-        assert!(!empty_hits.iter().any(|h| matches!(h.action, Action::Family(_))));
+        assert!(
+            !empty_hits
+                .iter()
+                .any(|h| matches!(h.action, Action::Family(_)))
+        );
         // Scrollbar appears when the family list overflows.
         state.font_query.clear();
         let view = data.settings.as_mut().unwrap();
         view.families = (0..60).map(|i| format!("Font {i:02}")).collect();
         let (_, scroll_hits) = layout(&state, &data, (1280, 720), &mut fixed);
-        assert!(scroll_hits.iter().any(|h| matches!(h.action, Action::ScrollFontsTrack(_))));
+        assert!(
+            scroll_hits
+                .iter()
+                .any(|h| matches!(h.action, Action::ScrollFontsTrack(_)))
+        );
         let _ = items;
     }
 
@@ -3854,27 +3994,46 @@ mod tests {
             let mut y_seen: Option<(i32, i32)> = None;
             for visible in [false, true] {
                 let mut state = if visible { shown() } else { UiState::default() };
-                state.update_toast_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(10));
+                state.update_toast_until =
+                    Some(std::time::Instant::now() + std::time::Duration::from_secs(10));
                 let mut data = crate::ui::Screen::Pausa.fixture(screen).unwrap().1;
                 data.paused = visible;
                 data.version = Some("2026.12.2".into());
                 data.update = UpdateUi::Available("2026.12.9".into());
                 let (_, hits) = layout(&state, &data, screen, &mut fixed);
-                let apply = hits.iter().find(|h| h.action == Action::UpdateApply).unwrap().rect;
-                let dismiss = hits.iter().find(|h| h.action == Action::UpdateDismiss).unwrap().rect;
+                let apply = hits
+                    .iter()
+                    .find(|h| h.action == Action::UpdateApply)
+                    .unwrap()
+                    .rect;
+                let dismiss = hits
+                    .iter()
+                    .find(|h| h.action == Action::UpdateDismiss)
+                    .unwrap()
+                    .rect;
                 if let Some((ay, dy)) = y_seen {
-                    assert_eq!((apply.y, dismiss.y), (ay, dy), "toast shifted vertically at {screen:?}");
+                    assert_eq!(
+                        (apply.y, dismiss.y),
+                        (ay, dy),
+                        "toast shifted vertically at {screen:?}"
+                    );
                 } else {
                     y_seen = Some((apply.y, dismiss.y));
                 }
                 assert!(apply.x >= 0 && apply.y >= 0);
                 assert!(dismiss.x + dismiss.w as i32 <= screen.0 as i32);
-                assert!(apply.x + apply.w as i32 <= dismiss.x, "{apply:?} vs {dismiss:?}");
+                assert!(
+                    apply.x + apply.w as i32 <= dismiss.x,
+                    "{apply:?} vs {dismiss:?}"
+                );
                 if let Some(close) = hits.iter().find(|h| h.action == Action::Close) {
                     assert!(apply.y >= close.rect.y + close.rect.h as i32);
                 }
                 for other in &hits {
-                    if matches!(other.action, Action::UpdateApply | Action::UpdateDismiss | Action::ClosePanel) {
+                    if matches!(
+                        other.action,
+                        Action::UpdateApply | Action::UpdateDismiss | Action::ClosePanel
+                    ) {
                         continue;
                     }
                     let b = other.rect;
@@ -3884,14 +4043,26 @@ mod tests {
                             || a.y + a.h as i32 <= b.y
                             || b.y + b.h as i32 <= a.y
                     };
-                    assert!(apart(apply, b), "{apply:?} overlapped {:?} ({b:?}) at {screen:?}", other.action);
-                    assert!(apart(dismiss, b), "{dismiss:?} overlapped {:?} ({b:?}) at {screen:?}", other.action);
+                    assert!(
+                        apart(apply, b),
+                        "{apply:?} overlapped {:?} ({b:?}) at {screen:?}",
+                        other.action
+                    );
+                    assert!(
+                        apart(dismiss, b),
+                        "{dismiss:?} overlapped {:?} ({b:?}) at {screen:?}",
+                        other.action
+                    );
                 }
 
                 // Dismissed state removes both toast hits.
                 state.update_dismissed = true;
                 let (_, dismissed_hits) = layout(&state, &data, screen, &mut fixed);
-                assert!(!dismissed_hits.iter().any(|h| matches!(h.action, Action::UpdateApply | Action::UpdateDismiss)));
+                assert!(
+                    !dismissed_hits
+                        .iter()
+                        .any(|h| matches!(h.action, Action::UpdateApply | Action::UpdateDismiss))
+                );
             }
 
             // Downloading state renders progress bar cleanly without dismiss hit.
@@ -3899,7 +4070,76 @@ mod tests {
             dl_data.paused = false;
             dl_data.update = UpdateUi::Downloading("2026.12.9".into(), Some(64));
             let (_, dl_hits) = layout(&UiState::default(), &dl_data, screen, &mut fixed);
-            assert!(!dl_hits.iter().any(|h| matches!(h.action, Action::UpdateApply | Action::UpdateDismiss)));
+            assert!(
+                !dl_hits
+                    .iter()
+                    .any(|h| matches!(h.action, Action::UpdateApply | Action::UpdateDismiss))
+            );
+        }
+    }
+
+    #[test]
+    fn i18n_audio_notice_auto_update_gender_and_next_up_prefix() {
+        // Notice::Audio with no active audio track shows Msg::NoAudio, never Msg::NoSubtitles.
+        let mut state = UiState::default();
+        let now = std::time::Instant::now();
+        state.notify(Notice::Audio, now);
+        let mut d = data();
+        d.audio.clear();
+        let (items, _) = layout(&state, &d, (1920, 1080), &mut fixed);
+        let t = texts(&items);
+        let found: Vec<&str> = t.iter().map(|(s, ..)| s.as_str()).collect();
+        assert!(found.contains(&"Sem áudio"), "got {found:?}");
+        assert!(!found.contains(&"Sem legenda"), "got {found:?}");
+
+        // AutoUpdate uses feminine "Ligada"/"Desligada" in Portuguese.
+        assert_eq!(
+            choice_names(Key::AutoUpdate, UiLang::Pt),
+            ["Ligada", "Desligada"]
+        );
+
+        // next_up includes "第" prefix in Chinese and Japanese.
+        for lang in [UiLang::Zh, UiLang::Ja] {
+            let mut d = data();
+            d.lang = lang;
+            d.next = Some(NextUp {
+                episode: Episode {
+                    serie: Some("Bokurano".into()),
+                    numero: Some(19),
+                    titulo: Some("Next".into()),
+                },
+                remaining: 8.0,
+            });
+            let (items, _) = layout(&UiState::default(), &d, (1920, 1080), &mut fixed);
+            let t = texts(&items);
+            let found: Vec<&str> = t.iter().map(|(s, ..)| s.as_str()).collect();
+            assert!(found.contains(&"第"), "{lang:?} missing 第 in {found:?}");
+            assert!(found.contains(&"19"), "{lang:?} missing 19 in {found:?}");
+        }
+    }
+
+    #[test]
+    fn update_toast_hides_under_info_panel_and_cannot_open_fits_narrow_screens() {
+        let mut state = shown();
+        state.panel = Panel::Info;
+        state.update_toast_until =
+            Some(std::time::Instant::now() + std::time::Duration::from_secs(10));
+        let mut d = crate::ui::Screen::Info.fixture((1280, 720)).unwrap().1;
+        d.version = Some("2026.12.2".into());
+        d.update = UpdateUi::Available("2026.12.9".into());
+        let (_, hits) = layout(&state, &d, (1280, 720), &mut fixed);
+        assert!(
+            !hits
+                .iter()
+                .any(|h| matches!(h.action, Action::UpdateApply | Action::UpdateDismiss)),
+            "update_toast must not overlap Panel::Info"
+        );
+
+        let mut notice_state = UiState::default();
+        notice_state.notify(Notice::CannotOpen, std::time::Instant::now());
+        let (items, _) = layout(&notice_state, &data(), (400, 300), &mut fixed);
+        for (text, x, _, _) in texts(&items) {
+            assert!(x >= 0.0, "notice overflowed left edge: {text} at x={x}");
         }
     }
 }

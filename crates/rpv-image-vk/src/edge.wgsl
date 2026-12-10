@@ -40,7 +40,19 @@ fn edge_preload(gid:vec2<u32>,local:u32) {
  }
  workgroupBarrier();
 }
-fn edge_bucket(lx:u32,ly:u32)->u32 {
+struct EdgeTensor {bucket:u32,st:f32,mu:f32}
+fn edge_smoothstep(lo:f32,hi:f32,x:f32)->f32 {
+ let t=clamp((x-lo)/max(hi-lo,1e-6),0.0,1.0);
+ return t*t*(3.0-2.0*t);
+}
+fn edge_floor_level(brightness:f32)->f32 {
+ if (params[838u]&1024u)==0u {return 0.0;}
+ let at=clamp((brightness-16.0)/32.0,0.0,7.0);
+ let low=min(u32(floor(at)),6u);
+ let t=at-f32(low);
+ return 1.5*(bitcast<f32>(params[296u+low])*(1.0-t)+bitcast<f32>(params[297u+low])*t);
+}
+fn edge_tensor(lx:u32,ly:u32)->EdgeTensor {
  let b=ly*8u+lx;
  let t=EDGE_W2*(edge_th[b]+edge_th[b+32u])+EDGE_W1*(edge_th[b+8u]+edge_th[b+24u])+EDGE_W0*edge_th[b+16u];
  let half_sum=(t.x+t.z)/2.0;
@@ -53,7 +65,7 @@ fn edge_bucket(lx:u32,ly:u32)->u32 {
  let angle=u32(clamp(i32(floor((theta+1.5707964)/3.1415927*24.0)),0,23));
  let strength=u32(st>edge_word(0u))+u32(st>edge_word(1u));
  let coherence=u32(mu>edge_word(2u))+u32(mu>edge_word(3u));
- return (angle*3u+strength)*3u+coherence;
+ return EdgeTensor((angle*3u+strength)*3u+coherence,st,mu);
 }
 fn edge_word(i:u32)->f32 {return bitcast<f32>(tables[params[839u]+i]);}
 fn edge_luma(at:vec2<u32>) {
@@ -67,7 +79,8 @@ fn edge_luma(at:vec2<u32>) {
   }
  }
  let mean=sum/49.0;
- let weights=params[839u]+8u+edge_bucket(lx,ly)*196u;
+ let et=edge_tensor(lx,ly);
+ let weights=params[839u]+8u+et.bucket*196u;
  var acc=vec4<f32>(0.0);
  for(var dy=0u;dy<7u;dy++) {
   let row=(ly+dy)*14u+lx;let ky=dy*7u;
@@ -79,7 +92,23 @@ fn edge_luma(at:vec2<u32>) {
    acc.w+=d*bitcast<f32>(tables[weights+147u+k]);
   }
  }
- let out=clamp(acc+vec4(mean),vec4(lo),vec4(hi))/255.0;
+ let r2=(ly+2u)*14u+lx+2u;let r3=(ly+3u)*14u+lx+2u;let r4=(ly+4u)*14u+lx+2u;
+ let ul=edge_tile[r2];let top=edge_tile[r2+1u];let ur=edge_tile[r2+2u];
+ let left=edge_tile[r3];let center=edge_tile[r3+1u];let right=edge_tile[r3+2u];
+ let dl=edge_tile[r4];let bot=edge_tile[r4+1u];let dr=edge_tile[r4+2u];
+ let bilinear=vec4<f32>(
+  (9.0*center+3.0*left+3.0*top+ul)*0.0625,
+  (9.0*center+3.0*right+3.0*top+ur)*0.0625,
+  (9.0*center+3.0*left+3.0*bot+dl)*0.0625,
+  (9.0*center+3.0*right+3.0*bot+dr)*0.0625,
+ );
+ let s0=edge_word(0u);let c0=edge_word(2u);
+ let fl=edge_floor_level(center);
+ let st_lo=max(0.5*s0,1.5*fl);
+ let st_hi=max(s0,st_lo+2.0);
+ let w_edge=edge_smoothstep(st_lo,st_hi,et.st)*edge_smoothstep(0.30,c0,et.mu);
+ let edi=clamp(acc+vec4(mean),vec4(lo),vec4(hi));
+ let out=mix(bilinear,edi,w_edge)/255.0;
  let plane=tables[params[839u]+4u];
  let width=dispatch.width;
  restored[plane+(2u*at.y)*width+at.x]=pack2x16unorm(out.xy);
@@ -115,46 +144,39 @@ fn edge_uv(pos:vec2<f32>)->vec2<f32> {
  }
  return mix(result,clamp(result,mean-below,mean+above),bitcast<f32>(params[13u]));
 }
-// Guided chroma (production.wgsl `chroma_guided`) at a fractional luma position, with the
-// enlarged luma as the guide value at that position; the taps keep the source guide.
+// Chroma-from-luma (CfL) at a fractional luma position (matches recon.rs `chroma_cfl_at`),
+// with the enlarged 2x luma as the target guide and 2:1 tent-reduced source luma at chroma taps.
 fn edge_guided(place:vec2<f32>,guide_luma:f32)->vec2<f32> {
  let offset=vec2(bitcast<f32>(params[18u]),bitcast<f32>(params[19u]));
  let center=(place-offset)*0.5;let base=vec2<i32>(floor(center));
- let reference=guided_uv_at(base);let k=polar_table();
- var positive=0.0;var mean_delta=vec2(0.0);
+ let maximum=vec2<i32>(i32((params[0u]+1u)/2u)-1,i32((params[1u]+1u)/2u)-1);
+ let ref_uv=guided_uv_at(base);
+ let ref_l=cfl_reduce_luma(vec2<u32>(clamp(base,vec2(0),maximum)),offset);
+ var total=0.0;var sl=0.0;var sc=vec2(0.0);var sll=0.0;var scc=vec2(0.0);var slc=vec2(0.0);
  var low=vec2(f32((1u<<params[8u])-1u));var high=vec2(0.0);
  for(var j=-1;j<=2;j++) {
   for(var i=-1;i<=2;i++) {
    let tap=base+vec2(i,j);let delta=vec2<f32>(tap)-center;
-   let w=polar_weight(k,dot(delta,delta));if w==0.0 {continue;}
-   let value=guided_uv_at(tap);let p=max(0.0,w);
-   mean_delta+=p*(value-reference);positive+=p;low=min(low,value);high=max(high,value);
+   let w=exp(-0.5*dot(delta,delta));
+   let xy=vec2<u32>(clamp(tap,vec2(0),maximum));
+   let uv=guided_uv_at(tap);
+   let l=cfl_reduce_luma(xy,offset);
+   low=min(low,uv);high=max(high,uv);
+   let dl=l-ref_l;let dc=uv-ref_uv;
+   total+=w;sl+=w*dl;sc+=w*dc;sll+=w*dl*dl;scc+=w*dc*dc;slc+=w*dl*dc;
   }
  }
- let mean=reference+mean_delta/positive;
- let legacy=clamp(edge_uv(place),low,high);
- let extreme=select(low,high,legacy>=mean);
- var alpha=vec2(0.0);
- if extreme.x!=mean.x {alpha.x=clamp((legacy.x-mean.x)/(extreme.x-mean.x),0.0,1.0);}
- if extreme.y!=mean.y {alpha.y=clamp((legacy.y-mean.y)/(extreme.y-mean.y),0.0,1.0);}
- let sigma=4.0*f32(1u<<(params[8u]-8u));
- let maximum=vec2<i32>(i32((params[0u]+1u)/2u)-1,i32((params[1u]+1u)/2u)-1);
- var psum=vec2(0.0);var ptotal=0.0;var esum=vec2(0.0);var etotal=vec2(0.0);var extrema=vec2(0.0);var flat=true;
- for(var j=-1;j<=2;j++) {
-  for(var i=-1;i<=2;i++) {
-   let tap=base+vec2(i,j);let delta=vec2<f32>(tap)-center;
-   let w=polar_weight(k,dot(delta,delta));if w==0.0 {continue;}
-   let xy=vec2<u32>(clamp(tap,vec2(0),maximum));let value=guided_uv_at(tap);
-   let luma=chroma_guide_at(vec2<f32>(xy*2u)+offset);let distance=(guide_luma-luma)/sigma;
-   let range=1.0/(1.0+distance*distance);flat=flat&&range==1.0;
-   let p=max(0.0,w)*range;let e=select(vec2(0.0),vec2(abs(w)),value==extreme);
-   psum+=p*(value-reference);ptotal+=p;esum+=e*range*(value-reference);etotal+=e*range;extrema+=e;
-  }
- }
- if flat {return legacy;}
- let numerator=(vec2(1.0)-alpha)*psum/positive+alpha*esum/extrema;
- let denominator=(vec2(1.0)-alpha)*ptotal/positive+alpha*etotal/extrema;
- return clamp(reference+numerator/denominator,low,high);
+ let scale=f32(1u<<(params[8u]-8u));
+ let floor_v=scale*scale;
+ let ml=sl/total;let mc=sc/total;
+ let vl=max(sll/total-ml*ml,0.0)+floor_v;
+ let vc=max(scc/total-mc*mc,vec2(0.0))+vec2(floor_v);
+ let cov=slc/total-ml*mc;
+ let alpha=cov/vl;
+ let predicted=(ref_uv+mc)+alpha*(guide_luma-(ref_l+ml));
+ let r2=clamp(cov*cov/(vl*vc),vec2(0.0),vec2(1.0));
+ let spatial=clamp(edge_uv(place),low,high);
+ return clamp(spatial+r2*(predicted-spatial),low,high);
 }
 // Measured grain at an enlarged pixel: the four nearest source grain samples, weighted
 // bilinearly at the pixel centre (source position at/2 - 1/4), so the four outputs of one

@@ -171,7 +171,8 @@ pub fn layout(format: PixelFormat) -> (Packing, [u8; 2], u8) {
     };
     (packing, sub, format.bit_depth())
 }
-pub fn canonical(frame: &VideoFrame) -> Result<Vec<u8>> {
+/// Tight byte length of `canonical_into(frame, ...)` without copying or allocating.
+pub fn canonical_len(frame: &VideoFrame) -> Result<u64> {
     let (packing, sub, depth) = layout(frame.format);
     let [w, h] = [frame.width, frame.height];
     if w == 0 || h == 0 || w > 8192 || h > 8192 {
@@ -179,12 +180,12 @@ pub fn canonical(frame: &VideoFrame) -> Result<Vec<u8>> {
     }
     let cw = w.div_ceil(1 << sub[0]);
     let ch = h.div_ceil(1 << sub[1]);
-    let component = if depth > 8 { 2 } else { 1 };
+    let component = if depth > 8 { 2usize } else { 1 };
     let packed = matches!(packing, Packing::Nv12 | Packing::P010);
     if frame.planes.len() != if packed { 2 } else { 3 } {
         return Err(Error::Invalid("quality upload plane count"));
     }
-    let mut out = vec![];
+    let mut total = 0usize;
     for (i, p) in frame.planes.iter().enumerate() {
         let row = if i == 0 {
             w
@@ -203,13 +204,45 @@ pub fn canonical(frame: &VideoFrame) -> Result<Vec<u8>> {
         let bytes = row
             .checked_mul(rows)
             .ok_or(Error::Invalid("quality upload overflow"))?;
-        if out.len() + bytes > 128 * 1024 * 1024 {
-            return Err(Error::Invalid("quality upload budget"));
-        }
+        total = total
+            .checked_add(bytes)
+            .filter(|&t| t <= 128 * 1024 * 1024)
+            .ok_or(Error::Invalid("quality upload budget"))?;
+    }
+    Ok(total as u64)
+}
+
+/// Packs `frame`'s planes tightly into `out`, reusing its capacity without heap reallocation.
+pub fn canonical_into(frame: &VideoFrame, out: &mut Vec<u8>) -> Result<()> {
+    let total = canonical_len(frame)? as usize;
+    let (packing, sub, depth) = layout(frame.format);
+    let [w, h] = [frame.width, frame.height];
+    let cw = w.div_ceil(1 << sub[0]);
+    let ch = h.div_ceil(1 << sub[1]);
+    let component = if depth > 8 { 2usize } else { 1 };
+    let packed = matches!(packing, Packing::Nv12 | Packing::P010);
+    out.clear();
+    if out.capacity() < total {
+        out.reserve(total - out.capacity());
+    }
+    for (i, p) in frame.planes.iter().enumerate() {
+        let row = if i == 0 {
+            w
+        } else {
+            cw * if packed { 2 } else { 1 }
+        } as usize
+            * component;
+        let rows = if i == 0 { h } else { ch } as usize;
         for y in 0..rows {
             out.extend_from_slice(&p.data[y * p.stride..y * p.stride + row]);
         }
     }
+    Ok(())
+}
+
+pub fn canonical(frame: &VideoFrame) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    canonical_into(frame, &mut out)?;
     Ok(out)
 }
 pub fn request(frame: &Frame, canvas: [u32; 2], overlay: u64) -> Result<Key> {
@@ -261,8 +294,14 @@ pub fn request_with(
         }
     };
     let metadata = frame.metadata();
-    let resolved = metadata.resolve(source.depth).metadata;
-    let color = resolved.color.value;
+    let resolved_all = metadata.resolve_for(source.depth, visible[1]);
+    let resolved = resolved_all.metadata;
+    let mut color = resolved.color.value;
+    if source.packing == Packing::Gbr
+        && resolved_all.origins.matrix == rpv_core::video_metadata::Origin::Preset
+    {
+        color.matrix = 0;
+    }
     let source_peak_nits = if matches!(color.transfer, 16 | 18) {
         resolved
             .light
@@ -325,10 +364,10 @@ pub fn request_with(
             },
             clean: options.clean,
             dering: options.dering,
-            // Measured on the card (16/11): with both, a 4K picture costs 19.6 ms against 4.8 at
-            // 1080p and the whole player loses its cadence, so above 1080p they stay off.
+            // Denoise remains capped at 1080p (and off by default); grain guard protects
+            // native film grain after cleanup/contour at every resolution including 4K.
             denoise: options.denoise && full_hd,
-            guard: options.grain_guard && full_hd,
+            guard: options.grain_guard,
             edge: false,
             neural: false,
             chroma_guided: options.chroma_guided,
@@ -385,13 +424,13 @@ mod tests {
         assert!(cache.needs_redraw(&off));
     }
     #[test]
-    fn noise_reducer_and_grain_guard_stay_off_above_1080p() {
+    fn noise_reducer_stays_off_above_1080p_while_grain_guard_stays_active() {
         let on = Options {
             denoise: true,
             grain_guard: true,
             ..Default::default()
         };
-        for (size, expected) in [
+        for (size, expected_denoise) in [
             ([1920, 1080], true),
             ([1920, 1088], true),
             ([3840, 2160], false),
@@ -400,7 +439,7 @@ mod tests {
             let key = request_with(&f, size, 0, on).unwrap();
             assert_eq!(
                 (key.settings.denoise, key.settings.guard),
-                (expected, expected)
+                (expected_denoise, true)
             );
         }
     }
@@ -783,5 +822,96 @@ mod tests {
         )
         .unwrap();
         assert!(cache.needs_redraw(&k_opt));
+    }
+
+    #[test]
+    fn canonical_into_and_len_match_canonical_and_reuse_scratch() {
+        for fmt in [
+            PixelFormat::Yuv420p,
+            PixelFormat::Yuv420p10,
+            PixelFormat::Nv12,
+            PixelFormat::P010,
+            PixelFormat::Gbrp10,
+        ] {
+            let mut f = frame(fmt);
+            f.width = 4;
+            f.height = 4;
+            f.planes = match fmt {
+                PixelFormat::Yuv420p => vec![
+                    Plane {
+                        stride: 6,
+                        data: (0u8..24).collect(),
+                    },
+                    Plane {
+                        stride: 4,
+                        data: (100u8..108).collect(),
+                    },
+                    Plane {
+                        stride: 4,
+                        data: (200u8..208).collect(),
+                    },
+                ],
+                PixelFormat::Yuv420p10 => vec![
+                    Plane {
+                        stride: 10,
+                        data: (0u8..40).collect(),
+                    },
+                    Plane {
+                        stride: 6,
+                        data: (100u8..112).collect(),
+                    },
+                    Plane {
+                        stride: 6,
+                        data: (200u8..212).collect(),
+                    },
+                ],
+                PixelFormat::Nv12 => vec![
+                    Plane {
+                        stride: 6,
+                        data: (0u8..24).collect(),
+                    },
+                    Plane {
+                        stride: 6,
+                        data: (100u8..112).collect(),
+                    },
+                ],
+                PixelFormat::P010 => vec![
+                    Plane {
+                        stride: 10,
+                        data: (0u8..40).collect(),
+                    },
+                    Plane {
+                        stride: 10,
+                        data: (100u8..120).collect(),
+                    },
+                ],
+                PixelFormat::Gbrp10 => vec![
+                    Plane {
+                        stride: 10,
+                        data: (0u8..40).collect(),
+                    },
+                    Plane {
+                        stride: 10,
+                        data: (40u8..80).collect(),
+                    },
+                    Plane {
+                        stride: 10,
+                        data: (80u8..120).collect(),
+                    },
+                ],
+                _ => unreachable!(),
+            };
+            let want = canonical(&f).unwrap();
+            assert_eq!(canonical_len(&f).unwrap(), want.len() as u64, "{fmt:?}");
+            let mut scratch = Vec::new();
+            canonical_into(&f, &mut scratch).unwrap();
+            assert_eq!(scratch, want, "{fmt:?}");
+            let ptr = scratch.as_ptr();
+            let cap = scratch.capacity();
+            canonical_into(&f, &mut scratch).unwrap();
+            assert_eq!(scratch, want, "{fmt:?} second call");
+            assert_eq!(scratch.as_ptr(), ptr, "{fmt:?} reallocated scratch");
+            assert_eq!(scratch.capacity(), cap);
+        }
     }
 }

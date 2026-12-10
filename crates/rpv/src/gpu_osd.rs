@@ -1,5 +1,23 @@
 use super::video::Buffer;
 use super::*;
+
+const OSD_INITIAL_BYTES: u64 = 4 * 1024 * 1024;
+const OSD_MAX_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Geometric growth from 4 MiB -> 8 -> 16 -> 32 MiB (`OSD_MAX_BYTES`).
+fn osd_buffer_capacity(current: u64, required: u64) -> Option<u64> {
+    if required > OSD_MAX_BYTES {
+        return None;
+    }
+    if required <= current {
+        return Some(current);
+    }
+    let mut cap = current.clamp(OSD_INITIAL_BYTES, OSD_MAX_BYTES);
+    while cap < required {
+        cap = cap.saturating_mul(2).min(OSD_MAX_BYTES);
+    }
+    Some(cap)
+}
 pub(super) struct OsdGpu {
     device: ash::Device,
     buffer: Buffer,
@@ -9,9 +27,10 @@ pub(super) struct OsdGpu {
     descriptor_layout: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
     format: vk::Format,
+    linear: bool,
     pipeline: vk::Pipeline,
-    /// Pipelines for the other canvas formats, kept so a format switch never compiles.
-    spare: Vec<(vk::Format, vk::Pipeline)>,
+    /// Pipelines for the other `(format, linear)` canvas combinations, kept so a switch never compiles.
+    spare: Vec<((vk::Format, bool), vk::Pipeline)>,
     /// With the quality path on an SDR swapchain: the interface kinds drawn after encoding,
     /// over the swapchain image, so they blend in encoded sRGB like the mockups' CSS.
     interface: Option<(vk::Format, vk::Pipeline)>,
@@ -48,6 +67,7 @@ pub(super) fn other_linear(format: vk::Format) -> Option<vk::Format> {
 /// The OSD pipeline drawing into `format`; `linear` converts colors for the float canvas.
 fn pipeline(
     device: &ash::Device,
+    cache: vk::PipelineCache,
     layout: vk::PipelineLayout,
     linear: bool,
     format: vk::Format,
@@ -106,7 +126,7 @@ fn pipeline(
         let mut rendering =
             vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&formats);
         let pipeline = device.create_graphics_pipelines(
-            vk::PipelineCache::null(),
+            cache,
             &[vk::GraphicsPipelineCreateInfo::default()
                 .stages(&stages)
                 .vertex_input_state(&vertex)
@@ -136,6 +156,7 @@ fn pipeline(
 impl OsdGpu {
     fn new(
         device: &ash::Device,
+        cache: vk::PipelineCache,
         buffer: Buffer,
         format: vk::Format,
         quality_enabled: bool,
@@ -149,6 +170,7 @@ impl OsdGpu {
             descriptor_layout: vk::DescriptorSetLayout::null(),
             layout: vk::PipelineLayout::null(),
             format,
+            linear: quality_enabled,
             pipeline: vk::Pipeline::null(),
             spare: vec![],
             interface: None,
@@ -207,10 +229,13 @@ impl OsdGpu {
                     .buffer_info(&info)],
                 &[],
             );
-            owned.pipeline = pipeline(device, layout, quality_enabled, format)?;
+            owned.pipeline = pipeline(device, cache, layout, quality_enabled, format)?;
             // Built with the player, before the media clock: compiling at the switch was a pause.
             if let Some(other) = other_linear(format).filter(|_| quality_enabled) {
-                owned.spare = vec![(other, pipeline(device, layout, quality_enabled, other)?)];
+                owned.spare = vec![(
+                    (other, quality_enabled),
+                    pipeline(device, cache, layout, quality_enabled, other)?,
+                )];
             }
             Ok(owned)
         }
@@ -241,12 +266,10 @@ impl Drop for OsdGpu {
 }
 impl Gpu {
     pub(super) fn create_osd(&self) -> Res<OsdGpu> {
-        OsdGpu::new(
-            &self.device,
-            self.buffer(32 * 1024 * 1024, vk::BufferUsageFlags::STORAGE_BUFFER)?,
-            self.overlay_format(),
-            self.quality_enabled,
-        )
+        let buffer = self.buffer(OSD_INITIAL_BYTES, vk::BufferUsageFlags::STORAGE_BUFFER)?;
+        let format = self.overlay_format();
+        let linear = self.quality_enabled;
+        self.with_pipeline_cache(|cache| OsdGpu::new(&self.device, cache, buffer, format, linear))
     }
     /// Points the OSD at the overlay format, reusing a kept pipeline. The previous one
     /// is kept too, never destroyed, so no frame in flight has to be waited for.
@@ -256,16 +279,25 @@ impl Gpu {
         let Some(osd) = self.osd.as_mut() else {
             return Ok(());
         };
-        if osd.format == wanted {
+        if osd.format == wanted && osd.linear == linear {
             return Ok(());
         }
-        let next = match osd.spare.iter().position(|(f, _)| *f == wanted) {
+        let next = match osd.spare.iter().position(|(k, _)| *k == (wanted, linear)) {
             Some(i) => osd.spare.swap_remove(i).1,
-            None => pipeline(&self.device, osd.layout, linear, wanted)?,
+            None => {
+                let layout = osd.layout;
+                let guard = self
+                    .pipeline_cache
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner());
+                pipeline(&self.device, *guard, layout, linear, wanted)?
+            }
         };
+        let osd = self.osd.as_mut().unwrap();
         let old = std::mem::replace(&mut osd.pipeline, next);
-        osd.spare.push((osd.format, old));
+        osd.spare.push(((osd.format, osd.linear), old));
         osd.format = wanted;
+        osd.linear = linear;
         Ok(())
     }
     pub(super) fn upload_osd(&mut self, words: Option<&[u32]>) -> Res<()> {
@@ -292,8 +324,12 @@ impl Gpu {
                     self.wait_idle()?;
                     unsafe { self.device.destroy_pipeline(old, None) };
                 }
+                let layout = self.osd.as_ref().unwrap().layout;
+                let built = self.with_pipeline_cache(|cache| {
+                    pipeline(&self.device, cache, layout, false, format)
+                })?;
                 let osd = self.osd.as_mut().unwrap();
-                osd.interface = Some((format, pipeline(&self.device, osd.layout, false, format)?));
+                osd.interface = Some((format, built));
             }
         }
         // Only new words are copied: a subtitle or HDR change recomposes the picture
@@ -303,9 +339,55 @@ impl Gpu {
         if !self.osd_changed && osd.loaded {
             return Ok(());
         }
-        if words.len() < 2 || words.len() as u64 * 4 > osd.buffer.size || words[1] > 16384 {
+        // Single-buffered OSD atlas: wait for any other in-flight slot before overwriting it.
+        self.wait_all_fences()?;
+        let needed = words.len() as u64 * 4;
+        if words.len() < 2 || needed > OSD_MAX_BYTES || words[1] > 16384 {
             return Err("invalid OSD atlas size".into());
         }
+        if needed > self.osd.as_ref().unwrap().buffer.size {
+            let current = self.osd.as_ref().unwrap().buffer.size;
+            let new_cap = osd_buffer_capacity(current, needed).ok_or("invalid OSD atlas size")?;
+            self.wait_idle()?;
+            let new_buf = self.buffer(new_cap, vk::BufferUsageFlags::STORAGE_BUFFER)?;
+            let new_mapped = match unsafe {
+                self.device
+                    .map_memory(new_buf.memory, 0, new_buf.size, vk::MemoryMapFlags::empty())
+            } {
+                Ok(p) => p.cast::<u32>(),
+                Err(e) => {
+                    unsafe {
+                        self.device.destroy_buffer(new_buf.handle, None);
+                        self.device.free_memory(new_buf.memory, None);
+                    }
+                    return Err(e.into());
+                }
+            };
+            let osd = self.osd.as_mut().unwrap();
+            let info = [vk::DescriptorBufferInfo {
+                buffer: new_buf.handle,
+                offset: 0,
+                range: new_buf.size,
+            }];
+            unsafe {
+                self.device.update_descriptor_sets(
+                    &[vk::WriteDescriptorSet::default()
+                        .dst_set(osd.set)
+                        .dst_binding(0)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .buffer_info(&info)],
+                    &[],
+                );
+                if !osd.mapped.is_null() {
+                    self.device.unmap_memory(osd.buffer.memory);
+                }
+                self.device.destroy_buffer(osd.buffer.handle, None);
+                self.device.free_memory(osd.buffer.memory, None);
+            }
+            osd.buffer = new_buf;
+            osd.mapped = new_mapped;
+        }
+        let osd = self.osd.as_mut().unwrap();
         let started = std::time::Instant::now();
         unsafe {
             if osd.mapped.is_null() {
@@ -767,6 +849,7 @@ mod tests {
             });
             let result = OsdGpu::new(
                 &device,
+                vk::PipelineCache::null(),
                 Buffer {
                     handle: vk::Buffer::from_raw(1),
                     memory: vk::DeviceMemory::from_raw(2),
@@ -789,5 +872,25 @@ mod tests {
                 )
             });
         }
+    }
+
+    #[test]
+    fn osd_buffer_grows_geometrically_and_caps_at_32_mib() {
+        assert_eq!(
+            osd_buffer_capacity(OSD_INITIAL_BYTES, 1024),
+            Some(OSD_INITIAL_BYTES)
+        );
+        assert_eq!(
+            osd_buffer_capacity(OSD_INITIAL_BYTES, 5 * 1024 * 1024),
+            Some(8 * 1024 * 1024)
+        );
+        assert_eq!(
+            osd_buffer_capacity(OSD_INITIAL_BYTES, 17 * 1024 * 1024),
+            Some(32 * 1024 * 1024)
+        );
+        assert_eq!(
+            osd_buffer_capacity(OSD_INITIAL_BYTES, OSD_MAX_BYTES + 4),
+            None
+        );
     }
 }

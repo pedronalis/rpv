@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+<title>rpv</title>
+<rect x="24" y="24" width="464" height="464" rx="104" fill="#0b0b0c"/>
+<rect x="27" y="27" width="458" height="458" rx="101" fill="none" stroke="#fff" stroke-opacity=".16" stroke-width="6"/>
+<rect x="84" y="134" width="344" height="244" rx="34" fill="none" stroke="#fff" stroke-width="42" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M222 205 L301.8 256.3 L222 307.6 Z" fill="#fff" stroke="#fff" stroke-width="24" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

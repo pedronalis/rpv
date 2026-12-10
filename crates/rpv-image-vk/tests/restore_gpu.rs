@@ -123,6 +123,12 @@ unsafe impl DeviceOwner for Device {
             ))
         }
     }
+    fn transfer_queue(&self) -> Option<(vk::Queue, u32)> {
+        Some((
+            unsafe { self.device.get_device_queue(self.family, 0) },
+            self.family,
+        ))
+    }
 }
 impl Device {
     fn new() -> Arc<Self> {
@@ -848,14 +854,27 @@ fn cleanup_matches_cpu_before_deband_and_zero_strength_is_byte_exact() {
                                     *value = ((*value / max * 65535.0).round() / 65535.0 * max)
                                         .clamp(plane[i] - limit, plane[i] + limit);
                                 }
-                                reference = restore::deband(
-                                    &reference,
-                                    w,
-                                    h,
-                                    depth,
-                                    seed,
-                                    Deband::for_transfer(s.color.transfer),
-                                )
+                                reference = if c == 0 {
+                                    restore::deband_guarded(
+                                        &reference,
+                                        w,
+                                        h,
+                                        depth,
+                                        seed,
+                                        Deband::for_transfer(s.color.transfer),
+                                        &[0.0; 8],
+                                    )
+                                } else {
+                                    restore::deband_guarded_chroma(
+                                        &reference,
+                                        w,
+                                        h,
+                                        depth,
+                                        seed,
+                                        Deband::for_transfer(s.color.transfer),
+                                        &[0.0; 8],
+                                    )
+                                }
                                 .unwrap();
                             }
                             for (i, &expected) in reference.iter().enumerate() {
@@ -925,14 +944,27 @@ fn shader_matches_cpu_in_native_code_units_for_cpu_gpu_and_retained_frames() {
                         } else {
                             (extent[0].div_ceil(2), extent[1].div_ceil(2))
                         };
-                        let reference = restore::deband(
-                            plane,
-                            w,
-                            h,
-                            depth,
-                            seed,
-                            Deband::for_transfer(transfer),
-                        )
+                        let reference = if c == 0 {
+                            restore::deband_guarded(
+                                plane,
+                                w,
+                                h,
+                                depth,
+                                seed,
+                                Deband::for_transfer(transfer),
+                                &[0.0; 8],
+                            )
+                        } else {
+                            restore::deband_guarded_chroma(
+                                plane,
+                                w,
+                                h,
+                                depth,
+                                seed,
+                                Deband::for_transfer(transfer),
+                                &[0.0; 8],
+                            )
+                        }
                         .unwrap();
                         for (i, &expected) in reference.iter().enumerate() {
                             let (word, lane) = if c == 0 {
@@ -1323,7 +1355,7 @@ fn guided_chroma_matches_cpu_with_restored_pregrain_guide_and_flat_is_legacy_exa
                         planes.clone()
                     };
                     let uv: [Vec<f64>; 2] = std::array::from_fn(|p| {
-                        restore::chroma_guided(
+                        restore::recon::chroma_cfl(
                             &restored[p + 1],
                             &restored[0],
                             extent,
@@ -1333,7 +1365,6 @@ fn guided_chroma_matches_cpu_with_restored_pregrain_guide_and_flat_is_legacy_exa
                         .unwrap()
                     });
                     let mut luma = restored[0].clone();
-                    let mut uv = uv;
                     if let Some(model) = model {
                         let frame = Frame {
                             planes: std::array::from_fn(|p| Plane {
@@ -1349,28 +1380,22 @@ fn guided_chroma_matches_cpu_with_restored_pregrain_guide_and_flat_is_legacy_exa
                     } else if mode == 1 {
                         // The unchanged deband generator supplies the deferred grain.
                         // These signals are away from clipping and above its amplitude cap.
-                        let noise: [Vec<f64>; 2] = std::array::from_fn(|p| {
-                            let [w, h] = if p == 0 { extent } else { [17, 13] };
-                            restore::deband(
-                                &vec![128.0 * scale; (w * h) as usize],
-                                w,
-                                h,
-                                depth,
-                                seed,
-                                Deband::default(),
-                            )
-                            .unwrap()
-                            .into_iter()
-                            .map(|v| v - 128.0 * scale)
-                            .collect()
-                        });
+                        let noise = restore::deband(
+                            &vec![128.0 * scale; (extent[0] * extent[1]) as usize],
+                            extent[0],
+                            extent[1],
+                            depth,
+                            seed,
+                            Deband::default(),
+                        )
+                        .unwrap()
+                        .into_iter()
+                        .map(|v| v - 128.0 * scale)
+                        .collect::<Vec<_>>();
                         for y in 0..25 {
                             for x in 0..33 {
                                 let i = (y * 33 + x) as usize;
-                                luma[i] += noise[0][i];
-                                for plane in &mut uv {
-                                    plane[i] += noise[1][(y / 2 * 17 + x / 2) as usize];
-                                }
+                                luma[i] += noise[i];
                             }
                         }
                     }
@@ -1534,4 +1559,63 @@ fn lock_shift_case(ctx: Arc<Device>, filter: Filter) {
         base > 4.0 && steps.iter().all(|d| d.abs() < 0.05),
         "{filter:?}: {steps:?}"
     );
+}
+
+#[test]
+#[ignore = "GPU proof; run only through phase7-offscreen-guard.py"]
+fn extended_h273_matrices_and_primaries_match_cpu_reference() {
+    let Some(ctx) = guarded_device("extended_h273_matrices_and_primaries_match_cpu_reference")
+    else {
+        return;
+    };
+    let extent = [16u32, 16u32];
+    let cases = [
+        (4u16, 4u16, 1u16),
+        (8u16, 1u16, 1u16),
+        (10u16, 9u16, 14u16),
+        (1u16, 7u16, 7u16),
+        (1u16, 8u16, 1u16),
+        (1u16, 11u16, 1u16),
+        (1u16, 22u16, 1u16),
+    ];
+    let samples = [
+        [512.0f64, 512.0, 512.0],
+        [420.0, 340.0, 680.0],
+        [620.0, 660.0, 380.0],
+    ];
+    for (matrix, primaries, transfer) in cases {
+        for codes in samples {
+            let mut bytes = Vec::with_capacity(16 * 16 * 2 + 8 * 8 * 4);
+            let y10 = ((codes[0] as u16) << 6).to_le_bytes();
+            let u10 = ((codes[1] as u16) << 6).to_le_bytes();
+            let v10 = ((codes[2] as u16) << 6).to_le_bytes();
+            for _ in 0..(16 * 16) {
+                bytes.extend_from_slice(&y10);
+            }
+            for _ in 0..(8 * 8) {
+                bytes.extend_from_slice(&u10);
+                bytes.extend_from_slice(&v10);
+            }
+            let mut s = settings(extent, 10, false);
+            s.color.matrix = matrix;
+            s.color.primaries = primaries;
+            s.color.transfer = transfer;
+            s.filter = Filter::CatmullRom;
+            let (_restored, out_gpu, _read) =
+                run_quantized(ctx.clone(), s.clone(), &bytes, 0, false, None);
+            let tr = rpv_image::color::Transform::new(s.color, s.target).unwrap();
+            let linear = tr.decode_rgb(tr.ycbcr_to_rgb(codes));
+            let encoded = tr.encode_rgb(linear);
+            let at = (8 * 16 + 8) * 4;
+            for c in 0..3 {
+                let expected = (encoded[c].clamp(0.0, 1.0) * 255.0).round() as i32;
+                let actual = i32::from(out_gpu[at + c]);
+                assert!(
+                    (actual - expected).abs() <= 1,
+                    "matrix={matrix} primaries={primaries} transfer={transfer} codes={codes:?} ch={c}: gpu={actual} cpu={expected}"
+                );
+            }
+        }
+    }
+    assert_eq!(ctx.errors.load(Ordering::Relaxed), 0);
 }

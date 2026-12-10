@@ -63,6 +63,17 @@ struct RingSlot {
     checked: bool,
 }
 
+/// Right-sizes the DPB image array to the stream's actual reference depth plus downstream
+/// headroom (`sync_channel(6)` + `pending(6)` + `current` + `FRAMES_IN_FLIGHT = 2` + decode target),
+/// avoiding 64-layer (~1.6 GiB at 4K 10-bit) allocations without starving playback leases.
+pub(crate) fn dpb_pool_layers(codec: Codec, sps_dpb: Option<u32>) -> u32 {
+    match codec {
+        Codec::H264 | Codec::Hevc => sps_dpb.unwrap_or(16).saturating_add(16).clamp(20, 32),
+        Codec::Av1 | Codec::Vp9 => 22,
+        _ => 20,
+    }
+}
+
 pub(crate) struct VideoSession {
     pub ctx: Arc<DeviceContext>,
     pub api: khr::video_queue::Device,
@@ -72,6 +83,7 @@ pub(crate) struct VideoSession {
     pub parameters: vk::VideoSessionParametersKHR,
     pub caps: CodecCaps,
     extent: vk::Extent2D,
+    pool_layers: u32,
     pool: Pool,
     pub timeline: Arc<Timeline>,
     value: u64,
@@ -102,7 +114,12 @@ fn read_query_result(device: &ash::Device, query: vk::QueryPool, idx: u32) -> Re
 }
 
 impl VideoSession {
-    pub fn new(ctx: &Arc<DeviceContext>, caps: CodecCaps, extent: vk::Extent2D) -> Result<Self> {
+    pub fn new(
+        ctx: &Arc<DeviceContext>,
+        caps: CodecCaps,
+        extent: vk::Extent2D,
+        pool_layers: u32,
+    ) -> Result<Self> {
         #[cfg(test)]
         if FAILED_ALLOCATION.take() {
             return Err(vk_error(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY));
@@ -136,6 +153,7 @@ impl VideoSession {
             memory: Vec::new(),
             parameters: vk::VideoSessionParametersKHR::null(),
             extent,
+            pool_layers: pool_layers.max(1),
             caps: caps.clone(),
             pool: Arc::new(Mutex::new(Vec::new())),
             timeline,
@@ -241,7 +259,8 @@ impl VideoSession {
         Ok(ok)
     }
     pub fn acquire(&mut self) -> Result<Arc<Image>> {
-        let _ = self.reclaim_completed();
+        self.reclaim_completed()?;
+        let mut external_waits = 0u32;
         loop {
             let oldest_in_flight = {
                 let mut pool = self
@@ -257,13 +276,13 @@ impl VideoSession {
                 }
                 if pool.is_empty() {
                     *pool = profile(&self.caps, |p| {
-                        // VP9 has no sequence maximum: reserve the device extent while bounding array residency.
-                        let layers = if self.caps.codec == Codec::Vp9 {
-                            32
-                        } else {
-                            64
-                        };
-                        Image::array(&self.ctx, self.extent, self.caps.format, p, layers)
+                        Image::array(
+                            &self.ctx,
+                            self.extent,
+                            self.caps.format,
+                            p,
+                            self.pool_layers,
+                        )
                     })?;
                     return Ok(pool[0].clone());
                 }
@@ -274,15 +293,26 @@ impl VideoSession {
                     .min()
             };
             let Some(wait_val) = oldest_in_flight else {
+                // Transient downstream backpressure (presenter/interpolation still retiring a
+                // frame): wait briefly on this background decode thread before discarding a packet.
+                if external_waits < 150 {
+                    external_waits += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    continue;
+                }
                 return Err(Error::Invalid(
                     "all video image leases are still in use".into(),
                 ));
             };
+            external_waits = 0;
             self.timeline
                 .wait(wait_val)
                 .inspect_err(|_| self.uncertain = true)?;
             self.reclaim_completed()?;
         }
+    }
+    pub fn pool_layers(&self) -> u32 {
+        self.pool_layers
     }
     pub fn wait(&self) -> Result<()> {
         self.timeline.wait(self.value)
@@ -365,7 +395,8 @@ impl VideoSession {
                 );
             }
             if self.query != vk::QueryPool::null() {
-                ctx.device.cmd_reset_query_pool(cmd, self.query, query_idx, 1);
+                ctx.device
+                    .cmd_reset_query_pool(cmd, self.query, query_idx, 1);
             }
             self.api.cmd_begin_video_coding(
                 cmd,
@@ -477,7 +508,19 @@ impl VideoSession {
         }
     }
     pub fn reset(&mut self) {
-        let _ = self.timeline.wait(self.value);
+        if self.timeline.wait(self.value).is_err() {
+            // Do not free resources still potentially referenced by the video decode queue.
+            self.uncertain = true;
+            for slot in &mut self.ring {
+                std::mem::forget(slot.bitstream.take());
+                std::mem::forget(std::mem::take(&mut slot.kept_images));
+            }
+            for frame in &mut self.slots {
+                std::mem::forget(frame.take());
+            }
+            self.initialized = false;
+            return;
+        }
         for slot in &mut self.ring {
             slot.value = 0;
             slot.checked = true;
@@ -515,4 +558,21 @@ impl Drop for VideoSession {
 std::thread_local! {
     pub(crate) static FAILED_QUERY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(crate) static FAILED_ALLOCATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dpb_pool_layers_right_sizes_by_codec_and_sps_depth() {
+        assert_eq!(dpb_pool_layers(Codec::H264, Some(1)), 20);
+        assert_eq!(dpb_pool_layers(Codec::H264, Some(4)), 20);
+        assert_eq!(dpb_pool_layers(Codec::Hevc, Some(8)), 24);
+        assert_eq!(dpb_pool_layers(Codec::Hevc, Some(12)), 28);
+        assert_eq!(dpb_pool_layers(Codec::Hevc, Some(16)), 32);
+        assert_eq!(dpb_pool_layers(Codec::H264, Some(20)), 32);
+        assert_eq!(dpb_pool_layers(Codec::Av1, None), 22);
+        assert_eq!(dpb_pool_layers(Codec::Vp9, None), 22);
+    }
 }

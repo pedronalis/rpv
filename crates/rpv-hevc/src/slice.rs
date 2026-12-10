@@ -586,7 +586,10 @@ mod review_tests {
         let data = &info.extradata;
         let (mut sps, mut pps, mut at) = (None, None, 23);
         for _ in 0..data[22] {
-            let (kind, count) = (data[at] & 63, u16::from_be_bytes([data[at + 1], data[at + 2]]));
+            let (kind, count) = (
+                data[at] & 63,
+                u16::from_be_bytes([data[at + 1], data[at + 2]]),
+            );
             at += 3;
             for _ in 0..count {
                 let size = u16::from_be_bytes([data[at], data[at + 1]]) as usize;
@@ -614,7 +617,11 @@ mod review_tests {
                 let full = |n: &[u8]| show(parse_payload(n, n.get(2..).unwrap_or(&[]), &sps, &pps));
                 let whole = full(nal);
                 for head in 0..48 {
-                    assert_eq!(show(parse_head(nal, &sps, &pps, head)), whole, "head {head}");
+                    assert_eq!(
+                        show(parse_head(nal, &sps, &pps, head)),
+                        whole,
+                        "head {head}"
+                    );
                 }
                 for cut in 2..nal.len().min(40) {
                     for head in [4, 9, 16] {

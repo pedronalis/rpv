@@ -82,7 +82,12 @@ impl std::ops::DerefMut for Session {
 impl Session {
     pub fn new(ctx: &Arc<DeviceContext>, params: Params) -> Result<Self> {
         let caps = capabilities(ctx, &params)?;
-        let gpu = VideoSession::new(ctx, caps, extent(&params))?;
+        let gpu = VideoSession::new(
+            ctx,
+            caps,
+            extent(&params),
+            crate::video_session::dpb_pool_layers(Codec::Av1, None),
+        )?;
         let mut s = Self { gpu, params };
         s.set_params(s.params.clone())?;
         Ok(s)
@@ -235,34 +240,12 @@ impl Session {
                 .push(&mut codec);
             self.gpu.submit(&info, &bound, &image, buffer)
         })?;
-        let c = &self.params.color;
-        let color = ColorInfo {
-            matrix: c.matrix_coefficients as u8,
-            primaries: c.color_primaries as u8,
-            transfer: c.transfer_characteristics as u8,
-            full_range: c.flags.color_range() != 0,
+        let depth = if self.gpu.caps.format == vk::Format::G8_B8R8_2PLANE_420_UNORM {
+            8
+        } else {
+            10
         };
-        let mut metadata = rpv_core::VideoMetadata::decoded(
-            color,
-            if self.gpu.caps.format == vk::Format::G8_B8R8_2PLANE_420_UNORM {
-                8
-            } else {
-                10
-            },
-        );
-        metadata.decoded.color.origin = rpv_core::video_metadata::Origin::Bitstream;
-        p.hdr.apply_to(
-            &mut metadata.decoded,
-            rpv_core::video_metadata::Origin::Bitstream,
-        );
-        metadata.decoded.color.value.chroma_location = match c.chroma_sample_position {
-            1 => Some(rpv_core::video_metadata::ChromaLocation::Left),
-            2 => Some(rpv_core::video_metadata::ChromaLocation::TopLeft),
-            3 => Some(rpv_core::video_metadata::ChromaLocation::Unknown(3)),
-            _ => None,
-        };
-        metadata.decoded.presence.chroma_location =
-            metadata.decoded.color.value.chroma_location.is_some();
+        let (color, metadata) = av1_color_metadata(&self.params.color, depth, p.hdr);
         let metadata = crate::compression::av1(metadata, &self.params, p);
         self.gpu.slots[p.slot as usize] = Some(
             self.gpu
@@ -340,9 +323,76 @@ fn with_header<T>(
         f(&header)
     })
 }
+fn av1_color_metadata(
+    c: &vk::native::StdVideoAV1ColorConfig,
+    depth: u8,
+    hdr: rpv_core::hdr::HdrState,
+) -> (ColorInfo, rpv_core::VideoMetadata) {
+    let described = c.flags.color_description_present_flag() != 0;
+    let (matrix, primaries, transfer) = if described {
+        (
+            c.matrix_coefficients as u8,
+            c.color_primaries as u8,
+            c.transfer_characteristics as u8,
+        )
+    } else {
+        (2, 2, 2)
+    };
+    let color = ColorInfo {
+        matrix,
+        primaries,
+        transfer,
+        full_range: c.flags.color_range() != 0,
+    };
+    let mut metadata = rpv_core::VideoMetadata::decoded(color, depth);
+    metadata.decoded.color.origin = rpv_core::video_metadata::Origin::Bitstream;
+    metadata.decoded.presence.matrix = described && matrix != 2;
+    metadata.decoded.presence.primaries = described && primaries != 2;
+    metadata.decoded.presence.transfer = described && transfer != 2;
+    metadata.decoded.presence.range = described || color.full_range;
+    hdr.apply_to(
+        &mut metadata.decoded,
+        rpv_core::video_metadata::Origin::Bitstream,
+    );
+    metadata.decoded.color.value.chroma_location = match c.chroma_sample_position {
+        1 => Some(rpv_core::video_metadata::ChromaLocation::Left),
+        2 => Some(rpv_core::video_metadata::ChromaLocation::TopLeft),
+        3 => Some(rpv_core::video_metadata::ChromaLocation::Unknown(3)),
+        _ => None,
+    };
+    metadata.decoded.presence.chroma_location =
+        metadata.decoded.color.value.chroma_location.is_some();
+    (color, metadata)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn av1_without_color_description_flag_yields_unspecified_presence() {
+        let mut c = rpv_av1::data::color();
+        c.color_primaries = 1;
+        c.transfer_characteristics = 1;
+        c.matrix_coefficients = 1;
+        c.flags.set_color_description_present_flag(0);
+        c.flags.set_color_range(0);
+        let (color, mut m) = av1_color_metadata(&c, 8, Default::default());
+        assert_eq!((color.matrix, color.primaries, color.transfer), (2, 2, 2));
+        assert!(!m.decoded.presence.matrix);
+        assert!(!m.decoded.presence.primaries);
+        assert!(!m.decoded.presence.transfer);
+        assert!(!m.decoded.presence.range);
+        let mut container = rpv_core::video_metadata::FrameMetadata::unspecified(8);
+        container.color.origin = rpv_core::video_metadata::Origin::Container;
+        container.color.value.matrix = 6;
+        container.presence.matrix = true;
+        container.color.value.range = rpv_core::video_metadata::Range::Full;
+        container.presence.range = true;
+        m.container = Some(container);
+        let r = m.resolve_for(8, 1080).metadata.color.value;
+        assert_eq!(r.matrix, 6);
+        assert_eq!(r.range, rpv_core::video_metadata::Range::Full);
+    }
     #[test]
     fn native_header_disables_grain_and_encodes_cdef_and_restoration_for_stdvideo() {
         let mut h = rpv_av1::header::Header::default();

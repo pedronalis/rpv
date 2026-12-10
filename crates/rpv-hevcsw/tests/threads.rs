@@ -99,7 +99,16 @@ fn worker_creation_failure_is_recoverable_and_preserves_queued_frames() {
         assert_eq!(libc::prctl(libc::PR_SET_SECCOMP, 2, &program), 0);
     }
 
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| decoder.send(&packet)));
+    // Persistent pool already created by the first send: steady-state decode spawns zero threads,
+    // while attempting to grow the pool under seccomp returns recoverable Error::Io without losing
+    // any already-queued frames.
+    let grow = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| decoder.set_threads(6)));
+    assert!(
+        matches!(grow, Ok(Err(rpv_core::Error::Io(_)))),
+        "growing worker pool under EAGAIN must return Io without unwinding: {grow:?}"
+    );
+    let mut fresh = rpv_hevcsw::Decoder::with_threads(&info(), 4).unwrap();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fresh.send(&packet)));
     assert!(
         matches!(result, Ok(Err(rpv_core::Error::Io(_)))),
         "worker creation must return Io without unwinding: {result:?}"

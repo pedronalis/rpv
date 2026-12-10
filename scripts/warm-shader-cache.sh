@@ -74,4 +74,10 @@ for file in "${files[@]}"; do
     hypr-isolado wait-gone rpv 15 >/dev/null || true
     printf '%3ss  %s\n' $((SECONDS - start)) "$(basename "$file")"
 done
+if [[ -s "$work/cache/rpv/vk-pipeline-cache.bin" ]]; then
+    dest="${XDG_CACHE_HOME:-$HOME/.cache}/rpv"
+    mkdir -p "$dest"
+    cp "$work/cache/rpv/vk-pipeline-cache.bin" "$dest/vk-pipeline-cache.bin.tmp.$$"
+    mv "$dest/vk-pipeline-cache.bin.tmp.$$" "$dest/vk-pipeline-cache.bin"
+fi
 echo "warm: ${#files[@]} kinds of video, cache $cache"

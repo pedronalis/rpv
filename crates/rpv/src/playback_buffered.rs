@@ -16,6 +16,8 @@ pub struct Metadata {
     attachments: Vec<Attachment>,
     streams: Vec<StreamInfo>,
     chapters: Vec<Chapter>,
+    dolby_vision_profiles: Vec<(u32, u8)>,
+    default_frame_step_ns: Option<u64>,
 }
 impl Metadata {
     pub fn streams(&self) -> &[StreamInfo] {
@@ -27,14 +29,30 @@ impl Metadata {
     pub fn chapters(&self) -> &[Chapter] {
         &self.chapters
     }
+    pub fn dolby_vision_profile(&self, stream: u32) -> Option<u8> {
+        self.dolby_vision_profiles
+            .iter()
+            .find(|(idx, _)| *idx == stream)
+            .map(|(_, profile)| *profile)
+    }
+    /// Nominal video frame step in nanoseconds from container metadata (`DefaultDuration`), if set.
+    pub fn default_frame_step_ns(&self) -> Option<u64> {
+        self.default_frame_step_ns
+    }
 }
 
 /// The longest rest of a decoder with nowhere to put more. A command, a frame taken and a presenter
 /// with none wake it; what it alone notices is the audio and the subtitles running down. A paused
 /// file runs down nothing until it resumes, and the subtitles are read 0.2 s ahead: the rest is
 /// shorter than that.
+#[cfg(not(test))]
 const REST: Duration = Duration::from_millis(50);
+#[cfg(test)]
+const REST: Duration = Duration::from_secs(2);
+#[cfg(not(test))]
 const PAUSED_REST: Duration = Duration::from_millis(100);
+#[cfg(test)]
+const PAUSED_REST: Duration = Duration::from_secs(2);
 /// A presenter with no frame asks at most this often, as a decoder that polled would.
 const STARVED: Duration = Duration::from_millis(5);
 /// The longest a seek decodes before the worker looks for a newer command.
@@ -46,6 +64,7 @@ const SEEK_SLICE: Duration = Duration::from_millis(10);
 struct Rest {
     woken: std::sync::Mutex<bool>,
     wake: std::sync::Condvar,
+    sleeping: std::sync::atomic::AtomicBool,
 }
 impl Rest {
     fn wake(&self) {
@@ -55,17 +74,40 @@ impl Rest {
     /// Until a wake since the last rest, or `longest`.
     fn sleep(&self, longest: Duration) {
         let woken = self.woken.lock().unwrap_or_else(|e| e.into_inner());
+        if !*woken {
+            self.sleeping
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
         let (mut woken, _) = self
             .wake
             .wait_timeout_while(woken, longest, |woken| !*woken)
             .unwrap_or_else(|e| e.into_inner());
+        self.sleeping
+            .store(false, std::sync::atomic::Ordering::Release);
         *woken = false;
+    }
+    #[cfg(test)]
+    fn wait_until_sleeping(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while !self.sleeping.load(std::sync::atomic::Ordering::Acquire) {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        true
     }
 }
 
 enum Command {
-    Seek(f64),
-    Restore(crate::controls::Position),
+    Seek {
+        time: f64,
+        preview: bool,
+    },
+    Restore {
+        position: crate::controls::Position,
+        preview: bool,
+    },
     /// The track and the instant it lands at, as the window read it.
     SelectAudio(u32, f64),
     SelectSubtitle(Option<u32>, f64),
@@ -112,6 +154,9 @@ struct Pump {
     frames: Option<mpsc::Receiver<ReadyFrame>>,
     thread: Option<thread::JoinHandle<()>>,
     rest: Arc<Rest>,
+    /// Bumped on every new command and on drop so long background I/O (pre-seek subtitle lookback)
+    /// aborts immediately instead of blocking quit or a newer seek.
+    cancel: Arc<std::sync::atomic::AtomicU64>,
     starved: std::cell::Cell<Option<std::time::Instant>>,
 }
 impl Pump {
@@ -129,6 +174,8 @@ impl Pump {
 }
 impl Drop for Pump {
     fn drop(&mut self) {
+        self.cancel
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
         self.commands.take();
         // Unblock a full output queue before joining; old image leases stay with the renderer.
         self.output.take();
@@ -177,7 +224,8 @@ pub struct Playback {
     seeking: Option<f64>,
     /// What the seek in flight has shown since the window last asked.
     jump: Option<Jump>,
-    sidecar: Vec<crate::subtitle::Cue>,
+    sidecar: Option<crate::subtitle::SidecarTrack>,
+    sidecar_version: u64,
     /// The `.srt` beside the video shows instead of any embedded track; on from the start
     /// when there is one.
     pub sidecar_shown: bool,
@@ -204,6 +252,26 @@ impl Playback {
                 attachments: media.demux.attachments().to_vec(),
                 streams: media.demux.streams().to_vec(),
                 chapters: media.demux.chapters().to_vec(),
+                dolby_vision_profiles: media
+                    .demux
+                    .streams()
+                    .iter()
+                    .filter_map(|s| {
+                        media
+                            .demux
+                            .dolby_vision_profile(s.index)
+                            .map(|p| (s.index, p))
+                    })
+                    .collect(),
+                default_frame_step_ns: (media.video_index != u32::MAX)
+                    .then(|| {
+                        media
+                            .demux
+                            .default_frame_duration(media.video_index)
+                            .and_then(|d| u64::try_from(d.as_nanos()).ok())
+                            .filter(|&ns| ns > 0)
+                    })
+                    .flatten(),
             },
             audio: media.audio.control(),
             current: media.current.take(),
@@ -221,7 +289,8 @@ impl Playback {
             seeking: None,
             jump: None,
             cue_slot: None,
-            sidecar_shown: !media.sidecar.is_empty(),
+            sidecar_shown: media.sidecar.is_some(),
+            sidecar_version: u64::from(media.sidecar.is_some()),
             sidecar: media.sidecar.clone(),
             direct: Some(media),
             worker: None,
@@ -331,15 +400,28 @@ impl Playback {
         let generation = self.generation;
         let rest = Arc::<Rest>::default();
         let worker_rest = rest.clone();
+        let cancel = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let worker_cancel = cancel.clone();
         let worker = thread::Builder::new()
             .name("rpv-media".into())
-            .spawn(move || decode(media, generation, input, frames, output, worker_rest))?;
+            .spawn(move || {
+                decode(
+                    media,
+                    generation,
+                    input,
+                    frames,
+                    output,
+                    worker_rest,
+                    worker_cancel,
+                )
+            })?;
         self.worker = Some(Pump {
             commands: Some(commands),
             output: Some(replies),
             frames: Some(ready),
             thread: Some(worker),
             rest,
+            cancel,
             starved: Default::default(),
         });
         Ok(())
@@ -435,8 +517,14 @@ impl Playback {
             return Ok(());
         }
         self.drain_notices()?;
+        // While a seek is in flight or has just landed, `time` is still the caller's pre-seek
+        // clock; keep draining new-generation frames into `pending`, but wait for the caller to
+        // consume the landing and re-anchor the clock before advancing `self.current`.
+        let mut hold_seek = self.seeking.is_some() || self.jump == Some(Jump::Landed);
         for _ in 0..READY {
-            self.select_current(time);
+            if !hold_seek {
+                self.select_current(time);
+            }
             if self.pending.len() >= READY {
                 return Ok(());
             }
@@ -457,8 +545,11 @@ impl Playback {
                 Err(mpsc::TryRecvError::Disconnected) => return Err(disconnected()),
             }
             self.drain_notices()?;
+            hold_seek |= self.seeking.is_some() || self.jump == Some(Jump::Landed);
         }
-        self.select_current(time);
+        if !hold_seek {
+            self.select_current(time);
+        }
         Ok(())
     }
     pub fn duration(&self) -> Option<Duration> {
@@ -478,18 +569,25 @@ impl Playback {
             .chain(self.direct.iter().flat_map(|d| d.pending.iter()))
     }
     fn command(&mut self, command: Command) -> Result<()> {
+        let was_paused = self.audio.paused();
+        self.audio.hold_for_seek();
         self.pending.clear();
         self.current = None;
         // A seek this replaces never lands: the window still settles its clock and pacing.
         self.jump = self.seeking.take().map(|_| Jump::Landed);
         self.generation = self.generation.wrapping_add(1);
         if let Some(media) = &mut self.direct {
-            execute(media, command)?;
+            let res = execute(media, command);
+            self.audio.pause(was_paused);
+            res?;
             let state = Snapshot::take(media);
             self.apply(state);
             return Ok(());
         }
         let worker = self.worker.as_ref().ok_or_else(disconnected)?;
+        worker
+            .cancel
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
         worker
             .commands
             .as_ref()
@@ -520,7 +618,10 @@ impl Playback {
                         }
                     }
                     Err(mpsc::TryRecvError::Empty) => break,
-                    Err(mpsc::TryRecvError::Disconnected) => return Err(disconnected()),
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        self.audio.pause(was_paused);
+                        return Err(disconnected());
+                    }
                 }
             }
             let output = self
@@ -533,6 +634,7 @@ impl Playback {
                 .recv_timeout(Duration::from_millis(1));
             match output {
                 Ok(Output::Reply(generation, state)) if generation == self.generation => {
+                    self.audio.pause(was_paused);
                     let state = state?;
                     self.apply(state);
                     self.poll_cues();
@@ -540,12 +642,18 @@ impl Playback {
                 }
                 Ok(output) => self.notice(output)?,
                 Err(mpsc::RecvTimeoutError::Timeout) => (),
-                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(disconnected()),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    self.audio.pause(was_paused);
+                    return Err(disconnected());
+                }
             }
         }
     }
     pub fn seek(&mut self, time: f64) -> Result<()> {
-        self.command(Command::Seek(time))
+        self.command(Command::Seek {
+            time,
+            preview: false,
+        })
     }
     /// Seeks without waiting: the picture on screen stays until the seek's first picture, then
     /// its target, arrive through `advance` (`take_jump` tells which). A newer seek or command
@@ -555,13 +663,24 @@ impl Playback {
         let time = time
             .max(0.0)
             .min(self.duration.map_or(f64::MAX, |d| d.as_secs_f64()));
-        self.command_async(Command::Seek(time), time)
+        self.command_async(
+            Command::Seek {
+                time,
+                preview: true,
+            },
+            time,
+        )
     }
     /// Sends `command` without waiting, as `seek_async`; `time` is where it lands.
     fn command_async(&mut self, command: Command, time: f64) -> Result<()> {
-        let Some(worker) = &self.worker else {
+        if self.worker.is_none() {
             return self.command(command);
-        };
+        }
+        self.audio.hold_for_seek();
+        let worker = self.worker.as_ref().unwrap();
+        worker
+            .cancel
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
         worker
             .commands
             .as_ref()
@@ -585,7 +704,49 @@ impl Playback {
         self.jump.take()
     }
     pub fn restore(&mut self, saved: &crate::controls::Position) -> Result<()> {
-        self.command(Command::Restore(saved.clone()))
+        self.command(Command::Restore {
+            position: saved.clone(),
+            preview: false,
+        })
+    }
+    /// Restores saved tracks and seeks to `saved.seconds` asynchronously on the media worker,
+    /// mirroring `seek_async` + track selection. Without the read-ahead worker it waits, as `restore`.
+    pub fn restore_async(
+        &mut self,
+        saved: &crate::controls::Position,
+        preview: bool,
+    ) -> Result<()> {
+        let time = saved
+            .seconds
+            .max(0.0)
+            .min(self.duration.map_or(f64::MAX, |d| d.as_secs_f64()));
+        let audio = self
+            .demux
+            .streams
+            .iter()
+            .find(|s| s.index as i32 == saved.audio_idx && s.kind == StreamKind::Audio)
+            .map(|s| s.index);
+        let subtitle = self
+            .demux
+            .streams
+            .iter()
+            .find(|s| s.index as i32 == saved.sub_idx && s.kind == StreamKind::Subtitle)
+            .map(|s| s.index);
+        self.command_async(
+            Command::Restore {
+                position: saved.clone(),
+                preview,
+            },
+            time,
+        )?;
+        if let Some(index) = audio {
+            self.audio_index = Some(index);
+        }
+        self.subtitle_index = subtitle;
+        if self.seeking.is_some() {
+            self.cues.clear();
+        }
+        Ok(())
     }
     pub fn cycle_audio(&mut self) -> Result<()> {
         self.fresh_tracks()?;
@@ -623,7 +784,7 @@ impl Playback {
     pub fn cycle_subtitle(&mut self) -> Result<()> {
         self.fresh_tracks()?;
         let embedded: Vec<u32> = self.stream_indices(StreamKind::Subtitle).collect();
-        if self.sidecar.is_empty() {
+        if self.sidecar.is_none() {
             // None, then each embedded track.
             let next = match self.subtitle_index {
                 None => embedded.first().copied(),
@@ -658,16 +819,32 @@ impl Playback {
             None => self.show_sidecar(),
         }
     }
-    /// The file beside the video exists.
+    /// The external subtitle beside or dropped onto the video exists.
     pub fn has_sidecar(&self) -> bool {
-        !self.sidecar.is_empty()
+        self.sidecar.is_some()
     }
-    /// Shows the file beside the video; the embedded track stops.
+    /// Shows the external subtitle; the embedded track stops.
     pub fn show_sidecar(&mut self) -> Result<()> {
-        if self.sidecar.is_empty() {
+        if self.sidecar.is_none() {
             return Err(Error::Invalid("no subtitle file beside the video".into()));
         }
         self.sidecar_shown = true;
+        if self.subtitle_index.is_some() {
+            self.change_subtitle(None)?;
+        }
+        Ok(())
+    }
+    /// Loads and activates an external subtitle file dropped onto an already-open video.
+    pub fn load_sidecar(&mut self, path: &std::path::Path) -> Result<()> {
+        let mut track = crate::subtitle::load_sidecar(path)?;
+        if track.cues.is_empty() {
+            return Err(Error::Invalid("subtitle file has no cues".into()));
+        }
+        self.sidecar_version = self.sidecar_version.wrapping_add(1).max(1);
+        track.version = self.sidecar_version;
+        self.sidecar = Some(track);
+        self.sidecar_shown = true;
+        self.subtitles_visible = true;
         if self.subtitle_index.is_some() {
             self.change_subtitle(None)?;
         }
@@ -702,7 +879,11 @@ impl Playback {
     }
     fn check_subtitle(&self, index: Option<u32>) -> Result<()> {
         match index {
-            Some(index) if !self.stream_indices(StreamKind::Subtitle).any(|i| i == index) => {
+            Some(index)
+                if !self
+                    .stream_indices(StreamKind::Subtitle)
+                    .any(|i| i == index) =>
+            {
                 Err(Error::Invalid("subtitle stream index".into()))
             }
             _ => Ok(()),
@@ -722,9 +903,10 @@ impl Playback {
     pub fn subtitle_revision(&self) -> (u64, u64, bool, Option<u32>, bool) {
         (
             self.generation,
-            // The embedded track decoding under the file beside the video changes nothing shown.
+            // The embedded track decoding under the file beside the video changes nothing shown,
+            // while dropping a new sidecar bumps `sidecar_version` so the scene rebuilds.
             if self.sidecar_shown {
-                0
+                self.sidecar_version
             } else {
                 self.cues_version
             },
@@ -734,25 +916,33 @@ impl Playback {
         )
     }
     pub fn rich_subtitles(&self) -> bool {
-        !self.sidecar_shown
-            && self.subtitles_visible
-            && self.demux.streams.iter().any(|s| {
-                Some(s.index) == self.subtitle_index
-                    && matches!(
-                        s.codec,
-                        Codec::Ass | Codec::Pgs | Codec::VobSub | Codec::DvbSub | Codec::WebVtt
-                    )
-            })
+        if !self.subtitles_visible {
+            return false;
+        }
+        if self.sidecar_shown {
+            return self.sidecar.as_ref().is_some_and(|s| {
+                matches!(
+                    s.codec,
+                    Codec::Ass | Codec::Pgs | Codec::VobSub | Codec::DvbSub | Codec::WebVtt
+                )
+            });
+        }
+        self.demux.streams.iter().any(|s| {
+            Some(s.index) == self.subtitle_index
+                && matches!(
+                    s.codec,
+                    Codec::Ass | Codec::Pgs | Codec::VobSub | Codec::DvbSub | Codec::WebVtt
+                )
+        })
     }
-    /// Plain text on screen: a sidecar file or an SRT track, drawn with a subtitle look.
+    /// Plain text on screen: an SRT sidecar, an SRT track, or a 3GPP/MP4 MovText track.
     pub fn plain_subtitles(&self) -> bool {
-        self.subtitles_visible && (self.sidecar_shown || self.subtitle_codec() == Some(&Codec::Srt))
+        self.subtitles_visible && matches!(self.subtitle_codec(), Some(Codec::Srt | Codec::MovText))
     }
     /// The codec of the subtitle track on screen; `None` without one.
     pub fn subtitle_codec(&self) -> Option<&Codec> {
-        static SRT: Codec = Codec::Srt;
         if self.sidecar_shown {
-            return Some(&SRT);
+            return self.sidecar.as_ref().map(|s| &s.codec);
         }
         self.demux
             .streams
@@ -760,12 +950,35 @@ impl Playback {
             .find(|s| Some(s.index) == self.subtitle_index)
             .map(|s| &s.codec)
     }
+    /// ASS/WebVTT header for the active rich subtitle track (embedded or external sidecar).
+    pub fn subtitle_header(&self) -> String {
+        if self.sidecar_shown {
+            return self
+                .sidecar
+                .as_ref()
+                .map(|s| s.header.clone())
+                .unwrap_or_default();
+        }
+        self.demux
+            .streams()
+            .iter()
+            .find(|s| Some(s.index) == self.subtitle_index)
+            .map_or(String::new(), |s| {
+                if s.codec == Codec::Ass {
+                    String::from_utf8_lossy(&s.extradata).into_owned()
+                } else if s.codec == Codec::WebVtt {
+                    crate::subtitle_vtt::HEADER.to_owned()
+                } else {
+                    String::new()
+                }
+            })
+    }
     /// Selected subtitle data, retaining rich ASS events for the compositor.
     pub fn subtitle_cues(&self) -> &[crate::subtitle::Cue] {
         if !self.subtitles_visible {
             &[]
         } else if self.sidecar_shown {
-            &self.sidecar
+            self.sidecar.as_ref().map_or(&[], |s| s.cues.as_slice())
         } else {
             &self.cues
         }
@@ -811,8 +1024,8 @@ fn disconnected() -> Error {
 }
 fn execute(media: &mut Decoder, command: Command) -> Result<()> {
     match command {
-        Command::Seek(time) => media.seek(time),
-        Command::Restore(position) => media.restore(&position),
+        Command::Seek { time, .. } => media.seek(time),
+        Command::Restore { position, .. } => media.restore(&position),
         Command::SelectAudio(index, time) => {
             media.choose_audio(index)?;
             media.seek(time)
@@ -824,14 +1037,14 @@ fn execute(media: &mut Decoder, command: Command) -> Result<()> {
     }
 }
 /// Every command repositions: its tracks are chosen, then the seek to its target begins.
-/// True when the first picture is worth a preview: a track change stays at the picture on
-/// screen, which a keyframe before it would only replace for a moment.
+/// True when the first picture is worth a preview: a track change or synchronous seek stays off
+/// previews, avoiding unnecessary 6-12 MB frame clones.
 fn begin(media: &mut Decoder, command: Command) -> Result<(f64, bool)> {
     let (time, preview) = match command {
-        Command::Seek(time) => (time, true),
-        Command::Restore(position) => {
+        Command::Seek { time, preview } => (time, preview),
+        Command::Restore { position, preview } => {
             media.choose_saved_tracks(&position);
-            (position.seconds, true)
+            (position.seconds, preview)
         }
         Command::SelectAudio(index, time) => {
             media.choose_audio(index)?;
@@ -851,7 +1064,9 @@ fn decode(
     frames: mpsc::SyncSender<ReadyFrame>,
     output: mpsc::Sender<Output>,
     rest: Arc<Rest>,
+    cancel: Arc<std::sync::atomic::AtomicU64>,
 ) {
+    media.cancel = Some(cancel.clone());
     let mut ended = false;
     let mut backpressure = false;
     let mut cues_version = None;
@@ -875,15 +1090,16 @@ fn decode(
         };
         if let Some((next, command)) = command {
             // A newer command seeks too: it takes over the held clock.
-            if let Some((_, received, _)) = seeking.take() {
-                if let Some(stats) = media.seek_stats.take() {
-                    eprintln!(
-                        "{}",
-                        stats.cancelled_line(received, std::time::Instant::now())
-                    );
-                }
+            if let Some((_, received, _)) = seeking.take()
+                && let Some(stats) = media.seek_stats.take()
+            {
+                eprintln!(
+                    "{}",
+                    stats.cancelled_line(received, std::time::Instant::now())
+                );
             }
             generation = next;
+            media.cancel_epoch = cancel.load(std::sync::atomic::Ordering::Acquire);
             let received = std::time::Instant::now();
             ended = false;
             backpressure = false;
@@ -891,7 +1107,7 @@ fn decode(
                 // A track change sends no preview: it counts as already sent.
                 Ok((time, preview)) => seeking = Some((time, received, !preview)),
                 Err(error) => {
-                    media.seek_end();
+                    media.seek_end_held();
                     media.seek_stats = None;
                     if output.send(Output::Reply(generation, Err(error))).is_err() {
                         return;
@@ -917,7 +1133,7 @@ fn decode(
             }
             let received = *received;
             seeking = None;
-            media.seek_end();
+            media.seek_end_held();
             let state = step.map(|_| Snapshot::take(&mut media));
             if let (Some(stats), true) = (media.seek_stats.take(), state.is_ok()) {
                 eprintln!("{}", stats.line(received, std::time::Instant::now()));
@@ -929,7 +1145,8 @@ fn decode(
             }
             continue;
         }
-        if let Err(error) = media.fill_one() {
+        media.cancel_epoch = cancel.load(std::sync::atomic::Ordering::Acquire);
+        if let Err(error) = media.fill_one(ended || backpressure) {
             let _ = output.send(Output::Error(error));
             return;
         }
@@ -1021,5 +1238,39 @@ mod scan_over_tests {
         playback.no_grain_scan();
         assert!(playback.scan_over());
         let _ = std::fs::remove_dir_all(cache);
+    }
+    #[test]
+    fn restore_async_lands_on_saved_position_and_tracks_without_blocking() {
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-data/matrix-h264-aac.mkv");
+        let mut playback = Playback::open(&path).unwrap();
+        playback.audio.pause(true);
+        playback.start_buffering().unwrap();
+        let saved = crate::controls::Position {
+            path: path.clone(),
+            seconds: 1.5,
+            audio_idx: playback.audio_index.map_or(-1, |i| i as i32),
+            sub_idx: -1,
+        };
+        playback.restore_async(&saved, true).unwrap();
+        assert!(playback.seeking().is_some());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut landed = false;
+        while Instant::now() < deadline {
+            playback.advance(1.5).unwrap();
+            if playback.take_jump() == Some(super::Jump::Landed) {
+                landed = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(landed, "restore_async did not land before deadline");
+        assert!(playback.seeking().is_none());
+        let frame = playback.current.as_ref().expect("landed frame missing");
+        let pts = crate::playback::seconds(frame.pts(), playback.time_base);
+        assert!(
+            (pts - 1.5).abs() < 0.25,
+            "expected landed frame near 1.5s, got {pts:.3}s"
+        );
     }
 }

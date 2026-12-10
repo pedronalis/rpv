@@ -332,7 +332,10 @@ fn ewa_lanczossharp_kernel_zeros_table_and_bessel_anchors() {
     assert_eq!(ewa.weight(EWA_LANCZOS_RADIUS * EWA_LANCZOS_RADIUS), 0.0);
     for i in 1..300 {
         let r = i as f64 * EWA_LANCZOS_RADIUS / 300.0;
-        assert!((ewa.weight(r * r) - ewa_lanczossharp(r)).abs() < 2e-4, "{r}");
+        assert!(
+            (ewa.weight(r * r) - ewa_lanczossharp(r)).abs() < 2e-4,
+            "{r}"
+        );
     }
     // The catalogue's polar table is untouched by the new kernel.
     assert_eq!(Polar::default().knots().len(), POLAR_INTERVALS + 1);
@@ -363,7 +366,10 @@ fn ewa_lanczossharp_weights_sum_to_one_and_flat_fields_stay_flat() {
             let v = ewa.sample(&field, [10, 10], [4.0 + frac[0], 4.0 + frac[1]], 0.6);
             assert!((v.unwrap() - 0.37).abs() < 1e-12);
             // Normalized weights (what `sample` applies) sum to one: a ramp's mean is kept.
-            field.iter_mut().enumerate().for_each(|(i, p)| *p = (i % 10) as f64);
+            field
+                .iter_mut()
+                .enumerate()
+                .for_each(|(i, p)| *p = (i % 10) as f64);
             let r = ewa
                 .sample(&field, [10, 10], [4.0 + frac[0], 4.0 + frac[1]], 0.0)
                 .unwrap();
@@ -375,7 +381,9 @@ fn ewa_lanczossharp_weights_sum_to_one_and_flat_fields_stay_flat() {
 fn ewa_lanczossharp_step_edge_overshoot_is_bounded_by_antiring() {
     let ewa = EwaLanczosSharp::default();
     let n = 16usize;
-    let step: Vec<f64> = (0..n * n).map(|i| if i % n < 8 { 0.0 } else { 1.0 }).collect();
+    let step: Vec<f64> = (0..n * n)
+        .map(|i| if i % n < 8 { 0.0 } else { 1.0 })
+        .collect();
     let (mut raw, mut ring, mut mixed) = (0.0f64, 0.0f64, 0.0f64);
     for k in 0..160 {
         let c = [4.0 + k as f64 * 0.05, 8.3];

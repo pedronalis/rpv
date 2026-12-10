@@ -24,6 +24,7 @@ use crate::settings::Key;
 pub(super) struct Rows {
     top: f32,
     bottom: f32,
+    scroll: f32,
     items: usize,
     hits: usize,
     rows: Vec<Row>,
@@ -41,13 +42,33 @@ struct Row {
 
 impl Rows {
     pub(super) fn new(p: &Page, top: f32, bottom: f32) -> Self {
+        Self::new_scrolled(p, top, bottom, 0.0)
+    }
+
+    pub(super) fn new_scrolled(p: &Page, top: f32, bottom: f32, scroll: f32) -> Self {
         Rows {
             top,
             bottom,
+            scroll: scroll.max(0.0),
             items: p.items.len(),
             hits: p.hits.len(),
             rows: Vec::new(),
         }
+    }
+
+    /// Hover check for an unscrolled `rect` inside this scrolling viewport: requires the cursor
+    /// to sit inside `[self.top, self.bottom]` and maps it by `+self.scroll`.
+    pub(super) fn hovered(&self, state: &UiState, rect: super::draw::Rect) -> bool {
+        let dy = self.scroll.round();
+        state.hover.is_some_and(|(hx, hy)| {
+            hy >= self.top
+                && hy <= self.bottom
+                && HitRect {
+                    rect,
+                    action: Action::Inside,
+                }
+                .contains(hx, hy + dy)
+        })
     }
 
     /// Ends the row drawn since the last one.
@@ -270,9 +291,10 @@ impl Names {
     /// Draws the line from `top`; a click on a name gives `action` of its index. Returns the
     /// baseline of the last line and the bottom of the lines.
     #[allow(clippy::too_many_arguments)]
-    fn draw(
+    pub(super) fn draw_in(
         &self,
         p: &mut Page,
+        rows: Option<&Rows>,
         state: &UiState,
         names: &[&str],
         active: Option<usize>,
@@ -293,6 +315,10 @@ impl Names {
                 x + width + self.gap / 2.0,
                 line_top + self.line + self.row_gap / 2.0,
             );
+            let is_hovered = match rows {
+                Some(r) => r.hovered(state, rect),
+                None => hovered(state, rect),
+            };
             let mut text_x = x;
             let alpha = if Some(i) == active {
                 let bottom = baseline - self.lift;
@@ -305,7 +331,7 @@ impl Names {
                 );
                 text_x += 2.0 * self.dot + 2.0 * p.density();
                 1.0
-            } else if hovered(state, rect) {
+            } else if is_hovered {
                 SOFT
             } else {
                 FAINT
@@ -322,6 +348,20 @@ impl Names {
             });
         }
         (last, top + self.height(lines))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn draw(
+        &self,
+        p: &mut Page,
+        state: &UiState,
+        names: &[&str],
+        active: Option<usize>,
+        place: (f32, f32, f32),
+        action: &dyn Fn(usize) -> Action,
+        measure: &mut Measure,
+    ) -> (f32, f32) {
+        self.draw_in(p, None, state, names, active, place, action, measure)
     }
 }
 
@@ -452,7 +492,7 @@ pub(super) fn settings(
     let (w, u) = (p.width, p.v(1.0));
     let start = p.header + p.f(40.0, 16.0);
     let mut bottom = p.bar_top() - p.f(24.0, 16.0);
-    if let Some((Notice::NotSaved | Notice::NotApplied, _)) = state.notice {
+    if let Some((Notice::NotSaved | Notice::NotApplied | Notice::CannotOpen, _)) = state.notice {
         // The rows stop over that line while it shows; the rest scrolls in.
         let (style, baseline) = super::layout::setting_notice_line(p);
         bottom = bottom.min(baseline - style.size - p.f(24.0, 8.0));
@@ -539,7 +579,7 @@ pub(super) fn settings(
         ];
         (columns, (230.0 * u).max(start), true)
     };
-    let mut rows = Rows::new(p, top, bottom);
+    let mut rows = Rows::new_scrolled(p, top, bottom, state.scroll);
     let (mut left, mut right) = (w, 0.0f32);
     for (x, width, sections) in &columns {
         (left, right) = (left.min(*x), right.max(x + width));
@@ -599,15 +639,9 @@ pub(super) fn settings(
                             measure,
                         )
                     }
-                    Block::Update => update_row(
-                        p,
-                        &mut rows,
-                        state,
-                        data,
-                        &cfg,
-                        (*x, *width, y),
-                        measure,
-                    ),
+                    Block::Update => {
+                        update_row(p, &mut rows, state, data, &cfg, (*x, *width, y), measure)
+                    }
                 };
             }
         }
@@ -617,7 +651,8 @@ pub(super) fn settings(
 
 /// `.lad`: the steps of `key` down a track, the steps passed and the active one on a white
 /// track, the active one white with a larger dot; "Completa" struck through on a dashed track
-/// while the engine refuses it, and the network's kinds under "Redesenhada". Returns the bottom.
+/// while the engine refuses it (every mode but "Desligada", with the reason under them, on a
+/// card without optical flow), and the network's kinds under "Redesenhada". Returns the bottom.
 #[allow(clippy::too_many_arguments)]
 fn ladder(
     p: &mut Page,
@@ -638,8 +673,12 @@ fn ladder(
     }
     let names = choice_names(key, p.lang);
     let refused = key == Key::Interp && view.full_refused;
+    // No mode can run: "Desligada" is what the card does, whatever `rpv.conf` asks.
+    let no_flow = key == Key::Interp && view.no_optical_flow;
     let mut active = view.values.active(key);
-    if refused && active == FULL_MOTION {
+    if no_flow {
+        active = 0;
+    } else if refused && active == FULL_MOTION {
         // The engine runs the camera mode instead.
         active = FULL_MOTION - 1;
     }
@@ -652,7 +691,7 @@ fn ladder(
     let word_x = x + 60.0 * lk;
     let (mut y, mut above): (f32, Option<f32>) = (top, None);
     for (i, name) in names.iter().enumerate() {
-        let step = if refused && i == FULL_MOTION {
+        let step = if (refused && i == FULL_MOTION) || (no_flow && i > 0) {
             Step::Refused
         } else if i == active {
             Step::Active
@@ -703,7 +742,8 @@ fn ladder(
         let area = p.rect(x, y, x + width, y + line);
         let alpha = match step {
             Step::Active => 1.0,
-            _ if hovered(state, area) => DIM,
+            Step::Refused if no_flow => 0.26,
+            _ if rows.hovered(state, area) => DIM,
             Step::Passed => SOFT,
             Step::Ahead => 0.40,
             Step::Refused => 0.26,
@@ -729,16 +769,38 @@ fn ladder(
         }
         p.hits.push(HitRect {
             rect: area,
-            action: Action::Setting(key, Some(i as u8)),
+            action: if no_flow && step == Step::Refused {
+                Action::Inside
+            } else {
+                Action::Setting(key, Some(i as u8))
+            },
         });
         rows.end(p, y, baseline, y + line);
         y += line;
+        if no_flow && i + 1 == names.len() {
+            // The reason, as the network's kinds are written under "Redesenhada".
+            let reason = [Msg::NoOpticalFlow.text(p.lang)];
+            let (baseline, bottom) = cfg.kinds.draw_in(
+                p,
+                Some(rows),
+                state,
+                &reason,
+                None,
+                (word_x, x + width, y),
+                &|_| Action::Inside,
+                measure,
+            );
+            let bottom = bottom + p.f(6.0, 2.0);
+            rows.end(p, y, baseline, bottom);
+            y = bottom;
+        }
         if key == Key::ImageQuality && i == REDRAWN && step == Step::Active {
             // `.kind`: the network's kinds; "Desligada" is the steps above.
             let kinds = &choice_names(Key::ImageNeural, p.lang)[1..];
             let on = view.values.active(Key::ImageNeural).checked_sub(1);
-            let (baseline, bottom) = cfg.kinds.draw(
+            let (baseline, bottom) = cfg.kinds.draw_in(
                 p,
+                Some(rows),
                 state,
                 kinds,
                 on,
@@ -780,7 +842,7 @@ fn update_row(
             Some(Action::UpdateApply),
         ),
         UpdateUi::Downloading(v, Some(pct)) => (
-            Msg::UpdateDownloading.fill(lang, &format!("{v} · {pct}%")),
+            Msg::UpdateDownloading.fill(lang, format!("{v} · {pct}%")),
             0.0,
             Some(DIM),
             None,
@@ -791,14 +853,28 @@ fn update_row(
             Some(DIM),
             None,
         ),
-        UpdateUi::Installing(_) => (Msg::UpdateInstalling.text(lang).to_owned(), 0.0, Some(DIM), None),
-        UpdateUi::Failed => (
-            Msg::UpdateFailed.text(lang).to_owned(),
+        UpdateUi::Installing(_) => (
+            Msg::UpdateInstalling.text(lang).to_owned(),
+            0.0,
+            Some(DIM),
+            None,
+        ),
+        UpdateUi::Failed(kind) => (
+            format!(
+                "{} · {}",
+                super::text::update_error_msg(*kind).text(lang),
+                Msg::UpdateRetry.text(lang)
+            ),
             0.0,
             Some(1.0),
             Some(Action::UpdateApply),
         ),
-        UpdateUi::Checking => (Msg::UpdateChecking.text(lang).to_owned(), 0.0, Some(DIM), None),
+        UpdateUi::Checking => (
+            Msg::UpdateChecking.text(lang).to_owned(),
+            0.0,
+            Some(DIM),
+            None,
+        ),
         UpdateUi::UpToDate => (
             Msg::UpdateUpToDate.text(lang).to_owned(),
             0.0,
@@ -1031,7 +1107,7 @@ pub(super) fn op_offer(
         );
         let alpha = match alpha {
             Some(a) => *a,
-            None if hovered(state, rect) => SOFT,
+            None if rows.hovered(state, rect) => SOFT,
             None => FAINT,
         };
         if offer.ranks.is_empty() && *mark > 0.0 {
@@ -1177,7 +1253,20 @@ pub(super) fn tracks_one(
         x += width + tab_gap;
     }
     let list_top = top + head.size + below_tabs;
-    let mut rows = Rows::new(p, list_top, bar - p.f(24.0, 16.0));
+    let list_bottom = bar - p.f(24.0, 16.0);
+    let list_room = list_bottom - list_top;
+    let fade = p.f(48.0, 28.0);
+    let max_scroll = if list > list_room + 0.5 {
+        (list - list_room + fade).ceil()
+    } else {
+        0.0
+    };
+    let mut rows = Rows::new_scrolled(
+        p,
+        list_top,
+        list_bottom,
+        state.scroll.clamp(0.0, max_scroll),
+    );
     let mut y = list_top;
     for item in items {
         let height = entry(item);
@@ -1185,7 +1274,7 @@ pub(super) fn tracks_one(
         let rect = p.rect(left - dot_x, y - gap / 2.0, right, y + height + gap / 2.0);
         let (name_alpha, detail_alpha) = if item.active {
             (1.0, DIM)
-        } else if hovered(state, rect) {
+        } else if rows.hovered(state, rect) {
             (DIM, SOFT)
         } else {
             (FAINT, FAINT)

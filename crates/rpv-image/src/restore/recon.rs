@@ -78,13 +78,13 @@ impl<'a> Plane<'a> {
         [self.extent[0].div_ceil(2), self.extent[1].div_ceil(2)]
     }
 
-    /// The 4x4 chroma support of luma pixel (x, y): sample values, reduced luma,
+    /// The 4x4 chroma support of an arbitrary luma position `place`: sample values, reduced luma,
     /// offsets from the target in chroma samples, and the target in chroma coordinates.
-    fn support(&self, x: u32, y: u32) -> Support {
+    fn support_at(&self, place: [f64; 2]) -> Support {
         let [cw, ch] = self.chroma_size();
         let center = [
-            (f64::from(x) - self.offset[0]) * 0.5,
-            (f64::from(y) - self.offset[1]) * 0.5,
+            (place[0] - self.offset[0]) * 0.5,
+            (place[1] - self.offset[1]) * 0.5,
         ];
         let base = center.map(|v| v.floor() as i32);
         let mut s = Support {
@@ -108,6 +108,12 @@ impl<'a> Plane<'a> {
             }
         }
         s
+    }
+
+    /// The 4x4 chroma support of luma pixel (x, y): sample values, reduced luma,
+    /// offsets from the target in chroma samples, and the target in chroma coordinates.
+    fn support(&self, x: u32, y: u32) -> Support {
+        self.support_at([f64::from(x), f64::from(y)])
     }
 }
 
@@ -165,8 +171,43 @@ fn reduce_luma(guide: &[f64], [w, h]: [u32; 2], offset: [f64; 2]) -> Vec<f64> {
     out
 }
 
-/// Chroma-from-luma reconstruction; arguments and result as `chroma_guided`.
 #[allow(clippy::needless_range_loop)]
+fn cfl_eval(
+    plane: &Plane<'_>,
+    polar: &Polar,
+    s: &Support,
+    guide_luma: f64,
+    floor: f64,
+) -> Result<f64> {
+    let spatial = s.clamp(polar.sample(plane.chroma, plane.chroma_size(), s.center, 1.0)?);
+    let (mut total, mut ml, mut mc) = (0.0, 0.0, 0.0);
+    let mut weights = [0.0; 16];
+    for k in 0..16 {
+        let [dx, dy] = s.delta[k];
+        weights[k] = (-(dx * dx + dy * dy) / (2.0 * CFL_SIGMA * CFL_SIGMA)).exp();
+        total += weights[k];
+        ml += weights[k] * s.luma[k];
+        mc += weights[k] * s.values[k];
+    }
+    ml /= total;
+    mc /= total;
+    let (mut vl, mut vc, mut cov) = (0.0, 0.0, 0.0);
+    for k in 0..16 {
+        let (dl, dc) = (s.luma[k] - ml, s.values[k] - mc);
+        vl += weights[k] * dl * dl;
+        vc += weights[k] * dc * dc;
+        cov += weights[k] * dl * dc;
+    }
+    vl = vl / total + floor;
+    vc = vc / total + floor;
+    cov /= total;
+    let alpha = cov / vl;
+    let predicted = mc + alpha * (guide_luma - ml);
+    let r2 = (cov * cov / (vl * vc)).clamp(0.0, 1.0);
+    Ok(s.clamp(spatial + r2 * (predicted - spatial)))
+}
+
+/// Chroma-from-luma reconstruction; arguments and result as `chroma_guided`.
 pub fn chroma_cfl(
     chroma: &[f64],
     guide: &[f64],
@@ -182,35 +223,36 @@ pub fn chroma_cfl(
     for y in 0..h {
         for x in 0..w {
             let s = plane.support(x, y);
-            let spatial = s.clamp(polar.sample(chroma, plane.chroma_size(), s.center, 1.0)?);
-            let (mut total, mut ml, mut mc) = (0.0, 0.0, 0.0);
-            let mut weights = [0.0; 16];
-            for k in 0..16 {
-                let [dx, dy] = s.delta[k];
-                weights[k] = (-(dx * dx + dy * dy) / (2.0 * CFL_SIGMA * CFL_SIGMA)).exp();
-                total += weights[k];
-                ml += weights[k] * s.luma[k];
-                mc += weights[k] * s.values[k];
-            }
-            ml /= total;
-            mc /= total;
-            let (mut vl, mut vc, mut cov) = (0.0, 0.0, 0.0);
-            for k in 0..16 {
-                let (dl, dc) = (s.luma[k] - ml, s.values[k] - mc);
-                vl += weights[k] * dl * dl;
-                vc += weights[k] * dc * dc;
-                cov += weights[k] * dl * dc;
-            }
-            vl = vl / total + floor;
-            vc = vc / total + floor;
-            cov /= total;
-            let alpha = cov / vl;
-            let predicted = mc + alpha * (guide[(y * w + x) as usize] - ml);
-            let r2 = (cov * cov / (vl * vc)).clamp(0.0, 1.0);
-            out.push(s.clamp(spatial + r2 * (predicted - spatial)));
+            out.push(cfl_eval(
+                &plane,
+                &polar,
+                &s,
+                guide[(y * w + x) as usize],
+                floor,
+            )?);
         }
     }
     Ok(out)
+}
+
+/// Chroma-from-luma reconstruction at an arbitrary luma position `place`, with `guide_luma` as
+/// the target luma (e.g. enlarged 2x EDI luma); at an integer position with source luma it matches
+/// `chroma_cfl`.
+#[allow(clippy::too_many_arguments)]
+pub fn chroma_cfl_at(
+    chroma: &[f64],
+    guide: &[f64],
+    extent: [u32; 2],
+    location: ChromaLocation,
+    depth: u8,
+    place: [f64; 2],
+    guide_luma: f64,
+) -> Result<f64> {
+    let plane = Plane::new(chroma, guide, extent, location, depth)?;
+    let polar = Polar::default();
+    let floor = CFL_FLOOR * plane.scale * plane.scale;
+    let s = plane.support_at(place);
+    cfl_eval(&plane, &polar, &s, guide_luma, floor)
 }
 
 /// Kriging covariance and trend. `space` is in chroma samples, `luma` in eight-bit
@@ -345,4 +387,49 @@ fn solve(l: &[[f64; 16]; 16], b: [f64; 16]) -> [f64; 16] {
         x[i] = (z[i] - (i + 1..16).map(|p| l[p][i] * x[p]).sum::<f64>()) / l[i][i];
     }
     x
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chroma_cfl_at_matches_chroma_cfl_at_integer_positions() {
+        let extent: [u32; 2] = [16, 12];
+        let [w, h] = extent;
+        let guide: Vec<f64> = (0..w * h)
+            .map(|i| {
+                let (x, y) = (i % w, i / w);
+                40.0 + f64::from((x * 13 + y * 7) % 160)
+            })
+            .collect();
+        let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+        let chroma: Vec<f64> = (0..cw * ch)
+            .map(|i| {
+                let (x, y) = (i % cw, i / cw);
+                60.0 + f64::from((x * 19 + y * 11) % 120)
+            })
+            .collect();
+        let loc = ChromaLocation::Left;
+        let full = chroma_cfl(&chroma, &guide, extent, loc, 8).unwrap();
+        for y in 0..h {
+            for x in 0..w {
+                let got = chroma_cfl_at(
+                    &chroma,
+                    &guide,
+                    extent,
+                    loc,
+                    8,
+                    [f64::from(x), f64::from(y)],
+                    guide[(y * w + x) as usize],
+                )
+                .unwrap();
+                assert!(
+                    (got - full[(y * w + x) as usize]).abs() < 1e-12,
+                    "mismatch at ({x}, {y}): {got} vs {}",
+                    full[(y * w + x) as usize]
+                );
+            }
+        }
+    }
 }

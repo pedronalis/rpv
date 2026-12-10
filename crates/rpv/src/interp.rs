@@ -307,7 +307,7 @@ pub struct Interp {
     size: (u32, u32),
     /// The engine could not start on this device or failed, with its error; holds until the
     /// next file.
-    pub unavailable: Option<String>,
+    pub unavailable: Option<crate::stats::EngineReason>,
     /// `unavailable` came from the lock alone (interpolation off): a mode that interpolates tries
     /// the engine again instead of inheriting it.
     lock_failed: bool,
@@ -324,6 +324,7 @@ pub struct Interp {
     /// The last built picture, for the refreshes that reuse it.
     last: Option<Built>,
     /// The last screen-space synthesis spec, for refreshes that reuse it (`chain_ahead`).
+    #[allow(clippy::type_complexity)]
     last_canvas: Option<(u64, CanvasSynth, i64, (f32, [f32; 2]), u8)>,
     /// Refreshes since a picture was built, while every one since showed a built picture.
     built_ago: Option<u64>,
@@ -352,6 +353,7 @@ pub struct Interp {
     /// `RPV_INTERP_DUMP_ENCODED`: deterministic `2560x1440` encoded dumps at `alpha = 0.5`.
     encoded_dump: Option<EncodedDump>,
     /// Set for one refresh when `encoded_dump` triggers a capture `(a_ns, b_ns, global, shift, taps_a, taps_b)`.
+    #[allow(clippy::type_complexity)]
     pub encoded_dump_tag: Option<(i64, i64, [f32; 2], [f32; 2], u8, u8)>,
     /// The camera lock's offset of the frame of the file drawn this refresh (source pixels), when
     /// the frame is drawn as decoded with the lock on; the scaler moves it.
@@ -438,7 +440,7 @@ impl Interp {
         };
         if let Err(e) = self.pump(ctx, media) {
             eprintln!("rpv: trava da câmera desligada: {e}");
-            self.unavailable = Some(e.to_string());
+            self.unavailable = Some(crate::stats::EngineReason::classify(&e.to_string()));
             self.lock_failed = true;
             self.motion = None;
             self.reset();
@@ -476,14 +478,15 @@ impl Interp {
         self.reset();
         Ok(())
     }
-    /// [`Interp::collect`] for a picture that needs the engine now; a failure turns it off.
-    fn collect_now(&mut self) -> Option<()> {
-        if let Err(e) = self.collect(true) {
+    /// Non-blocking [`Interp::collect`]: collects a finished background build without stalling
+    /// the UI thread while shaders compile, and turns interpolation off on failure.
+    fn collect_ready(&mut self) -> Option<()> {
+        if let Err(e) = self.collect(false) {
             eprintln!("rpv: interpolação desligada: {e}");
-            self.unavailable = Some(e.to_string());
+            self.unavailable = Some(crate::stats::EngineReason::classify(&e.to_string()));
             return None;
         }
-        Some(())
+        self.motion.is_some().then_some(())
     }
 
     /// The motion engine, for the copy of RIFE's output into one of its pool frames.
@@ -573,7 +576,7 @@ impl Interp {
         };
         if let Err(e) = self.pump(ctx, media) {
             eprintln!("rpv: interpolação desligada: {e}");
-            self.unavailable = Some(e.to_string());
+            self.unavailable = Some(crate::stats::EngineReason::classify(&e.to_string()));
             self.motion = None;
             self.reset();
             return (None, None, Kind::HoldOff);
@@ -627,6 +630,11 @@ impl Interp {
             return (self.own(media).map(Frame::Gpu), None, kind);
         };
         let (a_ns, b_ns) = (self.pics[0].ns, self.pics[1].ns);
+        // Real presentation deadline for `pics[1]`: if its symmetric lookahead never finished
+        // before it reached the screen (e.g. EOF), finalize its blend once right now.
+        if !self.pics[1].tried {
+            self.blends(true);
+        }
         let dump_encoded = self.mode.between()
             && self.links.front().is_some_and(Option::is_some)
             && self
@@ -780,7 +788,7 @@ impl Interp {
             }
             Err(e) => {
                 eprintln!("rpv: interpolação desligada: {e}");
-                self.unavailable = Some(e.to_string());
+                self.unavailable = Some(crate::stats::EngineReason::classify(&e.to_string()));
                 self.motion = None;
                 self.reset();
                 self.encoded_dump_tag = None;
@@ -858,12 +866,13 @@ impl Interp {
     }
 
     /// The player's own picture when it was decoded on the processor: its device copy (uploaded
-    /// once), so the image graph keeps one input layout; switching rebuilds it (about 3 s).
+    /// once), so the image graph keeps one input layout once the motion engine is ready. Never
+    /// blocks the UI thread while `Motion::new` compiles shaders in the background.
     fn own(&mut self, media: &Playback) -> Option<GpuFrame> {
         let Some(Frame::Cpu(current)) = &media.current else {
             return None;
         };
-        self.collect_now()?;
+        self.collect_ready()?;
         let motion = self.motion.as_mut()?;
         copy_of(&mut self.copies, current.identity(), || {
             motion.upload(current)
@@ -872,12 +881,12 @@ impl Interp {
     }
     /// The device frame a "rife2x" run reads for `frame`: a decoded one as it is, a processor one
     /// as its device copy, uploaded now only if neither the analysis nor the screen asked first.
-    /// `None` when that upload fails or the engine is not built for the frame's size.
+    /// `None` when that upload fails or the engine is not built for the frame's size yet.
     pub fn device_frame(&mut self, frame: &Frame) -> Option<GpuFrame> {
         match frame {
             Frame::Gpu(g) => Some(g.clone()),
             Frame::Cpu(c) => {
-                self.collect_now()?;
+                self.collect_ready()?;
                 let motion = self
                     .motion
                     .as_mut()
@@ -1004,7 +1013,9 @@ impl Interp {
     /// Builds the blend of one picture, the first waiting for it (see [`blend_target`]): camera
     /// mode only, with at least one neighbour in, up to 1080p. It is only submitted: the syntheses
     /// that sample it wait for it on the device. A failure shows the original, told once.
-    fn blends(&mut self) {
+    /// `deadline`: true only when `pics[1]` is about to be presented (never while background
+    /// analysis is still filling the lookahead window).
+    fn blends(&mut self, deadline: bool) {
         let (w, h) = self.size;
         if self.mode != Mode::Camera || self.no_blend || Motion::scale_for(w, h) > 1 {
             for pic in &mut self.pics {
@@ -1024,7 +1035,7 @@ impl Interp {
         let known = |l: &Option<Pair>| l.as_ref().map(|p| p.stats.global);
         let links: Vec<_> = self.links.iter().map(known).collect();
         let tried: Vec<_> = self.pics.iter().map(|p| p.tried).collect();
-        let Some(j) = blend_target(&tried, &links) else {
+        let Some(j) = blend_target(&tried, &links, deadline && self.flight.is_none()) else {
             if let Some(d) = self.debug.as_mut() {
                 d.skip(&format!(
                     "no target pics={} links={}",
@@ -1136,7 +1147,7 @@ impl Interp {
             }
         }
         self.pumps += 1;
-        self.blends();
+        self.blends(false);
         // At most one new analysis every other refresh: filling the read-ahead after opening or
         // a seek otherwise loads every refresh at once.
         if self.motion.as_ref().is_some_and(Motion::busy) || self.pumps < self.next_begin {
@@ -1379,17 +1390,19 @@ fn next_ahead_from_pics<'a>(
 }
 
 /// The picture to blend next, if any: not tried yet, and either its pair `(j + 1, j + 2)` is
-/// known (`links[j + 1]`), or `links[j]` is a cut or still so no picture after it enters, or it is
-/// the next to be shown (`j == 1`: the deadline; the end of a stream falls under it). Picture 0 is
+/// known (`links[j + 1]`), or `links[j]` is a cut or still so no picture after it enters, or
+/// `deadline` is true and it is `j == 1` (the real presentation deadline / EOF). Picture 0 is
 /// on screen or about to be, and its texture must not change: never. `tried[i]` and `links[i]` as
 /// in `Interp::pics` and `Interp::links`.
-fn blend_target(tried: &[bool], links: &[Option<[f32; 2]>]) -> Option<usize> {
+fn blend_target(tried: &[bool], links: &[Option<[f32; 2]>], deadline: bool) -> Option<usize> {
     let waits_for_nothing = |j: usize| {
         links
             .get(j)
             .is_some_and(|l| l.is_none_or(|g| g[0].hypot(g[1]) < STILL))
     };
-    (1..tried.len()).find(|&j| !tried[j] && (j == 1 || links.len() > j + 1 || waits_for_nothing(j)))
+    (1..tried.len()).find(|&j| {
+        !tried[j] && ((deadline && j == 1) || links.len() > j + 1 || waits_for_nothing(j))
+    })
 }
 
 /// Mean luma difference (1/255 units) above which a pair gets no invented picture in "rife2x": a
@@ -2113,27 +2126,29 @@ mod tests {
         // Seven pictures, the first four built: the newest ones have no pairs after them yet.
         let mut tried = vec![true, true, true, true, false, false, false];
         // (a) picture 4 has pairs up to 4-5 only; 5 and 6 have none: nothing is built.
-        assert_eq!(blend_target(&tried, &moving(5)), None);
+        assert_eq!(blend_target(&tried, &moving(5), false), None);
         // (b) the pair (5, 6) arrives: picture 4 is next, and only it.
-        assert_eq!(blend_target(&tried, &moving(6)), Some(4));
+        assert_eq!(blend_target(&tried, &moving(6), false), Some(4));
         tried[4] = true;
-        assert_eq!(blend_target(&tried, &moving(6)), None);
+        assert_eq!(blend_target(&tried, &moving(6), false), None);
         // A cut or a still pair after the picture makes waiting pointless.
         let tried = [true, true, false, false];
         let mut links = moving(3);
-        assert_eq!(blend_target(&tried, &links), None);
+        assert_eq!(blend_target(&tried, &links, false), None);
         links[2] = None;
-        assert_eq!(blend_target(&tried, &links), Some(2));
+        assert_eq!(blend_target(&tried, &links, false), Some(2));
         links[2] = Some([0.1, 0.0]);
-        assert_eq!(blend_target(&tried, &links), Some(2));
-        // (c) the next picture to be shown is built with what is known, even with no pair after
-        // it; the one on screen (0) never is.
+        assert_eq!(blend_target(&tried, &links, false), Some(2));
+        // (c) picture 1 waits for symmetric lookahead while deadline=false (in-flight analysis),
+        // and only blends early when the real presentation deadline arrives (deadline=true).
         let tried = [false, false, false];
-        assert_eq!(blend_target(&tried, &moving(2)), Some(1));
-        assert_eq!(blend_target(&[false], &[]), None);
-        assert_eq!(blend_target(&[false, true], &moving(1)), None);
+        assert_eq!(blend_target(&tried, &moving(2), false), None);
+        assert_eq!(blend_target(&tried, &moving(2), true), Some(1));
+        assert_eq!(blend_target(&tried, &moving(3), false), Some(1));
+        assert_eq!(blend_target(&[false], &[], true), None);
+        assert_eq!(blend_target(&[false, true], &moving(1), true), None);
         // (d) nothing is offered twice: built ones are skipped.
-        assert_eq!(blend_target(&[false, true, false], &moving(2)), None);
+        assert_eq!(blend_target(&[false, true, false], &moving(2), true), None);
     }
 }
 

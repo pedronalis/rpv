@@ -1036,12 +1036,11 @@ fn write_inter_plane(
         }
         return Ok(());
     }
-    for blk in 0..16 {
+    for (blk, &(bx, by)) in LUMA_BLOCK_POS.iter().enumerate() {
         let levels = &residual.luma[blk];
         if cbp_luma & (1 << (blk / 4)) == 0 || levels.total == 0 {
             continue;
         }
-        let (bx, by) = LUMA_BLOCK_POS[blk];
         let scale = scaling.list4(plane, true);
         let r = residual4(&levels.coeff, qp, scale, false, depth, bypass)?;
         add_residual(&mut samples[by * stride + bx..], stride, &r, max);

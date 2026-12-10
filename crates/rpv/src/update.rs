@@ -1,15 +1,37 @@
 //! Stable-release auto-update against GitHub Releases (`pedronalis/rpv`), with mandatory
-//! SHA-256 verification and native OS transport (WinHTTP on Windows, curl/wget on Linux).
+//! Ed25519 signature verification (`SHA256SUMS.txt.sig`), SHA-256 verification, and native OS
+//! transport (WinHTTP on Windows, curl/wget on Linux).
 
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const RELEASE_API_URL: &str = "https://api.github.com/repos/pedronalis/rpv/releases/latest";
 pub const CHECK_INTERVAL: Duration = Duration::from_secs(12 * 3600);
+
+/// Pinned Ed25519 public key used to verify `SHA256SUMS.txt.sig` on official GitHub Releases.
+/// Raw 32-byte hex: `73c371e22587d4103416de901f1d5bf10e1cad0c85d930ff29b06e1e301916e0`.
+pub const RELEASE_SIGNING_PUBKEY: [u8; 32] = [
+    0x73, 0xc3, 0x71, 0xe2, 0x25, 0x87, 0xd4, 0x10, 0x34, 0x16, 0xde, 0x90, 0x1f, 0x1d, 0x5b, 0xf1,
+    0x0e, 0x1c, 0xad, 0x0c, 0x85, 0xd9, 0x30, 0xff, 0x29, 0xb0, 0x6e, 0x1e, 0x30, 0x19, 0x16, 0xe0,
+];
+
+/// Maximum accepted response body size for GitHub release JSON metadata (2 MiB).
+pub const MAX_RELEASE_JSON_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum accepted response body size for `SHA256SUMS.txt` (64 KiB).
+pub const MAX_CHECKSUMS_BYTES: usize = 64 * 1024;
+/// Maximum accepted response body size for `SHA256SUMS.txt.sig` (64 KiB; verified payload must be 64 bytes).
+pub const MAX_SIGNATURE_BYTES: usize = 64 * 1024;
+/// Maximum accepted release binary download size (512 MiB).
+pub const MAX_ASSET_BYTES: usize = 512 * 1024 * 1024;
+const MAX_REDIRECTS: usize = 5;
+#[cfg(not(windows))]
+const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
 
 const CHECK_STATE_FILE: &str = "update-check.txt";
 
@@ -22,6 +44,61 @@ pub struct Release {
     pub asset_url: String,
     pub asset_size: u64,
     pub checksums_url: Option<String>,
+    pub checksums_sig_url: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpdateErrorKind {
+    Network,
+    Signature,
+    Checksum,
+    HttpStatus,
+    Unsupported,
+    Disk,
+    Cancelled,
+    Unknown,
+}
+
+#[derive(Clone, Debug)]
+struct UpdateError {
+    kind: UpdateErrorKind,
+    detail: String,
+}
+
+impl UpdateError {
+    fn new(kind: UpdateErrorKind, detail: impl Into<String>) -> Self {
+        Self {
+            kind,
+            detail: detail.into(),
+        }
+    }
+    fn network(detail: impl Into<String>) -> Self {
+        Self::new(UpdateErrorKind::Network, detail)
+    }
+    fn signature(detail: impl Into<String>) -> Self {
+        Self::new(UpdateErrorKind::Signature, detail)
+    }
+    fn checksum(detail: impl Into<String>) -> Self {
+        Self::new(UpdateErrorKind::Checksum, detail)
+    }
+    fn http_status(detail: impl Into<String>) -> Self {
+        Self::new(UpdateErrorKind::HttpStatus, detail)
+    }
+    fn unsupported(detail: impl Into<String>) -> Self {
+        Self::new(UpdateErrorKind::Unsupported, detail)
+    }
+    fn disk(detail: impl Into<String>) -> Self {
+        Self::new(UpdateErrorKind::Disk, detail)
+    }
+    fn cancelled() -> Self {
+        Self::new(UpdateErrorKind::Cancelled, "update cancelled")
+    }
+}
+
+impl std::fmt::Display for UpdateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.detail)
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -38,11 +115,12 @@ pub enum Status {
     Installing {
         version: String,
     },
-    Failed(String),
+    Failed(UpdateErrorKind),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ApplyOutcome {
+    ReadyToRelaunch(PathBuf),
     Relaunched,
     OpenedBrowser,
 }
@@ -50,17 +128,107 @@ pub enum ApplyOutcome {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
     StatusChanged(Status),
+    ReadyToRelaunch(PathBuf),
     ReadyToExit,
 }
 
-/// Embedded release version (`RPV_VERSION` at build time), or `RPV_UPDATE_CURRENT` override.
-/// Returns `None` for local developer builds so background checks never overwrite them.
-pub fn current_version() -> Option<String> {
-    if let Ok(v) = std::env::var("RPV_UPDATE_CURRENT") {
-        let trimmed = strip_v(&v);
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_owned());
+#[derive(Clone, Default)]
+struct CancelToken {
+    cancelled: Arc<AtomicBool>,
+    #[cfg(not(windows))]
+    active_pid: Arc<Mutex<Option<u32>>>,
+    #[cfg(windows)]
+    active_handle: Arc<Mutex<Option<usize>>>,
+}
+
+impl CancelToken {
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        #[cfg(not(windows))]
+        if let Ok(guard) = self.active_pid.lock()
+            && let Some(pid) = *guard
+            && pid > 0
+            && pid <= i32::MAX as u32
+        {
+            // SAFETY: PID belongs to our un-reaped child process (zombie holds the PID until
+            // cleared under this same lock before `child.wait()`). SIGKILL ensures stateless
+            // curl/wget children exit immediately without hanging shutdown.
+            unsafe {
+                libc::kill(pid as libc::pid_t, libc::SIGKILL);
+            }
         }
+        #[cfg(windows)]
+        if let Ok(mut guard) = self.active_handle.lock()
+            && let Some(raw) = guard.take()
+        {
+            // Closing the active WinHTTP request handle aborts any blocking WinHttp* call immediately.
+            win_http::close_raw_handle(raw as *mut std::ffi::c_void);
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn set_pid(&self, pid: u32) {
+        if let Ok(mut guard) = self.active_pid.lock() {
+            *guard = Some(pid);
+        }
+        if self.is_cancelled() {
+            self.cancel();
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn clear_pid(&self) {
+        if let Ok(mut guard) = self.active_pid.lock() {
+            *guard = None;
+        }
+    }
+
+    #[cfg(windows)]
+    fn set_winhttp_handle(&self, handle: *mut std::ffi::c_void) -> bool {
+        if let Ok(mut guard) = self.active_handle.lock() {
+            if self.is_cancelled() {
+                return false;
+            }
+            *guard = Some(handle as usize);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[cfg(windows)]
+    fn take_winhttp_handle(&self) -> Option<*mut std::ffi::c_void> {
+        self.active_handle
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take())
+            .map(|raw| raw as *mut std::ffi::c_void)
+    }
+}
+
+#[cfg(any(test, debug_assertions))]
+fn current_version_override() -> Option<String> {
+    std::env::var("RPV_UPDATE_CURRENT")
+        .ok()
+        .map(|v| strip_v(&v).to_owned())
+        .filter(|v| !v.is_empty())
+}
+
+#[cfg(not(any(test, debug_assertions)))]
+fn current_version_override() -> Option<String> {
+    None
+}
+
+/// Embedded release version (`RPV_VERSION` at build time), or `RPV_UPDATE_CURRENT` override
+/// in debug/test builds. Returns `None` for local developer builds so background checks never
+/// overwrite them.
+pub fn current_version() -> Option<String> {
+    if let Some(v) = current_version_override() {
+        return Some(v);
     }
     let compiled = option_env!("RPV_RELEASE_VERSION").unwrap_or("");
     let trimmed = strip_v(compiled);
@@ -117,11 +285,47 @@ pub fn platform_asset_name() -> &'static str {
     }
 }
 
+#[cfg(any(test, debug_assertions))]
 fn api_url_override() -> Option<String> {
     std::env::var("RPV_UPDATE_URL")
         .ok()
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
+}
+
+#[cfg(not(any(test, debug_assertions)))]
+fn api_url_override() -> Option<String> {
+    None
+}
+
+#[cfg(any(test, debug_assertions))]
+fn decode_hex_32(hex: &str) -> Result<[u8; 32], String> {
+    let trimmed = hex.trim();
+    if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("invalid RPV_UPDATE_PUBKEY: expected 64 hex characters".into());
+    }
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        out[i] = u8::from_str_radix(&trimmed[i * 2..i * 2 + 2], 16)
+            .map_err(|_| "invalid RPV_UPDATE_PUBKEY hex".to_owned())?;
+    }
+    Ok(out)
+}
+
+#[cfg(any(test, debug_assertions))]
+fn signing_pubkey() -> Result<[u8; 32], String> {
+    if let Ok(raw) = std::env::var("RPV_UPDATE_PUBKEY") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return decode_hex_32(trimmed);
+        }
+    }
+    Ok(RELEASE_SIGNING_PUBKEY)
+}
+
+#[cfg(not(any(test, debug_assertions)))]
+fn signing_pubkey() -> Result<[u8; 32], String> {
+    Ok(RELEASE_SIGNING_PUBKEY)
 }
 
 fn api_endpoint() -> (String, bool) {
@@ -131,9 +335,63 @@ fn api_endpoint() -> (String, bool) {
     }
 }
 
-/// Enforces HTTPS on official GitHub hosts; `http://127.0.0.1` / `localhost` only under test override.
+fn is_valid_ascii_url_chars(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| (0x21..=0x7E).contains(&b) && b != b'\\')
+}
+
+fn is_valid_dns_hostname(host: &str) -> bool {
+    if host.is_empty()
+        || host.len() > 253
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.contains("..")
+    {
+        return false;
+    }
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    })
+}
+
+/// Resolves an HTTP `Location` header against `current_url`, rejecting unsupported schemes,
+/// backslashes, non-ASCII, and control characters. Callers must still pass the result through `validate_url()`.
+pub fn resolve_redirect_url(current_url: &str, location: &str) -> Result<String, String> {
+    let loc = location.trim();
+    if !is_valid_ascii_url_chars(loc) {
+        return Err("invalid redirect Location header".into());
+    }
+    if loc.starts_with("https://") || loc.starts_with("http://") {
+        return Ok(loc.to_owned());
+    }
+    let (scheme, rest) = if let Some(r) = current_url.strip_prefix("https://") {
+        ("https", r)
+    } else if let Some(r) = current_url.strip_prefix("http://") {
+        ("http", r)
+    } else {
+        return Err("invalid current URL scheme".into());
+    };
+    if let Some(after_slashes) = loc.strip_prefix("//") {
+        return Ok(format!("{scheme}://{after_slashes}"));
+    }
+    if loc.starts_with('/') {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if authority.is_empty() || authority.contains('\\') {
+            return Err("invalid current URL authority".into());
+        }
+        return Ok(format!("{scheme}://{authority}{loc}"));
+    }
+    Err("unsupported redirect Location".into())
+}
+
+/// Enforces HTTPS on official GitHub hosts; `http://127.0.0.1` / `localhost` / `[::1]` only under test override.
 pub fn validate_url(url: &str, allow_localhost: bool) -> Result<(), String> {
-    if url.is_empty() || url.bytes().any(|b| b.is_ascii_control() || b == b' ') {
+    if !is_valid_ascii_url_chars(url) {
         return Err("invalid update URL".into());
     }
     let (is_https, rest) = if let Some(r) = url.strip_prefix("https://") {
@@ -147,17 +405,26 @@ pub fn validate_url(url: &str, allow_localhost: bool) -> Result<(), String> {
     if authority.is_empty() || authority.contains('@') {
         return Err("invalid update URL host".into());
     }
-    let host = if let Some(bracket) = authority.strip_prefix('[') {
-        bracket
-            .split(']')
-            .next()
-            .filter(|h| !h.is_empty())
-            .ok_or_else(|| "invalid IPv6 host".to_owned())?
-    } else {
-        authority.split(':').next().unwrap_or("")
-    };
-    let lower = host.to_ascii_lowercase();
     if is_https {
+        if authority.contains('[') || authority.contains(']') {
+            return Err("invalid HTTPS host syntax".into());
+        }
+        let (host_raw, port_opt) = match authority.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        };
+        if let Some(p) = port_opt {
+            let port: u16 = p
+                .parse()
+                .map_err(|_| "invalid HTTPS update port".to_owned())?;
+            if port != 443 {
+                return Err(format!("untrusted HTTPS port: {port}"));
+            }
+        }
+        let lower = host_raw.to_ascii_lowercase();
+        if !is_valid_dns_hostname(&lower) {
+            return Err(format!("invalid update host: {lower}"));
+        }
         let ok = lower == "api.github.com"
             || lower == "github.com"
             || lower.ends_with(".github.com")
@@ -167,6 +434,35 @@ pub fn validate_url(url: &str, allow_localhost: bool) -> Result<(), String> {
         }
         return Err(format!("untrusted update host: {lower}"));
     }
+    // Localhost test override (`http://127.0.0.1[:port]`, `http://localhost[:port]`, `http://[::1][:port]`).
+    let (host_raw, port_opt) = if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((ipv6, tail)) = after_open.split_once(']') else {
+            return Err("invalid IPv6 host".into());
+        };
+        let port = if tail.is_empty() {
+            None
+        } else if let Some(p) = tail.strip_prefix(':') {
+            Some(p)
+        } else {
+            return Err("invalid IPv6 authority suffix".into());
+        };
+        (ipv6, port)
+    } else {
+        if authority.contains('[') || authority.contains(']') {
+            return Err("invalid localhost authority".into());
+        }
+        match authority.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        }
+    };
+    if let Some(p) = port_opt {
+        let port: u16 = p.parse().map_err(|_| "invalid localhost port".to_owned())?;
+        if port == 0 {
+            return Err("invalid localhost port".into());
+        }
+    }
+    let lower = host_raw.to_ascii_lowercase();
     if lower == "127.0.0.1" || lower == "localhost" || lower == "::1" {
         Ok(())
     } else {
@@ -222,20 +518,22 @@ impl Json {
 }
 
 struct JsonParser<'a> {
-    src: &'a [u8],
+    src: &'a str,
+    bytes: &'a [u8],
     pos: usize,
 }
 
 impl<'a> JsonParser<'a> {
     fn new(input: &'a str) -> Self {
         Self {
-            src: input.as_bytes(),
+            src: input,
+            bytes: input.as_bytes(),
             pos: 0,
         }
     }
     fn skip_ws(&mut self) {
         while self
-            .src
+            .bytes
             .get(self.pos)
             .is_some_and(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
         {
@@ -244,7 +542,7 @@ impl<'a> JsonParser<'a> {
     }
     fn peek(&mut self) -> Option<u8> {
         self.skip_ws();
-        self.src.get(self.pos).copied()
+        self.bytes.get(self.pos).copied()
     }
     fn parse_value(&mut self, depth: usize) -> Result<Json, String> {
         if depth > 32 {
@@ -262,7 +560,7 @@ impl<'a> JsonParser<'a> {
         }
     }
     fn expect_lit(&mut self, lit: &[u8]) -> Result<(), String> {
-        if self.src.get(self.pos..self.pos + lit.len()) == Some(lit) {
+        if self.bytes.get(self.pos..self.pos + lit.len()) == Some(lit) {
             self.pos += lit.len();
             Ok(())
         } else {
@@ -271,11 +569,11 @@ impl<'a> JsonParser<'a> {
     }
     fn parse_num(&mut self) -> Result<Json, String> {
         let start = self.pos;
-        if self.src.get(self.pos) == Some(&b'-') {
+        if self.bytes.get(self.pos) == Some(&b'-') {
             self.pos += 1;
         }
         let digits_start = self.pos;
-        while self.src.get(self.pos).is_some_and(u8::is_ascii_digit) {
+        while self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
             self.pos += 1;
         }
         if self.pos == digits_start {
@@ -283,90 +581,112 @@ impl<'a> JsonParser<'a> {
         }
         let int_end = self.pos;
         let mut is_float = false;
-        if self.src.get(self.pos) == Some(&b'.') {
+        if self.bytes.get(self.pos) == Some(&b'.') {
             is_float = true;
             self.pos += 1;
-            while self.src.get(self.pos).is_some_and(u8::is_ascii_digit) {
+            while self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
                 self.pos += 1;
             }
         }
-        if matches!(self.src.get(self.pos), Some(b'e' | b'E')) {
+        if matches!(self.bytes.get(self.pos), Some(b'e' | b'E')) {
             is_float = true;
             self.pos += 1;
-            if matches!(self.src.get(self.pos), Some(b'+' | b'-')) {
+            if matches!(self.bytes.get(self.pos), Some(b'+' | b'-')) {
                 self.pos += 1;
             }
-            while self.src.get(self.pos).is_some_and(u8::is_ascii_digit) {
+            while self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
                 self.pos += 1;
             }
         }
-        if is_float || self.src[start] == b'-' {
+        if is_float || self.bytes[start] == b'-' {
             return Ok(Json::Num(0));
         }
-        let s = std::str::from_utf8(&self.src[start..int_end]).map_err(|_| "utf8")?;
-        Ok(Json::Num(s.parse::<u64>().unwrap_or(0)))
+        Ok(Json::Num(
+            self.src[start..int_end].parse::<u64>().unwrap_or(0),
+        ))
     }
     fn parse_str(&mut self) -> Result<String, String> {
-        if self.src.get(self.pos) != Some(&b'"') {
+        if self.bytes.get(self.pos) != Some(&b'"') {
             return Err("expected string".into());
         }
         self.pos += 1;
         let mut out = String::new();
-        while let Some(&b) = self.src.get(self.pos) {
+        while self.pos < self.bytes.len() {
+            let chunk_start = self.pos;
+            while let Some(&b) = self.bytes.get(self.pos) {
+                if b == b'"' || b == b'\\' {
+                    break;
+                }
+                if b < 0x20 {
+                    return Err("unescaped control character in json string".into());
+                }
+                self.pos += 1;
+            }
+            if self.pos > chunk_start {
+                out.push_str(&self.src[chunk_start..self.pos]);
+            }
+            let Some(&b) = self.bytes.get(self.pos) else {
+                break;
+            };
             if b == b'"' {
                 self.pos += 1;
                 return Ok(out);
             }
-            if b == b'\\' {
-                self.pos += 1;
-                let esc = *self
-                    .src
-                    .get(self.pos)
-                    .ok_or_else(|| "unterminated escape".to_owned())?;
-                self.pos += 1;
-                match esc {
-                    b'"' => out.push('"'),
-                    b'\\' => out.push('\\'),
-                    b'/' => out.push('/'),
-                    b'b' => out.push('\u{0008}'),
-                    b'f' => out.push('\u{000C}'),
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b't' => out.push('\t'),
-                    b'u' => {
-                        let code = self.read_hex4()?;
-                        if (0xD800..=0xDBFF).contains(&code)
-                            && self.src.get(self.pos..self.pos + 2) == Some(b"\\u")
-                        {
-                            self.pos += 2;
-                            let low = self.read_hex4()?;
-                            let combined =
-                                0x10000 + (((u32::from(code) - 0xD800) << 10) | (u32::from(low) - 0xDC00));
-                            if let Some(c) = char::from_u32(combined) {
-                                out.push(c);
-                            }
-                        } else if let Some(c) = char::from_u32(u32::from(code)) {
-                            out.push(c);
+            // Escape sequence (`\`).
+            self.pos += 1;
+            let esc = *self
+                .bytes
+                .get(self.pos)
+                .ok_or_else(|| "unterminated escape".to_owned())?;
+            self.pos += 1;
+            match esc {
+                b'"' => out.push('"'),
+                b'\\' => out.push('\\'),
+                b'/' => out.push('/'),
+                b'b' => out.push('\u{0008}'),
+                b'f' => out.push('\u{000C}'),
+                b'n' => out.push('\n'),
+                b'r' => out.push('\r'),
+                b't' => out.push('\t'),
+                b'u' => {
+                    let code = self.read_hex4()?;
+                    if (0xD800..=0xDBFF).contains(&code) {
+                        if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
+                            return Err("unpaired high UTF-16 surrogate in json".into());
                         }
+                        self.pos += 2;
+                        let low = self.read_hex4()?;
+                        if !(0xDC00..=0xDFFF).contains(&low) {
+                            return Err("invalid low UTF-16 surrogate in json".into());
+                        }
+                        let combined = 0x10000
+                            + (((u32::from(code) - 0xD800) << 10) | (u32::from(low) - 0xDC00));
+                        let c = char::from_u32(combined)
+                            .ok_or_else(|| "invalid unicode scalar in json".to_owned())?;
+                        out.push(c);
+                    } else if (0xDC00..=0xDFFF).contains(&code) {
+                        return Err("unpaired low UTF-16 surrogate in json".into());
+                    } else {
+                        let c = char::from_u32(u32::from(code))
+                            .ok_or_else(|| "invalid unicode escape in json".to_owned())?;
+                        out.push(c);
                     }
-                    _ => return Err("invalid escape".into()),
                 }
-            } else {
-                let rest = std::str::from_utf8(&self.src[self.pos..]).map_err(|_| "invalid utf8")?;
-                let ch = rest.chars().next().ok_or_else(|| "eof".to_owned())?;
-                out.push(ch);
-                self.pos += ch.len_utf8();
+                _ => return Err("invalid escape".into()),
             }
         }
         Err("unterminated string".into())
     }
     fn read_hex4(&mut self) -> Result<u16, String> {
         let bytes = self
-            .src
+            .bytes
             .get(self.pos..self.pos + 4)
             .ok_or_else(|| "truncated \\u escape".to_owned())?;
+        if !bytes.iter().all(u8::is_ascii_hexdigit) {
+            return Err("invalid hex escape".into());
+        }
+        let s = &self.src[self.pos..self.pos + 4];
         self.pos += 4;
-        let s = std::str::from_utf8(bytes).map_err(|_| "utf8")?;
         u16::from_str_radix(s, 16).map_err(|_| "invalid hex escape".to_owned())
     }
     fn parse_arr(&mut self, depth: usize) -> Result<Json, String> {
@@ -426,7 +746,11 @@ pub fn parse_release_json_with(
     asset_name: &str,
     allow_localhost: bool,
 ) -> Result<Release, String> {
-    let root = JsonParser::new(json).parse_value(0)?;
+    let mut parser = JsonParser::new(json);
+    let root = parser.parse_value(0)?;
+    if parser.peek().is_some() {
+        return Err("trailing characters after json document".into());
+    }
     if root.get("draft").and_then(Json::as_bool) == Some(true) {
         return Err("release is draft".into());
     }
@@ -456,6 +780,7 @@ pub fn parse_release_json_with(
         .ok_or_else(|| "missing assets".to_owned())?;
     let mut found: Option<(String, u64)> = None;
     let mut checksums_url: Option<String> = None;
+    let mut checksums_sig_url: Option<String> = None;
     for asset in assets {
         let Some(name) = asset.get("name").and_then(Json::as_str) else {
             continue;
@@ -468,12 +793,17 @@ pub fn parse_release_json_with(
             found = Some((dl.trim().to_owned(), size));
         } else if name.eq_ignore_ascii_case("sha256sums.txt") && checksums_url.is_none() {
             checksums_url = Some(dl.trim().to_owned());
+        } else if name.eq_ignore_ascii_case("sha256sums.txt.sig") && checksums_sig_url.is_none() {
+            checksums_sig_url = Some(dl.trim().to_owned());
         }
     }
     let (asset_url, asset_size) =
         found.ok_or_else(|| format!("release missing asset {asset_name}"))?;
     validate_url(&asset_url, allow_localhost)?;
     if let Some(url) = &checksums_url {
+        validate_url(url, allow_localhost)?;
+    }
+    if let Some(url) = &checksums_sig_url {
         validate_url(url, allow_localhost)?;
     }
     Ok(Release {
@@ -484,6 +814,7 @@ pub fn parse_release_json_with(
         asset_url,
         asset_size,
         checksums_url,
+        checksums_sig_url,
     })
 }
 
@@ -523,8 +854,8 @@ impl Sha256 {
     }
     fn compress(h: &mut [u32; 8], block: &[u8]) {
         let mut w = [0u32; 64];
-        for (i, c) in block.chunks_exact(4).enumerate() {
-            w[i] = u32::from_be_bytes([c[0], c[1], c[2], c[3]]);
+        for (i, c) in block.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*c);
         }
         for i in 16..64 {
             let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
@@ -612,18 +943,55 @@ impl Sha256 {
     }
 }
 
-pub fn sha256_file(path: &Path) -> Result<String, String> {
-    let mut file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+fn sha256_reader(reader: &mut impl Read) -> Result<String, String> {
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
-        let n = file.read(&mut buf).map_err(|e| format!("{}: {e}", path.display()))?;
+        let n = reader.read(&mut buf).map_err(|e| format!("sha256: {e}"))?;
         if n == 0 {
             break;
         }
         hasher.update(&buf[..n]);
     }
     Ok(hasher.finish_hex())
+}
+
+pub fn sha256_file(path: &Path) -> Result<String, String> {
+    let mut file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    sha256_reader(&mut file).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Optional signed version binding header (`# rpv-version: <ver>`) embedded in `SHA256SUMS.txt`.
+pub fn parse_signed_checksums_version(text: &str) -> Option<String> {
+    for raw_line in text.lines() {
+        let line = raw_line.trim().trim_start_matches('\u{feff}');
+        if let Some(rest) = line.strip_prefix("# rpv-version:") {
+            let v = strip_v(rest);
+            if !v.is_empty() && parse_version(v).is_some() {
+                return Some(v.to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// Verifies a raw 64-byte RFC 8032 Ed25519 signature (`SHA256SUMS.txt.sig`) over `sums_bytes`
+/// before returning the validated UTF-8 `SHA256SUMS.txt` content.
+pub fn verify_signed_checksums(
+    pubkey: &[u8; 32],
+    sums_bytes: &[u8],
+    sig_bytes: &[u8],
+) -> Result<String, String> {
+    let sig: [u8; 64] = sig_bytes.try_into().map_err(|_| {
+        format!(
+            "invalid SHA256SUMS.txt.sig length: {} (expected 64 raw bytes)",
+            sig_bytes.len()
+        )
+    })?;
+    if !crate::ed25519::verify(pubkey, sums_bytes, &sig) {
+        return Err("SHA256SUMS.txt signature verification failed".into());
+    }
+    String::from_utf8(sums_bytes.to_vec()).map_err(|_| "SHA256SUMS is not UTF-8".to_owned())
 }
 
 /// Parses `<sha256>  <file>` lines (also `*<file>` or `<dir>/<file>`) matching `asset_name`.
@@ -649,8 +1017,67 @@ pub fn parse_sha256sums(text: &str, asset_name: &str) -> Option<String> {
 }
 
 // ---------------------------------------------------------------------------
-// Throttle state (`update-check.txt` beside `posicoes.tsv`)
+// Throttle & ETag state (`update-check.txt` beside `posicoes.tsv`)
 // ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct CheckState {
+    last_secs: Option<u64>,
+    etag: Option<String>,
+    up_to_date_version: Option<String>,
+}
+
+fn sanitize_etag(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 || trimmed.bytes().any(|b| b.is_ascii_control()) {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+fn parse_check_state(raw: &str) -> CheckState {
+    let mut state = CheckState::default();
+    let mut lines = raw.lines();
+    if let Some(first) = lines.next() {
+        state.last_secs = first
+            .trim_start_matches('\u{feff}')
+            .trim()
+            .parse::<u64>()
+            .ok();
+    }
+    for line in lines {
+        let line = line.trim();
+        if let Some(val) = line.strip_prefix("etag=") {
+            state.etag = sanitize_etag(val);
+        } else if let Some(val) = line.strip_prefix("version=") {
+            let v = strip_v(val);
+            if !v.is_empty() && !v.bytes().any(|b| b.is_ascii_control()) {
+                state.up_to_date_version = Some(v.to_owned());
+            }
+        }
+    }
+    state
+}
+
+fn format_check_state(
+    now_secs: u64,
+    etag: Option<&str>,
+    up_to_date_version: Option<&str>,
+) -> String {
+    let mut out = format!("{now_secs}\n");
+    if let (Some(tag), Some(ver)) = (etag.and_then(sanitize_etag), up_to_date_version) {
+        let clean_ver = strip_v(ver);
+        if !clean_ver.is_empty() {
+            out.push_str("etag=");
+            out.push_str(&tag);
+            out.push('\n');
+            out.push_str("version=");
+            out.push_str(clean_ver);
+            out.push('\n');
+        }
+    }
+    out
+}
 
 fn check_state_path() -> Option<PathBuf> {
     crate::controls::state_path()
@@ -664,6 +1091,12 @@ fn unix_now_secs() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+/// Returns `true` if `CHECK_INTERVAL` has elapsed since `last_secs`, or if the system clock
+/// jumped backward (`now_secs < last_secs`) so auto-check never stalls indefinitely.
+pub fn check_due(last_secs: u64, now_secs: u64) -> bool {
+    now_secs < last_secs || now_secs - last_secs >= CHECK_INTERVAL.as_secs()
+}
+
 pub fn should_auto_check(now_secs: u64) -> bool {
     if api_url_override().is_some() {
         return true;
@@ -674,20 +1107,50 @@ pub fn should_auto_check(now_secs: u64) -> bool {
     let Ok(raw) = fs::read_to_string(path) else {
         return true;
     };
-    let Ok(last) = raw.trim().parse::<u64>() else {
+    let state = parse_check_state(&raw);
+    let Some(last) = state.last_secs else {
         return true;
     };
-    now_secs.saturating_sub(last) >= CHECK_INTERVAL.as_secs()
+    check_due(last, now_secs)
 }
 
-fn record_check_time(now_secs: u64) {
+fn load_check_state() -> CheckState {
+    let Some(path) = check_state_path() else {
+        return CheckState::default();
+    };
+    let Ok(raw) = fs::read_to_string(path) else {
+        return CheckState::default();
+    };
+    parse_check_state(&raw)
+}
+
+fn save_check_state(now_secs: u64, etag: Option<&str>, up_to_date_version: Option<&str>) {
     let Some(path) = check_state_path() else {
         return;
     };
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if fs::create_dir_all(parent).is_err() {
+        return;
     }
-    let _ = fs::write(path, format!("{now_secs}\n"));
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".update-check-{}-{seq}.tmp", std::process::id()));
+    let body = format_check_state(now_secs, etag, up_to_date_version);
+    let res = (|| -> std::io::Result<()> {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        f.write_all(body.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        crate::settings::atomic_rename(&tmp, &path)
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -702,145 +1165,729 @@ fn user_agent() -> String {
 }
 
 #[cfg(not(windows))]
-fn http_get_bytes(url: &str, allow_localhost: bool) -> Result<Vec<u8>, String> {
-    validate_url(url, allow_localhost)?;
-    let ua = user_agent();
-    let mut curl = Command::new("curl");
-    curl.args([
-        "-fsSL",
-        "--connect-timeout",
-        "10",
-        "--max-time",
-        "30",
-        "-A",
-        &ua,
-        "-H",
-        "Accept: application/vnd.github+json",
-    ]);
-    if !allow_localhost {
-        curl.args(["--proto", "=https", "--proto-redir", "=https", "--tlsv1.2"]);
+#[derive(Debug)]
+struct HttpHead {
+    status: u16,
+    reason: String,
+    location: Option<String>,
+    etag: Option<String>,
+    content_length: Option<u64>,
+}
+
+#[cfg(not(windows))]
+#[derive(Debug)]
+enum HopOutcome {
+    Done { etag: Option<String> },
+    NotModified,
+    Redirect(String),
+}
+
+enum ConditionalResponse {
+    NotModified,
+    Body {
+        bytes: Vec<u8>,
+        etag: Option<String>,
+    },
+}
+
+#[cfg(not(windows))]
+fn find_header_end(buf: &[u8]) -> Option<(usize, usize)> {
+    for i in 0..buf.len() {
+        if buf[i..].starts_with(b"\r\n\r\n") {
+            return Some((i, i + 4));
+        }
+        if buf[i..].starts_with(b"\n\n") {
+            return Some((i, i + 2));
+        }
     }
-    curl.arg(url)
-        .stdin(Stdio::null())
-        .stderr(Stdio::piped())
-        .stdout(Stdio::piped());
-    match curl.output() {
-        Ok(out) if out.status.success() => Ok(out.stdout),
-        Ok(out) => {
-            let msg = String::from_utf8_lossy(&out.stderr);
-            Err(format!("curl failed ({}): {}", out.status, msg.trim()))
+    None
+}
+
+#[cfg(not(windows))]
+fn parse_http_head(raw: &[u8]) -> Result<HttpHead, String> {
+    let text =
+        std::str::from_utf8(raw).map_err(|_| "HTTP response header is not UTF-8".to_owned())?;
+    let mut lines = text.lines();
+    let status_line = lines
+        .next()
+        .ok_or_else(|| "missing HTTP status line".to_owned())?
+        .trim();
+    let mut parts = status_line.splitn(3, ' ');
+    let proto = parts.next().unwrap_or("");
+    if !proto.starts_with("HTTP/") {
+        return Err(format!("invalid HTTP status line: {status_line}"));
+    }
+    let status: u16 = parts
+        .next()
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| format!("invalid HTTP status code: {status_line}"))?;
+    let reason = parts.next().unwrap_or("").trim().to_owned();
+
+    let mut location = None;
+    let mut etag = None;
+    let mut content_length = None;
+    for line in lines {
+        let Some((name, val)) = line.split_once(':') else {
+            continue;
+        };
+        let name = name.trim();
+        let val = val.trim();
+        if name.eq_ignore_ascii_case("location") && location.is_none() {
+            location = Some(val.to_owned());
+        } else if name.eq_ignore_ascii_case("etag") && etag.is_none() {
+            etag = sanitize_etag(val);
+        } else if name.eq_ignore_ascii_case("content-length") && content_length.is_none() {
+            content_length = val.parse::<u64>().ok();
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let mut wget = Command::new("wget");
-            wget.args([
-                "-qO-",
-                "--timeout=30",
-                "-U",
-                &ua,
-                "--header=Accept: application/vnd.github+json",
-            ]);
-            if !allow_localhost {
-                wget.arg("--https-only");
+    }
+    Ok(HttpHead {
+        status,
+        reason,
+        location,
+        etag,
+        content_length,
+    })
+}
+
+#[cfg(not(windows))]
+fn is_redirect_status(status: u16) -> bool {
+    matches!(status, 301 | 302 | 303 | 307 | 308)
+}
+
+#[cfg(not(windows))]
+fn read_curl_headers(
+    stdout: &mut impl Read,
+    buf: &mut Vec<u8>,
+) -> Result<(HttpHead, Vec<u8>), String> {
+    let mut chunk = [0u8; 4096];
+    loop {
+        while let Some((head_end, body_start)) = find_header_end(buf) {
+            let head = parse_http_head(&buf[..head_end])?;
+            let tail = buf.split_off(body_start);
+            // Skip 1xx interim responses and HTTPS proxy CONNECT tunnels.
+            let is_interim = (100..200).contains(&head.status)
+                || (head.status == 200
+                    && head.reason.eq_ignore_ascii_case("connection established"));
+            if is_interim {
+                *buf = tail;
+                continue;
             }
-            wget.arg(url)
-                .stdin(Stdio::null())
-                .stderr(Stdio::piped())
-                .stdout(Stdio::piped());
-            let out = wget.output().map_err(|e| format!("wget: {e}"))?;
-            if out.status.success() {
-                Ok(out.stdout)
-            } else {
-                let msg = String::from_utf8_lossy(&out.stderr);
-                Err(format!("wget failed ({}): {}", out.status, msg.trim()))
-            }
+            return Ok((head, tail));
         }
-        Err(e) => Err(format!("curl: {e}")),
+        if buf.len() >= MAX_HTTP_HEADER_BYTES {
+            return Err("HTTP response headers too large".into());
+        }
+        let n = stdout
+            .read(&mut chunk)
+            .map_err(|e| format!("curl read: {e}"))?;
+        if n == 0 {
+            return Err("unexpected EOF while reading HTTP headers".into());
+        }
+        buf.extend_from_slice(&chunk[..n]);
     }
 }
 
 #[cfg(not(windows))]
-fn http_download_file(
+fn parse_wget_stderr(stderr: &str) -> (Option<u16>, Option<String>, Option<String>) {
+    let mut status: Option<u16> = None;
+    let mut location: Option<String> = None;
+    let mut etag: Option<String> = None;
+    for raw_line in stderr.lines() {
+        let line = raw_line.trim();
+        if let Some(rest) = line.strip_prefix("HTTP response ") {
+            if let Some(code) = rest.split_whitespace().next().and_then(|s| s.parse().ok()) {
+                status = Some(code);
+            }
+        } else if let Some(rest) = line.strip_prefix("HTTP ERROR response ") {
+            if let Some(code) = rest.split_whitespace().next().and_then(|s| s.parse().ok()) {
+                status = Some(code);
+            }
+        } else if line.starts_with("HTTP/") {
+            if let Some(code) = line.split_whitespace().nth(1).and_then(|s| s.parse().ok()) {
+                status = Some(code);
+            }
+        } else if let Some(rest) = line.strip_prefix("URL '") {
+            if let Some((target, after)) = rest.split_once("' not followed") {
+                let _ = after;
+                if !target.is_empty() {
+                    location = Some(target.to_owned());
+                }
+            }
+        } else if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim();
+            if key.eq_ignore_ascii_case("location") {
+                let target = v.split_whitespace().next().unwrap_or("");
+                if !target.is_empty() {
+                    location = Some(target.to_owned());
+                }
+            } else if key.eq_ignore_ascii_case("etag") && etag.is_none() {
+                etag = sanitize_etag(v);
+            }
+        }
+    }
+    (status, location, etag)
+}
+
+#[cfg(not(windows))]
+fn kill_and_reap(child: &mut std::process::Child, cancel: &CancelToken) {
+    let _ = child.kill();
+    cancel.clear_pid();
+    let _ = child.wait();
+}
+
+#[cfg(not(windows))]
+fn reap_child(
+    child: &mut std::process::Child,
+    cancel: &CancelToken,
+) -> std::io::Result<std::process::ExitStatus> {
+    cancel.clear_pid();
+    child.wait()
+}
+
+#[cfg(not(windows))]
+enum HttpEvent<'a> {
+    Start(Option<u64>),
+    Chunk(&'a [u8]),
+}
+
+#[cfg(not(windows))]
+fn fetch_hop_curl_strict(
     url: &str,
-    dest: &Path,
-    expected_size: u64,
+    max_bytes: Option<usize>,
+    max_time_secs: &str,
+    extra_headers: &[String],
     allow_localhost: bool,
-    mut on_progress: impl FnMut(Option<u8>),
-) -> Result<(), String> {
-    validate_url(url, allow_localhost)?;
+    cancel: &CancelToken,
+    on_event: &mut impl FnMut(HttpEvent<'_>) -> Result<(), UpdateError>,
+) -> Result<Option<HopOutcome>, UpdateError> {
+    if cancel.is_cancelled() {
+        return Err(UpdateError::cancelled());
+    }
     let ua = user_agent();
     let mut curl = Command::new("curl");
-    curl.args(["-fsSL", "--connect-timeout", "10", "--max-time", "600", "-A", &ua]);
-    if !allow_localhost {
-        curl.args(["--proto", "=https", "--proto-redir", "=https", "--tlsv1.2"]);
+    curl.args([
+        "-sS",
+        "-g",
+        "-i",
+        "--max-redirs",
+        "0",
+        "--connect-timeout",
+        "10",
+        "--max-time",
+        max_time_secs,
+        "-A",
+        &ua,
+    ]);
+    for hdr in extra_headers {
+        curl.args(["-H", hdr]);
     }
-    curl.arg("-o")
-        .arg(dest)
-        .arg(url)
+    if !allow_localhost {
+        curl.args(["--proto", "=https", "--tlsv1.2"]);
+    }
+    curl.arg(url)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
     let mut child = match curl.spawn() {
         Ok(c) => c,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let mut wget = Command::new("wget");
-            wget.args(["-q", "--timeout=30", "-U", &ua]);
-            if !allow_localhost {
-                wget.arg("--https-only");
-            }
-            wget.arg("-O")
-                .arg(dest)
-                .arg(url)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped());
-            wget.spawn().map_err(|e| format!("wget: {e}"))?
-        }
-        Err(e) => return Err(format!("curl: {e}")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(UpdateError::network(format!("curl: {e}"))),
     };
+    cancel.set_pid(child.id());
 
-    let mut last_pct = None;
-    loop {
-        if let Some(status) = child.try_wait().map_err(|e| format!("wait: {e}"))? {
-            if status.success() {
-                on_progress(Some(100));
-                return Ok(());
+    let mut stdout = match child.stdout.take() {
+        Some(s) => s,
+        None => {
+            kill_and_reap(&mut child, cancel);
+            return Err(UpdateError::network("curl stdout unavailable"));
+        }
+    };
+    let mut head_buf = Vec::new();
+    let (head, initial_body) = match read_curl_headers(&mut stdout, &mut head_buf) {
+        Ok(v) => v,
+        Err(e) => {
+            kill_and_reap(&mut child, cancel);
+            if cancel.is_cancelled() {
+                return Err(UpdateError::cancelled());
             }
             let mut err_buf = String::new();
             if let Some(mut se) = child.stderr.take() {
                 let _ = se.read_to_string(&mut err_buf);
             }
-            return Err(format!("download failed ({status}): {}", err_buf.trim()));
+            let detail = err_buf.trim();
+            return Err(UpdateError::network(if detail.is_empty() {
+                e
+            } else {
+                format!("curl failed: {detail}")
+            }));
         }
-        if expected_size > 0
-            && let Ok(meta) = fs::metadata(dest)
+    };
+
+    if is_redirect_status(head.status) {
+        kill_and_reap(&mut child, cancel);
+        let loc = head.location.ok_or_else(|| {
+            UpdateError::http_status(format!("HTTP {} missing Location header", head.status))
+        })?;
+        return Ok(Some(HopOutcome::Redirect(loc)));
+    }
+    if head.status == 304 {
+        kill_and_reap(&mut child, cancel);
+        return Ok(Some(HopOutcome::NotModified));
+    }
+    if head.status != 200 {
+        kill_and_reap(&mut child, cancel);
+        return Err(UpdateError::http_status(format!("HTTP {}", head.status)));
+    }
+    if let (Some(limit), Some(cl)) = (max_bytes, head.content_length)
+        && cl > limit as u64
+    {
+        kill_and_reap(&mut child, cancel);
+        return Err(UpdateError::http_status(format!(
+            "response exceeds limit ({limit} bytes)"
+        )));
+    }
+
+    if let Err(e) = on_event(HttpEvent::Start(head.content_length)) {
+        kill_and_reap(&mut child, cancel);
+        return Err(e);
+    }
+    let mut total: usize = 0;
+    let mut deliver = |data: &[u8]| -> Result<(), UpdateError> {
+        if cancel.is_cancelled() {
+            return Err(UpdateError::cancelled());
+        }
+        if data.is_empty() {
+            return Ok(());
+        }
+        let next = total
+            .checked_add(data.len())
+            .ok_or_else(|| UpdateError::http_status("response size overflow"))?;
+        if let Some(limit) = max_bytes
+            && next > limit
         {
-            let pct = ((meta.len().min(expected_size) * 100) / expected_size) as u8;
-            if Some(pct) != last_pct {
-                last_pct = Some(pct);
-                on_progress(Some(pct));
+            return Err(UpdateError::http_status(format!(
+                "response exceeds limit ({limit} bytes)"
+            )));
+        }
+        on_event(HttpEvent::Chunk(data))?;
+        total = next;
+        Ok(())
+    };
+
+    if let Err(e) = deliver(&initial_body) {
+        kill_and_reap(&mut child, cancel);
+        return Err(e);
+    }
+
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        if cancel.is_cancelled() {
+            kill_and_reap(&mut child, cancel);
+            return Err(UpdateError::cancelled());
+        }
+        let n = match stdout.read(&mut buf) {
+            Ok(n) => n,
+            Err(e) => {
+                kill_and_reap(&mut child, cancel);
+                if cancel.is_cancelled() {
+                    return Err(UpdateError::cancelled());
+                }
+                return Err(UpdateError::network(format!("curl read: {e}")));
+            }
+        };
+        if n == 0 {
+            break;
+        }
+        if let Err(e) = deliver(&buf[..n]) {
+            kill_and_reap(&mut child, cancel);
+            return Err(e);
+        }
+    }
+
+    let exit = reap_child(&mut child, cancel)
+        .map_err(|e| UpdateError::network(format!("curl wait: {e}")))?;
+    if cancel.is_cancelled() {
+        return Err(UpdateError::cancelled());
+    }
+    if !exit.success() {
+        let mut err_buf = String::new();
+        if let Some(mut se) = child.stderr.take() {
+            let _ = se.read_to_string(&mut err_buf);
+        }
+        return Err(UpdateError::network(format!(
+            "curl failed ({exit}): {}",
+            err_buf.trim()
+        )));
+    }
+    Ok(Some(HopOutcome::Done { etag: head.etag }))
+}
+
+#[cfg(not(windows))]
+fn fetch_hop_wget(
+    url: &str,
+    max_bytes: Option<usize>,
+    timeout_secs: &str,
+    extra_headers: &[String],
+    allow_localhost: bool,
+    cancel: &CancelToken,
+    on_event: &mut impl FnMut(HttpEvent<'_>) -> Result<(), UpdateError>,
+) -> Result<HopOutcome, UpdateError> {
+    if cancel.is_cancelled() {
+        return Err(UpdateError::cancelled());
+    }
+    let ua = user_agent();
+    let mut wget = Command::new("wget");
+    wget.args([
+        "-S",
+        "-O-",
+        "--max-redirect=0",
+        "--tries=1",
+        &format!("--timeout={timeout_secs}"),
+        "-U",
+        &ua,
+    ]);
+    for hdr in extra_headers {
+        wget.arg(format!("--header={hdr}"));
+    }
+    if !allow_localhost {
+        wget.args(["--https-only", "--secure-protocol=TLSv1_2"]);
+    }
+    wget.arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = wget
+        .spawn()
+        .map_err(|e| UpdateError::network(format!("wget: {e}")))?;
+    cancel.set_pid(child.id());
+
+    let mut stdout = match child.stdout.take() {
+        Some(s) => s,
+        None => {
+            kill_and_reap(&mut child, cancel);
+            return Err(UpdateError::network("wget stdout unavailable"));
+        }
+    };
+    let stderr_pipe = child.stderr.take();
+    let stderr_handle = std::thread::spawn(move || -> String {
+        let Some(mut se) = stderr_pipe else {
+            return String::new();
+        };
+        let mut collected = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match se.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if collected.len() < MAX_HTTP_HEADER_BYTES {
+                        let take = (MAX_HTTP_HEADER_BYTES - collected.len()).min(n);
+                        collected.extend_from_slice(&buf[..take]);
+                    }
+                }
             }
         }
-        std::thread::sleep(Duration::from_millis(120));
+        String::from_utf8_lossy(&collected).into_owned()
+    });
+
+    let mut started = false;
+    let mut total: usize = 0;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        if cancel.is_cancelled() {
+            kill_and_reap(&mut child, cancel);
+            let _ = stderr_handle.join();
+            return Err(UpdateError::cancelled());
+        }
+        let n = match stdout.read(&mut buf) {
+            Ok(n) => n,
+            Err(e) => {
+                kill_and_reap(&mut child, cancel);
+                let _ = stderr_handle.join();
+                if cancel.is_cancelled() {
+                    return Err(UpdateError::cancelled());
+                }
+                return Err(UpdateError::network(format!("wget read: {e}")));
+            }
+        };
+        if n == 0 {
+            break;
+        }
+        let Some(next) = total.checked_add(n) else {
+            kill_and_reap(&mut child, cancel);
+            let _ = stderr_handle.join();
+            return Err(UpdateError::http_status("response size overflow"));
+        };
+        if let Some(limit) = max_bytes
+            && next > limit
+        {
+            kill_and_reap(&mut child, cancel);
+            let _ = stderr_handle.join();
+            return Err(UpdateError::http_status(format!(
+                "response exceeds limit ({limit} bytes)"
+            )));
+        }
+        if !started {
+            started = true;
+            if let Err(e) = on_event(HttpEvent::Start(None)) {
+                kill_and_reap(&mut child, cancel);
+                let _ = stderr_handle.join();
+                return Err(e);
+            }
+        }
+        if let Err(e) = on_event(HttpEvent::Chunk(&buf[..n])) {
+            kill_and_reap(&mut child, cancel);
+            let _ = stderr_handle.join();
+            return Err(e);
+        }
+        total = next;
     }
+
+    let exit = reap_child(&mut child, cancel)
+        .map_err(|e| UpdateError::network(format!("wget wait: {e}")))?;
+    let stderr_text = stderr_handle.join().unwrap_or_default();
+    if cancel.is_cancelled() {
+        return Err(UpdateError::cancelled());
+    }
+    let (status, location, etag) = parse_wget_stderr(&stderr_text);
+
+    if let Some(code) = status
+        && is_redirect_status(code)
+    {
+        let loc = location.ok_or_else(|| {
+            UpdateError::http_status(format!("HTTP {code} missing Location header"))
+        })?;
+        return Ok(HopOutcome::Redirect(loc));
+    }
+    if status.is_none()
+        && let Some(loc) = location
+    {
+        return Ok(HopOutcome::Redirect(loc));
+    }
+    if status == Some(304) {
+        return Ok(HopOutcome::NotModified);
+    }
+    if let Some(code) = status
+        && code != 200
+    {
+        return Err(UpdateError::http_status(format!("HTTP {code}")));
+    }
+    if !exit.success() {
+        return Err(UpdateError::network(format!(
+            "wget failed ({exit}): {}",
+            stderr_text.trim()
+        )));
+    }
+    if !started {
+        on_event(HttpEvent::Start(None))?;
+    }
+    Ok(HopOutcome::Done { etag })
+}
+
+#[cfg(not(windows))]
+#[allow(clippy::too_many_arguments)]
+fn http_fetch_unix(
+    url: &str,
+    max_bytes: Option<usize>,
+    max_time_secs: &str,
+    extra_headers: &[String],
+    allow_localhost: bool,
+    prefer_wget_only: bool,
+    cancel: &CancelToken,
+    mut on_event: impl FnMut(HttpEvent<'_>) -> Result<(), UpdateError>,
+) -> Result<Option<Option<String>>, UpdateError> {
+    let mut current_url = url.to_owned();
+    for hop in 0..=MAX_REDIRECTS {
+        if cancel.is_cancelled() {
+            return Err(UpdateError::cancelled());
+        }
+        validate_url(&current_url, allow_localhost).map_err(UpdateError::signature)?;
+        let outcome = if prefer_wget_only {
+            fetch_hop_wget(
+                &current_url,
+                max_bytes,
+                max_time_secs,
+                extra_headers,
+                allow_localhost,
+                cancel,
+                &mut on_event,
+            )?
+        } else {
+            match fetch_hop_curl_strict(
+                &current_url,
+                max_bytes,
+                max_time_secs,
+                extra_headers,
+                allow_localhost,
+                cancel,
+                &mut on_event,
+            )? {
+                Some(outcome) => outcome,
+                None => fetch_hop_wget(
+                    &current_url,
+                    max_bytes,
+                    max_time_secs,
+                    extra_headers,
+                    allow_localhost,
+                    cancel,
+                    &mut on_event,
+                )?,
+            }
+        };
+        match outcome {
+            HopOutcome::Done { etag } => return Ok(Some(etag)),
+            HopOutcome::NotModified => return Ok(None),
+            HopOutcome::Redirect(loc) => {
+                if hop == MAX_REDIRECTS {
+                    return Err(UpdateError::http_status(format!(
+                        "too many redirects (limit {MAX_REDIRECTS})"
+                    )));
+                }
+                let next =
+                    resolve_redirect_url(&current_url, &loc).map_err(UpdateError::signature)?;
+                validate_url(&next, allow_localhost).map_err(UpdateError::signature)?;
+                current_url = next;
+            }
+        }
+    }
+    Err(UpdateError::http_status(format!(
+        "too many redirects (limit {MAX_REDIRECTS})"
+    )))
+}
+
+#[cfg(not(windows))]
+fn http_get_conditional(
+    url: &str,
+    max_bytes: usize,
+    extra_headers: &[String],
+    allow_localhost: bool,
+    cancel: &CancelToken,
+) -> Result<ConditionalResponse, UpdateError> {
+    let mut out = Vec::new();
+    match http_fetch_unix(
+        url,
+        Some(max_bytes),
+        "30",
+        extra_headers,
+        allow_localhost,
+        false,
+        cancel,
+        |ev| {
+            match ev {
+                HttpEvent::Start(_) => out.clear(),
+                HttpEvent::Chunk(chunk) => out.extend_from_slice(chunk),
+            }
+            Ok(())
+        },
+    )? {
+        None => Ok(ConditionalResponse::NotModified),
+        Some(etag) => Ok(ConditionalResponse::Body { bytes: out, etag }),
+    }
+}
+
+#[cfg(not(windows))]
+fn http_get_bytes(
+    url: &str,
+    max_bytes: usize,
+    accept: Option<&str>,
+    allow_localhost: bool,
+    cancel: &CancelToken,
+) -> Result<Vec<u8>, UpdateError> {
+    let headers: Vec<String> = accept.into_iter().map(str::to_owned).collect();
+    match http_get_conditional(url, max_bytes, &headers, allow_localhost, cancel)? {
+        ConditionalResponse::Body { bytes, .. } => Ok(bytes),
+        ConditionalResponse::NotModified => Err(UpdateError::http_status("unexpected HTTP 304")),
+    }
+}
+
+#[cfg(not(windows))]
+fn http_download_into_file(
+    url: &str,
+    file: &mut File,
+    dest_label: &Path,
+    expected_size: u64,
+    allow_localhost: bool,
+    cancel: &CancelToken,
+    mut on_progress: impl FnMut(Option<u8>),
+) -> Result<(), UpdateError> {
+    let mut total = expected_size;
+    let mut done: u64 = 0;
+    let mut last_pct = None;
+    let limit = if expected_size > 0 {
+        (expected_size as usize).min(MAX_ASSET_BYTES)
+    } else {
+        MAX_ASSET_BYTES
+    };
+    http_fetch_unix(
+        url,
+        Some(limit),
+        "600",
+        &[],
+        allow_localhost,
+        false,
+        cancel,
+        |ev| match ev {
+            HttpEvent::Start(cl) => {
+                if total == 0
+                    && let Some(len) = cl
+                    && len > 0
+                {
+                    total = len;
+                }
+                done = 0;
+                last_pct = None;
+                file.seek(SeekFrom::Start(0))
+                    .and_then(|_| file.set_len(0))
+                    .map_err(|e| UpdateError::disk(format!("{}: {e}", dest_label.display())))?;
+                Ok(())
+            }
+            HttpEvent::Chunk(chunk) => {
+                file.write_all(chunk)
+                    .map_err(|e| UpdateError::disk(format!("{}: {e}", dest_label.display())))?;
+                done += chunk.len() as u64;
+                if let Some(pct) = (done.min(total) * 100).checked_div(total) {
+                    let pct = pct as u8;
+                    if Some(pct) != last_pct {
+                        last_pct = Some(pct);
+                        on_progress(Some(pct));
+                    }
+                }
+                Ok(())
+            }
+        },
+    )?;
+    file.sync_all()
+        .map_err(|e| UpdateError::disk(format!("{}: {e}", dest_label.display())))?;
+    on_progress(Some(100));
+    Ok(())
 }
 
 #[cfg(windows)]
 mod win_http {
-    use super::validate_url;
+    use super::{
+        CancelToken, ConditionalResponse, MAX_ASSET_BYTES, MAX_REDIRECTS, UpdateError,
+        resolve_redirect_url, sanitize_etag, validate_url,
+    };
     use std::ffi::c_void;
     use std::fs::File;
-    use std::io::Write;
+    use std::io::{Seek, SeekFrom, Write};
     use std::path::Path;
     use std::ptr::{null, null_mut};
+    use std::time::{Duration, Instant};
 
     const WINHTTP_ACCESS_TYPE_DEFAULT_PROXY: u32 = 0;
     const WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY: u32 = 4;
+    const WINHTTP_OPTION_SECURE_PROTOCOLS: u32 = 84;
+    const WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2: u32 = 0x0000_0800;
+    const WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3: u32 = 0x0000_2000;
     const WINHTTP_OPTION_REDIRECT_POLICY: u32 = 88;
-    const WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP: u32 = 1;
+    const WINHTTP_OPTION_REDIRECT_POLICY_NEVER: u32 = 0;
     const WINHTTP_FLAG_SECURE: u32 = 0x0080_0000;
     const WINHTTP_QUERY_CONTENT_LENGTH: u32 = 5;
     const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
+    const WINHTTP_QUERY_LOCATION: u32 = 33;
+    const WINHTTP_QUERY_ETAG: u32 = 54;
     const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
 
     #[link(name = "winhttp")]
@@ -907,11 +1954,39 @@ mod win_http {
         fn WinHttpCloseHandle(handle: *mut c_void) -> i32;
     }
 
+    pub(super) fn close_raw_handle(handle: *mut c_void) {
+        if !handle.is_null() {
+            unsafe { WinHttpCloseHandle(handle) };
+        }
+    }
+
     struct Handle(*mut c_void);
     impl Drop for Handle {
         fn drop(&mut self) {
             if !self.0.is_null() {
                 unsafe { WinHttpCloseHandle(self.0) };
+            }
+        }
+    }
+
+    /// Request handle shared with `CancelToken` so `cancel()` closes it immediately without double-close.
+    struct CancelableHandle<'a> {
+        raw: *mut c_void,
+        cancel: &'a CancelToken,
+    }
+    impl<'a> CancelableHandle<'a> {
+        fn register(raw: *mut c_void, cancel: &'a CancelToken) -> Result<Self, UpdateError> {
+            if !cancel.set_winhttp_handle(raw) {
+                close_raw_handle(raw);
+                return Err(UpdateError::cancelled());
+            }
+            Ok(Self { raw, cancel })
+        }
+    }
+    impl Drop for CancelableHandle<'_> {
+        fn drop(&mut self) {
+            if let Some(h) = self.cancel.take_winhttp_handle() {
+                close_raw_handle(h);
             }
         }
     }
@@ -966,16 +2041,53 @@ mod win_http {
         })
     }
 
+    fn query_string_header(req: *mut c_void, info_level: u32) -> Option<String> {
+        let mut buf = vec![0u16; 4096];
+        let mut byte_len = (buf.len() * 2) as u32;
+        let mut idx: u32 = 0;
+        let ok = unsafe {
+            WinHttpQueryHeaders(
+                req,
+                info_level,
+                null(),
+                buf.as_mut_ptr().cast(),
+                &raw mut byte_len,
+                &raw mut idx,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        let units = (byte_len as usize) / 2;
+        let s = String::from_utf16_lossy(&buf[..units]);
+        let trimmed = s.trim_end_matches('\0').trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    }
+
+    fn query_location_header(req: *mut c_void) -> Result<String, UpdateError> {
+        query_string_header(req, WINHTTP_QUERY_LOCATION)
+            .ok_or_else(|| UpdateError::http_status("redirect missing Location header"))
+    }
+
+    enum FetchOutcome {
+        NotModified,
+        Done { etag: Option<String> },
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn fetch_into(
         url: &str,
+        max_bytes: Option<usize>,
         allow_localhost: bool,
         receive_ms: i32,
-        accept: Option<&str>,
+        extra_headers: &[String],
+        cancel: &CancelToken,
         mut on_total: impl FnMut(u64),
-        mut on_chunk: impl FnMut(&[u8]) -> Result<(), String>,
-    ) -> Result<(), String> {
-        validate_url(url, allow_localhost)?;
-        let parts = split_url(url)?;
+        mut on_chunk: impl FnMut(&[u8]) -> Result<(), UpdateError>,
+    ) -> Result<FetchOutcome, UpdateError> {
+        if cancel.is_cancelled() {
+            return Err(UpdateError::cancelled());
+        }
         let ua = wide(&super::user_agent());
         let session = unsafe {
             let h = WinHttpOpen(
@@ -998,10 +2110,10 @@ mod win_http {
             }
         };
         if session.is_null() {
-            return Err("WinHttpOpen failed".into());
+            return Err(UpdateError::network("WinHttpOpen failed"));
         }
         let session = Handle(session);
-        let policy: u32 = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
+        let policy: u32 = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
         unsafe {
             WinHttpSetOption(
                 session.0,
@@ -1010,140 +2122,272 @@ mod win_http {
                 size_of::<u32>() as u32,
             );
         }
-        let host_w = wide(&parts.host);
-        let conn = unsafe { WinHttpConnect(session.0, host_w.as_ptr(), parts.port, 0) };
-        if conn.is_null() {
-            return Err("WinHttpConnect failed".into());
+        if !allow_localhost {
+            let tls_12_13: u32 =
+                WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
+            let set = unsafe {
+                WinHttpSetOption(
+                    session.0,
+                    WINHTTP_OPTION_SECURE_PROTOCOLS,
+                    (&raw const tls_12_13).cast(),
+                    size_of::<u32>() as u32,
+                )
+            };
+            if set == 0 {
+                let tls_12: u32 = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+                unsafe {
+                    WinHttpSetOption(
+                        session.0,
+                        WINHTTP_OPTION_SECURE_PROTOCOLS,
+                        (&raw const tls_12).cast(),
+                        size_of::<u32>() as u32,
+                    );
+                }
+            }
         }
-        let conn = Handle(conn);
+
+        let mut current_url = url.to_owned();
         let verb = wide("GET");
-        let path_w = wide(parts.path);
-        let flags = if parts.https { WINHTTP_FLAG_SECURE } else { 0 };
-        let req = unsafe {
-            WinHttpOpenRequest(
-                conn.0,
-                verb.as_ptr(),
-                path_w.as_ptr(),
-                null(),
-                null(),
-                null(),
-                flags,
-            )
+        let joined_headers = if extra_headers.is_empty() {
+            None
+        } else {
+            let mut s = extra_headers.join("\r\n");
+            s.push_str("\r\n");
+            Some(wide(&s))
         };
-        if req.is_null() {
-            return Err("WinHttpOpenRequest failed".into());
-        }
-        let req = Handle(req);
-        unsafe { WinHttpSetTimeouts(req.0, 10_000, 10_000, 30_000, receive_ms) };
-        let headers_w = accept.map(wide);
-        let (headers_ptr, headers_len) = match &headers_w {
+        let (headers_ptr, headers_len) = match &joined_headers {
             Some(w) => (w.as_ptr(), w.len().saturating_sub(1) as u32),
             None => (null(), 0),
         };
-        let ok = unsafe {
-            WinHttpSendRequest(
-                req.0,
-                headers_ptr,
-                headers_len,
-                null(),
-                0,
-                0,
-                0,
-            )
-        };
-        if ok == 0 || unsafe { WinHttpReceiveResponse(req.0, null_mut()) } == 0 {
-            return Err("HTTP request failed".into());
-        }
-        let mut status: u32 = 0;
-        let mut status_len = size_of::<u32>() as u32;
-        let mut idx: u32 = 0;
-        if unsafe {
-            WinHttpQueryHeaders(
-                req.0,
-                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                null(),
-                (&raw mut status).cast(),
-                &raw mut status_len,
-                &raw mut idx,
-            )
-        } == 0
-        {
-            return Err("WinHttpQueryHeaders status failed".into());
-        }
-        if status != 200 {
-            return Err(format!("HTTP {status}"));
-        }
-        let mut content_len: u32 = 0;
-        let mut cl_size = size_of::<u32>() as u32;
-        let mut cl_idx: u32 = 0;
-        if unsafe {
-            WinHttpQueryHeaders(
-                req.0,
-                WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
-                null(),
-                (&raw mut content_len).cast(),
-                &raw mut cl_size,
-                &raw mut cl_idx,
-            )
-        } != 0
-        {
-            on_total(u64::from(content_len));
-        }
 
-        let mut buf = [0u8; 64 * 1024];
-        loop {
-            let mut read: u32 = 0;
+        for hop in 0..=MAX_REDIRECTS {
+            if cancel.is_cancelled() {
+                return Err(UpdateError::cancelled());
+            }
+            validate_url(&current_url, allow_localhost).map_err(UpdateError::signature)?;
+            let parts = split_url(&current_url).map_err(UpdateError::signature)?;
+            let host_w = wide(&parts.host);
+            let conn = unsafe { WinHttpConnect(session.0, host_w.as_ptr(), parts.port, 0) };
+            if conn.is_null() {
+                return Err(UpdateError::network("WinHttpConnect failed"));
+            }
+            let conn = Handle(conn);
+            let path_w = wide(parts.path);
+            let flags = if parts.https { WINHTTP_FLAG_SECURE } else { 0 };
+            let req = unsafe {
+                WinHttpOpenRequest(
+                    conn.0,
+                    verb.as_ptr(),
+                    path_w.as_ptr(),
+                    null(),
+                    null(),
+                    null(),
+                    flags,
+                )
+            };
+            if req.is_null() {
+                return Err(UpdateError::network("WinHttpOpenRequest failed"));
+            }
+            let req = CancelableHandle::register(req, cancel)?;
+            let deadline = Instant::now() + Duration::from_secs(600);
+            unsafe {
+                WinHttpSetOption(
+                    req.raw,
+                    WINHTTP_OPTION_REDIRECT_POLICY,
+                    (&raw const policy).cast(),
+                    size_of::<u32>() as u32,
+                );
+                WinHttpSetTimeouts(req.raw, 10_000, 10_000, 30_000, receive_ms);
+            }
+            let ok =
+                unsafe { WinHttpSendRequest(req.raw, headers_ptr, headers_len, null(), 0, 0, 0) };
+            if ok == 0 || unsafe { WinHttpReceiveResponse(req.raw, null_mut()) } == 0 {
+                if cancel.is_cancelled() {
+                    return Err(UpdateError::cancelled());
+                }
+                return Err(UpdateError::network("HTTP request failed"));
+            }
+            let mut status: u32 = 0;
+            let mut status_len = size_of::<u32>() as u32;
+            let mut idx: u32 = 0;
             if unsafe {
-                WinHttpReadData(
-                    req.0,
-                    buf.as_mut_ptr().cast(),
-                    buf.len() as u32,
-                    &raw mut read,
+                WinHttpQueryHeaders(
+                    req.raw,
+                    WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                    null(),
+                    (&raw mut status).cast(),
+                    &raw mut status_len,
+                    &raw mut idx,
                 )
             } == 0
             {
-                return Err("WinHttpReadData failed".into());
+                if cancel.is_cancelled() {
+                    return Err(UpdateError::cancelled());
+                }
+                return Err(UpdateError::network("WinHttpQueryHeaders status failed"));
             }
-            if read == 0 {
-                break;
+            if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                if hop == MAX_REDIRECTS {
+                    return Err(UpdateError::http_status(format!(
+                        "too many redirects (limit {MAX_REDIRECTS})"
+                    )));
+                }
+                let loc = query_location_header(req.raw)?;
+                let next =
+                    resolve_redirect_url(&current_url, &loc).map_err(UpdateError::signature)?;
+                validate_url(&next, allow_localhost).map_err(UpdateError::signature)?;
+                current_url = next;
+                continue;
             }
-            on_chunk(&buf[..read as usize])?;
+            if status == 304 {
+                return Ok(FetchOutcome::NotModified);
+            }
+            if status != 200 {
+                return Err(UpdateError::http_status(format!("HTTP {status}")));
+            }
+            let etag =
+                query_string_header(req.raw, WINHTTP_QUERY_ETAG).and_then(|v| sanitize_etag(&v));
+            let mut content_len: u32 = 0;
+            let mut cl_size = size_of::<u32>() as u32;
+            let mut cl_idx: u32 = 0;
+            if unsafe {
+                WinHttpQueryHeaders(
+                    req.raw,
+                    WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
+                    null(),
+                    (&raw mut content_len).cast(),
+                    &raw mut cl_size,
+                    &raw mut cl_idx,
+                )
+            } != 0
+            {
+                if let Some(limit) = max_bytes
+                    && u64::from(content_len) > limit as u64
+                {
+                    return Err(UpdateError::http_status(format!(
+                        "response exceeds limit ({limit} bytes)"
+                    )));
+                }
+                on_total(u64::from(content_len));
+            }
+
+            let mut total_read: usize = 0;
+            let mut buf = [0u8; 64 * 1024];
+            loop {
+                if cancel.is_cancelled() {
+                    return Err(UpdateError::cancelled());
+                }
+                if Instant::now() > deadline {
+                    return Err(UpdateError::network("download timed out"));
+                }
+                let mut read: u32 = 0;
+                if unsafe {
+                    WinHttpReadData(
+                        req.raw,
+                        buf.as_mut_ptr().cast(),
+                        buf.len() as u32,
+                        &raw mut read,
+                    )
+                } == 0
+                {
+                    if cancel.is_cancelled() {
+                        return Err(UpdateError::cancelled());
+                    }
+                    return Err(UpdateError::network("WinHttpReadData failed"));
+                }
+                if read == 0 {
+                    break;
+                }
+                let n = read as usize;
+                let next = total_read
+                    .checked_add(n)
+                    .ok_or_else(|| UpdateError::http_status("response size overflow"))?;
+                if let Some(limit) = max_bytes
+                    && next > limit
+                {
+                    return Err(UpdateError::http_status(format!(
+                        "response exceeds limit ({limit} bytes)"
+                    )));
+                }
+                on_chunk(&buf[..n])?;
+                total_read = next;
+            }
+            return Ok(FetchOutcome::Done { etag });
         }
-        Ok(())
+        Err(UpdateError::http_status(format!(
+            "too many redirects (limit {MAX_REDIRECTS})"
+        )))
     }
 
-    pub fn get_bytes(url: &str, allow_localhost: bool) -> Result<Vec<u8>, String> {
+    pub fn get_conditional(
+        url: &str,
+        max_bytes: usize,
+        extra_headers: &[String],
+        allow_localhost: bool,
+        cancel: &CancelToken,
+    ) -> Result<ConditionalResponse, UpdateError> {
         let mut out = Vec::new();
-        fetch_into(
+        match fetch_into(
             url,
+            Some(max_bytes),
             allow_localhost,
             30_000,
-            Some("Accept: application/vnd.github+json\r\n"),
+            extra_headers,
+            cancel,
             |_| {},
             |chunk| {
                 out.extend_from_slice(chunk);
                 Ok(())
             },
-        )?;
-        Ok(out)
+        )? {
+            FetchOutcome::NotModified => Ok(ConditionalResponse::NotModified),
+            FetchOutcome::Done { etag } => Ok(ConditionalResponse::Body { bytes: out, etag }),
+        }
     }
 
-    pub fn download_file(
+    pub fn get_bytes(
         url: &str,
-        dest: &Path,
+        max_bytes: usize,
+        accept: Option<&str>,
+        allow_localhost: bool,
+        cancel: &CancelToken,
+    ) -> Result<Vec<u8>, UpdateError> {
+        let headers: Vec<String> = accept.into_iter().map(str::to_owned).collect();
+        match get_conditional(url, max_bytes, &headers, allow_localhost, cancel)? {
+            ConditionalResponse::Body { bytes, .. } => Ok(bytes),
+            ConditionalResponse::NotModified => {
+                Err(UpdateError::http_status("unexpected HTTP 304"))
+            }
+        }
+    }
+
+    pub fn download_into_file(
+        url: &str,
+        file: &mut File,
+        dest_label: &Path,
         expected_size: u64,
         allow_localhost: bool,
+        cancel: &CancelToken,
         mut on_progress: impl FnMut(Option<u8>),
-    ) -> Result<(), String> {
-        let mut file = File::create(dest).map_err(|e| format!("{}: {e}", dest.display()))?;
+    ) -> Result<(), UpdateError> {
+        file.seek(SeekFrom::Start(0))
+            .and_then(|_| file.set_len(0))
+            .map_err(|e| UpdateError::disk(format!("{}: {e}", dest_label.display())))?;
         let total = std::cell::Cell::new(expected_size);
         let mut done: u64 = 0;
         let mut last_pct = None;
+        let limit = if expected_size > 0 {
+            (expected_size as usize).min(MAX_ASSET_BYTES)
+        } else {
+            MAX_ASSET_BYTES
+        };
         fetch_into(
             url,
+            Some(limit),
             allow_localhost,
-            600_000,
-            None,
+            30_000,
+            &[],
+            cancel,
             |cl| {
                 if total.get() == 0 && cl > 0 {
                     total.set(cl);
@@ -1151,11 +2395,11 @@ mod win_http {
             },
             |chunk| {
                 file.write_all(chunk)
-                    .map_err(|e| format!("{}: {e}", dest.display()))?;
+                    .map_err(|e| UpdateError::disk(format!("{}: {e}", dest_label.display())))?;
                 done += chunk.len() as u64;
                 let total = total.get();
-                if total > 0 {
-                    let pct = ((done.min(total) * 100) / total) as u8;
+                if let Some(pct) = (done.min(total) * 100).checked_div(total) {
+                    let pct = pct as u8;
                     if Some(pct) != last_pct {
                         last_pct = Some(pct);
                         on_progress(Some(pct));
@@ -1164,62 +2408,405 @@ mod win_http {
                 Ok(())
             },
         )?;
-        file.flush().map_err(|e| format!("{}: {e}", dest.display()))?;
+        file.sync_all()
+            .map_err(|e| UpdateError::disk(format!("{}: {e}", dest_label.display())))?;
         on_progress(Some(100));
         Ok(())
     }
 }
 
 #[cfg(windows)]
-fn http_get_bytes(url: &str, allow_localhost: bool) -> Result<Vec<u8>, String> {
-    win_http::get_bytes(url, allow_localhost)
+fn http_get_conditional(
+    url: &str,
+    max_bytes: usize,
+    extra_headers: &[String],
+    allow_localhost: bool,
+    cancel: &CancelToken,
+) -> Result<ConditionalResponse, UpdateError> {
+    win_http::get_conditional(url, max_bytes, extra_headers, allow_localhost, cancel)
 }
 
 #[cfg(windows)]
-fn http_download_file(
+fn http_get_bytes(
     url: &str,
-    dest: &Path,
+    max_bytes: usize,
+    accept: Option<&str>,
+    allow_localhost: bool,
+    cancel: &CancelToken,
+) -> Result<Vec<u8>, UpdateError> {
+    win_http::get_bytes(url, max_bytes, accept, allow_localhost, cancel)
+}
+
+#[cfg(windows)]
+fn http_download_into_file(
+    url: &str,
+    file: &mut File,
+    dest_label: &Path,
     expected_size: u64,
     allow_localhost: bool,
+    cancel: &CancelToken,
     on_progress: impl FnMut(Option<u8>),
-) -> Result<(), String> {
-    win_http::download_file(url, dest, expected_size, allow_localhost, on_progress)
+) -> Result<(), UpdateError> {
+    win_http::download_into_file(
+        url,
+        file,
+        dest_label,
+        expected_size,
+        allow_localhost,
+        cancel,
+        on_progress,
+    )
 }
 
 // ---------------------------------------------------------------------------
-// Release checking & atomic application
+// Release checking, stale temp cleanup & atomic application
 // ---------------------------------------------------------------------------
 
-pub fn check_latest(current: &str) -> Result<Option<Release>, String> {
+enum CheckOutcome {
+    NotModified,
+    UpToDate { etag: Option<String> },
+    Available(Release),
+}
+
+fn check_latest_inner(
+    current: &str,
+    if_none_match: Option<&str>,
+    cancel: &CancelToken,
+) -> Result<CheckOutcome, UpdateError> {
     let (url, allow_localhost) = api_endpoint();
-    let bytes = http_get_bytes(&url, allow_localhost)?;
-    let text = String::from_utf8(bytes).map_err(|_| "release json is not UTF-8".to_owned())?;
-    let release = parse_release_json_with(&text, platform_asset_name(), allow_localhost)?;
-    Ok(is_newer(current, &release.version).then_some(release))
+    let mut headers = vec!["Accept: application/vnd.github+json".to_owned()];
+    if let Some(etag) = if_none_match.and_then(sanitize_etag) {
+        headers.push(format!("If-None-Match: {etag}"));
+    }
+    let (bytes, etag) = match http_get_conditional(
+        &url,
+        MAX_RELEASE_JSON_BYTES,
+        &headers,
+        allow_localhost,
+        cancel,
+    )? {
+        ConditionalResponse::NotModified => return Ok(CheckOutcome::NotModified),
+        ConditionalResponse::Body { bytes, etag } => (bytes, etag),
+    };
+    let text = String::from_utf8(bytes)
+        .map_err(|_| UpdateError::unsupported("release json is not UTF-8"))?;
+    let release = parse_release_json_with(&text, platform_asset_name(), allow_localhost)
+        .map_err(UpdateError::unsupported)?;
+    if is_newer(current, &release.version) {
+        Ok(CheckOutcome::Available(release))
+    } else {
+        Ok(CheckOutcome::UpToDate { etag })
+    }
+}
+
+pub fn check_latest(current: &str) -> Result<Option<Release>, String> {
+    let cancel = CancelToken::default();
+    match check_latest_inner(current, None, &cancel) {
+        Ok(CheckOutcome::Available(r)) => Ok(Some(r)),
+        Ok(CheckOutcome::UpToDate { .. } | CheckOutcome::NotModified) => Ok(None),
+        Err(e) => Err(e.detail),
+    }
+}
+
+/// Normalizes a Windows or Unix directory path string for case-insensitive comparison.
+fn normalize_install_dir(raw: &str) -> String {
+    let trimmed = raw
+        .trim()
+        .trim_matches('"')
+        .strip_prefix(r"\\?\")
+        .unwrap_or(raw.trim().trim_matches('"'));
+    trimmed
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
+}
+
+/// Returns `true` when `exe_path` resides inside the Inno Setup `InstallLocation` directory
+/// (`{app}\rpv.exe` or `{app}\bin\rpv.exe`, as installed by `packaging/windows/rpv.iss`).
+pub fn install_location_matches(reg_location: &str, exe_path: &Path) -> bool {
+    let reg = normalize_install_dir(reg_location);
+    let exe_norm = normalize_install_dir(&exe_path.to_string_lossy());
+    let Some((exe_dir, _)) = exe_norm.rsplit_once('\\') else {
+        return false;
+    };
+    !reg.is_empty() && (exe_dir == reg || exe_dir == format!("{reg}\\bin"))
+}
+
+#[cfg(windows)]
+pub fn is_inno_install() -> bool {
+    use std::ffi::c_void;
+    use std::ptr::null_mut;
+
+    const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as i32 as isize;
+    const HKEY_LOCAL_MACHINE: isize = 0x8000_0002u32 as i32 as isize;
+    const RRF_RT_REG_SZ: u32 = 0x0000_0002;
+    const SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{6B0F2D4E-9A57-4C1B-8E3A-52D7C1A0F7E1}_is1";
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegGetValueW(
+            hkey: isize,
+            sub_key: *const u16,
+            value: *const u16,
+            flags: u32,
+            pdw_type: *mut u32,
+            pv_data: *mut c_void,
+            pcb_data: *mut u32,
+        ) -> i32;
+    }
+
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(Some(0)).collect() };
+    let subkey_w = wide(SUBKEY);
+
+    for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+        for value_name in ["InstallLocation", "Inno Setup: App Path"] {
+            let val_w = wide(value_name);
+            let mut buf = vec![0u16; 1024];
+            let mut bytes = (buf.len() * 2) as u32;
+            let status = unsafe {
+                RegGetValueW(
+                    root,
+                    subkey_w.as_ptr(),
+                    val_w.as_ptr(),
+                    RRF_RT_REG_SZ,
+                    null_mut(),
+                    buf.as_mut_ptr().cast(),
+                    &raw mut bytes,
+                )
+            };
+            if status == 0 && bytes >= 2 {
+                let units = ((bytes as usize) / 2).min(buf.len());
+                let text = String::from_utf16_lossy(&buf[..units]);
+                let clean = text.trim_end_matches('\0');
+                if install_location_matches(clean, &exe) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn parse_stale_update_dir(name: &str) -> Option<u32> {
+    let rest = name.strip_prefix("rpv-update-")?;
+    let mut parts = rest.split('-');
+    let pid_str = parts.next()?;
+    let stamp_str = parts.next()?;
+    let seq_ok = match parts.next() {
+        None => true,
+        Some(seq) => {
+            !seq.is_empty() && seq.bytes().all(|b| b.is_ascii_digit()) && parts.next().is_none()
+        }
+    };
+    if !seq_ok
+        || pid_str.is_empty()
+        || !pid_str.bytes().all(|b| b.is_ascii_digit())
+        || stamp_str.is_empty()
+        || !stamp_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    pid_str.parse().ok()
+}
+
+fn parse_stale_part_file(name: &str) -> Option<u32> {
+    let rest = name.strip_prefix(".rpv-update-")?.strip_suffix(".part")?;
+    let mut parts = rest.split('-');
+    let pid_str = parts.next()?;
+    if pid_str.is_empty() || !pid_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    for extra in parts {
+        if extra.is_empty() || !extra.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+    }
+    pid_str.parse().ok()
+}
+
+fn cleanup_stale_temp_in_with(dir: &Path, my_pid: u32, clean_dirs: bool, min_age: Duration) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !min_age.is_zero() {
+            let old_enough = meta
+                .modified()
+                .ok()
+                .and_then(|m| now.duration_since(m).ok())
+                .is_some_and(|age| age >= min_age);
+            if !old_enough {
+                continue;
+            }
+        }
+        if clean_dirs
+            && meta.is_dir()
+            && let Some(pid) = parse_stale_update_dir(name_str)
+            && pid != my_pid
+        {
+            let _ = fs::remove_dir_all(&path);
+        } else if meta.is_file()
+            && let Some(pid) = parse_stale_part_file(name_str)
+            && pid != my_pid
+        {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+/// Removes stale `rpv-update-<other_pid>-<stamp>` temp directories and stale
+/// `.rpv-update-<other_pid>*.part` files left over by previous updates.
+pub fn cleanup_stale_temp_in(dir: &Path, my_pid: u32) {
+    cleanup_stale_temp_in_with(dir, my_pid, true, Duration::ZERO);
+}
+
+/// Best-effort startup cleanup for stale update temp folders and partial AppImage downloads.
+pub fn cleanup_stale_temp() {
+    const STALE_AGE: Duration = Duration::from_secs(3600);
+    let pid = std::process::id();
+    cleanup_stale_temp_in_with(&std::env::temp_dir(), pid, true, STALE_AGE);
+    #[cfg(not(windows))]
+    if let Some(appimage) = writable_appimage_path()
+        && let Some(parent) = appimage.parent()
+    {
+        // Never remove directories inside the AppImage parent folder (e.g. `~/Downloads`).
+        cleanup_stale_temp_in_with(parent, pid, false, STALE_AGE);
+    }
 }
 
 #[cfg(not(windows))]
-fn open_browser(url: &str) -> Result<(), String> {
-    validate_url(url, api_url_override().is_some())?;
+fn open_browser(url: &str) -> Result<(), UpdateError> {
+    validate_url(url, api_url_override().is_some()).map_err(UpdateError::signature)?;
     Command::new("xdg-open")
         .arg(url)
+        .env_remove("APPDIR")
+        .env_remove("APPIMAGE")
+        .env_remove("ARGV0")
+        .env_remove("OWD")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .map(|_| ())
-        .map_err(|e| format!("xdg-open: {e}"))
+        .map_err(|e| UpdateError::disk(format!("xdg-open: {e}")))
+}
+
+#[cfg(windows)]
+fn open_browser(url: &str) -> Result<(), UpdateError> {
+    use std::ffi::c_void;
+    use std::ptr::{null, null_mut};
+
+    const SW_SHOWNORMAL: i32 = 1;
+    const COINIT_APARTMENTTHREADED: u32 = 0x2;
+    const COINIT_DISABLE_OLE1DDE: u32 = 0x4;
+
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoInitializeEx(pv_reserved: *mut c_void, dw_coinit: u32) -> i32;
+        fn CoUninitialize();
+    }
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut c_void,
+            operation: *const u16,
+            file: *const u16,
+            parameters: *const u16,
+            directory: *const u16,
+            show_cmd: i32,
+        ) -> isize;
+    }
+
+    struct ComStaGuard(bool);
+    impl Drop for ComStaGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    validate_url(url, api_url_override().is_some()).map_err(UpdateError::signature)?;
+    let _com = ComStaGuard(unsafe {
+        CoInitializeEx(
+            null_mut(),
+            COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE,
+        ) >= 0
+    });
+    let op: Vec<u16> = "open".encode_utf16().chain(Some(0)).collect();
+    let target: Vec<u16> = url.encode_utf16().chain(Some(0)).collect();
+    let rc = unsafe {
+        ShellExecuteW(
+            null_mut(),
+            op.as_ptr(),
+            target.as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if rc <= 32 {
+        return Err(UpdateError::disk(format!("ShellExecuteW failed ({rc})")));
+    }
+    Ok(())
+}
+
+/// Spawns the newly replaced AppImage after the caller has persisted playback position.
+#[cfg(not(windows))]
+pub fn relaunch_appimage(path: &Path) -> Result<(), String> {
+    Command::new(path)
+        .env_remove("APPDIR")
+        .env_remove("APPIMAGE")
+        .env_remove("ARGV0")
+        .env_remove("OWD")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("relaunch: {e}"))
+}
+
+#[cfg(windows)]
+pub fn relaunch_appimage(_path: &Path) -> Result<(), String> {
+    Ok(())
 }
 
 #[cfg(not(windows))]
 fn writable_appimage_path() -> Option<PathBuf> {
-    let raw = std::env::var_os("APPIMAGE")?;
+    let raw = std::env::var_os("APPIMAGE").filter(|v| !v.is_empty())?;
     let path = PathBuf::from(raw);
-    if !path.is_file() {
+    if !path.is_absolute() || !path.is_file() {
+        return None;
+    }
+    // Verify the running binary actually lives inside the mounted APPDIR so an inherited
+    // or spoofed APPIMAGE variable cannot redirect self-update writes elsewhere.
+    let appdir = std::env::var_os("APPDIR").filter(|v| !v.is_empty())?;
+    let exe = fs::canonicalize(std::env::current_exe().ok()?).ok()?;
+    let appdir_canon = fs::canonicalize(appdir).ok()?;
+    if !exe.starts_with(&appdir_canon) {
         return None;
     }
     let parent = path.parent()?;
-    let probe = parent.join(format!(".rpv-write-probe-{}", std::process::id()));
+    static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
+    let probe = parent.join(format!(
+        ".rpv-write-probe-{}-{}",
+        std::process::id(),
+        PROBE_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
     let ok = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1229,11 +2816,12 @@ fn writable_appimage_path() -> Option<PathBuf> {
     ok.then_some(path)
 }
 
-pub fn download_and_apply(
+fn download_and_apply_inner(
     release: &Release,
+    cancel: &CancelToken,
     mut on_progress: impl FnMut(Option<u8>),
     on_installing: impl FnOnce(),
-) -> Result<ApplyOutcome, String> {
+) -> Result<ApplyOutcome, UpdateError> {
     let allow_localhost = api_url_override().is_some();
 
     #[cfg(not(windows))]
@@ -1245,49 +2833,103 @@ pub fn download_and_apply(
         }
     };
 
+    #[cfg(windows)]
+    if !is_inno_install() {
+        open_browser(&release.html_url)?;
+        return Ok(ApplyOutcome::OpenedBrowser);
+    }
+
     let checksums_url = release
         .checksums_url
         .as_deref()
-        .ok_or_else(|| "release missing SHA256SUMS.txt".to_owned())?;
-    let sums_bytes = http_get_bytes(checksums_url, allow_localhost)?;
-    let sums_text = String::from_utf8(sums_bytes).map_err(|_| "SHA256SUMS is not UTF-8".to_owned())?;
-    let expected_sha = parse_sha256sums(&sums_text, &release.asset_name)
-        .ok_or_else(|| format!("SHA256SUMS missing entry for {}", release.asset_name))?;
+        .ok_or_else(|| UpdateError::checksum("release missing SHA256SUMS.txt"))?;
+    let checksums_sig_url = release
+        .checksums_sig_url
+        .as_deref()
+        .ok_or_else(|| UpdateError::signature("release missing SHA256SUMS.txt.sig"))?;
+    let pubkey = signing_pubkey().map_err(UpdateError::signature)?;
+    let sums_bytes = http_get_bytes(
+        checksums_url,
+        MAX_CHECKSUMS_BYTES,
+        None,
+        allow_localhost,
+        cancel,
+    )?;
+    let sig_bytes = http_get_bytes(
+        checksums_sig_url,
+        MAX_SIGNATURE_BYTES,
+        None,
+        allow_localhost,
+        cancel,
+    )?;
+    let sums_text = verify_signed_checksums(&pubkey, &sums_bytes, &sig_bytes)
+        .map_err(UpdateError::signature)?;
+    if let Some(signed_ver) = parse_signed_checksums_version(&sums_text)
+        && strip_v(&signed_ver) != strip_v(&release.version)
+    {
+        return Err(UpdateError::signature(format!(
+            "SHA256SUMS version {signed_ver} does not match release {}",
+            release.version
+        )));
+    }
+    let expected_sha = parse_sha256sums(&sums_text, &release.asset_name).ok_or_else(|| {
+        UpdateError::checksum(format!(
+            "SHA256SUMS missing entry for {}",
+            release.asset_name
+        ))
+    })?;
+
+    static APPLY_SEQ: AtomicU64 = AtomicU64::new(0);
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let seq = APPLY_SEQ.fetch_add(1, Ordering::Relaxed);
 
     #[cfg(not(windows))]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         let parent = target
             .parent()
-            .ok_or_else(|| "AppImage missing parent directory".to_owned())?;
-        let part = parent.join(format!(".rpv-update-{}.part", std::process::id()));
-        let result = (|| -> Result<ApplyOutcome, String> {
-            http_download_file(
+            .ok_or_else(|| UpdateError::disk("AppImage missing parent directory"))?;
+        let part = parent.join(format!(
+            ".rpv-update-{}-{stamp}-{seq}.part",
+            std::process::id()
+        ));
+        let result = (|| -> Result<ApplyOutcome, UpdateError> {
+            let mut file = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&part)
+                .map_err(|e| UpdateError::disk(format!("{}: {e}", part.display())))?;
+            http_download_into_file(
                 &release.asset_url,
+                &mut file,
                 &part,
                 release.asset_size,
                 allow_localhost,
+                cancel,
                 &mut on_progress,
             )?;
-            let got_sha = sha256_file(&part)?;
+            file.seek(SeekFrom::Start(0))
+                .map_err(|e| UpdateError::disk(format!("{}: {e}", part.display())))?;
+            let got_sha = sha256_reader(&mut file).map_err(UpdateError::disk)?;
             if got_sha != expected_sha {
-                return Err(format!("checksum mismatch for {}", release.asset_name));
+                return Err(UpdateError::checksum(format!(
+                    "checksum mismatch for {}",
+                    release.asset_name
+                )));
             }
-            fs::set_permissions(&part, fs::Permissions::from_mode(0o755))
-                .map_err(|e| format!("chmod: {e}"))?;
+            file.set_permissions(fs::Permissions::from_mode(0o755))
+                .map_err(|e| UpdateError::disk(format!("chmod: {e}")))?;
+            file.sync_all()
+                .map_err(|e| UpdateError::disk(format!("sync: {e}")))?;
+            drop(file);
             on_installing();
-            fs::rename(&part, &target).map_err(|e| format!("replace AppImage: {e}"))?;
-            Command::new(&target)
-                .env_remove("APPDIR")
-                .env_remove("APPIMAGE")
-                .env_remove("ARGV0")
-                .env_remove("OWD")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .map_err(|e| format!("relaunch: {e}"))?;
-            Ok(ApplyOutcome::Relaunched)
+            fs::rename(&part, &target)
+                .map_err(|e| UpdateError::disk(format!("replace AppImage: {e}")))?;
+            Ok(ApplyOutcome::ReadyToRelaunch(target))
         })();
         if result.is_err() {
             let _ = fs::remove_file(&part);
@@ -1297,24 +2939,38 @@ pub fn download_and_apply(
 
     #[cfg(windows)]
     {
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let dir = std::env::temp_dir().join(format!("rpv-update-{}-{stamp}", std::process::id()));
-        fs::create_dir(&dir).map_err(|e| format!("temp dir: {e}"))?;
+        let dir =
+            std::env::temp_dir().join(format!("rpv-update-{}-{stamp}-{seq}", std::process::id()));
+        fs::create_dir(&dir).map_err(|e| UpdateError::disk(format!("temp dir: {e}")))?;
         let setup = dir.join("rpv-setup.exe");
-        let result = (|| -> Result<ApplyOutcome, String> {
-            http_download_file(
+        let result = (|| -> Result<ApplyOutcome, UpdateError> {
+            let mut file = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&setup)
+                .map_err(|e| UpdateError::disk(format!("{}: {e}", setup.display())))?;
+            http_download_into_file(
                 &release.asset_url,
+                &mut file,
                 &setup,
                 release.asset_size,
                 allow_localhost,
+                cancel,
                 &mut on_progress,
             )?;
-            let got_sha = sha256_file(&setup)?;
+            file.seek(SeekFrom::Start(0))
+                .map_err(|e| UpdateError::disk(format!("{}: {e}", setup.display())))?;
+            let got_sha = sha256_reader(&mut file).map_err(UpdateError::disk)?;
             if got_sha != expected_sha {
-                return Err(format!("checksum mismatch for {}", release.asset_name));
+                return Err(UpdateError::checksum(format!(
+                    "checksum mismatch for {}",
+                    release.asset_name
+                )));
             }
+            file.sync_all()
+                .map_err(|e| UpdateError::disk(format!("sync: {e}")))?;
+            drop(file);
             on_installing();
             Command::new(&setup)
                 .args(["--update", "--wait-pid", &std::process::id().to_string()])
@@ -1322,7 +2978,7 @@ pub fn download_and_apply(
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn()
-                .map_err(|e| format!("launch setup: {e}"))?;
+                .map_err(|e| UpdateError::disk(format!("launch setup: {e}")))?;
             Ok(ApplyOutcome::Relaunched)
         })();
         if result.is_err() {
@@ -1330,6 +2986,15 @@ pub fn download_and_apply(
         }
         result
     }
+}
+
+pub fn download_and_apply(
+    release: &Release,
+    on_progress: impl FnMut(Option<u8>),
+    on_installing: impl FnOnce(),
+) -> Result<ApplyOutcome, String> {
+    let cancel = CancelToken::default();
+    download_and_apply_inner(release, &cancel, on_progress, on_installing).map_err(|e| e.detail)
 }
 
 // ---------------------------------------------------------------------------
@@ -1340,6 +3005,8 @@ pub struct Updater {
     status: Status,
     last_release: Option<Release>,
     in_flight: bool,
+    cancel: CancelToken,
+    worker: Option<std::thread::JoinHandle<()>>,
     tx: mpsc::Sender<Event>,
     rx: mpsc::Receiver<Event>,
 }
@@ -1350,6 +3017,12 @@ impl Default for Updater {
     }
 }
 
+impl Drop for Updater {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
 impl Updater {
     pub fn new() -> Self {
         let (tx, rx) = mpsc::channel();
@@ -1357,9 +3030,19 @@ impl Updater {
             status: Status::Idle,
             last_release: None,
             in_flight: false,
+            cancel: CancelToken::default(),
+            worker: None,
             tx,
             rx,
         }
+    }
+
+    pub fn cancel(&mut self) {
+        self.cancel.cancel();
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+        self.in_flight = false;
     }
 
     pub fn status(&self) -> &Status {
@@ -1393,28 +3076,63 @@ impl Updater {
     }
 
     fn spawn_check(&mut self, current: String, now_secs: u64, quiet_errors: bool) {
+        if let Some(prev) = self.worker.take() {
+            let _ = prev.join();
+        }
+        self.cancel = CancelToken::default();
         self.in_flight = true;
         self.status = Status::Checking;
         let tx = self.tx.clone();
-        std::thread::spawn(move || {
-            let res = check_latest(&current);
+        let cancel = self.cancel.clone();
+        self.worker = Some(std::thread::spawn(move || {
+            let state = if api_url_override().is_none() {
+                load_check_state()
+            } else {
+                CheckState::default()
+            };
+            let if_none_match = if state.up_to_date_version.as_deref() == Some(strip_v(&current)) {
+                state.etag.as_deref()
+            } else {
+                None
+            };
+            let res = check_latest_inner(&current, if_none_match, &cancel);
             if api_url_override().is_none() {
-                record_check_time(now_secs);
+                match &res {
+                    Ok(CheckOutcome::NotModified) => {
+                        save_check_state(now_secs, if_none_match, Some(&current));
+                    }
+                    Ok(CheckOutcome::UpToDate { etag }) => {
+                        save_check_state(now_secs, etag.as_deref(), Some(&current));
+                    }
+                    Ok(CheckOutcome::Available(_)) => {
+                        // Do not cache ETag as up-to-date while a newer version is pending.
+                        save_check_state(now_secs, None, None);
+                    }
+                    Err(e) if e.kind != UpdateErrorKind::Cancelled => {
+                        save_check_state(
+                            now_secs,
+                            if_none_match,
+                            state.up_to_date_version.as_deref(),
+                        );
+                    }
+                    Err(_) => {}
+                }
             }
             let next = match res {
-                Ok(Some(release)) => Status::Available(release),
-                Ok(None) => Status::UpToDate,
+                Ok(CheckOutcome::Available(release)) => Status::Available(release),
+                Ok(CheckOutcome::UpToDate { .. } | CheckOutcome::NotModified) => Status::UpToDate,
+                Err(e) if e.kind == UpdateErrorKind::Cancelled => Status::Idle,
                 Err(e) if quiet_errors => {
                     eprintln!("rpv: auto-update check: {e}");
                     Status::Idle
                 }
                 Err(e) => {
                     eprintln!("rpv: update check: {e}");
-                    Status::Failed(e)
+                    Status::Failed(e.kind)
                 }
             };
             let _ = tx.send(Event::StatusChanged(next));
-        });
+        }));
     }
 
     pub fn start_install(&mut self) {
@@ -1430,6 +3148,10 @@ impl Updater {
             }
             _ => return,
         };
+        if let Some(prev) = self.worker.take() {
+            let _ = prev.join();
+        }
+        self.cancel = CancelToken::default();
         self.in_flight = true;
         let version = release.version.clone();
         self.status = Status::Downloading {
@@ -1437,11 +3159,13 @@ impl Updater {
             percent: None,
         };
         let tx = self.tx.clone();
-        std::thread::spawn(move || {
+        let cancel = self.cancel.clone();
+        self.worker = Some(std::thread::spawn(move || {
             let tx_prog = tx.clone();
             let v_prog = version.clone();
-            let res = download_and_apply(
+            let res = download_and_apply_inner(
                 &release,
+                &cancel,
                 move |percent| {
                     let _ = tx_prog.send(Event::StatusChanged(Status::Downloading {
                         version: v_prog.clone(),
@@ -1455,18 +3179,24 @@ impl Updater {
                 },
             );
             match res {
+                Ok(ApplyOutcome::ReadyToRelaunch(path)) => {
+                    let _ = tx.send(Event::ReadyToRelaunch(path));
+                }
                 Ok(ApplyOutcome::Relaunched) => {
                     let _ = tx.send(Event::ReadyToExit);
                 }
                 Ok(ApplyOutcome::OpenedBrowser) => {
                     let _ = tx.send(Event::StatusChanged(Status::Available(release)));
                 }
+                Err(e) if e.kind == UpdateErrorKind::Cancelled => {
+                    let _ = tx.send(Event::StatusChanged(Status::Available(release)));
+                }
                 Err(e) => {
                     eprintln!("rpv: update install: {e}");
-                    let _ = tx.send(Event::StatusChanged(Status::Failed(e)));
+                    let _ = tx.send(Event::StatusChanged(Status::Failed(e.kind)));
                 }
             }
-        });
+        }));
     }
 
     /// Drains pending background events into `self.status` and returns them for the caller.
@@ -1486,7 +3216,7 @@ impl Updater {
                     }
                     self.status = next.clone();
                 }
-                Event::ReadyToExit => {
+                Event::ReadyToRelaunch(_) | Event::ReadyToExit => {
                     self.in_flight = false;
                 }
             }
@@ -1541,6 +3271,11 @@ mod tests {
                     "name": "SHA256SUMS.txt",
                     "size": 190,
                     "browser_download_url": "https://github.com/pedronalis/rpv/releases/download/v2026.12.3/SHA256SUMS.txt"
+                },
+                {
+                    "name": "SHA256SUMS.txt.sig",
+                    "size": 64,
+                    "browser_download_url": "https://github.com/pedronalis/rpv/releases/download/v2026.12.3/SHA256SUMS.txt.sig"
                 }
             ]
         }"#;
@@ -1548,6 +3283,7 @@ mod tests {
         assert_eq!(win.version, "2026.12.3");
         assert_eq!(win.asset_size, 40_156_160);
         assert!(win.checksums_url.is_some());
+        assert!(win.checksums_sig_url.is_some());
 
         let lin = parse_release_json_with(sample, "rpv-x86_64.AppImage", false).unwrap();
         assert_eq!(lin.asset_size, 33_376_760);
@@ -1563,17 +3299,268 @@ mod tests {
             "https://evil.example/rpv-setup.exe",
         );
         assert!(parse_release_json_with(&untrusted, "rpv-setup.exe", false).is_err());
+
+        let untrusted_sig = sample.replace(
+            "https://github.com/pedronalis/rpv/releases/download/v2026.12.3/SHA256SUMS.txt.sig",
+            "https://evil.example/SHA256SUMS.txt.sig",
+        );
+        assert!(parse_release_json_with(&untrusted_sig, "rpv-setup.exe", false).is_err());
+    }
+
+    #[test]
+    fn redirect_resolution_handles_relative_and_rejects_bad_schemes() {
+        assert_eq!(
+            resolve_redirect_url("https://github.com/a/b", "/c/d").unwrap(),
+            "https://github.com/c/d"
+        );
+        assert_eq!(
+            resolve_redirect_url(
+                "https://github.com/a/b",
+                "//objects.githubusercontent.com/x"
+            )
+            .unwrap(),
+            "https://objects.githubusercontent.com/x"
+        );
+        assert_eq!(
+            resolve_redirect_url("https://github.com/a/b", "https://evil.example/x").unwrap(),
+            "https://evil.example/x"
+        );
+        assert!(resolve_redirect_url("https://github.com/a/b", "file:///etc/passwd").is_err());
+        assert!(resolve_redirect_url("https://github.com/a/b", "relative/no-slash").is_err());
+        assert!(resolve_redirect_url("https://github.com/a/b", "").is_err());
+    }
+
+    #[test]
+    fn signed_checksums_verification_accepts_valid_and_rejects_tampered() {
+        let dir = std::env::temp_dir().join(format!("rpv-sig-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let pem = dir.join("release.pem");
+        let sums_path = dir.join("SHA256SUMS.txt");
+        let sig_path = dir.join("SHA256SUMS.txt.sig");
+
+        let sums = b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  rpv-x86_64.AppImage\n";
+        fs::write(&sums_path, sums).unwrap();
+
+        if Command::new("openssl").arg("version").output().is_ok() {
+            assert!(
+                Command::new("openssl")
+                    .args(["genpkey", "-algorithm", "ED25519", "-out"])
+                    .arg(&pem)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
+            let pub_der = Command::new("openssl")
+                .args(["pkey", "-in"])
+                .arg(&pem)
+                .args(["-pubout", "-outform", "DER"])
+                .output()
+                .unwrap();
+            assert_eq!(pub_der.stdout.len(), 44);
+            let pubkey: [u8; 32] = pub_der.stdout[12..44].try_into().unwrap();
+            assert!(
+                Command::new("openssl")
+                    .args(["pkeyutl", "-sign", "-inkey"])
+                    .arg(&pem)
+                    .args(["-rawin", "-in"])
+                    .arg(&sums_path)
+                    .args(["-out"])
+                    .arg(&sig_path)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
+            let sig = fs::read(&sig_path).unwrap();
+            let verified = verify_signed_checksums(&pubkey, sums, &sig).unwrap();
+            assert_eq!(
+                parse_sha256sums(&verified, "rpv-x86_64.AppImage").as_deref(),
+                Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+            );
+            // Tampered sums must fail before hash parsing.
+            let mut tampered = sums.to_vec();
+            tampered[0] = b'b';
+            assert!(verify_signed_checksums(&pubkey, &tampered, &sig).is_err());
+            // Tampered signature must fail.
+            let mut bad_sig = sig.clone();
+            bad_sig[0] ^= 0x01;
+            assert!(verify_signed_checksums(&pubkey, sums, &bad_sig).is_err());
+            // Wrong length signature must fail.
+            assert!(verify_signed_checksums(&pubkey, sums, &sig[..63]).is_err());
+            // Wrong pubkey (pinned key vs random test key) must fail.
+            assert!(verify_signed_checksums(&RELEASE_SIGNING_PUBKEY, sums, &sig).is_err());
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn http_transport_enforces_redirect_allowlist_hop_limit_and_max_bytes() {
+        use std::io::{BufRead, BufReader, Write as IoWrite};
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+
+        let handle = std::thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            while !stop_srv.load(Ordering::Relaxed) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).is_err() {
+                    continue;
+                }
+                loop {
+                    let mut hdr = String::new();
+                    if reader.read_line(&mut hdr).is_err() || hdr.trim().is_empty() {
+                        break;
+                    }
+                }
+                let path = req_line.split_whitespace().nth(1).unwrap_or("/");
+                let resp: Vec<u8> = match path {
+                    "/ok" => b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec(),
+                    "/redir-evil" => b"HTTP/1.1 302 Found\r\nLocation: https://evil.example/pwn\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+                    "/redir-http-evil" => b"HTTP/1.1 302 Found\r\nLocation: http://evil.example/pwn\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+                    "/hop/5" => b"HTTP/1.1 302 Found\r\nLocation: /hop/4\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+                    "/hop/4" => b"HTTP/1.1 302 Found\r\nLocation: /hop/3\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+                    "/hop/3" => b"HTTP/1.1 302 Found\r\nLocation: /hop/2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+                    "/hop/2" => b"HTTP/1.1 302 Found\r\nLocation: /hop/1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+                    "/hop/1" => b"HTTP/1.1 302 Found\r\nLocation: /ok\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+                    "/hop/6" => b"HTTP/1.1 302 Found\r\nLocation: /hop/5\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+                    "/big-cl" => {
+                        let body = vec![b'A'; 4096];
+                        let mut r = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        )
+                        .into_bytes();
+                        r.extend_from_slice(&body);
+                        r
+                    }
+                    "/big-stream" => {
+                        let body = vec![b'B'; 4096];
+                        let mut r = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_vec();
+                        r.extend_from_slice(&body);
+                        r
+                    }
+                    _ => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+                };
+                let _ = stream.write_all(&resp);
+                let _ = stream.flush();
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let backends = [false, true]; // false = curl (default), true = wget fallback
+        for prefer_wget in backends {
+            if prefer_wget && Command::new("wget").arg("--version").output().is_err() {
+                continue;
+            }
+            if !prefer_wget && Command::new("curl").arg("--version").output().is_err() {
+                continue;
+            }
+            let fetch = |path: &str, max_bytes: usize| -> Result<Vec<u8>, String> {
+                let mut out = Vec::new();
+                let cancel = CancelToken::default();
+                http_fetch_unix(
+                    &format!("{base}{path}"),
+                    Some(max_bytes),
+                    "10",
+                    &[],
+                    true,
+                    prefer_wget,
+                    &cancel,
+                    |ev| {
+                        match ev {
+                            HttpEvent::Start(_) => out.clear(),
+                            HttpEvent::Chunk(chunk) => out.extend_from_slice(chunk),
+                        }
+                        Ok(())
+                    },
+                )
+                .map_err(|e| e.detail)?;
+                Ok(out)
+            };
+
+            // 5 hops is within MAX_REDIRECTS=5.
+            assert_eq!(fetch("/hop/5", 1024).unwrap(), b"ok");
+            // 6 hops exceeds MAX_REDIRECTS=5.
+            let err_hops = fetch("/hop/6", 1024).unwrap_err();
+            assert!(
+                err_hops.contains("too many redirects"),
+                "backend wget={prefer_wget}: {err_hops}"
+            );
+            // Redirect to untrusted HTTPS host must be blocked.
+            let err_evil = fetch("/redir-evil", 1024).unwrap_err();
+            assert!(
+                err_evil.contains("untrusted"),
+                "backend wget={prefer_wget}: {err_evil}"
+            );
+            // Redirect to untrusted HTTP host must be blocked.
+            let err_http = fetch("/redir-http-evil", 1024).unwrap_err();
+            assert!(
+                err_http.contains("localhost"),
+                "backend wget={prefer_wget}: {err_http}"
+            );
+            // Body exceeding max_bytes (both with and without Content-Length) must be rejected.
+            let err_cl = fetch("/big-cl", 512).unwrap_err();
+            assert!(
+                err_cl.contains("exceeds limit"),
+                "backend wget={prefer_wget}: {err_cl}"
+            );
+            let err_stream = fetch("/big-stream", 512).unwrap_err();
+            assert!(
+                err_stream.contains("exceeds limit"),
+                "backend wget={prefer_wget}: {err_stream}"
+            );
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = handle.join();
     }
 
     #[test]
     fn url_validation_blocks_spoofing_and_untrusted_hosts() {
-        assert!(validate_url("https://api.github.com/repos/pedronalis/rpv/releases/latest", false).is_ok());
-        assert!(validate_url("https://objects.githubusercontent.com/github-production-release-asset/1", false).is_ok());
+        assert!(
+            validate_url(
+                "https://api.github.com/repos/pedronalis/rpv/releases/latest",
+                false
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_url(
+                "https://objects.githubusercontent.com/github-production-release-asset/1",
+                false
+            )
+            .is_ok()
+        );
         assert!(validate_url("https://github.com@evil.com/a", false).is_err());
+        assert!(validate_url("https://evil.com\\.github.com/a", false).is_err());
+        assert!(validate_url("https://[github.com].evil.com/a", false).is_err());
+        assert!(validate_url("https://github.com:8443/pedronalis/rpv", false).is_err());
+        assert!(validate_url("https://github.com:443/pedronalis/rpv", false).is_ok());
+        assert!(validate_url("https://g\u{00ed}thub.com/pedronalis/rpv", false).is_err());
         assert!(validate_url("http://github.com/pedronalis/rpv", false).is_err());
         assert!(validate_url("http://127.0.0.1:8080/latest", false).is_err());
         assert!(validate_url("http://127.0.0.1:8080/latest", true).is_ok());
         assert!(validate_url("http://evil.com/latest", true).is_err());
+        assert_eq!(
+            parse_signed_checksums_version("# rpv-version: v2026.12.9\nabc  rpv\n").as_deref(),
+            Some("2026.12.9")
+        );
+        assert_eq!(parse_signed_checksums_version("abc  rpv\n"), None);
     }
 
     #[test]
@@ -1602,5 +3589,293 @@ mod tests {
         fs::write(&file, &corrupted).unwrap();
         assert_ne!(sha256_file(&file).unwrap(), digest);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn json_parser_validates_surrogates_and_runs_linearly_on_large_strings() {
+        // Valid surrogate pair -> 😀 (U+1F600).
+        let ok = JsonParser::new(r#"{"s":"\uD83D\uDE00"}"#)
+            .parse_value(0)
+            .unwrap();
+        assert_eq!(ok.get("s").and_then(Json::as_str), Some("😀"));
+
+        // High surrogate followed by non-low escape must error (never underflow).
+        assert!(
+            JsonParser::new(r#"{"s":"\uD83D\u0041"}"#)
+                .parse_value(0)
+                .is_err()
+        );
+        // High surrogate without following \u escape must error.
+        assert!(
+            JsonParser::new(r#"{"s":"\uD83Dabc"}"#)
+                .parse_value(0)
+                .is_err()
+        );
+        // Lone low surrogate must error.
+        assert!(JsonParser::new(r#"{"s":"\uDC00"}"#).parse_value(0).is_err());
+        // Unescaped control character must error.
+        assert!(JsonParser::new("{\"s\":\"a\nb\"}").parse_value(0).is_err());
+
+        // Large 512 KiB string parses linearly well under 250 ms even in debug builds.
+        let big_payload = "é".repeat(256 * 1024);
+        let big_json = format!(r#"{{"body":"{big_payload}"}}"#);
+        let t0 = std::time::Instant::now();
+        let parsed = JsonParser::new(&big_json).parse_value(0).unwrap();
+        assert_eq!(
+            parsed.get("body").and_then(Json::as_str),
+            Some(big_payload.as_str())
+        );
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "linear JSON string parse took {:?}",
+            t0.elapsed()
+        );
+    }
+
+    #[test]
+    fn clock_rollback_and_etag_state_roundtrip() {
+        let interval = CHECK_INTERVAL.as_secs();
+        assert!(!check_due(100_000, 100_000 + interval - 1));
+        assert!(check_due(100_000, 100_000 + interval));
+        // Clock jumped backward -> due immediately instead of stalling forever.
+        assert!(check_due(200_000, 100_000));
+
+        // Legacy 1-line timestamp file still parses cleanly.
+        let legacy = parse_check_state("1700000000\n");
+        assert_eq!(legacy.last_secs, Some(1_700_000_000));
+        assert_eq!(legacy.etag, None);
+
+        // Full ETag + version state round-trips.
+        let formatted = format_check_state(1_700_000_000, Some("W/\"abc123\""), Some("v2026.12.3"));
+        let parsed = parse_check_state(&formatted);
+        assert_eq!(parsed.last_secs, Some(1_700_000_000));
+        assert_eq!(parsed.etag.as_deref(), Some("W/\"abc123\""));
+        assert_eq!(parsed.up_to_date_version.as_deref(), Some("2026.12.3"));
+    }
+
+    #[test]
+    fn install_location_matching_and_stale_temp_cleanup() {
+        // Inno Setup installs to `{app}\bin\rpv.exe` while `InstallLocation` stores `{app}`.
+        assert!(install_location_matches(
+            r"C:\Users\Pedro\AppData\Local\Programs\rpv\",
+            Path::new(r"\\?\c:\users\pedro\appdata\local\programs\rpv\bin\rpv.exe")
+        ));
+        assert!(install_location_matches(
+            r"C:\Users\Pedro\AppData\Local\Programs\rpv\",
+            Path::new(r"\\?\c:\users\pedro\appdata\local\programs\rpv\rpv.exe")
+        ));
+        assert!(!install_location_matches(
+            r"C:\Users\Pedro\AppData\Local\Programs\rpv",
+            Path::new(r"D:\Downloads\rpv-portable\bin\rpv.exe")
+        ));
+        assert!(!install_location_matches(
+            r"C:\Users\Pedro\AppData\Local\Programs\rpv",
+            Path::new(r"D:\Downloads\rpv-portable\rpv.exe")
+        ));
+
+        let dir = std::env::temp_dir().join(format!("rpv-stale-cleanup-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("rpv-update-11111-999")).unwrap();
+        fs::write(dir.join("rpv-update-11111-999/rpv-setup.exe"), b"old").unwrap();
+        fs::create_dir_all(dir.join("rpv-update-22222-999")).unwrap();
+        fs::create_dir_all(dir.join("rpv-update-backup")).unwrap();
+        fs::write(dir.join("rpv-update-backup/keep.txt"), b"user").unwrap();
+        fs::write(dir.join(".rpv-update-11111-999-0.part"), b"partial").unwrap();
+        fs::write(dir.join(".rpv-update-22222.part"), b"active").unwrap();
+        fs::write(dir.join("keep-me.txt"), b"ok").unwrap();
+
+        // With `clean_dirs = false` (AppImage parent dir), directories are never deleted.
+        cleanup_stale_temp_in_with(&dir, 22222, false, Duration::ZERO);
+        assert!(dir.join("rpv-update-11111-999").exists());
+        assert!(dir.join("rpv-update-backup").exists());
+        assert!(!dir.join(".rpv-update-11111-999-0.part").exists());
+        assert!(dir.join(".rpv-update-22222.part").exists());
+
+        // With `clean_dirs = true` (temp dir), only strict `rpv-update-<pid>-<stamp>` dirs are removed;
+        // user directories like `rpv-update-backup` are preserved.
+        cleanup_stale_temp_in(&dir, 22222);
+
+        assert!(!dir.join("rpv-update-11111-999").exists());
+        assert!(dir.join("rpv-update-22222-999").exists());
+        assert!(dir.join("rpv-update-backup/keep.txt").exists());
+        assert!(dir.join(".rpv-update-22222.part").exists());
+        assert!(dir.join("keep-me.txt").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn http_transport_handles_etag_304_and_cancellation_cleans_part_file() {
+        use std::io::{BufRead, BufReader, Write as IoWrite};
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicBool;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+
+        let handle = std::thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            while !stop_srv.load(Ordering::Relaxed) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).is_err() {
+                    continue;
+                }
+                let mut if_none_match = None;
+                loop {
+                    let mut hdr = String::new();
+                    if reader.read_line(&mut hdr).is_err() || hdr.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = hdr.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("if-none-match")
+                    {
+                        if_none_match = Some(v.trim().to_owned());
+                    }
+                }
+                let path = req_line.split_whitespace().nth(1).unwrap_or("/");
+                match path {
+                    "/release" => {
+                        if if_none_match.as_deref() == Some("\"v1-tag\"") {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 304 Not Modified\r\nETag: \"v1-tag\"\r\nConnection: close\r\n\r\n",
+                            );
+                        } else {
+                            let body = b"{\"ok\":true}";
+                            let head = format!(
+                                "HTTP/1.1 200 OK\r\nETag: \"v1-tag\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = stream.write_all(head.as_bytes());
+                            let _ = stream.write_all(body);
+                        }
+                        let _ = stream.flush();
+                    }
+                    "/slow" => {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 1048576\r\nConnection: close\r\n\r\n",
+                        );
+                        let _ = stream.write_all(&[b'x'; 4096]);
+                        let _ = stream.flush();
+                        // Drip slowly until client cancels and closes.
+                        for _ in 0..100 {
+                            if stop_srv.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(50));
+                            if stream.write_all(&[b'y'; 64]).is_err() {
+                                break;
+                            }
+                            let _ = stream.flush();
+                        }
+                    }
+                    _ => {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                }
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let cancel = CancelToken::default();
+        for prefer_wget in [false, true] {
+            if prefer_wget && Command::new("wget").arg("--version").output().is_err() {
+                continue;
+            }
+            if !prefer_wget && Command::new("curl").arg("--version").output().is_err() {
+                continue;
+            }
+            // Initial fetch gets 200 + ETag.
+            let mut body = Vec::new();
+            let got = http_fetch_unix(
+                &format!("{base}/release"),
+                Some(4096),
+                "10",
+                &[],
+                true,
+                prefer_wget,
+                &cancel,
+                |ev| {
+                    if let HttpEvent::Chunk(c) = ev {
+                        body.extend_from_slice(c);
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(body, b"{\"ok\":true}");
+            let etag = got.flatten().expect("ETag should be parsed");
+            assert_eq!(etag, "\"v1-tag\"");
+
+            // Conditional fetch with If-None-Match gets None (304 Not Modified).
+            let cond = http_fetch_unix(
+                &format!("{base}/release"),
+                Some(4096),
+                "10",
+                &[format!("If-None-Match: {etag}")],
+                true,
+                prefer_wget,
+                &cancel,
+                |_| Ok(()),
+            )
+            .unwrap();
+            assert_eq!(cond, None, "backend wget={prefer_wget} should report 304");
+        }
+
+        // Cancel mid-download kills curl and cleans up the `.part` file promptly.
+        let part_dir = std::env::temp_dir().join(format!("rpv-cancel-test-{}", std::process::id()));
+        fs::create_dir_all(&part_dir).unwrap();
+        let part = part_dir.join(".rpv-update-cancel.part");
+        let cancel_dl = CancelToken::default();
+        let cancel_trigger = cancel_dl.clone();
+        let part_dl = part.clone();
+        let url_slow = format!("{base}/slow");
+        let worker = std::thread::spawn(move || {
+            let mut file = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&part_dl)
+                .unwrap();
+            let res = http_download_into_file(
+                &url_slow,
+                &mut file,
+                &part_dl,
+                1_048_576,
+                true,
+                &cancel_dl,
+                |_| {},
+            );
+            drop(file);
+            if res.is_err() {
+                let _ = fs::remove_file(&part_dl);
+            }
+            res
+        });
+        // Wait briefly until partial bytes hit disk, then cancel.
+        for _ in 0..40 {
+            if part.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        cancel_trigger.cancel();
+        let err = worker.join().unwrap().unwrap_err();
+        assert_eq!(err.kind, UpdateErrorKind::Cancelled);
+        assert!(!part.exists(), "cancelled download must remove .part file");
+        let _ = fs::remove_dir_all(&part_dir);
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = handle.join();
     }
 }

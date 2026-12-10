@@ -32,6 +32,8 @@ fn drain(audio: &Audio, frames: usize) -> Vec<f32> {
     let channels = audio.channels as usize;
     let mut state = audio.state.lock().unwrap();
     let mut output = vec![0f32; frames * channels];
+    // Already sounding: these tests compare samples, not the fade-in after silence.
+    state.ramp = u32::MAX;
     for chunk in output.chunks_mut(480 * channels) {
         fill(chunk, &mut state, audio.rate, audio.channels, 0.0);
     }
@@ -150,7 +152,7 @@ fn same_rate_input_is_bit_identical() {
         let starts: Vec<i64> = state.blocks.iter().map(|block| block.0).collect();
         assert_eq!(starts, [0, 960, 1_920, 2_880, 3_840]);
     }
-    // Mono at the device rate is copied to every device channel, still bit for bit.
+    // Mono at the device rate feeds both stereo fronts at the unified -3 dB (1/sqrt(2)) gain.
     let mut audio = device(48_000, 2);
     audio.reset(0.0);
     let mono = noise(960, 11);
@@ -158,8 +160,9 @@ fn same_rate_input_is_bit_identical() {
     audio.finish();
     let output = drain(&audio, 960);
     for (frame, &value) in mono.iter().enumerate() {
-        assert_eq!(output[2 * frame].to_bits(), value.to_bits());
-        assert_eq!(output[2 * frame + 1].to_bits(), value.to_bits());
+        let expected = value * std::f32::consts::FRAC_1_SQRT_2;
+        assert!((output[2 * frame] - expected).abs() < 1e-6);
+        assert!((output[2 * frame + 1] - expected).abs() < 1e-6);
     }
 }
 
@@ -256,14 +259,9 @@ fn sine_error_db(samples: &[f32]) -> f64 {
 fn a_1khz_tone_converted_to_48k_matches_the_analytic_sine() {
     let mut audio = device(48_000, 2);
     audio.reset(0.0);
-    feed(
-        &mut audio,
-        &sine(44_100, 1_000.0, 0.5, 2 * 44_100),
-        44_100,
-        1,
-        0.0,
-        1_024,
-    );
+    let mono = sine(44_100, 1_000.0, 0.5, 2 * 44_100);
+    let stereo: Vec<f32> = mono.iter().flat_map(|&v| [v, v]).collect();
+    feed(&mut audio, &stereo, 44_100, 2, 0.0, 1_024);
     audio.finish();
     let player = sine_error_db(&channel(&drain(&audio, 2 * 48_000), 2, 0));
     println!("1 kHz 44.1 -> 48 kHz error against the analytic sine: player {player:.1} dB");
@@ -311,9 +309,10 @@ fn linear(input: &[f32], in_rate: u32, out_rate: u32) -> Vec<f32> {
 #[test]
 fn the_sinc_path_beats_the_previous_linear_interpolation() {
     let input = sine(44_100, 1_000.0, 0.5, 2 * 44_100);
+    let stereo: Vec<f32> = input.iter().flat_map(|&v| [v, v]).collect();
     let mut audio = device(48_000, 2);
     audio.reset(0.0);
-    feed(&mut audio, &input, 44_100, 1, 0.0, 1_024);
+    feed(&mut audio, &stereo, 44_100, 2, 0.0, 1_024);
     audio.finish();
     let player = sine_error_db(&channel(&drain(&audio, 2 * 48_000), 2, 0));
     let previous = sine_error_db(&linear(&input, 44_100, 48_000));
@@ -340,7 +339,8 @@ fn rates_outside_the_sinc_design_keep_playing() {
     audio.finish();
     let state = audio.state.lock().unwrap();
     assert_eq!(state.samples.len(), 48_000 * 2);
-    assert!(state.samples.iter().any(|&x| x.abs() > 0.4));
+    // Mono at amplitude 0.5 downmixes at 1/sqrt(2) (~0.3535 peak).
+    assert!(state.samples.iter().any(|&x| x.abs() > 0.3));
 }
 
 fn ffmpeg() -> std::ffi::OsString {
@@ -658,8 +658,11 @@ fn stereo_on_a_surround_device_feeds_only_the_front_pair() {
     let mut audio = device(48_000, 2);
     audio.reset(0.0);
     feed(&mut audio, &[0.5; 480], 48_000, 1, 0.0, 480);
+    let expected = 0.5 * std::f32::consts::FRAC_1_SQRT_2;
     assert!(
-        drain(&audio, 480).iter().all(|&x| x == 0.5),
-        "mono feeds both fronts"
+        drain(&audio, 480)
+            .iter()
+            .all(|&x| (x - expected).abs() < 1e-6),
+        "mono feeds both fronts at -3 dB"
     );
 }

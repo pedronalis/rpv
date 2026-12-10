@@ -182,7 +182,7 @@ fn head(
         let width = measure(&style, text, 0.0).max(target);
         below = top + line.max(target);
         let rect = p.rect(x, top, x + width, below);
-        if hovered(state, rect) {
+        if rows.hovered(state, rect) {
             style.color = white(1.0);
         }
         p.hits.push(HitRect { rect, action });
@@ -357,7 +357,7 @@ fn actions(
         );
         let ink = if !on {
             FAINT * SOFT
-        } else if hovered(state, rect) {
+        } else if rows.hovered(state, rect) {
             1.0
         } else {
             SOFT
@@ -411,11 +411,12 @@ fn list(
         let rect = p.rect(x, y, x + width, y + sizes.line);
         let baseline = baseline_in(y, sizes.line, sizes.name);
         let center = (x + 18.0 * k, y + sizes.line / 2.0);
+        let d = p.density();
         if on {
-            dot(p, center.0, center.1, (22.0 * k).max(12.0), white(1.0));
+            dot(p, center.0, center.1, (22.0 * k).max(12.0 * d), white(1.0));
         } else {
-            let side = (14.0 * k).max(8.0);
-            let border = (2.0 * k).max(1.5);
+            let side = (14.0 * k).max(8.0 * d);
+            let border = (2.0 * k).max(1.5 * d);
             dot(p, center.0, center.1, side, white(0.42));
             dot(
                 p,
@@ -425,7 +426,7 @@ fn list(
                 rgba(10, 10, 14, 0.9),
             );
         }
-        let alpha = if on || hovered(state, rect) {
+        let alpha = if on || rows.hovered(state, rect) {
             1.0
         } else {
             RESTING
@@ -484,7 +485,7 @@ fn opener(
     let bottom = first + line + cfg.pad;
     let rect = p.rect(x, top, right, bottom);
     let mut style = cfg.name;
-    if open || hovered(state, rect) {
+    if open || rows.hovered(state, rect) {
         style.color = white(1.0);
     }
     p.text(
@@ -515,6 +516,7 @@ fn opener(
 #[allow(clippy::too_many_arguments)]
 fn swatches(
     p: &mut Page,
+    rows: &Rows,
     state: &UiState,
     sizes: &Sizes,
     (field, active, extra): (Field, usize, Option<Rgb>),
@@ -538,7 +540,7 @@ fn swatches(
         if i == active {
             dot(p, cx, cy, side + 16.0 * s, white(1.0));
             dot(p, cx, cy, side + 10.0 * s, rgba(8, 8, 12, 0.92));
-        } else if hovered(state, rect) {
+        } else if rows.hovered(state, rect) {
             dot(p, cx, cy, side + 6.0 * s, white(0.5));
         }
         dot(p, cx, cy, side, white(0.38));
@@ -681,7 +683,7 @@ fn fields(
         Field::Color.active(look),
         copied(Field::Color, look),
     );
-    swatches(p, state, sizes, color_field, (x + width, first, line));
+    swatches(p, rows, state, sizes, color_field, (x + width, first, line));
     let bottom = first + line + cfg.pad;
     rows.end(p, y, baseline, bottom);
     y = bottom;
@@ -717,7 +719,14 @@ fn fields(
         Field::OutlineColor.active(look),
         copied(Field::OutlineColor, look),
     );
-    swatches(p, state, sizes, ring, (x + width, second, sizes.swatch));
+    swatches(
+        p,
+        rows,
+        state,
+        sizes,
+        ring,
+        (x + width, second, sizes.swatch),
+    );
     let bottom = second + sizes.swatch + cfg.pad;
     rows.end(p, second, second + sizes.swatch, bottom);
     y = bottom;
@@ -931,7 +940,21 @@ pub(super) fn page(
     let under = actions_height(p, view, &sizes.acts, reach, measure);
     let rule = p.density();
     let list_bottom = (y + natural).min(anchor - 2.0 * gap - rule - under).max(y);
-    let mut rows = Rows::new(p, y, list_bottom);
+    let scroll = match view.look() {
+        // Opening: the active look in the middle of the window.
+        Some((active, _)) if state.scroll < 0.0 => {
+            active as f32 * sizes.line - (list_bottom - y - sizes.line) / 2.0
+        }
+        _ => state.scroll,
+    };
+    let room = list_bottom - y;
+    let fade = p.f(48.0, 28.0);
+    let max_scroll = if natural > room + 0.5 {
+        (natural - room + fade).ceil()
+    } else {
+        0.0
+    };
+    let mut rows = Rows::new_scrolled(p, y, list_bottom, scroll.clamp(0.0, max_scroll));
     list(
         p,
         &mut rows,
@@ -941,13 +964,6 @@ pub(super) fn page(
         (one.0, one.1, y),
         measure,
     );
-    let scroll = match view.look() {
-        // Opening: the active look in the middle of the window.
-        Some((active, _)) if state.scroll < 0.0 => {
-            active as f32 * sizes.line - (list_bottom - y - sizes.line) / 2.0
-        }
-        _ => state.scroll,
-    };
     rows.show(p, scroll, one.0, one.0 + one.1);
     p.fill(
         reach.0,

@@ -188,3 +188,43 @@ fn audio_sync_header_split_across_pes_keeps_every_frame_byte() {
         assert_eq!(packets[1].pts, Some(11160));
     }
 }
+
+#[test]
+fn parse_psm_reads_stream_types_after_length_field() {
+    // ISO 13818-1 PSM body (after the 2-byte program_stream_map_length):
+    // [ver, marker, ps_info_len=0, es_map_len=8, (0x1b->0xe0, 0), (0x81->0xbd, 0), 4-byte CRC]
+    let psm = [
+        0xe1, 0xff, 0x00, 0x00, 0x00, 0x08, 0x1b, 0xe0, 0x00, 0x00, 0x81, 0xbd, 0x00, 0x00, 0, 0,
+        0, 0,
+    ];
+    let mut es_types = [0u8; 256];
+    parse_psm(&psm, &mut es_types);
+    assert_eq!(es_types[0xe0], 0x1b);
+    assert_eq!(es_types[0xbd], 0x81);
+}
+
+#[test]
+fn keyframe_before_picks_last_i_picture_and_false_sync_does_not_stall() {
+    let i_pic = [0, 0, 1, 0x00, 0x00, 0x08];
+    let p1 = pes_mpeg2(0xe0, Some(9000), None, &i_pic);
+    let p2 = pes_mpeg2(0xe0, Some(90_000), None, &i_pic);
+    let first_start = pack().len() as u64;
+    let second_start = first_start + p1.len() as u64 + pack().len() as u64;
+    let bytes = [pack(), p1, pack(), p2].concat();
+    let end = bytes.len() as u64;
+    let mut demux = PsDemuxer::from_bytes(bytes).unwrap();
+    assert_eq!(demux.keyframe_before(end), Some(second_start));
+
+    // False AC-3 sync inside junk must not wedge AudioSplitter.
+    let mut ac3 = vec![0x22; 768];
+    ac3[..5].copy_from_slice(&[0x0b, 0x77, 0x00, 0x00, 0x14]);
+    let mut s = AudioSplitter::new(parse::Kind::Ac3);
+    let mut out = Vec::new();
+    let mut data = vec![0x0b, 0x77, 0x00, 0x00, 0x14];
+    data.resize(32, 0x55);
+    data.extend_from_slice(&ac3);
+    data.extend_from_slice(&ac3);
+    s.feed(&data, Some(9000), Some(9000), &mut out);
+    s.finish(&mut out);
+    assert_eq!(out.len(), 2);
+}

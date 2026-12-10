@@ -91,6 +91,7 @@ mod hdr;
 pub struct Gpu {
     quality: Option<quality::Quality>,
     quality_enabled: bool,
+    quality_float_ok: bool,
     /// Why the image graph does not draw (the compatibility renderer), for the stats overlay.
     quality_off: Option<rpv::stats::QualityOff>,
     quality_options: rpv::image_quality::Options,
@@ -101,6 +102,7 @@ pub struct Gpu {
     quality_coop: bool,
     quality_coop_subgroup: bool,
     quality_float16: bool,
+    quality_storage16: bool,
     has_memory_budget: bool,
     quality_neural: quality::NeuralState,
     quality_grain_model: Option<rpv_image::restore::grain::Model>,
@@ -124,6 +126,9 @@ pub struct Gpu {
     profile: Option<profile::Profile>,
     video: Option<video::VideoGpu>,
     decode_context: Option<std::sync::Arc<rpv_vkvideo::DeviceContext>>,
+    pipeline_cache: std::sync::Arc<std::sync::RwLock<vk::PipelineCache>>,
+    pipeline_cache_key: rpv::pipeline_cache::CacheKey,
+    pipeline_cache_path: Option<std::path::PathBuf>,
     pub uploaded_bytes: u64,
     osd: Option<osd::OsdGpu>,
     subtitles: Option<subtitle::Subtitles>,
@@ -166,10 +171,19 @@ pub struct Gpu {
     queue_family: u32,
     swapchain_fn: khr::swapchain::Device,
     sc: Swapchain,
+    /// Latest window size requested by the windowing system (used when Wayland reports u32::MAX).
+    target_extent: vk::Extent2D,
+    /// Set when `acquire_next_image` reports `SUBOPTIMAL_KHR`; triggers recreation after present.
+    swapchain_suboptimal: bool,
+    /// Reusable CPU planar staging scratch to avoid per-frame multi-MB allocations.
+    cpu_upload_scratch: Vec<u8>,
     pool: vk::CommandPool,
     cmds: Vec<vk::CommandBuffer>,
     acquired: Vec<vk::Semaphore>,
     fences: Vec<vk::Fence>,
+    /// Tracks whether each slot fence is signaled or owned by an accepted submit; prevents hanging
+    /// on an unsignaled fence if a submission fails after `reset_fences`.
+    fence_waitable: [std::cell::Cell<bool>; FRAMES_IN_FLIGHT],
     frame: usize,
     pub present_id: u64,
     clock: Clock,
@@ -268,7 +282,7 @@ impl Gpu {
                 .collect();
         let has = |name: &CStr| available.iter().any(|a| a.as_bytes() == name.to_bytes());
 
-        let has_hdr_metadata = quality_enabled && has(ext::hdr_metadata::NAME);
+        let has_hdr_metadata = has(ext::hdr_metadata::NAME);
         let mut q_id2 = vk::PhysicalDevicePresentId2FeaturesKHR::default();
         let mut q_wait2 = vk::PhysicalDevicePresentWait2FeaturesKHR::default();
         let mut q_timing = vk::PhysicalDevicePresentTimingFeaturesEXT::default();
@@ -278,7 +292,7 @@ impl Gpu {
         let mut feats = vk::PhysicalDeviceFeatures2::default()
             .push(&mut q13)
             .push(&mut q12);
-        if quality_enabled && has(khr::shader_fma::NAME) {
+        if has(khr::shader_fma::NAME) {
             feats = feats.push(&mut q_fma);
         }
         if has(khr::present_id2::NAME) {
@@ -291,13 +305,21 @@ impl Gpu {
             feats = feats.push(&mut q_timing);
         }
         unsafe { instance.get_physical_device_features2(pdev, &mut feats) };
+        let has_storage16 = feats.features.shader_storage_image_extended_formats != 0;
         if q13.dynamic_rendering == 0 || q13.synchronization2 == 0 {
             return Err(
                 "a placa não tem dynamic rendering e synchronization2 do Vulkan 1.3".into(),
             );
         }
-        let video_requirements =
+        let mut video_requirements =
             rpv_vkvideo::probe(&entry, &instance, pdev).filter(|_| q12.timeline_semaphore != 0);
+        // Test hook: a card without the optical-flow accelerator (an RTX 2070 tester's case).
+        if std::env::var_os("RPV_TEST_NO_OPTICAL_FLOW").is_some()
+            && let Some(r) = video_requirements.as_mut()
+        {
+            r.optical_flow = None;
+            r.extensions.retain(|e| *e != ash::nv::optical_flow::NAME);
+        }
         let has_id2 = q_id2.present_id2 != 0;
         let has_wait2 = has_id2 && q_wait2.present_wait2 != 0;
         let has_timing =
@@ -305,17 +327,46 @@ impl Gpu {
         let has_absolute = has_timing && q_timing.present_at_absolute_time != 0;
 
         let mut controls = vk::PhysicalDeviceFloatControlsProperties::default();
-        let mut properties = vk::PhysicalDeviceProperties2::default().push(&mut controls);
+        let mut driver = vk::PhysicalDeviceDriverProperties::default();
+        let mut properties = vk::PhysicalDeviceProperties2::default()
+            .push(&mut controls)
+            .push(&mut driver);
         unsafe {
             instance.get_physical_device_properties2(pdev, &mut properties);
         }
-        let api_version = properties.properties.api_version;
-        let quality_fma = quality_enabled
-            && has(khr::shader_fma::NAME)
+        let device_props = properties.properties;
+        // The card in a tester's log: which one, which driver, and whether interpolation can run.
+        eprintln!(
+            "rpv: gpu: {} driver={} {} (0x{:x}) optical_flow={}",
+            device_props
+                .device_name_as_c_str()
+                .unwrap_or(c"?")
+                .to_string_lossy(),
+            driver
+                .driver_name_as_c_str()
+                .unwrap_or(c"?")
+                .to_string_lossy(),
+            driver
+                .driver_info_as_c_str()
+                .unwrap_or(c"?")
+                .to_string_lossy(),
+            device_props.driver_version,
+            if video_requirements
+                .as_ref()
+                .is_some_and(|r| r.optical_flow.is_some())
+            {
+                "yes"
+            } else {
+                "no"
+            },
+        );
+        let api_version = device_props.api_version;
+        // Enable optional quality/neural device features whenever the hardware supports them so
+        // switching between Original and Restored/Redrawn never recreates the Vulkan device.
+        let quality_fma = has(khr::shader_fma::NAME)
             && q_fma.shader_fma_float32 != 0
             && controls.shader_rounding_mode_rte_float32 != 0;
-        let quality_int8 = quality_enabled
-            && api_version >= vk::API_VERSION_1_3
+        let quality_int8 = api_version >= vk::API_VERSION_1_3
             && q12.shader_int8 != 0
             && q13.shader_integer_dot_product != 0;
         let quality_coop_support = if quality_int8 {
@@ -325,6 +376,7 @@ impl Gpu {
         };
         let quality_coop = quality_coop_support.enabled;
         let quality_coop_subgroup = quality_coop_support.need_subgroup_size_control;
+        let quality_storage16 = has_storage16;
         let has_memory_budget = has(ext::memory_budget::NAME);
         let mut dev_exts = vec![khr::swapchain::NAME.as_ptr()];
         if quality_fma {
@@ -401,9 +453,12 @@ impl Gpu {
             .present_timing(true)
             .present_at_absolute_time(has_absolute);
         let mut f_fma = vk::PhysicalDeviceShaderFmaFeaturesKHR::default().shader_fma_float32(true);
+        let enabled_features = vk::PhysicalDeviceFeatures::default()
+            .shader_storage_image_extended_formats(quality_storage16);
         let mut dinfo = vk::DeviceCreateInfo::default()
             .queue_create_infos(&qinfo)
             .enabled_extension_names(&dev_exts)
+            .enabled_features(&enabled_features)
             .push(&mut f13)
             .push(&mut f12);
         if quality_fma {
@@ -433,7 +488,11 @@ impl Gpu {
             }
         }
         let device = unsafe { instance.create_device(pdev, &dinfo, None)? };
-        let decode_context = video_requirements
+        let pipeline_cache_path = rpv::pipeline_cache::cache_path();
+        let (raw_cache, pipeline_cache_key) =
+            rpv::pipeline_cache::create(&device, &device_props, pipeline_cache_path.as_deref());
+        let pipeline_cache = std::sync::Arc::new(std::sync::RwLock::new(raw_cache));
+        let decode_context = match video_requirements
             .map(|r| unsafe {
                 rpv_vkvideo::DeviceContext::adopt(
                     entry.clone(),
@@ -443,9 +502,16 @@ impl Gpu {
                     family,
                     r,
                 )
-                .map(std::sync::Arc::new)
+                .map(|c| std::sync::Arc::new(c.with_pipeline_cache(pipeline_cache.clone())))
             })
-            .transpose()?;
+            .transpose()
+        {
+            Ok(ctx) => ctx,
+            Err(e) => {
+                rpv::pipeline_cache::destroy(&device, &pipeline_cache);
+                return Err(e.into());
+            }
+        };
         let queue = unsafe { device.get_device_queue(family, 0) };
         let swapchain_fn = khr::swapchain::Device::load(&instance, &device);
 
@@ -498,8 +564,7 @@ impl Gpu {
                 | vk::FormatFeatureFlags::TRANSFER_SRC
                 | vk::FormatFeatureFlags::TRANSFER_DST,
         );
-        let quality_float16 =
-            quality_enabled && fp16_ok && std::env::var_os("RPV_LINEAR_FP32").is_none();
+        let quality_float16 = fp16_ok && std::env::var_os("RPV_LINEAR_FP32").is_none();
         let quality_off =
             rpv::stats::quality_off(quality_requested, decode_context.is_some(), float_ok);
         let quality_enabled = quality_off.is_none();
@@ -532,6 +597,7 @@ impl Gpu {
         let mut gpu = Gpu {
             quality: None,
             quality_enabled,
+            quality_float_ok: float_ok,
             quality_off,
             quality_options: rpv::image_quality::Options {
                 deband,
@@ -550,6 +616,7 @@ impl Gpu {
             quality_coop,
             quality_coop_subgroup,
             quality_float16,
+            quality_storage16,
             has_memory_budget,
             quality_neural: quality::NeuralState::new(neural),
             quality_grain_model: None,
@@ -572,6 +639,9 @@ impl Gpu {
             profile,
             video: None,
             decode_context,
+            pipeline_cache,
+            pipeline_cache_key,
+            pipeline_cache_path,
             uploaded_bytes: 0,
             osd: None,
             subtitles: None,
@@ -605,10 +675,17 @@ impl Gpu {
             queue_family: family,
             swapchain_fn,
             sc,
+            target_extent: vk::Extent2D {
+                width: size.width,
+                height: size.height,
+            },
+            swapchain_suboptimal: false,
+            cpu_upload_scratch: Vec::new(),
             pool,
             cmds,
             acquired,
             fences,
+            fence_waitable: std::array::from_fn(|_| std::cell::Cell::new(true)),
             frame: 0,
             present_id: 0,
             clock: Clock::Cpu,
@@ -637,8 +714,39 @@ impl Gpu {
         self.quality_enabled
     }
 
+    /// Whether this device can toggle the float image graph on in-place without recreating Vulkan.
+    pub fn quality_supported(&self) -> bool {
+        self.decode_context.is_some() && self.quality_float_ok
+    }
+
+    pub(super) fn with_pipeline_cache<T>(&self, f: impl FnOnce(vk::PipelineCache) -> T) -> T {
+        let guard = self
+            .pipeline_cache
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        f(*guard)
+    }
+
+    pub(super) fn save_pipeline_cache(&self) {
+        if let Some(path) = &self.pipeline_cache_path {
+            rpv::pipeline_cache::save(
+                &self.device,
+                &self.pipeline_cache,
+                self.pipeline_cache_key,
+                path,
+            );
+        }
+    }
+
     pub fn video_context(&self) -> Option<&std::sync::Arc<rpv_vkvideo::DeviceContext>> {
         self.decode_context.as_ref()
+    }
+
+    /// The card decodes video but has no optical-flow accelerator: no interpolation mode can run.
+    pub fn no_optical_flow(&self) -> bool {
+        self.decode_context
+            .as_ref()
+            .is_some_and(|c| c.optical_flow.is_none())
     }
 
     fn default_linear_format(&self) -> vk::Format {
@@ -657,9 +765,10 @@ impl Gpu {
     /// path enabled overlays target the float intermediate, never the swapchain.
     pub(super) fn overlay_format(&self) -> vk::Format {
         if self.quality_enabled {
-            self.quality
-                .as_ref()
-                .map_or_else(|| self.default_linear_format(), |q| q.pipeline.linear_format())
+            self.quality.as_ref().map_or_else(
+                || self.default_linear_format(),
+                |q| q.pipeline.linear_format(),
+            )
         } else {
             self.sc.format
         }
@@ -669,12 +778,20 @@ impl Gpu {
     pub fn resize(&mut self, width: u32, height: u32, log_timing: bool) -> Res<()> {
         let old = self.sc.handle;
         let size = self.sc.extent;
-        if size.width != width || size.height != height {
+        self.target_extent = vk::Extent2D { width, height };
+        if size.width != width || size.height != height || self.swapchain_suboptimal {
+            self.quality_neural.on_window_resize(
+                [size.width, size.height],
+                [width, height],
+                std::time::Instant::now(),
+            );
             self.recreate(width, height)?;
-            if self.ensure_subtitle_format().is_err() {
-                self.subtitles = None;
+            if let Err(e) = self.ensure_subtitle_format() {
+                eprintln!("rpv: subtitle pipeline format: {e}");
             }
-            self.present_black()?;
+            if !self.present_scaled_image()? {
+                self.present_black()?;
+            }
         }
         if log_timing {
             eprintln!(
@@ -683,6 +800,66 @@ impl Gpu {
             );
         }
         Ok(())
+    }
+    /// Waits for a single presentation slot fence if it is signaled or has an in-flight submit.
+    pub(super) fn wait_slot_fence(&self, slot: usize) -> Result<(), vk::Result> {
+        if self.fence_waitable[slot].get() {
+            unsafe {
+                self.device
+                    .wait_for_fences(&[self.fences[slot]], true, u64::MAX)?;
+            }
+        }
+        Ok(())
+    }
+    /// Waits for every in-flight presentation slot before mutating single-buffered GPU resources.
+    pub(super) fn wait_all_fences(&self) -> Result<(), vk::Result> {
+        let mut waitable = [vk::Fence::null(); FRAMES_IN_FLIGHT];
+        let mut n = 0usize;
+        for (i, &fence) in self.fences.iter().enumerate() {
+            if self.fence_waitable[i].get() {
+                waitable[n] = fence;
+                n += 1;
+            }
+        }
+        if n > 0 {
+            unsafe {
+                self.device
+                    .wait_for_fences(&waitable[..n], true, u64::MAX)?;
+            }
+        }
+        Ok(())
+    }
+    /// Resets slot `slot`'s fence and submits `submits`, keeping `fence_waitable[slot]` false if
+    /// `queue_submit2` fails so subsequent fence waits never hang.
+    pub(super) fn reset_and_submit_slot(
+        &self,
+        slot: usize,
+        submits: &[vk::SubmitInfo2<'_>],
+    ) -> Result<(), vk::Result> {
+        let fence = self.fences[slot];
+        let _lock = self
+            .decode_context
+            .as_ref()
+            .map(|c| c.submit_lock.lock().unwrap_or_else(|e| e.into_inner()));
+        self.fence_waitable[slot].set(false);
+        unsafe {
+            self.device.reset_fences(&[fence])?;
+            self.device.queue_submit2(self.queue, submits, fence)?;
+        }
+        self.fence_waitable[slot].set(true);
+        Ok(())
+    }
+    /// Replaces `self.acquired[slot]` with a fresh unsignaled binary semaphore when an error
+    /// happens after `acquire_image(slot)` and before `queue_submit2` consumes the semaphore.
+    pub(super) fn recycle_acquired_semaphore(&mut self, slot: usize) {
+        let _ = self.wait_idle();
+        if let Ok(fresh) = unsafe {
+            self.device
+                .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
+        } {
+            let old = std::mem::replace(&mut self.acquired[slot], fresh);
+            unsafe { self.device.destroy_semaphore(old, None) };
+        }
     }
     /// Waits until the device has finished every submitted picture, decoded ones included.
     pub fn wait_idle(&self) -> Res<()> {
@@ -758,6 +935,7 @@ impl Gpu {
             &formats,
             self.hdr_metadata.is_some(),
             self.quality_enabled,
+            self.quality_storage16,
         );
         let format = match hdr::selection(
             self.surface_state.config.encoding,
@@ -791,12 +969,12 @@ impl Gpu {
         if timing && stage.is_some() {
             flags |= vk::SwapchainCreateFlagsKHR::PRESENT_TIMING_EXT;
         }
-        // Retire and destroy only after idle; failed creation can retry with NULL oldSwapchain.
-        // Passing a retired oldSwapchain again is invalid even if creation had failed.
+        // Pass oldSwapchain so the driver can reuse swapchain resources cleanly; Vulkan retires
+        // a non-null oldSwapchain even if creation fails, so release it right after the call and
+        // bump the surface generation so a retired handle is never passed again.
         let previous_generation = self.surface_state.generation;
-        self.sc.release();
-        self.surface_state.generation = self.surface_state.generation.wrapping_add(1);
-        let handle = unsafe {
+        let old_swapchain = self.sc.handle;
+        let created = unsafe {
             self.swapchain_fn.create_swapchain(
                 &vk::SwapchainCreateInfoKHR::default()
                     .flags(flags)
@@ -811,13 +989,21 @@ impl Gpu {
                     )
                     .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
                     .pre_transform(caps.current_transform)
-                    .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE)
+                    .composite_alpha(pick_composite_alpha(caps.supported_composite_alpha))
                     .present_mode(vk::PresentModeKHR::FIFO)
                     .clipped(true)
-                    .old_swapchain(vk::SwapchainKHR::null()),
+                    .old_swapchain(old_swapchain),
                 None,
-            )?
+            )
         };
+        if old_swapchain != vk::SwapchainKHR::null() {
+            self.sc.release();
+            self.surface_state.generation = self.surface_state.generation.wrapping_add(1);
+        }
+        let handle = created?;
+        if old_swapchain == vk::SwapchainKHR::null() {
+            self.surface_state.generation = self.surface_state.generation.wrapping_add(1);
+        }
         let next = Swapchain::from_handle(
             &self.device,
             &self.swapchain_fn,
@@ -827,6 +1013,7 @@ impl Gpu {
         )?;
         self.sc = next;
         self.sc.color_space = format.color_space;
+        self.swapchain_suboptimal = false;
         if let Some(metadata) = self.surface_state.config.metadata {
             let fp = self
                 .hdr_metadata
@@ -855,7 +1042,8 @@ impl Gpu {
             Some(stage) if flags.contains(vk::SwapchainCreateFlagsKHR::PRESENT_TIMING_EXT) => {
                 let fp = ext::present_timing::Device::load(&self.instance, &self.device);
                 let (domain_id, domain) = unsafe { self.setup_timing(&fp, handle)? };
-                let native = domain == vk::TimeDomainKHR::CLOCK_MONOTONIC;
+                let qpc_freq = rpv_core::clock::qpc_frequency();
+                let native = is_native_host_domain(domain, qpc_freq);
                 self.mode = "present_timing";
                 self.absolute = absolute;
                 let calibrated = (!native).then(|| {
@@ -919,9 +1107,10 @@ impl Gpu {
             (fp.fp().get_swapchain_time_domain_properties_ext)(d, sc, &mut props, &mut counter)
                 .result()?;
             let n = props.time_domain_count as usize;
+            let preferred = preferred_host_time_domain();
             let pick = domains[..n]
                 .iter()
-                .position(|&t| t == vk::TimeDomainKHR::CLOCK_MONOTONIC)
+                .position(|&t| t == preferred)
                 .unwrap_or(0);
             ids.get(pick)
                 .map(|&id| (id, domains[pick]))
@@ -938,9 +1127,9 @@ impl Gpu {
     pub fn draw_test_pattern(&mut self, bar_x: u32) -> Res<Vec<Row>> {
         self.draw_fill(0.08, Some(bar_x))
     }
-    /// Presents one black frame at the swapchain's size. Until a resized window gets a buffer
-    /// of its new size the compositor shows the last one (Hyprland edge-clamps it into streaks),
-    /// and the next picture may first spend seconds building its pipeline.
+    /// Presents one black frame at the swapchain's size. Used at Hyprland startup bootstrap before
+    /// the first video frame exists (until a window gets a buffer of its new size the compositor
+    /// edge-clamps the old one into streaks).
     pub fn present_black(&mut self) -> Res<()> {
         let aim = self.aim.take();
         self.draw_fill(0.0, None)?;
@@ -948,6 +1137,173 @@ impl Gpu {
         self.must_present = true;
         self.aim = aim;
         Ok(())
+    }
+    /// Re-presents the last rendered video canvas scaled into the new swapchain extent so live
+    /// window resizing never flashes black while the next native-resolution frame renders.
+    /// Returns `Ok(false)` when no rendered canvas exists yet (caller falls back to black).
+    fn present_scaled_image(&mut self) -> Res<bool> {
+        if self.video_pts.is_none() {
+            return Ok(false);
+        }
+        let source =
+            if self.quality_enabled {
+                self.quality.as_ref().and_then(|q| q.rendered_canvas()).map(
+                    |(image, format, extent)| (image, vk::ImageLayout::GENERAL, format, extent),
+                )
+            } else {
+                self.video.as_ref().and_then(|v| v.rendered_canvas()).map(
+                    |(image, format, extent)| {
+                        (image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, format, extent)
+                    },
+                )
+            };
+        let Some((src_image, src_layout, src_format, src_extent)) = source else {
+            return Ok(false);
+        };
+        if src_extent[0] == 0
+            || src_extent[1] == 0
+            || self.sc.extent.width == 0
+            || self.sc.extent.height == 0
+        {
+            return Ok(false);
+        }
+        let src_props = unsafe {
+            self.instance
+                .get_physical_device_format_properties(self.pdev, src_format)
+        };
+        let dst_props = unsafe {
+            self.instance
+                .get_physical_device_format_properties(self.pdev, self.sc.format)
+        };
+        if !src_props
+            .optimal_tiling_features
+            .contains(vk::FormatFeatureFlags::BLIT_SRC)
+            || !dst_props
+                .optimal_tiling_features
+                .contains(vk::FormatFeatureFlags::BLIT_DST)
+        {
+            return Ok(false);
+        }
+        let filter = if src_props
+            .optimal_tiling_features
+            .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR)
+        {
+            vk::Filter::LINEAR
+        } else {
+            vk::Filter::NEAREST
+        };
+        let aim = self.aim.take();
+        let f = self.frame;
+        self.wait_slot_fence(f)?;
+        let Some(index) = self.acquire_image(f)? else {
+            self.must_present = true;
+            self.aim = aim;
+            return Ok(true);
+        };
+        let cb = self.cmds[f];
+        let dst_image = self.sc.images[index as usize];
+        let e = self.sc.extent;
+        let layers = vk::ImageSubresourceLayers {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            mip_level: 0,
+            base_array_layer: 0,
+            layer_count: 1,
+        };
+        let submit_res: Res<()> = (|| {
+            unsafe {
+                self.device
+                    .reset_command_buffer(cb, vk::CommandBufferResetFlags::empty())?;
+                self.device.begin_command_buffer(
+                    cb,
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )?;
+                barrier(
+                    &self.device,
+                    cb,
+                    dst_image,
+                    (
+                        vk::ImageLayout::UNDEFINED,
+                        vk::PipelineStageFlags2::TRANSFER,
+                        vk::AccessFlags2::NONE,
+                    ),
+                    (
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        vk::PipelineStageFlags2::TRANSFER,
+                        vk::AccessFlags2::TRANSFER_WRITE,
+                    ),
+                );
+                let blit = [vk::ImageBlit::default()
+                    .src_subresource(layers)
+                    .src_offsets([
+                        vk::Offset3D::default(),
+                        vk::Offset3D {
+                            x: src_extent[0] as i32,
+                            y: src_extent[1] as i32,
+                            z: 1,
+                        },
+                    ])
+                    .dst_subresource(layers)
+                    .dst_offsets([
+                        vk::Offset3D::default(),
+                        vk::Offset3D {
+                            x: e.width as i32,
+                            y: e.height as i32,
+                            z: 1,
+                        },
+                    ])];
+                self.device.cmd_blit_image(
+                    cb,
+                    src_image,
+                    src_layout,
+                    dst_image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &blit,
+                    filter,
+                );
+                barrier(
+                    &self.device,
+                    cb,
+                    dst_image,
+                    (
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        vk::PipelineStageFlags2::TRANSFER,
+                        vk::AccessFlags2::TRANSFER_WRITE,
+                    ),
+                    (
+                        vk::ImageLayout::PRESENT_SRC_KHR,
+                        vk::PipelineStageFlags2::NONE,
+                        vk::AccessFlags2::NONE,
+                    ),
+                );
+                self.device.end_command_buffer(cb)?;
+                let wait = [vk::SemaphoreSubmitInfo::default()
+                    .semaphore(self.acquired[f])
+                    .stage_mask(vk::PipelineStageFlags2::TRANSFER)];
+                let signal = [vk::SemaphoreSubmitInfo::default()
+                    .semaphore(self.sc.render_done[index as usize])
+                    .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+                let cbs = [vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
+                self.reset_and_submit_slot(
+                    f,
+                    &[vk::SubmitInfo2::default()
+                        .wait_semaphore_infos(&wait)
+                        .command_buffer_infos(&cbs)
+                        .signal_semaphore_infos(&signal)],
+                )?;
+            }
+            Ok(())
+        })();
+        if let Err(err) = submit_res {
+            self.recycle_acquired_semaphore(f);
+            self.aim = aim;
+            return Err(err);
+        }
+        self.frame = (f + 1) % FRAMES_IN_FLIGHT;
+        let _ = self.present(index)?;
+        self.must_present = true;
+        self.aim = aim;
+        Ok(true)
     }
     pub(super) fn acquire_image(&mut self, slot: usize) -> Res<Option<u32>> {
         let acquired = unsafe {
@@ -959,10 +1315,18 @@ impl Gpu {
             )
         };
         match acquired {
-            Ok((index, _)) => Ok(Some(index)),
+            Ok((index, suboptimal)) => {
+                if suboptimal {
+                    self.swapchain_suboptimal = true;
+                }
+                Ok(Some(index))
+            }
             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
-                let e = self.sc.extent;
+                let e = self.target_extent;
                 self.recreate(e.width, e.height)?;
+                if let Err(err) = self.ensure_subtitle_format() {
+                    eprintln!("rpv: subtitle pipeline format: {err}");
+                }
                 self.must_present = true;
                 Ok(None)
             }
@@ -978,112 +1342,114 @@ impl Gpu {
 
     fn draw_fill(&mut self, background: f32, bar_x: Option<u32>) -> Res<Vec<Row>> {
         let f = self.frame;
-        let fence = self.fences[f];
-        unsafe { self.device.wait_for_fences(&[fence], true, u64::MAX)? };
+        self.wait_slot_fence(f)?;
         let Some(index) = self.acquire_image(f)? else {
             return Ok(vec![]);
         };
-        unsafe { self.device.reset_fences(&[fence])? };
         let cb = self.cmds[f];
         let image = self.sc.images[index as usize];
         let e = self.sc.extent;
-        unsafe {
-            self.device.begin_command_buffer(
-                cb,
-                &vk::CommandBufferBeginInfo::default()
-                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
-            )?;
-            barrier(
-                &self.device,
-                cb,
-                image,
-                (
-                    vk::ImageLayout::UNDEFINED,
-                    vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-                    vk::AccessFlags2::NONE,
-                ),
-                (
-                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                    vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-                    vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-                ),
-            );
-            let att = [vk::RenderingAttachmentInfo::default()
-                .image_view(self.sc.views[index as usize])
-                .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                .load_op(vk::AttachmentLoadOp::CLEAR)
-                .store_op(vk::AttachmentStoreOp::STORE)
-                .clear_value(color(background))];
-            let area = vk::Rect2D {
-                offset: vk::Offset2D::default(),
-                extent: e,
-            };
-            self.device.cmd_begin_rendering(
-                cb,
-                &vk::RenderingInfo::default()
-                    .render_area(area)
-                    .layer_count(1)
-                    .color_attachments(&att),
-            );
-            if let Some(bar_x) = bar_x {
-                let w = 32.min(e.width);
-                let x = bar_x % (e.width - w + 1);
-                self.device.cmd_clear_attachments(
+        let submit_res: Res<()> = (|| {
+            unsafe {
+                self.device
+                    .reset_command_buffer(cb, vk::CommandBufferResetFlags::empty())?;
+                self.device.begin_command_buffer(
                     cb,
-                    &[vk::ClearAttachment {
-                        aspect_mask: vk::ImageAspectFlags::COLOR,
-                        color_attachment: 0,
-                        clear_value: color(1.0),
-                    }],
-                    &[vk::ClearRect {
-                        rect: vk::Rect2D {
-                            offset: vk::Offset2D { x: x as i32, y: 0 },
-                            extent: vk::Extent2D {
-                                width: w,
-                                height: e.height,
-                            },
-                        },
-                        base_array_layer: 0,
-                        layer_count: 1,
-                    }],
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )?;
+                barrier(
+                    &self.device,
+                    cb,
+                    image,
+                    (
+                        vk::ImageLayout::UNDEFINED,
+                        vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                        vk::AccessFlags2::NONE,
+                    ),
+                    (
+                        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                        vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                        vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                    ),
                 );
+                let att = [vk::RenderingAttachmentInfo::default()
+                    .image_view(self.sc.views[index as usize])
+                    .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                    .load_op(vk::AttachmentLoadOp::CLEAR)
+                    .store_op(vk::AttachmentStoreOp::STORE)
+                    .clear_value(color(background))];
+                let area = vk::Rect2D {
+                    offset: vk::Offset2D::default(),
+                    extent: e,
+                };
+                self.device.cmd_begin_rendering(
+                    cb,
+                    &vk::RenderingInfo::default()
+                        .render_area(area)
+                        .layer_count(1)
+                        .color_attachments(&att),
+                );
+                if let Some(bar_x) = bar_x {
+                    let w = 32.min(e.width);
+                    let x = bar_x % (e.width - w + 1);
+                    self.device.cmd_clear_attachments(
+                        cb,
+                        &[vk::ClearAttachment {
+                            aspect_mask: vk::ImageAspectFlags::COLOR,
+                            color_attachment: 0,
+                            clear_value: color(1.0),
+                        }],
+                        &[vk::ClearRect {
+                            rect: vk::Rect2D {
+                                offset: vk::Offset2D { x: x as i32, y: 0 },
+                                extent: vk::Extent2D {
+                                    width: w,
+                                    height: e.height,
+                                },
+                            },
+                            base_array_layer: 0,
+                            layer_count: 1,
+                        }],
+                    );
+                }
+                self.device.cmd_end_rendering(cb);
+                barrier(
+                    &self.device,
+                    cb,
+                    image,
+                    (
+                        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                        vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                        vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                    ),
+                    (
+                        vk::ImageLayout::PRESENT_SRC_KHR,
+                        vk::PipelineStageFlags2::NONE,
+                        vk::AccessFlags2::NONE,
+                    ),
+                );
+                self.device.end_command_buffer(cb)?;
+                let wait = [vk::SemaphoreSubmitInfo::default()
+                    .semaphore(self.acquired[f])
+                    .stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)];
+                let signal = [vk::SemaphoreSubmitInfo::default()
+                    .semaphore(self.sc.render_done[index as usize])
+                    .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+                let cbs = [vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
+                self.reset_and_submit_slot(
+                    f,
+                    &[vk::SubmitInfo2::default()
+                        .wait_semaphore_infos(&wait)
+                        .command_buffer_infos(&cbs)
+                        .signal_semaphore_infos(&signal)],
+                )?;
             }
-            self.device.cmd_end_rendering(cb);
-            barrier(
-                &self.device,
-                cb,
-                image,
-                (
-                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                    vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-                    vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-                ),
-                (
-                    vk::ImageLayout::PRESENT_SRC_KHR,
-                    vk::PipelineStageFlags2::NONE,
-                    vk::AccessFlags2::NONE,
-                ),
-            );
-            self.device.end_command_buffer(cb)?;
-            let wait = [vk::SemaphoreSubmitInfo::default()
-                .semaphore(self.acquired[f])
-                .stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)];
-            let signal = [vk::SemaphoreSubmitInfo::default()
-                .semaphore(self.sc.render_done[index as usize])
-                .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
-            let cbs = [vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
-            let _lock = self
-                .decode_context
-                .as_ref()
-                .map(|c| c.submit_lock.lock().unwrap_or_else(|e| e.into_inner()));
-            self.device.queue_submit2(
-                self.queue,
-                &[vk::SubmitInfo2::default()
-                    .wait_semaphore_infos(&wait)
-                    .command_buffer_infos(&cbs)
-                    .signal_semaphore_infos(&signal)],
-                fence,
-            )?;
+            Ok(())
+        })();
+        if let Err(err) = submit_res {
+            self.recycle_acquired_semaphore(f);
+            return Err(err);
         }
         self.frame = (f + 1) % FRAMES_IN_FLIGHT;
         self.present(index)
@@ -1206,16 +1572,20 @@ impl Gpu {
         }
         // The compositor's steady delay; on a fixed refresh it settles at the mean rounding.
         let aim = aim.map(|t| t.saturating_add_signed(-self.aim_bias_ns));
+        let qpc_freq = rpv_core::clock::qpc_frequency();
         let timing_info = match &self.clock {
             Clock::PresentTiming {
                 stage,
                 domain_id,
+                domain,
                 offset_ns,
                 ..
             } => Some([vk::PresentTimingInfoEXT::default()
                 .present_stage_queries(*stage)
                 .time_domain_id(*domain_id)
-                .target_time(aim.map_or(0, |t| t.saturating_add_signed(*offset_ns)))
+                .target_time(aim.map_or(0, |t| {
+                    monotonic_ns_to_target_time(*domain, t, *offset_ns, qpc_freq)
+                }))
                 .target_time_domain_present_stage(*stage)]),
             _ => None,
         };
@@ -1233,10 +1603,13 @@ impl Gpu {
             unsafe { self.swapchain_fn.queue_present(self.queue, &info) }
         };
         match result {
-            Ok(false) => {}
-            Ok(true) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
-                let e = self.sc.extent;
+            Ok(false) if !self.swapchain_suboptimal => {}
+            Ok(_) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+                let e = self.target_extent;
                 self.recreate(e.width, e.height)?;
+                if let Err(err) = self.ensure_subtitle_format() {
+                    eprintln!("rpv: subtitle pipeline format: {err}");
+                }
                 return Ok(vec![]);
             }
             Err(e) => return Err(e.into()),
@@ -1411,7 +1784,12 @@ impl Gpu {
                                 // 0: the image never reached the screen.
                                 let monotonic = match s.time {
                                     0 => 0,
-                                    t => t.saturating_add_signed(-*offset_ns),
+                                    t => present_time_to_monotonic_ns(
+                                        *domain,
+                                        t,
+                                        *offset_ns,
+                                        rpv_core::clock::qpc_frequency(),
+                                    ),
                                 };
                                 rows.push(row(t.present_id, monotonic, self.refresh_ns));
                             }
@@ -1424,8 +1802,11 @@ impl Gpu {
         match result? {
             Some(rows) => Ok(rows),
             None => {
-                let e = self.sc.extent;
+                let e = self.target_extent;
                 self.recreate(e.width, e.height)?;
+                if let Err(err) = self.ensure_subtitle_format() {
+                    eprintln!("rpv: subtitle pipeline format: {err}");
+                }
                 self.must_present = true;
                 Ok(vec![])
             }
@@ -1472,6 +1853,8 @@ impl Drop for Gpu {
                 self.device.destroy_fence(f, None);
             }
             self.device.destroy_command_pool(self.pool, None);
+            self.save_pipeline_cache();
+            rpv::pipeline_cache::destroy(&self.device, &self.pipeline_cache);
             if self.decode_context.is_none() {
                 self.device.destroy_device(None);
             }
@@ -1491,8 +1874,72 @@ const COLOR_RANGE: vk::ImageSubresourceRange = vk::ImageSubresourceRange {
     layer_count: 1,
 };
 
-/// Present-stage clock minus `CLOCK_MONOTONIC`, read together by the driver; `None` when the
-/// driver cannot calibrate them.
+fn preferred_host_time_domain() -> vk::TimeDomainKHR {
+    #[cfg(windows)]
+    {
+        vk::TimeDomainKHR::QUERY_PERFORMANCE_COUNTER
+    }
+    #[cfg(not(windows))]
+    {
+        vk::TimeDomainKHR::CLOCK_MONOTONIC
+    }
+}
+
+fn is_native_host_domain(domain: vk::TimeDomainKHR, qpc_freq: Option<i64>) -> bool {
+    if domain == vk::TimeDomainKHR::CLOCK_MONOTONIC {
+        cfg!(not(windows))
+    } else if domain == vk::TimeDomainKHR::QUERY_PERFORMANCE_COUNTER {
+        qpc_freq.is_some_and(|f| f > 0)
+    } else {
+        false
+    }
+}
+
+fn present_time_to_monotonic_ns(
+    domain: vk::TimeDomainKHR,
+    raw_time: u64,
+    offset_ns: i64,
+    qpc_freq: Option<i64>,
+) -> u64 {
+    if domain == vk::TimeDomainKHR::QUERY_PERFORMANCE_COUNTER
+        && let Some(freq) = qpc_freq
+    {
+        return rpv_core::clock::qpc_to_ns(raw_time as i64, freq);
+    }
+    raw_time.saturating_add_signed(-offset_ns)
+}
+
+fn monotonic_ns_to_target_time(
+    domain: vk::TimeDomainKHR,
+    target_ns: u64,
+    offset_ns: i64,
+    qpc_freq: Option<i64>,
+) -> u64 {
+    if domain == vk::TimeDomainKHR::QUERY_PERFORMANCE_COUNTER
+        && let Some(freq) = qpc_freq
+    {
+        return rpv_core::clock::ns_to_qpc(target_ns, freq);
+    }
+    target_ns.saturating_add_signed(offset_ns)
+}
+
+fn calibration_offset_ns(
+    stage_ns: u64,
+    host_raw: u64,
+    host_domain: vk::TimeDomainKHR,
+    qpc_freq: Option<i64>,
+) -> Option<i64> {
+    let host_ns = if host_domain == vk::TimeDomainKHR::QUERY_PERFORMANCE_COUNTER {
+        let freq = qpc_freq.filter(|&f| f > 0)?;
+        rpv_core::clock::qpc_to_ns(host_raw as i64, freq)
+    } else {
+        host_raw
+    };
+    Some(stage_ns as i64 - host_ns as i64)
+}
+
+/// Present-stage clock minus host monotonic clock (`CLOCK_MONOTONIC` on Unix,
+/// `QUERY_PERFORMANCE_COUNTER` converted to ns on Windows), read together by the driver.
 fn calibrate(
     fp: &khr::calibrated_timestamps::Device,
     swapchain: vk::SwapchainKHR,
@@ -1511,12 +1958,18 @@ fn calibrate(
     ) {
         clock = clock.push(&mut local);
     }
+    let host_domain = preferred_host_time_domain();
     let info = [
         clock,
-        vk::CalibratedTimestampInfoKHR::default().time_domain(vk::TimeDomainKHR::CLOCK_MONOTONIC),
+        vk::CalibratedTimestampInfoKHR::default().time_domain(host_domain),
     ];
     let (times, _deviation) = unsafe { fp.get_calibrated_timestamps(&info) }.ok()?;
-    Some(times[0] as i64 - times[1] as i64)
+    calibration_offset_ns(
+        times[0],
+        times[1],
+        host_domain,
+        rpv_core::clock::qpc_frequency(),
+    )
 }
 
 fn color(v: f32) -> vk::ClearValue {
@@ -1638,5 +2091,104 @@ unsafe fn create_surface(
                 return Err(format!("combinação de janela não suportada: {d:?} / {w:?}").into());
             }
         })
+    }
+}
+
+fn pick_composite_alpha(supported: vk::CompositeAlphaFlagsKHR) -> vk::CompositeAlphaFlagsKHR {
+    for mode in [
+        vk::CompositeAlphaFlagsKHR::OPAQUE,
+        vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED,
+        vk::CompositeAlphaFlagsKHR::POST_MULTIPLIED,
+        vk::CompositeAlphaFlagsKHR::INHERIT,
+    ] {
+        if supported.contains(mode) {
+            return mode;
+        }
+    }
+    vk::CompositeAlphaFlagsKHR::OPAQUE
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn composite_alpha_falls_back_to_supported_surface_flag() {
+        assert_eq!(
+            pick_composite_alpha(
+                vk::CompositeAlphaFlagsKHR::OPAQUE | vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED
+            ),
+            vk::CompositeAlphaFlagsKHR::OPAQUE
+        );
+        assert_eq!(
+            pick_composite_alpha(vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED),
+            vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED
+        );
+        assert_eq!(
+            pick_composite_alpha(vk::CompositeAlphaFlagsKHR::POST_MULTIPLIED),
+            vk::CompositeAlphaFlagsKHR::POST_MULTIPLIED
+        );
+        assert_eq!(
+            pick_composite_alpha(vk::CompositeAlphaFlagsKHR::INHERIT),
+            vk::CompositeAlphaFlagsKHR::INHERIT
+        );
+        assert_eq!(
+            pick_composite_alpha(vk::CompositeAlphaFlagsKHR::empty()),
+            vk::CompositeAlphaFlagsKHR::OPAQUE
+        );
+    }
+
+    #[test]
+    fn qpc_domain_and_calibration_convert_between_ticks_and_monotonic_ns() {
+        let freq = Some(10_000_000_i64); // 10 MHz -> 100 ns/tick
+        assert!(is_native_host_domain(
+            vk::TimeDomainKHR::QUERY_PERFORMANCE_COUNTER,
+            freq
+        ));
+        assert!(!is_native_host_domain(
+            vk::TimeDomainKHR::QUERY_PERFORMANCE_COUNTER,
+            None
+        ));
+
+        // Direct QPC domain converts raw ticks <-> monotonic ns without extra offset.
+        let ns = present_time_to_monotonic_ns(
+            vk::TimeDomainKHR::QUERY_PERFORMANCE_COUNTER,
+            25_000_000,
+            0,
+            freq,
+        );
+        assert_eq!(ns, 2_500_000_000);
+        assert_eq!(
+            monotonic_ns_to_target_time(vk::TimeDomainKHR::QUERY_PERFORMANCE_COUNTER, ns, 0, freq),
+            25_000_000
+        );
+
+        // Local swapchain domain (ns) calibrated against Windows QPC ticks.
+        let offset = calibration_offset_ns(
+            5_000_000_000,
+            25_000_000,
+            vk::TimeDomainKHR::QUERY_PERFORMANCE_COUNTER,
+            freq,
+        )
+        .unwrap();
+        assert_eq!(offset, 2_500_000_000);
+        assert_eq!(
+            present_time_to_monotonic_ns(
+                vk::TimeDomainKHR::PRESENT_STAGE_LOCAL_EXT,
+                5_016_666_000,
+                offset,
+                freq
+            ),
+            2_516_666_000
+        );
+        assert_eq!(
+            monotonic_ns_to_target_time(
+                vk::TimeDomainKHR::PRESENT_STAGE_LOCAL_EXT,
+                2_516_666_000,
+                offset,
+                freq
+            ),
+            5_016_666_000
+        );
     }
 }

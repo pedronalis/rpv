@@ -47,9 +47,19 @@ pub struct ScriptInfo {
     /// `Kerning:` from `[Script Info]`. libass defaults to off when the line is absent.
     pub kerning: Option<bool>,
     pub wrap_style: Option<u8>,
+    /// `Collisions:` from `[Script Info]` (`Normal` or `Reverse`).
+    pub collisions: Option<Collisions>,
     pub ycbcr_matrix: Option<YcbcrMatrix>,
     /// Value of `Timer:`, the karaoke speed percentage (100.0 is normal speed).
     pub timer: Option<f64>,
+}
+
+/// `Collisions:` from `[Script Info]`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Collisions {
+    #[default]
+    Normal,
+    Reverse,
 }
 
 impl ScriptInfo {

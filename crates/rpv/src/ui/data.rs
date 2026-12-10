@@ -153,7 +153,7 @@ pub enum UpdateUi {
     Available(String),
     Downloading(String, Option<u8>),
     Installing(String),
-    Failed,
+    Failed(crate::update::UpdateErrorKind),
 }
 
 /// Everything the interface draws that comes from the player.
@@ -239,6 +239,8 @@ pub struct SettingsView {
     pub values: crate::settings::Settings,
     /// The engine refuses complete motion for this file (a restoration network runs).
     pub full_refused: bool,
+    /// The card has no optical-flow accelerator: every interpolation mode is unavailable.
+    pub no_optical_flow: bool,
     /// Every subtitle look, the player's own first; the active one is `values.sub_style`.
     pub looks: Vec<crate::sub_style::SubStyle>,
     /// The system's font families for the font list: the episode's attached ones first.
@@ -295,6 +297,7 @@ impl SettingsView {
             subtitle: language_choices(&values.sub_lang, streams, StreamKind::Subtitle, lang),
             values: values.clone(),
             full_refused: false,
+            no_optical_flow: false,
             looks: Vec::new(),
             families: Vec::new(),
             can_copy: false,
@@ -406,8 +409,18 @@ pub enum Notice {
     NotSaved,
     /// A changed setting could not be put to work; the previous one is back.
     NotApplied,
+    /// A file could not be opened; the currently playing video stays intact.
+    CannotOpen,
+    /// Subtitle delay adjustment in milliseconds (`z`/`x`/`Shift+Z`).
+    SubDelay(i32),
+    /// Audio delay adjustment in milliseconds (`Ctrl+-`/`Ctrl+=`/`Ctrl+0`).
+    AudioDelay(i32),
+    /// Playback speed in hundredths (`100` = `1.0×`, `[`/`]`/`Backspace`).
+    Speed(u16),
     /// The interpolation mode `u` turned to; `None`: it cannot be built (image quality off).
     Interp(Option<crate::interp::Mode>),
+    /// Dolby Vision Profile 5 (IPT-PQ-C2) is not decoded natively; colors may look wrong.
+    DolbyVisionProfile5,
 }
 
 /// How long a notice stays on screen.
@@ -425,6 +438,22 @@ impl Notice {
         } else {
             format!("{sign}{}", Msg::SeekSeconds.fill(lang, magnitude))
         }
+    }
+
+    /// "+100 ms", "−50 ms", "0 ms": compact numeric text for subtitle/audio delay notices.
+    pub fn delay_text(ms: i32) -> String {
+        if ms == 0 {
+            "0 ms".into()
+        } else if ms > 0 {
+            format!("+{ms} ms")
+        } else {
+            format!("\u{2212}{} ms", ms.unsigned_abs())
+        }
+    }
+
+    /// "1,25×" in Portuguese, "1.25×" in the other languages.
+    pub fn speed_text(hundredths: u16, lang: UiLang) -> String {
+        format!("{}×", lang.decimal(f64::from(hundredths) / 100.0, 2))
     }
 }
 
@@ -583,6 +612,12 @@ impl UiState {
         (self.section, self.scroll) = (0, 0.0);
         self.close_looks();
     }
+    /// Closes any open panel and clears transient looks/font-search/rename state.
+    pub fn close(&mut self) {
+        self.panel = Panel::None;
+        (self.section, self.scroll) = (0, 0.0);
+        self.close_looks();
+    }
     /// Opens section `section` of the one-column panel, at its top.
     pub fn open_section(&mut self, section: u8) {
         (self.section, self.scroll) = (section, 0.0);
@@ -672,6 +707,7 @@ pub fn codec_name(codec: &rpv_core::Codec) -> String {
         Pcm => "PCM",
         Ass => "ASS",
         Srt => "SRT",
+        MovText => "TX3G",
         Pgs => "PGS",
         VobSub => "VobSub",
         WebVtt => "WebVTT",
@@ -780,20 +816,28 @@ pub fn track_items(
             let code = s.language.as_deref();
             let language = code.and_then(|c| language_name(c, lang));
             let title = s.title.clone().filter(|t| !t.trim().is_empty());
-            let name = match (language, title) {
-                (Some(language), _) => match reading.region {
-                    Some(region) if region.is_script() || code.and_then(key).is_some_and(split) => {
-                        format!("{language} ({})", region.msg().text(lang))
-                    }
-                    _ => language,
-                },
-                (None, Some(title)) => title,
-                (None, None) => Msg::Track.fill(lang, n + 1),
-            };
-            let detail = if s.language.is_some() {
-                detail(reading, lang)
-            } else {
-                None
+            let (name, detail) = match (language, title) {
+                (Some(language), _) => {
+                    let name = match reading.region {
+                        Some(region)
+                            if region.is_script() || code.and_then(key).is_some_and(split) =>
+                        {
+                            format!("{language} ({})", region.msg().text(lang))
+                        }
+                        _ => language,
+                    };
+                    (name, detail(reading, lang))
+                }
+                (None, Some(title)) => {
+                    let title_reading = read(None, Some(&title), false, subtitle);
+                    let detail = if s.forced && !title_reading.tags.contains(&Msg::TagForced) {
+                        Some(Msg::TagForced.text(lang).to_owned())
+                    } else {
+                        None
+                    };
+                    (title, detail)
+                }
+                (None, None) => (Msg::Track.fill(lang, n + 1), detail(reading, lang)),
             };
             let rank = code
                 .and_then(key)
@@ -955,9 +999,13 @@ pub fn size_text(bytes: u64, lang: UiLang) -> String {
 pub fn color_text(primaries: u16, transfer: u16) -> Option<String> {
     let primaries = match primaries {
         1 => "BT.709",
+        4 => "BT.470M",
         5 | 6 => "BT.601",
+        7 => "SMPTE 240M",
+        8 => "Film",
         9 => "BT.2020",
         11 | 12 => "P3",
+        22 => "EBU 3213",
         _ => return None,
     };
     Some(match transfer {
@@ -1021,6 +1069,7 @@ pub fn pipeline(
         .map(|m| m.text(lang).to_owned())
     };
     let interp_on = stats.interp != Mode::Off && !stats.interp_preparing;
+    let no_flow = crate::stats::InterpOff::Engine(crate::stats::EngineReason::NoOpticalFlow);
     let interpolation = if interp_on {
         let stepped = match &stats.interp_off {
             Some(crate::stats::InterpOff::Full(why)) => Some(full_off_text(why, lang)),
@@ -1060,7 +1109,12 @@ pub fn pipeline(
         Stage {
             label: Msg::Interpolation.text(lang).into(),
             node: Node::Off,
-            value: mode_name(stats.interp_setting),
+            // A card without optical flow has no mode to name.
+            value: if stats.interp_off == Some(no_flow) {
+                Some(Msg::Unavailable.text(lang).into())
+            } else {
+                mode_name(stats.interp_setting)
+            },
             detail: None,
             cost: None,
             why: if stats.interp_preparing && stats.interp != Mode::Off {
@@ -1144,6 +1198,24 @@ fn restoration_stage(stats: &crate::stats::Stats, hz: Option<f64>, lang: UiLang)
     }
 }
 
+/// Localized UI text for a typed engine failure/refusal reason.
+fn engine_reason_text(reason: crate::stats::EngineReason, lang: UiLang) -> String {
+    use crate::stats::EngineReason;
+    match reason {
+        EngineReason::OutOfMemory => Msg::NoVideoMemory.text(lang).into(),
+        EngineReason::ModelMissing => Msg::ModelMissing.text(lang).into(),
+        EngineReason::SelfTestFailed => Msg::SelfTestFailed.text(lang).into(),
+        EngineReason::CouldNotKeepUp => Msg::CouldNotKeepUpPlain.text(lang).into(),
+        EngineReason::BesideRestoration => {
+            Msg::YieldsToRestoration.fill(lang, Msg::Full.text(lang))
+        }
+        EngineReason::MotionUnavailable => Msg::InterpUnavailable.text(lang).into(),
+        EngineReason::NoOpticalFlow => Msg::NoOpticalFlow.text(lang).into(),
+        EngineReason::Unsupported => Msg::EngineUnsupported.text(lang).into(),
+        EngineReason::Failed => Msg::EngineFailed.text(lang).into(),
+    }
+}
+
 /// Why the image graph is off, in the overlay's words.
 fn quality_off_text(off: &crate::stats::QualityOff, lang: UiLang) -> String {
     use crate::stats::QualityOff;
@@ -1151,7 +1223,7 @@ fn quality_off_text(off: &crate::stats::QualityOff, lang: UiLang) -> String {
         QualityOff::Setting => Msg::ImageQualityOff.text(lang).into(),
         QualityOff::NoVideoDecode => Msg::NoVideoDecode.text(lang).into(),
         QualityOff::NoFloat => Msg::NoFloatImages.text(lang).into(),
-        QualityOff::Failed(engine) => engine.clone(),
+        QualityOff::Failed(reason) => engine_reason_text(*reason, lang),
     }
 }
 
@@ -1172,14 +1244,17 @@ fn net_off_text(
         NetOff::NoInt8 => Msg::NoInt8,
         NetOff::NoRoom => Msg::NoVideoMemory,
         NetOff::Slow | NetOff::StepAboveSlice(..) | NetOff::TooFewDraws => {
-            let scale = match net {
-                Some(Net::Restore2xAnime | Net::Restore2xAnimeSd) => "2x",
-                Some(Net::Restore1xAnime | Net::Restore1xFilm) => "1x",
-                None => "",
+            return match net {
+                Some(Net::Restore2xAnime | Net::Restore2xAnimeSd) => {
+                    Msg::CouldNotKeepUp.fill(lang, "2x")
+                }
+                Some(Net::Restore1xAnime | Net::Restore1xFilm) => {
+                    Msg::CouldNotKeepUp.fill(lang, "1x")
+                }
+                None => Msg::CouldNotKeepUpPlain.text(lang).to_owned(),
             };
-            return Msg::CouldNotKeepUp.fill(lang, scale).trim().to_owned();
         }
-        NetOff::Failed(engine) => return engine.clone(),
+        NetOff::Failed(reason) => return engine_reason_text(*reason, lang),
     };
     msg.text(lang).into()
 }
@@ -1190,7 +1265,7 @@ fn interp_off_text(off: &crate::stats::InterpOff, lang: UiLang) -> String {
     match off {
         InterpOff::Setting => Msg::OffInSettings.text(lang).into(),
         InterpOff::Quality(q) => quality_off_text(q, lang),
-        InterpOff::Engine(engine) => engine.clone(),
+        InterpOff::Engine(reason) => engine_reason_text(*reason, lang),
         InterpOff::BesideNetwork => Msg::YieldsToNetwork.text(lang).into(),
         InterpOff::Full(why) => full_off_text(why, lang),
     }
@@ -1202,7 +1277,7 @@ fn full_off_text(off: &crate::neural::FullOff, lang: UiLang) -> String {
     match off {
         FullOff::Hdr => Msg::HdrVideo.text(lang).into(),
         FullOff::Restoration => Msg::YieldsToRestoration.fill(lang, Msg::Full.text(lang)),
-        FullOff::Refused(engine) | FullOff::Missing(engine) => engine.clone(),
+        FullOff::Refused(reason) | FullOff::Missing(reason) => engine_reason_text(*reason, lang),
         FullOff::Preparing => Msg::Preparing.text(lang).into(),
     }
 }
@@ -1554,6 +1629,38 @@ mod tests {
 
     /// The three states of the v2 mock: all working at 1080p, the interpolation off beside the
     /// 2x network at 720p, and the 2x network fallen back to 1x.
+    #[test]
+    fn a_card_without_optical_flow_shows_interpolation_unavailable_with_its_reason() {
+        use crate::stats::{EngineReason, InterpOff};
+        let (facts, mut stats) = overlay_case(1);
+        stats.interp_setting = crate::interp::Mode::Camera;
+        stats.interp = crate::interp::Mode::Off;
+        stats.interp_off = Some(InterpOff::Engine(EngineReason::NoOpticalFlow));
+        let mut reasons = Vec::new();
+        for lang in UiLang::ALL {
+            let p = pipeline(&facts, &stats, false, lang);
+            let stage = &p.stages[2];
+            assert_eq!(stage.label, Msg::Interpolation.text(lang));
+            assert_eq!(stage.node, Node::Off);
+            assert_eq!(stage.value.as_deref(), Some(Msg::Unavailable.text(lang)));
+            assert_eq!(stage.why.as_deref(), Some(Msg::NoOpticalFlow.text(lang)));
+            reasons.push(Msg::NoOpticalFlow.text(lang));
+        }
+        assert_eq!(
+            reasons,
+            [
+                "placa sem fluxo óptico",
+                "no optical flow on this card",
+                "显卡不支持光流",
+                "GPU がオプティカルフロー非対応",
+            ]
+        );
+        // The interpolation the card can run names its mode, as before.
+        stats.interp_off = Some(InterpOff::Engine(EngineReason::Failed));
+        let p = pipeline(&facts, &stats, false, UiLang::Pt);
+        assert_eq!(p.stages[2].value.as_deref(), Some("Câmera"));
+    }
+
     fn overlay_case(state: u8) -> (MediaFacts, crate::stats::Stats) {
         use crate::{interp::Mode, neural::Net, neural::NetOff, stats::InterpOff};
         let (w, h, bits) = if state == 1 {
@@ -1723,13 +1830,68 @@ mod tests {
             assert_eq!(stage.why.as_deref(), Some("qualidade de imagem desligada"));
         }
         assert!(p.stages[1].cost.is_none());
-        // The engine's own words, as it said them.
-        stats.interp_off = Some(InterpOff::Engine("no optical flow on this device".into()));
+        // Typed engine reasons are localized in every interface language.
+        stats.interp_off = Some(InterpOff::Engine(crate::stats::EngineReason::NoOpticalFlow));
         let p = pipeline(&facts, &stats, false, UiLang::Zh);
+        assert_eq!(p.stages[2].why.as_deref(), Some("显卡不支持光流"));
+
+        // NetOff::Slow without a known network uses CouldNotKeepUpPlain (never "は追いつけず").
         assert_eq!(
-            p.stages[2].why.as_deref(),
-            Some("no optical flow on this device")
+            net_off_text(&crate::neural::NetOff::Slow, None, UiLang::Ja),
+            "追いつけず"
         );
+        // No raw English engine reason leaks into Pt/Zh/Ja.
+        for reason in crate::stats::EngineReason::ALL {
+            let en = engine_reason_text(*reason, UiLang::En);
+            for lang in [UiLang::Pt, UiLang::Zh, UiLang::Ja] {
+                let localized = engine_reason_text(*reason, lang);
+                assert!(!localized.is_empty());
+                assert_ne!(
+                    localized, en,
+                    "EngineReason::{reason:?} leaked English into {lang:?}"
+                );
+            }
+        }
+        // `und` + forced track never duplicates title tags and still surfaces Forced when unnamed.
+        let mut und_unnamed = stream(
+            10,
+            rpv_core::StreamKind::Subtitle,
+            rpv_core::Codec::Srt,
+            Some("und"),
+            None,
+        );
+        und_unnamed.forced = true;
+        let mut und_titled = stream(
+            11,
+            rpv_core::StreamKind::Subtitle,
+            rpv_core::Codec::Srt,
+            Some("und"),
+            Some("Signs"),
+        );
+        und_titled.forced = true;
+        let mut und_forced_title = stream(
+            12,
+            rpv_core::StreamKind::Subtitle,
+            rpv_core::Codec::Srt,
+            Some("und"),
+            Some("Forced"),
+        );
+        und_forced_title.forced = true;
+        let und_items = track_items(
+            &[und_unnamed, und_titled, und_forced_title],
+            rpv_core::StreamKind::Subtitle,
+            None,
+            &[],
+            None,
+            UiLang::Pt,
+        );
+        let find = |id| und_items.iter().find(|it| it.id == Some(id)).unwrap();
+        assert_eq!(find(10).name, "Faixa 1");
+        assert_eq!(find(10).detail.as_deref(), Some("Forçada"));
+        assert_eq!(find(11).name, "Signs");
+        assert_eq!(find(11).detail.as_deref(), Some("Forçada"));
+        assert_eq!(find(12).name, "Forced");
+        assert_eq!(find(12).detail, None);
 
         assert_eq!(missed_text(1204, UiLang::Pt), "1.204 quadros perdidos");
         assert_eq!(color_text(9, 16).as_deref(), Some("BT.2020 PQ"));

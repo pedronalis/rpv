@@ -1,6 +1,6 @@
 use super::contour::{pack, planes};
 use super::*;
-use rpv_image::edi::edi_2x;
+use rpv_image::edi::edi_2x_gated;
 use std::path::PathBuf;
 
 fn fixture(name: &str) -> Vec<f64> {
@@ -213,7 +213,7 @@ fn edge_plane_matches_the_cpu_reference_on_the_fixtures_and_a_real_picture() {
         };
         let drawn = draw(ctx.clone(), edge_settings(extent, depth, true), &bytes, 1);
         let got = plane_codes(drawn.plane.as_ref().unwrap(), extent);
-        let want = edi_2x(&codes, extent[0], extent[1]).unwrap();
+        let want = edi_2x_gated(&codes, extent[0], extent[1], &[0.0; 8]).unwrap();
         // UNORM16 storage steps 0.0039 codes and every value agrees to that step except where
         // the f32 gradient angle can land in the neighbouring bucket: within a hair of a bucket
         // edge (axis-aligned strokes sit on 0/90 degrees, diagonals on +-45) or where the tensor
@@ -277,7 +277,7 @@ fn edge_picture_matches_the_reference_conversion_and_keeps_the_chroma() {
         1,
     );
     let twice = extent.map(|n| n * 2);
-    let rounded: Vec<u8> = edi_2x(&codes, extent[0], extent[1])
+    let rounded: Vec<u8> = edi_2x_gated(&codes, extent[0], extent[1], &[0.0; 8])
         .unwrap()
         .iter()
         .map(|v| v.round() as u8)
@@ -363,13 +363,13 @@ fn edge_with_guided_chroma_matches_the_guided_reference_at_the_enlarged_position
     let plain = draw(ctx.clone(), edge_settings(extent, 8, true), &bytes, 1);
     // Reference: 4:4:4 at 2x, luma the enlarged plane, chroma the guided reconstruction at
     // each enlarged pixel centre (source luma position at/2 - 1/4) with that luma as the guide.
-    let big = edi_2x(&codes, extent[0], extent[1]).unwrap();
+    let big = edi_2x_gated(&codes, extent[0], extent[1], &[0.0; 8]).unwrap();
     let (tw, th) = (twice[0] as usize, twice[1] as usize);
     let mut planar: Vec<u8> = big.iter().map(|v| v.round() as u8).collect();
     for chroma in [&cb, &cr] {
         for y in 0..th {
             for x in 0..tw {
-                let v = rpv_image::restore::chroma_guided_at(
+                let v = rpv_image::restore::recon::chroma_cfl_at(
                     chroma,
                     &codes,
                     extent,

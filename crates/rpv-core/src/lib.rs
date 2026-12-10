@@ -3,9 +3,10 @@ pub mod clock;
 pub mod cover;
 pub mod hdr;
 pub mod md5;
+pub mod pool;
 pub mod video_metadata;
 pub use rpv_image::restore::level::{Codec as QuantizerCodec, Quantizer};
-pub use video_metadata::VideoMetadata;
+pub use video_metadata::{BlockQpMap, VideoMetadata};
 pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug)]
@@ -56,6 +57,7 @@ pub enum Codec {
     Pcm,
     Ass,
     Srt,
+    MovText,
     Pgs,
     VobSub,
     WebVtt,
@@ -175,6 +177,11 @@ pub trait Demuxer: Send {
     fn display_shape(&self, _stream: u32) -> Option<[u32; 2]> {
         None
     }
+    /// Clockwise display rotation in degrees (0, 90, 180, or 270) declared by the container
+    /// (for example, MP4 `tkhd` transformation matrix).
+    fn rotation_degrees(&self, _stream: u32) -> u16 {
+        0
+    }
     /// Block alignment and coded bitrate; absent when the codec carries them itself.
     fn audio_coding(&self, _stream: u32) -> AudioCoding {
         AudioCoding::default()
@@ -200,6 +207,31 @@ pub trait Demuxer: Send {
     /// Speaker mask (WAVE_FORMAT_EXTENSIBLE bits) the container states for an audio stream
     /// whose codec carries none.
     fn audio_channel_mask(&self, _stream: u32) -> Option<u64> {
+        None
+    }
+    /// Dolby Vision profile (`dv_profile` in `dvcC`/`dvvC`/`dvwC` or Matroska
+    /// `BlockAdditionMapping`), when declared by the container for this video stream.
+    fn dolby_vision_profile(&self, _stream: u32) -> Option<u8> {
+        None
+    }
+    /// `BlockAdditions` payload for `BlockAddID == id` on the packet returned by the last
+    /// `read_packet` call (used by Matroska WebVTT cue settings/identifiers).
+    fn packet_block_addition(&self, _id: u64) -> Option<&[u8]> {
+        None
+    }
+    /// True when `stream` uses WebM WebVTT packet framing (`D_WEBVTT/*`) rather than
+    /// Matroska (`S_TEXT/WEBVTT`).
+    fn is_webm_subtitle(&self, _stream: u32) -> bool {
+        false
+    }
+    /// Byte offset where the next unread cluster or block begins, when the container
+    /// supports byte-bounded pre-seek subtitle recovery.
+    fn stream_byte_position(&self) -> Option<u64> {
+        None
+    }
+    /// Nominal picture duration declared by the container header (e.g. Matroska `DefaultDuration`),
+    /// avoiding a second file open just to inspect frame step.
+    fn default_frame_duration(&self, _stream: u32) -> Option<std::time::Duration> {
         None
     }
 }
@@ -257,6 +289,7 @@ pub fn next_picture_id() -> u64 {
 pub struct VideoFrame {
     identity: u64,
     metadata: Box<VideoMetadata>,
+    block_qp: Option<std::sync::Arc<BlockQpMap>>,
     pub pts: i64,
     pub width: u32,
     pub height: u32,
@@ -272,6 +305,7 @@ impl VideoFrame {
         Self {
             identity: next_picture_id(),
             metadata: Box::new(VideoMetadata::legacy(parts.color, parts.format.bit_depth())),
+            block_qp: None,
             pts: parts.pts,
             width: parts.width,
             height: parts.height,
@@ -282,6 +316,12 @@ impl VideoFrame {
     }
     pub fn metadata(&self) -> VideoMetadata {
         *self.metadata
+    }
+    pub fn block_qp(&self) -> Option<&std::sync::Arc<BlockQpMap>> {
+        self.block_qp.as_ref()
+    }
+    pub fn set_block_qp(&mut self, map: Option<std::sync::Arc<BlockQpMap>>) {
+        self.block_qp = map;
     }
     pub fn with_metadata(mut self, metadata: VideoMetadata) -> Self {
         self.metadata = Box::new(metadata);
@@ -295,6 +335,9 @@ impl VideoFrame {
     }
     pub fn set_display_shape(&mut self, shape: Option<[u32; 2]>) {
         self.metadata.display_shape = shape;
+    }
+    pub fn set_rotation(&mut self, degrees: u16) {
+        self.metadata.rotation = degrees;
     }
 }
 

@@ -49,6 +49,7 @@ struct Gpu {
     instance: ash::Instance,
     physical: vk::PhysicalDevice,
     device: ash::Device,
+    pipeline_cache: std::sync::RwLock<vk::PipelineCache>,
     debug: Option<(ash::ext::debug_utils::Instance, vk::DebugUtilsMessengerEXT)>,
     queue: vk::Queue,
     family: u32,
@@ -91,10 +92,23 @@ unsafe impl DeviceOwner for Gpu {
     fn check(&self) -> rpv_image_vk::Result<()> {
         Ok(())
     }
+    fn pipeline_cache(&self) -> Option<&std::sync::RwLock<vk::PipelineCache>> {
+        Some(&self.pipeline_cache)
+    }
+    fn transfer_queue(&self) -> Option<(vk::Queue, u32)> {
+        Some((self.queue, self.family))
+    }
 }
 impl Drop for Gpu {
     fn drop(&mut self) {
         unsafe {
+            let cache = *self
+                .pipeline_cache
+                .get_mut()
+                .unwrap_or_else(|e| e.into_inner());
+            if cache != vk::PipelineCache::null() {
+                self.device.destroy_pipeline_cache(cache, None);
+            }
             self.device.destroy_device(None);
             if let Some((utils, messenger)) = &self.debug {
                 utils.destroy_debug_utils_messenger(*messenger, None);
@@ -191,6 +205,11 @@ fn open_gpu() -> Res<Arc<Gpu>> {
             create = create.push(&mut on_coop);
         }
         let device = instance.create_device(physical, &create, None)?;
+        let pipeline_cache = std::sync::RwLock::new(
+            device
+                .create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None)
+                .unwrap_or(vk::PipelineCache::null()),
+        );
         let debug = if validate {
             let utils = ash::ext::debug_utils::Instance::load(&entry, &instance);
             let messenger = utils.create_debug_utils_messenger(
@@ -241,6 +260,7 @@ fn open_gpu() -> Res<Arc<Gpu>> {
             instance,
             physical,
             device,
+            pipeline_cache,
             debug,
         }))
     }
@@ -578,7 +598,12 @@ fn model(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
     )?;
     let got = plan.run_once(gpu.queue, gpu.family, &input, false)?;
     if let Ok(path) = option(args, "--dump") {
-        std::fs::write(path, got.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
+        std::fs::write(
+            path,
+            got.iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<u8>>(),
+        )?;
     }
     let Some(want) = want else {
         println!("dumped {} values", got.len());
@@ -728,7 +753,10 @@ fn time(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
     if let Ok(path) = option(args, "--dump") {
         std::fs::write(
             path,
-            output.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(),
+            output
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<u8>>(),
         )?;
     }
     let idle = args.iter().any(|a| a == "--idle");
@@ -826,7 +854,8 @@ fn bundle(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
     let vdir = std::path::PathBuf::from(option(args, "--vectors")?);
     let index: Value = serde_json::from_slice(&std::fs::read(vdir.join("index.json"))?)?;
     let owner: Arc<dyn DeviceOwner> = gpu.clone();
-    let mut tsv = String::from("file\tcase\tinput\tmean_abs\tmax_abs\tgeneric_steps\tinput_packed\tpass\n");
+    let mut tsv =
+        String::from("file\tcase\tinput\tmean_abs\tmax_abs\tgeneric_steps\tinput_packed\tpass\n");
     let mut all_ok = true;
     let files: Vec<String> = std::iter::once("head".to_owned())
         .chain((0..5).map(|i| format!("block{i}")))
@@ -849,37 +878,64 @@ fn bundle(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
                 ))
             };
             let runs: Vec<(String, String)> = if file == "head" {
-                vec![("rgb0".into(), "head0_k2".into()), ("rgb1".into(), "head1_k2".into())]
+                vec![
+                    ("rgb0".into(), "head0_k2".into()),
+                    ("rgb1".into(), "head1_k2".into()),
+                ]
             } else {
                 vec![(format!("{file}_codes"), format!("{file}_k2"))]
             };
             for (inp, out) in runs {
                 let ((ipath, ishape), (opath, oshape)) = (tensor(&inp)?, tensor(&out)?);
                 let input: Vec<f32> = if ipath.extension().is_some_and(|e| e == "i8") {
-                    std::fs::read(&ipath)?.iter().map(|&b| f32::from(b as i8)).collect()
+                    std::fs::read(&ipath)?
+                        .iter()
+                        .map(|&b| f32::from(b as i8))
+                        .collect()
                 } else {
                     floats(&ipath)?
                 };
                 let want = floats(&opath)?;
-                let mut plan = Plan::new(owner.clone(), &model, [ishape[2], ishape[1]], Precision::Int8, NN_BUDGET)?;
+                let mut plan = Plan::new(
+                    owner.clone(),
+                    &model,
+                    [ishape[2], ishape[1]],
+                    Precision::Int8,
+                    NN_BUDGET,
+                )?;
                 if plan.input_shape() != [ishape[0], ishape[1], ishape[2]]
                     || plan.output_size() != [oshape[0], oshape[1], oshape[2]]
                 {
-                    return Err(format!("{file} {cname}: plan {:?} -> {:?}, stored {ishape:?} -> {oshape:?}",
-                        plan.input_shape(), plan.output_size()).into());
+                    return Err(format!(
+                        "{file} {cname}: plan {:?} -> {:?}, stored {ishape:?} -> {oshape:?}",
+                        plan.input_shape(),
+                        plan.output_size()
+                    )
+                    .into());
                 }
                 let got = plan.run_once(gpu.queue, gpu.family, &input, false)?;
                 let (mut sum, mut max) = (0.0f64, 0.0f64);
                 for (g, w) in got.iter().zip(&want) {
                     let d = (f64::from(*g) - f64::from(*w)).abs();
                     sum += d;
-                    max = if d.is_nan() || max.is_nan() { f64::NAN } else { max.max(d) };
+                    max = if d.is_nan() || max.is_nan() {
+                        f64::NAN
+                    } else {
+                        max.max(d)
+                    };
                 }
                 let mean = sum / want.len() as f64;
-                let pass = got.len() == want.len() && mean <= 1e-4 && max <= 1e-2 && plan.generic_steps() == 0;
+                let pass = got.len() == want.len()
+                    && mean <= 1e-4
+                    && max <= 1e-2
+                    && plan.generic_steps() == 0;
                 all_ok &= pass;
-                let row = format!("{file}\t{cname}\t{inp}\t{mean:.3e}\t{max:.3e}\t{}\t{}\t{}\n",
-                    plan.generic_steps(), plan.input_packed(), if pass { "pass" } else { "FAIL" });
+                let row = format!(
+                    "{file}\t{cname}\t{inp}\t{mean:.3e}\t{max:.3e}\t{}\t{}\t{}\n",
+                    plan.generic_steps(),
+                    plan.input_packed(),
+                    if pass { "pass" } else { "FAIL" }
+                );
                 print!("{row}");
                 tsv += &row;
             }
@@ -1065,7 +1121,17 @@ fn rife_equal(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
         let src = source_buffer(gpu, u64::from(w * h) * 16)?;
         let source = (src.1, u64::from(w * h) * 16);
         // The vectors are the chain with the hold on, whatever the default or the environment says.
-        let new = || Rife::new_with_hold(owner.clone(), &manifest, &msha, [w, h], source, NN_BUDGET, true);
+        let new = || {
+            Rife::new_with_hold(
+                owner.clone(),
+                &manifest,
+                &msha,
+                [w, h],
+                source,
+                NN_BUDGET,
+                true,
+            )
+        };
         let push = |r: &mut Rife, input: &str, cut: bool| -> Res<u64> {
             let (data, shape) = tensor(input)?;
             upload(&*owner, q, f, source.0, &to_quads(&bytes_f32(&data), shape))?;
@@ -1254,7 +1320,9 @@ fn rife_pair(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
     if !r.hold() {
         // Texels that would hold the whole picture: an off run that still read them shows picture k everywhere.
         let (buffer, len) = r.buffer("hold").ok_or("buffer")?;
-        let ones: Vec<u8> = std::iter::repeat_n(1f32.to_le_bytes(), len as usize / 4).flatten().collect();
+        let ones: Vec<u8> = std::iter::repeat_n(1f32.to_le_bytes(), len as usize / 4)
+            .flatten()
+            .collect();
         upload(&*owner, q, f, buffer, &ones)?;
     }
     for (i, input) in ["--input0", "--input1"].iter().enumerate() {
@@ -1280,7 +1348,10 @@ fn rife_pair(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
         // What decided where picture k shows: the fit cells then the hold texels, planar.
         let (pw, ph) = (w.div_ceil(64) as usize * 64, h.div_ceil(64) as usize * 64);
         let mut out = Vec::new();
-        for (name, shape) in [("fit", [16, ph / 8, pw / 8]), ("hold", [2, ph / 32, pw / 32])] {
+        for (name, shape) in [
+            ("fit", [16, ph / 8, pw / 8]),
+            ("hold", [2, ph / 32, pw / 32]),
+        ] {
             let (buffer, len) = r.buffer(name).ok_or("buffer")?;
             let map = from_quads(&download(&*owner, q, f, buffer, len)?, shape, false);
             // With the hold off nothing is held: the map says so, whatever the unused texels contain.

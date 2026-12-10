@@ -7,7 +7,7 @@ use std::{
 };
 
 #[test]
-fn denied_priority_skips_rasterization_without_stalling_preroll() {
+fn denied_priority_keeps_subtitles_rendering_with_warning() {
     #[repr(C)]
     struct Filter {
         code: u16,
@@ -79,25 +79,27 @@ fn denied_priority_skips_rasterization_without_stalling_preroll() {
     loop {
         if let Some(frame) = worker.request(scene.clone(), 1100, 6) {
             assert!(
-                frame.images.is_empty(),
-                "failed priority must not run the rasterizer"
+                !frame.images.is_empty(),
+                "denied setpriority must keep subtitles rendering instead of disabling them"
             );
             break;
         }
         assert!(
             Instant::now() < deadline,
-            "failed raster worker holds audio in preroll"
+            "raster worker stalled when setpriority was denied"
         );
         std::thread::sleep(Duration::from_millis(2));
     }
     let mut later = (*scene).clone();
     later.id = 2;
     later.generation = 2;
-    assert!(
-        worker
-            .request(Arc::new(later), 1100, 6)
-            .unwrap()
-            .images
-            .is_empty()
-    );
+    let deadline2 = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(frame) = worker.request(Arc::new(later.clone()), 1100, 6) {
+            assert!(!frame.images.is_empty());
+            break;
+        }
+        assert!(Instant::now() < deadline2);
+        std::thread::sleep(Duration::from_millis(2));
+    }
 }

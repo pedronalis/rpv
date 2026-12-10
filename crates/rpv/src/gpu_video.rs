@@ -1,5 +1,5 @@
 use super::*;
-use rpv::planar::Upload;
+use rpv::planar::UploadLayout;
 use rpv::playback::Frame;
 
 pub(super) struct Buffer {
@@ -10,7 +10,9 @@ pub(super) struct Buffer {
 pub(super) struct VideoGpu {
     composition: Option<Composition>,
     upload: Option<PlanarGpu>,
-    retained: Option<rpv_vkvideo::GpuFrame>,
+    latest: Option<rpv_vkvideo::GpuFrame>,
+    retained: [Option<rpv_vkvideo::GpuFrame>; FRAMES_IN_FLIGHT],
+    bound_views: [Option<([vk::ImageView; 3], vk::ImageLayout)>; FRAMES_IN_FLIGHT],
     output: Buffer,
     image: vk::Image,
     memory: vk::DeviceMemory,
@@ -20,20 +22,33 @@ pub(super) struct VideoGpu {
     layout: vk::PipelineLayout,
     descriptor_layout: vk::DescriptorSetLayout,
     pool: vk::DescriptorPool,
-    set: vk::DescriptorSet,
+    sets: [vk::DescriptorSet; FRAMES_IN_FLIGHT],
     pub(super) width: u32,
     pub(super) height: u32,
     /// Shape the container declares for these pictures (see `rpv::display_shape`).
     pub(super) shape: Option<[u32; 2]>,
+    /// Clockwise display rotation in degrees (0, 90, 180, or 270).
+    pub(super) rotation: u16,
+}
+impl VideoGpu {
+    pub(super) fn rendered_canvas(&self) -> Option<(vk::Image, vk::Format, [u32; 2])> {
+        self.composition
+            .as_ref()
+            .filter(|c| c.visible.is_some())
+            .map(|c| (c.image, c.format, [c.extent.width, c.extent.height]))
+    }
 }
 struct PlanarGpu {
     images: [vk::Image; 3],
     memories: [vk::DeviceMemory; 3],
     views: [vk::ImageView; 3],
-    staging: Buffer,
+    staging: [Buffer; FRAMES_IN_FLIGHT],
+    mapped: [*mut u8; FRAMES_IN_FLIGHT],
     widths: [u32; 3],
     heights: [u32; 3],
     depth: u32,
+    top: bool,
+    gbr: bool,
 }
 
 struct Composition {
@@ -217,15 +232,15 @@ impl Gpu {
             offset: 0,
             range: size,
         }];
+        let writes: [vk::WriteDescriptorSet<'_>; FRAMES_IN_FLIGHT] = std::array::from_fn(|i| {
+            vk::WriteDescriptorSet::default()
+                .dst_set(v.sets[i])
+                .dst_binding(4)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(&info)
+        });
         unsafe {
-            self.device.update_descriptor_sets(
-                &[vk::WriteDescriptorSet::default()
-                    .dst_set(v.set)
-                    .dst_binding(4)
-                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                    .buffer_info(&info)],
-                &[],
-            );
+            self.device.update_descriptor_sets(&writes, &[]);
         }
         Ok(Shifted {
             buffer,
@@ -265,141 +280,303 @@ impl Gpu {
             self.memory_type(bits, flags)
         })
     }
+}
 
-    fn create_video(&self, width: u32, height: u32) -> Res<VideoGpu> {
-        unsafe {
-            let size = width as u64 * height as u64 * 4;
-            let output = self.buffer_in(
-                size,
-                vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC,
-                vk::MemoryPropertyFlags::DEVICE_LOCAL,
-            )?;
-            let (image, memory) = self.transfer_image(width, height)?;
-            let bindings: Vec<_> = (0..5)
-                .map(|i| {
-                    vk::DescriptorSetLayoutBinding::default()
-                        .binding(i)
-                        .descriptor_type(if i >= 3 {
-                            vk::DescriptorType::STORAGE_BUFFER
-                        } else {
-                            vk::DescriptorType::SAMPLED_IMAGE
-                        })
-                        .descriptor_count(1)
-                        .stage_flags(vk::ShaderStageFlags::COMPUTE)
-                })
-                .collect();
-            let descriptor_layout = self.device.create_descriptor_set_layout(
-                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
-                None,
-            )?;
-            let layouts = [descriptor_layout];
-            let ranges = [vk::PushConstantRange::default()
-                .stage_flags(vk::ShaderStageFlags::COMPUTE)
-                .size(PARAMS as u32 * 4)];
-            let layout = self.device.create_pipeline_layout(
-                &vk::PipelineLayoutCreateInfo::default()
-                    .set_layouts(&layouts)
-                    .push_constant_ranges(&ranges),
-                None,
-            )?;
-            let words = ash::util::read_spv(&mut std::io::Cursor::new(include_bytes!(concat!(
-                env!("OUT_DIR"),
-                "/video.spv"
-            ))))?;
-            let scaled_words = ash::util::read_spv(&mut std::io::Cursor::new(include_bytes!(
-                concat!(env!("OUT_DIR"), "/video-scaled.spv")
-            )))?;
-            let shader = self
-                .device
-                .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)?;
-            let scaled_shader = self.device.create_shader_module(
-                &vk::ShaderModuleCreateInfo::default().code(&scaled_words),
-                None,
-            )?;
-            let stage = |module, name| {
-                vk::ComputePipelineCreateInfo::default()
-                    .stage(
-                        vk::PipelineShaderStageCreateInfo::default()
-                            .stage(vk::ShaderStageFlags::COMPUTE)
-                            .module(module)
-                            .name(name),
-                    )
-                    .layout(layout)
-            };
-            let result = self.device.create_compute_pipelines(
-                vk::PipelineCache::null(),
-                &[stage(shader, c"main"), stage(scaled_shader, c"scaled")],
-                None,
-            );
-            self.device.destroy_shader_module(shader, None);
-            self.device.destroy_shader_module(scaled_shader, None);
-            let pipelines = result.map_err(|(_, e)| e)?;
-            let (pipeline, scaled) = (pipelines[0], pipelines[1]);
-            let sizes = [
-                vk::DescriptorPoolSize {
-                    ty: vk::DescriptorType::STORAGE_BUFFER,
-                    descriptor_count: 2,
-                },
-                vk::DescriptorPoolSize {
-                    ty: vk::DescriptorType::SAMPLED_IMAGE,
-                    descriptor_count: 3,
-                },
-            ];
-            let pool = self.device.create_descriptor_pool(
-                &vk::DescriptorPoolCreateInfo::default()
-                    .max_sets(1)
-                    .pool_sizes(&sizes),
-                None,
-            )?;
-            let set = self.device.allocate_descriptor_sets(
-                &vk::DescriptorSetAllocateInfo::default()
-                    .descriptor_pool(pool)
-                    .set_layouts(&layouts),
-            )?[0];
-            let out_info = [vk::DescriptorBufferInfo {
-                buffer: output.handle,
-                offset: 0,
-                range: output.size,
-            }];
-            self.device.update_descriptor_sets(
-                &[vk::WriteDescriptorSet::default()
-                    .dst_set(set)
-                    .dst_binding(3)
-                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                    .buffer_info(&out_info)],
-                &[],
-            );
-            Ok(VideoGpu {
-                composition: None,
-                upload: None,
-                retained: None,
-                output,
-                image,
-                memory,
-                pipeline,
-                scaled,
-                layout,
-                descriptor_layout,
-                pool,
-                set,
-                width,
-                height,
-                shape: None,
-            })
+/// RAII guard for [`create_video_on`]: destroys every Vulkan handle allocated so far if any
+/// subsequent step fails, preventing handle and VRAM leaks on partial creation errors.
+struct VideoBuildGuard<'a> {
+    device: &'a ash::Device,
+    output: Option<Buffer>,
+    image: vk::Image,
+    memory: vk::DeviceMemory,
+    descriptor_layout: vk::DescriptorSetLayout,
+    layout: vk::PipelineLayout,
+    shader: vk::ShaderModule,
+    scaled_shader: vk::ShaderModule,
+    pipeline: vk::Pipeline,
+    scaled: vk::Pipeline,
+    pool: vk::DescriptorPool,
+}
+
+impl<'a> VideoBuildGuard<'a> {
+    fn new(device: &'a ash::Device, output: Buffer) -> Self {
+        Self {
+            device,
+            output: Some(output),
+            image: vk::Image::null(),
+            memory: vk::DeviceMemory::null(),
+            descriptor_layout: vk::DescriptorSetLayout::null(),
+            layout: vk::PipelineLayout::null(),
+            shader: vk::ShaderModule::null(),
+            scaled_shader: vk::ShaderModule::null(),
+            pipeline: vk::Pipeline::null(),
+            scaled: vk::Pipeline::null(),
+            pool: vk::DescriptorPool::null(),
         }
     }
-    fn create_planes(&self, u: &Upload) -> Res<PlanarGpu> {
+
+    fn finish(
+        mut self,
+        sets: [vk::DescriptorSet; FRAMES_IN_FLIGHT],
+        width: u32,
+        height: u32,
+    ) -> VideoGpu {
+        let output = self.output.take().expect("video output buffer present");
+        let video = VideoGpu {
+            composition: None,
+            upload: None,
+            latest: None,
+            retained: std::array::from_fn(|_| None),
+            bound_views: [None; FRAMES_IN_FLIGHT],
+            output,
+            image: std::mem::replace(&mut self.image, vk::Image::null()),
+            memory: std::mem::replace(&mut self.memory, vk::DeviceMemory::null()),
+            pipeline: std::mem::replace(&mut self.pipeline, vk::Pipeline::null()),
+            scaled: std::mem::replace(&mut self.scaled, vk::Pipeline::null()),
+            layout: std::mem::replace(&mut self.layout, vk::PipelineLayout::null()),
+            descriptor_layout: std::mem::replace(
+                &mut self.descriptor_layout,
+                vk::DescriptorSetLayout::null(),
+            ),
+            pool: std::mem::replace(&mut self.pool, vk::DescriptorPool::null()),
+            sets,
+            width,
+            height,
+            shape: None,
+            rotation: 0,
+        };
+        // Destroy temporary shader modules via Drop of the disarmed guard.
+        video
+    }
+}
+
+impl Drop for VideoBuildGuard<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            if self.shader != vk::ShaderModule::null() {
+                self.device.destroy_shader_module(self.shader, None);
+            }
+            if self.scaled_shader != vk::ShaderModule::null() {
+                self.device.destroy_shader_module(self.scaled_shader, None);
+            }
+            if self.pipeline != vk::Pipeline::null() {
+                self.device.destroy_pipeline(self.pipeline, None);
+            }
+            if self.scaled != vk::Pipeline::null() {
+                self.device.destroy_pipeline(self.scaled, None);
+            }
+            if self.pool != vk::DescriptorPool::null() {
+                self.device.destroy_descriptor_pool(self.pool, None);
+            }
+            if self.layout != vk::PipelineLayout::null() {
+                self.device.destroy_pipeline_layout(self.layout, None);
+            }
+            if self.descriptor_layout != vk::DescriptorSetLayout::null() {
+                self.device
+                    .destroy_descriptor_set_layout(self.descriptor_layout, None);
+            }
+            if self.image != vk::Image::null() {
+                self.device.destroy_image(self.image, None);
+            }
+            if self.memory != vk::DeviceMemory::null() {
+                self.device.free_memory(self.memory, None);
+            }
+            if let Some(output) = self.output.take() {
+                self.device.destroy_buffer(output.handle, None);
+                self.device.free_memory(output.memory, None);
+            }
+        }
+    }
+}
+
+fn create_video_on(
+    device: &ash::Device,
+    cache: vk::PipelineCache,
+    output: Buffer,
+    (image, memory): (vk::Image, vk::DeviceMemory),
+    width: u32,
+    height: u32,
+) -> Res<VideoGpu> {
+    let mut guard = VideoBuildGuard::new(device, output);
+    guard.image = image;
+    guard.memory = memory;
+    unsafe {
+        let bindings: Vec<_> = (0..5)
+            .map(|i| {
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(i)
+                    .descriptor_type(if i >= 3 {
+                        vk::DescriptorType::STORAGE_BUFFER
+                    } else {
+                        vk::DescriptorType::SAMPLED_IMAGE
+                    })
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::COMPUTE)
+            })
+            .collect();
+        guard.descriptor_layout = device.create_descriptor_set_layout(
+            &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
+            None,
+        )?;
+        let layouts = [guard.descriptor_layout];
+        let ranges = [vk::PushConstantRange::default()
+            .stage_flags(vk::ShaderStageFlags::COMPUTE)
+            .size(PARAMS as u32 * 4)];
+        guard.layout = device.create_pipeline_layout(
+            &vk::PipelineLayoutCreateInfo::default()
+                .set_layouts(&layouts)
+                .push_constant_ranges(&ranges),
+            None,
+        )?;
+        let words = ash::util::read_spv(&mut std::io::Cursor::new(include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/video.spv"
+        ))))?;
+        let scaled_words = ash::util::read_spv(&mut std::io::Cursor::new(include_bytes!(
+            concat!(env!("OUT_DIR"), "/video-scaled.spv")
+        )))?;
+        guard.shader = device
+            .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)?;
+        guard.scaled_shader = device.create_shader_module(
+            &vk::ShaderModuleCreateInfo::default().code(&scaled_words),
+            None,
+        )?;
+        let stage = |module, name| {
+            vk::ComputePipelineCreateInfo::default()
+                .stage(
+                    vk::PipelineShaderStageCreateInfo::default()
+                        .stage(vk::ShaderStageFlags::COMPUTE)
+                        .module(module)
+                        .name(name),
+                )
+                .layout(guard.layout)
+        };
+        let result = device.create_compute_pipelines(
+            cache,
+            &[
+                stage(guard.shader, c"main"),
+                stage(guard.scaled_shader, c"scaled"),
+            ],
+            None,
+        );
+        // Shader modules are no longer needed once pipeline creation returns.
+        device.destroy_shader_module(
+            std::mem::replace(&mut guard.shader, vk::ShaderModule::null()),
+            None,
+        );
+        device.destroy_shader_module(
+            std::mem::replace(&mut guard.scaled_shader, vk::ShaderModule::null()),
+            None,
+        );
+        let pipelines = match result {
+            Ok(p) => p,
+            Err((partial, e)) => {
+                for p in partial {
+                    if p != vk::Pipeline::null() {
+                        device.destroy_pipeline(p, None);
+                    }
+                }
+                return Err(e.into());
+            }
+        };
+        guard.pipeline = pipelines[0];
+        guard.scaled = pipelines[1];
+        let sizes = [
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::STORAGE_BUFFER,
+                descriptor_count: 2 * FRAMES_IN_FLIGHT as u32,
+            },
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::SAMPLED_IMAGE,
+                descriptor_count: 3 * FRAMES_IN_FLIGHT as u32,
+            },
+        ];
+        guard.pool = device.create_descriptor_pool(
+            &vk::DescriptorPoolCreateInfo::default()
+                .max_sets(FRAMES_IN_FLIGHT as u32)
+                .pool_sizes(&sizes),
+            None,
+        )?;
+        let set_layouts = [guard.descriptor_layout; FRAMES_IN_FLIGHT];
+        let allocated = device.allocate_descriptor_sets(
+            &vk::DescriptorSetAllocateInfo::default()
+                .descriptor_pool(guard.pool)
+                .set_layouts(&set_layouts),
+        )?;
+        let sets = [allocated[0], allocated[1]];
+        let out_buf = guard.output.as_ref().unwrap();
+        let out_info = [vk::DescriptorBufferInfo {
+            buffer: out_buf.handle,
+            offset: 0,
+            range: out_buf.size,
+        }];
+        let writes: [vk::WriteDescriptorSet<'_>; FRAMES_IN_FLIGHT] = std::array::from_fn(|i| {
+            vk::WriteDescriptorSet::default()
+                .dst_set(sets[i])
+                .dst_binding(3)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(&out_info)
+        });
+        device.update_descriptor_sets(&writes, &[]);
+        Ok(guard.finish(sets, width, height))
+    }
+}
+
+impl Gpu {
+    fn create_video(&self, width: u32, height: u32) -> Res<VideoGpu> {
+        let size = width as u64 * height as u64 * 4;
+        let output = self.buffer_in(
+            size,
+            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+        )?;
+        let (image, memory) = match self.transfer_image(width, height) {
+            Ok(pair) => pair,
+            Err(e) => unsafe {
+                self.device.destroy_buffer(output.handle, None);
+                self.device.free_memory(output.memory, None);
+                return Err(e);
+            },
+        };
+        self.with_pipeline_cache(|cache| {
+            create_video_on(&self.device, cache, output, (image, memory), width, height)
+        })
+    }
+    fn create_planes(&self, u: &UploadLayout, bytes_len: usize) -> Res<PlanarGpu> {
+        let s0 = self.buffer(bytes_len as u64, vk::BufferUsageFlags::TRANSFER_SRC)?;
+        let s1 = match self.buffer(bytes_len as u64, vk::BufferUsageFlags::TRANSFER_SRC) {
+            Ok(b) => b,
+            Err(e) => unsafe {
+                self.device.destroy_buffer(s0.handle, None);
+                self.device.free_memory(s0.memory, None);
+                return Err(e);
+            },
+        };
         let mut p = PlanarGpu {
             images: [vk::Image::null(); 3],
             memories: [vk::DeviceMemory::null(); 3],
             views: [vk::ImageView::null(); 3],
-            staging: self.buffer(u.bytes.len() as u64, vk::BufferUsageFlags::TRANSFER_SRC)?,
+            staging: [s0, s1],
+            mapped: [std::ptr::null_mut(); FRAMES_IN_FLIGHT],
             widths: u.widths,
             heights: u.heights,
             depth: u.depth,
+            top: u.top,
+            gbr: u.gbr,
         };
         let result = (|| {
             unsafe {
+                for slot in 0..FRAMES_IN_FLIGHT {
+                    p.mapped[slot] = self
+                        .device
+                        .map_memory(
+                            p.staging[slot].memory,
+                            0,
+                            p.staging[slot].size,
+                            vk::MemoryMapFlags::empty(),
+                        )?
+                        .cast::<u8>();
+                }
                 for i in 0..3 {
                     let format = if u.depth == 8 {
                         vk::Format::R8_UNORM
@@ -460,8 +637,13 @@ impl Gpu {
                 self.device.destroy_image(p.images[i], None);
                 self.device.free_memory(p.memories[i], None);
             }
-            self.device.destroy_buffer(p.staging.handle, None);
-            self.device.free_memory(p.staging.memory, None);
+            for slot in 0..FRAMES_IN_FLIGHT {
+                if !p.mapped[slot].is_null() {
+                    self.device.unmap_memory(p.staging[slot].memory);
+                }
+                self.device.destroy_buffer(p.staging[slot].handle, None);
+                self.device.free_memory(p.staging[slot].memory, None);
+            }
         }
     }
     pub fn draw_video(
@@ -482,7 +664,7 @@ impl Gpu {
     ) -> Res<Vec<Row>> {
         let hold = std::mem::take(&mut self.hold_still);
         self.still = false;
-        if self.quality_enabled {
+        if self.quality_enabled && frame.rotation_degrees() == 0 {
             let drawn = self.draw_quality(frame, synth, overlay, allow_gentle_cleanup, hold);
             if drawn.is_err()
                 && let Some(q) = self.quality.as_mut()
@@ -491,9 +673,10 @@ impl Gpu {
             }
             return drawn;
         }
-        // Retained leases, descriptors and uploads can change only after all graphics readers finish.
-        unsafe {
-            self.device.wait_for_fences(&self.fences, true, u64::MAX)?;
+        let f = self.frame;
+        self.wait_slot_fence(f)?;
+        if let Some(v) = self.video.as_mut() {
+            v.retained[f] = None;
         }
         // A seek or an open on the classic path: "rife2x" starts over, as on the quality one.
         if self.video_pts.is_none() {
@@ -501,16 +684,20 @@ impl Gpu {
         }
         self.prepare_subtitles();
         let (width, height, pts) = (frame.width(), frame.height(), frame.pts());
-        let shape = frame.display_shape();
-        // A new shape redraws the picture in another rectangle: start over as for a new size.
-        if self
-            .video
-            .as_ref()
-            .is_none_or(|v| v.width != width || v.height != height || v.shape != shape)
-        {
+        let rotation = frame.rotation_degrees();
+        let [disp_w, disp_h] = rpv::display_shape::rotated_dimensions([width, height], rotation);
+        let shape = frame
+            .display_shape()
+            .map(|d| rpv::display_shape::rotated_dimensions(d, rotation));
+        // A new shape or rotation redraws the picture in another rectangle: start over as for a new size.
+        if self.video.as_ref().is_none_or(|v| {
+            v.width != disp_w || v.height != disp_h || v.shape != shape || v.rotation != rotation
+        }) {
+            self.wait_all_fences()?;
             self.destroy_video();
-            let mut video = self.create_video(width, height)?;
+            let mut video = self.create_video(disp_w, disp_h)?;
             video.shape = shape;
+            video.rotation = rotation;
             self.video = Some(video);
         }
         let upload = self.video_pts != Some(pts);
@@ -522,16 +709,28 @@ impl Gpu {
             .as_ref()
             .is_none_or(|c| c.extent != self.sc.extent || c.format != self.sc.format)
         {
+            self.wait_all_fences()?;
             if let Some(old) = self.video.as_mut().unwrap().composition.take() {
                 self.destroy_composition(old);
             }
             let composition = self.create_composition()?;
             self.video.as_mut().unwrap().composition = Some(composition);
         }
-        let v = self.video.as_ref().unwrap();
-        let c = v.composition.as_ref().unwrap();
-        if self.lock_shift.is_some() && c.shifted.is_none() {
-            let shifted = self.create_shifted(v, c.extent)?;
+        let need_shifted = self.lock_shift.is_some()
+            && self
+                .video
+                .as_ref()
+                .unwrap()
+                .composition
+                .as_ref()
+                .unwrap()
+                .shifted
+                .is_none();
+        if need_shifted {
+            self.wait_all_fences()?;
+            let v = self.video.as_ref().unwrap();
+            let extent = v.composition.as_ref().unwrap().extent;
+            let shifted = self.create_shifted(v, extent)?;
             self.video
                 .as_mut()
                 .unwrap()
@@ -551,7 +750,10 @@ impl Gpu {
         }
         let cpu = if upload {
             match frame {
-                Frame::Cpu(f) => Some(Upload::new(f)?),
+                Frame::Cpu(f_cpu) => Some(rpv::planar::write_into(
+                    f_cpu,
+                    &mut self.cpu_upload_scratch,
+                )?),
                 _ => None,
             }
         } else {
@@ -568,27 +770,31 @@ impl Gpu {
                     p.widths != u.widths || p.heights != u.heights || p.depth != u.depth
                 })
             {
+                self.wait_all_fences()?;
                 if let Some(old) = self.video.as_mut().unwrap().upload.take() {
                     self.destroy_planes(old);
                 }
-                let p = self.create_planes(u)?;
-                self.video.as_mut().unwrap().upload = Some(p);
+                let p = self.create_planes(u, self.cpu_upload_scratch.len())?;
+                let v = self.video.as_mut().unwrap();
+                v.upload = Some(p);
+                v.bound_views = [None; FRAMES_IN_FLIGHT];
+            } else {
+                let p = self.video.as_mut().unwrap().upload.as_mut().unwrap();
+                p.top = u.top;
+                p.gbr = u.gbr;
             }
             let p = self.video.as_ref().unwrap().upload.as_ref().unwrap();
             unsafe {
-                let mapped = self.device.map_memory(
-                    p.staging.memory,
-                    0,
-                    p.staging.size,
-                    vk::MemoryMapFlags::empty(),
-                )?;
-                std::ptr::copy_nonoverlapping(u.bytes.as_ptr(), mapped.cast::<u8>(), u.bytes.len());
-                self.device.unmap_memory(p.staging.memory);
+                std::ptr::copy_nonoverlapping(
+                    self.cpu_upload_scratch.as_ptr(),
+                    p.mapped[f],
+                    self.cpu_upload_scratch.len(),
+                );
             }
             self.uploaded_bytes += u.payload;
         }
-        let (color, cw, ch, depth, packed, crop, top) = match frame {
-            Frame::Cpu(f) => {
+        let (cw, ch, depth, packed, crop, top, gbr) = match frame {
+            Frame::Cpu(_) => {
                 let p = self
                     .video
                     .as_ref()
@@ -596,10 +802,17 @@ impl Gpu {
                     .upload
                     .as_ref()
                     .ok_or("missing software planes")?;
-                (f.color, p.widths[1], p.heights[1], p.depth, 0, [0, 0], 0)
+                (
+                    p.widths[1],
+                    p.heights[1],
+                    p.depth,
+                    0,
+                    [0, 0],
+                    u32::from(p.top),
+                    p.gbr,
+                )
             }
             Frame::Gpu(f) => (
-                f.color,
                 width.div_ceil(2),
                 height.div_ceil(2),
                 if f.format == vk::Format::G8_B8R8_2PLANE_420_UNORM {
@@ -610,64 +823,71 @@ impl Gpu {
                 1,
                 f.crop,
                 1,
+                false,
             ),
         };
+        let resolved = frame.metadata().resolve_for(depth as u8, height);
+        let mut color = resolved.metadata.color.value;
+        if gbr && resolved.origins.matrix == rpv_core::video_metadata::Origin::Preset {
+            color.matrix = 0;
+        }
         let params = [
             width,
             height,
             cw,
             ch,
             depth,
-            u32::from(color.full_range),
-            color.matrix as u32,
+            u32::from(color.range == rpv_core::video_metadata::Range::Full),
+            u32::from(color.matrix),
             packed,
             crop[0],
             crop[1],
             top,
-            0,
+            u32::from(rotation),
             0,
             0,
             0,
             0,
         ];
-        if upload {
+        if upload || (compose && self.lock_shift.is_some()) {
             let v = self.video.as_mut().unwrap();
-            v.retained = match frame {
-                Frame::Gpu(f) => Some(f.clone()),
-                _ => None,
+            if upload {
+                v.latest = match frame {
+                    Frame::Gpu(g) => Some(g.clone()),
+                    _ => None,
+                };
+            }
+            v.retained[f] = match frame {
+                Frame::Gpu(g) => Some(g.clone()),
+                _ => v.latest.clone(),
             };
             let (views, layout) = match frame {
-                Frame::Gpu(f) => ([f.luma, f.chroma, f.chroma], vk::ImageLayout::GENERAL),
+                Frame::Gpu(g) => ([g.luma, g.chroma, g.chroma], vk::ImageLayout::GENERAL),
                 Frame::Cpu(_) => (
                     v.upload.as_ref().unwrap().views,
                     vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                 ),
             };
-            let infos = views.map(|view| {
-                [vk::DescriptorImageInfo::default()
-                    .image_view(view)
-                    .image_layout(layout)]
-            });
-            let writes: Vec<_> = (0..3)
-                .map(|i| {
+            if v.bound_views[f] != Some((views, layout)) {
+                let infos = views.map(|view| {
+                    [vk::DescriptorImageInfo::default()
+                        .image_view(view)
+                        .image_layout(layout)]
+                });
+                let writes: [vk::WriteDescriptorSet<'_>; 3] = std::array::from_fn(|i| {
                     vk::WriteDescriptorSet::default()
-                        .dst_set(v.set)
+                        .dst_set(v.sets[f])
                         .dst_binding(i as u32)
                         .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
                         .image_info(&infos[i])
-                })
-                .collect();
-            unsafe {
-                self.device.update_descriptor_sets(&writes, &[]);
+                });
+                unsafe {
+                    self.device.update_descriptor_sets(&writes, &[]);
+                }
+                v.bound_views[f] = Some((views, layout));
             }
         }
         self.upload_osd(overlay)?;
-        self.overlay_dirty = false;
-        let f = self.frame;
-        unsafe {
-            self.device
-                .wait_for_fences(&[self.fences[f]], true, u64::MAX)?;
-        }
         if let Some(profile) = &mut self.profile {
             profile.collect(&self.device, f)?;
         }
@@ -676,43 +896,153 @@ impl Gpu {
         let Some(index) = self.acquire_image(f)? else {
             return Ok(vec![]);
         };
-        let v = self.video.as_ref().unwrap();
         let cb = self.cmds[f];
         let e = self.sc.extent;
         let image = self.sc.images[index as usize];
-        unsafe {
-            self.device.reset_fences(&[self.fences[f]])?;
-            self.device
-                .reset_command_buffer(cb, vk::CommandBufferResetFlags::empty())?;
-            self.device.begin_command_buffer(
-                cb,
-                &vk::CommandBufferBeginInfo::default()
-                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
-            )?;
-            self.record_subtitle_uploads(cb);
-            if let Some(profile) = &mut self.profile {
-                // Its uploads wait at the stage the swapchain wait holds: no picture cost here.
-                profile.begin(
-                    &self.device,
+        let submit_res: Res<()> = (|| {
+            unsafe {
+                self.device
+                    .reset_command_buffer(cb, vk::CommandBufferResetFlags::empty())?;
+                self.device.begin_command_buffer(
                     cb,
-                    f,
-                    self.present_id + 1,
-                    upload,
-                    false,
-                    compose,
-                );
-            }
-            if let Some(u) = &cpu {
-                let p = v.upload.as_ref().unwrap();
-                for i in 0..3 {
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )?;
+                self.record_subtitle_uploads(cb);
+                if let Some(profile) = &mut self.profile {
+                    // Its uploads wait at the stage the swapchain wait holds: no picture cost here.
+                    profile.begin(
+                        &self.device,
+                        cb,
+                        f,
+                        self.present_id + 1,
+                        upload,
+                        false,
+                        compose,
+                    );
+                }
+                let v = self.video.as_ref().unwrap();
+                if let Some(u) = &cpu {
+                    let p = v.upload.as_ref().unwrap();
+                    for i in 0..3 {
+                        barrier(
+                            &self.device,
+                            cb,
+                            p.images[i],
+                            (
+                                vk::ImageLayout::UNDEFINED,
+                                vk::PipelineStageFlags2::COMPUTE_SHADER
+                                    | vk::PipelineStageFlags2::TRANSFER,
+                                vk::AccessFlags2::TRANSFER_WRITE,
+                            ),
+                            (
+                                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                                vk::PipelineStageFlags2::TRANSFER,
+                                vk::AccessFlags2::TRANSFER_WRITE,
+                            ),
+                        );
+                        let copy = [vk::BufferImageCopy::default()
+                            .buffer_offset(u.offsets[i])
+                            .image_subresource(
+                                vk::ImageSubresourceLayers::default()
+                                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                                    .layer_count(1),
+                            )
+                            .image_extent(vk::Extent3D {
+                                width: u.widths[i],
+                                height: u.heights[i],
+                                depth: 1,
+                            })];
+                        self.device.cmd_copy_buffer_to_image(
+                            cb,
+                            p.staging[f].handle,
+                            p.images[i],
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            &copy,
+                        );
+                        barrier(
+                            &self.device,
+                            cb,
+                            p.images[i],
+                            (
+                                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                                vk::PipelineStageFlags2::TRANSFER,
+                                vk::AccessFlags2::TRANSFER_WRITE,
+                            ),
+                            (
+                                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                                vk::AccessFlags2::SHADER_SAMPLED_READ,
+                            ),
+                        );
+                    }
+                }
+                if let Some(profile) = &self.profile {
+                    profile.mark(&self.device, cb, f, 1);
+                }
+                if upload {
+                    let before_compute = [vk::MemoryBarrier2::default()
+                        .src_stage_mask(
+                            vk::PipelineStageFlags2::COMPUTE_SHADER
+                                | vk::PipelineStageFlags2::TRANSFER,
+                        )
+                        .src_access_mask(
+                            vk::AccessFlags2::SHADER_STORAGE_WRITE
+                                | vk::AccessFlags2::TRANSFER_WRITE,
+                        )
+                        .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                        .dst_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)];
+                    self.device.cmd_pipeline_barrier2(
+                        cb,
+                        &vk::DependencyInfo::default().memory_barriers(&before_compute),
+                    );
+                    self.device
+                        .cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, v.pipeline);
+                    self.device.cmd_bind_descriptor_sets(
+                        cb,
+                        vk::PipelineBindPoint::COMPUTE,
+                        v.layout,
+                        0,
+                        &[v.sets[f]],
+                        &[],
+                    );
+                    self.device.cmd_push_constants(
+                        cb,
+                        v.layout,
+                        vk::ShaderStageFlags::COMPUTE,
+                        0,
+                        std::slice::from_raw_parts(params.as_ptr().cast::<u8>(), PARAMS * 4),
+                    );
+                    self.device
+                        .cmd_dispatch(cb, width.div_ceil(8), height.div_ceil(8), 1);
+                }
+                if let Some(profile) = &self.profile {
+                    profile.mark(&self.device, cb, f, 2);
+                }
+                let layers = vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                };
+                if upload {
+                    let memory = [vk::MemoryBarrier2::default()
+                        .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                        .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
+                        .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                        .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)];
+                    self.device.cmd_pipeline_barrier2(
+                        cb,
+                        &vk::DependencyInfo::default().memory_barriers(&memory),
+                    );
                     barrier(
                         &self.device,
                         cb,
-                        p.images[i],
+                        v.image,
                         (
                             vk::ImageLayout::UNDEFINED,
-                            vk::PipelineStageFlags2::NONE,
-                            vk::AccessFlags2::NONE,
+                            vk::PipelineStageFlags2::TRANSFER,
+                            vk::AccessFlags2::TRANSFER_WRITE,
                         ),
                         (
                             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
@@ -721,95 +1051,139 @@ impl Gpu {
                         ),
                     );
                     let copy = [vk::BufferImageCopy::default()
-                        .buffer_offset(u.offsets[i])
-                        .image_subresource(
-                            vk::ImageSubresourceLayers::default()
-                                .aspect_mask(vk::ImageAspectFlags::COLOR)
-                                .layer_count(1),
-                        )
+                        .image_subresource(layers)
                         .image_extent(vk::Extent3D {
-                            width: u.widths[i],
-                            height: u.heights[i],
+                            width: disp_w,
+                            height: disp_h,
                             depth: 1,
                         })];
                     self.device.cmd_copy_buffer_to_image(
                         cb,
-                        p.staging.handle,
-                        p.images[i],
+                        v.output.handle,
+                        v.image,
                         vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                         &copy,
                     );
                     barrier(
                         &self.device,
                         cb,
-                        p.images[i],
+                        v.image,
                         (
                             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                             vk::PipelineStageFlags2::TRANSFER,
                             vk::AccessFlags2::TRANSFER_WRITE,
                         ),
                         (
-                            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                            vk::PipelineStageFlags2::COMPUTE_SHADER,
-                            vk::AccessFlags2::SHADER_SAMPLED_READ,
+                            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                            vk::PipelineStageFlags2::TRANSFER,
+                            vk::AccessFlags2::TRANSFER_READ,
                         ),
                     );
                 }
-            }
-            if let Some(profile) = &self.profile {
-                profile.mark(&self.device, cb, f, 1);
-            }
-            if upload {
-                self.device
-                    .cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, v.pipeline);
-                self.device.cmd_bind_descriptor_sets(
-                    cb,
-                    vk::PipelineBindPoint::COMPUTE,
-                    v.layout,
-                    0,
-                    &[v.set],
-                    &[],
-                );
-                self.device.cmd_push_constants(
-                    cb,
-                    v.layout,
-                    vk::ShaderStageFlags::COMPUTE,
-                    0,
-                    std::slice::from_raw_parts(params.as_ptr().cast::<u8>(), PARAMS * 4),
-                );
-                self.device
-                    .cmd_dispatch(cb, width.div_ceil(8), height.div_ceil(8), 1);
-            }
-            if let Some(profile) = &self.profile {
-                profile.mark(&self.device, cb, f, 2);
-            }
-            let layers = vk::ImageSubresourceLayers {
-                aspect_mask: vk::ImageAspectFlags::COLOR,
-                mip_level: 0,
-                base_array_layer: 0,
-                layer_count: 1,
-            };
-            if upload {
-                let memory = [vk::MemoryBarrier2::default()
-                    .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
-                    .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
-                    .dst_stage_mask(
-                        vk::PipelineStageFlags2::TRANSFER | vk::PipelineStageFlags2::HOST,
-                    )
-                    .dst_access_mask(
-                        vk::AccessFlags2::TRANSFER_READ | vk::AccessFlags2::HOST_READ,
-                    )];
-                self.device.cmd_pipeline_barrier2(
-                    cb,
-                    &vk::DependencyInfo::default().memory_barriers(&memory),
-                );
+                if let Some(profile) = &self.profile {
+                    profile.mark(&self.device, cb, f, 3);
+                }
+                let cached = v.composition.as_ref().unwrap();
+                if compose {
+                    barrier(
+                        &self.device,
+                        cb,
+                        cached.image,
+                        (
+                            vk::ImageLayout::UNDEFINED,
+                            vk::PipelineStageFlags2::TRANSFER
+                                | vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                            vk::AccessFlags2::TRANSFER_WRITE
+                                | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                        ),
+                        (
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            vk::PipelineStageFlags2::TRANSFER,
+                            vk::AccessFlags2::TRANSFER_WRITE,
+                        ),
+                    );
+                    self.device.cmd_clear_color_image(
+                        cb,
+                        cached.image,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        &vk::ClearColorValue {
+                            float32: [0.0, 0.0, 0.0, 1.0],
+                        },
+                        &[COLOR_RANGE],
+                    );
+                    let memory = [vk::MemoryBarrier2::default()
+                        .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                        .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                        .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                        .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)];
+                    self.device.cmd_pipeline_barrier2(
+                        cb,
+                        &vk::DependencyInfo::default().memory_barriers(&memory),
+                    );
+                    // Source holds the rotated pixels; only the destination takes the display shape.
+                    let [x, y, w, h] =
+                        rpv::display_shape::rect([e.width, e.height], [disp_w, disp_h], shape);
+                    // The camera lock moves the picture by a fraction of a pixel: drawn at the
+                    // rectangle by the same bilinear filter, then blitted 1:1.
+                    let (source, size, filter) = match (self.lock_shift, cached.shifted.as_ref()) {
+                        (Some(shift), Some(moved)) => {
+                            let mut words = params;
+                            words[12..].copy_from_slice(&[
+                                w as u32,
+                                h as u32,
+                                (-shift[0]).to_bits(),
+                                (-shift[1]).to_bits(),
+                            ]);
+                            self.draw_shifted(cb, v, f, moved, &words);
+                            (moved.image, [w, h], vk::Filter::NEAREST)
+                        }
+                        _ => (v.image, [disp_w as i32, disp_h as i32], vk::Filter::LINEAR),
+                    };
+                    let blit = [vk::ImageBlit::default()
+                        .src_subresource(layers)
+                        .src_offsets([
+                            vk::Offset3D::default(),
+                            vk::Offset3D {
+                                x: size[0],
+                                y: size[1],
+                                z: 1,
+                            },
+                        ])
+                        .dst_subresource(layers)
+                        .dst_offsets([
+                            vk::Offset3D { x, y, z: 0 },
+                            vk::Offset3D {
+                                x: x + w,
+                                y: y + h,
+                                z: 1,
+                            },
+                        ])];
+                    self.device.cmd_blit_image(
+                        cb,
+                        source,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        cached.image,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        &blit,
+                        filter,
+                    );
+                }
+                if let Some(profile) = &self.profile {
+                    profile.mark(&self.device, cb, f, 4);
+                }
+                if compose {
+                    self.draw_osd(cb, cached.image, cached.view, overlay.is_some())?;
+                }
+                if let Some(profile) = &self.profile {
+                    profile.mark(&self.device, cb, f, 5);
+                }
                 barrier(
                     &self.device,
                     cb,
-                    v.image,
+                    image,
                     (
                         vk::ImageLayout::UNDEFINED,
-                        vk::PipelineStageFlags2::NONE,
+                        vk::PipelineStageFlags2::TRANSFER,
                         vk::AccessFlags2::NONE,
                     ),
                     (
@@ -818,211 +1192,74 @@ impl Gpu {
                         vk::AccessFlags2::TRANSFER_WRITE,
                     ),
                 );
-                let copy = [vk::BufferImageCopy::default()
-                    .image_subresource(layers)
-                    .image_extent(vk::Extent3D {
-                        width,
-                        height,
+                let copy = [vk::ImageCopy::default()
+                    .src_subresource(layers)
+                    .dst_subresource(layers)
+                    .extent(vk::Extent3D {
+                        width: e.width,
+                        height: e.height,
                         depth: 1,
                     })];
-                self.device.cmd_copy_buffer_to_image(
+                self.device.cmd_copy_image(
                     cb,
-                    v.output.handle,
-                    v.image,
+                    cached.image,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    image,
                     vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                     &copy,
                 );
                 barrier(
                     &self.device,
                     cb,
-                    v.image,
+                    image,
                     (
                         vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                         vk::PipelineStageFlags2::TRANSFER,
                         vk::AccessFlags2::TRANSFER_WRITE,
                     ),
                     (
-                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                        vk::PipelineStageFlags2::TRANSFER,
-                        vk::AccessFlags2::TRANSFER_READ,
-                    ),
-                );
-            }
-            if let Some(profile) = &self.profile {
-                profile.mark(&self.device, cb, f, 3);
-            }
-            let cached = v.composition.as_ref().unwrap();
-            if compose {
-                barrier(
-                    &self.device,
-                    cb,
-                    cached.image,
-                    (
-                        vk::ImageLayout::UNDEFINED,
+                        vk::ImageLayout::PRESENT_SRC_KHR,
                         vk::PipelineStageFlags2::NONE,
                         vk::AccessFlags2::NONE,
                     ),
-                    (
-                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                        vk::PipelineStageFlags2::TRANSFER,
-                        vk::AccessFlags2::TRANSFER_WRITE,
-                    ),
                 );
-                self.device.cmd_clear_color_image(
-                    cb,
-                    cached.image,
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    &vk::ClearColorValue {
-                        float32: [0.0, 0.0, 0.0, 1.0],
-                    },
-                    &[COLOR_RANGE],
-                );
-                let memory = [vk::MemoryBarrier2::default()
-                    .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
-                    .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-                    .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
-                    .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)];
-                self.device.cmd_pipeline_barrier2(
-                    cb,
-                    &vk::DependencyInfo::default().memory_barriers(&memory),
-                );
-                // Source stays the stored pixels; only the destination takes the shape.
-                let [x, y, w, h] =
-                    rpv::display_shape::rect([e.width, e.height], [width, height], shape);
-                // The camera lock moves the picture by a fraction of a pixel: drawn at the
-                // rectangle by the same bilinear filter, then blitted 1:1.
-                let (source, size, filter) = match (self.lock_shift, cached.shifted.as_ref()) {
-                    (Some(shift), Some(moved)) => {
-                        let mut words = params;
-                        words[12..].copy_from_slice(&[
-                            w as u32,
-                            h as u32,
-                            (-shift[0]).to_bits(),
-                            (-shift[1]).to_bits(),
-                        ]);
-                        self.draw_shifted(cb, v, moved, &words);
-                        (moved.image, [w, h], vk::Filter::NEAREST)
-                    }
-                    _ => (v.image, [width as i32, height as i32], vk::Filter::LINEAR),
-                };
-                let blit = [vk::ImageBlit::default()
-                    .src_subresource(layers)
-                    .src_offsets([
-                        vk::Offset3D::default(),
-                        vk::Offset3D {
-                            x: size[0],
-                            y: size[1],
-                            z: 1,
-                        },
-                    ])
-                    .dst_subresource(layers)
-                    .dst_offsets([
-                        vk::Offset3D { x, y, z: 0 },
-                        vk::Offset3D {
-                            x: x + w,
-                            y: y + h,
-                            z: 1,
-                        },
-                    ])];
-                self.device.cmd_blit_image(
-                    cb,
-                    source,
-                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    cached.image,
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    &blit,
-                    filter,
-                );
-            }
-            if let Some(profile) = &self.profile {
-                profile.mark(&self.device, cb, f, 4);
-            }
-            if compose {
-                self.draw_osd(cb, cached.image, cached.view, overlay.is_some())?;
-            }
-            if let Some(profile) = &self.profile {
-                profile.mark(&self.device, cb, f, 5);
-            }
-            barrier(
-                &self.device,
-                cb,
-                image,
-                (
-                    vk::ImageLayout::UNDEFINED,
-                    vk::PipelineStageFlags2::NONE,
-                    vk::AccessFlags2::NONE,
-                ),
-                (
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    vk::PipelineStageFlags2::TRANSFER,
-                    vk::AccessFlags2::TRANSFER_WRITE,
-                ),
-            );
-            let copy = [vk::ImageCopy::default()
-                .src_subresource(layers)
-                .dst_subresource(layers)
-                .extent(vk::Extent3D {
-                    width: e.width,
-                    height: e.height,
-                    depth: 1,
-                })];
-            self.device.cmd_copy_image(
-                cb,
-                cached.image,
-                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                image,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                &copy,
-            );
-            barrier(
-                &self.device,
-                cb,
-                image,
-                (
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    vk::PipelineStageFlags2::TRANSFER,
-                    vk::AccessFlags2::TRANSFER_WRITE,
-                ),
-                (
-                    vk::ImageLayout::PRESENT_SRC_KHR,
-                    vk::PipelineStageFlags2::NONE,
-                    vk::AccessFlags2::NONE,
-                ),
-            );
-            if let Some(profile) = &self.profile {
-                profile.mark(&self.device, cb, f, 6);
-            }
-            self.device.end_command_buffer(cb)?;
-            let mut waits = vec![
-                vk::SemaphoreSubmitInfo::default()
-                    .semaphore(self.acquired[f])
-                    .stage_mask(vk::PipelineStageFlags2::TRANSFER),
-            ];
-            if upload && let Frame::Gpu(frame) = frame {
-                waits.push(
+                if let Some(profile) = &self.profile {
+                    profile.mark(&self.device, cb, f, 6);
+                }
+                self.device.end_command_buffer(cb)?;
+                let mut waits = vec![
                     vk::SemaphoreSubmitInfo::default()
-                        .semaphore(frame.ready.0)
-                        .value(frame.ready.1)
-                        .stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER),
-                );
+                        .semaphore(self.acquired[f])
+                        .stage_mask(vk::PipelineStageFlags2::TRANSFER),
+                ];
+                if upload && let Frame::Gpu(frame) = frame {
+                    waits.push(
+                        vk::SemaphoreSubmitInfo::default()
+                            .semaphore(frame.ready.0)
+                            .value(frame.ready.1)
+                            .stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER),
+                    );
+                }
+                let signals = [vk::SemaphoreSubmitInfo::default()
+                    .semaphore(self.sc.render_done[index as usize])
+                    .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+                let cbs = [vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
+                self.reset_and_submit_slot(
+                    f,
+                    &[vk::SubmitInfo2::default()
+                        .wait_semaphore_infos(&waits)
+                        .signal_semaphore_infos(&signals)
+                        .command_buffer_infos(&cbs)],
+                )?;
             }
-            let signals = [vk::SemaphoreSubmitInfo::default()
-                .semaphore(self.sc.render_done[index as usize])
-                .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
-            let cbs = [vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
-            let _lock = self
-                .decode_context
-                .as_ref()
-                .map(|c| c.submit_lock.lock().unwrap_or_else(|e| e.into_inner()));
-            self.device.queue_submit2(
-                self.queue,
-                &[vk::SubmitInfo2::default()
-                    .wait_semaphore_infos(&waits)
-                    .signal_semaphore_infos(&signals)
-                    .command_buffer_infos(&cbs)],
-                self.fences[f],
-            )?;
+            Ok(())
+        })();
+        if let Err(err) = submit_res {
+            self.recycle_acquired_semaphore(f);
+            return Err(err);
         }
+        self.overlay_dirty = false;
+        self.commit_subtitle_uploads();
         let c = self.video.as_mut().unwrap().composition.as_mut().unwrap();
         c.visible = Some(overlay.is_some());
         c.shift = self.lock_shift;
@@ -1035,16 +1272,23 @@ impl Gpu {
         &self,
         cb: vk::CommandBuffer,
         v: &VideoGpu,
+        slot: usize,
         moved: &Shifted,
         words: &[u32; PARAMS],
     ) {
         let d = &self.device;
         unsafe {
             let memory = [vk::MemoryBarrier2::default()
-                .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
-                .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
+                .src_stage_mask(
+                    vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::TRANSFER,
+                )
+                .src_access_mask(
+                    vk::AccessFlags2::SHADER_STORAGE_WRITE | vk::AccessFlags2::TRANSFER_WRITE,
+                )
                 .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
-                .dst_access_mask(vk::AccessFlags2::SHADER_STORAGE_READ)];
+                .dst_access_mask(
+                    vk::AccessFlags2::SHADER_STORAGE_READ | vk::AccessFlags2::SHADER_STORAGE_WRITE,
+                )];
             d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&memory));
             d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, v.scaled);
             d.cmd_bind_descriptor_sets(
@@ -1052,7 +1296,7 @@ impl Gpu {
                 vk::PipelineBindPoint::COMPUTE,
                 v.layout,
                 0,
-                &[v.set],
+                &[v.sets[slot]],
                 &[],
             );
             d.cmd_push_constants(
@@ -1075,8 +1319,8 @@ impl Gpu {
                 moved.image,
                 (
                     vk::ImageLayout::UNDEFINED,
-                    vk::PipelineStageFlags2::NONE,
-                    vk::AccessFlags2::NONE,
+                    vk::PipelineStageFlags2::TRANSFER,
+                    vk::AccessFlags2::TRANSFER_WRITE,
                 ),
                 (
                     vk::ImageLayout::TRANSFER_DST_OPTIMAL,
@@ -1163,7 +1407,7 @@ impl Gpu {
         source_image: Option<(vk::Image, [u32; 2])>,
     ) -> Res<Vec<u8>> {
         unsafe {
-            self.device.wait_for_fences(&self.fences, true, u64::MAX)?;
+            self.wait_all_fences()?;
             // Readback serves --dump-frame and the start screen's frame of a file left; normal
             // rendering never crosses host RGB memory.
             let readback = self.buffer(size, vk::BufferUsageFlags::TRANSFER_DST)?;
@@ -1213,23 +1457,14 @@ impl Gpu {
                     .dst_access_mask(vk::AccessFlags2::HOST_READ)]),
                 );
                 self.device.end_command_buffer(cb)?;
-                self.device.reset_fences(&[self.fences[0]])?;
-                {
-                    let _lock = self
-                        .decode_context
-                        .as_ref()
-                        .map(|c| c.submit_lock.lock().unwrap_or_else(|e| e.into_inner()));
-                    self.device.queue_submit2(
-                        self.queue,
-                        &[vk::SubmitInfo2::default().command_buffer_infos(&[
-                            vk::CommandBufferSubmitInfo::default().command_buffer(cb),
-                        ])],
-                        self.fences[0],
-                    )?;
-                }
+                self.reset_and_submit_slot(
+                    0,
+                    &[vk::SubmitInfo2::default().command_buffer_infos(&[
+                        vk::CommandBufferSubmitInfo::default().command_buffer(cb),
+                    ])],
+                )?;
                 submitted = true;
-                self.device
-                    .wait_for_fences(&[self.fences[0]], true, u64::MAX)?;
+                self.wait_slot_fence(0)?;
                 submitted = false;
                 let mapped = self.device.map_memory(
                     readback.memory,
@@ -1276,7 +1511,11 @@ impl Gpu {
 
 #[cfg(test)]
 mod tests {
-    use super::needs_composition;
+    use super::*;
+    use ash::vk::Handle as _;
+    use std::cell::RefCell;
+    use std::collections::BTreeSet;
+    use std::ffi::{CStr, c_void};
 
     #[test]
     fn repeated_frame_and_unchanged_overlay_reuse_composition() {
@@ -1291,5 +1530,275 @@ mod tests {
         assert!(needs_composition(false, false, false, Some(true)));
         assert!(needs_composition(false, false, true, Some(false)));
         assert!(needs_composition(false, false, false, None));
+    }
+
+    #[derive(Default)]
+    struct Live {
+        next: u64,
+        fail: usize,
+        creates: usize,
+        handles: BTreeSet<u64>,
+    }
+    thread_local! {
+        static LIVE: RefCell<Live> = RefCell::new(Live::default());
+    }
+    fn alloc_handle() -> Result<u64, vk::Result> {
+        LIVE.with_borrow_mut(|s| {
+            s.creates += 1;
+            if s.fail == s.creates {
+                return Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
+            }
+            s.next += 1;
+            s.handles.insert(s.next);
+            Ok(s.next)
+        })
+    }
+    fn free_handle(h: u64) {
+        if h != 0 {
+            LIVE.with_borrow_mut(|s| {
+                assert!(s.handles.remove(&h), "double or unknown destroy {h}");
+            });
+        }
+    }
+    unsafe extern "system" fn create_dsl(
+        _: vk::Device,
+        _: *const vk::DescriptorSetLayoutCreateInfo<'_>,
+        _: *const vk::AllocationCallbacks,
+        out: *mut vk::DescriptorSetLayout,
+    ) -> vk::Result {
+        match alloc_handle() {
+            Ok(h) => {
+                unsafe { *out = vk::DescriptorSetLayout::from_raw(h) };
+                vk::Result::SUCCESS
+            }
+            Err(e) => e,
+        }
+    }
+    unsafe extern "system" fn destroy_dsl(
+        _: vk::Device,
+        h: vk::DescriptorSetLayout,
+        _: *const vk::AllocationCallbacks,
+    ) {
+        free_handle(h.as_raw());
+    }
+    unsafe extern "system" fn create_pl(
+        _: vk::Device,
+        _: *const vk::PipelineLayoutCreateInfo<'_>,
+        _: *const vk::AllocationCallbacks,
+        out: *mut vk::PipelineLayout,
+    ) -> vk::Result {
+        match alloc_handle() {
+            Ok(h) => {
+                unsafe { *out = vk::PipelineLayout::from_raw(h) };
+                vk::Result::SUCCESS
+            }
+            Err(e) => e,
+        }
+    }
+    unsafe extern "system" fn destroy_pl(
+        _: vk::Device,
+        h: vk::PipelineLayout,
+        _: *const vk::AllocationCallbacks,
+    ) {
+        free_handle(h.as_raw());
+    }
+    unsafe extern "system" fn create_sm(
+        _: vk::Device,
+        _: *const vk::ShaderModuleCreateInfo<'_>,
+        _: *const vk::AllocationCallbacks,
+        out: *mut vk::ShaderModule,
+    ) -> vk::Result {
+        match alloc_handle() {
+            Ok(h) => {
+                unsafe { *out = vk::ShaderModule::from_raw(h) };
+                vk::Result::SUCCESS
+            }
+            Err(e) => e,
+        }
+    }
+    unsafe extern "system" fn destroy_sm(
+        _: vk::Device,
+        h: vk::ShaderModule,
+        _: *const vk::AllocationCallbacks,
+    ) {
+        free_handle(h.as_raw());
+    }
+    unsafe extern "system" fn create_cp(
+        _: vk::Device,
+        _: vk::PipelineCache,
+        count: u32,
+        _: *const vk::ComputePipelineCreateInfo<'_>,
+        _: *const vk::AllocationCallbacks,
+        out: *mut vk::Pipeline,
+    ) -> vk::Result {
+        let mut made = 0u32;
+        for i in 0..count {
+            match alloc_handle() {
+                Ok(h) => {
+                    unsafe { *out.add(i as usize) = vk::Pipeline::from_raw(h) };
+                    made += 1;
+                }
+                Err(e) => {
+                    for j in made..count {
+                        unsafe { *out.add(j as usize) = vk::Pipeline::null() };
+                    }
+                    return e;
+                }
+            }
+        }
+        vk::Result::SUCCESS
+    }
+    unsafe extern "system" fn destroy_p(
+        _: vk::Device,
+        h: vk::Pipeline,
+        _: *const vk::AllocationCallbacks,
+    ) {
+        free_handle(h.as_raw());
+    }
+    unsafe extern "system" fn create_dp(
+        _: vk::Device,
+        _: *const vk::DescriptorPoolCreateInfo<'_>,
+        _: *const vk::AllocationCallbacks,
+        out: *mut vk::DescriptorPool,
+    ) -> vk::Result {
+        match alloc_handle() {
+            Ok(h) => {
+                unsafe { *out = vk::DescriptorPool::from_raw(h) };
+                vk::Result::SUCCESS
+            }
+            Err(e) => e,
+        }
+    }
+    unsafe extern "system" fn destroy_dp(
+        _: vk::Device,
+        h: vk::DescriptorPool,
+        _: *const vk::AllocationCallbacks,
+    ) {
+        free_handle(h.as_raw());
+    }
+    unsafe extern "system" fn alloc_ds(
+        _: vk::Device,
+        info: *const vk::DescriptorSetAllocateInfo<'_>,
+        out: *mut vk::DescriptorSet,
+    ) -> vk::Result {
+        match alloc_handle() {
+            Ok(h) => {
+                // Descriptor sets are freed implicitly when their pool is destroyed.
+                LIVE.with_borrow_mut(|s| {
+                    s.handles.remove(&h);
+                });
+                let count = unsafe { (*info).descriptor_set_count } as usize;
+                for i in 0..count {
+                    unsafe { *out.add(i) = vk::DescriptorSet::from_raw(h + i as u64) };
+                }
+                vk::Result::SUCCESS
+            }
+            Err(e) => e,
+        }
+    }
+    unsafe extern "system" fn update_ds(
+        _: vk::Device,
+        _: u32,
+        _: *const vk::WriteDescriptorSet<'_>,
+        _: u32,
+        _: *const vk::CopyDescriptorSet<'_>,
+    ) {
+    }
+    unsafe extern "system" fn destroy_buf(
+        _: vk::Device,
+        h: vk::Buffer,
+        _: *const vk::AllocationCallbacks,
+    ) {
+        free_handle(h.as_raw());
+    }
+    unsafe extern "system" fn destroy_img(
+        _: vk::Device,
+        h: vk::Image,
+        _: *const vk::AllocationCallbacks,
+    ) {
+        free_handle(h.as_raw());
+    }
+    unsafe extern "system" fn free_mem(
+        _: vk::Device,
+        h: vk::DeviceMemory,
+        _: *const vk::AllocationCallbacks,
+    ) {
+        free_handle(h.as_raw());
+    }
+
+    fn fake_device() -> ash::Device {
+        fn lookup(name: &CStr) -> *const c_void {
+            match name.to_bytes() {
+                b"vkCreateDescriptorSetLayout" => create_dsl as *const c_void,
+                b"vkDestroyDescriptorSetLayout" => destroy_dsl as *const c_void,
+                b"vkCreatePipelineLayout" => create_pl as *const c_void,
+                b"vkDestroyPipelineLayout" => destroy_pl as *const c_void,
+                b"vkCreateShaderModule" => create_sm as *const c_void,
+                b"vkDestroyShaderModule" => destroy_sm as *const c_void,
+                b"vkCreateComputePipelines" => create_cp as *const c_void,
+                b"vkDestroyPipeline" => destroy_p as *const c_void,
+                b"vkCreateDescriptorPool" => create_dp as *const c_void,
+                b"vkDestroyDescriptorPool" => destroy_dp as *const c_void,
+                b"vkAllocateDescriptorSets" => alloc_ds as *const c_void,
+                b"vkUpdateDescriptorSets" => update_ds as *const c_void,
+                b"vkDestroyBuffer" => destroy_buf as *const c_void,
+                b"vkDestroyImage" => destroy_img as *const c_void,
+                b"vkFreeMemory" => free_mem as *const c_void,
+                _ => std::ptr::null(),
+            }
+        }
+        unsafe { ash::Device::load_with(|n| lookup(n), vk::Device::null()) }
+    }
+
+    #[test]
+    fn recoverable_video_creation_failure_releases_every_partial_resource_and_preserves_foreign_handles()
+     {
+        let device = fake_device();
+        // 8 creation steps: dsl(1), layout(2), shader1(3), shader2(4), pipeline1(5), pipeline2(6), pool(7), set(8).
+        for fail in 0..=8 {
+            LIVE.with_borrow_mut(|s| {
+                *s = Live {
+                    next: 10,
+                    fail,
+                    creates: 0,
+                    handles: BTreeSet::from([1, 2, 3, 4, 900]),
+                };
+            });
+            let result = create_video_on(
+                &device,
+                vk::PipelineCache::null(),
+                Buffer {
+                    handle: vk::Buffer::from_raw(1),
+                    memory: vk::DeviceMemory::from_raw(2),
+                    size: 4096,
+                },
+                (vk::Image::from_raw(3), vk::DeviceMemory::from_raw(4)),
+                64,
+                64,
+            );
+            if fail == 0 {
+                let v = result.expect("create_video_on succeeds with no fault");
+                unsafe {
+                    device.destroy_pipeline(v.pipeline, None);
+                    device.destroy_pipeline(v.scaled, None);
+                    device.destroy_pipeline_layout(v.layout, None);
+                    device.destroy_descriptor_pool(v.pool, None);
+                    device.destroy_descriptor_set_layout(v.descriptor_layout, None);
+                    device.destroy_image(v.image, None);
+                    device.free_memory(v.memory, None);
+                    device.destroy_buffer(v.output.handle, None);
+                    device.free_memory(v.output.memory, None);
+                }
+            } else {
+                assert!(result.is_err(), "failure injection {fail} did not fire");
+            }
+            LIVE.with_borrow(|s| {
+                assert_eq!(
+                    s.handles,
+                    BTreeSet::from([900]),
+                    "Vulkan handle leak at create_video step {fail}"
+                );
+            });
+        }
     }
 }

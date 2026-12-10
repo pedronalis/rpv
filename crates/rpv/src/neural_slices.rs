@@ -138,6 +138,11 @@ fn sd_cut(
     draws: Option<u32>,
     override_ms: Option<f64>,
 ) -> Option<(f64, Vec<Range<usize>>)> {
+    // At 60 Hz or 60 fps (`draws <= 2`), or while draws are unknown, the larger 2x SD network
+    // cannot leave a draw free under the normal 2 ms budget unless explicitly overridden.
+    if override_ms.is_none() && draws.is_none_or(|d| d <= 2) {
+        return None;
+    }
     let base = override_ms.unwrap_or(SLICE_BUDGET_MS);
     let cut = slices(costs, base);
     (cut.len() < draws? as usize).then_some((base, cut))
@@ -183,7 +188,8 @@ pub struct UnifiedCut {
 }
 
 fn co_ceiling_ms(interval_ns: u64, override_ms: Option<f64>) -> f64 {
-    override_ms.unwrap_or_else(|| (interval_ns as f64 / 1e6 * CO_SLICE_SHARE).min(CO_SLICE_CEILING_MS))
+    override_ms
+        .unwrap_or_else(|| (interval_ns as f64 / 1e6 * CO_SLICE_SHARE).min(CO_SLICE_CEILING_MS))
 }
 
 fn co_round_fit(
@@ -283,8 +289,7 @@ fn unified_cut_with(
         else {
             continue;
         };
-        if let Some((rife_budget_ms, rife_cut)) =
-            co_round_fit(&rife_all, rife_slots, 0.0, ceiling)
+        if let Some((rife_budget_ms, rife_cut)) = co_round_fit(&rife_all, rife_slots, 0.0, ceiling)
         {
             return Some(UnifiedCut {
                 restore_budget_ms,
@@ -328,6 +333,14 @@ impl Fit {
         draws: Option<u32>,
         interval_ns: Option<u64>,
     ) -> (bool, Option<String>) {
+        // Reject Restore2xAnimeSd before compiling/measuring on 60 Hz / 60 fps (`draws <= 2`)
+        // or unknown refresh rate unless `RPV_NN_SLICE_MS` explicitly overrides the budget.
+        if net == crate::neural::Net::Restore2xAnimeSd
+            && override_ms().is_none()
+            && draws.is_none_or(|d| d <= 2)
+        {
+            return (true, None);
+        }
         let costs = self
             .known
             .iter()
@@ -590,7 +603,9 @@ impl Scheduler {
     }
     /// Whether the active run still has an unsubmitted slice.
     pub fn has_step(&self) -> bool {
-        self.run.as_ref().is_some_and(|r| r.next < self.slices.len())
+        self.run
+            .as_ref()
+            .is_some_and(|r| r.next < self.slices.len())
     }
     /// The same plan cut anew (the screen's draws changed). A run in flight keeps going when the
     /// steps it recorded end on a slice of the new cut; otherwise it starts over at the next
@@ -938,6 +953,9 @@ pub struct Pick {
     pub adopt: Adopt,
     /// The invented picture was wanted and is not ready: the frame's own picture instead.
     pub late_pair: bool,
+    /// An incomplete in-flight `PairedRun` was discarded because its target is no longer ahead;
+    /// the caller must call `rife.abandon()` so RIFE's internal slot stays consistent.
+    pub abandoned: bool,
 }
 
 /// How an upcoming frame relates to the picture right before it (`frame_2x` analysis).
@@ -1172,7 +1190,7 @@ impl PairedScheduler {
         invented: bool,
         paused: bool,
     ) -> Pick {
-        self.ahead_kind = [None; 2];
+        self.ahead_kind = ahead.map(|id| id.map(|_| PairKind::Motion));
         self.frame_inner(frame, ahead, invented, paused, true)
     }
     fn frame_inner(
@@ -1195,18 +1213,19 @@ impl PairedScheduler {
         self.ahead = ahead;
         // A run for the frame on screen or behind has no instant left; one whose every step is
         // handed out is left to complete, so that its pool frame comes back with its `Ready`.
+        let mut abandoned = false;
         if self
             .run
             .as_ref()
             .is_some_and(|r| !self.ahead_of_screen(r.id) && r.next < r.costs.len())
         {
             self.run = None;
+            abandoned = true;
         }
         // Ready for exactly the pair on screen: a picture made for another next frame (one dropped
         // or reordered) is not this pair's, and counts as missed. Also gated on `restored_ok`
         // when running beside a restoration network so an unrestored invented frame never flashes.
-        let ready =
-            ahead[0].is_some_and(|next| self.ready.contains(&(frame, next))) && restored_ok;
+        let ready = ahead[0].is_some_and(|next| self.ready.contains(&(frame, next))) && restored_ok;
         if invented && !paused && self.pair_frame != Some(frame) {
             self.pair_frame = Some(frame);
             if ready {
@@ -1224,9 +1243,11 @@ impl PairedScheduler {
                 Adopt::Classic
             },
             late_pair: invented && !ready,
+            abandoned,
         }
     }
-    /// The run to start, if any: none while a run is in flight.
+    /// The run to start, if any: none while a run is in flight or while the next unstarted
+    /// frame's pair classification (`ahead_kind`) has not yet arrived.
     pub fn wants(&self) -> Option<Start> {
         if self.run.is_some() {
             return None;
@@ -1235,9 +1256,10 @@ impl PairedScheduler {
         for (id, kind) in self.ahead.into_iter().zip(self.ahead_kind) {
             let Some(id) = id else { continue };
             if !self.ran.contains(&id) {
+                let kind = kind?;
                 return Some(Start {
                     id,
-                    cut: self.last_begun != Some(before) || kind == Some(PairKind::Cut),
+                    cut: self.last_begun != Some(before) || kind == PairKind::Cut,
                     before,
                 });
             }
@@ -1537,21 +1559,39 @@ mod tests {
             draws(fps(60_000, 1001), hz(165)),
             draws(fps(24_000, 1001), hz(60)),
         );
-        assert_eq!((at165_30, at165_24, at165_60, at60_24), (Some(5), Some(6), Some(2), Some(2)));
+        assert_eq!(
+            (at165_30, at165_24, at165_60, at60_24),
+            (Some(5), Some(6), Some(2), Some(2))
+        );
         // 16 steps of 0.45 ms: 4 slices of 2 ms (the 1024x576 plan of 7a, 7.1-7.5 ms); 0.75 ms: one.
         let sd = vec![0.45; 16];
         let small = vec![0.75];
         let cut = |net, costs: &[f64], d| restoration_cut_for(net, costs, d, Some(hz(165)));
-        assert_eq!(cut(SD, &sd, at165_30).map(|c| (c.0, c.1.len())), Some((2.0, 4)), "4 of 5 draws");
+        assert_eq!(
+            cut(SD, &sd, at165_30).map(|c| (c.0, c.1.len())),
+            Some((2.0, 4)),
+            "4 of 5 draws"
+        );
         assert_eq!(cut(SD, &sd, at165_24).map(|c| c.1.len()), Some(4));
         assert_eq!(cut(SD, &sd, Some(4)), None, "never every draw");
         assert_eq!(cut(SD, &sd, at165_60), None, "60 fps");
         assert_eq!(cut(SD, &sd, at60_24), None, "60 Hz");
         assert_eq!(cut(SD, &sd, None), None, "draws unknown");
-        assert_eq!(cut(SD, &small, at60_24).map(|c| c.1.len()), Some(1));
+        assert_eq!(cut(SD, &small, at60_24), None, "60 Hz cut off pre-compile");
+        assert_eq!(
+            sd_cut(&small, at60_24, Some(4.0)).map(|c| c.1.len()),
+            Some(1),
+            "override allows 60 Hz"
+        );
         // The other networks keep their rule: the same plan may take every one of 4 draws.
-        assert_eq!(cut(TWO, &sd, Some(4)), restoration_cut(&sd, Some(4), Some(hz(165))));
-        assert_eq!(cut(TWO, &sd, Some(4)).map(|c| (c.0, c.1.len())), Some((2.0, 4)));
+        assert_eq!(
+            cut(TWO, &sd, Some(4)),
+            restoration_cut(&sd, Some(4), Some(hz(165)))
+        );
+        assert_eq!(
+            cut(TWO, &sd, Some(4)).map(|c| (c.0, c.1.len())),
+            Some((2.0, 4))
+        );
         // A 60 Hz screen or a 60 fps file: the candidate after it (the 2x network) runs.
         let mut fit = Fit::default();
         fit.learn(SD, P576, Some(sd.clone()));
@@ -1565,10 +1605,18 @@ mod tests {
         assert_eq!(first(&mut fit, at165_60), Some(TWO));
         assert_eq!(first(&mut fit, at60_24), Some(TWO));
         assert_eq!(first(&mut fit, None), Some(TWO), "draws unknown");
-        assert_eq!(first(&mut fit, at165_24), Some(SD), "back when the screen changes");
-        // Costs not known yet: it is built and measured, then the fit decides.
+        assert_eq!(
+            first(&mut fit, at165_24),
+            Some(SD),
+            "back when the screen changes"
+        );
+        // Even before any cost is cached, 60 Hz / 60 fps / unknown draws reject SD pre-compile;
+        // 165 Hz builds and measures normally.
         let mut fresh = Fit::default();
-        assert!(!fresh.blocked(SD, P576, at60_24, Some(hz(60))).0);
+        assert!(fresh.blocked(SD, P576, at60_24, Some(hz(60))).0);
+        assert!(fresh.blocked(SD, P576, at165_60, Some(hz(165))).0);
+        assert!(fresh.blocked(SD, P576, None, None).0);
+        assert!(!fresh.blocked(SD, P576, at165_24, Some(hz(165))).0);
     }
 
     #[test]
@@ -3945,7 +3993,14 @@ mod paired_tests {
         let mut s = PairedScheduler::with_budget(100.0, 100.0);
         s.frame(10, [Some(11), Some(12)], false, false);
         let first = s.wants().unwrap();
-        assert_eq!(first, Start { id: 11, cut: true, before: 10 });
+        assert_eq!(
+            first,
+            Start {
+                id: 11,
+                cut: true,
+                before: 10
+            }
+        );
         s.begin(first, 1, &[1.0], 0..1, false);
         s.step(false);
         assert!(s.completed().is_none());
@@ -3994,6 +4049,43 @@ mod paired_tests {
     }
 
     #[test]
+    fn paired_wants_waits_for_ahead_kind_and_signals_abandoned_incomplete_run() {
+        let mut s = PairedScheduler::with_budget(100.0, 100.0);
+        // Unclassified upcoming pair: wants() stays None until ahead_kind arrives.
+        let p0 = s.frame_kinds(10, [Some(11), Some(12)], [None, None], false, false);
+        assert!(!p0.abandoned);
+        assert!(s.wants().is_none());
+
+        // Once classified, wants() emits the exact deterministic start.
+        s.frame_kinds(
+            10,
+            [Some(11), Some(12)],
+            [Some(PairKind::Motion), None],
+            false,
+            false,
+        );
+        let start = s.wants().unwrap();
+        assert_eq!(
+            start,
+            Start {
+                id: 11,
+                cut: true,
+                before: 10
+            }
+        );
+        s.begin(start, 1, &[1.0, 1.0, 1.0], 0..3, true);
+        // Advance past 11 while run 11 still has steps remaining -> Pick::abandoned = true!
+        let p_drop = s.frame_kinds(
+            11,
+            [Some(12), Some(13)],
+            [Some(PairKind::Motion), Some(PairKind::Motion)],
+            true,
+            false,
+        );
+        assert!(p_drop.abandoned);
+    }
+
+    #[test]
     fn unified_admission_fits_165_240_144_and_rejects_120_60_and_slow_gpu() {
         let r720 = vec![0.33; 6]; // 1.98 ms
         let r1080 = vec![0.465; 6]; // 2.79 ms
@@ -4003,7 +4095,10 @@ mod paired_tests {
         let rife_slow = vec![0.40; 16]; // 6.40 ms (+0.65 I/O = 7.05 ms)
 
         // Unknown screen inputs hold off (Wait).
-        assert_eq!(unified_restore_room_with(&r720, None, Some(6_060_606), None), None);
+        assert_eq!(
+            unified_restore_room_with(&r720, None, Some(6_060_606), None),
+            None
+        );
         assert_eq!(unified_restore_room_with(&r720, Some(6), None, None), None);
         assert!(unified_cut_with(&r720, &rife720, None, Some(6_060_606), None).is_none());
 

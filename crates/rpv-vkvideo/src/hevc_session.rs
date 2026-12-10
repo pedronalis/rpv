@@ -67,10 +67,14 @@ impl std::ops::DerefMut for Session {
         &mut self.gpu
     }
 }
+fn pool_layers(p: &Params) -> u32 {
+    let dpb = p.sps.dpb.max_dec_pic_buffering_minus1[p.sps.max_sub_layers as usize] as u32 + 1;
+    crate::video_session::dpb_pool_layers(Codec::Hevc, Some(dpb))
+}
 impl Session {
     pub fn new(ctx: &Arc<DeviceContext>, params: Params) -> Result<Self> {
         let caps = capabilities(ctx, &params)?;
-        let gpu = VideoSession::new(ctx, caps, extent(&params))?;
+        let gpu = VideoSession::new(ctx, caps, extent(&params), pool_layers(&params))?;
         let mut s = Self {
             gpu,
             params,
@@ -84,6 +88,7 @@ impl Session {
         if extent(&params) != extent(&self.params)
             || caps.profile != self.caps.profile
             || caps.bit_depth != self.caps.bit_depth
+            || pool_layers(&params) > self.pool_layers()
         {
             if self.slots.iter().any(Option::is_some) {
                 return Err(Error::Invalid(

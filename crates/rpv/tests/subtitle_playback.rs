@@ -170,7 +170,10 @@ fn switching_every_track_while_buffered_rebuilds_active_cues_and_changes_generat
         assert!(media.subtitle_cues().is_empty());
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while media.seeking().is_some() {
-            assert!(std::time::Instant::now() < deadline, "the change never landed");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the change never landed"
+            );
             media.advance(13.0).unwrap();
             std::thread::sleep(std::time::Duration::from_millis(1));
         }

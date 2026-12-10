@@ -221,11 +221,6 @@ impl Vp9Decoder {
             }
         }
     }
-    pub(crate) fn submitted(&self) -> bool {
-        self.session
-            .as_ref()
-            .is_some_and(|s| s.slots.iter().any(Option::is_some))
-    }
     pub(crate) fn recover_packet(&mut self, pkt: &Packet) {
         self.reject_batch();
         if let Some(mut f) = self.previous.clone() {

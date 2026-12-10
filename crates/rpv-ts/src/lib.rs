@@ -724,7 +724,7 @@ impl TsDemuxer {
                 continue;
             };
             if let Some(pcr) = adaptation.pcr {
-                let ts90 = pcr / 300;
+                let ts90 = pcr;
                 if pcr_start.is_none() {
                     pcr_start = Some((pos, ts90));
                 }
@@ -738,7 +738,7 @@ impl TsDemuxer {
             if (pid == 0 || self.pmt_pids.contains(&pid)) && payload_at < PACKET {
                 let mut payload = &ts[payload_at..];
                 self.observe_psi(pid, pusi, &mut payload)?;
-            } else if pusi && payload_at + 14 < PACKET {
+            } else if pusi && payload_at + 14 <= PACKET {
                 let payload = &ts[payload_at..];
                 if payload[..3] == [0, 0, 1] {
                     let flags = payload[7];
@@ -924,7 +924,7 @@ impl TsDemuxer {
             let tail = tracks.entry(pid).or_default();
             tail.video = video;
             let pts = (ts[1] & 0x40 != 0
-                && payload.len() > 14
+                && payload.len() >= 14
                 && payload[..3] == [0, 0, 1]
                 && payload[7] & 0x80 != 0)
                 .then(|| read_timestamp(&payload[9..14]))
@@ -1474,11 +1474,11 @@ impl TsDemuxer {
             let pid = (((ts[1] & 0x1f) as u16) << 8) | ts[2] as u16;
             let (adaptation, payload_at) = Adaptation::parse(ts).ok()?;
             if let Some(pcr) = adaptation.pcr {
-                let value = pcr / 300;
+                let value = pcr;
                 return Some(unwrap_ts(value, self.base.unwrap_or(value)));
             }
             if ts[1] & 0x40 != 0
-                && payload_at + 14 < PACKET
+                && payload_at + 14 <= PACKET
                 && (Some(pid) == self.seek_track
                     || (self.seek_track.is_none() && !self.tracks.is_empty()))
             {
@@ -1511,14 +1511,14 @@ impl TsDemuxer {
             if ts[0] == SYNC {
                 let pid = (((ts[1] & 0x1f) as u16) << 8) | ts[2] as u16;
                 if let Ok((adaptation, payload_at)) = Adaptation::parse(ts) {
-                    let mut clock = adaptation.pcr.map(|pcr| pcr / 300);
+                    let mut clock = adaptation.pcr;
                     if clock.is_none()
                         && ts[1] & 0x40 != 0
-                        && payload_at + 14 < PACKET
+                        && payload_at + 14 <= PACKET
                         && Some(pid) == self.seek_track
                     {
                         let payload = &ts[payload_at..];
-                        if payload[..3] == [0, 0, 1] {
+                        if payload[..3] == [0, 0, 1] && (payload[7] & 0x80) != 0 {
                             clock = read_timestamp(&payload[9..14]);
                         }
                     }
@@ -1570,7 +1570,8 @@ impl TsDemuxer {
                 if packet_pid == pid && ts[1] & 0x40 != 0 {
                     let (adaptation, payload_at) = Adaptation::parse(ts).ok()?;
                     let payload = &ts[payload_at..];
-                    if payload.len() > 14 && payload[..3] == [0, 0, 1] {
+                    if payload.len() >= 14 && payload[..3] == [0, 0, 1] && (payload[7] & 0x80) != 0
+                    {
                         let header = 9 + payload[8] as usize;
                         let Some(pts) = read_timestamp(&payload[9..14]) else {
                             if at == self.start {
@@ -1654,6 +1655,7 @@ impl Demuxer for TsDemuxer {
         for track in self.tracks.values_mut() {
             track.pes = Pes::default();
             track.hold = None;
+            track.last_pts = None;
             track.au = match track.codec {
                 Codec::H264 => Some(au::Splitter::new(false)),
                 Codec::Hevc => Some(au::Splitter::new(true)),

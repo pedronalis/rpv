@@ -307,7 +307,10 @@ impl AudioSplitter {
                     return;
                 }
                 if !sync(self.kind, &self.buf[size..]) {
-                    return;
+                    self.buf.remove(0);
+                    self.shift_incoming(1);
+                    self.ts = (None, None);
+                    continue;
                 }
             } else if self.buf.len() < size {
                 return;

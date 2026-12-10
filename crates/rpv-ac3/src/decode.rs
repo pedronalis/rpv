@@ -373,7 +373,7 @@ impl Decoder {
         if let Some(ind) = pending.take() {
             self.flush_parts(ind, base, &mut consumed);
         }
-        self.next_pts = base + consumed * self.time_base.den / self.sample_rate.max(1) as i64;
+        self.next_pts = scale_pts(base, consumed, self.time_base, self.sample_rate);
         Ok(())
     }
 
@@ -392,7 +392,7 @@ impl Decoder {
                 samples[i * channels + c] = channel[i];
             }
         }
-        let pts = base + consumed * self.time_base.den / self.sample_rate.max(1) as i64;
+        let pts = scale_pts(base, consumed, self.time_base, self.sample_rate);
         self.queue.push_back((
             rpv_core::AudioFrame {
                 pts,
@@ -1818,12 +1818,23 @@ const CUSTOM_CHANNEL_MAP: [(bool, u64); 16] = [
     (true, 1 << 3),                       // low frequency
 ];
 
+fn scale_pts(base: i64, consumed: i64, time_base: rpv_core::Rational, sample_rate: u32) -> i64 {
+    if sample_rate == 0 || time_base.num <= 0 || time_base.den <= 0 {
+        return base;
+    }
+    let denom = i128::from(sample_rate) * i128::from(time_base.num);
+    let delta = (i128::from(consumed) * i128::from(time_base.den)) / denom;
+    let delta = delta.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
+    base.saturating_add(delta)
+}
+
 /// Merge a dependent E-AC-3 substream into its independent frame using the
 /// custom channel map, exactly like the reference decoder builds
 /// `extended_channel_map`.
 fn merge_dependent(ind: AudioFrameParts, dep: AudioFrameParts) -> AudioFrameParts {
-    let mut layout =
+    let ind_layout =
         AC3_LAYOUT[ind.channel_mode as usize & 7] | if ind.lfe_on { 1 << 3 } else { 0 };
+    let mut layout = ind_layout;
     for (i, &(_, mask)) in CUSTOM_CHANNEL_MAP.iter().enumerate() {
         if dep.channel_map & (1 << (15 - i)) != 0 {
             layout |= mask;
@@ -1832,12 +1843,23 @@ fn merge_dependent(ind: AudioFrameParts, dep: AudioFrameParts) -> AudioFramePart
     let count = layout.count_ones() as usize;
     let samples = ind.num_blocks * 256;
     let mut buffers: Vec<Vec<f32>> = (0..count).map(|_| vec![0.0; samples]).collect();
-    for (slot, &coded) in ind.order.iter().enumerate() {
-        if slot < count && coded < ind.channels.len() {
-            buffers[slot].copy_from_slice(&ind.channels[coded]);
+    let mut ind_slot = 0usize;
+    for bit in 0..64u32 {
+        let channel = 1u64 << bit;
+        if ind_layout & channel == 0 {
+            continue;
         }
+        if let Some(&coded) = ind.order.get(ind_slot)
+            && let Some(src) = ind.channels.get(coded)
+        {
+            let index = (layout & (channel - 1)).count_ones() as usize;
+            if index < count {
+                let n = samples.min(src.len());
+                buffers[index][..n].copy_from_slice(&src[..n]);
+            }
+        }
+        ind_slot += 1;
     }
-    let dep_order = output_order(dep.channel_mode, dep.lfe_on);
     let mut extend = 0usize;
     'map: for (i, &(single, mask)) in CUSTOM_CHANNEL_MAP.iter().enumerate() {
         if dep.channel_map & (1 << (15 - i)) == 0 {
@@ -1845,11 +1867,12 @@ fn merge_dependent(ind: AudioFrameParts, dep: AudioFrameParts) -> AudioFramePart
         }
         if single {
             let index = (layout & (mask - 1)).count_ones() as usize;
-            let Some(&coded) = dep_order.get(extend).and_then(|&slot| dep_order.get(slot)) else {
+            let Some(src) = dep.channels.get(extend) else {
                 break;
             };
-            if index < count && coded < dep.channels.len() {
-                buffers[index].copy_from_slice(&dep.channels[coded]);
+            if index < count {
+                let n = samples.min(src.len());
+                buffers[index][..n].copy_from_slice(&src[..n]);
             }
             extend += 1;
         } else {
@@ -1859,12 +1882,12 @@ fn merge_dependent(ind: AudioFrameParts, dep: AudioFrameParts) -> AudioFramePart
                     continue;
                 }
                 let index = (layout & (channel - 1)).count_ones() as usize;
-                let Some(&coded) = dep_order.get(extend).and_then(|&slot| dep_order.get(slot))
-                else {
+                let Some(src) = dep.channels.get(extend) else {
                     break 'map;
                 };
-                if index < count && coded < dep.channels.len() {
-                    buffers[index].copy_from_slice(&dep.channels[coded]);
+                if index < count {
+                    let n = samples.min(src.len());
+                    buffers[index][..n].copy_from_slice(&src[..n]);
                 }
                 extend += 1;
             }
@@ -2246,5 +2269,95 @@ mod tests {
         assert_eq!(run(62, 0).unwrap()[..3], [0, 0, 0]);
         assert_eq!(run(0, 6).unwrap()[..3], [4, 2, 0]);
         assert_eq!(run(124, 18).unwrap()[..3], [20, 22, 24]);
+    }
+
+    #[test]
+    fn merge_dependent_7_1_preserves_side_surrounds_and_places_back_surrounds() {
+        // Independent 5.1 (acmod=7, lfe=true): coded order is [L, C, R, Ls, Rs, LFE].
+        let ind = AudioFrameParts {
+            layout: 0x60f,
+            channels: vec![
+                vec![1.0; 256], // L
+                vec![3.0; 256], // C
+                vec![2.0; 256], // R
+                vec![5.0; 256], // SL
+                vec![6.0; 256], // SR
+                vec![4.0; 256], // LFE
+            ],
+            num_blocks: 1,
+            sample_rate: 48_000,
+            order: output_order(7, true),
+            channel_mode: 7,
+            lfe_on: true,
+            channel_map: 0,
+        };
+        // Dependent 2.0 adding BL/BR (CUSTOM_CHANNEL_MAP[6] -> bit 15 - 6 = 9).
+        let dep = AudioFrameParts {
+            layout: 0x30,
+            channels: vec![vec![7.0; 256], vec![8.0; 256]],
+            num_blocks: 1,
+            sample_rate: 48_000,
+            order: output_order(2, false),
+            channel_mode: 2,
+            lfe_on: false,
+            channel_map: 1 << 9,
+        };
+        let merged = merge_dependent(ind, dep);
+        assert_eq!(merged.layout, 0x63f);
+        assert_eq!(merged.channels.len(), 8);
+        // Canonical WAVE 7.1 order: FL, FR, FC, LFE, BL, BR, SL, SR.
+        let got: Vec<f32> = merged.channels.iter().map(|c| c[0]).collect();
+        assert_eq!(got, vec![1.0, 2.0, 3.0, 4.0, 7.0, 8.0, 5.0, 6.0]);
+    }
+
+    #[test]
+    fn merge_dependent_non_involutive_substream_does_not_double_index() {
+        // Dependent substream carrying 3 channels (BL, BR, TC -> bits 9 and 7) with acmod=6, lfe=true
+        // whose output_order [0, 1, 4, 2, 3] is not an involution.
+        let ind = AudioFrameParts {
+            layout: 0x3,
+            channels: vec![vec![1.0; 256], vec![2.0; 256]],
+            num_blocks: 1,
+            sample_rate: 48_000,
+            order: output_order(2, false),
+            channel_mode: 2,
+            lfe_on: false,
+            channel_map: 0,
+        };
+        let dep = AudioFrameParts {
+            layout: 0,
+            channels: vec![vec![10.0; 256], vec![20.0; 256], vec![30.0; 256]],
+            num_blocks: 1,
+            sample_rate: 48_000,
+            order: output_order(6, true),
+            channel_mode: 6,
+            lfe_on: true,
+            channel_map: (1 << 9) | (1 << 7),
+        };
+        let merged = merge_dependent(ind, dep);
+        let got: Vec<f32> = merged.channels.iter().map(|c| c[0]).collect();
+        assert_eq!(got, vec![1.0, 2.0, 10.0, 20.0, 30.0]);
+    }
+
+    #[test]
+    fn scale_pts_honors_time_base_num_and_avoids_overflow() {
+        let tb = rpv_core::Rational {
+            num: 1001,
+            den: 90_000,
+        };
+        assert_eq!(scale_pts(100, 48_000, tb, 48_000), 100 + 90_000 / 1001);
+        assert_eq!(scale_pts(i64::MAX - 5, 48_000, tb, 48_000), i64::MAX);
+        assert_eq!(
+            scale_pts(
+                42,
+                1536,
+                rpv_core::Rational {
+                    num: 0,
+                    den: 90_000
+                },
+                48_000
+            ),
+            42
+        );
     }
 }

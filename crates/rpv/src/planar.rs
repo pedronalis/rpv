@@ -6,72 +6,161 @@ pub struct Upload {
     pub widths: [u32; 3],
     pub heights: [u32; 3],
     pub depth: u32,
+    pub top: bool,
+    pub gbr: bool,
     pub payload: u64,
 }
+pub struct UploadLayout {
+    pub offsets: [u64; 3],
+    pub widths: [u32; 3],
+    pub heights: [u32; 3],
+    pub depth: u32,
+    pub top: bool,
+    pub gbr: bool,
+    pub payload: u64,
+}
+
+/// Packs `frame`'s planes tightly into `out` (reusing its allocation) and returns the plane layout.
+pub fn write_into(frame: &VideoFrame, out: &mut Vec<u8>) -> Result<UploadLayout> {
+    let (sx, sy, depth, packed, top, gbr) = match frame.format {
+        PixelFormat::Yuv420p => (2, 2, 8, false, false, false),
+        PixelFormat::Yuv420p10 => (2, 2, 10, false, false, false),
+        PixelFormat::Yuv422p => (2, 1, 8, false, false, false),
+        PixelFormat::Yuv422p10 => (2, 1, 10, false, false, false),
+        PixelFormat::Yuv440p => (1, 2, 8, false, false, false),
+        PixelFormat::Yuv440p10 => (1, 2, 10, false, false, false),
+        PixelFormat::Yuv444p => (1, 1, 8, false, false, false),
+        PixelFormat::Yuv444p10 => (1, 1, 10, false, false, false),
+        PixelFormat::Yuv420p12 => (2, 2, 12, false, false, false),
+        PixelFormat::Yuv422p12 => (2, 1, 12, false, false, false),
+        PixelFormat::Yuv440p12 => (1, 2, 12, false, false, false),
+        PixelFormat::Yuv444p12 => (1, 1, 12, false, false, false),
+        PixelFormat::Nv12 => (2, 2, 8, true, false, false),
+        PixelFormat::P010 => (2, 2, 10, true, true, false),
+        PixelFormat::Gbrp10 => (1, 1, 10, false, false, true),
+        PixelFormat::Gbrp12 => (1, 1, 12, false, false, true),
+    };
+    let expected_planes = if packed { 2 } else { 3 };
+    if frame.width == 0
+        || frame.height == 0
+        || frame.width > 16384
+        || frame.height > 16384
+        || frame.planes.len() != expected_planes
+    {
+        return Err(Error::Invalid("invalid planar frame geometry".into()));
+    }
+    let widths = [
+        frame.width,
+        frame.width.div_ceil(sx),
+        frame.width.div_ceil(sx),
+    ];
+    let heights = [
+        frame.height,
+        frame.height.div_ceil(sy),
+        frame.height.div_ceil(sy),
+    ];
+    let comp = if depth == 8 { 1 } else { 2 };
+    let est = widths[0] as usize * heights[0] as usize * comp
+        + 2 * widths[1] as usize * heights[1] as usize * comp
+        + 16;
+    out.clear();
+    if out.capacity() < est {
+        out.reserve(est - out.capacity());
+    }
+    let mut layout = UploadLayout {
+        offsets: [0; 3],
+        widths,
+        heights,
+        depth,
+        top,
+        gbr,
+        payload: 0,
+    };
+    if packed {
+        let y_plane = &frame.planes[0];
+        let y_row = widths[0] as usize * comp;
+        let y_h = heights[0] as usize;
+        let y_end = y_plane
+            .stride
+            .checked_mul(y_h - 1)
+            .and_then(|n| n.checked_add(y_row));
+        if y_plane.stride < y_row || y_end.is_none_or(|n| n > y_plane.data.len()) {
+            return Err(Error::Invalid(
+                "truncated planar frame or invalid stride".into(),
+            ));
+        }
+        let uv_plane = &frame.planes[1];
+        let uv_row = widths[1] as usize * comp * 2;
+        let uv_h = heights[1] as usize;
+        let uv_end = uv_plane
+            .stride
+            .checked_mul(uv_h - 1)
+            .and_then(|n| n.checked_add(uv_row));
+        if uv_plane.stride < uv_row || uv_end.is_none_or(|n| n > uv_plane.data.len()) {
+            return Err(Error::Invalid(
+                "truncated planar frame or invalid stride".into(),
+            ));
+        }
+        layout.offsets[0] = 0;
+        for y in 0..y_h {
+            out.extend_from_slice(&y_plane.data[y * y_plane.stride..y * y_plane.stride + y_row]);
+        }
+        layout.payload += (y_row * y_h) as u64;
+        // Split interleaved UV into separate U and V uploads so the compat shader reads
+        // identical single-channel planes for both planar and semi-planar software frames.
+        for ch in 0..2 {
+            out.resize(out.len().next_multiple_of(4), 0);
+            layout.offsets[1 + ch] = out.len() as u64;
+            for y in 0..uv_h {
+                let row = &uv_plane.data[y * uv_plane.stride..y * uv_plane.stride + uv_row];
+                for x in 0..widths[1] as usize {
+                    let at = (x * 2 + ch) * comp;
+                    out.extend_from_slice(&row[at..at + comp]);
+                }
+            }
+            layout.payload += (widths[1] as usize * comp * uv_h) as u64;
+        }
+        return Ok(layout);
+    }
+    // Planar GBR stores planes as (G, B, R); reorder to (R, G, B) so matrix 0 reads directly.
+    let order = if gbr { [2, 0, 1] } else { [0, 1, 2] };
+    for (i, src_idx) in order.into_iter().enumerate() {
+        let plane = &frame.planes[src_idx];
+        let row = widths[i] as usize * comp;
+        let height = heights[i] as usize;
+        let end = plane
+            .stride
+            .checked_mul(height - 1)
+            .and_then(|n| n.checked_add(row));
+        if plane.stride < row || end.is_none_or(|n| n > plane.data.len()) {
+            return Err(Error::Invalid(
+                "truncated planar frame or invalid stride".into(),
+            ));
+        }
+        out.resize(out.len().next_multiple_of(4), 0);
+        layout.offsets[i] = out.len() as u64;
+        for y in 0..height {
+            out.extend_from_slice(&plane.data[y * plane.stride..y * plane.stride + row]);
+        }
+        layout.payload += (row * height) as u64;
+    }
+    Ok(layout)
+}
+
 impl Upload {
     pub fn new(frame: &VideoFrame) -> Result<Self> {
-        let (sx, sy, depth) = match frame.format {
-            PixelFormat::Yuv420p => (2, 2, 8),
-            PixelFormat::Yuv420p10 => (2, 2, 10),
-            PixelFormat::Yuv422p => (2, 1, 8),
-            PixelFormat::Yuv422p10 => (2, 1, 10),
-            PixelFormat::Yuv444p => (1, 1, 8),
-            PixelFormat::Yuv444p10 => (1, 1, 10),
-            PixelFormat::Yuv420p12 => (2, 2, 12),
-            PixelFormat::Yuv422p12 => (2, 1, 12),
-            PixelFormat::Yuv444p12 => (1, 1, 12),
-            _ => return Err(Error::Unsupported("packed software frame".into())),
-        };
-        if frame.width == 0
-            || frame.height == 0
-            || frame.width > 16384
-            || frame.height > 16384
-            || frame.planes.len() != 3
-        {
-            return Err(Error::Invalid("invalid planar frame geometry".into()));
-        }
-        let widths = [
-            frame.width,
-            frame.width.div_ceil(sx),
-            frame.width.div_ceil(sx),
-        ];
-        let heights = [
-            frame.height,
-            frame.height.div_ceil(sy),
-            frame.height.div_ceil(sy),
-        ];
-        let mut result = Self {
-            bytes: Vec::new(),
-            offsets: [0; 3],
-            widths,
-            heights,
-            depth,
-            payload: 0,
-        };
-        for (i, plane) in frame.planes.iter().enumerate() {
-            let row = widths[i] as usize * if depth == 8 { 1 } else { 2 };
-            let height = heights[i] as usize;
-            let end = plane
-                .stride
-                .checked_mul(height - 1)
-                .and_then(|n| n.checked_add(row));
-            if plane.stride < row || end.is_none_or(|n| n > plane.data.len()) {
-                return Err(Error::Invalid(
-                    "truncated planar frame or invalid stride".into(),
-                ));
-            }
-            result
-                .bytes
-                .resize(result.bytes.len().next_multiple_of(4), 0);
-            result.offsets[i] = result.bytes.len() as u64;
-            for y in 0..height {
-                result
-                    .bytes
-                    .extend_from_slice(&plane.data[y * plane.stride..y * plane.stride + row]);
-            }
-            result.payload += (row * height) as u64;
-        }
-        Ok(result)
+        let mut bytes = Vec::new();
+        let l = write_into(frame, &mut bytes)?;
+        Ok(Self {
+            bytes,
+            offsets: l.offsets,
+            widths: l.widths,
+            heights: l.heights,
+            depth: l.depth,
+            top: l.top,
+            gbr: l.gbr,
+            payload: l.payload,
+        })
     }
 }
 #[cfg(test)]
@@ -181,5 +270,132 @@ mod tests {
             assert_eq!(u.heights, [2, chroma[1] as u32, chroma[1] as u32]);
             assert_eq!(u.payload, (8 + 4 * chroma[0] * chroma[1]) as u64);
         }
+    }
+    #[test]
+    fn nv12_p010_and_gbrp_upload_cleanly_for_compat_renderer() {
+        // NV12 deinterleaves UV into separate U/V planes.
+        let mut nv12 = frame();
+        nv12.width = 4;
+        nv12.height = 2;
+        nv12.format = PixelFormat::Nv12;
+        nv12.planes = vec![
+            Plane {
+                stride: 4,
+                data: vec![1, 2, 3, 4, 5, 6, 7, 8],
+            },
+            Plane {
+                stride: 4,
+                data: vec![10, 20, 30, 40],
+            },
+        ];
+        let u = Upload::new(&nv12).unwrap();
+        assert_eq!(u.depth, 8);
+        assert!(!u.top && !u.gbr);
+        assert_eq!(u.widths, [4, 2, 2]);
+        assert_eq!(u.heights, [2, 1, 1]);
+        assert_eq!(
+            &u.bytes[u.offsets[1] as usize..u.offsets[1] as usize + 2],
+            &[10, 30]
+        );
+        assert_eq!(
+            &u.bytes[u.offsets[2] as usize..u.offsets[2] as usize + 2],
+            &[20, 40]
+        );
+
+        // P010 sets top=true and deinterleaves 16-bit UV samples.
+        let mut p010 = frame();
+        p010.width = 2;
+        p010.height = 2;
+        p010.format = PixelFormat::P010;
+        p010.planes = vec![
+            Plane {
+                stride: 4,
+                data: vec![0, 1, 0, 2, 0, 3, 0, 4],
+            },
+            Plane {
+                stride: 4,
+                data: vec![0, 10, 0, 20],
+            },
+        ];
+        let u = Upload::new(&p010).unwrap();
+        assert_eq!(u.depth, 10);
+        assert!(u.top && !u.gbr);
+        assert_eq!(
+            &u.bytes[u.offsets[1] as usize..u.offsets[1] as usize + 2],
+            &[0, 10]
+        );
+        assert_eq!(
+            &u.bytes[u.offsets[2] as usize..u.offsets[2] as usize + 2],
+            &[0, 20]
+        );
+
+        // Gbrp10 reorders (G, B, R) planes to (R, G, B) and flags gbr=true.
+        let mut gbr = frame();
+        gbr.width = 2;
+        gbr.height = 1;
+        gbr.format = PixelFormat::Gbrp10;
+        gbr.planes = vec![
+            Plane {
+                stride: 4,
+                data: vec![1, 0, 2, 0],
+            }, // G
+            Plane {
+                stride: 4,
+                data: vec![3, 0, 4, 0],
+            }, // B
+            Plane {
+                stride: 4,
+                data: vec![5, 0, 6, 0],
+            }, // R
+        ];
+        let u = Upload::new(&gbr).unwrap();
+        assert_eq!(u.depth, 10);
+        assert!(u.gbr && !u.top);
+        assert_eq!(
+            &u.bytes[u.offsets[0] as usize..u.offsets[0] as usize + 4],
+            &[5, 0, 6, 0]
+        );
+        assert_eq!(
+            &u.bytes[u.offsets[1] as usize..u.offsets[1] as usize + 4],
+            &[1, 0, 2, 0]
+        );
+        assert_eq!(
+            &u.bytes[u.offsets[2] as usize..u.offsets[2] as usize + 4],
+            &[3, 0, 4, 0]
+        );
+    }
+
+    #[test]
+    fn write_into_matches_upload_new_and_reuses_scratch_capacity() {
+        let mut f = frame();
+        f.width = 4;
+        f.height = 2;
+        f.format = PixelFormat::Nv12;
+        f.planes = vec![
+            Plane {
+                stride: 4,
+                data: vec![1, 2, 3, 4, 5, 6, 7, 8],
+            },
+            Plane {
+                stride: 4,
+                data: vec![10, 20, 30, 40],
+            },
+        ];
+        let expected = Upload::new(&f).unwrap();
+        let mut scratch = Vec::new();
+        let layout1 = write_into(&f, &mut scratch).unwrap();
+        assert_eq!(layout1.widths, expected.widths);
+        assert_eq!(layout1.heights, expected.heights);
+        assert_eq!(layout1.offsets, expected.offsets);
+        assert_eq!(layout1.depth, expected.depth);
+        assert_eq!(layout1.payload, expected.payload);
+        assert_eq!(scratch, expected.bytes);
+        let ptr_before = scratch.as_ptr();
+        let cap_before = scratch.capacity();
+        let layout2 = write_into(&f, &mut scratch).unwrap();
+        assert_eq!(layout2.offsets, expected.offsets);
+        assert_eq!(scratch, expected.bytes);
+        assert_eq!(scratch.as_ptr(), ptr_before);
+        assert_eq!(scratch.capacity(), cap_before);
     }
 }

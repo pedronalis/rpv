@@ -362,6 +362,7 @@ pub struct DeviceContext {
     /// The optical-flow queue; its submissions also take `submit_lock`.
     pub optical_flow: Option<(u32, vk::Queue)>,
     pub submit_lock: std::sync::Mutex<()>,
+    pub pipeline_cache: Option<std::sync::Arc<std::sync::RwLock<vk::PipelineCache>>>,
     validation: Option<validation_layer::Validation>,
 }
 
@@ -397,8 +398,25 @@ impl DeviceContext {
             optical_flow,
             requirements,
             submit_lock: std::sync::Mutex::new(()),
+            pipeline_cache: None,
             validation,
         })
+    }
+
+    pub fn with_pipeline_cache(
+        mut self,
+        cache: std::sync::Arc<std::sync::RwLock<vk::PipelineCache>>,
+    ) -> Self {
+        self.pipeline_cache = Some(cache);
+        self
+    }
+
+    pub(crate) fn pipeline_cache_read(
+        &self,
+    ) -> Option<std::sync::RwLockReadGuard<'_, vk::PipelineCache>> {
+        self.pipeline_cache
+            .as_ref()
+            .map(|c| c.read().unwrap_or_else(|e| e.into_inner()))
     }
 
     pub fn headless() -> Result<Self> {
@@ -518,6 +536,7 @@ impl DeviceContext {
                 optical_flow,
                 requirements,
                 submit_lock: std::sync::Mutex::new(()),
+                pipeline_cache: None,
                 validation,
             };
             return Ok(ctx);
@@ -532,7 +551,9 @@ impl Drop for DeviceContext {
     fn drop(&mut self) {
         let _lock = self.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
-            let _ = self.device.device_wait_idle();
+            if self.device.device_wait_idle().is_err() {
+                return;
+            }
             self.device.destroy_device(None);
             drop(self.validation.take());
             self.instance.destroy_instance(None);

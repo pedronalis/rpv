@@ -6,7 +6,7 @@
 //! and the head run once per picture and the pair (previous, new) runs the five blocks and the final pass.
 use crate::{
     Error, Model, NN_BUDGET, Plan, Precision, Result,
-    exec::{allocate_for, barrier, create_buffer, host_flags, measure, one_shot},
+    exec::{allocate_for, barrier, create_buffer, measure, one_shot},
     inv,
     rife_wgsl::{self, SCALES},
     sha256,
@@ -29,8 +29,31 @@ static PASSES: [&[u8]; 9] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-hold.spv.z")),
 ];
 const BINDINGS: u32 = 12;
-/// Picture width and height, padded width and height, `zero`.
-const PUSH_BYTES: usize = 24;
+/// Picture width and height, padded width and height, `zero`, `hold`, `matrix`, `full`.
+const PUSH_BYTES: usize = 32;
+
+/// Y'CbCr color matrix used by RIFE's colour and final passes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u32)]
+pub enum ColorMatrix {
+    #[default]
+    Bt709 = 0,
+    Bt601 = 1,
+    Bt2020 = 2,
+    Smpte240m = 3,
+    Fcc = 4,
+}
+impl ColorMatrix {
+    pub fn from_h273(code: u16) -> Self {
+        match code {
+            4 => Self::Fcc,
+            5 | 6 => Self::Bt601,
+            7 => Self::Smpte240m,
+            9 | 10 => Self::Bt2020,
+            _ => Self::Bt709,
+        }
+    }
+}
 /// Whether the final pass shows picture k where the two warps disagree (the hold pass, fix B). Off leaves the
 /// letter lock of the fit pass as it is. On by the owner's vote (6 screens won, 4 tied, none lost), large held
 /// areas included.
@@ -395,6 +418,7 @@ pub struct Rife {
     push_steps: usize,
     push: [u8; PUSH_BYTES],
     size: [u32; 2],
+    allocated: u64,
     cache: Cache,
 }
 
@@ -422,7 +446,15 @@ impl Rife {
         source: (vk::Buffer, u64),
         budget: u64,
     ) -> Result<Rife> {
-        Self::new_with_hold(owner, manifest, manifest_sha256, size, source, budget, rife_hold())
+        Self::new_with_hold(
+            owner,
+            manifest,
+            manifest_sha256,
+            size,
+            source,
+            budget,
+            rife_hold(),
+        )
     }
 
     /// [`Rife::new_with_budget`] with the hold pass on or off whatever [`rife_hold`] says.
@@ -448,7 +480,10 @@ impl Rife {
             // Checked before opening: a FIFO would block, a huge file would be read whole before its hash fails.
             let m = std::fs::metadata(p).map_err(e)?;
             if !m.is_file() || m.len() > MAX_FILE {
-                return Err(inv(format!("{}: not a regular file of at most 64 MiB", p.display())));
+                return Err(inv(format!(
+                    "{}: not a regular file of at most 64 MiB",
+                    p.display()
+                )));
             }
             std::fs::read(p).map_err(e)
         };
@@ -457,12 +492,14 @@ impl Rife {
         let load = |p: &Part| Model::parse(&read(&dir.join(&p.file))?, &p.sha256);
         let (pw, ph) = (w.div_ceil(64) * 64, h.div_ceil(64) * 64);
         let mut used = 0u64;
-        let head = Plan::new(
+        let bank = Arc::new(crate::exec::PipelineBank::new(owner.clone())?);
+        let head = Plan::new_with_bank(
             owner.clone(),
             &load(&parts[0])?,
             [pw, ph],
             Precision::Int8,
             budget,
+            bank.clone(),
         )?;
         used = used.saturating_add(head.allocated_bytes());
         if head.input_shape() != [3, ph, pw]
@@ -475,12 +512,13 @@ impl Rife {
         let mut blocks = Vec::new();
         for (i, &s) in SCALES.iter().enumerate() {
             let (gw, gh) = (pw / s, ph / s);
-            let plan = Plan::new(
+            let plan = Plan::new_with_bank(
                 owner.clone(),
                 &load(&parts[1 + i])?,
                 [gw, gh],
                 Precision::Int8,
                 budget.saturating_sub(used),
+                bank.clone(),
             )?;
             used = used.saturating_add(plan.allocated_bytes());
             let cin = rife_wgsl::kinds(i).len() as u32;
@@ -495,7 +533,9 @@ impl Rife {
             }
             blocks.push(plan);
         }
-        let mut words = [w, h, pw, ph, 0, u32::from(hold)].into_iter().flat_map(|x| x.to_le_bytes());
+        let mut words = [w, h, pw, ph, 0, u32::from(hold), 0, 0]
+            .into_iter()
+            .flat_map(|x| x.to_le_bytes());
         let (head_steps, block_steps) = (
             head.steps(),
             blocks.iter().map(Plan::steps).collect::<Vec<_>>(),
@@ -520,40 +560,53 @@ impl Rife {
             push_steps,
             push: std::array::from_fn(|_| words.next().unwrap()),
             size,
+            allocated: used,
             cache: Cache::default(),
         };
         let d = owner.device();
+        let limits = owner.limits();
         let feat = r.head.output().1;
+        // Create all 12 RIFE-owned buffers first (5 image/feature, 5 PRM, 2 fit/hold) and
+        // check their combined memory requirements against `budget` before allocating VRAM.
+        let aux_sizes: Vec<u64> = [quads(pw, ph), quads(pw, ph), feat, feat, quads(w, h)]
+            .into_iter()
+            .chain(parts[1..].iter().map(|p| p.params.len() as u64 * 4))
+            .chain([quads(pw / 8, ph / 8) * 4, quads(pw / 32, ph / 32)])
+            .collect();
+        for bytes in aux_sizes {
+            let buf = create_buffer(d, bytes)?;
+            r.buffers.push((buf, vk::DeviceMemory::null()));
+            let req = unsafe { d.get_buffer_memory_requirements(buf) };
+            if req.size > u64::from(limits.max_storage_buffer_range) {
+                return Err(inv(
+                    "a RIFE buffer exceeds the storage buffer range of the device",
+                ));
+            }
+            used = used.saturating_add(req.size);
+        }
+        if used > budget {
+            return Err(Error::TooLarge {
+                needed: used,
+                budget,
+            });
+        }
+        r.allocated = used;
         let local = [
             vk::MemoryPropertyFlags::DEVICE_LOCAL,
             vk::MemoryPropertyFlags::empty(),
         ];
-        for bytes in [quads(pw, ph), quads(pw, ph), feat, feat, quads(w, h)] {
-            r.buffers
-                .push((create_buffer(d, bytes)?, vk::DeviceMemory::null()));
-            let b = r.buffers.last_mut().unwrap();
-            b.1 = allocate_for(&*owner, b.0, &local)?;
+        for i in 0..5 {
+            r.buffers[i].1 = allocate_for(&*owner, r.buffers[i].0, &local)?;
         }
-        for p in &parts[1..] {
-            let bytes = p.params.len() as u64 * 4;
-            r.buffers
-                .push((create_buffer(d, bytes)?, vk::DeviceMemory::null()));
-            let b = r.buffers.last_mut().unwrap();
-            b.1 = allocate_for(&*owner, b.0, &host_flags())?;
-            unsafe {
-                let ptr = d
-                    .map_memory(b.1, 0, bytes, vk::MemoryMapFlags::empty())?
-                    .cast::<f32>();
-                std::ptr::copy_nonoverlapping(p.params.as_ptr(), ptr, p.params.len());
-                d.unmap_memory(b.1);
-            }
+        for (i, p) in parts[1..].iter().enumerate() {
+            let bytes = unsafe {
+                std::slice::from_raw_parts(p.params.as_ptr().cast::<u8>(), p.params.len() * 4)
+            };
+            r.buffers[PRM + i].1 =
+                crate::exec::upload_initial(&*owner, r.buffers[PRM + i].0, bytes)?;
         }
-        // The fit pass's cells (four quads per 8x8 pixels) and the hold pass's texels (one per 32x32 pixels).
-        for bytes in [quads(pw / 8, ph / 8) * 4, quads(pw / 32, ph / 32)] {
-            r.buffers
-                .push((create_buffer(d, bytes)?, vk::DeviceMemory::null()));
-            let b = r.buffers.last_mut().unwrap();
-            b.1 = allocate_for(&*owner, b.0, &local)?;
+        for i in [FIT, HOLD] {
+            r.buffers[i].1 = allocate_for(&*owner, r.buffers[i].0, &local)?;
         }
         unsafe {
             let bindings: Vec<_> = (0..BINDINGS)
@@ -577,6 +630,13 @@ impl Rife {
                         .size(PUSH_BYTES as u32)]),
                 None,
             )?;
+            let cache_guard = owner
+                .pipeline_cache()
+                .map(|c| c.read().unwrap_or_else(|e| e.into_inner()));
+            let cache = cache_guard
+                .as_deref()
+                .copied()
+                .unwrap_or(vk::PipelineCache::null());
             for code in PASSES {
                 let words = crate::decode_spv(code)?;
                 let module = d.create_shader_module(
@@ -584,7 +644,7 @@ impl Rife {
                     None,
                 )?;
                 let made = d.create_compute_pipelines(
-                    vk::PipelineCache::null(),
+                    cache,
                     &[vk::ComputePipelineCreateInfo::default()
                         .layout(r.layout)
                         .stage(
@@ -598,6 +658,7 @@ impl Rife {
                 d.destroy_shader_module(module, None);
                 r.pipelines.push(made.map_err(|(_, e)| e)?[0]);
             }
+            drop(cache_guard);
             let sets = 2 * PASSES.len() as u32;
             r.pool = d.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
@@ -621,9 +682,7 @@ impl Rife {
                     let outputs = |n: usize| (0..n).map(|j| (4 + j as u32, r.blocks[j].output().0));
                     match pass {
                         0 => of = vec![(11, source.0), (10, b(RGB + k)), (9, r.head.input().0)],
-                        6 => of.extend(
-                            outputs(5).chain([(2, b(FIT)), (3, b(HOLD)), (10, b(OUT))]),
-                        ),
+                        6 => of.extend(outputs(5).chain([(2, b(FIT)), (3, b(HOLD)), (10, b(OUT))])),
                         7 => of.extend(outputs(5).chain([(10, b(FIT))])),
                         8 => of = vec![(2, b(FIT)), (10, b(HOLD))],
                         _ => {
@@ -659,6 +718,23 @@ impl Rife {
             }
         }
         Ok(r)
+    }
+
+    /// Total bytes required by `head`, all 5 `blocks`, and RIFE's 12 own buffers (`RGB`, `FEAT`,
+    /// `OUT`, `PRM`, `FIT`, `HOLD`), checked against `budget` before allocation.
+    pub fn allocated_bytes(&self) -> u64 {
+        self.allocated
+    }
+
+    /// Number of unique compute pipelines compiled in the shared bank across head and all 5 blocks.
+    pub fn shared_plan_pipeline_count(&self) -> usize {
+        self.head.compiled_pipeline_count()
+    }
+
+    /// Sets the Y'CbCr matrix and range used by the colour and final passes on subsequent pushes.
+    pub fn set_color(&mut self, matrix: ColorMatrix, full_range: bool) {
+        self.push[24..28].copy_from_slice(&(matrix as u32).to_le_bytes());
+        self.push[28..32].copy_from_slice(&u32::from(full_range).to_le_bytes());
     }
 
     /// The caller's source buffer holds a new restored picture (when the first returned step runs). Returns
@@ -905,7 +981,8 @@ impl Rife {
                     );
                 }
                 for i in at..end {
-                    self.cache.recorded(self.steps[i], i + 1 == self.steps.len());
+                    self.cache
+                        .recorded(self.steps[i], i + 1 == self.steps.len());
                 }
                 at = end;
             }

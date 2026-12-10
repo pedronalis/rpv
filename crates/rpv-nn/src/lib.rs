@@ -6,25 +6,41 @@ mod frame;
 mod int8;
 mod pack;
 mod plan;
+mod quant;
 mod rife;
 #[allow(dead_code)] // the generators run in build.rs and the tests
 mod rife_wgsl;
-mod quant;
+mod sample;
 mod sha256;
 #[cfg(test)]
 mod tests;
-mod sample;
 mod variant;
 
 include!(concat!(env!("OUT_DIR"), "/nn-digest.rs"));
 
-/// Digest of the shaders actually selected for this device (`coop`: cooperative matrix path active).
-pub fn shaders_digest(coop: bool) -> u64 {
-    if coop {
-        SHADERS_DIGEST ^ 0x434f_4f50_5f4d_4154
+/// `RPV_NN_GENERIC=1` forces every int8 convolution onto the generic loop.
+pub fn generic_forced() -> bool {
+    std::env::var_os("RPV_NN_GENERIC").is_some_and(|v| v == "1")
+}
+
+/// `RPV_NN_NO_COOP=1` disables `VK_KHR_cooperative_matrix` kernels.
+pub fn coop_disabled() -> bool {
+    std::env::var_os("RPV_NN_NO_COOP").is_some_and(|v| v == "1")
+}
+
+/// Stable SHA-256 digest of the shaders selected for this device/mode: restoration and RIFE digests
+/// are tracked independently so editing one never invalidates the other's cached costs.
+pub fn shaders_digest(coop: bool, generic: bool, paired: bool) -> [u8; 32] {
+    let mut bytes = Vec::with_capacity(35);
+    bytes.extend_from_slice(if paired {
+        &RIFE_SHADERS_DIGEST
     } else {
-        SHADERS_DIGEST
-    }
+        &RESTORE_SHADERS_DIGEST
+    });
+    bytes.push(u8::from(coop));
+    bytes.push(u8::from(generic));
+    bytes.push(u8::from(paired));
+    sha256(&bytes)
 }
 
 pub use coop_spv::{CoopMatrixSupport, probe_coop_matrix_int8};
@@ -33,7 +49,7 @@ pub use exec::{
     BAND_GRAIN_MS, MAX_BANDS, Plan, Precision, SampleProbe, band_counts, download, upload,
 };
 pub use frame::{FRAME_IN_SETS, FrameIn, FrameOut};
-pub use rife::{Counters, Rife, rife_hold};
+pub use rife::{ColorMatrix, Counters, Rife, rife_hold};
 use serde_json::Value;
 pub use sha256::sha256;
 use std::collections::HashMap;
@@ -621,6 +637,47 @@ impl Model {
     /// The steps of a plan of this model before any band split: one per node.
     pub fn steps(&self) -> usize {
         self.nodes.len()
+    }
+
+    /// Structural SHA-256 digest of the model's op graph (step count, op types and shapes, no weights).
+    pub fn layout_digest(&self) -> [u8; 32] {
+        let mut b = Vec::with_capacity(16 + self.nodes.len() * 16);
+        b.extend_from_slice(&(self.nodes.len() as u32).to_le_bytes());
+        b.extend_from_slice(&self.scale.to_le_bytes());
+        b.extend_from_slice(&self.input_channels.to_le_bytes());
+        b.push(u8::from(self.has_int8));
+        b.push(u8::from(self.bundle));
+        for n in &self.nodes {
+            match n.op {
+                Op::Conv2d {
+                    cin,
+                    cout,
+                    k,
+                    stride,
+                    pad,
+                    dilation,
+                    groups,
+                } => {
+                    b.push(1);
+                    b.extend_from_slice(&cin.to_le_bytes());
+                    b.extend_from_slice(&cout.to_le_bytes());
+                    b.extend_from_slice(&[k, stride, pad, dilation]);
+                    b.extend_from_slice(&groups.to_le_bytes());
+                }
+                Op::PixelShuffle { r } => b.extend_from_slice(&[2, r]),
+                Op::PixelUnshuffle { r } => b.extend_from_slice(&[3, r]),
+                Op::Act(Activation::Relu) => b.push(4),
+                Op::Act(Activation::Tanh) => b.push(5),
+                Op::Act(Activation::Lrelu(bits)) => {
+                    b.push(6);
+                    b.extend_from_slice(&bits.to_le_bytes());
+                }
+                Op::Add => b.push(7),
+                Op::Mul => b.push(8),
+                Op::Concat => b.push(9),
+            }
+        }
+        sha256(&b)
     }
 
     /// Whether the file has an int8 form (an `int8` header key).

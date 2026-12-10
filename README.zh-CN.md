@@ -53,11 +53,17 @@ https://github.com/user-attachments/assets/54205dc0-38c2-45b1-9b82-9be3327b5637
 
 ## 安装
 
-**Windows：** 下载 `rpv-setup.exe` 并打开。安装程序尚未购买代码签名，因此首次运行时 SmartScreen 会弹出提示：点击 **更多信息**，再点击 **仍要运行**。每次发布均附带 `SHA256SUMS.txt` 供校验。
+**Windows：** 下载 `rpv-setup.exe` 并打开，或通过 Winget 安装：
+
+```powershell
+winget install pedronalis.rpv
+```
+
+安装程序尚未购买 Authenticode 代码签名，因此首次运行时 SmartScreen 会弹出提示：点击 **更多信息**，再点击 **仍要运行**。
 
 <p align="center"><img alt="rpv 安装程序" src="docs/readme/setup-zh.png" width="560"></p>
 
-**Linux：** 下载 `rpv-x86_64.AppImage`，然后运行：
+**Linux：** 下载 `rpv-x86_64.AppImage`，或在 Arch Linux 上通过 AUR 安装 `rpv-bin`（`yay -S rpv-bin`）：
 
 ```sh
 chmod +x rpv-x86_64.AppImage
@@ -65,6 +71,18 @@ chmod +x rpv-x86_64.AppImage
 ```
 
 首次运行即开启画面修复，与 Windows 版相同。设置保存在 `~/.config/rpv/rpv.conf`。
+
+**校验发布文件：** 每次发布均附带 `SHA256SUMS.txt` 及其 64 字节原始 Ed25519 签名 `SHA256SUMS.txt.sig`。将下方固定公钥保存为 `rpv-release.pub` 后验证签名和哈希：
+
+```sh
+cat <<'EOF' > rpv-release.pub
+-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEAc8Nx4iWH1BA0Ft6QHx1b8Q4crQyF2TD/KbBuHjAZFuA=
+-----END PUBLIC KEY-----
+EOF
+openssl pkeyutl -verify -pubin -inkey rpv-release.pub -rawin -in SHA256SUMS.txt -sigfile SHA256SUMS.txt.sig
+sha256sum -c --ignore-missing SHA256SUMS.txt
+```
 
 ## 从源码构建
 
@@ -75,7 +93,7 @@ cargo build --release -p rpv
 ./target/release/rpv video.mkv
 ```
 
-神经网络文件不在仓库中：从 AppImage 中取出 `usr/share/rpv/models`（`./rpv-x86_64.AppImage --appimage-extract`），并将 `RPV_MODELS_DIR` 指向该文件夹。`scripts/install.sh` 把构建结果安装到 `~/.local`；`packaging/windows/build.sh` 和 `packaging/linux/build-appimage.sh` 生成发布文件。
+神经网络文件不在仓库中：从 AppImage 中取出 `usr/share/rpv/models`（`./rpv-x86_64.AppImage --appimage-extract`），并将 `RPV_MODELS_DIR` 指向该文件夹。`scripts/install.sh` 把构建结果安装到 `~/.local`；`scripts/build-windows-zip.sh`、`packaging/windows/build.sh` 和 `packaging/linux/build-appimage.sh` 生成发布文件。
 
 ## 使用指南
 

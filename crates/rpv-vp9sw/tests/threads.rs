@@ -295,3 +295,40 @@ fn pipeline_pool_can_be_reused_by_serial_decode_without_stale_shadow_rows() {
         "serial keyframe reads the previous pipeline shadow rows"
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn persistent_pools_keep_thread_count_bounded_across_frames_and_flushes() {
+    fn thread_count() -> usize {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix("Threads:"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap()
+    }
+    let packets = packets();
+    let mut decoder = Decoder::new();
+    decoder.set_threads(4);
+    for pkt in &packets {
+        decoder.send(pkt).unwrap();
+        while decoder.receive().unwrap().is_some() {}
+    }
+    let after_warmup = thread_count();
+    for round in 0..8 {
+        if round % 2 == 1 {
+            decoder.flush();
+        }
+        for pkt in &packets {
+            decoder.send(pkt).unwrap();
+            while decoder.receive().unwrap().is_some() {}
+        }
+        let now = thread_count();
+        assert!(
+            now <= after_warmup + 1,
+            "VP9 decoder spawned threads on round {round}: warmup={after_warmup}, now={now}"
+        );
+    }
+}

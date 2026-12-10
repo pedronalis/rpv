@@ -140,13 +140,13 @@ pub struct Settings {
     pub sub_lang: Vec<String>,
     pub image_quality: bool,
     /// Debanding; it works only with image quality on. The panel's restoration row sets it
-    /// together with cleanup, grain, guided chroma, contour, noise reducer and grain guard.
+    /// together with cleanup, grain, guided chroma, contour and grain guard.
     pub image_deband: bool,
     /// Compression cleanup.
     pub image_clean: bool,
     /// Stroke-contour cleanup; set by the panel's restoration row.
     pub image_dering: bool,
-    /// Light noise reducer; set by the panel's restoration row.
+    /// Light noise reducer; opt-in only, kept off by default and out of the restoration presets.
     pub image_denoise: bool,
     /// Grain guard: the cleaners keep the file's own flat-area texture; set by the panel's
     /// restoration row.
@@ -263,16 +263,24 @@ pub fn language_list(value: &str) -> Vec<String> {
 
 /// The setting and value of one line, if it sets one of the player's keys.
 fn setting(line: &str) -> Option<(Key, &str)> {
-    let code = line.split('#').next().unwrap_or("");
+    let code = line
+        .trim_start_matches('\u{feff}')
+        .split('#')
+        .next()
+        .unwrap_or("");
     let (key, value) = code.split_once('=')?;
     Some((Key::from_name(key.trim())?, value.trim()))
 }
 
 impl Settings {
-    /// Reads `text`; a later line wins over an earlier one, and a value the player does not
-    /// know leaves the default.
+    /// Reads `text` starting from `Settings::default()`.
     pub fn parse(text: &str) -> Settings {
-        let mut s = Settings::default();
+        Self::parse_onto(Settings::default(), text)
+    }
+
+    /// Applies `text` onto `s`; a later line wins over an earlier one, and a value the player does
+    /// not know leaves the previous value intact.
+    pub fn parse_onto(mut s: Settings, text: &str) -> Settings {
         for line in text.lines() {
             let Some((key, value)) = setting(line) else {
                 continue;
@@ -357,9 +365,23 @@ impl Settings {
 
     /// The settings in `path`; a missing file is the defaults.
     pub fn load(path: &Path) -> io::Result<Settings> {
+        Self::load_with_base(None, path)
+    }
+
+    /// Loads an optional packaged base config (`<prefix>/share/rpv/rpv.conf`) and overlays the
+    /// user's `path` on top. Missing files fall back cleanly to the previous layer.
+    pub fn load_with_base(base: Option<&Path>, path: &Path) -> io::Result<Settings> {
+        let mut s = Settings::default();
+        if let Some(base) = base {
+            match fs::read_to_string(base) {
+                Ok(text) => s = Self::parse_onto(s, &text),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
         match fs::read_to_string(path) {
-            Ok(text) => Ok(Settings::parse(&text)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Settings::default()),
+            Ok(text) => Ok(Self::parse_onto(s, &text)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(s),
             Err(e) => Err(e),
         }
     }
@@ -491,7 +513,6 @@ impl Settings {
                 self.image_grain = index == 0;
                 self.image_chroma_guided = index == 0;
                 self.image_dering = index == 0;
-                self.image_denoise = index == 0;
                 self.image_grain_guard = index == 0;
             }
             Key::ImageClean => self.image_clean = on,
@@ -524,18 +545,16 @@ impl Settings {
         }
     }
 
-    /// Cleanup, grain, guided chroma, contour, noise reducer and grain guard all on: the
-    /// complete restoration.
+    /// Cleanup, grain, guided chroma, contour and grain guard all on: the complete restoration.
     fn restore_extras(&self) -> bool {
         self.image_clean
             && self.image_grain
             && self.image_chroma_guided
             && self.image_dering
-            && self.image_denoise
             && self.image_grain_guard
     }
 
-    /// The keys a change of `key` in the panel writes: the restoration row writes all seven, the
+    /// The keys a change of `key` in the panel writes: the restoration row writes all six, the
     /// image ladder those and the image graph and network.
     pub fn written(key: Key) -> Vec<Key> {
         match key {
@@ -549,7 +568,6 @@ impl Settings {
                 Key::ImageGrain,
                 Key::ImageChromaGuided,
                 Key::ImageDering,
-                Key::ImageDenoise,
                 Key::ImageGrainGuard,
             ],
             _ => vec![key],
@@ -581,7 +599,7 @@ pub fn group(code: &str) -> String {
     let code = code.trim().to_lowercase();
     // The Portuguese name is only the grouping's identity: it does not follow the interface.
     crate::ui::data::language_name(&code, crate::ui::UiLang::Pt)
-        .unwrap_or_else(|| crate::tracks::canonical(&code).to_owned())
+        .unwrap_or_else(|| crate::tracks::canonical(&code).into_owned())
 }
 
 /// `list` with the codes of `code`'s language moved to the front, in their order; a language
@@ -611,23 +629,59 @@ pub fn languages(list: &[String]) -> Vec<String> {
     out
 }
 
+/// `<prefix>/share/rpv/rpv.conf` beside the executable's `bin` directory.
+pub fn packaged_path_for(exe: Option<&Path>) -> Option<PathBuf> {
+    let bin = exe?.parent()?;
+    let prefix = bin.parent()?;
+    Some(prefix.join("share/rpv/rpv.conf"))
+}
+
+/// Optional packaged base configuration beside the running binary.
+pub fn packaged_path() -> Option<PathBuf> {
+    packaged_path_for(std::env::current_exe().ok().as_deref())
+}
+
 /// `rpv.conf` in the user's configuration folder.
 pub fn path() -> PathBuf {
     #[cfg(windows)]
     let base = std::env::var_os("APPDATA")
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .or_else(|| {
             std::env::var_os("USERPROFILE")
+                .filter(|v| !v.is_empty())
                 .map(|profile| PathBuf::from(profile).join(r"AppData\Roaming"))
         })
         .unwrap_or_else(std::env::temp_dir);
     #[cfg(not(windows))]
     let base = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config")
-        });
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|home| PathBuf::from(home).join(".config"))
+        })
+        .unwrap_or_else(std::env::temp_dir);
     base.join("rpv/rpv.conf")
+}
+
+/// Replaces `to` with `from`, retrying transient Windows sharing/access violations caused by
+/// antivirus scanners or concurrent readers briefly holding the file open.
+pub fn atomic_rename(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        for attempt in 0..8u32 {
+            match fs::rename(from, to) {
+                Ok(()) => return Ok(()),
+                Err(e) if matches!(e.raw_os_error(), Some(5 | 32)) && attempt < 7 => {
+                    std::thread::sleep(std::time::Duration::from_millis(5u64 << attempt.min(5)));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    fs::rename(from, to)
 }
 
 /// `original` with each `(key, value)` set: the last line setting the key gets the new value
@@ -688,12 +742,7 @@ pub fn save(path: &Path, changes: &[(Key, String)]) -> io::Result<()> {
 /// Replaces the file at `path` with `edit` of its text, atomically and in turn with other
 /// players, as [`save`] does.
 pub fn replace(path: &Path, edit: impl FnOnce(&str) -> String) -> io::Result<()> {
-    replace_with(
-        path,
-        edit,
-        |from, to| fs::rename(from, to),
-        |dir| File::open(dir)?.sync_all(),
-    )
+    replace_with(path, edit, atomic_rename, |dir| File::open(dir)?.sync_all())
 }
 
 /// Where a write to `path` lands: the end of its chain of links, even one that points at a
@@ -743,10 +792,14 @@ fn replace_with(
         .filter(|p| !p.as_os_str().is_empty())
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no configuration folder"))?;
     fs::create_dir_all(parent)?;
-    // Two players saving at once take turns, so neither loses the other's change.
-    #[cfg(unix)]
-    let lock = File::open(parent)?;
-    #[cfg(unix)]
+    // Two players saving at once take turns on both Unix and Windows via a dedicated lock file.
+    let lock_path = parent.join(".rpv-settings.lock");
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)?;
     lock.lock()?;
     let (original, permissions) = match fs::read(&path) {
         Ok(bytes) => (
@@ -757,7 +810,7 @@ fn replace_with(
         Err(e) => return Err(e),
     };
     let text = edit(&original);
-    if text == original && permissions.is_some() {
+    if text == original {
         return Ok(());
     }
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -972,8 +1025,58 @@ mod tests {
         s.choose(Key::ImageQuality, 0);
         assert!(!s.image_quality && s.active(Key::ImageQuality) == 0);
         let written = Settings::written(Key::ImageQuality);
-        assert_eq!(written.len(), 9);
+        assert_eq!(written.len(), 8);
         assert!(written.contains(&Key::ImageNeural) && written.contains(&Key::ImageGrainGuard));
+        assert!(!written.contains(&Key::ImageDenoise));
+    }
+    #[test]
+    fn restoration_presets_keep_image_denoise_opt_in_and_packaged_conf_is_clean() {
+        let mut s = Settings::default();
+        assert!(!s.image_denoise);
+        s.choose(Key::ImageQuality, 3);
+        assert!(!s.image_denoise);
+        assert_eq!(s.active(Key::ImageQuality), 3);
+        s.choose(Key::ImageQuality, 4);
+        assert!(!s.image_denoise);
+        assert_eq!(s.active(Key::ImageQuality), 4);
+        s.choose(Key::ImageDeband, 0);
+        assert!(!s.image_denoise);
+        assert_eq!(s.active(Key::ImageDeband), 0);
+
+        let packaged = Settings::parse(include_str!("../../../packaging/rpv.conf"));
+        assert!(!packaged.image_denoise);
+        assert!(!packaged.image_edge_upscale);
+        assert!(packaged.image_quality && packaged.image_grain_guard);
+        assert_eq!(packaged.active(Key::ImageQuality), 4);
+        assert_eq!(packaged.interp, crate::interp::Mode::Camera);
+        assert_eq!(packaged.audio_lang, Settings::default().audio_lang);
+        assert!(packaged.auto_update);
+    }
+    #[test]
+    fn packaged_base_config_overlays_cleanly_under_user_config() {
+        let dir = folder("base-overlay");
+        let base = dir.join("base.conf");
+        let user = dir.join("user.conf");
+        fs::write(&base, "image-quality=yes\nauto-update=no\ninterp=camera\n").unwrap();
+
+        // Missing user config inherits the packaged base (e.g. AUR auto-update=no).
+        let inherited = Settings::load_with_base(Some(&base), &user).unwrap();
+        assert!(inherited.image_quality);
+        assert!(!inherited.auto_update);
+        assert_eq!(inherited.interp, crate::interp::Mode::Camera);
+
+        // User config overrides only the keys it mentions.
+        fs::write(&user, "auto-update=yes\n").unwrap();
+        let overlaid = Settings::load_with_base(Some(&base), &user).unwrap();
+        assert!(overlaid.image_quality);
+        assert!(overlaid.auto_update);
+        assert_eq!(overlaid.interp, crate::interp::Mode::Camera);
+
+        assert_eq!(
+            packaged_path_for(Some(Path::new("/usr/bin/rpv"))),
+            Some(PathBuf::from("/usr/share/rpv/rpv.conf"))
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
     #[test]
     fn restoration_row_sets_and_writes_all_its_keys() {
@@ -982,12 +1085,12 @@ mod tests {
         assert_eq!(s.active(Key::ImageDeband), 1);
         s.choose(Key::ImageDeband, 0);
         assert!(s.image_deband && s.image_clean && s.image_grain && s.image_chroma_guided);
-        assert!(s.image_dering && s.image_denoise && s.image_grain_guard);
-        assert!(!s.image_edge_upscale);
+        assert!(s.image_dering && s.image_grain_guard);
+        assert!(!s.image_denoise && !s.image_edge_upscale);
         assert_eq!(s.active(Key::ImageDeband), 0);
-        assert_eq!(Settings::written(Key::ImageDeband).len(), 7);
+        assert_eq!(Settings::written(Key::ImageDeband).len(), 6);
         // One of the row's keys turned off by hand: the row shows bands only.
-        for key in [Key::ImageDering, Key::ImageDenoise, Key::ImageGrainGuard] {
+        for key in [Key::ImageDering, Key::ImageGrainGuard] {
             let mut mixed = s.clone();
             mixed.choose(key, 1);
             assert_eq!(mixed.active(Key::ImageDeband), 1);
@@ -1113,10 +1216,11 @@ mod tests {
         assert!(text.ends_with("hwdec=auto\nautoplay-next=no\n"));
         let s = Settings::load(&path).unwrap();
         assert!(!s.autoplay_next && s.sub_size == SubSize::Small);
-        // No temporary file is left behind.
+        // No temporary file is left behind (only rpv.conf and the portable lock file).
         let names: Vec<_> = fs::read_dir(dir.join("rpv"))
             .unwrap()
             .map(|e| e.unwrap().file_name())
+            .filter(|n| n != ".rpv-settings.lock")
             .collect();
         assert_eq!(names, ["rpv.conf"]);
         fs::remove_dir_all(dir).unwrap();
@@ -1155,7 +1259,13 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.to_string(), "disk full");
         assert_eq!(fs::read_to_string(&path).unwrap(), FILE);
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        assert_eq!(
+            fs::read_dir(&dir)
+                .unwrap()
+                .filter(|e| e.as_ref().unwrap().file_name() != ".rpv-settings.lock")
+                .count(),
+            1
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1178,7 +1288,13 @@ mod tests {
         if !writable {
             assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
             assert_eq!(fs::read_to_string(&path).unwrap(), FILE);
-            assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+            assert_eq!(
+                fs::read_dir(&dir)
+                    .unwrap()
+                    .filter(|e| e.as_ref().unwrap().file_name() != ".rpv-settings.lock")
+                    .count(),
+                1
+            );
         }
         fs::remove_dir_all(dir).unwrap();
     }
@@ -1335,5 +1451,25 @@ mod tests {
         assert_eq!(languages(&list), ["eng", "spa", "pob"]);
         // A code without a name groups by itself.
         assert_eq!(promote(&language_list("eng,tlh"), "tlh"), ["tlh", "eng"]);
+    }
+
+    #[test]
+    fn utf8_bom_is_stripped_and_portable_lock_file_is_created() {
+        let parsed = Settings::parse("\u{feff}resume=no\nhwdec=no\n");
+        assert!(!parsed.resume);
+        assert!(!parsed.hwdec);
+        let dir = folder("bom-lock");
+        let path = dir.join("rpv.conf");
+        fs::write(&path, "\u{feff}resume=yes\n").unwrap();
+        save_with(
+            &path,
+            &[(Key::Resume, "no".into())],
+            |from, to| fs::rename(from, to),
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert!(dir.join(".rpv-settings.lock").exists());
+        assert!(!Settings::parse(&fs::read_to_string(&path).unwrap()).resume);
+        fs::remove_dir_all(dir).unwrap();
     }
 }

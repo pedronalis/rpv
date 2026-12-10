@@ -178,6 +178,8 @@ pub struct Frame {
     /// already rejects every other slice), so the last decoded slice is
     /// enough here; temporal prediction uses the per-entry arrays above.
     pub(crate) ref_lists: [Vec<(i32, bool)>; 2],
+    /// Per-16x16-block luma quantizer map captured at decode finish.
+    pub(crate) block_qp: Option<std::sync::Arc<rpv_core::BlockQpMap>>,
 }
 
 impl Frame {
@@ -214,6 +216,7 @@ impl Frame {
             mv_ref_poc: vec![[i32::MIN; 2]; w.div_ceil(4) * h.div_ceil(4)],
             mv_ref_long: vec![[false; 2]; w.div_ceil(4) * h.div_ceil(4)],
             ref_lists: [Vec::new(), Vec::new()],
+            block_qp: None,
         }
     }
 
@@ -1354,6 +1357,42 @@ impl<'a> PictureDecoder<'a> {
                 }
             }
         }
+        // Export per-16x16-block QP map (averaging the 4x4 cell grid already maintained for deblocking).
+        let cols = self.pic_w.div_ceil(16);
+        let rows = self.pic_h.div_ceil(16);
+        let cell_h = self.cells.len() / self.cell_w.max(1);
+        let mut qps = Vec::with_capacity(cols * rows);
+        for by in 0..rows {
+            for bx in 0..cols {
+                let (mut sum, mut n) = (0i64, 0i64);
+                for dy in 0..4 {
+                    let cy = by * 4 + dy;
+                    if cy >= cell_h {
+                        break;
+                    }
+                    for dx in 0..4 {
+                        let cx = bx * 4 + dx;
+                        if cx >= self.cell_w {
+                            break;
+                        }
+                        sum += i64::from(self.cells[cy * self.cell_w + cx].qp);
+                        n += 1;
+                    }
+                }
+                qps.push(if n > 0 {
+                    ((sum + n / 2) / n) as i32
+                } else {
+                    self.slice_qp
+                });
+            }
+        }
+        self.frame.block_qp = rpv_core::BlockQpMap::from_h26x_qps(
+            rpv_core::video_metadata::CleanupCodec::Hevc,
+            cols as u32,
+            rows as u32,
+            &qps,
+        )
+        .map(std::sync::Arc::new);
     }
 
     fn cell(&self, x: usize, y: usize) -> &Cell {

@@ -190,8 +190,10 @@ pub struct PairFlow {
     /// The analysis zeroes them: a pair marked classified whose classification was never submitted
     /// (its command buffer dropped on a later error) reads as not held, everything carried.
     hold: Buffer,
-    /// The pair whose camera classification the evidence holds (set by the first synthesis).
+    /// The pair whose camera classification the evidence holds (set by `Motion::finish`).
     classified: std::sync::atomic::AtomicU64,
+    /// Timeline counter value signaled when `classify` + `warp_*` finishes for this pair (0: none).
+    classify_ready: std::sync::atomic::AtomicU64,
 }
 #[derive(Clone)]
 pub struct Pair {
@@ -203,12 +205,54 @@ pub struct Pair {
     shot: u64,
 }
 
-/// Leases and flow buffers kept alive across a command buffer running [`Motion::record_synth_canvas`].
+/// Compute pipelines, layouts and descriptor pool shared between [`Motion`] and any in-flight
+/// [`CanvasHold`] recorded into the player's graphics command buffer, preventing Vulkan UAF if
+/// `Motion` is dropped before the presentation fence signals.
+struct MotionPipelines {
+    ctx: Arc<DeviceContext>,
+    layout: vk::DescriptorSetLayout,
+    pipeline_layout: vk::PipelineLayout,
+    pipelines: [vk::Pipeline; 14],
+    descriptors: vk::DescriptorPool,
+}
+impl Drop for MotionPipelines {
+    fn drop(&mut self) {
+        unsafe {
+            let d = &self.ctx.device;
+            for p in self.pipelines {
+                if p != vk::Pipeline::null() {
+                    d.destroy_pipeline(p, None);
+                }
+            }
+            if self.pipeline_layout != vk::PipelineLayout::null() {
+                d.destroy_pipeline_layout(self.pipeline_layout, None);
+            }
+            if self.descriptors != vk::DescriptorPool::null() {
+                d.destroy_descriptor_pool(self.descriptors, None);
+            }
+            if self.layout != vk::DescriptorSetLayout::null() {
+                d.destroy_descriptor_set_layout(self.layout, None);
+            }
+        }
+    }
+}
+
+/// Leases, flow buffers and pipelines kept alive across a command buffer running
+/// [`Motion::record_synth_canvas`].
 pub struct CanvasHold(
     #[allow(dead_code)] Arc<PairFlow>,
     #[allow(dead_code)] [Lease; 4],
     #[allow(dead_code)] Option<Arc<PairFlow>>,
+    Option<(vk::Semaphore, u64)>,
+    #[allow(dead_code)] Arc<MotionPipelines>,
 );
+impl CanvasHold {
+    /// Timeline semaphore wait that ensures deterministic `classify` + `warp_*` finished before
+    /// the canvas synthesis command buffer reads `hold`/`warp`.
+    pub fn wait(&self) -> Option<(vk::Semaphore, u64)> {
+        self.3
+    }
+}
 
 pub struct CanvasTarget {
     pub a_view: vk::ImageView,
@@ -233,17 +277,33 @@ struct Slot {
     earlier: Option<Arc<PairFlow>>,
 }
 
-/// First and second picture, flow, the value awaited, the statistics pass still to submit, and
-/// the leases of the two pictures its passes read: a caller that drops them (a new file) does not
-/// take their views away from the card before the analysis completes.
-type Analysis = (
-    u64,
-    u64,
-    Option<Arc<PairFlow>>,
-    u64,
-    Option<vk::CommandBuffer>,
-    [Lease; 2],
-);
+/// Pending stage of an in-flight pair analysis (`Flow -> Stats`).
+enum AnalysisStage {
+    /// Waiting for NVOF optical flow to finish on `flow_timeline`, then submit `stats`.
+    Flow { stats: vk::CommandBuffer },
+    /// Waiting for `stats` (or diff) compute pass to finish on `timeline`.
+    Stats,
+}
+
+/// First and second picture, flow, the timeline value awaited, and the current stage.
+/// Retaining `GpuFrame`s keeps both image views and leases alive until stats finish.
+struct Analysis {
+    a: GpuFrame,
+    b: GpuFrame,
+    flow: Option<Arc<PairFlow>>,
+    value: u64,
+    stage: AnalysisStage,
+}
+
+/// Keeps input frame leases and flow buffers alive while the async `classify` + `warp_*`
+/// submission executes on the compute queue after `Motion::finish` already returned `Some(Pair)`.
+struct ClassifyInFlight {
+    value: u64,
+    _a: GpuFrame,
+    _b: GpuFrame,
+    _flow: Arc<PairFlow>,
+    _earlier: Option<Arc<PairFlow>>,
+}
 
 pub struct Motion {
     ctx: Arc<DeviceContext>,
@@ -254,14 +314,15 @@ pub struct Motion {
     scale: u32,
     grid: u32,
     flow_extent: vk::Extent2D,
-    layout: vk::DescriptorSetLayout,
-    pipeline_layout: vk::PipelineLayout,
-    pipelines: [vk::Pipeline; 14],
-    descriptors: vk::DescriptorPool,
+    resources: Arc<MotionPipelines>,
     compute: CommandPool,
     _flow_commands: Option<CommandPool>,
     analysis: [vk::CommandBuffer; 3],
     analysis_set: [vk::DescriptorSet; 3],
+    /// Dedicated command buffer and descriptor set for async `classify` + `warp_*` so
+    /// `Motion::begin` can immediately record the next pair into `analysis[2]` without aliasing.
+    classify_cmd: vk::CommandBuffer,
+    classify_set: vk::DescriptorSet,
     canvas_sets: [vk::DescriptorSet; 2],
     next_canvas_set: usize,
     stats: Buffer,
@@ -269,6 +330,7 @@ pub struct Motion {
     /// still runs: submitted only then, so the compute queue (shared with the player's drawing)
     /// never waits on the flow accelerator.
     pending: Option<Analysis>,
+    classify: Option<ClassifyInFlight>,
     lumas: Vec<(u64, Plane)>,
     flows: Vec<Arc<PairFlow>>,
     /// The last pair classified: its shot and its flow. The next classified pair of the same shot
@@ -480,21 +542,28 @@ impl Motion {
         )>,
     ) -> Result<Self> {
         let compute = CommandPool::new(ctx, ctx.compute_family)?;
-        let c = compute.allocate(2)?;
+        let c = compute.allocate(3)?;
         let (of, session, flow_cmd, flow_commands) = match flow {
             Some((of, session, fc)) => {
                 let f = fc.allocate(1)?;
                 (Some(of), session, f[0], Some(fc))
             }
-            None => (None, vk::OpticalFlowSessionNV::null(), vk::CommandBuffer::null(), None),
+            None => (
+                None,
+                vk::OpticalFlowSessionNV::null(),
+                vk::CommandBuffer::null(),
+                None,
+            ),
         };
         let analysis = [c[0], flow_cmd, c[1]];
+        let classify_cmd = c[2];
         let stats = Buffer::new(
             ctx,
             (8 + 2 * BINS as u64) * 4,
             vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
             None,
         )?;
+        let resources = Self::create_pipelines(ctx)?;
         let mut m = Self {
             ctx: ctx.clone(),
             of,
@@ -504,18 +573,18 @@ impl Motion {
             scale,
             grid,
             flow_extent,
-            layout: vk::DescriptorSetLayout::null(),
-            pipeline_layout: vk::PipelineLayout::null(),
-            pipelines: [vk::Pipeline::null(); 14],
-            descriptors: vk::DescriptorPool::null(),
+            resources,
             analysis,
             analysis_set: [vk::DescriptorSet::null(); 3],
+            classify_cmd,
+            classify_set: vk::DescriptorSet::null(),
             canvas_sets: [vk::DescriptorSet::null(); 2],
             next_canvas_set: 0,
             compute,
             _flow_commands: flow_commands,
             stats,
             pending: None,
+            classify: None,
             lumas: Vec::new(),
             flows: Vec::new(),
             shot: None,
@@ -538,7 +607,6 @@ impl Motion {
             hold_above: 0.0,
         };
         m.set_hold_above(camera_hold());
-        m.create_pipelines()?;
         let cmds = m.compute.allocate(SLOTS as u32)?;
         let sets = m.allocate_sets(SLOTS)?;
         for (cmd, set) in cmds.into_iter().zip(sets) {
@@ -552,8 +620,9 @@ impl Motion {
                 earlier: None,
             });
         }
-        let sets = m.allocate_sets(3)?;
-        m.analysis_set.copy_from_slice(&sets);
+        let sets = m.allocate_sets(4)?;
+        m.analysis_set.copy_from_slice(&sets[..3]);
+        m.classify_set = sets[3];
         let canvas_sets = m.allocate_sets(2)?;
         m.canvas_sets.copy_from_slice(&canvas_sets);
         m.uploads = m
@@ -565,8 +634,14 @@ impl Motion {
         Ok(m)
     }
 
-    fn create_pipelines(&mut self) -> Result<()> {
-        let ctx = &self.ctx;
+    fn create_pipelines(ctx: &Arc<DeviceContext>) -> Result<Arc<MotionPipelines>> {
+        let mut res = MotionPipelines {
+            ctx: ctx.clone(),
+            layout: vk::DescriptorSetLayout::null(),
+            pipeline_layout: vk::PipelineLayout::null(),
+            pipelines: [vk::Pipeline::null(); 14],
+            descriptors: vk::DescriptorPool::null(),
+        };
         let kinds = [
             vk::DescriptorType::SAMPLED_IMAGE,
             vk::DescriptorType::SAMPLED_IMAGE,
@@ -605,20 +680,20 @@ impl Motion {
                     .stage_flags(vk::ShaderStageFlags::COMPUTE)
             })
             .collect();
-        let sets = (SLOTS + 5) as u32;
+        let sets = (SLOTS + 6) as u32;
         unsafe {
-            self.layout = ctx
+            res.layout = ctx
                 .device
                 .create_descriptor_set_layout(
                     &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
                     None,
                 )
                 .map_err(vk_error)?;
-            self.pipeline_layout = ctx
+            res.pipeline_layout = ctx
                 .device
                 .create_pipeline_layout(
                     &vk::PipelineLayoutCreateInfo::default()
-                        .set_layouts(&[self.layout])
+                        .set_layouts(&[res.layout])
                         .push_constant_ranges(&[vk::PushConstantRange::default()
                             .stage_flags(vk::ShaderStageFlags::COMPUTE)
                             .size(std::mem::size_of::<Params>() as u32)]),
@@ -639,7 +714,7 @@ impl Motion {
                     descriptor_count: 7 * sets,
                 },
             ];
-            self.descriptors = ctx
+            res.descriptors = ctx
                 .device
                 .create_descriptor_pool(
                     &vk::DescriptorPoolCreateInfo::default()
@@ -692,87 +767,129 @@ impl Motion {
             ];
             let synth_canvas_spv =
                 include_bytes!(concat!(env!("OUT_DIR"), "/motion-synth_canvas.spv")).as_slice();
-            for (i, (bytes, name, patch_fp16)) in pipelines_src
+            let jobs: Vec<(&[u8], &std::ffi::CStr, bool)> = pipelines_src
                 .iter()
                 .map(|(b, n)| (*b, *n, false))
                 .chain([
                     (synth_canvas_spv, c"synth_canvas", true),
                     (
-                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-warp_seed.spv")).as_slice(),
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-warp_seed.spv"))
+                            .as_slice(),
                         c"warp_seed",
                         false,
                     ),
                     (
-                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-warp_rows.spv")).as_slice(),
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-warp_rows.spv"))
+                            .as_slice(),
                         c"warp_rows",
                         false,
                     ),
                     (
-                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-warp_cols.spv")).as_slice(),
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-warp_cols.spv"))
+                            .as_slice(),
                         c"warp_cols",
                         false,
                     ),
                 ])
-                .enumerate()
-            {
-                let mut words: Vec<_> = bytes
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|x| u32::from_le_bytes(*x))
-                    .collect();
-                if patch_fp16 {
-                    let mut at = 5;
-                    while at < words.len() {
-                        let wc = (words[at] >> 16) as usize;
-                        if wc == 0 || at + wc > words.len() {
-                            break;
+                .collect();
+            let pipeline_layout = res.pipeline_layout;
+            let next_job = std::sync::atomic::AtomicUsize::new(0);
+            let slots: Vec<std::sync::Mutex<Option<Result<vk::Pipeline>>>> = (0..jobs.len())
+                .map(|_| std::sync::Mutex::new(None))
+                .collect();
+            let workers = jobs.len().min(4);
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    scope.spawn(|| {
+                        loop {
+                            let i = next_job.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if i >= jobs.len() {
+                                break;
+                            }
+                            let (bytes, name, patch_fp16) = jobs[i];
+                            let built = (|| -> Result<vk::Pipeline> {
+                                let mut words: Vec<_> = bytes
+                                    .as_chunks::<4>()
+                                    .0
+                                    .iter()
+                                    .map(|x| u32::from_le_bytes(*x))
+                                    .collect();
+                                if patch_fp16 {
+                                    let mut at = 5;
+                                    while at < words.len() {
+                                        let wc = (words[at] >> 16) as usize;
+                                        if wc == 0 || at + wc > words.len() {
+                                            break;
+                                        }
+                                        if (words[at] & 0xffff) == 25
+                                            && wc >= 9
+                                            && words[at + 7] == 2
+                                            && words[at + 8] == 1
+                                        {
+                                            words[at + 8] = 2; // ImageFormat::Rgba16f
+                                        }
+                                        at += wc;
+                                    }
+                                }
+                                let module = ctx
+                                    .device
+                                    .create_shader_module(
+                                        &vk::ShaderModuleCreateInfo::default().code(&words),
+                                        None,
+                                    )
+                                    .map_err(vk_error)?;
+                                let info = vk::ComputePipelineCreateInfo::default()
+                                    .stage(
+                                        vk::PipelineShaderStageCreateInfo::default()
+                                            .stage(vk::ShaderStageFlags::COMPUTE)
+                                            .module(module)
+                                            .name(name),
+                                    )
+                                    .layout(pipeline_layout);
+                                let cache_guard = ctx.pipeline_cache_read();
+                                let cache = cache_guard
+                                    .as_deref()
+                                    .copied()
+                                    .unwrap_or(vk::PipelineCache::null());
+                                let result =
+                                    ctx.device.create_compute_pipelines(cache, &[info], None);
+                                drop(cache_guard);
+                                ctx.device.destroy_shader_module(module, None);
+                                match result {
+                                    Ok(v) => Ok(v[0]),
+                                    Err((v, e)) => {
+                                        for p in v {
+                                            ctx.device.destroy_pipeline(p, None);
+                                        }
+                                        Err(vk_error(e))
+                                    }
+                                }
+                            })();
+                            *slots[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(built);
                         }
-                        if (words[at] & 0xffff) == 25
-                            && wc >= 9
-                            && words[at + 7] == 2
-                            && words[at + 8] == 1
-                        {
-                            words[at + 8] = 2; // ImageFormat::Rgba16f
-                        }
-                        at += wc;
-                    }
+                    });
                 }
-                let module = ctx
-                    .device
-                    .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)
-                    .map_err(vk_error)?;
-                let info = vk::ComputePipelineCreateInfo::default()
-                    .stage(
-                        vk::PipelineShaderStageCreateInfo::default()
-                            .stage(vk::ShaderStageFlags::COMPUTE)
-                            .module(module)
-                            .name(name),
-                    )
-                    .layout(self.pipeline_layout);
-                let result =
-                    ctx.device
-                        .create_compute_pipelines(vk::PipelineCache::null(), &[info], None);
-                ctx.device.destroy_shader_module(module, None);
-                match result {
-                    Ok(v) => self.pipelines[i] = v[0],
-                    Err((v, e)) => {
-                        for p in v {
-                            ctx.device.destroy_pipeline(p, None);
-                        }
-                        return Err(vk_error(e));
-                    }
+            });
+            let mut first_err = None;
+            for (i, slot) in slots.into_iter().enumerate() {
+                match slot.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                    Some(Ok(p)) => res.pipelines[i] = p,
+                    Some(Err(e)) if first_err.is_none() => first_err = Some(e),
+                    Some(Err(_)) | None => {}
                 }
             }
+            if let Some(err) = first_err {
+                return Err(err);
+            }
         }
-        Ok(())
+        Ok(Arc::new(res))
     }
     fn allocate_sets(&self, n: usize) -> Result<Vec<vk::DescriptorSet>> {
-        let layouts = vec![self.layout; n];
+        let layouts = vec![self.resources.layout; n];
         unsafe {
             self.ctx.device.allocate_descriptor_sets(
                 &vk::DescriptorSetAllocateInfo::default()
-                    .descriptor_pool(self.descriptors)
+                    .descriptor_pool(self.resources.descriptors)
                     .set_layouts(&layouts),
             )
         }
@@ -948,16 +1065,20 @@ impl Motion {
     pub fn analyze(&mut self, a: &GpuFrame, b: &GpuFrame) -> Result<Pair> {
         self.begin(a, b)?;
         loop {
-            let (_, _, _, value, stats, _) = self.pending.as_ref().unwrap();
-            let timeline = if stats.is_some() {
-                &self.flow_timeline
-            } else {
-                &self.timeline
+            let pending = self.pending.as_ref().unwrap();
+            let timeline = match &pending.stage {
+                AnalysisStage::Flow { .. } => &self.flow_timeline,
+                AnalysisStage::Stats => &self.timeline,
             };
             timeline
-                .wait(*value)
+                .wait(pending.value)
                 .inspect_err(|_| self.uncertain = true)?;
             if let Some(pair) = self.poll()? {
+                if let Some(c) = self.classify.take() {
+                    self.timeline
+                        .wait(c.value)
+                        .inspect_err(|_| self.uncertain = true)?;
+                }
                 return Ok(pair);
             }
         }
@@ -986,43 +1107,56 @@ impl Motion {
                 slot.held.clear();
             }
         }
+        if self.classify.as_ref().is_some_and(|c| c.value <= reached) {
+            self.classify = None;
+        }
     }
     /// The analysis begun last, once the device finished it; never waits.
     pub fn poll(&mut self) -> Result<Option<Pair>> {
         self.release_finished();
-        let Some((_, _, _, value, stats, _)) = &self.pending else {
+        let Some(pending) = &self.pending else {
             return Ok(None);
         };
-        // The flow first (its own counter), then the statistics pass (the compute counter).
-        let timeline = if stats.is_some() {
-            &self.flow_timeline
-        } else {
-            &self.timeline
+        // Flow waits on `flow_timeline`; Stats waits on the compute `timeline`.
+        let timeline = match &pending.stage {
+            AnalysisStage::Flow { .. } => &self.flow_timeline,
+            AnalysisStage::Stats => &self.timeline,
         };
         let reached = unsafe { self.ctx.device.get_semaphore_counter_value(timeline.handle) }
             .map_err(vk_error)?;
-        if reached < *value {
+        if reached < pending.value {
             return Ok(None);
         }
-        let (a, b, flow, value, stats, leases) = self.pending.take().unwrap();
-        if let Some(cmd) = stats {
-            // Already reached: never blocks the queue, and makes the flow's writes visible.
-            let flowed = [(self.flow_timeline.handle, value)];
-            let done = match self.submit(self.ctx.compute_family, cmd, &flowed) {
-                Ok(done) => done,
-                Err(e) => {
-                    // The engine is uncertain now: the analysis stays, leaked with the rest.
-                    self.pending = Some((a, b, flow, value, Some(cmd), leases));
-                    return Err(e);
-                }
-            };
-            self.pending = Some((a, b, flow, done, None, leases));
-            return Ok(None);
+        let analysis = self.pending.take().unwrap();
+        match analysis.stage {
+            AnalysisStage::Flow { stats: cmd } => {
+                // Already reached: never blocks the queue, and makes the flow's writes visible.
+                let flowed = [(self.flow_timeline.handle, analysis.value)];
+                let done = match self.submit(self.ctx.compute_family, cmd, &flowed) {
+                    Ok(done) => done,
+                    Err(e) => {
+                        // The engine is uncertain now: the analysis stays, leaked with the rest.
+                        self.pending = Some(Analysis {
+                            stage: AnalysisStage::Flow { stats: cmd },
+                            ..analysis
+                        });
+                        return Err(e);
+                    }
+                };
+                self.pending = Some(Analysis {
+                    value: done,
+                    stage: AnalysisStage::Stats,
+                    ..analysis
+                });
+                Ok(None)
+            }
+            AnalysisStage::Stats => match analysis.flow {
+                Some(flow) => self.finish(analysis.a, analysis.b, flow),
+                None => Ok(Some(
+                    self.finish_diff(analysis.a.identity(), analysis.b.identity())?,
+                )),
+            },
         }
-        Ok(Some(match flow {
-            Some(flow) => self.finish(a, b, flow)?,
-            None => self.finish_diff(a, b)?,
-        }))
     }
     /// Starts measuring luma difference between `a` and `b` via compute shader only (no NVOF).
     pub fn begin_diff(&mut self, a: &GpuFrame, b: &GpuFrame) -> Result<()> {
@@ -1034,6 +1168,11 @@ impl Motion {
         if self.pending.is_some() {
             return Err(Error::Invalid("motion analysis already in flight".into()));
         }
+        if let Some(prev) = self.classify.take() {
+            self.timeline
+                .wait(prev.value)
+                .inspect_err(|_| self.uncertain = true)?;
+        }
         let d = self.ctx.device.clone();
         let p = self.params(a);
         let cmd = self.analysis[2];
@@ -1043,18 +1182,22 @@ impl Motion {
         unsafe {
             d.cmd_fill_buffer(cmd, self.stats.handle, 0, vk::WHOLE_SIZE, 0);
             compute_barrier(&d, cmd);
-            d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipelines[9]);
+            d.cmd_bind_pipeline(
+                cmd,
+                vk::PipelineBindPoint::COMPUTE,
+                self.resources.pipelines[9],
+            );
             d.cmd_bind_descriptor_sets(
                 cmd,
                 vk::PipelineBindPoint::COMPUTE,
-                self.pipeline_layout,
+                self.resources.pipeline_layout,
                 0,
                 &[set],
                 &[],
             );
             d.cmd_push_constants(
                 cmd,
-                self.pipeline_layout,
+                self.resources.pipeline_layout,
                 vk::ShaderStageFlags::COMPUTE,
                 0,
                 p.bytes(),
@@ -1069,16 +1212,21 @@ impl Motion {
             compute_barrier(&d, cmd);
             d.end_command_buffer(cmd).map_err(vk_error)?;
         }
-        let leases = [a.lease.clone(), b.lease.clone()];
         let compute_family = self.ctx.compute_family;
         match self.submit(compute_family, cmd, &[a.ready, b.ready]) {
             Ok(done) => {
-                self.pending = Some((a.identity(), b.identity(), None, done, None, leases));
+                self.pending = Some(Analysis {
+                    a: a.clone(),
+                    b: b.clone(),
+                    flow: None,
+                    value: done,
+                    stage: AnalysisStage::Stats,
+                });
                 Ok(())
             }
             Err(e) => {
                 let compute = self.value;
-                self.release_after(leases, compute, 0);
+                self.release_after([a.lease.clone(), b.lease.clone()], compute, 0);
                 Err(e)
             }
         }
@@ -1123,7 +1271,10 @@ impl Motion {
         }
         keep_two_idle(&mut self.flows);
         let flow = match self.flows.iter().find(|f| Arc::strong_count(f) == 1) {
-            Some(f) => f.clone(),
+            Some(f) => {
+                f.classify_ready.store(0, Ordering::Release);
+                f.clone()
+            }
             None => {
                 let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC;
                 let mk = |u, extent| {
@@ -1150,6 +1301,7 @@ impl Motion {
                             | vk::BufferUsageFlags::TRANSFER_SRC,
                     )?,
                     classified: std::sync::atomic::AtomicU64::new(0),
+                    classify_ready: std::sync::atomic::AtomicU64::new(0),
                 });
                 self.flows.push(f.clone());
                 f
@@ -1165,10 +1317,14 @@ impl Motion {
         unsafe {
             barrier_general(&d, cmd, &[flow.fwd.image, flow.bwd.image]);
             barrier_general(&d, cmd, &fresh.iter().map(|f| f.1).collect::<Vec<_>>());
-            d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipelines[0]);
+            d.cmd_bind_pipeline(
+                cmd,
+                vk::PipelineBindPoint::COMPUTE,
+                self.resources.pipelines[0],
+            );
             d.cmd_push_constants(
                 cmd,
-                self.pipeline_layout,
+                self.resources.pipeline_layout,
                 vk::ShaderStageFlags::COMPUTE,
                 0,
                 p.bytes(),
@@ -1182,7 +1338,7 @@ impl Motion {
                 d.cmd_bind_descriptor_sets(
                     cmd,
                     vk::PipelineBindPoint::COMPUTE,
-                    self.pipeline_layout,
+                    self.resources.pipeline_layout,
                     0,
                     &[set],
                     &[],
@@ -1196,8 +1352,6 @@ impl Motion {
             }
         }
         unsafe { d.end_command_buffer(cmd) }.map_err(vk_error)?;
-        // From the first submit on, the passes read the pair's pictures: leased until they finish.
-        let leases = [a.lease.clone(), b.lease.clone()];
         let compute_family = self.ctx.compute_family;
         let run = self
             .submit(compute_family, cmd, &[a.ready, b.ready])
@@ -1207,20 +1361,19 @@ impl Motion {
         match run {
             Ok((flowed, cmd)) => {
                 flow.classified.store(0, Ordering::Release);
-                self.pending = Some((
-                    a.identity(),
-                    b.identity(),
-                    Some(flow),
-                    flowed,
-                    Some(cmd),
-                    leases,
-                ));
+                self.pending = Some(Analysis {
+                    a: a.clone(),
+                    b: b.clone(),
+                    flow: Some(flow),
+                    value: flowed,
+                    stage: AnalysisStage::Flow { stats: cmd },
+                });
                 Ok(())
             }
             Err(e) => {
                 // Everything submitted so far, this analysis's passes included.
                 let (compute, flowed) = (self.value, self.flow_value);
-                self.release_after(leases, compute, flowed);
+                self.release_after([a.lease.clone(), b.lease.clone()], compute, flowed);
                 Err(e)
             }
         }
@@ -1294,18 +1447,22 @@ impl Motion {
             d.cmd_fill_buffer(cmd, self.stats.handle, 0, vk::WHOLE_SIZE, 0);
             d.cmd_fill_buffer(cmd, flow.hold.handle, 0, vk::WHOLE_SIZE, 0);
             compute_barrier(&d, cmd);
-            d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipelines[1]);
+            d.cmd_bind_pipeline(
+                cmd,
+                vk::PipelineBindPoint::COMPUTE,
+                self.resources.pipelines[1],
+            );
             d.cmd_bind_descriptor_sets(
                 cmd,
                 vk::PipelineBindPoint::COMPUTE,
-                self.pipeline_layout,
+                self.resources.pipeline_layout,
                 0,
                 &[set],
                 &[],
             );
             d.cmd_push_constants(
                 cmd,
-                self.pipeline_layout,
+                self.resources.pipeline_layout,
                 vk::ShaderStageFlags::COMPUTE,
                 0,
                 p.bytes(),
@@ -1333,16 +1490,18 @@ impl Motion {
     /// waits for what the card already runs of it, never submits its statistics pass, then gives
     /// back the pair's pictures.
     pub fn cancel(&mut self) {
-        if let Some((_, _, _, value, stats, leases)) = self.pending.take() {
-            let (compute, flow) = if stats.is_some() {
-                (0, value)
-            } else {
-                (value, 0)
+        if let Some(analysis) = self.pending.take() {
+            let (compute, flow) = match analysis.stage {
+                AnalysisStage::Flow { .. } => (0, analysis.value),
+                AnalysisStage::Stats => (analysis.value, 0),
             };
-            self.release_after(leases, compute, flow);
+            self.release_after([analysis.a.lease, analysis.b.lease], compute, flow);
+        }
+        if let Some(c) = self.classify.take() {
+            self.release_after([c._a.lease, c._b.lease], c.value, 0);
         }
     }
-    fn finish(&mut self, a: u64, b: u64, flow: Arc<PairFlow>) -> Result<Pair> {
+    fn finish(&mut self, a: GpuFrame, b: GpuFrame, flow: Arc<PairFlow>) -> Result<Option<Pair>> {
         let raw = self.stats.read()?;
         let word = |i: usize| u32::from_le_bytes(raw[i * 4..i * 4 + 4].try_into().unwrap());
         let textured = word(2).max(1) as f32;
@@ -1361,13 +1520,94 @@ impl Motion {
             diff_mean: word(3) as f32 / word(5).max(1) as f32 / 4.0,
             diff_max: word(4) as f32 / 4.0,
         };
-        Ok(Pair {
-            a,
-            b,
+        let (a_id, b_id) = (a.identity(), b.identity());
+        let pair = Pair {
+            a: a_id,
+            b: b_id,
             stats,
-            flow: Some(flow),
-            shot: self.shot_of(a, b, &stats),
-        })
+            flow: Some(flow.clone()),
+            shot: self.shot_of(a_id, b_id, &stats),
+        };
+        if stats.verdict() != PairVerdict::Motion {
+            return Ok(Some(pair));
+        }
+        // Run `classify` + `warp_*` deterministically in strict analysis order so HOLD_CARRY
+        // and warp weights never depend on which synthesis alpha/shift reached the pair first.
+        // Submit asynchronously and return `Some(pair)` immediately (keeping 2-refresh analysis
+        // latency); synthesis waits on `flow.classify_ready` on the GPU.
+        if let Some(prev) = self.classify.take() {
+            self.timeline
+                .wait(prev.value)
+                .inspect_err(|_| self.uncertain = true)?;
+        }
+        let earlier = self.same_shot(&pair, &flow);
+        let mut p = self.params(&a);
+        p.glob_x = stats.global[0] / self.scale as f32;
+        p.glob_y = stats.global[1] / self.scale as f32;
+        p.hold_above = self.hold_above;
+        let cmd = self.classify_cmd;
+        let set = self.classify_set;
+        self.bind(
+            set,
+            &[
+                (5, flow.fwd.shader),
+                (6, flow.bwd.shader),
+                (11, a.luma),
+                (12, a.chroma),
+                (13, b.luma),
+                (14, b.chroma),
+            ],
+            &[(10, &flow.evidence), (19, &flow.hold), (21, &flow.warp)],
+        );
+        self.record(cmd)?;
+        let d = self.ctx.device.clone();
+        let v = self.vectors();
+        unsafe {
+            d.cmd_fill_buffer(cmd, flow.hold.handle, 0, vk::WHOLE_SIZE, 0);
+            if let Some(e) = &earlier {
+                d.cmd_copy_buffer(cmd, e.hold.handle, flow.hold.handle, &[HOLD_CARRY]);
+            }
+            compute_barrier(&d, cmd);
+            d.cmd_bind_pipeline(
+                cmd,
+                vk::PipelineBindPoint::COMPUTE,
+                self.resources.pipelines[3],
+            );
+            d.cmd_bind_descriptor_sets(
+                cmd,
+                vk::PipelineBindPoint::COMPUTE,
+                self.resources.pipeline_layout,
+                0,
+                &[set],
+                &[],
+            );
+            d.cmd_push_constants(
+                cmd,
+                self.resources.pipeline_layout,
+                vk::ShaderStageFlags::COMPUTE,
+                0,
+                p.bytes(),
+            );
+            d.cmd_dispatch(cmd, v.width.div_ceil(8), v.height.div_ceil(8), 1);
+            compute_barrier(&d, cmd);
+            for pipeline in &self.resources.pipelines[11..14] {
+                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, *pipeline);
+                d.cmd_dispatch(cmd, v.width.div_ceil(8), v.height.div_ceil(8), 1);
+                compute_barrier(&d, cmd);
+            }
+            d.end_command_buffer(cmd).map_err(vk_error)?;
+        }
+        let done = self.submit(self.ctx.compute_family, cmd, &[a.ready, b.ready])?;
+        flow.classify_ready.store(done, Ordering::Release);
+        flow.classified.store(pair.a, Ordering::Release);
+        self.classify = Some(ClassifyInFlight {
+            value: done,
+            _a: a,
+            _b: b,
+            _flow: flow,
+            _earlier: earlier,
+        });
+        Ok(Some(pair))
     }
     fn finish_diff(&mut self, a: u64, b: u64) -> Result<Pair> {
         let raw = self.stats.read()?;
@@ -1603,7 +1843,11 @@ impl Motion {
         self.record(cmd)?;
         // The camera classification needs the pair's camera motion: once, before its first picture.
         let classify = flow.classified.swap(pair.a, Ordering::AcqRel) != pair.a;
-        let earlier = if classify { self.same_shot(pair, flow) } else { None };
+        let earlier = if classify {
+            self.same_shot(pair, flow)
+        } else {
+            None
+        };
         unsafe {
             if classify {
                 d.cmd_fill_buffer(cmd, flow.hold.handle, 0, vk::WHOLE_SIZE, 0);
@@ -1611,18 +1855,22 @@ impl Motion {
                     d.cmd_copy_buffer(cmd, e.hold.handle, flow.hold.handle, &[HOLD_CARRY]);
                 }
                 compute_barrier(&d, cmd);
-                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipelines[3]);
+                d.cmd_bind_pipeline(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.resources.pipelines[3],
+                );
                 d.cmd_bind_descriptor_sets(
                     cmd,
                     vk::PipelineBindPoint::COMPUTE,
-                    self.pipeline_layout,
+                    self.resources.pipeline_layout,
                     0,
                     &[set],
                     &[],
                 );
                 d.cmd_push_constants(
                     cmd,
-                    self.pipeline_layout,
+                    self.resources.pipeline_layout,
                     vk::ShaderStageFlags::COMPUTE,
                     0,
                     p.bytes(),
@@ -1631,24 +1879,28 @@ impl Motion {
                 d.cmd_dispatch(cmd, v.width.div_ceil(8), v.height.div_ceil(8), 1);
                 compute_barrier(&d, cmd);
                 // The warp of the camera-only picture: seeds, then the distance to them, rows and columns.
-                for pipeline in &self.pipelines[11..14] {
+                for pipeline in &self.resources.pipelines[11..14] {
                     d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, *pipeline);
                     d.cmd_dispatch(cmd, v.width.div_ceil(8), v.height.div_ceil(8), 1);
                     compute_barrier(&d, cmd);
                 }
             }
-            d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipelines[2]);
+            d.cmd_bind_pipeline(
+                cmd,
+                vk::PipelineBindPoint::COMPUTE,
+                self.resources.pipelines[2],
+            );
             d.cmd_bind_descriptor_sets(
                 cmd,
                 vk::PipelineBindPoint::COMPUTE,
-                self.pipeline_layout,
+                self.resources.pipeline_layout,
                 0,
                 &[set],
                 &[],
             );
             d.cmd_push_constants(
                 cmd,
-                self.pipeline_layout,
+                self.resources.pipeline_layout,
                 vk::ShaderStageFlags::COMPUTE,
                 0,
                 p.bytes(),
@@ -1658,11 +1910,12 @@ impl Motion {
             d.end_command_buffer(cmd).map_err(vk_error)?;
         }
         let compute_family = self.ctx.compute_family;
-        let value = self.submit(
-            compute_family,
-            cmd,
-            &[a.ready, b.ready, shown_a.ready, shown_b.ready],
-        )?;
+        let mut waits = vec![a.ready, b.ready, shown_a.ready, shown_b.ready];
+        let classify_val = flow.classify_ready.load(Ordering::Acquire);
+        if classify_val > 0 {
+            waits.push((self.timeline.handle, classify_val));
+        }
+        let value = self.submit(compute_family, cmd, &waits)?;
         let slot = &mut self.slots[i];
         slot.value = value;
         slot.held = vec![
@@ -1777,7 +2030,11 @@ impl Motion {
             &[(10, &flow.evidence), (19, &flow.hold), (21, &flow.warp)],
         );
         let classify = flow.classified.swap(pair.a, Ordering::AcqRel) != pair.a;
-        let earlier = if classify { self.same_shot(pair, flow) } else { None };
+        let earlier = if classify {
+            self.same_shot(pair, flow)
+        } else {
+            None
+        };
         let d = &self.ctx.device;
         unsafe {
             let mem_in = [vk::MemoryBarrier2::default()
@@ -1786,9 +2043,7 @@ impl Motion {
                 .dst_stage_mask(
                     vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::TRANSFER,
                 )
-                .dst_access_mask(
-                    vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
-                )];
+                .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
             let dst_barrier = [vk::ImageMemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
                 .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
@@ -1817,18 +2072,22 @@ impl Motion {
                     d.cmd_copy_buffer(cb, e.hold.handle, flow.hold.handle, &[HOLD_CARRY]);
                 }
                 compute_barrier(d, cb);
-                d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipelines[3]);
+                d.cmd_bind_pipeline(
+                    cb,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.resources.pipelines[3],
+                );
                 d.cmd_bind_descriptor_sets(
                     cb,
                     vk::PipelineBindPoint::COMPUTE,
-                    self.pipeline_layout,
+                    self.resources.pipeline_layout,
                     0,
                     &[set],
                     &[],
                 );
                 d.cmd_push_constants(
                     cb,
-                    self.pipeline_layout,
+                    self.resources.pipeline_layout,
                     vk::ShaderStageFlags::COMPUTE,
                     0,
                     p.bytes(),
@@ -1837,25 +2096,25 @@ impl Motion {
                 d.cmd_dispatch(cb, v.width.div_ceil(8), v.height.div_ceil(8), 1);
                 compute_barrier(d, cb);
                 // The warp of the camera-only picture: seeds, then the distance to them, rows and columns.
-                for pipeline in &self.pipelines[11..14] {
+                for pipeline in &self.resources.pipelines[11..14] {
                     d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, *pipeline);
                     d.cmd_dispatch(cb, v.width.div_ceil(8), v.height.div_ceil(8), 1);
                     compute_barrier(d, cb);
                 }
             }
-            let pipe = self.pipelines[if target.dst_fp16 { 10 } else { 8 }];
+            let pipe = self.resources.pipelines[if target.dst_fp16 { 10 } else { 8 }];
             d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe);
             d.cmd_bind_descriptor_sets(
                 cb,
                 vk::PipelineBindPoint::COMPUTE,
-                self.pipeline_layout,
+                self.resources.pipeline_layout,
                 0,
                 &[set],
                 &[],
             );
             d.cmd_push_constants(
                 cb,
-                self.pipeline_layout,
+                self.resources.pipeline_layout,
                 vk::ShaderStageFlags::COMPUTE,
                 0,
                 p.bytes(),
@@ -1870,14 +2129,11 @@ impl Motion {
                 .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
                 .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
                 .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-                .dst_access_mask(
-                    vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
-                )];
-            d.cmd_pipeline_barrier2(
-                cb,
-                &vk::DependencyInfo::default().memory_barriers(&mem_out),
-            );
+                .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
+            d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&mem_out));
         }
+        let classify_val = flow.classify_ready.load(Ordering::Acquire);
+        let classify_wait = (classify_val > 0).then_some((self.timeline.handle, classify_val));
         Ok(CanvasHold(
             flow.clone(),
             [
@@ -1887,6 +2143,8 @@ impl Motion {
                 shown_b.lease.clone(),
             ],
             earlier,
+            classify_wait,
+            self.resources.clone(),
         ))
     }
 
@@ -1982,25 +2240,29 @@ impl Motion {
             d.cmd_bind_descriptor_sets(
                 cmd,
                 vk::PipelineBindPoint::COMPUTE,
-                self.pipeline_layout,
+                self.resources.pipeline_layout,
                 0,
                 &[set],
                 &[],
             );
             d.cmd_push_constants(
                 cmd,
-                self.pipeline_layout,
+                self.resources.pipeline_layout,
                 vk::ShaderStageFlags::COMPUTE,
                 0,
                 p.bytes(),
             );
             // Align, 3x3 mean, horizontal maximum; then the picture (vertical maximum and mix).
-            for pipeline in &self.pipelines[4..7] {
+            for pipeline in &self.resources.pipelines[4..7] {
                 d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, *pipeline);
                 d.cmd_dispatch(cmd, self.width.div_ceil(8), self.height.div_ceil(8), 1);
                 compute_barrier(&d, cmd);
             }
-            d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipelines[7]);
+            d.cmd_bind_pipeline(
+                cmd,
+                vk::PipelineBindPoint::COMPUTE,
+                self.resources.pipelines[7],
+            );
             d.cmd_dispatch(cmd, 256, (p.total as u64).div_ceil(65536) as u32, 1);
             self.record_copy(cmd, output, &image, p.uv_offset as u64);
             d.end_command_buffer(cmd).map_err(vk_error)?;
@@ -2381,9 +2643,11 @@ impl Motion {
         if self.uncertain {
             return Err(Error::Invalid("motion engine lost a submission".into()));
         }
-        if let Some((_, _, _, value, Some(_), _)) = &self.pending {
+        if let Some(pending) = &self.pending
+            && matches!(pending.stage, AnalysisStage::Flow { .. })
+        {
             self.flow_timeline
-                .wait(*value)
+                .wait(pending.value)
                 .inspect_err(|_| self.uncertain = true)?;
             // Reached: submits the statistics pass and keeps the analysis for `poll`.
             self.poll()?;
@@ -2479,8 +2743,10 @@ impl Drop for Motion {
             || self.flow_timeline.wait(self.flow_value).is_err()
         {
             // The device may still read these; leaking beats a use-after-free.
+            std::mem::forget(Arc::clone(&self.resources));
             std::mem::forget(std::mem::take(&mut self.lumas));
             std::mem::forget(self.pending.take());
+            std::mem::forget(self.classify.take());
             std::mem::forget(std::mem::take(&mut self.flows));
             std::mem::forget(std::mem::take(&mut self.slots));
             std::mem::forget(std::mem::take(&mut self.uploads));
@@ -2492,12 +2758,6 @@ impl Drop for Motion {
         }
         unsafe {
             let d = &self.ctx.device;
-            for p in self.pipelines {
-                d.destroy_pipeline(p, None);
-            }
-            d.destroy_pipeline_layout(self.pipeline_layout, None);
-            d.destroy_descriptor_pool(self.descriptors, None);
-            d.destroy_descriptor_set_layout(self.layout, None);
             if let Some(of) = &self.of {
                 (of.fp().destroy_optical_flow_session_nv)(
                     d.handle(),

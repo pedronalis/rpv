@@ -729,7 +729,17 @@ fn sharpness_does_not_pulse_with_the_instant() {
             let mut d = Vec::new();
             for i in 0..7 {
                 let s = motion
-                    .synth(&pair, a, b, a, b, i as f32 / 7.0, [0.0, 0.0], [0.0; 2], local)
+                    .synth(
+                        &pair,
+                        a,
+                        b,
+                        a,
+                        b,
+                        i as f32 / 7.0,
+                        [0.0, 0.0],
+                        [0.0; 2],
+                        local,
+                    )
                     .unwrap();
                 let (w, l) = luma(&s);
                 d.push(detail(&l, w));
@@ -922,7 +932,17 @@ fn f3_pan_renders() {
             {
                 for i in 1..7 {
                     let f = motion
-                        .synth(&pair, &a, &b, &a, &b, i as f32 / 7.0, [0.0, dy], [0.0; 2], false)
+                        .synth(
+                            &pair,
+                            &a,
+                            &b,
+                            &a,
+                            &b,
+                            i as f32 / 7.0,
+                            [0.0, dy],
+                            [0.0; 2],
+                            false,
+                        )
                         .unwrap();
                     save(format!("{tag}.sweep-{i}.pgm"), w, &luma(&f).1);
                 }
@@ -1383,13 +1403,21 @@ fn a_pair_the_camera_does_not_explain_is_held() {
                 let ((_, got), (_, la)) = (luma(&f), luma(&a));
                 for y in 100..600 {
                     for x in 100..1100 {
-                        assert_eq!(got[y * w + x], la[(y + 3) * w + x - 2], "ten={ten} at {x},{y}");
+                        assert_eq!(
+                            got[y * w + x],
+                            la[(y + 3) * w + x - 2],
+                            "ten={ten} at {x},{y}"
+                        );
                     }
                 }
                 let f = motion
                     .synth(&pair, &a, &b, &a, &b, 0.5, [0.0; 2], [2.4, -3.4], false)
                     .unwrap();
-                assert_ne!(luma(&f).1, got, "ten={ten}: a fractional offset was rounded");
+                assert_ne!(
+                    luma(&f).1,
+                    got,
+                    "ten={ten}: a fractional offset was rounded"
+                );
             }
         }
     }
@@ -1437,7 +1465,12 @@ fn a_held_shot_stays_held_to_its_cut() {
         // Whether the in-between of the pair is a itself, and the pair's own unexplained difference.
         let built = |m: &mut Motion, a: &GpuFrame, b: &GpuFrame| {
             let pair = m.analyze(a, b).unwrap();
-            assert_eq!(pair.stats.verdict(), PairVerdict::Motion, "{:?}", pair.stats);
+            assert_eq!(
+                pair.stats.verdict(),
+                PairVerdict::Motion,
+                "{:?}",
+                pair.stats
+            );
             let mid = m
                 .synth(&pair, a, b, a, b, 0.5, [0.0; 2], [0.0; 2], false)
                 .unwrap();
@@ -1451,19 +1484,39 @@ fn a_held_shot_stays_held_to_its_cut() {
         assert_eq!(own > 1.8, held_shot, "pair 0 own {own:.2}");
         // Analysed, no picture built: a pair of the same shot.
         let skipped = motion.analyze(&f[1], &f[2]).unwrap();
-        assert_ne!(skipped.stats.verdict(), PairVerdict::Cut, "{:?}", skipped.stats);
+        assert_ne!(
+            skipped.stats.verdict(),
+            PairVerdict::Cut,
+            "{:?}",
+            skipped.stats
+        );
         // The pair after it is clean on its own and follows the shot.
         let (held, own) = built(&mut motion, &f[2], &f[3]);
-        println!("held_shot={held_shot} pair 2 (after a pair without picture): held {held}, own {own:.2}");
+        println!(
+            "held_shot={held_shot} pair 2 (after a pair without picture): held {held}, own {own:.2}"
+        );
         assert!(own < 1.8, "pair 2 own {own:.2}");
-        assert_eq!(held, held_shot, "pair 2 after a pair without picture, own {own:.2}");
+        assert_eq!(
+            held, held_shot,
+            "pair 2 after a pair without picture, own {own:.2}"
+        );
         // A repeated picture: the player keeps a and pairs it with the next distinct picture.
         let again = up(&mut motion, 3, 0);
         let repeat = motion.analyze(&f[3], &again).unwrap();
-        assert_eq!(repeat.stats.verdict(), PairVerdict::Duplicate, "{:?}", repeat.stats);
+        assert_eq!(
+            repeat.stats.verdict(),
+            PairVerdict::Duplicate,
+            "{:?}",
+            repeat.stats
+        );
         let (held, own) = built(&mut motion, &f[3], &f[4]);
-        println!("held_shot={held_shot} pair 3 (after a repeated picture): held {held}, own {own:.2}");
-        assert_eq!(held, held_shot, "pair 3 after a repeated picture, own {own:.2}");
+        println!(
+            "held_shot={held_shot} pair 3 (after a repeated picture): held {held}, own {own:.2}"
+        );
+        assert_eq!(
+            held, held_shot,
+            "pair 3 after a repeated picture, own {own:.2}"
+        );
         // Built one after the other, as before.
         let (held, own) = built(&mut motion, &f[4], &f[5]);
         assert_eq!(held, held_shot, "pair 4, own {own:.2}");
@@ -1475,7 +1528,12 @@ fn a_held_shot_stays_held_to_its_cut() {
         println!("held_shot={held_shot} after the cut: held {held}, own {own:.2}");
         assert!(!held, "the pair after a cut, own {own:.2}");
         let skipped = motion.analyze(&g[1], &g[2]).unwrap();
-        assert_ne!(skipped.stats.verdict(), PairVerdict::Cut, "{:?}", skipped.stats);
+        assert_ne!(
+            skipped.stats.verdict(),
+            PairVerdict::Cut,
+            "{:?}",
+            skipped.stats
+        );
         let (held, own) = built(&mut motion, &g[2], &g[3]);
         assert!(!held, "the new shot's later pair, own {own:.2}");
     }
@@ -1672,12 +1730,9 @@ fn check_smooth_warp(step: f64, disc: Option<f64>, t: f32, shift: f32) {
     let (cw, ch) = (w / 2, h / 2);
     // Signed distance to the disc's outer edge (its 2 px soft edge included), centre at `cx`.
     let outside = |cx: f64, x: f64, y: f64| (x - cx).hypot(y - 360.0) - 111.0;
-    let cover = |x: f64, y: f64| {
-        disc.map_or(0.0, |cx| (-outside(cx, x, y) / 2.0).clamp(0.0, 1.0))
-    };
-    let texture = |x: f64, y: f64| {
-        128.0 + 50.0 * (x * TAU * 3.0 / 34.0).sin() + 25.0 * (y * TAU / 9.0).sin()
-    };
+    let cover = |x: f64, y: f64| disc.map_or(0.0, |cx| (-outside(cx, x, y) / 2.0).clamp(0.0, 1.0));
+    let texture =
+        |x: f64, y: f64| 128.0 + 50.0 * (x * TAU * 3.0 / 34.0).sin() + 25.0 * (y * TAU / 9.0).sin();
     let mut motion = Motion::new(&ctx, w as u32, h as u32, 41_708_333).unwrap();
     motion.set_hold_above(1.8);
     let frame = |i: usize| {
@@ -1745,7 +1800,10 @@ fn check_smooth_warp(step: f64, disc: Option<f64>, t: f32, shift: f32) {
                 changed += usize::from(on && (got[1][i] != src[1][i] || got[2][i] != src[2][i]));
             }
         }
-        assert_eq!(changed, 0, "{name}: samples of the fixed disc differ from frame a");
+        assert_eq!(
+            changed, 0,
+            "{name}: samples of the fixed disc differ from frame a"
+        );
 
         // 2. Far from the disc the picture is the true in-between, up to the edge the pan enters
         // by: frame a carried by the camera, and frame b carried back where a has nothing.
@@ -1756,14 +1814,21 @@ fn check_smooth_warp(step: f64, disc: Option<f64>, t: f32, shift: f32) {
             for x in 0..w {
                 if far(x as f64 + 0.5, y as f64 + 0.5) {
                     let i = y * w + x;
-                    let v = if x as f32 + 0.5 < carried { enter[i] } else { want[i] };
+                    let v = if x as f32 + 0.5 < carried {
+                        enter[i]
+                    } else {
+                        want[i]
+                    };
                     worst = worst.max((got[0][i] - v).abs());
                     n += 1;
                 }
             }
         }
         assert!(n > w * h / 3, "{name}: {n} far pixels");
-        assert!(worst <= 0.5, "{name}: far background off the camera's path by {worst}");
+        assert!(
+            worst <= 0.5,
+            "{name}: far background off the camera's path by {worst}"
+        );
 
         // 3. No pixel leaves the range frame a has along its path (a row of slack each way) or,
         // beside the entering edge, the range frame b's background has where the path comes from.
@@ -1804,7 +1869,10 @@ fn check_smooth_warp(step: f64, disc: Option<f64>, t: f32, shift: f32) {
                 invented += usize::from(!within(&row, v) && !within(&row_b, v));
             }
         }
-        assert_eq!(invented, 0, "{name}: pixels outside what the pair has along their path");
+        assert_eq!(
+            invented, 0,
+            "{name}: pixels outside what the pair has along their path"
+        );
     }
 
     // 4. The displacement, read from the chroma phase (none on the disc: it is frame a), is
@@ -1844,7 +1912,10 @@ fn check_smooth_warp(step: f64, disc: Option<f64>, t: f32, shift: f32) {
     if shift == 0.0 {
         assert_eq!(off_range, 0, "{name}: displacement outside 0..{carried}");
     }
-    assert_eq!(off_far, 0, "{name}: far background not carried {carried} px");
+    assert_eq!(
+        off_far, 0,
+        "{name}: far background not carried {carried} px"
+    );
     // The voted ramp peaks at 0.27 at the middle instant; a fold is 1.
     let limit = if shift == 0.0 { 0.7 * t as f64 } else { 1.0 };
     assert!(stretch < limit, "{name}: peak stretch {stretch}");
@@ -1948,7 +2019,10 @@ fn camera_synth_cost_at_1080p() {
             }
         }
     }
-    for (name, times) in [("with classification", &mut first), ("sampling only", &mut second)] {
+    for (name, times) in [
+        ("with classification", &mut first),
+        ("sampling only", &mut second),
+    ] {
         let times = &mut times[3..];
         times.sort_by(f64::total_cmp);
         println!(
@@ -2043,7 +2117,13 @@ fn blend_keeps_a_colour_the_neighbours_lack() {
                 false,
                 i as i64,
                 &|x, y| grain(x as i64 - 3 * i as i64, y as i64, 1) / 2.0 + 64.0,
-                &|plane, x, y| if i == 2 && plane == 1 && in_box(x, y) { 170.0 } else { 128.0 },
+                &|plane, x, y| {
+                    if i == 2 && plane == 1 && in_box(x, y) {
+                        170.0
+                    } else {
+                        128.0
+                    }
+                },
             );
             motion.upload(&f).unwrap()
         })
@@ -2064,7 +2144,10 @@ fn blend_keeps_a_colour_the_neighbours_lack() {
         }
     }
     println!("box colour: worst change {worst:.2} levels");
-    assert!(worst <= 1.0, "the neighbours' colour ghosted into the box by {worst} levels");
+    assert!(
+        worst <= 1.0,
+        "the neighbours' colour ghosted into the box by {worst} levels"
+    );
 }
 
 /// The same picture shifted by a fractional pan each time, without noise: the blend is the centre.
@@ -2154,7 +2237,9 @@ fn pictures_made_from_decoded_ones_are_stored_like_them() {
     assert_eq!(ua.extent(), [1920, 1080]);
     let own_pair = motion.analyze(&ua, &ub).unwrap();
     let own_synth = motion
-        .synth(&own_pair, &ua, &ub, &ua, &ub, 0.5, [0.0; 2], [0.0; 2], false)
+        .synth(
+            &own_pair, &ua, &ub, &ua, &ub, 0.5, [0.0; 2], [0.0; 2], false,
+        )
         .unwrap();
     let own_blend = motion.blend(&ua, &[(&ub, [1.5, -0.5], 1.0)]).unwrap();
     for (name, out, own) in [("synth", &synth, &own_synth), ("blend", &blend, &own_blend)] {
@@ -2766,9 +2851,8 @@ fn synth_canvas_camera_matches_direct_lanczos_and_letterbox() {
             | vk::ImageUsageFlags::TRANSFER_DST
             | vk::ImageUsageFlags::STORAGE,
     );
-    let (img_dst, mem_dst, view_dst) = make_rgba32f(
-        vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_SRC,
-    );
+    let (img_dst, mem_dst, view_dst) =
+        make_rgba32f(vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_SRC);
 
     let pixels_a: Vec<[f32; 4]> = (0..cw as usize * ch as usize)
         .map(|idx| {
@@ -2800,7 +2884,10 @@ fn synth_canvas_camera_matches_direct_lanczos_and_letterbox() {
     let byte_len = (cw as usize * ch as usize * 16) as u64;
     let make_stage = |usage: vk::BufferUsageFlags| unsafe {
         let buf = d
-            .create_buffer(&vk::BufferCreateInfo::default().size(byte_len).usage(usage), None)
+            .create_buffer(
+                &vk::BufferCreateInfo::default().size(byte_len).usage(usage),
+                None,
+            )
             .unwrap();
         let req = d.get_buffer_memory_requirements(buf);
         let ty = find_mem(
@@ -2844,11 +2931,15 @@ fn synth_canvas_camera_matches_direct_lanczos_and_letterbox() {
                     .command_buffer_count(1),
             )
             .unwrap()[0];
-        let fence = d.create_fence(&vk::FenceCreateInfo::default(), None).unwrap();
+        let fence = d
+            .create_fence(&vk::FenceCreateInfo::default(), None)
+            .unwrap();
 
         let upload = || {
-            d.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()).unwrap();
-            d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default()).unwrap();
+            d.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())
+                .unwrap();
+            d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default())
+                .unwrap();
             for (img, buf) in [(img_a, stage_a), (img_b, stage_b)] {
                 let bar = [vk::ImageMemoryBarrier2::default()
                     .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
@@ -2862,7 +2953,10 @@ fn synth_canvas_camera_matches_direct_lanczos_and_letterbox() {
                             .level_count(1)
                             .layer_count(1),
                     )];
-                d.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().image_memory_barriers(&bar));
+                d.cmd_pipeline_barrier2(
+                    cmd,
+                    &vk::DependencyInfo::default().image_memory_barriers(&bar),
+                );
                 d.cmd_copy_buffer_to_image(
                     cmd,
                     buf,
@@ -2874,7 +2968,11 @@ fn synth_canvas_camera_matches_direct_lanczos_and_letterbox() {
                                 .aspect_mask(vk::ImageAspectFlags::COLOR)
                                 .layer_count(1),
                         )
-                        .image_extent(vk::Extent3D { width: cw, height: ch, depth: 1 })],
+                        .image_extent(vk::Extent3D {
+                            width: cw,
+                            height: ch,
+                            depth: 1,
+                        })],
                 );
                 let to_general = [vk::ImageMemoryBarrier2::default()
                     .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
@@ -2899,8 +2997,12 @@ fn synth_canvas_camera_matches_direct_lanczos_and_letterbox() {
             let q = {
                 let _lock = ctx.submit_lock.lock().unwrap();
                 let queue = d.get_device_queue(ctx.compute_family, 0);
-                d.queue_submit(queue, &[vk::SubmitInfo::default().command_buffers(&[cmd])], fence)
-                    .unwrap();
+                d.queue_submit(
+                    queue,
+                    &[vk::SubmitInfo::default().command_buffers(&[cmd])],
+                    fence,
+                )
+                .unwrap();
                 queue
             };
             let _ = q;
@@ -2920,13 +3022,21 @@ fn synth_canvas_camera_matches_direct_lanczos_and_letterbox() {
             let px = std::f32::consts::PI * x;
             4.0 * px.sin() * (px / 4.0).sin() / (px * px)
         };
-        let fetch = |src: &[[f32; 4]], origin: [u32; 2], out: [u32; 2], x: i32, y: i32| -> [f32; 3] {
-            let cx = x.clamp(0, out[0] as i32 - 1) + origin[0] as i32;
-            let cy = y.clamp(0, out[1] as i32 - 1) + origin[1] as i32;
-            let p = src[cy as usize * cw as usize + cx as usize];
-            [p[0], p[1], p[2]]
-        };
-        let sample_cpu = |src: &[[f32; 4]], origin: [u32; 2], out: [u32; 2], lx: i32, ly: i32, dx: f32, dy: f32| -> [f32; 3] {
+        let fetch =
+            |src: &[[f32; 4]], origin: [u32; 2], out: [u32; 2], x: i32, y: i32| -> [f32; 3] {
+                let cx = x.clamp(0, out[0] as i32 - 1) + origin[0] as i32;
+                let cy = y.clamp(0, out[1] as i32 - 1) + origin[1] as i32;
+                let p = src[cy as usize * cw as usize + cx as usize];
+                [p[0], p[1], p[2]]
+            };
+        let sample_cpu = |src: &[[f32; 4]],
+                          origin: [u32; 2],
+                          out: [u32; 2],
+                          lx: i32,
+                          ly: i32,
+                          dx: f32,
+                          dy: f32|
+         -> [f32; 3] {
             let u = [lx as f32 + dx, ly as f32 + dy];
             let r = [u[0].round(), u[1].round()];
             if (u[0] - r[0]).abs() < 1e-4 && (u[1] - r[1]).abs() < 1e-4 {
@@ -2951,7 +3061,13 @@ fn synth_canvas_camera_matches_direct_lanczos_and_letterbox() {
             for j in 0..8 {
                 let mut row = [0.0f32; 3];
                 for i in 0..8 {
-                    let v = fetch(src, origin, out, bx as i32 + i as i32 - 3, by as i32 + j as i32 - 3);
+                    let v = fetch(
+                        src,
+                        origin,
+                        out,
+                        bx as i32 + i as i32 - 3,
+                        by as i32 + j as i32 - 3,
+                    );
                     for c in 0..3 {
                         row[c] += wx[i] * v[c];
                     }
@@ -2976,16 +3092,52 @@ fn synth_canvas_camera_matches_direct_lanczos_and_letterbox() {
 
         let cases = [
             // (hold_above, alpha, shift, shift_at_a, origin, output, b's own picture is there)
-            (0.0f32, 0.35f32, [0.27f32, -0.41f32], [0.0f32, 0.0], [9u32, 7u32], [312u32, 185u32], true),
-            (0.0, 0.65, [-0.18, 0.44], [0.0, 0.0], [9, 7], [312, 185], true),
-            (0.0001, 0.4, [0.0, 0.0], [0.33, -0.19], [9, 7], [312, 185], true),
+            (
+                0.0f32,
+                0.35f32,
+                [0.27f32, -0.41f32],
+                [0.0f32, 0.0],
+                [9u32, 7u32],
+                [312u32, 185u32],
+                true,
+            ),
+            (
+                0.0,
+                0.65,
+                [-0.18, 0.44],
+                [0.0, 0.0],
+                [9, 7],
+                [312, 185],
+                true,
+            ),
+            (
+                0.0001,
+                0.4,
+                [0.0, 0.0],
+                [0.33, -0.19],
+                [9, 7],
+                [312, 185],
+                true,
+            ),
             (0.0, 0.0, [2.0, -1.0], [0.0, 0.0], [5, 10], [320, 180], true),
-            (0.0, 0.35, [0.27, -0.41], [0.0, 0.0], [9, 7], [312, 185], false),
+            (
+                0.0,
+                0.35,
+                [0.27, -0.41],
+                [0.0, 0.0],
+                [9, 7],
+                [312, 185],
+                false,
+            ),
         ];
-        for (idx, &(hold_above, alpha, shift, shift_at_a, origin, output, own_b)) in cases.iter().enumerate() {
+        for (idx, &(hold_above, alpha, shift, shift_at_a, origin, output, own_b)) in
+            cases.iter().enumerate()
+        {
             motion.set_hold_above(hold_above);
-            d.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()).unwrap();
-            d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default()).unwrap();
+            d.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())
+                .unwrap();
+            d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default())
+                .unwrap();
             let _hold = motion
                 .record_synth_canvas(
                     cmd,
@@ -3040,7 +3192,11 @@ fn synth_canvas_camera_matches_direct_lanczos_and_letterbox() {
                             .aspect_mask(vk::ImageAspectFlags::COLOR)
                             .layer_count(1),
                     )
-                    .image_extent(vk::Extent3D { width: cw, height: ch, depth: 1 })],
+                    .image_extent(vk::Extent3D {
+                        width: cw,
+                        height: ch,
+                        depth: 1,
+                    })],
             );
             let host_bar = [vk::BufferMemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
@@ -3057,8 +3213,12 @@ fn synth_canvas_camera_matches_direct_lanczos_and_letterbox() {
             {
                 let _lock = ctx.submit_lock.lock().unwrap();
                 let queue = d.get_device_queue(ctx.compute_family, 0);
-                d.queue_submit(queue, &[vk::SubmitInfo::default().command_buffers(&[cmd])], fence)
-                    .unwrap();
+                d.queue_submit(
+                    queue,
+                    &[vk::SubmitInfo::default().command_buffers(&[cmd])],
+                    fence,
+                )
+                .unwrap();
             }
             d.wait_for_fences(&[fence], true, u64::MAX).unwrap();
             d.reset_fences(&[fence]).unwrap();
@@ -3070,7 +3230,10 @@ fn synth_canvas_camera_matches_direct_lanczos_and_letterbox() {
             let got = std::slice::from_raw_parts(p, cw as usize * ch as usize).to_vec();
             d.unmap_memory(smem_dst);
 
-            let to_out = [output[0] as f32 / src_w as f32, output[1] as f32 / src_h as f32];
+            let to_out = [
+                output[0] as f32 / src_w as f32,
+                output[1] as f32 / src_h as f32,
+            ];
             let held = hold_above > 0.0 && alpha > 0.0;
             // Frame a, whatever the instant (the smooth warp of plan 2026-12-05): nothing is fixed
             // in this pan, so every pixel is carried whole. Where that leaves frame a (the side the
@@ -3090,7 +3253,11 @@ fn synth_canvas_camera_matches_direct_lanczos_and_letterbox() {
                     let lx = x - origin[0] as i32;
                     let ly = y - origin[1] as i32;
                     if lx < 0 || ly < 0 || lx >= output[0] as i32 || ly >= output[1] as i32 {
-                        assert_eq!(g_px, [0.0, 0.0, 0.0, 1.0], "case {idx} letterbox at ({x},{y})");
+                        assert_eq!(
+                            g_px,
+                            [0.0, 0.0, 0.0, 1.0],
+                            "case {idx} letterbox at ({x},{y})"
+                        );
                     } else {
                         let q = [lx as f32 + 0.5 + delta[0], ly as f32 + 0.5 + delta[1]];
                         let out = (0..2).any(|k| q[k] < 0.0 || q[k] > output[k] as f32);
@@ -3108,7 +3275,11 @@ fn synth_canvas_camera_matches_direct_lanczos_and_letterbox() {
                 }
             }
             assert!(worst <= 1e-4, "case {idx}: worst diff {worst}");
-            assert_eq!(entered > 0, own_b && !held, "case {idx}: {entered} pixels from b");
+            assert_eq!(
+                entered > 0,
+                own_b && !held,
+                "case {idx}: {entered} pixels from b"
+            );
             println!("synth_canvas case {idx}: worst float diff {worst:.2e}, {entered} from b");
         }
 
@@ -3163,7 +3334,12 @@ fn pair_diff_classifies_duplicate_pan_and_cut_without_nvof() {
     let f_cut = motion.upload(&cut_frame).unwrap();
 
     let dup = motion.analyze(&f0, &f0_dup).unwrap();
-    assert_eq!(dup.stats.verdict(), PairVerdict::Duplicate, "{:?}", dup.stats);
+    assert_eq!(
+        dup.stats.verdict(),
+        PairVerdict::Duplicate,
+        "{:?}",
+        dup.stats
+    );
     assert!(dup.stats.diff_mean < 0.05, "{:?}", dup.stats);
 
     let pan = motion.analyze(&f0, &f_pan).unwrap();

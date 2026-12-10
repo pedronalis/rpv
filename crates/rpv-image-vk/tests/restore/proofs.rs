@@ -239,7 +239,10 @@ fn all_switches_at_zero_compression_without_a_model_are_byte_exact() {
             let off = settings(extent, depth, false);
             let (_, expected, _) = run(ctx.clone(), off.clone(), &bytes, 42, native);
             let mut on = off;
-            on.deband.enabled = true;
+            // Deband and dering run independent of the quantizer (8-bit Blu-ray / HW-decoded
+            // frames without QP metadata still need sky debanding); quantizer-gated cleanup
+            // and guided chroma must stay byte-exact when strength is zero.
+            on.deband.enabled = false;
             on.clean = true;
             on.chroma_guided = true;
             for quantizer in [

@@ -36,12 +36,16 @@ pub(super) fn selection(
         }
     }
 }
+pub(super) fn float_pipeline_supported(quality: bool, storage16: bool, format_ok: bool) -> bool {
+    quality && storage16 && format_ok
+}
 pub(super) fn support(
     instance: &ash::Instance,
     pdev: vk::PhysicalDevice,
     formats: &[vk::SurfaceFormatKHR],
     metadata: bool,
     quality: bool,
+    storage16: bool,
 ) -> control::SurfaceSupport {
     let features = |format| unsafe {
         instance
@@ -50,9 +54,9 @@ pub(super) fn support(
     };
     let hdr10 = format(formats)
         .is_some_and(|f| features(f.format).contains(vk::FormatFeatureFlags::BLIT_DST));
-    let float_pipeline = quality
-        && features(vk::Format::R16G16B16A16_UNORM)
-            .contains(vk::FormatFeatureFlags::STORAGE_IMAGE | vk::FormatFeatureFlags::BLIT_SRC);
+    let format_ok = features(vk::Format::R16G16B16A16_UNORM)
+        .contains(vk::FormatFeatureFlags::STORAGE_IMAGE | vk::FormatFeatureFlags::BLIT_SRC);
+    let float_pipeline = float_pipeline_supported(quality, storage16, format_ok);
     control::SurfaceSupport {
         hdr10,
         metadata,
@@ -117,6 +121,7 @@ impl Gpu {
                     &formats,
                     self.hdr_metadata.is_some(),
                     self.quality_enabled,
+                    self.quality_storage16,
                 ))
             })?;
         }
@@ -194,5 +199,12 @@ mod tests {
             };
             assert_eq!(format(&[sdr, expected]), Some(expected));
         }
+    }
+    #[test]
+    fn float_pipeline_gate_requires_storage16_feature() {
+        assert!(!float_pipeline_supported(true, false, true));
+        assert!(!float_pipeline_supported(false, true, true));
+        assert!(!float_pipeline_supported(true, true, false));
+        assert!(float_pipeline_supported(true, true, true));
     }
 }

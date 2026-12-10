@@ -1,12 +1,15 @@
 //! Device-paced audio and an explicit silent clock when no output is available.
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use rpv_core::AudioFrame;
-use rpv_resample::Resampler;
+use rpv_resample::{Remix, Resampler};
 use std::{
     collections::VecDeque,
     sync::{Arc, Condvar, Mutex, mpsc},
     time::{Duration, Instant},
 };
+
+/// Hard cap on queued audio duration so a stalled or slow consumer cannot exhaust RAM.
+const MAX_QUEUED_SECONDS: usize = 8;
 
 struct State {
     samples: VecDeque<f32>,
@@ -17,6 +20,11 @@ struct State {
     anchor: Instant,
     at_anchor: f64,
     latency: f64,
+    rate: u32,
+    channels: u16,
+    output_epoch: u64,
+    /// Playback speed factor (`0.25..=4.0`, `1.0` normal).
+    speed: f64,
     paused: bool,
     stopping: bool,
     volume: f32,
@@ -27,6 +35,14 @@ struct State {
     generation: u64,
     /// Output callbacks so far, for the watchdog that notices a stream gone silent.
     fills: u64,
+    /// Output gain in steps of [`ramp_frames`]: it rises one step per frame of real sound after
+    /// silence and falls one per frame on pause or stop, so the sound never jumps mid-wave.
+    ramp: u32,
+}
+
+/// Frames the output gain takes to rise from silence to full or fall back: about 5 ms.
+fn ramp_frames(rate: u32) -> u32 {
+    (rate / 200).max(1)
 }
 pub struct Audio {
     state: Arc<Mutex<State>>,
@@ -34,6 +50,7 @@ pub struct Audio {
     _output: Option<Output>,
     pub rate: u32,
     pub channels: u16,
+    output_epoch: u64,
     pub simulated: bool,
     converter: Converter,
 }
@@ -52,8 +69,12 @@ const STALLED: Duration = Duration::from_secs(1);
 /// A new stream gets this many [`STALLED`] spans for its first callback: a sink waking up is slow.
 const FIRST_CALLBACK_SPANS: u32 = 5;
 /// Release the PipeWire/ALSA output stream after staying paused this long so pause keeps zero
-/// audio callbacks and zero `POLLERR` retries while quick Space toggles stay instant.
-const PAUSE_RELEASE: Duration = Duration::from_secs(2);
+/// audio callbacks and zero `POLLERR` retries while quick Space toggles stay instant. Windows
+/// keeps it two minutes: reopening a WASAPI device is a likely source of the click testers hear
+/// on resume, but an open stream there also keeps the PC from sleeping.
+const PAUSE_RELEASE: Duration = Duration::from_secs(if cfg!(windows) { 120 } else { 2 });
+/// Longest a stopping output keeps its stream for the fade-out to reach the speaker.
+const STOP_LIMIT: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OutputAction {
@@ -85,19 +106,130 @@ fn pause_action(
     }
 }
 
+/// Re-anchors the timeline at `s.played` and remixes/resamples any queued blocks to the new
+/// output device's `(new_rate, new_channels)` when a reopened stream changes configuration.
+fn adapt_queued_samples(s: &mut State, new_rate: u32, new_channels: u16) {
+    let old_rate = s.rate.max(1);
+    let old_ch = s.channels.max(1) as usize;
+    let new_rate = new_rate.max(1);
+    let new_ch = new_channels.max(1) as usize;
+    if old_rate == new_rate && old_ch == new_ch {
+        return;
+    }
+    let old_played = i64::try_from(s.played).unwrap_or(i64::MAX);
+    s.start += (s.played as f64 / f64::from(old_rate)) * s.speed;
+    s.played = 0;
+
+    let old_samples = std::mem::take(&mut s.samples);
+    let old_blocks = std::mem::take(&mut s.blocks);
+    let remix = Remix::from_mask(
+        rpv_resample::remix::default_channel_mask(old_ch as u16),
+        new_ch,
+        true,
+    )
+    .ok();
+    let mut cursor = 0usize;
+    let mut new_end: Option<i64> = None;
+    let mut remixed = Vec::new();
+    let mut chunk_in = Vec::new();
+
+    for (start, count) in old_blocks {
+        let block_samples = count.saturating_mul(old_ch);
+        let available = old_samples.len().saturating_sub(cursor).min(block_samples);
+        let avail_frames = available / old_ch;
+        let skip = if start < old_played {
+            usize::try_from(old_played.saturating_sub(start))
+                .unwrap_or(usize::MAX)
+                .min(avail_frames)
+        } else {
+            0
+        };
+        let kept_frames = avail_frames.saturating_sub(skip);
+        if kept_frames > 0 {
+            let rel_start_old = start.saturating_add(skip as i64).saturating_sub(old_played);
+            let rel_start_new =
+                ((rel_start_old as f64) * f64::from(new_rate) / f64::from(old_rate)).round() as i64;
+            let new_frames = ((kept_frames as u128) * u128::from(new_rate))
+                .div_ceil(u128::from(old_rate))
+                .max(1) as usize;
+            let base_sample = cursor + skip * old_ch;
+            chunk_in.clear();
+            chunk_in.extend((0..kept_frames * old_ch).map(|k| old_samples[base_sample + k]));
+            remixed.clear();
+            if let Some(r) = &remix {
+                let _ = r.process(&chunk_in, &mut remixed);
+            } else {
+                for f in 0..kept_frames {
+                    for ch in 0..new_ch {
+                        let v = if ch < old_ch {
+                            chunk_in[f * old_ch + ch]
+                        } else if ch == 1 && old_ch == 1 {
+                            chunk_in[f * old_ch]
+                        } else {
+                            0.0
+                        };
+                        remixed.push(v);
+                    }
+                }
+            }
+            for out_f in 0..new_frames {
+                let pos = out_f as f64 * f64::from(old_rate) / f64::from(new_rate);
+                let a = (pos as usize).min(kept_frames.saturating_sub(1));
+                let b = (a + 1).min(kept_frames.saturating_sub(1));
+                let t = (pos - a as f64).clamp(0.0, 1.0) as f32;
+                for ch in 0..new_ch {
+                    let va = remixed[a * new_ch + ch];
+                    let vb = remixed[b * new_ch + ch];
+                    s.samples.push_back(va + (vb - va) * t);
+                }
+            }
+            let block_start = match new_end {
+                Some(end) if rel_start_new < end => end,
+                _ => rel_start_new,
+            };
+            s.blocks.push_back((block_start, new_frames));
+            new_end = Some(block_start.saturating_add(new_frames as i64));
+        }
+        cursor = cursor.saturating_add(available);
+    }
+
+    s.queued_end = new_end;
+    s.rate = new_rate;
+    s.channels = new_channels.max(1);
+    s.output_epoch = s.output_epoch.wrapping_add(1);
+}
+
 fn reopen_stream(
-    config: &cpal::StreamConfig,
-    format: cpal::SampleFormat,
+    config: &mut cpal::StreamConfig,
+    format: &mut cpal::SampleFormat,
     state: &Arc<Mutex<State>>,
     wake: &Condvar,
 ) -> Option<cpal::Stream> {
-    // shortcut: the same rate and layout keep the samples already converted valid, which PipeWire's
-    // default device always takes; a device that refuses them keeps failing until the file is
-    // reopened.
     let mut failed = false;
     loop {
-        match start(config, format, state) {
-            Ok(stream) => return Some(stream),
+        let query = cpal::default_host()
+            .default_output_device()
+            .ok_or_else(|| "no default output".to_string())
+            .and_then(|d| d.default_output_config().map_err(|e| e.to_string()));
+        let attempt = query.and_then(|supported| {
+            let new_format = supported.sample_format();
+            let new_config: cpal::StreamConfig = supported.into();
+            let stream = build_stream(&new_config, new_format, state)?;
+            {
+                let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+                adapt_queued_samples(&mut s, new_config.sample_rate, new_config.channels);
+                // A new stream starts from silence.
+                s.ramp = 0;
+            }
+            stream.play().map_err(|e| e.to_string())?;
+            Ok((stream, new_config, new_format))
+        });
+        match attempt {
+            Ok((stream, new_config, new_format)) => {
+                *config = new_config;
+                *format = new_format;
+                return Some(stream);
+            }
             Err(e) if !failed => {
                 failed = true;
                 eprintln!("rpv: saída de áudio não reabriu ({e}); tentando de novo");
@@ -136,8 +268,13 @@ impl Output {
                     Ok(supported) => supported,
                     Err(e) => return drop(ready.send(Err(e))),
                 };
-                let format = supported.sample_format();
-                let config: cpal::StreamConfig = supported.into();
+                let mut format = supported.sample_format();
+                let mut config: cpal::StreamConfig = supported.into();
+                {
+                    let mut s = thread_state.lock().unwrap_or_else(|e| e.into_inner());
+                    s.rate = config.sample_rate;
+                    s.channels = config.channels;
+                }
                 let mut stream = match start(&config, format, &thread_state) {
                     Ok(stream) => Some(stream),
                     Err(e) => return drop(ready.send(Err(e))),
@@ -155,13 +292,11 @@ impl Output {
                             s = thread_wake.wait(s).unwrap_or_else(|e| e.into_inner());
                         }
                         if s.stopping {
-                            return;
+                            break;
                         }
                         let wait_for = if s.paused {
                             let since = *paused_since.get_or_insert_with(Instant::now);
-                            PAUSE_RELEASE
-                                .saturating_sub(since.elapsed())
-                                .min(STALLED)
+                            PAUSE_RELEASE.saturating_sub(since.elapsed()).min(STALLED)
                         } else if stream.is_some() {
                             paused_since = None;
                             STALLED
@@ -175,18 +310,27 @@ impl Output {
                             s = ns;
                         }
                         if s.stopping {
-                            return;
+                            break;
                         }
                         (s.paused, s.fills)
                     };
-                    match pause_action(stream.is_some(), is_paused, &mut paused_since, Instant::now())
-                    {
+                    match pause_action(
+                        stream.is_some(),
+                        is_paused,
+                        &mut paused_since,
+                        Instant::now(),
+                    ) {
                         OutputAction::Release => {
                             stream = None;
                             continue;
                         }
                         OutputAction::Reopen => {
-                            stream = reopen_stream(&config, format, &thread_state, &thread_wake);
+                            stream = reopen_stream(
+                                &mut config,
+                                &mut format,
+                                &thread_state,
+                                &thread_wake,
+                            );
                             if stream.is_some() {
                                 (seen, played, silent) = (fills(), false, 0);
                             }
@@ -205,11 +349,15 @@ impl Output {
                     }
                     eprintln!("rpv: saída de áudio parada; reabrindo");
                     drop(stream.take());
-                    stream = reopen_stream(&config, format, &thread_state, &thread_wake);
+                    stream = reopen_stream(&mut config, &mut format, &thread_state, &thread_wake);
                     if stream.is_some() {
                         eprintln!("rpv: saída de áudio reaberta");
                         (seen, played, silent) = (fills(), false, 0);
                     }
+                }
+                // The callback ramps the sound down once it sees `stopping`; the stream goes after.
+                if stream.is_some() {
+                    wait_for_fade(&thread_state, &thread_wake);
                 }
             })?;
         let (rate, channels) = opened.recv()??;
@@ -221,6 +369,48 @@ impl Output {
         Ok((output, rate, channels))
     }
 }
+/// Returns once the callback has faded the sound out and the device has played the fade: its
+/// buffer goes out when the next callback asks for more and reaches the speaker the device
+/// latency after that. Neither ALSA nor WASAPI drains a dropped stream, so dropping it sooner
+/// discards the fade. Never past [`STOP_LIMIT`], so a stalled callback cannot hold the thread.
+fn wait_for_fade(state: &Mutex<State>, wake: &Condvar) {
+    let deadline = Instant::now() + STOP_LIMIT;
+    let nap = |s, until: Instant| {
+        let left = until.saturating_duration_since(Instant::now());
+        wake.wait_timeout(s, left.min(Duration::from_millis(5)))
+            .unwrap_or_else(|e| e.into_inner())
+            .0
+    };
+    let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+    while s.ramp > 0 && Instant::now() < deadline {
+        s = nap(s, deadline);
+    }
+    let faded = s.fills;
+    while s.fills == faded && Instant::now() < deadline {
+        s = nap(s, deadline);
+    }
+    let heard = Instant::now()
+        .checked_add(Duration::from_secs_f64(s.latency.clamp(0.0, 1.0)))
+        .map_or(deadline, |at| at.min(deadline));
+    while Instant::now() < heard {
+        s = nap(s, heard);
+    }
+}
+
+/// Output threads still fading out after their [`Audio`] went, for the program's exit.
+static STOPPING: Mutex<Vec<std::thread::JoinHandle<()>>> = Mutex::new(Vec::new());
+
+/// Waits up to [`STOP_LIMIT`] for dropped outputs to finish their fade-out, so quitting does not
+/// cut the sound mid-fade. Only the program's exit calls this; closing a file never waits.
+pub fn wait_for_stopped_outputs() {
+    let deadline = Instant::now() + STOP_LIMIT;
+    let threads = std::mem::take(&mut *STOPPING.lock().unwrap_or_else(|e| e.into_inner()));
+    for thread in threads {
+        while !thread.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
 impl Drop for Output {
     fn drop(&mut self) {
         {
@@ -228,13 +418,17 @@ impl Drop for Output {
             s.stopping = true;
         }
         self.wake.notify_all();
+        // Not joined: the thread waits for the fade-out before it drops the stream, and the
+        // caller is often the UI thread. The program's exit waits for it.
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            let mut stopping = STOPPING.lock().unwrap_or_else(|e| e.into_inner());
+            stopping.retain(|t| !t.is_finished());
+            stopping.push(thread);
         }
     }
 }
-/// Builds and starts a stream on the current default device.
-fn start(
+/// Builds a stream on the current default device without starting playback yet.
+fn build_stream(
     config: &cpal::StreamConfig,
     format: cpal::SampleFormat,
     state: &Arc<Mutex<State>>,
@@ -272,13 +466,22 @@ fn start(
             )
         }};
     }
-    let stream = match format {
+    match format {
         cpal::SampleFormat::F32 => stream!(f32),
         cpal::SampleFormat::I16 => stream!(i16),
         cpal::SampleFormat::U16 => stream!(u16),
         other => return Err(format!("unsupported device format {other}")),
     }
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| e.to_string())
+}
+
+/// Builds and starts a stream on the current default device.
+fn start(
+    config: &cpal::StreamConfig,
+    format: cpal::SampleFormat,
+    state: &Arc<Mutex<State>>,
+) -> Result<cpal::Stream, String> {
+    let stream = build_stream(config, format, state)?;
     stream.play().map_err(|e| e.to_string())?;
     Ok(stream)
 }
@@ -291,6 +494,8 @@ struct Converter {
     mapped: Vec<f32>,
     tail: Vec<f32>,
     converted: Vec<f32>,
+    /// Cached speaker-layout remix matrix for `(in_mask, out_channels)`.
+    remix: Option<(u64, usize, Remix)>,
     /// Filter tables designed so far; seeks and timestamp jumps must reuse them.
     designs: u64,
     /// Converter segments started so far.
@@ -415,15 +620,28 @@ fn join_tolerance(rate: u32) -> u32 {
     rate / 200
 }
 
-/// Queues device frames starting at device frame `start` of the timeline.
+/// Queues device frames starting at device frame `start` of the timeline, capped at
+/// [`MAX_QUEUED_SECONDS`] so a stalled consumer cannot accumulate unbounded audio in RAM.
 fn push(s: &mut State, start: i64, samples: &[f32], channels: usize) {
-    let count = samples.len() / channels;
+    let count = samples.len() / channels.max(1);
     if count == 0 {
         return;
     }
     s.samples.extend(samples.iter().copied());
     s.blocks.push_back((start, count));
     s.queued_end = Some(start.saturating_add(count as i64));
+    let max_frames = MAX_QUEUED_SECONDS.saturating_mul(s.rate.max(1) as usize);
+    let max_samples = max_frames.saturating_mul(channels.max(1));
+    while s.samples.len() > max_samples {
+        let Some((_, block_frames)) = s.blocks.pop_front() else {
+            s.samples.clear();
+            break;
+        };
+        let drop_samples = block_frames
+            .saturating_mul(channels.max(1))
+            .min(s.samples.len());
+        s.samples.drain(..drop_samples);
+    }
 }
 impl Audio {
     pub fn new(force_test: bool) -> Self {
@@ -437,6 +655,10 @@ impl Audio {
                 anchor: Instant::now(),
                 at_anchor: 0.0,
                 latency: 0.0,
+                rate: 48000,
+                channels: 2,
+                output_epoch: 0,
+                speed: 1.0,
                 paused: false,
                 stopping: false,
                 volume: 1.0,
@@ -445,11 +667,13 @@ impl Audio {
                 eof: false,
                 generation: 0,
                 fills: 0,
+                ramp: 0,
             })),
             wake: Arc::new(Condvar::new()),
             _output: None,
             rate: 48000,
             channels: 2,
+            output_epoch: 0,
             simulated: true,
             converter: Converter::default(),
         };
@@ -473,15 +697,37 @@ impl Audio {
     /// at the block's own timestamp after the previous segment's filter tail. Input at the device
     /// rate is copied unchanged. The conversion runs without holding the callback's lock.
     pub fn enqueue(&mut self, frame: &AudioFrame, pts: f64) {
+        let mask = rpv_resample::remix::default_channel_mask(frame.channels);
+        self.enqueue_with_mask(frame, mask, pts);
+    }
+    /// Converts a decoded block with explicit `WAVE_FORMAT_EXTENSIBLE` speaker mask `channel_mask`
+    /// to the output device layout (native 5.1/7.1 passthrough or normalized peak-safe downmix)
+    /// and rate, then queues it at its timestamp.
+    pub fn enqueue_with_mask(&mut self, frame: &AudioFrame, channel_mask: u64, pts: f64) {
         if frame.channels == 0 || frame.sample_rate == 0 {
             return;
         }
-        let tolerance = f64::from(join_tolerance(self.rate));
         let converter = &mut self.converter;
-        let (generation, aligned, restarted, continues) = {
+        let (generation, epoch, speed, eff_in_rate, aligned, restarted, continues) = {
             let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if s.output_epoch != self.output_epoch {
+                self.rate = s.rate;
+                self.channels = s.channels;
+                self.output_epoch = s.output_epoch;
+                converter.retire(false);
+            }
+            let speed = s.speed;
+            let eff_in_rate = if (speed - 1.0).abs() < 1e-4 {
+                frame.sample_rate
+            } else {
+                (f64::from(frame.sample_rate) * speed)
+                    .round()
+                    .clamp(1000.0, 1_536_000.0) as u32
+            };
+            let tolerance = f64::from(join_tolerance(self.rate));
             if !s.initialized {
                 s.start = pts;
+                s.played = 0;
                 s.at_anchor = pts;
                 s.anchor = Instant::now();
                 s.initialized = true;
@@ -498,7 +744,7 @@ impl Audio {
             }
             // One reference for every decision: the exact device frame where the running segment
             // expects this block, against the block's own frame-rounded pts.
-            let desired = ((pts - s.start) * self.rate as f64).round();
+            let desired = ((pts - s.start) * (f64::from(self.rate) / speed)).round();
             let aligned = match (&converter.segment, s.queued_end) {
                 (Some(segment), Some(end)) => {
                     (desired - (end as f64 + segment.lag(self.rate))).abs() <= tolerance
@@ -509,9 +755,17 @@ impl Audio {
                 && converter
                     .segment
                     .as_ref()
-                    .is_some_and(|segment| segment.in_rate == frame.sample_rate);
+                    .is_some_and(|segment| segment.in_rate == eff_in_rate);
             let restarted = converter.segment.is_some() && !continues;
-            (s.generation, aligned, restarted, continues)
+            (
+                s.generation,
+                s.output_epoch,
+                speed,
+                eff_in_rate,
+                aligned,
+                restarted,
+                continues,
+            )
         };
 
         let channels = self.channels as usize;
@@ -523,28 +777,53 @@ impl Audio {
         if restarted {
             converter.retire(true);
         }
-        if source_channels == channels {
+        let valid_mask = channel_mask.count_ones() == u32::from(frame.channels)
+            && channel_mask & !rpv_resample::remix::MAX_CHANNEL_MASK == 0;
+        let mask = if valid_mask {
+            channel_mask
+        } else {
+            rpv_resample::remix::default_channel_mask(frame.channels)
+        };
+        let is_identity = (channels == 2 && mask == 0x3)
+            || (channels == 6 && matches!(mask, 0x3f | 0x60f))
+            || (channels == 8 && mask == 0x63f)
+            || (channels == 1 && source_channels == 1);
+        if is_identity && source_channels == channels {
             converter
                 .mapped
                 .extend_from_slice(&frame.samples[..frames * channels]);
         } else {
-            for index in 0..frames {
-                let input = &frame.samples[index * source_channels..][..source_channels];
-                // Device channels past the source's stay silent: stereo on a 5.1 device feeds
-                // the front pair only, never the centre or LFE. Mono feeds both fronts.
-                for channel in 0..channels {
-                    converter.mapped.push(match channel {
-                        c if c < source_channels => input[c],
-                        1 if source_channels == 1 => input[0],
-                        _ => 0.0,
-                    });
+            let need_new = converter
+                .remix
+                .as_ref()
+                .is_none_or(|(m, ch, _)| *m != mask || *ch != channels);
+            if need_new {
+                converter.remix = Remix::from_mask(mask, channels, true)
+                    .ok()
+                    .map(|r| (mask, channels, r));
+            }
+            if let Some((_, _, remix)) = &converter.remix {
+                let _ = remix.process(
+                    &frame.samples[..frames * source_channels],
+                    &mut converter.mapped,
+                );
+            } else {
+                for index in 0..frames {
+                    let input = &frame.samples[index * source_channels..][..source_channels];
+                    for channel in 0..channels {
+                        converter.mapped.push(match channel {
+                            c if c < source_channels => input[c],
+                            1 if source_channels == 1 => input[0],
+                            _ => 0.0,
+                        });
+                    }
                 }
             }
         }
-        let bypass = frame.sample_rate == self.rate;
+        let bypass = eff_in_rate == self.rate;
         let fresh = !bypass && converter.segment.is_none();
         if fresh {
-            converter.start(generation, frame.sample_rate, self.rate, channels);
+            converter.start(generation, eff_in_rate, self.rate, channels);
         }
         if let Some(segment) = converter.segment.as_mut().filter(|_| !bypass) {
             segment.process(
@@ -556,15 +835,15 @@ impl Audio {
         }
 
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if s.generation != generation {
-            // A reset raced with the conversion: everything converted belongs before the seek.
+        if s.generation != generation || s.output_epoch != epoch {
+            // A reset or device change raced with conversion: drop stale output.
             converter.retire(false);
             return;
         }
         if let Some(end) = s.queued_end {
             push(&mut s, end, &converter.tail, channels);
         }
-        let desired = ((pts - s.start) * self.rate as f64).round() as i64;
+        let desired = ((pts - s.start) * (f64::from(self.rate) / speed)).round() as i64;
         let start = match s.queued_end {
             // Continuing, or restarting on time (an input-rate change): join the queue's end.
             Some(end) if continues || (restarted && aligned) => end,
@@ -589,9 +868,11 @@ impl Audio {
         AudioControl {
             state: self.state.clone(),
             wake: self.wake.clone(),
-            rate: self.rate,
             simulated: self.simulated,
         }
+    }
+    pub fn queued_duration(&self) -> f64 {
+        self.control().queued_duration()
     }
     pub fn clock(&self) -> f64 {
         self.control().clock()
@@ -610,23 +891,24 @@ impl Audio {
     }
     /// Marks end of stream after emitting the converter's filter tail.
     pub fn finish(&mut self) {
-        let generation = self
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .generation;
+        let (generation, epoch) = {
+            let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            (s.generation, s.output_epoch)
+        };
         let converter = &mut self.converter;
         converter.tail.clear();
         let current = converter
             .segment
             .as_ref()
-            .is_some_and(|segment| segment.generation == generation);
+            .is_some_and(|segment| segment.generation == generation && epoch == self.output_epoch);
         converter.retire(current);
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if s.generation == generation
+            && s.output_epoch == epoch
             && let Some(end) = s.queued_end
         {
-            push(&mut s, end, &converter.tail, self.channels as usize);
+            let channels = s.channels.max(1) as usize;
+            push(&mut s, end, &converter.tail, channels);
         }
         s.eof = true;
     }
@@ -639,6 +921,13 @@ impl Audio {
     /// Sets the volume, from 0 to 1.
     pub fn set_volume(&mut self, level: f32) {
         self.control().set_volume(level);
+    }
+    /// Sets playback speed (`0.25..=4.0`), resampling audio via `rpv-resample`.
+    pub fn set_speed(&mut self, speed: f64) {
+        self.control().set_speed(speed);
+    }
+    pub fn speed(&self) -> f64 {
+        self.control().speed()
     }
     /// Volume from 0 to 1, and whether the output is muted.
     pub fn level(&self) -> (f32, bool) {
@@ -654,52 +943,106 @@ fn fill<T: cpal::SizedSample + cpal::FromSample<f32>>(
 ) {
     s.fills += 1;
     s.latency = latency;
-    if s.paused || (s.eof && s.samples.is_empty()) {
-        for out in data {
-            *out = T::from_sample(0.0);
-        }
+    let ch = channels.max(1) as usize;
+    let steps = ramp_frames(rate);
+    s.ramp = s.ramp.min(steps);
+    if s.paused || s.stopping || (s.eof && s.samples.is_empty()) {
+        fade_out(data, s, ch, steps);
         return;
     }
-    s.at_anchor = s.start + s.played as f64 / rate as f64;
+    s.at_anchor = s.start + (s.played as f64 / f64::from(rate.max(1))) * s.speed;
     s.anchor = Instant::now();
-    for frame in data.chunks_mut(channels as usize) {
+    for frame in data.chunks_mut(ch) {
+        let played = i64::try_from(s.played).unwrap_or(i64::MAX);
         while let Some(&(start, count)) = s.blocks.front() {
-            if start >= s.played as i64 {
+            if start >= played {
                 break;
             }
-            let skip = ((s.played as i64 - start) as usize).min(count);
-            s.samples
-                .drain(..(skip * channels as usize).min(s.samples.len()));
+            let diff = played.saturating_sub(start);
+            let skip = usize::try_from(diff).unwrap_or(usize::MAX).min(count);
+            let drain_len = skip.saturating_mul(ch).min(s.samples.len());
+            s.samples.drain(..drain_len);
             if skip == count {
                 s.blocks.pop_front();
             } else {
                 let block = s.blocks.front_mut().unwrap();
-                block.0 += skip as i64;
+                block.0 = block.0.saturating_add(skip as i64);
                 block.1 -= skip;
                 break;
             }
         }
-        let ready = s
-            .blocks
-            .front()
-            .is_some_and(|&(start, _)| start == s.played as i64);
+        let ready = s.blocks.front().is_some_and(|&(start, _)| start == played);
+        // Sound after silence rises from zero; the gain is exactly 1 once the ramp is done.
+        s.ramp = if ready { (s.ramp + 1).min(steps) } else { 0 };
+        let gain = s.ramp as f32 / steps as f32;
         for out in frame {
             let value = if ready {
                 s.samples.pop_front().unwrap_or(0.0)
             } else {
                 0.0
             };
-            *out = T::from_sample(if s.muted { 0.0 } else { value * s.volume });
+            *out = T::from_sample(if s.muted {
+                0.0
+            } else {
+                value * s.volume * gain
+            });
         }
         if ready {
             let block = s.blocks.front_mut().unwrap();
-            block.0 += 1;
+            block.0 = block.0.saturating_add(1);
             block.1 -= 1;
             if block.1 == 0 {
                 s.blocks.pop_front();
             }
         }
-        s.played += 1;
+        s.played = s.played.saturating_add(1);
+    }
+}
+
+/// Plays the frames due next with a falling gain, then silence. The frames stay queued and
+/// `played` stays put, so a pause or stop moves neither the clock nor what resuming plays.
+fn fade_out<T: cpal::SizedSample + cpal::FromSample<f32>>(
+    data: &mut [T],
+    s: &mut State,
+    ch: usize,
+    steps: u32,
+) {
+    if s.ramp == 0 {
+        data.fill(T::from_sample(0.0));
+        return;
+    }
+    let played = i64::try_from(s.played).unwrap_or(i64::MAX);
+    // Walks the queue once: the block holding the current frame and its first sample's index.
+    let (mut block, mut offset) = (0usize, 0usize);
+    for (k, frame) in data.chunks_mut(ch).enumerate() {
+        s.ramp = s.ramp.saturating_sub(1);
+        let gain = s.ramp as f32 / steps as f32;
+        let at = played.saturating_add(k as i64);
+        while let Some(&(start, count)) = s.blocks.get(block) {
+            if at < start.saturating_add(count as i64) {
+                break;
+            }
+            offset = offset.saturating_add(count.saturating_mul(ch));
+            block += 1;
+        }
+        let first = match s.blocks.get(block) {
+            Some(&(start, _)) if at >= start => usize::try_from(at - start)
+                .ok()
+                .and_then(|f| f.checked_mul(ch))
+                .and_then(|i| i.checked_add(offset)),
+            _ => None,
+        };
+        for (c, out) in frame.iter_mut().enumerate() {
+            let value = first
+                .and_then(|i| s.samples.get(i + c))
+                .copied()
+                .unwrap_or(0.0);
+            *out = T::from_sample(if s.muted {
+                0.0
+            } else {
+                value * s.volume * gain
+            });
+        }
     }
 }
 
@@ -800,6 +1143,10 @@ fn output_recovers_quickly_from_an_underrun() {
 mod resample_tests;
 
 #[cfg(test)]
+#[path = "audio_click_tests.rs"]
+mod click_tests;
+
+#[cfg(test)]
 #[path = "audio_episode_oracle.rs"]
 mod episode_oracle;
 
@@ -829,7 +1176,8 @@ mod tests {
         s.blocks.push_back((0, 480));
         let mut out = [0f32; 960];
         fill(&mut out, &mut s, 48000, 2, 0.005);
-        assert_eq!(out[0], 0.25);
+        // Past the fade-in from silence.
+        assert_eq!(out[959], 0.25);
         assert_eq!(s.played, 480);
         s.at_anchor = 0.1;
         s.start = 0.1;
@@ -938,7 +1286,9 @@ mod delayed_audio_test {
         assert!(first.iter().all(|&x| x == 0.0));
         let mut second = [0f32; 960];
         fill(&mut second, &mut s, 48000, 2, 0.0);
-        assert!(second.iter().all(|&x| x == 0.5));
+        // It rises from the silence, then plays at full level.
+        assert!(second[0] > 0.0 && second[0] < 0.01);
+        assert!(second[480..].iter().all(|&x| x == 0.5));
     }
 }
 
@@ -947,7 +1297,6 @@ mod delayed_audio_test {
 pub struct AudioControl {
     state: Arc<Mutex<State>>,
     wake: Arc<Condvar>,
-    rate: u32,
     simulated: bool,
 }
 
@@ -1000,43 +1349,469 @@ mod shared_reset_test {
             OutputAction::Release
         );
         assert_eq!(
-            pause_action(false, true, &mut since, t0 + PAUSE_RELEASE + Duration::from_secs(10)),
+            pause_action(
+                false,
+                true,
+                &mut since,
+                t0 + PAUSE_RELEASE + Duration::from_secs(10)
+            ),
             OutputAction::Keep
         );
         // Unpausing with no stream triggers immediate reopen.
         assert_eq!(
-            pause_action(false, false, &mut since, t0 + PAUSE_RELEASE + Duration::from_secs(11)),
+            pause_action(
+                false,
+                false,
+                &mut since,
+                t0 + PAUSE_RELEASE + Duration::from_secs(11)
+            ),
             OutputAction::Reopen
         );
         assert!(since.is_none());
     }
+    #[test]
+    fn a_pause_releases_after_two_seconds_on_linux_and_two_minutes_on_windows() {
+        let limit = Duration::from_secs(if cfg!(windows) { 120 } else { 2 });
+        assert_eq!(PAUSE_RELEASE, limit);
+        let t0 = Instant::now();
+        let mut since = None;
+        assert_eq!(pause_action(true, true, &mut since, t0), OutputAction::Keep);
+        let just_before = t0 + limit - Duration::from_millis(1);
+        assert_eq!(
+            pause_action(true, true, &mut since, just_before),
+            OutputAction::Keep
+        );
+        assert_eq!(
+            pause_action(true, true, &mut since, t0 + limit),
+            OutputAction::Release
+        );
+    }
+    #[test]
+    fn first_enqueue_zeroes_played_so_pre_start_ticks_do_not_shift_audio() {
+        let mut audio = Audio::new(true);
+        audio.simulated = false;
+        {
+            let mut s = audio.state.lock().unwrap();
+            s.played = 12_345;
+            assert!(!s.initialized);
+        }
+        audio.enqueue(
+            &AudioFrame {
+                pts: 0,
+                sample_rate: 48000,
+                channels: 2,
+                samples: vec![0.25; 960],
+            },
+            0.0,
+        );
+        let mut s = audio.state.lock().unwrap();
+        assert_eq!(s.played, 0);
+        let mut out = [0.0f32; 960];
+        fill(&mut out, &mut s, 48000, 2, 0.0);
+        // Sounding from the first frame, past the fade-in at the queued level.
+        assert!(out[0] > 0.0);
+        assert!(out[480..].iter().all(|&v| (v - 0.25).abs() < 1e-6));
+    }
+    #[test]
+    fn adapt_queued_samples_resamples_and_remixes_on_device_change() {
+        let mut audio = Audio::new(true);
+        audio.simulated = false;
+        audio.enqueue(
+            &AudioFrame {
+                pts: 0,
+                sample_rate: 48000,
+                channels: 2,
+                samples: vec![0.5; 4800 * 2], // 100 ms stereo at 48 kHz
+            },
+            1.0,
+        );
+        {
+            let mut s = audio.state.lock().unwrap();
+            s.played = 2400; // 50 ms already played -> 50 ms left
+            adapt_queued_samples(&mut s, 96000, 6);
+            assert_eq!(s.rate, 96000);
+            assert_eq!(s.channels, 6);
+            assert_eq!(s.output_epoch, 1);
+            assert_eq!(s.played, 0);
+            assert!((s.start - 1.05).abs() < 1e-6);
+            // 50 ms at 96 kHz = 4800 frames * 6 channels
+            assert_eq!(s.blocks.front(), Some(&(0, 4800)));
+            assert_eq!(s.samples.len(), 4800 * 6);
+            // Front L/R keep 0.5, surround/LFE channels stay silent.
+            assert!((s.samples[0] - 0.5).abs() < 1e-6);
+            assert!((s.samples[1] - 0.5).abs() < 1e-6);
+            assert_eq!(s.samples[2], 0.0);
+        }
+        // Subsequent enqueue adopts the new output epoch cleanly.
+        audio.enqueue(
+            &AudioFrame {
+                pts: 0,
+                sample_rate: 48000,
+                channels: 2,
+                samples: vec![0.25; 480 * 2],
+            },
+            1.1,
+        );
+        assert_eq!(
+            (audio.rate, audio.channels, audio.output_epoch),
+            (96000, 6, 1)
+        );
+    }
+    #[test]
+    fn fill_handles_extreme_negative_start_without_overflow() {
+        let mut audio = Audio::new(true);
+        audio.simulated = false;
+        let mut s = audio.state.lock().unwrap();
+        s.played = 100;
+        s.blocks.push_back((i64::MIN, 4));
+        s.samples.extend([0.5; 8]);
+        let mut out = [0.0f32; 8];
+        fill(&mut out, &mut s, 48000, 2, 0.0);
+        assert!(s.blocks.is_empty());
+        assert!(s.samples.is_empty());
+    }
+    #[test]
+    fn push_caps_queue_at_max_queued_seconds() {
+        let mut audio = Audio::new(true);
+        audio.simulated = false;
+        let mut s = audio.state.lock().unwrap();
+        for i in 0..12 {
+            let chunk = vec![0.1; 48000 * 2]; // 1 s stereo
+            push(&mut s, i * 48000, &chunk, 2);
+        }
+        drop(s);
+        let dur = audio.queued_duration();
+        assert!(dur <= MAX_QUEUED_SECONDS as f64 + 1e-6, "queued {dur} s");
+    }
+    #[test]
+    fn hold_for_seek_pauses_flushes_and_bumps_generation() {
+        let mut audio = Audio::new(true);
+        audio.simulated = false;
+        audio.enqueue(
+            &AudioFrame {
+                pts: 0,
+                sample_rate: 48000,
+                channels: 2,
+                samples: vec![0.5; 960],
+            },
+            2.0,
+        );
+        let gen_before = audio.state.lock().unwrap().generation;
+        audio.control().hold_for_seek();
+        let s = audio.state.lock().unwrap();
+        assert!(s.paused);
+        assert!(s.samples.is_empty());
+        assert!(s.blocks.is_empty());
+        assert_ne!(s.generation, gen_before);
+    }
+    #[test]
+    fn enqueue_with_mask_passes_through_51_on_6ch_and_normalizes_downmix_on_2ch() {
+        // 6-channel output device: 5.1 passthrough is 1:1.
+        let mut surround = Audio::new(true);
+        surround.simulated = false;
+        surround.channels = 6;
+        {
+            let mut s = surround.state.lock().unwrap();
+            s.channels = 6;
+        }
+        let sample_51 = vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6];
+        surround.enqueue_with_mask(
+            &AudioFrame {
+                pts: 0,
+                sample_rate: 48000,
+                channels: 6,
+                samples: sample_51.clone(),
+            },
+            0x3f,
+            0.0,
+        );
+        let got_51: Vec<f32> = surround
+            .state
+            .lock()
+            .unwrap()
+            .samples
+            .iter()
+            .copied()
+            .collect();
+        assert_eq!(got_51, sample_51);
+
+        // Hot-switch 6ch -> 2ch keeps center/surround energy without clipping.
+        {
+            let mut s = surround.state.lock().unwrap();
+            adapt_queued_samples(&mut s, 48000, 2);
+            assert_eq!(s.channels, 2);
+            assert_eq!(s.samples.len(), 2);
+            assert!(s.samples[0] > 0.1 && s.samples[0] <= 1.0);
+            assert!(s.samples[1] > 0.2 && s.samples[1] <= 1.0);
+        }
+
+        // 2-channel output device: full-scale 7.1.4 downmix peak <= 1.0.
+        let mut stereo = Audio::new(true);
+        stereo.simulated = false;
+        stereo.enqueue_with_mask(
+            &AudioFrame {
+                pts: 0,
+                sample_rate: 48000,
+                channels: 12,
+                samples: vec![1.0; 12],
+            },
+            0x2d63f,
+            0.0,
+        );
+        let got_2: Vec<f32> = stereo
+            .state
+            .lock()
+            .unwrap()
+            .samples
+            .iter()
+            .copied()
+            .collect();
+        assert_eq!(got_2.len(), 2);
+        assert!(got_2[0] <= 1.0 + 1e-6 && got_2[1] <= 1.0 + 1e-6);
+        assert!(got_2[0] > 0.9 && got_2[1] > 0.9);
+    }
+
+    #[test]
+    fn playback_speed_scales_clock_and_resamples_queued_audio_cleanly() {
+        let mut audio = Audio::new(true);
+        audio.reset(10.0);
+        audio.set_speed(2.0);
+        assert!((audio.speed() - 2.0).abs() < 1e-6);
+        std::thread::sleep(Duration::from_millis(40));
+        let t2 = audio.clock();
+        assert!(
+            t2 >= 10.05 && t2 < 10.4,
+            "expected ~2x clock advance from 10.0, got {t2}"
+        );
+        audio.set_speed(0.25);
+        assert!((audio.speed() - 0.25).abs() < 1e-6);
+        audio.set_speed(99.0);
+        assert!((audio.speed() - 4.0).abs() < 1e-6);
+        audio.set_speed(0.01);
+        assert!((audio.speed() - 0.25).abs() < 1e-6);
+        audio.set_speed(1.0);
+        assert!((audio.speed() - 1.0).abs() < 1e-6);
+
+        // Non-simulated speed change resamples queued samples without panic.
+        let mut live = Audio::new(true);
+        live.simulated = false;
+        let frame = AudioFrame {
+            pts: 0,
+            sample_rate: 48_000,
+            channels: 2,
+            samples: vec![0.25; 4800 * 2],
+        };
+        live.enqueue(&frame, 0.0);
+        let before = live.state.lock().unwrap().samples.len();
+        assert_eq!(before, 4800 * 2);
+        live.set_speed(2.0);
+        let after = live.state.lock().unwrap().samples.len();
+        assert!(
+            after > 2000 * 2 && after < 3000 * 2,
+            "2x speed should halve queued sample count, got {after} from {before}"
+        );
+    }
 }
 impl AudioControl {
-    pub fn clock(&self) -> f64 {
-        let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+    fn clock_locked(&self, s: &State) -> f64 {
         if s.paused {
             s.at_anchor
         } else if self.simulated {
-            s.at_anchor + s.anchor.elapsed().as_secs_f64()
+            s.at_anchor + s.anchor.elapsed().as_secs_f64() * s.speed
         } else {
             // Do not run beyond the samples actually accepted by the output callback.
-            let clock = s.at_anchor + s.anchor.elapsed().as_secs_f64() - s.latency;
+            let clock = s.at_anchor + (s.anchor.elapsed().as_secs_f64() - s.latency) * s.speed;
             if s.eof && s.samples.is_empty() {
                 clock.max(0.0)
             } else {
                 clock
-                    .min(s.start + s.played as f64 / self.rate as f64)
+                    .min(s.start + (s.played as f64 / f64::from(s.rate.max(1))) * s.speed)
                     .max(0.0)
             }
         }
+    }
+    pub fn clock(&self) -> f64 {
+        let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.clock_locked(&s)
+    }
+    pub fn speed(&self) -> f64 {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).speed
+    }
+    /// Changes playback speed (`0.25..=4.0`), re-anchoring the media clock and resampling any
+    /// already-queued output blocks off-lock so speed changes are seamless and never stall RT audio.
+    pub fn set_speed(&mut self, speed: f64) {
+        if !speed.is_finite() {
+            return;
+        }
+        let mut new_speed = speed.clamp(0.25, 4.0);
+        if (new_speed - 1.0).abs() < 1e-4 {
+            new_speed = 1.0;
+        }
+        let (old_speed, ch, rate, old_played, generation, epoch, old_samples, old_blocks) = {
+            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let old_speed = s.speed;
+            if (new_speed - old_speed).abs() < 1e-4 {
+                return;
+            }
+            let clock = self.clock_locked(&s);
+            let ch = s.channels.max(1) as usize;
+            let rate = s.rate.max(1);
+            let old_played = i64::try_from(s.played).unwrap_or(i64::MAX);
+            let played_time = if !self.simulated && s.initialized {
+                s.start + (s.played as f64 / f64::from(rate)) * old_speed
+            } else {
+                clock
+            };
+            s.start = played_time;
+            s.played = 0;
+            s.at_anchor = if !s.paused && !self.simulated {
+                clock + s.latency * new_speed
+            } else {
+                clock
+            };
+            s.anchor = Instant::now();
+            s.speed = new_speed;
+            s.generation = s.generation.wrapping_add(1);
+            s.queued_end = None;
+            (
+                old_speed,
+                ch,
+                rate,
+                old_played,
+                s.generation,
+                s.output_epoch,
+                std::mem::take(&mut s.samples),
+                std::mem::take(&mut s.blocks),
+            )
+        };
+
+        // Coalesce contiguous queued blocks and resample outside the audio callback lock.
+        let mut stretches: Vec<(i64, Vec<f32>)> = Vec::new();
+        let mut cursor = 0usize;
+        for (start, count) in old_blocks {
+            let block_samples = count.saturating_mul(ch);
+            let available = old_samples.len().saturating_sub(cursor).min(block_samples);
+            let avail_frames = available / ch;
+            let skip = if start < old_played {
+                usize::try_from(old_played.saturating_sub(start))
+                    .unwrap_or(usize::MAX)
+                    .min(avail_frames)
+            } else {
+                0
+            };
+            let kept_frames = avail_frames.saturating_sub(skip);
+            if kept_frames > 0 {
+                let rel_start_old = start.saturating_add(skip as i64).saturating_sub(old_played);
+                let base = cursor + skip * ch;
+                let append_prev = stretches.last().is_some_and(|(s0, buf)| {
+                    let prev_end = s0.saturating_add((buf.len() / ch) as i64);
+                    rel_start_old.abs_diff(prev_end) <= 1
+                });
+                if append_prev {
+                    let (_, buf) = stretches.last_mut().unwrap();
+                    buf.extend((0..kept_frames * ch).map(|k| old_samples[base + k]));
+                } else {
+                    let mut buf = Vec::with_capacity(kept_frames * ch);
+                    buf.extend((0..kept_frames * ch).map(|k| old_samples[base + k]));
+                    stretches.push((rel_start_old, buf));
+                }
+            }
+            cursor += available;
+        }
+
+        let ratio = old_speed / new_speed;
+        let resampler_in = (f64::from(rate) * new_speed)
+            .round()
+            .clamp(1000.0, 1_536_000.0) as u32;
+        let resampler_out = (f64::from(rate) * old_speed)
+            .round()
+            .clamp(1000.0, 1_536_000.0) as u32;
+        let mut resampled: Vec<(i64, Vec<f32>)> = Vec::with_capacity(stretches.len());
+        for (rel_start_old, chunk_in) in stretches {
+            let kept_frames = chunk_in.len() / ch;
+            if kept_frames == 0 {
+                continue;
+            }
+            let rel_start_new = (rel_start_old as f64 * ratio).round() as i64;
+            let mut chunk_out = Vec::new();
+            if let Ok(mut rs) = Resampler::new(resampler_in, resampler_out, ch)
+                && rs.process(&chunk_in, &mut chunk_out).is_ok()
+                && rs.finish(&mut chunk_out).is_ok()
+                && !chunk_out.is_empty()
+            {
+                // Sinc-resampled contiguously with one filter per stretch.
+            } else {
+                let out_frames = ((kept_frames as f64) * ratio).round().max(1.0) as usize;
+                chunk_out.reserve(out_frames * ch);
+                for i in 0..out_frames {
+                    let src = (i as f64 / ratio).min((kept_frames - 1) as f64);
+                    let idx = src.floor() as usize;
+                    let frac = (src - idx as f64) as f32;
+                    let next = (idx + 1).min(kept_frames - 1);
+                    for c in 0..ch {
+                        let a = chunk_in[idx * ch + c];
+                        let b = chunk_in[next * ch + c];
+                        chunk_out.push(a + (b - a) * frac);
+                    }
+                }
+            }
+            if chunk_out.len() >= ch {
+                resampled.push((rel_start_new, chunk_out));
+            }
+        }
+
+        if !resampled.is_empty() {
+            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if s.generation == generation
+                && s.output_epoch == epoch
+                && s.rate.max(1) == rate
+                && s.channels.max(1) as usize == ch
+                && s.blocks.is_empty()
+            {
+                let played_now = i64::try_from(s.played).unwrap_or(0);
+                let mut new_end: Option<i64> = None;
+                for (rel_start_new, chunk_out) in resampled {
+                    let block_start = new_end
+                        .map_or(rel_start_new, |e| rel_start_new.max(e))
+                        .max(played_now);
+                    push(&mut s, block_start, &chunk_out, ch);
+                    new_end = s.queued_end;
+                }
+            }
+        }
+        self.wake.notify_all();
+    }
+    pub fn queued_duration(&self) -> f64 {
+        let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let denom = f64::from(s.rate.max(1)) * f64::from(s.channels.max(1));
+        s.samples.len() as f64 / denom
+    }
+    /// Immediately silences and flushes pre-seek audio on the caller's thread before the
+    /// background worker executes `demux.seek()`, preventing stale samples from playing during
+    /// the seek or racing with user pause toggles.
+    pub fn hold_for_seek(&mut self) {
+        {
+            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let clock = self.clock_locked(&s);
+            s.generation = s.generation.wrapping_add(1);
+            s.blocks.clear();
+            s.queued_end = None;
+            s.samples.clear();
+            s.eof = false;
+            s.at_anchor = clock;
+            s.anchor = Instant::now();
+            s.paused = true;
+            s.ramp = 0;
+        }
+        self.wake.notify_all();
     }
     pub fn paused(&self) -> bool {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).paused
     }
     pub fn pause(&mut self, paused: bool) {
-        let clock = self.clock();
         {
             let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let clock = self.clock_locked(&s);
             s.at_anchor = clock;
             s.anchor = Instant::now();
             s.paused = paused;
@@ -1046,24 +1821,27 @@ impl AudioControl {
     /// Unpauses so that the clock reaches its current position only once the frames already queued
     /// on the swapchain, which still show the paused image, are on screen.
     pub fn resume_after(&mut self, until_visible: f64) {
-        let clock = self.clock();
         {
             let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let clock = self.clock_locked(&s);
+            let rate = f64::from(s.rate.max(1));
             // Real output already delays the first sample by its latency; only the remainder is padded.
             let latency = if self.simulated { 0.0 } else { s.latency };
-            let samples = ((until_visible - latency).max(0.0) * self.rate as f64).round() as i64;
-            let shift = samples as f64 / self.rate as f64;
+            let samples = ((until_visible - latency).max(0.0) * rate).round() as i64;
+            let shift = (samples as f64 / rate) * s.speed;
             // The timeline starts `shift` earlier, so the output plays that much silence first.
             s.start -= shift;
             for block in &mut s.blocks {
-                block.0 += samples;
+                block.0 = block.0.saturating_add(samples);
             }
             if let Some(end) = &mut s.queued_end {
-                *end += samples;
+                *end = end.saturating_add(samples);
             }
             s.at_anchor = clock - shift;
             s.anchor = Instant::now();
             s.paused = false;
+            // The sound comes back from silence, so it rises again.
+            s.ramp = 0;
         }
         self.wake.notify_all();
     }
@@ -1097,5 +1875,6 @@ impl AudioControl {
         s.at_anchor = time;
         s.anchor = Instant::now();
         s.initialized = true;
+        s.ramp = 0;
     }
 }

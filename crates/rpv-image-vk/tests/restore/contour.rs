@@ -82,8 +82,20 @@ fn contour_matches_cpu_in_native_code_units_in_every_stage_order_and_off_is_byte
                         );
                         assert_eq!(output, retained);
                         let packed = packed.unwrap();
-                        // Cleanup feeds the contour through UNORM16 and its own cap.
-                        let tolerance = if clean { 0.1 } else { 0.0081 };
+                        // Cleanup and 2-pass continuous-variance deband feed through UNORM16.
+                        let tolerance = if clean || deband { 0.1 } else { 0.0081 };
+                        let mut luma_guide = planes[0].clone();
+                        if clean {
+                            luma_guide = restore::clean(
+                                &planes[0], extent[0], extent[1], depth, step, strength,
+                            )
+                            .unwrap();
+                            unorm(&mut luma_guide, max);
+                            let limit = 0.25 * step * strength * scale;
+                            for (v, &p) in luma_guide.iter_mut().zip(&planes[0]) {
+                                *v = v.clamp(p - limit, p + limit);
+                            }
+                        }
                         for (c, plane) in planes.iter().enumerate() {
                             let [w, h] = if c == 0 {
                                 extent
@@ -109,26 +121,37 @@ fn contour_matches_cpu_in_native_code_units_in_every_stage_order_and_off_is_byte
                                     "the contour changed nothing on a real stroke picture"
                                 );
                             } else {
+                                reference = restore::dering_chroma(
+                                    &reference,
+                                    &luma_guide,
+                                    extent[0],
+                                    extent[1],
+                                    depth,
+                                    model.is_some(),
+                                )
+                                .unwrap();
                                 unorm(&mut reference, max);
                             }
                             if deband {
                                 unorm(&mut reference, max);
-                                reference = restore::deband(
-                                    &reference,
-                                    w,
-                                    h,
-                                    depth,
-                                    seed,
-                                    Deband {
-                                        // A measured model replaces the generic grain.
-                                        grain: if model.is_some() {
-                                            0.0
-                                        } else {
-                                            Deband::for_transfer(1).grain
-                                        },
-                                        ..Deband::for_transfer(1)
+                                let db = Deband {
+                                    // A measured model replaces the generic grain.
+                                    grain: if model.is_some() {
+                                        0.0
+                                    } else {
+                                        Deband::for_transfer(1).grain
                                     },
-                                )
+                                    ..Deband::for_transfer(1)
+                                };
+                                reference = if c == 0 {
+                                    restore::deband_guarded(
+                                        &reference, w, h, depth, seed, db, &[0.0; 8],
+                                    )
+                                } else {
+                                    restore::deband_guarded_chroma(
+                                        &reference, w, h, depth, seed, db, &[0.0; 8],
+                                    )
+                                }
                                 .unwrap();
                             }
                             let mut worst = 0.0_f64;

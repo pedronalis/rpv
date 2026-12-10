@@ -23,7 +23,7 @@ pub(crate) fn set_blur_threads(threads: usize) {
 /// Largest bitmap side, matching the limit the text crate uses.
 const MAX_SIDE: u32 = 8192;
 /// Largest bitmap area (16 megapixels); larger outlines are dropped instead of allocating them.
-const MAX_AREA: u64 = 4 * 1024 * 1024;
+const MAX_AREA: u64 = 16 * 1024 * 1024;
 
 /// An 8-bit coverage mask positioned at `(x, y)` in output pixels.
 #[derive(Clone, Debug)]
@@ -491,7 +491,8 @@ pub fn be_padding(be: u8) -> u32 {
     match be {
         0..=3 => u32::from(be),
         4..=7 => 4,
-        _ => 5,
+        8 => 5,
+        n => (3.0 * (0.5 * f64::from(n.min(127))).sqrt()).ceil() as u32 + 2,
     }
 }
 
@@ -771,10 +772,15 @@ pub fn blur_sigma(radius: f64) -> f64 {
     ((BLUR_PRECISION * quantized).exp_m1() / scale).max(0.0)
 }
 
-/// libass's `\be`: pre-scale, repeat the 3x3 kernel, post-scale when `be > 1`, then one more pass.
+/// libass's `\be`: for `1..=8`, pre-scale, repeat the 3x3 kernel, post-scale when `be > 1`, then
+/// one more pass; for `9..=127`, use an equivalent Gaussian blur (`sigma = sqrt(0.5 * be)`).
 pub fn be_blur(mask: &Mask, be: u8) -> Mask {
     if be == 0 || mask.is_empty() {
         return mask.clone();
+    }
+    if be > 8 {
+        let sigma = (0.5 * f64::from(be.min(127))).sqrt();
+        return gaussian_blur(mask, sigma, sigma);
     }
     let padded = mask.padded(be_padding(be));
     let mut buf = padded.data.to_vec();

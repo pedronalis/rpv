@@ -1,7 +1,7 @@
 //! What a track's title says beyond its language: the region, the kind of subtitle
 //! ("Forçada", "SDH"), and whatever words are left ("Original theatrical 4.0").
 
-use super::text::{Msg, UiLang, language_entry, language_words};
+use super::text::{Msg, UiLang, language_entry, language_named, language_words};
 
 /// A region or a script a track's language comes in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -170,52 +170,78 @@ fn is_noise(word: &str) -> bool {
                 .all(|c| c.is_ascii_digit() || c == '.' || c == 'x'))
 }
 
-/// Language words beyond the table's own names: endonyms and short codes.
+/// Language words beyond the table's own names: endonyms and short codes, each with the code
+/// of the language it names.
+const MORE: &[(&str, &str)] = &[
+    ("portugues", "por"),
+    ("español", "spa"),
+    ("espanol", "spa"),
+    ("français", "fre"),
+    ("francais", "fre"),
+    ("deutsch", "ger"),
+    ("italiano", "ita"),
+    ("nederlands", "dut"),
+    ("polski", "pol"),
+    ("svenska", "swe"),
+    ("türkçe", "tur"),
+    ("norsk", "nor"),
+    ("bokmål", "nor"),
+    ("dansk", "dan"),
+    ("suomi", "fin"),
+    ("magyar", "hun"),
+    ("čeština", "cze"),
+    ("català", "cat"),
+    ("euskara", "baq"),
+    ("galego", "glg"),
+    ("hrvatski", "hrv"),
+    ("română", "rum"),
+    ("русский", "rus"),
+    ("한국어", "kor"),
+    ("日本語", "jpn"),
+    ("中文", "chi"),
+    ("mandarin", "chi"),
+    ("cantonese", "chi"),
+    ("jap", "jpn"),
+    ("jp", "jpn"),
+    ("eng", "eng"),
+    ("esp", "spa"),
+    ("ger", "ger"),
+    ("fre", "fre"),
+    ("ita", "ita"),
+    ("rus", "rus"),
+    ("chi", "chi"),
+    ("kor", "kor"),
+    ("por", "por"),
+    ("spa", "spa"),
+    ("jpn", "jpn"),
+];
+
 fn is_language_word(word: &str, own_codes: &[&str]) -> bool {
-    const MORE: &[&str] = &[
-        "portugues",
-        "español",
-        "espanol",
-        "français",
-        "francais",
-        "deutsch",
-        "italiano",
-        "nederlands",
-        "polski",
-        "svenska",
-        "türkçe",
-        "norsk",
-        "bokmål",
-        "dansk",
-        "suomi",
-        "magyar",
-        "čeština",
-        "català",
-        "euskara",
-        "galego",
-        "hrvatski",
-        "română",
-        "русский",
-        "한국어",
-        "日本語",
-        "中文",
-        "mandarin",
-        "cantonese",
-        "jap",
-        "jp",
-        "eng",
-        "esp",
-        "ger",
-        "fre",
-        "ita",
-        "rus",
-        "chi",
-        "kor",
-        "por",
-        "spa",
-        "jpn",
-    ];
-    own_codes.contains(&word) || MORE.contains(&word) || language_words().any(|n| n == word)
+    own_codes.contains(&word)
+        || MORE.iter().any(|&(w, _)| w == word)
+        || language_words().contains(word)
+}
+
+/// The language a track title names ("Português", "English SDH", "PT-BR", "日本語"), as the first
+/// code of its [`language_entry`]: the first word, region and tag words aside, that is a language
+/// name, an endonym or short code of [`MORE`], or a code with its region. `None` when none is.
+pub fn title_language(title: &str) -> Option<&'static str> {
+    words(title).into_iter().find_map(|(start, end)| {
+        let k = key(&title[start..end]);
+        let code = match k.split_once('-') {
+            // "PT-BR", "es-419", "zh-Hans": a code, then its region.
+            Some((code, rest)) => (region_of(&k, "").is_some()
+                || rest.split('-').all(|r| region_of(r, "").is_some()))
+            .then_some(code)?,
+            None if region_of(&k, "").is_some() || tag_of(&k, true).is_some() => return None,
+            None => MORE
+                .iter()
+                .find(|&&(w, _)| w == k)
+                .map(|&(_, code)| code)
+                .or_else(|| language_named(&k))?,
+        };
+        language_entry(code).map(|(codes, _)| codes[0])
+    })
 }
 
 /// The words of a title with their byte spans; brackets, pipes, commas and underscores split
@@ -301,7 +327,11 @@ pub fn read(language: Option<&str>, title: Option<&str>, forced: bool, subtitle:
         for lead in [
             "track ", "with ", "by ", "com ", "de ", "por ", "avec ", "mit ",
         ] {
-            if tail.len() >= lead.len() && tail[..lead.len()].eq_ignore_ascii_case(lead) {
+            if tail
+                .as_bytes()
+                .get(..lead.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(lead.as_bytes()))
+            {
                 tail = &tail[lead.len()..];
             }
         }
@@ -461,6 +491,21 @@ mod tests {
         );
         // A forced audio track is no "Forçada".
         assert!(read(Some("eng"), None, true, false).tags.is_empty());
+    }
+
+    #[test]
+    fn multibyte_commentary_tail_never_panics() {
+        let a = read(Some("por"), Some("Comentário: Ação"), false, false);
+        assert_eq!(a.tags, vec![Msg::TagCommentary]);
+        assert_eq!(a.rest.as_deref(), Some("Ação"));
+
+        let b = read(Some("jpn"), Some("Commentary: 監督 山田"), false, false);
+        assert_eq!(b.tags, vec![Msg::TagCommentary]);
+        assert_eq!(b.rest.as_deref(), Some("監督 山田"));
+
+        let c = read(Some("por"), Some("Comentário - Édouard"), false, false);
+        assert_eq!(c.tags, vec![Msg::TagCommentary]);
+        assert_eq!(c.rest.as_deref(), Some("Édouard"));
     }
 
     #[test]

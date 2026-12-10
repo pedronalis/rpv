@@ -11,7 +11,7 @@ pub mod layout;
 mod looks;
 mod panels;
 pub mod text;
-mod track_names;
+pub(crate) mod track_names;
 
 pub use data::{
     Chapter, ClockTime, Countdown, HomeView, LanguageChoice, LooksPage, NameEdit, NextUp, Notice,
@@ -323,6 +323,7 @@ impl Screen {
                     looks: crate::sub_style::all(&looks(self == Screen::Copia), values.sub_size),
                     values,
                     full_refused: true,
+                    no_optical_flow: false,
                     // The mockup's fonts, the look's first.
                     families: [
                         "Atkinson Hyperlegible",

@@ -253,7 +253,9 @@ pub fn line(style: &SubStyle) -> String {
 /// The look a line of the file holds; `None` for a comment, a blank line or a line it
 /// cannot read. A field it does not know, or cannot read, keeps "Default"'s value.
 pub fn parse_line(line: &str) -> Option<SubStyle> {
-    let line = line.trim_end_matches(['\n', '\r']);
+    let line = line
+        .trim_start_matches('\u{feff}')
+        .trim_end_matches(['\n', '\r']);
     if line.trim().is_empty() || line.starts_with('#') {
         return None;
     }
@@ -673,8 +675,9 @@ pub fn force(script: &mut rpv_ass::Script, forced: &Forced) {
     }
 }
 
-/// `event` without the override tags that would undo a forced look: font, size, weight,
-/// slant, colours, outline and shadow. Placement, movement, clips, fades and drawings stay.
+/// `event` without the override tags that would undo a forced look: font, size,
+/// colours, outline and shadow. Placement, movement, clips, fades, drawings, and
+/// inline bold/italic emphasis (`\b`, `\i`) stay.
 pub fn strip(event: &mut rpv_ass::Event) {
     use rpv_ass::{Span, Tag};
     fn keep(tags: &mut Vec<Tag>) {
@@ -683,9 +686,7 @@ pub fn strip(event: &mut rpv_ass::Event) {
                 keep(&mut t.tags);
                 !t.tags.is_empty()
             }
-            Tag::Bold(_)
-            | Tag::Italic(_)
-            | Tag::FontName(_)
+            Tag::FontName(_)
             | Tag::FontSize(_)
             | Tag::ScaleX(_)
             | Tag::ScaleY(_)
@@ -1335,7 +1336,11 @@ mod tests {
         let rpv_ass::Span::Tags(tags) = &event.spans[0] else {
             panic!("{:?}", event.spans)
         };
-        assert_eq!(tags.len(), 2, "position and fade stay: {tags:?}");
+        assert_eq!(
+            tags.len(),
+            4,
+            "bold, italic, position and fade stay: {tags:?}"
+        );
     }
 
     #[test]
@@ -1529,9 +1534,8 @@ mod tests {
 
     #[test]
     fn srt_italic_markup_renders_italic_glyphs_without_literal_tags_on_default_and_custom_looks() {
-        let parsed = crate::subtitle::parse_srt(
-            "1\n00:00:00,000 --> 00:00:02,000\n<i>Este...</i>\n",
-        );
+        let parsed =
+            crate::subtitle::parse_srt("1\n00:00:00,000 --> 00:00:02,000\n<i>Este...</i>\n");
         let cues = plain_as_ass(&parsed.cues, &[]);
         assert_eq!(cues.len(), 1);
         assert_eq!(cues[0].text, "Este...");

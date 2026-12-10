@@ -29,15 +29,17 @@ enum Kind {
     Raw,
 }
 
-/// The first 4 KiB after any ID3v2 tags at the start of the file.
-fn after_id3(path: &Path) -> Result<Vec<u8>> {
+/// The first 4 KiB after any ID3v2 tags at the start of an already-opened file.
+fn after_id3_file(file: &mut std::fs::File, initial: &[u8]) -> Result<Vec<u8>> {
     use std::io::{Read, Seek, SeekFrom};
-    let mut file = std::fs::File::open(path)?;
-    let (mut at, mut bytes) = (0, Vec::new());
-    for _ in 0..16 {
+    let Some(mut at) = rpv_core::cover::id3v2_size(initial) else {
+        return Ok(initial.to_vec());
+    };
+    let mut bytes = Vec::new();
+    for _ in 0..15 {
         bytes.clear();
         file.seek(SeekFrom::Start(at as u64))?;
-        (&mut file).take(4096).read_to_end(&mut bytes)?;
+        file.take(4096).read_to_end(&mut bytes)?;
         match rpv_core::cover::id3v2_size(&bytes) {
             Some(size) => at += size,
             None => break,
@@ -48,10 +50,16 @@ fn after_id3(path: &Path) -> Result<Vec<u8>> {
 
 fn detect(path: &Path) -> Result<Option<Kind>> {
     use std::io::Read;
-    let mut header = [0; 512];
-    let length = std::fs::File::open(path)?.read(&mut header)?;
-    let header = &header[..length];
-    let audio = after_id3(path)?;
+    let mut file = std::fs::File::open(path)?;
+    let mut buf = [0u8; 4096];
+    let length = file.read(&mut buf)?;
+    let initial = &buf[..length];
+    let header = &initial[..length.min(512)];
+    let audio = if rpv_core::cover::id3v2_size(initial).is_some() {
+        after_id3_file(&mut file, initial)?
+    } else {
+        initial.to_vec()
+    };
     Ok(if audio.starts_with(b"fLaC") {
         Some(Kind::Flac)
     } else if header.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) {
@@ -97,9 +105,14 @@ fn detect(path: &Path) -> Result<Option<Kind>> {
         None
     })
 }
-fn native(kind: Kind, path: &Path) -> Result<Box<dyn Demuxer>> {
-    Ok(match kind {
-        Kind::Mkv => Box::new(rpv_mkv::MkvDemuxer::open(path)?),
+fn native(kind: Kind, path: &Path) -> Result<Source> {
+    let mut matroska = false;
+    let demux: Box<dyn Demuxer> = match kind {
+        Kind::Mkv => {
+            let demux = rpv_mkv::LinkedMkvDemuxer::open(path)?;
+            matroska = !demux.is_linked();
+            Box::new(demux)
+        }
         Kind::Mp4 => {
             let demux = rpv_mp4::Mp4Demuxer::open(path)?;
             if demux.has_unsupported_edits() {
@@ -130,6 +143,11 @@ fn native(kind: Kind, path: &Path) -> Result<Box<dyn Demuxer>> {
             }
             Box::new(demux)
         }
+    };
+    Ok(Source {
+        demux,
+        matroska,
+        backend: "native",
     })
 }
 /// `start` in ticks of `time_base`, rounded to the nearest tick.
@@ -227,6 +245,9 @@ impl Demuxer for Rebased {
     fn display_shape(&self, stream: u32) -> Option<[u32; 2]> {
         self.inner.display_shape(stream)
     }
+    fn rotation_degrees(&self, stream: u32) -> u16 {
+        self.inner.rotation_degrees(stream)
+    }
     fn audio_coding(&self, stream: u32) -> AudioCoding {
         self.inner.audio_coding(stream)
     }
@@ -245,6 +266,21 @@ impl Demuxer for Rebased {
     }
     fn audio_channel_mask(&self, stream: u32) -> Option<u64> {
         self.inner.audio_channel_mask(stream)
+    }
+    fn dolby_vision_profile(&self, stream: u32) -> Option<u8> {
+        self.inner.dolby_vision_profile(stream)
+    }
+    fn packet_block_addition(&self, id: u64) -> Option<&[u8]> {
+        self.inner.packet_block_addition(id)
+    }
+    fn is_webm_subtitle(&self, stream: u32) -> bool {
+        self.inner.is_webm_subtitle(stream)
+    }
+    fn stream_byte_position(&self) -> Option<u64> {
+        self.inner.stream_byte_position()
+    }
+    fn default_frame_duration(&self, stream: u32) -> Option<Duration> {
+        self.inner.default_frame_duration(stream)
     }
 }
 
@@ -276,13 +312,7 @@ pub(super) fn open(path: &Path) -> Result<Source> {
     let mut refused = None;
     if let Some(kind) = detect(path)? {
         match native(kind, path) {
-            Ok(demux) => {
-                return Ok(Source {
-                    demux,
-                    matroska: matches!(kind, Kind::Mkv),
-                    backend: "native",
-                });
-            }
+            Ok(source) => return Ok(source),
             Err(Error::Unsupported(reason)) => refused = Some(reason),
             Err(error) => return Err(error),
         }

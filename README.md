@@ -53,11 +53,17 @@ https://github.com/user-attachments/assets/54205dc0-38c2-45b1-9b82-9be3327b5637
 
 ## Install
 
-**Windows:** download `rpv-setup.exe` and open it. Because the installer isn't signed yet, SmartScreen warns on first launch: click **More info**, then **Run anyway**. Release hashes are published in `SHA256SUMS.txt` with every release.
+**Windows:** download `rpv-setup.exe` and open it, or install via Winget:
+
+```powershell
+winget install pedronalis.rpv
+```
+
+Because the installer isn't Authenticode-signed yet, SmartScreen warns on first launch: click **More info**, then **Run anyway**.
 
 <p align="center"><img alt="rpv's installer" src="docs/readme/setup-en.png" width="560"></p>
 
-**Linux:** download `rpv-x86_64.AppImage`, then:
+**Linux:** download `rpv-x86_64.AppImage`, or install `rpv-bin` from the AUR on Arch Linux (`yay -S rpv-bin`):
 
 ```sh
 chmod +x rpv-x86_64.AppImage
@@ -65,6 +71,18 @@ chmod +x rpv-x86_64.AppImage
 ```
 
 The first run starts with restoration on, as on Windows. The settings live in `~/.config/rpv/rpv.conf`.
+
+**Verify releases:** every release publishes `SHA256SUMS.txt` and its raw 64-byte Ed25519 signature `SHA256SUMS.txt.sig`. Save the pinned public key below as `rpv-release.pub` and verify before checking hashes:
+
+```sh
+cat <<'EOF' > rpv-release.pub
+-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEAc8Nx4iWH1BA0Ft6QHx1b8Q4crQyF2TD/KbBuHjAZFuA=
+-----END PUBLIC KEY-----
+EOF
+openssl pkeyutl -verify -pubin -inkey rpv-release.pub -rawin -in SHA256SUMS.txt -sigfile SHA256SUMS.txt.sig
+sha256sum -c --ignore-missing SHA256SUMS.txt
+```
 
 ## Build from source
 
@@ -75,7 +93,7 @@ cargo build --release -p rpv
 ./target/release/rpv video.mkv
 ```
 
-The network files aren't in the repository: extract `usr/share/rpv/models` from the AppImage (`./rpv-x86_64.AppImage --appimage-extract`) and point `RPV_MODELS_DIR` at that folder. `scripts/install.sh` installs a build in `~/.local`; `packaging/windows/build.sh` and `packaging/linux/build-appimage.sh` make the release files.
+The network files aren't in the repository: extract `usr/share/rpv/models` from the AppImage (`./rpv-x86_64.AppImage --appimage-extract`) and point `RPV_MODELS_DIR` at that folder. `scripts/install.sh` installs a build in `~/.local`; `scripts/build-windows-zip.sh`, `packaging/windows/build.sh`, and `packaging/linux/build-appimage.sh` make the release files.
 
 ## Guide
 

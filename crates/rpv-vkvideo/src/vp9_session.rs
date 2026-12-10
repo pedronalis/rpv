@@ -63,7 +63,12 @@ impl Session {
     pub fn new(ctx: &Arc<DeviceContext>, params: Params) -> Result<Self> {
         let caps = capabilities(ctx, &params)?;
         let reserved = reservation(caps.max_extent, params.width, params.height);
-        let gpu = VideoSession::new(ctx, caps, reserved)?;
+        let gpu = VideoSession::new(
+            ctx,
+            caps,
+            reserved,
+            crate::video_session::dpb_pool_layers(Codec::Vp9, None),
+        )?;
         Ok(Self {
             gpu,
             params,
@@ -176,23 +181,7 @@ impl Session {
                 buffer,
             )
         })?;
-        let c = &p.header.color;
-        let (matrix, primaries, transfer) = match c.color_space {
-            1 | 3 => (6, 6, 6),
-            2 => (1, 1, 1),
-            4 => (7, 7, 7),
-            5 => (9, 9, 14),
-            7 => (0, 1, 13),
-            _ => (2, 2, 2),
-        };
-        let color = ColorInfo {
-            matrix,
-            primaries,
-            transfer,
-            full_range: c.flags.color_range() != 0,
-        };
-        let mut metadata = rpv_core::VideoMetadata::decoded(color, c.BitDepth);
-        metadata.decoded.color.origin = rpv_core::video_metadata::Origin::Bitstream;
+        let (color, metadata) = vp9_color_metadata(&p.header.color);
         let metadata = crate::compression::vp9(metadata, p);
         self.gpu.slots[p.slot as usize] = Some(
             self.gpu
@@ -222,9 +211,67 @@ pub(crate) fn within_reservation(reserved: vk::Extent2D, width: u32, height: u32
     }
     Ok(())
 }
+fn vp9_color_metadata(
+    c: &vk::native::StdVideoVP9ColorConfig,
+) -> (ColorInfo, rpv_core::VideoMetadata) {
+    let (matrix, primaries, transfer) = match c.color_space {
+        1 | 3 => (6, 6, 6),
+        2 => (1, 1, 1),
+        4 => (7, 7, 7),
+        5 => (9, 9, 2),
+        7 => (0, 1, 13),
+        _ => (2, 2, 2),
+    };
+    let color = ColorInfo {
+        matrix,
+        primaries,
+        transfer,
+        full_range: c.color_space == 7 || c.flags.color_range() != 0,
+    };
+    let mut metadata = rpv_core::VideoMetadata::decoded(color, c.BitDepth);
+    metadata.decoded.color.origin = rpv_core::video_metadata::Origin::Bitstream;
+    metadata.decoded.presence.matrix = matrix != 2;
+    metadata.decoded.presence.primaries = primaries != 2;
+    metadata.decoded.presence.transfer = transfer != 2;
+    metadata.decoded.presence.range = color.full_range;
+    (color, metadata)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn vp9_bt2020_leaves_transfer_for_container_and_unknown_leaves_range_unspecified() {
+        let mut c = rpv_vp9::data::color();
+        c.BitDepth = 10;
+        c.color_space = 5;
+        let (color, mut m) = vp9_color_metadata(&c);
+        assert_eq!((color.matrix, color.primaries, color.transfer), (9, 9, 2));
+        assert!(!m.decoded.presence.transfer);
+        assert!(!m.decoded.presence.range);
+        let mut container = rpv_core::video_metadata::FrameMetadata::unspecified(10);
+        container.color.origin = rpv_core::video_metadata::Origin::Container;
+        container.color.value.transfer = 16;
+        container.presence.transfer = true;
+        container.color.value.range = rpv_core::video_metadata::Range::Full;
+        container.presence.range = true;
+        m.container = Some(container);
+        let resolved = m.resolve_for(10, 2160).metadata.color.value;
+        assert_eq!(
+            (resolved.matrix, resolved.primaries, resolved.transfer),
+            (9, 9, 16)
+        );
+        assert_eq!(resolved.range, rpv_core::video_metadata::Range::Full);
+
+        let mut unk = rpv_vp9::data::color();
+        unk.BitDepth = 8;
+        unk.color_space = 0;
+        let (uc, um) = vp9_color_metadata(&unk);
+        assert_eq!((uc.matrix, uc.primaries, uc.transfer), (2, 2, 2));
+        assert!(!um.decoded.presence.matrix && !um.decoded.presence.range);
+        let sd = um.resolve_for(8, 480).metadata.color.value;
+        assert_eq!((sd.matrix, sd.primaries, sd.transfer), (6, 6, 6));
+    }
     #[test]
     fn reservation_uses_the_actual_padded_picture_and_damage_is_not_unsupported() {
         let max = vk::Extent2D {

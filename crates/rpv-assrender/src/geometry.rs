@@ -87,7 +87,7 @@ impl Transform {
             m[1][i] = m1[1][i];
             m[2][i] = m1[2][i];
         }
-        for row in 0..2 {
+        for row in 0..3 {
             m[row][0] = m1[row][0] * self.scale_x;
             m[row][1] = m1[row][1] * self.scale_y;
             m[row][2] = m1[row][1] * self.offset_y + m1[row][2];
@@ -385,5 +385,40 @@ mod tests {
         assert!((mapped[0].y - 100.0).abs() < 0.01);
         // A positive \fry pushes the right edge away from the camera, so it shrinks.
         assert!(mapped[1].x < 110.0, "{mapped:?}");
+    }
+
+    #[test]
+    fn perspective_matrix_scales_homogeneous_row_too() {
+        let mut t = Transform {
+            scale_x: 2.0,
+            scale_y: 1.5,
+            offset_y: 10.0,
+            x: 100.0,
+            y: 100.0,
+            center_x: 100.0,
+            center_y: 100.0,
+            ascender: 0.0,
+            frx: 25.0,
+            fry: 30.0,
+            frz: 0.0,
+            fax: 0.0,
+            fay: 0.0,
+            distance: 500.0,
+        };
+        // Transforming (10, 20) with scale_x=2, scale_y=1.5, offset_y=10 must match transforming
+        // the already-scaled/offset point (20, 40) with unit scale and zero offset.
+        let p_scaled = t.transform_points(&[Point::new(10.0, 20.0)])[0];
+        t.scale_x = 1.0;
+        t.scale_y = 1.0;
+        t.offset_y = 0.0;
+        let p_unit = t.transform_points(&[Point::new(20.0, 40.0)])[0];
+        assert!(
+            (p_scaled.x - p_unit.x).abs() < 1e-6,
+            "{p_scaled:?} vs {p_unit:?}"
+        );
+        assert!(
+            (p_scaled.y - p_unit.y).abs() < 1e-6,
+            "{p_scaled:?} vs {p_unit:?}"
+        );
     }
 }

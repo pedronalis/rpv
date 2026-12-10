@@ -54,6 +54,17 @@ fn guard_matches_cpu_in_native_code_units_after_every_earlier_stage_with_and_wit
                 } else {
                     0.032
                 };
+                let mut luma_guide = planes[0].clone();
+                if clean {
+                    luma_guide =
+                        restore::clean(&planes[0], extent[0], extent[1], depth, step, strength)
+                            .unwrap();
+                    unorm(&mut luma_guide, max);
+                    let limit = 0.25 * step * strength * scale;
+                    for (v, &p) in luma_guide.iter_mut().zip(&planes[0]) {
+                        *v = v.clamp(p - limit, p + limit);
+                    }
+                }
                 for (c, plane) in planes.iter().enumerate() {
                     let [w, h] = if c == 0 {
                         extent
@@ -89,21 +100,32 @@ fn guard_matches_cpu_in_native_code_units_after_every_earlier_stage_with_and_wit
                         );
                         unorm(&mut reference, max);
                     } else {
+                        if dering {
+                            reference = restore::dering_chroma(
+                                &reference,
+                                &luma_guide,
+                                extent[0],
+                                extent[1],
+                                depth,
+                                false,
+                            )
+                            .unwrap();
+                        }
                         unorm(&mut reference, max);
                     }
                     if deband {
                         unorm(&mut reference, max);
-                        reference = restore::deband(
-                            &reference,
-                            w,
-                            h,
-                            depth,
-                            seed,
-                            Deband {
-                                grain: Deband::for_transfer(1).grain,
-                                ..Deband::for_transfer(1)
-                            },
-                        )
+                        let db = Deband {
+                            grain: Deband::for_transfer(1).grain,
+                            ..Deband::for_transfer(1)
+                        };
+                        reference = if c == 0 {
+                            restore::deband_guarded(&reference, w, h, depth, seed, db, &FLOOR)
+                        } else {
+                            restore::deband_guarded_chroma(
+                                &reference, w, h, depth, seed, db, &FLOOR,
+                            )
+                        }
                         .unwrap();
                     }
                     let mut worst = 0.0_f64;
@@ -179,5 +201,61 @@ fn key_off_or_a_zero_floor_gives_exactly_the_bytes_of_the_stages_without_the_gua
             let guarded = run(true, &FLOOR);
             assert_ne!(guarded.1, base.1, "the guard must change the picture here");
         }
+    }
+}
+
+#[test]
+#[ignore = "GPU proof; run only through placa.sh run"]
+fn gpu_input_downscale_letterbox_with_guard_matches_cpu_across_frames() {
+    let Some(ctx) =
+        guarded_device("guard::gpu_input_downscale_letterbox_with_guard_matches_cpu_across_frames")
+    else {
+        return;
+    };
+    let q = restore::level::Quantizer::h26x(restore::level::Codec::Hevc, 40);
+    let extent = [192_u32, 96_u32];
+    for depth in [8, 10] {
+        let bytes = pack(&planes(extent, depth), depth);
+        // Downscale + letterbox puts linear_index == 0 (`images[0]`), where any stale dummy
+        // descriptor on mode 17 (grain guard) would feed the previous frame's linear canvas back
+        // into the guard pass.
+        let mut s = settings(extent, depth, true);
+        s.output = [128, 64];
+        s.canvas = [128, 128];
+        s.origin = [0, 32];
+        s.clean = true;
+        s.dering = true;
+        s.denoise = true;
+        s.guard = true;
+        s.chroma_guided = true;
+        let (_, cpu_out, cpu_ret) = run_floored(
+            ctx.clone(),
+            s.clone(),
+            &bytes,
+            0x1234_5678,
+            false,
+            Some(q),
+            (None, false),
+            &FLOOR,
+        );
+        let (_, gpu_out, gpu_ret) = run_floored(
+            ctx.clone(),
+            s,
+            &bytes,
+            0x1234_5678,
+            true,
+            Some(q),
+            (None, false),
+            &FLOOR,
+        );
+        assert_eq!(cpu_out, cpu_ret, "depth {depth}: CPU retained mismatch");
+        assert_eq!(
+            gpu_out, cpu_out,
+            "depth {depth}: Input::Gpu first frame diverged from Input::Cpu on downscaled guard"
+        );
+        assert_eq!(
+            gpu_ret, cpu_out,
+            "depth {depth}: Input::Gpu second frame fed previous canvas back into guard"
+        );
     }
 }

@@ -214,6 +214,7 @@ impl Profile {
         self.final_cost.reset();
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn begin(
         &mut self,
         device: &ash::Device,

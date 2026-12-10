@@ -125,8 +125,14 @@ impl Fonts {
             faces: Vec::new(),
             keys: HashMap::new(),
             runs: HashMap::new(),
-            latin: (Arc::from(LATIN), metrics(LATIN, 0).expect("embedded Newsreader")),
-            italic: (Arc::from(ITALIC), metrics(ITALIC, 0).expect("embedded Newsreader italic")),
+            latin: (
+                Arc::from(LATIN),
+                metrics(LATIN, 0).expect("embedded Newsreader"),
+            ),
+            italic: (
+                Arc::from(ITALIC),
+                metrics(ITALIC, 0).expect("embedded Newsreader italic"),
+            ),
             jp: None,
             sc: None,
         }
@@ -192,7 +198,11 @@ impl Fonts {
         }
         let latin = FontRef::new(LATIN).expect("embedded Newsreader");
         let charmap = latin.charmap();
-        let base = if style.italic { Family::Italic } else { Family::Latin };
+        let base = if style.italic {
+            Family::Italic
+        } else {
+            Family::Latin
+        };
         let cjk = if style.sc { Family::Sc } else { Family::Jp };
         let mut groups: Vec<(Family, String)> = Vec::new();
         for c in text.chars() {
@@ -202,7 +212,11 @@ impl Fonts {
                 _ => groups.push((family, c.to_string())),
             }
         }
-        let primary = if style.italic { self.italic.1 } else { self.latin.1 };
+        let primary = if style.italic {
+            self.italic.1
+        } else {
+            self.latin.1
+        };
         let mut above = primary.ascent + primary.gap / 2.0;
         let mut below = primary.descent + primary.gap / 2.0;
         let total = text.chars().count() as f32;
@@ -260,7 +274,13 @@ fn system_cjk(sc: bool) -> Source {
         let names: &[&str] = if sc {
             &["simsun.ttc", "msyh.ttc"]
         } else {
-            &["yumin.ttf", "msmincho.ttc", "YuGothR.ttc", "meiryo.ttc", "msgothic.ttc"]
+            &[
+                "yumin.ttf",
+                "msmincho.ttc",
+                "YuGothR.ttc",
+                "meiryo.ttc",
+                "msgothic.ttc",
+            ]
         };
         names.iter().map(|n| (dir.join(n), 0)).collect()
     } else {
@@ -292,7 +312,14 @@ mod tests {
             assert_eq!(mixed.pieces.len(), 3);
             assert!(mixed.normal_height() > latin.normal_height() / 19.0 * 18.0);
         }
-        let spaced = fonts.run("Pronto", Style { tracking: -0.25, ..Style::new(50.0) }, 1.0);
+        let spaced = fonts.run(
+            "Pronto",
+            Style {
+                tracking: -0.25,
+                ..Style::new(50.0)
+            },
+            1.0,
+        );
         let plain = fonts.run("Pronto", Style::new(50.0), 1.0);
         assert!((plain.width - spaced.width - 1.5).abs() < 1e-3);
     }

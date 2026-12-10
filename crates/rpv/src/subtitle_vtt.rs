@@ -14,6 +14,7 @@ pub struct Projection {
     pub text: String,
     pub spans: Vec<rpv_ass::Span>,
     pub margins: [i32; 2],
+    pub margin_v: i32,
     pub(crate) base_spans: Vec<rpv_ass::Span>,
     pub(crate) ruby: Vec<color::Ruby>,
     pub(crate) sizing: Sizing,
@@ -29,7 +30,7 @@ pub(crate) fn project_with_sheet(
     regions: &[rpv_webvtt::Region],
     sheet: &Sheet,
 ) -> Projection {
-    let (prefix, margins) = placement(cue, regions);
+    let (prefix, margins, margin_v) = placement(cue, regions);
     let mut text = prefix.clone();
     append(&cue.text, &mut text);
     let mut spans = rpv_ass::parse_text(&prefix);
@@ -42,6 +43,7 @@ pub(crate) fn project_with_sheet(
         text,
         spans,
         margins,
+        margin_v,
         base_spans,
         ruby: parts.ruby,
         sizing: parts.sizing.shifted(prefix_len),
@@ -50,8 +52,8 @@ pub(crate) fn project_with_sheet(
         base_visibility: parts.base_visibility,
     }
 }
-fn placement(cue: &Cue, regions: &[rpv_webvtt::Region]) -> (String, [i32; 2]) {
-    use rpv_webvtt::{LineAlign, PositionAlign, Vertical};
+fn placement(cue: &Cue, regions: &[rpv_webvtt::Region]) -> (String, [i32; 2], i32) {
+    use rpv_webvtt::{LineAlign, PositionAlign, Scroll, Vertical};
     let align = match cue.settings.align {
         Align::Start | Align::Left => 1,
         Align::Center => 2,
@@ -67,6 +69,26 @@ fn placement(cue: &Cue, regions: &[rpv_webvtt::Region]) -> (String, [i32; 2]) {
         let height = region.lines as f64 * 60.0;
         let left = region.viewport_anchor.0 * 19.2 - region.region_anchor.0 / 100.0 * width;
         let top = region.viewport_anchor.1 * 10.8 - region.region_anchor.1 / 100.0 * height;
+        let margins = [
+            left.round().max(0.0) as i32,
+            (1920.0 - left - width).round().max(0.0) as i32,
+        ];
+        if region.scroll == Scroll::Up {
+            // Omit `\pos` so simultaneous scroll-up cues stack upward inside the clipped region.
+            let margin_v = (1080.0 - (top + height)).round().max(0.0) as i32;
+            return (
+                format!(
+                    "{{\\an{}\\clip({:.2},{:.2},{:.2},{:.2})}}",
+                    align,
+                    left,
+                    top,
+                    left + width,
+                    top + height
+                ),
+                margins,
+                margin_v,
+            );
+        }
         let x = left + width * (align - 1) as f64 / 2.0;
         return (
             format!(
@@ -79,7 +101,8 @@ fn placement(cue: &Cue, regions: &[rpv_webvtt::Region]) -> (String, [i32; 2]) {
                 left + width,
                 top + height
             ),
-            [left.round() as i32, (1920.0 - left - width).round() as i32],
+            margins,
+            0,
         );
     }
     let vertical = cue.settings.vertical;
@@ -109,6 +132,17 @@ fn placement(cue: &Cue, regions: &[rpv_webvtt::Region]) -> (String, [i32; 2]) {
     let width = cue.settings.size.min(maximum).clamp(0.0, 100.0) * primary / 100.0;
     let left = position * primary / 100.0 - anchor * width;
     let along = left + width * (align - 1) as f64 / 2.0;
+    if vertical.is_none() && cue.settings.line.is_none() && cue.settings.position.is_none() {
+        // Without explicit line/position, let ASS collision resolution stack overlapping cues.
+        return (
+            format!("{{\\an{align}}}"),
+            [
+                left.round().max(0.0) as i32,
+                (1920.0 - left - width).round().max(0.0) as i32,
+            ],
+            54,
+        );
+    }
     let (line, row) = cue.settings.line.map_or((cross - 54.0, 0), |l| {
         if l.snap_to_lines {
             if l.value < 0.0 {
@@ -144,11 +178,13 @@ fn placement(cue: &Cue, regions: &[rpv_webvtt::Region]) -> (String, [i32; 2]) {
                 along
             ),
             [0, (1920.0 - width).round() as i32],
+            0,
         )
     } else {
         (
             format!("{{\\an{}\\pos({:.2},{:.2})}}", align + row, along, line),
             [left.round() as i32, (1920.0 - left - width).round() as i32],
+            0,
         )
     }
 }

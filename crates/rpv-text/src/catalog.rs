@@ -182,7 +182,9 @@ fn weight_instances(font: &FontRef, base: &Face) -> Vec<Face> {
         if !others_default || weight == default || i > usize::from(u16::MAX) {
             continue;
         }
-        let Some(subfamily) = localized_names(font, instance.subfamily_name_id()).into_iter().next()
+        let Some(subfamily) = localized_names(font, instance.subfamily_name_id())
+            .into_iter()
+            .next()
         else {
             continue;
         };
@@ -276,6 +278,207 @@ const FONTCONFIG_ALIASES: &[(&str, &[&str])] = &[
             "Times New Roman",
         ],
     ),
+    // fc-match "Noto Sans" -> Noto Sans, else portable sans fallbacks.
+    (
+        "noto sans",
+        &[
+            "Noto Sans",
+            "Inter",
+            "DejaVu Sans",
+            "Liberation Sans",
+            "Arial",
+        ],
+    ),
+    // Windows monospace fonts commonly used in ASS scripts.
+    (
+        "consolas",
+        &[
+            "Consolas",
+            "Liberation Mono",
+            "DejaVu Sans Mono",
+            "Noto Sans Mono",
+        ],
+    ),
+    (
+        "lucida console",
+        &[
+            "Lucida Console",
+            "Liberation Mono",
+            "DejaVu Sans Mono",
+            "Noto Sans Mono",
+        ],
+    ),
+    // Windows CJK fonts mapped to Noto / Source Han equivalents when absent on Linux.
+    (
+        "ms gothic",
+        &[
+            "MS Gothic",
+            "Noto Sans CJK JP",
+            "Source Han Sans JP",
+            "VL Gothic",
+            "IPAGothic",
+            "DejaVu Sans",
+        ],
+    ),
+    (
+        "ｍｓ ゴシック",
+        &[
+            "MS Gothic",
+            "Noto Sans CJK JP",
+            "Source Han Sans JP",
+            "VL Gothic",
+            "IPAGothic",
+            "DejaVu Sans",
+        ],
+    ),
+    (
+        "ms pgothic",
+        &[
+            "MS PGothic",
+            "Noto Sans CJK JP",
+            "Source Han Sans JP",
+            "IPAPGothic",
+            "DejaVu Sans",
+        ],
+    ),
+    (
+        "ｍｓ ｐゴシック",
+        &[
+            "MS PGothic",
+            "Noto Sans CJK JP",
+            "Source Han Sans JP",
+            "IPAPGothic",
+            "DejaVu Sans",
+        ],
+    ),
+    (
+        "ms mincho",
+        &[
+            "MS Mincho",
+            "Noto Serif CJK JP",
+            "Source Han Serif JP",
+            "IPAMincho",
+            "DejaVu Serif",
+        ],
+    ),
+    (
+        "ｍｓ 明朝",
+        &[
+            "MS Mincho",
+            "Noto Serif CJK JP",
+            "Source Han Serif JP",
+            "IPAMincho",
+            "DejaVu Serif",
+        ],
+    ),
+    (
+        "ms pmincho",
+        &[
+            "MS PMincho",
+            "Noto Serif CJK JP",
+            "Source Han Serif JP",
+            "IPAPMincho",
+            "DejaVu Serif",
+        ],
+    ),
+    (
+        "ｍｓ ｐ明朝",
+        &[
+            "MS PMincho",
+            "Noto Serif CJK JP",
+            "Source Han Serif JP",
+            "IPAPMincho",
+            "DejaVu Serif",
+        ],
+    ),
+    (
+        "meiryo",
+        &[
+            "Meiryo",
+            "Noto Sans CJK JP",
+            "Source Han Sans JP",
+            "DejaVu Sans",
+        ],
+    ),
+    (
+        "メイリオ",
+        &[
+            "Meiryo",
+            "Noto Sans CJK JP",
+            "Source Han Sans JP",
+            "DejaVu Sans",
+        ],
+    ),
+    (
+        "yu gothic",
+        &[
+            "Yu Gothic",
+            "Noto Sans CJK JP",
+            "Source Han Sans JP",
+            "DejaVu Sans",
+        ],
+    ),
+    (
+        "游ゴシック",
+        &[
+            "Yu Gothic",
+            "Noto Sans CJK JP",
+            "Source Han Sans JP",
+            "DejaVu Sans",
+        ],
+    ),
+    (
+        "microsoft yahei",
+        &[
+            "Microsoft YaHei",
+            "Noto Sans CJK SC",
+            "Source Han Sans SC",
+            "WenQuanYi Micro Hei",
+        ],
+    ),
+    (
+        "微软雅黑",
+        &[
+            "Microsoft YaHei",
+            "Noto Sans CJK SC",
+            "Source Han Sans SC",
+            "WenQuanYi Micro Hei",
+        ],
+    ),
+    (
+        "simhei",
+        &[
+            "SimHei",
+            "Noto Sans CJK SC",
+            "Source Han Sans SC",
+            "WenQuanYi Zen Hei",
+        ],
+    ),
+    (
+        "黑体",
+        &[
+            "SimHei",
+            "Noto Sans CJK SC",
+            "Source Han Sans SC",
+            "WenQuanYi Zen Hei",
+        ],
+    ),
+    (
+        "simsun",
+        &["SimSun", "Noto Serif CJK SC", "Source Han Serif SC"],
+    ),
+    (
+        "宋体",
+        &["SimSun", "Noto Serif CJK SC", "Source Han Serif SC"],
+    ),
+    (
+        "malgun gothic",
+        &["Malgun Gothic", "Noto Sans CJK KR", "Source Han Sans KR"],
+    ),
+    (
+        "맑은 고딕",
+        &["Malgun Gothic", "Noto Sans CJK KR", "Source Han Sans KR"],
+    ),
     // fc-match monospace -> JetBrainsMonoNerdFontMono-Regular.ttf. fontconfig reports its
     // typographic family (ID 16, "JetBrainsMono Nerd Font Mono"), but the catalog matches the
     // ID 1 family libass sees for embedded faces, which is "JetBrainsMono NFM".
@@ -361,6 +564,8 @@ impl Catalog {
             let mut roots = vec![
                 PathBuf::from("/usr/share/fonts"),
                 PathBuf::from("/usr/local/share/fonts"),
+                PathBuf::from("/run/host/fonts"),
+                PathBuf::from("/run/host/user-fonts"),
             ];
             if let Some(home) = std::env::var_os("HOME") {
                 roots.push(PathBuf::from(&home).join(".local/share/fonts"));
@@ -369,15 +574,22 @@ impl Catalog {
             if let Some(data) = std::env::var_os("XDG_DATA_HOME") {
                 roots.push(PathBuf::from(data).join("fonts"));
             }
+            if let Some(dirs) = std::env::var_os("XDG_DATA_DIRS") {
+                for dir in std::env::split_paths(&dirs) {
+                    if !dir.as_os_str().is_empty() {
+                        roots.push(dir.join("fonts"));
+                    }
+                }
+            }
             roots
         };
         let mut files = BTreeSet::new();
+        let mut visited_dirs = BTreeSet::new();
         for root in &roots {
-            discover(root, &mut files);
+            discover(root, &mut files, &mut visited_dirs);
         }
-        // Fonts installed outside the Fonts directory (per-user or custom locations) are only
-        // listed in the registry. `reg.exe` is used instead of a Win32 binding to keep the
-        // workspace free of a new crate and of unsafe code.
+        // Fonts installed outside the Fonts directory (per-user or custom locations) are listed
+        // in the Windows Registry; read them directly via advapi32 UTF-16 APIs.
         #[cfg(windows)]
         if let Some(fonts) = roots.first() {
             for path in windows_registry_fonts(fonts) {
@@ -531,21 +743,27 @@ impl Catalog {
             }
         }
 
-        // libass asks fontconfig for a fallback family that covers the glyph. Without a
-        // fontconfig dependency, rank every covering face by the same attributes and keep the
-        // attachment/system priority for equal scores.
+        // libass asks fontconfig for a fallback family that covers the glyph. Rank every covering
+        // face by attribute similarity, family preference score (attachments first, then Noto/Inter/
+        // Arial/Sans before arbitrary fonts), script-region preference for CJK/Hangul, and finally
+        // insertion order.
         if best.is_none() {
+            let mut fallback_best: Option<(u32, u32, u8, usize)> = None;
             for face in &self.faces {
                 if !face.has_glyph(ch) {
                     continue;
                 }
-                let score = face.similarity(requested_weight, italic);
-                if best.is_none_or(|(best_score, best_order)| {
-                    (score, face.order) < (best_score, best_order)
-                }) {
-                    best = Some((score, face.order));
+                let key = (
+                    face.similarity(requested_weight, italic),
+                    face.score,
+                    script_region_rank(face, ch),
+                    face.order,
+                );
+                if fallback_best.is_none_or(|best_key| key < best_key) {
+                    fallback_best = Some(key);
                 }
             }
+            best = fallback_best.map(|(sim, _, _, order)| (sim, order));
         }
 
         let (_, order) = best?;
@@ -724,7 +942,7 @@ fn tables(file: &mut File, len: u64) -> Option<Vec<Vec<u8>>> {
         )?;
         let mut kept = Vec::new();
         let mut last: Option<&[u8]> = None;
-        for record in records.chunks_exact(16) {
+        for record in records.as_chunks::<16>().0 {
             let tag = &record[..4];
             if last.is_some_and(|last| last >= tag) {
                 return None;
@@ -773,6 +991,11 @@ fn face(
     out: &mut Vec<Face>,
 ) {
     let mut families = localized_names(font, StringId::FAMILY_NAME);
+    for typo in localized_names(font, StringId::TYPOGRAPHIC_FAMILY_NAME) {
+        if !families.iter().any(|seen| names_equal(seen, &typo)) {
+            families.push(typo);
+        }
+    }
     let fullnames = localized_names(font, StringId::FULL_NAME);
     let postscript_names = localized_names(font, StringId::POSTSCRIPT_NAME);
     let family = families
@@ -853,6 +1076,54 @@ fn names_equal(a: &str, b: &str) -> bool {
     a == b || a.eq_ignore_ascii_case(b)
 }
 
+fn script_region_rank(face: &Face, ch: char) -> u8 {
+    let cp = ch as u32;
+    let is_hangul = matches!(cp, 0x1100..=0x11FF | 0x3130..=0x318F | 0xAC00..=0xD7AF);
+    let is_cjk = matches!(
+        cp,
+        0x3000..=0x9FFF | 0xF900..=0xFAFF | 0xFF00..=0xFFEF | 0x20000..=0x2FA1F
+    );
+    if !is_hangul && !is_cjk {
+        return 0;
+    }
+    let lower = face.name.to_ascii_lowercase();
+    let has_any = |needles: &[&str]| {
+        needles.iter().any(|n| {
+            lower.contains(n)
+                || face
+                    .families
+                    .iter()
+                    .any(|f| f.to_ascii_lowercase().contains(n))
+        })
+    };
+    if is_hangul {
+        if has_any(&[" kr", "korean", "malgun", "nanum", "batang", "gulim"]) {
+            0
+        } else {
+            1
+        }
+    } else if has_any(&[
+        " jp",
+        "japanese",
+        "hiragino",
+        "yu gothic",
+        "meiryo",
+        "ms gothic",
+        "ms mincho",
+        "ipa",
+    ]) {
+        0
+    } else if has_any(&[
+        " sc", " tc", " hk", "cjk", "han ", "yahei", "simhei", "simsun",
+    ]) {
+        1
+    } else if has_any(&[" kr", "korean", "malgun"]) {
+        2
+    } else {
+        3
+    }
+}
+
 /// All localized values of one `name` table ID, preserving table order and dropping duplicates.
 fn localized_names(font: &FontRef, id: StringId) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
@@ -929,56 +1200,150 @@ fn windows_font_dirs() -> Vec<PathBuf> {
 }
 
 #[cfg(any(windows, test))]
-fn windows_registry_value(line: &str) -> Option<&str> {
-    let (_, typed_value) = line.trim().split_once("    REG_")?;
-    let (kind, value) = typed_value.split_once("    ")?;
-    if !matches!(kind, "SZ" | "EXPAND_SZ") {
+fn decode_utf16_reg_string(bytes: &[u8]) -> Option<String> {
+    if bytes.len() < 2 {
         return None;
     }
-    let value = value.trim().trim_matches('"');
-    (!value.is_empty()).then_some(value)
+    let units: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| u16::from_le_bytes(c))
+        .take_while(|&u| u != 0)
+        .collect();
+    let s = String::from_utf16_lossy(&units);
+    let trimmed = s.trim().trim_matches('"');
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
 #[cfg(test)]
 mod windows_registry_tests {
     #[test]
-    fn font_path_preserves_four_consecutive_spaces() {
+    fn utf16_registry_value_decodes_unicode_and_spaces_intact() {
+        let wide: Vec<u8> = "C:\\Fonts\\日本語    Font.ttf\0"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
         assert_eq!(
-            super::windows_registry_value(r"Font    REG_SZ    C:\Fonts\My    Font.ttf"),
-            Some(r"C:\Fonts\My    Font.ttf")
+            super::decode_utf16_reg_string(&wide).as_deref(),
+            Some("C:\\Fonts\\日本語    Font.ttf")
         );
     }
 }
 
-/// Reads the machine and per-user font registry keys through `reg.exe`.
-///
-/// Values are `(display name, type, path)`; a bare file name is relative to the machine Fonts
-/// directory and `REG_EXPAND_SZ` values may contain `%VARIABLE%` placeholders. A missing
-/// `reg.exe`, key or value only means fewer fonts, never a failure to start.
+/// Reads the machine and per-user font registry keys directly through `advapi32.dll` UTF-16 APIs.
 #[cfg(windows)]
 fn windows_registry_fonts(fonts: &FilePath) -> Vec<PathBuf> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    type Hkey = isize;
+    const HKEY_CURRENT_USER: Hkey = -2147483647; // 0x80000001
+    const HKEY_LOCAL_MACHINE: Hkey = -2147483646; // 0x80000002
+    const KEY_READ: u32 = 0x0002_0019;
+    const ERROR_SUCCESS: u32 = 0;
+    const ERROR_NO_MORE_ITEMS: u32 = 259;
+    const ERROR_MORE_DATA: u32 = 234;
+    const REG_SZ: u32 = 1;
+    const REG_EXPAND_SZ: u32 = 2;
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegOpenKeyExW(
+            hkey: Hkey,
+            sub_key: *const u16,
+            options: u32,
+            sam_desired: u32,
+            result: *mut Hkey,
+        ) -> u32;
+        fn RegEnumValueW(
+            hkey: Hkey,
+            index: u32,
+            value_name: *mut u16,
+            value_name_len: *mut u32,
+            reserved: *mut u32,
+            ty: *mut u32,
+            data: *mut u8,
+            data_len: *mut u32,
+        ) -> u32;
+        fn RegCloseKey(hkey: Hkey) -> u32;
+    }
+
+    struct RegKey(Hkey);
+    impl Drop for RegKey {
+        fn drop(&mut self) {
+            if self.0 != 0 {
+                // SAFETY: `self.0` was successfully opened by `RegOpenKeyExW`.
+                unsafe {
+                    let _ = RegCloseKey(self.0);
+                }
+            }
+        }
+    }
+
+    let subkey: Vec<u16> = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Fonts\0"
+        .encode_utf16()
+        .collect();
     let mut found = vec![];
-    for key in [
-        r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts",
-        r"HKCU\Software\Microsoft\Windows NT\CurrentVersion\Fonts",
-    ] {
-        let Ok(output) = std::process::Command::new("reg")
-            .args(["query", key])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-        else {
-            continue;
-        };
-        if !output.status.success() {
+    for root in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
+        let mut handle: Hkey = 0;
+        // SAFETY: `subkey` is NUL-terminated UTF-16 and `handle` is valid out-storage.
+        let opened = unsafe { RegOpenKeyExW(root, subkey.as_ptr(), 0, KEY_READ, &mut handle) };
+        if opened != ERROR_SUCCESS || handle == 0 {
             continue;
         }
-        for line in String::from_utf8_lossy(&output.stdout).lines() {
-            let Some(value) = windows_registry_value(line) else {
+        let key = RegKey(handle);
+        let mut name_buf = vec![0u16; 512];
+        let mut data_buf = vec![0u8; 2048];
+        let mut index = 0u32;
+        loop {
+            let mut name_len = name_buf.len() as u32;
+            let mut data_len = data_buf.len() as u32;
+            let mut ty = 0u32;
+            // SAFETY: buffers are valid for `name_len` u16s and `data_len` bytes respectively.
+            let status = unsafe {
+                RegEnumValueW(
+                    key.0,
+                    index,
+                    name_buf.as_mut_ptr(),
+                    &mut name_len,
+                    std::ptr::null_mut(),
+                    &mut ty,
+                    data_buf.as_mut_ptr(),
+                    &mut data_len,
+                )
+            };
+            if status == ERROR_NO_MORE_ITEMS {
+                break;
+            }
+            if status == ERROR_MORE_DATA {
+                let mut grew = false;
+                if (data_len as usize) > data_buf.len() && data_buf.len() < 65536 {
+                    data_buf.resize((data_len as usize).min(65536), 0);
+                    grew = true;
+                } else if name_buf.len() < 16384 {
+                    name_buf.resize((name_buf.len() * 2).min(16384), 0);
+                    grew = true;
+                }
+                if !grew {
+                    index += 1;
+                }
+                continue;
+            }
+            if status != ERROR_SUCCESS {
+                break;
+            }
+            index += 1;
+            if !matches!(ty, REG_SZ | REG_EXPAND_SZ) {
+                continue;
+            }
+            let Some(value) =
+                decode_utf16_reg_string(&data_buf[..(data_len as usize).min(data_buf.len())])
+            else {
                 continue;
             };
-            let path = expand_windows_env(value);
+            let path = if ty == REG_EXPAND_SZ {
+                expand_windows_env(&value)
+            } else {
+                PathBuf::from(&value)
+            };
             let path = if path.is_absolute() {
                 path
             } else {
@@ -1016,19 +1381,25 @@ fn expand_windows_env(value: &str) -> PathBuf {
     PathBuf::from(out)
 }
 
-fn discover(path: &FilePath, files: &mut BTreeSet<PathBuf>) {
+fn discover(path: &FilePath, files: &mut BTreeSet<PathBuf>, visited: &mut BTreeSet<PathBuf>) {
+    let Ok(canonical) = std::fs::canonicalize(path) else {
+        return;
+    };
+    if !visited.insert(canonical) {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(path) else {
         return;
     };
     for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(kind) = entry.file_type() else {
+        let entry_path = entry.path();
+        let Ok(meta) = std::fs::metadata(&entry_path) else {
             continue;
         };
-        if kind.is_dir() {
-            discover(&path, files);
-        } else if is_font_file(&path) {
-            files.insert(path);
+        if meta.is_dir() {
+            discover(&entry_path, files, visited);
+        } else if meta.is_file() && is_font_file(&entry_path) {
+            files.insert(entry_path);
         }
     }
 }
@@ -1077,6 +1448,10 @@ mod tests {
 
     #[test]
     fn system_discovery_falls_back_by_cmap_for_japanese_and_arabic() {
+        if !has_arial() || !Path::new(CJK).exists() {
+            eprintln!("skipping: Arial or Noto Sans CJK not installed");
+            return;
+        }
         let mut catalog = Catalog::discover(&[], None);
         let (packed, width) = catalog.pack("字幕 مرحبا", 48.0, 1200, 80).unwrap();
         assert!(width > 100);
@@ -1281,7 +1656,10 @@ mod tests {
             ("serif", "Noto Serif"),
             ("monospace", "JetBrainsMono NFM"),
         ] {
-            let Some(expected) = catalog.select(target, 400, false, 'A') else {
+            let Some(expected) = catalog
+                .select(target, 400, false, 'A')
+                .filter(|face| face.family.eq_ignore_ascii_case(target))
+            else {
                 eprintln!("skipping alias {alias}: target family {target} not installed");
                 continue;
             };
@@ -1296,6 +1674,10 @@ mod tests {
     #[test]
     fn requested_family_is_tried_before_its_alias() {
         // A face named `Arial` exists, so the Arial alias list must not jump to Liberation Sans.
+        if !has_arial() {
+            eprintln!("skipping: Arial not installed");
+            return;
+        }
         let catalog = Catalog::discover(&[], None);
         let Some(face) = catalog.select("Arial", 400, false, 'A') else {
             eprintln!("skipping: Arial not installed");
@@ -1320,9 +1702,14 @@ mod tests {
     #[test]
     fn the_tables_of_a_font_file_give_the_faces_of_the_whole_file() {
         let mut files = BTreeSet::new();
-        discover(Path::new("/usr/share/fonts"), &mut files);
+        let mut visited = BTreeSet::new();
+        discover(Path::new("/usr/share/fonts"), &mut files, &mut visited);
         if let Some(home) = std::env::var_os("HOME") {
-            discover(&Path::new(&home).join(".local/share/fonts"), &mut files);
+            discover(
+                &Path::new(&home).join(".local/share/fonts"),
+                &mut files,
+                &mut visited,
+            );
         }
         let dir = std::env::temp_dir().join(format!("rpv-fonts-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1429,5 +1816,67 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         assert!(names(&path).is_empty());
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discover_follows_symlinked_dirs_and_breaks_cycles() {
+        let base = std::env::temp_dir().join(format!("rpv-fonts-sym-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let real = base.join("real");
+        let root = base.join("root");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        let font = real.join("fake.ttf");
+        std::fs::write(&font, b"dummy").unwrap();
+        std::os::unix::fs::symlink(&real, root.join("link_to_real")).unwrap();
+        std::os::unix::fs::symlink(&root, real.join("cycle_to_root")).unwrap();
+
+        let mut files = BTreeSet::new();
+        let mut visited = BTreeSet::new();
+        discover(&root, &mut files, &mut visited);
+        assert_eq!(files.len(), 1, "expected 1 font via symlink: {files:?}");
+        assert!(files.iter().any(|p| p.ends_with("fake.ttf")));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cmap_fallback_prefers_score_and_region_over_alphabetical_order() {
+        let mut a = Face::new(Source::File(PathBuf::from("a.ttf")), 0);
+        a.name = "A030-Regular".into();
+        a.families = vec!["A030".into()];
+        a.coverage = Arc::from([b'A' as u32, '漢' as u32]);
+        a.score = 14000;
+        a.order = 0;
+
+        let mut noto_kr = Face::new(Source::File(PathBuf::from("z_kr.ttf")), 0);
+        noto_kr.name = "Noto Sans CJK KR".into();
+        noto_kr.families = vec!["Noto Sans CJK KR".into()];
+        noto_kr.coverage = Arc::from([b'A' as u32, '漢' as u32, '한' as u32]);
+        noto_kr.score = 10000;
+        noto_kr.order = 1;
+
+        let mut noto_jp = Face::new(Source::File(PathBuf::from("z_jp.ttf")), 0);
+        noto_jp.name = "Noto Sans CJK JP".into();
+        noto_jp.families = vec!["Noto Sans CJK JP".into()];
+        noto_jp.coverage = Arc::from([b'A' as u32, '漢' as u32]);
+        noto_jp.score = 10000;
+        noto_jp.order = 2;
+
+        let catalog = Catalog {
+            faces: vec![a, noto_kr, noto_jp],
+            loaded: BTreeMap::new(),
+            selected: vec![],
+        };
+        let jp = catalog
+            .select("NonExistentFamily", 400, false, '漢')
+            .unwrap();
+        assert_eq!(jp.full_name, "Noto Sans CJK JP");
+        let kr = catalog
+            .select("NonExistentFamily", 400, false, '한')
+            .unwrap();
+        assert_eq!(kr.full_name, "Noto Sans CJK KR");
+        assert!(family_candidates("MS Gothic").contains(&"Noto Sans CJK JP"));
+        assert!(family_candidates("Consolas").contains(&"Liberation Mono"));
     }
 }

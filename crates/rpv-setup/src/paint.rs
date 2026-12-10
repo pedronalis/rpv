@@ -37,18 +37,49 @@ pub struct Glyph {
 }
 
 pub enum Shape {
-    RRect { x: f32, y: f32, w: f32, h: f32, r: f32 },
+    RRect {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        r: f32,
+    },
     /// The inner `width` of a rounded rectangle, like an inset box shadow or a border.
-    Ring { x: f32, y: f32, w: f32, h: f32, r: f32, width: f32 },
+    Ring {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        r: f32,
+        width: f32,
+    },
     /// One path: overlapping pieces cover once.
     Strokes(Vec<Seg>),
     /// An ellipse's outline, rotated by `angle` (rad) about its center, white with the opacity of
     /// a horizontal gradient across the 720 px of the ellipse's own (rotated) space.
-    Ellipse { cx: f32, cy: f32, rx: f32, ry: f32, angle: f32, hw: f32, stops: &'static [(f32, f32)] },
+    Ellipse {
+        cx: f32,
+        cy: f32,
+        rx: f32,
+        ry: f32,
+        angle: f32,
+        hw: f32,
+        stops: &'static [(f32, f32)],
+    },
     /// The two discs, centered and turned by `spin` (rad), each with its opacity.
-    Disc { cx: f32, cy: f32, spin: f32, clean: f32, raw: f32 },
+    Disc {
+        cx: f32,
+        cy: f32,
+        spin: f32,
+        clean: f32,
+        raw: f32,
+    },
     /// Glyphs in device px; `shear` slants them about that baseline (synthetic italic).
-    Glyphs { face: usize, glyphs: Vec<Glyph>, shear: Option<i32> },
+    Glyphs {
+        face: usize,
+        glyphs: Vec<Glyph>,
+        shear: Option<i32>,
+    },
 }
 
 pub struct Op {
@@ -72,7 +103,8 @@ pub struct Painter {
 impl Painter {
     pub fn new(scale: f32) -> Self {
         let decode = |png: &[u8]| {
-            let image = rpv_still::decode(png, &rpv_still::Limits::default()).expect("embedded disc");
+            let image =
+                rpv_still::decode(png, &rpv_still::Limits::default()).expect("embedded disc");
             assert_eq!(image.width, image.height, "the disc is square");
             (image.width as usize, image.rgba())
         };
@@ -106,7 +138,15 @@ impl Painter {
     /// Paints `ops` into `out` (BGRA, premultiplied, `width` x `height`), the window at `opacity`.
     pub fn render(&mut self, ops: &[Op], fonts: &Fonts, opacity: f32, out: &mut [u8]) {
         assert_eq!(out.len(), self.width * self.height * 4);
-        let Painter { canvas, discs, scale, width, height, disc_size, .. } = self;
+        let Painter {
+            canvas,
+            discs,
+            scale,
+            width,
+            height,
+            disc_size,
+            ..
+        } = self;
         let ctx = Ctx {
             s: *scale,
             w: *width,
@@ -116,9 +156,15 @@ impl Painter {
             fonts,
             opacity,
         };
-        let lanes = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8);
+        let lanes = std::thread::available_parallelism()
+            .map_or(4, |n| n.get())
+            .min(8);
         let mut work: Vec<Vec<_>> = (0..lanes).map(|_| Vec::new()).collect();
-        for (i, (c, o)) in canvas.chunks_mut(BLOCK * ctx.w).zip(out.chunks_mut(BLOCK * ctx.w * 4)).enumerate() {
+        for (i, (c, o)) in canvas
+            .chunks_mut(BLOCK * ctx.w)
+            .zip(out.chunks_mut(BLOCK * ctx.w * 4))
+            .enumerate()
+        {
             work[i % lanes].push((i * BLOCK, c, o));
         }
         std::thread::scope(|scope| {
@@ -176,7 +222,11 @@ fn seg_cover(p: [f32; 2], a: [f32; 2], b: [f32; 2], hw: f32, butt: bool) -> f32 
         let across = (pax * bay - pay * bax).abs() / len;
         cover(across - hw) * cover(-along.min(len - along))
     } else {
-        let h = if len2 > 0.0 { ((pax * bax + pay * bay) / len2).clamp(0.0, 1.0) } else { 0.0 };
+        let h = if len2 > 0.0 {
+            ((pax * bax + pay * bay) / len2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         let (dx, dy) = (pax - bax * h, pay - bay * h);
         cover((dx * dx + dy * dy).sqrt() - hw)
     }
@@ -235,7 +285,10 @@ fn sample(image: &[[u8; 4]], n: usize, u: f32, v: f32) -> [f32; 4] {
 fn shrink(src: &[u8], n: usize, d: usize) -> Vec<[u8; 4]> {
     let weights: Vec<(usize, Vec<f32>)> = (0..d)
         .map(|i| {
-            let (lo, hi) = (i as f32 * n as f32 / d as f32, (i + 1) as f32 * n as f32 / d as f32);
+            let (lo, hi) = (
+                i as f32 * n as f32 / d as f32,
+                (i + 1) as f32 * n as f32 / d as f32,
+            );
             let start = lo.floor() as usize;
             let end = (hi.ceil() as usize).min(n);
             let w: Vec<f32> = (start..end)
@@ -302,7 +355,21 @@ impl Ctx<'_> {
         let (s, w) = (self.s, self.w);
         let px = |row: usize, col: usize| [col as f32 + 0.5, (y0 + row) as f32 + 0.5];
         match &op.shape {
-            &Shape::RRect { x, y, w: rw, h: rh, r } | &Shape::Ring { x, y, w: rw, h: rh, r, .. } => {
+            &Shape::RRect {
+                x,
+                y,
+                w: rw,
+                h: rh,
+                r,
+            }
+            | &Shape::Ring {
+                x,
+                y,
+                w: rw,
+                h: rh,
+                r,
+                ..
+            } => {
                 let ring = match op.shape {
                     Shape::Ring { width, .. } => Some(width * s),
                     _ => None,
@@ -373,7 +440,15 @@ impl Ctx<'_> {
                     }
                 }
             }
-            &Shape::Ellipse { cx, cy, rx, ry, angle, hw, stops } => {
+            &Shape::Ellipse {
+                cx,
+                cy,
+                rx,
+                ry,
+                angle,
+                hw,
+                stops,
+            } => {
                 let (c, rxd, ryd, hwd) = ([cx * s, cy * s], rx * s, ry * s, hw * s);
                 let (sin, cos) = angle.sin_cos();
                 let pad = hwd + 1.0;
@@ -386,7 +461,10 @@ impl Ctx<'_> {
                         .then(|| ellipse_span(yy, rxd - pad, ryd - pad, cos, sin))
                         .flatten();
                     let spans = match inner {
-                        Some((ia, ib)) => [self.cols(c[0] + a, c[0] + ia), self.cols(c[0] + ib, c[0] + b)],
+                        Some((ia, ib)) => [
+                            self.cols(c[0] + a, c[0] + ia),
+                            self.cols(c[0] + ib, c[0] + b),
+                        ],
                         None => [self.cols(c[0] + a, c[0] + b), 0..0],
                     };
                     for col in spans.into_iter().flatten() {
@@ -403,7 +481,13 @@ impl Ctx<'_> {
                     }
                 }
             }
-            &Shape::Disc { cx, cy, spin, clean, raw } => {
+            &Shape::Disc {
+                cx,
+                cy,
+                spin,
+                clean,
+                raw,
+            } => {
                 let c = [cx * s, cy * s];
                 let rad = DISC / 2.0 * s;
                 let n = self.disc_size;
@@ -436,7 +520,11 @@ impl Ctx<'_> {
                     }
                 }
             }
-            Shape::Glyphs { face, glyphs, shear } => {
+            Shape::Glyphs {
+                face,
+                glyphs,
+                shear,
+            } => {
                 let atlas = self.fonts.atlas(*face);
                 let alpha = |x: i64, y: u32, g: &Glyph| -> f32 {
                     if x < 0 || x >= i64::from(g.w) {
@@ -451,13 +539,15 @@ impl Ctx<'_> {
                         let gy = ((y0 + row) as i32 - g.y) as u32;
                         // Synthetic italic: rows above the baseline move right by a quarter of
                         // their height, as the browser's oblique does.
-                        let shift = shear.map_or(0.0, |base| (base as f32 - ((y0 + row) as f32 + 0.5)) * 0.25);
+                        let shift = shear
+                            .map_or(0.0, |base| (base as f32 - ((y0 + row) as f32 + 0.5)) * 0.25);
                         let left = g.x as f32 + shift.floor();
                         for col in self.cols(left, left + g.w as f32 + 1.0) {
                             let sx = col as f32 - g.x as f32 - shift;
                             let i = sx.floor();
                             let f = sx - i;
-                            let a = alpha(i as i64, gy, g) * (1.0 - f) + alpha(i as i64 + 1, gy, g) * f;
+                            let a =
+                                alpha(i as i64, gy, g) * (1.0 - f) + alpha(i as i64 + 1, gy, g) * f;
                             if a > 0.0 {
                                 blend(&mut canvas[row * w + col], op.color, a * op.alpha);
                             }
@@ -484,7 +574,12 @@ impl Ctx<'_> {
                 }
                 let p = canvas[row * self.w + col];
                 let q = |v: f32| (v * m * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
-                out[(row * self.w + col) * 4..][..4].copy_from_slice(&[q(p[2]), q(p[1]), q(p[0]), q(1.0)]);
+                out[(row * self.w + col) * 4..][..4].copy_from_slice(&[
+                    q(p[2]),
+                    q(p[1]),
+                    q(p[0]),
+                    q(1.0),
+                ]);
             }
         }
     }
@@ -506,7 +601,10 @@ mod tests {
         assert_eq!(cover(-3.0), 1.0);
         assert_eq!(cover(3.0), 0.0);
         assert!((seg_cover([5.0, 0.5], [0.0, 0.5], [10.0, 0.5], 1.0, false) - 1.0).abs() < 1e-6);
-        assert_eq!(seg_cover([12.0, 0.5], [0.0, 0.5], [10.0, 0.5], 1.0, true), 0.0);
+        assert_eq!(
+            seg_cover([12.0, 0.5], [0.0, 0.5], [10.0, 0.5], 1.0, true),
+            0.0
+        );
         assert!((gradient(&[(0.0, 0.0), (1.0, 1.0)], 0.25) - 0.25).abs() < 1e-6);
     }
 

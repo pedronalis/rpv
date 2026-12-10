@@ -249,19 +249,21 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
 }
 /// Extensions that next and previous step through: video, then audio-only music files.
 const PLAYABLE: &[&str] = &[
-    "mkv", "mp4", "m4v", "avi", "mov", "webm", "ts", "m2ts", "mpg", "mpeg", "wmv", "flv", "ogv",
-    "mka", "mp3", "flac", "ogg", "oga", "opus", "m4a", "m4b", "aac", "wav", "ape", "wv", "tta",
-    "dsf", "dff", "amr", "awb", "wma", "aif", "aiff", "ac3", "dts", "mp2",
+    "mkv", "mp4", "m4v", "avi", "mov", "webm", "ts", "m2ts", "mts", "mpg", "mpeg", "vob", "wmv",
+    "asf", "flv", "ogv", "mka", "mp3", "flac", "ogg", "oga", "opus", "m4a", "m4b", "aac", "wav",
+    "ape", "wv", "tta", "dsf", "dff", "amr", "awb", "wma", "aif", "aiff", "ac3", "dts", "mp2",
 ];
-/// A media file by its extension; hidden names are not (`._01.mkv` is the Mac's resource
-/// fork beside `01.mkv` on a drive it once wrote).
-fn playable(path: &Path) -> bool {
+/// A media file by its extension alone (no `stat` syscall); hidden names are ignored
+/// (`._01.mkv` is the Mac's resource fork beside `01.mkv` on a drive it once wrote).
+fn playable_name(path: &Path) -> bool {
     path.file_name()
         .is_some_and(|n| !n.as_encoded_bytes().starts_with(b"."))
-        && path.is_file()
         && path
             .extension()
             .is_some_and(|e| PLAYABLE.contains(&e.to_string_lossy().to_ascii_lowercase().as_str()))
+}
+fn playable(path: &Path) -> bool {
+    playable_name(path) && path.is_file()
 }
 fn by_name(paths: &mut [PathBuf]) {
     paths.sort_by(|a, b| {
@@ -271,12 +273,22 @@ fn by_name(paths: &mut [PathBuf]) {
         )
     });
 }
-/// The playable files of `dir`, in episode order.
+/// The playable files of `dir`, in episode order. Uses directory entry `file_type()` (`d_type`)
+/// to avoid issuing a separate `statx` syscall per sibling file on slow/FUSE drives.
 fn playable_in(dir: &Path) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     for entry in fs::read_dir(dir)? {
-        let path = entry?.path();
-        if playable(&path) {
+        let entry = entry?;
+        let path = entry.path();
+        if !playable_name(&path) {
+            continue;
+        }
+        let is_file = match entry.file_type() {
+            Ok(ft) if ft.is_file() => true,
+            Ok(ft) if ft.is_dir() => false,
+            _ => path.is_file(),
+        };
+        if is_file {
             files.push(path);
         }
     }
@@ -310,6 +322,16 @@ pub fn dropped(paths: &[PathBuf]) -> Option<PathBuf> {
             .find_map(|f| playable_in(f).ok()?.into_iter().next())
     })
 }
+/// Like [`dropped`], but also accepts an external subtitle file (`.ass`/`.ssa`/`.srt`/`.vtt`/`.idx`)
+/// so dragging a subtitle onto an active video loads it without closing playback.
+pub fn dropped_any(paths: &[PathBuf]) -> Option<PathBuf> {
+    dropped(paths).or_else(|| {
+        paths
+            .iter()
+            .find(|p| p.is_file() && crate::subtitle::is_subtitle_path(p))
+            .cloned()
+    })
+}
 #[derive(Clone, Debug)]
 pub struct Position {
     pub path: PathBuf,
@@ -318,11 +340,13 @@ pub struct Position {
     pub sub_idx: i32,
 }
 fn read_positions(store: &Path) -> Result<Vec<Position>> {
-    let text = match fs::read_to_string(store) {
-        Ok(t) => t,
+    let bytes = match fs::read(store) {
+        Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
         Err(e) => return Err(e.into()),
     };
+    let text = String::from_utf8_lossy(&bytes);
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     Ok(text
         .lines()
         .filter_map(|line| {
@@ -355,6 +379,11 @@ pub fn recent(store: &Path, n: usize) -> Result<Vec<Position>> {
         .filter(|p| p.path.is_file())
         .take(n)
         .collect())
+}
+/// Fast variant of [`recent`] for interactive startup: reads only `posicoes.tsv` without
+/// calling `stat()` on media drives that may be sleeping or under heavy I/O.
+pub fn recent_unchecked(store: &Path, n: usize) -> Result<Vec<Position>> {
+    Ok(read_positions(store)?.into_iter().rev().take(n).collect())
 }
 pub fn save_position(store: &Path, position: &Position, duration: Option<f64>) -> Result<()> {
     let path = position
@@ -406,15 +435,22 @@ pub fn save_position(store: &Path, position: &Position, duration: Option<f64>) -
             )?;
         }
         file.sync_all()?;
-        fs::rename(&temp, store)?;
-        #[cfg(unix)]
-        std::fs::File::open(parent)?.sync_all()?;
+        drop(file);
+        crate::settings::atomic_rename(&temp, store)?;
         Ok(())
     })();
     if result.is_err() {
         let _ = fs::remove_file(temp);
+        return result;
     }
-    result
+    #[cfg(unix)]
+    if let Err(e) = std::fs::File::open(parent).and_then(|d| d.sync_all()) {
+        eprintln!(
+            "rpv: {}: salvo sem confirmar a pasta no disco: {e}",
+            store.display()
+        );
+    }
+    Ok(())
 }
 /// Size of the last frame kept of each recent file, for the start screen's cards.
 pub const PICTURE: (u32, u32) = (384, 216);
@@ -423,13 +459,25 @@ pub const PICTURE: (u32, u32) = (384, 216);
 pub fn picture_path(video: &Path) -> PathBuf {
     #[cfg(windows)]
     let base = std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .filter(|v| !v.is_empty())
+                .map(|p| PathBuf::from(p).join(r"AppData\Local"))
+        })
         .unwrap_or_else(std::env::temp_dir);
     #[cfg(not(windows))]
     let base = std::env::var_os("XDG_CACHE_HOME")
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache")
+            PathBuf::from(
+                std::env::var_os("HOME")
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or_default(),
+            )
+            .join(".cache")
         });
     // FNV-1a: the same name for the same path in every build.
     let digest = video
@@ -501,13 +549,23 @@ pub fn save_picture(video: &Path, rgb: &[u8]) -> Result<()> {
         .parent()
         .ok_or_else(|| Error::Invalid("no cache directory".into()))?;
     fs::create_dir_all(parent)?;
-    let temp = path.with_extension(format!("{}.tmp", std::process::id()));
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let temp = path.with_extension(format!(
+        "{}-{}.tmp",
+        std::process::id(),
+        COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
     let result = (|| -> Result<()> {
-        let mut file = fs::File::create(&temp)?;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
         file.write_all(&w.to_le_bytes())?;
         file.write_all(&h.to_le_bytes())?;
         file.write_all(rgb)?;
-        fs::rename(&temp, &path)?;
+        file.sync_all()?;
+        drop(file);
+        crate::settings::atomic_rename(&temp, &path)?;
         Ok(())
     })();
     if result.is_err() {
@@ -529,18 +587,47 @@ pub fn load_picture(video: &Path) -> Option<(u32, u32, Vec<u8>)> {
 pub fn state_path() -> PathBuf {
     #[cfg(windows)]
     let base = std::env::var_os("LOCALAPPDATA")
-        .or_else(|| std::env::var_os("APPDATA"))
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("APPDATA").filter(|v| !v.is_empty()))
         .map(PathBuf::from)
         .or_else(|| {
             std::env::var_os("USERPROFILE")
+                .filter(|v| !v.is_empty())
                 .map(|profile| PathBuf::from(profile).join(r"AppData\Local"))
         })
         .unwrap_or_else(std::env::temp_dir);
     #[cfg(not(windows))]
     let base = std::env::var_os("XDG_STATE_HOME")
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/state")
+            PathBuf::from(
+                std::env::var_os("HOME")
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or_default(),
+            )
+            .join(".local/state")
         });
     base.join("rpv/posicoes.tsv")
+}
+
+#[cfg(test)]
+mod playable_tests {
+    use super::*;
+
+    #[test]
+    fn playable_includes_asf_mts_and_vob() {
+        let dir = std::env::temp_dir().join(format!("rpv-playable-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        for name in ["ep01.asf", "ep02.MTS", "ep03.vob", "notes.txt"] {
+            fs::write(dir.join(name), b"").unwrap();
+        }
+        let found = playable_in(&dir).unwrap();
+        let names: Vec<String> = found
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["ep01.asf", "ep02.MTS", "ep03.vob"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

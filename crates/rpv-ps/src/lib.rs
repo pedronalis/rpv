@@ -614,7 +614,7 @@ impl PsDemuxer {
                 if (0xb0..=0xbf).contains(&id) {
                     self.pos += 1;
                     left -= 1;
-                } else if (0xa0..=0xaf).contains(&id) {
+                } else if (0xa0..=0xaf).contains(&id) && left >= 3 {
                     let b = self.reader.read(self.pos, 3)?.to_vec();
                     pcm_dvd = b[2] == 0x80;
                     if pcm_dvd {
@@ -721,6 +721,9 @@ impl PsDemuxer {
             }
             consumed += header_len;
             if flags & 0x80 != 0 {
+                if header_len < 5 {
+                    return Ok(None);
+                }
                 let data = self.reader.read(self.pos, 5)?.to_vec();
                 self.pos += 5;
                 header_len -= 5;
@@ -728,6 +731,9 @@ impl PsDemuxer {
                 pts = Some(value);
                 dts = Some(value);
                 if flags & 0x40 != 0 {
+                    if header_len < 5 {
+                        return Ok(None);
+                    }
                     let data = self.reader.read(self.pos, 5)?.to_vec();
                     self.pos += 5;
                     header_len -= 5;
@@ -739,6 +745,9 @@ impl PsDemuxer {
                 ext &= 0xc0;
             }
             if ext & 0x01 != 0 {
+                if header_len < 1 {
+                    return Ok(None);
+                }
                 let pes_ext = self.byte(self.pos)?;
                 self.pos += 1;
                 header_len -= 1;
@@ -753,10 +762,16 @@ impl PsDemuxer {
                 self.pos += skip as u64;
                 header_len -= skip;
                 if pes_ext & 0x01 != 0 {
+                    if header_len < 1 {
+                        return Ok(None);
+                    }
                     let ext2 = self.byte(self.pos)?;
                     self.pos += 1;
                     header_len -= 1;
                     if ext2 & 0x7f != 0 {
+                        if header_len < 1 {
+                            return Ok(None);
+                        }
                         let id_ext = self.byte(self.pos)?;
                         self.pos += 1;
                         header_len -= 1;
@@ -778,6 +793,9 @@ impl PsDemuxer {
         let mut raw_ac3 = false;
         let mut id = code;
         if code == 0x1bd {
+            if left < 1 {
+                return Ok(None);
+            }
             let sub_at = self.pos;
             let sub = self.byte(sub_at)?;
             if sub == 0x0b && sub_at + 1 < self.reader.len() && self.byte(sub_at + 1)? == 0x77 {
@@ -804,8 +822,10 @@ impl PsDemuxer {
     fn keyframe_before(&mut self, position: u64) -> Option<u64> {
         let start = position.saturating_sub(2 << 20);
         let data = self.reader.vec(start, (position - start) as usize).ok()?;
-        let mut at = 0;
-        while at + 6 <= data.len() {
+        if data.len() < 6 {
+            return None;
+        }
+        for at in (0..=data.len() - 6).rev() {
             if data[at] == 0
                 && data[at + 1] == 0
                 && data[at + 2] == 1
@@ -827,7 +847,6 @@ impl PsDemuxer {
                 }
                 return Some(start + at as u64);
             }
-            at += 1;
         }
         None
     }
@@ -907,21 +926,27 @@ fn psm_codec(es_type: u8) -> Option<(StreamKind, Codec)> {
 }
 
 fn parse_psm(data: &[u8], es_types: &mut [u8; 256]) {
+    // `data` starts after `program_stream_map_length`: 2 header bytes, 2-byte ps_info_length,
+    // ps_info, 2-byte es_map_length, es_map, 4-byte CRC32.
     if data.len() < 10 {
         return;
     }
-    let psm_length = i32::from(u16::from_be_bytes([data[0], data[1]]));
-    let ps_info_length = i32::from(u16::from_be_bytes([data[4], data[5]]));
-    let es_map_length = psm_length - ps_info_length - 10;
-    let mut at = 8 + ps_info_length.max(0) as usize;
-    let mut left = es_map_length;
-    while left >= 4 && at + 4 <= data.len() {
+    let ps_info_length = usize::from(u16::from_be_bytes([data[2], data[3]]));
+    let es_len_at = 4 + ps_info_length;
+    if es_len_at + 2 > data.len() {
+        return;
+    }
+    let es_map_length = usize::from(u16::from_be_bytes([data[es_len_at], data[es_len_at + 1]]));
+    let mut at = es_len_at + 2;
+    let end = at
+        .saturating_add(es_map_length)
+        .min(data.len().saturating_sub(4));
+    while at + 4 <= end {
         let kind = data[at];
         let id = data[at + 1];
         let info = usize::from(u16::from_be_bytes([data[at + 2], data[at + 3]]));
         es_types[id as usize] = kind;
-        at += 4 + info;
-        left -= 4 + info as i32;
+        at = at.saturating_add(4).saturating_add(info);
     }
 }
 
@@ -1100,6 +1125,13 @@ impl Demuxer for PsDemuxer {
         self.queue.clear();
         for track in &mut self.tracks {
             track.parser = new_parser(track.kind, &track.codec);
+            if track.timing.is_some() {
+                track.timing = Some(Timing::default());
+            }
+            track.audio_cur = None;
+            track.audio_last_ts = None;
+            track.audio_bytes = 0;
+            track.audio_bytes_per_tick = None;
         }
         self.eof = false;
         self.pos = 0;

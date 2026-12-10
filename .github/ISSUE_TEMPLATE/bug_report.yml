@@ -12,7 +12,7 @@ body:
     attributes:
       label: rpv version / release
       description: Shown in Settings -> Playback -> Version (or the installer/AppImage filename).
-      placeholder: v2026.12.3
+      placeholder: v2026.12.5
     validations:
       required: true
   - type: dropdown
@@ -20,9 +20,13 @@ body:
     attributes:
       label: Operating system
       options:
-        - Windows 11
-        - Windows 10
+        - Windows 11 (rpv-setup.exe)
+        - Windows 11 (Winget)
+        - Windows 10 (rpv-setup.exe)
+        - Windows 10 (Winget)
+        - Windows (portable .zip)
         - Linux (AppImage)
+        - Linux (AUR rpv-bin)
         - Linux (built from source)
     validations:
       required: true
@@ -50,5 +54,5 @@ body:
     id: logs
     attributes:
       label: Info overlay (`I`) or terminal log
-      description: Paste any status message from the Info overlay or stderr output.
+      description: Paste any status message from the Info overlay, stderr output, or %TEMP%\rpv-setup.log for Windows installer issues.
       render: text

@@ -1,7 +1,6 @@
 //! The GPU executor: one set of compute dispatches per op, everything created in `Plan::new`.
 use crate::{
-    Activation, Error, Model, NN_BUDGET, Op, Operand, Result,
-    coop_spv,
+    Activation, Error, Model, NN_BUDGET, Op, Operand, Result, coop_spv,
     int8::Forms,
     inv, pack,
     plan::tensor_bytes,
@@ -9,7 +8,11 @@ use crate::{
 };
 use ash::vk::{self, TaggedStructure as _};
 use rpv_image_vk::production::DeviceOwner;
-use std::{ops::Range, sync::Arc};
+use std::{
+    collections::HashMap,
+    ops::Range,
+    sync::{Arc, Mutex},
+};
 
 /// Arithmetic of the convolutions: float32, or the int8 simulation of `lab/nn/FORMAT.md` (a model without an
 /// `int8` header key has no int8 form).
@@ -82,15 +85,164 @@ fn is_conv(pipeline: usize) -> bool {
     pipeline == CONV || pipeline >= SHADERS.len()
 }
 
-/// A model bound to a device for one input size. Owns every buffer, pipeline and descriptor set.
+/// Shared compute pipeline bank across plans on the same device (e.g. RIFE's head + 5 blocks).
+/// Owns one descriptor set layout, one pipeline layout, and every compiled pipeline keyed by
+/// shader identity so repeated base/variant shaders compile at most once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum PipelineId {
+    Base(usize),
+    Variant(Key, bool),
+}
+
+pub(crate) struct PipelineBank {
+    owner: Arc<dyn DeviceOwner>,
+    set_layout: vk::DescriptorSetLayout,
+    layout: vk::PipelineLayout,
+    pipelines: Mutex<HashMap<PipelineId, vk::Pipeline>>,
+}
+
+impl PipelineBank {
+    pub(crate) fn new(owner: Arc<dyn DeviceOwner>) -> Result<Self> {
+        let d = owner.device();
+        let bindings: Vec<_> = (0..BINDINGS)
+            .map(|i| {
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(i)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::COMPUTE)
+            })
+            .collect();
+        let mut bank = Self {
+            owner: owner.clone(),
+            set_layout: vk::DescriptorSetLayout::null(),
+            layout: vk::PipelineLayout::null(),
+            pipelines: Mutex::new(HashMap::new()),
+        };
+        unsafe {
+            bank.set_layout = d.create_descriptor_set_layout(
+                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
+                None,
+            )?;
+            bank.layout = d.create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default()
+                    .set_layouts(&[bank.set_layout])
+                    .push_constant_ranges(&[vk::PushConstantRange::default()
+                        .stage_flags(vk::ShaderStageFlags::COMPUTE)
+                        .size(PUSH_WORDS as u32 * 4)]),
+                None,
+            )?;
+        }
+        Ok(bank)
+    }
+
+    fn get_or_create(&self, id: PipelineId) -> Result<vk::Pipeline> {
+        {
+            let map = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(&p) = map.get(&id) {
+                return Ok(p);
+            }
+        }
+        let d = self.owner.device();
+        let need_sg32 = self.owner.coop_matrix_needs_subgroup_size_control();
+        let (words, req_sg32, dispatch_base): (Vec<u32>, bool, bool) = match id {
+            PipelineId::Base(idx) => (crate::decode_spv(SHADERS[idx])?, false, idx == CONV),
+            PipelineId::Variant(k, true) => (coop_spv::emit_conv(k), need_sg32, true),
+            PipelineId::Variant(k, false) => {
+                let bytes = VARIANTS
+                    .iter()
+                    .find(|(v, _)| *v == k)
+                    .expect("a used key has a variant")
+                    .1;
+                (crate::decode_spv(bytes)?, false, true)
+            }
+        };
+        let pipeline = unsafe {
+            let module =
+                d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)?;
+            let mut sg32_info = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
+                .required_subgroup_size(32);
+            let mut stage = vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::COMPUTE)
+                .module(module)
+                .name(c"main");
+            if req_sg32 {
+                stage = stage.push(&mut sg32_info);
+            }
+            let cache_guard = self
+                .owner
+                .pipeline_cache()
+                .map(|c| c.read().unwrap_or_else(|e| e.into_inner()));
+            let cache = cache_guard
+                .as_deref()
+                .copied()
+                .unwrap_or(vk::PipelineCache::null());
+            let made = d.create_compute_pipelines(
+                cache,
+                &[vk::ComputePipelineCreateInfo::default()
+                    // The convolutions run in row bands by `vkCmdDispatchBase`.
+                    .flags(if dispatch_base {
+                        vk::PipelineCreateFlags::DISPATCH_BASE
+                    } else {
+                        vk::PipelineCreateFlags::empty()
+                    })
+                    .layout(self.layout)
+                    .stage(stage)],
+                None,
+            );
+            drop(cache_guard);
+            d.destroy_shader_module(module, None);
+            match made {
+                Ok(v) => v[0],
+                Err((partial, e)) => {
+                    for p in partial {
+                        d.destroy_pipeline(p, None);
+                    }
+                    return Err(e.into());
+                }
+            }
+        };
+        let mut map = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&existing) = map.get(&id) {
+            unsafe { d.destroy_pipeline(pipeline, None) };
+            return Ok(existing);
+        }
+        map.insert(id, pipeline);
+        Ok(pipeline)
+    }
+
+    pub(crate) fn compiled_count(&self) -> usize {
+        self.pipelines
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+}
+
+impl Drop for PipelineBank {
+    fn drop(&mut self) {
+        let d = self.owner.device();
+        let pipelines = self.pipelines.get_mut().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            for (_, p) in pipelines.drain() {
+                d.destroy_pipeline(p, None);
+            }
+            d.destroy_pipeline_layout(self.layout, None);
+            d.destroy_descriptor_set_layout(self.set_layout, None);
+        }
+    }
+}
+
+/// A model bound to a device for one input size. Owns every buffer and descriptor set, and retains
+/// a shared [`PipelineBank`] for its layouts and compute pipelines.
 /// The caller keeps the device alive and idle (no submitted work using the plan) until the plan is dropped.
 pub struct Plan {
     owner: Arc<dyn DeviceOwner>,
+    bank: Arc<PipelineBank>,
     /// Activation buffers, then the weights.
     buffers: Vec<(vk::Buffer, vk::DeviceMemory)>,
+    /// Non-owning copies of handles kept alive by `bank`; unused base slots are `VK_NULL_HANDLE`.
     pipelines: Vec<vk::Pipeline>,
-    set_layout: vk::DescriptorSetLayout,
-    layout: vk::PipelineLayout,
     pool: vk::DescriptorPool,
     steps: Vec<Vec<Dispatch>>,
     input: (vk::Buffer, u64),
@@ -135,6 +287,47 @@ pub(crate) fn create_buffer(d: &ash::Device, size: u64) -> Result<vk::Buffer> {
             None,
         )?
     })
+}
+
+/// Allocates memory for a read-only GPU buffer (`weights` or RIFE `PRM`) and fills it with
+/// `bytes`. Prefers pure `DEVICE_LOCAL` uploaded via a temporary staging buffer when the owner
+/// exposes a transfer queue, avoiding PCIe/BAR spillover on GPUs without ReBAR.
+pub(crate) fn upload_initial(
+    owner: &dyn DeviceOwner,
+    buffer: vk::Buffer,
+    bytes: &[u8],
+) -> Result<vk::DeviceMemory> {
+    let d = owner.device();
+    if let Some((queue, family)) = owner.transfer_queue() {
+        let local = [
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            vk::MemoryPropertyFlags::empty(),
+        ];
+        let memory = allocate_for(owner, buffer, &local)?;
+        if !bytes.is_empty()
+            && let Err(e) = upload(owner, queue, family, buffer, bytes)
+        {
+            unsafe { d.free_memory(memory, None) };
+            return Err(e);
+        }
+        return Ok(memory);
+    }
+    let memory = allocate_for(owner, buffer, &host_flags())?;
+    if !bytes.is_empty() {
+        unsafe {
+            let size = d.get_buffer_memory_requirements(buffer).size;
+            let ptr = match d.map_memory(memory, 0, size, vk::MemoryMapFlags::empty()) {
+                Ok(p) => p.cast::<u8>(),
+                Err(e) => {
+                    d.free_memory(memory, None);
+                    return Err(e.into());
+                }
+            };
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+            d.unmap_memory(memory);
+        }
+    }
+    Ok(memory)
 }
 
 /// Memory for `buffer` from the first preferred type; mapped contents are not touched.
@@ -195,6 +388,7 @@ fn no_coop() -> bool {
 }
 
 /// The dispatches of every op, with their buffers still as indices.
+#[allow(clippy::too_many_arguments)]
 fn build_steps(
     model: &Model,
     layout: &crate::plan::Layout,
@@ -271,7 +465,8 @@ fn build_steps(
             let dummy = |b: usize, used: bool| if used { b } else { src };
             // Float sources: both of an attention tail, the first of a float residual tail.
             let extra = |at: usize| {
-                let used = tail.epi == Epi::Attn || (matches!(tail.epi, Epi::ResF | Epi::Add) && at == 0);
+                let used =
+                    tail.epi == Epi::Attn || (matches!(tail.epi, Epi::ResF | Epi::Add) && at == 0);
                 dummy(if used { buf(tail.sources[at]) } else { 0 }, used)
             };
             steps.push(vec![Dispatch {
@@ -429,30 +624,30 @@ fn build_steps(
                     let b = [buf(y), buf(h), buf(y), buf(y)];
                     vec![one(BUNDLE, b, &[iw, ow, oh, oq, oc, 1, scale.to_bits()])]
                 } else {
-                match n.inputs[1] {
-                    Operand::Value(b) => vec![one(
-                        ELEMENTWISE,
-                        [a_buf, buf(b), a_buf, a_buf],
-                        &[iw, ow, oh, oq, oc, if add { 2 } else { 3 }, 0, 0],
-                    )],
-                    Operand::Const(c) => {
-                        let scalar = u32::from(model.consts[c].shape == [1]);
-                        vec![one(
+                    match n.inputs[1] {
+                        Operand::Value(b) => vec![one(
                             ELEMENTWISE,
-                            same,
-                            &[
-                                iw,
-                                ow,
-                                oh,
-                                oq,
-                                oc,
-                                if add { 4 } else { 5 },
-                                scalar,
-                                offsets[i][0],
-                            ],
-                        )]
+                            [a_buf, buf(b), a_buf, a_buf],
+                            &[iw, ow, oh, oq, oc, if add { 2 } else { 3 }, 0, 0],
+                        )],
+                        Operand::Const(c) => {
+                            let scalar = u32::from(model.consts[c].shape == [1]);
+                            vec![one(
+                                ELEMENTWISE,
+                                same,
+                                &[
+                                    iw,
+                                    ow,
+                                    oh,
+                                    oq,
+                                    oc,
+                                    if add { 4 } else { 5 },
+                                    scalar,
+                                    offsets[i][0],
+                                ],
+                            )]
+                        }
                     }
-                }
                 }
             }
             Op::Concat => {
@@ -512,6 +707,18 @@ impl Plan {
         precision: Precision,
         budget: u64,
     ) -> Result<Plan> {
+        let bank = Arc::new(PipelineBank::new(owner.clone())?);
+        Self::new_with_bank(owner, model, input, precision, budget, bank)
+    }
+
+    pub(crate) fn new_with_bank(
+        owner: Arc<dyn DeviceOwner>,
+        model: &Model,
+        input: [u32; 2],
+        precision: Precision,
+        budget: u64,
+        bank: Arc<PipelineBank>,
+    ) -> Result<Plan> {
         let int8 = precision == Precision::Int8;
         if int8 && !model.has_int8 {
             return Err(inv("the model has no int8 form"));
@@ -547,21 +754,13 @@ impl Plan {
             }
         }
         let mut steps = build_steps(
-            model,
-            &layout,
-            &offsets,
-            &in_scales,
-            &forms,
-            &coop_conv,
-            &used,
-            weights,
+            model, &layout, &offsets, &in_scales, &forms, &coop_conv, &used, weights,
         );
         let mut plan = Plan {
             owner: owner.clone(),
+            bank,
             buffers: Vec::new(),
             pipelines: Vec::new(),
-            set_layout: vk::DescriptorSetLayout::null(),
-            layout: vk::PipelineLayout::null(),
             pool: vk::DescriptorPool::null(),
             steps: Vec::new(),
             input: (vk::Buffer::null(), 0),
@@ -601,26 +800,19 @@ impl Plan {
                 budget,
             });
         }
-        let host = host_flags();
+        let local = [
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            vk::MemoryPropertyFlags::empty(),
+        ];
         for i in 0..plan.buffers.len() {
-            let prefs: &[vk::MemoryPropertyFlags] = if i == weights {
-                &host
+            if i == weights {
+                let blob_bytes = unsafe {
+                    std::slice::from_raw_parts(blob.as_ptr().cast::<u8>(), blob.len() * 4)
+                };
+                plan.buffers[i].1 = upload_initial(&*owner, plan.buffers[i].0, blob_bytes)?;
             } else {
-                &[
-                    vk::MemoryPropertyFlags::DEVICE_LOCAL,
-                    vk::MemoryPropertyFlags::empty(),
-                ]
-            };
-            plan.buffers[i].1 = allocate_for(&*owner, plan.buffers[i].0, prefs)?;
-        }
-        unsafe {
-            let (buffer, memory) = plan.buffers[weights];
-            let size = d.get_buffer_memory_requirements(buffer).size;
-            let ptr = d
-                .map_memory(memory, 0, size, vk::MemoryMapFlags::empty())?
-                .cast::<u32>();
-            std::ptr::copy_nonoverlapping(blob.as_ptr(), ptr, blob.len());
-            d.unmap_memory(memory);
+                plan.buffers[i].1 = allocate_for(&*owner, plan.buffers[i].0, &local)?;
+            }
         }
         plan.input = if plan.input_packed {
             let [c, h, w] = layout.shapes[0];
@@ -639,7 +831,8 @@ impl Plan {
             tensor_bytes(layout.output_shape)?,
         );
 
-        // Pipelines.
+        // Pipelines: compile only base shaders actually referenced by `steps`, reusing any
+        // already compiled in `plan.bank`.
         let max = limits.max_compute_work_group_count;
         if steps
             .iter()
@@ -648,87 +841,26 @@ impl Plan {
         {
             return Err(inv("a dispatch exceeds the device's workgroup count limit"));
         }
-        let bindings: Vec<_> = (0..BINDINGS)
-            .map(|i| {
-                vk::DescriptorSetLayoutBinding::default()
-                    .binding(i)
-                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                    .descriptor_count(1)
-                    .stage_flags(vk::ShaderStageFlags::COMPUTE)
-            })
-            .collect();
-        unsafe {
-            plan.set_layout = d.create_descriptor_set_layout(
-                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
-                None,
-            )?;
-            plan.layout = d.create_pipeline_layout(
-                &vk::PipelineLayoutCreateInfo::default()
-                    .set_layouts(&[plan.set_layout])
-                    .push_constant_ranges(&[vk::PushConstantRange::default()
-                        .stage_flags(vk::ShaderStageFlags::COMPUTE)
-                        .size(PUSH_WORDS as u32 * 4)]),
-                None,
-            )?;
-            let need_sg32 = owner.coop_matrix_needs_subgroup_size_control();
-            let pipelines_src = SHADERS
-                .iter()
-                .map(|bytes| (None::<Vec<u32>>, Some(*bytes), false))
-                .chain(used.iter().map(|k| {
-                    if use_coop && coop_spv::eligible(*k) {
-                        (Some(coop_spv::emit_conv(*k)), None, need_sg32)
-                    } else {
-                        let bytes = VARIANTS
-                            .iter()
-                            .find(|(v, _)| v == k)
-                            .expect("a used key has a variant")
-                            .1;
-                        (None, Some(bytes), false)
-                    }
-                }));
-            for (owned_words, static_bytes, req_sg32) in pipelines_src {
-                let words_vec: Vec<u32>;
-                let words: &[u32] = match (owned_words, static_bytes) {
-                    (Some(w), _) => {
-                        words_vec = w;
-                        &words_vec
-                    }
-                    (None, Some(code)) => {
-                        words_vec = crate::decode_spv(code)?;
-                        &words_vec
-                    }
-                    (None, None) => unreachable!(),
-                };
-                let module = d.create_shader_module(
-                    &vk::ShaderModuleCreateInfo::default().code(words),
-                    None,
-                )?;
-                let mut sg32_info = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
-                    .required_subgroup_size(32);
-                let mut stage = vk::PipelineShaderStageCreateInfo::default()
-                    .stage(vk::ShaderStageFlags::COMPUTE)
-                    .module(module)
-                    .name(c"main");
-                if req_sg32 {
-                    stage = stage.push(&mut sg32_info);
-                }
-                let made = d.create_compute_pipelines(
-                    vk::PipelineCache::null(),
-                    &[vk::ComputePipelineCreateInfo::default()
-                        // The convolutions run in row bands by `vkCmdDispatchBase`.
-                        .flags(if is_conv(plan.pipelines.len()) {
-                            vk::PipelineCreateFlags::DISPATCH_BASE
-                        } else {
-                            vk::PipelineCreateFlags::empty()
-                        })
-                        .layout(plan.layout)
-                        .stage(stage)],
-                    None,
-                );
-                d.destroy_shader_module(module, None);
-                plan.pipelines.push(made.map_err(|(_, e)| e)?[0]);
+        let mut base_used = [false; SHADERS.len()];
+        for dispatch in steps.iter().flatten() {
+            if dispatch.pipeline < SHADERS.len() {
+                base_used[dispatch.pipeline] = true;
             }
-
+        }
+        for (idx, &needed) in base_used.iter().enumerate() {
+            if needed {
+                plan.pipelines
+                    .push(plan.bank.get_or_create(PipelineId::Base(idx))?);
+            } else {
+                plan.pipelines.push(vk::Pipeline::null());
+            }
+        }
+        for &k in &used {
+            let coop = use_coop && coop_spv::eligible(k);
+            plan.pipelines
+                .push(plan.bank.get_or_create(PipelineId::Variant(k, coop))?);
+        }
+        unsafe {
             // Descriptor sets, written once.
             let count = steps.iter().map(Vec::len).sum::<usize>() as u32;
             plan.pool = d.create_descriptor_pool(
@@ -742,7 +874,7 @@ impl Plan {
             let sets = d.allocate_descriptor_sets(
                 &vk::DescriptorSetAllocateInfo::default()
                     .descriptor_pool(plan.pool)
-                    .set_layouts(&vec![plan.set_layout; count as usize]),
+                    .set_layouts(&vec![plan.bank.set_layout; count as usize]),
             )?;
             let mut sets = sets.into_iter();
             let mut infos = Vec::new();
@@ -791,6 +923,11 @@ impl Plan {
                 "the device was not created with shaderInt8 and shaderIntegerDotProduct",
             ))
         }
+    }
+
+    /// Number of unique compiled compute pipelines held in this plan's shared bank.
+    pub fn compiled_pipeline_count(&self) -> usize {
+        self.bank.compiled_count()
     }
 
     /// Convolutions of the int8 plan that run the generic loop with quantise-on-read (always 0 in fp32).
@@ -915,14 +1052,14 @@ impl Plan {
                     d.cmd_bind_descriptor_sets(
                         cb,
                         vk::PipelineBindPoint::COMPUTE,
-                        self.layout,
+                        self.bank.layout,
                         0,
                         &[dispatch.set],
                         &[],
                     );
                     d.cmd_push_constants(
                         cb,
-                        self.layout,
+                        self.bank.layout,
                         vk::ShaderStageFlags::COMPUTE,
                         0,
                         &dispatch.push,
@@ -960,12 +1097,7 @@ impl Drop for Plan {
                     d.free_memory(memory, None);
                 }
             }
-            for &p in &self.pipelines {
-                d.destroy_pipeline(p, None);
-            }
             d.destroy_descriptor_pool(self.pool, None);
-            d.destroy_pipeline_layout(self.layout, None);
-            d.destroy_descriptor_set_layout(self.set_layout, None);
         }
     }
 }
@@ -976,9 +1108,13 @@ struct Scratch {
     pool: vk::CommandPool,
     fence: vk::Fence,
     staging: Vec<(vk::Buffer, vk::DeviceMemory)>,
+    in_flight: bool,
 }
 impl Drop for Scratch {
     fn drop(&mut self) {
+        if self.in_flight {
+            return;
+        }
         let d = self.owner.device();
         unsafe {
             for &(b, m) in &self.staging {
@@ -1015,12 +1151,25 @@ pub(crate) fn one_shot(
     queue_family: u32,
     record: &mut dyn FnMut(vk::CommandBuffer) -> Result<()>,
 ) -> Result<()> {
+    one_shot_tracked(owner, queue, queue_family, record).0
+}
+
+fn one_shot_tracked(
+    owner: &dyn DeviceOwner,
+    queue: vk::Queue,
+    queue_family: u32,
+    record: &mut dyn FnMut(vk::CommandBuffer) -> Result<()>,
+) -> (Result<()>, bool) {
     let d = owner.device();
+    let mut in_flight = false;
     unsafe {
-        let pool = d.create_command_pool(
+        let pool = match d.create_command_pool(
             &vk::CommandPoolCreateInfo::default().queue_family_index(queue_family),
             None,
-        )?;
+        ) {
+            Ok(p) => p,
+            Err(e) => return (Err(Error::Vulkan(e)), false),
+        };
         let fence = d.create_fence(&vk::FenceCreateInfo::default(), None);
         let result = (|| -> Result<()> {
             let fence = *fence.as_ref().map_err(|e| Error::Vulkan(*e))?;
@@ -1043,14 +1192,18 @@ pub(crate) fn one_shot(
                 &[vk::SubmitInfo::default().command_buffers(&[cb])],
                 fence,
             )?;
+            in_flight = true;
             d.wait_for_fences(&[fence], true, u64::MAX)?;
+            in_flight = false;
             Ok(())
         })();
-        if let Ok(fence) = fence {
-            d.destroy_fence(fence, None);
+        if !in_flight {
+            if let Ok(fence) = fence {
+                d.destroy_fence(fence, None);
+            }
+            d.destroy_command_pool(pool, None);
         }
-        d.destroy_command_pool(pool, None);
-        result
+        (result, in_flight)
     }
 }
 
@@ -1095,6 +1248,7 @@ fn staged(
 ) -> Result<Vec<u8>> {
     let d = owner.device();
     let stage = create_buffer(d, len)?;
+    let mut in_flight = false;
     let result = allocate_for(owner, stage, &host_flags()).and_then(|memory| {
         let r = (|| unsafe {
             let ptr = d
@@ -1104,15 +1258,20 @@ fn staged(
                 std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
             }
             let region = [vk::BufferCopy::default().size(len)];
-            let copied = one_shot(owner, queue, queue_family, &mut |cb| {
-                let (from, to) = if up.is_some() {
-                    (stage, buffer)
-                } else {
-                    (buffer, stage)
-                };
-                d.cmd_copy_buffer(cb, from, to, &region);
-                Ok(())
-            });
+            let (copied, still_in_flight) =
+                one_shot_tracked(owner, queue, queue_family, &mut |cb| {
+                    let (from, to) = if up.is_some() {
+                        (stage, buffer)
+                    } else {
+                        (buffer, stage)
+                    };
+                    d.cmd_copy_buffer(cb, from, to, &region);
+                    Ok(())
+                });
+            in_flight = still_in_flight;
+            if in_flight {
+                return copied.map(|_| Vec::new());
+            }
             let out = if up.is_none() {
                 std::slice::from_raw_parts(ptr, len as usize).to_vec()
             } else {
@@ -1121,10 +1280,14 @@ fn staged(
             d.unmap_memory(memory);
             copied.map(|_| out)
         })();
-        unsafe { d.free_memory(memory, None) };
+        if !in_flight {
+            unsafe { d.free_memory(memory, None) };
+        }
         r
     });
-    unsafe { d.destroy_buffer(stage, None) };
+    if !in_flight {
+        unsafe { d.destroy_buffer(stage, None) };
+    }
     result
 }
 
@@ -1166,6 +1329,7 @@ impl Plan {
             pool: vk::CommandPool::null(),
             fence: vk::Fence::null(),
             staging: Vec::new(),
+            in_flight: false,
         };
         unsafe {
             scratch.pool = d.create_command_pool(
@@ -1240,8 +1404,10 @@ impl Plan {
                     &[vk::SubmitInfo::default().command_buffers(&[*cb])],
                     fence,
                 )?;
+                scratch.in_flight = true;
             }
             d.wait_for_fences(&[scratch.fence], true, u64::MAX)?;
+            scratch.in_flight = false;
             let ptr = d
                 .map_memory(stage_out.1, 0, self.output.1, vk::MemoryMapFlags::empty())?
                 .cast::<f32>();
@@ -1323,7 +1489,15 @@ impl Plan {
         warmup: usize,
         runs: usize,
     ) -> Result<Vec<f64>> {
-        self.measure_step_batches(queue, queue_family, valid_bits, warmup, runs, self.steps(), || false)
+        self.measure_step_batches(
+            queue,
+            queue_family,
+            valid_bits,
+            warmup,
+            runs,
+            self.steps(),
+            || false,
+        )
     }
 
     /// Measure complete passes through the plan, allowing other work between batches.
@@ -1549,7 +1723,11 @@ impl SampleProbe {
             .sum();
         let sizes = match key.0 {
             0 => [pixels(grid) * 16, 16, pixels(grid) * 16],
-            900.. => [coarse, pixels(grid) * 16 * u64::from(key.0 - 900), pixels(grid) * 16],
+            900.. => [
+                coarse,
+                pixels(grid) * 16 * u64::from(key.0 - 900),
+                pixels(grid) * 16,
+            ],
             _ => [
                 pixels(source) * 64,
                 pixels(grid) * 8,
@@ -1563,7 +1741,11 @@ impl SampleProbe {
         for (i, size) in sizes.into_iter().enumerate() {
             let buffer = create_buffer(d, size)?;
             probe.buffers.push((buffer, vk::DeviceMemory::null()));
-            let prefs: &[vk::MemoryPropertyFlags] = if i == 1 && block { &host_flags() } else { &local };
+            let prefs: &[vk::MemoryPropertyFlags] = if i == 1 && block {
+                &host_flags()
+            } else {
+                &local
+            };
             probe.buffers[i].1 = allocate_for(&*owner, buffer, prefs)?;
         }
         unsafe {
@@ -1605,12 +1787,17 @@ impl SampleProbe {
                 None,
             )?;
             let words = crate::decode_spv(code)?;
-            let module = d.create_shader_module(
-                &vk::ShaderModuleCreateInfo::default().code(&words),
-                None,
-            )?;
+            let module =
+                d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)?;
+            let cache_guard = owner
+                .pipeline_cache()
+                .map(|c| c.read().unwrap_or_else(|e| e.into_inner()));
+            let cache = cache_guard
+                .as_deref()
+                .copied()
+                .unwrap_or(vk::PipelineCache::null());
             let made = d.create_compute_pipelines(
-                vk::PipelineCache::null(),
+                cache,
                 &[vk::ComputePipelineCreateInfo::default()
                     .layout(probe.layout)
                     .stage(
@@ -1621,6 +1808,7 @@ impl SampleProbe {
                     )],
                 None,
             );
+            drop(cache_guard);
             d.destroy_shader_module(module, None);
             probe.pipeline = made.map_err(|(_, e)| e)?[0];
             probe.pool = d.create_descriptor_pool(

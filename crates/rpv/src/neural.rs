@@ -104,7 +104,10 @@ pub const UPSCALE_SD_MAX_LINES: u32 = 576;
 /// always). A candidate refused for the file (memory, slices, late) gives way to the next.
 pub fn upscale_candidates(lines: u32, models: Available) -> Vec<Net> {
     [
-        (models.restore2x_anime_sd && lines <= UPSCALE_SD_MAX_LINES, Net::Restore2xAnimeSd),
+        (
+            models.restore2x_anime_sd && lines <= UPSCALE_SD_MAX_LINES,
+            Net::Restore2xAnimeSd,
+        ),
         (models.restore2x_anime, Net::Restore2xAnime),
         (models.restore1x_anime, Net::Restore1xAnime),
     ]
@@ -174,8 +177,8 @@ pub enum NetOff {
     TooFewDraws,
     /// The picture with the network does not fit the memory budget.
     NoRoom,
-    /// Any other failure: its text.
-    Failed(String),
+    /// Any other failure: its typed UI reason (raw detail logged to `stderr`).
+    Failed(crate::stats::EngineReason),
 }
 
 /// Why [`decide`] chooses no network for `s`; none exactly when it chooses one.
@@ -317,10 +320,10 @@ pub enum FullOff {
     Hdr,
     /// A restoration network runs on this file (image quality wins).
     Restoration,
-    /// The paired plan was refused for this file: its `rife2x off` reason.
-    Refused(String),
+    /// The paired plan was refused for this file: its typed `rife2x off` reason.
+    Refused(crate::stats::EngineReason),
     /// The paired plan cannot be built: no models directory or no RIFE manifest.
-    Missing(String),
+    Missing(crate::stats::EngineReason),
     /// The file's restoration decision is not final yet, or the plan is being built.
     Preparing,
 }
@@ -333,8 +336,8 @@ pub fn full_off(
     hdr: bool,
     applied: Effective,
     beside: Beside,
-    refused: Option<&str>,
-    missing: Option<&str>,
+    refused: Option<crate::stats::EngineReason>,
+    missing: Option<crate::stats::EngineReason>,
 ) -> Option<FullOff> {
     use crate::interp::Mode;
     if setting != Mode::All || applied != Effective::Classic(Mode::Camera) {
@@ -345,9 +348,9 @@ pub fn full_off(
     } else if beside == Beside::Off {
         FullOff::Restoration
     } else if let Some(why) = refused {
-        FullOff::Refused(why.into())
+        FullOff::Refused(why)
     } else if let Some(why) = missing {
-        FullOff::Missing(why.into())
+        FullOff::Missing(why)
     } else {
         FullOff::Preparing
     })
@@ -661,6 +664,42 @@ pub fn say_once(message: String) {
 }
 /// The largest network file read.
 const MODEL_MAX_BYTES: u64 = 64 * 1024 * 1024;
+/// Validated network handle kept in RAM: holds only the verified path, SHA-256, step count and
+/// structural layout digest, never keeping FP32 `Model::consts` resident between builds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ValidatedNet {
+    pub path: PathBuf,
+    pub hash: [u8; 32],
+    steps: usize,
+    plan_layout: [u8; 32],
+}
+impl ValidatedNet {
+    pub fn steps(&self) -> usize {
+        self.steps
+    }
+    pub fn plan_layout(&self) -> [u8; 32] {
+        self.plan_layout
+    }
+    /// Re-reads and verifies the model on demand on the plan worker thread; the caller drops the
+    /// returned `Model` as soon as weights have been uploaded to GPU memory.
+    pub fn load(&self) -> Result<rpv_nn::Model, String> {
+        let name = self
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("model");
+        let size = std::fs::metadata(&self.path)
+            .map_err(|e| format!("{name}: {e}"))?
+            .len();
+        if size > MODEL_MAX_BYTES {
+            return Err(format!(
+                "{name}: {size} bytes is above the {MODEL_MAX_BYTES} cap"
+            ));
+        }
+        let bytes = std::fs::read(&self.path).map_err(|e| format!("{name}: {e}"))?;
+        rpv_nn::Model::parse(&bytes, &self.hash).map_err(|e| format!("{name}: {e}"))
+    }
+}
 /// Reads and checks one network: it must exist, be listed in `table`, match its hash and parse.
 pub fn load_net(dir: &Path, net: Net, table: &str) -> Result<rpv_nn::Model, String> {
     let name = net.file_name();
@@ -678,17 +717,27 @@ pub fn load_net(dir: &Path, net: Net, table: &str) -> Result<rpv_nn::Model, Stri
     let bytes = std::fs::read(&path).map_err(|e| format!("{name}: {e}"))?;
     rpv_nn::Model::parse(&bytes, &hash).map_err(|e| format!("{name}: {e}"))
 }
-/// The networks that loaded. A missing, unlisted or broken one is off and said once.
+/// The networks that passed startup validation without retaining FP32 weights in RAM.
 #[derive(Default)]
 pub struct Models {
-    nets: [Option<Arc<rpv_nn::Model>>; 4],
+    nets: [Option<ValidatedNet>; 4],
 }
 impl Models {
     pub fn load(dir: &Path, table: &str) -> Models {
         let mut models = Models::default();
         for (slot, net) in models.nets.iter_mut().zip(Net::ALL) {
             match load_net(dir, net, table) {
-                Ok(m) => *slot = Some(Arc::new(m)),
+                Ok(m) => {
+                    let hash = listed_hash(table, net.file_name()).unwrap();
+                    let validated = ValidatedNet {
+                        path: dir.join(net.file_name()),
+                        hash,
+                        steps: m.steps(),
+                        plan_layout: m.layout_digest(),
+                    };
+                    // `m` (and its FP32 const tensors) drops immediately after validation.
+                    *slot = Some(validated);
+                }
                 // The larger 2x network is optional: its absence is the usual case, not news.
                 Err(_) if net == Net::Restore2xAnimeSd && !dir.join(net.file_name()).exists() => {}
                 Err(e) => say_once(format!("network off, {e}")),
@@ -696,7 +745,7 @@ impl Models {
         }
         models
     }
-    pub fn get(&self, net: Net) -> Option<&Arc<rpv_nn::Model>> {
+    pub fn get(&self, net: Net) -> Option<&ValidatedNet> {
         self.nets[net as usize].as_ref()
     }
     pub fn available(&self) -> Available {
@@ -793,7 +842,11 @@ mod tests {
     #[test]
     fn the_larger_2x_network_comes_first_up_to_576_lines_and_gives_way_to_the_2x_one() {
         use crate::interp::Mode;
-        let (sd, two, one) = (Net::Restore2xAnimeSd, Net::Restore2xAnime, Net::Restore1xAnime);
+        let (sd, two, one) = (
+            Net::Restore2xAnimeSd,
+            Net::Restore2xAnime,
+            Net::Restore1xAnime,
+        );
         let all = Available {
             restore2x_anime: true,
             restore2x_anime_sd: true,
@@ -805,7 +858,11 @@ mod tests {
             ..all
         };
         assert_eq!(upscale_candidates(480, all), [sd, two, one]);
-        assert_eq!(upscale_candidates(576, all), [sd, two, one], "576 lines is the limit");
+        assert_eq!(
+            upscale_candidates(576, all),
+            [sd, two, one],
+            "576 lines is the limit"
+        );
         assert_eq!(upscale_candidates(577, all), [two, one]);
         assert_eq!(upscale_candidates(720, all), [two, one]);
         // Its file missing or unlisted: the chain of today.
@@ -858,7 +915,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rpv-sd-models-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         // Listed but missing, and present but unlisted: neither loads.
-        let table = format!("{}  {}\n", "00".repeat(32), Net::Restore2xAnimeSd.file_name());
+        let table = format!(
+            "{}  {}\n",
+            "00".repeat(32),
+            Net::Restore2xAnimeSd.file_name()
+        );
         assert!(load_net(&dir, Net::Restore2xAnimeSd, &table).is_err());
         std::fs::write(dir.join(Net::Restore2xAnimeSd.file_name()), b"x").unwrap();
         assert!(
@@ -1408,17 +1469,28 @@ mod tests {
             None
         );
         // Each reason, in the order the scope reads them.
+        use crate::stats::EngineReason;
         let hdr = Scope { hdr: true, ..s };
         assert_eq!(
-            off(&hdr, effective_mode(&hdr), Beside::Off, Some("x"), None),
+            off(
+                &hdr,
+                effective_mode(&hdr),
+                Beside::Off,
+                Some(EngineReason::Failed),
+                None
+            ),
             Some(FullOff::Hdr)
         );
-        let net = "a restoration network runs on this file";
         assert_eq!(
-            off(&s, camera, Beside::Off, Some(net), None),
+            off(
+                &s,
+                camera,
+                Beside::Off,
+                Some(EngineReason::BesideRestoration),
+                None
+            ),
             Some(FullOff::Restoration)
         );
-        let late = "it could not keep up with the frames";
         let refused = Scope {
             paired: PairedPlan::Refused,
             ..s
@@ -1428,15 +1500,20 @@ mod tests {
                 &refused,
                 effective_mode(&refused),
                 Beside::Go,
-                Some(late),
+                Some(EngineReason::CouldNotKeepUp),
                 None
             ),
-            Some(FullOff::Refused(late.into()))
+            Some(FullOff::Refused(EngineReason::CouldNotKeepUp))
         );
-        let missing = "no rife426.json in /x";
         assert_eq!(
-            off(&s, camera, Beside::Go, None, Some(missing)),
-            Some(FullOff::Missing(missing.into()))
+            off(
+                &s,
+                camera,
+                Beside::Go,
+                None,
+                Some(EngineReason::ModelMissing)
+            ),
+            Some(FullOff::Missing(EngineReason::ModelMissing))
         );
         assert_eq!(
             off(&s, camera, Beside::Wait, None, None),
@@ -1973,16 +2050,17 @@ mod effective_tests {
     #[test]
     fn effective_nn_budget_respects_vram_headroom_and_fallback() {
         assert_eq!(effective_nn_budget(None, 0), rpv_nn::NN_BUDGET);
-        assert_eq!(
-            effective_nn_budget(Some(12 << 30), 0),
-            rpv_nn::NN_BUDGET
-        );
+        assert_eq!(effective_nn_budget(Some(12 << 30), 0), rpv_nn::NN_BUDGET);
         assert_eq!(effective_nn_budget(Some(300 << 20), 0), 44 << 20);
         assert_eq!(effective_nn_budget(Some(200 << 20), 0), 0);
         assert!(vram_has_room(None, 0, MIN_NEURAL_PLAN_BYTES));
         assert!(vram_has_room(Some(300 << 20), 0, MIN_NEURAL_PLAN_BYTES));
         assert!(!vram_has_room(Some(200 << 20), 0, MIN_NEURAL_PLAN_BYTES));
-        assert!(vram_has_room(Some(200 << 20), 100 << 20, MIN_NEURAL_PLAN_BYTES));
+        assert!(vram_has_room(
+            Some(200 << 20),
+            100 << 20,
+            MIN_NEURAL_PLAN_BYTES
+        ));
     }
 
     #[test]

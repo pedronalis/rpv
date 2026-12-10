@@ -272,7 +272,7 @@ fn seek_file(with_cues: bool) -> Vec<u8> {
 fn seek_lands_on_a_video_keyframe_with_or_without_cues() {
     let mut demux = MkvDemuxer::from_bytes(seek_file(true)).unwrap();
     assert!(
-        !demux.cues.is_empty() && demux.cues.iter().all(|c| c.1 == 1),
+        !demux.cues.is_empty() && demux.cues.iter().all(|c| c.track == 1),
         "cues come from the SeekHead, video only"
     );
     demux
@@ -700,6 +700,78 @@ fn short_subtitle_replay_does_not_scan_the_rest_of_a_sparse_movie() {
 }
 
 #[test]
+fn subtitle_only_from_jumps_via_cues_without_scanning_earlier_clusters() {
+    let tracks = el(
+        TRACKS,
+        &[
+            track(1, 1, "V_MPEG4/ISO/AVC", &[]),
+            track(2, 17, "S_TEXT/UTF8", &[]),
+        ]
+        .concat(),
+    );
+    let clusters = [
+        cluster(
+            0,
+            &[block(1, 0, 0x80, &[1; 1024]), block(2, 500, 0x80, b"early")],
+        ),
+        cluster(
+            60_000,
+            &[
+                block(1, 0, 0x80, &[2; 1024]),
+                block(2, 5_000, 0x80, b"target"),
+            ],
+        ),
+        cluster(
+            120_000,
+            &[block(1, 0, 0x80, &[3; 1024]), block(2, 0, 0x80, b"late")],
+        ),
+    ];
+    let cue = |time: u64, track: u64, pos: u64| {
+        el(
+            0xbb,
+            &[
+                u(0xb3, time),
+                el(0xb7, &[u(0xf7, track), u(0xf1, pos)].concat()),
+            ]
+            .concat(),
+        )
+    };
+    let seek_head = |at: u64| {
+        el(
+            SEEK_HEAD,
+            &el(
+                0x4dbb,
+                &[el(0x53ab, &id_bytes(CUES)), u(0x53ac, at)].concat(),
+            ),
+        )
+    };
+    let mut at = (seek_head(0).len() + info().len() + tracks.len()) as u64;
+    let mut starts = vec![];
+    for c in &clusters {
+        starts.push(at);
+        at += c.len() as u64;
+    }
+    let cues = el(
+        CUES,
+        &[
+            cue(0, 1, starts[0]),
+            cue(60_000, 1, starts[1]),
+            cue(120_000, 1, starts[2]),
+        ]
+        .concat(),
+    );
+    let bytes = file(&[&[seek_head(at), info(), tracks][..], &clusters, &[cues]].concat());
+    let mut demux = MkvDemuxer::from_bytes(bytes).unwrap();
+    assert!(demux.has_cues());
+    demux
+        .subtitle_only_from(1, Duration::from_secs(60), Duration::from_secs(70))
+        .unwrap();
+    let p = demux.read_packet().unwrap().expect("expected target cue");
+    assert_eq!(p.data, b"target");
+    assert!(demux.read_packet().unwrap().is_none());
+}
+
+#[test]
 fn subtitle_replay_bound_includes_the_tracks_codec_delay() {
     let bytes = file(&[
         info(),
@@ -733,6 +805,73 @@ fn subtitle_scan_can_resume_after_its_temporary_time_limit() {
     demux.subtitle_until(Duration::from_secs(100));
     assert_eq!(demux.read_packet().unwrap().unwrap().data, b"later");
     assert!(demux.read_packet().unwrap().is_none());
+}
+
+#[test]
+fn subtitle_only_until_byte_stops_strictly_before_main_demux_position_and_skips_attachments() {
+    let info = info();
+    let tracks = el(
+        TRACKS,
+        &[
+            track(1, 1, "V_MPEG4/ISO/AVC", &[]),
+            track(2, 17, "S_TEXT/UTF8", &[]),
+        ]
+        .concat(),
+    );
+    let attach = el(
+        ATTACHMENTS,
+        &el(
+            0x61a7,
+            &[
+                el(0x466e, b"font.ttf"),
+                el(0x4660, b"font/ttf"),
+                el(0x465c, &[0xaa; 256]),
+            ]
+            .concat(),
+        ),
+    );
+    let c0 = cluster(0, &[block(1, 0, 0x80, b"v0"), block(2, 0, 0x80, b"sub-0")]);
+    let c1 = cluster(
+        20_000,
+        &[block(1, 0, 0x80, b"v1"), block(2, 0, 0x80, b"sub-20")],
+    );
+    let c2 = cluster(
+        40_000,
+        &[block(1, 0, 0x80, b"v2"), block(2, 0, 0x80, b"sub-40")],
+    );
+    let bytes = file(&[info, tracks, attach, c0, c1, c2]);
+    let path = std::env::temp_dir().join(format!("rpv-mkv-sub-byte-{}.mkv", std::process::id()));
+    std::fs::write(&path, &bytes).unwrap();
+
+    let mut main = MkvDemuxer::open(&path).unwrap();
+    assert_eq!(main.attachments().len(), 1);
+    main.seek(Duration::from_secs(40), SeekMode::Keyframe)
+        .unwrap();
+    let boundary = main.byte_position();
+    assert!(boundary > main.first_cluster_pos());
+
+    let mut sub = MkvDemuxer::open_subtitle_only(&path).unwrap();
+    assert!(
+        sub.attachments().is_empty(),
+        "open_subtitle_only must skip attachment payloads"
+    );
+    sub.subtitle_only_until_byte(1, Duration::ZERO, boundary)
+        .unwrap();
+    let mut pre = vec![];
+    while let Some(pkt) = sub.read_packet().unwrap() {
+        pre.push(pkt.data);
+    }
+    assert_eq!(pre, vec![b"sub-0".to_vec(), b"sub-20".to_vec()]);
+
+    // Main demuxer owns everything from `boundary` onward with no overlap or gap.
+    let mut post = vec![];
+    while let Some(pkt) = main.read_packet().unwrap() {
+        if pkt.stream == 1 {
+            post.push(pkt.data);
+        }
+    }
+    assert_eq!(post, vec![b"sub-40".to_vec()]);
+    let _ = std::fs::remove_file(path);
 }
 
 #[test]
@@ -881,4 +1020,850 @@ fn display_width_and_height_declare_the_picture_shape() {
         (demux.streams()[0].width, demux.streams()[0].height),
         (704, 480)
     );
+}
+
+#[test]
+fn detects_dolby_vision_profile_from_block_addition_mapping() {
+    let mapping = el(
+        0x41e4,
+        &[
+            u(0x41e7, u32::from_be_bytes(*b"dvvC") as u64),
+            el(0x41ed, &[1, 0, 5 << 1, 0x01, 0x00, 0, 0, 0]),
+        ]
+        .concat(),
+    );
+    let bytes = file(&[
+        info(),
+        el(TRACKS, &track(1, 1, "V_MPEGH/ISO/HEVC", &[mapping])),
+        cluster(0, &[block(1, 0, 0x80, b"key0")]),
+    ]);
+    let demux = MkvDemuxer::from_bytes(bytes).unwrap();
+    assert_eq!(demux.dolby_vision_profile(0), Some(5));
+}
+
+/// Minimal valid H.264 High profile `avcC` extradata with `max_num_reorder_frames` signaled
+/// (or High-profile DPB default > 2), so `reorder::depth` reports a non-zero reorder depth.
+fn avcc_high_reordered() -> Vec<u8> {
+    // High profile (100), level 3.1 (31), no VUI -> reorder::depth derives DPB default = 16.
+    // SPS RBSP: profile_idc=100, flags=0, level=31, seq_param_set_id=0 (1), chroma=1 (010),
+    // bit_depth_luma=0 (1), bit_depth_chroma=0 (1), qpprime=0, seq_scaling=0,
+    // log2_max_frame_num=0 (1), poc_type=0 (1), log2_max_poc=0 (1),
+    // max_num_ref_frames=2 (011), gaps=0, pic_width_mbs=15 (000010000),
+    // pic_height=15 (000010000), frame_mbs_only=1, direct_8x8=1, crop=0, vui=0.
+    let mut bits: Vec<u8> = Vec::new();
+    let mut push_bits = |val: u32, n: usize| {
+        for i in (0..n).rev() {
+            bits.push(((val >> i) & 1) as u8);
+        }
+    };
+    let push_ue = |bits: &mut Vec<u8>, val: u32| {
+        let code = val + 1;
+        let len = 32 - code.leading_zeros() as usize;
+        for _ in 0..len - 1 {
+            bits.push(0);
+        }
+        for i in (0..len).rev() {
+            bits.push(((code >> i) & 1) as u8);
+        }
+    };
+    push_bits(100, 8); // profile_idc = High
+    push_bits(0, 8); // constraints
+    push_bits(31, 8); // level_idc = 3.1
+    push_ue(&mut bits, 0); // sps_id
+    push_ue(&mut bits, 1); // chroma_format_idc = 4:2:0
+    push_ue(&mut bits, 0); // bit_depth_luma_minus8
+    push_ue(&mut bits, 0); // bit_depth_chroma_minus8
+    bits.push(0); // qpprime_y_zero_transform_bypass
+    bits.push(0); // seq_scaling_matrix_present
+    push_ue(&mut bits, 0); // log2_max_frame_num_minus4
+    push_ue(&mut bits, 0); // pic_order_cnt_type
+    push_ue(&mut bits, 0); // log2_max_pic_order_cnt_lsb_minus4
+    push_ue(&mut bits, 2); // max_num_ref_frames
+    bits.push(0); // gaps_in_frame_num_value_allowed
+    push_ue(&mut bits, 15); // pic_width_in_mbs_minus1
+    push_ue(&mut bits, 15); // pic_height_in_map_units_minus1
+    bits.push(1); // frame_mbs_only_flag
+    bits.push(1); // direct_8x8_inference_flag
+    bits.push(0); // frame_cropping_flag
+    bits.push(0); // vui_parameters_present_flag
+    bits.push(1); // rbsp stop bit
+    while !bits.len().is_multiple_of(8) {
+        bits.push(0);
+    }
+    let mut sps = vec![0x67u8];
+    for chunk in bits.chunks(8) {
+        sps.push(chunk.iter().fold(0u8, |acc, &b| (acc << 1) | b));
+    }
+    let mut avcc = vec![1, 100, 0, 31, 0xff, 0xe1];
+    avcc.extend_from_slice(&(sps.len() as u16).to_be_bytes());
+    avcc.extend_from_slice(&sps);
+    avcc.push(0); // 0 PPS
+    avcc
+}
+
+#[test]
+fn first_ticks_reads_across_b_frames_and_guards_timestamp_overflow() {
+    let avcc = avcc_high_reordered();
+    assert!(reorder::depth(&Codec::H264, &avcc).unwrap_or(0) >= 2);
+    let vtrack = track(
+        1,
+        1,
+        "V_MPEG4/ISO/AVC",
+        &[
+            el(0x63a2, &avcc),
+            el(0xe0, &[u(0xb0, 256), u(0xba, 256)].concat()),
+        ],
+    );
+    // Reordered video starting at 0 ms: coding order I(120), P(240), B(0), B(40).
+    let at_zero = file(&[
+        info(),
+        el(TRACKS, &vtrack),
+        cluster(
+            0,
+            &[
+                block(1, 120, 0x80, b"I"),
+                block(1, 240, 0x00, b"P"),
+                block(1, 0, 0x00, b"B0"),
+                block(1, 40, 0x00, b"B1"),
+            ],
+        ),
+    ]);
+    let demux = MkvDemuxer::from_bytes(at_zero).unwrap();
+    assert_eq!(demux.start_time(), None);
+
+    // Shifted B-frame stream starting at 10_000 ms: coding order I(10120), P(10240), B(10000).
+    let shifted = file(&[
+        info(),
+        el(TRACKS, &vtrack),
+        cluster(
+            10_000,
+            &[
+                block(1, 120, 0x80, b"I"),
+                block(1, 240, 0x00, b"P"),
+                block(1, 0, 0x00, b"B0"),
+                block(1, 40, 0x00, b"B1"),
+            ],
+        ),
+    ]);
+    let demux = MkvDemuxer::from_bytes(shifted).unwrap();
+    assert_eq!(demux.start_time(), Some(Duration::from_millis(10_000)));
+
+    // Extreme cluster timestamp near i64::MAX with positive relative offset must not overflow.
+    let overflow = file(&[
+        info(),
+        el(TRACKS, &vtrack),
+        cluster(i64::MAX as u64, &[block(1, 100, 0x80, b"I")]),
+    ]);
+    let demux = MkvDemuxer::from_bytes(overflow).unwrap();
+    assert_eq!(demux.start_time(), None);
+}
+
+#[test]
+fn duration_is_end_time_measures_last_cluster_with_and_without_cues() {
+    let make_split = |header_duration_ms: f64, with_cues: bool| {
+        let info_el = el(
+            INFO,
+            &[u(0x2ad7b1, 1_000_000), f(0x4489, header_duration_ms)].concat(),
+        );
+        let tracks = el(
+            TRACKS,
+            &track(
+                1,
+                1,
+                "V_MPEG4/ISO/AVC",
+                &[
+                    u(0x23e383, 1_000_000_000), // 1 s default frame duration
+                    el(0xe0, &[u(0xb0, 64), u(0xba, 64)].concat()),
+                ],
+            ),
+        );
+        // Actual media spans [10_000 ms, 40_000 ms) -> length 30_000 ms, end 40_000 ms.
+        let c0 = cluster(10_000, &[block(1, 0, 0x80, b"k0")]);
+        let c1 = cluster(25_000, &[block(1, 0, 0x80, b"k1")]);
+        let c2 = cluster(39_000, &[block(1, 0, 0x80, b"k2")]);
+        if !with_cues {
+            return file(&[info_el, tracks, c0, c1, c2]);
+        }
+        let seek_head = |at: u64| {
+            el(
+                SEEK_HEAD,
+                &el(
+                    0x4dbb,
+                    &[el(0x53ab, &id_bytes(CUES)), u(0x53ac, at)].concat(),
+                ),
+            )
+        };
+        let off0 = (seek_head(0).len() + info_el.len() + tracks.len()) as u64;
+        let off1 = off0 + c0.len() as u64;
+        let cues_off = off1 + c1.len() as u64 + c2.len() as u64;
+        // Last cue at 25_000 ms: notice 30_000 >= 25_000 would fool a cue-only heuristic,
+        // while measuring the last cluster at 39_000 + 1_000 = 40_000 ms separates 30s vs 40s!
+        let cue = |t: u64, pos: u64| {
+            el(
+                0xbb,
+                &[u(0xb3, t), el(0xb7, &[u(0xf7, 1), u(0xf1, pos)].concat())].concat(),
+            )
+        };
+        let cues = el(CUES, &[cue(10_000, off0), cue(25_000, off1)].concat());
+        file(&[seek_head(cues_off), info_el, tracks, c0, c1, c2, cues])
+    };
+
+    for with_cues in [true, false] {
+        // mkvmerge writes length (30 s): must stay 30 s.
+        let len_demux = MkvDemuxer::from_bytes(make_split(30_000.0, with_cues)).unwrap();
+        assert_eq!(len_demux.start_time(), Some(Duration::from_secs(10)));
+        assert_eq!(
+            len_demux.duration(),
+            Some(Duration::from_secs(30)),
+            "with_cues={with_cues} length"
+        );
+        // FFmpeg writes end time (40 s): must become 30 s (40 s - 10 s).
+        let end_demux = MkvDemuxer::from_bytes(make_split(40_000.0, with_cues)).unwrap();
+        assert_eq!(end_demux.start_time(), Some(Duration::from_secs(10)));
+        assert_eq!(
+            end_demux.duration(),
+            Some(Duration::from_secs(30)),
+            "with_cues={with_cues} end"
+        );
+    }
+}
+
+#[test]
+fn opus_seek_pre_roll_enqueues_only_audio_without_backing_up_video_gop() {
+    let tracks = el(
+        TRACKS,
+        &[
+            track(
+                1,
+                1,
+                "V_MPEG4/ISO/AVC",
+                &[el(0xe0, &[u(0xb0, 64), u(0xba, 64)].concat())],
+            ),
+            track(
+                2,
+                2,
+                "A_OPUS",
+                &[
+                    u(0x56bb, 80_000_000), // 80 ms SeekPreRoll
+                    audio(48000.0, &[]),
+                ],
+            ),
+        ]
+        .concat(),
+    );
+    // Opus 20 ms single-frame TOC byte (config 16 -> 10ms? No: config 17 -> 20ms, code 0 -> 1 frame = 0x88).
+    let opus_pkt = |tag: u8| [0x88u8, tag, 0, 0];
+    let c0 = cluster(
+        0,
+        &[
+            block(1, 0, 0x80, b"vid_key_0"),
+            block(2, 0, 0x80, &opus_pkt(0)),
+        ],
+    );
+    let c1 = cluster(
+        4000,
+        &[
+            block(1, 0, 0x00, b"vid_inter_4000"),
+            block(2, 880, 0x80, &opus_pkt(1)), // 4880 ms (before pre-roll)
+            block(2, 900, 0x80, &opus_pkt(2)), // 4900 ms (ends at 4920 -> excluded)
+            block(2, 920, 0x80, &opus_pkt(3)), // 4920 ms (in [4920, 5000))
+            block(2, 940, 0x80, &opus_pkt(4)), // 4940 ms
+            block(2, 960, 0x80, &opus_pkt(5)), // 4960 ms
+            block(2, 980, 0x80, &opus_pkt(6)), // 4980 ms
+            block(1, 960, 0x00, b"vid_inter_4960"),
+        ],
+    );
+    let c2 = cluster(
+        5000,
+        &[
+            block(1, 0, 0x80, b"vid_key_5000"),
+            block(2, 0, 0x80, &opus_pkt(7)),  // 5000 ms
+            block(2, 20, 0x80, &opus_pkt(8)), // 5020 ms
+        ],
+    );
+    let seek_head = |at: u64| {
+        el(
+            SEEK_HEAD,
+            &el(
+                0x4dbb,
+                &[el(0x53ab, &id_bytes(CUES)), u(0x53ac, at)].concat(),
+            ),
+        )
+    };
+    let off0 = (seek_head(0).len() + info().len() + tracks.len()) as u64;
+    let off2 = off0 + c0.len() as u64 + c1.len() as u64;
+    let cues_off = off2 + c2.len() as u64;
+    let cue = |t: u64, pos: u64| {
+        el(
+            0xbb,
+            &[u(0xb3, t), el(0xb7, &[u(0xf7, 1), u(0xf1, pos)].concat())].concat(),
+        )
+    };
+    let cues = el(CUES, &[cue(0, off0), cue(5000, off2)].concat());
+    let bytes = file(&[seek_head(cues_off), info(), tracks, c0, c1, c2, cues]);
+
+    let mut demux = MkvDemuxer::from_bytes(bytes).unwrap();
+    demux
+        .seek(Duration::from_millis(5000), SeekMode::Keyframe)
+        .unwrap();
+    let packets = all(&mut demux);
+    let audio_pts: Vec<i64> = packets
+        .iter()
+        .filter(|p| p.stream == 1)
+        .map(|p| p.pts.unwrap())
+        .collect();
+    assert_eq!(audio_pts, [4920, 4940, 4960, 4980, 5000, 5020]);
+    let video: Vec<(&[u8], Option<i64>, bool)> = packets
+        .iter()
+        .filter(|p| p.stream == 0)
+        .map(|p| (p.data.as_slice(), p.pts, p.keyframe))
+        .collect();
+    assert_eq!(video, [(&b"vid_key_5000"[..], Some(5000), true)]);
+}
+
+#[test]
+fn eac3_lacing_parses_variable_frame_durations_from_syncframe_headers() {
+    let eac3_frame = |fscod: u8, numblkscod: u8| -> [u8; 8] {
+        // Sync 0x0b77, strmtyp=0, sub=0, frmsiz=3 (8 bytes), byte4 = (fscod<<6)|(numblkscod<<4), byte5 = bsid 16 (16<<3 = 0x80)
+        [
+            0x0b,
+            0x77,
+            0x00,
+            0x03,
+            (fscod << 6) | (numblkscod << 4),
+            16 << 3,
+            0x00,
+            0x00,
+        ]
+    };
+    let frames = [
+        eac3_frame(0, 0), // 1 block  = 256 samples  -> 5 ms at 48 kHz
+        eac3_frame(0, 1), // 2 blocks = 512 samples  -> 10 ms
+        eac3_frame(0, 2), // 3 blocks = 768 samples  -> 16 ms
+        eac3_frame(0, 3), // 6 blocks = 1536 samples -> 32 ms
+        eac3_frame(3, 0), // fscod=3 half-rate -> always 6 blocks = 1536 samples -> 32 ms
+    ];
+    let mut payload = vec![(frames.len() - 1) as u8]; // fixed lacing: 5 frames of 8 bytes each
+    for frame in &frames {
+        payload.extend_from_slice(frame);
+    }
+    let bytes = file(&[
+        info(),
+        el(TRACKS, &track(1, 2, "A_EAC3", &[audio(48000.0, &[])])),
+        cluster(0, &[block(1, 0, 0x80 | 0x04, &payload)]),
+    ]);
+    let mut demux = MkvDemuxer::from_bytes(bytes).unwrap();
+    let got: Vec<(Option<i64>, Option<i64>)> = all(&mut demux)
+        .into_iter()
+        .map(|p| (p.pts, p.duration))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (Some(0), Some(5)),
+            (Some(5), Some(10)),
+            (Some(15), Some(16)),
+            (Some(31), Some(32)),
+            (Some(63), Some(32)),
+        ]
+    );
+}
+
+#[test]
+fn seek_uses_cue_relative_position_and_cue_block_number_within_cluster() {
+    let tracks = el(
+        TRACKS,
+        &track(
+            1,
+            1,
+            "V_MPEG4/ISO/AVC",
+            &[el(0xe0, &[u(0xb0, 64), u(0xba, 64)].concat())],
+        ),
+    );
+    let ts_el = u(TIMESTAMP, 0);
+    let b1 = block(1, 0, 0x80, b"k0");
+    let b2 = block(1, 500, 0x00, b"p1");
+    let b3 = block(1, 1000, 0x80, b"k2");
+    let b4 = block(1, 1500, 0x00, b"p3");
+    let b5 = block(1, 2000, 0x80, b"k4");
+    let rel_b3 = (ts_el.len() + b1.len() + b2.len()) as u64;
+    let rel_b5 = rel_b3 + (b3.len() + b4.len()) as u64;
+    let single_cluster = el(CLUSTER, &[ts_el, b1, b2, b3, b4, b5].concat());
+    let seek_head = |at: u64| {
+        el(
+            SEEK_HEAD,
+            &el(
+                0x4dbb,
+                &[el(0x53ab, &id_bytes(CUES)), u(0x53ac, at)].concat(),
+            ),
+        )
+    };
+    let cluster_off = (seek_head(0).len() + info().len() + tracks.len()) as u64;
+    let cues_off = cluster_off + single_cluster.len() as u64;
+
+    // Mode 1: CueRelativePosition jumps directly to block 3 and block 5.
+    let cue_rel = |t: u64, rel: u64| {
+        el(
+            0xbb,
+            &[
+                u(0xb3, t),
+                el(
+                    0xb7,
+                    &[u(0xf7, 1), u(0xf1, cluster_off), u(0xf0, rel)].concat(),
+                ),
+            ]
+            .concat(),
+        )
+    };
+    let cues_rel = el(
+        CUES,
+        &[cue_rel(0, 0), cue_rel(1000, rel_b3), cue_rel(2000, rel_b5)].concat(),
+    );
+    let mut demux = MkvDemuxer::from_bytes(file(&[
+        seek_head(cues_off),
+        info(),
+        tracks.clone(),
+        single_cluster.clone(),
+        cues_rel,
+    ]))
+    .unwrap();
+    demux
+        .seek(Duration::from_millis(1200), SeekMode::Keyframe)
+        .unwrap();
+    let first = demux.read_packet().unwrap().unwrap();
+    assert_eq!((first.pts, first.data.as_slice()), (Some(1000), &b"k2"[..]));
+    demux
+        .seek(Duration::from_millis(2000), SeekMode::Keyframe)
+        .unwrap();
+    let first = demux.read_packet().unwrap().unwrap();
+    assert_eq!((first.pts, first.data.as_slice()), (Some(2000), &b"k4"[..]));
+
+    // Mode 2: CueBlockNumber (1-based) without CueRelativePosition.
+    let cue_num = |t: u64, num: u64| {
+        el(
+            0xbb,
+            &[
+                u(0xb3, t),
+                el(
+                    0xb7,
+                    &[u(0xf7, 1), u(0xf1, cluster_off), u(0x5378, num)].concat(),
+                ),
+            ]
+            .concat(),
+        )
+    };
+    let cues_num = el(
+        CUES,
+        &[cue_num(0, 1), cue_num(1000, 3), cue_num(2000, 5)].concat(),
+    );
+    let mut demux = MkvDemuxer::from_bytes(file(&[
+        seek_head(cues_off),
+        info(),
+        tracks.clone(),
+        single_cluster.clone(),
+        cues_num,
+    ]))
+    .unwrap();
+    demux
+        .seek(Duration::from_millis(1000), SeekMode::Keyframe)
+        .unwrap();
+    let first = demux.read_packet().unwrap().unwrap();
+    assert_eq!((first.pts, first.data.as_slice()), (Some(1000), &b"k2"[..]));
+    demux
+        .seek(Duration::from_millis(2000), SeekMode::Keyframe)
+        .unwrap();
+    let first = demux.read_packet().unwrap().unwrap();
+    assert_eq!((first.pts, first.data.as_slice()), (Some(2000), &b"k4"[..]));
+
+    // Mode 3: Corrupt CueRelativePosition falls back cleanly to cluster start.
+    let cues_bad = el(CUES, &[cue_rel(1000, 999_999)].concat());
+    let mut demux = MkvDemuxer::from_bytes(file(&[
+        seek_head(cues_off),
+        info(),
+        tracks,
+        single_cluster,
+        cues_bad,
+    ]))
+    .unwrap();
+    demux
+        .seek(Duration::from_millis(1000), SeekMode::Keyframe)
+        .unwrap();
+    let first = demux.read_packet().unwrap().unwrap();
+    assert_eq!((first.pts, first.data.as_slice()), (Some(0), &b"k0"[..]));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_linked_segment(
+    uid: [u8; 16],
+    prev: Option<[u8; 16]>,
+    next: Option<[u8; 16]>,
+    duration_ms: f64,
+    tag: &[u8],
+    fonts: &[(&str, &[u8])],
+    chapters_el: Option<Vec<u8>>,
+    times_ms: &[u64],
+) -> Vec<u8> {
+    let mut info_parts = vec![
+        u(0x2ad7b1, 1_000_000),
+        f(0x4489, duration_ms),
+        el(0x73a4, &uid),
+    ];
+    if let Some(p) = prev {
+        info_parts.push(el(0x3cb923, &p));
+    }
+    if let Some(n) = next {
+        info_parts.push(el(0x3eb923, &n));
+    }
+    let tracks = el(
+        TRACKS,
+        &[
+            track(
+                1,
+                1,
+                "V_MPEG4/ISO/AVC",
+                &[el(0xe0, &[u(0xb0, 64), u(0xba, 64)].concat())],
+            ),
+            pcm(2, &[]),
+        ]
+        .concat(),
+    );
+    let mut seg_parts = vec![el(INFO, &info_parts.concat()), tracks];
+    if !fonts.is_empty() {
+        let files: Vec<Vec<u8>> = fonts
+            .iter()
+            .enumerate()
+            .map(|(i, &(name, data))| {
+                el(
+                    0x61a7,
+                    &[
+                        s(0x466e, name),
+                        s(0x4660, "font/ttf"),
+                        u(0x46ae, i as u64 + 1),
+                        el(0x465c, data),
+                    ]
+                    .concat(),
+                )
+            })
+            .collect();
+        seg_parts.push(el(ATTACHMENTS, &files.concat()));
+    }
+    if let Some(ch) = chapters_el {
+        seg_parts.push(ch);
+    }
+    for &t in times_ms {
+        let mut vdata = tag.to_vec();
+        vdata.extend_from_slice(&(t as u32).to_be_bytes());
+        seg_parts.push(cluster(
+            t,
+            &[block(1, 0, 0x80, &vdata), block(2, 0, 0x80, tag)],
+        ));
+    }
+    file(&seg_parts)
+}
+
+#[test]
+fn linked_mkv_ordered_chapters_plays_op_ep_ed_merges_fonts_and_degrades_on_missing() {
+    let dir = std::env::temp_dir().join(format!(
+        "rpv-linked-ordered-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let op_uid = [0x11u8; 16];
+    let ep_uid = [0x22u8; 16];
+    let ed_uid = [0x33u8; 16];
+
+    let atom = |start_ms: u64, end_ms: u64, name: &str, seg_uid: Option<[u8; 16]>| {
+        let mut parts = vec![
+            u(0x91, start_ms * 1_000_000),
+            u(0x92, end_ms * 1_000_000),
+            el(0x80, &s(0x85, name)),
+        ];
+        if let Some(uid) = seg_uid {
+            parts.push(el(0x6e67, &uid));
+        }
+        el(0xb6, &parts.concat())
+    };
+    let ordered_chapters = el(
+        CHAPTERS,
+        &el(
+            0x45b9,
+            &[
+                u(0x45db, 1), // EditionFlagDefault
+                u(0x45dd, 1), // EditionFlagOrdered
+                atom(0, 1000, "OP", Some(op_uid)),
+                atom(0, 2000, "Episode", Some(ep_uid)),
+                atom(0, 1000, "ED", Some(ed_uid)),
+            ]
+            .concat(),
+        ),
+    );
+
+    let op_bytes = make_linked_segment(
+        op_uid,
+        None,
+        None,
+        1000.0,
+        b"OP",
+        &[("op.ttf", b"OPFONT"), ("shared.ttf", b"SHARED")],
+        None,
+        &[0, 500],
+    );
+    let ep_bytes = make_linked_segment(
+        ep_uid,
+        None,
+        None,
+        2000.0,
+        b"EP",
+        &[("ep.ttf", b"EPFONT"), ("shared.ttf", b"SHARED")],
+        Some(ordered_chapters),
+        &[0, 1000],
+    );
+    let ed_bytes = make_linked_segment(
+        ed_uid,
+        None,
+        None,
+        1000.0,
+        b"ED",
+        &[("ed.ttf", b"EDFONT"), ("shared.ttf", b"SHARED")],
+        None,
+        &[0, 500],
+    );
+
+    let op_path = dir.join("00_op.mkv");
+    let ep_path = dir.join("01_ep.mkv");
+    let ed_path = dir.join("02_ed.mkv");
+    std::fs::write(&op_path, &op_bytes).unwrap();
+    std::fs::write(&ep_path, &ep_bytes).unwrap();
+    std::fs::write(&ed_path, &ed_bytes).unwrap();
+
+    // 1. All 3 linked segments present: OP + EP + ED.
+    let mut linked = LinkedMkvDemuxer::open(&ep_path).unwrap();
+    assert!(linked.is_linked());
+    assert!(linked.missing_segments().is_empty());
+    assert!(linked.has_stream_segments());
+    assert_eq!(linked.duration(), Some(Duration::from_millis(4000)));
+    let chs: Vec<_> = linked
+        .chapters()
+        .iter()
+        .map(|c| (c.start, c.end, c.name.as_str()))
+        .collect();
+    assert_eq!(
+        chs,
+        [
+            (
+                Duration::from_millis(0),
+                Some(Duration::from_millis(1000)),
+                "OP"
+            ),
+            (
+                Duration::from_millis(1000),
+                Some(Duration::from_millis(3000)),
+                "Episode",
+            ),
+            (
+                Duration::from_millis(3000),
+                Some(Duration::from_millis(4000)),
+                "ED",
+            ),
+        ]
+    );
+    let att_names: Vec<&str> = linked
+        .attachments()
+        .iter()
+        .map(|a| a.name.as_str())
+        .collect();
+    assert_eq!(att_names, ["ep.ttf", "shared.ttf", "op.ttf", "ed.ttf"]);
+
+    let mut video_timeline = Vec::new();
+    let mut video_epochs = Vec::new();
+    while let Some(pkt) = linked.read_packet().unwrap() {
+        if pkt.stream == 0 {
+            let epoch = linked.packet_stream_info(0).unwrap().epoch;
+            video_timeline.push((pkt.pts.unwrap(), pkt.data[..2].to_vec()));
+            video_epochs.push(epoch);
+        }
+    }
+    assert_eq!(
+        video_timeline,
+        [
+            (0, b"OP".to_vec()),
+            (500, b"OP".to_vec()),
+            (1000, b"EP".to_vec()),
+            (2000, b"EP".to_vec()),
+            (3000, b"ED".to_vec()),
+            (3500, b"ED".to_vec()),
+        ]
+    );
+    assert_eq!(video_epochs, [0, 0, 1, 1, 2, 2]);
+
+    // Seek directly into ED (3500 ms), then back into OP (500 ms).
+    linked
+        .seek(Duration::from_millis(3500), SeekMode::Keyframe)
+        .unwrap();
+    let pkt = linked.read_packet().unwrap().unwrap();
+    assert_eq!(
+        (pkt.stream, pkt.pts, &pkt.data[..2]),
+        (0, Some(3500), &b"ED"[..])
+    );
+    linked
+        .seek(Duration::from_millis(500), SeekMode::Keyframe)
+        .unwrap();
+    let pkt = linked.read_packet().unwrap().unwrap();
+    assert_eq!(
+        (pkt.stream, pkt.pts, &pkt.data[..2]),
+        (0, Some(500), &b"OP"[..])
+    );
+
+    // 2. Remove OP sibling: must degrade gracefully without erroring and play EP + ED.
+    std::fs::remove_file(&op_path).unwrap();
+    let mut degraded = LinkedMkvDemuxer::open(&ep_path).unwrap();
+    assert!(degraded.is_linked());
+    assert_eq!(degraded.missing_segments(), &[op_uid]);
+    assert_eq!(degraded.duration(), Some(Duration::from_millis(3000)));
+    let video_tags: Vec<(i64, Vec<u8>)> = all(&mut degraded)
+        .into_iter()
+        .filter(|p| p.stream == 0)
+        .map(|p| (p.pts.unwrap(), p.data[..2].to_vec()))
+        .collect();
+    assert_eq!(
+        video_tags,
+        [
+            (0, b"EP".to_vec()),
+            (1000, b"EP".to_vec()),
+            (2000, b"ED".to_vec()),
+            (2500, b"ED".to_vec()),
+        ]
+    );
+
+    // 3. Hard segment linking via SegmentUID / PrevUID / NextUID.
+    let dir2 = std::env::temp_dir().join(format!(
+        "rpv-linked-chain-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir2).unwrap();
+    let p1_uid = [0xaa; 16];
+    let p2_uid = [0xbb; 16];
+    let p1_path = dir2.join("part1.mkv");
+    let p2_path = dir2.join("part2.mkv");
+    std::fs::write(
+        &p1_path,
+        make_linked_segment(
+            p1_uid,
+            None,
+            Some(p2_uid),
+            1000.0,
+            b"P1",
+            &[("p1.ttf", b"1")],
+            None,
+            &[0, 500],
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        &p2_path,
+        make_linked_segment(
+            p2_uid,
+            Some(p1_uid),
+            None,
+            1000.0,
+            b"P2",
+            &[("p2.ttf", b"2")],
+            None,
+            &[0, 500],
+        ),
+    )
+    .unwrap();
+    let mut chained = LinkedMkvDemuxer::open(&p2_path).unwrap();
+    assert!(chained.is_linked());
+    assert_eq!(chained.duration(), Some(Duration::from_millis(2000)));
+    assert_eq!(
+        chained
+            .attachments()
+            .iter()
+            .map(|a| a.name.as_str())
+            .collect::<Vec<_>>(),
+        ["p1.ttf", "p2.ttf"]
+    );
+    let chain_video: Vec<(i64, Vec<u8>)> = all(&mut chained)
+        .into_iter()
+        .filter(|p| p.stream == 0)
+        .map(|p| (p.pts.unwrap(), p.data[..2].to_vec()))
+        .collect();
+    assert_eq!(
+        chain_video,
+        [
+            (0, b"P1".to_vec()),
+            (500, b"P1".to_vec()),
+            (1000, b"P2".to_vec()),
+            (1500, b"P2".to_vec()),
+        ]
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&dir2);
+}
+
+#[test]
+fn linked_mkv_ordered_self_slices_cut_middle_range_and_respect_hidden_atoms() {
+    let uid = [0x44u8; 16];
+    let atom = |start_ms: u64, end_ms: u64, name: &str, hidden: bool| {
+        let mut parts = vec![
+            u(0x91, start_ms * 1_000_000),
+            u(0x92, end_ms * 1_000_000),
+            el(0x80, &s(0x85, name)),
+        ];
+        if hidden {
+            parts.push(u(0x98, 1));
+        }
+        el(0xb6, &parts.concat())
+    };
+    // Play [1000..2000) (hidden) then [0..500) (visible), skipping [500..1000) and [2000..3000).
+    let ordered = el(
+        CHAPTERS,
+        &el(
+            0x45b9,
+            &[
+                u(0x45db, 1),
+                u(0x45dd, 1),
+                atom(1000, 2000, "ColdOpen", true),
+                atom(0, 500, "Rewind", false),
+            ]
+            .concat(),
+        ),
+    );
+    let bytes = make_linked_segment(
+        uid,
+        None,
+        None,
+        3000.0,
+        b"SL",
+        &[],
+        Some(ordered),
+        &[0, 500, 1000, 1500, 2000, 2500],
+    );
+    let mut demux = LinkedMkvDemuxer::from_bytes(bytes).unwrap();
+    assert!(demux.is_linked());
+    assert_eq!(demux.duration(), Some(Duration::from_millis(1500)));
+    // Hidden chapter is played on the virtual timeline but omitted from `chapters()`.
+    assert_eq!(demux.chapters().len(), 1);
+    assert_eq!(demux.chapters()[0].name, "Rewind");
+    assert_eq!(demux.chapters()[0].start, Duration::from_millis(1000));
+    let video_pts: Vec<(i64, u32)> = all(&mut demux)
+        .into_iter()
+        .filter(|p| p.stream == 0)
+        .map(|p| {
+            let orig_t = u32::from_be_bytes(p.data[2..6].try_into().unwrap());
+            (p.pts.unwrap(), orig_t)
+        })
+        .collect();
+    assert_eq!(video_pts, [(0, 1000), (500, 1500), (1000, 0)]);
 }

@@ -701,7 +701,11 @@ mod tests {
             let nal = &nal[..end];
             let whole = show(parse_payload(nal, &nal[1..], &sps, &pps));
             for head in 0..24 {
-                assert_eq!(show(parse_head(nal, &sps, &pps, head)), whole, "{end} {head}");
+                assert_eq!(
+                    show(parse_head(nal, &sps, &pps, head)),
+                    whole,
+                    "{end} {head}"
+                );
             }
         }
         assert_eq!(slice_pps_id(&nal).unwrap(), 0);

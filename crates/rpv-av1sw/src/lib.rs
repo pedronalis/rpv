@@ -33,6 +33,358 @@ mod tables;
 mod transform;
 
 pub use decoder::Decoder;
+
+/// Lightweight AV1 OBU inspector that identifies side-effect-free packets during seeks.
+///
+/// Only `INTER_FRAME` packets with `refresh_frame_flags == 0`, `!show_existing_frame`,
+/// `!error_resilient_mode`, no `frame_id_numbers_present`, and no `SEQUENCE_HEADER`/
+/// `METADATA`/`TILE_LIST` OBUs are considered disposable.
+#[derive(Clone, Default)]
+pub struct SeekProbe {
+    seq: Option<rpv_av1::sequence::Sequence>,
+}
+
+impl SeekProbe {
+    pub fn new(extradata: &[u8]) -> Self {
+        let mut probe = Self { seq: None };
+        let bytes = if extradata.first() == Some(&0x81) {
+            if extradata.len() < 4 {
+                return probe;
+            }
+            &extradata[4..]
+        } else {
+            extradata
+        };
+        probe.observe(bytes);
+        probe
+    }
+
+    /// Updates cached sequence parameters whenever a packet carries an `OBU_SEQUENCE_HEADER`.
+    pub fn observe(&mut self, data: &[u8]) {
+        let Ok(obus) = rpv_av1::obu::parse(data) else {
+            return;
+        };
+        for o in obus {
+            if o.kind == 1
+                && let Ok(seq) = rpv_av1::sequence::parse(o.payload)
+            {
+                self.seq = Some(seq);
+            }
+        }
+    }
+
+    pub fn is_disposable(&self, data: &[u8]) -> bool {
+        let Some(seq) = self.seq.as_ref() else {
+            return false;
+        };
+        if seq.data.flags.reduced_still_picture_header() != 0
+            || seq.data.flags.frame_id_numbers_present_flag() != 0
+        {
+            return false;
+        }
+        let Ok(obus) = rpv_av1::obu::parse(data) else {
+            return false;
+        };
+        let mut saw_frame = false;
+        let mut frame_header_active = false;
+        let mut frame_header_got_tiles = false;
+        for o in obus {
+            if !matches!(o.kind, 1 | 2) && !seq.includes(o.temporal, o.spatial) {
+                continue;
+            }
+            match o.kind {
+                2 => {
+                    if !o.payload.is_empty() || (frame_header_active && !frame_header_got_tiles) {
+                        return false;
+                    }
+                    frame_header_active = false;
+                    frame_header_got_tiles = false;
+                }
+                15 => {}
+                1 | 5 | 8 => return false,
+                3 => {
+                    if frame_header_active && !frame_header_got_tiles {
+                        return false;
+                    }
+                    if !is_disposable_av1_frame(o.payload, seq, o.temporal, o.spatial) {
+                        return false;
+                    }
+                    saw_frame = true;
+                    frame_header_active = true;
+                    frame_header_got_tiles = false;
+                }
+                6 => {
+                    if frame_header_active && !frame_header_got_tiles {
+                        return false;
+                    }
+                    if !is_disposable_av1_frame(o.payload, seq, o.temporal, o.spatial) {
+                        return false;
+                    }
+                    saw_frame = true;
+                    frame_header_active = false;
+                    frame_header_got_tiles = false;
+                }
+                4 => {
+                    if !frame_header_active {
+                        return false;
+                    }
+                    frame_header_got_tiles = true;
+                }
+                7 => {
+                    if !frame_header_active {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+        saw_frame && (!frame_header_active || frame_header_got_tiles)
+    }
+}
+
+fn is_disposable_av1_frame(
+    payload: &[u8],
+    s: &rpv_av1::sequence::Sequence,
+    temporal: u8,
+    spatial: u8,
+) -> bool {
+    let mut r = rpv_core::bits::BitReader::new(payload);
+    // show_existing_frame == 0
+    if !matches!(r.flag(), Ok(false)) {
+        return false;
+    }
+    // frame_type == INTER_FRAME (1)
+    if !matches!(r.u(2), Ok(1)) {
+        return false;
+    }
+    // show_frame
+    let Ok(show) = r.flag() else {
+        return false;
+    };
+    if show {
+        if let Some(m) = &s.model
+            && s.timing
+                .as_ref()
+                .is_none_or(|t| t.flags.equal_picture_interval() == 0)
+            && r.u(m.presentation_bits as u32).is_err()
+        {
+            return false;
+        }
+    } else if r.flag().is_err() {
+        return false;
+    }
+    // error_resilient_mode must be 0 (resilient frames can invalidate reference slots via OrderHint)
+    if !matches!(r.flag(), Ok(false)) {
+        return false;
+    }
+    // disable_cdf_update
+    if r.u(1).is_err() {
+        return false;
+    }
+    // allow_screen_content_tools & force_integer_mv
+    let screen = if s.data.seq_force_screen_content_tools == 2 {
+        match r.flag() {
+            Ok(v) => v,
+            Err(_) => return false,
+        }
+    } else {
+        s.data.seq_force_screen_content_tools != 0
+    };
+    if screen && s.data.seq_force_integer_mv == 2 && r.flag().is_err() {
+        return false;
+    }
+    // frame_size_override_flag
+    if r.flag().is_err() {
+        return false;
+    }
+    // order_hint
+    if s.order_bits != 0 && r.u(s.order_bits as u32).is_err() {
+        return false;
+    }
+    // primary_ref_frame (3 bits; !intra && !resilient)
+    if r.u(3).is_err() {
+        return false;
+    }
+    // buffer_removal_time
+    if let Some(m) = &s.model {
+        match r.flag() {
+            Ok(true) => {
+                for op in &s.ops {
+                    if op.model
+                        && (op.idc == 0
+                            || (op.idc & (1 << temporal) != 0
+                                && op.idc & (1 << (spatial + 8)) != 0))
+                        && r.u(m.removal_bits as u32).is_err()
+                    {
+                        return false;
+                    }
+                }
+            }
+            Ok(false) => {}
+            Err(_) => return false,
+        }
+    }
+    // refresh_frame_flags == 0 guarantees no reference slot or saved CDF is modified
+    matches!(r.u(8), Ok(0))
+}
+
+#[cfg(test)]
+mod seek_probe_tests {
+    use super::SeekProbe;
+
+    fn obu(kind: u8, payload: &[u8]) -> Vec<u8> {
+        // obu_forbidden_bit=0, obu_type=kind, extension=0, has_size_field=1, reserved=0
+        let mut out = vec![(kind << 3) | 2];
+        let mut n = payload.len();
+        loop {
+            let mut b = (n & 0x7f) as u8;
+            n >>= 7;
+            if n != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if n == 0 {
+                break;
+            }
+        }
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn minimal_seq_header(frame_ids: bool) -> Vec<u8> {
+        // Build a valid minimal AV1 sequence header (profile 0, non-still, no timing, 1 op,
+        // 8-bit frame dimensions, no order hint, seq_choose_screen=1, seq_choose_int_mv=1,
+        // 8-bit color).
+        let mut bits = Vec::new();
+        let push = |bits: &mut Vec<bool>, val: u32, count: usize| {
+            for i in (0..count).rev() {
+                bits.push(((val >> i) & 1) != 0);
+            }
+        };
+        push(&mut bits, 0, 3); // seq_profile = 0
+        push(&mut bits, 0, 1); // still_picture = 0
+        push(&mut bits, 0, 1); // reduced_still_picture_header = 0
+        push(&mut bits, 0, 1); // timing_info_present_flag = 0
+        push(&mut bits, 0, 1); // initial_display_delay_present_flag = 0
+        push(&mut bits, 0, 5); // operating_points_cnt_minus_1 = 0
+        push(&mut bits, 0, 12); // operating_point_idc = 0
+        push(&mut bits, 0, 5); // seq_level_idx = 0
+        push(&mut bits, 7, 4); // frame_width_bits_minus_1 = 7
+        push(&mut bits, 7, 4); // frame_height_bits_minus_1 = 7
+        push(&mut bits, 63, 8); // max_frame_width_minus_1 = 63
+        push(&mut bits, 63, 8); // max_frame_height_minus_1 = 63
+        push(&mut bits, u32::from(frame_ids), 1); // frame_id_numbers_present_flag
+        if frame_ids {
+            push(&mut bits, 0, 4); // delta_frame_id_length_minus_2
+            push(&mut bits, 0, 3); // additional_frame_id_length_minus_1
+        }
+        push(&mut bits, 0, 1); // use_128x128_superblock
+        push(&mut bits, 0, 1); // enable_filter_intra
+        push(&mut bits, 0, 1); // enable_intra_edge_filter
+        push(&mut bits, 0, 1); // enable_interintra_compound
+        push(&mut bits, 0, 1); // enable_masked_compound
+        push(&mut bits, 0, 1); // enable_warped_motion
+        push(&mut bits, 0, 1); // enable_dual_filter
+        push(&mut bits, 0, 1); // enable_order_hint = 0
+        push(&mut bits, 1, 1); // seq_choose_screen_content_tools = 1
+        push(&mut bits, 1, 1); // seq_choose_integer_mv = 1
+        push(&mut bits, 0, 1); // enable_superres
+        push(&mut bits, 0, 1); // enable_cdef
+        push(&mut bits, 0, 1); // enable_restoration
+        push(&mut bits, 0, 1); // high_bitdepth = 0
+        push(&mut bits, 0, 1); // mono_chrome = 0
+        push(&mut bits, 0, 1); // color_description_present_flag = 0
+        push(&mut bits, 0, 1); // color_range = 0
+        push(&mut bits, 0, 2); // chroma_sample_position = 0
+        push(&mut bits, 0, 1); // separate_uv_delta_q = 0
+        push(&mut bits, 0, 1); // film_grain_params_present = 0
+        push(&mut bits, 1, 1); // trailing one bit
+        let mut bytes = vec![0u8; bits.len().div_ceil(8)];
+        for (i, &b) in bits.iter().enumerate() {
+            if b {
+                bytes[i / 8] |= 1 << (7 - (i % 8));
+            }
+        }
+        obu(1, &bytes)
+    }
+
+    fn inter_frame_payload(
+        show_existing: bool,
+        frame_type: u8,
+        error_resilient: bool,
+        refresh_flags: u8,
+    ) -> Vec<u8> {
+        let mut bits = Vec::new();
+        let push = |bits: &mut Vec<bool>, val: u32, count: usize| {
+            for i in (0..count).rev() {
+                bits.push(((val >> i) & 1) != 0);
+            }
+        };
+        push(&mut bits, u32::from(show_existing), 1);
+        push(&mut bits, u32::from(frame_type), 2);
+        push(&mut bits, 1, 1); // show_frame = 1
+        push(&mut bits, u32::from(error_resilient), 1);
+        push(&mut bits, 0, 1); // disable_cdf_update
+        push(&mut bits, 0, 1); // allow_screen_content_tools = 0
+        push(&mut bits, 0, 1); // frame_size_override_flag = 0
+        push(&mut bits, 0, 3); // primary_ref_frame = 0
+        push(&mut bits, u32::from(refresh_flags), 8);
+        let mut bytes = vec![0u8; bits.len().div_ceil(8)];
+        for (i, &b) in bits.iter().enumerate() {
+            if b {
+                bytes[i / 8] |= 1 << (7 - (i % 8));
+            }
+        }
+        bytes
+    }
+
+    #[test]
+    fn av1_seek_probe_classifies_refresh_zero_inter_and_rejects_stateful_obus() {
+        let seq = minimal_seq_header(false);
+        let mut probe = SeekProbe::new(&seq);
+        assert!(probe.seq.is_some());
+
+        // Disposable OBU_FRAME: inter, !show_existing, !error_resilient, refresh=0
+        let disp = obu(6, &inter_frame_payload(false, 1, false, 0));
+        assert!(probe.is_disposable(&disp));
+
+        // Disposable OBU_FRAME_HEADER + OBU_TILE_GROUP
+        let mut fh_tg = obu(3, &inter_frame_payload(false, 1, false, 0));
+        fh_tg.extend_from_slice(&obu(4, &[0x00]));
+        assert!(probe.is_disposable(&fh_tg));
+
+        // Unclosed OBU_FRAME_HEADER without TILE_GROUP -> must NOT skip
+        let fh_only = obu(3, &inter_frame_payload(false, 1, false, 0));
+        assert!(!probe.is_disposable(&fh_only));
+        // Orphan TILE_GROUP -> must NOT skip
+        assert!(!probe.is_disposable(&obu(4, &[0x00])));
+
+        // Non-zero refresh_frame_flags -> reference frame, must keep
+        let ref_frame = obu(6, &inter_frame_payload(false, 1, false, 0x04));
+        assert!(!probe.is_disposable(&ref_frame));
+        // Error-resilient inter -> can invalidate refs, must keep
+        let er_frame = obu(6, &inter_frame_payload(false, 1, true, 0));
+        assert!(!probe.is_disposable(&er_frame));
+        // show_existing_frame -> must keep
+        let show_ex = obu(6, &inter_frame_payload(true, 1, false, 0));
+        assert!(!probe.is_disposable(&show_ex));
+        // Keyframe / Intra-only / Switch -> must keep
+        for ty in [0, 2, 3] {
+            assert!(!probe.is_disposable(&obu(6, &inter_frame_payload(false, ty, false, 0))));
+        }
+        // Mixed with SEQUENCE_HEADER or METADATA -> must keep
+        let mut with_seq = seq.clone();
+        with_seq.extend_from_slice(&disp);
+        assert!(!probe.is_disposable(&with_seq));
+        let mut with_meta = obu(5, &[0x01, 0x02]);
+        with_meta.extend_from_slice(&disp);
+        assert!(!probe.is_disposable(&with_meta));
+
+        // Sequence with frame_id_numbers_present -> never disposable
+        probe.observe(&minimal_seq_header(true));
+        assert!(!probe.is_disposable(&disp));
+    }
+}
 #[cfg(test)]
 mod compression_table_tests {
     #[test]

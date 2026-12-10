@@ -52,7 +52,7 @@ pub(super) struct Decoder {
     info: StreamInfo,
     trim: Option<AudioTrim>,
     coding: AudioCoding,
-    pending: VecDeque<AudioFrame>,
+    pending: VecDeque<(AudioFrame, u64)>,
     head_skip: u64,
     packet_padding: Option<u64>,
     vorbis_priming: bool,
@@ -129,13 +129,13 @@ impl Decoder {
             channel_mask: None,
         })
     }
-    /// Route a selected logical track through parameter/state changes between links.
-    /// The callback gets each frame's original time base, including drained old output.
-    pub fn send_demuxed(
+    /// Route a selected logical track through parameter/state changes between links, preserving
+    /// native multichannel speaker layouts `(AudioFrame, channel_mask, time_base)`.
+    pub fn send_demuxed_with_mask(
         &mut self,
         packet: &Packet,
         demux: &dyn Demuxer,
-        mut emit: impl FnMut(AudioFrame, Rational),
+        mut emit: impl FnMut(AudioFrame, u64, Rational),
     ) -> Result<bool> {
         let change = demux.packet_stream_info(self.info.index);
         if change.is_none() && packet.stream != self.info.index {
@@ -149,17 +149,40 @@ impl Decoder {
             let info = change.info.clone();
             let replacement = Self::from_demux(&info, demux, at_start)?;
             self.finish()?;
-            while let Some(frame) = self.receive()? {
-                emit(frame, self.info.time_base);
+            while let Some((frame, mask)) = self.receive_with_mask()? {
+                emit(frame, mask, self.info.time_base);
             }
             *self = replacement;
             self.segment = Some(epoch);
         }
         self.send(packet, demux.packet_discard_padding())?;
-        while let Some(frame) = self.receive()? {
-            emit(frame, self.info.time_base);
+        while let Some((frame, mask)) = self.receive_with_mask()? {
+            emit(frame, mask, self.info.time_base);
         }
         Ok(true)
+    }
+    /// Route a selected logical track through parameter/state changes between links, mixing to
+    /// unnormalized stereo for FFmpeg bridge oracle comparisons.
+    #[cfg(test)]
+    pub fn send_demuxed(
+        &mut self,
+        packet: &Packet,
+        demux: &dyn Demuxer,
+        mut emit: impl FnMut(AudioFrame, Rational),
+    ) -> Result<bool> {
+        self.send_demuxed_with_mask(packet, demux, |mut frame, mask, tb| {
+            if !(frame.channels == 2 && mask == 3)
+                && let Ok(remix) = rpv_resample::Remix::from_mask(mask, 2, false)
+            {
+                let mut samples =
+                    Vec::with_capacity(frame.samples.len() / frame.channels.max(1) as usize * 2);
+                if remix.process(&frame.samples, &mut samples).is_ok() {
+                    frame.channels = 2;
+                    frame.samples = samples;
+                }
+            }
+            emit(frame, tb);
+        })
     }
     pub fn stream_index(&self) -> u32 {
         self.info.index
@@ -421,8 +444,8 @@ impl Decoder {
         }
     }
     fn collect(&mut self) -> Result<()> {
-        let mut frames = Vec::new();
-        let mut samples: usize = self.pending.iter().map(|f| f.samples.len()).sum();
+        let mut frames: Vec<(AudioFrame, u64)> = Vec::new();
+        let mut samples: usize = self.pending.iter().map(|(f, _)| f.samples.len()).sum();
         while let Some(mut frame) = self.inner.decoder().receive()? {
             if frame.channels == 0
                 || frame.sample_rate == 0
@@ -465,25 +488,33 @@ impl Decoder {
                     continue;
                 }
             }
-            if self.backend() == "native" {
+            let layout = if self.backend() == "native" {
                 let layout = self
                     .layout(frame.channels)
                     .ok_or_else(|| Error::Unsupported("native audio speaker layout".into()))?;
-                stereo(&mut frame, layout)?;
-            }
+                if layout.count_ones() != u32::from(frame.channels)
+                    || layout & !rpv_resample::remix::MAX_CHANNEL_MASK != 0
+                    || frame.channels == 0
+                {
+                    return Err(Error::Unsupported("native audio speaker layout".into()));
+                }
+                layout
+            } else {
+                rpv_resample::remix::default_channel_mask(frame.channels)
+            };
             samples = samples.saturating_add(frame.samples.len());
             if frames.len() + self.pending.len() >= 64 || samples > 16 * 1024 * 1024 {
                 return Err(Error::Invalid("audio output queue limit".into()));
             }
-            frames.push(frame);
+            frames.push((frame, layout));
         }
         if !matches!(self.inner, Inner::Opus(_))
             && let Some(padding) = self.packet_padding.take()
-            && let Some(last) = frames.last()
+            && let Some((last, _)) = frames.last()
         {
             let mut remaining =
                 (u128::from(padding) * u128::from(last.sample_rate) + 500_000_000) / 1_000_000_000;
-            for frame in frames.iter_mut().rev() {
+            for (frame, _) in frames.iter_mut().rev() {
                 let samples = frame.samples.len() / frame.channels.max(1) as usize;
                 let drop = remaining.min(samples as u128) as usize;
                 frame
@@ -496,12 +527,34 @@ impl Decoder {
             }
         }
         self.packet_padding = None;
-        self.pending
-            .extend(frames.into_iter().filter(|frame| !frame.samples.is_empty()));
+        self.pending.extend(
+            frames
+                .into_iter()
+                .filter(|(frame, _)| !frame.samples.is_empty()),
+        );
         Ok(())
     }
-    pub fn receive(&mut self) -> Result<Option<AudioFrame>> {
+    /// Returns the next decoded frame together with its `WAVE_FORMAT_EXTENSIBLE` speaker mask,
+    /// preserving full multichannel layouts (5.1/7.1/height) for the audio output device.
+    pub fn receive_with_mask(&mut self) -> Result<Option<(AudioFrame, u64)>> {
         Ok(self.pending.pop_front())
+    }
+    /// Returns the next decoded frame mixed to unnormalized stereo (matching the FFmpeg bridge
+    /// float stereo oracle used by parity tests).
+    #[cfg(test)]
+    pub fn receive(&mut self) -> Result<Option<AudioFrame>> {
+        let Some((mut frame, mask)) = self.pending.pop_front() else {
+            return Ok(None);
+        };
+        if !(frame.channels == 2 && mask == 3) {
+            let remix = rpv_resample::Remix::from_mask(mask, 2, false)?;
+            let mut samples =
+                Vec::with_capacity(frame.samples.len() / frame.channels.max(1) as usize * 2);
+            remix.process(&frame.samples, &mut samples)?;
+            frame.channels = 2;
+            frame.samples = samples;
+        }
+        Ok(Some(frame))
     }
     pub fn finish(&mut self) -> Result<()> {
         let result = match &mut self.inner {
@@ -531,44 +584,6 @@ impl Decoder {
         }
         result
     }
-}
-
-/// Float stereo matrix with the bridge's default center/surround gains and no LFE.
-fn stereo(frame: &mut AudioFrame, layout: u64) -> Result<()> {
-    if layout.count_ones() != u32::from(frame.channels)
-        || layout & !0x7ff != 0
-        || frame.channels == 0
-    {
-        return Err(Error::Unsupported("native audio speaker layout".into()));
-    }
-    if frame.channels == 2 && layout == 3 {
-        return Ok(());
-    }
-    let q = std::f32::consts::FRAC_1_SQRT_2;
-    let weights: Vec<_> = (0..11)
-        .filter(|bit| layout & (1 << bit) != 0)
-        .map(|bit| match bit {
-            0 | 6 => (1.0, 0.0),
-            1 | 7 => (0.0, 1.0),
-            2 => (q, q),
-            4 | 9 => (q, 0.0),
-            5 | 10 => (0.0, q),
-            8 => (0.5, 0.5),
-            _ => (0.0, 0.0),
-        })
-        .collect();
-    let mut samples = Vec::with_capacity(frame.samples.len() / frame.channels as usize * 2);
-    for input in frame.samples.chunks_exact(frame.channels as usize) {
-        let (mut left, mut right) = (0.0, 0.0);
-        for (&value, &(l, r)) in input.iter().zip(&weights) {
-            left += value * l;
-            right += value * r;
-        }
-        samples.extend_from_slice(&[left, right]);
-    }
-    frame.channels = 2;
-    frame.samples = samples;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1090,6 +1105,54 @@ mod tests {
         assert_eq!(frame.samples.len() / 2, 960);
         assert_eq!(frame.pts, 0);
         assert!(decoder.receive().unwrap().is_none());
+    }
+
+    #[test]
+    fn receive_with_mask_preserves_multichannel_frames_for_surround_output() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio");
+        for (name, min_channels) in [("center51.mka", 6_u16), ("center30.mka", 3_u16)] {
+            let path = root.join(name);
+            let mut demux = rpv_mkv::MkvDemuxer::open(&path).unwrap();
+            let stream = demux.streams()[0].clone();
+            let mut decoder = Decoder::from_demux(&stream, &demux, true).unwrap();
+            let mut saw = false;
+            while let Some(packet) = demux.read_packet().unwrap() {
+                decoder.send(&packet, None).unwrap();
+                while let Some((frame, mask)) = decoder.receive_with_mask().unwrap() {
+                    assert!(
+                        frame.channels >= min_channels,
+                        "{name}: expected >= {min_channels} ch, got {}",
+                        frame.channels
+                    );
+                    assert_eq!(mask.count_ones(), u32::from(frame.channels));
+                    saw = true;
+                }
+            }
+            assert!(saw, "{name}: decoded no frames");
+        }
+        // AAC 5.1 in MOV also preserves all 6 channels natively.
+        let mov = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-data/mov-aac51.mov");
+        let mut demux = rpv_mp4::Mp4Demuxer::open(&mov).unwrap();
+        let stream = demux
+            .streams()
+            .iter()
+            .find(|s| s.kind == StreamKind::Audio)
+            .unwrap()
+            .clone();
+        let mut decoder = Decoder::from_demux(&stream, &demux, true).unwrap();
+        let mut saw = false;
+        while let Some(packet) = demux.read_packet().unwrap() {
+            if packet.stream != stream.index {
+                continue;
+            }
+            decoder.send(&packet, None).unwrap();
+            while let Some((frame, mask)) = decoder.receive_with_mask().unwrap() {
+                assert_eq!(frame.channels, 6);
+                assert_eq!(mask.count_ones(), 6);
+                saw = true;
+            }
+        }
+        assert!(saw, "mov-aac51.mov decoded no frames");
     }
 
     #[test]
