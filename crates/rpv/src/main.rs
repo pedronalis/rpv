@@ -440,6 +440,9 @@ struct App {
     bg_press: Option<(Instant, (f32, f32), bool)>,
     /// Last click on empty background `(time, pos, pre_click_paused)` for double-click fullscreen/maximize.
     last_bg_click: Option<(Instant, (f32, f32), bool)>,
+    /// A single click on the video pauses once the double-click time passes without a second
+    /// one, so a double click only toggles fullscreen.
+    pending_pause: Option<Instant>,
     /// The file the running countdown opens.
     next_file: Option<std::path::PathBuf>,
     /// The countdown was cancelled: the player stays on the last picture until another
@@ -2146,6 +2149,7 @@ impl App {
         self.subtitle_worker = Default::default();
         self.subtitle_scene = None;
         self.main_style = Default::default();
+        self.pending_pause = None;
         self.subtitle_revision = None;
         self.subtitle_ready = false;
         self.subtitle_attachments = std::sync::Arc::new(playback.demux.attachments().to_vec());
@@ -2314,6 +2318,7 @@ impl App {
         self.subtitle_worker = Default::default();
         self.subtitle_scene = None;
         self.main_style = Default::default();
+        self.pending_pause = None;
         self.subtitle_revision = None;
         self.subtitle_ready = false;
         self.subtitle_attachments = std::sync::Arc::new(p.demux.attachments().to_vec());
@@ -4301,6 +4306,32 @@ fn end_step(
 
 /// The choice a click on a setting picks: choice `clicked`, or the one after `active` for a
 /// click on the setting's name; `None` for the choice already active.
+/// The system's double-click time: Windows' setting, 350 ms elsewhere.
+fn double_click_time() -> Duration {
+    #[cfg(windows)]
+    {
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn GetDoubleClickTime() -> u32;
+        }
+        // SAFETY: reads a system setting, no arguments.
+        let ms = unsafe { GetDoubleClickTime() };
+        Duration::from_millis(u64::from(ms.clamp(100, 900)))
+    }
+    #[cfg(not(windows))]
+    Duration::from_millis(350)
+}
+
+/// A second click on the video, within the double-click time and close to the first.
+fn is_double_click(
+    (t0, p0): (Instant, (f32, f32)),
+    (t, p): (Instant, (f32, f32)),
+    interval: Duration,
+    slop: f32,
+) -> bool {
+    t.duration_since(t0) <= interval && (p.0 - p0.0).hypot(p.1 - p0.1) <= slop
+}
+
 /// The mode the interpolation notice names after a key press: the one asked for, not the one
 /// the engine runs yet (it catches up a few frames later); `None` when it cannot run here.
 fn interp_notice(
@@ -4956,19 +4987,19 @@ impl ApplicationHandler for App {
                         .as_ref()
                         .map_or(1.0, |w| w.scale_factor().max(1.0))
                         as f32;
+                    let interval = double_click_time();
                     if let Some((t0, p0, pre_paused)) = self.last_bg_click
-                        && now.duration_since(t0) <= Duration::from_millis(350)
-                        && (pos.0 - p0.0).hypot(pos.1 - p0.1) <= 6.0 * scale
+                        && is_double_click((t0, p0), (now, pos), interval, 6.0 * scale)
                     {
                         self.last_bg_click = None;
-                        // Restore pre-double-click pause state and toggle fullscreen.
-                        if self.paused != pre_paused {
+                        // The first click's pause never happens; if it already fired, undo it.
+                        if self.pending_pause.take().is_none() && self.paused != pre_paused {
                             self.toggle_pause();
                         }
                         self.toggle_fullscreen();
                     } else {
                         self.last_bg_click = Some((now, pos, was_paused));
-                        self.toggle_pause();
+                        self.pending_pause = Some(now + interval);
                     }
                 }
             }
@@ -5252,6 +5283,11 @@ impl ApplicationHandler for App {
     }
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        if self.pending_pause.is_some_and(|t| Instant::now() >= t) {
+            self.pending_pause = None;
+            self.toggle_pause();
+            self.woken = true;
+        }
         self.poll_pending_open(el);
         self.sync_ime();
         self.picked_file();
@@ -5342,6 +5378,7 @@ impl ApplicationHandler for App {
             || self.hover_scan.is_some()
             || self.font_scan.is_some()
             || self.picker.is_some()
+            || self.pending_pause.is_some()
             || (!self.ui.update_dismissed && self.ui.update_toast_until.is_some_and(|t| now < t));
         if should_sleep_idle(
             self.is_minimized(),
@@ -5392,7 +5429,8 @@ impl ApplicationHandler for App {
 }
 
 /// Without a console (opened from Explorer, a shortcut or "Open with") the player's messages go to
-/// `%LOCALAPPDATA%\rpv\log.txt`, the file testers send back.
+/// `%LOCALAPPDATA%\rpv\log.txt`, the file testers send back; the previous one becomes
+/// `log-anterior.txt`.
 #[cfg(windows)]
 fn log_without_console() {
     use std::os::windows::io::IntoRawHandle;
@@ -5416,6 +5454,8 @@ fn log_without_console() {
             return;
         };
         let _ = std::fs::create_dir_all(&dir);
+        // The previous session's log stays beside it: a tester often reopens before sending it.
+        let _ = std::fs::rename(dir.join("log.txt"), dir.join("log-anterior.txt"));
         let Ok(file) = File::create(dir.join("log.txt")) else {
             return;
         };
@@ -5598,6 +5638,7 @@ fn main() -> ExitCode {
         pending_drag: None,
         bg_press: None,
         last_bg_click: None,
+        pending_pause: None,
         next_file: None,
         stopped_at_end: false,
         level: None,
@@ -5748,6 +5789,33 @@ fn main() -> ExitCode {
 mod interp_notice_tests {
     use super::interp_notice;
     use rpv::interp::Mode;
+
+    #[test]
+    fn a_double_click_needs_the_system_time_and_a_close_second_click() {
+        use super::is_double_click;
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let i = ms(500);
+        assert!(is_double_click(
+            (t0, (10.0, 10.0)),
+            (t0 + ms(420), (13.0, 12.0)),
+            i,
+            6.0
+        ));
+        assert!(!is_double_click(
+            (t0, (10.0, 10.0)),
+            (t0 + ms(520), (10.0, 10.0)),
+            i,
+            6.0
+        ));
+        assert!(!is_double_click(
+            (t0, (10.0, 10.0)),
+            (t0 + ms(100), (20.0, 10.0)),
+            i,
+            6.0
+        ));
+    }
 
     #[test]
     fn the_notice_names_the_mode_asked_for_or_unavailable() {
