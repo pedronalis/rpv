@@ -75,6 +75,11 @@ pub enum Mode {
     All,
 }
 impl Mode {
+    /// Runs on a card without the optical-flow accelerator: off, or "all" through rife2x
+    /// (its classic fallback, like the light and camera modes, needs the flow).
+    pub fn runs_without_optical_flow(self) -> bool {
+        matches!(self, Self::Off | Self::All)
+    }
     pub fn parse(s: &str) -> Option<Self> {
         Some(match s {
             "off" => Self::Off,

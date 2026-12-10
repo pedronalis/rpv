@@ -1,6 +1,6 @@
 # Maintainer: Pedro Guina Saltareli <pedroguinasaltareli@gmail.com>
 pkgname=rpv-bin
-pkgver=2026.12.6
+pkgver=2026.12.7
 pkgrel=1
 pkgdesc="Local anime video player in Rust and Vulkan — no FFmpeg, 2x neural restoration, grain preservation & frame interpolation"
 arch=('x86_64')
@@ -17,7 +17,7 @@ source=(
 )
 noextract=("rpv-${pkgver}-x86_64.AppImage")
 sha256sums=(
-  '9fa33c9e818e34a26cfaef22a29a8f6a69bbe8ca173a5678378807fe18075674'
+  'c237273d09fe9cce5359190686d04b043acb456d7555e56dc334c066c84fc87d'
   'b343e5d9cd38d35d76eb33eb31bdf35c10d734466970a6d8c85bda92f2026f11'
 )
 

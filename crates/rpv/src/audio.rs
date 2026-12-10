@@ -38,6 +38,10 @@ struct State {
     /// Output gain in steps of [`ramp_frames`]: it rises one step per frame of real sound after
     /// silence and falls one per frame on pause or stop, so the sound never jumps mid-wave.
     ramp: u32,
+    /// The sound under way when a seek or reset flushed the queue, already faded to silence and
+    /// scaled by the volume: the callback plays it before anything else, so a flush never cuts
+    /// the wave mid-way.
+    tail: Vec<f32>,
 }
 
 /// Frames the output gain takes to rise from silence to full or fall back: about 5 ms.
@@ -220,6 +224,7 @@ fn reopen_stream(
                 adapt_queued_samples(&mut s, new_config.sample_rate, new_config.channels);
                 // A new stream starts from silence.
                 s.ramp = 0;
+                s.tail.clear();
             }
             stream.play().map_err(|e| e.to_string())?;
             Ok((stream, new_config, new_format))
@@ -275,11 +280,20 @@ impl Output {
                     s.rate = config.sample_rate;
                     s.channels = config.channels;
                 }
-                let mut stream = match start(&config, format, &thread_state) {
+                let mut stream = match build_stream(&config, format, &thread_state) {
                     Ok(stream) => Some(stream),
                     Err(e) => return drop(ready.send(Err(e))),
                 };
                 let _ = ready.send(Ok((config.sample_rate, config.channels)));
+                // The device starts with the first sound, not at open: a wireless headset that
+                // gets a second of silence first turns its radio down and pops when sound comes.
+                if !wait_for_first_sound(&thread_state, &thread_wake) {
+                    return;
+                }
+                if let Some(Err(e)) = stream.as_ref().map(|s| s.play()) {
+                    eprintln!("rpv: erro de áudio: {e}");
+                    stream = None;
+                }
                 let fills = || thread_state.lock().unwrap_or_else(|e| e.into_inner()).fills;
                 let mut seen = fills();
                 let mut played = false;
@@ -382,7 +396,7 @@ fn wait_for_fade(state: &Mutex<State>, wake: &Condvar) {
             .0
     };
     let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
-    while s.ramp > 0 && Instant::now() < deadline {
+    while (s.ramp > 0 || !s.tail.is_empty()) && Instant::now() < deadline {
         s = nap(s, deadline);
     }
     let faded = s.fills;
@@ -475,15 +489,38 @@ fn build_stream(
     .map_err(|e| e.to_string())
 }
 
-/// Builds and starts a stream on the current default device.
-fn start(
-    config: &cpal::StreamConfig,
-    format: cpal::SampleFormat,
-    state: &Arc<Mutex<State>>,
-) -> Result<cpal::Stream, String> {
-    let stream = build_stream(config, format, state)?;
-    stream.play().map_err(|e| e.to_string())?;
-    Ok(stream)
+/// Waits until the player plays queued sound; false when the output stops first. Playing
+/// with nothing queued for `SILENT_START` (a track starting late, a resume past the audio's
+/// end) or at the stream's end starts the device anyway: the clock only moves with it.
+fn wait_for_first_sound(state: &Mutex<State>, wake: &Condvar) -> bool {
+    let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+    let mut playing_since: Option<Instant> = None;
+    loop {
+        if s.stopping {
+            return false;
+        }
+        if first_sound(&s) || (!s.paused && s.eof) {
+            return true;
+        }
+        if s.paused {
+            playing_since = None;
+        } else if playing_since.get_or_insert_with(Instant::now).elapsed() >= SILENT_START {
+            return true;
+        }
+        // Enqueueing does not signal the condition variable: a short nap finds it.
+        s = wake
+            .wait_timeout(s, Duration::from_millis(5))
+            .unwrap_or_else(|e| e.into_inner())
+            .0;
+    }
+}
+
+/// How long the player may play with no sound queued before the device starts in silence.
+const SILENT_START: Duration = Duration::from_millis(250);
+
+/// The moment the output device starts: the player plays and sound is queued.
+fn first_sound(s: &State) -> bool {
+    !s.paused && !s.samples.is_empty()
 }
 
 /// Converts decoded audio to the device layout and rate on the decoder thread, outside the lock
@@ -668,6 +705,7 @@ impl Audio {
                 generation: 0,
                 fills: 0,
                 ramp: 0,
+                tail: Vec::new(),
             })),
             wake: Arc::new(Condvar::new()),
             _output: None,
@@ -944,6 +982,22 @@ fn fill<T: cpal::SizedSample + cpal::FromSample<f32>>(
     s.fills += 1;
     s.latency = latency;
     let ch = channels.max(1) as usize;
+    // The faded sound from before a flush goes out first, whole frames only.
+    let flushed = s.tail.len().min(data.len()) / ch * ch;
+    let data = if flushed > 0 || !s.tail.is_empty() {
+        for (out, v) in data[..flushed].iter_mut().zip(s.tail.drain(..flushed)) {
+            *out = T::from_sample(v);
+        }
+        if s.tail.len() < ch {
+            s.tail.clear();
+        }
+        &mut data[flushed..]
+    } else {
+        data
+    };
+    if data.is_empty() {
+        return;
+    }
     let steps = ramp_frames(rate);
     s.ramp = s.ramp.min(steps);
     if s.paused || s.stopping || (s.eof && s.samples.is_empty()) {
@@ -999,6 +1053,22 @@ fn fill<T: cpal::SizedSample + cpal::FromSample<f32>>(
     }
 }
 
+/// Fades the sound under way into `s.tail` before a flush empties the queue, so the next callback
+/// finishes the wave instead of jumping to silence.
+fn keep_fading_tail(s: &mut State) {
+    // No fade in progress: a fade kept by an earlier call (a seek's hold, then its reset)
+    // stays.
+    if s.ramp == 0 {
+        return;
+    }
+    let ch = usize::from(s.channels.max(1));
+    let steps = ramp_frames(s.rate);
+    s.ramp = s.ramp.min(steps);
+    let mut tail = vec![0.0f32; s.ramp as usize * ch];
+    fade_out(&mut tail, s, ch, steps);
+    s.tail = tail;
+}
+
 /// Plays the frames due next with a falling gain, then silence. The frames stay queued and
 /// `played` stays put, so a pause or stop moves neither the clock nor what resuming plays.
 fn fade_out<T: cpal::SizedSample + cpal::FromSample<f32>>(
@@ -1046,8 +1116,17 @@ fn fade_out<T: cpal::SizedSample + cpal::FromSample<f32>>(
     }
 }
 
+/// Starts a real output for the device tests below: the device waits for the first queued sound.
+#[cfg(test)]
+fn start_silent(audio: &Audio) {
+    let mut s = audio.state.lock().unwrap();
+    let ch = usize::from(s.channels.max(1));
+    let rate = s.rate as usize;
+    push(&mut s, 0, &vec![0.0; rate / 10 * ch], ch);
+}
+
 /// Needs a sound server: cuts this process's own stream with `pw-cli` and expects the output to
-/// come back. Silent, since nothing is queued. Run it through the CPU guard:
+/// come back. Silent: only a tenth of a second of zeros is queued, to start the device. Run it through the CPU guard:
 /// `python3 scripts/cpu-proof-guard.py --heavy -- cargo test -p rpv --lib -- --ignored reopens`.
 #[cfg(test)]
 #[test]
@@ -1055,6 +1134,7 @@ fn fade_out<T: cpal::SizedSample + cpal::FromSample<f32>>(
 fn output_reopens_after_the_sound_server_drops_it() {
     let audio = Audio::new(false);
     assert!(!audio.simulated, "no sound server");
+    start_silent(&audio);
     let played = || audio.state.lock().unwrap().played;
     let advances = || {
         let before = played();
@@ -1113,6 +1193,7 @@ fn output_reopens_after_the_sound_server_drops_it() {
 fn output_recovers_quickly_from_an_underrun() {
     let audio = Audio::new(false);
     assert!(!audio.simulated, "no sound server");
+    start_silent(&audio);
     let played = || audio.state.lock().unwrap().played;
     // A settled stream, as in a film.
     std::thread::sleep(STALLED + Duration::from_millis(500));
@@ -1484,6 +1565,86 @@ mod shared_reset_test {
         assert!(dur <= MAX_QUEUED_SECONDS as f64 + 1e-6, "queued {dur} s");
     }
     #[test]
+    fn the_device_starts_with_the_first_queued_sound_played() {
+        let mut audio = Audio::new(true);
+        audio.simulated = false;
+        let started = |a: &Audio| first_sound(&a.state.lock().unwrap());
+        // Open, then a resume holds while seeking: nothing to play yet.
+        audio.control().hold_for_seek();
+        assert!(!started(&audio));
+        audio.enqueue(
+            &AudioFrame {
+                pts: 0,
+                sample_rate: 48000,
+                channels: 2,
+                samples: vec![0.1; 960],
+            },
+            0.0,
+        );
+        // Sound queued but still held: the device waits.
+        assert!(!started(&audio));
+        audio.control().resume_after(0.05);
+        assert!(started(&audio));
+    }
+    #[test]
+    fn playing_with_no_sound_queued_still_starts_the_device() {
+        // A track that starts late: the clock moves only with the device, so it must start.
+        let mut audio = Audio::new(true);
+        audio.simulated = false;
+        audio.reset(0.0);
+        audio.pause(false);
+        let t0 = Instant::now();
+        assert!(wait_for_first_sound(&audio.state, &audio.wake));
+        assert!(t0.elapsed() >= SILENT_START, "{:?}", t0.elapsed());
+        // At the stream's end it starts at once.
+        audio.state.lock().unwrap().eof = true;
+        let t0 = Instant::now();
+        assert!(wait_for_first_sound(&audio.state, &audio.wake));
+        assert!(t0.elapsed() < SILENT_START, "{:?}", t0.elapsed());
+    }
+    #[test]
+    fn a_seek_mid_sound_fades_out_instead_of_cutting() {
+        let mut audio = Audio::new(true);
+        audio.simulated = false;
+        // A steady level, playing at full gain: any step after the seek is the cut itself.
+        let wave = vec![0.9f32; 48000 * 2];
+        audio.enqueue(
+            &AudioFrame {
+                pts: 0,
+                sample_rate: 48000,
+                channels: 2,
+                samples: wave,
+            },
+            0.0,
+        );
+        let mut out = vec![0.0f32; 1024 * 2];
+        for _ in 0..4 {
+            let mut s = audio.state.lock().unwrap();
+            fill(&mut out, &mut s, 48000, 2, 0.0);
+        }
+        let last = out[out.len() - 1];
+        assert!(last.abs() > 0.5, "playing at full gain: {last}");
+        audio.control().hold_for_seek();
+        // What starting a seek does next, before any callback plays the fade.
+        audio.pause(true);
+        audio.reset(5.0);
+        let mut next = vec![0.0f32; 1024 * 2];
+        {
+            let mut s = audio.state.lock().unwrap();
+            fill(&mut next, &mut s, 48000, 2, 0.0);
+        }
+        // From the last sample heard down to silence, no step bigger than the ramp allows.
+        let steps = ramp_frames(48000) as f32;
+        let mut previous = last;
+        for frame in next.chunks(2) {
+            let step = (frame[0] - previous).abs();
+            assert!(step <= 1.0 / steps, "{previous} -> {}", frame[0]);
+            previous = frame[0];
+        }
+        assert_eq!(*next.last().unwrap(), 0.0);
+        assert!(audio.state.lock().unwrap().tail.is_empty());
+    }
+    #[test]
     fn hold_for_seek_pauses_flushes_and_bumps_generation() {
         let mut audio = Audio::new(true);
         audio.simulated = false;
@@ -1793,6 +1954,7 @@ impl AudioControl {
         {
             let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let clock = self.clock_locked(&s);
+            keep_fading_tail(&mut s);
             s.generation = s.generation.wrapping_add(1);
             s.blocks.clear();
             s.queued_end = None;
@@ -1865,6 +2027,7 @@ impl AudioControl {
     }
     pub fn reset(&mut self, time: f64) {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        keep_fading_tail(&mut s);
         s.generation = s.generation.wrapping_add(1);
         s.blocks.clear();
         s.queued_end = None;

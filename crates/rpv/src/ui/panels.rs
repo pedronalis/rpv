@@ -673,14 +673,17 @@ fn ladder(
     }
     let names = choice_names(key, p.lang);
     let refused = key == Key::Interp && view.full_refused;
-    // No mode can run: "Desligada" is what the card does, whatever `rpv.conf` asks.
+    // Only "Desligada" and "Completa" (through rife2x) run without the flow: a mode that needs it
+    // is struck through, and the card does "Desligada" when `rpv.conf` asks for one.
     let no_flow = key == Key::Interp && view.no_optical_flow;
+    let needs_flow = |i: usize| no_flow && (1..FULL_MOTION).contains(&i);
     let mut active = view.values.active(key);
-    if no_flow {
-        active = 0;
-    } else if refused && active == FULL_MOTION {
+    if refused && active == FULL_MOTION {
         // The engine runs the camera mode instead.
         active = FULL_MOTION - 1;
+    }
+    if needs_flow(active) {
+        active = 0;
     }
     let (lk, d) = (cfg.word.size / 58.0, p.density());
     let line = (84.0 * lk).max(FLOOR_TARGET * d);
@@ -691,7 +694,7 @@ fn ladder(
     let word_x = x + 60.0 * lk;
     let (mut y, mut above): (f32, Option<f32>) = (top, None);
     for (i, name) in names.iter().enumerate() {
-        let step = if (refused && i == FULL_MOTION) || (no_flow && i > 0) {
+        let step = if (refused && i == FULL_MOTION) || needs_flow(i) {
             Step::Refused
         } else if i == active {
             Step::Active
@@ -777,8 +780,8 @@ fn ladder(
         });
         rows.end(p, y, baseline, y + line);
         y += line;
-        if no_flow && i + 1 == names.len() {
-            // The reason, as the network's kinds are written under "Redesenhada".
+        if no_flow && i + 1 == FULL_MOTION {
+            // The reason under the struck modes, as the network's kinds under "Redesenhada".
             let reason = [Msg::NoOpticalFlow.text(p.lang)];
             let (baseline, bottom) = cfg.kinds.draw_in(
                 p,

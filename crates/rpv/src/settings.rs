@@ -224,7 +224,7 @@ impl Default for Settings {
 const IMAGE_STEPS: usize = 5;
 
 /// The interpolation choices in order.
-const INTERP: [crate::interp::Mode; 4] = [
+pub const INTERP: [crate::interp::Mode; 4] = [
     crate::interp::Mode::Off,
     crate::interp::Mode::Steady,
     crate::interp::Mode::Camera,

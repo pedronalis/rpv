@@ -3337,7 +3337,7 @@ mod tests {
     }
 
     #[test]
-    fn without_optical_flow_every_interpolation_mode_is_struck_through_with_its_reason() {
+    fn without_optical_flow_the_modes_that_need_it_are_struck_through_with_its_reason() {
         let (state, mut data, _) = crate::ui::Screen::Config.fixture((2560, 1440)).unwrap();
         // With the accelerator the motion ladder is today's: no reason, every step clickable.
         let (items, hits) = layout(&state, &data, (2560, 1440), &mut fixed);
@@ -3349,32 +3349,40 @@ mod tests {
                 .map(|i| Action::Setting(Key::Interp, Some(i)))
                 .collect::<Vec<_>>(),
         );
-        data.settings.as_mut().unwrap().no_optical_flow = true;
+        let view = data.settings.as_mut().unwrap();
+        (view.no_optical_flow, view.full_refused) = (true, false);
         for lang in UiLang::ALL {
             data.lang = lang;
             let (items, hits) = layout(&state, &data, (2560, 1440), &mut fixed);
             let t = texts(&items);
             let at = |name: &str| t.iter().find(|r| r.0 == name).unwrap().clone();
             let names = choice_names(Key::Interp, lang);
-            // "Desligada" is what runs, the three modes the refused step, struck through.
-            assert_eq!(at(names[0]).3, white(1.0), "{lang:?}");
-            for name in &names[1..] {
+            // "Leve" and "Câmera" need the flow: struck through. "Completa" runs through rife2x.
+            for name in &names[1..3] {
                 let step = at(name);
                 assert_eq!(step.3, white(0.26), "{lang:?} {name}");
                 assert!(items.iter().any(|i| matches!(i, DrawItem::Shape(s)
                     if s.color_a == white(0.66) && s.rect.x as f32 <= step.1 + 1.0
                         && (s.rect.y - step.2).abs() < 30)));
             }
-            // The reason under the last step, in this language.
+            assert_ne!(at(names[3]).3, white(0.26), "{lang:?}");
+            // The reason under the struck steps, above "Completa", in this language.
             let reason = at(Msg::NoOpticalFlow.text(lang));
-            assert!(reason.2 > at(names[3]).2, "{lang:?}");
-            // A click on a mode changes nothing; "Desligada" still answers.
+            assert!(reason.2 > at(names[2]).2, "{lang:?}");
+            assert!(reason.2 < at(names[3]).2, "{lang:?}");
+            // A click on a struck mode changes nothing; "Desligada" and "Completa" answer.
             assert!(
                 !hits
                     .iter()
-                    .any(|h| matches!(h.action, Action::Setting(Key::Interp, Some(1..))))
+                    .any(|h| matches!(h.action, Action::Setting(Key::Interp, Some(1 | 2))))
             );
-            answers(&hits, &[Action::Setting(Key::Interp, Some(0))]);
+            answers(
+                &hits,
+                &[
+                    Action::Setting(Key::Interp, Some(0)),
+                    Action::Setting(Key::Interp, Some(3)),
+                ],
+            );
         }
     }
 
