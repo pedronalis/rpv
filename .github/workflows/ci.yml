@@ -70,6 +70,10 @@ jobs:
     container:
       image: fedora:latest
     steps:
+      # Without git in the container the checkout is a plain tarball, and the release scripts need a repository.
+      - name: Install git for a real checkout
+        run: dnf install -y --setopt=install_weak_deps=False git
+
       - uses: actions/checkout@v4
 
       - name: Install Fedora toolchain and FFmpeg dev headers
