@@ -1772,15 +1772,16 @@ impl App {
                 Some(Notice::Subtitle)
             }
             KeyAction::ToggleInterp => {
-                use rpv::interp::Mode;
                 // The panel's path: the engine changes and the choice is written to `rpv.conf`.
                 self.change_setting(el, rpv::settings::Key::Interp, None);
                 let quality = self.gpu.as_ref().is_some_and(|g| g.image_quality_enabled());
                 let no_flow = self.gpu.as_ref().is_some_and(|g| g.no_optical_flow());
-                let mode = self.interp.mode;
-                Some(Notice::Interp(
-                    (!no_flow && (quality || mode == Mode::Off)).then_some(mode),
-                ))
+                Some(Notice::Interp(interp_notice(
+                    self.settings.interp,
+                    quality,
+                    no_flow,
+                    self.interp.unavailable.is_some(),
+                )))
             }
             KeyAction::Mute => {
                 if let Some(p) = &mut self.playback {
@@ -2144,6 +2145,7 @@ impl App {
         );
         self.subtitle_worker = Default::default();
         self.subtitle_scene = None;
+        self.main_style = Default::default();
         self.subtitle_revision = None;
         self.subtitle_ready = false;
         self.subtitle_attachments = std::sync::Arc::new(playback.demux.attachments().to_vec());
@@ -2311,6 +2313,7 @@ impl App {
             rpv::overlay::OverlayThread::new(p.demux.attachments(), self.opts.text_font.as_deref());
         self.subtitle_worker = Default::default();
         self.subtitle_scene = None;
+        self.main_style = Default::default();
         self.subtitle_revision = None;
         self.subtitle_ready = false;
         self.subtitle_attachments = std::sync::Arc::new(p.demux.attachments().to_vec());
@@ -2560,19 +2563,24 @@ impl App {
                 self.settings.prefer(key, &language.code);
             }
             _ => {
-                let Some(index) = picked(
-                    self.settings.active(key),
-                    choice.map(usize::from),
-                    Settings::choices(key),
-                ) else {
+                let active = self.settings.active(key);
+                let Some(mut index) =
+                    picked(active, choice.map(usize::from), Settings::choices(key))
+                else {
                     return;
                 };
-                // No interpolation mode runs on a card without optical flow: only "off" is taken.
-                if key == Key::Interp
-                    && index != 0
-                    && self.gpu.as_ref().is_some_and(|g| g.no_optical_flow())
-                {
-                    return;
+                // A card without optical flow takes only the modes that run without it: a click
+                // on another does nothing, the key steps over them.
+                if key == Key::Interp && self.gpu.as_ref().is_some_and(|g| g.no_optical_flow()) {
+                    let runs = |i: usize| rpv::settings::INTERP[i].runs_without_optical_flow();
+                    if choice.is_none() {
+                        while !runs(index) {
+                            index = (index + 1) % rpv::settings::INTERP.len();
+                        }
+                    }
+                    if !runs(index) || index == active {
+                        return;
+                    }
                 }
                 self.settings.choose(key, index);
             }
@@ -3277,11 +3285,14 @@ impl App {
                             .metadata;
                         // PQ or HLG.
                         let hdr = matches!(metadata.color.value.transfer, 16 | 18);
-                        // Without optical flow no mode runs: the engine is never built.
-                        let interp_available =
-                            self.interp.unavailable.is_none() && !gpu.no_optical_flow();
-                        let (mode, rife2x) =
-                            gpu.paired_mode(self.settings.interp, hdr, source, interp_available);
+                        // Without optical flow only rife2x runs: `paired_mode` turns the rest off.
+                        let (mode, rife2x) = gpu.paired_mode(
+                            self.settings.interp,
+                            hdr,
+                            source,
+                            self.interp.unavailable.is_none(),
+                            !gpu.no_optical_flow(),
+                        );
                         if (mode, rife2x) != (self.interp.mode, self.interp.rife2x) {
                             self.interp.mode = mode;
                             self.interp.rife2x = rife2x;
@@ -3597,7 +3608,7 @@ impl App {
                             let header = media.subtitle_header();
                             let main = revision.4.as_ref().map(|_| {
                                 self.main_style
-                                    .update(media.subtitle_index, media.subtitle_cues())
+                                    .update(media.subtitle_index, &header, media.subtitle_cues())
                                     .unwrap_or_else(|| "Default".into())
                             });
                             let cues = match &main {
@@ -4290,6 +4301,19 @@ fn end_step(
 
 /// The choice a click on a setting picks: choice `clicked`, or the one after `active` for a
 /// click on the setting's name; `None` for the choice already active.
+/// The mode the interpolation notice names after a key press: the one asked for, not the one
+/// the engine runs yet (it catches up a few frames later); `None` when it cannot run here.
+fn interp_notice(
+    asked: rpv::interp::Mode,
+    quality: bool,
+    no_flow: bool,
+    unavailable: bool,
+) -> Option<rpv::interp::Mode> {
+    use rpv::interp::Mode;
+    let runs = quality && !unavailable && (!no_flow || asked.runs_without_optical_flow());
+    (asked == Mode::Off || runs).then_some(asked)
+}
+
 fn picked(active: usize, clicked: Option<usize>, count: usize) -> Option<usize> {
     match clicked {
         Some(i) if i == active => None,
@@ -4633,9 +4657,9 @@ fn fill_stats(
     (interp, setting): (&rpv::interp::Interp, rpv::interp::Mode),
     gpu: &gpu::Gpu,
 ) {
-    // A card without optical flow runs no mode, whatever the setting: that is the reason shown.
+    // A card without optical flow runs only rife2x: a mode that needs the flow says so.
     let no_flow = gpu.no_optical_flow();
-    let off = if no_flow {
+    let off = if no_flow && !setting.runs_without_optical_flow() {
         Some(rpv::stats::InterpOff::Engine(
             rpv::stats::EngineReason::NoOpticalFlow,
         ))
@@ -4647,7 +4671,8 @@ fn fill_stats(
             gpu.interp_mode_off(),
         )
     };
-    let runs = gpu.image_quality_enabled() && interp.unavailable.is_none() && !no_flow;
+    let runs =
+        gpu.image_quality_enabled() && interp.unavailable.is_none() && (!no_flow || interp.rife2x);
     stats.interp_setting = setting;
     stats.interp = if runs {
         interp.mode
@@ -5716,6 +5741,33 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
         _ => ExitCode::SUCCESS,
+    }
+}
+
+#[cfg(test)]
+mod interp_notice_tests {
+    use super::interp_notice;
+    use rpv::interp::Mode;
+
+    #[test]
+    fn the_notice_names_the_mode_asked_for_or_unavailable() {
+        // The asked mode, whatever the engine still runs.
+        assert_eq!(
+            interp_notice(Mode::Camera, true, false, false),
+            Some(Mode::Camera)
+        );
+        assert_eq!(
+            interp_notice(Mode::Off, true, false, false),
+            Some(Mode::Off)
+        );
+        // An engine that failed on this file: unavailable, except "off".
+        assert_eq!(interp_notice(Mode::All, true, false, true), None);
+        assert_eq!(interp_notice(Mode::Off, true, false, true), Some(Mode::Off));
+        // Without the flow only "all" (rife2x) and "off" run.
+        assert_eq!(interp_notice(Mode::All, true, true, false), Some(Mode::All));
+        assert_eq!(interp_notice(Mode::Steady, true, true, false), None);
+        // Without the image chain nothing interpolates.
+        assert_eq!(interp_notice(Mode::All, false, false, false), None);
     }
 }
 

@@ -765,16 +765,29 @@ pub fn main_style(cues: &[crate::subtitle::Cue]) -> Option<String> {
 #[derive(Debug, Default)]
 pub struct MainStyle {
     track: Option<u32>,
+    header: u64,
     seen: std::collections::HashSet<(i64, u32)>,
     counts: Vec<(String, usize)>,
 }
 
 impl MainStyle {
-    /// Counts the events of `cues` not seen yet on `track`; returns the dialogue style.
-    pub fn update(&mut self, track: Option<u32>, cues: &[crate::subtitle::Cue]) -> Option<String> {
-        if track != self.track {
+    /// Counts the events of `cues` not seen yet on `track` of the script headed by `header`;
+    /// returns the dialogue style. Another track or another file's header starts over, so a
+    /// style elected in the previous file is never forced on names this one lacks.
+    pub fn update(
+        &mut self,
+        track: Option<u32>,
+        header: &str,
+        cues: &[crate::subtitle::Cue],
+    ) -> Option<String> {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        header.hash(&mut hasher);
+        let header = hasher.finish();
+        if track != self.track || header != self.header {
             *self = Self {
                 track,
+                header,
                 ..Self::default()
             };
         }
@@ -1221,7 +1234,7 @@ mod tests {
                 c
             })
             .collect();
-        assert_eq!(main.update(Some(2), &talk).as_deref(), Some("Main"));
+        assert_eq!(main.update(Some(2), "", &talk).as_deref(), Some("Main"));
         // The window moves to the opening: sung lines and one unplaced song line.
         let song: Vec<crate::subtitle::Cue> = (10..14)
             .map(|i| {
@@ -1233,7 +1246,7 @@ mod tests {
                 c
             })
             .collect();
-        assert_eq!(main.update(Some(2), &song).as_deref(), Some("Main"));
+        assert_eq!(main.update(Some(2), "", &song).as_deref(), Some("Main"));
         assert_eq!(
             main_style(&song).as_deref(),
             Some("OP"),
@@ -1241,7 +1254,32 @@ mod tests {
         );
         // Another track starts over.
         talk.truncate(1);
-        assert_eq!(main.update(Some(3), &song).as_deref(), Some("OP"));
+        assert_eq!(main.update(Some(3), "", &song).as_deref(), Some("OP"));
+    }
+
+    #[test]
+    fn another_file_on_the_same_track_elects_its_own_main_style() {
+        let cues = |style: &str, n: u32| -> Vec<crate::subtitle::Cue> {
+            (0..n)
+                .map(|i| {
+                    let mut c = ass_cue(style, "fala");
+                    std::sync::Arc::make_mut(c.ass.as_mut().unwrap()).read_order = i;
+                    c
+                })
+                .collect()
+        };
+        let mut main = MainStyle::default();
+        let first = cues("Main", 5);
+        assert_eq!(
+            main.update(Some(3), "Style: Main", &first).as_deref(),
+            Some("Main")
+        );
+        // The next episode, opened without closing the player: same track number, other styles.
+        let second = cues("Dialogue", 2);
+        assert_eq!(
+            main.update(Some(3), "Style: Dialogue", &second).as_deref(),
+            Some("Dialogue")
+        );
     }
 
     /// The two tracks of Bokurano 18, with their own style lines and events.
