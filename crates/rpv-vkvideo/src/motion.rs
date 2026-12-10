@@ -2421,7 +2421,11 @@ impl Motion {
         // Taken before any target is set: every request fits, none drops anything.
         let (a, b) = (self.upload(&flat)?, self.upload(&flat)?);
         let pair = self.analyze(&a, &b)?;
-        let picture = self.synth(&pair, &a, &b, &a, &b, 0.5, [0.0; 2], [0.0; 2], false)?;
+        // A diff-only engine (no optical flow) never synthesizes: rife2x invents the pictures.
+        let picture = match self.has_flow() {
+            true => Some(self.synth(&pair, &a, &b, &a, &b, 0.5, [0.0; 2], [0.0; 2], false)?),
+            false => None,
+        };
         drop((pair, picture, a, b));
         // The flat pair is stored at the module's own extent: where the file's pictures are stored
         // otherwise, its images leave here (after the card finished them), and the pool is
