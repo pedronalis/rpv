@@ -1356,7 +1356,7 @@ impl App {
             Action::Fullscreen => self.toggle_fullscreen(),
             Action::Tracks => self.ui.toggle(Panel::Tracks),
             Action::Info => self.ui.toggle(Panel::Info),
-            Action::Settings => self.ui.toggle(Panel::Settings),
+            Action::Settings => self.toggle_panel(Panel::Settings),
             Action::Setting(key, choice) => self.change_setting(el, key, choice),
             Action::Audio(index) => {
                 if let Err(e) = self.select_audio(index) {
@@ -1811,7 +1811,7 @@ impl App {
                 None
             }
             KeyAction::Panel(panel) => {
-                self.ui.toggle(panel);
+                self.toggle_panel(panel);
                 None
             }
             KeyAction::CancelNext => {
@@ -2626,6 +2626,13 @@ impl App {
         }
         if key == Key::AutoUpdate && self.settings.auto_update {
             self.updater.maybe_check_background(true);
+        }
+    }
+    /// Opens or closes `panel`; opening the settings checks for an update, so its row is current.
+    fn toggle_panel(&mut self, panel: rpv::ui::Panel) {
+        self.ui.toggle(panel);
+        if self.ui.panel == rpv::ui::Panel::Settings && self.settings.auto_update {
+            self.updater.check_quietly();
         }
     }
     /// Every subtitle look, the player's first.

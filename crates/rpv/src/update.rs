@@ -12,7 +12,8 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const RELEASE_API_URL: &str = "https://api.github.com/repos/pedronalis/rpv/releases/latest";
-pub const CHECK_INTERVAL: Duration = Duration::from_secs(12 * 3600);
+/// A release published while the player is closed shows on the next open after this much time.
+pub const CHECK_INTERVAL: Duration = Duration::from_secs(3600);
 
 /// Pinned Ed25519 public key used to verify `SHA256SUMS.txt.sig` on official GitHub Releases.
 /// Raw 32-byte hex: `73c371e22587d4103416de901f1d5bf10e1cad0c85d930ff29b06e1e301916e0`.
@@ -3062,9 +3063,21 @@ impl Updater {
         };
         let now = unix_now_secs();
         if !should_auto_check(now) {
+            eprintln!("rpv: auto-update check: skipped, checked less than an hour ago");
             return;
         }
         self.spawn_check(current, now, true);
+    }
+
+    /// A check that bypasses the interval and keeps errors quiet: opening the settings asks for
+    /// one, so the panel's update row is current.
+    pub fn check_quietly(&mut self) {
+        if self.in_flight || !matches!(self.status, Status::Idle) {
+            return;
+        }
+        if let Some(current) = current_version() {
+            self.spawn_check(current, unix_now_secs(), true);
+        }
     }
 
     pub fn check_now(&mut self) {
@@ -3105,8 +3118,9 @@ impl Updater {
                         save_check_state(now_secs, etag.as_deref(), Some(&current));
                     }
                     Ok(CheckOutcome::Available(_)) => {
-                        // Do not cache ETag as up-to-date while a newer version is pending.
-                        save_check_state(now_secs, None, None);
+                        // Neither the ETag nor the time is kept while a newer version is
+                        // pending: every open checks again and shows the notice until installed.
+                        save_check_state(0, None, None);
                     }
                     Err(e) if e.kind != UpdateErrorKind::Cancelled => {
                         save_check_state(
@@ -3119,8 +3133,14 @@ impl Updater {
                 }
             }
             let next = match res {
-                Ok(CheckOutcome::Available(release)) => Status::Available(release),
-                Ok(CheckOutcome::UpToDate { .. } | CheckOutcome::NotModified) => Status::UpToDate,
+                Ok(CheckOutcome::Available(release)) => {
+                    eprintln!("rpv: update check: {} available", release.version);
+                    Status::Available(release)
+                }
+                Ok(CheckOutcome::UpToDate { .. } | CheckOutcome::NotModified) => {
+                    eprintln!("rpv: update check: up to date ({current})");
+                    Status::UpToDate
+                }
                 Err(e) if e.kind == UpdateErrorKind::Cancelled => Status::Idle,
                 Err(e) if quiet_errors => {
                     eprintln!("rpv: auto-update check: {e}");
@@ -3639,6 +3659,9 @@ mod tests {
         assert!(check_due(100_000, 100_000 + interval));
         // Clock jumped backward -> due immediately instead of stalling forever.
         assert!(check_due(200_000, 100_000));
+        // A pending release is saved with time 0: the next open checks again.
+        let pending = parse_check_state(&format_check_state(0, None, None));
+        assert!(check_due(pending.last_secs.unwrap(), 1_700_000_000));
 
         // Legacy 1-line timestamp file still parses cleanly.
         let legacy = parse_check_state("1700000000\n");
