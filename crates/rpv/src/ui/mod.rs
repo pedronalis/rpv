@@ -323,7 +323,6 @@ impl Screen {
                     looks: crate::sub_style::all(&looks(self == Screen::Copia), values.sub_size),
                     values,
                     full_refused: true,
-                    no_optical_flow: false,
                     // The mockup's fonts, the look's first.
                     families: [
                         "Atkinson Hyperlegible",

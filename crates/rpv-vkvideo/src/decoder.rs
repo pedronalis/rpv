@@ -338,6 +338,16 @@ pub struct VkDecoder {
 }
 impl VkDecoder {
     pub fn new(ctx: &Arc<DeviceContext>, info: &StreamInfo) -> Result<Self> {
+        if ctx
+            .requirements
+            .codecs
+            .iter()
+            .all(|c| c.codec != info.codec)
+        {
+            return Err(Error::Unsupported(
+                "the card has no Vulkan Video for this codec".into(),
+            ));
+        }
         let backend = match info.codec {
             Codec::H264 => Backend::H264(H264Decoder::new(ctx, info)?),
             Codec::Hevc => Backend::Hevc(crate::hevc_decoder::HevcDecoder::new(ctx, info)?),

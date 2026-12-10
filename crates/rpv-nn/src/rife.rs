@@ -492,6 +492,8 @@ impl Rife {
         let load = |p: &Part| Model::parse(&read(&dir.join(&p.file))?, &p.sha256);
         let (pw, ph) = (w.div_ceil(64) * 64, h.div_ceil(64) * 64);
         let mut used = 0u64;
+        // The generic loop is 80-300 times slower than the packed variants: no int8, no RIFE.
+        Plan::probe(&*owner)?;
         let bank = Arc::new(crate::exec::PipelineBank::new(owner.clone())?);
         let head = Plan::new_with_bank(
             owner.clone(),

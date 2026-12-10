@@ -33,6 +33,10 @@ fn fixture(dir: &Path) -> std::path::PathBuf {
 }
 
 fn decode(path: &Path, ctx: &Arc<DeviceContext>) -> Vec<GpuFrame> {
+    try_decode(path, ctx).unwrap()
+}
+/// The decoded pictures, or the decoder's refusal (a format the card does not decode).
+fn try_decode(path: &Path, ctx: &Arc<DeviceContext>) -> rpv_core::Result<Vec<GpuFrame>> {
     let mut d = rpv_bridge::BridgeDemuxer::open(path).unwrap();
     let info = d
         .streams()
@@ -40,7 +44,7 @@ fn decode(path: &Path, ctx: &Arc<DeviceContext>) -> Vec<GpuFrame> {
         .find(|s| s.kind == StreamKind::Video)
         .unwrap()
         .clone();
-    let mut gpu = VkDecoder::new(ctx, &info).unwrap();
+    let mut gpu = VkDecoder::new(ctx, &info)?;
     let mut frames = Vec::new();
     while let Some(p) = d.read_packet().unwrap() {
         if p.stream != info.index {
@@ -51,7 +55,7 @@ fn decode(path: &Path, ctx: &Arc<DeviceContext>) -> Vec<GpuFrame> {
             frames.push(f);
         }
     }
-    frames
+    Ok(frames)
 }
 
 fn luma(f: &GpuFrame) -> (usize, Vec<f32>) {
@@ -1893,9 +1897,13 @@ fn check_smooth_warp(step: f64, disc: Option<f64>, t: f32, shift: f32) {
     for y in 0..ch - 1 {
         for x in 0..cw - 1 {
             let d = moved[y * cw + x];
-            off_range += usize::from(d < -0.15 || d > carried as f64 + 0.15);
+            // Where a's chroma kernel (taps 3 samples back) reaches past its entering edge, the
+            // clamped taps shift the phase up to ~0.17 px; elsewhere 0.15.
+            let clamped = (x as f64 * 2.0 + 1.0 - carried as f64) < 7.0;
+            let slack = if clamped { 0.2 } else { 0.15 };
+            off_range += usize::from(d < -0.15 || d > carried as f64 + slack);
             if far(x as f64 * 2.0 + 1.0, y as f64 * 2.0 + 1.0) {
-                off_far += usize::from((d - carried as f64).abs() > 0.15);
+                off_far += usize::from((d - carried as f64).abs() > slack);
                 if x == 0 {
                     edge = edge.max((d - carried as f64).abs());
                 }
@@ -2777,7 +2785,9 @@ fn synth_canvas_camera_matches_direct_lanczos_and_letterbox() {
         )
     };
     let a = motion.upload(&make_frame(0.0)).unwrap();
-    let b = motion.upload(&make_frame(3.0)).unwrap();
+    // A fraction of a pixel: a whole-pixel pan read exactly leaves no residual, and case 2's hold
+    // would have nothing to hold on.
+    let b = motion.upload(&make_frame(3.25)).unwrap();
     let pair = motion.analyze(&a, &b).unwrap();
 
     let d = &ctx.device;
@@ -3472,4 +3482,277 @@ fn camera_pairs_from_files() {
         last = Some((f[3].to_string(), b));
     }
     std::fs::write(result, rows).unwrap();
+}
+
+/// Our estimator (cards without the flow accelerator) finds the camera the accelerator finds on
+/// Pedro's real clips: the global vector of every pan pair within half a pixel.
+#[test]
+#[ignore = "flow accelerator and Pedro's media; run under the GPU guard"]
+fn our_estimator_finds_the_accelerators_camera() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/motion-fixtures");
+    let mut clips: Vec<_> = [dir.clone(), dir.join("cuts")]
+        .iter()
+        .flat_map(|d| std::fs::read_dir(d).unwrap())
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "mkv"))
+        .collect();
+    clips.sort();
+    let ctx = Arc::new(DeviceContext::headless().unwrap());
+    let (mut pans, mut close, mut worst) = (0, 0, 0.0f32);
+    let (mut agree, mut pairs) = (0, 0);
+    let (mut clips_with_pans, mut nv_off, mut unrefereed) = (0, 0, 0);
+    let (mut nv_time, mut our_time) = (std::time::Duration::ZERO, std::time::Duration::ZERO);
+    for clip in &clips {
+        let Ok(frames) = try_decode(clip, &ctx) else {
+            println!("{}: not decoded on this card", clip.display());
+            continue;
+        };
+        let frames = &frames[..frames.len().min(72)];
+        if frames.len() < 2 {
+            continue;
+        }
+        let f0 = &frames[0];
+        let mut nv = Motion::new(&ctx, f0.width, f0.height, 41_708_333).unwrap();
+        // SAFETY: this test is the only thread reading the environment here.
+        unsafe { std::env::set_var("RPV_TEST_NO_OPTICAL_FLOW", "1") };
+        let ours = Motion::new(&ctx, f0.width, f0.height, 41_708_333);
+        unsafe { std::env::remove_var("RPV_TEST_NO_OPTICAL_FLOW") };
+        let mut ours = ours.unwrap();
+        assert!(nv.has_flow() && ours.has_flow());
+        let mut clip_pans = 0;
+        for k in 0..frames.len() - 1 {
+            let (a, b) = (&frames[k], &frames[k + 1]);
+            let t = std::time::Instant::now();
+            let n = nv.analyze(a, b).unwrap().stats;
+            nv_time += t.elapsed();
+            let t = std::time::Instant::now();
+            let o = ours.analyze(a, b).unwrap().stats;
+            our_time += t.elapsed();
+            pairs += 1;
+            agree += usize::from(n.verdict() == o.verdict());
+            if n.verdict() != PairVerdict::Motion || n.global[0].hypot(n.global[1]) < 1.0 {
+                continue;
+            }
+            // Only where the referee finds a clear minimum (not on fades or past its search).
+            let Some(cpu) = cpu_global(a, b) else {
+                unrefereed += 1;
+                continue;
+            };
+            // The referee decides: the accelerator misses fast pans (videodrome-530 pair 9: 19
+            // pixels against 35, counted by eye on the sign's edge).
+            if (cpu[0] - n.global[0]).hypot(cpu[1] - n.global[1]) > 0.5 {
+                nv_off += 1;
+            }
+            let err = (o.global[0] - cpu[0]).hypot(o.global[1] - cpu[1]);
+            pans += 1;
+            clip_pans += 1;
+            close += usize::from(err <= 0.5);
+            worst = worst.max(err);
+            if err > 0.5 {
+                println!(
+                    "{} pair {k}: nv {:?} ours {:?} ({:?}) cpu {cpu:?}",
+                    clip.file_name().unwrap().to_string_lossy(),
+                    n.global,
+                    o.global,
+                    o.verdict(),
+                );
+            }
+        }
+        clips_with_pans += usize::from(clip_pans > 0);
+        println!(
+            "{}: {} pairs, {clip_pans} pans",
+            clip.file_name().unwrap().to_string_lossy(),
+            frames.len() - 1
+        );
+    }
+    println!(
+        "{close}/{pans} pan pairs within 0.5 px (worst {worst:.2}) over {clips_with_pans} clips, \
+         the accelerator off on {nv_off}, {unrefereed} without a referee; \
+         verdicts agree on {agree}/{pairs}; analysis nv {:?} ours {:?} per pair",
+        nv_time / pairs.max(1) as u32,
+        our_time / pairs.max(1) as u32
+    );
+    assert!(clips_with_pans >= 10, "{clips_with_pans} clips with pans");
+    // The pairs left over are ones the referee cannot settle either: a man moving in front of a
+    // blurred, still wall (film-636), a whip pan smeared sideways (videodrome-530, 0.6 px off
+    // vertically). The accelerator misses far more of the same pans.
+    assert!(close * 100 >= pans * 90, "{close}/{pans}");
+    assert!(
+        pans - close < nv_off,
+        "ours off on {}, the accelerator on {nv_off}",
+        pans - close
+    );
+}
+
+/// The camera by brute force on the CPU, a referee where the two estimators disagree: the shift
+/// of the central half that best matches b, refined by a parabola on each axis; source pixels.
+/// None where the match is not a clear minimum inside the search.
+fn cpu_global(a: &GpuFrame, b: &GpuFrame) -> Option<[f32; 2]> {
+    let (w, la) = luma(a);
+    let (_, lb) = luma(b);
+    let h = la.len() / w;
+    let sad = |dx: i32, dy: i32| -> f32 {
+        let mut s = 0.0;
+        for y in (h / 4..3 * h / 4).step_by(3) {
+            for x in (w / 4..3 * w / 4).step_by(3) {
+                let (bx, by) = (x as i32 + dx, y as i32 + dy);
+                s += (la[y * w + x] - lb[by as usize * w + bx as usize]).abs();
+            }
+        }
+        s
+    };
+    let mut best = (f32::MAX, 0, 0);
+    for dy in -24..=24 {
+        for dx in -48..=48 {
+            let c = sad(dx, dy);
+            if c < best.0 {
+                best = (c, dx, dy);
+            }
+        }
+    }
+    let (c, x, y) = best;
+    if x.abs() == 48 || y.abs() == 24 || c <= 0.0 {
+        return None;
+    }
+    let fit = |l: f32, r: f32| {
+        let f = 0.5 * (l - r) / (l - 2.0 * c + r).max(1e-6);
+        (f.abs() <= 0.5).then_some(f)
+    };
+    Some([
+        x as f32 + fit(sad(x - 1, y), sad(x + 1, y))?,
+        y as f32 + fit(sad(x, y - 1), sad(x, y + 1))?,
+    ])
+}
+
+#[test]
+#[ignore = "diagnostic"]
+fn estimator_vectors_on_one_pair() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/motion-fixtures");
+    let clip = std::env::var("CLIP").unwrap_or("videodrome-530.mkv".into());
+    let k: usize = std::env::var("PAIR").map_or(5, |v| v.parse().unwrap());
+    let ctx = Arc::new(DeviceContext::headless().unwrap());
+    let frames = decode(&dir.join(clip), &ctx);
+    let (a, b) = (&frames[k], &frames[k + 1]);
+    let mut nv = Motion::new(&ctx, a.width, a.height, 41_708_333).unwrap();
+    unsafe { std::env::set_var("RPV_TEST_NO_OPTICAL_FLOW", "1") };
+    let mut ours = Motion::new(&ctx, a.width, a.height, 41_708_333).unwrap();
+    unsafe { std::env::remove_var("RPV_TEST_NO_OPTICAL_FLOW") };
+    let pn = nv.analyze(a, b).unwrap();
+    let po = ours.analyze(a, b).unwrap();
+    println!("nv {:?} ours {:?}", pn.stats.global, po.stats.global);
+    let fnv = nv.debug_flow(&pn, 0).unwrap();
+    let fo = ours.debug_flow(&po, 0).unwrap();
+    let vw = a.width.div_ceil(4) as usize;
+    let mut hy = std::collections::BTreeMap::new();
+    let mut hx = std::collections::BTreeMap::new();
+    for (n, o) in fnv.iter().zip(&fo) {
+        hy.entry((n[1] as f32 / 32.0).round() as i32)
+            .or_insert([0; 2])[0] += 1;
+        hy.entry((o[1] as f32 / 32.0).round() as i32)
+            .or_insert([0; 2])[1] += 1;
+        hx.entry((o[0] as f32 / 32.0).round() as i32)
+            .or_insert([0; 2])[1] += 1;
+        hx.entry((n[0] as f32 / 32.0).round() as i32)
+            .or_insert([0; 2])[0] += 1;
+    }
+    let top = |h: &std::collections::BTreeMap<i32, [usize; 2]>| {
+        let mut v: Vec<_> = h.iter().map(|(k, c)| (*k, *c)).collect();
+        v.sort_by_key(|(_, c)| std::cmp::Reverse(c[0] + c[1]));
+        v.truncate(8);
+        v
+    };
+    println!("y [nv, ours]: {:?}", top(&hy));
+    println!("x [nv, ours]: {:?}", top(&hx));
+    // On textured blocks: which vector matches better by the estimator's own measure (8x8 SAD,
+    // whole pixels), and what each says vertically.
+    let (w, la) = luma(a);
+    let (_, lb) = luma(b);
+    let h = la.len() / w;
+    let px = |l: &[f32], x: i32, y: i32| {
+        l[y.clamp(0, h as i32 - 1) as usize * w + x.clamp(0, w as i32 - 1) as usize]
+    };
+    let sad = |ox: i32, oy: i32, v: [i32; 2]| -> f32 {
+        let mut s = 0.0;
+        for j in -2..6 {
+            for i in -2..6 {
+                s += (px(&la, ox + i, oy + j) - px(&lb, ox + i + v[0], oy + j + v[1])).abs();
+            }
+        }
+        s
+    };
+    let (mut textured, mut ours_better, mut nv_better) = (0, 0, 0);
+    let mut ty = std::collections::BTreeMap::new();
+    for (i, (n, o)) in fnv.iter().zip(&fo).enumerate() {
+        let (ox, oy) = ((i % vw) as i32 * 4, (i / vw) as i32 * 4);
+        let mut g = [0.0f32; 2];
+        for j in 0..4 {
+            for k in 0..4 {
+                let c = px(&la, ox + k, oy + j);
+                g[0] += (px(&la, ox + k + 1, oy + j) - c).abs();
+                g[1] += (px(&la, ox + k, oy + j + 1) - c).abs();
+            }
+        }
+        if g[1] / 16.0 < 0.03 {
+            continue;
+        }
+        textured += 1;
+        let r = |v: &[i16; 2]| {
+            [
+                (v[0] as f32 / 32.0).round() as i32,
+                (v[1] as f32 / 32.0).round() as i32,
+            ]
+        };
+        let (sn, so) = (sad(ox, oy, r(n)), sad(ox, oy, r(o)));
+        if so + 0.05 < sn {
+            ours_better += 1
+        } else if sn + 0.05 < so {
+            nv_better += 1
+        }
+        let e = ty.entry(r(o)[1]).or_insert([0; 2]);
+        e[1] += 1;
+        ty.entry(r(n)[1]).or_insert([0; 2])[0] += 1;
+    }
+    println!(
+        "textured (vertical edges) {textured}: ours lower SAD {ours_better}, nv lower {nv_better}"
+    );
+    println!("textured y [nv, ours]: {:?}", top(&ty));
+    for (x, y) in [(960, 520), (400, 300), (1500, 700), (700, 800), (1200, 200)] {
+        let i = y / 4 * vw + x / 4;
+        if i < fo.len() {
+            println!("({x},{y}): nv {:?} ours {:?}", fnv[i], fo[i]);
+        }
+    }
+    // Where forward and backward disagree (f + b(p + f) over 1.5 px), in 64-pixel cells.
+    let bnv = nv.debug_flow(&pn, 1).unwrap();
+    let bo = ours.debug_flow(&po, 1).unwrap();
+    let vh = fo.len() / vw;
+    for (name, f, b) in [("nv", &fnv, &bnv), ("ours", &fo, &bo)] {
+        let (cw, ch) = (vw.div_ceil(16), vh.div_ceil(16));
+        let mut cells = vec![0usize; cw * ch];
+        let mut off = 0;
+        for (i, v) in f.iter().enumerate() {
+            let (x, y) = (i % vw, i / vw);
+            let to = |c: usize, d: i16, n: usize| {
+                (c as f32 + d as f32 / 32.0 / 4.0)
+                    .round()
+                    .clamp(0.0, n as f32 - 1.0) as usize
+            };
+            let j = to(y, v[1], vh) * vw + to(x, v[0], vw);
+            let e = (v[0] as f32 + b[j][0] as f32).hypot(v[1] as f32 + b[j][1] as f32) / 32.0;
+            if e > 1.5 {
+                off += 1;
+                cells[y / 16 * cw + x / 16] += 1;
+            }
+        }
+        println!("{name}: {off}/{} blocks disagree", f.len());
+        for r in 0..ch {
+            let row: String = (0..cw)
+                .map(|c| match cells[r * cw + c] * 10 / 256 {
+                    0 => '.',
+                    n => char::from_digit(n.min(9) as u32, 10).unwrap(),
+                })
+                .collect();
+            println!("  {row}");
+        }
+    }
 }

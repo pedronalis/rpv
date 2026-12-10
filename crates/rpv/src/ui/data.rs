@@ -239,8 +239,6 @@ pub struct SettingsView {
     pub values: crate::settings::Settings,
     /// The engine refuses complete motion for this file (a restoration network runs).
     pub full_refused: bool,
-    /// The card has no optical-flow accelerator: every interpolation mode is unavailable.
-    pub no_optical_flow: bool,
     /// Every subtitle look, the player's own first; the active one is `values.sub_style`.
     pub looks: Vec<crate::sub_style::SubStyle>,
     /// The system's font families for the font list: the episode's attached ones first.
@@ -297,7 +295,6 @@ impl SettingsView {
             subtitle: language_choices(&values.sub_lang, streams, StreamKind::Subtitle, lang),
             values: values.clone(),
             full_refused: false,
-            no_optical_flow: false,
             looks: Vec::new(),
             families: Vec::new(),
             can_copy: false,

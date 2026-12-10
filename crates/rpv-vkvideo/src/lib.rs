@@ -51,6 +51,21 @@ pub struct Requirements {
     pub optical_flow: Option<u32>,
 }
 
+impl Requirements {
+    /// A device context without Vulkan Video: the card still runs the image graph and the
+    /// motion engine on pictures the processor decoded.
+    pub fn compute_only(family: u32) -> Self {
+        Self {
+            extensions: Vec::new(),
+            decode_family: family,
+            codecs: Vec::new(),
+            query_status: false,
+            unified_layouts: false,
+            optical_flow: None,
+        }
+    }
+}
+
 fn choose_output(
     flags: vk::VideoDecodeCapabilityFlagsKHR,
     coincide_format: bool,

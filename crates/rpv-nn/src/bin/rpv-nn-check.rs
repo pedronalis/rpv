@@ -171,7 +171,9 @@ fn open_gpu() -> Res<Arc<Gpu>> {
             .push(&mut have12)
             .push(&mut have13);
         instance.get_physical_device_features2(physical, &mut query);
-        let int8 = properties.api_version >= vk::API_VERSION_1_3
+        // `RPV_TEST_NO_INT8=1`: a device created without them (the generic loop's card).
+        let int8 = std::env::var_os("RPV_TEST_NO_INT8").is_none()
+            && properties.api_version >= vk::API_VERSION_1_3
             && have12.shader_int8 == vk::TRUE
             && have13.shader_integer_dot_product == vk::TRUE;
         let coop = if int8 {

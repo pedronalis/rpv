@@ -1971,7 +1971,6 @@ impl Gpu {
         hdr: bool,
         frame: &Frame,
         interp_available: bool,
-        optical_flow: bool,
     ) -> (rpv::interp::Mode, bool) {
         use rpv::stats::InterpOff;
         if let Some(off) = paired_mode_unavailable_guard(interp_available) {
@@ -1982,12 +1981,6 @@ impl Gpu {
             return off;
         }
         let (mode, rife2x) = self.paired_mode_of(setting, hdr, frame);
-        if let Some(why) = without_flow(optical_flow, rife2x, setting) {
-            let n = &mut self.quality_neural;
-            n.interp = rpv::interp::Mode::Off;
-            n.mode_off = why;
-            return (rpv::interp::Mode::Off, false);
-        }
         let beside_state = self.rife2x_beside_ro();
         let n = &mut self.quality_neural;
         if rife2x {
@@ -2186,8 +2179,9 @@ impl Gpu {
         }
         let bits = self.timestamp_bits();
         let costs = self.cost_key(Some(hash), size, true, [0; 32]);
-        let (fma, coop, coop_subgroup, storage16, has_memory_budget, queue, family) = (
+        let (fma, int8, coop, coop_subgroup, storage16, has_memory_budget, queue, family) = (
             self.quality_fma,
+            self.quality_int8,
             self.quality_coop,
             self.quality_coop_subgroup,
             self.quality_storage16,
@@ -2204,7 +2198,7 @@ impl Gpu {
                 let owner: Arc<dyn DeviceOwner> = Arc::new(Owner {
                     ctx,
                     fma,
-                    int8: true,
+                    int8,
                     coop,
                     coop_subgroup,
                     storage16,
@@ -5092,20 +5086,6 @@ fn paired_mode_unavailable_guard(interp_available: bool) -> Option<(rpv::interp:
     (!interp_available).then_some((rpv::interp::Mode::Off, false))
 }
 
-/// Without the optical-flow accelerator only rife2x interpolates: any other answer turns off,
-/// with the card as the reason when the setting asked for a mode.
-fn without_flow(
-    optical_flow: bool,
-    rife2x: bool,
-    setting: rpv::interp::Mode,
-) -> Option<Option<rpv::stats::InterpOff>> {
-    (!optical_flow && !rife2x).then(|| {
-        (setting != rpv::interp::Mode::Off).then_some(rpv::stats::InterpOff::Engine(
-            rpv::stats::EngineReason::NoOpticalFlow,
-        ))
-    })
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PairedSubmitGate {
     ReleaseMotionFailed,
@@ -5767,21 +5747,6 @@ mod tests {
             Some((rpv::interp::Mode::Off, false))
         );
         assert_eq!(paired_mode_unavailable_guard(true), None);
-    }
-
-    #[test]
-    fn without_optical_flow_only_rife2x_interpolates() {
-        use rpv::interp::Mode;
-        use rpv::stats::{EngineReason, InterpOff};
-        let card = Some(Some(InterpOff::Engine(EngineReason::NoOpticalFlow)));
-        // rife2x needs no flow: it runs whatever the card.
-        assert_eq!(without_flow(false, true, Mode::All), None);
-        // Every classic answer turns off on such a card, with the card as the reason.
-        assert_eq!(without_flow(false, false, Mode::All), card);
-        assert_eq!(without_flow(false, false, Mode::Camera), card);
-        assert_eq!(without_flow(false, false, Mode::Off), Some(None));
-        // With the accelerator nothing changes.
-        assert_eq!(without_flow(true, false, Mode::Camera), None);
     }
 
     #[test]
