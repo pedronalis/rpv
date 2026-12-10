@@ -311,8 +311,14 @@ impl Gpu {
                 "a placa não tem dynamic rendering e synchronization2 do Vulkan 1.3".into(),
             );
         }
-        let mut video_requirements =
-            rpv_vkvideo::probe(&entry, &instance, pdev).filter(|_| q12.timeline_semaphore != 0);
+        let decodes = rpv_vkvideo::probe(&entry, &instance, pdev)
+            // Test hook: a card without Vulkan Video (an old integrated Intel's case).
+            .filter(|_| std::env::var_os("RPV_TEST_NO_VULKAN_VIDEO").is_none());
+        let video_decode = decodes.is_some();
+        // Without Vulkan Video the context still carries the image graph and the motion engine.
+        let mut video_requirements = decodes
+            .or_else(|| Some(rpv_vkvideo::Requirements::compute_only(family)))
+            .filter(|_| q12.timeline_semaphore != 0);
         // Test hook: a card without the optical-flow accelerator (an RTX 2070 tester's case).
         if std::env::var_os("RPV_TEST_NO_OPTICAL_FLOW").is_some()
             && let Some(r) = video_requirements.as_mut()
@@ -337,7 +343,7 @@ impl Gpu {
         let device_props = properties.properties;
         // The card in a tester's log: which one, which driver, and whether interpolation can run.
         eprintln!(
-            "rpv: gpu: {} driver={} {} (0x{:x}) optical_flow={}",
+            "rpv: gpu: {} driver={} {} (0x{:x}) video_decode={} optical_flow={}",
             device_props
                 .device_name_as_c_str()
                 .unwrap_or(c"?")
@@ -351,6 +357,7 @@ impl Gpu {
                 .unwrap_or(c"?")
                 .to_string_lossy(),
             device_props.driver_version,
+            if video_decode { "yes" } else { "no" },
             if video_requirements
                 .as_ref()
                 .is_some_and(|r| r.optical_flow.is_some())
