@@ -2,7 +2,7 @@
 name: rpv-R2Kf
 scale: 2
 use_amp: true
-amp_bf16: false
+amp_bf16: true   # from 112370 on: fp16 forward overflowed (11 NaN losses in a row, finite weights) at 112360
 use_channels_last: true
 fast_matmul: false
 use_compile: false

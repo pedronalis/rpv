@@ -114,6 +114,15 @@ class Targets(unittest.TestCase):
         self.assertEqual(sizes[0], (36, 36))
         self.assertEqual(len(sizes), 3 * 3 + 1)
 
+    def test_2x_tiles_with_margin_give_the_picture_of_the_whole_frame(self):
+        from scipy.ndimage import uniform_filter
+        frame = np.random.default_rng(5).integers(0, 255, (70, 90, 3)).astype(np.uint8)
+
+        def up(ycc):                                              # reaches 2 source pixels, then doubles
+            b = uniform_filter(ycc.astype(np.float32), (5, 5, 1), mode="nearest").astype(np.uint8)
+            return b.repeat(2, 0).repeat(2, 1)
+        np.testing.assert_array_equal(gates.tiled(up, 32, 4, scale=2)(frame), up(frame))
+
     def test_a_stopped_run_keeps_its_finished_shots(self):
         import tempfile
         frames = np.full((3, 40, 48, 3), 120, np.uint8)

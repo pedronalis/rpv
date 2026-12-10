@@ -127,18 +127,21 @@ def read_frames(name, path, start, count, size, folder=None):
     return planes.transpose(0, 2, 3, 1)   # (n, h, w, 3) Y' Cb Cr, coded
 
 
-def tiled(apply, tile=640, margin=16):
-    """`apply` of a 1x network run tile by tile: the whole 1080-line frame does not fit the CPU guard's 4 GB. Every
-    tile carries `margin` source pixels of context, thrown away (more than the reach of the network's convolutions,
-    so the picture equals the one of the whole frame)."""
+def tiled(apply, tile=640, margin=24, scale=1):
+    """`apply` of a network run tile by tile: the whole 1080-line frame (1x) and a 720-line frame through the 64x16 2x
+    network do not fit the CPU guard's 4 GB. Every tile carries `margin` source pixels of context, thrown away (more
+    than the reach of the network's convolutions, 18 for 64x16, so the picture equals the one of the whole frame)."""
+    s = scale
+
     def run(frame):
         h, w = frame.shape[:2]
-        out = np.empty_like(frame)
+        out = np.empty((h * s, w * s) + frame.shape[2:], frame.dtype)
         for y in range(0, h, tile):
             for x in range(0, w, tile):
                 y0, x0 = max(y - margin, 0), max(x - margin, 0)
                 part = apply(np.ascontiguousarray(frame[y0:min(y + tile + margin, h), x0:min(x + tile + margin, w)]))
-                out[y:y + tile, x:x + tile] = part[y - y0:y - y0 + tile, x - x0:x - x0 + tile]
+                ty, tx = min(tile, h - y), min(tile, w - x)
+                out[y * s:(y + ty) * s, x * s:(x + tx) * s] = part[(y - y0) * s:(y - y0 + ty) * s, (x - x0) * s:(x - x0 + tx) * s]
         return out
     return run
 
@@ -261,7 +264,7 @@ def main(argv):
     mine, v1 = structure(model), structure(installed_model(INSTALLED_1X if one else INSTALLED))
     sha = hashlib.sha256(Path(a.model).read_bytes()).hexdigest()
     resume = Resume(Path(f"{a.json}.{sha[:12]}.partial") if a.json else None)
-    shots = flicker(tiled(apply), SHOTS_1X, 1, FRAMES_1X, resume) if one else flicker(apply, resume=resume)
+    shots = flicker(tiled(apply), SHOTS_1X, 1, FRAMES_1X, resume) if one else flicker(tiled(apply, 320, 48, scale=2), resume=resume)
     baseline = json.loads(Path(a.baseline).read_text())["flicker"]["shots"] if a.baseline else None
     result = dict(model=str(a.model), sha256=sha, targets=a.targets,
                   tiles={level: resume.get(f"tiles {a.targets} {level}", lambda: tiles(apply, level, a.targets))
