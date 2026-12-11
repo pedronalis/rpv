@@ -1,0 +1,38 @@
+# Native Interpolation Benchmark & Lossless GPU Optimization
+
+Goal: Make RPV's native motion estimation and interpolation run smoothly at 1080p and 4K / 60 Hz on mid-range GPUs (RTX 2070) without losing image quality, backed by an in-player per-pass benchmark with a quality gate.
+
+## Contracts
+- 100% in-house Rust + WGSL shaders; zero third-party models, shaders, or new Cargo dependencies.
+- Keep `rife2x` (`Completa` anime neural fallback) and `Restaurada` untouched in this cycle.
+- Every optimization preserves or improves quality: `global` within `<= 0.05 px` (or exact), `verdict` identical across all 20 real cuts + scenes, `warp` checksum identical where lossless, `blend`/`synth`/`synth_canvas` PSNR `>= 52 dB` and `max_abs_diff <= 1/255`.
+- All builds/CPU tests run via `scripts/cpu-proof-guard.py --heavy -- ...`; offscreen GPU proofs via `scripts/phase7-offscreen-guard.py -- ...`; whole-player timing proofs via `/home/pedro/dev/active/rpv/scripts/phase3-screen-guard.py` inside `hypr-isolado`.
+- Base: `main` `6235378` (code identical to installed `v2026.12.9` SHA-256 `49fb19ccf5b5066e4be48bcb1061d0cbc943e9ec4ca88431274efae5b24e85c0`), branch `perf/interp-nativa-opt`, worktree `/home/pedro/dev/worktrees/rpv-interp-opt`. No push/PR until `"publica agora"`.
+
+## Stages
+
+- [x] 0. Per-pass GPU/wall benchmark + quality gate (`rpv-motion-bench` and `rpv --bench-interp` with Windows file output and `--compare`).
+  - Proof: `cargo test -p rpv-vkvideo --lib` (51/51), `cargo check --target x86_64-pc-windows-gnu -p rpv` (ok), `phase7-offscreen-guard.py -- ... rpv-motion-bench --native-only --quick` and NVOF baseline (`0` validation errors, `0` Xids).
+  - Baseline (RTX 3080 Ti, `validation=true`, p50 GPU / wall):
+    - `1080p_nv12`: `analysis_total` `12.08 ms / 15.90 ms` (`est_search 8.10 ms`, `pair 1.78 ms`, `est_settle 1.43 ms`, `est_global 0.39 ms`, `classify_total 0.35 ms`), `blend_total 1.14 ms`, `synth 0.46 ms`, `synth_canvas_camera 0.40 ms`, `synth_canvas_all 1.67 ms`, `upload_pack_cpu 3.32 ms`.
+    - `1080p_to_4k`: `analysis_total 11.77 ms / 14.95 ms`, `synth_canvas_camera 1.53 ms`, `synth_canvas_all 5.60 ms` (`7.54 ms` NVOF).
+    - `4k_to_4k`: `analysis_total 12.59 ms / 15.65 ms`, `classify_total 0.50 ms`, `synth_canvas_camera 1.54 ms`, `synth_canvas_all 7.10 ms`, `upload_pack_cpu 23.90 ms`.
+    - NVOF `1080p_nv12`: `analysis_total 11.06 ms / 13.16 ms` (`nvof 9.58 ms`, `pair 0.97 ms`).
+  - Risk: Exceeding 60 s offscreen budget if iterations are too high; mitigated by `--quick` (4 measured iters) and focused synthetic matrix.
+- [ ] 1. Draw-first submit (`main.rs` + `interp.rs`), single-submit native analysis, 60 Hz lookahead cadence, double-buffered `classify`, `DEVICE_LOCAL` stats without PCIe histogram atomics, mode-tailored `CameraOnly` analysis (L3+L2 cut check) + `est_down` 2-slot cache + tiled `est_global` + early-out/parallel `est_settle` + lazy `blend_scratch`.
+  - Proof: `rpv-motion-bench --compare` (baseline vs stage 1), `real_cuts_are_held` + `camera_motion_*` in `motion_gpu` under `RPV_TEST_NO_OPTICAL_FLOW=1`, 60 Hz `hypr-isolado` proof (~5 min).
+  - Risk: `CameraOnly` cut detection missing a subtle cut; validated immediately against all 20 real cuts in `real_cuts_are_held`.
+- [ ] 2. Hardware `textureSampleLevel` in `classify`, workgroup `hold` reduction, precomputed `moves_alone` bits 1–2, shared-memory `warp_rows`/`warp_cols`, `stride()` `synth_cost` tracking, precise `COMPUTE_SHADER` barriers, and dedicated low-priority compute queue.
+  - Proof: `rpv-motion-bench --compare` (`warp` checksum exact), `motion_gpu` fixed-object/coat/robot/hold/all tests (NVOF + native), 60 Hz `hypr-isolado` proof for both NVOF and native (~5 min).
+  - Risk: Queue family/DPB interaction on `VK_LAYER_KHRONOS_validation`; mitigated by using 2nd queue in Family 0 when `queueCount >= 2`.
+- [ ] 3. Shared-memory separable 2D `blend` (`f16` scratch, split luma/chroma) and conflict-free 4K `synth_canvas`/`synth` (`warp` uniformity fast-paths, `16×16` planar tile, trig recurrence, uniform-`first` `Completa` path).
+  - Proof: `rpv-motion-bench --compare` (`PSNR >= 52 dB`, `max_abs_diff <= 1/255` on NV12 & P010), `motion_gpu` blend/synth/canvas tests (~4 min).
+  - Risk: `f16` quantization on 10-bit P010; gated by `max_abs_diff <= 1/255`.
+- [ ] 4. Fine `est_search` (`u8` pyramid, shared `s` and `1-s` tiles, `O(1)` overlap + bit-identical early-exit, candidate dedup) + zero-copy CPU `pack()`, final CI + `hypr-isolado` + atomic install to `~/.local/bin/rpv`.
+  - Proof: `rpv-motion-bench --compare baseline final` (native & NVOF), `rpv --bench-interp`, full `fmt`/`clippy`/Windows check/lib tests, `motion_gpu`, `hypr-isolado` 60 Hz timing + visual dump, atomic install + shader warm (~10 min).
+  - Risk: Kernel `Xid` latch or base drift before install; checked before install.
+
+## Decisions & Discarded Approaches
+- **Discarded:** Per-thread Felzenszwalb-Huttenlocher EDT in `warp_cols` (`v[540]+z[541]` = 4.3 KB/thread causes register spill to VRAM). Replaced with 1-WG-per-row / 1-WG-per-col shared-memory EDT.
+- **Discarded:** Naive skipping of `hold_cell` in `Mode::All` (`Completa`), because `held_pair()` runs before `pc.local == 0u` check. Instead, skip `hold_cell` only in `Mode::Steady` (`Leve`), and skip `match_bits` + `warp_*` in `Mode::All`.
+- **Discarded:** Sharing `match_bits` -> `hold_cell` at `scale == 2` (4K), where `unit/2 = 1` shifts sampling by `(1, 1)` px. Share only when `scale == 1`.

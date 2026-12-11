@@ -48,6 +48,11 @@ struct Opts {
     cadence_dedup: Option<bool>,
     /// `--fullscreen`: open in fullscreen rather than windowed.
     fullscreen: bool,
+    bench_interp: bool,
+    bench_interp_out: Option<std::path::PathBuf>,
+    bench_native_only: bool,
+    bench_with_cold: bool,
+    bench_compare: Option<(std::path::PathBuf, std::path::PathBuf)>,
 }
 
 impl Opts {
@@ -136,11 +141,35 @@ fn parse_args_from(args: impl Iterator<Item = String>) -> Result<Opts, String> {
         interp: None,
         cadence_dedup: None,
         fullscreen: false,
+        bench_interp: false,
+        bench_interp_out: None,
+        bench_native_only: false,
+        bench_with_cold: false,
+        bench_compare: None,
     };
-    let mut args = args;
+    let mut args = args.peekable();
     while let Some(a) = args.next() {
         match a.as_str() {
             "--fullscreen" => opts.fullscreen = true,
+            "--bench-interp" => {
+                opts.bench_interp = true;
+                if let Some(next) = args.peek()
+                    && !next.starts_with('-')
+                {
+                    opts.bench_interp_out = Some(args.next().unwrap().into());
+                }
+            }
+            "--bench-native-only" => opts.bench_native_only = true,
+            "--bench-with-cold" => opts.bench_with_cold = true,
+            "--bench-compare" => {
+                let a = args
+                    .next()
+                    .ok_or("--bench-compare precisa de <antes.json> <depois.json>")?;
+                let b = args
+                    .next()
+                    .ok_or("--bench-compare precisa de <antes.json> <depois.json>")?;
+                opts.bench_compare = Some((a.into(), b.into()));
+            }
             "--hdr" => {
                 opts.hdr = true;
                 opts.image_quality = Some(true);
@@ -5492,6 +5521,81 @@ fn log_window_geometry(window: Option<&Window>, event: &str, scale: Option<f64>)
     }
 }
 
+fn default_bench_path() -> std::path::PathBuf {
+    #[cfg(windows)]
+    if let Some(dir) = std::env::var_os("LOCALAPPDATA") {
+        return std::path::PathBuf::from(dir)
+            .join("rpv")
+            .join("bench-interp.json");
+    }
+    std::path::PathBuf::from("bench-interp.json")
+}
+
+fn run_bench_cli(opts: &Opts) -> ExitCode {
+    use rpv_vkvideo::bench::{
+        BenchConfig, compare_reports, format_summary, from_json, run_benchmark, to_json,
+    };
+    if let Some((before_path, after_path)) = &opts.bench_compare {
+        let Ok(before_str) = std::fs::read_to_string(before_path) else {
+            eprintln!("rpv: lendo {}", before_path.display());
+            return ExitCode::FAILURE;
+        };
+        let Ok(after_str) = std::fs::read_to_string(after_path) else {
+            eprintln!("rpv: lendo {}", after_path.display());
+            return ExitCode::FAILURE;
+        };
+        let (Ok(before), Ok(after)) = (from_json(&before_str), from_json(&after_str)) else {
+            eprintln!("rpv: JSON inválido em --bench-compare");
+            return ExitCode::FAILURE;
+        };
+        let cmp = compare_reports(&before, &after);
+        println!("{}", cmp.summary);
+        eprintln!("{}", cmp.summary);
+        return if cmp.passed {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
+    let cfg = BenchConfig {
+        native_only: opts.bench_native_only,
+        quick: false,
+        with_cold: opts.bench_with_cold,
+    };
+    let report = match run_benchmark(&cfg) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("rpv: --bench-interp: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let summary = format_summary(&report);
+    let json_path = opts
+        .bench_interp_out
+        .clone()
+        .unwrap_or_else(default_bench_path);
+    if let Some(parent) = json_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let txt_path = json_path.with_extension("txt");
+    if let Err(e) = std::fs::write(&json_path, to_json(&report)) {
+        eprintln!("rpv: gravando {}: {e}", json_path.display());
+        return ExitCode::FAILURE;
+    }
+    let _ = std::fs::write(&txt_path, &summary);
+    println!("{summary}");
+    println!("Saved JSON: {}", json_path.display());
+    println!("Saved TXT:  {}", txt_path.display());
+    eprintln!(
+        "rpv: --bench-interp salvo em {} e {}",
+        json_path.display(),
+        txt_path.display()
+    );
+    ExitCode::SUCCESS
+}
+
 fn main() -> ExitCode {
     #[cfg(windows)]
     log_without_console();
@@ -5511,6 +5615,9 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if opts.bench_interp || opts.bench_compare.is_some() {
+        return run_bench_cli(&opts);
+    }
     if opts.automated()
         && let Some(path) = &opts.file
     {

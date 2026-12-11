@@ -434,7 +434,64 @@ impl DeviceContext {
             .map(|c| c.read().unwrap_or_else(|e| e.into_inner()))
     }
 
+    pub fn device_name(&self) -> String {
+        let props = unsafe { self.instance.get_physical_device_properties(self.pdev) };
+        unsafe { CStr::from_ptr(props.device_name.as_ptr()) }
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    pub fn driver_version(&self) -> u32 {
+        unsafe { self.instance.get_physical_device_properties(self.pdev) }.driver_version
+    }
+
+    pub fn timestamp_period(&self) -> f32 {
+        unsafe { self.instance.get_physical_device_properties(self.pdev) }
+            .limits
+            .timestamp_period
+    }
+
+    pub fn queue_timestamp_valid_bits(&self, family: u32) -> u32 {
+        let families = unsafe {
+            self.instance
+                .get_physical_device_queue_family_properties(self.pdev)
+        };
+        families
+            .get(family as usize)
+            .map_or(0, |q| q.timestamp_valid_bits)
+    }
+
+    pub fn validation_enabled(&self) -> bool {
+        self.validation.is_some()
+            || std::env::var("VK_INSTANCE_LAYERS")
+                .is_ok_and(|v| v.contains("VK_LAYER_KHRONOS_validation"))
+    }
+
     pub fn headless() -> Result<Self> {
+        let (entry, instance) = Self::create_headless_instance()?;
+        let result = Self::create_headless(entry.clone(), instance.clone());
+        if result.is_err() {
+            unsafe { instance.destroy_instance(None) };
+        }
+        result
+    }
+
+    /// Creates a windowless compute context without requiring Vulkan Video decode queues,
+    /// prioritizing discrete GPUs (used by `--bench-interp` on cards like RTX 2070 or iGPU+dGPU laptops).
+    pub fn headless_compute() -> Result<Self> {
+        Self::headless_compute_with_flow(true)
+    }
+
+    pub fn headless_compute_with_flow(allow_nvof: bool) -> Result<Self> {
+        let (entry, instance) = Self::create_headless_instance()?;
+        let result = Self::create_headless_compute(entry.clone(), instance.clone(), allow_nvof);
+        if result.is_err() {
+            unsafe { instance.destroy_instance(None) };
+        }
+        result
+    }
+
+    fn create_headless_instance() -> Result<(ash::Entry, ash::Instance)> {
         let entry = unsafe { ash::Entry::load() }.map_err(|e| Error::Unsupported(e.to_string()))?;
         let app = vk::ApplicationInfo::default()
             .application_name(c"rpv-vkvideo")
@@ -453,11 +510,126 @@ impl DeviceContext {
             )
         }
         .map_err(vk_error)?;
-        let result = Self::create_headless(entry.clone(), instance.clone());
-        if result.is_err() {
-            unsafe { instance.destroy_instance(None) };
+        Ok((entry, instance))
+    }
+
+    fn create_headless_compute(
+        entry: ash::Entry,
+        instance: ash::Instance,
+        allow_nvof: bool,
+    ) -> Result<Self> {
+        let validation = validation_layer::Validation::new(&entry, &instance)?;
+        let mut devices = unsafe { instance.enumerate_physical_devices() }.map_err(vk_error)?;
+        devices.sort_by_key(|&pdev| {
+            let ty = unsafe { instance.get_physical_device_properties(pdev) }.device_type;
+            match ty {
+                vk::PhysicalDeviceType::DISCRETE_GPU => 0,
+                vk::PhysicalDeviceType::INTEGRATED_GPU => 1,
+                vk::PhysicalDeviceType::VIRTUAL_GPU => 2,
+                vk::PhysicalDeviceType::OTHER => 3,
+                vk::PhysicalDeviceType::CPU => 4,
+                _ => 5,
+            }
+        });
+        for pdev in devices {
+            let exts = match unsafe { instance.enumerate_device_extension_properties(pdev) } {
+                Ok(e) => e,
+                Err(_) => continue,
+            };
+            let has = |name: &CStr| {
+                exts.iter()
+                    .any(|e| e.extension_name_as_c_str().ok() == Some(name))
+            };
+            let families = unsafe { instance.get_physical_device_queue_family_properties(pdev) };
+            let Some(compute_family) = families
+                .iter()
+                .position(|q| q.queue_flags.contains(vk::QueueFlags::COMPUTE))
+            else {
+                continue;
+            };
+            let mut f12 = vk::PhysicalDeviceVulkan12Features::default();
+            let mut f13 = vk::PhysicalDeviceVulkan13Features::default();
+            let mut supported = vk::PhysicalDeviceFeatures2::default()
+                .push(&mut f12)
+                .push(&mut f13);
+            unsafe { instance.get_physical_device_features2(pdev, &mut supported) };
+            if f12.timeline_semaphore == 0 || f13.synchronization2 == 0 {
+                continue;
+            }
+            let mut optical_flow_family = None;
+            let mut flow_features = vk::PhysicalDeviceOpticalFlowFeaturesNV::default();
+            if allow_nvof
+                && std::env::var_os("RPV_TEST_NO_OPTICAL_FLOW").is_none()
+                && has(ash::nv::optical_flow::NAME)
+            {
+                let mut f = vk::PhysicalDeviceFeatures2::default().push(&mut flow_features);
+                unsafe { instance.get_physical_device_features2(pdev, &mut f) };
+                if flow_features.optical_flow != 0 {
+                    optical_flow_family = families
+                        .iter()
+                        .position(|q| q.queue_flags.contains(vk::QueueFlags::OPTICAL_FLOW_NV))
+                        .map(|i| i as u32);
+                }
+            }
+            let priority = [1.0];
+            let mut queues = vec![
+                vk::DeviceQueueCreateInfo::default()
+                    .queue_family_index(compute_family as u32)
+                    .queue_priorities(&priority),
+            ];
+            if let Some(f) = optical_flow_family
+                && f != compute_family as u32
+            {
+                queues.push(
+                    vk::DeviceQueueCreateInfo::default()
+                        .queue_family_index(f)
+                        .queue_priorities(&priority),
+                );
+            }
+            let mut req = Requirements::compute_only(compute_family as u32);
+            req.optical_flow = optical_flow_family;
+            if optical_flow_family.is_some() {
+                req.extensions.push(ash::nv::optical_flow::NAME);
+            }
+            let extensions: Vec<_> = req.extensions.iter().map(|e| e.as_ptr()).collect();
+            let mut flow = vk::PhysicalDeviceOpticalFlowFeaturesNV::default().optical_flow(true);
+            let mut f12 = vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true);
+            let mut f13 = vk::PhysicalDeviceVulkan13Features::default().synchronization2(true);
+            let mut info = vk::DeviceCreateInfo::default()
+                .queue_create_infos(&queues)
+                .enabled_extension_names(&extensions)
+                .push(&mut f12)
+                .push(&mut f13);
+            if req.optical_flow.is_some() {
+                info = info.push(&mut flow);
+            }
+            let device = match unsafe { instance.create_device(pdev, &info, None) } {
+                Ok(d) => d,
+                Err(_) => continue,
+            };
+            let decode = (req.decode_family, unsafe {
+                device.get_device_queue(req.decode_family, 0)
+            });
+            let optical_flow = req
+                .optical_flow
+                .map(|f| (f, unsafe { device.get_device_queue(f, 0) }));
+            return Ok(Self {
+                entry,
+                instance,
+                pdev,
+                device,
+                decode,
+                compute_family: compute_family as u32,
+                optical_flow,
+                requirements: req,
+                submit_lock: std::sync::Mutex::new(()),
+                pipeline_cache: None,
+                validation,
+            });
         }
-        result
+        Err(Error::Unsupported(
+            "no Vulkan 1.3 compute device with timeline_semaphore + synchronization2".into(),
+        ))
     }
 
     fn create_headless(entry: ash::Entry, instance: ash::Instance) -> Result<Self> {
@@ -650,7 +822,8 @@ mod video_session;
 mod av1_decoder;
 mod grain;
 mod motion;
-pub use motion::{CanvasHold, CanvasTarget, Motion, Pair, PairStats, PairVerdict};
+pub mod bench;
+pub use motion::{BenchTimings, CanvasHold, CanvasTarget, Motion, Pair, PairStats, PairVerdict};
 
 mod vp9_validate;
 

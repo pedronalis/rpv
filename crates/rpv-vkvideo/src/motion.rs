@@ -313,6 +313,231 @@ struct ClassifyInFlight {
     _earlier: Option<Arc<PairFlow>>,
 }
 
+/// Per-pass timing breakdown collected by `Motion::enable_bench_probe` + `take_bench_timings`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BenchTimings {
+    pub luma_ms: f64,
+    pub est_down_ms: f64,
+    pub est_global_ms: f64,
+    pub est_pick_ms: f64,
+    pub est_settle_ms: f64,
+    pub est_search_ms: f64,
+    pub nvof_ms: f64,
+    pub pair_ms: f64,
+    pub stats_read_cpu_ms: f64,
+    pub classify_ms: f64,
+    pub warp_seed_ms: f64,
+    pub warp_rows_ms: f64,
+    pub warp_cols_ms: f64,
+    pub blend_align_ms: f64,
+    pub blend_mean_ms: f64,
+    pub blend_max_ms: f64,
+    pub blend_mix_ms: f64,
+    pub synth_ms: f64,
+    pub synth_canvas_ms: f64,
+    pub upload_pack_cpu_ms: f64,
+}
+
+const BENCH_QUERIES: u32 = 34;
+const BENCH_LUMA_MASK: u32 = 1 << 0;
+const BENCH_EST_MASK: u32 = 1 << 1;
+const BENCH_PAIR_MASK: u32 = 1 << 2;
+const BENCH_CLASSIFY_MASK: u32 = 1 << 3;
+const BENCH_BLEND_MASK: u32 = 1 << 4;
+const BENCH_SYNTH_MASK: u32 = 1 << 5;
+const BENCH_CANVAS_MASK: u32 = 1 << 6;
+const BENCH_NVOF_MASK: u32 = 1 << 7;
+
+struct BenchProbe {
+    ctx: Arc<DeviceContext>,
+    pool: vk::QueryPool,
+    flow_pool: Option<vk::QueryPool>,
+    period_ns: f64,
+    valid_bits: u32,
+    flow_valid_bits: u32,
+    mask: u32,
+    stats_read_cpu_ms: f64,
+    upload_pack_cpu_ms: f64,
+}
+
+impl BenchProbe {
+    fn new(ctx: &Arc<DeviceContext>) -> Result<Self> {
+        let valid_bits = ctx.queue_timestamp_valid_bits(ctx.compute_family);
+        let period_ns = f64::from(ctx.timestamp_period());
+        let pool = if valid_bits > 0 && period_ns > 0.0 {
+            unsafe {
+                ctx.device.create_query_pool(
+                    &vk::QueryPoolCreateInfo::default()
+                        .query_type(vk::QueryType::TIMESTAMP)
+                        .query_count(BENCH_QUERIES),
+                    None,
+                )
+            }
+            .map_err(vk_error)?
+        } else {
+            vk::QueryPool::null()
+        };
+        let flow_valid_bits = ctx
+            .optical_flow
+            .map_or(0, |(f, _)| ctx.queue_timestamp_valid_bits(f));
+        let flow_pool = if flow_valid_bits > 0 && period_ns > 0.0 {
+            unsafe {
+                ctx.device.create_query_pool(
+                    &vk::QueryPoolCreateInfo::default()
+                        .query_type(vk::QueryType::TIMESTAMP)
+                        .query_count(2),
+                    None,
+                )
+            }
+            .ok()
+        } else {
+            None
+        };
+        Ok(Self {
+            ctx: ctx.clone(),
+            pool,
+            flow_pool,
+            period_ns,
+            valid_bits,
+            flow_valid_bits,
+            mask: 0,
+            stats_read_cpu_ms: 0.0,
+            upload_pack_cpu_ms: 0.0,
+        })
+    }
+    fn reset_range(&self, cmd: vk::CommandBuffer, first: u32, count: u32) {
+        if self.pool != vk::QueryPool::null() {
+            unsafe {
+                self.ctx
+                    .device
+                    .cmd_reset_query_pool(cmd, self.pool, first, count)
+            };
+        }
+    }
+    fn mark(&self, cmd: vk::CommandBuffer, query: u32) {
+        if self.pool != vk::QueryPool::null() {
+            unsafe {
+                self.ctx.device.cmd_write_timestamp2(
+                    cmd,
+                    vk::PipelineStageFlags2::ALL_COMMANDS,
+                    self.pool,
+                    query,
+                );
+            }
+        }
+    }
+    fn reset_flow(&self, cmd: vk::CommandBuffer) {
+        if let Some(pool) = self.flow_pool {
+            unsafe { self.ctx.device.cmd_reset_query_pool(cmd, pool, 0, 2) };
+        }
+    }
+    fn mark_flow(&self, cmd: vk::CommandBuffer, query: u32) {
+        if let Some(pool) = self.flow_pool {
+            unsafe {
+                self.ctx.device.cmd_write_timestamp2(
+                    cmd,
+                    vk::PipelineStageFlags2::ALL_COMMANDS,
+                    pool,
+                    query,
+                );
+            }
+        }
+    }
+    fn ticks_to_ms(&self, a: u64, b: u64, valid_bits: u32) -> f64 {
+        if valid_bits == 0 || self.period_ns <= 0.0 {
+            return 0.0;
+        }
+        let mask = if valid_bits >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << valid_bits) - 1
+        };
+        ((b.wrapping_sub(a) & mask) as f64 * self.period_ns) / 1e6
+    }
+    fn read_range(&self, pool: vk::QueryPool, first: u32, count: u32) -> Result<Vec<u64>> {
+        let mut buf = vec![0u64; count as usize];
+        unsafe {
+            self.ctx.device.get_query_pool_results(
+                pool,
+                first,
+                &mut buf,
+                vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
+            )
+        }
+        .map_err(vk_error)?;
+        Ok(buf)
+    }
+    fn collect(&mut self) -> Result<BenchTimings> {
+        let mut out = BenchTimings {
+            stats_read_cpu_ms: std::mem::take(&mut self.stats_read_cpu_ms),
+            upload_pack_cpu_ms: std::mem::take(&mut self.upload_pack_cpu_ms),
+            ..Default::default()
+        };
+        let mask = std::mem::take(&mut self.mask);
+        if self.pool != vk::QueryPool::null() {
+            let d = |a: u64, b: u64| self.ticks_to_ms(a, b, self.valid_bits);
+            if mask & BENCH_LUMA_MASK != 0 {
+                let q = self.read_range(self.pool, 0, 2)?;
+                out.luma_ms = d(q[0], q[1]);
+            }
+            if mask & BENCH_EST_MASK != 0 {
+                let q = self.read_range(self.pool, 2, 13)?;
+                out.est_down_ms = d(q[0], q[1]);
+                out.est_global_ms = d(q[2], q[3]) + d(q[4], q[5]) + d(q[6], q[7]);
+                out.est_pick_ms = d(q[3], q[4]) + d(q[5], q[6]) + d(q[7], q[8]);
+                out.est_settle_ms = d(q[9], q[10]);
+                out.est_search_ms = d(q[11], q[12]);
+            }
+            if mask & BENCH_PAIR_MASK != 0 {
+                let q = self.read_range(self.pool, 15, 2)?;
+                out.pair_ms = d(q[0], q[1]);
+            }
+            if mask & BENCH_CLASSIFY_MASK != 0 {
+                let q = self.read_range(self.pool, 17, 5)?;
+                out.classify_ms = d(q[0], q[1]);
+                out.warp_seed_ms = d(q[1], q[2]);
+                out.warp_rows_ms = d(q[2], q[3]);
+                out.warp_cols_ms = d(q[3], q[4]);
+            }
+            if mask & BENCH_BLEND_MASK != 0 {
+                let q = self.read_range(self.pool, 22, 6)?;
+                out.blend_align_ms = d(q[0], q[1]);
+                out.blend_mean_ms = d(q[1], q[2]);
+                out.blend_max_ms = d(q[2], q[3]);
+                out.blend_mix_ms = d(q[3], q[5]);
+            }
+            if mask & BENCH_SYNTH_MASK != 0 {
+                let q = self.read_range(self.pool, 28, 3)?;
+                out.synth_ms = d(q[0], q[2]);
+            }
+            if mask & BENCH_CANVAS_MASK != 0 {
+                let q = self.read_range(self.pool, 31, 2)?;
+                out.synth_canvas_ms = d(q[0], q[1]);
+            }
+        }
+        if mask & BENCH_NVOF_MASK != 0
+            && let Some(flow_pool) = self.flow_pool
+        {
+            let q = self.read_range(flow_pool, 0, 2)?;
+            out.nvof_ms = self.ticks_to_ms(q[0], q[1], self.flow_valid_bits);
+        }
+        Ok(out)
+    }
+}
+
+impl Drop for BenchProbe {
+    fn drop(&mut self) {
+        unsafe {
+            if self.pool != vk::QueryPool::null() {
+                self.ctx.device.destroy_query_pool(self.pool, None);
+            }
+            if let Some(pool) = self.flow_pool {
+                self.ctx.device.destroy_query_pool(pool, None);
+            }
+        }
+    }
+}
+
 /// Levels of our estimator's luma pyramid: the flow resolution and three halvings.
 const LEVELS: usize = 4;
 /// The whole-picture camera search: (level, radius, sampling step), coarse to fine. Level 3
@@ -452,6 +677,7 @@ pub struct Motion {
     blend_done: u64,
     /// The level above which a pair is held ([`camera_hold`]; 0 off).
     hold_above: f32,
+    bench_probe: Option<BenchProbe>,
 }
 
 #[repr(C)]
@@ -617,6 +843,22 @@ impl Motion {
         self.of.is_some() || self.estimator.is_some()
     }
 
+    pub fn enable_bench_probe(&mut self) -> Result<()> {
+        if self.bench_probe.is_none() {
+            self.bench_probe = Some(BenchProbe::new(&self.ctx)?);
+        }
+        Ok(())
+    }
+
+    pub fn take_bench_timings(&mut self) -> Result<BenchTimings> {
+        self.timeline.wait(self.value)?;
+        self.flow_timeline.wait(self.flow_value)?;
+        let Some(probe) = self.bench_probe.as_mut() else {
+            return Ok(BenchTimings::default());
+        };
+        probe.collect()
+    }
+
     fn init(
         ctx: &Arc<DeviceContext>,
         width: u32,
@@ -700,6 +942,7 @@ impl Motion {
             blend_scratch: None,
             blend_done: 0,
             hold_above: 0.0,
+            bench_probe: None,
         };
         m.set_hold_above(camera_hold());
         let cmds = m.compute.allocate(SLOTS as u32)?;
@@ -1305,6 +1548,11 @@ impl Motion {
         let set = self.analysis_set[2];
         self.bind(set, &[(0, a.luma), (2, b.luma)], &[(8, &self.stats)]);
         self.record(cmd)?;
+        if let Some(bp) = self.bench_probe.as_mut() {
+            bp.reset_range(cmd, 15, 2);
+            bp.mark(cmd, 15);
+            bp.mask |= BENCH_PAIR_MASK;
+        }
         unsafe {
             d.cmd_fill_buffer(cmd, self.stats.handle, 0, vk::WHOLE_SIZE, 0);
             compute_barrier(&d, cmd);
@@ -1443,7 +1691,7 @@ impl Motion {
                     warp: Buffer::device_local(
                         &self.ctx,
                         self.vectors().width as u64 * self.vectors().height as u64 * 8 + 4,
-                        vk::BufferUsageFlags::STORAGE_BUFFER,
+                        vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC,
                     )?,
                     hold: Buffer::device_local(
                         &self.ctx,
@@ -1466,6 +1714,11 @@ impl Motion {
         // 1. Lumas on the compute queue.
         let cmd = self.analysis[0];
         self.record(cmd)?;
+        if let Some(p) = self.bench_probe.as_mut() {
+            p.reset_range(cmd, 0, 2);
+            p.mark(cmd, 0);
+            p.mask |= BENCH_LUMA_MASK;
+        }
         unsafe {
             barrier_general(&d, cmd, &[flow.fwd.image, flow.bwd.image]);
             barrier_general(&d, cmd, &fresh.iter().map(|f| f.1).collect::<Vec<_>>());
@@ -1502,6 +1755,9 @@ impl Motion {
                     1,
                 );
             }
+        }
+        if let Some(p) = self.bench_probe.as_ref() {
+            p.mark(cmd, 1);
         }
         unsafe { d.end_command_buffer(cmd) }.map_err(vk_error)?;
         let compute_family = self.ctx.compute_family;
@@ -1578,12 +1834,20 @@ impl Motion {
         bind(B::BACKWARD_FLOW_VECTOR, flow.bwd.native)?;
         let cmd = self.analysis[1];
         self.record(cmd)?;
+        if let Some(p) = self.bench_probe.as_mut() {
+            p.reset_flow(cmd);
+            p.mark_flow(cmd, 0);
+            p.mask |= BENCH_NVOF_MASK;
+        }
         unsafe {
             (fp.cmd_optical_flow_execute_nv)(
                 cmd,
                 self.session,
                 &vk::OpticalFlowExecuteInfoNV::default(),
             );
+            if let Some(p) = self.bench_probe.as_ref() {
+                p.mark_flow(cmd, 1);
+            }
             d.end_command_buffer(cmd).map_err(vk_error)?;
         }
         let flow_family = self.ctx.optical_flow.unwrap().0;
@@ -1621,6 +1885,11 @@ impl Motion {
         );
         let cmd = self.analysis[1];
         self.record(cmd)?;
+        if let Some(p) = self.bench_probe.as_mut() {
+            p.reset_range(cmd, 2, 13);
+            p.mark(cmd, 2);
+            p.mask |= BENCH_EST_MASK;
+        }
         let est = self.estimator.as_ref().unwrap();
         let size = |e: vk::Extent2D| [e.width as f32, e.height as f32];
         let layout = self.resources.pipeline_layout;
@@ -1647,6 +1916,10 @@ impl Motion {
                 d.cmd_dispatch(cmd, dst.width.div_ceil(8), dst.height.div_ceil(8), 1);
                 compute_barrier(&d, cmd);
             }
+            if let Some(p) = self.bench_probe.as_ref() {
+                p.mark(cmd, 3);
+                p.mark(cmd, 4);
+            }
             // The camera by the whole picture first, coarsest level from no motion: every level
             // of the block search then tries it.
             for (n, (level, radius, step)) in GLOBAL_SEARCH.into_iter().enumerate() {
@@ -1670,6 +1943,9 @@ impl Motion {
                 );
                 d.cmd_dispatch(cmd, (2 * radius + 1).pow(2) + 1, 1, 1);
                 compute_barrier(&d, cmd);
+                if let Some(bp) = self.bench_probe.as_ref() {
+                    bp.mark(cmd, 5 + (n as u32) * 2);
+                }
                 d.cmd_bind_pipeline(
                     cmd,
                     vk::PipelineBindPoint::COMPUTE,
@@ -1677,6 +1953,12 @@ impl Motion {
                 );
                 d.cmd_dispatch(cmd, 1, 1, 1);
                 compute_barrier(&d, cmd);
+                if let Some(bp) = self.bench_probe.as_ref() {
+                    bp.mark(cmd, 6 + (n as u32) * 2);
+                }
+            }
+            if let Some(bp) = self.bench_probe.as_ref() {
+                bp.mark(cmd, 11);
             }
             // Blocks vote on the camera, before the block search tries it.
             {
@@ -1695,6 +1977,10 @@ impl Motion {
                 );
                 d.cmd_dispatch(cmd, 1, 1, 1);
                 compute_barrier(&d, cmd);
+            }
+            if let Some(bp) = self.bench_probe.as_ref() {
+                bp.mark(cmd, 12);
+                bp.mark(cmd, 13);
             }
             // The search, coarsest level first: a full search there, then each finer level
             // refines its parent's vectors.
@@ -1765,6 +2051,9 @@ impl Motion {
                 );
             }
             compute_barrier(&d, cmd);
+            if let Some(bp) = self.bench_probe.as_ref() {
+                bp.mark(cmd, 14);
+            }
             d.end_command_buffer(cmd).map_err(vk_error)?;
         }
         let family = self.ctx.compute_family;
@@ -1792,6 +2081,11 @@ impl Motion {
             &[(8, &self.stats), (10, &flow.evidence)],
         );
         self.record(cmd)?;
+        if let Some(bp) = self.bench_probe.as_mut() {
+            bp.reset_range(cmd, 15, 2);
+            bp.mark(cmd, 15);
+            bp.mask |= BENCH_PAIR_MASK;
+        }
         unsafe {
             d.cmd_fill_buffer(cmd, self.stats.handle, 0, vk::WHOLE_SIZE, 0);
             d.cmd_fill_buffer(cmd, flow.hold.handle, 0, vk::WHOLE_SIZE, 0);
@@ -1833,6 +2127,9 @@ impl Motion {
             let v = self.vectors();
             d.cmd_dispatch(cmd, v.width.div_ceil(8), v.height.div_ceil(8), 1);
             compute_barrier(&d, cmd);
+            if let Some(bp) = self.bench_probe.as_ref() {
+                bp.mark(cmd, 16);
+            }
             d.end_command_buffer(cmd).map_err(vk_error)?;
         }
         Ok(cmd)
@@ -1865,6 +2162,7 @@ impl Motion {
         }
     }
     fn finish(&mut self, a: GpuFrame, b: GpuFrame, flow: Arc<PairFlow>) -> Result<Option<Pair>> {
+        let stats_t0 = self.bench_probe.is_some().then(std::time::Instant::now);
         let raw = self.stats.read()?;
         let word = |i: usize| u32::from_le_bytes(raw[i * 4..i * 4 + 4].try_into().unwrap());
         let textured = word(2).max(1) as f32;
@@ -1890,6 +2188,9 @@ impl Motion {
             diff_mean: word(3) as f32 / word(5).max(1) as f32 / 4.0,
             diff_max: word(4) as f32 / 4.0,
         };
+        if let (Some(t0), Some(bp)) = (stats_t0, self.bench_probe.as_mut()) {
+            bp.stats_read_cpu_ms += t0.elapsed().as_secs_f64() * 1000.0;
+        }
         let (a_id, b_id) = (a.identity(), b.identity());
         let pair = Pair {
             a: a_id,
@@ -1930,6 +2231,11 @@ impl Motion {
             &[(10, &flow.evidence), (19, &flow.hold), (21, &flow.warp)],
         );
         self.record(cmd)?;
+        if let Some(bp) = self.bench_probe.as_mut() {
+            bp.reset_range(cmd, 17, 5);
+            bp.mark(cmd, 17);
+            bp.mask |= BENCH_CLASSIFY_MASK;
+        }
         let d = self.ctx.device.clone();
         let v = self.vectors();
         unsafe {
@@ -1960,10 +2266,16 @@ impl Motion {
             );
             d.cmd_dispatch(cmd, v.width.div_ceil(8), v.height.div_ceil(8), 1);
             compute_barrier(&d, cmd);
-            for pipeline in &self.resources.pipelines[11..14] {
+            for (idx, pipeline) in self.resources.pipelines[11..14].iter().enumerate() {
+                if let Some(bp) = self.bench_probe.as_ref() {
+                    bp.mark(cmd, 18 + idx as u32);
+                }
                 d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, *pipeline);
                 d.cmd_dispatch(cmd, v.width.div_ceil(8), v.height.div_ceil(8), 1);
                 compute_barrier(&d, cmd);
+            }
+            if let Some(bp) = self.bench_probe.as_ref() {
+                bp.mark(cmd, 21);
             }
             d.end_command_buffer(cmd).map_err(vk_error)?;
         }
@@ -2052,6 +2364,34 @@ impl Motion {
                 ]
             })
             .collect())
+    }
+    #[doc(hidden)]
+    pub fn debug_warp(&mut self, pair: &Pair) -> Result<Vec<u8>> {
+        let flow = pair
+            .flow
+            .as_ref()
+            .ok_or_else(|| Error::Invalid("pair built without optical flow".into()))?;
+        let buffer = Buffer::new(
+            &self.ctx,
+            flow.warp.size,
+            vk::BufferUsageFlags::TRANSFER_DST,
+            None,
+        )?;
+        let cmd = self.analysis[0];
+        self.record(cmd)?;
+        let copy = [vk::BufferCopy::default().size(flow.warp.size)];
+        unsafe {
+            compute_barrier(&self.ctx.device, cmd);
+            self.ctx
+                .device
+                .cmd_copy_buffer(cmd, flow.warp.handle, buffer.handle, &copy);
+            compute_barrier(&self.ctx.device, cmd);
+            self.ctx.device.end_command_buffer(cmd).map_err(vk_error)?;
+        }
+        let family = self.ctx.compute_family;
+        let done = self.submit(family, cmd, &[])?;
+        self.timeline.wait(done)?;
+        buffer.read()
     }
     /// Test aid: the eight hold words of a pair some synthesis has classified (see `hold` in the
     /// shader), read back once the device has finished them.
@@ -2275,8 +2615,19 @@ impl Motion {
                 0,
                 p.bytes(),
             );
+            if let Some(bp) = self.bench_probe.as_mut() {
+                bp.reset_range(cmd, 28, 3);
+                bp.mark(cmd, 28);
+                bp.mask |= BENCH_SYNTH_MASK;
+            }
             d.cmd_dispatch(cmd, 256, (p.total as u64).div_ceil(65536) as u32, 1);
+            if let Some(bp) = self.bench_probe.as_ref() {
+                bp.mark(cmd, 29);
+            }
             self.record_copy(cmd, output, &image, p.uv_offset as u64);
+            if let Some(bp) = self.bench_probe.as_ref() {
+                bp.mark(cmd, 30);
+            }
             d.end_command_buffer(cmd).map_err(vk_error)?;
         }
         let compute_family = self.ctx.compute_family;
@@ -2489,12 +2840,20 @@ impl Motion {
                 0,
                 p.bytes(),
             );
+            if let Some(bp) = self.bench_probe.as_mut() {
+                bp.reset_range(cb, 31, 2);
+                bp.mark(cb, 31);
+                bp.mask |= BENCH_CANVAS_MASK;
+            }
             d.cmd_dispatch(
                 cb,
                 target.canvas[0].div_ceil(8),
                 target.canvas[1].div_ceil(8),
                 1,
             );
+            if let Some(bp) = self.bench_probe.as_ref() {
+                bp.mark(cb, 32);
+            }
             let mem_out = [vk::MemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
                 .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
@@ -2606,6 +2965,11 @@ impl Motion {
         let d = self.ctx.device.clone();
         let output = output.handle;
         self.record(cmd)?;
+        if let Some(bp) = self.bench_probe.as_mut() {
+            bp.reset_range(cmd, 22, 6);
+            bp.mark(cmd, 22);
+            bp.mask |= BENCH_BLEND_MASK;
+        }
         unsafe {
             d.cmd_bind_descriptor_sets(
                 cmd,
@@ -2623,10 +2987,13 @@ impl Motion {
                 p.bytes(),
             );
             // Align, 3x3 mean, horizontal maximum; then the picture (vertical maximum and mix).
-            for pipeline in &self.resources.pipelines[4..7] {
+            for (idx, pipeline) in self.resources.pipelines[4..7].iter().enumerate() {
                 d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, *pipeline);
                 d.cmd_dispatch(cmd, self.width.div_ceil(8), self.height.div_ceil(8), 1);
                 compute_barrier(&d, cmd);
+                if let Some(bp) = self.bench_probe.as_ref() {
+                    bp.mark(cmd, 23 + idx as u32);
+                }
             }
             d.cmd_bind_pipeline(
                 cmd,
@@ -2634,7 +3001,13 @@ impl Motion {
                 self.resources.pipelines[7],
             );
             d.cmd_dispatch(cmd, 256, (p.total as u64).div_ceil(65536) as u32, 1);
+            if let Some(bp) = self.bench_probe.as_ref() {
+                bp.mark(cmd, 26);
+            }
             self.record_copy(cmd, output, &image, p.uv_offset as u64);
+            if let Some(bp) = self.bench_probe.as_ref() {
+                bp.mark(cmd, 27);
+            }
             d.end_command_buffer(cmd).map_err(vk_error)?;
         }
         let compute_family = self.ctx.compute_family;
@@ -2821,6 +3194,7 @@ impl Motion {
             return Err(Error::Invalid("motion engine lost a submission".into()));
         }
         let (uv_offset, _) = self.packed(if ten { 2 } else { 1 });
+        let pack_t0 = self.bench_probe.is_some().then(std::time::Instant::now);
         let bytes = pack(frame, ten, interleaved, uv_offset as usize)?;
         let uv_offset = u64::from(uv_offset);
         let i = self.next_upload;
@@ -2842,6 +3216,9 @@ impl Motion {
         }
         let staging = self.uploads[i].1.as_ref().unwrap();
         staging.write(&bytes)?;
+        if let (Some(t0), Some(bp)) = (pack_t0, self.bench_probe.as_mut()) {
+            bp.upload_pack_cpu_ms += t0.elapsed().as_secs_f64() * 1000.0;
+        }
         let (cmd, src) = (self.uploads[i].0, staging.handle);
         let format = if ten {
             vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16
@@ -3125,6 +3502,7 @@ impl Drop for Motion {
             std::mem::forget(std::mem::take(&mut self.slots));
             std::mem::forget(std::mem::take(&mut self.uploads));
             std::mem::forget(self.estimator.take());
+            std::mem::forget(self.bench_probe.take());
             // Idle pool images too: only the pool owns them, and the card may still use them.
             if let Ok(mut pool) = self.pool.lock() {
                 std::mem::forget(std::mem::take(&mut *pool));
