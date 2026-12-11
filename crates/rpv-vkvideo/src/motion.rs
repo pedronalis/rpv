@@ -219,7 +219,7 @@ struct MotionPipelines {
     layout: vk::DescriptorSetLayout,
     pipeline_layout: vk::PipelineLayout,
     linear_sampler: vk::Sampler,
-    pipelines: [vk::Pipeline; 23],
+    pipelines: [vk::Pipeline; 24],
     descriptors: vk::DescriptorPool,
 }
 impl Drop for MotionPipelines {
@@ -1080,7 +1080,7 @@ impl Motion {
             layout: vk::DescriptorSetLayout::null(),
             pipeline_layout: vk::PipelineLayout::null(),
             linear_sampler,
-            pipelines: [vk::Pipeline::null(); 23],
+            pipelines: [vk::Pipeline::null(); 24],
             descriptors: vk::DescriptorPool::null(),
         };
         let kinds = [
@@ -1290,6 +1290,12 @@ impl Motion {
                         include_bytes!(concat!(env!("OUT_DIR"), "/motion-est_search_coarse.spv"))
                             .as_slice(),
                         c"est_search_coarse",
+                        false,
+                    ),
+                    (
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-est_search_l0.spv"))
+                            .as_slice(),
+                        c"est_search_l0",
                         false,
                     ),
                 ])
@@ -2156,7 +2162,13 @@ impl Motion {
                     est.sums_at() as f32,
                     0.0,
                 ];
-                p.nb[2] = [radius as f32, step as f32, f32::from(n == 0), 0.0];
+                let cands_per_wg = if num_cands <= 32 { 32 } else { 64 };
+                p.nb[2] = [
+                    radius as f32,
+                    step as f32,
+                    f32::from(n == 0),
+                    cands_per_wg as f32,
+                ];
                 push(&p);
                 d.cmd_bind_pipeline(
                     cmd,
@@ -2169,7 +2181,7 @@ impl Motion {
                     cmd,
                     cols.div_ceil(16),
                     rows.div_ceil(16),
-                    num_cands.div_ceil(16),
+                    num_cands.div_ceil(cands_per_wg),
                 );
                 compute_barrier(&d, cmd);
                 if let Some(bp) = self.bench_probe.as_ref() {
@@ -2242,6 +2254,8 @@ impl Motion {
                     vk::PipelineBindPoint::COMPUTE,
                     if coarsest {
                         self.resources.pipelines[22]
+                    } else if k == 0 {
+                        self.resources.pipelines[23]
                     } else {
                         self.resources.pipelines[15]
                     },
@@ -2278,6 +2292,8 @@ impl Motion {
                     push(&p);
                     if coarsest {
                         d.cmd_dispatch(cmd, grid.0.div_ceil(4), grid.1.div_ceil(4), 1);
+                    } else if k == 0 {
+                        d.cmd_dispatch(cmd, grid.0.div_ceil(16), grid.1.div_ceil(8), 1);
                     } else {
                         d.cmd_dispatch(cmd, grid.0.div_ceil(8), grid.1.div_ceil(8), 1);
                     }
