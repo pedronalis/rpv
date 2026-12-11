@@ -56,7 +56,9 @@ class Equivalence(unittest.TestCase):
                 got = net(x)
                 want = rpvnn.run(model, x, act_scales=scales)
                 self.assertEqual(got.shape, want.shape, letter)
-                self.assertLessEqual(float((got - want).abs().max()), 1e-4, f"{letter} {h}x{w}")
+                # float32 (train) and float64 (interpreter) sums can put a value on a rounding tie into the other
+                # int8 code: at 21x27 one flipped code moves a few outputs by 1.3e-4; a quarter of an output code is 1e-3
+                self.assertLessEqual(float((got - want).abs().max()), 1e-3, f"{letter} {h}x{w}")
                 self.assertGreater(float((want - rpvnn.run(model, x)).abs().max()), 1e-4, letter)   # int8 is not a no-op
 
     def test_first_convolution_keeps_a_float_input(self):
