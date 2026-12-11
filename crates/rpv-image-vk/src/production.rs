@@ -1707,7 +1707,7 @@ impl Pipeline {
             (false, 0)
         };
         self.params[838] = u32::from(compact_before_deband)
-            | (u32::from(stages[2] && self.dering_grain) << 1)
+            | (u32::from(stages[2] && self.dering_grain && !guard) << 1)
             | (u32::from(compact_before_deband && region(last) != 0) << 2)
             | (region(1) << 3)
             | (region(2) << 4)
@@ -3293,9 +3293,23 @@ mod tests {
                 }
             }
         }
+        // When the grain guard runs after contour cleanup, the guard protects flat-area grain
+        // so contour cleanup keeps its full cap even when a grain model was measured.
+        let mut s = p.plan.settings.clone();
+        s.dering = true;
+        s.guard = true;
+        p.plan = Plan::new(s, 0).unwrap();
+        p.dering_grain = true;
+        p.set_guard_floor(&[1.0; 8]);
+        p.restore_flags();
+        assert_eq!((p.params[838] >> 1) & 1, 0);
+        p.set_guard_floor(&[0.0; 8]);
+        p.restore_flags();
+        assert_eq!((p.params[838] >> 1) & 1, 1);
         // Switched off, the flag word stays zero and nothing extra is recorded.
         let mut s = p.plan.settings.clone();
         s.dering = false;
+        s.guard = false;
         p.plan = Plan::new(s, 0).unwrap();
         p.dering_grain = true;
         p.restore_flags();
