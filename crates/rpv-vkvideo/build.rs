@@ -65,6 +65,9 @@ fn main() {
             "est_upsample_l2",
             "est_search_coarse",
             "est_search_l0",
+            "synth_luma",
+            "synth_chroma",
+            "synth_canvas_cam",
         ],
     );
     let files = ["src/grain-gaussian.wgsl", "src/grain.wgsl"];

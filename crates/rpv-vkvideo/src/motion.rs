@@ -219,7 +219,7 @@ struct MotionPipelines {
     layout: vk::DescriptorSetLayout,
     pipeline_layout: vk::PipelineLayout,
     linear_sampler: vk::Sampler,
-    pipelines: [vk::Pipeline; 24],
+    pipelines: [vk::Pipeline; 28],
     descriptors: vk::DescriptorPool,
 }
 impl Drop for MotionPipelines {
@@ -1080,7 +1080,7 @@ impl Motion {
             layout: vk::DescriptorSetLayout::null(),
             pipeline_layout: vk::PipelineLayout::null(),
             linear_sampler,
-            pipelines: [vk::Pipeline::null(); 24],
+            pipelines: [vk::Pipeline::null(); 28],
             descriptors: vk::DescriptorPool::null(),
         };
         let kinds = [
@@ -1297,6 +1297,30 @@ impl Motion {
                             .as_slice(),
                         c"est_search_l0",
                         false,
+                    ),
+                    (
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-synth_luma.spv"))
+                            .as_slice(),
+                        c"synth_luma",
+                        false,
+                    ),
+                    (
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-synth_chroma.spv"))
+                            .as_slice(),
+                        c"synth_chroma",
+                        false,
+                    ),
+                    (
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-synth_canvas_cam.spv"))
+                            .as_slice(),
+                        c"synth_canvas_cam",
+                        false,
+                    ),
+                    (
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-synth_canvas_cam.spv"))
+                            .as_slice(),
+                        c"synth_canvas_cam",
+                        true,
                     ),
                 ])
                 .collect();
@@ -2162,7 +2186,7 @@ impl Motion {
                     est.sums_at() as f32,
                     0.0,
                 ];
-                let cands_per_wg = if num_cands <= 32 { 32 } else { 64 };
+                let cands_per_wg = if num_cands <= 32 { 32 } else { 16 };
                 p.nb[2] = [
                     radius as f32,
                     step as f32,
@@ -3022,32 +3046,72 @@ impl Motion {
                     }
                 }
             }
-            d.cmd_bind_pipeline(
-                cmd,
-                vk::PipelineBindPoint::COMPUTE,
-                self.resources.pipelines[2],
-            );
-            d.cmd_bind_descriptor_sets(
-                cmd,
-                vk::PipelineBindPoint::COMPUTE,
-                self.resources.pipeline_layout,
-                0,
-                &[set],
-                &[],
-            );
-            d.cmd_push_constants(
-                cmd,
-                self.resources.pipeline_layout,
-                vk::ShaderStageFlags::COMPUTE,
-                0,
-                p.bytes(),
-            );
-            if let Some(bp) = self.bench_probe.as_mut() {
-                bp.reset_range(cmd, 28, 3);
-                bp.mark(cmd, 28);
-                bp.mask |= BENCH_SYNTH_MASK;
+            if (self.width * p.bytes).is_multiple_of(4) && self.width.div_ceil(2) * 2 == self.width
+            {
+                let w_words = (self.width * p.bytes) / 4;
+                d.cmd_bind_pipeline(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.resources.pipelines[24],
+                );
+                d.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.resources.pipeline_layout,
+                    0,
+                    &[set],
+                    &[],
+                );
+                d.cmd_push_constants(
+                    cmd,
+                    self.resources.pipeline_layout,
+                    vk::ShaderStageFlags::COMPUTE,
+                    0,
+                    p.bytes(),
+                );
+                if let Some(bp) = self.bench_probe.as_mut() {
+                    bp.reset_range(cmd, 28, 3);
+                    bp.mark(cmd, 28);
+                    bp.mask |= BENCH_SYNTH_MASK;
+                }
+                d.cmd_dispatch(cmd, w_words.div_ceil(8), self.height.div_ceil(8), 1);
+                let cw = self.width / 2;
+                let ch = self.height.div_ceil(2);
+                let c_words = (cw * 2 * p.bytes) / 4;
+                d.cmd_bind_pipeline(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.resources.pipelines[25],
+                );
+                d.cmd_dispatch(cmd, c_words.div_ceil(8), ch.div_ceil(8), 1);
+            } else {
+                d.cmd_bind_pipeline(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.resources.pipelines[2],
+                );
+                d.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.resources.pipeline_layout,
+                    0,
+                    &[set],
+                    &[],
+                );
+                d.cmd_push_constants(
+                    cmd,
+                    self.resources.pipeline_layout,
+                    vk::ShaderStageFlags::COMPUTE,
+                    0,
+                    p.bytes(),
+                );
+                if let Some(bp) = self.bench_probe.as_mut() {
+                    bp.reset_range(cmd, 28, 3);
+                    bp.mark(cmd, 28);
+                    bp.mask |= BENCH_SYNTH_MASK;
+                }
+                d.cmd_dispatch(cmd, 256, (p.total as u64).div_ceil(65536) as u32, 1);
             }
-            d.cmd_dispatch(cmd, 256, (p.total as u64).div_ceil(65536) as u32, 1);
             if let Some(bp) = self.bench_probe.as_ref() {
                 bp.mark(cmd, 29);
             }
@@ -3265,7 +3329,17 @@ impl Motion {
                     }
                 }
             }
-            let pipe = self.resources.pipelines[if target.dst_fp16 { 10 } else { 8 }];
+            let (pipe, tile) = if local {
+                (
+                    self.resources.pipelines[if target.dst_fp16 { 10 } else { 8 }],
+                    8u32,
+                )
+            } else {
+                (
+                    self.resources.pipelines[if target.dst_fp16 { 27 } else { 26 }],
+                    16u32,
+                )
+            };
             d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe);
             d.cmd_bind_descriptor_sets(
                 cb,
@@ -3289,8 +3363,8 @@ impl Motion {
             }
             d.cmd_dispatch(
                 cb,
-                target.canvas[0].div_ceil(8),
-                target.canvas[1].div_ceil(8),
+                target.canvas[0].div_ceil(tile),
+                target.canvas[1].div_ceil(tile),
                 1,
             );
             if let Some(bp) = self.bench_probe.as_ref() {
@@ -3434,7 +3508,7 @@ impl Motion {
                 vk::PipelineBindPoint::COMPUTE,
                 self.resources.pipelines[4],
             );
-            d.cmd_dispatch(cmd, self.width.div_ceil(8), self.height.div_ceil(8), 1);
+            d.cmd_dispatch(cmd, self.width.div_ceil(16), self.height.div_ceil(16), 1);
             compute_barrier(&d, cmd);
             if let Some(bp) = self.bench_probe.as_ref() {
                 bp.mark(cmd, 23);
@@ -3444,7 +3518,7 @@ impl Motion {
                 vk::PipelineBindPoint::COMPUTE,
                 self.resources.pipelines[5],
             );
-            d.cmd_dispatch(cmd, self.width.div_ceil(8), self.height.div_ceil(8), 1);
+            d.cmd_dispatch(cmd, self.width.div_ceil(16), self.height.div_ceil(16), 1);
             compute_barrier(&d, cmd);
             if let Some(bp) = self.bench_probe.as_ref() {
                 bp.mark(cmd, 24);

@@ -1056,9 +1056,20 @@ pub fn run_benchmark(cfg: &BenchConfig) -> Result<BenchReport> {
             quality_out.push(q);
         }
 
-        // 2. Warmup + timed steady-state loop on cycling 3 pan frames (1 fresh luma per pair)
+        // 2. Warmup (>=450 ms to lift GPU out of low-power P-state) + timed steady-state loop.
+        let warm_deadline = Instant::now() + Duration::from_millis(450);
+        let mut warm_iter = 0usize;
+        while warm_iter < warmup || Instant::now() < warm_deadline {
+            let a = &pan_frames_gpu[warm_iter % 3];
+            let b = &pan_frames_gpu[(warm_iter + 1) % 3];
+            let pair = motion.analyze(a, b)?;
+            let _ = motion.take_bench_timings()?;
+            let _ = rig.run_canvas(&mut motion, &pair, a, b, true, false)?;
+            let _ = motion.take_bench_timings()?;
+            warm_iter += 1;
+        }
         let mut last_pair = None;
-        for iter in 0..(warmup + iters) {
+        for iter in 0..(1 + iters) {
             let i0 = iter % 3;
             let i1 = (iter + 1) % 3;
             let i2 = (iter + 2) % 3;
@@ -1113,7 +1124,7 @@ pub fn run_benchmark(cfg: &BenchConfig) -> Result<BenchReport> {
             let all_analysis_wall = tall0.elapsed().as_secs_f64() * 1000.0;
             let tall = motion.take_bench_timings()?;
 
-            if iter >= warmup {
+            if iter >= 1 {
                 record_analysis_passes(&mut samples, &ta, wall_analysis, is_native);
                 let gpu_sum = |t: &BenchTimings| {
                     t.luma_ms
