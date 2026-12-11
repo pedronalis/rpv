@@ -433,86 +433,122 @@ var<workgroup> hold_cnt_wg: atomic<u32>;
 var<workgroup> warp_line: array<u32, 1024>;
 var<workgroup> warp_col_has: atomic<u32>;
 
+var<workgroup> cls_d: array<f32, 1156>;
+var<workgroup> cls_s: array<f32, 1156>;
+var<workgroup> cls_h: array<f32, 1024>;
+var<workgroup> cls_alone: array<u32, 100>;
+
 // Once per pair: each cell's match bits, the pair's unexplained difference, optional `moves_alone`
 // bits in `evidence[]`, and workgroup-reduced `hold` totals.
 @compute @workgroup_size(8, 8)
-fn classify(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+fn classify(
+ @builtin(global_invocation_id) id: vec3<u32>,
+ @builtin(local_invocation_id) lid: vec3<u32>,
+ @builtin(workgroup_id) wg: vec3<u32>,
+ @builtin(local_invocation_index) li: u32,
+) {
  if (li == 0u) {
   atomicStore(&hold_sum_wg, 0u);
   atomicStore(&hold_cnt_wg, 0u);
  }
  workgroupBarrier();
  let size = vec2<u32>(flow_size());
+ let size_i = vec2<i32>(size);
  let in_bounds = id.x < size.x && id.y < size.y;
- if (in_bounds) {
-  let run_match = (pc.flags & 1u) == 0u && camera_moves();
-  let run_hold = (pc.flags & 2u) == 0u;
-  if (run_match) {
-   let g = camera_step();
-   let side = i32(pc.grid * pc.scale);
-   let unit = side / 4;
-   let pic_size = vec2<f32>(f32(pc.w), f32(pc.h));
-   let m = vec2<i32>(i32(pc.w) - 1, i32(pc.h) - 1);
-   var d: array<f32, 36>;
-   var s: array<f32, 36>;
-   var inner_there: array<f32, 16>;
-   for (var k = 0; k < 36; k++) {
-    let ix = k % 6;
-    let iy = k / 6;
-    let c = vec2<i32>(id.xy) * side + vec2<i32>(ix - 1, iy - 1) * unit + unit / 2;
-    let at = clamp(c, vec2<i32>(0), m);
-    let here = textureLoad(n1_y, at, 0).x;
-    let there = bilinear(n2_y, vec2<f32>(c) + 0.5 + g);
-    d[k] = here - there;
-    s[k] = here - textureLoad(n2_y, at, 0).x;
-    if (pc.scale == 1u && ix >= 1 && ix <= 4 && iy >= 1 && iy <= 4) {
-     inner_there[(iy - 1) * 4 + (ix - 1)] = there;
-    }
+ let run_match = (pc.flags & 1u) == 0u && camera_moves();
+ let run_hold = (pc.flags & 2u) == 0u;
+ let run_alone = (pc.flags & 4u) != 0u;
+ let g = camera_step();
+ let side = i32(pc.grid * pc.scale);
+ let unit = side / 4;
+ let pic_size = vec2<f32>(f32(pc.w), f32(pc.h));
+ let m = vec2<i32>(i32(pc.w) - 1, i32(pc.h) - 1);
+ if (run_match) {
+  let fill_h = run_hold && pc.scale == 1u;
+  for (var idx = li; idx < 1156u; idx += 64u) {
+   let tx = idx % 34u;
+   let ty = idx / 34u;
+   let c = (vec2<i32>(wg.xy * 32u) + vec2<i32>(i32(tx) - 1, i32(ty) - 1)) * unit + unit / 2;
+   let at = clamp(c, vec2<i32>(0), m);
+   let here = textureLoad(n1_y, at, 0).x;
+   let there = bilinear(n2_y, vec2<f32>(c) + 0.5 + g);
+   let d_val = here - there;
+   let s_val = here - textureLoad(n2_y, at, 0).x;
+   cls_d[idx] = d_val;
+   cls_s[idx] = s_val;
+   if (fill_h && tx >= 1u && tx <= 32u && ty >= 1u && ty <= 32u) {
+    cls_h[(ty - 1u) * 32u + (tx - 1u)] = min(abs(d_val), min(abs(s_val), abs(bilinear(n1_y, vec2<f32>(c) + 0.5 + g) - there)));
    }
+  }
+  workgroupBarrier();
+  if (in_bounds) {
    let csize = vec2<f32>(f32((pc.w + 1u) / 2u), f32((pc.h + 1u) / 2u));
-   var own_c: array<vec2<f32>, 4>;
-   var still_c: array<vec2<f32>, 4>;
-   var far_c: array<vec2<f32>, 4>;
+   var bits = 0u;
    if (pc.scale == 1u) {
     let base_cc = vec2<i32>(id.xy) * 2;
-    for (var q = 0; q < 4; q++) {
-     let cc = base_cc + vec2<i32>(q % 2, q / 2);
-     own_c[q] = chroma_at(n1_uv, cc);
-     still_c[q] = chroma_at(n2_uv, cc);
-     far_c[q] = textureSampleLevel(n2_uv, lin_sampler, (vec2<f32>(cc) + 0.5 + g * 0.5) / csize, 0.0).xy;
+    let base_l = lid.xy * 4u;
+    for (var qy = 0u; qy < 2u; qy++) {
+     for (var qx = 0u; qx < 2u; qx++) {
+      let cc = base_cc + vec2<i32>(i32(qx), i32(qy));
+      let own = chroma_at(n1_uv, cc);
+      let still_uv = chroma_at(n2_uv, cc);
+      let far = textureSampleLevel(n2_uv, lin_sampler, (vec2<f32>(cc) + 0.5 + g * 0.5) / csize, 0.0).xy;
+      let tint = abs(own - far);
+      let tint_still = abs(own - still_uv);
+      let c_diff = 0.5 * (tint.x + tint.y);
+      let c_still = 0.5 * (tint_still.x + tint_still.y);
+      for (var dy = 0u; dy < 2u; dy++) {
+       for (var dx = 0u; dx < 2u; dx++) {
+        let kx = qx * 2u + dx;
+        let ky = qy * 2u + dy;
+        let k = ky * 4u + kx;
+        let c = vec2<i32>(id.xy) * side + vec2<i32>(i32(kx), i32(ky)) * unit + unit / 2;
+        let at = vec2<f32>(c) + 0.5;
+        if (any(c > m) || any(at + g < vec2<f32>(0.0)) || any(at + g > pic_size)) { bits |= 1u << k; continue; }
+        let row0 = (base_l.y + ky) * 34u + base_l.x + kx;
+        let row1 = row0 + 34u;
+        let row2 = row0 + 68u;
+        let sum = cls_d[row0] + cls_d[row0 + 1u] + cls_d[row0 + 2u]
+         + cls_d[row1] + cls_d[row1 + 1u] + cls_d[row1 + 2u]
+         + cls_d[row2] + cls_d[row2 + 1u] + cls_d[row2 + 2u];
+        let still = cls_s[row0] + cls_s[row0 + 1u] + cls_s[row0 + 2u]
+         + cls_s[row1] + cls_s[row1 + 1u] + cls_s[row1 + 2u]
+         + cls_s[row2] + cls_s[row2 + 1u] + cls_s[row2 + 2u];
+        let moved = abs(sum) / 9.0 + c_diff;
+        let stayed = abs(still) / 9.0 + c_still;
+        if (moved < MATCH || stayed >= moved) { bits |= 1u << k; }
+       }
+      }
+     }
     }
-   }
-   var bits = 0u;
-   for (var k = 0; k < 16; k++) {
-    let c = vec2<i32>(id.xy) * side + vec2<i32>(k % 4, k / 4) * unit + unit / 2;
-    let at = vec2<f32>(c) + 0.5;
-    if (any(c > m) || any(at + g < vec2<f32>(0.0)) || any(at + g > pic_size)) { bits |= 1u << u32(k); continue; }
-    var sum = 0.0;
-    var still = 0.0;
-    for (var j = 0; j < 9; j++) {
-     let i = (k / 4 + j / 3) * 6 + k % 4 + j % 3;
-     sum += d[i];
-     still += s[i];
+   } else {
+    let base_l = lid.xy * 4u;
+    for (var ky = 0u; ky < 4u; ky++) {
+     for (var kx = 0u; kx < 4u; kx++) {
+      let k = ky * 4u + kx;
+      let c = vec2<i32>(id.xy) * side + vec2<i32>(i32(kx), i32(ky)) * unit + unit / 2;
+      let at = vec2<f32>(c) + 0.5;
+      if (any(c > m) || any(at + g < vec2<f32>(0.0)) || any(at + g > pic_size)) { bits |= 1u << k; continue; }
+      let row0 = (base_l.y + ky) * 34u + base_l.x + kx;
+      let row1 = row0 + 34u;
+      let row2 = row0 + 68u;
+      let sum = cls_d[row0] + cls_d[row0 + 1u] + cls_d[row0 + 2u]
+       + cls_d[row1] + cls_d[row1 + 1u] + cls_d[row1 + 2u]
+       + cls_d[row2] + cls_d[row2 + 1u] + cls_d[row2 + 2u];
+      let still = cls_s[row0] + cls_s[row0 + 1u] + cls_s[row0 + 2u]
+       + cls_s[row1] + cls_s[row1 + 1u] + cls_s[row1 + 2u]
+       + cls_s[row2] + cls_s[row2 + 1u] + cls_s[row2 + 2u];
+      let cc = c / 2;
+      let own = chroma_at(n1_uv, cc);
+      let still_uv = chroma_at(n2_uv, cc);
+      let far = textureSampleLevel(n2_uv, lin_sampler, (vec2<f32>(cc) + 0.5 + g * 0.5) / csize, 0.0).xy;
+      let tint = abs(own - far);
+      let tint_still = abs(own - still_uv);
+      let moved = abs(sum) / 9.0 + 0.5 * (tint.x + tint.y);
+      let stayed = abs(still) / 9.0 + 0.5 * (tint_still.x + tint_still.y);
+      if (moved < MATCH || stayed >= moved) { bits |= 1u << k; }
+     }
     }
-    var own: vec2<f32>;
-    var still_uv: vec2<f32>;
-    var far: vec2<f32>;
-    if (pc.scale == 1u) {
-     let q = (k / 8) * 2 + (k % 4) / 2;
-     own = own_c[q];
-     still_uv = still_c[q];
-     far = far_c[q];
-    } else {
-     let cc = c / 2;
-     own = chroma_at(n1_uv, cc);
-     still_uv = chroma_at(n2_uv, cc);
-     far = textureSampleLevel(n2_uv, lin_sampler, (vec2<f32>(cc) + 0.5 + g * 0.5) / csize, 0.0).xy;
-    }
-    let tint = abs(own - far);
-    let tint_still = abs(own - still_uv);
-    let moved = abs(sum) / 9.0 + 0.5 * (tint.x + tint.y);
-    let stayed = abs(still) / 9.0 + 0.5 * (tint_still.x + tint_still.y);
-    if (moved < MATCH || stayed >= moved) { bits |= 1u << u32(k); }
    }
    warp[id.y * size.x + id.x] = bits;
    if (run_hold) {
@@ -523,13 +559,11 @@ fn classify(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocat
      let last = floor(origin + 0.75 * side_f) + 0.5;
      if (!any(last >= pic_size) && !any(first + g < vec2<f32>(0.5)) && !any(last + g > pic_size - 0.5)) {
       var hsum = 0.0;
+      let hy0 = lid.y * 4u;
+      let hx0 = lid.x * 4u;
       for (var j = 0u; j < 4u; j++) {
-       for (var i = 0u; i < 4u; i++) {
-        let idx = (j + 1u) * 6u + (i + 1u);
-        let q = origin + vec2<f32>(f32(i), f32(j)) + 0.5;
-        let there = inner_there[j * 4u + i];
-        hsum += min(abs(d[idx]), min(abs(s[idx]), abs(bilinear(n1_y, q + g) - there)));
-       }
+       let hr = (hy0 + j) * 32u + hx0;
+       hsum += cls_h[hr] + cls_h[hr + 1u] + cls_h[hr + 2u] + cls_h[hr + 3u];
       }
       atomicAdd(&hold_sum_wg, u32(round(hsum / 16.0 * 255.0 * HOLD_UNIT)));
       atomicAdd(&hold_cnt_wg, 1u);
@@ -542,18 +576,49 @@ fn classify(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocat
      }
     }
    }
-  } else if (run_hold) {
-   let hc = hold_cell_quant(id.xy);
-   if (hc.y > 0u) {
-    atomicAdd(&hold_sum_wg, hc.x);
-    atomicAdd(&hold_cnt_wg, hc.y);
-   }
   }
-  if ((pc.flags & 4u) != 0u) {
+ } else if (run_hold && in_bounds) {
+  let hc = hold_cell_quant(id.xy);
+  if (hc.y > 0u) {
+   atomicAdd(&hold_sum_wg, hc.x);
+   atomicAdd(&hold_cnt_wg, hc.y);
+  }
+ }
+ if (run_alone) {
+  let g_flow = global_flow();
+  for (var idx = li; idx < 100u; idx += 64u) {
+   let vx = i32(wg.x * 8u) + i32(idx % 10u) - 1;
+   let vy = i32(wg.y * 8u) + i32(idx / 10u) - 1;
+   let v = clamp(vec2<i32>(vx, vy), vec2<i32>(0), size_i - 1);
+   var abits = 0u;
+   if ((atomicLoad(&evidence[u32(v.y) * size.x + u32(v.x)]) & 1u) != 0u) {
+    let pf = (vec2<f32>(v) + 0.5) * f32(pc.grid);
+    let f0 = vector(0u, v);
+    let b0 = raw_flow(1u, pf + f0);
+    if (length(f0 + b0) <= THRESHOLD && length(f0 - g_flow) > THRESHOLD) { abits |= 1u; }
+    let f1 = vector(1u, v);
+    let b1 = raw_flow(0u, pf + f1);
+    if (length(f1 + b1) <= THRESHOLD && length(f1 + g_flow) > THRESHOLD) { abits |= 2u; }
+   }
+   cls_alone[idx] = abits;
+  }
+  workgroupBarrier();
+  if (in_bounds) {
+   var v0 = 0u;
+   var v1 = 0u;
+   let cx = lid.x;
+   let cy = lid.y;
+   for (var j = 0u; j < 3u; j++) {
+    let r = (cy + j) * 10u + cx;
+    let a0 = cls_alone[r];
+    let a1 = cls_alone[r + 1u];
+    let a2 = cls_alone[r + 2u];
+    v0 += (a0 & 1u) + (a1 & 1u) + (a2 & 1u);
+    v1 += ((a0 >> 1u) & 1u) + ((a1 >> 1u) & 1u) + ((a2 >> 1u) & 1u);
+   }
    var ev_bits = 8u;
-   let ci = vec2<i32>(id.xy);
-   if (cell_moves_alone(0u, ci)) { ev_bits |= 2u; }
-   if (cell_moves_alone(1u, ci)) { ev_bits |= 4u; }
+   if (v0 >= 5u) { ev_bits |= 2u; }
+   if (v1 >= 5u) { ev_bits |= 4u; }
    atomicOr(&evidence[id.y * size.x + id.x], ev_bits);
   }
  }
