@@ -417,11 +417,17 @@ impl Gpu {
         if has_hdr_metadata {
             dev_exts.push(ext::hdr_metadata::NAME.as_ptr());
         }
+        let queue_count =
+            unsafe { instance.get_physical_device_queue_family_properties(pdev) }[family as usize]
+                .queue_count;
+        let compute_queue_index = u32::from(queue_count >= 2);
+        let main_prio = [1.0, 0.0];
+        let main_count = if compute_queue_index == 1 { 2 } else { 1 };
         let prio = [1.0];
         let mut qinfo = vec![
             vk::DeviceQueueCreateInfo::default()
                 .queue_family_index(family)
-                .queue_priorities(&prio),
+                .queue_priorities(&main_prio[..main_count]),
         ];
         if let Some(r) = &video_requirements
             && r.decode_family != family
@@ -511,6 +517,7 @@ impl Gpu {
                     pdev,
                     device.clone(),
                     family,
+                    compute_queue_index,
                     r,
                 )
                 .map(|c| std::sync::Arc::new(c.with_pipeline_cache(pipeline_cache.clone())))
@@ -1495,15 +1502,21 @@ impl Gpu {
     /// network slice sent after every present while the network runs.
     /// No picture cost until a warm draw of the current graph was read back, without timestamps,
     /// or while the picture is drawn without the image graph.
-    pub fn picture_cost_ns(&self) -> (Option<u64>, u64) {
+    pub fn picture_cost_ns(&self) -> (Option<u64>, Option<u64>, u64) {
+        let chain = rpv::interp::chain_ahead() && !self.paired_engaged();
         let picture = self.profile.as_ref().and_then(|p| {
-            if rpv::interp::chain_ahead() && !self.paired_engaged() {
+            if chain {
                 p.final_ns()
             } else {
                 p.picture_ns()
             }
         });
-        (picture, self.slice_peak_ns().unwrap_or(0))
+        let synth = self
+            .profile
+            .as_ref()
+            .filter(|_| chain)
+            .and_then(|p| p.synth_ns());
+        (picture, synth, self.slice_peak_ns().unwrap_or(0))
     }
     /// The output refresh period when the compositor or the presentation timing told it.
     pub fn known_refresh_ns(&self) -> Option<u64> {

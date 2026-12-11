@@ -24,6 +24,7 @@ var<immediate> pc: Params;
 @group(0) @binding(4) var target_y: texture_storage_2d<r8unorm, write>;
 @group(0) @binding(5) var fwd: texture_2d<i32>;
 @group(0) @binding(6) var bwd: texture_2d<i32>;
+@group(0) @binding(7) var lin_sampler: sampler;
 @group(0) @binding(8) var<storage, read_write> stats: array<atomic<u32>>;
 @group(0) @binding(9) var<storage, read_write> out: array<atomic<u32>>;
 // One word per flow vector: bit 0 where frame a has texture, the only places whose flow is evidence.
@@ -277,12 +278,10 @@ fn to_frame(frame: u32, p: vec2<f32>) -> vec2<f32> {
  if (frame == 0u) { return -(1.0 - t) * t * f01 + t * t * f10; }
  return (1.0 - t) * (1.0 - t) * f01 - t * (1.0 - t) * f10;
 }
-// Whether the neighbourhood of flow point qf in frame a (0) or b (1) moves on its own: at least 5
-// of the 9 nearest vectors have texture, agree both ways and differ from the camera. A lone vector
-// on a thin outline is noise, and holding it would break the line.
-fn moves_alone(frame: u32, qf: vec2<f32>) -> bool {
+// Whether flow cell c in frame a (0) or b (1) moves on its own: at least 5 of the 9 nearest
+// vectors have texture, agree both ways and differ from the camera.
+fn cell_moves_alone(frame: u32, c: vec2<i32>) -> bool {
  let g = select(-1.0, 1.0, frame == 0u) * global_flow();
- let c = vec2<i32>(floor(qf / f32(pc.grid)));
  let size = flow_size();
  var votes = 0u;
  for (var j = -1; j <= 1; j++) {
@@ -297,23 +296,21 @@ fn moves_alone(frame: u32, qf: vec2<f32>) -> bool {
  }
  return votes >= 5u;
 }
-// Luma of t at source point q, bilinear.
-fn bilinear(t: texture_2d<f32>, q: vec2<f32>) -> f32 {
- let u = q - 0.5;
- let i = vec2<i32>(floor(u));
- let f = u - floor(u);
- let m = vec2<i32>(i32(pc.w) - 1, i32(pc.h) - 1);
- let p00 = textureLoad(t, clamp(i, vec2<i32>(0), m), 0).x;
- let p10 = textureLoad(t, clamp(i + vec2<i32>(1, 0), vec2<i32>(0), m), 0).x;
- let p01 = textureLoad(t, clamp(i + vec2<i32>(0, 1), vec2<i32>(0), m), 0).x;
- let p11 = textureLoad(t, clamp(i + vec2<i32>(1, 1), vec2<i32>(0), m), 0).x;
- return mix(mix(p00, p10, f.x), mix(p01, p11, f.x), f.y);
+// Precomputed in `classify` (`evidence` bits 1..3) when inside bounds, else evaluated on demand.
+fn moves_alone(frame: u32, qf: vec2<f32>) -> bool {
+ let c = vec2<i32>(floor(qf / f32(pc.grid)));
+ let size = flow_size();
+ if (all(c >= vec2<i32>(0)) && all(c < size)) {
+  let ev = atomicLoad(&evidence[u32(c.y) * u32(size.x) + u32(c.x)]);
+  if ((ev & 8u) != 0u) { return (ev & (2u << frame)) != 0u; }
+ }
+ return cell_moves_alone(frame, c);
 }
-// One cell's share of the pair's unexplained difference: 4x4 samples on the pair itself (bindings
-// 11 and 13 in a synthesis) of the least of |a(p) - b(p + g)| (it travels with the camera),
-// |a(p) - b(p)| (it is fixed on screen) and |a(p + g) - b(p + g)| (the camera carries it behind
-// something fixed); skipped where p + g leaves the picture.
-fn hold_cell(cell: vec2<u32>) {
+// Luma of t at source point q, hardware bilinear.
+fn bilinear(t: texture_2d<f32>, q: vec2<f32>) -> f32 {
+ return textureSampleLevel(t, lin_sampler, q / vec2<f32>(f32(pc.w), f32(pc.h)), 0.0).x;
+}
+fn hold_cell_quant(cell: vec2<u32>) -> vec2<u32> {
  let side = f32(pc.grid * pc.scale);
  let origin = vec2<f32>(cell) * side;
  let g = global_flow() * f32(pc.scale);
@@ -321,7 +318,7 @@ fn hold_cell(cell: vec2<u32>) {
  let first = floor(origin) + 0.5;
  let last = floor(origin + 0.75 * side) + 0.5;
  // Every bilinear tap of b inside the picture: no clamped border pixel in the measure.
- if (any(last >= size) || any(first + g < vec2<f32>(0.5)) || any(last + g > size - 0.5)) { return; }
+ if (any(last >= size) || any(first + g < vec2<f32>(0.5)) || any(last + g > size - 0.5)) { return vec2<u32>(0u); }
  var sum = 0.0;
  for (var j = 0u; j < 4u; j++) {
   for (var i = 0u; i < 4u; i++) {
@@ -331,8 +328,7 @@ fn hold_cell(cell: vec2<u32>) {
    sum += min(abs(here - there), min(abs(here - textureLoad(n2_y, vec2<i32>(q), 0).x), abs(bilinear(n1_y, q + g) - there)));
   }
  }
- atomicAdd(&hold[0], u32(round(sum / 16.0 * 255.0 * HOLD_UNIT)));
- atomicAdd(&hold[1], 1u);
+ return vec2<u32>(u32(round(sum / 16.0 * 255.0 * HOLD_UNIT)), 1u);
 }
 // The smooth warp of the camera-only picture, written once per pair by the classification: two
 // runs of one word per flow vector (a cell). A unit is a quarter of a cell each way (1 px up to
@@ -383,65 +379,144 @@ fn chroma_at(t: texture_2d<f32>, c: vec2<i32>) -> vec2<f32> {
  let m = vec2<i32>(i32((pc.w + 1u) / 2u) - 1, i32((pc.h + 1u) / 2u) - 1);
  return textureLoad(t, clamp(c, vec2<i32>(0), m), 0).xy;
 }
-// The cell's match bits, on the pair itself (bindings 11 to 14): a at the unit against b one camera
-// step on and in place. Flat areas match. A unit whose step leaves the picture has nothing to compare
-// and matches.
-fn match_bits(cell: vec2<u32>) -> u32 {
- let g = camera_step();
- let side = i32(pc.grid * pc.scale);
- let unit = side / 4;
- let size = vec2<f32>(f32(pc.w), f32(pc.h));
- let m = vec2<i32>(i32(pc.w) - 1, i32(pc.h) - 1);
- let hb = vec2<i32>(floor(g * 0.5));
- let hf = g * 0.5 - floor(g * 0.5);
- // a less b one step on (d) and in place (s), at the 6x6 units around the cell's inner 4x4; a 3x3
- // mean of it is the difference of the two 3x3 means.
- var d: array<f32, 36>;
- var s: array<f32, 36>;
- for (var k = 0; k < 36; k++) {
-  let c = vec2<i32>(cell) * side + vec2<i32>(k % 6 - 1, k / 6 - 1) * unit + unit / 2;
-  let at = clamp(c, vec2<i32>(0), m);
-  let here = textureLoad(n1_y, at, 0).x;
-  d[k] = here - bilinear(n2_y, vec2<f32>(c) + 0.5 + g);
-  s[k] = here - textureLoad(n2_y, at, 0).x;
- }
- var bits = 0u;
- for (var k = 0; k < 16; k++) {
-  let c = vec2<i32>(cell) * side + vec2<i32>(k % 4, k / 4) * unit + unit / 2;
-  let at = vec2<f32>(c) + 0.5;
-  if (any(c > m) || any(at + g < vec2<f32>(0.0)) || any(at + g > size)) { bits |= 1u << u32(k); continue; }
-  var sum = 0.0;
-  var still = 0.0;
-  for (var j = 0; j < 9; j++) {
-   let i = (k / 4 + j / 3) * 6 + k % 4 + j % 3;
-   sum += d[i];
-   still += s[i];
-  }
-  // Chroma pixel c / 2 of a against b half a step on, in chroma pixels, and in place.
-  let cc = c / 2 + hb;
-  let far = mix(mix(chroma_at(n2_uv, cc), chroma_at(n2_uv, cc + vec2<i32>(1, 0)), hf.x),
-   mix(chroma_at(n2_uv, cc + vec2<i32>(0, 1)), chroma_at(n2_uv, cc + vec2<i32>(1, 1)), hf.x), hf.y);
-  let own = chroma_at(n1_uv, c / 2);
-  let tint = abs(own - far);
-  let tint_still = abs(own - chroma_at(n2_uv, c / 2));
-  let moved = abs(sum) / 9.0 + 0.5 * (tint.x + tint.y);
-  let stayed = abs(still) / 9.0 + 0.5 * (tint_still.x + tint_still.y);
-  // Evidence is a unit that stays in place better than it travels: a drawing that changes
-  // as it rides the camera (fur redrawn every frame on a pan, a mouth) explains neither and travels.
-  if (moved < MATCH || stayed >= moved) { bits |= 1u << u32(k); }
- }
- return bits;
-}
-// Once per pair: each cell's match bits, the pair's unexplained difference, and whether the shot
-// was already held (the pair before it was held and showed it).
+var<workgroup> hold_sum_wg: atomic<u32>;
+var<workgroup> hold_cnt_wg: atomic<u32>;
+var<workgroup> warp_line: array<u32, 1024>;
+var<workgroup> warp_col_has: atomic<u32>;
+
+// Once per pair: each cell's match bits, the pair's unexplained difference, optional `moves_alone`
+// bits in `evidence[]`, and workgroup-reduced `hold` totals.
 @compute @workgroup_size(8, 8)
-fn classify(@builtin(global_invocation_id) id: vec3<u32>) {
+fn classify(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+ if (li == 0u) {
+  atomicStore(&hold_sum_wg, 0u);
+  atomicStore(&hold_cnt_wg, 0u);
+ }
+ workgroupBarrier();
  let size = vec2<u32>(flow_size());
- if (id.x >= size.x || id.y >= size.y) { return; }
- if ((pc.flags & 1u) == 0u && camera_moves()) { warp[id.y * size.x + id.x] = match_bits(id.xy); }
- if ((pc.flags & 2u) == 0u) { hold_cell(id.xy); }
+ let in_bounds = id.x < size.x && id.y < size.y;
+ if (in_bounds) {
+  let run_match = (pc.flags & 1u) == 0u && camera_moves();
+  let run_hold = (pc.flags & 2u) == 0u;
+  if (run_match) {
+   let g = camera_step();
+   let side = i32(pc.grid * pc.scale);
+   let unit = side / 4;
+   let pic_size = vec2<f32>(f32(pc.w), f32(pc.h));
+   let m = vec2<i32>(i32(pc.w) - 1, i32(pc.h) - 1);
+   var d: array<f32, 36>;
+   var s: array<f32, 36>;
+   var inner_there: array<f32, 16>;
+   for (var k = 0; k < 36; k++) {
+    let ix = k % 6;
+    let iy = k / 6;
+    let c = vec2<i32>(id.xy) * side + vec2<i32>(ix - 1, iy - 1) * unit + unit / 2;
+    let at = clamp(c, vec2<i32>(0), m);
+    let here = textureLoad(n1_y, at, 0).x;
+    let there = bilinear(n2_y, vec2<f32>(c) + 0.5 + g);
+    d[k] = here - there;
+    s[k] = here - textureLoad(n2_y, at, 0).x;
+    if (pc.scale == 1u && ix >= 1 && ix <= 4 && iy >= 1 && iy <= 4) {
+     inner_there[(iy - 1) * 4 + (ix - 1)] = there;
+    }
+   }
+   let csize = vec2<f32>(f32((pc.w + 1u) / 2u), f32((pc.h + 1u) / 2u));
+   var own_c: array<vec2<f32>, 4>;
+   var still_c: array<vec2<f32>, 4>;
+   var far_c: array<vec2<f32>, 4>;
+   if (pc.scale == 1u) {
+    let base_cc = vec2<i32>(id.xy) * 2;
+    for (var q = 0; q < 4; q++) {
+     let cc = base_cc + vec2<i32>(q % 2, q / 2);
+     own_c[q] = chroma_at(n1_uv, cc);
+     still_c[q] = chroma_at(n2_uv, cc);
+     far_c[q] = textureSampleLevel(n2_uv, lin_sampler, (vec2<f32>(cc) + 0.5 + g * 0.5) / csize, 0.0).xy;
+    }
+   }
+   var bits = 0u;
+   for (var k = 0; k < 16; k++) {
+    let c = vec2<i32>(id.xy) * side + vec2<i32>(k % 4, k / 4) * unit + unit / 2;
+    let at = vec2<f32>(c) + 0.5;
+    if (any(c > m) || any(at + g < vec2<f32>(0.0)) || any(at + g > pic_size)) { bits |= 1u << u32(k); continue; }
+    var sum = 0.0;
+    var still = 0.0;
+    for (var j = 0; j < 9; j++) {
+     let i = (k / 4 + j / 3) * 6 + k % 4 + j % 3;
+     sum += d[i];
+     still += s[i];
+    }
+    var own: vec2<f32>;
+    var still_uv: vec2<f32>;
+    var far: vec2<f32>;
+    if (pc.scale == 1u) {
+     let q = (k / 8) * 2 + (k % 4) / 2;
+     own = own_c[q];
+     still_uv = still_c[q];
+     far = far_c[q];
+    } else {
+     let cc = c / 2;
+     own = chroma_at(n1_uv, cc);
+     still_uv = chroma_at(n2_uv, cc);
+     far = textureSampleLevel(n2_uv, lin_sampler, (vec2<f32>(cc) + 0.5 + g * 0.5) / csize, 0.0).xy;
+    }
+    let tint = abs(own - far);
+    let tint_still = abs(own - still_uv);
+    let moved = abs(sum) / 9.0 + 0.5 * (tint.x + tint.y);
+    let stayed = abs(still) / 9.0 + 0.5 * (tint_still.x + tint_still.y);
+    if (moved < MATCH || stayed >= moved) { bits |= 1u << u32(k); }
+   }
+   warp[id.y * size.x + id.x] = bits;
+   if (run_hold) {
+    if (pc.scale == 1u) {
+     let side_f = f32(side);
+     let origin = vec2<f32>(id.xy) * side_f;
+     let first = floor(origin) + 0.5;
+     let last = floor(origin + 0.75 * side_f) + 0.5;
+     if (!any(last >= pic_size) && !any(first + g < vec2<f32>(0.5)) && !any(last + g > pic_size - 0.5)) {
+      var hsum = 0.0;
+      for (var j = 0u; j < 4u; j++) {
+       for (var i = 0u; i < 4u; i++) {
+        let idx = (j + 1u) * 6u + (i + 1u);
+        let q = origin + vec2<f32>(f32(i), f32(j)) + 0.5;
+        let there = inner_there[j * 4u + i];
+        hsum += min(abs(d[idx]), min(abs(s[idx]), abs(bilinear(n1_y, q + g) - there)));
+       }
+      }
+      atomicAdd(&hold_sum_wg, u32(round(hsum / 16.0 * 255.0 * HOLD_UNIT)));
+      atomicAdd(&hold_cnt_wg, 1u);
+     }
+    } else {
+     let hc = hold_cell_quant(id.xy);
+     if (hc.y > 0u) {
+      atomicAdd(&hold_sum_wg, hc.x);
+      atomicAdd(&hold_cnt_wg, hc.y);
+     }
+    }
+   }
+  } else if (run_hold) {
+   let hc = hold_cell_quant(id.xy);
+   if (hc.y > 0u) {
+    atomicAdd(&hold_sum_wg, hc.x);
+    atomicAdd(&hold_cnt_wg, hc.y);
+   }
+  }
+  if ((pc.flags & 4u) != 0u) {
+   var ev_bits = 8u;
+   let ci = vec2<i32>(id.xy);
+   if (cell_moves_alone(0u, ci)) { ev_bits |= 2u; }
+   if (cell_moves_alone(1u, ci)) { ev_bits |= 4u; }
+   atomicOr(&evidence[id.y * size.x + id.x], ev_bits);
+  }
+ }
+ workgroupBarrier();
+ if (li == 0u) {
+  let hs = atomicLoad(&hold_sum_wg);
+  let hcn = atomicLoad(&hold_cnt_wg);
+  if (hs > 0u) { atomicAdd(&hold[0], hs); }
+  if (hcn > 0u) { atomicAdd(&hold[1], hcn); }
+ }
  if (all(id.xy == vec2<u32>(0u))) {
-  atomicStore(&hold[3], select(0u, 1u, camera_moves()));
+  atomicStore(&hold[3], select(0u, 1u, (pc.flags & 1u) == 0u && camera_moves()));
   let n = atomicLoad(&hold[5]);
   let over = n > 0u && f32(atomicLoad(&hold[4])) > pc.hold_above * HOLD_UNIT * f32(n);
   atomicStore(&hold[2], select(0u, 1u, atomicLoad(&hold[6]) != 0u || (over && atomicLoad(&hold[7]) != 0u)));
@@ -483,53 +558,116 @@ fn warp_seed(@builtin(global_invocation_id) id: vec3<u32>) {
  }
  warp[u32(size.x * size.y + c.y * size.x + c.x)] = seeds;
 }
-// Each entry's distance to the nearest seed of its row.
-@compute @workgroup_size(8, 8)
-fn warp_rows(@builtin(global_invocation_id) id: vec3<u32>) {
+// Each entry's distance to the nearest seed of its row (1 workgroup per row via shared memory).
+@compute @workgroup_size(256)
+fn warp_rows(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
  let size = flow_size();
- let c = vec2<i32>(id.xy);
- if (c.x >= size.x || c.y >= size.y || !camera_moves()) { return; }
+ let cy = i32(wg.x);
+ if (cy >= size.y || !camera_moves() || size.x > 1024) { return; }
+ for (var x = i32(li); x < size.x; x += 256) {
+  warp_line[u32(x)] = warp[u32(size.x * size.y + cy * size.x + x)];
+ }
+ workgroupBarrier();
  let reach = warp_reach() / 2 + 1;
- var best = array<i32, 4>(255, 255, 255, 255);
- for (var j = -reach; j <= reach; j++) {
-  let x = c.x + j;
-  if (x < 0 || x >= size.x) { continue; }
-  let seeds = warp[u32(size.x * size.y + c.y * size.x + x)];
-  if (seeds == 0u) { continue; }
-  for (var e = 0; e < 4; e++) {
-   for (var s = 0; s < 2; s++) {
-    if ((seeds & (1u << u32((e / 2) * 2 + s))) != 0u) { best[e] = min(best[e], abs(2 * j + s - e % 2)); }
+ for (var cx = i32(li); cx < size.x; cx += 256) {
+  var best = array<i32, 4>(255, 255, 255, 255);
+  let s0 = warp_line[u32(cx)];
+  if (s0 != 0u) {
+   for (var e = 0; e < 4; e++) {
+    for (var s = 0; s < 2; s++) {
+     if ((s0 & (1u << u32((e / 2) * 2 + s))) != 0u) { best[e] = min(best[e], abs(s - e % 2)); }
+    }
    }
   }
- }
- warp[u32(c.y * size.x + c.x)] = u32(best[0]) | (u32(best[1]) << 8u) | (u32(best[2]) << 16u) | (u32(best[3]) << 24u);
-}
-// Each entry's distance to the nearest seed (exact, from the row distances of its column), as the
-// ramp: 0 within the grown evidence, 1 a ramp's length from it.
-@compute @workgroup_size(8, 8)
-fn warp_cols(@builtin(global_invocation_id) id: vec3<u32>) {
- let size = flow_size();
- let c = vec2<i32>(id.xy);
- if (c.x >= size.x || c.y >= size.y || !camera_moves()) { return; }
- let reach = warp_reach();
- var best = array<f32, 4>(1e9, 1e9, 1e9, 1e9);
- for (var y = 2 * c.y - reach; y <= 2 * c.y + 1 + reach; y++) {
-  if (y < 0 || y >= 2 * size.y) { continue; }
-  let word = warp[u32((y / 2) * size.x + c.x)] >> u32((y % 2) * 16);
-  for (var e = 0; e < 4; e++) {
-   let across = (word >> u32((e % 2) * 8)) & 255u;
-   let dy = y - 2 * c.y - e / 2;
-   if (across != 255u) { best[e] = min(best[e], f32(dy * dy) + f32(across * across)); }
+  for (var d = 1; d <= reach; d++) {
+   let worst = max(max(best[0], best[1]), max(best[2], best[3]));
+   if (2 * d - 1 >= worst) { break; }
+   let xl = cx - d;
+   if (xl >= 0) {
+    let sl = warp_line[u32(xl)];
+    if (sl != 0u) {
+     for (var e = 0; e < 4; e++) {
+      for (var s = 0; s < 2; s++) {
+       if ((sl & (1u << u32((e / 2) * 2 + s))) != 0u) { best[e] = min(best[e], 2 * d + e % 2 - s); }
+      }
+     }
+    }
+   }
+   let xr = cx + d;
+   if (xr < size.x) {
+    let sr = warp_line[u32(xr)];
+    if (sr != 0u) {
+     for (var e = 0; e < 4; e++) {
+      for (var s = 0; s < 2; s++) {
+       if ((sr & (1u << u32((e / 2) * 2 + s))) != 0u) { best[e] = min(best[e], 2 * d + s - e % 2); }
+      }
+     }
+    }
+   }
   }
+  warp[u32(cy * size.x + cx)] = u32(best[0]) | (u32(best[1]) << 8u) | (u32(best[2]) << 16u) | (u32(best[3]) << 24u);
  }
+}
+// Each entry's distance to the nearest seed (exact Euclidean via shared-memory column scan with empty-col skip).
+@compute @workgroup_size(256)
+fn warp_cols(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+ let size = flow_size();
+ let cx = i32(wg.x);
+ if (cx >= size.x || !camera_moves() || size.y > 1024) { return; }
+ if (li == 0u) { atomicStore(&warp_col_has, 0u); }
+ workgroupBarrier();
+ var any_dist = false;
+ for (var cy = i32(li); cy < size.y; cy += 256) {
+  let w = warp[u32(cy * size.x + cx)];
+  warp_line[u32(cy)] = w;
+  if (w != 0xffffffffu) { any_dist = true; }
+ }
+ if (any_dist) { atomicStore(&warp_col_has, 1u); }
+ workgroupBarrier();
  let store = warp_store_max();
- var packed = 0u;
- for (var e = 0; e < 4; e++) {
-  let t = clamp((sqrt(best[e]) * entry_size() - warp_grow()) / store, 0.0, 1.0);
-  packed |= u32(round(t * 255.0)) << u32(e * 8);
+ if (cx == 0 && li == 0u) { warp[u32(2 * size.x * size.y)] = bitcast<u32>(store); }
+ if (atomicLoad(&warp_col_has) == 0u) {
+  for (var cy = i32(li); cy < size.y; cy += 256) {
+   warp[u32(size.x * size.y + cy * size.x + cx)] = 0xffffffffu;
+  }
+  return;
  }
- warp[u32(size.x * size.y + c.y * size.x + c.x)] = packed;
- if (all(c == vec2<i32>(0))) { warp[u32(2 * size.x * size.y)] = bitcast<u32>(store); }
+ let reach = warp_reach();
+ for (var cy = i32(li); cy < size.y; cy += 256) {
+  var best = array<f32, 4>(1e9, 1e9, 1e9, 1e9);
+  for (var k = 0; k <= reach; k++) {
+   let worst = max(max(best[0], best[1]), max(best[2], best[3]));
+   if (f32(k * k) >= worst) { break; }
+   let y_lo = 2 * cy - k;
+   if (y_lo >= 0) {
+    let w_lo = warp_line[u32(y_lo / 2)] >> u32((y_lo % 2) * 16);
+    for (var e = 0; e < 4; e++) {
+     let across = (w_lo >> u32((e % 2) * 8)) & 255u;
+     if (across != 255u) {
+      let dy = y_lo - 2 * cy - e / 2;
+      best[e] = min(best[e], f32(dy * dy) + f32(across * across));
+     }
+    }
+   }
+   let y_hi = 2 * cy + 1 + k;
+   if (y_hi < 2 * size.y) {
+    let w_hi = warp_line[u32(y_hi / 2)] >> u32((y_hi % 2) * 16);
+    for (var e = 0; e < 4; e++) {
+     let across = (w_hi >> u32((e % 2) * 8)) & 255u;
+     if (across != 255u) {
+      let dy = y_hi - 2 * cy - e / 2;
+      best[e] = min(best[e], f32(dy * dy) + f32(across * across));
+     }
+    }
+   }
+  }
+  var packed = 0u;
+  for (var e = 0; e < 4; e++) {
+   let t = clamp((sqrt(best[e]) * entry_size() - warp_grow()) / store, 0.0, 1.0);
+   packed |= u32(round(t * 255.0)) << u32(e * 8);
+  }
+  warp[u32(size.x * size.y + cy * size.x + cx)] = packed;
+ }
 }
 // How much of the displacement d source point p takes, 0 (not-camera evidence, grown: the picture
 // stays frame a to the bit) to 1 a ramp's length from it, a smooth step of the distance.
@@ -1076,6 +1214,12 @@ fn est_down(@builtin(global_invocation_id) id: vec3<u32>) {
  let mask = u32(pc.nb[1].z);
  let p = vec2<i32>(id.xy) * 2;
  let at = u32(pc.nb[1].y) + id.y * dst.x + id.x;
+ if (pc.count == 0u && p.x + 1 < src.x && p.y + 1 < src.y) {
+  let uv = (vec2<f32>(p) + 1.0) / vec2<f32>(src);
+  if ((mask & 1u) != 0u) { sa[at] = textureSampleLevel(n1_y, lin_sampler, uv, 0.0).x; }
+  if ((mask & 2u) != 0u) { sb[at] = textureSampleLevel(n2_y, lin_sampler, uv, 0.0).x; }
+  return;
+ }
  for (var img = 0u; img < 2u; img++) {
   if ((mask & (1u << img)) == 0u) { continue; }
   let s = est_at(img, pc.count, p, src, off) + est_at(img, pc.count, p + vec2<i32>(1, 0), src, off)

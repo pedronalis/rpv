@@ -4245,6 +4245,7 @@ impl Gpu {
                                 store.is_some(),
                                 true,
                                 need_encode,
+                                false,
                             );
                         }
                         if let Some(p) = &self.profile {
@@ -4481,6 +4482,7 @@ impl Gpu {
                             redraw,
                             true,
                             redraw && !direct_encode,
+                            false,
                         );
                     }
                     if let Some(p) = &self.profile {
@@ -4826,6 +4828,7 @@ impl Gpu {
                         self.present_id + 1,
                         fresh,
                         true,
+                        need_encode,
                         need_encode,
                     );
                 }

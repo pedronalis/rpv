@@ -3332,8 +3332,8 @@ impl App {
                             self.interp.reset();
                         }
                     }
-                    let (picture, slice) = gpu.picture_cost_ns();
-                    self.interp.set_picture_cost(picture, slice);
+                    let (picture, synth, slice) = gpu.picture_cost_ns();
+                    self.interp.set_picture_cost(picture, synth, slice);
                     let invented = gpu.paired_source();
                     let picked = self.interp.poll_and_pick(
                         interp_ctx.as_ref(),

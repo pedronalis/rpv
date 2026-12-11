@@ -10,22 +10,34 @@ fn durations(ticks: [u64; POINTS], bits: u32, period: f32) -> [u64; POINTS - 1] 
     })
 }
 
+#[derive(Clone, Copy)]
+struct PendingFrame {
+    seq: u64,
+    fresh: bool,
+    costed: bool,
+    encoded: bool,
+    synthed: bool,
+}
+
 pub(super) struct Profile {
     pool: vk::QueryPool,
     bits: u32,
     period: f32,
-    pending: [Option<(u64, bool, bool, bool)>; FRAMES_IN_FLIGHT],
+    pending: [Option<PendingFrame>; FRAMES_IN_FLIGHT],
     /// The stage file, only under `RPV_GPU_PROFILE`; the timer runs without it.
     output: Option<std::io::BufWriter<std::fs::File>>,
     cost: PictureCost,
     /// Device time of the final step only (OSD, subtitles and `record_encode`: point 4 -> 5).
     final_cost: PictureCost,
+    /// Device time of `record_synth_canvas` + final step (`3 -> 5`), sampled only on synth draws.
+    synth_cost: PictureCost,
 }
 
 /// The timestamps the picture cost reads: the quality draw's work, from its start through the
 /// image graph, the overlay and the encode, without the copy to the swapchain image (point 5 to
 /// 6), which waits for the compositor to give the image back.
 const COST_FROM: usize = 0;
+const SYNTH_FROM: usize = 3;
 const FINAL_FROM: usize = 4;
 const COST_TO: usize = 5;
 
@@ -122,22 +134,34 @@ impl Profile {
             output,
             cost: PictureCost::default(),
             final_cost: PictureCost::default(),
+            synth_cost: PictureCost::default(),
         }))
     }
 
     // The caller has waited for this slot's fence; never wait on a query in the frame loop.
     pub(super) fn collect(&mut self, device: &ash::Device, slot: usize) -> Res<()> {
-        if let Some((seq, fresh, costed, encoded)) = self.pending[slot].take() {
+        if let Some(PendingFrame {
+            seq,
+            fresh,
+            costed,
+            encoded,
+            synthed,
+        }) = self.pending[slot].take()
+        {
             let now = std::time::Instant::now();
             // A draw without the image graph (image quality off, a fallback): old graph costs no longer apply.
             if (fresh || encoded) && !costed {
                 self.cost.reset();
                 self.final_cost.reset();
+                self.synth_cost.reset();
             }
             let Some(output) = self.output.as_mut() else {
-                // The timer alone reads the points used for full and final costs and never stalls.
-                let mut at = [[0u64; 1]; 3];
-                for (k, point) in [COST_FROM, FINAL_FROM, COST_TO].into_iter().enumerate() {
+                // The timer alone reads the points used for full, synth and final costs and never stalls.
+                let mut at = [[0u64; 1]; 4];
+                for (k, point) in [COST_FROM, SYNTH_FROM, FINAL_FROM, COST_TO]
+                    .into_iter()
+                    .enumerate()
+                {
                     if unsafe {
                         device.get_query_pool_results(
                             self.pool,
@@ -154,14 +178,19 @@ impl Profile {
                 if costed {
                     let mask = u64::MAX >> (64 - self.bits);
                     if fresh {
-                        let ticks = at[2][0].wrapping_sub(at[0][0]) & mask;
+                        let ticks = at[3][0].wrapping_sub(at[0][0]) & mask;
                         let ns = (ticks as f64 * self.period as f64).round() as u64;
                         self.cost.sample(now, ns);
                     }
                     if encoded {
-                        let ticks = at[2][0].wrapping_sub(at[1][0]) & mask;
+                        let ticks = at[3][0].wrapping_sub(at[2][0]) & mask;
                         let ns = (ticks as f64 * self.period as f64).round() as u64;
                         self.final_cost.sample(now, ns);
+                    }
+                    if synthed {
+                        let ticks = at[3][0].wrapping_sub(at[1][0]) & mask;
+                        let ns = (ticks as f64 * self.period as f64).round() as u64;
+                        self.synth_cost.sample(now, ns);
                     }
                 }
                 return Ok(());
@@ -182,6 +211,10 @@ impl Profile {
             if encoded && costed {
                 self.final_cost
                     .sample(now, d[FINAL_FROM..COST_TO].iter().sum());
+            }
+            if synthed && costed {
+                self.synth_cost
+                    .sample(now, d[SYNTH_FROM..COST_TO].iter().sum());
             }
             writeln!(
                 output,
@@ -208,10 +241,15 @@ impl Profile {
     pub(super) fn final_ns(&self) -> Option<u64> {
         self.final_cost.value()
     }
+    /// The smoothed device time of `record_synth_canvas` + final step (`3 -> 5`).
+    pub(super) fn synth_ns(&self) -> Option<u64> {
+        self.synth_cost.value()
+    }
     /// The image graph or the picture size changed: measure anew.
     pub(super) fn forget_cost(&mut self) {
         self.cost.reset();
         self.final_cost.reset();
+        self.synth_cost.reset();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -224,11 +262,18 @@ impl Profile {
         fresh: bool,
         costed: bool,
         encoded: bool,
+        synthed: bool,
     ) {
         unsafe {
             device.cmd_reset_query_pool(cb, self.pool, (slot * POINTS) as u32, POINTS as u32);
         }
-        self.pending[slot] = Some((seq, fresh, costed, encoded));
+        self.pending[slot] = Some(PendingFrame {
+            seq,
+            fresh,
+            costed,
+            encoded,
+            synthed,
+        });
         self.mark(device, cb, slot, 0);
     }
 
@@ -240,7 +285,12 @@ impl Profile {
         point: usize,
     ) {
         // Without a stage file only the points the cost reads are written.
-        if self.output.is_none() && point != COST_FROM && point != FINAL_FROM && point != COST_TO {
+        if self.output.is_none()
+            && point != COST_FROM
+            && point != SYNTH_FROM
+            && point != FINAL_FROM
+            && point != COST_TO
+        {
             return;
         }
         unsafe {
@@ -321,5 +371,12 @@ mod tests {
     #[test]
     fn full_width_counter_does_not_overflow_mask() {
         assert_eq!(durations([u64::MAX, 1, 3, 5, 7, 9, 11], 64, 1.0), [2; 6]);
+    }
+
+    #[test]
+    fn synth_span_measures_synth_plus_final_stages() {
+        let d = durations([0, 10, 20, 30, 100, 140, 150], 64, 1.0);
+        let synth_plus_final: u64 = d[SYNTH_FROM..COST_TO].iter().sum();
+        assert_eq!(synth_plus_final, 110);
     }
 }

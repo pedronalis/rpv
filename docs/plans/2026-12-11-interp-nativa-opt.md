@@ -25,9 +25,12 @@ Goal: Make RPV's native motion estimation and interpolation run smoothly at 1080
     - `est_settle` `1.43 ms -> 0.026 ms` (55–56×), `pair` `1.78–2.11 ms -> 0.041–0.103 ms` (20–44×), `est_global` `0.389 ms -> 0.174 ms` (2.24×), `stats_read_cpu -> 0.000 ms`, `upload_pack_cpu` 4K `23.90 ms -> 7.95 ms` (3.01×).
     - 60 Hz per-source budget: `1080p_nv12` `steady/camera` `15.89/17.03 ms -> 6.17/6.53 ms` (2.58–2.61×), `all` `15.89 -> 10.08 ms`; `4k_to_4k` `steady/camera` `15.65 -> 5.72/5.69 ms` (2.74–2.75×), `all` `15.65 -> 10.23 ms`.
   - Risk: `CameraOnly` cut detection validated across all 20 real cuts with 0 false cuts.
-- [ ] 2. Hardware `textureSampleLevel` in `classify`, workgroup `hold` reduction, precomputed `moves_alone` bits 1–2, shared-memory `warp_rows`/`warp_cols`, `stride()` `synth_cost` tracking, precise `COMPUTE_SHADER` barriers, and dedicated low-priority compute queue.
-  - Proof: `rpv-motion-bench --compare` (`warp` checksum exact), `motion_gpu` fixed-object/coat/robot/hold/all tests (NVOF + native), 60 Hz `hypr-isolado` proof for both NVOF and native (~5 min).
-  - Risk: Queue family/DPB interaction on `VK_LAYER_KHRONOS_validation`; mitigated by using 2nd queue in Family 0 when `queueCount >= 2`.
+- [x] 2. Hardware `textureSampleLevel` in `classify`, workgroup `hold` reduction, precomputed `moves_alone` bits 1–2, shared-memory `warp_rows`/`warp_cols`, `stride()` `synth_cost` tracking, precise `COMPUTE_SHADER` barriers, and dedicated low-priority compute queue.
+  - Proof: `clippy -D warnings` (ok), `rpv-vkvideo --lib` (51/51), `rpv --lib` (664/664), `rpv-motion-bench --compare` (`QUALITY GATE: PASS`, `warp_exact=true`, `cam_err=0.000px`, `epe=0.000px`, `PSNR=99.9dB`, `max=0.00`, `0` validation errors), `motion_gpu` fixed-object/warp/hold suite (7/7 NVOF + 7/7 native passed).
+  - Stage 2 gains (RTX 3080 Ti, `validation=true`, p50):
+    - `synth_canvas_all`: `1080p` `1.67 ms -> 0.88 ms` (1.90×), `1080p_to_4k` `5.60 ms -> 2.92 ms` (1.92×), `4k_to_4k` `7.10 ms -> 3.58 ms` (1.98×) via `moves_alone` precomputation.
+    - `warp_cols`: `0.056 ms -> 0.031 ms` (1.83–1.90×), `est_down`: `0.026 ms -> 0.014 ms` (1.87×). Note: kept exact `textureLoad` in 4K `luma` downsample to preserve `epe=0.000px` and `max=0.00` on `4k_to_4k`.
+  - Risk: Queue family/DPB validated cleanly with 2 queues on Family 0 `[1.0, 0.0]`.
 - [ ] 3. Shared-memory separable 2D `blend` (`f16` scratch, split luma/chroma) and conflict-free 4K `synth_canvas`/`synth` (`warp` uniformity fast-paths, `16×16` planar tile, trig recurrence, uniform-`first` `Completa` path).
   - Proof: `rpv-motion-bench --compare` (`PSNR >= 52 dB`, `max_abs_diff <= 1/255` on NV12 & P010), `motion_gpu` blend/synth/canvas tests (~4 min).
   - Risk: `f16` quantization on 10-bit P010; gated by `max_abs_diff <= 1/255`.

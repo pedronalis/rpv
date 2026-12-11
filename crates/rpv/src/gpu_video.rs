@@ -920,6 +920,7 @@ impl Gpu {
                         upload,
                         false,
                         compose,
+                        false,
                     );
                 }
                 let v = self.video.as_ref().unwrap();

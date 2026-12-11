@@ -373,6 +373,7 @@ pub struct DeviceContext {
     pub device: ash::Device,
     pub decode: (u32, vk::Queue),
     pub compute_family: u32,
+    pub compute_queue: vk::Queue,
     pub requirements: Requirements,
     /// The optical-flow queue; its submissions also take `submit_lock`.
     pub optical_flow: Option<(u32, vk::Queue)>,
@@ -394,12 +395,14 @@ impl DeviceContext {
         pdev: vk::PhysicalDevice,
         device: ash::Device,
         compute_family: u32,
+        compute_queue_index: u32,
         requirements: Requirements,
     ) -> Result<Self> {
         let validation = validation_layer::Validation::new(&entry, &instance)?;
         let decode = (requirements.decode_family, unsafe {
             device.get_device_queue(requirements.decode_family, 0)
         });
+        let compute_queue = unsafe { device.get_device_queue(compute_family, compute_queue_index) };
         let optical_flow = requirements
             .optical_flow
             .map(|f| (f, unsafe { device.get_device_queue(f, 0) }));
@@ -410,6 +413,7 @@ impl DeviceContext {
             device,
             decode,
             compute_family,
+            compute_queue,
             optical_flow,
             requirements,
             submit_lock: std::sync::Mutex::new(()),
@@ -571,11 +575,18 @@ impl DeviceContext {
                         .map(|i| i as u32);
                 }
             }
+            let priority_two = [1.0, 0.0];
+            let compute_q_idx = u32::from(families[compute_family].queue_count >= 2);
+            let main_prios = if compute_q_idx == 1 {
+                &priority_two[..]
+            } else {
+                &priority_two[..1]
+            };
             let priority = [1.0];
             let mut queues = vec![
                 vk::DeviceQueueCreateInfo::default()
                     .queue_family_index(compute_family as u32)
-                    .queue_priorities(&priority),
+                    .queue_priorities(main_prios),
             ];
             if let Some(f) = optical_flow_family
                 && f != compute_family as u32
@@ -610,6 +621,8 @@ impl DeviceContext {
             let decode = (req.decode_family, unsafe {
                 device.get_device_queue(req.decode_family, 0)
             });
+            let compute_queue =
+                unsafe { device.get_device_queue(compute_family as u32, compute_q_idx) };
             let optical_flow = req
                 .optical_flow
                 .map(|f| (f, unsafe { device.get_device_queue(f, 0) }));
@@ -620,6 +633,7 @@ impl DeviceContext {
                 device,
                 decode,
                 compute_family: compute_family as u32,
+                compute_queue,
                 optical_flow,
                 requirements: req,
                 submit_lock: std::sync::Mutex::new(()),
@@ -655,17 +669,28 @@ impl DeviceContext {
             if f12.timeline_semaphore == 0 || f13.synchronization2 == 0 {
                 continue;
             }
+            let priority_two = [1.0, 0.0];
+            let compute_q_idx = u32::from(families[compute_family].queue_count >= 2);
+            let compute_prios = if compute_q_idx == 1 {
+                &priority_two[..]
+            } else {
+                &priority_two[..1]
+            };
             let priority = [1.0];
             let mut queues = vec![
                 vk::DeviceQueueCreateInfo::default()
                     .queue_family_index(requirements.decode_family)
-                    .queue_priorities(&priority),
+                    .queue_priorities(if compute_family as u32 == requirements.decode_family {
+                        compute_prios
+                    } else {
+                        &priority[..]
+                    }),
             ];
             if compute_family as u32 != requirements.decode_family {
                 queues.push(
                     vk::DeviceQueueCreateInfo::default()
                         .queue_family_index(compute_family as u32)
-                        .queue_priorities(&priority),
+                        .queue_priorities(compute_prios),
                 );
             }
             if let Some(f) = requirements.optical_flow
@@ -710,6 +735,8 @@ impl DeviceContext {
             let decode = (requirements.decode_family, unsafe {
                 device.get_device_queue(requirements.decode_family, 0)
             });
+            let compute_queue =
+                unsafe { device.get_device_queue(compute_family as u32, compute_q_idx) };
             let optical_flow = requirements
                 .optical_flow
                 .map(|f| (f, unsafe { device.get_device_queue(f, 0) }));
@@ -720,6 +747,7 @@ impl DeviceContext {
                 device,
                 decode,
                 compute_family: compute_family as u32,
+                compute_queue,
                 optical_flow,
                 requirements,
                 submit_lock: std::sync::Mutex::new(()),

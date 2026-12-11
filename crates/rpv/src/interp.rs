@@ -344,6 +344,8 @@ pub struct Interp {
     built_ago: Option<u64>,
     /// Device time of a draw that processed a new picture (see [`Interp::set_picture_cost`]).
     picture_ns: Option<u64>,
+    /// Device time of `record_synth_canvas` + overlay/encode (`3 -> 5`), when measured.
+    synth_ns: Option<u64>,
     /// Device time of the network slice sent after each present.
     slice_ns: u64,
     stride: Stride,
@@ -408,8 +410,14 @@ impl Interp {
     /// What a draw of a new picture costs on the device, the image graph included, and the
     /// network slice every refresh carries: each built picture is one draw, so they are built
     /// only as often as the card can draw them beside the slices.
-    pub fn set_picture_cost(&mut self, picture_ns: Option<u64>, slice_ns: u64) {
+    pub fn set_picture_cost(
+        &mut self,
+        picture_ns: Option<u64>,
+        synth_ns: Option<u64>,
+        slice_ns: u64,
+    ) {
         self.picture_ns = picture_ns;
+        self.synth_ns = synth_ns;
         self.slice_ns = slice_ns;
     }
     pub fn reset(&mut self) {
@@ -695,7 +703,13 @@ impl Interp {
         let instant = a_ns + ((b_ns - a_ns) as f64 * f64::from(alpha)).round() as i64;
         let pixels = f64::from(self.size.0) * f64::from(self.size.1);
         let stride = self.stride.next(
-            stride(pixels, self.picture_ns, self.slice_ns, interval_ns),
+            stride(
+                pixels,
+                self.picture_ns,
+                self.synth_ns,
+                self.slice_ns,
+                interval_ns,
+            ),
             interval_ns,
         );
         let a = self.pics[0].frame.identity();
@@ -1690,15 +1704,24 @@ fn decide(
 /// (`slice_ns`) fit together in [`UP_SHARE`] of them, all on the same card. A picture built on
 /// every refresh the card cannot draw lands late every other refresh. Before the draw was
 /// measured, the synthesis alone in half a refresh.
-fn stride(pixels: f64, picture_ns: Option<u64>, slice_ns: u64, interval_ns: u64) -> u64 {
+fn stride(
+    pixels: f64,
+    picture_ns: Option<u64>,
+    synth_ns: Option<u64>,
+    slice_ns: u64,
+    interval_ns: u64,
+) -> u64 {
     let refresh = interval_ns as f64;
+    // The room a refresh leaves beside its slice; a slice that fills it is the network's problem
+    // (it is judged too slow elsewhere): a tenth of a refresh still bounds the stride.
+    let room = (UP_SHARE * refresh - slice_ns as f64).max(0.1 * refresh);
+    if let Some(measured) = synth_ns {
+        return ((measured as f64 / room).ceil() as u64).max(1);
+    }
     let synth = pixels * SYNTH_NS_PER_PIXEL;
     let Some(draw) = picture_ns else {
         return ((synth / (0.5 * refresh)).ceil() as u64).max(1);
     };
-    // The room a refresh leaves beside its slice; a slice that fills it is the network's problem
-    // (it is judged too slow elsewhere): a tenth of a refresh still bounds the stride.
-    let room = (UP_SHARE * refresh - slice_ns as f64).max(0.1 * refresh);
     (((synth + draw as f64) / room).ceil() as u64).max(1)
 }
 
@@ -1759,18 +1782,20 @@ mod tests {
     fn pictures_the_card_cannot_draw_per_refresh_are_built_every_other_one() {
         let refresh = 6_060_606;
         let pixels = 1280.0 * 720.0;
-        assert_eq!(stride(pixels, None, 0, refresh), 1);
-        assert_eq!(stride(pixels, Some(2_000_000), 0, refresh), 1);
-        let s = stride(pixels, Some(8_800_000), 0, refresh);
+        assert_eq!(stride(pixels, None, None, 0, refresh), 1);
+        assert_eq!(stride(pixels, Some(2_000_000), None, 0, refresh), 1);
+        let s = stride(pixels, Some(8_800_000), None, 0, refresh);
         assert_eq!(s, 2);
         // The synthesis (1 ms) and the network slice of every refresh count with the graph: 1 + 4
         // ms fits 0.95 of a 6.06 ms refresh, 1 + 4 + 1 ms does not; at 1080p (21 ms graph) with
         // a 2 ms slice each refresh, 7 refreshes hold 22 + 7 * 2 ms, 5 would not.
-        assert_eq!(stride(pixels, Some(4_000_000), 0, refresh), 1);
-        assert_eq!(stride(pixels, Some(4_000_000), 1_000_000, refresh), 2);
+        assert_eq!(stride(pixels, Some(4_000_000), None, 0, refresh), 1);
+        assert_eq!(stride(pixels, Some(4_000_000), None, 1_000_000, refresh), 2);
         let hd = 1920.0 * 1080.0;
-        assert_eq!(stride(hd, Some(21_000_000), 0, refresh), 5);
-        assert_eq!(stride(hd, Some(21_000_000), 2_000_000, refresh), 7);
+        assert_eq!(stride(hd, Some(21_000_000), None, 0, refresh), 5);
+        assert_eq!(stride(hd, Some(21_000_000), None, 2_000_000, refresh), 7);
+        // Measured 4K canvas synthesis overrides source-pixel heuristic when available.
+        assert_eq!(stride(hd, Some(200_000), Some(18_000_000), 0, 16_666_667), 2);
         // A run of refreshes in camera mode, the pair changing on the fourth: no two builds in a
         // row, a change of pair included, and a hold in between starts over with a build.
         let mut ago = None;

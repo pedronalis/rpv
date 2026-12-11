@@ -218,6 +218,7 @@ struct MotionPipelines {
     ctx: Arc<DeviceContext>,
     layout: vk::DescriptorSetLayout,
     pipeline_layout: vk::PipelineLayout,
+    linear_sampler: vk::Sampler,
     pipelines: [vk::Pipeline; 21],
     descriptors: vk::DescriptorPool,
 }
@@ -238,6 +239,9 @@ impl Drop for MotionPipelines {
             }
             if self.layout != vk::DescriptorSetLayout::null() {
                 d.destroy_descriptor_set_layout(self.layout, None);
+            }
+            if self.linear_sampler != vk::Sampler::null() {
+                d.destroy_sampler(self.linear_sampler, None);
             }
         }
     }
@@ -789,10 +793,48 @@ const HOLD_CARRY: vk::BufferCopy = vk::BufferCopy {
 };
 fn compute_barrier(device: &ash::Device, cmd: vk::CommandBuffer) {
     let b = [vk::MemoryBarrier2::default()
-        .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-        .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
-        .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-        .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
+        .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+        .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
+        .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+        .dst_access_mask(
+            vk::AccessFlags2::SHADER_STORAGE_READ
+                | vk::AccessFlags2::SHADER_STORAGE_WRITE
+                | vk::AccessFlags2::SHADER_SAMPLED_READ,
+        )];
+    unsafe {
+        device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&b))
+    };
+}
+fn transfer_to_compute_barrier(device: &ash::Device, cmd: vk::CommandBuffer) {
+    let b = [vk::MemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+        .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+        .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+        .dst_access_mask(
+            vk::AccessFlags2::SHADER_STORAGE_READ
+                | vk::AccessFlags2::SHADER_STORAGE_WRITE
+                | vk::AccessFlags2::SHADER_SAMPLED_READ,
+        )];
+    unsafe {
+        device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&b))
+    };
+}
+fn compute_to_transfer_barrier(device: &ash::Device, cmd: vk::CommandBuffer) {
+    let b = [vk::MemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+        .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
+        .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+        .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)];
+    unsafe {
+        device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&b))
+    };
+}
+fn transfer_to_host_barrier(device: &ash::Device, cmd: vk::CommandBuffer) {
+    let b = [vk::MemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+        .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+        .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+        .dst_access_mask(vk::AccessFlags2::HOST_READ)];
     unsafe {
         device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&b))
     };
@@ -1023,10 +1065,25 @@ impl Motion {
     }
 
     fn create_pipelines(ctx: &Arc<DeviceContext>) -> Result<Arc<MotionPipelines>> {
+        let linear_sampler = unsafe {
+            ctx.device.create_sampler(
+                &vk::SamplerCreateInfo::default()
+                    .mag_filter(vk::Filter::LINEAR)
+                    .min_filter(vk::Filter::LINEAR)
+                    .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
+                    .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                    .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                    .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                    .max_lod(0.0),
+                None,
+            )
+        }
+        .map_err(vk_error)?;
         let mut res = MotionPipelines {
             ctx: ctx.clone(),
             layout: vk::DescriptorSetLayout::null(),
             pipeline_layout: vk::PipelineLayout::null(),
+            linear_sampler,
             pipelines: [vk::Pipeline::null(); 21],
             descriptors: vk::DescriptorPool::null(),
         };
@@ -1038,7 +1095,7 @@ impl Motion {
             vk::DescriptorType::STORAGE_IMAGE,
             vk::DescriptorType::SAMPLED_IMAGE,
             vk::DescriptorType::SAMPLED_IMAGE,
-            vk::DescriptorType::SAMPLED_IMAGE,
+            vk::DescriptorType::SAMPLER,
             vk::DescriptorType::STORAGE_BUFFER,
             vk::DescriptorType::STORAGE_BUFFER,
             vk::DescriptorType::STORAGE_BUFFER,
@@ -1057,15 +1114,20 @@ impl Motion {
             vk::DescriptorType::STORAGE_IMAGE,
             vk::DescriptorType::STORAGE_BUFFER,
         ];
+        let immutable_sampler = [res.linear_sampler];
         let bindings: Vec<_> = kinds
             .iter()
             .enumerate()
             .map(|(i, &ty)| {
-                vk::DescriptorSetLayoutBinding::default()
+                let mut b = vk::DescriptorSetLayoutBinding::default()
                     .binding(i as u32)
                     .descriptor_type(ty)
                     .descriptor_count(1)
-                    .stage_flags(vk::ShaderStageFlags::COMPUTE)
+                    .stage_flags(vk::ShaderStageFlags::COMPUTE);
+                if i == 7 {
+                    b = b.immutable_samplers(&immutable_sampler);
+                }
+                b
             })
             .collect();
         let sets = (SLOTS + 9) as u32;
@@ -1091,7 +1153,11 @@ impl Motion {
             let sizes = [
                 vk::DescriptorPoolSize {
                     ty: vk::DescriptorType::SAMPLED_IMAGE,
-                    descriptor_count: 13 * sets,
+                    descriptor_count: 12 * sets,
+                },
+                vk::DescriptorPoolSize {
+                    ty: vk::DescriptorType::SAMPLER,
+                    descriptor_count: sets,
                 },
                 vk::DescriptorPoolSize {
                     ty: vk::DescriptorType::STORAGE_IMAGE,
@@ -1435,7 +1501,11 @@ impl Motion {
             .submit_lock
             .lock()
             .map_err(|_| Error::Invalid("Vulkan submit lock poisoned".into()))?;
-        let queue = unsafe { ctx.device.get_device_queue(family, 0) };
+        let queue = if flow || family != ctx.compute_family {
+            unsafe { ctx.device.get_device_queue(family, 0) }
+        } else {
+            ctx.compute_queue
+        };
         let r = unsafe {
             ctx.device.queue_submit2(
                 queue,
@@ -1628,7 +1698,7 @@ impl Motion {
         }
         unsafe {
             d.cmd_fill_buffer(cmd, self.stats_gpu.handle, 0, vk::WHOLE_SIZE, 0);
-            compute_barrier(&d, cmd);
+            transfer_to_compute_barrier(&d, cmd);
             d.cmd_bind_pipeline(
                 cmd,
                 vk::PipelineBindPoint::COMPUTE,
@@ -2220,6 +2290,7 @@ impl Motion {
                 compute_barrier(&d, cmd);
             }
             // The finest vectors into the flow images, where the accelerator would write them.
+            compute_to_transfer_barrier(&d, cmd);
             let v = self.vectors();
             for (direction, plane) in [(0, &flow.fwd), (1, &flow.bwd)] {
                 d.cmd_copy_buffer_to_image(
@@ -2241,7 +2312,7 @@ impl Motion {
                         })],
                 );
             }
-            compute_barrier(&d, cmd);
+            transfer_to_compute_barrier(&d, cmd);
             if let Some(bp) = self.bench_probe.as_ref() {
                 bp.mark(cmd, 14);
             }
@@ -2280,8 +2351,23 @@ impl Motion {
         unsafe {
             d.cmd_fill_buffer(cmd, self.stats_gpu.handle, 0, fill_bytes, 0);
             d.cmd_fill_buffer(cmd, flow.hold.handle, 0, vk::WHOLE_SIZE, 0);
-            compute_barrier(&d, cmd);
             if let Some(est) = &self.estimator {
+                let copy_bar = [vk::MemoryBarrier2::default()
+                    .src_stage_mask(
+                        vk::PipelineStageFlags2::COMPUTE_SHADER
+                            | vk::PipelineStageFlags2::TRANSFER,
+                    )
+                    .src_access_mask(
+                        vk::AccessFlags2::SHADER_STORAGE_WRITE | vk::AccessFlags2::TRANSFER_WRITE,
+                    )
+                    .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                    .dst_access_mask(
+                        vk::AccessFlags2::TRANSFER_READ | vk::AccessFlags2::TRANSFER_WRITE,
+                    )];
+                d.cmd_pipeline_barrier2(
+                    cmd,
+                    &vk::DependencyInfo::default().memory_barriers(&copy_bar),
+                );
                 d.cmd_copy_buffer(
                     cmd,
                     est.vectors.handle,
@@ -2292,8 +2378,8 @@ impl Motion {
                         size: 4,
                     }],
                 );
-                compute_barrier(&d, cmd);
             }
+            transfer_to_compute_barrier(&d, cmd);
             d.cmd_bind_pipeline(
                 cmd,
                 vk::PipelineBindPoint::COMPUTE,
@@ -2463,9 +2549,10 @@ impl Motion {
         p.glob_y = stats.global[1] / self.scale as f32;
         p.hold_above = self.hold_above;
         p.flags = match detail {
-            AnalysisDetail::AllMode => 1,
+            AnalysisDetail::AllMode => 5,
+            AnalysisDetail::Full => 4,
             AnalysisDetail::SteadyOnly => 2,
-            _ => 0,
+            AnalysisDetail::CameraOnly | AnalysisDetail::LockOnly => 0,
         };
         let cmd = self.classify_cmds[slot];
         let set = self.classify_sets[slot];
@@ -2489,13 +2576,15 @@ impl Motion {
         }
         let d = self.ctx.device.clone();
         let v = self.vectors();
-        let run_warp = detail != AnalysisDetail::AllMode;
+        let run_warp =
+            detail != AnalysisDetail::AllMode && stats.global[0].hypot(stats.global[1]) >= 0.499;
         unsafe {
-            d.cmd_fill_buffer(cmd, flow.hold.handle, 0, vk::WHOLE_SIZE, 0);
+            let hold_fill = if earlier.is_some() { 16 } else { vk::WHOLE_SIZE };
+            d.cmd_fill_buffer(cmd, flow.hold.handle, 0, hold_fill, 0);
             if let Some(e) = &earlier {
                 d.cmd_copy_buffer(cmd, e.hold.handle, flow.hold.handle, &[HOLD_CARRY]);
             }
-            compute_barrier(&d, cmd);
+            transfer_to_compute_barrier(&d, cmd);
             d.cmd_bind_pipeline(
                 cmd,
                 vk::PipelineBindPoint::COMPUTE,
@@ -2518,13 +2607,22 @@ impl Motion {
             );
             d.cmd_dispatch(cmd, v.width.div_ceil(8), v.height.div_ceil(8), 1);
             compute_barrier(&d, cmd);
-            for (idx, pipeline) in self.resources.pipelines[11..14].iter().enumerate() {
+            let dispatches = [
+                (v.width.div_ceil(8), v.height.div_ceil(8)),
+                (v.height, 1),
+                (v.width, 1),
+            ];
+            for (idx, (&pipeline, (gx, gy))) in self.resources.pipelines[11..14]
+                .iter()
+                .zip(dispatches)
+                .enumerate()
+            {
                 if let Some(bp) = self.bench_probe.as_ref() {
                     bp.mark(cmd, 18 + idx as u32);
                 }
                 if run_warp {
-                    d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, *pipeline);
-                    d.cmd_dispatch(cmd, v.width.div_ceil(8), v.height.div_ceil(8), 1);
+                    d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
+                    d.cmd_dispatch(cmd, gx, gy, 1);
                     compute_barrier(&d, cmd);
                 }
             }
@@ -2648,11 +2746,11 @@ impl Motion {
         self.record(cmd)?;
         let copy = [vk::BufferCopy::default().size(flow.warp.size)];
         unsafe {
-            compute_barrier(&self.ctx.device, cmd);
+            compute_to_transfer_barrier(&self.ctx.device, cmd);
             self.ctx
                 .device
                 .cmd_copy_buffer(cmd, flow.warp.handle, buffer.handle, &copy);
-            compute_barrier(&self.ctx.device, cmd);
+            transfer_to_host_barrier(&self.ctx.device, cmd);
             self.ctx.device.end_command_buffer(cmd).map_err(vk_error)?;
         }
         let family = self.ctx.compute_family;
@@ -2673,11 +2771,11 @@ impl Motion {
         self.record(cmd)?;
         let copy = [vk::BufferCopy::default().size(32)];
         unsafe {
-            compute_barrier(&self.ctx.device, cmd);
+            compute_to_transfer_barrier(&self.ctx.device, cmd);
             self.ctx
                 .device
                 .cmd_copy_buffer(cmd, flow.hold.handle, buffer.handle, &copy);
-            compute_barrier(&self.ctx.device, cmd);
+            transfer_to_host_barrier(&self.ctx.device, cmd);
             self.ctx.device.end_command_buffer(cmd).map_err(vk_error)?;
         }
         let family = self.ctx.compute_family;
@@ -2827,11 +2925,14 @@ impl Motion {
         };
         unsafe {
             if classify {
-                d.cmd_fill_buffer(cmd, flow.hold.handle, 0, vk::WHOLE_SIZE, 0);
+                let mut cp = p;
+                cp.flags = if local { 5 } else { 0 };
+                let hold_fill = if earlier.is_some() { 16 } else { vk::WHOLE_SIZE };
+                d.cmd_fill_buffer(cmd, flow.hold.handle, 0, hold_fill, 0);
                 if let Some(e) = &earlier {
                     d.cmd_copy_buffer(cmd, e.hold.handle, flow.hold.handle, &[HOLD_CARRY]);
                 }
-                compute_barrier(&d, cmd);
+                transfer_to_compute_barrier(&d, cmd);
                 d.cmd_bind_pipeline(
                     cmd,
                     vk::PipelineBindPoint::COMPUTE,
@@ -2850,16 +2951,22 @@ impl Motion {
                     self.resources.pipeline_layout,
                     vk::ShaderStageFlags::COMPUTE,
                     0,
-                    p.bytes(),
+                    cp.bytes(),
                 );
                 let v = self.vectors();
                 d.cmd_dispatch(cmd, v.width.div_ceil(8), v.height.div_ceil(8), 1);
                 compute_barrier(&d, cmd);
-                // The warp of the camera-only picture: seeds, then the distance to them, rows and columns.
-                for pipeline in &self.resources.pipelines[11..14] {
-                    d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, *pipeline);
-                    d.cmd_dispatch(cmd, v.width.div_ceil(8), v.height.div_ceil(8), 1);
-                    compute_barrier(&d, cmd);
+                if !local && pair.stats.global[0].hypot(pair.stats.global[1]) >= 0.499 {
+                    let dispatches = [
+                        (v.width.div_ceil(8), v.height.div_ceil(8)),
+                        (v.height, 1),
+                        (v.width, 1),
+                    ];
+                    for (&pipeline, (gx, gy)) in self.resources.pipelines[11..14].iter().zip(dispatches) {
+                        d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
+                        d.cmd_dispatch(cmd, gx, gy, 1);
+                        compute_barrier(&d, cmd);
+                    }
                 }
             }
             d.cmd_bind_pipeline(
@@ -3055,11 +3162,14 @@ impl Motion {
                     .image_memory_barriers(&dst_barrier),
             );
             if classify {
-                d.cmd_fill_buffer(cb, flow.hold.handle, 0, vk::WHOLE_SIZE, 0);
+                let mut cp = p;
+                cp.flags = if local { 5 } else { 0 };
+                let hold_fill = if earlier.is_some() { 16 } else { vk::WHOLE_SIZE };
+                d.cmd_fill_buffer(cb, flow.hold.handle, 0, hold_fill, 0);
                 if let Some(e) = &earlier {
                     d.cmd_copy_buffer(cb, e.hold.handle, flow.hold.handle, &[HOLD_CARRY]);
                 }
-                compute_barrier(d, cb);
+                transfer_to_compute_barrier(d, cb);
                 d.cmd_bind_pipeline(
                     cb,
                     vk::PipelineBindPoint::COMPUTE,
@@ -3078,16 +3188,22 @@ impl Motion {
                     self.resources.pipeline_layout,
                     vk::ShaderStageFlags::COMPUTE,
                     0,
-                    p.bytes(),
+                    cp.bytes(),
                 );
                 let v = self.vectors();
                 d.cmd_dispatch(cb, v.width.div_ceil(8), v.height.div_ceil(8), 1);
                 compute_barrier(d, cb);
-                // The warp of the camera-only picture: seeds, then the distance to them, rows and columns.
-                for pipeline in &self.resources.pipelines[11..14] {
-                    d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, *pipeline);
-                    d.cmd_dispatch(cb, v.width.div_ceil(8), v.height.div_ceil(8), 1);
-                    compute_barrier(d, cb);
+                if !local && pair.stats.global[0].hypot(pair.stats.global[1]) >= 0.499 {
+                    let dispatches = [
+                        (v.width.div_ceil(8), v.height.div_ceil(8)),
+                        (v.height, 1),
+                        (v.width, 1),
+                    ];
+                    for (&pipeline, (gx, gy)) in self.resources.pipelines[11..14].iter().zip(dispatches) {
+                        d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline);
+                        d.cmd_dispatch(cb, gx, gy, 1);
+                        compute_barrier(d, cb);
+                    }
                 }
             }
             let pipe = self.resources.pipelines[if target.dst_fp16 { 10 } else { 8 }];
