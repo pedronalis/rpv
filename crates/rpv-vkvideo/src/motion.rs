@@ -219,7 +219,7 @@ struct MotionPipelines {
     layout: vk::DescriptorSetLayout,
     pipeline_layout: vk::PipelineLayout,
     linear_sampler: vk::Sampler,
-    pipelines: [vk::Pipeline; 21],
+    pipelines: [vk::Pipeline; 22],
     descriptors: vk::DescriptorPool,
 }
 impl Drop for MotionPipelines {
@@ -1084,7 +1084,7 @@ impl Motion {
             layout: vk::DescriptorSetLayout::null(),
             pipeline_layout: vk::PipelineLayout::null(),
             linear_sampler,
-            pipelines: [vk::Pipeline::null(); 21],
+            pipelines: [vk::Pipeline::null(); 22],
             descriptors: vk::DescriptorPool::null(),
         };
         let kinds = [
@@ -1199,16 +1199,17 @@ impl Motion {
                     c"blend_align",
                 ),
                 (
-                    include_bytes!(concat!(env!("OUT_DIR"), "/motion-blend_mean.spv")).as_slice(),
-                    c"blend_mean",
+                    include_bytes!(concat!(env!("OUT_DIR"), "/motion-blend_mean_max.spv"))
+                        .as_slice(),
+                    c"blend_mean_max",
                 ),
                 (
-                    include_bytes!(concat!(env!("OUT_DIR"), "/motion-blend_max.spv")).as_slice(),
-                    c"blend_max",
+                    include_bytes!(concat!(env!("OUT_DIR"), "/motion-blend_luma.spv")).as_slice(),
+                    c"blend_luma",
                 ),
                 (
-                    include_bytes!(concat!(env!("OUT_DIR"), "/motion-blend.spv")).as_slice(),
-                    c"blend",
+                    include_bytes!(concat!(env!("OUT_DIR"), "/motion-blend_chroma.spv")).as_slice(),
+                    c"blend_chroma",
                 ),
                 (
                     include_bytes!(concat!(env!("OUT_DIR"), "/motion-synth_canvas.spv")).as_slice(),
@@ -1282,6 +1283,11 @@ impl Motion {
                         include_bytes!(concat!(env!("OUT_DIR"), "/motion-est_upsample_l2.spv"))
                             .as_slice(),
                         c"est_upsample_l2",
+                        false,
+                    ),
+                    (
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-blend.spv")).as_slice(),
+                        c"blend",
                         false,
                     ),
                 ])
@@ -3369,21 +3375,56 @@ impl Motion {
                 0,
                 p.bytes(),
             );
-            // Align, 3x3 mean, horizontal maximum; then the picture (vertical maximum and mix).
-            for (idx, pipeline) in self.resources.pipelines[4..7].iter().enumerate() {
-                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, *pipeline);
-                d.cmd_dispatch(cmd, self.width.div_ceil(8), self.height.div_ceil(8), 1);
-                compute_barrier(&d, cmd);
-                if let Some(bp) = self.bench_probe.as_ref() {
-                    bp.mark(cmd, 23 + idx as u32);
-                }
+            // Align + fused 3x3 mean & horizontal maximum (packed f16); then 2D luma & chroma mix.
+            d.cmd_bind_pipeline(
+                cmd,
+                vk::PipelineBindPoint::COMPUTE,
+                self.resources.pipelines[4],
+            );
+            d.cmd_dispatch(cmd, self.width.div_ceil(8), self.height.div_ceil(8), 1);
+            compute_barrier(&d, cmd);
+            if let Some(bp) = self.bench_probe.as_ref() {
+                bp.mark(cmd, 23);
             }
             d.cmd_bind_pipeline(
                 cmd,
                 vk::PipelineBindPoint::COMPUTE,
-                self.resources.pipelines[7],
+                self.resources.pipelines[5],
             );
-            d.cmd_dispatch(cmd, 256, (p.total as u64).div_ceil(65536) as u32, 1);
+            d.cmd_dispatch(cmd, self.width.div_ceil(8), self.height.div_ceil(8), 1);
+            compute_barrier(&d, cmd);
+            if let Some(bp) = self.bench_probe.as_ref() {
+                bp.mark(cmd, 24);
+                bp.mark(cmd, 25);
+            }
+            let per_word = 4 / p.bytes;
+            if (self.width * p.bytes).is_multiple_of(4) && self.width.div_ceil(2) * 2 == self.width
+            {
+                let w_words = (self.width * p.bytes) / 4;
+                d.cmd_bind_pipeline(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.resources.pipelines[6],
+                );
+                d.cmd_dispatch(cmd, w_words.div_ceil(8), self.height.div_ceil(8), 1);
+                let cw = self.width / 2;
+                let ch = self.height.div_ceil(2);
+                let c_words = (cw * 2 * p.bytes) / 4;
+                d.cmd_bind_pipeline(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.resources.pipelines[7],
+                );
+                d.cmd_dispatch(cmd, c_words.div_ceil(8), ch.div_ceil(8), 1);
+                let _ = per_word;
+            } else {
+                d.cmd_bind_pipeline(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.resources.pipelines[21],
+                );
+                d.cmd_dispatch(cmd, 256, (p.total as u64).div_ceil(65536) as u32, 1);
+            }
             if let Some(bp) = self.bench_probe.as_ref() {
                 bp.mark(cmd, 26);
             }
@@ -3812,14 +3853,14 @@ impl Motion {
         self.stale = left;
         Ok(())
     }
-    /// The blend's working buffers (about 48 bytes per pixel), up to 1080p.
+    /// The blend's f16 working buffers (16 bytes per pixel total), up to 1080p.
     fn blend_buffers(&mut self) -> Result<()> {
         if self.scale == 1 && self.blend_scratch.is_none() {
             let pixels = self.width as u64 * self.height as u64;
             let storage = vk::BufferUsageFlags::STORAGE_BUFFER;
             self.blend_scratch = Some((
-                Buffer::device_local(&self.ctx, 8 * 4 * pixels, storage)?,
-                Buffer::device_local(&self.ctx, 4 * 4 * pixels, storage)?,
+                Buffer::device_local(&self.ctx, 2 * 4 * pixels, storage)?,
+                Buffer::device_local(&self.ctx, 2 * 4 * pixels, storage)?,
             ));
         }
         Ok(())

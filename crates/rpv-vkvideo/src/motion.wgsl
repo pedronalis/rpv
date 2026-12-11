@@ -225,6 +225,53 @@ fn lanczos(x: f32) -> f32 {
  let px = 3.14159265 * x;
  return 4.0 * sin(px) * sin(px / 4.0) / (px * px);
 }
+// Lanczos-4 weights along one axis via trig recurrence in two vec4 registers (used by blend & synth_canvas).
+fn lanczos_weights(frac: f32) -> mat2x4<f32> {
+ let pi = 3.14159265;
+ let sin_pif = sin(pi * frac);
+ let a0 = (-3.0 - frac) * (pi * 0.25);
+ var s = sin(a0);
+ var c = cos(a0);
+ let step = 0.7071067811865476;
+ var c0 = vec4<f32>(0.0);
+ var c1 = vec4<f32>(0.0);
+ var sum = 0.0;
+ var sign = -1.0;
+ for (var i = 0; i < 4; i++) {
+  let x = f32(i - 3) - frac;
+  var wi: f32;
+  if (abs(x) < 1e-4) {
+   wi = 1.0;
+  } else {
+   let px = pi * x;
+   wi = 4.0 * (sign * (-sin_pif)) * s / (px * px);
+  }
+  c0[i] = wi;
+  sum += wi;
+  let sn = (s + c) * step;
+  c = (c - s) * step;
+  s = sn;
+  sign = -sign;
+ }
+ for (var i = 0; i < 4; i++) {
+  let x = f32(i + 1) - frac;
+  var wi: f32;
+  if (abs(x) < 1e-4) {
+   wi = 1.0;
+  } else {
+   let px = pi * x;
+   wi = 4.0 * (sign * (-sin_pif)) * s / (px * px);
+  }
+  c1[i] = wi;
+  sum += wi;
+  let sn = (s + c) * step;
+  c = (c - s) * step;
+  s = sn;
+  sign = -sign;
+ }
+ let inv = 1.0 / sum;
+ return mat2x4<f32>(c0 * inv, c1 * inv);
+}
 // Sample plane (0 luma, 1 chroma) of frame (0 a, 1 b) at source position q (pixel units, centers at .5).
 fn sample(frame: u32, plane: u32, q: vec2<f32>) -> vec2<f32> {
  var u = q - 0.5;
@@ -244,20 +291,22 @@ fn sample(frame: u32, plane: u32, q: vec2<f32>) -> vec2<f32> {
   wy[i] = lanczos(f32(i - 3) - frac.y); sy += wy[i];
  }
  var acc = vec2<f32>(0.0);
+ var n0 = vec2<f32>(0.0); var n1 = vec2<f32>(0.0);
+ var n2 = vec2<f32>(0.0); var n3 = vec2<f32>(0.0);
  for (var j = 0; j < 8; j++) {
   var row = vec2<f32>(0.0);
   for (var i = 0; i < 8; i++) {
    let c = clamp(vec2<i32>(base) + vec2<i32>(i - 3, j - 3), vec2<i32>(0), size - 1);
-   row += wx[i] * fetch(frame, plane, c);
+   let v = fetch(frame, plane, c);
+   if (j == 3 && i == 3) { n0 = v; }
+   if (j == 3 && i == 4) { n1 = v; }
+   if (j == 4 && i == 3) { n2 = v; }
+   if (j == 4 && i == 4) { n3 = v; }
+   row += wx[i] * v;
   }
   acc += wy[j] * row;
  }
- // Anti-ringing: stay within the four nearest samples, so line art gets no halo that pulses with
- // the fraction (the flicker of the first preview).
- let c0 = clamp(vec2<i32>(base), vec2<i32>(0), size - 1);
- let c1 = clamp(vec2<i32>(base) + vec2<i32>(1, 1), vec2<i32>(0), size - 1);
- let n0 = fetch(frame, plane, c0); let n1 = fetch(frame, plane, vec2<i32>(c1.x, c0.y));
- let n2 = fetch(frame, plane, vec2<i32>(c0.x, c1.y)); let n3 = fetch(frame, plane, c1);
+ // Anti-ringing: stay within the four nearest samples captured on rows 3 and 4.
  return clamp(acc / (sx * sy), min(min(n0, n1), min(n2, n3)), max(max(n0, n1), max(n2, n3)));
 }
 fn fetch(frame: u32, plane: u32, c: vec2<i32>) -> vec2<f32> {
@@ -845,22 +894,42 @@ fn nb_shift(k: u32, plane: u32) -> vec2<f32> {
  let o = pc.nb[k].xy;
  return select(o, o * 0.5, plane == 1u);
 }
-// Once per workgroup of 64: the weights of `sample`, computed for the four offsets, not per pixel.
+// Once per workgroup of 64: the weights of `sample`, computed via trig recurrence for the four offsets.
 fn tap_weights(li: u32, plane: u32) {
- let k = li / 16u;
- let i = li % 8u;
- let s = nb_shift(k, plane);
- let u = select(s.x, s.y, (li / 8u) % 2u == 1u);
- let w = lanczos(f32(i) - 3.0 - (u - floor(u)));
- lw[li] = w;
- workgroupBarrier();
- var sum = 0.0;
- for (var j = 0u; j < 8u; j++) { sum += lw[li - i + j]; }
- workgroupBarrier();
- lw[li] = w / sum;
+ if (li < 8u) {
+  let k = li / 2u;
+  let axis = li % 2u;
+  let s = nb_shift(k, plane);
+  let u = select(s.x, s.y, axis == 1u);
+  let w = lanczos_weights(u - floor(u));
+  let base = k * 16u + axis * 8u;
+  for (var i = 0u; i < 4u; i++) {
+   lw[base + i] = w[0][i];
+   lw[base + 4u + i] = w[1][i];
+  }
+ }
  workgroupBarrier();
 }
-// What `sample` returns for neighbour k at pixel p of the plane: its picture at p + the offset.
+fn two_banks() -> bool {
+ return pc.count > 2u && (pc.nb[2].z > 0.0 || pc.nb[3].z > 0.0);
+}
+fn pack_half4(v: vec4<f32>) -> vec2<f32> {
+ return vec2<f32>(bitcast<f32>(pack2x16float(v.xy)), bitcast<f32>(pack2x16float(v.zw)));
+}
+fn unpack_half4_sa(idx: u32, n: u32) -> vec4<f32> {
+ let a = unpack2x16float(bitcast<u32>(sa[idx]));
+ let b = unpack2x16float(bitcast<u32>(sa[n + idx]));
+ return vec4<f32>(a, b);
+}
+fn unpack_half4_sb(idx: u32, n: u32) -> vec4<f32> {
+ let a = unpack2x16float(bitcast<u32>(sb[idx]));
+ let b = unpack2x16float(bitcast<u32>(sb[n + idx]));
+ return vec4<f32>(a, b);
+}
+fn unpack_half4_u32(lo: u32, hi: u32) -> vec4<f32> {
+ return vec4<f32>(unpack2x16float(lo), unpack2x16float(hi));
+}
+// What `sample` returns for neighbour k at pixel p of the plane (non-shared fallback).
 fn aligned(k: u32, plane: u32, p: vec2<i32>, size: vec2<i32>) -> vec2<f32> {
  let s = nb_shift(k, plane);
  let fl = floor(s);
@@ -869,75 +938,155 @@ fn aligned(k: u32, plane: u32, p: vec2<i32>, size: vec2<i32>) -> vec2<f32> {
  let lo = vec2<i32>(0);
  if (all(abs(frac) < vec2<f32>(1e-4))) { return nb_fetch(k, plane, clamp(base, lo, size - 1)); }
  var acc = vec2<f32>(0.0);
+ var n0 = vec2<f32>(0.0); var n1 = vec2<f32>(0.0);
+ var n2 = vec2<f32>(0.0); var n3 = vec2<f32>(0.0);
  for (var j = 0; j < 8; j++) {
   var row = vec2<f32>(0.0);
   for (var i = 0; i < 8; i++) {
-   row += lw[k * 16u + u32(i)] * nb_fetch(k, plane, clamp(base + vec2<i32>(i - 3, j - 3), lo, size - 1));
+   let v = nb_fetch(k, plane, clamp(base + vec2<i32>(i - 3, j - 3), lo, size - 1));
+   if (j == 3 && i == 3) { n0 = v; }
+   if (j == 3 && i == 4) { n1 = v; }
+   if (j == 4 && i == 3) { n2 = v; }
+   if (j == 4 && i == 4) { n3 = v; }
+   row += lw[k * 16u + u32(i)] * v;
   }
   acc += lw[k * 16u + 8u + u32(j)] * row;
  }
- // The anti-ringing clamp of `sample`.
- let c0 = clamp(base, lo, size - 1);
- let c1 = clamp(base + vec2<i32>(1, 1), lo, size - 1);
- let n0 = nb_fetch(k, plane, c0); let n1 = nb_fetch(k, plane, vec2<i32>(c1.x, c0.y));
- let n2 = nb_fetch(k, plane, vec2<i32>(c0.x, c1.y)); let n3 = nb_fetch(k, plane, c1);
  return clamp(acc, min(min(n0, n1), min(n2, n3)), max(max(n0, n1), max(n2, n3)));
 }
+
+var<workgroup> ba_tile: array<f32, 225>;
+var<workgroup> ba_horiz: array<f32, 120>;
 @compute @workgroup_size(8, 8)
-fn blend_align(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+fn blend_align(
+ @builtin(global_invocation_id) id: vec3<u32>,
+ @builtin(local_invocation_id) lid: vec3<u32>,
+ @builtin(workgroup_id) wg: vec3<u32>,
+ @builtin(local_invocation_index) li: u32,
+) {
  tap_weights(li, 0u);
- if (id.x >= pc.w || id.y >= pc.h) { return; }
  let p = vec2<i32>(id.xy);
- let c = textureLoad(a_y, p, 0).x;
- let n = pc.w * pc.h;
+ let size = vec2<i32>(i32(pc.w), i32(pc.h));
+ let lo = vec2<i32>(0);
+ let in_bounds = id.x < pc.w && id.y < pc.h;
+ let c = select(0.0, textureLoad(a_y, clamp(p, lo, size - 1), 0).x, in_bounds);
+ var diffs = vec4<f32>(0.0);
  for (var k = 0u; k < pc.count; k++) {
   if (pc.nb[k].z <= 0.0) { continue; }
-  sa[k * n + id.y * pc.w + id.x] = aligned(k, 0u, p, vec2<i32>(i32(pc.w), i32(pc.h))).x - c;
+  let s = nb_shift(k, 0u);
+  let fl = floor(s);
+  let frac = s - fl;
+  let is_snap = all(abs(frac) < vec2<f32>(1e-4));
+  if (is_snap) {
+   if (in_bounds) {
+    diffs[k] = nb_fetch(k, 0u, clamp(p + vec2<i32>(fl), lo, size - 1)).x - c;
+   }
+  } else {
+   let base0 = vec2<i32>(wg.xy * 8u) + vec2<i32>(fl);
+   for (var i = li; i < 225u; i += 64u) {
+    let tap = clamp(base0 + vec2<i32>(i32(i % 15u) - 3, i32(i / 15u) - 3), lo, size - 1);
+    ba_tile[i] = nb_fetch(k, 0u, tap).x;
+   }
+   workgroupBarrier();
+   for (var i = li; i < 120u; i += 64u) {
+    let hx = i % 8u;
+    let hy = i / 8u;
+    let row_base = hy * 15u + hx;
+    var row = 0.0;
+    for (var m = 0u; m < 8u; m++) { row += lw[k * 16u + m] * ba_tile[row_base + m]; }
+    ba_horiz[i] = row;
+   }
+   workgroupBarrier();
+   if (in_bounds) {
+    var acc = 0.0;
+    for (var m = 0u; m < 8u; m++) { acc += lw[k * 16u + 8u + m] * ba_horiz[(lid.y + m) * 8u + lid.x]; }
+    let b = (lid.y + 3u) * 15u + (lid.x + 3u);
+    let n0 = ba_tile[b];
+    let n1 = ba_tile[b + 1u];
+    let n2 = ba_tile[b + 15u];
+    let n3 = ba_tile[b + 16u];
+    diffs[k] = clamp(acc, min(min(n0, n1), min(n2, n3)), max(max(n0, n1), max(n2, n3))) - c;
+   }
+   workgroupBarrier();
+  }
+ }
+ if (in_bounds) {
+  let n = pc.w * pc.h;
+  let idx = id.y * pc.w + id.x;
+  let packed = pack_half4(diffs);
+  sa[idx] = packed.x;
+  if (two_banks()) { sa[n + idx] = packed.y; }
  }
 }
+
+var<workgroup> bm_tile: array<vec4<f32>, 180>;
+var<workgroup> bm_mean: array<vec4<f32>, 128>;
 @compute @workgroup_size(8, 8)
-fn blend_mean(@builtin(global_invocation_id) id: vec3<u32>) {
- if (id.x >= pc.w || id.y >= pc.h) { return; }
- let m = vec2<i32>(i32(pc.w) - 1, i32(pc.h) - 1);
+fn blend_mean_max(
+ @builtin(global_invocation_id) id: vec3<u32>,
+ @builtin(local_invocation_id) lid: vec3<u32>,
+ @builtin(workgroup_id) wg: vec3<u32>,
+ @builtin(local_invocation_index) li: u32,
+) {
  let n = pc.w * pc.h;
- for (var k = 0u; k < pc.count; k++) {
-  if (pc.nb[k].z <= 0.0) { continue; }
-  var sum = 0.0;
-  for (var j = -1; j <= 1; j++) {
-   for (var i = -1; i <= 1; i++) {
-    let q = clamp(vec2<i32>(id.xy) + vec2<i32>(i, j), vec2<i32>(0), m);
-    sum += sa[k * n + u32(q.y) * pc.w + u32(q.x)];
+ let iw = i32(pc.w);
+ let ih = i32(pc.h);
+ let gx0 = i32(wg.x * 8u) - 5;
+ let gy0 = i32(wg.y * 8u) - 1;
+ let two = two_banks();
+ for (var i = li; i < 180u; i += 64u) {
+  let tx = i32(i % 18u);
+  let ty = i32(i / 18u);
+  let sx = u32(clamp(gx0 + tx, 0, iw - 1));
+  let sy = u32(clamp(gy0 + ty, 0, ih - 1));
+  let gidx = sy * pc.w + sx;
+  let a = unpack2x16float(bitcast<u32>(sa[gidx]));
+  let b = select(vec2<f32>(0.0), unpack2x16float(bitcast<u32>(sa[n + gidx])), two);
+  bm_tile[i] = vec4<f32>(a, b);
+ }
+ workgroupBarrier();
+ for (var idx = li; idx < 128u; idx += 64u) {
+  let mx = i32(idx % 16u);
+  let my = i32(idx / 16u);
+  let gx_c = clamp(i32(wg.x * 8u) + mx - 4, 0, iw - 1);
+  let gy_c = clamp(i32(wg.y * 8u) + my, 0, ih - 1);
+  var sum = vec4<f32>(0.0);
+  for (var jj = -1; jj <= 1; jj++) {
+   let ty = u32(clamp(gy_c + jj, 0, ih - 1) - gy0);
+   for (var ii = -1; ii <= 1; ii++) {
+    let tx = u32(clamp(gx_c + ii, 0, iw - 1) - gx0);
+    sum += bm_tile[ty * 18u + tx];
    }
   }
-  sa[(4u + k) * n + id.y * pc.w + id.x] = abs(sum / 9.0);
+  bm_mean[idx] = abs(sum / 9.0);
  }
-}
-@compute @workgroup_size(8, 8)
-fn blend_max(@builtin(global_invocation_id) id: vec3<u32>) {
- if (id.x >= pc.w || id.y >= pc.h) { return; }
- let n = pc.w * pc.h;
- for (var k = 0u; k < pc.count; k++) {
-  if (pc.nb[k].z <= 0.0) { continue; }
-  var top = 0.0;
-  for (var i = -4; i <= 4; i++) {
-   let x = u32(clamp(i32(id.x) + i, 0, i32(pc.w) - 1));
-   top = max(top, sa[(4u + k) * n + id.y * pc.w + x]);
+ workgroupBarrier();
+ if (id.x < pc.w && id.y < pc.h) {
+  var top = vec4<f32>(0.0);
+  let row_base = lid.y * 16u;
+  for (var dx = -4; dx <= 4; dx++) {
+   let mx = u32(clamp(i32(id.x) + dx, 0, iw - 1) - (i32(wg.x * 8u) - 4));
+   top = max(top, bm_mean[row_base + mx]);
   }
-  sb[k * n + id.y * pc.w + id.x] = top;
+  let gidx = id.y * pc.w + id.x;
+  let packed = pack_half4(top);
+  sb[gidx] = packed.x;
+  if (two) { sb[n + gidx] = packed.y; }
  }
 }
 // How much neighbour k counts at luma pixel p, 0 to 1: the largest guard value within 4 px.
 fn trust(k: u32, p: vec2<i32>) -> f32 {
  let n = pc.w * pc.h;
  var top = 0.0;
+ let bank = k / 2u;
+ let comp = k % 2u;
  for (var j = -4; j <= 4; j++) {
   let y = u32(clamp(p.y + j, 0, i32(pc.h) - 1));
-  top = max(top, sb[k * n + y * pc.w + u32(p.x)]);
+  let v = unpack2x16float(bitcast<u32>(sb[bank * n + y * pc.w + u32(p.x)]));
+  top = max(top, select(v.x, v.y, comp == 1u));
  }
  return 1.0 - smoothstep(GUARD_LOW, GUARD_HIGH, top);
 }
-// The blended value of pixel p of the plane (0 luma, 1 chroma). Chroma takes the weights of the
-// luma pixel at its top left, lowered where the neighbour's colour differs.
 fn blend_point(plane: u32, p: vec2<i32>) -> vec2<f32> {
  let luma = vec2<i32>(i32(pc.w), i32(pc.h));
  var c: vec2<f32>;
@@ -951,12 +1100,13 @@ fn blend_point(plane: u32, p: vec2<i32>) -> vec2<f32> {
  }
  var sum = vec2<f32>(0.0);
  var total = CENTRE;
+ let d4 = unpack_half4_sa(u32(p.y) * pc.w + u32(p.x), pc.w * pc.h);
  for (var k = 0u; k < pc.count; k++) {
   let base = pc.nb[k].z;
   if (base <= 0.0) { continue; }
   var w = base * trust(k, at);
   var e: vec2<f32>;
-  if (plane == 0u) { e = vec2<f32>(sa[k * pc.w * pc.h + u32(p.y) * pc.w + u32(p.x)]); }
+  if (plane == 0u) { e = vec2<f32>(d4[k]); }
   else {
    e = aligned(k, 1u, p, size) - c;
    w *= 1.0 - smoothstep(CHROMA_LOW, CHROMA_HIGH, max(abs(e.x), abs(e.y)));
@@ -966,7 +1116,188 @@ fn blend_point(plane: u32, p: vec2<i32>) -> vec2<f32> {
  }
  return c + sum / total;
 }
-// The packed picture (luma rows, then interleaved chroma rows) of the blend, one word per invocation.
+fn pack_out_sample(v: f32) -> u32 {
+ if (pc.bytes == 1u) { return u32(clamp(round(v * 255.0), 0.0, 255.0)); }
+ return u32(clamp(round(v * 65535.0 / 64.0), 0.0, 1023.0)) << 6u;
+}
+var<workgroup> bl_sb: array<u32, 1024>;
+@compute @workgroup_size(8, 8)
+fn blend_luma(
+ @builtin(global_invocation_id) id: vec3<u32>,
+ @builtin(local_invocation_id) lid: vec3<u32>,
+ @builtin(workgroup_id) wg: vec3<u32>,
+ @builtin(local_invocation_index) li: u32,
+) {
+ let per_word = 4u / pc.bytes;
+ let w_words = (pc.w * pc.bytes) / 4u;
+ let wg_pw = 8u * per_word;
+ let x0 = wg.x * wg_pw;
+ let n = pc.w * pc.h;
+ let two = two_banks();
+ let total_sb = wg_pw * 16u;
+ for (var i = li; i < total_sb; i += 64u) {
+  let sx = min(x0 + (i % wg_pw), pc.w - 1u);
+  let sy = u32(clamp(i32(wg.y * 8u) + i32(i / wg_pw) - 4, 0, i32(pc.h) - 1));
+  let gidx = sy * pc.w + sx;
+  bl_sb[2u * i] = bitcast<u32>(sb[gidx]);
+  if (two) { bl_sb[2u * i + 1u] = bitcast<u32>(sb[n + gidx]); }
+ }
+ workgroupBarrier();
+ if (id.x >= w_words || id.y >= pc.h) { return; }
+ var word = 0u;
+ let shift_step = pc.bytes * 8u;
+ for (var sub = 0u; sub < per_word; sub++) {
+  let px = id.x * per_word + sub;
+  let lx_s = lid.x * per_word + sub;
+  var top0 = vec2<f32>(0.0);
+  var top1 = vec2<f32>(0.0);
+  for (var j = 0u; j < 9u; j++) {
+   let si = (lid.y + j) * wg_pw + lx_s;
+   top0 = max(top0, unpack2x16float(bl_sb[2u * si]));
+   if (two) { top1 = max(top1, unpack2x16float(bl_sb[2u * si + 1u])); }
+  }
+  let top = vec4<f32>(top0, top1);
+  let c = textureLoad(a_y, vec2<i32>(i32(px), i32(id.y)), 0).x;
+  let p_idx = id.y * pc.w + px;
+  let da = unpack2x16float(bitcast<u32>(sa[p_idx]));
+  let db = select(vec2<f32>(0.0), unpack2x16float(bitcast<u32>(sa[n + p_idx])), two);
+  let d4 = vec4<f32>(da, db);
+  var sum = 0.0;
+  var total = CENTRE;
+  for (var k = 0u; k < pc.count; k++) {
+   let base = pc.nb[k].z;
+   if (base <= 0.0) { continue; }
+   let w = base * (1.0 - smoothstep(GUARD_LOW, GUARD_HIGH, top[k]));
+   sum += w * d4[k];
+   total += w;
+  }
+  word |= pack_out_sample(c + sum / total) << (sub * shift_step);
+ }
+ atomicStore(&out[id.y * w_words + id.x], word);
+}
+var<workgroup> bc_sb: array<u32, 768>;
+var<workgroup> bc_tile: array<vec2<f32>, 345>;
+var<workgroup> bc_horiz: array<vec2<f32>, 240>;
+@compute @workgroup_size(8, 8)
+fn blend_chroma(
+ @builtin(global_invocation_id) id: vec3<u32>,
+ @builtin(local_invocation_id) lid: vec3<u32>,
+ @builtin(workgroup_id) wg: vec3<u32>,
+ @builtin(local_invocation_index) li: u32,
+) {
+ tap_weights(li, 1u);
+ let cw = (pc.w + 1u) / 2u;
+ let ch = (pc.h + 1u) / 2u;
+ let per_word = select(1u, 2u, pc.bytes == 1u);
+ let c_words = (cw * 2u * pc.bytes) / 4u;
+ let wg_cw = 8u * per_word;
+ let cx0 = wg.x * wg_cw;
+ let n = pc.w * pc.h;
+ let two = two_banks();
+ let total_sb = wg_cw * 24u;
+ for (var i = li; i < total_sb; i += 64u) {
+  let sx = min((cx0 + (i % wg_cw)) * 2u, pc.w - 1u);
+  let sy = u32(clamp(i32(wg.y * 16u) + i32(i / wg_cw) - 4, 0, i32(pc.h) - 1));
+  let gidx = sy * pc.w + sx;
+  bc_sb[2u * i] = bitcast<u32>(sb[gidx]);
+  if (two) { bc_sb[2u * i + 1u] = bitcast<u32>(sb[n + gidx]); }
+ }
+ workgroupBarrier();
+ let csize = vec2<i32>(i32(cw), i32(ch));
+ let lo = vec2<i32>(0);
+ let in_bounds = id.x < c_words && id.y < ch;
+ var aln0 = array<vec2<f32>, 4>(vec2<f32>(0.0), vec2<f32>(0.0), vec2<f32>(0.0), vec2<f32>(0.0));
+ var aln1 = array<vec2<f32>, 4>(vec2<f32>(0.0), vec2<f32>(0.0), vec2<f32>(0.0), vec2<f32>(0.0));
+ for (var k = 0u; k < pc.count; k++) {
+  if (pc.nb[k].z <= 0.0) { continue; }
+  let s = nb_shift(k, 1u);
+  let fl = floor(s);
+  let frac = s - fl;
+  let is_snap = all(abs(frac) < vec2<f32>(1e-4));
+  if (is_snap) {
+   if (in_bounds) {
+    for (var sub = 0u; sub < per_word; sub++) {
+     let px = id.x * per_word + sub;
+     let v = nb_fetch(k, 1u, clamp(vec2<i32>(i32(px), i32(id.y)) + vec2<i32>(fl), lo, csize - 1));
+     if (sub == 0u) { aln0[k] = v; } else { aln1[k] = v; }
+    }
+   }
+  } else {
+   let tile_w = wg_cw + 7u;
+   let tile_total = tile_w * 15u;
+   let base0 = vec2<i32>(i32(cx0), i32(wg.y * 8u)) + vec2<i32>(fl);
+   for (var i = li; i < tile_total; i += 64u) {
+    let tap = clamp(base0 + vec2<i32>(i32(i % tile_w) - 3, i32(i / tile_w) - 3), lo, csize - 1);
+    bc_tile[i] = nb_fetch(k, 1u, tap);
+   }
+   workgroupBarrier();
+   let horiz_total = wg_cw * 15u;
+   for (var i = li; i < horiz_total; i += 64u) {
+    let hx = i % wg_cw;
+    let hy = i / wg_cw;
+    let row_base = hy * tile_w + hx;
+    var row = vec2<f32>(0.0);
+    for (var m = 0u; m < 8u; m++) { row += lw[k * 16u + m] * bc_tile[row_base + m]; }
+    bc_horiz[i] = row;
+   }
+   workgroupBarrier();
+   if (in_bounds) {
+    for (var sub = 0u; sub < per_word; sub++) {
+     let lx_s = lid.x * per_word + sub;
+     var acc = vec2<f32>(0.0);
+     for (var m = 0u; m < 8u; m++) { acc += lw[k * 16u + 8u + m] * bc_horiz[(lid.y + m) * wg_cw + lx_s]; }
+     let b = (lid.y + 3u) * tile_w + (lx_s + 3u);
+     let n0 = bc_tile[b];
+     let n1 = bc_tile[b + 1u];
+     let n2 = bc_tile[b + tile_w];
+     let n3 = bc_tile[b + tile_w + 1u];
+     let v = clamp(acc, min(min(n0, n1), min(n2, n3)), max(max(n0, n1), max(n2, n3)));
+     if (sub == 0u) { aln0[k] = v; } else { aln1[k] = v; }
+    }
+   }
+   workgroupBarrier();
+  }
+ }
+ if (!in_bounds) { return; }
+ var word = 0u;
+ let uv_word_off = pc.uv_offset / 4u;
+ for (var sub = 0u; sub < per_word; sub++) {
+  let px = id.x * per_word + sub;
+  let lx_s = lid.x * per_word + sub;
+  let sb_y0 = lid.y * 2u;
+  var top0 = vec2<f32>(0.0);
+  var top1 = vec2<f32>(0.0);
+  for (var j = 0u; j < 9u; j++) {
+   let si = (sb_y0 + j) * wg_cw + lx_s;
+   top0 = max(top0, unpack2x16float(bc_sb[2u * si]));
+   if (two) { top1 = max(top1, unpack2x16float(bc_sb[2u * si + 1u])); }
+  }
+  let top = vec4<f32>(top0, top1);
+  let c = textureLoad(a_uv, vec2<i32>(i32(px), i32(id.y)), 0).xy;
+  var sum = vec2<f32>(0.0);
+  var total = CENTRE;
+  for (var k = 0u; k < pc.count; k++) {
+   let base = pc.nb[k].z;
+   if (base <= 0.0) { continue; }
+   let aln = select(aln1[k], aln0[k], sub == 0u);
+   let e = aln - c;
+   var w = base * (1.0 - smoothstep(GUARD_LOW, GUARD_HIGH, top[k]));
+   w *= 1.0 - smoothstep(CHROMA_LOW, CHROMA_HIGH, max(abs(e.x), abs(e.y)));
+   sum += w * e;
+   total += w;
+  }
+  let res = c + sum / total;
+  if (pc.bytes == 1u) {
+   let u_b = pack_out_sample(res.x);
+   let v_b = pack_out_sample(res.y);
+   word |= (u_b | (v_b << 8u)) << (sub * 16u);
+  } else {
+   word = pack_out_sample(res.x) | (pack_out_sample(res.y) << 16u);
+  }
+ }
+ atomicStore(&out[uv_word_off + id.y * c_words + id.x], word);
+}
+// The packed picture (fallback for widths not aligned to 4 bytes), one word per invocation.
 @compute @workgroup_size(64)
 fn blend(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) li: u32) {
  tap_weights(li, 1u);
@@ -994,10 +1325,7 @@ fn blend(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation
    }
    v = select(value.y, value.x, index % 2u == 0u);
   }
-  var packed: u32;
-  if (pc.bytes == 1u) { packed = u32(clamp(round(v * 255.0), 0.0, 255.0)); }
-  else { packed = u32(clamp(round(v * 65535.0 / 64.0), 0.0, 1023.0)) << 6u; }
-  word |= packed << (i * 8u);
+  word |= pack_out_sample(v) << (i * 8u);
  }
  atomicStore(&out[id.x + id.y * 16384u], word);
 }
@@ -1027,49 +1355,138 @@ fn sample_rgb(frame: u32, q: vec2<f32>, origin: vec2<i32>, size: vec2<i32>) -> v
  }
  let base = floor(u);
  let frac = u - base;
- var wx: array<f32, 8>; var wy: array<f32, 8>;
- var sx = 0.0; var sy = 0.0;
- for (var i = 0; i < 8; i++) {
-  wx[i] = lanczos(f32(i - 3) - frac.x); sx += wx[i];
-  wy[i] = lanczos(f32(i - 3) - frac.y); sy += wy[i];
- }
+ let wx = lanczos_weights(frac.x);
+ let wy = lanczos_weights(frac.y);
+ let b = vec2<i32>(base);
  var acc = vec3<f32>(0.0);
+ var n0 = vec3<f32>(0.0); var n1 = vec3<f32>(0.0);
+ var n2 = vec3<f32>(0.0); var n3 = vec3<f32>(0.0);
  for (var j = 0; j < 8; j++) {
-  var row = vec3<f32>(0.0);
-  for (var i = 0; i < 8; i++) {
-   row += wx[i] * fetch_rgb(frame, vec2<i32>(base) + vec2<i32>(i - 3, j - 3), origin, size);
-  }
-  acc += wy[j] * row;
+  let y = b.y + j - 3;
+  let f0 = fetch_rgb(frame, vec2<i32>(b.x - 3, y), origin, size);
+  let f1 = fetch_rgb(frame, vec2<i32>(b.x - 2, y), origin, size);
+  let f2 = fetch_rgb(frame, vec2<i32>(b.x - 1, y), origin, size);
+  let f3 = fetch_rgb(frame, vec2<i32>(b.x, y), origin, size);
+  let f4 = fetch_rgb(frame, vec2<i32>(b.x + 1, y), origin, size);
+  let f5 = fetch_rgb(frame, vec2<i32>(b.x + 2, y), origin, size);
+  let f6 = fetch_rgb(frame, vec2<i32>(b.x + 3, y), origin, size);
+  let f7 = fetch_rgb(frame, vec2<i32>(b.x + 4, y), origin, size);
+  if (j == 3) { n0 = f3; n1 = f4; }
+  if (j == 4) { n2 = f3; n3 = f4; }
+  let row = wx[0][0] * f0 + wx[0][1] * f1 + wx[0][2] * f2 + wx[0][3] * f3
+          + wx[1][0] * f4 + wx[1][1] * f5 + wx[1][2] * f6 + wx[1][3] * f7;
+  let wj = select(wy[0][j], wy[1][j - 4], j >= 4);
+  acc += wj * row;
  }
- let c0 = vec2<i32>(base);
- let n0 = fetch_rgb(frame, c0, origin, size);
- let n1 = fetch_rgb(frame, c0 + vec2<i32>(1, 0), origin, size);
- let n2 = fetch_rgb(frame, c0 + vec2<i32>(0, 1), origin, size);
- let n3 = fetch_rgb(frame, c0 + vec2<i32>(1, 1), origin, size);
- return clamp(acc / (sx * sy), min(min(n0, n1), min(n2, n3)), max(max(n0, n1), max(n2, n3)));
+ return clamp(acc, min(min(n0, n1), min(n2, n3)), max(max(n0, n1), max(n2, n3)));
 }
 
 var<workgroup> sc_wx: array<f32, 8>;
 var<workgroup> sc_wy: array<f32, 8>;
-var<workgroup> sc_tile: array<vec3<f32>, 225>;
-var<workgroup> sc_horiz: array<vec3<f32>, 120>;
+// Padded 17x19 planar tile (stride 19 = coprime with 32 banks) serves both 15x15 separable and 17x17 non-uniform Completa paths.
+var<workgroup> sc_r: array<f32, 323>;
+var<workgroup> sc_g: array<f32, 323>;
+var<workgroup> sc_b: array<f32, 323>;
+var<workgroup> sc_hr: array<f32, 120>;
+var<workgroup> sc_hg: array<f32, 120>;
+var<workgroup> sc_hb: array<f32, 120>;
+var<workgroup> sc_warp_min: atomic<u32>;
+var<workgroup> sc_warp_max: atomic<u32>;
+var<workgroup> sc_agree: atomic<u32>;
+var<workgroup> sc_ref: vec4<f32>;
+
+fn sc_fill_shared(li: u32, frame: u32, base0: vec2<i32>, frac: vec2<f32>, origin: vec2<i32>, out_size: vec2<i32>) {
+ if (li == 0u) {
+  let wx = lanczos_weights(frac.x);
+  for (var i = 0u; i < 4u; i++) { sc_wx[i] = wx[0][i]; sc_wx[4u + i] = wx[1][i]; }
+ } else if (li == 1u) {
+  let wy = lanczos_weights(frac.y);
+  for (var i = 0u; i < 4u; i++) { sc_wy[i] = wy[0][i]; sc_wy[4u + i] = wy[1][i]; }
+ }
+ for (var i = li; i < 225u; i += 64u) {
+  let tx = i % 15u;
+  let ty = i / 15u;
+  let tap = base0 + vec2<i32>(i32(tx) - 3, i32(ty) - 3);
+  let v = fetch_rgb(frame, tap, origin, out_size);
+  let idx = ty * 19u + tx;
+  sc_r[idx] = v.r;
+  sc_g[idx] = v.g;
+  sc_b[idx] = v.b;
+ }
+ workgroupBarrier();
+ for (var i = li; i < 120u; i += 64u) {
+  let hx = i % 8u;
+  let hy = i / 8u;
+  let row_base = hy * 19u + hx;
+  var rr = 0.0; var rg = 0.0; var rb = 0.0;
+  for (var k = 0u; k < 8u; k++) {
+   let wk = sc_wx[k];
+   let s = row_base + k;
+   rr += wk * sc_r[s];
+   rg += wk * sc_g[s];
+   rb += wk * sc_b[s];
+  }
+  sc_hr[i] = rr;
+  sc_hg[i] = rg;
+  sc_hb[i] = rb;
+ }
+ workgroupBarrier();
+}
+
+fn sc_fill_tile17(li: u32, frame: u32, base0: vec2<i32>, origin: vec2<i32>, out_size: vec2<i32>) {
+ for (var i = li; i < 289u; i += 64u) {
+  let tx = i % 17u;
+  let ty = i / 17u;
+  let tap = base0 + vec2<i32>(i32(tx) - 4, i32(ty) - 4);
+  let v = fetch_rgb(frame, tap, origin, out_size);
+  let idx = ty * 19u + tx;
+  sc_r[idx] = v.r;
+  sc_g[idx] = v.g;
+  sc_b[idx] = v.b;
+ }
+ workgroupBarrier();
+}
+
+fn sample_rgb_tile17(base_in_tile: vec2<u32>, frac: vec2<f32>) -> vec3<f32> {
+ let wx = lanczos_weights(frac.x);
+ let wy = lanczos_weights(frac.y);
+ var acc = vec3<f32>(0.0);
+ var n0 = vec3<f32>(0.0); var n1 = vec3<f32>(0.0);
+ var n2 = vec3<f32>(0.0); var n3 = vec3<f32>(0.0);
+ for (var j = 0u; j < 8u; j++) {
+  let row_idx = (base_in_tile.y + j - 3u) * 19u + (base_in_tile.x - 3u);
+  var row = vec3<f32>(0.0);
+  for (var i = 0u; i < 8u; i++) {
+   let idx = row_idx + i;
+   let v = vec3<f32>(sc_r[idx], sc_g[idx], sc_b[idx]);
+   if (j == 3u && i == 3u) { n0 = v; }
+   if (j == 3u && i == 4u) { n1 = v; }
+   if (j == 4u && i == 3u) { n2 = v; }
+   if (j == 4u && i == 4u) { n3 = v; }
+   let wi = select(wx[0][i], wx[1][i - 4u], i >= 4u);
+   row += wi * v;
+  }
+  let wj = select(wy[0][j], wy[1][j - 4u], j >= 4u);
+  acc += wj * row;
+ }
+ return clamp(acc, min(min(n0, n1), min(n2, n3)), max(max(n0, n1), max(n2, n3)));
+}
 
 fn sample_rgb_shared(lid: vec2<u32>, frame: u32, local_px: vec2<i32>, delta: vec2<f32>, is_snap: bool, origin: vec2<i32>, out_size: vec2<i32>) -> vec3<f32> {
  if (is_snap) {
   return fetch_rgb(frame, local_px + vec2<i32>(round(delta)), origin, out_size);
  }
- var sx = 0.0; var sy = 0.0;
- for (var k = 0u; k < 8u; k++) { sx += sc_wx[k]; sy += sc_wy[k]; }
  var acc = vec3<f32>(0.0);
  for (var j = 0u; j < 8u; j++) {
-  acc += sc_wy[j] * sc_horiz[(lid.y + j) * 8u + lid.x];
+  let idx = (lid.y + j) * 8u + lid.x;
+  acc += sc_wy[j] * vec3<f32>(sc_hr[idx], sc_hg[idx], sc_hb[idx]);
  }
- let base = (lid.y + 3u) * 15u + (lid.x + 3u);
- let n0 = sc_tile[base];
- let n1 = sc_tile[base + 1u];
- let n2 = sc_tile[base + 15u];
- let n3 = sc_tile[base + 16u];
- return clamp(acc / (sx * sy), min(min(n0, n1), min(n2, n3)), max(max(n0, n1), max(n2, n3)));
+ let base = (lid.y + 3u) * 19u + (lid.x + 3u);
+ let n0 = vec3<f32>(sc_r[base], sc_g[base], sc_b[base]);
+ let n1 = vec3<f32>(sc_r[base + 1u], sc_g[base + 1u], sc_b[base + 1u]);
+ let n2 = vec3<f32>(sc_r[base + 19u], sc_g[base + 19u], sc_b[base + 19u]);
+ let n3 = vec3<f32>(sc_r[base + 20u], sc_g[base + 20u], sc_b[base + 20u]);
+ return clamp(acc, min(min(n0, n1), min(n2, n3)), max(max(n0, n1), max(n2, n3)));
 }
 
 // Screen-space synthesis from already-restored target-linear images R_a (a_y) and R_b (b_y),
@@ -1101,47 +1518,149 @@ fn synth_canvas(
  let fdelta = floor(delta);
  let frac = delta - fdelta;
  let is_snap = min(frac.x, 1.0 - frac.x) < 1e-4 && min(frac.y, 1.0 - frac.y) < 1e-4;
- let use_shared = uniform_path && wg_overlaps && !is_snap;
- if (use_shared) {
-  let base0 = wg_local0 + vec2<i32>(fdelta);
-  if (li < 8u) {
-   let d = f32(i32(li) - 3);
-   sc_wx[li] = lanczos(d - frac.x);
-   sc_wy[li] = lanczos(d - frac.y);
-  }
-  for (var i = li; i < 225u; i += 64u) {
-   let tap = base0 + vec2<i32>(i32(i % 15u) - 3, i32(i / 15u) - 3);
-   sc_tile[i] = fetch_rgb(0u, tap, origin, out_size);
-  }
-  workgroupBarrier();
-  for (var i = li; i < 120u; i += 64u) {
-   let hx = i % 8u;
-   let hy = i / 8u;
-   let row_base = hy * 15u + hx;
-   var row = vec3<f32>(0.0);
-   for (var k = 0u; k < 8u; k++) {
-    row += sc_wx[k] * sc_tile[row_base + k];
+ var all_one = is_held;
+ var all_zero = false;
+ if (!is_held && pc.local == 0u && wg_overlaps) {
+  let hold3 = atomicLoad(&hold[3]);
+  if (hold3 == 0u) {
+   all_one = true;
+  } else {
+   if (li == 0u) {
+    atomicStore(&sc_warp_min, 255u);
+    atomicStore(&sc_warp_max, 0u);
    }
-   sc_horiz[i] = row;
+   workgroupBarrier();
+   let p_min_src = max(vec2<f32>(wg_local0) + 0.5, vec2<f32>(0.5)) * to_src;
+   let p_max_src = min(vec2<f32>(wg_local0) + 7.5, out_f - 0.5) * to_src;
+   let es = entry_size();
+   let fsize = flow_size();
+   let e_lo = clamp(vec2<i32>(floor(p_min_src / es - 0.5)), vec2<i32>(0), 2 * fsize - 1);
+   let e_hi = clamp(vec2<i32>(floor(p_max_src / es - 0.5)) + 1, vec2<i32>(0), 2 * fsize - 1);
+   let ew = u32(e_hi.x - e_lo.x + 1);
+   let eh = u32(e_hi.y - e_lo.y + 1);
+   let ecnt = ew * eh;
+   for (var idx = li; idx < ecnt; idx += 64u) {
+    let e = e_lo + vec2<i32>(i32(idx % ew), i32(idx / ew));
+    let word = warp[u32(fsize.x * fsize.y + (e.y / 2) * fsize.x + e.x / 2)];
+    let raw = (word >> u32(((e.y % 2) * 2 + e.x % 2) * 8)) & 255u;
+    atomicMin(&sc_warp_min, raw);
+    atomicMax(&sc_warp_max, raw);
+   }
+   workgroupBarrier();
+   let store = bitcast<f32>(warp[u32(2 * fsize.x * fsize.y)]);
+   let over = 2.0 * length(-delta * to_src);
+   let ramp = min(max(warp_ramp_for(0.0), over), store);
+   let ratio = store / ramp;
+   all_one = f32(atomicLoad(&sc_warp_min)) * ratio >= 255.0;
+   all_zero = atomicLoad(&sc_warp_max) == 0u && over <= store;
   }
-  workgroupBarrier();
+ }
+ let use_shared = uniform_path && wg_overlaps && !is_snap && !all_zero;
+ if (use_shared) {
+  sc_fill_shared(li, 0u, wg_local0 + vec2<i32>(fdelta), frac, origin, out_size);
+ }
+ let local_px = vec2<i32>(id.xy) - origin;
+ let p_out = vec2<f32>(local_px) + 0.5;
+ let p_src = p_out * to_src;
+ if (pc.local != 0u) {
+  let near = select(0u, 1u, pc.alpha > 0.5);
+  let d_near = min(pc.alpha, 1.0 - pc.alpha);
+  let full_wg = wg_local0.x >= 0 && wg_local0.y >= 0
+   && wg_local0.x + 8 <= out_size.x && wg_local0.y + 8 <= out_size.y;
+  var first = vec3<f32>(0.0);
+  var q_first = vec2<f32>(0.0);
+  let active_px = id.x < canvas.x && id.y < canvas.y
+   && local_px.x >= 0 && local_px.y >= 0 && local_px.x < out_size.x && local_px.y < out_size.y;
+  if (active_px) {
+   first = source_delta(near, p_src);
+   q_first = p_out + first.xy * to_out;
+  }
+  var agree_mode = 0u;
+  var qf_disp = vec2<f32>(0.0);
+  var qf_fr = vec2<f32>(0.0);
+  if (full_wg) {
+   let u = q_first - 0.5;
+   let fl = floor(u);
+   qf_fr = u - fl;
+   qf_disp = fl - vec2<f32>(local_px);
+   let single_tile = first.z >= 0.0 && first.z * d_near <= 0.5;
+   let single_sep = single_tile
+    && min(qf_fr.x, 1.0 - qf_fr.x) >= 1e-4 && min(qf_fr.y, 1.0 - qf_fr.y) >= 1e-4;
+   if (li == 0u) {
+    atomicStore(&sc_agree, select(0u, select(1u, 2u, single_sep), single_tile));
+    sc_ref = vec4<f32>(qf_disp, qf_fr);
+   }
+   workgroupBarrier();
+   if (!single_tile || any(abs(qf_disp - sc_ref.xy) > vec2<f32>(1.0))) {
+    atomicStore(&sc_agree, 0u);
+   } else if (!single_sep || any(qf_disp != sc_ref.xy) || any(abs(qf_fr - sc_ref.zw) > vec2<f32>(1e-4))) {
+    atomicMin(&sc_agree, 1u);
+   }
+   workgroupBarrier();
+   agree_mode = atomicLoad(&sc_agree);
+   if (agree_mode == 2u) {
+    sc_fill_shared(li, near, wg_local0 + vec2<i32>(sc_ref.xy), sc_ref.zw, origin, out_size);
+   } else if (agree_mode == 1u) {
+    sc_fill_tile17(li, near, wg_local0 + vec2<i32>(sc_ref.xy), origin, out_size);
+   }
+  }
+  if (!active_px) {
+   if (id.x < canvas.x && id.y < canvas.y) {
+    let black = pc.nb[2].z;
+    textureStore(target_rgb, vec2<i32>(id.xy), vec4<f32>(black, black, black, 1.0));
+   }
+   return;
+  }
+  var rgb: vec3<f32>;
+  if (agree_mode == 2u) {
+   rgb = sample_rgb_shared(lid.xy, near, local_px, vec2<f32>(0.0), false, origin, out_size);
+  } else if (agree_mode == 1u) {
+   let d_off = vec2<i32>(qf_disp) - vec2<i32>(sc_ref.xy);
+   let tile_base = vec2<u32>(u32(i32(lid.x) + 4 + d_off.x), u32(i32(lid.y) + 4 + d_off.y));
+   rgb = sample_rgb_tile17(tile_base, qf_fr);
+  } else if (first.z < 0.0) {
+   let held = fetch_rgb(0u, local_px, origin, out_size);
+   if (first.z <= -1.0) { rgb = held; }
+   else { rgb = mix(sample_rgb(near, q_first, origin, out_size), held, -first.z); }
+  } else if (first.z * d_near <= 0.5) {
+   rgb = sample_rgb(near, q_first, origin, out_size);
+  } else {
+   let second = source_delta(1u - near, p_src);
+   let q_second = p_out + second.xy * to_out;
+   let d_other = 1.0 - d_near;
+   if (second.z >= 0.0 && second.z * d_other <= 0.5) {
+    rgb = sample_rgb(1u - near, q_second, origin, out_size);
+   } else {
+    let wn = d_other / (0.25 + first.z * d_near);
+    let wo = d_near / (0.25 + max(second.z, 0.0) * d_other);
+    rgb = (wn * sample_rgb(near, q_first, origin, out_size)
+     + wo * sample_rgb(1u - near, q_second, origin, out_size)) / (wn + wo);
+   }
+  }
+  textureStore(target_rgb, vec2<i32>(id.xy), vec4<f32>(rgb, 1.0));
+  return;
  }
  if (id.x >= canvas.x || id.y >= canvas.y) { return; }
- let local_px = vec2<i32>(id.xy) - origin;
  if (local_px.x < 0 || local_px.y < 0 || local_px.x >= out_size.x || local_px.y >= out_size.y) {
   let black = pc.nb[2].z;
   textureStore(target_rgb, vec2<i32>(id.xy), vec4<f32>(black, black, black, 1.0));
   return;
  }
- let p_out = vec2<f32>(local_px) + 0.5;
- let p_src = p_out * to_src;
  var rgb: vec3<f32>;
  if (is_held) {
   rgb = sample_rgb_shared(lid.xy, 0u, local_px, delta, is_snap, origin, out_size);
- } else if (pc.local == 0u) {
-  // The same warp as synth_point. The shared tile serves the pixels that take the whole
-  // displacement from inside the picture; the others are sampled on their own (as drawn where
-  // the weight is zero, from b where a has nothing; without b's picture or on what is fixed, a's edge).
+ } else if (all_zero) {
+  rgb = fetch_rgb(0u, local_px, origin, out_size);
+ } else if (all_one) {
+  let q = p_out + delta;
+  let far = q + camera_step() * to_out;
+  if (pc.nb[2].w != 0.0 && (any(q < vec2<f32>(0.0)) || any(q > out_f))
+   && warp_weight(far * to_src, -delta * to_src) > 0.0) {
+   rgb = sample_rgb(1u, far, origin, out_size);
+  } else {
+   rgb = sample_rgb_shared(lid.xy, 0u, local_px, delta, is_snap, origin, out_size);
+  }
+ } else {
   let weight = warp_weight(p_src, -delta * to_src);
   let q = p_out + delta * weight;
   let far = q + camera_step() * to_out;
@@ -1152,32 +1671,6 @@ fn synth_canvas(
    rgb = sample_rgb_shared(lid.xy, 0u, local_px, delta, is_snap, origin, out_size);
   } else {
    rgb = sample_rgb(0u, q, origin, out_size);
-  }
- } else {
-  let near = select(0u, 1u, pc.alpha > 0.5);
-  let first = source_delta(near, p_src);
-  let q_first = p_out + first.xy * to_out;
-  if (first.z < 0.0) {
-   let held = fetch_rgb(0u, local_px, origin, out_size);
-   if (first.z <= -1.0) { rgb = held; }
-   else { rgb = mix(sample_rgb(near, q_first, origin, out_size), held, -first.z); }
-  } else {
-   let d_near = min(pc.alpha, 1.0 - pc.alpha);
-   if (first.z * d_near <= 0.5) {
-    rgb = sample_rgb(near, q_first, origin, out_size);
-   } else {
-    let second = source_delta(1u - near, p_src);
-    let q_second = p_out + second.xy * to_out;
-    let d_other = 1.0 - d_near;
-    if (second.z >= 0.0 && second.z * d_other <= 0.5) {
-     rgb = sample_rgb(1u - near, q_second, origin, out_size);
-    } else {
-     let wn = d_other / (0.25 + first.z * d_near);
-     let wo = d_near / (0.25 + max(second.z, 0.0) * d_other);
-     rgb = (wn * sample_rgb(near, q_first, origin, out_size)
-      + wo * sample_rgb(1u - near, q_second, origin, out_size)) / (wn + wo);
-    }
-   }
   }
  }
  textureStore(target_rgb, vec2<i32>(id.xy), vec4<f32>(rgb, 1.0));

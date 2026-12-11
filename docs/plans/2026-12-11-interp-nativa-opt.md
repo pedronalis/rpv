@@ -31,9 +31,12 @@ Goal: Make RPV's native motion estimation and interpolation run smoothly at 1080
     - `synth_canvas_all`: `1080p` `1.67 ms -> 0.88 ms` (1.90×), `1080p_to_4k` `5.60 ms -> 2.92 ms` (1.92×), `4k_to_4k` `7.10 ms -> 3.58 ms` (1.98×) via `moves_alone` precomputation.
     - `warp_cols`: `0.056 ms -> 0.031 ms` (1.83–1.90×), `est_down`: `0.026 ms -> 0.014 ms` (1.87×). Note: kept exact `textureLoad` in 4K `luma` downsample to preserve `epe=0.000px` and `max=0.00` on `4k_to_4k`.
   - Risk: Queue family/DPB validated cleanly with 2 queues on Family 0 `[1.0, 0.0]`.
-- [ ] 3. Shared-memory separable 2D `blend` (`f16` scratch, split luma/chroma) and conflict-free 4K `synth_canvas`/`synth` (`warp` uniformity fast-paths, `16×16` planar tile, trig recurrence, uniform-`first` `Completa` path).
-  - Proof: `rpv-motion-bench --compare` (`PSNR >= 52 dB`, `max_abs_diff <= 1/255` on NV12 & P010), `motion_gpu` blend/synth/canvas tests (~4 min).
-  - Risk: `f16` quantization on 10-bit P010; gated by `max_abs_diff <= 1/255`.
+- [x] 3. Shared-memory separable 2D `blend` (`f16` scratch, split luma/chroma) and conflict-free 4K `synth_canvas`/`synth` (`warp` uniformity fast-paths, `17×19` planar tile, trig recurrence, uniform/tile `Completa` paths).
+  - Proof: `clippy -D warnings` (ok), `rpv-vkvideo --lib` (51/51), `rpv-motion-bench --compare baseline-native stage3-native` (`QUALITY GATE: PASS`, `cam_err=0.000px`, `warp_exact=true`, `epe=0.000px`, `blend_psnr=99.9dB max=0.00`, `synth_psnr=99.9dB max=0.00`, `canvas_cam_psnr=99.9dB max=0.00`, `canvas_all_psnr=87.3dB max=0.25` on NV12 & P010, `0` validation errors), `motion_gpu` tests (`blend_keeps_a_still_box_over_a_pan`, `blend_keeps_a_colour_the_neighbours_lack`, `blend_of_a_uniform_pan_is_the_centre`, `chroma_follows_a_subpixel_correction`, `synth_canvas_camera_matches_direct_lanczos_and_letterbox` worst diff `2.8e-6`).
+  - Stage 3 gains (RTX 3080 Ti, `validation=true`, p50):
+    - `blend_align` `0.477 -> 0.188 ms` (2.54×), `blend_mix` `0.493 -> 0.254 ms` (1.94×), `blend_total` `1.139 -> 0.634 ms` (1.79×, scratch shrunk 48→16 B/px).
+    - `synth_canvas_camera` `1.535 -> 1.135 ms` (1.35×), `synth_canvas_all`: `1080p` `1.665 -> 0.603 ms` (2.76×), `1080p_to_4k` `5.599 -> 2.014 ms` (2.78×), `4k_to_4k` `7.103 -> 2.429 ms` (2.92×).
+  - Risk: `f16` P010 precision verified at `99.9dB` (`blend`) and `87.3dB max=0.25/255` (`canvas_all`).
 - [ ] 4. Fine `est_search` (`u8` pyramid, shared `s` and `1-s` tiles, `O(1)` overlap + bit-identical early-exit, candidate dedup) + zero-copy CPU `pack()`, final CI + `hypr-isolado` + atomic install to `~/.local/bin/rpv`.
   - Proof: `rpv-motion-bench --compare baseline final` (native & NVOF), `rpv --bench-interp`, full `fmt`/`clippy`/Windows check/lib tests, `motion_gpu`, `hypr-isolado` 60 Hz timing + visual dump, atomic install + shader warm (~10 min).
   - Risk: Kernel `Xid` latch or base drift before install; checked before install.
