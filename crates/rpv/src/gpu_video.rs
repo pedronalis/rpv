@@ -673,6 +673,7 @@ impl Gpu {
             }
             return drawn;
         }
+        self.quality_rotated = self.quality_enabled;
         let f = self.frame;
         self.wait_slot_fence(f)?;
         if let Some(v) = self.video.as_mut() {

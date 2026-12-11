@@ -393,6 +393,15 @@ struct App {
             bool,
             Option<u32>,
             Option<u32>,
+            (
+                rpv::stats::ImageMode,
+                bool,
+                bool,
+                bool,
+                bool,
+                Option<rpv::neural::Net>,
+                bool,
+            ),
         ),
         rpv::ui::data::Pipeline,
     )>,
@@ -2497,6 +2506,7 @@ impl App {
                     };
                     gpu.apply_image_options(self.settings.image_quality, opts)
                         .map_err(|e| e.to_string())?;
+                    self.info_panel = None;
                     if !gpu.image_quality_enabled() {
                         self.interp.reset();
                     }
@@ -3466,6 +3476,15 @@ impl App {
                             gpu.output_hdr(),
                             media.audio_index,
                             media.subtitle_index,
+                            (
+                                self.stats.image_mode,
+                                self.stats.image_active,
+                                self.stats.image_restore_active,
+                                self.stats.image_rotated,
+                                self.stats.quality_off.is_some(),
+                                self.stats.net.map(|(n, _)| n),
+                                self.stats.net_off.is_some(),
+                            ),
                         );
                         let fresh = self.info_panel.as_ref().is_some_and(|(at, prev, _)| {
                             *prev == sig

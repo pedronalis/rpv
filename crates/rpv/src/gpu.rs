@@ -90,7 +90,9 @@ mod hdr;
 
 pub struct Gpu {
     quality: Option<quality::Quality>,
+    quality_requested: bool,
     quality_enabled: bool,
+    quality_rotated: bool,
     quality_float_ok: bool,
     /// Why the image graph does not draw (the compatibility renderer), for the stats overlay.
     quality_off: Option<rpv::stats::QualityOff>,
@@ -605,7 +607,9 @@ impl Gpu {
             has_hdr_metadata.then(|| ext::hdr_metadata::Device::load(&instance, &device));
         let mut gpu = Gpu {
             quality: None,
+            quality_requested,
             quality_enabled,
+            quality_rotated: false,
             quality_float_ok: float_ok,
             quality_off,
             quality_options: rpv::image_quality::Options {

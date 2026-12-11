@@ -1677,17 +1677,27 @@ impl Gpu {
         self.quality_neural.unified_logged = None;
         self.quality_neural.scan_over = false;
         self.quality_neural.decided = None;
+        self.quality_rotated = false;
         // A plan of the next file's size is kept; the old file's run state is not.
         self.paired_event(neural_slices::PairedEvent::Seek);
     }
-    /// The GPU side of the stats overlay: why the image graph is off, the restoration network and
-    /// why none runs, and the missed refreshes.
+    /// The GPU side of the stats overlay: why the image graph is off, the active picture mode,
+    /// the restoration network and why none runs, and the missed refreshes.
     pub fn fill_stats(&self, s: &mut rpv::stats::Stats) {
         let n = &self.quality_neural;
         s.quality_off = self.quality_off.clone();
+        s.image_mode =
+            rpv::stats::ImageMode::from_options(self.quality_requested, &self.quality_options);
+        s.image_rotated = self.quality_enabled && self.quality_rotated;
+        s.image_active = self.quality_enabled && !self.quality_rotated && self.quality.is_some();
+        s.image_restore_active = s.image_active
+            && self
+                .quality
+                .as_ref()
+                .is_some_and(|q| q.pipeline.restored_buffer().is_some());
         s.missed = self.missed.count();
-        if !self.quality_enabled {
-            // `quality_off` says it for both.
+        if !self.quality_enabled || self.quality_rotated {
+            // `quality_off` (or rotation bypass) says it for both.
             (s.net, s.net_off, s.net_skipped, s.net_ms) = (None, None, None, None);
             return;
         }
@@ -3039,7 +3049,9 @@ impl Gpu {
         // Preserve active HDR target when staying on the float path; `restore_hdr()` already
         // reset `surface_state.config.target` to SDR when turning quality off.
         let target = self.surface_state.config.target;
+        self.quality_requested = requested;
         self.quality_enabled = new_enabled;
+        self.quality_rotated = false;
         self.quality_off = new_off;
         self.quality_options = rpv::image_quality::Options { target, ..opts };
 
@@ -4112,6 +4124,7 @@ impl Gpu {
         allow_gentle_cleanup: bool,
         hold: bool,
     ) -> Res<Vec<Row>> {
+        self.quality_rotated = false;
         let f = self.frame;
         self.wait_slot_fence(f)?;
         if let Some(q) = self.quality.as_mut() {

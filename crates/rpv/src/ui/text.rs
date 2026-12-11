@@ -280,7 +280,10 @@ messages! {
     MissedFrames => ["{} quadros perdidos", "{} missed frames", "丢失 {} 帧", "{} フレーム欠落"],
     // The stats overlay (`i`): the picture's stages, their counts and why a stage is off.
     Decoding => ["Decodificação", "Decoding", "解码", "デコード"],
-    Restoration => ["Restauração", "Restoration", "修复", "修復"],
+    Active => ["ativa", "active", "运行中", "有効"],
+    UsingMode => ["usando {}", "using {}", "使用{}", "{}を使用中"],
+    RotatedVideo => ["vídeo girado", "rotated video", "视频已旋转", "回転動画"],
+    UnsupportedFormat => ["formato sem limpeza", "format without cleanup", "此格式不支持修复", "この映像形式は非対応"],
     InventedPerSecond => ["{} inventados/s", "{} invented/s", "插入 {} 帧/秒", "生成 {} 枚/秒"],
     OnlyInPans => ["só em panorâmica", "only in pans", "仅在镜头平移时", "パン時のみ"],
     LatePairs => ["{} atrasados", "{} late", "延迟 {}", "遅延 {}"],
