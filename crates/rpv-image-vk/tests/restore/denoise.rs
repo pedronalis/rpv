@@ -70,6 +70,7 @@ fn noise_reducer_matches_cpu_in_native_code_units_alone_and_in_every_stage_order
                                 *v = v.clamp(p - limit, p + limit);
                             }
                         }
+                        let mut deband_luma = luma_guide.clone();
                         for (c, plane) in planes.iter().enumerate() {
                             let [w, h] = if c == 0 {
                                 extent
@@ -120,6 +121,9 @@ fn noise_reducer_matches_cpu_in_native_code_units_alone_and_in_every_stage_order
                             }
                             if deband {
                                 unorm(&mut reference, max);
+                                if c == 0 {
+                                    deband_luma = reference.clone();
+                                }
                                 let db = Deband {
                                     // A measured model replaces the generic grain.
                                     grain: if model.is_some() {
@@ -134,8 +138,17 @@ fn noise_reducer_matches_cpu_in_native_code_units_alone_and_in_every_stage_order
                                         &reference, w, h, depth, seed, db, &[0.0; 8],
                                     )
                                 } else {
-                                    restore::deband_guarded_chroma(
-                                        &reference, w, h, depth, seed, db, &[0.0; 8],
+                                    restore::deband_guarded_chroma_guided(
+                                        &reference,
+                                        w,
+                                        h,
+                                        &deband_luma,
+                                        extent[0],
+                                        extent[1],
+                                        depth,
+                                        seed,
+                                        db,
+                                        &[0.0; 8],
                                     )
                                 }
                                 .unwrap();

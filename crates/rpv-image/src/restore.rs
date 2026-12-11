@@ -222,19 +222,67 @@ pub fn deband(
     Ok(out)
 }
 
-fn deband_guard_level(floor: &[f64; 8], brightness: f64) -> f64 {
+fn deband_raw_floor(floor: &[f64; 8], brightness: f64) -> f64 {
+    if floor.iter().all(|v| *v == 0.0) {
+        return 0.0;
+    }
     let at = ((brightness - 16.0) / 32.0).clamp(0.0, 7.0);
     let low = (at.floor() as usize).min(6);
     let t = at - low as f64;
-    1.5 * (floor[low] * (1.0 - t) + floor[low + 1] * t)
+    floor[low] * (1.0 - t) + floor[low + 1] * t
 }
 
-/// Guarded two-pass luma deband matching `production.wgsl::restore_deband` (`plane == 0`):
-/// pass 1 is the libplacebo iteration (`threshold = 3/1000`, radius 16 px) with smooth
-/// threshold and per-tap max-diff rolloffs so opposing high-contrast edges and strong film
-/// grain never cancel out in the mean; pass 2 adds a 2x-radius iteration (`threshold2 =
-/// 12/1000`, smooth per-tap rolloff, covering 1-3 code banding steps) modulated by 5x5 local
-/// variance against `floor` (`guard_level`).
+fn median9(mut w: [f64; 9]) -> f64 {
+    w.sort_by(f64::total_cmp);
+    w[4]
+}
+
+fn compute_hf5(input: &[f64], width: u32, height: u32, scale: f64) -> (Vec<f64>, Vec<f64>) {
+    let (wi, hi) = (width as i32, height as i32);
+    let at = |x: i32, y: i32| {
+        input[(y.clamp(0, hi - 1) as u32 * width + x.clamp(0, wi - 1) as u32) as usize]
+    };
+    let mut own_hf = vec![0.0_f64; input.len()];
+    for y in 0..hi {
+        for x in 0..wi {
+            let idx = (y as u32 * width + x as u32) as usize;
+            let c = input[idx];
+            let med = median9([
+                at(x - 1, y - 1),
+                at(x, y - 1),
+                at(x + 1, y - 1),
+                at(x - 1, y),
+                c,
+                at(x + 1, y),
+                at(x - 1, y + 1),
+                at(x, y + 1),
+                at(x + 1, y + 1),
+            ]);
+            own_hf[idx] = (c - med).abs() / scale;
+        }
+    }
+    let mut hf5 = vec![0.0_f64; input.len()];
+    for y in 0..hi {
+        for x in 0..wi {
+            let mut sum = 0.0;
+            for oy in -2..=2 {
+                let sy = (y + oy).clamp(0, hi - 1) as u32;
+                for ox in -2..=2 {
+                    let sx = (x + ox).clamp(0, wi - 1) as u32;
+                    sum += own_hf[(sy * width + sx) as usize];
+                }
+            }
+            hf5[(y as u32 * width + x as u32) as usize] = sum / 25.0;
+        }
+    }
+    (own_hf, hf5)
+}
+
+/// Guarded three-radius luma deband matching `production.wgsl::restore_deband_luma`:
+/// uses a non-inverted grain detector `hf5 = mean5x5(|y - median3x3(y)|)` whose cutoff tightens as
+/// the measured flat-area floor rises (zero on clean 1-4 code banding steps, high on native grain),
+/// combined with a 5x5 variance cap (`<= 3.5` codes^2) and isolated-pixel guard (`<= 1.2` codes).
+/// Runs three staggered radii (16, 32, 48 px with midpoint anti-edge checks at 32 and 48 px).
 pub fn deband_guarded(
     input: &[f64],
     width: u32,
@@ -244,13 +292,12 @@ pub fn deband_guarded(
     params: Deband,
     floor: &[f64; 8],
 ) -> Result<Vec<f64>> {
-    deband_guarded_plane(input, width, height, depth, frame, params, floor, false)
+    deband_guarded_luma(input, width, height, depth, frame, params, floor)
 }
 
-/// Guarded chroma deband matching `production.wgsl::restore_deband` (`plane > 0`):
-/// runs pass 1 with the per-tap edge guard (16 chroma samples = 32 luma px already), skips
-/// pass 2 (preventing 64-luma-px color bleed across anime regions), and never injects synthetic
-/// chroma dither grain.
+/// Guarded two-pass chroma deband without an external luma guide (`wy = 1.0`).
+/// Smooths 1-2 code chroma banding without injecting synthetic chroma dither grain or touching
+/// 3+ code chroma boundaries.
 pub fn deband_guarded_chroma(
     input: &[f64],
     width: u32,
@@ -260,20 +307,44 @@ pub fn deband_guarded_chroma(
     params: Deband,
     floor: &[f64; 8],
 ) -> Result<Vec<f64>> {
-    deband_guarded_plane(input, width, height, depth, frame, params, floor, true)
+    deband_guarded_chroma_impl(input, width, height, None, depth, frame, params, floor)
 }
 
+/// Guarded two-pass chroma deband guided by the 2x2-reduced luma plane, matching
+/// `production.wgsl::restore_deband_chroma` (`plane > 0`).
 #[allow(clippy::too_many_arguments)]
-fn deband_guarded_plane(
-    input: &[f64],
-    width: u32,
-    height: u32,
+pub fn deband_guarded_chroma_guided(
+    chroma: &[f64],
+    cw: u32,
+    ch: u32,
+    luma: &[f64],
+    lw: u32,
+    lh: u32,
     depth: u8,
     frame: u64,
     params: Deband,
     floor: &[f64; 8],
-    chroma: bool,
 ) -> Result<Vec<f64>> {
+    deband_guarded_chroma_impl(
+        chroma,
+        cw,
+        ch,
+        Some((luma, lw, lh)),
+        depth,
+        frame,
+        params,
+        floor,
+    )
+}
+
+fn validate_deband_guarded(
+    input: &[f64],
+    width: u32,
+    height: u32,
+    depth: u8,
+    params: Deband,
+    floor: &[f64; 8],
+) -> Result<f64> {
     if width == 0
         || height == 0
         || width > 8192
@@ -303,83 +374,247 @@ fn deband_guarded_plane(
     {
         return Err(Error::Invalid("restore code"));
     }
+    Ok(max)
+}
+
+fn deband_guarded_luma(
+    input: &[f64],
+    width: u32,
+    height: u32,
+    depth: u8,
+    frame: u64,
+    params: Deband,
+    floor: &[f64; 8],
+) -> Result<Vec<f64>> {
+    let max = validate_deband_guarded(input, width, height, depth, params, floor)?;
     let scale = f64::from(1u32 << (depth - 8));
+    let (own_hf, hf5) = compute_hf5(input, width, height, scale);
     let mut out = input.to_vec();
-    let radius = (params.radius * 256.0).round() as u32;
+    let r_q8 = (params.radius * 256.0).round() as u32;
+    let min_r = r_q8 / 4;
+    let span = r_q8 - min_r;
+    let t1 = 2.0 * params.threshold * max / 1000.0;
+    let t2 = 12.5 * max / 1000.0;
+    let t3 = 10.0 * max / 1000.0;
     let (wi, hi) = (width as i32, height as i32);
     let at = |x: i32, y: i32| {
         input[(y.clamp(0, hi - 1) as u32 * width + x.clamp(0, wi - 1) as u32) as usize]
     };
+    let run_pass = |res: &mut f64,
+                    x: i32,
+                    y: i32,
+                    dist: u32,
+                    dir_idx: usize,
+                    t: f64,
+                    w_mask: f64,
+                    use_mid: bool| {
+        if t <= 0.0 {
+            return;
+        }
+        let direction = DIRECTIONS[dir_idx];
+        let [dx, dy] = direction.map(|v| ((dist * v + (1 << 21)) >> 22) as i32);
+        let cur = *res;
+        let mut sum = 0.0;
+        let mut max_d = 0.0_f64;
+        for (ox, oy) in [(dx, dy), (-dx, dy), (-dx, -dy), (dx, -dy)] {
+            let s = at(x + ox, y + oy);
+            sum += s;
+            max_d = max_d.max((s - cur).abs());
+        }
+        let avg = sum * 0.25;
+        let diff = (cur - avg).abs();
+        if diff >= 1.25 * t || max_d >= 1.50 * t {
+            return;
+        }
+        let mut w_mid = 1.0;
+        if use_mid {
+            let (hdx, hdy) = (dx / 2, dy / 2);
+            let mut mid_d = 0.0_f64;
+            for (ox, oy) in [(hdx, hdy), (-hdx, hdy), (-hdx, -hdy), (hdx, -hdy)] {
+                let m = at(x + ox, y + oy);
+                mid_d = mid_d.max((m - cur).abs());
+            }
+            if mid_d >= 1.50 * t {
+                return;
+            }
+            w_mid = ((1.50 * t - mid_d) / (0.6 * t)).clamp(0.0, 1.0);
+        }
+        let w_diff = ((1.25 * t - diff) / (0.5 * t)).clamp(0.0, 1.0);
+        let w_edge = ((1.50 * t - max_d) / (0.6 * t)).clamp(0.0, 1.0);
+        *res = cur + (w_diff * w_edge * w_mid * w_mask) * (avg - cur);
+    };
     for y in 0..height {
         for x in 0..width {
+            let idx = (y * width + x) as usize;
             let mut state = seed(x, y, frame);
-            let centre = input[(y * width + x) as usize];
+            let centre = input[idx];
             let mut res = centre;
-            for iteration in 1..=params.iterations {
-                let distance = (((random(&mut state) >> 16) * radius) >> 16) * iteration;
-                let direction = DIRECTIONS[(random(&mut state) & 15) as usize];
-                let [dx, dy] = direction.map(|v| ((distance * v + (1 << 21)) >> 22) as i32);
-                let mut sum = 0.0;
-                let mut max_d1 = 0.0_f64;
-                for (ox, oy) in [(dx, dy), (-dx, dy), (-dx, -dy), (dx, -dy)] {
-                    let s = at(x as i32 + ox, y as i32 + oy);
-                    sum += s;
-                    max_d1 = max_d1.max((s - centre).abs());
-                }
-                let avg = sum * 0.25;
-                let t1 = params.threshold * max / (1000.0 * iteration as f64);
-                let diff1 = (res - avg).abs();
-                if t1 > 0.0 && diff1 < 1.25 * t1 && max_d1 < 2.5 * t1 {
-                    let w_diff1 = ((1.25 * t1 - diff1) / (0.5 * t1)).clamp(0.0, 1.0);
-                    let w_edge1 = ((2.5 * t1 - max_d1) / t1).clamp(0.0, 1.0);
-                    res += (w_diff1 * w_edge1) * (avg - res);
-                }
-            }
-            if !chroma && params.iterations >= 1 {
-                let mut state2 = state ^ 0x6a09e667;
-                let distance2 = (((random(&mut state2) >> 16) * radius) >> 16) * 2;
-                let direction2 = DIRECTIONS[(random(&mut state2) & 15) as usize];
-                let [dx, dy] = direction2.map(|v| ((distance2 * v + (1 << 21)) >> 22) as i32);
-                let mut sum2 = 0.0;
-                let mut max_d2 = 0.0_f64;
-                for (ox, oy) in [(dx, dy), (-dx, dy), (-dx, -dy), (dx, -dy)] {
-                    let s = at(x as i32 + ox, y as i32 + oy);
-                    sum2 += s;
-                    max_d2 = max_d2.max((s - centre).abs());
-                }
-                let avg2 = sum2 * 0.25;
-                let t2 = 12.0 * max / 1000.0;
-                let diff2 = (res - avg2).abs();
-                if diff2 < 1.25 * t2 && max_d2 < 1.25 * t2 {
-                    let (mut vsum, mut vsq) = (0.0, 0.0);
-                    for oy in -2..=2 {
-                        for ox in -2..=2 {
-                            let d = (at(x as i32 + ox, y as i32 + oy) - centre) / scale;
-                            vsum += d;
-                            vsq += d * d;
-                        }
+            if params.iterations >= 1 {
+                let (mut vsum, mut vsq) = (0.0, 0.0);
+                for oy in -2..=2 {
+                    for ox in -2..=2 {
+                        let d = (at(x as i32 + ox, y as i32 + oy) - centre) / scale;
+                        vsum += d;
+                        vsq += d * d;
                     }
-                    let mean = vsum / 25.0;
-                    let energy = (vsq / 25.0 - mean * mean).max(0.0);
-                    let level = deband_guard_level(floor, centre / scale + mean);
-                    let (lo, hi_cap) = if level > 0.0 {
-                        let gh = (0.35 * level) * (0.35 * level);
-                        ((0.25 * gh).min(1.5), gh.min(3.0))
-                    } else {
-                        (1.5, 3.0)
-                    };
-                    let w_diff2 = ((1.25 * t2 - diff2) / (0.5 * t2)).clamp(0.0, 1.0);
-                    let w_edge2 = ((1.25 * t2 - max_d2) / (0.5 * t2)).clamp(0.0, 1.0);
-                    let w_var = ((hi_cap - energy) / (hi_cap - lo).max(1e-6)).clamp(0.0, 1.0);
-                    let w2 = w_diff2 * w_edge2 * w_var;
-                    res += w2 * (avg2 - res);
+                }
+                let mean = vsum / 25.0;
+                let var5 = (vsq / 25.0 - mean * mean).max(0.0);
+                let fl = deband_raw_floor(floor, centre / scale + mean);
+                let hf_hi = (0.36 - 0.11 * (fl - 0.4).max(0.0)).clamp(0.16, 0.36);
+                let hf_lo = 0.45 * hf_hi;
+                let w_grain = ((hf_hi - hf5[idx]) / (hf_hi - hf_lo)).clamp(0.0, 1.0);
+                let w_var = ((3.5 - var5) / 1.5).clamp(0.0, 1.0);
+                let w_iso = ((1.2 - own_hf[idx]) / 0.7).clamp(0.0, 1.0);
+                let w_mask = w_grain * w_var * w_iso;
+                // Always draw pass-1 randoms so synthetic grain shares the exact PRNG offset.
+                let r1a = random(&mut state);
+                let r1b = random(&mut state);
+                if w_mask > 0.0 && t1 > 0.0 {
+                    let dist1 = min_r + (((r1a >> 16) * span) >> 16);
+                    run_pass(
+                        &mut res,
+                        x as i32,
+                        y as i32,
+                        dist1,
+                        (r1b & 15) as usize,
+                        t1,
+                        w_mask,
+                        false,
+                    );
+                    let mut state2 = state ^ 0x6a09e667;
+                    let dist2 = (min_r + (((random(&mut state2) >> 16) * span) >> 16)) * 2;
+                    let dir2 = (random(&mut state2) & 15) as usize;
+                    run_pass(
+                        &mut res, x as i32, y as i32, dist2, dir2, t2, w_mask, true,
+                    );
+                    let mut state3 = state ^ 0xbb67ae85;
+                    let dist3 = (min_r + (((random(&mut state3) >> 16) * span) >> 16)) * 3;
+                    let dir3 = (random(&mut state3) & 15) as usize;
+                    run_pass(
+                        &mut res, x as i32, y as i32, dist3, dir3, t3, w_mask, true,
+                    );
                 }
             }
-            if !chroma && params.grain > 0.0 {
+            if params.grain > 0.0 {
                 let noise = (random(&mut state) >> 8) as f64 / 16777216.0 - 0.5;
                 res += res.abs().min(params.grain * max / 1000.0) * noise;
             }
-            out[(y * width + x) as usize] = res.clamp(0.0, max);
+            out[idx] = res.clamp(0.0, max);
+        }
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn deband_guarded_chroma_impl(
+    chroma: &[f64],
+    cw: u32,
+    ch: u32,
+    luma: Option<(&[f64], u32, u32)>,
+    depth: u8,
+    frame: u64,
+    params: Deband,
+    floor: &[f64; 8],
+) -> Result<Vec<f64>> {
+    let max = validate_deband_guarded(chroma, cw, ch, depth, params, floor)?;
+    let scale = f64::from(1u32 << (depth - 8));
+    let y_c = if let Some((y, lw, lh)) = luma {
+        if lw == 0
+            || lh == 0
+            || lw.div_ceil(2) != cw
+            || lh.div_ceil(2) != ch
+            || (lw as usize)
+                .checked_mul(lh as usize)
+                .is_none_or(|n| n != y.len())
+        {
+            return Err(Error::Limit("restore chroma deband luma guide"));
+        }
+        if y.iter().any(|v| !v.is_finite() || !(0.0..=max).contains(v)) {
+            return Err(Error::Invalid("restore code"));
+        }
+        let mut red = vec![0.0_f64; chroma.len()];
+        for cy in 0..ch {
+            let ly0 = 2 * cy;
+            let ly1 = (ly0 + 1).min(lh - 1);
+            for cx in 0..cw {
+                let lx0 = 2 * cx;
+                let lx1 = (lx0 + 1).min(lw - 1);
+                red[(cy * cw + cx) as usize] = 0.25
+                    * (y[(ly0 * lw + lx0) as usize]
+                        + y[(ly0 * lw + lx1) as usize]
+                        + y[(ly1 * lw + lx0) as usize]
+                        + y[(ly1 * lw + lx1) as usize]);
+            }
+        }
+        Some(red)
+    } else {
+        None
+    };
+    let (_, c_hf5) = compute_hf5(chroma, cw, ch, scale);
+    let mut out = chroma.to_vec();
+    let (wi, hi) = (cw as i32, ch as i32);
+    let at_c = |x: i32, y: i32| {
+        chroma[(y.clamp(0, hi - 1) as u32 * cw + x.clamp(0, wi - 1) as u32) as usize]
+    };
+    let th_y = 16.0 * max / 1000.0;
+    let passes = [
+        (640_u32, 1920_u32, 6.0 * max / 1000.0),
+        (1280_u32, 3840_u32, 7.8 * max / 1000.0),
+    ];
+    for cy in 0..ch {
+        for cx in 0..cw {
+            let idx = (cy * cw + cx) as usize;
+            let w_cg = ((0.28 - c_hf5[idx]) / 0.16).clamp(0.0, 1.0);
+            if params.iterations == 0 || params.threshold <= 0.0 || w_cg <= 0.0 {
+                continue;
+            }
+            let mut state = seed(cx, cy, frame);
+            let mut res = chroma[idx];
+            for (p_idx, &(min_r, span, th_c)) in passes.iter().enumerate() {
+                let mut st = if p_idx == 0 {
+                    state
+                } else {
+                    state ^ 0x6a09e667
+                };
+                let dist = min_r + (((random(&mut st) >> 16) * span) >> 16);
+                let direction = DIRECTIONS[(random(&mut st) & 15) as usize];
+                if p_idx == 0 {
+                    state = st;
+                }
+                let [dx, dy] = direction.map(|v| ((dist * v + (1 << 21)) >> 22) as i32);
+                let mut sum = 0.0;
+                let mut cmax_d = 0.0_f64;
+                for (ox, oy) in [(dx, dy), (-dx, dy), (-dx, -dy), (dx, -dy)] {
+                    let s = at_c(cx as i32 + ox, cy as i32 + oy);
+                    sum += s;
+                    cmax_d = cmax_d.max((s - res).abs());
+                }
+                let cavg = sum * 0.25;
+                let cdiff = (res - cavg).abs();
+                if cdiff >= 1.25 * th_c || cmax_d >= 1.50 * th_c {
+                    continue;
+                }
+                let wy = if let Some(ref y_red) = y_c {
+                    let yc0 = y_red[idx];
+                    let mut ymax_d = 0.0_f64;
+                    for (ox, oy) in [(dx, dy), (-dx, dy), (-dx, -dy), (dx, -dy)] {
+                        let sx = (cx as i32 + ox).clamp(0, wi - 1) as u32;
+                        let sy = (cy as i32 + oy).clamp(0, hi - 1) as u32;
+                        ymax_d = ymax_d.max((y_red[(sy * cw + sx) as usize] - yc0).abs());
+                    }
+                    ((1.50 * th_y - ymax_d) / (0.6 * th_y)).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                if wy <= 0.0 {
+                    continue;
+                }
+                let wd = ((1.25 * th_c - cdiff) / (0.5 * th_c)).clamp(0.0, 1.0);
+                let we = ((1.50 * th_c - cmax_d) / (0.6 * th_c)).clamp(0.0, 1.0);
+                res += (wd * we * wy * w_cg) * (cavg - res);
+            }
+            out[idx] = res.clamp(0.0, max);
         }
     }
     Ok(out)
@@ -599,5 +834,98 @@ mod deband_guarded_tests {
             .collect();
         let out = deband_guarded_chroma(&input, w, h, 8, 7, Deband::default(), &[0.0; 8]).unwrap();
         assert_eq!(out, input);
+    }
+
+    #[test]
+    fn smooths_three_code_banding_on_both_clean_and_grainy_files_without_erasing_grain() {
+        let (w, h) = (128_u32, 48_u32);
+        let banded: Vec<f64> = (0..h)
+            .flat_map(|_| (0..w).map(|x| 60.0 + 3.0 * f64::from(x / 24)))
+            .collect();
+        let params = Deband {
+            grain: 0.0,
+            ..Deband::default()
+        };
+        for floor_val in [0.0, 0.38, 1.8] {
+            let out = deband_guarded(&banded, w, h, 8, 7, params, &[floor_val; 8]).unwrap();
+            let mut max_step = 0.0_f64;
+            for x in 1..w as usize {
+                let col_a: f64 = (0..h as usize).map(|y| out[y * w as usize + x - 1]).sum::<f64>()
+                    / f64::from(h);
+                let col_b: f64 = (0..h as usize).map(|y| out[y * w as usize + x]).sum::<f64>()
+                    / f64::from(h);
+                max_step = max_step.max((col_b - col_a).abs());
+            }
+            assert!(
+                max_step < 1.1,
+                "floor={floor_val}: 3-code banding step must drop below 1.1, got {max_step:.3}"
+            );
+        }
+    }
+
+    #[test]
+    fn luma_guided_chroma_smooths_two_code_bands_without_bleeding_across_luma_edge() {
+        let (lw, lh) = (192_u32, 64_u32);
+        let (cw, ch) = (lw / 2, lh / 2);
+        let mut chroma = vec![120.0; (cw * ch) as usize];
+        let mut luma_flat = vec![128.0; (lw * lh) as usize];
+        for cy in 0..ch {
+            for cx in 0..cw {
+                chroma[(cy * cw + cx) as usize] = 120.0 + 2.0 * f64::from(cx / 16);
+            }
+        }
+        // Flat luma: 2-code chroma bands must smooth cleanly.
+        let smooth = deband_guarded_chroma_guided(
+            &chroma,
+            cw,
+            ch,
+            &luma_flat,
+            lw,
+            lh,
+            8,
+            7,
+            Deband::default(),
+            &[0.0; 8],
+        )
+        .unwrap();
+        let changed = smooth
+            .iter()
+            .zip(&chroma)
+            .filter(|(a, b)| (*a - *b).abs() > 1e-4)
+            .count();
+        assert!(changed > 500, "2-code chroma bands must smooth: changed={changed}");
+
+        // Put a strong luma boundary at the chroma step cx == 16 (lx == 32): chroma must not bleed.
+        for ly in 0..lh {
+            for lx in 32..lw {
+                luma_flat[(ly * lw + lx) as usize] = 200.0;
+            }
+        }
+        let guarded = deband_guarded_chroma_guided(
+            &chroma,
+            cw,
+            ch,
+            &luma_flat,
+            lw,
+            lh,
+            8,
+            7,
+            Deband::default(),
+            &[0.0; 8],
+        )
+        .unwrap();
+        // Along cx = 15..16 (immediately adjacent to the luma boundary), no chroma sample may cross.
+        for cy in 0..ch {
+            assert_eq!(
+                guarded[(cy * cw + 15) as usize],
+                chroma[(cy * cw + 15) as usize],
+                "chroma bled across luma edge on left at cy={cy}"
+            );
+            assert_eq!(
+                guarded[(cy * cw + 16) as usize],
+                chroma[(cy * cw + 16) as usize],
+                "chroma bled across luma edge on right at cy={cy}"
+            );
+        }
     }
 }

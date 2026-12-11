@@ -46,7 +46,6 @@ fn deblock_matches_cpu_at_both_depths_and_composes_with_later_stages() {
     let (step, strength) = (64.0, 1.0);
     for depth in [8_u8, 10] {
         let max = f64::from((1_u32 << depth) - 1);
-        let scale = f64::from(1_u32 << (depth - 8));
         for extent in [[192_u32, 96_u32], [191, 65]] {
             let planes = blocky_planes(extent, depth);
             let bytes = pack(&planes, depth);
@@ -58,6 +57,8 @@ fn deblock_matches_cpu_at_both_depths_and_composes_with_later_stages() {
                     (false, false, false, false),
                     (false, false, true, false),
                     (true, false, false, false),
+                    (false, false, false, true),
+                    (true, true, true, false),
                     (false, true, true, true),
                     (true, true, true, true),
                 ] {
@@ -79,7 +80,13 @@ fn deblock_matches_cpu_at_both_depths_and_composes_with_later_stages() {
                     );
                     assert_eq!(output, retained);
                     let packed = packed.unwrap();
-                    let tolerance = if clean || dering || deband { 0.1 } else { 0.025 };
+                    let tolerance = if clean && dering && guard && deband {
+                        0.15
+                    } else if deband {
+                        0.1
+                    } else {
+                        0.025
+                    };
 
                     let mut luma =
                         restore::deblock_luma(&planes[0], extent[0], extent[1], depth, &floor)
@@ -112,10 +119,6 @@ fn deblock_matches_cpu_at_both_depths_and_composes_with_later_stages() {
                         luma = restore::clean(&base_y, extent[0], extent[1], depth, step, strength)
                             .unwrap();
                         unorm(&mut luma, max);
-                        let limit = 0.25 * step * strength * scale;
-                        for (v, &p) in luma.iter_mut().zip(&base_y) {
-                            *v = v.clamp(p - limit, p + limit);
-                        }
                         luma_guide = luma.clone();
                         for c in [&mut cb, &mut cr] {
                             let base_c = c.clone();
@@ -129,9 +132,6 @@ fn deblock_matches_cpu_at_both_depths_and_composes_with_later_stages() {
                             )
                             .unwrap();
                             unorm(c, max);
-                            for (v, &p) in c.iter_mut().zip(&base_c) {
-                                *v = v.clamp(p - limit, p + limit);
-                            }
                         }
                     }
                     if dering {
@@ -166,24 +166,31 @@ fn deblock_matches_cpu_at_both_depths_and_composes_with_later_stages() {
                     }
                     if deband {
                         let db = Deband::for_transfer(1);
+                        let luma_in = luma.clone();
                         luma = restore::deband_guarded(
                             &luma, extent[0], extent[1], depth, seed, db, &floor,
                         )
                         .unwrap();
-                        cb = restore::deband_guarded_chroma(
+                        cb = restore::deband_guarded_chroma_guided(
                             &cb,
                             extent[0].div_ceil(2),
                             extent[1].div_ceil(2),
+                            &luma_in,
+                            extent[0],
+                            extent[1],
                             depth,
                             seed,
                             db,
                             &floor,
                         )
                         .unwrap();
-                        cr = restore::deband_guarded_chroma(
+                        cr = restore::deband_guarded_chroma_guided(
                             &cr,
                             extent[0].div_ceil(2),
                             extent[1].div_ceil(2),
+                            &luma_in,
+                            extent[0],
+                            extent[1],
                             depth,
                             seed,
                             db,
