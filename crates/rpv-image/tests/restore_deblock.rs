@@ -67,7 +67,9 @@ fn reduces_coherent_8x8_luma_and_4x4_chroma_block_steps_without_overshoot() {
         let scale = f64::from(1_u32 << (depth - 8));
         // 8x8 luma checkerboard of 4-code steps (100 / 104).
         let input: Vec<f64> = (0..h)
-            .flat_map(|y| (0..w).map(move |x| (100.0 + 4.0 * f64::from(((x / 8) + (y / 8)) % 2)) * scale))
+            .flat_map(|y| {
+                (0..w).map(move |x| (100.0 + 4.0 * f64::from(((x / 8) + (y / 8)) % 2)) * scale)
+            })
             .collect();
         let out = deblock_luma(&input, w, h, depth, &[0.0; 8]).unwrap();
         // Check horizontal boundary between x=15 (100) and x=16 (104) at y=12 (middle of block).
@@ -131,7 +133,10 @@ fn flat_grain_survives_and_grainy_block_step_cleans_while_keeping_grain() {
     let grain: Vec<f64> = (0..w * h)
         .map(|_| sigma * 12.0_f64.sqrt() * lcg(&mut seed))
         .collect();
-    let flat_grainy: Vec<f64> = grain.iter().map(|g| (128.0 + g).round().clamp(0.0, 255.0)).collect();
+    let flat_grainy: Vec<f64> = grain
+        .iter()
+        .map(|g| (128.0 + g).round().clamp(0.0, 255.0))
+        .collect();
     let floor = [sigma; 8];
     let out_flat = deblock_luma(&flat_grainy, w, h, 8, &floor).unwrap();
     let kept_flat = high_pass_kept(&out_flat, &flat_grainy, w, h);

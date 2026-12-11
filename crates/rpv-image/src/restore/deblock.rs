@@ -75,7 +75,7 @@ pub fn deblock(
         } else {
             (height, width)
         };
-        if boundary < period || boundary + half - 1 >= perp_len {
+        if boundary < period || boundary + half > perp_len {
             return 0.0;
         }
         let sample = |perp: u32, along: u32| {

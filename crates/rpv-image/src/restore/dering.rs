@@ -54,11 +54,7 @@ const RING3: [(i32, i32); 16] = [
 
 /// MinBlur step toward the edge-excluded 3x3 median and neighbor mean (falling back to the full
 /// 3x3 window when fewer than two non-edge same-side neighbors exist).
-fn edge_excluding_minblur(
-    centre: f64,
-    window: &[f64; 9],
-    valid: &[bool; 9],
-) -> f64 {
+fn edge_excluding_minblur(centre: f64, window: &[f64; 9], valid: &[bool; 9]) -> f64 {
     let mut nb_sum = 0.0;
     let mut nb_cnt = 0_usize;
     let mut vals = [0.0; 9];
@@ -124,7 +120,11 @@ pub fn dering(
         return Err(Error::Invalid("restore code"));
     }
     let scale = f64::from(1_u32 << (depth - 8));
-    let (dark, light) = if grain_model { (8.0, 6.0) } else { (12.0, 10.0) };
+    let (dark, light) = if grain_model {
+        (8.0, 6.0)
+    } else {
+        (12.0, 10.0)
+    };
     let same_side = LUMA_SAME_SIDE * scale;
     let (w, h) = (width as i32, height as i32);
     let at = |x: i32, y: i32| {
@@ -146,7 +146,9 @@ pub fn dering(
         }
     }
     let edge_at = |x: i32, y: i32| {
-        (0..w).contains(&x) && (0..h).contains(&y) && is_edge[(y as u32 * width + x as u32) as usize]
+        (0..w).contains(&x)
+            && (0..h).contains(&y)
+            && is_edge[(y as u32 * width + x as u32) as usize]
     };
     let ring_hit = |x: i32, y: i32, offsets: &[(i32, i32)], cos2_min: f64| -> bool {
         offsets.iter().any(|&(dx, dy)| {

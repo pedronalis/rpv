@@ -92,7 +92,9 @@ fn deblock_matches_cpu_at_both_depths_and_composes_with_later_stages() {
                         restore::deblock_luma(&planes[0], extent[0], extent[1], depth, &floor)
                             .unwrap();
                     assert!(
-                        luma.iter().zip(&planes[0]).any(|(a, b)| (a - b).abs() > 0.5),
+                        luma.iter()
+                            .zip(&planes[0])
+                            .any(|(a, b)| (a - b).abs() > 0.5),
                         "deblock changed nothing on a blocky picture"
                     );
                     unorm(&mut luma, max);
@@ -135,8 +137,7 @@ fn deblock_matches_cpu_at_both_depths_and_composes_with_later_stages() {
                         }
                     }
                     if dering {
-                        luma =
-                            restore::dering(&luma, extent[0], extent[1], depth, false).unwrap();
+                        luma = restore::dering(&luma, extent[0], extent[1], depth, false).unwrap();
                         unorm(&mut luma, max);
                         cb = restore::dering_chroma(
                             &cb,
@@ -160,8 +161,9 @@ fn deblock_matches_cpu_at_both_depths_and_composes_with_later_stages() {
                         unorm(&mut cr, max);
                     }
                     if guard {
-                        luma = restore::guard(&planes[0], &luma, extent[0], extent[1], depth, &floor)
-                            .unwrap();
+                        luma =
+                            restore::guard(&planes[0], &luma, extent[0], extent[1], depth, &floor)
+                                .unwrap();
                         unorm(&mut luma, max);
                     }
                     if deband {
@@ -210,7 +212,8 @@ fn deblock_matches_cpu_at_both_depths_and_composes_with_later_stages() {
                         for (i, &expected) in reference.iter().enumerate() {
                             let (word, lane) = if c == 0 {
                                 (
-                                    (i / w as usize) * w.div_ceil(2) as usize + (i % w as usize) / 2,
+                                    (i / w as usize) * w.div_ceil(2) as usize
+                                        + (i % w as usize) / 2,
                                     (i % w as usize) % 2,
                                 )
                             } else {

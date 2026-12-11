@@ -485,15 +485,11 @@ fn deband_guarded_luma(
                     let mut state2 = state ^ 0x6a09e667;
                     let dist2 = (min_r + (((random(&mut state2) >> 16) * span) >> 16)) * 2;
                     let dir2 = (random(&mut state2) & 15) as usize;
-                    run_pass(
-                        &mut res, x as i32, y as i32, dist2, dir2, t2, w_mask, true,
-                    );
+                    run_pass(&mut res, x as i32, y as i32, dist2, dir2, t2, w_mask, true);
                     let mut state3 = state ^ 0xbb67ae85;
                     let dist3 = (min_r + (((random(&mut state3) >> 16) * span) >> 16)) * 3;
                     let dir3 = (random(&mut state3) & 15) as usize;
-                    run_pass(
-                        &mut res, x as i32, y as i32, dist3, dir3, t3, w_mask, true,
-                    );
+                    run_pass(&mut res, x as i32, y as i32, dist3, dir3, t3, w_mask, true);
                 }
             }
             if params.grain > 0.0 {
@@ -850,9 +846,13 @@ mod deband_guarded_tests {
             let out = deband_guarded(&banded, w, h, 8, 7, params, &[floor_val; 8]).unwrap();
             let mut max_step = 0.0_f64;
             for x in 1..w as usize {
-                let col_a: f64 = (0..h as usize).map(|y| out[y * w as usize + x - 1]).sum::<f64>()
+                let col_a: f64 = (0..h as usize)
+                    .map(|y| out[y * w as usize + x - 1])
+                    .sum::<f64>()
                     / f64::from(h);
-                let col_b: f64 = (0..h as usize).map(|y| out[y * w as usize + x]).sum::<f64>()
+                let col_b: f64 = (0..h as usize)
+                    .map(|y| out[y * w as usize + x])
+                    .sum::<f64>()
                     / f64::from(h);
                 max_step = max_step.max((col_b - col_a).abs());
             }
@@ -893,7 +893,10 @@ mod deband_guarded_tests {
             .zip(&chroma)
             .filter(|(a, b)| (*a - *b).abs() > 1e-4)
             .count();
-        assert!(changed > 500, "2-code chroma bands must smooth: changed={changed}");
+        assert!(
+            changed > 500,
+            "2-code chroma bands must smooth: changed={changed}"
+        );
 
         // Put a strong luma boundary at the chroma step cx == 16 (lx == 32): chroma must not bleed.
         for ly in 0..lh {

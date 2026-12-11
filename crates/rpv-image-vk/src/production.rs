@@ -322,11 +322,11 @@ pub(crate) fn required_passes(settings: &crate::graph::Settings) -> [bool; PIPEL
         && tone_clamp;
 
     [
-        !settings.edge,                             // 0: plain conversion
-        polar_scale || horizontal,                  // 1: horizontal or polar scale
-        !polar_scale && vertical,                   // 2: vertical scale
-        !tone_clamp,                                // 3: tone map
-        true,                                       // 4: final encode
+        !settings.edge,                                      // 0: plain conversion
+        polar_scale || horizontal,                           // 1: horizontal or polar scale
+        !polar_scale && vertical,                            // 2: vertical scale
+        !tone_clamp,                                         // 3: tone map
+        true,                                                // 4: final encode
         false,                                      // 5: linear overlay (lazy in set_overlay)
         settings.measure_peak,                      // 6: peak histogram
         settings.measure_peak,                      // 7: peak reduce
@@ -4343,7 +4343,11 @@ mod tests {
                 expected.push(vk::Pipeline::from_raw(10));
             }
             if dering {
-                expected.push(vk::Pipeline::from_raw(if denoise || guard { 13 } else { 11 }));
+                expected.push(vk::Pipeline::from_raw(if denoise || guard {
+                    13
+                } else {
+                    11
+                }));
             }
             if denoise {
                 expected.push(vk::Pipeline::from_raw(12));
