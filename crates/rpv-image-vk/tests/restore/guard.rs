@@ -65,6 +65,7 @@ fn guard_matches_cpu_in_native_code_units_after_every_earlier_stage_with_and_wit
                         *v = v.clamp(p - limit, p + limit);
                     }
                 }
+                let mut deband_luma = luma_guide.clone();
                 for (c, plane) in planes.iter().enumerate() {
                     let [w, h] = if c == 0 {
                         extent
@@ -115,6 +116,9 @@ fn guard_matches_cpu_in_native_code_units_after_every_earlier_stage_with_and_wit
                     }
                     if deband {
                         unorm(&mut reference, max);
+                        if c == 0 {
+                            deband_luma = reference.clone();
+                        }
                         let db = Deband {
                             grain: Deband::for_transfer(1).grain,
                             ..Deband::for_transfer(1)
@@ -122,8 +126,17 @@ fn guard_matches_cpu_in_native_code_units_after_every_earlier_stage_with_and_wit
                         reference = if c == 0 {
                             restore::deband_guarded(&reference, w, h, depth, seed, db, &FLOOR)
                         } else {
-                            restore::deband_guarded_chroma(
-                                &reference, w, h, depth, seed, db, &FLOOR,
+                            restore::deband_guarded_chroma_guided(
+                                &reference,
+                                w,
+                                h,
+                                &deband_luma,
+                                extent[0],
+                                extent[1],
+                                depth,
+                                seed,
+                                db,
+                                &FLOOR,
                             )
                         }
                         .unwrap();

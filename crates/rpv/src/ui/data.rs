@@ -1049,11 +1049,11 @@ pub fn pipeline(
 
     let screen = facts.screen.as_ref();
     let hz = screen.and_then(|s| s.pace.map(|p| p.hz).or(s.refresh_hz));
-    let restoration = restoration_stage(stats, hz, lang);
-    let restoration_on = restoration.node != Node::Off;
-    let restoration = Stage {
-        out: Some(source(!restoration_on)),
-        ..restoration
+    let picture = picture_stage(stats, hz, lang);
+    let picture_on = picture.node != Node::Off;
+    let picture = Stage {
+        out: Some(source(!picture_on)),
+        ..picture
     };
 
     let mode_name = |mode: Mode| {
@@ -1145,14 +1145,29 @@ pub fn pipeline(
     };
     Pipeline {
         file: facts.file_name.clone(),
-        stages: vec![decoding, restoration, interpolation, display],
+        stages: vec![decoding, picture, interpolation, display],
     }
 }
 
-/// The restoration stage, its connector left to the caller.
-fn restoration_stage(stats: &crate::stats::Stats, hz: Option<f64>, lang: UiLang) -> Stage {
-    use crate::neural::Net;
-    let name = |net: Net| {
+fn image_mode_name(mode: crate::stats::ImageMode, lang: UiLang) -> &'static str {
+    use crate::stats::ImageMode;
+    match mode {
+        ImageMode::Original => Msg::Original,
+        ImageMode::Basic => Msg::Basic,
+        ImageMode::Debanded => Msg::Debanded,
+        ImageMode::Restored => Msg::Restored,
+        ImageMode::Redrawn => Msg::Redrawn,
+    }
+    .text(lang)
+}
+
+/// The picture stage, its connector left to the caller.
+fn picture_stage(stats: &crate::stats::Stats, hz: Option<f64>, lang: UiLang) -> Stage {
+    use crate::{
+        neural::Net,
+        stats::{ImageMode, QualityOff},
+    };
+    let net_name = |net: Net| {
         let (kind, scale) = match net {
             Net::Restore2xAnime | Net::Restore2xAnimeSd => (Msg::Anime, "2x"),
             Net::Restore1xAnime => (Msg::Anime, "1x"),
@@ -1161,34 +1176,151 @@ fn restoration_stage(stats: &crate::stats::Stats, hz: Option<f64>, lang: UiLang)
         format!("{} {scale}", kind.text(lang))
     };
     let net = stats.net.map(|(net, _)| net);
-    let (node, cost, why) = if let Some(off) = &stats.quality_off {
-        (Node::Off, None, Some(quality_off_text(off, lang)))
+    let (node, value, detail, cost, why) = if let Some(off) = &stats.quality_off {
+        match off {
+            QualityOff::Setting => (
+                Node::Off,
+                Some(Msg::Original.text(lang).into()),
+                None,
+                None,
+                Some(Msg::OffInSettings.text(lang).into()),
+            ),
+            _ => (
+                Node::Off,
+                Some(image_mode_name(stats.image_mode, lang).into()),
+                None,
+                None,
+                Some(quality_off_text(off, lang)),
+            ),
+        }
+    } else if stats.image_rotated {
+        (
+            Node::Off,
+            Some(image_mode_name(stats.image_mode, lang).into()),
+            None,
+            None,
+            Some(Msg::RotatedVideo.text(lang).into()),
+        )
     } else {
-        match (net, &stats.net_off) {
-            (Some(_), None) => {
-                let cost = stats.net_ms.map(|ms| Cost {
-                    text: format!("{} ms", lang.decimal(ms, 1)),
-                    recent_ms: stats.net_ms_recent.iter().copied().collect(),
-                    budget_ms: hz.filter(|hz| *hz > 0.0).map(|hz| (1000.0 / hz) as f32),
-                });
-                match &stats.net_skipped {
-                    Some((skipped, why)) => (
-                        Node::Stepped,
-                        cost,
-                        Some(net_off_text(why, Some(*skipped), lang)),
-                    ),
-                    None => (Node::On, cost, None),
+        match stats.image_mode {
+            ImageMode::Original => (
+                Node::Off,
+                Some(Msg::Original.text(lang).into()),
+                None,
+                None,
+                Some(Msg::OffInSettings.text(lang).into()),
+            ),
+            ImageMode::Basic => {
+                if stats.image_active {
+                    (
+                        Node::On,
+                        Some(Msg::Basic.text(lang).into()),
+                        Some(Msg::Active.text(lang).into()),
+                        None,
+                        None,
+                    )
+                } else {
+                    (
+                        Node::Off,
+                        Some(Msg::Basic.text(lang).into()),
+                        None,
+                        None,
+                        Some(Msg::Preparing.text(lang).into()),
+                    )
                 }
             }
-            (_, Some(off)) => (Node::Off, None, Some(net_off_text(off, net, lang))),
-            (None, None) => (Node::Off, None, None),
+            ImageMode::Debanded | ImageMode::Restored => {
+                let mode = image_mode_name(stats.image_mode, lang);
+                if !stats.image_active {
+                    (
+                        Node::Off,
+                        Some(mode.into()),
+                        None,
+                        None,
+                        Some(Msg::Preparing.text(lang).into()),
+                    )
+                } else if stats.image_restore_active {
+                    (
+                        Node::On,
+                        Some(mode.into()),
+                        Some(Msg::Active.text(lang).into()),
+                        None,
+                        None,
+                    )
+                } else {
+                    (
+                        Node::Stepped,
+                        Some(mode.into()),
+                        Some(Msg::UsingMode.fill(lang, Msg::Basic.text(lang))),
+                        None,
+                        Some(Msg::UnsupportedFormat.text(lang).into()),
+                    )
+                }
+            }
+            ImageMode::Redrawn => {
+                let net_value = |n| format!("{} · {}", Msg::Redrawn.text(lang), net_name(n));
+                let fallback_detail = || {
+                    stats.image_active.then(|| {
+                        let base = if stats.image_restore_active {
+                            Msg::Restored
+                        } else {
+                            Msg::Basic
+                        };
+                        Msg::UsingMode.fill(lang, base.text(lang))
+                    })
+                };
+                match (net, &stats.net_off) {
+                    (Some(n), None) => {
+                        let cost = stats.net_ms.map(|ms| Cost {
+                            text: format!("{} ms", lang.decimal(ms, 1)),
+                            recent_ms: stats.net_ms_recent.iter().copied().collect(),
+                            budget_ms: hz.filter(|hz| *hz > 0.0).map(|hz| (1000.0 / hz) as f32),
+                        });
+                        match &stats.net_skipped {
+                            Some((skipped, why)) => (
+                                Node::Stepped,
+                                Some(net_value(n)),
+                                None,
+                                cost,
+                                Some(net_off_text(why, Some(*skipped), lang)),
+                            ),
+                            None => (Node::On, Some(net_value(n)), None, cost, None),
+                        }
+                    }
+                    (_, Some(off)) => (
+                        if stats.image_active {
+                            Node::Stepped
+                        } else {
+                            Node::Off
+                        },
+                        Some(
+                            net.map(net_value)
+                                .unwrap_or_else(|| Msg::Redrawn.text(lang).into()),
+                        ),
+                        fallback_detail(),
+                        None,
+                        Some(net_off_text(off, net, lang)),
+                    ),
+                    (None, None) => (
+                        if stats.image_active {
+                            Node::Stepped
+                        } else {
+                            Node::Off
+                        },
+                        Some(Msg::Redrawn.text(lang).into()),
+                        fallback_detail(),
+                        None,
+                        Some(Msg::Preparing.text(lang).into()),
+                    ),
+                }
+            }
         }
     };
     Stage {
-        label: Msg::Restoration.text(lang).into(),
+        label: Msg::Picture.text(lang).into(),
         node,
-        value: net.map(name),
-        detail: None,
+        value,
+        detail,
         cost,
         why,
         out: None,
@@ -1687,6 +1819,9 @@ mod tests {
         s.interp_setting = Mode::Camera;
         s.interp = Mode::Camera;
         s.invented_per_s = 7;
+        s.image_mode = crate::stats::ImageMode::Redrawn;
+        s.image_active = true;
+        s.image_restore_active = true;
         match state {
             1 => {
                 s.net = Some((Net::Restore1xAnime, [w, h]));
@@ -1716,10 +1851,10 @@ mod tests {
         stats.net_ms = Some(4.35);
         facts.video.as_mut().unwrap().bits = Some(10);
         for (lang, name, cost) in [
-            (UiLang::Pt, "Anime 2x", "4,3 ms"),
-            (UiLang::En, "Anime 2x", "4.3 ms"),
-            (UiLang::Zh, "动画 2x", "4.3 ms"),
-            (UiLang::Ja, "アニメ 2x", "4.3 ms"),
+            (UiLang::Pt, "Redesenhada · Anime 2x", "4,3 ms"),
+            (UiLang::En, "Redrawn · Anime 2x", "4.3 ms"),
+            (UiLang::Zh, "重绘 · 动画 2x", "4.3 ms"),
+            (UiLang::Ja, "超解像 · アニメ 2x", "4.3 ms"),
         ] {
             let p = pipeline(&facts, &stats, false, lang);
             assert_eq!(p.stages[0].detail.as_deref(), Some("1920×1080"), "{lang:?}");
@@ -1734,10 +1869,7 @@ mod tests {
         let (facts, stats) = overlay_case(1);
         let p = pipeline(&facts, &stats, false, UiLang::Pt);
         let labels: Vec<&str> = p.stages.iter().map(|s| s.label.as_str()).collect();
-        assert_eq!(
-            labels,
-            ["Decodificação", "Restauração", "Interpolação", "Tela"]
-        );
+        assert_eq!(labels, ["Decodificação", "Imagem", "Interpolação", "Tela"]);
         let nodes: Vec<Node> = p.stages.iter().map(|s| s.node).collect();
         assert_eq!(nodes, [Node::On; 4]);
         assert_eq!(p.stages[0].value.as_deref(), Some("H.264 · 8 bits"));
@@ -1756,7 +1888,7 @@ mod tests {
                 None
             ]
         );
-        assert_eq!(p.stages[1].value.as_deref(), Some("Anime 1x"));
+        assert_eq!(p.stages[1].value.as_deref(), Some("Redesenhada · Anime 1x"));
         let cost = p.stages[1].cost.as_ref().unwrap();
         assert_eq!(cost.text, "3,7 ms");
         assert_eq!(cost.recent_ms, [3.7; 3]);
@@ -1798,7 +1930,7 @@ mod tests {
         // The interpolation yields to the network: hollow, its setting dimmed, its reason.
         let (facts, stats) = overlay_case(2);
         let p = pipeline(&facts, &stats, false, UiLang::Pt);
-        assert_eq!(p.stages[1].value.as_deref(), Some("Anime 2x"));
+        assert_eq!(p.stages[1].value.as_deref(), Some("Redesenhada · Anime 2x"));
         let i = &p.stages[2];
         assert_eq!(i.node, Node::Off);
         assert_eq!(i.value.as_deref(), Some("Câmera"));
@@ -1810,22 +1942,33 @@ mod tests {
         let (facts, stats) = overlay_case(3);
         let p = pipeline(&facts, &stats, false, UiLang::Pt);
         assert_eq!(p.stages[1].node, Node::Stepped);
-        assert_eq!(p.stages[1].value.as_deref(), Some("Anime 1x"));
+        assert_eq!(p.stages[1].value.as_deref(), Some("Redesenhada · Anime 1x"));
         assert_eq!(p.stages[1].why.as_deref(), Some("2x não deu conta"));
         let en = pipeline(&facts, &stats, false, UiLang::En);
         assert_eq!(en.stages[1].why.as_deref(), Some("2x couldn’t keep up"));
 
-        // The image graph off: no network and no interpolation, both saying so.
+        // The image graph off: Picture shows Original ("off in the settings") and interpolation
+        // says the image graph is off.
         let (facts, mut stats) = overlay_case(1);
+        stats.image_mode = crate::stats::ImageMode::Original;
+        stats.image_active = false;
+        stats.image_restore_active = false;
         stats.quality_off = Some(QualityOff::Setting);
         (stats.net, stats.net_ms) = (None, None);
         stats.interp = crate::interp::Mode::Off;
         stats.interp_off = Some(InterpOff::Quality(QualityOff::Setting));
         let p = pipeline(&facts, &stats, false, UiLang::Pt);
-        for stage in &p.stages[1..3] {
-            assert_eq!(stage.node, Node::Off);
-            assert_eq!(stage.why.as_deref(), Some("qualidade de imagem desligada"));
-        }
+        assert_eq!(p.stages[1].node, Node::Off);
+        assert_eq!(p.stages[1].value.as_deref(), Some("Original"));
+        assert_eq!(
+            p.stages[1].why.as_deref(),
+            Some("desligada nas configurações")
+        );
+        assert_eq!(p.stages[2].node, Node::Off);
+        assert_eq!(
+            p.stages[2].why.as_deref(),
+            Some("qualidade de imagem desligada")
+        );
         assert!(p.stages[1].cost.is_none());
         // Typed engine reasons are localized in every interface language.
         stats.interp_off = Some(InterpOff::Engine(crate::stats::EngineReason::NoOpticalFlow));
@@ -1939,5 +2082,144 @@ mod tests {
             odd.picture(n as f64 / 17.0);
         }
         assert!((odd.rate().unwrap() - 17.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn picture_stage_shows_every_image_mode_and_fallback_in_every_language() {
+        use crate::{
+            neural::NetOff,
+            stats::{EngineReason, ImageMode, QualityOff},
+        };
+        let (facts, base) = overlay_case(1);
+        let empty_stats = || {
+            let mut s = crate::stats::Stats::default();
+            s.interp_setting = base.interp_setting;
+            s.interp = base.interp;
+            s.invented_per_s = base.invented_per_s;
+            s
+        };
+
+        // Original in all 4 languages.
+        for (lang, label, value, why) in [
+            (
+                UiLang::Pt,
+                "Imagem",
+                "Original",
+                "desligada nas configurações",
+            ),
+            (UiLang::En, "Picture", "Original", "off in the settings"),
+            (UiLang::Zh, "画面", "原始", "已在设置中关闭"),
+            (UiLang::Ja, "映像", "オリジナル", "設定でオフ"),
+        ] {
+            let mut s = empty_stats();
+            s.image_mode = ImageMode::Original;
+            s.quality_off = Some(QualityOff::Setting);
+            let st = &pipeline(&facts, &s, false, lang).stages[1];
+            assert_eq!(st.label, label, "{lang:?}");
+            assert_eq!(st.node, Node::Off, "{lang:?}");
+            assert_eq!(st.value.as_deref(), Some(value), "{lang:?}");
+            assert_eq!(st.why.as_deref(), Some(why), "{lang:?}");
+        }
+
+        // Basic active vs preparing.
+        let mut s = empty_stats();
+        s.image_mode = ImageMode::Basic;
+        let prep = &pipeline(&facts, &s, false, UiLang::Pt).stages[1];
+        assert_eq!(prep.node, Node::Off);
+        assert_eq!(prep.value.as_deref(), Some("Básica"));
+        assert_eq!(prep.why.as_deref(), Some("preparando"));
+        s.image_active = true;
+        let on = &pipeline(&facts, &s, false, UiLang::Pt).stages[1];
+        assert_eq!(on.node, Node::On);
+        assert_eq!(on.value.as_deref(), Some("Básica"));
+        assert_eq!(on.detail.as_deref(), Some("ativa"));
+        assert_eq!(on.why, None);
+
+        // Debanded and Restored: preparing, active, and unsupported-format stepped fallback.
+        for (mode, pt_name) in [
+            (ImageMode::Debanded, "Sem faixas"),
+            (ImageMode::Restored, "Restaurada"),
+        ] {
+            let mut s = empty_stats();
+            s.image_mode = mode;
+            let prep = &pipeline(&facts, &s, false, UiLang::Pt).stages[1];
+            assert_eq!(prep.node, Node::Off);
+            assert_eq!(prep.value.as_deref(), Some(pt_name));
+            assert_eq!(prep.why.as_deref(), Some("preparando"));
+
+            s.image_active = true;
+            let fb = &pipeline(&facts, &s, false, UiLang::Pt).stages[1];
+            assert_eq!(fb.node, Node::Stepped);
+            assert_eq!(fb.value.as_deref(), Some(pt_name));
+            assert_eq!(fb.detail.as_deref(), Some("usando Básica"));
+            assert_eq!(fb.why.as_deref(), Some("formato sem limpeza"));
+
+            s.image_restore_active = true;
+            let on = &pipeline(&facts, &s, false, UiLang::Pt).stages[1];
+            assert_eq!(on.node, Node::On);
+            assert_eq!(on.value.as_deref(), Some(pt_name));
+            assert_eq!(on.detail.as_deref(), Some("ativa"));
+            assert_eq!(on.why, None);
+        }
+
+        // Rotated video bypasses quality graph while preserving requested mode name.
+        let mut rot = empty_stats();
+        rot.image_mode = ImageMode::Restored;
+        rot.image_rotated = true;
+        let st = &pipeline(&facts, &rot, false, UiLang::Pt).stages[1];
+        assert_eq!(st.node, Node::Off);
+        assert_eq!(st.value.as_deref(), Some("Restaurada"));
+        assert_eq!(st.why.as_deref(), Some("vídeo girado"));
+
+        // QualityOff::NoFloat / Failed preserves requested mode name.
+        for (off, pt_why) in [
+            (QualityOff::NoFloat, "placa sem imagem de ponto flutuante"),
+            (
+                QualityOff::Failed(EngineReason::OutOfMemory),
+                "sem memória de vídeo",
+            ),
+        ] {
+            let mut qoff = empty_stats();
+            qoff.image_mode = ImageMode::Restored;
+            qoff.quality_off = Some(off);
+            let st = &pipeline(&facts, &qoff, false, UiLang::Pt).stages[1];
+            assert_eq!(st.node, Node::Off);
+            assert_eq!(st.value.as_deref(), Some("Restaurada"));
+            assert_eq!(st.why.as_deref(), Some(pt_why));
+        }
+
+        // Redrawn falling back to Restored on Hdr, NoRoom, Preparing.
+        for (net_off, pt_why) in [
+            (Some(NetOff::Hdr), "vídeo HDR"),
+            (Some(NetOff::NoRoom), "sem memória de vídeo"),
+            (None, "preparando"),
+        ] {
+            let mut rd = empty_stats();
+            rd.image_mode = ImageMode::Redrawn;
+            rd.image_active = true;
+            rd.image_restore_active = true;
+            rd.net_off = net_off;
+            let st = &pipeline(&facts, &rd, false, UiLang::Pt).stages[1];
+            assert_eq!(st.node, Node::Stepped);
+            assert_eq!(st.value.as_deref(), Some("Redesenhada"));
+            assert_eq!(st.detail.as_deref(), Some("usando Restaurada"));
+            assert_eq!(st.why.as_deref(), Some(pt_why));
+        }
+
+        // Check all new UI strings differ from English in Pt/Zh/Ja (no untranslated leaks).
+        for msg in [Msg::Active, Msg::RotatedVideo, Msg::UnsupportedFormat] {
+            let en = msg.text(UiLang::En);
+            for lang in [UiLang::Pt, UiLang::Zh, UiLang::Ja] {
+                assert_ne!(msg.text(lang), en, "{msg:?} leaked English into {lang:?}");
+            }
+        }
+        let en_using = Msg::UsingMode.fill(UiLang::En, Msg::Basic.text(UiLang::En));
+        for lang in [UiLang::Pt, UiLang::Zh, UiLang::Ja] {
+            assert_ne!(
+                Msg::UsingMode.fill(lang, Msg::Basic.text(lang)),
+                en_using,
+                "UsingMode leaked English into {lang:?}"
+            );
+        }
     }
 }

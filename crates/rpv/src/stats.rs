@@ -134,6 +134,50 @@ pub fn interp_off(
     }
 }
 
+/// The picture mode chosen in settings (matching the Image ladder in `Settings::active`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ImageMode {
+    #[default]
+    Original,
+    Basic,
+    Debanded,
+    Restored,
+    Redrawn,
+}
+
+impl ImageMode {
+    /// Derives the active picture mode from `image_quality` and its option flags.
+    pub fn from_options(enabled: bool, opts: &crate::image_quality::Options) -> Self {
+        if !enabled {
+            Self::Original
+        } else if opts.neural != crate::neural::NeuralKey::Off {
+            Self::Redrawn
+        } else if opts.clean
+            || opts.dering
+            || opts.denoise
+            || opts.grain_guard
+            || opts.grain
+            || opts.chroma_guided
+        {
+            Self::Restored
+        } else if opts.deband {
+            Self::Debanded
+        } else {
+            Self::Basic
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Original => "original",
+            Self::Basic => "basic",
+            Self::Debanded => "debanded",
+            Self::Restored => "restored",
+            Self::Redrawn => "redrawn",
+        }
+    }
+}
+
 /// The snapshot the overlay draws, filled each refresh by the player and its GPU side.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Stats {
@@ -153,6 +197,14 @@ pub struct Stats {
     /// Refreshes that showed no new picture since the file opened.
     pub missed: u64,
     pub quality_off: Option<QualityOff>,
+    /// Picture mode selected in settings, independent of runtime fallbacks.
+    pub image_mode: ImageMode,
+    /// True while the linear-float image graph is built and drawing the current frames.
+    pub image_active: bool,
+    /// True while shader restoration stages (`restored_buffer`) are active in the graph.
+    pub image_restore_active: bool,
+    /// True when the current video frame bypassed the quality graph because of non-zero rotation.
+    pub image_rotated: bool,
     /// The network chosen and the source extent it runs at, its plan ready or not.
     pub net: Option<(Net, [u32; 2])>,
     /// Why no network runs (or not yet); none while `net` runs.
@@ -234,12 +286,16 @@ impl Stats {
     /// The snapshot without its counters, on one line: the log says it when it changes.
     pub fn state(&self) -> String {
         format!(
-            "interp {}->{}{} off={:?} preparing={} | image off={:?} | net {:?} off={:?} skipped={:?} ms={:?}",
+            "interp {}->{}{} off={:?} preparing={} | image mode={} active={} restore={} rotated={} off={:?} | net {:?} off={:?} skipped={:?} ms={:?}",
             self.interp_setting.name(),
             self.interp.name(),
             if self.rife2x { " (rife2x)" } else { "" },
             self.interp_off,
             self.interp_preparing,
+            self.image_mode.name(),
+            self.image_active,
+            self.image_restore_active,
+            self.image_rotated,
             self.quality_off,
             self.net,
             self.net_off,
@@ -332,5 +388,76 @@ mod tests {
         // A new file starts over.
         s.reset();
         assert_eq!(s, Stats::default());
+    }
+
+    #[test]
+    fn image_mode_tracks_presets_and_partial_shader_combinations() {
+        use crate::{image_quality::Options, neural::NeuralKey};
+        let off = Options::default();
+        assert_eq!(ImageMode::from_options(false, &off), ImageMode::Original);
+        assert_eq!(ImageMode::from_options(true, &off), ImageMode::Basic);
+
+        let debanded = Options {
+            deband: true,
+            ..Options::default()
+        };
+        assert_eq!(
+            ImageMode::from_options(true, &debanded),
+            ImageMode::Debanded
+        );
+
+        let restored = Options {
+            deband: true,
+            clean: true,
+            dering: true,
+            grain_guard: true,
+            grain: true,
+            chroma_guided: true,
+            ..Options::default()
+        };
+        assert_eq!(
+            ImageMode::from_options(true, &restored),
+            ImageMode::Restored
+        );
+
+        for partial in [
+            Options {
+                clean: true,
+                ..Options::default()
+            },
+            Options {
+                dering: true,
+                ..Options::default()
+            },
+            Options {
+                denoise: true,
+                ..Options::default()
+            },
+            Options {
+                grain_guard: true,
+                ..Options::default()
+            },
+            Options {
+                grain: true,
+                ..Options::default()
+            },
+            Options {
+                chroma_guided: true,
+                ..Options::default()
+            },
+        ] {
+            assert_eq!(ImageMode::from_options(true, &partial), ImageMode::Restored);
+        }
+
+        let redrawn = Options {
+            neural: NeuralKey::Auto,
+            ..restored
+        };
+        assert_eq!(ImageMode::from_options(true, &redrawn), ImageMode::Redrawn);
+        assert_eq!(
+            ImageMode::from_options(false, &redrawn),
+            ImageMode::Original
+        );
+        assert_eq!(ImageMode::Redrawn.name(), "redrawn");
     }
 }

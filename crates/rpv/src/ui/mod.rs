@@ -270,6 +270,9 @@ impl Screen {
                 stats.interp_setting = crate::interp::Mode::Camera;
                 stats.interp = crate::interp::Mode::Camera;
                 stats.invented_per_s = 7;
+                stats.image_mode = crate::stats::ImageMode::Redrawn;
+                stats.image_active = true;
+                stats.image_restore_active = true;
                 stats.net = Some((crate::neural::Net::Restore1xAnime, [1920, 1080]));
                 stats.net_ms = Some(3.7);
                 stats.net_ms_recent = [3.7, 3.7, 3.8, 3.6, 3.7].into();

@@ -131,6 +131,12 @@ fn main() {
             &format!("production-pass-{mode}"),
         );
     }
+    println!("cargo:rerun-if-changed=src/deblock.wgsl");
+    let deblock = shader_source::with_deblock(&production);
+    compile(
+        &shader_source::specialized(&deblock, 20, 1).replace("FORMAT", "rgba32float"),
+        "production-pass-20",
+    );
     println!("cargo:rerun-if-changed=src/denoise.wgsl");
     let denoise = shader_source::with_denoise(&production);
     for mode in [11, 12, 17] {

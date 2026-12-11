@@ -21,6 +21,8 @@ use std::{
 mod captures;
 #[path = "restore/contour.rs"]
 mod contour;
+#[path = "restore/deblock.rs"]
+mod deblock;
 #[path = "restore/denoise.rs"]
 mod denoise;
 #[path = "restore/edge.rs"]
@@ -567,6 +569,7 @@ fn settings(extent: [u32; 2], depth: u8, on: bool) -> Settings {
             enabled: on,
             ..Default::default()
         },
+        deblock: false,
         clean: false,
         dering: false,
         denoise: false,
@@ -707,7 +710,11 @@ fn run_floored(
         .restored_buffer()
         .filter(|_| {
             s.source.visible == s.output
-                && (s.deband.enabled || s.dering || s.denoise || (s.clean && strength > 0.0))
+                && (s.deband.enabled
+                    || s.deblock
+                    || s.dering
+                    || s.denoise
+                    || (s.clean && strength > 0.0))
         })
         .map(|(_, size)| Buffer::new(ctx.clone(), size));
     assert_eq!(p.settings(), &s);
@@ -838,6 +845,7 @@ fn cleanup_matches_cpu_before_deband_and_zero_strength_is_byte_exact() {
                         assert_eq!(output, retained);
                         let packed = packed.unwrap();
                         let max = f64::from((1_u32 << depth) - 1);
+                        let mut deband_luma = planes[0].clone();
                         for (c, plane) in planes.iter().enumerate() {
                             let [w, h] = if c == 0 {
                                 extent
@@ -854,6 +862,9 @@ fn cleanup_matches_cpu_before_deband_and_zero_strength_is_byte_exact() {
                                     *value = ((*value / max * 65535.0).round() / 65535.0 * max)
                                         .clamp(plane[i] - limit, plane[i] + limit);
                                 }
+                                if c == 0 {
+                                    deband_luma = reference.clone();
+                                }
                                 reference = if c == 0 {
                                     restore::deband_guarded(
                                         &reference,
@@ -865,10 +876,13 @@ fn cleanup_matches_cpu_before_deband_and_zero_strength_is_byte_exact() {
                                         &[0.0; 8],
                                     )
                                 } else {
-                                    restore::deband_guarded_chroma(
+                                    restore::deband_guarded_chroma_guided(
                                         &reference,
                                         w,
                                         h,
+                                        &deband_luma,
+                                        extent[0],
+                                        extent[1],
                                         depth,
                                         seed,
                                         Deband::for_transfer(s.color.transfer),
@@ -955,10 +969,13 @@ fn shader_matches_cpu_in_native_code_units_for_cpu_gpu_and_retained_frames() {
                                 &[0.0; 8],
                             )
                         } else {
-                            restore::deband_guarded_chroma(
+                            restore::deband_guarded_chroma_guided(
                                 plane,
                                 w,
                                 h,
+                                &planes[0],
+                                extent[0],
+                                extent[1],
                                 depth,
                                 seed,
                                 Deband::for_transfer(transfer),
