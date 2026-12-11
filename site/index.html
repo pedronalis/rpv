@@ -225,7 +225,7 @@
       object-fit: contain;
       display: block;
       transition: transform 160ms ease;
-      transform-origin: 50% 28%;
+      transform-origin: 29.8% 37.5%;
     }
     .compare.zoomed .layer img {
       transform: scale(2.4);
@@ -533,12 +533,17 @@ sha256sum -c --ignore-missing SHA256SUMS.txt</pre>
 
   <script>
     const SCENES = {
-      "480p": { before: "assets/480p-orig.webp", after: "assets/480p-rpv.webp" },
-      "720p": { before: "assets/720p-orig.webp", after: "assets/720p-rpv.webp" }
+      "480p": { before: "assets/480p-orig.webp", after: "assets/480p-rpv.webp", origin: "29.8% 37.5%" },
+      "720p": { before: "assets/720p-orig.webp", after: "assets/720p-rpv.webp", origin: "52.6% 25.3%" }
     };
     const compare = document.getElementById("compare");
     const imgBefore = document.getElementById("img-before");
     const imgAfter = document.getElementById("img-after");
+    function applyOrigin(origin) {
+      imgBefore.style.transformOrigin = origin;
+      imgAfter.style.transformOrigin = origin;
+    }
+    applyOrigin(SCENES["480p"].origin);
     let pct = 50;
     let dragging = false;
 
@@ -582,6 +587,7 @@ sha256sum -c --ignore-missing SHA256SUMS.txt</pre>
         const s = SCENES[btn.dataset.scene];
         imgBefore.src = s.before;
         imgAfter.src = s.after;
+        applyOrigin(s.origin);
         document.querySelectorAll("button[data-scene]").forEach(b => b.setAttribute("aria-pressed", String(b === btn)));
       });
     });
