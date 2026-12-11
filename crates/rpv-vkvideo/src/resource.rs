@@ -193,6 +193,10 @@ impl Buffer {
         }
         Ok(())
     }
+    pub fn as_slice(&self) -> Option<&[u8]> {
+        (!self.mapped.is_null())
+            .then(|| unsafe { std::slice::from_raw_parts(self.mapped as *const u8, self.size as usize) })
+    }
     pub fn read(&self) -> Result<Vec<u8>> {
         if !self.mapped.is_null() {
             return Ok(unsafe {

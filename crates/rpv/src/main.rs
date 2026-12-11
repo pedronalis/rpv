@@ -3305,14 +3305,14 @@ impl App {
             let source = media.current.as_ref().expect("checked above");
             {
                 let interp_start = Instant::now();
-                let (between, canvas_synth, kind) = if !gpu.image_quality_enabled() || !normal_speed
-                {
+                let interp_ctx = gpu.video_context().cloned();
+                let interp_period = gpu.refresh_period_ns();
+                let interp_active = gpu.image_quality_enabled();
+                let (between, canvas_synth, kind) = if !interp_active || !normal_speed {
                     // Off for this device or non-1.0x speed: nothing invents in-between pictures.
-                    self.interp.hold(gpu.video_context(), media);
+                    self.interp.hold_before_draw(interp_ctx.as_ref(), media);
                     (None, None, rpv::interp::Kind::HoldOff)
                 } else {
-                    let ctx = gpu.video_context().cloned();
-                    let period = gpu.refresh_period_ns();
                     if rpv::neural::RIFE2X_RUNNER {
                         let metadata = source
                             .metadata()
@@ -3335,9 +3335,14 @@ impl App {
                     let (picture, slice) = gpu.picture_cost_ns();
                     self.interp.set_picture_cost(picture, slice);
                     let invented = gpu.paired_source();
-                    let picked =
-                        self.interp
-                            .frame(ctx.as_ref(), media, shown_at, period, held, invented);
+                    let picked = self.interp.poll_and_pick(
+                        interp_ctx.as_ref(),
+                        media,
+                        shown_at,
+                        interp_period,
+                        held,
+                        invented,
+                    );
                     gpu.paired_start(media.current.iter().chain(media.upcoming()), |f| {
                         self.interp.device_frame(f)
                     });
@@ -4027,6 +4032,10 @@ impl App {
                 });
                 let failed = self.interp.unavailable.is_some();
                 gpu.paired_submit(self.interp.motion_mut(), failed);
+                if interp_active {
+                    self.interp
+                        .pump_after_draw(interp_ctx.as_ref(), media, interp_period);
+                }
                 result
             }
         } else if let Some(home) = &self.home {

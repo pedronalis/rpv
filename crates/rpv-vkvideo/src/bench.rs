@@ -1,7 +1,7 @@
 //! Self-contained per-pass GPU + wall-clock benchmark and quality gate for motion/interpolation.
 
 use crate::{
-    BenchTimings, CanvasTarget, DeviceContext, Motion, PairVerdict,
+    AnalysisDetail, BenchTimings, CanvasTarget, DeviceContext, Motion, PairVerdict,
     resource::{Buffer, CommandPool, memory_type},
     vk_error,
 };
@@ -871,8 +871,17 @@ fn compute_budgets(passes: &BTreeMap<String, PassMetric>, is_4k_src: bool) -> Ve
             }
         })
     };
-    let analysis_ms = passes
-        .get("analysis_total")
+    let steady_ms = passes
+        .get("analysis_steady")
+        .or_else(|| passes.get("analysis_total"))
+        .map_or(0.0, |m| m.wall_ms.p50.max(m.gpu_ms.p50));
+    let camera_ms = passes
+        .get("analysis_camera_only")
+        .or_else(|| passes.get("analysis_total"))
+        .map_or(0.0, |m| m.wall_ms.p50.max(m.gpu_ms.p50));
+    let all_ms = passes
+        .get("analysis_all")
+        .or_else(|| passes.get("analysis_total"))
         .map_or(0.0, |m| m.wall_ms.p50.max(m.gpu_ms.p50));
     let blend_ms = if is_4k_src {
         0.0
@@ -902,9 +911,9 @@ fn compute_budgets(passes: &BTreeMap<String, PassMetric>, is_4k_src: bool) -> Ve
     };
 
     vec![
-        mk("steady", analysis_ms, analysis_ms, canvas_cam),
-        mk("camera", analysis_ms, analysis_ms + blend_ms, canvas_cam),
-        mk("all", analysis_ms, analysis_ms, canvas_all),
+        mk("steady", steady_ms, steady_ms, canvas_cam),
+        mk("camera", camera_ms, camera_ms + blend_ms, canvas_cam),
+        mk("all", all_ms, all_ms, canvas_all),
     ]
 }
 
@@ -1071,8 +1080,46 @@ pub fn run_benchmark(cfg: &BenchConfig) -> Result<BenchReport> {
             let (all_wall, _) = rig.run_canvas(&mut motion, &pair, a, b, true, false)?;
             let tc_all = motion.take_bench_timings()?;
 
+            let ts0 = Instant::now();
+            let _pair_steady = motion.analyze_with_detail(a, b, AnalysisDetail::SteadyOnly)?;
+            let steady_wall = ts0.elapsed().as_secs_f64() * 1000.0;
+            let ts_steady = motion.take_bench_timings()?;
+
+            let tcam0 = Instant::now();
+            let _pair_cam = motion.analyze_with_detail(a, b, AnalysisDetail::CameraOnly)?;
+            let cam_analysis_wall = tcam0.elapsed().as_secs_f64() * 1000.0;
+            let tcam = motion.take_bench_timings()?;
+
+            let tall0 = Instant::now();
+            let _pair_all = motion.analyze_with_detail(a, b, AnalysisDetail::AllMode)?;
+            let all_analysis_wall = tall0.elapsed().as_secs_f64() * 1000.0;
+            let tall = motion.take_bench_timings()?;
+
             if iter >= warmup {
                 record_analysis_passes(&mut samples, &ta, wall_analysis, is_native);
+                let gpu_sum = |t: &BenchTimings| {
+                    t.luma_ms
+                        + t.est_down_ms
+                        + t.est_global_ms
+                        + t.est_pick_ms
+                        + t.est_settle_ms
+                        + t.est_search_ms
+                        + t.nvof_ms
+                        + t.pair_ms
+                        + t.stats_read_cpu_ms
+                        + t.classify_ms
+                        + t.warp_seed_ms
+                        + t.warp_rows_ms
+                        + t.warp_cols_ms
+                };
+                push_pass(&mut samples, "analysis_steady", gpu_sum(&ts_steady), steady_wall);
+                push_pass(
+                    &mut samples,
+                    "analysis_camera_only",
+                    gpu_sum(&tcam),
+                    cam_analysis_wall,
+                );
+                push_pass(&mut samples, "analysis_all", gpu_sum(&tall), all_analysis_wall);
                 if let Some(bw) = blend_wall {
                     push_pass(&mut samples, "blend_align", tb.blend_align_ms, tb.blend_align_ms);
                     push_pass(&mut samples, "blend_mean", tb.blend_mean_ms, tb.blend_mean_ms);

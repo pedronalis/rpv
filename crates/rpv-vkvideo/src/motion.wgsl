@@ -12,6 +12,7 @@ struct Params {
  local: u32,                 // 1: interpolate all motion; 0: only camera motion, hold the rest
  count: u32,                 // blend: neighbours (at most 4)
  hold_above: f32,            // synth: hold the pair whose camera-compensated difference exceeds this (8-bit levels; 0 off)
+ flags: u32,                 // classify bit 0: skip match_bits; bit 1: skip hold_cell
  nb: array<vec4<f32>, 4>,    // blend: per neighbour offset x, y (source pixels) and base weight;
                              // synth: nb[0].xy, the camera correction at a (where a held pair shows a)
 }
@@ -24,7 +25,7 @@ var<immediate> pc: Params;
 @group(0) @binding(5) var fwd: texture_2d<i32>;
 @group(0) @binding(6) var bwd: texture_2d<i32>;
 @group(0) @binding(8) var<storage, read_write> stats: array<atomic<u32>>;
-@group(0) @binding(9) var<storage, read_write> out: array<u32>;
+@group(0) @binding(9) var<storage, read_write> out: array<atomic<u32>>;
 // One word per flow vector: bit 0 where frame a has texture, the only places whose flow is evidence.
 @group(0) @binding(10) var<storage, read_write> evidence: array<atomic<u32>>;
 
@@ -83,14 +84,18 @@ fn luma(@builtin(global_invocation_id) id: vec3<u32>) {
 
 // stats: [0] consistent textured points, [1] histogram samples, [2] textured points,
 // [3] sum of |a-b| in 1/1020, [4] largest 8x8 block mean |a-b| in 1/1020, [5] points,
-// [8..] flow histograms of consistent textured points: x then y, BINS bins of 1/8 flow pixel.
+// [6] estimator camera S10.5 word, [7] near_x count (native), [8] near_y count (native), [9] spare,
+// [10..] flow histograms of consistent textured points: x then y, BINS bins of 1/8 flow pixel.
 // Flat areas carry no motion evidence (the accelerator reports zero there), so they do not vote.
 const BINS: u32 = 2048u;
+const STATS_HDR: u32 = 10u;
 const TEXTURE: f32 = 0.012; // ~3/255 between neighbours
 var<workgroup> block: atomic<u32>;
 var<workgroup> agree: atomic<u32>;
 var<workgroup> textured: atomic<u32>;
 var<workgroup> counted: atomic<u32>;
+var<workgroup> near_x_wg: atomic<u32>;
+var<workgroup> near_y_wg: atomic<u32>;
 fn bin(v: f32) -> u32 { return u32(clamp(round(v * 8.0) + f32(BINS / 2u), 0.0, f32(BINS - 1u))); }
 fn luma_at(c: vec2<i32>) -> f32 {
  return textureLoad(a_y, clamp(c, vec2<i32>(0), vec2<i32>(i32(pc.w) - 1, i32(pc.h) - 1)), 0).x;
@@ -106,8 +111,19 @@ fn block_mean(c: vec2<i32>, size: i32) -> f32 {
 fn pair(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) li: u32) {
  if (li == 0u) {
   atomicStore(&block, 0u); atomicStore(&agree, 0u); atomicStore(&textured, 0u); atomicStore(&counted, 0u);
+  atomicStore(&near_x_wg, 0u); atomicStore(&near_y_wg, 0u);
  }
  workgroupBarrier();
+ let native = pc.local != 0u;
+ var gx_bin = 0.0;
+ var gy_bin = 0.0;
+ if (native) {
+  let cam_w = atomicLoad(&stats[6]);
+  let cx = i32(cam_w << 16u) >> 16;
+  let cy = i32(cam_w) >> 16;
+  gx_bin = round(f32(cx) / 4.0);
+  gy_bin = round(f32(cy) / 4.0);
+ }
  let size = vec2<u32>(flow_size());
  if (id.x < size.x && id.y < size.y) {
   let p = (vec2<f32>(id.xy) + 0.5) * f32(pc.grid);
@@ -125,9 +141,13 @@ fn pair(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_
    let b = raw_flow(1u, p + f);
    if (length(f + b) <= THRESHOLD) {
     atomicAdd(&agree, 1u);
-    atomicAdd(&stats[8u + bin(f.x)], 1u);
-    atomicAdd(&stats[8u + BINS + bin(f.y)], 1u);
-    atomicAdd(&stats[1], 1u);
+    if (native) {
+     if (abs(round(f.x * 8.0) - gx_bin) <= 8.0) { atomicAdd(&near_x_wg, 1u); }
+     if (abs(round(f.y * 8.0) - gy_bin) <= 8.0) { atomicAdd(&near_y_wg, 1u); }
+    } else {
+     atomicAdd(&stats[STATS_HDR + bin(f.x)], 1u);
+     atomicAdd(&stats[STATS_HDR + BINS + bin(f.y)], 1u);
+    }
    }
   }
   let d = u32(round(abs(luma_at(s) - textureLoad(b_y, s, 0).x) * 1020.0));
@@ -137,11 +157,17 @@ fn pair(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_
  if (li == 0u) {
   let n = max(atomicLoad(&counted), 1u);
   let sum = atomicLoad(&block);
+  let ag = atomicLoad(&agree);
   atomicMax(&stats[4], sum / n);
   atomicAdd(&stats[3], sum);
-  atomicAdd(&stats[0], atomicLoad(&agree));
+  atomicAdd(&stats[0], ag);
+  atomicAdd(&stats[1], ag);
   atomicAdd(&stats[2], atomicLoad(&textured));
   atomicAdd(&stats[5], n);
+  if (native) {
+   atomicAdd(&stats[7], atomicLoad(&near_x_wg));
+   atomicAdd(&stats[8], atomicLoad(&near_y_wg));
+  }
  }
 }
 
@@ -177,9 +203,9 @@ fn pair_diff(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invoca
  workgroupBarrier();
  if (li < 16u) {
   let ha = atomicLoad(&hist_a[li]);
-  if (ha > 0u) { atomicAdd(&stats[8u + li], ha); }
+  if (ha > 0u) { atomicAdd(&stats[STATS_HDR + li], ha); }
   let hb = atomicLoad(&hist_b[li]);
-  if (hb > 0u) { atomicAdd(&stats[24u + li], hb); }
+  if (hb > 0u) { atomicAdd(&stats[STATS_HDR + 16u + li], hb); }
  }
  if (li == 0u) {
   let n = max(atomicLoad(&counted), 1u);
@@ -412,8 +438,8 @@ fn match_bits(cell: vec2<u32>) -> u32 {
 fn classify(@builtin(global_invocation_id) id: vec3<u32>) {
  let size = vec2<u32>(flow_size());
  if (id.x >= size.x || id.y >= size.y) { return; }
- if (camera_moves()) { warp[id.y * size.x + id.x] = match_bits(id.xy); }
- hold_cell(id.xy);
+ if ((pc.flags & 1u) == 0u && camera_moves()) { warp[id.y * size.x + id.x] = match_bits(id.xy); }
+ if ((pc.flags & 2u) == 0u) { hold_cell(id.xy); }
  if (all(id.xy == vec2<u32>(0u))) {
   atomicStore(&hold[3], select(0u, 1u, camera_moves()));
   let n = atomicLoad(&hold[5]);
@@ -627,7 +653,7 @@ fn synth(@builtin(global_invocation_id) id: vec3<u32>) {
   else { packed = u32(clamp(round(v * 65535.0 / 64.0), 0.0, 1023.0)) << 6u; }
   word |= packed << (i * 8u);
  }
- out[id.x + id.y * 16384u] = word;
+ atomicStore(&out[id.x + id.y * 16384u], word);
 }
 
 // Blend: the centre picture (bindings 0, 1) mixed with up to four neighbours, each shifted by one
@@ -835,7 +861,7 @@ fn blend(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation
   else { packed = u32(clamp(round(v * 65535.0 / 64.0), 0.0, 1023.0)) << 6u; }
   word |= packed << (i * 8u);
  }
- out[id.x + id.y * 16384u] = word;
+ atomicStore(&out[id.x + id.y * 16384u], word);
 }
 
 fn source_delta(frame: u32, p: vec2<f32>) -> vec3<f32> {
@@ -1047,9 +1073,11 @@ fn est_down(@builtin(global_invocation_id) id: vec3<u32>) {
  let dst = vec2<u32>(u32(pc.nb[0].z), u32(pc.nb[0].w));
  if (id.x >= dst.x || id.y >= dst.y) { return; }
  let off = u32(pc.nb[1].x);
+ let mask = u32(pc.nb[1].z);
  let p = vec2<i32>(id.xy) * 2;
  let at = u32(pc.nb[1].y) + id.y * dst.x + id.x;
  for (var img = 0u; img < 2u; img++) {
+  if ((mask & (1u << img)) == 0u) { continue; }
   let s = est_at(img, pc.count, p, src, off) + est_at(img, pc.count, p + vec2<i32>(1, 0), src, off)
    + est_at(img, pc.count, p + vec2<i32>(0, 1), src, off) + est_at(img, pc.count, p + vec2<i32>(1, 1), src, off);
   if (img == 0u) { sa[at] = s * 0.25; } else { sb[at] = s * 0.25; }
@@ -1075,6 +1103,30 @@ fn est_sad(s: u32, origin: vec2<i32>, v: vec2<i32>) -> f32 {
   }
  }
  return select(1e9, sum * 64.0 / n, n >= 16.0);
+}
+fn est_sad_pair(origin: vec2<i32>, v: vec2<i32>) -> vec2<f32> {
+ let size = vec2<i32>(i32(pc.nb[0].x), i32(pc.nb[0].y));
+ var sum_m = 0.0;
+ var n_m = 0.0;
+ var sum_s = 0.0;
+ var n_s = 0.0;
+ for (var j = -2; j < 6; j++) {
+  for (var i = -2; i < 6; i++) {
+   let p = origin + vec2<i32>(i, j);
+   if (est_inside(p, size)) {
+    let va = est_at(0u, 0u, p, size, 0u);
+    sum_s += abs(va - est_at(1u, 0u, p, size, 0u));
+    n_s += 1.0;
+    if (est_inside(p + v, size)) {
+     sum_m += abs(va - est_at(1u, 0u, p + v, size, 0u));
+     n_m += 1.0;
+    }
+   }
+  }
+ }
+ let moved = select(1e9, sum_m * 64.0 / n_m, n_m >= 16.0);
+ let stays = select(1e9, sum_s * 64.0 / n_s, n_s >= 16.0);
+ return vec2<f32>(moved, stays);
 }
 fn est_inside(p: vec2<i32>, size: vec2<i32>) -> bool {
  return all(p >= vec2<i32>(0)) && all(p < size);
@@ -1109,7 +1161,7 @@ fn est_search(@builtin(global_invocation_id) id: vec3<u32>) {
  let origin = vec2<i32>(id.xy) * 4;
  let radius = i32(pc.nb[3].x);
  // The camera (`est_pick`), in this level's pixels.
- let camera = vec2<f32>(est_unpack(out[u32(pc.nb[3].y)])) / 32.0 / f32(1u << pc.count);
+ let camera = vec2<f32>(est_unpack(atomicLoad(&out[u32(pc.nb[3].y)]))) / 32.0 / f32(1u << pc.count);
  var best = vec2<i32>(round(camera));
  var pred = camera;
  var lowest = 0.0;
@@ -1162,7 +1214,7 @@ fn est_search(@builtin(global_invocation_id) id: vec3<u32>) {
   let still = est_sad(s, origin, vec2<i32>(0)) < EST_STILL;
   let v = select(camera, vec2<f32>(0.0), still);
   let at = u32(pc.nb[1].z) + id.y * grid.x + id.x;
-  out[at] = est_pack(vec2<i32>(round(v * 32.0)));
+  atomicStore(&out[at], est_pack(vec2<i32>(round(v * 32.0))));
   return;
  }
  // A parabola through the costs either side places the vector to a fraction; where the picture
@@ -1182,25 +1234,33 @@ fn est_search(@builtin(global_invocation_id) id: vec3<u32>) {
  let fallback = select(f + fit, select(pred, camera, near_camera), near_camera | near_parent);
  f = select(f + fit, fallback, flat);
  let at = u32(pc.nb[1].z) + id.y * grid.x + id.x;
- out[at] = est_pack(vec2<i32>(round(f * 32.0)));
+ atomicStore(&out[at], est_pack(vec2<i32>(round(f * 32.0))));
 }
 // Below this curvature (SAD of the 8x8 window, luma 0..1) an axis carries no position.
 const EST_FLAT: f32 = 0.5;
 fn est_parent(q: vec2<i32>, pgrid: vec2<i32>, poff: u32) -> vec2<f32> {
  let c = clamp(q, vec2<i32>(0), pgrid - 1);
- return vec2<f32>(est_unpack(out[poff + u32(c.y) * u32(pgrid.x) + u32(c.x)])) / 16.0;
+ return vec2<f32>(est_unpack(atomicLoad(&out[poff + u32(c.y) * u32(pgrid.x) + u32(c.x)]))) / 16.0;
 }
 
-// The camera by the whole picture, as a viewer judges it: the mean difference of the central half
-// against the other picture moved by each candidate, the candidates a square of side 2r+1 around
-// the current camera (nb[0] level w, h; nb[1].x the level's pyramid offset, .y the camera word,
-// .z where the means go; nb[2].x r, .y the sampling step, .z 1 around no motion; count, the
-// level). One workgroup per candidate. Grain cancels over the half picture where it decides an
-// 8x8 block.
-var<workgroup> global_sums: array<f32, 256>;
+@compute @workgroup_size(8, 8)
+fn est_upsample_l2(@builtin(global_invocation_id) id: vec3<u32>) {
+ let grid0 = vec2<u32>(u32(pc.nb[2].x), u32(pc.nb[2].y));
+ if (id.x >= grid0.x || id.y >= grid0.y) { return; }
+ let grid2 = vec2<u32>(u32(pc.nb[2].z), u32(pc.nb[2].w));
+ let q = clamp(id.xy / 4u, vec2<u32>(0u), grid2 - 1u);
+ let v2 = est_unpack(atomicLoad(&out[u32(pc.nb[1].y) + q.y * grid2.x + q.x]));
+ let v0 = clamp(v2 * 4, vec2<i32>(-32767), vec2<i32>(32767));
+ atomicStore(&out[u32(pc.nb[1].z) + id.y * grid0.x + id.x], est_pack(v0));
+}
+
+// The camera by the whole picture, as a viewer judges it: spatial 16x16 tiles × 16-candidate chunks
+// accumulate into fixed-point u32 sums in `out[sums..]`.
+var<workgroup> global_tile_b: array<f32, 1296>;
+var<workgroup> global_sums4: array<vec4<f32>, 256>;
 fn est_centre(level: u32) -> vec2<i32> {
  if (pc.nb[2].z > 0.5) { return vec2<i32>(0); } // the first search starts from no motion
- return vec2<i32>(round(vec2<f32>(est_unpack(out[u32(pc.nb[1].y)])) / 32.0 / f32(1u << level)));
+ return vec2<i32>(round(vec2<f32>(est_unpack(atomicLoad(&out[u32(pc.nb[1].y)]))) / 32.0 / f32(1u << level)));
 }
 // On the finest level a difference counts up to this (luma 0..1, ~38/255): what does not follow
 // the camera (a title fixed on screen, a character walking) weighs the same at every candidate
@@ -1212,28 +1272,65 @@ const EST_CLIP: f32 = 0.15;
 fn est_global(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
  let r = i32(pc.nb[2].x);
  let side = 2 * r + 1;
- // The group after the square measures no motion, for `est_pick`'s still test.
- let still = i32(wg.x) == side * side;
- let v = select(est_centre(pc.count) + vec2<i32>(i32(wg.x) % side - r, i32(wg.x) / side - r), vec2<i32>(0), still);
+ let has_still = pc.nb[2].z > 0.5;
+ let num_cands = u32(side * side) + select(0u, 1u, has_still);
  let size = vec2<i32>(i32(pc.nb[0].x), i32(pc.nb[0].y));
  let off = u32(pc.nb[1].x);
  let step = i32(pc.nb[2].y);
  let lo = size / 4;
  let cols = max(size.x / 2 / step, 1);
- let n = u32(cols * max(size.y / 2 / step, 1));
+ let rows = max(size.y / 2 / step, 1);
  let clip = select(1.0, EST_CLIP, pc.count == 0u);
- var sum = 0.0;
- for (var i = li; i < n; i += 256u) {
-  let p = lo + vec2<i32>(i32(i) % cols, i32(i) / cols) * step;
-  sum += min(abs(est_at(0u, pc.count, p, size, off) - est_at(1u, pc.count, p + v, size, off)), clip);
+ let centre = est_centre(pc.count);
+
+ let lx = li % 16u;
+ let ly = li / 16u;
+ let gx = i32(wg.x * 16u + lx);
+ let gy = i32(wg.y * 16u + ly);
+ let in_bounds = gx < cols && gy < rows;
+ let p = lo + vec2<i32>(gx, gy) * step;
+ let a_val = select(0.0, est_at(0u, pc.count, p, size, off), in_bounds);
+
+ let b_origin = lo + vec2<i32>(i32(wg.x) * 16, i32(wg.y) * 16) * step + centre - r;
+ let bw = 15 * step + 2 * r + 1;
+ let b_total = u32(bw * bw);
+ for (var idx = li; idx < b_total; idx += 256u) {
+  let bx = i32(idx) % bw;
+  let by = i32(idx) / bw;
+  global_tile_b[idx] = est_at(1u, pc.count, b_origin + vec2<i32>(bx, by), size, off);
  }
- global_sums[li] = sum;
  workgroupBarrier();
- for (var k = 128u; k > 0u; k >>= 1u) {
-  if (li < k) { global_sums[li] += global_sums[li + k]; }
+
+ let chunk_base = wg.z * 16u;
+ var acc = array<f32, 16>();
+ for (var c = 0u; c < 16u; c++) {
+  let cand = chunk_base + c;
+  if (cand >= num_cands) { break; }
+  let is_still = cand == u32(side * side);
+  let ox = select(i32(cand) % side - r, 0, is_still);
+  let oy = select(i32(cand) / side - r, 0, is_still);
+  let b_val = global_tile_b[(i32(ly) * step + oy + r) * bw + (i32(lx) * step + ox + r)];
+  acc[c] = select(0.0, min(abs(a_val - b_val), clip), in_bounds);
+ }
+
+ for (var g = 0u; g < 4u; g++) {
+  let base_c = chunk_base + g * 4u;
+  if (base_c >= num_cands) { break; }
+  global_sums4[li] = vec4<f32>(acc[g * 4u], acc[g * 4u + 1u], acc[g * 4u + 2u], acc[g * 4u + 3u]);
+  workgroupBarrier();
+  for (var k = 128u; k > 0u; k >>= 1u) {
+   if (li < k) { global_sums4[li] += global_sums4[li + k]; }
+   workgroupBarrier();
+  }
+  if (li < 4u) {
+   let cand = base_c + li;
+   if (cand < num_cands) {
+    let q = u32(round(global_sums4[0][li] * 4096.0));
+    if (q > 0u) { atomicAdd(&out[u32(pc.nb[1].z) + cand], q); }
+   }
+  }
   workgroupBarrier();
  }
- if (li == 0u) { out[u32(pc.nb[1].z) + wg.x] = bitcast<u32>(global_sums[0] / f32(n)); }
 }
 // The lowest of `est_global`'s means, placed to a fraction by a parabola on each axis, becomes the
 // camera (same push constants); the backward camera, the word after, is its opposite. One
@@ -1243,52 +1340,54 @@ fn est_pick() {
  let r = i32(pc.nb[2].x);
  let side = 2 * r + 1;
  let sums = u32(pc.nb[1].z);
+ let size = vec2<i32>(i32(pc.nb[0].x), i32(pc.nb[0].y));
+ let step = i32(pc.nb[2].y);
+ let n = f32(max(size.x / 2 / step, 1) * max(size.y / 2 / step, 1));
  var best = vec2<i32>(0);
- var lowest = bitcast<f32>(out[sums]);
+ var lowest = est_mean(sums, side, vec2<i32>(0, 0), n);
  for (var i = 1; i < side * side; i++) {
-  let m = bitcast<f32>(out[sums + u32(i)]);
-  if (m < lowest) { lowest = m; best = vec2<i32>(i % side, i / side); }
+  let q = vec2<i32>(i % side, i / side);
+  let m = est_mean(sums, side, q, n);
+  if (m < lowest) { lowest = m; best = q; }
  }
  var f = vec2<f32>(best - r);
  if (best.x > 0 && best.x < side - 1) {
-  f.x += est_fit(est_mean(sums, side, best - vec2<i32>(1, 0)), lowest, est_mean(sums, side, best + vec2<i32>(1, 0)));
+  f.x += est_fit(est_mean(sums, side, best - vec2<i32>(1, 0), n), lowest, est_mean(sums, side, best + vec2<i32>(1, 0), n));
  }
  if (best.y > 0 && best.y < side - 1) {
-  f.y += est_fit(est_mean(sums, side, best - vec2<i32>(0, 1)), lowest, est_mean(sums, side, best + vec2<i32>(0, 1)));
+  f.y += est_fit(est_mean(sums, side, best - vec2<i32>(0, 1), n), lowest, est_mean(sums, side, best + vec2<i32>(0, 1), n));
  }
  var camera = (vec2<f32>(est_centre(pc.count)) + f) * f32(1u << pc.count);
  // Drawings animated over a still camera leave a shallow best match elsewhere: on the first,
  // coarsest search (grain smoothed away there, so a real pan wins by far) a camera off standing
  // still must beat it by a clear margin.
  let moved = any(est_centre(pc.count) + best - r != vec2<i32>(0));
- if (pc.nb[2].z > 0.5 && moved && lowest > EST_STILL_GAIN * est_mean(sums, side, vec2<i32>(0, side))) {
+ if (pc.nb[2].z > 0.5 && moved && lowest > EST_STILL_GAIN * est_mean(sums, side, vec2<i32>(0, side), n)) {
   camera = vec2<f32>(0.0);
  }
  let word = vec2<i32>(round(camera * 32.0));
- out[u32(pc.nb[1].y)] = est_pack(word);
- out[u32(pc.nb[1].y) + 1u] = est_pack(-word);
+ atomicStore(&out[u32(pc.nb[1].y)], est_pack(word));
+ atomicStore(&out[u32(pc.nb[1].y) + 1u], est_pack(-word));
 }
 const EST_STILL_GAIN: f32 = 0.9;
-// After the camera search: drawings animated over a still camera can leave the whole picture a
-// shallow best match elsewhere (a still shot read as a 5 px pan, the whole picture swaying in the
-// light mode). Blocks vote, every third one each way at full size (nb[0] the level size, nb[1].x 0,
-// .y the camera word; nb[2].xy the block grid): those that clearly match better standing still
-// than moved by the camera, against those the other way round. Two to one for standing still
-// and there is no camera. One workgroup.
+// After the camera search: 64 parallel workgroups vote on standing still vs camera-moved.
 var<workgroup> settle_votes: array<atomic<u32>, 2>;
 @compute @workgroup_size(256)
-fn est_settle(@builtin(local_invocation_index) li: u32) {
+fn est_settle(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+ let at = u32(pc.nb[1].y);
+ let camera = vec2<i32>(round(vec2<f32>(est_unpack(atomicLoad(&out[at]))) / 32.0));
+ if (all(camera == vec2<i32>(0))) { return; }
  if (li < 2u) { atomicStore(&settle_votes[li], 0u); }
  workgroupBarrier();
- let at = u32(pc.nb[1].y);
- let camera = vec2<i32>(round(vec2<f32>(est_unpack(out[at])) / 32.0));
  let grid = vec2<u32>(u32(pc.nb[2].x) + 2u, u32(pc.nb[2].y) + 2u) / 3u;
  var follow = 0u;
  var still = 0u;
- for (var i = li; i < grid.x * grid.y; i += 256u) {
+ let total = grid.x * grid.y;
+ for (var i = wg.x * 256u + li; i < total; i += 64u * 256u) {
   let origin = vec2<i32>(vec2<u32>(i % grid.x, i / grid.x) * 12u);
-  let moved = est_sad(0u, origin, camera);
-  let stays = est_sad(0u, origin, vec2<i32>(0));
+  let pair_sad = est_sad_pair(origin, camera);
+  let moved = pair_sad.x;
+  let stays = pair_sad.y;
   let clear = max(min(moved, stays), EST_FLAT);
   // A block the camera moves off the picture has no say.
   let counts = max(moved, stays) < 1e8;
@@ -1298,12 +1397,30 @@ fn est_settle(@builtin(local_invocation_index) li: u32) {
  atomicAdd(&settle_votes[0], follow);
  atomicAdd(&settle_votes[1], still);
  workgroupBarrier();
- if (li == 0u && any(camera != vec2<i32>(0)) && atomicLoad(&settle_votes[1]) > 2u * atomicLoad(&settle_votes[0])) {
-  out[at] = 0u;
-  out[at + 1u] = 0u;
+ if (li == 0u) {
+  let sums = u32(pc.nb[1].z);
+  let f_wg = atomicLoad(&settle_votes[0]);
+  let s_wg = atomicLoad(&settle_votes[1]);
+  if (f_wg > 0u) { atomicAdd(&out[sums], f_wg); }
+  if (s_wg > 0u) { atomicAdd(&out[sums + 1u], s_wg); }
  }
 }
-fn est_mean(sums: u32, side: i32, q: vec2<i32>) -> f32 { return bitcast<f32>(out[sums + u32(q.y * side + q.x)]); }
+@compute @workgroup_size(1)
+fn est_settle_finish() {
+ let at = u32(pc.nb[1].y);
+ let camera = vec2<i32>(round(vec2<f32>(est_unpack(atomicLoad(&out[at]))) / 32.0));
+ if (all(camera == vec2<i32>(0))) { return; }
+ let sums = u32(pc.nb[1].z);
+ let follow = atomicLoad(&out[sums]);
+ let still = atomicLoad(&out[sums + 1u]);
+ if (still > 2u * follow) {
+  atomicStore(&out[at], 0u);
+  atomicStore(&out[at + 1u], 0u);
+ }
+}
+fn est_mean(sums: u32, side: i32, q: vec2<i32>, n: f32) -> f32 {
+ return f32(atomicLoad(&out[sums + u32(q.y * side + q.x)])) / (4096.0 * n);
+}
 fn est_fit(l: f32, c: f32, r: f32) -> f32 {
  return clamp(0.5 * (l - r) / max(l - 2.0 * c + r, 1e-6), -0.5, 0.5);
 }

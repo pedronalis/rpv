@@ -7,7 +7,9 @@ use crate::{
     motion_path::CameraPath,
     playback::{Frame, Playback, seconds},
 };
-use rpv_vkvideo::{DeviceContext, GpuFrame, Motion, Pair, PairStats, PairVerdict};
+use rpv_vkvideo::{
+    AnalysisDetail, DeviceContext, GpuFrame, Motion, Pair, PairStats, PairVerdict,
+};
 use std::{
     collections::VecDeque,
     path::PathBuf,
@@ -44,6 +46,18 @@ impl NextAhead<'_> {
             Self::Borrowed(f) => f.identity(),
             Self::OwnedGpu { raw, .. } => *raw,
         }
+    }
+}
+
+/// Refreshes to wait before starting the next background pair analysis.
+/// At `<= 85 Hz` (`interval_ns >= 12 ms`) or while filling the 4-picture lookahead window,
+/// submit on the next refresh (`1`) so 60 Hz playback never stalls at 30 pairs/s.
+/// Above ~100 Hz with lookahead full, keep ~12 ms pacing to avoid loading every refresh at once.
+fn lookahead_gap(pics_len: usize, interval_ns: u64) -> u64 {
+    if pics_len < 4 || interval_ns >= 12_000_000 {
+        1
+    } else {
+        12_000_000u64.div_ceil(interval_ns.max(1)).max(1)
     }
 }
 
@@ -430,6 +444,12 @@ impl Interp {
     /// Interpolation off, by choice or for want of the image graph: with the camera lock on, the
     /// analysis runs only to place the frame on screen ([`Self::lock_shift`]); nothing is built.
     pub fn hold(&mut self, ctx: Option<&Arc<DeviceContext>>, media: &Playback) {
+        self.hold_before_draw(ctx, media);
+        self.pump_after_draw(ctx, media, 16_666_667);
+    }
+    /// Pre-draw half of [`Self::hold`]: polls finished analysis and updates `lock_shift` without
+    /// submitting new background analysis before `draw_video_with_synth` + `present()`.
+    pub fn hold_before_draw(&mut self, ctx: Option<&Arc<DeviceContext>>, media: &Playback) {
         self.lock_shift = None;
         if !crate::motion_path::lock_on() || self.unavailable.is_some() {
             self.release();
@@ -438,7 +458,7 @@ impl Interp {
         let (Some(ctx), Some(shown)) = (ctx, media.current.as_ref()) else {
             return;
         };
-        if let Err(e) = self.pump(ctx, media) {
+        if let Err(e) = self.poll_only(ctx) {
             eprintln!("rpv: trava da câmera desligada: {e}");
             self.unavailable = Some(crate::stats::EngineReason::classify(&e.to_string()));
             self.lock_failed = true;
@@ -542,11 +562,26 @@ impl Interp {
         }
     }
 
-    /// The picture for the instant `t` (seconds) of the media, or `None` to show the player's own;
-    /// when [`chain_ahead`] is active without `rife2x`, in-between pictures return a [`CanvasSynth`]
-    /// so `Gpu` runs synthesis directly over pre-restored screen-sized images.
-    /// `interval_ns` is the time between refreshes; `held`: paused or starting.
+    /// Convenience wrapper that polls, picks, and immediately submits lookahead (used by tests).
+    /// The live player loop calls [`Self::poll_and_pick`] before drawing and
+    /// [`Self::pump_after_draw`] after `present()` so lookahead never blocks `render_done`.
     pub fn frame(
+        &mut self,
+        ctx: Option<&Arc<DeviceContext>>,
+        media: &Playback,
+        t: f64,
+        interval_ns: u64,
+        held: bool,
+        invented: Option<&mut dyn Invented>,
+    ) -> (Option<Frame>, Option<CanvasSynth>, Kind) {
+        let picked = self.poll_and_pick(ctx, media, t, interval_ns, held, invented);
+        self.pump_after_draw(ctx, media, interval_ns);
+        picked
+    }
+
+    /// Pre-draw phase: polls finished motion analysis and selects the frame or `CanvasSynth`
+    /// for the current refresh, without submitting new background analysis or lookahead blends.
+    pub fn poll_and_pick(
         &mut self,
         ctx: Option<&Arc<DeviceContext>>,
         media: &Playback,
@@ -561,7 +596,7 @@ impl Interp {
         let built_ago = self.built_ago.take().map(|n| n + 1);
         self.lock_shift = None;
         if self.mode == Mode::Off {
-            self.hold(ctx, media);
+            self.hold_before_draw(ctx, media);
             return (None, None, Kind::HoldOff);
         }
         if std::mem::take(&mut self.lock_failed) {
@@ -574,7 +609,7 @@ impl Interp {
         let Some(ctx) = ctx else {
             return (None, None, Kind::HoldOff);
         };
-        if let Err(e) = self.pump(ctx, media) {
+        if let Err(e) = self.poll_only(ctx) {
             eprintln!("rpv: interpolação desligada: {e}");
             self.unavailable = Some(crate::stats::EngineReason::classify(&e.to_string()));
             self.motion = None;
@@ -1094,8 +1129,17 @@ impl Interp {
         }
     }
 
-    /// Collects a finished analysis and starts the next one; never waits.
-    fn pump(&mut self, ctx: &Arc<DeviceContext>, media: &Playback) -> rpv_core::Result<()> {
+    fn analysis_detail(&self) -> AnalysisDetail {
+        match self.mode {
+            Mode::Off => AnalysisDetail::LockOnly,
+            Mode::Steady => AnalysisDetail::SteadyOnly,
+            Mode::Camera => AnalysisDetail::CameraOnly,
+            Mode::All => AnalysisDetail::AllMode,
+        }
+    }
+
+    /// Polls a finished analysis and updates `pics`/`links`/`path`; never submits new GPU work.
+    fn poll_only(&mut self, ctx: &Arc<DeviceContext>) -> rpv_core::Result<()> {
         // A new device (image quality or deband changed): nothing of the old one is usable.
         if self.device.as_ref().is_some_and(|d| !Arc::ptr_eq(d, ctx)) {
             self.drop_building();
@@ -1103,13 +1147,12 @@ impl Interp {
             self.device = None;
             self.reset();
         }
-        // Leaving `rife2x` on a diff-only engine needs a full NVOF build before synthesis.
+        // Leaving `rife2x` on a diff-only engine needs a full build before synthesis.
         if self.motion.as_ref().is_some_and(|m| !m.has_flow()) && !self.rife2x {
             self.motion = None;
             self.reset();
         }
-        // An engine built on another thread comes in here, before a frame is picked: fed like any
-        // other from then on (its pool follows the frame fed, `retarget_like` below).
+        // An engine built on another thread comes in here, before a frame is picked.
         self.collect(false)?;
         if let Some(motion) = self.motion.as_mut()
             && let Some(pair) = motion.poll()?
@@ -1146,10 +1189,47 @@ impl Interp {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Post-draw phase: submits lookahead camera blends and the next background pair analysis
+    /// AFTER `draw_video_with_synth` + `present()` so analysis never delays `render_done`.
+    pub fn pump_after_draw(
+        &mut self,
+        ctx: Option<&Arc<DeviceContext>>,
+        media: &Playback,
+        interval_ns: u64,
+    ) {
+        if self.unavailable.is_some() {
+            return;
+        }
+        if self.mode == Mode::Off && !crate::motion_path::lock_on() {
+            return;
+        }
+        let Some(ctx) = ctx else {
+            return;
+        };
+        if let Err(e) = self.pump_submit(ctx, media, interval_ns) {
+            if self.mode == Mode::Off {
+                eprintln!("rpv: trava da câmera desligada: {e}");
+                self.lock_failed = true;
+            } else {
+                eprintln!("rpv: interpolação desligada: {e}");
+            }
+            self.unavailable = Some(crate::stats::EngineReason::classify(&e.to_string()));
+            self.motion = None;
+            self.reset();
+        }
+    }
+
+    fn pump_submit(
+        &mut self,
+        ctx: &Arc<DeviceContext>,
+        media: &Playback,
+        interval_ns: u64,
+    ) -> rpv_core::Result<()> {
         self.pumps += 1;
         self.blends(false);
-        // At most one new analysis every other refresh: filling the read-ahead after opening or
-        // a seek otherwise loads every refresh at once.
         if self.motion.as_ref().is_some_and(Motion::busy) || self.pumps < self.next_begin {
             return Ok(());
         }
@@ -1213,11 +1293,6 @@ impl Interp {
             self.fed_ns = before_ns;
             return Ok(());
         } else if let Some(motion) = self.motion.as_mut() {
-            // Every frame fed, so every open and every change of frame source reaches it: a file
-            // of the same size whose pictures are stored otherwise (card H.264 1088 lines, HEVC
-            // or processor copies 1080) or of another depth gets its pool; same kind, nothing
-            // (images of an old kind left over leave once none of them is leased). Only this
-            // call drops pool images; `own`, `device_frame` and the engine's outputs never do.
             motion.retarget_like(ten, model)?;
         }
         // Pictures decoded on the processor (10-bit H.264) are copied to the device once.
@@ -1235,13 +1310,14 @@ impl Interp {
             self.pics.push_back(pic);
             return Ok(());
         };
+        let detail = self.analysis_detail();
         let motion = self.motion.as_mut().unwrap();
         if self.rife2x {
             motion.begin_diff(&a.frame, &pic.frame)?;
         } else {
-            motion.begin(&a.frame, &pic.frame)?;
+            motion.begin_with_detail(&a.frame, &pic.frame, detail)?;
         }
-        self.next_begin = self.pumps + 2;
+        self.next_begin = self.pumps + lookahead_gap(self.pics.len(), interval_ns);
         self.flight = Some(pic);
         Ok(())
     }
@@ -2568,5 +2644,17 @@ mod rife2x_tests {
         // B stored: C at once, under its own name.
         assert_eq!(pick([Some(10), Some(11)], None), of(2, false));
         assert_eq!(pick([Some(11), Some(12)], None), None);
+    }
+
+    #[test]
+    fn lookahead_gap_never_throttles_60hz_or_filling_window() {
+        // 60 Hz (16.67 ms): always 1 refresh gap even when lookahead is full.
+        assert_eq!(lookahead_gap(1, 16_666_667), 1);
+        assert_eq!(lookahead_gap(4, 16_666_667), 1);
+        // 165 Hz (6.06 ms): 1 while filling (< 4 pics), ~12 ms (2 refreshes) once full.
+        assert_eq!(lookahead_gap(2, 6_060_606), 1);
+        assert_eq!(lookahead_gap(4, 6_060_606), 2);
+        // 240 Hz (4.17 ms): 3 refreshes (~12.5 ms) once full.
+        assert_eq!(lookahead_gap(4, 4_166_667), 3);
     }
 }

@@ -823,7 +823,9 @@ mod av1_decoder;
 mod grain;
 mod motion;
 pub mod bench;
-pub use motion::{BenchTimings, CanvasHold, CanvasTarget, Motion, Pair, PairStats, PairVerdict};
+pub use motion::{
+    AnalysisDetail, BenchTimings, CanvasHold, CanvasTarget, Motion, Pair, PairStats, PairVerdict,
+};
 
 mod vp9_validate;
 

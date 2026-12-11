@@ -60,6 +60,8 @@ fn main() {
             "est_global",
             "est_pick",
             "est_settle",
+            "est_settle_finish",
+            "est_upsample_l2",
         ],
     );
     let files = ["src/grain-gaussian.wgsl", "src/grain.wgsl"];
