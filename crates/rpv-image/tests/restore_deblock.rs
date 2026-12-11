@@ -105,12 +105,7 @@ fn ten_bit_equals_eight_bit_times_four() {
     let (w, h) = (40_u32, 24_u32);
     let mut seed = 123_u32;
     let eight: Vec<f64> = (0..h)
-        .flat_map(|y| {
-            (0..w).map(move |x| {
-                let base = 96.0 + 3.0 * f64::from((x / 8 + y / 8) % 2);
-                base
-            })
-        })
+        .flat_map(|y| (0..w).map(move |x| 96.0 + 3.0 * f64::from((x / 8 + y / 8) % 2)))
         .map(|b| (b + lcg(&mut seed) * 1.5).clamp(0.0, 255.0))
         .collect();
     let ten: Vec<f64> = eight.iter().map(|v| v * 4.0).collect();
