@@ -278,11 +278,13 @@ fn compute_hf5(input: &[f64], width: u32, height: u32, scale: f64) -> (Vec<f64>,
     (own_hf, hf5)
 }
 
-/// Guarded three-radius luma deband matching `production.wgsl::restore_deband_luma`:
+/// Guarded two-pass luma deband matching `production.wgsl::restore_deband_luma`:
 /// uses a non-inverted grain detector `hf5 = mean5x5(|y - median3x3(y)|)` whose cutoff tightens as
 /// the measured flat-area floor rises (zero on clean 1-4 code banding steps, high on native grain),
-/// combined with a 5x5 variance cap (`<= 3.5` codes^2) and isolated-pixel guard (`<= 1.2` codes).
-/// Runs three staggered radii (16, 32, 48 px with midpoint anti-edge checks at 32 and 48 px).
+/// combined with a 5x5 variance cap (`<= 3.5` codes^2) and isolated-pixel guard (`<= 1.1` codes).
+/// Pass 1 averages 4 mirrored taps at 4-16 px (`threshold`), and pass 2 averages 8 taps (4 outer
+/// at 8-32 px plus their 4 midpoints at 4-16 px) with midpoint anti-edge guards to smooth 1-3 code
+/// bands with low spatial noise and temporal flicker.
 pub fn deband_guarded(
     input: &[f64],
     width: u32,
@@ -393,9 +395,8 @@ fn deband_guarded_luma(
     let r_q8 = (params.radius * 256.0).round() as u32;
     let min_r = r_q8 / 4;
     let span = r_q8 - min_r;
-    let t1 = 2.0 * params.threshold * max / 1000.0;
+    let t1 = params.threshold * max / 1000.0;
     let t2 = 12.5 * max / 1000.0;
-    let t3 = 10.0 * max / 1000.0;
     let (wi, hi) = (width as i32, height as i32);
     let at = |x: i32, y: i32| {
         input[(y.clamp(0, hi - 1) as u32 * width + x.clamp(0, wi - 1) as u32) as usize]
@@ -421,23 +422,30 @@ fn deband_guarded_luma(
             sum += s;
             max_d = max_d.max((s - cur).abs());
         }
-        let avg = sum * 0.25;
-        let diff = (cur - avg).abs();
-        if diff >= 1.25 * t || max_d >= 1.50 * t {
+        if max_d >= 1.50 * t {
             return;
         }
-        let mut w_mid = 1.0;
-        if use_mid {
+        let (avg, w_mid) = if use_mid {
             let (hdx, hdy) = (dx / 2, dy / 2);
             let mut mid_d = 0.0_f64;
             for (ox, oy) in [(hdx, hdy), (-hdx, hdy), (-hdx, -hdy), (hdx, -hdy)] {
                 let m = at(x + ox, y + oy);
+                sum += m;
                 mid_d = mid_d.max((m - cur).abs());
             }
             if mid_d >= 1.50 * t {
                 return;
             }
-            w_mid = ((1.50 * t - mid_d) / (0.6 * t)).clamp(0.0, 1.0);
+            (
+                sum * 0.125,
+                ((1.50 * t - mid_d) / (0.6 * t)).clamp(0.0, 1.0),
+            )
+        } else {
+            (sum * 0.25, 1.0)
+        };
+        let diff = (cur - avg).abs();
+        if diff >= 1.25 * t {
+            return;
         }
         let w_diff = ((1.25 * t - diff) / (0.5 * t)).clamp(0.0, 1.0);
         let w_edge = ((1.50 * t - max_d) / (0.6 * t)).clamp(0.0, 1.0);
@@ -461,11 +469,11 @@ fn deband_guarded_luma(
                 let mean = vsum / 25.0;
                 let var5 = (vsq / 25.0 - mean * mean).max(0.0);
                 let fl = deband_raw_floor(floor, centre / scale + mean);
-                let hf_hi = (0.36 - 0.11 * (fl - 0.4).max(0.0)).clamp(0.16, 0.36);
+                let hf_hi = (0.28 - 0.10 * (fl - 0.4).max(0.0)).clamp(0.14, 0.28);
                 let hf_lo = 0.45 * hf_hi;
                 let w_grain = ((hf_hi - hf5[idx]) / (hf_hi - hf_lo)).clamp(0.0, 1.0);
                 let w_var = ((3.5 - var5) / 1.5).clamp(0.0, 1.0);
-                let w_iso = ((1.2 - own_hf[idx]) / 0.7).clamp(0.0, 1.0);
+                let w_iso = ((1.1 - own_hf[idx]) / 0.6).clamp(0.0, 1.0);
                 let w_mask = w_grain * w_var * w_iso;
                 // Always draw pass-1 randoms so synthetic grain shares the exact PRNG offset.
                 let r1a = random(&mut state);
@@ -486,10 +494,6 @@ fn deband_guarded_luma(
                     let dist2 = (min_r + (((random(&mut state2) >> 16) * span) >> 16)) * 2;
                     let dir2 = (random(&mut state2) & 15) as usize;
                     run_pass(&mut res, x as i32, y as i32, dist2, dir2, t2, w_mask, true);
-                    let mut state3 = state ^ 0xbb67ae85;
-                    let dist3 = (min_r + (((random(&mut state3) >> 16) * span) >> 16)) * 3;
-                    let dir3 = (random(&mut state3) & 15) as usize;
-                    run_pass(&mut res, x as i32, y as i32, dist3, dir3, t3, w_mask, true);
                 }
             }
             if params.grain > 0.0 {

@@ -80,13 +80,7 @@ fn deblock_matches_cpu_at_both_depths_and_composes_with_later_stages() {
                     );
                     assert_eq!(output, retained);
                     let packed = packed.unwrap();
-                    let tolerance = if clean && dering && guard && deband {
-                        0.15
-                    } else if deband {
-                        0.1
-                    } else {
-                        0.025
-                    };
+                    let tolerance = if deband { 0.1 } else { 0.025 };
 
                     let mut luma =
                         restore::deblock_luma(&planes[0], extent[0], extent[1], depth, &floor)

@@ -256,3 +256,51 @@ fn chroma_dering_cleans_mosquito_without_bleeding_across_stroke_edge() {
     assert_eq!(out[4 * cw + 8].to_bits(), chroma[4 * cw + 8].to_bits());
     assert_eq!(out[4 * cw + 14].to_bits(), chroma[4 * cw + 14].to_bits());
 }
+
+#[test]
+fn monotonic_luma_and_chroma_ramps_beside_edges_remain_bit_exact() {
+    // Smooth anti-aliased transition beside a strong stroke: excluding edge neighbors from
+    // the 3x3 window must never pull a monotonic ramp pixel away from the stroke.
+    let (w, h) = (24_usize, 16_usize);
+    let mut luma = vec![0.0; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            luma[y * w + x] = match x {
+                0..=8 => 32.0,
+                9 => 47.0, // monotonic ramp shoulder beside the edge at x=10
+                10 => 64.0,
+                11 => 140.0,
+                _ => 180.0,
+            };
+        }
+    }
+    let out_y = dering(&luma, w as u32, h as u32, 8, false).unwrap();
+    assert_eq!(
+        out_y[8 * w + 9].to_bits(),
+        luma[8 * w + 9].to_bits(),
+        "monotonic luma ramp shoulder beside edge must stay bit-exact, got {}",
+        out_y[8 * w + 9]
+    );
+
+    // Monotonic chroma color ramp across a luma stroke (like an iris or flower boundary).
+    let (cw, ch) = (w / 2, h / 2);
+    let mut chroma = vec![0.0; cw * ch];
+    for cy in 0..ch {
+        for cx in 0..cw {
+            chroma[cy * cw + cx] = 160.0 - 14.0 * cx as f64;
+        }
+    }
+    let out_c = dering_chroma(&chroma, &luma, w as u32, h as u32, 8, false).unwrap();
+    for cy in 1..ch - 1 {
+        for cx in 1..cw - 1 {
+            let idx = cy * cw + cx;
+            assert_eq!(
+                out_c[idx].to_bits(),
+                chroma[idx].to_bits(),
+                "monotonic chroma ramp shifted at ({cx},{cy}): {} -> {}",
+                chroma[idx],
+                out_c[idx]
+            );
+        }
+    }
+}

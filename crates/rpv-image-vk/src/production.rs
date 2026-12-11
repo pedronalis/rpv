@@ -1543,8 +1543,10 @@ impl Pipeline {
         self.plan.settings.deband.enabled && self.plan.restore_bytes() != 0
     }
     /// Content-adaptive 8x8/4x4 block-boundary deblocking, independent of slice QP.
+    /// Excluded whenever the pipeline was built for a neural stage (matching `required_passes`
+    /// and `restore_bytes`, so 1x slice bypass never binds an uncompiled pass 20).
     fn deblock_active(&self) -> bool {
-        !self.neural_on() && self.plan.settings.deblock && self.plan.restore_bytes() != 0
+        !self.plan.settings.neural && self.plan.settings.deblock && self.plan.restore_bytes() != 0
     }
     /// The contour cleanup runs whenever it is set and the source can be restored: it
     /// does not depend on the quantizer, so the zero-strength shortcut never skips it.
@@ -1707,7 +1709,7 @@ impl Pipeline {
             (false, 0)
         };
         self.params[838] = u32::from(compact_before_deband)
-            | (u32::from(stages[2] && self.dering_grain && !guard) << 1)
+            | (u32::from(stages[2] && self.dering_grain) << 1)
             | (u32::from(compact_before_deband && region(last) != 0) << 2)
             | (region(1) << 3)
             | (region(2) << 4)
@@ -3293,8 +3295,8 @@ mod tests {
                 }
             }
         }
-        // When the grain guard runs after contour cleanup, the guard protects flat-area grain
-        // so contour cleanup keeps its full cap even when a grain model was measured.
+        // The grain-model contour cap stays active even when the luma grain guard follows:
+        // guard does not protect chroma or high-variance thin strokes around outlines.
         let mut s = p.plan.settings.clone();
         s.dering = true;
         s.guard = true;
@@ -3302,7 +3304,7 @@ mod tests {
         p.dering_grain = true;
         p.set_guard_floor(&[1.0; 8]);
         p.restore_flags();
-        assert_eq!((p.params[838] >> 1) & 1, 0);
+        assert_eq!((p.params[838] >> 1) & 1, 1);
         p.set_guard_floor(&[0.0; 8]);
         p.restore_flags();
         assert_eq!((p.params[838] >> 1) & 1, 1);
@@ -4145,18 +4147,34 @@ mod tests {
         let r_hdr = required_passes(&hdr);
         assert!(r_hdr[3] && r_hdr[6] && r_hdr[7] && !r_hdr[5]);
 
-        // Restored without denoise skips pass 11, keeps 8, 9, 10, 12, 17, 18.
+        // Restored without denoise skips pass 11, keeps 8, 9, 10, 12, 17, 18, 20.
         let mut restored = basic.clone();
         restored.deband.enabled = true;
+        restored.deblock = true;
         restored.clean = true;
         restored.dering = true;
         restored.guard = true;
         restored.chroma_guided = true;
         let r_res = required_passes(&restored);
-        assert!(r_res[8] && r_res[9] && r_res[10] && r_res[12] && r_res[17] && r_res[18]);
+        assert!(
+            r_res[8]
+                && r_res[9]
+                && r_res[10]
+                && r_res[12]
+                && r_res[17]
+                && r_res[18]
+                && r_res[DEBLOCK_PASS]
+        );
         assert!(!r_res[11] && !r_res[5] && !r_res[6] && !r_res[7]);
 
-        // 2x neural skips all classic restore passes (8..13, 16, 17).
+        // 1x neural keeps classic restore passes for slice-bypass frames but skips deblock (pass 20).
+        let mut n1x = restored.clone();
+        n1x.neural = true;
+        n1x.edge = false;
+        let r_1x = required_passes(&n1x);
+        assert!(r_1x[15] && r_1x[16] && !r_1x[DEBLOCK_PASS] && r_1x[9] && r_1x[10] && r_1x[12]);
+
+        // 2x neural skips all classic restore passes (8..13, 16, 17, 20).
         let mut n2x = restored.clone();
         n2x.source.extent = [1280, 720];
         n2x.source.visible = [1280, 720];
@@ -4168,7 +4186,7 @@ mod tests {
         assert!(r_2x[4] && r_2x[14] && r_2x[15] && r_2x[DIRECT_ENCODE_2X]);
         assert!(!r_2x[0] && !r_2x[1] && !r_2x[2] && !r_2x[3] && !r_2x[5]);
         assert!(!r_2x[8] && !r_2x[9] && !r_2x[10] && !r_2x[11] && !r_2x[12] && !r_2x[13]);
-        assert!(!r_2x[16] && !r_2x[17] && !r_2x[GUIDED_CONVERSION]);
+        assert!(!r_2x[16] && !r_2x[17] && !r_2x[GUIDED_CONVERSION] && !r_2x[DEBLOCK_PASS]);
     }
 
     #[test]
@@ -4365,5 +4383,54 @@ mod tests {
             }
             BINDS.with(|v| assert_eq!(*v.borrow(), expected, "mask={mask}"));
         }
+    }
+
+    #[test]
+    fn neural_1x_slice_bypass_never_binds_uncompiled_deblock_pass() {
+        use ash::vk::Handle;
+        let (_, mut p) = fixture();
+        p.params = vec![0; 840];
+        let mut s = p.plan.settings.clone();
+        s.neural = true;
+        s.edge = false;
+        s.deblock = true;
+        s.clean = true;
+        s.dering = true;
+        s.guard = true;
+        s.deband.enabled = true;
+        let req = required_passes(&s);
+        assert!(!req[DEBLOCK_PASS]);
+        p.plan = Plan::new(s, 0).unwrap();
+        // Populate ONLY passes marked required by `required_passes`; any missing pass stays null.
+        for (i, pipeline) in p.shaders.pipelines.iter_mut().enumerate() {
+            *pipeline = if req[i] {
+                vk::Pipeline::from_raw(i as u64 + 1)
+            } else {
+                vk::Pipeline::null()
+            };
+        }
+        p.sliced = Some(Sliced {
+            hold: 0,
+            upload: 0,
+            params: 0,
+            hold_id: None,
+            bypass: true,
+        });
+        p.restore_flags();
+        assert!(!p.deblock_active());
+        assert!(p.dering_active());
+        BINDS.with(|v| v.borrow_mut().clear());
+        unsafe {
+            p.record_video(vk::CommandBuffer::null()).unwrap();
+        }
+        BINDS.with(|v| {
+            let binds = v.borrow();
+            assert!(!binds.is_empty());
+            assert!(
+                binds.iter().all(|h| *h != vk::Pipeline::null()),
+                "bypass bound an uncompiled VK_NULL_HANDLE pipeline: {binds:?}"
+            );
+            assert!(!binds.contains(&vk::Pipeline::from_raw(DEBLOCK_PASS as u64 + 1)));
+        });
     }
 }

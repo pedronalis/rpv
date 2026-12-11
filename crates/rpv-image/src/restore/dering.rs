@@ -53,8 +53,16 @@ const RING3: [(i32, i32); 16] = [
 ];
 
 /// MinBlur step toward the edge-excluded 3x3 median and neighbor mean (falling back to the full
-/// 3x3 window when fewer than two non-edge same-side neighbors exist).
+/// 3x3 window when fewer than two non-edge same-side neighbors exist). Always bounded by the full
+/// 3x3 median (`dm_full`) so monotonic anti-aliased ramps and color transitions beside edges never
+/// shift when one side of the window is excluded.
 fn edge_excluding_minblur(centre: f64, window: &[f64; 9], valid: &[bool; 9]) -> f64 {
+    let mut all = *window;
+    all.sort_by(f64::total_cmp);
+    let dm_full = all[4] - centre;
+    if dm_full == 0.0 {
+        return 0.0;
+    }
     let mut nb_sum = 0.0;
     let mut nb_cnt = 0_usize;
     let mut vals = [0.0; 9];
@@ -70,28 +78,36 @@ fn edge_excluding_minblur(centre: f64, window: &[f64; 9], valid: &[bool; 9]) -> 
             val_cnt += 1;
         }
     }
-    let (dm, db) = if nb_cnt >= 2 {
+    if nb_cnt >= 2 {
         vals[..val_cnt].sort_by(f64::total_cmp);
         let med = 0.5 * (vals[(val_cnt - 1) / 2] + vals[val_cnt / 2]);
-        let mean = nb_sum / nb_cnt as f64;
-        (med - centre, mean - centre)
+        let dm = med - centre;
+        let db = nb_sum / nb_cnt as f64 - centre;
+        if dm_full * db > 0.0 && dm * db > 0.0 {
+            let mag = dm_full.abs().min(dm.abs()).min(db.abs());
+            if db < 0.0 { -mag } else { mag }
+        } else {
+            0.0
+        }
     } else {
-        let mut all = *window;
-        let sum: f64 = all.iter().sum();
-        all.sort_by(f64::total_cmp);
-        (all[4] - centre, (sum - 9.0 * centre) / 9.0)
-    };
-    if dm * db > 0.0 {
-        if dm.abs() < db.abs() { dm } else { db }
-    } else {
-        0.0
+        let sum: f64 = window.iter().sum();
+        let db = (sum - 9.0 * centre) / 9.0;
+        if dm_full * db > 0.0 {
+            if dm_full.abs() < db.abs() {
+                dm_full
+            } else {
+                db
+            }
+        } else {
+            0.0
+        }
     }
 }
 
 /// Luma only. Edge pixels (the stroke itself) and everything outside the 3-pixel normal-aligned
 /// band around an edge are returned bit-exact. Inside that band the pixel moves toward the
 /// edge-excluding MinBlur of its 3x3 median and mean, limited by an elastic cap of -12/+10 codes
-/// (-8/+6 with an unguarded measured grain model).
+/// (-8/+6 with a measured grain model).
 pub fn dering(
     input: &[f64],
     width: u32,

@@ -272,8 +272,9 @@ fn dering_masked_median9(v0:f32,v1:f32,v2:f32,v3:f32,v4:f32,v5:f32,v6:f32,v7:f32
 fn dering_edge_minblur(
  w0:f32,w1:f32,w2:f32,w3:f32,centre:f32,w5:f32,w6:f32,w7:f32,w8:f32,valid_mask:u32,
 )->f32 {
+ let dm_full=dering_median9(w0,w1,w2,w3,centre,w5,w6,w7,w8)-centre;
+ if dm_full==0.0 {return 0.0;}
  let nb_cnt=countOneBits(valid_mask);
- var dm=0.0;var db=0.0;
  if nb_cnt>=2u {
   let ok0=(valid_mask&1u)!=0u;let ok1=(valid_mask&2u)!=0u;let ok2=(valid_mask&4u)!=0u;
   let ok3=(valid_mask&8u)!=0u;let ok4=(valid_mask&16u)!=0u;let ok5=(valid_mask&32u)!=0u;
@@ -284,13 +285,16 @@ fn dering_edge_minblur(
    select(1e9,w0,ok0),select(1e9,w1,ok1),select(1e9,w2,ok2),select(1e9,w3,ok3),centre,
    select(1e9,w5,ok4),select(1e9,w6,ok5),select(1e9,w7,ok6),select(1e9,w8,ok7),nb_cnt+1u,
   );
-  dm=med-centre;db=nb_sum/f32(nb_cnt)-centre;
- } else {
-  let sum=w0+w1+w2+w3+centre+w5+w6+w7+w8;
-  let med=dering_median9(w0,w1,w2,w3,centre,w5,w6,w7,w8);
-  dm=med-centre;db=(sum-9.0*centre)/9.0;
+  let dm=med-centre;let db=nb_sum/f32(nb_cnt)-centre;
+  if dm_full*db>0.0&&dm*db>0.0 {
+   let mag=min(abs(dm_full),min(abs(dm),abs(db)));
+   return select(mag,-mag,db<0.0);
+  }
+  return 0.0;
  }
- if dm*db>0.0 {return select(db,dm,abs(dm)<abs(db));}
+ let sum=w0+w1+w2+w3+centre+w5+w6+w7+w8;
+ let db=(sum-9.0*centre)/9.0;
+ if dm_full*db>0.0 {return select(db,dm_full,abs(dm_full)<abs(db));}
  return 0.0;
 }
 fn restore_dering(lx:u32,ly:u32)->f32 {
@@ -464,9 +468,25 @@ fn deband_raw_floor(brightness:f32)->f32 {
  let t=at-f32(low);
  return bitcast<f32>(params[296u+low])*(1.0-t)+bitcast<f32>(params[297u+low])*t;
 }
+fn deband_source_uv(x:u32,y:u32)->vec2<f32> {
+ let maximum=f32((1u<<params[8u])-1u);
+ if dering_active() {
+  return unpack2x16unorm(restored[region_base(4u)+params[41u]+y*params[40u]+x])*maximum;
+ }
+ if clean_active() {
+  if deblock_active() {
+   return unpack2x16unorm(restored[region_base(8u)+params[41u]+y*params[40u]+x])*maximum;
+  }
+  return vec2(clean_code(1u,x,y,region_base(8u)),clean_code(2u,x,y,region_base(8u)));
+ }
+ if deblock_active() {
+  return unpack2x16unorm(restored[region_base(4096u)+params[41u]+y*params[40u]+x])*maximum;
+ }
+ return vec2(source_code(1u,x,y),source_code(2u,x,y));
+}
 // Shared-memory preload for mode 8: computes local |x - median3x3(x)| over 5x5 neighborhoods
 // once per tile so grain detection costs ~5 reads/thread instead of 225.
-// Reuses dering_tile (484 f32) and dering_grad (0..240 .x = hf, 240..304 = chroma hf5 pair).
+// Reuses dering_tile (484 f32) and dering_grad (0..144/240 = hf, 240..304 = chroma hf5 pair).
 fn deband_preload(gid:vec2<u32>,local:u32) {
  let size=vec2(params[0u],params[1u]);
  let lhigh=vec2<i32>(size)-vec2(1);
@@ -480,8 +500,9 @@ fn deband_preload(gid:vec2<u32>,local:u32) {
   let cox=i32(wg_x)-3;let coy=i32(wg_y)-3;
   for(var i=local;i<196u;i+=64u) {
    let pos=vec2<u32>(clamp(vec2(cox+i32(i%14u),coy+i32(i/14u)),vec2(0),chigh));
-   dering_tile[i]=deband_source(1u,pos.x,pos.y);
-   dering_tile[196u+i]=deband_source(2u,pos.x,pos.y);
+   let uv=deband_source_uv(pos.x,pos.y);
+   dering_tile[i]=uv.x;
+   dering_tile[196u+i]=uv.y;
   }
  }
  workgroupBarrier();
@@ -489,63 +510,39 @@ fn deband_preload(gid:vec2<u32>,local:u32) {
   for(var i=local;i<144u;i+=64u) {
    let hx=i%12u;let hy=i/12u;
    let r0=hy*14u+hx;let r1=r0+14u;let r2=r1+14u;
-   let c=dering_tile[r1+1u];
-   let m=dering_median9(
+   let cb=dering_tile[r1+1u];
+   let mb=dering_median9(
     dering_tile[r0],dering_tile[r0+1u],dering_tile[r0+2u],
-    dering_tile[r1],c,dering_tile[r1+2u],
+    dering_tile[r1],cb,dering_tile[r1+2u],
     dering_tile[r2],dering_tile[r2+1u],dering_tile[r2+2u],
    );
-   dering_grad[i]=vec2(abs(c-m)/scale,0.0);
-  }
- }
- workgroupBarrier();
- var cb_hf5=0.0;
- if do_chroma {
-  let cx=i32(gid.x);let cy=i32(gid.y);
-  if cx<=chigh.x&&cy<=chigh.y {
-   let base_x=i32(wg_x)-2;let base_y=i32(wg_y)-2;
-   var sum=0.0;
-   for(var oy=-2;oy<=2;oy++) {
-    let hy=u32(clamp(cy+oy,0,chigh.y)-base_y);
-    for(var ox=-2;ox<=2;ox++) {
-     let hx=u32(clamp(cx+ox,0,chigh.x)-base_x);
-     sum+=dering_grad[hy*12u+hx].x;
-    }
-   }
-   cb_hf5=sum/25.0;
-  }
- }
- workgroupBarrier();
- if do_chroma {
-  for(var i=local;i<144u;i+=64u) {
-   let hx=i%12u;let hy=i/12u;
-   let r0=196u+hy*14u+hx;let r1=r0+14u;let r2=r1+14u;
-   let c=dering_tile[r1+1u];
-   let m=dering_median9(
-    dering_tile[r0],dering_tile[r0+1u],dering_tile[r0+2u],
-    dering_tile[r1],c,dering_tile[r1+2u],
-    dering_tile[r2],dering_tile[r2+1u],dering_tile[r2+2u],
+   let s0=196u+r0;let s1=s0+14u;let s2=s1+14u;
+   let cr=dering_tile[s1+1u];
+   let mr=dering_median9(
+    dering_tile[s0],dering_tile[s0+1u],dering_tile[s0+2u],
+    dering_tile[s1],cr,dering_tile[s1+2u],
+    dering_tile[s2],dering_tile[s2+1u],dering_tile[s2+2u],
    );
-   dering_grad[i]=vec2(abs(c-m)/scale,0.0);
+   dering_grad[i]=vec2(abs(cb-mb),abs(cr-mr))/scale;
   }
  }
  workgroupBarrier();
  if do_chroma {
   let cx=i32(gid.x);let cy=i32(gid.y);
-  var cr_hf5=0.0;
+  var chf=vec2(0.0);
   if cx<=chigh.x&&cy<=chigh.y {
    let base_x=i32(wg_x)-2;let base_y=i32(wg_y)-2;
-   var sum=0.0;
+   var sum=vec2(0.0);
    for(var oy=-2;oy<=2;oy++) {
     let hy=u32(clamp(cy+oy,0,chigh.y)-base_y);
     for(var ox=-2;ox<=2;ox++) {
      let hx=u32(clamp(cx+ox,0,chigh.x)-base_x);
-     sum+=dering_grad[hy*12u+hx].x;
+     sum+=dering_grad[hy*12u+hx];
     }
    }
-   cr_hf5=sum/25.0;
+   chf=sum/25.0;
   }
-  dering_grad[240u+local]=vec2(cb_hf5,cr_hf5);
+  dering_grad[240u+local]=chf;
  }
  workgroupBarrier();
  let lox=i32(wg_x*2u)-3;let loy=i32(wg_y)-3;
@@ -572,16 +569,15 @@ fn deband_luma_pass(
 )->f32 {
  let direction=restore_direction(dir_idx);
  let delta=vec2<i32>((dist*direction+vec2(2097152u))>>vec2(22u));
- var avg=0.0;var max_d=0.0;
+ var sum=0.0;var max_d=0.0;
  for(var k=0u;k<4u;k++) {
   let sign=vec2<i32>(select(1,-1,k==1u||k==2u),select(1,-1,k>=2u));
   let pos=vec2<u32>(clamp(origin+delta*sign,vec2(0),high));
   let s=deband_source(0u,pos.x,pos.y);
-  avg+=s;max_d=max(max_d,abs(s-cur));
+  sum+=s;max_d=max(max_d,abs(s-cur));
  }
- avg*=0.25;
- let diff=abs(cur-avg);
- if diff>=1.25*t||max_d>=1.50*t {return cur;}
+ if max_d>=1.50*t {return cur;}
+ var avg=sum*0.25;
  var w_mid=1.0;
  if use_mid {
   let hdelta=vec2<i32>(delta.x/2,delta.y/2);
@@ -590,11 +586,14 @@ fn deband_luma_pass(
    let sign=vec2<i32>(select(1,-1,k==1u||k==2u),select(1,-1,k>=2u));
    let pos=vec2<u32>(clamp(origin+hdelta*sign,vec2(0),high));
    let m=deband_source(0u,pos.x,pos.y);
-   mid_d=max(mid_d,abs(m-cur));
+   sum+=m;mid_d=max(mid_d,abs(m-cur));
   }
   if mid_d>=1.50*t {return cur;}
+  avg=sum*0.125;
   w_mid=clamp((1.50*t-mid_d)/(0.6*t),0.0,1.0);
  }
+ let diff=abs(cur-avg);
+ if diff>=1.25*t {return cur;}
  let w_diff=clamp((1.25*t-diff)/(0.5*t),0.0,1.0);
  let w_edge=clamp((1.50*t-max_d)/(0.6*t),0.0,1.0);
  return mix(cur,avg,w_diff*w_edge*w_mid*w_mask);
@@ -634,29 +633,24 @@ fn restore_deband_luma(lx:u32,ly:u32,at:vec2<u32>,size:vec2<u32>)->f32 {
  }
  let hf5=hf_sum/25.0;
  let fl=deband_raw_floor(centre/scale+mean);
- let hf_hi=clamp(0.36-0.11*max(fl-0.4,0.0),0.16,0.36);
+ let hf_hi=clamp(0.28-0.10*max(fl-0.4,0.0),0.14,0.28);
  let hf_lo=0.45*hf_hi;
  let w_grain=clamp((hf_hi-hf5)/(hf_hi-hf_lo),0.0,1.0);
  let w_var=clamp((3.5-var5)/1.5,0.0,1.0);
- let w_iso=clamp((1.2-own_hf)/0.7,0.0,1.0);
+ let w_iso=clamp((1.1-own_hf)/0.6,0.0,1.0);
  let w_mask=w_grain*w_var*w_iso*select(1.0,0.25,source_detail);
  // Always advance pass-1 PRNG twice so synthetic grain matches deferred_deband_grain.
  let r1a=restore_random(&state);
  let r1b=restore_random(&state);
  if w_mask>0.0 {
-  let t1=6.0*maximum/1000.0;
+  let t1=3.0*maximum/1000.0;
   let t2=12.5*maximum/1000.0;
-  let t3=10.0*maximum/1000.0;
   let dist1=1024u+(((r1a>>16u)*3072u)>>16u);
   res=deband_luma_pass(res,origin,high,dist1,r1b&15u,t1,w_mask,false);
   var state2=state^0x6a09e667u;
   let dist2=(1024u+(((restore_random(&state2)>>16u)*3072u)>>16u))*2u;
   let dir2=restore_random(&state2)&15u;
   res=deband_luma_pass(res,origin,high,dist2,dir2,t2,w_mask,true);
-  var state3=state^0xbb67ae85u;
-  let dist3=(1024u+(((restore_random(&state3)>>16u)*3072u)>>16u))*3u;
-  let dir3=restore_random(&state3)&15u;
-  res=deband_luma_pass(res,origin,high,dist3,dir3,t3,w_mask,true);
  }
  let grain=bitcast<f32>(params[42u]);
  if grain>0.0&&params[837u]==0u {
@@ -676,53 +670,57 @@ fn deband_luma_2x2(p:vec2<i32>,chigh:vec2<i32>,lhigh:vec2<i32>)->f32 {
  return 0.25*(deband_source(0u,lx0,ly0)+deband_source(0u,lx1,ly0)
   +deband_source(0u,lx0,ly1)+deband_source(0u,lx1,ly1));
 }
-fn deband_chroma_pass(
- plane:u32,cur:f32,origin:vec2<i32>,chigh:vec2<i32>,lhigh:vec2<i32>,
- dist:u32,dir_idx:u32,th_c:f32,th_y:f32,w_cg:f32,
-)->f32 {
+fn deband_chroma_pass_pair(
+ cur:vec2<f32>,origin:vec2<i32>,chigh:vec2<i32>,lhigh:vec2<i32>,
+ dist:u32,dir_idx:u32,th_c:f32,th_y:f32,w_cg:vec2<f32>,yc0:ptr<function,f32>,
+)->vec2<f32> {
  let direction=restore_direction(dir_idx);
  let delta=vec2<i32>((dist*direction+vec2(2097152u))>>vec2(22u));
- var cavg=0.0;var cmax_d=0.0;
+ var cavg=vec2(0.0);var cmax_d=vec2(0.0);
  for(var k=0u;k<4u;k++) {
   let sign=vec2<i32>(select(1,-1,k==1u||k==2u),select(1,-1,k>=2u));
   let pos=vec2<u32>(clamp(origin+delta*sign,vec2(0),chigh));
-  let s=deband_source(plane,pos.x,pos.y);
+  let s=deband_source_uv(pos.x,pos.y);
   cavg+=s;cmax_d=max(cmax_d,abs(s-cur));
  }
  cavg*=0.25;
  let cdiff=abs(cur-cavg);
- if cdiff>=1.25*th_c||cmax_d>=1.50*th_c {return cur;}
- let yc0=deband_luma_2x2(origin,chigh,lhigh);
+ let keep=(w_cg>vec2(0.0))&(cdiff<vec2(1.25*th_c))&(cmax_d<vec2(1.50*th_c));
+ if !any(keep) {return cur;}
+ if *yc0<0.0 {*yc0=deband_luma_2x2(origin,chigh,lhigh);}
+ let y0=*yc0;
  var ymax_d=0.0;
  for(var k=0u;k<4u;k++) {
   let sign=vec2<i32>(select(1,-1,k==1u||k==2u),select(1,-1,k>=2u));
-  ymax_d=max(ymax_d,abs(deband_luma_2x2(origin+delta*sign,chigh,lhigh)-yc0));
+  ymax_d=max(ymax_d,abs(deband_luma_2x2(origin+delta*sign,chigh,lhigh)-y0));
  }
  let wy=clamp((1.50*th_y-ymax_d)/(0.6*th_y),0.0,1.0);
  if wy<=0.0 {return cur;}
- let wd=clamp((1.25*th_c-cdiff)/(0.5*th_c),0.0,1.0);
- let we=clamp((1.50*th_c-cmax_d)/(0.6*th_c),0.0,1.0);
- return mix(cur,cavg,wd*we*wy*w_cg);
+ let wd=clamp((vec2(1.25*th_c)-cdiff)/(0.5*th_c),vec2(0.0),vec2(1.0));
+ let we=clamp((vec2(1.50*th_c)-cmax_d)/(0.6*th_c),vec2(0.0),vec2(1.0));
+ let w=select(vec2(0.0),wd*we*wy*w_cg,keep);
+ return mix(cur,cavg,w);
 }
-fn restore_deband_chroma(plane:u32,at:vec2<u32>,csize:vec2<u32>,lsize:vec2<u32>,c_hf5:f32)->f32 {
+fn restore_deband_chroma_pair(at:vec2<u32>,csize:vec2<u32>,lsize:vec2<u32>,chf:vec2<f32>)->vec2<f32> {
  let maximum=f32((1u<<params[8u])-1u);
- var res=deband_source(plane,at.x,at.y);
- let w_cg=clamp((0.28-c_hf5)/0.16,0.0,1.0);
- if w_cg<=0.0 {return clamp(res/maximum,0.0,1.0);}
+ var res=deband_source_uv(at.x,at.y);
+ let w_cg=clamp((vec2(0.28)-chf)/0.16,vec2(0.0),vec2(1.0));
+ if !any(w_cg>vec2(0.0)) {return clamp(res/maximum,vec2(0.0),vec2(1.0));}
  let frame=params[11u]^(params[12u]*0x85ebca6bu);
  var state=at.x^(at.y*0x9e3779b9u)^frame;
  let chigh=vec2<i32>(csize)-vec2(1);
  let lhigh=vec2<i32>(lsize)-vec2(1);
  let origin=vec2<i32>(at);
  let th_y=16.0*maximum/1000.0;
+ var yc0=-1.0;
  let dist1=640u+(((restore_random(&state)>>16u)*1920u)>>16u);
  let dir1=restore_random(&state)&15u;
- res=deband_chroma_pass(plane,res,origin,chigh,lhigh,dist1,dir1,6.0*maximum/1000.0,th_y,w_cg);
+ res=deband_chroma_pass_pair(res,origin,chigh,lhigh,dist1,dir1,6.0*maximum/1000.0,th_y,w_cg,&yc0);
  var state2=state^0x6a09e667u;
  let dist2=1280u+(((restore_random(&state2)>>16u)*3840u)>>16u);
  let dir2=restore_random(&state2)&15u;
- res=deband_chroma_pass(plane,res,origin,chigh,lhigh,dist2,dir2,7.8*maximum/1000.0,th_y,w_cg);
- return clamp(res/maximum,0.0,1.0);
+ res=deband_chroma_pass_pair(res,origin,chigh,lhigh,dist2,dir2,7.8*maximum/1000.0,th_y,w_cg,&yc0);
+ return clamp(res/maximum,vec2(0.0),vec2(1.0));
 }
 // The same deband PCG sequence, deferred only for the guided path.
 fn deferred_deband_grain(at:vec2<u32>,value:f32)->f32 {
@@ -764,8 +762,9 @@ fn restore_planes(at:vec2<u32>) {
   else if anime_source_detail() {cb=source_code(1u,at.x,at.y)/maximum;cr=source_code(2u,at.x,at.y)/maximum;}
   else {
    let chf=dering_grad[240u+(at.y%8u)*8u+(at.x%8u)];
-   cb=restore_deband_chroma(1u,at,chroma,size,chf.x);
-   cr=restore_deband_chroma(2u,at,chroma,size,chf.y);
+   let uv=restore_deband_chroma_pair(at,chroma,size,chf);
+   cb=uv.x;
+   cr=uv.y;
   }
   restored[base+params[41u]+at.y*params[40u]+at.x]=pack2x16unorm(vec2(cb,cr));
  }

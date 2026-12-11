@@ -107,12 +107,14 @@ fn warmed_restore_cost_is_at_most_three_ms_and_idle_cost_is_recorded() {
         for (label, mask) in [
             ("baseline", 0),
             ("deband", 1),
+            ("deblock", 128),
             ("clean", 2),
             ("chroma_guided", 4),
             ("grain", 8),
             ("all", 15),
             ("contour", 16),
             ("all_contour", 31),
+            ("restaurada", 223),
             ("denoise", 32),
             ("all_denoise", 63),
             ("clean_contour", 18),
@@ -125,6 +127,7 @@ fn warmed_restore_cost_is_at_most_three_ms_and_idle_cost_is_recorded() {
             s.dering = mask & 16 != 0;
             s.denoise = mask & 32 != 0;
             s.guard = mask & 64 != 0;
+            s.deblock = mask & 128 != 0;
             let mut p = Pipeline::new(
                 ctx.clone(),
                 Plan::new(s, bytes.len() as u64).unwrap(),
@@ -173,7 +176,7 @@ fn warmed_restore_cost_is_at_most_three_ms_and_idle_cost_is_recorded() {
             }
             let added = (median[0] - base).max(0.0);
             let mut row = serde_json::json!({"conversion_restore_ms": median[0], "pipeline_ms":median[1], "encode_ms":median[2], "added_restore_ms":added, "samples":samples});
-            if mask == 0 || mask == 15 {
+            if mask == 0 || mask == 15 || mask == 223 {
                 std::thread::sleep(std::time::Duration::from_secs(2));
                 let idle = timed(&ctx, &mut p, queries, legacy.as_ref());
                 row["after_idle_2s"] =
@@ -188,11 +191,13 @@ fn warmed_restore_cost_is_at_most_three_ms_and_idle_cost_is_recorded() {
         let cold_base = front["baseline"]["after_idle_2s"]["conversion_restore_ms"]
             .as_f64()
             .unwrap();
-        let cold_all = front["all"]["after_idle_2s"]["conversion_restore_ms"]
-            .as_f64()
-            .unwrap();
-        front.get_mut("all").unwrap()["after_idle_2s"]["added_restore_ms"] =
-            serde_json::json!((cold_all - cold_base).max(0.0));
+        for key in ["all", "restaurada"] {
+            let cold = front[key]["after_idle_2s"]["conversion_restore_ms"]
+                .as_f64()
+                .unwrap();
+            front.get_mut(key).unwrap()["after_idle_2s"]["added_restore_ms"] =
+                serde_json::json!((cold - cold_base).max(0.0));
+        }
         rows.push(serde_json::json!({"source":extent,"depth":10,"warmup_seconds":0.6,"warm_samples":40,"fronts":front}));
     }
     let properties = unsafe { ctx.instance.get_physical_device_properties(ctx.physical) };
@@ -221,6 +226,13 @@ fn warmed_restore_cost_is_at_most_three_ms_and_idle_cost_is_recorded() {
             .unwrap()
             <= 3.0,
         "1080p warmed restore with the contour exceeds 3.0 ms; see custo.json"
+    );
+    assert!(
+        rows[0]["fronts"]["restaurada"]["added_restore_ms"]
+            .as_f64()
+            .unwrap()
+            <= 3.0,
+        "1080p warmed Restaurada preset (deblock+clean+dering+guard+deband+chroma_guided+grain) exceeds 3.0 ms; see custo.json"
     );
 }
 
