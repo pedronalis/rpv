@@ -16,7 +16,7 @@ pkgbase = rpv-bin
 	options = !strip
 	source = rpv-2026.12.9-x86_64.AppImage::https://github.com/pedronalis/rpv/releases/download/v2026.12.9/rpv-x86_64.AppImage
 	source = LICENSE-d29e1be36f2e6e2889b1dff329fe19919881bcdb::https://raw.githubusercontent.com/pedronalis/rpv/d29e1be36f2e6e2889b1dff329fe19919881bcdb/LICENSE
-	sha256sums = c40c55807eb2e3ef7702431274d1dea690e6d13ae980fbaaf82d35ff8a6ed526
+	sha256sums = fa3ab7f2a73934c9a361eecb9781f12c55774c8a0ae50943ec5a4ece056d91ee
 	sha256sums = b343e5d9cd38d35d76eb33eb31bdf35c10d734466970a6d8c85bda92f2026f11
 
 pkgname = rpv-bin
