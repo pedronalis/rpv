@@ -7,9 +7,7 @@ use crate::{
     motion_path::CameraPath,
     playback::{Frame, Playback, seconds},
 };
-use rpv_vkvideo::{
-    AnalysisDetail, DeviceContext, GpuFrame, Motion, Pair, PairStats, PairVerdict,
-};
+use rpv_vkvideo::{AnalysisDetail, DeviceContext, GpuFrame, Motion, Pair, PairStats, PairVerdict};
 use std::{
     collections::VecDeque,
     path::PathBuf,
@@ -1795,7 +1793,10 @@ mod tests {
         assert_eq!(stride(hd, Some(21_000_000), None, 0, refresh), 5);
         assert_eq!(stride(hd, Some(21_000_000), None, 2_000_000, refresh), 7);
         // Measured 4K canvas synthesis overrides source-pixel heuristic when available.
-        assert_eq!(stride(hd, Some(200_000), Some(18_000_000), 0, 16_666_667), 2);
+        assert_eq!(
+            stride(hd, Some(200_000), Some(18_000_000), 0, 16_666_667),
+            2
+        );
         // A run of refreshes in camera mode, the pair changing on the fourth: no two builds in a
         // row, a change of pair included, and a hold in between starts over with a build.
         let mut ago = None;

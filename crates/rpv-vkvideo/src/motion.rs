@@ -219,7 +219,7 @@ struct MotionPipelines {
     layout: vk::DescriptorSetLayout,
     pipeline_layout: vk::PipelineLayout,
     linear_sampler: vk::Sampler,
-    pipelines: [vk::Pipeline; 22],
+    pipelines: [vk::Pipeline; 23],
     descriptors: vk::DescriptorPool,
 }
 impl Drop for MotionPipelines {
@@ -594,7 +594,7 @@ impl Estimator {
                 height: e.height.div_ceil(2),
             };
             levels[k] = (e, pixels);
-            pixels += e.width as u64 * e.height as u64;
+            pixels += u64::from(e.width) * u64::from(e.height);
         }
         let storage = vk::BufferUsageFlags::STORAGE_BUFFER;
         let mut est = Self {
@@ -980,12 +980,8 @@ impl Motion {
                 | vk::BufferUsageFlags::TRANSFER_DST
                 | vk::BufferUsageFlags::TRANSFER_SRC,
         )?;
-        let stats_readback = Buffer::new(
-            ctx,
-            stats_bytes,
-            vk::BufferUsageFlags::TRANSFER_DST,
-            None,
-        )?;
+        let stats_readback =
+            Buffer::new(ctx, stats_bytes, vk::BufferUsageFlags::TRANSFER_DST, None)?;
         let resources = Self::create_pipelines(ctx)?;
         let mut m = Self {
             ctx: ctx.clone(),
@@ -1084,7 +1080,7 @@ impl Motion {
             layout: vk::DescriptorSetLayout::null(),
             pipeline_layout: vk::PipelineLayout::null(),
             linear_sampler,
-            pipelines: [vk::Pipeline::null(); 22],
+            pipelines: [vk::Pipeline::null(); 23],
             descriptors: vk::DescriptorPool::null(),
         };
         let kinds = [
@@ -1288,6 +1284,12 @@ impl Motion {
                     (
                         include_bytes!(concat!(env!("OUT_DIR"), "/motion-blend.spv")).as_slice(),
                         c"blend",
+                        false,
+                    ),
+                    (
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-est_search_coarse.spv"))
+                            .as_slice(),
+                        c"est_search_coarse",
                         false,
                     ),
                 ])
@@ -1737,7 +1739,10 @@ impl Motion {
                 .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
                 .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
                 .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)];
-            d.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&to_copy));
+            d.cmd_pipeline_barrier2(
+                cmd,
+                &vk::DependencyInfo::default().memory_barriers(&to_copy),
+            );
             d.cmd_copy_buffer(
                 cmd,
                 self.stats_gpu.handle,
@@ -1749,7 +1754,10 @@ impl Motion {
                 .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
                 .dst_stage_mask(vk::PipelineStageFlags2::HOST)
                 .dst_access_mask(vk::AccessFlags2::HOST_READ)];
-            d.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&to_host));
+            d.cmd_pipeline_barrier2(
+                cmd,
+                &vk::DependencyInfo::default().memory_barriers(&to_host),
+            );
             if let Some(bp) = self.bench_probe.as_ref() {
                 bp.mark(cmd, 16);
             }
@@ -2223,17 +2231,21 @@ impl Motion {
                 bp.mark(cmd, 12);
                 bp.mark(cmd, 13);
             }
-            d.cmd_bind_pipeline(
-                cmd,
-                vk::PipelineBindPoint::COMPUTE,
-                self.resources.pipelines[15],
-            );
             let min_level = if coarse_only { 2 } else { 0 };
             for k in (min_level..LEVELS).rev() {
                 let (e, at) = est.levels[k];
                 let grid = Estimator::grid(e);
                 let coarsest = k + 1 == LEVELS;
                 let parent = Estimator::grid(est.levels[(k + 1).min(LEVELS - 1)].0);
+                d.cmd_bind_pipeline(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    if coarsest {
+                        self.resources.pipelines[22]
+                    } else {
+                        self.resources.pipelines[15]
+                    },
+                );
                 for direction in 0..2 {
                     let mut p = *base;
                     p.count = k as u32;
@@ -2264,7 +2276,11 @@ impl Motion {
                         0.0,
                     ];
                     push(&p);
-                    d.cmd_dispatch(cmd, grid.0.div_ceil(8), grid.1.div_ceil(8), 1);
+                    if coarsest {
+                        d.cmd_dispatch(cmd, grid.0.div_ceil(4), grid.1.div_ceil(4), 1);
+                    } else {
+                        d.cmd_dispatch(cmd, grid.0.div_ceil(8), grid.1.div_ceil(8), 1);
+                    }
                 }
                 compute_barrier(&d, cmd);
             }
@@ -2360,8 +2376,7 @@ impl Motion {
             if let Some(est) = &self.estimator {
                 let copy_bar = [vk::MemoryBarrier2::default()
                     .src_stage_mask(
-                        vk::PipelineStageFlags2::COMPUTE_SHADER
-                            | vk::PipelineStageFlags2::TRANSFER,
+                        vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::TRANSFER,
                     )
                     .src_access_mask(
                         vk::AccessFlags2::SHADER_STORAGE_WRITE | vk::AccessFlags2::TRANSFER_WRITE,
@@ -2413,7 +2428,10 @@ impl Motion {
                 .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
                 .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
                 .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)];
-            d.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&to_copy));
+            d.cmd_pipeline_barrier2(
+                cmd,
+                &vk::DependencyInfo::default().memory_barriers(&to_copy),
+            );
             d.cmd_copy_buffer(
                 cmd,
                 self.stats_gpu.handle,
@@ -2425,7 +2443,10 @@ impl Motion {
                 .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
                 .dst_stage_mask(vk::PipelineStageFlags2::HOST)
                 .dst_access_mask(vk::AccessFlags2::HOST_READ)];
-            d.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&to_host));
+            d.cmd_pipeline_barrier2(
+                cmd,
+                &vk::DependencyInfo::default().memory_barriers(&to_host),
+            );
             if let Some(bp) = self.bench_probe.as_ref() {
                 bp.mark(cmd, 16);
             }
@@ -2585,7 +2606,11 @@ impl Motion {
         let run_warp =
             detail != AnalysisDetail::AllMode && stats.global[0].hypot(stats.global[1]) >= 0.499;
         unsafe {
-            let hold_fill = if earlier.is_some() { 16 } else { vk::WHOLE_SIZE };
+            let hold_fill = if earlier.is_some() {
+                16
+            } else {
+                vk::WHOLE_SIZE
+            };
             d.cmd_fill_buffer(cmd, flow.hold.handle, 0, hold_fill, 0);
             if let Some(e) = &earlier {
                 d.cmd_copy_buffer(cmd, e.hold.handle, flow.hold.handle, &[HOLD_CARRY]);
@@ -2933,7 +2958,11 @@ impl Motion {
             if classify {
                 let mut cp = p;
                 cp.flags = if local { 5 } else { 0 };
-                let hold_fill = if earlier.is_some() { 16 } else { vk::WHOLE_SIZE };
+                let hold_fill = if earlier.is_some() {
+                    16
+                } else {
+                    vk::WHOLE_SIZE
+                };
                 d.cmd_fill_buffer(cmd, flow.hold.handle, 0, hold_fill, 0);
                 if let Some(e) = &earlier {
                     d.cmd_copy_buffer(cmd, e.hold.handle, flow.hold.handle, &[HOLD_CARRY]);
@@ -2968,7 +2997,9 @@ impl Motion {
                         (v.height, 1),
                         (v.width, 1),
                     ];
-                    for (&pipeline, (gx, gy)) in self.resources.pipelines[11..14].iter().zip(dispatches) {
+                    for (&pipeline, (gx, gy)) in
+                        self.resources.pipelines[11..14].iter().zip(dispatches)
+                    {
                         d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
                         d.cmd_dispatch(cmd, gx, gy, 1);
                         compute_barrier(&d, cmd);
@@ -3170,7 +3201,11 @@ impl Motion {
             if classify {
                 let mut cp = p;
                 cp.flags = if local { 5 } else { 0 };
-                let hold_fill = if earlier.is_some() { 16 } else { vk::WHOLE_SIZE };
+                let hold_fill = if earlier.is_some() {
+                    16
+                } else {
+                    vk::WHOLE_SIZE
+                };
                 d.cmd_fill_buffer(cb, flow.hold.handle, 0, hold_fill, 0);
                 if let Some(e) = &earlier {
                     d.cmd_copy_buffer(cb, e.hold.handle, flow.hold.handle, &[HOLD_CARRY]);
@@ -3205,7 +3240,9 @@ impl Motion {
                         (v.height, 1),
                         (v.width, 1),
                     ];
-                    for (&pipeline, (gx, gy)) in self.resources.pipelines[11..14].iter().zip(dispatches) {
+                    for (&pipeline, (gx, gy)) in
+                        self.resources.pipelines[11..14].iter().zip(dispatches)
+                    {
                         d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline);
                         d.cmd_dispatch(cb, gx, gy, 1);
                         compute_barrier(d, cb);
@@ -3616,9 +3653,26 @@ impl Motion {
         if self.uncertain {
             return Err(Error::Invalid("motion engine lost a submission".into()));
         }
+        let (w, h) = (frame.width as usize, frame.height as usize);
+        let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+        let size = if ten { 2 } else { 1 };
+        let planes = if interleaved { 2 } else { 3 };
+        if frame.planes.len() != planes {
+            return Err(Error::Invalid("motion upload plane count".into()));
+        }
+        let fits = |p: &rpv_core::Plane, row: usize, rows: usize| {
+            p.stride >= row && p.stride * (rows - 1) + row <= p.data.len()
+        };
+        let luma_row = w * size;
+        let chroma_row = if interleaved { cw * 2 } else { cw } * size;
+        if !fits(&frame.planes[0], luma_row, h)
+            || frame.planes[1..].iter().any(|p| !fits(p, chroma_row, ch))
+        {
+            return Err(Error::Invalid("motion upload truncated plane".into()));
+        }
         let (uv_offset, _) = self.packed(if ten { 2 } else { 1 });
-        let pack_t0 = self.bench_probe.is_some().then(std::time::Instant::now);
-        let bytes = pack(frame, ten, interleaved, uv_offset as usize)?;
+        let uv_offset_us = uv_offset as usize;
+        let total_bytes = uv_offset_us + ch * cw * 2 * size;
         let uv_offset = u64::from(uv_offset);
         let i = self.next_upload;
         self.next_upload = (i + 1) % self.uploads.len();
@@ -3628,21 +3682,35 @@ impl Motion {
         if self.uploads[i]
             .1
             .as_ref()
-            .is_none_or(|b| b.size < bytes.len() as u64)
+            .is_none_or(|b| b.size < total_bytes as u64)
         {
             self.uploads[i].1 = Some(Buffer::new(
                 &self.ctx,
-                bytes.len() as u64,
+                total_bytes as u64,
                 vk::BufferUsageFlags::TRANSFER_SRC,
                 None,
             )?);
         }
-        let staging = self.uploads[i].1.as_ref().unwrap();
-        staging.write(&bytes)?;
+        let pack_t0 = self.bench_probe.is_some().then(std::time::Instant::now);
+        let src = {
+            let staging = self.uploads[i].1.as_mut().unwrap();
+            let dst = staging
+                .as_mut_slice()
+                .ok_or_else(|| Error::Invalid("motion upload staging not mapped".into()))?;
+            dst[h * luma_row..uv_offset_us].fill(0);
+            pack_into(
+                frame,
+                ten,
+                interleaved,
+                uv_offset_us,
+                &mut dst[..total_bytes],
+            );
+            staging.handle
+        };
         if let (Some(t0), Some(bp)) = (pack_t0, self.bench_probe.as_mut()) {
             bp.upload_pack_cpu_ms += t0.elapsed().as_secs_f64() * 1000.0;
         }
-        let (cmd, src) = (self.uploads[i].0, staging.handle);
+        let cmd = self.uploads[i].0;
         let format = if ten {
             vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16
         } else {
@@ -4193,30 +4261,19 @@ fn prepared_count(uploads: bool) -> usize {
     if uploads { 14 } else { 8 }
 }
 
-/// `frame`'s 4:2:0 planes as `synth` packs them: luma rows, then U/V interleaved; 10-bit
-/// samples in the high bits of 16 (P010).
-fn pack(
+/// Writes `frame`'s 4:2:0 planes directly into `out` in `synth`'s layout: luma rows, then U/V
+/// interleaved; 10-bit samples in the high bits of 16 (P010). Caller has already verified `frame`
+/// plane counts/extents and `out.len() == uv_offset + ch * cw * 2 * size`.
+fn pack_into(
     frame: &rpv_core::VideoFrame,
     ten: bool,
     interleaved: bool,
     uv_offset: usize,
-) -> Result<Vec<u8>> {
+    out: &mut [u8],
+) {
     let (w, h) = (frame.width as usize, frame.height as usize);
     let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
     let size = if ten { 2 } else { 1 };
-    let planes = if interleaved { 2 } else { 3 };
-    if frame.planes.len() != planes {
-        return Err(Error::Invalid("motion upload plane count".into()));
-    }
-    let fits = |p: &rpv_core::Plane, row: usize, rows: usize| {
-        p.stride >= row && p.stride * (rows - 1) + row <= p.data.len()
-    };
-    let chroma_row = if interleaved { cw * 2 } else { cw } * size;
-    if !fits(&frame.planes[0], w * size, h)
-        || frame.planes[1..].iter().any(|p| !fits(p, chroma_row, ch))
-    {
-        return Err(Error::Invalid("motion upload truncated plane".into()));
-    }
     // Low-aligned 10-bit planar samples move to the high bits; P010 already is.
     let shift = if ten && !interleaved { 6 } else { 0 };
     let put = |dst: &mut [u8], src: &[u8]| {
@@ -4234,18 +4291,25 @@ fn pack(
         }
     };
     let luma_row = w * size;
-    let mut out = vec![0u8; uv_offset + ch * cw * 2 * size];
     let (luma, chroma) = out.split_at_mut(uv_offset);
     let luma = &mut luma[..h * luma_row];
     let y = &frame.planes[0];
-    for (r, dst) in luma.chunks_exact_mut(luma_row).enumerate() {
-        put(dst, &y.data[r * y.stride..r * y.stride + luma_row]);
+    if shift == 0 && y.stride == luma_row {
+        luma.copy_from_slice(&y.data[..h * luma_row]);
+    } else {
+        for (r, dst) in luma.chunks_exact_mut(luma_row).enumerate() {
+            put(dst, &y.data[r * y.stride..r * y.stride + luma_row]);
+        }
     }
     let uv_row = cw * 2 * size;
     if interleaved {
         let uv = &frame.planes[1];
-        for (r, dst) in chroma.chunks_exact_mut(uv_row).enumerate() {
-            put(dst, &uv.data[r * uv.stride..r * uv.stride + uv_row]);
+        if shift == 0 && uv.stride == uv_row {
+            chroma.copy_from_slice(&uv.data[..ch * uv_row]);
+        } else {
+            for (r, dst) in chroma.chunks_exact_mut(uv_row).enumerate() {
+                put(dst, &uv.data[r * uv.stride..r * uv.stride + uv_row]);
+            }
         }
     } else {
         let (u, v) = (&frame.planes[1], &frame.planes[2]);
@@ -4262,7 +4326,6 @@ fn pack(
             }
         }
     }
-    Ok(out)
 }
 
 #[cfg(test)]

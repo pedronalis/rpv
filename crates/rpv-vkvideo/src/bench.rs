@@ -262,8 +262,7 @@ pub fn generate_synthetic_frame(
                 let diag = ((wx * 0.7 + wy * 0.3).rem_euclid(64.0) - 32.0).abs();
                 let line = if diag < 1.6 { -58.0 } else { 0.0 };
                 // Subtle deterministic hash grain (~2 levels)
-                let hval = (wx.round() as i32)
-                    .wrapping_mul(73856093)
+                let hval = (wx.round() as i32).wrapping_mul(73856093)
                     ^ (wy.round() as i32).wrapping_mul(19349663);
                 let grain = ((hval & 3) as f32 - 1.5) * 1.4;
                 base + line + grain
@@ -362,69 +361,72 @@ impl CanvasRig {
         let d = &ctx.device;
         let pool = CommandPool::new(ctx, ctx.compute_family)?;
         let cmd = pool.allocate(1)?[0];
-        let fence = unsafe { d.create_fence(&vk::FenceCreateInfo::default(), None) }.map_err(vk_error)?;
+        let fence =
+            unsafe { d.create_fence(&vk::FenceCreateInfo::default(), None) }.map_err(vk_error)?;
 
-        let make_img = |usage: vk::ImageUsageFlags| -> Result<(vk::Image, vk::DeviceMemory, vk::ImageView)> {
-            let img = unsafe {
-                d.create_image(
-                    &vk::ImageCreateInfo::default()
-                        .image_type(vk::ImageType::TYPE_2D)
-                        .format(vk::Format::R16G16B16A16_SFLOAT)
-                        .extent(vk::Extent3D {
-                            width: cw,
-                            height: ch,
-                            depth: 1,
-                        })
-                        .mip_levels(1)
-                        .array_layers(1)
-                        .samples(vk::SampleCountFlags::TYPE_1)
-                        .tiling(vk::ImageTiling::OPTIMAL)
-                        .usage(usage)
-                        .initial_layout(vk::ImageLayout::UNDEFINED),
-                    None,
-                )
-            }
-            .map_err(vk_error)?;
-            let req = unsafe { d.get_image_memory_requirements(img) };
-            let ty = memory_type(ctx, req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
-            let mem = unsafe {
-                d.allocate_memory(
-                    &vk::MemoryAllocateInfo::default()
-                        .allocation_size(req.size)
-                        .memory_type_index(ty),
-                    None,
-                )
-            }
-            .map_err(vk_error)?;
-            unsafe { d.bind_image_memory(img, mem, 0) }.map_err(vk_error)?;
-            let view = unsafe {
-                d.create_image_view(
-                    &vk::ImageViewCreateInfo::default()
-                        .image(img)
-                        .view_type(vk::ImageViewType::TYPE_2D)
-                        .format(vk::Format::R16G16B16A16_SFLOAT)
-                        .subresource_range(
-                            vk::ImageSubresourceRange::default()
-                                .aspect_mask(vk::ImageAspectFlags::COLOR)
-                                .level_count(1)
-                                .layer_count(1),
-                        ),
-                    None,
-                )
-            }
-            .map_err(vk_error)?;
-            Ok((img, mem, view))
-        };
+        let make_img =
+            |usage: vk::ImageUsageFlags| -> Result<(vk::Image, vk::DeviceMemory, vk::ImageView)> {
+                let img = unsafe {
+                    d.create_image(
+                        &vk::ImageCreateInfo::default()
+                            .image_type(vk::ImageType::TYPE_2D)
+                            .format(vk::Format::R16G16B16A16_SFLOAT)
+                            .extent(vk::Extent3D {
+                                width: cw,
+                                height: ch,
+                                depth: 1,
+                            })
+                            .mip_levels(1)
+                            .array_layers(1)
+                            .samples(vk::SampleCountFlags::TYPE_1)
+                            .tiling(vk::ImageTiling::OPTIMAL)
+                            .usage(usage)
+                            .initial_layout(vk::ImageLayout::UNDEFINED),
+                        None,
+                    )
+                }
+                .map_err(vk_error)?;
+                let req = unsafe { d.get_image_memory_requirements(img) };
+                let ty = memory_type(
+                    ctx,
+                    req.memory_type_bits,
+                    vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                )?;
+                let mem = unsafe {
+                    d.allocate_memory(
+                        &vk::MemoryAllocateInfo::default()
+                            .allocation_size(req.size)
+                            .memory_type_index(ty),
+                        None,
+                    )
+                }
+                .map_err(vk_error)?;
+                unsafe { d.bind_image_memory(img, mem, 0) }.map_err(vk_error)?;
+                let view = unsafe {
+                    d.create_image_view(
+                        &vk::ImageViewCreateInfo::default()
+                            .image(img)
+                            .view_type(vk::ImageViewType::TYPE_2D)
+                            .format(vk::Format::R16G16B16A16_SFLOAT)
+                            .subresource_range(
+                                vk::ImageSubresourceRange::default()
+                                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                                    .level_count(1)
+                                    .layer_count(1),
+                            ),
+                        None,
+                    )
+                }
+                .map_err(vk_error)?;
+                Ok((img, mem, view))
+            };
 
-        let (img_a, mem_a, view_a) = make_img(
-            vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
-        )?;
-        let (img_b, mem_b, view_b) = make_img(
-            vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
-        )?;
-        let (img_dst, mem_dst, view_dst) = make_img(
-            vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_SRC,
-        )?;
+        let (img_a, mem_a, view_a) =
+            make_img(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST)?;
+        let (img_b, mem_b, view_b) =
+            make_img(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST)?;
+        let (img_dst, mem_dst, view_dst) =
+            make_img(vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_SRC)?;
 
         let byte_len = u64::from(cw) * u64::from(ch) * 8;
         let stage_src = Buffer::new(ctx, byte_len, vk::BufferUsageFlags::TRANSFER_SRC, None)?;
@@ -893,13 +895,14 @@ fn compute_budgets(passes: &BTreeMap<String, PassMetric>, is_4k_src: bool) -> Ve
 
     let mk = |mode: &str, analysis: f64, per_source: f64, per_refresh: f64| -> ModeBudget {
         let est_refreshes = (per_source / REFRESH_BUDGET_MS).ceil().max(1.0) as u32;
-        let status = if per_source <= FRAME_BUDGET_MS * 0.8 && per_refresh <= REFRESH_BUDGET_MS * 0.8 {
-            "FITS"
-        } else if per_source <= FRAME_BUDGET_MS && per_refresh <= REFRESH_BUDGET_MS {
-            "TIGHT"
-        } else {
-            "OVER"
-        };
+        let status =
+            if per_source <= FRAME_BUDGET_MS * 0.8 && per_refresh <= REFRESH_BUDGET_MS * 0.8 {
+                "FITS"
+            } else if per_source <= FRAME_BUDGET_MS && per_refresh <= REFRESH_BUDGET_MS {
+                "TIGHT"
+            } else {
+                "OVER"
+            };
         ModeBudget {
             mode: mode.to_owned(),
             analysis_ms: analysis,
@@ -935,7 +938,13 @@ pub fn run_benchmark(cfg: &BenchConfig) -> Result<BenchReport> {
 
         let pan_frames_cpu: Vec<_> = (0..3)
             .map(|i| {
-                generate_synthetic_frame(prof.src_w, prof.src_h, prof.ten_bit, SceneKind::PanSlow, i)
+                generate_synthetic_frame(
+                    prof.src_w,
+                    prof.src_h,
+                    prof.ten_bit,
+                    SceneKind::PanSlow,
+                    i,
+                )
             })
             .collect();
         let mut pan_frames_gpu = Vec::with_capacity(3);
@@ -944,7 +953,12 @@ pub fn run_benchmark(cfg: &BenchConfig) -> Result<BenchReport> {
             let g = motion.upload(cpu)?;
             let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
             let t = motion.take_bench_timings()?;
-            push_pass(&mut samples, "upload_pack_cpu", t.upload_pack_cpu_ms, wall_ms);
+            push_pass(
+                &mut samples,
+                "upload_pack_cpu",
+                t.upload_pack_cpu_ms,
+                wall_ms,
+            );
             pan_frames_gpu.push(g);
         }
 
@@ -1048,7 +1062,11 @@ pub fn run_benchmark(cfg: &BenchConfig) -> Result<BenchReport> {
             let i0 = iter % 3;
             let i1 = (iter + 1) % 3;
             let i2 = (iter + 2) % 3;
-            let (a, b, c) = (&pan_frames_gpu[i0], &pan_frames_gpu[i1], &pan_frames_gpu[i2]);
+            let (a, b, c) = (
+                &pan_frames_gpu[i0],
+                &pan_frames_gpu[i1],
+                &pan_frames_gpu[i2],
+            );
 
             let t0 = Instant::now();
             let pair = motion.analyze(a, b)?;
@@ -1112,20 +1130,41 @@ pub fn run_benchmark(cfg: &BenchConfig) -> Result<BenchReport> {
                         + t.warp_rows_ms
                         + t.warp_cols_ms
                 };
-                push_pass(&mut samples, "analysis_steady", gpu_sum(&ts_steady), steady_wall);
+                push_pass(
+                    &mut samples,
+                    "analysis_steady",
+                    gpu_sum(&ts_steady),
+                    steady_wall,
+                );
                 push_pass(
                     &mut samples,
                     "analysis_camera_only",
                     gpu_sum(&tcam),
                     cam_analysis_wall,
                 );
-                push_pass(&mut samples, "analysis_all", gpu_sum(&tall), all_analysis_wall);
+                push_pass(
+                    &mut samples,
+                    "analysis_all",
+                    gpu_sum(&tall),
+                    all_analysis_wall,
+                );
                 if let Some(bw) = blend_wall {
-                    push_pass(&mut samples, "blend_align", tb.blend_align_ms, tb.blend_align_ms);
-                    push_pass(&mut samples, "blend_mean", tb.blend_mean_ms, tb.blend_mean_ms);
+                    push_pass(
+                        &mut samples,
+                        "blend_align",
+                        tb.blend_align_ms,
+                        tb.blend_align_ms,
+                    );
+                    push_pass(
+                        &mut samples,
+                        "blend_mean",
+                        tb.blend_mean_ms,
+                        tb.blend_mean_ms,
+                    );
                     push_pass(&mut samples, "blend_max", tb.blend_max_ms, tb.blend_max_ms);
                     push_pass(&mut samples, "blend_mix", tb.blend_mix_ms, tb.blend_mix_ms);
-                    let bt = tb.blend_align_ms + tb.blend_mean_ms + tb.blend_max_ms + tb.blend_mix_ms;
+                    let bt =
+                        tb.blend_align_ms + tb.blend_mean_ms + tb.blend_max_ms + tb.blend_mix_ms;
                     push_pass(&mut samples, "blend_total", bt, bw);
                 }
                 if let Some(sw) = synth_wall {
@@ -1265,7 +1304,13 @@ pub fn format_summary(report: &BenchReport) -> String {
             let _ = writeln!(
                 s,
                 "    {:<10} verdict={:<6} global=[{:.2}, {:.2}] consistent={:.3} camera={:.3} warp={:#018x}",
-                q.scene, q.verdict, q.global[0], q.global[1], q.consistent, q.camera, q.warp_checksum
+                q.scene,
+                q.verdict,
+                q.global[0],
+                q.global[1],
+                q.consistent,
+                q.camera,
+                q.warp_checksum
             );
         }
     }
@@ -1416,7 +1461,11 @@ pub fn to_json(report: &BenchReport) -> String {
             let _ = writeln!(s, "        }}{comma}");
         }
         let _ = writeln!(s, "      ]");
-        let pcomma = if pi + 1 < report.profiles.len() { "," } else { "" };
+        let pcomma = if pi + 1 < report.profiles.len() {
+            ","
+        } else {
+            ""
+        };
         let _ = writeln!(s, "    }}{pcomma}");
     }
     let _ = writeln!(s, "  ]");
@@ -1844,14 +1893,16 @@ pub fn compare_reports(before: &BenchReport, after: &BenchReport) -> CompareResu
                 aq.scene, aq.verdict, verdict_ok, cam_err, warp_exact, epe
             );
             if !bq.blend_samples.is_empty() && !aq.blend_samples.is_empty() {
-                let (psnr, max_d) = psnr_and_max_diff(&bq.blend_samples, &aq.blend_samples, peak_luma);
+                let (psnr, max_d) =
+                    psnr_and_max_diff(&bq.blend_samples, &aq.blend_samples, peak_luma);
                 if psnr < 52.0 || max_d > 1.5 {
                     passed = false;
                 }
                 let _ = write!(s, " blend_psnr={psnr:.1}dB(max={max_d:.2})");
             }
             if !bq.synth_samples.is_empty() && !aq.synth_samples.is_empty() {
-                let (psnr, max_d) = psnr_and_max_diff(&bq.synth_samples, &aq.synth_samples, peak_luma);
+                let (psnr, max_d) =
+                    psnr_and_max_diff(&bq.synth_samples, &aq.synth_samples, peak_luma);
                 if psnr < 52.0 || max_d > 1.5 {
                     passed = false;
                 }

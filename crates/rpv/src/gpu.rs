@@ -417,9 +417,9 @@ impl Gpu {
         if has_hdr_metadata {
             dev_exts.push(ext::hdr_metadata::NAME.as_ptr());
         }
-        let queue_count =
-            unsafe { instance.get_physical_device_queue_family_properties(pdev) }[family as usize]
-                .queue_count;
+        let queue_count = unsafe { instance.get_physical_device_queue_family_properties(pdev) }
+            [family as usize]
+            .queue_count;
         let compute_queue_index = u32::from(queue_count >= 2);
         let main_prio = [1.0, 0.0];
         let main_count = if compute_queue_index == 1 { 2 } else { 1 };
@@ -1504,13 +1504,10 @@ impl Gpu {
     /// or while the picture is drawn without the image graph.
     pub fn picture_cost_ns(&self) -> (Option<u64>, Option<u64>, u64) {
         let chain = rpv::interp::chain_ahead() && !self.paired_engaged();
-        let picture = self.profile.as_ref().and_then(|p| {
-            if chain {
-                p.final_ns()
-            } else {
-                p.picture_ns()
-            }
-        });
+        let picture = self
+            .profile
+            .as_ref()
+            .and_then(|p| if chain { p.final_ns() } else { p.picture_ns() });
         let synth = self
             .profile
             .as_ref()
