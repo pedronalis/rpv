@@ -49,6 +49,8 @@ pub struct Settings {
     pub dither: bool,
     /// Legacy parameter carrier; production uses enabled and restore defaults.
     pub deband: rpv_image::noise::Deband,
+    /// Content-adaptive 8x8 luma and 4x4 chroma block-boundary deblocking, independent of slice QP.
+    pub deblock: bool,
     pub clean: bool,
     /// Stroke-contour cleanup on the luma plane; its grain-model limit is per frame.
     pub dering: bool,
@@ -215,7 +217,7 @@ impl Plan {
     pub(crate) fn bindings(&self, mode: usize) -> (usize, usize) {
         let horizontal = self.scaler_source[0] != self.settings.output[0];
         match mode {
-            0 | 8..=17 => (0, 0),
+            0 | 8..=17 | 20 => (0, 0),
             1 => (0, usize::from(self.float_extents.len() > 1)),
             2 => {
                 if horizontal {
@@ -486,13 +488,13 @@ pub(crate) fn restore_bytes(settings: &Settings) -> u64 {
     if settings.neural && settings.edge {
         return 0;
     }
-    // The network is one stage standing in for cleanup and contour.
-    let (clean, dering) = if settings.neural {
-        (true, false)
+    // The network is one stage standing in for deblock, cleanup and contour.
+    let (deblock, clean, dering) = if settings.neural {
+        (false, true, false)
     } else {
-        (settings.clean, settings.dering)
+        (settings.deblock, settings.clean, settings.dering)
     };
-    if !(settings.deband.enabled || clean || dering || settings.denoise)
+    if !(settings.deband.enabled || deblock || clean || dering || settings.denoise)
         || s.subsampling != [1, 1]
         || !matches!(s.depth, 8 | 10)
         || s.packing == Packing::Gbr
@@ -502,10 +504,11 @@ pub(crate) fn restore_bytes(settings: &Settings) -> u64 {
     let [w, h] = s.extent;
     4 * u64::from(w.div_ceil(2))
         * u64::from(h + h.div_ceil(2))
-        * if u64::from(clean)
+        * if u64::from(deblock)
+            + u64::from(clean)
             + u64::from(dering)
             + u64::from(settings.denoise)
-            + u64::from(settings.guard && (clean || dering || settings.denoise))
+            + u64::from(settings.guard && (deblock || clean || dering || settings.denoise))
             + u64::from(settings.deband.enabled)
             >= 2
         {
@@ -593,6 +596,7 @@ pub(crate) mod tests {
             antiring: 1.0,
             dither: false,
             deband: Default::default(),
+            deblock: false,
             clean: false,
             dering: false,
             denoise: false,

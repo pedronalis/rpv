@@ -91,17 +91,22 @@ fn compact_code(plane:u32,x:u32,y:u32,base:u32)->f32 {
  else {word=restored[base+params[41u]+y*row+x];lane=plane-1u;}
  return unpack2x16unorm(word)[lane]*f32((1u<<params[8u])-1u);
 }
+fn clean_source(plane:u32,x:u32,y:u32)->f32 {
+ if deblock_active() {return compact_code(plane,x,y,region_base(4096u));}
+ return source_code(plane,x,y);
+}
 fn clean_code(plane:u32,x:u32,y:u32,base:u32)->f32 {
  // Reapply the cap after UNORM16 rounding, including tiny steps after a scene cut.
- let center=source_code(plane,x,y);
+ let center=clean_source(plane,x,y);
  let qp=clean_qp_params(plane,vec2(x,y));
  let limit=qp.x*0.25*f32(1u<<(params[8u]-8u))*qp.y;
  return clamp(compact_code(plane,x,y,base),center-limit,center+limit);
 }
 fn dering_active()->bool {return (params[838u]&1u)!=0u;}
+fn deblock_active()->bool {return (params[838u]&2048u)!=0u;}
 fn anime_source_detail()->bool {return (params[838u]&256u)!=0u;}
 fn gentle_sd_cleanup()->bool {return (params[838u]&512u)!=0u;}
-// Output region of a restore stage (params[838]: bit 2 contour, bit 3 cleanup).
+// Output region of a restore stage (params[838]: bit 2 contour/last, bit 3 cleanup, bit 12 deblock).
 fn region_base(bit:u32)->u32 {return select(0u,compact_words(),(params[838u]&bit)!=0u);}
 fn sample_code(plane:u32,x:u32,y:u32)->f32 {
  if params[39u]==0u||((params[835u]&4u)==0u&&!clean_active()) {return source_code(plane,x,y);}
@@ -110,6 +115,7 @@ fn sample_code(plane:u32,x:u32,y:u32)->f32 {
 }
 fn dering_source(plane:u32,x:u32,y:u32)->f32 {
  if clean_active() {return clean_code(plane,x,y,region_base(8u));}
+ if deblock_active() {return compact_code(plane,x,y,region_base(4096u));}
  return source_code(plane,x,y);
 }
 fn deband_source(plane:u32,x:u32,y:u32)->f32 {
@@ -118,7 +124,7 @@ fn deband_source(plane:u32,x:u32,y:u32)->f32 {
 }
 // Radius-one bilateral in native code units, matching clean/clean_qp FP64 CPU oracles.
 fn restore_clean(plane:u32,at:vec2<u32>,size:vec2<u32>)->f32 {
- let center=source_code(plane,at.x,at.y);
+ let center=clean_source(plane,at.x,at.y);
  let maximum=f32((1u<<params[8u])-1u);
  let qp=clean_qp_params(plane,at);
  if qp.x<=0.0||qp.y<=0.0 {return center/maximum;}
@@ -128,7 +134,7 @@ fn restore_clean(plane:u32,at:vec2<u32>,size:vec2<u32>)->f32 {
  for(var dy=-1;dy<=1;dy++) {
   for(var dx=-1;dx<=1;dx++) {
    let pos=vec2<u32>(clamp(vec2<i32>(at)+vec2(dx,dy),vec2(0),vec2<i32>(size)-vec2(1)));
-   let neighbor=source_code(plane,pos.x,pos.y);let distance=(neighbor-center)/sigma;
+   let neighbor=clean_source(plane,pos.x,pos.y);let distance=(neighbor-center)/sigma;
    if abs(distance)>=3.0 {continue;}
    let spatial=select(0.5,1.0,dx==0)*select(0.5,1.0,dy==0);
    let weight=spatial*exp(-0.5*distance*distance);

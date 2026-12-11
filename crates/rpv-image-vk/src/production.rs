@@ -225,13 +225,29 @@ pub enum Input<'a> {
 }
 const GUIDED_CONVERSION: usize = 18;
 const DIRECT_ENCODE_2X: usize = 19;
-const PIPELINE_COUNT: usize = 20;
+const DEBLOCK_PASS: usize = 20;
+const PIPELINE_COUNT: usize = 21;
 const FRAME_SLOTS: usize = 2;
 /// Modes whose shaders sample bindings 1..=3 (`source.views`); all other modes read only
 /// immutable internal images/buffers and never need per-frame descriptor updates.
 /// Mode 16 (`neural_output`) reads source luma/chroma for anime detail preservation and chroma;
-/// mode 17 (`guard`) reads source luma to restore texture below the grain floor.
-const SOURCE_MODES: [usize; 12] = [0, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, DIRECT_ENCODE_2X];
+/// mode 17 (`guard`) reads source luma to restore texture below the grain floor;
+/// mode 20 (`deblock`) reads source luma/chroma for block-boundary deblocking.
+const SOURCE_MODES: [usize; 13] = [
+    0,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    DIRECT_ENCODE_2X,
+    DEBLOCK_PASS,
+];
 
 fn linear_fp16_for(settings: &crate::graph::Settings) -> bool {
     if !settings.linear_fp16 {
@@ -269,7 +285,7 @@ fn pipeline_targets_linear(settings: &crate::graph::Settings, index: usize) -> b
     };
     let mode = if index == GUIDED_CONVERSION { 0 } else { index };
     let out_index = match mode {
-        0 | 8..=17 => 0,
+        0 | 8..=17 | DEBLOCK_PASS => 0,
         1 => usize::from(polar_scale || horizontal || vertical),
         2 => usize::from(!horizontal),
         3 | 5 | 6 | 7 => linear_index,
@@ -326,6 +342,7 @@ pub(crate) fn required_passes(settings: &crate::graph::Settings) -> [bool; PIPEL
         has_restore && settings.guard,              // 17: grain guard
         !settings.edge && settings.guides_chroma(), // 18: guided chroma conversion
         can_direct_2x,                              // 19: fused 2x neural direct encode
+        has_restore && settings.deblock && !settings.neural, // 20: content-adaptive deblock
     ]
 }
 
@@ -454,6 +471,7 @@ impl PreparedShaders {
             let neural_pre = req[15].then(|| shader!("production-pass-15"));
             let neural_post = req[16].then(|| shader!("production-pass-16"));
             let guard = req[17].then(|| shader_plain!("production-pass-17"));
+            let deblock = req[DEBLOCK_PASS].then(|| shader_plain!("production-pass-20"));
             let passes = [
                 req[1].then(|| shader!("production-pass-1")),
                 req[2].then(|| shader!("production-pass-2")),
@@ -478,6 +496,7 @@ impl PreparedShaders {
                     guard,
                     guided,
                     direct_encode_2x,
+                    deblock,
                 ])
                 .enumerate()
                 .filter_map(|(index, bytes)| Some((index, bytes?)))
@@ -1523,6 +1542,10 @@ impl Pipeline {
     fn deband_active(&self) -> bool {
         self.plan.settings.deband.enabled && self.plan.restore_bytes() != 0
     }
+    /// Content-adaptive 8x8/4x4 block-boundary deblocking, independent of slice QP.
+    fn deblock_active(&self) -> bool {
+        !self.neural_on() && self.plan.settings.deblock && self.plan.restore_bytes() != 0
+    }
     /// The contour cleanup runs whenever it is set and the source can be restored: it
     /// does not depend on the quantizer, so the zero-strength shortcut never skips it.
     fn dering_active(&self) -> bool {
@@ -1545,7 +1568,8 @@ impl Pipeline {
         self.plan.settings.guard
             && self.guard_floor
             && self.plan.restore_bytes() != 0
-            && (self.clean_active()
+            && (self.deblock_active()
+                || self.clean_active()
                 || self.neural_on()
                 || self.dering_active()
                 || self.denoise_active())
@@ -1614,37 +1638,35 @@ impl Pipeline {
     }
     fn restore_flags(&mut self) {
         let active = self.restore_active();
+        let deblock = self.deblock_active();
+        let clean_or_neural = self.clean_active() || self.neural_on();
+        let dering = self.dering_active();
+        let denoise = self.denoise_active();
+        let guard = self.guard_active();
         let deband = self.deband_active();
         let preserve_anime = self.anime_detail_active();
         let s = self.plan.settings.source;
         self.params[835] =
             u32::from(deband) | (u32::from(self.plan.settings.clean || self.neural_on()) << 1);
-        // Bit 2: the restored luma sits in compact region 0 (deband, guard, noise reducer or
-        // contour last).
-        self.params[835] |= u32::from(
-            deband || self.dering_active() || self.denoise_active() || self.guard_active(),
-        ) << 2;
+        // Bit 2: the final restored picture sits in compact region 0 (deband, guard, noise
+        // reducer, contour, or deblock when cleanup did not run after it).
+        self.params[835] |=
+            u32::from(deband || dering || denoise || guard || (deblock && !clean_or_neural)) << 2;
         self.params[837] = u32::from(
-            (active || deband || self.dering_active() || self.denoise_active() || self.plan.edge())
+            (active || deband || deblock || dering || denoise || self.plan.edge())
                 && self.plan.settings.guides_chroma(),
         );
-        // Stages run cleanup, contour, noise reducer, guard, deband. The last active one writes
-        // region 0 and each earlier one the other region, so two regions serve all five.
-        let stages = [
-            self.clean_active() || self.neural_on(),
-            self.dering_active(),
-            self.denoise_active(),
-            self.guard_active(),
-            deband,
-        ];
+        // Stages run deblock, cleanup/neural, contour, noise reducer, guard, deband. The last
+        // active one writes region 0 and each earlier one alternates, so two regions serve all.
+        let stages = [deblock, clean_or_neural, dering, denoise, guard, deband];
         let settings = &self.plan.settings;
         let [width, height] = s.visible;
         let [out_width, out_height] = settings.output;
         // The contour and noise reducer share a lighter dose when a large SD upscale
         // would magnify the loss of fine detail in their residuals.
         let gentle = self.gentle_cleanup_codec
-            && stages[1]
             && stages[2]
+            && stages[3]
             && height <= 576
             && out_width >= 2 * width
             && out_height >= 2 * height
@@ -1666,29 +1688,37 @@ impl Pipeline {
             let before = stages[..index].iter().filter(|on| **on).count();
             u32::from((count - before) % 2 == 0)
         };
-        // Bit 0: a compact luma stage precedes deband (contour, noise reducer or guard); bit 2
-        // is the region of the one nearest to it. Bits 4 and 5 serve the stages after the
-        // contour: its own region and whether it ran. Bits 6 and 7 do the same for the noise
-        // reducer, which the guard reads. Bit 8 preserves the source chroma whenever the
-        // anime network actually supplies the picture. Bit 9 selects the lighter dose.
-        let last = if stages[3] {
-            3
+        // Bit 0: a compact stage other than cleanup directly precedes deband (contour, noise
+        // reducer, guard, or deblock when cleanup did not run); bit 2 is its output region.
+        // Bit 3: cleanup/neural region. Bits 4/5: contour region and active flag. Bits 6/7: noise
+        // reducer region and active flag. Bit 8: preserve anime source detail. Bit 9: gentle SD
+        // cleanup. Bit 10: guard floor present. Bits 11/12: deblock active flag and region.
+        let (compact_before_deband, last) = if stages[4] {
+            (true, 4)
+        } else if stages[3] {
+            (true, 3)
         } else if stages[2] {
-            2
+            (true, 2)
+        } else if stages[1] {
+            (false, 1)
+        } else if stages[0] {
+            (true, 0)
         } else {
-            1
+            (false, 0)
         };
-        self.params[838] = u32::from(stages[1] || stages[2] || stages[3])
-            | (u32::from(stages[1] && self.dering_grain) << 1)
-            | (region(last) << 2)
-            | (region(0) << 3)
-            | (region(1) << 4)
-            | (u32::from(stages[1]) << 5)
-            | (region(2) << 6)
-            | (u32::from(stages[2]) << 7)
+        self.params[838] = u32::from(compact_before_deband)
+            | (u32::from(stages[2] && self.dering_grain) << 1)
+            | (u32::from(compact_before_deband && region(last) != 0) << 2)
+            | (region(1) << 3)
+            | (region(2) << 4)
+            | (u32::from(stages[2]) << 5)
+            | (region(3) << 6)
+            | (u32::from(stages[3]) << 7)
             | (u32::from(preserve_anime) << 8)
             | (u32::from(gentle) << 9)
-            | (u32::from(self.plan.settings.guard && self.guard_floor) << 10);
+            | (u32::from(self.plan.settings.guard && self.guard_floor) << 10)
+            | (u32::from(stages[0]) << 11)
+            | (u32::from(stages[0] && region(0) != 0) << 12);
     }
     fn cpu_upload_words(&self, bytes_len: u64) -> Result<[u32; 10]> {
         let s = self.plan.settings.source;
@@ -1739,7 +1769,7 @@ impl Pipeline {
             let params_buf = self.params_buffers[slot];
             let upload_buf = self.upload_buffers[slot];
             for mode in (0..if self.plan.neural() { 17 } else { 15 })
-                .chain([17])
+                .chain([17, DEBLOCK_PASS])
                 .chain(self.plan.neural_2x().then_some(DIRECT_ENCODE_2X))
             {
                 self.write_set(mode, self.sets[slot][mode], source, upload_buf, params_buf);
@@ -1919,6 +1949,9 @@ impl Pipeline {
                         self.record_neural_steps(cb, 0..self.neural_steps())?;
                     }
                     self.neural_output(cb);
+                }
+                if self.deblock_active() {
+                    self.stage(cb, DEBLOCK_PASS as u32, extent);
                 }
                 if self.clean_active() {
                     self.stage(cb, 9, extent);
@@ -4191,7 +4224,21 @@ mod tests {
 
     #[test]
     fn source_modes_include_every_source_sampling_pass() {
-        for mode in [0, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, DIRECT_ENCODE_2X] {
+        for mode in [
+            0,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            DIRECT_ENCODE_2X,
+            DEBLOCK_PASS,
+        ] {
             assert!(
                 SOURCE_MODES.contains(&mode),
                 "mode {mode} samples bindings 1..=3 and must be updated on Input::Gpu switches"
@@ -4235,5 +4282,70 @@ mod tests {
         p.copy_buffer_host(p.upload_buffers[src_slot], p.active_upload_buf(), len)
             .unwrap();
         assert_eq!(&slot1_mem[..payload.len()], payload.as_slice());
+    }
+
+    #[test]
+    fn deblock_orders_first_and_alternates_regions_across_every_combination() {
+        use ash::vk::Handle;
+        let q = Some(rpv_image::restore::level::Quantizer::h26x(
+            rpv_image::restore::level::Codec::Hevc,
+            40,
+        ));
+        let (_, mut p) = fixture();
+        p.params = vec![0; 840];
+        for (i, pipeline) in p.shaders.pipelines.iter_mut().enumerate() {
+            *pipeline = vk::Pipeline::from_raw(i as u64 + 1);
+        }
+        p.set_guard_floor(&[1.2; 8]);
+        for mask in 0..32_u32 {
+            let (clean, dering, denoise, guard, deband) = (
+                mask & 1 != 0,
+                mask & 2 != 0,
+                mask & 4 != 0,
+                mask & 8 != 0,
+                mask & 16 != 0,
+            );
+            let mut s = p.plan.settings.clone();
+            s.deblock = true;
+            s.clean = clean;
+            s.dering = dering;
+            s.denoise = denoise;
+            s.guard = guard;
+            s.deband.enabled = deband;
+            p.plan = Plan::new(s, 0).unwrap();
+            p.prepare_compression(1, if clean { q } else { None }, 0.0);
+            p.restore_flags();
+            assert!(p.deblock_active());
+            assert_eq!(p.params[838] & 2048, 2048);
+            let active = [true, clean, dering, denoise, guard, deband];
+            let count = active.iter().filter(|on| **on).count();
+            // Deblock is stage 0: writes region 0 iff total active stages is odd.
+            assert_eq!((p.params[838] >> 12) & 1, u32::from(count % 2 == 0));
+            // Bit 2 of params[835] is 0 only when `clean` is the sole stage after deblock.
+            let clean_last = clean && !dering && !denoise && !guard && !deband;
+            assert_eq!((p.params[835] >> 2) & 1, u32::from(!clean_last));
+            let mut expected = vec![vk::Pipeline::from_raw(DEBLOCK_PASS as u64 + 1)];
+            if clean {
+                expected.push(vk::Pipeline::from_raw(10));
+            }
+            if dering {
+                expected.push(vk::Pipeline::from_raw(if denoise || guard { 13 } else { 11 }));
+            }
+            if denoise {
+                expected.push(vk::Pipeline::from_raw(12));
+            }
+            if guard {
+                expected.push(vk::Pipeline::from_raw(18));
+            }
+            if deband {
+                expected.push(vk::Pipeline::from_raw(9));
+            }
+            expected.push(vk::Pipeline::from_raw(1));
+            BINDS.with(|v| v.borrow_mut().clear());
+            unsafe {
+                p.record_video(vk::CommandBuffer::null()).unwrap();
+            }
+            BINDS.with(|v| assert_eq!(*v.borrow(), expected, "mask={mask}"));
+        }
     }
 }

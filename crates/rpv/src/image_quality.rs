@@ -362,6 +362,7 @@ pub fn request_with(
                 enabled: options.deband,
                 ..Default::default()
             },
+            deblock: options.clean && options.dering,
             clean: options.clean,
             dering: options.dering,
             // Denoise remains capped at 1080p (and off by default); grain guard protects

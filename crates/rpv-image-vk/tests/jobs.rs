@@ -163,6 +163,7 @@ fn extended_h273_matrices_primaries_and_gbr_matrix_normalization_build_cleanly()
             antiring: 1.0,
             dither: false,
             deband: Default::default(),
+            deblock: false,
             clean: false,
             dering: false,
             denoise: false,

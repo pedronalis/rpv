@@ -2,6 +2,8 @@
 use crate::{Error, Result};
 mod chroma;
 pub use chroma::{chroma_guided, chroma_guided_at};
+pub mod deblock;
+pub use deblock::{deblock, deblock_chroma, deblock_luma};
 mod denoise;
 pub use denoise::denoise;
 mod dering;

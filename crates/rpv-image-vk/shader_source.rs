@@ -169,6 +169,27 @@ pub fn native_fma(words: &[u32]) -> Vec<u32> {
 /// The production shader for the noise-reducer and grain-guard stages (modes 11, 12 and 17): the same text
 /// plus the denoise module, with the restore entry also taking those modes. Every other
 /// mode is built from the unmodified text, so its code is byte-for-byte what it was.
+#[allow(dead_code)]
+pub fn with_deblock(production: &str) -> String {
+    let preload = "if dispatch.mode==1u {polar_preload_rgb(gid.xy,local);}";
+    let entry =
+        "if dispatch.mode==8u||dispatch.mode==9u||dispatch.mode==10u {restore_planes(at);return;}";
+    assert_eq!(production.matches(preload).count(), 1);
+    assert_eq!(production.matches(entry).count(), 1);
+    format!(
+        "{}\n{}",
+        production
+            .replace(
+                preload,
+                &format!("{preload}\n if dispatch.mode==20u {{deblock_preload(gid.xy,local);}}"),
+            )
+            .replace(
+                entry,
+                &format!("if dispatch.mode==20u {{restore_deblock_planes(at);return;}}\n {entry}"),
+            ),
+        include_str!("src/deblock.wgsl"),
+    )
+}
 pub fn with_denoise(production: &str) -> String {
     let preload = "if dispatch.mode==1u {polar_preload_rgb(gid.xy,local);}";
     let entry =
@@ -385,7 +406,7 @@ pub fn without_dead_branches(module: &mut naga::Module) {
 }
 /// Freeze immutable pass/transfer selectors before the driver allocates registers.
 pub fn specialized(source: &str, mode: u32, transfer: u32) -> String {
-    assert!(mode < 18);
+    assert!(mode < 18 || mode == 20);
     assert!([1, 4, 5, 6, 8, 13, 14, 15, 16, 18].contains(&transfer));
     let source = source
         .replace("dispatch.mode", &format!("{mode}u"))

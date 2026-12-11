@@ -7,6 +7,7 @@
 fn denoise_source(plane:u32,x:u32,y:u32)->f32 {
  if (params[838u]&32u)!=0u {return compact_code(plane,x,y,region_base(16u));}
  if clean_active() {return clean_code(plane,x,y,region_base(8u));}
+ if deblock_active() {return compact_code(plane,x,y,region_base(4096u));}
  return source_code(plane,x,y);
 }
 fn denoise_preload(gid:vec2<u32>,local:u32) {

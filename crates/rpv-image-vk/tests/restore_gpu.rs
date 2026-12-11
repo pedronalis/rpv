@@ -21,6 +21,8 @@ use std::{
 mod captures;
 #[path = "restore/contour.rs"]
 mod contour;
+#[path = "restore/deblock.rs"]
+mod deblock;
 #[path = "restore/denoise.rs"]
 mod denoise;
 #[path = "restore/edge.rs"]
@@ -567,6 +569,7 @@ fn settings(extent: [u32; 2], depth: u8, on: bool) -> Settings {
             enabled: on,
             ..Default::default()
         },
+        deblock: false,
         clean: false,
         dering: false,
         denoise: false,
@@ -707,7 +710,11 @@ fn run_floored(
         .restored_buffer()
         .filter(|_| {
             s.source.visible == s.output
-                && (s.deband.enabled || s.dering || s.denoise || (s.clean && strength > 0.0))
+                && (s.deband.enabled
+                    || s.deblock
+                    || s.dering
+                    || s.denoise
+                    || (s.clean && strength > 0.0))
         })
         .map(|(_, size)| Buffer::new(ctx.clone(), size));
     assert_eq!(p.settings(), &s);
