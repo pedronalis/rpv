@@ -1646,8 +1646,8 @@ fn a_1x_models_last_sum_runs_in_its_output_convolution() {
             "{key:?}"
         );
     }
-    assert_eq!(forms(["b", "z"], 1).1, false);
-    assert_eq!(forms(["b", "x"], 2).1, false);
+    assert!(!forms(["b", "z"], 1).1);
+    assert!(!forms(["b", "x"], 2).1);
 }
 
 fn bundle_dirs() -> (PathBuf, PathBuf) {

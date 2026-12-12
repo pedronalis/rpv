@@ -1749,7 +1749,7 @@ mod tests {
                 _ => std::ptr::null(),
             }
         }
-        unsafe { ash::Device::load_with(|n| lookup(n), vk::Device::null()) }
+        unsafe { ash::Device::load_with(lookup, vk::Device::null()) }
     }
 
     #[test]

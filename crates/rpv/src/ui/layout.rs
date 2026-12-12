@@ -3315,7 +3315,7 @@ mod tests {
             .iter()
             .filter(|h| matches!(h.action, Action::Subtitle(_)))
             .count();
-        assert!(entries >= 9 && entries < 43, "{entries}");
+        assert!((9..43).contains(&entries), "{entries}");
     }
 
     /// Every action's click area answers at its center.

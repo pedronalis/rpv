@@ -1741,7 +1741,7 @@ mod shared_reset_test {
         std::thread::sleep(Duration::from_millis(40));
         let t2 = audio.clock();
         assert!(
-            t2 >= 10.05 && t2 < 10.4,
+            (10.05..10.4).contains(&t2),
             "expected ~2x clock advance from 10.0, got {t2}"
         );
         audio.set_speed(0.25);

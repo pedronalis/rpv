@@ -513,8 +513,10 @@ fn rife_color_matrix_range_and_hold_bounds_4320p_and_8x8() {
         let (out_buf, out_bytes) = r.output();
         let out_raw = download(&*g, g.queue, g.family, out_buf, out_bytes).unwrap();
         let out: Vec<f32> = out_raw
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
             .collect();
         assert!(
             out.iter().all(|v| v.is_finite()),

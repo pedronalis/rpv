@@ -1104,12 +1104,16 @@ mod tests {
 
     #[test]
     fn style_lookup_is_case_insensitive_strips_star_and_prefers_last() {
-        let mut s1 = rpv_ass::Style::default();
-        s1.name = "Default".into();
-        s1.font_size = 20.0;
-        let mut s2 = rpv_ass::Style::default();
-        s2.name = "*default".into();
-        s2.font_size = 40.0;
+        let s1 = rpv_ass::Style {
+            name: "Default".into(),
+            font_size: 20.0,
+            ..Default::default()
+        };
+        let s2 = rpv_ass::Style {
+            name: "*default".into(),
+            font_size: 40.0,
+            ..Default::default()
+        };
         let styles = vec![
             Arc::new(StyleData::from_ass(&s1, rpv_ass::ScriptFormat::Ass)),
             Arc::new(StyleData::from_ass(&s2, rpv_ass::ScriptFormat::Ass)),
