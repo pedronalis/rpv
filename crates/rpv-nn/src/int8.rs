@@ -35,6 +35,20 @@ fn lines(float_input: bool, bundle: bool) -> impl Iterator<Item = ([u32; 4], u32
         })
 }
 
+fn is_own_shape(shape: [u32; 4], fin: bool) -> bool {
+    SHAPES
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .filter(|l| l.split_whitespace().any(|w| w == "n"))
+        .filter(|l| l.split_whitespace().any(|w| w == "f") == fin)
+        .any(|l| {
+            let words: Vec<&str> = l.split_whitespace().collect();
+            let v: Vec<u32> = words[..3].iter().map(|x| x.parse().unwrap()).collect();
+            let stride = if words.contains(&"s2") { 2 } else { 1 };
+            [v[0], v[1], v[2], stride] == shape
+        })
+}
+
 pub(crate) fn shapes(bundle: bool) -> impl Iterator<Item = [u32; 4]> {
     lines(false, bundle).map(|(s, ..)| s)
 }
@@ -203,9 +217,11 @@ impl Forms {
             let shape = [cin, cout, u32::from(k), u32::from(stride)];
             // A bundle part's output convolution runs a variant too (no other model's does), and only a bundle
             // part gets the variants ce9dd42 added (stride 2, even k, split output): other models keep their steps.
+            let fin_role = role == ConvRole::FirstFloat;
             let original = stride == 1
                 && k % 2 == 1
-                && split_of(shape, role == ConvRole::FirstFloat, model.bundle) == 0;
+                && (split_of(shape, fin_role, model.bundle) == 0
+                    || (!model.bundle && is_own_shape(shape, fin_role)));
             let plain = use_variants
                 && (i + 1 != model.output || model.bundle)
                 && (original || model.bundle)
@@ -562,6 +578,76 @@ impl Forms {
             f.shuffle_add[i] = Some(([keep, src], r));
             f.shuffle_conv[i] = Some(c);
         }
+        // Fuse `tail (cout=12, s=1) + PixelShuffle(r=2) + Add(PixelShuffle(conv1(src_in)))` into one pass.
+        for i in 0..n {
+            let Some(([v_tail, src_in], 2)) = f.shuffle_add[i] else {
+                continue;
+            };
+            let Some(conv1_i) = f.shuffle_conv[i] else {
+                continue;
+            };
+            let Some(tail_i) = v_tail.checked_sub(1) else {
+                continue;
+            };
+            if !f.variant[tail_i]
+                || f.fin[tail_i]
+                || f.skipped[tail_i]
+                || f.tail[tail_i].epi != Epi::None
+                || f.packed[v_tail].is_some()
+                || f.result[tail_i] != v_tail
+                || readers[v_tail].len() != 1
+                || (src_in > 0 && f.producer[src_in] >= tail_i)
+            {
+                continue;
+            }
+            let Op::Conv2d {
+                cin: t_cin,
+                cout: 12,
+                k: t_k,
+                stride: 1,
+                ..
+            } = model.nodes[tail_i].op
+            else {
+                continue;
+            };
+            if t_k % 2 == 0 {
+                continue;
+            }
+            let Op::Conv2d {
+                cin: c1_cin,
+                cout: 12,
+                k: 1,
+                stride: 1,
+                pad: 0,
+                dilation: 1,
+                groups: 1,
+            } = model.nodes[conv1_i].op
+            else {
+                continue;
+            };
+            if c1_cin > 4
+                || !has_variant(
+                    [t_cin, 12, u32::from(t_k), 1],
+                    false,
+                    Epi::Shuffle2xAdd,
+                    model.bundle,
+                )
+            {
+                continue;
+            }
+            f.skipped[i] = true;
+            f.absent[v_tail] = true;
+            f.shuffle_add[i] = None;
+            f.shuffle_conv[i] = None;
+            f.tail[tail_i] = Tail {
+                epi: Epi::Shuffle2xAdd,
+                sources: [src_in, conv1_i],
+                consts: [conv1_i, 0],
+                slope: c1_cin,
+            };
+            f.producer[i + 1] = tail_i;
+            f.result[tail_i] = i + 1;
+        }
         // Reads: a variant reads its input packed (the first convolution: float), every other op reads float;
         // a folded tail reads its extra sources as float at the convolution's step.
         let mut float_read = vec![false; n + 1];
@@ -580,6 +666,8 @@ impl Forms {
                 for x in f.tail[i].sources {
                     float_read[x] = true;
                 }
+            } else if f.tail[i].epi == Epi::Shuffle2xAdd {
+                float_read[f.tail[i].sources[0]] = true;
             }
             if let Some((sources, _)) = f.shuffle_add[i] {
                 for x in sources {

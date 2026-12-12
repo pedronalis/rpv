@@ -55,7 +55,7 @@ struct Gpu {
     family: u32,
     name: String,
     int8: bool,
-    coop: bool,
+    coop_k_tile: u32,
     coop_subgroup: bool,
     timestamps: bool,
     ms_per_tick: f64,
@@ -84,7 +84,10 @@ unsafe impl DeviceOwner for Gpu {
         self.int8
     }
     fn coop_matrix_int8_16x16x32(&self) -> bool {
-        self.coop
+        self.coop_k_tile == 32
+    }
+    fn coop_matrix_k_tile(&self) -> u32 {
+        self.coop_k_tile
     }
     fn coop_matrix_needs_subgroup_size_control(&self) -> bool {
         self.coop_subgroup
@@ -182,13 +185,13 @@ fn open_gpu() -> Res<Arc<Gpu>> {
             rpv_nn::CoopMatrixSupport::default()
         };
         let mut dev_exts: Vec<*const std::ffi::c_char> = Vec::new();
-        if coop.enabled {
+        if coop.enabled() {
             dev_exts.push(ash::khr::cooperative_matrix::NAME.as_ptr());
         }
         let mut on12 = vk::PhysicalDeviceVulkan12Features::default()
             .shader_int8(int8)
-            .vulkan_memory_model(coop.enabled)
-            .vulkan_memory_model_device_scope(coop.enabled);
+            .vulkan_memory_model(coop.enabled())
+            .vulkan_memory_model_device_scope(coop.enabled());
         let mut on13 = vk::PhysicalDeviceVulkan13Features::default()
             .shader_integer_dot_product(int8)
             .subgroup_size_control(coop.need_subgroup_size_control);
@@ -203,7 +206,7 @@ fn open_gpu() -> Res<Arc<Gpu>> {
         if int8 {
             create = create.push(&mut on12).push(&mut on13);
         }
-        if coop.enabled {
+        if coop.enabled() {
             create = create.push(&mut on_coop);
         }
         let device = instance.create_device(physical, &create, None)?;
@@ -249,7 +252,7 @@ fn open_gpu() -> Res<Arc<Gpu>> {
                 .to_string_lossy()
                 .into_owned(),
             int8,
-            coop: coop.enabled,
+            coop_k_tile: coop.k_tile,
             coop_subgroup: coop.need_subgroup_size_control,
             timestamps: bits > 0,
             ms_per_tick: f64::from(properties.limits.timestamp_period) / 1e6,

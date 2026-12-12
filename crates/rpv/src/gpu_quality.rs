@@ -20,6 +20,7 @@ struct Owner {
     fma: bool,
     int8: bool,
     coop: bool,
+    coop_k_tile: u32,
     coop_subgroup: bool,
     storage16: bool,
     has_memory_budget: bool,
@@ -59,7 +60,10 @@ unsafe impl DeviceOwner for Owner {
         self.int8
     }
     fn coop_matrix_int8_16x16x32(&self) -> bool {
-        self.coop
+        self.coop_k_tile == 32
+    }
+    fn coop_matrix_k_tile(&self) -> u32 {
+        if self.coop { self.coop_k_tile } else { 0 }
     }
     fn coop_matrix_needs_subgroup_size_control(&self) -> bool {
         self.coop_subgroup
@@ -704,6 +708,7 @@ struct Request {
     net: Net,
     fma: bool,
     coop: bool,
+    coop_k_tile: u32,
     coop_subgroup: bool,
     storage16: bool,
     has_memory_budget: bool,
@@ -724,6 +729,7 @@ fn build_plan(r: Request, stop: &std::sync::atomic::AtomicBool) -> Done {
         fma: r.fma,
         int8: true,
         coop: r.coop,
+        coop_k_tile: r.coop_k_tile,
         coop_subgroup: r.coop_subgroup,
         storage16: r.storage16,
         has_memory_budget: r.has_memory_budget,
@@ -986,6 +992,7 @@ impl Quality {
         fma_enabled: bool,
         int8_enabled: bool,
         coop_enabled: bool,
+        coop_k_tile: u32,
         coop_subgroup: bool,
         storage16: bool,
         has_memory_budget: bool,
@@ -998,6 +1005,7 @@ impl Quality {
                 fma: fma_enabled,
                 int8: int8_enabled,
                 coop: coop_enabled,
+                coop_k_tile,
                 coop_subgroup,
                 storage16,
                 has_memory_budget,
@@ -1374,6 +1382,7 @@ impl Gpu {
             net,
             fma: self.quality_fma,
             coop: self.quality_coop,
+            coop_k_tile: self.quality_coop_k_tile,
             coop_subgroup: self.quality_coop_subgroup,
             storage16: self.quality_storage16,
             has_memory_budget: self.has_memory_budget,
@@ -2222,10 +2231,21 @@ impl Gpu {
         }
         let bits = self.timestamp_bits();
         let costs = self.cost_key(Some(hash), size, true, [0; 32]);
-        let (fma, int8, coop, coop_subgroup, storage16, has_memory_budget, queue, family) = (
+        let (
+            fma,
+            int8,
+            coop,
+            coop_k_tile,
+            coop_subgroup,
+            storage16,
+            has_memory_budget,
+            queue,
+            family,
+        ) = (
             self.quality_fma,
             self.quality_int8,
             self.quality_coop,
+            self.quality_coop_k_tile,
             self.quality_coop_subgroup,
             self.quality_storage16,
             self.has_memory_budget,
@@ -2243,6 +2263,7 @@ impl Gpu {
                     fma,
                     int8,
                     coop,
+                    coop_k_tile,
                     coop_subgroup,
                     storage16,
                     has_memory_budget,
@@ -3634,6 +3655,7 @@ impl Gpu {
         let fma_enabled = self.quality_fma;
         let int8_enabled = self.quality_int8;
         let coop_enabled = self.quality_coop;
+        let coop_k_tile = self.quality_coop_k_tile;
         let coop_subgroup = self.quality_coop_subgroup;
         let has_memory_budget = self.has_memory_budget;
         let upload = bytes_len.max(4);
@@ -3678,6 +3700,7 @@ impl Gpu {
                             fma_enabled,
                             int8_enabled,
                             coop_enabled,
+                            coop_k_tile,
                             coop_subgroup,
                             self.quality_storage16,
                             has_memory_budget,

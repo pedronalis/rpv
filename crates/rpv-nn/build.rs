@@ -157,8 +157,15 @@ fn main() {
         if words.contains(&"add") {
             epis.push(variant::Epi::Add);
         }
+        if words.contains(&"shuffle2xadd") {
+            epis.push(variant::Epi::Shuffle2xAdd);
+        }
         for epi in epis {
-            for (fout, pout) in [(true, false), (false, true), (true, true)] {
+            let io_modes: &[(bool, bool)] = match epi {
+                variant::Epi::Shuffle2xAdd => &[(true, false)],
+                _ => &[(true, false), (false, true), (true, true)],
+            };
+            for &(fout, pout) in io_modes {
                 let key = variant::Key {
                     cin: v[0],
                     cout: v[1],

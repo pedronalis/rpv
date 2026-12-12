@@ -114,6 +114,14 @@ pub unsafe trait DeviceOwner: Send + Sync {
     fn coop_matrix_int8_16x16x32(&self) -> bool {
         false
     }
+    /// Cooperative matrix K-tile size in elements (32 for NVIDIA 16x16x32, 16 for RDNA3/4 16x16x16, 0 if unsupported).
+    fn coop_matrix_k_tile(&self) -> u32 {
+        if self.coop_matrix_int8_16x16x32() {
+            32
+        } else {
+            0
+        }
+    }
     /// Whether pipelines using 16x16x32 cooperative matrix must request required_subgroup_size = 32.
     fn coop_matrix_needs_subgroup_size_control(&self) -> bool {
         false

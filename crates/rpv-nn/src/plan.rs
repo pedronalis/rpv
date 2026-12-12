@@ -182,6 +182,9 @@ impl Model {
                 for x in forms.tail[i].sources {
                     readers_float[x] = readers_float[x].max(i);
                 }
+            } else if forms.tail[i].epi == crate::variant::Epi::Shuffle2xAdd {
+                let src_in = forms.tail[i].sources[0];
+                readers_float[src_in] = readers_float[src_in].max(i);
             }
             if let Some((sources, _)) = forms.shuffle_add[i] {
                 for x in sources {

@@ -100,8 +100,9 @@ pub struct Gpu {
     quality_fma: bool,
     /// The device took `shaderInt8` and `shaderIntegerDotProduct` (the neural stage's int8 path).
     quality_int8: bool,
-    /// The device took `VK_KHR_cooperative_matrix` (INT8 16x16x32 Tensor Core compute).
+    /// The device took `VK_KHR_cooperative_matrix` (INT8 16x16x32 or 16x16x16 Tensor Core/WMMA compute).
     quality_coop: bool,
+    quality_coop_k_tile: u32,
     quality_coop_subgroup: bool,
     quality_float16: bool,
     quality_storage16: bool,
@@ -385,7 +386,8 @@ impl Gpu {
         } else {
             rpv_nn::CoopMatrixSupport::default()
         };
-        let quality_coop = quality_coop_support.enabled;
+        let quality_coop_k_tile = quality_coop_support.k_tile;
+        let quality_coop = quality_coop_k_tile > 0;
         let quality_coop_subgroup = quality_coop_support.need_subgroup_size_control;
         let quality_storage16 = has_storage16;
         let has_memory_budget = has(ext::memory_budget::NAME);
@@ -646,6 +648,7 @@ impl Gpu {
             quality_fma,
             quality_int8,
             quality_coop,
+            quality_coop_k_tile,
             quality_coop_subgroup,
             quality_float16,
             quality_storage16,

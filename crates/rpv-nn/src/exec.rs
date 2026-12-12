@@ -91,7 +91,7 @@ fn is_conv(pipeline: usize) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum PipelineId {
     Base(usize),
-    Variant(Key, bool),
+    Variant(Key, u32, bool),
 }
 
 pub(crate) struct PipelineBank {
@@ -147,8 +147,10 @@ impl PipelineBank {
         let need_sg32 = self.owner.coop_matrix_needs_subgroup_size_control();
         let (words, req_sg32, dispatch_base): (Vec<u32>, bool, bool) = match id {
             PipelineId::Base(idx) => (crate::decode_spv(SHADERS[idx])?, false, idx == CONV),
-            PipelineId::Variant(k, true) => (coop_spv::emit_conv(k), need_sg32, true),
-            PipelineId::Variant(k, false) => {
+            PipelineId::Variant(k, k_tile, prelu_neg1) if k_tile > 0 => {
+                (coop_spv::emit_conv(k, k_tile, prelu_neg1), need_sg32, true)
+            }
+            PipelineId::Variant(k, _, _) => {
                 let bytes = VARIANTS
                     .iter()
                     .find(|(v, _)| *v == k)
@@ -237,7 +239,8 @@ impl Drop for PipelineBank {
 /// 5 blocks). Only holds intermediate buffers whose lifetimes do not extend past a single plan.
 pub(crate) struct ScratchPool {
     owner: Arc<dyn DeviceOwner>,
-    buffers: Vec<(vk::Buffer, vk::DeviceMemory)>,
+    buffers: Vec<vk::Buffer>,
+    memories: Vec<vk::DeviceMemory>,
 }
 
 impl ScratchPool {
@@ -251,10 +254,11 @@ impl ScratchPool {
         let mut pool = Self {
             owner: owner.clone(),
             buffers: Vec::with_capacity(sizes.len()),
+            memories: Vec::new(),
         };
         for &size in sizes {
             let buf = create_buffer(d, size)?;
-            pool.buffers.push((buf, vk::DeviceMemory::null()));
+            pool.buffers.push(buf);
             let req = unsafe { d.get_buffer_memory_requirements(buf) };
             if req.size > u64::from(max_storage_buffer_range) {
                 return Err(inv(
@@ -267,14 +271,12 @@ impl ScratchPool {
     }
 
     pub(crate) fn allocate(&mut self, prefs: &[vk::MemoryPropertyFlags]) -> Result<()> {
-        for (buf, mem) in &mut self.buffers {
-            *mem = allocate_for(&*self.owner, *buf, prefs)?;
-        }
+        self.memories = allocate_buffers_suballocated(&*self.owner, &self.buffers, prefs)?;
         Ok(())
     }
 
     pub(crate) fn buffer(&self, slot: usize) -> vk::Buffer {
-        self.buffers[slot].0
+        self.buffers[slot]
     }
 }
 
@@ -282,8 +284,10 @@ impl Drop for ScratchPool {
     fn drop(&mut self) {
         let d = self.owner.device();
         unsafe {
-            for &(buffer, memory) in &self.buffers {
+            for &buffer in &self.buffers {
                 d.destroy_buffer(buffer, None);
+            }
+            for &memory in &self.memories {
                 if memory != vk::DeviceMemory::null() {
                     d.free_memory(memory, None);
                 }
@@ -302,6 +306,8 @@ pub struct Plan {
     slot: usize,
     /// Activation buffers, then the weights (only buffers owned by this `Plan`).
     buffers: Vec<(vk::Buffer, vk::DeviceMemory)>,
+    /// Suballocated device-local memory blocks shared across this plan's activation buffers.
+    shared_memories: Vec<vk::DeviceMemory>,
     /// Non-owning copies of handles kept alive by `bank`; unused base slots are `VK_NULL_HANDLE`.
     pipelines: Vec<vk::Pipeline>,
     pool: vk::DescriptorPool,
@@ -321,14 +327,14 @@ pub(crate) struct PreparedPlan {
     pub(crate) layout: crate::plan::Layout,
     pub(crate) blob: Vec<u32>,
     steps: Vec<Vec<Dispatch>>,
-    pub(crate) used: Vec<Key>,
+    pub(crate) used: Vec<(Key, bool)>,
     pub(crate) weights: usize,
     pub(crate) input_shape: [u32; 3],
     pub(crate) output_size: [u32; 3],
     pub(crate) generic: usize,
     pub(crate) input_packed: bool,
     pub(crate) output_idx: usize,
-    pub(crate) use_coop: bool,
+    pub(crate) coop_k_tile: u32,
 }
 
 pub(crate) fn memory_type(
@@ -428,6 +434,57 @@ pub(crate) fn allocate_for(
         }
         Ok(memory)
     }
+}
+
+/// Suballocates `buffers` into one `vk::DeviceMemory` slab per compatible memory type index.
+fn allocate_buffers_suballocated(
+    owner: &dyn DeviceOwner,
+    buffers: &[vk::Buffer],
+    preferences: &[vk::MemoryPropertyFlags],
+) -> Result<Vec<vk::DeviceMemory>> {
+    if buffers.is_empty() {
+        return Ok(Vec::new());
+    }
+    let d = owner.device();
+    let mem_props = owner.memory();
+    let mut groups: HashMap<u32, Vec<(vk::Buffer, u64, u64)>> = HashMap::new();
+    for &buf in buffers {
+        let req = unsafe { d.get_buffer_memory_requirements(buf) };
+        let ty = memory_type(&mem_props, req.memory_type_bits, preferences)
+            .ok_or_else(|| inv("no suitable memory type"))?;
+        let list = groups.entry(ty).or_default();
+        let tail = list.last().map_or(0, |&(_, off, sz)| off + sz);
+        let off = tail.next_multiple_of(req.alignment.max(1));
+        list.push((buf, off, req.size));
+    }
+    let mut memories = Vec::with_capacity(groups.len());
+    let res = (|| -> Result<()> {
+        for (ty, list) in groups {
+            let total = list.last().map_or(0, |&(_, off, sz)| off + sz);
+            let mem = unsafe {
+                d.allocate_memory(
+                    &vk::MemoryAllocateInfo::default()
+                        .allocation_size(total)
+                        .memory_type_index(ty),
+                    None,
+                )?
+            };
+            memories.push(mem);
+            for (buf, off, _) in list {
+                unsafe { d.bind_buffer_memory(buf, mem, off)? };
+            }
+        }
+        Ok(())
+    })();
+    if let Err(e) = res {
+        unsafe {
+            for mem in memories {
+                d.free_memory(mem, None);
+            }
+        }
+        return Err(e);
+    }
+    Ok(memories)
 }
 
 /// Stages and uploads multiple device-local buffers in one host staging allocation and one submission.
@@ -565,8 +622,9 @@ fn build_steps(
     offsets: &[[u32; 3]],
     in_scales: &[f32],
     forms: &Forms,
-    coop_conv: &[bool],
-    used: &[Key],
+    coop_k_tile: &[u32],
+    prelu_neg1: &[bool],
+    used: &[(Key, bool)],
     weights: usize,
 ) -> Vec<Vec<Dispatch>> {
     let mut steps = Vec::new();
@@ -590,7 +648,11 @@ fn build_steps(
         if forms.variant[i] {
             let e = forms.result[i];
             let key = forms.key(model, i);
-            let pipeline = SHADERS.len() + used.iter().position(|k| *k == key).unwrap();
+            let pipeline = SHADERS.len()
+                + used
+                    .iter()
+                    .position(|&(k, neg1)| k == key && neg1 == prelu_neg1[i])
+                    .unwrap();
             let src = if key.fin { buf(a) } else { layout.packed_of[a] };
             let tail = forms.tail[i];
             // A PReLU constant: word offset and stride (0 for a scalar).
@@ -600,10 +662,14 @@ fn build_steps(
                 };
                 [offsets[m][0], u32::from(model.consts[c].shape != [1])]
             };
-            // A leaky ReLU's slope goes in the first constant's word.
+            // A leaky ReLU's slope goes in c0; Shuffle2xAdd stores [w1_off, b1_off] in c0 and c1_cin in c1.
             let [c0, c1] = match tail.epi {
                 Epi::Prelu => tail.consts.map(constant),
                 Epi::Lrelu | Epi::ResL => [[tail.slope, 0], [0; 2]],
+                Epi::Shuffle2xAdd => [
+                    [offsets[tail.consts[0]][0], offsets[tail.consts[0]][1]],
+                    [tail.slope, 0],
+                ],
                 _ => [[0; 2]; 2],
             };
             let mut push = [0u8; PUSH_WORDS * 4];
@@ -619,9 +685,9 @@ fn build_steps(
                 c1[0],
                 c1[1],
             ];
-            let groups = if coop_conv[i] {
+            let groups = if coop_k_tile[i] > 0 {
                 words.extend([ow, oh, forms.packed[a].unwrap_or(1.0).to_bits()]);
-                coop_spv::dispatch_groups(key, ow, oh)
+                coop_spv::dispatch_groups(key, coop_k_tile[i], ow, oh)
             } else if key.original() {
                 [iw.div_ceil(8 * key.px), ih.div_ceil(8), 1]
             } else {
@@ -633,10 +699,10 @@ fn build_steps(
                 push[at * 4..at * 4 + 4].copy_from_slice(&word.to_le_bytes());
             }
             let dummy = |b: usize, used: bool| if used { b } else { src };
-            // Float sources: both of an attention tail, the first of a float residual tail.
+            // Float sources: both of Attn, first of ResF/Add/Shuffle2xAdd.
             let extra = |at: usize| {
-                let used =
-                    tail.epi == Epi::Attn || (matches!(tail.epi, Epi::ResF | Epi::Add) && at == 0);
+                let used = tail.epi == Epi::Attn
+                    || (matches!(tail.epi, Epi::ResF | Epi::Add | Epi::Shuffle2xAdd) && at == 0);
                 dummy(if used { buf(tail.sources[at]) } else { 0 }, used)
             };
             steps.push(vec![Dispatch {
@@ -685,7 +751,7 @@ fn build_steps(
                     weights,
                 ],
                 push,
-                groups: [ow.div_ceil(8), oh.div_ceil(8), oq],
+                groups: [ow.div_ceil(32), oh.div_ceil(2), oq],
                 base: [0; 3],
                 chain: false,
                 sets: [vk::DescriptorSet::null(); 2],
@@ -840,7 +906,9 @@ fn build_steps(
                             srcs[j] = b;
                             words.extend([start, count, count.div_ceil(4)]);
                         }
-                        one(CONCAT, srcs, &words)
+                        let mut d = one(CONCAT, srcs, &words);
+                        d.groups = [ow.div_ceil(32), oh.div_ceil(2), oq];
+                        d
                     })
                     .collect()
             }
@@ -904,7 +972,11 @@ impl Plan {
         } else {
             Forms::floats(model)
         };
-        let use_coop = int8 && variants && owner.coop_matrix_int8_16x16x32() && !no_coop();
+        let coop_tile = if int8 && variants && !no_coop() {
+            owner.coop_matrix_k_tile()
+        } else {
+            0
+        };
         let layout = model.plan_with_input_pinned(input, budget, &forms, keep_input)?;
         // The first convolution of a variant keeps the float layout of the weights (dequantised).
         let packed_weights: Vec<bool> = forms
@@ -913,21 +985,50 @@ impl Plan {
             .zip(&forms.fin)
             .map(|(v, f)| *v && !f)
             .collect();
-        let coop_conv: Vec<bool> = (0..model.nodes.len())
-            .map(|i| forms.variant[i] && use_coop && coop_spv::eligible(forms.key(model, i)))
+        let coop_conv: Vec<u32> = (0..model.nodes.len())
+            .map(|i| {
+                if forms.variant[i] && coop_tile > 0 && coop_spv::eligible(forms.key(model, i)) {
+                    coop_tile
+                } else {
+                    0
+                }
+            })
+            .collect();
+        let prelu_neg1: Vec<bool> = (0..model.nodes.len())
+            .map(|i| {
+                if coop_conv[i] > 0 && forms.tail[i].epi == Epi::Prelu {
+                    let Operand::Const(c) = model.nodes[forms.tail[i].consts[0]].inputs[1] else {
+                        unreachable!()
+                    };
+                    model.consts[c]
+                        .data
+                        .iter()
+                        .all(|&x| x.to_bits() == (-1.0f32).to_bits())
+                } else {
+                    false
+                }
+            })
             .collect();
         let (blob, offsets) = pack::weight_blob(model, int8, &packed_weights, &coop_conv)?;
         let weights = layout.buffer_bytes.len();
         let in_scales = model.in_scales(int8);
-        let mut used: Vec<Key> = Vec::new();
+        let mut used: Vec<(Key, bool)> = Vec::new();
         for i in (0..model.nodes.len()).filter(|&i| forms.variant[i]) {
-            let key = forms.key(model, i);
-            if !used.contains(&key) {
-                used.push(key);
+            let entry = (forms.key(model, i), prelu_neg1[i]);
+            if !used.contains(&entry) {
+                used.push(entry);
             }
         }
         let steps = build_steps(
-            model, &layout, &offsets, &in_scales, &forms, &coop_conv, &used, weights,
+            model,
+            &layout,
+            &offsets,
+            &in_scales,
+            &forms,
+            &coop_conv,
+            &prelu_neg1,
+            &used,
+            weights,
         );
         let max = owner.limits().max_compute_work_group_count;
         if steps
@@ -952,7 +1053,7 @@ impl Plan {
             generic: if int8 { forms.generic_steps(model) } else { 0 },
             input_packed,
             output_idx,
-            use_coop,
+            coop_k_tile: coop_tile,
         })
     }
 
@@ -960,9 +1061,32 @@ impl Plan {
         owner: Arc<dyn DeviceOwner>,
         bank: Arc<PipelineBank>,
         scratch: Option<Arc<ScratchPool>>,
+        prepared: PreparedPlan,
+        buffer_bindings: Vec<[vk::Buffer; 2]>,
+        owned_buffers: Vec<(vk::Buffer, vk::DeviceMemory)>,
+        allocated: u64,
+    ) -> Result<Plan> {
+        Self::finalize_with_shared(
+            owner,
+            bank,
+            scratch,
+            prepared,
+            buffer_bindings,
+            owned_buffers,
+            Vec::new(),
+            allocated,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finalize_with_shared(
+        owner: Arc<dyn DeviceOwner>,
+        bank: Arc<PipelineBank>,
+        scratch: Option<Arc<ScratchPool>>,
         mut prepared: PreparedPlan,
         buffer_bindings: Vec<[vk::Buffer; 2]>,
         owned_buffers: Vec<(vk::Buffer, vk::DeviceMemory)>,
+        shared_memories: Vec<vk::DeviceMemory>,
         allocated: u64,
     ) -> Result<Plan> {
         let layout = &prepared.layout;
@@ -987,6 +1111,7 @@ impl Plan {
             _scratch: scratch,
             slot: 0,
             buffers: owned_buffers,
+            shared_memories,
             pipelines: Vec::new(),
             pool: vk::DescriptorPool::null(),
             steps: Vec::new(),
@@ -1014,45 +1139,71 @@ impl Plan {
                 plan.pipelines.push(vk::Pipeline::null());
             }
         }
-        for &k in &prepared.used {
-            let coop = prepared.use_coop && coop_spv::eligible(k);
-            plan.pipelines
-                .push(plan.bank.get_or_create(PipelineId::Variant(k, coop))?);
+        for &(k, neg1) in &prepared.used {
+            let k_tile = if prepared.coop_k_tile > 0 && coop_spv::eligible(k) {
+                prepared.coop_k_tile
+            } else {
+                0
+            };
+            plan.pipelines.push(
+                plan.bank
+                    .get_or_create(PipelineId::Variant(k, k_tile, neg1))?,
+            );
         }
         let dual_slot = buffer_bindings.iter().any(|p| p[0] != p[1]);
-        let slots = if dual_slot { 2u32 } else { 1u32 };
+        let slots = if dual_slot { 2usize } else { 1usize };
         unsafe {
-            let dispatch_count = prepared.steps.iter().map(Vec::len).sum::<usize>() as u32;
-            let count = dispatch_count * slots;
+            let mut unique_keys: Vec<([usize; 6], usize)> = Vec::new();
+            let mut key_to_idx: HashMap<([usize; 6], usize), usize> = HashMap::new();
+            let mut dispatch_key_idx: Vec<[usize; 2]> = Vec::new();
+            for dispatch in prepared.steps.iter().flatten() {
+                let mut idxs = [0usize; 2];
+                for (slot_i, slot_out) in idxs.iter_mut().enumerate().take(slots) {
+                    let key = (dispatch.buffers, slot_i);
+                    let ui = match key_to_idx.get(&key) {
+                        Some(&ui) => ui,
+                        None => {
+                            let ui = unique_keys.len();
+                            key_to_idx.insert(key, ui);
+                            unique_keys.push(key);
+                            ui
+                        }
+                    };
+                    *slot_out = ui;
+                }
+                if !dual_slot {
+                    idxs[1] = idxs[0];
+                }
+                dispatch_key_idx.push(idxs);
+            }
+            let count = unique_keys.len() as u32;
             plan.pool = d.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
-                    .max_sets(count)
+                    .max_sets(count.max(1))
                     .pool_sizes(&[vk::DescriptorPoolSize::default()
                         .ty(vk::DescriptorType::STORAGE_BUFFER)
-                        .descriptor_count(BINDINGS * count)]),
+                        .descriptor_count((BINDINGS * count).max(1))]),
                 None,
             )?;
-            let sets = d.allocate_descriptor_sets(
-                &vk::DescriptorSetAllocateInfo::default()
-                    .descriptor_pool(plan.pool)
-                    .set_layouts(&vec![plan.bank.set_layout; count as usize]),
-            )?;
-            let mut sets = sets.into_iter();
-            let mut infos = Vec::new();
-            let mut targets = Vec::new();
-            for dispatch in prepared.steps.iter_mut().flatten() {
-                let s0 = sets.next().unwrap();
-                let s1 = if dual_slot { sets.next().unwrap() } else { s0 };
-                dispatch.sets = [s0, s1];
-                for (slot_i, &set) in dispatch.sets.iter().enumerate().take(slots as usize) {
-                    for (binding, &b) in dispatch.buffers.iter().enumerate() {
-                        infos.push(
-                            vk::DescriptorBufferInfo::default()
-                                .buffer(buffer_bindings[b][slot_i])
-                                .range(vk::WHOLE_SIZE),
-                        );
-                        targets.push((set, binding as u32));
-                    }
+            let allocated_sets = if count > 0 {
+                d.allocate_descriptor_sets(
+                    &vk::DescriptorSetAllocateInfo::default()
+                        .descriptor_pool(plan.pool)
+                        .set_layouts(&vec![plan.bank.set_layout; count as usize]),
+                )?
+            } else {
+                Vec::new()
+            };
+            let mut infos = Vec::with_capacity(unique_keys.len() * BINDINGS as usize);
+            let mut targets = Vec::with_capacity(unique_keys.len() * BINDINGS as usize);
+            for (&(bufs, slot_i), &set) in unique_keys.iter().zip(&allocated_sets) {
+                for (binding, &b) in bufs.iter().enumerate() {
+                    infos.push(
+                        vk::DescriptorBufferInfo::default()
+                            .buffer(buffer_bindings[b][slot_i])
+                            .range(vk::WHOLE_SIZE),
+                    );
+                    targets.push((set, binding as u32));
                 }
             }
             let writes: Vec<_> = targets
@@ -1066,7 +1217,12 @@ impl Plan {
                         .buffer_info(std::slice::from_ref(info))
                 })
                 .collect();
-            d.update_descriptor_sets(&writes, &[]);
+            if !writes.is_empty() {
+                d.update_descriptor_sets(&writes, &[]);
+            }
+            for (dispatch, idxs) in prepared.steps.iter_mut().flatten().zip(dispatch_key_idx) {
+                dispatch.sets = [allocated_sets[idxs[0]], allocated_sets[idxs[1]]];
+            }
         }
         plan.steps = prepared.steps;
         Ok(plan)
@@ -1091,6 +1247,7 @@ impl Plan {
             .copied()
             .chain([prepared.blob.len() as u64 * 4]);
         let mut owned_buffers = Vec::new();
+        let mut shared_memories = Vec::new();
         let mut allocated = 0u64;
         let check = (|| -> Result<()> {
             for size in sizes {
@@ -1115,19 +1272,21 @@ impl Plan {
                 vk::MemoryPropertyFlags::DEVICE_LOCAL,
                 vk::MemoryPropertyFlags::empty(),
             ];
-            for (i, (buf, mem)) in owned_buffers.iter_mut().enumerate() {
-                if i == weights {
-                    let blob_bytes = unsafe {
-                        std::slice::from_raw_parts(
-                            prepared.blob.as_ptr().cast::<u8>(),
-                            prepared.blob.len() * 4,
-                        )
-                    };
-                    *mem = upload_initial(&*owner, *buf, blob_bytes)?;
-                } else {
-                    *mem = allocate_for(&*owner, *buf, &local)?;
+            let mut act_bufs = Vec::with_capacity(owned_buffers.len().saturating_sub(1));
+            for (i, &(buf, _)) in owned_buffers.iter().enumerate() {
+                if i != weights {
+                    act_bufs.push(buf);
                 }
             }
+            shared_memories = allocate_buffers_suballocated(&*owner, &act_bufs, &local)?;
+            let blob_bytes = unsafe {
+                std::slice::from_raw_parts(
+                    prepared.blob.as_ptr().cast::<u8>(),
+                    prepared.blob.len() * 4,
+                )
+            };
+            owned_buffers[weights].1 =
+                upload_initial(&*owner, owned_buffers[weights].0, blob_bytes)?;
             Ok(())
         })();
         if let Err(e) = check {
@@ -1138,17 +1297,21 @@ impl Plan {
                         d.free_memory(memory, None);
                     }
                 }
+                for memory in shared_memories {
+                    d.free_memory(memory, None);
+                }
             }
             return Err(e);
         }
         let bindings = owned_buffers.iter().map(|&(b, _)| [b, b]).collect();
-        Self::finalize(
+        Self::finalize_with_shared(
             owner,
             bank,
             None,
             prepared,
             bindings,
             owned_buffers,
+            shared_memories,
             allocated,
         )
     }
@@ -1294,6 +1457,8 @@ impl Plan {
             return Err(inv("step range out of bounds"));
         }
         let d = self.owner.device();
+        let mut last_pipeline = vk::Pipeline::null();
+        let mut last_set = vk::DescriptorSet::null();
         unsafe {
             if let Some((pool, first)) = queries {
                 d.cmd_write_timestamp(cb, vk::PipelineStageFlags::TOP_OF_PIPE, pool, first);
@@ -1311,19 +1476,23 @@ impl Plan {
                             barrier_compute(d, cb);
                         }
                     }
-                    d.cmd_bind_pipeline(
-                        cb,
-                        vk::PipelineBindPoint::COMPUTE,
-                        self.pipelines[dispatch.pipeline],
-                    );
-                    d.cmd_bind_descriptor_sets(
-                        cb,
-                        vk::PipelineBindPoint::COMPUTE,
-                        self.bank.layout,
-                        0,
-                        &[dispatch.sets[self.slot]],
-                        &[],
-                    );
+                    let pipeline = self.pipelines[dispatch.pipeline];
+                    if pipeline != last_pipeline {
+                        d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline);
+                        last_pipeline = pipeline;
+                    }
+                    let set = dispatch.sets[self.slot];
+                    if set != last_set {
+                        d.cmd_bind_descriptor_sets(
+                            cb,
+                            vk::PipelineBindPoint::COMPUTE,
+                            self.bank.layout,
+                            0,
+                            &[set],
+                            &[],
+                        );
+                        last_set = set;
+                    }
                     d.cmd_push_constants(
                         cb,
                         self.bank.layout,
@@ -1362,6 +1531,11 @@ impl Drop for Plan {
         unsafe {
             for &(buffer, memory) in &self.buffers {
                 d.destroy_buffer(buffer, None);
+                if memory != vk::DeviceMemory::null() {
+                    d.free_memory(memory, None);
+                }
+            }
+            for &memory in &self.shared_memories {
                 if memory != vk::DeviceMemory::null() {
                     d.free_memory(memory, None);
                 }

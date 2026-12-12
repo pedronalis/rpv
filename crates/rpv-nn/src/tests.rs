@@ -831,7 +831,8 @@ fn conv_weight_repacking_is_a_bijection_with_zero_padding() {
 fn weight_blob_offsets_point_at_the_right_pieces() {
     let m = parse(&build(&base_header())).unwrap();
     let none = vec![false; m.nodes.len()];
-    let (blob, offsets) = super::pack::weight_blob(&m, false, &none, &none).unwrap();
+    let none_u32 = vec![0u32; m.nodes.len()];
+    let (blob, offsets) = super::pack::weight_blob(&m, false, &none, &none_u32).unwrap();
     assert_eq!(offsets.len(), m.nodes.len());
     for (n, off) in m.nodes.iter().zip(&offsets) {
         assert!(
@@ -959,6 +960,11 @@ fn assert_forms_sane(m: &Model, f: &super::int8::Forms, p: &super::plan::Layout)
         // A folded attention tail reads its two sources at the step of its convolution, the last sum the input.
         for i in (0..n).filter(|&i| matches!(f.tail[i].epi, Epi::Attn | Epi::Add)) {
             if f.tail[i].sources.contains(&v) {
+                float_death = float_death.max(i);
+            }
+        }
+        for i in (0..n).filter(|&i| f.tail[i].epi == Epi::Shuffle2xAdd) {
+            if f.tail[i].sources[0] == v {
                 float_death = float_death.max(i);
             }
         }
@@ -1240,6 +1246,7 @@ fn variant_immediates_and_bindings_match_the_dispatch() {
         (true, Epi::Relu, false, true, 3, 2),
         (false, Epi::Attn, true, true, 16, 1),
         (false, Epi::Add, true, false, 16, 1),
+        (false, Epi::Shuffle2xAdd, true, false, 32, 1),
     ] {
         let key = Key {
             cin,
@@ -1291,7 +1298,7 @@ fn variant_immediates_and_bindings_match_the_dispatch() {
         if epi == Epi::Attn {
             want.extend([2, 3]);
         }
-        if epi == Epi::Add {
+        if epi == Epi::Add || epi == Epi::Shuffle2xAdd {
             want.push(2);
         }
         if pout {
@@ -2194,7 +2201,7 @@ fn a_rife_shape_outside_a_bundle_part_reads_its_own_line() {
     let key = f.key(&m, 2);
     assert_eq!(
         (key.split, key.px, key.tile, key.epi),
-        (0, 1, false, Epi::Relu),
+        (4, 1, false, Epi::Relu),
         "{key:?}"
     );
     assert!(super::exec::VARIANTS.iter().any(|(k, _)| *k == key));
