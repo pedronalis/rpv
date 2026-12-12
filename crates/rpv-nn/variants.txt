@@ -8,7 +8,7 @@
 16 16 3 prelu lrelu p2 l
 24 24 3 prelu p2 l
 16 3 3
-24 3 3 add p2 l
+24 3 3 add addy p2 l
 32 12 3 shuffle2xadd
 40 40 3
 40 40 1 attn

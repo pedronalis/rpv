@@ -134,7 +134,7 @@ pub unsafe fn probe_coop_matrix_int8(
 pub fn eligible(key: Key) -> bool {
     let min_cout = if key.epi == Epi::Shuffle2xAdd { 12 } else { 16 };
     !key.fin
-        && !matches!(key.epi, Epi::Add)
+        && !matches!(key.epi, Epi::Add | Epi::AddY)
         && !(key.epi == Epi::Shuffle2xAdd
             && (key.cout != 12 || key.stride != 1 || key.pout || !key.fout))
         && (1..=3).contains(&key.k)
@@ -1599,7 +1599,7 @@ pub fn emit_conv(key: Key, k_tile: u32, prelu_neg1: bool) -> Vec<u32> {
                             let z = b.fn_inst(OP_FADD, t_v4f32, &[y, h_v]);
                             y = b.fn_inst(OP_EXT_INST, t_v4f32, &[glsl, GLSL_FMAX, z, c_v4_0]);
                         }
-                        Epi::Add | Epi::Shuffle2xAdd => unreachable!(),
+                        Epi::Add | Epi::AddY | Epi::Shuffle2xAdd => unreachable!(),
                     }
 
                     if let Some(dst_v) = v_dst {

@@ -212,6 +212,10 @@ pub trait NeuralNet {
     fn output(&self) -> (vk::Buffer, u64);
     /// Output channels, height, width.
     fn output_size(&self) -> [u32; 3];
+    /// Whether `output()` holds tightly packed scalar luma floats (`1` float per pixel, 16-byte padded).
+    fn luma_only(&self) -> bool {
+        false
+    }
     fn steps(&self) -> usize;
     /// Records `steps` of the network into `cb`, with the barriers it needs.
     /// # Safety
@@ -234,14 +238,16 @@ pub enum Input<'a> {
 const GUIDED_CONVERSION: usize = 18;
 const DIRECT_ENCODE_2X: usize = 19;
 const DEBLOCK_PASS: usize = 20;
-const PIPELINE_COUNT: usize = 21;
+const NEURAL_CONVERT_SCALE_H: usize = 21;
+const PIPELINE_COUNT: usize = 22;
 const FRAME_SLOTS: usize = 2;
 /// Modes whose shaders sample bindings 1..=3 (`source.views`); all other modes read only
 /// immutable internal images/buffers and never need per-frame descriptor updates.
 /// Mode 16 (`neural_output`) reads source luma/chroma for anime detail preservation and chroma;
 /// mode 17 (`guard`) reads source luma to restore texture below the grain floor;
-/// mode 20 (`deblock`) reads source luma/chroma for block-boundary deblocking.
-const SOURCE_MODES: [usize; 13] = [
+/// mode 20 (`deblock`) reads source luma/chroma for block-boundary deblocking;
+/// mode 21 (`neural_convert_scale_h`) reads grain/chroma for 2x neural conversion + H scale.
+const SOURCE_MODES: [usize; 14] = [
     0,
     8,
     9,
@@ -255,6 +261,7 @@ const SOURCE_MODES: [usize; 13] = [
     17,
     DIRECT_ENCODE_2X,
     DEBLOCK_PASS,
+    NEURAL_CONVERT_SCALE_H,
 ];
 
 fn linear_fp16_for(settings: &crate::graph::Settings) -> bool {
@@ -271,8 +278,9 @@ fn linear_fp16_for(settings: &crate::graph::Settings) -> bool {
     let vertical = seen[1] != dst[1];
     let polar = settings.filter == rpv_image::Filter::PolarCubic;
     let polar_scale = polar && (horizontal || vertical) && dst[0] >= seen[0] && dst[1] >= seen[1];
+    let fuse_2x_h = settings.neural && settings.edge && !polar_scale && horizontal;
     let separable_2d = !polar_scale && horizontal && vertical;
-    !separable_2d
+    !separable_2d || fuse_2x_h
 }
 
 fn pipeline_targets_linear(settings: &crate::graph::Settings, index: usize) -> bool {
@@ -286,16 +294,19 @@ fn pipeline_targets_linear(settings: &crate::graph::Settings, index: usize) -> b
     let vertical = seen[1] != dst[1];
     let polar = settings.filter == rpv_image::Filter::PolarCubic;
     let polar_scale = polar && (horizontal || vertical) && dst[0] >= seen[0] && dst[1] >= seen[1];
-    let linear_index = if polar_scale || vertical || horizontal {
+    let fuse_2x_h = settings.neural && settings.edge && !polar_scale && horizontal;
+    let linear_index = if fuse_2x_h {
+        usize::from(vertical)
+    } else if polar_scale || vertical || horizontal {
         usize::from(polar_scale || !vertical)
     } else {
         0
     };
     let mode = if index == GUIDED_CONVERSION { 0 } else { index };
     let out_index = match mode {
-        0 | 8..=17 | DEBLOCK_PASS => 0,
+        0 | 8..=17 | DEBLOCK_PASS | NEURAL_CONVERT_SCALE_H => 0,
         1 => usize::from(polar_scale || horizontal || vertical),
-        2 => usize::from(!horizontal),
+        2 => usize::from(!horizontal || fuse_2x_h),
         3 | 5 | 6 | 7 => linear_index,
         _ => usize::MAX,
     };
@@ -315,6 +326,7 @@ pub(crate) fn required_passes(settings: &crate::graph::Settings) -> [bool; PIPEL
     let vertical = seen[1] != dst[1];
     let polar = settings.filter == rpv_image::Filter::PolarCubic;
     let polar_scale = polar && (horizontal || vertical) && dst[0] >= seen[0] && dst[1] >= seen[1];
+    let fuse_2x_h = settings.edge && settings.neural && !polar_scale && horizontal;
     let tone_clamp = crate::graph::tone_is_clamp(settings);
     let has_restore = crate::graph::restore_bytes(settings) != 0;
     let dering = has_restore && settings.dering;
@@ -326,26 +338,27 @@ pub(crate) fn required_passes(settings: &crate::graph::Settings) -> [bool; PIPEL
 
     [
         !settings.edge,                                      // 0: plain conversion
-        polar_scale || horizontal,                           // 1: horizontal or polar scale
+        (polar_scale || horizontal) && !fuse_2x_h,           // 1: horizontal or polar scale
         !polar_scale && vertical,                            // 2: vertical scale
         !tone_clamp,                                         // 3: tone map
         true,                                                // 4: final encode
-        false,                                      // 5: linear overlay (lazy in set_overlay)
-        settings.measure_peak,                      // 6: peak histogram
-        settings.measure_peak,                      // 7: peak reduce
-        has_restore && settings.deband.enabled,     // 8: deband
-        has_restore && settings.clean,              // 9: compression cleanup
-        dering_plain,                               // 10: dering (terminal)
-        has_restore && settings.denoise,            // 11: light denoise
-        dering_handoff,                             // 12: dering (handoff to denoise/guard)
-        settings.edge && !settings.neural,          // 13: edge-directed 2x luma
-        settings.edge,                              // 14: 2x conversion (edge or neural)
-        settings.neural,                            // 15: neural input prepare
-        settings.neural && !settings.edge,          // 16: neural 1x output integrate
-        has_restore && settings.guard,              // 17: grain guard
-        !settings.edge && settings.guides_chroma(), // 18: guided chroma conversion
-        can_direct_2x,                              // 19: fused 2x neural direct encode
-        has_restore && settings.deblock && !settings.neural, // 20: content-adaptive deblock
+        false,                                               // 5: lazy in set_overlay
+        settings.measure_peak,                               // 6: peak histogram
+        settings.measure_peak,                               // 7: peak reduce
+        has_restore && settings.deband.enabled,              // 8: deband
+        has_restore && settings.clean,                       // 9: compression cleanup
+        dering_plain,                                        // 10: dering (terminal)
+        has_restore && settings.denoise,                     // 11: light denoise
+        dering_handoff,                                      // 12: dering (handoff)
+        settings.edge && !settings.neural,                   // 13: edge-directed 2x luma
+        settings.edge && !fuse_2x_h,                         // 14: 2x conversion
+        settings.neural,                                     // 15: neural input prepare
+        settings.neural && !settings.edge,                   // 16: neural 1x integrate
+        has_restore && settings.guard,                       // 17: grain guard
+        !settings.edge && settings.guides_chroma(),          // 18: guided chroma conversion
+        can_direct_2x,                                       // 19: fused 2x direct encode
+        has_restore && settings.deblock && !settings.neural, // 20: deblock
+        fuse_2x_h,                                           // 21: fused 2x convert + H scale
     ]
 }
 
@@ -490,13 +503,42 @@ impl PreparedShaders {
                     }
                 }
             });
+            let seen = if self.settings.edge {
+                self.settings.source.visible.map(|n| n * 2)
+            } else {
+                self.settings.source.visible
+            };
+            let dst = self.settings.output;
+            let horizontal = seen[0] != dst[0];
+            let vertical = seen[1] != dst[1];
+            let polar_scale = self.settings.filter == rpv_image::Filter::PolarCubic
+                && (horizontal || vertical)
+                && dst[0] >= seen[0]
+                && dst[1] >= seen[1];
+            let neural_scale_h = req[NEURAL_CONVERT_SCALE_H].then(|| match transfer {
+                1 => shader!("production-neural-convert-scale-h-1"),
+                4 => shader!("production-neural-convert-scale-h-4"),
+                5 => shader!("production-neural-convert-scale-h-5"),
+                6 => shader!("production-neural-convert-scale-h-6"),
+                8 => shader!("production-neural-convert-scale-h-8"),
+                13 => shader!("production-neural-convert-scale-h-13"),
+                14 => shader!("production-neural-convert-scale-h-14"),
+                15 => shader!("production-neural-convert-scale-h-15"),
+                _ => shader!("production-neural-convert-scale-h-1"),
+            });
             let edge_luma = req[13].then(|| shader_plain!("production-pass-13"));
             let neural_pre = req[15].then(|| shader!("production-pass-15"));
             let neural_post = req[16].then(|| shader!("production-pass-16"));
             let guard = req[17].then(|| shader_plain!("production-pass-17"));
             let deblock = req[DEBLOCK_PASS].then(|| shader_plain!("production-pass-20"));
             let passes = [
-                req[1].then(|| shader!("production-pass-1")),
+                req[1].then(|| {
+                    if polar_scale {
+                        shader!("production-pass-1-polar")
+                    } else {
+                        shader!("production-pass-1")
+                    }
+                }),
                 req[2].then(|| shader!("production-pass-2")),
                 req[3].then(|| shader!("production-pass-3")),
                 Some(encode),
@@ -520,6 +562,7 @@ impl PreparedShaders {
                     guided,
                     direct_encode_2x,
                     deblock,
+                    neural_scale_h,
                 ])
                 .enumerate()
                 .filter_map(|(index, bytes)| Some((index, bytes?)))
@@ -887,6 +930,7 @@ impl Pipeline {
                 1.0f32.to_bits(),
             ];
             let identity_gamut = dec[6..15] == id_hi && dec[24..33] == [0; 9];
+            out.params[319] = u32::from(identity_gamut);
             let tgt_t = out.plan.settings.target.transfer;
             let tgt_pow24 = matches!(
                 tgt_t,
@@ -1419,13 +1463,13 @@ impl Pipeline {
             let sizes = [
                 vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::STORAGE_BUFFER)
-                    .descriptor_count(164 * FRAME_SLOTS as u32),
+                    .descriptor_count(8 * total),
                 vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::SAMPLED_IMAGE)
-                    .descriptor_count(80 * FRAME_SLOTS as u32),
+                    .descriptor_count(4 * total),
                 vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::STORAGE_IMAGE)
-                    .descriptor_count(20 * FRAME_SLOTS as u32),
+                    .descriptor_count(total),
             ];
             self.pool = d.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
@@ -1807,7 +1851,8 @@ impl Pipeline {
             | (u32::from(gentle) << 9)
             | (u32::from(self.plan.settings.guard && self.guard_floor) << 10)
             | (u32::from(stages[0]) << 11)
-            | (u32::from(stages[0] && region(0) != 0) << 12);
+            | (u32::from(stages[0] && region(0) != 0) << 12)
+            | (u32::from(self.neural.as_ref().is_some_and(|n| n.luma_only())) << 13);
     }
     fn cpu_upload_words(&self, bytes_len: u64) -> Result<[u32; 10]> {
         let s = self.plan.settings.source;
@@ -1860,6 +1905,11 @@ impl Pipeline {
             for mode in (0..if self.plan.neural() { 17 } else { 15 })
                 .chain([17, DEBLOCK_PASS])
                 .chain(self.plan.neural_2x().then_some(DIRECT_ENCODE_2X))
+                .chain(
+                    self.plan
+                        .fuse_2x_scale_h()
+                        .then_some(NEURAL_CONVERT_SCALE_H),
+                )
             {
                 self.write_set(mode, self.sets[slot][mode], source, upload_buf, params_buf);
             }
@@ -1889,6 +1939,9 @@ impl Pipeline {
                 continue;
             }
             if mode == DIRECT_ENCODE_2X && !self.plan.neural_2x() {
+                continue;
+            }
+            if mode == NEURAL_CONVERT_SCALE_H && !self.plan.fuse_2x_scale_h() {
                 continue;
             }
             let set = self.sets[slot][mode];
@@ -2060,44 +2113,53 @@ impl Pipeline {
                     self.stage(cb, 8, extent);
                 }
             }
-            if self.plan.edge() {
-                if !self.plan.neural() {
-                    self.stage(cb, 13, s.visible);
-                }
-                self.stage(cb, 14, seen);
-            } else {
-                self.stage(cb, 0, s.visible);
-            }
-            if self.buffers.get(5).is_some_and(|b| !b.owns_memory) {
-                // A buffer write invalidates the aliased optimal image's contents
-                // and layout. Restore is now consumed; reinitialize the image
-                // before scaling uses it (Vulkan resource memory aliasing rules).
-                image_barrier(
-                    d,
-                    cb,
-                    self.images[1].handle,
-                    vk::ImageLayout::UNDEFINED,
-                    vk::ImageLayout::GENERAL,
-                    vk::PipelineStageFlags2::COMPUTE_SHADER,
-                    vk::AccessFlags2::SHADER_WRITE,
-                    vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::TRANSFER,
-                    vk::AccessFlags2::SHADER_READ
-                        | vk::AccessFlags2::SHADER_WRITE
-                        | vk::AccessFlags2::TRANSFER_WRITE,
-                );
-            }
-            self.stamp(cb, queries, 1);
-            if self.plan.polar_scale {
-                // One 2D pass; the vertical slot stays empty in the timestamps.
-                self.clear_canvas(cb);
-                self.stage(cb, 1, dst);
-            } else if seen[0] != dst[0] {
+            if self.plan.fuse_2x_scale_h() {
                 if seen[1] == dst[1] {
                     self.clear_canvas(cb);
                 }
-                self.stage(cb, 1, [dst[0], seen[1]]);
+                self.stage(cb, NEURAL_CONVERT_SCALE_H as u32, [dst[0], seen[1]]);
+                self.stamp(cb, queries, 1);
+                self.stamp(cb, queries, 2);
+            } else {
+                if self.plan.edge() {
+                    if !self.plan.neural() {
+                        self.stage(cb, 13, s.visible);
+                    }
+                    self.stage(cb, 14, seen);
+                } else {
+                    self.stage(cb, 0, s.visible);
+                }
+                if self.buffers.get(5).is_some_and(|b| !b.owns_memory) {
+                    // A buffer write invalidates the aliased optimal image's contents
+                    // and layout. Restore is now consumed; reinitialize the image
+                    // before scaling uses it (Vulkan resource memory aliasing rules).
+                    image_barrier(
+                        d,
+                        cb,
+                        self.images[1].handle,
+                        vk::ImageLayout::UNDEFINED,
+                        vk::ImageLayout::GENERAL,
+                        vk::PipelineStageFlags2::COMPUTE_SHADER,
+                        vk::AccessFlags2::SHADER_WRITE,
+                        vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::TRANSFER,
+                        vk::AccessFlags2::SHADER_READ
+                            | vk::AccessFlags2::SHADER_WRITE
+                            | vk::AccessFlags2::TRANSFER_WRITE,
+                    );
+                }
+                self.stamp(cb, queries, 1);
+                if self.plan.polar_scale {
+                    // One 2D pass; the vertical slot stays empty in the timestamps.
+                    self.clear_canvas(cb);
+                    self.stage(cb, 1, dst);
+                } else if seen[0] != dst[0] {
+                    if seen[1] == dst[1] {
+                        self.clear_canvas(cb);
+                    }
+                    self.stage(cb, 1, [dst[0], seen[1]]);
+                }
+                self.stamp(cb, queries, 2);
             }
-            self.stamp(cb, queries, 2);
             if seen[1] != dst[1] && !self.plan.polar_scale {
                 self.clear_canvas(cb);
                 self.stage(cb, 2, dst);
@@ -2156,15 +2218,24 @@ impl Pipeline {
     /// Hands the network to the neural stage. Its extent must be the source extent.
     pub fn attach_neural(&mut self, net: Box<dyn NeuralNet>) -> Result<()> {
         let [w, h] = self.plan.settings.source.extent;
-        // Activation layout: one vec4 per pixel (three channels and a pad).
+        let luma_only = net.luma_only();
+        if luma_only && self.plan.neural_2x() {
+            return Err(Error::Invalid("2x neural network cannot be luma-only"));
+        }
+        // Activation layout: one vec4 per pixel (three channels and a pad), or tightly packed f32 luma (16 B padded).
         // The 2x network answers with twice the size on each axis.
         let scale = if self.plan.neural_2x() { 2 } else { 1 };
+        let channels = if luma_only { 1 } else { 3 };
         let (input, output) = (
             16 * u64::from(w) * u64::from(h),
-            16 * u64::from(w * scale) * u64::from(h * scale),
+            if luma_only {
+                (u64::from(w) * u64::from(h)).div_ceil(4) * 16
+            } else {
+                16 * u64::from(w * scale) * u64::from(h * scale)
+            },
         );
         if !self.plan.neural()
-            || net.output_size() != [3, h * scale, w * scale]
+            || net.output_size() != [channels, h * scale, w * scale]
             || net.input().1 < input
             || net.output().1 < output
         {
@@ -2175,9 +2246,16 @@ impl Pipeline {
         for slot in 0..FRAME_SLOTS {
             self.sync_slot_descriptors(slot);
         }
-        let mut writes = Vec::with_capacity(FRAME_SLOTS * 8);
+        let mut writes = Vec::with_capacity(FRAME_SLOTS * 10);
         for slot in 0..FRAME_SLOTS {
-            for idx in (14..17).chain(self.plan.neural_2x().then_some(DIRECT_ENCODE_2X)) {
+            for idx in (14..17)
+                .chain(self.plan.neural_2x().then_some(DIRECT_ENCODE_2X))
+                .chain(
+                    self.plan
+                        .fuse_2x_scale_h()
+                        .then_some(NEURAL_CONVERT_SCALE_H),
+                )
+            {
                 let set = self.sets[slot][idx];
                 for (i, info) in infos.iter().enumerate() {
                     writes.push(
@@ -2314,7 +2392,11 @@ impl Pipeline {
         };
         let [w, h] = self.plan.settings.source.extent;
         let scale = if self.plan.neural_2x() { 2 } else { 1 };
-        let bytes = 16 * u64::from(w * scale) * u64::from(h * scale);
+        let bytes = if net.luma_only() {
+            (u64::from(w) * u64::from(h)).div_ceil(4) * 16
+        } else {
+            16 * u64::from(w * scale) * u64::from(h * scale)
+        };
         let input = (net.input().0, 16 * u64::from(w) * u64::from(h));
         self.buffer(self.upload_capacity.max(4))?;
         let upload = self.buffers.len() - 1;
@@ -2329,9 +2411,16 @@ impl Pipeline {
         let input_info = vk::DescriptorBufferInfo::default()
             .buffer(input.0)
             .range(input.1);
-        let mut writes = Vec::with_capacity(FRAME_SLOTS * 4 + 2);
+        let mut writes = Vec::with_capacity(FRAME_SLOTS * 5 + 2);
         for slot in 0..FRAME_SLOTS {
-            for set in (14..17).chain(self.plan.neural_2x().then_some(DIRECT_ENCODE_2X)) {
+            for set in (14..17)
+                .chain(self.plan.neural_2x().then_some(DIRECT_ENCODE_2X))
+                .chain(
+                    self.plan
+                        .fuse_2x_scale_h()
+                        .then_some(NEURAL_CONVERT_SCALE_H),
+                )
+            {
                 writes.push((self.sets[slot][set], 12, &hold_info));
             }
         }
@@ -2820,11 +2909,17 @@ impl Pipeline {
                 0,
                 words_as_le_bytes(&push),
             );
-            let group_height = if matches!(mode, 0 | 6) { 16 } else { 8 };
+            let (group_w, group_h) = match mode {
+                0 | 2 | 6 => (8, 16),
+                1 if self.plan.polar_scale => (16, 16),
+                1 | 21 => (16, 8),
+                15 => (16, 16),
+                _ => (8, 8),
+            };
             d.cmd_dispatch(
                 cb,
-                extent[0].div_ceil(8),
-                extent[1].div_ceil(group_height),
+                extent[0].div_ceil(group_w),
+                extent[1].div_ceil(group_h),
                 1,
             );
         }
@@ -3920,25 +4015,34 @@ mod tests {
     fn conversion_and_histogram_128_threads_cover_odd_edges() {
         let (_, pipeline) = fixture();
         GROUPS.with(|v| v.borrow_mut().clear());
-        for mode in 0..18 {
+        for mode in (0..18).chain(std::iter::once(NEURAL_CONVERT_SCALE_H as u32)) {
             unsafe {
                 pipeline.stage(vk::CommandBuffer::null(), mode, [132, 67]);
             }
         }
         GROUPS.with(|v| {
-            for (mode, groups) in v.borrow().iter().enumerate() {
+            let polar = pipeline.plan.polar_scale;
+            for (idx, groups) in v.borrow().iter().enumerate() {
+                let mode = if idx < 18 {
+                    idx as u32
+                } else {
+                    NEURAL_CONVERT_SCALE_H as u32
+                };
+                let (width, height) = match mode {
+                    0 | 2 | 6 => (8, 16),
+                    1 if polar => (16, 16),
+                    1 | 21 => (16, 8),
+                    15 => (16, 16),
+                    _ => (8, 8),
+                };
                 assert_eq!(
                     *groups,
-                    if matches!(mode, 0 | 6) {
-                        [17, 5, 1]
-                    } else {
-                        [17, 9, 1]
-                    }
+                    [132_u32.div_ceil(width), 67_u32.div_ceil(height), 1],
+                    "mode={mode}"
                 );
-                let height = if matches!(mode, 0 | 6) { 16 } else { 8 };
                 let mut hits = vec![0u8; 132 * 67];
                 for y in 0..groups[1] * height {
-                    for x in 0..groups[0] * 8 {
+                    for x in 0..groups[0] * width {
                         if x < 132 && y < 67 {
                             hits[(y * 132 + x) as usize] += 1;
                         }
@@ -4274,6 +4378,19 @@ mod tests {
         assert!(!r_2x[0] && !r_2x[1] && !r_2x[2] && !r_2x[3] && !r_2x[5]);
         assert!(!r_2x[8] && !r_2x[9] && !r_2x[10] && !r_2x[11] && !r_2x[12] && !r_2x[13]);
         assert!(!r_2x[16] && !r_2x[17] && !r_2x[GUIDED_CONVERSION] && !r_2x[DEBLOCK_PASS]);
+        assert!(!r_2x[NEURAL_CONVERT_SCALE_H]);
+
+        // 1080p 2x -> 1440p separable downscale fuses Pass 14 + Pass 1 H into pass 21.
+        let mut n2x_1080 = restored.clone();
+        n2x_1080.filter = rpv_image::Filter::CatmullRom;
+        n2x_1080.source.extent = [1920, 1080];
+        n2x_1080.source.visible = [1920, 1080];
+        n2x_1080.output = [2560, 1440];
+        n2x_1080.canvas = [2560, 1440];
+        n2x_1080.edge = true;
+        n2x_1080.neural = true;
+        let r_fused = required_passes(&n2x_1080);
+        assert!(r_fused[NEURAL_CONVERT_SCALE_H] && r_fused[2] && !r_fused[14] && !r_fused[1]);
     }
 
     #[test]
@@ -4357,6 +4474,7 @@ mod tests {
             17,
             DIRECT_ENCODE_2X,
             DEBLOCK_PASS,
+            NEURAL_CONVERT_SCALE_H,
         ] {
             assert!(
                 SOURCE_MODES.contains(&mode),

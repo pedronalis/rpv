@@ -3,25 +3,36 @@
 // mode is untouched. Both buffers are float32 in the engine's activation layout (one vec4 per pixel: Y, Cb, Cr, a zero
 // pad; pixel index row * width + column), at the source extent, in the network's domain: Y'CbCr 4:4:4, each code divided by its maximum, limited range
 // as coded. Chroma is enlarged exactly as lab/nn/degrade.py upsample_chroma does (left siting).
-@group(0) @binding(11) var<storage,read_write> nn_in:array<f32>;
-@group(0) @binding(12) var<storage,read> nn_out:array<f32>;
+@group(0) @binding(11) var<storage,read_write> nn_in:array<vec4<f32>>;
+@group(0) @binding(12) var<storage,read> nn_out:array<vec4<f32>>;
+var<workgroup> nn_uv_tile:array<vec2<f32>,90>;
 fn nn_code(plane:u32,x:u32,y:u32)->f32 {return source_code(plane,x,y)/f32((1u<<params[8u])-1u);}
-fn nn_wide(plane:u32,x:u32,row:u32,cw:u32)->f32 {
- let c=nn_code(plane,x/2u,row);
- if x%2u==0u {return c;}
- return 0.5*(c+nn_code(plane,min(x/2u+1u,cw-1u),row));
-}
-fn nn_tall(plane:u32,x:u32,y:u32,size:vec2<u32>)->f32 {
- let cw=(size.x+1u)/2u;let ch=(size.y+1u)/2u;let i=y/2u;
- let other=select(min(i+1u,ch-1u),max(i,1u)-1u,y%2u==0u);
- return 0.75*nn_wide(plane,x,i,cw)+0.25*nn_wide(plane,x,other,cw);
+fn neural_pre_preload(gid:vec2<u32>,local:u32) {
+ let size=vec2(params[0u],params[1u]);
+ let chigh=vec2<i32>(i32((size.x+1u)/2u)-1,i32((size.y+1u)/2u)-1);
+ let cx0=i32((gid.x/16u)*8u);
+ let cy0=i32((gid.y/16u)*8u)-1;
+ let inv_max=1.0/f32((1u<<params[8u])-1u);
+ for(var i=local;i<90u;i+=256u) {
+  let cpos=vec2<u32>(clamp(vec2(cx0+i32(i%9u),cy0+i32(i/9u)),vec2(0),chigh));
+  nn_uv_tile[i]=source_code_uv(cpos.x,cpos.y)*inv_max;
+ }
+ workgroupBarrier();
 }
 fn neural_pre(at:vec2<u32>) {
- let size=vec2(params[0u],params[1u]);let i=(at.y*size.x+at.x)*4u;
- nn_in[i]=nn_code(0u,at.x,at.y);
- nn_in[i+1u]=nn_tall(1u,at.x,at.y,size);
- nn_in[i+2u]=nn_tall(2u,at.x,at.y,size);
- nn_in[i+3u]=0.0;
+ let size=vec2(params[0u],params[1u]);
+ let tx=(at.x%16u)/2u;
+ let row_y=(at.y%16u)/2u+1u;
+ let other_row=select(row_y+1u,row_y-1u,(at.y&1u)==0u);
+ let odd_x=(at.x&1u)!=0u;
+ let w0_a=nn_uv_tile[row_y*9u+tx];
+ let w0_b=nn_uv_tile[row_y*9u+tx+1u];
+ let wide0=select(w0_a,0.5*(w0_a+w0_b),odd_x);
+ let w1_a=nn_uv_tile[other_row*9u+tx];
+ let w1_b=nn_uv_tile[other_row*9u+tx+1u];
+ let wide1=select(w1_a,0.5*(w1_a+w1_b),odd_x);
+ let uv=0.75*wide0+0.25*wide1;
+ nn_in[at.y*size.x+at.x]=vec4<f32>(nn_code(0u,at.x,at.y),uv.x,uv.y,0.0);
 }
 var<workgroup> neural_src:array<f32,240>;
 var<workgroup> neural_nn:array<f32,180>;
@@ -48,7 +59,11 @@ fn neural_src_at(origin:vec2<i32>,at:vec2<u32>)->f32 {
 fn neural_nn_at(origin:vec2<i32>,at:vec2<u32>)->f32 {
  return neural_nn[(i32(at.y)-origin.y+1)*18+(i32(at.x)-origin.x+1)];
 }
-fn nn_pick(plane:u32,x:u32,y:u32,size:vec2<u32>)->f32 {return nn_out[(y*size.x+x)*4u+plane];}
+fn nn_pick(plane:u32,x:u32,y:u32,size:vec2<u32>)->f32 {
+ let p=y*size.x+x;
+ if plane==0u&&(params[838u]&8192u)!=0u {return nn_out[p>>2u][p&3u];}
+ return nn_out[p][plane];
+}
 // The network can shift the tone of a whole flat area. Subtract most of its local
 // mean correction and leave more of the original texture where no contour needs work.
 fn anime_luma_delta(origin:vec2<i32>,at:vec2<u32>,maximum:f32,source:f32)->f32 {
@@ -89,34 +104,36 @@ fn anime_contour(top:vec3<f32>,middle:vec3<f32>,bottom:vec3<f32>,step:f32,compre
  // A soft or noisy neighborhood is a poor fit for a single step.
  let hard=(1.0-smoothstep(0.04,0.14,soft))*diagonal*mix(1.0,0.45,compression);
  if hard==0.0 {return strength*sharpen;}
- let rows=array(top,middle,bottom);
  var last_dark=-2.0*major;
  var first_light=2.0*major;
- for(var y=0u;y<3u;y++) {
-  for(var x=0u;x<3u;x++) {
-   let v=rows[y][x];
-   let projection=dot(vec2(f32(x)-1.0,f32(y)-1.0),normal);
-   if v<half {last_dark=max(last_dark,projection);}
-   else {first_light=min(first_light,projection);}
-  }
- }
  // Only fit where the neighborhood consists of two distinct sides of one edge.
+ if top.x<half {last_dark=max(last_dark,dot(vec2(-1.0,-1.0),normal));} else {first_light=min(first_light,dot(vec2(-1.0,-1.0),normal));}
+ if top.y<half {last_dark=max(last_dark,dot(vec2(0.0,-1.0),normal));} else {first_light=min(first_light,dot(vec2(0.0,-1.0),normal));}
+ if top.z<half {last_dark=max(last_dark,dot(vec2(1.0,-1.0),normal));} else {first_light=min(first_light,dot(vec2(1.0,-1.0),normal));}
+ if middle.x<half {last_dark=max(last_dark,dot(vec2(-1.0,0.0),normal));} else {first_light=min(first_light,dot(vec2(-1.0,0.0),normal));}
+ if middle.y<half {last_dark=max(last_dark,0.0);} else {first_light=min(first_light,0.0);}
+ if middle.z<half {last_dark=max(last_dark,dot(vec2(1.0,0.0),normal));} else {first_light=min(first_light,dot(vec2(1.0,0.0),normal));}
+ if bottom.x<half {last_dark=max(last_dark,dot(vec2(-1.0,1.0),normal));} else {first_light=min(first_light,dot(vec2(-1.0,1.0),normal));}
+ if bottom.y<half {last_dark=max(last_dark,dot(vec2(0.0,1.0),normal));} else {first_light=min(first_light,dot(vec2(0.0,1.0),normal));}
+ if bottom.z<half {last_dark=max(last_dark,dot(vec2(1.0,1.0),normal));} else {first_light=min(first_light,dot(vec2(1.0,1.0),normal));}
  let separation=smoothstep(0.08*major,0.22*major,first_light-last_dark);
  if separation==0.0 {return strength*sharpen;}
  let edge=0.5*(last_dark+first_light);
  // A small corner can classify like a step in 3x3. Check whether both sides
  // continue beyond that neighborhood before assigning subpixel coverage.
- let offsets=array(vec2(-2,0),vec2(2,0),vec2(0,-2),vec2(0,2));
  var support=1.0;
- for(var i=0u;i<4u;i++) {
-  let offset=offsets[i];
-  let sample=vec2<u32>(vec2<i32>(at)+offset);
-  let dark=dot(vec2<f32>(offset),normal)<edge;
-  let luma=neural_src_at(origin,sample);
-  let signed=select(luma-half,half-luma,dark);
-  support=min(support,smoothstep(0.0,0.18*range,signed));
-  if support==0.0 {return strength*sharpen;}
- }
+ let l_l=neural_src_at(origin,vec2<u32>(vec2<i32>(at)+vec2(-2,0)));
+ support=min(support,smoothstep(0.0,0.18*range,select(l_l-half,half-l_l,-2.0*normal.x<edge)));
+ if support==0.0 {return strength*sharpen;}
+ let l_r=neural_src_at(origin,vec2<u32>(vec2<i32>(at)+vec2(2,0)));
+ support=min(support,smoothstep(0.0,0.18*range,select(l_r-half,half-l_r,2.0*normal.x<edge)));
+ if support==0.0 {return strength*sharpen;}
+ let l_u=neural_src_at(origin,vec2<u32>(vec2<i32>(at)+vec2(0,-2)));
+ support=min(support,smoothstep(0.0,0.18*range,select(l_u-half,half-l_u,-2.0*normal.y<edge)));
+ if support==0.0 {return strength*sharpen;}
+ let l_d=neural_src_at(origin,vec2<u32>(vec2<i32>(at)+vec2(0,2)));
+ support=min(support,smoothstep(0.0,0.18*range,select(l_d-half,half-l_d,2.0*normal.y<edge)));
+ if support==0.0 {return strength*sharpen;}
  let coverage=edge_coverage(-edge,major,min(axis.x,axis.y));
  let shift=mix(low,high,coverage)-center;
  return strength*clamp(mix(sharpen,shift,hard*separation*support),low-center,high-center);
@@ -172,16 +189,12 @@ fn neural_post(at:vec2<u32>) {
   restored[luma]=pack2x16unorm(vec2(nn_pick(0u,x,at.y,size),nn_pick(0u,second,at.y,size)));
  }
  let chroma=(size+vec2(1u))/2u;
- if all(at<chroma) {
+ if all(at<chroma)&&!preserve&&(params[838u]&8192u)==0u {
   let uv=base+params[41u]+at.y*params[40u]+at.x;
-  if preserve {
-   restored[uv]=pack2x16unorm(vec2(nn_code(1u,at.x,at.y),nn_code(2u,at.x,at.y)));
-  } else {
-   // Chroma returns to the source grid: the co-sited column and the mean of two rows.
-   let y0=at.y*2u;let y1=min(y0+1u,size.y-1u);
-   let cb=0.5*(nn_pick(1u,x,y0,size)+nn_pick(1u,x,y1,size));
-   let cr=0.5*(nn_pick(2u,x,y0,size)+nn_pick(2u,x,y1,size));
-   restored[uv]=pack2x16unorm(vec2(cb,cr));
-  }
+  // Chroma returns to the source grid: the co-sited column and the mean of two rows.
+  let y0=at.y*2u;let y1=min(y0+1u,size.y-1u);
+  let n0=nn_out[y0*size.x+x];
+  let n1=nn_out[y1*size.x+x];
+  restored[uv]=pack2x16unorm(0.5*(n0.yz+n1.yz));
  }
 }

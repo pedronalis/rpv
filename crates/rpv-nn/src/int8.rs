@@ -140,6 +140,8 @@ pub(crate) struct Forms {
     /// else reads it): the pass computes the convolution in its own order and reads the convolution's input,
     /// which is then the second source of `shuffle_add`. The convolution is skipped and its output absent.
     pub shuffle_conv: Vec<Option<usize>>,
+    /// The model output holds packed scalar luma floats (no chroma/pad channels).
+    pub luma_only: bool,
 }
 
 /// Channels of every value.
@@ -180,11 +182,21 @@ impl Forms {
             skip: vec![None; n],
             shuffle_add: vec![None; n],
             shuffle_conv: vec![None; n],
+            luma_only: false,
         }
     }
 
     /// The forms of the int8 path; without `use_variants` no convolution gets a variant (the generic loop shape).
+    #[cfg(test)]
     pub(crate) fn int8(model: &Model, use_variants: bool) -> Result<Forms> {
+        Self::int8_with_luma(model, use_variants, false)
+    }
+
+    pub(crate) fn int8_with_luma(
+        model: &Model,
+        use_variants: bool,
+        luma_only: bool,
+    ) -> Result<Forms> {
         let n = model.nodes.len();
         let mut f = Forms::floats(model);
         let mut readers: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
@@ -448,18 +460,21 @@ impl Forms {
                         && stride == 1
                         && channels[0] == cout
                         && matches!(model.nodes[j].inputs[..], [Operand::Value(x), Operand::Value(y)] if (x, y) == (v, 0) || (x, y) == (0, v))
-                        && has_variant(shape, fin, Epi::Add, model.bundle) =>
+                        && (has_variant(shape, fin, Epi::Add, model.bundle)
+                            || (luma_only
+                                && cout == 3
+                                && has_variant(shape, fin, Epi::AddY, model.bundle))) =>
                 {
-                    fold(
-                        &mut f,
-                        Tail {
-                            epi: Epi::Add,
-                            ..NO_TAIL
-                        },
-                        &[j],
-                        &[v],
-                        j,
-                    );
+                    let epi = if luma_only
+                        && cout == 3
+                        && has_variant(shape, fin, Epi::AddY, model.bundle)
+                    {
+                        f.luma_only = true;
+                        Epi::AddY
+                    } else {
+                        Epi::Add
+                    };
+                    fold(&mut f, Tail { epi, ..NO_TAIL }, &[j], &[v], j);
                 }
                 // The SPAN attention tail: `Act tanh`, then `Mul(Add(a, b), tanh)`; `a` and `b` exist before
                 // this step.
@@ -662,7 +677,7 @@ impl Forms {
                     }
                 }
             }
-            if matches!(f.tail[i].epi, Epi::Attn | Epi::ResF | Epi::Add) {
+            if matches!(f.tail[i].epi, Epi::Attn | Epi::ResF | Epi::Add | Epi::AddY) {
                 for x in f.tail[i].sources {
                     float_read[x] = true;
                 }

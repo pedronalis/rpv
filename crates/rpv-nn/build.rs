@@ -157,12 +157,15 @@ fn main() {
         if words.contains(&"add") {
             epis.push(variant::Epi::Add);
         }
+        if words.contains(&"addy") {
+            epis.push(variant::Epi::AddY);
+        }
         if words.contains(&"shuffle2xadd") {
             epis.push(variant::Epi::Shuffle2xAdd);
         }
         for epi in epis {
             let io_modes: &[(bool, bool)] = match epi {
-                variant::Epi::Shuffle2xAdd => &[(true, false)],
+                variant::Epi::Shuffle2xAdd | variant::Epi::AddY => &[(true, false)],
                 _ => &[(true, false), (false, true), (true, true)],
             };
             for &(fout, pout) in io_modes {

@@ -771,13 +771,23 @@ fn build_plan(r: Request, stop: &std::sync::atomic::AtomicBool) -> Done {
             .model
             .load()
             .map_err(|e| format!("network off at {w}x{h}, {e}"))?;
-        let mut plan = rpv_nn::Plan::new(
-            owner.clone(),
-            &parsed,
-            r.extent,
-            rpv_nn::Precision::Int8,
-            nn_budget,
-        )
+        let mut plan = if r.net == Net::Restore1xAnime {
+            rpv_nn::Plan::new_luma_only(
+                owner.clone(),
+                &parsed,
+                r.extent,
+                rpv_nn::Precision::Int8,
+                nn_budget,
+            )
+        } else {
+            rpv_nn::Plan::new(
+                owner.clone(),
+                &parsed,
+                r.extent,
+                rpv_nn::Precision::Int8,
+                nn_budget,
+            )
+        }
         .map_err(|e| format!("network off at {w}x{h}, {e}"))?;
         // Free FP32 `Model::consts` from RAM as soon as weights are uploaded to GPU memory.
         drop(parsed);
@@ -875,6 +885,9 @@ impl NeuralNet for SharedPlan {
     }
     fn output_size(&self) -> [u32; 3] {
         self.0.borrow().output_size()
+    }
+    fn luma_only(&self) -> bool {
+        self.0.borrow().luma_only()
     }
     fn steps(&self) -> usize {
         self.0.borrow().steps()

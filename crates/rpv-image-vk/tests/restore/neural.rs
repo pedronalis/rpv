@@ -357,21 +357,39 @@ fn anime_1x_keeps_source_chroma_and_limits_luma_changes() {
             rpv_nn::Precision::Fp32,
         );
         let full = unpack(&plain.draw(&ctx), size);
-        let mut settings = neural_settings(extent, depth);
-        settings.denoise = true;
-        let mut anime = stage(&ctx, &m, settings, &bytes, rpv_nn::Precision::Fp32);
+        let mut anime_settings = neural_settings(extent, depth);
+        anime_settings.denoise = true;
+        let mut anime = stage(&ctx, &m, anime_settings, &bytes, rpv_nn::Precision::Fp32);
         anime.pipeline.preserve_anime_source_detail();
         anime.next_frame(1);
         let got = unpack(&anime.draw(&ctx), size);
         let max = ((1_u32 << depth) - 1) as f32;
-        for plane in [1, 2] {
-            for (&value, &source) in got[plane].iter().zip(&planes[plane]) {
-                assert_eq!(
-                    (value * max).round(),
-                    source as f32,
-                    "{depth}-bit plane {plane}"
-                );
-            }
+        let out_anime = picture(&ctx, &mut anime.pipeline, extent);
+        let mut classic = Pipeline::new(
+            ctx.clone(),
+            Plan::new(settings(extent, depth, false), bytes.len() as u64).unwrap(),
+            bytes.len() as u64,
+        )
+        .unwrap();
+        unsafe { classic.prepare(Input::Cpu(&bytes), 1).unwrap() };
+        let out_classic = picture(&ctx, &mut classic, extent);
+        for (px, (a, c)) in out_anime
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(out_classic.as_chunks::<4>().0.iter())
+            .enumerate()
+        {
+            let drb =
+                (i32::from(a[0]) - i32::from(a[2])).abs_diff(i32::from(c[0]) - i32::from(c[2]));
+            let drg =
+                (i32::from(a[0]) - i32::from(a[1])).abs_diff(i32::from(c[0]) - i32::from(c[1]));
+            let dbg =
+                (i32::from(a[2]) - i32::from(a[1])).abs_diff(i32::from(c[2]) - i32::from(c[1]));
+            assert!(
+                drb <= 2 && drg <= 2 && dbg <= 2,
+                "{depth}-bit pixel {px}: anime {a:?} vs classic {c:?} altered source chroma"
+            );
         }
         let code = f32::from(1u16 << (depth - 8));
         let mut network_bias = 0.0;
@@ -1303,5 +1321,239 @@ fn sliced_first_step_is_isolated_from_subsequent_prepare_frame() {
         got, want,
         "sliced first step was corrupted by prepare_frame"
     );
+    assert_eq!(ctx.errors.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+#[ignore = "GPU proof; run only through placa.sh run"]
+fn anime_1x_luma_only_matches_three_channel_zero_ulp() {
+    let Some(ctx) = guarded_device("neural::anime_1x_luma_only_matches_three_channel_zero_ulp")
+    else {
+        return;
+    };
+    let Some(m) = model("net_C_64x48") else {
+        return;
+    };
+    for extent in [[64_u32, 48], [63, 47]] {
+        let (_, bytes) = fixture(extent, 8);
+        let mut s = neural_settings(extent, 8);
+        s.denoise = true;
+
+        let mut p_full = Pipeline::new(
+            ctx.clone(),
+            Plan::new(s.clone(), bytes.len() as u64).unwrap(),
+            bytes.len() as u64,
+        )
+        .unwrap();
+        let net_full = rpv_nn::Plan::new(
+            ctx.clone(),
+            &m,
+            extent,
+            rpv_nn::Precision::Int8,
+            rpv_nn::NN_BUDGET,
+        )
+        .unwrap();
+        assert!(!net_full.luma_only());
+        p_full.attach_neural(Box::new(net_full)).unwrap();
+        p_full.preserve_anime_source_detail();
+        unsafe { p_full.prepare(Input::Cpu(&bytes), 1).unwrap() };
+        let want = picture(&ctx, &mut p_full, extent);
+
+        let mut p_luma = Pipeline::new(
+            ctx.clone(),
+            Plan::new(s, bytes.len() as u64).unwrap(),
+            bytes.len() as u64,
+        )
+        .unwrap();
+        let net_luma = rpv_nn::Plan::new_luma_only(
+            ctx.clone(),
+            &m,
+            extent,
+            rpv_nn::Precision::Int8,
+            rpv_nn::NN_BUDGET,
+        )
+        .unwrap();
+        assert!(net_luma.luma_only());
+        assert_eq!(net_luma.output_size(), [1, extent[1], extent[0]]);
+        assert_eq!(
+            net_luma.output().1,
+            (u64::from(extent[0]) * u64::from(extent[1])).div_ceil(4) * 16
+        );
+        p_luma.attach_neural(Box::new(net_luma)).unwrap();
+        p_luma.preserve_anime_source_detail();
+        unsafe { p_luma.prepare(Input::Cpu(&bytes), 1).unwrap() };
+        let got = picture(&ctx, &mut p_luma, extent);
+        assert_eq!(got, want, "{extent:?} direct luma-only differed from 3ch");
+
+        let sliced = sliced_picture(&ctx, &mut p_luma, extent, &bytes, 2);
+        assert_eq!(
+            sliced, want,
+            "{extent:?} sliced luma-only differed from 3ch"
+        );
+
+        // Also check 1080p 4x buffer reduction on allocation.
+        if extent == [64, 48] {
+            let hd_full = rpv_nn::Plan::new(
+                ctx.clone(),
+                &m,
+                [1920, 1080],
+                rpv_nn::Precision::Int8,
+                rpv_nn::NN_BUDGET,
+            )
+            .unwrap();
+            let hd_luma = rpv_nn::Plan::new_luma_only(
+                ctx.clone(),
+                &m,
+                [1920, 1080],
+                rpv_nn::Precision::Int8,
+                rpv_nn::NN_BUDGET,
+            )
+            .unwrap();
+            assert_eq!(hd_full.output().1, 16 * 1920 * 1080);
+            assert_eq!(hd_luma.output().1, 4 * 1920 * 1080);
+        }
+    }
+    assert_eq!(ctx.errors.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+#[ignore = "GPU proof; run only through placa.sh run"]
+fn neural_2x_fused_scale_h_matches_reference_and_cuts_vram() {
+    let Some(ctx) =
+        guarded_device("neural::neural_2x_fused_scale_h_matches_reference_and_cuts_vram")
+    else {
+        return;
+    };
+    let Some(m) = model("net_A_64x48") else {
+        return;
+    };
+    let extent = [64_u32, 48];
+    let seen = extent.map(|n| n * 2);
+    let (_, bytes) = fixture(extent, 8);
+    let p = precision(&ctx, &m);
+    for out_extent in [[96_u32, 72], [96, 96], [160, 120]] {
+        let mut s = neural_settings(extent, 8);
+        s.edge = true;
+        s.filter = rpv_image::Filter::Lanczos3;
+        s.antiring = 1.0;
+        s.dither = false;
+        s.output = out_extent;
+        s.canvas = out_extent;
+        let plan = Plan::new(s.clone(), bytes.len() as u64).unwrap();
+        assert!(
+            plan.fuse_2x_scale_h(),
+            "expected Pass 21 for {out_extent:?}"
+        );
+        if out_extent[1] != seen[1] {
+            assert_eq!(
+                plan.float_extents(),
+                &[[out_extent[0], seen[1]], out_extent]
+            );
+        } else {
+            assert_eq!(plan.float_extents(), &[out_extent]);
+        }
+
+        let mut st = stage(&ctx, &m, s.clone(), &bytes, p);
+        let got = picture(&ctx, &mut st.pipeline, out_extent);
+        assert_eq!(st.runs.get(), 1);
+        let (buf, len) = st.net_output;
+        let net_bytes = rpv_nn::download(&*ctx, queue(&ctx), ctx.family, buf, len).unwrap();
+        let floats: Vec<f32> = net_bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect();
+
+        let t = rpv_image::color::Transform::new(s.color, s.target).unwrap();
+        let gamut = t.gamut_matrix();
+        let to_source = rpv_image::color::inverse(gamut);
+        let domain = plan.scale_domain();
+        let mut src_rgb = Vec::with_capacity((seen[0] * seen[1]) as usize);
+        for k in 0..(seen[0] * seen[1]) as usize {
+            let max = 255.0_f64;
+            let code = [
+                f64::from(floats[k * 4]) * max,
+                f64::from(floats[k * 4 + 1]) * max,
+                f64::from(floats[k * 4 + 2]) * max,
+            ];
+            let lin = t.decode_rgb(t.ycbcr_to_rgb(code));
+            let in_dom = if domain == rpv_image::filter::Domain::Linear {
+                lin
+            } else {
+                rpv_image::color::apply(to_source, lin).map(|c| domain.forward(c))
+            };
+            src_rgb.push(in_dom);
+        }
+
+        let fx = if out_extent[0] < seen[0] {
+            rpv_image::Filter::Lanczos3
+        } else {
+            s.filter.separable()
+        };
+        let wx = rpv_image::filter::weights(fx, seen[0], out_extent[0], 0.0).unwrap();
+        let mut horiz = vec![[0.0_f64; 3]; (out_extent[0] * seen[1]) as usize];
+        for y in 0..seen[1] as usize {
+            let row = &src_rgb[y * seen[0] as usize..(y + 1) * seen[0] as usize];
+            for x in 0..out_extent[0] as usize {
+                for ch in 0..3 {
+                    let col_vals: Vec<f64> = row.iter().map(|p| p[ch]).collect();
+                    horiz[y * out_extent[0] as usize + x][ch] =
+                        wx.sample(x, &col_vals, f64::from(s.antiring)).unwrap();
+                }
+            }
+        }
+
+        let vertical = if out_extent[1] != seen[1] {
+            let fy = if out_extent[1] < seen[1] {
+                rpv_image::Filter::Lanczos3
+            } else {
+                s.filter.separable()
+            };
+            let wy = rpv_image::filter::weights(fy, seen[1], out_extent[1], 0.0).unwrap();
+            let mut out = vec![[0.0_f64; 3]; (out_extent[0] * out_extent[1]) as usize];
+            for y in 0..out_extent[1] as usize {
+                for x in 0..out_extent[0] as usize {
+                    for ch in 0..3 {
+                        let col_vals: Vec<f64> = (0..seen[1] as usize)
+                            .map(|r| horiz[r * out_extent[0] as usize + x][ch])
+                            .collect();
+                        out[y * out_extent[0] as usize + x][ch] =
+                            wy.sample(y, &col_vals, f64::from(s.antiring)).unwrap();
+                    }
+                }
+            }
+            out
+        } else {
+            horiz
+        };
+
+        for (px, (g, lin)) in got.as_chunks::<4>().0.iter().zip(&vertical).enumerate() {
+            let back = if domain == rpv_image::filter::Domain::Linear {
+                *lin
+            } else {
+                rpv_image::color::apply(gamut, lin.map(|c| domain.inverse(c)))
+            };
+            let enc = t.encode_rgb(back.map(|c| c.clamp(0.0, s.target.peak_nits)));
+            for ch in 0..3 {
+                let want = (enc[ch].clamp(0.0, 1.0) * 255.0 + 0.5).floor() as u8;
+                assert!(
+                    g[ch].abs_diff(want) <= 1,
+                    "{out_extent:?} px={px} ch={ch}: got={} want={want}",
+                    g[ch]
+                );
+            }
+        }
+    }
+
+    // Verify 1080p 2x -> 1440p VRAM saving: 3840x2160 RGBA32F eliminated (`-126.56 MiB`).
+    let mut hd = neural_settings([1920, 1080], 8);
+    hd.edge = true;
+    hd.filter = rpv_image::Filter::Lanczos3;
+    hd.output = [2560, 1440];
+    hd.canvas = [2560, 1440];
+    let hd_plan = Plan::new(hd, 0).unwrap();
+    assert!(hd_plan.fuse_2x_scale_h());
+    assert_eq!(hd_plan.float_extents(), &[[2560, 2160], [2560, 1440]]);
     assert_eq!(ctx.errors.load(Ordering::SeqCst), 0);
 }

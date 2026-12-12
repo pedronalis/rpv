@@ -15,6 +15,7 @@ pub(crate) struct Layout {
     pub packed_of: Vec<usize>,
     pub buffer_bytes: Vec<u64>,
     pub total_bytes: u64,
+    pub luma_only: bool,
 }
 
 /// Bytes of one activation in the vec4 layout.
@@ -141,6 +142,9 @@ impl Model {
             shapes.push(s);
         }
         let mut output_shape = shapes[self.output];
+        if forms.luma_only {
+            output_shape[0] = 1;
+        }
         if self.crop_to_scale {
             output_shape[1] = output_shape[1].min(mul(height, self.scale)?);
             output_shape[2] = output_shape[2].min(mul(width, self.scale)?);
@@ -177,7 +181,10 @@ impl Model {
             // A folded tail reads its extra sources at the step of the convolution.
             if matches!(
                 forms.tail[i].epi,
-                crate::variant::Epi::Attn | crate::variant::Epi::ResF | crate::variant::Epi::Add
+                crate::variant::Epi::Attn
+                    | crate::variant::Epi::ResF
+                    | crate::variant::Epi::Add
+                    | crate::variant::Epi::AddY
             ) {
                 for x in forms.tail[i].sources {
                     readers_float[x] = readers_float[x].max(i);
@@ -202,10 +209,18 @@ impl Model {
                 } else {
                     readers_float[v].max(birth)
                 };
+                let bytes = if forms.luma_only && v == self.output {
+                    u64::from(shapes[v][1])
+                        .checked_mul(u64::from(shapes[v][2]))
+                        .and_then(|p| p.div_ceil(4).checked_mul(16))
+                        .ok_or_else(|| inv("tensor too large"))?
+                } else {
+                    tensor_bytes(shapes[v])?
+                };
                 objects.push(Object {
                     value: v,
                     packed: false,
-                    bytes: tensor_bytes(shapes[v])?,
+                    bytes,
                     birth,
                     death: d,
                 });
@@ -300,6 +315,7 @@ impl Model {
             packed_of,
             buffer_bytes,
             total_bytes,
+            luma_only: forms.luma_only,
         })
     }
 }

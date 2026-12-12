@@ -321,6 +321,8 @@ pub struct Plan {
     banded: bool,
     /// The input buffer holds packed int8 codes (an int8-codes bundle part whose first convolution runs a variant).
     input_packed: bool,
+    /// The output buffer holds tightly packed scalar luma floats (4x smaller than vec4 per pixel).
+    luma_only: bool,
 }
 
 pub(crate) struct PreparedPlan {
@@ -333,6 +335,7 @@ pub(crate) struct PreparedPlan {
     pub(crate) output_size: [u32; 3],
     pub(crate) generic: usize,
     pub(crate) input_packed: bool,
+    pub(crate) luma_only: bool,
     pub(crate) output_idx: usize,
     pub(crate) coop_k_tile: u32,
 }
@@ -699,10 +702,13 @@ fn build_steps(
                 push[at * 4..at * 4 + 4].copy_from_slice(&word.to_le_bytes());
             }
             let dummy = |b: usize, used: bool| if used { b } else { src };
-            // Float sources: both of Attn, first of ResF/Add/Shuffle2xAdd.
+            // Float sources: both of Attn, first of ResF/Add/AddY/Shuffle2xAdd.
             let extra = |at: usize| {
                 let used = tail.epi == Epi::Attn
-                    || (matches!(tail.epi, Epi::ResF | Epi::Add | Epi::Shuffle2xAdd) && at == 0);
+                    || (matches!(
+                        tail.epi,
+                        Epi::ResF | Epi::Add | Epi::AddY | Epi::Shuffle2xAdd
+                    ) && at == 0);
                 dummy(if used { buf(tail.sources[at]) } else { 0 }, used)
             };
             steps.push(vec![Dispatch {
@@ -949,6 +955,20 @@ impl Plan {
         Self::new_with_bank(owner, model, input, precision, budget, bank)
     }
 
+    /// Builds a plan with packed scalar luma-only output when the model supports it (`1x` `AddY`),
+    /// reducing `output()` bytes 4x and cutting final-layer compute. Falls back to 3-channel output
+    /// transparently on unsupported precisions or fallback devices; check [`Plan::luma_only`].
+    pub fn new_luma_only(
+        owner: Arc<dyn DeviceOwner>,
+        model: &Model,
+        input: [u32; 2],
+        precision: Precision,
+        budget: u64,
+    ) -> Result<Plan> {
+        let bank = Arc::new(PipelineBank::new(owner.clone())?);
+        Self::new_with_bank_options(owner, model, input, precision, budget, bank, true)
+    }
+
     pub(crate) fn prepare(
         owner: &dyn DeviceOwner,
         model: &Model,
@@ -956,6 +976,18 @@ impl Plan {
         precision: Precision,
         budget: u64,
         keep_input: bool,
+    ) -> Result<PreparedPlan> {
+        Self::prepare_options(owner, model, input, precision, budget, keep_input, false)
+    }
+
+    pub(crate) fn prepare_options(
+        owner: &dyn DeviceOwner,
+        model: &Model,
+        input: [u32; 2],
+        precision: Precision,
+        budget: u64,
+        keep_input: bool,
+        luma_only: bool,
     ) -> Result<PreparedPlan> {
         let int8 = precision == Precision::Int8;
         if int8 && !model.has_int8 {
@@ -968,7 +1000,7 @@ impl Plan {
         // pipelines would need them); the generic loop is the same arithmetic in float, 80-300 times slower.
         let variants = !generic_only() && owner.int8_dot_enabled();
         let forms = if int8 {
-            Forms::int8(model, variants)?
+            Forms::int8_with_luma(model, variants, luma_only)?
         } else {
             Forms::floats(model)
         };
@@ -1041,6 +1073,7 @@ impl Plan {
         let input_shape = layout.shapes[0];
         let output_size = layout.output_shape;
         let input_packed = layout.buffer_of[0] == usize::MAX;
+        let out_luma_only = layout.luma_only;
         let output_idx = layout.buffer_of[model.output];
         Ok(PreparedPlan {
             layout,
@@ -1052,6 +1085,7 @@ impl Plan {
             output_size,
             generic: if int8 { forms.generic_steps(model) } else { 0 },
             input_packed,
+            luma_only: out_luma_only,
             output_idx,
             coop_k_tile: coop_tile,
         })
@@ -1101,10 +1135,13 @@ impl Plan {
         } else {
             tensor_bytes(layout.shapes[0])?
         };
-        let output = (
-            buffer_bindings[prepared.output_idx][0],
-            tensor_bytes(layout.output_shape)?,
-        );
+        let output_bytes = if prepared.luma_only {
+            let [_, h, w] = layout.output_shape;
+            (u64::from(h) * u64::from(w)).div_ceil(4) * 16
+        } else {
+            tensor_bytes(layout.output_shape)?
+        };
+        let output = (buffer_bindings[prepared.output_idx][0], output_bytes);
         let mut plan = Plan {
             owner: owner.clone(),
             bank,
@@ -1123,6 +1160,7 @@ impl Plan {
             generic: prepared.generic,
             banded: false,
             input_packed: prepared.input_packed,
+            luma_only: prepared.luma_only,
         };
         let d = owner.device();
         let mut base_used = [false; SHADERS.len()];
@@ -1236,7 +1274,20 @@ impl Plan {
         budget: u64,
         bank: Arc<PipelineBank>,
     ) -> Result<Plan> {
-        let prepared = Self::prepare(&*owner, model, input, precision, budget, false)?;
+        Self::new_with_bank_options(owner, model, input, precision, budget, bank, false)
+    }
+
+    pub(crate) fn new_with_bank_options(
+        owner: Arc<dyn DeviceOwner>,
+        model: &Model,
+        input: [u32; 2],
+        precision: Precision,
+        budget: u64,
+        bank: Arc<PipelineBank>,
+        luma_only: bool,
+    ) -> Result<Plan> {
+        let prepared =
+            Self::prepare_options(&*owner, model, input, precision, budget, false, luma_only)?;
         let d = owner.device();
         let limits = owner.limits();
         let weights = prepared.weights;
@@ -1425,6 +1476,11 @@ impl Plan {
     /// Channels, height, width of the output.
     pub fn output_size(&self) -> [u32; 3] {
         self.output_size
+    }
+
+    /// Whether the output buffer holds packed scalar luma floats (without chroma channels).
+    pub fn luma_only(&self) -> bool {
+        self.luma_only
     }
 
     /// Records the dispatches of `steps` (with the barriers between them and one after the last) into `cb`.
@@ -1857,6 +1913,10 @@ impl Plan {
             let mut out = vec![0.0f32; self.output.1 as usize / 4];
             std::ptr::copy_nonoverlapping(ptr, out.as_mut_ptr(), out.len());
             d.unmap_memory(stage_out.1);
+            if self.luma_only {
+                out.truncate((self.output_size[1] * self.output_size[2]) as usize);
+                return Ok(out);
+            }
             Ok(pack::unpack_quads(&out, self.output_size))
         }
     }
@@ -2092,6 +2152,9 @@ impl rpv_image_vk::production::NeuralNet for Plan {
     }
     fn output_size(&self) -> [u32; 3] {
         Plan::output_size(self)
+    }
+    fn luma_only(&self) -> bool {
+        Plan::luma_only(self)
     }
     fn steps(&self) -> usize {
         Plan::steps(self)

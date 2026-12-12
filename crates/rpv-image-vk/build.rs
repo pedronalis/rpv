@@ -129,7 +129,19 @@ fn main() {
             );
         }
     }
-    for mode in [1, 2, 3, 5, 6, 7, 8, 9, 10] {
+    compile(
+        &shader_source::specialized_pass1_sep(&production).replace("FORMAT", "rgba32float"),
+        "production-pass-1",
+    );
+    compile(
+        &shader_source::specialized_pass1_polar(&production).replace("FORMAT", "rgba32float"),
+        "production-pass-1-polar",
+    );
+    compile(
+        &shader_source::specialized_pass2(&production).replace("FORMAT", "rgba32float"),
+        "production-pass-2",
+    );
+    for mode in [3, 5, 6, 7, 8, 9, 10] {
         compile(
             &shader_source::specialized(&production, mode, 1).replace("FORMAT", "rgba32float"),
             &format!("production-pass-{mode}"),
@@ -164,18 +176,24 @@ fn main() {
     }
     println!("cargo:rerun-if-changed=src/neural.wgsl");
     let neural = shader_source::with_neural(&production);
-    for mode in [15, 16] {
-        compile(
-            &shader_source::specialized(&neural, mode, 1).replace("FORMAT", "rgba32float"),
-            &format!("production-pass-{mode}"),
-        );
-    }
+    compile(
+        &shader_source::specialized_neural_pre(&neural).replace("FORMAT", "rgba32float"),
+        "production-pass-15",
+    );
+    compile(
+        &shader_source::specialized(&neural, 16, 1).replace("FORMAT", "rgba32float"),
+        "production-pass-16",
+    );
     println!("cargo:rerun-if-changed=src/neural_upscale.wgsl");
     let upscale = shader_source::with_neural_upscale(&shader_source::with_neural(&edge));
     for transfer in [1, 4, 5, 6, 8, 13, 14, 15] {
         compile(
             &shader_source::specialized(&upscale, 14, transfer).replace("FORMAT", "rgba32float"),
             &format!("production-neural-convert-{transfer}"),
+        );
+        compile(
+            &shader_source::specialized(&upscale, 21, transfer).replace("FORMAT", "rgba32float"),
+            &format!("production-neural-convert-scale-h-{transfer}"),
         );
     }
     for (depth, format) in [(8, "rgba8unorm"), (16, "rgba16unorm")] {

@@ -194,8 +194,11 @@ impl Plan {
             && self.scaler_source[0] != self.settings.output[0]
             && self.scaler_source[1] != self.settings.output[1]
     }
+    pub fn fuse_2x_scale_h(&self) -> bool {
+        self.neural_2x() && !self.polar_scale && self.scaler_source[0] != self.settings.output[0]
+    }
     pub fn linear_fp16(&self) -> bool {
-        self.settings.linear_fp16 && !self.separable_2d()
+        self.settings.linear_fp16 && (!self.separable_2d() || self.fuse_2x_scale_h())
     }
     pub fn tone_is_clamp(&self) -> bool {
         let by_words = !self.settings.measure_peak
@@ -213,11 +216,12 @@ impl Plan {
 
     pub(crate) fn bindings(&self, mode: usize) -> (usize, usize) {
         let horizontal = self.scaler_source[0] != self.settings.output[0];
+        let fuse_2x_h = self.fuse_2x_scale_h();
         match mode {
-            0 | 8..=17 | 20 => (0, 0),
+            0 | 8..=17 | 20 | 21 => (0, 0),
             1 => (0, usize::from(self.float_extents.len() > 1)),
             2 => {
-                if horizontal {
+                if horizontal && !fuse_2x_h {
                     (1, 0)
                 } else {
                     (0, 1)
@@ -361,14 +365,24 @@ impl Plan {
                     .map_err(|_| Error::Invalid("production tone"))?,
             ),
         };
-        let mut float_extents = vec![if polar_scale {
+        let fuse_2x_h = settings.neural && settings.edge && !polar_scale && horizontal;
+        let mut float_extents = vec![if fuse_2x_h {
+            if vertical { [dst[0], v[1]] } else { dst }
+        } else if polar_scale {
             v
         } else if horizontal && vertical {
             [v[0].max(dst[0]), v[1].max(dst[1])]
         } else {
             v
         }];
-        let linear_index = if polar_scale {
+        let linear_index = if fuse_2x_h {
+            if vertical {
+                float_extents.push(dst);
+                1
+            } else {
+                0
+            }
+        } else if polar_scale {
             float_extents.push(dst);
             1
         } else if horizontal {
@@ -384,7 +398,7 @@ impl Plan {
             *axis = (*axis).max(bound);
         }
         let separable_2d = !polar_scale && horizontal && vertical;
-        let linear_fp16 = settings.linear_fp16 && !separable_2d;
+        let linear_fp16 = settings.linear_fp16 && (!separable_2d || fuse_2x_h);
         let float_bytes: u64 = float_extents
             .iter()
             .enumerate()
@@ -943,9 +957,14 @@ pub(crate) mod tests {
             // The scaler reads the network's 2x picture.
             assert_eq!(p.scaler_source(), [src[0] * 2, src[1] * 2]);
         }
-        // 1080p on 5K or a 3440-wide 16:9 picture: refused, the 1x network takes it.
+        // Fused Pass 14 + Pass 1 H keeps 1080p 2x within 400 MiB for 3440x1935 too; 5K stays refused.
         assert!(twice([1920, 1080], [5120, 2880], [5120, 2880], 6_220_800).is_err());
-        assert!(twice([1920, 1080], [3440, 1935], [3440, 1935], 6_220_800).is_err());
+        let p_1440 = twice([1920, 1080], [2560, 1440], [2560, 1440], 6_220_800).unwrap();
+        assert!(p_1440.fuse_2x_scale_h());
+        assert_eq!(p_1440.float_extents(), &[[2560, 2160], [2560, 1440]]);
+        assert_eq!(p_1440.bindings(21), (0, 0));
+        assert_eq!(p_1440.bindings(2), (0, 1));
+        assert_eq!(p_1440.bindings(4), (1, 2));
         // 720 and 480 lines keep 256 MiB: on 4K (8- or 10-bit output) the 2x plan is refused
         // as before and the 1x network takes it.
         for (src, depth) in [([1280, 720], 8), ([1280, 720], 10), ([854, 480], 10)] {

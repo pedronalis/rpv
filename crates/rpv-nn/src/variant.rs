@@ -24,6 +24,7 @@ pub enum Epi {
     ResL,
     Add,
     Shuffle2xAdd,
+    AddY,
 }
 
 /// `fin`: the convolution reads its float input (the first one of the model: float input times the dequantised
@@ -151,7 +152,7 @@ fn wf(i: u32) -> f32 { return bitcast<f32>(wts[i]); }
 @group(0) @binding(3) var<storage, read> sb: array<vec4<f32>>;
 ";
     }
-    if epi == Epi::Add || epi == Epi::Shuffle2xAdd {
+    if epi == Epi::Add || epi == Epi::Shuffle2xAdd || epi == Epi::AddY {
         s += "@group(0) @binding(2) var<storage, read> sa: array<vec4<f32>>;\n";
     }
     if fout {
@@ -341,10 +342,10 @@ y{j} = max(y{j}, vec4<f32>()) + n{j} * {};\n",
                     s += &format!("y{j}[{i}] = 0.0;\n");
                 }
             }
-            Epi::Shuffle2xAdd => {}
+            Epi::Shuffle2xAdd | Epi::AddY => {}
             Epi::Res | Epi::ResF | Epi::ResL => unreachable!("residual tails use the other forms"),
         }
-        if fout && epi != Epi::Shuffle2xAdd {
+        if fout && !matches!(epi, Epi::Shuffle2xAdd | Epi::AddY) {
             s += &format!("dst[o + {j}u] = y{j};\n");
         }
         if pout {
@@ -720,6 +721,9 @@ fn wf(i: u32) -> f32 { return bitcast<f32>(wts[i]); }
     if epi == Epi::ResF || epi == Epi::Add {
         s += "@group(0) @binding(2) var<storage, read> sa: array<vec4<f32>>;\n";
     }
+    if epi == Epi::AddY {
+        unreachable!("{key:?}: AddY runs in wgsl_px");
+    }
     if fout {
         s += "@group(0) @binding(4) var<storage, read_write> dst: array<vec4<f32>>;\n";
     }
@@ -858,7 +862,7 @@ y{j} = max(y{j}, vec4<f32>()) + n{j} * {};\n",
                     "y{j} = select(y{j} * bitcast<f32>(p.c0), y{j}, y{j} > vec4<f32>());\n"
                 )
             }
-            Epi::Add | Epi::Shuffle2xAdd => {
+            Epi::Add | Epi::Shuffle2xAdd | Epi::AddY => {
                 unreachable!("{key:?}: no such tail in general form")
             }
             // `z = y + q_h s_a` (the codes this convolution read, its activation scale), then the leaky ReLU.
@@ -947,11 +951,15 @@ var<immediate> p: P;
 @group(0) @binding(3) var<storage, read> sb: array<vec4<f32>>;
 ";
     }
-    if epi == Epi::ResF || epi == Epi::Add {
+    if epi == Epi::ResF || epi == Epi::Add || epi == Epi::AddY {
         s += "@group(0) @binding(2) var<storage, read> sa: array<vec4<f32>>;\n";
     }
     if fout {
-        s += "@group(0) @binding(4) var<storage, read_write> dst: array<vec4<f32>>;\n";
+        if epi == Epi::AddY {
+            s += "@group(0) @binding(4) var<storage, read_write> dst: array<f32>;\n";
+        } else {
+            s += "@group(0) @binding(4) var<storage, read_write> dst: array<vec4<f32>>;\n";
+        }
     }
     s += &format!("var<workgroup> wt: array<vec4<u32>, {}>;\n", nw / 4);
     if tile {
@@ -1034,25 +1042,33 @@ let wi = (tap * {cq}u + q) * {coutp}u;
             s += &format!("let v{n} = select(0u, src[b{n} + q], ok{n});\n");
         }
     }
-    for j in 0..oq {
-        for i in 0..4 {
-            if i == 0 {
-                s += &format!("let w{j} = wt[(wi >> 2u) + {j}u];\n");
-            }
-            s += &format!(
-                "let w{j}_{i} = w{j}.{};\n",
-                ["x", "y", "z", "w"][i as usize]
-            );
-        }
+    if epi == Epi::AddY {
+        assert_eq!(oq, 1, "{key:?}: AddY expects cout <= 4");
+        s += "let w0_0 = wt[(wi >> 2u)].x;\n";
         for n in 0..px {
-            let dot = |i: u32| format!("dot4I8Packed(w{j}_{i}, v{n})");
-            s += &format!(
-                "a{j}_{n} += vec4<i32>({}, {}, {}, {});\n",
-                dot(0),
-                dot(1),
-                dot(2),
-                dot(3)
-            );
+            s += &format!("a0_{n}.x += dot4I8Packed(w0_0, v{n});\n");
+        }
+    } else {
+        for j in 0..oq {
+            for i in 0..4 {
+                if i == 0 {
+                    s += &format!("let w{j} = wt[(wi >> 2u) + {j}u];\n");
+                }
+                s += &format!(
+                    "let w{j}_{i} = w{j}.{};\n",
+                    ["x", "y", "z", "w"][i as usize]
+                );
+            }
+            for n in 0..px {
+                let dot = |i: u32| format!("dot4I8Packed(w{j}_{i}, v{n})");
+                s += &format!(
+                    "a{j}_{n} += vec4<i32>({}, {}, {}, {});\n",
+                    dot(0),
+                    dot(1),
+                    dot(2),
+                    dot(3)
+                );
+            }
         }
     }
     s += "}\n}\n}\n";
@@ -1066,6 +1082,12 @@ let wi = (tap * {cq}u + q) * {coutp}u;
         } else {
             format!("if (x0 + {n}u < p.w) {{\nlet o = (id.y * p.w + x0 + {n}u) * {oq}u;\n")
         };
+        if epi == Epi::AddY {
+            assert!(fout && !pout, "{key:?}: AddY writes float luma only");
+            s += &format!("dst[o] = f32(a0_{n}.x) * wf(p.m_off) + wf(p.b_off) + sa[o].x;\n");
+            s += "}\n";
+            continue;
+        }
         for j in 0..oq {
             let vec4 = |at: &str, stride: &str| {
                 let lane = |i: u32| format!("wf(p.{at} + {}u{stride})", 4 * j + i);
@@ -1135,7 +1157,7 @@ y{j} = select(z{j} * bitcast<f32>(p.c0), z{j}, z{j} > vec4<f32>());\n"
                         s += &format!("y{j}[{i}] = 0.0;\n");
                     }
                 }
-                Epi::Shuffle2xAdd => unreachable!("{key:?}: no such tail here"),
+                Epi::Shuffle2xAdd | Epi::AddY => unreachable!("{key:?}: no such tail here"),
             }
             if fout {
                 s += &format!("dst[o + {j}u] = y{j};\n");

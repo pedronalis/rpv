@@ -14,6 +14,7 @@ var<workgroup> local_histogram:array<atomic<u32>,256>;
 var<workgroup> tile_u:array<vec2<f32>,128>;
 var<workgroup> tile_v:array<vec2<f32>,128>;
 var<workgroup> tile_bounds:vec2<u32>;
+var<workgroup> scale_tile:array<vec4<f32>,384>;
 var<workgroup> dering_tile:array<f32,484>;
 var<workgroup> dering_grad:array<vec2<f32>,308>;
 var<workgroup> dering_cedge:array<u32,100>;
@@ -60,6 +61,15 @@ fn source_code(plane:u32,x:u32,y:u32)->f32 {
  let multiplier=select(65535.0,255.0,params[8u]==8u);
  let shift=select(1.0,64.0,params[9u]==2u);
  return floor(sampled*multiplier/shift+0.5);
+}
+fn source_code_uv(x:u32,y:u32)->vec2<f32> {
+ if params[10u]==0u&&(params[9u]==1u||params[9u]==2u) {
+  let sampled=textureLoad(plane_u,vec2<i32>(i32(x),i32(y)),0).rg;
+  let multiplier=select(65535.0,255.0,params[8u]==8u);
+  let shift=select(1.0,64.0,params[9u]==2u);
+  return floor(sampled*multiplier/shift+vec2(0.5));
+ }
+ return vec2(source_code(1u,x,y),source_code(2u,x,y));
 }
 fn clean_active()->bool {
  return (params[835u]&2u)!=0u&&(params[310u]!=0u||(bitcast<f32>(params[832u])>0.0&&bitcast<f32>(params[833u])>0.0&&params[834u]!=0u));
@@ -112,9 +122,15 @@ fn gentle_sd_cleanup()->bool {return (params[838u]&512u)!=0u;}
 // Output region of a restore stage (params[838]: bit 2 contour/last, bit 3 cleanup, bit 12 deblock).
 fn region_base(bit:u32)->u32 {return select(0u,compact_words(),(params[838u]&bit)!=0u);}
 fn sample_code(plane:u32,x:u32,y:u32)->f32 {
+ if plane>0u&&anime_source_detail() {return source_code(plane,x,y);}
  if params[39u]==0u||((params[835u]&4u)==0u&&!clean_active()) {return source_code(plane,x,y);}
  if (params[835u]&4u)==0u {return clean_code(plane,x,y,0u);}
  return compact_code(plane,x,y,0u);
+}
+fn sample_code_uv(x:u32,y:u32)->vec2<f32> {
+ if params[39u]==0u||((params[835u]&4u)==0u&&!clean_active())||anime_source_detail() {return source_code_uv(x,y);}
+ if (params[835u]&4u)!=0u {return unpack2x16unorm(restored[params[41u]+y*params[40u]+x])*f32((1u<<params[8u])-1u);}
+ return vec2(clean_code(1u,x,y,0u),clean_code(2u,x,y,0u));
 }
 fn dering_source(plane:u32,x:u32,y:u32)->f32 {
  if clean_active() {return clean_code(plane,x,y,region_base(8u));}
@@ -482,7 +498,7 @@ fn deband_source_uv(x:u32,y:u32)->vec2<f32> {
  if deblock_active() {
   return unpack2x16unorm(restored[region_base(4096u)+params[41u]+y*params[40u]+x])*maximum;
  }
- return vec2(source_code(1u,x,y),source_code(2u,x,y));
+ return source_code_uv(x,y);
 }
 // Shared-memory preload for mode 8: computes local |x - median3x3(x)| over 5x5 neighborhoods
 // once per tile so grain detection costs ~5 reads/thread instead of 225.
@@ -495,7 +511,8 @@ fn deband_preload(gid:vec2<u32>,local:u32) {
  let scale=f32(1u<<(params[8u]-8u));
  let wg_x=(gid.x/8u)*8u;
  let wg_y=(gid.y/8u)*8u;
- let do_chroma=wg_y<chroma.y&&!anime_source_detail();
+ if local==0u {tile_bounds.x=u32(wg_y<chroma.y&&!anime_source_detail());}
+ let do_chroma=workgroupUniformLoad(&tile_bounds).x!=0u;
  if do_chroma {
   let cox=i32(wg_x)-3;let coy=i32(wg_y)-3;
   for(var i=local;i<196u;i+=64u) {
@@ -504,9 +521,7 @@ fn deband_preload(gid:vec2<u32>,local:u32) {
    dering_tile[i]=uv.x;
    dering_tile[196u+i]=uv.y;
   }
- }
- workgroupBarrier();
- if do_chroma {
+  workgroupBarrier();
   for(var i=local;i<144u;i+=64u) {
    let hx=i%12u;let hy=i/12u;
    let r0=hy*14u+hx;let r1=r0+14u;let r2=r1+14u;
@@ -525,9 +540,7 @@ fn deband_preload(gid:vec2<u32>,local:u32) {
    );
    dering_grad[i]=vec2(abs(cb-mb),abs(cr-mr))/scale;
   }
- }
- workgroupBarrier();
- if do_chroma {
+  workgroupBarrier();
   let cx=i32(gid.x);let cy=i32(gid.y);
   var chf=vec2(0.0);
   if cx<=chigh.x&&cy<=chigh.y {
@@ -543,8 +556,8 @@ fn deband_preload(gid:vec2<u32>,local:u32) {
    chf=sum/25.0;
   }
   dering_grad[240u+local]=chf;
+  workgroupBarrier();
  }
- workgroupBarrier();
  let lox=i32(wg_x*2u)-3;let loy=i32(wg_y)-3;
  for(var i=local;i<308u;i+=64u) {
   let pos=vec2<u32>(clamp(vec2(lox+i32(i%22u),loy+i32(i/22u)),vec2(0),lhigh));
@@ -755,7 +768,7 @@ fn restore_planes(at:vec2<u32>) {
  }
  restored[base+at.y*params[40u]+at.x]=pack2x16unorm(vec2(a,b));
  let chroma=(size+vec2(1u))/2u;
- if all(at<chroma) {
+ if all(at<chroma)&&!(dispatch.mode==8u&&anime_source_detail()) {
   var cb=0.0;var cr=0.0;
   if dispatch.mode==10u {let uv=restore_dering_chroma_pair(at,chroma);cb=uv.x;cr=uv.y;}
   else if dispatch.mode==9u {cb=restore_clean(1u,at,chroma);cr=restore_clean(2u,at,chroma);}
@@ -841,18 +854,77 @@ fn wide_uv(plane:u32,x:u32,y:u32)->vec2<f32>{
  if bitcast<f32>(tables[table+6u])==0.0{return sum;}
  return wide_antiring(sum,wide_cached_uv(plane,x,tables[row+2u]),wide_cached_uv(plane,x,tables[row+3u]),bitcast<f32>(tables[table+6u]));
 }
+fn scale_tiled()->bool {return false;}
+fn scale_preload(gid:vec2<u32>,local:u32,vertical:bool) {
+ if scale_tiled() {
+  let table=params[select(32u,33u,vertical)];
+  let wg_x=select((gid.x/16u)*16u,(gid.x/8u)*8u,vertical);
+  let wg_y=select((gid.y/8u)*8u,(gid.y/16u)*16u,vertical);
+  if local==0u {
+   var low=0xffffffffu;var high=0u;
+   let first=select(wg_x,wg_y,vertical);
+   let limit=select(dispatch.width,dispatch.height,vertical);
+   let last=min(first+15u,limit-1u);
+   for(var idx=first;idx<=last;idx++) {
+    let row=table+8u+4u*idx;let start=table+tables[row];
+    low=min(low,min(tables[row+2u],tables[row+3u]));
+    high=max(high,max(tables[row+2u],tables[row+3u]));
+    for(var k=0u;k<tables[row+1u];k++) {
+     let src_i=tables[start+2u*k];low=min(low,src_i);high=max(high,src_i);
+    }
+   }
+   tile_bounds=vec2(low,high);
+  }
+ }
+ workgroupBarrier();
+ if scale_tiled() {
+  let low=tile_bounds.x;let span=tile_bounds.y-low+1u;
+  if span<=48u {
+   if !vertical {
+    let wg_y=(gid.y/8u)*8u;let y_max=params[5u]-1u;
+    for(var i=local;i<span*8u;i+=128u) {
+     let x=low+i%span;let y=min(wg_y+i/span,y_max);
+     scale_tile[i]=textureLoad(rgb_input,vec2<i32>(i32(x),i32(y)),0);
+    }
+   } else {
+    let wg_x=(gid.x/8u)*8u;let x_max=dispatch.width-1u;
+    for(var i=local;i<span*8u;i+=128u) {
+     let x=min(wg_x+i%8u,x_max);let y=low+i/8u;
+     scale_tile[i]=textureLoad(rgb_input,vec2<i32>(i32(x),i32(y)),0);
+    }
+   }
+  }
+ }
+ workgroupBarrier();
+}
+fn scale_sample(at:vec2<u32>,idx:u32,vertical:bool)->vec4<f32> {
+ if scale_tiled() {
+  let low=tile_bounds.x;let span=tile_bounds.y-low+1u;
+  if span<=48u {
+   if !vertical {return scale_tile[(at.y%8u)*span+(idx-low)];}
+   return scale_tile[(idx-low)*8u+(at.x%8u)];
+  }
+ }
+ let xy=select(vec2(idx,at.y),vec2(at.x,idx),vertical);
+ return textureLoad(rgb_input,vec2<i32>(xy),0);
+}
 fn wide_scaled(at:vec2<u32>,vertical:bool)->mat3x2<f32>{
  let table=params[select(32u,33u,vertical)];let row=table+8u+4u*select(at.x,at.y,vertical);let start=table+tables[row];var sum=mat3x2<f32>();
+ let antiring=bitcast<f32>(tables[table+6u]);
+ let ia=tables[row+2u];let ib=tables[row+3u];
+ var raw_a=vec4<f32>(0.0);var raw_b=vec4<f32>(0.0);var have_a=false;var have_b=false;
  for(var k=0u;k<tables[row+1u];k++) {
-  let t=start+2u*k;let xy=select(vec2(tables[t],at.y),vec2(at.x,tables[t]),vertical);
-  let pixel=wide_unpack(textureLoad(rgb_input,vec2<i32>(xy),0));let weight=wide_weight(table,t);
+  let t=start+2u*k;let idx=tables[t];let raw_px=scale_sample(at,idx,vertical);
+  if idx==ia {raw_a=raw_px;have_a=true;}
+  if idx==ib {raw_b=raw_px;have_b=true;}
+  let pixel=wide_unpack(raw_px);let weight=wide_weight(table,t);
   for(var c=0u;c<3u;c++){sum[c]=wide_add(sum[c],wide_mul(pixel[c],weight));}
  }
- if bitcast<f32>(tables[table+6u])==0.0{return sum;}
- let ia=tables[row+2u];let ib=tables[row+3u];
- let a=wide_unpack(textureLoad(rgb_input,vec2<i32>(select(vec2(ia,at.y),vec2(at.x,ia),vertical)),0));
- let b=wide_unpack(textureLoad(rgb_input,vec2<i32>(select(vec2(ib,at.y),vec2(at.x,ib),vertical)),0));
- for(var c=0u;c<3u;c++){sum[c]=wide_antiring(sum[c],a[c],b[c],bitcast<f32>(tables[table+6u]));}
+ if antiring==0.0{return sum;}
+ if !have_a {raw_a=scale_sample(at,ia,vertical);}
+ if !have_b {raw_b=scale_sample(at,ib,vertical);}
+ let a=wide_unpack(raw_a);let b=wide_unpack(raw_b);
+ for(var c=0u;c<3u;c++){sum[c]=wide_antiring(sum[c],a[c],b[c],antiring);}
  return sum;
 }
 fn wide_matrix(samples:mat3x2<f32>)->mat3x2<f32>{
@@ -966,6 +1038,7 @@ fn wide_color_decode(rgb:mat3x2<f32>)->mat3x2<f32>{
  }else{
   for(var c=0u;c<3u;c++){linear[c]=wide_transfer(rgb[c]);}
  }
+ if params[319u]!=0u {return linear;}
  var converted=mat3x2<f32>();
  for(var row=0u;row<3u;row++){
   for(var c=0u;c<3u;c++){let at=3u*row+c;let coefficient=vec2(bitcast<f32>(params[134u+at]),bitcast<f32>(params[152u+at]));converted[row]=wide_add(converted[row],wide_mul(linear[c],coefficient));}
@@ -985,9 +1058,19 @@ fn polar_weight(k:PolarTable,s:f32)->f32 {
  let a=bitcast<f32>(tables[k.base+i]);let b=bitcast<f32>(tables[k.base+i+1u]);
  return a+t*(b-a);
 }
+fn polar_weight_pre(k:PolarTable,k_scale:f32,s:f32)->f32 {
+ if s>=k.r2 {return 0.0;}
+ let u=max(s,0.0)*k_scale;let i=min(u32(u),k.n-1u);let t=u-f32(i);
+ let a=bitcast<f32>(tables[k.base+i]);let b=bitcast<f32>(tables[k.base+i+1u]);
+ return a+t*(b-a);
+}
 fn antiring_fade(s:f32)->f32 {
  let outer=bitcast<f32>(params[234u]);let inner=bitcast<f32>(params[235u]);
  let t=clamp((outer-sqrt(max(s,0.0)))/(outer-inner),0.0,1.0);
+ return t*t*(3.0-2.0*t);
+}
+fn antiring_fade_pre(s:f32,outer:f32,span:f32)->f32 {
+ let t=clamp((outer-sqrt(max(s,0.0)))/span,0.0,1.0);
  return t*t*(3.0-2.0*t);
 }
 // Floor of the exact rational center (out+.5)*source/target-.5, moved by the camera lock's
@@ -999,11 +1082,13 @@ fn polar_axis(o:u32,source:u32,goal:u32,shift:f32)->vec2<f32> {
  return vec2(f32(base)+whole,f-whole);
 }
 fn lock_shift()->vec2<f32> {return vec2(bitcast<f32>(params[306u]),bitcast<f32>(params[307u]));}
+const POLAR_WG:u32=8u;
+const POLAR_TILE_SIDE:u32=16u;
 // Upscaling on both axes keeps an 8x8 output group within 16x16 input samples
 // (taps -3..+4 around bases that advance at most 7, shifted alike). Edge-clamped once here.
 var<workgroup> polar_tile:array<vec4<f32>,256>;
 fn polar_rgb_origin(gid:vec2<u32>)->vec2<i32> {
- let m=lock_shift();let x=polar_axis((gid.x/8u)*8u,params[4u],params[6u],m.x);let y=polar_axis((gid.y/8u)*8u,params[5u],params[7u],m.y);
+ let m=lock_shift();let x=polar_axis((gid.x/POLAR_WG)*POLAR_WG,params[4u],params[6u],m.x);let y=polar_axis((gid.y/POLAR_WG)*POLAR_WG,params[5u],params[7u],m.y);
  return vec2(i32(x.x)-3,i32(y.x)-3);
 }
 // FP32 pq_encode loses ~5e-6 of the signal to its 78.8th power; decoding
@@ -1100,7 +1185,7 @@ fn aperture_luma(rgb: vec3<f32>) -> f32 {
 }
 
 fn aperture_code(origin: vec2<i32>, p: vec2<i32>) -> f32 {
- return polar_tile[(p.y-origin.y)*16+p.x-origin.x].w;
+ return polar_tile[(p.y-origin.y)*i32(POLAR_TILE_SIDE)+p.x-origin.x].w;
 }
 
 fn aperture_orientation(origin: vec2<i32>, base: vec2<i32>, phase: vec2<f32>) -> vec3<f32> {
@@ -1221,17 +1306,19 @@ fn aperture_enabled() -> bool {
 fn polar_preload_rgb(gid:vec2<u32>,local:u32) {
  if params[16u]!=0u {
   let origin=polar_rgb_origin(gid);
-  for(var i=local;i<256u;i+=64u) {
-   let at=vec2<i32>(clamp(origin.x+i32(i%16u),0,i32(params[4u])-1),clamp(origin.y+i32(i/16u),0,i32(params[5u])-1));
+  let enabled=aperture_enabled();
+  for(var i=local;i<POLAR_TILE_SIDE*POLAR_TILE_SIDE;i+=POLAR_WG*POLAR_WG) {
+   let at=vec2<i32>(clamp(origin.x+i32(i%POLAR_TILE_SIDE),0,i32(params[4u])-1),clamp(origin.y+i32(i/POLAR_TILE_SIDE),0,i32(params[5u])-1));
    let rgb=domain_forward(textureLoad(rgb_input,at,0).rgb);
-   polar_tile[i]=vec4(rgb,select(0.0,aperture_luma(rgb),aperture_enabled()));
+   polar_tile[i]=vec4(rgb,select(0.0,aperture_luma(rgb),enabled));
   }
  }
  workgroupBarrier();
 }
-fn polar_rgb_at(origin:vec2<i32>,x:i32,y:i32)->vec3<f32> {return polar_tile[(y-origin.y)*16+(x-origin.x)].rgb;}
+fn polar_rgb_tap(origin:vec2<i32>,x:i32,y:i32)->vec4<f32> {return polar_tile[(y-origin.y)*i32(POLAR_TILE_SIDE)+(x-origin.x)];}
+fn polar_rgb_at(origin:vec2<i32>,x:i32,y:i32)->vec3<f32> {return polar_rgb_tap(origin,x,y).rgb;}
 fn polar_rgb(gid:vec2<u32>)->vec3<f32> {
- let k=polar_table();let origin=polar_rgb_origin(gid);
+ let k=polar_table();let k_scale=f32(k.n)/k.r2;let origin=polar_rgb_origin(gid);
  let m=lock_shift();let cx=polar_axis(gid.x,params[4u],params[6u],m.x);let cy=polar_axis(gid.y,params[5u],params[7u],m.y);
  let bx=i32(cx.x);let by=i32(cy.x);let reference=polar_rgb_at(origin,bx,by);
  var sum=vec3<f32>(0.0);var total=0.0;var lobe_sum=vec3<f32>(0.0);var lobe_total=0.0;
@@ -1241,7 +1328,7 @@ fn polar_rgb(gid:vec2<u32>)->vec3<f32> {
   let i0=max(0,i32(floor(cx.y-rx))+3);
   let i1=min(7,i32(ceil(cx.y+rx))+3);
   for(var i=i0;i<=i1;i++) {
-   let dx=f32(i-3)-cx.y;let s=dx*dx+dy2;let w=polar_weight(k,s);
+   let dx=f32(i-3)-cx.y;let s=dx*dx+dy2;let w=polar_weight_pre(k,k_scale,s);
    if w!=0.0 {
     let v=polar_rgb_at(origin,bx+i-3,by+j-3);
     if w>0.0 {lobe_sum+=w*(v-reference);lobe_total+=w;}
@@ -1253,15 +1340,18 @@ fn polar_rgb(gid:vec2<u32>)->vec3<f32> {
  // Only offsets -1..=2 lie within the fade's outer radius (< 2).
  let mean=reference+lobe_sum/lobe_total;var below=vec3<f32>(0.0);var above=vec3<f32>(0.0);
  let enabled=aperture_enabled();
+ let y_mean=select(0.0,aperture_luma(mean),enabled);
+ let outer=bitcast<f32>(params[234u]);let fade_span=outer-bitcast<f32>(params[235u]);
  var luma_below=0.0; var luma_above=0.0;
  for(var j=2;j<6;j++) {
   let dy=f32(j-3)-cy.y;
   for(var i=2;i<6;i++) {
-   let dx=f32(i-3)-cx.y;let fade=antiring_fade(dx*dx+dy*dy);
-   let d=polar_rgb_at(origin,bx+i-3,by+j-3)-mean;
+   let dx=f32(i-3)-cx.y;let fade=antiring_fade_pre(dx*dx+dy*dy,outer,fade_span);
+   let tap=polar_rgb_tap(origin,bx+i-3,by+j-3);
+   let d=tap.rgb-mean;
    below=max(below,-d*fade);above=max(above,d*fade);
    if enabled {
-    let y=aperture_luma(d)*fade;
+    let y=(tap.w-y_mean)*fade;
     luma_below=max(luma_below,-y); luma_above=max(luma_above,y);
    }
   }
@@ -1269,8 +1359,8 @@ fn polar_rgb(gid:vec2<u32>)->vec3<f32> {
  let amount=bitcast<f32>(params[13u]);
  let rgb=mix(result,clamp(result,mean-below,mean+above),amount);
  if !enabled {return domain_inverse(rgb);}
- let raw=aperture_luma(result); let y=aperture_luma(mean);
- let middle=mix(raw,clamp(raw,y-luma_below,y+luma_above),amount);
+ let raw=aperture_luma(result);
+ let middle=mix(raw,clamp(raw,y_mean-luma_below,y_mean+luma_above),amount);
  let gain=aperture_gain(origin,vec2(bx,by),vec2(cx.y,cy.y),rgb,middle);
  let original=domain_inverse(rgb);
  if gain==1.0 {return original;}
@@ -1299,7 +1389,7 @@ fn polar_preload_uv(gid:vec2<u32>,local:u32) {
  let origin=polar_uv_origin(gid);let w=i32((params[0u]+1u)/2u);let h=i32((params[1u]+1u)/2u);
  for(var i=local;i<256u;i+=64u) {
   let x=u32(clamp(origin.x+i32(i%16u),0,w-1));let y=u32(clamp(origin.y+i32(i/16u),0,h-1));
-  tile_u[i]=vec2(sample_code(1u,x,y),sample_code(2u,x,y));
+  tile_u[i]=sample_code_uv(x,y);
  }
 }
 fn guided_preload_uv(gid:vec2<u32>,local:u32) {
@@ -1308,8 +1398,12 @@ fn guided_preload_uv(gid:vec2<u32>,local:u32) {
   let offset=vec2(bitcast<f32>(params[18u]),bitcast<f32>(params[19u]));
   for(var i=local;i<256u;i+=64u) {
    let x=u32(clamp(origin.x+i32(i%16u),0,w-1));let y=u32(clamp(origin.y+i32(i/16u),0,h-1));
-   tile_u[i]=vec2(sample_code(1u,x,y),sample_code(2u,x,y));
-   tile_v[i]=vec2(cfl_reduce_luma(vec2(x,y),offset),0.0);
+   tile_u[i]=sample_code_uv(x,y);
+  }
+  for(var i=local;i<96u;i+=64u) {
+   let tx=2u+i%8u;let ty=2u+i/8u;
+   let x=u32(clamp(origin.x+i32(tx),0,w-1));let y=u32(clamp(origin.y+i32(ty),0,h-1));
+   tile_v[ty*16u+tx]=vec2(cfl_reduce_luma(vec2(x,y),offset),0.0);
   }
  }
  workgroupBarrier();
@@ -1317,7 +1411,7 @@ fn guided_preload_uv(gid:vec2<u32>,local:u32) {
 fn guided_uv_at(tap:vec2<i32>)->vec2<f32> {
  let maximum=vec2<i32>(i32((params[0u]+1u)/2u)-1,i32((params[1u]+1u)/2u)-1);
  let xy=vec2<u32>(clamp(tap,vec2(0),maximum));
- return vec2(sample_code(1u,xy.x,xy.y),sample_code(2u,xy.x,xy.y));
+ return sample_code_uv(xy.x,xy.y);
 }
 fn polar_uv_at(origin:vec2<i32>,x:i32,y:i32)->vec2<f32> {
  if !guided_tiled() && params[837u]!=0u {return guided_uv_at(vec2(x,y));}
@@ -1396,9 +1490,19 @@ fn cfl_reduce_luma(c:vec2<u32>,offset:vec2<f32>)->f32 {
 // Chroma-from-luma (CfL) reconstruction (matches recon.rs `chroma_cfl`): 16-tap local weighted
 // linear regression of chroma on 2:1 reduced luma, mixed into antiringed polar by r^2 and clamped
 // to the 4x4 support [low, high] (zero overshoot).
+fn guided_weights_1d(f:f32)->vec4<f32> {
+ if f==0.0 {return vec4<f32>(0.6065306663513184,1.0,0.6065306663513184,0.1353352814912796);}
+ if f==0.25 {return vec4<f32>(0.45783334970474243,0.9692332148551941,0.7548395991325378,0.21626517176628113);}
+ if f==0.5 {return vec4<f32>(0.32465246319770813,0.8824968934059143,0.8824968934059143,0.32465246319770813);}
+ if f==0.75 {return vec4<f32>(0.21626517176628113,0.7548395991325378,0.9692332148551941,0.45783334970474243);}
+ let d=vec4<f32>(-1.0-f,-f,1.0-f,2.0-f);
+ return exp(-0.5*d*d);
+}
 fn chroma_guided(gid:vec2<u32>,pos:vec2<u32>)->vec2<f32> {
  let offset=vec2(bitcast<f32>(params[18u]),bitcast<f32>(params[19u]));
  let center=(vec2<f32>(pos)-offset)*0.5;let base=vec2<i32>(floor(center));
+ let wx=guided_weights_1d(center.x-f32(base.x));
+ let wy=guided_weights_1d(center.y-f32(base.y));
  let origin=polar_uv_origin(gid);
  let maximum=vec2<i32>(i32((params[0u]+1u)/2u)-1,i32((params[1u]+1u)/2u)-1);
  let ref_uv=chroma_tap_uv(origin,base);
@@ -1406,9 +1510,10 @@ fn chroma_guided(gid:vec2<u32>,pos:vec2<u32>)->vec2<f32> {
  var total=0.0;var sl=0.0;var sc=vec2(0.0);var sll=0.0;var scc=vec2(0.0);var slc=vec2(0.0);
  var low=vec2(f32((1u<<params[8u])-1u));var high=vec2(0.0);
  for(var j=-1;j<=2;j++) {
+  let wj=wy[u32(j+1)];
   for(var i=-1;i<=2;i++) {
-   let tap=base+vec2(i,j);let delta=vec2<f32>(tap)-center;
-   let w=exp(-0.5*dot(delta,delta));
+   let tap=base+vec2(i,j);
+   let w=wx[u32(i+1)]*wj;
    let xy=vec2<u32>(clamp(tap,vec2(0),maximum));
    let uv=chroma_tap_uv(origin,tap);
    let l=chroma_tap_guide(origin,tap,xy,offset);
@@ -1509,6 +1614,8 @@ fn main(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(local_invocation_i
  }
  if dispatch.mode==0u {wide_preload_uv(gid.xy,local);}
  if dispatch.mode==1u {polar_preload_rgb(gid.xy,local);}
+ if dispatch.mode==1u&&scale_tiled() {scale_preload(gid.xy,local,false);}
+ if dispatch.mode==2u {scale_preload(gid.xy,local,true);}
  if dispatch.mode==8u {deband_preload(gid.xy,local);}
  if dispatch.mode==10u {dering_preload(gid.xy,local);}
  let at=gid.xy;if at.x>=dispatch.width||at.y>=dispatch.height{return;}
@@ -1538,13 +1645,14 @@ fn main(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(local_invocation_i
    }
    parameter_base=128u;let rgb=wide_color_decode(wide_matrix(samples));
    if !horizontal&&!vertical {textureStore(destination,vec2<i32>(destination_at),linear_store(rgb));return;}
+   if params[16u]!=0u {textureStore(destination,vec2<i32>(destination_at),vec4<f32>(rgb[0u].x,rgb[1u].x,rgb[2u].x,1.0));return;}
    textureStore(destination,vec2<i32>(destination_at),wide_pack(rgb));return;
   }
   case 1u:{
    if params[16u]!=0u {
     let rgb=polar_rgb(at);
     if tone_is_clamp() {textureStore(destination,vec2<i32>(destination_at),vec4<f32>(clamp(rgb,vec3(0.0),vec3(bitcast<f32>(params[197u]))),1.0));return;}
-    textureStore(destination,vec2<i32>(destination_at),wide_pack(mat3x2(wide(rgb.x),wide(rgb.y),wide(rgb.z))));return;
+    textureStore(destination,vec2<i32>(destination_at),vec4<f32>(rgb,1.0));return;
    }
    let rgb=wide_scaled(at,false);
    if !vertical {textureStore(destination,vec2<i32>(destination_at),linear_store(rgb));return;}
