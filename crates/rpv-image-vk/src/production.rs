@@ -2717,6 +2717,9 @@ impl Pipeline {
     pub fn is_sliced(&self) -> bool {
         self.sliced.is_some()
     }
+    pub fn sliced_is_ping_pong(&self) -> bool {
+        self.sliced.as_ref().is_some_and(|s| s.ping_pong)
+    }
     /// The network output held for the frame on screen is that of source frame `id`.
     pub fn sliced_holds(&self, id: u64) -> bool {
         self.sliced.as_ref().is_some_and(|s| s.hold_id == Some(id))
@@ -2914,6 +2917,24 @@ impl Pipeline {
         s.bypass = false;
         self.nn_in_matches_held = net.preserves_input();
         Ok(())
+    }
+    /// Adopts the completed ping-pong neural output for `id` without recording GPU commands.
+    /// Returns `false` if slicing is disabled or not in ping-pong mode.
+    pub fn sliced_adopt_ready(&mut self, id: u64) -> bool {
+        let _ = self.sliced_finish_first_slice();
+        let (Some(s), Some(net)) = (&mut self.sliced, &mut self.neural) else {
+            return false;
+        };
+        if !s.ping_pong {
+            return false;
+        }
+        let finished = net.output_slot();
+        s.hold_slot = finished;
+        net.set_output_slot(1 - finished);
+        s.hold_id = Some(id);
+        s.bypass = false;
+        self.nn_in_matches_held = net.preserves_input();
+        true
     }
     /// Set a straight-alpha, target-linear constant overlay for the oracle.
     /// # Safety
@@ -5135,5 +5156,67 @@ mod tests {
             );
             assert!(!binds.contains(&vk::Pipeline::from_raw(DEBLOCK_PASS as u64 + 1)));
         });
+    }
+
+    #[test]
+    fn sliced_adopt_ready_swaps_ping_pong_slot_and_rejects_non_ping_pong() {
+        struct MockNet {
+            slot: usize,
+        }
+        impl NeuralNet for MockNet {
+            fn input(&self) -> (vk::Buffer, u64) {
+                (vk::Buffer::null(), 0)
+            }
+            fn output(&self) -> (vk::Buffer, u64) {
+                (vk::Buffer::null(), 0)
+            }
+            fn output_slot(&self) -> usize {
+                self.slot
+            }
+            fn set_output_slot(&mut self, slot: usize) {
+                self.slot = slot;
+            }
+            fn preserves_input(&self) -> bool {
+                true
+            }
+            fn output_size(&self) -> [u32; 3] {
+                [3, 16, 16]
+            }
+            fn steps(&self) -> usize {
+                1
+            }
+            unsafe fn record(
+                &mut self,
+                _cb: vk::CommandBuffer,
+                _steps: std::ops::Range<usize>,
+            ) -> Result<()> {
+                Ok(())
+            }
+        }
+        let (_, mut p) = fixture();
+        p.neural = Some(Box::new(MockNet { slot: 0 }));
+        p.sliced = Some(Sliced {
+            hold: 0,
+            upload: 0,
+            params: 0,
+            hold_id: None,
+            bypass: true,
+            ping_pong: false,
+            hold_slot: 0,
+            dup_check_pending: false,
+            dup_reused: false,
+        });
+        assert!(!p.sliced_is_ping_pong());
+        assert!(!p.sliced_adopt_ready(42));
+        assert!(!p.sliced_holds(42));
+
+        p.sliced.as_mut().unwrap().ping_pong = true;
+        assert!(p.sliced_is_ping_pong());
+        assert!(p.sliced_adopt_ready(42));
+        assert!(p.sliced_holds(42));
+        assert!(!p.sliced_makes_whole());
+        assert_eq!(p.neural.as_ref().unwrap().output_slot(), 1);
+        assert_eq!(p.sliced.as_ref().unwrap().hold_slot, 0);
+        assert!(!p.sliced.as_ref().unwrap().bypass);
     }
 }
