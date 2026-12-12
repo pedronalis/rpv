@@ -820,13 +820,14 @@ fn wide_preload_uv(gid:vec2<u32>,local:u32) {
   tile_bounds=vec2(low,high);
  }
  workgroupBarrier();
- let low=tile_bounds.x;let high=tile_bounds.y;tile_row_base=low;
- if params[17u]!=0u {polar_preload_uv(gid,local);}
  if params[9u]!=3u&&params[17u]==0u {
+  let low=tile_bounds.x;let high=tile_bounds.y;tile_row_base=low;
   for(var i=local;i<8u*(high-low+1u);i+=64u) {
    let x=min((gid.x/8u)*8u+i%8u+params[2u],params[2u]+params[4u]-1u);let y=low+i/8u;
    tile_u[i]=wide_uv_horizontal(1u,x,y);tile_v[i]=wide_uv_horizontal(2u,x,y);
   }
+ } else if params[17u]!=0u {
+  polar_preload_uv(gid,local);
  }
  workgroupBarrier();
 }
@@ -1490,8 +1491,8 @@ fn linear_store(rgb:mat3x2<f32>)->vec4<f32> {
  return wide_pack(rgb);
 }
 fn output_rgb(at:vec2<u32>)->vec3<f32> {
- current=textureLoad(rgb_input,vec2<i32>(at),0).rgb;parameter_base=256u;
- return clamp(vec3<f32>(color_sample(0u,true),color_sample(1u,true),color_sample(2u,true)),vec3(0.0),vec3(1.0));
+ let rgb=textureLoad(rgb_input,vec2<i32>(at),0).rgb;parameter_base=256u;
+ return clamp(color_encode_rgb_precomputed(rgb,bitcast<f32>(params[313u]),bitcast<f32>(params[314u])),vec3<f32>(0.0),vec3<f32>(1.0));
 }
 @compute @workgroup_size(8,8)
 fn main(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(local_invocation_index) local:u32) {

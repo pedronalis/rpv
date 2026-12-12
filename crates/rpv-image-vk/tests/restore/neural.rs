@@ -1191,19 +1191,24 @@ fn direct_2x_encode_matches_unfused_stage_14_and_encode_bit_for_bit() {
     let twice = extent.map(|n| n * 2);
     for depth in [8_u8, 10] {
         let (_, bytes) = fixture(extent, depth);
-        for dither in [false, true] {
+        for (dither, origin, canvas) in [
+            (false, [0_u32, 0], twice),
+            (true, [0, 0], twice),
+            (true, [16, 8], [twice[0] + 32, twice[1] + 24]),
+        ] {
             let mut s = neural_settings(extent, depth);
             s.edge = true;
             s.output = twice;
-            s.canvas = twice;
+            s.origin = origin;
+            s.canvas = canvas;
             s.dither = dither;
             s.target = rpv_image::Target::sdr(203.0);
             let mut unfused = stage(&ctx, &m, s.clone(), &bytes, rpv_nn::Precision::Fp32);
-            let want = picture(&ctx, &mut unfused.pipeline, twice);
+            let want = picture(&ctx, &mut unfused.pipeline, canvas);
 
             let mut fused = stage(&ctx, &m, s, &bytes, rpv_nn::Precision::Fp32);
             assert!(fused.pipeline.can_direct_encode_2x());
-            let output = Buffer::new(ctx.clone(), u64::from(twice[0] * twice[1]) * 4);
+            let output = Buffer::new(ctx.clone(), u64::from(canvas[0] * canvas[1]) * 4);
             submit(&ctx, |cb| unsafe {
                 fused.pipeline.record_video_direct_encode(cb).unwrap();
                 ctx.device.cmd_copy_image_to_buffer(
@@ -1218,8 +1223,8 @@ fn direct_2x_encode_matches_unfused_stage_14_and_encode_bit_for_bit() {
                                 .layer_count(1),
                         )
                         .image_extent(vk::Extent3D {
-                            width: twice[0],
-                            height: twice[1],
+                            width: canvas[0],
+                            height: canvas[1],
                             depth: 1,
                         })],
                 );
@@ -1233,7 +1238,11 @@ fn direct_2x_encode_matches_unfused_stage_14_and_encode_bit_for_bit() {
                     .dst_access_mask(vk::AccessFlags2::HOST_READ)]),
                 );
             });
-            assert_eq!(output.bytes(), want, "depth={depth} dither={dither}");
+            assert_eq!(
+                output.bytes(),
+                want,
+                "depth={depth} dither={dither} origin={origin:?}"
+            );
         }
     }
     assert_eq!(ctx.errors.load(Ordering::SeqCst), 0);

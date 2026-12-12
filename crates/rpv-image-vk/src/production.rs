@@ -314,12 +314,7 @@ pub(crate) fn required_passes(settings: &crate::graph::Settings) -> [bool; PIPEL
     // can follow. When `guard` is enabled, `guard_floor` can turn on mid-file, so keep both.
     let dering_plain = dering && !(settings.denoise && !settings.guard && !settings.neural);
     let dering_handoff = dering && (settings.denoise || settings.guard);
-    let can_direct_2x = settings.edge
-        && settings.neural
-        && seen == dst
-        && settings.origin == [0, 0]
-        && dst == settings.canvas
-        && tone_clamp;
+    let can_direct_2x = settings.edge && settings.neural && seen == dst && tone_clamp;
 
     [
         !settings.edge,                                      // 0: plain conversion
@@ -462,9 +457,29 @@ impl PreparedShaders {
             };
             let direct_encode_2x = req[DIRECT_ENCODE_2X].then(|| {
                 if self.settings.target.bit_depth <= 8 {
-                    shader!("production-neural-convert-encode-8")
+                    match transfer {
+                        1 => shader!("production-neural-convert-encode-8-1"),
+                        4 => shader!("production-neural-convert-encode-8-4"),
+                        5 => shader!("production-neural-convert-encode-8-5"),
+                        6 => shader!("production-neural-convert-encode-8-6"),
+                        8 => shader!("production-neural-convert-encode-8-8"),
+                        13 => shader!("production-neural-convert-encode-8-13"),
+                        14 => shader!("production-neural-convert-encode-8-14"),
+                        15 => shader!("production-neural-convert-encode-8-15"),
+                        _ => shader!("production-neural-convert-encode-8-1"),
+                    }
                 } else {
-                    shader!("production-neural-convert-encode-16")
+                    match transfer {
+                        1 => shader!("production-neural-convert-encode-16-1"),
+                        4 => shader!("production-neural-convert-encode-16-4"),
+                        5 => shader!("production-neural-convert-encode-16-5"),
+                        6 => shader!("production-neural-convert-encode-16-6"),
+                        8 => shader!("production-neural-convert-encode-16-8"),
+                        13 => shader!("production-neural-convert-encode-16-13"),
+                        14 => shader!("production-neural-convert-encode-16-14"),
+                        15 => shader!("production-neural-convert-encode-16-15"),
+                        _ => shader!("production-neural-convert-encode-16-1"),
+                    }
                 }
             });
             let edge_luma = req[13].then(|| shader_plain!("production-pass-13"));
@@ -836,6 +851,70 @@ impl Pipeline {
                 return Err(Error::Invalid("production parameter ABI"));
             }
             out.params[base..base + words.len()].copy_from_slice(words);
+        }
+        // Precompute BT.1886 black/peak powers once on CPU so encode reduces 9 -> 3 pow() per pixel.
+        if out.plan.settings.target.transfer == rpv_image::OutputTransfer::Bt1886 {
+            let low = (out.plan.settings.target.black_nits as f32).powf(1.0 / 2.4);
+            let high = (out.plan.settings.target.peak_nits as f32).powf(1.0 / 2.4);
+            out.params[313] = low.to_bits();
+            out.params[314] = (high - low).to_bits();
+        }
+        // Exact algebraic fma shortcut for Pass 19 SDR 709->709 when gamut is identity and tone is clamp.
+        {
+            let dec = &out.plan.parameter_words[1];
+            let enc = &out.plan.parameter_words[3];
+            let src_t = match out.plan.settings.color.transfer {
+                7 => 1,
+                t => t,
+            };
+            let id_hi = [
+                1.0f32.to_bits(),
+                0,
+                0,
+                0,
+                1.0f32.to_bits(),
+                0,
+                0,
+                0,
+                1.0f32.to_bits(),
+            ];
+            let identity_gamut = dec[6..15] == id_hi && dec[24..33] == [0; 9];
+            let tgt_t = out.plan.settings.target.transfer;
+            let tgt_pow24 = matches!(
+                tgt_t,
+                rpv_image::OutputTransfer::Bt1886
+                    | rpv_image::OutputTransfer::H273(1 | 6 | 7 | 14 | 15)
+            );
+            let white_in = f64::from(f32::from_bits(dec[4])) + f64::from(f32::from_bits(dec[38]));
+            let peak = f64::from(f32::from_bits(enc[23]));
+            let white_clamp = f64::from(f32::from_bits(out.plan.parameter_words[2][5]));
+            if out.plan.tone_is_clamp()
+                && matches!(src_t, 1 | 6 | 14 | 15)
+                && identity_gamut
+                && tgt_pow24
+                && white_in > 0.0
+                && peak > 0.0
+                && white_clamp >= 0.0
+            {
+                let (gain, bias) = if tgt_t == rpv_image::OutputTransfer::Bt1886 {
+                    let low = out.plan.settings.target.black_nits.powf(1.0 / 2.4);
+                    let high = out.plan.settings.target.peak_nits.powf(1.0 / 2.4);
+                    let span = high - low;
+                    if span > 0.0 {
+                        (white_in.powf(1.0 / 2.4) / span, -low / span)
+                    } else {
+                        (0.0, 0.0)
+                    }
+                } else {
+                    ((white_in / peak).powf(1.0 / 2.4), 0.0)
+                };
+                if gain > 0.0 {
+                    out.params[315] = 1;
+                    out.params[316] = (gain as f32).to_bits();
+                    out.params[317] = (bias as f32).to_bits();
+                    out.params[318] = ((white_clamp / white_in).powf(1.0 / 2.4) as f32).to_bits();
+                }
+            }
         }
         let mut tables = vec![];
         for (index, w) in [
@@ -2061,7 +2140,7 @@ impl Pipeline {
                 }
                 Some(_) => {}
             }
-            self.stage(cb, DIRECT_ENCODE_2X as u32, self.plan.scaler_source);
+            self.stage(cb, DIRECT_ENCODE_2X as u32, self.plan.settings.canvas);
             compute_to_external(d, cb);
         }
         Ok(())

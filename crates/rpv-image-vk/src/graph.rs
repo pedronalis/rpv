@@ -208,10 +208,7 @@ impl Plan {
         self.settings.origin != [0, 0] || self.settings.output != self.settings.canvas
     }
     pub fn can_direct_encode_2x(&self) -> bool {
-        self.neural_2x()
-            && self.scaler_source == self.settings.output
-            && !self.has_margins()
-            && self.tone_is_clamp()
+        self.neural_2x() && self.scaler_source == self.settings.output && self.tone_is_clamp()
     }
 
     pub(crate) fn bindings(&self, mode: usize) -> (usize, usize) {
