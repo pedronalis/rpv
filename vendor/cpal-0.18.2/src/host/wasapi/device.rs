@@ -1163,21 +1163,26 @@ pub(super) fn current_default_endpoint(flow: Audio::EDataFlow) -> Option<Audio::
 
 fn get_enumerator() -> &'static Enumerator {
     ENUMERATOR.get_or_init(|| {
-        // COM initialization is thread local, but we only need to have COM initialized in the
-        // thread we create the objects in
-        com::com_initialized();
+        // Build the device enumerator on a fresh non-STA thread so it always lives in the
+        // permanent process-wide MTA rather than binding to a caller's STA.
+        std::thread::Builder::new()
+            .name("cpal-wasapi-enum".into())
+            .spawn(|| {
+                com::com_initialized();
+                unsafe {
+                    let enumerator = Com::CoCreateInstance::<_, Audio::IMMDeviceEnumerator>(
+                        &Audio::MMDeviceEnumerator,
+                        None,
+                        Com::CLSCTX_ALL,
+                    )
+                    .unwrap();
 
-        // building the devices enumerator object
-        unsafe {
-            let enumerator = Com::CoCreateInstance::<_, Audio::IMMDeviceEnumerator>(
-                &Audio::MMDeviceEnumerator,
-                None,
-                Com::CLSCTX_ALL,
-            )
-            .unwrap();
-
-            Enumerator(enumerator)
-        }
+                    Enumerator(enumerator)
+                }
+            })
+            .expect("failed to spawn cpal-wasapi-enum thread")
+            .join()
+            .expect("cpal-wasapi-enum thread panicked")
     })
 }
 
