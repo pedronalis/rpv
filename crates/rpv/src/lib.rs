@@ -11,6 +11,7 @@ pub mod hdr_win32;
 pub mod image_quality;
 pub mod interp;
 pub mod interp_debug;
+pub mod keep_awake;
 pub mod motion_path;
 pub mod neural;
 pub mod neural_slices;

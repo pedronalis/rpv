@@ -478,15 +478,7 @@ struct App {
     speed: f64,
     /// Current cursor shape over the frameless window, to skip redundant updates.
     cursor_icon: CursorIcon,
-    /// Drag start anchor while holding left mouse button on empty background before threshold.
-    pending_drag: Option<(f32, f32)>,
-    /// Active left-button press on video background `(time, pos, was_paused)` for single-click pause / double-click fullscreen.
-    bg_press: Option<(Instant, (f32, f32), bool)>,
-    /// Last click on empty background `(time, pos, pre_click_paused)` for double-click fullscreen/maximize.
-    last_bg_click: Option<(Instant, (f32, f32), bool)>,
-    /// A single click on the video pauses once the double-click time passes without a second
-    /// one, so a double click only toggles fullscreen.
-    pending_pause: Option<Instant>,
+    bg_click: BgClickState,
     /// The file the running countdown opens.
     next_file: Option<std::path::PathBuf>,
     /// The countdown was cancelled: the player stays on the last picture until another
@@ -532,6 +524,130 @@ struct App {
     updater: rpv::update::Updater,
     /// Newly replaced AppImage to spawn only after position, HDR and Vulkan teardown complete.
     relaunch_on_exit: Option<std::path::PathBuf>,
+    /// OS display/system sleep inhibition across active playback.
+    keep_awake: rpv::keep_awake::KeepAwake,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BgReleaseAction {
+    None,
+    ToggleFullscreen,
+    UndoPauseAndFullscreen,
+}
+
+#[derive(Default)]
+struct BgClickState {
+    /// Drag start anchor while holding left mouse button on empty background before threshold.
+    pending_drag: Option<(f32, f32)>,
+    /// Active left-button press on video background `(press_time, pos, was_paused)`.
+    bg_press: Option<(Instant, (f32, f32), bool)>,
+    /// Last click on empty background `(press_time, pos, pre_click_paused, armed_click_pause)`.
+    last_bg_click: Option<(Instant, (f32, f32), bool, bool)>,
+    /// A single click on the video pauses once the click-pause delay passes without a second
+    /// one, so a double click only toggles fullscreen.
+    pending_pause: Option<Instant>,
+}
+
+impl BgClickState {
+    fn clear_pending_pause(&mut self) {
+        self.pending_pause = None;
+    }
+
+    fn cancel_drag_and_clicks(&mut self) {
+        self.pending_drag = None;
+        self.bg_press = None;
+        self.last_bg_click = None;
+        self.pending_pause = None;
+    }
+
+    fn press_video(
+        &mut self,
+        now: Instant,
+        pos: (f32, f32),
+        paused: bool,
+        can_drag: bool,
+        interval: Duration,
+        scale: f32,
+    ) {
+        self.bg_press = Some((now, pos, paused));
+        if self.last_bg_click.is_some_and(|(t0, p0, _, _)| {
+            is_double_click((t0, p0), (now, pos), interval, 6.0 * scale)
+        }) {
+            self.pending_pause = None;
+        }
+        if can_drag {
+            self.pending_drag = Some(pos);
+        }
+    }
+
+    fn release_video(
+        &mut self,
+        now: Instant,
+        paused_now: bool,
+        click_pause: bool,
+        interval: Duration,
+        scale: f32,
+    ) -> BgReleaseAction {
+        self.pending_drag = None;
+        let Some((press_time, pos, was_paused)) = self.bg_press.take() else {
+            return BgReleaseAction::None;
+        };
+        if let Some((t0, p0, pre_paused, armed)) = self.last_bg_click
+            && is_double_click((t0, p0), (press_time, pos), interval, 6.0 * scale)
+        {
+            self.last_bg_click = None;
+            // The first click's pause never happens; if it already fired, undo it.
+            return if armed && self.pending_pause.take().is_none() && paused_now != pre_paused {
+                BgReleaseAction::UndoPauseAndFullscreen
+            } else {
+                BgReleaseAction::ToggleFullscreen
+            };
+        }
+        self.last_bg_click = Some((press_time, pos, was_paused, click_pause));
+        self.pending_pause = if click_pause {
+            Some((press_time + interval.min(Duration::from_millis(220))).max(now))
+        } else {
+            None
+        };
+        BgReleaseAction::None
+    }
+
+    fn poll_pending_pause(&mut self, now: Instant) -> bool {
+        if self.pending_pause.is_some_and(|t| now >= t) {
+            self.pending_pause = None;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn idle_wait_until(
+    now: Instant,
+    pending_pause: Option<Instant>,
+    updater_busy: bool,
+) -> Option<Instant> {
+    let mut deadline = pending_pause;
+    if updater_busy {
+        let update = now + Duration::from_millis(80);
+        deadline = Some(deadline.map_or(update, |d| d.min(update)));
+    }
+    deadline
+}
+
+fn clamp_wait_until(
+    mut until: Instant,
+    now: Instant,
+    pending_pause: Option<Instant>,
+    updater_busy: bool,
+) -> Instant {
+    if let Some(pending) = pending_pause {
+        until = until.min(pending);
+    }
+    if updater_busy {
+        until = until.min(now + Duration::from_millis(80));
+    }
+    until
 }
 
 /// The start screen: the files left unfinished, newest first. Their episode totals and
@@ -1287,6 +1403,7 @@ impl App {
         self.seek_to(el, from + delta);
     }
     fn seek_to(&mut self, el: &ActiveEventLoop, time: f64) {
+        self.bg_click.clear_pending_pause();
         self.selection_clock.reset();
         self.pace.reset();
         self.interp.reset();
@@ -1305,6 +1422,7 @@ impl App {
         }
     }
     fn toggle_pause(&mut self) {
+        self.bg_click.clear_pending_pause();
         self.selection_clock.reset();
         self.pace.reset();
         self.paused = !self.paused;
@@ -1354,6 +1472,21 @@ impl App {
                 || w.inner_size().width == 0
                 || w.inner_size().height == 0
         })
+    }
+    fn sync_keep_awake(&mut self) {
+        let level = rpv::keep_awake::desired_keep_awake(
+            self.opts.automated(),
+            self.home.is_some(),
+            self.pending_open.is_some(),
+            self.playback.is_some(),
+            self.playback
+                .as_ref()
+                .is_some_and(|p| p.video_index == u32::MAX),
+            self.paused,
+            self.stopped_at_end,
+            self.is_minimized(),
+        );
+        self.keep_awake.set(level);
     }
     /// A left click at `(x, y)`: returns whether an interface target handled it.
     fn click(&mut self, el: &ActiveEventLoop, x: f32, y: f32) -> bool {
@@ -2017,6 +2150,7 @@ impl App {
     /// Closes the open file: the GPU finishes with its pictures before its decoder goes, and
     /// its volume and mute stay for the next file.
     fn close_media(&mut self) {
+        self.bg_click.clear_pending_pause();
         if let Some(gpu) = &mut self.gpu {
             gpu.set_grain_model(None);
             gpu.set_grain_floor([0.0; 8]);
@@ -2200,7 +2334,7 @@ impl App {
         self.subtitle_source = None;
         self.subtitle_source_gen = 0;
         self.main_style = Default::default();
-        self.pending_pause = None;
+        self.bg_click.clear_pending_pause();
         self.subtitle_revision = None;
         self.subtitle_ready = false;
         self.subtitle_attachments = std::sync::Arc::new(playback.demux.attachments().to_vec());
@@ -2372,7 +2506,7 @@ impl App {
         self.subtitle_source = None;
         self.subtitle_source_gen = 0;
         self.main_style = Default::default();
-        self.pending_pause = None;
+        self.bg_click.clear_pending_pause();
         self.subtitle_revision = None;
         self.subtitle_ready = false;
         self.subtitle_attachments = std::sync::Arc::new(p.demux.attachments().to_vec());
@@ -3012,6 +3146,7 @@ impl App {
     /// Esc on the countdown, or autoplay turned off during it: no next file; the player
     /// stays on the last picture, paused, until another file opens.
     fn stop_at_end(&mut self) {
+        self.bg_click.clear_pending_pause();
         self.ui.next = None;
         self.next_file = None;
         self.stopped_at_end = true;
@@ -5013,18 +5148,18 @@ impl ApplicationHandler for App {
                         p.audio.set_volume(frac);
                         self.ui.notify(rpv::ui::Notice::Volume, now);
                     }
-                } else if let Some((sx, sy)) = self.pending_drag {
+                } else if let Some((sx, sy)) = self.bg_click.pending_drag {
                     let scale = self
                         .window
                         .as_ref()
                         .map_or(1.0, |w| w.scale_factor().max(1.0))
                         as f32;
                     if (pos.0 - sx).hypot(pos.1 - sy) >= 4.0 * scale {
-                        self.pending_drag = None;
-                        self.bg_press = None;
+                        self.bg_click.cancel_drag_and_clicks();
                         self.set_cursor_icon(CursorIcon::Default);
                         if let Some(w) = &self.window
                             && w.fullscreen().is_none()
+                            && !self.is_maximized()
                         {
                             let _ = w.drag_window();
                         }
@@ -5043,15 +5178,15 @@ impl ApplicationHandler for App {
             }
             WindowEvent::CursorLeft { .. } => {
                 self.ui.hover = None;
-                self.pending_drag = None;
-                self.bg_press = None;
+                self.bg_click.pending_drag = None;
+                self.bg_click.bg_press = None;
                 self.set_cursor_icon(CursorIcon::Default);
             }
             WindowEvent::Focused(focused) => {
                 self.focused = focused;
                 if !focused {
-                    self.pending_drag = None;
-                    self.bg_press = None;
+                    self.bg_click.pending_drag = None;
+                    self.bg_click.bg_press = None;
                     self.seek_drag = None;
                     self.volume_drag = None;
                     self.set_cursor_icon(CursorIcon::Default);
@@ -5066,27 +5201,24 @@ impl ApplicationHandler for App {
                 self.font_drag = None;
                 self.seek_drag = None;
                 self.volume_drag = None;
-                self.pending_drag = None;
-                if let Some((_press_time, pos, was_paused)) = self.bg_press.take() {
-                    let now = Instant::now();
-                    let scale = self
-                        .window
-                        .as_ref()
-                        .map_or(1.0, |w| w.scale_factor().max(1.0))
-                        as f32;
-                    let interval = double_click_time();
-                    if let Some((t0, p0, pre_paused)) = self.last_bg_click
-                        && is_double_click((t0, p0), (now, pos), interval, 6.0 * scale)
-                    {
-                        self.last_bg_click = None;
-                        // The first click's pause never happens; if it already fired, undo it.
-                        if self.pending_pause.take().is_none() && self.paused != pre_paused {
-                            self.toggle_pause();
-                        }
+                let now = Instant::now();
+                let scale = self
+                    .window
+                    .as_ref()
+                    .map_or(1.0, |w| w.scale_factor().max(1.0)) as f32;
+                let interval = double_click_time();
+                match self.bg_click.release_video(
+                    now,
+                    self.paused,
+                    self.settings.click_pause,
+                    interval,
+                    scale,
+                ) {
+                    BgReleaseAction::None => {}
+                    BgReleaseAction::ToggleFullscreen => self.toggle_fullscreen(),
+                    BgReleaseAction::UndoPauseAndFullscreen => {
+                        self.toggle_pause();
                         self.toggle_fullscreen();
-                    } else {
-                        self.last_bg_click = Some((now, pos, was_paused));
-                        self.pending_pause = Some(now + interval);
                     }
                 }
             }
@@ -5101,9 +5233,9 @@ impl ApplicationHandler for App {
                         && self.ui.name_edit.is_none()
                         && let Some(dir) = self.window_resize_dir((x, y))
                     {
-                        self.pending_drag = None;
-                        self.bg_press = None;
-                        self.last_bg_click = None;
+                        self.bg_click.pending_drag = None;
+                        self.bg_click.bg_press = None;
+                        self.bg_click.last_bg_click = None;
                         if let Some(w) = &self.window {
                             let _ = w.drag_resize_window(dir);
                         }
@@ -5122,30 +5254,43 @@ impl ApplicationHandler for App {
                         false
                     };
                     if !handled {
+                        let scale = self
+                            .window
+                            .as_ref()
+                            .map_or(1.0, |w| w.scale_factor().max(1.0))
+                            as f32;
+                        let can_drag = self
+                            .window
+                            .as_ref()
+                            .is_some_and(|w| w.fullscreen().is_none())
+                            && !self.is_maximized();
                         if self.home.is_none() && self.playback.is_some() {
-                            self.bg_press = Some((now, (x, y), self.paused));
-                            if self
-                                .window
-                                .as_ref()
-                                .is_some_and(|w| w.fullscreen().is_none())
-                            {
-                                self.pending_drag = Some((x, y));
-                            }
-                        } else if let Some(w) = &self.window {
+                            self.bg_click.press_video(
+                                now,
+                                (x, y),
+                                self.paused,
+                                can_drag,
+                                double_click_time(),
+                                scale,
+                            );
+                        } else if self.window.is_some() {
                             // Double-click toggles fullscreen here too, as on the video.
-                            let fullscreen = w.fullscreen().is_some();
-                            let scale = w.scale_factor().max(1.0) as f32;
-                            if self.last_bg_click.is_some_and(|(t, (px, py), _)| {
-                                now.duration_since(t) <= Duration::from_millis(400)
-                                    && (x - px).hypot(y - py) <= 6.0 * scale
-                            }) {
-                                self.last_bg_click = None;
-                                self.pending_drag = None;
+                            if self
+                                .bg_click
+                                .last_bg_click
+                                .is_some_and(|(t, (px, py), _, _)| {
+                                    now.duration_since(t) <= Duration::from_millis(400)
+                                        && (x - px).hypot(y - py) <= 6.0 * scale
+                                })
+                            {
+                                self.bg_click.last_bg_click = None;
+                                self.bg_click.pending_drag = None;
                                 self.toggle_fullscreen();
                             } else {
-                                self.last_bg_click = Some((now, (x, y), self.paused));
-                                if !fullscreen {
-                                    self.pending_drag = Some((x, y));
+                                self.bg_click.last_bg_click =
+                                    Some((now, (x, y), self.paused, false));
+                                if can_drag {
+                                    self.bg_click.pending_drag = Some((x, y));
                                 }
                             }
                         }
@@ -5370,12 +5515,12 @@ impl ApplicationHandler for App {
     }
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
-        if self.pending_pause.is_some_and(|t| Instant::now() >= t) {
-            self.pending_pause = None;
+        if self.bg_click.poll_pending_pause(Instant::now()) {
             self.toggle_pause();
             self.woken = true;
         }
         self.poll_pending_open(el);
+        self.sync_keep_awake();
         self.sync_ime();
         self.picked_file();
         if let Some(rx) = &self.font_scan {
@@ -5466,7 +5611,7 @@ impl ApplicationHandler for App {
             || self.hover_scan.is_some()
             || self.font_scan.is_some()
             || self.picker.is_some()
-            || self.pending_pause.is_some()
+            || self.bg_click.pending_pause.is_some()
             || (!self.ui.update_dismissed && self.ui.update_toast_until.is_some_and(|t| now < t));
         if should_sleep_idle(
             self.is_minimized(),
@@ -5478,23 +5623,21 @@ impl ApplicationHandler for App {
             pending_work,
             woken,
         ) {
-            if self.updater.is_busy() {
-                el.set_control_flow(ControlFlow::WaitUntil(
-                    now + std::time::Duration::from_millis(80),
-                ));
-            } else {
-                el.set_control_flow(ControlFlow::Wait);
+            match idle_wait_until(now, self.bg_click.pending_pause, self.updater.is_busy()) {
+                Some(until) => el.set_control_flow(ControlFlow::WaitUntil(until)),
+                None => el.set_control_flow(ControlFlow::Wait),
             }
             return;
         }
         if let Some(w) = &self.window {
             match rpv::pacing::still_wait(self.still_until, woken, now) {
                 Some(until) => {
-                    let until = if self.updater.is_busy() {
-                        until.min(now + std::time::Duration::from_millis(80))
-                    } else {
-                        until
-                    };
+                    let until = clamp_wait_until(
+                        until,
+                        now,
+                        self.bg_click.pending_pause,
+                        self.updater.is_busy(),
+                    );
                     el.set_control_flow(ControlFlow::WaitUntil(until));
                 }
                 None => {
@@ -5507,6 +5650,7 @@ impl ApplicationHandler for App {
     }
 
     fn exiting(&mut self, _: &ActiveEventLoop) {
+        self.keep_awake.set(rpv::keep_awake::KeepAwakeLevel::None);
         // The listener shares winit's display, which closes with the event loop.
         #[cfg(all(unix, not(target_vendor = "apple")))]
         {
@@ -5804,10 +5948,7 @@ fn main() -> ExitCode {
         audio_delay_ms: 0,
         speed: 1.0,
         cursor_icon: CursorIcon::Default,
-        pending_drag: None,
-        bg_press: None,
-        last_bg_click: None,
-        pending_pause: None,
+        bg_click: Default::default(),
         next_file: None,
         stopped_at_end: false,
         level: None,
@@ -5868,6 +6009,7 @@ fn main() -> ExitCode {
         proof_dump: ProofDump::from_env(),
         updater: rpv::update::Updater::new(),
         relaunch_on_exit: None,
+        keep_awake: Default::default(),
     };
     if !app.opts.automated() {
         rpv::update::cleanup_stale_temp();
@@ -6692,5 +6834,118 @@ mod subtitle_clock_tests {
             },
         );
         assert_eq!(cache.builds, 2);
+    }
+
+    #[test]
+    fn bg_click_state_handles_fast_click_long_press_space_race_double_clicks_and_maximized_jitter()
+    {
+        use super::{BgClickState, BgReleaseAction, clamp_wait_until, idle_wait_until};
+        let win_interval = Duration::from_millis(500);
+        let pos = (500.0, 400.0);
+        let ms = Duration::from_millis;
+
+        // 1. Fast single click schedules pause at press_time + 220 ms (even when OS interval is 500 ms).
+        let t0 = Instant::now();
+        let mut s = BgClickState::default();
+        s.press_video(t0, pos, false, true, win_interval, 1.0);
+        assert_eq!(
+            s.release_video(t0 + ms(40), false, true, win_interval, 1.0),
+            BgReleaseAction::None
+        );
+        assert!(!s.poll_pending_pause(t0 + ms(219)));
+        assert!(s.poll_pending_pause(t0 + ms(220)));
+
+        // 2. Long press >220 ms fires immediately upon release (clamped to now).
+        let mut s = BgClickState::default();
+        s.press_video(t0, pos, false, true, win_interval, 1.0);
+        assert_eq!(
+            s.release_video(t0 + ms(310), false, true, win_interval, 1.0),
+            BgReleaseAction::None
+        );
+        assert!(s.poll_pending_pause(t0 + ms(310)));
+
+        // 3. Click + Space race: external toggle clears pending_pause so click does not undo Space.
+        let mut s = BgClickState::default();
+        s.press_video(t0, pos, false, true, win_interval, 1.0);
+        assert_eq!(
+            s.release_video(t0 + ms(40), false, true, win_interval, 1.0),
+            BgReleaseAction::None
+        );
+        s.clear_pending_pause();
+        assert!(!s.poll_pending_pause(t0 + ms(250)));
+
+        // 4. Fast double click <220 ms cancels pending_pause on 2nd Pressed with zero pause toggle,
+        // even if 2nd Released lands after 220 ms.
+        let mut s = BgClickState::default();
+        s.press_video(t0, pos, false, true, win_interval, 1.0);
+        assert_eq!(
+            s.release_video(t0 + ms(40), false, true, win_interval, 1.0),
+            BgReleaseAction::None
+        );
+        s.press_video(t0 + ms(160), pos, false, true, win_interval, 1.0);
+        assert!(!s.poll_pending_pause(t0 + ms(230)));
+        assert_eq!(
+            s.release_video(t0 + ms(240), false, true, win_interval, 1.0),
+            BgReleaseAction::ToggleFullscreen
+        );
+
+        // 5. Slow double click (420..=520 ms) undoes first click's pause and toggles fullscreen.
+        let mut s = BgClickState::default();
+        let mut paused = false;
+        s.press_video(t0, pos, paused, true, win_interval, 1.0);
+        assert_eq!(
+            s.release_video(t0 + ms(40), paused, true, win_interval, 1.0),
+            BgReleaseAction::None
+        );
+        assert!(s.poll_pending_pause(t0 + ms(220)));
+        paused = true;
+        s.press_video(t0 + ms(450), pos, paused, true, win_interval, 1.0);
+        assert_eq!(
+            s.release_video(t0 + ms(520), paused, true, win_interval, 1.0),
+            BgReleaseAction::UndoPauseAndFullscreen
+        );
+
+        // 6. click_pause = false never pauses on single click, but double click still toggles fullscreen.
+        let mut s = BgClickState::default();
+        s.press_video(t0, pos, false, true, win_interval, 1.0);
+        assert_eq!(
+            s.release_video(t0 + ms(40), false, false, win_interval, 1.0),
+            BgReleaseAction::None
+        );
+        assert!(!s.poll_pending_pause(t0 + ms(300)));
+        s.press_video(t0 + ms(320), pos, false, true, win_interval, 1.0);
+        assert_eq!(
+            s.release_video(t0 + ms(360), false, false, win_interval, 1.0),
+            BgReleaseAction::ToggleFullscreen
+        );
+
+        // 7. Maximized 6 px jitter: can_drag = false leaves pending_drag None and still fires pause.
+        let mut s = BgClickState::default();
+        s.press_video(t0, pos, false, false, win_interval, 1.0);
+        assert!(s.pending_drag.is_none());
+        if let Some((sx, sy)) = s.pending_drag
+            && (506.0 - sx).hypot(400.0 - sy) >= 4.0
+        {
+            s.cancel_drag_and_clicks();
+        }
+        assert_eq!(
+            s.release_video(t0 + ms(50), false, true, win_interval, 1.0),
+            BgReleaseAction::None
+        );
+        assert!(s.poll_pending_pause(t0 + ms(220)));
+
+        // 8. WaitUntil clamping when idle or paused keeps pending_pause deadline intact.
+        let deadline = t0 + ms(180);
+        assert_eq!(idle_wait_until(t0, Some(deadline), false), Some(deadline));
+        assert_eq!(idle_wait_until(t0, Some(deadline), true), Some(t0 + ms(80)));
+        assert_eq!(idle_wait_until(t0, None, false), None);
+        assert_eq!(
+            clamp_wait_until(t0 + ms(500), t0, Some(deadline), false),
+            deadline
+        );
+        assert_eq!(
+            clamp_wait_until(t0 + ms(20), t0, Some(deadline), false),
+            t0 + ms(20)
+        );
     }
 }

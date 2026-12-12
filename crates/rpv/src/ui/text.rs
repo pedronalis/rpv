@@ -165,6 +165,7 @@ messages! {
     Position => ["Posição", "Position", "位置", "位置"],
     Autoplay => ["Próximo episódio automático", "Autoplay next episode", "自动播放下一集", "次のエピソードを自動再生"],
     Resume => ["Retomar de onde parou", "Resume where you left off", "从上次位置继续", "続きから再生"],
+    ClickPause => ["Pausar ao clicar no vídeo", "Click video to pause", "点击画面暂停", "画面クリックで一時停止"],
     AutoUpdate => ["Atualização automática", "Auto-update", "自动更新", "自動アップデート"],
     VersionLabel => ["Versão", "Version", "版本", "バージョン"],
     UpdateAvailable => ["Nova versão {} · Atualizar", "New version {} · Update", "新版本 {} · 更新", "新バージョン {} · 更新"],

@@ -424,6 +424,7 @@ const SECTIONS: [(Msg, &[Block]); 5] = [
         &[
             Block::Op(Key::AutoplayNext, Msg::Autoplay),
             Block::Op(Key::Resume, Msg::Resume),
+            Block::Op(Key::ClickPause, Msg::ClickPause),
             Block::Op(Key::AutoUpdate, Msg::AutoUpdate),
             Block::Update,
         ],

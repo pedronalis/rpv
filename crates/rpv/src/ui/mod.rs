@@ -306,6 +306,7 @@ impl Screen {
                     sub_position: crate::settings::SubPosition::Bottom,
                     autoplay_next: true,
                     resume: true,
+                    click_pause: true,
                     still_lock: false,
                     pacing: Default::default(),
                     // The engine refuses "Completa" and runs the camera mode.

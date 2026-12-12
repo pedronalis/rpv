@@ -2642,6 +2642,7 @@ pub fn choice_names(key: Key, lang: UiLang) -> Vec<&'static str> {
         | Key::ImageGrain
         | Key::ImageChromaGuided
         | Key::Resume
+        | Key::ClickPause
         | Key::StillLock
         | Key::SubStyleAss => &[OnMasc, OffMasc],
         Key::ImageEdgeUpscale | Key::AutoUpdate => &[OnFem, OffFem],
@@ -3362,14 +3363,14 @@ mod tests {
         assert!(items.iter().any(|i| matches!(i, DrawItem::Shape(s)
             if s.color_a == white(0.66) && s.rect.x as f32 <= full.1 + 1.0
                 && (s.rect.y - full.2).abs() < 30)));
-        // A rule over every row: two in Picture, three in Motion, ten in the third.
+        // A rule over every row: two in Picture, three in Motion, eleven in the third.
         let rules = items
             .iter()
             .filter(
                 |i| matches!(i, DrawItem::Shape(s) if s.rect.h == 1 && s.color_a == white(0.16)),
             )
             .count();
-        assert_eq!(rules, 2 + 3 + 10);
+        assert_eq!(rules, 2 + 3 + 11);
         answers(
             &hits,
             &[
@@ -3392,6 +3393,8 @@ mod tests {
                 Action::Setting(Key::AutoplayNext, Some(1)),
                 Action::Setting(Key::Resume, Some(0)),
                 Action::Setting(Key::Resume, None),
+                Action::Setting(Key::ClickPause, Some(0)),
+                Action::Setting(Key::ClickPause, None),
                 Action::Setting(Key::AutoUpdate, Some(0)),
                 Action::UpdateCheck,
                 Action::Settings,
