@@ -20,3 +20,11 @@
 - After every install, run `scripts/warm-shader-cache.sh` (about 1 min, off screen): the first open after an update compiled shaders for 5-7 s on a cold driver cache, 0.6-1.0 s after it (01/12). Exit 75 means his player or an isolated Hyprland is up: rerun when free, never force it.
 - A paused player shows the original picture, so a paused screenshot proves nothing about interpolation. Capture interpolated pictures from an engine dump.
 - The GPU is 2-3 times slower for 0.3-0.45 s after an idle stretch (low power state). A cost gate measured on a warm card does not cover that case.
+
+## Regras do observa
+
+- Graphical tests that need a free screen (timing, captures, VRR pacing) run in `hypr-isolado` (skill `hyprland-isolado`) with the PC in normal use; never wait for Pedro's screen to sleep or ask him to step away (13/11: "faça isso no hypr isolado").
+- Image work aims at visibility: artifact removal and an upscale-like redraw, never sharpening, and the source grain stays (17/11: "não é nitidez que eu quero... quero algo como se fosse um upscale"; "removeu totalmente o grão"). Never drop an improvement for being small (15/11: "Eu quero qualquer ganho, mesmo que seja pouco").
+- Restoration and upscaling are ours, in Rust: no third-party models or shaders in the pipeline; AnimeJaNai is a benchmark, not a part (21/11: "não quero nada de terceiros, tudo feito por nós com rust").
+- Every UI text (settings, the I panel, notices) follows the language selected in the player; no hardcoded pt-BR string (26/11: "deve ser responsivo ao idioma selecionado").
+- A test variant that won is merged into the official `rpv` right away, and its test builds and launchers are removed without asking (24/11: "pq vc já não mergeou com a nova interface e deixa só o rpv oficial").
