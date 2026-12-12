@@ -1122,16 +1122,20 @@ fn rife_equal(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
         let pixels = (w * h) as usize;
         let src = source_buffer(gpu, u64::from(w * h) * 16)?;
         let source = (src.1, u64::from(w * h) * 16);
-        // The vectors are the chain with the hold on, whatever the default or the environment says.
+        // The vectors are the chain with the hold and all 208 block4 channels on, whatever the default or env says.
         let new = || {
-            Rife::new_with_hold(
+            rpv_nn::Rife::new_with_options(
                 owner.clone(),
                 &manifest,
                 &msha,
                 [w, h],
-                source,
+                Some(source),
                 NN_BUDGET,
-                true,
+                rpv_nn::RifeOptions {
+                    hold: true,
+                    keep_block4_feat: true,
+                    ..rpv_nn::RifeOptions::default()
+                },
             )
         };
         let push = |r: &mut Rife, input: &str, cut: bool| -> Res<u64> {
@@ -1255,6 +1259,41 @@ fn rife_equal(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
                 pixels,
             );
             row(&mut tsv, cname, "final", m, x, share, Some(pass));
+            drop(r);
+            // Pruned block4 (80 flow+mask channels) must produce bit-identical final_ycc (`max_abs == 0.0`).
+            let mut r_pruned = rpv_nn::Rife::new_with_options(
+                owner.clone(),
+                &manifest,
+                &msha,
+                [w, h],
+                Some(source),
+                NN_BUDGET,
+                rpv_nn::RifeOptions {
+                    hold: true,
+                    keep_block4_feat: false,
+                    ..rpv_nn::RifeOptions::default()
+                },
+            )?;
+            push(&mut r_pruned, "input0_ycc", true)?;
+            push(&mut r_pruned, "input1_ycc", false)?;
+            let got_pruned = read(&r_pruned, "final_ycc", shape, false)?;
+            let (m_p, x_p) = mean_max(&got_pruned, &bytes_f32(&want));
+            let same_as_unpruned = {
+                let mut r_full = new()?;
+                push(&mut r_full, "input0_ycc", true)?;
+                push(&mut r_full, "input1_ycc", false)?;
+                let got_full = read(&r_full, "final_ycc", shape, false)?;
+                mean_max(&got_pruned, &got_full).1 == 0.0
+            };
+            row(
+                &mut tsv,
+                cname,
+                "pruned-block4",
+                m_p,
+                x_p,
+                0.0,
+                Some(same_as_unpruned),
+            );
         }
         if cache == Some(cname) {
             let first = {

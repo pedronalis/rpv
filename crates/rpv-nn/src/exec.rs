@@ -77,7 +77,7 @@ struct Dispatch {
     groups: [u32; 3],
     base: [u32; 3],
     chain: bool,
-    set: vk::DescriptorSet,
+    sets: [vk::DescriptorSet; 2],
 }
 
 /// The pipelines that run a convolution (the generic one and every packed variant): the ones a step is banded by.
@@ -233,13 +233,74 @@ impl Drop for PipelineBank {
     }
 }
 
-/// A model bound to a device for one input size. Owns every buffer and descriptor set, and retains
-/// a shared [`PipelineBank`] for its layouts and compute pipelines.
+/// Shared device-local activation scratch pool across multiple sequential plans (`Rife`'s head +
+/// 5 blocks). Only holds intermediate buffers whose lifetimes do not extend past a single plan.
+pub(crate) struct ScratchPool {
+    owner: Arc<dyn DeviceOwner>,
+    buffers: Vec<(vk::Buffer, vk::DeviceMemory)>,
+}
+
+impl ScratchPool {
+    pub(crate) fn new_unallocated(
+        owner: Arc<dyn DeviceOwner>,
+        sizes: &[u64],
+        max_storage_buffer_range: u32,
+        total_used: &mut u64,
+    ) -> Result<Self> {
+        let d = owner.device();
+        let mut pool = Self {
+            owner: owner.clone(),
+            buffers: Vec::with_capacity(sizes.len()),
+        };
+        for &size in sizes {
+            let buf = create_buffer(d, size)?;
+            pool.buffers.push((buf, vk::DeviceMemory::null()));
+            let req = unsafe { d.get_buffer_memory_requirements(buf) };
+            if req.size > u64::from(max_storage_buffer_range) {
+                return Err(inv(
+                    "a scratch buffer exceeds the storage buffer range of the device",
+                ));
+            }
+            *total_used = total_used.saturating_add(req.size);
+        }
+        Ok(pool)
+    }
+
+    pub(crate) fn allocate(&mut self, prefs: &[vk::MemoryPropertyFlags]) -> Result<()> {
+        for (buf, mem) in &mut self.buffers {
+            *mem = allocate_for(&*self.owner, *buf, prefs)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn buffer(&self, slot: usize) -> vk::Buffer {
+        self.buffers[slot].0
+    }
+}
+
+impl Drop for ScratchPool {
+    fn drop(&mut self) {
+        let d = self.owner.device();
+        unsafe {
+            for &(buffer, memory) in &self.buffers {
+                d.destroy_buffer(buffer, None);
+                if memory != vk::DeviceMemory::null() {
+                    d.free_memory(memory, None);
+                }
+            }
+        }
+    }
+}
+
+/// A model bound to a device for one input size. Owns every buffer it allocated and retains
+/// a shared [`PipelineBank`] (and optional shared [`ScratchPool`]) for its compute pipelines.
 /// The caller keeps the device alive and idle (no submitted work using the plan) until the plan is dropped.
 pub struct Plan {
     owner: Arc<dyn DeviceOwner>,
     bank: Arc<PipelineBank>,
-    /// Activation buffers, then the weights.
+    _scratch: Option<Arc<ScratchPool>>,
+    slot: usize,
+    /// Activation buffers, then the weights (only buffers owned by this `Plan`).
     buffers: Vec<(vk::Buffer, vk::DeviceMemory)>,
     /// Non-owning copies of handles kept alive by `bank`; unused base slots are `VK_NULL_HANDLE`.
     pipelines: Vec<vk::Pipeline>,
@@ -256,7 +317,21 @@ pub struct Plan {
     input_packed: bool,
 }
 
-fn memory_type(
+pub(crate) struct PreparedPlan {
+    pub(crate) layout: crate::plan::Layout,
+    pub(crate) blob: Vec<u32>,
+    steps: Vec<Vec<Dispatch>>,
+    pub(crate) used: Vec<Key>,
+    pub(crate) weights: usize,
+    pub(crate) input_shape: [u32; 3],
+    pub(crate) output_size: [u32; 3],
+    pub(crate) generic: usize,
+    pub(crate) input_packed: bool,
+    pub(crate) output_idx: usize,
+    pub(crate) use_coop: bool,
+}
+
+pub(crate) fn memory_type(
     memory: &vk::PhysicalDeviceMemoryProperties,
     bits: u32,
     preferences: &[vk::MemoryPropertyFlags],
@@ -355,6 +430,83 @@ pub(crate) fn allocate_for(
     }
 }
 
+/// Stages and uploads multiple device-local buffers in one host staging allocation and one submission.
+pub(crate) struct UploadBatch<'a> {
+    jobs: Vec<(vk::Buffer, &'a [u8])>,
+}
+
+impl<'a> UploadBatch<'a> {
+    pub(crate) fn new() -> Self {
+        Self { jobs: Vec::new() }
+    }
+
+    pub(crate) fn push(&mut self, dst: vk::Buffer, bytes: &'a [u8]) {
+        if !bytes.is_empty() {
+            self.jobs.push((dst, bytes));
+        }
+    }
+
+    pub(crate) fn execute(self, owner: &dyn DeviceOwner) -> Result<()> {
+        if self.jobs.is_empty() {
+            return Ok(());
+        }
+        let d = owner.device();
+        let Some((queue, queue_family)) = owner.transfer_queue() else {
+            // Host-visible fallback is already allocated by the caller when `transfer_queue()` is `None`;
+            // allocate/upload via `upload_initial`-style map isn't needed here since callers only use
+            // `UploadBatch` with `DEVICE_LOCAL` when `transfer_queue()` is `Some`.
+            return Err(inv("UploadBatch requires a transfer queue"));
+        };
+        let mut offsets = Vec::with_capacity(self.jobs.len());
+        let mut total = 0u64;
+        for &(_, bytes) in &self.jobs {
+            total = total.next_multiple_of(16);
+            offsets.push(total);
+            total = total
+                .checked_add(bytes.len() as u64)
+                .ok_or_else(|| inv("upload batch too large"))?;
+        }
+        let stage = create_buffer(d, total)?;
+        let mut in_flight = false;
+        let result = allocate_for(owner, stage, &host_flags()).and_then(|memory| {
+            let r = (|| unsafe {
+                let ptr = d
+                    .map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())?
+                    .cast::<u8>();
+                for (&(_, bytes), &off) in self.jobs.iter().zip(&offsets) {
+                    std::ptr::copy_nonoverlapping(
+                        bytes.as_ptr(),
+                        ptr.add(off as usize),
+                        bytes.len(),
+                    );
+                }
+                d.unmap_memory(memory);
+                let (res, still_in_flight) =
+                    one_shot_tracked(owner, queue, queue_family, &mut |cb| {
+                        for (&(dst, bytes), &off) in self.jobs.iter().zip(&offsets) {
+                            let region = [vk::BufferCopy::default()
+                                .src_offset(off)
+                                .dst_offset(0)
+                                .size(bytes.len() as u64)];
+                            d.cmd_copy_buffer(cb, stage, dst, &region);
+                        }
+                        Ok(())
+                    });
+                in_flight = still_in_flight;
+                res
+            })();
+            if !in_flight {
+                unsafe { d.free_memory(memory, None) };
+            }
+            r
+        });
+        if !in_flight {
+            unsafe { d.destroy_buffer(stage, None) };
+        }
+        result
+    }
+}
+
 pub(crate) fn barrier(d: &ash::Device, cb: vk::CommandBuffer) {
     let stages = vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER;
     unsafe {
@@ -371,6 +523,24 @@ pub(crate) fn barrier(d: &ash::Device, cb: vk::CommandBuffer) {
                         | vk::AccessFlags::TRANSFER_READ
                         | vk::AccessFlags::TRANSFER_WRITE,
                 )],
+            &[],
+            &[],
+        );
+    }
+}
+
+/// Narrow compute-only memory barrier between consecutive compute dispatches.
+pub(crate) fn barrier_compute(d: &ash::Device, cb: vk::CommandBuffer) {
+    let stage = vk::PipelineStageFlags::COMPUTE_SHADER;
+    unsafe {
+        d.cmd_pipeline_barrier(
+            cb,
+            stage,
+            stage,
+            vk::DependencyFlags::empty(),
+            &[vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)],
             &[],
             &[],
         );
@@ -483,7 +653,7 @@ fn build_steps(
                 groups,
                 base: [0; 3],
                 chain: false,
-                set: vk::DescriptorSet::null(),
+                sets: [vk::DescriptorSet::null(); 2],
             }]);
             continue;
         }
@@ -518,7 +688,7 @@ fn build_steps(
                 groups: [ow.div_ceil(8), oh.div_ceil(8), oq],
                 base: [0; 3],
                 chain: false,
-                set: vk::DescriptorSet::null(),
+                sets: [vk::DescriptorSet::null(); 2],
             }]);
             continue;
         }
@@ -536,7 +706,7 @@ fn build_steps(
                 groups: grid,
                 base: [0; 3],
                 chain: false,
-                set: vk::DescriptorSet::null(),
+                sets: [vk::DescriptorSet::null(); 2],
             }
         };
         let same = [a_buf; 4];
@@ -691,7 +861,7 @@ fn build_steps(
                 groups: [groups.min(65535) as u32, groups.div_ceil(65535) as u32, 1],
                 base: [0; 3],
                 chain: false,
-                set: vk::DescriptorSet::null(),
+                sets: [vk::DescriptorSet::null(); 2],
             });
         }
         steps.push(step);
@@ -711,14 +881,14 @@ impl Plan {
         Self::new_with_bank(owner, model, input, precision, budget, bank)
     }
 
-    pub(crate) fn new_with_bank(
-        owner: Arc<dyn DeviceOwner>,
+    pub(crate) fn prepare(
+        owner: &dyn DeviceOwner,
         model: &Model,
         input: [u32; 2],
         precision: Precision,
         budget: u64,
-        bank: Arc<PipelineBank>,
-    ) -> Result<Plan> {
+        keep_input: bool,
+    ) -> Result<PreparedPlan> {
         let int8 = precision == Precision::Int8;
         if int8 && !model.has_int8 {
             return Err(inv("the model has no int8 form"));
@@ -735,7 +905,7 @@ impl Plan {
             Forms::floats(model)
         };
         let use_coop = int8 && variants && owner.coop_matrix_int8_16x16x32() && !no_coop();
-        let layout = model.plan_with(input, budget, &forms)?;
+        let layout = model.plan_with_input_pinned(input, budget, &forms, keep_input)?;
         // The first convolution of a variant keeps the float layout of the weights (dequantised).
         let packed_weights: Vec<bool> = forms
             .variant
@@ -756,87 +926,10 @@ impl Plan {
                 used.push(key);
             }
         }
-        let mut steps = build_steps(
+        let steps = build_steps(
             model, &layout, &offsets, &in_scales, &forms, &coop_conv, &used, weights,
         );
-        let mut plan = Plan {
-            owner: owner.clone(),
-            bank,
-            buffers: Vec::new(),
-            pipelines: Vec::new(),
-            pool: vk::DescriptorPool::null(),
-            steps: Vec::new(),
-            input: (vk::Buffer::null(), 0),
-            output: (vk::Buffer::null(), 0),
-            input_shape: layout.shapes[0],
-            output_size: layout.output_shape,
-            allocated: 0,
-            generic: if int8 { forms.generic_steps(model) } else { 0 },
-            banded: false,
-            input_packed: layout.buffer_of[0] == usize::MAX,
-        };
-        let d = owner.device();
-        let limits = owner.limits();
-
-        // Buffers first, without memory: their requirements are checked against the budget before any
-        // allocation.
-        let sizes = layout
-            .buffer_bytes
-            .iter()
-            .copied()
-            .chain([blob.len() as u64 * 4]);
-        for size in sizes {
-            let buffer = create_buffer(d, size)?;
-            plan.buffers.push((buffer, vk::DeviceMemory::null()));
-            let req = unsafe { d.get_buffer_memory_requirements(buffer) };
-            if req.size > u64::from(limits.max_storage_buffer_range) {
-                return Err(inv(
-                    "a buffer exceeds the storage buffer range of the device",
-                ));
-            }
-            plan.allocated += req.size;
-        }
-        debug_assert!(plan.allocated >= layout.total_bytes);
-        if plan.allocated > budget {
-            return Err(Error::TooLarge {
-                needed: plan.allocated,
-                budget,
-            });
-        }
-        let local = [
-            vk::MemoryPropertyFlags::DEVICE_LOCAL,
-            vk::MemoryPropertyFlags::empty(),
-        ];
-        for i in 0..plan.buffers.len() {
-            if i == weights {
-                let blob_bytes = unsafe {
-                    std::slice::from_raw_parts(blob.as_ptr().cast::<u8>(), blob.len() * 4)
-                };
-                plan.buffers[i].1 = upload_initial(&*owner, plan.buffers[i].0, blob_bytes)?;
-            } else {
-                plan.buffers[i].1 = allocate_for(&*owner, plan.buffers[i].0, &local)?;
-            }
-        }
-        plan.input = if plan.input_packed {
-            let [c, h, w] = layout.shapes[0];
-            (
-                plan.buffers[layout.packed_of[0]].0,
-                u64::from(h) * u64::from(w) * u64::from(c.div_ceil(4)) * 4,
-            )
-        } else {
-            (
-                plan.buffers[layout.buffer_of[0]].0,
-                tensor_bytes(layout.shapes[0])?,
-            )
-        };
-        plan.output = (
-            plan.buffers[layout.buffer_of[model.output]].0,
-            tensor_bytes(layout.output_shape)?,
-        );
-
-        // Pipelines: compile only base shaders actually referenced by `steps`, reusing any
-        // already compiled in `plan.bank`.
-        let max = limits.max_compute_work_group_count;
+        let max = owner.limits().max_compute_work_group_count;
         if steps
             .iter()
             .flatten()
@@ -844,8 +937,71 @@ impl Plan {
         {
             return Err(inv("a dispatch exceeds the device's workgroup count limit"));
         }
+        let input_shape = layout.shapes[0];
+        let output_size = layout.output_shape;
+        let input_packed = layout.buffer_of[0] == usize::MAX;
+        let output_idx = layout.buffer_of[model.output];
+        Ok(PreparedPlan {
+            layout,
+            blob,
+            steps,
+            used,
+            weights,
+            input_shape,
+            output_size,
+            generic: if int8 { forms.generic_steps(model) } else { 0 },
+            input_packed,
+            output_idx,
+            use_coop,
+        })
+    }
+
+    pub(crate) fn finalize(
+        owner: Arc<dyn DeviceOwner>,
+        bank: Arc<PipelineBank>,
+        scratch: Option<Arc<ScratchPool>>,
+        mut prepared: PreparedPlan,
+        buffer_bindings: Vec<[vk::Buffer; 2]>,
+        owned_buffers: Vec<(vk::Buffer, vk::DeviceMemory)>,
+        allocated: u64,
+    ) -> Result<Plan> {
+        let layout = &prepared.layout;
+        let input_buf = if prepared.input_packed {
+            buffer_bindings[layout.packed_of[0]][0]
+        } else {
+            buffer_bindings[layout.buffer_of[0]][0]
+        };
+        let input_bytes = if prepared.input_packed {
+            let [c, h, w] = layout.shapes[0];
+            u64::from(h) * u64::from(w) * u64::from(c.div_ceil(4)) * 4
+        } else {
+            tensor_bytes(layout.shapes[0])?
+        };
+        let output = (
+            buffer_bindings[prepared.output_idx][0],
+            tensor_bytes(layout.output_shape)?,
+        );
+        let mut plan = Plan {
+            owner: owner.clone(),
+            bank,
+            _scratch: scratch,
+            slot: 0,
+            buffers: owned_buffers,
+            pipelines: Vec::new(),
+            pool: vk::DescriptorPool::null(),
+            steps: Vec::new(),
+            input: (input_buf, input_bytes),
+            output,
+            input_shape: prepared.input_shape,
+            output_size: prepared.output_size,
+            allocated,
+            generic: prepared.generic,
+            banded: false,
+            input_packed: prepared.input_packed,
+        };
+        let d = owner.device();
         let mut base_used = [false; SHADERS.len()];
-        for dispatch in steps.iter().flatten() {
+        for dispatch in prepared.steps.iter().flatten() {
             if dispatch.pipeline < SHADERS.len() {
                 base_used[dispatch.pipeline] = true;
             }
@@ -858,14 +1014,16 @@ impl Plan {
                 plan.pipelines.push(vk::Pipeline::null());
             }
         }
-        for &k in &used {
-            let coop = use_coop && coop_spv::eligible(k);
+        for &k in &prepared.used {
+            let coop = prepared.use_coop && coop_spv::eligible(k);
             plan.pipelines
                 .push(plan.bank.get_or_create(PipelineId::Variant(k, coop))?);
         }
+        let dual_slot = buffer_bindings.iter().any(|p| p[0] != p[1]);
+        let slots = if dual_slot { 2u32 } else { 1u32 };
         unsafe {
-            // Descriptor sets, written once.
-            let count = steps.iter().map(Vec::len).sum::<usize>() as u32;
+            let dispatch_count = prepared.steps.iter().map(Vec::len).sum::<usize>() as u32;
+            let count = dispatch_count * slots;
             plan.pool = d.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
                     .max_sets(count)
@@ -882,15 +1040,19 @@ impl Plan {
             let mut sets = sets.into_iter();
             let mut infos = Vec::new();
             let mut targets = Vec::new();
-            for dispatch in steps.iter_mut().flatten() {
-                dispatch.set = sets.next().unwrap();
-                for (binding, &b) in dispatch.buffers.iter().enumerate() {
-                    infos.push(
-                        vk::DescriptorBufferInfo::default()
-                            .buffer(plan.buffers[b].0)
-                            .range(vk::WHOLE_SIZE),
-                    );
-                    targets.push((dispatch.set, binding as u32));
+            for dispatch in prepared.steps.iter_mut().flatten() {
+                let s0 = sets.next().unwrap();
+                let s1 = if dual_slot { sets.next().unwrap() } else { s0 };
+                dispatch.sets = [s0, s1];
+                for (slot_i, &set) in dispatch.sets.iter().enumerate().take(slots as usize) {
+                    for (binding, &b) in dispatch.buffers.iter().enumerate() {
+                        infos.push(
+                            vk::DescriptorBufferInfo::default()
+                                .buffer(buffer_bindings[b][slot_i])
+                                .range(vk::WHOLE_SIZE),
+                        );
+                        targets.push((set, binding as u32));
+                    }
                 }
             }
             let writes: Vec<_> = targets
@@ -906,8 +1068,93 @@ impl Plan {
                 .collect();
             d.update_descriptor_sets(&writes, &[]);
         }
-        plan.steps = steps;
+        plan.steps = prepared.steps;
         Ok(plan)
+    }
+
+    pub(crate) fn new_with_bank(
+        owner: Arc<dyn DeviceOwner>,
+        model: &Model,
+        input: [u32; 2],
+        precision: Precision,
+        budget: u64,
+        bank: Arc<PipelineBank>,
+    ) -> Result<Plan> {
+        let prepared = Self::prepare(&*owner, model, input, precision, budget, false)?;
+        let d = owner.device();
+        let limits = owner.limits();
+        let weights = prepared.weights;
+        let sizes = prepared
+            .layout
+            .buffer_bytes
+            .iter()
+            .copied()
+            .chain([prepared.blob.len() as u64 * 4]);
+        let mut owned_buffers = Vec::new();
+        let mut allocated = 0u64;
+        let check = (|| -> Result<()> {
+            for size in sizes {
+                let buffer = create_buffer(d, size)?;
+                owned_buffers.push((buffer, vk::DeviceMemory::null()));
+                let req = unsafe { d.get_buffer_memory_requirements(buffer) };
+                if req.size > u64::from(limits.max_storage_buffer_range) {
+                    return Err(inv(
+                        "a buffer exceeds the storage buffer range of the device",
+                    ));
+                }
+                allocated += req.size;
+            }
+            debug_assert!(allocated >= prepared.layout.total_bytes);
+            if allocated > budget {
+                return Err(Error::TooLarge {
+                    needed: allocated,
+                    budget,
+                });
+            }
+            let local = [
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                vk::MemoryPropertyFlags::empty(),
+            ];
+            for (i, (buf, mem)) in owned_buffers.iter_mut().enumerate() {
+                if i == weights {
+                    let blob_bytes = unsafe {
+                        std::slice::from_raw_parts(
+                            prepared.blob.as_ptr().cast::<u8>(),
+                            prepared.blob.len() * 4,
+                        )
+                    };
+                    *mem = upload_initial(&*owner, *buf, blob_bytes)?;
+                } else {
+                    *mem = allocate_for(&*owner, *buf, &local)?;
+                }
+            }
+            Ok(())
+        })();
+        if let Err(e) = check {
+            unsafe {
+                for &(buffer, memory) in &owned_buffers {
+                    d.destroy_buffer(buffer, None);
+                    if memory != vk::DeviceMemory::null() {
+                        d.free_memory(memory, None);
+                    }
+                }
+            }
+            return Err(e);
+        }
+        let bindings = owned_buffers.iter().map(|&(b, _)| [b, b]).collect();
+        Self::finalize(
+            owner,
+            bank,
+            None,
+            prepared,
+            bindings,
+            owned_buffers,
+            allocated,
+        )
+    }
+
+    pub(crate) fn set_slot(&mut self, slot: usize) {
+        self.slot = slot.min(1);
     }
 
     /// Sum of the memory requirements of every buffer, checked against the budget before any allocation.
@@ -1032,6 +1279,17 @@ impl Plan {
         steps: Range<usize>,
         queries: Option<(vk::QueryPool, u32)>,
     ) -> Result<()> {
+        unsafe { self.record_inner(cb, steps, queries, true, true) }
+    }
+
+    pub(crate) unsafe fn record_inner(
+        &mut self,
+        cb: vk::CommandBuffer,
+        steps: Range<usize>,
+        queries: Option<(vk::QueryPool, u32)>,
+        entry_barrier: bool,
+        exit_barrier: bool,
+    ) -> Result<()> {
         if steps.start > steps.end || steps.end > self.steps.len() {
             return Err(inv("step range out of bounds"));
         }
@@ -1045,7 +1303,13 @@ impl Plan {
                     // A band after another band of the same value reads only what the steps before the
                     // first band wrote; the barrier before that one covers it.
                     if !(dispatch.chain && n > 0 && j == 0) {
-                        barrier(d, cb);
+                        if n == 0 && j == 0 {
+                            if entry_barrier {
+                                barrier(d, cb);
+                            }
+                        } else {
+                            barrier_compute(d, cb);
+                        }
                     }
                     d.cmd_bind_pipeline(
                         cb,
@@ -1057,7 +1321,7 @@ impl Plan {
                         vk::PipelineBindPoint::COMPUTE,
                         self.bank.layout,
                         0,
-                        &[dispatch.set],
+                        &[dispatch.sets[self.slot]],
                         &[],
                     );
                     d.cmd_push_constants(
@@ -1084,7 +1348,9 @@ impl Plan {
                     );
                 }
             }
-            barrier(d, cb);
+            if exit_barrier {
+                barrier(d, cb);
+            }
         }
         Ok(())
     }

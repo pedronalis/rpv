@@ -211,9 +211,9 @@ pub(super) struct Paired {
     cost_entry: Option<std::path::PathBuf>,
     /// The `rife2x plan` line for this plan.
     plan_line: String,
-    frame_out: rpv_nn::FrameOut,
+    frame_out: Option<rpv_nn::FrameOut>,
     rife: rpv_nn::Rife,
-    frame_in: rpv_nn::FrameIn,
+    frame_in: Option<rpv_nn::FrameIn>,
     /// With the dump: the runner's source after each input pass (dropped before the runner).
     inputs: Option<DumpInputs>,
     /// "rife2x" is the effective mode: the scheduler runs and slices are submitted. Out of it the
@@ -312,11 +312,11 @@ impl Drop for DumpInputs {
         }
     }
 }
-/// RIFE, its frame passes and the measured or cached step costs.
+/// RIFE, its optional frame passes and the measured or cached step costs.
 type PairedParts = (
     rpv_nn::Rife,
-    rpv_nn::FrameIn,
-    rpv_nn::FrameOut,
+    Option<rpv_nn::FrameIn>,
+    Option<rpv_nn::FrameOut>,
     plan_cost::PairedCosts,
 );
 struct PairedJob {
@@ -433,53 +433,85 @@ fn build_paired(
             .map_or(Ok(()), Err)
     };
     closing()?;
-    let frame_in = rpv_nn::FrameIn::new(owner.clone(), size).map_err(e)?;
+    let dump_enabled = std::env::var_os("RPV_RIFE2X_DUMP").is_some();
+    let fused_in = !dump_enabled;
+    let fused_out = size[0].is_multiple_of(4);
+    let frame_in = if fused_in {
+        None
+    } else {
+        Some(rpv_nn::FrameIn::new(owner.clone(), size).map_err(e)?)
+    };
     closing()?;
     let vram_budget = neural::effective_nn_budget(owner.available_vram_bytes(), 0);
-    let mut rife = rpv_nn::Rife::new_with_budget(
+    let options = rpv_nn::RifeOptions {
+        hold: rpv_nn::rife_hold(),
+        keep_block4_feat: false,
+        fused_frame_in: fused_in,
+        fused_frame_out: fused_out,
+    };
+    let rife = rpv_nn::Rife::new_with_options(
         owner.clone(),
         manifest,
         hash,
         size,
-        frame_in.buffer(),
+        frame_in.as_ref().map(rpv_nn::FrameIn::buffer),
         vram_budget,
+        options,
     )
     .map_err(e)?;
     closing()?;
-    let frame_out = rpv_nn::FrameOut::new(owner, size, rife.output()).map_err(e)?;
+    let frame_out = if rife.fused_frame_out() {
+        None
+    } else {
+        Some(rpv_nn::FrameOut::new(owner, size, rife.output()).map_err(e)?)
+    };
     let steps = rife.steps();
     let budget = neural_slices::slice_budget_ms(true);
-    let costs = plan_cost::paired_costs(costs.as_ref(), steps, budget, || {
-        closing()?;
-        rife.push(true);
-        // One run per call, so the stop flag is seen between runs: 4 x (4 + 1) warm-up runs, then
-        // 15 timed ones whose per-step minimum is the cost: the median came out 18% high beside
-        // the first pictures' draws on a card just out of idle, and cut the run into 5 slices.
-        for _ in 0..4 {
+    let rife = std::cell::RefCell::new(rife);
+    let costs = plan_cost::paired_costs_banded(
+        costs.as_ref(),
+        steps,
+        budget,
+        |counts| {
+            let mut r = rife.borrow_mut();
+            r.split_bands(counts).map_err(e)?;
+            Ok(r.steps())
+        },
+        || {
             closing()?;
-            rife.measure_steps(queue, family, bits, 4, 1).map_err(e)?;
-        }
-        let mut samples = Vec::with_capacity(15);
-        for _ in 0..15 {
-            closing()?;
-            samples.push(rife.measure_steps(queue, family, bits, 0, 1).map_err(e)?);
-        }
-        rife.reset();
-        let minimum = neural_slices::min_steps(&samples);
-        if tracing() {
-            let total = |v: &[f64]| v.iter().sum::<f64>();
-            let runs: Vec<String> = samples.iter().map(|s| format!("{:.2}", total(s))).collect();
-            eprintln!(
-                "rpv: rife2x measure {}x{} min_ms={:.2} median_ms={:.2} runs_ms={}",
-                size[0],
-                size[1],
-                total(&minimum),
-                total(&neural_slices::median_steps(&samples)),
-                runs.join(","),
-            );
-        }
-        Ok::<_, String>(minimum)
-    })?;
+            let mut r = rife.borrow_mut();
+            r.push(true);
+            // One run per call, so the stop flag is seen between runs: 4 x (4 + 1) warm-up runs, then
+            // 15 timed ones whose per-step minimum is the cost: the median came out 18% high beside
+            // the first pictures' draws on a card just out of idle, and cut the run into 5 slices.
+            for _ in 0..4 {
+                closing()?;
+                r.measure_steps(queue, family, bits, 4, 1).map_err(e)?;
+            }
+            let mut samples = Vec::with_capacity(15);
+            for _ in 0..15 {
+                closing()?;
+                samples.push(r.measure_steps(queue, family, bits, 0, 1).map_err(e)?);
+            }
+            r.reset();
+            let minimum = neural_slices::min_steps(&samples);
+            if tracing() {
+                let total = |v: &[f64]| v.iter().sum::<f64>();
+                let runs: Vec<String> =
+                    samples.iter().map(|s| format!("{:.2}", total(s))).collect();
+                eprintln!(
+                    "rpv: rife2x measure {}x{} min_ms={:.2} median_ms={:.2} runs_ms={}",
+                    size[0],
+                    size[1],
+                    total(&minimum),
+                    total(&neural_slices::median_steps(&samples)),
+                    runs.join(","),
+                );
+            }
+            Ok::<_, String>(minimum)
+        },
+    )?;
+    let rife = rife.into_inner();
     Ok((rife, frame_in, frame_out, costs))
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2301,14 +2333,14 @@ impl Gpu {
                     std::env::var_os("RPV_RIFE2X_DUMP"),
                     std::env::var("RPV_RIFE2X_DUMP_EVERY").ok().as_deref(),
                 );
-                let inputs = dump.as_ref().and_then(|_| {
+                let inputs = dump.as_ref().and(frame_in.as_ref()).and_then(|fi| {
                     let host = vk::MemoryPropertyFlags::HOST_VISIBLE
                         | vk::MemoryPropertyFlags::HOST_COHERENT;
                     let kind = |bits| {
                         self.memory_type(bits, host | vk::MemoryPropertyFlags::HOST_CACHED)
                             .or_else(|_| self.memory_type(bits, host))
                     };
-                    DumpInputs::new(&self.device, frame_in.buffer().1, kind)
+                    DumpInputs::new(&self.device, fi.buffer().1, kind)
                         .map_err(|e| eprintln!("rpv: rife2x dump: no input copies: {e}"))
                         .ok()
                 });
@@ -2604,7 +2636,11 @@ impl Gpu {
                     &vk::DependencyInfo::default().memory_barriers(&before_copy),
                 );
                 let region = [vk::BufferCopy::default().size(total)];
-                d.cmd_copy_buffer(cb, p.frame_out.buffer().0, host, &region);
+                let out_buf = p
+                    .frame_out
+                    .as_ref()
+                    .map_or_else(|| p.rife.output().0, |fo| fo.buffer().0);
+                d.cmd_copy_buffer(cb, out_buf, host, &region);
                 let to_host = [vk::MemoryBarrier2::default()
                     .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
                     .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
@@ -2837,28 +2873,47 @@ impl Gpu {
         let mut waits = vec![];
         unsafe {
             if step.first {
-                p.frame_in.record(
-                    cb,
-                    run.luma,
-                    run.chroma,
-                    run.extent(),
-                    vk::ImageLayout::GENERAL,
-                    ten,
-                    run.crop,
-                )?;
-                if let Some(inputs) = p.inputs.as_mut() {
-                    inputs.record(cb, p.frame_in.buffer().0, run.identity());
+                if let Some(frame_in) = p.frame_in.as_mut() {
+                    frame_in.record(
+                        cb,
+                        run.luma,
+                        run.chroma,
+                        run.extent(),
+                        vk::ImageLayout::GENERAL,
+                        ten,
+                        run.crop,
+                    )?;
+                    if let Some(inputs) = p.inputs.as_mut() {
+                        inputs.record(cb, frame_in.buffer().0, run.identity());
+                    }
+                } else {
+                    p.rife.set_frame_in(
+                        run.luma,
+                        run.chroma,
+                        run.extent(),
+                        vk::ImageLayout::GENERAL,
+                        ten,
+                        run.crop,
+                    )?;
                 }
                 waits.push(decode_wait(&run));
                 p.frames.input = Some(run.clone());
             }
+            if step.last && p.frame_out.is_none() {
+                p.rife.set_output_ten(ten);
+            }
             p.rife
                 .record(step.generation, cb, step.rife.clone(), None)?;
             if step.last {
-                p.frame_out.record(cb, ten)?;
+                let out_buf = if let Some(frame_out) = p.frame_out.as_mut() {
+                    frame_out.record(cb, ten)?;
+                    frame_out.buffer().0
+                } else {
+                    p.rife.output().0
+                };
                 let motion = motion.ok_or("no motion engine for the invented frame")?;
                 let pts = pts.ok_or("an invented picture without the earlier frame's time")?;
-                let made = motion.frame_from_buffer(cb, p.frame_out.buffer().0, &run, pts)?;
+                let made = motion.frame_from_buffer(cb, out_buf, &run, pts)?;
                 p.frames.writing = Some((before, run.identity(), made));
             }
         }

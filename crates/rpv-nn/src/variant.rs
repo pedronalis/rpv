@@ -93,6 +93,15 @@ pub fn wgsl(key: Key) -> String {
     if !key.fin && key.stride == 1 && key.split == 0 && key.k % 2 == 1 && key.px > 1 {
         return wgsl_px(key);
     }
+    if key.fin
+        && key.stride == 2
+        && key.split == 0
+        && key.cin <= 4
+        && key.cout.is_multiple_of(4)
+        && matches!(key.epi, Epi::None | Epi::Relu | Epi::Lrelu | Epi::Prelu)
+    {
+        return wgsl_first_s2(key);
+    }
     if !key.original() {
         return wgsl_general(key);
     }
@@ -460,6 +469,123 @@ if (x0 >= p.w || id.y >= p.h) {{ return; }}
             }
         }
         s += "}\n";
+    }
+    s + "}\n"
+}
+
+/// Stride-2 first convolution (`fin`, `cin <= 4`, `k` odd): loads weights and an `(14 + k) x (14 + k)` input
+/// RGB tile once per `8x8` workgroup into workgroup memory while keeping exact `ci -> ky -> kx` `fma` order.
+#[allow(dead_code)]
+fn wgsl_first_s2(key: Key) -> String {
+    let Key {
+        cin,
+        cout,
+        k,
+        epi,
+        fout,
+        pout,
+        ..
+    } = key;
+    let (oq, pad) = (cout / 4, k / 2);
+    let nw = k * k * cin * oq;
+    let tw = 14 + k;
+    let tile_len = tw * tw;
+    let mut s = format!(
+        "struct P {{ w: u32, h: u32, w_off: u32, m_off: u32, b_off: u32, out_scale: f32, c0: u32, c0s: u32, c1: u32, c1s: u32, ow: u32, oh: u32, in_scale: f32 }}
+@group(0) @binding(0) var<storage, read> src: array<vec4<f32>>;
+@group(0) @binding(5) var<storage, read> wts: array<vec4<f32>>;
+var<immediate> p: P;
+var<workgroup> wt: array<vec4<f32>, {nw}>;
+var<workgroup> tile_in: array<vec4<f32>, {tile_len}>;
+fn wf(i: u32) -> f32 {{ return wts[i / 4u][i % 4u]; }}
+"
+    );
+    if pout {
+        s += "@group(0) @binding(1) var<storage, read_write> pdst: array<u32>;\n";
+    }
+    if fout {
+        s += "@group(0) @binding(4) var<storage, read_write> dst: array<vec4<f32>>;\n";
+    }
+    s += &format!(
+        "@compute @workgroup_size(8, 8, 1)
+fn main(
+ @builtin(global_invocation_id) id: vec3<u32>,
+ @builtin(workgroup_id) wg_id: vec3<u32>,
+ @builtin(local_invocation_id) l: vec3<u32>,
+ @builtin(local_invocation_index) li: u32,
+) {{
+ for (var i = li; i < {nw}u; i += 64u) {{ wt[i] = wts[p.w_off / 4u + i]; }}
+ let tile_x0 = i32(wg_id.x * 8u) * 2 - {pad};
+ let tile_y0 = i32(wg_id.y * 8u) * 2 - {pad};
+ for (var i = li; i < {tile_len}u; i += 64u) {{
+  let x = tile_x0 + i32(i % {tw}u);
+  let y = tile_y0 + i32(i / {tw}u);
+  let inside = x >= 0 && x < i32(p.w) && y >= 0 && y < i32(p.h);
+  tile_in[i] = select(vec4<f32>(), src[select(0u, u32(y) * p.w + u32(x), inside)], inside);
+ }}
+ workgroupBarrier();
+ if (id.x >= p.ow || id.y >= p.oh) {{ return; }}
+"
+    );
+    for j in 0..oq {
+        s += &format!("var a{j} = vec4<f32>();\n");
+    }
+    s += "let bx = l.x * 2u;\nlet by = l.y * 2u;\n";
+    for ci in 0..cin {
+        let lane = ["x", "y", "z", "w"][ci as usize];
+        for row in 0..k {
+            for col in 0..k {
+                let wi = ((row * k + col) * cin + ci) * oq;
+                s += &format!(
+                    "{{\nlet v = vec4<f32>(tile_in[(by + {row}u) * {tw}u + (bx + {col}u)].{lane});\n"
+                );
+                for j in 0..oq {
+                    s += &format!("a{j} = fma(v, wt[{}u], a{j});\n", wi + j);
+                }
+                s += "}\n";
+            }
+        }
+    }
+    s += &format!("let o = (id.y * p.ow + id.x) * {oq}u;\n");
+    for j in 0..oq {
+        let lane = |i: u32| format!("wf(p.b_off + {}u)", 4 * j + i);
+        let bias = format!(
+            "vec4<f32>({}, {}, {}, {})",
+            lane(0),
+            lane(1),
+            lane(2),
+            lane(3)
+        );
+        s += &format!("var y{j} = a{j} + {bias};\n");
+        match epi {
+            Epi::None => {}
+            Epi::Relu => s += &format!("y{j} = max(y{j}, vec4<f32>());\n"),
+            Epi::Lrelu => {
+                s += &format!(
+                    "y{j} = select(y{j} * bitcast<f32>(p.c0), y{j}, y{j} > vec4<f32>());\n"
+                )
+            }
+            Epi::Prelu => {
+                let c_vec4 = |at: &str, stride: &str| {
+                    let l = |i: u32| format!("wf(p.{at} + ({}u){stride})", 4 * j + i);
+                    format!("vec4<f32>({}, {}, {}, {})", l(0), l(1), l(2), l(3))
+                };
+                s += &format!(
+                    "let n{j} = max(y{j} * {}, vec4<f32>());\ny{j} = max(y{j}, vec4<f32>()) + n{j} * {};\n",
+                    c_vec4("c0", " * p.c0s"),
+                    c_vec4("c1", " * p.c1s")
+                );
+            }
+            _ => unreachable!(),
+        }
+        if fout {
+            s += &format!("dst[o + {j}u] = y{j};\n");
+        }
+        if pout {
+            s += &format!(
+                "pdst[o + {j}u] = pack4xI8(vec4<i32>(clamp(round(y{j} / p.out_scale), vec4<f32>(-127.0), vec4<f32>(127.0))));\n"
+            );
+        }
     }
     s + "}\n"
 }

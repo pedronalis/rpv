@@ -1883,16 +1883,10 @@ fn rife_manifest_rules() {
 fn rife_steps_and_picture_cache() {
     use super::rife::{Cache, Counters, Step, step_list};
     let (steps, push) = step_list(3, [2, 1, 1, 1, 4], true);
-    assert_eq!(push, 5);
+    assert_eq!(push, 4);
     assert_eq!(
         steps[..push],
-        [
-            Step::Pass(0),
-            Step::Head(0),
-            Step::Head(1),
-            Step::Head(2),
-            Step::Features
-        ]
+        [Step::Pass(0), Step::Head(0), Step::Head(1), Step::Head(2)]
     );
     assert_eq!(steps.len(), push + 5 + 9 + 3);
     assert_eq!(
@@ -1939,7 +1933,7 @@ fn rife_steps_and_picture_cache() {
     assert!(c.push(false));
     all(&mut c);
     assert_eq!(c.counters, counted(6, 6, 3));
-    // An abandoned prefix (colour pass and part of the head, not the features copy) keeps no picture.
+    // An abandoned prefix (colour pass and part of the head, not the last head step) keeps no picture.
     assert!(c.push(false));
     let abandoned = c.generation;
     record(&mut c, &steps, push, abandoned, 0..push - 1).unwrap();
@@ -1982,7 +1976,7 @@ fn record(
 ) -> crate::Result<()> {
     c.admit(generation, &range, steps.len(), push, false)?;
     for i in range.clone() {
-        c.recorded(steps[i], i + 1 == steps.len());
+        c.recorded(steps[i], 2, i + 1 == steps.len());
     }
     c.advance(range.end);
     Ok(())
@@ -2321,7 +2315,100 @@ fn the_hold_switch_drops_the_hold_pass_and_nothing_else() {
     // The final pass reads the hold texels in one place, under the switch.
     let wgsl = super::rife_wgsl::final_wgsl();
     assert_eq!(wgsl.matches("holds(px, py)").count(), 1);
-    assert!(wgsl.contains("if (p.hold != 0u) { hs = holds(px, py); }"));
+    assert!(wgsl.contains("if ((p.hold & 1u) != 0u) { hs = holds(px, py); }"));
+}
+
+#[test]
+fn prune_block4_feat_keeps_only_80_flow_and_mask_channels() {
+    let per_o = 32 * 2 * 2;
+    let w_data: Vec<f32> = (0..208 * per_o).map(|i| i as f32 * 0.25).collect();
+    let b_data: Vec<f32> = (0..208).map(|i| -(i as f32)).collect();
+    let mut header = json!({
+        "ops": [
+            {"op": "Conv2d", "in": ["x"], "out": "y", "cin": 32, "cout": 208, "k": 2, "stride": 1, "pad": 1,
+             "dilation": 1, "groups": 1, "weight": "w", "bias": "b"},
+        ],
+        "tensors": [
+            {"name": "w", "dtype": "f32", "shape": [208, 32, 2, 2], "offset": HEADER_END, "len": w_data.len() * 4},
+            {"name": "b", "dtype": "f32", "shape": [208], "offset": HEADER_END + w_data.len() * 4, "len": b_data.len() * 4},
+        ],
+        "inputs": ["x"], "outputs": ["y"], "train_manifest_sha256": "0", "scale": 1,
+        "domain": "ycbcr444-coded", "crop_to_scale": true, "input_channels": 32,
+    });
+    let text = serde_json::to_vec(&header).unwrap();
+    let mut bytes = b"RPVNN\0\x01\0".to_vec();
+    bytes.extend_from_slice(&((HEADER_END - 12) as u32).to_le_bytes());
+    bytes.extend_from_slice(&text);
+    bytes.resize(HEADER_END, b' ');
+    for v in w_data.iter().chain(&b_data) {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    header["unused"] = Value::Null;
+    let mut model = Model::parse(&bytes, &sha256(&bytes)).unwrap();
+    model.prune_block4_feat().unwrap();
+    assert_eq!(
+        model.nodes[0].op,
+        Op::Conv2d {
+            cin: 32,
+            cout: 80,
+            k: 2,
+            stride: 1,
+            pad: 1,
+            dilation: 1,
+            groups: 1,
+        }
+    );
+    let w_idx = model.nodes[0].weight.unwrap();
+    let b_idx = model.nodes[0].bias.unwrap();
+    assert_eq!(model.consts[w_idx].data.len(), 80 * per_o);
+    assert_eq!(model.consts[b_idx].data.len(), 80);
+    for phase in 0..4usize {
+        for at in 0..20usize {
+            let new_o = phase * 20 + at;
+            let old_o = phase * 52 + at;
+            assert_eq!(model.consts[b_idx].data[new_o], b_data[old_o]);
+            assert_eq!(
+                &model.consts[w_idx].data[new_o * per_o..(new_o + 1) * per_o],
+                &w_data[old_o * per_o..(old_o + 1) * per_o]
+            );
+        }
+    }
+}
+
+#[test]
+fn wgsl_first_s2_and_fused_rife_passes_compile_with_naga() {
+    let key = crate::variant::Key {
+        cin: 3,
+        cout: 16,
+        k: 3,
+        fin: true,
+        epi: Epi::Lrelu,
+        fout: false,
+        pout: true,
+        stride: 2,
+        split: 0,
+        px: 1,
+        tile: false,
+    };
+    let wgsl = crate::variant::wgsl(key);
+    assert!(wgsl.contains("var<workgroup> tile_in"));
+    let module = naga::front::wgsl::parse_str(&wgsl).expect("wgsl_first_s2 parses");
+    naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::all(),
+    )
+    .validate(&module)
+    .expect("wgsl_first_s2 validates");
+    for (name, src) in super::rife_wgsl::passes() {
+        let m = naga::front::wgsl::parse_str(&src)
+            .unwrap_or_else(|e| panic!("{name} wgsl parse: {e:?}"));
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&m)
+        .unwrap_or_else(|e| panic!("{name} wgsl validate: {e:?}"));
+    }
 }
 
 #[test]
@@ -2342,6 +2429,6 @@ fn rife_color_matrix_mapping_and_hold_reduction_bounds() {
     assert!(colour.contains("if (p.full == 0u)"));
     assert!(colour.contains("p.matrix == 1u"));
     let final_s = super::rife_wgsl::final_wgsl();
-    assert!(final_s.contains("if (p.full == 0u)"));
+    assert!(final_s.contains("p.full == 0u"));
     assert!(final_s.contains("p.matrix == 1u"));
 }

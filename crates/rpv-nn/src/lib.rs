@@ -49,7 +49,7 @@ pub use exec::{
     BAND_GRAIN_MS, MAX_BANDS, Plan, Precision, SampleProbe, band_counts, download, upload,
 };
 pub use frame::{FRAME_IN_SETS, FrameIn, FrameOut};
-pub use rife::{ColorMatrix, Counters, Rife, rife_hold};
+pub use rife::{ColorMatrix, Counters, Rife, RifeOptions, rife_hold};
 use serde_json::Value;
 pub use sha256::sha256;
 use std::collections::HashMap;
@@ -688,6 +688,78 @@ impl Model {
     /// Activation scale of the `Conv2d` at node `node`, when the header gives one.
     pub fn int8_scale(&self, node: usize) -> Option<f32> {
         self.nodes.get(node).and_then(|n| n.int8)
+    }
+
+    /// Prunes the 128 unused `feat` channels (`at` 20..52 of each of the 4 phases) from `block4`'s
+    /// final 208-channel convolution, leaving the 80 flow+mask channels in exact order.
+    pub(crate) fn prune_block4_feat(&mut self) -> Result<()> {
+        let last = self
+            .output
+            .checked_sub(1)
+            .ok_or_else(|| inv("prune_block4_feat: no output node"))?;
+        if last + 1 != self.nodes.len() {
+            return Err(inv("prune_block4_feat: output is not the last node"));
+        }
+        let Op::Conv2d {
+            cin,
+            cout: 208,
+            k,
+            stride,
+            pad,
+            dilation,
+            groups: 1,
+        } = self.nodes[last].op
+        else {
+            return Err(inv(
+                "prune_block4_feat: expected final Conv2d with cout=208 groups=1",
+            ));
+        };
+        let w_idx = self.nodes[last]
+            .weight
+            .ok_or_else(|| inv("prune_block4_feat: missing weight"))?;
+        let per_o = (cin * u32::from(k) * u32::from(k)) as usize;
+        let old_w = &self.consts[w_idx].data;
+        if old_w.len() != 208 * per_o {
+            return Err(inv("prune_block4_feat: unexpected weight length"));
+        }
+        let mut new_w = Vec::with_capacity(80 * per_o);
+        let mut new_b = self.nodes[last].bias.map(|_| Vec::with_capacity(80));
+        for phase in 0..4usize {
+            for at in 0..20usize {
+                let o = phase * 52 + at;
+                new_w.extend_from_slice(&old_w[o * per_o..(o + 1) * per_o]);
+                if let (Some(b_idx), Some(dst_b)) = (self.nodes[last].bias, new_b.as_mut()) {
+                    dst_b.push(self.consts[b_idx].data[o]);
+                }
+            }
+        }
+        let new_w_idx = self.consts.len();
+        self.consts.push(Tensor {
+            shape: vec![80, u64::from(cin), u64::from(k), u64::from(k)],
+            data: new_w,
+        });
+        let new_b_idx = new_b.map(|data| {
+            let idx = self.consts.len();
+            self.consts.push(Tensor {
+                shape: vec![80],
+                data,
+            });
+            idx
+        });
+        self.nodes[last].op = Op::Conv2d {
+            cin,
+            cout: 80,
+            k,
+            stride,
+            pad,
+            dilation,
+            groups: 1,
+        };
+        self.nodes[last].weight = Some(new_w_idx);
+        if let Some(b) = new_b_idx {
+            self.nodes[last].bias = Some(b);
+        }
+        Ok(())
     }
 
     #[cfg(test)]

@@ -55,11 +55,23 @@ impl Model {
     }
 
     /// [`Model::plan`] with the forms each value exists in.
+    #[cfg(test)]
     pub(crate) fn plan_with(
         &self,
         [width, height]: [u32; 2],
         budget: u64,
         forms: &Forms,
+    ) -> Result<Layout> {
+        self.plan_with_input_pinned([width, height], budget, forms, false)
+    }
+
+    /// [`Model::plan_with`], optionally pinning buffer `0` (`keep_input`: input `0` is never recycled).
+    pub(crate) fn plan_with_input_pinned(
+        &self,
+        [width, height]: [u32; 2],
+        budget: u64,
+        forms: &Forms,
+        keep_input: bool,
     ) -> Result<Layout> {
         if width == 0 || height == 0 {
             return Err(inv("empty input"));
@@ -182,7 +194,7 @@ impl Model {
             let birth = forms.producer[v];
             if forms.float[v] {
                 // A float form the packing pass reads is read at the producing step.
-                let d = if v == self.output {
+                let d = if v == self.output || (v == 0 && keep_input) {
                     usize::MAX
                 } else {
                     readers_float[v].max(birth)
