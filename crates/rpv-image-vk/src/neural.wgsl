@@ -6,33 +6,41 @@
 @group(0) @binding(11) var<storage,read_write> nn_in:array<vec4<f32>>;
 @group(0) @binding(12) var<storage,read> nn_out:array<vec4<f32>>;
 var<workgroup> nn_uv_tile:array<vec2<f32>,90>;
+var<workgroup> nn_wg_diff:atomic<u32>;
 fn nn_code(plane:u32,x:u32,y:u32)->f32 {return source_code(plane,x,y)/f32((1u<<params[8u])-1u);}
-fn neural_pre_preload(gid:vec2<u32>,local:u32) {
+fn neural_pre(gid:vec2<u32>,local:u32) {
  let size=vec2(params[0u],params[1u]);
  let chigh=vec2<i32>(i32((size.x+1u)/2u)-1,i32((size.y+1u)/2u)-1);
  let cx0=i32((gid.x/16u)*8u);
  let cy0=i32((gid.y/16u)*8u)-1;
  let inv_max=1.0/f32((1u<<params[8u])-1u);
+ if local==0u {atomicStore(&nn_wg_diff,0u);}
  for(var i=local;i<90u;i+=256u) {
   let cpos=vec2<u32>(clamp(vec2(cx0+i32(i%9u),cy0+i32(i/9u)),vec2(0),chigh));
   nn_uv_tile[i]=source_code_uv(cpos.x,cpos.y)*inv_max;
  }
  workgroupBarrier();
-}
-fn neural_pre(at:vec2<u32>) {
- let size=vec2(params[0u],params[1u]);
- let tx=(at.x%16u)/2u;
- let row_y=(at.y%16u)/2u+1u;
- let other_row=select(row_y+1u,row_y-1u,(at.y&1u)==0u);
- let odd_x=(at.x&1u)!=0u;
- let w0_a=nn_uv_tile[row_y*9u+tx];
- let w0_b=nn_uv_tile[row_y*9u+tx+1u];
- let wide0=select(w0_a,0.5*(w0_a+w0_b),odd_x);
- let w1_a=nn_uv_tile[other_row*9u+tx];
- let w1_b=nn_uv_tile[other_row*9u+tx+1u];
- let wide1=select(w1_a,0.5*(w1_a+w1_b),odd_x);
- let uv=0.75*wide0+0.25*wide1;
- nn_in[at.y*size.x+at.x]=vec4<f32>(nn_code(0u,at.x,at.y),uv.x,uv.y,0.0);
+ if gid.x<dispatch.width&&gid.y<dispatch.height {
+  let tx=(gid.x%16u)/2u;
+  let row_y=(gid.y%16u)/2u+1u;
+  let other_row=select(row_y+1u,row_y-1u,(gid.y&1u)==0u);
+  let odd_x=(gid.x&1u)!=0u;
+  let w0_a=nn_uv_tile[row_y*9u+tx];
+  let w0_b=nn_uv_tile[row_y*9u+tx+1u];
+  let wide0=select(w0_a,0.5*(w0_a+w0_b),odd_x);
+  let w1_a=nn_uv_tile[other_row*9u+tx];
+  let w1_b=nn_uv_tile[other_row*9u+tx+1u];
+  let wide1=select(w1_a,0.5*(w1_a+w1_b),odd_x);
+  let uv=0.75*wide0+0.25*wide1;
+  let next=vec4<f32>(nn_code(0u,gid.x,gid.y),uv.x,uv.y,0.0);
+  let idx=gid.y*size.x+gid.x;
+  if any(bitcast<vec4<u32>>(next)!=bitcast<vec4<u32>>(nn_in[idx])) {
+   atomicStore(&nn_wg_diff,1u);
+   nn_in[idx]=next;
+  }
+ }
+ workgroupBarrier();
+ if local==0u&&atomicLoad(&nn_wg_diff)!=0u {atomicStore(&histogram[256u],1u);}
 }
 var<workgroup> neural_src:array<f32,240>;
 var<workgroup> neural_nn:array<f32,180>;

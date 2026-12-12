@@ -119,10 +119,10 @@ fn upload_regions(frame: &Frame, previous: &Frame) -> Vec<vk::BufferCopy> {
 
 pub(super) struct Subtitles {
     device: ash::Device,
-    staging: Option<super::video::Buffer>,
+    staging: [Option<super::video::Buffer>; FRAMES_IN_FLIGHT],
     storage: Option<super::video::Buffer>,
     capacity: u64,
-    mapped: *mut u8,
+    mapped: [*mut u8; FRAMES_IN_FLIGHT],
     upload_len: u64,
     uploads: Vec<vk::BufferCopy>,
     resident: Option<Arc<PackedMasks>>,
@@ -142,9 +142,11 @@ pub(super) struct Subtitles {
 impl Drop for Subtitles {
     fn drop(&mut self) {
         unsafe {
-            if !self.mapped.is_null() {
-                self.device
-                    .unmap_memory(self.staging.as_ref().unwrap().memory);
+            for s in 0..FRAMES_IN_FLIGHT {
+                if !self.mapped[s].is_null() {
+                    self.device
+                        .unmap_memory(self.staging[s].as_ref().unwrap().memory);
+                }
             }
             self.device.destroy_pipeline(self.pipeline, None);
             for (_, spare) in &self.spare {
@@ -154,7 +156,12 @@ impl Drop for Subtitles {
             self.device.destroy_descriptor_pool(self.pool, None);
             self.device
                 .destroy_descriptor_set_layout(self.descriptor_layout, None);
-            for buffer in [&self.staging, &self.storage].into_iter().flatten() {
+            for buffer in self
+                .staging
+                .iter()
+                .chain(std::iter::once(&self.storage))
+                .flatten()
+            {
                 self.device.destroy_buffer(buffer.handle, None);
                 self.device.free_memory(buffer.memory, None);
             }
@@ -301,10 +308,10 @@ impl Gpu {
         unsafe {
             let mut out = Subtitles {
                 device: self.device.clone(),
-                staging: None,
+                staging: Default::default(),
                 storage: None,
                 capacity: 0,
-                mapped: std::ptr::null_mut(),
+                mapped: [std::ptr::null_mut(); FRAMES_IN_FLIGHT],
                 upload_len: 0,
                 uploads: vec![],
                 resident: None,
@@ -385,8 +392,6 @@ impl Gpu {
         if !self.subtitle_dirty {
             return;
         }
-        // Single-buffered subtitle staging/storage: drain both slots before mutating masks.
-        let _ = self.wait_all_fences();
         if let Some(s) = &mut self.subtitles {
             if s.pending_resident.take().is_some() {
                 // Previous staging writes never made it into a submitted command buffer; force a
@@ -453,31 +458,55 @@ impl Gpu {
             vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
             |bits| self.memory_type(bits, vk::MemoryPropertyFlags::DEVICE_LOCAL),
         )?;
-        let staging = match self.buffer(new_cap, vk::BufferUsageFlags::TRANSFER_SRC) {
-            Ok(b) => b,
-            Err(e) => {
-                unsafe {
-                    self.device.destroy_buffer(storage.handle, None);
-                    self.device.free_memory(storage.memory, None);
+        let mut stagings: [Option<super::video::Buffer>; FRAMES_IN_FLIGHT] = Default::default();
+        let mut mappeds = [std::ptr::null_mut::<u8>(); FRAMES_IN_FLIGHT];
+        for i in 0..FRAMES_IN_FLIGHT {
+            let st = match self.buffer(new_cap, vk::BufferUsageFlags::TRANSFER_SRC) {
+                Ok(b) => b,
+                Err(e) => {
+                    unsafe {
+                        for j in 0..i {
+                            if !mappeds[j].is_null() {
+                                self.device
+                                    .unmap_memory(stagings[j].as_ref().unwrap().memory);
+                            }
+                            let b = stagings[j].take().unwrap();
+                            self.device.destroy_buffer(b.handle, None);
+                            self.device.free_memory(b.memory, None);
+                        }
+                        self.device.destroy_buffer(storage.handle, None);
+                        self.device.free_memory(storage.memory, None);
+                    }
+                    return Err(e);
                 }
-                return Err(e);
-            }
-        };
-        let mapped = match unsafe {
-            self.device
-                .map_memory(staging.memory, 0, new_cap, vk::MemoryMapFlags::empty())
-        } {
-            Ok(p) => p.cast::<u8>(),
-            Err(e) => {
-                unsafe {
-                    self.device.destroy_buffer(staging.handle, None);
-                    self.device.free_memory(staging.memory, None);
-                    self.device.destroy_buffer(storage.handle, None);
-                    self.device.free_memory(storage.memory, None);
+            };
+            let mp = match unsafe {
+                self.device
+                    .map_memory(st.memory, 0, new_cap, vk::MemoryMapFlags::empty())
+            } {
+                Ok(p) => p.cast::<u8>(),
+                Err(e) => {
+                    unsafe {
+                        self.device.destroy_buffer(st.handle, None);
+                        self.device.free_memory(st.memory, None);
+                        for j in 0..i {
+                            if !mappeds[j].is_null() {
+                                self.device
+                                    .unmap_memory(stagings[j].as_ref().unwrap().memory);
+                            }
+                            let b = stagings[j].take().unwrap();
+                            self.device.destroy_buffer(b.handle, None);
+                            self.device.free_memory(b.memory, None);
+                        }
+                        self.device.destroy_buffer(storage.handle, None);
+                        self.device.free_memory(storage.memory, None);
+                    }
+                    return Err(e.into());
                 }
-                return Err(e.into());
-            }
-        };
+            };
+            stagings[i] = Some(st);
+            mappeds[i] = mp;
+        }
         let s = self.subtitles.as_mut().unwrap();
         let buffers = [vk::DescriptorBufferInfo::default()
             .buffer(storage.handle)
@@ -491,17 +520,24 @@ impl Gpu {
                     .buffer_info(&buffers)],
                 &[],
             );
-            if !s.mapped.is_null() {
-                self.device.unmap_memory(s.staging.as_ref().unwrap().memory);
+            for i in 0..FRAMES_IN_FLIGHT {
+                if !s.mapped[i].is_null() {
+                    self.device
+                        .unmap_memory(s.staging[i].as_ref().unwrap().memory);
+                }
+                if let Some(old) = s.staging[i].take() {
+                    self.device.destroy_buffer(old.handle, None);
+                    self.device.free_memory(old.memory, None);
+                }
             }
-            for old in [s.staging.take(), s.storage.take()].into_iter().flatten() {
+            if let Some(old) = s.storage.take() {
                 self.device.destroy_buffer(old.handle, None);
                 self.device.free_memory(old.memory, None);
             }
         }
         s.storage = Some(storage);
-        s.staging = Some(staging);
-        s.mapped = mapped;
+        s.staging = stagings;
+        s.mapped = mappeds;
         s.capacity = new_cap;
         s.resident = None;
         s.pending_resident = None;
@@ -553,15 +589,12 @@ impl Gpu {
                     &empty
                 },
             );
+            let dst = s.mapped[self.frame];
             for region in &s.uploads {
                 let at = region.src_offset as usize;
                 let size = region.size as usize;
                 unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        packed.bytes.as_ptr().add(at),
-                        s.mapped.add(at),
-                        size,
-                    );
+                    std::ptr::copy_nonoverlapping(packed.bytes.as_ptr().add(at), dst.add(at), size);
                 }
                 s.uploaded_bytes += region.size;
                 s.upload_len = s.upload_len.max(region.dst_offset + region.size);
@@ -592,7 +625,7 @@ impl Gpu {
             );
             self.device.cmd_copy_buffer(
                 cb,
-                s.staging.as_ref().unwrap().handle,
+                s.staging[self.frame].as_ref().unwrap().handle,
                 storage,
                 &s.uploads,
             );

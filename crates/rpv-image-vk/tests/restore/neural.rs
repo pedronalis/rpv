@@ -1557,3 +1557,561 @@ fn neural_2x_fused_scale_h_matches_reference_and_cuts_vram() {
     assert_eq!(hd_plan.float_extents(), &[[2560, 2160], [2560, 1440]]);
     assert_eq!(ctx.errors.load(Ordering::SeqCst), 0);
 }
+
+#[test]
+#[ignore = "GPU proof; run only through placa.sh run"]
+fn duplicate_frame_skips_neural_while_updating_grain_and_detects_single_pixel_diff() {
+    let Some(ctx) = guarded_device(
+        "neural::duplicate_frame_skips_neural_while_updating_grain_and_detects_single_pixel_diff",
+    ) else {
+        return;
+    };
+    let Some(m) = model("net_C_64x48") else {
+        return;
+    };
+    let extent = [64, 48];
+    let mut s = neural_settings(extent, 8);
+    s.dither = true;
+    let grain = super::contour::grain_model();
+    let y_len = (extent[0] * extent[1]) as usize;
+    let uv_len = (extent[0].div_ceil(2) * extent[1].div_ceil(2)) as usize;
+    let base: Vec<u8> = (0..(y_len + 2 * uv_len))
+        .map(|k| ((k * 73 + 17) & 0xff) as u8)
+        .collect();
+    let prec = precision(&ctx, &m);
+
+    struct PingPongCount {
+        plan: rpv_nn::Plan,
+        full_records: Rc<Cell<usize>>,
+        cond_records: Rc<Cell<usize>>,
+    }
+    impl NeuralNet for PingPongCount {
+        fn input(&self) -> (vk::Buffer, u64) {
+            self.plan.input()
+        }
+        fn output(&self) -> (vk::Buffer, u64) {
+            self.plan.output()
+        }
+        fn output_pair(&self) -> Option<[(vk::Buffer, u64); 2]> {
+            self.plan.output_pair()
+        }
+        fn output_slot(&self) -> usize {
+            self.plan.output_slot()
+        }
+        fn set_output_slot(&mut self, slot: usize) {
+            self.plan.set_output_slot(slot);
+        }
+        fn preserves_input(&self) -> bool {
+            self.plan.preserves_input()
+        }
+        fn enable_dup_gate(
+            &mut self,
+            flag_buf: vk::Buffer,
+            flag_word: u32,
+        ) -> rpv_image_vk::Result<()> {
+            NeuralNet::enable_dup_gate(&mut self.plan, flag_buf, flag_word)
+        }
+        fn output_size(&self) -> [u32; 3] {
+            self.plan.output_size()
+        }
+        fn steps(&self) -> usize {
+            self.plan.steps()
+        }
+        unsafe fn record(
+            &mut self,
+            cb: vk::CommandBuffer,
+            steps: std::ops::Range<usize>,
+        ) -> rpv_image_vk::Result<()> {
+            self.full_records.set(self.full_records.get() + 1);
+            unsafe { NeuralNet::record(&mut self.plan, cb, steps) }
+        }
+        unsafe fn record_if_nonzero(
+            &mut self,
+            cb: vk::CommandBuffer,
+            steps: std::ops::Range<usize>,
+        ) -> rpv_image_vk::Result<bool> {
+            self.cond_records.set(self.cond_records.get() + 1);
+            unsafe { NeuralNet::record_if_nonzero(&mut self.plan, cb, steps) }
+        }
+    }
+
+    let ref_draw = |bytes: &[u8], id: u64| {
+        let mut p = Pipeline::new(
+            ctx.clone(),
+            Plan::new(s.clone(), bytes.len() as u64).unwrap(),
+            bytes.len() as u64,
+        )
+        .unwrap();
+        let net = rpv_nn::Plan::new(ctx.clone(), &m, extent, prec, rpv_nn::NN_BUDGET).unwrap();
+        p.attach_neural(Box::new(net)).unwrap();
+        p.preserve_anime_source_detail();
+        unsafe {
+            p.prepare_frame(Input::Cpu(bytes), id, None, 0.0, true)
+                .unwrap();
+            p.set_grain(true, Some(&grain), false).unwrap();
+        }
+        picture(&ctx, &mut p, extent)
+    };
+
+    let full_records = Rc::new(Cell::new(0));
+    let cond_records = Rc::new(Cell::new(0));
+    let mut p = Pipeline::new(
+        ctx.clone(),
+        Plan::new(s.clone(), base.len() as u64).unwrap(),
+        base.len() as u64,
+    )
+    .unwrap();
+    let pp = rpv_nn::Plan::new_ping_pong(ctx.clone(), &m, extent, prec, rpv_nn::NN_BUDGET).unwrap();
+    assert!(pp.preserves_input());
+    p.attach_neural(Box::new(PingPongCount {
+        plan: pp,
+        full_records: full_records.clone(),
+        cond_records: cond_records.clone(),
+    }))
+    .unwrap();
+    p.preserve_anime_source_detail();
+
+    unsafe {
+        p.prepare_frame(Input::Cpu(&base), 1, None, 0.0, true)
+            .unwrap();
+        p.set_grain(true, Some(&grain), false).unwrap();
+    }
+    let out_1 = picture(&ctx, &mut p, extent);
+    assert_eq!(out_1, ref_draw(&base, 1));
+    assert_eq!(full_records.get(), 1);
+    assert_eq!(cond_records.get(), 0);
+
+    // Frame 2: identical Y/Cb/Cr bytes with different id -> conditional gate skips neural while
+    // updating grain seed & dither_id to match fresh reference with id=2 bit-for-bit.
+    unsafe {
+        p.prepare_frame(Input::Cpu(&base), 2, None, 0.0, true)
+            .unwrap();
+        p.set_grain(true, Some(&grain), false).unwrap();
+    }
+    let out_2 = picture(&ctx, &mut p, extent);
+    let want_2 = ref_draw(&base, 2);
+    assert_eq!(cond_records.get(), 1);
+    assert_eq!(full_records.get(), 1);
+    assert_eq!(out_2, want_2);
+    assert_ne!(
+        out_2, out_1,
+        "grain/dither must still update on duplicate frames"
+    );
+
+    // 1-pixel change in Y, Cb, and Cr each triggers rpv-nn via histogram[256] != 0.
+    for (offset, id) in [(0usize, 3u64), (y_len + 5, 4), (y_len + uv_len + 3, 5)] {
+        let mut edited = base.clone();
+        edited[offset] ^= 1;
+        unsafe {
+            p.prepare_frame(Input::Cpu(&edited), id, None, 0.0, true)
+                .unwrap();
+            p.set_grain(true, Some(&grain), false).unwrap();
+        }
+        let got = picture(&ctx, &mut p, extent);
+        let want = ref_draw(&edited, id);
+        assert_eq!(got, want, "1-pixel diff at offset {offset} mismatch");
+    }
+    assert_eq!(ctx.errors.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+#[ignore = "GPU proof; run only through placa.sh run"]
+fn ping_pong_sliced_adopt_matches_hold_copy_and_skips_sliced_dup() {
+    let Some(ctx) =
+        guarded_device("neural::ping_pong_sliced_adopt_matches_hold_copy_and_skips_sliced_dup")
+    else {
+        return;
+    };
+    let Some(m) = model("net_C_64x48") else {
+        return;
+    };
+    let extent = [64, 48];
+    let s = neural_settings(extent, 8);
+    let y_len = (extent[0] * extent[1]) as usize;
+    let uv_len = (extent[0].div_ceil(2) * extent[1].div_ceil(2)) as usize;
+    let bytes_a: Vec<u8> = (0..(y_len + 2 * uv_len))
+        .map(|k| (k & 0xff) as u8)
+        .collect();
+    let mut bytes_b = bytes_a.clone();
+    bytes_b[17] ^= 0x15;
+    let prec = precision(&ctx, &m);
+
+    // Reference: non-ping-pong hold-copy sliced pipeline.
+    let run_hold_ref = |bytes: &[u8], id: u64| {
+        let mut p = Pipeline::new(
+            ctx.clone(),
+            Plan::new(s.clone(), bytes.len() as u64).unwrap(),
+            bytes.len() as u64,
+        )
+        .unwrap();
+        let net = rpv_nn::Plan::new(ctx.clone(), &m, extent, prec, rpv_nn::NN_BUDGET).unwrap();
+        p.attach_neural(Box::new(net)).unwrap();
+        p.preserve_anime_source_detail();
+        unsafe {
+            p.prepare_frame(Input::Cpu(bytes), id, None, 0.0, false)
+                .unwrap()
+        };
+        picture(&ctx, &mut p, extent)
+    };
+
+    let mut pp = Pipeline::new(
+        ctx.clone(),
+        Plan::new(s.clone(), bytes_a.len() as u64).unwrap(),
+        bytes_a.len() as u64,
+    )
+    .unwrap();
+    let net_pp =
+        rpv_nn::Plan::new_ping_pong(ctx.clone(), &m, extent, prec, rpv_nn::NN_BUDGET).unwrap();
+    assert!(net_pp.output_pair().is_some());
+    pp.attach_neural(Box::new(net_pp)).unwrap();
+    pp.preserve_anime_source_detail();
+    pp.enable_slicing().unwrap();
+    unsafe {
+        pp.prepare_frame(Input::Cpu(&bytes_a), 10, None, 0.0, false)
+            .unwrap()
+    };
+    pp.sliced_show(false).unwrap();
+    let _classic_0 = picture(&ctx, &mut pp, extent);
+
+    let steps = pp.neural_steps();
+    let mid = (steps / 2).max(1);
+
+    // Frame 0 sliced -> adopted into hold_slot=0.
+    unsafe { pp.sliced_begin(Input::Cpu(&bytes_a)).unwrap() };
+    submit(&ctx, |cb| unsafe {
+        pp.sliced_record(cb, 0..mid, true).unwrap()
+    });
+    assert!(!pp.sliced_finish_first_slice());
+    submit(&ctx, |cb| unsafe {
+        pp.sliced_record(cb, mid..steps, false).unwrap()
+    });
+    unsafe {
+        pp.prepare_frame(Input::Cpu(&bytes_a), 10, None, 0.0, false)
+            .unwrap()
+    };
+    pp.sliced_show(true).unwrap();
+    let got_0 = picture_after(&ctx, &mut pp, extent, Some(10));
+    assert_eq!(got_0, run_hold_ref(&bytes_a, 10));
+
+    // Frame 1 duplicate of bytes_a -> slice 0 sets dup_reused=true, skipping second slice cleanly.
+    unsafe { pp.sliced_begin(Input::Cpu(&bytes_a)).unwrap() };
+    submit(&ctx, |cb| unsafe {
+        pp.sliced_record(cb, 0..mid, true).unwrap()
+    });
+    assert!(
+        pp.sliced_finish_first_slice(),
+        "identical frame in ping-pong sliced mode must detect duplicate"
+    );
+    unsafe {
+        pp.prepare_frame(Input::Cpu(&bytes_a), 11, None, 0.0, false)
+            .unwrap()
+    };
+    pp.sliced_show(true).unwrap();
+    let got_1 = picture_after(&ctx, &mut pp, extent, Some(11));
+    assert_eq!(got_1, run_hold_ref(&bytes_a, 11));
+
+    // Frame 2 mutated bytes_b -> slice 0 sees diff, completes remaining steps, swaps hold slot 0 -> 1.
+    unsafe { pp.sliced_begin(Input::Cpu(&bytes_b)).unwrap() };
+    submit(&ctx, |cb| unsafe {
+        pp.sliced_record(cb, 0..mid, true).unwrap()
+    });
+    assert!(
+        !pp.sliced_finish_first_slice(),
+        "modified pixel must not report duplicate"
+    );
+    submit(&ctx, |cb| unsafe {
+        pp.sliced_record(cb, mid..steps, false).unwrap()
+    });
+    unsafe {
+        pp.prepare_frame(Input::Cpu(&bytes_b), 12, None, 0.0, false)
+            .unwrap()
+    };
+    pp.sliced_show(true).unwrap();
+    let got_2 = picture_after(&ctx, &mut pp, extent, Some(12));
+    assert_eq!(got_2, run_hold_ref(&bytes_b, 12));
+
+    // Frame 3 back to bytes_a -> swaps hold slot 1 -> 0 cleanly.
+    unsafe { pp.sliced_begin(Input::Cpu(&bytes_a)).unwrap() };
+    submit(&ctx, |cb| unsafe {
+        pp.sliced_record(cb, 0..mid, true).unwrap()
+    });
+    assert!(!pp.sliced_finish_first_slice());
+    submit(&ctx, |cb| unsafe {
+        pp.sliced_record(cb, mid..steps, false).unwrap()
+    });
+    unsafe {
+        pp.prepare_frame(Input::Cpu(&bytes_a), 13, None, 0.0, false)
+            .unwrap()
+    };
+    pp.sliced_show(true).unwrap();
+    let got_3 = picture_after(&ctx, &mut pp, extent, Some(13));
+    assert_eq!(got_3, run_hold_ref(&bytes_a, 13));
+    assert_eq!(ctx.errors.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+#[ignore = "GPU proof; run only through placa.sh run"]
+fn record_encode_from_matches_copy_plus_record_encode_zero_ulp() {
+    let Some(ctx) =
+        guarded_device("neural::record_encode_from_matches_copy_plus_record_encode_zero_ulp")
+    else {
+        return;
+    };
+    let extent = [64, 48];
+    let mut s = settings(extent, 8, false);
+    s.dither = true;
+    let y_len = (extent[0] * extent[1]) as usize;
+    let uv_len = (extent[0].div_ceil(2) * extent[1].div_ceil(2)) as usize;
+    let bytes: Vec<u8> = (0..(y_len + 2 * uv_len))
+        .map(|k| ((k * 29) & 0xff) as u8)
+        .collect();
+    let mut p = Pipeline::new(
+        ctx.clone(),
+        Plan::new(s.clone(), bytes.len() as u64).unwrap(),
+        bytes.len() as u64,
+    )
+    .unwrap();
+    unsafe {
+        p.prepare_frame(Input::Cpu(&bytes), 5, None, 0.0, false)
+            .unwrap()
+    };
+    let saved = Image::new(ctx.clone(), p.linear().2, p.linear_format());
+    let copy_encode = Buffer::new(ctx.clone(), u64::from(extent[0] * extent[1]) * 4);
+    let direct_encode = Buffer::new(ctx.clone(), u64::from(extent[0] * extent[1]) * 4);
+
+    let read_enc = |cb: vk::CommandBuffer, img: vk::Image, dst: vk::Buffer| unsafe {
+        ctx.device.cmd_copy_image_to_buffer(
+            cb,
+            img,
+            vk::ImageLayout::GENERAL,
+            dst,
+            &[vk::BufferImageCopy::default()
+                .image_subresource(
+                    vk::ImageSubresourceLayers::default()
+                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .layer_count(1),
+                )
+                .image_extent(vk::Extent3D {
+                    width: extent[0],
+                    height: extent[1],
+                    depth: 1,
+                })],
+        );
+        ctx.device.cmd_pipeline_barrier2(
+            cb,
+            &vk::DependencyInfo::default().memory_barriers(&[vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+                .dst_access_mask(vk::AccessFlags2::HOST_READ)]),
+        );
+    };
+
+    // Pass 1: record_video -> copy linear to saved -> record_dither_id(77) -> record_encode.
+    submit(&ctx, |cb| unsafe {
+        p.record_video(cb).unwrap();
+        let (lin_img, _, _) = p.linear();
+        for (image, old, new, src_s, src_a, dst_s, dst_a) in [
+            (
+                lin_img,
+                vk::ImageLayout::GENERAL,
+                vk::ImageLayout::GENERAL,
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_WRITE,
+                vk::PipelineStageFlags2::TRANSFER,
+                vk::AccessFlags2::TRANSFER_READ,
+            ),
+            (
+                saved.handle,
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::GENERAL,
+                vk::PipelineStageFlags2::NONE,
+                vk::AccessFlags2::NONE,
+                vk::PipelineStageFlags2::TRANSFER,
+                vk::AccessFlags2::TRANSFER_WRITE,
+            ),
+        ] {
+            ctx.device.cmd_pipeline_barrier2(
+                cb,
+                &vk::DependencyInfo::default().image_memory_barriers(&[
+                    vk::ImageMemoryBarrier2::default()
+                        .image(image)
+                        .subresource_range(range())
+                        .old_layout(old)
+                        .new_layout(new)
+                        .src_stage_mask(src_s)
+                        .src_access_mask(src_a)
+                        .dst_stage_mask(dst_s)
+                        .dst_access_mask(dst_a),
+                ]),
+            );
+        }
+        let layers = vk::ImageSubresourceLayers::default()
+            .aspect_mask(vk::ImageAspectFlags::COLOR)
+            .layer_count(1);
+        ctx.device.cmd_copy_image(
+            cb,
+            lin_img,
+            vk::ImageLayout::GENERAL,
+            saved.handle,
+            vk::ImageLayout::GENERAL,
+            &[vk::ImageCopy::default()
+                .src_subresource(layers)
+                .dst_subresource(layers)
+                .extent(vk::Extent3D {
+                    width: extent[0],
+                    height: extent[1],
+                    depth: 1,
+                })],
+        );
+        ctx.device.cmd_pipeline_barrier2(
+            cb,
+            &vk::DependencyInfo::default().image_memory_barriers(&[
+                vk::ImageMemoryBarrier2::default()
+                    .image(saved.handle)
+                    .subresource_range(range())
+                    .old_layout(vk::ImageLayout::GENERAL)
+                    .new_layout(vk::ImageLayout::GENERAL)
+                    .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                    .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                    .dst_access_mask(vk::AccessFlags2::SHADER_READ),
+            ]),
+        );
+        p.record_dither_id(cb, 77).unwrap();
+        p.record_encode(cb).unwrap();
+        read_enc(cb, p.encoded().0, copy_encode.handle);
+    });
+
+    // Pass 2: record_dither_id(77) -> record_encode_from(saved.view).
+    submit(&ctx, |cb| unsafe {
+        p.record_dither_id(cb, 77).unwrap();
+        p.record_encode_from(cb, saved.view).unwrap();
+        read_enc(cb, p.encoded().0, direct_encode.handle);
+    });
+    assert_eq!(direct_encode.bytes(), copy_encode.bytes());
+    assert_eq!(ctx.errors.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+#[ignore = "GPU proof; run only through placa.sh run"]
+fn entry_barrier_preserves_encoded_and_retained_input_syncs_across_slots() {
+    let Some(ctx) = guarded_device(
+        "neural::entry_barrier_preserves_encoded_and_retained_input_syncs_across_slots",
+    ) else {
+        return;
+    };
+    let extent = [64, 48];
+    let s = settings(extent, 8, false);
+    let y_len = (extent[0] * extent[1]) as usize;
+    let uv_len = (extent[0].div_ceil(2) * extent[1].div_ceil(2)) as usize;
+    let bytes: Vec<u8> = (0..(y_len + 2 * uv_len))
+        .map(|k| ((k * 41) & 0xff) as u8)
+        .collect();
+    let mut p = Pipeline::new(
+        ctx.clone(),
+        Plan::new(s.clone(), bytes.len() as u64).unwrap(),
+        bytes.len() as u64,
+    )
+    .unwrap();
+    assert!(!p.shared_slot_buffers(true));
+
+    // Reference on single slot with id=2.
+    let want_2 = {
+        let mut r = Pipeline::new(
+            ctx.clone(),
+            Plan::new(s, bytes.len() as u64).unwrap(),
+            bytes.len() as u64,
+        )
+        .unwrap();
+        unsafe { r.prepare(Input::Cpu(&bytes), 2).unwrap() };
+        picture(&ctx, &mut r, extent)
+    };
+
+    // Slot 0 uploads CPU payload and encodes.
+    p.set_slot(0);
+    unsafe { p.prepare(Input::Cpu(&bytes), 1).unwrap() };
+    let enc_slot0 = picture(&ctx, &mut p, extent);
+
+    // Slot 1 uses Input::Retained (synced from retained_cpu) and calls record_video ONLY:
+    // encoded must stay untouched by entry_barrier.
+    p.set_slot(1);
+    unsafe { p.prepare(Input::Retained, 2).unwrap() };
+    let after_video_only = Buffer::new(ctx.clone(), u64::from(extent[0] * extent[1]) * 4);
+    submit(&ctx, |cb| unsafe {
+        p.record_video(cb).unwrap();
+        ctx.device.cmd_pipeline_barrier2(
+            cb,
+            &vk::DependencyInfo::default().image_memory_barriers(&[
+                vk::ImageMemoryBarrier2::default()
+                    .image(p.encoded().0)
+                    .subresource_range(range())
+                    .old_layout(vk::ImageLayout::GENERAL)
+                    .new_layout(vk::ImageLayout::GENERAL)
+                    .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                    .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                    .dst_access_mask(vk::AccessFlags2::TRANSFER_READ),
+            ]),
+        );
+        ctx.device.cmd_copy_image_to_buffer(
+            cb,
+            p.encoded().0,
+            vk::ImageLayout::GENERAL,
+            after_video_only.handle,
+            &[vk::BufferImageCopy::default()
+                .image_subresource(
+                    vk::ImageSubresourceLayers::default()
+                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .layer_count(1),
+                )
+                .image_extent(vk::Extent3D {
+                    width: extent[0],
+                    height: extent[1],
+                    depth: 1,
+                })],
+        );
+        ctx.device.cmd_pipeline_barrier2(
+            cb,
+            &vk::DependencyInfo::default().memory_barriers(&[vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+                .dst_access_mask(vk::AccessFlags2::HOST_READ)]),
+        );
+    });
+    assert_eq!(after_video_only.bytes(), enc_slot0);
+
+    // Encoding slot 1 produces bit-exact reference for retained slot 1 payload.
+    let enc_slot1 = Buffer::new(ctx.clone(), u64::from(extent[0] * extent[1]) * 4);
+    submit(&ctx, |cb| unsafe {
+        p.record_encode(cb).unwrap();
+        ctx.device.cmd_copy_image_to_buffer(
+            cb,
+            p.encoded().0,
+            vk::ImageLayout::GENERAL,
+            enc_slot1.handle,
+            &[vk::BufferImageCopy::default()
+                .image_subresource(
+                    vk::ImageSubresourceLayers::default()
+                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .layer_count(1),
+                )
+                .image_extent(vk::Extent3D {
+                    width: extent[0],
+                    height: extent[1],
+                    depth: 1,
+                })],
+        );
+        ctx.device.cmd_pipeline_barrier2(
+            cb,
+            &vk::DependencyInfo::default().memory_barriers(&[vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+                .dst_access_mask(vk::AccessFlags2::HOST_READ)]),
+        );
+    });
+    assert_eq!(enc_slot1.bytes(), want_2);
+    assert_eq!(ctx.errors.load(Ordering::SeqCst), 0);
+}

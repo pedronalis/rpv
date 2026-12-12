@@ -19,7 +19,7 @@ var<workgroup> dering_tile:array<f32,484>;
 var<workgroup> dering_grad:array<vec2<f32>,308>;
 var<workgroup> dering_cedge:array<u32,100>;
 var<private> tile_row_base:u32;
-struct Push {mode:u32,width:u32,height:u32,pad:u32}
+struct Push {mode:u32,width:u32,height:u32,pad:u32,dither_lo:u32,dither_hi:u32}
 var<immediate> dispatch:Push;
 var<private> parameter_base:u32;
 var<private> current:vec3<f32>;
@@ -1666,7 +1666,7 @@ fn main(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(local_invocation_i
   }
   case 4u:{
    result=output_rgb(at);
-   let levels=f32((1u<<params[15u])-1u);var noise=0.0;if params[14u]!=0u{noise=noise_lsb(noise_hash(at.x,at.y,params[11u],params[12u]));}
+   let levels=f32((1u<<params[15u])-1u);var noise=0.0;if params[14u]!=0u{noise=noise_lsb(noise_hash(at.x,at.y,dispatch.dither_lo,dispatch.dither_hi));}
    result=clamp(floor(clamp(result,vec3(0.0),vec3(1.0))*levels+noise+0.5),vec3(0.0),vec3(levels))/levels;
   }
   case 5u:{let overlay=vec3<f32>(bitcast<f32>(params[35u]),bitcast<f32>(params[36u]),bitcast<f32>(params[37u]));result=mix(textureLoad(rgb_input,vec2<i32>(at),0).rgb,overlay,bitcast<f32>(params[38u]));}

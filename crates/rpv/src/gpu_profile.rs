@@ -156,40 +156,39 @@ impl Profile {
                 self.synth_cost.reset();
             }
             let Some(output) = self.output.as_mut() else {
-                // The timer alone reads the points used for full, synth and final costs and never stalls.
-                let mut at = [[0u64; 1]; 4];
-                for (k, point) in [COST_FROM, SYNTH_FROM, FINAL_FROM, COST_TO]
-                    .into_iter()
-                    .enumerate()
+                // The timer alone reads COST_FROM..=COST_TO in one batched call and never stalls.
+                let mut ticks = [0u64; COST_TO + 1];
+                if unsafe {
+                    device.get_query_pool_results(
+                        self.pool,
+                        (slot * POINTS + COST_FROM) as u32,
+                        &mut ticks,
+                        vk::QueryResultFlags::TYPE_64,
+                    )
+                }
+                .is_err()
                 {
-                    if unsafe {
-                        device.get_query_pool_results(
-                            self.pool,
-                            (slot * POINTS + point) as u32,
-                            &mut at[k],
-                            vk::QueryResultFlags::TYPE_64,
-                        )
-                    }
-                    .is_err()
-                    {
-                        return Ok(());
-                    }
+                    return Ok(());
                 }
                 if costed {
                     let mask = u64::MAX >> (64 - self.bits);
                     if fresh {
-                        let ticks = at[3][0].wrapping_sub(at[0][0]) & mask;
-                        let ns = (ticks as f64 * self.period as f64).round() as u64;
+                        let d = ticks[COST_TO - COST_FROM].wrapping_sub(ticks[0]) & mask;
+                        let ns = (d as f64 * self.period as f64).round() as u64;
                         self.cost.sample(now, ns);
                     }
                     if encoded {
-                        let ticks = at[3][0].wrapping_sub(at[2][0]) & mask;
-                        let ns = (ticks as f64 * self.period as f64).round() as u64;
+                        let d = ticks[COST_TO - COST_FROM]
+                            .wrapping_sub(ticks[FINAL_FROM - COST_FROM])
+                            & mask;
+                        let ns = (d as f64 * self.period as f64).round() as u64;
                         self.final_cost.sample(now, ns);
                     }
                     if synthed {
-                        let ticks = at[3][0].wrapping_sub(at[1][0]) & mask;
-                        let ns = (ticks as f64 * self.period as f64).round() as u64;
+                        let d = ticks[COST_TO - COST_FROM]
+                            .wrapping_sub(ticks[SYNTH_FROM - COST_FROM])
+                            & mask;
+                        let ns = (d as f64 * self.period as f64).round() as u64;
                         self.synth_cost.sample(now, ns);
                     }
                 }

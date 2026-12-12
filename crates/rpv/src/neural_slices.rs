@@ -638,10 +638,18 @@ impl Scheduler {
     }
     /// Call at the start of a refresh, after the previous command buffers completed.
     pub fn completed(&mut self) {
+        self.completed_with(false);
+    }
+    /// Completes the in-flight slice, optionally skipping all remaining slices when slice 0's
+    /// GPU comparison confirmed the next frame is bit-identical to the held frame.
+    pub fn completed_with(&mut self, skip_rest: bool) {
         if let Some(run) = &mut self.run
             && run.flying
         {
             run.flying = false;
+            if skip_rest && run.next > 0 {
+                run.next = self.slices.len();
+            }
             if run.next == self.slices.len() {
                 self.ready = Some(run.id);
                 self.run = None;
@@ -4164,6 +4172,15 @@ mod paired_tests {
         assert!(!rs.has_step());
         rs.completed();
         assert_eq!(rs.finished_ids(), [None, Some(11)]);
+
+        // Skipping remaining slices immediately finishes after slice 0 completes.
+        let mut rs_dup = Scheduler::new(vec![0..4, 4..8]);
+        rs_dup.show(10, false, 0, 6_060_606, Some(12));
+        rs_dup.begin(12, 200);
+        assert!(rs_dup.step().is_some());
+        rs_dup.completed_with(true);
+        assert!(!rs_dup.has_step());
+        assert_eq!(rs_dup.finished_ids(), [None, Some(12)]);
 
         let mut ps = PairedScheduler::with_budget(100.0, 100.0);
         ps.frame(10, [Some(11), Some(12)], false, false);

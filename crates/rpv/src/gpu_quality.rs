@@ -772,20 +772,32 @@ fn build_plan(r: Request, stop: &std::sync::atomic::AtomicBool) -> Done {
             .load()
             .map_err(|e| format!("network off at {w}x{h}, {e}"))?;
         let mut plan = if r.net == Net::Restore1xAnime {
-            rpv_nn::Plan::new_luma_only(
+            rpv_nn::Plan::new_with_bank_options_public(
                 owner.clone(),
                 &parsed,
                 r.extent,
                 rpv_nn::Precision::Int8,
                 nn_budget,
+                Arc::new(
+                    rpv_nn::PipelineBank::new(owner.clone())
+                        .map_err(|e| format!("network off at {w}x{h}, {e}"))?,
+                ),
+                true,
+                true,
             )
         } else {
-            rpv_nn::Plan::new(
+            rpv_nn::Plan::new_with_bank_options_public(
                 owner.clone(),
                 &parsed,
                 r.extent,
                 rpv_nn::Precision::Int8,
                 nn_budget,
+                Arc::new(
+                    rpv_nn::PipelineBank::new(owner.clone())
+                        .map_err(|e| format!("network off at {w}x{h}, {e}"))?,
+                ),
+                false,
+                true,
             )
         }
         .map_err(|e| format!("network off at {w}x{h}, {e}"))?;
@@ -883,6 +895,21 @@ impl NeuralNet for SharedPlan {
     fn output(&self) -> (vk::Buffer, u64) {
         self.0.borrow().output()
     }
+    fn output_pair(&self) -> Option<[(vk::Buffer, u64); 2]> {
+        self.0.borrow().output_pair()
+    }
+    fn output_slot(&self) -> usize {
+        self.0.borrow().output_slot()
+    }
+    fn set_output_slot(&mut self, slot: usize) {
+        self.0.borrow_mut().set_output_slot(slot);
+    }
+    fn preserves_input(&self) -> bool {
+        self.0.borrow().preserves_input()
+    }
+    fn enable_dup_gate(&mut self, flag_buf: vk::Buffer, flag_word: u32) -> ImageResult<()> {
+        NeuralNet::enable_dup_gate(&mut *self.0.borrow_mut(), flag_buf, flag_word)
+    }
     fn output_size(&self) -> [u32; 3] {
         self.0.borrow().output_size()
     }
@@ -898,6 +925,13 @@ impl NeuralNet for SharedPlan {
         steps: std::ops::Range<usize>,
     ) -> ImageResult<()> {
         unsafe { NeuralNet::record(&mut *self.0.borrow_mut(), cb, steps) }
+    }
+    unsafe fn record_if_nonzero(
+        &mut self,
+        cb: vk::CommandBuffer,
+        steps: std::ops::Range<usize>,
+    ) -> ImageResult<bool> {
+        unsafe { NeuralNet::record_if_nonzero(&mut *self.0.borrow_mut(), cb, steps) }
     }
 }
 struct SavedCanvas {
@@ -995,6 +1029,7 @@ pub(super) struct Quality {
     cache: Cache,
     retained: Option<rpv_vkvideo::GpuFrame>,
     last_source_ns: Option<i64>,
+    dual_slot_frame: Option<usize>,
 }
 impl Quality {
     #[allow(clippy::too_many_arguments)]
@@ -1055,6 +1090,7 @@ impl Quality {
             cache: Cache::default(),
             retained: None,
             last_source_ns: None,
+            dual_slot_frame: None,
         })
     }
     fn kept(&self) -> [Option<Kept>; 2] {
@@ -1893,8 +1929,9 @@ impl Gpu {
         match owner {
             SliceOwner::Restore => {
                 if let Some(q) = self.quality.as_mut() {
+                    let dup = q.pipeline.sliced_finish_first_slice();
                     if let Some(s) = q.slicer.as_mut() {
-                        s.completed();
+                        s.completed_with(dup);
                     }
                     if std::mem::take(&mut q.lease_armed) {
                         q.lease = None;
@@ -4222,6 +4259,9 @@ impl Gpu {
         if let Some(q) = self.quality.as_mut() {
             q.synth_hold[f] = None;
             q.in_flight_gpu[f].clear();
+            if q.dual_slot_frame == Some(f) {
+                q.dual_slot_frame = None;
+            }
             q.pipeline.set_slot(f);
         }
         // A seek or an open: "rife2x" starts over (the classic path does the same).
@@ -4290,10 +4330,7 @@ impl Gpu {
                     let q = self.quality.as_mut().unwrap();
                     q.last_synth_id = None;
                     q.show_saved(slot_idx);
-                    // Restoring the next picture discards the encoded image too.
-                    store.is_some()
-                        || q.saved_overlay != Some(overlay_token)
-                        || q.encoded_id != Some(base_key.picture)
+                    q.saved_overlay != Some(overlay_token) || q.encoded_id != Some(base_key.picture)
                 };
                 self.quality_neural.new_picture = store.is_some();
                 self.neural_pump(&base_key);
@@ -4350,28 +4387,39 @@ impl Gpu {
                             p.mark(&self.device, cb, f, 2);
                         }
                         if need_encode {
-                            let q = self.quality.as_mut().unwrap();
-                            let saved_img = q.saved[slot_idx].canvas.as_ref().unwrap().image;
-                            let (linear, view, canvas) = q.pipeline.linear();
-                            self.record_copy_canvas(
-                                cb,
-                                saved_img,
-                                vk::ImageLayout::GENERAL,
-                                linear,
-                                vk::ImageLayout::UNDEFINED,
-                                canvas,
-                            );
-                            if let Some(p) = &self.profile {
-                                p.mark(&self.device, cb, f, 3);
-                                p.mark(&self.device, cb, f, 4);
+                            if overlay.is_none() && self.subtitle_frame.images.is_empty() {
+                                if let Some(p) = &self.profile {
+                                    p.mark(&self.device, cb, f, 3);
+                                    p.mark(&self.device, cb, f, 4);
+                                }
+                                let q = self.quality.as_mut().unwrap();
+                                let saved_view = q.saved[slot_idx].canvas.as_ref().unwrap().view;
+                                q.pipeline.record_dither_id(cb, base_key.picture)?;
+                                q.pipeline.record_encode_from(cb, saved_view)?;
+                            } else {
+                                let q = self.quality.as_mut().unwrap();
+                                let saved_img = q.saved[slot_idx].canvas.as_ref().unwrap().image;
+                                let (linear, view, canvas) = q.pipeline.linear();
+                                self.record_copy_canvas(
+                                    cb,
+                                    saved_img,
+                                    vk::ImageLayout::GENERAL,
+                                    linear,
+                                    vk::ImageLayout::UNDEFINED,
+                                    canvas,
+                                );
+                                if let Some(p) = &self.profile {
+                                    p.mark(&self.device, cb, f, 3);
+                                    p.mark(&self.device, cb, f, 4);
+                                }
+                                self.quality
+                                    .as_mut()
+                                    .unwrap()
+                                    .pipeline
+                                    .record_dither_id(cb, base_key.picture)?;
+                                self.draw_osd(cb, linear, view, overlay.is_some())?;
+                                self.quality.as_ref().unwrap().pipeline.record_encode(cb)?;
                             }
-                            self.quality
-                                .as_mut()
-                                .unwrap()
-                                .pipeline
-                                .record_dither_id(cb, base_key.picture)?;
-                            self.draw_osd(cb, linear, view, overlay.is_some())?;
-                            self.quality.as_ref().unwrap().pipeline.record_encode(cb)?;
                         } else if let Some(p) = &self.profile {
                             p.mark(&self.device, cb, f, 3);
                             p.mark(&self.device, cb, f, 4);
@@ -4766,51 +4814,91 @@ impl Gpu {
             );
         }
         // Avoid evicting the other hit endpoint or re-restoring when already in saved.
+        let mut dual_cold = false;
+        let f = self.frame;
         if slot_a.is_none() && slot_b.is_none() && need_b {
-            // Cold start: restore endpoint A synchronously so B can prepare cleanly in the main cb.
-            let (key_a, _, _) = match self.prepare_quality_key(
-                &ep_a_frame,
-                0,
-                allow_gentle_cleanup,
-                source_ns,
-                reset_peak,
-            ) {
-                Ok(v) => v,
-                Err(e) => return self.quality_fallback(e, frame, overlay),
-            };
-            let allow_a = self
-                .quality
-                .as_ref()
-                .and_then(|q| q.slicer.as_ref())
-                .is_none_or(|s| s.tracks(ep_a_pref.identity()) || !s.tracks(ep_b_pref.identity()));
-            if let Err(e) = self.restore_saved_sync(
-                &ep_a_frame,
-                raw_a,
-                &key_a,
-                0,
-                source_ns,
-                reset_peak,
-                allow_a,
-            ) {
-                return self.quality_fallback(e, frame, overlay);
+            let dual_cpu =
+                matches!(ep_a_frame, Frame::Cpu(_)) || matches!(ep_b_frame, Frame::Cpu(_));
+            let can_dual = self.quality.as_ref().is_some_and(|q| {
+                q.slicer.is_none()
+                    && !q.pipeline.shared_dual_slot(dual_cpu)
+                    && !base_a.requires_pipeline(q.pipeline.settings())
+                    && !base_b.requires_pipeline(q.pipeline.settings())
+            });
+            if can_dual {
+                if let Some(other) = self
+                    .quality
+                    .as_ref()
+                    .unwrap()
+                    .dual_slot_frame
+                    .filter(|&o| o != f)
+                    && let Err(e) = self.wait_slot_fence(other)
+                {
+                    return self.quality_fallback(rpv_image_vk::Error::Vulkan(e), frame, overlay);
+                }
+                if let Some(q) = self.quality.as_mut() {
+                    q.dual_slot_frame = None;
+                }
+                if !self.ensure_saved_slot(0, base_a.settings.canvas)
+                    || !self.ensure_saved_slot(1, base_a.settings.canvas)
+                {
+                    return self.draw_quality(frame, None, overlay, allow_gentle_cleanup, hold);
+                }
+                dual_cold = true;
+                slot_a = Some(0);
+                slot_b = Some(1);
+            } else {
+                // Cold start fallback when tight VRAM aliases slot 2 or slicer is active.
+                let (key_a, _, _) = match self.prepare_quality_key(
+                    &ep_a_frame,
+                    0,
+                    allow_gentle_cleanup,
+                    source_ns,
+                    reset_peak,
+                ) {
+                    Ok(v) => v,
+                    Err(e) => return self.quality_fallback(e, frame, overlay),
+                };
+                let allow_a = self
+                    .quality
+                    .as_ref()
+                    .and_then(|q| q.slicer.as_ref())
+                    .is_none_or(|s| {
+                        s.tracks(ep_a_pref.identity()) || !s.tracks(ep_b_pref.identity())
+                    });
+                if let Err(e) = self.restore_saved_sync(
+                    &ep_a_frame,
+                    raw_a,
+                    &key_a,
+                    0,
+                    source_ns,
+                    reset_peak,
+                    allow_a,
+                ) {
+                    return self.quality_fallback(e, frame, overlay);
+                }
+                slot_a = Some(0);
             }
-            slot_a = Some(0);
         }
         // After ensuring at most one missing endpoint needs recording in this command buffer:
-        let miss_endpoint = match (slot_a, slot_b) {
-            (None, Some(sb)) => Some((ep_a_pref.clone(), raw_a, 1 - sb)),
-            (None, None) => {
-                let kept = self.quality.as_ref().unwrap().kept();
-                Some((
-                    ep_a_pref.clone(),
-                    raw_a,
-                    neural_slices::slot_for(kept, raw_a),
-                ))
+        let miss_endpoint = if dual_cold {
+            None
+        } else {
+            match (slot_a, slot_b) {
+                (None, Some(sb)) => Some((ep_a_pref.clone(), raw_a, 1 - sb)),
+                (None, None) => {
+                    let kept = self.quality.as_ref().unwrap().kept();
+                    Some((
+                        ep_a_pref.clone(),
+                        raw_a,
+                        neural_slices::slot_for(kept, raw_a),
+                    ))
+                }
+                (Some(sa), None) if need_b || stores => Some((ep_b_pref.clone(), raw_b, 1 - sa)),
+                _ => None,
             }
-            (Some(sa), None) if need_b || stores => Some((ep_b_pref.clone(), raw_b, 1 - sa)),
-            _ => None,
         };
-        let fresh = miss_endpoint.is_some();
+        let fresh = dual_cold || miss_endpoint.is_some();
         // A restoration discards the encoded image too.
         let reused_synth = !fresh
             && self
@@ -4902,6 +4990,7 @@ impl Gpu {
             (synth.alpha, synth.shift)
         };
         let mut synth_hold = None;
+        let mut dual_restored: Option<(Restore, Restore)> = None;
         let submit_res: Res<()> = (|| {
             unsafe {
                 self.device
@@ -4927,7 +5016,45 @@ impl Gpu {
                 if let Some(p) = &self.profile {
                     p.mark(&self.device, cb, f, 1);
                 }
-                if let Some(r) = &prepared_miss {
+                if dual_cold {
+                    self.quality.as_mut().unwrap().pipeline.set_slot(2);
+                    let (key_a, _, _) = self
+                        .prepare_quality_key(
+                            &ep_a_frame,
+                            0,
+                            allow_gentle_cleanup,
+                            source_ns,
+                            reset_peak,
+                        )
+                        .map_err(|e| format!("dual endpoint A key: {e}"))?;
+                    let (adopt_a, up_a, wait_a) = self
+                        .prepare_restore_endpoint(
+                            &ep_a_frame,
+                            &key_a,
+                            false,
+                            source_ns,
+                            reset_peak,
+                            true,
+                        )
+                        .map_err(|e| format!("dual endpoint A prepare: {e}"))?;
+                    self.uploaded_bytes += up_a;
+                    self.quality.as_mut().unwrap().saved[0].invalidate();
+                    let r_a = Restore {
+                        slot: 0,
+                        key: key_a,
+                        raw: raw_a,
+                        adopt: adopt_a,
+                        wait: wait_a,
+                    };
+                    self.record_restore(cb, &r_a)?;
+                    self.quality.as_mut().unwrap().pipeline.set_slot(f);
+                    let r_b = self
+                        .prepare_store(&ep_b_frame, raw_b, 1, source_ns, allow_gentle_cleanup)
+                        .map_err(|e| format!("dual endpoint B prepare: {e}"))?
+                        .ok_or_else(|| "dual endpoint B unavailable".to_string())?;
+                    self.record_restore(cb, &r_b)?;
+                    dual_restored = Some((r_a, r_b));
+                } else if let Some(r) = &prepared_miss {
                     self.record_restore(cb, r)?;
                 }
                 if let Some(p) = &self.profile {
@@ -5004,6 +5131,14 @@ impl Gpu {
                         );
                     }
                 };
+                if let Some((r_a, r_b)) = &dual_restored {
+                    if let Some(g) = &r_a.wait {
+                        push_ready(g.ready.0, g.ready.1);
+                    }
+                    if let Some(g) = &r_b.wait {
+                        push_ready(g.ready.0, g.ready.1);
+                    }
+                }
                 if let Some(g) = prepared_miss.as_ref().and_then(|r| r.wait.as_ref()) {
                     push_ready(g.ready.0, g.ready.1);
                 }
@@ -5040,6 +5175,11 @@ impl Gpu {
         }
         self.overlay_dirty = false;
         self.commit_subtitle_uploads();
+        if let Some((r_a, r_b)) = dual_restored {
+            self.commit_restore(f, r_a, source_ns);
+            self.commit_restore(f, r_b, source_ns);
+            self.quality.as_mut().unwrap().dual_slot_frame = Some(f);
+        }
         if let Some(r) = prepared_miss {
             self.commit_restore(f, r, source_ns);
         }
@@ -5091,19 +5231,39 @@ impl Gpu {
                 y: self.sc.extent.height as i32,
                 z: 1,
             };
-            self.device.cmd_blit_image(
-                cb,
-                self.quality.as_ref().unwrap().pipeline.encoded().0,
-                vk::ImageLayout::GENERAL,
-                image,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                &[vk::ImageBlit::default()
-                    .src_subresource(layers)
-                    .dst_subresource(layers)
-                    .src_offsets([vk::Offset3D::default(), end])
-                    .dst_offsets([vk::Offset3D::default(), end])],
-                vk::Filter::NEAREST,
-            );
+            let (enc_img, enc_fmt, enc_ext) = self.quality.as_ref().unwrap().pipeline.encoded();
+            if enc_fmt == self.sc.format && enc_ext == [self.sc.extent.width, self.sc.extent.height]
+            {
+                self.device.cmd_copy_image(
+                    cb,
+                    enc_img,
+                    vk::ImageLayout::GENERAL,
+                    image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &[vk::ImageCopy::default()
+                        .src_subresource(layers)
+                        .dst_subresource(layers)
+                        .extent(vk::Extent3D {
+                            width: self.sc.extent.width,
+                            height: self.sc.extent.height,
+                            depth: 1,
+                        })],
+                );
+            } else {
+                self.device.cmd_blit_image(
+                    cb,
+                    enc_img,
+                    vk::ImageLayout::GENERAL,
+                    image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &[vk::ImageBlit::default()
+                        .src_subresource(layers)
+                        .dst_subresource(layers)
+                        .src_offsets([vk::Offset3D::default(), end])
+                        .dst_offsets([vk::Offset3D::default(), end])],
+                    vk::Filter::NEAREST,
+                );
+            }
             if overlay_some && self.interface_after_encode() {
                 self.draw_interface(cb, image, self.sc.views[index as usize])?;
             }

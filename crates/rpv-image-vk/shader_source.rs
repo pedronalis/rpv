@@ -228,13 +228,13 @@ pub fn with_neural(production: &str) -> String {
             .replace(
                 preload,
                 &format!(
-                    "{preload}\n if dispatch.mode==15u {{neural_pre_preload(gid.xy,local);}}\n if dispatch.mode==16u {{neural_post_preload(gid.xy,local);}}"
+                    "{preload}\n if dispatch.mode==15u {{neural_pre(gid.xy,local);return;}}\n if dispatch.mode==16u {{neural_post_preload(gid.xy,local);}}"
                 ),
             )
             .replace(
                 entry,
                 &format!(
-                    "if dispatch.mode==15u {{neural_pre(at);return;}}\n if dispatch.mode==16u {{neural_post(at);return;}}\n {entry}"
+                    "if dispatch.mode==16u {{neural_post(at);return;}}\n {entry}"
                 ),
             ),
         include_str!("src/neural.wgsl"),
@@ -1348,7 +1348,7 @@ mod tests {
             assert!(!frozen.contains("neural_") && !frozen.contains("nn_in"));
         }
         for (mode, entry, expected_wg) in [
-            (15, "neural_pre(at)", [16, 16, 1]),
+            (15, "neural_pre(gid.xy,local)", [16, 16, 1]),
             (16, "neural_post(at)", [8, 8, 1]),
         ] {
             let frozen = if mode == 15 {
@@ -1586,9 +1586,10 @@ mod tests {
                 built,
                 "actual build artifact {i} has an illegal workgroup layout"
             );
-            // The whole modules keep both storage arrays; a stage module keeps those it reads.
+            // Whole modules keep both legacy runtime arrays (plus nn_in when present); a stage
+            // module keeps only the runtime arrays it reads (up to 3: u32, atomic<u32>, vec4<f32>).
             assert!(
-                strides(&built).len() == 2 || i >= 4 && strides(&built).len() < 2,
+                strides(&built).len() == 2 || i >= 4 && strides(&built).len() <= 3,
                 "actual build artifact {i} has an illegal workgroup layout"
             );
         }

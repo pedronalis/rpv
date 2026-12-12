@@ -61,7 +61,7 @@ fn neural_convert_encode(at:vec2<u32>) {
   parameter_base=256u;
   out=clamp(color_encode_rgb_precomputed(clamped,bitcast<f32>(params[313u]),bitcast<f32>(params[314u])),vec3(0.0),vec3(1.0));
  }
- let levels=f32((1u<<params[15u])-1u);var noise=0.0;if params[14u]!=0u{noise=noise_lsb(noise_hash(at.x,at.y,params[11u],params[12u]));}
+ let levels=f32((1u<<params[15u])-1u);var noise=0.0;if params[14u]!=0u{noise=noise_lsb(noise_hash(at.x,at.y,dispatch.dither_lo,dispatch.dither_hi));}
  out=clamp(floor(out*levels+noise+0.5),vec3(0.0),vec3(levels))/levels;
  textureStore(destination,vec2<i32>(at),vec4<f32>(out,1.0));
 }
