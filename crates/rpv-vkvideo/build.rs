@@ -171,6 +171,8 @@ fn main() {
             "synth_luma",
             "synth_chroma",
             "synth_canvas_cam",
+            "synth_canvas_cam_f16",
+            "blend_mean_max_luma",
         ],
     );
     let files = ["src/grain-gaussian.wgsl", "src/grain.wgsl"];

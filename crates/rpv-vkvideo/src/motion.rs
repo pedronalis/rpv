@@ -228,7 +228,7 @@ struct MotionPipelines {
     pipeline_layout: vk::PipelineLayout,
     linear_sampler: vk::Sampler,
     /// Fixed pipelines built at initialisation.
-    pipelines: [vk::Pipeline; 33],
+    pipelines: [vk::Pipeline; 34],
     descriptors: vk::DescriptorPool,
 }
 impl Drop for MotionPipelines {
@@ -1145,7 +1145,7 @@ impl Motion {
             layout: vk::DescriptorSetLayout::null(),
             pipeline_layout: vk::PipelineLayout::null(),
             linear_sampler,
-            pipelines: [vk::Pipeline::null(); 33],
+            pipelines: [vk::Pipeline::null(); 34],
             descriptors: vk::DescriptorPool::null(),
         };
         let kinds = [
@@ -1384,9 +1384,12 @@ impl Motion {
                         false,
                     ),
                     (
-                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-synth_canvas_cam.spv"))
-                            .as_slice(),
-                        c"synth_canvas_cam",
+                        include_bytes!(concat!(
+                            env!("OUT_DIR"),
+                            "/motion-synth_canvas_cam_f16.spv"
+                        ))
+                        .as_slice(),
+                        c"synth_canvas_cam_f16",
                         true,
                     ),
                     (
@@ -1416,6 +1419,12 @@ impl Motion {
                         include_bytes!(concat!(env!("OUT_DIR"), "/motion-classify_gate.spv"))
                             .as_slice(),
                         c"classify_gate",
+                        false,
+                    ),
+                    (
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-blend_mean_max_luma.spv"))
+                            .as_slice(),
+                        c"blend_mean_max_luma",
                         false,
                     ),
                 ])
@@ -3617,7 +3626,6 @@ impl Motion {
             }
             if (self.width * p.bytes).is_multiple_of(4) && self.width.div_ceil(2) * 2 == self.width
             {
-                let w_words = (self.width * p.bytes) / 4;
                 d.cmd_bind_pipeline(
                     cmd,
                     vk::PipelineBindPoint::COMPUTE,
@@ -3643,16 +3651,15 @@ impl Motion {
                     bp.mark(cmd, 28);
                     bp.mask |= BENCH_SYNTH_MASK;
                 }
-                d.cmd_dispatch(cmd, w_words.div_ceil(8), self.height.div_ceil(8), 1);
+                d.cmd_dispatch(cmd, self.width.div_ceil(32), self.height.div_ceil(16), 1);
                 let cw = self.width / 2;
                 let ch = self.height.div_ceil(2);
-                let c_words = (cw * 2 * p.bytes) / 4;
                 d.cmd_bind_pipeline(
                     cmd,
                     vk::PipelineBindPoint::COMPUTE,
                     self.resources.pipelines[25],
                 );
-                d.cmd_dispatch(cmd, c_words.div_ceil(8), ch.div_ceil(8), 1);
+                d.cmd_dispatch(cmd, cw.div_ceil(16), ch.div_ceil(16), 1);
             } else {
                 d.cmd_bind_pipeline(
                     cmd,
@@ -3951,7 +3958,7 @@ impl Motion {
             } else {
                 (
                     self.resources.pipelines[if target.dst_fp16 { 27 } else { 26 }],
-                    16u32,
+                    if target.dst_fp16 { 32u32 } else { 16u32 },
                 )
             };
             d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe);
@@ -4124,7 +4131,7 @@ impl Motion {
                 0,
                 p.bytes(),
             );
-            // Align + fused 3x3 mean & horizontal maximum (packed f16); then 2D luma & chroma mix.
+            // Align + fused 3x3 mean & 9x9 max + 2D luma mix with 1/4-res `sb` + chroma mix.
             d.cmd_bind_pipeline(
                 cmd,
                 vk::PipelineBindPoint::COMPUTE,
@@ -4135,38 +4142,41 @@ impl Motion {
             if let Some(bp) = self.bench_probe.as_ref() {
                 bp.mark(cmd, 23);
             }
-            d.cmd_bind_pipeline(
-                cmd,
-                vk::PipelineBindPoint::COMPUTE,
-                self.resources.pipelines[5],
-            );
-            d.cmd_dispatch(cmd, self.width.div_ceil(16), self.height.div_ceil(16), 1);
-            compute_barrier(&d, cmd);
-            if let Some(bp) = self.bench_probe.as_ref() {
-                bp.mark(cmd, 24);
-                bp.mark(cmd, 25);
-            }
-            let per_word = 4 / p.bytes;
             if (self.width * p.bytes).is_multiple_of(4) && self.width.div_ceil(2) * 2 == self.width
             {
-                let w_words = (self.width * p.bytes) / 4;
+                if let Some(bp) = self.bench_probe.as_ref() {
+                    bp.mark(cmd, 24);
+                }
                 d.cmd_bind_pipeline(
                     cmd,
                     vk::PipelineBindPoint::COMPUTE,
-                    self.resources.pipelines[6],
+                    self.resources.pipelines[33],
                 );
-                d.cmd_dispatch(cmd, w_words.div_ceil(8), self.height.div_ceil(8), 1);
+                d.cmd_dispatch(cmd, self.width.div_ceil(32), self.height.div_ceil(16), 1);
+                compute_barrier(&d, cmd);
+                if let Some(bp) = self.bench_probe.as_ref() {
+                    bp.mark(cmd, 25);
+                }
                 let cw = self.width / 2;
                 let ch = self.height.div_ceil(2);
-                let c_words = (cw * 2 * p.bytes) / 4;
                 d.cmd_bind_pipeline(
                     cmd,
                     vk::PipelineBindPoint::COMPUTE,
                     self.resources.pipelines[7],
                 );
-                d.cmd_dispatch(cmd, c_words.div_ceil(8), ch.div_ceil(8), 1);
-                let _ = per_word;
+                d.cmd_dispatch(cmd, cw.div_ceil(16), ch.div_ceil(16), 1);
             } else {
+                d.cmd_bind_pipeline(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.resources.pipelines[5],
+                );
+                d.cmd_dispatch(cmd, self.width.div_ceil(16), self.height.div_ceil(16), 1);
+                compute_barrier(&d, cmd);
+                if let Some(bp) = self.bench_probe.as_ref() {
+                    bp.mark(cmd, 24);
+                    bp.mark(cmd, 25);
+                }
                 d.cmd_bind_pipeline(
                     cmd,
                     vk::PipelineBindPoint::COMPUTE,

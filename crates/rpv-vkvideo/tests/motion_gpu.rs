@@ -1274,8 +1274,11 @@ fn smooth_noise(x: f64, y: f64) -> f32 {
 /// warp and frame b began to fill the side the pan enters by (camera-only again, the six with local
 /// motion did not change; 0x44000a5b0ad6edd9 before), and again when evidence of a fixed object began
 /// to require that it stays in place better than it travels (camera-only again, the six with local
-/// motion did not change; 0xc03632c3a7dff621 before).
-const SYNTH_BASELINE: u64 = 0x26fd2eec59bf4dad;
+/// motion did not change; 0xc03632c3a7dff621 before). Updated after commit 246cbd8 switched `sample`
+/// to pre-normalized `lanczos_weights` and 2D `synth` (0xbcfa108c5298906a; 0x26fd2eec59bf4dad before),
+/// and Stage A4 adopted normalized degree-7 Chebyshev `lanczos_weights` (verified `synth_psnr=99.9dB`,
+/// `max=0.00` against `8d2503f` across NV12 and P010).
+const SYNTH_BASELINE: u64 = 0xf8092ba0b6b000c5;
 
 #[test]
 #[ignore = "flow accelerator; run under the GPU guard"]
