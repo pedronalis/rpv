@@ -89,9 +89,10 @@ fn is_conv(pipeline: usize) -> bool {
 /// Owns one descriptor set layout, one pipeline layout, and every compiled pipeline keyed by
 /// shader identity so repeated base/variant shaders compile at most once.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum PipelineId {
+pub(crate) enum PipelineId {
     Base(usize),
     Variant(Key, u32, bool),
+    Fused2(u32, u32, bool, bool),
 }
 
 pub(crate) struct PipelineBank {
@@ -150,6 +151,11 @@ impl PipelineBank {
             PipelineId::Variant(k, k_tile, prelu_neg1) if k_tile > 0 => {
                 (coop_spv::emit_conv(k, k_tile, prelu_neg1), need_sg32, true)
             }
+            PipelineId::Fused2(ch, k_tile, neg1_a, neg1_b) => (
+                coop_spv::emit_conv2_fused(ch, k_tile, neg1_a, neg1_b),
+                need_sg32,
+                true,
+            ),
             PipelineId::Variant(k, _, _) => {
                 let bytes = VARIANTS
                     .iter()
@@ -329,7 +335,7 @@ pub(crate) struct PreparedPlan {
     pub(crate) layout: crate::plan::Layout,
     pub(crate) blob: Vec<u32>,
     steps: Vec<Vec<Dispatch>>,
-    pub(crate) used: Vec<(Key, bool)>,
+    pub(crate) used: Vec<PipelineId>,
     pub(crate) weights: usize,
     pub(crate) input_shape: [u32; 3],
     pub(crate) output_size: [u32; 3],
@@ -337,6 +343,7 @@ pub(crate) struct PreparedPlan {
     pub(crate) input_packed: bool,
     pub(crate) luma_only: bool,
     pub(crate) output_idx: usize,
+    #[allow(dead_code)]
     pub(crate) coop_k_tile: u32,
 }
 
@@ -627,7 +634,7 @@ fn build_steps(
     forms: &Forms,
     coop_k_tile: &[u32],
     prelu_neg1: &[bool],
-    used: &[(Key, bool)],
+    used: &[PipelineId],
     weights: usize,
 ) -> Vec<Vec<Dispatch>> {
     let mut steps = Vec::new();
@@ -650,14 +657,6 @@ fn build_steps(
         let buf = |v: usize| layout.buffer_of[v];
         if forms.variant[i] {
             let e = forms.result[i];
-            let key = forms.key(model, i);
-            let pipeline = SHADERS.len()
-                + used
-                    .iter()
-                    .position(|&(k, neg1)| k == key && neg1 == prelu_neg1[i])
-                    .unwrap();
-            let src = if key.fin { buf(a) } else { layout.packed_of[a] };
-            let tail = forms.tail[i];
             // A PReLU constant: word offset and stride (0 for a scalar).
             let constant = |m: usize| {
                 let Operand::Const(c) = model.nodes[m].inputs[1] else {
@@ -665,6 +664,58 @@ fn build_steps(
                 };
                 [offsets[m][0], u32::from(model.consts[c].shape != [1])]
             };
+            if let Some((j, s1_out)) = forms.fused_pair[i] {
+                let Op::Conv2d { cout: ch, .. } = model.nodes[i].op else {
+                    unreachable!()
+                };
+                let pid = PipelineId::Fused2(ch, coop_k_tile[i], prelu_neg1[i], prelu_neg1[j]);
+                let pipeline = SHADERS.len() + used.iter().position(|&id| id == pid).unwrap();
+                let src = layout.packed_of[a];
+                let c1 = forms.tail[i].consts.map(constant);
+                let c2 = forms.tail[j].consts.map(constant);
+                let words = [
+                    iw,
+                    ih,
+                    offsets[i][0],
+                    offsets[i][2],
+                    offsets[i][1],
+                    s1_out.to_bits(),
+                    c1[0][0],
+                    c1[0][1],
+                    c1[1][0],
+                    c1[1][1],
+                    ow,
+                    oh,
+                    offsets[j][0],
+                    offsets[j][2],
+                    offsets[j][1],
+                    forms.packed[e].unwrap().to_bits(),
+                    c2[0][0],
+                    c2[0][1],
+                    c2[1][0],
+                    c2[1][1],
+                ];
+                let mut push = [0u8; PUSH_WORDS * 4];
+                for (at, word) in words.iter().enumerate() {
+                    push[at * 4..at * 4 + 4].copy_from_slice(&word.to_le_bytes());
+                }
+                let dst = layout.packed_of[e];
+                steps.push(vec![Dispatch {
+                    pipeline,
+                    buffers: [src, dst, src, src, src, weights],
+                    push,
+                    groups: coop_spv::dispatch_groups_fused2(ow, oh),
+                    base: [0; 3],
+                    chain: false,
+                    sets: [vk::DescriptorSet::null(); 2],
+                }]);
+                continue;
+            }
+            let key = forms.key(model, i);
+            let pid = PipelineId::Variant(key, coop_k_tile[i], prelu_neg1[i]);
+            let pipeline = SHADERS.len() + used.iter().position(|&id| id == pid).unwrap();
+            let src = if key.fin { buf(a) } else { layout.packed_of[a] };
+            let tail = forms.tail[i];
             // A leaky ReLU's slope goes in c0; Shuffle2xAdd stores [w1_off, b1_off] in c0 and c1_cin in c1.
             let [c0, c1] = match tail.epi {
                 Epi::Prelu => tail.consts.map(constant),
@@ -999,7 +1050,7 @@ impl Plan {
         // A device created without shaderInt8 and shaderIntegerDotProduct never gets a packed variant (its
         // pipelines would need them); the generic loop is the same arithmetic in float, 80-300 times slower.
         let variants = !generic_only() && owner.int8_dot_enabled();
-        let forms = if int8 {
+        let mut forms = if int8 {
             Forms::int8_with_luma(model, variants, luma_only)?
         } else {
             Forms::floats(model)
@@ -1009,6 +1060,10 @@ impl Plan {
         } else {
             0
         };
+        if coop_tile > 0 {
+            let fuse = crate::fuse2_mode().unwrap_or(false);
+            forms.fuse_pairs(model, fuse, fuse);
+        }
         let layout = model.plan_with_input_pinned(input, budget, &forms, keep_input)?;
         // The first convolution of a variant keeps the float layout of the weights (dequantised).
         let packed_weights: Vec<bool> = forms
@@ -1044,11 +1099,18 @@ impl Plan {
         let (blob, offsets) = pack::weight_blob(model, int8, &packed_weights, &coop_conv)?;
         let weights = layout.buffer_bytes.len();
         let in_scales = model.in_scales(int8);
-        let mut used: Vec<(Key, bool)> = Vec::new();
-        for i in (0..model.nodes.len()).filter(|&i| forms.variant[i]) {
-            let entry = (forms.key(model, i), prelu_neg1[i]);
-            if !used.contains(&entry) {
-                used.push(entry);
+        let mut used: Vec<PipelineId> = Vec::new();
+        for i in (0..model.nodes.len()).filter(|&i| forms.variant[i] && !forms.skipped[i]) {
+            let id = if let Some((j, _)) = forms.fused_pair[i] {
+                let Op::Conv2d { cout: ch, .. } = model.nodes[i].op else {
+                    unreachable!()
+                };
+                PipelineId::Fused2(ch, coop_tile, prelu_neg1[i], prelu_neg1[j])
+            } else {
+                PipelineId::Variant(forms.key(model, i), coop_conv[i], prelu_neg1[i])
+            };
+            if !used.contains(&id) {
+                used.push(id);
             }
         }
         let steps = build_steps(
@@ -1177,16 +1239,8 @@ impl Plan {
                 plan.pipelines.push(vk::Pipeline::null());
             }
         }
-        for &(k, neg1) in &prepared.used {
-            let k_tile = if prepared.coop_k_tile > 0 && coop_spv::eligible(k) {
-                prepared.coop_k_tile
-            } else {
-                0
-            };
-            plan.pipelines.push(
-                plan.bank
-                    .get_or_create(PipelineId::Variant(k, k_tile, neg1))?,
-            );
+        for &id in &prepared.used {
+            plan.pipelines.push(plan.bank.get_or_create(id)?);
         }
         let dual_slot = buffer_bindings.iter().any(|p| p[0] != p[1]);
         let slots = if dual_slot { 2usize } else { 1usize };

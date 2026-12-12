@@ -140,6 +140,8 @@ pub(crate) struct Forms {
     /// else reads it): the pass computes the convolution in its own order and reads the convolution's input,
     /// which is then the second source of `shuffle_add`. The convolution is skipped and its output absent.
     pub shuffle_conv: Vec<Option<usize>>,
+    /// Per node: fused second `3x3 s=1` PReLU partner `(j, intermediate_scale)` absorbed into `i`.
+    pub fused_pair: Vec<Option<(usize, f32)>>,
     /// The model output holds packed scalar luma floats (no chroma/pad channels).
     pub luma_only: bool,
 }
@@ -182,6 +184,7 @@ impl Forms {
             skip: vec![None; n],
             shuffle_add: vec![None; n],
             shuffle_conv: vec![None; n],
+            fused_pair: vec![None; n],
             luma_only: false,
         }
     }
@@ -771,6 +774,91 @@ impl Forms {
     pub(crate) fn quant_pass(&self, v: usize) -> bool {
         self.packed[v].is_some()
             && !(v > 0 && (self.variant[self.producer[v]] || self.concat_packed[v - 1]))
+    }
+
+    /// Fuses consecutive `ch -> ch` `3x3 s=1 p=1` PReLU packed-INT8 convolutions (`ch ∈ {24, 32}`)
+    /// into a single SMEM-resident pair `(i, j)` when `e1` has no other reader and is not an output.
+    pub(crate) fn fuse_pairs(&mut self, model: &Model, allow_ch24: bool, allow_ch32: bool) {
+        if !allow_ch24 && !allow_ch32 {
+            return;
+        }
+        let n = model.nodes.len();
+        let mut readers: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
+        for (i, node) in model.nodes.iter().enumerate() {
+            if self.skipped[i] {
+                continue;
+            }
+            for o in &node.inputs {
+                if let Operand::Value(v) = o {
+                    readers[*v].push(i);
+                }
+            }
+            for &x in &self.tail[i].sources {
+                if x != 0 {
+                    readers[x].push(i);
+                }
+            }
+            if let Some((sources, _)) = self.shuffle_add[i] {
+                for x in sources {
+                    if x != 0 {
+                        readers[x].push(i);
+                    }
+                }
+            }
+        }
+        let is_fusible_conv = |f: &Forms, idx: usize, expected_ch: Option<u32>| -> Option<u32> {
+            if !f.variant[idx] || f.fin[idx] || f.skipped[idx] || f.tail[idx].epi != Epi::Prelu {
+                return None;
+            }
+            let Op::Conv2d {
+                cin,
+                cout,
+                k: 3,
+                stride: 1,
+                pad: 1,
+                dilation: 1,
+                groups: 1,
+            } = model.nodes[idx].op
+            else {
+                return None;
+            };
+            if cin != cout || expected_ch.is_some_and(|c| c != cin) {
+                return None;
+            }
+            let allowed = (cin == 24 && allow_ch24) || (cin == 32 && allow_ch32);
+            allowed.then_some(cin)
+        };
+        for i in 0..n {
+            let Some(ch) = is_fusible_conv(self, i, None) else {
+                continue;
+            };
+            let e1 = self.result[i];
+            if e1 == model.output || self.absent[e1] || self.float[e1] {
+                continue;
+            }
+            let Some(s1_out) = self.packed[e1] else {
+                continue;
+            };
+            let [j] = readers[e1][..] else {
+                continue;
+            };
+            if j <= i || is_fusible_conv(self, j, Some(ch)).is_none() {
+                continue;
+            }
+            if model.nodes[j].inputs != [Operand::Value(e1)] {
+                continue;
+            }
+            let e2 = self.result[j];
+            if e2 == model.output || self.float[e2] || self.packed[e2].is_none() {
+                continue;
+            }
+            self.fused_pair[i] = Some((j, s1_out));
+            self.skipped[j] = true;
+            self.absent[e1] = true;
+            self.packed[e1] = None;
+            self.result[i] = e2;
+            self.producer[e2] = i;
+        }
     }
 
     /// Number of convolutions that run the generic loop with quantise-on-read.

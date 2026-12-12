@@ -28,10 +28,19 @@ pub fn coop_disabled() -> bool {
     std::env::var_os("RPV_NN_NO_COOP").is_some_and(|v| v == "1")
 }
 
+/// `RPV_NN_FUSE2` overrides 2-layer vertical fusion (`1` = on, `0` = off, unset = default policy).
+pub fn fuse2_mode() -> Option<bool> {
+    match std::env::var("RPV_NN_FUSE2").ok().as_deref() {
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        _ => None,
+    }
+}
+
 /// Stable SHA-256 digest of the shaders selected for this device/mode: restoration and RIFE digests
 /// are tracked independently so editing one never invalidates the other's cached costs.
 pub fn shaders_digest(coop: bool, generic: bool, paired: bool) -> [u8; 32] {
-    let mut bytes = Vec::with_capacity(35);
+    let mut bytes = Vec::with_capacity(36);
     bytes.extend_from_slice(if paired {
         &RIFE_SHADERS_DIGEST
     } else {
@@ -40,6 +49,13 @@ pub fn shaders_digest(coop: bool, generic: bool, paired: bool) -> [u8; 32] {
     bytes.push(u8::from(coop));
     bytes.push(u8::from(generic));
     bytes.push(u8::from(paired));
+    if !paired && coop && !generic {
+        bytes.push(match fuse2_mode() {
+            Some(true) => 2,
+            Some(false) => 0,
+            None => 1,
+        });
+    }
     sha256(&bytes)
 }
 
