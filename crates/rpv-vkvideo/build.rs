@@ -144,6 +144,7 @@ fn main() {
             "luma_exact_diff",
             "dup_gate",
             "dup_gate_l2",
+            "classify_gate",
             "pair_peak",
         ],
     );

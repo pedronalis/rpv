@@ -22,7 +22,7 @@ const SYNTH_HEADROOM: usize = 4;
 const BINS: usize = 2048;
 const STATS_HDR: usize = 10;
 const STATS_INDIRECT: usize = STATS_HDR + 2 * BINS;
-const INDIRECT_SLOTS: usize = 14;
+const INDIRECT_SLOTS: usize = 17;
 const STATS_PRECOMPUTED: usize = STATS_INDIRECT + INDIRECT_SLOTS * 3;
 const STATS_TOTAL_WORDS: usize = STATS_PRECOMPUTED + INDIRECT_SLOTS * 3;
 
@@ -228,7 +228,7 @@ struct MotionPipelines {
     pipeline_layout: vk::PipelineLayout,
     linear_sampler: vk::Sampler,
     /// Fixed pipelines built at initialisation.
-    pipelines: [vk::Pipeline; 32],
+    pipelines: [vk::Pipeline; 33],
     descriptors: vk::DescriptorPool,
 }
 impl Drop for MotionPipelines {
@@ -331,6 +331,7 @@ struct Analysis {
     value: u64,
     stage: AnalysisStage,
     detail: AnalysisDetail,
+    _earlier: Option<Arc<PairFlow>>,
 }
 
 /// Keeps input frame leases and flow buffers alive while the async `classify` + `warp_*`
@@ -1144,7 +1145,7 @@ impl Motion {
             layout: vk::DescriptorSetLayout::null(),
             pipeline_layout: vk::PipelineLayout::null(),
             linear_sampler,
-            pipelines: [vk::Pipeline::null(); 32],
+            pipelines: [vk::Pipeline::null(); 33],
             descriptors: vk::DescriptorPool::null(),
         };
         let kinds = [
@@ -1169,10 +1170,12 @@ impl Motion {
             vk::DescriptorType::STORAGE_BUFFER,
             vk::DescriptorType::STORAGE_BUFFER,
             // Binding 19: the pair's hold measure; binding 20: target linear RGB image; binding 21:
-            // the camera-only picture's warp.
+            // the camera-only picture's warp; bindings 22, 23: target native flow images.
             vk::DescriptorType::STORAGE_BUFFER,
             vk::DescriptorType::STORAGE_IMAGE,
             vk::DescriptorType::STORAGE_BUFFER,
+            vk::DescriptorType::STORAGE_IMAGE,
+            vk::DescriptorType::STORAGE_IMAGE,
         ];
         let immutable_sampler = [res.linear_sampler];
         let bindings: Vec<_> = kinds
@@ -1221,7 +1224,7 @@ impl Motion {
                 },
                 vk::DescriptorPoolSize {
                     ty: vk::DescriptorType::STORAGE_IMAGE,
-                    descriptor_count: 2 * sets,
+                    descriptor_count: 4 * sets,
                 },
                 vk::DescriptorPoolSize {
                     ty: vk::DescriptorType::STORAGE_BUFFER,
@@ -1409,6 +1412,12 @@ impl Motion {
                         c"pair_peak",
                         false,
                     ),
+                    (
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-classify_gate.spv"))
+                            .as_slice(),
+                        c"classify_gate",
+                        false,
+                    ),
                 ])
                 .collect();
             let pipeline_layout = res.pipeline_layout;
@@ -1564,7 +1573,7 @@ impl Motion {
             writes[count] = vk::WriteDescriptorSet::default()
                 .dst_set(set)
                 .dst_binding(binding)
-                .descriptor_type(if binding == 4 || binding == 20 {
+                .descriptor_type(if matches!(binding, 4 | 20 | 22 | 23) {
                     vk::DescriptorType::STORAGE_IMAGE
                 } else {
                     vk::DescriptorType::SAMPLED_IMAGE
@@ -1912,6 +1921,7 @@ impl Motion {
                         on_analysis_queue: false,
                     },
                     detail: AnalysisDetail::Full,
+                    _earlier: None,
                 });
                 Ok(())
             }
@@ -1943,36 +1953,44 @@ impl Motion {
         if self.pending.is_some() {
             return Err(Error::Invalid("motion analysis already in flight".into()));
         }
-        // Lumas: keep the two most recent, so a chain of pairs converts each picture once; the
-        // device finished with the others (no analysis in flight).
-        let (keep, spare): (Vec<_>, Vec<_>) = std::mem::take(&mut self.lumas)
-            .into_iter()
-            .partition(|(id, _)| *id == a.identity() || *id == b.identity());
-        self.lumas = keep;
-        let mut spare: Vec<Plane> = spare.into_iter().map(|(_, p)| p).collect();
+        let want_nvof = self.of.is_some() && !detail.coarse_flow() && a.identity() != b.identity();
+        let skip_luma = !want_nvof
+            && self.scale == 1
+            && a.format == vk::Format::G8_B8R8_2PLANE_420_UNORM
+            && b.format == vk::Format::G8_B8R8_2PLANE_420_UNORM
+            && self.width >= 32
+            && self.height >= 32;
         let mut fresh = Vec::new();
-        for f in [a, b] {
-            if !self.lumas.iter().any(|(id, _)| *id == f.identity()) {
-                let p = match spare.pop() {
-                    Some(p) => p,
-                    None => Plane::new(
-                        &self.ctx,
-                        self.flow_extent,
-                        vk::Format::R8_UNORM,
-                        vk::Format::R8_UNORM,
-                        if self.of.is_some() {
-                            vk::OpticalFlowUsageFlagsNV::INPUT
-                        } else {
-                            vk::OpticalFlowUsageFlagsNV::empty()
-                        },
-                        vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::SAMPLED,
-                    )?,
-                };
-                fresh.push((f, p.image, p.native));
-                self.lumas.push((f.identity(), p));
+        if !skip_luma {
+            // Lumas: keep the two most recent, so a chain of pairs converts each picture once; the
+            // device finished with the others (no analysis in flight).
+            let (keep, spare): (Vec<_>, Vec<_>) = std::mem::take(&mut self.lumas)
+                .into_iter()
+                .partition(|(id, _)| *id == a.identity() || *id == b.identity());
+            self.lumas = keep;
+            let mut spare: Vec<Plane> = spare.into_iter().map(|(_, p)| p).collect();
+            for f in [a, b] {
+                if !self.lumas.iter().any(|(id, _)| *id == f.identity()) {
+                    let p = match spare.pop() {
+                        Some(p) => p,
+                        None => Plane::new(
+                            &self.ctx,
+                            self.flow_extent,
+                            vk::Format::R8_UNORM,
+                            vk::Format::R8_UNORM,
+                            if self.of.is_some() {
+                                vk::OpticalFlowUsageFlagsNV::INPUT
+                            } else {
+                                vk::OpticalFlowUsageFlagsNV::empty()
+                            },
+                            vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::SAMPLED,
+                        )?,
+                    };
+                    fresh.push((f, p.image, p.native));
+                    self.lumas.push((f.identity(), p));
+                }
             }
         }
-        let want_nvof = self.of.is_some() && !detail.coarse_flow() && a.identity() != b.identity();
         keep_two_idle(&mut self.flows);
         let flow = match self
             .flows
@@ -1984,7 +2002,7 @@ impl Motion {
                 f.clone()
             }
             None => {
-                // Our estimator copies its vectors in, in the shader format.
+                // Our estimator writes vectors directly as storage images in `R16G16_SINT`.
                 let (format, nv, usage) = if want_nvof {
                     (
                         FLOW,
@@ -1995,7 +2013,7 @@ impl Motion {
                     (
                         vk::Format::R16G16_SINT,
                         vk::OpticalFlowUsageFlagsNV::empty(),
-                        vk::ImageUsageFlags::TRANSFER_DST,
+                        vk::ImageUsageFlags::STORAGE,
                     )
                 };
                 let usage =
@@ -2038,10 +2056,11 @@ impl Motion {
                 f
             }
         };
-        let luma_a = self.luma_view(a.identity());
-        let luma_b = self.luma_view(b.identity());
-        let luma_a_img = self.luma_image(a.identity());
-        let luma_b_img = self.luma_image(b.identity());
+        let (luma_a, luma_b) = if skip_luma {
+            (a.luma, b.luma)
+        } else {
+            (self.luma_view(a.identity()), self.luma_view(b.identity()))
+        };
         let d = self.ctx.device.clone();
         let p = self.params(a);
         let cmd = self.analysis[0];
@@ -2053,19 +2072,21 @@ impl Motion {
         }
         unsafe {
             barrier_general(&d, cmd, &[flow.fwd.image, flow.bwd.image]);
-            barrier_general(&d, cmd, &fresh.iter().map(|f| f.1).collect::<Vec<_>>());
-            d.cmd_bind_pipeline(
-                cmd,
-                vk::PipelineBindPoint::COMPUTE,
-                self.resources.pipelines[0],
-            );
-            d.cmd_push_constants(
-                cmd,
-                self.resources.pipeline_layout,
-                vk::ShaderStageFlags::COMPUTE,
-                0,
-                p.bytes(),
-            );
+            if !fresh.is_empty() {
+                barrier_general(&d, cmd, &fresh.iter().map(|f| f.1).collect::<Vec<_>>());
+                d.cmd_bind_pipeline(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.resources.pipelines[0],
+                );
+                d.cmd_push_constants(
+                    cmd,
+                    self.resources.pipeline_layout,
+                    vk::ShaderStageFlags::COMPUTE,
+                    0,
+                    p.bytes(),
+                );
+            }
         }
         // One luma per descriptor set; at most two fresh pictures.
         for (i, (f, _, view)) in fresh.iter().enumerate() {
@@ -2093,7 +2114,18 @@ impl Motion {
         }
         if !want_nvof {
             // Native estimator (or NVOF CameraOnly/SteadyOnly/LockOnly): single submit with
-            // 2-level indirect duplicate gate.
+            // 2-level indirect duplicate gate and fused indirect `classify` + `warp_*`.
+            let earlier = if detail != AnalysisDetail::LockOnly
+                && self
+                    .analysed
+                    .is_some_and(|last| last.contains(&a.identity()))
+            {
+                self.shot.as_ref().and_then(|(s, f)| {
+                    (*s == self.shots && !Arc::ptr_eq(f, &flow)).then(|| f.clone())
+                })
+            } else {
+                None
+            };
             let precomputed = self.native_indirect_table(detail.coarse_flow());
             let pre_bytes: &[u8] = unsafe {
                 std::slice::from_raw_parts(precomputed.as_ptr().cast(), precomputed.len() * 4)
@@ -2106,8 +2138,17 @@ impl Motion {
                     (2, b.luma),
                     (5, flow.fwd.shader),
                     (6, flow.bwd.shader),
+                    (11, a.luma),
+                    (12, a.chroma),
+                    (13, b.luma),
+                    (14, b.chroma),
                 ],
-                &[(8, &self.stats_gpu), (10, &flow.evidence)],
+                &[
+                    (8, &self.stats_gpu),
+                    (10, &flow.evidence),
+                    (19, &flow.hold),
+                    (21, &flow.warp),
+                ],
             );
             let est_handle = self.estimator.as_ref().unwrap().vectors.handle;
             let est_cam_off = self.estimator.as_ref().unwrap().camera_at(0) * 4;
@@ -2126,7 +2167,15 @@ impl Motion {
                     pre_bytes,
                 );
                 d.cmd_fill_buffer(cmd, est_handle, est_cam_off, 8, 0);
-                d.cmd_fill_buffer(cmd, flow.hold.handle, 0, vk::WHOLE_SIZE, 0);
+                let hold_fill = if earlier.is_some() {
+                    16
+                } else {
+                    vk::WHOLE_SIZE
+                };
+                d.cmd_fill_buffer(cmd, flow.hold.handle, 0, hold_fill, 0);
+                if let Some(e) = &earlier {
+                    d.cmd_copy_buffer(cmd, e.hold.handle, flow.hold.handle, &[HOLD_CARRY]);
+                }
                 transfer_to_compute_barrier(&d, cmd);
                 d.cmd_bind_descriptor_sets(
                     cmd,
@@ -2177,9 +2226,100 @@ impl Motion {
                 detail.coarse_flow(),
             );
             self.record_stats_into(cmd, a, b, &flow, &p, true);
+            if detail != AnalysisDetail::LockOnly {
+                let layout = self.resources.pipeline_layout;
+                let mut p_cg = p;
+                p_cg.count = 1 << 11;
+                p_cg.local = (1 << 13) | (1 << 14) | (1 << 15);
+                p_cg.flags = match detail {
+                    AnalysisDetail::AllMode => 1,
+                    AnalysisDetail::SteadyOnly => 2,
+                    AnalysisDetail::Full
+                    | AnalysisDetail::CameraOnly
+                    | AnalysisDetail::LockOnly => 0,
+                };
+                let mut p_cls = p;
+                p_cls.hold_above = self.hold_above;
+                p_cls.flags = match detail {
+                    AnalysisDetail::AllMode => 5,
+                    AnalysisDetail::Full => 4,
+                    AnalysisDetail::SteadyOnly => 2,
+                    AnalysisDetail::CameraOnly | AnalysisDetail::LockOnly => 0,
+                } | 8;
+                unsafe {
+                    compute_barrier(&d, cmd);
+                    d.cmd_bind_descriptor_sets(
+                        cmd,
+                        vk::PipelineBindPoint::COMPUTE,
+                        layout,
+                        0,
+                        &[set_stats],
+                        &[],
+                    );
+                    d.cmd_bind_pipeline(
+                        cmd,
+                        vk::PipelineBindPoint::COMPUTE,
+                        self.resources.pipelines[32],
+                    );
+                    d.cmd_push_constants(
+                        cmd,
+                        layout,
+                        vk::ShaderStageFlags::COMPUTE,
+                        0,
+                        p_cg.bytes(),
+                    );
+                    d.cmd_dispatch(cmd, 1, 1, 1);
+                    compute_to_indirect_barrier(&d, cmd);
+                    if let Some(bp) = self.bench_probe.as_mut() {
+                        bp.reset_range(cmd, 17, 5);
+                        bp.mark(cmd, 17);
+                        bp.mask |= BENCH_CLASSIFY_MASK;
+                    }
+                    d.cmd_bind_pipeline(
+                        cmd,
+                        vk::PipelineBindPoint::COMPUTE,
+                        self.resources.pipelines[3],
+                    );
+                    d.cmd_push_constants(
+                        cmd,
+                        layout,
+                        vk::ShaderStageFlags::COMPUTE,
+                        0,
+                        p_cls.bytes(),
+                    );
+                    d.cmd_dispatch_indirect(cmd, self.stats_gpu.handle, indirect_offset(11));
+                    compute_barrier(&d, cmd);
+                    let warp_slots = [13u32, 14, 15];
+                    for (idx, (&pipeline, slot_id)) in self.resources.pipelines[11..14]
+                        .iter()
+                        .zip(warp_slots)
+                        .enumerate()
+                    {
+                        if let Some(bp) = self.bench_probe.as_ref() {
+                            bp.mark(cmd, 18 + idx as u32);
+                        }
+                        d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
+                        d.cmd_dispatch_indirect(
+                            cmd,
+                            self.stats_gpu.handle,
+                            indirect_offset(slot_id),
+                        );
+                        compute_barrier(&d, cmd);
+                    }
+                    if let Some(bp) = self.bench_probe.as_ref() {
+                        bp.mark(cmd, 21);
+                    }
+                }
+            }
             unsafe { d.end_command_buffer(cmd) }.map_err(vk_error)?;
             let compute_family = self.ctx.compute_family;
-            match self.submit(compute_family, cmd, &[a.ready, b.ready]) {
+            let mut waits = vec![a.ready, b.ready];
+            if earlier.is_some() {
+                for slot in self.classify_in_flight.iter().flatten() {
+                    waits.push((self.timeline.handle, slot.value));
+                }
+            }
+            match self.submit(compute_family, cmd, &waits) {
                 Ok(done) => {
                     flow.classified.store(0, Ordering::Release);
                     self.pending = Some(Analysis {
@@ -2191,6 +2331,7 @@ impl Motion {
                             on_analysis_queue: false,
                         },
                         detail,
+                        _earlier: earlier,
                     });
                     return Ok(());
                 }
@@ -2207,6 +2348,8 @@ impl Motion {
                 }
             }
         }
+        let luma_a_img = self.luma_image(a.identity());
+        let luma_b_img = self.luma_image(b.identity());
         let flow_family = self.ctx.optical_flow.unwrap().0;
         if flow_family != self.ctx.compute_family {
             qf_transfer_barrier(
@@ -2251,6 +2394,7 @@ impl Motion {
                         on_analysis_queue: true,
                     },
                     detail,
+                    _earlier: None,
                 });
                 Ok(())
             }
@@ -2405,6 +2549,7 @@ impl Motion {
         }
         let v = self.vectors();
         set_slot(10, v.width.div_ceil(8), v.height.div_ceil(8), 1);
+        set_slot(11, v.width.div_ceil(8), v.height.div_ceil(8), 1);
         let step = self.scale * self.grid;
         set_slot(
             12,
@@ -2412,6 +2557,9 @@ impl Motion {
             self.height.div_ceil(step).div_ceil(8),
             1,
         );
+        set_slot(13, v.width.div_ceil(8), v.height.div_ceil(8), 1);
+        set_slot(14, v.height, 1, 1);
+        set_slot(15, v.width, 1, 1);
         table
     }
     #[allow(clippy::too_many_arguments)]
@@ -2432,7 +2580,12 @@ impl Motion {
         let set = est.set;
         self.bind(
             set,
-            &[(11, luma_a), (13, luma_b)],
+            &[
+                (11, luma_a),
+                (13, luma_b),
+                (22, flow.fwd.shader),
+                (23, flow.bwd.shader),
+            ],
             &[
                 (17, &est.pyramid[slot_a]),
                 (18, &est.pyramid[slot_b]),
@@ -2720,49 +2873,25 @@ impl Motion {
                     vk::PipelineBindPoint::COMPUTE,
                     self.resources.pipelines[20],
                 );
-                for direction in 0..2 {
-                    let mut p = *base;
-                    p.nb[1] = [
-                        0.0,
-                        est.vectors_at(direction, 2) as f32,
-                        est.vectors_at(direction, 0) as f32,
-                        0.0,
-                    ];
-                    p.nb[2] = [
-                        grid0.0 as f32,
-                        grid0.1 as f32,
-                        grid2.0 as f32,
-                        grid2.1 as f32,
-                    ];
-                    push(&p);
-                    d.cmd_dispatch_indirect(cmd, self.stats_gpu.handle, indirect_offset(9));
-                }
+                let mut p = *base;
+                p.nb[1] = [
+                    0.0,
+                    est.vectors_at(0, 2) as f32,
+                    est.vectors_at(1, 2) as f32,
+                    0.0,
+                ];
+                p.nb[2] = [
+                    grid0.0 as f32,
+                    grid0.1 as f32,
+                    grid2.0 as f32,
+                    grid2.1 as f32,
+                ];
+                push(&p);
+                d.cmd_dispatch_indirect(cmd, self.stats_gpu.handle, indirect_offset(9));
+                compute_barrier(&d, cmd);
+            } else {
                 compute_barrier(&d, cmd);
             }
-            // The finest vectors into the flow images, where the accelerator would write them.
-            compute_to_transfer_barrier(&d, cmd);
-            let v = self.vectors();
-            for (direction, plane) in [(0, &flow.fwd), (1, &flow.bwd)] {
-                d.cmd_copy_buffer_to_image(
-                    cmd,
-                    est.vectors.handle,
-                    plane.image,
-                    vk::ImageLayout::GENERAL,
-                    &[vk::BufferImageCopy::default()
-                        .buffer_offset(est.vectors_at(direction, 0) * 4)
-                        .image_subresource(
-                            vk::ImageSubresourceLayers::default()
-                                .aspect_mask(vk::ImageAspectFlags::COLOR)
-                                .layer_count(1),
-                        )
-                        .image_extent(vk::Extent3D {
-                            width: v.width,
-                            height: v.height,
-                            depth: 1,
-                        })],
-                );
-            }
-            transfer_to_compute_barrier(&d, cmd);
             if let Some(bp) = self.bench_probe.as_ref() {
                 bp.mark(cmd, 14);
             }
@@ -3027,6 +3156,12 @@ impl Motion {
             flow.classified.store(pair.a, Ordering::Release);
             return Ok(Some(pair));
         }
+        if !flow.is_nvof {
+            let _ = self.same_shot(&pair, &flow);
+            flow.classify_ready.store(0, Ordering::Release);
+            flow.classified.store(pair.a, Ordering::Release);
+            return Ok(Some(pair));
+        }
         let slot = self.classify_slot;
         self.classify_slot ^= 1;
         if let Some(prev) = self.classify_in_flight[slot].take() {
@@ -3058,7 +3193,12 @@ impl Motion {
                 (13, b.luma),
                 (14, b.chroma),
             ],
-            &[(10, &flow.evidence), (19, &flow.hold), (21, &flow.warp)],
+            &[
+                (8, &self.stats_gpu),
+                (10, &flow.evidence),
+                (19, &flow.hold),
+                (21, &flow.warp),
+            ],
         );
         self.record(cmd)?;
         if let Some(bp) = self.bench_probe.as_mut() {
@@ -3406,6 +3546,7 @@ impl Motion {
                 (14, b.chroma),
             ],
             &[
+                (8, &self.stats_gpu),
                 (9, output),
                 (10, &flow.evidence),
                 (19, &flow.hold),
@@ -3669,7 +3810,12 @@ impl Motion {
                     (14, b.chroma),
                     (20, target.dst_view),
                 ],
-                &[(10, &flow.evidence), (19, &flow.hold), (21, &flow.warp)],
+                &[
+                    (8, &self.stats_gpu),
+                    (10, &flow.evidence),
+                    (19, &flow.hold),
+                    (21, &flow.warp),
+                ],
             );
         } else if local {
             self.bind(
@@ -3683,7 +3829,12 @@ impl Motion {
                     (13, b.luma),
                     (20, target.dst_view),
                 ],
-                &[(10, &flow.evidence), (19, &flow.hold), (21, &flow.warp)],
+                &[
+                    (8, &self.stats_gpu),
+                    (10, &flow.evidence),
+                    (19, &flow.hold),
+                    (21, &flow.warp),
+                ],
             );
         } else {
             self.bind(
@@ -3694,7 +3845,7 @@ impl Motion {
                     (5, flow.fwd.shader),
                     (20, target.dst_view),
                 ],
-                &[(19, &flow.hold), (21, &flow.warp)],
+                &[(8, &self.stats_gpu), (19, &flow.hold), (21, &flow.warp)],
             );
         }
         let earlier = if classify {

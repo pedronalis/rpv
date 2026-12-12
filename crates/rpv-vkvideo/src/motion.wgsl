@@ -36,6 +36,8 @@ var<immediate> pc: Params;
 // (a hold shows); [4..8] the same four words of the pair before it in the shot, else zero.
 @group(0) @binding(19) var<storage, read_write> hold: array<atomic<u32>, 8>;
 @group(0) @binding(20) var target_rgb: texture_storage_2d<rgba32float, write>;
+@group(0) @binding(22) var target_flow0: texture_storage_2d<rg16sint, write>;
+@group(0) @binding(23) var target_flow1: texture_storage_2d<rg16sint, write>;
 const HOLD_UNIT: f32 = 64.0;
 
 const THRESHOLD: f32 = 1.5; // forward-backward agreement, flow pixels
@@ -66,7 +68,13 @@ fn raw_flow(t: u32, p: vec2<f32>) -> vec2<f32> {
  let bottom = mix(vector(t, i + vec2<i32>(0, 1)), vector(t, i + vec2<i32>(1, 1)), f.x);
  return mix(top, bottom, f.y);
 }
-fn global_flow() -> vec2<f32> { return vec2<f32>(pc.glob_x, pc.glob_y); }
+fn global_flow() -> vec2<f32> {
+ if ((pc.flags & 8u) != 0u) {
+  let cam_w = atomicLoad(&stats[6]);
+  return vec2<f32>(f32(i32(cam_w << 16u) >> 16), f32(i32(cam_w) >> 16)) / 32.0;
+ }
+ return vec2<f32>(pc.glob_x, pc.glob_y);
+}
 
 // Luma at flow resolution: a box of scale x scale source pixels.
 @compute @workgroup_size(8, 8)
@@ -91,7 +99,7 @@ fn luma(@builtin(global_invocation_id) id: vec3<u32>) {
 const BINS: u32 = 2048u;
 const STATS_HDR: u32 = 10u;
 const STATS_INDIRECT: u32 = 10u + 2u * BINS;
-const INDIRECT_SLOTS: u32 = 14u;
+const INDIRECT_SLOTS: u32 = 17u;
 const STATS_PRECOMPUTED: u32 = STATS_INDIRECT + INDIRECT_SLOTS * 3u;
 const TEXTURE: f32 = 0.012; // ~3/255 between neighbours
 var<workgroup> block: atomic<u32>;
@@ -100,6 +108,7 @@ var<workgroup> textured: atomic<u32>;
 var<workgroup> counted: atomic<u32>;
 var<workgroup> near_x_wg: atomic<u32>;
 var<workgroup> near_y_wg: atomic<u32>;
+var<workgroup> pair_bm: array<f32, 100>;
 fn bin(v: f32) -> u32 { return u32(clamp(round(v * 8.0) + f32(BINS / 2u), 0.0, f32(BINS - 1u))); }
 fn luma_at(c: vec2<i32>) -> f32 {
  return textureLoad(a_y, clamp(c, vec2<i32>(0), vec2<i32>(i32(pc.w) - 1, i32(pc.h) - 1)), 0).x;
@@ -112,10 +121,23 @@ fn block_mean(c: vec2<i32>, size: i32) -> f32 {
  return sum / f32(size * size);
 }
 @compute @workgroup_size(8, 8)
-fn pair(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+fn pair(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
  if (li == 0u) {
   atomicStore(&block, 0u); atomicStore(&agree, 0u); atomicStore(&textured, 0u); atomicStore(&counted, 0u);
   atomicStore(&near_x_wg, 0u); atomicStore(&near_y_wg, 0u);
+ }
+ let g = i32(pc.scale * pc.grid);
+ let interior_wg = ((wg.x * 8u + 8u) * pc.grid + pc.grid / 2u) * pc.scale < pc.w
+  && ((wg.y * 8u + 8u) * pc.grid + pc.grid / 2u) * pc.scale < pc.h;
+ if (interior_wg) {
+  for (var idx = li; idx < 100u; idx += 64u) {
+   let tx = i32(idx % 10u) - 1;
+   let ty = i32(idx / 10u) - 1;
+   let bxy = vec2<i32>(i32(wg.x * 8u) + tx, i32(wg.y * 8u) + ty);
+   let bp = (vec2<f32>(bxy) + 0.5) * f32(pc.grid);
+   let bs = vec2<i32>(floor(bp * f32(pc.scale)));
+   pair_bm[idx] = block_mean(bs, g);
+  }
  }
  workgroupBarrier();
  let native = pc.local != 0u;
@@ -132,10 +154,17 @@ fn pair(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_
  if (id.x < size.x && id.y < size.y) {
   let p = (vec2<f32>(id.xy) + 0.5) * f32(pc.grid);
   let s = vec2<i32>(min(vec2<u32>(p * f32(pc.scale)), vec2<u32>(pc.w - 1u, pc.h - 1u)));
-  // Texture between neighbouring blocks: grain averages away, edges stay.
-  let g = i32(pc.scale * pc.grid);
-  let gx = abs(block_mean(s + vec2<i32>(g, 0), g) - block_mean(s - vec2<i32>(g, 0), g));
-  let gy = abs(block_mean(s + vec2<i32>(0, g), g) - block_mean(s - vec2<i32>(0, g), g));
+  var gx: f32;
+  var gy: f32;
+  if (interior_wg) {
+   let ci = (lid.y + 1u) * 10u + (lid.x + 1u);
+   gx = abs(pair_bm[ci + 1u] - pair_bm[ci - 1u]);
+   gy = abs(pair_bm[ci + 10u] - pair_bm[ci - 10u]);
+  } else {
+   // Texture between neighbouring blocks: grain averages away, edges stay.
+   gx = abs(block_mean(s + vec2<i32>(g, 0), g) - block_mean(s - vec2<i32>(g, 0), g));
+   gy = abs(block_mean(s + vec2<i32>(0, g), g) - block_mean(s - vec2<i32>(0, g), g));
+  }
   atomicAdd(&counted, 1u);
   let has = max(gx, gy) > TEXTURE;
   atomicStore(&evidence[id.y * size.x + id.x], select(0u, 1u, has));
@@ -299,6 +328,49 @@ fn dup_gate_l2(@builtin(local_invocation_index) li: u32) {
  if (li < words) {
   let slot = li / 3u;
   if ((pc.count & (1u << slot)) != 0u) {
+   atomicStore(&stats[STATS_INDIRECT + li], atomicLoad(&stats[STATS_PRECOMPUTED + li]));
+  }
+ }
+}
+
+var<workgroup> cg_mask: u32;
+// Enables `classify` (slot 11) and `warp_*` (slots 13..15) indirect dispatches when native
+// analysis detects `PairVerdict::Motion` and detail allows them.
+@compute @workgroup_size(64)
+fn classify_gate(@builtin(local_invocation_index) li: u32) {
+ if (li == 0u) {
+  let agree = atomicLoad(&stats[0]);
+  let textured = max(atomicLoad(&stats[2]), 1u);
+  let diff_sum = atomicLoad(&stats[3]);
+  let diff_max_raw = atomicLoad(&stats[4]);
+  let points = max(atomicLoad(&stats[5]), 1u);
+  let cam_w = atomicLoad(&stats[6]);
+  let gx = f32(i32(cam_w << 16u) >> 16) / 32.0 * f32(pc.scale);
+  let gy = f32(i32(cam_w) >> 16) / 32.0 * f32(pc.scale);
+  let cam_len = length(vec2<f32>(gx, gy));
+  let consistent = f32(agree) / f32(textured);
+  let diff_mean = f32(diff_sum) / f32(points) / 4.0;
+  let diff_max = f32(diff_max_raw) / 4.0;
+  let is_dup = cam_len < 0.3 && diff_mean < 0.5 && diff_max < 4.0;
+  let is_cut = consistent < 0.1 || (consistent < 0.25 && diff_mean > 8.0);
+  let is_motion = !is_dup && !is_cut;
+  let mode = pc.flags;
+  let steady_skip = (mode == 2u) && (cam_len < 0.5);
+  var mask = 0u;
+  if (is_motion && !steady_skip) {
+   mask |= pc.count;
+   if (mode != 1u && cam_len >= 0.499) {
+    mask |= pc.local;
+   }
+  }
+  cg_mask = mask;
+ }
+ workgroupBarrier();
+ let mask = cg_mask;
+ let words = INDIRECT_SLOTS * 3u;
+ if (li < words) {
+  let slot = li / 3u;
+  if ((mask & (1u << slot)) != 0u) {
    atomicStore(&stats[STATS_INDIRECT + li], atomicLoad(&stats[STATS_PRECOMPUTED + li]));
   }
  }
@@ -656,16 +728,18 @@ fn classify(
  @builtin(workgroup_id) wg: vec3<u32>,
  @builtin(local_invocation_index) li: u32,
 ) {
- if (li == 0u) {
-  atomicStore(&hold_sum_wg, 0u);
-  atomicStore(&hold_cnt_wg, 0u);
+ let run_hold = (pc.flags & 2u) == 0u;
+ if (run_hold) {
+  if (li == 0u) {
+   atomicStore(&hold_sum_wg, 0u);
+   atomicStore(&hold_cnt_wg, 0u);
+  }
+  workgroupBarrier();
  }
- workgroupBarrier();
  let size = vec2<u32>(flow_size());
  let size_i = vec2<i32>(size);
  let in_bounds = id.x < size.x && id.y < size.y;
  let run_match = (pc.flags & 1u) == 0u && camera_moves();
- let run_hold = (pc.flags & 2u) == 0u;
  let run_alone = (pc.flags & 4u) != 0u;
  let g = camera_step();
  let side = i32(pc.grid * pc.scale);
@@ -831,12 +905,14 @@ fn classify(
    atomicOr(&evidence[id.y * size.x + id.x], ev_bits);
   }
  }
- workgroupBarrier();
- if (li == 0u) {
-  let hs = atomicLoad(&hold_sum_wg);
-  let hcn = atomicLoad(&hold_cnt_wg);
-  if (hs > 0u) { atomicAdd(&hold[0], hs); }
-  if (hcn > 0u) { atomicAdd(&hold[1], hcn); }
+ if (run_hold) {
+  workgroupBarrier();
+  if (li == 0u) {
+   let hs = atomicLoad(&hold_sum_wg);
+   let hcn = atomicLoad(&hold_cnt_wg);
+   if (hs > 0u) { atomicAdd(&hold[0], hs); }
+   if (hcn > 0u) { atomicAdd(&hold[1], hcn); }
+  }
  }
  if (all(id.xy == vec2<u32>(0u))) {
   atomicStore(&hold[3], select(0u, 1u, (pc.flags & 1u) == 0u && camera_moves()));
@@ -956,6 +1032,8 @@ fn warp_cols(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_ind
   return;
  }
  let reach = warp_reach();
+ let es = entry_size();
+ let grow = warp_grow();
  for (var cy = i32(li); cy < size.y; cy += 256) {
   var best = array<f32, 4>(1e9, 1e9, 1e9, 1e9);
   for (var k = 0; k <= reach; k++) {
@@ -964,29 +1042,47 @@ fn warp_cols(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_ind
    let y_lo = 2 * cy - k;
    if (y_lo >= 0) {
     let w_lo = warp_line[u32(y_lo / 2)] >> u32((y_lo % 2) * 16);
-    for (var e = 0; e < 4; e++) {
-     let across = (w_lo >> u32((e % 2) * 8)) & 255u;
-     if (across != 255u) {
-      let dy = y_lo - 2 * cy - e / 2;
-      best[e] = min(best[e], f32(dy * dy) + f32(across * across));
-     }
+    let dy_top = y_lo - 2 * cy;
+    let dy_bot = dy_top - 1;
+    let dyt_sq = f32(dy_top * dy_top);
+    let dyb_sq = f32(dy_bot * dy_bot);
+    let a0 = w_lo & 255u;
+    let a1 = (w_lo >> 8u) & 255u;
+    if (a0 != 255u) {
+     let ax = f32(a0 * a0);
+     best[0] = min(best[0], dyt_sq + ax);
+     best[2] = min(best[2], dyb_sq + ax);
+    }
+    if (a1 != 255u) {
+     let ax = f32(a1 * a1);
+     best[1] = min(best[1], dyt_sq + ax);
+     best[3] = min(best[3], dyb_sq + ax);
     }
    }
    let y_hi = 2 * cy + 1 + k;
    if (y_hi < 2 * size.y) {
     let w_hi = warp_line[u32(y_hi / 2)] >> u32((y_hi % 2) * 16);
-    for (var e = 0; e < 4; e++) {
-     let across = (w_hi >> u32((e % 2) * 8)) & 255u;
-     if (across != 255u) {
-      let dy = y_hi - 2 * cy - e / 2;
-      best[e] = min(best[e], f32(dy * dy) + f32(across * across));
-     }
+    let dy_top = y_hi - 2 * cy;
+    let dy_bot = dy_top - 1;
+    let dyt_sq = f32(dy_top * dy_top);
+    let dyb_sq = f32(dy_bot * dy_bot);
+    let a0 = w_hi & 255u;
+    let a1 = (w_hi >> 8u) & 255u;
+    if (a0 != 255u) {
+     let ax = f32(a0 * a0);
+     best[0] = min(best[0], dyt_sq + ax);
+     best[2] = min(best[2], dyb_sq + ax);
+    }
+    if (a1 != 255u) {
+     let ax = f32(a1 * a1);
+     best[1] = min(best[1], dyt_sq + ax);
+     best[3] = min(best[3], dyb_sq + ax);
     }
    }
   }
   var packed = 0u;
   for (var e = 0; e < 4; e++) {
-   let t = clamp((sqrt(best[e]) * entry_size() - warp_grow()) / store, 0.0, 1.0);
+   let t = clamp((sqrt(best[e]) * es - grow) / store, 0.0, 1.0);
    packed |= u32(round(t * 255.0)) << u32(e * 8);
   }
   warp[u32(size.x * size.y + cy * size.x + cx)] = packed;
@@ -2402,9 +2498,14 @@ fn est_down(@builtin(global_invocation_id) id: vec3<u32>) {
  let p = vec2<i32>(id.xy) * 2;
  let at = u32(pc.nb[1].y) + id.y * dst.x + id.x;
  if (pc.count == 0u && p.x + 1 < src.x && p.y + 1 < src.y) {
-  let uv = (vec2<f32>(p) + 1.0) / vec2<f32>(src);
-  if ((mask & 1u) != 0u) { sa[at] = bitcast<u32>(textureSampleLevel(n1_y, lin_sampler, uv, 0.0).x); }
-  if ((mask & 2u) != 0u) { sb[at] = bitcast<u32>(textureSampleLevel(n2_y, lin_sampler, uv, 0.0).x); }
+  if ((mask & 1u) != 0u) {
+   let uv = (vec2<f32>(p) + 1.0) / vec2<f32>(textureDimensions(n1_y));
+   sa[at] = bitcast<u32>(textureSampleLevel(n1_y, lin_sampler, uv, 0.0).x);
+  }
+  if ((mask & 2u) != 0u) {
+   let uv = (vec2<f32>(p) + 1.0) / vec2<f32>(textureDimensions(n2_y));
+   sb[at] = bitcast<u32>(textureSampleLevel(n2_y, lin_sampler, uv, 0.0).x);
+  }
   return;
  }
  for (var img = 0u; img < 2u; img++) {
@@ -2485,8 +2586,11 @@ fn est_cost(s: u32, origin: vec2<i32>, v: vec2<i32>, pred: vec2<f32>, camera: ve
 
 var<workgroup> cs_tile_s: array<f32, 400>;
 var<workgroup> cs_tile_t: array<f32, 1444>;
-var<workgroup> cs_best_cost: array<f32, 256>;
-var<workgroup> cs_best_ord: array<u32, 256>;
+var<workgroup> cs_hsum_t: array<f32, 1178>;
+var<workgroup> cs_vsum_t: array<f32, 841>;
+var<workgroup> cs_sum_s: array<f32, 16>;
+var<workgroup> cs_best_cost: array<f32, 16>;
+var<workgroup> cs_best_ord: array<u32, 16>;
 
 fn cs_sad_tile(lxy: vec2<u32>, origin: vec2<i32>, v: vec2<i32>, delta: vec2<i32>, size: vec2<i32>, budget: f32) -> f32 {
  let lo = max(vec2<i32>(-2), max(-origin, -(origin + v)));
@@ -2509,10 +2613,12 @@ fn cs_sad_tile(lxy: vec2<u32>, origin: vec2<i32>, v: vec2<i32>, delta: vec2<i32>
  return sum * 64.0 / f32(count);
 }
 
-@compute @workgroup_size(4, 4, 16)
+@compute @workgroup_size(16, 4, 4)
 fn est_search_coarse(
  @builtin(local_invocation_id) lid: vec3<u32>,
  @builtin(workgroup_id) wg: vec3<u32>,
+ @builtin(local_invocation_index) li: u32,
+ @builtin(subgroup_size) sg_size: u32,
 ) {
  let grid = vec2<u32>(u32(pc.nb[2].x), u32(pc.nb[2].y));
  let s = pc.local;
@@ -2520,7 +2626,6 @@ fn est_search_coarse(
  let off = u32(pc.nb[1].x);
  let camera = vec2<f32>(est_unpack(atomicLoad(&out[u32(pc.nb[3].y)]))) / 32.0 / f32(1u << pc.count);
  let centre = vec2<i32>(round(camera));
- let li = (lid.y * 4u + lid.x) * 16u + lid.z;
  let s_origin = vec2<i32>(wg.xy * 4u) * 4 - 2;
  let t_origin = s_origin + centre - 9;
  for (var idx = li; idx < 400u; idx += 256u) {
@@ -2532,14 +2637,49 @@ fn est_search_coarse(
   cs_tile_t[idx] = est_at(1u - s, pc.count, p, size, off);
  }
  workgroupBarrier();
- let bx = wg.x * 4u + lid.x;
- let by = wg.y * 4u + lid.y;
+ for (var idx = li; idx < 1178u; idx += 256u) {
+  let col = idx % 31u;
+  let row = idx / 31u;
+  let b = row * 38u + col;
+  cs_hsum_t[idx] = cs_tile_t[b] + cs_tile_t[b + 1u] + cs_tile_t[b + 2u] + cs_tile_t[b + 3u]
+   + cs_tile_t[b + 4u] + cs_tile_t[b + 5u] + cs_tile_t[b + 6u] + cs_tile_t[b + 7u];
+ }
+ if (li < 16u) {
+  let bx_s = (li & 3u) * 4u;
+  let by_s = (li >> 2u) * 4u;
+  var ss = 0.0;
+  for (var j = 0u; j < 8u; j++) {
+   let sr = (by_s + j) * 20u + bx_s;
+   ss += cs_tile_s[sr] + cs_tile_s[sr + 1u] + cs_tile_s[sr + 2u] + cs_tile_s[sr + 3u]
+    + cs_tile_s[sr + 4u] + cs_tile_s[sr + 5u] + cs_tile_s[sr + 6u] + cs_tile_s[sr + 7u];
+  }
+  cs_sum_s[li] = ss;
+ }
+ workgroupBarrier();
+ for (var idx = li; idx < 841u; idx += 256u) {
+  let tx = idx % 29u + 1u;
+  let ty = idx / 29u + 1u;
+  cs_vsum_t[idx] = cs_hsum_t[ty * 31u + tx] + cs_hsum_t[(ty + 1u) * 31u + tx]
+   + cs_hsum_t[(ty + 2u) * 31u + tx] + cs_hsum_t[(ty + 3u) * 31u + tx]
+   + cs_hsum_t[(ty + 4u) * 31u + tx] + cs_hsum_t[(ty + 5u) * 31u + tx]
+   + cs_hsum_t[(ty + 6u) * 31u + tx] + cs_hsum_t[(ty + 7u) * 31u + tx];
+ }
+ workgroupBarrier();
+ let lxy = lid.yz;
+ let blk = lxy.y * 4u + lxy.x;
+ let bx = wg.x * 4u + lxy.x;
+ let by = wg.y * 4u + lxy.y;
  let in_grid = bx < grid.x && by < grid.y;
  let origin = vec2<i32>(i32(bx), i32(by)) * 4;
+ let lands = est_lands(origin, centre);
+ let run_search = in_grid && lands;
+ let interior_s = all(origin >= vec2<i32>(2)) && all(origin + 6 <= size);
+ let sum_s = cs_sum_s[blk];
  var best_cost = 1e30;
  var best_ord = 0xffffffffu;
- if (in_grid) {
-  for (var k = lid.z; k < 289u; k += 16u) {
+ for (var base = 0u; base < 289u; base += 16u) {
+  let k = base + lid.x;
+  if (run_search && k < 289u) {
    let raw = select(select(k, k - 1u, k <= 144u), 144u, k == 0u);
    let ord = select(raw + 1u, 0u, k == 0u);
    let delta = vec2<i32>(i32(raw % 17u) - 8, i32(raw / 17u) - 8);
@@ -2547,52 +2687,75 @@ fn est_search_coarse(
    let d = abs(vec2<f32>(v) - camera);
    let pen = EST_SLOPE * (d.x + d.y);
    if (pen <= best_cost) {
-    let sad = cs_sad_tile(lid.xy, origin, v, delta, size, best_cost - pen);
-    if (sad >= 0.0) {
-     let cost = sad + pen;
-     if (cost < best_cost || (cost == best_cost && ord < best_ord)) {
-      best_cost = cost;
-      best_ord = ord;
+    var skip = false;
+    if (interior_s && all(origin + v >= vec2<i32>(2)) && all(origin + v + 6 <= size)) {
+     let t_tl = vec2<u32>(vec2<i32>(lxy) * 4 + delta + 8);
+     let sum_t = cs_vsum_t[t_tl.y * 29u + t_tl.x];
+     if (abs(sum_s - sum_t) + pen - 1e-3 > best_cost) { skip = true; }
+    }
+    if (!skip) {
+     let sad = cs_sad_tile(lxy, origin, v, delta, size, best_cost - pen);
+     if (sad >= 0.0) {
+      let cost = sad + pen;
+      if (cost < best_cost || (cost == best_cost && ord < best_ord)) {
+       best_cost = cost;
+       best_ord = ord;
+      }
      }
     }
    }
   }
- }
- cs_best_cost[li] = best_cost;
- cs_best_ord[li] = best_ord;
- workgroupBarrier();
- for (var stride = 8u; stride > 0u; stride >>= 1u) {
-  if (lid.z < stride) {
-   let oc = cs_best_cost[li + stride];
-   let oo = cs_best_ord[li + stride];
-   if (oc < cs_best_cost[li] || (oc == cs_best_cost[li] && oo < cs_best_ord[li])) {
-    cs_best_cost[li] = oc;
-    cs_best_ord[li] = oo;
+  for (var mask = 4u; mask > 0u; mask >>= 1u) {
+   let oc = subgroupShuffleXor(best_cost, mask);
+   let oo = subgroupShuffleXor(best_ord, mask);
+   if (oc < best_cost || (oc == best_cost && oo < best_ord)) {
+    best_cost = oc;
+    best_ord = oo;
    }
   }
-  workgroupBarrier();
+  if (sg_size >= 16u) {
+   let oc = subgroupShuffleXor(best_cost, 8u);
+   let oo = subgroupShuffleXor(best_ord, 8u);
+   if (oc < best_cost || (oc == best_cost && oo < best_ord)) {
+    best_cost = oc;
+    best_ord = oo;
+   }
+  }
  }
- if (lid.z != 0u || !in_grid) { return; }
- let win_ord = cs_best_ord[li];
- let win_raw = select(win_ord - 1u, 144u, win_ord == 0u);
- let delta = vec2<i32>(i32(win_raw % 17u) - 8, i32(win_raw / 17u) - 8);
- let best = centre + delta;
- if (!est_lands(origin, centre)) {
+ if (lid.x == 8u) {
+  cs_best_cost[blk] = best_cost;
+  cs_best_ord[blk] = best_ord;
+ }
+ workgroupBarrier();
+ if (lid.x != 0u || !in_grid) { return; }
+ if (sg_size < 16u) {
+  let oc = cs_best_cost[blk];
+  let oo = cs_best_ord[blk];
+  if (oc < best_cost || (oc == best_cost && oo < best_ord)) {
+   best_cost = oc;
+   best_ord = oo;
+  }
+ }
+ if (!lands) {
   let still = est_sad(s, origin, vec2<i32>(0)) < EST_STILL;
   let v = select(camera, vec2<f32>(0.0), still);
   let at = u32(pc.nb[1].z) + by * grid.x + bx;
   atomicStore(&out[at], est_pack(vec2<i32>(round(v * 32.0))));
   return;
  }
- let c0 = cs_sad_tile(lid.xy, origin, best, delta, size, 1e30);
+ let win_ord = best_ord;
+ let win_raw = select(win_ord - 1u, 144u, win_ord == 0u);
+ let delta = vec2<i32>(i32(win_raw % 17u) - 8, i32(win_raw / 17u) - 8);
+ let best = centre + delta;
+ let c0 = cs_sad_tile(lxy, origin, best, delta, size, 1e30);
  var f = vec2<f32>(best);
  let l = vec2<f32>(
-  cs_sad_tile(lid.xy, origin, best - vec2<i32>(1, 0), delta - vec2<i32>(1, 0), size, 1e30),
-  cs_sad_tile(lid.xy, origin, best - vec2<i32>(0, 1), delta - vec2<i32>(0, 1), size, 1e30),
+  cs_sad_tile(lxy, origin, best - vec2<i32>(1, 0), delta - vec2<i32>(1, 0), size, 1e30),
+  cs_sad_tile(lxy, origin, best - vec2<i32>(0, 1), delta - vec2<i32>(0, 1), size, 1e30),
  );
  let r = vec2<f32>(
-  cs_sad_tile(lid.xy, origin, best + vec2<i32>(1, 0), delta + vec2<i32>(1, 0), size, 1e30),
-  cs_sad_tile(lid.xy, origin, best + vec2<i32>(0, 1), delta + vec2<i32>(0, 1), size, 1e30),
+  cs_sad_tile(lxy, origin, best + vec2<i32>(1, 0), delta + vec2<i32>(1, 0), size, 1e30),
+  cs_sad_tile(lxy, origin, best + vec2<i32>(0, 1), delta + vec2<i32>(0, 1), size, 1e30),
  );
  let curve = l - 2.0 * c0 + r;
  let off_pic = max(l, r) >= vec2<f32>(1e8);
@@ -2606,6 +2769,7 @@ fn est_search_coarse(
 
 var<workgroup> es_tile_s: array<f32, 1296>;
 var<workgroup> es_tile_t: array<f32, 2304>;
+var<workgroup> es_parents: array<vec2<f32>, 36>;
 
 fn est_pen(v: vec2<i32>, pred: vec2<f32>, camera: vec2<f32>) -> f32 {
  let d = abs(vec2<f32>(v) - pred);
@@ -2693,24 +2857,67 @@ fn est_search(
   let p = t_origin + vec2<i32>(i32(idx % 48u), i32(idx / 48u));
   es_tile_t[idx] = est_at(1u - s, pc.count, p, size, off);
  }
+ let pgrid = vec2<i32>(i32(pc.nb[2].z), i32(pc.nb[2].w));
+ let poff = u32(pc.nb[1].y);
+ if (li < 36u) {
+  let pc_xy = vec2<i32>(i32(wg.x * 4u) + i32(li % 6u) - 1, i32(wg.y * 4u) + i32(li / 6u) - 1);
+  es_parents[li] = est_parent(pc_xy, pgrid, poff);
+ }
  workgroupBarrier();
  if (id.x >= grid.x || id.y >= grid.y) { return; }
  let origin = vec2<i32>(id.xy) * 4;
- let pgrid = vec2<i32>(i32(pc.nb[2].z), i32(pc.nb[2].w));
- let parent = vec2<i32>(id.xy / 2u);
- let poff = u32(pc.nb[1].y);
- let pred = est_parent(parent, pgrid, poff);
+ if (!est_lands(origin, cam_i)) {
+  let zero_sad = es_sad(s, lid.xy, origin, vec2<i32>(0), cam_i, size, off, 1e30);
+  let still = zero_sad < EST_STILL;
+  let v = select(camera, vec2<f32>(0.0), still);
+  let at = u32(pc.nb[1].z) + id.y * grid.x + id.x;
+  atomicStore(&out[at], est_pack(vec2<i32>(round(v * 32.0))));
+  return;
+ }
+ let p_lx = lid.x / 2u + 1u;
+ let p_ly = lid.y / 2u + 1u;
+ let pred = es_parents[p_ly * 6u + p_lx];
  var best = vec2<i32>(round(pred));
  var best_sad = es_sad(s, lid.xy, origin, best, cam_i, size, off, 1e30);
  var lowest = best_sad + est_pen(best, pred, camera);
- var zero_sad = select(-1.0, best_sad, all(best == vec2<i32>(0)));
  let origin_c = best;
  var seen_lo = 1u << 27u;
  var seen_hi = 0u;
- for (var y = -1; y <= 1; y++) {
-  for (var x = -1; x <= 1; x++) {
-   if (x == 0 && y == 0) { continue; }
-   let c = vec2<i32>(round(est_parent(parent + vec2<i32>(x, y), pgrid, poff)));
+ var card = vec4<f32>(-1.0);
+ var centre = best;
+ var centre_sad = best_sad;
+ if (!(lowest == 0.0 && all(best == cam_i))) {
+  for (var y = -1; y <= 1; y++) {
+   for (var x = -1; x <= 1; x++) {
+    if (x == 0 && y == 0) { continue; }
+    let c = vec2<i32>(round(es_parents[u32(i32(p_ly) + y) * 6u + u32(i32(p_lx) + x)]));
+    let sd = c - origin_c + 3;
+    var dup = false;
+    if (all(sd >= vec2<i32>(0)) && all(sd < vec2<i32>(8))) {
+     let bit = u32(sd.y * 8 + sd.x);
+     if (bit < 32u) {
+      let m = 1u << bit;
+      dup = (seen_lo & m) != 0u;
+      seen_lo |= m;
+     } else {
+      let m = 1u << (bit - 32u);
+      dup = (seen_hi & m) != 0u;
+      seen_hi |= m;
+     }
+    }
+    if (dup) { continue; }
+    let pen = est_pen(c, pred, camera);
+    if (pen < lowest) {
+     let sad = es_sad(s, lid.xy, origin, c, cam_i, size, off, lowest - pen);
+     if (sad >= 0.0) {
+      let cost = sad + pen;
+      if (cost < lowest) { lowest = cost; best = c; best_sad = sad; }
+     }
+    }
+   }
+  }
+  {
+   let c = vec2<i32>(0);
    let sd = c - origin_c + 3;
    var dup = false;
    if (all(sd >= vec2<i32>(0)) && all(sd < vec2<i32>(8))) {
@@ -2725,111 +2932,108 @@ fn est_search(
      seen_hi |= m;
     }
    }
-   if (dup) { continue; }
-   let pen = est_pen(c, pred, camera);
-   if (pen < lowest) {
-    let sad = es_sad(s, lid.xy, origin, c, cam_i, size, off, lowest - pen);
-    if (sad >= 0.0) {
-     if (all(c == vec2<i32>(0))) { zero_sad = sad; }
-     let cost = sad + pen;
-     if (cost < lowest) { lowest = cost; best = c; best_sad = sad; }
+   if (!dup) {
+    let pen = est_pen(c, pred, camera);
+    if (pen < lowest) {
+     let sad = es_sad(s, lid.xy, origin, c, cam_i, size, off, lowest - pen);
+     if (sad >= 0.0) {
+      let cost = sad + pen;
+      if (cost < lowest) { lowest = cost; best = c; best_sad = sad; }
+     }
     }
    }
   }
- }
- {
-  let c = vec2<i32>(0);
-  let sd = c - origin_c + 3;
-  var dup = false;
-  if (all(sd >= vec2<i32>(0)) && all(sd < vec2<i32>(8))) {
-   let bit = u32(sd.y * 8 + sd.x);
-   if (bit < 32u) {
-    let m = 1u << bit;
-    dup = (seen_lo & m) != 0u;
-    seen_lo |= m;
-   } else {
-    let m = 1u << (bit - 32u);
-    dup = (seen_hi & m) != 0u;
-    seen_hi |= m;
-   }
-  }
-  if (!dup) {
-   let pen = est_pen(c, pred, camera);
-   if (pen < lowest) {
-    let sad = es_sad(s, lid.xy, origin, c, cam_i, size, off, lowest - pen);
-    if (sad >= 0.0) {
-     zero_sad = sad;
-     let cost = sad + pen;
-     if (cost < lowest) { lowest = cost; best = c; best_sad = sad; }
-    }
-   }
-  }
- }
- let centre = best;
- // Test camera before the 5x5 neighbourhood so its tight bound prunes 5x5 candidates while keeping <= tie priority.
- if (any(cam_i != centre)) {
-  let sd = cam_i - origin_c + 3;
-  if (all(sd >= vec2<i32>(0)) && all(sd < vec2<i32>(8))) {
-   let bit = u32(sd.y * 8 + sd.x);
-   if (bit < 32u) { seen_lo |= 1u << bit; } else { seen_hi |= 1u << (bit - 32u); }
-  }
-  let cam_pen = est_pen(cam_i, pred, camera);
-  if (cam_pen <= lowest) {
-   let cam_sad = es_sad(s, lid.xy, origin, cam_i, cam_i, size, off, lowest - cam_pen);
-   if (cam_sad >= 0.0) {
-    if (all(cam_i == vec2<i32>(0))) { zero_sad = cam_sad; }
-    let cam_cost = cam_sad + cam_pen;
-    if (cam_cost <= lowest) { lowest = cam_cost; best = cam_i; best_sad = cam_sad; }
-   }
-  }
- }
- for (var y = -2; y <= 2; y++) {
-  for (var x = -2; x <= 2; x++) {
-   if (x == 0 && y == 0) { continue; }
-   let c = centre + vec2<i32>(x, y);
-   if (all(c == cam_i)) { continue; }
-   let sd = c - origin_c + 3;
+  centre = best;
+  if (any(cam_i != centre)) {
+   let sd = cam_i - origin_c + 3;
    if (all(sd >= vec2<i32>(0)) && all(sd < vec2<i32>(8))) {
     let bit = u32(sd.y * 8 + sd.x);
-    let seen = select((seen_hi & (1u << (bit - 32u))) != 0u, (seen_lo & (1u << bit)) != 0u, bit < 32u);
-    if (seen) { continue; }
+    if (bit < 32u) { seen_lo |= 1u << bit; } else { seen_hi |= 1u << (bit - 32u); }
    }
-   let pen = est_pen(c, pred, camera);
-   if (pen < lowest) {
-    let sad = es_sad(s, lid.xy, origin, c, cam_i, size, off, lowest - pen);
-    if (sad >= 0.0) {
-     if (all(c == vec2<i32>(0))) { zero_sad = sad; }
-     let cost = sad + pen;
-     if (cost < lowest) { lowest = cost; best = c; best_sad = sad; }
+   let cam_pen = est_pen(cam_i, pred, camera);
+   if (cam_pen <= lowest) {
+    let cam_sad = es_sad(s, lid.xy, origin, cam_i, cam_i, size, off, lowest - cam_pen);
+    if (cam_sad >= 0.0) {
+     let cam_cost = cam_sad + cam_pen;
+     if (cam_cost <= lowest) { lowest = cam_cost; best = cam_i; best_sad = cam_sad; }
     }
    }
   }
- }
- // A block the camera brings from past the edge has nothing to match in the other picture: it
- // goes with the camera, unless it stands still.
- if (!est_lands(origin, cam_i)) {
-  if (zero_sad < 0.0) {
-   zero_sad = es_sad(s, lid.xy, origin, vec2<i32>(0), cam_i, size, off, 1e30);
+  centre_sad = select(-1.0, best_sad, all(best == centre));
+  for (var y = -1; y <= 1; y++) {
+   for (var x = -1; x <= 1; x++) {
+    if (x == 0 && y == 0) { continue; }
+    let c = centre + vec2<i32>(x, y);
+    if (all(c == cam_i)) { continue; }
+    let sd = c - origin_c + 3;
+    if (all(sd >= vec2<i32>(0)) && all(sd < vec2<i32>(8))) {
+     let bit = u32(sd.y * 8 + sd.x);
+     let seen = select((seen_hi & (1u << (bit - 32u))) != 0u, (seen_lo & (1u << bit)) != 0u, bit < 32u);
+     if (seen) { continue; }
+    }
+    let pen = est_pen(c, pred, camera);
+    if (pen < lowest) {
+     let sad = es_sad(s, lid.xy, origin, c, cam_i, size, off, lowest - pen);
+     if (sad >= 0.0) {
+      if (y == 0 && x == -1) { card.x = sad; }
+      else if (y == 0 && x == 1) { card.y = sad; }
+      else if (x == 0 && y == -1) { card.z = sad; }
+      else if (x == 0 && y == 1) { card.w = sad; }
+      let cost = sad + pen;
+      if (cost < lowest) { lowest = cost; best = c; best_sad = sad; }
+     }
+    }
+   }
   }
-  let still = zero_sad < EST_STILL;
-  let v = select(camera, vec2<f32>(0.0), still);
-  let at = u32(pc.nb[1].z) + id.y * grid.x + id.x;
-  atomicStore(&out[at], est_pack(vec2<i32>(round(v * 32.0))));
-  return;
+  for (var y = -2; y <= 2; y++) {
+   for (var x = -2; x <= 2; x++) {
+    if (abs(x) <= 1 && abs(y) <= 1) { continue; }
+    let c = centre + vec2<i32>(x, y);
+    if (all(c == cam_i)) { continue; }
+    let sd = c - origin_c + 3;
+    if (all(sd >= vec2<i32>(0)) && all(sd < vec2<i32>(8))) {
+     let bit = u32(sd.y * 8 + sd.x);
+     let seen = select((seen_hi & (1u << (bit - 32u))) != 0u, (seen_lo & (1u << bit)) != 0u, bit < 32u);
+     if (seen) { continue; }
+    }
+    let pen = est_pen(c, pred, camera);
+    if (pen < lowest) {
+     let sad = es_sad(s, lid.xy, origin, c, cam_i, size, off, lowest - pen);
+     if (sad >= 0.0) {
+      let cost = sad + pen;
+      if (cost < lowest) { lowest = cost; best = c; best_sad = sad; }
+     }
+    }
+   }
+  }
  }
  // A parabola through the costs either side places the vector to a fraction; where the picture
  // says nothing along an axis (an edge parallel to it), the camera's motion (else the parent's)
  // stands there: that axis matches equally well everywhere.
  let c0 = best_sad;
  var f = vec2<f32>(best);
- let l = vec2<f32>(
-  es_sad(s, lid.xy, origin, best - vec2<i32>(1, 0), cam_i, size, off, 1e30),
-  es_sad(s, lid.xy, origin, best - vec2<i32>(0, 1), cam_i, size, off, 1e30),
- );
- let r = vec2<f32>(
-  es_sad(s, lid.xy, origin, best + vec2<i32>(1, 0), cam_i, size, off, 1e30),
-  es_sad(s, lid.xy, origin, best + vec2<i32>(0, 1), cam_i, size, off, 1e30),
- );
+ let diff_best = best - centre;
+ var lx = -1.0;
+ var ly = -1.0;
+ var rx = -1.0;
+ var ry = -1.0;
+ if (all(diff_best == vec2<i32>(0))) {
+  lx = card.x; rx = card.y; ly = card.z; ry = card.w;
+ } else if (diff_best.x == 1 && diff_best.y == 0) {
+  lx = centre_sad;
+ } else if (diff_best.x == -1 && diff_best.y == 0) {
+  rx = centre_sad;
+ } else if (diff_best.x == 0 && diff_best.y == 1) {
+  ly = centre_sad;
+ } else if (diff_best.x == 0 && diff_best.y == -1) {
+  ry = centre_sad;
+ }
+ if (lx < 0.0) { lx = es_sad(s, lid.xy, origin, best - vec2<i32>(1, 0), cam_i, size, off, 1e30); }
+ if (ly < 0.0) { ly = es_sad(s, lid.xy, origin, best - vec2<i32>(0, 1), cam_i, size, off, 1e30); }
+ if (rx < 0.0) { rx = es_sad(s, lid.xy, origin, best + vec2<i32>(1, 0), cam_i, size, off, 1e30); }
+ if (ry < 0.0) { ry = es_sad(s, lid.xy, origin, best + vec2<i32>(0, 1), cam_i, size, off, 1e30); }
+ let l = vec2<f32>(lx, ly);
+ let r = vec2<f32>(rx, ry);
  let curve = l - 2.0 * c0 + r;
  // A neighbour off the picture (1e9) has no cost to fit: that axis stays whole.
  let off_pic = max(l, r) >= vec2<f32>(1e8);
@@ -2844,7 +3048,8 @@ fn est_search(
 }
 
 var<workgroup> l0_tile_s: array<u32, 612>;
-var<workgroup> l0_tile_t: array<u32, 1008>;
+var<workgroup> l0_tile_t: array<u32, 960>;
+var<workgroup> l0_parents: array<vec2<f32>, 60>;
 
 fn l0_tex_u8(img: u32, q: vec2<i32>, size: vec2<i32>) -> u32 {
  let c = clamp(q, vec2<i32>(0), size - 1);
@@ -2874,37 +3079,37 @@ fn l0_sad(s: u32, lxy: vec2<u32>, origin: vec2<i32>, v: vec2<i32>, cam_i: vec2<i
   var sum_i = 0;
   if (rem == 0u) {
    var sr = sy0 * 17u + lxy.x;
-   var tr = ty0 * 21u + twx;
+   var tr = ty0 * 20u + twx;
    for (var j = 0u; j < 4u; j++) {
     sum_i += u8x4_sad(l0_tile_s[sr], l0_tile_t[tr])
            + u8x4_sad(l0_tile_s[sr + 1u], l0_tile_t[tr + 1u])
-           + u8x4_sad(l0_tile_s[sr + 17u], l0_tile_t[tr + 21u])
-           + u8x4_sad(l0_tile_s[sr + 18u], l0_tile_t[tr + 22u]);
+           + u8x4_sad(l0_tile_s[sr + 17u], l0_tile_t[tr + 20u])
+           + u8x4_sad(l0_tile_s[sr + 18u], l0_tile_t[tr + 21u]);
     if (sum_i > max_sum_i) { return -1.0; }
     sr += 34u;
-    tr += 42u;
+    tr += 40u;
    }
   } else {
    let sh = rem * 8u;
    let inv = 32u - sh;
    var sr = sy0 * 17u + lxy.x;
-   var tr = ty0 * 21u + twx;
+   var tr = ty0 * 20u + twx;
    for (var j = 0u; j < 4u; j++) {
     let w0 = l0_tile_t[tr];
     let w1 = l0_tile_t[tr + 1u];
     let w2 = l0_tile_t[tr + 2u];
     let t0 = (w0 >> sh) | (w1 << inv);
     let t1 = (w1 >> sh) | (w2 << inv);
-    let u0 = l0_tile_t[tr + 21u];
-    let u1 = l0_tile_t[tr + 22u];
-    let u2 = l0_tile_t[tr + 23u];
+    let u0 = l0_tile_t[tr + 20u];
+    let u1 = l0_tile_t[tr + 21u];
+    let u2 = l0_tile_t[tr + 22u];
     let q0 = (u0 >> sh) | (u1 << inv);
     let q1 = (u1 >> sh) | (u2 << inv);
     sum_i += u8x4_sad(l0_tile_s[sr], t0) + u8x4_sad(l0_tile_s[sr + 1u], t1)
            + u8x4_sad(l0_tile_s[sr + 17u], q0) + u8x4_sad(l0_tile_s[sr + 18u], q1);
     if (sum_i > max_sum_i) { return -1.0; }
     sr += 34u;
-    tr += 42u;
+    tr += 40u;
    }
   }
   return f32(sum_i) / 255.0;
@@ -2921,7 +3126,7 @@ fn l0_sad(s: u32, lxy: vec2<u32>, origin: vec2<i32>, v: vec2<i32>, cam_i: vec2<i
   let t_base = s_base + d_cam + 6;
   for (var j = lo.y; j < hi.y; j++) {
    let sr = u32(s_base.y + j) * 17u;
-   let tr = u32(t_base.y + j) * 21u;
+   let tr = u32(t_base.y + j) * 20u;
    for (var i = lo.x; i < hi.x; i++) {
     let sx = u32(s_base.x + i);
     let tx = u32(t_base.x + i);
@@ -2984,26 +3189,70 @@ fn est_search_l0(
   for (var k = 0u; k < 4u; k++) {
    w |= l0_tex_u8(1u - s, vec2<i32>(px0 + i32(k), py), size) << (k * 8u);
   }
-  l0_tile_t[ty * 21u + wx] = w;
+  l0_tile_t[idx] = w;
+ }
+ let pgrid = vec2<i32>(i32(pc.nb[2].z), i32(pc.nb[2].w));
+ let poff = u32(pc.nb[1].y);
+ if (li < 60u) {
+  let pc_xy = vec2<i32>(i32(wg.x * 8u) + i32(li % 10u) - 1, i32(wg.y * 4u) + i32(li / 10u) - 1);
+  l0_parents[li] = est_parent(pc_xy, pgrid, poff);
  }
  workgroupBarrier();
  if (id.x >= grid.x || id.y >= grid.y) { return; }
  let origin = vec2<i32>(id.xy) * 4;
- let pgrid = vec2<i32>(i32(pc.nb[2].z), i32(pc.nb[2].w));
- let parent = vec2<i32>(id.xy / 2u);
- let poff = u32(pc.nb[1].y);
- let pred = est_parent(parent, pgrid, poff);
+ if (!est_lands(origin, cam_i)) {
+  let zero_sad = l0_sad(s, lid.xy, origin, vec2<i32>(0), cam_i, size, 1e30);
+  let still = zero_sad < EST_STILL;
+  let v = select(camera, vec2<f32>(0.0), still);
+  let vv = vec2<i32>(round(v * 32.0));
+  if (s == 0u) { textureStore(target_flow0, vec2<i32>(id.xy), vec4<i32>(vv, 0, 0)); }
+  else { textureStore(target_flow1, vec2<i32>(id.xy), vec4<i32>(vv, 0, 0)); }
+  return;
+ }
+ let p_lx = lid.x / 2u + 1u;
+ let p_ly = lid.y / 2u + 1u;
+ let pred = l0_parents[p_ly * 10u + p_lx];
  var best = vec2<i32>(round(pred));
  var best_sad = l0_sad(s, lid.xy, origin, best, cam_i, size, 1e30);
  var lowest = best_sad + est_pen(best, pred, camera);
- var zero_sad = select(-1.0, best_sad, all(best == vec2<i32>(0)));
  let origin_c = best;
  var seen_lo = 1u << 27u;
  var seen_hi = 0u;
- for (var y = -1; y <= 1; y++) {
-  for (var x = -1; x <= 1; x++) {
-   if (x == 0 && y == 0) { continue; }
-   let c = vec2<i32>(round(est_parent(parent + vec2<i32>(x, y), pgrid, poff)));
+ var card = vec4<f32>(-1.0);
+ var centre = best;
+ var centre_sad = best_sad;
+ if (!(lowest == 0.0 && all(best == cam_i))) {
+  for (var y = -1; y <= 1; y++) {
+   for (var x = -1; x <= 1; x++) {
+    if (x == 0 && y == 0) { continue; }
+    let c = vec2<i32>(round(l0_parents[u32(i32(p_ly) + y) * 10u + u32(i32(p_lx) + x)]));
+    let sd = c - origin_c + 3;
+    var dup = false;
+    if (all(sd >= vec2<i32>(0)) && all(sd < vec2<i32>(8))) {
+     let bit = u32(sd.y * 8 + sd.x);
+     if (bit < 32u) {
+      let m = 1u << bit;
+      dup = (seen_lo & m) != 0u;
+      seen_lo |= m;
+     } else {
+      let m = 1u << (bit - 32u);
+      dup = (seen_hi & m) != 0u;
+      seen_hi |= m;
+     }
+    }
+    if (dup) { continue; }
+    let pen = est_pen(c, pred, camera);
+    if (pen < lowest) {
+     let sad = l0_sad(s, lid.xy, origin, c, cam_i, size, lowest - pen);
+     if (sad >= 0.0) {
+      let cost = sad + pen;
+      if (cost < lowest) { lowest = cost; best = c; best_sad = sad; }
+     }
+    }
+   }
+  }
+  {
+   let c = vec2<i32>(0);
    let sd = c - origin_c + 3;
    var dup = false;
    if (all(sd >= vec2<i32>(0)) && all(sd < vec2<i32>(8))) {
@@ -3018,105 +3267,105 @@ fn est_search_l0(
      seen_hi |= m;
     }
    }
-   if (dup) { continue; }
-   let pen = est_pen(c, pred, camera);
-   if (pen < lowest) {
-    let sad = l0_sad(s, lid.xy, origin, c, cam_i, size, lowest - pen);
-    if (sad >= 0.0) {
-     if (all(c == vec2<i32>(0))) { zero_sad = sad; }
-     let cost = sad + pen;
-     if (cost < lowest) { lowest = cost; best = c; best_sad = sad; }
+   if (!dup) {
+    let pen = est_pen(c, pred, camera);
+    if (pen < lowest) {
+     let sad = l0_sad(s, lid.xy, origin, c, cam_i, size, lowest - pen);
+     if (sad >= 0.0) {
+      let cost = sad + pen;
+      if (cost < lowest) { lowest = cost; best = c; best_sad = sad; }
+     }
     }
    }
   }
- }
- {
-  let c = vec2<i32>(0);
-  let sd = c - origin_c + 3;
-  var dup = false;
-  if (all(sd >= vec2<i32>(0)) && all(sd < vec2<i32>(8))) {
-   let bit = u32(sd.y * 8 + sd.x);
-   if (bit < 32u) {
-    let m = 1u << bit;
-    dup = (seen_lo & m) != 0u;
-    seen_lo |= m;
-   } else {
-    let m = 1u << (bit - 32u);
-    dup = (seen_hi & m) != 0u;
-    seen_hi |= m;
-   }
-  }
-  if (!dup) {
-   let pen = est_pen(c, pred, camera);
-   if (pen < lowest) {
-    let sad = l0_sad(s, lid.xy, origin, c, cam_i, size, lowest - pen);
-    if (sad >= 0.0) {
-     zero_sad = sad;
-     let cost = sad + pen;
-     if (cost < lowest) { lowest = cost; best = c; best_sad = sad; }
-    }
-   }
-  }
- }
- let centre = best;
- if (any(cam_i != centre)) {
-  let sd = cam_i - origin_c + 3;
-  if (all(sd >= vec2<i32>(0)) && all(sd < vec2<i32>(8))) {
-   let bit = u32(sd.y * 8 + sd.x);
-   if (bit < 32u) { seen_lo |= 1u << bit; } else { seen_hi |= 1u << (bit - 32u); }
-  }
-  let cam_pen = est_pen(cam_i, pred, camera);
-  if (cam_pen <= lowest) {
-   let cam_sad = l0_sad(s, lid.xy, origin, cam_i, cam_i, size, lowest - cam_pen);
-   if (cam_sad >= 0.0) {
-    if (all(cam_i == vec2<i32>(0))) { zero_sad = cam_sad; }
-    let cam_cost = cam_sad + cam_pen;
-    if (cam_cost <= lowest) { lowest = cam_cost; best = cam_i; best_sad = cam_sad; }
-   }
-  }
- }
- for (var y = -2; y <= 2; y++) {
-  for (var x = -2; x <= 2; x++) {
-   if (x == 0 && y == 0) { continue; }
-   let c = centre + vec2<i32>(x, y);
-   if (all(c == cam_i)) { continue; }
-   let sd = c - origin_c + 3;
+  centre = best;
+  if (any(cam_i != centre)) {
+   let sd = cam_i - origin_c + 3;
    if (all(sd >= vec2<i32>(0)) && all(sd < vec2<i32>(8))) {
     let bit = u32(sd.y * 8 + sd.x);
-    let seen = select((seen_hi & (1u << (bit - 32u))) != 0u, (seen_lo & (1u << bit)) != 0u, bit < 32u);
-    if (seen) { continue; }
+    if (bit < 32u) { seen_lo |= 1u << bit; } else { seen_hi |= 1u << (bit - 32u); }
    }
-   let pen = est_pen(c, pred, camera);
-   if (pen < lowest) {
-    let sad = l0_sad(s, lid.xy, origin, c, cam_i, size, lowest - pen);
-    if (sad >= 0.0) {
-     if (all(c == vec2<i32>(0))) { zero_sad = sad; }
-     let cost = sad + pen;
-     if (cost < lowest) { lowest = cost; best = c; best_sad = sad; }
+   let cam_pen = est_pen(cam_i, pred, camera);
+   if (cam_pen <= lowest) {
+    let cam_sad = l0_sad(s, lid.xy, origin, cam_i, cam_i, size, lowest - cam_pen);
+    if (cam_sad >= 0.0) {
+     let cam_cost = cam_sad + cam_pen;
+     if (cam_cost <= lowest) { lowest = cam_cost; best = cam_i; best_sad = cam_sad; }
     }
    }
   }
- }
- if (!est_lands(origin, cam_i)) {
-  if (zero_sad < 0.0) {
-   zero_sad = l0_sad(s, lid.xy, origin, vec2<i32>(0), cam_i, size, 1e30);
+  centre_sad = select(-1.0, best_sad, all(best == centre));
+  for (var y = -1; y <= 1; y++) {
+   for (var x = -1; x <= 1; x++) {
+    if (x == 0 && y == 0) { continue; }
+    let c = centre + vec2<i32>(x, y);
+    if (all(c == cam_i)) { continue; }
+    let sd = c - origin_c + 3;
+    if (all(sd >= vec2<i32>(0)) && all(sd < vec2<i32>(8))) {
+     let bit = u32(sd.y * 8 + sd.x);
+     let seen = select((seen_hi & (1u << (bit - 32u))) != 0u, (seen_lo & (1u << bit)) != 0u, bit < 32u);
+     if (seen) { continue; }
+    }
+    let pen = est_pen(c, pred, camera);
+    if (pen < lowest) {
+     let sad = l0_sad(s, lid.xy, origin, c, cam_i, size, lowest - pen);
+     if (sad >= 0.0) {
+      if (y == 0 && x == -1) { card.x = sad; }
+      else if (y == 0 && x == 1) { card.y = sad; }
+      else if (x == 0 && y == -1) { card.z = sad; }
+      else if (x == 0 && y == 1) { card.w = sad; }
+      let cost = sad + pen;
+      if (cost < lowest) { lowest = cost; best = c; best_sad = sad; }
+     }
+    }
+   }
   }
-  let still = zero_sad < EST_STILL;
-  let v = select(camera, vec2<f32>(0.0), still);
-  let at = u32(pc.nb[1].z) + id.y * grid.x + id.x;
-  atomicStore(&out[at], est_pack(vec2<i32>(round(v * 32.0))));
-  return;
+  for (var y = -2; y <= 2; y++) {
+   for (var x = -2; x <= 2; x++) {
+    if (abs(x) <= 1 && abs(y) <= 1) { continue; }
+    let c = centre + vec2<i32>(x, y);
+    if (all(c == cam_i)) { continue; }
+    let sd = c - origin_c + 3;
+    if (all(sd >= vec2<i32>(0)) && all(sd < vec2<i32>(8))) {
+     let bit = u32(sd.y * 8 + sd.x);
+     let seen = select((seen_hi & (1u << (bit - 32u))) != 0u, (seen_lo & (1u << bit)) != 0u, bit < 32u);
+     if (seen) { continue; }
+    }
+    let pen = est_pen(c, pred, camera);
+    if (pen < lowest) {
+     let sad = l0_sad(s, lid.xy, origin, c, cam_i, size, lowest - pen);
+     if (sad >= 0.0) {
+      let cost = sad + pen;
+      if (cost < lowest) { lowest = cost; best = c; best_sad = sad; }
+     }
+    }
+   }
+  }
  }
  let c0 = best_sad;
  var f = vec2<f32>(best);
- let l = vec2<f32>(
-  l0_sad(s, lid.xy, origin, best - vec2<i32>(1, 0), cam_i, size, 1e30),
-  l0_sad(s, lid.xy, origin, best - vec2<i32>(0, 1), cam_i, size, 1e30),
- );
- let r = vec2<f32>(
-  l0_sad(s, lid.xy, origin, best + vec2<i32>(1, 0), cam_i, size, 1e30),
-  l0_sad(s, lid.xy, origin, best + vec2<i32>(0, 1), cam_i, size, 1e30),
- );
+ let diff_best = best - centre;
+ var lx = -1.0;
+ var ly = -1.0;
+ var rx = -1.0;
+ var ry = -1.0;
+ if (all(diff_best == vec2<i32>(0))) {
+  lx = card.x; rx = card.y; ly = card.z; ry = card.w;
+ } else if (diff_best.x == 1 && diff_best.y == 0) {
+  lx = centre_sad;
+ } else if (diff_best.x == -1 && diff_best.y == 0) {
+  rx = centre_sad;
+ } else if (diff_best.x == 0 && diff_best.y == 1) {
+  ly = centre_sad;
+ } else if (diff_best.x == 0 && diff_best.y == -1) {
+  ry = centre_sad;
+ }
+ if (lx < 0.0) { lx = l0_sad(s, lid.xy, origin, best - vec2<i32>(1, 0), cam_i, size, 1e30); }
+ if (ly < 0.0) { ly = l0_sad(s, lid.xy, origin, best - vec2<i32>(0, 1), cam_i, size, 1e30); }
+ if (rx < 0.0) { rx = l0_sad(s, lid.xy, origin, best + vec2<i32>(1, 0), cam_i, size, 1e30); }
+ if (ry < 0.0) { ry = l0_sad(s, lid.xy, origin, best + vec2<i32>(0, 1), cam_i, size, 1e30); }
+ let l = vec2<f32>(lx, ly);
+ let r = vec2<f32>(rx, ry);
  let curve = l - 2.0 * c0 + r;
  let off_pic = max(l, r) >= vec2<f32>(1e8);
  let fit = select(clamp(0.5 * (l - r) / max(curve, vec2<f32>(1e-4)), vec2<f32>(-0.5), vec2<f32>(0.5)), vec2<f32>(0.0), off_pic);
@@ -3125,8 +3374,9 @@ fn est_search_l0(
  let near_parent = abs(pred - f) <= vec2<f32>(1.0);
  let fallback = select(f + fit, select(pred, camera, near_camera), near_camera | near_parent);
  f = select(f + fit, fallback, flat);
- let at = u32(pc.nb[1].z) + id.y * grid.x + id.x;
- atomicStore(&out[at], est_pack(vec2<i32>(round(f * 32.0))));
+ let vv = vec2<i32>(round(f * 32.0));
+ if (s == 0u) { textureStore(target_flow0, vec2<i32>(id.xy), vec4<i32>(vv, 0, 0)); }
+ else { textureStore(target_flow1, vec2<i32>(id.xy), vec4<i32>(vv, 0, 0)); }
 }
 // Below this curvature (SAD of the 8x8 window, luma 0..1) an axis carries no position.
 const EST_FLAT: f32 = 0.5;
@@ -3141,15 +3391,19 @@ fn est_upsample_l2(@builtin(global_invocation_id) id: vec3<u32>) {
  if (id.x >= grid0.x || id.y >= grid0.y) { return; }
  let grid2 = vec2<u32>(u32(pc.nb[2].z), u32(pc.nb[2].w));
  let q = clamp(id.xy / 4u, vec2<u32>(0u), grid2 - 1u);
- let v2 = est_unpack(atomicLoad(&out[u32(pc.nb[1].y) + q.y * grid2.x + q.x]));
- let v0 = clamp(v2 * 4, vec2<i32>(-32767), vec2<i32>(32767));
- atomicStore(&out[u32(pc.nb[1].z) + id.y * grid0.x + id.x], est_pack(v0));
+ let q_idx = q.y * grid2.x + q.x;
+ let v2_f = est_unpack(atomicLoad(&out[u32(pc.nb[1].y) + q_idx]));
+ let v0_f = clamp(v2_f * 4, vec2<i32>(-32767), vec2<i32>(32767));
+ textureStore(target_flow0, vec2<i32>(id.xy), vec4<i32>(v0_f, 0, 0));
+ let v2_b = est_unpack(atomicLoad(&out[u32(pc.nb[1].z) + q_idx]));
+ let v0_b = clamp(v2_b * 4, vec2<i32>(-32767), vec2<i32>(32767));
+ textureStore(target_flow1, vec2<i32>(id.xy), vec4<i32>(v0_b, 0, 0));
 }
 
 // The camera by the whole picture, as a viewer judges it: spatial 16x16 tiles × 16-candidate chunks
 // accumulate into fixed-point u32 sums in `out[sums..]`.
 var<workgroup> global_tile_b: array<f32, 1296>;
-var<workgroup> global_sums4: array<vec4<f32>, 256>;
+var<workgroup> global_sums4: array<vec4<f32>, 32>;
 fn est_centre(level: u32) -> vec2<i32> {
  if (pc.nb[2].z > 0.5) { return vec2<i32>(0); } // the first search starts from no motion
  return vec2<i32>(round(vec2<f32>(est_unpack(atomicLoad(&out[u32(pc.nb[1].y)]))) / 32.0 / f32(1u << level)));
@@ -3161,7 +3415,12 @@ fn est_centre(level: u32) -> vec2<i32> {
 // smoothed flat.
 const EST_CLIP: f32 = 0.15;
 @compute @workgroup_size(256)
-fn est_global(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+fn est_global(
+ @builtin(workgroup_id) wg: vec3<u32>,
+ @builtin(local_invocation_index) li: u32,
+ @builtin(subgroup_invocation_id) sg_li: u32,
+ @builtin(subgroup_size) sg_size: u32,
+) {
  let r = i32(pc.nb[2].x);
  let side = 2 * r + 1;
  let has_still = pc.nb[2].z > 0.5;
@@ -3235,16 +3494,16 @@ fn est_global(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_in
     v3 = min(abs(a_val - b_val), clip);
    }
   }
-  global_sums4[li] = vec4<f32>(v0, v1, v2, v3);
+  let wsum = subgroupAdd(vec4<f32>(v0, v1, v2, v3));
+  if (sg_li == 0u) { global_sums4[li / sg_size] = wsum; }
   workgroupBarrier();
-  for (var k = 128u; k > 0u; k >>= 1u) {
-   if (li < k) { global_sums4[li] += global_sums4[li + k]; }
-   workgroupBarrier();
-  }
   if (li < 4u) {
    let cand = base_c + li;
    if (cand < wg_end) {
-    let q = u32(round(global_sums4[0][li] * 4096.0));
+    let num_sg = (256u + sg_size - 1u) / sg_size;
+    var sum = 0.0;
+    for (var k = 0u; k < num_sg; k++) { sum += global_sums4[k][li]; }
+    let q = u32(round(sum * 4096.0));
     if (q > 0u) { atomicAdd(&out[u32(pc.nb[1].z) + cand], q); }
    }
   }
