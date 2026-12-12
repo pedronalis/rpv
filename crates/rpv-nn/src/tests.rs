@@ -2444,3 +2444,42 @@ fn rife_color_matrix_mapping_and_hold_reduction_bounds() {
     assert!(final_s.contains("p.full == 0u"));
     assert!(final_s.contains("p.matrix == 1u"));
 }
+
+#[test]
+fn parse_header_only_matches_full_parse_and_rejects_corrupted_weights() {
+    let bytes = include_bytes!("../selftest/model.rpvnn");
+    let hash = crate::sha256(bytes);
+    let full = Model::parse(bytes, &hash).unwrap();
+    let meta = Model::parse_header_only(bytes, &hash).unwrap();
+    assert_eq!(meta.steps(), full.steps());
+    assert_eq!(meta.layout_digest(), full.layout_digest());
+    assert_eq!(meta.scale(), full.scale());
+    assert_eq!(meta.input_channels(), full.input_channels());
+    assert_eq!(meta.has_int8(), full.has_int8());
+
+    let dir =
+        std::env::temp_dir().join(format!("rpv-nn-hdr-{}-{}", std::process::id(), bytes.len()));
+    let _ = std::fs::create_dir_all(&dir);
+    let ok_path = dir.join("ok.rpvnn");
+    std::fs::write(&ok_path, bytes).unwrap();
+    let file_meta = Model::parse_header_only_file(&ok_path, &hash).unwrap();
+    assert_eq!(file_meta, meta);
+
+    let bad_path = dir.join("bad.rpvnn");
+    let mut corrupt = bytes.to_vec();
+    *corrupt.last_mut().unwrap() ^= 0xff;
+    std::fs::write(&bad_path, &corrupt).unwrap();
+    assert!(matches!(
+        Model::parse_header_only_file(&bad_path, &hash),
+        Err(Error::Sha256Mismatch)
+    ));
+    assert!(matches!(
+        Model::parse_header_only(&corrupt, &hash),
+        Err(Error::Sha256Mismatch)
+    ));
+    let trunc_path = dir.join("trunc.rpvnn");
+    std::fs::write(&trunc_path, &bytes[..bytes.len() - 4]).unwrap();
+    let bad_hash = crate::sha256(&bytes[..bytes.len() - 4]);
+    assert!(Model::parse_header_only_file(&trunc_path, &bad_hash).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}

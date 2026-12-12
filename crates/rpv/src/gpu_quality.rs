@@ -116,7 +116,11 @@ pub(super) struct NeuralState {
     content: ContentLatch,
     pub(super) plans: Option<(Net, [u32; 2], Rc<RefCell<rpv_nn::Plan>>)>,
     /// The 1x anime shaders compiled by the plan worker.
-    prepared: Option<PreparedShaders>,
+    prepared: Option<Arc<PreparedShaders>>,
+    /// Persistent `rpv-nn` shader/pipeline bank shared across plans and files on this GPU.
+    pub(super) nn_bank: Option<Arc<rpv_nn::PipelineBank>>,
+    /// Small MRU/LRU cache (oldest at index 0) of compiled `PreparedShaders` keyed by `Settings`.
+    pub(super) shader_cache: Vec<Arc<PreparedShaders>>,
     /// The cost entry the plan above was made from, when it came from the cache: removed if the
     /// plan proves wrong for the file, so the next open measures again.
     cost_entry: Option<std::path::PathBuf>,
@@ -485,12 +489,13 @@ fn build_paired(
             closing()?;
             let mut r = rife.borrow_mut();
             r.push(true);
-            // One run per call, so the stop flag is seen between runs: 4 x (4 + 1) warm-up runs, then
-            // 15 timed ones whose per-step minimum is the cost: the median came out 18% high beside
-            // the first pictures' draws on a card just out of idle, and cut the run into 5 slices.
-            for _ in 0..4 {
+            // One run per call, so the stop flag is seen between runs: 10 x (1 + 1) warm-up runs,
+            // then 15 timed ones whose per-step minimum is the cost: the median came out 18% high
+            // beside the first pictures' draws on a card just out of idle, and cut the run into 5
+            // slices.
+            for _ in 0..10 {
                 closing()?;
-                r.measure_steps(queue, family, bits, 4, 1).map_err(e)?;
+                r.measure_steps(queue, family, bits, 1, 1).map_err(e)?;
             }
             let mut samples = Vec::with_capacity(15);
             for _ in 0..15 {
@@ -559,7 +564,7 @@ struct Done {
     outcome: Result<(rpv_nn::Plan, Vec<f64>), String>,
     /// The cache entry the costs were taken from (none when they were measured).
     cost_entry: Option<std::path::PathBuf>,
-    prepared: Option<PreparedShaders>,
+    prepared: Option<Arc<PreparedShaders>>,
 }
 struct Job {
     net: Net,
@@ -595,6 +600,8 @@ impl NeuralState {
             content: ContentLatch::default(),
             plans: None,
             prepared: None,
+            nn_bank: None,
+            shader_cache: vec![],
             cost_entry: None,
             cuts: vec![],
             costs: vec![],
@@ -700,11 +707,36 @@ impl NeuralState {
         }
         self.prepared.take();
     }
+    fn cache_prepared_shaders(&mut self, shaders: Arc<PreparedShaders>) {
+        lru_insert(&mut self.shader_cache, 8, shaders, |a, b| {
+            a.settings() == b.settings()
+        });
+    }
+    fn take_cached_shaders(&mut self, settings: &Settings) -> Option<Arc<PreparedShaders>> {
+        lru_touch(&mut self.shader_cache, |s| s.settings() == settings).map(Arc::clone)
+    }
+    fn has_cached_shaders(&self, settings: &Settings) -> bool {
+        self.shader_cache.iter().any(|s| s.settings() == settings)
+    }
+}
+fn lru_insert<T>(entries: &mut Vec<T>, cap: usize, item: T, same: impl Fn(&T, &T) -> bool) {
+    entries.retain(|existing| !same(existing, &item));
+    entries.push(item);
+    while entries.len() > cap {
+        entries.remove(0);
+    }
+}
+fn lru_touch<T>(entries: &mut Vec<T>, matches: impl Fn(&T) -> bool) -> Option<&T> {
+    let idx = entries.iter().position(matches)?;
+    let hit = entries.remove(idx);
+    entries.push(hit);
+    entries.last()
 }
 /// The plan, the way a worker makes it: the device check the first time, the memory, and the
 /// cost of each step. Each queue submission takes the submit lock by itself (`Owner`).
 struct Request {
     ctx: Arc<rpv_vkvideo::DeviceContext>,
+    bank: Arc<rpv_nn::PipelineBank>,
     net: Net,
     fma: bool,
     coop: bool,
@@ -717,6 +749,7 @@ struct Request {
     timestamp_bits: u32,
     model: neural::ValidatedNet,
     extent: [u32; 2],
+    present_ns: Option<u64>,
     check_device: bool,
     /// Where the costs of a plan are kept and under which key; none: measure every time.
     costs: Option<(plan_cost::Cache, plan_cost::Key)>,
@@ -771,35 +804,16 @@ fn build_plan(r: Request, stop: &std::sync::atomic::AtomicBool) -> Done {
             .model
             .load()
             .map_err(|e| format!("network off at {w}x{h}, {e}"))?;
-        let mut plan = if r.net == Net::Restore1xAnime {
-            rpv_nn::Plan::new_with_bank_options_public(
-                owner.clone(),
-                &parsed,
-                r.extent,
-                rpv_nn::Precision::Int8,
-                nn_budget,
-                Arc::new(
-                    rpv_nn::PipelineBank::new(owner.clone())
-                        .map_err(|e| format!("network off at {w}x{h}, {e}"))?,
-                ),
-                true,
-                true,
-            )
-        } else {
-            rpv_nn::Plan::new_with_bank_options_public(
-                owner.clone(),
-                &parsed,
-                r.extent,
-                rpv_nn::Precision::Int8,
-                nn_budget,
-                Arc::new(
-                    rpv_nn::PipelineBank::new(owner.clone())
-                        .map_err(|e| format!("network off at {w}x{h}, {e}"))?,
-                ),
-                false,
-                true,
-            )
-        }
+        let mut plan = rpv_nn::Plan::new_with_bank_options_public(
+            owner.clone(),
+            &parsed,
+            r.extent,
+            rpv_nn::Precision::Int8,
+            nn_budget,
+            r.bank,
+            r.net == Net::Restore1xAnime,
+            true,
+        )
         .map_err(|e| format!("network off at {w}x{h}, {e}"))?;
         // Free FP32 `Model::consts` from RAM as soon as weights are uploaded to GPU memory.
         drop(parsed);
@@ -807,27 +821,20 @@ fn build_plan(r: Request, stop: &std::sync::atomic::AtomicBool) -> Done {
             return Err("network off, the player is closing".to_string());
         }
         let measure = |plan: &mut rpv_nn::Plan| {
-            // An uncached R1L pass can be longer than the display period.
-            // Render submissions can run between small calibration batches.
-            let result = if r.net == Net::Restore1xAnime {
-                plan.measure_step_batches(
-                    r.queue,
-                    r.queue_family,
-                    r.timestamp_bits,
-                    20,
-                    15,
-                    2,
-                    || stop.load(Relaxed),
-                )
-            } else {
-                plan.measure_steps(r.queue, r.queue_family, r.timestamp_bits, 20, 15)
-            };
-            result.map_err(|e| format!("network off, steps not measured: {e}"))
+            // An uncached pass can exceed a display refresh period; batch calibration polls `stop`
+            // and yields between small runs while keeping the per-step median.
+            plan.measure_step_batches(r.queue, r.queue_family, r.timestamp_bits, 20, 15, 2, || {
+                stop.load(Relaxed)
+            })
+            .map_err(|e| format!("network off, steps not measured: {e}"))
         };
         let store = |counts: &[u32], costs: &[f64]| {
             if !stop.load(Relaxed)
                 && let Some((cache, key)) = &r.costs
-                && plan_cost::worth_storing(costs, neural_slices::slice_budget_ms(false))
+                && plan_cost::worth_storing(
+                    costs,
+                    neural_slices::step_ceiling_ms(r.net, r.present_ns),
+                )
             {
                 let entry = plan_cost::Entry {
                     counts: counts.to_vec(),
@@ -877,7 +884,7 @@ fn build_plan(r: Request, stop: &std::sync::atomic::AtomicBool) -> Done {
         if outcome.is_err() || stop.load(Relaxed) {
             return None;
         }
-        PreparedShaders::new(owner, &settings).ok()
+        PreparedShaders::new(owner, &settings).ok().map(Arc::new)
     });
     Done {
         device_ok,
@@ -1045,7 +1052,7 @@ impl Quality {
         storage16: bool,
         has_memory_budget: bool,
         net: Option<(Net, SlicedPlan)>,
-        prepared: Option<PreparedShaders>,
+        prepared: Option<Arc<PreparedShaders>>,
     ) -> ImageResult<Self> {
         let mut pipeline = Pipeline::with_prepared_shaders(
             Arc::new(Owner {
@@ -1248,7 +1255,7 @@ impl Gpu {
                 let n = &mut self.quality_neural;
                 let (net, extent, plan) = n.plans.as_ref().unwrap();
                 let (net, extent, plan) = (*net, *extent, plan.clone());
-                if let Some(q) = self.quality.as_mut()
+                if let Some(q) = self.pending_2x.as_mut().or(self.quality.as_mut())
                     && q.sliced.as_ref().is_some_and(|p| Rc::ptr_eq(p, &plan))
                     && let Some(s) = q.slicer.as_mut()
                     && n.cuts != cut.restore_cuts
@@ -1287,29 +1294,32 @@ impl Gpu {
             return;
         };
         let (net, extent, plan) = (*net, *extent, plan.clone());
-        let n = &mut self.quality_neural;
-        let Some((budget, cuts)) =
-            neural_slices::restoration_cut_for(net, &n.costs, n.frame_draws, n.present_ns)
-        else {
-            return;
+        let (budget, cuts, old_cuts_len) = {
+            let n = &self.quality_neural;
+            let Some((budget, cuts)) =
+                neural_slices::restoration_cut_for(net, &n.costs, n.frame_draws, n.present_ns)
+            else {
+                return;
+            };
+            if cuts == n.cuts {
+                return;
+            }
+            (budget, cuts, n.cuts.len())
         };
-        if cuts == n.cuts {
-            return;
-        }
         eprintln!(
             "rpv: neural plan {net:?} {}x{} cut anew slices={} budget_ms={budget:.2} (was {}), no rebuild",
             extent[0],
             extent[1],
             cuts.len(),
-            n.cuts.len()
+            old_cuts_len
         );
-        if let Some(q) = self.quality.as_mut()
+        if let Some(q) = self.restore_quality_mut()
             && q.sliced.as_ref().is_some_and(|p| Rc::ptr_eq(p, &plan))
             && let Some(s) = q.slicer.as_mut()
         {
             s.recut(cuts.clone());
         }
-        n.cuts = cuts;
+        self.quality_neural.cuts = cuts;
     }
     /// Takes the worker's result, if it has finished: the plan is kept (the picture switches to it
     /// at the next frame it draws) or the network is refused for that size, said once.
@@ -1346,7 +1356,8 @@ impl Gpu {
             Ok((plan, costs)) => {
                 // A single step above the slice cannot be spread: it would hold up every
                 // refresh it runs in, so the network is not used for this file.
-                let budget = neural_slices::slice_budget_ms(false);
+                let budget =
+                    neural_slices::step_ceiling_ms(job.net, self.quality_neural.present_ns);
                 if let Some(big) = costs.iter().find(|c| **c > budget) {
                     neural::say_once(format!(
                         "network off, a step of {big:.2} ms is above the {budget} ms slice"
@@ -1383,7 +1394,12 @@ impl Gpu {
                 );
                 self.quality_neural.plans =
                     Some((job.net, job.extent, Rc::new(RefCell::new(plan))));
-                self.quality_neural.prepared = done.prepared.filter(|_| job.accept_prepared);
+                let prepared = done.prepared.filter(|_| job.accept_prepared);
+                if let Some(ref shaders) = prepared {
+                    self.quality_neural
+                        .cache_prepared_shaders(Arc::clone(shaders));
+                }
+                self.quality_neural.prepared = prepared;
                 let n = &mut self.quality_neural;
                 n.fit.learn(job.net, job.extent, Some(costs.clone()));
                 n.cuts = cuts;
@@ -1422,12 +1438,28 @@ impl Gpu {
         else {
             return;
         };
+        let bank = match self.ensure_nn_bank() {
+            Ok(b) => b,
+            Err(message) => {
+                let why = NetOff::Failed(rpv::stats::EngineReason::classify(&message));
+                neural::say_once(message);
+                self.quality_neural.refused.push((net, extent, why));
+                return;
+            }
+        };
         self.quality_neural.plans = None;
         self.quality_neural.prepared = None;
         let timestamp_bits = self.timestamp_bits();
         let costs = self.cost_key(neural::net_hash(net), extent, false, model.plan_layout());
+        let prepare_render = {
+            let mut k = key.clone();
+            k.set_neural(true, net.is_2x())
+                .then_some(k.settings)
+                .filter(|cand| !self.quality_neural.has_cached_shaders(cand))
+        };
         let request = Request {
             ctx,
+            bank,
             net,
             fma: self.quality_fma,
             coop: self.quality_coop,
@@ -1440,12 +1472,10 @@ impl Gpu {
             timestamp_bits,
             model,
             extent,
+            present_ns: self.quality_neural.present_ns,
             check_device: self.quality_neural.device_ok.is_none(),
             costs,
-            prepare_render: {
-                let mut key = key.clone();
-                key.set_neural(true, net.is_2x()).then_some(key.settings)
-            },
+            prepare_render,
         };
         let (tx, done) = std::sync::mpsc::channel();
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1747,6 +1777,10 @@ impl Gpu {
     }
     /// A file was closed: what was refused for being too slow for it is tried again.
     pub fn neural_new_file(&mut self) {
+        if self.pending_2x.is_some() {
+            self.wait_slices();
+            self.pending_2x.take();
+        }
         self.quality_neural.discard_prepared();
         self.quality_neural.no_room.clear();
         self.quality_neural.no_room_clear_at = None;
@@ -1869,7 +1903,7 @@ impl Gpu {
     /// `raw` is the decoded picture behind it: kept with the run when `interpolating`, so the picture
     /// is also drawn and stored under its other name.
     pub fn set_next_frame(&mut self, next: Option<(&Frame, u64)>, interpolating: bool) {
-        if self.quality.as_ref().is_none_or(|q| q.slicer.is_none()) {
+        if self.restore_quality().is_none_or(|q| q.slicer.is_none()) {
             self.quality_neural.next = None;
             return;
         }
@@ -1885,8 +1919,7 @@ impl Gpu {
         let id = f.identity();
         // Offered once; again only when a recut or a reset dropped its work.
         let dropped = self
-            .quality
-            .as_mut()
+            .restore_quality_mut()
             .and_then(|q| q.slicer.as_mut())
             .is_some_and(|s| s.take_dropped(id));
         if self.quality_neural.next_seen == Some(id) && !dropped {
@@ -1925,10 +1958,38 @@ impl Gpu {
         self.quality_neural.slices.as_mut().unwrap().pending = None;
         self.finish_slice(owner, seq, when);
     }
+    fn restore_quality(&self) -> Option<&quality::Quality> {
+        self.pending_2x.as_ref().or(self.quality.as_ref())
+    }
+    fn restore_quality_mut(&mut self) -> Option<&mut quality::Quality> {
+        self.pending_2x.as_mut().or(self.quality.as_mut())
+    }
+    fn ensure_nn_bank(&mut self) -> Result<Arc<rpv_nn::PipelineBank>, String> {
+        if let Some(bank) = &self.quality_neural.nn_bank {
+            return Ok(Arc::clone(bank));
+        }
+        let Some(ctx) = self.decode_context.clone() else {
+            return Err("network off, device context unavailable".to_string());
+        };
+        let owner: Arc<dyn DeviceOwner> = Arc::new(Owner {
+            ctx,
+            fma: self.quality_fma,
+            int8: true,
+            coop: self.quality_coop,
+            coop_k_tile: self.quality_coop_k_tile,
+            coop_subgroup: self.quality_coop_subgroup,
+            storage16: self.quality_storage16,
+            has_memory_budget: self.has_memory_budget,
+        });
+        let bank =
+            Arc::new(rpv_nn::PipelineBank::new(owner).map_err(|e| format!("network off, {e}"))?);
+        self.quality_neural.nn_bank = Some(Arc::clone(&bank));
+        Ok(bank)
+    }
     fn finish_slice(&mut self, owner: SliceOwner, seq: u64, when: &str) {
         match owner {
             SliceOwner::Restore => {
-                if let Some(q) = self.quality.as_mut() {
+                if let Some(q) = self.restore_quality_mut() {
                     let dup = q.pipeline.sliced_finish_first_slice();
                     if let Some(s) = q.slicer.as_mut() {
                         s.completed_with(dup);
@@ -1961,15 +2022,14 @@ impl Gpu {
     /// submits it after the present submit. Nothing waits for it here.
     unsafe fn submit_slice(&mut self) -> Res<()> {
         let Some(step) = self
-            .quality
-            .as_mut()
+            .restore_quality_mut()
             .and_then(|q| q.slicer.as_mut())
             .and_then(|s| s.step())
         else {
             return Ok(());
         };
         let (slot, cb, fence) = unsafe { self.slice_begin() }?;
-        let q = self.quality.as_mut().unwrap();
+        let q = self.restore_quality_mut().unwrap();
         unsafe { q.pipeline.sliced_record(cb, step.steps, step.first)? };
         q.lease_armed |= step.first;
         // The first slice reads the next frame's planes: it waits for that frame's decode.
@@ -3018,7 +3078,7 @@ impl Gpu {
     /// The picture held on screen waits to start its own run.
     fn neural_wants_own(&self) -> bool {
         let own = self.quality_neural.next.as_ref().filter(|n| n.own);
-        let slicer = self.quality.as_ref().and_then(|q| q.slicer.as_ref());
+        let slicer = self.restore_quality().and_then(|q| q.slicer.as_ref());
         own.zip(slicer).is_some_and(|(n, s)| s.wants_own(n.id))
     }
     /// No network work that needs the refreshes: no slice run or slice in flight, no frame waiting
@@ -3026,10 +3086,12 @@ impl Gpu {
     pub fn neural_idle(&self) -> bool {
         let n = &self.quality_neural;
         let next = n.next.as_ref().map(|next| next.id);
-        self.quality
-            .as_ref()
-            .and_then(|q| q.slicer.as_ref())
-            .is_none_or(|s| s.idle(next))
+        self.pending_2x.is_none()
+            && self
+                .quality
+                .as_ref()
+                .and_then(|q| q.slicer.as_ref())
+                .is_none_or(|s| s.idle(next))
             && n.slices.as_ref().is_none_or(|s| s.pending.is_none())
             && n.job.is_none()
             && n.paired_job.is_none()
@@ -3053,17 +3115,24 @@ impl Gpu {
         }) {
             return;
         }
-        let Some(q) = self.quality.as_mut() else {
+        let warming_2x = self.pending_2x.is_some();
+        let Some(q) = self.pending_2x.as_mut().or(self.quality.as_mut()) else {
             return;
         };
         let (Some(s), Some(n)) = (q.slicer.as_mut(), self.quality_neural.next.as_ref()) else {
             return;
         };
-        s.follow(n.id);
-        let wants = if n.own {
-            s.wants_own(n.id)
+        // A warming `pending_2x` scheduler has never had `show()` called, so `wants()`/`wants_own()`
+        // are false and `follow()` would drop completed output; start the first slice once idle.
+        let wants = if warming_2x {
+            s.tracked_id().is_none()
         } else {
-            s.wants(n.id)
+            s.follow(n.id);
+            if n.own {
+                s.wants_own(n.id)
+            } else {
+                s.wants(n.id)
+            }
         };
         if !wants {
             return;
@@ -3190,6 +3259,7 @@ impl Gpu {
             self.quality_neural.base.1 += late;
         }
         self.quality.take();
+        self.pending_2x.take();
         self.quality_neural.next = None;
         self.quality_neural.next_seen = None;
         self.quality_neural.discard_prepared();
@@ -3276,6 +3346,7 @@ impl Gpu {
             extent[0], extent[1]
         );
         self.wait_slices();
+        self.pending_2x.take();
         self.quality_neural.cancel_plan();
         if let Some(job) = self.quality_neural.job.take() {
             job.stop.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -3347,6 +3418,7 @@ impl Gpu {
         self.wait_slices();
         self.paired_event(neural_slices::PairedEvent::QualityOff);
         self.quality.take();
+        self.pending_2x.take();
         self.quality_neural.cancel_plan();
         self.quality_neural.plans = None;
         self.quality_neural.prepared = None;
@@ -3690,6 +3762,64 @@ impl Gpu {
         };
         Ok((key, wanted_net, source_ns))
     }
+    /// Starts warming up a sliced 2x `Quality` pipeline behind an active classic pipeline.
+    fn try_start_pending_2x(&mut self, key: &Key, wanted_net: Option<Net>, frame: &Frame) {
+        let Some(ctx) = self.decode_context.clone() else {
+            return;
+        };
+        let Some(net) = wanted_net.filter(|_| key.settings.neural && key.settings.edge) else {
+            return;
+        };
+        let Some(plan) = self.neural_plan(net, key.settings.source.extent) else {
+            return;
+        };
+        let upload = match frame {
+            Frame::Cpu(f) => image_quality::canonical_len(f).unwrap_or(0).max(4),
+            Frame::Gpu(_) => 4,
+        };
+        let prepared = self
+            .quality_neural
+            .prepared
+            .take()
+            .filter(|s| s.settings() == &key.settings)
+            .or_else(|| self.quality_neural.take_cached_shaders(&key.settings));
+        if let Ok(mut q) = Quality::new(
+            ctx,
+            key,
+            upload,
+            self.quality_fma,
+            self.quality_int8,
+            self.quality_coop,
+            self.quality_coop_k_tile,
+            self.quality_coop_subgroup,
+            self.quality_storage16,
+            self.has_memory_budget,
+            Some((net, plan)),
+            prepared,
+        ) {
+            self.quality_neural
+                .cache_prepared_shaders(q.pipeline.prepared_shaders());
+            q.pipeline.set_slot(self.frame);
+            self.pending_2x = Some(q);
+        }
+    }
+    /// Swaps a warmed `pending_2x` pipeline into `self.quality` once its first neural frame is ready.
+    fn promote_pending_2x(&mut self) -> ImageResult<()> {
+        self.wait_all_fences()
+            .map_err(rpv_image_vk::Error::Vulkan)?;
+        self.wait_slices();
+        let Some(mut warm) = self.pending_2x.take() else {
+            return Ok(());
+        };
+        warm.pipeline.set_slot(self.frame);
+        self.quality = Some(warm);
+        self.ensure_osd_format()
+            .map_err(|_| rpv_image_vk::Error::Invalid("osd pipeline format"))?;
+        if let Err(e) = self.ensure_subtitle_format() {
+            eprintln!("rpv: subtitle pipeline format: {e}");
+        }
+        Ok(())
+    }
     /// Replaces or builds `self.quality` for `key` after waiting for any slice in flight.
     fn rebuild_quality_for(
         &mut self,
@@ -3729,11 +3859,17 @@ impl Gpu {
         self.wait_all_fences()
             .map_err(rpv_image_vk::Error::Vulkan)?;
         self.wait_slices();
+        self.pending_2x.take();
         let (old_source, began) = (
             self.quality.as_ref().map(|q| q.pipeline.settings().source),
             std::time::Instant::now(),
         );
-        let mut prepared = self.quality_neural.prepared.take();
+        let mut prepared = self
+            .quality_neural
+            .prepared
+            .take()
+            .filter(|s| s.settings() == &key.settings)
+            .or_else(|| self.quality_neural.take_cached_shaders(&key.settings));
         let built = loop {
             let attempt = build_settled(
                 key,
@@ -3755,7 +3891,7 @@ impl Gpu {
                             self.quality_storage16,
                             has_memory_budget,
                             net.clone().filter(|_| with_net),
-                            if with_net { prepared.take() } else { None },
+                            prepared.take().filter(|s| s.settings() == &k.settings),
                         )
                     })
                 },
@@ -3796,6 +3932,8 @@ impl Gpu {
         if built.is_ok() {
             if let Some(q) = self.quality.as_mut() {
                 q.pipeline.set_slot(self.frame);
+                self.quality_neural
+                    .cache_prepared_shaders(q.pipeline.prepared_shaders());
             }
             self.ensure_osd_format()
                 .map_err(|_| rpv_image_vk::Error::Invalid("osd pipeline format"))?;
@@ -4499,6 +4637,72 @@ impl Gpu {
                 Ok(v) => v,
                 Err(e) => return self.quality_fallback(e, frame, overlay),
             };
+            if let Some(ref p) = self.pending_2x {
+                let valid = !reset_peak
+                    && !key.requires_pipeline(p.pipeline.settings())
+                    && self
+                        .quality_neural
+                        .plans
+                        .as_ref()
+                        .zip(p.sliced.as_ref())
+                        .is_some_and(|((_, _, plan), s)| Rc::ptr_eq(plan, s));
+                if !valid {
+                    self.wait_slices();
+                    self.pending_2x.take();
+                } else if p
+                    .slicer
+                    .as_ref()
+                    .and_then(|s| {
+                        pending_2x_ready_id(
+                            s.finished_ids(),
+                            key.picture,
+                            self.quality_neural.next_seen,
+                        )
+                    })
+                    .is_some()
+                    && let Err(e) = self.promote_pending_2x()
+                {
+                    return self.quality_fallback(e, frame, overlay);
+                }
+            }
+            if self.pending_2x.is_none()
+                && let Some(old) = self.quality.as_ref()
+                && key.requires_pipeline(old.pipeline.settings())
+                && !old.pipeline.settings().neural
+                && key.settings.neural
+                && key.settings.edge
+                && old.pipeline.settings().source == key.settings.source
+                && !reset_peak
+                && self.quality_neural.cuts.len() > 1
+                && self.quality_neural.costs.iter().sum::<f64>() > neural_slices::SLICE_BUDGET_MS
+                && self.available_vram_bytes().is_none_or(|v| v >= 128 << 20)
+            {
+                self.try_start_pending_2x(&key, wanted_net, source);
+            }
+            if self.pending_2x.is_some() {
+                key.set_neural(false, false);
+                if self.quality_neural.next.is_none()
+                    && self
+                        .pending_2x
+                        .as_ref()
+                        .and_then(|p| p.slicer.as_ref())
+                        .is_some_and(|s| s.tracked_id().is_none())
+                {
+                    let next = match source {
+                        Frame::Gpu(g) => Some((None, Some(Frame::Gpu(g.clone())))),
+                        Frame::Cpu(f) => image_quality::canonical(f).ok().map(|b| (Some(b), None)),
+                    };
+                    if let Some((cpu, gpu)) = next {
+                        self.quality_neural.next = Some(Next {
+                            id: key.picture,
+                            raw: None,
+                            cpu,
+                            gpu,
+                            own: true,
+                        });
+                    }
+                }
+            }
             let replace = self
                 .quality
                 .as_ref()
@@ -4756,14 +4960,37 @@ impl Gpu {
         let ep_b_pref = pick_endpoint(&synth.raw_b, &synth.pic_b);
         let ep_a_frame = Frame::Gpu(ep_a_pref.clone());
         let ep_b_frame = Frame::Gpu(ep_b_pref.clone());
-        let (base_a, _) = match self.inspect_quality_key(&ep_a_frame, 0, allow_gentle_cleanup) {
+        let (mut base_a, _) = match self.inspect_quality_key(&ep_a_frame, 0, allow_gentle_cleanup) {
             Ok(v) => v,
             Err(e) => return self.quality_fallback(e, frame, overlay),
         };
-        let (base_b, _) = match self.inspect_quality_key(&ep_b_frame, 0, allow_gentle_cleanup) {
+        let (mut base_b, _) = match self.inspect_quality_key(&ep_b_frame, 0, allow_gentle_cleanup) {
             Ok(v) => v,
             Err(e) => return self.quality_fallback(e, frame, overlay),
         };
+        if let Some(ref p) = self.pending_2x {
+            let matches = !base_a.requires_pipeline(p.pipeline.settings())
+                && (!far || !base_b.requires_pipeline(p.pipeline.settings()));
+            if !matches {
+                self.wait_slices();
+                self.pending_2x.take();
+            } else if p
+                .slicer
+                .as_ref()
+                .is_some_and(|s| s.finished_ids().iter().any(Option::is_some))
+            {
+                if let Err(e) = self.promote_pending_2x() {
+                    return self.quality_fallback(e, frame, overlay);
+                }
+            } else if self
+                .quality
+                .as_ref()
+                .is_some_and(|q| !q.pipeline.settings().neural)
+            {
+                base_a.set_neural(false, false);
+                base_b.set_neural(false, false);
+            }
+        }
         let replace = self.quality.as_ref().is_none_or(|q| {
             base_a.requires_pipeline(q.pipeline.settings())
                 || (far && base_b.requires_pipeline(q.pipeline.settings()))
@@ -5686,9 +5913,24 @@ mod tests {
             vec![(Net::Restore2xAnime, [1920, 1080], [2560, 1440])]
         );
         assert_eq!(blocked, None);
-        // 1080p filling a 3440x1935 canvas: the 2x picture does not fit even its own ceiling;
-        // refused the same way.
+        // Fused Pass 14 + Pass 1 H fits 1080p 2x onto a 3440x1935 canvas; above 4K (4096x2304)
+        // exceeds the neural ceiling and falls back cleanly to classic (`1x` on the next choice).
         let mut key = big_key([1920, 1080], [3440, 1935]);
+        assert!(key.set_neural(true, true));
+        let (mut refused, mut blocked) = (vec![], None);
+        let plan = build_settled(
+            &mut key,
+            Some(Net::Restore2xAnime),
+            &mut refused,
+            &mut blocked,
+            is_fatal_quality_error,
+            |k, _| Plan::new(k.settings.clone(), 6_220_800),
+        )
+        .unwrap();
+        assert!(plan.neural_2x());
+        assert!(refused.is_empty());
+
+        let mut key = big_key([1920, 1080], [4096, 2304]);
         assert!(key.set_neural(true, true));
         let (mut refused, mut blocked) = (vec![], None);
         let plan = build_settled(
@@ -5703,13 +5945,13 @@ mod tests {
         assert!(!plan.neural());
         assert_eq!(
             refused,
-            vec![(Net::Restore2xAnime, [1920, 1080], [3440, 1935])]
+            vec![(Net::Restore2xAnime, [1920, 1080], [4096, 2304])]
         );
     }
     #[test]
     fn the_overlays_keep_a_pipeline_for_both_canvases_the_2x_switches_between() {
-        // The classic 1080p picture on 1440p is fp16, the 2x plan's is fp32: the OSD and
-        // subtitle pipelines for the other one are built up front, never at the switch.
+        // Fused Pass 14 + Pass 1 H keeps 2x `linear_index == 1` in fp16 alongside classic 1440p;
+        // separable 2D downscaling stays fp32, so the OSD/subtitle prebuilt pair still covers both.
         let fmt = |p: &Plan| {
             if p.linear_fp16() {
                 vk::Format::R16G16B16A16_SFLOAT
@@ -5732,15 +5974,15 @@ mod tests {
         )
         .unwrap();
         assert!(two.neural_2x());
-        assert_ne!(fmt(&classic), fmt(&two));
-        assert_eq!(
-            super::super::osd::other_linear(fmt(&classic)),
-            Some(fmt(&two))
-        );
-        assert_eq!(
-            super::super::osd::other_linear(fmt(&two)),
-            Some(fmt(&classic))
-        );
+        assert_eq!(fmt(&classic), vk::Format::R16G16B16A16_SFLOAT);
+        assert_eq!(fmt(&two), vk::Format::R16G16B16A16_SFLOAT);
+
+        let mut down_key = big_key([1920, 1080], [1280, 720]);
+        down_key.settings.linear_fp16 = true;
+        let down = Plan::new(down_key.settings.clone(), 6_220_800).unwrap();
+        assert_eq!(fmt(&down), vk::Format::R32G32B32A32_SFLOAT);
+        assert_eq!(super::super::osd::other_linear(fmt(&two)), Some(fmt(&down)));
+        assert_eq!(super::super::osd::other_linear(fmt(&down)), Some(fmt(&two)));
     }
     #[test]
     fn resize_never_coexists_with_the_previous_full_budget_graph() {
@@ -6024,6 +6266,40 @@ mod tests {
         assert_eq!(run, Some(&(14, 500)));
         assert_eq!(before_pts, Some(400));
     }
+
+    #[test]
+    fn pending_2x_ready_waits_for_next_picture_unless_stream_moved() {
+        assert_eq!(pending_2x_ready_id([None, None], 10, Some(11)), None);
+        assert_eq!(pending_2x_ready_id([None, Some(11)], 10, Some(11)), None);
+        assert_eq!(
+            pending_2x_ready_id([None, Some(11)], 11, Some(11)),
+            Some(11)
+        );
+        assert_eq!(
+            pending_2x_ready_id([None, Some(11)], 12, Some(12)),
+            Some(11)
+        );
+    }
+
+    #[test]
+    fn shader_cache_lru_evicts_least_recently_used() {
+        let mut entries = Vec::new();
+        for v in 1u32..=8 {
+            lru_insert(&mut entries, 8, v, |a, b| a == b);
+        }
+        assert_eq!(lru_touch(&mut entries, |&v| v == 2).copied(), Some(2));
+        lru_insert(&mut entries, 8, 9, |a, b| a == b);
+        assert_eq!(entries, vec![3, 4, 5, 6, 7, 8, 2, 9]);
+    }
+}
+
+fn pending_2x_ready_id(
+    finished_ids: [Option<u64>; 2],
+    picture: u64,
+    next_seen: Option<u64>,
+) -> Option<u64> {
+    let ready_id = finished_ids[1]?;
+    (ready_id == picture || next_seen != Some(ready_id)).then_some(ready_id)
 }
 
 fn tracing() -> bool {

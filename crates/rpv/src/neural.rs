@@ -717,6 +717,26 @@ pub fn load_net(dir: &Path, net: Net, table: &str) -> Result<rpv_nn::Model, Stri
     let bytes = std::fs::read(&path).map_err(|e| format!("{name}: {e}"))?;
     rpv_nn::Model::parse(&bytes, &hash).map_err(|e| format!("{name}: {e}"))
 }
+fn validate_net_meta(
+    dir: &Path,
+    net: Net,
+    table: &str,
+) -> Result<([u8; 32], rpv_nn::ModelMeta), String> {
+    let name = net.file_name();
+    let hash = listed_hash(table, name).ok_or_else(|| format!("{name}: not listed"))?;
+    let path = dir.join(name);
+    let size = std::fs::metadata(&path)
+        .map_err(|e| format!("{name}: {e}"))?
+        .len();
+    if size > MODEL_MAX_BYTES {
+        return Err(format!(
+            "{name}: {size} bytes is above the {MODEL_MAX_BYTES} cap"
+        ));
+    }
+    let meta =
+        rpv_nn::Model::parse_header_only_file(&path, &hash).map_err(|e| format!("{name}: {e}"))?;
+    Ok((hash, meta))
+}
 /// The networks that passed startup validation without retaining FP32 weights in RAM.
 #[derive(Default)]
 pub struct Models {
@@ -726,16 +746,14 @@ impl Models {
     pub fn load(dir: &Path, table: &str) -> Models {
         let mut models = Models::default();
         for (slot, net) in models.nets.iter_mut().zip(Net::ALL) {
-            match load_net(dir, net, table) {
-                Ok(m) => {
-                    let hash = listed_hash(table, net.file_name()).unwrap();
+            match validate_net_meta(dir, net, table) {
+                Ok((hash, meta)) => {
                     let validated = ValidatedNet {
                         path: dir.join(net.file_name()),
                         hash,
-                        steps: m.steps(),
-                        plan_layout: m.layout_digest(),
+                        steps: meta.steps(),
+                        plan_layout: meta.layout_digest(),
                     };
-                    // `m` (and its FP32 const tensors) drops immediately after validation.
                     *slot = Some(validated);
                 }
                 // The larger 2x network is optional: its absence is the usual case, not news.
@@ -1948,6 +1966,29 @@ mod tests {
                 ..Available::default()
             }
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn models_load_validates_streaming_header_and_rejects_corrupted_weights() {
+        let dir = folder("stream-hdr");
+        let hash_line = format!(
+            "{}  {}\n",
+            hex(rpv_nn::sha256(SELFTEST)),
+            Net::Restore1xAnime.file_name()
+        );
+        std::fs::write(dir.join(Net::Restore1xAnime.file_name()), SELFTEST).unwrap();
+        let full = load_net(&dir, Net::Restore1xAnime, &hash_line).unwrap();
+        let models = Models::load(&dir, &hash_line);
+        let validated = models.get(Net::Restore1xAnime).unwrap();
+        assert_eq!(validated.steps(), full.steps());
+        assert_eq!(validated.plan_layout(), full.layout_digest());
+
+        let mut corrupt = SELFTEST.to_vec();
+        *corrupt.last_mut().unwrap() ^= 1;
+        std::fs::write(dir.join(Net::Restore1xAnime.file_name()), &corrupt).unwrap();
+        let rejected = Models::load(&dir, &hash_line);
+        assert!(rejected.get(Net::Restore1xAnime).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

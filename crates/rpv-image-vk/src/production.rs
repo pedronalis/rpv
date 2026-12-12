@@ -410,6 +410,7 @@ pub struct PreparedShaders {
     layout: vk::PipelineLayout,
     /// By mode, then guided conversion (`GUIDED_CONVERSION`) and 2x direct encode (`DIRECT_ENCODE_2X`).
     pipelines: [vk::Pipeline; PIPELINE_COUNT],
+    overlay: std::sync::Mutex<vk::Pipeline>,
 }
 impl PreparedShaders {
     fn empty(owner: Arc<dyn DeviceOwner>, settings: &crate::graph::Settings) -> Self {
@@ -419,7 +420,11 @@ impl PreparedShaders {
             descriptor_layout: vk::DescriptorSetLayout::null(),
             layout: vk::PipelineLayout::null(),
             pipelines: [vk::Pipeline::null(); PIPELINE_COUNT],
+            overlay: std::sync::Mutex::new(vk::Pipeline::null()),
         }
+    }
+    pub fn settings(&self) -> &crate::graph::Settings {
+        &self.settings
     }
     pub fn new(owner: Arc<dyn DeviceOwner>, settings: &crate::graph::Settings) -> Result<Self> {
         owner.check()?;
@@ -662,8 +667,18 @@ impl PreparedShaders {
         }
         Ok(())
     }
-    fn ensure_overlay(&mut self) -> Result<()> {
-        if self.pipelines[5] != vk::Pipeline::null() {
+    fn pipeline_for(&self, index: usize) -> vk::Pipeline {
+        if index == 5 {
+            let p = *self.overlay.lock().unwrap_or_else(|e| e.into_inner());
+            if p != vk::Pipeline::null() {
+                return p;
+            }
+        }
+        self.pipelines[index]
+    }
+    fn ensure_overlay(&self) -> Result<()> {
+        let mut guard = self.overlay.lock().unwrap_or_else(|e| e.into_inner());
+        if *guard != vk::Pipeline::null() || self.pipelines[5] != vk::Pipeline::null() {
             return Ok(());
         }
         let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-5.spv.z")).as_slice();
@@ -699,7 +714,7 @@ impl PreparedShaders {
             d.destroy_shader_module(shader, None);
             match result {
                 Ok(p) => {
-                    self.pipelines[5] = p[0];
+                    *guard = p[0];
                     Ok(())
                 }
                 Err((partial, e)) => {
@@ -716,6 +731,10 @@ impl Drop for PreparedShaders {
     fn drop(&mut self) {
         let d = self.owner.device();
         unsafe {
+            let overlay = *self.overlay.get_mut().unwrap_or_else(|e| e.into_inner());
+            if overlay != vk::Pipeline::null() {
+                d.destroy_pipeline(overlay, None);
+            }
             for p in self.pipelines {
                 d.destroy_pipeline(p, None);
             }
@@ -736,7 +755,7 @@ pub struct Pipeline {
     plan: Plan,
     images: Vec<Image>,
     buffers: Vec<Buffer>,
-    shaders: PreparedShaders,
+    shaders: Arc<PreparedShaders>,
     pool: vk::DescriptorPool,
     sets: [Vec<vk::DescriptorSet>; PIPELINE_SLOTS],
     sliced_set: vk::DescriptorSet,
@@ -815,17 +834,20 @@ impl Pipeline {
         owner: Arc<dyn DeviceOwner>,
         plan: Plan,
         upload_capacity: u64,
-        shaders: Option<PreparedShaders>,
+        shaders: Option<Arc<PreparedShaders>>,
     ) -> Result<Self> {
         let budget = plan.budget();
         Self::build(owner, plan, upload_capacity, budget, shaders)
+    }
+    pub fn prepared_shaders(&self) -> Arc<PreparedShaders> {
+        self.shaders.clone()
     }
     fn build(
         owner: Arc<dyn DeviceOwner>,
         plan: Plan,
         upload_capacity: u64,
         budget: u64,
-        shaders: Option<PreparedShaders>,
+        shaders: Option<Arc<PreparedShaders>>,
     ) -> Result<Self> {
         if budget == 0 || budget > plan.budget() {
             return Err(Error::Invalid("production external allocation budget"));
@@ -846,7 +868,7 @@ impl Pipeline {
                     && compiled.owner.device().handle() == owner.device().handle()
                     && compiled.owner.fma32_enabled() == owner.fma32_enabled()
             })
-            .unwrap_or_else(|| PreparedShaders::empty(owner.clone(), plan.settings()));
+            .unwrap_or_else(|| Arc::new(PreparedShaders::empty(owner.clone(), plan.settings())));
         let mut out = Self {
             owner,
             plan,
@@ -1159,7 +1181,9 @@ impl Pipeline {
         }
         out.write_words(1, &tables)?;
         if out.shaders.layout == vk::PipelineLayout::null() {
-            out.shaders.compile()?;
+            Arc::get_mut(&mut out.shaders)
+                .ok_or(Error::Invalid("shared uncompiled shaders"))?
+                .compile()?;
         }
         out.create_descriptors()?;
         for slot in 0..PIPELINE_SLOTS {
@@ -2913,7 +2937,7 @@ impl Pipeline {
     /// by `set_overlay` and the retained target-linear image is in GENERAL.
     pub unsafe fn record_overlay(&self, cb: vk::CommandBuffer) -> Result<()> {
         self.owner.check()?;
-        if self.shaders.pipelines[5] == vk::Pipeline::null() {
+        if self.shaders.pipeline_for(5) == vk::Pipeline::null() {
             return Err(Error::Invalid("production linear overlay not prepared"));
         }
         unsafe {
@@ -3275,11 +3299,11 @@ impl Pipeline {
             d.cmd_bind_pipeline(
                 cb,
                 vk::PipelineBindPoint::COMPUTE,
-                self.shaders.pipelines[if guided {
+                self.shaders.pipeline_for(if guided {
                     GUIDED_CONVERSION
                 } else {
                     mode as usize
-                }],
+                }),
             );
             d.cmd_bind_descriptor_sets(
                 cb,
@@ -3687,7 +3711,7 @@ mod tests {
             })
             .collect();
         let pipeline = ManuallyDrop::new(Pipeline {
-            shaders: PreparedShaders::empty(owner.clone(), plan.settings()),
+            shaders: Arc::new(PreparedShaders::empty(owner.clone(), plan.settings())),
             owner: owner.clone(),
             plan,
             images,
@@ -3731,7 +3755,12 @@ mod tests {
         use ash::vk::Handle;
         let (_, mut p) = fixture();
         p.params = vec![0; 836];
-        for (i, pipeline) in p.shaders.pipelines.iter_mut().enumerate() {
+        for (i, pipeline) in Arc::get_mut(&mut p.shaders)
+            .unwrap()
+            .pipelines
+            .iter_mut()
+            .enumerate()
+        {
             *pipeline = vk::Pipeline::from_raw(i as u64 + 1);
         }
         for deband in [false, true] {
@@ -3777,7 +3806,12 @@ mod tests {
         s.chroma_guided = true;
         p.plan = Plan::new(s, 0).unwrap();
         p.params = vec![0; 840];
-        for (i, pipeline) in p.shaders.pipelines.iter_mut().enumerate() {
+        for (i, pipeline) in Arc::get_mut(&mut p.shaders)
+            .unwrap()
+            .pipelines
+            .iter_mut()
+            .enumerate()
+        {
             *pipeline = vk::Pipeline::from_raw(i as u64 + 1);
         }
         for q in [
@@ -3809,7 +3843,12 @@ mod tests {
         s.chroma_guided = true;
         p.plan = Plan::new(s, 0).unwrap();
         p.params = vec![0; 840];
-        for (i, pipeline) in p.shaders.pipelines.iter_mut().enumerate() {
+        for (i, pipeline) in Arc::get_mut(&mut p.shaders)
+            .unwrap()
+            .pipelines
+            .iter_mut()
+            .enumerate()
+        {
             *pipeline = vk::Pipeline::from_raw(i as u64 + 1);
         }
         p.prepare_compression(1, None, 0.0);
@@ -3841,7 +3880,12 @@ mod tests {
         };
         let (_, mut p) = fixture();
         p.params = vec![0; 840];
-        for (i, pipeline) in p.shaders.pipelines.iter_mut().enumerate() {
+        for (i, pipeline) in Arc::get_mut(&mut p.shaders)
+            .unwrap()
+            .pipelines
+            .iter_mut()
+            .enumerate()
+        {
             *pipeline = vk::Pipeline::from_raw(i as u64 + 1);
         }
         for (clean, deband) in [(false, false), (true, false), (false, true), (true, true)] {
@@ -3908,7 +3952,12 @@ mod tests {
         use ash::vk::Handle;
         let (_, mut p) = fixture();
         p.params = vec![0; 840];
-        for (i, pipeline) in p.shaders.pipelines.iter_mut().enumerate() {
+        for (i, pipeline) in Arc::get_mut(&mut p.shaders)
+            .unwrap()
+            .pipelines
+            .iter_mut()
+            .enumerate()
+        {
             *pipeline = vk::Pipeline::from_raw(i as u64 + 1);
         }
         for mask in 0..8_u32 {
@@ -4092,7 +4141,12 @@ mod tests {
         use ash::vk::Handle;
         let (_, mut p) = fixture();
         p.params = vec![0; 840];
-        for (i, pipeline) in p.shaders.pipelines.iter_mut().enumerate() {
+        for (i, pipeline) in Arc::get_mut(&mut p.shaders)
+            .unwrap()
+            .pipelines
+            .iter_mut()
+            .enumerate()
+        {
             *pipeline = vk::Pipeline::from_raw(i as u64 + 1);
         }
         let q = Some(rpv_image::restore::level::Quantizer::h26x(
@@ -4219,7 +4273,12 @@ mod tests {
         use ash::vk::Handle;
         let (_, mut p) = fixture();
         p.params = vec![0; 840];
-        for (i, pipeline) in p.shaders.pipelines.iter_mut().enumerate() {
+        for (i, pipeline) in Arc::get_mut(&mut p.shaders)
+            .unwrap()
+            .pipelines
+            .iter_mut()
+            .enumerate()
+        {
             *pipeline = vk::Pipeline::from_raw(i as u64 + 1);
         }
         let mut s = p.plan.settings.clone();
@@ -4460,7 +4519,12 @@ mod tests {
     fn each_pass_binds_its_specialized_pipeline() {
         use ash::vk::Handle;
         let (_, mut pipeline) = fixture();
-        for (i, slot) in pipeline.shaders.pipelines.iter_mut().enumerate() {
+        for (i, slot) in Arc::get_mut(&mut pipeline.shaders)
+            .unwrap()
+            .pipelines
+            .iter_mut()
+            .enumerate()
+        {
             *slot = vk::Pipeline::from_raw(i as u64 + 1);
         }
         BINDS.with(|calls| calls.borrow_mut().clear());
@@ -4480,7 +4544,12 @@ mod tests {
     fn a_picture_with_guided_chroma_binds_its_own_conversion() {
         use ash::vk::Handle;
         let (_, mut p) = fixture();
-        for (i, slot) in p.shaders.pipelines.iter_mut().enumerate() {
+        for (i, slot) in Arc::get_mut(&mut p.shaders)
+            .unwrap()
+            .pipelines
+            .iter_mut()
+            .enumerate()
+        {
             *slot = vk::Pipeline::from_raw(i as u64 + 1);
         }
         p.params = vec![0; 840];
@@ -4497,7 +4566,12 @@ mod tests {
     fn restore_dispatch_precedes_conversion_and_disabled_records_the_legacy_sequence() {
         use ash::vk::Handle;
         let (_, mut p) = fixture();
-        for (i, pipeline) in p.shaders.pipelines.iter_mut().enumerate() {
+        for (i, pipeline) in Arc::get_mut(&mut p.shaders)
+            .unwrap()
+            .pipelines
+            .iter_mut()
+            .enumerate()
+        {
             *pipeline = vk::Pipeline::from_raw(i as u64 + 1);
         }
         BINDS.with(|v| v.borrow_mut().clear());
@@ -4653,7 +4727,12 @@ mod tests {
     fn identity_tone_and_marginless_clear_are_skipped_while_non_identity_dispatches() {
         use ash::vk::Handle;
         let (_, mut p) = fixture();
-        for (i, slot) in p.shaders.pipelines.iter_mut().enumerate() {
+        for (i, slot) in Arc::get_mut(&mut p.shaders)
+            .unwrap()
+            .pipelines
+            .iter_mut()
+            .enumerate()
+        {
             *slot = vk::Pipeline::from_raw(i as u64 + 1);
         }
         // Identity tone + no margins: neither clear_canvas nor stage 3 runs.
@@ -4935,7 +5014,12 @@ mod tests {
         ));
         let (_, mut p) = fixture();
         p.params = vec![0; 840];
-        for (i, pipeline) in p.shaders.pipelines.iter_mut().enumerate() {
+        for (i, pipeline) in Arc::get_mut(&mut p.shaders)
+            .unwrap()
+            .pipelines
+            .iter_mut()
+            .enumerate()
+        {
             *pipeline = vk::Pipeline::from_raw(i as u64 + 1);
         }
         p.set_guard_floor(&[1.2; 8]);
@@ -5012,7 +5096,12 @@ mod tests {
         assert!(!req[DEBLOCK_PASS]);
         p.plan = Plan::new(s, 0).unwrap();
         // Populate ONLY passes marked required by `required_passes`; any missing pass stays null.
-        for (i, pipeline) in p.shaders.pipelines.iter_mut().enumerate() {
+        for (i, pipeline) in Arc::get_mut(&mut p.shaders)
+            .unwrap()
+            .pipelines
+            .iter_mut()
+            .enumerate()
+        {
             *pipeline = if req[i] {
                 vk::Pipeline::from_raw(i as u64 + 1)
             } else {

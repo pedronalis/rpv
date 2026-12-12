@@ -172,6 +172,31 @@ fn cut_for_screen(
     raised.map(|budget| (budget, slices(costs, budget)))
 }
 
+/// Ceiling for a single restoration step/slice on the active screen pacing, respecting
+/// `RPV_NN_SLICE_MS` override and returning `SLICE_BUDGET_MS` when the interval is unknown or
+/// for the larger SD network (which never raises the 2 ms budget unless overridden).
+pub fn step_ceiling_ms(net: crate::neural::Net, interval_ns: Option<u64>) -> f64 {
+    step_ceiling_ms_with(net, interval_ns, override_ms())
+}
+fn step_ceiling_ms_with(
+    net: crate::neural::Net,
+    interval_ns: Option<u64>,
+    override_ms: Option<f64>,
+) -> f64 {
+    if let Some(ov) = override_ms {
+        return ov;
+    }
+    if net == crate::neural::Net::Restore2xAnimeSd {
+        return SLICE_BUDGET_MS;
+    }
+    match interval_ns.filter(|&ns| ns > 0) {
+        Some(ns) => {
+            ((ns as f64 / 1e6) * SLICE_CEILING_SHARE).clamp(SLICE_BUDGET_MS, SLICE_CEILING_MS)
+        }
+        None => SLICE_BUDGET_MS,
+    }
+}
+
 /// Share of the present interval usable for one neural slice on an idle refresh when restoration
 /// and RIFE share the queue (50% of ~6.06 ms at 165 Hz is ~3.03 ms).
 const CO_SLICE_SHARE: f64 = 0.50;
@@ -4181,6 +4206,53 @@ mod paired_tests {
         rs_dup.completed_with(true);
         assert!(!rs_dup.has_step());
         assert_eq!(rs_dup.finished_ids(), [None, Some(12)]);
+
+        // Display-paced step_ceiling_ms across 60/120/165/240 Hz, SD, unknown, and override.
+        assert!(
+            (step_ceiling_ms_with(crate::neural::Net::Restore2xAnime, Some(16_666_667), None)
+                - 6.0)
+                .abs()
+                < 1e-6
+        );
+        assert!(
+            (step_ceiling_ms_with(crate::neural::Net::Restore2xAnime, Some(8_333_333), None)
+                - (8.333333 * 0.4))
+                .abs()
+                < 1e-4
+        );
+        assert!(
+            (step_ceiling_ms_with(crate::neural::Net::Restore2xAnime, Some(6_060_606), None)
+                - (6.060606 * 0.4))
+                .abs()
+                < 1e-4
+        );
+        assert!(
+            (step_ceiling_ms_with(crate::neural::Net::Restore2xAnime, Some(4_166_667), None)
+                - SLICE_BUDGET_MS)
+                .abs()
+                < 1e-6
+        );
+        assert!(
+            (step_ceiling_ms_with(crate::neural::Net::Restore2xAnime, None, None)
+                - SLICE_BUDGET_MS)
+                .abs()
+                < 1e-6
+        );
+        assert!(
+            (step_ceiling_ms_with(crate::neural::Net::Restore2xAnimeSd, Some(16_666_667), None)
+                - SLICE_BUDGET_MS)
+                .abs()
+                < 1e-6
+        );
+        assert!(
+            (step_ceiling_ms_with(
+                crate::neural::Net::Restore2xAnimeSd,
+                Some(6_060_606),
+                Some(4.5)
+            ) - 4.5)
+                .abs()
+                < 1e-6
+        );
 
         let mut ps = PairedScheduler::with_budget(100.0, 100.0);
         ps.frame(10, [Some(11), Some(12)], false, false);

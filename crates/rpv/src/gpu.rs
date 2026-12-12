@@ -90,6 +90,7 @@ mod hdr;
 
 pub struct Gpu {
     quality: Option<quality::Quality>,
+    pending_2x: Option<quality::Quality>,
     quality_requested: bool,
     quality_enabled: bool,
     quality_rotated: bool,
@@ -628,6 +629,7 @@ impl Gpu {
             has_hdr_metadata.then(|| ext::hdr_metadata::Device::load(&instance, &device));
         let mut gpu = Gpu {
             quality: None,
+            pending_2x: None,
             quality_requested,
             quality_enabled,
             quality_rotated: false,
@@ -1857,9 +1859,12 @@ impl Drop for Gpu {
                 std::mem::forget(self.subtitles.take());
                 std::mem::forget(self.video.take());
                 std::mem::forget(self.quality.take());
+                std::mem::forget(self.pending_2x.take());
                 std::mem::forget(self.quality_neural.plans.take());
                 // RIFE, its passes, the dump copies and the frames it leases.
                 std::mem::forget(self.quality_neural.paired.take());
+                std::mem::forget(self.quality_neural.nn_bank.take());
+                std::mem::forget(std::mem::take(&mut self.quality_neural.shader_cache));
                 std::mem::forget(self.decode_context.take());
                 return;
             }
@@ -1870,8 +1875,11 @@ impl Drop for Gpu {
             }
             self.destroy_video();
             self.quality.take();
+            self.pending_2x.take();
             self.quality_neural.plans.take();
             self.quality_neural.destroy_slices(&self.device, self.pool);
+            self.quality_neural.shader_cache.clear();
+            self.quality_neural.nn_bank.take();
             self.sc.release();
             for (&s, &f) in self.acquired.iter().zip(&self.fences) {
                 self.device.destroy_semaphore(s, None);
