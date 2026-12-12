@@ -683,6 +683,7 @@ impl Gpu {
         if self.video_pts.is_none() {
             self.paired_event(rpv::neural_slices::PairedEvent::Seek);
         }
+        self.overlay_dirty |= self.subtitle_dirty;
         self.prepare_subtitles();
         let (width, height, pts) = (frame.width(), frame.height(), frame.pts());
         let rotation = frame.rotation_degrees();

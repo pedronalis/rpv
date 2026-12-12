@@ -151,6 +151,65 @@ fn resize_reuses_font_discovery_but_changes_raster_dimensions() {
 }
 
 #[test]
+fn forced_look_changes_reuse_font_discovery() {
+    const CHILD: &str = "RPV_LOOK_DISCOVERY_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "forced_look_changes_reuse_font_discovery",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            stderr.matches("font faces discovered by cmap").count(),
+            1,
+            "forced look changes repeated system-font discovery: {stderr}"
+        );
+        return;
+    }
+    let mut worker = SubtitleWorker::new();
+    let mut scene = (*scene(45)).clone();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let looks = [
+        None,
+        Some(rpv::sub_style::Forced {
+            style: "Default".into(),
+            look: rpv::sub_style::find(&[], rpv::settings::SubSize::Medium, "yellow"),
+        }),
+        Some(rpv::sub_style::Forced {
+            style: "Default".into(),
+            look: rpv::sub_style::find(&[], rpv::settings::SubSize::Medium, "black-box"),
+        }),
+        Some(rpv::sub_style::Forced {
+            style: "Default".into(),
+            look: rpv::sub_style::find(&[], rpv::settings::SubSize::Medium, "classic"),
+        }),
+    ];
+    for forced in looks {
+        scene.id += 1;
+        scene.forced = forced;
+        loop {
+            if let Some(frame) = worker.request(Arc::new(scene.clone()), 1100, 16)
+                && !frame.images.is_empty()
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+}
+
+#[test]
 fn padded_masks_pack_only_visible_pixels_and_reject_short_input() {
     use rpv::rich_subtitle::{Format, Image};
     let mut image = Image {

@@ -156,6 +156,26 @@ mod tests {
         assert!(found.cues[0].ass.is_some());
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn ass_sidecar_preserves_plain_text_with_many_commas() {
+        let base = std::env::temp_dir().join(format!("rpv-ass-commas-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let ass_path = base.join("ep.ass");
+        let line = "um, dois, três, quatro, cinco, seis, sete, oito, nove";
+        std::fs::write(
+            &ass_path,
+            format!(
+                "[Script Info]\nScriptType: v4.00+\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize\nStyle: Default,Arial,40\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:03.00,Default,Maomao (Ｍ) ,0,0,0,,{line}\n"
+            ),
+        )
+        .unwrap();
+        let track = load_sidecar(&ass_path).unwrap();
+        assert_eq!(track.cues.len(), 1);
+        assert_eq!(track.cues[0].text, line);
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -346,7 +366,7 @@ pub fn load_sidecar(path: &std::path::Path) -> rpv_core::Result<SidecarTrack> {
                 if end_ms <= start_ms {
                     continue;
                 }
-                let plain = ass_text(&event.text);
+                let plain = ass_event_text(&event.text);
                 let packet_event = std::sync::Arc::new(rpv_ass::PacketEvent {
                     read_order: read_order as u32,
                     start_ms,
@@ -928,7 +948,9 @@ pub fn active(cues: &[Cue], time: f64) -> String {
         .join("\n")
 }
 pub fn ass_text(packet: &str) -> String {
-    let text = packet.splitn(9, ',').nth(8).unwrap_or(packet);
+    ass_event_text(packet.splitn(9, ',').nth(8).unwrap_or(packet))
+}
+fn ass_event_text(text: &str) -> String {
     let mut result = String::new();
     let mut in_tag = false;
     let mut tag = String::new();

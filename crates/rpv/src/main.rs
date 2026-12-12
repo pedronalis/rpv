@@ -394,6 +394,12 @@ struct App {
     text_renderer: rpv::overlay::OverlayThread,
     subtitle_worker: rpv::rich_subtitle::SubtitleWorker,
     subtitle_scene: Option<std::sync::Arc<rpv::rich_subtitle::Scene>>,
+    /// Monotonic scene id across sidecar drops while keeping the subtitle worker's font cache warm.
+    subtitle_scene_id: u64,
+    /// Active subtitle source `(media_generation, track, sidecar_shown, sidecar_version)` so
+    /// switching sidecar <-> embedded without a seek still bumps `Scene.generation`.
+    subtitle_source: Option<(u64, Option<u32>, bool, u64)>,
+    subtitle_source_gen: u64,
     /// The dialogue style of the subtitle track, for a look forced over ASS.
     main_style: rpv::sub_style::MainStyle,
     subtitle_revision: Option<SubtitleRevision>,
@@ -1631,11 +1637,14 @@ impl App {
                 if let Some(p) = &mut self.playback {
                     match p.load_sidecar(&path) {
                         Ok(()) => {
-                            self.subtitle_worker = Default::default();
                             self.subtitle_revision = None;
                             self.subtitle_scene = None;
+                            self.subtitle_source = None;
+                            self.main_style = Default::default();
+                            self.subtitle_ready = false;
                             self.ui_file = None;
                             self.overlay_key = rpv::overlay::OverlayKey::Empty;
+                            self.woken = true;
                             self.ui.notify(rpv::ui::Notice::Subtitle, Instant::now());
                         }
                         Err(e) => {
@@ -1796,11 +1805,14 @@ impl App {
                 Some(Notice::Audio)
             }
             KeyAction::CycleSubtitle => {
-                if let Some(p) = &mut self.playback
-                    && let Err(e) = p.cycle_subtitle()
-                {
-                    eprintln!("rpv: legenda: {e}");
-                    return self.ui.notify(Notice::NotApplied, Instant::now());
+                if let Some(p) = &mut self.playback {
+                    if let Err(e) = p.cycle_subtitle() {
+                        eprintln!("rpv: legenda: {e}");
+                        return self.ui.notify(Notice::NotApplied, Instant::now());
+                    }
+                    if p.subtitle_index.is_some() || p.sidecar_shown {
+                        p.subtitles_visible = true;
+                    }
                 }
                 self.log_tracks();
                 Some(Notice::Subtitle)
@@ -2184,6 +2196,9 @@ impl App {
         );
         self.subtitle_worker = Default::default();
         self.subtitle_scene = None;
+        self.subtitle_scene_id = 0;
+        self.subtitle_source = None;
+        self.subtitle_source_gen = 0;
         self.main_style = Default::default();
         self.pending_pause = None;
         self.subtitle_revision = None;
@@ -2353,6 +2368,9 @@ impl App {
             rpv::overlay::OverlayThread::new(p.demux.attachments(), self.opts.text_font.as_deref());
         self.subtitle_worker = Default::default();
         self.subtitle_scene = None;
+        self.subtitle_scene_id = 0;
+        self.subtitle_source = None;
+        self.subtitle_source_gen = 0;
         self.main_style = Default::default();
         self.pending_pause = None;
         self.subtitle_revision = None;
@@ -2809,20 +2827,29 @@ impl App {
                 let Some(media) = &self.playback else {
                     return;
                 };
-                let header = media
-                    .demux
-                    .streams()
-                    .iter()
-                    .find(|s| {
-                        Some(s.index) == media.subtitle_index && s.codec == rpv_core::Codec::Ass
-                    })
-                    .map(|s| String::from_utf8_lossy(&s.extradata).into_owned());
+                let header = (media.subtitle_codec() == Some(&rpv_core::Codec::Ass))
+                    .then(|| media.subtitle_header())
+                    .filter(|h| !h.is_empty());
+                let style_track = if media.sidecar_shown {
+                    Some(u32::MAX)
+                } else {
+                    media.subtitle_index
+                };
                 let series = self.opts.file.as_deref().map(rpv::ui::episode::of_path);
                 let base = series
                     .and_then(|e| e.serie.or(e.titulo))
                     .unwrap_or_else(|| Msg::NewStyle.text(lang).to_owned());
+                let name = self.free_name(&base, None);
                 let copied = header.and_then(|h| {
-                    rpv::sub_style::copy(&h, media.subtitle_cues(), &self.free_name(&base, None))
+                    let tracked = self
+                        .main_style
+                        .update(style_track, &h, media.subtitle_cues());
+                    rpv::sub_style::copy_with_detected(
+                        &h,
+                        tracked.as_deref(),
+                        media.subtitle_cues(),
+                        &name,
+                    )
                 });
                 match copied {
                     Some(look) => {
@@ -3634,11 +3661,25 @@ impl App {
                         self.settings.sub_position,
                     );
                     if self.subtitle_revision.as_ref() != Some(&revision) {
-                        let id = self
-                            .subtitle_scene
-                            .as_ref()
-                            .map_or(1, |s| s.id.wrapping_add(1));
-                        let previous = self.subtitle_scene.as_ref().map_or(&[][..], |s| &s.cues);
+                        let source_key = (
+                            revision.0.0,
+                            revision.0.3,
+                            revision.0.4,
+                            if revision.0.4 { revision.0.1 } else { 0 },
+                        );
+                        let source_changed = self.subtitle_source != Some(source_key);
+                        if source_changed {
+                            self.subtitle_source = Some(source_key);
+                            self.subtitle_source_gen =
+                                self.subtitle_source_gen.wrapping_add(1).max(1);
+                        }
+                        self.subtitle_scene_id = self.subtitle_scene_id.wrapping_add(1).max(1);
+                        let id = self.subtitle_scene_id;
+                        let previous = if source_changed {
+                            &[][..]
+                        } else {
+                            self.subtitle_scene.as_ref().map_or(&[][..], |s| &s.cues)
+                        };
                         let (header, forced, cues) = if synthetic {
                             let rect = rpv::display_shape::rect(revision.1, revision.2, revision.3);
                             (
@@ -3651,20 +3692,33 @@ impl App {
                             )
                         } else {
                             let header = media.subtitle_header();
-                            let main = revision.4.as_ref().map(|_| {
-                                self.main_style
-                                    .update(media.subtitle_index, &header, media.subtitle_cues())
-                                    .unwrap_or_else(|| "Default".into())
-                            });
-                            let cues = match &main {
-                                Some(main) => rpv::sub_style::forced_cues(
-                                    media.subtitle_cues(),
-                                    main,
-                                    previous,
-                                ),
-                                None => media.subtitle_cues().to_vec(),
+                            // Always track the dialogue style of ASS/WebVTT tracks so pausing and
+                            // toggling `sub-style-ass` on already knows the episode's style family.
+                            let style_track = if media.sidecar_shown {
+                                Some(u32::MAX)
+                            } else {
+                                media.subtitle_index
                             };
-                            (header, main, cues)
+                            let detected = if matches!(
+                                media.subtitle_codec(),
+                                Some(rpv_core::Codec::Ass | rpv_core::Codec::WebVtt)
+                            ) {
+                                self.main_style
+                                    .update(style_track, &header, media.subtitle_cues())
+                            } else {
+                                None
+                            };
+                            if revision.4.is_some() {
+                                let (base, cues) = rpv::sub_style::resolve_forced(
+                                    &header,
+                                    detected.as_deref(),
+                                    media.subtitle_cues(),
+                                    previous,
+                                );
+                                (header, Some(base), cues)
+                            } else {
+                                (header, None, media.subtitle_cues().to_vec())
+                            }
                         };
                         let forced = forced
                             .zip(revision.4.clone())
@@ -3672,7 +3726,7 @@ impl App {
                         self.subtitle_scene =
                             Some(std::sync::Arc::new(rpv::rich_subtitle::Scene {
                                 id,
-                                generation: revision.0.0,
+                                generation: self.subtitle_source_gen,
                                 header,
                                 forced,
                                 attachments: self.subtitle_attachments.clone(),
@@ -5363,6 +5417,7 @@ impl ApplicationHandler for App {
                 rpv::dnd::Drag::Left => self.dragging = None,
                 rpv::dnd::Drag::Dropped(file) => self.drop_file(file),
             }
+            self.woken = true;
         }
         for ev in self.updater.poll() {
             match ev {
@@ -5705,6 +5760,9 @@ fn main() -> ExitCode {
         ),
         subtitle_worker: Default::default(),
         subtitle_scene: None,
+        subtitle_scene_id: 0,
+        subtitle_source: None,
+        subtitle_source_gen: 0,
         main_style: Default::default(),
         subtitle_revision: None,
         subtitle_attachments: std::sync::Arc::new(
