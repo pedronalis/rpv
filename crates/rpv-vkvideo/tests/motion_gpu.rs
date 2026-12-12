@@ -2687,8 +2687,8 @@ fn frame_from_bytes(
             .create_fence(&vk::FenceCreateInfo::default(), None)
             .unwrap();
         {
-            let _lock = ctx.submit_lock.lock().unwrap();
             let queue = d.get_device_queue(ctx.compute_family, 0);
+            let _lock = ctx.lock_queue(queue);
             d.queue_submit(
                 queue,
                 &[vk::SubmitInfo::default().command_buffers(&[cmd])],
@@ -3005,8 +3005,8 @@ fn synth_canvas_camera_matches_direct_lanczos_and_letterbox() {
             }
             d.end_command_buffer(cmd).unwrap();
             let q = {
-                let _lock = ctx.submit_lock.lock().unwrap();
                 let queue = d.get_device_queue(ctx.compute_family, 0);
+                let _lock = ctx.lock_queue(queue);
                 d.queue_submit(
                     queue,
                     &[vk::SubmitInfo::default().command_buffers(&[cmd])],
@@ -3068,9 +3068,9 @@ fn synth_canvas_camera_matches_direct_lanczos_and_letterbox() {
                 sx += wx[i];
             }
             let mut acc = [0.0f32; 3];
-            for j in 0..8 {
+            for (j, &vy) in wy.iter().enumerate() {
                 let mut row = [0.0f32; 3];
-                for i in 0..8 {
+                for (i, &vx) in wx.iter().enumerate() {
                     let v = fetch(
                         src,
                         origin,
@@ -3079,11 +3079,11 @@ fn synth_canvas_camera_matches_direct_lanczos_and_letterbox() {
                         by as i32 + j as i32 - 3,
                     );
                     for c in 0..3 {
-                        row[c] += wx[i] * v[c];
+                        row[c] += vx * v[c];
                     }
                 }
                 for c in 0..3 {
-                    acc[c] += wy[j] * row[c];
+                    acc[c] += vy * row[c];
                 }
             }
             let c0 = [bx as i32, by as i32];
@@ -3221,8 +3221,8 @@ fn synth_canvas_camera_matches_direct_lanczos_and_letterbox() {
             );
             d.end_command_buffer(cmd).unwrap();
             {
-                let _lock = ctx.submit_lock.lock().unwrap();
                 let queue = d.get_device_queue(ctx.compute_family, 0);
+                let _lock = ctx.lock_queue(queue);
                 d.queue_submit(
                     queue,
                     &[vk::SubmitInfo::default().command_buffers(&[cmd])],

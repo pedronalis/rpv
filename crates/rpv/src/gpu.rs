@@ -421,8 +421,19 @@ impl Gpu {
             [family as usize]
             .queue_count;
         let compute_queue_index = u32::from(queue_count >= 2);
-        let main_prio = [1.0, 0.0];
-        let main_count = if compute_queue_index == 1 { 2 } else { 1 };
+        let analysis_queue_index = if queue_count >= 3 {
+            2
+        } else {
+            compute_queue_index
+        };
+        let main_prio = [1.0, 0.0, 0.0];
+        let main_count = if queue_count >= 3 {
+            3
+        } else if compute_queue_index == 1 {
+            2
+        } else {
+            1
+        };
         let prio = [1.0];
         let mut qinfo = vec![
             vk::DeviceQueueCreateInfo::default()
@@ -518,6 +529,7 @@ impl Gpu {
                     device.clone(),
                     family,
                     compute_queue_index,
+                    analysis_queue_index,
                     r,
                 )
                 .map(|c| std::sync::Arc::new(c.with_pipeline_cache(pipeline_cache.clone())))
@@ -853,7 +865,7 @@ impl Gpu {
         let _lock = self
             .decode_context
             .as_ref()
-            .map(|c| c.submit_lock.lock().unwrap_or_else(|e| e.into_inner()));
+            .map(|c| c.lock_queue(self.queue));
         self.fence_waitable[slot].set(false);
         unsafe {
             self.device.reset_fences(&[fence])?;
@@ -876,10 +888,7 @@ impl Gpu {
     }
     /// Waits until the device has finished every submitted picture, decoded ones included.
     pub fn wait_idle(&self) -> Res<()> {
-        let _lock = self
-            .decode_context
-            .as_ref()
-            .map(|c| c.submit_lock.lock().unwrap_or_else(|e| e.into_inner()));
+        let _locks = self.decode_context.as_ref().map(|c| c.lock_all_queues());
         unsafe { self.device.device_wait_idle()? };
         Ok(())
     }
@@ -1615,7 +1624,7 @@ impl Gpu {
             let _lock = self
                 .decode_context
                 .as_ref()
-                .map(|c| c.submit_lock.lock().unwrap_or_else(|e| e.into_inner()));
+                .map(|c| c.lock_queue(self.queue));
             unsafe { self.swapchain_fn.queue_present(self.queue, &info) }
         };
         match result {
@@ -1836,10 +1845,7 @@ impl Drop for Gpu {
         self.quality_neural.finish();
         unsafe {
             let idle = {
-                let _lock = self
-                    .decode_context
-                    .as_ref()
-                    .map(|c| c.submit_lock.lock().unwrap_or_else(|e| e.into_inner()));
+                let _locks = self.decode_context.as_ref().map(|c| c.lock_all_queues());
                 self.device.device_wait_idle()
             };
             if idle.is_err() {

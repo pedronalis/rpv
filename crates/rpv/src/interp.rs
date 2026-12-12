@@ -143,7 +143,7 @@ const STILL: f32 = 0.3;
 const SETTLED: f32 = 0.05;
 /// Synthesis cost per source pixel measured in I2 (8.8 ms at 4K): kept under half a refresh by
 /// building a new picture only every `stride` refreshes.
-const SYNTH_NS_PER_PIXEL: f64 = 1.06;
+const SYNTH_NS_PER_PIXEL: f64 = 0.18;
 /// Share of the refreshes a built picture stays on screen that its whole cost (synthesis, image
 /// graph, network slice) may take.
 const UP_SHARE: f64 = 0.95;
@@ -338,6 +338,9 @@ pub struct Interp {
     /// The last screen-space synthesis spec, for refreshes that reuse it (`chain_ahead`).
     #[allow(clippy::type_complexity)]
     last_canvas: Option<(u64, CanvasSynth, i64, (f32, [f32; 2]), u8)>,
+    /// Cached `shift_at_a` for `(path_gen, a_ns, b_ns, keep_shake)` across refreshes of one pair.
+    #[allow(clippy::type_complexity)]
+    shift_at_a_cache: Option<(u64, i64, i64, bool, [f32; 2])>,
     /// Refreshes since a picture was built, while every one since showed a built picture.
     built_ago: Option<u64>,
     /// Device time of a draw that processed a new picture (see [`Interp::set_picture_cost`]).
@@ -426,6 +429,7 @@ impl Interp {
         self.path.reset();
         self.last = None;
         self.last_canvas = None;
+        self.shift_at_a_cache = None;
         self.copies.clear();
         self.flight = None;
         self.blend_failed = false;
@@ -741,7 +745,20 @@ impl Interp {
             };
             // The profile counts the picture sampled: a alone in the camera modes, the nearer in All.
             let taps = self.pics[usize::from(alpha > 0.5 && self.mode == Mode::All)].taps;
-            let shift_at_a = self.path.shift(a_ns, b_ns, a_ns, self.mode != Mode::All);
+            let keep_shake = self.mode != Mode::All;
+            let path_gen = self.path.generation();
+            let shift_at_a = match self.shift_at_a_cache {
+                Some((g, a, b, ks, v))
+                    if g == path_gen && a == a_ns && b == b_ns && ks == keep_shake =>
+                {
+                    v
+                }
+                _ => {
+                    let v = self.path.shift(a_ns, b_ns, a_ns, keep_shake);
+                    self.shift_at_a_cache = Some((path_gen, a_ns, b_ns, keep_shake, v));
+                    v
+                }
+            };
             let synth = CanvasSynth {
                 id: rpv_core::next_picture_id(),
                 pts: self.pics[0].frame.pts
@@ -1093,10 +1110,21 @@ impl Interp {
             return;
         };
         self.pics[j].tried = true;
-        // A shot that ended short is shown as drawn.
-        if self.path.brief(self.pics[j].ns) {
+        // A shot that ended short or sits strictly pinned on the scaler lock is shown as drawn.
+        let scaler_pinned = crate::motion_path::scaler_moves()
+            && self
+                .pics
+                .get(j + 1)
+                .is_some_and(|n| self.path.both_pinned(self.pics[j].ns, n.ns))
+            && j.checked_sub(1)
+                .is_none_or(|p| self.path.both_pinned(self.pics[p].ns, self.pics[j].ns));
+        if self.path.brief(self.pics[j].ns) || scaler_pinned {
             if let Some(d) = self.debug.as_mut() {
-                d.blend(self.pics[j].ns, "brief", 1);
+                d.blend(
+                    self.pics[j].ns,
+                    if scaler_pinned { "pinned" } else { "brief" },
+                    1,
+                );
             }
             return;
         }
@@ -1329,7 +1357,11 @@ impl Interp {
         } else {
             motion.begin_with_detail(&a.frame, &pic.frame, detail)?;
         }
-        self.next_begin = self.pumps + lookahead_gap(self.pics.len(), interval_ns);
+        self.next_begin = if self.rife2x {
+            self.pumps
+        } else {
+            self.pumps + lookahead_gap(self.pics.len(), interval_ns)
+        };
         self.flight = Some(pic);
         Ok(())
     }
@@ -1678,7 +1710,6 @@ fn decide(
     if path.brief(a) {
         return Choice::Hold(Kind::HoldCut);
     }
-    let shift = path.shift(a, b, t_ns, keep_shake);
     if mode == Mode::Steady {
         // The picture at its own instant, moved to where the even path is then.
         let shift = path.shift(a, b, a, keep_shake);
@@ -1687,6 +1718,7 @@ fn decide(
         }
         return Choice::Between { alpha: 0.0, shift };
     }
+    let shift = path.shift(a, b, t_ns, keep_shake);
     if mode == Mode::Camera && still(global) && settled(rest(shift)) {
         return Choice::Hold(Kind::Source);
     }
@@ -1784,14 +1816,15 @@ mod tests {
         assert_eq!(stride(pixels, Some(2_000_000), None, 0, refresh), 1);
         let s = stride(pixels, Some(8_800_000), None, 0, refresh);
         assert_eq!(s, 2);
-        // The synthesis (1 ms) and the network slice of every refresh count with the graph: 1 + 4
-        // ms fits 0.95 of a 6.06 ms refresh, 1 + 4 + 1 ms does not; at 1080p (21 ms graph) with
-        // a 2 ms slice each refresh, 7 refreshes hold 22 + 7 * 2 ms, 5 would not.
+        // The synthesis (~0.17 ms at 720p) and the network slice count with the graph: 0.17 + 4 +
+        // 1 ms fits 0.95 of a 6.06 ms refresh, 0.17 + 4 + 1.7 ms does not; at 1080p (21 ms graph,
+        // ~0.37 ms synth), 4 refreshes fit 21.37 ms without slice and 6 fit with a 2 ms slice.
         assert_eq!(stride(pixels, Some(4_000_000), None, 0, refresh), 1);
-        assert_eq!(stride(pixels, Some(4_000_000), None, 1_000_000, refresh), 2);
+        assert_eq!(stride(pixels, Some(4_000_000), None, 1_000_000, refresh), 1);
+        assert_eq!(stride(pixels, Some(4_000_000), None, 1_700_000, refresh), 2);
         let hd = 1920.0 * 1080.0;
-        assert_eq!(stride(hd, Some(21_000_000), None, 0, refresh), 5);
-        assert_eq!(stride(hd, Some(21_000_000), None, 2_000_000, refresh), 7);
+        assert_eq!(stride(hd, Some(21_000_000), None, 0, refresh), 4);
+        assert_eq!(stride(hd, Some(21_000_000), None, 2_000_000, refresh), 6);
         // Measured 4K canvas synthesis overrides source-pixel heuristic when available.
         assert_eq!(
             stride(hd, Some(200_000), Some(18_000_000), 0, 16_666_667),

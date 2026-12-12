@@ -74,7 +74,8 @@ unsafe impl DeviceOwner for Owner {
         Ok(())
     }
     fn submit_lock(&self) -> Option<&std::sync::Mutex<()>> {
-        Some(&self.ctx.submit_lock)
+        let q = unsafe { self.ctx.device.get_device_queue(self.ctx.compute_family, 0) };
+        Some(self.ctx.queue_lock(q))
     }
     fn pipeline_cache(&self) -> Option<&std::sync::RwLock<vk::PipelineCache>> {
         self.ctx.pipeline_cache.as_deref()
@@ -1951,7 +1952,7 @@ impl Gpu {
         let _lock = self
             .decode_context
             .as_ref()
-            .map(|c| c.submit_lock.lock().unwrap_or_else(|p| p.into_inner()));
+            .map(|c| c.lock_queue(self.queue));
         let slots = self.quality_neural.slices.as_mut().unwrap();
         // Until the submit is accepted nothing will signal the fence once it is reset.
         slots.waitable[slot] = false;
@@ -2616,7 +2617,7 @@ impl Gpu {
                 d.end_command_buffer(cb)?;
                 let cbs = [vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
                 {
-                    let _lock = ctx.submit_lock.lock().unwrap_or_else(|p| p.into_inner());
+                    let _lock = ctx.lock_queue(self.queue);
                     d.queue_submit2(
                         self.queue,
                         &[vk::SubmitInfo2::default().command_buffer_infos(&cbs)],

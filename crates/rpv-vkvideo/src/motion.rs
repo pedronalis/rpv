@@ -1451,53 +1451,53 @@ impl Motion {
             ..Default::default()
         }
     }
-    /// Writes bindings: images (binding, view, layout kind), buffers (binding, buffer).
+    /// Writes bindings: images (binding, view), buffers (binding, buffer) without heap allocations.
     fn bind(
         &self,
         set: vk::DescriptorSet,
         images: &[(u32, vk::ImageView)],
         buffers: &[(u32, &Buffer)],
     ) {
-        let infos: Vec<_> = images
-            .iter()
-            .map(|(_, v)| {
-                [vk::DescriptorImageInfo::default()
-                    .image_view(*v)
-                    .image_layout(vk::ImageLayout::GENERAL)]
-            })
-            .collect();
-        let binfos: Vec<_> = buffers
-            .iter()
-            .map(|(_, b)| {
-                [vk::DescriptorBufferInfo::default()
-                    .buffer(b.handle)
-                    .range(b.size)]
-            })
-            .collect();
-        let mut writes = Vec::new();
-        for ((binding, _), info) in images.iter().zip(&infos) {
-            writes.push(
-                vk::WriteDescriptorSet::default()
-                    .dst_set(set)
-                    .dst_binding(*binding)
-                    .descriptor_type(if *binding == 4 || *binding == 20 {
-                        vk::DescriptorType::STORAGE_IMAGE
-                    } else {
-                        vk::DescriptorType::SAMPLED_IMAGE
-                    })
-                    .image_info(info),
-            );
+        assert!(images.len() <= 16 && buffers.len() <= 8);
+        let mut infos = [vk::DescriptorImageInfo::default(); 16];
+        for (slot, &(_, v)) in infos.iter_mut().zip(images.iter()) {
+            *slot = vk::DescriptorImageInfo::default()
+                .image_view(v)
+                .image_layout(vk::ImageLayout::GENERAL);
         }
-        for ((binding, _), info) in buffers.iter().zip(&binfos) {
-            writes.push(
-                vk::WriteDescriptorSet::default()
-                    .dst_set(set)
-                    .dst_binding(*binding)
-                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                    .buffer_info(info),
-            );
+        let mut binfos = [vk::DescriptorBufferInfo::default(); 8];
+        for (slot, &(_, b)) in binfos.iter_mut().zip(buffers.iter()) {
+            *slot = vk::DescriptorBufferInfo::default()
+                .buffer(b.handle)
+                .range(b.size);
         }
-        unsafe { self.ctx.device.update_descriptor_sets(&writes, &[]) };
+        let mut writes = [vk::WriteDescriptorSet::default(); 24];
+        let mut count = 0usize;
+        for (i, &(binding, _)) in images.iter().enumerate() {
+            writes[count] = vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(binding)
+                .descriptor_type(if binding == 4 || binding == 20 {
+                    vk::DescriptorType::STORAGE_IMAGE
+                } else {
+                    vk::DescriptorType::SAMPLED_IMAGE
+                })
+                .image_info(std::slice::from_ref(&infos[i]));
+            count += 1;
+        }
+        for (i, &(binding, _)) in buffers.iter().enumerate() {
+            writes[count] = vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(binding)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(std::slice::from_ref(&binfos[i]));
+            count += 1;
+        }
+        unsafe {
+            self.ctx
+                .device
+                .update_descriptor_sets(&writes[..count], &[])
+        };
     }
     fn submit(
         &mut self,
@@ -1535,15 +1535,12 @@ impl Motion {
             .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
         let commands = [vk::CommandBufferSubmitInfo::default().command_buffer(cmd)];
         let ctx = &self.ctx;
-        let lock = ctx
-            .submit_lock
-            .lock()
-            .map_err(|_| Error::Invalid("Vulkan submit lock poisoned".into()))?;
         let queue = if flow || family != ctx.compute_family {
             unsafe { ctx.device.get_device_queue(family, 0) }
         } else {
             ctx.compute_queue
         };
+        let lock = ctx.lock_queue(queue);
         let r = unsafe {
             ctx.device.queue_submit2(
                 queue,
@@ -3226,22 +3223,49 @@ impl Motion {
         ];
         let set = self.canvas_sets[self.next_canvas_set];
         self.next_canvas_set ^= 1;
-        self.bind(
-            set,
-            &[
-                (0, target.a_view),
-                (2, target.b_view),
-                (5, flow.fwd.shader),
-                (6, flow.bwd.shader),
-                (11, a.luma),
-                (12, a.chroma),
-                (13, b.luma),
-                (14, b.chroma),
-                (20, target.dst_view),
-            ],
-            &[(10, &flow.evidence), (19, &flow.hold), (21, &flow.warp)],
-        );
         let classify = flow.classified.swap(pair.a, Ordering::AcqRel) != pair.a;
+        if classify {
+            self.bind(
+                set,
+                &[
+                    (0, target.a_view),
+                    (2, target.b_view),
+                    (5, flow.fwd.shader),
+                    (6, flow.bwd.shader),
+                    (11, a.luma),
+                    (12, a.chroma),
+                    (13, b.luma),
+                    (14, b.chroma),
+                    (20, target.dst_view),
+                ],
+                &[(10, &flow.evidence), (19, &flow.hold), (21, &flow.warp)],
+            );
+        } else if local {
+            self.bind(
+                set,
+                &[
+                    (0, target.a_view),
+                    (2, target.b_view),
+                    (5, flow.fwd.shader),
+                    (6, flow.bwd.shader),
+                    (11, a.luma),
+                    (13, b.luma),
+                    (20, target.dst_view),
+                ],
+                &[(10, &flow.evidence), (19, &flow.hold), (21, &flow.warp)],
+            );
+        } else {
+            self.bind(
+                set,
+                &[
+                    (0, target.a_view),
+                    (2, target.b_view),
+                    (5, flow.fwd.shader),
+                    (20, target.dst_view),
+                ],
+                &[(19, &flow.hold), (21, &flow.warp)],
+            );
+        }
         let earlier = if classify {
             self.same_shot(pair, flow)
         } else {
@@ -3250,15 +3274,23 @@ impl Motion {
         let d = &self.ctx.device;
         unsafe {
             let mem_in = [vk::MemoryBarrier2::default()
-                .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-                .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+                .src_stage_mask(
+                    vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::TRANSFER,
+                )
+                .src_access_mask(
+                    vk::AccessFlags2::SHADER_STORAGE_WRITE | vk::AccessFlags2::TRANSFER_WRITE,
+                )
                 .dst_stage_mask(
                     vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::TRANSFER,
                 )
                 .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
             let dst_barrier = [vk::ImageMemoryBarrier2::default()
-                .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-                .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+                .src_stage_mask(
+                    vk::PipelineStageFlags2::COMPUTE_SHADER
+                        | vk::PipelineStageFlags2::FRAGMENT_SHADER
+                        | vk::PipelineStageFlags2::TRANSFER,
+                )
+                .src_access_mask(vk::AccessFlags2::empty())
                 .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
                 .dst_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
                 .old_layout(vk::ImageLayout::UNDEFINED)
@@ -3373,8 +3405,16 @@ impl Motion {
             let mem_out = [vk::MemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
                 .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
-                .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-                .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
+                .dst_stage_mask(
+                    vk::PipelineStageFlags2::COMPUTE_SHADER
+                        | vk::PipelineStageFlags2::FRAGMENT_SHADER
+                        | vk::PipelineStageFlags2::TRANSFER,
+                )
+                .dst_access_mask(
+                    vk::AccessFlags2::SHADER_SAMPLED_READ
+                        | vk::AccessFlags2::SHADER_STORAGE_READ
+                        | vk::AccessFlags2::TRANSFER_READ,
+                )];
             d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&mem_out));
         }
         let classify_val = flow.classify_ready.load(Ordering::Acquire);
@@ -4243,11 +4283,11 @@ fn stored_extent(own: [u32; 2], storage: [u32; 2]) -> [u32; 2] {
     }
 }
 
-/// Idle entries beyond two leave (the flow pool: any idle one serves the next pair).
+/// Idle entries beyond six leave (the flow pool: any idle one serves the next pair).
 fn keep_two_idle<T>(pool: &mut Vec<Arc<T>>) {
     let mut seen = 0;
     pool.retain(|i| {
-        let keep = Arc::strong_count(i) > 1 || seen < 2;
+        let keep = Arc::strong_count(i) > 1 || seen < 6;
         seen += usize::from(Arc::strong_count(i) == 1);
         keep
     });
@@ -4403,16 +4443,24 @@ fn pack_into(
         }
     } else {
         let (u, v) = (&frame.planes[1], &frame.planes[2]);
+        let mut stage = [0u8; 64];
         for (r, dst) in chroma.chunks_exact_mut(uv_row).enumerate() {
             let ur = &u.data[r * u.stride..r * u.stride + cw * size];
             let vr = &v.data[r * v.stride..r * v.stride + cw * size];
-            for ((d, us), vs) in dst
-                .chunks_exact_mut(2 * size)
-                .zip(ur.chunks_exact(size))
-                .zip(vr.chunks_exact(size))
+            let chunk_samples = 64 / (2 * size);
+            let mut dst_off = 0usize;
+            for (uchunk, vchunk) in ur
+                .chunks(chunk_samples * size)
+                .zip(vr.chunks(chunk_samples * size))
             {
-                put(&mut d[..size], us);
-                put(&mut d[size..], vs);
+                let mut soff = 0usize;
+                for (us, vs) in uchunk.chunks_exact(size).zip(vchunk.chunks_exact(size)) {
+                    put(&mut stage[soff..soff + size], us);
+                    put(&mut stage[soff + size..soff + 2 * size], vs);
+                    soff += 2 * size;
+                }
+                dst[dst_off..dst_off + soff].copy_from_slice(&stage[..soff]);
+                dst_off += soff;
             }
         }
     }
@@ -4627,9 +4675,9 @@ mod tests {
         drop(busy);
         assert_eq!(free_count(&full, 24), 24);
         assert_eq!(free_count(&full[..3], 24), 24);
-        // The flow pool keeps two idle entries.
+        // The flow pool keeps six idle entries.
         keep_two_idle(&mut full);
-        assert_eq!(full.len(), 2);
+        assert_eq!(full.len(), 6);
     }
     use super::*;
     #[test]

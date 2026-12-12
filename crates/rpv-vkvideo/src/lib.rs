@@ -374,12 +374,46 @@ pub struct DeviceContext {
     pub decode: (u32, vk::Queue),
     pub compute_family: u32,
     pub compute_queue: vk::Queue,
+    pub analysis_queue: vk::Queue,
     pub requirements: Requirements,
-    /// The optical-flow queue; its submissions also take `submit_lock`.
+    /// The optical-flow queue; its submissions take its own entry in `queue_locks`.
     pub optical_flow: Option<(u32, vk::Queue)>,
-    pub submit_lock: std::sync::Mutex<()>,
+    /// One mutex per distinct `vk::Queue` handle (sorted by raw handle) so independent queues
+    /// submit concurrently and `lock_all_queues()` is deadlock-free.
+    queue_locks: Vec<(u64, std::sync::Mutex<()>)>,
+    fallback_lock: std::sync::Mutex<()>,
     pub pipeline_cache: Option<std::sync::Arc<std::sync::RwLock<vk::PipelineCache>>>,
     validation: Option<validation_layer::Validation>,
+}
+
+fn queue_indices(queue_count: u32) -> (u32, u32, usize) {
+    let compute_q_idx = u32::from(queue_count >= 2);
+    let analysis_q_idx = if queue_count >= 3 { 2 } else { compute_q_idx };
+    let main_count = if queue_count >= 3 {
+        3
+    } else if queue_count >= 2 {
+        2
+    } else {
+        1
+    };
+    (compute_q_idx, analysis_q_idx, main_count)
+}
+
+fn build_queue_locks(
+    device: &ash::Device,
+    compute_family: u32,
+    queues: &[vk::Queue],
+) -> Vec<(u64, std::sync::Mutex<()>)> {
+    use vk::Handle as _;
+    let q0 = unsafe { device.get_device_queue(compute_family, 0) };
+    let mut ids = Vec::with_capacity(queues.len() + 1);
+    ids.push(q0.as_raw());
+    ids.extend(queues.iter().map(|q| q.as_raw()));
+    ids.sort_unstable();
+    ids.dedup();
+    ids.into_iter()
+        .map(|id| (id, std::sync::Mutex::new(())))
+        .collect()
 }
 
 impl DeviceContext {
@@ -389,6 +423,7 @@ impl DeviceContext {
     /// The handles must be live and uniquely owned. All reported extensions, timeline
     /// semaphores, synchronization2, VP9 (when reported), and unified video layouts
     /// (when reported) must have been enabled; both queue families must be created.
+    #[allow(clippy::too_many_arguments)]
     pub unsafe fn adopt(
         entry: ash::Entry,
         instance: ash::Instance,
@@ -396,6 +431,7 @@ impl DeviceContext {
         device: ash::Device,
         compute_family: u32,
         compute_queue_index: u32,
+        analysis_queue_index: u32,
         requirements: Requirements,
     ) -> Result<Self> {
         let validation = validation_layer::Validation::new(&entry, &instance)?;
@@ -403,9 +439,16 @@ impl DeviceContext {
             device.get_device_queue(requirements.decode_family, 0)
         });
         let compute_queue = unsafe { device.get_device_queue(compute_family, compute_queue_index) };
+        let analysis_queue =
+            unsafe { device.get_device_queue(compute_family, analysis_queue_index) };
         let optical_flow = requirements
             .optical_flow
             .map(|f| (f, unsafe { device.get_device_queue(f, 0) }));
+        let mut tracked = vec![decode.1, compute_queue, analysis_queue];
+        if let Some((_, q)) = optical_flow {
+            tracked.push(q);
+        }
+        let queue_locks = build_queue_locks(&device, compute_family, &tracked);
         Ok(Self {
             entry,
             instance,
@@ -414,12 +457,38 @@ impl DeviceContext {
             decode,
             compute_family,
             compute_queue,
+            analysis_queue,
             optical_flow,
             requirements,
-            submit_lock: std::sync::Mutex::new(()),
+            queue_locks,
+            fallback_lock: std::sync::Mutex::new(()),
             pipeline_cache: None,
             validation,
         })
+    }
+
+    pub fn queue_lock(&self, queue: vk::Queue) -> &std::sync::Mutex<()> {
+        use vk::Handle as _;
+        let id = queue.as_raw();
+        match self.queue_locks.binary_search_by_key(&id, |(k, _)| *k) {
+            Ok(i) => &self.queue_locks[i].1,
+            Err(_) => &self.fallback_lock,
+        }
+    }
+
+    pub fn lock_queue(&self, queue: vk::Queue) -> std::sync::MutexGuard<'_, ()> {
+        self.queue_lock(queue)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn lock_all_queues(&self) -> Vec<std::sync::MutexGuard<'_, ()>> {
+        let mut guards = Vec::with_capacity(self.queue_locks.len() + 1);
+        for (_, m) in &self.queue_locks {
+            guards.push(m.lock().unwrap_or_else(|e| e.into_inner()));
+        }
+        guards.push(self.fallback_lock.lock().unwrap_or_else(|e| e.into_inner()));
+        guards
     }
 
     pub fn with_pipeline_cache(
@@ -575,13 +644,10 @@ impl DeviceContext {
                         .map(|i| i as u32);
                 }
             }
-            let priority_two = [1.0, 0.0];
-            let compute_q_idx = u32::from(families[compute_family].queue_count >= 2);
-            let main_prios = if compute_q_idx == 1 {
-                &priority_two[..]
-            } else {
-                &priority_two[..1]
-            };
+            let priority_three = [1.0, 0.0, 0.0];
+            let (compute_q_idx, analysis_q_idx, main_count) =
+                queue_indices(families[compute_family].queue_count);
+            let main_prios = &priority_three[..main_count];
             let priority = [1.0];
             let mut queues = vec![
                 vk::DeviceQueueCreateInfo::default()
@@ -623,9 +689,16 @@ impl DeviceContext {
             });
             let compute_queue =
                 unsafe { device.get_device_queue(compute_family as u32, compute_q_idx) };
+            let analysis_queue =
+                unsafe { device.get_device_queue(compute_family as u32, analysis_q_idx) };
             let optical_flow = req
                 .optical_flow
                 .map(|f| (f, unsafe { device.get_device_queue(f, 0) }));
+            let mut tracked = vec![decode.1, compute_queue, analysis_queue];
+            if let Some((_, q)) = optical_flow {
+                tracked.push(q);
+            }
+            let queue_locks = build_queue_locks(&device, compute_family as u32, &tracked);
             return Ok(Self {
                 entry,
                 instance,
@@ -634,9 +707,11 @@ impl DeviceContext {
                 decode,
                 compute_family: compute_family as u32,
                 compute_queue,
+                analysis_queue,
                 optical_flow,
                 requirements: req,
-                submit_lock: std::sync::Mutex::new(()),
+                queue_locks,
+                fallback_lock: std::sync::Mutex::new(()),
                 pipeline_cache: None,
                 validation,
             });
@@ -669,13 +744,10 @@ impl DeviceContext {
             if f12.timeline_semaphore == 0 || f13.synchronization2 == 0 {
                 continue;
             }
-            let priority_two = [1.0, 0.0];
-            let compute_q_idx = u32::from(families[compute_family].queue_count >= 2);
-            let compute_prios = if compute_q_idx == 1 {
-                &priority_two[..]
-            } else {
-                &priority_two[..1]
-            };
+            let priority_three = [1.0, 0.0, 0.0];
+            let (compute_q_idx, analysis_q_idx, main_count) =
+                queue_indices(families[compute_family].queue_count);
+            let compute_prios = &priority_three[..main_count];
             let priority = [1.0];
             let mut queues = vec![
                 vk::DeviceQueueCreateInfo::default()
@@ -737,9 +809,16 @@ impl DeviceContext {
             });
             let compute_queue =
                 unsafe { device.get_device_queue(compute_family as u32, compute_q_idx) };
+            let analysis_queue =
+                unsafe { device.get_device_queue(compute_family as u32, analysis_q_idx) };
             let optical_flow = requirements
                 .optical_flow
                 .map(|f| (f, unsafe { device.get_device_queue(f, 0) }));
+            let mut tracked = vec![decode.1, compute_queue, analysis_queue];
+            if let Some((_, q)) = optical_flow {
+                tracked.push(q);
+            }
+            let queue_locks = build_queue_locks(&device, compute_family as u32, &tracked);
             let ctx = Self {
                 entry,
                 instance,
@@ -748,9 +827,11 @@ impl DeviceContext {
                 decode,
                 compute_family: compute_family as u32,
                 compute_queue,
+                analysis_queue,
                 optical_flow,
                 requirements,
-                submit_lock: std::sync::Mutex::new(()),
+                queue_locks,
+                fallback_lock: std::sync::Mutex::new(()),
                 pipeline_cache: None,
                 validation,
             };
@@ -764,12 +845,13 @@ impl DeviceContext {
 
 impl Drop for DeviceContext {
     fn drop(&mut self) {
-        let _lock = self.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let locks = self.lock_all_queues();
         unsafe {
             if self.device.device_wait_idle().is_err() {
                 return;
             }
             self.device.destroy_device(None);
+            drop(locks);
             drop(self.validation.take());
             self.instance.destroy_instance(None);
         }

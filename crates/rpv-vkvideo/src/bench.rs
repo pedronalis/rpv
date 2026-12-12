@@ -519,7 +519,7 @@ impl CanvasRig {
                 );
                 d.end_command_buffer(cmd).map_err(vk_error)?;
                 let cbs = [vk::CommandBufferSubmitInfo::default().command_buffer(cmd)];
-                let lock = ctx.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let lock = ctx.lock_queue(queue);
                 d.queue_submit2(
                     queue,
                     &[vk::SubmitInfo2::default().command_buffer_infos(&cbs)],
@@ -659,11 +659,7 @@ impl CanvasRig {
                 );
             }
             let cbs = [vk::CommandBufferSubmitInfo::default().command_buffer(self.cmd)];
-            let lock = self
-                .ctx
-                .submit_lock
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let lock = self.ctx.lock_queue(queue);
             d.queue_submit2(
                 queue,
                 &[vk::SubmitInfo2::default()
@@ -1110,19 +1106,22 @@ pub fn run_benchmark(cfg: &BenchConfig) -> Result<BenchReport> {
             let tc_all = motion.take_bench_timings()?;
 
             let ts0 = Instant::now();
-            let _pair_steady = motion.analyze_with_detail(a, b, AnalysisDetail::SteadyOnly)?;
+            let pair_steady = motion.analyze_with_detail(a, b, AnalysisDetail::SteadyOnly)?;
             let steady_wall = ts0.elapsed().as_secs_f64() * 1000.0;
             let ts_steady = motion.take_bench_timings()?;
+            drop(pair_steady);
 
             let tcam0 = Instant::now();
-            let _pair_cam = motion.analyze_with_detail(a, b, AnalysisDetail::CameraOnly)?;
+            let pair_cam = motion.analyze_with_detail(a, b, AnalysisDetail::CameraOnly)?;
             let cam_analysis_wall = tcam0.elapsed().as_secs_f64() * 1000.0;
             let tcam = motion.take_bench_timings()?;
+            drop(pair_cam);
 
             let tall0 = Instant::now();
-            let _pair_all = motion.analyze_with_detail(a, b, AnalysisDetail::AllMode)?;
+            let pair_all = motion.analyze_with_detail(a, b, AnalysisDetail::AllMode)?;
             let all_analysis_wall = tall0.elapsed().as_secs_f64() * 1000.0;
             let tall = motion.take_bench_timings()?;
+            drop(pair_all);
 
             if iter >= 1 {
                 record_analysis_passes(&mut samples, &ta, wall_analysis, is_native);
