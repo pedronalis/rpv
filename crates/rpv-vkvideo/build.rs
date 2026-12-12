@@ -141,6 +141,10 @@ fn main() {
             "est_global",
             "est_settle",
             "est_settle_finish",
+            "luma_exact_diff",
+            "dup_gate",
+            "dup_gate_l2",
+            "pair_peak",
         ],
     );
     let motion_non_atomic = deatomize_bindings(&motion_src, &["out", "evidence", "hold"]);

@@ -90,6 +90,9 @@ fn luma(@builtin(global_invocation_id) id: vec3<u32>) {
 // Flat areas carry no motion evidence (the accelerator reports zero there), so they do not vote.
 const BINS: u32 = 2048u;
 const STATS_HDR: u32 = 10u;
+const STATS_INDIRECT: u32 = 10u + 2u * BINS;
+const INDIRECT_SLOTS: u32 = 14u;
+const STATS_PRECOMPUTED: u32 = STATS_INDIRECT + INDIRECT_SLOTS * 3u;
 const TEXTURE: f32 = 0.012; // ~3/255 between neighbours
 var<workgroup> block: atomic<u32>;
 var<workgroup> agree: atomic<u32>;
@@ -175,14 +178,16 @@ fn pair(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_
 var<workgroup> hist_a: array<atomic<u32>, 16>;
 var<workgroup> hist_b: array<atomic<u32>, 16>;
 
-// Pair luma difference without optical flow (`rife2x` cut and duplicate classification).
+// Pair luma difference without optical flow (`rife2x` when `pc.local == 0u`, or native Level-2
+// duplicate gate writing `[sum, max, count]` into `stats[10..12]` when `pc.local != 0u`).
 @compute @workgroup_size(8, 8)
 fn pair_diff(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) li: u32) {
  if (li == 0u) {
   atomicStore(&block, 0u);
   atomicStore(&counted, 0u);
  }
- if (li < 16u) {
+ let l2_gate = pc.local != 0u;
+ if (!l2_gate && li < 16u) {
   atomicStore(&hist_a[li], 0u);
   atomicStore(&hist_b[li], 0u);
  }
@@ -196,13 +201,15 @@ fn pair_diff(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invoca
   let la = luma_at(s);
   let lb = textureLoad(b_y, s, 0).x;
   atomicAdd(&counted, 1u);
-  atomicAdd(&hist_a[min(u32(la * 16.0), 15u)], 1u);
-  atomicAdd(&hist_b[min(u32(lb * 16.0), 15u)], 1u);
+  if (!l2_gate) {
+   atomicAdd(&hist_a[min(u32(la * 16.0), 15u)], 1u);
+   atomicAdd(&hist_b[min(u32(lb * 16.0), 15u)], 1u);
+  }
   let d = u32(round(abs(la - lb) * 1020.0));
   atomicAdd(&block, d);
  }
  workgroupBarrier();
- if (li < 16u) {
+ if (!l2_gate && li < 16u) {
   let ha = atomicLoad(&hist_a[li]);
   if (ha > 0u) { atomicAdd(&stats[STATS_HDR + li], ha); }
   let hb = atomicLoad(&hist_b[li]);
@@ -211,9 +218,210 @@ fn pair_diff(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invoca
  if (li == 0u) {
   let n = max(atomicLoad(&counted), 1u);
   let sum = atomicLoad(&block);
-  atomicMax(&stats[4], sum / n);
-  atomicAdd(&stats[3], sum);
-  atomicAdd(&stats[5], n);
+  if (l2_gate) {
+   atomicMax(&stats[STATS_HDR + 1u], sum / n);
+   atomicAdd(&stats[STATS_HDR], sum);
+   atomicAdd(&stats[STATS_HDR + 2u], n);
+  } else {
+   atomicMax(&stats[4], sum / n);
+   atomicAdd(&stats[3], sum);
+   atomicAdd(&stats[5], n);
+  }
+ }
+}
+
+var<workgroup> exact_diff_wg: atomic<u32>;
+// Level-1 exact duplicate detector: sets `stats[9] = 1u` if any texel in `a_y` differs from `b_y`.
+@compute @workgroup_size(8, 8)
+fn luma_exact_diff(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+ if (li == 0u) { atomicStore(&exact_diff_wg, 0u); }
+ workgroupBarrier();
+ let x0 = id.x * 4u;
+ if (id.y < pc.h && x0 < pc.w) {
+  var diff = 0u;
+  let y = i32(id.y);
+  let x_end = min(x0 + 4u, pc.w);
+  for (var x = x0; x < x_end; x++) {
+   let la = textureLoad(a_y, vec2<i32>(i32(x), y), 0).x;
+   let lb = textureLoad(b_y, vec2<i32>(i32(x), y), 0).x;
+   if (bitcast<u32>(la) != bitcast<u32>(lb)) { diff = 1u; break; }
+  }
+  if (diff != 0u) { atomicStore(&exact_diff_wg, 1u); }
+ }
+ workgroupBarrier();
+ if (li == 0u && atomicLoad(&exact_diff_wg) != 0u) {
+  atomicStore(&stats[9], 1u);
+ }
+}
+
+// Level-1 indirect dispatch gate: enables indirect slots masked in `pc.count` iff `stats[9] != 0`.
+@compute @workgroup_size(64)
+fn dup_gate(@builtin(local_invocation_index) li: u32) {
+ let has_diff = atomicLoad(&stats[9]) != 0u;
+ workgroupBarrier();
+ if (li == 0u) { atomicStore(&stats[9], 0u); }
+ if (!has_diff) { return; }
+ let words = INDIRECT_SLOTS * 3u;
+ if (li < words) {
+  let slot = li / 3u;
+  if ((pc.count & (1u << slot)) != 0u) {
+   atomicStore(&stats[STATS_INDIRECT + li], atomicLoad(&stats[STATS_PRECOMPUTED + li]));
+  }
+ }
+}
+
+// Level-2 indirect dispatch gate (`Native` only): skips `est_search*` + `pair` when camera < 0.3 px
+// and `pair_diff` proves `PairVerdict::Duplicate`.
+@compute @workgroup_size(64)
+fn dup_gate_l2(@builtin(local_invocation_index) li: u32) {
+ let n_raw = atomicLoad(&stats[STATS_HDR + 2u]);
+ let sum = atomicLoad(&stats[STATS_HDR]);
+ let max_b = atomicLoad(&stats[STATS_HDR + 1u]);
+ let cam_w = atomicLoad(&stats[6]);
+ workgroupBarrier();
+ if (n_raw == 0u) { return; }
+ let cx = f32(i32(cam_w << 16u) >> 16) / 32.0 * f32(pc.scale);
+ let cy = f32(i32(cam_w) >> 16) / 32.0 * f32(pc.scale);
+ let still = length(vec2<f32>(cx, cy)) < 0.3;
+ let diff_mean = f32(sum) / f32(n_raw) / 4.0;
+ let diff_max = f32(max_b) / 4.0;
+ let is_dup = still && diff_mean < 0.5 && diff_max < 4.0;
+ if (li < 3u) { atomicStore(&stats[STATS_HDR + li], 0u); }
+ if (is_dup) {
+  if (li == 0u) {
+   atomicStore(&stats[3], sum);
+   atomicStore(&stats[4], max_b);
+   atomicStore(&stats[5], n_raw);
+  }
+  return;
+ }
+ let words = INDIRECT_SLOTS * 3u;
+ if (li < words) {
+  let slot = li / 3u;
+  if ((pc.count & (1u << slot)) != 0u) {
+   atomicStore(&stats[STATS_INDIRECT + li], atomicLoad(&stats[STATS_PRECOMPUTED + li]));
+  }
+ }
+}
+
+var<workgroup> pp_hist: array<u32, 2048>;
+var<workgroup> pp_win: array<u32, 256>;
+var<workgroup> pp_idx: array<u32, 256>;
+var<workgroup> pp_n: array<u32, 256>;
+var<workgroup> pp_sum: array<i32, 256>;
+var<workgroup> pp_near: array<u32, 256>;
+
+// Reduces one NVOF 1/8-pixel histogram (`wg.x = 0` for X, `1` for Y) to `(peak, near)` in
+// `stats[6]/[9]` and `stats[7]/[8]`, matching CPU `peak()` and `near()` for a 40 B readback.
+@compute @workgroup_size(256)
+fn pair_peak(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+ let base = STATS_HDR + wg.x * BINS;
+ for (var i = li; i < BINS; i += 256u) {
+  pp_hist[i] = atomicLoad(&stats[base + i]);
+ }
+ workgroupBarrier();
+ var best_w = 0u;
+ var best_c = 0u;
+ var any = false;
+ for (var c = li; c < BINS; c += 256u) {
+  if (pp_hist[c] > 0u) {
+   let lo = u32(max(i32(c) - 4, 0));
+   let hi = min(c + 5u, BINS);
+   var w = 0u;
+   for (var j = lo; j < hi; j++) { w += pp_hist[j]; }
+   if (!any || w > best_w || (w == best_w && c > best_c)) {
+    best_w = w;
+    best_c = c;
+    any = true;
+   }
+  }
+ }
+ pp_win[li] = select(0u, best_w + 1u, any);
+ pp_idx[li] = best_c;
+ workgroupBarrier();
+ for (var stride = 128u; stride > 0u; stride >>= 1u) {
+  if (li < stride) {
+   let rw = pp_win[li + stride];
+   let ri = pp_idx[li + stride];
+   let lw = pp_win[li];
+   let li_idx = pp_idx[li];
+   if (rw > lw || (rw == lw && rw > 0u && ri > li_idx)) {
+    pp_win[li] = rw;
+    pp_idx[li] = ri;
+   }
+  }
+  workgroupBarrier();
+ }
+ var g = 0.0;
+ if (pp_win[0] > 0u) {
+  let c = i32(pp_idx[0]);
+  let lo = max(c - 6, 0);
+  let hi = min(c + 7, i32(BINS));
+  var ln = 0u;
+  var lsum = 0;
+  let k = lo + i32(li);
+  if (k < hi) {
+   let hv = pp_hist[u32(k)];
+   ln = hv;
+   lsum = i32(hv) * (k - i32(BINS / 2u));
+  }
+  pp_n[li] = ln;
+  pp_sum[li] = lsum;
+  workgroupBarrier();
+  if (li < 8u) {
+   pp_n[li] += pp_n[li + 8u];
+   pp_sum[li] += pp_sum[li + 8u];
+  }
+  workgroupBarrier();
+  if (li < 4u) {
+   pp_n[li] += pp_n[li + 4u];
+   pp_sum[li] += pp_sum[li + 4u];
+  }
+  workgroupBarrier();
+  if (li < 2u) {
+   pp_n[li] += pp_n[li + 2u];
+   pp_sum[li] += pp_sum[li + 2u];
+  }
+  workgroupBarrier();
+  if (li == 0u) {
+   let total_n = pp_n[0] + pp_n[1];
+   let total_s = pp_sum[0] + pp_sum[1];
+   let abs_s = u32(abs(total_s));
+   let q = abs_s / total_n;
+   let r = abs_s % total_n;
+   let mag = (f32(q) + f32(r) / f32(total_n)) * 0.125;
+   let g_val = select(mag, -mag, total_s < 0);
+   pp_win[0] = bitcast<u32>(g_val);
+  }
+  workgroupBarrier();
+  g = bitcast<f32>(pp_win[0]);
+ }
+ let x8 = g * 8.0;
+ let centre = i32(select(floor(x8 + 0.5), ceil(x8 - 0.5), x8 < 0.0)) + i32(BINS / 2u);
+ let n_lo = max(centre - 8, 0);
+ let n_hi = min(centre + 9, i32(BINS));
+ let idx = n_lo + i32(li);
+ var near_part = 0u;
+ if (idx < n_hi) { near_part = pp_hist[u32(idx)]; }
+ pp_near[li] = near_part;
+ workgroupBarrier();
+ if (li < 16u) { pp_near[li] += pp_near[li + 16u]; }
+ workgroupBarrier();
+ if (li < 8u) { pp_near[li] += pp_near[li + 8u]; }
+ workgroupBarrier();
+ if (li < 4u) { pp_near[li] += pp_near[li + 4u]; }
+ workgroupBarrier();
+ if (li < 2u) { pp_near[li] += pp_near[li + 2u]; }
+ workgroupBarrier();
+ if (li == 0u) {
+  let near_total = pp_near[0] + pp_near[1];
+  if (wg.x == 0u) {
+   atomicStore(&stats[6], bitcast<u32>(g));
+   atomicStore(&stats[7], near_total);
+  } else {
+   atomicStore(&stats[9], bitcast<u32>(g));
+   atomicStore(&stats[8], near_total);
+  }
  }
 }
 
