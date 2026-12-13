@@ -12,6 +12,7 @@ struct Params {
  local: u32,                 // 1: interpolate all motion; 0: only camera motion, hold the rest
  count: u32,                 // blend: neighbours (at most 4)
  hold_above: f32,            // synth: hold the pair whose camera-compensated difference exceeds this (8-bit levels; 0 off)
+ flags: u32,                 // classify bit 0: skip match_bits; bit 1: skip hold_cell
  nb: array<vec4<f32>, 4>,    // blend: per neighbour offset x, y (source pixels) and base weight;
                              // synth: nb[0].xy, the camera correction at a (where a held pair shows a)
 }
@@ -23,8 +24,9 @@ var<immediate> pc: Params;
 @group(0) @binding(4) var target_y: texture_storage_2d<r8unorm, write>;
 @group(0) @binding(5) var fwd: texture_2d<i32>;
 @group(0) @binding(6) var bwd: texture_2d<i32>;
+@group(0) @binding(7) var lin_sampler: sampler;
 @group(0) @binding(8) var<storage, read_write> stats: array<atomic<u32>>;
-@group(0) @binding(9) var<storage, read_write> out: array<u32>;
+@group(0) @binding(9) var<storage, read_write> out: array<atomic<u32>>;
 // One word per flow vector: bit 0 where frame a has texture, the only places whose flow is evidence.
 @group(0) @binding(10) var<storage, read_write> evidence: array<atomic<u32>>;
 
@@ -34,6 +36,8 @@ var<immediate> pc: Params;
 // (a hold shows); [4..8] the same four words of the pair before it in the shot, else zero.
 @group(0) @binding(19) var<storage, read_write> hold: array<atomic<u32>, 8>;
 @group(0) @binding(20) var target_rgb: texture_storage_2d<rgba32float, write>;
+@group(0) @binding(22) var target_flow0: texture_storage_2d<rg16sint, write>;
+@group(0) @binding(23) var target_flow1: texture_storage_2d<rg16sint, write>;
 const HOLD_UNIT: f32 = 64.0;
 
 const THRESHOLD: f32 = 1.5; // forward-backward agreement, flow pixels
@@ -64,7 +68,13 @@ fn raw_flow(t: u32, p: vec2<f32>) -> vec2<f32> {
  let bottom = mix(vector(t, i + vec2<i32>(0, 1)), vector(t, i + vec2<i32>(1, 1)), f.x);
  return mix(top, bottom, f.y);
 }
-fn global_flow() -> vec2<f32> { return vec2<f32>(pc.glob_x, pc.glob_y); }
+fn global_flow() -> vec2<f32> {
+ if ((pc.flags & 8u) != 0u) {
+  let cam_w = atomicLoad(&stats[6]);
+  return vec2<f32>(f32(i32(cam_w << 16u) >> 16), f32(i32(cam_w) >> 16)) / 32.0;
+ }
+ return vec2<f32>(pc.glob_x, pc.glob_y);
+}
 
 // Luma at flow resolution: a box of scale x scale source pixels.
 @compute @workgroup_size(8, 8)
@@ -83,14 +93,22 @@ fn luma(@builtin(global_invocation_id) id: vec3<u32>) {
 
 // stats: [0] consistent textured points, [1] histogram samples, [2] textured points,
 // [3] sum of |a-b| in 1/1020, [4] largest 8x8 block mean |a-b| in 1/1020, [5] points,
-// [8..] flow histograms of consistent textured points: x then y, BINS bins of 1/8 flow pixel.
+// [6] estimator camera S10.5 word, [7] near_x count (native), [8] near_y count (native), [9] spare,
+// [10..] flow histograms of consistent textured points: x then y, BINS bins of 1/8 flow pixel.
 // Flat areas carry no motion evidence (the accelerator reports zero there), so they do not vote.
 const BINS: u32 = 2048u;
+const STATS_HDR: u32 = 10u;
+const STATS_INDIRECT: u32 = 10u + 2u * BINS;
+const INDIRECT_SLOTS: u32 = 17u;
+const STATS_PRECOMPUTED: u32 = STATS_INDIRECT + INDIRECT_SLOTS * 3u;
 const TEXTURE: f32 = 0.012; // ~3/255 between neighbours
 var<workgroup> block: atomic<u32>;
 var<workgroup> agree: atomic<u32>;
 var<workgroup> textured: atomic<u32>;
 var<workgroup> counted: atomic<u32>;
+var<workgroup> near_x_wg: atomic<u32>;
+var<workgroup> near_y_wg: atomic<u32>;
+var<workgroup> pair_bm: array<f32, 100>;
 fn bin(v: f32) -> u32 { return u32(clamp(round(v * 8.0) + f32(BINS / 2u), 0.0, f32(BINS - 1u))); }
 fn luma_at(c: vec2<i32>) -> f32 {
  return textureLoad(a_y, clamp(c, vec2<i32>(0), vec2<i32>(i32(pc.w) - 1, i32(pc.h) - 1)), 0).x;
@@ -103,19 +121,50 @@ fn block_mean(c: vec2<i32>, size: i32) -> f32 {
  return sum / f32(size * size);
 }
 @compute @workgroup_size(8, 8)
-fn pair(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+fn pair(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
  if (li == 0u) {
   atomicStore(&block, 0u); atomicStore(&agree, 0u); atomicStore(&textured, 0u); atomicStore(&counted, 0u);
+  atomicStore(&near_x_wg, 0u); atomicStore(&near_y_wg, 0u);
+ }
+ let g = i32(pc.scale * pc.grid);
+ let interior_wg = ((wg.x * 8u + 8u) * pc.grid + pc.grid / 2u) * pc.scale < pc.w
+  && ((wg.y * 8u + 8u) * pc.grid + pc.grid / 2u) * pc.scale < pc.h;
+ if (interior_wg) {
+  for (var idx = li; idx < 100u; idx += 64u) {
+   let tx = i32(idx % 10u) - 1;
+   let ty = i32(idx / 10u) - 1;
+   let bxy = vec2<i32>(i32(wg.x * 8u) + tx, i32(wg.y * 8u) + ty);
+   let bp = (vec2<f32>(bxy) + 0.5) * f32(pc.grid);
+   let bs = vec2<i32>(floor(bp * f32(pc.scale)));
+   pair_bm[idx] = block_mean(bs, g);
+  }
  }
  workgroupBarrier();
+ let native = pc.local != 0u;
+ var gx_bin = 0.0;
+ var gy_bin = 0.0;
+ if (native) {
+  let cam_w = atomicLoad(&stats[6]);
+  let cx = i32(cam_w << 16u) >> 16;
+  let cy = i32(cam_w) >> 16;
+  gx_bin = round(f32(cx) / 4.0);
+  gy_bin = round(f32(cy) / 4.0);
+ }
  let size = vec2<u32>(flow_size());
  if (id.x < size.x && id.y < size.y) {
   let p = (vec2<f32>(id.xy) + 0.5) * f32(pc.grid);
   let s = vec2<i32>(min(vec2<u32>(p * f32(pc.scale)), vec2<u32>(pc.w - 1u, pc.h - 1u)));
-  // Texture between neighbouring blocks: grain averages away, edges stay.
-  let g = i32(pc.scale * pc.grid);
-  let gx = abs(block_mean(s + vec2<i32>(g, 0), g) - block_mean(s - vec2<i32>(g, 0), g));
-  let gy = abs(block_mean(s + vec2<i32>(0, g), g) - block_mean(s - vec2<i32>(0, g), g));
+  var gx: f32;
+  var gy: f32;
+  if (interior_wg) {
+   let ci = (lid.y + 1u) * 10u + (lid.x + 1u);
+   gx = abs(pair_bm[ci + 1u] - pair_bm[ci - 1u]);
+   gy = abs(pair_bm[ci + 10u] - pair_bm[ci - 10u]);
+  } else {
+   // Texture between neighbouring blocks: grain averages away, edges stay.
+   gx = abs(block_mean(s + vec2<i32>(g, 0), g) - block_mean(s - vec2<i32>(g, 0), g));
+   gy = abs(block_mean(s + vec2<i32>(0, g), g) - block_mean(s - vec2<i32>(0, g), g));
+  }
   atomicAdd(&counted, 1u);
   let has = max(gx, gy) > TEXTURE;
   atomicStore(&evidence[id.y * size.x + id.x], select(0u, 1u, has));
@@ -125,9 +174,13 @@ fn pair(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_
    let b = raw_flow(1u, p + f);
    if (length(f + b) <= THRESHOLD) {
     atomicAdd(&agree, 1u);
-    atomicAdd(&stats[8u + bin(f.x)], 1u);
-    atomicAdd(&stats[8u + BINS + bin(f.y)], 1u);
-    atomicAdd(&stats[1], 1u);
+    if (native) {
+     if (abs(round(f.x * 8.0) - gx_bin) <= 8.0) { atomicAdd(&near_x_wg, 1u); }
+     if (abs(round(f.y * 8.0) - gy_bin) <= 8.0) { atomicAdd(&near_y_wg, 1u); }
+    } else {
+     atomicAdd(&stats[STATS_HDR + bin(f.x)], 1u);
+     atomicAdd(&stats[STATS_HDR + BINS + bin(f.y)], 1u);
+    }
    }
   }
   let d = u32(round(abs(luma_at(s) - textureLoad(b_y, s, 0).x) * 1020.0));
@@ -137,25 +190,33 @@ fn pair(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_
  if (li == 0u) {
   let n = max(atomicLoad(&counted), 1u);
   let sum = atomicLoad(&block);
+  let ag = atomicLoad(&agree);
   atomicMax(&stats[4], sum / n);
   atomicAdd(&stats[3], sum);
-  atomicAdd(&stats[0], atomicLoad(&agree));
+  atomicAdd(&stats[0], ag);
+  atomicAdd(&stats[1], ag);
   atomicAdd(&stats[2], atomicLoad(&textured));
   atomicAdd(&stats[5], n);
+  if (native) {
+   atomicAdd(&stats[7], atomicLoad(&near_x_wg));
+   atomicAdd(&stats[8], atomicLoad(&near_y_wg));
+  }
  }
 }
 
 var<workgroup> hist_a: array<atomic<u32>, 16>;
 var<workgroup> hist_b: array<atomic<u32>, 16>;
 
-// Pair luma difference without optical flow (`rife2x` cut and duplicate classification).
+// Pair luma difference without optical flow (`rife2x` when `pc.local == 0u`, or native Level-2
+// duplicate gate writing `[sum, max, count]` into `stats[10..12]` when `pc.local != 0u`).
 @compute @workgroup_size(8, 8)
 fn pair_diff(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) li: u32) {
  if (li == 0u) {
   atomicStore(&block, 0u);
   atomicStore(&counted, 0u);
  }
- if (li < 16u) {
+ let l2_gate = pc.local != 0u;
+ if (!l2_gate && li < 16u) {
   atomicStore(&hist_a[li], 0u);
   atomicStore(&hist_b[li], 0u);
  }
@@ -169,24 +230,270 @@ fn pair_diff(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invoca
   let la = luma_at(s);
   let lb = textureLoad(b_y, s, 0).x;
   atomicAdd(&counted, 1u);
-  atomicAdd(&hist_a[min(u32(la * 16.0), 15u)], 1u);
-  atomicAdd(&hist_b[min(u32(lb * 16.0), 15u)], 1u);
+  if (!l2_gate) {
+   atomicAdd(&hist_a[min(u32(la * 16.0), 15u)], 1u);
+   atomicAdd(&hist_b[min(u32(lb * 16.0), 15u)], 1u);
+  }
   let d = u32(round(abs(la - lb) * 1020.0));
   atomicAdd(&block, d);
  }
  workgroupBarrier();
- if (li < 16u) {
+ if (!l2_gate && li < 16u) {
   let ha = atomicLoad(&hist_a[li]);
-  if (ha > 0u) { atomicAdd(&stats[8u + li], ha); }
+  if (ha > 0u) { atomicAdd(&stats[STATS_HDR + li], ha); }
   let hb = atomicLoad(&hist_b[li]);
-  if (hb > 0u) { atomicAdd(&stats[24u + li], hb); }
+  if (hb > 0u) { atomicAdd(&stats[STATS_HDR + 16u + li], hb); }
  }
  if (li == 0u) {
   let n = max(atomicLoad(&counted), 1u);
   let sum = atomicLoad(&block);
-  atomicMax(&stats[4], sum / n);
-  atomicAdd(&stats[3], sum);
-  atomicAdd(&stats[5], n);
+  if (l2_gate) {
+   atomicMax(&stats[STATS_HDR + 1u], sum / n);
+   atomicAdd(&stats[STATS_HDR], sum);
+   atomicAdd(&stats[STATS_HDR + 2u], n);
+  } else {
+   atomicMax(&stats[4], sum / n);
+   atomicAdd(&stats[3], sum);
+   atomicAdd(&stats[5], n);
+  }
+ }
+}
+
+var<workgroup> exact_diff_wg: atomic<u32>;
+// Level-1 exact duplicate detector: sets `stats[9] = 1u` if any texel in `a_y` differs from `b_y`.
+@compute @workgroup_size(8, 8)
+fn luma_exact_diff(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+ if (li == 0u) { atomicStore(&exact_diff_wg, 0u); }
+ workgroupBarrier();
+ let x0 = id.x * 4u;
+ if (id.y < pc.h && x0 < pc.w) {
+  var diff = 0u;
+  let y = i32(id.y);
+  let x_end = min(x0 + 4u, pc.w);
+  for (var x = x0; x < x_end; x++) {
+   let la = textureLoad(a_y, vec2<i32>(i32(x), y), 0).x;
+   let lb = textureLoad(b_y, vec2<i32>(i32(x), y), 0).x;
+   if (bitcast<u32>(la) != bitcast<u32>(lb)) { diff = 1u; break; }
+  }
+  if (diff != 0u) { atomicStore(&exact_diff_wg, 1u); }
+ }
+ workgroupBarrier();
+ if (li == 0u && atomicLoad(&exact_diff_wg) != 0u) {
+  atomicStore(&stats[9], 1u);
+ }
+}
+
+// Level-1 indirect dispatch gate: enables indirect slots masked in `pc.count` iff `stats[9] != 0`.
+@compute @workgroup_size(64)
+fn dup_gate(@builtin(local_invocation_index) li: u32) {
+ let has_diff = atomicLoad(&stats[9]) != 0u;
+ workgroupBarrier();
+ if (li == 0u) { atomicStore(&stats[9], 0u); }
+ if (!has_diff) { return; }
+ let words = INDIRECT_SLOTS * 3u;
+ if (li < words) {
+  let slot = li / 3u;
+  if ((pc.count & (1u << slot)) != 0u) {
+   atomicStore(&stats[STATS_INDIRECT + li], atomicLoad(&stats[STATS_PRECOMPUTED + li]));
+  }
+ }
+}
+
+// Level-2 indirect dispatch gate (`Native` only): skips `est_search*` + `pair` when camera < 0.3 px
+// and `pair_diff` proves `PairVerdict::Duplicate`.
+@compute @workgroup_size(64)
+fn dup_gate_l2(@builtin(local_invocation_index) li: u32) {
+ let n_raw = atomicLoad(&stats[STATS_HDR + 2u]);
+ let sum = atomicLoad(&stats[STATS_HDR]);
+ let max_b = atomicLoad(&stats[STATS_HDR + 1u]);
+ let cam_w = atomicLoad(&stats[6]);
+ workgroupBarrier();
+ if (n_raw == 0u) { return; }
+ let cx = f32(i32(cam_w << 16u) >> 16) / 32.0 * f32(pc.scale);
+ let cy = f32(i32(cam_w) >> 16) / 32.0 * f32(pc.scale);
+ let still = length(vec2<f32>(cx, cy)) < 0.3;
+ let diff_mean = f32(sum) / f32(n_raw) / 4.0;
+ let diff_max = f32(max_b) / 4.0;
+ let is_dup = still && diff_mean < 0.5 && diff_max < 4.0;
+ if (li < 3u) { atomicStore(&stats[STATS_HDR + li], 0u); }
+ if (is_dup) {
+  if (li == 0u) {
+   atomicStore(&stats[3], sum);
+   atomicStore(&stats[4], max_b);
+   atomicStore(&stats[5], n_raw);
+  }
+  return;
+ }
+ let words = INDIRECT_SLOTS * 3u;
+ if (li < words) {
+  let slot = li / 3u;
+  if ((pc.count & (1u << slot)) != 0u) {
+   atomicStore(&stats[STATS_INDIRECT + li], atomicLoad(&stats[STATS_PRECOMPUTED + li]));
+  }
+ }
+}
+
+var<workgroup> cg_mask: u32;
+// Enables `classify` (slot 11) and `warp_*` (slots 13..15) indirect dispatches when native
+// analysis detects `PairVerdict::Motion` and detail allows them.
+@compute @workgroup_size(64)
+fn classify_gate(@builtin(local_invocation_index) li: u32) {
+ if (li == 0u) {
+  let agree = atomicLoad(&stats[0]);
+  let textured = max(atomicLoad(&stats[2]), 1u);
+  let diff_sum = atomicLoad(&stats[3]);
+  let diff_max_raw = atomicLoad(&stats[4]);
+  let points = max(atomicLoad(&stats[5]), 1u);
+  let cam_w = atomicLoad(&stats[6]);
+  let gx = f32(i32(cam_w << 16u) >> 16) / 32.0 * f32(pc.scale);
+  let gy = f32(i32(cam_w) >> 16) / 32.0 * f32(pc.scale);
+  let cam_len = length(vec2<f32>(gx, gy));
+  let consistent = f32(agree) / f32(textured);
+  let diff_mean = f32(diff_sum) / f32(points) / 4.0;
+  let diff_max = f32(diff_max_raw) / 4.0;
+  let is_dup = cam_len < 0.3 && diff_mean < 0.5 && diff_max < 4.0;
+  let is_cut = consistent < 0.1 || (consistent < 0.25 && diff_mean > 8.0);
+  let is_motion = !is_dup && !is_cut;
+  let mode = pc.flags;
+  let steady_skip = (mode == 2u) && (cam_len < 0.5);
+  var mask = 0u;
+  if (is_motion && !steady_skip) {
+   mask |= pc.count;
+   if (mode != 1u && cam_len >= 0.499) {
+    mask |= pc.local;
+   }
+  }
+  cg_mask = mask;
+ }
+ workgroupBarrier();
+ let mask = cg_mask;
+ let words = INDIRECT_SLOTS * 3u;
+ if (li < words) {
+  let slot = li / 3u;
+  if ((mask & (1u << slot)) != 0u) {
+   atomicStore(&stats[STATS_INDIRECT + li], atomicLoad(&stats[STATS_PRECOMPUTED + li]));
+  }
+ }
+}
+
+var<workgroup> pp_hist: array<u32, 2048>;
+var<workgroup> pp_win: array<u32, 256>;
+var<workgroup> pp_idx: array<u32, 256>;
+var<workgroup> pp_n: array<u32, 256>;
+var<workgroup> pp_sum: array<i32, 256>;
+var<workgroup> pp_near: array<u32, 256>;
+
+// Reduces one NVOF 1/8-pixel histogram (`wg.x = 0` for X, `1` for Y) to `(peak, near)` in
+// `stats[6]/[9]` and `stats[7]/[8]`, matching CPU `peak()` and `near()` for a 40 B readback.
+@compute @workgroup_size(256)
+fn pair_peak(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+ let base = STATS_HDR + wg.x * BINS;
+ for (var i = li; i < BINS; i += 256u) {
+  pp_hist[i] = atomicLoad(&stats[base + i]);
+ }
+ workgroupBarrier();
+ var best_w = 0u;
+ var best_c = 0u;
+ var any = false;
+ for (var c = li; c < BINS; c += 256u) {
+  if (pp_hist[c] > 0u) {
+   let lo = u32(max(i32(c) - 4, 0));
+   let hi = min(c + 5u, BINS);
+   var w = 0u;
+   for (var j = lo; j < hi; j++) { w += pp_hist[j]; }
+   if (!any || w > best_w || (w == best_w && c > best_c)) {
+    best_w = w;
+    best_c = c;
+    any = true;
+   }
+  }
+ }
+ pp_win[li] = select(0u, best_w + 1u, any);
+ pp_idx[li] = best_c;
+ workgroupBarrier();
+ for (var stride = 128u; stride > 0u; stride >>= 1u) {
+  if (li < stride) {
+   let rw = pp_win[li + stride];
+   let ri = pp_idx[li + stride];
+   let lw = pp_win[li];
+   let li_idx = pp_idx[li];
+   if (rw > lw || (rw == lw && rw > 0u && ri > li_idx)) {
+    pp_win[li] = rw;
+    pp_idx[li] = ri;
+   }
+  }
+  workgroupBarrier();
+ }
+ var g = 0.0;
+ if (pp_win[0] > 0u) {
+  let c = i32(pp_idx[0]);
+  let lo = max(c - 6, 0);
+  let hi = min(c + 7, i32(BINS));
+  var ln = 0u;
+  var lsum = 0;
+  let k = lo + i32(li);
+  if (k < hi) {
+   let hv = pp_hist[u32(k)];
+   ln = hv;
+   lsum = i32(hv) * (k - i32(BINS / 2u));
+  }
+  pp_n[li] = ln;
+  pp_sum[li] = lsum;
+  workgroupBarrier();
+  if (li < 8u) {
+   pp_n[li] += pp_n[li + 8u];
+   pp_sum[li] += pp_sum[li + 8u];
+  }
+  workgroupBarrier();
+  if (li < 4u) {
+   pp_n[li] += pp_n[li + 4u];
+   pp_sum[li] += pp_sum[li + 4u];
+  }
+  workgroupBarrier();
+  if (li < 2u) {
+   pp_n[li] += pp_n[li + 2u];
+   pp_sum[li] += pp_sum[li + 2u];
+  }
+  workgroupBarrier();
+  if (li == 0u) {
+   let total_n = pp_n[0] + pp_n[1];
+   let total_s = pp_sum[0] + pp_sum[1];
+   let abs_s = u32(abs(total_s));
+   let q = abs_s / total_n;
+   let r = abs_s % total_n;
+   let mag = (f32(q) + f32(r) / f32(total_n)) * 0.125;
+   let g_val = select(mag, -mag, total_s < 0);
+   pp_win[0] = bitcast<u32>(g_val);
+  }
+  workgroupBarrier();
+  g = bitcast<f32>(pp_win[0]);
+ }
+ let x8 = g * 8.0;
+ let centre = i32(select(floor(x8 + 0.5), ceil(x8 - 0.5), x8 < 0.0)) + i32(BINS / 2u);
+ let n_lo = max(centre - 8, 0);
+ let n_hi = min(centre + 9, i32(BINS));
+ let idx = n_lo + i32(li);
+ var near_part = 0u;
+ if (idx < n_hi) { near_part = pp_hist[u32(idx)]; }
+ pp_near[li] = near_part;
+ workgroupBarrier();
+ if (li < 16u) { pp_near[li] += pp_near[li + 16u]; }
+ workgroupBarrier();
+ if (li < 8u) { pp_near[li] += pp_near[li + 8u]; }
+ workgroupBarrier();
+ if (li < 4u) { pp_near[li] += pp_near[li + 4u]; }
+ workgroupBarrier();
+ if (li < 2u) { pp_near[li] += pp_near[li + 2u]; }
+ workgroupBarrier();
+ if (li == 0u) {
+  let near_total = pp_near[0] + pp_near[1];
+  if (wg.x == 0u) {
+   atomicStore(&stats[6], bitcast<u32>(g));
+   atomicStore(&stats[7], near_total);
+  } else {
+   atomicStore(&stats[9], bitcast<u32>(g));
+   atomicStore(&stats[8], near_total);
+  }
  }
 }
 
@@ -197,6 +504,25 @@ fn lanczos(x: f32) -> f32 {
  if (ax >= 4.0) { return 0.0; }
  let px = 3.14159265 * x;
  return 4.0 * sin(px) * sin(px / 4.0) / (px * px);
+}
+// Lanczos-4 weights along one axis via trig recurrence in two vec4 registers (used by blend & synth_canvas).
+fn lanczos_weights(frac: f32) -> mat2x4<f32> {
+ let t = frac - 0.5;
+ let t2 = t * t;
+ var ev = fma(vec4<f32>(-0.0272354875, 0.00529478956, 0.013492859, -0.00939763244), vec4<f32>(t2),
+  vec4<f32>(0.0109435758, 0.119350851, -0.232217237, 0.130218923));
+ ev = fma(ev, vec4<f32>(t2), vec4<f32>(0.0496098995, -0.269806623, 0.722871959, -0.513499439));
+ ev = fma(ev, vec4<f32>(t2), vec4<f32>(-0.0126612261, 0.0599097647, -0.166415393, 0.620383084));
+ var od = fma(vec4<f32>(-0.0306089409, 0.0595157519, -0.0903178975, 0.111411832), vec4<f32>(t2),
+  vec4<f32>(0.11495465, -0.235199258, 0.400901645, -0.540118992));
+ od = fma(od, vec4<f32>(t2), vec4<f32>(-0.151790857, 0.324750036, -0.765573859, 1.34891486));
+ od = fma(od, vec4<f32>(t2), vec4<f32>(0.0312411766, -0.0674172118, 0.16774793, -1.30521166)) * t;
+ let c0 = ev + od;
+ let diff = ev - od;
+ let c1 = vec4<f32>(diff.w, diff.z, diff.y, diff.x);
+ let sum = c0.x + c0.y + c0.z + c0.w + c1.x + c1.y + c1.z + c1.w;
+ let inv = 1.0 / sum;
+ return mat2x4<f32>(c0 * inv, c1 * inv);
 }
 // Sample plane (0 luma, 1 chroma) of frame (0 a, 1 b) at source position q (pixel units, centers at .5).
 fn sample(frame: u32, plane: u32, q: vec2<f32>) -> vec2<f32> {
@@ -210,28 +536,31 @@ fn sample(frame: u32, plane: u32, q: vec2<f32>) -> vec2<f32> {
   let c = clamp(vec2<i32>(base), vec2<i32>(0), size - 1);
   return fetch(frame, plane, c);
  }
- var wx: array<f32, 8>; var wy: array<f32, 8>;
- var sx = 0.0; var sy = 0.0;
- for (var i = 0; i < 8; i++) {
-  wx[i] = lanczos(f32(i - 3) - frac.x); sx += wx[i];
-  wy[i] = lanczos(f32(i - 3) - frac.y); sy += wy[i];
- }
+ let wx = lanczos_weights(frac.x);
+ let wy = lanczos_weights(frac.y);
+ let b = vec2<i32>(base);
  var acc = vec2<f32>(0.0);
+ var n0 = vec2<f32>(0.0); var n1 = vec2<f32>(0.0);
+ var n2 = vec2<f32>(0.0); var n3 = vec2<f32>(0.0);
  for (var j = 0; j < 8; j++) {
-  var row = vec2<f32>(0.0);
-  for (var i = 0; i < 8; i++) {
-   let c = clamp(vec2<i32>(base) + vec2<i32>(i - 3, j - 3), vec2<i32>(0), size - 1);
-   row += wx[i] * fetch(frame, plane, c);
-  }
-  acc += wy[j] * row;
+  let y = clamp(b.y + j - 3, 0, size.y - 1);
+  let f0 = fetch(frame, plane, vec2<i32>(clamp(b.x - 3, 0, size.x - 1), y));
+  let f1 = fetch(frame, plane, vec2<i32>(clamp(b.x - 2, 0, size.x - 1), y));
+  let f2 = fetch(frame, plane, vec2<i32>(clamp(b.x - 1, 0, size.x - 1), y));
+  let f3 = fetch(frame, plane, vec2<i32>(clamp(b.x, 0, size.x - 1), y));
+  let f4 = fetch(frame, plane, vec2<i32>(clamp(b.x + 1, 0, size.x - 1), y));
+  let f5 = fetch(frame, plane, vec2<i32>(clamp(b.x + 2, 0, size.x - 1), y));
+  let f6 = fetch(frame, plane, vec2<i32>(clamp(b.x + 3, 0, size.x - 1), y));
+  let f7 = fetch(frame, plane, vec2<i32>(clamp(b.x + 4, 0, size.x - 1), y));
+  if (j == 3) { n0 = f3; n1 = f4; }
+  if (j == 4) { n2 = f3; n3 = f4; }
+  let row = wx[0][0] * f0 + wx[0][1] * f1 + wx[0][2] * f2 + wx[0][3] * f3
+          + wx[1][0] * f4 + wx[1][1] * f5 + wx[1][2] * f6 + wx[1][3] * f7;
+  let wj = select(wy[0][j], wy[1][j - 4], j >= 4);
+  acc += wj * row;
  }
- // Anti-ringing: stay within the four nearest samples, so line art gets no halo that pulses with
- // the fraction (the flicker of the first preview).
- let c0 = clamp(vec2<i32>(base), vec2<i32>(0), size - 1);
- let c1 = clamp(vec2<i32>(base) + vec2<i32>(1, 1), vec2<i32>(0), size - 1);
- let n0 = fetch(frame, plane, c0); let n1 = fetch(frame, plane, vec2<i32>(c1.x, c0.y));
- let n2 = fetch(frame, plane, vec2<i32>(c0.x, c1.y)); let n3 = fetch(frame, plane, c1);
- return clamp(acc / (sx * sy), min(min(n0, n1), min(n2, n3)), max(max(n0, n1), max(n2, n3)));
+ // Anti-ringing: stay within the four nearest samples captured on rows 3 and 4.
+ return clamp(acc, min(min(n0, n1), min(n2, n3)), max(max(n0, n1), max(n2, n3)));
 }
 fn fetch(frame: u32, plane: u32, c: vec2<i32>) -> vec2<f32> {
  if (frame == 0u) {
@@ -251,12 +580,10 @@ fn to_frame(frame: u32, p: vec2<f32>) -> vec2<f32> {
  if (frame == 0u) { return -(1.0 - t) * t * f01 + t * t * f10; }
  return (1.0 - t) * (1.0 - t) * f01 - t * (1.0 - t) * f10;
 }
-// Whether the neighbourhood of flow point qf in frame a (0) or b (1) moves on its own: at least 5
-// of the 9 nearest vectors have texture, agree both ways and differ from the camera. A lone vector
-// on a thin outline is noise, and holding it would break the line.
-fn moves_alone(frame: u32, qf: vec2<f32>) -> bool {
+// Whether flow cell c in frame a (0) or b (1) moves on its own: at least 5 of the 9 nearest
+// vectors have texture, agree both ways and differ from the camera.
+fn cell_moves_alone(frame: u32, c: vec2<i32>) -> bool {
  let g = select(-1.0, 1.0, frame == 0u) * global_flow();
- let c = vec2<i32>(floor(qf / f32(pc.grid)));
  let size = flow_size();
  var votes = 0u;
  for (var j = -1; j <= 1; j++) {
@@ -271,23 +598,21 @@ fn moves_alone(frame: u32, qf: vec2<f32>) -> bool {
  }
  return votes >= 5u;
 }
-// Luma of t at source point q, bilinear.
-fn bilinear(t: texture_2d<f32>, q: vec2<f32>) -> f32 {
- let u = q - 0.5;
- let i = vec2<i32>(floor(u));
- let f = u - floor(u);
- let m = vec2<i32>(i32(pc.w) - 1, i32(pc.h) - 1);
- let p00 = textureLoad(t, clamp(i, vec2<i32>(0), m), 0).x;
- let p10 = textureLoad(t, clamp(i + vec2<i32>(1, 0), vec2<i32>(0), m), 0).x;
- let p01 = textureLoad(t, clamp(i + vec2<i32>(0, 1), vec2<i32>(0), m), 0).x;
- let p11 = textureLoad(t, clamp(i + vec2<i32>(1, 1), vec2<i32>(0), m), 0).x;
- return mix(mix(p00, p10, f.x), mix(p01, p11, f.x), f.y);
+// Precomputed in `classify` (`evidence` bits 1..3) when inside bounds, else evaluated on demand.
+fn moves_alone(frame: u32, qf: vec2<f32>) -> bool {
+ let c = vec2<i32>(floor(qf / f32(pc.grid)));
+ let size = flow_size();
+ if (all(c >= vec2<i32>(0)) && all(c < size)) {
+  let ev = atomicLoad(&evidence[u32(c.y) * u32(size.x) + u32(c.x)]);
+  if ((ev & 8u) != 0u) { return (ev & (2u << frame)) != 0u; }
+ }
+ return cell_moves_alone(frame, c);
 }
-// One cell's share of the pair's unexplained difference: 4x4 samples on the pair itself (bindings
-// 11 and 13 in a synthesis) of the least of |a(p) - b(p + g)| (it travels with the camera),
-// |a(p) - b(p)| (it is fixed on screen) and |a(p + g) - b(p + g)| (the camera carries it behind
-// something fixed); skipped where p + g leaves the picture.
-fn hold_cell(cell: vec2<u32>) {
+// Luma of t at source point q, hardware bilinear.
+fn bilinear(t: texture_2d<f32>, q: vec2<f32>) -> f32 {
+ return textureSampleLevel(t, lin_sampler, q / vec2<f32>(f32(pc.w), f32(pc.h)), 0.0).x;
+}
+fn hold_cell_quant(cell: vec2<u32>) -> vec2<u32> {
  let side = f32(pc.grid * pc.scale);
  let origin = vec2<f32>(cell) * side;
  let g = global_flow() * f32(pc.scale);
@@ -295,7 +620,7 @@ fn hold_cell(cell: vec2<u32>) {
  let first = floor(origin) + 0.5;
  let last = floor(origin + 0.75 * side) + 0.5;
  // Every bilinear tap of b inside the picture: no clamped border pixel in the measure.
- if (any(last >= size) || any(first + g < vec2<f32>(0.5)) || any(last + g > size - 0.5)) { return; }
+ if (any(last >= size) || any(first + g < vec2<f32>(0.5)) || any(last + g > size - 0.5)) { return vec2<u32>(0u); }
  var sum = 0.0;
  for (var j = 0u; j < 4u; j++) {
   for (var i = 0u; i < 4u; i++) {
@@ -305,8 +630,7 @@ fn hold_cell(cell: vec2<u32>) {
    sum += min(abs(here - there), min(abs(here - textureLoad(n2_y, vec2<i32>(q), 0).x), abs(bilinear(n1_y, q + g) - there)));
   }
  }
- atomicAdd(&hold[0], u32(round(sum / 16.0 * 255.0 * HOLD_UNIT)));
- atomicAdd(&hold[1], 1u);
+ return vec2<u32>(u32(round(sum / 16.0 * 255.0 * HOLD_UNIT)), 1u);
 }
 // The smooth warp of the camera-only picture, written once per pair by the classification: two
 // runs of one word per flow vector (a cell). A unit is a quarter of a cell each way (1 px up to
@@ -357,65 +681,213 @@ fn chroma_at(t: texture_2d<f32>, c: vec2<i32>) -> vec2<f32> {
  let m = vec2<i32>(i32((pc.w + 1u) / 2u) - 1, i32((pc.h + 1u) / 2u) - 1);
  return textureLoad(t, clamp(c, vec2<i32>(0), m), 0).xy;
 }
-// The cell's match bits, on the pair itself (bindings 11 to 14): a at the unit against b one camera
-// step on and in place. Flat areas match. A unit whose step leaves the picture has nothing to compare
-// and matches.
-fn match_bits(cell: vec2<u32>) -> u32 {
+var<workgroup> hold_sum_wg: atomic<u32>;
+var<workgroup> hold_cnt_wg: atomic<u32>;
+var<workgroup> warp_line: array<u32, 1024>;
+var<workgroup> warp_col_has: atomic<u32>;
+
+var<workgroup> cls_d: array<f32, 1156>;
+var<workgroup> cls_s: array<f32, 1156>;
+var<workgroup> cls_h: array<f32, 1024>;
+var<workgroup> cls_alone: array<u32, 100>;
+
+// Once per pair: each cell's match bits, the pair's unexplained difference, optional `moves_alone`
+// bits in `evidence[]`, and workgroup-reduced `hold` totals.
+@compute @workgroup_size(8, 8)
+fn classify(
+ @builtin(global_invocation_id) id: vec3<u32>,
+ @builtin(local_invocation_id) lid: vec3<u32>,
+ @builtin(workgroup_id) wg: vec3<u32>,
+ @builtin(local_invocation_index) li: u32,
+) {
+ let run_hold = (pc.flags & 2u) == 0u;
+ if (run_hold) {
+  if (li == 0u) {
+   atomicStore(&hold_sum_wg, 0u);
+   atomicStore(&hold_cnt_wg, 0u);
+  }
+  workgroupBarrier();
+ }
+ let size = vec2<u32>(flow_size());
+ let size_i = vec2<i32>(size);
+ let in_bounds = id.x < size.x && id.y < size.y;
+ let run_match = (pc.flags & 1u) == 0u && camera_moves();
+ let run_alone = (pc.flags & 4u) != 0u;
  let g = camera_step();
  let side = i32(pc.grid * pc.scale);
  let unit = side / 4;
- let size = vec2<f32>(f32(pc.w), f32(pc.h));
+ let pic_size = vec2<f32>(f32(pc.w), f32(pc.h));
  let m = vec2<i32>(i32(pc.w) - 1, i32(pc.h) - 1);
- let hb = vec2<i32>(floor(g * 0.5));
- let hf = g * 0.5 - floor(g * 0.5);
- // a less b one step on (d) and in place (s), at the 6x6 units around the cell's inner 4x4; a 3x3
- // mean of it is the difference of the two 3x3 means.
- var d: array<f32, 36>;
- var s: array<f32, 36>;
- for (var k = 0; k < 36; k++) {
-  let c = vec2<i32>(cell) * side + vec2<i32>(k % 6 - 1, k / 6 - 1) * unit + unit / 2;
-  let at = clamp(c, vec2<i32>(0), m);
-  let here = textureLoad(n1_y, at, 0).x;
-  d[k] = here - bilinear(n2_y, vec2<f32>(c) + 0.5 + g);
-  s[k] = here - textureLoad(n2_y, at, 0).x;
- }
- var bits = 0u;
- for (var k = 0; k < 16; k++) {
-  let c = vec2<i32>(cell) * side + vec2<i32>(k % 4, k / 4) * unit + unit / 2;
-  let at = vec2<f32>(c) + 0.5;
-  if (any(c > m) || any(at + g < vec2<f32>(0.0)) || any(at + g > size)) { bits |= 1u << u32(k); continue; }
-  var sum = 0.0;
-  var still = 0.0;
-  for (var j = 0; j < 9; j++) {
-   let i = (k / 4 + j / 3) * 6 + k % 4 + j % 3;
-   sum += d[i];
-   still += s[i];
+ if (run_match) {
+  let fill_h = run_hold && pc.scale == 1u;
+  for (var idx = li; idx < 1156u; idx += 64u) {
+   let tx = idx % 34u;
+   let ty = idx / 34u;
+   let c = (vec2<i32>(wg.xy * 32u) + vec2<i32>(i32(tx) - 1, i32(ty) - 1)) * unit + unit / 2;
+   let at = clamp(c, vec2<i32>(0), m);
+   let here = textureLoad(n1_y, at, 0).x;
+   let there = bilinear(n2_y, vec2<f32>(c) + 0.5 + g);
+   let d_val = here - there;
+   let s_val = here - textureLoad(n2_y, at, 0).x;
+   cls_d[idx] = d_val;
+   cls_s[idx] = s_val;
+   if (fill_h && tx >= 1u && tx <= 32u && ty >= 1u && ty <= 32u) {
+    cls_h[(ty - 1u) * 32u + (tx - 1u)] = min(abs(d_val), min(abs(s_val), abs(bilinear(n1_y, vec2<f32>(c) + 0.5 + g) - there)));
+   }
   }
-  // Chroma pixel c / 2 of a against b half a step on, in chroma pixels, and in place.
-  let cc = c / 2 + hb;
-  let far = mix(mix(chroma_at(n2_uv, cc), chroma_at(n2_uv, cc + vec2<i32>(1, 0)), hf.x),
-   mix(chroma_at(n2_uv, cc + vec2<i32>(0, 1)), chroma_at(n2_uv, cc + vec2<i32>(1, 1)), hf.x), hf.y);
-  let own = chroma_at(n1_uv, c / 2);
-  let tint = abs(own - far);
-  let tint_still = abs(own - chroma_at(n2_uv, c / 2));
-  let moved = abs(sum) / 9.0 + 0.5 * (tint.x + tint.y);
-  let stayed = abs(still) / 9.0 + 0.5 * (tint_still.x + tint_still.y);
-  // Evidence is a unit that stays in place better than it travels: a drawing that changes
-  // as it rides the camera (fur redrawn every frame on a pan, a mouth) explains neither and travels.
-  if (moved < MATCH || stayed >= moved) { bits |= 1u << u32(k); }
+  workgroupBarrier();
+  if (in_bounds) {
+   let csize = vec2<f32>(f32((pc.w + 1u) / 2u), f32((pc.h + 1u) / 2u));
+   var bits = 0u;
+   if (pc.scale == 1u) {
+    let base_cc = vec2<i32>(id.xy) * 2;
+    let base_l = lid.xy * 4u;
+    for (var qy = 0u; qy < 2u; qy++) {
+     for (var qx = 0u; qx < 2u; qx++) {
+      let cc = base_cc + vec2<i32>(i32(qx), i32(qy));
+      let own = chroma_at(n1_uv, cc);
+      let still_uv = chroma_at(n2_uv, cc);
+      let far = textureSampleLevel(n2_uv, lin_sampler, (vec2<f32>(cc) + 0.5 + g * 0.5) / csize, 0.0).xy;
+      let tint = abs(own - far);
+      let tint_still = abs(own - still_uv);
+      let c_diff = 0.5 * (tint.x + tint.y);
+      let c_still = 0.5 * (tint_still.x + tint_still.y);
+      for (var dy = 0u; dy < 2u; dy++) {
+       for (var dx = 0u; dx < 2u; dx++) {
+        let kx = qx * 2u + dx;
+        let ky = qy * 2u + dy;
+        let k = ky * 4u + kx;
+        let c = vec2<i32>(id.xy) * side + vec2<i32>(i32(kx), i32(ky)) * unit + unit / 2;
+        let at = vec2<f32>(c) + 0.5;
+        if (any(c > m) || any(at + g < vec2<f32>(0.0)) || any(at + g > pic_size)) { bits |= 1u << k; continue; }
+        let row0 = (base_l.y + ky) * 34u + base_l.x + kx;
+        let row1 = row0 + 34u;
+        let row2 = row0 + 68u;
+        let sum = cls_d[row0] + cls_d[row0 + 1u] + cls_d[row0 + 2u]
+         + cls_d[row1] + cls_d[row1 + 1u] + cls_d[row1 + 2u]
+         + cls_d[row2] + cls_d[row2 + 1u] + cls_d[row2 + 2u];
+        let still = cls_s[row0] + cls_s[row0 + 1u] + cls_s[row0 + 2u]
+         + cls_s[row1] + cls_s[row1 + 1u] + cls_s[row1 + 2u]
+         + cls_s[row2] + cls_s[row2 + 1u] + cls_s[row2 + 2u];
+        let moved = abs(sum) / 9.0 + c_diff;
+        let stayed = abs(still) / 9.0 + c_still;
+        if (moved < MATCH || stayed >= moved) { bits |= 1u << k; }
+       }
+      }
+     }
+    }
+   } else {
+    let base_l = lid.xy * 4u;
+    for (var ky = 0u; ky < 4u; ky++) {
+     for (var kx = 0u; kx < 4u; kx++) {
+      let k = ky * 4u + kx;
+      let c = vec2<i32>(id.xy) * side + vec2<i32>(i32(kx), i32(ky)) * unit + unit / 2;
+      let at = vec2<f32>(c) + 0.5;
+      if (any(c > m) || any(at + g < vec2<f32>(0.0)) || any(at + g > pic_size)) { bits |= 1u << k; continue; }
+      let row0 = (base_l.y + ky) * 34u + base_l.x + kx;
+      let row1 = row0 + 34u;
+      let row2 = row0 + 68u;
+      let sum = cls_d[row0] + cls_d[row0 + 1u] + cls_d[row0 + 2u]
+       + cls_d[row1] + cls_d[row1 + 1u] + cls_d[row1 + 2u]
+       + cls_d[row2] + cls_d[row2 + 1u] + cls_d[row2 + 2u];
+      let still = cls_s[row0] + cls_s[row0 + 1u] + cls_s[row0 + 2u]
+       + cls_s[row1] + cls_s[row1 + 1u] + cls_s[row1 + 2u]
+       + cls_s[row2] + cls_s[row2 + 1u] + cls_s[row2 + 2u];
+      let cc = c / 2;
+      let own = chroma_at(n1_uv, cc);
+      let still_uv = chroma_at(n2_uv, cc);
+      let far = textureSampleLevel(n2_uv, lin_sampler, (vec2<f32>(cc) + 0.5 + g * 0.5) / csize, 0.0).xy;
+      let tint = abs(own - far);
+      let tint_still = abs(own - still_uv);
+      let moved = abs(sum) / 9.0 + 0.5 * (tint.x + tint.y);
+      let stayed = abs(still) / 9.0 + 0.5 * (tint_still.x + tint_still.y);
+      if (moved < MATCH || stayed >= moved) { bits |= 1u << k; }
+     }
+    }
+   }
+   warp[id.y * size.x + id.x] = bits;
+   if (run_hold) {
+    if (pc.scale == 1u) {
+     let side_f = f32(side);
+     let origin = vec2<f32>(id.xy) * side_f;
+     let first = floor(origin) + 0.5;
+     let last = floor(origin + 0.75 * side_f) + 0.5;
+     if (!any(last >= pic_size) && !any(first + g < vec2<f32>(0.5)) && !any(last + g > pic_size - 0.5)) {
+      var hsum = 0.0;
+      let hy0 = lid.y * 4u;
+      let hx0 = lid.x * 4u;
+      for (var j = 0u; j < 4u; j++) {
+       let hr = (hy0 + j) * 32u + hx0;
+       hsum += cls_h[hr] + cls_h[hr + 1u] + cls_h[hr + 2u] + cls_h[hr + 3u];
+      }
+      atomicAdd(&hold_sum_wg, u32(round(hsum / 16.0 * 255.0 * HOLD_UNIT)));
+      atomicAdd(&hold_cnt_wg, 1u);
+     }
+    } else {
+     let hc = hold_cell_quant(id.xy);
+     if (hc.y > 0u) {
+      atomicAdd(&hold_sum_wg, hc.x);
+      atomicAdd(&hold_cnt_wg, hc.y);
+     }
+    }
+   }
+  }
+ } else if (run_hold && in_bounds) {
+  let hc = hold_cell_quant(id.xy);
+  if (hc.y > 0u) {
+   atomicAdd(&hold_sum_wg, hc.x);
+   atomicAdd(&hold_cnt_wg, hc.y);
+  }
  }
- return bits;
-}
-// Once per pair: each cell's match bits, the pair's unexplained difference, and whether the shot
-// was already held (the pair before it was held and showed it).
-@compute @workgroup_size(8, 8)
-fn classify(@builtin(global_invocation_id) id: vec3<u32>) {
- let size = vec2<u32>(flow_size());
- if (id.x >= size.x || id.y >= size.y) { return; }
- if (camera_moves()) { warp[id.y * size.x + id.x] = match_bits(id.xy); }
- hold_cell(id.xy);
+ if (run_alone) {
+  let g_flow = global_flow();
+  for (var idx = li; idx < 100u; idx += 64u) {
+   let vx = i32(wg.x * 8u) + i32(idx % 10u) - 1;
+   let vy = i32(wg.y * 8u) + i32(idx / 10u) - 1;
+   let v = clamp(vec2<i32>(vx, vy), vec2<i32>(0), size_i - 1);
+   var abits = 0u;
+   if ((atomicLoad(&evidence[u32(v.y) * size.x + u32(v.x)]) & 1u) != 0u) {
+    let pf = (vec2<f32>(v) + 0.5) * f32(pc.grid);
+    let f0 = vector(0u, v);
+    let b0 = raw_flow(1u, pf + f0);
+    if (length(f0 + b0) <= THRESHOLD && length(f0 - g_flow) > THRESHOLD) { abits |= 1u; }
+    let f1 = vector(1u, v);
+    let b1 = raw_flow(0u, pf + f1);
+    if (length(f1 + b1) <= THRESHOLD && length(f1 + g_flow) > THRESHOLD) { abits |= 2u; }
+   }
+   cls_alone[idx] = abits;
+  }
+  workgroupBarrier();
+  if (in_bounds) {
+   var v0 = 0u;
+   var v1 = 0u;
+   let cx = lid.x;
+   let cy = lid.y;
+   for (var j = 0u; j < 3u; j++) {
+    let r = (cy + j) * 10u + cx;
+    let a0 = cls_alone[r];
+    let a1 = cls_alone[r + 1u];
+    let a2 = cls_alone[r + 2u];
+    v0 += (a0 & 1u) + (a1 & 1u) + (a2 & 1u);
+    v1 += ((a0 >> 1u) & 1u) + ((a1 >> 1u) & 1u) + ((a2 >> 1u) & 1u);
+   }
+   var ev_bits = 8u;
+   if (v0 >= 5u) { ev_bits |= 2u; }
+   if (v1 >= 5u) { ev_bits |= 4u; }
+   atomicOr(&evidence[id.y * size.x + id.x], ev_bits);
+  }
+ }
+ if (run_hold) {
+  workgroupBarrier();
+  if (li == 0u) {
+   let hs = atomicLoad(&hold_sum_wg);
+   let hcn = atomicLoad(&hold_cnt_wg);
+   if (hs > 0u) { atomicAdd(&hold[0], hs); }
+   if (hcn > 0u) { atomicAdd(&hold[1], hcn); }
+  }
+ }
  if (all(id.xy == vec2<u32>(0u))) {
-  atomicStore(&hold[3], select(0u, 1u, camera_moves()));
+  atomicStore(&hold[3], select(0u, 1u, (pc.flags & 1u) == 0u && camera_moves()));
   let n = atomicLoad(&hold[5]);
   let over = n > 0u && f32(atomicLoad(&hold[4])) > pc.hold_above * HOLD_UNIT * f32(n);
   atomicStore(&hold[2], select(0u, 1u, atomicLoad(&hold[6]) != 0u || (over && atomicLoad(&hold[7]) != 0u)));
@@ -457,53 +929,136 @@ fn warp_seed(@builtin(global_invocation_id) id: vec3<u32>) {
  }
  warp[u32(size.x * size.y + c.y * size.x + c.x)] = seeds;
 }
-// Each entry's distance to the nearest seed of its row.
-@compute @workgroup_size(8, 8)
-fn warp_rows(@builtin(global_invocation_id) id: vec3<u32>) {
+// Each entry's distance to the nearest seed of its row (1 workgroup per row via shared memory).
+@compute @workgroup_size(256)
+fn warp_rows(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
  let size = flow_size();
- let c = vec2<i32>(id.xy);
- if (c.x >= size.x || c.y >= size.y || !camera_moves()) { return; }
+ let cy = i32(wg.x);
+ if (cy >= size.y || !camera_moves() || size.x > 1024) { return; }
+ for (var x = i32(li); x < size.x; x += 256) {
+  warp_line[u32(x)] = warp[u32(size.x * size.y + cy * size.x + x)];
+ }
+ workgroupBarrier();
  let reach = warp_reach() / 2 + 1;
- var best = array<i32, 4>(255, 255, 255, 255);
- for (var j = -reach; j <= reach; j++) {
-  let x = c.x + j;
-  if (x < 0 || x >= size.x) { continue; }
-  let seeds = warp[u32(size.x * size.y + c.y * size.x + x)];
-  if (seeds == 0u) { continue; }
-  for (var e = 0; e < 4; e++) {
-   for (var s = 0; s < 2; s++) {
-    if ((seeds & (1u << u32((e / 2) * 2 + s))) != 0u) { best[e] = min(best[e], abs(2 * j + s - e % 2)); }
+ for (var cx = i32(li); cx < size.x; cx += 256) {
+  var best = array<i32, 4>(255, 255, 255, 255);
+  let s0 = warp_line[u32(cx)];
+  if (s0 != 0u) {
+   for (var e = 0; e < 4; e++) {
+    for (var s = 0; s < 2; s++) {
+     if ((s0 & (1u << u32((e / 2) * 2 + s))) != 0u) { best[e] = min(best[e], abs(s - e % 2)); }
+    }
    }
   }
- }
- warp[u32(c.y * size.x + c.x)] = u32(best[0]) | (u32(best[1]) << 8u) | (u32(best[2]) << 16u) | (u32(best[3]) << 24u);
-}
-// Each entry's distance to the nearest seed (exact, from the row distances of its column), as the
-// ramp: 0 within the grown evidence, 1 a ramp's length from it.
-@compute @workgroup_size(8, 8)
-fn warp_cols(@builtin(global_invocation_id) id: vec3<u32>) {
- let size = flow_size();
- let c = vec2<i32>(id.xy);
- if (c.x >= size.x || c.y >= size.y || !camera_moves()) { return; }
- let reach = warp_reach();
- var best = array<f32, 4>(1e9, 1e9, 1e9, 1e9);
- for (var y = 2 * c.y - reach; y <= 2 * c.y + 1 + reach; y++) {
-  if (y < 0 || y >= 2 * size.y) { continue; }
-  let word = warp[u32((y / 2) * size.x + c.x)] >> u32((y % 2) * 16);
-  for (var e = 0; e < 4; e++) {
-   let across = (word >> u32((e % 2) * 8)) & 255u;
-   let dy = y - 2 * c.y - e / 2;
-   if (across != 255u) { best[e] = min(best[e], f32(dy * dy) + f32(across * across)); }
+  for (var d = 1; d <= reach; d++) {
+   let worst = max(max(best[0], best[1]), max(best[2], best[3]));
+   if (2 * d - 1 >= worst) { break; }
+   let xl = cx - d;
+   if (xl >= 0) {
+    let sl = warp_line[u32(xl)];
+    if (sl != 0u) {
+     for (var e = 0; e < 4; e++) {
+      for (var s = 0; s < 2; s++) {
+       if ((sl & (1u << u32((e / 2) * 2 + s))) != 0u) { best[e] = min(best[e], 2 * d + e % 2 - s); }
+      }
+     }
+    }
+   }
+   let xr = cx + d;
+   if (xr < size.x) {
+    let sr = warp_line[u32(xr)];
+    if (sr != 0u) {
+     for (var e = 0; e < 4; e++) {
+      for (var s = 0; s < 2; s++) {
+       if ((sr & (1u << u32((e / 2) * 2 + s))) != 0u) { best[e] = min(best[e], 2 * d + s - e % 2); }
+      }
+     }
+    }
+   }
   }
+  warp[u32(cy * size.x + cx)] = u32(best[0]) | (u32(best[1]) << 8u) | (u32(best[2]) << 16u) | (u32(best[3]) << 24u);
  }
+}
+// Each entry's distance to the nearest seed (exact Euclidean via shared-memory column scan with empty-col skip).
+@compute @workgroup_size(256)
+fn warp_cols(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+ let size = flow_size();
+ let cx = i32(wg.x);
+ if (cx >= size.x || !camera_moves() || size.y > 1024) { return; }
+ if (li == 0u) { atomicStore(&warp_col_has, 0u); }
+ workgroupBarrier();
+ var any_dist = false;
+ for (var cy = i32(li); cy < size.y; cy += 256) {
+  let w = warp[u32(cy * size.x + cx)];
+  warp_line[u32(cy)] = w;
+  if (w != 0xffffffffu) { any_dist = true; }
+ }
+ if (any_dist) { atomicStore(&warp_col_has, 1u); }
+ workgroupBarrier();
  let store = warp_store_max();
- var packed = 0u;
- for (var e = 0; e < 4; e++) {
-  let t = clamp((sqrt(best[e]) * entry_size() - warp_grow()) / store, 0.0, 1.0);
-  packed |= u32(round(t * 255.0)) << u32(e * 8);
+ if (cx == 0 && li == 0u) { warp[u32(2 * size.x * size.y)] = bitcast<u32>(store); }
+ if (atomicLoad(&warp_col_has) == 0u) {
+  for (var cy = i32(li); cy < size.y; cy += 256) {
+   warp[u32(size.x * size.y + cy * size.x + cx)] = 0xffffffffu;
+  }
+  return;
  }
- warp[u32(size.x * size.y + c.y * size.x + c.x)] = packed;
- if (all(c == vec2<i32>(0))) { warp[u32(2 * size.x * size.y)] = bitcast<u32>(store); }
+ let reach = warp_reach();
+ let es = entry_size();
+ let grow = warp_grow();
+ for (var cy = i32(li); cy < size.y; cy += 256) {
+  var best = array<f32, 4>(1e9, 1e9, 1e9, 1e9);
+  for (var k = 0; k <= reach; k++) {
+   let worst = max(max(best[0], best[1]), max(best[2], best[3]));
+   if (f32(k * k) >= worst) { break; }
+   let y_lo = 2 * cy - k;
+   if (y_lo >= 0) {
+    let w_lo = warp_line[u32(y_lo / 2)] >> u32((y_lo % 2) * 16);
+    let dy_top = y_lo - 2 * cy;
+    let dy_bot = dy_top - 1;
+    let dyt_sq = f32(dy_top * dy_top);
+    let dyb_sq = f32(dy_bot * dy_bot);
+    let a0 = w_lo & 255u;
+    let a1 = (w_lo >> 8u) & 255u;
+    if (a0 != 255u) {
+     let ax = f32(a0 * a0);
+     best[0] = min(best[0], dyt_sq + ax);
+     best[2] = min(best[2], dyb_sq + ax);
+    }
+    if (a1 != 255u) {
+     let ax = f32(a1 * a1);
+     best[1] = min(best[1], dyt_sq + ax);
+     best[3] = min(best[3], dyb_sq + ax);
+    }
+   }
+   let y_hi = 2 * cy + 1 + k;
+   if (y_hi < 2 * size.y) {
+    let w_hi = warp_line[u32(y_hi / 2)] >> u32((y_hi % 2) * 16);
+    let dy_top = y_hi - 2 * cy;
+    let dy_bot = dy_top - 1;
+    let dyt_sq = f32(dy_top * dy_top);
+    let dyb_sq = f32(dy_bot * dy_bot);
+    let a0 = w_hi & 255u;
+    let a1 = (w_hi >> 8u) & 255u;
+    if (a0 != 255u) {
+     let ax = f32(a0 * a0);
+     best[0] = min(best[0], dyt_sq + ax);
+     best[2] = min(best[2], dyb_sq + ax);
+    }
+    if (a1 != 255u) {
+     let ax = f32(a1 * a1);
+     best[1] = min(best[1], dyt_sq + ax);
+     best[3] = min(best[3], dyb_sq + ax);
+    }
+   }
+  }
+  var packed = 0u;
+  for (var e = 0; e < 4; e++) {
+   let t = clamp((sqrt(best[e]) * es - grow) / store, 0.0, 1.0);
+   packed |= u32(round(t * 255.0)) << u32(e * 8);
+  }
+  warp[u32(size.x * size.y + cy * size.x + cx)] = packed;
+ }
 }
 // How much of the displacement d source point p takes, 0 (not-camera evidence, grown: the picture
 // stays frame a to the bit) to 1 a ramp's length from it, a smooth step of the distance.
@@ -556,7 +1111,7 @@ fn source(frame: u32, p: vec2<f32>) -> vec3<f32> {
  let c = check(frame, q);
  if (c.y > 0.0 && any(shift != vec2<f32>(0.0))) {
   let moved = q - shift;
-  if (check(frame, moved).y > 0.0) { return vec3<f32>(moved, c.x); }
+  if (!moves_alone(frame, moved / f32(pc.scale))) { return vec3<f32>(moved, c.x); }
  }
  return vec3<f32>(q, c.x);
 }
@@ -627,7 +1182,344 @@ fn synth(@builtin(global_invocation_id) id: vec3<u32>) {
   else { packed = u32(clamp(round(v * 65535.0 / 64.0), 0.0, 1023.0)) << 6u; }
   word |= packed << (i * 8u);
  }
- out[id.x + id.y * 16384u] = word;
+ atomicStore(&out[id.x + id.y * 16384u], word);
+}
+
+var<workgroup> sl_tile: array<f32, 920>;
+var<workgroup> sl_horiz: array<f32, 768>;
+var<workgroup> sl_wx: array<f32, 8>;
+var<workgroup> sl_wy: array<f32, 8>;
+var<workgroup> sl_warp_min: atomic<u32>;
+var<workgroup> sl_warp_max: atomic<u32>;
+
+@compute @workgroup_size(128)
+fn synth_luma(
+ @builtin(workgroup_id) wg: vec3<u32>,
+ @builtin(local_invocation_index) li: u32,
+ @builtin(subgroup_invocation_id) sg_li: u32,
+) {
+ let lid = vec2<u32>(li & 7u, li >> 3u);
+ let id = vec2<u32>(wg.x * 8u + lid.x, wg.y * 16u + lid.y);
+ let w_words = (pc.w * pc.bytes) / 4u;
+ let wg_pw = 32u;
+ let wx0 = i32(wg.x * wg_pw);
+ let wy0 = i32(wg.y * 16u);
+ let is_held = held_pair();
+ let uniform_path = is_held || pc.local == 0u;
+ var delta = -pc.nb[0].xy;
+ if (!is_held) { delta = -(pc.alpha * camera_step() + vec2<f32>(pc.shift_x, pc.shift_y)); }
+ let fdelta = floor(delta);
+ let frac = delta - fdelta;
+ let is_snap = min(frac.x, 1.0 - frac.x) < 1e-4 && min(frac.y, 1.0 - frac.y) < 1e-4;
+ var all_one = is_held;
+ var all_zero = false;
+ if (!is_held && pc.local == 0u) {
+  let hold3 = atomicLoad(&hold[3]);
+  if (hold3 == 0u) {
+   all_one = true;
+  } else {
+   if (li == 0u) {
+    atomicStore(&sl_warp_min, 255u);
+    atomicStore(&sl_warp_max, 0u);
+   }
+   workgroupBarrier();
+   let p_min = vec2<f32>(f32(wx0) + 0.5, f32(wy0) + 0.5);
+   let p_max = vec2<f32>(min(f32(wx0 + 31), f32(pc.w) - 0.5), min(f32(wy0 + 15), f32(pc.h) - 0.5));
+   let es = entry_size();
+   let fsize = flow_size();
+   let e_lo = clamp(vec2<i32>(floor(p_min / es - 0.5)), vec2<i32>(0), 2 * fsize - 1);
+   let e_hi = clamp(vec2<i32>(floor(p_max / es - 0.5)) + 1, vec2<i32>(0), 2 * fsize - 1);
+   let ew = u32(e_hi.x - e_lo.x + 1);
+   let eh = u32(e_hi.y - e_lo.y + 1);
+   let ecnt = ew * eh;
+   var smin = 255u;
+   var smax = 0u;
+   for (var idx = li; idx < ecnt; idx += 128u) {
+    let e = e_lo + vec2<i32>(i32(idx % ew), i32(idx / ew));
+    let word = warp[u32(fsize.x * fsize.y + (e.y / 2) * fsize.x + e.x / 2)];
+    let raw = (word >> u32(((e.y % 2) * 2 + e.x % 2) * 8)) & 255u;
+    smin = min(smin, raw);
+    smax = max(smax, raw);
+   }
+   let wmin = subgroupMin(smin);
+   let wmax = subgroupMax(smax);
+   if (sg_li == 0u) {
+    atomicMin(&sl_warp_min, wmin);
+    atomicMax(&sl_warp_max, wmax);
+   }
+   workgroupBarrier();
+   let store = bitcast<f32>(warp[u32(2 * fsize.x * fsize.y)]);
+   let over = 2.0 * length(-delta);
+   let ramp = min(max(warp_ramp_for(0.0), over), store);
+   let ratio = store / ramp;
+   all_one = f32(atomicLoad(&sl_warp_min)) * ratio >= 255.0;
+   all_zero = atomicLoad(&sl_warp_max) == 0u && over <= store;
+  }
+ }
+ let use_shared = uniform_path && !is_snap && (is_held || all_one);
+ let tile_w = 39u;
+ let lsize = vec2<i32>(i32(pc.w), i32(pc.h));
+ if (use_shared) {
+  if (li == 0u) {
+   let wx = lanczos_weights(frac.x);
+   for (var i = 0u; i < 4u; i++) { sl_wx[i] = wx[0][i]; sl_wx[4u + i] = wx[1][i]; }
+  } else if (li == 1u) {
+   let wy = lanczos_weights(frac.y);
+   for (var i = 0u; i < 4u; i++) { sl_wy[i] = wy[0][i]; sl_wy[4u + i] = wy[1][i]; }
+  }
+  let base0 = vec2<i32>(wx0, wy0) + vec2<i32>(fdelta);
+  let total_t = tile_w * 23u;
+  for (var i = li; i < total_t; i += 128u) {
+   let tx = i % tile_w;
+   let ty = i / tile_w;
+   let tap = clamp(base0 + vec2<i32>(i32(tx) - 3, i32(ty) - 3), vec2<i32>(0), lsize - 1);
+   sl_tile[i] = textureLoad(a_y, tap, 0).x;
+  }
+  workgroupBarrier();
+  let wx0_w = sl_wx[0]; let wx1_w = sl_wx[1]; let wx2_w = sl_wx[2]; let wx3_w = sl_wx[3];
+  let wx4_w = sl_wx[4]; let wx5_w = sl_wx[5]; let wx6_w = sl_wx[6]; let wx7_w = sl_wx[7];
+  let total_h = wg_pw * 23u;
+  for (var i = li; i < total_h; i += 128u) {
+   let hx = i % wg_pw;
+   let hy = i / wg_pw;
+   let rb = hy * tile_w + hx;
+   sl_horiz[i] = wx0_w * sl_tile[rb] + wx1_w * sl_tile[rb + 1u]
+    + wx2_w * sl_tile[rb + 2u] + wx3_w * sl_tile[rb + 3u]
+    + wx4_w * sl_tile[rb + 4u] + wx5_w * sl_tile[rb + 5u]
+    + wx6_w * sl_tile[rb + 6u] + wx7_w * sl_tile[rb + 7u];
+  }
+  workgroupBarrier();
+ }
+ let px_base = id.x * 4u;
+ if (px_base >= pc.w || id.y >= pc.h) { return; }
+ var word0 = 0u;
+ var word1 = 0u;
+ let src_f = vec2<f32>(f32(pc.w), f32(pc.h));
+ let idelta = vec2<i32>(round(delta));
+ for (var sub = 0u; sub < 4u; sub++) {
+  let px = px_base + sub;
+  if (px >= pc.w) { break; }
+  var v = 0.0;
+  let p = vec2<f32>(f32(px), f32(id.y)) + 0.5;
+  if (is_held) {
+   if (is_snap) {
+    v = textureLoad(a_y, clamp(vec2<i32>(i32(px), i32(id.y)) + idelta, vec2<i32>(0), lsize - 1), 0).x;
+   } else {
+    let lx_s = lid.x * 4u + sub;
+    var acc = 0.0;
+    for (var j = 0u; j < 8u; j++) { acc += sl_wy[j] * sl_horiz[(lid.y + j) * wg_pw + lx_s]; }
+    let b = (lid.y + 3u) * tile_w + (lx_s + 3u);
+    let n0 = sl_tile[b]; let n1 = sl_tile[b + 1u];
+    let n2 = sl_tile[b + tile_w]; let n3 = sl_tile[b + tile_w + 1u];
+    v = clamp(acc, min(min(n0, n1), min(n2, n3)), max(max(n0, n1), max(n2, n3)));
+   }
+  } else if (all_zero) {
+   v = textureLoad(a_y, vec2<i32>(i32(px), i32(id.y)), 0).x;
+  } else if (all_one) {
+   let q = p + delta;
+   if (any(q < vec2<f32>(0.0)) || any(q > src_f)) {
+    v = synth_point(0u, p).x;
+   } else if (is_snap) {
+    v = textureLoad(a_y, clamp(vec2<i32>(i32(px), i32(id.y)) + idelta, vec2<i32>(0), lsize - 1), 0).x;
+   } else {
+    let lx_s = lid.x * 4u + sub;
+    var acc = 0.0;
+    for (var j = 0u; j < 8u; j++) { acc += sl_wy[j] * sl_horiz[(lid.y + j) * wg_pw + lx_s]; }
+    let b = (lid.y + 3u) * tile_w + (lx_s + 3u);
+    let n0 = sl_tile[b]; let n1 = sl_tile[b + 1u];
+    let n2 = sl_tile[b + tile_w]; let n3 = sl_tile[b + tile_w + 1u];
+    v = clamp(acc, min(min(n0, n1), min(n2, n3)), max(max(n0, n1), max(n2, n3)));
+   }
+  } else {
+   v = synth_point(0u, p).x;
+  }
+  let pv = pack_out_sample(v);
+  if (pc.bytes == 1u) {
+   word0 |= pv << (sub * 8u);
+  } else if (sub < 2u) {
+   word0 |= pv << (sub * 16u);
+  } else {
+   word1 |= pv << ((sub - 2u) * 16u);
+  }
+ }
+ if (pc.bytes == 1u) {
+  if (id.x < w_words) { atomicStore(&out[id.y * w_words + id.x], word0); }
+ } else {
+  let w_base = id.y * w_words + id.x * 2u;
+  if (id.x * 2u < w_words) { atomicStore(&out[w_base], word0); }
+  if (id.x * 2u + 1u < w_words) { atomicStore(&out[w_base + 1u], word1); }
+ }
+}
+
+var<workgroup> sch_tile: array<vec2<f32>, 552>;
+var<workgroup> sch_horiz: array<vec2<f32>, 368>;
+var<workgroup> sch_wx: array<f32, 8>;
+var<workgroup> sch_wy: array<f32, 8>;
+var<workgroup> sch_warp_min: atomic<u32>;
+var<workgroup> sch_warp_max: atomic<u32>;
+
+@compute @workgroup_size(128)
+fn synth_chroma(
+ @builtin(workgroup_id) wg: vec3<u32>,
+ @builtin(local_invocation_index) li: u32,
+ @builtin(subgroup_invocation_id) sg_li: u32,
+) {
+ let lid = vec2<u32>(li & 7u, li >> 3u);
+ let id = vec2<u32>(wg.x * 8u + lid.x, wg.y * 16u + lid.y);
+ let cw = (pc.w + 1u) / 2u;
+ let ch = (pc.h + 1u) / 2u;
+ let c_words = (cw * 2u * pc.bytes) / 4u;
+ let wg_cw = 16u;
+ let cx0 = i32(wg.x * wg_cw);
+ let cy0 = i32(wg.y * 16u);
+ let is_held = held_pair();
+ let uniform_path = is_held || pc.local == 0u;
+ var delta = -pc.nb[0].xy;
+ if (!is_held) { delta = -(pc.alpha * camera_step() + vec2<f32>(pc.shift_x, pc.shift_y)); }
+ let cdelta = delta * 0.5;
+ let fdelta = floor(cdelta);
+ let frac = cdelta - fdelta;
+ let is_snap = min(frac.x, 1.0 - frac.x) < 1e-4 && min(frac.y, 1.0 - frac.y) < 1e-4;
+ var all_one = is_held;
+ var all_zero = false;
+ if (!is_held && pc.local == 0u) {
+  let hold3 = atomicLoad(&hold[3]);
+  if (hold3 == 0u) {
+   all_one = true;
+  } else {
+   if (li == 0u) {
+    atomicStore(&sch_warp_min, 255u);
+    atomicStore(&sch_warp_max, 0u);
+   }
+   workgroupBarrier();
+   let p_min = vec2<f32>(f32(cx0) * 2.0 + 0.5, f32(cy0) * 2.0 + 1.0);
+   let p_max = vec2<f32>(min(f32(cx0 + 15) * 2.0 + 0.5, f32(pc.w) - 0.5), min(f32(cy0 + 15) * 2.0 + 1.0, f32(pc.h) - 0.5));
+   let es = entry_size();
+   let fsize = flow_size();
+   let e_lo = clamp(vec2<i32>(floor(p_min / es - 0.5)), vec2<i32>(0), 2 * fsize - 1);
+   let e_hi = clamp(vec2<i32>(floor(p_max / es - 0.5)) + 1, vec2<i32>(0), 2 * fsize - 1);
+   let ew = u32(e_hi.x - e_lo.x + 1);
+   let eh = u32(e_hi.y - e_lo.y + 1);
+   let ecnt = ew * eh;
+   var smin = 255u;
+   var smax = 0u;
+   for (var idx = li; idx < ecnt; idx += 128u) {
+    let e = e_lo + vec2<i32>(i32(idx % ew), i32(idx / ew));
+    let word = warp[u32(fsize.x * fsize.y + (e.y / 2) * fsize.x + e.x / 2)];
+    let raw = (word >> u32(((e.y % 2) * 2 + e.x % 2) * 8)) & 255u;
+    smin = min(smin, raw);
+    smax = max(smax, raw);
+   }
+   let wmin = subgroupMin(smin);
+   let wmax = subgroupMax(smax);
+   if (sg_li == 0u) {
+    atomicMin(&sch_warp_min, wmin);
+    atomicMax(&sch_warp_max, wmax);
+   }
+   workgroupBarrier();
+   let store = bitcast<f32>(warp[u32(2 * fsize.x * fsize.y)]);
+   let over = 2.0 * length(-delta);
+   let ramp = min(max(warp_ramp_for(0.0), over), store);
+   let ratio = store / ramp;
+   all_one = f32(atomicLoad(&sch_warp_min)) * ratio >= 255.0;
+   all_zero = atomicLoad(&sch_warp_max) == 0u && over <= store;
+  }
+ }
+ let use_shared = uniform_path && !is_snap && (is_held || all_one);
+ let tile_w = 23u;
+ let csize = vec2<i32>(i32(cw), i32(ch));
+ if (use_shared) {
+  if (li == 0u) {
+   let wx = lanczos_weights(frac.x);
+   for (var i = 0u; i < 4u; i++) { sch_wx[i] = wx[0][i]; sch_wx[4u + i] = wx[1][i]; }
+  } else if (li == 1u) {
+   let wy = lanczos_weights(frac.y);
+   for (var i = 0u; i < 4u; i++) { sch_wy[i] = wy[0][i]; sch_wy[4u + i] = wy[1][i]; }
+  }
+  let base0 = vec2<i32>(cx0, cy0) + vec2<i32>(fdelta);
+  let total_t = tile_w * 23u;
+  for (var i = li; i < total_t; i += 128u) {
+   let tx = i % tile_w;
+   let ty = i / tile_w;
+   let tap = clamp(base0 + vec2<i32>(i32(tx) - 3, i32(ty) - 3), vec2<i32>(0), csize - 1);
+   sch_tile[i] = textureLoad(a_uv, tap, 0).xy;
+  }
+  workgroupBarrier();
+  let wx0_w = sch_wx[0]; let wx1_w = sch_wx[1]; let wx2_w = sch_wx[2]; let wx3_w = sch_wx[3];
+  let wx4_w = sch_wx[4]; let wx5_w = sch_wx[5]; let wx6_w = sch_wx[6]; let wx7_w = sch_wx[7];
+  let total_h = wg_cw * 23u;
+  for (var i = li; i < total_h; i += 128u) {
+   let hx = i % wg_cw;
+   let hy = i / wg_cw;
+   let rb = hy * tile_w + hx;
+   sch_horiz[i] = wx0_w * sch_tile[rb] + wx1_w * sch_tile[rb + 1u]
+    + wx2_w * sch_tile[rb + 2u] + wx3_w * sch_tile[rb + 3u]
+    + wx4_w * sch_tile[rb + 4u] + wx5_w * sch_tile[rb + 5u]
+    + wx6_w * sch_tile[rb + 6u] + wx7_w * sch_tile[rb + 7u];
+  }
+  workgroupBarrier();
+ }
+ let px_base = id.x * 2u;
+ if (px_base >= cw || id.y >= ch) { return; }
+ var word0 = 0u;
+ var word1 = 0u;
+ let src_f = vec2<f32>(f32(pc.w), f32(pc.h));
+ let idelta = vec2<i32>(round(cdelta));
+ let uv_word_off = pc.uv_offset / 4u;
+ for (var sub = 0u; sub < 2u; sub++) {
+  let px = px_base + sub;
+  if (px >= cw) { break; }
+  var res = vec2<f32>(0.0);
+  let p = vec2<f32>(f32(px) * 2.0 + 0.5, f32(id.y) * 2.0 + 1.0);
+  if (is_held) {
+   if (is_snap) {
+    res = textureLoad(a_uv, clamp(vec2<i32>(i32(px), i32(id.y)) + idelta, vec2<i32>(0), csize - 1), 0).xy;
+   } else {
+    let lx_s = lid.x * 2u + sub;
+    var acc = vec2<f32>(0.0);
+    for (var j = 0u; j < 8u; j++) { acc += sch_wy[j] * sch_horiz[(lid.y + j) * wg_cw + lx_s]; }
+    let b = (lid.y + 3u) * tile_w + (lx_s + 3u);
+    let n0 = sch_tile[b]; let n1 = sch_tile[b + 1u];
+    let n2 = sch_tile[b + tile_w]; let n3 = sch_tile[b + tile_w + 1u];
+    res = clamp(acc, min(min(n0, n1), min(n2, n3)), max(max(n0, n1), max(n2, n3)));
+   }
+  } else if (all_zero) {
+   res = textureLoad(a_uv, vec2<i32>(i32(px), i32(id.y)), 0).xy;
+  } else if (all_one) {
+   let q = p + delta;
+   if (any(q <= vec2<f32>(0.0)) || any(q > src_f)) {
+    res = synth_point(1u, p);
+   } else if (is_snap) {
+    res = textureLoad(a_uv, clamp(vec2<i32>(i32(px), i32(id.y)) + idelta, vec2<i32>(0), csize - 1), 0).xy;
+   } else {
+    let lx_s = lid.x * 2u + sub;
+    var acc = vec2<f32>(0.0);
+    for (var j = 0u; j < 8u; j++) { acc += sch_wy[j] * sch_horiz[(lid.y + j) * wg_cw + lx_s]; }
+    let b = (lid.y + 3u) * tile_w + (lx_s + 3u);
+    let n0 = sch_tile[b]; let n1 = sch_tile[b + 1u];
+    let n2 = sch_tile[b + tile_w]; let n3 = sch_tile[b + tile_w + 1u];
+    res = clamp(acc, min(min(n0, n1), min(n2, n3)), max(max(n0, n1), max(n2, n3)));
+   }
+  } else {
+   res = synth_point(1u, p);
+  }
+  let pu = pack_out_sample(res.x);
+  let pv = pack_out_sample(res.y);
+  if (pc.bytes == 1u) {
+   word0 |= (pu | (pv << 8u)) << (sub * 16u);
+  } else if (sub == 0u) {
+   word0 = pu | (pv << 16u);
+  } else {
+   word1 = pu | (pv << 16u);
+  }
+ }
+ if (pc.bytes == 1u) {
+  if (id.x < c_words) { atomicStore(&out[uv_word_off + id.y * c_words + id.x], word0); }
+ } else {
+  let w_base = uv_word_off + id.y * c_words + id.x * 2u;
+  if (id.x * 2u < c_words) { atomicStore(&out[w_base], word0); }
+  if (id.x * 2u + 1u < c_words) { atomicStore(&out[w_base + 1u], word1); }
+ }
 }
 
 // Blend: the centre picture (bindings 0, 1) mixed with up to four neighbours, each shifted by one
@@ -651,8 +1543,8 @@ const CHROMA_HIGH: f32 = 10.0 / 255.0;
 @group(0) @binding(15) var n3_y: texture_2d<f32>;
 @group(0) @binding(16) var n3_uv: texture_2d<f32>;
 // Per neighbour k and pixel i of N = w * h: sa[k * N + i] difference, sa[(4 + k) * N + i] its mean; sb[k * N + i] maximum.
-@group(0) @binding(17) var<storage, read_write> sa: array<f32>;
-@group(0) @binding(18) var<storage, read_write> sb: array<f32>;
+@group(0) @binding(17) var<storage, read_write> sa: array<u32>;
+@group(0) @binding(18) var<storage, read_write> sb: array<u32>;
 // Lanczos-4 weights of the four neighbours, normalised: [k * 16 + i] along x, [k * 16 + 8 + i] along y.
 var<workgroup> lw: array<f32, 64>;
 
@@ -681,22 +1573,42 @@ fn nb_shift(k: u32, plane: u32) -> vec2<f32> {
  let o = pc.nb[k].xy;
  return select(o, o * 0.5, plane == 1u);
 }
-// Once per workgroup of 64: the weights of `sample`, computed for the four offsets, not per pixel.
+// Once per workgroup of 64: the weights of `sample`, computed via trig recurrence for the four offsets.
 fn tap_weights(li: u32, plane: u32) {
- let k = li / 16u;
- let i = li % 8u;
- let s = nb_shift(k, plane);
- let u = select(s.x, s.y, (li / 8u) % 2u == 1u);
- let w = lanczos(f32(i) - 3.0 - (u - floor(u)));
- lw[li] = w;
- workgroupBarrier();
- var sum = 0.0;
- for (var j = 0u; j < 8u; j++) { sum += lw[li - i + j]; }
- workgroupBarrier();
- lw[li] = w / sum;
+ if (li < 8u) {
+  let k = li / 2u;
+  let axis = li % 2u;
+  let s = nb_shift(k, plane);
+  let u = select(s.x, s.y, axis == 1u);
+  let w = lanczos_weights(u - floor(u));
+  let base = k * 16u + axis * 8u;
+  for (var i = 0u; i < 4u; i++) {
+   lw[base + i] = w[0][i];
+   lw[base + 4u + i] = w[1][i];
+  }
+ }
  workgroupBarrier();
 }
-// What `sample` returns for neighbour k at pixel p of the plane: its picture at p + the offset.
+fn two_banks() -> bool {
+ return pc.count > 2u && (pc.nb[2].z > 0.0 || pc.nb[3].z > 0.0);
+}
+fn pack_half4(v: vec4<f32>) -> vec2<u32> {
+ return vec2<u32>(pack2x16float(v.xy), pack2x16float(v.zw));
+}
+fn unpack_half4_sa(idx: u32, n: u32) -> vec4<f32> {
+ let a = unpack2x16float(sa[idx]);
+ let b = unpack2x16float(sa[n + idx]);
+ return vec4<f32>(a, b);
+}
+fn unpack_half4_sb(idx: u32, n: u32) -> vec4<f32> {
+ let a = unpack2x16float(sb[idx]);
+ let b = unpack2x16float(sb[n + idx]);
+ return vec4<f32>(a, b);
+}
+fn unpack_half4_u32(lo: u32, hi: u32) -> vec4<f32> {
+ return vec4<f32>(unpack2x16float(lo), unpack2x16float(hi));
+}
+// What `sample` returns for neighbour k at pixel p of the plane (non-shared fallback).
 fn aligned(k: u32, plane: u32, p: vec2<i32>, size: vec2<i32>) -> vec2<f32> {
  let s = nb_shift(k, plane);
  let fl = floor(s);
@@ -705,75 +1617,162 @@ fn aligned(k: u32, plane: u32, p: vec2<i32>, size: vec2<i32>) -> vec2<f32> {
  let lo = vec2<i32>(0);
  if (all(abs(frac) < vec2<f32>(1e-4))) { return nb_fetch(k, plane, clamp(base, lo, size - 1)); }
  var acc = vec2<f32>(0.0);
+ var n0 = vec2<f32>(0.0); var n1 = vec2<f32>(0.0);
+ var n2 = vec2<f32>(0.0); var n3 = vec2<f32>(0.0);
  for (var j = 0; j < 8; j++) {
   var row = vec2<f32>(0.0);
   for (var i = 0; i < 8; i++) {
-   row += lw[k * 16u + u32(i)] * nb_fetch(k, plane, clamp(base + vec2<i32>(i - 3, j - 3), lo, size - 1));
+   let v = nb_fetch(k, plane, clamp(base + vec2<i32>(i - 3, j - 3), lo, size - 1));
+   if (j == 3 && i == 3) { n0 = v; }
+   if (j == 3 && i == 4) { n1 = v; }
+   if (j == 4 && i == 3) { n2 = v; }
+   if (j == 4 && i == 4) { n3 = v; }
+   row += lw[k * 16u + u32(i)] * v;
   }
   acc += lw[k * 16u + 8u + u32(j)] * row;
  }
- // The anti-ringing clamp of `sample`.
- let c0 = clamp(base, lo, size - 1);
- let c1 = clamp(base + vec2<i32>(1, 1), lo, size - 1);
- let n0 = nb_fetch(k, plane, c0); let n1 = nb_fetch(k, plane, vec2<i32>(c1.x, c0.y));
- let n2 = nb_fetch(k, plane, vec2<i32>(c0.x, c1.y)); let n3 = nb_fetch(k, plane, c1);
  return clamp(acc, min(min(n0, n1), min(n2, n3)), max(max(n0, n1), max(n2, n3)));
 }
-@compute @workgroup_size(8, 8)
-fn blend_align(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+
+var<workgroup> ba_tile: array<f32, 529>;
+var<workgroup> ba_horiz: array<f32, 368>;
+@compute @workgroup_size(16, 16)
+fn blend_align(
+ @builtin(global_invocation_id) id: vec3<u32>,
+ @builtin(local_invocation_id) lid: vec3<u32>,
+ @builtin(workgroup_id) wg: vec3<u32>,
+ @builtin(local_invocation_index) li: u32,
+) {
  tap_weights(li, 0u);
- if (id.x >= pc.w || id.y >= pc.h) { return; }
  let p = vec2<i32>(id.xy);
- let c = textureLoad(a_y, p, 0).x;
- let n = pc.w * pc.h;
+ let size = vec2<i32>(i32(pc.w), i32(pc.h));
+ let lo = vec2<i32>(0);
+ let in_bounds = id.x < pc.w && id.y < pc.h;
+ let c = select(0.0, textureLoad(a_y, clamp(p, lo, size - 1), 0).x, in_bounds);
+ var diffs = vec4<f32>(0.0);
  for (var k = 0u; k < pc.count; k++) {
   if (pc.nb[k].z <= 0.0) { continue; }
-  sa[k * n + id.y * pc.w + id.x] = aligned(k, 0u, p, vec2<i32>(i32(pc.w), i32(pc.h))).x - c;
+  let s = nb_shift(k, 0u);
+  let fl = floor(s);
+  let frac = s - fl;
+  let is_snap = all(abs(frac) < vec2<f32>(1e-4));
+  if (is_snap) {
+   if (in_bounds) {
+    diffs[k] = nb_fetch(k, 0u, clamp(p + vec2<i32>(fl), lo, size - 1)).x - c;
+   }
+  } else {
+   let base0 = vec2<i32>(wg.xy * 16u) + vec2<i32>(fl);
+   for (var i = li; i < 529u; i += 256u) {
+    let tap = clamp(base0 + vec2<i32>(i32(i % 23u) - 3, i32(i / 23u) - 3), lo, size - 1);
+    ba_tile[i] = nb_fetch(k, 0u, tap).x;
+   }
+   workgroupBarrier();
+   let w_base = k * 16u;
+   let wx0_w = lw[w_base]; let wx1_w = lw[w_base + 1u]; let wx2_w = lw[w_base + 2u]; let wx3_w = lw[w_base + 3u];
+   let wx4_w = lw[w_base + 4u]; let wx5_w = lw[w_base + 5u]; let wx6_w = lw[w_base + 6u]; let wx7_w = lw[w_base + 7u];
+   for (var i = li; i < 368u; i += 256u) {
+    let hx = i % 16u;
+    let hy = i / 16u;
+    let rb = hy * 23u + hx;
+    ba_horiz[i] = wx0_w * ba_tile[rb] + wx1_w * ba_tile[rb + 1u]
+     + wx2_w * ba_tile[rb + 2u] + wx3_w * ba_tile[rb + 3u]
+     + wx4_w * ba_tile[rb + 4u] + wx5_w * ba_tile[rb + 5u]
+     + wx6_w * ba_tile[rb + 6u] + wx7_w * ba_tile[rb + 7u];
+   }
+   workgroupBarrier();
+   if (in_bounds) {
+    let h0 = lid.y * 16u + lid.x;
+    let acc = lw[w_base + 8u] * ba_horiz[h0] + lw[w_base + 9u] * ba_horiz[h0 + 16u]
+     + lw[w_base + 10u] * ba_horiz[h0 + 32u] + lw[w_base + 11u] * ba_horiz[h0 + 48u]
+     + lw[w_base + 12u] * ba_horiz[h0 + 64u] + lw[w_base + 13u] * ba_horiz[h0 + 80u]
+     + lw[w_base + 14u] * ba_horiz[h0 + 96u] + lw[w_base + 15u] * ba_horiz[h0 + 112u];
+    let b = (lid.y + 3u) * 23u + (lid.x + 3u);
+    let n0 = ba_tile[b];
+    let n1 = ba_tile[b + 1u];
+    let n2 = ba_tile[b + 23u];
+    let n3 = ba_tile[b + 24u];
+    diffs[k] = clamp(acc, min(min(n0, n1), min(n2, n3)), max(max(n0, n1), max(n2, n3))) - c;
+   }
+   workgroupBarrier();
+  }
+ }
+ if (in_bounds) {
+  let n = pc.w * pc.h;
+  let idx = id.y * pc.w + id.x;
+  let packed = pack_half4(diffs);
+  sa[idx] = packed.x;
+  if (two_banks()) { sa[n + idx] = packed.y; }
  }
 }
-@compute @workgroup_size(8, 8)
-fn blend_mean(@builtin(global_invocation_id) id: vec3<u32>) {
- if (id.x >= pc.w || id.y >= pc.h) { return; }
- let m = vec2<i32>(i32(pc.w) - 1, i32(pc.h) - 1);
+
+var<workgroup> bm_tile: array<vec4<f32>, 468>;
+var<workgroup> bm_mean: array<vec4<f32>, 384>;
+@compute @workgroup_size(16, 16)
+fn blend_mean_max(
+ @builtin(global_invocation_id) id: vec3<u32>,
+ @builtin(local_invocation_id) lid: vec3<u32>,
+ @builtin(workgroup_id) wg: vec3<u32>,
+ @builtin(local_invocation_index) li: u32,
+) {
  let n = pc.w * pc.h;
- for (var k = 0u; k < pc.count; k++) {
-  if (pc.nb[k].z <= 0.0) { continue; }
-  var sum = 0.0;
-  for (var j = -1; j <= 1; j++) {
-   for (var i = -1; i <= 1; i++) {
-    let q = clamp(vec2<i32>(id.xy) + vec2<i32>(i, j), vec2<i32>(0), m);
-    sum += sa[k * n + u32(q.y) * pc.w + u32(q.x)];
+ let iw = i32(pc.w);
+ let ih = i32(pc.h);
+ let gx0 = i32(wg.x * 16u) - 5;
+ let gy0 = i32(wg.y * 16u) - 1;
+ let two = two_banks();
+ for (var i = li; i < 468u; i += 256u) {
+  let tx = i32(i % 26u);
+  let ty = i32(i / 26u);
+  let sx = u32(clamp(gx0 + tx, 0, iw - 1));
+  let sy = u32(clamp(gy0 + ty, 0, ih - 1));
+  let gidx = sy * pc.w + sx;
+  let a = unpack2x16float(sa[gidx]);
+  let b = select(vec2<f32>(0.0), unpack2x16float(sa[n + gidx]), two);
+  bm_tile[i] = vec4<f32>(a, b);
+ }
+ workgroupBarrier();
+ for (var idx = li; idx < 384u; idx += 256u) {
+  let mx = i32(idx % 24u);
+  let my = i32(idx / 24u);
+  let gx_c = clamp(i32(wg.x * 16u) + mx - 4, 0, iw - 1);
+  let gy_c = clamp(i32(wg.y * 16u) + my, 0, ih - 1);
+  var sum = vec4<f32>(0.0);
+  for (var jj = -1; jj <= 1; jj++) {
+   let ty = u32(clamp(gy_c + jj, 0, ih - 1) - gy0);
+   for (var ii = -1; ii <= 1; ii++) {
+    let tx = u32(clamp(gx_c + ii, 0, iw - 1) - gx0);
+    sum += bm_tile[ty * 26u + tx];
    }
   }
-  sa[(4u + k) * n + id.y * pc.w + id.x] = abs(sum / 9.0);
+  bm_mean[idx] = abs(sum / 9.0);
  }
-}
-@compute @workgroup_size(8, 8)
-fn blend_max(@builtin(global_invocation_id) id: vec3<u32>) {
- if (id.x >= pc.w || id.y >= pc.h) { return; }
- let n = pc.w * pc.h;
- for (var k = 0u; k < pc.count; k++) {
-  if (pc.nb[k].z <= 0.0) { continue; }
-  var top = 0.0;
-  for (var i = -4; i <= 4; i++) {
-   let x = u32(clamp(i32(id.x) + i, 0, i32(pc.w) - 1));
-   top = max(top, sa[(4u + k) * n + id.y * pc.w + x]);
+ workgroupBarrier();
+ if (id.x < pc.w && id.y < pc.h) {
+  var top = vec4<f32>(0.0);
+  let row_base = lid.y * 24u;
+  for (var dx = -4; dx <= 4; dx++) {
+   let mx = u32(clamp(i32(id.x) + dx, 0, iw - 1) - (i32(wg.x * 16u) - 4));
+   top = max(top, bm_mean[row_base + mx]);
   }
-  sb[k * n + id.y * pc.w + id.x] = top;
+  let gidx = id.y * pc.w + id.x;
+  let packed = pack_half4(top);
+  sb[gidx] = packed.x;
+  if (two) { sb[n + gidx] = packed.y; }
  }
 }
 // How much neighbour k counts at luma pixel p, 0 to 1: the largest guard value within 4 px.
 fn trust(k: u32, p: vec2<i32>) -> f32 {
  let n = pc.w * pc.h;
  var top = 0.0;
+ let bank = k / 2u;
+ let comp = k % 2u;
  for (var j = -4; j <= 4; j++) {
   let y = u32(clamp(p.y + j, 0, i32(pc.h) - 1));
-  top = max(top, sb[k * n + y * pc.w + u32(p.x)]);
+  let v = unpack2x16float(sb[bank * n + y * pc.w + u32(p.x)]);
+  top = max(top, select(v.x, v.y, comp == 1u));
  }
  return 1.0 - smoothstep(GUARD_LOW, GUARD_HIGH, top);
 }
-// The blended value of pixel p of the plane (0 luma, 1 chroma). Chroma takes the weights of the
-// luma pixel at its top left, lowered where the neighbour's colour differs.
 fn blend_point(plane: u32, p: vec2<i32>) -> vec2<f32> {
  let luma = vec2<i32>(i32(pc.w), i32(pc.h));
  var c: vec2<f32>;
@@ -787,12 +1786,13 @@ fn blend_point(plane: u32, p: vec2<i32>) -> vec2<f32> {
  }
  var sum = vec2<f32>(0.0);
  var total = CENTRE;
+ let d4 = unpack_half4_sa(u32(p.y) * pc.w + u32(p.x), pc.w * pc.h);
  for (var k = 0u; k < pc.count; k++) {
   let base = pc.nb[k].z;
   if (base <= 0.0) { continue; }
   var w = base * trust(k, at);
   var e: vec2<f32>;
-  if (plane == 0u) { e = vec2<f32>(sa[k * pc.w * pc.h + u32(p.y) * pc.w + u32(p.x)]); }
+  if (plane == 0u) { e = vec2<f32>(d4[k]); }
   else {
    e = aligned(k, 1u, p, size) - c;
    w *= 1.0 - smoothstep(CHROMA_LOW, CHROMA_HIGH, max(abs(e.x), abs(e.y)));
@@ -802,7 +1802,310 @@ fn blend_point(plane: u32, p: vec2<i32>) -> vec2<f32> {
  }
  return c + sum / total;
 }
-// The packed picture (luma rows, then interleaved chroma rows) of the blend, one word per invocation.
+fn pack_out_sample(v: f32) -> u32 {
+ if (pc.bytes == 1u) { return u32(clamp(round(v * 255.0), 0.0, 255.0)); }
+ return u32(clamp(round(v * 65535.0 / 64.0), 0.0, 1023.0)) << 6u;
+}
+var<workgroup> bml_tile: array<vec2<u32>, 1092>;
+var<workgroup> bml_mean: array<vec4<f32>, 960>;
+// Fused 3x3 mean + 9x9 max + luma blend (`32x16` pixels per 8x16 WG, 4 px/thread) with 1/4-res `sb`.
+@compute @workgroup_size(8, 16)
+fn blend_mean_max_luma(
+ @builtin(global_invocation_id) id: vec3<u32>,
+ @builtin(local_invocation_id) lid: vec3<u32>,
+ @builtin(workgroup_id) wg: vec3<u32>,
+ @builtin(local_invocation_index) li: u32,
+) {
+ let n = pc.w * pc.h;
+ let cw = (pc.w + 1u) / 2u;
+ let ch = (pc.h + 1u) / 2u;
+ let n_sb = cw * ch;
+ let iw = i32(pc.w);
+ let ih = i32(pc.h);
+ let wx0 = i32(wg.x * 32u);
+ let wy0 = i32(wg.y * 16u);
+ let gx0 = wx0 - 5;
+ let gy0 = wy0 - 5;
+ let two = two_banks();
+ for (var i = li; i < 1092u; i += 128u) {
+  let tx = i32(i % 42u);
+  let ty = i32(i / 42u);
+  let sx = u32(clamp(gx0 + tx, 0, iw - 1));
+  let sy = u32(clamp(gy0 + ty, 0, ih - 1));
+  let gidx = sy * pc.w + sx;
+  let w0 = sa[gidx];
+  let w1 = select(0u, sa[n + gidx], two);
+  bml_tile[i] = vec2<u32>(w0, w1);
+ }
+ workgroupBarrier();
+ var d_self: array<vec2<u32>, 4>;
+ for (var sub = 0u; sub < 4u; sub++) {
+  d_self[sub] = bml_tile[(lid.y + 5u) * 42u + (lid.x * 4u + sub + 5u)];
+ }
+ for (var idx = li; idx < 960u; idx += 128u) {
+  let mx = i32(idx % 40u);
+  let my = i32(idx / 40u);
+  let gx_c = clamp(wx0 + mx - 4, 0, iw - 1);
+  let gy_c = clamp(wy0 + my - 4, 0, ih - 1);
+  var sum = vec4<f32>(0.0);
+  for (var jj = -1; jj <= 1; jj++) {
+   let ty = u32(clamp(gy_c + jj, 0, ih - 1) - gy0);
+   for (var ii = -1; ii <= 1; ii++) {
+    let tx = u32(clamp(gx_c + ii, 0, iw - 1) - gx0);
+    let pk = bml_tile[ty * 42u + tx];
+    sum += vec4<f32>(unpack2x16float(pk.x), unpack2x16float(pk.y));
+   }
+  }
+  bml_mean[idx] = abs(sum / 9.0);
+ }
+ workgroupBarrier();
+ for (var idx = li; idx < 768u; idx += 128u) {
+  let hx = i32(idx % 32u);
+  let hy = i32(idx / 32u);
+  var top_h = vec4<f32>(0.0);
+  let row_base = u32(hy) * 40u;
+  let px_h = wx0 + hx;
+  for (var dx = -4; dx <= 4; dx++) {
+   let mx = u32(clamp(px_h + dx, 0, iw - 1) - (wx0 - 4));
+   top_h = max(top_h, bml_mean[row_base + mx]);
+  }
+  bml_tile[idx] = pack_half4(top_h);
+ }
+ workgroupBarrier();
+ let px_base = id.x * 4u;
+ if (px_base >= pc.w || id.y >= pc.h) { return; }
+ let w_words = (pc.w * pc.bytes) / 4u;
+ var word0 = 0u;
+ var word1 = 0u;
+ let row_sb_even = (id.y & 1u) == 0u;
+ for (var sub = 0u; sub < 4u; sub++) {
+  let px = px_base + sub;
+  if (px >= pc.w) { break; }
+  let lx_s = lid.x * 4u + sub;
+  var top0 = vec2<f32>(0.0);
+  var top1 = vec2<f32>(0.0);
+  for (var j = 0u; j < 9u; j++) {
+   let pk = bml_tile[(lid.y + j) * 32u + lx_s];
+   top0 = max(top0, unpack2x16float(pk.x));
+   if (two) { top1 = max(top1, unpack2x16float(pk.y)); }
+  }
+  let top = vec4<f32>(top0, top1);
+  if (row_sb_even && (sub & 1u) == 0u) {
+   let pk_sb = pack_half4(top);
+   let sbi = (id.y >> 1u) * cw + (px >> 1u);
+   sb[sbi] = pk_sb.x;
+   if (two) { sb[n_sb + sbi] = pk_sb.y; }
+  }
+  let c = textureLoad(a_y, vec2<i32>(i32(px), i32(id.y)), 0).x;
+  let d4 = vec4<f32>(unpack2x16float(d_self[sub].x), unpack2x16float(d_self[sub].y));
+  var sum = 0.0;
+  var total = CENTRE;
+  for (var k = 0u; k < pc.count; k++) {
+   let base = pc.nb[k].z;
+   if (base <= 0.0) { continue; }
+   let w = base * (1.0 - smoothstep(GUARD_LOW, GUARD_HIGH, top[k]));
+   sum += w * d4[k];
+   total += w;
+  }
+  let pv = pack_out_sample(c + sum / total);
+  if (pc.bytes == 1u) {
+   word0 |= pv << (sub * 8u);
+  } else if (sub < 2u) {
+   word0 |= pv << (sub * 16u);
+  } else {
+   word1 |= pv << ((sub - 2u) * 16u);
+  }
+ }
+ if (pc.bytes == 1u) {
+  if (id.x < w_words) { atomicStore(&out[id.y * w_words + id.x], word0); }
+ } else {
+  let w_base = id.y * w_words + id.x * 2u;
+  if (id.x * 2u < w_words) { atomicStore(&out[w_base], word0); }
+  if (id.x * 2u + 1u < w_words) { atomicStore(&out[w_base + 1u], word1); }
+ }
+}
+
+var<workgroup> bl_sb: array<u32, 1024>;
+@compute @workgroup_size(8, 8)
+fn blend_luma(
+ @builtin(global_invocation_id) id: vec3<u32>,
+ @builtin(local_invocation_id) lid: vec3<u32>,
+ @builtin(workgroup_id) wg: vec3<u32>,
+ @builtin(local_invocation_index) li: u32,
+) {
+ let per_word = 4u / pc.bytes;
+ let w_words = (pc.w * pc.bytes) / 4u;
+ let wg_pw = 8u * per_word;
+ let x0 = wg.x * wg_pw;
+ let n = pc.w * pc.h;
+ let two = two_banks();
+ let total_sb = wg_pw * 16u;
+ for (var i = li; i < total_sb; i += 64u) {
+  let sx = min(x0 + (i % wg_pw), pc.w - 1u);
+  let sy = u32(clamp(i32(wg.y * 8u) + i32(i / wg_pw) - 4, 0, i32(pc.h) - 1));
+  let gidx = sy * pc.w + sx;
+  bl_sb[2u * i] = sb[gidx];
+  if (two) { bl_sb[2u * i + 1u] = sb[n + gidx]; }
+ }
+ workgroupBarrier();
+ if (id.x >= w_words || id.y >= pc.h) { return; }
+ var word = 0u;
+ let shift_step = pc.bytes * 8u;
+ for (var sub = 0u; sub < per_word; sub++) {
+  let px = id.x * per_word + sub;
+  let lx_s = lid.x * per_word + sub;
+  var top0 = vec2<f32>(0.0);
+  var top1 = vec2<f32>(0.0);
+  for (var j = 0u; j < 9u; j++) {
+   let si = (lid.y + j) * wg_pw + lx_s;
+   top0 = max(top0, unpack2x16float(bl_sb[2u * si]));
+   if (two) { top1 = max(top1, unpack2x16float(bl_sb[2u * si + 1u])); }
+  }
+  let top = vec4<f32>(top0, top1);
+  let c = textureLoad(a_y, vec2<i32>(i32(px), i32(id.y)), 0).x;
+  let p_idx = id.y * pc.w + px;
+  let da = unpack2x16float(sa[p_idx]);
+  let db = select(vec2<f32>(0.0), unpack2x16float(sa[n + p_idx]), two);
+  let d4 = vec4<f32>(da, db);
+  var sum = 0.0;
+  var total = CENTRE;
+  for (var k = 0u; k < pc.count; k++) {
+   let base = pc.nb[k].z;
+   if (base <= 0.0) { continue; }
+   let w = base * (1.0 - smoothstep(GUARD_LOW, GUARD_HIGH, top[k]));
+   sum += w * d4[k];
+   total += w;
+  }
+  word |= pack_out_sample(c + sum / total) << (sub * shift_step);
+ }
+ atomicStore(&out[id.y * w_words + id.x], word);
+}
+var<workgroup> bc_tile: array<vec2<f32>, 552>;
+var<workgroup> bc_horiz: array<vec2<f32>, 368>;
+@compute @workgroup_size(8, 16)
+fn blend_chroma(
+ @builtin(global_invocation_id) id: vec3<u32>,
+ @builtin(local_invocation_id) lid: vec3<u32>,
+ @builtin(workgroup_id) wg: vec3<u32>,
+ @builtin(local_invocation_index) li: u32,
+) {
+ tap_weights(li, 1u);
+ let cw = (pc.w + 1u) / 2u;
+ let ch = (pc.h + 1u) / 2u;
+ let c_words = (cw * 2u * pc.bytes) / 4u;
+ let wg_cw = 16u;
+ let cx0 = wg.x * wg_cw;
+ let n_sb = cw * ch;
+ let two = two_banks();
+ let csize = vec2<i32>(i32(cw), i32(ch));
+ let lo = vec2<i32>(0);
+ let px_base = id.x * 2u;
+ let in_bounds = px_base < cw && id.y < ch;
+ var aln0 = array<vec2<f32>, 4>(vec2<f32>(0.0), vec2<f32>(0.0), vec2<f32>(0.0), vec2<f32>(0.0));
+ var aln1 = array<vec2<f32>, 4>(vec2<f32>(0.0), vec2<f32>(0.0), vec2<f32>(0.0), vec2<f32>(0.0));
+ for (var k = 0u; k < pc.count; k++) {
+  if (pc.nb[k].z <= 0.0) { continue; }
+  let s = nb_shift(k, 1u);
+  let fl = floor(s);
+  let frac = s - fl;
+  let is_snap = all(abs(frac) < vec2<f32>(1e-4));
+  if (is_snap) {
+   if (in_bounds) {
+    for (var sub = 0u; sub < 2u; sub++) {
+     let px = px_base + sub;
+     if (px < cw) {
+      let v = nb_fetch(k, 1u, clamp(vec2<i32>(i32(px), i32(id.y)) + vec2<i32>(fl), lo, csize - 1));
+      if (sub == 0u) { aln0[k] = v; } else { aln1[k] = v; }
+     }
+    }
+   }
+  } else {
+   let tile_w = 23u;
+   let tile_total = 529u;
+   let base0 = vec2<i32>(i32(cx0), i32(wg.y * 16u)) + vec2<i32>(fl);
+   for (var i = li; i < tile_total; i += 128u) {
+    let tap = clamp(base0 + vec2<i32>(i32(i % tile_w) - 3, i32(i / tile_w) - 3), lo, csize - 1);
+    bc_tile[i] = nb_fetch(k, 1u, tap);
+   }
+   workgroupBarrier();
+   let k_lw = k * 16u;
+   let w0 = lw[k_lw]; let w1 = lw[k_lw + 1u]; let w2 = lw[k_lw + 2u]; let w3 = lw[k_lw + 3u];
+   let w4 = lw[k_lw + 4u]; let w5 = lw[k_lw + 5u]; let w6 = lw[k_lw + 6u]; let w7 = lw[k_lw + 7u];
+   let horiz_total = wg_cw * 23u;
+   for (var i = li; i < horiz_total; i += 128u) {
+    let hx = i % wg_cw;
+    let hy = i / wg_cw;
+    let rb = hy * tile_w + hx;
+    bc_horiz[i] = w0 * bc_tile[rb] + w1 * bc_tile[rb + 1u] + w2 * bc_tile[rb + 2u] + w3 * bc_tile[rb + 3u]
+     + w4 * bc_tile[rb + 4u] + w5 * bc_tile[rb + 5u] + w6 * bc_tile[rb + 6u] + w7 * bc_tile[rb + 7u];
+   }
+   workgroupBarrier();
+   if (in_bounds) {
+    let v0 = lw[k_lw + 8u]; let v1 = lw[k_lw + 9u]; let v2 = lw[k_lw + 10u]; let v3 = lw[k_lw + 11u];
+    let v4 = lw[k_lw + 12u]; let v5 = lw[k_lw + 13u]; let v6 = lw[k_lw + 14u]; let v7 = lw[k_lw + 15u];
+    for (var sub = 0u; sub < 2u; sub++) {
+     let px = px_base + sub;
+     if (px >= cw) { break; }
+     let lx_s = lid.x * 2u + sub;
+     let hb = lid.y * wg_cw + lx_s;
+     let acc = v0 * bc_horiz[hb] + v1 * bc_horiz[hb + wg_cw] + v2 * bc_horiz[hb + 2u * wg_cw] + v3 * bc_horiz[hb + 3u * wg_cw]
+      + v4 * bc_horiz[hb + 4u * wg_cw] + v5 * bc_horiz[hb + 5u * wg_cw] + v6 * bc_horiz[hb + 6u * wg_cw] + v7 * bc_horiz[hb + 7u * wg_cw];
+     let b = (lid.y + 3u) * tile_w + (lx_s + 3u);
+     let n0 = bc_tile[b];
+     let n1 = bc_tile[b + 1u];
+     let n2 = bc_tile[b + tile_w];
+     let n3 = bc_tile[b + tile_w + 1u];
+     let v = clamp(acc, min(min(n0, n1), min(n2, n3)), max(max(n0, n1), max(n2, n3)));
+     if (sub == 0u) { aln0[k] = v; } else { aln1[k] = v; }
+    }
+   }
+   workgroupBarrier();
+  }
+ }
+ if (!in_bounds) { return; }
+ var word0 = 0u;
+ var word1 = 0u;
+ let uv_word_off = pc.uv_offset / 4u;
+ for (var sub = 0u; sub < 2u; sub++) {
+  let px = px_base + sub;
+  if (px >= cw) { break; }
+  let sbi = id.y * cw + px;
+  let top0 = unpack2x16float(sb[sbi]);
+  let top1 = select(vec2<f32>(0.0), unpack2x16float(sb[n_sb + sbi]), two);
+  let top = vec4<f32>(top0, top1);
+  let c = textureLoad(a_uv, vec2<i32>(i32(px), i32(id.y)), 0).xy;
+  var sum = vec2<f32>(0.0);
+  var total = CENTRE;
+  for (var k = 0u; k < pc.count; k++) {
+   let base = pc.nb[k].z;
+   if (base <= 0.0) { continue; }
+   let aln = select(aln1[k], aln0[k], sub == 0u);
+   let e = aln - c;
+   var w = base * (1.0 - smoothstep(GUARD_LOW, GUARD_HIGH, top[k]));
+   w *= 1.0 - smoothstep(CHROMA_LOW, CHROMA_HIGH, max(abs(e.x), abs(e.y)));
+   sum += w * e;
+   total += w;
+  }
+  let res = c + sum / total;
+  let u_b = pack_out_sample(res.x);
+  let v_b = pack_out_sample(res.y);
+  if (pc.bytes == 1u) {
+   word0 |= (u_b | (v_b << 8u)) << (sub * 16u);
+  } else if (sub == 0u) {
+   word0 = u_b | (v_b << 16u);
+  } else {
+   word1 = u_b | (v_b << 16u);
+  }
+ }
+ if (pc.bytes == 1u) {
+  if (id.x < c_words) { atomicStore(&out[uv_word_off + id.y * c_words + id.x], word0); }
+ } else {
+  let w_base = uv_word_off + id.y * c_words + id.x * 2u;
+  if (id.x * 2u < c_words) { atomicStore(&out[w_base], word0); }
+  if (id.x * 2u + 1u < c_words) { atomicStore(&out[w_base + 1u], word1); }
+ }
+}
+// The packed picture (fallback for widths not aligned to 4 bytes), one word per invocation.
 @compute @workgroup_size(64)
 fn blend(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) li: u32) {
  tap_weights(li, 1u);
@@ -830,12 +2133,9 @@ fn blend(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation
    }
    v = select(value.y, value.x, index % 2u == 0u);
   }
-  var packed: u32;
-  if (pc.bytes == 1u) { packed = u32(clamp(round(v * 255.0), 0.0, 255.0)); }
-  else { packed = u32(clamp(round(v * 65535.0 / 64.0), 0.0, 1023.0)) << 6u; }
-  word |= packed << (i * 8u);
+  word |= pack_out_sample(v) << (i * 8u);
  }
- out[id.x + id.y * 16384u] = word;
+ atomicStore(&out[id.x + id.y * 16384u], word);
 }
 
 fn source_delta(frame: u32, p: vec2<f32>) -> vec3<f32> {
@@ -844,7 +2144,7 @@ fn source_delta(frame: u32, p: vec2<f32>) -> vec3<f32> {
  let q = p + d;
  let c = check(frame, q);
  if (c.y > 0.0 && any(shift != vec2<f32>(0.0))) {
-  if (check(frame, q - shift).y > 0.0) { return vec3<f32>(d - shift, c.x); }
+  if (!moves_alone(frame, (q - shift) / f32(pc.scale))) { return vec3<f32>(d - shift, c.x); }
  }
  return vec3<f32>(d, c.x);
 }
@@ -863,62 +2163,188 @@ fn sample_rgb(frame: u32, q: vec2<f32>, origin: vec2<i32>, size: vec2<i32>) -> v
  }
  let base = floor(u);
  let frac = u - base;
- var wx: array<f32, 8>; var wy: array<f32, 8>;
- var sx = 0.0; var sy = 0.0;
- for (var i = 0; i < 8; i++) {
-  wx[i] = lanczos(f32(i - 3) - frac.x); sx += wx[i];
-  wy[i] = lanczos(f32(i - 3) - frac.y); sy += wy[i];
- }
+ let wx = lanczos_weights(frac.x);
+ let wy = lanczos_weights(frac.y);
+ let b = vec2<i32>(base);
  var acc = vec3<f32>(0.0);
+ var n0 = vec3<f32>(0.0); var n1 = vec3<f32>(0.0);
+ var n2 = vec3<f32>(0.0); var n3 = vec3<f32>(0.0);
  for (var j = 0; j < 8; j++) {
-  var row = vec3<f32>(0.0);
-  for (var i = 0; i < 8; i++) {
-   row += wx[i] * fetch_rgb(frame, vec2<i32>(base) + vec2<i32>(i - 3, j - 3), origin, size);
-  }
-  acc += wy[j] * row;
+  let y = b.y + j - 3;
+  let f0 = fetch_rgb(frame, vec2<i32>(b.x - 3, y), origin, size);
+  let f1 = fetch_rgb(frame, vec2<i32>(b.x - 2, y), origin, size);
+  let f2 = fetch_rgb(frame, vec2<i32>(b.x - 1, y), origin, size);
+  let f3 = fetch_rgb(frame, vec2<i32>(b.x, y), origin, size);
+  let f4 = fetch_rgb(frame, vec2<i32>(b.x + 1, y), origin, size);
+  let f5 = fetch_rgb(frame, vec2<i32>(b.x + 2, y), origin, size);
+  let f6 = fetch_rgb(frame, vec2<i32>(b.x + 3, y), origin, size);
+  let f7 = fetch_rgb(frame, vec2<i32>(b.x + 4, y), origin, size);
+  if (j == 3) { n0 = f3; n1 = f4; }
+  if (j == 4) { n2 = f3; n3 = f4; }
+  let row = wx[0][0] * f0 + wx[0][1] * f1 + wx[0][2] * f2 + wx[0][3] * f3
+          + wx[1][0] * f4 + wx[1][1] * f5 + wx[1][2] * f6 + wx[1][3] * f7;
+  let wj = select(wy[0][j], wy[1][j - 4], j >= 4);
+  acc += wj * row;
  }
- let c0 = vec2<i32>(base);
- let n0 = fetch_rgb(frame, c0, origin, size);
- let n1 = fetch_rgb(frame, c0 + vec2<i32>(1, 0), origin, size);
- let n2 = fetch_rgb(frame, c0 + vec2<i32>(0, 1), origin, size);
- let n3 = fetch_rgb(frame, c0 + vec2<i32>(1, 1), origin, size);
- return clamp(acc / (sx * sy), min(min(n0, n1), min(n2, n3)), max(max(n0, n1), max(n2, n3)));
+ return clamp(acc, min(min(n0, n1), min(n2, n3)), max(max(n0, n1), max(n2, n3)));
 }
 
 var<workgroup> sc_wx: array<f32, 8>;
 var<workgroup> sc_wy: array<f32, 8>;
-var<workgroup> sc_tile: array<vec3<f32>, 225>;
-var<workgroup> sc_horiz: array<vec3<f32>, 120>;
+// Padded 19x19 planar tile (361 = 19*19) serves 15x15 separable and dynamic <=4px bbox completes.
+var<workgroup> sc_r: array<f32, 361>;
+var<workgroup> sc_g: array<f32, 361>;
+var<workgroup> sc_b: array<f32, 361>;
+var<workgroup> sc_hr: array<f32, 120>;
+var<workgroup> sc_hg: array<f32, 120>;
+var<workgroup> sc_hb: array<f32, 120>;
+var<workgroup> sc_red_i: array<vec4<i32>, 8>;
+var<workgroup> sc_red_f: array<vec4<f32>, 8>;
+var<workgroup> sc_red_u: array<u32, 9>;
+
+var<workgroup> sc_cam_wx: array<f32, 8>;
+var<workgroup> sc_cam_wy: array<f32, 8>;
+// Padded 23x25 planar tile (stride 25 coprime with 32 banks) for 16x16 Camera/Leve/Held synth_canvas_cam.
+var<workgroup> sc_cam_r: array<f32, 575>;
+var<workgroup> sc_cam_g: array<f32, 575>;
+var<workgroup> sc_cam_b: array<f32, 575>;
+var<workgroup> sc_cam_hr: array<f32, 368>;
+var<workgroup> sc_cam_hg: array<f32, 368>;
+var<workgroup> sc_cam_hb: array<f32, 368>;
+var<workgroup> sc_cam_warp_min: atomic<u32>;
+var<workgroup> sc_cam_warp_max: atomic<u32>;
+
+// 39x41 f16-packed input + f32 horizontal SMEM tile (27.2 KB) for 32x32 synth_canvas_cam_f16 (`pipelines[27]`).
+var<workgroup> sc_cam_f16_rg: array<u32, 1599>;
+var<workgroup> sc_cam_f16_b: array<u32, 1599>;
+var<workgroup> sc_cam_f16_hr: array<f32, 1248>;
+var<workgroup> sc_cam_f16_hg: array<f32, 1248>;
+var<workgroup> sc_cam_f16_hb: array<f32, 1248>;
+
+fn sc_fill_shared(li: u32, frame: u32, base0: vec2<i32>, frac: vec2<f32>, origin: vec2<i32>, out_size: vec2<i32>) {
+ if (li == 0u) {
+  let wx = lanczos_weights(frac.x);
+  for (var i = 0u; i < 4u; i++) { sc_wx[i] = wx[0][i]; sc_wx[4u + i] = wx[1][i]; }
+ } else if (li == 1u) {
+  let wy = lanczos_weights(frac.y);
+  for (var i = 0u; i < 4u; i++) { sc_wy[i] = wy[0][i]; sc_wy[4u + i] = wy[1][i]; }
+ }
+ for (var i = li; i < 225u; i += 64u) {
+  let tx = i % 15u;
+  let ty = i / 15u;
+  let tap = base0 + vec2<i32>(i32(tx) - 3, i32(ty) - 3);
+  let v = fetch_rgb(frame, tap, origin, out_size);
+  let idx = ty * 19u + tx;
+  sc_r[idx] = v.r;
+  sc_g[idx] = v.g;
+  sc_b[idx] = v.b;
+ }
+ workgroupBarrier();
+ let w0 = sc_wx[0]; let w1 = sc_wx[1]; let w2 = sc_wx[2]; let w3 = sc_wx[3];
+ let w4 = sc_wx[4]; let w5 = sc_wx[5]; let w6 = sc_wx[6]; let w7 = sc_wx[7];
+ for (var i = li; i < 120u; i += 64u) {
+  let hx = i % 8u;
+  let hy = i / 8u;
+  let rb = hy * 19u + hx;
+  sc_hr[i] = w0 * sc_r[rb] + w1 * sc_r[rb + 1u] + w2 * sc_r[rb + 2u] + w3 * sc_r[rb + 3u]
+   + w4 * sc_r[rb + 4u] + w5 * sc_r[rb + 5u] + w6 * sc_r[rb + 6u] + w7 * sc_r[rb + 7u];
+  sc_hg[i] = w0 * sc_g[rb] + w1 * sc_g[rb + 1u] + w2 * sc_g[rb + 2u] + w3 * sc_g[rb + 3u]
+   + w4 * sc_g[rb + 4u] + w5 * sc_g[rb + 5u] + w6 * sc_g[rb + 6u] + w7 * sc_g[rb + 7u];
+  sc_hb[i] = w0 * sc_b[rb] + w1 * sc_b[rb + 1u] + w2 * sc_b[rb + 2u] + w3 * sc_b[rb + 3u]
+   + w4 * sc_b[rb + 4u] + w5 * sc_b[rb + 5u] + w6 * sc_b[rb + 6u] + w7 * sc_b[rb + 7u];
+ }
+ workgroupBarrier();
+}
+
+fn sc_fill_tile_bbox(li: u32, frame: u32, tile0: vec2<i32>, tile_dims: vec2<u32>, origin: vec2<i32>, out_size: vec2<i32>) {
+ let tw = tile_dims.x;
+ let total = tw * tile_dims.y;
+ for (var i = li; i < total; i += 64u) {
+  let tx = i % tw;
+  let ty = i / tw;
+  let tap = tile0 + vec2<i32>(i32(tx), i32(ty));
+  let v = fetch_rgb(frame, tap, origin, out_size);
+  let idx = ty * 19u + tx;
+  sc_r[idx] = v.r;
+  sc_g[idx] = v.g;
+  sc_b[idx] = v.b;
+ }
+ workgroupBarrier();
+}
+
+fn sample_rgb_tile19(tile0: vec2<i32>, q: vec2<f32>) -> vec3<f32> {
+ let u = q - 0.5;
+ let r = round(u);
+ if (all(abs(u - r) < vec2<f32>(1e-4))) {
+  let ri = vec2<u32>(vec2<i32>(r) - tile0);
+  let idx = ri.y * 19u + ri.x;
+  return vec3<f32>(sc_r[idx], sc_g[idx], sc_b[idx]);
+ }
+ let base = floor(u);
+ let frac = u - base;
+ let base_in_tile = vec2<u32>(vec2<i32>(base) - tile0);
+ let wx = lanczos_weights(frac.x);
+ let wy = lanczos_weights(frac.y);
+ let w0 = wx[0][0]; let w1 = wx[0][1]; let w2 = wx[0][2]; let w3 = wx[0][3];
+ let w4 = wx[1][0]; let w5 = wx[1][1]; let w6 = wx[1][2]; let w7 = wx[1][3];
+ var acc = vec3<f32>(0.0);
+ var n0 = vec3<f32>(0.0); var n1 = vec3<f32>(0.0);
+ var n2 = vec3<f32>(0.0); var n3 = vec3<f32>(0.0);
+ for (var j = 0u; j < 8u; j++) {
+  let rb = (base_in_tile.y + j - 3u) * 19u + (base_in_tile.x - 3u);
+  let rr = w0 * sc_r[rb] + w1 * sc_r[rb + 1u] + w2 * sc_r[rb + 2u] + w3 * sc_r[rb + 3u]
+         + w4 * sc_r[rb + 4u] + w5 * sc_r[rb + 5u] + w6 * sc_r[rb + 6u] + w7 * sc_r[rb + 7u];
+  let rg = w0 * sc_g[rb] + w1 * sc_g[rb + 1u] + w2 * sc_g[rb + 2u] + w3 * sc_g[rb + 3u]
+         + w4 * sc_g[rb + 4u] + w5 * sc_g[rb + 5u] + w6 * sc_g[rb + 6u] + w7 * sc_g[rb + 7u];
+  let rb_c = w0 * sc_b[rb] + w1 * sc_b[rb + 1u] + w2 * sc_b[rb + 2u] + w3 * sc_b[rb + 3u]
+           + w4 * sc_b[rb + 4u] + w5 * sc_b[rb + 5u] + w6 * sc_b[rb + 6u] + w7 * sc_b[rb + 7u];
+  if (j == 3u) {
+   n0 = vec3<f32>(sc_r[rb + 3u], sc_g[rb + 3u], sc_b[rb + 3u]);
+   n1 = vec3<f32>(sc_r[rb + 4u], sc_g[rb + 4u], sc_b[rb + 4u]);
+  } else if (j == 4u) {
+   n2 = vec3<f32>(sc_r[rb + 3u], sc_g[rb + 3u], sc_b[rb + 3u]);
+   n3 = vec3<f32>(sc_r[rb + 4u], sc_g[rb + 4u], sc_b[rb + 4u]);
+  }
+  let wj = select(wy[0][j], wy[1][j - 4u], j >= 4u);
+  acc += wj * vec3<f32>(rr, rg, rb_c);
+ }
+ return clamp(acc, min(min(n0, n1), min(n2, n3)), max(max(n0, n1), max(n2, n3)));
+}
 
 fn sample_rgb_shared(lid: vec2<u32>, frame: u32, local_px: vec2<i32>, delta: vec2<f32>, is_snap: bool, origin: vec2<i32>, out_size: vec2<i32>) -> vec3<f32> {
  if (is_snap) {
   return fetch_rgb(frame, local_px + vec2<i32>(round(delta)), origin, out_size);
  }
- var sx = 0.0; var sy = 0.0;
- for (var k = 0u; k < 8u; k++) { sx += sc_wx[k]; sy += sc_wy[k]; }
- var acc = vec3<f32>(0.0);
- for (var j = 0u; j < 8u; j++) {
-  acc += sc_wy[j] * sc_horiz[(lid.y + j) * 8u + lid.x];
- }
- let base = (lid.y + 3u) * 15u + (lid.x + 3u);
- let n0 = sc_tile[base];
- let n1 = sc_tile[base + 1u];
- let n2 = sc_tile[base + 15u];
- let n3 = sc_tile[base + 16u];
- return clamp(acc / (sx * sy), min(min(n0, n1), min(n2, n3)), max(max(n0, n1), max(n2, n3)));
+ let h0 = lid.y * 8u + lid.x;
+ let r = sc_wy[0] * sc_hr[h0] + sc_wy[1] * sc_hr[h0 + 8u] + sc_wy[2] * sc_hr[h0 + 16u] + sc_wy[3] * sc_hr[h0 + 24u]
+  + sc_wy[4] * sc_hr[h0 + 32u] + sc_wy[5] * sc_hr[h0 + 40u] + sc_wy[6] * sc_hr[h0 + 48u] + sc_wy[7] * sc_hr[h0 + 56u];
+ let g = sc_wy[0] * sc_hg[h0] + sc_wy[1] * sc_hg[h0 + 8u] + sc_wy[2] * sc_hg[h0 + 16u] + sc_wy[3] * sc_hg[h0 + 24u]
+  + sc_wy[4] * sc_hg[h0 + 32u] + sc_wy[5] * sc_hg[h0 + 40u] + sc_wy[6] * sc_hg[h0 + 48u] + sc_wy[7] * sc_hg[h0 + 56u];
+ let b = sc_wy[0] * sc_hb[h0] + sc_wy[1] * sc_hb[h0 + 8u] + sc_wy[2] * sc_hb[h0 + 16u] + sc_wy[3] * sc_hb[h0 + 24u]
+  + sc_wy[4] * sc_hb[h0 + 32u] + sc_wy[5] * sc_hb[h0 + 40u] + sc_wy[6] * sc_hb[h0 + 48u] + sc_wy[7] * sc_hb[h0 + 56u];
+ let acc = vec3<f32>(r, g, b);
+ let base = (lid.y + 3u) * 19u + (lid.x + 3u);
+ let n0 = vec3<f32>(sc_r[base], sc_g[base], sc_b[base]);
+ let n1 = vec3<f32>(sc_r[base + 1u], sc_g[base + 1u], sc_b[base + 1u]);
+ let n2 = vec3<f32>(sc_r[base + 19u], sc_g[base + 19u], sc_b[base + 19u]);
+ let n3 = vec3<f32>(sc_r[base + 20u], sc_g[base + 20u], sc_b[base + 20u]);
+ return clamp(acc, min(min(n0, n1), min(n2, n3)), max(max(n0, n1), max(n2, n3)));
 }
 
 // Screen-space synthesis from already-restored target-linear images R_a (a_y) and R_b (b_y),
 // writing target-linear RGB across the full canvas into target_rgb.
 // pc.nb[1]: canvas_w, canvas_h, origin_x, origin_y (u32/i32 bits); pc.nb[2]: out_w, out_h (u32 bits),
 // black_nits, and whether R_b is b's own picture (1) or R_a again (0: b is not restored yet).
-@compute @workgroup_size(8, 8)
+// Completa (`local != 0`): 8x8 workgroup keeps agree_mode register/SMEM occupancy high.
+@compute @workgroup_size(64)
 fn synth_canvas(
- @builtin(global_invocation_id) id: vec3<u32>,
  @builtin(local_invocation_index) li: u32,
- @builtin(local_invocation_id) lid: vec3<u32>,
  @builtin(workgroup_id) wg: vec3<u32>,
+ @builtin(subgroup_invocation_id) sg_li: u32,
+ @builtin(subgroup_size) sg_size: u32,
 ) {
+ let lid = vec2<u32>(li & 7u, li >> 3u);
+ let id = vec2<u32>(wg.x * 8u + lid.x, wg.y * 8u + lid.y);
  let canvas = vec2<u32>(bitcast<u32>(pc.nb[1].x), bitcast<u32>(pc.nb[1].y));
  let origin = vec2<i32>(bitcast<i32>(pc.nb[1].z), bitcast<i32>(pc.nb[1].w));
  let out_size = vec2<i32>(bitcast<i32>(pc.nb[2].x), bitcast<i32>(pc.nb[2].y));
@@ -927,40 +2353,295 @@ fn synth_canvas(
  let to_src = src_f / out_f;
  let to_out = out_f / src_f;
  let is_held = held_pair();
- let uniform_path = is_held || pc.local == 0u;
  let wg_local0 = vec2<i32>(wg.xy * 8u) - origin;
  let wg_overlaps = wg_local0.x + 8 > 0 && wg_local0.y + 8 > 0
   && wg_local0.x < out_size.x && wg_local0.y < out_size.y;
- // Held or camera only, the picture is frame a; `delta` is the camera's whole displacement.
+ let local_px = vec2<i32>(id.xy) - origin;
+ let active_px = id.x < canvas.x && id.y < canvas.y
+  && local_px.x >= 0 && local_px.y >= 0 && local_px.x < out_size.x && local_px.y < out_size.y;
+ if (is_held) {
+  let delta = -pc.nb[0].xy * to_out;
+  let fdelta = floor(delta);
+  let frac = delta - fdelta;
+  let is_snap = min(frac.x, 1.0 - frac.x) < 1e-4 && min(frac.y, 1.0 - frac.y) < 1e-4;
+  if (wg_overlaps && !is_snap) {
+   sc_fill_shared(li, 0u, wg_local0 + vec2<i32>(fdelta), frac, origin, out_size);
+  }
+  if (!active_px) {
+   if (id.x < canvas.x && id.y < canvas.y) {
+    let black = pc.nb[2].z;
+    textureStore(target_rgb, vec2<i32>(id.xy), vec4<f32>(black, black, black, 1.0));
+   }
+   return;
+  }
+  let rgb = sample_rgb_shared(lid.xy, 0u, local_px, delta, is_snap, origin, out_size);
+  textureStore(target_rgb, vec2<i32>(id.xy), vec4<f32>(rgb, 1.0));
+  return;
+ }
+ let p_out = vec2<f32>(local_px) + 0.5;
+ let p_src = p_out * to_src;
+ let near = select(0u, 1u, pc.alpha > 0.5);
+ let d_near = min(pc.alpha, 1.0 - pc.alpha);
+ var first = vec3<f32>(0.0);
+ var q_first = vec2<f32>(0.0);
+ if (active_px) {
+  first = source_delta(near, p_src);
+  q_first = p_out + first.xy * to_out;
+ }
+ let valid_first = active_px && first.z > -1.0;
+ let u = q_first - 0.5;
+ let fl_i = vec2<i32>(floor(u));
+ let qf_fr = u - floor(u);
+ let qf_disp = fl_i - local_px;
+ let single_tile = first.z >= 0.0 && first.z * d_near <= 0.5;
+ let no_second = first.z * d_near <= 0.5;
+ let r_i = vec2<i32>(round(u));
+ let is_snap_px = all(abs(u - vec2<f32>(r_i)) < vec2<f32>(1e-4));
+ let dmin_sg = vec2<i32>(
+  subgroupMin(select(1000000, qf_disp.x, valid_first)),
+  subgroupMin(select(1000000, qf_disp.y, valid_first)),
+ );
+ let dmax_sg = vec2<i32>(
+  subgroupMax(select(-1000000, qf_disp.x, valid_first)),
+  subgroupMax(select(-1000000, qf_disp.y, valid_first)),
+ );
+ let fmin_sg = vec2<f32>(
+  subgroupMin(select(1.0, qf_fr.x, valid_first)),
+  subgroupMin(select(1.0, qf_fr.y, valid_first)),
+ );
+ let fmax_sg = vec2<f32>(
+  subgroupMax(select(0.0, qf_fr.x, valid_first)),
+  subgroupMax(select(0.0, qf_fr.y, valid_first)),
+ );
+ let any_v_sg = subgroupAny(valid_first);
+ let all_s_sg = subgroupAll(!active_px || single_tile);
+ let all_sn_sg = subgroupAll(!active_px || (single_tile && is_snap_px));
+ let all_one_src_sg = subgroupAll(!active_px || no_second);
+ let flags_sg = select(0u, 1u, any_v_sg)
+  | select(0u, 2u, all_s_sg)
+  | select(0u, 4u, all_sn_sg)
+  | select(0u, 8u, all_one_src_sg);
+ var dmin = dmin_sg;
+ var dmax = dmax_sg;
+ var fmin = fmin_sg;
+ var fmax = fmax_sg;
+ var any_v = any_v_sg;
+ var all_s = all_s_sg;
+ var all_sn = all_sn_sg;
+ var all_one_src = all_one_src_sg;
+ if (sg_size < 64u) {
+  let num_sg = (64u + sg_size - 1u) / sg_size;
+  if (sg_li == 0u) {
+   let sg_idx = li / sg_size;
+   sc_red_i[sg_idx] = vec4<i32>(dmin_sg, dmax_sg);
+   sc_red_f[sg_idx] = vec4<f32>(fmin_sg, fmax_sg);
+   sc_red_u[sg_idx] = flags_sg;
+  }
+  workgroupBarrier();
+  dmin = sc_red_i[0].xy;
+  dmax = sc_red_i[0].zw;
+  fmin = sc_red_f[0].xy;
+  fmax = sc_red_f[0].zw;
+  var acc_u = sc_red_u[0];
+  for (var k = 1u; k < num_sg; k++) {
+   let ri = sc_red_i[k];
+   let rf = sc_red_f[k];
+   let ru = sc_red_u[k];
+   dmin = min(dmin, ri.xy);
+   dmax = max(dmax, ri.zw);
+   fmin = min(fmin, rf.xy);
+   fmax = max(fmax, rf.zw);
+   acc_u = (acc_u | (ru & 1u)) & ((ru & 14u) | 1u);
+  }
+  any_v = (acc_u & 1u) != 0u;
+  all_s = (acc_u & 2u) != 0u;
+  all_sn = (acc_u & 4u) != 0u;
+  all_one_src = (acc_u & 8u) != 0u;
+ }
+ var agree_mode = 0u;
+ let span = dmax - dmin;
+ let tile0 = wg_local0 + dmin - 3;
+ if (wg_overlaps && any_v) {
+  if (all_sn) {
+   agree_mode = 3u;
+  } else if (all_s && all(dmin == dmax) && all(abs(fmax - fmin) < vec2<f32>(1e-4))
+   && min(fmin.x, 1.0 - fmin.x) >= 1e-4 && min(fmin.y, 1.0 - fmin.y) >= 1e-4) {
+   agree_mode = 2u;
+   sc_fill_shared(li, near, wg_local0 + dmin, fmin, origin, out_size);
+  } else if (all_one_src && all(span >= vec2<i32>(0)) && all(span <= vec2<i32>(4))) {
+   agree_mode = 1u;
+   sc_fill_tile_bbox(li, near, tile0, vec2<u32>(span) + 15u, origin, out_size);
+  }
+ }
+ if (!active_px) {
+  if (id.x < canvas.x && id.y < canvas.y) {
+   let black = pc.nb[2].z;
+   textureStore(target_rgb, vec2<i32>(id.xy), vec4<f32>(black, black, black, 1.0));
+  }
+  return;
+ }
+ var rgb: vec3<f32>;
+ if (agree_mode == 3u) {
+  rgb = fetch_rgb(near, r_i, origin, out_size);
+ } else if (agree_mode == 2u) {
+  rgb = sample_rgb_shared(lid.xy, near, local_px, vec2<f32>(0.0), false, origin, out_size);
+ } else if (agree_mode == 1u) {
+  if (first.z <= -1.0) {
+   rgb = fetch_rgb(0u, local_px, origin, out_size);
+  } else {
+   let sn = sample_rgb_tile19(tile0, q_first);
+   rgb = select(sn, mix(sn, fetch_rgb(0u, local_px, origin, out_size), -first.z), first.z < 0.0);
+  }
+ } else if (first.z < 0.0) {
+  let held = fetch_rgb(0u, local_px, origin, out_size);
+  if (first.z <= -1.0) { rgb = held; }
+  else { rgb = mix(sample_rgb(near, q_first, origin, out_size), held, -first.z); }
+ } else if (first.z * d_near <= 0.5) {
+  rgb = sample_rgb(near, q_first, origin, out_size);
+ } else {
+  let second = source_delta(1u - near, p_src);
+  let q_second = p_out + second.xy * to_out;
+  let d_other = 1.0 - d_near;
+  if (second.z >= 0.0 && second.z * d_other <= 0.5) {
+   rgb = sample_rgb(1u - near, q_second, origin, out_size);
+  } else {
+   let wn = d_other / (0.25 + first.z * d_near);
+   let wo = d_near / (0.25 + max(second.z, 0.0) * d_other);
+   rgb = (wn * sample_rgb(near, q_first, origin, out_size)
+    + wo * sample_rgb(1u - near, q_second, origin, out_size)) / (wn + wo);
+  }
+ }
+ textureStore(target_rgb, vec2<i32>(id.xy), vec4<f32>(rgb, 1.0));
+}
+
+fn sc_cam_fill_shared(li: u32, frame: u32, base0: vec2<i32>, frac: vec2<f32>, origin: vec2<i32>, out_size: vec2<i32>) {
+ if (li == 0u) {
+  let wx = lanczos_weights(frac.x);
+  for (var i = 0u; i < 4u; i++) { sc_cam_wx[i] = wx[0][i]; sc_cam_wx[4u + i] = wx[1][i]; }
+ } else if (li == 1u) {
+  let wy = lanczos_weights(frac.y);
+  for (var i = 0u; i < 4u; i++) { sc_cam_wy[i] = wy[0][i]; sc_cam_wy[4u + i] = wy[1][i]; }
+ }
+ for (var i = li; i < 529u; i += 256u) {
+  let tx = i % 23u;
+  let ty = i / 23u;
+  let tap = base0 + vec2<i32>(i32(tx) - 3, i32(ty) - 3);
+  let v = fetch_rgb(frame, tap, origin, out_size);
+  let idx = ty * 25u + tx;
+  sc_cam_r[idx] = v.r;
+  sc_cam_g[idx] = v.g;
+  sc_cam_b[idx] = v.b;
+ }
+ workgroupBarrier();
+ let w0 = sc_cam_wx[0]; let w1 = sc_cam_wx[1]; let w2 = sc_cam_wx[2]; let w3 = sc_cam_wx[3];
+ let w4 = sc_cam_wx[4]; let w5 = sc_cam_wx[5]; let w6 = sc_cam_wx[6]; let w7 = sc_cam_wx[7];
+ for (var i = li; i < 368u; i += 256u) {
+  let hx = i % 16u;
+  let hy = i / 16u;
+  let rb = hy * 25u + hx;
+  sc_cam_hr[i] = w0 * sc_cam_r[rb] + w1 * sc_cam_r[rb + 1u] + w2 * sc_cam_r[rb + 2u] + w3 * sc_cam_r[rb + 3u]
+   + w4 * sc_cam_r[rb + 4u] + w5 * sc_cam_r[rb + 5u] + w6 * sc_cam_r[rb + 6u] + w7 * sc_cam_r[rb + 7u];
+  sc_cam_hg[i] = w0 * sc_cam_g[rb] + w1 * sc_cam_g[rb + 1u] + w2 * sc_cam_g[rb + 2u] + w3 * sc_cam_g[rb + 3u]
+   + w4 * sc_cam_g[rb + 4u] + w5 * sc_cam_g[rb + 5u] + w6 * sc_cam_g[rb + 6u] + w7 * sc_cam_g[rb + 7u];
+  sc_cam_hb[i] = w0 * sc_cam_b[rb] + w1 * sc_cam_b[rb + 1u] + w2 * sc_cam_b[rb + 2u] + w3 * sc_cam_b[rb + 3u]
+   + w4 * sc_cam_b[rb + 4u] + w5 * sc_cam_b[rb + 5u] + w6 * sc_cam_b[rb + 6u] + w7 * sc_cam_b[rb + 7u];
+ }
+ workgroupBarrier();
+}
+
+fn sample_rgb_cam_shared(lid: vec2<u32>, frame: u32, local_px: vec2<i32>, delta: vec2<f32>, is_snap: bool, origin: vec2<i32>, out_size: vec2<i32>) -> vec3<f32> {
+ if (is_snap) {
+  return fetch_rgb(frame, local_px + vec2<i32>(round(delta)), origin, out_size);
+ }
+ let h0 = lid.y * 16u + lid.x;
+ let r = sc_cam_wy[0] * sc_cam_hr[h0] + sc_cam_wy[1] * sc_cam_hr[h0 + 16u] + sc_cam_wy[2] * sc_cam_hr[h0 + 32u] + sc_cam_wy[3] * sc_cam_hr[h0 + 48u]
+  + sc_cam_wy[4] * sc_cam_hr[h0 + 64u] + sc_cam_wy[5] * sc_cam_hr[h0 + 80u] + sc_cam_wy[6] * sc_cam_hr[h0 + 96u] + sc_cam_wy[7] * sc_cam_hr[h0 + 112u];
+ let g = sc_cam_wy[0] * sc_cam_hg[h0] + sc_cam_wy[1] * sc_cam_hg[h0 + 16u] + sc_cam_wy[2] * sc_cam_hg[h0 + 32u] + sc_cam_wy[3] * sc_cam_hg[h0 + 48u]
+  + sc_cam_wy[4] * sc_cam_hg[h0 + 64u] + sc_cam_wy[5] * sc_cam_hg[h0 + 80u] + sc_cam_wy[6] * sc_cam_hg[h0 + 96u] + sc_cam_wy[7] * sc_cam_hg[h0 + 112u];
+ let b = sc_cam_wy[0] * sc_cam_hb[h0] + sc_cam_wy[1] * sc_cam_hb[h0 + 16u] + sc_cam_wy[2] * sc_cam_hb[h0 + 32u] + sc_cam_wy[3] * sc_cam_hb[h0 + 48u]
+  + sc_cam_wy[4] * sc_cam_hb[h0 + 64u] + sc_cam_wy[5] * sc_cam_hb[h0 + 80u] + sc_cam_wy[6] * sc_cam_hb[h0 + 96u] + sc_cam_wy[7] * sc_cam_hb[h0 + 112u];
+ let acc = vec3<f32>(r, g, b);
+ let base = (lid.y + 3u) * 25u + (lid.x + 3u);
+ let n0 = vec3<f32>(sc_cam_r[base], sc_cam_g[base], sc_cam_b[base]);
+ let n1 = vec3<f32>(sc_cam_r[base + 1u], sc_cam_g[base + 1u], sc_cam_b[base + 1u]);
+ let n2 = vec3<f32>(sc_cam_r[base + 25u], sc_cam_g[base + 25u], sc_cam_b[base + 25u]);
+ let n3 = vec3<f32>(sc_cam_r[base + 26u], sc_cam_g[base + 26u], sc_cam_b[base + 26u]);
+ return clamp(acc, min(min(n0, n1), min(n2, n3)), max(max(n0, n1), max(n2, n3)));
+}
+
+// Camera/Leve/Held screen-space synthesis (`local == 0`): 16x16 workgroup cuts tile halo overhead in half.
+@compute @workgroup_size(256)
+fn synth_canvas_cam(
+ @builtin(local_invocation_index) li: u32,
+ @builtin(workgroup_id) wg: vec3<u32>,
+ @builtin(subgroup_invocation_id) sg_li: u32,
+) {
+ let lid = vec2<u32>(li & 15u, li >> 4u);
+ let id = vec2<u32>(wg.x * 16u + lid.x, wg.y * 16u + lid.y);
+ let canvas = vec2<u32>(bitcast<u32>(pc.nb[1].x), bitcast<u32>(pc.nb[1].y));
+ let origin = vec2<i32>(bitcast<i32>(pc.nb[1].z), bitcast<i32>(pc.nb[1].w));
+ let out_size = vec2<i32>(bitcast<i32>(pc.nb[2].x), bitcast<i32>(pc.nb[2].y));
+ let src_f = vec2<f32>(f32(pc.w), f32(pc.h));
+ let out_f = vec2<f32>(out_size);
+ let to_src = src_f / out_f;
+ let to_out = out_f / src_f;
+ let is_held = held_pair();
+ let wg_local0 = vec2<i32>(wg.xy * 16u) - origin;
+ let wg_overlaps = wg_local0.x + 16 > 0 && wg_local0.y + 16 > 0
+  && wg_local0.x < out_size.x && wg_local0.y < out_size.y;
  var delta = -pc.nb[0].xy * to_out;
  if (!is_held) { delta = -(pc.alpha * camera_step() + vec2<f32>(pc.shift_x, pc.shift_y)) * to_out; }
  let fdelta = floor(delta);
  let frac = delta - fdelta;
  let is_snap = min(frac.x, 1.0 - frac.x) < 1e-4 && min(frac.y, 1.0 - frac.y) < 1e-4;
- let use_shared = uniform_path && wg_overlaps && !is_snap;
- if (use_shared) {
-  let base0 = wg_local0 + vec2<i32>(fdelta);
-  if (li < 8u) {
-   let d = f32(i32(li) - 3);
-   sc_wx[li] = lanczos(d - frac.x);
-   sc_wy[li] = lanczos(d - frac.y);
-  }
-  for (var i = li; i < 225u; i += 64u) {
-   let tap = base0 + vec2<i32>(i32(i % 15u) - 3, i32(i / 15u) - 3);
-   sc_tile[i] = fetch_rgb(0u, tap, origin, out_size);
-  }
-  workgroupBarrier();
-  for (var i = li; i < 120u; i += 64u) {
-   let hx = i % 8u;
-   let hy = i / 8u;
-   let row_base = hy * 15u + hx;
-   var row = vec3<f32>(0.0);
-   for (var k = 0u; k < 8u; k++) {
-    row += sc_wx[k] * sc_tile[row_base + k];
+ var all_one = is_held;
+ var all_zero = false;
+ if (!is_held && wg_overlaps) {
+  let hold3 = atomicLoad(&hold[3]);
+  if (hold3 == 0u) {
+   all_one = true;
+  } else {
+   if (li == 0u) {
+    atomicStore(&sc_cam_warp_min, 255u);
+    atomicStore(&sc_cam_warp_max, 0u);
    }
-   sc_horiz[i] = row;
+   workgroupBarrier();
+   let p_min_src = max(vec2<f32>(wg_local0) + 0.5, vec2<f32>(0.5)) * to_src;
+   let p_max_src = min(vec2<f32>(wg_local0) + 15.5, out_f - 0.5) * to_src;
+   let es = entry_size();
+   let fsize = flow_size();
+   let e_lo = clamp(vec2<i32>(floor(p_min_src / es - 0.5)), vec2<i32>(0), 2 * fsize - 1);
+   let e_hi = clamp(vec2<i32>(floor(p_max_src / es - 0.5)) + 1, vec2<i32>(0), 2 * fsize - 1);
+   let ew = u32(e_hi.x - e_lo.x + 1);
+   let eh = u32(e_hi.y - e_lo.y + 1);
+   let ecnt = ew * eh;
+   var smin = 255u;
+   var smax = 0u;
+   for (var idx = li; idx < ecnt; idx += 256u) {
+    let e = e_lo + vec2<i32>(i32(idx % ew), i32(idx / ew));
+    let word = warp[u32(fsize.x * fsize.y + (e.y / 2) * fsize.x + e.x / 2)];
+    let raw = (word >> u32(((e.y % 2) * 2 + e.x % 2) * 8)) & 255u;
+    smin = min(smin, raw);
+    smax = max(smax, raw);
+   }
+   let wmin = subgroupMin(smin);
+   let wmax = subgroupMax(smax);
+   if (sg_li == 0u) {
+    atomicMin(&sc_cam_warp_min, wmin);
+    atomicMax(&sc_cam_warp_max, wmax);
+   }
+   workgroupBarrier();
+   let store = bitcast<f32>(warp[u32(2 * fsize.x * fsize.y)]);
+   let over = 2.0 * length(-delta * to_src);
+   let ramp = min(max(warp_ramp_for(0.0), over), store);
+   let ratio = store / ramp;
+   all_one = f32(atomicLoad(&sc_cam_warp_min)) * ratio >= 255.0;
+   all_zero = atomicLoad(&sc_cam_warp_max) == 0u && over <= store;
   }
-  workgroupBarrier();
+ }
+ let use_shared = wg_overlaps && !is_snap && !all_zero;
+ if (use_shared) {
+  sc_cam_fill_shared(li, 0u, wg_local0 + vec2<i32>(fdelta), frac, origin, out_size);
  }
  if (id.x >= canvas.x || id.y >= canvas.y) { return; }
  let local_px = vec2<i32>(id.xy) - origin;
@@ -973,11 +2654,19 @@ fn synth_canvas(
  let p_src = p_out * to_src;
  var rgb: vec3<f32>;
  if (is_held) {
-  rgb = sample_rgb_shared(lid.xy, 0u, local_px, delta, is_snap, origin, out_size);
- } else if (pc.local == 0u) {
-  // The same warp as synth_point. The shared tile serves the pixels that take the whole
-  // displacement from inside the picture; the others are sampled on their own (as drawn where
-  // the weight is zero, from b where a has nothing; without b's picture or on what is fixed, a's edge).
+  rgb = sample_rgb_cam_shared(lid.xy, 0u, local_px, delta, is_snap, origin, out_size);
+ } else if (all_zero) {
+  rgb = fetch_rgb(0u, local_px, origin, out_size);
+ } else if (all_one) {
+  let q = p_out + delta;
+  let far = q + camera_step() * to_out;
+  if (pc.nb[2].w != 0.0 && (any(q < vec2<f32>(0.0)) || any(q > out_f))
+   && warp_weight(far * to_src, -delta * to_src) > 0.0) {
+   rgb = sample_rgb(1u, far, origin, out_size);
+  } else {
+   rgb = sample_rgb_cam_shared(lid.xy, 0u, local_px, delta, is_snap, origin, out_size);
+  }
+ } else {
   let weight = warp_weight(p_src, -delta * to_src);
   let q = p_out + delta * weight;
   let far = q + camera_step() * to_out;
@@ -985,38 +2674,191 @@ fn synth_canvas(
    && warp_weight(far * to_src, -delta * to_src) > 0.0) {
    rgb = sample_rgb(1u, far, origin, out_size);
   } else if (weight >= 1.0) {
-   rgb = sample_rgb_shared(lid.xy, 0u, local_px, delta, is_snap, origin, out_size);
+   rgb = sample_rgb_cam_shared(lid.xy, 0u, local_px, delta, is_snap, origin, out_size);
   } else {
    rgb = sample_rgb(0u, q, origin, out_size);
   }
- } else {
-  let near = select(0u, 1u, pc.alpha > 0.5);
-  let first = source_delta(near, p_src);
-  let q_first = p_out + first.xy * to_out;
-  if (first.z < 0.0) {
-   let held = fetch_rgb(0u, local_px, origin, out_size);
-   if (first.z <= -1.0) { rgb = held; }
-   else { rgb = mix(sample_rgb(near, q_first, origin, out_size), held, -first.z); }
-  } else {
-   let d_near = min(pc.alpha, 1.0 - pc.alpha);
-   if (first.z * d_near <= 0.5) {
-    rgb = sample_rgb(near, q_first, origin, out_size);
-   } else {
-    let second = source_delta(1u - near, p_src);
-    let q_second = p_out + second.xy * to_out;
-    let d_other = 1.0 - d_near;
-    if (second.z >= 0.0 && second.z * d_other <= 0.5) {
-     rgb = sample_rgb(1u - near, q_second, origin, out_size);
-    } else {
-     let wn = d_other / (0.25 + first.z * d_near);
-     let wo = d_near / (0.25 + max(second.z, 0.0) * d_other);
-     rgb = (wn * sample_rgb(near, q_first, origin, out_size)
-      + wo * sample_rgb(1u - near, q_second, origin, out_size)) / (wn + wo);
-    }
-   }
-  }
  }
  textureStore(target_rgb, vec2<i32>(id.xy), vec4<f32>(rgb, 1.0));
+}
+
+fn sc_cam_f16_fill_shared(li: u32, frame: u32, base0: vec2<i32>, frac: vec2<f32>, origin: vec2<i32>, out_size: vec2<i32>) {
+ if (li == 0u) {
+  let wx = lanczos_weights(frac.x);
+  for (var i = 0u; i < 4u; i++) { sc_cam_wx[i] = wx[0][i]; sc_cam_wx[4u + i] = wx[1][i]; }
+ } else if (li == 1u) {
+  let wy = lanczos_weights(frac.y);
+  for (var i = 0u; i < 4u; i++) { sc_cam_wy[i] = wy[0][i]; sc_cam_wy[4u + i] = wy[1][i]; }
+ }
+ for (var i = li; i < 1521u; i += 256u) {
+  let tx = i % 39u;
+  let ty = i / 39u;
+  let tap = base0 + vec2<i32>(i32(tx) - 3, i32(ty) - 3);
+  let v = fetch_rgb(frame, tap, origin, out_size);
+  let idx = ty * 41u + tx;
+  sc_cam_f16_rg[idx] = pack2x16float(v.rg);
+  sc_cam_f16_b[idx] = pack2x16float(vec2<f32>(v.b, 0.0));
+ }
+ workgroupBarrier();
+ let w0 = sc_cam_wx[0]; let w1 = sc_cam_wx[1]; let w2 = sc_cam_wx[2]; let w3 = sc_cam_wx[3];
+ let w4 = sc_cam_wx[4]; let w5 = sc_cam_wx[5]; let w6 = sc_cam_wx[6]; let w7 = sc_cam_wx[7];
+ for (var i = li; i < 1248u; i += 256u) {
+  let hx = i % 32u;
+  let hy = i / 32u;
+  let rb = hy * 41u + hx;
+  var acc = w0 * vec3<f32>(unpack2x16float(sc_cam_f16_rg[rb]), unpack2x16float(sc_cam_f16_b[rb]).x);
+  acc += w1 * vec3<f32>(unpack2x16float(sc_cam_f16_rg[rb + 1u]), unpack2x16float(sc_cam_f16_b[rb + 1u]).x);
+  acc += w2 * vec3<f32>(unpack2x16float(sc_cam_f16_rg[rb + 2u]), unpack2x16float(sc_cam_f16_b[rb + 2u]).x);
+  acc += w3 * vec3<f32>(unpack2x16float(sc_cam_f16_rg[rb + 3u]), unpack2x16float(sc_cam_f16_b[rb + 3u]).x);
+  acc += w4 * vec3<f32>(unpack2x16float(sc_cam_f16_rg[rb + 4u]), unpack2x16float(sc_cam_f16_b[rb + 4u]).x);
+  acc += w5 * vec3<f32>(unpack2x16float(sc_cam_f16_rg[rb + 5u]), unpack2x16float(sc_cam_f16_b[rb + 5u]).x);
+  acc += w6 * vec3<f32>(unpack2x16float(sc_cam_f16_rg[rb + 6u]), unpack2x16float(sc_cam_f16_b[rb + 6u]).x);
+  acc += w7 * vec3<f32>(unpack2x16float(sc_cam_f16_rg[rb + 7u]), unpack2x16float(sc_cam_f16_b[rb + 7u]).x);
+  sc_cam_f16_hr[i] = acc.r;
+  sc_cam_f16_hg[i] = acc.g;
+  sc_cam_f16_hb[i] = acc.b;
+ }
+ workgroupBarrier();
+}
+
+fn sample_rgb_cam_f16_shared(lxy: vec2<u32>, frame: u32, local_px: vec2<i32>, delta: vec2<f32>, is_snap: bool, origin: vec2<i32>, out_size: vec2<i32>) -> vec3<f32> {
+ if (is_snap) {
+  return fetch_rgb(frame, local_px + vec2<i32>(round(delta)), origin, out_size);
+ }
+ let h0 = lxy.y * 32u + lxy.x;
+ var acc = sc_cam_wy[0] * vec3<f32>(sc_cam_f16_hr[h0], sc_cam_f16_hg[h0], sc_cam_f16_hb[h0]);
+ acc += sc_cam_wy[1] * vec3<f32>(sc_cam_f16_hr[h0 + 32u], sc_cam_f16_hg[h0 + 32u], sc_cam_f16_hb[h0 + 32u]);
+ acc += sc_cam_wy[2] * vec3<f32>(sc_cam_f16_hr[h0 + 64u], sc_cam_f16_hg[h0 + 64u], sc_cam_f16_hb[h0 + 64u]);
+ acc += sc_cam_wy[3] * vec3<f32>(sc_cam_f16_hr[h0 + 96u], sc_cam_f16_hg[h0 + 96u], sc_cam_f16_hb[h0 + 96u]);
+ acc += sc_cam_wy[4] * vec3<f32>(sc_cam_f16_hr[h0 + 128u], sc_cam_f16_hg[h0 + 128u], sc_cam_f16_hb[h0 + 128u]);
+ acc += sc_cam_wy[5] * vec3<f32>(sc_cam_f16_hr[h0 + 160u], sc_cam_f16_hg[h0 + 160u], sc_cam_f16_hb[h0 + 160u]);
+ acc += sc_cam_wy[6] * vec3<f32>(sc_cam_f16_hr[h0 + 192u], sc_cam_f16_hg[h0 + 192u], sc_cam_f16_hb[h0 + 192u]);
+ acc += sc_cam_wy[7] * vec3<f32>(sc_cam_f16_hr[h0 + 224u], sc_cam_f16_hg[h0 + 224u], sc_cam_f16_hb[h0 + 224u]);
+ let base = (lxy.y + 3u) * 41u + (lxy.x + 3u);
+ let n0 = vec3<f32>(unpack2x16float(sc_cam_f16_rg[base]), unpack2x16float(sc_cam_f16_b[base]).x);
+ let n1 = vec3<f32>(unpack2x16float(sc_cam_f16_rg[base + 1u]), unpack2x16float(sc_cam_f16_b[base + 1u]).x);
+ let n2 = vec3<f32>(unpack2x16float(sc_cam_f16_rg[base + 41u]), unpack2x16float(sc_cam_f16_b[base + 41u]).x);
+ let n3 = vec3<f32>(unpack2x16float(sc_cam_f16_rg[base + 42u]), unpack2x16float(sc_cam_f16_b[base + 42u]).x);
+ return clamp(acc, min(min(n0, n1), min(n2, n3)), max(max(n0, n1), max(n2, n3)));
+}
+
+// 32x32 f16-packed Camera/Leve/Held screen-space synthesis (`pipelines[27]`).
+@compute @workgroup_size(256)
+fn synth_canvas_cam_f16(
+ @builtin(local_invocation_index) li: u32,
+ @builtin(workgroup_id) wg: vec3<u32>,
+ @builtin(subgroup_invocation_id) sg_li: u32,
+) {
+ let lid = vec2<u32>(li & 15u, li >> 4u);
+ let canvas = vec2<u32>(bitcast<u32>(pc.nb[1].x), bitcast<u32>(pc.nb[1].y));
+ let origin = vec2<i32>(bitcast<i32>(pc.nb[1].z), bitcast<i32>(pc.nb[1].w));
+ let out_size = vec2<i32>(bitcast<i32>(pc.nb[2].x), bitcast<i32>(pc.nb[2].y));
+ let src_f = vec2<f32>(f32(pc.w), f32(pc.h));
+ let out_f = vec2<f32>(out_size);
+ let to_src = src_f / out_f;
+ let to_out = out_f / src_f;
+ let is_held = held_pair();
+ let wg_local0 = vec2<i32>(wg.xy * 32u) - origin;
+ let wg_overlaps = wg_local0.x + 32 > 0 && wg_local0.y + 32 > 0
+  && wg_local0.x < out_size.x && wg_local0.y < out_size.y;
+ var delta = -pc.nb[0].xy * to_out;
+ if (!is_held) { delta = -(pc.alpha * camera_step() + vec2<f32>(pc.shift_x, pc.shift_y)) * to_out; }
+ let fdelta = floor(delta);
+ let frac = delta - fdelta;
+ let is_snap = min(frac.x, 1.0 - frac.x) < 1e-4 && min(frac.y, 1.0 - frac.y) < 1e-4;
+ var all_one = is_held;
+ var all_zero = false;
+ if (!is_held && wg_overlaps) {
+  let hold3 = atomicLoad(&hold[3]);
+  if (hold3 == 0u) {
+   all_one = true;
+  } else {
+   if (li == 0u) {
+    atomicStore(&sc_cam_warp_min, 255u);
+    atomicStore(&sc_cam_warp_max, 0u);
+   }
+   workgroupBarrier();
+   let p_min_src = max(vec2<f32>(wg_local0) + 0.5, vec2<f32>(0.5)) * to_src;
+   let p_max_src = min(vec2<f32>(wg_local0) + 31.5, out_f - 0.5) * to_src;
+   let es = entry_size();
+   let fsize = flow_size();
+   let e_lo = clamp(vec2<i32>(floor(p_min_src / es - 0.5)), vec2<i32>(0), 2 * fsize - 1);
+   let e_hi = clamp(vec2<i32>(floor(p_max_src / es - 0.5)) + 1, vec2<i32>(0), 2 * fsize - 1);
+   let ew = u32(e_hi.x - e_lo.x + 1);
+   let eh = u32(e_hi.y - e_lo.y + 1);
+   let ecnt = ew * eh;
+   var smin = 255u;
+   var smax = 0u;
+   for (var idx = li; idx < ecnt; idx += 256u) {
+    let e = e_lo + vec2<i32>(i32(idx % ew), i32(idx / ew));
+    let word = warp[u32(fsize.x * fsize.y + (e.y / 2) * fsize.x + e.x / 2)];
+    let raw = (word >> u32(((e.y % 2) * 2 + e.x % 2) * 8)) & 255u;
+    smin = min(smin, raw);
+    smax = max(smax, raw);
+   }
+   let wmin = subgroupMin(smin);
+   let wmax = subgroupMax(smax);
+   if (sg_li == 0u) {
+    atomicMin(&sc_cam_warp_min, wmin);
+    atomicMax(&sc_cam_warp_max, wmax);
+   }
+   workgroupBarrier();
+   let store = bitcast<f32>(warp[u32(2 * fsize.x * fsize.y)]);
+   let over = 2.0 * length(-delta * to_src);
+   let ramp = min(max(warp_ramp_for(0.0), over), store);
+   let ratio = store / ramp;
+   all_one = f32(atomicLoad(&sc_cam_warp_min)) * ratio >= 255.0;
+   all_zero = atomicLoad(&sc_cam_warp_max) == 0u && over <= store;
+  }
+ }
+ let use_shared = wg_overlaps && !is_snap && !all_zero;
+ if (use_shared) {
+  sc_cam_f16_fill_shared(li, 0u, wg_local0 + vec2<i32>(fdelta), frac, origin, out_size);
+ }
+ let cam_step = camera_step();
+ let black = pc.nb[2].z;
+ for (var sy = 0u; sy < 32u; sy += 16u) {
+  for (var sx = 0u; sx < 32u; sx += 16u) {
+   let lxy = vec2<u32>(lid.x + sx, lid.y + sy);
+   let pid = wg.xy * 32u + lxy;
+   if (pid.x >= canvas.x || pid.y >= canvas.y) { continue; }
+   let local_px = vec2<i32>(pid) - origin;
+   if (local_px.x < 0 || local_px.y < 0 || local_px.x >= out_size.x || local_px.y >= out_size.y) {
+    textureStore(target_rgb, vec2<i32>(pid), vec4<f32>(black, black, black, 1.0));
+    continue;
+   }
+   let p_out = vec2<f32>(local_px) + 0.5;
+   let p_src = p_out * to_src;
+   var rgb: vec3<f32>;
+   if (is_held) {
+    rgb = sample_rgb_cam_f16_shared(lxy, 0u, local_px, delta, is_snap, origin, out_size);
+   } else if (all_zero) {
+    rgb = fetch_rgb(0u, local_px, origin, out_size);
+   } else if (all_one) {
+    let q = p_out + delta;
+    let far = q + cam_step * to_out;
+    if (pc.nb[2].w != 0.0 && (any(q < vec2<f32>(0.0)) || any(q > out_f))
+     && warp_weight(far * to_src, -delta * to_src) > 0.0) {
+     rgb = sample_rgb(1u, far, origin, out_size);
+    } else {
+     rgb = sample_rgb_cam_f16_shared(lxy, 0u, local_px, delta, is_snap, origin, out_size);
+    }
+   } else {
+    let weight = warp_weight(p_src, -delta * to_src);
+    let q = p_out + delta * weight;
+    let far = q + cam_step * to_out;
+    if (pc.nb[2].w != 0.0 && (any(q < vec2<f32>(0.0)) || any(q > out_f))
+     && warp_weight(far * to_src, -delta * to_src) > 0.0) {
+     rgb = sample_rgb(1u, far, origin, out_size);
+    } else if (weight >= 1.0) {
+     rgb = sample_rgb_cam_f16_shared(lxy, 0u, local_px, delta, is_snap, origin, out_size);
+    } else {
+     rgb = sample_rgb(0u, q, origin, out_size);
+    }
+   }
+   textureStore(target_rgb, vec2<i32>(pid), vec4<f32>(rgb, 1.0));
+  }
+ }
 }
 
 // Our motion estimator, for cards without the flow accelerator: block matching on a luma pyramid,
@@ -1035,8 +2877,7 @@ fn est_at(img: u32, level: u32, q: vec2<i32>, size: vec2<i32>, off: u32) -> f32 
   return textureLoad(n2_y, c, 0).x;
  }
  let at = off + u32(c.y) * u32(size.x) + u32(c.x);
- if (img == 0u) { return sa[at]; }
- return sb[at];
+ return bitcast<f32>(select(sb[at], sa[at], img == 0u));
 }
 fn est_pack(v: vec2<i32>) -> u32 { return (u32(v.x) & 0xffffu) | (u32(v.y) << 16u); }
 fn est_unpack(w: u32) -> vec2<i32> { return vec2<i32>(i32(w << 16u) >> 16u, i32(w) >> 16u); }
@@ -1047,12 +2888,26 @@ fn est_down(@builtin(global_invocation_id) id: vec3<u32>) {
  let dst = vec2<u32>(u32(pc.nb[0].z), u32(pc.nb[0].w));
  if (id.x >= dst.x || id.y >= dst.y) { return; }
  let off = u32(pc.nb[1].x);
+ let mask = u32(pc.nb[1].z);
  let p = vec2<i32>(id.xy) * 2;
  let at = u32(pc.nb[1].y) + id.y * dst.x + id.x;
+ if (pc.count == 0u && p.x + 1 < src.x && p.y + 1 < src.y) {
+  if ((mask & 1u) != 0u) {
+   let uv = (vec2<f32>(p) + 1.0) / vec2<f32>(textureDimensions(n1_y));
+   sa[at] = bitcast<u32>(textureSampleLevel(n1_y, lin_sampler, uv, 0.0).x);
+  }
+  if ((mask & 2u) != 0u) {
+   let uv = (vec2<f32>(p) + 1.0) / vec2<f32>(textureDimensions(n2_y));
+   sb[at] = bitcast<u32>(textureSampleLevel(n2_y, lin_sampler, uv, 0.0).x);
+  }
+  return;
+ }
  for (var img = 0u; img < 2u; img++) {
+  if ((mask & (1u << img)) == 0u) { continue; }
   let s = est_at(img, pc.count, p, src, off) + est_at(img, pc.count, p + vec2<i32>(1, 0), src, off)
    + est_at(img, pc.count, p + vec2<i32>(0, 1), src, off) + est_at(img, pc.count, p + vec2<i32>(1, 1), src, off);
-  if (img == 0u) { sa[at] = s * 0.25; } else { sb[at] = s * 0.25; }
+  let word = bitcast<u32>(s * 0.25);
+  if (img == 0u) { sa[at] = word; } else { sb[at] = word; }
  }
 }
 
@@ -1075,6 +2930,30 @@ fn est_sad(s: u32, origin: vec2<i32>, v: vec2<i32>) -> f32 {
   }
  }
  return select(1e9, sum * 64.0 / n, n >= 16.0);
+}
+fn est_sad_pair(origin: vec2<i32>, v: vec2<i32>) -> vec2<f32> {
+ let size = vec2<i32>(i32(pc.nb[0].x), i32(pc.nb[0].y));
+ var sum_m = 0.0;
+ var n_m = 0.0;
+ var sum_s = 0.0;
+ var n_s = 0.0;
+ for (var j = -2; j < 6; j++) {
+  for (var i = -2; i < 6; i++) {
+   let p = origin + vec2<i32>(i, j);
+   if (est_inside(p, size)) {
+    let va = est_at(0u, 0u, p, size, 0u);
+    sum_s += abs(va - est_at(1u, 0u, p, size, 0u));
+    n_s += 1.0;
+    if (est_inside(p + v, size)) {
+     sum_m += abs(va - est_at(1u, 0u, p + v, size, 0u));
+     n_m += 1.0;
+    }
+   }
+  }
+ }
+ let moved = select(1e9, sum_m * 64.0 / n_m, n_m >= 16.0);
+ let stays = select(1e9, sum_s * 64.0 / n_s, n_s >= 16.0);
+ return vec2<f32>(moved, stays);
 }
 fn est_inside(p: vec2<i32>, size: vec2<i32>) -> bool {
  return all(p >= vec2<i32>(0)) && all(p < size);
@@ -1099,108 +2978,829 @@ fn est_cost(s: u32, origin: vec2<i32>, v: vec2<i32>, pred: vec2<f32>, camera: ve
  return est_sad(s, origin, v) + EST_SLOPE * min(d.x + d.y, e.x + e.y);
 }
 
-// Every level keeps its vectors to a fraction (S10.5): a camera of 2 pixels is a quarter pixel
-// three levels up, and rounding it there would lose it for good.
-@compute @workgroup_size(8, 8)
-fn est_search(@builtin(global_invocation_id) id: vec3<u32>) {
+var<workgroup> cs_tile_s: array<f32, 400>;
+var<workgroup> cs_tile_t: array<f32, 1444>;
+var<workgroup> cs_hsum_t: array<f32, 1178>;
+var<workgroup> cs_vsum_t: array<f32, 841>;
+var<workgroup> cs_sum_s: array<f32, 16>;
+var<workgroup> cs_best_cost: array<f32, 16>;
+var<workgroup> cs_best_ord: array<u32, 16>;
+
+fn cs_sad_tile(lxy: vec2<u32>, origin: vec2<i32>, v: vec2<i32>, delta: vec2<i32>, size: vec2<i32>, budget: f32) -> f32 {
+ let lo = max(vec2<i32>(-2), max(-origin, -(origin + v)));
+ let hi = min(vec2<i32>(6), min(size - origin, size - (origin + v)));
+ let dims = max(hi - lo, vec2<i32>(0));
+ let count = dims.x * dims.y;
+ if (count < 16) { return 1e9; }
+ let max_sum = select(1e9, budget * (f32(count) / 64.0) + 1e-4, budget < 1e20);
+ let s_base = vec2<i32>(lxy) * 4 + 2;
+ let t_base = s_base + delta + 9;
+ var sum = 0.0;
+ for (var j = lo.y; j < hi.y; j++) {
+  let sr = (s_base.y + j) * 20 + s_base.x;
+  let tr = (t_base.y + j) * 38 + t_base.x;
+  for (var i = lo.x; i < hi.x; i++) {
+   sum += abs(cs_tile_s[sr + i] - cs_tile_t[tr + i]);
+  }
+  if (sum > max_sum) { return -1.0; }
+ }
+ return sum * 64.0 / f32(count);
+}
+
+@compute @workgroup_size(16, 4, 4)
+fn est_search_coarse(
+ @builtin(local_invocation_id) lid: vec3<u32>,
+ @builtin(workgroup_id) wg: vec3<u32>,
+ @builtin(local_invocation_index) li: u32,
+ @builtin(subgroup_size) sg_size: u32,
+) {
  let grid = vec2<u32>(u32(pc.nb[2].x), u32(pc.nb[2].y));
- if (id.x >= grid.x || id.y >= grid.y) { return; }
  let s = pc.local;
- let origin = vec2<i32>(id.xy) * 4;
- let radius = i32(pc.nb[3].x);
- // The camera (`est_pick`), in this level's pixels.
- let camera = vec2<f32>(est_unpack(out[u32(pc.nb[3].y)])) / 32.0 / f32(1u << pc.count);
- var best = vec2<i32>(round(camera));
- var pred = camera;
- var lowest = 0.0;
- if (radius > 0) {
-  let centre = best;
-  lowest = est_cost(s, origin, best, pred, camera);
-  for (var y = -radius; y <= radius; y++) {
-   for (var x = -radius; x <= radius; x++) {
-    let c = est_cost(s, origin, centre + vec2<i32>(x, y), pred, camera);
-    if (c < lowest) { lowest = c; best = centre + vec2<i32>(x, y); }
+ let size = vec2<i32>(i32(pc.nb[0].x), i32(pc.nb[0].y));
+ let off = u32(pc.nb[1].x);
+ let camera = vec2<f32>(est_unpack(atomicLoad(&out[u32(pc.nb[3].y)]))) / 32.0 / f32(1u << pc.count);
+ let centre = vec2<i32>(round(camera));
+ let s_origin = vec2<i32>(wg.xy * 4u) * 4 - 2;
+ let t_origin = s_origin + centre - 9;
+ for (var idx = li; idx < 400u; idx += 256u) {
+  let p = s_origin + vec2<i32>(i32(idx % 20u), i32(idx / 20u));
+  cs_tile_s[idx] = est_at(s, pc.count, p, size, off);
+ }
+ for (var idx = li; idx < 1444u; idx += 256u) {
+  let p = t_origin + vec2<i32>(i32(idx % 38u), i32(idx / 38u));
+  cs_tile_t[idx] = est_at(1u - s, pc.count, p, size, off);
+ }
+ workgroupBarrier();
+ for (var idx = li; idx < 1178u; idx += 256u) {
+  let col = idx % 31u;
+  let row = idx / 31u;
+  let b = row * 38u + col;
+  cs_hsum_t[idx] = cs_tile_t[b] + cs_tile_t[b + 1u] + cs_tile_t[b + 2u] + cs_tile_t[b + 3u]
+   + cs_tile_t[b + 4u] + cs_tile_t[b + 5u] + cs_tile_t[b + 6u] + cs_tile_t[b + 7u];
+ }
+ if (li < 16u) {
+  let bx_s = (li & 3u) * 4u;
+  let by_s = (li >> 2u) * 4u;
+  var ss = 0.0;
+  for (var j = 0u; j < 8u; j++) {
+   let sr = (by_s + j) * 20u + bx_s;
+   ss += cs_tile_s[sr] + cs_tile_s[sr + 1u] + cs_tile_s[sr + 2u] + cs_tile_s[sr + 3u]
+    + cs_tile_s[sr + 4u] + cs_tile_s[sr + 5u] + cs_tile_s[sr + 6u] + cs_tile_s[sr + 7u];
+  }
+  cs_sum_s[li] = ss;
+ }
+ workgroupBarrier();
+ for (var idx = li; idx < 841u; idx += 256u) {
+  let tx = idx % 29u + 1u;
+  let ty = idx / 29u + 1u;
+  cs_vsum_t[idx] = cs_hsum_t[ty * 31u + tx] + cs_hsum_t[(ty + 1u) * 31u + tx]
+   + cs_hsum_t[(ty + 2u) * 31u + tx] + cs_hsum_t[(ty + 3u) * 31u + tx]
+   + cs_hsum_t[(ty + 4u) * 31u + tx] + cs_hsum_t[(ty + 5u) * 31u + tx]
+   + cs_hsum_t[(ty + 6u) * 31u + tx] + cs_hsum_t[(ty + 7u) * 31u + tx];
+ }
+ workgroupBarrier();
+ let lxy = lid.yz;
+ let blk = lxy.y * 4u + lxy.x;
+ let bx = wg.x * 4u + lxy.x;
+ let by = wg.y * 4u + lxy.y;
+ let in_grid = bx < grid.x && by < grid.y;
+ let origin = vec2<i32>(i32(bx), i32(by)) * 4;
+ let lands = est_lands(origin, centre);
+ let run_search = in_grid && lands;
+ let interior_s = all(origin >= vec2<i32>(2)) && all(origin + 6 <= size);
+ let sum_s = cs_sum_s[blk];
+ var best_cost = 1e30;
+ var best_ord = 0xffffffffu;
+ for (var base = 0u; base < 289u; base += 16u) {
+  let k = base + lid.x;
+  if (run_search && k < 289u) {
+   let raw = select(select(k, k - 1u, k <= 144u), 144u, k == 0u);
+   let ord = select(raw + 1u, 0u, k == 0u);
+   let delta = vec2<i32>(i32(raw % 17u) - 8, i32(raw / 17u) - 8);
+   let v = centre + delta;
+   let d = abs(vec2<f32>(v) - camera);
+   let pen = EST_SLOPE * (d.x + d.y);
+   if (pen <= best_cost) {
+    var skip = false;
+    if (interior_s && all(origin + v >= vec2<i32>(2)) && all(origin + v + 6 <= size)) {
+     let t_tl = vec2<u32>(vec2<i32>(lxy) * 4 + delta + 8);
+     let sum_t = cs_vsum_t[t_tl.y * 29u + t_tl.x];
+     if (abs(sum_s - sum_t) + pen - 1e-3 > best_cost) { skip = true; }
+    }
+    if (!skip) {
+     let sad = cs_sad_tile(lxy, origin, v, delta, size, best_cost - pen);
+     if (sad >= 0.0) {
+      let cost = sad + pen;
+      if (cost < best_cost || (cost == best_cost && ord < best_ord)) {
+       best_cost = cost;
+       best_ord = ord;
+      }
+     }
+    }
    }
   }
- } else {
-  // Candidates: the parent block's vector and its eight neighbours', doubled, and no motion.
-  let pgrid = vec2<i32>(i32(pc.nb[2].z), i32(pc.nb[2].w));
-  let parent = vec2<i32>(id.xy / 2u);
-  let poff = u32(pc.nb[1].y);
-  pred = est_parent(parent, pgrid, poff);
-  best = vec2<i32>(round(pred));
-  lowest = est_cost(s, origin, best, pred, camera);
-  var cands = array<vec2<f32>, 9>();
-  var n = 0;
-  for (var y = -1; y <= 1; y++) {
-   for (var x = -1; x <= 1; x++) {
-    if (x != 0 || y != 0) { cands[n] = est_parent(parent + vec2<i32>(x, y), pgrid, poff); n++; }
+  for (var mask = 4u; mask > 0u; mask >>= 1u) {
+   let oc = subgroupShuffleXor(best_cost, mask);
+   let oo = subgroupShuffleXor(best_ord, mask);
+   if (oc < best_cost || (oc == best_cost && oo < best_ord)) {
+    best_cost = oc;
+    best_ord = oo;
    }
   }
-  cands[8] = vec2<f32>(0.0);
-  for (var k = 0; k < 9; k++) {
-   let c = vec2<i32>(round(cands[k]));
-   let cost = est_cost(s, origin, c, pred, camera);
-   if (cost < lowest) { lowest = cost; best = c; }
-  }
-  let centre = best;
-  for (var y = -2; y <= 2; y++) {
-   for (var x = -2; x <= 2; x++) {
-    let c = centre + vec2<i32>(x, y);
-    let cost = est_cost(s, origin, c, pred, camera);
-    if (cost < lowest) { lowest = cost; best = c; }
+  if (sg_size >= 16u) {
+   let oc = subgroupShuffleXor(best_cost, 8u);
+   let oo = subgroupShuffleXor(best_ord, 8u);
+   if (oc < best_cost || (oc == best_cost && oo < best_ord)) {
+    best_cost = oc;
+    best_ord = oo;
    }
   }
  }
- // Every level tries the camera: a block the parent sent astray comes back to it.
- let cam = vec2<i32>(round(camera));
- let cam_cost = est_cost(s, origin, cam, pred, camera);
- if (cam_cost <= lowest) { lowest = cam_cost; best = cam; }
- // A block the camera brings from past the edge has nothing to match in the other picture: it
- // goes with the camera, unless it stands still.
- if (!est_lands(origin, cam)) {
+ if (lid.x == 8u) {
+  cs_best_cost[blk] = best_cost;
+  cs_best_ord[blk] = best_ord;
+ }
+ workgroupBarrier();
+ if (lid.x != 0u || !in_grid) { return; }
+ if (sg_size < 16u) {
+  let oc = cs_best_cost[blk];
+  let oo = cs_best_ord[blk];
+  if (oc < best_cost || (oc == best_cost && oo < best_ord)) {
+   best_cost = oc;
+   best_ord = oo;
+  }
+ }
+ if (!lands) {
   let still = est_sad(s, origin, vec2<i32>(0)) < EST_STILL;
   let v = select(camera, vec2<f32>(0.0), still);
-  let at = u32(pc.nb[1].z) + id.y * grid.x + id.x;
-  out[at] = est_pack(vec2<i32>(round(v * 32.0)));
+  let at = u32(pc.nb[1].z) + by * grid.x + bx;
+  atomicStore(&out[at], est_pack(vec2<i32>(round(v * 32.0))));
   return;
+ }
+ let win_ord = best_ord;
+ let win_raw = select(win_ord - 1u, 144u, win_ord == 0u);
+ let delta = vec2<i32>(i32(win_raw % 17u) - 8, i32(win_raw / 17u) - 8);
+ let best = centre + delta;
+ let c0 = cs_sad_tile(lxy, origin, best, delta, size, 1e30);
+ var f = vec2<f32>(best);
+ let l = vec2<f32>(
+  cs_sad_tile(lxy, origin, best - vec2<i32>(1, 0), delta - vec2<i32>(1, 0), size, 1e30),
+  cs_sad_tile(lxy, origin, best - vec2<i32>(0, 1), delta - vec2<i32>(0, 1), size, 1e30),
+ );
+ let r = vec2<f32>(
+  cs_sad_tile(lxy, origin, best + vec2<i32>(1, 0), delta + vec2<i32>(1, 0), size, 1e30),
+  cs_sad_tile(lxy, origin, best + vec2<i32>(0, 1), delta + vec2<i32>(0, 1), size, 1e30),
+ );
+ let curve = l - 2.0 * c0 + r;
+ let off_pic = max(l, r) >= vec2<f32>(1e8);
+ let fit = select(clamp(0.5 * (l - r) / max(curve, vec2<f32>(1e-4)), vec2<f32>(-0.5), vec2<f32>(0.5)), vec2<f32>(0.0), off_pic);
+ let flat = curve < vec2<f32>(EST_FLAT) & !off_pic;
+ let near_camera = abs(camera - f) <= vec2<f32>(2.0);
+ f = select(f + fit, select(f + fit, camera, near_camera), flat);
+ let at = u32(pc.nb[1].z) + by * grid.x + bx;
+ atomicStore(&out[at], est_pack(vec2<i32>(round(f * 32.0))));
+}
+
+var<workgroup> es_tile_s: array<f32, 1296>;
+var<workgroup> es_tile_t: array<f32, 2304>;
+var<workgroup> es_parents: array<vec2<f32>, 36>;
+
+fn est_pen(v: vec2<i32>, pred: vec2<f32>, camera: vec2<f32>) -> f32 {
+ let d = abs(vec2<f32>(v) - pred);
+ let e = abs(vec2<f32>(v) - camera);
+ return EST_SLOPE * min(d.x + d.y, e.x + e.y);
+}
+
+fn es_sad(s: u32, lxy: vec2<u32>, origin: vec2<i32>, v: vec2<i32>, cam_i: vec2<i32>, size: vec2<i32>, off: u32, budget: f32) -> f32 {
+ let d_cam = v - cam_i;
+ let in_t = all(abs(d_cam) <= vec2<i32>(6));
+ if (in_t && all(origin >= vec2<i32>(2)) && all(origin + 6 <= size)
+  && all(origin + v >= vec2<i32>(2)) && all(origin + v + 6 <= size)) {
+  let max_sum = select(1e9, budget + 1e-4, budget < 1e20);
+  let sr0 = i32(lxy.y * 4u) * 36 + i32(lxy.x * 4u);
+  let tr0 = (i32(lxy.y * 4u) + d_cam.y + 6) * 48 + (i32(lxy.x * 4u) + d_cam.x + 6);
+  var sum = 0.0;
+  for (var j = 0; j < 8; j++) {
+   let sr = sr0 + j * 36;
+   let tr = tr0 + j * 48;
+   sum += abs(es_tile_s[sr] - es_tile_t[tr])
+    + abs(es_tile_s[sr + 1] - es_tile_t[tr + 1])
+    + abs(es_tile_s[sr + 2] - es_tile_t[tr + 2])
+    + abs(es_tile_s[sr + 3] - es_tile_t[tr + 3])
+    + abs(es_tile_s[sr + 4] - es_tile_t[tr + 4])
+    + abs(es_tile_s[sr + 5] - es_tile_t[tr + 5])
+    + abs(es_tile_s[sr + 6] - es_tile_t[tr + 6])
+    + abs(es_tile_s[sr + 7] - es_tile_t[tr + 7]);
+   if ((j & 1) == 1 && sum > max_sum) { return -1.0; }
+  }
+  return sum;
+ }
+ let lo = max(vec2<i32>(-2), max(-origin, -(origin + v)));
+ let hi = min(vec2<i32>(6), min(size - origin, size - (origin + v)));
+ let dims = max(hi - lo, vec2<i32>(0));
+ let count = dims.x * dims.y;
+ if (count < 16) { return 1e9; }
+ let max_sum = select(1e9, budget * (f32(count) / 64.0) + 1e-4, budget < 1e20);
+ let s_base = vec2<i32>(lxy) * 4 + 2;
+ var sum = 0.0;
+ if (in_t) {
+  let t_base = s_base + d_cam + 6;
+  for (var j = lo.y; j < hi.y; j++) {
+   let sr = (s_base.y + j) * 36 + s_base.x;
+   let tr = (t_base.y + j) * 48 + t_base.x;
+   for (var i = lo.x; i < hi.x; i++) {
+    sum += abs(es_tile_s[sr + i] - es_tile_t[tr + i]);
+   }
+   if (sum > max_sum) { return -1.0; }
+  }
+ } else {
+  for (var j = lo.y; j < hi.y; j++) {
+   let sr = (s_base.y + j) * 36 + s_base.x;
+   for (var i = lo.x; i < hi.x; i++) {
+    let p = origin + vec2<i32>(i, j) + v;
+    sum += abs(es_tile_s[sr + i] - est_at(1u - s, pc.count, p, size, off));
+   }
+   if (sum > max_sum) { return -1.0; }
+  }
+ }
+ return sum * 64.0 / f32(count);
+}
+
+// Every level keeps its vectors to a fraction (S10.5): a camera of 2 pixels is a quarter pixel
+// three levels up, and rounding it there would lose it for good.
+@compute @workgroup_size(8, 8)
+fn est_search(
+ @builtin(global_invocation_id) id: vec3<u32>,
+ @builtin(local_invocation_id) lid: vec3<u32>,
+ @builtin(workgroup_id) wg: vec3<u32>,
+ @builtin(local_invocation_index) li: u32,
+) {
+ let grid = vec2<u32>(u32(pc.nb[2].x), u32(pc.nb[2].y));
+ let s = pc.local;
+ let size = vec2<i32>(i32(pc.nb[0].x), i32(pc.nb[0].y));
+ let off = u32(pc.nb[1].x);
+ let camera = vec2<f32>(est_unpack(atomicLoad(&out[u32(pc.nb[3].y)]))) / 32.0 / f32(1u << pc.count);
+ let cam_i = vec2<i32>(round(camera));
+ let s_origin = vec2<i32>(wg.xy * 8u) * 4 - 2;
+ let t_origin = s_origin + cam_i - 6;
+ for (var idx = li; idx < 1296u; idx += 64u) {
+  let p = s_origin + vec2<i32>(i32(idx % 36u), i32(idx / 36u));
+  es_tile_s[idx] = est_at(s, pc.count, p, size, off);
+ }
+ for (var idx = li; idx < 2304u; idx += 64u) {
+  let p = t_origin + vec2<i32>(i32(idx % 48u), i32(idx / 48u));
+  es_tile_t[idx] = est_at(1u - s, pc.count, p, size, off);
+ }
+ let pgrid = vec2<i32>(i32(pc.nb[2].z), i32(pc.nb[2].w));
+ let poff = u32(pc.nb[1].y);
+ if (li < 36u) {
+  let pc_xy = vec2<i32>(i32(wg.x * 4u) + i32(li % 6u) - 1, i32(wg.y * 4u) + i32(li / 6u) - 1);
+  es_parents[li] = est_parent(pc_xy, pgrid, poff);
+ }
+ workgroupBarrier();
+ if (id.x >= grid.x || id.y >= grid.y) { return; }
+ let origin = vec2<i32>(id.xy) * 4;
+ if (!est_lands(origin, cam_i)) {
+  let zero_sad = es_sad(s, lid.xy, origin, vec2<i32>(0), cam_i, size, off, 1e30);
+  let still = zero_sad < EST_STILL;
+  let v = select(camera, vec2<f32>(0.0), still);
+  let at = u32(pc.nb[1].z) + id.y * grid.x + id.x;
+  atomicStore(&out[at], est_pack(vec2<i32>(round(v * 32.0))));
+  return;
+ }
+ let p_lx = lid.x / 2u + 1u;
+ let p_ly = lid.y / 2u + 1u;
+ let pred = es_parents[p_ly * 6u + p_lx];
+ var best = vec2<i32>(round(pred));
+ var best_sad = es_sad(s, lid.xy, origin, best, cam_i, size, off, 1e30);
+ var lowest = best_sad + est_pen(best, pred, camera);
+ let origin_c = best;
+ var seen_lo = 1u << 27u;
+ var seen_hi = 0u;
+ var card = vec4<f32>(-1.0);
+ var centre = best;
+ var centre_sad = best_sad;
+ if (!(lowest == 0.0 && all(best == cam_i))) {
+  for (var y = -1; y <= 1; y++) {
+   for (var x = -1; x <= 1; x++) {
+    if (x == 0 && y == 0) { continue; }
+    let c = vec2<i32>(round(es_parents[u32(i32(p_ly) + y) * 6u + u32(i32(p_lx) + x)]));
+    let sd = c - origin_c + 3;
+    var dup = false;
+    if (all(sd >= vec2<i32>(0)) && all(sd < vec2<i32>(8))) {
+     let bit = u32(sd.y * 8 + sd.x);
+     if (bit < 32u) {
+      let m = 1u << bit;
+      dup = (seen_lo & m) != 0u;
+      seen_lo |= m;
+     } else {
+      let m = 1u << (bit - 32u);
+      dup = (seen_hi & m) != 0u;
+      seen_hi |= m;
+     }
+    }
+    if (dup) { continue; }
+    let pen = est_pen(c, pred, camera);
+    if (pen < lowest) {
+     let sad = es_sad(s, lid.xy, origin, c, cam_i, size, off, lowest - pen);
+     if (sad >= 0.0) {
+      let cost = sad + pen;
+      if (cost < lowest) { lowest = cost; best = c; best_sad = sad; }
+     }
+    }
+   }
+  }
+  {
+   let c = vec2<i32>(0);
+   let sd = c - origin_c + 3;
+   var dup = false;
+   if (all(sd >= vec2<i32>(0)) && all(sd < vec2<i32>(8))) {
+    let bit = u32(sd.y * 8 + sd.x);
+    if (bit < 32u) {
+     let m = 1u << bit;
+     dup = (seen_lo & m) != 0u;
+     seen_lo |= m;
+    } else {
+     let m = 1u << (bit - 32u);
+     dup = (seen_hi & m) != 0u;
+     seen_hi |= m;
+    }
+   }
+   if (!dup) {
+    let pen = est_pen(c, pred, camera);
+    if (pen < lowest) {
+     let sad = es_sad(s, lid.xy, origin, c, cam_i, size, off, lowest - pen);
+     if (sad >= 0.0) {
+      let cost = sad + pen;
+      if (cost < lowest) { lowest = cost; best = c; best_sad = sad; }
+     }
+    }
+   }
+  }
+  centre = best;
+  if (any(cam_i != centre)) {
+   let sd = cam_i - origin_c + 3;
+   if (all(sd >= vec2<i32>(0)) && all(sd < vec2<i32>(8))) {
+    let bit = u32(sd.y * 8 + sd.x);
+    if (bit < 32u) { seen_lo |= 1u << bit; } else { seen_hi |= 1u << (bit - 32u); }
+   }
+   let cam_pen = est_pen(cam_i, pred, camera);
+   if (cam_pen <= lowest) {
+    let cam_sad = es_sad(s, lid.xy, origin, cam_i, cam_i, size, off, lowest - cam_pen);
+    if (cam_sad >= 0.0) {
+     let cam_cost = cam_sad + cam_pen;
+     if (cam_cost <= lowest) { lowest = cam_cost; best = cam_i; best_sad = cam_sad; }
+    }
+   }
+  }
+  centre_sad = select(-1.0, best_sad, all(best == centre));
+  for (var y = -1; y <= 1; y++) {
+   for (var x = -1; x <= 1; x++) {
+    if (x == 0 && y == 0) { continue; }
+    let c = centre + vec2<i32>(x, y);
+    if (all(c == cam_i)) { continue; }
+    let sd = c - origin_c + 3;
+    if (all(sd >= vec2<i32>(0)) && all(sd < vec2<i32>(8))) {
+     let bit = u32(sd.y * 8 + sd.x);
+     let seen = select((seen_hi & (1u << (bit - 32u))) != 0u, (seen_lo & (1u << bit)) != 0u, bit < 32u);
+     if (seen) { continue; }
+    }
+    let pen = est_pen(c, pred, camera);
+    if (pen < lowest) {
+     let sad = es_sad(s, lid.xy, origin, c, cam_i, size, off, lowest - pen);
+     if (sad >= 0.0) {
+      if (y == 0 && x == -1) { card.x = sad; }
+      else if (y == 0 && x == 1) { card.y = sad; }
+      else if (x == 0 && y == -1) { card.z = sad; }
+      else if (x == 0 && y == 1) { card.w = sad; }
+      let cost = sad + pen;
+      if (cost < lowest) { lowest = cost; best = c; best_sad = sad; }
+     }
+    }
+   }
+  }
+  for (var y = -2; y <= 2; y++) {
+   for (var x = -2; x <= 2; x++) {
+    if (abs(x) <= 1 && abs(y) <= 1) { continue; }
+    let c = centre + vec2<i32>(x, y);
+    if (all(c == cam_i)) { continue; }
+    let sd = c - origin_c + 3;
+    if (all(sd >= vec2<i32>(0)) && all(sd < vec2<i32>(8))) {
+     let bit = u32(sd.y * 8 + sd.x);
+     let seen = select((seen_hi & (1u << (bit - 32u))) != 0u, (seen_lo & (1u << bit)) != 0u, bit < 32u);
+     if (seen) { continue; }
+    }
+    let pen = est_pen(c, pred, camera);
+    if (pen < lowest) {
+     let sad = es_sad(s, lid.xy, origin, c, cam_i, size, off, lowest - pen);
+     if (sad >= 0.0) {
+      let cost = sad + pen;
+      if (cost < lowest) { lowest = cost; best = c; best_sad = sad; }
+     }
+    }
+   }
+  }
  }
  // A parabola through the costs either side places the vector to a fraction; where the picture
  // says nothing along an axis (an edge parallel to it), the camera's motion (else the parent's)
  // stands there: that axis matches equally well everywhere.
- let c0 = est_sad(s, origin, best);
+ let c0 = best_sad;
  var f = vec2<f32>(best);
- let l = vec2<f32>(est_sad(s, origin, best - vec2<i32>(1, 0)), est_sad(s, origin, best - vec2<i32>(0, 1)));
- let r = vec2<f32>(est_sad(s, origin, best + vec2<i32>(1, 0)), est_sad(s, origin, best + vec2<i32>(0, 1)));
+ let diff_best = best - centre;
+ var lx = -1.0;
+ var ly = -1.0;
+ var rx = -1.0;
+ var ry = -1.0;
+ if (all(diff_best == vec2<i32>(0))) {
+  lx = card.x; rx = card.y; ly = card.z; ry = card.w;
+ } else if (diff_best.x == 1 && diff_best.y == 0) {
+  lx = centre_sad;
+ } else if (diff_best.x == -1 && diff_best.y == 0) {
+  rx = centre_sad;
+ } else if (diff_best.x == 0 && diff_best.y == 1) {
+  ly = centre_sad;
+ } else if (diff_best.x == 0 && diff_best.y == -1) {
+  ry = centre_sad;
+ }
+ if (lx < 0.0) { lx = es_sad(s, lid.xy, origin, best - vec2<i32>(1, 0), cam_i, size, off, 1e30); }
+ if (ly < 0.0) { ly = es_sad(s, lid.xy, origin, best - vec2<i32>(0, 1), cam_i, size, off, 1e30); }
+ if (rx < 0.0) { rx = es_sad(s, lid.xy, origin, best + vec2<i32>(1, 0), cam_i, size, off, 1e30); }
+ if (ry < 0.0) { ry = es_sad(s, lid.xy, origin, best + vec2<i32>(0, 1), cam_i, size, off, 1e30); }
+ let l = vec2<f32>(lx, ly);
+ let r = vec2<f32>(rx, ry);
  let curve = l - 2.0 * c0 + r;
  // A neighbour off the picture (1e9) has no cost to fit: that axis stays whole.
- let off = max(l, r) >= vec2<f32>(1e8);
- let fit = select(clamp(0.5 * (l - r) / max(curve, vec2<f32>(1e-4)), vec2<f32>(-0.5), vec2<f32>(0.5)), vec2<f32>(0.0), off);
- let flat = curve < vec2<f32>(EST_FLAT) & !off;
+ let off_pic = max(l, r) >= vec2<f32>(1e8);
+ let fit = select(clamp(0.5 * (l - r) / max(curve, vec2<f32>(1e-4)), vec2<f32>(-0.5), vec2<f32>(0.5)), vec2<f32>(0.0), off_pic);
+ let flat = curve < vec2<f32>(EST_FLAT) & !off_pic;
  let near_camera = abs(camera - f) <= vec2<f32>(2.0);
  let near_parent = abs(pred - f) <= vec2<f32>(1.0);
  let fallback = select(f + fit, select(pred, camera, near_camera), near_camera | near_parent);
  f = select(f + fit, fallback, flat);
  let at = u32(pc.nb[1].z) + id.y * grid.x + id.x;
- out[at] = est_pack(vec2<i32>(round(f * 32.0)));
+ atomicStore(&out[at], est_pack(vec2<i32>(round(f * 32.0))));
+}
+
+var<workgroup> l0_tile_s: array<u32, 612>;
+var<workgroup> l0_tile_t: array<u32, 960>;
+var<workgroup> l0_parents: array<vec2<f32>, 60>;
+
+fn l0_tex_u8(img: u32, q: vec2<i32>, size: vec2<i32>) -> u32 {
+ let c = clamp(q, vec2<i32>(0), size - 1);
+ var v: f32;
+ if (img == 0u) { v = textureLoad(n1_y, c, 0).x; } else { v = textureLoad(n2_y, c, 0).x; }
+ return u32(round(v * 255.0));
+}
+
+fn u8x4_sad(a: u32, b: u32) -> i32 {
+ return abs(i32(a & 255u) - i32(b & 255u))
+  + abs(i32((a >> 8u) & 255u) - i32((b >> 8u) & 255u))
+  + abs(i32((a >> 16u) & 255u) - i32((b >> 16u) & 255u))
+  + abs(i32(a >> 24u) - i32(b >> 24u));
+}
+
+fn l0_sad(s: u32, lxy: vec2<u32>, origin: vec2<i32>, v: vec2<i32>, cam_i: vec2<i32>, size: vec2<i32>, budget: f32) -> f32 {
+ let d_cam = v - cam_i;
+ let in_t = all(abs(d_cam) <= vec2<i32>(6));
+ if (in_t && all(origin >= vec2<i32>(2)) && all(origin + 6 <= size)
+  && all(origin + v >= vec2<i32>(2)) && all(origin + v + 6 <= size)) {
+  let max_sum_i = select(1000000, i32(ceil(budget * 255.0 + 0.03)), budget < 1e20);
+  let tx = i32(lxy.x) * 4 + d_cam.x + 6;
+  let twx = u32(tx) >> 2u;
+  let rem = u32(tx) & 3u;
+  let ty0 = u32(i32(lxy.y) * 4 + d_cam.y + 6);
+  let sy0 = lxy.y * 4u;
+  var sum_i = 0;
+  if (rem == 0u) {
+   var sr = sy0 * 17u + lxy.x;
+   var tr = ty0 * 20u + twx;
+   for (var j = 0u; j < 4u; j++) {
+    sum_i += u8x4_sad(l0_tile_s[sr], l0_tile_t[tr])
+           + u8x4_sad(l0_tile_s[sr + 1u], l0_tile_t[tr + 1u])
+           + u8x4_sad(l0_tile_s[sr + 17u], l0_tile_t[tr + 20u])
+           + u8x4_sad(l0_tile_s[sr + 18u], l0_tile_t[tr + 21u]);
+    if (sum_i > max_sum_i) { return -1.0; }
+    sr += 34u;
+    tr += 40u;
+   }
+  } else {
+   let sh = rem * 8u;
+   let inv = 32u - sh;
+   var sr = sy0 * 17u + lxy.x;
+   var tr = ty0 * 20u + twx;
+   for (var j = 0u; j < 4u; j++) {
+    let w0 = l0_tile_t[tr];
+    let w1 = l0_tile_t[tr + 1u];
+    let w2 = l0_tile_t[tr + 2u];
+    let t0 = (w0 >> sh) | (w1 << inv);
+    let t1 = (w1 >> sh) | (w2 << inv);
+    let u0 = l0_tile_t[tr + 20u];
+    let u1 = l0_tile_t[tr + 21u];
+    let u2 = l0_tile_t[tr + 22u];
+    let q0 = (u0 >> sh) | (u1 << inv);
+    let q1 = (u1 >> sh) | (u2 << inv);
+    sum_i += u8x4_sad(l0_tile_s[sr], t0) + u8x4_sad(l0_tile_s[sr + 1u], t1)
+           + u8x4_sad(l0_tile_s[sr + 17u], q0) + u8x4_sad(l0_tile_s[sr + 18u], q1);
+    if (sum_i > max_sum_i) { return -1.0; }
+    sr += 34u;
+    tr += 40u;
+   }
+  }
+  return f32(sum_i) / 255.0;
+ }
+ let lo = max(vec2<i32>(-2), max(-origin, -(origin + v)));
+ let hi = min(vec2<i32>(6), min(size - origin, size - (origin + v)));
+ let dims = max(hi - lo, vec2<i32>(0));
+ let count = dims.x * dims.y;
+ if (count < 16) { return 1e9; }
+ let max_sum_i = select(1000000, i32(ceil(budget * (f32(count) * 255.0 / 64.0) + 0.03)), budget < 1e20);
+ let s_base = vec2<i32>(lxy) * 4 + 2;
+ var sum_i = 0;
+ if (in_t) {
+  let t_base = s_base + d_cam + 6;
+  for (var j = lo.y; j < hi.y; j++) {
+   let sr = u32(s_base.y + j) * 17u;
+   let tr = u32(t_base.y + j) * 20u;
+   for (var i = lo.x; i < hi.x; i++) {
+    let sx = u32(s_base.x + i);
+    let tx = u32(t_base.x + i);
+    let sw = l0_tile_s[sr + (sx >> 2u)];
+    let tw = l0_tile_t[tr + (tx >> 2u)];
+    let sv = i32((sw >> ((sx & 3u) * 8u)) & 255u);
+    let tv = i32((tw >> ((tx & 3u) * 8u)) & 255u);
+    sum_i += abs(sv - tv);
+   }
+   if (sum_i > max_sum_i) { return -1.0; }
+  }
+ } else {
+  for (var j = lo.y; j < hi.y; j++) {
+   let sr = u32(s_base.y + j) * 17u;
+   for (var i = lo.x; i < hi.x; i++) {
+    let sx = u32(s_base.x + i);
+    let sw = l0_tile_s[sr + (sx >> 2u)];
+    let sv = i32((sw >> ((sx & 3u) * 8u)) & 255u);
+    let p = origin + vec2<i32>(i, j) + v;
+    let tv = i32(l0_tex_u8(1u - s, p, size));
+    sum_i += abs(sv - tv);
+   }
+   if (sum_i > max_sum_i) { return -1.0; }
+  }
+ }
+ return f32(sum_i) * 64.0 / (255.0 * f32(count));
+}
+
+@compute @workgroup_size(16, 8)
+fn est_search_l0(
+ @builtin(global_invocation_id) id: vec3<u32>,
+ @builtin(local_invocation_id) lid: vec3<u32>,
+ @builtin(workgroup_id) wg: vec3<u32>,
+ @builtin(local_invocation_index) li: u32,
+) {
+ let grid = vec2<u32>(u32(pc.nb[2].x), u32(pc.nb[2].y));
+ let s = pc.local;
+ let size = vec2<i32>(i32(pc.nb[0].x), i32(pc.nb[0].y));
+ let camera = vec2<f32>(est_unpack(atomicLoad(&out[u32(pc.nb[3].y)]))) / 32.0;
+ let cam_i = vec2<i32>(round(camera));
+ let s_origin = vec2<i32>(wg.xy * vec2<u32>(16u, 8u)) * 4 - 2;
+ let t_origin = s_origin + cam_i - 6;
+ for (var idx = li; idx < 612u; idx += 128u) {
+  let wx = idx % 17u;
+  let ty = idx / 17u;
+  let px0 = s_origin.x + i32(wx * 4u);
+  let py = s_origin.y + i32(ty);
+  var w = 0u;
+  for (var k = 0u; k < 4u; k++) {
+   w |= l0_tex_u8(s, vec2<i32>(px0 + i32(k), py), size) << (k * 8u);
+  }
+  l0_tile_s[idx] = w;
+ }
+ for (var idx = li; idx < 960u; idx += 128u) {
+  let wx = idx % 20u;
+  let ty = idx / 20u;
+  let px0 = t_origin.x + i32(wx * 4u);
+  let py = t_origin.y + i32(ty);
+  var w = 0u;
+  for (var k = 0u; k < 4u; k++) {
+   w |= l0_tex_u8(1u - s, vec2<i32>(px0 + i32(k), py), size) << (k * 8u);
+  }
+  l0_tile_t[idx] = w;
+ }
+ let pgrid = vec2<i32>(i32(pc.nb[2].z), i32(pc.nb[2].w));
+ let poff = u32(pc.nb[1].y);
+ if (li < 60u) {
+  let pc_xy = vec2<i32>(i32(wg.x * 8u) + i32(li % 10u) - 1, i32(wg.y * 4u) + i32(li / 10u) - 1);
+  l0_parents[li] = est_parent(pc_xy, pgrid, poff);
+ }
+ workgroupBarrier();
+ if (id.x >= grid.x || id.y >= grid.y) { return; }
+ let origin = vec2<i32>(id.xy) * 4;
+ if (!est_lands(origin, cam_i)) {
+  let zero_sad = l0_sad(s, lid.xy, origin, vec2<i32>(0), cam_i, size, 1e30);
+  let still = zero_sad < EST_STILL;
+  let v = select(camera, vec2<f32>(0.0), still);
+  let vv = vec2<i32>(round(v * 32.0));
+  if (s == 0u) { textureStore(target_flow0, vec2<i32>(id.xy), vec4<i32>(vv, 0, 0)); }
+  else { textureStore(target_flow1, vec2<i32>(id.xy), vec4<i32>(vv, 0, 0)); }
+  return;
+ }
+ let p_lx = lid.x / 2u + 1u;
+ let p_ly = lid.y / 2u + 1u;
+ let pred = l0_parents[p_ly * 10u + p_lx];
+ var best = vec2<i32>(round(pred));
+ var best_sad = l0_sad(s, lid.xy, origin, best, cam_i, size, 1e30);
+ var lowest = best_sad + est_pen(best, pred, camera);
+ let origin_c = best;
+ var seen_lo = 1u << 27u;
+ var seen_hi = 0u;
+ var card = vec4<f32>(-1.0);
+ var centre = best;
+ var centre_sad = best_sad;
+ if (!(lowest == 0.0 && all(best == cam_i))) {
+  for (var y = -1; y <= 1; y++) {
+   for (var x = -1; x <= 1; x++) {
+    if (x == 0 && y == 0) { continue; }
+    let c = vec2<i32>(round(l0_parents[u32(i32(p_ly) + y) * 10u + u32(i32(p_lx) + x)]));
+    let sd = c - origin_c + 3;
+    var dup = false;
+    if (all(sd >= vec2<i32>(0)) && all(sd < vec2<i32>(8))) {
+     let bit = u32(sd.y * 8 + sd.x);
+     if (bit < 32u) {
+      let m = 1u << bit;
+      dup = (seen_lo & m) != 0u;
+      seen_lo |= m;
+     } else {
+      let m = 1u << (bit - 32u);
+      dup = (seen_hi & m) != 0u;
+      seen_hi |= m;
+     }
+    }
+    if (dup) { continue; }
+    let pen = est_pen(c, pred, camera);
+    if (pen < lowest) {
+     let sad = l0_sad(s, lid.xy, origin, c, cam_i, size, lowest - pen);
+     if (sad >= 0.0) {
+      let cost = sad + pen;
+      if (cost < lowest) { lowest = cost; best = c; best_sad = sad; }
+     }
+    }
+   }
+  }
+  {
+   let c = vec2<i32>(0);
+   let sd = c - origin_c + 3;
+   var dup = false;
+   if (all(sd >= vec2<i32>(0)) && all(sd < vec2<i32>(8))) {
+    let bit = u32(sd.y * 8 + sd.x);
+    if (bit < 32u) {
+     let m = 1u << bit;
+     dup = (seen_lo & m) != 0u;
+     seen_lo |= m;
+    } else {
+     let m = 1u << (bit - 32u);
+     dup = (seen_hi & m) != 0u;
+     seen_hi |= m;
+    }
+   }
+   if (!dup) {
+    let pen = est_pen(c, pred, camera);
+    if (pen < lowest) {
+     let sad = l0_sad(s, lid.xy, origin, c, cam_i, size, lowest - pen);
+     if (sad >= 0.0) {
+      let cost = sad + pen;
+      if (cost < lowest) { lowest = cost; best = c; best_sad = sad; }
+     }
+    }
+   }
+  }
+  centre = best;
+  if (any(cam_i != centre)) {
+   let sd = cam_i - origin_c + 3;
+   if (all(sd >= vec2<i32>(0)) && all(sd < vec2<i32>(8))) {
+    let bit = u32(sd.y * 8 + sd.x);
+    if (bit < 32u) { seen_lo |= 1u << bit; } else { seen_hi |= 1u << (bit - 32u); }
+   }
+   let cam_pen = est_pen(cam_i, pred, camera);
+   if (cam_pen <= lowest) {
+    let cam_sad = l0_sad(s, lid.xy, origin, cam_i, cam_i, size, lowest - cam_pen);
+    if (cam_sad >= 0.0) {
+     let cam_cost = cam_sad + cam_pen;
+     if (cam_cost <= lowest) { lowest = cam_cost; best = cam_i; best_sad = cam_sad; }
+    }
+   }
+  }
+  centre_sad = select(-1.0, best_sad, all(best == centre));
+  for (var y = -1; y <= 1; y++) {
+   for (var x = -1; x <= 1; x++) {
+    if (x == 0 && y == 0) { continue; }
+    let c = centre + vec2<i32>(x, y);
+    if (all(c == cam_i)) { continue; }
+    let sd = c - origin_c + 3;
+    if (all(sd >= vec2<i32>(0)) && all(sd < vec2<i32>(8))) {
+     let bit = u32(sd.y * 8 + sd.x);
+     let seen = select((seen_hi & (1u << (bit - 32u))) != 0u, (seen_lo & (1u << bit)) != 0u, bit < 32u);
+     if (seen) { continue; }
+    }
+    let pen = est_pen(c, pred, camera);
+    if (pen < lowest) {
+     let sad = l0_sad(s, lid.xy, origin, c, cam_i, size, lowest - pen);
+     if (sad >= 0.0) {
+      if (y == 0 && x == -1) { card.x = sad; }
+      else if (y == 0 && x == 1) { card.y = sad; }
+      else if (x == 0 && y == -1) { card.z = sad; }
+      else if (x == 0 && y == 1) { card.w = sad; }
+      let cost = sad + pen;
+      if (cost < lowest) { lowest = cost; best = c; best_sad = sad; }
+     }
+    }
+   }
+  }
+  for (var y = -2; y <= 2; y++) {
+   for (var x = -2; x <= 2; x++) {
+    if (abs(x) <= 1 && abs(y) <= 1) { continue; }
+    let c = centre + vec2<i32>(x, y);
+    if (all(c == cam_i)) { continue; }
+    let sd = c - origin_c + 3;
+    if (all(sd >= vec2<i32>(0)) && all(sd < vec2<i32>(8))) {
+     let bit = u32(sd.y * 8 + sd.x);
+     let seen = select((seen_hi & (1u << (bit - 32u))) != 0u, (seen_lo & (1u << bit)) != 0u, bit < 32u);
+     if (seen) { continue; }
+    }
+    let pen = est_pen(c, pred, camera);
+    if (pen < lowest) {
+     let sad = l0_sad(s, lid.xy, origin, c, cam_i, size, lowest - pen);
+     if (sad >= 0.0) {
+      let cost = sad + pen;
+      if (cost < lowest) { lowest = cost; best = c; best_sad = sad; }
+     }
+    }
+   }
+  }
+ }
+ let c0 = best_sad;
+ var f = vec2<f32>(best);
+ let diff_best = best - centre;
+ var lx = -1.0;
+ var ly = -1.0;
+ var rx = -1.0;
+ var ry = -1.0;
+ if (all(diff_best == vec2<i32>(0))) {
+  lx = card.x; rx = card.y; ly = card.z; ry = card.w;
+ } else if (diff_best.x == 1 && diff_best.y == 0) {
+  lx = centre_sad;
+ } else if (diff_best.x == -1 && diff_best.y == 0) {
+  rx = centre_sad;
+ } else if (diff_best.x == 0 && diff_best.y == 1) {
+  ly = centre_sad;
+ } else if (diff_best.x == 0 && diff_best.y == -1) {
+  ry = centre_sad;
+ }
+ if (lx < 0.0) { lx = l0_sad(s, lid.xy, origin, best - vec2<i32>(1, 0), cam_i, size, 1e30); }
+ if (ly < 0.0) { ly = l0_sad(s, lid.xy, origin, best - vec2<i32>(0, 1), cam_i, size, 1e30); }
+ if (rx < 0.0) { rx = l0_sad(s, lid.xy, origin, best + vec2<i32>(1, 0), cam_i, size, 1e30); }
+ if (ry < 0.0) { ry = l0_sad(s, lid.xy, origin, best + vec2<i32>(0, 1), cam_i, size, 1e30); }
+ let l = vec2<f32>(lx, ly);
+ let r = vec2<f32>(rx, ry);
+ let curve = l - 2.0 * c0 + r;
+ let off_pic = max(l, r) >= vec2<f32>(1e8);
+ let fit = select(clamp(0.5 * (l - r) / max(curve, vec2<f32>(1e-4)), vec2<f32>(-0.5), vec2<f32>(0.5)), vec2<f32>(0.0), off_pic);
+ let flat = curve < vec2<f32>(EST_FLAT) & !off_pic;
+ let near_camera = abs(camera - f) <= vec2<f32>(2.0);
+ let near_parent = abs(pred - f) <= vec2<f32>(1.0);
+ let fallback = select(f + fit, select(pred, camera, near_camera), near_camera | near_parent);
+ f = select(f + fit, fallback, flat);
+ let vv = vec2<i32>(round(f * 32.0));
+ if (s == 0u) { textureStore(target_flow0, vec2<i32>(id.xy), vec4<i32>(vv, 0, 0)); }
+ else { textureStore(target_flow1, vec2<i32>(id.xy), vec4<i32>(vv, 0, 0)); }
 }
 // Below this curvature (SAD of the 8x8 window, luma 0..1) an axis carries no position.
 const EST_FLAT: f32 = 0.5;
 fn est_parent(q: vec2<i32>, pgrid: vec2<i32>, poff: u32) -> vec2<f32> {
  let c = clamp(q, vec2<i32>(0), pgrid - 1);
- return vec2<f32>(est_unpack(out[poff + u32(c.y) * u32(pgrid.x) + u32(c.x)])) / 16.0;
+ return vec2<f32>(est_unpack(atomicLoad(&out[poff + u32(c.y) * u32(pgrid.x) + u32(c.x)]))) / 16.0;
 }
 
-// The camera by the whole picture, as a viewer judges it: the mean difference of the central half
-// against the other picture moved by each candidate, the candidates a square of side 2r+1 around
-// the current camera (nb[0] level w, h; nb[1].x the level's pyramid offset, .y the camera word,
-// .z where the means go; nb[2].x r, .y the sampling step, .z 1 around no motion; count, the
-// level). One workgroup per candidate. Grain cancels over the half picture where it decides an
-// 8x8 block.
-var<workgroup> global_sums: array<f32, 256>;
+@compute @workgroup_size(8, 8)
+fn est_upsample_l2(@builtin(global_invocation_id) id: vec3<u32>) {
+ let grid0 = vec2<u32>(u32(pc.nb[2].x), u32(pc.nb[2].y));
+ if (id.x >= grid0.x || id.y >= grid0.y) { return; }
+ let grid2 = vec2<u32>(u32(pc.nb[2].z), u32(pc.nb[2].w));
+ let q = clamp(id.xy / 4u, vec2<u32>(0u), grid2 - 1u);
+ let q_idx = q.y * grid2.x + q.x;
+ let v2_f = est_unpack(atomicLoad(&out[u32(pc.nb[1].y) + q_idx]));
+ let v0_f = clamp(v2_f * 4, vec2<i32>(-32767), vec2<i32>(32767));
+ textureStore(target_flow0, vec2<i32>(id.xy), vec4<i32>(v0_f, 0, 0));
+ let v2_b = est_unpack(atomicLoad(&out[u32(pc.nb[1].z) + q_idx]));
+ let v0_b = clamp(v2_b * 4, vec2<i32>(-32767), vec2<i32>(32767));
+ textureStore(target_flow1, vec2<i32>(id.xy), vec4<i32>(v0_b, 0, 0));
+}
+
+// The camera by the whole picture, as a viewer judges it: spatial 16x16 tiles × 16-candidate chunks
+// accumulate into fixed-point u32 sums in `out[sums..]`.
+var<workgroup> global_tile_b: array<f32, 1296>;
+var<workgroup> global_sums4: array<vec4<f32>, 32>;
 fn est_centre(level: u32) -> vec2<i32> {
  if (pc.nb[2].z > 0.5) { return vec2<i32>(0); } // the first search starts from no motion
- return vec2<i32>(round(vec2<f32>(est_unpack(out[u32(pc.nb[1].y)])) / 32.0 / f32(1u << level)));
+ return vec2<i32>(round(vec2<f32>(est_unpack(atomicLoad(&out[u32(pc.nb[1].y)]))) / 32.0 / f32(1u << level)));
 }
 // On the finest level a difference counts up to this (luma 0..1, ~38/255): what does not follow
 // the camera (a title fixed on screen, a character walking) weighs the same at every candidate
@@ -1209,86 +3809,176 @@ fn est_centre(level: u32) -> vec2<i32> {
 // smoothed flat.
 const EST_CLIP: f32 = 0.15;
 @compute @workgroup_size(256)
-fn est_global(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+fn est_global(
+ @builtin(workgroup_id) wg: vec3<u32>,
+ @builtin(local_invocation_index) li: u32,
+ @builtin(subgroup_invocation_id) sg_li: u32,
+ @builtin(subgroup_size) sg_size: u32,
+) {
  let r = i32(pc.nb[2].x);
  let side = 2 * r + 1;
- // The group after the square measures no motion, for `est_pick`'s still test.
- let still = i32(wg.x) == side * side;
- let v = select(est_centre(pc.count) + vec2<i32>(i32(wg.x) % side - r, i32(wg.x) / side - r), vec2<i32>(0), still);
+ let has_still = pc.nb[2].z > 0.5;
+ let num_cands = u32(side * side) + select(0u, 1u, has_still);
  let size = vec2<i32>(i32(pc.nb[0].x), i32(pc.nb[0].y));
  let off = u32(pc.nb[1].x);
  let step = i32(pc.nb[2].y);
  let lo = size / 4;
  let cols = max(size.x / 2 / step, 1);
- let n = u32(cols * max(size.y / 2 / step, 1));
+ let rows = max(size.y / 2 / step, 1);
  let clip = select(1.0, EST_CLIP, pc.count == 0u);
- var sum = 0.0;
- for (var i = li; i < n; i += 256u) {
-  let p = lo + vec2<i32>(i32(i) % cols, i32(i) / cols) * step;
-  sum += min(abs(est_at(0u, pc.count, p, size, off) - est_at(1u, pc.count, p + v, size, off)), clip);
+ let centre = est_centre(pc.count);
+
+ let lx = li % 16u;
+ let ly = li / 16u;
+ let gx = i32(wg.x * 16u + lx);
+ let gy = i32(wg.y * 16u + ly);
+ let in_bounds = gx < cols && gy < rows;
+ let p = lo + vec2<i32>(gx, gy) * step;
+ let a_val = select(0.0, est_at(0u, pc.count, p, size, off), in_bounds);
+
+ let b_origin = lo + vec2<i32>(i32(wg.x) * 16, i32(wg.y) * 16) * step + centre - r;
+ let bw = 15 * step + 2 * r + 1;
+ let b_total = u32(bw * bw);
+ for (var idx = li; idx < b_total; idx += 256u) {
+  let bx = i32(idx) % bw;
+  let by = i32(idx) / bw;
+  global_tile_b[idx] = est_at(1u, pc.count, b_origin + vec2<i32>(bx, by), size, off);
  }
- global_sums[li] = sum;
  workgroupBarrier();
- for (var k = 128u; k > 0u; k >>= 1u) {
-  if (li < k) { global_sums[li] += global_sums[li + k]; }
+
+ let cands_per_wg = max(u32(pc.nb[2].w), 16u);
+ let wg_base = wg.z * cands_per_wg;
+ let wg_end = min(wg_base + cands_per_wg, num_cands);
+ let still_cand = u32(side * side);
+ for (var base_c = wg_base; base_c < wg_end; base_c += 4u) {
+  var v0 = 0.0;
+  var v1 = 0.0;
+  var v2 = 0.0;
+  var v3 = 0.0;
+  if (in_bounds) {
+   if (base_c < wg_end) {
+    let is_still = base_c == still_cand;
+    let ox = select(i32(base_c) % side - r, 0, is_still);
+    let oy = select(i32(base_c) / side - r, 0, is_still);
+    let b_val = global_tile_b[(i32(ly) * step + oy + r) * bw + (i32(lx) * step + ox + r)];
+    v0 = min(abs(a_val - b_val), clip);
+   }
+   let c1 = base_c + 1u;
+   if (c1 < wg_end) {
+    let is_still = c1 == still_cand;
+    let ox = select(i32(c1) % side - r, 0, is_still);
+    let oy = select(i32(c1) / side - r, 0, is_still);
+    let b_val = global_tile_b[(i32(ly) * step + oy + r) * bw + (i32(lx) * step + ox + r)];
+    v1 = min(abs(a_val - b_val), clip);
+   }
+   let c2 = base_c + 2u;
+   if (c2 < wg_end) {
+    let is_still = c2 == still_cand;
+    let ox = select(i32(c2) % side - r, 0, is_still);
+    let oy = select(i32(c2) / side - r, 0, is_still);
+    let b_val = global_tile_b[(i32(ly) * step + oy + r) * bw + (i32(lx) * step + ox + r)];
+    v2 = min(abs(a_val - b_val), clip);
+   }
+   let c3 = base_c + 3u;
+   if (c3 < wg_end) {
+    let is_still = c3 == still_cand;
+    let ox = select(i32(c3) % side - r, 0, is_still);
+    let oy = select(i32(c3) / side - r, 0, is_still);
+    let b_val = global_tile_b[(i32(ly) * step + oy + r) * bw + (i32(lx) * step + ox + r)];
+    v3 = min(abs(a_val - b_val), clip);
+   }
+  }
+  let wsum = subgroupAdd(vec4<f32>(v0, v1, v2, v3));
+  if (sg_li == 0u) { global_sums4[li / sg_size] = wsum; }
+  workgroupBarrier();
+  if (li < 4u) {
+   let cand = base_c + li;
+   if (cand < wg_end) {
+    let num_sg = (256u + sg_size - 1u) / sg_size;
+    var sum = 0.0;
+    for (var k = 0u; k < num_sg; k++) { sum += global_sums4[k][li]; }
+    let q = u32(round(sum * 4096.0));
+    if (q > 0u) { atomicAdd(&out[u32(pc.nb[1].z) + cand], q); }
+   }
+  }
   workgroupBarrier();
  }
- if (li == 0u) { out[u32(pc.nb[1].z) + wg.x] = bitcast<u32>(global_sums[0] / f32(n)); }
 }
 // The lowest of `est_global`'s means, placed to a fraction by a parabola on each axis, becomes the
-// camera (same push constants); the backward camera, the word after, is its opposite. One
-// invocation.
-@compute @workgroup_size(1)
-fn est_pick() {
+// camera (same push constants); the backward camera, the word after, is its opposite.
+var<workgroup> ep_val: array<u32, 64>;
+var<workgroup> ep_idx: array<u32, 64>;
+@compute @workgroup_size(64)
+fn est_pick(@builtin(local_invocation_index) li: u32) {
  let r = i32(pc.nb[2].x);
  let side = 2 * r + 1;
+ let total = u32(side * side);
  let sums = u32(pc.nb[1].z);
- var best = vec2<i32>(0);
- var lowest = bitcast<f32>(out[sums]);
- for (var i = 1; i < side * side; i++) {
-  let m = bitcast<f32>(out[sums + u32(i)]);
-  if (m < lowest) { lowest = m; best = vec2<i32>(i % side, i / side); }
+ let size = vec2<i32>(i32(pc.nb[0].x), i32(pc.nb[0].y));
+ let step = i32(pc.nb[2].y);
+ let n = f32(max(size.x / 2 / step, 1) * max(size.y / 2 / step, 1));
+ var my_val = 0xffffffffu;
+ var my_idx = 0u;
+ for (var i = li; i < total; i += 64u) {
+  let v = atomicLoad(&out[sums + i]);
+  if (v < my_val) { my_val = v; my_idx = i; }
  }
+ ep_val[li] = my_val;
+ ep_idx[li] = my_idx;
+ workgroupBarrier();
+ for (var stride = 32u; stride > 0u; stride >>= 1u) {
+  if (li < stride) {
+   let ov = ep_val[li + stride];
+   let oi = ep_idx[li + stride];
+   if (ov < ep_val[li] || (ov == ep_val[li] && oi < ep_idx[li])) {
+    ep_val[li] = ov;
+    ep_idx[li] = oi;
+   }
+  }
+  workgroupBarrier();
+ }
+ if (li != 0u) { return; }
+ let best_i = i32(ep_idx[0]);
+ let best = vec2<i32>(best_i % side, best_i / side);
+ let lowest = f32(ep_val[0]) / (4096.0 * n);
  var f = vec2<f32>(best - r);
  if (best.x > 0 && best.x < side - 1) {
-  f.x += est_fit(est_mean(sums, side, best - vec2<i32>(1, 0)), lowest, est_mean(sums, side, best + vec2<i32>(1, 0)));
+  f.x += est_fit(est_mean(sums, side, best - vec2<i32>(1, 0), n), lowest, est_mean(sums, side, best + vec2<i32>(1, 0), n));
  }
  if (best.y > 0 && best.y < side - 1) {
-  f.y += est_fit(est_mean(sums, side, best - vec2<i32>(0, 1)), lowest, est_mean(sums, side, best + vec2<i32>(0, 1)));
+  f.y += est_fit(est_mean(sums, side, best - vec2<i32>(0, 1), n), lowest, est_mean(sums, side, best + vec2<i32>(0, 1), n));
  }
  var camera = (vec2<f32>(est_centre(pc.count)) + f) * f32(1u << pc.count);
  // Drawings animated over a still camera leave a shallow best match elsewhere: on the first,
  // coarsest search (grain smoothed away there, so a real pan wins by far) a camera off standing
  // still must beat it by a clear margin.
  let moved = any(est_centre(pc.count) + best - r != vec2<i32>(0));
- if (pc.nb[2].z > 0.5 && moved && lowest > EST_STILL_GAIN * est_mean(sums, side, vec2<i32>(0, side))) {
+ if (pc.nb[2].z > 0.5 && moved && lowest > EST_STILL_GAIN * est_mean(sums, side, vec2<i32>(0, side), n)) {
   camera = vec2<f32>(0.0);
  }
  let word = vec2<i32>(round(camera * 32.0));
- out[u32(pc.nb[1].y)] = est_pack(word);
- out[u32(pc.nb[1].y) + 1u] = est_pack(-word);
+ atomicStore(&out[u32(pc.nb[1].y)], est_pack(word));
+ atomicStore(&out[u32(pc.nb[1].y) + 1u], est_pack(-word));
 }
 const EST_STILL_GAIN: f32 = 0.9;
-// After the camera search: drawings animated over a still camera can leave the whole picture a
-// shallow best match elsewhere (a still shot read as a 5 px pan, the whole picture swaying in the
-// light mode). Blocks vote, every third one each way at full size (nb[0] the level size, nb[1].x 0,
-// .y the camera word; nb[2].xy the block grid): those that clearly match better standing still
-// than moved by the camera, against those the other way round. Two to one for standing still
-// and there is no camera. One workgroup.
+// After the camera search: 64 parallel workgroups vote on standing still vs camera-moved.
 var<workgroup> settle_votes: array<atomic<u32>, 2>;
 @compute @workgroup_size(256)
-fn est_settle(@builtin(local_invocation_index) li: u32) {
+fn est_settle(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+ let at = u32(pc.nb[1].y);
+ let camera = vec2<i32>(round(vec2<f32>(est_unpack(atomicLoad(&out[at]))) / 32.0));
+ if (all(camera == vec2<i32>(0))) { return; }
  if (li < 2u) { atomicStore(&settle_votes[li], 0u); }
  workgroupBarrier();
- let at = u32(pc.nb[1].y);
- let camera = vec2<i32>(round(vec2<f32>(est_unpack(out[at])) / 32.0));
  let grid = vec2<u32>(u32(pc.nb[2].x) + 2u, u32(pc.nb[2].y) + 2u) / 3u;
  var follow = 0u;
  var still = 0u;
- for (var i = li; i < grid.x * grid.y; i += 256u) {
+ let total = grid.x * grid.y;
+ for (var i = wg.x * 256u + li; i < total; i += 64u * 256u) {
   let origin = vec2<i32>(vec2<u32>(i % grid.x, i / grid.x) * 12u);
-  let moved = est_sad(0u, origin, camera);
-  let stays = est_sad(0u, origin, vec2<i32>(0));
+  let pair_sad = est_sad_pair(origin, camera);
+  let moved = pair_sad.x;
+  let stays = pair_sad.y;
   let clear = max(min(moved, stays), EST_FLAT);
   // A block the camera moves off the picture has no say.
   let counts = max(moved, stays) < 1e8;
@@ -1298,12 +3988,30 @@ fn est_settle(@builtin(local_invocation_index) li: u32) {
  atomicAdd(&settle_votes[0], follow);
  atomicAdd(&settle_votes[1], still);
  workgroupBarrier();
- if (li == 0u && any(camera != vec2<i32>(0)) && atomicLoad(&settle_votes[1]) > 2u * atomicLoad(&settle_votes[0])) {
-  out[at] = 0u;
-  out[at + 1u] = 0u;
+ if (li == 0u) {
+  let sums = u32(pc.nb[1].z);
+  let f_wg = atomicLoad(&settle_votes[0]);
+  let s_wg = atomicLoad(&settle_votes[1]);
+  if (f_wg > 0u) { atomicAdd(&out[sums], f_wg); }
+  if (s_wg > 0u) { atomicAdd(&out[sums + 1u], s_wg); }
  }
 }
-fn est_mean(sums: u32, side: i32, q: vec2<i32>) -> f32 { return bitcast<f32>(out[sums + u32(q.y * side + q.x)]); }
+@compute @workgroup_size(1)
+fn est_settle_finish() {
+ let at = u32(pc.nb[1].y);
+ let camera = vec2<i32>(round(vec2<f32>(est_unpack(atomicLoad(&out[at]))) / 32.0));
+ if (all(camera == vec2<i32>(0))) { return; }
+ let sums = u32(pc.nb[1].z);
+ let follow = atomicLoad(&out[sums]);
+ let still = atomicLoad(&out[sums + 1u]);
+ if (still > 2u * follow) {
+  atomicStore(&out[at], 0u);
+  atomicStore(&out[at + 1u], 0u);
+ }
+}
+fn est_mean(sums: u32, side: i32, q: vec2<i32>, n: f32) -> f32 {
+ return f32(atomicLoad(&out[sums + u32(q.y * side + q.x)])) / (4096.0 * n);
+}
 fn est_fit(l: f32, c: f32, r: f32) -> f32 {
  return clamp(0.5 * (l - r) / max(l - 2.0 * c + r, 1e-6), -0.5, 0.5);
 }

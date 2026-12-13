@@ -81,8 +81,8 @@ impl Key {
         bytes.extend(self.device.as_bytes());
         if self.paired {
             // 0xFF never occurs in the UTF-8 device name: no unpaired key ends this way.
-            // Distinguish the per-step minimum from the old median estimates.
-            bytes.extend(b"\xffpaired-min-v1");
+            // Distinguish the per-step minimum (with RIFE band splitting support) from earlier estimates.
+            bytes.extend(b"\xffpaired-min-v2");
         }
         rpv_nn::sha256(&bytes)
     }
@@ -176,32 +176,72 @@ pub fn paired_costs<E>(
     cache: Option<&(Cache, Key)>,
     steps: usize,
     budget_ms: f64,
-    measure: impl FnOnce() -> Result<Vec<f64>, E>,
+    measure: impl FnMut() -> Result<Vec<f64>, E>,
 ) -> Result<PairedCosts, E> {
-    if let Some((c, key)) = cache
-        && let Source::Cached(entry) = source(c.load(key), steps)
-        && costs_fit(&entry, steps)
-    {
-        return Ok(PairedCosts {
-            steps: entry.costs,
-            path: Some(c.path(key)),
-            cached: true,
-        });
-    }
-    let costs = measure()?;
-    let path = cache.and_then(|(cache, key)| {
-        if costs.len() != steps
-            || costs.is_empty()
-            || crate::neural_slices::paired_step_above(&costs, budget_ms).is_some()
-        {
+    paired_costs_banded(cache, steps, budget_ms, |_| Ok(steps), measure)
+}
+
+/// Like [`paired_costs`], supporting `band_counts` + `split` across slow convolution steps of `Rife`.
+pub fn paired_costs_banded<E>(
+    cache: Option<&(Cache, Key)>,
+    steps: usize,
+    budget_ms: f64,
+    mut split: impl FnMut(&[u32]) -> Result<usize, E>,
+    mut measure: impl FnMut() -> Result<Vec<f64>, E>,
+) -> Result<PairedCosts, E> {
+    let store = |counts: &[u32], costs: &[f64]| -> Option<PathBuf> {
+        let (cache, key) = cache?;
+        if costs.is_empty() || crate::neural_slices::paired_step_above(costs, budget_ms).is_some() {
             return None;
         }
         let entry = Entry {
-            counts: vec![1; steps],
-            costs: costs.clone(),
+            counts: counts.to_vec(),
+            costs: costs.to_vec(),
         };
         cache.save(key, &entry).ok().map(|()| cache.path(key))
-    });
+    };
+    if let Some((c, key)) = cache
+        && let Source::Cached(entry) = source(c.load(key), steps)
+    {
+        let post_steps = if entry.counts.iter().any(|&n| n > 1) {
+            split(&entry.counts)?
+        } else {
+            steps
+        };
+        if costs_fit(&entry, post_steps) {
+            return Ok(PairedCosts {
+                steps: entry.costs,
+                path: Some(c.path(key)),
+                cached: true,
+            });
+        }
+        if post_steps != steps {
+            let costs = measure()?;
+            let path = if costs.len() == post_steps {
+                store(&entry.counts, &costs)
+            } else {
+                None
+            };
+            return Ok(PairedCosts {
+                steps: costs,
+                path,
+                cached: false,
+            });
+        }
+    }
+    let mut costs = measure()?;
+    let mut counts = vec![1u32; steps];
+    if costs.len() == steps {
+        let cand = rpv_nn::band_counts(&costs, rpv_nn::BAND_GRAIN_MS, rpv_nn::MAX_BANDS);
+        if cand.iter().any(|&n| n > 1) {
+            let post_steps = split(&cand)?;
+            if post_steps != steps {
+                counts = cand;
+                costs = measure()?;
+            }
+        }
+    }
+    let path = store(&counts, &costs);
     Ok(PairedCosts {
         steps: costs,
         path,
@@ -600,6 +640,57 @@ mod tests {
         // The unpaired key of the same model never sees the paired entry.
         assert!(pair.0.load(&key()).is_none());
         let _ = std::fs::remove_dir_all(dir("rife2x"));
+    }
+
+    #[test]
+    fn paired_costs_banded_splits_and_replays_cached_bands() {
+        let cache = Cache::new(dir("rife2x-banded"));
+        let paired = Key {
+            paired: true,
+            ..key()
+        };
+        let pair = (cache, paired);
+        let measure_calls = std::cell::Cell::new(0usize);
+        let expected_post_steps = std::cell::Cell::new(2usize);
+        let mut applied: Vec<Vec<u32>> = Vec::new();
+        let res = paired_costs_banded(
+            Some(&pair),
+            2,
+            1.5,
+            |counts| {
+                applied.push(counts.to_vec());
+                expected_post_steps.set(counts.iter().sum::<u32>() as usize);
+                Ok::<_, ()>(expected_post_steps.get())
+            },
+            || {
+                measure_calls.set(measure_calls.get() + 1);
+                if measure_calls.get() == 1 {
+                    Ok(vec![0.4, 2.0])
+                } else {
+                    Ok(vec![0.4; expected_post_steps.get()])
+                }
+            },
+        )
+        .unwrap();
+        assert!(!res.cached);
+        assert_eq!(measure_calls.get(), 2);
+        assert_eq!(applied.len(), 1);
+        assert_eq!(res.steps, vec![0.4; expected_post_steps.get()]);
+        let cached = paired_costs_banded(
+            Some(&pair),
+            2,
+            1.5,
+            |counts| {
+                applied.push(counts.to_vec());
+                Ok::<_, ()>(counts.iter().sum::<u32>() as usize)
+            },
+            || -> Result<Vec<f64>, ()> { panic!("must not re-measure on cache hit") },
+        )
+        .unwrap();
+        assert!(cached.cached);
+        assert_eq!(cached.steps, vec![0.4; expected_post_steps.get()]);
+        assert_eq!(applied[0], applied[1]);
+        let _ = std::fs::remove_dir_all(dir("rife2x-banded"));
     }
 
     #[test]

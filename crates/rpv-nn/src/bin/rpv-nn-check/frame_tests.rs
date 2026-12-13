@@ -513,8 +513,10 @@ fn rife_color_matrix_range_and_hold_bounds_4320p_and_8x8() {
         let (out_buf, out_bytes) = r.output();
         let out_raw = download(&*g, g.queue, g.family, out_buf, out_bytes).unwrap();
         let out: Vec<f32> = out_raw
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
             .collect();
         assert!(
             out.iter().all(|v| v.is_finite()),
@@ -630,5 +632,175 @@ fn rife_shared_pipeline_bank_and_pipeline_cache_validation() {
         "driver pipeline cache blob must be populated"
     );
     eprintln!("pipeline cache blob size: {} bytes", data.len());
+    assert_eq!(FINDINGS.load(Ordering::Relaxed), 0, "validation findings");
+}
+
+#[test]
+#[ignore = "needs a Vulkan device and installed rife426.json; run via phase7-offscreen-guard.py"]
+fn rife_fused_frame_in_out_and_pruned_block4_match_unfused_zero_ulp() {
+    use rpv_nn::{NN_BUDGET, Rife, RifeOptions, sha256};
+    FINDINGS.store(0, Ordering::Relaxed);
+    let home = std::env::var_os("HOME").expect("HOME");
+    let manifest = std::path::PathBuf::from(home).join(".local/share/rpv/models/rife426.json");
+    let msha = sha256(&std::fs::read(&manifest).expect("installed rife426.json"));
+    let g = open_gpu().unwrap();
+    let owner: std::sync::Arc<dyn DeviceOwner> = g.clone();
+    let (q, f) = (g.queue, g.family);
+
+    let make_planes = |coded: [u32; 2], ten: bool, seed_flip: bool| -> (Plane, Plane) {
+        let mut pic = picture(coded, ten);
+        if seed_flip {
+            pic.luma.reverse();
+            pic.chroma.reverse();
+        }
+        let shift = if ten { 6 } else { 0 };
+        let sample = |v: u16| -> Vec<u8> {
+            if ten {
+                (v << shift).to_le_bytes().to_vec()
+            } else {
+                vec![v as u8]
+            }
+        };
+        let lb: Vec<u8> = pic.luma.iter().flat_map(|&v| sample(v)).collect();
+        let cb: Vec<u8> = pic
+            .chroma
+            .iter()
+            .flat_map(|c| c.iter().flat_map(|&v| sample(v)))
+            .collect();
+        let (lf, cf) = if ten {
+            (vk::Format::R16_UNORM, vk::Format::R16G16_UNORM)
+        } else {
+            (vk::Format::R8_UNORM, vk::Format::R8G8_UNORM)
+        };
+        (
+            plane(&g, lf, coded, &lb),
+            plane(&g, cf, [coded[0].div_ceil(2), coded[1].div_ceil(2)], &cb),
+        )
+    };
+
+    for (size, coded, crop, ten, expect_fused_out) in [
+        ([1920, 1080], [1920, 1080], [0, 0], false, true),
+        ([1920, 1080], [1920, 1088], [0, 8], true, true),
+        ([854, 480], [854, 480], [0, 0], false, false),
+    ] {
+        let p0 = make_planes(coded, ten, false);
+        let p1 = make_planes(coded, ten, true);
+
+        let mut frame_in = FrameIn::new(owner.clone(), size).unwrap();
+        let mut r_unfused = Rife::new_with_options(
+            owner.clone(),
+            &manifest,
+            &msha,
+            size,
+            Some(frame_in.buffer()),
+            NN_BUDGET,
+            RifeOptions {
+                hold: true,
+                keep_block4_feat: true,
+                fused_frame_in: false,
+                fused_frame_out: false,
+            },
+        )
+        .unwrap();
+        assert!(!r_unfused.fused_frame_in());
+        assert!(!r_unfused.fused_frame_out());
+        let mut frame_out = FrameOut::new(owner.clone(), size, r_unfused.output()).unwrap();
+        let unfused_bytes =
+            r_unfused.allocated_bytes() + frame_in.buffer().1 + frame_out.buffer().1;
+
+        for (i, p) in [&p0, &p1].iter().enumerate() {
+            run(&g, |cb| unsafe {
+                frame_in
+                    .record(
+                        cb,
+                        p.0.view,
+                        p.1.view,
+                        coded,
+                        vk::ImageLayout::GENERAL,
+                        ten,
+                        crop,
+                    )
+                    .unwrap();
+            });
+            let (generation, steps) = r_unfused.push(i == 0);
+            r_unfused.run(q, f, generation, steps).unwrap();
+        }
+        run(&g, |cb| unsafe {
+            frame_out.record(cb, ten).unwrap();
+        });
+        let total = FrameOut::layout(size, ten).1;
+        let expected = download(&*owner, q, f, frame_out.buffer().0, total).unwrap();
+        drop(frame_out);
+        drop(r_unfused);
+        drop(frame_in);
+
+        let mut r_fused = Rife::new_with_options(
+            owner.clone(),
+            &manifest,
+            &msha,
+            size,
+            None,
+            NN_BUDGET,
+            RifeOptions {
+                hold: true,
+                keep_block4_feat: false,
+                fused_frame_in: true,
+                fused_frame_out: true,
+            },
+        )
+        .unwrap();
+        assert!(r_fused.fused_frame_in());
+        assert_eq!(r_fused.fused_frame_out(), expect_fused_out);
+        let mut fallback_out = if r_fused.fused_frame_out() {
+            None
+        } else {
+            Some(FrameOut::new(owner.clone(), size, r_fused.output()).unwrap())
+        };
+        let fused_total_bytes =
+            r_fused.allocated_bytes() + fallback_out.as_ref().map_or(0, |f| f.buffer().1);
+        eprintln!(
+            "rife {size:?} ten={ten}: allocated_bytes fused={fused_total_bytes} unfused={unfused_bytes}"
+        );
+        assert!(
+            fused_total_bytes < unfused_bytes,
+            "expected ScratchPool + fused I/O to reduce VRAM ({fused_total_bytes} vs {unfused_bytes})"
+        );
+
+        for (i, p) in [&p0, &p1].iter().enumerate() {
+            r_fused
+                .set_frame_in(
+                    p.0.view,
+                    p.1.view,
+                    coded,
+                    vk::ImageLayout::GENERAL,
+                    ten,
+                    crop,
+                )
+                .unwrap();
+            let (generation, steps) = r_fused.push(i == 0);
+            r_fused.run(q, f, generation, steps).unwrap();
+        }
+        let got_buf = if let Some(fo) = fallback_out.as_mut() {
+            run(&g, |cb| unsafe { fo.record(cb, ten).unwrap() });
+            fo.buffer().0
+        } else {
+            r_fused.set_output_ten(ten);
+            let (buf, len) = r_fused.output();
+            assert_eq!(len, total);
+            buf
+        };
+        let got = download(&*owner, q, f, got_buf, total).unwrap();
+        let differ = got.iter().zip(&expected).filter(|(a, b)| a != b).count();
+        assert_eq!(
+            differ, 0,
+            "byte difference for {size:?} ten={ten} crop={crop:?}"
+        );
+        drop(fallback_out);
+        drop(r_fused);
+        drop_plane(&g, p0.0);
+        drop_plane(&g, p0.1);
+        drop_plane(&g, p1.0);
+        drop_plane(&g, p1.1);
+    }
     assert_eq!(FINDINGS.load(Ordering::Relaxed), 0, "validation findings");
 }

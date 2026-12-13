@@ -55,7 +55,7 @@ struct Gpu {
     family: u32,
     name: String,
     int8: bool,
-    coop: bool,
+    coop_k_tile: u32,
     coop_subgroup: bool,
     timestamps: bool,
     ms_per_tick: f64,
@@ -84,7 +84,10 @@ unsafe impl DeviceOwner for Gpu {
         self.int8
     }
     fn coop_matrix_int8_16x16x32(&self) -> bool {
-        self.coop
+        self.coop_k_tile == 32
+    }
+    fn coop_matrix_k_tile(&self) -> u32 {
+        self.coop_k_tile
     }
     fn coop_matrix_needs_subgroup_size_control(&self) -> bool {
         self.coop_subgroup
@@ -182,13 +185,13 @@ fn open_gpu() -> Res<Arc<Gpu>> {
             rpv_nn::CoopMatrixSupport::default()
         };
         let mut dev_exts: Vec<*const std::ffi::c_char> = Vec::new();
-        if coop.enabled {
+        if coop.enabled() {
             dev_exts.push(ash::khr::cooperative_matrix::NAME.as_ptr());
         }
         let mut on12 = vk::PhysicalDeviceVulkan12Features::default()
             .shader_int8(int8)
-            .vulkan_memory_model(coop.enabled)
-            .vulkan_memory_model_device_scope(coop.enabled);
+            .vulkan_memory_model(coop.enabled())
+            .vulkan_memory_model_device_scope(coop.enabled());
         let mut on13 = vk::PhysicalDeviceVulkan13Features::default()
             .shader_integer_dot_product(int8)
             .subgroup_size_control(coop.need_subgroup_size_control);
@@ -203,7 +206,7 @@ fn open_gpu() -> Res<Arc<Gpu>> {
         if int8 {
             create = create.push(&mut on12).push(&mut on13);
         }
-        if coop.enabled {
+        if coop.enabled() {
             create = create.push(&mut on_coop);
         }
         let device = instance.create_device(physical, &create, None)?;
@@ -249,7 +252,7 @@ fn open_gpu() -> Res<Arc<Gpu>> {
                 .to_string_lossy()
                 .into_owned(),
             int8,
-            coop: coop.enabled,
+            coop_k_tile: coop.k_tile,
             coop_subgroup: coop.need_subgroup_size_control,
             timestamps: bits > 0,
             ms_per_tick: f64::from(properties.limits.timestamp_period) / 1e6,
@@ -1122,16 +1125,20 @@ fn rife_equal(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
         let pixels = (w * h) as usize;
         let src = source_buffer(gpu, u64::from(w * h) * 16)?;
         let source = (src.1, u64::from(w * h) * 16);
-        // The vectors are the chain with the hold on, whatever the default or the environment says.
+        // The vectors are the chain with the hold and all 208 block4 channels on, whatever the default or env says.
         let new = || {
-            Rife::new_with_hold(
+            rpv_nn::Rife::new_with_options(
                 owner.clone(),
                 &manifest,
                 &msha,
                 [w, h],
-                source,
+                Some(source),
                 NN_BUDGET,
-                true,
+                rpv_nn::RifeOptions {
+                    hold: true,
+                    keep_block4_feat: true,
+                    ..rpv_nn::RifeOptions::default()
+                },
             )
         };
         let push = |r: &mut Rife, input: &str, cut: bool| -> Res<u64> {
@@ -1255,6 +1262,41 @@ fn rife_equal(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
                 pixels,
             );
             row(&mut tsv, cname, "final", m, x, share, Some(pass));
+            drop(r);
+            // Pruned block4 (80 flow+mask channels) must produce bit-identical final_ycc (`max_abs == 0.0`).
+            let mut r_pruned = rpv_nn::Rife::new_with_options(
+                owner.clone(),
+                &manifest,
+                &msha,
+                [w, h],
+                Some(source),
+                NN_BUDGET,
+                rpv_nn::RifeOptions {
+                    hold: true,
+                    keep_block4_feat: false,
+                    ..rpv_nn::RifeOptions::default()
+                },
+            )?;
+            push(&mut r_pruned, "input0_ycc", true)?;
+            push(&mut r_pruned, "input1_ycc", false)?;
+            let got_pruned = read(&r_pruned, "final_ycc", shape, false)?;
+            let (m_p, x_p) = mean_max(&got_pruned, &bytes_f32(&want));
+            let same_as_unpruned = {
+                let mut r_full = new()?;
+                push(&mut r_full, "input0_ycc", true)?;
+                push(&mut r_full, "input1_ycc", false)?;
+                let got_full = read(&r_full, "final_ycc", shape, false)?;
+                mean_max(&got_pruned, &got_full).1 == 0.0
+            };
+            row(
+                &mut tsv,
+                cname,
+                "pruned-block4",
+                m_p,
+                x_p,
+                0.0,
+                Some(same_as_unpruned),
+            );
         }
         if cache == Some(cname) {
             let first = {

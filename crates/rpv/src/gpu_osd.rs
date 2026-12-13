@@ -20,9 +20,11 @@ fn osd_buffer_capacity(current: u64, required: u64) -> Option<u64> {
 }
 pub(super) struct OsdGpu {
     device: ash::Device,
-    buffer: Buffer,
-    mapped: *mut u32,
-    set: vk::DescriptorSet,
+    buffers: [Buffer; FRAMES_IN_FLIGHT],
+    mapped: [*mut u32; FRAMES_IN_FLIGHT],
+    sets: [vk::DescriptorSet; FRAMES_IN_FLIGHT],
+    slot_epoch: [u64; FRAMES_IN_FLIGHT],
+    epoch: u64,
     pool: vk::DescriptorPool,
     descriptor_layout: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
@@ -157,15 +159,17 @@ impl OsdGpu {
     fn new(
         device: &ash::Device,
         cache: vk::PipelineCache,
-        buffer: Buffer,
+        buffers: [Buffer; FRAMES_IN_FLIGHT],
         format: vk::Format,
         quality_enabled: bool,
     ) -> Res<Self> {
         let mut owned = Self {
             device: device.clone(),
-            buffer,
-            mapped: std::ptr::null_mut(),
-            set: vk::DescriptorSet::null(),
+            buffers,
+            mapped: [std::ptr::null_mut(); FRAMES_IN_FLIGHT],
+            sets: [vk::DescriptorSet::null(); FRAMES_IN_FLIGHT],
+            slot_epoch: [0; FRAMES_IN_FLIGHT],
+            epoch: 0,
             pool: vk::DescriptorPool::null(),
             descriptor_layout: vk::DescriptorSetLayout::null(),
             layout: vk::PipelineLayout::null(),
@@ -201,34 +205,38 @@ impl OsdGpu {
             owned.layout = layout;
             let sizes = [vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::STORAGE_BUFFER,
-                descriptor_count: 1,
+                descriptor_count: FRAMES_IN_FLIGHT as u32,
             }];
             let pool = device.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
-                    .max_sets(1)
+                    .max_sets(FRAMES_IN_FLIGHT as u32)
                     .pool_sizes(&sizes),
                 None,
             )?;
             owned.pool = pool;
-            let set = device.allocate_descriptor_sets(
+            let set_layouts = [descriptor_layout; FRAMES_IN_FLIGHT];
+            let allocated = device.allocate_descriptor_sets(
                 &vk::DescriptorSetAllocateInfo::default()
                     .descriptor_pool(pool)
-                    .set_layouts(&layouts),
-            )?[0];
-            owned.set = set;
-            let info = [vk::DescriptorBufferInfo {
-                buffer: owned.buffer.handle,
-                offset: 0,
-                range: owned.buffer.size,
-            }];
-            device.update_descriptor_sets(
-                &[vk::WriteDescriptorSet::default()
-                    .dst_set(set)
+                    .set_layouts(&set_layouts),
+            )?;
+            for (slot, set) in allocated.into_iter().enumerate() {
+                owned.sets[slot] = set;
+            }
+            let infos =
+                std::array::from_fn::<_, FRAMES_IN_FLIGHT, _>(|slot| vk::DescriptorBufferInfo {
+                    buffer: owned.buffers[slot].handle,
+                    offset: 0,
+                    range: owned.buffers[slot].size,
+                });
+            let writes = std::array::from_fn::<_, FRAMES_IN_FLIGHT, _>(|slot| {
+                vk::WriteDescriptorSet::default()
+                    .dst_set(owned.sets[slot])
                     .dst_binding(0)
                     .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                    .buffer_info(&info)],
-                &[],
-            );
+                    .buffer_info(std::slice::from_ref(&infos[slot]))
+            });
+            device.update_descriptor_sets(&writes, &[]);
             owned.pipeline = pipeline(device, cache, layout, quality_enabled, format)?;
             // Built with the player, before the media clock: compiling at the switch was a pause.
             if let Some(other) = other_linear(format).filter(|_| quality_enabled) {
@@ -255,21 +263,35 @@ impl Drop for OsdGpu {
             self.device.destroy_descriptor_pool(self.pool, None);
             self.device
                 .destroy_descriptor_set_layout(self.descriptor_layout, None);
-            if !self.mapped.is_null() {
-                self.device.unmap_memory(self.buffer.memory);
-                self.mapped = std::ptr::null_mut();
+            for s in 0..FRAMES_IN_FLIGHT {
+                if !self.mapped[s].is_null() {
+                    self.device.unmap_memory(self.buffers[s].memory);
+                    self.mapped[s] = std::ptr::null_mut();
+                }
+                self.device.destroy_buffer(self.buffers[s].handle, None);
+                self.device.free_memory(self.buffers[s].memory, None);
             }
-            self.device.destroy_buffer(self.buffer.handle, None);
-            self.device.free_memory(self.buffer.memory, None);
         }
     }
 }
 impl Gpu {
     pub(super) fn create_osd(&self) -> Res<OsdGpu> {
-        let buffer = self.buffer(OSD_INITIAL_BYTES, vk::BufferUsageFlags::STORAGE_BUFFER)?;
+        let buf0 = self.buffer(OSD_INITIAL_BYTES, vk::BufferUsageFlags::STORAGE_BUFFER)?;
+        let buf1 = match self.buffer(OSD_INITIAL_BYTES, vk::BufferUsageFlags::STORAGE_BUFFER) {
+            Ok(b) => b,
+            Err(e) => {
+                unsafe {
+                    self.device.destroy_buffer(buf0.handle, None);
+                    self.device.free_memory(buf0.memory, None);
+                }
+                return Err(e);
+            }
+        };
         let format = self.overlay_format();
         let linear = self.quality_enabled;
-        self.with_pipeline_cache(|cache| OsdGpu::new(&self.device, cache, buffer, format, linear))
+        self.with_pipeline_cache(|cache| {
+            OsdGpu::new(&self.device, cache, [buf0, buf1], format, linear)
+        })
     }
     /// Points the OSD at the overlay format, reusing a kept pipeline. The previous one
     /// is kept too, never destroyed, so no frame in flight has to be waited for.
@@ -335,76 +357,114 @@ impl Gpu {
         // Only new words are copied: a subtitle or HDR change recomposes the picture
         // (`overlay_dirty`) over the same interface, and copying its 4 to 7 MB on every
         // changing subtitle frame took half a millisecond of the loop each time.
+        let f = self.frame;
         let osd = self.osd.as_mut().unwrap();
-        if !self.osd_changed && osd.loaded {
+        if self.osd_changed || !osd.loaded {
+            osd.epoch = osd.epoch.wrapping_add(1).max(1);
+        }
+        if !self.osd_changed && osd.loaded && osd.slot_epoch[f] == osd.epoch {
             return Ok(());
         }
-        // Single-buffered OSD atlas: wait for any other in-flight slot before overwriting it.
-        self.wait_all_fences()?;
         let needed = words.len() as u64 * 4;
         if words.len() < 2 || needed > OSD_MAX_BYTES || words[1] > 16384 {
             return Err("invalid OSD atlas size".into());
         }
-        if needed > self.osd.as_ref().unwrap().buffer.size {
-            let current = self.osd.as_ref().unwrap().buffer.size;
+        if needed > self.osd.as_ref().unwrap().buffers[f].size {
+            let current = self.osd.as_ref().unwrap().buffers[f].size;
             let new_cap = osd_buffer_capacity(current, needed).ok_or("invalid OSD atlas size")?;
             self.wait_idle()?;
-            let new_buf = self.buffer(new_cap, vk::BufferUsageFlags::STORAGE_BUFFER)?;
-            let new_mapped = match unsafe {
-                self.device
-                    .map_memory(new_buf.memory, 0, new_buf.size, vk::MemoryMapFlags::empty())
-            } {
-                Ok(p) => p.cast::<u32>(),
-                Err(e) => {
-                    unsafe {
-                        self.device.destroy_buffer(new_buf.handle, None);
-                        self.device.free_memory(new_buf.memory, None);
+            let mut new_bufs: [Option<Buffer>; FRAMES_IN_FLIGHT] = Default::default();
+            let mut new_mapped = [std::ptr::null_mut::<u32>(); FRAMES_IN_FLIGHT];
+            for s in 0..FRAMES_IN_FLIGHT {
+                let nb = match self.buffer(new_cap, vk::BufferUsageFlags::STORAGE_BUFFER) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        for j in 0..s {
+                            unsafe {
+                                if !new_mapped[j].is_null() {
+                                    self.device
+                                        .unmap_memory(new_bufs[j].as_ref().unwrap().memory);
+                                }
+                                let b = new_bufs[j].take().unwrap();
+                                self.device.destroy_buffer(b.handle, None);
+                                self.device.free_memory(b.memory, None);
+                            }
+                        }
+                        return Err(e);
                     }
-                    return Err(e.into());
-                }
-            };
-            let osd = self.osd.as_mut().unwrap();
-            let info = [vk::DescriptorBufferInfo {
-                buffer: new_buf.handle,
-                offset: 0,
-                range: new_buf.size,
-            }];
-            unsafe {
-                self.device.update_descriptor_sets(
-                    &[vk::WriteDescriptorSet::default()
-                        .dst_set(osd.set)
-                        .dst_binding(0)
-                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                        .buffer_info(&info)],
-                    &[],
-                );
-                if !osd.mapped.is_null() {
-                    self.device.unmap_memory(osd.buffer.memory);
-                }
-                self.device.destroy_buffer(osd.buffer.handle, None);
-                self.device.free_memory(osd.buffer.memory, None);
+                };
+                let nm = match unsafe {
+                    self.device
+                        .map_memory(nb.memory, 0, nb.size, vk::MemoryMapFlags::empty())
+                } {
+                    Ok(p) => p.cast::<u32>(),
+                    Err(e) => {
+                        unsafe {
+                            self.device.destroy_buffer(nb.handle, None);
+                            self.device.free_memory(nb.memory, None);
+                            for j in 0..s {
+                                if !new_mapped[j].is_null() {
+                                    self.device
+                                        .unmap_memory(new_bufs[j].as_ref().unwrap().memory);
+                                }
+                                let b = new_bufs[j].take().unwrap();
+                                self.device.destroy_buffer(b.handle, None);
+                                self.device.free_memory(b.memory, None);
+                            }
+                        }
+                        return Err(e.into());
+                    }
+                };
+                new_bufs[s] = Some(nb);
+                new_mapped[s] = nm;
             }
-            osd.buffer = new_buf;
-            osd.mapped = new_mapped;
+            let osd = self.osd.as_mut().unwrap();
+            let infos =
+                std::array::from_fn::<_, FRAMES_IN_FLIGHT, _>(|s| vk::DescriptorBufferInfo {
+                    buffer: new_bufs[s].as_ref().unwrap().handle,
+                    offset: 0,
+                    range: new_cap,
+                });
+            let writes = std::array::from_fn::<_, FRAMES_IN_FLIGHT, _>(|s| {
+                vk::WriteDescriptorSet::default()
+                    .dst_set(osd.sets[s])
+                    .dst_binding(0)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(std::slice::from_ref(&infos[s]))
+            });
+            unsafe {
+                self.device.update_descriptor_sets(&writes, &[]);
+                for s in 0..FRAMES_IN_FLIGHT {
+                    if !osd.mapped[s].is_null() {
+                        self.device.unmap_memory(osd.buffers[s].memory);
+                    }
+                    self.device.destroy_buffer(osd.buffers[s].handle, None);
+                    self.device.free_memory(osd.buffers[s].memory, None);
+                    osd.buffers[s] = new_bufs[s].take().unwrap();
+                    osd.mapped[s] = new_mapped[s];
+                    osd.slot_epoch[s] = 0;
+                }
+            }
         }
         let osd = self.osd.as_mut().unwrap();
         let started = std::time::Instant::now();
         unsafe {
-            if osd.mapped.is_null() {
-                osd.mapped = self
+            if osd.mapped[f].is_null() {
+                osd.mapped[f] = self
                     .device
                     .map_memory(
-                        osd.buffer.memory,
+                        osd.buffers[f].memory,
                         0,
-                        osd.buffer.size,
+                        osd.buffers[f].size,
                         vk::MemoryMapFlags::empty(),
                     )?
                     .cast::<u32>();
             }
-            std::ptr::copy_nonoverlapping(words.as_ptr(), osd.mapped, words.len());
+            std::ptr::copy_nonoverlapping(words.as_ptr(), osd.mapped[f], words.len());
         }
         osd.count = words[1];
         osd.loaded = true;
+        osd.slot_epoch[f] = osd.epoch;
         self.osd_changed = false;
         let took = started.elapsed();
         let u = &mut self.osd_uploads;
@@ -515,7 +575,7 @@ impl Gpu {
                 vk::PipelineBindPoint::GRAPHICS,
                 osd.layout,
                 0,
-                &[osd.set],
+                &[osd.sets[self.frame]],
                 &[],
             );
             let params = self.osd_params(INTERFACE_KINDS);
@@ -546,15 +606,20 @@ impl Gpu {
                     &self.device,
                     cb,
                     image,
-                    (
-                        if self.quality_enabled {
-                            vk::ImageLayout::GENERAL
-                        } else {
-                            vk::ImageLayout::TRANSFER_DST_OPTIMAL
-                        },
-                        vk::PipelineStageFlags2::ALL_COMMANDS,
-                        vk::AccessFlags2::MEMORY_WRITE,
-                    ),
+                    if self.quality_enabled {
+                        (
+                            vk::ImageLayout::GENERAL,
+                            vk::PipelineStageFlags2::COMPUTE_SHADER
+                                | vk::PipelineStageFlags2::TRANSFER,
+                            vk::AccessFlags2::SHADER_WRITE | vk::AccessFlags2::TRANSFER_WRITE,
+                        )
+                    } else {
+                        (
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            vk::PipelineStageFlags2::ALL_COMMANDS,
+                            vk::AccessFlags2::MEMORY_WRITE,
+                        )
+                    },
                     (
                         vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
                         vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
@@ -609,7 +674,7 @@ impl Gpu {
                         vk::PipelineBindPoint::GRAPHICS,
                         osd.layout,
                         0,
-                        &[osd.set],
+                        &[osd.sets[self.frame]],
                         &[],
                     );
                     let params = self.osd_params(if self.interface_after_encode() {
@@ -636,36 +701,32 @@ impl Gpu {
                         vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
                         vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
                     ),
-                    (
-                        if self.quality_enabled {
-                            vk::ImageLayout::GENERAL
-                        } else {
-                            vk::ImageLayout::TRANSFER_SRC_OPTIMAL
-                        },
-                        vk::PipelineStageFlags2::ALL_COMMANDS,
-                        vk::AccessFlags2::MEMORY_READ,
-                    ),
+                    if self.quality_enabled {
+                        (
+                            vk::ImageLayout::GENERAL,
+                            vk::PipelineStageFlags2::COMPUTE_SHADER,
+                            vk::AccessFlags2::SHADER_READ,
+                        )
+                    } else {
+                        (
+                            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                            vk::PipelineStageFlags2::ALL_COMMANDS,
+                            vk::AccessFlags2::MEMORY_READ,
+                        )
+                    },
                 );
-            } else {
+            } else if !self.quality_enabled {
                 barrier(
                     &self.device,
                     cb,
                     image,
                     (
-                        if self.quality_enabled {
-                            vk::ImageLayout::GENERAL
-                        } else {
-                            vk::ImageLayout::TRANSFER_DST_OPTIMAL
-                        },
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                         vk::PipelineStageFlags2::ALL_COMMANDS,
                         vk::AccessFlags2::MEMORY_WRITE,
                     ),
                     (
-                        if self.quality_enabled {
-                            vk::ImageLayout::GENERAL
-                        } else {
-                            vk::ImageLayout::TRANSFER_SRC_OPTIMAL
-                        },
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                         vk::PipelineStageFlags2::ALL_COMMANDS,
                         vk::AccessFlags2::MEMORY_READ,
                     ),
@@ -760,14 +821,17 @@ mod tests {
     destroy!(destroy_memory, vk::DeviceMemory);
     unsafe extern "system" fn sets(
         _: vk::Device,
-        _: *const vk::DescriptorSetAllocateInfo<'_>,
+        info: *const vk::DescriptorSetAllocateInfo<'_>,
         out: *mut vk::DescriptorSet,
     ) -> vk::Result {
         match alloc() {
             Ok(v) => {
                 free(v);
                 unsafe {
-                    *out = vk::DescriptorSet::from_raw(500);
+                    let count = (*info).descriptor_set_count as usize;
+                    for i in 0..count {
+                        *out.add(i) = vk::DescriptorSet::from_raw(500 + i as u64);
+                    }
                 }
                 vk::Result::SUCCESS
             }
@@ -843,18 +907,25 @@ mod tests {
                 *s = Live {
                     next: 10,
                     fail,
-                    handles: BTreeSet::from([1, 2, 900]),
+                    handles: BTreeSet::from([1, 2, 3, 4, 900]),
                     ..Default::default()
                 }
             });
             let result = OsdGpu::new(
                 &device,
                 vk::PipelineCache::null(),
-                Buffer {
-                    handle: vk::Buffer::from_raw(1),
-                    memory: vk::DeviceMemory::from_raw(2),
-                    size: 4096,
-                },
+                [
+                    Buffer {
+                        handle: vk::Buffer::from_raw(1),
+                        memory: vk::DeviceMemory::from_raw(2),
+                        size: 4096,
+                    },
+                    Buffer {
+                        handle: vk::Buffer::from_raw(3),
+                        memory: vk::DeviceMemory::from_raw(4),
+                        size: 4096,
+                    },
+                ],
                 vk::Format::R32G32B32A32_SFLOAT,
                 true,
             );

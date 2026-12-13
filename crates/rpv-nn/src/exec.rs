@@ -77,7 +77,7 @@ struct Dispatch {
     groups: [u32; 3],
     base: [u32; 3],
     chain: bool,
-    set: vk::DescriptorSet,
+    sets: [vk::DescriptorSet; 2],
 }
 
 /// The pipelines that run a convolution (the generic one and every packed variant): the ones a step is banded by.
@@ -89,20 +89,29 @@ fn is_conv(pipeline: usize) -> bool {
 /// Owns one descriptor set layout, one pipeline layout, and every compiled pipeline keyed by
 /// shader identity so repeated base/variant shaders compile at most once.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum PipelineId {
+pub(crate) enum PipelineId {
     Base(usize),
-    Variant(Key, bool),
+    Variant(Key, u32, bool),
+    Fused2(u32, u32, bool, bool),
 }
 
-pub(crate) struct PipelineBank {
+#[derive(Clone, Copy)]
+struct GatePipeline {
+    set_layout: vk::DescriptorSetLayout,
+    layout: vk::PipelineLayout,
+    pipeline: vk::Pipeline,
+}
+
+pub struct PipelineBank {
     owner: Arc<dyn DeviceOwner>,
     set_layout: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
     pipelines: Mutex<HashMap<PipelineId, vk::Pipeline>>,
+    gate: Mutex<Option<GatePipeline>>,
 }
 
 impl PipelineBank {
-    pub(crate) fn new(owner: Arc<dyn DeviceOwner>) -> Result<Self> {
+    pub fn new(owner: Arc<dyn DeviceOwner>) -> Result<Self> {
         let d = owner.device();
         let bindings: Vec<_> = (0..BINDINGS)
             .map(|i| {
@@ -118,6 +127,7 @@ impl PipelineBank {
             set_layout: vk::DescriptorSetLayout::null(),
             layout: vk::PipelineLayout::null(),
             pipelines: Mutex::new(HashMap::new()),
+            gate: Mutex::new(None),
         };
         unsafe {
             bank.set_layout = d.create_descriptor_set_layout(
@@ -136,6 +146,93 @@ impl PipelineBank {
         Ok(bank)
     }
 
+    fn gate_pipeline(&self) -> Result<GatePipeline> {
+        let mut slot = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(gp) = *slot {
+            return Ok(gp);
+        }
+        let d = self.owner.device();
+        let bindings: Vec<_> = (0..3u32)
+            .map(|i| {
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(i)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::COMPUTE)
+            })
+            .collect();
+        let words = crate::decode_spv(include_bytes!(concat!(env!("OUT_DIR"), "/nn-gate.spv.z")))?;
+        unsafe {
+            let set_layout = d.create_descriptor_set_layout(
+                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
+                None,
+            )?;
+            let layout = match d.create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default()
+                    .set_layouts(&[set_layout])
+                    .push_constant_ranges(&[vk::PushConstantRange::default()
+                        .stage_flags(vk::ShaderStageFlags::COMPUTE)
+                        .size(8)]),
+                None,
+            ) {
+                Ok(l) => l,
+                Err(e) => {
+                    d.destroy_descriptor_set_layout(set_layout, None);
+                    return Err(e.into());
+                }
+            };
+            let module = match d
+                .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)
+            {
+                Ok(m) => m,
+                Err(e) => {
+                    d.destroy_pipeline_layout(layout, None);
+                    d.destroy_descriptor_set_layout(set_layout, None);
+                    return Err(e.into());
+                }
+            };
+            let stage = vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::COMPUTE)
+                .module(module)
+                .name(c"main");
+            let cache_guard = self
+                .owner
+                .pipeline_cache()
+                .map(|c| c.read().unwrap_or_else(|e| e.into_inner()));
+            let cache = cache_guard
+                .as_deref()
+                .copied()
+                .unwrap_or(vk::PipelineCache::null());
+            let made = d.create_compute_pipelines(
+                cache,
+                &[vk::ComputePipelineCreateInfo::default()
+                    .layout(layout)
+                    .stage(stage)],
+                None,
+            );
+            drop(cache_guard);
+            d.destroy_shader_module(module, None);
+            let pipeline = match made {
+                Ok(v) => v[0],
+                Err((partial, e)) => {
+                    for p in partial {
+                        d.destroy_pipeline(p, None);
+                    }
+                    d.destroy_pipeline_layout(layout, None);
+                    d.destroy_descriptor_set_layout(set_layout, None);
+                    return Err(e.into());
+                }
+            };
+            let gp = GatePipeline {
+                set_layout,
+                layout,
+                pipeline,
+            };
+            *slot = Some(gp);
+            Ok(gp)
+        }
+    }
+
     fn get_or_create(&self, id: PipelineId) -> Result<vk::Pipeline> {
         {
             let map = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
@@ -147,8 +244,15 @@ impl PipelineBank {
         let need_sg32 = self.owner.coop_matrix_needs_subgroup_size_control();
         let (words, req_sg32, dispatch_base): (Vec<u32>, bool, bool) = match id {
             PipelineId::Base(idx) => (crate::decode_spv(SHADERS[idx])?, false, idx == CONV),
-            PipelineId::Variant(k, true) => (coop_spv::emit_conv(k), need_sg32, true),
-            PipelineId::Variant(k, false) => {
+            PipelineId::Variant(k, k_tile, prelu_neg1) if k_tile > 0 => {
+                (coop_spv::emit_conv(k, k_tile, prelu_neg1), need_sg32, true)
+            }
+            PipelineId::Fused2(ch, k_tile, neg1_a, neg1_b) => (
+                coop_spv::emit_conv2_fused(ch, k_tile, neg1_a, neg1_b),
+                need_sg32,
+                true,
+            ),
+            PipelineId::Variant(k, _, _) => {
                 let bytes = VARIANTS
                     .iter()
                     .find(|(v, _)| *v == k)
@@ -223,9 +327,19 @@ impl Drop for PipelineBank {
     fn drop(&mut self) {
         let d = self.owner.device();
         let pipelines = self.pipelines.get_mut().unwrap_or_else(|e| e.into_inner());
+        let gate = self
+            .gate
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
         unsafe {
             for (_, p) in pipelines.drain() {
                 d.destroy_pipeline(p, None);
+            }
+            if let Some(gp) = gate {
+                d.destroy_pipeline(gp.pipeline, None);
+                d.destroy_pipeline_layout(gp.layout, None);
+                d.destroy_descriptor_set_layout(gp.set_layout, None);
             }
             d.destroy_pipeline_layout(self.layout, None);
             d.destroy_descriptor_set_layout(self.set_layout, None);
@@ -233,20 +347,96 @@ impl Drop for PipelineBank {
     }
 }
 
-/// A model bound to a device for one input size. Owns every buffer and descriptor set, and retains
-/// a shared [`PipelineBank`] for its layouts and compute pipelines.
+/// Shared device-local activation scratch pool across multiple sequential plans (`Rife`'s head +
+/// 5 blocks). Only holds intermediate buffers whose lifetimes do not extend past a single plan.
+pub(crate) struct ScratchPool {
+    owner: Arc<dyn DeviceOwner>,
+    buffers: Vec<vk::Buffer>,
+    memories: Vec<vk::DeviceMemory>,
+}
+
+impl ScratchPool {
+    pub(crate) fn new_unallocated(
+        owner: Arc<dyn DeviceOwner>,
+        sizes: &[u64],
+        max_storage_buffer_range: u32,
+        total_used: &mut u64,
+    ) -> Result<Self> {
+        let d = owner.device();
+        let mut pool = Self {
+            owner: owner.clone(),
+            buffers: Vec::with_capacity(sizes.len()),
+            memories: Vec::new(),
+        };
+        for &size in sizes {
+            let buf = create_buffer(d, size)?;
+            pool.buffers.push(buf);
+            let req = unsafe { d.get_buffer_memory_requirements(buf) };
+            if req.size > u64::from(max_storage_buffer_range) {
+                return Err(inv(
+                    "a scratch buffer exceeds the storage buffer range of the device",
+                ));
+            }
+            *total_used = total_used.saturating_add(req.size);
+        }
+        Ok(pool)
+    }
+
+    pub(crate) fn allocate(&mut self, prefs: &[vk::MemoryPropertyFlags]) -> Result<()> {
+        self.memories = allocate_buffers_suballocated(&*self.owner, &self.buffers, prefs)?;
+        Ok(())
+    }
+
+    pub(crate) fn buffer(&self, slot: usize) -> vk::Buffer {
+        self.buffers[slot]
+    }
+}
+
+impl Drop for ScratchPool {
+    fn drop(&mut self) {
+        let d = self.owner.device();
+        unsafe {
+            for &buffer in &self.buffers {
+                d.destroy_buffer(buffer, None);
+            }
+            for &memory in &self.memories {
+                if memory != vk::DeviceMemory::null() {
+                    d.free_memory(memory, None);
+                }
+            }
+        }
+    }
+}
+
+struct DupGate {
+    gp: GatePipeline,
+    pool: vk::DescriptorPool,
+    set: vk::DescriptorSet,
+    template: (vk::Buffer, vk::DeviceMemory),
+    indirect: (vk::Buffer, vk::DeviceMemory),
+    offsets: Vec<Vec<u64>>,
+    total_dispatches: u32,
+    flag_word: u32,
+}
+
+/// A model bound to a device for one input size. Owns every buffer it allocated and retains
+/// a shared [`PipelineBank`] (and optional shared [`ScratchPool`]) for its compute pipelines.
 /// The caller keeps the device alive and idle (no submitted work using the plan) until the plan is dropped.
 pub struct Plan {
     owner: Arc<dyn DeviceOwner>,
     bank: Arc<PipelineBank>,
-    /// Activation buffers, then the weights.
+    _scratch: Option<Arc<ScratchPool>>,
+    slot: usize,
+    /// Activation buffers, then the weights (only buffers owned by this `Plan`).
     buffers: Vec<(vk::Buffer, vk::DeviceMemory)>,
+    /// Suballocated device-local memory blocks shared across this plan's activation buffers.
+    shared_memories: Vec<vk::DeviceMemory>,
     /// Non-owning copies of handles kept alive by `bank`; unused base slots are `VK_NULL_HANDLE`.
     pipelines: Vec<vk::Pipeline>,
     pool: vk::DescriptorPool,
     steps: Vec<Vec<Dispatch>>,
     input: (vk::Buffer, u64),
-    output: (vk::Buffer, u64),
+    outputs: [(vk::Buffer, u64); 2],
     input_shape: [u32; 3],
     output_size: [u32; 3],
     allocated: u64,
@@ -254,9 +444,31 @@ pub struct Plan {
     banded: bool,
     /// The input buffer holds packed int8 codes (an int8-codes bundle part whose first convolution runs a variant).
     input_packed: bool,
+    /// The input buffer stays untouched across runs (`keep_input = true`).
+    keep_input: bool,
+    /// The output buffer holds tightly packed scalar luma floats (4x smaller than vec4 per pixel).
+    luma_only: bool,
+    dup_gate: Option<DupGate>,
 }
 
-fn memory_type(
+pub(crate) struct PreparedPlan {
+    pub(crate) layout: crate::plan::Layout,
+    pub(crate) blob: Vec<u32>,
+    steps: Vec<Vec<Dispatch>>,
+    pub(crate) used: Vec<PipelineId>,
+    pub(crate) weights: usize,
+    pub(crate) input_shape: [u32; 3],
+    pub(crate) output_size: [u32; 3],
+    pub(crate) generic: usize,
+    pub(crate) input_packed: bool,
+    pub(crate) keep_input: bool,
+    pub(crate) luma_only: bool,
+    pub(crate) output_idx: usize,
+    #[allow(dead_code)]
+    pub(crate) coop_k_tile: u32,
+}
+
+pub(crate) fn memory_type(
     memory: &vk::PhysicalDeviceMemoryProperties,
     bits: u32,
     preferences: &[vk::MemoryPropertyFlags],
@@ -276,17 +488,29 @@ pub(crate) fn host_flags() -> [vk::MemoryPropertyFlags; 2] {
     [host | vk::MemoryPropertyFlags::DEVICE_LOCAL, host]
 }
 
-pub(crate) fn create_buffer(d: &ash::Device, size: u64) -> Result<vk::Buffer> {
+pub(crate) fn create_buffer_with_usage(
+    d: &ash::Device,
+    size: u64,
+    usage: vk::BufferUsageFlags,
+) -> Result<vk::Buffer> {
     Ok(unsafe {
         d.create_buffer(
-            &vk::BufferCreateInfo::default().size(size.max(16)).usage(
-                vk::BufferUsageFlags::STORAGE_BUFFER
-                    | vk::BufferUsageFlags::TRANSFER_SRC
-                    | vk::BufferUsageFlags::TRANSFER_DST,
-            ),
+            &vk::BufferCreateInfo::default()
+                .size(size.max(16))
+                .usage(usage),
             None,
         )?
     })
+}
+
+pub(crate) fn create_buffer(d: &ash::Device, size: u64) -> Result<vk::Buffer> {
+    create_buffer_with_usage(
+        d,
+        size,
+        vk::BufferUsageFlags::STORAGE_BUFFER
+            | vk::BufferUsageFlags::TRANSFER_SRC
+            | vk::BufferUsageFlags::TRANSFER_DST,
+    )
 }
 
 /// Allocates memory for a read-only GPU buffer (`weights` or RIFE `PRM`) and fills it with
@@ -355,6 +579,134 @@ pub(crate) fn allocate_for(
     }
 }
 
+/// Suballocates `buffers` into one `vk::DeviceMemory` slab per compatible memory type index.
+fn allocate_buffers_suballocated(
+    owner: &dyn DeviceOwner,
+    buffers: &[vk::Buffer],
+    preferences: &[vk::MemoryPropertyFlags],
+) -> Result<Vec<vk::DeviceMemory>> {
+    if buffers.is_empty() {
+        return Ok(Vec::new());
+    }
+    let d = owner.device();
+    let mem_props = owner.memory();
+    let mut groups: HashMap<u32, Vec<(vk::Buffer, u64, u64)>> = HashMap::new();
+    for &buf in buffers {
+        let req = unsafe { d.get_buffer_memory_requirements(buf) };
+        let ty = memory_type(&mem_props, req.memory_type_bits, preferences)
+            .ok_or_else(|| inv("no suitable memory type"))?;
+        let list = groups.entry(ty).or_default();
+        let tail = list.last().map_or(0, |&(_, off, sz)| off + sz);
+        let off = tail.next_multiple_of(req.alignment.max(1));
+        list.push((buf, off, req.size));
+    }
+    let mut memories = Vec::with_capacity(groups.len());
+    let res = (|| -> Result<()> {
+        for (ty, list) in groups {
+            let total = list.last().map_or(0, |&(_, off, sz)| off + sz);
+            let mem = unsafe {
+                d.allocate_memory(
+                    &vk::MemoryAllocateInfo::default()
+                        .allocation_size(total)
+                        .memory_type_index(ty),
+                    None,
+                )?
+            };
+            memories.push(mem);
+            for (buf, off, _) in list {
+                unsafe { d.bind_buffer_memory(buf, mem, off)? };
+            }
+        }
+        Ok(())
+    })();
+    if let Err(e) = res {
+        unsafe {
+            for mem in memories {
+                d.free_memory(mem, None);
+            }
+        }
+        return Err(e);
+    }
+    Ok(memories)
+}
+
+/// Stages and uploads multiple device-local buffers in one host staging allocation and one submission.
+pub(crate) struct UploadBatch<'a> {
+    jobs: Vec<(vk::Buffer, &'a [u8])>,
+}
+
+impl<'a> UploadBatch<'a> {
+    pub(crate) fn new() -> Self {
+        Self { jobs: Vec::new() }
+    }
+
+    pub(crate) fn push(&mut self, dst: vk::Buffer, bytes: &'a [u8]) {
+        if !bytes.is_empty() {
+            self.jobs.push((dst, bytes));
+        }
+    }
+
+    pub(crate) fn execute(self, owner: &dyn DeviceOwner) -> Result<()> {
+        if self.jobs.is_empty() {
+            return Ok(());
+        }
+        let d = owner.device();
+        let Some((queue, queue_family)) = owner.transfer_queue() else {
+            // Host-visible fallback is already allocated by the caller when `transfer_queue()` is `None`;
+            // allocate/upload via `upload_initial`-style map isn't needed here since callers only use
+            // `UploadBatch` with `DEVICE_LOCAL` when `transfer_queue()` is `Some`.
+            return Err(inv("UploadBatch requires a transfer queue"));
+        };
+        let mut offsets = Vec::with_capacity(self.jobs.len());
+        let mut total = 0u64;
+        for &(_, bytes) in &self.jobs {
+            total = total.next_multiple_of(16);
+            offsets.push(total);
+            total = total
+                .checked_add(bytes.len() as u64)
+                .ok_or_else(|| inv("upload batch too large"))?;
+        }
+        let stage = create_buffer(d, total)?;
+        let mut in_flight = false;
+        let result = allocate_for(owner, stage, &host_flags()).and_then(|memory| {
+            let r = (|| unsafe {
+                let ptr = d
+                    .map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())?
+                    .cast::<u8>();
+                for (&(_, bytes), &off) in self.jobs.iter().zip(&offsets) {
+                    std::ptr::copy_nonoverlapping(
+                        bytes.as_ptr(),
+                        ptr.add(off as usize),
+                        bytes.len(),
+                    );
+                }
+                d.unmap_memory(memory);
+                let (res, still_in_flight) =
+                    one_shot_tracked(owner, queue, queue_family, &mut |cb| {
+                        for (&(dst, bytes), &off) in self.jobs.iter().zip(&offsets) {
+                            let region = [vk::BufferCopy::default()
+                                .src_offset(off)
+                                .dst_offset(0)
+                                .size(bytes.len() as u64)];
+                            d.cmd_copy_buffer(cb, stage, dst, &region);
+                        }
+                        Ok(())
+                    });
+                in_flight = still_in_flight;
+                res
+            })();
+            if !in_flight {
+                unsafe { d.free_memory(memory, None) };
+            }
+            r
+        });
+        if !in_flight {
+            unsafe { d.destroy_buffer(stage, None) };
+        }
+        result
+    }
+}
+
 pub(crate) fn barrier(d: &ash::Device, cb: vk::CommandBuffer) {
     let stages = vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER;
     unsafe {
@@ -371,6 +723,24 @@ pub(crate) fn barrier(d: &ash::Device, cb: vk::CommandBuffer) {
                         | vk::AccessFlags::TRANSFER_READ
                         | vk::AccessFlags::TRANSFER_WRITE,
                 )],
+            &[],
+            &[],
+        );
+    }
+}
+
+/// Narrow compute-only memory barrier between consecutive compute dispatches.
+pub(crate) fn barrier_compute(d: &ash::Device, cb: vk::CommandBuffer) {
+    let stage = vk::PipelineStageFlags::COMPUTE_SHADER;
+    unsafe {
+        d.cmd_pipeline_barrier(
+            cb,
+            stage,
+            stage,
+            vk::DependencyFlags::empty(),
+            &[vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)],
             &[],
             &[],
         );
@@ -395,8 +765,9 @@ fn build_steps(
     offsets: &[[u32; 3]],
     in_scales: &[f32],
     forms: &Forms,
-    coop_conv: &[bool],
-    used: &[Key],
+    coop_k_tile: &[u32],
+    prelu_neg1: &[bool],
+    used: &[PipelineId],
     weights: usize,
 ) -> Vec<Vec<Dispatch>> {
     let mut steps = Vec::new();
@@ -419,10 +790,6 @@ fn build_steps(
         let buf = |v: usize| layout.buffer_of[v];
         if forms.variant[i] {
             let e = forms.result[i];
-            let key = forms.key(model, i);
-            let pipeline = SHADERS.len() + used.iter().position(|k| *k == key).unwrap();
-            let src = if key.fin { buf(a) } else { layout.packed_of[a] };
-            let tail = forms.tail[i];
             // A PReLU constant: word offset and stride (0 for a scalar).
             let constant = |m: usize| {
                 let Operand::Const(c) = model.nodes[m].inputs[1] else {
@@ -430,10 +797,66 @@ fn build_steps(
                 };
                 [offsets[m][0], u32::from(model.consts[c].shape != [1])]
             };
-            // A leaky ReLU's slope goes in the first constant's word.
+            if let Some((j, s1_out)) = forms.fused_pair[i] {
+                let Op::Conv2d { cout: ch, .. } = model.nodes[i].op else {
+                    unreachable!()
+                };
+                let pid = PipelineId::Fused2(ch, coop_k_tile[i], prelu_neg1[i], prelu_neg1[j]);
+                let pipeline = SHADERS.len() + used.iter().position(|&id| id == pid).unwrap();
+                let src = layout.packed_of[a];
+                let c1 = forms.tail[i].consts.map(constant);
+                let c2 = forms.tail[j].consts.map(constant);
+                let words = [
+                    iw,
+                    ih,
+                    offsets[i][0],
+                    offsets[i][2],
+                    offsets[i][1],
+                    s1_out.to_bits(),
+                    c1[0][0],
+                    c1[0][1],
+                    c1[1][0],
+                    c1[1][1],
+                    ow,
+                    oh,
+                    offsets[j][0],
+                    offsets[j][2],
+                    offsets[j][1],
+                    forms.packed[e].unwrap().to_bits(),
+                    c2[0][0],
+                    c2[0][1],
+                    c2[1][0],
+                    c2[1][1],
+                ];
+                let mut push = [0u8; PUSH_WORDS * 4];
+                for (at, word) in words.iter().enumerate() {
+                    push[at * 4..at * 4 + 4].copy_from_slice(&word.to_le_bytes());
+                }
+                let dst = layout.packed_of[e];
+                steps.push(vec![Dispatch {
+                    pipeline,
+                    buffers: [src, dst, src, src, src, weights],
+                    push,
+                    groups: coop_spv::dispatch_groups_fused2(ow, oh),
+                    base: [0; 3],
+                    chain: false,
+                    sets: [vk::DescriptorSet::null(); 2],
+                }]);
+                continue;
+            }
+            let key = forms.key(model, i);
+            let pid = PipelineId::Variant(key, coop_k_tile[i], prelu_neg1[i]);
+            let pipeline = SHADERS.len() + used.iter().position(|&id| id == pid).unwrap();
+            let src = if key.fin { buf(a) } else { layout.packed_of[a] };
+            let tail = forms.tail[i];
+            // A leaky ReLU's slope goes in c0; Shuffle2xAdd stores [w1_off, b1_off] in c0 and c1_cin in c1.
             let [c0, c1] = match tail.epi {
                 Epi::Prelu => tail.consts.map(constant),
                 Epi::Lrelu | Epi::ResL => [[tail.slope, 0], [0; 2]],
+                Epi::Shuffle2xAdd => [
+                    [offsets[tail.consts[0]][0], offsets[tail.consts[0]][1]],
+                    [tail.slope, 0],
+                ],
                 _ => [[0; 2]; 2],
             };
             let mut push = [0u8; PUSH_WORDS * 4];
@@ -449,9 +872,9 @@ fn build_steps(
                 c1[0],
                 c1[1],
             ];
-            let groups = if coop_conv[i] {
+            let groups = if coop_k_tile[i] > 0 {
                 words.extend([ow, oh, forms.packed[a].unwrap_or(1.0).to_bits()]);
-                coop_spv::dispatch_groups(key, ow, oh)
+                coop_spv::dispatch_groups(key, coop_k_tile[i], ow, oh)
             } else if key.original() {
                 [iw.div_ceil(8 * key.px), ih.div_ceil(8), 1]
             } else {
@@ -463,10 +886,13 @@ fn build_steps(
                 push[at * 4..at * 4 + 4].copy_from_slice(&word.to_le_bytes());
             }
             let dummy = |b: usize, used: bool| if used { b } else { src };
-            // Float sources: both of an attention tail, the first of a float residual tail.
+            // Float sources: both of Attn, first of ResF/Add/AddY/Shuffle2xAdd.
             let extra = |at: usize| {
-                let used =
-                    tail.epi == Epi::Attn || (matches!(tail.epi, Epi::ResF | Epi::Add) && at == 0);
+                let used = tail.epi == Epi::Attn
+                    || (matches!(
+                        tail.epi,
+                        Epi::ResF | Epi::Add | Epi::AddY | Epi::Shuffle2xAdd
+                    ) && at == 0);
                 dummy(if used { buf(tail.sources[at]) } else { 0 }, used)
             };
             steps.push(vec![Dispatch {
@@ -483,7 +909,7 @@ fn build_steps(
                 groups,
                 base: [0; 3],
                 chain: false,
-                set: vk::DescriptorSet::null(),
+                sets: [vk::DescriptorSet::null(); 2],
             }]);
             continue;
         }
@@ -515,10 +941,10 @@ fn build_steps(
                     weights,
                 ],
                 push,
-                groups: [ow.div_ceil(8), oh.div_ceil(8), oq],
+                groups: [ow.div_ceil(32), oh.div_ceil(2), oq],
                 base: [0; 3],
                 chain: false,
-                set: vk::DescriptorSet::null(),
+                sets: [vk::DescriptorSet::null(); 2],
             }]);
             continue;
         }
@@ -536,7 +962,7 @@ fn build_steps(
                 groups: grid,
                 base: [0; 3],
                 chain: false,
-                set: vk::DescriptorSet::null(),
+                sets: [vk::DescriptorSet::null(); 2],
             }
         };
         let same = [a_buf; 4];
@@ -670,7 +1096,9 @@ fn build_steps(
                             srcs[j] = b;
                             words.extend([start, count, count.div_ceil(4)]);
                         }
-                        one(CONCAT, srcs, &words)
+                        let mut d = one(CONCAT, srcs, &words);
+                        d.groups = [ow.div_ceil(32), oh.div_ceil(2), oq];
+                        d
                     })
                     .collect()
             }
@@ -691,7 +1119,7 @@ fn build_steps(
                 groups: [groups.min(65535) as u32, groups.div_ceil(65535) as u32, 1],
                 base: [0; 3],
                 chain: false,
-                set: vk::DescriptorSet::null(),
+                sets: [vk::DescriptorSet::null(); 2],
             });
         }
         steps.push(step);
@@ -711,14 +1139,93 @@ impl Plan {
         Self::new_with_bank(owner, model, input, precision, budget, bank)
     }
 
-    pub(crate) fn new_with_bank(
+    /// Builds a plan with ping-pong output buffers (`output_pair()`) and preserved input (`keep_input = true`)
+    /// for zero-copy sliced adoption and bit-exact duplicate-frame skipping.
+    pub fn new_ping_pong(
+        owner: Arc<dyn DeviceOwner>,
+        model: &Model,
+        input: [u32; 2],
+        precision: Precision,
+        budget: u64,
+    ) -> Result<Plan> {
+        let bank = Arc::new(PipelineBank::new(owner.clone())?);
+        Self::new_with_bank_full(
+            owner, model, input, precision, budget, bank, false, true, true,
+        )
+    }
+
+    /// Ping-pong + luma-only variant (`Restore1xAnime`).
+    pub fn new_luma_only_ping_pong(
+        owner: Arc<dyn DeviceOwner>,
+        model: &Model,
+        input: [u32; 2],
+        precision: Precision,
+        budget: u64,
+    ) -> Result<Plan> {
+        let bank = Arc::new(PipelineBank::new(owner.clone())?);
+        Self::new_with_bank_full(
+            owner, model, input, precision, budget, bank, true, true, true,
+        )
+    }
+
+    /// Builds a plan with packed scalar luma-only output when the model supports it (`1x` `AddY`),
+    /// reducing `output()` bytes 4x and cutting final-layer compute. Falls back to 3-channel output
+    /// transparently on unsupported precisions or fallback devices; check [`Plan::luma_only`].
+    pub fn new_luma_only(
+        owner: Arc<dyn DeviceOwner>,
+        model: &Model,
+        input: [u32; 2],
+        precision: Precision,
+        budget: u64,
+    ) -> Result<Plan> {
+        let bank = Arc::new(PipelineBank::new(owner.clone())?);
+        Self::new_with_bank_options(owner, model, input, precision, budget, bank, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_bank_options_public(
         owner: Arc<dyn DeviceOwner>,
         model: &Model,
         input: [u32; 2],
         precision: Precision,
         budget: u64,
         bank: Arc<PipelineBank>,
+        luma_only: bool,
+        ping_pong_output: bool,
     ) -> Result<Plan> {
+        Self::new_with_bank_full(
+            owner,
+            model,
+            input,
+            precision,
+            budget,
+            bank,
+            luma_only,
+            ping_pong_output,
+            ping_pong_output,
+        )
+    }
+
+    pub(crate) fn prepare(
+        owner: &dyn DeviceOwner,
+        model: &Model,
+        input: [u32; 2],
+        precision: Precision,
+        budget: u64,
+        keep_input: bool,
+    ) -> Result<PreparedPlan> {
+        Self::prepare_options(owner, model, input, precision, budget, keep_input, false)
+    }
+
+    pub(crate) fn prepare_options(
+        owner: &dyn DeviceOwner,
+        model: &Model,
+        input: [u32; 2],
+        precision: Precision,
+        budget: u64,
+        keep_input: bool,
+        luma_only: bool,
+    ) -> Result<PreparedPlan> {
         let int8 = precision == Precision::Int8;
         if int8 && !model.has_int8 {
             return Err(inv("the model has no int8 form"));
@@ -729,13 +1236,21 @@ impl Plan {
         // A device created without shaderInt8 and shaderIntegerDotProduct never gets a packed variant (its
         // pipelines would need them); the generic loop is the same arithmetic in float, 80-300 times slower.
         let variants = !generic_only() && owner.int8_dot_enabled();
-        let forms = if int8 {
-            Forms::int8(model, variants)?
+        let mut forms = if int8 {
+            Forms::int8_with_luma(model, variants, luma_only)?
         } else {
             Forms::floats(model)
         };
-        let use_coop = int8 && variants && owner.coop_matrix_int8_16x16x32() && !no_coop();
-        let layout = model.plan_with(input, budget, &forms)?;
+        let coop_tile = if int8 && variants && !no_coop() {
+            owner.coop_matrix_k_tile()
+        } else {
+            0
+        };
+        if coop_tile > 0 {
+            let fuse = crate::fuse2_mode().unwrap_or(false);
+            forms.fuse_pairs(model, fuse, fuse);
+        }
+        let layout = model.plan_with_input_pinned(input, budget, &forms, keep_input)?;
         // The first convolution of a variant keeps the float layout of the weights (dequantised).
         let packed_weights: Vec<bool> = forms
             .variant
@@ -743,100 +1258,59 @@ impl Plan {
             .zip(&forms.fin)
             .map(|(v, f)| *v && !f)
             .collect();
-        let coop_conv: Vec<bool> = (0..model.nodes.len())
-            .map(|i| forms.variant[i] && use_coop && coop_spv::eligible(forms.key(model, i)))
+        let coop_conv: Vec<u32> = (0..model.nodes.len())
+            .map(|i| {
+                if forms.variant[i] && coop_tile > 0 && coop_spv::eligible(forms.key(model, i)) {
+                    coop_tile
+                } else {
+                    0
+                }
+            })
+            .collect();
+        let prelu_neg1: Vec<bool> = (0..model.nodes.len())
+            .map(|i| {
+                if coop_conv[i] > 0 && forms.tail[i].epi == Epi::Prelu {
+                    let Operand::Const(c) = model.nodes[forms.tail[i].consts[0]].inputs[1] else {
+                        unreachable!()
+                    };
+                    model.consts[c]
+                        .data
+                        .iter()
+                        .all(|&x| x.to_bits() == (-1.0f32).to_bits())
+                } else {
+                    false
+                }
+            })
             .collect();
         let (blob, offsets) = pack::weight_blob(model, int8, &packed_weights, &coop_conv)?;
         let weights = layout.buffer_bytes.len();
         let in_scales = model.in_scales(int8);
-        let mut used: Vec<Key> = Vec::new();
-        for i in (0..model.nodes.len()).filter(|&i| forms.variant[i]) {
-            let key = forms.key(model, i);
-            if !used.contains(&key) {
-                used.push(key);
-            }
-        }
-        let mut steps = build_steps(
-            model, &layout, &offsets, &in_scales, &forms, &coop_conv, &used, weights,
-        );
-        let mut plan = Plan {
-            owner: owner.clone(),
-            bank,
-            buffers: Vec::new(),
-            pipelines: Vec::new(),
-            pool: vk::DescriptorPool::null(),
-            steps: Vec::new(),
-            input: (vk::Buffer::null(), 0),
-            output: (vk::Buffer::null(), 0),
-            input_shape: layout.shapes[0],
-            output_size: layout.output_shape,
-            allocated: 0,
-            generic: if int8 { forms.generic_steps(model) } else { 0 },
-            banded: false,
-            input_packed: layout.buffer_of[0] == usize::MAX,
-        };
-        let d = owner.device();
-        let limits = owner.limits();
-
-        // Buffers first, without memory: their requirements are checked against the budget before any
-        // allocation.
-        let sizes = layout
-            .buffer_bytes
-            .iter()
-            .copied()
-            .chain([blob.len() as u64 * 4]);
-        for size in sizes {
-            let buffer = create_buffer(d, size)?;
-            plan.buffers.push((buffer, vk::DeviceMemory::null()));
-            let req = unsafe { d.get_buffer_memory_requirements(buffer) };
-            if req.size > u64::from(limits.max_storage_buffer_range) {
-                return Err(inv(
-                    "a buffer exceeds the storage buffer range of the device",
-                ));
-            }
-            plan.allocated += req.size;
-        }
-        debug_assert!(plan.allocated >= layout.total_bytes);
-        if plan.allocated > budget {
-            return Err(Error::TooLarge {
-                needed: plan.allocated,
-                budget,
-            });
-        }
-        let local = [
-            vk::MemoryPropertyFlags::DEVICE_LOCAL,
-            vk::MemoryPropertyFlags::empty(),
-        ];
-        for i in 0..plan.buffers.len() {
-            if i == weights {
-                let blob_bytes = unsafe {
-                    std::slice::from_raw_parts(blob.as_ptr().cast::<u8>(), blob.len() * 4)
+        let mut used: Vec<PipelineId> = Vec::new();
+        for i in (0..model.nodes.len()).filter(|&i| forms.variant[i] && !forms.skipped[i]) {
+            let id = if let Some((j, _)) = forms.fused_pair[i] {
+                let Op::Conv2d { cout: ch, .. } = model.nodes[i].op else {
+                    unreachable!()
                 };
-                plan.buffers[i].1 = upload_initial(&*owner, plan.buffers[i].0, blob_bytes)?;
+                PipelineId::Fused2(ch, coop_tile, prelu_neg1[i], prelu_neg1[j])
             } else {
-                plan.buffers[i].1 = allocate_for(&*owner, plan.buffers[i].0, &local)?;
+                PipelineId::Variant(forms.key(model, i), coop_conv[i], prelu_neg1[i])
+            };
+            if !used.contains(&id) {
+                used.push(id);
             }
         }
-        plan.input = if plan.input_packed {
-            let [c, h, w] = layout.shapes[0];
-            (
-                plan.buffers[layout.packed_of[0]].0,
-                u64::from(h) * u64::from(w) * u64::from(c.div_ceil(4)) * 4,
-            )
-        } else {
-            (
-                plan.buffers[layout.buffer_of[0]].0,
-                tensor_bytes(layout.shapes[0])?,
-            )
-        };
-        plan.output = (
-            plan.buffers[layout.buffer_of[model.output]].0,
-            tensor_bytes(layout.output_shape)?,
+        let steps = build_steps(
+            model,
+            &layout,
+            &offsets,
+            &in_scales,
+            &forms,
+            &coop_conv,
+            &prelu_neg1,
+            &used,
+            weights,
         );
-
-        // Pipelines: compile only base shaders actually referenced by `steps`, reusing any
-        // already compiled in `plan.bank`.
-        let max = limits.max_compute_work_group_count;
+        let max = owner.limits().max_compute_work_group_count;
         if steps
             .iter()
             .flatten()
@@ -844,8 +1318,108 @@ impl Plan {
         {
             return Err(inv("a dispatch exceeds the device's workgroup count limit"));
         }
+        let input_shape = layout.shapes[0];
+        let output_size = layout.output_shape;
+        let input_packed = layout.buffer_of[0] == usize::MAX;
+        let out_luma_only = layout.luma_only;
+        let output_idx = layout.buffer_of[model.output];
+        Ok(PreparedPlan {
+            layout,
+            blob,
+            steps,
+            used,
+            weights,
+            input_shape,
+            output_size,
+            generic: if int8 { forms.generic_steps(model) } else { 0 },
+            input_packed,
+            keep_input,
+            luma_only: out_luma_only,
+            output_idx,
+            coop_k_tile: coop_tile,
+        })
+    }
+
+    pub(crate) fn finalize(
+        owner: Arc<dyn DeviceOwner>,
+        bank: Arc<PipelineBank>,
+        scratch: Option<Arc<ScratchPool>>,
+        prepared: PreparedPlan,
+        buffer_bindings: Vec<[vk::Buffer; 2]>,
+        owned_buffers: Vec<(vk::Buffer, vk::DeviceMemory)>,
+        allocated: u64,
+    ) -> Result<Plan> {
+        Self::finalize_with_shared(
+            owner,
+            bank,
+            scratch,
+            prepared,
+            buffer_bindings,
+            owned_buffers,
+            Vec::new(),
+            allocated,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finalize_with_shared(
+        owner: Arc<dyn DeviceOwner>,
+        bank: Arc<PipelineBank>,
+        scratch: Option<Arc<ScratchPool>>,
+        mut prepared: PreparedPlan,
+        buffer_bindings: Vec<[vk::Buffer; 2]>,
+        owned_buffers: Vec<(vk::Buffer, vk::DeviceMemory)>,
+        shared_memories: Vec<vk::DeviceMemory>,
+        allocated: u64,
+    ) -> Result<Plan> {
+        let layout = &prepared.layout;
+        let input_buf = if prepared.input_packed {
+            buffer_bindings[layout.packed_of[0]][0]
+        } else {
+            buffer_bindings[layout.buffer_of[0]][0]
+        };
+        let input_bytes = if prepared.input_packed {
+            let [c, h, w] = layout.shapes[0];
+            u64::from(h) * u64::from(w) * u64::from(c.div_ceil(4)) * 4
+        } else {
+            tensor_bytes(layout.shapes[0])?
+        };
+        let output_bytes = if prepared.luma_only {
+            let [_, h, w] = layout.output_shape;
+            (u64::from(h) * u64::from(w)).div_ceil(4) * 16
+        } else {
+            tensor_bytes(layout.output_shape)?
+        };
+        let outputs = [
+            (buffer_bindings[prepared.output_idx][0], output_bytes),
+            (buffer_bindings[prepared.output_idx][1], output_bytes),
+        ];
+        let keep_input = prepared.keep_input;
+        let mut plan = Plan {
+            owner: owner.clone(),
+            bank,
+            _scratch: scratch,
+            slot: 0,
+            buffers: owned_buffers,
+            shared_memories,
+            pipelines: Vec::new(),
+            pool: vk::DescriptorPool::null(),
+            steps: Vec::new(),
+            input: (input_buf, input_bytes),
+            outputs,
+            input_shape: prepared.input_shape,
+            output_size: prepared.output_size,
+            allocated,
+            generic: prepared.generic,
+            banded: false,
+            input_packed: prepared.input_packed,
+            keep_input,
+            luma_only: prepared.luma_only,
+            dup_gate: None,
+        };
+        let d = owner.device();
         let mut base_used = [false; SHADERS.len()];
-        for dispatch in steps.iter().flatten() {
+        for dispatch in prepared.steps.iter().flatten() {
             if dispatch.pipeline < SHADERS.len() {
                 base_used[dispatch.pipeline] = true;
             }
@@ -858,39 +1432,63 @@ impl Plan {
                 plan.pipelines.push(vk::Pipeline::null());
             }
         }
-        for &k in &used {
-            let coop = use_coop && coop_spv::eligible(k);
-            plan.pipelines
-                .push(plan.bank.get_or_create(PipelineId::Variant(k, coop))?);
+        for &id in &prepared.used {
+            plan.pipelines.push(plan.bank.get_or_create(id)?);
         }
+        let dual_slot = buffer_bindings.iter().any(|p| p[0] != p[1]);
+        let slots = if dual_slot { 2usize } else { 1usize };
         unsafe {
-            // Descriptor sets, written once.
-            let count = steps.iter().map(Vec::len).sum::<usize>() as u32;
+            let mut unique_keys: Vec<([usize; 6], usize)> = Vec::new();
+            let mut key_to_idx: HashMap<([usize; 6], usize), usize> = HashMap::new();
+            let mut dispatch_key_idx: Vec<[usize; 2]> = Vec::new();
+            for dispatch in prepared.steps.iter().flatten() {
+                let mut idxs = [0usize; 2];
+                for (slot_i, slot_out) in idxs.iter_mut().enumerate().take(slots) {
+                    let key = (dispatch.buffers, slot_i);
+                    let ui = match key_to_idx.get(&key) {
+                        Some(&ui) => ui,
+                        None => {
+                            let ui = unique_keys.len();
+                            key_to_idx.insert(key, ui);
+                            unique_keys.push(key);
+                            ui
+                        }
+                    };
+                    *slot_out = ui;
+                }
+                if !dual_slot {
+                    idxs[1] = idxs[0];
+                }
+                dispatch_key_idx.push(idxs);
+            }
+            let count = unique_keys.len() as u32;
             plan.pool = d.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
-                    .max_sets(count)
+                    .max_sets(count.max(1))
                     .pool_sizes(&[vk::DescriptorPoolSize::default()
                         .ty(vk::DescriptorType::STORAGE_BUFFER)
-                        .descriptor_count(BINDINGS * count)]),
+                        .descriptor_count((BINDINGS * count).max(1))]),
                 None,
             )?;
-            let sets = d.allocate_descriptor_sets(
-                &vk::DescriptorSetAllocateInfo::default()
-                    .descriptor_pool(plan.pool)
-                    .set_layouts(&vec![plan.bank.set_layout; count as usize]),
-            )?;
-            let mut sets = sets.into_iter();
-            let mut infos = Vec::new();
-            let mut targets = Vec::new();
-            for dispatch in steps.iter_mut().flatten() {
-                dispatch.set = sets.next().unwrap();
-                for (binding, &b) in dispatch.buffers.iter().enumerate() {
+            let allocated_sets = if count > 0 {
+                d.allocate_descriptor_sets(
+                    &vk::DescriptorSetAllocateInfo::default()
+                        .descriptor_pool(plan.pool)
+                        .set_layouts(&vec![plan.bank.set_layout; count as usize]),
+                )?
+            } else {
+                Vec::new()
+            };
+            let mut infos = Vec::with_capacity(unique_keys.len() * BINDINGS as usize);
+            let mut targets = Vec::with_capacity(unique_keys.len() * BINDINGS as usize);
+            for (&(bufs, slot_i), &set) in unique_keys.iter().zip(&allocated_sets) {
+                for (binding, &b) in bufs.iter().enumerate() {
                     infos.push(
                         vk::DescriptorBufferInfo::default()
-                            .buffer(plan.buffers[b].0)
+                            .buffer(buffer_bindings[b][slot_i])
                             .range(vk::WHOLE_SIZE),
                     );
-                    targets.push((dispatch.set, binding as u32));
+                    targets.push((set, binding as u32));
                 }
             }
             let writes: Vec<_> = targets
@@ -904,10 +1502,166 @@ impl Plan {
                         .buffer_info(std::slice::from_ref(info))
                 })
                 .collect();
-            d.update_descriptor_sets(&writes, &[]);
+            if !writes.is_empty() {
+                d.update_descriptor_sets(&writes, &[]);
+            }
+            for (dispatch, idxs) in prepared.steps.iter_mut().flatten().zip(dispatch_key_idx) {
+                dispatch.sets = [allocated_sets[idxs[0]], allocated_sets[idxs[1]]];
+            }
         }
-        plan.steps = steps;
+        plan.steps = prepared.steps;
         Ok(plan)
+    }
+
+    pub fn new_with_bank(
+        owner: Arc<dyn DeviceOwner>,
+        model: &Model,
+        input: [u32; 2],
+        precision: Precision,
+        budget: u64,
+        bank: Arc<PipelineBank>,
+    ) -> Result<Plan> {
+        Self::new_with_bank_options(owner, model, input, precision, budget, bank, false)
+    }
+
+    pub(crate) fn new_with_bank_options(
+        owner: Arc<dyn DeviceOwner>,
+        model: &Model,
+        input: [u32; 2],
+        precision: Precision,
+        budget: u64,
+        bank: Arc<PipelineBank>,
+        luma_only: bool,
+    ) -> Result<Plan> {
+        Self::new_with_bank_full(
+            owner, model, input, precision, budget, bank, luma_only, false, false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_bank_full(
+        owner: Arc<dyn DeviceOwner>,
+        model: &Model,
+        input: [u32; 2],
+        precision: Precision,
+        budget: u64,
+        bank: Arc<PipelineBank>,
+        luma_only: bool,
+        keep_input: bool,
+        ping_pong_output: bool,
+    ) -> Result<Plan> {
+        let prepared = Self::prepare_options(
+            &*owner, model, input, precision, budget, keep_input, luma_only,
+        )?;
+        let d = owner.device();
+        let limits = owner.limits();
+        let weights = prepared.weights;
+        let sizes = prepared
+            .layout
+            .buffer_bytes
+            .iter()
+            .copied()
+            .chain([prepared.blob.len() as u64 * 4]);
+        let mut owned_buffers = Vec::new();
+        let mut shared_memories = Vec::new();
+        let mut allocated = 0u64;
+        let check = (|| -> Result<()> {
+            for size in sizes {
+                let buffer = create_buffer(d, size)?;
+                owned_buffers.push((buffer, vk::DeviceMemory::null()));
+                let req = unsafe { d.get_buffer_memory_requirements(buffer) };
+                if req.size > u64::from(limits.max_storage_buffer_range) {
+                    return Err(inv(
+                        "a buffer exceeds the storage buffer range of the device",
+                    ));
+                }
+                allocated += req.size;
+            }
+            if ping_pong_output {
+                let extra_size = prepared.layout.buffer_bytes[prepared.output_idx];
+                let buffer = create_buffer(d, extra_size)?;
+                owned_buffers.push((buffer, vk::DeviceMemory::null()));
+                let req = unsafe { d.get_buffer_memory_requirements(buffer) };
+                if req.size > u64::from(limits.max_storage_buffer_range) {
+                    return Err(inv(
+                        "a buffer exceeds the storage buffer range of the device",
+                    ));
+                }
+                allocated += req.size;
+            }
+            debug_assert!(allocated >= prepared.layout.total_bytes);
+            if allocated > budget {
+                return Err(Error::TooLarge {
+                    needed: allocated,
+                    budget,
+                });
+            }
+            let local = [
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                vk::MemoryPropertyFlags::empty(),
+            ];
+            let mut act_bufs = Vec::with_capacity(owned_buffers.len().saturating_sub(1));
+            for (i, &(buf, _)) in owned_buffers.iter().enumerate() {
+                if i != weights {
+                    act_bufs.push(buf);
+                }
+            }
+            shared_memories = allocate_buffers_suballocated(&*owner, &act_bufs, &local)?;
+            let blob_bytes = unsafe {
+                std::slice::from_raw_parts(
+                    prepared.blob.as_ptr().cast::<u8>(),
+                    prepared.blob.len() * 4,
+                )
+            };
+            owned_buffers[weights].1 =
+                upload_initial(&*owner, owned_buffers[weights].0, blob_bytes)?;
+            Ok(())
+        })();
+        if let Err(e) = check {
+            unsafe {
+                for &(buffer, memory) in &owned_buffers {
+                    d.destroy_buffer(buffer, None);
+                    if memory != vk::DeviceMemory::null() {
+                        d.free_memory(memory, None);
+                    }
+                }
+                for memory in shared_memories {
+                    d.free_memory(memory, None);
+                }
+            }
+            return Err(e);
+        }
+        let base_count = prepared.layout.buffer_bytes.len() + 1;
+        let extra_out = ping_pong_output.then(|| owned_buffers[base_count].0);
+        let bindings = owned_buffers[..base_count]
+            .iter()
+            .enumerate()
+            .map(|(i, &(b, _))| {
+                if i == prepared.output_idx
+                    && let Some(ext) = extra_out
+                {
+                    [b, ext]
+                } else {
+                    [b, b]
+                }
+            })
+            .collect();
+        let mut plan = Self::finalize_with_shared(
+            owner,
+            bank,
+            None,
+            prepared,
+            bindings,
+            owned_buffers,
+            shared_memories,
+            allocated,
+        )?;
+        plan.keep_input = keep_input;
+        Ok(plan)
+    }
+
+    pub(crate) fn set_slot(&mut self, slot: usize) {
+        self.slot = slot.min(1);
     }
 
     /// Sum of the memory requirements of every buffer, checked against the budget before any allocation.
@@ -1002,9 +1756,297 @@ impl Plan {
         self.input_packed
     }
 
-    /// The output buffer and its bytes, cropped to `output_size`, tightly packed in the activation layout.
+    /// The output buffer and its bytes, cropped to `output_size`, tightly packed in the activation layout
+    /// (the active ping-pong output when paired outputs are enabled).
     pub fn output(&self) -> (vk::Buffer, u64) {
-        self.output
+        self.outputs[self.slot]
+    }
+
+    pub fn output_pair(&self) -> Option<[(vk::Buffer, u64); 2]> {
+        (self.outputs[0].0 != self.outputs[1].0).then_some(self.outputs)
+    }
+
+    pub fn output_slot(&self) -> usize {
+        self.slot
+    }
+
+    pub fn set_output_slot(&mut self, slot: usize) {
+        self.set_slot(slot);
+    }
+
+    pub fn preserves_input(&self) -> bool {
+        self.keep_input
+    }
+
+    /// Configures conditional indirect dispatch reading `flag_buf[flag_word]` for `record_if_nonzero`.
+    pub fn enable_dup_gate(&mut self, flag_buf: vk::Buffer, flag_word: u32) -> Result<()> {
+        if flag_buf == vk::Buffer::null() {
+            return Ok(());
+        }
+        if let Some(old) = self.dup_gate.take() {
+            let d = self.owner.device();
+            unsafe {
+                d.destroy_descriptor_pool(old.pool, None);
+                d.destroy_buffer(old.template.0, None);
+                d.free_memory(old.template.1, None);
+                d.destroy_buffer(old.indirect.0, None);
+                d.free_memory(old.indirect.1, None);
+            }
+        }
+        let gp = self.bank.gate_pipeline()?;
+        let mut template_words = Vec::<u32>::new();
+        let mut offsets = Vec::with_capacity(self.steps.len());
+        let mut total_dispatches = 0u32;
+        for step in &self.steps {
+            let mut step_offs = Vec::with_capacity(step.len());
+            for dispatch in step {
+                step_offs.push(u64::from(total_dispatches) * 12);
+                template_words.extend_from_slice(&dispatch.groups);
+                total_dispatches += 1;
+            }
+            offsets.push(step_offs);
+        }
+        let buf_bytes = (u64::from(total_dispatches) * 12).max(16);
+        let d = self.owner.device();
+        let template_buf = create_buffer(d, buf_bytes)?;
+        let template_bytes = unsafe {
+            std::slice::from_raw_parts(
+                template_words.as_ptr().cast::<u8>(),
+                template_words.len() * 4,
+            )
+        };
+        let template_mem = match upload_initial(&*self.owner, template_buf, template_bytes) {
+            Ok(m) => m,
+            Err(e) => {
+                unsafe { d.destroy_buffer(template_buf, None) };
+                return Err(e);
+            }
+        };
+        let indirect_buf = match create_buffer_with_usage(
+            d,
+            buf_bytes,
+            vk::BufferUsageFlags::STORAGE_BUFFER
+                | vk::BufferUsageFlags::INDIRECT_BUFFER
+                | vk::BufferUsageFlags::TRANSFER_DST,
+        ) {
+            Ok(b) => b,
+            Err(e) => {
+                unsafe {
+                    d.destroy_buffer(template_buf, None);
+                    d.free_memory(template_mem, None);
+                }
+                return Err(e);
+            }
+        };
+        let local = [
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            vk::MemoryPropertyFlags::empty(),
+        ];
+        let indirect_mem = match allocate_for(&*self.owner, indirect_buf, &local) {
+            Ok(m) => m,
+            Err(e) => {
+                unsafe {
+                    d.destroy_buffer(indirect_buf, None);
+                    d.destroy_buffer(template_buf, None);
+                    d.free_memory(template_mem, None);
+                }
+                return Err(e);
+            }
+        };
+        let pool = unsafe {
+            d.create_descriptor_pool(
+                &vk::DescriptorPoolCreateInfo::default()
+                    .max_sets(1)
+                    .pool_sizes(&[vk::DescriptorPoolSize::default()
+                        .ty(vk::DescriptorType::STORAGE_BUFFER)
+                        .descriptor_count(3)]),
+                None,
+            )
+        };
+        let pool = match pool {
+            Ok(p) => p,
+            Err(e) => {
+                unsafe {
+                    d.destroy_buffer(indirect_buf, None);
+                    d.free_memory(indirect_mem, None);
+                    d.destroy_buffer(template_buf, None);
+                    d.free_memory(template_mem, None);
+                }
+                return Err(e.into());
+            }
+        };
+        let set = match unsafe {
+            d.allocate_descriptor_sets(
+                &vk::DescriptorSetAllocateInfo::default()
+                    .descriptor_pool(pool)
+                    .set_layouts(&[gp.set_layout]),
+            )
+        } {
+            Ok(s) => s[0],
+            Err(e) => {
+                unsafe {
+                    d.destroy_descriptor_pool(pool, None);
+                    d.destroy_buffer(indirect_buf, None);
+                    d.free_memory(indirect_mem, None);
+                    d.destroy_buffer(template_buf, None);
+                    d.free_memory(template_mem, None);
+                }
+                return Err(e.into());
+            }
+        };
+        let infos = [
+            vk::DescriptorBufferInfo::default()
+                .buffer(flag_buf)
+                .range(vk::WHOLE_SIZE),
+            vk::DescriptorBufferInfo::default()
+                .buffer(template_buf)
+                .range(buf_bytes),
+            vk::DescriptorBufferInfo::default()
+                .buffer(indirect_buf)
+                .range(buf_bytes),
+        ];
+        let writes: Vec<_> = infos
+            .iter()
+            .enumerate()
+            .map(|(i, info)| {
+                vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(i as u32)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(std::slice::from_ref(info))
+            })
+            .collect();
+        unsafe { d.update_descriptor_sets(&writes, &[]) };
+        self.dup_gate = Some(DupGate {
+            gp,
+            pool,
+            set,
+            template: (template_buf, template_mem),
+            indirect: (indirect_buf, indirect_mem),
+            offsets,
+            total_dispatches,
+            flag_word,
+        });
+        Ok(())
+    }
+
+    /// Records `steps` via conditional `vkCmdDispatchIndirect` reading the gate flag; returns
+    /// `Ok(false)` if no gate is attached or any step in `steps` has non-zero `dispatch.base`.
+    /// # Safety
+    /// Same as [`Self::record`], plus `flag_buf` passed to `enable_dup_gate` is readable on GPU.
+    pub unsafe fn record_if_nonzero(
+        &mut self,
+        cb: vk::CommandBuffer,
+        steps: Range<usize>,
+    ) -> Result<bool> {
+        if steps.start > steps.end || steps.end > self.steps.len() {
+            return Err(inv("step range out of bounds"));
+        }
+        let Some(gate) = &self.dup_gate else {
+            return Ok(false);
+        };
+        if self.steps[steps.clone()]
+            .iter()
+            .flatten()
+            .any(|d| d.base != [0; 3])
+        {
+            return Ok(false);
+        }
+        let d = self.owner.device();
+        unsafe {
+            d.cmd_pipeline_barrier(
+                cb,
+                vk::PipelineStageFlags::COMPUTE_SHADER
+                    | vk::PipelineStageFlags::TRANSFER
+                    | vk::PipelineStageFlags::DRAW_INDIRECT,
+                vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[vk::MemoryBarrier::default()
+                    .src_access_mask(
+                        vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE,
+                    )
+                    .dst_access_mask(
+                        vk::AccessFlags::SHADER_READ
+                            | vk::AccessFlags::SHADER_WRITE
+                            | vk::AccessFlags::TRANSFER_READ
+                            | vk::AccessFlags::TRANSFER_WRITE,
+                    )],
+                &[],
+                &[],
+            );
+            if gate.total_dispatches > 0 {
+                d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, gate.gp.pipeline);
+                d.cmd_bind_descriptor_sets(
+                    cb,
+                    vk::PipelineBindPoint::COMPUTE,
+                    gate.gp.layout,
+                    0,
+                    &[gate.set],
+                    &[],
+                );
+                let push = [gate.flag_word, gate.total_dispatches];
+                let push_bytes = std::slice::from_raw_parts(push.as_ptr().cast::<u8>(), 8);
+                d.cmd_push_constants(
+                    cb,
+                    gate.gp.layout,
+                    vk::ShaderStageFlags::COMPUTE,
+                    0,
+                    push_bytes,
+                );
+                d.cmd_dispatch(cb, gate.total_dispatches.div_ceil(64), 1, 1);
+                d.cmd_pipeline_barrier(
+                    cb,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::PipelineStageFlags::DRAW_INDIRECT | vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &[vk::MemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                        .dst_access_mask(
+                            vk::AccessFlags::INDIRECT_COMMAND_READ
+                                | vk::AccessFlags::SHADER_READ
+                                | vk::AccessFlags::SHADER_WRITE,
+                        )],
+                    &[],
+                    &[],
+                );
+            }
+            let mut last_pipeline = vk::Pipeline::null();
+            let mut last_set = vk::DescriptorSet::null();
+            for (n, step) in steps.enumerate() {
+                for (j, dispatch) in self.steps[step].iter().enumerate() {
+                    if !(dispatch.chain && n > 0 && j == 0) && !(n == 0 && j == 0) {
+                        barrier_compute(d, cb);
+                    }
+                    let pipeline = self.pipelines[dispatch.pipeline];
+                    if pipeline != last_pipeline {
+                        d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline);
+                        last_pipeline = pipeline;
+                    }
+                    let set = dispatch.sets[self.slot];
+                    if set != last_set {
+                        d.cmd_bind_descriptor_sets(
+                            cb,
+                            vk::PipelineBindPoint::COMPUTE,
+                            self.bank.layout,
+                            0,
+                            &[set],
+                            &[],
+                        );
+                        last_set = set;
+                    }
+                    d.cmd_push_constants(
+                        cb,
+                        self.bank.layout,
+                        vk::ShaderStageFlags::COMPUTE,
+                        0,
+                        &dispatch.push,
+                    );
+                    d.cmd_dispatch_indirect(cb, gate.indirect.0, gate.offsets[step][j]);
+                }
+            }
+            barrier(d, cb);
+        }
+        Ok(true)
     }
 
     /// Channels, height, width of the input the plan was made for.
@@ -1015,6 +2057,11 @@ impl Plan {
     /// Channels, height, width of the output.
     pub fn output_size(&self) -> [u32; 3] {
         self.output_size
+    }
+
+    /// Whether the output buffer holds packed scalar luma floats (without chroma channels).
+    pub fn luma_only(&self) -> bool {
+        self.luma_only
     }
 
     /// Records the dispatches of `steps` (with the barriers between them and one after the last) into `cb`.
@@ -1032,10 +2079,23 @@ impl Plan {
         steps: Range<usize>,
         queries: Option<(vk::QueryPool, u32)>,
     ) -> Result<()> {
+        unsafe { self.record_inner(cb, steps, queries, true, true) }
+    }
+
+    pub(crate) unsafe fn record_inner(
+        &mut self,
+        cb: vk::CommandBuffer,
+        steps: Range<usize>,
+        queries: Option<(vk::QueryPool, u32)>,
+        entry_barrier: bool,
+        exit_barrier: bool,
+    ) -> Result<()> {
         if steps.start > steps.end || steps.end > self.steps.len() {
             return Err(inv("step range out of bounds"));
         }
         let d = self.owner.device();
+        let mut last_pipeline = vk::Pipeline::null();
+        let mut last_set = vk::DescriptorSet::null();
         unsafe {
             if let Some((pool, first)) = queries {
                 d.cmd_write_timestamp(cb, vk::PipelineStageFlags::TOP_OF_PIPE, pool, first);
@@ -1045,21 +2105,31 @@ impl Plan {
                     // A band after another band of the same value reads only what the steps before the
                     // first band wrote; the barrier before that one covers it.
                     if !(dispatch.chain && n > 0 && j == 0) {
-                        barrier(d, cb);
+                        if n == 0 && j == 0 {
+                            if entry_barrier {
+                                barrier(d, cb);
+                            }
+                        } else {
+                            barrier_compute(d, cb);
+                        }
                     }
-                    d.cmd_bind_pipeline(
-                        cb,
-                        vk::PipelineBindPoint::COMPUTE,
-                        self.pipelines[dispatch.pipeline],
-                    );
-                    d.cmd_bind_descriptor_sets(
-                        cb,
-                        vk::PipelineBindPoint::COMPUTE,
-                        self.bank.layout,
-                        0,
-                        &[dispatch.set],
-                        &[],
-                    );
+                    let pipeline = self.pipelines[dispatch.pipeline];
+                    if pipeline != last_pipeline {
+                        d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline);
+                        last_pipeline = pipeline;
+                    }
+                    let set = dispatch.sets[self.slot];
+                    if set != last_set {
+                        d.cmd_bind_descriptor_sets(
+                            cb,
+                            vk::PipelineBindPoint::COMPUTE,
+                            self.bank.layout,
+                            0,
+                            &[set],
+                            &[],
+                        );
+                        last_set = set;
+                    }
                     d.cmd_push_constants(
                         cb,
                         self.bank.layout,
@@ -1084,7 +2154,9 @@ impl Plan {
                     );
                 }
             }
-            barrier(d, cb);
+            if exit_barrier {
+                barrier(d, cb);
+            }
         }
         Ok(())
     }
@@ -1094,8 +2166,20 @@ impl Drop for Plan {
     fn drop(&mut self) {
         let d = self.owner.device();
         unsafe {
+            if let Some(gate) = self.dup_gate.take() {
+                d.destroy_descriptor_pool(gate.pool, None);
+                d.destroy_buffer(gate.template.0, None);
+                d.free_memory(gate.template.1, None);
+                d.destroy_buffer(gate.indirect.0, None);
+                d.free_memory(gate.indirect.1, None);
+            }
             for &(buffer, memory) in &self.buffers {
                 d.destroy_buffer(buffer, None);
+                if memory != vk::DeviceMemory::null() {
+                    d.free_memory(memory, None);
+                }
+            }
+            for &memory in &self.shared_memories {
                 if memory != vk::DeviceMemory::null() {
                     d.free_memory(memory, None);
                 }
@@ -1340,7 +2424,7 @@ impl Plan {
                 None,
             )?;
             scratch.fence = d.create_fence(&vk::FenceCreateInfo::default(), None)?;
-            for size in [self.input.1, self.output.1] {
+            for size in [self.input.1, self.output().1] {
                 let buffer = create_buffer(d, size)?;
                 scratch.staging.push((buffer, vk::DeviceMemory::null()));
                 let memory = allocate_for(&*owner, buffer, &host_flags())?;
@@ -1385,9 +2469,9 @@ impl Plan {
                 if i == last {
                     d.cmd_copy_buffer(
                         cb,
-                        self.output.0,
+                        self.output().0,
                         stage_out.0,
-                        &[vk::BufferCopy::default().size(self.output.1)],
+                        &[vk::BufferCopy::default().size(self.output().1)],
                     );
                 }
                 d.end_command_buffer(cb)?;
@@ -1412,11 +2496,15 @@ impl Plan {
             d.wait_for_fences(&[scratch.fence], true, u64::MAX)?;
             scratch.in_flight = false;
             let ptr = d
-                .map_memory(stage_out.1, 0, self.output.1, vk::MemoryMapFlags::empty())?
+                .map_memory(stage_out.1, 0, self.output().1, vk::MemoryMapFlags::empty())?
                 .cast::<f32>();
-            let mut out = vec![0.0f32; self.output.1 as usize / 4];
+            let mut out = vec![0.0f32; self.output().1 as usize / 4];
             std::ptr::copy_nonoverlapping(ptr, out.as_mut_ptr(), out.len());
             d.unmap_memory(stage_out.1);
+            if self.luma_only {
+                out.truncate((self.output_size[1] * self.output_size[2]) as usize);
+                return Ok(out);
+            }
             Ok(pack::unpack_quads(&out, self.output_size))
         }
     }
@@ -1650,8 +2738,33 @@ impl rpv_image_vk::production::NeuralNet for Plan {
     fn output(&self) -> (vk::Buffer, u64) {
         Plan::output(self)
     }
+    fn output_pair(&self) -> Option<[(vk::Buffer, u64); 2]> {
+        Plan::output_pair(self)
+    }
+    fn output_slot(&self) -> usize {
+        Plan::output_slot(self)
+    }
+    fn set_output_slot(&mut self, slot: usize) {
+        Plan::set_output_slot(self, slot)
+    }
+    fn preserves_input(&self) -> bool {
+        Plan::preserves_input(self)
+    }
+    fn enable_dup_gate(
+        &mut self,
+        flag_buf: vk::Buffer,
+        flag_word: u32,
+    ) -> rpv_image_vk::Result<()> {
+        Plan::enable_dup_gate(self, flag_buf, flag_word).map_err(|e| match e {
+            Error::Vulkan(v) => rpv_image_vk::Error::Vulkan(v),
+            _ => rpv_image_vk::Error::Invalid("neural duplicate gate"),
+        })
+    }
     fn output_size(&self) -> [u32; 3] {
         Plan::output_size(self)
+    }
+    fn luma_only(&self) -> bool {
+        Plan::luma_only(self)
     }
     fn steps(&self) -> usize {
         Plan::steps(self)
@@ -1664,6 +2777,16 @@ impl rpv_image_vk::production::NeuralNet for Plan {
         unsafe { Plan::record(self, cb, steps, None) }.map_err(|e| match e {
             Error::Vulkan(v) => rpv_image_vk::Error::Vulkan(v),
             _ => rpv_image_vk::Error::Invalid("neural network step range"),
+        })
+    }
+    unsafe fn record_if_nonzero(
+        &mut self,
+        cb: vk::CommandBuffer,
+        steps: Range<usize>,
+    ) -> rpv_image_vk::Result<bool> {
+        unsafe { Plan::record_if_nonzero(self, cb, steps) }.map_err(|e| match e {
+            Error::Vulkan(v) => rpv_image_vk::Error::Vulkan(v),
+            _ => rpv_image_vk::Error::Invalid("neural network indirect step range"),
         })
     }
 }

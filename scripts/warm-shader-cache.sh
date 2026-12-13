@@ -29,7 +29,9 @@ if [[ ${#files[@]} = 0 ]]; then
         kind=$(ffprobe -v error -select_streams v:0 -show_entries \
             stream=codec_name,height,pix_fmt,color_transfer -of csv=p=0 "$file" 2>/dev/null | head -1) || continue
         IFS=, read -r codec height depth transfer <<<"$kind"
-        key="$codec $depth $((${height:-0} <= 720)) $transfer"
+        h=${height:-0}
+        if (( h <= 576 )); then bucket=sd; elif (( h <= 800 )); then bucket=720; else bucket=hd; fi
+        key="$codec $depth $bucket $transfer"
         [[ -n ${codec:-} && -z ${seen[$key]:-} ]] || continue
         seen[$key]=1
         files+=("$file")

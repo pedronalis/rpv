@@ -38,7 +38,7 @@ const SAMPLES: [sample::SampleKey; 15] = [
     (3, 1, false, false),
 ];
 
-const SHADERS: [&str; 10] = [
+const SHADERS: [&str; 11] = [
     "conv",
     "shuffle",
     "unshuffle",
@@ -49,6 +49,7 @@ const SHADERS: [&str; 10] = [
     "bundle",
     "frame_in",
     "frame_out",
+    "gate",
 ];
 
 /// SPIR-V 1.6 is what makes naga emit OpSDot (`dot4I8Packed`) instead of its polyfill.
@@ -157,8 +158,18 @@ fn main() {
         if words.contains(&"add") {
             epis.push(variant::Epi::Add);
         }
+        if words.contains(&"addy") {
+            epis.push(variant::Epi::AddY);
+        }
+        if words.contains(&"shuffle2xadd") {
+            epis.push(variant::Epi::Shuffle2xAdd);
+        }
         for epi in epis {
-            for (fout, pout) in [(true, false), (false, true), (true, true)] {
+            let io_modes: &[(bool, bool)] = match epi {
+                variant::Epi::Shuffle2xAdd | variant::Epi::AddY => &[(true, false)],
+                _ => &[(true, false), (false, true), (true, true)],
+            };
+            for &(fout, pout) in io_modes {
                 let key = variant::Key {
                     cin: v[0],
                     cout: v[1],

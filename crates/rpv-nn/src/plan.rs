@@ -15,6 +15,7 @@ pub(crate) struct Layout {
     pub packed_of: Vec<usize>,
     pub buffer_bytes: Vec<u64>,
     pub total_bytes: u64,
+    pub luma_only: bool,
 }
 
 /// Bytes of one activation in the vec4 layout.
@@ -55,11 +56,23 @@ impl Model {
     }
 
     /// [`Model::plan`] with the forms each value exists in.
+    #[cfg(test)]
     pub(crate) fn plan_with(
         &self,
         [width, height]: [u32; 2],
         budget: u64,
         forms: &Forms,
+    ) -> Result<Layout> {
+        self.plan_with_input_pinned([width, height], budget, forms, false)
+    }
+
+    /// [`Model::plan_with`], optionally pinning buffer `0` (`keep_input`: input `0` is never recycled).
+    pub(crate) fn plan_with_input_pinned(
+        &self,
+        [width, height]: [u32; 2],
+        budget: u64,
+        forms: &Forms,
+        keep_input: bool,
     ) -> Result<Layout> {
         if width == 0 || height == 0 {
             return Err(inv("empty input"));
@@ -129,6 +142,9 @@ impl Model {
             shapes.push(s);
         }
         let mut output_shape = shapes[self.output];
+        if forms.luma_only {
+            output_shape[0] = 1;
+        }
         if self.crop_to_scale {
             output_shape[1] = output_shape[1].min(mul(height, self.scale)?);
             output_shape[2] = output_shape[2].min(mul(width, self.scale)?);
@@ -165,11 +181,17 @@ impl Model {
             // A folded tail reads its extra sources at the step of the convolution.
             if matches!(
                 forms.tail[i].epi,
-                crate::variant::Epi::Attn | crate::variant::Epi::ResF | crate::variant::Epi::Add
+                crate::variant::Epi::Attn
+                    | crate::variant::Epi::ResF
+                    | crate::variant::Epi::Add
+                    | crate::variant::Epi::AddY
             ) {
                 for x in forms.tail[i].sources {
                     readers_float[x] = readers_float[x].max(i);
                 }
+            } else if forms.tail[i].epi == crate::variant::Epi::Shuffle2xAdd {
+                let src_in = forms.tail[i].sources[0];
+                readers_float[src_in] = readers_float[src_in].max(i);
             }
             if let Some((sources, _)) = forms.shuffle_add[i] {
                 for x in sources {
@@ -182,15 +204,23 @@ impl Model {
             let birth = forms.producer[v];
             if forms.float[v] {
                 // A float form the packing pass reads is read at the producing step.
-                let d = if v == self.output {
+                let d = if v == self.output || (v == 0 && keep_input) {
                     usize::MAX
                 } else {
                     readers_float[v].max(birth)
                 };
+                let bytes = if forms.luma_only && v == self.output {
+                    u64::from(shapes[v][1])
+                        .checked_mul(u64::from(shapes[v][2]))
+                        .and_then(|p| p.div_ceil(4).checked_mul(16))
+                        .ok_or_else(|| inv("tensor too large"))?
+                } else {
+                    tensor_bytes(shapes[v])?
+                };
                 objects.push(Object {
                     value: v,
                     packed: false,
-                    bytes: tensor_bytes(shapes[v])?,
+                    bytes,
                     birth,
                     death: d,
                 });
@@ -285,6 +315,7 @@ impl Model {
             packed_of,
             buffer_bytes,
             total_bytes,
+            luma_only: forms.luma_only,
         })
     }
 }

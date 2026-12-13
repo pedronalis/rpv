@@ -6,7 +6,11 @@
 //! and the head run once per picture and the pair (previous, new) runs the five blocks and the final pass.
 use crate::{
     Error, Model, NN_BUDGET, Plan, Precision, Result,
-    exec::{allocate_for, barrier, create_buffer, measure, one_shot},
+    exec::{
+        PipelineBank, ScratchPool, UploadBatch, allocate_for, barrier, barrier_compute,
+        create_buffer, measure, one_shot,
+    },
+    frame::FRAME_IN_SETS,
     inv,
     rife_wgsl::{self, SCALES},
     sha256,
@@ -16,8 +20,8 @@ use rpv_image_vk::production::DeviceOwner;
 use serde_json::Value;
 use std::{ops::Range, path::Path, sync::Arc};
 
-/// The compiled passes in pipeline order: colour, input 0..=4, final, fit, hold (`rife_wgsl::passes`).
-static PASSES: [&[u8]; 9] = [
+/// The compiled passes in pipeline order: colour, input 0..=4, final, fit, hold, colour_yuv, final_420 (`rife_wgsl::passes`).
+static PASSES: [&[u8]; 11] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-colour.spv.z")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-input0.spv.z")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-input1.spv.z")),
@@ -27,10 +31,37 @@ static PASSES: [&[u8]; 9] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-final.spv.z")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-fit.spv.z")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-hold.spv.z")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-colour_yuv.spv.z")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-rife-final_420.spv.z")),
 ];
 const BINDINGS: u32 = 12;
-/// Picture width and height, padded width and height, `zero`, `hold`, `matrix`, `full`.
-const PUSH_BYTES: usize = 32;
+/// Picture width and height, padded width and height, `zero`, `hold` flags, `matrix`, `full`, plus optional `ten` and `uv` for `final_420`.
+const PUSH_BYTES: usize = 40;
+/// `colour_yuv` push constants: 8 shared `HEADER` words + `cx`, `cy`, `scale`, `unit`.
+const PUSH_BYTES_YUV: usize = 48;
+
+/// Build-time/runner options for [`Rife`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RifeOptions {
+    pub hold: bool,
+    /// Keep all 208 output channels on `block4` (needed only when inspecting `block4_k2` feature channels).
+    pub keep_block4_feat: bool,
+    /// Replace `FrameIn` + `colour` with fused `colour_yuv` reading decoded Y/UV textures directly.
+    pub fused_frame_in: bool,
+    /// Replace `final` + `FrameOut` with fused `final_420` when `width % 4 == 0` (falls back to unfused otherwise).
+    pub fused_frame_out: bool,
+}
+
+impl Default for RifeOptions {
+    fn default() -> Self {
+        Self {
+            hold: rife_hold(),
+            keep_block4_feat: false,
+            fused_frame_in: false,
+            fused_frame_out: false,
+        }
+    }
+}
 
 /// Y'CbCr color matrix used by RIFE's colour and final passes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -314,9 +345,9 @@ impl Cache {
         Ok(())
     }
 
-    /// `step` of the last push was recorded; `last`: it is the final pass.
-    pub(crate) fn recorded(&mut self, step: Step, last: bool) {
-        if step == Step::Features && self.stored == Stored::Nothing {
+    /// `step` of the last push was recorded; `head_last` is the index of the last `Head` step, `last` is the final pass.
+    pub(crate) fn recorded(&mut self, step: Step, head_last: usize, last: bool) {
+        if step == Step::Head(head_last) && self.stored == Stored::Nothing {
             self.stored = Stored::Recorded;
             self.counters.heads += 1;
         }
@@ -373,20 +404,17 @@ impl Cache {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Step {
-    /// A pass: 0 colour, 1 + i block i's input, 6 final, 7 fit, 8 hold.
+    /// A pass: 0 colour / colour_yuv, 1 + i block i's input, 6 final / final_420, 7 fit, 8 hold.
     Pass(usize),
     Head(usize),
-    /// The copy of the head output into the newest slot.
-    Features,
     Block(usize, usize),
 }
 
 /// The steps for a head of `head` steps and blocks of `blocks` steps, and how many of them a pushed picture alone
-/// runs (colour, head, features); the rest is the pair.
+/// runs (colour, head); the rest is the pair.
 pub(crate) fn step_list(head: usize, blocks: [usize; 5], hold: bool) -> (Vec<Step>, usize) {
     let mut v = vec![Step::Pass(0)];
     v.extend((0..head).map(Step::Head));
-    v.push(Step::Features);
     let push = v.len();
     for (i, &n) in blocks.iter().enumerate() {
         v.push(Step::Pass(1 + i));
@@ -400,6 +428,68 @@ pub(crate) fn step_list(head: usize, blocks: [usize; 5], hold: bool) -> (Vec<Ste
     (v, push)
 }
 
+/// Owned Vulkan resources cleaned up on Drop even if initialization fails before returning `Rife`.
+struct YuvInputPass {
+    owner: Arc<dyn DeviceOwner>,
+    pipeline: vk::Pipeline,
+    set_layout: vk::DescriptorSetLayout,
+    layout: vk::PipelineLayout,
+    pool: vk::DescriptorPool,
+    sets: [[vk::DescriptorSet; FRAME_IN_SETS]; 2],
+    next: [usize; 2],
+    pending_views: Option<[vk::ImageView; 2]>,
+    pending_layout: vk::ImageLayout,
+    push: [u8; PUSH_BYTES_YUV],
+}
+
+impl Drop for YuvInputPass {
+    fn drop(&mut self) {
+        let d = self.owner.device();
+        unsafe {
+            if self.pipeline != vk::Pipeline::null() {
+                d.destroy_pipeline(self.pipeline, None);
+            }
+            if self.pool != vk::DescriptorPool::null() {
+                d.destroy_descriptor_pool(self.pool, None);
+            }
+            if self.layout != vk::PipelineLayout::null() {
+                d.destroy_pipeline_layout(self.layout, None);
+            }
+            if self.set_layout != vk::DescriptorSetLayout::null() {
+                d.destroy_descriptor_set_layout(self.set_layout, None);
+            }
+        }
+    }
+}
+
+struct OwnedBufs {
+    owner: Arc<dyn DeviceOwner>,
+    bufs: Vec<(vk::Buffer, vk::DeviceMemory)>,
+}
+
+impl OwnedBufs {
+    fn new(owner: Arc<dyn DeviceOwner>) -> Self {
+        Self {
+            owner,
+            bufs: Vec::new(),
+        }
+    }
+}
+
+impl Drop for OwnedBufs {
+    fn drop(&mut self) {
+        let d = self.owner.device();
+        unsafe {
+            for &(buffer, memory) in &self.bufs {
+                d.destroy_buffer(buffer, None);
+                if memory != vk::DeviceMemory::null() {
+                    d.free_memory(memory, None);
+                }
+            }
+        }
+    }
+}
+
 /// RIFE 4.26 on a device for one picture size. Owns its plans, buffers, pipelines and descriptor sets; the
 /// caller keeps the device alive and idle (no submitted work using the runner) until it is dropped.
 pub struct Rife {
@@ -411,13 +501,17 @@ pub struct Rife {
     set_layout: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
     pool: vk::DescriptorPool,
-    /// Per pass, one set per slot of the newest picture.
+    /// Per pass (`0..=8`), one set per slot of the newest picture (`[0]` unused when `fused_frame_in`).
     sets: Vec<[vk::DescriptorSet; 2]>,
+    yuv_in: Option<YuvInputPass>,
+    fused_frame_out: bool,
+    ten: bool,
     groups: Vec<[u32; 3]>,
     steps: Vec<Step>,
     push_steps: usize,
     push: [u8; PUSH_BYTES],
     size: [u32; 2],
+    feat_bytes: u64,
     allocated: u64,
     cache: Cache,
 }
@@ -467,14 +561,49 @@ impl Rife {
         budget: u64,
         hold: bool,
     ) -> Result<Rife> {
+        Self::new_with_options(
+            owner,
+            manifest,
+            manifest_sha256,
+            size,
+            Some(source),
+            budget,
+            RifeOptions {
+                hold,
+                ..RifeOptions::default()
+            },
+        )
+    }
+
+    /// Loads RIFE 4.26 with explicit [`RifeOptions`] (pruning dead `block4` channels, fused YUV input,
+    /// and fused 4:2:0 output when width is a multiple of 4), sharing a single scratch pool across all
+    /// six neural plans and batch-uploading weights/parameters when a transfer queue is available.
+    pub fn new_with_options(
+        owner: Arc<dyn DeviceOwner>,
+        manifest: &Path,
+        manifest_sha256: &[u8; 32],
+        size: [u32; 2],
+        source: Option<(vk::Buffer, u64)>,
+        budget: u64,
+        options: RifeOptions,
+    ) -> Result<Rife> {
         let [w, h] = size;
         if w == 0 || h == 0 || w > 16384 || h > 16384 {
             return Err(inv("picture size"));
         }
         let quads = |a: u32, b: u32| u64::from(a) * u64::from(b) * 16;
-        if source.1 != quads(w, h) {
-            return Err(inv("source buffer is not the picture's size"));
-        }
+        let fused_frame_out = options.fused_frame_out && w.is_multiple_of(4);
+        let source_buf = if options.fused_frame_in {
+            vk::Buffer::null()
+        } else {
+            let Some((buf, bytes)) = source else {
+                return Err(inv("unfused RIFE requires a source buffer"));
+            };
+            if bytes != quads(w, h) {
+                return Err(inv("source buffer is not the picture's size"));
+            }
+            buf
+        };
         let read = |p: &Path| {
             let e = |e: std::io::Error| inv(format!("{}: {e}", p.display()));
             // Checked before opening: a FIFO would block, a huge file would be read whole before its hash fails.
@@ -491,125 +620,302 @@ impl Rife {
         let dir = manifest.parent().unwrap_or(Path::new("."));
         let load = |p: &Part| Model::parse(&read(&dir.join(&p.file))?, &p.sha256);
         let (pw, ph) = (w.div_ceil(64) * 64, h.div_ceil(64) * 64);
-        let mut used = 0u64;
         // The generic loop is 80-300 times slower than the packed variants: no int8, no RIFE.
         Plan::probe(&*owner)?;
-        let bank = Arc::new(crate::exec::PipelineBank::new(owner.clone())?);
-        let head = Plan::new_with_bank(
-            owner.clone(),
-            &load(&parts[0])?,
+        let bank = Arc::new(PipelineBank::new(owner.clone())?);
+
+        let head_model = load(&parts[0])?;
+        let head_prep = Plan::prepare(
+            &*owner,
+            &head_model,
             [pw, ph],
             Precision::Int8,
             budget,
-            bank.clone(),
+            true,
         )?;
-        used = used.saturating_add(head.allocated_bytes());
-        if head.input_shape() != [3, ph, pw]
-            || head.input_packed()
-            || head.input().1 != quads(pw, ph)
-            || head.output_size() != [16, ph / 2 + 1, pw / 2 + 1]
+        let head_in_idx = head_prep.layout.buffer_of[0];
+        if head_prep.input_shape != [3, ph, pw]
+            || head_prep.input_packed
+            || head_in_idx == usize::MAX
+            || head_in_idx == head_prep.output_idx
+            || head_prep.layout.buffer_bytes[head_in_idx] != quads(pw, ph)
+            || head_prep.output_size != [16, ph / 2 + 1, pw / 2 + 1]
         {
             return Err(inv("head: plan shapes differ from the passes"));
         }
-        let mut blocks = Vec::new();
+
+        let mut block_preps = Vec::with_capacity(5);
         for (i, &s) in SCALES.iter().enumerate() {
             let (gw, gh) = (pw / s, ph / s);
-            let plan = Plan::new_with_bank(
-                owner.clone(),
-                &load(&parts[1 + i])?,
-                [gw, gh],
-                Precision::Int8,
-                budget.saturating_sub(used),
-                bank.clone(),
-            )?;
-            used = used.saturating_add(plan.allocated_bytes());
+            let mut model = load(&parts[1 + i])?;
+            let expected_cout = if i == 4 && !options.keep_block4_feat {
+                model.prune_block4_feat()?;
+                80
+            } else {
+                208
+            };
+            let prep = Plan::prepare(&*owner, &model, [gw, gh], Precision::Int8, budget, false)?;
             let cin = rife_wgsl::kinds(i).len() as u32;
-            if !plan.input_packed()
-                || plan.input_shape() != [cin, gh, gw]
-                || plan.input().1 != u64::from(gw * gh * cin)
-                || plan.output_size() != [208, gh / 4 + 1, gw / 4 + 1]
+            if !prep.input_packed
+                || prep.input_shape != [cin, gh, gw]
+                || prep.layout.buffer_bytes[prep.layout.packed_of[0]] != u64::from(gw * gh * cin)
+                || prep.output_size != [expected_cout, gh / 4 + 1, gw / 4 + 1]
             {
                 return Err(inv(format!(
                     "block {i}: plan shapes differ from the passes"
                 )));
             }
-            blocks.push(plan);
+            block_preps.push(prep);
         }
-        let mut words = [w, h, pw, ph, 0, u32::from(hold), 0, 0]
-            .into_iter()
-            .flat_map(|x| x.to_le_bytes());
-        let (head_steps, block_steps) = (
-            head.steps(),
-            blocks.iter().map(Plan::steps).collect::<Vec<_>>(),
-        );
-        let (steps, push_steps) = step_list(head_steps, block_steps.try_into().unwrap(), hold);
-        let g = |a: u32, b: u32| [a.div_ceil(8), b.div_ceil(8), 1];
-        let mut r = Rife {
-            owner: owner.clone(),
-            head,
-            blocks,
-            buffers: Vec::new(),
-            pipelines: Vec::new(),
-            set_layout: vk::DescriptorSetLayout::null(),
-            layout: vk::PipelineLayout::null(),
-            pool: vk::DescriptorPool::null(),
-            sets: Vec::new(),
-            groups: std::iter::once(g(pw, ph))
-                .chain(SCALES.iter().map(|&s| g(pw / s, ph / s)))
-                .chain([g(w, h), [pw / 8, ph / 8, 1], g(pw / 32, ph / 32)])
-                .collect(),
-            steps,
-            push_steps,
-            push: std::array::from_fn(|_| words.next().unwrap()),
-            size,
-            allocated: used,
-            cache: Cache::default(),
-        };
+
+        // Assign all transient activation buffers across head + 5 blocks to shared ScratchPool slots
+        // sorted largest-first per plan so slot `k` covers every plan's `k`-th largest transient.
+        let mut head_scratch: Vec<(usize, u64)> = head_prep
+            .layout
+            .buffer_bytes
+            .iter()
+            .enumerate()
+            .filter(|&(idx, _)| idx != head_in_idx && idx != head_prep.output_idx)
+            .map(|(idx, &sz)| (idx, sz))
+            .collect();
+        head_scratch.sort_by_key(|a| std::cmp::Reverse(a.1));
+
+        let mut block_scratches: Vec<Vec<(usize, u64)>> = Vec::with_capacity(5);
+        let mut max_slots = head_scratch.len();
+        for prep in &block_preps {
+            let mut s: Vec<(usize, u64)> = prep
+                .layout
+                .buffer_bytes
+                .iter()
+                .enumerate()
+                .filter(|&(idx, _)| idx != prep.output_idx)
+                .map(|(idx, &sz)| (idx, sz))
+                .collect();
+            s.sort_by_key(|a| std::cmp::Reverse(a.1));
+            max_slots = max_slots.max(s.len());
+            block_scratches.push(s);
+        }
+
+        let mut scratch_sizes = vec![0u64; max_slots];
+        for (slot, &(_, sz)) in head_scratch.iter().enumerate() {
+            scratch_sizes[slot] = scratch_sizes[slot].max(sz);
+        }
+        for s in &block_scratches {
+            for (slot, &(_, sz)) in s.iter().enumerate() {
+                scratch_sizes[slot] = scratch_sizes[slot].max(sz);
+            }
+        }
+
         let d = owner.device();
         let limits = owner.limits();
-        let feat = r.head.output().1;
-        // Create all 12 RIFE-owned buffers first (5 image/feature, 5 PRM, 2 fit/hold) and
-        // check their combined memory requirements against `budget` before allocating VRAM.
-        let aux_sizes: Vec<u64> = [quads(pw, ph), quads(pw, ph), feat, feat, quads(w, h)]
-            .into_iter()
-            .chain(parts[1..].iter().map(|p| p.params.len() as u64 * 4))
-            .chain([quads(pw / 8, ph / 8) * 4, quads(pw / 32, ph / 32)])
-            .collect();
-        for bytes in aux_sizes {
+        let mut used = 0u64;
+        let mut scratch = ScratchPool::new_unallocated(
+            owner.clone(),
+            &scratch_sizes,
+            limits.max_storage_buffer_range,
+            &mut used,
+        )?;
+
+        let mut owned_weights = OwnedBufs::new(owner.clone());
+        let mut owned_block_outs = OwnedBufs::new(owner.clone());
+        let create_checked = |bytes: u64, dest: &mut OwnedBufs, used: &mut u64| -> Result<()> {
             let buf = create_buffer(d, bytes)?;
-            r.buffers.push((buf, vk::DeviceMemory::null()));
+            dest.bufs.push((buf, vk::DeviceMemory::null()));
             let req = unsafe { d.get_buffer_memory_requirements(buf) };
             if req.size > u64::from(limits.max_storage_buffer_range) {
                 return Err(inv(
                     "a RIFE buffer exceeds the storage buffer range of the device",
                 ));
             }
-            used = used.saturating_add(req.size);
+            *used = used.saturating_add(req.size);
+            Ok(())
+        };
+
+        create_checked(
+            head_prep.blob.len() as u64 * 4,
+            &mut owned_weights,
+            &mut used,
+        )?;
+        for prep in &block_preps {
+            create_checked(
+                prep.layout.buffer_bytes[prep.output_idx],
+                &mut owned_block_outs,
+                &mut used,
+            )?;
+            create_checked(prep.blob.len() as u64 * 4, &mut owned_weights, &mut used)?;
         }
+
+        let feat_bytes = head_prep.layout.buffer_bytes[head_prep.output_idx];
+        let out_bytes = if fused_frame_out {
+            crate::FrameOut::layout(size, true).1
+        } else {
+            quads(w, h)
+        };
+        let mut rife_bufs = OwnedBufs::new(owner.clone());
+        let aux_sizes: Vec<u64> = [
+            quads(pw, ph),
+            quads(pw, ph),
+            feat_bytes,
+            feat_bytes,
+            out_bytes,
+        ]
+        .into_iter()
+        .chain(parts[1..].iter().map(|p| p.params.len() as u64 * 4))
+        .chain([quads(pw / 8, ph / 8) * 4, quads(pw / 32, ph / 32)])
+        .collect();
+        for bytes in aux_sizes {
+            create_checked(bytes, &mut rife_bufs, &mut used)?;
+        }
+
         if used > budget {
             return Err(Error::TooLarge {
                 needed: used,
                 budget,
             });
         }
-        r.allocated = used;
+
         let local = [
             vk::MemoryPropertyFlags::DEVICE_LOCAL,
             vk::MemoryPropertyFlags::empty(),
         ];
-        for i in 0..5 {
-            r.buffers[i].1 = allocate_for(&*owner, r.buffers[i].0, &local)?;
+        scratch.allocate(&local)?;
+        for &mut (buf, ref mut mem) in &mut owned_block_outs.bufs {
+            *mem = allocate_for(&*owner, buf, &local)?;
         }
-        for (i, p) in parts[1..].iter().enumerate() {
-            let bytes = unsafe {
-                std::slice::from_raw_parts(p.params.as_ptr().cast::<u8>(), p.params.len() * 4)
-            };
-            r.buffers[PRM + i].1 =
-                crate::exec::upload_initial(&*owner, r.buffers[PRM + i].0, bytes)?;
+        for i in [RGB, RGB + 1, FEAT, FEAT + 1, OUT, FIT, HOLD] {
+            rife_bufs.bufs[i].1 = allocate_for(&*owner, rife_bufs.bufs[i].0, &local)?;
         }
-        for i in [FIT, HOLD] {
-            r.buffers[i].1 = allocate_for(&*owner, r.buffers[i].0, &local)?;
+
+        let blob_bytes = |blob: &[u32]| unsafe {
+            std::slice::from_raw_parts(blob.as_ptr().cast::<u8>(), blob.len() * 4)
+        };
+        let param_bytes = |p: &Part| unsafe {
+            std::slice::from_raw_parts(p.params.as_ptr().cast::<u8>(), p.params.len() * 4)
+        };
+        if owner.transfer_queue().is_some() {
+            for &mut (buf, ref mut mem) in &mut owned_weights.bufs {
+                *mem = allocate_for(&*owner, buf, &local)?;
+            }
+            for i in 0..5 {
+                rife_bufs.bufs[PRM + i].1 =
+                    allocate_for(&*owner, rife_bufs.bufs[PRM + i].0, &local)?;
+            }
+            let mut batch = UploadBatch::new();
+            batch.push(owned_weights.bufs[0].0, blob_bytes(&head_prep.blob));
+            for (i, prep) in block_preps.iter().enumerate() {
+                batch.push(owned_weights.bufs[1 + i].0, blob_bytes(&prep.blob));
+            }
+            for (i, p) in parts[1..].iter().enumerate() {
+                batch.push(rife_bufs.bufs[PRM + i].0, param_bytes(p));
+            }
+            batch.execute(&*owner)?;
+        } else {
+            owned_weights.bufs[0].1 = crate::exec::upload_initial(
+                &*owner,
+                owned_weights.bufs[0].0,
+                blob_bytes(&head_prep.blob),
+            )?;
+            for (i, prep) in block_preps.iter().enumerate() {
+                owned_weights.bufs[1 + i].1 = crate::exec::upload_initial(
+                    &*owner,
+                    owned_weights.bufs[1 + i].0,
+                    blob_bytes(&prep.blob),
+                )?;
+            }
+            for (i, p) in parts[1..].iter().enumerate() {
+                rife_bufs.bufs[PRM + i].1 = crate::exec::upload_initial(
+                    &*owner,
+                    rife_bufs.bufs[PRM + i].0,
+                    param_bytes(p),
+                )?;
+            }
         }
+
+        let scratch = Arc::new(scratch);
+        let head_wt = owned_weights.bufs.remove(0);
+        let mut head_bindings =
+            vec![[vk::Buffer::null(); 2]; head_prep.layout.buffer_bytes.len() + 1];
+        head_bindings[head_prep.weights] = [head_wt.0, head_wt.0];
+        head_bindings[head_in_idx] = [rife_bufs.bufs[RGB].0, rife_bufs.bufs[RGB + 1].0];
+        head_bindings[head_prep.output_idx] = [rife_bufs.bufs[FEAT].0, rife_bufs.bufs[FEAT + 1].0];
+        for (slot, &(idx, _)) in head_scratch.iter().enumerate() {
+            let b = scratch.buffer(slot);
+            head_bindings[idx] = [b, b];
+        }
+        let head = Plan::finalize(
+            owner.clone(),
+            bank.clone(),
+            Some(scratch.clone()),
+            head_prep,
+            head_bindings,
+            vec![head_wt],
+            0,
+        )?;
+
+        let mut blocks = Vec::with_capacity(5);
+        for (i, prep) in block_preps.into_iter().enumerate() {
+            let out_pair = owned_block_outs.bufs.remove(0);
+            let wt_pair = owned_weights.bufs.remove(0);
+            let mut bindings = vec![[vk::Buffer::null(); 2]; prep.layout.buffer_bytes.len() + 1];
+            bindings[prep.weights] = [wt_pair.0, wt_pair.0];
+            bindings[prep.output_idx] = [out_pair.0, out_pair.0];
+            for (slot, &(idx, _)) in block_scratches[i].iter().enumerate() {
+                let b = scratch.buffer(slot);
+                bindings[idx] = [b, b];
+            }
+            let plan = Plan::finalize(
+                owner.clone(),
+                bank.clone(),
+                Some(scratch.clone()),
+                prep,
+                bindings,
+                vec![out_pair, wt_pair],
+                0,
+            )?;
+            blocks.push(plan);
+        }
+
+        let hold_flags = u32::from(options.hold) | (u32::from(!options.keep_block4_feat) << 1);
+        let (uv_init, _) = crate::FrameOut::layout(size, false);
+        let mut words = [w, h, pw, ph, 0, hold_flags, 0, 0, 0, (uv_init / 4) as u32]
+            .into_iter()
+            .flat_map(|x| x.to_le_bytes());
+        let push_init: [u8; PUSH_BYTES] = std::array::from_fn(|_| words.next().unwrap());
+
+        let (head_steps, block_steps) = (
+            head.steps(),
+            blocks.iter().map(Plan::steps).collect::<Vec<_>>(),
+        );
+        let (steps, push_steps) =
+            step_list(head_steps, block_steps.try_into().unwrap(), options.hold);
+        let g = |a: u32, b: u32| [a.div_ceil(8), b.div_ceil(8), 1];
+
+        let mut r = Rife {
+            owner: owner.clone(),
+            head,
+            blocks,
+            buffers: std::mem::take(&mut rife_bufs.bufs),
+            pipelines: Vec::with_capacity(9),
+            set_layout: vk::DescriptorSetLayout::null(),
+            layout: vk::PipelineLayout::null(),
+            pool: vk::DescriptorPool::null(),
+            sets: Vec::with_capacity(9),
+            yuv_in: None,
+            fused_frame_out,
+            ten: false,
+            groups: std::iter::once(g(pw, ph))
+                .chain(SCALES.iter().map(|&s| g(pw / s, ph / s)))
+                .chain([g(w, h), [pw / 8, ph / 8, 1], g(pw / 32, ph / 32)])
+                .collect(),
+            steps,
+            push_steps,
+            push: push_init,
+            size,
+            feat_bytes,
+            allocated: used,
+            cache: Cache::default(),
+        };
+
         unsafe {
             let bindings: Vec<_> = (0..BINDINGS)
                 .map(|i| {
@@ -639,7 +945,7 @@ impl Rife {
                 .as_deref()
                 .copied()
                 .unwrap_or(vk::PipelineCache::null());
-            for code in PASSES {
+            let compile = |code: &[u8], layout: vk::PipelineLayout| -> Result<vk::Pipeline> {
                 let words = crate::decode_spv(code)?;
                 let module = d.create_shader_module(
                     &vk::ShaderModuleCreateInfo::default().code(&words),
@@ -648,7 +954,7 @@ impl Rife {
                 let made = d.create_compute_pipelines(
                     cache,
                     &[vk::ComputePipelineCreateInfo::default()
-                        .layout(r.layout)
+                        .layout(layout)
                         .stage(
                             vk::PipelineShaderStageCreateInfo::default()
                                 .stage(vk::ShaderStageFlags::COMPUTE)
@@ -658,19 +964,45 @@ impl Rife {
                     None,
                 );
                 d.destroy_shader_module(module, None);
-                r.pipelines.push(made.map_err(|(_, e)| e)?[0]);
+                match made {
+                    Ok(v) => Ok(v[0]),
+                    Err((partial, e)) => {
+                        for p in partial {
+                            d.destroy_pipeline(p, None);
+                        }
+                        Err(e.into())
+                    }
+                }
+            };
+
+            for (pass, &code) in PASSES.iter().enumerate().take(9usize) {
+                let pipeline = match pass {
+                    0 if options.fused_frame_in => vk::Pipeline::null(),
+                    6 if fused_frame_out => compile(PASSES[10], r.layout)?,
+                    8 if !options.hold => vk::Pipeline::null(),
+                    _ => compile(code, r.layout)?,
+                };
+                r.pipelines.push(pipeline);
             }
-            drop(cache_guard);
-            let sets = 2 * PASSES.len() as u32;
+
+            let active_std_passes = (0..9usize)
+                .filter(|&p| r.pipelines[p] != vk::Pipeline::null())
+                .count() as u32;
+            let sets_count = 2 * active_std_passes;
             r.pool = d.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
-                    .max_sets(sets)
+                    .max_sets(sets_count.max(1))
                     .pool_sizes(&[vk::DescriptorPoolSize::default()
                         .ty(vk::DescriptorType::STORAGE_BUFFER)
-                        .descriptor_count(sets * BINDINGS)]),
+                        .descriptor_count((sets_count * BINDINGS).max(1))]),
                 None,
             )?;
-            for pass in 0..PASSES.len() {
+
+            for pass in 0..9usize {
+                if r.pipelines[pass] == vk::Pipeline::null() {
+                    r.sets.push([vk::DescriptorSet::null(); 2]);
+                    continue;
+                }
                 let mut pair = [vk::DescriptorSet::null(); 2];
                 for (k, set) in pair.iter_mut().enumerate() {
                     *set = d.allocate_descriptor_sets(
@@ -683,7 +1015,7 @@ impl Rife {
                     let mut of = vec![(0, b(RGB + 1 - k)), (1, b(RGB + k))];
                     let outputs = |n: usize| (0..n).map(|j| (4 + j as u32, r.blocks[j].output().0));
                     match pass {
-                        0 => of = vec![(11, source.0), (10, b(RGB + k)), (9, r.head.input().0)],
+                        0 => of = vec![(11, source_buf), (10, b(RGB + k))],
                         6 => of.extend(outputs(5).chain([(2, b(FIT)), (3, b(HOLD)), (10, b(OUT))])),
                         7 => of.extend(outputs(5).chain([(10, b(FIT))])),
                         8 => of = vec![(2, b(FIT)), (10, b(HOLD))],
@@ -718,6 +1050,90 @@ impl Rife {
                 }
                 r.sets.push(pair);
             }
+
+            if options.fused_frame_in {
+                let image = vk::DescriptorType::SAMPLED_IMAGE;
+                let storage = vk::DescriptorType::STORAGE_BUFFER;
+                let yuv_bindings = [
+                    vk::DescriptorSetLayoutBinding::default()
+                        .binding(0)
+                        .descriptor_type(image)
+                        .descriptor_count(1)
+                        .stage_flags(vk::ShaderStageFlags::COMPUTE),
+                    vk::DescriptorSetLayoutBinding::default()
+                        .binding(1)
+                        .descriptor_type(image)
+                        .descriptor_count(1)
+                        .stage_flags(vk::ShaderStageFlags::COMPUTE),
+                    vk::DescriptorSetLayoutBinding::default()
+                        .binding(10)
+                        .descriptor_type(storage)
+                        .descriptor_count(1)
+                        .stage_flags(vk::ShaderStageFlags::COMPUTE),
+                ];
+                let set_layout = d.create_descriptor_set_layout(
+                    &vk::DescriptorSetLayoutCreateInfo::default().bindings(&yuv_bindings),
+                    None,
+                )?;
+                let mut yuv = YuvInputPass {
+                    owner: owner.clone(),
+                    pipeline: vk::Pipeline::null(),
+                    set_layout,
+                    layout: vk::PipelineLayout::null(),
+                    pool: vk::DescriptorPool::null(),
+                    sets: [[vk::DescriptorSet::null(); FRAME_IN_SETS]; 2],
+                    next: [0; 2],
+                    pending_views: None,
+                    pending_layout: vk::ImageLayout::GENERAL,
+                    push: [0u8; PUSH_BYTES_YUV],
+                };
+                yuv.push[..32].copy_from_slice(&r.push[..32]);
+                yuv.layout = d.create_pipeline_layout(
+                    &vk::PipelineLayoutCreateInfo::default()
+                        .set_layouts(&[yuv.set_layout])
+                        .push_constant_ranges(&[vk::PushConstantRange::default()
+                            .stage_flags(vk::ShaderStageFlags::COMPUTE)
+                            .size(PUSH_BYTES_YUV as u32)]),
+                    None,
+                )?;
+                yuv.pipeline = compile(PASSES[9], yuv.layout)?;
+                let yuv_sets = 2 * FRAME_IN_SETS as u32;
+                yuv.pool = d.create_descriptor_pool(
+                    &vk::DescriptorPoolCreateInfo::default()
+                        .max_sets(yuv_sets)
+                        .pool_sizes(&[
+                            vk::DescriptorPoolSize::default()
+                                .ty(image)
+                                .descriptor_count(2 * yuv_sets),
+                            vk::DescriptorPoolSize::default()
+                                .ty(storage)
+                                .descriptor_count(yuv_sets),
+                        ]),
+                    None,
+                )?;
+                let alloc = d.allocate_descriptor_sets(
+                    &vk::DescriptorSetAllocateInfo::default()
+                        .descriptor_pool(yuv.pool)
+                        .set_layouts(&vec![yuv.set_layout; yuv_sets as usize]),
+                )?;
+                let mut it = alloc.into_iter();
+                for (k, slot_sets) in yuv.sets.iter_mut().enumerate() {
+                    let info = [vk::DescriptorBufferInfo::default()
+                        .buffer(r.buffers[RGB + k].0)
+                        .range(vk::WHOLE_SIZE)];
+                    for s in slot_sets.iter_mut() {
+                        *s = it.next().unwrap();
+                        let w = [vk::WriteDescriptorSet::default()
+                            .dst_set(*s)
+                            .dst_binding(10)
+                            .descriptor_type(storage)
+                            .buffer_info(&info)];
+                        d.update_descriptor_sets(&w, &[]);
+                    }
+                }
+                r.yuv_in = Some(yuv);
+            }
+            drop(cache_guard);
         }
         Ok(r)
     }
@@ -737,6 +1153,93 @@ impl Rife {
     pub fn set_color(&mut self, matrix: ColorMatrix, full_range: bool) {
         self.push[24..28].copy_from_slice(&(matrix as u32).to_le_bytes());
         self.push[28..32].copy_from_slice(&u32::from(full_range).to_le_bytes());
+        if let Some(yuv) = self.yuv_in.as_mut() {
+            yuv.push[24..32].copy_from_slice(&self.push[24..32]);
+        }
+    }
+
+    /// Sets `ten` and the `uv` offset in `final_420`'s push constants for subsequent steps.
+    pub fn set_output_ten(&mut self, ten: bool) {
+        self.ten = ten;
+        let (uv, _) = crate::FrameOut::layout(self.size, ten);
+        self.push[32..36].copy_from_slice(&u32::from(ten).to_le_bytes());
+        self.push[36..40].copy_from_slice(&((uv / 4) as u32).to_le_bytes());
+    }
+
+    pub fn fused_frame_in(&self) -> bool {
+        self.yuv_in.is_some()
+    }
+
+    pub fn fused_frame_out(&self) -> bool {
+        self.fused_frame_out
+    }
+
+    /// Binds a decoded 4:2:0 frame (`luma`, `chroma` in `layout`, with `crop` and `ten`) directly for
+    /// the fused `colour_yuv` input pass (and updates `final_420` output depth via `set_output_ten`).
+    pub fn set_frame_in(
+        &mut self,
+        luma: vk::ImageView,
+        chroma: vk::ImageView,
+        extent: [u32; 2],
+        layout: vk::ImageLayout,
+        ten: bool,
+        crop: [u32; 2],
+    ) -> Result<()> {
+        crate::frame::frame_in_crop(self.size, extent, crop)?;
+        let yuv = self
+            .yuv_in
+            .as_mut()
+            .ok_or_else(|| inv("Rife was not built with fused_frame_in"))?;
+        let (scale, unit) = if ten {
+            (65535f32, 65280f32)
+        } else {
+            (255f32, 255f32)
+        };
+        yuv.pending_views = Some([luma, chroma]);
+        yuv.pending_layout = layout;
+        yuv.push[32..36].copy_from_slice(&crop[0].to_le_bytes());
+        yuv.push[36..40].copy_from_slice(&crop[1].to_le_bytes());
+        yuv.push[40..44].copy_from_slice(&scale.to_bits().to_le_bytes());
+        yuv.push[44..48].copy_from_slice(&unit.to_bits().to_le_bytes());
+        self.set_output_ten(ten);
+        Ok(())
+    }
+
+    /// Splits slow convolution steps into row bands according to `counts` (one entry per current step),
+    /// rebuilding the combined step list cleanly.
+    pub fn split_bands(&mut self, counts: &[u32]) -> Result<()> {
+        if counts.len() != self.steps.len() {
+            return Err(inv("one band count per RIFE step"));
+        }
+        let mut head_counts = vec![1u32; self.head.steps()];
+        let mut block_counts: [Vec<u32>; 5] =
+            std::array::from_fn(|i| vec![1u32; self.blocks[i].steps()]);
+        for (&step, &c) in self.steps.iter().zip(counts) {
+            match step {
+                Step::Pass(_) => {}
+                Step::Head(k) => head_counts[k] = c,
+                Step::Block(i, k) => block_counts[i][k] = c,
+            }
+        }
+        if head_counts.iter().any(|&c| c > 1) {
+            self.head.split_bands(&head_counts)?;
+        }
+        for (block, counts) in self.blocks.iter_mut().zip(&block_counts) {
+            if counts.iter().any(|&c| c > 1) {
+                block.split_bands(counts)?;
+            }
+        }
+        let block_steps: [usize; 5] = self
+            .blocks
+            .iter()
+            .map(Plan::steps)
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        let (steps, push_steps) = step_list(self.head.steps(), block_steps, self.hold());
+        self.steps = steps;
+        self.push_steps = push_steps;
+        Ok(())
     }
 
     /// The caller's source buffer holds a new restored picture (when the first returned step runs). Returns
@@ -758,6 +1261,11 @@ impl Rife {
     /// # Safety
     /// No submitted command buffer that records the colour pass may still be pending.
     pub unsafe fn set_source(&mut self, buffer: vk::Buffer, bytes: u64) -> Result<()> {
+        if self.yuv_in.is_some() {
+            return Err(inv(
+                "Rife with fused_frame_in has no external source buffer",
+            ));
+        }
         let [w, h] = self.size;
         if bytes != u64::from(w) * u64::from(h) * 16 {
             return Err(inv("source buffer is not the picture's size"));
@@ -810,7 +1318,7 @@ impl Rife {
         self.steps.contains(&Step::Pass(8))
     }
 
-    /// A name per step: colour, head.N, features, inputI, blockI.N, fit, hold, final.
+    /// A name per step: colour, head.N, inputI, blockI.N, fit, hold, final.
     pub fn step_names(&self) -> Vec<String> {
         self.steps
             .iter()
@@ -821,17 +1329,22 @@ impl Rife {
                 Step::Pass(8) => "hold".into(),
                 Step::Pass(p) => format!("input{}", p - 1),
                 Step::Head(k) => format!("head.{k}"),
-                Step::Features => "features".into(),
                 Step::Block(i, k) => format!("block{i}.{k}"),
             })
             .collect()
     }
 
-    /// The invented picture of the last pair (written only by the last step): Y'CbCr coded / 255, unclamped,
-    /// one float quad per pixel (the fourth zero), row-major, [`Rife::output_size`].
+    /// The invented picture of the last pair (written only by the last step): either packed 4:2:0
+    /// bytes when [`Rife::fused_frame_out`] is true (`FrameOut::layout(size, ten).1`), or Y'CbCr
+    /// coded / 255 float quads (`w x h x 16` bytes) when unfused.
     pub fn output(&self) -> (vk::Buffer, u64) {
         let b = self.buffers[OUT];
-        (b.0, u64::from(self.size[0]) * u64::from(self.size[1]) * 16)
+        let bytes = if self.fused_frame_out {
+            crate::FrameOut::layout(self.size, self.ten).1
+        } else {
+            u64::from(self.size[0]) * u64::from(self.size[1]) * 16
+        };
+        (b.0, bytes)
     }
 
     /// Channels, height, width of the output.
@@ -852,7 +1365,7 @@ impl Rife {
                 .map(|i| &self.blocks[i])
         };
         let rgb = self.head.input().1;
-        let feat = self.head.output().1;
+        let feat = self.feat_bytes;
         match name {
             "rgb0" => own(RGB + 1 - k, rgb),
             "rgb1" => own(RGB + k, rgb),
@@ -878,10 +1391,11 @@ impl Rife {
     /// range that does not start where the previous one of the push ended. The picture counts as stored only
     /// after [`Rife::confirm`]. With `queries`, one timestamp before the first step and one after each,
     /// from the given index (the caller resets the pool); timed plan steps are recorded one by one, so each
-    /// carries its own barriers. No submit, wait, readback, allocation or descriptor update.
+    /// carries its own barriers. No submit, wait, readback or allocation.
     ///
     /// # Safety
-    /// As [`Plan::record`]; the caller's source buffer holds the pushed picture when the colour step runs.
+    /// As [`Plan::record`]; the caller's source buffer (or bound Y/UV image views when `fused_frame_in`)
+    /// holds the pushed picture when the colour step runs.
     pub unsafe fn record(
         &mut self,
         generation: u64,
@@ -915,16 +1429,65 @@ impl Rife {
         let owner = self.owner.clone();
         let d = owner.device();
         let k = self.cache.newest;
+        let head_last = self.head.steps().saturating_sub(1);
         unsafe {
             if let Some((pool, first)) = queries {
                 d.cmd_write_timestamp(cb, vk::PipelineStageFlags::TOP_OF_PIPE, pool, first);
             }
+            if steps.start < steps.end {
+                barrier(d, cb);
+            }
             let mut at = steps.start;
             while at < steps.end {
+                if at > steps.start {
+                    barrier_compute(d, cb);
+                }
                 let mut end = at + 1;
                 match self.steps[at] {
+                    Step::Pass(0) if self.yuv_in.is_some() => {
+                        let yuv = self.yuv_in.as_mut().unwrap();
+                        let [luma, chroma] = yuv.pending_views.ok_or_else(|| {
+                            inv("Rife: set_frame_in must be called before recording colour_yuv")
+                        })?;
+                        let set = yuv.sets[k][yuv.next[k]];
+                        yuv.next[k] = (yuv.next[k] + 1) % FRAME_IN_SETS;
+                        let infos = [luma, chroma].map(|v| {
+                            [vk::DescriptorImageInfo::default()
+                                .image_view(v)
+                                .image_layout(yuv.pending_layout)]
+                        });
+                        let writes: Vec<_> = infos
+                            .iter()
+                            .enumerate()
+                            .map(|(i, info)| {
+                                vk::WriteDescriptorSet::default()
+                                    .dst_set(set)
+                                    .dst_binding(i as u32)
+                                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                                    .image_info(info)
+                            })
+                            .collect();
+                        d.update_descriptor_sets(&writes, &[]);
+                        d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, yuv.pipeline);
+                        d.cmd_bind_descriptor_sets(
+                            cb,
+                            vk::PipelineBindPoint::COMPUTE,
+                            yuv.layout,
+                            0,
+                            &[set],
+                            &[],
+                        );
+                        d.cmd_push_constants(
+                            cb,
+                            yuv.layout,
+                            vk::ShaderStageFlags::COMPUTE,
+                            0,
+                            &yuv.push,
+                        );
+                        let [x, y, z] = self.groups[0];
+                        d.cmd_dispatch(cb, x, y, z);
+                    }
                     Step::Pass(p) => {
-                        barrier(d, cb);
                         d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipelines[p]);
                         d.cmd_bind_descriptor_sets(
                             cb,
@@ -944,18 +1507,8 @@ impl Rife {
                         let [x, y, z] = self.groups[p];
                         d.cmd_dispatch(cb, x, y, z);
                     }
-                    Step::Features => {
-                        barrier(d, cb);
-                        let (src, len) = self.head.output();
-                        d.cmd_copy_buffer(
-                            cb,
-                            src,
-                            self.buffers[FEAT + k].0,
-                            &[vk::BufferCopy::default().size(len)],
-                        );
-                    }
                     first @ (Step::Head(s) | Step::Block(_, s)) => {
-                        // Untimed, consecutive steps of one plan go in one call, with the plan's own barriers.
+                        // Untimed, consecutive steps of one plan go in one call, with the plan's own compute barriers.
                         while queries.is_none()
                             && end < steps.end
                             && match (first, self.steps[end]) {
@@ -968,9 +1521,12 @@ impl Rife {
                         }
                         let plan = match first {
                             Step::Block(i, _) => &mut self.blocks[i],
-                            _ => &mut self.head,
+                            _ => {
+                                self.head.set_slot(k);
+                                &mut self.head
+                            }
                         };
-                        plan.record(cb, s..s + (end - at), None)?;
+                        plan.record_inner(cb, s..s + (end - at), None, false, false)?;
                     }
                 }
                 if let Some((pool, first)) = queries {
@@ -984,11 +1540,13 @@ impl Rife {
                 }
                 for i in at..end {
                     self.cache
-                        .recorded(self.steps[i], i + 1 == self.steps.len());
+                        .recorded(self.steps[i], head_last, i + 1 == self.steps.len());
                 }
                 at = end;
             }
-            barrier(d, cb);
+            if steps.start < steps.end {
+                barrier(d, cb);
+            }
         }
         Ok(())
     }
@@ -1005,12 +1563,34 @@ impl Rife {
         warmup: usize,
         runs: usize,
     ) -> Result<Vec<f64>> {
+        let mut _temp_planes = None;
+        if self
+            .yuv_in
+            .as_ref()
+            .is_some_and(|yuv| yuv.pending_views.is_none())
+        {
+            let guard = TempYuvPlanes::new(&self.owner, queue, queue_family, self.size)?;
+            self.set_frame_in(
+                guard.views[0],
+                guard.views[1],
+                self.size,
+                vk::ImageLayout::GENERAL,
+                false,
+                [0, 0],
+            )?;
+            _temp_planes = Some(guard);
+        }
         if !self.cache.pair_handed_out() {
             let g = self.cache.generation;
             self.run(queue, queue_family, g, 0..self.push_steps)?;
             self.push(false);
         }
         if !self.cache.admitted() {
+            if _temp_planes.is_some()
+                && let Some(yuv) = self.yuv_in.as_mut()
+            {
+                yuv.pending_views = None;
+            }
             return Err(inv("the steps of an abandoned or reset push"));
         }
         // The measurement records the whole pair again on each call.
@@ -1028,6 +1608,11 @@ impl Rife {
             || false,
             &mut |cb, q, steps| unsafe { self.record(g, cb, steps, Some((q, 0))) },
         );
+        if _temp_planes.is_some()
+            && let Some(yuv) = self.yuv_in.as_mut()
+        {
+            yuv.pending_views = None;
+        }
         match &result {
             Ok(_) => self.cache.confirm(g),
             Err(_) => self.cache.abandon(),
@@ -1064,6 +1649,171 @@ impl Rife {
     }
 }
 
+struct TempYuvPlanes {
+    owner: Arc<dyn DeviceOwner>,
+    images: [vk::Image; 2],
+    memories: [vk::DeviceMemory; 2],
+    views: [vk::ImageView; 2],
+}
+
+impl TempYuvPlanes {
+    fn new(
+        owner: &Arc<dyn DeviceOwner>,
+        queue: vk::Queue,
+        queue_family: u32,
+        [w, h]: [u32; 2],
+    ) -> Result<Self> {
+        let d = owner.device();
+        let mut out = Self {
+            owner: owner.clone(),
+            images: [vk::Image::null(); 2],
+            memories: [vk::DeviceMemory::null(); 2],
+            views: [vk::ImageView::null(); 2],
+        };
+        let specs = [
+            (vk::Format::R8_UNORM, w, h),
+            (vk::Format::R8G8_UNORM, w.div_ceil(2), h.div_ceil(2)),
+        ];
+        unsafe {
+            for (i, &(format, iw, ih)) in specs.iter().enumerate() {
+                let image = d.create_image(
+                    &vk::ImageCreateInfo::default()
+                        .image_type(vk::ImageType::TYPE_2D)
+                        .format(format)
+                        .extent(vk::Extent3D {
+                            width: iw,
+                            height: ih,
+                            depth: 1,
+                        })
+                        .mip_levels(1)
+                        .array_layers(1)
+                        .samples(vk::SampleCountFlags::TYPE_1)
+                        .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST),
+                    None,
+                )?;
+                out.images[i] = image;
+                let req = d.get_image_memory_requirements(image);
+                let mem_props = owner.memory();
+                let local = [
+                    vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                    vk::MemoryPropertyFlags::empty(),
+                ];
+                let ty = crate::exec::memory_type(&mem_props, req.memory_type_bits, &local)
+                    .ok_or_else(|| inv("no suitable memory type for temporary YUV plane"))?;
+                let mem = d.allocate_memory(
+                    &vk::MemoryAllocateInfo::default()
+                        .allocation_size(req.size)
+                        .memory_type_index(ty),
+                    None,
+                )?;
+                out.memories[i] = mem;
+                d.bind_image_memory(image, mem, 0)?;
+                out.views[i] = d.create_image_view(
+                    &vk::ImageViewCreateInfo::default()
+                        .image(image)
+                        .view_type(vk::ImageViewType::TYPE_2D)
+                        .format(format)
+                        .subresource_range(vk::ImageSubresourceRange {
+                            aspect_mask: vk::ImageAspectFlags::COLOR,
+                            level_count: 1,
+                            layer_count: 1,
+                            ..Default::default()
+                        }),
+                    None,
+                )?;
+            }
+            one_shot(&**owner, queue, queue_family, &mut |cb| {
+                let sub = vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    level_count: 1,
+                    layer_count: 1,
+                    ..Default::default()
+                };
+                let barriers: Vec<_> = out
+                    .images
+                    .iter()
+                    .map(|&image| {
+                        vk::ImageMemoryBarrier::default()
+                            .old_layout(vk::ImageLayout::UNDEFINED)
+                            .new_layout(vk::ImageLayout::GENERAL)
+                            .src_access_mask(vk::AccessFlags::empty())
+                            .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                            .image(image)
+                            .subresource_range(sub)
+                    })
+                    .collect();
+                d.cmd_pipeline_barrier(
+                    cb,
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &barriers,
+                );
+                for &image in &out.images {
+                    d.cmd_clear_color_image(
+                        cb,
+                        image,
+                        vk::ImageLayout::GENERAL,
+                        &vk::ClearColorValue {
+                            float32: [0.0, 0.0, 0.0, 0.0],
+                        },
+                        &[sub],
+                    );
+                }
+                let post: Vec<_> = out
+                    .images
+                    .iter()
+                    .map(|&image| {
+                        vk::ImageMemoryBarrier::default()
+                            .old_layout(vk::ImageLayout::GENERAL)
+                            .new_layout(vk::ImageLayout::GENERAL)
+                            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                            .dst_access_mask(vk::AccessFlags::SHADER_READ)
+                            .image(image)
+                            .subresource_range(sub)
+                    })
+                    .collect();
+                d.cmd_pipeline_barrier(
+                    cb,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &post,
+                );
+                Ok(())
+            })?;
+        }
+        Ok(out)
+    }
+}
+
+impl Drop for TempYuvPlanes {
+    fn drop(&mut self) {
+        let d = self.owner.device();
+        unsafe {
+            for &v in &self.views {
+                if v != vk::ImageView::null() {
+                    d.destroy_image_view(v, None);
+                }
+            }
+            for &im in &self.images {
+                if im != vk::Image::null() {
+                    d.destroy_image(im, None);
+                }
+            }
+            for &m in &self.memories {
+                if m != vk::DeviceMemory::null() {
+                    d.free_memory(m, None);
+                }
+            }
+        }
+    }
+}
+
 impl Drop for Rife {
     fn drop(&mut self) {
         let d = self.owner.device();
@@ -1075,11 +1825,19 @@ impl Drop for Rife {
                 }
             }
             for &p in &self.pipelines {
-                d.destroy_pipeline(p, None);
+                if p != vk::Pipeline::null() {
+                    d.destroy_pipeline(p, None);
+                }
             }
-            d.destroy_descriptor_pool(self.pool, None);
-            d.destroy_pipeline_layout(self.layout, None);
-            d.destroy_descriptor_set_layout(self.set_layout, None);
+            if self.pool != vk::DescriptorPool::null() {
+                d.destroy_descriptor_pool(self.pool, None);
+            }
+            if self.layout != vk::PipelineLayout::null() {
+                d.destroy_pipeline_layout(self.layout, None);
+            }
+            if self.set_layout != vk::DescriptorSetLayout::null() {
+                d.destroy_descriptor_set_layout(self.set_layout, None);
+            }
         }
     }
 }

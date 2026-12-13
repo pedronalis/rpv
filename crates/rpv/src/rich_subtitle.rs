@@ -117,6 +117,7 @@ struct Job {
     scene: Arc<Scene>,
     time: i64,
     step: i64,
+    rewind: bool,
 }
 #[derive(Clone)]
 struct Ready {
@@ -204,10 +205,30 @@ impl SubtitleWorker {
             self.frames.clear();
             self.scene = Some(scene.clone());
         }
+        while let Ok(ready) = self.ready.try_recv() {
+            if self.scene.as_ref().is_some_and(|s| s.id == ready.id) {
+                self.frames.insert(ready.time, ready);
+            }
+        }
+        self.frames
+            .retain(|&t, _| t >= time - 50 && t <= time + 300);
+        if let Some((_, ready)) = self
+            .frames
+            .range(..=time)
+            .next_back()
+            .filter(|(_, r)| time < r.until)
+        {
+            self.current = Some(ready.clone());
+        }
+        let ready_now = self
+            .current
+            .as_ref()
+            .is_some_and(|r| r.time <= time && time < r.until);
         if let Err(mpsc::TrySendError::Disconnected(_)) = self.jobs.as_ref()?.try_send(Job {
             scene,
             time,
             step: step.clamp(1, 50),
+            rewind: !ready_now,
         }) {
             // A failed raster worker must neither show stale images nor keep
             // audio in preroll waiting forever for a subtitle snapshot.
@@ -323,28 +344,51 @@ fn render(input: mpsc::Receiver<Job>, output: mpsc::SyncSender<Ready>) {
     }
     let Ok(mut job) = input.recv() else { return };
     let mut renderer: Option<rpv_assrender::Renderer> = None;
-    let mut config = None;
+    let mut config: Option<(
+        String,
+        Option<crate::sub_style::Forced>,
+        Arc<Vec<rpv_core::Attachment>>,
+    )> = None;
+    let mut cached_fonts: Option<(
+        Arc<Vec<rpv_core::Attachment>>,
+        Vec<rpv_ass::Font>,
+        rpv_assrender::FontSelector,
+    )> = None;
     let mut frame_size = None;
     let mut generation = None;
     let mut scene = None;
     let mut cursor = job.time;
+    let mut last_job_time: Option<i64> = None;
     let mut previous = Frame::default();
     let mut ruby = crate::subtitle_vtt::RubyFrames::default();
     loop {
         let s = &job.scene;
-        let signature = (
-            s.header.clone(),
-            s.forced.clone(),
-            Arc::as_ptr(&s.attachments) as usize,
-        );
-        if config.as_ref() != Some(&signature) {
+        let same_config = config.as_ref().is_some_and(|(h, f, a)| {
+            *h == s.header && *f == s.forced && Arc::ptr_eq(a, &s.attachments)
+        });
+        if !same_config {
             let mut script = rpv_ass::parse_script(&s.header);
             if let Some(forced) = &s.forced {
                 crate::sub_style::force(&mut script, forced);
             }
-            let fonts = rpv_assrender::FontSelector::new(&s.attachments, &script.fonts);
+            let fonts = match &cached_fonts {
+                Some((a, embedded, selector))
+                    if Arc::ptr_eq(a, &s.attachments) && *embedded == script.fonts =>
+                {
+                    selector.clone()
+                }
+                _ => {
+                    let selector = rpv_assrender::FontSelector::new(&s.attachments, &script.fonts);
+                    cached_fonts = Some((
+                        s.attachments.clone(),
+                        script.fonts.clone(),
+                        selector.clone(),
+                    ));
+                    selector
+                }
+            };
             renderer = Some(rpv_assrender::Renderer::new(&script, fonts));
-            config = Some(signature);
+            config = Some((s.header.clone(), s.forced.clone(), s.attachments.clone()));
             generation = None;
             frame_size = None;
         }
@@ -364,12 +408,21 @@ fn render(input: mpsc::Receiver<Job>, output: mpsc::SyncSender<Ready>) {
         if ruby.set_frame_size(size) {
             scene = None;
         }
+        let target = start_cursor(s, job.time, job.step);
         if scene != Some(s.id) {
             ruby.sync_events(r, &s.cues);
             scene = Some(s.id);
-            cursor = job.time.div_euclid(job.step) * job.step;
+            cursor = target;
+        } else if (job.rewind && job.time < cursor)
+            || last_job_time.is_some_and(|prev| job.time < prev)
+        {
+            // Rewind look-ahead whenever subtitle delay/clock moves backwards or the UI lacks a
+            // ready frame at `time` on the same scene without looping back behind a cue boundary.
+            cursor = target;
+        } else {
+            cursor = cursor.max(target);
         }
-        cursor = cursor.max(job.time.div_euclid(job.step) * job.step);
+        last_job_time = Some(job.time);
         if cursor <= job.time + 200 {
             let ass = if ruby.is_empty() {
                 r.render(cursor)
@@ -502,11 +555,36 @@ impl Image {
     }
 }
 
+fn start_cursor(s: &Scene, time: i64, step: i64) -> i64 {
+    let mut cursor = time.div_euclid(step) * step;
+    loop {
+        let next = next_boundary(s, cursor);
+        if next > cursor && next <= time {
+            cursor = next;
+        } else {
+            return cursor;
+        }
+    }
+}
+
+fn cue_bounds_ms(c: &crate::subtitle::Cue) -> (i64, i64) {
+    if let Some(ass) = c.ass.as_ref() {
+        (ass.start_ms, ass.end_ms)
+    } else {
+        (
+            (c.start * 1000.0).ceil() as i64,
+            (c.end * 1000.0).ceil() as i64,
+        )
+    }
+}
+
 fn next_boundary(s: &Scene, time: i64) -> i64 {
     s.cues
         .iter()
-        .flat_map(|c| [c.start, c.end])
-        .map(|t| (t * 1000.0).ceil() as i64)
+        .flat_map(|c| {
+            let (start_ms, end_ms) = cue_bounds_ms(c);
+            [start_ms, end_ms]
+        })
         .chain(
             s.cues
                 .iter()
@@ -519,7 +597,10 @@ fn next_boundary(s: &Scene, time: i64) -> i64 {
 fn active(s: &Scene, time: i64) -> Vec<(u64, usize, usize)> {
     s.cues
         .iter()
-        .filter(|c| c.start * 1000.0 <= time as f64 && (time as f64) < c.end * 1000.0)
+        .filter(|c| {
+            let (start_ms, end_ms) = cue_bounds_ms(c);
+            start_ms <= time && time < end_ms
+        })
         .map(|c| {
             (
                 c.start.to_bits(),
@@ -696,6 +777,281 @@ mod boundary_tests {
         assert!(
             worker.request(s, 1101, 1).is_none(),
             "a delayed rasterizer must not hold an expired bitmap"
+        );
+    }
+
+    #[test]
+    fn paused_worker_updates_on_backward_time_delay_and_look_changes() {
+        use std::time::{Duration, Instant};
+
+        const HEADER: &str = "\
+[Script Info]
+ScriptType: v4.00+
+PlayResX: 1920
+PlayResY: 1080
+ScaledBorderAndShadow: yes
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Noto Sans,62,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,3,1,2,100,100,50,1
+Style: italics,Noto Sans,62,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,-1,0,0,100,100,0,0,1,3,1,2,100,100,50,1
+[Events]
+";
+        let mk_cue =
+            |order: u32, start_ms: i64, dur_ms: i64, style: &str, actor: &str, text: &str| {
+                crate::subtitle::ass_packet(
+                    &rpv_core::Packet {
+                        stream: 0,
+                        pts: Some(start_ms),
+                        dts: None,
+                        duration: Some(dur_ms),
+                        keyframe: true,
+                        data: format!("{order},0,{style},{actor},0,0,0,,{text}").into_bytes(),
+                    },
+                    rpv_core::Rational { num: 1, den: 1000 },
+                )
+                .unwrap()
+            };
+        let cues = vec![
+            mk_cue(
+                1,
+                12_500,
+                9_500,
+                "italics",
+                "Maomao (Ｍ) ",
+                "Não quero participar.",
+            ),
+            mk_cue(2, 23_000, 4_000, "Default", "Lahan", "Fique tranquila."),
+        ];
+        let mut worker = SubtitleWorker::new();
+        let poll = |worker: &mut SubtitleWorker, scene: &Arc<Scene>, time: i64| -> Frame {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                if let Some(frame) = worker.request(scene.clone(), time, 16) {
+                    return frame;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "subtitle worker timed out at {time}ms on scene {}",
+                    scene.id
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        // 1. Paused at 18_400ms on Maomao (Ｍ) (`italics`) with native white style.
+        let scene1 = Arc::new(Scene {
+            id: 1,
+            generation: 1,
+            header: HEADER.into(),
+            forced: None,
+            attachments: Arc::default(),
+            cues: cues.clone(),
+            screen: [1920, 1080],
+            video: [1920, 1080],
+            shape: None,
+        });
+        let f_initial = poll(&mut worker, &scene1, 18_400);
+        assert!(
+            f_initial.images.iter().any(|i| i.color == 0xFFFF_FF00),
+            "initial paused frame should render white text"
+        );
+
+        // 2. While paused on the SAME scene, shift subtitle delay +3500ms (time moves backwards
+        //    to 14_900ms, still inside 12_500..22_000): must render immediately instead of stalling.
+        let f_delayed = poll(&mut worker, &scene1, 14_900);
+        assert!(
+            f_delayed.images.iter().any(|i| i.color == 0xFFFF_FF00),
+            "paused backward delay must still render active cue"
+        );
+
+        // 3. Shift delay forward into the gap (22_500ms -> empty) and back to 14_900ms (visible).
+        let f_gap = poll(&mut worker, &scene1, 22_500);
+        assert!(
+            f_gap.images.is_empty(),
+            "gap between cues must clear subtitle"
+        );
+        let f_back = poll(&mut worker, &scene1, 14_900);
+        assert!(
+            f_back.images.iter().any(|i| i.color == 0xFFFF_FF00),
+            "returning from gap via backward delay must render again"
+        );
+
+        // 4. While paused on `italics` (`Maomao (Ｍ)`), enable forced yellow look: must update
+        //    immediately to yellow without unpausing.
+        let yellow = crate::sub_style::find(&[], crate::settings::SubSize::Medium, "yellow");
+        let scene2 = Arc::new(Scene {
+            id: 2,
+            generation: 1,
+            header: HEADER.into(),
+            forced: Some(crate::sub_style::Forced {
+                style: "Default".into(),
+                look: yellow,
+            }),
+            attachments: scene1.attachments.clone(),
+            cues,
+            screen: [1920, 1080],
+            video: [1920, 1080],
+            shape: None,
+        });
+        let f_yellow = poll(&mut worker, &scene2, 18_400);
+        assert!(
+            f_yellow.images.iter().any(|i| i.color == 0xFFE1_4D00),
+            "paused look change on italics line must render forced yellow immediately"
+        );
+
+        // 5. Paused on an off-grid cue boundary (João's exact 0:03:56.77 = 236_770ms start,
+        //    paused 5ms later at 236_775ms on a 60Hz 16ms grid where aligned=236_768 < 236_770)
+        //    must never livelock when changing look or hitting the end boundary (238_750ms).
+        let boundary_cues = vec![
+            mk_cue(
+                10,
+                236_770,
+                1_980,
+                "italics",
+                "Maomao (Ｍ) ",
+                "Não quero participar\\Nde jeito nenhum.",
+            ),
+            mk_cue(11, 239_460, 2_840, "Default", "Lahan", "Fique tranquila."),
+        ];
+        let scene3 = Arc::new(Scene {
+            id: 3,
+            generation: 2,
+            header: HEADER.into(),
+            forced: Some(crate::sub_style::Forced {
+                style: "Default".into(),
+                look: crate::sub_style::find(&[], crate::settings::SubSize::Medium, "yellow"),
+            }),
+            attachments: scene1.attachments.clone(),
+            cues: boundary_cues.clone(),
+            screen: [1920, 1080],
+            video: [1920, 1080],
+            shape: None,
+        });
+        let f_start = poll(&mut worker, &scene3, 236_775);
+        assert!(
+            f_start.images.iter().any(|i| i.color == 0xFFE1_4D00),
+            "off-grid cue start boundary while paused must render immediately without livelock"
+        );
+        let f_end = poll(&mut worker, &scene3, 238_751);
+        assert!(
+            f_end.images.is_empty(),
+            "off-grid cue end boundary while paused must clear immediately without livelock"
+        );
+
+        // 6. Switching source generation on identical header & overlapping read_orders (e.g.
+        //    toggling sidecar <-> embedded without seek) must clear old events and show new text.
+        let replacement_cues = vec![mk_cue(
+            10,
+            236_770,
+            1_980,
+            "Default",
+            "Other",
+            "Texto substituto muito mais comprido para alterar os glifos.",
+        )];
+        let scene4 = Arc::new(Scene {
+            id: 4,
+            generation: 3,
+            header: HEADER.into(),
+            forced: scene3.forced.clone(),
+            attachments: scene1.attachments.clone(),
+            cues: replacement_cues,
+            screen: [1920, 1080],
+            video: [1920, 1080],
+            shape: None,
+        });
+        let f_replaced = poll(&mut worker, &scene4, 237_500);
+        assert!(
+            !f_replaced.same_images(&f_start)
+                && f_replaced.images.iter().any(|i| i.color == 0xFFE1_4D00),
+            "generation change with identical header and read_order must replace rendered events"
+        );
+    }
+
+    #[test]
+    fn exact_ass_start_and_end_boundaries_avoid_f64_ceil_drift() {
+        use std::time::{Duration, Instant};
+
+        const HEADER: &str = "\
+[Script Info]
+ScriptType: v4.00+
+PlayResX: 1920
+PlayResY: 1080
+ScaledBorderAndShadow: yes
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Noto Sans,62,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,3,1,2,100,100,50,1
+Style: italics,Noto Sans,62,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,-1,0,0,100,100,0,0,1,3,1,2,100,100,50,1
+[Events]
+";
+        let mk_cue =
+            |order: u32, start_ms: i64, dur_ms: i64, style: &str, actor: &str, text: &str| {
+                crate::subtitle::ass_packet(
+                    &rpv_core::Packet {
+                        stream: 0,
+                        pts: Some(start_ms),
+                        dts: None,
+                        duration: Some(dur_ms),
+                        keyframe: true,
+                        data: format!("{order},0,{style},{actor},0,0,0,,{text}").into_bytes(),
+                    },
+                    rpv_core::Rational { num: 1, den: 1000 },
+                )
+                .unwrap()
+            };
+        // Timestamps like 0:00:04.03 = 4_030 ms and 0:00:08.05 = 8_050 ms round up by 1 ms
+        // under `(f64 * 1000.0).ceil()` in IEEE-754, which would miss the exact start and hold
+        // past the exact end unless integer `ass.start_ms`/`ass.end_ms` are used.
+        let scene = Arc::new(Scene {
+            id: 1,
+            generation: 1,
+            header: HEADER.into(),
+            forced: Some(crate::sub_style::Forced {
+                style: "Default".into(),
+                look: crate::sub_style::find(&[], crate::settings::SubSize::Medium, "yellow"),
+            }),
+            attachments: Arc::default(),
+            cues: vec![
+                mk_cue(
+                    1,
+                    4_030,
+                    4_020,
+                    "italics",
+                    "Maomao (Ｍ) ",
+                    "Não quero participar\\Nde jeito nenhum.",
+                ),
+                mk_cue(2, 239_460, 2_840, "Default", "Lahan", "Fique tranquila."),
+            ],
+            screen: [1920, 1080],
+            video: [1920, 1080],
+            shape: None,
+        });
+        assert_eq!(next_boundary(&scene, 4_016), 4_030);
+        assert_eq!(start_cursor(&scene, 4_030, 16), 4_030);
+        assert!(!active(&scene, 4_030).is_empty());
+        assert_eq!(next_boundary(&scene, 8_048), 8_050);
+        assert_eq!(start_cursor(&scene, 8_050, 16), 8_050);
+        assert!(active(&scene, 8_050).is_empty());
+
+        let mut worker = SubtitleWorker::new();
+        let poll = |worker: &mut SubtitleWorker, scene: &Arc<Scene>, time: i64| -> Frame {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                if let Some(frame) = worker.request(scene.clone(), time, 16) {
+                    return frame;
+                }
+                assert!(Instant::now() < deadline, "timed out at {time}ms");
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let at_start = poll(&mut worker, &scene, 4_030);
+        assert!(
+            at_start.images.iter().any(|i| i.color == 0xFFE1_4D00),
+            "paused at exact cue start 4_030ms must render immediately"
+        );
+        let at_end = poll(&mut worker, &scene, 8_050);
+        assert!(
+            at_end.images.is_empty(),
+            "paused at exact cue end 8_050ms must clear immediately"
         );
     }
 }

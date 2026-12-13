@@ -11,22 +11,15 @@ fn compile(source: &str, name: &str) {
 }
 fn compile_one(source: &str, name: &str, fused: bool) {
     let mut module = naga::front::wgsl::parse_str(source).unwrap();
-    // The network's own stages (built after the first picture) keep their whole module: pruning
-    // them moves the driver's float contraction, up to 2 levels in a few hundred pixels.
-    let direct_encode_2x = name.starts_with("production-neural-convert-encode-");
-    let network = (name.contains("neural") && !direct_encode_2x)
-        || name.starts_with("production-pass-15")
-        || name.starts_with("production-pass-16");
     let pruned = [
         "production-convert-",
         "production-pass-",
         "production-encode-",
         "production-edge-convert-",
-        "production-neural-convert-encode-",
+        "production-neural-convert-",
     ]
     .iter()
-    .any(|p| name.starts_with(p))
-        && !network;
+    .any(|p| name.starts_with(p));
     if pruned {
         shader_source::without_dead_branches(&mut module);
     }
@@ -50,7 +43,17 @@ fn compile_one(source: &str, name: &str, fused: bool) {
         &module,
         &info,
         &naga::back::spv::Options {
+            lang_version: (1, 3),
             flags: naga::back::spv::Options::default().flags | naga::back::spv::WriterFlags::DEBUG,
+            bounds_check_policies: naga::proc::BoundsCheckPolicies {
+                index: naga::proc::BoundsCheckPolicy::Unchecked,
+                buffer: naga::proc::BoundsCheckPolicy::Unchecked,
+                image_load: naga::proc::BoundsCheckPolicy::Unchecked,
+                binding_array: naga::proc::BoundsCheckPolicy::Unchecked,
+            },
+            zero_initialize_workgroup_memory:
+                naga::back::spv::ZeroInitializeWorkgroupMemoryMode::None,
+            force_loop_bounding: false,
             ..Default::default()
         },
         Some(&naga::back::spv::PipelineOptions {
@@ -70,6 +73,7 @@ fn compile_one(source: &str, name: &str, fused: bool) {
     } else {
         words
     };
+    let words = shader_source::strip_debug_info(&words);
     let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
     let out_dir = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     if name.starts_with("production-legacy-restore-oracle") {
@@ -125,7 +129,19 @@ fn main() {
             );
         }
     }
-    for mode in [1, 2, 3, 5, 6, 7, 8, 9, 10] {
+    compile(
+        &shader_source::specialized_pass1_sep(&production).replace("FORMAT", "rgba32float"),
+        "production-pass-1",
+    );
+    compile(
+        &shader_source::specialized_pass1_polar(&production).replace("FORMAT", "rgba32float"),
+        "production-pass-1-polar",
+    );
+    compile(
+        &shader_source::specialized_pass2(&production).replace("FORMAT", "rgba32float"),
+        "production-pass-2",
+    );
+    for mode in [3, 5, 6, 7, 8, 9, 10] {
         compile(
             &shader_source::specialized(&production, mode, 1).replace("FORMAT", "rgba32float"),
             &format!("production-pass-{mode}"),
@@ -160,12 +176,14 @@ fn main() {
     }
     println!("cargo:rerun-if-changed=src/neural.wgsl");
     let neural = shader_source::with_neural(&production);
-    for mode in [15, 16] {
-        compile(
-            &shader_source::specialized(&neural, mode, 1).replace("FORMAT", "rgba32float"),
-            &format!("production-pass-{mode}"),
-        );
-    }
+    compile(
+        &shader_source::specialized_neural_pre(&neural).replace("FORMAT", "rgba32float"),
+        "production-pass-15",
+    );
+    compile(
+        &shader_source::specialized(&neural, 16, 1).replace("FORMAT", "rgba32float"),
+        "production-pass-16",
+    );
     println!("cargo:rerun-if-changed=src/neural_upscale.wgsl");
     let upscale = shader_source::with_neural_upscale(&shader_source::with_neural(&edge));
     for transfer in [1, 4, 5, 6, 8, 13, 14, 15] {
@@ -173,14 +191,21 @@ fn main() {
             &shader_source::specialized(&upscale, 14, transfer).replace("FORMAT", "rgba32float"),
             &format!("production-neural-convert-{transfer}"),
         );
+        compile(
+            &shader_source::specialized(&upscale, 21, transfer).replace("FORMAT", "rgba32float"),
+            &format!("production-neural-convert-scale-h-{transfer}"),
+        );
     }
     for (depth, format) in [(8, "rgba8unorm"), (16, "rgba16unorm")] {
-        compile(
-            &upscale
-                .replace("dispatch.mode", "19u")
-                .replace("FORMAT", format),
-            &format!("production-neural-convert-encode-{depth}"),
-        );
+        for transfer in [1, 4, 5, 6, 8, 13, 14, 15] {
+            compile(
+                &upscale
+                    .replace("dispatch.mode", "19u")
+                    .replace("params[130u]", &format!("{transfer}u"))
+                    .replace("FORMAT", format),
+                &format!("production-neural-convert-encode-{depth}-{transfer}"),
+            );
+        }
     }
     for (depth, format) in [(8, "rgba8unorm"), (16, "rgba16unorm")] {
         compile(

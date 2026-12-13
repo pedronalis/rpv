@@ -90,6 +90,7 @@ mod hdr;
 
 pub struct Gpu {
     quality: Option<quality::Quality>,
+    pending_2x: Option<quality::Quality>,
     quality_requested: bool,
     quality_enabled: bool,
     quality_rotated: bool,
@@ -100,8 +101,9 @@ pub struct Gpu {
     quality_fma: bool,
     /// The device took `shaderInt8` and `shaderIntegerDotProduct` (the neural stage's int8 path).
     quality_int8: bool,
-    /// The device took `VK_KHR_cooperative_matrix` (INT8 16x16x32 Tensor Core compute).
+    /// The device took `VK_KHR_cooperative_matrix` (INT8 16x16x32 or 16x16x16 Tensor Core/WMMA compute).
     quality_coop: bool,
+    quality_coop_k_tile: u32,
     quality_coop_subgroup: bool,
     quality_float16: bool,
     quality_storage16: bool,
@@ -385,7 +387,8 @@ impl Gpu {
         } else {
             rpv_nn::CoopMatrixSupport::default()
         };
-        let quality_coop = quality_coop_support.enabled;
+        let quality_coop_k_tile = quality_coop_support.k_tile;
+        let quality_coop = quality_coop_k_tile > 0;
         let quality_coop_subgroup = quality_coop_support.need_subgroup_size_control;
         let quality_storage16 = has_storage16;
         let has_memory_budget = has(ext::memory_budget::NAME);
@@ -417,11 +420,28 @@ impl Gpu {
         if has_hdr_metadata {
             dev_exts.push(ext::hdr_metadata::NAME.as_ptr());
         }
+        let queue_count = unsafe { instance.get_physical_device_queue_family_properties(pdev) }
+            [family as usize]
+            .queue_count;
+        let compute_queue_index = u32::from(queue_count >= 2);
+        let analysis_queue_index = if queue_count >= 3 {
+            2
+        } else {
+            compute_queue_index
+        };
+        let main_prio = [1.0, 0.0, 0.0];
+        let main_count = if queue_count >= 3 {
+            3
+        } else if compute_queue_index == 1 {
+            2
+        } else {
+            1
+        };
         let prio = [1.0];
         let mut qinfo = vec![
             vk::DeviceQueueCreateInfo::default()
                 .queue_family_index(family)
-                .queue_priorities(&prio),
+                .queue_priorities(&main_prio[..main_count]),
         ];
         if let Some(r) = &video_requirements
             && r.decode_family != family
@@ -511,6 +531,8 @@ impl Gpu {
                     pdev,
                     device.clone(),
                     family,
+                    compute_queue_index,
+                    analysis_queue_index,
                     r,
                 )
                 .map(|c| std::sync::Arc::new(c.with_pipeline_cache(pipeline_cache.clone())))
@@ -607,6 +629,7 @@ impl Gpu {
             has_hdr_metadata.then(|| ext::hdr_metadata::Device::load(&instance, &device));
         let mut gpu = Gpu {
             quality: None,
+            pending_2x: None,
             quality_requested,
             quality_enabled,
             quality_rotated: false,
@@ -627,6 +650,7 @@ impl Gpu {
             quality_fma,
             quality_int8,
             quality_coop,
+            quality_coop_k_tile,
             quality_coop_subgroup,
             quality_float16,
             quality_storage16,
@@ -846,7 +870,7 @@ impl Gpu {
         let _lock = self
             .decode_context
             .as_ref()
-            .map(|c| c.submit_lock.lock().unwrap_or_else(|e| e.into_inner()));
+            .map(|c| c.lock_queue(self.queue));
         self.fence_waitable[slot].set(false);
         unsafe {
             self.device.reset_fences(&[fence])?;
@@ -869,10 +893,7 @@ impl Gpu {
     }
     /// Waits until the device has finished every submitted picture, decoded ones included.
     pub fn wait_idle(&self) -> Res<()> {
-        let _lock = self
-            .decode_context
-            .as_ref()
-            .map(|c| c.submit_lock.lock().unwrap_or_else(|e| e.into_inner()));
+        let _locks = self.decode_context.as_ref().map(|c| c.lock_all_queues());
         unsafe { self.device.device_wait_idle()? };
         Ok(())
     }
@@ -1495,15 +1516,18 @@ impl Gpu {
     /// network slice sent after every present while the network runs.
     /// No picture cost until a warm draw of the current graph was read back, without timestamps,
     /// or while the picture is drawn without the image graph.
-    pub fn picture_cost_ns(&self) -> (Option<u64>, u64) {
-        let picture = self.profile.as_ref().and_then(|p| {
-            if rpv::interp::chain_ahead() && !self.paired_engaged() {
-                p.final_ns()
-            } else {
-                p.picture_ns()
-            }
-        });
-        (picture, self.slice_peak_ns().unwrap_or(0))
+    pub fn picture_cost_ns(&self) -> (Option<u64>, Option<u64>, u64) {
+        let chain = rpv::interp::chain_ahead() && !self.paired_engaged();
+        let picture = self
+            .profile
+            .as_ref()
+            .and_then(|p| if chain { p.final_ns() } else { p.picture_ns() });
+        let synth = self
+            .profile
+            .as_ref()
+            .filter(|_| chain)
+            .and_then(|p| p.synth_ns());
+        (picture, synth, self.slice_peak_ns().unwrap_or(0))
     }
     /// The output refresh period when the compositor or the presentation timing told it.
     pub fn known_refresh_ns(&self) -> Option<u64> {
@@ -1605,7 +1629,7 @@ impl Gpu {
             let _lock = self
                 .decode_context
                 .as_ref()
-                .map(|c| c.submit_lock.lock().unwrap_or_else(|e| e.into_inner()));
+                .map(|c| c.lock_queue(self.queue));
             unsafe { self.swapchain_fn.queue_present(self.queue, &info) }
         };
         match result {
@@ -1826,10 +1850,7 @@ impl Drop for Gpu {
         self.quality_neural.finish();
         unsafe {
             let idle = {
-                let _lock = self
-                    .decode_context
-                    .as_ref()
-                    .map(|c| c.submit_lock.lock().unwrap_or_else(|e| e.into_inner()));
+                let _locks = self.decode_context.as_ref().map(|c| c.lock_all_queues());
                 self.device.device_wait_idle()
             };
             if idle.is_err() {
@@ -1838,9 +1859,12 @@ impl Drop for Gpu {
                 std::mem::forget(self.subtitles.take());
                 std::mem::forget(self.video.take());
                 std::mem::forget(self.quality.take());
+                std::mem::forget(self.pending_2x.take());
                 std::mem::forget(self.quality_neural.plans.take());
                 // RIFE, its passes, the dump copies and the frames it leases.
                 std::mem::forget(self.quality_neural.paired.take());
+                std::mem::forget(self.quality_neural.nn_bank.take());
+                std::mem::forget(std::mem::take(&mut self.quality_neural.shader_cache));
                 std::mem::forget(self.decode_context.take());
                 return;
             }
@@ -1851,8 +1875,11 @@ impl Drop for Gpu {
             }
             self.destroy_video();
             self.quality.take();
+            self.pending_2x.take();
             self.quality_neural.plans.take();
             self.quality_neural.destroy_slices(&self.device, self.pool);
+            self.quality_neural.shader_cache.clear();
+            self.quality_neural.nn_bank.take();
             self.sc.release();
             for (&s, &f) in self.acquired.iter().zip(&self.fences) {
                 self.device.destroy_semaphore(s, None);

@@ -34,6 +34,7 @@ pub fn production(kernels: &str, template: &str) -> String {
         "decode",
         "encode",
         "hlg_gamma",
+        "color_encode_rgb_precomputed",
         "color_sample",
         "hermite",
         "tone_sample",
@@ -226,12 +227,14 @@ pub fn with_neural(production: &str) -> String {
         production
             .replace(
                 preload,
-                &format!("{preload}\n if dispatch.mode==16u {{neural_post_preload(gid.xy,local);}}"),
+                &format!(
+                    "{preload}\n if dispatch.mode==15u {{neural_pre(gid.xy,local);return;}}\n if dispatch.mode==16u {{neural_post_preload(gid.xy,local);}}"
+                ),
             )
             .replace(
                 entry,
                 &format!(
-                    "if dispatch.mode==15u {{neural_pre(at);return;}}\n if dispatch.mode==16u {{neural_post(at);return;}}\n {entry}"
+                    "if dispatch.mode==16u {{neural_post(at);return;}}\n {entry}"
                 ),
             ),
         include_str!("src/neural.wgsl"),
@@ -241,14 +244,21 @@ pub fn with_neural(production: &str) -> String {
 /// network's picture instead of the edge stage's. Only the `production-neural-convert-*` shaders
 /// are built from it; the edge and network shaders keep their own text.
 pub fn with_neural_upscale(neural_and_edge: &str) -> String {
+    let preload = "if dispatch.mode==1u {polar_preload_rgb(gid.xy,local);}";
     let entry = "if dispatch.mode==14u {edge_convert(at);return;}";
+    assert_eq!(neural_and_edge.matches(preload).count(), 1);
     assert_eq!(neural_and_edge.matches(entry).count(), 1);
     format!(
         "{}\n{}",
-        neural_and_edge.replace(
-            entry,
-            "if dispatch.mode==14u {neural_convert(at);return;}\n if dispatch.mode==19u {neural_convert_encode(at);return;}",
-        ),
+        neural_and_edge
+            .replace(
+                preload,
+                &format!("{preload}\n if dispatch.mode==21u {{neural_convert_scale_h_preload(gid.xy,local);}}"),
+            )
+            .replace(
+                entry,
+                "if dispatch.mode==14u {neural_convert(at);return;}\n if dispatch.mode==19u {neural_convert_encode(at);return;}\n if dispatch.mode==21u {neural_convert_scale_h(at);return;}",
+            ),
         include_str!("src/neural_upscale.wgsl"),
     )
 }
@@ -344,6 +354,89 @@ pub fn without_dead_branches(module: &mut naga::Module) {
         defined(b, dead);
         *b = Block::new();
     }
+    fn eval_const_u32(h: Handle<Expression>, expressions: &naga::Arena<Expression>) -> Option<u64> {
+        match expressions[h] {
+            Expression::Literal(Literal::U32(v)) => Some(u64::from(v)),
+            Expression::Literal(Literal::AbstractInt(v)) if v >= 0 => Some(v as u64),
+            _ => None,
+        }
+    }
+    fn eval_const_i32(h: Handle<Expression>, expressions: &naga::Arena<Expression>) -> Option<i64> {
+        match expressions[h] {
+            Expression::Literal(Literal::I32(v)) => Some(i64::from(v)),
+            Expression::Literal(Literal::AbstractInt(v)) => Some(v),
+            _ => None,
+        }
+    }
+    fn eval_const_bool(
+        h: Handle<Expression>,
+        expressions: &naga::Arena<Expression>,
+    ) -> Option<bool> {
+        use naga::{BinaryOperator as B, UnaryOperator as U};
+        match expressions[h] {
+            Expression::Literal(Literal::Bool(b)) => Some(b),
+            Expression::Unary {
+                op: U::LogicalNot,
+                expr,
+            } => eval_const_bool(expr, expressions).map(|b| !b),
+            Expression::Binary {
+                op: B::LogicalAnd,
+                left,
+                right,
+            } => match eval_const_bool(left, expressions) {
+                Some(false) => Some(false),
+                Some(true) => eval_const_bool(right, expressions),
+                None => match eval_const_bool(right, expressions) {
+                    Some(false) => Some(false),
+                    _ => None,
+                },
+            },
+            Expression::Binary {
+                op: B::LogicalOr,
+                left,
+                right,
+            } => match eval_const_bool(left, expressions) {
+                Some(true) => Some(true),
+                Some(false) => eval_const_bool(right, expressions),
+                None => match eval_const_bool(right, expressions) {
+                    Some(true) => Some(true),
+                    _ => None,
+                },
+            },
+            Expression::Binary { op, left, right } => {
+                if let (Some(a), Some(b)) = (
+                    eval_const_u32(left, expressions),
+                    eval_const_u32(right, expressions),
+                ) {
+                    match op {
+                        B::Equal => Some(a == b),
+                        B::NotEqual => Some(a != b),
+                        B::Less => Some(a < b),
+                        B::LessEqual => Some(a <= b),
+                        B::Greater => Some(a > b),
+                        B::GreaterEqual => Some(a >= b),
+                        _ => None,
+                    }
+                } else if let (Some(a), Some(b)) = (
+                    eval_const_i32(left, expressions),
+                    eval_const_i32(right, expressions),
+                ) {
+                    match op {
+                        B::Equal => Some(a == b),
+                        B::NotEqual => Some(a != b),
+                        B::Less => Some(a < b),
+                        B::LessEqual => Some(a <= b),
+                        B::Greater => Some(a > b),
+                        B::GreaterEqual => Some(a >= b),
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
     fn block(b: &mut Block, expressions: &naga::Arena<Expression>, dead: &mut Dead) {
         for (statement, _) in b.span_iter_mut() {
             match statement {
@@ -352,10 +445,10 @@ pub fn without_dead_branches(module: &mut naga::Module) {
                     accept,
                     reject,
                 } => {
-                    match expressions[*condition] {
-                        Expression::Literal(Literal::Bool(true)) => remove(reject, dead),
-                        Expression::Literal(Literal::Bool(false)) => remove(accept, dead),
-                        _ => {}
+                    match eval_const_bool(*condition, expressions) {
+                        Some(true) => remove(reject, dead),
+                        Some(false) => remove(accept, dead),
+                        None => {}
                     }
                     block(accept, expressions, dead);
                     block(reject, expressions, dead);
@@ -406,7 +499,7 @@ pub fn without_dead_branches(module: &mut naga::Module) {
 }
 /// Freeze immutable pass/transfer selectors before the driver allocates registers.
 pub fn specialized(source: &str, mode: u32, transfer: u32) -> String {
-    assert!(mode < 18 || mode == 20);
+    assert!(mode < 18 || mode == 20 || mode == 21);
     assert!([1, 4, 5, 6, 8, 13, 14, 15, 16, 18].contains(&transfer));
     let source = source
         .replace("dispatch.mode", &format!("{mode}u"))
@@ -425,9 +518,49 @@ pub fn specialized(source: &str, mode: u32, transfer: u32) -> String {
         source
             .replace("@workgroup_size(8,8)", "@workgroup_size(8,16)")
             .replace("bin+=64u", "bin+=128u")
+    } else if mode == 21 {
+        source.replace("@workgroup_size(8,8)", "@workgroup_size(16,8)")
     } else {
         source
     }
+}
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn specialized_pass1_polar(production: &str) -> String {
+    specialized(production, 1, 1)
+        .replace("params[16u]", "1u")
+        .replace("@workgroup_size(8,8)", "@workgroup_size(16,16)")
+        .replace("const POLAR_WG:u32=8u;", "const POLAR_WG:u32=16u;")
+        .replace(
+            "const POLAR_TILE_SIDE:u32=16u;",
+            "const POLAR_TILE_SIDE:u32=24u;",
+        )
+        .replace(
+            "polar_tile:array<vec4<f32>,256>",
+            "polar_tile:array<vec4<f32>,576>",
+        )
+}
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn specialized_pass1_sep(production: &str) -> String {
+    specialized(production, 1, 1)
+        .replace("params[16u]", "0u")
+        .replace(
+            "fn scale_tiled()->bool {return false;}",
+            "fn scale_tiled()->bool {return true;}",
+        )
+        .replace("@workgroup_size(8,8)", "@workgroup_size(16,8)")
+}
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn specialized_pass2(production: &str) -> String {
+    specialized(production, 2, 1)
+        .replace(
+            "fn scale_tiled()->bool {return false;}",
+            "fn scale_tiled()->bool {return true;}",
+        )
+        .replace("@workgroup_size(8,8)", "@workgroup_size(8,16)")
+}
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn specialized_neural_pre(neural: &str) -> String {
+    specialized(neural, 15, 1).replace("@workgroup_size(8,8)", "@workgroup_size(16,16)")
 }
 /// Naga 29 emits ArrayStride on workgroup arrays. Vulkan forbids explicit
 /// layout on these non-Block allocations (StandaloneSpirv-None-10684).
@@ -610,7 +743,14 @@ fn built_shaders() -> Vec<Vec<u8>> {
         ))
         .as_slice(),
         include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-1.spv.z")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-1-polar.spv.z")).as_slice(),
         include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-2.spv.z")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-15.spv.z")).as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-neural-convert-scale-h-1.spv.z"
+        ))
+        .as_slice(),
         include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-3.spv.z")).as_slice(),
         include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-5.spv.z")).as_slice(),
         include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-6.spv.z")).as_slice(),
@@ -619,6 +759,86 @@ fn built_shaders() -> Vec<Vec<u8>> {
         include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-9.spv.z")).as_slice(),
         include_bytes!(concat!(env!("OUT_DIR"), "/production-encode-8.spv.z")).as_slice(),
         include_bytes!(concat!(env!("OUT_DIR"), "/production-encode-16.spv.z")).as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-neural-convert-encode-8-1.spv.z"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-neural-convert-encode-8-4.spv.z"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-neural-convert-encode-8-5.spv.z"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-neural-convert-encode-8-6.spv.z"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-neural-convert-encode-8-8.spv.z"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-neural-convert-encode-8-13.spv.z"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-neural-convert-encode-8-14.spv.z"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-neural-convert-encode-8-15.spv.z"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-neural-convert-encode-16-1.spv.z"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-neural-convert-encode-16-4.spv.z"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-neural-convert-encode-16-5.spv.z"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-neural-convert-encode-16-6.spv.z"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-neural-convert-encode-16-8.spv.z"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-neural-convert-encode-16-13.spv.z"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-neural-convert-encode-16-14.spv.z"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-neural-convert-encode-16-15.spv.z"
+        ))
+        .as_slice(),
     ]
     .into_iter()
     .map(|b| crate::decompress_spv_bytes(b).unwrap())
@@ -732,7 +952,18 @@ fn built_fused_shaders() -> Vec<Vec<u8>> {
         ))
         .as_slice(),
         include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-1-fma.spv.z")).as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-pass-1-polar-fma.spv.z"
+        ))
+        .as_slice(),
         include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-2-fma.spv.z")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-15-fma.spv.z")).as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-neural-convert-scale-h-1-fma.spv.z"
+        ))
+        .as_slice(),
         include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-3-fma.spv.z")).as_slice(),
         include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-5-fma.spv.z")).as_slice(),
         include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-6-fma.spv.z")).as_slice(),
@@ -741,6 +972,86 @@ fn built_fused_shaders() -> Vec<Vec<u8>> {
         include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-9-fma.spv.z")).as_slice(),
         include_bytes!(concat!(env!("OUT_DIR"), "/production-encode-8-fma.spv.z")).as_slice(),
         include_bytes!(concat!(env!("OUT_DIR"), "/production-encode-16-fma.spv.z")).as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-neural-convert-encode-8-1-fma.spv.z"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-neural-convert-encode-8-4-fma.spv.z"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-neural-convert-encode-8-5-fma.spv.z"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-neural-convert-encode-8-6-fma.spv.z"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-neural-convert-encode-8-8-fma.spv.z"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-neural-convert-encode-8-13-fma.spv.z"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-neural-convert-encode-8-14-fma.spv.z"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-neural-convert-encode-8-15-fma.spv.z"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-neural-convert-encode-16-1-fma.spv.z"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-neural-convert-encode-16-4-fma.spv.z"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-neural-convert-encode-16-5-fma.spv.z"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-neural-convert-encode-16-6-fma.spv.z"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-neural-convert-encode-16-8-fma.spv.z"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-neural-convert-encode-16-13-fma.spv.z"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-neural-convert-encode-16-14-fma.spv.z"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-neural-convert-encode-16-15-fma.spv.z"
+        ))
+        .as_slice(),
     ]
     .into_iter()
     .map(|b| crate::decompress_spv_bytes(b).unwrap())
@@ -1036,11 +1347,52 @@ mod tests {
             let frozen = specialized(&source, mode, 1);
             assert!(!frozen.contains("neural_") && !frozen.contains("nn_in"));
         }
-        for (mode, entry) in [(15, "neural_pre(at)"), (16, "neural_post(at)")] {
-            let frozen = specialized(&extra, mode, 1).replace("FORMAT", "rgba32float");
+        for (mode, entry, expected_wg) in [
+            (15, "neural_pre(gid.xy,local)", [16, 16, 1]),
+            (16, "neural_post(at)", [8, 8, 1]),
+        ] {
+            let frozen = if mode == 15 {
+                specialized_neural_pre(&extra)
+            } else {
+                specialized(&extra, mode, 1)
+            }
+            .replace("FORMAT", "rgba32float");
             assert!(!frozen.contains("dispatch.mode"));
             assert!(frozen.contains(entry));
             let module = naga::front::wgsl::parse_str(&frozen).unwrap();
+            assert_eq!(module.entry_points[0].workgroup_size, expected_wg);
+            naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::all(),
+            )
+            .validate(&module)
+            .unwrap();
+        }
+        for (frozen, expected_wg) in [
+            (
+                specialized_pass1_polar(&source).replace("FORMAT", "rgba32float"),
+                [16, 16, 1],
+            ),
+            (
+                specialized_pass1_sep(&source).replace("FORMAT", "rgba32float"),
+                [16, 8, 1],
+            ),
+            (
+                specialized_pass2(&source).replace("FORMAT", "rgba32float"),
+                [8, 16, 1],
+            ),
+            (
+                specialized(
+                    &with_neural_upscale(&with_neural(&with_edge(&source))),
+                    21,
+                    1,
+                )
+                .replace("FORMAT", "rgba32float"),
+                [16, 8, 1],
+            ),
+        ] {
+            let module = naga::front::wgsl::parse_str(&frozen).unwrap();
+            assert_eq!(module.entry_points[0].workgroup_size, expected_wg);
             naga::valid::Validator::new(
                 naga::valid::ValidationFlags::all(),
                 naga::valid::Capabilities::all(),
@@ -1203,8 +1555,8 @@ mod tests {
         let normalized = workgroup_layout(&raw);
         assert_eq!(
             strides(&raw).len(),
-            // Two storage arrays plus six workgroup arrays (chroma tiles, polar tile, dering tiles).
-            8,
+            // Two storage arrays plus seven workgroup arrays (chroma/scale/polar/dering tiles).
+            9,
             "negative control no longer reproduces Naga workgroup decoration"
         );
         assert_eq!(
@@ -1234,9 +1586,10 @@ mod tests {
                 built,
                 "actual build artifact {i} has an illegal workgroup layout"
             );
-            // The whole modules keep both storage arrays; a stage module keeps those it reads.
+            // Whole modules keep both legacy runtime arrays (plus nn_in when present); a stage
+            // module keeps only the runtime arrays it reads (up to 3: u32, atomic<u32>, vec4<f32>).
             assert!(
-                strides(&built).len() == 2 || i >= 4 && strides(&built).len() < 2,
+                strides(&built).len() == 2 || i >= 4 && strides(&built).len() <= 3,
                 "actual build artifact {i} has an illegal workgroup layout"
             );
         }
@@ -1290,6 +1643,11 @@ mod tests {
     fn patched_rgba16f_shaders_validate_with_spirv_val() {
         for compressed in [
             include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-1-fma.spv.z")).as_slice(),
+            include_bytes!(concat!(
+                env!("OUT_DIR"),
+                "/production-pass-1-polar-fma.spv.z"
+            ))
+            .as_slice(),
             include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-2-fma.spv.z")).as_slice(),
             include_bytes!(concat!(
                 env!("OUT_DIR"),
@@ -1299,6 +1657,11 @@ mod tests {
             include_bytes!(concat!(
                 env!("OUT_DIR"),
                 "/production-neural-convert-1-fma.spv.z"
+            ))
+            .as_slice(),
+            include_bytes!(concat!(
+                env!("OUT_DIR"),
+                "/production-neural-convert-scale-h-1-fma.spv.z"
             ))
             .as_slice(),
         ] {
@@ -1321,7 +1684,62 @@ mod tests {
                 );
             }
         }
+        for compressed in [
+            include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-15.spv.z")).as_slice(),
+            include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-15-fma.spv.z")).as_slice(),
+        ] {
+            let words = crate::decompress_spv(compressed).unwrap();
+            if let Ok(mut child) = std::process::Command::new("spirv-val")
+                .args(["--target-env", "vulkan1.3", "-"])
+                .stdin(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+            {
+                use std::io::Write;
+                let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                child.stdin.take().unwrap().write_all(&bytes).unwrap();
+                let out = child.wait_with_output().unwrap();
+                assert!(
+                    out.status.success(),
+                    "spirv-val failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+        }
     }
+}
+
+/// Strips SPIR-V debug instructions (`OpSource*`, `OpString`, `OpLine`, `OpNoLine`, `OpMemberName`,
+/// and non-`wide_*` `OpName`) AFTER `precise_pairs` so shader blobs shrink without breaking precision checks.
+#[allow(dead_code)]
+pub fn strip_debug_info(words: &[u32]) -> Vec<u32> {
+    assert!(words.len() >= 5 && words[0] == 0x07230203);
+    let mut out = Vec::with_capacity(words.len());
+    out.extend_from_slice(&words[..5]);
+    let mut at = 5;
+    while at < words.len() {
+        let size = (words[at] >> 16) as usize;
+        assert!(size > 0 && at + size <= words.len());
+        let op = &words[at..at + size];
+        at += size;
+        let opcode = op[0] & 0xffff;
+        let keep = match opcode {
+            2 | 3 | 4 | 6 | 7 | 8 | 317 => false,
+            5 => {
+                let bytes: Vec<u8> = op[2..]
+                    .iter()
+                    .flat_map(|w| w.to_le_bytes())
+                    .take_while(|&b| b != 0)
+                    .collect();
+                std::str::from_utf8(&bytes).is_ok_and(|n| n.starts_with("wide_"))
+            }
+            _ => true,
+        };
+        if keep {
+            out.extend_from_slice(op);
+        }
+    }
+    out
 }
 
 /// Preserve the rounding steps used to carry the FP32 residuals. Naga has no

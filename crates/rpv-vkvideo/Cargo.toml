@@ -36,3 +36,7 @@ required-features = ["tools"]
 name = "rpv-vkbench"
 path = "src/bin/rpv-vkbench.rs"
 required-features = ["tools"]
+
+[[bin]]
+name = "rpv-motion-bench"
+path = "src/bin/rpv-motion-bench.rs"

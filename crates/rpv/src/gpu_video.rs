@@ -683,6 +683,7 @@ impl Gpu {
         if self.video_pts.is_none() {
             self.paired_event(rpv::neural_slices::PairedEvent::Seek);
         }
+        self.overlay_dirty |= self.subtitle_dirty;
         self.prepare_subtitles();
         let (width, height, pts) = (frame.width(), frame.height(), frame.pts());
         let rotation = frame.rotation_degrees();
@@ -920,6 +921,7 @@ impl Gpu {
                         upload,
                         false,
                         compose,
+                        false,
                     );
                 }
                 let v = self.video.as_ref().unwrap();
@@ -1748,7 +1750,7 @@ mod tests {
                 _ => std::ptr::null(),
             }
         }
-        unsafe { ash::Device::load_with(|n| lookup(n), vk::Device::null()) }
+        unsafe { ash::Device::load_with(lookup, vk::Device::null()) }
     }
 
     #[test]

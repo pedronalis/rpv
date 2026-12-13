@@ -476,11 +476,8 @@ impl Engine {
             .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
         let commands = [vk::CommandBufferSubmitInfo::default().command_buffer(self.cmd)];
         let result = (|| {
-            let lock = ctx
-                .submit_lock
-                .lock()
-                .map_err(|_| Error::Invalid("Vulkan submit lock poisoned".into()))?;
             let queue = unsafe { ctx.device.get_device_queue(ctx.compute_family, 0) };
+            let lock = ctx.lock_queue(queue);
             let r = unsafe {
                 ctx.device.queue_submit2(
                     queue,

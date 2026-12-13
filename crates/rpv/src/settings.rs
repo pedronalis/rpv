@@ -30,6 +30,7 @@ pub enum Key {
     SubPosition,
     AutoplayNext,
     Resume,
+    ClickPause,
     Pacing,
     Interp,
     CadenceDedup,
@@ -41,7 +42,7 @@ pub enum Key {
 }
 
 impl Key {
-    pub const ALL: [Key; 25] = [
+    pub const ALL: [Key; 26] = [
         Key::AudioLang,
         Key::SubLang,
         Key::ImageQuality,
@@ -59,6 +60,7 @@ impl Key {
         Key::SubPosition,
         Key::AutoplayNext,
         Key::Resume,
+        Key::ClickPause,
         Key::Pacing,
         Key::Interp,
         Key::CadenceDedup,
@@ -89,6 +91,7 @@ impl Key {
             Key::SubPosition => "sub-position",
             Key::AutoplayNext => "autoplay-next",
             Key::Resume => "resume",
+            Key::ClickPause => "click-pause",
             Key::Pacing => "pacing",
             Key::Interp => "interp",
             Key::CadenceDedup => "cadence-dedup",
@@ -167,6 +170,8 @@ pub struct Settings {
     pub autoplay_next: bool,
     /// Open a file where it was left.
     pub resume: bool,
+    /// Pause/resume when left-clicking empty video background.
+    pub click_pause: bool,
     /// Hold a standing camera still (`still-lock`); off until chosen, it only pays on a few shows.
     pub still_lock: bool,
     /// Presentation pacing (`auto`, `nearest`; the command line also takes `exact`).
@@ -208,6 +213,7 @@ impl Default for Settings {
             sub_position: SubPosition::Bottom,
             autoplay_next: true,
             resume: true,
+            click_pause: true,
             still_lock: false,
             pacing: crate::pacing::Mode::Auto,
             interp: crate::interp::Mode::Steady,
@@ -330,6 +336,7 @@ impl Settings {
                 }
                 Key::AutoplayNext => s.autoplay_next = flag(value).unwrap_or(s.autoplay_next),
                 Key::Resume => s.resume = flag(value).unwrap_or(s.resume),
+                Key::ClickPause => s.click_pause = flag(value).unwrap_or(s.click_pause),
                 Key::StillLock => s.still_lock = flag(value).unwrap_or(s.still_lock),
                 Key::Pacing => {
                     s.pacing = match crate::pacing::Mode::parse(value) {
@@ -415,6 +422,7 @@ impl Settings {
             .into(),
             Key::AutoplayNext => flag_text(self.autoplay_next).into(),
             Key::Resume => flag_text(self.resume).into(),
+            Key::ClickPause => flag_text(self.click_pause).into(),
             Key::StillLock => flag_text(self.still_lock).into(),
             Key::Pacing => match self.pacing {
                 crate::pacing::Mode::Auto => "auto",
@@ -475,6 +483,7 @@ impl Settings {
             Key::SubPosition => self.sub_position as usize,
             Key::AutoplayNext => off(self.autoplay_next),
             Key::Resume => off(self.resume),
+            Key::ClickPause => off(self.click_pause),
             Key::StillLock => off(self.still_lock),
             Key::Pacing => usize::from(self.pacing != crate::pacing::Mode::Auto),
             Key::Interp => INTERP.iter().position(|m| *m == self.interp).unwrap_or(0),
@@ -533,6 +542,7 @@ impl Settings {
             Key::SubPosition => self.sub_position = [SubPosition::Bottom, SubPosition::Top][index],
             Key::AutoplayNext => self.autoplay_next = on,
             Key::Resume => self.resume = on,
+            Key::ClickPause => self.click_pause = on,
             Key::StillLock => self.still_lock = on,
             Key::Pacing => {
                 self.pacing = [crate::pacing::Mode::Auto, crate::pacing::Mode::Nearest][index]
@@ -1145,6 +1155,16 @@ mod tests {
         assert!(s.hwdec && !s.image_quality && s.autoplay_next && s.resume);
         let s = Settings::parse("image-quality=on\nresume=0\nautoplay-next=maybe\nhwdec=no");
         assert!(s.image_quality && !s.resume && s.autoplay_next && !s.hwdec);
+        assert!(s.click_pause);
+        let mut s = Settings::parse("click-pause=no");
+        assert!(!s.click_pause);
+        assert_eq!(s.active(Key::ClickPause), 1);
+        assert_eq!(s.value(Key::ClickPause), "no");
+        s.choose(Key::ClickPause, 0);
+        assert!(s.click_pause);
+        assert_eq!(s.active(Key::ClickPause), 0);
+        assert_eq!(s.value(Key::ClickPause), "yes");
+        assert_eq!(Settings::written(Key::ClickPause), [Key::ClickPause]);
     }
 
     #[test]

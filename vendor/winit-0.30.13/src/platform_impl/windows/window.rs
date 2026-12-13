@@ -514,7 +514,8 @@ impl Window {
             unsafe { ReleaseCapture() };
 
             unsafe {
-                PostMessageW(window, WM_NCLBUTTONDOWN, wparam, &points as *const _ as LPARAM)
+                let lparam = (((points.y as u16 as u32) << 16) | (points.x as u16 as u32)) as LPARAM;
+                PostMessageW(window, WM_NCLBUTTONDOWN, wparam, lparam)
             };
         });
     }

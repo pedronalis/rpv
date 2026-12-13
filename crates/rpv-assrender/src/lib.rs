@@ -30,8 +30,9 @@ pub use rpv_ass::{Color, KaraokeKind};
 /// Both user-supplied sources are ahead of system fonts in every tie, mirroring libass's
 /// embedded font provider. `attachments` are tried first, then `embedded`, both in their slice
 /// order.
+#[derive(Clone)]
 pub struct FontSelector {
-    catalog: Catalog,
+    catalog: std::sync::Arc<Catalog>,
 }
 
 impl FontSelector {
@@ -53,7 +54,7 @@ impl FontSelector {
             )
             .collect();
         FontSelector {
-            catalog: Catalog::discover(&fonts, None),
+            catalog: std::sync::Arc::new(Catalog::discover(&fonts, None)),
         }
     }
 

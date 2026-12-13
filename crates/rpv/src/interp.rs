@@ -7,7 +7,7 @@ use crate::{
     motion_path::CameraPath,
     playback::{Frame, Playback, seconds},
 };
-use rpv_vkvideo::{DeviceContext, GpuFrame, Motion, Pair, PairStats, PairVerdict};
+use rpv_vkvideo::{AnalysisDetail, DeviceContext, GpuFrame, Motion, Pair, PairStats, PairVerdict};
 use std::{
     collections::VecDeque,
     path::PathBuf,
@@ -44,6 +44,18 @@ impl NextAhead<'_> {
             Self::Borrowed(f) => f.identity(),
             Self::OwnedGpu { raw, .. } => *raw,
         }
+    }
+}
+
+/// Refreshes to wait before starting the next background pair analysis.
+/// At `<= 85 Hz` (`interval_ns >= 12 ms`) or while filling the 4-picture lookahead window,
+/// submit on the next refresh (`1`) so 60 Hz playback never stalls at 30 pairs/s.
+/// Above ~100 Hz with lookahead full, keep ~12 ms pacing to avoid loading every refresh at once.
+fn lookahead_gap(pics_len: usize, interval_ns: u64) -> u64 {
+    if pics_len < 4 || interval_ns >= 12_000_000 {
+        1
+    } else {
+        12_000_000u64.div_ceil(interval_ns.max(1)).max(1)
     }
 }
 
@@ -131,7 +143,7 @@ const STILL: f32 = 0.3;
 const SETTLED: f32 = 0.05;
 /// Synthesis cost per source pixel measured in I2 (8.8 ms at 4K): kept under half a refresh by
 /// building a new picture only every `stride` refreshes.
-const SYNTH_NS_PER_PIXEL: f64 = 1.06;
+const SYNTH_NS_PER_PIXEL: f64 = 0.18;
 /// Share of the refreshes a built picture stays on screen that its whole cost (synthesis, image
 /// graph, network slice) may take.
 const UP_SHARE: f64 = 0.95;
@@ -326,10 +338,15 @@ pub struct Interp {
     /// The last screen-space synthesis spec, for refreshes that reuse it (`chain_ahead`).
     #[allow(clippy::type_complexity)]
     last_canvas: Option<(u64, CanvasSynth, i64, (f32, [f32; 2]), u8)>,
+    /// Cached `shift_at_a` for `(path_gen, a_ns, b_ns, keep_shake)` across refreshes of one pair.
+    #[allow(clippy::type_complexity)]
+    shift_at_a_cache: Option<(u64, i64, i64, bool, [f32; 2])>,
     /// Refreshes since a picture was built, while every one since showed a built picture.
     built_ago: Option<u64>,
     /// Device time of a draw that processed a new picture (see [`Interp::set_picture_cost`]).
     picture_ns: Option<u64>,
+    /// Device time of `record_synth_canvas` + overlay/encode (`3 -> 5`), when measured.
+    synth_ns: Option<u64>,
     /// Device time of the network slice sent after each present.
     slice_ns: u64,
     stride: Stride,
@@ -394,8 +411,14 @@ impl Interp {
     /// What a draw of a new picture costs on the device, the image graph included, and the
     /// network slice every refresh carries: each built picture is one draw, so they are built
     /// only as often as the card can draw them beside the slices.
-    pub fn set_picture_cost(&mut self, picture_ns: Option<u64>, slice_ns: u64) {
+    pub fn set_picture_cost(
+        &mut self,
+        picture_ns: Option<u64>,
+        synth_ns: Option<u64>,
+        slice_ns: u64,
+    ) {
         self.picture_ns = picture_ns;
+        self.synth_ns = synth_ns;
         self.slice_ns = slice_ns;
     }
     pub fn reset(&mut self) {
@@ -406,6 +429,7 @@ impl Interp {
         self.path.reset();
         self.last = None;
         self.last_canvas = None;
+        self.shift_at_a_cache = None;
         self.copies.clear();
         self.flight = None;
         self.blend_failed = false;
@@ -430,6 +454,12 @@ impl Interp {
     /// Interpolation off, by choice or for want of the image graph: with the camera lock on, the
     /// analysis runs only to place the frame on screen ([`Self::lock_shift`]); nothing is built.
     pub fn hold(&mut self, ctx: Option<&Arc<DeviceContext>>, media: &Playback) {
+        self.hold_before_draw(ctx, media);
+        self.pump_after_draw(ctx, media, 16_666_667);
+    }
+    /// Pre-draw half of [`Self::hold`]: polls finished analysis and updates `lock_shift` without
+    /// submitting new background analysis before `draw_video_with_synth` + `present()`.
+    pub fn hold_before_draw(&mut self, ctx: Option<&Arc<DeviceContext>>, media: &Playback) {
         self.lock_shift = None;
         if !crate::motion_path::lock_on() || self.unavailable.is_some() {
             self.release();
@@ -438,7 +468,7 @@ impl Interp {
         let (Some(ctx), Some(shown)) = (ctx, media.current.as_ref()) else {
             return;
         };
-        if let Err(e) = self.pump(ctx, media) {
+        if let Err(e) = self.poll_only(ctx) {
             eprintln!("rpv: trava da câmera desligada: {e}");
             self.unavailable = Some(crate::stats::EngineReason::classify(&e.to_string()));
             self.lock_failed = true;
@@ -542,11 +572,26 @@ impl Interp {
         }
     }
 
-    /// The picture for the instant `t` (seconds) of the media, or `None` to show the player's own;
-    /// when [`chain_ahead`] is active without `rife2x`, in-between pictures return a [`CanvasSynth`]
-    /// so `Gpu` runs synthesis directly over pre-restored screen-sized images.
-    /// `interval_ns` is the time between refreshes; `held`: paused or starting.
+    /// Convenience wrapper that polls, picks, and immediately submits lookahead (used by tests).
+    /// The live player loop calls [`Self::poll_and_pick`] before drawing and
+    /// [`Self::pump_after_draw`] after `present()` so lookahead never blocks `render_done`.
     pub fn frame(
+        &mut self,
+        ctx: Option<&Arc<DeviceContext>>,
+        media: &Playback,
+        t: f64,
+        interval_ns: u64,
+        held: bool,
+        invented: Option<&mut dyn Invented>,
+    ) -> (Option<Frame>, Option<CanvasSynth>, Kind) {
+        let picked = self.poll_and_pick(ctx, media, t, interval_ns, held, invented);
+        self.pump_after_draw(ctx, media, interval_ns);
+        picked
+    }
+
+    /// Pre-draw phase: polls finished motion analysis and selects the frame or `CanvasSynth`
+    /// for the current refresh, without submitting new background analysis or lookahead blends.
+    pub fn poll_and_pick(
         &mut self,
         ctx: Option<&Arc<DeviceContext>>,
         media: &Playback,
@@ -561,7 +606,7 @@ impl Interp {
         let built_ago = self.built_ago.take().map(|n| n + 1);
         self.lock_shift = None;
         if self.mode == Mode::Off {
-            self.hold(ctx, media);
+            self.hold_before_draw(ctx, media);
             return (None, None, Kind::HoldOff);
         }
         if std::mem::take(&mut self.lock_failed) {
@@ -574,7 +619,7 @@ impl Interp {
         let Some(ctx) = ctx else {
             return (None, None, Kind::HoldOff);
         };
-        if let Err(e) = self.pump(ctx, media) {
+        if let Err(e) = self.poll_only(ctx) {
             eprintln!("rpv: interpolação desligada: {e}");
             self.unavailable = Some(crate::stats::EngineReason::classify(&e.to_string()));
             self.motion = None;
@@ -660,7 +705,13 @@ impl Interp {
         let instant = a_ns + ((b_ns - a_ns) as f64 * f64::from(alpha)).round() as i64;
         let pixels = f64::from(self.size.0) * f64::from(self.size.1);
         let stride = self.stride.next(
-            stride(pixels, self.picture_ns, self.slice_ns, interval_ns),
+            stride(
+                pixels,
+                self.picture_ns,
+                self.synth_ns,
+                self.slice_ns,
+                interval_ns,
+            ),
             interval_ns,
         );
         let a = self.pics[0].frame.identity();
@@ -694,7 +745,20 @@ impl Interp {
             };
             // The profile counts the picture sampled: a alone in the camera modes, the nearer in All.
             let taps = self.pics[usize::from(alpha > 0.5 && self.mode == Mode::All)].taps;
-            let shift_at_a = self.path.shift(a_ns, b_ns, a_ns, self.mode != Mode::All);
+            let keep_shake = self.mode != Mode::All;
+            let path_gen = self.path.generation();
+            let shift_at_a = match self.shift_at_a_cache {
+                Some((g, a, b, ks, v))
+                    if g == path_gen && a == a_ns && b == b_ns && ks == keep_shake =>
+                {
+                    v
+                }
+                _ => {
+                    let v = self.path.shift(a_ns, b_ns, a_ns, keep_shake);
+                    self.shift_at_a_cache = Some((path_gen, a_ns, b_ns, keep_shake, v));
+                    v
+                }
+            };
             let synth = CanvasSynth {
                 id: rpv_core::next_picture_id(),
                 pts: self.pics[0].frame.pts
@@ -1046,10 +1110,21 @@ impl Interp {
             return;
         };
         self.pics[j].tried = true;
-        // A shot that ended short is shown as drawn.
-        if self.path.brief(self.pics[j].ns) {
+        // A shot that ended short or sits strictly pinned on the scaler lock is shown as drawn.
+        let scaler_pinned = crate::motion_path::scaler_moves()
+            && self
+                .pics
+                .get(j + 1)
+                .is_some_and(|n| self.path.both_pinned(self.pics[j].ns, n.ns))
+            && j.checked_sub(1)
+                .is_none_or(|p| self.path.both_pinned(self.pics[p].ns, self.pics[j].ns));
+        if self.path.brief(self.pics[j].ns) || scaler_pinned {
             if let Some(d) = self.debug.as_mut() {
-                d.blend(self.pics[j].ns, "brief", 1);
+                d.blend(
+                    self.pics[j].ns,
+                    if scaler_pinned { "pinned" } else { "brief" },
+                    1,
+                );
             }
             return;
         }
@@ -1094,8 +1169,17 @@ impl Interp {
         }
     }
 
-    /// Collects a finished analysis and starts the next one; never waits.
-    fn pump(&mut self, ctx: &Arc<DeviceContext>, media: &Playback) -> rpv_core::Result<()> {
+    fn analysis_detail(&self) -> AnalysisDetail {
+        match self.mode {
+            Mode::Off => AnalysisDetail::LockOnly,
+            Mode::Steady => AnalysisDetail::SteadyOnly,
+            Mode::Camera => AnalysisDetail::CameraOnly,
+            Mode::All => AnalysisDetail::AllMode,
+        }
+    }
+
+    /// Polls a finished analysis and updates `pics`/`links`/`path`; never submits new GPU work.
+    fn poll_only(&mut self, ctx: &Arc<DeviceContext>) -> rpv_core::Result<()> {
         // A new device (image quality or deband changed): nothing of the old one is usable.
         if self.device.as_ref().is_some_and(|d| !Arc::ptr_eq(d, ctx)) {
             self.drop_building();
@@ -1103,13 +1187,12 @@ impl Interp {
             self.device = None;
             self.reset();
         }
-        // Leaving `rife2x` on a diff-only engine needs a full NVOF build before synthesis.
+        // Leaving `rife2x` on a diff-only engine needs a full build before synthesis.
         if self.motion.as_ref().is_some_and(|m| !m.has_flow()) && !self.rife2x {
             self.motion = None;
             self.reset();
         }
-        // An engine built on another thread comes in here, before a frame is picked: fed like any
-        // other from then on (its pool follows the frame fed, `retarget_like` below).
+        // An engine built on another thread comes in here, before a frame is picked.
         self.collect(false)?;
         if let Some(motion) = self.motion.as_mut()
             && let Some(pair) = motion.poll()?
@@ -1146,10 +1229,47 @@ impl Interp {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Post-draw phase: submits lookahead camera blends and the next background pair analysis
+    /// AFTER `draw_video_with_synth` + `present()` so analysis never delays `render_done`.
+    pub fn pump_after_draw(
+        &mut self,
+        ctx: Option<&Arc<DeviceContext>>,
+        media: &Playback,
+        interval_ns: u64,
+    ) {
+        if self.unavailable.is_some() {
+            return;
+        }
+        if self.mode == Mode::Off && !crate::motion_path::lock_on() {
+            return;
+        }
+        let Some(ctx) = ctx else {
+            return;
+        };
+        if let Err(e) = self.pump_submit(ctx, media, interval_ns) {
+            if self.mode == Mode::Off {
+                eprintln!("rpv: trava da câmera desligada: {e}");
+                self.lock_failed = true;
+            } else {
+                eprintln!("rpv: interpolação desligada: {e}");
+            }
+            self.unavailable = Some(crate::stats::EngineReason::classify(&e.to_string()));
+            self.motion = None;
+            self.reset();
+        }
+    }
+
+    fn pump_submit(
+        &mut self,
+        ctx: &Arc<DeviceContext>,
+        media: &Playback,
+        interval_ns: u64,
+    ) -> rpv_core::Result<()> {
         self.pumps += 1;
         self.blends(false);
-        // At most one new analysis every other refresh: filling the read-ahead after opening or
-        // a seek otherwise loads every refresh at once.
         if self.motion.as_ref().is_some_and(Motion::busy) || self.pumps < self.next_begin {
             return Ok(());
         }
@@ -1213,11 +1333,6 @@ impl Interp {
             self.fed_ns = before_ns;
             return Ok(());
         } else if let Some(motion) = self.motion.as_mut() {
-            // Every frame fed, so every open and every change of frame source reaches it: a file
-            // of the same size whose pictures are stored otherwise (card H.264 1088 lines, HEVC
-            // or processor copies 1080) or of another depth gets its pool; same kind, nothing
-            // (images of an old kind left over leave once none of them is leased). Only this
-            // call drops pool images; `own`, `device_frame` and the engine's outputs never do.
             motion.retarget_like(ten, model)?;
         }
         // Pictures decoded on the processor (10-bit H.264) are copied to the device once.
@@ -1235,13 +1350,18 @@ impl Interp {
             self.pics.push_back(pic);
             return Ok(());
         };
+        let detail = self.analysis_detail();
         let motion = self.motion.as_mut().unwrap();
         if self.rife2x {
             motion.begin_diff(&a.frame, &pic.frame)?;
         } else {
-            motion.begin(&a.frame, &pic.frame)?;
+            motion.begin_with_detail(&a.frame, &pic.frame, detail)?;
         }
-        self.next_begin = self.pumps + 2;
+        self.next_begin = if self.rife2x {
+            self.pumps
+        } else {
+            self.pumps + lookahead_gap(self.pics.len(), interval_ns)
+        };
         self.flight = Some(pic);
         Ok(())
     }
@@ -1590,7 +1710,6 @@ fn decide(
     if path.brief(a) {
         return Choice::Hold(Kind::HoldCut);
     }
-    let shift = path.shift(a, b, t_ns, keep_shake);
     if mode == Mode::Steady {
         // The picture at its own instant, moved to where the even path is then.
         let shift = path.shift(a, b, a, keep_shake);
@@ -1599,6 +1718,7 @@ fn decide(
         }
         return Choice::Between { alpha: 0.0, shift };
     }
+    let shift = path.shift(a, b, t_ns, keep_shake);
     if mode == Mode::Camera && still(global) && settled(rest(shift)) {
         return Choice::Hold(Kind::Source);
     }
@@ -1614,15 +1734,24 @@ fn decide(
 /// (`slice_ns`) fit together in [`UP_SHARE`] of them, all on the same card. A picture built on
 /// every refresh the card cannot draw lands late every other refresh. Before the draw was
 /// measured, the synthesis alone in half a refresh.
-fn stride(pixels: f64, picture_ns: Option<u64>, slice_ns: u64, interval_ns: u64) -> u64 {
+fn stride(
+    pixels: f64,
+    picture_ns: Option<u64>,
+    synth_ns: Option<u64>,
+    slice_ns: u64,
+    interval_ns: u64,
+) -> u64 {
     let refresh = interval_ns as f64;
+    // The room a refresh leaves beside its slice; a slice that fills it is the network's problem
+    // (it is judged too slow elsewhere): a tenth of a refresh still bounds the stride.
+    let room = (UP_SHARE * refresh - slice_ns as f64).max(0.1 * refresh);
+    if let Some(measured) = synth_ns {
+        return ((measured as f64 / room).ceil() as u64).max(1);
+    }
     let synth = pixels * SYNTH_NS_PER_PIXEL;
     let Some(draw) = picture_ns else {
         return ((synth / (0.5 * refresh)).ceil() as u64).max(1);
     };
-    // The room a refresh leaves beside its slice; a slice that fills it is the network's problem
-    // (it is judged too slow elsewhere): a tenth of a refresh still bounds the stride.
-    let room = (UP_SHARE * refresh - slice_ns as f64).max(0.1 * refresh);
     (((synth + draw as f64) / room).ceil() as u64).max(1)
 }
 
@@ -1683,18 +1812,24 @@ mod tests {
     fn pictures_the_card_cannot_draw_per_refresh_are_built_every_other_one() {
         let refresh = 6_060_606;
         let pixels = 1280.0 * 720.0;
-        assert_eq!(stride(pixels, None, 0, refresh), 1);
-        assert_eq!(stride(pixels, Some(2_000_000), 0, refresh), 1);
-        let s = stride(pixels, Some(8_800_000), 0, refresh);
+        assert_eq!(stride(pixels, None, None, 0, refresh), 1);
+        assert_eq!(stride(pixels, Some(2_000_000), None, 0, refresh), 1);
+        let s = stride(pixels, Some(8_800_000), None, 0, refresh);
         assert_eq!(s, 2);
-        // The synthesis (1 ms) and the network slice of every refresh count with the graph: 1 + 4
-        // ms fits 0.95 of a 6.06 ms refresh, 1 + 4 + 1 ms does not; at 1080p (21 ms graph) with
-        // a 2 ms slice each refresh, 7 refreshes hold 22 + 7 * 2 ms, 5 would not.
-        assert_eq!(stride(pixels, Some(4_000_000), 0, refresh), 1);
-        assert_eq!(stride(pixels, Some(4_000_000), 1_000_000, refresh), 2);
+        // The synthesis (~0.17 ms at 720p) and the network slice count with the graph: 0.17 + 4 +
+        // 1 ms fits 0.95 of a 6.06 ms refresh, 0.17 + 4 + 1.7 ms does not; at 1080p (21 ms graph,
+        // ~0.37 ms synth), 4 refreshes fit 21.37 ms without slice and 6 fit with a 2 ms slice.
+        assert_eq!(stride(pixels, Some(4_000_000), None, 0, refresh), 1);
+        assert_eq!(stride(pixels, Some(4_000_000), None, 1_000_000, refresh), 1);
+        assert_eq!(stride(pixels, Some(4_000_000), None, 1_700_000, refresh), 2);
         let hd = 1920.0 * 1080.0;
-        assert_eq!(stride(hd, Some(21_000_000), 0, refresh), 5);
-        assert_eq!(stride(hd, Some(21_000_000), 2_000_000, refresh), 7);
+        assert_eq!(stride(hd, Some(21_000_000), None, 0, refresh), 4);
+        assert_eq!(stride(hd, Some(21_000_000), None, 2_000_000, refresh), 6);
+        // Measured 4K canvas synthesis overrides source-pixel heuristic when available.
+        assert_eq!(
+            stride(hd, Some(200_000), Some(18_000_000), 0, 16_666_667),
+            2
+        );
         // A run of refreshes in camera mode, the pair changing on the fourth: no two builds in a
         // row, a change of pair included, and a hold in between starts over with a build.
         let mut ago = None;
@@ -2568,5 +2703,17 @@ mod rife2x_tests {
         // B stored: C at once, under its own name.
         assert_eq!(pick([Some(10), Some(11)], None), of(2, false));
         assert_eq!(pick([Some(11), Some(12)], None), None);
+    }
+
+    #[test]
+    fn lookahead_gap_never_throttles_60hz_or_filling_window() {
+        // 60 Hz (16.67 ms): always 1 refresh gap even when lookahead is full.
+        assert_eq!(lookahead_gap(1, 16_666_667), 1);
+        assert_eq!(lookahead_gap(4, 16_666_667), 1);
+        // 165 Hz (6.06 ms): 1 while filling (< 4 pics), ~12 ms (2 refreshes) once full.
+        assert_eq!(lookahead_gap(2, 6_060_606), 1);
+        assert_eq!(lookahead_gap(4, 6_060_606), 2);
+        // 240 Hz (4.17 ms): 3 refreshes (~12.5 ms) once full.
+        assert_eq!(lookahead_gap(4, 4_166_667), 3);
     }
 }

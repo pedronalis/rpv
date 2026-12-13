@@ -114,6 +114,14 @@ pub unsafe trait DeviceOwner: Send + Sync {
     fn coop_matrix_int8_16x16x32(&self) -> bool {
         false
     }
+    /// Cooperative matrix K-tile size in elements (32 for NVIDIA 16x16x32, 16 for RDNA3/4 16x16x16, 0 if unsupported).
+    fn coop_matrix_k_tile(&self) -> u32 {
+        if self.coop_matrix_int8_16x16x32() {
+            32
+        } else {
+            0
+        }
+    }
     /// Whether pipelines using 16x16x32 cooperative matrix must request required_subgroup_size = 32.
     fn coop_matrix_needs_subgroup_size_control(&self) -> bool {
         false
@@ -202,14 +210,47 @@ struct Buffer {
 pub trait NeuralNet {
     fn input(&self) -> (vk::Buffer, u64);
     fn output(&self) -> (vk::Buffer, u64);
+    /// Two ping-pong output buffers when the network allocates paired outputs (`sliced_adopt` zero-copy swap).
+    fn output_pair(&self) -> Option<[(vk::Buffer, u64); 2]> {
+        None
+    }
+    /// Active ping-pong output buffer index written by `record`.
+    fn output_slot(&self) -> usize {
+        0
+    }
+    /// Selects which ping-pong output buffer subsequent `record` calls write.
+    fn set_output_slot(&mut self, _slot: usize) {}
+    /// Whether `record` leaves `input()` unmodified (allowing duplicate-frame comparison directly in `input()`).
+    fn preserves_input(&self) -> bool {
+        false
+    }
+    /// Configures GPU conditional indirect dispatch reading `flag_buf[flag_word]`.
+    fn enable_dup_gate(&mut self, _flag_buf: vk::Buffer, _flag_word: u32) -> Result<()> {
+        Ok(())
+    }
     /// Output channels, height, width.
     fn output_size(&self) -> [u32; 3];
+    /// Whether `output()` holds tightly packed scalar luma floats (`1` float per pixel, 16-byte padded).
+    fn luma_only(&self) -> bool {
+        false
+    }
     fn steps(&self) -> usize;
     /// Records `steps` of the network into `cb`, with the barriers it needs.
     /// # Safety
     /// As `rpv_nn::Plan::record`.
     unsafe fn record(&mut self, cb: vk::CommandBuffer, steps: std::ops::Range<usize>)
     -> Result<()>;
+    /// Records `steps` via GPU conditional indirect dispatch when possible, returning `Ok(true)` if handled
+    /// or `Ok(false)` when caller should fall back to `record`.
+    /// # Safety
+    /// Same as `record`, plus `flag_buf` passed to `enable_dup_gate` remains valid and barriered.
+    unsafe fn record_if_nonzero(
+        &mut self,
+        _cb: vk::CommandBuffer,
+        _steps: std::ops::Range<usize>,
+    ) -> Result<bool> {
+        Ok(false)
+    }
 }
 /// Views are borrowed; the caller retains their decode/upload leases through completion.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -226,14 +267,27 @@ pub enum Input<'a> {
 const GUIDED_CONVERSION: usize = 18;
 const DIRECT_ENCODE_2X: usize = 19;
 const DEBLOCK_PASS: usize = 20;
-const PIPELINE_COUNT: usize = 21;
+const NEURAL_CONVERT_SCALE_H: usize = 21;
+const PIPELINE_COUNT: usize = 22;
 const FRAME_SLOTS: usize = 2;
+const PIPELINE_SLOTS: usize = FRAME_SLOTS + 1;
+const NN_HOLD1_MODES: [usize; 4] = [14, 16, DIRECT_ENCODE_2X, NEURAL_CONVERT_SCALE_H];
+fn neural_hold1_index(mode: usize) -> Option<usize> {
+    match mode {
+        14 => Some(0),
+        16 => Some(1),
+        DIRECT_ENCODE_2X => Some(2),
+        NEURAL_CONVERT_SCALE_H => Some(3),
+        _ => None,
+    }
+}
 /// Modes whose shaders sample bindings 1..=3 (`source.views`); all other modes read only
 /// immutable internal images/buffers and never need per-frame descriptor updates.
 /// Mode 16 (`neural_output`) reads source luma/chroma for anime detail preservation and chroma;
 /// mode 17 (`guard`) reads source luma to restore texture below the grain floor;
-/// mode 20 (`deblock`) reads source luma/chroma for block-boundary deblocking.
-const SOURCE_MODES: [usize; 13] = [
+/// mode 20 (`deblock`) reads source luma/chroma for block-boundary deblocking;
+/// mode 21 (`neural_convert_scale_h`) reads grain/chroma for 2x neural conversion + H scale.
+const SOURCE_MODES: [usize; 14] = [
     0,
     8,
     9,
@@ -247,6 +301,7 @@ const SOURCE_MODES: [usize; 13] = [
     17,
     DIRECT_ENCODE_2X,
     DEBLOCK_PASS,
+    NEURAL_CONVERT_SCALE_H,
 ];
 
 fn linear_fp16_for(settings: &crate::graph::Settings) -> bool {
@@ -263,8 +318,9 @@ fn linear_fp16_for(settings: &crate::graph::Settings) -> bool {
     let vertical = seen[1] != dst[1];
     let polar = settings.filter == rpv_image::Filter::PolarCubic;
     let polar_scale = polar && (horizontal || vertical) && dst[0] >= seen[0] && dst[1] >= seen[1];
+    let fuse_2x_h = settings.neural && settings.edge && !polar_scale && horizontal;
     let separable_2d = !polar_scale && horizontal && vertical;
-    !separable_2d
+    !separable_2d || fuse_2x_h
 }
 
 fn pipeline_targets_linear(settings: &crate::graph::Settings, index: usize) -> bool {
@@ -278,16 +334,19 @@ fn pipeline_targets_linear(settings: &crate::graph::Settings, index: usize) -> b
     let vertical = seen[1] != dst[1];
     let polar = settings.filter == rpv_image::Filter::PolarCubic;
     let polar_scale = polar && (horizontal || vertical) && dst[0] >= seen[0] && dst[1] >= seen[1];
-    let linear_index = if polar_scale || vertical || horizontal {
+    let fuse_2x_h = settings.neural && settings.edge && !polar_scale && horizontal;
+    let linear_index = if fuse_2x_h {
+        usize::from(vertical)
+    } else if polar_scale || vertical || horizontal {
         usize::from(polar_scale || !vertical)
     } else {
         0
     };
     let mode = if index == GUIDED_CONVERSION { 0 } else { index };
     let out_index = match mode {
-        0 | 8..=17 | DEBLOCK_PASS => 0,
+        0 | 8..=17 | DEBLOCK_PASS | NEURAL_CONVERT_SCALE_H => 0,
         1 => usize::from(polar_scale || horizontal || vertical),
-        2 => usize::from(!horizontal),
+        2 => usize::from(!horizontal || fuse_2x_h),
         3 | 5 | 6 | 7 => linear_index,
         _ => usize::MAX,
     };
@@ -307,6 +366,7 @@ pub(crate) fn required_passes(settings: &crate::graph::Settings) -> [bool; PIPEL
     let vertical = seen[1] != dst[1];
     let polar = settings.filter == rpv_image::Filter::PolarCubic;
     let polar_scale = polar && (horizontal || vertical) && dst[0] >= seen[0] && dst[1] >= seen[1];
+    let fuse_2x_h = settings.edge && settings.neural && !polar_scale && horizontal;
     let tone_clamp = crate::graph::tone_is_clamp(settings);
     let has_restore = crate::graph::restore_bytes(settings) != 0;
     let dering = has_restore && settings.dering;
@@ -314,35 +374,31 @@ pub(crate) fn required_passes(settings: &crate::graph::Settings) -> [bool; PIPEL
     // can follow. When `guard` is enabled, `guard_floor` can turn on mid-file, so keep both.
     let dering_plain = dering && !(settings.denoise && !settings.guard && !settings.neural);
     let dering_handoff = dering && (settings.denoise || settings.guard);
-    let can_direct_2x = settings.edge
-        && settings.neural
-        && seen == dst
-        && settings.origin == [0, 0]
-        && dst == settings.canvas
-        && tone_clamp;
+    let can_direct_2x = settings.edge && settings.neural && seen == dst && tone_clamp;
 
     [
         !settings.edge,                                      // 0: plain conversion
-        polar_scale || horizontal,                           // 1: horizontal or polar scale
+        (polar_scale || horizontal) && !fuse_2x_h,           // 1: horizontal or polar scale
         !polar_scale && vertical,                            // 2: vertical scale
         !tone_clamp,                                         // 3: tone map
         true,                                                // 4: final encode
-        false,                                      // 5: linear overlay (lazy in set_overlay)
-        settings.measure_peak,                      // 6: peak histogram
-        settings.measure_peak,                      // 7: peak reduce
-        has_restore && settings.deband.enabled,     // 8: deband
-        has_restore && settings.clean,              // 9: compression cleanup
-        dering_plain,                               // 10: dering (terminal)
-        has_restore && settings.denoise,            // 11: light denoise
-        dering_handoff,                             // 12: dering (handoff to denoise/guard)
-        settings.edge && !settings.neural,          // 13: edge-directed 2x luma
-        settings.edge,                              // 14: 2x conversion (edge or neural)
-        settings.neural,                            // 15: neural input prepare
-        settings.neural && !settings.edge,          // 16: neural 1x output integrate
-        has_restore && settings.guard,              // 17: grain guard
-        !settings.edge && settings.guides_chroma(), // 18: guided chroma conversion
-        can_direct_2x,                              // 19: fused 2x neural direct encode
-        has_restore && settings.deblock && !settings.neural, // 20: content-adaptive deblock
+        false,                                               // 5: lazy in set_overlay
+        settings.measure_peak,                               // 6: peak histogram
+        settings.measure_peak,                               // 7: peak reduce
+        has_restore && settings.deband.enabled,              // 8: deband
+        has_restore && settings.clean,                       // 9: compression cleanup
+        dering_plain,                                        // 10: dering (terminal)
+        has_restore && settings.denoise,                     // 11: light denoise
+        dering_handoff,                                      // 12: dering (handoff)
+        settings.edge && !settings.neural,                   // 13: edge-directed 2x luma
+        settings.edge && !fuse_2x_h,                         // 14: 2x conversion
+        settings.neural,                                     // 15: neural input prepare
+        settings.neural && !settings.edge,                   // 16: neural 1x integrate
+        has_restore && settings.guard,                       // 17: grain guard
+        !settings.edge && settings.guides_chroma(),          // 18: guided chroma conversion
+        can_direct_2x,                                       // 19: fused 2x direct encode
+        has_restore && settings.deblock && !settings.neural, // 20: deblock
+        fuse_2x_h,                                           // 21: fused 2x convert + H scale
     ]
 }
 
@@ -354,6 +410,7 @@ pub struct PreparedShaders {
     layout: vk::PipelineLayout,
     /// By mode, then guided conversion (`GUIDED_CONVERSION`) and 2x direct encode (`DIRECT_ENCODE_2X`).
     pipelines: [vk::Pipeline; PIPELINE_COUNT],
+    overlay: std::sync::Mutex<vk::Pipeline>,
 }
 impl PreparedShaders {
     fn empty(owner: Arc<dyn DeviceOwner>, settings: &crate::graph::Settings) -> Self {
@@ -363,7 +420,11 @@ impl PreparedShaders {
             descriptor_layout: vk::DescriptorSetLayout::null(),
             layout: vk::PipelineLayout::null(),
             pipelines: [vk::Pipeline::null(); PIPELINE_COUNT],
+            overlay: std::sync::Mutex::new(vk::Pipeline::null()),
         }
+    }
+    pub fn settings(&self) -> &crate::graph::Settings {
+        &self.settings
     }
     pub fn new(owner: Arc<dyn DeviceOwner>, settings: &crate::graph::Settings) -> Result<Self> {
         owner.check()?;
@@ -396,7 +457,7 @@ impl PreparedShaders {
                     .set_layouts(&[self.descriptor_layout])
                     .push_constant_ranges(&[vk::PushConstantRange::default()
                         .stage_flags(vk::ShaderStageFlags::COMPUTE)
-                        .size(16)]),
+                        .size(24)]),
                 None,
             )?;
             macro_rules! shader {
@@ -462,10 +523,53 @@ impl PreparedShaders {
             };
             let direct_encode_2x = req[DIRECT_ENCODE_2X].then(|| {
                 if self.settings.target.bit_depth <= 8 {
-                    shader!("production-neural-convert-encode-8")
+                    match transfer {
+                        1 => shader!("production-neural-convert-encode-8-1"),
+                        4 => shader!("production-neural-convert-encode-8-4"),
+                        5 => shader!("production-neural-convert-encode-8-5"),
+                        6 => shader!("production-neural-convert-encode-8-6"),
+                        8 => shader!("production-neural-convert-encode-8-8"),
+                        13 => shader!("production-neural-convert-encode-8-13"),
+                        14 => shader!("production-neural-convert-encode-8-14"),
+                        15 => shader!("production-neural-convert-encode-8-15"),
+                        _ => shader!("production-neural-convert-encode-8-1"),
+                    }
                 } else {
-                    shader!("production-neural-convert-encode-16")
+                    match transfer {
+                        1 => shader!("production-neural-convert-encode-16-1"),
+                        4 => shader!("production-neural-convert-encode-16-4"),
+                        5 => shader!("production-neural-convert-encode-16-5"),
+                        6 => shader!("production-neural-convert-encode-16-6"),
+                        8 => shader!("production-neural-convert-encode-16-8"),
+                        13 => shader!("production-neural-convert-encode-16-13"),
+                        14 => shader!("production-neural-convert-encode-16-14"),
+                        15 => shader!("production-neural-convert-encode-16-15"),
+                        _ => shader!("production-neural-convert-encode-16-1"),
+                    }
                 }
+            });
+            let seen = if self.settings.edge {
+                self.settings.source.visible.map(|n| n * 2)
+            } else {
+                self.settings.source.visible
+            };
+            let dst = self.settings.output;
+            let horizontal = seen[0] != dst[0];
+            let vertical = seen[1] != dst[1];
+            let polar_scale = self.settings.filter == rpv_image::Filter::PolarCubic
+                && (horizontal || vertical)
+                && dst[0] >= seen[0]
+                && dst[1] >= seen[1];
+            let neural_scale_h = req[NEURAL_CONVERT_SCALE_H].then(|| match transfer {
+                1 => shader!("production-neural-convert-scale-h-1"),
+                4 => shader!("production-neural-convert-scale-h-4"),
+                5 => shader!("production-neural-convert-scale-h-5"),
+                6 => shader!("production-neural-convert-scale-h-6"),
+                8 => shader!("production-neural-convert-scale-h-8"),
+                13 => shader!("production-neural-convert-scale-h-13"),
+                14 => shader!("production-neural-convert-scale-h-14"),
+                15 => shader!("production-neural-convert-scale-h-15"),
+                _ => shader!("production-neural-convert-scale-h-1"),
             });
             let edge_luma = req[13].then(|| shader_plain!("production-pass-13"));
             let neural_pre = req[15].then(|| shader!("production-pass-15"));
@@ -473,7 +577,13 @@ impl PreparedShaders {
             let guard = req[17].then(|| shader_plain!("production-pass-17"));
             let deblock = req[DEBLOCK_PASS].then(|| shader_plain!("production-pass-20"));
             let passes = [
-                req[1].then(|| shader!("production-pass-1")),
+                req[1].then(|| {
+                    if polar_scale {
+                        shader!("production-pass-1-polar")
+                    } else {
+                        shader!("production-pass-1")
+                    }
+                }),
                 req[2].then(|| shader!("production-pass-2")),
                 req[3].then(|| shader!("production-pass-3")),
                 Some(encode),
@@ -497,6 +607,7 @@ impl PreparedShaders {
                     guided,
                     direct_encode_2x,
                     deblock,
+                    neural_scale_h,
                 ])
                 .enumerate()
                 .filter_map(|(index, bytes)| Some((index, bytes?)))
@@ -556,8 +667,18 @@ impl PreparedShaders {
         }
         Ok(())
     }
-    fn ensure_overlay(&mut self) -> Result<()> {
-        if self.pipelines[5] != vk::Pipeline::null() {
+    fn pipeline_for(&self, index: usize) -> vk::Pipeline {
+        if index == 5 {
+            let p = *self.overlay.lock().unwrap_or_else(|e| e.into_inner());
+            if p != vk::Pipeline::null() {
+                return p;
+            }
+        }
+        self.pipelines[index]
+    }
+    fn ensure_overlay(&self) -> Result<()> {
+        let mut guard = self.overlay.lock().unwrap_or_else(|e| e.into_inner());
+        if *guard != vk::Pipeline::null() || self.pipelines[5] != vk::Pipeline::null() {
             return Ok(());
         }
         let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-5.spv.z")).as_slice();
@@ -593,7 +714,7 @@ impl PreparedShaders {
             d.destroy_shader_module(shader, None);
             match result {
                 Ok(p) => {
-                    self.pipelines[5] = p[0];
+                    *guard = p[0];
                     Ok(())
                 }
                 Err((partial, e)) => {
@@ -610,6 +731,10 @@ impl Drop for PreparedShaders {
     fn drop(&mut self) {
         let d = self.owner.device();
         unsafe {
+            let overlay = *self.overlay.get_mut().unwrap_or_else(|e| e.into_inner());
+            if overlay != vk::Pipeline::null() {
+                d.destroy_pipeline(overlay, None);
+            }
             for p in self.pipelines {
                 d.destroy_pipeline(p, None);
             }
@@ -630,20 +755,26 @@ pub struct Pipeline {
     plan: Plan,
     images: Vec<Image>,
     buffers: Vec<Buffer>,
-    shaders: PreparedShaders,
+    shaders: Arc<PreparedShaders>,
     pool: vk::DescriptorPool,
-    sets: [Vec<vk::DescriptorSet>; FRAME_SLOTS],
+    sets: [Vec<vk::DescriptorSet>; PIPELINE_SLOTS],
+    sliced_set: vk::DescriptorSet,
+    encode_sets: [vk::DescriptorSet; PIPELINE_SLOTS],
+    encode_views: [vk::ImageView; PIPELINE_SLOTS],
+    nn_hold1_sets: [[vk::DescriptorSet; 4]; PIPELINE_SLOTS],
     slot: usize,
-    params_buffers: [usize; FRAME_SLOTS],
-    upload_buffers: [usize; FRAME_SLOTS],
+    params_buffers: [usize; PIPELINE_SLOTS],
+    upload_buffers: [usize; PIPELINE_SLOTS],
     /// `(slot, byte_len)` of the most recent `Input::Cpu` upload so `Input::Retained` on the
     /// alternate frame-in-flight slot copies the current picture instead of reading stale/zero bytes.
     cpu_upload_slot: Option<(usize, usize)>,
-    slot_initialized: [bool; FRAME_SLOTS],
-    slot_sources: [Option<SourceViews>; FRAME_SLOTS],
-    params_epoch: u64,
-    slot_params_epoch: [u64; FRAME_SLOTS],
+    retained_cpu: Vec<u8>,
+    slot_initialized: [bool; PIPELINE_SLOTS],
+    slot_sources: [Option<SourceViews>; PIPELINE_SLOTS],
+    slot_params_shadow: [Vec<u32>; PIPELINE_SLOTS],
     params: Vec<u32>,
+    dither_id: u64,
+    nn_in_matches_held: bool,
     source: Option<SourceViews>,
     allocated: u64,
     budget: u64,
@@ -668,14 +799,23 @@ pub struct Pipeline {
 }
 /// The network runs in slices over several refreshes for the frame after the one on screen.
 struct Sliced {
-    /// Buffer indices: the finished output of the frame on screen, the next frame's upload,
-    /// and its dedicated parameter block (first slice runs independently of `buffers[0]`).
+    /// Buffer indices: the finished output of the frame on screen (`usize::MAX` in ping-pong mode),
+    /// the next frame's upload, and its dedicated parameter block (first slice runs independently
+    /// of `buffers[0]`).
     hold: usize,
     upload: usize,
     params: usize,
     hold_id: Option<u64>,
     /// The frame on screen is drawn without the network (1x only: the classic stages run).
     bypass: bool,
+    /// Two `rpv-nn` outputs swapped on `sliced_adopt` with zero copy.
+    ping_pong: bool,
+    /// Index (`0` or `1`) of the output buffer currently held for screen presentation.
+    hold_slot: usize,
+    /// First slice armed GPU exact-dup check (`histogram[256u]`).
+    dup_check_pending: bool,
+    /// First slice confirmed the input was 100% bit-identical to the held frame.
+    dup_reused: bool,
 }
 impl Pipeline {
     pub fn new(owner: Arc<dyn DeviceOwner>, plan: Plan, upload_capacity: u64) -> Result<Self> {
@@ -694,17 +834,20 @@ impl Pipeline {
         owner: Arc<dyn DeviceOwner>,
         plan: Plan,
         upload_capacity: u64,
-        shaders: Option<PreparedShaders>,
+        shaders: Option<Arc<PreparedShaders>>,
     ) -> Result<Self> {
         let budget = plan.budget();
         Self::build(owner, plan, upload_capacity, budget, shaders)
+    }
+    pub fn prepared_shaders(&self) -> Arc<PreparedShaders> {
+        self.shaders.clone()
     }
     fn build(
         owner: Arc<dyn DeviceOwner>,
         plan: Plan,
         upload_capacity: u64,
         budget: u64,
-        shaders: Option<PreparedShaders>,
+        shaders: Option<Arc<PreparedShaders>>,
     ) -> Result<Self> {
         if budget == 0 || budget > plan.budget() {
             return Err(Error::Invalid("production external allocation budget"));
@@ -725,7 +868,7 @@ impl Pipeline {
                     && compiled.owner.device().handle() == owner.device().handle()
                     && compiled.owner.fma32_enabled() == owner.fma32_enabled()
             })
-            .unwrap_or_else(|| PreparedShaders::empty(owner.clone(), plan.settings()));
+            .unwrap_or_else(|| Arc::new(PreparedShaders::empty(owner.clone(), plan.settings())));
         let mut out = Self {
             owner,
             plan,
@@ -733,16 +876,22 @@ impl Pipeline {
             buffers: vec![],
             shaders,
             pool: vk::DescriptorPool::null(),
-            sets: [vec![], vec![]],
+            sets: std::array::from_fn(|_| vec![]),
+            sliced_set: vk::DescriptorSet::null(),
+            encode_sets: [vk::DescriptorSet::null(); PIPELINE_SLOTS],
+            encode_views: [vk::ImageView::null(); PIPELINE_SLOTS],
+            nn_hold1_sets: [[vk::DescriptorSet::null(); 4]; PIPELINE_SLOTS],
             slot: 0,
-            params_buffers: [0, 0],
-            upload_buffers: [2, 2],
+            params_buffers: [0; PIPELINE_SLOTS],
+            upload_buffers: [2; PIPELINE_SLOTS],
             cpu_upload_slot: None,
-            slot_initialized: [false; FRAME_SLOTS],
-            slot_sources: [None; FRAME_SLOTS],
-            params_epoch: 0,
-            slot_params_epoch: [0; FRAME_SLOTS],
+            retained_cpu: Vec::new(),
+            slot_initialized: [false; PIPELINE_SLOTS],
+            slot_sources: [None; PIPELINE_SLOTS],
+            slot_params_shadow: std::array::from_fn(|_| Vec::new()),
             params: vec![0; parameter_count],
+            dither_id: 0,
+            nn_in_matches_held: false,
             source: None,
             allocated: 0,
             budget,
@@ -836,6 +985,71 @@ impl Pipeline {
                 return Err(Error::Invalid("production parameter ABI"));
             }
             out.params[base..base + words.len()].copy_from_slice(words);
+        }
+        // Precompute BT.1886 black/peak powers once on CPU so encode reduces 9 -> 3 pow() per pixel.
+        if out.plan.settings.target.transfer == rpv_image::OutputTransfer::Bt1886 {
+            let low = (out.plan.settings.target.black_nits as f32).powf(1.0 / 2.4);
+            let high = (out.plan.settings.target.peak_nits as f32).powf(1.0 / 2.4);
+            out.params[313] = low.to_bits();
+            out.params[314] = (high - low).to_bits();
+        }
+        // Exact algebraic fma shortcut for Pass 19 SDR 709->709 when gamut is identity and tone is clamp.
+        {
+            let dec = &out.plan.parameter_words[1];
+            let enc = &out.plan.parameter_words[3];
+            let src_t = match out.plan.settings.color.transfer {
+                7 => 1,
+                t => t,
+            };
+            let id_hi = [
+                1.0f32.to_bits(),
+                0,
+                0,
+                0,
+                1.0f32.to_bits(),
+                0,
+                0,
+                0,
+                1.0f32.to_bits(),
+            ];
+            let identity_gamut = dec[6..15] == id_hi && dec[24..33] == [0; 9];
+            out.params[319] = u32::from(identity_gamut);
+            let tgt_t = out.plan.settings.target.transfer;
+            let tgt_pow24 = matches!(
+                tgt_t,
+                rpv_image::OutputTransfer::Bt1886
+                    | rpv_image::OutputTransfer::H273(1 | 6 | 7 | 14 | 15)
+            );
+            let white_in = f64::from(f32::from_bits(dec[4])) + f64::from(f32::from_bits(dec[38]));
+            let peak = f64::from(f32::from_bits(enc[23]));
+            let white_clamp = f64::from(f32::from_bits(out.plan.parameter_words[2][5]));
+            if out.plan.tone_is_clamp()
+                && matches!(src_t, 1 | 6 | 14 | 15)
+                && identity_gamut
+                && tgt_pow24
+                && white_in > 0.0
+                && peak > 0.0
+                && white_clamp >= 0.0
+            {
+                let (gain, bias) = if tgt_t == rpv_image::OutputTransfer::Bt1886 {
+                    let low = out.plan.settings.target.black_nits.powf(1.0 / 2.4);
+                    let high = out.plan.settings.target.peak_nits.powf(1.0 / 2.4);
+                    let span = high - low;
+                    if span > 0.0 {
+                        (white_in.powf(1.0 / 2.4) / span, -low / span)
+                    } else {
+                        (0.0, 0.0)
+                    }
+                } else {
+                    ((white_in / peak).powf(1.0 / 2.4), 0.0)
+                };
+                if gain > 0.0 {
+                    out.params[315] = 1;
+                    out.params[316] = (gain as f32).to_bits();
+                    out.params[317] = (bias as f32).to_bits();
+                    out.params[318] = ((white_clamp / white_in).powf(1.0 / 2.4) as f32).to_bits();
+                }
+            }
         }
         let mut tables = vec![];
         for (index, w) in [
@@ -941,48 +1155,80 @@ impl Pipeline {
         out.buffer((out.params.len() * 4) as u64)?;
         out.buffer((tables.len() * 4) as u64)?;
         out.buffer(upload_capacity.max(4))?;
-        out.buffer(256 * 4)?;
+        out.buffer(257 * 4)?;
         out.buffer(64 * 4)?;
         out.write(4, &[0; 256])?;
         if out.plan.restored_bytes() != 0 {
             out.restore_buffer()?;
         }
-        // Double-buffer per-slot params and upload buffers when budget allows so two frames
-        // can stay in flight without host-write races; falls back to shared slot 0 if tight.
+        // Per-slot params and upload buffers (slots 0..2) when budget allows; falls back to
+        // shared slot 0 when tight.
         let params_slot1 = out.try_buffer((out.params.len() * 4) as u64)?.unwrap_or(0);
+        let params_slot2 = out.try_buffer((out.params.len() * 4) as u64)?.unwrap_or(0);
         let upload_slot1 = out.try_buffer(upload_capacity.max(4))?.unwrap_or(2);
-        out.params_buffers = [0, params_slot1];
-        out.upload_buffers = [2, upload_slot1];
+        let upload_slot2 = out.try_buffer(upload_capacity.max(4))?.unwrap_or(2);
+        out.params_buffers = [0, params_slot1, params_slot2];
+        out.upload_buffers = [2, upload_slot1, upload_slot2];
+        for shadow in &mut out.slot_params_shadow {
+            *shadow = out.params.clone();
+        }
         out.write_words(0, &out.params)?;
         if params_slot1 != 0 {
             out.write_words(params_slot1, &out.params)?;
         }
+        if params_slot2 != 0 && params_slot2 != params_slot1 {
+            out.write_words(params_slot2, &out.params)?;
+        }
         out.write_words(1, &tables)?;
         if out.shaders.layout == vk::PipelineLayout::null() {
-            out.shaders.compile()?;
+            Arc::get_mut(&mut out.shaders)
+                .ok_or(Error::Invalid("shared uncompiled shaders"))?
+                .compile()?;
         }
         out.create_descriptors()?;
-        for slot in 0..FRAME_SLOTS {
+        for slot in 0..PIPELINE_SLOTS {
             out.sync_slot_descriptors(slot);
         }
         Ok(out)
     }
-    /// Selects the active frame-in-flight slot (`0` or `1`) for subsequent `prepare_*`, `set_*`,
+    /// Selects the active slot (`0`, `1`, or `2`) for subsequent `prepare_*`, `set_*`,
     /// and `record_*` calls. Caller must have waited on this slot's fence.
     pub fn set_slot(&mut self, slot: usize) {
-        self.slot = slot % FRAME_SLOTS;
-        if self.slot_params_epoch[self.slot] != self.params_epoch {
-            let _ = self.write_words(self.active_params_buf(), &self.params);
-            self.slot_params_epoch[self.slot] = self.params_epoch;
-        }
+        self.slot = slot % PIPELINE_SLOTS;
+        let _ = self.flush_dirty_params();
     }
     fn publish_params(&mut self) -> Result<()> {
-        self.params_epoch = self.params_epoch.wrapping_add(1);
-        self.write_words(self.active_params_buf(), &self.params)?;
-        if self.params_buffers[0] == self.params_buffers[1] {
-            self.slot_params_epoch.fill(self.params_epoch);
-        } else {
-            self.slot_params_epoch[self.slot] = self.params_epoch;
+        self.flush_dirty_params()
+    }
+    fn flush_dirty_params(&mut self) -> Result<()> {
+        let active_buf = self.active_params_buf();
+        if self.slot_params_shadow[self.slot].len() != self.params.len() {
+            self.write_words(active_buf, &self.params)?;
+            for s in 0..PIPELINE_SLOTS {
+                if self.params_buffers[s] == active_buf {
+                    self.slot_params_shadow[s] = self.params.clone();
+                }
+            }
+            return Ok(());
+        }
+        let len = self.params.len();
+        let mut i = 0usize;
+        while i < len {
+            if self.params[i] == self.slot_params_shadow[self.slot][i] {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            i += 1;
+            while i < len && self.params[i] != self.slot_params_shadow[self.slot][i] {
+                i += 1;
+            }
+            self.write_words_at(active_buf, start, &self.params[start..i])?;
+            for s in 0..PIPELINE_SLOTS {
+                if self.params_buffers[s] == active_buf {
+                    self.slot_params_shadow[s][start..i].copy_from_slice(&self.params[start..i]);
+                }
+            }
         }
         Ok(())
     }
@@ -991,6 +1237,14 @@ impl Pipeline {
     pub fn shared_slot_buffers(&self, cpu_upload: bool) -> bool {
         self.params_buffers[0] == self.params_buffers[1]
             || (cpu_upload && self.upload_buffers[0] == self.upload_buffers[1])
+    }
+    /// True when dual-endpoint cold-start slot `2` aliases either frame-in-flight slot.
+    pub fn shared_dual_slot(&self, cpu_upload: bool) -> bool {
+        self.params_buffers[2] == self.params_buffers[0]
+            || self.params_buffers[2] == self.params_buffers[1]
+            || (cpu_upload
+                && (self.upload_buffers[2] == self.upload_buffers[0]
+                    || self.upload_buffers[2] == self.upload_buffers[1]))
     }
     fn active_params_buf(&self) -> usize {
         self.params_buffers[self.slot]
@@ -1319,26 +1573,57 @@ impl Pipeline {
         };
         self.write(dst_idx, &bytes)
     }
+    fn write_words_at(&self, index: usize, word_offset: usize, words: &[u32]) -> Result<()> {
+        if words.is_empty() {
+            return Ok(());
+        }
+        let byte_offset = word_offset * 4;
+        let bytes = words_as_le_bytes(words);
+        let b = &self.buffers[index];
+        if (byte_offset as u64) + (bytes.len() as u64) > b.size {
+            return Err(Error::Invalid("production upload bound"));
+        }
+        if !b.mapped.is_null() {
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    b.mapped.add(byte_offset),
+                    bytes.len(),
+                );
+            }
+            return Ok(());
+        }
+        let d = self.owner.device();
+        unsafe {
+            let p = d.map_memory(b.memory, 0, b.size, vk::MemoryMapFlags::empty())?;
+            std::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                p.cast::<u8>().add(byte_offset),
+                bytes.len(),
+            );
+            d.unmap_memory(b.memory);
+        }
+        Ok(())
+    }
     fn write_words(&self, index: usize, words: &[u32]) -> Result<()> {
-        let bytes = unsafe {
-            std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), std::mem::size_of_val(words))
-        };
-        self.write(index, bytes)
+        self.write(index, words_as_le_bytes(words))
     }
     fn create_descriptors(&mut self) -> Result<()> {
         let d = self.owner.device();
-        let total = (PIPELINE_COUNT * FRAME_SLOTS) as u32;
+        let nn_hold1_count = PIPELINE_SLOTS * 4;
+        let extra = 1 + PIPELINE_SLOTS + nn_hold1_count;
+        let total = (PIPELINE_COUNT * PIPELINE_SLOTS + extra) as u32;
         unsafe {
             let sizes = [
                 vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::STORAGE_BUFFER)
-                    .descriptor_count(164 * FRAME_SLOTS as u32),
+                    .descriptor_count(8 * total),
                 vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::SAMPLED_IMAGE)
-                    .descriptor_count(80 * FRAME_SLOTS as u32),
+                    .descriptor_count(4 * total),
                 vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::STORAGE_IMAGE)
-                    .descriptor_count(20 * FRAME_SLOTS as u32),
+                    .descriptor_count(total),
             ];
             self.pool = d.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
@@ -1346,13 +1631,20 @@ impl Pipeline {
                     .pool_sizes(&sizes),
                 None,
             )?;
+            let layouts = vec![self.shaders.descriptor_layout; total as usize];
             let mut allocated = d.allocate_descriptor_sets(
                 &vk::DescriptorSetAllocateInfo::default()
                     .descriptor_pool(self.pool)
-                    .set_layouts(&[self.shaders.descriptor_layout; PIPELINE_COUNT * FRAME_SLOTS]),
+                    .set_layouts(&layouts),
             )?;
-            let second = allocated.split_off(PIPELINE_COUNT);
-            self.sets = [allocated, second];
+            let tail = allocated.split_off(PIPELINE_COUNT * PIPELINE_SLOTS);
+            let mut rest = allocated.into_iter();
+            self.sets = std::array::from_fn(|_| rest.by_ref().take(PIPELINE_COUNT).collect());
+            let mut tail_iter = tail.into_iter();
+            self.sliced_set = tail_iter.next().unwrap();
+            self.encode_sets = std::array::from_fn(|_| tail_iter.next().unwrap());
+            self.nn_hold1_sets =
+                std::array::from_fn(|_| std::array::from_fn(|_| tail_iter.next().unwrap()));
         }
         Ok(())
     }
@@ -1379,6 +1671,7 @@ impl Pipeline {
     ) -> Result<()> {
         self.owner.check()?;
         self.dering_grain = grain_model;
+        self.dither_id = source_id;
         self.params[11] = source_id as u32;
         self.params[12] = (source_id >> 32) as u32;
         match input {
@@ -1392,7 +1685,11 @@ impl Pipeline {
                     let src_buf = self.upload_buffers[src_slot];
                     let dst_buf = self.active_upload_buf();
                     if src_buf != dst_buf && len > 0 {
-                        self.copy_buffer_host(src_buf, dst_buf, len)?;
+                        if self.retained_cpu.len() >= len {
+                            self.write(dst_buf, &self.retained_cpu[..len])?;
+                        } else {
+                            self.copy_buffer_host(src_buf, dst_buf, len)?;
+                        }
                         self.cpu_upload_slot = Some((self.slot, len));
                     }
                 }
@@ -1409,11 +1706,22 @@ impl Pipeline {
                 self.params[10] = 0;
                 self.source = Some(views);
                 self.cpu_upload_slot = None;
+                self.retained_cpu.clear();
             }
             Input::Cpu(bytes) => {
                 let words = self.cpu_upload_words(bytes.len() as u64)?;
                 self.params[20..30].copy_from_slice(&words);
                 self.write(self.active_upload_buf(), bytes)?;
+                if self
+                    .upload_buffers
+                    .iter()
+                    .any(|&b| b != self.upload_buffers[0])
+                {
+                    self.retained_cpu.clear();
+                    self.retained_cpu.extend_from_slice(bytes);
+                } else {
+                    self.retained_cpu.clear();
+                }
                 self.params[10] = 1;
                 self.source = None;
                 self.cpu_upload_slot = Some((self.slot, bytes.len()));
@@ -1720,7 +2028,8 @@ impl Pipeline {
             | (u32::from(gentle) << 9)
             | (u32::from(self.plan.settings.guard && self.guard_floor) << 10)
             | (u32::from(stages[0]) << 11)
-            | (u32::from(stages[0] && region(0) != 0) << 12);
+            | (u32::from(stages[0] && region(0) != 0) << 12)
+            | (u32::from(self.neural.as_ref().is_some_and(|n| n.luma_only())) << 13);
     }
     fn cpu_upload_words(&self, bytes_len: u64) -> Result<[u32; 10]> {
         let s = self.plan.settings.source;
@@ -1773,8 +2082,32 @@ impl Pipeline {
             for mode in (0..if self.plan.neural() { 17 } else { 15 })
                 .chain([17, DEBLOCK_PASS])
                 .chain(self.plan.neural_2x().then_some(DIRECT_ENCODE_2X))
+                .chain(
+                    self.plan
+                        .fuse_2x_scale_h()
+                        .then_some(NEURAL_CONVERT_SCALE_H),
+                )
             {
                 self.write_set(mode, self.sets[slot][mode], source, upload_buf, params_buf);
+            }
+            self.write_set(4, self.encode_sets[slot], source, upload_buf, params_buf);
+            self.encode_views[slot] = self.images[self.plan.bindings(4).0].view;
+            if self.plan.neural() {
+                for (k, &mode) in NN_HOLD1_MODES.iter().enumerate() {
+                    if mode == DIRECT_ENCODE_2X && !self.plan.neural_2x() {
+                        continue;
+                    }
+                    if mode == NEURAL_CONVERT_SCALE_H && !self.plan.fuse_2x_scale_h() {
+                        continue;
+                    }
+                    self.write_set(
+                        mode,
+                        self.nn_hold1_sets[slot][k],
+                        source,
+                        upload_buf,
+                        params_buf,
+                    );
+                }
             }
             self.slot_initialized[slot] = true;
             self.slot_sources[slot] = Some(source);
@@ -1796,15 +2129,8 @@ impl Pipeline {
                 .image_view(source.views[2])
                 .image_layout(source.layout),
         ];
-        let mut writes = Vec::with_capacity(SOURCE_MODES.len() * 3);
-        for &mode in &SOURCE_MODES {
-            if matches!(mode, 15 | 16) && !self.plan.neural() {
-                continue;
-            }
-            if mode == DIRECT_ENCODE_2X && !self.plan.neural_2x() {
-                continue;
-            }
-            let set = self.sets[slot][mode];
+        let mut writes = Vec::with_capacity((SOURCE_MODES.len() + 3) * 3);
+        let mut push_writes = |set: vk::DescriptorSet| {
             for (i, info) in image_infos.iter().enumerate() {
                 writes.push(
                     vk::WriteDescriptorSet::default()
@@ -1813,6 +2139,23 @@ impl Pipeline {
                         .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
                         .image_info(std::slice::from_ref(info)),
                 );
+            }
+        };
+        for &mode in &SOURCE_MODES {
+            if matches!(mode, 15 | 16) && !self.plan.neural() {
+                continue;
+            }
+            if mode == DIRECT_ENCODE_2X && !self.plan.neural_2x() {
+                continue;
+            }
+            if mode == NEURAL_CONVERT_SCALE_H && !self.plan.fuse_2x_scale_h() {
+                continue;
+            }
+            push_writes(self.sets[slot][mode]);
+            if self.plan.neural()
+                && let Some(k) = neural_hold1_index(mode)
+            {
+                push_writes(self.nn_hold1_sets[slot][k]);
             }
         }
         unsafe { d.update_descriptor_sets(&writes, &[]) };
@@ -1927,17 +2270,13 @@ impl Pipeline {
             if self.plan.neural_2x() {
                 // The network's picture feeds the conversion directly; nothing at source size runs.
                 match &self.sliced {
-                    None => {
-                        self.neural_input(cb)?;
-                        self.record_neural_steps(cb, 0..self.neural_steps())?;
-                    }
+                    None => self.record_full_neural(cb, true)?,
                     // Sliced: the picture is in the hold buffer; a stale one is shown again. Only
                     // when nothing was ever held (an open or a seek) it is made whole, here.
                     Some(s) if s.hold_id.is_none() => {
                         let id = self.source_id();
                         self.neural_valid = None;
-                        self.neural_input(cb)?;
-                        self.record_neural_steps(cb, 0..self.neural_steps())?;
+                        self.record_full_neural(cb, false)?;
                         self.sliced_adopt(cb, id)?;
                     }
                     Some(_) => {}
@@ -1947,8 +2286,7 @@ impl Pipeline {
                 let extent = [s.extent[0].div_ceil(2), s.extent[1]];
                 if self.neural_on() {
                     if self.sliced.is_none() {
-                        self.neural_input(cb)?;
-                        self.record_neural_steps(cb, 0..self.neural_steps())?;
+                        self.record_full_neural(cb, true)?;
                     }
                     self.neural_output(cb);
                 }
@@ -1973,44 +2311,53 @@ impl Pipeline {
                     self.stage(cb, 8, extent);
                 }
             }
-            if self.plan.edge() {
-                if !self.plan.neural() {
-                    self.stage(cb, 13, s.visible);
-                }
-                self.stage(cb, 14, seen);
-            } else {
-                self.stage(cb, 0, s.visible);
-            }
-            if self.buffers.get(5).is_some_and(|b| !b.owns_memory) {
-                // A buffer write invalidates the aliased optimal image's contents
-                // and layout. Restore is now consumed; reinitialize the image
-                // before scaling uses it (Vulkan resource memory aliasing rules).
-                image_barrier(
-                    d,
-                    cb,
-                    self.images[1].handle,
-                    vk::ImageLayout::UNDEFINED,
-                    vk::ImageLayout::GENERAL,
-                    vk::PipelineStageFlags2::COMPUTE_SHADER,
-                    vk::AccessFlags2::SHADER_WRITE,
-                    vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::TRANSFER,
-                    vk::AccessFlags2::SHADER_READ
-                        | vk::AccessFlags2::SHADER_WRITE
-                        | vk::AccessFlags2::TRANSFER_WRITE,
-                );
-            }
-            self.stamp(cb, queries, 1);
-            if self.plan.polar_scale {
-                // One 2D pass; the vertical slot stays empty in the timestamps.
-                self.clear_canvas(cb);
-                self.stage(cb, 1, dst);
-            } else if seen[0] != dst[0] {
+            if self.plan.fuse_2x_scale_h() {
                 if seen[1] == dst[1] {
                     self.clear_canvas(cb);
                 }
-                self.stage(cb, 1, [dst[0], seen[1]]);
+                self.stage(cb, NEURAL_CONVERT_SCALE_H as u32, [dst[0], seen[1]]);
+                self.stamp(cb, queries, 1);
+                self.stamp(cb, queries, 2);
+            } else {
+                if self.plan.edge() {
+                    if !self.plan.neural() {
+                        self.stage(cb, 13, s.visible);
+                    }
+                    self.stage(cb, 14, seen);
+                } else {
+                    self.stage(cb, 0, s.visible);
+                }
+                if self.buffers.get(5).is_some_and(|b| !b.owns_memory) {
+                    // A buffer write invalidates the aliased optimal image's contents
+                    // and layout. Restore is now consumed; reinitialize the image
+                    // before scaling uses it (Vulkan resource memory aliasing rules).
+                    image_barrier(
+                        d,
+                        cb,
+                        self.images[1].handle,
+                        vk::ImageLayout::UNDEFINED,
+                        vk::ImageLayout::GENERAL,
+                        vk::PipelineStageFlags2::COMPUTE_SHADER,
+                        vk::AccessFlags2::SHADER_WRITE,
+                        vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::TRANSFER,
+                        vk::AccessFlags2::SHADER_READ
+                            | vk::AccessFlags2::SHADER_WRITE
+                            | vk::AccessFlags2::TRANSFER_WRITE,
+                    );
+                }
+                self.stamp(cb, queries, 1);
+                if self.plan.polar_scale {
+                    // One 2D pass; the vertical slot stays empty in the timestamps.
+                    self.clear_canvas(cb);
+                    self.stage(cb, 1, dst);
+                } else if seen[0] != dst[0] {
+                    if seen[1] == dst[1] {
+                        self.clear_canvas(cb);
+                    }
+                    self.stage(cb, 1, [dst[0], seen[1]]);
+                }
+                self.stamp(cb, queries, 2);
             }
-            self.stamp(cb, queries, 2);
             if seen[1] != dst[1] && !self.plan.polar_scale {
                 self.clear_canvas(cb);
                 self.stage(cb, 2, dst);
@@ -2048,65 +2395,100 @@ impl Pipeline {
             let d = owner.device();
             self.entry_barrier(cb);
             match &self.sliced {
-                None => {
-                    self.neural_input(cb)?;
-                    self.record_neural_steps(cb, 0..self.neural_steps())?;
-                }
+                None => self.record_full_neural(cb, true)?,
                 Some(s) if s.hold_id.is_none() => {
                     let id = self.source_id();
                     self.neural_valid = None;
-                    self.neural_input(cb)?;
-                    self.record_neural_steps(cb, 0..self.neural_steps())?;
+                    self.record_full_neural(cb, false)?;
                     self.sliced_adopt(cb, id)?;
                 }
                 Some(_) => {}
             }
-            self.stage(cb, DIRECT_ENCODE_2X as u32, self.plan.scaler_source);
+            self.encoded_barrier(cb);
+            self.stage(cb, DIRECT_ENCODE_2X as u32, self.plan.settings.canvas);
             compute_to_external(d, cb);
         }
         Ok(())
     }
     /// Hands the network to the neural stage. Its extent must be the source extent.
-    pub fn attach_neural(&mut self, net: Box<dyn NeuralNet>) -> Result<()> {
+    pub fn attach_neural(&mut self, mut net: Box<dyn NeuralNet>) -> Result<()> {
         let [w, h] = self.plan.settings.source.extent;
-        // Activation layout: one vec4 per pixel (three channels and a pad).
+        let luma_only = net.luma_only();
+        if luma_only && self.plan.neural_2x() {
+            return Err(Error::Invalid("2x neural network cannot be luma-only"));
+        }
+        // Activation layout: one vec4 per pixel (three channels and a pad), or tightly packed f32 luma (16 B padded).
         // The 2x network answers with twice the size on each axis.
         let scale = if self.plan.neural_2x() { 2 } else { 1 };
+        let channels = if luma_only { 1 } else { 3 };
         let (input, output) = (
             16 * u64::from(w) * u64::from(h),
-            16 * u64::from(w * scale) * u64::from(h * scale),
+            if luma_only {
+                (u64::from(w) * u64::from(h)).div_ceil(4) * 16
+            } else {
+                16 * u64::from(w * scale) * u64::from(h * scale)
+            },
         );
         if !self.plan.neural()
-            || net.output_size() != [3, h * scale, w * scale]
+            || net.output_size() != [channels, h * scale, w * scale]
             || net.input().1 < input
             || net.output().1 < output
         {
             return Err(Error::Invalid("neural network geometry"));
         }
-        let infos = [(net.input().0, input), (net.output().0, output)]
-            .map(|(b, n)| vk::DescriptorBufferInfo::default().buffer(b).range(n));
-        for slot in 0..FRAME_SLOTS {
+        net.enable_dup_gate(self.buffers[3].handle, 256)?;
+        let (out0, out1) = match net.output_pair() {
+            Some([a, b]) => (a, b),
+            None => (net.output(), net.output()),
+        };
+        let in_info = vk::DescriptorBufferInfo::default()
+            .buffer(net.input().0)
+            .range(input);
+        let out0_info = vk::DescriptorBufferInfo::default()
+            .buffer(out0.0)
+            .range(output);
+        let out1_info = vk::DescriptorBufferInfo::default()
+            .buffer(out1.0)
+            .range(output);
+        for slot in 0..PIPELINE_SLOTS {
             self.sync_slot_descriptors(slot);
         }
-        let mut writes = Vec::with_capacity(FRAME_SLOTS * 8);
-        for slot in 0..FRAME_SLOTS {
-            for idx in (14..17).chain(self.plan.neural_2x().then_some(DIRECT_ENCODE_2X)) {
-                let set = self.sets[slot][idx];
-                for (i, info) in infos.iter().enumerate() {
-                    writes.push(
-                        vk::WriteDescriptorSet::default()
-                            .dst_set(set)
-                            .dst_binding(11 + i as u32)
-                            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                            .buffer_info(std::slice::from_ref(info)),
-                    );
-                }
+        let mut writes = Vec::with_capacity(PIPELINE_SLOTS * 18 + 2);
+        let mut push_pair = |set: vk::DescriptorSet, out_info: &vk::DescriptorBufferInfo| {
+            writes.push((set, 11u32, in_info));
+            writes.push((set, 12u32, *out_info));
+        };
+        for slot in 0..PIPELINE_SLOTS {
+            for idx in (14..17)
+                .chain(self.plan.neural_2x().then_some(DIRECT_ENCODE_2X))
+                .chain(
+                    self.plan
+                        .fuse_2x_scale_h()
+                        .then_some(NEURAL_CONVERT_SCALE_H),
+                )
+            {
+                push_pair(self.sets[slot][idx], &out0_info);
+            }
+            for &set in &self.nn_hold1_sets[slot] {
+                push_pair(set, &out1_info);
             }
         }
+        push_pair(self.sliced_set, &out0_info);
+        let writes: Vec<_> = writes
+            .iter()
+            .map(|(set, binding, info)| {
+                vk::WriteDescriptorSet::default()
+                    .dst_set(*set)
+                    .dst_binding(*binding)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(std::slice::from_ref(info))
+            })
+            .collect();
         unsafe { self.owner.device().update_descriptor_sets(&writes, &[]) };
         self.neural = Some(net);
         self.neural_valid = None;
         self.neural_pending = None;
+        self.nn_in_matches_held = false;
         Ok(())
     }
     /// Selects source color and texture preservation for the 1x anime network.
@@ -2125,38 +2507,49 @@ impl Pipeline {
     pub fn neural_holds_frame(&self) -> bool {
         self.neural_valid == Some(self.source_id())
     }
-    /// Records the source planes into the network's input; nothing when its output is current.
-    unsafe fn neural_input(&mut self, cb: vk::CommandBuffer) -> Result<()> {
-        if self.neural.is_none() {
-            return Err(Error::Invalid("neural stage without a network"));
-        }
-        if !self.neural_holds_frame() {
-            unsafe { self.stage(cb, 15, self.plan.settings.source.extent) };
-        }
-        Ok(())
-    }
-    /// Records steps `steps` of the network (the whole run when the output is stale). A caller
-    /// that slices the run records each part in turn; the output is current after the last.
-    /// # Safety
-    /// As `record_video`.
-    pub unsafe fn record_neural_steps(
-        &mut self,
-        cb: vk::CommandBuffer,
-        steps: std::ops::Range<usize>,
-    ) -> Result<()> {
+
+    /// Records `neural_pre` + full network run for non-sliced or cold-start draws, skipping
+    /// `rpv-nn` execution via conditional indirect dispatch when `mark_valid` is true and the
+    /// input tensor is bit-identical to the prior run (`histogram[256u] == 0`).
+    unsafe fn record_full_neural(&mut self, cb: vk::CommandBuffer, mark_valid: bool) -> Result<()> {
         if self.neural_holds_frame() {
             return Ok(());
         }
+        if self.neural.is_none() {
+            return Err(Error::Invalid("neural stage without a network"));
+        }
         let id = self.source_id();
+        let can_skip = mark_valid
+            && self.neural_valid.is_some()
+            && self.nn_in_matches_held
+            && self.neural.as_ref().is_some_and(|n| n.preserves_input());
+        self.nn_in_matches_held = false;
+        let extent = self.plan.settings.source.extent;
+        if can_skip {
+            let d = self.owner.device();
+            unsafe {
+                compute_to_transfer(d, cb);
+                d.cmd_fill_buffer(cb, self.buffers[3].handle, 256 * 4, 4, 0);
+                transfer_to_compute(d, cb);
+            }
+        }
+        unsafe { self.stage(cb, 15, extent) };
+        let steps = self.neural_steps();
         let net = self
             .neural
             .as_mut()
             .ok_or(Error::Invalid("neural stage without a network"))?;
-        let last = steps.end == net.steps();
-        unsafe { net.record(cb, steps)? };
-        if last {
+        if can_skip {
+            if !unsafe { net.record_if_nonzero(cb, 0..steps)? } {
+                unsafe { net.record(cb, 0..steps)? };
+            }
+        } else {
+            unsafe { net.record(cb, 0..steps)? };
+        }
+        if mark_valid {
             self.neural_pending = Some(id);
         }
+        self.nn_in_matches_held = net.preserves_input();
         Ok(())
     }
     unsafe fn neural_output(&self, cb: vk::CommandBuffer) {
@@ -2219,52 +2612,39 @@ impl Pipeline {
     }
     /// Lets the network run in slices over several refreshes for the frame after the one on
     /// screen (`sliced_begin`, `sliced_record`), keeping the finished output of the frame on
-    /// screen in a buffer of its own (`sliced_adopt`). Allocates that buffer and an upload for the
-    /// next frame; call once after `attach_neural`.
+    /// screen in a buffer of its own (`sliced_adopt`, zero-copy ping-pong when paired outputs exist).
+    /// Call once after `attach_neural`.
     pub fn enable_slicing(&mut self) -> Result<()> {
         let Some(net) = &self.neural else {
             return Err(Error::Invalid("slicing without a network"));
         };
         let [w, h] = self.plan.settings.source.extent;
         let scale = if self.plan.neural_2x() { 2 } else { 1 };
-        let bytes = 16 * u64::from(w * scale) * u64::from(h * scale);
+        let bytes = if net.luma_only() {
+            (u64::from(w) * u64::from(h)).div_ceil(4) * 16
+        } else {
+            16 * u64::from(w * scale) * u64::from(h * scale)
+        };
         let input = (net.input().0, 16 * u64::from(w) * u64::from(h));
+        let ping_pong = net.output_pair().is_some();
         self.buffer(self.upload_capacity.max(4))?;
         let upload = self.buffers.len() - 1;
-        self.device_buffer(bytes)?;
-        let hold = self.buffers.len() - 1;
+        let hold = if ping_pong {
+            usize::MAX
+        } else {
+            self.device_buffer(bytes)?;
+            self.buffers.len() - 1
+        };
         self.buffer(32 * 4)?;
         let slice_params = self.buffers.len() - 1;
         self.write_words(slice_params, &self.params[..32])?;
-        let hold_info = vk::DescriptorBufferInfo::default()
-            .buffer(self.buffers[hold].handle)
-            .range(bytes);
         let input_info = vk::DescriptorBufferInfo::default()
             .buffer(input.0)
             .range(input.1);
-        let mut writes = Vec::with_capacity(FRAME_SLOTS * 4 + 2);
-        for slot in 0..FRAME_SLOTS {
-            for set in (14..17).chain(self.plan.neural_2x().then_some(DIRECT_ENCODE_2X)) {
-                writes.push((self.sets[slot][set], 12, &hold_info));
-            }
-        }
-        writes.push((self.sets[0][18], 12, &hold_info));
-        writes.push((self.sets[0][18], 11, &input_info));
-        let writes: Vec<_> = writes
-            .into_iter()
-            .map(|(set, binding, info)| {
-                vk::WriteDescriptorSet::default()
-                    .dst_set(set)
-                    .dst_binding(binding)
-                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                    .buffer_info(std::slice::from_ref(info))
-            })
-            .collect();
-        unsafe { self.owner.device().update_descriptor_sets(&writes, &[]) };
         let dummy = self.images[0].view;
         self.write_set(
             15,
-            self.sets[0][18],
+            self.sliced_set,
             SourceViews {
                 views: [dummy; 3],
                 layout: vk::ImageLayout::GENERAL,
@@ -2272,17 +2652,73 @@ impl Pipeline {
             upload,
             slice_params,
         );
+        if ping_pong {
+            let out0_info = vk::DescriptorBufferInfo::default()
+                .buffer(self.neural.as_ref().unwrap().output_pair().unwrap()[0].0)
+                .range(bytes);
+            let writes = [
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.sliced_set)
+                    .dst_binding(11)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(std::slice::from_ref(&input_info)),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.sliced_set)
+                    .dst_binding(12)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(std::slice::from_ref(&out0_info)),
+            ];
+            unsafe { self.owner.device().update_descriptor_sets(&writes, &[]) };
+            self.neural.as_mut().unwrap().set_output_slot(0);
+        } else {
+            let hold_info = vk::DescriptorBufferInfo::default()
+                .buffer(self.buffers[hold].handle)
+                .range(bytes);
+            let mut writes = Vec::with_capacity(PIPELINE_SLOTS * 5 + 2);
+            for slot in 0..PIPELINE_SLOTS {
+                for set in (14..17)
+                    .chain(self.plan.neural_2x().then_some(DIRECT_ENCODE_2X))
+                    .chain(
+                        self.plan
+                            .fuse_2x_scale_h()
+                            .then_some(NEURAL_CONVERT_SCALE_H),
+                    )
+                {
+                    writes.push((self.sets[slot][set], 12, &hold_info));
+                }
+            }
+            writes.push((self.sliced_set, 12, &hold_info));
+            writes.push((self.sliced_set, 11, &input_info));
+            let writes: Vec<_> = writes
+                .into_iter()
+                .map(|(set, binding, info)| {
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(set)
+                        .dst_binding(binding)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .buffer_info(std::slice::from_ref(info))
+                })
+                .collect();
+            unsafe { self.owner.device().update_descriptor_sets(&writes, &[]) };
+        }
         self.sliced = Some(Sliced {
             hold,
             upload,
             params: slice_params,
             hold_id: None,
             bypass: false,
+            ping_pong,
+            hold_slot: 0,
+            dup_check_pending: false,
+            dup_reused: false,
         });
         Ok(())
     }
     pub fn is_sliced(&self) -> bool {
         self.sliced.is_some()
+    }
+    pub fn sliced_is_ping_pong(&self) -> bool {
+        self.sliced.as_ref().is_some_and(|s| s.ping_pong)
     }
     /// The network output held for the frame on screen is that of source frame `id`.
     pub fn sliced_holds(&self, id: u64) -> bool {
@@ -2295,9 +2731,12 @@ impl Pipeline {
     }
     /// Forgets the held output (a seek, a resize, a change of the key).
     pub fn sliced_reset(&mut self) {
+        self.nn_in_matches_held = false;
         if let Some(s) = &mut self.sliced {
             s.hold_id = None;
             s.bypass = false;
+            s.dup_check_pending = false;
+            s.dup_reused = false;
         }
     }
     /// Whether the frame drawn next gets the network (its output is held or adopted at the start
@@ -2344,7 +2783,7 @@ impl Pipeline {
             Input::Retained => return Err(Error::Invalid("slicing needs the next frame")),
         };
         self.write_words(params_buf, &slice_params)?;
-        self.write_set(15, self.sets[0][18], source, upload, params_buf);
+        self.write_set(15, self.sliced_set, source, upload, params_buf);
         Ok(())
     }
     /// Records one slice of the network for the next frame; the first also converts its planes
@@ -2361,24 +2800,107 @@ impl Pipeline {
         steps: std::ops::Range<usize>,
         first: bool,
     ) -> Result<()> {
+        let can_skip = if first {
+            let (Some(s), Some(net)) = (&mut self.sliced, &self.neural) else {
+                return Err(Error::Invalid("neural stage without a network"));
+            };
+            let skip = self.nn_in_matches_held && net.preserves_input() && s.hold_id.is_some();
+            s.dup_check_pending = skip;
+            s.dup_reused = false;
+            self.nn_in_matches_held = false;
+            skip
+        } else {
+            self.sliced.as_ref().is_some_and(|s| s.dup_check_pending)
+        };
         if first {
+            if can_skip {
+                let d = self.owner.device();
+                unsafe {
+                    compute_to_transfer(d, cb);
+                    d.cmd_fill_buffer(cb, self.buffers[3].handle, 256 * 4, 4, 0);
+                    transfer_to_compute(d, cb);
+                }
+            }
             let extent = self.plan.settings.source.extent;
-            unsafe { self.stage_with(cb, 15, self.sets[0][18], extent) };
+            unsafe { self.stage_with(cb, 15, self.sliced_set, extent) };
+            if can_skip {
+                unsafe { host_read_barrier(self.owner.device(), cb) };
+            }
         }
         let net = self
             .neural
             .as_mut()
             .ok_or(Error::Invalid("neural stage without a network"))?;
-        unsafe { net.record(cb, steps) }
+        if can_skip {
+            if !unsafe { net.record_if_nonzero(cb, steps.clone())? } {
+                unsafe { net.record(cb, steps)? };
+            }
+            Ok(())
+        } else {
+            unsafe { net.record(cb, steps) }
+        }
     }
-    /// Copies the finished network output into the held buffer, for frame `id` about to be drawn.
-    /// Record it at the start of the command buffer, before the stage that reads the output.
+    /// Checks after the first slice's fence completes whether the input tensor was 100%
+    /// bit-identical to the held frame. When `true`, remaining slices for this frame are skipped
+    /// and `sliced_adopt` reuses the already-finished output with zero compute and zero copy.
+    pub fn sliced_finish_first_slice(&mut self) -> bool {
+        let Some(s) = &mut self.sliced else {
+            return false;
+        };
+        if !s.dup_check_pending {
+            return false;
+        }
+        s.dup_check_pending = false;
+        let b = &self.buffers[3];
+        let diff = if !b.mapped.is_null() {
+            unsafe { *b.mapped.cast::<u32>().add(256) }
+        } else {
+            let d = self.owner.device();
+            unsafe {
+                match d.map_memory(b.memory, 0, b.size, vk::MemoryMapFlags::empty()) {
+                    Ok(p) => {
+                        let v = *p.cast::<u32>().add(256);
+                        d.unmap_memory(b.memory);
+                        v
+                    }
+                    Err(_) => 1,
+                }
+            }
+        };
+        if diff == 0 {
+            s.dup_reused = true;
+            self.nn_in_matches_held = true;
+            true
+        } else {
+            false
+        }
+    }
+    /// Adopts the finished network output for frame `id` about to be drawn (`hold` copy on legacy
+    /// networks, zero-copy ping-pong slot swap when paired outputs are present, or no-op reuse on
+    /// bit-exact duplicates). Record at the start of the command buffer before reading the output.
     /// # Safety
     /// As `record_video`.
     pub unsafe fn sliced_adopt(&mut self, cb: vk::CommandBuffer, id: u64) -> Result<()> {
-        let (Some(s), Some(net)) = (&mut self.sliced, &self.neural) else {
+        let _ = self.sliced_finish_first_slice();
+        let (Some(s), Some(net)) = (&mut self.sliced, &mut self.neural) else {
             return Err(Error::Invalid("slicing not enabled"));
         };
+        if s.dup_reused {
+            s.dup_reused = false;
+            s.hold_id = Some(id);
+            s.bypass = false;
+            self.nn_in_matches_held = true;
+            return Ok(());
+        }
+        if s.ping_pong {
+            let finished = net.output_slot();
+            s.hold_slot = finished;
+            net.set_output_slot(1 - finished);
+            s.hold_id = Some(id);
+            s.bypass = false;
+            self.nn_in_matches_held = net.preserves_input();
+            return Ok(());
+        }
         let hold = &self.buffers[s.hold];
         unsafe {
             let d = self.owner.device();
@@ -2392,7 +2914,27 @@ impl Pipeline {
             transfer_to_compute(d, cb);
         }
         s.hold_id = Some(id);
+        s.bypass = false;
+        self.nn_in_matches_held = net.preserves_input();
         Ok(())
+    }
+    /// Adopts the completed ping-pong neural output for `id` without recording GPU commands.
+    /// Returns `false` if slicing is disabled or not in ping-pong mode.
+    pub fn sliced_adopt_ready(&mut self, id: u64) -> bool {
+        let _ = self.sliced_finish_first_slice();
+        let (Some(s), Some(net)) = (&mut self.sliced, &mut self.neural) else {
+            return false;
+        };
+        if !s.ping_pong {
+            return false;
+        }
+        let finished = net.output_slot();
+        s.hold_slot = finished;
+        net.set_output_slot(1 - finished);
+        s.hold_id = Some(id);
+        s.bypass = false;
+        self.nn_in_matches_held = net.preserves_input();
+        true
     }
     /// Set a straight-alpha, target-linear constant overlay for the oracle.
     /// # Safety
@@ -2416,7 +2958,7 @@ impl Pipeline {
     /// by `set_overlay` and the retained target-linear image is in GENERAL.
     pub unsafe fn record_overlay(&self, cb: vk::CommandBuffer) -> Result<()> {
         self.owner.check()?;
-        if self.shaders.pipelines[5] == vk::Pipeline::null() {
+        if self.shaders.pipeline_for(5) == vk::Pipeline::null() {
             return Err(Error::Invalid("production linear overlay not prepared"));
         }
         unsafe {
@@ -2425,13 +2967,14 @@ impl Pipeline {
         }
         Ok(())
     }
-    /// Update the dither seed (`params[11..=12]`) inline on the GPU command buffer so
-    /// re-encoding a cached or synthesized linear canvas matches a full draw without racing
-    /// prior parameter reads in the same submission.
+    /// Update the dither seed pushed via push constants (`dither_lo`, `dither_hi`) with zero
+    /// buffer update or transfer barrier.
     /// # Safety
-    /// `cb` is recording on the compute/graphics queue and `buffers[0]` outlives submission.
-    pub unsafe fn record_dither_id(&mut self, cb: vk::CommandBuffer, id: u64) -> Result<()> {
-        unsafe { self.record_words(cb, 11, [id as u32, (id >> 32) as u32]) }
+    /// `cb` is recording on the compute/graphics queue.
+    pub unsafe fn record_dither_id(&mut self, _cb: vk::CommandBuffer, id: u64) -> Result<()> {
+        self.owner.check()?;
+        self.dither_id = id;
+        Ok(())
     }
     /// Move the picture by `shift` source pixels inside the scaler (the camera lock), inline on
     /// the command buffer like [`Self::record_dither_id`]; it holds until the next call. Only the
@@ -2484,6 +3027,11 @@ impl Pipeline {
         self.owner.check()?;
         self.params[at..at + 2].copy_from_slice(&words);
         let buf = self.active_params_buf();
+        for s in 0..PIPELINE_SLOTS {
+            if self.params_buffers[s] == buf && self.slot_params_shadow[s].len() >= at + 2 {
+                self.slot_params_shadow[s][at..at + 2].copy_from_slice(&words);
+            }
+        }
         unsafe { self.record_update(cb, buf, (at * 4) as u64, words_as_le_bytes(&words)) };
         Ok(())
     }
@@ -2522,7 +3070,42 @@ impl Pipeline {
     pub unsafe fn record_encode(&self, cb: vk::CommandBuffer) -> Result<()> {
         self.owner.check()?;
         unsafe {
+            self.encoded_barrier(cb);
             self.stage(cb, 4, self.plan.settings.canvas);
+            compute_to_external(self.owner.device(), cb);
+        }
+        Ok(())
+    }
+    /// Record the final transfer/quantization directly from a cached `GENERAL` linear `ImageView`
+    /// (bypassing `linear` image copy when no OSD/subtitle overlay runs on top).
+    /// # Safety
+    /// Same requirements as `record_encode`; `linear_view` must remain valid until submission completes.
+    pub unsafe fn record_encode_from(
+        &mut self,
+        cb: vk::CommandBuffer,
+        linear_view: vk::ImageView,
+    ) -> Result<()> {
+        self.owner.check()?;
+        if self.encode_views[self.slot] != linear_view {
+            let info = vk::DescriptorImageInfo::default()
+                .image_view(linear_view)
+                .image_layout(vk::ImageLayout::GENERAL);
+            let write = vk::WriteDescriptorSet::default()
+                .dst_set(self.encode_sets[self.slot])
+                .dst_binding(4)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .image_info(std::slice::from_ref(&info));
+            unsafe { self.owner.device().update_descriptor_sets(&[write], &[]) };
+            self.encode_views[self.slot] = linear_view;
+        }
+        unsafe {
+            self.encoded_barrier(cb);
+            self.stage_with(
+                cb,
+                4,
+                self.encode_sets[self.slot],
+                self.plan.settings.canvas,
+            );
             compute_to_external(self.owner.device(), cb);
         }
         Ok(())
@@ -2592,12 +3175,28 @@ impl Pipeline {
         }
         Ok(values.map(f32::from_bits))
     }
+    unsafe fn encoded_barrier(&self, cb: vk::CommandBuffer) {
+        unsafe {
+            image_barrier(
+                self.owner.device(),
+                cb,
+                self.encoded().0,
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::GENERAL,
+                vk::PipelineStageFlags2::TRANSFER | vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_WRITE | vk::AccessFlags2::TRANSFER_WRITE,
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_WRITE,
+            );
+        }
+    }
     unsafe fn entry_barrier(&self, cb: vk::CommandBuffer) {
-        // Every full redraw discards all retained contents. UNDEFINED is legal
-        // even after prior use; no speculative layout state survives an abandoned CB.
+        // Every full redraw discards intermediate working images while leaving `encoded` untouched
+        // until an encode pass writes it, preserving valid swapchain-ready contents when skipped.
         let d = self.owner.device();
         let mut stack = [vk::ImageMemoryBarrier2::default(); 8];
         let mut heap = Vec::new();
+        let internal = &self.images[..self.images.len().saturating_sub(1)];
         let fill = |i: &Image| {
             vk::ImageMemoryBarrier2::default()
                 .image(i.handle)
@@ -2626,13 +3225,13 @@ impl Pipeline {
                 .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                 .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
         };
-        let images: &[vk::ImageMemoryBarrier2<'_>] = if self.images.len() <= stack.len() {
-            for (dst, src) in stack.iter_mut().zip(&self.images) {
+        let images: &[vk::ImageMemoryBarrier2<'_>] = if internal.len() <= stack.len() {
+            for (dst, src) in stack.iter_mut().zip(internal) {
                 *dst = fill(src);
             }
-            &stack[..self.images.len()]
+            &stack[..internal.len()]
         } else {
-            heap.extend(self.images.iter().map(fill));
+            heap.extend(internal.iter().map(fill));
             &heap
         };
         let mem = [vk::MemoryBarrier2::default()
@@ -2695,7 +3294,17 @@ impl Pipeline {
         }
     }
     unsafe fn stage(&self, cb: vk::CommandBuffer, mode: u32, extent: [u32; 2]) {
-        unsafe { self.stage_with(cb, mode, self.sets[self.slot][mode as usize], extent) }
+        let set = if self
+            .sliced
+            .as_ref()
+            .is_some_and(|s| s.ping_pong && s.hold_slot == 1)
+            && let Some(idx) = neural_hold1_index(mode as usize)
+        {
+            self.nn_hold1_sets[self.slot][idx]
+        } else {
+            self.sets[self.slot][mode as usize]
+        };
+        unsafe { self.stage_with(cb, mode, set, extent) }
     }
     unsafe fn stage_with(
         &self,
@@ -2711,11 +3320,11 @@ impl Pipeline {
             d.cmd_bind_pipeline(
                 cb,
                 vk::PipelineBindPoint::COMPUTE,
-                self.shaders.pipelines[if guided {
+                self.shaders.pipeline_for(if guided {
                     GUIDED_CONVERSION
                 } else {
                     mode as usize
-                }],
+                }),
             );
             d.cmd_bind_descriptor_sets(
                 cb,
@@ -2725,7 +3334,14 @@ impl Pipeline {
                 &[set],
                 &[],
             );
-            let push = [mode, extent[0], extent[1], 0];
+            let push = [
+                mode,
+                extent[0],
+                extent[1],
+                0,
+                self.dither_id as u32,
+                (self.dither_id >> 32) as u32,
+            ];
             d.cmd_push_constants(
                 cb,
                 self.shaders.layout,
@@ -2733,11 +3349,17 @@ impl Pipeline {
                 0,
                 words_as_le_bytes(&push),
             );
-            let group_height = if matches!(mode, 0 | 6) { 16 } else { 8 };
+            let (group_w, group_h) = match mode {
+                0 | 2 | 6 => (8, 16),
+                1 if self.plan.polar_scale => (16, 16),
+                1 | 21 => (16, 8),
+                15 => (16, 16),
+                _ => (8, 8),
+            };
             d.cmd_dispatch(
                 cb,
-                extent[0].div_ceil(8),
-                extent[1].div_ceil(group_height),
+                extent[0].div_ceil(group_w),
+                extent[1].div_ceil(group_h),
                 1,
             );
         }
@@ -2979,11 +3601,17 @@ mod tests {
     unsafe extern "system" fn barrier(_: vk::CommandBuffer, info: *const vk::DependencyInfo<'_>) {
         let info = unsafe { &*info };
         let forbidden = vk::PipelineStageFlags2::ALL_COMMANDS | vk::PipelineStageFlags2::HOST;
-        for m in unsafe {
-            std::slice::from_raw_parts(info.p_memory_barriers, info.memory_barrier_count as usize)
-        } {
-            if m.src_stage_mask.intersects(forbidden) || m.dst_stage_mask.intersects(forbidden) {
-                BAD_STAGES.with(|n| n.set(n.get() + 1));
+        if info.memory_barrier_count > 0 && !info.p_memory_barriers.is_null() {
+            for m in unsafe {
+                std::slice::from_raw_parts(
+                    info.p_memory_barriers,
+                    info.memory_barrier_count as usize,
+                )
+            } {
+                if m.src_stage_mask.intersects(forbidden) || m.dst_stage_mask.intersects(forbidden)
+                {
+                    BAD_STAGES.with(|n| n.set(n.get() + 1));
+                }
             }
         }
         if info.image_memory_barrier_count == 0 {
@@ -3104,25 +3732,28 @@ mod tests {
             })
             .collect();
         let pipeline = ManuallyDrop::new(Pipeline {
-            shaders: PreparedShaders::empty(owner.clone(), plan.settings()),
+            shaders: Arc::new(PreparedShaders::empty(owner.clone(), plan.settings())),
             owner: owner.clone(),
             plan,
             images,
             buffers: vec![],
             pool: vk::DescriptorPool::null(),
-            sets: [
-                vec![vk::DescriptorSet::null(); PIPELINE_COUNT],
-                vec![vk::DescriptorSet::null(); PIPELINE_COUNT],
-            ],
+            sets: std::array::from_fn(|_| vec![vk::DescriptorSet::null(); PIPELINE_COUNT]),
+            sliced_set: vk::DescriptorSet::null(),
+            encode_sets: [vk::DescriptorSet::null(); PIPELINE_SLOTS],
+            encode_views: [vk::ImageView::null(); PIPELINE_SLOTS],
+            nn_hold1_sets: [[vk::DescriptorSet::null(); 4]; PIPELINE_SLOTS],
             slot: 0,
-            params_buffers: [0, 0],
-            upload_buffers: [2, 2],
+            params_buffers: [0; PIPELINE_SLOTS],
+            upload_buffers: [2; PIPELINE_SLOTS],
             cpu_upload_slot: None,
-            slot_initialized: [false; FRAME_SLOTS],
-            slot_sources: [None; FRAME_SLOTS],
-            params_epoch: 0,
-            slot_params_epoch: [0; FRAME_SLOTS],
+            retained_cpu: Vec::new(),
+            slot_initialized: [false; PIPELINE_SLOTS],
+            slot_sources: [None; PIPELINE_SLOTS],
+            slot_params_shadow: std::array::from_fn(|_| Vec::new()),
             params: vec![],
+            dither_id: 0,
+            nn_in_matches_held: false,
             source: None,
             allocated: 0,
             budget: BUDGET,
@@ -3145,7 +3776,12 @@ mod tests {
         use ash::vk::Handle;
         let (_, mut p) = fixture();
         p.params = vec![0; 836];
-        for (i, pipeline) in p.shaders.pipelines.iter_mut().enumerate() {
+        for (i, pipeline) in Arc::get_mut(&mut p.shaders)
+            .unwrap()
+            .pipelines
+            .iter_mut()
+            .enumerate()
+        {
             *pipeline = vk::Pipeline::from_raw(i as u64 + 1);
         }
         for deband in [false, true] {
@@ -3191,7 +3827,12 @@ mod tests {
         s.chroma_guided = true;
         p.plan = Plan::new(s, 0).unwrap();
         p.params = vec![0; 840];
-        for (i, pipeline) in p.shaders.pipelines.iter_mut().enumerate() {
+        for (i, pipeline) in Arc::get_mut(&mut p.shaders)
+            .unwrap()
+            .pipelines
+            .iter_mut()
+            .enumerate()
+        {
             *pipeline = vk::Pipeline::from_raw(i as u64 + 1);
         }
         for q in [
@@ -3223,7 +3864,12 @@ mod tests {
         s.chroma_guided = true;
         p.plan = Plan::new(s, 0).unwrap();
         p.params = vec![0; 840];
-        for (i, pipeline) in p.shaders.pipelines.iter_mut().enumerate() {
+        for (i, pipeline) in Arc::get_mut(&mut p.shaders)
+            .unwrap()
+            .pipelines
+            .iter_mut()
+            .enumerate()
+        {
             *pipeline = vk::Pipeline::from_raw(i as u64 + 1);
         }
         p.prepare_compression(1, None, 0.0);
@@ -3255,7 +3901,12 @@ mod tests {
         };
         let (_, mut p) = fixture();
         p.params = vec![0; 840];
-        for (i, pipeline) in p.shaders.pipelines.iter_mut().enumerate() {
+        for (i, pipeline) in Arc::get_mut(&mut p.shaders)
+            .unwrap()
+            .pipelines
+            .iter_mut()
+            .enumerate()
+        {
             *pipeline = vk::Pipeline::from_raw(i as u64 + 1);
         }
         for (clean, deband) in [(false, false), (true, false), (false, true), (true, true)] {
@@ -3322,7 +3973,12 @@ mod tests {
         use ash::vk::Handle;
         let (_, mut p) = fixture();
         p.params = vec![0; 840];
-        for (i, pipeline) in p.shaders.pipelines.iter_mut().enumerate() {
+        for (i, pipeline) in Arc::get_mut(&mut p.shaders)
+            .unwrap()
+            .pipelines
+            .iter_mut()
+            .enumerate()
+        {
             *pipeline = vk::Pipeline::from_raw(i as u64 + 1);
         }
         for mask in 0..8_u32 {
@@ -3506,7 +4162,12 @@ mod tests {
         use ash::vk::Handle;
         let (_, mut p) = fixture();
         p.params = vec![0; 840];
-        for (i, pipeline) in p.shaders.pipelines.iter_mut().enumerate() {
+        for (i, pipeline) in Arc::get_mut(&mut p.shaders)
+            .unwrap()
+            .pipelines
+            .iter_mut()
+            .enumerate()
+        {
             *pipeline = vk::Pipeline::from_raw(i as u64 + 1);
         }
         let q = Some(rpv_image::restore::level::Quantizer::h26x(
@@ -3633,7 +4294,12 @@ mod tests {
         use ash::vk::Handle;
         let (_, mut p) = fixture();
         p.params = vec![0; 840];
-        for (i, pipeline) in p.shaders.pipelines.iter_mut().enumerate() {
+        for (i, pipeline) in Arc::get_mut(&mut p.shaders)
+            .unwrap()
+            .pipelines
+            .iter_mut()
+            .enumerate()
+        {
             *pipeline = vk::Pipeline::from_raw(i as u64 + 1);
         }
         let mut s = p.plan.settings.clone();
@@ -3833,25 +4499,34 @@ mod tests {
     fn conversion_and_histogram_128_threads_cover_odd_edges() {
         let (_, pipeline) = fixture();
         GROUPS.with(|v| v.borrow_mut().clear());
-        for mode in 0..18 {
+        for mode in (0..18).chain(std::iter::once(NEURAL_CONVERT_SCALE_H as u32)) {
             unsafe {
                 pipeline.stage(vk::CommandBuffer::null(), mode, [132, 67]);
             }
         }
         GROUPS.with(|v| {
-            for (mode, groups) in v.borrow().iter().enumerate() {
+            let polar = pipeline.plan.polar_scale;
+            for (idx, groups) in v.borrow().iter().enumerate() {
+                let mode = if idx < 18 {
+                    idx as u32
+                } else {
+                    NEURAL_CONVERT_SCALE_H as u32
+                };
+                let (width, height) = match mode {
+                    0 | 2 | 6 => (8, 16),
+                    1 if polar => (16, 16),
+                    1 | 21 => (16, 8),
+                    15 => (16, 16),
+                    _ => (8, 8),
+                };
                 assert_eq!(
                     *groups,
-                    if matches!(mode, 0 | 6) {
-                        [17, 5, 1]
-                    } else {
-                        [17, 9, 1]
-                    }
+                    [132_u32.div_ceil(width), 67_u32.div_ceil(height), 1],
+                    "mode={mode}"
                 );
-                let height = if matches!(mode, 0 | 6) { 16 } else { 8 };
                 let mut hits = vec![0u8; 132 * 67];
                 for y in 0..groups[1] * height {
-                    for x in 0..groups[0] * 8 {
+                    for x in 0..groups[0] * width {
                         if x < 132 && y < 67 {
                             hits[(y * 132 + x) as usize] += 1;
                         }
@@ -3865,7 +4540,12 @@ mod tests {
     fn each_pass_binds_its_specialized_pipeline() {
         use ash::vk::Handle;
         let (_, mut pipeline) = fixture();
-        for (i, slot) in pipeline.shaders.pipelines.iter_mut().enumerate() {
+        for (i, slot) in Arc::get_mut(&mut pipeline.shaders)
+            .unwrap()
+            .pipelines
+            .iter_mut()
+            .enumerate()
+        {
             *slot = vk::Pipeline::from_raw(i as u64 + 1);
         }
         BINDS.with(|calls| calls.borrow_mut().clear());
@@ -3885,7 +4565,12 @@ mod tests {
     fn a_picture_with_guided_chroma_binds_its_own_conversion() {
         use ash::vk::Handle;
         let (_, mut p) = fixture();
-        for (i, slot) in p.shaders.pipelines.iter_mut().enumerate() {
+        for (i, slot) in Arc::get_mut(&mut p.shaders)
+            .unwrap()
+            .pipelines
+            .iter_mut()
+            .enumerate()
+        {
             *slot = vk::Pipeline::from_raw(i as u64 + 1);
         }
         p.params = vec![0; 840];
@@ -3902,7 +4587,12 @@ mod tests {
     fn restore_dispatch_precedes_conversion_and_disabled_records_the_legacy_sequence() {
         use ash::vk::Handle;
         let (_, mut p) = fixture();
-        for (i, pipeline) in p.shaders.pipelines.iter_mut().enumerate() {
+        for (i, pipeline) in Arc::get_mut(&mut p.shaders)
+            .unwrap()
+            .pipelines
+            .iter_mut()
+            .enumerate()
+        {
             *pipeline = vk::Pipeline::from_raw(i as u64 + 1);
         }
         BINDS.with(|v| v.borrow_mut().clear());
@@ -3945,8 +4635,8 @@ mod tests {
         TRANSITIONS.with(|n| {
             assert_eq!(
                 n.get(),
-                4,
-                "every full redraw must safely discard prior image contents"
+                (pipeline.images.len() - 1) * 2,
+                "every full redraw must safely discard prior internal working images while preserving encoded"
             )
         });
     }
@@ -4058,7 +4748,12 @@ mod tests {
     fn identity_tone_and_marginless_clear_are_skipped_while_non_identity_dispatches() {
         use ash::vk::Handle;
         let (_, mut p) = fixture();
-        for (i, slot) in p.shaders.pipelines.iter_mut().enumerate() {
+        for (i, slot) in Arc::get_mut(&mut p.shaders)
+            .unwrap()
+            .pipelines
+            .iter_mut()
+            .enumerate()
+        {
             *slot = vk::Pipeline::from_raw(i as u64 + 1);
         }
         // Identity tone + no margins: neither clear_canvas nor stage 3 runs.
@@ -4187,6 +4882,19 @@ mod tests {
         assert!(!r_2x[0] && !r_2x[1] && !r_2x[2] && !r_2x[3] && !r_2x[5]);
         assert!(!r_2x[8] && !r_2x[9] && !r_2x[10] && !r_2x[11] && !r_2x[12] && !r_2x[13]);
         assert!(!r_2x[16] && !r_2x[17] && !r_2x[GUIDED_CONVERSION] && !r_2x[DEBLOCK_PASS]);
+        assert!(!r_2x[NEURAL_CONVERT_SCALE_H]);
+
+        // 1080p 2x -> 1440p separable downscale fuses Pass 14 + Pass 1 H into pass 21.
+        let mut n2x_1080 = restored.clone();
+        n2x_1080.filter = rpv_image::Filter::CatmullRom;
+        n2x_1080.source.extent = [1920, 1080];
+        n2x_1080.source.visible = [1920, 1080];
+        n2x_1080.output = [2560, 1440];
+        n2x_1080.canvas = [2560, 1440];
+        n2x_1080.edge = true;
+        n2x_1080.neural = true;
+        let r_fused = required_passes(&n2x_1080);
+        assert!(r_fused[NEURAL_CONVERT_SCALE_H] && r_fused[2] && !r_fused[14] && !r_fused[1]);
     }
 
     #[test]
@@ -4202,11 +4910,12 @@ mod tests {
         assert_eq!(BAD_STAGES.with(|n| n.get()), 0);
         assert_eq!(TRANSITIONS.with(|n| n.get()), p.images.len());
         assert!(p.shared_slot_buffers(false));
-        p.params_buffers = [0, 6];
+        p.params_buffers = [0, 6, 7];
         assert!(!p.shared_slot_buffers(false));
         assert!(p.shared_slot_buffers(true));
-        p.upload_buffers = [2, 7];
+        p.upload_buffers = [2, 8, 9];
         assert!(!p.shared_slot_buffers(true));
+        assert!(!p.shared_dual_slot(true));
     }
 
     #[test]
@@ -4270,6 +4979,7 @@ mod tests {
             17,
             DIRECT_ENCODE_2X,
             DEBLOCK_PASS,
+            NEURAL_CONVERT_SCALE_H,
         ] {
             assert!(
                 SOURCE_MODES.contains(&mode),
@@ -4302,7 +5012,7 @@ mod tests {
             make_buf(slot0_mem.as_mut_ptr(), 64),
             make_buf(slot1_mem.as_mut_ptr(), 64),
         ];
-        p.upload_buffers = [0, 1];
+        p.upload_buffers = [0, 1, 1];
         let payload: Vec<u8> = (0u8..48).map(|i| i.wrapping_add(128)).collect();
         p.write(0, &payload).unwrap();
         p.cpu_upload_slot = Some((0, payload.len()));
@@ -4325,7 +5035,12 @@ mod tests {
         ));
         let (_, mut p) = fixture();
         p.params = vec![0; 840];
-        for (i, pipeline) in p.shaders.pipelines.iter_mut().enumerate() {
+        for (i, pipeline) in Arc::get_mut(&mut p.shaders)
+            .unwrap()
+            .pipelines
+            .iter_mut()
+            .enumerate()
+        {
             *pipeline = vk::Pipeline::from_raw(i as u64 + 1);
         }
         p.set_guard_floor(&[1.2; 8]);
@@ -4402,7 +5117,12 @@ mod tests {
         assert!(!req[DEBLOCK_PASS]);
         p.plan = Plan::new(s, 0).unwrap();
         // Populate ONLY passes marked required by `required_passes`; any missing pass stays null.
-        for (i, pipeline) in p.shaders.pipelines.iter_mut().enumerate() {
+        for (i, pipeline) in Arc::get_mut(&mut p.shaders)
+            .unwrap()
+            .pipelines
+            .iter_mut()
+            .enumerate()
+        {
             *pipeline = if req[i] {
                 vk::Pipeline::from_raw(i as u64 + 1)
             } else {
@@ -4415,6 +5135,10 @@ mod tests {
             params: 0,
             hold_id: None,
             bypass: true,
+            ping_pong: false,
+            hold_slot: 0,
+            dup_check_pending: false,
+            dup_reused: false,
         });
         p.restore_flags();
         assert!(!p.deblock_active());
@@ -4432,5 +5156,67 @@ mod tests {
             );
             assert!(!binds.contains(&vk::Pipeline::from_raw(DEBLOCK_PASS as u64 + 1)));
         });
+    }
+
+    #[test]
+    fn sliced_adopt_ready_swaps_ping_pong_slot_and_rejects_non_ping_pong() {
+        struct MockNet {
+            slot: usize,
+        }
+        impl NeuralNet for MockNet {
+            fn input(&self) -> (vk::Buffer, u64) {
+                (vk::Buffer::null(), 0)
+            }
+            fn output(&self) -> (vk::Buffer, u64) {
+                (vk::Buffer::null(), 0)
+            }
+            fn output_slot(&self) -> usize {
+                self.slot
+            }
+            fn set_output_slot(&mut self, slot: usize) {
+                self.slot = slot;
+            }
+            fn preserves_input(&self) -> bool {
+                true
+            }
+            fn output_size(&self) -> [u32; 3] {
+                [3, 16, 16]
+            }
+            fn steps(&self) -> usize {
+                1
+            }
+            unsafe fn record(
+                &mut self,
+                _cb: vk::CommandBuffer,
+                _steps: std::ops::Range<usize>,
+            ) -> Result<()> {
+                Ok(())
+            }
+        }
+        let (_, mut p) = fixture();
+        p.neural = Some(Box::new(MockNet { slot: 0 }));
+        p.sliced = Some(Sliced {
+            hold: 0,
+            upload: 0,
+            params: 0,
+            hold_id: None,
+            bypass: true,
+            ping_pong: false,
+            hold_slot: 0,
+            dup_check_pending: false,
+            dup_reused: false,
+        });
+        assert!(!p.sliced_is_ping_pong());
+        assert!(!p.sliced_adopt_ready(42));
+        assert!(!p.sliced_holds(42));
+
+        p.sliced.as_mut().unwrap().ping_pong = true;
+        assert!(p.sliced_is_ping_pong());
+        assert!(p.sliced_adopt_ready(42));
+        assert!(p.sliced_holds(42));
+        assert!(!p.sliced_makes_whole());
+        assert_eq!(p.neural.as_ref().unwrap().output_slot(), 1);
+        assert_eq!(p.sliced.as_ref().unwrap().hold_slot, 0);
+        assert!(!p.sliced.as_ref().unwrap().bypass);
     }
 }

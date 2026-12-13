@@ -182,7 +182,7 @@ fn edge_guided(place:vec2<f32>,guide_luma:f32)->vec2<f32> {
 // bilinearly at the pixel centre (source position at/2 - 1/4), so the four outputs of one
 // source pixel do not share a sample. Edges clamp to the visible source.
 fn edge_grain(plane:i32,at:vec2<u32>,original:f32)->f32 {
- let size=vec2<i32>(i32(dispatch.width/2u),i32(dispatch.height/2u));
+ let size=vec2<i32>(i32(params[4u]/2u),i32(params[5u]/2u));
  let place=vec2<f32>(at)*0.5-vec2(0.25);
  let base=vec2<i32>(floor(place));let t=place-vec2<f32>(base);
  var sum=0.0;
@@ -214,6 +214,8 @@ fn edge_convert(at:vec2<u32>) {
  if params[4u]==params[6u]&&params[5u]==params[7u] {
   destination_at+=vec2<u32>(params[45u],params[46u]);
   textureStore(destination,vec2<i32>(destination_at),linear_store(rgb));
+ } else if params[16u]!=0u {
+  textureStore(destination,vec2<i32>(destination_at),vec4<f32>(rgb[0u].x,rgb[1u].x,rgb[2u].x,1.0));
  } else {
   textureStore(destination,vec2<i32>(destination_at),wide_pack(rgb));
  }

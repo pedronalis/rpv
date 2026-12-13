@@ -218,6 +218,9 @@ pub struct Playback {
     duration: Option<Duration>,
     cues: Vec<crate::subtitle::Cue>,
     cues_version: u64,
+    /// Monotonic UI-side revision bumped on every mutation of `cues` (including transient clears),
+    /// preventing revision collisions between empty-while-seeking and landed cues.
+    cues_epoch: u64,
     cue_slot: Option<CueSlot>,
     generation: u64,
     /// The target of the seek still decoding (`seek_async`).
@@ -285,6 +288,7 @@ impl Playback {
             duration: media.duration(),
             cues: media.subtitle_cues.clone(),
             cues_version: media.cues_version,
+            cues_epoch: 0,
             generation: 0,
             seeking: None,
             jump: None,
@@ -427,6 +431,8 @@ impl Playback {
         Ok(())
     }
     fn apply(&mut self, state: Snapshot) {
+        let cues_changed =
+            self.cues_version != state.cues_version || self.cues.len() != state.cues.len();
         self.current = state.current;
         self.duration = state.duration;
         self.eof = state.eof;
@@ -434,6 +440,9 @@ impl Playback {
         self.subtitle_index = state.subtitle_index;
         self.cues = state.cues;
         self.cues_version = state.cues_version;
+        if cues_changed {
+            self.cues_epoch = self.cues_epoch.wrapping_add(1);
+        }
     }
     fn notice(&mut self, output: Output) -> Result<()> {
         match output {
@@ -477,6 +486,7 @@ impl Playback {
         {
             self.cues = cues;
             self.cues_version = version;
+            self.cues_epoch = self.cues_epoch.wrapping_add(1);
         }
     }
     fn drain_notices(&mut self) -> Result<()> {
@@ -743,8 +753,9 @@ impl Playback {
             self.audio_index = Some(index);
         }
         self.subtitle_index = subtitle;
-        if self.seeking.is_some() {
+        if self.seeking.is_some() && !self.cues.is_empty() {
             self.cues.clear();
+            self.cues_epoch = self.cues_epoch.wrapping_add(1);
         }
         Ok(())
     }
@@ -865,9 +876,21 @@ impl Playback {
     /// Where a track change lands: the seek in flight's target, else the picture on screen,
     /// inside the file as the worker clamps a seek.
     fn track_change_time(&self) -> f64 {
-        self.seeking
-            .unwrap_or_else(|| self.audio.clock())
-            .max(0.0)
+        let now = self.seeking.unwrap_or_else(|| {
+            let clock = self.audio.clock();
+            if self.audio.paused()
+                && let Some(frame) = &self.current
+            {
+                let pts = seconds(frame.pts(), self.time_base);
+                // Keep an early-selected paused frame (within one frame step of the audio clock)
+                // from jumping backwards by one frame, without jumping forward on sparse VFR clips.
+                if pts.is_finite() && pts > clock && pts - clock <= 0.1 {
+                    return pts;
+                }
+            }
+            clock
+        });
+        now.max(0.0)
             .min(self.duration.map_or(f64::MAX, |d| d.as_secs_f64()))
     }
     /// Shows the subtitle stream `index`, or none, as `j` does when it reaches it; without
@@ -894,9 +917,10 @@ impl Playback {
         let time = self.track_change_time();
         self.command_async(Command::SelectSubtitle(index, time), time)?;
         self.subtitle_index = index;
-        if self.seeking.is_some() {
+        if self.seeking.is_some() && !self.cues.is_empty() {
             // The old track's lines leave with it; the new track's arrive when it lands.
             self.cues.clear();
+            self.cues_epoch = self.cues_epoch.wrapping_add(1);
         }
         Ok(())
     }
@@ -908,7 +932,7 @@ impl Playback {
             if self.sidecar_shown {
                 self.sidecar_version
             } else {
-                self.cues_version
+                self.cues_epoch
             },
             self.subtitles_visible,
             self.subtitle_index,
@@ -1272,5 +1296,76 @@ mod scan_over_tests {
             (pts - 1.5).abs() < 0.25,
             "expected landed frame near 1.5s, got {pts:.3}s"
         );
+    }
+    #[test]
+    fn paused_track_change_time_keeps_displayed_frame_pts() {
+        let mut playback = open();
+        playback.audio.pause(true);
+        playback.advance(1.5).unwrap();
+        let frame = playback.current.as_ref().expect("frame after advance");
+        let frame_pts = crate::playback::seconds(frame.pts(), playback.time_base);
+        // Simulate audio clock trailing the displayed frame while paused (as after a pause
+        // midway through a video frame's display interval).
+        let trailing = (frame_pts - 0.030).max(0.0);
+        playback.audio.reset(trailing);
+        playback.audio.pause(true);
+        let target = playback.track_change_time();
+        assert!(
+            target + 1e-6 >= frame_pts,
+            "paused track change jumped backwards from displayed frame {frame_pts:.3}s to {target:.3}s"
+        );
+        // When the displayed frame is far ahead of the clock (sparse VFR clip), stay at clock.
+        playback.audio.reset(0.2);
+        playback.audio.pause(true);
+        let far_target = playback.track_change_time();
+        assert!(
+            (far_target - 0.2).abs() < 1e-6,
+            "sparse VFR frame {frame_pts:.3}s must not pull track change away from clock 0.2s, got {far_target:.3}s"
+        );
+    }
+    #[test]
+    fn subtitle_revision_changes_on_clear_and_landed_cues() {
+        let mut playback = open();
+        let rev0 = playback.subtitle_revision();
+        playback.cues.push(crate::subtitle::Cue {
+            start: 0.0,
+            end: 5.0,
+            text: "old".into(),
+            styled_text: None,
+            ass: None,
+            webvtt: None,
+            bitmap: None,
+        });
+        playback.cues_epoch = playback.cues_epoch.wrapping_add(1);
+        let rev1 = playback.subtitle_revision();
+        assert_ne!(rev0, rev1);
+        // Clearing cues on an async track switch bumps revision even if worker cues_version
+        // stays identical until landing.
+        playback.seeking = Some(1.0);
+        playback.cues.clear();
+        playback.cues_epoch = playback.cues_epoch.wrapping_add(1);
+        let rev2 = playback.subtitle_revision();
+        assert_ne!(rev1, rev2);
+        // Landing with a snapshot that has cues again bumps revision even if cues_version matches.
+        let snapshot = super::Snapshot {
+            current: playback.current.take(),
+            duration: playback.duration,
+            eof: playback.eof,
+            audio_index: playback.audio_index,
+            subtitle_index: playback.subtitle_index,
+            cues: vec![crate::subtitle::Cue {
+                start: 0.0,
+                end: 5.0,
+                text: "new".into(),
+                styled_text: None,
+                ass: None,
+                webvtt: None,
+                bitmap: None,
+            }],
+            cues_version: playback.cues_version,
+        };
+        playback.apply(snapshot);
+        let rev3 = playback.subtitle_revision();
+        assert_ne!(rev2, rev3);
     }
 }

@@ -174,6 +174,26 @@ fn encode(nits:f32,code:u32,white:f32)->f32 {
  }
 }
 fn hlg_gamma(peak:f32)->f32 {return 1.2+0.42*log2(peak/1000.0)/log2(10.0);}
+fn color_encode_rgb_precomputed(rgb:vec3<f32>,low_pow:f32,span_pow:f32)->vec3<f32> {
+ let peak=pf(23u);let code=p[21u];
+ if code==1886u {
+  return clamp((vec3<f32>(pow(max(rgb.x,0.0),1.0/2.4),pow(max(rgb.y,0.0),1.0/2.4),pow(max(rgb.z,0.0),1.0/2.4))-vec3<f32>(low_pow))/span_pow,vec3<f32>(0.0),vec3<f32>(1.0));
+ }
+ if code==18u {
+  let display=clamp(rgb/peak,vec3<f32>(0.0),vec3<f32>(1.0));let y=dot(display,vec3<f32>(pf(18u),pf(19u),pf(20u)));
+  if y<=0.0 {return vec3<f32>(0.0);}
+  let gamma_exp=(1.0-hlg_gamma(peak))/hlg_gamma(peak);
+  let y_scale=pow(y,gamma_exp);
+  var out=vec3<f32>(0.0);
+  for(var k=0u;k<3u;k++) {
+   let e=display[k]*y_scale;
+   if e<=1.0/12.0 {out[k]=clamp(sqrt(3.0*e),0.0,1.0);}
+   else {out[k]=clamp(0.17883277*log(12.0*e-0.28466892)+0.55991073,0.0,1.0);}
+  }
+  return out;
+ }
+ return vec3<f32>(encode(rgb.x,code,peak),encode(rgb.y,code,peak),encode(rgb.z,code,peak));
+}
 fn color_sample(i:u32,encoding:bool)->f32 {
  let k=i%3u;let base=i-k;let rgb=vec3<f32>(value(base),value(base+1u),value(base+2u));
  if encoding {

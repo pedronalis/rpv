@@ -35,6 +35,20 @@ fn lines(float_input: bool, bundle: bool) -> impl Iterator<Item = ([u32; 4], u32
         })
 }
 
+fn is_own_shape(shape: [u32; 4], fin: bool) -> bool {
+    SHAPES
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .filter(|l| l.split_whitespace().any(|w| w == "n"))
+        .filter(|l| l.split_whitespace().any(|w| w == "f") == fin)
+        .any(|l| {
+            let words: Vec<&str> = l.split_whitespace().collect();
+            let v: Vec<u32> = words[..3].iter().map(|x| x.parse().unwrap()).collect();
+            let stride = if words.contains(&"s2") { 2 } else { 1 };
+            [v[0], v[1], v[2], stride] == shape
+        })
+}
+
 pub(crate) fn shapes(bundle: bool) -> impl Iterator<Item = [u32; 4]> {
     lines(false, bundle).map(|(s, ..)| s)
 }
@@ -126,6 +140,10 @@ pub(crate) struct Forms {
     /// else reads it): the pass computes the convolution in its own order and reads the convolution's input,
     /// which is then the second source of `shuffle_add`. The convolution is skipped and its output absent.
     pub shuffle_conv: Vec<Option<usize>>,
+    /// Per node: fused second `3x3 s=1` PReLU partner `(j, intermediate_scale)` absorbed into `i`.
+    pub fused_pair: Vec<Option<(usize, f32)>>,
+    /// The model output holds packed scalar luma floats (no chroma/pad channels).
+    pub luma_only: bool,
 }
 
 /// Channels of every value.
@@ -166,11 +184,22 @@ impl Forms {
             skip: vec![None; n],
             shuffle_add: vec![None; n],
             shuffle_conv: vec![None; n],
+            fused_pair: vec![None; n],
+            luma_only: false,
         }
     }
 
     /// The forms of the int8 path; without `use_variants` no convolution gets a variant (the generic loop shape).
+    #[cfg(test)]
     pub(crate) fn int8(model: &Model, use_variants: bool) -> Result<Forms> {
+        Self::int8_with_luma(model, use_variants, false)
+    }
+
+    pub(crate) fn int8_with_luma(
+        model: &Model,
+        use_variants: bool,
+        luma_only: bool,
+    ) -> Result<Forms> {
         let n = model.nodes.len();
         let mut f = Forms::floats(model);
         let mut readers: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
@@ -203,9 +232,11 @@ impl Forms {
             let shape = [cin, cout, u32::from(k), u32::from(stride)];
             // A bundle part's output convolution runs a variant too (no other model's does), and only a bundle
             // part gets the variants ce9dd42 added (stride 2, even k, split output): other models keep their steps.
+            let fin_role = role == ConvRole::FirstFloat;
             let original = stride == 1
                 && k % 2 == 1
-                && split_of(shape, role == ConvRole::FirstFloat, model.bundle) == 0;
+                && (split_of(shape, fin_role, model.bundle) == 0
+                    || (!model.bundle && is_own_shape(shape, fin_role)));
             let plain = use_variants
                 && (i + 1 != model.output || model.bundle)
                 && (original || model.bundle)
@@ -432,18 +463,21 @@ impl Forms {
                         && stride == 1
                         && channels[0] == cout
                         && matches!(model.nodes[j].inputs[..], [Operand::Value(x), Operand::Value(y)] if (x, y) == (v, 0) || (x, y) == (0, v))
-                        && has_variant(shape, fin, Epi::Add, model.bundle) =>
+                        && (has_variant(shape, fin, Epi::Add, model.bundle)
+                            || (luma_only
+                                && cout == 3
+                                && has_variant(shape, fin, Epi::AddY, model.bundle))) =>
                 {
-                    fold(
-                        &mut f,
-                        Tail {
-                            epi: Epi::Add,
-                            ..NO_TAIL
-                        },
-                        &[j],
-                        &[v],
-                        j,
-                    );
+                    let epi = if luma_only
+                        && cout == 3
+                        && has_variant(shape, fin, Epi::AddY, model.bundle)
+                    {
+                        f.luma_only = true;
+                        Epi::AddY
+                    } else {
+                        Epi::Add
+                    };
+                    fold(&mut f, Tail { epi, ..NO_TAIL }, &[j], &[v], j);
                 }
                 // The SPAN attention tail: `Act tanh`, then `Mul(Add(a, b), tanh)`; `a` and `b` exist before
                 // this step.
@@ -562,6 +596,76 @@ impl Forms {
             f.shuffle_add[i] = Some(([keep, src], r));
             f.shuffle_conv[i] = Some(c);
         }
+        // Fuse `tail (cout=12, s=1) + PixelShuffle(r=2) + Add(PixelShuffle(conv1(src_in)))` into one pass.
+        for i in 0..n {
+            let Some(([v_tail, src_in], 2)) = f.shuffle_add[i] else {
+                continue;
+            };
+            let Some(conv1_i) = f.shuffle_conv[i] else {
+                continue;
+            };
+            let Some(tail_i) = v_tail.checked_sub(1) else {
+                continue;
+            };
+            if !f.variant[tail_i]
+                || f.fin[tail_i]
+                || f.skipped[tail_i]
+                || f.tail[tail_i].epi != Epi::None
+                || f.packed[v_tail].is_some()
+                || f.result[tail_i] != v_tail
+                || readers[v_tail].len() != 1
+                || (src_in > 0 && f.producer[src_in] >= tail_i)
+            {
+                continue;
+            }
+            let Op::Conv2d {
+                cin: t_cin,
+                cout: 12,
+                k: t_k,
+                stride: 1,
+                ..
+            } = model.nodes[tail_i].op
+            else {
+                continue;
+            };
+            if t_k % 2 == 0 {
+                continue;
+            }
+            let Op::Conv2d {
+                cin: c1_cin,
+                cout: 12,
+                k: 1,
+                stride: 1,
+                pad: 0,
+                dilation: 1,
+                groups: 1,
+            } = model.nodes[conv1_i].op
+            else {
+                continue;
+            };
+            if c1_cin > 4
+                || !has_variant(
+                    [t_cin, 12, u32::from(t_k), 1],
+                    false,
+                    Epi::Shuffle2xAdd,
+                    model.bundle,
+                )
+            {
+                continue;
+            }
+            f.skipped[i] = true;
+            f.absent[v_tail] = true;
+            f.shuffle_add[i] = None;
+            f.shuffle_conv[i] = None;
+            f.tail[tail_i] = Tail {
+                epi: Epi::Shuffle2xAdd,
+                sources: [src_in, conv1_i],
+                consts: [conv1_i, 0],
+                slope: c1_cin,
+            };
+            f.producer[i + 1] = tail_i;
+            f.result[tail_i] = i + 1;
+        }
         // Reads: a variant reads its input packed (the first convolution: float), every other op reads float;
         // a folded tail reads its extra sources as float at the convolution's step.
         let mut float_read = vec![false; n + 1];
@@ -576,10 +680,12 @@ impl Forms {
                     }
                 }
             }
-            if matches!(f.tail[i].epi, Epi::Attn | Epi::ResF | Epi::Add) {
+            if matches!(f.tail[i].epi, Epi::Attn | Epi::ResF | Epi::Add | Epi::AddY) {
                 for x in f.tail[i].sources {
                     float_read[x] = true;
                 }
+            } else if f.tail[i].epi == Epi::Shuffle2xAdd {
+                float_read[f.tail[i].sources[0]] = true;
             }
             if let Some((sources, _)) = f.shuffle_add[i] {
                 for x in sources {
@@ -668,6 +774,91 @@ impl Forms {
     pub(crate) fn quant_pass(&self, v: usize) -> bool {
         self.packed[v].is_some()
             && !(v > 0 && (self.variant[self.producer[v]] || self.concat_packed[v - 1]))
+    }
+
+    /// Fuses consecutive `ch -> ch` `3x3 s=1 p=1` PReLU packed-INT8 convolutions (`ch ∈ {24, 32}`)
+    /// into a single SMEM-resident pair `(i, j)` when `e1` has no other reader and is not an output.
+    pub(crate) fn fuse_pairs(&mut self, model: &Model, allow_ch24: bool, allow_ch32: bool) {
+        if !allow_ch24 && !allow_ch32 {
+            return;
+        }
+        let n = model.nodes.len();
+        let mut readers: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
+        for (i, node) in model.nodes.iter().enumerate() {
+            if self.skipped[i] {
+                continue;
+            }
+            for o in &node.inputs {
+                if let Operand::Value(v) = o {
+                    readers[*v].push(i);
+                }
+            }
+            for &x in &self.tail[i].sources {
+                if x != 0 {
+                    readers[x].push(i);
+                }
+            }
+            if let Some((sources, _)) = self.shuffle_add[i] {
+                for x in sources {
+                    if x != 0 {
+                        readers[x].push(i);
+                    }
+                }
+            }
+        }
+        let is_fusible_conv = |f: &Forms, idx: usize, expected_ch: Option<u32>| -> Option<u32> {
+            if !f.variant[idx] || f.fin[idx] || f.skipped[idx] || f.tail[idx].epi != Epi::Prelu {
+                return None;
+            }
+            let Op::Conv2d {
+                cin,
+                cout,
+                k: 3,
+                stride: 1,
+                pad: 1,
+                dilation: 1,
+                groups: 1,
+            } = model.nodes[idx].op
+            else {
+                return None;
+            };
+            if cin != cout || expected_ch.is_some_and(|c| c != cin) {
+                return None;
+            }
+            let allowed = (cin == 24 && allow_ch24) || (cin == 32 && allow_ch32);
+            allowed.then_some(cin)
+        };
+        for i in 0..n {
+            let Some(ch) = is_fusible_conv(self, i, None) else {
+                continue;
+            };
+            let e1 = self.result[i];
+            if e1 == model.output || self.absent[e1] || self.float[e1] {
+                continue;
+            }
+            let Some(s1_out) = self.packed[e1] else {
+                continue;
+            };
+            let [j] = readers[e1][..] else {
+                continue;
+            };
+            if j <= i || is_fusible_conv(self, j, Some(ch)).is_none() {
+                continue;
+            }
+            if model.nodes[j].inputs != [Operand::Value(e1)] {
+                continue;
+            }
+            let e2 = self.result[j];
+            if e2 == model.output || self.float[e2] || self.packed[e2].is_none() {
+                continue;
+            }
+            self.fused_pair[i] = Some((j, s1_out));
+            self.skipped[j] = true;
+            self.absent[e1] = true;
+            self.packed[e1] = None;
+            self.result[i] = e2;
+            self.producer[e2] = i;
+        }
     }
 
     /// Number of convolutions that run the generic loop with quantise-on-read.

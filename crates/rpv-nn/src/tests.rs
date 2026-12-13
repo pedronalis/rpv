@@ -692,7 +692,7 @@ fn network_plans_fit_the_budget() {
 
 // ---- GPU executor, parts that need no GPU ----
 
-const SHADER_SOURCES: [(&str, &str, &[u8]); 9] = [
+const SHADER_SOURCES: [(&str, &str, &[u8]); 10] = [
     (
         "conv",
         include_str!("shaders/conv.wgsl"),
@@ -737,6 +737,11 @@ const SHADER_SOURCES: [(&str, &str, &[u8]); 9] = [
         "frame_out",
         include_str!("shaders/frame_out.wgsl"),
         include_bytes!(concat!(env!("OUT_DIR"), "/nn-frame_out.spv.z")),
+    ),
+    (
+        "gate",
+        include_str!("shaders/gate.wgsl"),
+        include_bytes!(concat!(env!("OUT_DIR"), "/nn-gate.spv.z")),
     ),
 ];
 
@@ -831,7 +836,8 @@ fn conv_weight_repacking_is_a_bijection_with_zero_padding() {
 fn weight_blob_offsets_point_at_the_right_pieces() {
     let m = parse(&build(&base_header())).unwrap();
     let none = vec![false; m.nodes.len()];
-    let (blob, offsets) = super::pack::weight_blob(&m, false, &none, &none).unwrap();
+    let none_u32 = vec![0u32; m.nodes.len()];
+    let (blob, offsets) = super::pack::weight_blob(&m, false, &none, &none_u32).unwrap();
     assert_eq!(offsets.len(), m.nodes.len());
     for (n, off) in m.nodes.iter().zip(&offsets) {
         assert!(
@@ -959,6 +965,11 @@ fn assert_forms_sane(m: &Model, f: &super::int8::Forms, p: &super::plan::Layout)
         // A folded attention tail reads its two sources at the step of its convolution, the last sum the input.
         for i in (0..n).filter(|&i| matches!(f.tail[i].epi, Epi::Attn | Epi::Add)) {
             if f.tail[i].sources.contains(&v) {
+                float_death = float_death.max(i);
+            }
+        }
+        for i in (0..n).filter(|&i| f.tail[i].epi == Epi::Shuffle2xAdd) {
+            if f.tail[i].sources[0] == v {
                 float_death = float_death.max(i);
             }
         }
@@ -1240,6 +1251,7 @@ fn variant_immediates_and_bindings_match_the_dispatch() {
         (true, Epi::Relu, false, true, 3, 2),
         (false, Epi::Attn, true, true, 16, 1),
         (false, Epi::Add, true, false, 16, 1),
+        (false, Epi::Shuffle2xAdd, true, false, 32, 1),
     ] {
         let key = Key {
             cin,
@@ -1291,7 +1303,7 @@ fn variant_immediates_and_bindings_match_the_dispatch() {
         if epi == Epi::Attn {
             want.extend([2, 3]);
         }
-        if epi == Epi::Add {
+        if epi == Epi::Add || epi == Epi::Shuffle2xAdd {
             want.push(2);
         }
         if pout {
@@ -1646,8 +1658,8 @@ fn a_1x_models_last_sum_runs_in_its_output_convolution() {
             "{key:?}"
         );
     }
-    assert_eq!(forms(["b", "z"], 1).1, false);
-    assert_eq!(forms(["b", "x"], 2).1, false);
+    assert!(!forms(["b", "z"], 1).1);
+    assert!(!forms(["b", "x"], 2).1);
 }
 
 fn bundle_dirs() -> (PathBuf, PathBuf) {
@@ -1883,16 +1895,10 @@ fn rife_manifest_rules() {
 fn rife_steps_and_picture_cache() {
     use super::rife::{Cache, Counters, Step, step_list};
     let (steps, push) = step_list(3, [2, 1, 1, 1, 4], true);
-    assert_eq!(push, 5);
+    assert_eq!(push, 4);
     assert_eq!(
         steps[..push],
-        [
-            Step::Pass(0),
-            Step::Head(0),
-            Step::Head(1),
-            Step::Head(2),
-            Step::Features
-        ]
+        [Step::Pass(0), Step::Head(0), Step::Head(1), Step::Head(2)]
     );
     assert_eq!(steps.len(), push + 5 + 9 + 3);
     assert_eq!(
@@ -1939,7 +1945,7 @@ fn rife_steps_and_picture_cache() {
     assert!(c.push(false));
     all(&mut c);
     assert_eq!(c.counters, counted(6, 6, 3));
-    // An abandoned prefix (colour pass and part of the head, not the features copy) keeps no picture.
+    // An abandoned prefix (colour pass and part of the head, not the last head step) keeps no picture.
     assert!(c.push(false));
     let abandoned = c.generation;
     record(&mut c, &steps, push, abandoned, 0..push - 1).unwrap();
@@ -1982,7 +1988,7 @@ fn record(
 ) -> crate::Result<()> {
     c.admit(generation, &range, steps.len(), push, false)?;
     for i in range.clone() {
-        c.recorded(steps[i], i + 1 == steps.len());
+        c.recorded(steps[i], 2, i + 1 == steps.len());
     }
     c.advance(range.end);
     Ok(())
@@ -2200,7 +2206,7 @@ fn a_rife_shape_outside_a_bundle_part_reads_its_own_line() {
     let key = f.key(&m, 2);
     assert_eq!(
         (key.split, key.px, key.tile, key.epi),
-        (0, 1, false, Epi::Relu),
+        (4, 1, false, Epi::Relu),
         "{key:?}"
     );
     assert!(super::exec::VARIANTS.iter().any(|(k, _)| *k == key));
@@ -2321,7 +2327,100 @@ fn the_hold_switch_drops_the_hold_pass_and_nothing_else() {
     // The final pass reads the hold texels in one place, under the switch.
     let wgsl = super::rife_wgsl::final_wgsl();
     assert_eq!(wgsl.matches("holds(px, py)").count(), 1);
-    assert!(wgsl.contains("if (p.hold != 0u) { hs = holds(px, py); }"));
+    assert!(wgsl.contains("if ((p.hold & 1u) != 0u) { hs = holds(px, py); }"));
+}
+
+#[test]
+fn prune_block4_feat_keeps_only_80_flow_and_mask_channels() {
+    let per_o = 32 * 2 * 2;
+    let w_data: Vec<f32> = (0..208 * per_o).map(|i| i as f32 * 0.25).collect();
+    let b_data: Vec<f32> = (0..208).map(|i| -(i as f32)).collect();
+    let mut header = json!({
+        "ops": [
+            {"op": "Conv2d", "in": ["x"], "out": "y", "cin": 32, "cout": 208, "k": 2, "stride": 1, "pad": 1,
+             "dilation": 1, "groups": 1, "weight": "w", "bias": "b"},
+        ],
+        "tensors": [
+            {"name": "w", "dtype": "f32", "shape": [208, 32, 2, 2], "offset": HEADER_END, "len": w_data.len() * 4},
+            {"name": "b", "dtype": "f32", "shape": [208], "offset": HEADER_END + w_data.len() * 4, "len": b_data.len() * 4},
+        ],
+        "inputs": ["x"], "outputs": ["y"], "train_manifest_sha256": "0", "scale": 1,
+        "domain": "ycbcr444-coded", "crop_to_scale": true, "input_channels": 32,
+    });
+    let text = serde_json::to_vec(&header).unwrap();
+    let mut bytes = b"RPVNN\0\x01\0".to_vec();
+    bytes.extend_from_slice(&((HEADER_END - 12) as u32).to_le_bytes());
+    bytes.extend_from_slice(&text);
+    bytes.resize(HEADER_END, b' ');
+    for v in w_data.iter().chain(&b_data) {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    header["unused"] = Value::Null;
+    let mut model = Model::parse(&bytes, &sha256(&bytes)).unwrap();
+    model.prune_block4_feat().unwrap();
+    assert_eq!(
+        model.nodes[0].op,
+        Op::Conv2d {
+            cin: 32,
+            cout: 80,
+            k: 2,
+            stride: 1,
+            pad: 1,
+            dilation: 1,
+            groups: 1,
+        }
+    );
+    let w_idx = model.nodes[0].weight.unwrap();
+    let b_idx = model.nodes[0].bias.unwrap();
+    assert_eq!(model.consts[w_idx].data.len(), 80 * per_o);
+    assert_eq!(model.consts[b_idx].data.len(), 80);
+    for phase in 0..4usize {
+        for at in 0..20usize {
+            let new_o = phase * 20 + at;
+            let old_o = phase * 52 + at;
+            assert_eq!(model.consts[b_idx].data[new_o], b_data[old_o]);
+            assert_eq!(
+                &model.consts[w_idx].data[new_o * per_o..(new_o + 1) * per_o],
+                &w_data[old_o * per_o..(old_o + 1) * per_o]
+            );
+        }
+    }
+}
+
+#[test]
+fn wgsl_first_s2_and_fused_rife_passes_compile_with_naga() {
+    let key = crate::variant::Key {
+        cin: 3,
+        cout: 16,
+        k: 3,
+        fin: true,
+        epi: Epi::Lrelu,
+        fout: false,
+        pout: true,
+        stride: 2,
+        split: 0,
+        px: 1,
+        tile: false,
+    };
+    let wgsl = crate::variant::wgsl(key);
+    assert!(wgsl.contains("var<workgroup> tile_in"));
+    let module = naga::front::wgsl::parse_str(&wgsl).expect("wgsl_first_s2 parses");
+    naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::all(),
+    )
+    .validate(&module)
+    .expect("wgsl_first_s2 validates");
+    for (name, src) in super::rife_wgsl::passes() {
+        let m = naga::front::wgsl::parse_str(&src)
+            .unwrap_or_else(|e| panic!("{name} wgsl parse: {e:?}"));
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&m)
+        .unwrap_or_else(|e| panic!("{name} wgsl validate: {e:?}"));
+    }
 }
 
 #[test]
@@ -2342,6 +2441,45 @@ fn rife_color_matrix_mapping_and_hold_reduction_bounds() {
     assert!(colour.contains("if (p.full == 0u)"));
     assert!(colour.contains("p.matrix == 1u"));
     let final_s = super::rife_wgsl::final_wgsl();
-    assert!(final_s.contains("if (p.full == 0u)"));
+    assert!(final_s.contains("p.full == 0u"));
     assert!(final_s.contains("p.matrix == 1u"));
+}
+
+#[test]
+fn parse_header_only_matches_full_parse_and_rejects_corrupted_weights() {
+    let bytes = include_bytes!("../selftest/model.rpvnn");
+    let hash = crate::sha256(bytes);
+    let full = Model::parse(bytes, &hash).unwrap();
+    let meta = Model::parse_header_only(bytes, &hash).unwrap();
+    assert_eq!(meta.steps(), full.steps());
+    assert_eq!(meta.layout_digest(), full.layout_digest());
+    assert_eq!(meta.scale(), full.scale());
+    assert_eq!(meta.input_channels(), full.input_channels());
+    assert_eq!(meta.has_int8(), full.has_int8());
+
+    let dir =
+        std::env::temp_dir().join(format!("rpv-nn-hdr-{}-{}", std::process::id(), bytes.len()));
+    let _ = std::fs::create_dir_all(&dir);
+    let ok_path = dir.join("ok.rpvnn");
+    std::fs::write(&ok_path, bytes).unwrap();
+    let file_meta = Model::parse_header_only_file(&ok_path, &hash).unwrap();
+    assert_eq!(file_meta, meta);
+
+    let bad_path = dir.join("bad.rpvnn");
+    let mut corrupt = bytes.to_vec();
+    *corrupt.last_mut().unwrap() ^= 0xff;
+    std::fs::write(&bad_path, &corrupt).unwrap();
+    assert!(matches!(
+        Model::parse_header_only_file(&bad_path, &hash),
+        Err(Error::Sha256Mismatch)
+    ));
+    assert!(matches!(
+        Model::parse_header_only(&corrupt, &hash),
+        Err(Error::Sha256Mismatch)
+    ));
+    let trunc_path = dir.join("trunc.rpvnn");
+    std::fs::write(&trunc_path, &bytes[..bytes.len() - 4]).unwrap();
+    let bad_hash = crate::sha256(&bytes[..bytes.len() - 4]);
+    assert!(Model::parse_header_only_file(&trunc_path, &bad_hash).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
 }

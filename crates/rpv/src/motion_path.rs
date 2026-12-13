@@ -110,13 +110,18 @@ pub struct CameraPath {
     /// Every frame analysed, repeats included, for the lock.
     frames: VecDeque<Frame>,
     lock: Lock,
+    generation: u64,
 }
 
 impl CameraPath {
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
     pub fn reset(&mut self) {
         self.points.clear();
         self.frames.clear();
         self.lock = Lock::default();
+        self.generation += 1;
     }
     /// A distinct picture at `pts_ns`; `step` is the camera motion from the previous one (source
     /// pixels), `None` after a cut or at the start: a new shot starts its own path.
@@ -140,6 +145,7 @@ impl CameraPath {
             self.points.pop_front();
         }
         let &(pts, pos, shot) = self.points.back().unwrap();
+        self.generation += 1;
         self.add(Frame {
             pts,
             pos,
@@ -155,6 +161,7 @@ impl CameraPath {
             return;
         };
         if pts_ns > t {
+            self.generation += 1;
             self.add(Frame {
                 pts: pts_ns,
                 pos: [p[0] + step[0] as f64, p[1] + step[1] as f64],
@@ -211,23 +218,27 @@ impl CameraPath {
     /// Whether the [`RUN`] steps between distinct pictures up to frame `e` all go one way.
     fn runs(&self, e: usize) -> bool {
         let shot = self.frames[e].shot;
-        let p: Vec<[f64; 2]> = self
+        let mut p = [[0.0f64; 2]; RUN + 1];
+        let mut n = 0usize;
+        for f in self
             .frames
             .range(..=e)
             .rev()
             .take_while(|f| f.shot == shot)
             .filter(|f| f.kept)
             .take(RUN + 1)
-            .map(|f| f.pos)
-            .collect();
-        if p.len() <= RUN {
+        {
+            p[n] = f.pos;
+            n += 1;
+        }
+        if n <= RUN {
             return false;
         }
         // Newest first: the net travel from the oldest.
         let net = sub(p[0], p[RUN]);
         let m = norm(net);
         m > 1e-9
-            && p.windows(2).all(|w| {
+            && p[..n].windows(2).all(|w| {
                 let d = sub(w[0], w[1]);
                 (d[0] * net[0] + d[1] * net[1]) / m > 0.0
             })
@@ -297,20 +308,24 @@ impl CameraPath {
             }
             off = l.off;
         } else if l.hold == Hold::Free && f.kept {
-            let near: Vec<[f64; 2]> = self
+            let mut near_len = 0usize;
+            let (mut min_x, mut max_x) = (f64::INFINITY, f64::NEG_INFINITY);
+            let (mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY);
+            for g in self
                 .frames
                 .range(..=k)
                 .rev()
                 .take_while(|g| g.shot == f.shot && g.pts >= l.free_since)
                 .filter(|g| g.kept)
                 .take(RELOCK)
-                .map(|g| g.pos)
-                .collect();
-            let span = |i: usize| {
-                let lo = near.iter().map(|p| p[i]).fold(f64::INFINITY, f64::min);
-                near.iter().map(|p| p[i]).fold(f64::NEG_INFINITY, f64::max) - lo
-            };
-            if near.len() == RELOCK && span(0).hypot(span(1)) < R_OUT / 2.0 {
+            {
+                min_x = min_x.min(g.pos[0]);
+                max_x = max_x.max(g.pos[0]);
+                min_y = min_y.min(g.pos[1]);
+                max_y = max_y.max(g.pos[1]);
+                near_len += 1;
+            }
+            if near_len == RELOCK && (max_x - min_x).hypot(max_y - min_y) < R_OUT / 2.0 {
                 l.hold = Hold::Locked;
                 l.reference = f.pos;
             }
@@ -367,6 +382,11 @@ impl CameraPath {
                 .and_then(|b| self.decided(b))
                 .is_none_or(|(h, _)| h == Hold::Locked)
     }
+    /// Strict check requiring both pictures to already be decided as `Locked`.
+    pub fn both_pinned(&self, a_pts: i64, b_pts: i64) -> bool {
+        self.decided(a_pts).is_some_and(|(h, _)| h == Hold::Locked)
+            && self.decided(b_pts).is_some_and(|(h, _)| h == Hold::Locked)
+    }
     /// Whether the lock holds the camera of the picture at `a_pts` (pinned or handing back): its
     /// pictures are moved, so even a still pair may be shown moved.
     pub fn stands(&self, a_pts: i64) -> bool {
@@ -406,31 +426,34 @@ impl CameraPath {
         // Judged around the middle of the pair, so the answer holds for the whole pair.
         let shakes = |k: usize| {
             let mid = (a_pts + b_pts) / 2;
-            let near: Vec<f64> = self
+            let mut prev: Option<f64> = None;
+            let (mut turns, mut last) = (0, 0.0);
+            for coord in self
                 .points
                 .iter()
                 .filter(|(p, _, s)| *s == shot && ((p - mid) as f64).abs() < reach)
                 .map(|p| p.1[k])
-                .collect();
-            let (mut turns, mut last) = (0, 0.0);
-            for d in near.windows(2).map(|w| w[1] - w[0]) {
-                if d.abs() >= SHAKE_STEP {
-                    turns += usize::from(last * d < 0.0);
-                    last = d;
+            {
+                if let Some(p0) = prev {
+                    let d = coord - p0;
+                    if d.abs() >= SHAKE_STEP {
+                        turns += usize::from(last * d < 0.0);
+                        last = d;
+                    }
                 }
+                prev = Some(coord);
             }
             keep_shake && turns >= 2
         };
         let shake = [shakes(0), shakes(1)];
-        let window: Vec<_> = self
-            .points
-            .iter()
-            .filter(|(p, _, s)| *s == shot && ((p - t_ns) as f64).abs() < reach)
-            .collect();
         // Tricube-weighted least squares for a parabola in time: a straight line lags a camera that
         // speeds up or brakes (24 px behind on a braking Mushoku pan), a parabola follows it.
         let (mut sw, mut sy) = ([0.0f64; 5], [[0.0f64; 3]; 2]);
-        for (p, pos, _) in window {
+        for (p, pos, _) in self
+            .points
+            .iter()
+            .filter(|(p, _, s)| *s == shot && ((p - t_ns) as f64).abs() < reach)
+        {
             let d = (*p - t_ns) as f64 / reach;
             let w = (1.0 - d.abs().powi(3)).powi(3);
             for (i, m) in sw.iter_mut().enumerate() {

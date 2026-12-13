@@ -540,11 +540,13 @@ mod tests {
         c.chroma_sample_position = 2;
         c.flags.set_color_description_present_flag(0);
         c.flags.set_color_range(0);
-        let mut hdr = rpv_core::hdr::HdrState::default();
-        hdr.light = Some(rpv_core::video_metadata::ContentLight {
-            max_cll: Some(1000),
-            max_fall: Some(400),
-        });
+        let hdr = rpv_core::hdr::HdrState {
+            light: Some(rpv_core::video_metadata::ContentLight {
+                max_cll: Some(1000),
+                max_fall: Some(400),
+            }),
+            ..Default::default()
+        };
         let (color, m) = av1_color_metadata(
             c.flags.color_description_present_flag() != 0,
             c.matrix_coefficients as u8,

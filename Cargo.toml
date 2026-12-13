@@ -20,6 +20,9 @@ winit = "0.30"
 # (upstream #4694 and #4341), and WM_NCCALCSIZE no longer clamps a fullscreen
 # window to the work area.
 winit = { path = "vendor/winit-0.30.13" }
+# cpal 0.18.2 with WASAPI process-wide MTA COM initialization and MTA-bound
+# MMDeviceEnumerator creation (cpal#1402 + cpal#1302).
+cpal = { path = "vendor/cpal-0.18.2" }
 
 [profile.release]
 debug = "line-tables-only"

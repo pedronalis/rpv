@@ -15,10 +15,15 @@ spec.loader.exec_module(lab)
 DARK = [dict(name='DP-3', dpmsStatus=False), dict(name='HDMI-A-4', disabled=True)]
 
 
-def write_checkpoint(experiment, iteration, torn=None):
-    """A complete checkpoint, or one whose `torn` part is cut in half (a write interrupted by SIGKILL)."""
+def write_checkpoint(experiment, iteration, torn=None, judge=False):
+    """A complete checkpoint, or one whose `torn` part is cut in half (a write interrupted by SIGKILL).
+    `judge` adds the net_d file of a GAN run; torn='net_d' cuts that one."""
     header = json.dumps({'w': {'dtype': 'F32', 'shape': [4], 'data_offsets': [0, 16]}}).encode()
     safetensors = len(header).to_bytes(8, 'little') + header + bytes(16)
+    if judge:
+        path = experiment / 'models/resume_models' / f'net_d_{iteration}.safetensors'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(safetensors[: len(safetensors) // 2] if torn == 'net_d' else safetensors)
     for folder, name, body in (('models', f'net_g_ema_{iteration}.safetensors', safetensors),
                                ('models/resume_models', f'net_g_{iteration}.safetensors', safetensors),
                                ('training_states', f'{iteration}.state', None)):
@@ -557,6 +562,48 @@ class Checkpoints(Base):
         lab.prune(self.experiment)
         self.assertEqual(lab.saved_iterations(self.experiment), [10000, 11000, 12000, 13000])
 
+    def test_the_judge_goes_to_quarantine_with_the_rest_of_a_torn_checkpoint(self):
+        write_checkpoint(self.experiment, 1000, judge=True)
+        write_checkpoint(self.experiment, 2000, torn='training_states', judge=True)
+        self.assertEqual(lab.prepare_resume(self.experiment), 1000)
+        resume = self.experiment / 'models/resume_models'
+        self.assertFalse((resume / 'net_d_2000.safetensors').exists())
+        self.assertTrue((resume / 'net_d_1000.safetensors').exists())     # the complete one stays for the resume
+        self.assertEqual(sorted(p.name for p in (self.experiment / 'quarantine').iterdir()),
+                         ['models-net_g_ema_2000.safetensors', 'resume_models-net_d_2000.safetensors',
+                          'resume_models-net_g_2000.safetensors', 'training_states-2000.state'])
+
+    def test_a_torn_judge_makes_the_checkpoint_incomplete(self):
+        write_checkpoint(self.experiment, 1000, judge=True)
+        write_checkpoint(self.experiment, 2000, torn='net_d', judge=True)
+        self.assertTrue(lab.checkpoint_ok(self.experiment, 1000))
+        self.assertFalse(lab.checkpoint_ok(self.experiment, 2000))
+        self.assertEqual(lab.prepare_resume(self.experiment), 1000)
+        self.assertEqual(lab.saved_iterations(self.experiment), [1000])
+        self.assertEqual(len(list((self.experiment / 'quarantine').iterdir())), 4)
+
+    def test_a_judge_file_alone_is_still_a_saved_iteration(self):
+        write_checkpoint(self.experiment, 1000, judge=True)
+        stray = self.experiment / 'models/resume_models/net_d_2000.safetensors'
+        stray.write_bytes((self.experiment / 'models/resume_models/net_d_1000.safetensors').read_bytes())
+        self.assertEqual(lab.saved_iterations(self.experiment), [1000, 2000])
+        self.assertEqual(lab.prepare_resume(self.experiment), 1000)
+        self.assertFalse(stray.exists())
+
+    def test_a_run_without_a_judge_keeps_the_three_file_checkpoint(self):
+        write_checkpoint(self.experiment, 1000)
+        self.assertEqual(len(lab.checkpoint_files(self.experiment, 1000)), 3)
+        self.assertTrue(lab.checkpoint_ok(self.experiment, 1000))
+        self.assertEqual(lab.prepare_resume(self.experiment), 1000)
+        self.assertFalse((self.experiment / 'quarantine').exists())
+
+    def test_prune_removes_the_judge_with_its_checkpoint(self):
+        for i in range(1000, 6000, 1000):
+            write_checkpoint(self.experiment, i, judge=True)
+        lab.prune(self.experiment)
+        self.assertEqual(sorted(p.name for p in (self.experiment / 'models/resume_models').glob('net_d_*')),
+                         ['net_d_3000.safetensors', 'net_d_4000.safetensors', 'net_d_5000.safetensors'])
+
 
 class Teacher(Base):
     """phase9-lab.py teacher [--verify]: the same admission, stop, chunks, lock and Xid watch as a model."""
@@ -661,10 +708,37 @@ class Measure(unittest.TestCase):
         self.assertEqual(set(hours), {'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'})
 
 
+JUDGED = ('R2J', 'R2Jg', 'R1J', 'R1Jg')   # the AnimeJaNai-target runs: pixel stage, then the stage with a judge
+SD = ('R2S', 'R2Sg', 'R2Sp', 'R2Sf')      # the same two stages on the AnimeJaNai SD Compact targets, the second one without the judge, and the full run of the first
+B1X = ('R1JB',)                          # R1L on target B of the 1080p diagnosis plus real 1080-line pairs
+SDNET = ('R2K', 'R2Kf')                  # the larger 2x network for sources up to 576 lines (step 7a) and its full run (7b)
+
+
 class Models(unittest.TestCase):
+    def test_the_command_line_accepts_the_judged_models(self):
+        for command, called in (('train', 'train'), ('measure', 'measure')):
+            for model in JUDGED + SD + B1X + SDNET:
+                with self.subTest(command=command, model=model), mock.patch.object(lab.signal, 'signal'), \
+                        mock.patch.object(lab, called, return_value=0) as run:
+                    self.assertEqual(lab.main([command, model]), 0)
+                    self.assertEqual(run.call_args.args[0], model)
+        with self.assertRaises(SystemExit) as refused:
+            lab.main(['train', 'R2X'])
+        self.assertIn('model must be one of', str(refused.exception))
+
+    def test_status_lists_a_model_whose_config_is_not_written_yet(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(lab, 'LAB', Path(tmp)), \
+                mock.patch.object(lab, 'RUNS', Path(tmp) / 'runs'), mock.patch.object(lab, 'OUT', Path(tmp) / 'out'), \
+                mock.patch.object(lab, 'MODELS', ('R2J',)), mock.patch.object(lab, 'unavailable', return_value=None), \
+                mock.patch('builtins.print') as shown:
+            self.assertEqual(lab.status(env=object()), 0)
+        self.assertIn('R2J: no config yet', [call.args[0] for call in shown.call_args_list])
+
     def test_every_model_has_a_config_with_its_own_name_and_iterations(self):
-        self.assertEqual(lab.MODELS, ('A', 'B', 'C', 'D', 'E', 'Dq', 'Eq', 'F', 'G', 'H', 'R2', 'R1a', 'R1b', 'R2L', 'R1L', 'R1S', 'R2T1', 'R2T2', 'R2E', 'R2F', 'R2G'))
+        self.assertEqual(lab.MODELS, ('A', 'B', 'C', 'D', 'E', 'Dq', 'Eq', 'F', 'G', 'H', 'R2', 'R1a', 'R1b', 'R2L', 'R1L', 'R1S', 'R2T1', 'R2T2', 'R2E', 'R2F', 'R2G') + JUDGED + SD + B1X + SDNET)
         for model in lab.MODELS:
+            if model in JUDGED and not (lab.LAB / 'configs' / f'{model}.yml').exists():
+                continue   # accepted by the guard before the config is written
             config = lab.config_path(model)
             self.assertEqual(lab.config_value(config, 'name'), f'rpv-{model}')
         self.assertIn('type: compact_qat', lab.config_path('Dq').read_text())
@@ -693,6 +767,90 @@ class Models(unittest.TestCase):
             self.assertIn('lr: !!float 5e-5', config.read_text())
             self.assertIn('milestones: [50000, 80000]', config.read_text())
 
+    def test_r2s_is_r2j_on_the_sd_targets_plus_the_real_pairs(self):
+        keys = r'^(#|name:|    dataroot_(gt|lq):)'
+        roots = lambda m, side: re.search(rf'^    dataroot_{side}: \[(.*)\]$', lab.config_path(m).read_text(),
+                                          re.M).group(1).split(', ')
+        body = lambda m: [l for l in lab.config_path(m).read_text().splitlines() if not re.match(keys, l)]
+        self.assertEqual(body('R2S'), body('R2J'))
+        config = lab.config_path('R2S')
+        real = '/media/SSD/IA/rpv-nn/anime/real-sd/'
+        gt, lq = roots('R2S', 'gt'), roots('R2S', 'lq')
+        self.assertEqual(gt[:3], [r.replace('/tj-', '/tjsd-') for r in roots('R2J', 'gt')])
+        self.assertEqual(lq[:3], roots('R2J', 'lq'))
+        # The real pairs (real_sd.py, 5700 tiles) listed 6 times beside the 3 x 10803 of the set: about half the samples.
+        self.assertEqual((gt[3:], lq[3:]), ([real + 'tjsd'] * 6, [real + 'lq'] * 6))
+        self.assertEqual((roots('R2Sg', 'gt'), roots('R2Sg', 'lq')), (gt, lq))
+        self.assertEqual(lab.config_value(config, 'pretrain_network_g'),
+                         'experiments/rpv-R2G/models/net_g_ema_150000.safetensors')
+        self.assertEqual(lab.config_value(config, 'total_iter'), '20000')
+        self.assertIn('milestones: [50000, 80000]', config.read_text())
+
+    def test_r2sg_is_r2jg_on_the_sd_targets_from_r2s_with_a_light_perceptual_loss(self):
+        keys = r'^(#|name:|    dataroot_(gt|lq):|  pretrain_network_g:)'
+        body = lambda m: lab.config_path(m).read_text().splitlines()
+        own = [l for l in body('R2Sg') if not re.match(keys, l)]
+        r2jg = [l for l in body('R2Jg') if not re.match(keys, l)]
+        at = r2jg.index('    - type: yccperceptualanimeloss') + 1
+        self.assertEqual((r2jg[at], own[at]), ('      loss_weight: 1.0', '      loss_weight: 0.05'))
+        self.assertEqual(own[:at] + own[at + 1:], r2jg[:at] + r2jg[at + 1:])   # the only other difference
+        config = lab.config_path('R2Sg')
+        self.assertEqual(lab.config_value(config, 'pretrain_network_g'),
+                         'experiments/rpv-R2S/models/net_g_ema_20000.safetensors')
+        self.assertEqual(lab.config_value(config, 'total_iter'), '40000')
+        self.assertIn('milestones: [75000, 120000]', config.read_text())
+
+    def test_r2sp_is_r2sg_without_the_judge(self):
+        body = lambda m: re.sub(r'^(#|name:).*\n', '', lab.config_path(m).read_text(), flags=re.M)
+        expected = body('R2Sg')
+        for judge in ('network_d:\n  type: dunet\n  num_feat: 32\n\n',
+                      '  optim_d:\n    type: AdamW\n    lr: !!float 1e-4\n    weight_decay: 0\n    betas: [0.9, 0.99]\n',
+                      '    - type: ganloss\n      gan_type: vanilla\n      loss_weight: 0.1\n'):
+            self.assertEqual(expected.count(judge), 1)
+            expected = expected.replace(judge, '')
+        self.assertEqual(body('R2Sp'), expected)   # the judge's three blocks are the only difference
+        config = lab.config_path('R2Sp')
+        for gone in ('ganloss', 'network_d', 'optim_d'):
+            self.assertNotIn(gone, body('R2Sp'))
+        self.assertEqual(lab.config_value(config, 'name'), 'rpv-R2Sp')
+        self.assertEqual(lab.config_value(config, 'pretrain_network_g'),
+                         'experiments/rpv-R2S/models/net_g_ema_20000.safetensors')
+        self.assertEqual(lab.config_value(config, 'total_iter'), '40000')
+        self.assertIn('milestones: [75000, 120000]', config.read_text())
+
+    def test_r2sf_is_r2s_for_150k_iterations_with_the_rate_falling_twice(self):
+        keys = r'^(#|name:|    milestones:|  total_iter:|  save_checkpoint_freq:)'
+        body = lambda m: [l for l in lab.config_path(m).read_text().splitlines() if not re.match(keys, l)]
+        self.assertEqual(body('R2Sf'), body('R2S'))   # same start, data, losses, seed and network
+        config = lab.config_path('R2Sf')
+        self.assertEqual(lab.config_value(config, 'name'), 'rpv-R2Sf')
+        self.assertEqual(lab.config_value(config, 'pretrain_network_g'),
+                         'experiments/rpv-R2G/models/net_g_ema_150000.safetensors')
+        self.assertEqual(lab.config_value(config, 'total_iter'), '150000')
+        self.assertEqual(lab.config_value(config, 'save_checkpoint_freq'), '5000')
+        self.assertIn('milestones: [75000, 120000]', config.read_text())   # both inside the run
+
+    def test_r1jb_is_r1l_on_target_b_plus_the_real_pairs_for_20k_iterations(self):
+        keys = r'^(#|name:|    dataroot_(gt|lq):|  pretrain_network_g:|  total_iter:)'
+        roots = lambda side: re.search(rf'^    dataroot_{side}: \[(.*)\]$', lab.config_path('R1JB').read_text(),
+                                       re.M).group(1).split(', ')
+        body = lambda m: [l for l in lab.config_path(m).read_text().splitlines() if not re.match(keys, l)]
+        self.assertEqual(body('R1JB'), body('R1L'))   # same network, seed, rate, pixel losses and checkpoint pace
+        config = lab.config_path('R1JB')
+        data = '/media/SSD/IA/rpv-nn/anime/'
+        # The real pairs (real_sd.py --set hd) 6000, listed 2 times beside the 10803 of the set: 53% of the samples.
+        self.assertEqual(roots('gt'), [data + 'full-janai/t1b'] + [data + 'real-hd/t1b'] * 2)
+        self.assertEqual(roots('lq'), [data + 'lq1x'] + [data + 'real-hd/lq'] * 2)
+        self.assertEqual(lab.config_value(config, 'name'), 'rpv-R1JB')
+        self.assertEqual(lab.config_value(config, 'pretrain_network_g'),
+                         'experiments/rpv-R1L/models/net_g_ema_800000.safetensors')
+        self.assertEqual(lab.config_value(config, 'total_iter'), '20000')
+        self.assertEqual(lab.config_value(config, 'save_checkpoint_freq'), '1000')
+        text = config.read_text()
+        self.assertEqual(re.findall(r'- type: (\w+)', text), ['charbonnierloss', 'mssimloss'])   # pixel only: no judge
+        for absent in ('network_d', 'ganloss', 'perceptual'):
+            self.assertNotIn(absent, text.split('\n', 1)[1])
+
     def test_r2e_is_r2t2_fine_tuned_on_the_pilot(self):
         config = lab.config_path('R2E')
         self.assertEqual(lab.config_value(config, 'total_iter'), '30000')
@@ -720,6 +878,40 @@ class Models(unittest.TestCase):
         text = lab.config_path('R2G').read_text()
         self.assertIn('full-r1lchar/tin4-light', text)
         self.assertIn('total_iter: 150000', text)
+
+
+class SdNet(unittest.TestCase):
+    def test_r2k_is_r2s_on_a_64x16_compact_from_scratch_with_only_the_sources_up_to_576_lines(self):
+        keys = r'^(#|name:|    dataroot_(gt|lq):|  num_feat:|  num_conv:|  pretrain_network_g:|    lr:)'
+        roots = lambda m, side: re.search(rf'^    dataroot_{side}: \[(.*)\]$', lab.config_path(m).read_text(),
+                                          re.M).group(1).split(', ')
+        body = lambda m: [l for l in lab.config_path(m).read_text().splitlines() if not re.match(keys, l)]
+        self.assertEqual(body('R2K'), body('R2S'))   # same losses, targets, crop, batch, seed and iterations
+        config = lab.config_path('R2K')
+        text = config.read_text()
+        self.assertEqual(lab.config_value(config, 'name'), 'rpv-R2K')
+        self.assertIn('  type: compact_qat\n  num_feat: 64\n  num_conv: 16\n', text)
+        self.assertNotIn('pretrain_network_g', text)   # no checkpoint of this size: from scratch
+        self.assertIn('    lr: !!float 2e-4\n', text)
+        self.assertEqual(lab.config_value(config, 'total_iter'), '20000')
+        gt, lq = roots('R2K', 'gt'), roots('R2K', 'lq')
+        self.assertEqual((gt[:3], lq[:3]), (roots('R2S', 'gt')[:3], roots('R2S', 'lq')[:3]))
+        # The 3800 real pairs from 352-576-line sources (links to real-sd's sd* tiles), listed 8 times: about half.
+        real = '/media/SSD/IA/rpv-nn/anime/real-sd576/'
+        self.assertEqual((gt[3:], lq[3:]), ([real + 'tjsd'] * 8, [real + 'lq'] * 8))
+
+    def test_r2kf_is_r2k_for_150k_iterations_with_the_rate_falling_twice(self):
+        keys = r'^(#|name:|amp_bf16:|    milestones:|  total_iter:|  save_checkpoint_freq:)'
+        body = lambda m: [l for l in lab.config_path(m).read_text().splitlines() if not re.match(keys, l)]
+        self.assertEqual(body('R2Kf'), body('R2K'))   # same network, data, losses, rate and seed: its first 20k are R2K's
+        config = lab.config_path('R2Kf')
+        text = config.read_text()
+        self.assertEqual(lab.config_value(config, 'name'), 'rpv-R2Kf')
+        self.assertIn('\namp_bf16: true', text)
+        self.assertNotIn('pretrain_network_g', text)
+        self.assertEqual(lab.config_value(config, 'total_iter'), '150000')
+        self.assertEqual(lab.config_value(config, 'save_checkpoint_freq'), '5000')
+        self.assertIn('milestones: [75000, 120000]', text)   # both inside the run, past the 20k pilot point
 
 
 if __name__ == '__main__':

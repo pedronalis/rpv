@@ -656,22 +656,772 @@ pub fn header(position: SubPosition, aspect: f64) -> String {
     )
 }
 
-/// What a scene forces on the renderer: the look and the style it goes on.
+/// What a scene forces on the renderer: the look and the dialogue style family it goes on.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Forced {
     pub style: String,
     pub look: SubStyle,
 }
 
-/// Puts `forced` on its style of `script`, before the renderer is built.
+/// Canonical ASS style name: trims whitespace and libass's optional leading `*`.
+fn clean_style_name(name: &str) -> &str {
+    name.trim().trim_start_matches('*').trim()
+}
+
+/// Folds fullwidth ASCII (`！`..`～`, e.g. Crunchyroll's `Ｍ`) to plain ASCII.
+fn fold_fullwidth_ascii(c: char) -> char {
+    match c {
+        '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+        _ => c,
+    }
+}
+
+/// Splits a style name into lowercase tokens across punctuation, CamelCase, and digit boundaries.
+fn style_tokens(name: &str) -> Vec<String> {
+    let chars: Vec<char> = clean_style_name(name)
+        .chars()
+        .map(fold_fullwidth_ascii)
+        .collect();
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    for i in 0..chars.len() {
+        let c = chars[i];
+        if !c.is_alphanumeric() {
+            if !cur.is_empty() {
+                tokens.push(std::mem::take(&mut cur));
+            }
+            continue;
+        }
+        if !cur.is_empty() {
+            let prev = chars[i - 1];
+            let next = chars.get(i + 1).copied();
+            let camel = (prev.is_lowercase() && c.is_uppercase())
+                || (prev.is_uppercase()
+                    && c.is_uppercase()
+                    && next.is_some_and(char::is_lowercase));
+            let kind_change = prev.is_alphabetic() != c.is_alphabetic();
+            if camel || kind_change {
+                tokens.push(std::mem::take(&mut cur));
+            }
+        }
+        for lower in c.to_lowercase() {
+            cur.push(lower);
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    let mut merged = Vec::with_capacity(tokens.len());
+    let mut i = 0;
+    while i < tokens.len() {
+        if tokens[i] == "off" && tokens.get(i + 1).is_some_and(|next| next == "screen") {
+            merged.push("offscreen".to_owned());
+            i += 2;
+        } else if tokens[i] == "v" && tokens.get(i + 1).is_some_and(|next| next == "o") {
+            merged.push("vo".to_owned());
+            i += 2;
+        } else if tokens[i] == "o" && tokens.get(i + 1).is_some_and(|next| next == "s") {
+            merged.push("os".to_owned());
+            i += 2;
+        } else if !tokens[i].is_empty()
+            && tokens[i].chars().all(|c| c.is_ascii_digit())
+            && tokens
+                .get(i + 1)
+                .is_some_and(|next| matches!(next.as_str(), "st" | "nd" | "rd" | "th"))
+        {
+            merged.push(format!("{}{}", tokens[i], tokens[i + 1]));
+            i += 2;
+        } else {
+            merged.push(std::mem::take(&mut tokens[i]));
+            i += 1;
+        }
+    }
+    merged
+}
+
+/// Styles that represent signs, typesetting, songs, karaoke, titles, credits or notes rather
+/// than dialogue.
+pub fn is_excluded_style_name(name: &str) -> bool {
+    style_tokens(name).iter().any(|t| {
+        matches!(
+            t.as_str(),
+            "sign"
+                | "signs"
+                | "placa"
+                | "placas"
+                | "ts"
+                | "typeset"
+                | "typesetting"
+                | "note"
+                | "notes"
+                | "nota"
+                | "notas"
+                | "tl"
+                | "tlnote"
+                | "tlnotes"
+                | "translator"
+                | "caption"
+                | "captions"
+                | "label"
+                | "labels"
+                | "screen"
+                | "tela"
+                | "letter"
+                | "carta"
+                | "book"
+                | "livro"
+                | "paper"
+                | "papel"
+                | "map"
+                | "mapa"
+                | "banner"
+                | "board"
+                | "poster"
+                | "cartaz"
+                | "chalkboard"
+                | "quadro"
+                | "hud"
+                | "chat"
+                | "sms"
+                | "texting"
+                | "newspaper"
+                | "jornal"
+                | "diary"
+                | "diario"
+                | "diário"
+                | "document"
+                | "documento"
+                | "computer"
+                | "monitor"
+                | "website"
+                | "email"
+                | "mail"
+                | "menu"
+                | "calendar"
+                | "calendario"
+                | "calendário"
+                | "clock"
+                | "relogio"
+                | "relógio"
+                | "op"
+                | "ed"
+                | "opening"
+                | "ending"
+                | "abertura"
+                | "encerramento"
+                | "song"
+                | "songs"
+                | "insert"
+                | "insertsong"
+                | "lyric"
+                | "lyrics"
+                | "letra"
+                | "letras"
+                | "music"
+                | "musica"
+                | "música"
+                | "karaoke"
+                | "kara"
+                | "kfx"
+                | "romaji"
+                | "kanji"
+                | "furigana"
+                | "choir"
+                | "chorus"
+                | "sing"
+                | "singing"
+                | "ost"
+                | "theme"
+                | "tema"
+                | "bgm"
+                | "vocal"
+                | "vocals"
+                | "title"
+                | "titles"
+                | "titulo"
+                | "título"
+                | "eptitle"
+                | "episode"
+                | "episodio"
+                | "episódio"
+                | "preview"
+                | "previa"
+                | "prévia"
+                | "next"
+                | "proximo"
+                | "próximo"
+                | "credit"
+                | "credits"
+                | "credito"
+                | "crédito"
+                | "creditos"
+                | "créditos"
+                | "staff"
+                | "cast"
+                | "eyecatch"
+                | "logo"
+                | "chapter"
+                | "capitulo"
+                | "capítulo"
+                | "watermark"
+                | "fansub"
+                | "sponsor"
+                | "patrocinio"
+                | "patrocínio"
+                | "disclaimer"
+                | "aviso"
+                | "warning"
+                | "act"
+                | "arc"
+                | "arco"
+                | "date"
+                | "data"
+                | "location"
+                | "local"
+                | "place"
+                | "lugar"
+                | "intro"
+                | "outro"
+                | "recap"
+                | "resumo"
+                | "teaser"
+                | "trailer"
+                | "cm"
+                | "commercial"
+                | "bumper"
+                | "card"
+                | "intermission"
+                | "heading"
+                | "header"
+                | "footer"
+                | "footnote"
+                | "footnotes"
+                | "sfx"
+                | "fx"
+                | "telop"
+                | "eyecatcher"
+                | "intertitle"
+                | "ruby"
+                | "rubi"
+                | "onomatopoeia"
+                | "chyron"
+        )
+    })
+}
+
+fn is_dialogue_base_token(token: &str) -> bool {
+    matches!(
+        token,
+        "default"
+            | "main"
+            | "dialogue"
+            | "dialog"
+            | "dialogo"
+            | "diálogo"
+            | "talk"
+            | "normal"
+            | "standard"
+            | "base"
+            | "sub"
+            | "subs"
+            | "subtitle"
+            | "subtitles"
+            | "legenda"
+            | "legendas"
+            | "padrão"
+            | "padrao"
+            | "fala"
+            | "falas"
+            | "principal"
+            | "speech"
+            | "line"
+            | "lines"
+            | "regular"
+            | "primary"
+            | "primario"
+            | "primário"
+            | "cr"
+            | "crunchyroll"
+            | "crunchy"
+    )
+}
+
+fn is_dialogue_modifier_token(token: &str) -> bool {
+    matches!(
+        token,
+        "italic"
+            | "italics"
+            | "italico"
+            | "itálico"
+            | "italicos"
+            | "itálicos"
+            | "ital"
+            | "ita"
+            | "cursiva"
+            | "kursiv"
+            | "italique"
+            | "bold"
+            | "negrito"
+            | "emphasis"
+            | "emph"
+            | "top"
+            | "ontop"
+            | "topo"
+            | "upper"
+            | "high"
+            | "cima"
+            | "bottom"
+            | "bot"
+            | "low"
+            | "lower"
+            | "down"
+            | "baixo"
+            | "embaixo"
+            | "overlap"
+            | "over"
+            | "sobreposicao"
+            | "sobreposição"
+            | "alt"
+            | "alternate"
+            | "alternative"
+            | "secondary"
+            | "secundaria"
+            | "secundária"
+            | "second"
+            | "1st"
+            | "2nd"
+            | "3rd"
+            | "other"
+            | "extra"
+            | "flashback"
+            | "flashbacks"
+            | "fb"
+            | "memory"
+            | "memoria"
+            | "memória"
+            | "past"
+            | "passado"
+            | "recall"
+            | "dream"
+            | "sonho"
+            | "thought"
+            | "thoughts"
+            | "pensamento"
+            | "pensamentos"
+            | "thinking"
+            | "internal"
+            | "interno"
+            | "interna"
+            | "inner"
+            | "mind"
+            | "mente"
+            | "mono"
+            | "monologue"
+            | "monologo"
+            | "monólogo"
+            | "narrator"
+            | "narration"
+            | "narrador"
+            | "narracao"
+            | "narração"
+            | "voiceover"
+            | "voice"
+            | "vo"
+            | "whisper"
+            | "whispering"
+            | "sussurro"
+            | "quiet"
+            | "soft"
+            | "murmur"
+            | "offscreen"
+            | "bg"
+            | "background"
+            | "crowd"
+            | "chatter"
+            | "distant"
+            | "echo"
+            | "eco"
+            | "phone"
+            | "telefone"
+            | "radio"
+            | "rádio"
+            | "comms"
+            | "comm"
+            | "intercom"
+            | "speaker"
+            | "broadcast"
+            | "narr"
+            | "telepathy"
+            | "telepatia"
+            | "shout"
+            | "scream"
+            | "yell"
+            | "grito"
+    )
+}
+
+fn is_italic_modifier_token(token: &str) -> bool {
+    matches!(
+        token,
+        "italic"
+            | "italics"
+            | "italico"
+            | "itálico"
+            | "italicos"
+            | "itálicos"
+            | "ital"
+            | "ita"
+            | "cursiva"
+            | "kursiv"
+            | "italique"
+            | "it"
+    )
+}
+
+/// Modifier tokens only recognized when suffixed onto the base dialogue style name (e.g.
+/// `"Default_Small"`, `"Main_Left"`, `"Default_OS"`, `"Default_It"`), never standalone where they
+/// could name a sign.
+fn is_prefix_only_modifier_token(token: &str) -> bool {
+    matches!(
+        token,
+        "small"
+            | "left"
+            | "right"
+            | "center"
+            | "centre"
+            | "os"
+            | "it"
+            | "mid"
+            | "middle"
+            | "large"
+            | "big"
+    )
+}
+
+/// Short connector/suffix tokens only meaningful alongside a base or modifier token (e.g.
+/// `"On Top"`, `"Em cima"`, `"DefaultI"`, `"Main_M"`).
+fn is_dialogue_aux_token(token: &str) -> bool {
+    matches!(token, "on" | "em" | "off" | "up" | "i" | "m" | "b")
+        || (!token.is_empty() && token.chars().all(|c| c.is_ascii_digit()))
+}
+
+fn is_pure_dialogue_base_name(name: &str) -> bool {
+    let tokens = style_tokens(name);
+    !tokens.is_empty()
+        && !is_excluded_style_name(name)
+        && tokens.iter().any(|t| is_dialogue_base_token(t))
+        && tokens
+            .iter()
+            .all(|t| is_dialogue_base_token(t) || t.chars().all(|c| c.is_ascii_digit()))
+}
+
+fn is_standalone_dialogue_variant_name(name: &str) -> bool {
+    let tokens = style_tokens(name);
+    !tokens.is_empty()
+        && !is_excluded_style_name(name)
+        && tokens.iter().any(|t| is_dialogue_modifier_token(t))
+        && tokens.iter().all(|t| {
+            is_dialogue_modifier_token(t) || is_dialogue_base_token(t) || is_dialogue_aux_token(t)
+        })
+}
+
+fn is_prefix_dialogue_variant(candidate: &str, base: &str) -> bool {
+    let s_tokens = style_tokens(candidate);
+    let b_tokens = style_tokens(base);
+    if b_tokens.is_empty() || s_tokens.len() <= b_tokens.len() || !s_tokens.starts_with(&b_tokens) {
+        return false;
+    }
+    let tail = &s_tokens[b_tokens.len()..];
+    tail.iter().all(|t| {
+        is_dialogue_modifier_token(t)
+            || is_prefix_only_modifier_token(t)
+            || is_dialogue_aux_token(t)
+    })
+}
+
+fn is_bottom_alignment(format: rpv_ass::ScriptFormat, alignment: i32) -> bool {
+    match format {
+        rpv_ass::ScriptFormat::Ass => matches!(alignment, 1..=3),
+        rpv_ass::ScriptFormat::Ssa => matches!(alignment, 1..=3 | 8),
+    }
+}
+
+fn is_dialogue_alignment(format: rpv_ass::ScriptFormat, alignment: i32) -> bool {
+    match format {
+        rpv_ass::ScriptFormat::Ass => matches!(alignment, 1..=3 | 7..=9),
+        rpv_ass::ScriptFormat::Ssa => matches!(alignment, 1..=3 | 5..=8),
+    }
+}
+
+fn is_non_dialogue_style(script: &rpv_ass::Script, name: &str) -> bool {
+    if is_excluded_style_name(name) {
+        return true;
+    }
+    let clean = clean_style_name(name);
+    script
+        .styles
+        .iter()
+        .rev()
+        .find(|s| clean_style_name(&s.name).eq_ignore_ascii_case(clean))
+        .is_some_and(|s| s.angle.abs() > 1.0 || !is_dialogue_alignment(script.format, s.alignment))
+}
+
+fn dialogue_typography_compatible(
+    candidate: &rpv_ass::Style,
+    base: &rpv_ass::Style,
+    format: rpv_ass::ScriptFormat,
+) -> bool {
+    if candidate.angle.abs() > 1.0 || !is_dialogue_alignment(format, candidate.alignment) {
+        return false;
+    }
+    base.font_size <= 0.0
+        || (candidate.font_size >= base.font_size * 0.65
+            && candidate.font_size <= base.font_size * 1.45)
+}
+
+/// Visual clone of `base` (same font, size, colours, border style and unrotated dialogue
+/// alignment, differing only in emphasis/placement/margins). Catches localized or custom-named
+/// dialogue variants (e.g. `Cursiva`, `回想`, `Pensando`) without touching coloured signs.
+fn is_visual_dialogue_sibling(
+    candidate: &rpv_ass::Style,
+    base: &rpv_ass::Style,
+    format: rpv_ass::ScriptFormat,
+) -> bool {
+    let c_font = candidate.font_name.trim_start_matches('@');
+    let b_font = base.font_name.trim_start_matches('@');
+    c_font.eq_ignore_ascii_case(b_font)
+        && candidate.primary_color == base.primary_color
+        && candidate.outline_color == base.outline_color
+        && candidate.border_style == base.border_style
+        && candidate.angle.abs() <= 1.0
+        && (candidate.font_size - base.font_size).abs() <= (base.font_size * 0.15).max(1.0)
+        && (candidate.outline - base.outline).abs() <= (base.outline * 0.5).max(1.5)
+        && (candidate.scale_x - base.scale_x).abs() <= 0.15
+        && (candidate.scale_y - base.scale_y).abs() <= 0.15
+        && is_dialogue_alignment(format, candidate.alignment)
+}
+
+fn header_main_style_in(script: &rpv_ass::Script) -> Option<String> {
+    let play_res_y = f64::from(script.info.play_res().1);
+    let is_dummy_default =
+        |s: &rpv_ass::Style| play_res_y >= 720.0 && s.font_size > 0.0 && s.font_size <= 24.0;
+    let default = script
+        .styles
+        .iter()
+        .rev()
+        .find(|s| clean_style_name(&s.name).eq_ignore_ascii_case("Default"));
+    if let Some(s) = default.filter(|s| !is_dummy_default(s)) {
+        return Some(clean_style_name(&s.name).to_owned());
+    }
+    if let Some(s) = script.styles.iter().find(|s| {
+        !s.italic
+            && is_pure_dialogue_base_name(&s.name)
+            && !is_dummy_default(s)
+            && (play_res_y < 720.0 || s.font_size >= play_res_y * 0.035)
+    }) {
+        return Some(clean_style_name(&s.name).to_owned());
+    }
+    // Prefer a real dialogue-sized custom/anime-named upright bottom style (e.g. `Kusuriya`,
+    // `Bokurano`) over Aegisub's 20 px placeholder `Default`.
+    if let Some(s) = script.styles.iter().find(|s| {
+        !is_excluded_style_name(&s.name)
+            && !is_standalone_dialogue_variant_name(&s.name)
+            && !s.italic
+            && !is_dummy_default(s)
+            && s.angle.abs() <= 1.0
+            && is_bottom_alignment(script.format, s.alignment)
+            && (play_res_y < 720.0 || s.font_size >= play_res_y * 0.035)
+    }) {
+        return Some(clean_style_name(&s.name).to_owned());
+    }
+    if let Some(s) = default {
+        return Some(clean_style_name(&s.name).to_owned());
+    }
+    if let Some(s) = script
+        .styles
+        .iter()
+        .find(|s| !s.italic && is_pure_dialogue_base_name(&s.name))
+    {
+        return Some(clean_style_name(&s.name).to_owned());
+    }
+    if let Some(s) = script
+        .styles
+        .iter()
+        .find(|s| is_pure_dialogue_base_name(&s.name))
+    {
+        return Some(clean_style_name(&s.name).to_owned());
+    }
+    if let Some(s) = script.styles.iter().find(|s| {
+        !is_excluded_style_name(&s.name)
+            && !s.italic
+            && s.angle.abs() <= 1.0
+            && is_bottom_alignment(script.format, s.alignment)
+    }) {
+        return Some(clean_style_name(&s.name).to_owned());
+    }
+    script
+        .styles
+        .iter()
+        .find(|s| {
+            !is_excluded_style_name(&s.name) && is_bottom_alignment(script.format, s.alignment)
+        })
+        .map(|s| clean_style_name(&s.name).to_owned())
+}
+
+/// Picks the script's primary dialogue style directly from `[V4+ Styles]` when no dialogue cues
+/// have been observed yet (for example when pausing in a gap and turning styled-override on).
+pub fn header_main_style(header: &str) -> Option<String> {
+    let script = rpv_ass::parse_script(header);
+    header_main_style_in(&script)
+}
+
+/// Resolves the base dialogue style and every style in `script` that belongs to the dialogue
+/// family of `main` (for example `Default` together with `italics`, `Default_Top`, `Flashback`,
+/// `Overlap`, and visual clones), while leaving signs, songs, titles, and notes untouched.
+///
+/// If `main` itself is a dialogue variant (for example `italics` or `Main_Italic` when playback
+/// paused directly on a thought line before any `Default` cue was seen), promotes its non-italic
+/// base style so relative emphasis (italic/bold) stays faithful across the whole family.
+pub fn dialogue_family(script: &rpv_ass::Script, main: &str) -> (String, Vec<String>) {
+    let want = clean_style_name(main);
+    let Some(anchor) = script
+        .styles
+        .iter()
+        .rev()
+        .find(|s| clean_style_name(&s.name).eq_ignore_ascii_case(want))
+    else {
+        return (want.to_owned(), vec![want.to_owned()]);
+    };
+    let anchor_name = clean_style_name(&anchor.name);
+
+    // Promote from a variant (e.g. `italics`, `Default_Italic`, `Main_Top`, `Default_Small`) to
+    // its non-italic base.
+    let anchor_tokens = style_tokens(anchor_name);
+    let mut prefix_tokens = anchor_tokens.clone();
+    while prefix_tokens.last().is_some_and(|t| {
+        is_dialogue_modifier_token(t)
+            || is_prefix_only_modifier_token(t)
+            || is_dialogue_aux_token(t)
+    }) {
+        prefix_tokens.pop();
+    }
+    let has_variant_suffix = !prefix_tokens.is_empty() && prefix_tokens.len() < anchor_tokens.len();
+    let base = if !is_excluded_style_name(anchor_name)
+        && (is_standalone_dialogue_variant_name(anchor_name) || has_variant_suffix || anchor.italic)
+    {
+        let by_prefix = (!prefix_tokens.is_empty()).then(|| {
+            script.styles.iter().rev().find(|s| {
+                !is_excluded_style_name(&s.name)
+                    && style_tokens(&s.name) == prefix_tokens
+                    && dialogue_typography_compatible(s, anchor, script.format)
+            })
+        });
+        let by_visual_base = || {
+            script.styles.iter().rev().find(|s| {
+                !s.italic
+                    && is_pure_dialogue_base_name(&s.name)
+                    && is_visual_dialogue_sibling(s, anchor, script.format)
+            })
+        };
+        let by_default = || {
+            script.styles.iter().rev().find(|s| {
+                !s.italic
+                    && clean_style_name(&s.name).eq_ignore_ascii_case("Default")
+                    && dialogue_typography_compatible(s, anchor, script.format)
+            })
+        };
+        let by_base_name = || {
+            script.styles.iter().find(|s| {
+                !s.italic
+                    && is_pure_dialogue_base_name(&s.name)
+                    && dialogue_typography_compatible(s, anchor, script.format)
+            })
+        };
+        let by_visual_upright_sibling = || {
+            script.styles.iter().rev().find(|s| {
+                !s.italic
+                    && !is_excluded_style_name(&s.name)
+                    && !is_standalone_dialogue_variant_name(&s.name)
+                    && is_visual_dialogue_sibling(s, anchor, script.format)
+            })
+        };
+        by_prefix
+            .flatten()
+            .or_else(by_visual_base)
+            .or_else(by_default)
+            .or_else(by_base_name)
+            .or_else(by_visual_upright_sibling)
+            .unwrap_or(anchor)
+    } else {
+        anchor
+    };
+    let base_name = clean_style_name(&base.name).to_owned();
+    let mut family = vec![base_name.clone()];
+    if !family
+        .iter()
+        .any(|existing| existing.eq_ignore_ascii_case(anchor_name))
+    {
+        family.push(anchor_name.to_owned());
+    }
+
+    // Only expand to sibling variants when the base itself is not an excluded sign/song style.
+    if !is_excluded_style_name(&base_name) {
+        for s in &script.styles {
+            let name = clean_style_name(&s.name);
+            if name.is_empty() || is_excluded_style_name(name) {
+                continue;
+            }
+            if family
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(name))
+            {
+                continue;
+            }
+            let named_variant = (is_prefix_dialogue_variant(name, &base_name)
+                || is_standalone_dialogue_variant_name(name)
+                || is_pure_dialogue_base_name(name))
+                && dialogue_typography_compatible(s, base, script.format);
+            if named_variant || is_visual_dialogue_sibling(s, base, script.format) {
+                family.push(name.to_owned());
+            }
+        }
+    }
+    (base_name, family)
+}
+
+/// Puts `forced` on the dialogue style family of `script`, before the renderer is built.
+/// Variant dialogue styles (such as `italics` for internal thoughts or `Default_Top` for
+/// overlapping lines) receive the user's look while preserving their relative italic/bold
+/// emphasis, alignment and margins.
 pub fn force(script: &mut rpv_ass::Script, forced: &Forced) {
     let play_res_y = f64::from(script.info.play_res().1);
-    for style in script
+    let (base_name, family) = dialogue_family(script, &forced.style);
+    let (base_bold, raw_base_italic) = script
         .styles
-        .iter_mut()
-        .filter(|s| s.name.eq_ignore_ascii_case(&forced.style))
-    {
+        .iter()
+        .rev()
+        .find(|s| clean_style_name(&s.name).eq_ignore_ascii_case(&base_name))
+        .map_or((false, false), |s| (s.bold, s.italic));
+    // When a script defines only an explicit italic variant (e.g. `Style: italics` without an
+    // upright `Default`), keep its italic emphasis instead of treating it as the upright baseline.
+    let base_italic = raw_base_italic
+        && !style_tokens(&base_name)
+            .iter()
+            .any(|t| is_italic_modifier_token(t));
+    for style in &mut script.styles {
+        let name = clean_style_name(&style.name);
+        if !family.iter().any(|f| f.eq_ignore_ascii_case(name)) {
+            continue;
+        }
+        let keep_italic = style.italic && !base_italic;
+        let keep_bold = style.bold && !base_bold;
         apply(style, &forced.look, play_res_y);
+        if keep_italic {
+            style.italic = true;
+        }
+        if keep_bold {
+            style.bold = true;
+        }
     }
 }
 
@@ -679,11 +1429,15 @@ pub fn force(script: &mut rpv_ass::Script, forced: &Forced) {
 /// colours, outline and shadow. Placement, movement, clips, fades, drawings, and
 /// inline bold/italic emphasis (`\b`, `\i`) stay.
 pub fn strip(event: &mut rpv_ass::Event) {
+    strip_in_family(event, &[]);
+}
+
+fn strip_in_family(event: &mut rpv_ass::Event, family: &[String]) {
     use rpv_ass::{Span, Tag};
-    fn keep(tags: &mut Vec<Tag>) {
+    fn keep(tags: &mut Vec<Tag>, family: &[String]) {
         tags.retain_mut(|t| match t {
             Tag::Transform(t) => {
-                keep(&mut t.tags);
+                keep(&mut t.tags, family);
                 !t.tags.is_empty()
             }
             Tag::FontName(_)
@@ -694,14 +1448,17 @@ pub fn strip(event: &mut rpv_ass::Event) {
             | Tag::Color { .. }
             | Tag::Alpha { .. }
             | Tag::Border { .. }
-            | Tag::Shadow { .. }
-            | Tag::Reset(Some(_)) => false,
+            | Tag::Shadow { .. } => false,
+            Tag::Reset(Some(name)) => {
+                let target = clean_style_name(name);
+                family.iter().any(|f| f.eq_ignore_ascii_case(target))
+            }
             _ => true,
         });
     }
     for span in &mut event.spans {
         if let Span::Tags(tags) = span {
-            keep(tags);
+            keep(tags, family);
         }
     }
     event
@@ -725,7 +1482,7 @@ fn count(counts: &mut Vec<(String, usize)>, event: &rpv_ass::Event) {
     if is_sign(event) {
         return;
     }
-    let name = event.style.trim_start_matches('*');
+    let name = clean_style_name(&event.style);
     match counts
         .iter_mut()
         .find(|(n, _)| n.eq_ignore_ascii_case(name))
@@ -735,11 +1492,14 @@ fn count(counts: &mut Vec<(String, usize)>, event: &rpv_ass::Event) {
     }
 }
 
-/// The most used style; "Default" wins a tie, then the first name in alphabetical order.
-fn most_used(counts: &[(String, usize)]) -> Option<String> {
-    counts
-        .iter()
-        .max_by(|(a, n), (b, m)| {
+/// The most used style; prefers non-excluded dialogue styles over excluded sign/song styles,
+/// with "Default" winning a tie, then the first name in alphabetical order.
+fn most_used_with(
+    counts: &[(String, usize)],
+    non_dialogue: &std::collections::HashSet<String>,
+) -> Option<String> {
+    let pick = |iter: Box<dyn Iterator<Item = &(String, usize)> + '_>| {
+        iter.max_by(|(a, n), (b, m)| {
             n.cmp(m)
                 .then_with(|| {
                     a.eq_ignore_ascii_case("Default")
@@ -748,6 +1508,15 @@ fn most_used(counts: &[(String, usize)]) -> Option<String> {
                 .then_with(|| b.to_lowercase().cmp(&a.to_lowercase()))
         })
         .map(|(name, _)| name.clone())
+    };
+    pick(Box::new(counts.iter().filter(|(name, _)| {
+        !is_excluded_style_name(name) && !non_dialogue.contains(&name.to_ascii_lowercase())
+    })))
+    .or_else(|| pick(Box::new(counts.iter())))
+}
+
+fn most_used(counts: &[(String, usize)]) -> Option<String> {
+    most_used_with(counts, &std::collections::HashSet::new())
 }
 
 /// The dialogue style of the loaded cues: the one most events use without being placed by
@@ -766,6 +1535,7 @@ pub fn main_style(cues: &[crate::subtitle::Cue]) -> Option<String> {
 pub struct MainStyle {
     track: Option<u32>,
     header: u64,
+    non_dialogue: std::collections::HashSet<String>,
     seen: std::collections::HashSet<(i64, u32)>,
     counts: Vec<(String, usize)>,
 }
@@ -783,11 +1553,25 @@ impl MainStyle {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         header.hash(&mut hasher);
-        let header = hasher.finish();
-        if track != self.track || header != self.header {
+        let header_hash = hasher.finish();
+        if track != self.track || header_hash != self.header {
+            let mut non_dialogue = std::collections::HashSet::new();
+            if !header.is_empty() {
+                let script = rpv_ass::parse_script(header);
+                for s in &script.styles {
+                    let clean = clean_style_name(&s.name);
+                    if !clean.is_empty()
+                        && (s.angle.abs() > 1.0
+                            || !is_dialogue_alignment(script.format, s.alignment))
+                    {
+                        non_dialogue.insert(clean.to_ascii_lowercase());
+                    }
+                }
+            }
             *self = Self {
                 track,
-                header,
+                header: header_hash,
+                non_dialogue,
                 ..Self::default()
             };
         }
@@ -796,29 +1580,33 @@ impl MainStyle {
                 count(&mut self.counts, &cue.event);
             }
         }
-        most_used(&self.counts)
+        most_used_with(&self.counts, &self.non_dialogue)
     }
 }
 
-/// `cues` with the look tags stripped from the events of `style`. An event `previous`
-/// already holds stripped keeps that copy, so the renderer and the shown picture see no change.
-pub fn forced_cues(
+/// `cues` with the look tags stripped from non-sign dialogue events matching any style in `styles`.
+/// An event `previous` already holds stripped keeps that copy, so the renderer and the shown
+/// picture see no change.
+fn forced_cues_for(
     cues: &[crate::subtitle::Cue],
-    style: &str,
+    styles: &[String],
     previous: &[crate::subtitle::Cue],
 ) -> Vec<crate::subtitle::Cue> {
     cues.iter()
         .map(|cue| {
             let Some(ass) = cue.ass.as_ref().filter(|a| {
-                a.event
-                    .style
-                    .trim_start_matches('*')
-                    .eq_ignore_ascii_case(style)
+                !is_sign(&a.event)
+                    && styles
+                        .iter()
+                        .any(|s| clean_style_name(&a.event.style).eq_ignore_ascii_case(s))
             }) else {
                 return cue.clone();
             };
             let mut stripped = cue.clone();
-            strip(&mut std::sync::Arc::make_mut(stripped.ass.as_mut().unwrap()).event);
+            strip_in_family(
+                &mut std::sync::Arc::make_mut(stripped.ass.as_mut().unwrap()).event,
+                styles,
+            );
             let event = &stripped.ass.as_ref().unwrap().event;
             // A previous scene that was not forced holds the event with its tags: never reuse it.
             previous
@@ -835,6 +1623,50 @@ pub fn forced_cues(
         .collect()
 }
 
+/// `cues` with the look tags stripped from the events of `style`. An event `previous`
+/// already holds stripped keeps that copy, so the renderer and the shown picture see no change.
+pub fn forced_cues(
+    cues: &[crate::subtitle::Cue],
+    style: &str,
+    previous: &[crate::subtitle::Cue],
+) -> Vec<crate::subtitle::Cue> {
+    forced_cues_for(cues, &[clean_style_name(style).to_owned()], previous)
+}
+
+/// `cues` with the look tags stripped from non-sign events in the dialogue style family of `main`
+/// within the ASS script `header`.
+pub fn forced_cues_in(
+    header: &str,
+    cues: &[crate::subtitle::Cue],
+    main: &str,
+    previous: &[crate::subtitle::Cue],
+) -> Vec<crate::subtitle::Cue> {
+    let script = rpv_ass::parse_script(header);
+    let (_, family) = dialogue_family(&script, main);
+    forced_cues_for(cues, &family, previous)
+}
+
+/// Resolves the canonical base dialogue style (for `Forced.style`) and strips look tags across
+/// its entire dialogue family in a single parse of `header`. Returning the canonical base avoids
+/// spurious renderer rebuilds when cue counts cross between `Default` and variant styles such as
+/// `italics`.
+pub fn resolve_forced(
+    header: &str,
+    detected: Option<&str>,
+    cues: &[crate::subtitle::Cue],
+    previous: &[crate::subtitle::Cue],
+) -> (String, Vec<crate::subtitle::Cue>) {
+    let script = rpv_ass::parse_script(header);
+    let elected = detected
+        .filter(|s| !is_non_dialogue_style(&script, s))
+        .map(str::to_owned)
+        .or_else(|| header_main_style_in(&script))
+        .or_else(|| detected.map(str::to_owned))
+        .unwrap_or_else(|| "Default".into());
+    let (base, family) = dialogue_family(&script, &elected);
+    (base, forced_cues_for(cues, &family, previous))
+}
+
 /// The nearest of `steps` to `value`.
 fn nearest<T: Copy>(steps: &[(T, f64)], value: f64) -> T {
     steps
@@ -844,15 +1676,35 @@ fn nearest<T: Copy>(steps: &[(T, f64)], value: f64) -> T {
         .0
 }
 
-/// A new look called `name` copied from the main style of the episode's script (`header`,
-/// the ASS track's own) as its loaded cues use it.
+/// A new look called `name` copied from the base dialogue style of the episode's script (`header`,
+/// the ASS track's own) as its loaded cues use it, falling back to `[V4+ Styles]` when paused in
+/// a gap between lines.
 pub fn copy(header: &str, cues: &[crate::subtitle::Cue], name: &str) -> Option<SubStyle> {
+    copy_with_detected(header, None, cues, name)
+}
+
+/// Like [`copy`], also accepting a dialogue style already tracked across the track by
+/// [`MainStyle`] so pausing in a gap on a multi-track header still copies the active track's style.
+pub fn copy_with_detected(
+    header: &str,
+    tracked: Option<&str>,
+    cues: &[crate::subtitle::Cue],
+    name: &str,
+) -> Option<SubStyle> {
     let script = rpv_ass::parse_script(header);
-    let main = main_style(cues)?;
+    let detected = tracked.map(str::to_owned).or_else(|| main_style(cues));
+    let elected = detected
+        .as_deref()
+        .filter(|s| !is_non_dialogue_style(&script, s))
+        .map(str::to_owned)
+        .or_else(|| header_main_style_in(&script))
+        .or(detected)?;
+    let (base, _) = dialogue_family(&script, &elected);
     let style = script
         .styles
         .iter()
-        .find(|s| s.name.eq_ignore_ascii_case(&main))?;
+        .rev()
+        .find(|s| clean_style_name(&s.name).eq_ignore_ascii_case(&base))?;
     let unit = PLAY_RES_Y / f64::from(script.info.play_res().1);
     // The box is drawn in the outline colour.
     let backdrop = match (style.border_style, style.outline_color.alpha) {
@@ -1610,5 +2462,778 @@ mod tests {
             assert_eq!(glyphs.len(), 7, "{glyphs:?}");
             assert!(glyphs.iter().all(|g| g.italic), "{glyphs:?}");
         }
+    }
+
+    const CRUNCHY_SCRIPT: &str = "\
+[Script Info]
+ScriptType: v4.00+
+PlayResX: 1920
+PlayResY: 1080
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,62,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,3,1,2,100,100,50,1
+Style: italics,Arial,62,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,-1,0,0,100,100,0,0,1,3,1,2,100,100,50,1
+Style: Default_Top,Arial,62,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,3,1,8,100,100,45,1
+Style: On Top,Arial,62,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,3,1,8,100,100,45,1
+Style: italics_top,Arial,62,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,-1,0,0,100,100,0,0,1,3,1,8,100,100,45,1
+Style: Flashback,Arial,60,&H00E0E0E0,&H000000FF,&H00000000,&H80000000,-1,-1,0,0,100,100,0,0,1,3,1,2,100,100,50,1
+Style: Overlap,Arial,62,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,3,1,8,100,100,45,1
+Style: OffScreen,Arial,62,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,-1,0,0,100,100,0,0,1,3,1,2,100,100,50,1
+Style: Default (M),Arial,62,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,-1,0,0,100,100,0,0,1,3,1,2,100,100,50,1
+Style: 回想,Arial,62,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,-1,0,0,100,100,0,0,1,3,1,2,100,100,50,1
+Style: Sign,Impact,44,&H0000FFFF,&H000000FF,&H00201000,&H00000000,0,0,0,0,100,100,0,0,1,2,0,8,20,20,20,1
+Style: Sign_Top,Arial,62,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,3,1,8,20,20,20,1
+Style: OnScreen,Arial,62,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,3,1,8,20,20,20,1
+Style: OP_Italic,Georgia,54,&H00FFCCAA,&H000000FF,&H00000000,&H00000000,0,-1,0,0,100,100,0,0,1,2,0,8,20,20,20,1
+Style: EpTitle,Times New Roman,70,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,100,0,0,1,3,0,5,20,20,20,1
+Style: TLNote,Arial,38,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,0,8,20,20,20,1
+Style: TiltedLabel,Arial,62,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,15,1,3,1,2,20,20,20,1
+Style: ColoredCard,Arial,62,&H0000AAFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,3,1,2,20,20,20,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+";
+
+    fn ass_packet_cue(
+        read_order: u32,
+        start_ms: i64,
+        end_ms: i64,
+        style: &str,
+        actor: &str,
+        text: &str,
+    ) -> crate::subtitle::Cue {
+        let packet = rpv_core::Packet {
+            stream: 0,
+            pts: Some(start_ms),
+            dts: None,
+            duration: Some(end_ms - start_ms),
+            keyframe: true,
+            data: format!("{read_order},0,{style},{actor},0,0,0,,{text}").into_bytes(),
+        };
+        crate::subtitle::ass_packet(&packet, rpv_core::Rational { num: 1, den: 1000 }).unwrap()
+    }
+
+    #[test]
+    fn crunchyroll_thought_line_italics_with_actor_annotation_gets_forced_look_and_keeps_italic() {
+        let yellow = find(&[], SubSize::Medium, "yellow");
+        let black_box = find(&[], SubSize::Medium, "black-box");
+        let maomao = ass_packet_cue(
+            1,
+            236_770,
+            238_750,
+            "italics",
+            "Maomao (Ｍ) ",
+            "Não quero participar\\Nde jeito nenhum.",
+        );
+        let lahan = ass_packet_cue(
+            2,
+            239_460,
+            242_300,
+            "Default",
+            "Lahan",
+            "Fique tranquila.\\NAquilo é demais para mim também.",
+        );
+        // Verify parsing of the actor field `(Ｍ)` does not corrupt style or text.
+        assert_eq!(maomao.ass.as_ref().unwrap().event.style, "italics");
+        assert_eq!(maomao.text, "Não quero participar\nde jeito nenhum.");
+        assert_eq!(lahan.ass.as_ref().unwrap().event.style, "Default");
+
+        for look in [&yellow, &black_box] {
+            let mut script = rpv_ass::parse_script(CRUNCHY_SCRIPT);
+            force(
+                &mut script,
+                &Forced {
+                    style: "Default".into(),
+                    look: look.clone(),
+                },
+            );
+            let default_style = script.styles.iter().find(|s| s.name == "Default").unwrap();
+            let italics_style = script.styles.iter().find(|s| s.name == "italics").unwrap();
+            assert_eq!(default_style.font_name, look.family);
+            assert_eq!(italics_style.font_name, look.family);
+            assert_eq!(Rgb::of(default_style.primary_color), look.color);
+            assert_eq!(Rgb::of(italics_style.primary_color), look.color);
+            assert_eq!(default_style.bold, look.bold);
+            assert_eq!(italics_style.bold, look.bold);
+            assert!(!default_style.italic);
+            assert!(italics_style.italic, "thought line must stay italic");
+            assert_eq!(
+                italics_style.border_style, default_style.border_style,
+                "box/outline mode must match the forced look"
+            );
+
+            // Render both cues through LayoutEngine and Renderer to confirm glyphs & colours.
+            let cues = forced_cues_in(
+                CRUNCHY_SCRIPT,
+                &[maomao.clone(), lahan.clone()],
+                "Default",
+                &[],
+            );
+            script.events = cues
+                .iter()
+                .map(|c| c.ass.as_ref().unwrap().event.clone())
+                .collect();
+            let fonts = rpv_assrender::FontSelector::new(&[], &script.fonts);
+            let mut engine = rpv_assrender::LayoutEngine::new(&script, fonts.clone());
+            engine.set_frame_size(1920, 1080, 1920, 1080);
+
+            let thought_layout = engine.layout(237_500);
+            assert_eq!(thought_layout.events.len(), 1);
+            assert!(!thought_layout.events[0].glyphs.is_empty());
+            assert!(
+                thought_layout.events[0].glyphs.iter().all(|g| g.italic),
+                "Maomao (Ｍ) thought glyphs must all be italic"
+            );
+
+            let speech_layout = engine.layout(240_500);
+            assert_eq!(speech_layout.events.len(), 1);
+            assert!(!speech_layout.events[0].glyphs.is_empty());
+            assert!(
+                speech_layout.events[0].glyphs.iter().all(|g| !g.italic),
+                "Lahan dialogue glyphs must stay upright"
+            );
+
+            let mut renderer = rpv_assrender::Renderer::new(&script, fonts);
+            renderer.set_frame_size(1920, 1080, 1920, 1080);
+            let want_color = ((u32::from(look.color.0)) << 24)
+                | ((u32::from(look.color.1)) << 16)
+                | ((u32::from(look.color.2)) << 8);
+            let thought_frame = renderer.render(237_500);
+            assert!(
+                thought_frame.images.iter().any(|i| i.color == want_color),
+                "thought line did not render in forced colour {want_color:#010x}"
+            );
+            let speech_frame = renderer.render(240_500);
+            assert!(
+                speech_frame.images.iter().any(|i| i.color == want_color),
+                "default line did not render in forced colour {want_color:#010x}"
+            );
+        }
+    }
+
+    #[test]
+    fn pausing_directly_on_italics_or_gap_or_op_promotes_non_italic_base_for_force_and_copy() {
+        let maomao_only = [ass_packet_cue(
+            1,
+            236_770,
+            238_750,
+            "italics",
+            "Maomao (Ｍ) ",
+            "Não quero participar",
+        )];
+        let yellow = find(&[], SubSize::Medium, "yellow");
+        let mut script = rpv_ass::parse_script(CRUNCHY_SCRIPT);
+        // Anchored on `italics` because playback paused directly on a thought line.
+        force(
+            &mut script,
+            &Forced {
+                style: "italics".into(),
+                look: yellow.clone(),
+            },
+        );
+        let default_style = script.styles.iter().find(|s| s.name == "Default").unwrap();
+        let italics_style = script.styles.iter().find(|s| s.name == "italics").unwrap();
+        assert_eq!(Rgb::of(default_style.primary_color), yellow.color);
+        assert_eq!(Rgb::of(italics_style.primary_color), yellow.color);
+        assert!(
+            !default_style.italic,
+            "Default stays non-italic even when anchored on italics"
+        );
+        assert!(
+            italics_style.italic,
+            "italics stays italic when anchored on italics"
+        );
+
+        // Copy while paused on `italics` copies the upright `Default` base, not italic.
+        let copied_on_italics = copy(CRUNCHY_SCRIPT, &maomao_only, "Diários").unwrap();
+        assert!(!copied_on_italics.italic);
+        assert_eq!(copied_on_italics.family, "Arial");
+
+        // Copy while paused in a gap (0 cues loaded) falls back to `[V4+ Styles]`.
+        let copied_in_gap = copy(CRUNCHY_SCRIPT, &[], "Diários").unwrap();
+        assert!(!copied_in_gap.italic);
+        assert_eq!(copied_in_gap.family, "Arial");
+        assert_eq!(
+            header_main_style(CRUNCHY_SCRIPT).as_deref(),
+            Some("Default")
+        );
+
+        // Copy while paused during an OP song ignores `OP_Italic` and copies `Default`.
+        let op_only = [ass_packet_cue(10, 1000, 4000, "OP_Italic", "", "La la la")];
+        let copied_in_op = copy(CRUNCHY_SCRIPT, &op_only, "Diários").unwrap();
+        assert_eq!(copied_in_op.family, "Arial");
+        assert!(!copied_in_op.italic);
+    }
+
+    #[test]
+    fn dialogue_family_covers_all_dialogue_variants_and_leaves_signs_songs_and_notes_untouched() {
+        let mut script = rpv_ass::parse_script(CRUNCHY_SCRIPT);
+        let yellow = find(&[], SubSize::Medium, "yellow");
+        force(
+            &mut script,
+            &Forced {
+                style: "Default".into(),
+                look: yellow.clone(),
+            },
+        );
+        let by_name = |name: &str| script.styles.iter().find(|s| s.name == name).unwrap();
+
+        for forced_variant in [
+            "Default",
+            "italics",
+            "Default_Top",
+            "On Top",
+            "italics_top",
+            "Flashback",
+            "Overlap",
+            "OffScreen",
+            "Default (M)",
+            "回想",
+        ] {
+            let s = by_name(forced_variant);
+            assert_eq!(
+                s.font_name, yellow.family,
+                "dialogue variant {forced_variant:?} was not forced"
+            );
+            assert_eq!(
+                Rgb::of(s.primary_color),
+                yellow.color,
+                "dialogue variant {forced_variant:?} missed forced colour"
+            );
+        }
+        // Top variants keep top alignment (8); italic variants keep italic = true.
+        assert_eq!(by_name("Default_Top").alignment, 8);
+        assert_eq!(by_name("On Top").alignment, 8);
+        assert_eq!(by_name("italics_top").alignment, 8);
+        assert!(by_name("italics_top").italic);
+        assert!(by_name("Flashback").italic);
+        assert!(by_name("OffScreen").italic);
+        assert!(by_name("Default (M)").italic);
+        assert!(by_name("回想").italic);
+        assert!(!by_name("Default_Top").italic);
+        assert!(!by_name("Overlap").italic);
+
+        for untouched in [
+            "Sign",
+            "Sign_Top",
+            "OnScreen",
+            "OP_Italic",
+            "EpTitle",
+            "TLNote",
+            "TiltedLabel",
+            "ColoredCard",
+        ] {
+            let s = by_name(untouched);
+            assert_ne!(
+                Rgb::of(s.primary_color),
+                yellow.color,
+                "non-dialogue style {untouched:?} was wrongly forced"
+            );
+        }
+        assert_eq!(by_name("Sign").font_name, "Impact");
+        assert_eq!(by_name("OP_Italic").font_name, "Georgia");
+        assert_eq!(by_name("EpTitle").font_name, "Times New Roman");
+
+        // `forced_cues_in` strips look tags across dialogue variants, preserves `\ritalics`
+        // (in-family reset), strips `\rSign` (out-of-family reset), and never strips `\pos` signs
+        // even if placed on `Default` or `italics`.
+        let cues = [
+            ass_packet_cue(
+                1,
+                0,
+                2000,
+                "italics",
+                "Maomao (Ｍ) ",
+                "{\\c&H0000FF&\\fnComic\\i0}normal{\\i1} thought",
+            ),
+            ass_packet_cue(
+                2,
+                0,
+                2000,
+                "Default",
+                "Lahan",
+                "{\\ritalics}inner{\\r}{\\rSign}speech",
+            ),
+            ass_packet_cue(
+                3,
+                0,
+                2000,
+                "Default",
+                "",
+                "{\\pos(400,200)\\c&H0000FF&\\fnImpact}Wall Sign",
+            ),
+            ass_packet_cue(
+                4,
+                0,
+                2000,
+                "*italics",
+                "Maomao (Ｍ) ",
+                "{\\fs99}leading star",
+            ),
+        ];
+        let out = forced_cues_in(CRUNCHY_SCRIPT, &cues, "Default", &[]);
+        let tags_of = |idx: usize| -> Vec<rpv_ass::Tag> {
+            out[idx]
+                .ass
+                .as_ref()
+                .unwrap()
+                .event
+                .spans
+                .iter()
+                .filter_map(|s| match s {
+                    rpv_ass::Span::Tags(t) => Some(t.iter().cloned()),
+                    _ => None,
+                })
+                .flatten()
+                .collect()
+        };
+        assert_eq!(
+            tags_of(0),
+            vec![
+                rpv_ass::Tag::Italic(Some(false)),
+                rpv_ass::Tag::Italic(Some(true))
+            ],
+            "italics cue must strip look overrides while keeping inline \\i0/\\i1"
+        );
+        assert_eq!(
+            tags_of(1),
+            vec![
+                rpv_ass::Tag::Reset(Some("italics".into())),
+                rpv_ass::Tag::Reset(None)
+            ],
+            "in-family \\ritalics stays while out-of-family \\rSign is stripped"
+        );
+        assert!(
+            std::sync::Arc::ptr_eq(out[2].ass.as_ref().unwrap(), cues[2].ass.as_ref().unwrap()),
+            "\\pos sign placed on Default must not be stripped"
+        );
+        assert!(
+            tags_of(3).is_empty(),
+            "leading-* style name `*italics` must still be stripped"
+        );
+    }
+
+    #[test]
+    fn forcing_preserves_relative_bold_and_handles_main_with_dummy_default() {
+        const SCRIPT_WITH_MAIN: &str = "\
+[Script Info]
+PlayResX: 1920
+PlayResY: 1080
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1
+Style: Main,Open Sans,64,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,3,1,2,100,100,50,1
+Style: Main_Italic,Open Sans,64,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,-1,0,0,100,100,0,0,1,3,1,2,100,100,50,1
+Style: Main_Bold,Open Sans,64,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,3,1,2,100,100,50,1
+[Events]
+";
+        let black_box = find(&[], SubSize::Medium, "black-box");
+        assert!(!black_box.bold);
+        let mut script = rpv_ass::parse_script(SCRIPT_WITH_MAIN);
+        // Anchored on `Main_Italic`: must promote to `Main` (not dummy 20px `Default`) and
+        // preserve relative italic on `Main_Italic` and relative bold on `Main_Bold`.
+        force(
+            &mut script,
+            &Forced {
+                style: "Main_Italic".into(),
+                look: black_box.clone(),
+            },
+        );
+        let by_name = |name: &str| script.styles.iter().find(|s| s.name == name).unwrap();
+        assert_eq!(by_name("Main").font_name, black_box.family);
+        assert!(!by_name("Main").bold && !by_name("Main").italic);
+        assert!(!by_name("Main_Italic").bold && by_name("Main_Italic").italic);
+        assert!(by_name("Main_Bold").bold && !by_name("Main_Bold").italic);
+        assert_eq!(
+            by_name("Default").font_name,
+            "Arial",
+            "dummy 20px Default untouched"
+        );
+        // Even in a gap with 0 cues, `header_main_style` must prefer real 64px `Main` over
+        // Aegisub's tiny 20px placeholder `Default`.
+        assert_eq!(header_main_style(SCRIPT_WITH_MAIN).as_deref(), Some("Main"));
+
+        // An opening song (`OP`, 25 un-karaoked lines) must not outvote 10 lines of `Main` and
+        // push detection back onto the dummy `Default`.
+        let mut tracker = MainStyle::default();
+        let mut op_and_main = Vec::new();
+        for i in 0..25u32 {
+            op_and_main.push(ass_packet_cue(
+                i,
+                i64::from(i) * 1000,
+                i64::from(i) * 1000 + 800,
+                "OP",
+                "",
+                "La la",
+            ));
+        }
+        for i in 25..35u32 {
+            op_and_main.push(ass_packet_cue(
+                i,
+                i64::from(i) * 1000,
+                i64::from(i) * 1000 + 800,
+                "Main",
+                "",
+                "Fala",
+            ));
+        }
+        assert_eq!(
+            tracker
+                .update(Some(2), SCRIPT_WITH_MAIN, &op_and_main)
+                .as_deref(),
+            Some("Main")
+        );
+    }
+
+    #[test]
+    fn fullwidth_ordinals_prefix_variants_os_signs_and_canonical_base_stability() {
+        const EDGE_SCRIPT: &str = "\
+[Script Info]
+PlayResX: 1920
+PlayResY: 1080
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,62,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,3,1,2,100,100,50,1
+Style: italics,Arial,62,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,-1,0,0,100,100,0,0,1,3,1,2,100,100,50,1
+Style: Default (Ｍ),Arial,60,&H00EEEEEE,&H000000FF,&H00000000,&H80000000,-1,-1,0,0,100,100,0,0,1,3,1,2,100,100,50,1
+Style: Default_2nd,Arial,60,&H00EEEEEE,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,3,1,8,100,100,45,1
+Style: Default_Small,Arial,48,&H00EEEEEE,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,2,1,2,100,100,50,1
+Style: Default_Left,Arial,60,&H00EEEEEE,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,3,1,1,100,100,50,1
+Style: OS,Impact,50,&H0000FFFF,&H000000FF,&H00201000,&H00000000,0,0,0,0,100,100,0,0,1,2,0,8,20,20,20,1
+Style: TV,Courier New,48,&H0000FF00,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,0,8,20,20,20,1
+Style: Background,Impact,60,&H000000FF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,0,5,20,20,20,1
+[Events]
+";
+        let yellow = find(&[], SubSize::Medium, "yellow");
+        let mut script = rpv_ass::parse_script(EDGE_SCRIPT);
+        force(
+            &mut script,
+            &Forced {
+                style: "Default".into(),
+                look: yellow.clone(),
+            },
+        );
+        let by_name = |name: &str| script.styles.iter().find(|s| s.name == name).unwrap();
+
+        for forced_variant in [
+            "Default",
+            "italics",
+            "Default (Ｍ)",
+            "Default_2nd",
+            "Default_Small",
+            "Default_Left",
+        ] {
+            let s = by_name(forced_variant);
+            assert_eq!(
+                Rgb::of(s.primary_color),
+                yellow.color,
+                "{forced_variant:?} must receive forced look"
+            );
+        }
+        assert!(by_name("Default (Ｍ)").italic);
+        assert_eq!(by_name("Default_Left").alignment, 1);
+
+        // On-Screen (`OS`), TV graphic (`TV`) and centered `Alignment=5` `Background` signs must
+        // stay untouched when their typography differs from dialogue.
+        for sign in ["OS", "TV", "Background"] {
+            let s = by_name(sign);
+            assert_ne!(
+                Rgb::of(s.primary_color),
+                yellow.color,
+                "sign style {sign:?} was wrongly forced"
+            );
+        }
+
+        // Canonical base from `resolve_forced` stays `"Default"` whether paused on `italics`,
+        // `Default (Ｍ)`, `Default_Small`, or `Default`, preventing renderer rebuilds mid-episode.
+        for detected in [
+            Some("italics"),
+            Some("Default (Ｍ)"),
+            Some("Default_Small"),
+            Some("Default"),
+            None,
+        ] {
+            let (base, _) = resolve_forced(EDGE_SCRIPT, detected, &[], &[]);
+            assert_eq!(
+                base, "Default",
+                "detected={detected:?} must resolve to canonical base"
+            );
+        }
+
+        // When `OS` genuinely clones `Default`'s dialogue typography (off-screen dialogue), visual
+        // sibling matching still includes it.
+        const OS_DIALOGUE_SCRIPT: &str = "\
+[Script Info]
+PlayResX: 1920
+PlayResY: 1080
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,62,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,3,1,2,100,100,50,1
+Style: OS,Arial,62,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,-1,0,0,100,100,0,0,1,3,1,2,100,100,50,1
+[Events]
+";
+        let mut os_script = rpv_ass::parse_script(OS_DIALOGUE_SCRIPT);
+        force(
+            &mut os_script,
+            &Forced {
+                style: "Default".into(),
+                look: yellow.clone(),
+            },
+        );
+        let os_style = os_script.styles.iter().find(|s| s.name == "OS").unwrap();
+        assert_eq!(Rgb::of(os_style.primary_color), yellow.color);
+        assert!(os_style.italic);
+    }
+
+    #[test]
+    fn ssa_top_dialogue_included_and_ssa_middle_sign_excluded() {
+        const SSA_SCRIPT: &str = "\
+[Script Info]
+ScriptType: v4.00
+PlayResX: 1920
+PlayResY: 1080
+[V4 Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, TertiaryColour, BackColour, Bold, Italic, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, AlphaLevel, Encoding
+Style: Default,Arial,62,16777215,255,0,0,-1,0,1,3,1,2,100,100,50,0,1
+Style: italics_top,Arial,62,16777215,255,0,0,-1,-1,1,3,1,6,100,100,45,0,1
+Style: MiddleCard,Arial,62,16777215,255,0,0,-1,0,1,3,1,9,100,100,50,0,1
+[Events]
+";
+        let yellow = find(&[], SubSize::Medium, "yellow");
+        let mut script = rpv_ass::parse_script(SSA_SCRIPT);
+        force(
+            &mut script,
+            &Forced {
+                style: "Default".into(),
+                look: yellow.clone(),
+            },
+        );
+        let by_name = |name: &str| script.styles.iter().find(|s| s.name == name).unwrap();
+        assert_eq!(Rgb::of(by_name("Default").primary_color), yellow.color);
+        assert_eq!(
+            Rgb::of(by_name("italics_top").primary_color),
+            yellow.color,
+            "SSA Alignment=6 (top-center) dialogue must be forced"
+        );
+        assert!(by_name("italics_top").italic);
+        assert_ne!(
+            Rgb::of(by_name("MiddleCard").primary_color),
+            yellow.color,
+            "SSA Alignment=9 (middle-left) sign must stay untouched"
+        );
+    }
+
+    #[test]
+    fn anime_named_base_with_italics_and_dummy_default_preserves_italic_and_copies_upright() {
+        const ANIME_SCRIPT: &str = "\
+[Script Info]
+PlayResX: 1920
+PlayResY: 1080
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1
+Style: Kusuriya,Trebuchet MS,62,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,3,1,2,100,100,50,1
+Style: italics,Trebuchet MS,62,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,-1,0,0,100,100,0,0,1,3,1,2,100,100,50,1
+[Events]
+";
+        let yellow = find(&[], SubSize::Medium, "yellow");
+        // 1. Paused directly on `italics` before any `Kusuriya` cue was seen.
+        let mut script = rpv_ass::parse_script(ANIME_SCRIPT);
+        force(
+            &mut script,
+            &Forced {
+                style: "italics".into(),
+                look: yellow.clone(),
+            },
+        );
+        let by_name = |name: &str| script.styles.iter().find(|st| st.name == name).unwrap();
+        assert_eq!(Rgb::of(by_name("Kusuriya").primary_color), yellow.color);
+        assert!(!by_name("Kusuriya").italic);
+        assert_eq!(Rgb::of(by_name("italics").primary_color), yellow.color);
+        assert!(
+            by_name("italics").italic,
+            "italics must keep italic when paired with anime-named upright base"
+        );
+        assert_eq!(
+            by_name("Default").font_name,
+            "Arial",
+            "dummy 20px Default untouched"
+        );
+
+        let maomao_only = [ass_packet_cue(
+            1,
+            236_770,
+            238_750,
+            "italics",
+            "Maomao (Ｍ) ",
+            "Não quero participar.",
+        )];
+        let copied = copy(ANIME_SCRIPT, &maomao_only, "Diários").unwrap();
+        assert_eq!(copied.family, "Trebuchet MS");
+        assert!(!copied.italic, "copy must take upright Kusuriya base");
+
+        // 2. Paused in a gap (0 cues loaded) must pick real 62px Kusuriya, not dummy 20px Default.
+        assert_eq!(header_main_style(ANIME_SCRIPT).as_deref(), Some("Kusuriya"));
+
+        // 3. Script defining ONLY `Style: italics` (relying on libass fallback for Default).
+        const ITALICS_ONLY: &str = "\
+[Script Info]
+PlayResX: 1920
+PlayResY: 1080
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: italics,Trebuchet MS,62,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,-1,0,0,100,100,0,0,1,3,1,2,100,100,50,1
+[Events]
+";
+        let mut only = rpv_ass::parse_script(ITALICS_ONLY);
+        force(
+            &mut only,
+            &Forced {
+                style: "italics".into(),
+                look: yellow.clone(),
+            },
+        );
+        assert_eq!(Rgb::of(only.styles[0].primary_color), yellow.color);
+        assert!(
+            only.styles[0].italic,
+            "standalone italics-only style must keep italic"
+        );
+    }
+
+    #[test]
+    fn unplaced_sfx_rotated_and_middle_signs_cannot_hijack_dialogue_family() {
+        const SIGN_HEAVY: &str = "\
+[Script Info]
+PlayResX: 1920
+PlayResY: 1080
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,62,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,3,1,2,100,100,50,1
+Style: italics,Arial,62,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,-1,0,0,100,100,0,0,1,3,1,2,100,100,50,1
+Style: SFX,Impact,50,&H0000FFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,0,8,20,20,20,1
+Style: TiltedBanner,Georgia,48,&H00FF8800,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,12,1,2,0,8,20,20,20,1
+Style: CenterBox,Georgia,48,&H00FF8800,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,0,5,20,20,20,1
+[Events]
+";
+        let mut tracker = MainStyle::default();
+        let mut cues = Vec::new();
+        for i in 0..5u32 {
+            cues.push(ass_packet_cue(
+                i,
+                i64::from(i) * 500,
+                i64::from(i) * 500 + 400,
+                "SFX",
+                "",
+                "BOOM",
+            ));
+            cues.push(ass_packet_cue(
+                10 + i,
+                i64::from(i) * 500,
+                i64::from(i) * 500 + 400,
+                "TiltedBanner",
+                "",
+                "Plaquinha",
+            ));
+            cues.push(ass_packet_cue(
+                20 + i,
+                i64::from(i) * 500,
+                i64::from(i) * 500 + 400,
+                "CenterBox",
+                "",
+                "Cartão",
+            ));
+        }
+        cues.push(ass_packet_cue(
+            30,
+            3000,
+            5000,
+            "italics",
+            "Maomao (Ｍ) ",
+            "Não quero participar.",
+        ));
+        let detected = tracker.update(Some(2), SIGN_HEAVY, &cues);
+        let (base, _) = resolve_forced(SIGN_HEAVY, detected.as_deref(), &cues, &[]);
+        assert_eq!(
+            base, "Default",
+            "unplaced signs must not hijack base dialogue style (detected={detected:?})"
+        );
+        // Even if only rotated/middle signs were seen before pausing, resolve_forced falls back to Default.
+        let (base_from_tilt, _) = resolve_forced(SIGN_HEAVY, Some("TiltedBanner"), &[], &[]);
+        let (base_from_center, _) = resolve_forced(SIGN_HEAVY, Some("CenterBox"), &[], &[]);
+        assert_eq!(base_from_tilt, "Default");
+        assert_eq!(base_from_center, "Default");
+    }
+
+    #[test]
+    fn dotted_vo_os_numbered_dialogue_siblings_and_prefix_modifiers_are_forced() {
+        const VARIANTS: &str = "\
+[Script Info]
+PlayResX: 1920
+PlayResY: 1080
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Dialogue_1,Arial,62,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,3,1,2,100,100,50,1
+Style: Dialogue_2,Arial,60,&H00EEEEEE,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,3,1,8,100,100,45,1
+Style: Dialogue_1 (V.O.),Arial,60,&H00EEEEEE,&H000000FF,&H00000000,&H80000000,-1,-1,0,0,100,100,0,0,1,3,1,2,100,100,50,1
+Style: V.O. Italics,Arial,60,&H00EEEEEE,&H000000FF,&H00000000,&H80000000,-1,-1,0,0,100,100,0,0,1,3,1,2,100,100,50,1
+Style: Dialogue_1 (O.S.),Arial,60,&H00EEEEEE,&H000000FF,&H00000000,&H80000000,-1,-1,0,0,100,100,0,0,1,3,1,2,100,100,50,1
+Style: Dialogue_1_It,Arial,60,&H00EEEEEE,&H000000FF,&H00000000,&H80000000,-1,-1,0,0,100,100,0,0,1,3,1,2,100,100,50,1
+Style: Telepathy,Arial,60,&H00EEEEEE,&H000000FF,&H00000000,&H80000000,-1,-1,0,0,100,100,0,0,1,3,1,2,100,100,50,1
+Style: OS,Impact,50,&H0000FFFF,&H000000FF,&H00201000,&H00000000,0,0,0,0,100,100,0,0,1,2,0,8,20,20,20,1
+[Events]
+";
+        let yellow = find(&[], SubSize::Medium, "yellow");
+        let mut script = rpv_ass::parse_script(VARIANTS);
+        force(
+            &mut script,
+            &Forced {
+                style: "Dialogue_1".into(),
+                look: yellow.clone(),
+            },
+        );
+        let by_name = |name: &str| script.styles.iter().find(|s| s.name == name).unwrap();
+        for variant in [
+            "Dialogue_1",
+            "Dialogue_2",
+            "Dialogue_1 (V.O.)",
+            "V.O. Italics",
+            "Dialogue_1 (O.S.)",
+            "Dialogue_1_It",
+            "Telepathy",
+        ] {
+            assert_eq!(
+                Rgb::of(by_name(variant).primary_color),
+                yellow.color,
+                "{variant:?} must receive forced look"
+            );
+        }
+        assert!(by_name("Dialogue_1 (V.O.)").italic);
+        assert!(by_name("V.O. Italics").italic);
+        assert!(by_name("Dialogue_1 (O.S.)").italic);
+        assert!(by_name("Dialogue_1_It").italic);
+        assert!(by_name("Telepathy").italic);
+        assert_ne!(
+            Rgb::of(by_name("OS").primary_color),
+            yellow.color,
+            "standalone sign-styled OS must remain untouched"
+        );
+    }
+
+    #[test]
+    fn copy_with_detected_uses_tracked_style_in_gap_on_multi_track_header() {
+        const MULTI_HEAD: &str = "[Script Info]\nPlayResX: 1280\nPlayResY: 720\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Bokurano,Continuum Bold,53,&H00DED0C8,&H000019FF,&H003E221B,&H00000000,0,0,0,0,100,100,0.5,0,1,3.5,0,2,60,60,33,0\nStyle: Padrão CR,Trebuchet MS,45,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,100,0,0,1,1,1,2,40,40,15,1\n[Events]\n";
+        let mut tracker = MainStyle::default();
+        let seen = [
+            ass_packet_cue(1, 1000, 3000, "Bokurano", "", "When did you decide?"),
+            ass_packet_cue(2, 4000, 6000, "Bokurano", "", "Late last night."),
+        ];
+        let tracked = tracker.update(Some(2), MULTI_HEAD, &seen);
+        // Paused later in a gap (0 cues active): copy_with_detected must still copy `Bokurano`,
+        // not fall back to `Padrão CR`.
+        let copied = copy_with_detected(MULTI_HEAD, tracked.as_deref(), &[], "Bokurano").unwrap();
+        assert_eq!(copied.family, "Continuum Bold");
+        assert!(!copied.bold);
     }
 }

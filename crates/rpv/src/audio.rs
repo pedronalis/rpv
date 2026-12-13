@@ -23,6 +23,8 @@ struct State {
     rate: u32,
     channels: u16,
     output_epoch: u64,
+    /// True only while [`Output`] owns a live `cpal::Stream`.
+    has_output: bool,
     /// Playback speed factor (`0.25..=4.0`, `1.0` normal).
     speed: f64,
     paused: bool,
@@ -203,6 +205,100 @@ fn adapt_queued_samples(s: &mut State, new_rate: u32, new_channels: u16) {
     s.output_epoch = s.output_epoch.wrapping_add(1);
 }
 
+fn advance_unbacked_clock(s: &mut State, now: Instant) {
+    if s.has_output || s.paused || !s.initialized {
+        return;
+    }
+    let dt = now.saturating_duration_since(s.anchor).as_secs_f64();
+    if dt <= 0.0 {
+        return;
+    }
+    let rate = f64::from(s.rate.max(1));
+    let speed = s.speed.max(1e-6);
+    let media_now = s.at_anchor + dt * speed;
+    let target_played = (((media_now - s.start) / speed) * rate).floor().max(0.0) as u64;
+    if target_played > s.played {
+        s.played = target_played;
+        let played_i64 = i64::try_from(s.played).unwrap_or(i64::MAX);
+        let ch = usize::from(s.channels.max(1));
+        while let Some(&(start, count)) = s.blocks.front() {
+            if start >= played_i64 {
+                break;
+            }
+            let diff = played_i64.saturating_sub(start);
+            let skip = usize::try_from(diff).unwrap_or(usize::MAX).min(count);
+            let drain_len = skip.saturating_mul(ch).min(s.samples.len());
+            s.samples.drain(..drain_len);
+            if skip == count {
+                s.blocks.pop_front();
+            } else {
+                let block = s.blocks.front_mut().unwrap();
+                block.0 = block.0.saturating_add(skip as i64);
+                block.1 -= skip;
+                break;
+            }
+        }
+    }
+    s.at_anchor = media_now;
+    s.anchor = now;
+}
+
+/// Ensures `s.start + (s.played / rate) * s.speed >= s.at_anchor` when handing off from the
+/// unbacked wall-clock anchor to a live output stream, preventing a sub-frame backward step.
+fn align_played_to_anchor(s: &mut State) {
+    if !s.initialized || s.paused {
+        return;
+    }
+    let rate = f64::from(s.rate.max(1));
+    let played_time = s.start + (s.played as f64 / rate) * s.speed;
+    if played_time + 1e-12 < s.at_anchor {
+        s.played = s.played.saturating_add(1);
+        let played_i64 = i64::try_from(s.played).unwrap_or(i64::MAX);
+        let ch = usize::from(s.channels.max(1));
+        while let Some(&(start, count)) = s.blocks.front() {
+            if start >= played_i64 {
+                break;
+            }
+            let diff = played_i64.saturating_sub(start);
+            let skip = usize::try_from(diff).unwrap_or(usize::MAX).min(count);
+            let drain_len = skip.saturating_mul(ch).min(s.samples.len());
+            s.samples.drain(..drain_len);
+            if skip == count {
+                s.blocks.pop_front();
+            } else {
+                let block = s.blocks.front_mut().unwrap();
+                block.0 = block.0.saturating_add(skip as i64);
+                block.1 -= skip;
+                break;
+            }
+        }
+    }
+}
+
+fn mark_output_lost(state: &Mutex<State>) {
+    let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+    let c = clock_locked_state(&s, false);
+    s.has_output = false;
+    s.latency = 0.0;
+    s.at_anchor = c;
+    s.anchor = Instant::now();
+}
+
+fn prepare_reconnected_stream(s: &mut State, new_rate: u32, new_channels: u16, now: Instant) {
+    advance_unbacked_clock(s, now);
+    adapt_queued_samples(s, new_rate, new_channels);
+    // A new stream starts from silence.
+    s.ramp = 0;
+    s.tail.clear();
+    s.latency = 0.0;
+}
+
+fn finish_reconnected_stream(s: &mut State, now: Instant) {
+    advance_unbacked_clock(s, now);
+    align_played_to_anchor(s);
+    s.has_output = true;
+}
+
 fn reopen_stream(
     config: &mut cpal::StreamConfig,
     format: &mut cpal::SampleFormat,
@@ -221,12 +317,18 @@ fn reopen_stream(
             let stream = build_stream(&new_config, new_format, state)?;
             {
                 let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
-                adapt_queued_samples(&mut s, new_config.sample_rate, new_config.channels);
-                // A new stream starts from silence.
-                s.ramp = 0;
-                s.tail.clear();
+                prepare_reconnected_stream(
+                    &mut s,
+                    new_config.sample_rate,
+                    new_config.channels,
+                    Instant::now(),
+                );
             }
             stream.play().map_err(|e| e.to_string())?;
+            {
+                let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+                finish_reconnected_stream(&mut s, Instant::now());
+            }
             Ok((stream, new_config, new_format))
         });
         match attempt {
@@ -241,13 +343,15 @@ fn reopen_stream(
             }
             Err(_) => {}
         }
-        let s = state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+        advance_unbacked_clock(&mut s, Instant::now());
         if s.stopping || s.paused {
             return None;
         }
-        let (ns, _) = wake
+        let (mut ns, _) = wake
             .wait_timeout(s, Duration::from_millis(500))
             .unwrap_or_else(|e| e.into_inner());
+        advance_unbacked_clock(&mut ns, Instant::now());
         if ns.stopping || ns.paused {
             return None;
         }
@@ -259,7 +363,7 @@ impl Output {
         state: Arc<Mutex<State>>,
         wake: Arc<Condvar>,
     ) -> Result<(Self, u32, u16), Box<dyn std::error::Error>> {
-        let (ready, opened) = mpsc::channel();
+        let (ready, opened) = mpsc::channel::<(u32, u16)>();
         let thread_state = state.clone();
         let thread_wake = wake.clone();
         let thread = std::thread::Builder::new()
@@ -268,32 +372,59 @@ impl Output {
                 let first = cpal::default_host()
                     .default_output_device()
                     .ok_or_else(|| "no default output".to_string())
-                    .and_then(|d| d.default_output_config().map_err(|e| e.to_string()));
-                let supported = match first {
-                    Ok(supported) => supported,
-                    Err(e) => return drop(ready.send(Err(e))),
+                    .and_then(|d| d.default_output_config().map_err(|e| e.to_string()))
+                    .and_then(|supported| {
+                        let format = supported.sample_format();
+                        let config: cpal::StreamConfig = supported.into();
+                        {
+                            let mut s = thread_state.lock().unwrap_or_else(|e| e.into_inner());
+                            s.rate = config.sample_rate;
+                            s.channels = config.channels;
+                        }
+                        let stream = build_stream(&config, format, &thread_state)?;
+                        Ok((stream, config, format))
+                    });
+                let (mut stream, mut config, mut format) = match first {
+                    Ok((stream, config, format)) => {
+                        {
+                            let mut s = thread_state.lock().unwrap_or_else(|e| e.into_inner());
+                            s.has_output = true;
+                        }
+                        let _ = ready.send((config.sample_rate, config.channels));
+                        // The device starts with the first sound, not at open: a wireless
+                        // headset that gets a second of silence first turns its radio down and
+                        // pops when sound comes.
+                        if !wait_for_first_sound(&thread_state, &thread_wake) {
+                            mark_output_lost(&thread_state);
+                            return;
+                        }
+                        if let Err(e) = stream.play() {
+                            eprintln!("rpv: erro de áudio: {e}");
+                            drop(stream);
+                            mark_output_lost(&thread_state);
+                            (None, config, format)
+                        } else {
+                            (Some(stream), config, format)
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("rpv: saída de áudio indisponível ({e}); tentando reconectar");
+                        {
+                            let mut s = thread_state.lock().unwrap_or_else(|e| e.into_inner());
+                            s.rate = 48000;
+                            s.channels = 2;
+                            s.has_output = false;
+                        }
+                        let _ = ready.send((48000, 2));
+                        let format = cpal::SampleFormat::F32;
+                        let config = cpal::StreamConfig {
+                            channels: 2,
+                            sample_rate: 48000,
+                            buffer_size: cpal::BufferSize::Default,
+                        };
+                        (None, config, format)
+                    }
                 };
-                let mut format = supported.sample_format();
-                let mut config: cpal::StreamConfig = supported.into();
-                {
-                    let mut s = thread_state.lock().unwrap_or_else(|e| e.into_inner());
-                    s.rate = config.sample_rate;
-                    s.channels = config.channels;
-                }
-                let mut stream = match build_stream(&config, format, &thread_state) {
-                    Ok(stream) => Some(stream),
-                    Err(e) => return drop(ready.send(Err(e))),
-                };
-                let _ = ready.send(Ok((config.sample_rate, config.channels)));
-                // The device starts with the first sound, not at open: a wireless headset that
-                // gets a second of silence first turns its radio down and pops when sound comes.
-                if !wait_for_first_sound(&thread_state, &thread_wake) {
-                    return;
-                }
-                if let Some(Err(e)) = stream.as_ref().map(|s| s.play()) {
-                    eprintln!("rpv: erro de áudio: {e}");
-                    stream = None;
-                }
                 let fills = || thread_state.lock().unwrap_or_else(|e| e.into_inner()).fills;
                 let mut seen = fills();
                 let mut played = false;
@@ -335,7 +466,8 @@ impl Output {
                         Instant::now(),
                     ) {
                         OutputAction::Release => {
-                            stream = None;
+                            drop(stream.take());
+                            mark_output_lost(&thread_state);
                             continue;
                         }
                         OutputAction::Reopen => {
@@ -363,6 +495,7 @@ impl Output {
                     }
                     eprintln!("rpv: saída de áudio parada; reabrindo");
                     drop(stream.take());
+                    mark_output_lost(&thread_state);
                     stream = reopen_stream(&mut config, &mut format, &thread_state, &thread_wake);
                     if stream.is_some() {
                         eprintln!("rpv: saída de áudio reaberta");
@@ -372,9 +505,11 @@ impl Output {
                 // The callback ramps the sound down once it sees `stopping`; the stream goes after.
                 if stream.is_some() {
                     wait_for_fade(&thread_state, &thread_wake);
+                    drop(stream.take());
+                    mark_output_lost(&thread_state);
                 }
             })?;
-        let (rate, channels) = opened.recv()??;
+        let (rate, channels) = opened.recv()?;
         let output = Self {
             state,
             wake,
@@ -695,6 +830,7 @@ impl Audio {
                 rate: 48000,
                 channels: 2,
                 output_epoch: 0,
+                has_output: force_test,
                 speed: 1.0,
                 paused: false,
                 stopping: false,
@@ -712,11 +848,11 @@ impl Audio {
             rate: 48000,
             channels: 2,
             output_epoch: 0,
-            simulated: true,
+            simulated: force_test,
             converter: Converter::default(),
         };
         if !force_test && let Err(e) = this.open() {
-            eprintln!("rpv: saída de áudio indisponível ({e}); relógio de teste sem som");
+            eprintln!("rpv: saída de áudio indisponível ({e}); reproduzindo sem áudio");
         }
         this
     }
@@ -725,7 +861,6 @@ impl Audio {
         self.rate = rate;
         self.channels = channels;
         self._output = Some(output);
-        self.simulated = false;
         Ok(())
     }
     /// Converts a decoded block to the device layout and rate and queues it at its timestamp.
@@ -748,6 +883,7 @@ impl Audio {
         let converter = &mut self.converter;
         let (generation, epoch, speed, eff_in_rate, aligned, restarted, continues) = {
             let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            advance_unbacked_clock(&mut s, Instant::now());
             if s.output_epoch != self.output_epoch {
                 self.rate = s.rate;
                 self.channels = s.channels;
@@ -981,6 +1117,10 @@ fn fill<T: cpal::SizedSample + cpal::FromSample<f32>>(
 ) {
     s.fills += 1;
     s.latency = latency;
+    if !s.has_output && !s.paused && s.initialized && !s.stopping {
+        advance_unbacked_clock(s, Instant::now());
+        align_played_to_anchor(s);
+    }
     let ch = channels.max(1) as usize;
     // The faded sound from before a flush goes out first, whole frames only.
     let flushed = s.tail.len().min(data.len()) / ch * ch;
@@ -1741,7 +1881,7 @@ mod shared_reset_test {
         std::thread::sleep(Duration::from_millis(40));
         let t2 = audio.clock();
         assert!(
-            t2 >= 10.05 && t2 < 10.4,
+            (10.05..10.4).contains(&t2),
             "expected ~2x clock advance from 10.0, got {t2}"
         );
         audio.set_speed(0.25);
@@ -1772,24 +1912,210 @@ mod shared_reset_test {
             "2x speed should halve queued sample count, got {after} from {before}"
         );
     }
+
+    #[test]
+    fn unbacked_startup_drains_expired_frames_and_bounds_queue_over_five_seconds() {
+        let mut audio = Audio::new(true);
+        audio.simulated = false;
+        // Enqueue initial 1.5 s read-ahead before entering unbacked playback so virtual wall-clock
+        // ticks stay independent of test CPU time during initial setup.
+        let mut pts = 0.0;
+        for _ in 0..30 {
+            let frame = AudioFrame {
+                pts: 0,
+                sample_rate: 48_000,
+                channels: 2,
+                samples: vec![0.35; 2400 * 2],
+            };
+            audio.enqueue(&frame, pts);
+            pts += 0.05;
+        }
+        let mut now = Instant::now();
+        {
+            let mut s = audio.state.lock().unwrap();
+            s.has_output = false;
+            s.anchor = now;
+        }
+        // Continue enqueueing up to 6.75 s while advancing the unbacked clock 50 ms per step (>5 s).
+        for step in 0..105 {
+            now += Duration::from_millis(50);
+            {
+                let mut s = audio.state.lock().unwrap();
+                advance_unbacked_clock(&mut s, now);
+            }
+            if pts < 6.75 {
+                let frame = AudioFrame {
+                    pts: 0,
+                    sample_rate: 48_000,
+                    channels: 2,
+                    samples: vec![0.35; 2400 * 2],
+                };
+                audio.enqueue(&frame, pts);
+                pts += 0.05;
+                // Re-sync virtual `now` after `enqueue` used real Instant::now().
+                let mut s = audio.state.lock().unwrap();
+                s.anchor = now;
+            }
+            let queued = audio.queued_duration();
+            assert!(
+                queued <= 2.5,
+                "unbacked queue must stay bounded <= 2.5 s at step {step}, got {queued:.3} s"
+            );
+        }
+        let s = audio.state.lock().unwrap();
+        assert!(!s.has_output);
+        assert!(s.played >= 48_000 * 5, "played frames={}", s.played);
+    }
+
+    #[test]
+    fn unbacked_reconnect_same_and_different_rate_has_zero_gap_or_clock_jump() {
+        for (new_rate, new_ch) in [(48_000u32, 2u16), (44_100u32, 6u16)] {
+            let mut audio = Audio::new(true);
+            audio.simulated = false;
+            for i in 0..80 {
+                audio.enqueue(
+                    &AudioFrame {
+                        pts: 0,
+                        sample_rate: 48_000,
+                        channels: 2,
+                        samples: vec![0.4; 2400 * 2], // 50 ms blocks -> 4.0 s total
+                    },
+                    i as f64 * 0.05,
+                );
+            }
+            let t0 = Instant::now();
+            let t_reconnect = t0 + Duration::from_millis(1234);
+            let c_before = {
+                let mut s = audio.state.lock().unwrap();
+                s.has_output = false;
+                s.anchor = t0;
+                advance_unbacked_clock(&mut s, t_reconnect);
+                s.at_anchor
+            };
+            assert!((c_before - 1.234).abs() < 0.002, "c_before={c_before}");
+
+            let mut out = vec![0.0f32; 960 * usize::from(new_ch)];
+            {
+                let mut s = audio.state.lock().unwrap();
+                prepare_reconnected_stream(&mut s, new_rate, new_ch, t_reconnect);
+                finish_reconnected_stream(&mut s, t_reconnect);
+                assert!(s.has_output);
+                assert_eq!(s.rate, new_rate);
+                assert_eq!(s.channels, new_ch);
+                // Re-sync anchor to now so clock_locked_state doesn't include test setup overhead.
+                s.anchor = Instant::now();
+                let c_after = clock_locked_state(&s, false);
+                assert!(
+                    c_after + 1e-6 >= c_before && (c_after - c_before).abs() < 0.002,
+                    "clock jumped on reconnect ({new_rate}/{new_ch}): {c_before} -> {c_after}"
+                );
+                fill(&mut out, &mut s, new_rate, new_ch, 0.0);
+            }
+            // Sound starts immediately from frame 0 (ramping up over ~5 ms), zero silence hole.
+            assert!(
+                out[0] > 0.0,
+                "expected immediate ramp-in for {new_rate}/{new_ch}"
+            );
+            let tail_sample = out[out.len() - usize::from(new_ch)];
+            assert!(
+                tail_sample > 0.2,
+                "expected full queued signal after ramp for {new_rate}/{new_ch}, got {tail_sample}"
+            );
+        }
+    }
+
+    #[test]
+    fn mid_stream_output_drop_and_reconnect_preserve_monotonic_clock() {
+        let mut audio = Audio::new(true);
+        audio.simulated = false;
+        for i in 0..80 {
+            audio.enqueue(
+                &AudioFrame {
+                    pts: 0,
+                    sample_rate: 48_000,
+                    channels: 2,
+                    samples: vec![0.5; 2400 * 2],
+                },
+                i as f64 * 0.05,
+            );
+        }
+        {
+            let mut s = audio.state.lock().unwrap();
+            s.has_output = true;
+            let mut out = vec![0.0f32; 4800 * 2]; // 100 ms
+            fill(&mut out, &mut s, 48_000, 2, 0.045);
+            // Second callback 100 ms into playback anchors at 0.100 s with 45 ms latency.
+            fill(&mut out, &mut s, 48_000, 2, 0.045);
+            assert_eq!(s.played, 9600);
+            assert!((s.latency - 0.045).abs() < 1e-6);
+        }
+        let c_before_drop = audio.clock();
+        assert!(
+            (0.05..0.07).contains(&c_before_drop),
+            "c_before_drop={c_before_drop}"
+        );
+
+        mark_output_lost(&audio.state);
+        let c_after_drop = audio.clock();
+        {
+            let s = audio.state.lock().unwrap();
+            assert!(!s.has_output);
+            assert_eq!(s.latency, 0.0);
+        }
+        assert!(
+            c_after_drop + 1e-4 >= c_before_drop && (c_after_drop - c_before_drop).abs() < 0.005,
+            "drop jumped clock: {c_before_drop} -> {c_after_drop}"
+        );
+
+        let t_mid = audio.state.lock().unwrap().anchor + Duration::from_millis(200);
+        let c_mid = {
+            let mut s = audio.state.lock().unwrap();
+            advance_unbacked_clock(&mut s, t_mid);
+            s.at_anchor
+        };
+        assert!(
+            c_mid > c_after_drop + 0.19,
+            "c_mid={c_mid} after={c_after_drop}"
+        );
+
+        {
+            let mut s = audio.state.lock().unwrap();
+            prepare_reconnected_stream(&mut s, 48_000, 2, t_mid);
+            finish_reconnected_stream(&mut s, t_mid);
+            s.anchor = Instant::now();
+            let c_reconnected = clock_locked_state(&s, false);
+            assert!(
+                c_reconnected + 1e-6 >= c_mid && (c_reconnected - c_mid).abs() < 0.002,
+                "reconnect jumped clock: {c_mid} -> {c_reconnected}"
+            );
+            let mut out = vec![0.0f32; 960 * 2];
+            fill(&mut out, &mut s, 48_000, 2, 0.01);
+            assert!(out[0] > 0.0);
+            assert!(out[out.len() - 1] > 0.4);
+        }
+    }
 }
+fn clock_locked_state(s: &State, simulated: bool) -> f64 {
+    if s.paused {
+        s.at_anchor
+    } else if simulated {
+        s.at_anchor + s.anchor.elapsed().as_secs_f64() * s.speed
+    } else {
+        // Do not run beyond the samples actually accepted by the output callback.
+        let clock = s.at_anchor + (s.anchor.elapsed().as_secs_f64() - s.latency) * s.speed;
+        if !s.has_output || (s.eof && s.samples.is_empty()) {
+            clock.max(0.0)
+        } else {
+            clock
+                .min(s.start + (s.played as f64 / f64::from(s.rate.max(1))) * s.speed)
+                .max(0.0)
+        }
+    }
+}
+
 impl AudioControl {
     fn clock_locked(&self, s: &State) -> f64 {
-        if s.paused {
-            s.at_anchor
-        } else if self.simulated {
-            s.at_anchor + s.anchor.elapsed().as_secs_f64() * s.speed
-        } else {
-            // Do not run beyond the samples actually accepted by the output callback.
-            let clock = s.at_anchor + (s.anchor.elapsed().as_secs_f64() - s.latency) * s.speed;
-            if s.eof && s.samples.is_empty() {
-                clock.max(0.0)
-            } else {
-                clock
-                    .min(s.start + (s.played as f64 / f64::from(s.rate.max(1))) * s.speed)
-                    .max(0.0)
-            }
-        }
+        clock_locked_state(s, self.simulated)
     }
     pub fn clock(&self) -> f64 {
         let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1810,6 +2136,7 @@ impl AudioControl {
         }
         let (old_speed, ch, rate, old_played, generation, epoch, old_samples, old_blocks) = {
             let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            advance_unbacked_clock(&mut s, Instant::now());
             let old_speed = s.speed;
             if (new_speed - old_speed).abs() < 1e-4 {
                 return;
@@ -1953,6 +2280,7 @@ impl AudioControl {
     pub fn hold_for_seek(&mut self) {
         {
             let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            advance_unbacked_clock(&mut s, Instant::now());
             let clock = self.clock_locked(&s);
             keep_fading_tail(&mut s);
             s.generation = s.generation.wrapping_add(1);
@@ -1973,6 +2301,7 @@ impl AudioControl {
     pub fn pause(&mut self, paused: bool) {
         {
             let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            advance_unbacked_clock(&mut s, Instant::now());
             let clock = self.clock_locked(&s);
             s.at_anchor = clock;
             s.anchor = Instant::now();
@@ -2027,6 +2356,7 @@ impl AudioControl {
     }
     pub fn reset(&mut self, time: f64) {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        advance_unbacked_clock(&mut s, Instant::now());
         keep_fading_tail(&mut s);
         s.generation = s.generation.wrapping_add(1);
         s.blocks.clear();

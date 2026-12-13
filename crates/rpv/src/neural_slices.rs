@@ -172,6 +172,31 @@ fn cut_for_screen(
     raised.map(|budget| (budget, slices(costs, budget)))
 }
 
+/// Ceiling for a single restoration step/slice on the active screen pacing, respecting
+/// `RPV_NN_SLICE_MS` override and returning `SLICE_BUDGET_MS` when the interval is unknown or
+/// for the larger SD network (which never raises the 2 ms budget unless overridden).
+pub fn step_ceiling_ms(net: crate::neural::Net, interval_ns: Option<u64>) -> f64 {
+    step_ceiling_ms_with(net, interval_ns, override_ms())
+}
+fn step_ceiling_ms_with(
+    net: crate::neural::Net,
+    interval_ns: Option<u64>,
+    override_ms: Option<f64>,
+) -> f64 {
+    if let Some(ov) = override_ms {
+        return ov;
+    }
+    if net == crate::neural::Net::Restore2xAnimeSd {
+        return SLICE_BUDGET_MS;
+    }
+    match interval_ns.filter(|&ns| ns > 0) {
+        Some(ns) => {
+            ((ns as f64 / 1e6) * SLICE_CEILING_SHARE).clamp(SLICE_BUDGET_MS, SLICE_CEILING_MS)
+        }
+        None => SLICE_BUDGET_MS,
+    }
+}
+
 /// Share of the present interval usable for one neural slice on an idle refresh when restoration
 /// and RIFE share the queue (50% of ~6.06 ms at 165 Hz is ~3.03 ms).
 const CO_SLICE_SHARE: f64 = 0.50;
@@ -638,10 +663,18 @@ impl Scheduler {
     }
     /// Call at the start of a refresh, after the previous command buffers completed.
     pub fn completed(&mut self) {
+        self.completed_with(false);
+    }
+    /// Completes the in-flight slice, optionally skipping all remaining slices when slice 0's
+    /// GPU comparison confirmed the next frame is bit-identical to the held frame.
+    pub fn completed_with(&mut self, skip_rest: bool) {
         if let Some(run) = &mut self.run
             && run.flying
         {
             run.flying = false;
+            if skip_rest && run.next > 0 {
+                run.next = self.slices.len();
+            }
             if run.next == self.slices.len() {
                 self.ready = Some(run.id);
                 self.run = None;
@@ -4164,6 +4197,62 @@ mod paired_tests {
         assert!(!rs.has_step());
         rs.completed();
         assert_eq!(rs.finished_ids(), [None, Some(11)]);
+
+        // Skipping remaining slices immediately finishes after slice 0 completes.
+        let mut rs_dup = Scheduler::new(vec![0..4, 4..8]);
+        rs_dup.show(10, false, 0, 6_060_606, Some(12));
+        rs_dup.begin(12, 200);
+        assert!(rs_dup.step().is_some());
+        rs_dup.completed_with(true);
+        assert!(!rs_dup.has_step());
+        assert_eq!(rs_dup.finished_ids(), [None, Some(12)]);
+
+        // Display-paced step_ceiling_ms across 60/120/165/240 Hz, SD, unknown, and override.
+        assert!(
+            (step_ceiling_ms_with(crate::neural::Net::Restore2xAnime, Some(16_666_667), None)
+                - 6.0)
+                .abs()
+                < 1e-6
+        );
+        assert!(
+            (step_ceiling_ms_with(crate::neural::Net::Restore2xAnime, Some(8_333_333), None)
+                - (8.333333 * 0.4))
+                .abs()
+                < 1e-4
+        );
+        assert!(
+            (step_ceiling_ms_with(crate::neural::Net::Restore2xAnime, Some(6_060_606), None)
+                - (6.060606 * 0.4))
+                .abs()
+                < 1e-4
+        );
+        assert!(
+            (step_ceiling_ms_with(crate::neural::Net::Restore2xAnime, Some(4_166_667), None)
+                - SLICE_BUDGET_MS)
+                .abs()
+                < 1e-6
+        );
+        assert!(
+            (step_ceiling_ms_with(crate::neural::Net::Restore2xAnime, None, None)
+                - SLICE_BUDGET_MS)
+                .abs()
+                < 1e-6
+        );
+        assert!(
+            (step_ceiling_ms_with(crate::neural::Net::Restore2xAnimeSd, Some(16_666_667), None)
+                - SLICE_BUDGET_MS)
+                .abs()
+                < 1e-6
+        );
+        assert!(
+            (step_ceiling_ms_with(
+                crate::neural::Net::Restore2xAnimeSd,
+                Some(6_060_606),
+                Some(4.5)
+            ) - 4.5)
+                .abs()
+                < 1e-6
+        );
 
         let mut ps = PairedScheduler::with_budget(100.0, 100.0);
         ps.frame(10, [Some(11), Some(12)], false, false);

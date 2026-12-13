@@ -435,10 +435,7 @@ impl VideoSession {
             .value(next)
             .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
         let submitted = {
-            let _lock = ctx
-                .submit_lock
-                .lock()
-                .map_err(|_| Error::Invalid("submit lock poisoned".into()))?;
+            let _lock = ctx.lock_queue(ctx.decode.1);
             unsafe {
                 ctx.device.queue_submit2(
                     ctx.decode.1,

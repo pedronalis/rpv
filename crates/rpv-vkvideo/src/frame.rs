@@ -3,7 +3,7 @@ use crate::{
     vk_error,
 };
 use ash::vk;
-use rpv_core::{ColorInfo, Error, PixelFormat, Plane, Result, VideoFrame};
+use rpv_core::{ColorInfo, PixelFormat, Plane, Result, VideoFrame};
 use std::sync::{Arc, Mutex};
 
 pub(crate) type Pool = Arc<Mutex<Vec<Arc<Image>>>>;
@@ -167,11 +167,8 @@ impl GpuFrame {
         }
         .map_err(vk_error)?;
         let result = (|| {
-            let lock = ctx
-                .submit_lock
-                .lock()
-                .map_err(|_| Error::Invalid("Vulkan submit lock poisoned".into()))?;
             let queue = unsafe { ctx.device.get_device_queue(ctx.compute_family, 0) };
+            let lock = ctx.lock_queue(queue);
             let submitted =
                 unsafe { ctx.device.queue_submit2(queue, &[submit], fence) }.map_err(vk_error);
             drop(lock);

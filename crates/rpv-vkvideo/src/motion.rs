@@ -20,6 +20,15 @@ const POOL_IMAGES: usize = 24;
 /// Images a blend leaves free in the pool for the syntheses (and the pictures that wait for them).
 const SYNTH_HEADROOM: usize = 4;
 const BINS: usize = 2048;
+const STATS_HDR: usize = 10;
+const STATS_INDIRECT: usize = STATS_HDR + 2 * BINS;
+const INDIRECT_SLOTS: usize = 17;
+const STATS_PRECOMPUTED: usize = STATS_INDIRECT + INDIRECT_SLOTS * 3;
+const STATS_TOTAL_WORDS: usize = STATS_PRECOMPUTED + INDIRECT_SLOTS * 3;
+
+fn indirect_offset(slot: u32) -> u64 {
+    ((STATS_INDIRECT as u32 + slot * 3) * 4) as u64
+}
 /// A pair whose mean luma difference between a(p) and b(p + camera) exceeds this, in 8-bit
 /// levels, gets no invented picture: every in-between shows a. Measured on 26/11 from the
 /// player's own pairs: clean Blu-ray pans (Mushoku) reach 1.26 at most, grainy ones that tear
@@ -119,12 +128,9 @@ impl Plane {
         if accelerated {
             info = info.push(&mut of);
         }
-        info = if families[0] != families[1] {
-            info.sharing_mode(vk::SharingMode::CONCURRENT)
-                .queue_family_indices(&families)
-        } else {
-            info.sharing_mode(vk::SharingMode::EXCLUSIVE)
-        };
+        info = info.sharing_mode(vk::SharingMode::EXCLUSIVE);
+        let _ = accelerated;
+        let _ = families;
         let mut p = Self {
             ctx: ctx.clone(),
             image: unsafe { ctx.device.create_image(&info, None) }.map_err(vk_error)?,
@@ -198,6 +204,8 @@ pub struct PairFlow {
     /// The analysis zeroes them: a pair marked classified whose classification was never submitted
     /// (its command buffer dropped on a later error) reads as not held, everything carried.
     hold: Buffer,
+    /// True when produced by NVOF (`R16G16_SFIXED5_NV`), false when produced by the native estimator.
+    is_nvof: bool,
     /// The pair whose camera classification the evidence holds (set by `Motion::finish`).
     classified: std::sync::atomic::AtomicU64,
     /// Timeline counter value signaled when `classify` + `warp_*` finishes for this pair (0: none).
@@ -213,14 +221,14 @@ pub struct Pair {
     shot: u64,
 }
 
-/// Compute pipelines, layouts and descriptor pool shared between [`Motion`] and any in-flight
-/// [`CanvasHold`] recorded into the player's graphics command buffer, preventing Vulkan UAF if
-/// `Motion` is dropped before the presentation fence signals.
+/// Pipelines + layouts + descriptor pool.
 struct MotionPipelines {
     ctx: Arc<DeviceContext>,
     layout: vk::DescriptorSetLayout,
     pipeline_layout: vk::PipelineLayout,
-    pipelines: [vk::Pipeline; 19],
+    linear_sampler: vk::Sampler,
+    /// Fixed pipelines built at initialisation.
+    pipelines: [vk::Pipeline; 34],
     descriptors: vk::DescriptorPool,
 }
 impl Drop for MotionPipelines {
@@ -240,6 +248,9 @@ impl Drop for MotionPipelines {
             }
             if self.layout != vk::DescriptorSetLayout::null() {
                 d.destroy_descriptor_set_layout(self.layout, None);
+            }
+            if self.linear_sampler != vk::Sampler::null() {
+                d.destroy_sampler(self.linear_sampler, None);
             }
         }
     }
@@ -285,12 +296,30 @@ struct Slot {
     earlier: Option<Arc<PairFlow>>,
 }
 
-/// Pending stage of an in-flight pair analysis (`Flow -> Stats`).
+/// Pending stage of an in-flight pair analysis.
 enum AnalysisStage {
-    /// Waiting for NVOF optical flow to finish on `flow_timeline`, then submit `stats`.
-    Flow { stats: vk::CommandBuffer },
-    /// Waiting for `stats` (or diff) compute pass to finish on `timeline`.
-    Stats,
+    /// Waiting for `stats` (or diff) compute pass to finish on `timeline` or `analysis_timeline`.
+    Stats { on_analysis_queue: bool },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnalysisDetail {
+    /// Full pyramid search + full classify/warp (used by tests and default `begin`).
+    Full,
+    /// `Mode::Camera`: coarse L3+L2 flow + full classify/warp (`match_bits` + `hold_cell`).
+    CameraOnly,
+    /// `Mode::Steady` (`Leve`): coarse L3+L2 flow + warp-only classify (skips `hold_cell`; skips all if still).
+    SteadyOnly,
+    /// `Mode::Off` + `StillLock`: coarse L3+L2 flow, skips classify/warp completely.
+    LockOnly,
+    /// `Mode::All` (`Completa`): full L3..L0 flow + hold-only classify (skips `match_bits` + `warp_*`).
+    AllMode,
+}
+
+impl AnalysisDetail {
+    fn coarse_flow(self) -> bool {
+        matches!(self, Self::CameraOnly | Self::SteadyOnly | Self::LockOnly)
+    }
 }
 
 /// First and second picture, flow, the timeline value awaited, and the current stage.
@@ -301,6 +330,8 @@ struct Analysis {
     flow: Option<Arc<PairFlow>>,
     value: u64,
     stage: AnalysisStage,
+    detail: AnalysisDetail,
+    _earlier: Option<Arc<PairFlow>>,
 }
 
 /// Keeps input frame leases and flow buffers alive while the async `classify` + `warp_*`
@@ -311,6 +342,231 @@ struct ClassifyInFlight {
     _b: GpuFrame,
     _flow: Arc<PairFlow>,
     _earlier: Option<Arc<PairFlow>>,
+}
+
+/// Per-pass timing breakdown collected by `Motion::enable_bench_probe` + `take_bench_timings`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BenchTimings {
+    pub luma_ms: f64,
+    pub est_down_ms: f64,
+    pub est_global_ms: f64,
+    pub est_pick_ms: f64,
+    pub est_settle_ms: f64,
+    pub est_search_ms: f64,
+    pub nvof_ms: f64,
+    pub pair_ms: f64,
+    pub stats_read_cpu_ms: f64,
+    pub classify_ms: f64,
+    pub warp_seed_ms: f64,
+    pub warp_rows_ms: f64,
+    pub warp_cols_ms: f64,
+    pub blend_align_ms: f64,
+    pub blend_mean_ms: f64,
+    pub blend_max_ms: f64,
+    pub blend_mix_ms: f64,
+    pub synth_ms: f64,
+    pub synth_canvas_ms: f64,
+    pub upload_pack_cpu_ms: f64,
+}
+
+const BENCH_QUERIES: u32 = 34;
+const BENCH_LUMA_MASK: u32 = 1 << 0;
+const BENCH_EST_MASK: u32 = 1 << 1;
+const BENCH_PAIR_MASK: u32 = 1 << 2;
+const BENCH_CLASSIFY_MASK: u32 = 1 << 3;
+const BENCH_BLEND_MASK: u32 = 1 << 4;
+const BENCH_SYNTH_MASK: u32 = 1 << 5;
+const BENCH_CANVAS_MASK: u32 = 1 << 6;
+const BENCH_NVOF_MASK: u32 = 1 << 7;
+
+struct BenchProbe {
+    ctx: Arc<DeviceContext>,
+    pool: vk::QueryPool,
+    flow_pool: Option<vk::QueryPool>,
+    period_ns: f64,
+    valid_bits: u32,
+    flow_valid_bits: u32,
+    mask: u32,
+    stats_read_cpu_ms: f64,
+    upload_pack_cpu_ms: f64,
+}
+
+impl BenchProbe {
+    fn new(ctx: &Arc<DeviceContext>) -> Result<Self> {
+        let valid_bits = ctx.queue_timestamp_valid_bits(ctx.compute_family);
+        let period_ns = f64::from(ctx.timestamp_period());
+        let pool = if valid_bits > 0 && period_ns > 0.0 {
+            unsafe {
+                ctx.device.create_query_pool(
+                    &vk::QueryPoolCreateInfo::default()
+                        .query_type(vk::QueryType::TIMESTAMP)
+                        .query_count(BENCH_QUERIES),
+                    None,
+                )
+            }
+            .map_err(vk_error)?
+        } else {
+            vk::QueryPool::null()
+        };
+        let flow_valid_bits = ctx
+            .optical_flow
+            .map_or(0, |(f, _)| ctx.queue_timestamp_valid_bits(f));
+        let flow_pool = if flow_valid_bits > 0 && period_ns > 0.0 {
+            unsafe {
+                ctx.device.create_query_pool(
+                    &vk::QueryPoolCreateInfo::default()
+                        .query_type(vk::QueryType::TIMESTAMP)
+                        .query_count(2),
+                    None,
+                )
+            }
+            .ok()
+        } else {
+            None
+        };
+        Ok(Self {
+            ctx: ctx.clone(),
+            pool,
+            flow_pool,
+            period_ns,
+            valid_bits,
+            flow_valid_bits,
+            mask: 0,
+            stats_read_cpu_ms: 0.0,
+            upload_pack_cpu_ms: 0.0,
+        })
+    }
+    fn reset_range(&self, cmd: vk::CommandBuffer, first: u32, count: u32) {
+        if self.pool != vk::QueryPool::null() {
+            unsafe {
+                self.ctx
+                    .device
+                    .cmd_reset_query_pool(cmd, self.pool, first, count)
+            };
+        }
+    }
+    fn mark(&self, cmd: vk::CommandBuffer, query: u32) {
+        if self.pool != vk::QueryPool::null() {
+            unsafe {
+                self.ctx.device.cmd_write_timestamp2(
+                    cmd,
+                    vk::PipelineStageFlags2::ALL_COMMANDS,
+                    self.pool,
+                    query,
+                );
+            }
+        }
+    }
+    fn reset_flow(&self, cmd: vk::CommandBuffer) {
+        if let Some(pool) = self.flow_pool {
+            unsafe { self.ctx.device.cmd_reset_query_pool(cmd, pool, 0, 2) };
+        }
+    }
+    fn mark_flow(&self, cmd: vk::CommandBuffer, query: u32) {
+        if let Some(pool) = self.flow_pool {
+            unsafe {
+                self.ctx.device.cmd_write_timestamp2(
+                    cmd,
+                    vk::PipelineStageFlags2::ALL_COMMANDS,
+                    pool,
+                    query,
+                );
+            }
+        }
+    }
+    fn ticks_to_ms(&self, a: u64, b: u64, valid_bits: u32) -> f64 {
+        if valid_bits == 0 || self.period_ns <= 0.0 {
+            return 0.0;
+        }
+        let mask = if valid_bits >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << valid_bits) - 1
+        };
+        ((b.wrapping_sub(a) & mask) as f64 * self.period_ns) / 1e6
+    }
+    fn read_range(&self, pool: vk::QueryPool, first: u32, count: u32) -> Result<Vec<u64>> {
+        let mut buf = vec![0u64; count as usize];
+        unsafe {
+            self.ctx.device.get_query_pool_results(
+                pool,
+                first,
+                &mut buf,
+                vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
+            )
+        }
+        .map_err(vk_error)?;
+        Ok(buf)
+    }
+    fn collect(&mut self) -> Result<BenchTimings> {
+        let mut out = BenchTimings {
+            stats_read_cpu_ms: std::mem::take(&mut self.stats_read_cpu_ms),
+            upload_pack_cpu_ms: std::mem::take(&mut self.upload_pack_cpu_ms),
+            ..Default::default()
+        };
+        let mask = std::mem::take(&mut self.mask);
+        if self.pool != vk::QueryPool::null() {
+            let d = |a: u64, b: u64| self.ticks_to_ms(a, b, self.valid_bits);
+            if mask & BENCH_LUMA_MASK != 0 {
+                let q = self.read_range(self.pool, 0, 2)?;
+                out.luma_ms = d(q[0], q[1]);
+            }
+            if mask & BENCH_EST_MASK != 0 {
+                let q = self.read_range(self.pool, 2, 13)?;
+                out.est_down_ms = d(q[0], q[1]);
+                out.est_global_ms = d(q[2], q[3]) + d(q[4], q[5]) + d(q[6], q[7]);
+                out.est_pick_ms = d(q[3], q[4]) + d(q[5], q[6]) + d(q[7], q[8]);
+                out.est_settle_ms = d(q[9], q[10]);
+                out.est_search_ms = d(q[11], q[12]);
+            }
+            if mask & BENCH_PAIR_MASK != 0 {
+                let q = self.read_range(self.pool, 15, 2)?;
+                out.pair_ms = d(q[0], q[1]);
+            }
+            if mask & BENCH_CLASSIFY_MASK != 0 {
+                let q = self.read_range(self.pool, 17, 5)?;
+                out.classify_ms = d(q[0], q[1]);
+                out.warp_seed_ms = d(q[1], q[2]);
+                out.warp_rows_ms = d(q[2], q[3]);
+                out.warp_cols_ms = d(q[3], q[4]);
+            }
+            if mask & BENCH_BLEND_MASK != 0 {
+                let q = self.read_range(self.pool, 22, 6)?;
+                out.blend_align_ms = d(q[0], q[1]);
+                out.blend_mean_ms = d(q[1], q[2]);
+                out.blend_max_ms = d(q[2], q[3]);
+                out.blend_mix_ms = d(q[3], q[5]);
+            }
+            if mask & BENCH_SYNTH_MASK != 0 {
+                let q = self.read_range(self.pool, 28, 3)?;
+                out.synth_ms = d(q[0], q[2]);
+            }
+            if mask & BENCH_CANVAS_MASK != 0 {
+                let q = self.read_range(self.pool, 31, 2)?;
+                out.synth_canvas_ms = d(q[0], q[1]);
+            }
+        }
+        if mask & BENCH_NVOF_MASK != 0
+            && let Some(flow_pool) = self.flow_pool
+        {
+            let q = self.read_range(flow_pool, 0, 2)?;
+            out.nvof_ms = self.ticks_to_ms(q[0], q[1], self.flow_valid_bits);
+        }
+        Ok(out)
+    }
+}
+
+impl Drop for BenchProbe {
+    fn drop(&mut self) {
+        unsafe {
+            if self.pool != vk::QueryPool::null() {
+                self.ctx.device.destroy_query_pool(self.pool, None);
+            }
+            if let Some(pool) = self.flow_pool {
+                self.ctx.device.destroy_query_pool(pool, None);
+            }
+        }
+    }
 }
 
 /// Levels of our estimator's luma pyramid: the flow resolution and three halvings.
@@ -328,6 +584,7 @@ const CAMERA_WORD: usize = 6;
 struct Estimator {
     set: vk::DescriptorSet,
     pyramid: [Buffer; 2],
+    pyramid_ids: [u64; 2],
     vectors: Buffer,
     /// Per level: its extent and where it starts in `pyramid` (level 0 is the luma image).
     levels: [(vk::Extent2D, u64); LEVELS],
@@ -345,7 +602,7 @@ impl Estimator {
                 height: e.height.div_ceil(2),
             };
             levels[k] = (e, pixels);
-            pixels += e.width as u64 * e.height as u64;
+            pixels += u64::from(e.width) * u64::from(e.height);
         }
         let storage = vk::BufferUsageFlags::STORAGE_BUFFER;
         let mut est = Self {
@@ -354,6 +611,7 @@ impl Estimator {
                 Buffer::device_local(ctx, pixels.max(1) * 4, storage)?,
                 Buffer::device_local(ctx, pixels.max(1) * 4, storage)?,
             ],
+            pyramid_ids: [0, 0],
             vectors: Buffer::device_local(ctx, 4, storage)?,
             levels,
             per_direction: 0,
@@ -362,9 +620,27 @@ impl Estimator {
         est.vectors = Buffer::device_local(
             ctx,
             (2 * est.per_direction + 2 + GLOBAL_CANDIDATES) * 4,
-            storage | vk::BufferUsageFlags::TRANSFER_SRC,
+            storage | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
         )?;
         Ok(est)
+    }
+    fn choose_slots(&mut self, a_id: u64, b_id: u64) -> (usize, usize, u32) {
+        let (sa, sb) = if self.pyramid_ids[0] == a_id {
+            (0, 1)
+        } else if self.pyramid_ids[1] == a_id {
+            (1, 0)
+        } else if self.pyramid_ids[1] == b_id {
+            (0, 1)
+        } else if self.pyramid_ids[0] == b_id {
+            (1, 0)
+        } else {
+            (0, 1)
+        };
+        let mask = u32::from(self.pyramid_ids[sa] != a_id)
+            | (u32::from(self.pyramid_ids[sb] != b_id) << 1);
+        self.pyramid_ids[sa] = a_id;
+        self.pyramid_ids[sb] = b_id;
+        (sa, sb, mask)
     }
     /// Vectors of a level: one per 4x4 block.
     fn grid(e: vk::Extent2D) -> (u32, u32) {
@@ -404,18 +680,20 @@ pub struct Motion {
     _flow_commands: Option<CommandPool>,
     analysis: [vk::CommandBuffer; 3],
     analysis_set: [vk::DescriptorSet; 3],
-    /// Dedicated command buffer and descriptor set for async `classify` + `warp_*` so
-    /// `Motion::begin` can immediately record the next pair into `analysis[2]` without aliasing.
-    classify_cmd: vk::CommandBuffer,
-    classify_set: vk::DescriptorSet,
+    /// Double-buffered command buffers and descriptor sets for async `classify` + `warp_*` so
+    /// consecutive pairs overlap on the GPU without stalling `Motion::finish` on the CPU.
+    classify_cmds: [vk::CommandBuffer; 2],
+    classify_sets: [vk::DescriptorSet; 2],
+    classify_slot: usize,
     canvas_sets: [vk::DescriptorSet; 2],
     next_canvas_set: usize,
-    stats: Buffer,
+    stats_gpu: Buffer,
+    stats_readback: Buffer,
     /// The pair in analysis, the value it waits for, and its statistics pass while the flow
     /// still runs: submitted only then, so the compute queue (shared with the player's drawing)
     /// never waits on the flow accelerator.
     pending: Option<Analysis>,
-    classify: Option<ClassifyInFlight>,
+    classify_in_flight: [Option<ClassifyInFlight>; 2],
     lumas: Vec<(u64, Plane)>,
     flows: Vec<Arc<PairFlow>>,
     /// The last pair classified: its shot and its flow. The next classified pair of the same shot
@@ -433,6 +711,9 @@ pub struct Motion {
     next_upload: usize,
     timeline: Arc<Timeline>,
     value: u64,
+    /// Dedicated counter for `analysis_queue` so out-of-order `compute_queue` work never overtakes it.
+    analysis_timeline: Arc<Timeline>,
+    analysis_value: u64,
     /// The flow accelerator's own completion counter: its queue finishes out of order with the
     /// compute queue, and one counter must only ever be signalled upward.
     flow_timeline: Arc<Timeline>,
@@ -452,6 +733,7 @@ pub struct Motion {
     blend_done: u64,
     /// The level above which a pair is held ([`camera_hold`]; 0 off).
     hold_above: f32,
+    bench_probe: Option<BenchProbe>,
 }
 
 #[repr(C)]
@@ -474,7 +756,7 @@ struct Params {
     count: u32,
     /// `synth`: the camera-compensated difference above which the pair is held (8-bit levels; 0 off).
     hold_above: f32,
-    _pad: u32,
+    flags: u32,
     /// `blend`: per neighbour offset x, y and base weight; `synth`: `nb[0]` x, y, the shift at a.
     nb: [[f32; 4]; 4],
 }
@@ -520,12 +802,100 @@ const HOLD_CARRY: vk::BufferCopy = vk::BufferCopy {
     dst_offset: 16,
     size: 16,
 };
+fn qf_transfer_barrier(
+    device: &ash::Device,
+    cmd: vk::CommandBuffer,
+    images: &[vk::Image],
+    src: (u32, vk::PipelineStageFlags2, vk::AccessFlags2),
+    dst: (u32, vk::PipelineStageFlags2, vk::AccessFlags2),
+) {
+    let mut barriers = [vk::ImageMemoryBarrier2::default(); 4];
+    assert!(images.len() <= barriers.len());
+    for (slot, &img) in barriers.iter_mut().zip(images.iter()) {
+        *slot = vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(src.1)
+            .src_access_mask(src.2)
+            .dst_stage_mask(dst.1)
+            .dst_access_mask(dst.2)
+            .old_layout(vk::ImageLayout::GENERAL)
+            .new_layout(vk::ImageLayout::GENERAL)
+            .src_queue_family_index(src.0)
+            .dst_queue_family_index(dst.0)
+            .image(img)
+            .subresource_range(
+                vk::ImageSubresourceRange::default()
+                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                    .level_count(1)
+                    .layer_count(1),
+            );
+    }
+    unsafe {
+        device.cmd_pipeline_barrier2(
+            cmd,
+            &vk::DependencyInfo::default().image_memory_barriers(&barriers[..images.len()]),
+        );
+    }
+}
 fn compute_barrier(device: &ash::Device, cmd: vk::CommandBuffer) {
     let b = [vk::MemoryBarrier2::default()
-        .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-        .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
-        .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-        .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
+        .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+        .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
+        .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+        .dst_access_mask(
+            vk::AccessFlags2::SHADER_STORAGE_READ
+                | vk::AccessFlags2::SHADER_STORAGE_WRITE
+                | vk::AccessFlags2::SHADER_SAMPLED_READ,
+        )];
+    unsafe {
+        device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&b))
+    };
+}
+fn transfer_to_compute_barrier(device: &ash::Device, cmd: vk::CommandBuffer) {
+    let b = [vk::MemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+        .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+        .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+        .dst_access_mask(
+            vk::AccessFlags2::SHADER_STORAGE_READ
+                | vk::AccessFlags2::SHADER_STORAGE_WRITE
+                | vk::AccessFlags2::SHADER_SAMPLED_READ,
+        )];
+    unsafe {
+        device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&b))
+    };
+}
+fn compute_to_indirect_barrier(device: &ash::Device, cmd: vk::CommandBuffer) {
+    let b = [vk::MemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+        .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
+        .dst_stage_mask(
+            vk::PipelineStageFlags2::DRAW_INDIRECT | vk::PipelineStageFlags2::COMPUTE_SHADER,
+        )
+        .dst_access_mask(
+            vk::AccessFlags2::INDIRECT_COMMAND_READ
+                | vk::AccessFlags2::SHADER_STORAGE_READ
+                | vk::AccessFlags2::SHADER_STORAGE_WRITE,
+        )];
+    unsafe {
+        device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&b))
+    };
+}
+fn compute_to_transfer_barrier(device: &ash::Device, cmd: vk::CommandBuffer) {
+    let b = [vk::MemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+        .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
+        .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+        .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)];
+    unsafe {
+        device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&b))
+    };
+}
+fn transfer_to_host_barrier(device: &ash::Device, cmd: vk::CommandBuffer) {
+    let b = [vk::MemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+        .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+        .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+        .dst_access_mask(vk::AccessFlags2::HOST_READ)];
     unsafe {
         device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&b))
     };
@@ -594,7 +964,7 @@ impl Motion {
             scale,
             grid,
             Some((of, session, flow_commands)),
-            false,
+            true,
         )
     }
 
@@ -617,6 +987,23 @@ impl Motion {
         self.of.is_some() || self.estimator.is_some()
     }
 
+    pub fn enable_bench_probe(&mut self) -> Result<()> {
+        if self.bench_probe.is_none() {
+            self.bench_probe = Some(BenchProbe::new(&self.ctx)?);
+        }
+        Ok(())
+    }
+
+    pub fn take_bench_timings(&mut self) -> Result<BenchTimings> {
+        self.timeline.wait(self.value)?;
+        self.analysis_timeline.wait(self.analysis_value)?;
+        self.flow_timeline.wait(self.flow_value)?;
+        let Some(probe) = self.bench_probe.as_mut() else {
+            return Ok(BenchTimings::default());
+        };
+        probe.collect()
+    }
+
     fn init(
         ctx: &Arc<DeviceContext>,
         width: u32,
@@ -632,7 +1019,7 @@ impl Motion {
     ) -> Result<Self> {
         let flow_extent = Self::flow_extent(width, height, scale);
         let compute = CommandPool::new(ctx, ctx.compute_family)?;
-        let c = compute.allocate(if estimate { 4 } else { 3 })?;
+        let c = compute.allocate(5)?;
         let (of, session, flow_cmd, flow_commands) = match flow {
             Some((of, session, fc)) => {
                 let f = fc.allocate(1)?;
@@ -641,22 +1028,23 @@ impl Motion {
             None => (
                 None,
                 vk::OpticalFlowSessionNV::null(),
-                if estimate {
-                    c[3]
-                } else {
-                    vk::CommandBuffer::null()
-                },
+                vk::CommandBuffer::null(),
                 None,
             ),
         };
         let analysis = [c[0], flow_cmd, c[1]];
-        let classify_cmd = c[2];
-        let stats = Buffer::new(
+        let classify_cmds = [c[2], c[3]];
+        let stats_bytes = (STATS_TOTAL_WORDS as u64) * 4;
+        let stats_gpu = Buffer::device_local(
             ctx,
-            (8 + 2 * BINS as u64) * 4,
-            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
-            None,
+            stats_bytes,
+            vk::BufferUsageFlags::STORAGE_BUFFER
+                | vk::BufferUsageFlags::TRANSFER_DST
+                | vk::BufferUsageFlags::TRANSFER_SRC
+                | vk::BufferUsageFlags::INDIRECT_BUFFER,
         )?;
+        let stats_readback =
+            Buffer::new(ctx, stats_bytes, vk::BufferUsageFlags::TRANSFER_DST, None)?;
         let resources = Self::create_pipelines(ctx)?;
         let mut m = Self {
             ctx: ctx.clone(),
@@ -671,15 +1059,17 @@ impl Motion {
             resources,
             analysis,
             analysis_set: [vk::DescriptorSet::null(); 3],
-            classify_cmd,
-            classify_set: vk::DescriptorSet::null(),
+            classify_cmds,
+            classify_sets: [vk::DescriptorSet::null(); 2],
+            classify_slot: 0,
             canvas_sets: [vk::DescriptorSet::null(); 2],
             next_canvas_set: 0,
             compute,
             _flow_commands: flow_commands,
-            stats,
+            stats_gpu,
+            stats_readback,
             pending: None,
-            classify: None,
+            classify_in_flight: [None, None],
             lumas: Vec::new(),
             flows: Vec::new(),
             shot: None,
@@ -691,6 +1081,8 @@ impl Motion {
             next_upload: 0,
             timeline: Timeline::new(ctx)?,
             value: 0,
+            analysis_timeline: Timeline::new(ctx)?,
+            analysis_value: 0,
             flow_timeline: Timeline::new(ctx)?,
             flow_value: 0,
             pool: Arc::new(Mutex::new(Vec::new())),
@@ -700,6 +1092,7 @@ impl Motion {
             blend_scratch: None,
             blend_done: 0,
             hold_above: 0.0,
+            bench_probe: None,
         };
         m.set_hold_above(camera_hold());
         let cmds = m.compute.allocate(SLOTS as u32)?;
@@ -715,9 +1108,9 @@ impl Motion {
                 earlier: None,
             });
         }
-        let sets = m.allocate_sets(4)?;
+        let sets = m.allocate_sets(5)?;
         m.analysis_set.copy_from_slice(&sets[..3]);
-        m.classify_set = sets[3];
+        m.classify_sets.copy_from_slice(&sets[3..5]);
         let canvas_sets = m.allocate_sets(2)?;
         m.canvas_sets.copy_from_slice(&canvas_sets);
         if estimate {
@@ -733,11 +1126,26 @@ impl Motion {
     }
 
     fn create_pipelines(ctx: &Arc<DeviceContext>) -> Result<Arc<MotionPipelines>> {
+        let linear_sampler = unsafe {
+            ctx.device.create_sampler(
+                &vk::SamplerCreateInfo::default()
+                    .mag_filter(vk::Filter::LINEAR)
+                    .min_filter(vk::Filter::LINEAR)
+                    .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
+                    .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                    .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                    .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                    .max_lod(0.0),
+                None,
+            )
+        }
+        .map_err(vk_error)?;
         let mut res = MotionPipelines {
             ctx: ctx.clone(),
             layout: vk::DescriptorSetLayout::null(),
             pipeline_layout: vk::PipelineLayout::null(),
-            pipelines: [vk::Pipeline::null(); 19],
+            linear_sampler,
+            pipelines: [vk::Pipeline::null(); 34],
             descriptors: vk::DescriptorPool::null(),
         };
         let kinds = [
@@ -748,7 +1156,7 @@ impl Motion {
             vk::DescriptorType::STORAGE_IMAGE,
             vk::DescriptorType::SAMPLED_IMAGE,
             vk::DescriptorType::SAMPLED_IMAGE,
-            vk::DescriptorType::SAMPLED_IMAGE,
+            vk::DescriptorType::SAMPLER,
             vk::DescriptorType::STORAGE_BUFFER,
             vk::DescriptorType::STORAGE_BUFFER,
             vk::DescriptorType::STORAGE_BUFFER,
@@ -762,23 +1170,30 @@ impl Motion {
             vk::DescriptorType::STORAGE_BUFFER,
             vk::DescriptorType::STORAGE_BUFFER,
             // Binding 19: the pair's hold measure; binding 20: target linear RGB image; binding 21:
-            // the camera-only picture's warp.
+            // the camera-only picture's warp; bindings 22, 23: target native flow images.
             vk::DescriptorType::STORAGE_BUFFER,
             vk::DescriptorType::STORAGE_IMAGE,
             vk::DescriptorType::STORAGE_BUFFER,
+            vk::DescriptorType::STORAGE_IMAGE,
+            vk::DescriptorType::STORAGE_IMAGE,
         ];
+        let immutable_sampler = [res.linear_sampler];
         let bindings: Vec<_> = kinds
             .iter()
             .enumerate()
             .map(|(i, &ty)| {
-                vk::DescriptorSetLayoutBinding::default()
+                let mut b = vk::DescriptorSetLayoutBinding::default()
                     .binding(i as u32)
                     .descriptor_type(ty)
                     .descriptor_count(1)
-                    .stage_flags(vk::ShaderStageFlags::COMPUTE)
+                    .stage_flags(vk::ShaderStageFlags::COMPUTE);
+                if i == 7 {
+                    b = b.immutable_samplers(&immutable_sampler);
+                }
+                b
             })
             .collect();
-        let sets = (SLOTS + 7) as u32;
+        let sets = (SLOTS + 9) as u32;
         unsafe {
             res.layout = ctx
                 .device
@@ -801,11 +1216,15 @@ impl Motion {
             let sizes = [
                 vk::DescriptorPoolSize {
                     ty: vk::DescriptorType::SAMPLED_IMAGE,
-                    descriptor_count: 13 * sets,
+                    descriptor_count: 12 * sets,
+                },
+                vk::DescriptorPoolSize {
+                    ty: vk::DescriptorType::SAMPLER,
+                    descriptor_count: sets,
                 },
                 vk::DescriptorPoolSize {
                     ty: vk::DescriptorType::STORAGE_IMAGE,
-                    descriptor_count: 2 * sets,
+                    descriptor_count: 4 * sets,
                 },
                 vk::DescriptorPoolSize {
                     ty: vk::DescriptorType::STORAGE_BUFFER,
@@ -843,16 +1262,17 @@ impl Motion {
                     c"blend_align",
                 ),
                 (
-                    include_bytes!(concat!(env!("OUT_DIR"), "/motion-blend_mean.spv")).as_slice(),
-                    c"blend_mean",
+                    include_bytes!(concat!(env!("OUT_DIR"), "/motion-blend_mean_max.spv"))
+                        .as_slice(),
+                    c"blend_mean_max",
                 ),
                 (
-                    include_bytes!(concat!(env!("OUT_DIR"), "/motion-blend_max.spv")).as_slice(),
-                    c"blend_max",
+                    include_bytes!(concat!(env!("OUT_DIR"), "/motion-blend_luma.spv")).as_slice(),
+                    c"blend_luma",
                 ),
                 (
-                    include_bytes!(concat!(env!("OUT_DIR"), "/motion-blend.spv")).as_slice(),
-                    c"blend",
+                    include_bytes!(concat!(env!("OUT_DIR"), "/motion-blend_chroma.spv")).as_slice(),
+                    c"blend_chroma",
                 ),
                 (
                     include_bytes!(concat!(env!("OUT_DIR"), "/motion-synth_canvas.spv")).as_slice(),
@@ -914,6 +1334,97 @@ impl Motion {
                         include_bytes!(concat!(env!("OUT_DIR"), "/motion-est_settle.spv"))
                             .as_slice(),
                         c"est_settle",
+                        false,
+                    ),
+                    (
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-est_settle_finish.spv"))
+                            .as_slice(),
+                        c"est_settle_finish",
+                        false,
+                    ),
+                    (
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-est_upsample_l2.spv"))
+                            .as_slice(),
+                        c"est_upsample_l2",
+                        false,
+                    ),
+                    (
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-blend.spv")).as_slice(),
+                        c"blend",
+                        false,
+                    ),
+                    (
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-est_search_coarse.spv"))
+                            .as_slice(),
+                        c"est_search_coarse",
+                        false,
+                    ),
+                    (
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-est_search_l0.spv"))
+                            .as_slice(),
+                        c"est_search_l0",
+                        false,
+                    ),
+                    (
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-synth_luma.spv"))
+                            .as_slice(),
+                        c"synth_luma",
+                        false,
+                    ),
+                    (
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-synth_chroma.spv"))
+                            .as_slice(),
+                        c"synth_chroma",
+                        false,
+                    ),
+                    (
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-synth_canvas_cam.spv"))
+                            .as_slice(),
+                        c"synth_canvas_cam",
+                        false,
+                    ),
+                    (
+                        include_bytes!(concat!(
+                            env!("OUT_DIR"),
+                            "/motion-synth_canvas_cam_f16.spv"
+                        ))
+                        .as_slice(),
+                        c"synth_canvas_cam_f16",
+                        true,
+                    ),
+                    (
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-luma_exact_diff.spv"))
+                            .as_slice(),
+                        c"luma_exact_diff",
+                        false,
+                    ),
+                    (
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-dup_gate.spv")).as_slice(),
+                        c"dup_gate",
+                        false,
+                    ),
+                    (
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-dup_gate_l2.spv"))
+                            .as_slice(),
+                        c"dup_gate_l2",
+                        false,
+                    ),
+                    (
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-pair_peak.spv"))
+                            .as_slice(),
+                        c"pair_peak",
+                        false,
+                    ),
+                    (
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-classify_gate.spv"))
+                            .as_slice(),
+                        c"classify_gate",
+                        false,
+                    ),
+                    (
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-blend_mean_max_luma.spv"))
+                            .as_slice(),
+                        c"blend_mean_max_luma",
                         false,
                     ),
                 ])
@@ -1045,53 +1556,53 @@ impl Motion {
             ..Default::default()
         }
     }
-    /// Writes bindings: images (binding, view, layout kind), buffers (binding, buffer).
+    /// Writes bindings: images (binding, view), buffers (binding, buffer) without heap allocations.
     fn bind(
         &self,
         set: vk::DescriptorSet,
         images: &[(u32, vk::ImageView)],
         buffers: &[(u32, &Buffer)],
     ) {
-        let infos: Vec<_> = images
-            .iter()
-            .map(|(_, v)| {
-                [vk::DescriptorImageInfo::default()
-                    .image_view(*v)
-                    .image_layout(vk::ImageLayout::GENERAL)]
-            })
-            .collect();
-        let binfos: Vec<_> = buffers
-            .iter()
-            .map(|(_, b)| {
-                [vk::DescriptorBufferInfo::default()
-                    .buffer(b.handle)
-                    .range(b.size)]
-            })
-            .collect();
-        let mut writes = Vec::new();
-        for ((binding, _), info) in images.iter().zip(&infos) {
-            writes.push(
-                vk::WriteDescriptorSet::default()
-                    .dst_set(set)
-                    .dst_binding(*binding)
-                    .descriptor_type(if *binding == 4 || *binding == 20 {
-                        vk::DescriptorType::STORAGE_IMAGE
-                    } else {
-                        vk::DescriptorType::SAMPLED_IMAGE
-                    })
-                    .image_info(info),
-            );
+        assert!(images.len() <= 16 && buffers.len() <= 8);
+        let mut infos = [vk::DescriptorImageInfo::default(); 16];
+        for (slot, &(_, v)) in infos.iter_mut().zip(images.iter()) {
+            *slot = vk::DescriptorImageInfo::default()
+                .image_view(v)
+                .image_layout(vk::ImageLayout::GENERAL);
         }
-        for ((binding, _), info) in buffers.iter().zip(&binfos) {
-            writes.push(
-                vk::WriteDescriptorSet::default()
-                    .dst_set(set)
-                    .dst_binding(*binding)
-                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                    .buffer_info(info),
-            );
+        let mut binfos = [vk::DescriptorBufferInfo::default(); 8];
+        for (slot, &(_, b)) in binfos.iter_mut().zip(buffers.iter()) {
+            *slot = vk::DescriptorBufferInfo::default()
+                .buffer(b.handle)
+                .range(b.size);
         }
-        unsafe { self.ctx.device.update_descriptor_sets(&writes, &[]) };
+        let mut writes = [vk::WriteDescriptorSet::default(); 24];
+        let mut count = 0usize;
+        for (i, &(binding, _)) in images.iter().enumerate() {
+            writes[count] = vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(binding)
+                .descriptor_type(if matches!(binding, 4 | 20 | 22 | 23) {
+                    vk::DescriptorType::STORAGE_IMAGE
+                } else {
+                    vk::DescriptorType::SAMPLED_IMAGE
+                })
+                .image_info(std::slice::from_ref(&infos[i]));
+            count += 1;
+        }
+        for (i, &(binding, _)) in buffers.iter().enumerate() {
+            writes[count] = vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(binding)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(std::slice::from_ref(&binfos[i]));
+            count += 1;
+        }
+        unsafe {
+            self.ctx
+                .device
+                .update_descriptor_sets(&writes[..count], &[])
+        };
     }
     fn submit(
         &mut self,
@@ -1100,6 +1611,48 @@ impl Motion {
         waits: &[(vk::Semaphore, u64)],
     ) -> Result<u64> {
         self.submit_counted(family, cmd, waits, false)
+    }
+    fn submit_analysis(
+        &mut self,
+        cmd: vk::CommandBuffer,
+        waits: &[(vk::Semaphore, u64)],
+    ) -> Result<u64> {
+        let timeline = self.analysis_timeline.handle;
+        let next = self.analysis_value + 1;
+        let waits_info: Vec<_> = waits
+            .iter()
+            .map(|&(s, v)| {
+                vk::SemaphoreSubmitInfo::default()
+                    .semaphore(s)
+                    .value(v)
+                    .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            })
+            .collect();
+        let signals = [vk::SemaphoreSubmitInfo::default()
+            .semaphore(timeline)
+            .value(next)
+            .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+        let commands = [vk::CommandBufferSubmitInfo::default().command_buffer(cmd)];
+        let ctx = &self.ctx;
+        let queue = ctx.analysis_queue;
+        let lock = ctx.lock_queue(queue);
+        let r = unsafe {
+            ctx.device.queue_submit2(
+                queue,
+                &[vk::SubmitInfo2::default()
+                    .wait_semaphore_infos(&waits_info)
+                    .signal_semaphore_infos(&signals)
+                    .command_buffer_infos(&commands)],
+                vk::Fence::null(),
+            )
+        };
+        drop(lock);
+        if let Err(e) = r {
+            self.uncertain = true;
+            return Err(vk_error(e));
+        }
+        self.analysis_value = next;
+        Ok(next)
     }
     /// `flow`: signals the flow accelerator's counter instead of the compute one.
     fn submit_counted(
@@ -1129,11 +1682,12 @@ impl Motion {
             .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
         let commands = [vk::CommandBufferSubmitInfo::default().command_buffer(cmd)];
         let ctx = &self.ctx;
-        let lock = ctx
-            .submit_lock
-            .lock()
-            .map_err(|_| Error::Invalid("Vulkan submit lock poisoned".into()))?;
-        let queue = unsafe { ctx.device.get_device_queue(family, 0) };
+        let queue = if flow || family != ctx.compute_family {
+            unsafe { ctx.device.get_device_queue(family, 0) }
+        } else {
+            ctx.compute_queue
+        };
+        let lock = ctx.lock_queue(queue);
         let r = unsafe {
             ctx.device.queue_submit2(
                 queue,
@@ -1189,25 +1743,36 @@ impl Motion {
 
     /// Measures the pair a → b, waiting for the accelerator (a few milliseconds at 1080p).
     pub fn analyze(&mut self, a: &GpuFrame, b: &GpuFrame) -> Result<Pair> {
-        self.begin(a, b)?;
-        loop {
-            let pending = self.pending.as_ref().unwrap();
-            let timeline = match &pending.stage {
-                AnalysisStage::Flow { .. } => &self.flow_timeline,
-                AnalysisStage::Stats => &self.timeline,
-            };
-            timeline
-                .wait(pending.value)
-                .inspect_err(|_| self.uncertain = true)?;
-            if let Some(pair) = self.poll()? {
-                if let Some(c) = self.classify.take() {
-                    self.timeline
-                        .wait(c.value)
-                        .inspect_err(|_| self.uncertain = true)?;
-                }
-                return Ok(pair);
+        self.analyze_with_detail(a, b, AnalysisDetail::Full)
+    }
+    pub fn analyze_with_detail(
+        &mut self,
+        a: &GpuFrame,
+        b: &GpuFrame,
+        detail: AnalysisDetail,
+    ) -> Result<Pair> {
+        self.begin_with_detail(a, b, detail)?;
+        let pending = self.pending.as_ref().unwrap();
+        let timeline = match pending.stage {
+            AnalysisStage::Stats {
+                on_analysis_queue: true,
+            } => &self.analysis_timeline,
+            AnalysisStage::Stats {
+                on_analysis_queue: false,
+            } => &self.timeline,
+        };
+        timeline
+            .wait(pending.value)
+            .inspect_err(|_| self.uncertain = true)?;
+        let pair = self.poll()?.expect("timeline signaled stats completion");
+        for slot in &mut self.classify_in_flight {
+            if let Some(c) = slot.take() {
+                self.timeline
+                    .wait(c.value)
+                    .inspect_err(|_| self.uncertain = true)?;
             }
         }
+        Ok(pair)
     }
     /// Whether an analysis is in flight; one at a time, since the session's bindings are shared.
     pub fn busy(&self) -> bool {
@@ -1233,8 +1798,10 @@ impl Motion {
                 slot.held.clear();
             }
         }
-        if self.classify.as_ref().is_some_and(|c| c.value <= reached) {
-            self.classify = None;
+        for slot in &mut self.classify_in_flight {
+            if slot.as_ref().is_some_and(|c| c.value <= reached) {
+                *slot = None;
+            }
         }
     }
     /// The analysis begun last, once the device finished it; never waits.
@@ -1243,10 +1810,13 @@ impl Motion {
         let Some(pending) = &self.pending else {
             return Ok(None);
         };
-        // Flow waits on `flow_timeline`; Stats waits on the compute `timeline`.
-        let timeline = match &pending.stage {
-            AnalysisStage::Flow { .. } => &self.flow_timeline,
-            AnalysisStage::Stats => &self.timeline,
+        let timeline = match pending.stage {
+            AnalysisStage::Stats {
+                on_analysis_queue: true,
+            } => &self.analysis_timeline,
+            AnalysisStage::Stats {
+                on_analysis_queue: false,
+            } => &self.timeline,
         };
         let reached = unsafe { self.ctx.device.get_semaphore_counter_value(timeline.handle) }
             .map_err(vk_error)?;
@@ -1254,34 +1824,11 @@ impl Motion {
             return Ok(None);
         }
         let analysis = self.pending.take().unwrap();
-        match analysis.stage {
-            AnalysisStage::Flow { stats: cmd } => {
-                // Already reached: never blocks the queue, and makes the flow's writes visible.
-                let flowed = [(self.flow_timeline.handle, analysis.value)];
-                let done = match self.submit(self.ctx.compute_family, cmd, &flowed) {
-                    Ok(done) => done,
-                    Err(e) => {
-                        // The engine is uncertain now: the analysis stays, leaked with the rest.
-                        self.pending = Some(Analysis {
-                            stage: AnalysisStage::Flow { stats: cmd },
-                            ..analysis
-                        });
-                        return Err(e);
-                    }
-                };
-                self.pending = Some(Analysis {
-                    value: done,
-                    stage: AnalysisStage::Stats,
-                    ..analysis
-                });
-                Ok(None)
-            }
-            AnalysisStage::Stats => match analysis.flow {
-                Some(flow) => self.finish(analysis.a, analysis.b, flow),
-                None => Ok(Some(
-                    self.finish_diff(analysis.a.identity(), analysis.b.identity())?,
-                )),
-            },
+        match analysis.flow {
+            Some(flow) => self.finish(analysis.a, analysis.b, flow, analysis.detail),
+            None => Ok(Some(
+                self.finish_diff(analysis.a.identity(), analysis.b.identity())?,
+            )),
         }
     }
     /// Starts measuring luma difference between `a` and `b` via compute shader only (no NVOF).
@@ -1294,20 +1841,27 @@ impl Motion {
         if self.pending.is_some() {
             return Err(Error::Invalid("motion analysis already in flight".into()));
         }
-        if let Some(prev) = self.classify.take() {
-            self.timeline
-                .wait(prev.value)
-                .inspect_err(|_| self.uncertain = true)?;
+        for slot in &mut self.classify_in_flight {
+            if let Some(prev) = slot.take() {
+                self.timeline
+                    .wait(prev.value)
+                    .inspect_err(|_| self.uncertain = true)?;
+            }
         }
         let d = self.ctx.device.clone();
         let p = self.params(a);
         let cmd = self.analysis[2];
         let set = self.analysis_set[2];
-        self.bind(set, &[(0, a.luma), (2, b.luma)], &[(8, &self.stats)]);
+        self.bind(set, &[(0, a.luma), (2, b.luma)], &[(8, &self.stats_gpu)]);
         self.record(cmd)?;
+        if let Some(bp) = self.bench_probe.as_mut() {
+            bp.reset_range(cmd, 15, 2);
+            bp.mark(cmd, 15);
+            bp.mask |= BENCH_PAIR_MASK;
+        }
         unsafe {
-            d.cmd_fill_buffer(cmd, self.stats.handle, 0, vk::WHOLE_SIZE, 0);
-            compute_barrier(&d, cmd);
+            d.cmd_fill_buffer(cmd, self.stats_gpu.handle, 0, vk::WHOLE_SIZE, 0);
+            transfer_to_compute_barrier(&d, cmd);
             d.cmd_bind_pipeline(
                 cmd,
                 vk::PipelineBindPoint::COMPUTE,
@@ -1335,7 +1889,33 @@ impl Motion {
                 self.height.div_ceil(step).div_ceil(8),
                 1,
             );
-            compute_barrier(&d, cmd);
+            let to_copy = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)];
+            d.cmd_pipeline_barrier2(
+                cmd,
+                &vk::DependencyInfo::default().memory_barriers(&to_copy),
+            );
+            d.cmd_copy_buffer(
+                cmd,
+                self.stats_gpu.handle,
+                self.stats_readback.handle,
+                &[vk::BufferCopy::default().size((10 + 32) * 4)],
+            );
+            let to_host = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+                .dst_access_mask(vk::AccessFlags2::HOST_READ)];
+            d.cmd_pipeline_barrier2(
+                cmd,
+                &vk::DependencyInfo::default().memory_barriers(&to_host),
+            );
+            if let Some(bp) = self.bench_probe.as_ref() {
+                bp.mark(cmd, 16);
+            }
             d.end_command_buffer(cmd).map_err(vk_error)?;
         }
         let compute_family = self.ctx.compute_family;
@@ -1346,19 +1926,31 @@ impl Motion {
                     b: b.clone(),
                     flow: None,
                     value: done,
-                    stage: AnalysisStage::Stats,
+                    stage: AnalysisStage::Stats {
+                        on_analysis_queue: false,
+                    },
+                    detail: AnalysisDetail::Full,
+                    _earlier: None,
                 });
                 Ok(())
             }
             Err(e) => {
                 let compute = self.value;
-                self.release_after([a.lease.clone(), b.lease.clone()], compute, 0);
+                self.release_after([a.lease.clone(), b.lease.clone()], compute, 0, 0);
                 Err(e)
             }
         }
     }
     /// Starts measuring the pair a → b without waiting; `poll` returns it.
     pub fn begin(&mut self, a: &GpuFrame, b: &GpuFrame) -> Result<()> {
+        self.begin_with_detail(a, b, AnalysisDetail::Full)
+    }
+    pub fn begin_with_detail(
+        &mut self,
+        a: &GpuFrame,
+        b: &GpuFrame,
+        detail: AnalysisDetail,
+    ) -> Result<()> {
         if !self.has_flow() {
             return self.begin_diff(a, b);
         }
@@ -1370,44 +1962,57 @@ impl Motion {
         if self.pending.is_some() {
             return Err(Error::Invalid("motion analysis already in flight".into()));
         }
-        // Lumas: keep the two most recent, so a chain of pairs converts each picture once; the
-        // device finished with the others (no analysis in flight).
-        let (keep, spare): (Vec<_>, Vec<_>) = std::mem::take(&mut self.lumas)
-            .into_iter()
-            .partition(|(id, _)| *id == a.identity() || *id == b.identity());
-        self.lumas = keep;
-        let mut spare: Vec<Plane> = spare.into_iter().map(|(_, p)| p).collect();
+        let want_nvof = self.of.is_some() && !detail.coarse_flow() && a.identity() != b.identity();
+        let skip_luma = !want_nvof
+            && self.scale == 1
+            && a.format == vk::Format::G8_B8R8_2PLANE_420_UNORM
+            && b.format == vk::Format::G8_B8R8_2PLANE_420_UNORM
+            && self.width >= 32
+            && self.height >= 32;
         let mut fresh = Vec::new();
-        for f in [a, b] {
-            if !self.lumas.iter().any(|(id, _)| *id == f.identity()) {
-                let p = match spare.pop() {
-                    Some(p) => p,
-                    None => Plane::new(
-                        &self.ctx,
-                        self.flow_extent,
-                        vk::Format::R8_UNORM,
-                        vk::Format::R8_UNORM,
-                        if self.of.is_some() {
-                            vk::OpticalFlowUsageFlagsNV::INPUT
-                        } else {
-                            vk::OpticalFlowUsageFlagsNV::empty()
-                        },
-                        vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::SAMPLED,
-                    )?,
-                };
-                fresh.push((f, p.image, p.native));
-                self.lumas.push((f.identity(), p));
+        if !skip_luma {
+            // Lumas: keep the two most recent, so a chain of pairs converts each picture once; the
+            // device finished with the others (no analysis in flight).
+            let (keep, spare): (Vec<_>, Vec<_>) = std::mem::take(&mut self.lumas)
+                .into_iter()
+                .partition(|(id, _)| *id == a.identity() || *id == b.identity());
+            self.lumas = keep;
+            let mut spare: Vec<Plane> = spare.into_iter().map(|(_, p)| p).collect();
+            for f in [a, b] {
+                if !self.lumas.iter().any(|(id, _)| *id == f.identity()) {
+                    let p = match spare.pop() {
+                        Some(p) => p,
+                        None => Plane::new(
+                            &self.ctx,
+                            self.flow_extent,
+                            vk::Format::R8_UNORM,
+                            vk::Format::R8_UNORM,
+                            if self.of.is_some() {
+                                vk::OpticalFlowUsageFlagsNV::INPUT
+                            } else {
+                                vk::OpticalFlowUsageFlagsNV::empty()
+                            },
+                            vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::SAMPLED,
+                        )?,
+                    };
+                    fresh.push((f, p.image, p.native));
+                    self.lumas.push((f.identity(), p));
+                }
             }
         }
         keep_two_idle(&mut self.flows);
-        let flow = match self.flows.iter().find(|f| Arc::strong_count(f) == 1) {
+        let flow = match self
+            .flows
+            .iter()
+            .find(|f| f.is_nvof == want_nvof && Arc::strong_count(f) == 1)
+        {
             Some(f) => {
                 f.classify_ready.store(0, Ordering::Release);
                 f.clone()
             }
             None => {
-                // Our estimator copies its vectors in, in the shader format.
-                let (format, nv, usage) = if self.of.is_some() {
+                // Our estimator writes vectors directly as storage images in `R16G16_SINT`.
+                let (format, nv, usage) = if want_nvof {
                     (
                         FLOW,
                         vk::OpticalFlowUsageFlagsNV::OUTPUT,
@@ -1417,7 +2022,7 @@ impl Motion {
                     (
                         vk::Format::R16G16_SINT,
                         vk::OpticalFlowUsageFlagsNV::empty(),
-                        vk::ImageUsageFlags::TRANSFER_DST,
+                        vk::ImageUsageFlags::STORAGE,
                     )
                 };
                 let usage =
@@ -1443,7 +2048,7 @@ impl Motion {
                     warp: Buffer::device_local(
                         &self.ctx,
                         self.vectors().width as u64 * self.vectors().height as u64 * 8 + 4,
-                        vk::BufferUsageFlags::STORAGE_BUFFER,
+                        vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC,
                     )?,
                     hold: Buffer::device_local(
                         &self.ctx,
@@ -1452,6 +2057,7 @@ impl Motion {
                             | vk::BufferUsageFlags::TRANSFER_DST
                             | vk::BufferUsageFlags::TRANSFER_SRC,
                     )?,
+                    is_nvof: want_nvof,
                     classified: std::sync::atomic::AtomicU64::new(0),
                     classify_ready: std::sync::atomic::AtomicU64::new(0),
                 });
@@ -1459,28 +2065,37 @@ impl Motion {
                 f
             }
         };
-        let luma_a = self.luma_view(a.identity());
-        let luma_b = self.luma_view(b.identity());
+        let (luma_a, luma_b) = if skip_luma {
+            (a.luma, b.luma)
+        } else {
+            (self.luma_view(a.identity()), self.luma_view(b.identity()))
+        };
         let d = self.ctx.device.clone();
         let p = self.params(a);
-        // 1. Lumas on the compute queue.
         let cmd = self.analysis[0];
         self.record(cmd)?;
+        if let Some(bp) = self.bench_probe.as_mut() {
+            bp.reset_range(cmd, 0, 2);
+            bp.mark(cmd, 0);
+            bp.mask |= BENCH_LUMA_MASK;
+        }
         unsafe {
             barrier_general(&d, cmd, &[flow.fwd.image, flow.bwd.image]);
-            barrier_general(&d, cmd, &fresh.iter().map(|f| f.1).collect::<Vec<_>>());
-            d.cmd_bind_pipeline(
-                cmd,
-                vk::PipelineBindPoint::COMPUTE,
-                self.resources.pipelines[0],
-            );
-            d.cmd_push_constants(
-                cmd,
-                self.resources.pipeline_layout,
-                vk::ShaderStageFlags::COMPUTE,
-                0,
-                p.bytes(),
-            );
+            if !fresh.is_empty() {
+                barrier_general(&d, cmd, &fresh.iter().map(|f| f.1).collect::<Vec<_>>());
+                d.cmd_bind_pipeline(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.resources.pipelines[0],
+                );
+                d.cmd_push_constants(
+                    cmd,
+                    self.resources.pipeline_layout,
+                    vk::ShaderStageFlags::COMPUTE,
+                    0,
+                    p.bytes(),
+                );
+            }
         }
         // One luma per descriptor set; at most two fresh pictures.
         for (i, (f, _, view)) in fresh.iter().enumerate() {
@@ -1503,56 +2118,315 @@ impl Motion {
                 );
             }
         }
+        if let Some(bp) = self.bench_probe.as_ref() {
+            bp.mark(cmd, 1);
+        }
+        if !want_nvof {
+            // Native estimator (or NVOF CameraOnly/SteadyOnly/LockOnly): single submit with
+            // 2-level indirect duplicate gate and fused indirect `classify` + `warp_*`.
+            let earlier = if detail != AnalysisDetail::LockOnly
+                && self
+                    .analysed
+                    .is_some_and(|last| last.contains(&a.identity()))
+            {
+                self.shot.as_ref().and_then(|(s, f)| {
+                    (*s == self.shots && !Arc::ptr_eq(f, &flow)).then(|| f.clone())
+                })
+            } else {
+                None
+            };
+            let precomputed = self.native_indirect_table(detail.coarse_flow());
+            let pre_bytes: &[u8] = unsafe {
+                std::slice::from_raw_parts(precomputed.as_ptr().cast(), precomputed.len() * 4)
+            };
+            let set_stats = self.analysis_set[2];
+            self.bind(
+                set_stats,
+                &[
+                    (0, a.luma),
+                    (2, b.luma),
+                    (5, flow.fwd.shader),
+                    (6, flow.bwd.shader),
+                    (11, a.luma),
+                    (12, a.chroma),
+                    (13, b.luma),
+                    (14, b.chroma),
+                ],
+                &[
+                    (8, &self.stats_gpu),
+                    (10, &flow.evidence),
+                    (19, &flow.hold),
+                    (21, &flow.warp),
+                ],
+            );
+            let est_handle = self.estimator.as_ref().unwrap().vectors.handle;
+            let est_cam_off = self.estimator.as_ref().unwrap().camera_at(0) * 4;
+            unsafe {
+                d.cmd_fill_buffer(
+                    cmd,
+                    self.stats_gpu.handle,
+                    0,
+                    (STATS_PRECOMPUTED * 4) as u64,
+                    0,
+                );
+                d.cmd_update_buffer(
+                    cmd,
+                    self.stats_gpu.handle,
+                    (STATS_PRECOMPUTED * 4) as u64,
+                    pre_bytes,
+                );
+                d.cmd_fill_buffer(cmd, est_handle, est_cam_off, 8, 0);
+                let hold_fill = if earlier.is_some() {
+                    16
+                } else {
+                    vk::WHOLE_SIZE
+                };
+                d.cmd_fill_buffer(cmd, flow.hold.handle, 0, hold_fill, 0);
+                if let Some(e) = &earlier {
+                    d.cmd_copy_buffer(cmd, e.hold.handle, flow.hold.handle, &[HOLD_CARRY]);
+                }
+                transfer_to_compute_barrier(&d, cmd);
+                d.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.resources.pipeline_layout,
+                    0,
+                    &[set_stats],
+                    &[],
+                );
+                d.cmd_bind_pipeline(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.resources.pipelines[28],
+                );
+                d.cmd_push_constants(
+                    cmd,
+                    self.resources.pipeline_layout,
+                    vk::ShaderStageFlags::COMPUTE,
+                    0,
+                    p.bytes(),
+                );
+                d.cmd_dispatch(cmd, self.width.div_ceil(32), self.height.div_ceil(8), 1);
+                compute_barrier(&d, cmd);
+                let mut p_gate = p;
+                p_gate.count = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 12);
+                d.cmd_bind_pipeline(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.resources.pipelines[29],
+                );
+                d.cmd_push_constants(
+                    cmd,
+                    self.resources.pipeline_layout,
+                    vk::ShaderStageFlags::COMPUTE,
+                    0,
+                    p_gate.bytes(),
+                );
+                d.cmd_dispatch(cmd, 1, 1, 1);
+                compute_to_indirect_barrier(&d, cmd);
+            }
+            self.record_estimated_flow_into(
+                cmd,
+                a.identity(),
+                b.identity(),
+                &flow,
+                [luma_a, luma_b],
+                &p,
+                detail.coarse_flow(),
+            );
+            self.record_stats_into(cmd, a, b, &flow, &p, true);
+            if detail != AnalysisDetail::LockOnly {
+                let layout = self.resources.pipeline_layout;
+                let mut p_cg = p;
+                p_cg.count = 1 << 11;
+                p_cg.local = (1 << 13) | (1 << 14) | (1 << 15);
+                p_cg.flags = match detail {
+                    AnalysisDetail::AllMode => 1,
+                    AnalysisDetail::SteadyOnly => 2,
+                    AnalysisDetail::Full
+                    | AnalysisDetail::CameraOnly
+                    | AnalysisDetail::LockOnly => 0,
+                };
+                let mut p_cls = p;
+                p_cls.hold_above = self.hold_above;
+                p_cls.flags = match detail {
+                    AnalysisDetail::AllMode => 5,
+                    AnalysisDetail::Full => 4,
+                    AnalysisDetail::SteadyOnly => 2,
+                    AnalysisDetail::CameraOnly | AnalysisDetail::LockOnly => 0,
+                } | 8;
+                unsafe {
+                    compute_barrier(&d, cmd);
+                    d.cmd_bind_descriptor_sets(
+                        cmd,
+                        vk::PipelineBindPoint::COMPUTE,
+                        layout,
+                        0,
+                        &[set_stats],
+                        &[],
+                    );
+                    d.cmd_bind_pipeline(
+                        cmd,
+                        vk::PipelineBindPoint::COMPUTE,
+                        self.resources.pipelines[32],
+                    );
+                    d.cmd_push_constants(
+                        cmd,
+                        layout,
+                        vk::ShaderStageFlags::COMPUTE,
+                        0,
+                        p_cg.bytes(),
+                    );
+                    d.cmd_dispatch(cmd, 1, 1, 1);
+                    compute_to_indirect_barrier(&d, cmd);
+                    if let Some(bp) = self.bench_probe.as_mut() {
+                        bp.reset_range(cmd, 17, 5);
+                        bp.mark(cmd, 17);
+                        bp.mask |= BENCH_CLASSIFY_MASK;
+                    }
+                    d.cmd_bind_pipeline(
+                        cmd,
+                        vk::PipelineBindPoint::COMPUTE,
+                        self.resources.pipelines[3],
+                    );
+                    d.cmd_push_constants(
+                        cmd,
+                        layout,
+                        vk::ShaderStageFlags::COMPUTE,
+                        0,
+                        p_cls.bytes(),
+                    );
+                    d.cmd_dispatch_indirect(cmd, self.stats_gpu.handle, indirect_offset(11));
+                    compute_barrier(&d, cmd);
+                    let warp_slots = [13u32, 14, 15];
+                    for (idx, (&pipeline, slot_id)) in self.resources.pipelines[11..14]
+                        .iter()
+                        .zip(warp_slots)
+                        .enumerate()
+                    {
+                        if let Some(bp) = self.bench_probe.as_ref() {
+                            bp.mark(cmd, 18 + idx as u32);
+                        }
+                        d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
+                        d.cmd_dispatch_indirect(
+                            cmd,
+                            self.stats_gpu.handle,
+                            indirect_offset(slot_id),
+                        );
+                        compute_barrier(&d, cmd);
+                    }
+                    if let Some(bp) = self.bench_probe.as_ref() {
+                        bp.mark(cmd, 21);
+                    }
+                }
+            }
+            unsafe { d.end_command_buffer(cmd) }.map_err(vk_error)?;
+            let compute_family = self.ctx.compute_family;
+            let mut waits = vec![a.ready, b.ready];
+            if earlier.is_some() {
+                for slot in self.classify_in_flight.iter().flatten() {
+                    waits.push((self.timeline.handle, slot.value));
+                }
+            }
+            match self.submit(compute_family, cmd, &waits) {
+                Ok(done) => {
+                    flow.classified.store(0, Ordering::Release);
+                    self.pending = Some(Analysis {
+                        a: a.clone(),
+                        b: b.clone(),
+                        flow: Some(flow),
+                        value: done,
+                        stage: AnalysisStage::Stats {
+                            on_analysis_queue: false,
+                        },
+                        detail,
+                        _earlier: earlier,
+                    });
+                    return Ok(());
+                }
+                Err(e) => {
+                    let (compute, analysis, flowed) =
+                        (self.value, self.analysis_value, self.flow_value);
+                    self.release_after(
+                        [a.lease.clone(), b.lease.clone()],
+                        compute,
+                        analysis,
+                        flowed,
+                    );
+                    return Err(e);
+                }
+            }
+        }
+        let luma_a_img = self.luma_image(a.identity());
+        let luma_b_img = self.luma_image(b.identity());
+        let flow_family = self.ctx.optical_flow.unwrap().0;
+        if flow_family != self.ctx.compute_family {
+            qf_transfer_barrier(
+                &d,
+                cmd,
+                &[luma_a_img, luma_b_img, flow.fwd.image, flow.bwd.image],
+                (
+                    self.ctx.compute_family,
+                    vk::PipelineStageFlags2::ALL_COMMANDS,
+                    vk::AccessFlags2::MEMORY_WRITE,
+                ),
+                (
+                    flow_family,
+                    vk::PipelineStageFlags2::NONE,
+                    vk::AccessFlags2::NONE,
+                ),
+            );
+        }
         unsafe { d.end_command_buffer(cmd) }.map_err(vk_error)?;
         let compute_family = self.ctx.compute_family;
         let run = self
             .submit(compute_family, cmd, &[a.ready, b.ready])
             .and_then(|lumas_done| {
-                self.flow_and_stats(a, b, &flow, [luma_a, luma_b], lumas_done, &p)
+                let flowed = self.accelerated_flow(
+                    &flow,
+                    [luma_a, luma_b],
+                    [luma_a_img, luma_b_img],
+                    lumas_done,
+                )?;
+                let stats_cmd = self.record_stats(a, b, &flow, &p)?;
+                self.submit_analysis(stats_cmd, &[(self.flow_timeline.handle, flowed)])
             });
         match run {
-            Ok((flowed, cmd)) => {
+            Ok(stats_done) => {
                 flow.classified.store(0, Ordering::Release);
                 self.pending = Some(Analysis {
                     a: a.clone(),
                     b: b.clone(),
                     flow: Some(flow),
-                    value: flowed,
-                    stage: AnalysisStage::Flow { stats: cmd },
+                    value: stats_done,
+                    stage: AnalysisStage::Stats {
+                        on_analysis_queue: true,
+                    },
+                    detail,
+                    _earlier: None,
                 });
                 Ok(())
             }
             Err(e) => {
                 // Everything submitted so far, this analysis's passes included.
-                let (compute, flowed) = (self.value, self.flow_value);
-                self.release_after([a.lease.clone(), b.lease.clone()], compute, flowed);
+                let (compute, analysis, flowed) =
+                    (self.value, self.analysis_value, self.flow_value);
+                self.release_after(
+                    [a.lease.clone(), b.lease.clone()],
+                    compute,
+                    analysis,
+                    flowed,
+                );
                 Err(e)
             }
         }
-    }
-    /// Steps 2 and 3 of [`Motion::begin`]: the flow (submitted after the lumas) and the recorded
-    /// statistics pass. Returns the flow's value and the statistics command.
-    fn flow_and_stats(
-        &mut self,
-        a: &GpuFrame,
-        b: &GpuFrame,
-        flow: &Arc<PairFlow>,
-        [luma_a, luma_b]: [vk::ImageView; 2],
-        lumas_done: u64,
-        p: &Params,
-    ) -> Result<(u64, vk::CommandBuffer)> {
-        // 2. Flow both ways, on the accelerator or with our estimator on the compute queue.
-        let flowed = match self.of.as_ref() {
-            Some(_) => self.accelerated_flow(flow, [luma_a, luma_b], lumas_done)?,
-            None => self.estimated_flow(flow, [luma_a, luma_b], lumas_done, p)?,
-        };
-        Ok((flowed, self.record_stats(a, b, flow, p)?))
     }
     /// The accelerator's flow both ways; returns the flow counter's value.
     fn accelerated_flow(
         &mut self,
         flow: &Arc<PairFlow>,
         [luma_a, luma_b]: [vk::ImageView; 2],
+        [luma_a_img, luma_b_img]: [vk::Image; 2],
         lumas_done: u64,
     ) -> Result<u64> {
         let d = self.ctx.device.clone();
@@ -1578,15 +2452,60 @@ impl Motion {
         bind(B::BACKWARD_FLOW_VECTOR, flow.bwd.native)?;
         let cmd = self.analysis[1];
         self.record(cmd)?;
+        if let Some(p) = self.bench_probe.as_mut() {
+            p.reset_flow(cmd);
+            p.mark_flow(cmd, 0);
+            p.mask |= BENCH_NVOF_MASK;
+        }
+        let flow_family = self.ctx.optical_flow.unwrap().0;
+        let qf_imgs = [luma_a_img, luma_b_img, flow.fwd.image, flow.bwd.image];
+        if flow_family != self.ctx.compute_family {
+            qf_transfer_barrier(
+                &d,
+                cmd,
+                &qf_imgs,
+                (
+                    self.ctx.compute_family,
+                    vk::PipelineStageFlags2::NONE,
+                    vk::AccessFlags2::NONE,
+                ),
+                (
+                    flow_family,
+                    vk::PipelineStageFlags2::OPTICAL_FLOW_NV,
+                    vk::AccessFlags2::OPTICAL_FLOW_READ_NV
+                        | vk::AccessFlags2::OPTICAL_FLOW_WRITE_NV,
+                ),
+            );
+        }
         unsafe {
             (fp.cmd_optical_flow_execute_nv)(
                 cmd,
                 self.session,
                 &vk::OpticalFlowExecuteInfoNV::default(),
             );
+            if let Some(p) = self.bench_probe.as_ref() {
+                p.mark_flow(cmd, 1);
+            }
+            if flow_family != self.ctx.compute_family {
+                qf_transfer_barrier(
+                    &d,
+                    cmd,
+                    &qf_imgs,
+                    (
+                        flow_family,
+                        vk::PipelineStageFlags2::OPTICAL_FLOW_NV,
+                        vk::AccessFlags2::OPTICAL_FLOW_READ_NV
+                            | vk::AccessFlags2::OPTICAL_FLOW_WRITE_NV,
+                    ),
+                    (
+                        self.ctx.compute_family,
+                        vk::PipelineStageFlags2::NONE,
+                        vk::AccessFlags2::NONE,
+                    ),
+                );
+            }
             d.end_command_buffer(cmd).map_err(vk_error)?;
         }
-        let flow_family = self.ctx.optical_flow.unwrap().0;
         let flowed = self.submit_counted(
             flow_family,
             cmd,
@@ -1595,32 +2514,98 @@ impl Motion {
         )?;
         Ok(flowed)
     }
-    /// Our estimator's flow both ways on the compute queue, where the card has no accelerator:
-    /// block matching on a luma pyramid, coarse to fine, written as the accelerator's vectors.
-    /// Returns the flow counter's value.
-    fn estimated_flow(
+    fn native_indirect_table(&self, coarse_only: bool) -> [u32; INDIRECT_SLOTS * 3] {
+        let est = self.estimator.as_ref().unwrap();
+        let mut table = [0u32; INDIRECT_SLOTS * 3];
+        let mut set_slot = |slot: usize, x: u32, y: u32, z: u32| {
+            table[slot * 3] = x;
+            table[slot * 3 + 1] = y;
+            table[slot * 3 + 2] = z;
+        };
+        for (n, (level, radius, step)) in GLOBAL_SEARCH.into_iter().enumerate() {
+            let e = est.levels[level].0;
+            let num_cands = (2 * radius + 1).pow(2) + u32::from(n == 0);
+            let cands_per_wg = if num_cands <= 32 { 32 } else { 16 };
+            let cols = (e.width / 2 / step).max(1);
+            let rows = (e.height / 2 / step).max(1);
+            let slot = match n {
+                0 => 0,
+                1 => 3,
+                _ => 4,
+            };
+            set_slot(
+                slot,
+                cols.div_ceil(16),
+                rows.div_ceil(16),
+                num_cands.div_ceil(cands_per_wg),
+            );
+        }
+        set_slot(1, 1, 1, 1);
+        set_slot(2, 64, 1, 1);
+        for k in (if coarse_only { 2 } else { 0 })..LEVELS {
+            let g = Estimator::grid(est.levels[k].0);
+            match k {
+                3 => set_slot(5, g.0.div_ceil(4), g.1.div_ceil(4), 1),
+                2 => set_slot(6, g.0.div_ceil(8), g.1.div_ceil(8), 1),
+                1 => set_slot(7, g.0.div_ceil(8), g.1.div_ceil(8), 1),
+                0 => set_slot(8, g.0.div_ceil(16), g.1.div_ceil(8), 1),
+                _ => {}
+            }
+        }
+        if coarse_only {
+            let g0 = Estimator::grid(est.levels[0].0);
+            set_slot(9, g0.0.div_ceil(8), g0.1.div_ceil(8), 1);
+        }
+        let v = self.vectors();
+        set_slot(10, v.width.div_ceil(8), v.height.div_ceil(8), 1);
+        set_slot(11, v.width.div_ceil(8), v.height.div_ceil(8), 1);
+        let step = self.scale * self.grid;
+        set_slot(
+            12,
+            self.width.div_ceil(step).div_ceil(8),
+            self.height.div_ceil(step).div_ceil(8),
+            1,
+        );
+        set_slot(13, v.width.div_ceil(8), v.height.div_ceil(8), 1);
+        set_slot(14, v.height, 1, 1);
+        set_slot(15, v.width, 1, 1);
+        table
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn record_estimated_flow_into(
         &mut self,
+        cmd: vk::CommandBuffer,
+        a_id: u64,
+        b_id: u64,
         flow: &Arc<PairFlow>,
         [luma_a, luma_b]: [vk::ImageView; 2],
-        lumas_done: u64,
         base: &Params,
-    ) -> Result<u64> {
+        coarse_only: bool,
+    ) {
         let d = self.ctx.device.clone();
-        let Some(est) = self.estimator.as_ref() else {
-            return Err(Error::Unsupported("motion estimator unavailable".into()));
-        };
+        let (slot_a, slot_b, rebuild_mask) =
+            self.estimator.as_mut().unwrap().choose_slots(a_id, b_id);
+        let est = self.estimator.as_ref().unwrap();
         let set = est.set;
         self.bind(
             set,
-            &[(11, luma_a), (13, luma_b)],
             &[
-                (17, &est.pyramid[0]),
-                (18, &est.pyramid[1]),
+                (11, luma_a),
+                (13, luma_b),
+                (22, flow.fwd.shader),
+                (23, flow.bwd.shader),
+            ],
+            &[
+                (17, &est.pyramid[slot_a]),
+                (18, &est.pyramid[slot_b]),
                 (9, &est.vectors),
             ],
         );
-        let cmd = self.analysis[1];
-        self.record(cmd)?;
+        if let Some(p) = self.bench_probe.as_mut() {
+            p.reset_range(cmd, 2, 13);
+            p.mark(cmd, 2);
+            p.mask |= BENCH_EST_MASK;
+        }
         let est = self.estimator.as_ref().unwrap();
         let size = |e: vk::Extent2D| [e.width as f32, e.height as f32];
         let layout = self.resources.pipeline_layout;
@@ -1629,28 +2614,51 @@ impl Motion {
         };
         unsafe {
             d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, layout, 0, &[set], &[]);
-            // The pyramid: each level the 2x2 mean of the one above, both pictures.
-            d.cmd_bind_pipeline(
-                cmd,
-                vk::PipelineBindPoint::COMPUTE,
-                self.resources.pipelines[14],
-            );
-            for k in 0..LEVELS - 1 {
-                let ((src, src_at), (dst, dst_at)) = (est.levels[k], est.levels[k + 1]);
-                let mut p = *base;
-                p.count = k as u32;
-                let [sw, sh] = size(src);
-                let [dw, dh] = size(dst);
-                p.nb[0] = [sw, sh, dw, dh];
-                p.nb[1] = [src_at as f32, dst_at as f32, 0.0, 0.0];
-                push(&p);
-                d.cmd_dispatch(cmd, dst.width.div_ceil(8), dst.height.div_ceil(8), 1);
-                compute_barrier(&d, cmd);
+            if rebuild_mask != 0 {
+                d.cmd_bind_pipeline(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.resources.pipelines[14],
+                );
+                for k in 0..LEVELS - 1 {
+                    let ((src, src_at), (dst, dst_at)) = (est.levels[k], est.levels[k + 1]);
+                    let mut p = *base;
+                    p.count = k as u32;
+                    let [sw, sh] = size(src);
+                    let [dw, dh] = size(dst);
+                    p.nb[0] = [sw, sh, dw, dh];
+                    p.nb[1] = [src_at as f32, dst_at as f32, rebuild_mask as f32, 0.0];
+                    push(&p);
+                    d.cmd_dispatch(cmd, dst.width.div_ceil(8), dst.height.div_ceil(8), 1);
+                    compute_barrier(&d, cmd);
+                }
             }
-            // The camera by the whole picture first, coarsest level from no motion: every level
-            // of the block search then tries it.
+            if let Some(p) = self.bench_probe.as_ref() {
+                p.mark(cmd, 3);
+                p.mark(cmd, 4);
+            }
             for (n, (level, radius, step)) in GLOBAL_SEARCH.into_iter().enumerate() {
                 let (e, at) = est.levels[level];
+                let num_cands = (2 * radius + 1).pow(2) + u32::from(n == 0);
+                d.cmd_fill_buffer(
+                    cmd,
+                    est.vectors.handle,
+                    est.sums_at() * 4,
+                    u64::from(num_cands) * 4,
+                    0,
+                );
+                let fill_bar = [vk::MemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                    .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                    .dst_access_mask(
+                        vk::AccessFlags2::SHADER_STORAGE_READ
+                            | vk::AccessFlags2::SHADER_STORAGE_WRITE,
+                    )];
+                d.cmd_pipeline_barrier2(
+                    cmd,
+                    &vk::DependencyInfo::default().memory_barriers(&fill_bar),
+                );
                 let mut p = *base;
                 p.count = level as u32;
                 let [w, h] = size(e);
@@ -1661,31 +2669,64 @@ impl Motion {
                     est.sums_at() as f32,
                     0.0,
                 ];
-                p.nb[2] = [radius as f32, step as f32, f32::from(n == 0), 0.0];
+                let cands_per_wg = if num_cands <= 32 { 32 } else { 16 };
+                p.nb[2] = [
+                    radius as f32,
+                    step as f32,
+                    f32::from(n == 0),
+                    cands_per_wg as f32,
+                ];
                 push(&p);
                 d.cmd_bind_pipeline(
                     cmd,
                     vk::PipelineBindPoint::COMPUTE,
                     self.resources.pipelines[16],
                 );
-                d.cmd_dispatch(cmd, (2 * radius + 1).pow(2) + 1, 1, 1);
+                let global_slot = match n {
+                    0 => 0,
+                    1 => 3,
+                    _ => 4,
+                };
+                d.cmd_dispatch_indirect(cmd, self.stats_gpu.handle, indirect_offset(global_slot));
                 compute_barrier(&d, cmd);
+                if let Some(bp) = self.bench_probe.as_ref() {
+                    bp.mark(cmd, 5 + (n as u32) * 2);
+                }
                 d.cmd_bind_pipeline(
                     cmd,
                     vk::PipelineBindPoint::COMPUTE,
                     self.resources.pipelines[17],
                 );
-                d.cmd_dispatch(cmd, 1, 1, 1);
+                d.cmd_dispatch_indirect(cmd, self.stats_gpu.handle, indirect_offset(1));
                 compute_barrier(&d, cmd);
+                if let Some(bp) = self.bench_probe.as_ref() {
+                    bp.mark(cmd, 6 + (n as u32) * 2);
+                }
             }
-            // Blocks vote on the camera, before the block search tries it.
+            if let Some(bp) = self.bench_probe.as_ref() {
+                bp.mark(cmd, 11);
+            }
+            // Blocks vote on the camera, across 64 parallel workgroups + 1-thread finish.
             {
+                d.cmd_fill_buffer(cmd, est.vectors.handle, est.sums_at() * 4, 8, 0);
+                let fill_bar = [vk::MemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                    .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                    .dst_access_mask(
+                        vk::AccessFlags2::SHADER_STORAGE_READ
+                            | vk::AccessFlags2::SHADER_STORAGE_WRITE,
+                    )];
+                d.cmd_pipeline_barrier2(
+                    cmd,
+                    &vk::DependencyInfo::default().memory_barriers(&fill_bar),
+                );
                 let mut p = *base;
                 p.count = 0;
                 let grid = Estimator::grid(est.levels[0].0);
                 let [w, h] = size(est.levels[0].0);
                 p.nb[0] = [w, h, 0.0, 0.0];
-                p.nb[1] = [0.0, est.camera_at(0) as f32, 0.0, 0.0];
+                p.nb[1] = [0.0, est.camera_at(0) as f32, est.sums_at() as f32, 0.0];
                 p.nb[2] = [grid.0 as f32, grid.1 as f32, 0.0, 0.0];
                 push(&p);
                 d.cmd_bind_pipeline(
@@ -1693,21 +2734,108 @@ impl Motion {
                     vk::PipelineBindPoint::COMPUTE,
                     self.resources.pipelines[18],
                 );
-                d.cmd_dispatch(cmd, 1, 1, 1);
+                d.cmd_dispatch_indirect(cmd, self.stats_gpu.handle, indirect_offset(2));
+                compute_barrier(&d, cmd);
+                d.cmd_bind_pipeline(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.resources.pipelines[19],
+                );
+                d.cmd_dispatch_indirect(cmd, self.stats_gpu.handle, indirect_offset(1));
                 compute_barrier(&d, cmd);
             }
-            // The search, coarsest level first: a full search there, then each finer level
-            // refines its parent's vectors.
-            d.cmd_bind_pipeline(
-                cmd,
-                vk::PipelineBindPoint::COMPUTE,
-                self.resources.pipelines[15],
-            );
-            for k in (0..LEVELS).rev() {
+            // Copy camera word into stats[6] and run Level-2 exact duplicate gate before L3..L0 search.
+            {
+                let copy_bar = [vk::MemoryBarrier2::default()
+                    .src_stage_mask(
+                        vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::TRANSFER,
+                    )
+                    .src_access_mask(
+                        vk::AccessFlags2::SHADER_STORAGE_WRITE | vk::AccessFlags2::TRANSFER_WRITE,
+                    )
+                    .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                    .dst_access_mask(
+                        vk::AccessFlags2::TRANSFER_READ | vk::AccessFlags2::TRANSFER_WRITE,
+                    )];
+                d.cmd_pipeline_barrier2(
+                    cmd,
+                    &vk::DependencyInfo::default().memory_barriers(&copy_bar),
+                );
+                d.cmd_copy_buffer(
+                    cmd,
+                    est.vectors.handle,
+                    self.stats_gpu.handle,
+                    &[vk::BufferCopy {
+                        src_offset: est.camera_at(0) * 4,
+                        dst_offset: CAMERA_WORD as u64 * 4,
+                        size: 4,
+                    }],
+                );
+                transfer_to_compute_barrier(&d, cmd);
+                d.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    layout,
+                    0,
+                    &[self.analysis_set[2]],
+                    &[],
+                );
+                let mut p_diff = *base;
+                p_diff.local = 1;
+                push(&p_diff);
+                d.cmd_bind_pipeline(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.resources.pipelines[9],
+                );
+                d.cmd_dispatch_indirect(cmd, self.stats_gpu.handle, indirect_offset(12));
+                compute_barrier(&d, cmd);
+                let mut p_l2 = *base;
+                p_l2.count = (1 << 5) | (1 << 6) | (1 << 7) | (1 << 8) | (1 << 9) | (1 << 10);
+                push(&p_l2);
+                d.cmd_bind_pipeline(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.resources.pipelines[30],
+                );
+                d.cmd_dispatch(cmd, 1, 1, 1);
+                compute_to_indirect_barrier(&d, cmd);
+                d.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    layout,
+                    0,
+                    &[set],
+                    &[],
+                );
+            }
+            if let Some(bp) = self.bench_probe.as_ref() {
+                bp.mark(cmd, 12);
+                bp.mark(cmd, 13);
+            }
+            let min_level = if coarse_only { 2 } else { 0 };
+            for k in (min_level..LEVELS).rev() {
                 let (e, at) = est.levels[k];
                 let grid = Estimator::grid(e);
                 let coarsest = k + 1 == LEVELS;
                 let parent = Estimator::grid(est.levels[(k + 1).min(LEVELS - 1)].0);
+                d.cmd_bind_pipeline(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    if coarsest {
+                        self.resources.pipelines[22]
+                    } else if k == 0 {
+                        self.resources.pipelines[23]
+                    } else {
+                        self.resources.pipelines[15]
+                    },
+                );
+                let search_slot = match k {
+                    3 => 5,
+                    2 => 6,
+                    1 => 7,
+                    _ => 8,
+                };
                 for direction in 0..2 {
                     let mut p = *base;
                     p.count = k as u32;
@@ -1738,39 +2866,193 @@ impl Motion {
                         0.0,
                     ];
                     push(&p);
-                    d.cmd_dispatch(cmd, grid.0.div_ceil(8), grid.1.div_ceil(8), 1);
+                    d.cmd_dispatch_indirect(
+                        cmd,
+                        self.stats_gpu.handle,
+                        indirect_offset(search_slot),
+                    );
                 }
                 compute_barrier(&d, cmd);
             }
-            // The finest vectors into the flow images, where the accelerator would write them.
-            let v = self.vectors();
-            for (direction, plane) in [(0, &flow.fwd), (1, &flow.bwd)] {
-                d.cmd_copy_buffer_to_image(
+            if coarse_only {
+                let grid0 = Estimator::grid(est.levels[0].0);
+                let grid2 = Estimator::grid(est.levels[2].0);
+                d.cmd_bind_pipeline(
                     cmd,
-                    est.vectors.handle,
-                    plane.image,
-                    vk::ImageLayout::GENERAL,
-                    &[vk::BufferImageCopy::default()
-                        .buffer_offset(est.vectors_at(direction, 0) * 4)
-                        .image_subresource(
-                            vk::ImageSubresourceLayers::default()
-                                .aspect_mask(vk::ImageAspectFlags::COLOR)
-                                .layer_count(1),
-                        )
-                        .image_extent(vk::Extent3D {
-                            width: v.width,
-                            height: v.height,
-                            depth: 1,
-                        })],
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.resources.pipelines[20],
                 );
+                let mut p = *base;
+                p.nb[1] = [
+                    0.0,
+                    est.vectors_at(0, 2) as f32,
+                    est.vectors_at(1, 2) as f32,
+                    0.0,
+                ];
+                p.nb[2] = [
+                    grid0.0 as f32,
+                    grid0.1 as f32,
+                    grid2.0 as f32,
+                    grid2.1 as f32,
+                ];
+                push(&p);
+                d.cmd_dispatch_indirect(cmd, self.stats_gpu.handle, indirect_offset(9));
+                compute_barrier(&d, cmd);
+            } else {
+                compute_barrier(&d, cmd);
             }
-            compute_barrier(&d, cmd);
-            d.end_command_buffer(cmd).map_err(vk_error)?;
+            if let Some(bp) = self.bench_probe.as_ref() {
+                bp.mark(cmd, 14);
+            }
         }
-        let family = self.ctx.compute_family;
-        self.submit_counted(family, cmd, &[(self.timeline.handle, lumas_done)], true)
     }
-    /// Step 3 of [`Motion::begin`], recorded only: the pair statistics.
+    fn record_stats_into(
+        &mut self,
+        cmd: vk::CommandBuffer,
+        a: &GpuFrame,
+        b: &GpuFrame,
+        flow: &Arc<PairFlow>,
+        p: &Params,
+        native: bool,
+    ) {
+        let d = self.ctx.device.clone();
+        let set = self.analysis_set[2];
+        if !native {
+            self.bind(
+                set,
+                &[
+                    (0, a.luma),
+                    (2, b.luma),
+                    (5, flow.fwd.shader),
+                    (6, flow.bwd.shader),
+                ],
+                &[(8, &self.stats_gpu), (10, &flow.evidence)],
+            );
+        }
+        if let Some(bp) = self.bench_probe.as_mut() {
+            bp.reset_range(cmd, 15, 2);
+            bp.mark(cmd, 15);
+            bp.mask |= BENCH_PAIR_MASK;
+        }
+        let mut p_pair = *p;
+        p_pair.local = u32::from(native);
+        let v = self.vectors();
+        unsafe {
+            if native {
+                d.cmd_bind_pipeline(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.resources.pipelines[1],
+                );
+                d.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.resources.pipeline_layout,
+                    0,
+                    &[set],
+                    &[],
+                );
+                d.cmd_push_constants(
+                    cmd,
+                    self.resources.pipeline_layout,
+                    vk::ShaderStageFlags::COMPUTE,
+                    0,
+                    p_pair.bytes(),
+                );
+                d.cmd_dispatch_indirect(cmd, self.stats_gpu.handle, indirect_offset(10));
+            } else {
+                let flow_family = self.ctx.optical_flow.unwrap().0;
+                if flow_family != self.ctx.compute_family {
+                    let qf_imgs = [
+                        self.luma_image(a.identity()),
+                        self.luma_image(b.identity()),
+                        flow.fwd.image,
+                        flow.bwd.image,
+                    ];
+                    qf_transfer_barrier(
+                        &d,
+                        cmd,
+                        &qf_imgs,
+                        (
+                            flow_family,
+                            vk::PipelineStageFlags2::NONE,
+                            vk::AccessFlags2::NONE,
+                        ),
+                        (
+                            self.ctx.compute_family,
+                            vk::PipelineStageFlags2::COMPUTE_SHADER,
+                            vk::AccessFlags2::SHADER_SAMPLED_READ,
+                        ),
+                    );
+                }
+                d.cmd_fill_buffer(
+                    cmd,
+                    self.stats_gpu.handle,
+                    0,
+                    (STATS_INDIRECT * 4) as u64,
+                    0,
+                );
+                d.cmd_fill_buffer(cmd, flow.hold.handle, 0, vk::WHOLE_SIZE, 0);
+                transfer_to_compute_barrier(&d, cmd);
+                d.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.resources.pipeline_layout,
+                    0,
+                    &[set],
+                    &[],
+                );
+                d.cmd_bind_pipeline(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.resources.pipelines[1],
+                );
+                d.cmd_push_constants(
+                    cmd,
+                    self.resources.pipeline_layout,
+                    vk::ShaderStageFlags::COMPUTE,
+                    0,
+                    p_pair.bytes(),
+                );
+                d.cmd_dispatch(cmd, v.width.div_ceil(8), v.height.div_ceil(8), 1);
+                compute_barrier(&d, cmd);
+                d.cmd_bind_pipeline(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.resources.pipelines[31],
+                );
+                d.cmd_dispatch(cmd, 2, 1, 1);
+            }
+            let to_copy = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)];
+            d.cmd_pipeline_barrier2(
+                cmd,
+                &vk::DependencyInfo::default().memory_barriers(&to_copy),
+            );
+            d.cmd_copy_buffer(
+                cmd,
+                self.stats_gpu.handle,
+                self.stats_readback.handle,
+                &[vk::BufferCopy::default().size(40)],
+            );
+            let to_host = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+                .dst_access_mask(vk::AccessFlags2::HOST_READ)];
+            d.cmd_pipeline_barrier2(
+                cmd,
+                &vk::DependencyInfo::default().memory_barriers(&to_host),
+            );
+            if let Some(bp) = self.bench_probe.as_ref() {
+                bp.mark(cmd, 16);
+            }
+        }
+    }
+    /// Step 3 of [`Motion::begin`], recorded only: the pair statistics (NVOF path).
     fn record_stats(
         &mut self,
         a: &GpuFrame,
@@ -1778,111 +3060,82 @@ impl Motion {
         flow: &Arc<PairFlow>,
         p: &Params,
     ) -> Result<vk::CommandBuffer> {
-        let d = self.ctx.device.clone();
         let cmd = self.analysis[2];
-        let set = self.analysis_set[2];
-        self.bind(
-            set,
-            &[
-                (0, a.luma),
-                (2, b.luma),
-                (5, flow.fwd.shader),
-                (6, flow.bwd.shader),
-            ],
-            &[(8, &self.stats), (10, &flow.evidence)],
-        );
         self.record(cmd)?;
-        unsafe {
-            d.cmd_fill_buffer(cmd, self.stats.handle, 0, vk::WHOLE_SIZE, 0);
-            d.cmd_fill_buffer(cmd, flow.hold.handle, 0, vk::WHOLE_SIZE, 0);
-            compute_barrier(&d, cmd);
-            // Our estimator's camera (whole-picture match) into the spare word 6.
-            if let Some(est) = &self.estimator {
-                d.cmd_copy_buffer(
-                    cmd,
-                    est.vectors.handle,
-                    self.stats.handle,
-                    &[vk::BufferCopy {
-                        src_offset: est.camera_at(0) * 4,
-                        dst_offset: CAMERA_WORD as u64 * 4,
-                        size: 4,
-                    }],
-                );
-                compute_barrier(&d, cmd);
-            }
-            d.cmd_bind_pipeline(
-                cmd,
-                vk::PipelineBindPoint::COMPUTE,
-                self.resources.pipelines[1],
-            );
-            d.cmd_bind_descriptor_sets(
-                cmd,
-                vk::PipelineBindPoint::COMPUTE,
-                self.resources.pipeline_layout,
-                0,
-                &[set],
-                &[],
-            );
-            d.cmd_push_constants(
-                cmd,
-                self.resources.pipeline_layout,
-                vk::ShaderStageFlags::COMPUTE,
-                0,
-                p.bytes(),
-            );
-            let v = self.vectors();
-            d.cmd_dispatch(cmd, v.width.div_ceil(8), v.height.div_ceil(8), 1);
-            compute_barrier(&d, cmd);
-            d.end_command_buffer(cmd).map_err(vk_error)?;
-        }
+        self.record_stats_into(cmd, a, b, flow, p, false);
+        unsafe { self.ctx.device.end_command_buffer(cmd) }.map_err(vk_error)?;
         Ok(cmd)
     }
-    /// Drops `leases` once the compute counter reached `compute` and the flow counter `flow` (the
-    /// last passes reading their pictures); an engine that lost a submission, or cannot wait,
-    /// leaks them with the rest.
-    fn release_after(&mut self, leases: [Lease; 2], compute: u64, flow: u64) {
+    /// Drops `leases` once the compute, analysis and flow counters reach their completed values.
+    fn release_after(&mut self, leases: [Lease; 2], compute: u64, analysis: u64, flow: u64) {
         let done = !self.uncertain
             && self.timeline.wait(compute).is_ok()
+            && self.analysis_timeline.wait(analysis).is_ok()
             && self.flow_timeline.wait(flow).is_ok();
         if !done {
             self.uncertain = true;
             std::mem::forget(leases);
         }
     }
-    /// Abandons the analysis in flight (its pair is thrown away: a new file, a seek, quality off):
-    /// waits for what the card already runs of it, never submits its statistics pass, then gives
-    /// back the pair's pictures.
+    /// Abandons the analysis in flight: waits for active GPU work to drain, then releases leases.
     pub fn cancel(&mut self) {
         if let Some(analysis) = self.pending.take() {
-            let (compute, flow) = match analysis.stage {
-                AnalysisStage::Flow { .. } => (0, analysis.value),
-                AnalysisStage::Stats => (analysis.value, 0),
+            let (compute, analysis_val) = match analysis.stage {
+                AnalysisStage::Stats {
+                    on_analysis_queue: true,
+                } => (0, analysis.value),
+                AnalysisStage::Stats {
+                    on_analysis_queue: false,
+                } => (analysis.value, 0),
             };
-            self.release_after([analysis.a.lease, analysis.b.lease], compute, flow);
+            self.release_after(
+                [analysis.a.lease, analysis.b.lease],
+                compute,
+                analysis_val,
+                self.flow_value,
+            );
         }
-        if let Some(c) = self.classify.take() {
-            self.release_after([c._a.lease, c._b.lease], c.value, 0);
+        for c in std::mem::take(&mut self.classify_in_flight)
+            .into_iter()
+            .flatten()
+        {
+            self.release_after([c._a.lease, c._b.lease], c.value, 0, 0);
+        }
+        if let Some(est) = self.estimator.as_mut() {
+            est.pyramid_ids = [0, 0];
         }
     }
-    fn finish(&mut self, a: GpuFrame, b: GpuFrame, flow: Arc<PairFlow>) -> Result<Option<Pair>> {
-        let raw = self.stats.read()?;
+    fn finish(
+        &mut self,
+        a: GpuFrame,
+        b: GpuFrame,
+        flow: Arc<PairFlow>,
+        detail: AnalysisDetail,
+    ) -> Result<Option<Pair>> {
+        let stats_t0 = self.bench_probe.is_some().then(std::time::Instant::now);
+        let mapped_vec;
+        let raw: &[u8] = match self.stats_readback.as_slice() {
+            Some(s) => s,
+            None => {
+                mapped_vec = self.stats_readback.read()?;
+                &mapped_vec
+            }
+        };
         let word = |i: usize| u32::from_le_bytes(raw[i * 4..i * 4 + 4].try_into().unwrap());
-        let textured = word(2).max(1) as f32;
-        let hist =
-            |axis: usize| -> Vec<u32> { (0..BINS).map(|i| word(8 + axis * BINS + i)).collect() };
-        let (hx, hy) = (hist(0), hist(1));
         let s = self.scale as f32;
-        let (mut gx, mut gy) = (peak(&hx), peak(&hy));
-        if self.estimator.is_some() {
-            // The whole-picture match, not the block vote: grain wins an 8x8 block, not a half
-            // picture (videodrome-530: 2.5 pixels up, the blocks said 0.4).
+        let consistent = word(0) as f32 / word(2).max(1) as f32;
+        let (gx, gy, camera) = if !flow.is_nvof {
             let w = word(CAMERA_WORD);
-            gx = (w as u16 as i16) as f32 / 32.0;
-            gy = ((w >> 16) as u16 as i16) as f32 / 32.0;
-        }
-        let consistent = word(0) as f32 / textured;
-        // Share of agreeing textured points near the camera, times the agreeing share.
-        let camera = near(&hx, gx).min(near(&hy, gy)) as f32 / word(1).max(1) as f32 * consistent;
+            let gx = (w as u16 as i16) as f32 / 32.0;
+            let gy = ((w >> 16) as u16 as i16) as f32 / 32.0;
+            let cam = word(7).min(word(8)) as f32 / word(1).max(1) as f32 * consistent;
+            (gx, gy, cam)
+        } else {
+            let gx = f32::from_bits(word(6));
+            let gy = f32::from_bits(word(9));
+            let cam = word(7).min(word(8)) as f32 / word(1).max(1) as f32 * consistent;
+            (gx, gy, cam)
+        };
         let stats = PairStats {
             global: [gx * s, gy * s],
             consistent,
@@ -1890,6 +3143,9 @@ impl Motion {
             diff_mean: word(3) as f32 / word(5).max(1) as f32 / 4.0,
             diff_max: word(4) as f32 / 4.0,
         };
+        if let (Some(t0), Some(bp)) = (stats_t0, self.bench_probe.as_mut()) {
+            bp.stats_read_cpu_ms += t0.elapsed().as_secs_f64() * 1000.0;
+        }
         let (a_id, b_id) = (a.identity(), b.identity());
         let pair = Pair {
             a: a_id,
@@ -1901,22 +3157,41 @@ impl Motion {
         if stats.verdict() != PairVerdict::Motion {
             return Ok(Some(pair));
         }
-        // Run `classify` + `warp_*` deterministically in strict analysis order so HOLD_CARRY
-        // and warp weights never depend on which synthesis alpha/shift reached the pair first.
-        // Submit asynchronously and return `Some(pair)` immediately (keeping 2-refresh analysis
-        // latency); synthesis waits on `flow.classify_ready` on the GPU.
-        if let Some(prev) = self.classify.take() {
+        let camera_still = stats.global[0].hypot(stats.global[1]) < 0.5;
+        if detail == AnalysisDetail::LockOnly
+            || (detail == AnalysisDetail::SteadyOnly && camera_still)
+        {
+            // Prevent on-demand `classify` inside `record_synth_canvas`; `flow.hold` was zeroed.
+            flow.classified.store(pair.a, Ordering::Release);
+            return Ok(Some(pair));
+        }
+        if !flow.is_nvof {
+            let _ = self.same_shot(&pair, &flow);
+            flow.classify_ready.store(0, Ordering::Release);
+            flow.classified.store(pair.a, Ordering::Release);
+            return Ok(Some(pair));
+        }
+        let slot = self.classify_slot;
+        self.classify_slot ^= 1;
+        if let Some(prev) = self.classify_in_flight[slot].take() {
             self.timeline
                 .wait(prev.value)
                 .inspect_err(|_| self.uncertain = true)?;
         }
         let earlier = self.same_shot(&pair, &flow);
+        let prev_classify_val = self.classify_in_flight[slot ^ 1].as_ref().map(|c| c.value);
         let mut p = self.params(&a);
         p.glob_x = stats.global[0] / self.scale as f32;
         p.glob_y = stats.global[1] / self.scale as f32;
         p.hold_above = self.hold_above;
-        let cmd = self.classify_cmd;
-        let set = self.classify_set;
+        p.flags = match detail {
+            AnalysisDetail::AllMode => 5,
+            AnalysisDetail::Full => 4,
+            AnalysisDetail::SteadyOnly => 2,
+            AnalysisDetail::CameraOnly | AnalysisDetail::LockOnly => 0,
+        };
+        let cmd = self.classify_cmds[slot];
+        let set = self.classify_sets[slot];
         self.bind(
             set,
             &[
@@ -1927,17 +3202,34 @@ impl Motion {
                 (13, b.luma),
                 (14, b.chroma),
             ],
-            &[(10, &flow.evidence), (19, &flow.hold), (21, &flow.warp)],
+            &[
+                (8, &self.stats_gpu),
+                (10, &flow.evidence),
+                (19, &flow.hold),
+                (21, &flow.warp),
+            ],
         );
         self.record(cmd)?;
+        if let Some(bp) = self.bench_probe.as_mut() {
+            bp.reset_range(cmd, 17, 5);
+            bp.mark(cmd, 17);
+            bp.mask |= BENCH_CLASSIFY_MASK;
+        }
         let d = self.ctx.device.clone();
         let v = self.vectors();
+        let run_warp =
+            detail != AnalysisDetail::AllMode && stats.global[0].hypot(stats.global[1]) >= 0.499;
         unsafe {
-            d.cmd_fill_buffer(cmd, flow.hold.handle, 0, vk::WHOLE_SIZE, 0);
+            let hold_fill = if earlier.is_some() {
+                16
+            } else {
+                vk::WHOLE_SIZE
+            };
+            d.cmd_fill_buffer(cmd, flow.hold.handle, 0, hold_fill, 0);
             if let Some(e) = &earlier {
                 d.cmd_copy_buffer(cmd, e.hold.handle, flow.hold.handle, &[HOLD_CARRY]);
             }
-            compute_barrier(&d, cmd);
+            transfer_to_compute_barrier(&d, cmd);
             d.cmd_bind_pipeline(
                 cmd,
                 vk::PipelineBindPoint::COMPUTE,
@@ -1960,17 +3252,40 @@ impl Motion {
             );
             d.cmd_dispatch(cmd, v.width.div_ceil(8), v.height.div_ceil(8), 1);
             compute_barrier(&d, cmd);
-            for pipeline in &self.resources.pipelines[11..14] {
-                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, *pipeline);
-                d.cmd_dispatch(cmd, v.width.div_ceil(8), v.height.div_ceil(8), 1);
-                compute_barrier(&d, cmd);
+            let dispatches = [
+                (v.width.div_ceil(8), v.height.div_ceil(8)),
+                (v.height, 1),
+                (v.width, 1),
+            ];
+            for (idx, (&pipeline, (gx, gy))) in self.resources.pipelines[11..14]
+                .iter()
+                .zip(dispatches)
+                .enumerate()
+            {
+                if let Some(bp) = self.bench_probe.as_ref() {
+                    bp.mark(cmd, 18 + idx as u32);
+                }
+                if run_warp {
+                    d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
+                    d.cmd_dispatch(cmd, gx, gy, 1);
+                    compute_barrier(&d, cmd);
+                }
+            }
+            if let Some(bp) = self.bench_probe.as_ref() {
+                bp.mark(cmd, 21);
             }
             d.end_command_buffer(cmd).map_err(vk_error)?;
         }
-        let done = self.submit(self.ctx.compute_family, cmd, &[a.ready, b.ready])?;
+        let mut waits = vec![a.ready, b.ready];
+        if earlier.is_some()
+            && let Some(val) = prev_classify_val
+        {
+            waits.push((self.timeline.handle, val));
+        }
+        let done = self.submit(self.ctx.compute_family, cmd, &waits)?;
         flow.classify_ready.store(done, Ordering::Release);
         flow.classified.store(pair.a, Ordering::Release);
-        self.classify = Some(ClassifyInFlight {
+        self.classify_in_flight[slot] = Some(ClassifyInFlight {
             value: done,
             _a: a,
             _b: b,
@@ -1980,9 +3295,16 @@ impl Motion {
         Ok(Some(pair))
     }
     fn finish_diff(&mut self, a: u64, b: u64) -> Result<Pair> {
-        let raw = self.stats.read()?;
+        let mapped_vec;
+        let raw: &[u8] = match self.stats_readback.as_slice() {
+            Some(s) => s,
+            None => {
+                mapped_vec = self.stats_readback.read()?;
+                &mapped_vec
+            }
+        };
         let word = |i: usize| u32::from_le_bytes(raw[i * 4..i * 4 + 4].try_into().unwrap());
-        let overlap: u32 = (0..16).map(|i| word(8 + i).min(word(24 + i))).sum();
+        let overlap: u32 = (0..16).map(|i| word(10 + i).min(word(26 + i))).sum();
         let total = word(5).max(1) as f32;
         let stats = PairStats {
             global: [0.0, 0.0],
@@ -2053,6 +3375,34 @@ impl Motion {
             })
             .collect())
     }
+    #[doc(hidden)]
+    pub fn debug_warp(&mut self, pair: &Pair) -> Result<Vec<u8>> {
+        let flow = pair
+            .flow
+            .as_ref()
+            .ok_or_else(|| Error::Invalid("pair built without optical flow".into()))?;
+        let buffer = Buffer::new(
+            &self.ctx,
+            flow.warp.size,
+            vk::BufferUsageFlags::TRANSFER_DST,
+            None,
+        )?;
+        let cmd = self.analysis[0];
+        self.record(cmd)?;
+        let copy = [vk::BufferCopy::default().size(flow.warp.size)];
+        unsafe {
+            compute_to_transfer_barrier(&self.ctx.device, cmd);
+            self.ctx
+                .device
+                .cmd_copy_buffer(cmd, flow.warp.handle, buffer.handle, &copy);
+            transfer_to_host_barrier(&self.ctx.device, cmd);
+            self.ctx.device.end_command_buffer(cmd).map_err(vk_error)?;
+        }
+        let family = self.ctx.compute_family;
+        let done = self.submit(family, cmd, &[])?;
+        self.timeline.wait(done)?;
+        buffer.read()
+    }
     /// Test aid: the eight hold words of a pair some synthesis has classified (see `hold` in the
     /// shader), read back once the device has finished them.
     #[doc(hidden)]
@@ -2066,11 +3416,11 @@ impl Motion {
         self.record(cmd)?;
         let copy = [vk::BufferCopy::default().size(32)];
         unsafe {
-            compute_barrier(&self.ctx.device, cmd);
+            compute_to_transfer_barrier(&self.ctx.device, cmd);
             self.ctx
                 .device
                 .cmd_copy_buffer(cmd, flow.hold.handle, buffer.handle, &copy);
-            compute_barrier(&self.ctx.device, cmd);
+            transfer_to_host_barrier(&self.ctx.device, cmd);
             self.ctx.device.end_command_buffer(cmd).map_err(vk_error)?;
         }
         let family = self.ctx.compute_family;
@@ -2089,6 +3439,9 @@ impl Motion {
     }
     fn luma_view(&self, id: u64) -> vk::ImageView {
         self.lumas.iter().find(|(i, _)| *i == id).unwrap().1.native
+    }
+    fn luma_image(&self, id: u64) -> vk::Image {
+        self.lumas.iter().find(|(i, _)| *i == id).unwrap().1.image
     }
 
     /// The level above which [`Motion::synth`] holds a pair (8-bit levels; 0 turns the rule
@@ -2202,6 +3555,7 @@ impl Motion {
                 (14, b.chroma),
             ],
             &[
+                (8, &self.stats_gpu),
                 (9, output),
                 (10, &flow.evidence),
                 (19, &flow.hold),
@@ -2220,11 +3574,18 @@ impl Motion {
         };
         unsafe {
             if classify {
-                d.cmd_fill_buffer(cmd, flow.hold.handle, 0, vk::WHOLE_SIZE, 0);
+                let mut cp = p;
+                cp.flags = if local { 5 } else { 0 };
+                let hold_fill = if earlier.is_some() {
+                    16
+                } else {
+                    vk::WHOLE_SIZE
+                };
+                d.cmd_fill_buffer(cmd, flow.hold.handle, 0, hold_fill, 0);
                 if let Some(e) = &earlier {
                     d.cmd_copy_buffer(cmd, e.hold.handle, flow.hold.handle, &[HOLD_CARRY]);
                 }
-                compute_barrier(&d, cmd);
+                transfer_to_compute_barrier(&d, cmd);
                 d.cmd_bind_pipeline(
                     cmd,
                     vk::PipelineBindPoint::COMPUTE,
@@ -2243,40 +3604,97 @@ impl Motion {
                     self.resources.pipeline_layout,
                     vk::ShaderStageFlags::COMPUTE,
                     0,
-                    p.bytes(),
+                    cp.bytes(),
                 );
                 let v = self.vectors();
                 d.cmd_dispatch(cmd, v.width.div_ceil(8), v.height.div_ceil(8), 1);
                 compute_barrier(&d, cmd);
-                // The warp of the camera-only picture: seeds, then the distance to them, rows and columns.
-                for pipeline in &self.resources.pipelines[11..14] {
-                    d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, *pipeline);
-                    d.cmd_dispatch(cmd, v.width.div_ceil(8), v.height.div_ceil(8), 1);
-                    compute_barrier(&d, cmd);
+                if !local && pair.stats.global[0].hypot(pair.stats.global[1]) >= 0.499 {
+                    let dispatches = [
+                        (v.width.div_ceil(8), v.height.div_ceil(8)),
+                        (v.height, 1),
+                        (v.width, 1),
+                    ];
+                    for (&pipeline, (gx, gy)) in
+                        self.resources.pipelines[11..14].iter().zip(dispatches)
+                    {
+                        d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
+                        d.cmd_dispatch(cmd, gx, gy, 1);
+                        compute_barrier(&d, cmd);
+                    }
                 }
             }
-            d.cmd_bind_pipeline(
-                cmd,
-                vk::PipelineBindPoint::COMPUTE,
-                self.resources.pipelines[2],
-            );
-            d.cmd_bind_descriptor_sets(
-                cmd,
-                vk::PipelineBindPoint::COMPUTE,
-                self.resources.pipeline_layout,
-                0,
-                &[set],
-                &[],
-            );
-            d.cmd_push_constants(
-                cmd,
-                self.resources.pipeline_layout,
-                vk::ShaderStageFlags::COMPUTE,
-                0,
-                p.bytes(),
-            );
-            d.cmd_dispatch(cmd, 256, (p.total as u64).div_ceil(65536) as u32, 1);
+            if (self.width * p.bytes).is_multiple_of(4) && self.width.div_ceil(2) * 2 == self.width
+            {
+                d.cmd_bind_pipeline(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.resources.pipelines[24],
+                );
+                d.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.resources.pipeline_layout,
+                    0,
+                    &[set],
+                    &[],
+                );
+                d.cmd_push_constants(
+                    cmd,
+                    self.resources.pipeline_layout,
+                    vk::ShaderStageFlags::COMPUTE,
+                    0,
+                    p.bytes(),
+                );
+                if let Some(bp) = self.bench_probe.as_mut() {
+                    bp.reset_range(cmd, 28, 3);
+                    bp.mark(cmd, 28);
+                    bp.mask |= BENCH_SYNTH_MASK;
+                }
+                d.cmd_dispatch(cmd, self.width.div_ceil(32), self.height.div_ceil(16), 1);
+                let cw = self.width / 2;
+                let ch = self.height.div_ceil(2);
+                d.cmd_bind_pipeline(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.resources.pipelines[25],
+                );
+                d.cmd_dispatch(cmd, cw.div_ceil(16), ch.div_ceil(16), 1);
+            } else {
+                d.cmd_bind_pipeline(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.resources.pipelines[2],
+                );
+                d.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.resources.pipeline_layout,
+                    0,
+                    &[set],
+                    &[],
+                );
+                d.cmd_push_constants(
+                    cmd,
+                    self.resources.pipeline_layout,
+                    vk::ShaderStageFlags::COMPUTE,
+                    0,
+                    p.bytes(),
+                );
+                if let Some(bp) = self.bench_probe.as_mut() {
+                    bp.reset_range(cmd, 28, 3);
+                    bp.mark(cmd, 28);
+                    bp.mask |= BENCH_SYNTH_MASK;
+                }
+                d.cmd_dispatch(cmd, 256, (p.total as u64).div_ceil(65536) as u32, 1);
+            }
+            if let Some(bp) = self.bench_probe.as_ref() {
+                bp.mark(cmd, 29);
+            }
             self.record_copy(cmd, output, &image, p.uv_offset as u64);
+            if let Some(bp) = self.bench_probe.as_ref() {
+                bp.mark(cmd, 30);
+            }
             d.end_command_buffer(cmd).map_err(vk_error)?;
         }
         let compute_family = self.ctx.compute_family;
@@ -2384,22 +3802,59 @@ impl Motion {
         ];
         let set = self.canvas_sets[self.next_canvas_set];
         self.next_canvas_set ^= 1;
-        self.bind(
-            set,
-            &[
-                (0, target.a_view),
-                (2, target.b_view),
-                (5, flow.fwd.shader),
-                (6, flow.bwd.shader),
-                (11, a.luma),
-                (12, a.chroma),
-                (13, b.luma),
-                (14, b.chroma),
-                (20, target.dst_view),
-            ],
-            &[(10, &flow.evidence), (19, &flow.hold), (21, &flow.warp)],
-        );
         let classify = flow.classified.swap(pair.a, Ordering::AcqRel) != pair.a;
+        if classify {
+            self.bind(
+                set,
+                &[
+                    (0, target.a_view),
+                    (2, target.b_view),
+                    (5, flow.fwd.shader),
+                    (6, flow.bwd.shader),
+                    (11, a.luma),
+                    (12, a.chroma),
+                    (13, b.luma),
+                    (14, b.chroma),
+                    (20, target.dst_view),
+                ],
+                &[
+                    (8, &self.stats_gpu),
+                    (10, &flow.evidence),
+                    (19, &flow.hold),
+                    (21, &flow.warp),
+                ],
+            );
+        } else if local {
+            self.bind(
+                set,
+                &[
+                    (0, target.a_view),
+                    (2, target.b_view),
+                    (5, flow.fwd.shader),
+                    (6, flow.bwd.shader),
+                    (11, a.luma),
+                    (13, b.luma),
+                    (20, target.dst_view),
+                ],
+                &[
+                    (8, &self.stats_gpu),
+                    (10, &flow.evidence),
+                    (19, &flow.hold),
+                    (21, &flow.warp),
+                ],
+            );
+        } else {
+            self.bind(
+                set,
+                &[
+                    (0, target.a_view),
+                    (2, target.b_view),
+                    (5, flow.fwd.shader),
+                    (20, target.dst_view),
+                ],
+                &[(8, &self.stats_gpu), (19, &flow.hold), (21, &flow.warp)],
+            );
+        }
         let earlier = if classify {
             self.same_shot(pair, flow)
         } else {
@@ -2408,15 +3863,23 @@ impl Motion {
         let d = &self.ctx.device;
         unsafe {
             let mem_in = [vk::MemoryBarrier2::default()
-                .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-                .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+                .src_stage_mask(
+                    vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::TRANSFER,
+                )
+                .src_access_mask(
+                    vk::AccessFlags2::SHADER_STORAGE_WRITE | vk::AccessFlags2::TRANSFER_WRITE,
+                )
                 .dst_stage_mask(
                     vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::TRANSFER,
                 )
                 .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
             let dst_barrier = [vk::ImageMemoryBarrier2::default()
-                .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-                .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+                .src_stage_mask(
+                    vk::PipelineStageFlags2::COMPUTE_SHADER
+                        | vk::PipelineStageFlags2::FRAGMENT_SHADER
+                        | vk::PipelineStageFlags2::TRANSFER,
+                )
+                .src_access_mask(vk::AccessFlags2::empty())
                 .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
                 .dst_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
                 .old_layout(vk::ImageLayout::UNDEFINED)
@@ -2437,11 +3900,18 @@ impl Motion {
                     .image_memory_barriers(&dst_barrier),
             );
             if classify {
-                d.cmd_fill_buffer(cb, flow.hold.handle, 0, vk::WHOLE_SIZE, 0);
+                let mut cp = p;
+                cp.flags = if local { 5 } else { 0 };
+                let hold_fill = if earlier.is_some() {
+                    16
+                } else {
+                    vk::WHOLE_SIZE
+                };
+                d.cmd_fill_buffer(cb, flow.hold.handle, 0, hold_fill, 0);
                 if let Some(e) = &earlier {
                     d.cmd_copy_buffer(cb, e.hold.handle, flow.hold.handle, &[HOLD_CARRY]);
                 }
-                compute_barrier(d, cb);
+                transfer_to_compute_barrier(d, cb);
                 d.cmd_bind_pipeline(
                     cb,
                     vk::PipelineBindPoint::COMPUTE,
@@ -2460,19 +3930,37 @@ impl Motion {
                     self.resources.pipeline_layout,
                     vk::ShaderStageFlags::COMPUTE,
                     0,
-                    p.bytes(),
+                    cp.bytes(),
                 );
                 let v = self.vectors();
                 d.cmd_dispatch(cb, v.width.div_ceil(8), v.height.div_ceil(8), 1);
                 compute_barrier(d, cb);
-                // The warp of the camera-only picture: seeds, then the distance to them, rows and columns.
-                for pipeline in &self.resources.pipelines[11..14] {
-                    d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, *pipeline);
-                    d.cmd_dispatch(cb, v.width.div_ceil(8), v.height.div_ceil(8), 1);
-                    compute_barrier(d, cb);
+                if !local && pair.stats.global[0].hypot(pair.stats.global[1]) >= 0.499 {
+                    let dispatches = [
+                        (v.width.div_ceil(8), v.height.div_ceil(8)),
+                        (v.height, 1),
+                        (v.width, 1),
+                    ];
+                    for (&pipeline, (gx, gy)) in
+                        self.resources.pipelines[11..14].iter().zip(dispatches)
+                    {
+                        d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline);
+                        d.cmd_dispatch(cb, gx, gy, 1);
+                        compute_barrier(d, cb);
+                    }
                 }
             }
-            let pipe = self.resources.pipelines[if target.dst_fp16 { 10 } else { 8 }];
+            let (pipe, tile) = if local {
+                (
+                    self.resources.pipelines[if target.dst_fp16 { 10 } else { 8 }],
+                    8u32,
+                )
+            } else {
+                (
+                    self.resources.pipelines[if target.dst_fp16 { 27 } else { 26 }],
+                    if target.dst_fp16 { 32u32 } else { 16u32 },
+                )
+            };
             d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe);
             d.cmd_bind_descriptor_sets(
                 cb,
@@ -2489,17 +3977,33 @@ impl Motion {
                 0,
                 p.bytes(),
             );
+            if let Some(bp) = self.bench_probe.as_mut() {
+                bp.reset_range(cb, 31, 2);
+                bp.mark(cb, 31);
+                bp.mask |= BENCH_CANVAS_MASK;
+            }
             d.cmd_dispatch(
                 cb,
-                target.canvas[0].div_ceil(8),
-                target.canvas[1].div_ceil(8),
+                target.canvas[0].div_ceil(tile),
+                target.canvas[1].div_ceil(tile),
                 1,
             );
+            if let Some(bp) = self.bench_probe.as_ref() {
+                bp.mark(cb, 32);
+            }
             let mem_out = [vk::MemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
                 .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
-                .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-                .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
+                .dst_stage_mask(
+                    vk::PipelineStageFlags2::COMPUTE_SHADER
+                        | vk::PipelineStageFlags2::FRAGMENT_SHADER
+                        | vk::PipelineStageFlags2::TRANSFER,
+                )
+                .dst_access_mask(
+                    vk::AccessFlags2::SHADER_SAMPLED_READ
+                        | vk::AccessFlags2::SHADER_STORAGE_READ
+                        | vk::AccessFlags2::TRANSFER_READ,
+                )];
             d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&mem_out));
         }
         let classify_val = flow.classify_ready.load(Ordering::Acquire);
@@ -2606,6 +4110,11 @@ impl Motion {
         let d = self.ctx.device.clone();
         let output = output.handle;
         self.record(cmd)?;
+        if let Some(bp) = self.bench_probe.as_mut() {
+            bp.reset_range(cmd, 22, 6);
+            bp.mark(cmd, 22);
+            bp.mask |= BENCH_BLEND_MASK;
+        }
         unsafe {
             d.cmd_bind_descriptor_sets(
                 cmd,
@@ -2622,19 +4131,66 @@ impl Motion {
                 0,
                 p.bytes(),
             );
-            // Align, 3x3 mean, horizontal maximum; then the picture (vertical maximum and mix).
-            for pipeline in &self.resources.pipelines[4..7] {
-                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, *pipeline);
-                d.cmd_dispatch(cmd, self.width.div_ceil(8), self.height.div_ceil(8), 1);
-                compute_barrier(&d, cmd);
-            }
+            // Align + fused 3x3 mean & 9x9 max + 2D luma mix with 1/4-res `sb` + chroma mix.
             d.cmd_bind_pipeline(
                 cmd,
                 vk::PipelineBindPoint::COMPUTE,
-                self.resources.pipelines[7],
+                self.resources.pipelines[4],
             );
-            d.cmd_dispatch(cmd, 256, (p.total as u64).div_ceil(65536) as u32, 1);
+            d.cmd_dispatch(cmd, self.width.div_ceil(16), self.height.div_ceil(16), 1);
+            compute_barrier(&d, cmd);
+            if let Some(bp) = self.bench_probe.as_ref() {
+                bp.mark(cmd, 23);
+            }
+            if (self.width * p.bytes).is_multiple_of(4) && self.width.div_ceil(2) * 2 == self.width
+            {
+                if let Some(bp) = self.bench_probe.as_ref() {
+                    bp.mark(cmd, 24);
+                }
+                d.cmd_bind_pipeline(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.resources.pipelines[33],
+                );
+                d.cmd_dispatch(cmd, self.width.div_ceil(32), self.height.div_ceil(16), 1);
+                compute_barrier(&d, cmd);
+                if let Some(bp) = self.bench_probe.as_ref() {
+                    bp.mark(cmd, 25);
+                }
+                let cw = self.width / 2;
+                let ch = self.height.div_ceil(2);
+                d.cmd_bind_pipeline(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.resources.pipelines[7],
+                );
+                d.cmd_dispatch(cmd, cw.div_ceil(16), ch.div_ceil(16), 1);
+            } else {
+                d.cmd_bind_pipeline(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.resources.pipelines[5],
+                );
+                d.cmd_dispatch(cmd, self.width.div_ceil(16), self.height.div_ceil(16), 1);
+                compute_barrier(&d, cmd);
+                if let Some(bp) = self.bench_probe.as_ref() {
+                    bp.mark(cmd, 24);
+                    bp.mark(cmd, 25);
+                }
+                d.cmd_bind_pipeline(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.resources.pipelines[21],
+                );
+                d.cmd_dispatch(cmd, 256, (p.total as u64).div_ceil(65536) as u32, 1);
+            }
+            if let Some(bp) = self.bench_probe.as_ref() {
+                bp.mark(cmd, 26);
+            }
             self.record_copy(cmd, output, &image, p.uv_offset as u64);
+            if let Some(bp) = self.bench_probe.as_ref() {
+                bp.mark(cmd, 27);
+            }
             d.end_command_buffer(cmd).map_err(vk_error)?;
         }
         let compute_family = self.ctx.compute_family;
@@ -2737,7 +4293,6 @@ impl Motion {
     pub fn prepare(&mut self, ten: bool, decoded: Option<[u32; 2]>) -> Result<()> {
         let uploads = decoded.is_none();
         let kind = self.pool_target(ten, decoded)?;
-        self.blend_buffers()?;
         let (_, total) = self.packed(if ten { 2 } else { 1 });
         let total = u64::from(total.next_multiple_of(4));
         for slot in &mut self.slots {
@@ -2820,8 +4375,26 @@ impl Motion {
         if self.uncertain {
             return Err(Error::Invalid("motion engine lost a submission".into()));
         }
+        let (w, h) = (frame.width as usize, frame.height as usize);
+        let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+        let size = if ten { 2 } else { 1 };
+        let planes = if interleaved { 2 } else { 3 };
+        if frame.planes.len() != planes {
+            return Err(Error::Invalid("motion upload plane count".into()));
+        }
+        let fits = |p: &rpv_core::Plane, row: usize, rows: usize| {
+            p.stride >= row && p.stride * (rows - 1) + row <= p.data.len()
+        };
+        let luma_row = w * size;
+        let chroma_row = if interleaved { cw * 2 } else { cw } * size;
+        if !fits(&frame.planes[0], luma_row, h)
+            || frame.planes[1..].iter().any(|p| !fits(p, chroma_row, ch))
+        {
+            return Err(Error::Invalid("motion upload truncated plane".into()));
+        }
         let (uv_offset, _) = self.packed(if ten { 2 } else { 1 });
-        let bytes = pack(frame, ten, interleaved, uv_offset as usize)?;
+        let uv_offset_us = uv_offset as usize;
+        let total_bytes = uv_offset_us + ch * cw * 2 * size;
         let uv_offset = u64::from(uv_offset);
         let i = self.next_upload;
         self.next_upload = (i + 1) % self.uploads.len();
@@ -2831,18 +4404,35 @@ impl Motion {
         if self.uploads[i]
             .1
             .as_ref()
-            .is_none_or(|b| b.size < bytes.len() as u64)
+            .is_none_or(|b| b.size < total_bytes as u64)
         {
             self.uploads[i].1 = Some(Buffer::new(
                 &self.ctx,
-                bytes.len() as u64,
+                total_bytes as u64,
                 vk::BufferUsageFlags::TRANSFER_SRC,
                 None,
             )?);
         }
-        let staging = self.uploads[i].1.as_ref().unwrap();
-        staging.write(&bytes)?;
-        let (cmd, src) = (self.uploads[i].0, staging.handle);
+        let pack_t0 = self.bench_probe.is_some().then(std::time::Instant::now);
+        let src = {
+            let staging = self.uploads[i].1.as_mut().unwrap();
+            let dst = staging
+                .as_mut_slice()
+                .ok_or_else(|| Error::Invalid("motion upload staging not mapped".into()))?;
+            dst[h * luma_row..uv_offset_us].fill(0);
+            pack_into(
+                frame,
+                ten,
+                interleaved,
+                uv_offset_us,
+                &mut dst[..total_bytes],
+            );
+            staging.handle
+        };
+        if let (Some(t0), Some(bp)) = (pack_t0, self.bench_probe.as_mut()) {
+            bp.upload_pack_cpu_ms += t0.elapsed().as_secs_f64() * 1000.0;
+        }
+        let cmd = self.uploads[i].0;
         let format = if ten {
             vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16
         } else {
@@ -3017,15 +4607,9 @@ impl Motion {
         if self.uncertain {
             return Err(Error::Invalid("motion engine lost a submission".into()));
         }
-        if let Some(pending) = &self.pending
-            && matches!(pending.stage, AnalysisStage::Flow { .. })
-        {
-            self.flow_timeline
-                .wait(pending.value)
-                .inspect_err(|_| self.uncertain = true)?;
-            // Reached: submits the statistics pass and keeps the analysis for `poll`.
-            self.poll()?;
-        }
+        self.analysis_timeline
+            .wait(self.analysis_value)
+            .inspect_err(|_| self.uncertain = true)?;
         self.timeline
             .wait(self.value)
             .inspect_err(|_| self.uncertain = true)?;
@@ -3053,14 +4637,14 @@ impl Motion {
         self.stale = left;
         Ok(())
     }
-    /// The blend's working buffers (about 48 bytes per pixel), up to 1080p.
+    /// The blend's f16 working buffers (16 bytes per pixel total), up to 1080p.
     fn blend_buffers(&mut self) -> Result<()> {
         if self.scale == 1 && self.blend_scratch.is_none() {
             let pixels = self.width as u64 * self.height as u64;
             let storage = vk::BufferUsageFlags::STORAGE_BUFFER;
             self.blend_scratch = Some((
-                Buffer::device_local(&self.ctx, 8 * 4 * pixels, storage)?,
-                Buffer::device_local(&self.ctx, 4 * 4 * pixels, storage)?,
+                Buffer::device_local(&self.ctx, 2 * 4 * pixels, storage)?,
+                Buffer::device_local(&self.ctx, 2 * 4 * pixels, storage)?,
             ));
         }
         Ok(())
@@ -3114,17 +4698,21 @@ impl Drop for Motion {
     fn drop(&mut self) {
         if self.uncertain
             || self.timeline.wait(self.value).is_err()
+            || self.analysis_timeline.wait(self.analysis_value).is_err()
             || self.flow_timeline.wait(self.flow_value).is_err()
         {
             // The device may still read these; leaking beats a use-after-free.
             std::mem::forget(Arc::clone(&self.resources));
             std::mem::forget(std::mem::take(&mut self.lumas));
             std::mem::forget(self.pending.take());
-            std::mem::forget(self.classify.take());
+            for slot in &mut self.classify_in_flight {
+                std::mem::forget(slot.take());
+            }
             std::mem::forget(std::mem::take(&mut self.flows));
             std::mem::forget(std::mem::take(&mut self.slots));
             std::mem::forget(std::mem::take(&mut self.uploads));
             std::mem::forget(self.estimator.take());
+            std::mem::forget(self.bench_probe.take());
             // Idle pool images too: only the pool owns them, and the card may still use them.
             if let Ok(mut pool) = self.pool.lock() {
                 std::mem::forget(std::mem::take(&mut *pool));
@@ -3145,6 +4733,7 @@ impl Drop for Motion {
 }
 /// The dominant motion of a 1/8-pixel histogram: the busiest half-pixel window, refined to the
 /// mean inside it; flow pixels. A large still layer does not drag a pan towards zero.
+#[cfg(test)]
 fn peak(h: &[u32]) -> f32 {
     let window = |c: usize| -> u64 {
         h[c.saturating_sub(4)..(c + 5).min(h.len())]
@@ -3166,6 +4755,7 @@ fn peak(h: &[u32]) -> f32 {
     (sum / n / 8.0) as f32
 }
 /// Points within a flow pixel of `at`.
+#[cfg(test)]
 fn near(h: &[u32], at: f32) -> u32 {
     let centre = (at * 8.0).round() as i64 + (h.len() / 2) as i64;
     (centre - 8..=centre + 8)
@@ -3282,11 +4872,11 @@ fn stored_extent(own: [u32; 2], storage: [u32; 2]) -> [u32; 2] {
     }
 }
 
-/// Idle entries beyond two leave (the flow pool: any idle one serves the next pair).
+/// Idle entries beyond six leave (the flow pool: any idle one serves the next pair).
 fn keep_two_idle<T>(pool: &mut Vec<Arc<T>>) {
     let mut seen = 0;
     pool.retain(|i| {
-        let keep = Arc::strong_count(i) > 1 || seen < 2;
+        let keep = Arc::strong_count(i) > 1 || seen < 6;
         seen += usize::from(Arc::strong_count(i) == 1);
         keep
     });
@@ -3390,30 +4980,19 @@ fn prepared_count(uploads: bool) -> usize {
     if uploads { 14 } else { 8 }
 }
 
-/// `frame`'s 4:2:0 planes as `synth` packs them: luma rows, then U/V interleaved; 10-bit
-/// samples in the high bits of 16 (P010).
-fn pack(
+/// Writes `frame`'s 4:2:0 planes directly into `out` in `synth`'s layout: luma rows, then U/V
+/// interleaved; 10-bit samples in the high bits of 16 (P010). Caller has already verified `frame`
+/// plane counts/extents and `out.len() == uv_offset + ch * cw * 2 * size`.
+fn pack_into(
     frame: &rpv_core::VideoFrame,
     ten: bool,
     interleaved: bool,
     uv_offset: usize,
-) -> Result<Vec<u8>> {
+    out: &mut [u8],
+) {
     let (w, h) = (frame.width as usize, frame.height as usize);
     let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
     let size = if ten { 2 } else { 1 };
-    let planes = if interleaved { 2 } else { 3 };
-    if frame.planes.len() != planes {
-        return Err(Error::Invalid("motion upload plane count".into()));
-    }
-    let fits = |p: &rpv_core::Plane, row: usize, rows: usize| {
-        p.stride >= row && p.stride * (rows - 1) + row <= p.data.len()
-    };
-    let chroma_row = if interleaved { cw * 2 } else { cw } * size;
-    if !fits(&frame.planes[0], w * size, h)
-        || frame.planes[1..].iter().any(|p| !fits(p, chroma_row, ch))
-    {
-        return Err(Error::Invalid("motion upload truncated plane".into()));
-    }
     // Low-aligned 10-bit planar samples move to the high bits; P010 already is.
     let shift = if ten && !interleaved { 6 } else { 0 };
     let put = |dst: &mut [u8], src: &[u8]| {
@@ -3431,35 +5010,49 @@ fn pack(
         }
     };
     let luma_row = w * size;
-    let mut out = vec![0u8; uv_offset + ch * cw * 2 * size];
     let (luma, chroma) = out.split_at_mut(uv_offset);
     let luma = &mut luma[..h * luma_row];
     let y = &frame.planes[0];
-    for (r, dst) in luma.chunks_exact_mut(luma_row).enumerate() {
-        put(dst, &y.data[r * y.stride..r * y.stride + luma_row]);
+    if shift == 0 && y.stride == luma_row {
+        luma.copy_from_slice(&y.data[..h * luma_row]);
+    } else {
+        for (r, dst) in luma.chunks_exact_mut(luma_row).enumerate() {
+            put(dst, &y.data[r * y.stride..r * y.stride + luma_row]);
+        }
     }
     let uv_row = cw * 2 * size;
     if interleaved {
         let uv = &frame.planes[1];
-        for (r, dst) in chroma.chunks_exact_mut(uv_row).enumerate() {
-            put(dst, &uv.data[r * uv.stride..r * uv.stride + uv_row]);
+        if shift == 0 && uv.stride == uv_row {
+            chroma.copy_from_slice(&uv.data[..ch * uv_row]);
+        } else {
+            for (r, dst) in chroma.chunks_exact_mut(uv_row).enumerate() {
+                put(dst, &uv.data[r * uv.stride..r * uv.stride + uv_row]);
+            }
         }
     } else {
         let (u, v) = (&frame.planes[1], &frame.planes[2]);
+        let mut stage = [0u8; 64];
         for (r, dst) in chroma.chunks_exact_mut(uv_row).enumerate() {
             let ur = &u.data[r * u.stride..r * u.stride + cw * size];
             let vr = &v.data[r * v.stride..r * v.stride + cw * size];
-            for ((d, us), vs) in dst
-                .chunks_exact_mut(2 * size)
-                .zip(ur.chunks_exact(size))
-                .zip(vr.chunks_exact(size))
+            let chunk_samples = 64 / (2 * size);
+            let mut dst_off = 0usize;
+            for (uchunk, vchunk) in ur
+                .chunks(chunk_samples * size)
+                .zip(vr.chunks(chunk_samples * size))
             {
-                put(&mut d[..size], us);
-                put(&mut d[size..], vs);
+                let mut soff = 0usize;
+                for (us, vs) in uchunk.chunks_exact(size).zip(vchunk.chunks_exact(size)) {
+                    put(&mut stage[soff..soff + size], us);
+                    put(&mut stage[soff + size..soff + 2 * size], vs);
+                    soff += 2 * size;
+                }
+                dst[dst_off..dst_off + soff].copy_from_slice(&stage[..soff]);
+                dst_off += soff;
             }
         }
     }
-    Ok(out)
 }
 
 #[cfg(test)]
@@ -3671,9 +5264,9 @@ mod tests {
         drop(busy);
         assert_eq!(free_count(&full, 24), 24);
         assert_eq!(free_count(&full[..3], 24), 24);
-        // The flow pool keeps two idle entries.
+        // The flow pool keeps six idle entries.
         keep_two_idle(&mut full);
-        assert_eq!(full.len(), 2);
+        assert_eq!(full.len(), 6);
     }
     use super::*;
     #[test]

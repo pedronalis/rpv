@@ -48,6 +48,11 @@ struct Opts {
     cadence_dedup: Option<bool>,
     /// `--fullscreen`: open in fullscreen rather than windowed.
     fullscreen: bool,
+    bench_interp: bool,
+    bench_interp_out: Option<std::path::PathBuf>,
+    bench_native_only: bool,
+    bench_with_cold: bool,
+    bench_compare: Option<(std::path::PathBuf, std::path::PathBuf)>,
 }
 
 impl Opts {
@@ -136,11 +141,35 @@ fn parse_args_from(args: impl Iterator<Item = String>) -> Result<Opts, String> {
         interp: None,
         cadence_dedup: None,
         fullscreen: false,
+        bench_interp: false,
+        bench_interp_out: None,
+        bench_native_only: false,
+        bench_with_cold: false,
+        bench_compare: None,
     };
-    let mut args = args;
+    let mut args = args.peekable();
     while let Some(a) = args.next() {
         match a.as_str() {
             "--fullscreen" => opts.fullscreen = true,
+            "--bench-interp" => {
+                opts.bench_interp = true;
+                if let Some(next) = args.peek()
+                    && !next.starts_with('-')
+                {
+                    opts.bench_interp_out = Some(args.next().unwrap().into());
+                }
+            }
+            "--bench-native-only" => opts.bench_native_only = true,
+            "--bench-with-cold" => opts.bench_with_cold = true,
+            "--bench-compare" => {
+                let a = args
+                    .next()
+                    .ok_or("--bench-compare precisa de <antes.json> <depois.json>")?;
+                let b = args
+                    .next()
+                    .ok_or("--bench-compare precisa de <antes.json> <depois.json>")?;
+                opts.bench_compare = Some((a.into(), b.into()));
+            }
             "--hdr" => {
                 opts.hdr = true;
                 opts.image_quality = Some(true);
@@ -365,6 +394,12 @@ struct App {
     text_renderer: rpv::overlay::OverlayThread,
     subtitle_worker: rpv::rich_subtitle::SubtitleWorker,
     subtitle_scene: Option<std::sync::Arc<rpv::rich_subtitle::Scene>>,
+    /// Monotonic scene id across sidecar drops while keeping the subtitle worker's font cache warm.
+    subtitle_scene_id: u64,
+    /// Active subtitle source `(media_generation, track, sidecar_shown, sidecar_version)` so
+    /// switching sidecar <-> embedded without a seek still bumps `Scene.generation`.
+    subtitle_source: Option<(u64, Option<u32>, bool, u64)>,
+    subtitle_source_gen: u64,
     /// The dialogue style of the subtitle track, for a look forced over ASS.
     main_style: rpv::sub_style::MainStyle,
     subtitle_revision: Option<SubtitleRevision>,
@@ -443,15 +478,7 @@ struct App {
     speed: f64,
     /// Current cursor shape over the frameless window, to skip redundant updates.
     cursor_icon: CursorIcon,
-    /// Drag start anchor while holding left mouse button on empty background before threshold.
-    pending_drag: Option<(f32, f32)>,
-    /// Active left-button press on video background `(time, pos, was_paused)` for single-click pause / double-click fullscreen.
-    bg_press: Option<(Instant, (f32, f32), bool)>,
-    /// Last click on empty background `(time, pos, pre_click_paused)` for double-click fullscreen/maximize.
-    last_bg_click: Option<(Instant, (f32, f32), bool)>,
-    /// A single click on the video pauses once the double-click time passes without a second
-    /// one, so a double click only toggles fullscreen.
-    pending_pause: Option<Instant>,
+    bg_click: BgClickState,
     /// The file the running countdown opens.
     next_file: Option<std::path::PathBuf>,
     /// The countdown was cancelled: the player stays on the last picture until another
@@ -497,6 +524,130 @@ struct App {
     updater: rpv::update::Updater,
     /// Newly replaced AppImage to spawn only after position, HDR and Vulkan teardown complete.
     relaunch_on_exit: Option<std::path::PathBuf>,
+    /// OS display/system sleep inhibition across active playback.
+    keep_awake: rpv::keep_awake::KeepAwake,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BgReleaseAction {
+    None,
+    ToggleFullscreen,
+    UndoPauseAndFullscreen,
+}
+
+#[derive(Default)]
+struct BgClickState {
+    /// Drag start anchor while holding left mouse button on empty background before threshold.
+    pending_drag: Option<(f32, f32)>,
+    /// Active left-button press on video background `(press_time, pos, was_paused)`.
+    bg_press: Option<(Instant, (f32, f32), bool)>,
+    /// Last click on empty background `(press_time, pos, pre_click_paused, armed_click_pause)`.
+    last_bg_click: Option<(Instant, (f32, f32), bool, bool)>,
+    /// A single click on the video pauses once the click-pause delay passes without a second
+    /// one, so a double click only toggles fullscreen.
+    pending_pause: Option<Instant>,
+}
+
+impl BgClickState {
+    fn clear_pending_pause(&mut self) {
+        self.pending_pause = None;
+    }
+
+    fn cancel_drag_and_clicks(&mut self) {
+        self.pending_drag = None;
+        self.bg_press = None;
+        self.last_bg_click = None;
+        self.pending_pause = None;
+    }
+
+    fn press_video(
+        &mut self,
+        now: Instant,
+        pos: (f32, f32),
+        paused: bool,
+        can_drag: bool,
+        interval: Duration,
+        scale: f32,
+    ) {
+        self.bg_press = Some((now, pos, paused));
+        if self.last_bg_click.is_some_and(|(t0, p0, _, _)| {
+            is_double_click((t0, p0), (now, pos), interval, 6.0 * scale)
+        }) {
+            self.pending_pause = None;
+        }
+        if can_drag {
+            self.pending_drag = Some(pos);
+        }
+    }
+
+    fn release_video(
+        &mut self,
+        now: Instant,
+        paused_now: bool,
+        click_pause: bool,
+        interval: Duration,
+        scale: f32,
+    ) -> BgReleaseAction {
+        self.pending_drag = None;
+        let Some((press_time, pos, was_paused)) = self.bg_press.take() else {
+            return BgReleaseAction::None;
+        };
+        if let Some((t0, p0, pre_paused, armed)) = self.last_bg_click
+            && is_double_click((t0, p0), (press_time, pos), interval, 6.0 * scale)
+        {
+            self.last_bg_click = None;
+            // The first click's pause never happens; if it already fired, undo it.
+            return if armed && self.pending_pause.take().is_none() && paused_now != pre_paused {
+                BgReleaseAction::UndoPauseAndFullscreen
+            } else {
+                BgReleaseAction::ToggleFullscreen
+            };
+        }
+        self.last_bg_click = Some((press_time, pos, was_paused, click_pause));
+        self.pending_pause = if click_pause {
+            Some((press_time + interval.min(Duration::from_millis(220))).max(now))
+        } else {
+            None
+        };
+        BgReleaseAction::None
+    }
+
+    fn poll_pending_pause(&mut self, now: Instant) -> bool {
+        if self.pending_pause.is_some_and(|t| now >= t) {
+            self.pending_pause = None;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn idle_wait_until(
+    now: Instant,
+    pending_pause: Option<Instant>,
+    updater_busy: bool,
+) -> Option<Instant> {
+    let mut deadline = pending_pause;
+    if updater_busy {
+        let update = now + Duration::from_millis(80);
+        deadline = Some(deadline.map_or(update, |d| d.min(update)));
+    }
+    deadline
+}
+
+fn clamp_wait_until(
+    mut until: Instant,
+    now: Instant,
+    pending_pause: Option<Instant>,
+    updater_busy: bool,
+) -> Instant {
+    if let Some(pending) = pending_pause {
+        until = until.min(pending);
+    }
+    if updater_busy {
+        until = until.min(now + Duration::from_millis(80));
+    }
+    until
 }
 
 /// The start screen: the files left unfinished, newest first. Their episode totals and
@@ -1252,6 +1403,7 @@ impl App {
         self.seek_to(el, from + delta);
     }
     fn seek_to(&mut self, el: &ActiveEventLoop, time: f64) {
+        self.bg_click.clear_pending_pause();
         self.selection_clock.reset();
         self.pace.reset();
         self.interp.reset();
@@ -1270,6 +1422,7 @@ impl App {
         }
     }
     fn toggle_pause(&mut self) {
+        self.bg_click.clear_pending_pause();
         self.selection_clock.reset();
         self.pace.reset();
         self.paused = !self.paused;
@@ -1319,6 +1472,21 @@ impl App {
                 || w.inner_size().width == 0
                 || w.inner_size().height == 0
         })
+    }
+    fn sync_keep_awake(&mut self) {
+        let level = rpv::keep_awake::desired_keep_awake(
+            self.opts.automated(),
+            self.home.is_some(),
+            self.pending_open.is_some(),
+            self.playback.is_some(),
+            self.playback
+                .as_ref()
+                .is_some_and(|p| p.video_index == u32::MAX),
+            self.paused,
+            self.stopped_at_end,
+            self.is_minimized(),
+        );
+        self.keep_awake.set(level);
     }
     /// A left click at `(x, y)`: returns whether an interface target handled it.
     fn click(&mut self, el: &ActiveEventLoop, x: f32, y: f32) -> bool {
@@ -1602,11 +1770,14 @@ impl App {
                 if let Some(p) = &mut self.playback {
                     match p.load_sidecar(&path) {
                         Ok(()) => {
-                            self.subtitle_worker = Default::default();
                             self.subtitle_revision = None;
                             self.subtitle_scene = None;
+                            self.subtitle_source = None;
+                            self.main_style = Default::default();
+                            self.subtitle_ready = false;
                             self.ui_file = None;
                             self.overlay_key = rpv::overlay::OverlayKey::Empty;
+                            self.woken = true;
                             self.ui.notify(rpv::ui::Notice::Subtitle, Instant::now());
                         }
                         Err(e) => {
@@ -1767,11 +1938,14 @@ impl App {
                 Some(Notice::Audio)
             }
             KeyAction::CycleSubtitle => {
-                if let Some(p) = &mut self.playback
-                    && let Err(e) = p.cycle_subtitle()
-                {
-                    eprintln!("rpv: legenda: {e}");
-                    return self.ui.notify(Notice::NotApplied, Instant::now());
+                if let Some(p) = &mut self.playback {
+                    if let Err(e) = p.cycle_subtitle() {
+                        eprintln!("rpv: legenda: {e}");
+                        return self.ui.notify(Notice::NotApplied, Instant::now());
+                    }
+                    if p.subtitle_index.is_some() || p.sidecar_shown {
+                        p.subtitles_visible = true;
+                    }
                 }
                 self.log_tracks();
                 Some(Notice::Subtitle)
@@ -1976,6 +2150,7 @@ impl App {
     /// Closes the open file: the GPU finishes with its pictures before its decoder goes, and
     /// its volume and mute stay for the next file.
     fn close_media(&mut self) {
+        self.bg_click.clear_pending_pause();
         if let Some(gpu) = &mut self.gpu {
             gpu.set_grain_model(None);
             gpu.set_grain_floor([0.0; 8]);
@@ -2155,8 +2330,11 @@ impl App {
         );
         self.subtitle_worker = Default::default();
         self.subtitle_scene = None;
+        self.subtitle_scene_id = 0;
+        self.subtitle_source = None;
+        self.subtitle_source_gen = 0;
         self.main_style = Default::default();
-        self.pending_pause = None;
+        self.bg_click.clear_pending_pause();
         self.subtitle_revision = None;
         self.subtitle_ready = false;
         self.subtitle_attachments = std::sync::Arc::new(playback.demux.attachments().to_vec());
@@ -2324,8 +2502,11 @@ impl App {
             rpv::overlay::OverlayThread::new(p.demux.attachments(), self.opts.text_font.as_deref());
         self.subtitle_worker = Default::default();
         self.subtitle_scene = None;
+        self.subtitle_scene_id = 0;
+        self.subtitle_source = None;
+        self.subtitle_source_gen = 0;
         self.main_style = Default::default();
-        self.pending_pause = None;
+        self.bg_click.clear_pending_pause();
         self.subtitle_revision = None;
         self.subtitle_ready = false;
         self.subtitle_attachments = std::sync::Arc::new(p.demux.attachments().to_vec());
@@ -2780,20 +2961,29 @@ impl App {
                 let Some(media) = &self.playback else {
                     return;
                 };
-                let header = media
-                    .demux
-                    .streams()
-                    .iter()
-                    .find(|s| {
-                        Some(s.index) == media.subtitle_index && s.codec == rpv_core::Codec::Ass
-                    })
-                    .map(|s| String::from_utf8_lossy(&s.extradata).into_owned());
+                let header = (media.subtitle_codec() == Some(&rpv_core::Codec::Ass))
+                    .then(|| media.subtitle_header())
+                    .filter(|h| !h.is_empty());
+                let style_track = if media.sidecar_shown {
+                    Some(u32::MAX)
+                } else {
+                    media.subtitle_index
+                };
                 let series = self.opts.file.as_deref().map(rpv::ui::episode::of_path);
                 let base = series
                     .and_then(|e| e.serie.or(e.titulo))
                     .unwrap_or_else(|| Msg::NewStyle.text(lang).to_owned());
+                let name = self.free_name(&base, None);
                 let copied = header.and_then(|h| {
-                    rpv::sub_style::copy(&h, media.subtitle_cues(), &self.free_name(&base, None))
+                    let tracked = self
+                        .main_style
+                        .update(style_track, &h, media.subtitle_cues());
+                    rpv::sub_style::copy_with_detected(
+                        &h,
+                        tracked.as_deref(),
+                        media.subtitle_cues(),
+                        &name,
+                    )
                 });
                 match copied {
                     Some(look) => {
@@ -2956,6 +3146,7 @@ impl App {
     /// Esc on the countdown, or autoplay turned off during it: no next file; the player
     /// stays on the last picture, paused, until another file opens.
     fn stop_at_end(&mut self) {
+        self.bg_click.clear_pending_pause();
         self.ui.next = None;
         self.next_file = None;
         self.stopped_at_end = true;
@@ -3276,14 +3467,14 @@ impl App {
             let source = media.current.as_ref().expect("checked above");
             {
                 let interp_start = Instant::now();
-                let (between, canvas_synth, kind) = if !gpu.image_quality_enabled() || !normal_speed
-                {
+                let interp_ctx = gpu.video_context().cloned();
+                let interp_period = gpu.refresh_period_ns();
+                let interp_active = gpu.image_quality_enabled();
+                let (between, canvas_synth, kind) = if !interp_active || !normal_speed {
                     // Off for this device or non-1.0x speed: nothing invents in-between pictures.
-                    self.interp.hold(gpu.video_context(), media);
+                    self.interp.hold_before_draw(interp_ctx.as_ref(), media);
                     (None, None, rpv::interp::Kind::HoldOff)
                 } else {
-                    let ctx = gpu.video_context().cloned();
-                    let period = gpu.refresh_period_ns();
                     if rpv::neural::RIFE2X_RUNNER {
                         let metadata = source
                             .metadata()
@@ -3303,12 +3494,17 @@ impl App {
                             self.interp.reset();
                         }
                     }
-                    let (picture, slice) = gpu.picture_cost_ns();
-                    self.interp.set_picture_cost(picture, slice);
+                    let (picture, synth, slice) = gpu.picture_cost_ns();
+                    self.interp.set_picture_cost(picture, synth, slice);
                     let invented = gpu.paired_source();
-                    let picked =
-                        self.interp
-                            .frame(ctx.as_ref(), media, shown_at, period, held, invented);
+                    let picked = self.interp.poll_and_pick(
+                        interp_ctx.as_ref(),
+                        media,
+                        shown_at,
+                        interp_period,
+                        held,
+                        invented,
+                    );
                     gpu.paired_start(media.current.iter().chain(media.upcoming()), |f| {
                         self.interp.device_frame(f)
                     });
@@ -3600,11 +3796,25 @@ impl App {
                         self.settings.sub_position,
                     );
                     if self.subtitle_revision.as_ref() != Some(&revision) {
-                        let id = self
-                            .subtitle_scene
-                            .as_ref()
-                            .map_or(1, |s| s.id.wrapping_add(1));
-                        let previous = self.subtitle_scene.as_ref().map_or(&[][..], |s| &s.cues);
+                        let source_key = (
+                            revision.0.0,
+                            revision.0.3,
+                            revision.0.4,
+                            if revision.0.4 { revision.0.1 } else { 0 },
+                        );
+                        let source_changed = self.subtitle_source != Some(source_key);
+                        if source_changed {
+                            self.subtitle_source = Some(source_key);
+                            self.subtitle_source_gen =
+                                self.subtitle_source_gen.wrapping_add(1).max(1);
+                        }
+                        self.subtitle_scene_id = self.subtitle_scene_id.wrapping_add(1).max(1);
+                        let id = self.subtitle_scene_id;
+                        let previous = if source_changed {
+                            &[][..]
+                        } else {
+                            self.subtitle_scene.as_ref().map_or(&[][..], |s| &s.cues)
+                        };
                         let (header, forced, cues) = if synthetic {
                             let rect = rpv::display_shape::rect(revision.1, revision.2, revision.3);
                             (
@@ -3617,20 +3827,33 @@ impl App {
                             )
                         } else {
                             let header = media.subtitle_header();
-                            let main = revision.4.as_ref().map(|_| {
-                                self.main_style
-                                    .update(media.subtitle_index, &header, media.subtitle_cues())
-                                    .unwrap_or_else(|| "Default".into())
-                            });
-                            let cues = match &main {
-                                Some(main) => rpv::sub_style::forced_cues(
-                                    media.subtitle_cues(),
-                                    main,
-                                    previous,
-                                ),
-                                None => media.subtitle_cues().to_vec(),
+                            // Always track the dialogue style of ASS/WebVTT tracks so pausing and
+                            // toggling `sub-style-ass` on already knows the episode's style family.
+                            let style_track = if media.sidecar_shown {
+                                Some(u32::MAX)
+                            } else {
+                                media.subtitle_index
                             };
-                            (header, main, cues)
+                            let detected = if matches!(
+                                media.subtitle_codec(),
+                                Some(rpv_core::Codec::Ass | rpv_core::Codec::WebVtt)
+                            ) {
+                                self.main_style
+                                    .update(style_track, &header, media.subtitle_cues())
+                            } else {
+                                None
+                            };
+                            if revision.4.is_some() {
+                                let (base, cues) = rpv::sub_style::resolve_forced(
+                                    &header,
+                                    detected.as_deref(),
+                                    media.subtitle_cues(),
+                                    previous,
+                                );
+                                (header, Some(base), cues)
+                            } else {
+                                (header, None, media.subtitle_cues().to_vec())
+                            }
                         };
                         let forced = forced
                             .zip(revision.4.clone())
@@ -3638,7 +3861,7 @@ impl App {
                         self.subtitle_scene =
                             Some(std::sync::Arc::new(rpv::rich_subtitle::Scene {
                                 id,
-                                generation: revision.0.0,
+                                generation: self.subtitle_source_gen,
                                 header,
                                 forced,
                                 attachments: self.subtitle_attachments.clone(),
@@ -3998,6 +4221,10 @@ impl App {
                 });
                 let failed = self.interp.unavailable.is_some();
                 gpu.paired_submit(self.interp.motion_mut(), failed);
+                if interp_active {
+                    self.interp
+                        .pump_after_draw(interp_ctx.as_ref(), media, interp_period);
+                }
                 result
             }
         } else if let Some(home) = &self.home {
@@ -4921,18 +5148,18 @@ impl ApplicationHandler for App {
                         p.audio.set_volume(frac);
                         self.ui.notify(rpv::ui::Notice::Volume, now);
                     }
-                } else if let Some((sx, sy)) = self.pending_drag {
+                } else if let Some((sx, sy)) = self.bg_click.pending_drag {
                     let scale = self
                         .window
                         .as_ref()
                         .map_or(1.0, |w| w.scale_factor().max(1.0))
                         as f32;
                     if (pos.0 - sx).hypot(pos.1 - sy) >= 4.0 * scale {
-                        self.pending_drag = None;
-                        self.bg_press = None;
+                        self.bg_click.cancel_drag_and_clicks();
                         self.set_cursor_icon(CursorIcon::Default);
                         if let Some(w) = &self.window
                             && w.fullscreen().is_none()
+                            && !self.is_maximized()
                         {
                             let _ = w.drag_window();
                         }
@@ -4951,15 +5178,15 @@ impl ApplicationHandler for App {
             }
             WindowEvent::CursorLeft { .. } => {
                 self.ui.hover = None;
-                self.pending_drag = None;
-                self.bg_press = None;
+                self.bg_click.pending_drag = None;
+                self.bg_click.bg_press = None;
                 self.set_cursor_icon(CursorIcon::Default);
             }
             WindowEvent::Focused(focused) => {
                 self.focused = focused;
                 if !focused {
-                    self.pending_drag = None;
-                    self.bg_press = None;
+                    self.bg_click.pending_drag = None;
+                    self.bg_click.bg_press = None;
                     self.seek_drag = None;
                     self.volume_drag = None;
                     self.set_cursor_icon(CursorIcon::Default);
@@ -4974,27 +5201,24 @@ impl ApplicationHandler for App {
                 self.font_drag = None;
                 self.seek_drag = None;
                 self.volume_drag = None;
-                self.pending_drag = None;
-                if let Some((_press_time, pos, was_paused)) = self.bg_press.take() {
-                    let now = Instant::now();
-                    let scale = self
-                        .window
-                        .as_ref()
-                        .map_or(1.0, |w| w.scale_factor().max(1.0))
-                        as f32;
-                    let interval = double_click_time();
-                    if let Some((t0, p0, pre_paused)) = self.last_bg_click
-                        && is_double_click((t0, p0), (now, pos), interval, 6.0 * scale)
-                    {
-                        self.last_bg_click = None;
-                        // The first click's pause never happens; if it already fired, undo it.
-                        if self.pending_pause.take().is_none() && self.paused != pre_paused {
-                            self.toggle_pause();
-                        }
+                let now = Instant::now();
+                let scale = self
+                    .window
+                    .as_ref()
+                    .map_or(1.0, |w| w.scale_factor().max(1.0)) as f32;
+                let interval = double_click_time();
+                match self.bg_click.release_video(
+                    now,
+                    self.paused,
+                    self.settings.click_pause,
+                    interval,
+                    scale,
+                ) {
+                    BgReleaseAction::None => {}
+                    BgReleaseAction::ToggleFullscreen => self.toggle_fullscreen(),
+                    BgReleaseAction::UndoPauseAndFullscreen => {
+                        self.toggle_pause();
                         self.toggle_fullscreen();
-                    } else {
-                        self.last_bg_click = Some((now, pos, was_paused));
-                        self.pending_pause = Some(now + interval);
                     }
                 }
             }
@@ -5009,9 +5233,9 @@ impl ApplicationHandler for App {
                         && self.ui.name_edit.is_none()
                         && let Some(dir) = self.window_resize_dir((x, y))
                     {
-                        self.pending_drag = None;
-                        self.bg_press = None;
-                        self.last_bg_click = None;
+                        self.bg_click.pending_drag = None;
+                        self.bg_click.bg_press = None;
+                        self.bg_click.last_bg_click = None;
                         if let Some(w) = &self.window {
                             let _ = w.drag_resize_window(dir);
                         }
@@ -5030,30 +5254,43 @@ impl ApplicationHandler for App {
                         false
                     };
                     if !handled {
+                        let scale = self
+                            .window
+                            .as_ref()
+                            .map_or(1.0, |w| w.scale_factor().max(1.0))
+                            as f32;
+                        let can_drag = self
+                            .window
+                            .as_ref()
+                            .is_some_and(|w| w.fullscreen().is_none())
+                            && !self.is_maximized();
                         if self.home.is_none() && self.playback.is_some() {
-                            self.bg_press = Some((now, (x, y), self.paused));
-                            if self
-                                .window
-                                .as_ref()
-                                .is_some_and(|w| w.fullscreen().is_none())
-                            {
-                                self.pending_drag = Some((x, y));
-                            }
-                        } else if let Some(w) = &self.window {
+                            self.bg_click.press_video(
+                                now,
+                                (x, y),
+                                self.paused,
+                                can_drag,
+                                double_click_time(),
+                                scale,
+                            );
+                        } else if self.window.is_some() {
                             // Double-click toggles fullscreen here too, as on the video.
-                            let fullscreen = w.fullscreen().is_some();
-                            let scale = w.scale_factor().max(1.0) as f32;
-                            if self.last_bg_click.is_some_and(|(t, (px, py), _)| {
-                                now.duration_since(t) <= Duration::from_millis(400)
-                                    && (x - px).hypot(y - py) <= 6.0 * scale
-                            }) {
-                                self.last_bg_click = None;
-                                self.pending_drag = None;
+                            if self
+                                .bg_click
+                                .last_bg_click
+                                .is_some_and(|(t, (px, py), _, _)| {
+                                    now.duration_since(t) <= Duration::from_millis(400)
+                                        && (x - px).hypot(y - py) <= 6.0 * scale
+                                })
+                            {
+                                self.bg_click.last_bg_click = None;
+                                self.bg_click.pending_drag = None;
                                 self.toggle_fullscreen();
                             } else {
-                                self.last_bg_click = Some((now, (x, y), self.paused));
-                                if !fullscreen {
-                                    self.pending_drag = Some((x, y));
+                                self.bg_click.last_bg_click =
+                                    Some((now, (x, y), self.paused, false));
+                                if can_drag {
+                                    self.bg_click.pending_drag = Some((x, y));
                                 }
                             }
                         }
@@ -5278,12 +5515,12 @@ impl ApplicationHandler for App {
     }
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
-        if self.pending_pause.is_some_and(|t| Instant::now() >= t) {
-            self.pending_pause = None;
+        if self.bg_click.poll_pending_pause(Instant::now()) {
             self.toggle_pause();
             self.woken = true;
         }
         self.poll_pending_open(el);
+        self.sync_keep_awake();
         self.sync_ime();
         self.picked_file();
         if let Some(rx) = &self.font_scan {
@@ -5325,6 +5562,7 @@ impl ApplicationHandler for App {
                 rpv::dnd::Drag::Left => self.dragging = None,
                 rpv::dnd::Drag::Dropped(file) => self.drop_file(file),
             }
+            self.woken = true;
         }
         for ev in self.updater.poll() {
             match ev {
@@ -5373,7 +5611,7 @@ impl ApplicationHandler for App {
             || self.hover_scan.is_some()
             || self.font_scan.is_some()
             || self.picker.is_some()
-            || self.pending_pause.is_some()
+            || self.bg_click.pending_pause.is_some()
             || (!self.ui.update_dismissed && self.ui.update_toast_until.is_some_and(|t| now < t));
         if should_sleep_idle(
             self.is_minimized(),
@@ -5385,23 +5623,21 @@ impl ApplicationHandler for App {
             pending_work,
             woken,
         ) {
-            if self.updater.is_busy() {
-                el.set_control_flow(ControlFlow::WaitUntil(
-                    now + std::time::Duration::from_millis(80),
-                ));
-            } else {
-                el.set_control_flow(ControlFlow::Wait);
+            match idle_wait_until(now, self.bg_click.pending_pause, self.updater.is_busy()) {
+                Some(until) => el.set_control_flow(ControlFlow::WaitUntil(until)),
+                None => el.set_control_flow(ControlFlow::Wait),
             }
             return;
         }
         if let Some(w) = &self.window {
             match rpv::pacing::still_wait(self.still_until, woken, now) {
                 Some(until) => {
-                    let until = if self.updater.is_busy() {
-                        until.min(now + std::time::Duration::from_millis(80))
-                    } else {
-                        until
-                    };
+                    let until = clamp_wait_until(
+                        until,
+                        now,
+                        self.bg_click.pending_pause,
+                        self.updater.is_busy(),
+                    );
                     el.set_control_flow(ControlFlow::WaitUntil(until));
                 }
                 None => {
@@ -5414,6 +5650,7 @@ impl ApplicationHandler for App {
     }
 
     fn exiting(&mut self, _: &ActiveEventLoop) {
+        self.keep_awake.set(rpv::keep_awake::KeepAwakeLevel::None);
         // The listener shares winit's display, which closes with the event loop.
         #[cfg(all(unix, not(target_vendor = "apple")))]
         {
@@ -5492,6 +5729,81 @@ fn log_window_geometry(window: Option<&Window>, event: &str, scale: Option<f64>)
     }
 }
 
+fn default_bench_path() -> std::path::PathBuf {
+    #[cfg(windows)]
+    if let Some(dir) = std::env::var_os("LOCALAPPDATA") {
+        return std::path::PathBuf::from(dir)
+            .join("rpv")
+            .join("bench-interp.json");
+    }
+    std::path::PathBuf::from("bench-interp.json")
+}
+
+fn run_bench_cli(opts: &Opts) -> ExitCode {
+    use rpv_vkvideo::bench::{
+        BenchConfig, compare_reports, format_summary, from_json, run_benchmark, to_json,
+    };
+    if let Some((before_path, after_path)) = &opts.bench_compare {
+        let Ok(before_str) = std::fs::read_to_string(before_path) else {
+            eprintln!("rpv: lendo {}", before_path.display());
+            return ExitCode::FAILURE;
+        };
+        let Ok(after_str) = std::fs::read_to_string(after_path) else {
+            eprintln!("rpv: lendo {}", after_path.display());
+            return ExitCode::FAILURE;
+        };
+        let (Ok(before), Ok(after)) = (from_json(&before_str), from_json(&after_str)) else {
+            eprintln!("rpv: JSON inválido em --bench-compare");
+            return ExitCode::FAILURE;
+        };
+        let cmp = compare_reports(&before, &after);
+        println!("{}", cmp.summary);
+        eprintln!("{}", cmp.summary);
+        return if cmp.passed {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
+    let cfg = BenchConfig {
+        native_only: opts.bench_native_only,
+        quick: false,
+        with_cold: opts.bench_with_cold,
+    };
+    let report = match run_benchmark(&cfg) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("rpv: --bench-interp: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let summary = format_summary(&report);
+    let json_path = opts
+        .bench_interp_out
+        .clone()
+        .unwrap_or_else(default_bench_path);
+    if let Some(parent) = json_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let txt_path = json_path.with_extension("txt");
+    if let Err(e) = std::fs::write(&json_path, to_json(&report)) {
+        eprintln!("rpv: gravando {}: {e}", json_path.display());
+        return ExitCode::FAILURE;
+    }
+    let _ = std::fs::write(&txt_path, &summary);
+    println!("{summary}");
+    println!("Saved JSON: {}", json_path.display());
+    println!("Saved TXT:  {}", txt_path.display());
+    eprintln!(
+        "rpv: --bench-interp salvo em {} e {}",
+        json_path.display(),
+        txt_path.display()
+    );
+    ExitCode::SUCCESS
+}
+
 fn main() -> ExitCode {
     #[cfg(windows)]
     log_without_console();
@@ -5511,6 +5823,9 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if opts.bench_interp || opts.bench_compare.is_some() {
+        return run_bench_cli(&opts);
+    }
     if opts.automated()
         && let Some(path) = &opts.file
     {
@@ -5589,6 +5904,9 @@ fn main() -> ExitCode {
         ),
         subtitle_worker: Default::default(),
         subtitle_scene: None,
+        subtitle_scene_id: 0,
+        subtitle_source: None,
+        subtitle_source_gen: 0,
         main_style: Default::default(),
         subtitle_revision: None,
         subtitle_attachments: std::sync::Arc::new(
@@ -5630,10 +5948,7 @@ fn main() -> ExitCode {
         audio_delay_ms: 0,
         speed: 1.0,
         cursor_icon: CursorIcon::Default,
-        pending_drag: None,
-        bg_press: None,
-        last_bg_click: None,
-        pending_pause: None,
+        bg_click: Default::default(),
         next_file: None,
         stopped_at_end: false,
         level: None,
@@ -5694,6 +6009,7 @@ fn main() -> ExitCode {
         proof_dump: ProofDump::from_env(),
         updater: rpv::update::Updater::new(),
         relaunch_on_exit: None,
+        keep_awake: Default::default(),
     };
     if !app.opts.automated() {
         rpv::update::cleanup_stale_temp();
@@ -6518,5 +6834,118 @@ mod subtitle_clock_tests {
             },
         );
         assert_eq!(cache.builds, 2);
+    }
+
+    #[test]
+    fn bg_click_state_handles_fast_click_long_press_space_race_double_clicks_and_maximized_jitter()
+    {
+        use super::{BgClickState, BgReleaseAction, clamp_wait_until, idle_wait_until};
+        let win_interval = Duration::from_millis(500);
+        let pos = (500.0, 400.0);
+        let ms = Duration::from_millis;
+
+        // 1. Fast single click schedules pause at press_time + 220 ms (even when OS interval is 500 ms).
+        let t0 = Instant::now();
+        let mut s = BgClickState::default();
+        s.press_video(t0, pos, false, true, win_interval, 1.0);
+        assert_eq!(
+            s.release_video(t0 + ms(40), false, true, win_interval, 1.0),
+            BgReleaseAction::None
+        );
+        assert!(!s.poll_pending_pause(t0 + ms(219)));
+        assert!(s.poll_pending_pause(t0 + ms(220)));
+
+        // 2. Long press >220 ms fires immediately upon release (clamped to now).
+        let mut s = BgClickState::default();
+        s.press_video(t0, pos, false, true, win_interval, 1.0);
+        assert_eq!(
+            s.release_video(t0 + ms(310), false, true, win_interval, 1.0),
+            BgReleaseAction::None
+        );
+        assert!(s.poll_pending_pause(t0 + ms(310)));
+
+        // 3. Click + Space race: external toggle clears pending_pause so click does not undo Space.
+        let mut s = BgClickState::default();
+        s.press_video(t0, pos, false, true, win_interval, 1.0);
+        assert_eq!(
+            s.release_video(t0 + ms(40), false, true, win_interval, 1.0),
+            BgReleaseAction::None
+        );
+        s.clear_pending_pause();
+        assert!(!s.poll_pending_pause(t0 + ms(250)));
+
+        // 4. Fast double click <220 ms cancels pending_pause on 2nd Pressed with zero pause toggle,
+        // even if 2nd Released lands after 220 ms.
+        let mut s = BgClickState::default();
+        s.press_video(t0, pos, false, true, win_interval, 1.0);
+        assert_eq!(
+            s.release_video(t0 + ms(40), false, true, win_interval, 1.0),
+            BgReleaseAction::None
+        );
+        s.press_video(t0 + ms(160), pos, false, true, win_interval, 1.0);
+        assert!(!s.poll_pending_pause(t0 + ms(230)));
+        assert_eq!(
+            s.release_video(t0 + ms(240), false, true, win_interval, 1.0),
+            BgReleaseAction::ToggleFullscreen
+        );
+
+        // 5. Slow double click (420..=520 ms) undoes first click's pause and toggles fullscreen.
+        let mut s = BgClickState::default();
+        let mut paused = false;
+        s.press_video(t0, pos, paused, true, win_interval, 1.0);
+        assert_eq!(
+            s.release_video(t0 + ms(40), paused, true, win_interval, 1.0),
+            BgReleaseAction::None
+        );
+        assert!(s.poll_pending_pause(t0 + ms(220)));
+        paused = true;
+        s.press_video(t0 + ms(450), pos, paused, true, win_interval, 1.0);
+        assert_eq!(
+            s.release_video(t0 + ms(520), paused, true, win_interval, 1.0),
+            BgReleaseAction::UndoPauseAndFullscreen
+        );
+
+        // 6. click_pause = false never pauses on single click, but double click still toggles fullscreen.
+        let mut s = BgClickState::default();
+        s.press_video(t0, pos, false, true, win_interval, 1.0);
+        assert_eq!(
+            s.release_video(t0 + ms(40), false, false, win_interval, 1.0),
+            BgReleaseAction::None
+        );
+        assert!(!s.poll_pending_pause(t0 + ms(300)));
+        s.press_video(t0 + ms(320), pos, false, true, win_interval, 1.0);
+        assert_eq!(
+            s.release_video(t0 + ms(360), false, false, win_interval, 1.0),
+            BgReleaseAction::ToggleFullscreen
+        );
+
+        // 7. Maximized 6 px jitter: can_drag = false leaves pending_drag None and still fires pause.
+        let mut s = BgClickState::default();
+        s.press_video(t0, pos, false, false, win_interval, 1.0);
+        assert!(s.pending_drag.is_none());
+        if let Some((sx, sy)) = s.pending_drag
+            && (506.0 - sx).hypot(400.0 - sy) >= 4.0
+        {
+            s.cancel_drag_and_clicks();
+        }
+        assert_eq!(
+            s.release_video(t0 + ms(50), false, true, win_interval, 1.0),
+            BgReleaseAction::None
+        );
+        assert!(s.poll_pending_pause(t0 + ms(220)));
+
+        // 8. WaitUntil clamping when idle or paused keeps pending_pause deadline intact.
+        let deadline = t0 + ms(180);
+        assert_eq!(idle_wait_until(t0, Some(deadline), false), Some(deadline));
+        assert_eq!(idle_wait_until(t0, Some(deadline), true), Some(t0 + ms(80)));
+        assert_eq!(idle_wait_until(t0, None, false), None);
+        assert_eq!(
+            clamp_wait_until(t0 + ms(500), t0, Some(deadline), false),
+            deadline
+        );
+        assert_eq!(
+            clamp_wait_until(t0 + ms(20), t0, Some(deadline), false),
+            t0 + ms(20)
+        );
     }
 }
