@@ -901,15 +901,17 @@ class SdNet(unittest.TestCase):
         self.assertEqual((gt[3:], lq[3:]), ([real + 'tjsd'] * 8, [real + 'lq'] * 8))
 
     def test_r2kf_is_r2k_for_150k_iterations_with_the_rate_falling_twice(self):
-        keys = r'^(#|name:|    milestones:|  total_iter:|  save_checkpoint_freq:)'
+        keys = r'^(#|name:|amp_bf16:|    milestones:|  total_iter:|  save_checkpoint_freq:)'
         body = lambda m: [l for l in lab.config_path(m).read_text().splitlines() if not re.match(keys, l)]
         self.assertEqual(body('R2Kf'), body('R2K'))   # same network, data, losses, rate and seed: its first 20k are R2K's
         config = lab.config_path('R2Kf')
+        text = config.read_text()
         self.assertEqual(lab.config_value(config, 'name'), 'rpv-R2Kf')
-        self.assertNotIn('pretrain_network_g', config.read_text())
+        self.assertIn('\namp_bf16: true', text)
+        self.assertNotIn('pretrain_network_g', text)
         self.assertEqual(lab.config_value(config, 'total_iter'), '150000')
         self.assertEqual(lab.config_value(config, 'save_checkpoint_freq'), '5000')
-        self.assertIn('milestones: [75000, 120000]', config.read_text())   # both inside the run, past the 20k pilot point
+        self.assertIn('milestones: [75000, 120000]', text)   # both inside the run, past the 20k pilot point
 
 
 if __name__ == '__main__':
