@@ -13,7 +13,7 @@
   <a href="https://github.com/pedronalis/rpv/releases/latest"><img alt="Última versão" src="https://img.shields.io/github/v/release/pedronalis/rpv?style=flat-square&logo=github&logoColor=ecb86e&label=Release&labelColor=0b0b0c&color=27272a"></a>
   <a href="#feito-do-zero-sem-ffmpeg"><img alt="Rust — sem FFmpeg" src="https://img.shields.io/badge/Rust-no%20FFmpeg-27272a?style=flat-square&logo=rust&logoColor=ecb86e&labelColor=0b0b0c"></a>
   <a href="#requisitos"><img alt="Vulkan 1.3" src="https://img.shields.io/badge/Vulkan-1.3-27272a?style=flat-square&logo=vulkan&logoColor=ecb86e&labelColor=0b0b0c"></a>
-  <a href="LICENSE"><img alt="Licença Source-Available" src="https://img.shields.io/badge/License-Source--Available-27272a?style=flat-square&labelColor=0b0b0c"></a>
+  <a href="LICENSE"><img alt="Licença GPL-3.0" src="https://img.shields.io/badge/License-GPLv3-27272a?style=flat-square&labelColor=0b0b0c"></a>
   <a href="https://ko-fi.com/pedronalis"><img alt="Apoiar o rpv no Ko-fi" src="https://img.shields.io/badge/Ko--fi-Apoiar%20o%20rpv-ecb86e?style=flat-square&logo=ko-fi&logoColor=ecb86e&labelColor=0b0b0c"></a>
 </p>
 
@@ -116,7 +116,7 @@ Lista completa em [ROADMAP.md](ROADMAP.md#português).
 
 ## Apoie
 
-O `rpv` é desenvolvido de forma independente e gratuito para uso pessoal. Se ele melhorou a imagem dos seus animes, você pode apoiar o projeto no [Ko-fi](https://ko-fi.com/pedronalis).
+O `rpv` é gratuito e de código aberto, desenvolvido de forma independente. Se ele melhorou a imagem dos seus animes, você pode apoiar o projeto no [Ko-fi](https://ko-fi.com/pedronalis).
 
 <a href="https://ko-fi.com/pedronalis"><img alt="Apoiar o rpv no Ko-fi" src="https://img.shields.io/badge/Ko--fi-Apoiar%20o%20rpv-ecb86e?style=for-the-badge&logo=ko-fi&logoColor=ecb86e&labelColor=0b0b0c"></a>
 
@@ -127,4 +127,4 @@ O `rpv` é desenvolvido de forma independente e gratuito para uso pessoal. Se el
 
 ## Licença e contribuições
 
-O `rpv` usa licença **Source-Available** ([LICENSE](LICENSE), Todos os Direitos Reservados — gratuito para uso pessoal, não é licença open-source OSI): você pode clonar e ler o código, usar as versões oficiais, compilar e modificar localmente para uso pessoal e, se quiser, enviar Pull Requests, enquanto redistribuição, uso comercial ou versões derivadas dependem de autorização prévia por escrito. Relatos de erro e Pull Requests seguem [CONTRIBUTING.md](CONTRIBUTING.md#português).
+O `rpv` (incluindo o motor em Rust, os shaders WGSL e os pesos dos modelos próprios de restauração distribuídos nos lançamentos) é software livre e de código aberto sob a licença **GNU General Public License v3.0 ou posterior** ([LICENSE](LICENSE), `GPL-3.0-or-later`), Copyright (c) 2026 Pedro Guina Saltareli. Os componentes de terceiros listados em Créditos seguem suas respectivas licenças (`RIFE 4.26` sob MIT, fonte `Newsreader` sob SIL Open Font License 1.1). Relatos de erro e Pull Requests seguem [CONTRIBUTING.md](CONTRIBUTING.md#português).

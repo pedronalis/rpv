@@ -4,7 +4,7 @@
 
 <a id="english"></a>
 
-Contributions, bug reports, and Pull Requests are welcome. Because `rpv` uses a Source-Available license ([LICENSE](LICENSE)) rather than an open-source license, please read both the technical rules and the contribution grant below before opening a Pull Request.
+Contributions, bug reports, and Pull Requests are welcome. `rpv` is free and open-source software licensed under the GNU General Public License v3.0 or later ([LICENSE](LICENSE), `GPL-3.0-or-later`). Please read the technical rules and contribution terms below before opening a Pull Request.
 
 ## Reporting bugs
 
@@ -23,19 +23,18 @@ When opening an issue, include what is needed to reproduce the problem:
 4. If you add or change interface copy, update all four languages (`pt`, `en`, `zh`, `ja`).
 5. **No third-party restoration code, shaders, or model weights.** Video restoration and motion analysis in `rpv` run on in-house Rust code and WGSL shaders. Do not submit external restoration pipelines, shaders, models, or new third-party dependencies for image processing.
 
-## Contribution license grant
+## Contribution license
 
 By submitting a Pull Request, patch, or code suggestion to `pedronalis/rpv`, you confirm that:
 
 1. You own the work you submit or have the legal right to submit it under these terms.
-2. You grant Pedro Guina Saltareli a perpetual, worldwide, non-exclusive, royalty-free, irrevocable copyright and patent license to use, modify, reproduce, distribute, sublicense, and relicense your contribution as part of `rpv` (including future releases under this license or another license).
-3. Submitting a contribution does not grant you any rights to redistribute or ship `rpv` outside the permissions in [LICENSE](LICENSE).
+2. You agree that your contribution is licensed under the GNU General Public License v3.0 or later (`GPL-3.0-or-later`, [LICENSE](LICENSE)).
 
 ---
 
 <a id="português"></a>
 
-Relatos de erro e Pull Requests são bem-vindos. Como o `rpv` usa uma licença Source-Available ([LICENSE](LICENSE)) e não uma licença open-source, leia as regras técnicas e o termo de contribuição abaixo antes de enviar código.
+Relatos de erro e Pull Requests são bem-vindos. O `rpv` é software livre e de código aberto licenciado sob a GNU General Public License v3.0 ou posterior ([LICENSE](LICENSE), `GPL-3.0-or-later`). Leia as regras técnicas e o termo de contribuição abaixo antes de enviar código.
 
 ## Como relatar erros
 
@@ -59,5 +58,4 @@ Ao abrir uma issue, inclua os dados para reproduzir o problema:
 Ao enviar um Pull Request, patch ou sugestão de código para `pedronalis/rpv`, você confirma que:
 
 1. É autor do código enviado ou tem direito legal de submetê-lo nestes termos.
-2. Concede a Pedro Guina Saltareli uma licença perpétua, mundial, não exclusiva, gratuita e irrevogável de direitos autorais e patentes para usar, modificar, reproduzir, distribuir e relicenciar a contribuição dentro do `rpv` (em versões atuais ou futuras, sob esta ou outra licença).
-3. O envio da contribuição não concede direitos para redistribuir o `rpv` fora das permissões descritas em [LICENSE](LICENSE).
+2. Concorda que sua contribuição é licenciada sob a mesma licença GNU General Public License v3.0 ou posterior (`GPL-3.0-or-later`, [LICENSE](LICENSE)).

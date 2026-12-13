@@ -13,7 +13,7 @@
   <a href="https://github.com/pedronalis/rpv/releases/latest"><img alt="最新版本" src="https://img.shields.io/github/v/release/pedronalis/rpv?style=flat-square&logo=github&logoColor=ecb86e&label=Release&labelColor=0b0b0c&color=27272a"></a>
   <a href="#从零构建无-ffmpeg-依赖"><img alt="Rust — 无 FFmpeg" src="https://img.shields.io/badge/Rust-no%20FFmpeg-27272a?style=flat-square&logo=rust&logoColor=ecb86e&labelColor=0b0b0c"></a>
   <a href="#系统要求"><img alt="Vulkan 1.3" src="https://img.shields.io/badge/Vulkan-1.3-27272a?style=flat-square&logo=vulkan&logoColor=ecb86e&labelColor=0b0b0c"></a>
-  <a href="LICENSE"><img alt="Source-Available 协议" src="https://img.shields.io/badge/License-Source--Available-27272a?style=flat-square&labelColor=0b0b0c"></a>
+  <a href="LICENSE"><img alt="GPL-3.0 开源协议" src="https://img.shields.io/badge/License-GPLv3-27272a?style=flat-square&labelColor=0b0b0c"></a>
   <a href="https://ko-fi.com/pedronalis"><img alt="在 Ko-fi 上支持 rpv" src="https://img.shields.io/badge/Ko--fi-%E6%94%AF%E6%8C%81%20rpv-ecb86e?style=flat-square&logo=ko-fi&logoColor=ecb86e&labelColor=0b0b0c"></a>
 </p>
 
@@ -116,7 +116,7 @@ cargo build --release -p rpv
 
 ## 支持项目
 
-`rpv` 由个人独立开发，官方版本免费供个人使用。如果它改善了你的动画观感，欢迎在 [Ko-fi](https://ko-fi.com/pedronalis) 支持后续开发。
+`rpv` 由个人独立开发，是一款免费开源软件。如果它改善了你的动画观感，欢迎在 [Ko-fi](https://ko-fi.com/pedronalis) 支持后续开发。
 
 <a href="https://ko-fi.com/pedronalis"><img alt="在 Ko-fi 上支持 rpv" src="https://img.shields.io/badge/Ko--fi-%E6%94%AF%E6%8C%81%20rpv-ecb86e?style=for-the-badge&logo=ko-fi&logoColor=ecb86e&labelColor=0b0b0c"></a>
 
@@ -127,4 +127,4 @@ cargo build --release -p rpv
 
 ## 许可与贡献
 
-`rpv` 采用 **源码可见（Source-Available）** 协议（[LICENSE](LICENSE)，保留所有权利——个人可免费使用，并非 OSI 开源协议）：您可以克隆和阅读源码、使用官方版本、在本地编译和修改供个人非商业使用，并可按意愿提交 Pull Request，但未经书面许可不得再分发、商用或发布衍生播放器。问题报告与贡献规范见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+`rpv`（包括 Rust 引擎、WGSL 着色器以及发布包中附带的画质修复模型权重）是基于 **GNU General Public License v3.0 或更高版本**（[LICENSE](LICENSE)，`GPL-3.0-or-later`）发布的自由开源软件，Copyright (c) 2026 Pedro Guina Saltareli。致谢中列出的第三方组件仍适用各自原许可协议（`RIFE 4.26` 为 MIT，`Newsreader` 字体为 SIL Open Font License 1.1）。问题报告与贡献规范见 [CONTRIBUTING.md](CONTRIBUTING.md)。

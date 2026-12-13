@@ -13,7 +13,7 @@
   <a href="https://github.com/pedronalis/rpv/releases/latest"><img alt="最新リリース" src="https://img.shields.io/github/v/release/pedronalis/rpv?style=flat-square&logo=github&logoColor=ecb86e&label=Release&labelColor=0b0b0c&color=27272a"></a>
   <a href="#ffmpeg-なしのゼロベース設計"><img alt="Rust — FFmpeg なし" src="https://img.shields.io/badge/Rust-no%20FFmpeg-27272a?style=flat-square&logo=rust&logoColor=ecb86e&labelColor=0b0b0c"></a>
   <a href="#動作環境"><img alt="Vulkan 1.3" src="https://img.shields.io/badge/Vulkan-1.3-27272a?style=flat-square&logo=vulkan&logoColor=ecb86e&labelColor=0b0b0c"></a>
-  <a href="LICENSE"><img alt="Source-Available ライセンス" src="https://img.shields.io/badge/License-Source--Available-27272a?style=flat-square&labelColor=0b0b0c"></a>
+  <a href="LICENSE"><img alt="GPL-3.0 ライセンス" src="https://img.shields.io/badge/License-GPLv3-27272a?style=flat-square&labelColor=0b0b0c"></a>
   <a href="https://ko-fi.com/pedronalis"><img alt="Ko-fi で rpv を支援する" src="https://img.shields.io/badge/Ko--fi-%E6%94%AF%E6%8F%B4%E3%81%99%E3%82%8B-ecb86e?style=flat-square&logo=ko-fi&logoColor=ecb86e&labelColor=0b0b0c"></a>
 </p>
 
@@ -116,7 +116,7 @@ cargo build --release -p rpv
 
 ## サポート
 
-`rpv` は個人開発で、公式バイナリは個人利用無料です。アニメの画質改善に役立ったら、[Ko-fi](https://ko-fi.com/pedronalis) から開発を支援できます。
+`rpv` は個人開発の無料のオープンソースソフトウェアです。アニメの画質改善に役立ったら、[Ko-fi](https://ko-fi.com/pedronalis) から開発を支援できます。
 
 <a href="https://ko-fi.com/pedronalis"><img alt="Ko-fi で rpv を支援する" src="https://img.shields.io/badge/Ko--fi-%E6%94%AF%E6%8F%B4%E3%81%99%E3%82%8B-ecb86e?style=for-the-badge&logo=ko-fi&logoColor=ecb86e&labelColor=0b0b0c"></a>
 
@@ -127,4 +127,4 @@ cargo build --release -p rpv
 
 ## ライセンスと貢献
 
-`rpv` は **ソース公開（Source-Available）** ライセンス（[LICENSE](LICENSE)、All Rights Reserved — 個人利用無料、OSI オープンソースライセンスではありません）を採用しています。コードの閲覧・クローン、公式バイナリの個人利用、個人用途でのローカルビルド・改変、任意の Pull Request 送信は自由ですが、書面による許可なく再配布・商用利用・派生ソフトの公開はできません。バグ報告や貢献手順については [CONTRIBUTING.md](CONTRIBUTING.md) をご確認ください。
+`rpv`（Rust エンジン、WGSL シェーダー、およびリリースに含まれる独自修復モデルの重みを含む）は **GNU General Public License v3.0 以降**（[LICENSE](LICENSE)、`GPL-3.0-or-later`）の自由なオープンソースソフトウェアです（Copyright (c) 2026 Pedro Guina Saltareli）。クレジット記載のサードパーティコンポーネント（`RIFE 4.26` は MIT、`Newsreader` フォントは SIL Open Font License 1.1）はそれぞれのライセンスに従います。バグ報告や貢献手順については [CONTRIBUTING.md](CONTRIBUTING.md) をご確認ください。
