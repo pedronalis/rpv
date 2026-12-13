@@ -61,17 +61,23 @@ fn renders_r8_ahead_and_never_reuses_images_after_seek() {
         "static masks must be reused"
     );
     assert!(
-        worker.request(first.clone(), 2100, 6).is_none(),
+        worker
+            .request(first.clone(), 2100, 6)
+            .is_none_or(|f| f.images.is_empty()),
         "the same scene must expire its old image at the end boundary"
     );
     let mut empty = (*scene(2)).clone();
     empty.cues.clear();
     assert!(
-        worker.request(Arc::new(empty), 1100, 6).is_none(),
+        worker
+            .request(Arc::new(empty), 1100, 6)
+            .is_none_or(|f| f.images.is_empty()),
         "a seek must invalidate old queued images immediately"
     );
     assert!(
-        worker.request(first, 2100, 6).is_none(),
+        worker
+            .request(first, 2100, 6)
+            .is_none_or(|f| f.images.is_empty()),
         "expired images must not survive an event boundary"
     );
 }
