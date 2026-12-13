@@ -19,6 +19,7 @@ Never touches anime/hr, anime/hr-redraw or the manifest's hr_redraw entry.
 Exit 0 only when every tile is present and recorded; 75 when stopped by a signal (rerun resumes).
 """
 import argparse
+import multiprocessing
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 import json
@@ -152,7 +153,9 @@ def generate(root, variant, workers):
     print(f"{variant}: {len(names) - len(todo)}/{len(names)} present, {len(todo)} to do, {workers} workers, "
           f"parameters {params}", flush=True)
     chunks = [todo[i:i + CHUNK] for i in range(0, len(todo), CHUNK)]
-    with ProcessPoolExecutor(workers, initializer=worker_init) as pool:
+    # spawn, not fork: a fork after OpenCV's thread pool started (any earlier cv2 call in the parent, e.g. another
+    # test) leaves its lock held in the child, which then hangs in cv2.setNumThreads
+    with ProcessPoolExecutor(workers, mp_context=multiprocessing.get_context("spawn"), initializer=worker_init) as pool:
         for i, chunk in enumerate(chunks):
             if STOP:
                 print(f"stopped by signal {STOP[0]} after {sum(map(len, chunks[:i]))} tiles", flush=True)

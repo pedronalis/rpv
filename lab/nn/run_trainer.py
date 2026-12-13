@@ -27,5 +27,8 @@ _gate.check_dependencies = lambda: None
 import qat  # noqa: E402
 
 qat.register()   # network types compact_qat and spanf3_qat: training with the int8 simulation
+import ycc_loss  # noqa: E402
+
+ycc_loss.register()   # loss type yccperceptualanimeloss: the anime perceptual loss on RGB
 sys.argv = [str(TRAINER / "train.py"), *sys.argv[1:]]
 runpy.run_path(str(TRAINER / "train.py"), run_name="__main__")

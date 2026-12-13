@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """GPU guard for the rpv restoration lab (lab/nn).
 
-  phase9-lab.py train <A|B|C|D|E|Dq|Eq|F|G|H|R2|R1a|R1b|R2L|R1L|R1S|R2T1|R2T2>  chunks of <= 15 min until the config's iterations are done
+  phase9-lab.py train <A|B|...|R2Sp|R2Sf|R1JB|R2K|R2Kf>  (see MODELS) chunks of <= 15 min until the config's iterations are done
   phase9-lab.py measure <model> --iterations N  iterations/s and projected hours -> target/phase9/lab/measure-<model>.json
   phase9-lab.py teacher [--verify]              lab/nn/teacher.py (the redraw target) in the same chunks, same checks
   phase9-lab.py status
@@ -38,7 +38,14 @@ MODELS = ('A', 'B', 'C', 'D', 'E', 'Dq', 'Eq', 'F', 'G', 'H',   # Dq, Eq: D and 
           'R2', 'R1a', 'R1b',                                      # Dq, C, F fine-tuned on the redraw target (anime/hr-redraw)
           'R2L', 'R1L', 'R1S',                                     # the long trainings of R2, R1b and R1a, from their pilot EMAs
           'R2T1', 'R2T2',                                          # R2L fine-tuned on the corrected targets hr-redraw-t1, -t2
-          'R2E', 'R2F', 'R2G')                                          # R2T2 fine-tuned 30k on the R1L-character pilots (T-entrada; limited strokes + flat-weighted loss)
+          'R2E', 'R2F', 'R2G',                                          # R2T2 fine-tuned 30k on the R1L-character pilots (T-entrada; limited strokes + flat-weighted loss)
+          'R2J', 'R2Jg', 'R1J', 'R1Jg',                            # R2G and R1L on the AnimeJaNai targets: pixel stage, then the stage with a judge (GAN)
+          'R2S', 'R2Sg',                                           # R2J and R2Jg on the AnimeJaNai SD Compact targets (firmer line); judge stage with a light perceptual loss
+          'R2Sp',                                                  # R2Sg without the judge: the light perceptual loss alone
+          'R2Sf',                                                  # R2S for 150k iterations with the rate falling twice: the full run of the pixel stage
+          'R1JB',                                                    # R1L on target B (AnimeJaNai HD 2x, then the 2x2 mean) plus real 1080-line pairs: the 1080p pilot's pixel stage
+          'R2K',                                                   # the larger 2x network (compact 64x16) for sources up to 576 lines, from scratch on R2S's recipe
+          'R2Kf')                                                  # R2K for 150k iterations with the rate falling twice (its 20k checkpoint is the pilot's point)
 
 
 def main_checkout():
@@ -107,16 +114,21 @@ def valid_safetensors(path):
 
 
 def checkpoint_files(experiment, iteration):
-    return [(experiment / 'models' / f'net_g_ema_{iteration}.safetensors', valid_safetensors),
-            (experiment / 'models/resume_models' / f'net_g_{iteration}.safetensors', valid_safetensors),
-            (experiment / 'training_states' / f'{iteration}.state', valid_state)]
+    files = [(experiment / 'models' / f'net_g_ema_{iteration}.safetensors', valid_safetensors),
+             (experiment / 'models/resume_models' / f'net_g_{iteration}.safetensors', valid_safetensors),
+             (experiment / 'training_states' / f'{iteration}.state', valid_state)]
+    # The judge of a GAN run (R2Jg, R1Jg, R2Sg). A run without a judge never writes it, so it counts only when present.
+    judge = experiment / 'models/resume_models' / f'net_d_{iteration}.safetensors'
+    if judge.exists():
+        files.append((judge, valid_safetensors))
+    return files
 
 
 def saved_iterations(experiment):
-    """Iterations with any checkpoint file on disk (a kill can leave only some of the three)."""
+    """Iterations with any checkpoint file on disk (a kill can leave only some of them)."""
     found = set()
     for folder, pattern in (('training_states', r'(\d+)\.state'), ('models', r'net_g_ema_(\d+)\.safetensors'),
-                            ('models/resume_models', r'net_g_(\d+)\.safetensors')):
+                            ('models/resume_models', r'net_[gd]_(\d+)\.safetensors')):
         path = experiment / folder
         if path.is_dir():
             found.update(int(m.group(1)) for p in path.iterdir() if (m := re.fullmatch(pattern, p.name)))
@@ -554,6 +566,9 @@ def status(env=None):
     env = env or RealEnv()
     for model in MODELS:
         config = LAB / 'configs' / f'{model}.yml'
+        if not config.exists():   # a name accepted before its config is written
+            print(f'{model}: no config yet')
+            continue
         total = int(config_value(config, 'total_iter'))
         experiment = RUNS / f'rpv-{model}'
         good = max([i for i in saved_iterations(experiment) if checkpoint_ok(experiment, i)] or [0])

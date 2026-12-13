@@ -56,7 +56,9 @@ class Equivalence(unittest.TestCase):
                 got = net(x)
                 want = rpvnn.run(model, x, act_scales=scales)
                 self.assertEqual(got.shape, want.shape, letter)
-                self.assertLessEqual(float((got - want).abs().max()), 1e-4, f"{letter} {h}x{w}")
+                # float32 (train) and float64 (interpreter) sums can put a value on a rounding tie into the other
+                # int8 code: at 21x27 one flipped code moves a few outputs by 1.3e-4; a quarter of an output code is 1e-3
+                self.assertLessEqual(float((got - want).abs().max()), 1e-3, f"{letter} {h}x{w}")
                 self.assertGreater(float((want - rpvnn.run(model, x)).abs().max()), 1e-4, letter)   # int8 is not a no-op
 
     def test_first_convolution_keeps_a_float_input(self):
@@ -153,7 +155,7 @@ class Training(unittest.TestCase):
 
 class Configs(unittest.TestCase):
     def test_eval_finds_the_config_of_a_two_letter_experiment(self):
-        for name, scale in (("Dq", 2), ("Eq", 2), ("F", 1), ("G", 1), ("R2", 2), ("R1a", 1), ("R1b", 1), ("R2L", 2), ("R1L", 1), ("R1S", 1)):
+        for name, scale in (("Dq", 2), ("Eq", 2), ("F", 1), ("G", 1), ("R2", 2), ("R1a", 1), ("R1b", 1), ("R2L", 2), ("R1L", 1), ("R1S", 1), ("R2K", 2)):
             config = export.load_config(HERE / "configs" / f"{name}.yml")
             self.assertEqual(config["name"], f"rpv-{name}")
             self.assertEqual(config["scale"], scale)
