@@ -4,7 +4,7 @@ pkgbase = rpv-bin
 	pkgrel = 1
 	url = https://github.com/pedronalis/rpv
 	arch = x86_64
-	license = LicenseRef-custom
+	license = GPL-3.0-or-later
 	depends = alsa-lib
 	depends = vulkan-icd-loader
 	depends = glibc
@@ -15,8 +15,6 @@ pkgbase = rpv-bin
 	noextract = rpv-2026.12.10-x86_64.AppImage
 	options = !strip
 	source = rpv-2026.12.10-x86_64.AppImage::https://github.com/pedronalis/rpv/releases/download/v2026.12.10/rpv-x86_64.AppImage
-	source = LICENSE-d29e1be36f2e6e2889b1dff329fe19919881bcdb::https://raw.githubusercontent.com/pedronalis/rpv/d29e1be36f2e6e2889b1dff329fe19919881bcdb/LICENSE
 	sha256sums = d9db9bcec06c19135a5ada633f077b1cfb4e2c0b1276fb377e9c3bf967396eac
-	sha256sums = b343e5d9cd38d35d76eb33eb31bdf35c10d734466970a6d8c85bda92f2026f11
 
 pkgname = rpv-bin

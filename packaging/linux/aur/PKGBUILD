@@ -5,20 +5,17 @@ pkgrel=1
 pkgdesc="Local anime video player in Rust and Vulkan — no FFmpeg, 2x neural restoration, grain preservation & frame interpolation"
 arch=('x86_64')
 url="https://github.com/pedronalis/rpv"
-license=('LicenseRef-custom')
+license=('GPL-3.0-or-later')
 depends=('alsa-lib' 'vulkan-icd-loader' 'glibc' 'zlib' 'libxkbcommon')
 provides=('rpv')
 conflicts=('rpv')
 options=('!strip')
-_license_commit="d29e1be36f2e6e2889b1dff329fe19919881bcdb"
 source=(
   "rpv-${pkgver}-x86_64.AppImage::https://github.com/pedronalis/rpv/releases/download/v${pkgver}/rpv-x86_64.AppImage"
-  "LICENSE-${_license_commit}::https://raw.githubusercontent.com/pedronalis/rpv/${_license_commit}/LICENSE"
 )
 noextract=("rpv-${pkgver}-x86_64.AppImage")
 sha256sums=(
   'd9db9bcec06c19135a5ada633f077b1cfb4e2c0b1276fb377e9c3bf967396eac'
-  'b343e5d9cd38d35d76eb33eb31bdf35c10d734466970a6d8c85bda92f2026f11'
 )
 
 package() {
@@ -69,5 +66,4 @@ EOF
   install -Dm644 \
     "squashfs-root/usr/share/icons/hicolor/scalable/apps/rpv.svg" \
     "${pkgdir}/usr/share/icons/hicolor/scalable/apps/rpv.svg"
-  install -Dm644 "LICENSE-${_license_commit}" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
 }

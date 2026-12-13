@@ -8,7 +8,7 @@ PublisherUrl: https://github.com/pedronalis
 PublisherSupportUrl: https://github.com/pedronalis/rpv/issues
 PackageName: rpv
 PackageUrl: https://pedronalis.github.io/rpv/
-License: Proprietary
+License: GPL-3.0-or-later
 LicenseUrl: https://github.com/pedronalis/rpv/blob/main/LICENSE
 Copyright: Copyright (c) Pedro Guina Saltareli
 ShortDescription: Local anime video player in Rust and Vulkan — no FFmpeg, 2x neural restoration, grain preservation & frame interpolation

@@ -4,7 +4,7 @@
   <name>rpv</name>
   <summary>Local anime video player in Rust and Vulkan</summary>
   <metadata_license>CC0-1.0</metadata_license>
-  <project_license>LicenseRef-proprietary=https://github.com/pedronalis/rpv/blob/main/LICENSE</project_license>
+  <project_license>GPL-3.0-or-later</project_license>
   <description>
     <p>
       rpv is a local desktop video player built in Rust and Vulkan without FFmpeg.
