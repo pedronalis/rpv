@@ -18,8 +18,16 @@ pub struct Metadata {
     chapters: Vec<Chapter>,
     dolby_vision_profiles: Vec<(u32, u8)>,
     default_frame_step_ns: Option<u64>,
+    /// Keyframe times in player seconds, kept only while the main video decodes on the CPU.
+    keyframes: Option<Vec<f64>>,
 }
 impl Metadata {
+    /// Where an arrow from `from` toward `target` lands instead, on a keyframe the CPU decoder
+    /// reaches without decoding a whole GOP; `None` keeps the exact seek.
+    pub fn snap_keyframe(&self, from: f64, target: f64) -> Option<f64> {
+        // 1 µs past the keyframe: float rounding can never put the target before its picture.
+        snap(self.keyframes.as_deref()?, from, target).map(|k| k + 1e-6)
+    }
     pub fn streams(&self) -> &[StreamInfo] {
         &self.streams
     }
@@ -39,6 +47,21 @@ impl Metadata {
     pub fn default_frame_step_ns(&self) -> Option<u64> {
         self.default_frame_step_ns
     }
+}
+
+/// Like mpv's keyframe seeks: forward takes the first keyframe at or past `target`, backward the
+/// last one at or before it, so each arrow moves at least its own length; accepted when it is no
+/// farther from `target` than that length.
+fn snap(keyframes: &[f64], from: f64, target: f64) -> Option<f64> {
+    let at = keyframes.partition_point(|&k| k < target);
+    let k = if target > from {
+        keyframes.get(at)
+    } else if target < from {
+        keyframes[..keyframes.partition_point(|&k| k <= target)].last()
+    } else {
+        None
+    }?;
+    ((k - target).abs() <= (target - from).abs()).then_some(*k)
 }
 
 /// The longest rest of a decoder with nowhere to put more. A command, a frame taken and a presenter
@@ -275,6 +298,12 @@ impl Playback {
                             .filter(|&ns| ns > 0)
                     })
                     .flatten(),
+                keyframes: media
+                    .video
+                    .as_ref()
+                    .filter(|v| v.backend() != "vulkan")
+                    .and_then(|_| media.demux.keyframe_times())
+                    .map(|times| times.iter().map(Duration::as_secs_f64).collect()),
             },
             audio: media.audio.control(),
             current: media.current.take(),
@@ -376,10 +405,17 @@ impl Playback {
                 "cannot replace a running video decoder".into(),
             ));
         }
-        self.direct
-            .as_mut()
-            .ok_or_else(disconnected)?
-            .use_device(ctx)
+        let media = self.direct.as_mut().ok_or_else(disconnected)?;
+        media.use_device(ctx)?;
+        if media
+            .video
+            .as_ref()
+            .is_some_and(|v| v.backend() == "vulkan")
+        {
+            // The GPU seeks exactly in ~0.1 s: keyframe arrows are only for CPU decoding.
+            self.demux.keyframes = None;
+        }
+        Ok(())
     }
     /// `cadence-dedup` on this file: call at open, before the first picture and without
     /// [`Self::use_device`], whose pictures the removal cannot measure.
@@ -1223,6 +1259,46 @@ fn decode(
             // responsive without spinning while the output clock catches up.
             backpressure = true;
         }
+    }
+}
+
+#[cfg(test)]
+mod snap_tests {
+    use super::snap;
+    const KEYS: [f64; 6] = [0.0, 3.5, 7.0, 10.2, 12.0, 30.0];
+    #[test]
+    fn forward_takes_the_first_keyframe_at_or_past_the_target() {
+        assert_eq!(snap(&KEYS, 3.0, 8.0), Some(10.2));
+        assert_eq!(snap(&KEYS, 6.0, 11.0), Some(12.0));
+        assert_eq!(snap(&KEYS, 2.0, 7.0), Some(7.0));
+        // Only 30.0 lies past 17, 13 s beyond a 5 s arrow's target.
+        assert_eq!(snap(&KEYS, 12.0, 17.0), None);
+    }
+    #[test]
+    fn backward_takes_the_last_keyframe_at_or_before_the_target() {
+        assert_eq!(snap(&KEYS, 11.0, 6.0), Some(3.5));
+        assert_eq!(snap(&KEYS, 15.0, 10.0), Some(7.0));
+        assert_eq!(snap(&KEYS, 0.3, -4.7), None);
+    }
+    #[test]
+    fn repeated_back_arrows_keep_moving_back() {
+        // Measured on a 4:4:4 cut: the keyframe nearest 48.4 was 52.18, 1.2 s behind the
+        // playhead, so every back arrow landed on it again.
+        let keys = [33.12, 38.12, 44.13, 52.18];
+        assert_eq!(snap(&keys, 53.4, 48.4), Some(44.13));
+        let mut at = 58.0;
+        for _ in 0..3 {
+            let next = snap(&keys, at, at - 5.0).unwrap_or(at - 5.0);
+            assert!(next <= at - 5.0, "{at} -> {next}");
+            at = next + 1.2;
+        }
+    }
+    #[test]
+    fn the_keyframe_must_be_within_the_arrow_length_of_the_target() {
+        assert_eq!(snap(&KEYS, 20.0, 25.0), Some(30.0));
+        assert_eq!(snap(&KEYS, 18.0, 23.0), None);
+        assert_eq!(snap(&[], 5.0, 10.0), None);
+        assert_eq!(snap(&KEYS, 5.0, 5.0), None);
     }
 }
 

@@ -1261,6 +1261,29 @@ mod seek_parity_tests {
     }
 
     #[test]
+    fn an_arrow_on_a_cpu_decoded_file_lands_on_a_keyframe_without_decoding_its_gop() {
+        // Keyframes every 2.001 s, indexed by Cues: 54.027, 56.028, ...
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-data/controls.mkv");
+        let playback = buffered::Playback::from_decoder(Decoder::open(&path).unwrap());
+        let (from, target) = (50.9, 55.9);
+        let key = playback.demux.snap_keyframe(from, target).unwrap();
+        assert!((key - 56.028).abs() < 1e-3, "{key}");
+        let mut snapped = Decoder::open(&path).unwrap();
+        let mut exact = Decoder::open(&path).unwrap();
+        snapped.seek(key).unwrap();
+        exact.seek(target).unwrap();
+        let landed = seconds(snapped.current.as_ref().unwrap().pts(), snapped.time_base);
+        assert!((landed - 56.028).abs() < 1e-3, "{landed}");
+        let packets = |d: &Decoder| d.seek_stats.as_ref().unwrap().packets;
+        let (fast, slow) = (packets(&snapped), packets(&exact));
+        // Both also decode the ~0.25 s read past the landing; the exact one adds the GOP before it.
+        assert!(
+            fast * 3 < slow,
+            "keyframe seek {fast} packets, exact {slow}"
+        );
+    }
+
+    #[test]
     fn a_seek_replacing_one_in_flight_keeps_the_clock_held_and_restores_the_first_state() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-data/controls.mkv");
         let mut media = Decoder::open(&path).unwrap();

@@ -634,6 +634,14 @@ impl Demuxer for LinkedMkvDemuxer {
     fn has_stream_segments(&self) -> bool {
         self.linked
     }
+    /// One file's Cues; a linked timeline maps times across segments and gives none.
+    fn keyframe_times(&self) -> Option<Vec<Duration>> {
+        if self.linked {
+            None
+        } else {
+            self.segments[0].demux.keyframe_times()
+        }
+    }
     fn packet_stream_info(&self, selected: u32) -> Option<PacketStreamInfo<'_>> {
         if !self.linked {
             return None;

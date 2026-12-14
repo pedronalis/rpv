@@ -1649,6 +1649,21 @@ impl Demuxer for MkvDemuxer {
             .find(|t| t.info.index == stream && t.default_ns > 0)
             .map(|t| Duration::from_nanos(t.default_ns))
     }
+    /// The seek track's Cues; cues left from other tracks (no cue of its own) say nothing of it.
+    fn keyframe_times(&self) -> Option<Vec<Duration>> {
+        let number = self
+            .tracks
+            .iter()
+            .find(|t| Some(t.info.index) == self.seek_stream)?
+            .number;
+        let times: Vec<_> = self
+            .cues
+            .iter()
+            .filter(|c| c.track == number && c.time >= 0)
+            .map(|c| Duration::from_nanos((c.time as u64).saturating_mul(self.scale)))
+            .collect();
+        (!times.is_empty()).then_some(times)
+    }
     fn audio_coding(&self, stream: u32) -> AudioCoding {
         self.tracks
             .iter()
