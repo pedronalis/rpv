@@ -659,7 +659,34 @@ impl PreparedShaders {
                         }
                     }
                 };
-            let built = if has_cache && jobs.len() > 1 && !self.owner.pipeline_cache_seeded() {
+            let built = if cfg!(windows) {
+                // Compile compute pipelines serially on the caller's 8 MiB stack on Windows
+                // so the driver never compiles or merges VkPipelineCache across threads.
+                let mut pipelines = Vec::with_capacity(jobs.len());
+                for &(index, bytes) in &jobs {
+                    let cache_guard =
+                        cache_lock.map(|c| c.write().unwrap_or_else(|e| e.into_inner()));
+                    let cache = cache_guard
+                        .as_deref()
+                        .copied()
+                        .unwrap_or(vk::PipelineCache::null());
+                    let res = build_one(index, bytes, cache);
+                    drop(cache_guard);
+                    match res {
+                        Ok(p) => pipelines.push(p),
+                        Err(e) => {
+                            for p in pipelines {
+                                d.destroy_pipeline(p, None);
+                            }
+                            return Err(e);
+                        }
+                    }
+                }
+                if has_cache {
+                    self.owner.mark_pipeline_cache_seeded();
+                }
+                pipelines
+            } else if has_cache && jobs.len() > 1 && !self.owner.pipeline_cache_seeded() {
                 // On a cold cache, give each parallel compiler thread its own temporary cache
                 // so the driver never mutates one shared VkPipelineCache concurrently, then merge.
                 let pairs = build_concurrently(
@@ -997,6 +1024,7 @@ impl Pipeline {
             sliced: None,
             compression_words: [0; 3],
         };
+        let alias_scratch = out.plan.restored_bytes() != 0;
         let linear_fp16 = out.plan.linear_fp16();
         let linear_index = out.plan.linear_index;
         for (i, extent) in out.plan.float_extents.clone().into_iter().enumerate() {
@@ -1005,7 +1033,7 @@ impl Pipeline {
             } else {
                 vk::Format::R32G32B32A32_SFLOAT
             };
-            out.image(extent, format)?;
+            out.image(extent, format, alias_scratch && i == 1)?;
         }
         out.image(
             out.plan.settings.canvas,
@@ -1014,6 +1042,7 @@ impl Pipeline {
             } else {
                 vk::Format::R16G16B16A16_UNORM
             },
+            false,
         )?;
         let s = out.plan.settings.source;
         let dst = out.plan.settings.output;
@@ -1390,7 +1419,7 @@ impl Pipeline {
             })
             .ok_or(Error::Invalid("production memory type"))
     }
-    fn image(&mut self, extent: [u32; 2], format: vk::Format) -> Result<()> {
+    fn image(&mut self, extent: [u32; 2], format: vk::Format, alias: bool) -> Result<()> {
         let features = self.owner.format(format).optimal_tiling_features;
         let required = vk::FormatFeatureFlags::SAMPLED_IMAGE
             | vk::FormatFeatureFlags::STORAGE_IMAGE
@@ -1409,6 +1438,11 @@ impl Pipeline {
         let handle = unsafe {
             d.create_image(
                 &vk::ImageCreateInfo::default()
+                    .flags(if alias {
+                        vk::ImageCreateFlags::ALIAS
+                    } else {
+                        vk::ImageCreateFlags::empty()
+                    })
                     .image_type(vk::ImageType::TYPE_2D)
                     .format(format)
                     .extent(vk::Extent3D {
