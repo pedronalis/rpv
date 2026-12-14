@@ -93,7 +93,7 @@ cargo build --release -p rpv
 ./target/release/rpv video.mkv
 ```
 
-ネットワークのファイルはリポジトリに含まれていません。AppImage から `usr/share/rpv/models` を取り出し（`./rpv-x86_64.AppImage --appimage-extract`）、`RPV_MODELS_DIR` にそのフォルダーを指定してください。`scripts/install.sh` はビルドを `~/.local` にインストールし、`scripts/build-windows-zip.sh`、`packaging/windows/build.sh`、`packaging/linux/build-appimage.sh` はリリース用のファイルを作ります。
+ネットワークのファイルは `packaging/models` と `lab/nn/camflow/bundle` にあります。ソースからビルドしたものを動かすときは、両方を入れたフォルダーを `RPV_MODELS_DIR` に指定してください。`scripts/install.sh` はビルドを `~/.local` にインストールし、`scripts/build-windows-zip.sh`、`packaging/windows/build.sh`、`packaging/linux/build-appimage.sh` はリリース用のファイルを作ります。
 
 ## ガイド
 
@@ -128,3 +128,5 @@ cargo build --release -p rpv
 ## ライセンスと貢献
 
 `rpv`（Rust エンジン、WGSL シェーダー、およびリリースに含まれる独自修復モデルの重みを含む）は **GNU General Public License v3.0 以降**（[LICENSE](LICENSE)、`GPL-3.0-or-later`）の自由なオープンソースソフトウェアです（Copyright (c) 2026 Pedro Guina Saltareli）。クレジット記載のサードパーティコンポーネント（`RIFE 4.26` は MIT、`Newsreader` フォントは SIL Open Font License 1.1）はそれぞれのライセンスに従います。バグ報告や貢献手順については [CONTRIBUTING.md](CONTRIBUTING.md) をご確認ください。
+
+Windows 版のコード署名ポリシー（各リリースの承認者、ファイルのビルド方法、rpv のネットワーク接続）は [Code signing policy](README.md#code-signing-policy) をご覧ください。

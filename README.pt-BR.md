@@ -117,7 +117,7 @@ cargo build --release -p rpv
 ./target/release/rpv video.mkv
 ```
 
-Os arquivos das redes não estão no repositório: extraia `usr/share/rpv/models` do AppImage (`./rpv-x86_64.AppImage --appimage-extract`) e aponte `RPV_MODELS_DIR` para essa pasta. O `scripts/install.sh` instala uma build em `~/.local`; `scripts/build-windows-zip.sh`, `packaging/windows/build.sh` e `packaging/linux/build-appimage.sh` geram os arquivos da versão.
+Os arquivos das redes ficam em `packaging/models` e `lab/nn/camflow/bundle`: aponte `RPV_MODELS_DIR` para uma pasta com os dois conjuntos para rodar uma build do código. O `scripts/install.sh` instala uma build em `~/.local`; `scripts/build-windows-zip.sh`, `packaging/windows/build.sh` e `packaging/linux/build-appimage.sh` geram os arquivos da versão.
 
 ## Guia de recursos
 
@@ -153,3 +153,5 @@ O `rpv` é gratuito e de código aberto, desenvolvido de forma independente. Se 
 ## Licença e contribuições
 
 O `rpv` (incluindo o motor em Rust, os shaders WGSL e os pesos dos modelos próprios de restauração distribuídos nos lançamentos) é software livre e de código aberto sob a licença **GNU General Public License v3.0 ou posterior** ([LICENSE](LICENSE), `GPL-3.0-or-later`), Copyright (c) 2026 Pedro Guina Saltareli. Os componentes de terceiros listados em Créditos seguem suas respectivas licenças (`RIFE 4.26` sob MIT, fonte `Newsreader` sob SIL Open Font License 1.1). Relatos de erro e Pull Requests seguem [CONTRIBUTING.md](CONTRIBUTING.md#português).
+
+A política de assinatura do Windows (quem aprova cada versão, como os arquivos são montados e o que o rpv acessa na rede) está em [Code signing policy](README.md#code-signing-policy).

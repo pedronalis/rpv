@@ -117,7 +117,7 @@ cargo build --release -p rpv
 ./target/release/rpv video.mkv
 ```
 
-The network files aren't in the repository: extract `usr/share/rpv/models` from the AppImage (`./rpv-x86_64.AppImage --appimage-extract`) and point `RPV_MODELS_DIR` at that folder. `scripts/install.sh` installs a build in `~/.local`; `scripts/build-windows-zip.sh`, `packaging/windows/build.sh`, and `packaging/linux/build-appimage.sh` make the release files.
+The network files live in `packaging/models` and `lab/nn/camflow/bundle`: point `RPV_MODELS_DIR` at a folder holding both sets to run a build from source. `scripts/install.sh` installs a build in `~/.local`; `scripts/build-windows-zip.sh`, `packaging/windows/build.sh`, and `packaging/linux/build-appimage.sh` make the release files.
 
 ## Guide
 
@@ -148,8 +148,24 @@ Full list in [ROADMAP.md](ROADMAP.md).
 
 - The Full motion mode runs the weights of [RIFE 4.26](https://github.com/hzwer/Practical-RIFE) (MIT) on rpv's own GPU code.
 - The interface uses the [Newsreader](https://github.com/productiontype/Newsreader) typeface (SIL Open Font License).
+- The Windows installer is compiled with [Inno Setup](https://jrsoftware.org/isinfo.php) (Inno Setup License).
 - mpv, Anime4K, SVP, madVR, MPC-HC, VLC and IINA are trademarks or projects of their respective owners and are named here only for comparison.
 
 ## License and contributing
 
 `rpv` (including its Rust engine, WGSL shaders, and restoration model weights distributed in releases) is free and open-source software licensed under the **GNU General Public License v3.0 or later** ([LICENSE](LICENSE), `GPL-3.0-or-later`), Copyright (c) 2026 Pedro Guina Saltareli. Third-party components listed in Credits remain under their respective licenses (`RIFE 4.26` under MIT, `Newsreader` typeface under SIL Open Font License 1.1). Bug reports and Pull Requests are governed by [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## Code signing policy
+
+The Windows files (`rpv-setup.exe`, `rpv-inno.exe` and the `rpv.exe` inside `rpv-windows-x86_64.zip`) are built by the [Windows release workflow](.github/workflows/windows-release.yml) on GitHub Actions, from this repository only: the Rust source, the network weights in `packaging/models` and `lab/nn/camflow/bundle`, and Inno Setup from a container image pinned by digest.
+
+Team roles:
+
+- Committers and reviewers: [Pedro Guina Saltareli](https://github.com/pedronalis)
+- Approvers: [Pedro Guina Saltareli](https://github.com/pedronalis)
+
+Every release is approved by hand before its files are published.
+
+Privacy: rpv has no telemetry and no account. Its only network connection is the update check, which asks `api.github.com` for this repository's latest release when the player opens (at most once an hour) and when the Settings panel opens. A new version is downloaded only when you choose to install it. Turn off Auto-update in Settings, or set `auto-update=no` in `rpv.conf`, and rpv makes no network connection.
+
+Third-party parts shipped in the Windows files: the [RIFE 4.26](https://github.com/hzwer/Practical-RIFE) weights (MIT) and the [Inno Setup](https://jrsoftware.org/isinfo.php) installer engine (Inno Setup License).

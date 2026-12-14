@@ -93,7 +93,7 @@ cargo build --release -p rpv
 ./target/release/rpv video.mkv
 ```
 
-神经网络文件不在仓库中：从 AppImage 中取出 `usr/share/rpv/models`（`./rpv-x86_64.AppImage --appimage-extract`），并将 `RPV_MODELS_DIR` 指向该文件夹。`scripts/install.sh` 把构建结果安装到 `~/.local`；`scripts/build-windows-zip.sh`、`packaging/windows/build.sh` 和 `packaging/linux/build-appimage.sh` 生成发布文件。
+神经网络文件位于 `packaging/models` 和 `lab/nn/camflow/bundle`：从源码构建后运行时，将 `RPV_MODELS_DIR` 指向包含这两组文件的文件夹。`scripts/install.sh` 把构建结果安装到 `~/.local`；`scripts/build-windows-zip.sh`、`packaging/windows/build.sh` 和 `packaging/linux/build-appimage.sh` 生成发布文件。
 
 ## 使用指南
 
@@ -128,3 +128,5 @@ cargo build --release -p rpv
 ## 许可与贡献
 
 `rpv`（包括 Rust 引擎、WGSL 着色器以及发布包中附带的画质修复模型权重）是基于 **GNU General Public License v3.0 或更高版本**（[LICENSE](LICENSE)，`GPL-3.0-or-later`）发布的自由开源软件，Copyright (c) 2026 Pedro Guina Saltareli。致谢中列出的第三方组件仍适用各自原许可协议（`RIFE 4.26` 为 MIT，`Newsreader` 字体为 SIL Open Font License 1.1）。问题报告与贡献规范见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+
+Windows 版的代码签名政策（谁批准每个版本、文件如何构建、rpv 会连接哪些网络地址）见 [Code signing policy](README.md#code-signing-policy)。
