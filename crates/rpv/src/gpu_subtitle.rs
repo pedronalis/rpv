@@ -276,7 +276,7 @@ impl Gpu {
                 let layout = s.layout;
                 let guard = self
                     .pipeline_cache
-                    .read()
+                    .write()
                     .unwrap_or_else(|e| e.into_inner());
                 pipeline(&self.device, *guard, layout, linear, wanted)?
             }

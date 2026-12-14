@@ -86,7 +86,7 @@ impl Pass {
                 d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)?;
             let cache_guard = owner
                 .pipeline_cache()
-                .map(|c| c.read().unwrap_or_else(|e| e.into_inner()));
+                .map(|c| c.write().unwrap_or_else(|e| e.into_inner()));
             let cache = cache_guard
                 .as_deref()
                 .copied()

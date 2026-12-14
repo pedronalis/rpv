@@ -8,6 +8,13 @@ fn main() {
     println!("cargo:rustc-env=RPV_RELEASE_VERSION={release_version}");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         windows_resources(&release_version);
+        // Match Linux's 8 MiB main-thread stack so Windows GPU driver shader compilation cannot
+        // silently overflow the default 2 MiB MinGW stack.
+        if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+            println!("cargo:rustc-link-arg-bins=/STACK:8388608");
+        } else {
+            println!("cargo:rustc-link-arg-bins=-Wl,--stack,8388608");
+        }
     }
     for (file, stage, entry, name) in [
         (

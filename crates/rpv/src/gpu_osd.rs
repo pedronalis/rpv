@@ -310,7 +310,7 @@ impl Gpu {
                 let layout = osd.layout;
                 let guard = self
                     .pipeline_cache
-                    .read()
+                    .write()
                     .unwrap_or_else(|e| e.into_inner());
                 pipeline(&self.device, *guard, layout, linear, wanted)?
             }
@@ -323,6 +323,7 @@ impl Gpu {
         Ok(())
     }
     pub(super) fn upload_osd(&mut self, words: Option<&[u32]>) -> Res<()> {
+        rpv::crash_win32::set_startup_stage(rpv::crash_win32::Stage::FirstFrameUploadOsd);
         let Some(words) = words else {
             return Ok(());
         };

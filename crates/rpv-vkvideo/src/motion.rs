@@ -1483,7 +1483,7 @@ impl Motion {
                                             .name(name),
                                     )
                                     .layout(pipeline_layout);
-                                let cache_guard = ctx.pipeline_cache_read();
+                                let cache_guard = ctx.pipeline_cache_write();
                                 let cache = cache_guard
                                     .as_deref()
                                     .copied()
