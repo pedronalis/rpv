@@ -383,6 +383,7 @@ pub struct DeviceContext {
     queue_locks: Vec<(u64, std::sync::Mutex<()>)>,
     fallback_lock: std::sync::Mutex<()>,
     pub pipeline_cache: Option<std::sync::Arc<std::sync::RwLock<vk::PipelineCache>>>,
+    pub pipeline_cache_seeded: std::sync::Arc<std::sync::atomic::AtomicBool>,
     validation: Option<validation_layer::Validation>,
     int8_enabled: bool,
     coop_k_tile: u32,
@@ -506,6 +507,7 @@ impl DeviceContext {
             queue_locks,
             fallback_lock: std::sync::Mutex::new(()),
             pipeline_cache: None,
+            pipeline_cache_seeded: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             validation,
             int8_enabled: nn_caps.int8_enabled,
             coop_k_tile: nn_caps.coop_k_tile,
@@ -541,17 +543,19 @@ impl DeviceContext {
     pub fn with_pipeline_cache(
         mut self,
         cache: std::sync::Arc<std::sync::RwLock<vk::PipelineCache>>,
+        seeded: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> Self {
         self.pipeline_cache = Some(cache);
+        self.pipeline_cache_seeded = seeded;
         self
     }
 
-    pub(crate) fn pipeline_cache_read(
+    pub(crate) fn pipeline_cache_write(
         &self,
-    ) -> Option<std::sync::RwLockReadGuard<'_, vk::PipelineCache>> {
+    ) -> Option<std::sync::RwLockWriteGuard<'_, vk::PipelineCache>> {
         self.pipeline_cache
             .as_ref()
-            .map(|c| c.read().unwrap_or_else(|e| e.into_inner()))
+            .map(|c| c.write().unwrap_or_else(|e| e.into_inner()))
     }
 
     pub fn device_name(&self) -> String {
@@ -780,6 +784,9 @@ impl DeviceContext {
                 queue_locks,
                 fallback_lock: std::sync::Mutex::new(()),
                 pipeline_cache: None,
+                pipeline_cache_seeded: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+                    false,
+                )),
                 validation,
                 int8_enabled: nn_caps.int8_enabled,
                 coop_k_tile: nn_caps.coop_k_tile,
@@ -925,6 +932,9 @@ impl DeviceContext {
                 queue_locks,
                 fallback_lock: std::sync::Mutex::new(()),
                 pipeline_cache: None,
+                pipeline_cache_seeded: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+                    false,
+                )),
                 validation,
                 int8_enabled: nn_caps.int8_enabled,
                 coop_k_tile: nn_caps.coop_k_tile,

@@ -137,11 +137,18 @@ pub unsafe trait DeviceOwner: Send + Sync {
     fn submit_lock(&self) -> Option<&std::sync::Mutex<()>> {
         None
     }
-    /// Optional shared `VkPipelineCache` guarded by an `RwLock`. Pipeline creation takes a
-    /// read lock so parallel shader builds run concurrently while destruction stays exclusive.
+    /// Optional shared `VkPipelineCache` guarded by an `RwLock`. Pipeline creation takes an
+    /// exclusive write lock so the driver never sees concurrent reads/writes on one cache handle.
     fn pipeline_cache(&self) -> Option<&std::sync::RwLock<vk::PipelineCache>> {
         None
     }
+    /// Whether the shared `VkPipelineCache` has already been seeded (from disk or an initial
+    /// cold parallel merge). Cold multi-job compiles use per-thread temporary caches and merge.
+    fn pipeline_cache_seeded(&self) -> bool {
+        false
+    }
+    /// Records that the shared `VkPipelineCache` is now populated.
+    fn mark_pipeline_cache_seeded(&self) {}
     /// Optional `(queue, queue_family)` for one-shot staging-to-`DEVICE_LOCAL` uploads during
     /// initialization (weights/constants). Submissions take `submit_lock()` when present.
     fn transfer_queue(&self) -> Option<(vk::Queue, u32)> {
@@ -616,11 +623,11 @@ impl PreparedShaders {
             let settings = &self.settings;
             let layout = self.layout;
             let cache_lock = self.owner.pipeline_cache();
-            // `vkCreateComputePipelines` does not externally synchronize `pipelineCache`;
-            // taking the shared read lock keeps parallel compilation safe alongside teardown.
-            let built = build_concurrently(
-                &jobs,
-                |(index, bytes)| {
+            let has_cache = cache_lock.is_some_and(|c| {
+                *c.write().unwrap_or_else(|e| e.into_inner()) != vk::PipelineCache::null()
+            });
+            let build_one =
+                |index: usize, bytes: &[u8], cache: vk::PipelineCache| -> Result<vk::Pipeline> {
                     let mut words = crate::decompress_spv(bytes)?;
                     if fp16_linear && pipeline_targets_linear(settings, index) {
                         crate::patch_storage_format_rgba16f(&mut words);
@@ -629,12 +636,6 @@ impl PreparedShaders {
                         &vk::ShaderModuleCreateInfo::default().code(&words),
                         None,
                     )?;
-                    let cache_guard =
-                        cache_lock.map(|c| c.read().unwrap_or_else(|e| e.into_inner()));
-                    let cache = cache_guard
-                        .as_deref()
-                        .copied()
-                        .unwrap_or(vk::PipelineCache::null());
                     let result = d.create_compute_pipelines(
                         cache,
                         &[vk::ComputePipelineCreateInfo::default()
@@ -647,7 +648,6 @@ impl PreparedShaders {
                             )],
                         None,
                     );
-                    drop(cache_guard);
                     d.destroy_shader_module(shader, None);
                     match result {
                         Ok(p) => Ok(p[0]),
@@ -658,9 +658,126 @@ impl PreparedShaders {
                             Err(e.into())
                         }
                     }
-                },
-                |pipeline| d.destroy_pipeline(pipeline, None),
-            )?;
+                };
+            let built = if cfg!(windows) {
+                // Compile compute pipelines serially on the caller's 8 MiB stack on Windows
+                // so the driver never compiles or merges VkPipelineCache across threads.
+                let mut pipelines = Vec::with_capacity(jobs.len());
+                for &(index, bytes) in &jobs {
+                    let cache_guard =
+                        cache_lock.map(|c| c.write().unwrap_or_else(|e| e.into_inner()));
+                    let cache = cache_guard
+                        .as_deref()
+                        .copied()
+                        .unwrap_or(vk::PipelineCache::null());
+                    let res = build_one(index, bytes, cache);
+                    drop(cache_guard);
+                    match res {
+                        Ok(p) => pipelines.push(p),
+                        Err(e) => {
+                            for p in pipelines {
+                                d.destroy_pipeline(p, None);
+                            }
+                            return Err(e);
+                        }
+                    }
+                }
+                if has_cache {
+                    self.owner.mark_pipeline_cache_seeded();
+                }
+                pipelines
+            } else if has_cache && jobs.len() > 1 && !self.owner.pipeline_cache_seeded() {
+                // On a cold cache, give each parallel compiler thread its own temporary cache
+                // so the driver never mutates one shared VkPipelineCache concurrently, then merge.
+                let pairs = build_concurrently(
+                    &jobs,
+                    |(index, bytes)| {
+                        let temp = d
+                            .create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None)
+                            .unwrap_or(vk::PipelineCache::null());
+                        match build_one(index, bytes, temp) {
+                            Ok(pipeline) => Ok((pipeline, temp)),
+                            Err(e) => {
+                                if temp != vk::PipelineCache::null() {
+                                    d.destroy_pipeline_cache(temp, None);
+                                }
+                                Err(e)
+                            }
+                        }
+                    },
+                    |(pipeline, temp)| {
+                        d.destroy_pipeline(pipeline, None);
+                        if temp != vk::PipelineCache::null() {
+                            d.destroy_pipeline_cache(temp, None);
+                        }
+                    },
+                )?;
+                let mut pipelines = Vec::with_capacity(pairs.len());
+                let mut temps = Vec::with_capacity(pairs.len());
+                for (pipeline, temp) in pairs {
+                    pipelines.push(pipeline);
+                    if temp != vk::PipelineCache::null() {
+                        temps.push(temp);
+                    }
+                }
+                if !temps.is_empty() {
+                    if let Some(lock) = cache_lock {
+                        let guard = lock.write().unwrap_or_else(|e| e.into_inner());
+                        if *guard != vk::PipelineCache::null() {
+                            let _ = d.merge_pipeline_caches(*guard, &temps);
+                        }
+                    }
+                    for temp in temps {
+                        d.destroy_pipeline_cache(temp, None);
+                    }
+                }
+                self.owner.mark_pipeline_cache_seeded();
+                pipelines
+            } else {
+                build_concurrently(
+                    &jobs,
+                    |(index, bytes)| {
+                        let mut words = crate::decompress_spv(bytes)?;
+                        if fp16_linear && pipeline_targets_linear(settings, index) {
+                            crate::patch_storage_format_rgba16f(&mut words);
+                        }
+                        let shader = d.create_shader_module(
+                            &vk::ShaderModuleCreateInfo::default().code(&words),
+                            None,
+                        )?;
+                        let cache_guard =
+                            cache_lock.map(|c| c.write().unwrap_or_else(|e| e.into_inner()));
+                        let cache = cache_guard
+                            .as_deref()
+                            .copied()
+                            .unwrap_or(vk::PipelineCache::null());
+                        let result = d.create_compute_pipelines(
+                            cache,
+                            &[vk::ComputePipelineCreateInfo::default()
+                                .layout(layout)
+                                .stage(
+                                    vk::PipelineShaderStageCreateInfo::default()
+                                        .stage(vk::ShaderStageFlags::COMPUTE)
+                                        .module(shader)
+                                        .name(c"main"),
+                                )],
+                            None,
+                        );
+                        drop(cache_guard);
+                        d.destroy_shader_module(shader, None);
+                        match result {
+                            Ok(p) => Ok(p[0]),
+                            Err((partial, e)) => {
+                                for p in partial {
+                                    d.destroy_pipeline(p, None);
+                                }
+                                Err(e.into())
+                            }
+                        }
+                    },
+                    |pipeline| d.destroy_pipeline(pipeline, None),
+                )?
+            };
             for (&(index, _), pipeline) in jobs.iter().zip(built) {
                 self.pipelines[index] = pipeline;
             }
@@ -693,7 +810,7 @@ impl PreparedShaders {
             let cache_guard = self
                 .owner
                 .pipeline_cache()
-                .map(|c| c.read().unwrap_or_else(|e| e.into_inner()));
+                .map(|c| c.write().unwrap_or_else(|e| e.into_inner()));
             let cache = cache_guard
                 .as_deref()
                 .copied()
@@ -907,6 +1024,7 @@ impl Pipeline {
             sliced: None,
             compression_words: [0; 3],
         };
+        let alias_scratch = out.plan.restored_bytes() != 0;
         let linear_fp16 = out.plan.linear_fp16();
         let linear_index = out.plan.linear_index;
         for (i, extent) in out.plan.float_extents.clone().into_iter().enumerate() {
@@ -915,7 +1033,7 @@ impl Pipeline {
             } else {
                 vk::Format::R32G32B32A32_SFLOAT
             };
-            out.image(extent, format)?;
+            out.image(extent, format, alias_scratch && i == 1)?;
         }
         out.image(
             out.plan.settings.canvas,
@@ -924,6 +1042,7 @@ impl Pipeline {
             } else {
                 vk::Format::R16G16B16A16_UNORM
             },
+            false,
         )?;
         let s = out.plan.settings.source;
         let dst = out.plan.settings.output;
@@ -1300,7 +1419,7 @@ impl Pipeline {
             })
             .ok_or(Error::Invalid("production memory type"))
     }
-    fn image(&mut self, extent: [u32; 2], format: vk::Format) -> Result<()> {
+    fn image(&mut self, extent: [u32; 2], format: vk::Format, alias: bool) -> Result<()> {
         let features = self.owner.format(format).optimal_tiling_features;
         let required = vk::FormatFeatureFlags::SAMPLED_IMAGE
             | vk::FormatFeatureFlags::STORAGE_IMAGE
@@ -1319,6 +1438,11 @@ impl Pipeline {
         let handle = unsafe {
             d.create_image(
                 &vk::ImageCreateInfo::default()
+                    .flags(if alias {
+                        vk::ImageCreateFlags::ALIAS
+                    } else {
+                        vk::ImageCreateFlags::empty()
+                    })
                     .image_type(vk::ImageType::TYPE_2D)
                     .format(format)
                     .extent(vk::Extent3D {

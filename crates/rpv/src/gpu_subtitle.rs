@@ -276,7 +276,7 @@ impl Gpu {
                 let layout = s.layout;
                 let guard = self
                     .pipeline_cache
-                    .read()
+                    .write()
                     .unwrap_or_else(|e| e.into_inner());
                 pipeline(&self.device, *guard, layout, linear, wanted)?
             }
@@ -995,6 +995,7 @@ mod tests {
                         rpv::neural::NeuralKey::Off,
                         false,
                         false,
+                        None,
                     )
                     .unwrap();
                     assert_eq!(

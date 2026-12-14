@@ -212,25 +212,44 @@ pub fn save_bytes(path: &Path, key: CacheKey, payload: &[u8]) -> std::io::Result
     Ok(())
 }
 
+/// Returns `true` when `RPV_NO_PIPELINE_CACHE` disables disk and driver pipeline caching.
+pub fn disabled_by_env() -> bool {
+    std::env::var_os("RPV_NO_PIPELINE_CACHE").is_some()
+}
+
 /// Creates a `VkPipelineCache` seeded from `path` if valid for `props`.
 /// Never fails device initialization: falls back to an empty cache or `VK_NULL_HANDLE`.
+/// Returns `(cache, key, seeded)` where `seeded` is true only when validated disk data loaded.
 pub fn create(
     device: &ash::Device,
     props: &vk::PhysicalDeviceProperties,
     path: Option<&Path>,
-) -> (vk::PipelineCache, CacheKey) {
+) -> (vk::PipelineCache, CacheKey, bool) {
+    create_with_disabled(device, props, path, false)
+}
+
+/// Like [`create`], but skips creating or loading the driver cache when `disabled` is true.
+pub fn create_with_disabled(
+    device: &ash::Device,
+    props: &vk::PhysicalDeviceProperties,
+    path: Option<&Path>,
+    disabled: bool,
+) -> (vk::PipelineCache, CacheKey, bool) {
     let key = CacheKey::from_properties(props);
+    if disabled || disabled_by_env() {
+        return (vk::PipelineCache::null(), key, false);
+    }
     let initial = path.map(|p| load_bytes(p, key)).unwrap_or_default();
     if !initial.is_empty() {
         let info = vk::PipelineCacheCreateInfo::default().initial_data(&initial);
         if let Ok(cache) = unsafe { device.create_pipeline_cache(&info, None) } {
-            return (cache, key);
+            return (cache, key, true);
         }
     }
     let empty = vk::PipelineCacheCreateInfo::default();
     let cache =
         unsafe { device.create_pipeline_cache(&empty, None) }.unwrap_or(vk::PipelineCache::null());
-    (cache, key)
+    (cache, key, false)
 }
 
 /// Writes `bytes` for `key` unless a larger valid cache already exists for the exact same key.
@@ -248,7 +267,7 @@ pub fn save_preserving_larger(path: &Path, key: CacheKey, bytes: &[u8]) -> std::
     Ok(true)
 }
 
-/// Reads the current driver cache bytes under a read lock and writes them atomically to `path`.
+/// Reads the current driver cache bytes under an exclusive lock and writes them atomically to `path`.
 pub fn save(
     device: &ash::Device,
     cache_lock: &RwLock<vk::PipelineCache>,
@@ -256,7 +275,7 @@ pub fn save(
     path: &Path,
 ) {
     let data = {
-        let guard = cache_lock.read().unwrap_or_else(|e| e.into_inner());
+        let guard = cache_lock.write().unwrap_or_else(|e| e.into_inner());
         let handle = *guard;
         if handle == vk::PipelineCache::null() {
             return;
