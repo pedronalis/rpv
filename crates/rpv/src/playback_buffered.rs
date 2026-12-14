@@ -18,8 +18,16 @@ pub struct Metadata {
     chapters: Vec<Chapter>,
     dolby_vision_profiles: Vec<(u32, u8)>,
     default_frame_step_ns: Option<u64>,
+    /// Keyframe times in player seconds, kept only while the main video decodes on the CPU.
+    keyframes: Option<Vec<f64>>,
 }
 impl Metadata {
+    /// Where an arrow from `from` toward `target` lands instead, on a keyframe the CPU decoder
+    /// reaches without decoding a whole GOP; `None` keeps the exact seek.
+    pub fn snap_keyframe(&self, from: f64, target: f64) -> Option<f64> {
+        // 1 µs past the keyframe: float rounding can never put the target before its picture.
+        snap(self.keyframes.as_deref()?, from, target).map(|k| k + 1e-6)
+    }
     pub fn streams(&self) -> &[StreamInfo] {
         &self.streams
     }
@@ -39,6 +47,28 @@ impl Metadata {
     pub fn default_frame_step_ns(&self) -> Option<u64> {
         self.default_frame_step_ns
     }
+}
+
+/// Margin an arrow must clear: a keyframe closer than this to `from` would barely move.
+const SNAP_MARGIN: f64 = 0.5;
+
+/// The keyframe nearest `target` on its side of `from` (past the margin), accepted when it is no
+/// farther from `target` than the arrow's own length.
+fn snap(keyframes: &[f64], from: f64, target: f64) -> Option<f64> {
+    let candidates = if target > from {
+        &keyframes[keyframes.partition_point(|&k| k <= from + SNAP_MARGIN)..]
+    } else if target < from {
+        &keyframes[..keyframes.partition_point(|&k| k < from - SNAP_MARGIN)]
+    } else {
+        return None;
+    };
+    let at = candidates.partition_point(|&k| k < target);
+    [at.checked_sub(1), Some(at)]
+        .into_iter()
+        .flatten()
+        .filter_map(|i| candidates.get(i).copied())
+        .min_by(|a, b| (a - target).abs().total_cmp(&(b - target).abs()))
+        .filter(|k| (k - target).abs() <= (target - from).abs())
 }
 
 /// The longest rest of a decoder with nowhere to put more. A command, a frame taken and a presenter
@@ -275,6 +305,12 @@ impl Playback {
                             .filter(|&ns| ns > 0)
                     })
                     .flatten(),
+                keyframes: media
+                    .video
+                    .as_ref()
+                    .filter(|v| v.backend() != "vulkan")
+                    .and_then(|_| media.demux.keyframe_times())
+                    .map(|times| times.iter().map(Duration::as_secs_f64).collect()),
             },
             audio: media.audio.control(),
             current: media.current.take(),
@@ -1223,6 +1259,37 @@ fn decode(
             // responsive without spinning while the output clock catches up.
             backpressure = true;
         }
+    }
+}
+
+#[cfg(test)]
+mod snap_tests {
+    use super::snap;
+    const KEYS: [f64; 6] = [0.0, 3.5, 7.0, 10.2, 12.0, 30.0];
+    #[test]
+    fn forward_takes_the_keyframe_nearest_the_target_and_never_goes_back() {
+        assert_eq!(snap(&KEYS, 3.0, 8.0), Some(7.0));
+        assert_eq!(snap(&KEYS, 6.0, 11.0), Some(10.2));
+        // 3.5 is the only keyframe near 4.5, but within the margin past `from`.
+        assert_eq!(snap(&KEYS, 3.2, 4.5), None);
+        assert_eq!(snap(&KEYS, 6.8, 11.8), Some(12.0));
+        // Only 30.0 lies ahead, 18 s from a 5 s arrow's target.
+        assert_eq!(snap(&KEYS, 12.0, 17.0), None);
+    }
+    #[test]
+    fn backward_takes_the_keyframe_nearest_the_target_and_never_goes_forward() {
+        assert_eq!(snap(&KEYS, 11.0, 6.0), Some(7.0));
+        // 10.2 is the only keyframe near 9.5, but within the margin before `from`.
+        assert_eq!(snap(&KEYS, 10.5, 9.5), None);
+        assert_eq!(snap(&KEYS, 30.0, -30.0), Some(0.0));
+        assert_eq!(snap(&KEYS, 0.3, -4.7), None);
+    }
+    #[test]
+    fn the_target_must_be_no_farther_than_the_arrow_length() {
+        assert_eq!(snap(&KEYS, 20.0, 25.0), Some(30.0));
+        assert_eq!(snap(&KEYS, 18.0, 23.0), None);
+        assert_eq!(snap(&[], 5.0, 10.0), None);
+        assert_eq!(snap(&KEYS, 5.0, 5.0), None);
     }
 }
 

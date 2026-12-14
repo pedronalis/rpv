@@ -1413,14 +1413,16 @@ impl App {
     }
     fn seek_by(&mut self, el: &ActiveEventLoop, delta: f64) {
         // Repeated arrows add up from the target still decoding, not from the old picture.
-        let Some(from) = self
-            .playback
-            .as_ref()
-            .map(|p| p.seeking().unwrap_or(p.audio.clock()))
-        else {
+        let Some(target) = self.playback.as_ref().map(|p| {
+            let from = p.seeking().unwrap_or(p.audio.clock());
+            // Like mpv's arrows: a CPU-decoded file lands on a keyframe instead of decoding a GOP.
+            p.demux
+                .snap_keyframe(from, from + delta)
+                .unwrap_or(from + delta)
+        }) else {
             return;
         };
-        self.seek_to(el, from + delta);
+        self.seek_to(el, target);
     }
     fn seek_to(&mut self, el: &ActiveEventLoop, time: f64) {
         self.bg_click.clear_pending_pause();

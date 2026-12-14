@@ -269,6 +269,16 @@ fn seek_file(with_cues: bool) -> Vec<u8> {
     file(&[&[seek_head(at), info(), tracks][..], &clusters, &[cues]].concat())
 }
 #[test]
+fn keyframe_times_come_from_the_video_cues_only() {
+    let demux = MkvDemuxer::from_bytes(seek_file(true)).unwrap();
+    assert_eq!(
+        demux.keyframe_times(),
+        Some(vec![Duration::ZERO, Duration::from_millis(2000)])
+    );
+    let demux = MkvDemuxer::from_bytes(seek_file(false)).unwrap();
+    assert_eq!(demux.keyframe_times(), None);
+}
+#[test]
 fn seek_lands_on_a_video_keyframe_with_or_without_cues() {
     let mut demux = MkvDemuxer::from_bytes(seek_file(true)).unwrap();
     assert!(
@@ -1646,6 +1656,7 @@ fn linked_mkv_ordered_chapters_plays_op_ep_ed_merges_fonts_and_degrades_on_missi
     assert!(linked.is_linked());
     assert!(linked.missing_segments().is_empty());
     assert!(linked.has_stream_segments());
+    assert_eq!(linked.keyframe_times(), None);
     assert_eq!(linked.duration(), Some(Duration::from_millis(4000)));
     let chs: Vec<_> = linked
         .chapters()
