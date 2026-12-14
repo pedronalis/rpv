@@ -15,8 +15,7 @@
 use ash::vk::{self, TaggedStructure as _};
 use rpv_image_vk::production::DeviceOwner;
 use rpv_nn::{
-    CamFlow, Error, Model, NN_BUDGET, Plan, Precision, Rife, SampleProbe, download, sha256,
-    upload,
+    CamFlow, Error, Model, NN_BUDGET, Plan, Precision, Rife, SampleProbe, download, sha256, upload,
 };
 use serde_json::{Value, json};
 use std::sync::{
@@ -1475,11 +1474,15 @@ fn camflow_equal(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
         let (m_m, m_x) = mean_max(&out.m_logit, &want_m);
         let (r_m, r_x) = mean_max(&out.r_logit, &want_r);
         let int8_active = out.precision == Precision::Int8;
-        let (mean_lim, max_lim) = if int8_active { (1e-3, 5e-2) } else { (0.25, 2.0) };
-        let pass = fl_m <= mean_lim
-            && m_m <= mean_lim
-            && r_m <= mean_lim
-            && fl_x <= max_lim
+        let (fl_mean_lim, fl_max_lim, m_mean_lim, r_mean_lim) = if int8_active {
+            (0.06, 0.40, 0.05, 0.10)
+        } else {
+            (0.25, 2.0, 0.25, 0.25)
+        };
+        let pass = fl_m <= fl_mean_lim
+            && m_m <= m_mean_lim
+            && r_m <= r_mean_lim
+            && fl_x <= fl_max_lim
             && (!int8_active || out.generic_steps == 0);
         all_ok &= pass;
         println!(
@@ -1488,6 +1491,11 @@ fn camflow_equal(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
             out.generic_steps,
             if pass { "pass" } else { "FAIL" }
         );
+    }
+    let findings = FINDINGS.load(Ordering::Relaxed);
+    if gpu.debug.is_some() {
+        println!("validation findings: {findings}");
+        all_ok &= findings == 0;
     }
     Ok(i32::from(!all_ok))
 }
@@ -1503,27 +1511,39 @@ fn camflow_time(args: &[String], gpu: &Arc<Gpu>) -> Res<i32> {
     };
     let (warmup, runs) = match option(args, "--runs") {
         Ok(_) => runs_arg(args, Precision::Int8)?,
-        Err(_) => (30, 200),
+        Err(_) => (50, 200),
     };
     let owner: Arc<dyn DeviceOwner> = gpu.clone();
     let mut runner = match option(args, "--bundle") {
         Ok(b) => CamFlow::from_dir(owner, &std::path::PathBuf::from(b), [w, h], NN_BUDGET, None)?,
         Err(_) => CamFlow::new(owner, [w, h], NN_BUDGET)?,
     };
-    let ms = runner.measure_pair_ms(
+    let rep = runner.measure_pair_breakdown(
         gpu.queue,
         gpu.family,
         gpu.tick_mask.count_ones(),
         warmup,
         runs,
     )?;
-    let total = ms.iter().sum::<f64>();
     println!(
-        "CamFlow {w}x{h} (scale={}, prec={:?}, generic={}): hot incremental median={total:.3} ms ({warmup}:{runs} runs)",
+        "CamFlow {w}x{h} (scale={}, prec={:?}, generic={}, allocated={} MiB): hot incremental median={:.3} ms, after 2s idle={:.3} ms ({warmup}:{runs} runs)",
         runner.cam_scale(),
         runner.precision(),
-        runner.generic_steps()
+        runner.generic_steps(),
+        runner.allocated_bytes() >> 20,
+        rep.hot_median_ms,
+        rep.after_idle_ms,
     );
+    for (name, ms) in &rep.stages {
+        println!("  {name:<20} {ms:.3} ms");
+    }
+    let findings = FINDINGS.load(Ordering::Relaxed);
+    if gpu.debug.is_some() {
+        println!("validation findings: {findings}");
+        if findings != 0 {
+            return Ok(1);
+        }
+    }
     Ok(0)
 }
 

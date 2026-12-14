@@ -847,7 +847,8 @@ impl DeviceContext {
             }
             let nn_caps = probe_nn_caps(&entry, &instance, pdev);
             let use_coop = nn_caps.coop_k_tile > 0;
-            let mut extensions: Vec<_> = requirements.extensions.iter().map(|e| e.as_ptr()).collect();
+            let mut extensions: Vec<_> =
+                requirements.extensions.iter().map(|e| e.as_ptr()).collect();
             if use_coop {
                 extensions.push(ash::khr::cooperative_matrix::NAME.as_ptr());
             }

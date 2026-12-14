@@ -64,11 +64,11 @@ pub fn shaders_digest(coop: bool, generic: bool, paired: bool) -> [u8; 32] {
 
 pub use coop_spv::{CoopMatrixSupport, probe_coop_matrix_int8};
 
+pub use camflow::{CamDebugOutputs, CamFlow, CamFrameIn, CamOutput};
 pub use exec::{
     BAND_GRAIN_MS, MAX_BANDS, PipelineBank, Plan, Precision, SampleProbe, band_counts, download,
     upload,
 };
-pub use camflow::{CamDebugOutputs, CamFlow, CamFrameIn, CamOutput};
 pub use frame::{FRAME_IN_SETS, FrameIn, FrameOut};
 pub use rife::{ColorMatrix, Counters, Rife, RifeOptions, rife_hold};
 use serde_json::Value;

@@ -2364,13 +2364,16 @@ impl Motion {
                 detail.coarse_flow(),
             );
             self.record_stats_into(cmd, a, b, &flow, &p, true);
-            let skip_native_classify =
-                detail == AnalysisDetail::CameraOnly && self.camflow.is_some();
-            if detail != AnalysisDetail::LockOnly && !skip_native_classify {
+            let camflow_only = detail == AnalysisDetail::CameraOnly && self.camflow.is_some();
+            if detail != AnalysisDetail::LockOnly {
                 let layout = self.resources.pipeline_layout;
                 let mut p_cg = p;
                 p_cg.count = 1 << 11;
-                p_cg.local = (1 << 13) | (1 << 14) | (1 << 15);
+                p_cg.local = if camflow_only {
+                    0
+                } else {
+                    (1 << 13) | (1 << 14) | (1 << 15)
+                };
                 p_cg.flags = match detail {
                     AnalysisDetail::AllMode => 1,
                     AnalysisDetail::SteadyOnly => 2,
@@ -2380,11 +2383,15 @@ impl Motion {
                 };
                 let mut p_cls = p;
                 p_cls.hold_above = self.hold_above;
-                p_cls.flags = match detail {
-                    AnalysisDetail::AllMode => 5,
-                    AnalysisDetail::Full => 4,
-                    AnalysisDetail::SteadyOnly => 2,
-                    AnalysisDetail::CameraOnly | AnalysisDetail::LockOnly => 0,
+                p_cls.flags = if camflow_only {
+                    64
+                } else {
+                    match detail {
+                        AnalysisDetail::AllMode => 5,
+                        AnalysisDetail::Full => 4,
+                        AnalysisDetail::SteadyOnly => 2,
+                        AnalysisDetail::CameraOnly | AnalysisDetail::LockOnly => 0,
+                    }
                 } | 8;
                 unsafe {
                     compute_barrier(&d, cmd);
@@ -2410,7 +2417,7 @@ impl Motion {
                     );
                     d.cmd_dispatch(cmd, 1, 1, 1);
                     compute_to_indirect_barrier(&d, cmd);
-                    if let Some(bp) = self.bench_probe.as_mut() {
+                    if !camflow_only && let Some(bp) = self.bench_probe.as_mut() {
                         bp.reset_range(cmd, 17, 5);
                         bp.mark(cmd, 17);
                         bp.mask |= BENCH_CLASSIFY_MASK;
@@ -2429,25 +2436,27 @@ impl Motion {
                     );
                     d.cmd_dispatch_indirect(cmd, self.stats_gpu.handle, indirect_offset(11));
                     compute_barrier(&d, cmd);
-                    let warp_slots = [13u32, 14, 15];
-                    for (idx, (&pipeline, slot_id)) in self.resources.pipelines[11..14]
-                        .iter()
-                        .zip(warp_slots)
-                        .enumerate()
-                    {
-                        if let Some(bp) = self.bench_probe.as_ref() {
-                            bp.mark(cmd, 18 + idx as u32);
+                    if !camflow_only {
+                        let warp_slots = [13u32, 14, 15];
+                        for (idx, (&pipeline, slot_id)) in self.resources.pipelines[11..14]
+                            .iter()
+                            .zip(warp_slots)
+                            .enumerate()
+                        {
+                            if let Some(bp) = self.bench_probe.as_ref() {
+                                bp.mark(cmd, 18 + idx as u32);
+                            }
+                            d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
+                            d.cmd_dispatch_indirect(
+                                cmd,
+                                self.stats_gpu.handle,
+                                indirect_offset(slot_id),
+                            );
+                            compute_barrier(&d, cmd);
                         }
-                        d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
-                        d.cmd_dispatch_indirect(
-                            cmd,
-                            self.stats_gpu.handle,
-                            indirect_offset(slot_id),
-                        );
-                        compute_barrier(&d, cmd);
-                    }
-                    if let Some(bp) = self.bench_probe.as_ref() {
-                        bp.mark(cmd, 21);
+                        if let Some(bp) = self.bench_probe.as_ref() {
+                            bp.mark(cmd, 21);
+                        }
                     }
                 }
             }
@@ -3300,8 +3309,8 @@ impl Motion {
         }
         if matches!(detail, AnalysisDetail::CameraOnly | AnalysisDetail::Full)
             && self.camflow.is_some()
-            && flow.cam_flow.is_some()
-            && flow.cam_meta.is_some()
+            && let (Some(flow_img), Some(meta_img)) =
+                (flow.cam_flow.as_ref(), flow.cam_meta.as_ref())
         {
             let cslot = self.camflow_slot;
             self.camflow_slot ^= 1;
@@ -3310,10 +3319,45 @@ impl Motion {
                     .wait(prev.value)
                     .inspect_err(|_| self.uncertain = true)?;
             }
+            let run_hold_classify = detail == AnalysisDetail::CameraOnly && flow.is_nvof;
+            let (earlier, prev_cam_val, p_cls) = if run_hold_classify {
+                let earlier = self.same_shot(&pair, &flow);
+                let prev_cam_val = self.camflow_in_flight[cslot ^ 1].as_ref().map(|c| c.value);
+                let mut p_cls = self.params(&a);
+                p_cls.glob_x = stats.global[0] / self.scale as f32;
+                p_cls.glob_y = stats.global[1] / self.scale as f32;
+                p_cls.hold_above = self.hold_above;
+                p_cls.flags = 64;
+                self.bind(
+                    self.classify_sets[cslot],
+                    &[
+                        (5, flow.fwd.shader),
+                        (6, flow.bwd.shader),
+                        (11, a.luma),
+                        (12, a.chroma),
+                        (13, b.luma),
+                        (14, b.chroma),
+                    ],
+                    &[
+                        (8, &self.stats_gpu),
+                        (10, &flow.evidence),
+                        (19, &flow.hold),
+                        (21, &flow.warp),
+                    ],
+                );
+                (earlier, prev_cam_val, Some(p_cls))
+            } else {
+                (None, None, None)
+            };
             let cam_cmd = self.camflow_cmds[cslot];
             self.record(cam_cmd)?;
-            let flow_img = flow.cam_flow.as_ref().unwrap();
-            let meta_img = flow.cam_meta.as_ref().unwrap();
+            if detail == AnalysisDetail::CameraOnly
+                && let Some(bp) = self.bench_probe.as_mut()
+            {
+                bp.reset_range(cam_cmd, 17, 5);
+                bp.mark(cam_cmd, 17);
+                bp.mask |= BENCH_CLASSIFY_MASK;
+            }
             barrier_general(&self.ctx.device, cam_cmd, &[flow_img.image, meta_img.image]);
             let reset_prev = self.camflow_last_shot != Some(pair.shot);
             self.camflow_last_shot = Some(pair.shot);
@@ -3333,6 +3377,7 @@ impl Motion {
             let out = rpv_nn::CamOutput {
                 flow_view: flow_img.native,
                 meta_view: meta_img.native,
+                global_cam: Some(stats.global),
             };
             unsafe {
                 self.camflow
@@ -3340,12 +3385,61 @@ impl Motion {
                     .unwrap()
                     .record_yuv(cam_cmd, &a_in, &b_in, reset_prev, out)
                     .map_err(|e| Error::Invalid(format!("camflow record_yuv: {e}")))?;
+                if let Some(p_cls) = p_cls {
+                    let d = &self.ctx.device;
+                    let hold_fill = if earlier.is_some() {
+                        16
+                    } else {
+                        vk::WHOLE_SIZE
+                    };
+                    d.cmd_fill_buffer(cam_cmd, flow.hold.handle, 0, hold_fill, 0);
+                    if let Some(e) = &earlier {
+                        d.cmd_copy_buffer(cam_cmd, e.hold.handle, flow.hold.handle, &[HOLD_CARRY]);
+                    }
+                    transfer_to_compute_barrier(d, cam_cmd);
+                    d.cmd_bind_pipeline(
+                        cam_cmd,
+                        vk::PipelineBindPoint::COMPUTE,
+                        self.resources.pipelines[3],
+                    );
+                    d.cmd_bind_descriptor_sets(
+                        cam_cmd,
+                        vk::PipelineBindPoint::COMPUTE,
+                        self.resources.pipeline_layout,
+                        0,
+                        &[self.classify_sets[cslot]],
+                        &[],
+                    );
+                    d.cmd_push_constants(
+                        cam_cmd,
+                        self.resources.pipeline_layout,
+                        vk::ShaderStageFlags::COMPUTE,
+                        0,
+                        p_cls.bytes(),
+                    );
+                    let v = self.vectors();
+                    d.cmd_dispatch(cam_cmd, v.width.div_ceil(8), v.height.div_ceil(8), 1);
+                    compute_barrier(d, cam_cmd);
+                }
+                if detail == AnalysisDetail::CameraOnly
+                    && let Some(bp) = self.bench_probe.as_ref()
+                {
+                    for q in 18..=21 {
+                        bp.mark(cam_cmd, q);
+                    }
+                }
                 self.ctx
                     .device
                     .end_command_buffer(cam_cmd)
                     .map_err(vk_error)?;
             }
-            let cam_done = self.submit_analysis(cam_cmd, &[a.ready, b.ready])?;
+            let mut waits = vec![a.ready, b.ready];
+            if earlier.is_some()
+                && let Some(val) = prev_cam_val
+            {
+                waits.push((self.analysis_timeline.handle, val));
+            }
+            let cam_done = self.submit_analysis(cam_cmd, &waits)?;
             flow.camflow_ready.store(cam_done, Ordering::Release);
             flow.has_camflow.store(true, Ordering::Release);
             self.camflow_in_flight[cslot] = Some(ClassifyInFlight {
@@ -3353,10 +3447,12 @@ impl Motion {
                 _a: a.clone(),
                 _b: b.clone(),
                 _flow: flow.clone(),
-                _earlier: None,
+                _earlier: earlier,
             });
             if detail == AnalysisDetail::CameraOnly {
-                let _ = self.same_shot(&pair, &flow);
+                if !flow.is_nvof {
+                    let _ = self.same_shot(&pair, &flow);
+                }
                 flow.classify_ready.store(0, Ordering::Release);
                 flow.classified.store(pair.a, Ordering::Release);
                 return Ok(Some(pair));
@@ -3796,7 +3892,7 @@ impl Motion {
         let output = output.handle;
         self.record(cmd)?;
         // The camera classification needs the pair's camera motion: once, before its first picture.
-        let classify = !use_camflow && flow.classified.swap(pair.a, Ordering::AcqRel) != pair.a;
+        let classify = flow.classified.swap(pair.a, Ordering::AcqRel) != pair.a;
         let earlier = if classify {
             self.same_shot(pair, flow)
         } else {
@@ -3805,7 +3901,13 @@ impl Motion {
         unsafe {
             if classify {
                 let mut cp = p;
-                cp.flags = if local { 5 } else { 0 };
+                cp.flags = if local {
+                    5
+                } else if use_camflow {
+                    64
+                } else {
+                    0
+                };
                 let hold_fill = if earlier.is_some() {
                     16
                 } else {
@@ -3839,7 +3941,10 @@ impl Motion {
                 let v = self.vectors();
                 d.cmd_dispatch(cmd, v.width.div_ceil(8), v.height.div_ceil(8), 1);
                 compute_barrier(&d, cmd);
-                if !local && pair.stats.global[0].hypot(pair.stats.global[1]) >= 0.499 {
+                if !local
+                    && !use_camflow
+                    && pair.stats.global[0].hypot(pair.stats.global[1]) >= 0.499
+                {
                     let dispatches = [
                         (v.width.div_ceil(8), v.height.div_ceil(8)),
                         (v.height, 1),
@@ -3934,11 +4039,10 @@ impl Motion {
             if cam_val > 0 {
                 waits.push((self.analysis_timeline.handle, cam_val));
             }
-        } else {
-            let classify_val = flow.classify_ready.load(Ordering::Acquire);
-            if classify_val > 0 {
-                waits.push((self.timeline.handle, classify_val));
-            }
+        }
+        let classify_val = flow.classify_ready.load(Ordering::Acquire);
+        if classify_val > 0 {
+            waits.push((self.timeline.handle, classify_val));
         }
         let value = self.submit(compute_family, cmd, &waits)?;
         let slot = &mut self.slots[i];
@@ -4062,7 +4166,7 @@ impl Motion {
         };
         let set = self.canvas_sets[self.next_canvas_set];
         self.next_canvas_set ^= 1;
-        let classify = !use_camflow && flow.classified.swap(pair.a, Ordering::AcqRel) != pair.a;
+        let classify = flow.classified.swap(pair.a, Ordering::AcqRel) != pair.a;
         if classify {
             self.bind(
                 set,
@@ -4167,7 +4271,13 @@ impl Motion {
             );
             if classify {
                 let mut cp = p;
-                cp.flags = if local { 5 } else { 0 };
+                cp.flags = if local {
+                    5
+                } else if use_camflow {
+                    64
+                } else {
+                    0
+                };
                 let hold_fill = if earlier.is_some() {
                     16
                 } else {
@@ -4201,7 +4311,10 @@ impl Motion {
                 let v = self.vectors();
                 d.cmd_dispatch(cb, v.width.div_ceil(8), v.height.div_ceil(8), 1);
                 compute_barrier(d, cb);
-                if !local && pair.stats.global[0].hypot(pair.stats.global[1]) >= 0.499 {
+                if !local
+                    && !use_camflow
+                    && pair.stats.global[0].hypot(pair.stats.global[1]) >= 0.499
+                {
                     let dispatches = [
                         (v.width.div_ceil(8), v.height.div_ceil(8)),
                         (v.height, 1),
@@ -4274,7 +4387,14 @@ impl Motion {
         }
         let classify_wait = if use_camflow {
             let cam_val = flow.camflow_ready.load(Ordering::Acquire);
-            (cam_val > 0).then_some((self.analysis_timeline.handle, cam_val))
+            let classify_val = flow.classify_ready.load(Ordering::Acquire);
+            if cam_val > 0 {
+                Some((self.analysis_timeline.handle, cam_val))
+            } else if classify_val > 0 {
+                Some((self.timeline.handle, classify_val))
+            } else {
+                None
+            }
         } else {
             let classify_val = flow.classify_ready.load(Ordering::Acquire);
             (classify_val > 0).then_some((self.timeline.handle, classify_val))

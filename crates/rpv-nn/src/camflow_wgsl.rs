@@ -1,21 +1,40 @@
 //! WGSL compute passes between the files of the `CamFlow v1` bundle (`camflow-v1.json`;
-//! reference `lab/nn/camflow/camflow_ref.py`): `colour`, `colour_yuv`, `input0..3` (packed INT8 codes
-//! and FP32 fallback), `pack_half`, `prev_flow_down`, and `pack_img`.
+//! reference `lab/nn/camflow/camflow_ref.py`): `colour`, `colour_yuv`, `pack_feat`, `input0..3`
+//! (packed INT8 codes and FP32 fallback using `rgba16f` sampled textures), `pack_half`,
+//! `prev_flow_down`, and fused `pack_img`.
 
 /// Block grids: block `i` operates at stride `SCALES[i]` (`16, 8, 4, 2`).
 pub const SCALES: [u32; 4] = [16, 8, 4, 2];
 
 /// Block 0's input channel kinds (20 channels = 5 quads).
 pub const KINDS0: [&str; 20] = [
-    "img0", "img0", "img0", "has_prev", "img1", "img1", "img1", "half", "f0", "f0", "f0", "f0",
-    "f1", "f1", "f1", "f1", "prev_flow", "prev_flow", "prev_flow", "prev_flow",
+    "img0",
+    "img0",
+    "img0",
+    "has_prev",
+    "img1",
+    "img1",
+    "img1",
+    "half",
+    "f0",
+    "f0",
+    "f0",
+    "f0",
+    "f1",
+    "f1",
+    "f1",
+    "f1",
+    "prev_flow",
+    "prev_flow",
+    "prev_flow",
+    "prev_flow",
 ];
 
 /// Blocks 1..3 input channel kinds (28 channels = 7 quads).
 pub const KINDS: [&str; 28] = [
     "img0", "img0", "img0", "rig", "img1", "img1", "img1", "mask", "wf0", "wf0", "wf0", "wf0",
-    "wf1", "wf1", "wf1", "wf1", "feat", "feat", "feat", "feat", "feat", "feat", "feat",
-    "rig_copy", "flow", "flow", "flow", "flow",
+    "wf1", "wf1", "wf1", "wf1", "feat", "feat", "feat", "feat", "feat", "feat", "feat", "rig_copy",
+    "flow", "flow", "flow", "flow",
 ];
 
 /// Baked channel order of CamFlow block `i`'s input.
@@ -27,13 +46,11 @@ const HEADER: &str = "struct P {
  w: u32, h: u32, pw: u32, ph: u32,
  zero: u32, has_prev: u32, matrix: u32, full: u32,
  cx: u32, cy: u32, scale: f32, unit: f32,
- cam_scale: u32, out_w: u32, out_h: u32, _pad: u32,
+ cam_scale: u32, out_w: u32, out_h: u32, has_cam: u32,
 }
 var<immediate> p: P;
-fn nc(x: f32) -> f32 { return bitcast<f32>(bitcast<u32>(x) ^ p.zero); }
-fn nc4(x: vec4<f32>) -> vec4<f32> { return bitcast<vec4<f32>>(bitcast<vec4<u32>>(x) ^ vec4<u32>(p.zero)); }
-fn mix1(a: f32, b: f32, t: f32) -> f32 { return nc(a * (1.0 - t)) + nc(b * t); }
-fn mix4(a: vec4<f32>, b: vec4<f32>, t: f32) -> vec4<f32> { return nc4(a * (1.0 - t)) + nc4(b * t); }
+fn mix1(a: f32, b: f32, t: f32) -> f32 { return mix(a, b, t); }
+fn mix4(a: vec4<f32>, b: vec4<f32>, t: f32) -> vec4<f32> { return mix(a, b, t); }
 ";
 
 fn corners(cx: &str, cy: &str, w: &str, h: &str) -> String {
@@ -60,40 +77,6 @@ fn bil4(name: &str, fetch: &str, cx: &str, cy: &str, w: &str, h: &str) -> String
 ",
         corners(cx, cy, w, h)
     )
-}
-
-fn planes(features: bool) -> String {
-    let mut s = String::new();
-    for k in 0..2 {
-        s += &format!(
-            "fn pic{k}(x: u32, y: u32) -> vec4<f32> {{ return pic{k}s[y * p.pw + x]; }}\n"
-        );
-        s += &bil4(
-            &format!("bil_pic{k}"),
-            &format!("pic{k}"),
-            "px",
-            "py",
-            "p.pw",
-            "p.ph",
-        );
-        if features {
-            s += &format!(
-                "fn feat{k}(x: u32, y: u32) -> vec4<f32> {{
-return feat{k}s[(((y >> 1u) + (y & 1u)) * (p.pw / 2u + 1u) + (x >> 1u) + (x & 1u)) * 4u + 2u * (y & 1u) + (x & 1u)];
-}}
-"
-            );
-            s += &bil4(
-                &format!("bil_feat{k}"),
-                &format!("feat{k}"),
-                "px",
-                "py",
-                "p.pw",
-                "p.ph",
-            );
-        }
-    }
-    s
 }
 
 /// Decoded block `j` (`0..=2` have 13 channels/phase = 52 quads/texel; `j==3` has 6 channels/phase = 24 quads/texel).
@@ -130,11 +113,6 @@ return sm_flow{j}[(y - sm_box{j}.y) * sm_box{j}.z + (x - sm_box{j}.x)];
     }
     out += &bil4(&format!("upflow{j}"), &format!("flow{j}"), &cx, &cy, &w, &h);
     if full {
-        // Channel map in camflow_export.py (`out_ch=13`, 52 channels per phase, 13 vec4s per phase):
-        // ch0..3 -> sub = q.y (`vec4` at q.x + sub)
-        // ch4 (mask) -> tmp[q.x + 4][q.y]
-        // ch5 (rig) -> tmp[q.x + 5][q.y]
-        // ch6..12 (feat[0..7]) -> d = 24 + 7*sub + c -> tmp[q.x + (d >> 2)][d & 3]
         out += &format!(
             "struct M{j} {{ m: f32, r: f32, fa: vec4<f32>, fb: vec4<f32> }}
 fn gmf{j}(x: u32, y: u32) -> M{j} {{
@@ -195,7 +173,14 @@ return M{j}(
     out
 }
 
-fn preload_block(j: usize, full: bool, px_lo: &str, px_hi: &str, py_lo: &str, py_hi: &str) -> String {
+fn preload_block(
+    j: usize,
+    full: bool,
+    px_lo: &str,
+    px_hi: &str,
+    py_lo: &str,
+    py_hi: &str,
+) -> String {
     let s = SCALES[j];
     let (w, h) = (format!("(p.pw / {s}u)"), format!("(p.ph / {s}u)"));
     let mut s_out = format!(
@@ -226,19 +211,31 @@ if (li < cnt) {{
     s_out + "}\n}\n"
 }
 
-fn bindings(blocks: usize, dst: &str) -> String {
+fn input_bindings(i: usize, dst: &str) -> String {
     let mut s = String::from(
-        "@group(0) @binding(0) var<storage, read> pic0s: array<vec4<f32>>;
-@group(0) @binding(1) var<storage, read> pic1s: array<vec4<f32>>;
+        "@group(0) @binding(0) var pic0_tex: texture_2d<f32>;
+@group(0) @binding(1) var pic1_tex: texture_2d<f32>;
+@group(0) @binding(2) var feat0_tex: texture_2d<f32>;
+@group(0) @binding(3) var feat1_tex: texture_2d<f32>;
 ",
     );
-    for j in 0..blocks {
+    for j in 0..i {
         s += &format!(
             "@group(0) @binding({}) var<storage, read> tmp{j}: array<vec4<f32>>;\n",
             4 + j
         );
     }
-    s + &format!("@group(0) @binding(10) var<storage, read_write> dst: array<{dst}>;\n")
+    if i == 0 {
+        s += "@group(0) @binding(7) var<storage, read> prev_flows: array<vec4<f32>>;\n";
+    } else {
+        s += "@group(0) @binding(8) var lin_samp: sampler;\n";
+    }
+    s += &format!(
+        "@group(0) @binding(9) var<storage, read> prm: array<vec4<f32>>;
+@group(0) @binding(10) var<storage, read_write> dst: array<{dst}>;
+"
+    );
+    s
 }
 
 fn ycc_to_rgb_expr() -> &'static str {
@@ -246,47 +243,49 @@ fn ycc_to_rgb_expr() -> &'static str {
 var cb: f32;
 var cr: f32;
 if (p.full == 0u) {
-y = (nc(c.x * 255.0) - 16.0) / 219.0;
-cb = (nc(c.y * 255.0) - 128.0) / 224.0;
-cr = (nc(c.z * 255.0) - 128.0) / 224.0;
+y = (c.x * 255.0 - 16.0) / 219.0;
+cb = (c.y * 255.0 - 128.0) / 224.0;
+cr = (c.z * 255.0 - 128.0) / 224.0;
 } else {
 y = c.x;
-cb = (nc(c.y * 255.0) - 128.0) / 255.0;
-cr = (nc(c.z * 255.0) - 128.0) / 255.0;
+cb = (c.y * 255.0 - 128.0) / 255.0;
+cr = (c.z * 255.0 - 128.0) / 255.0;
 }
 var r: f32;
 var g: f32;
 var b: f32;
 if (p.matrix == 0u) {
-r = y + nc(1.5748 * cr);
-g = (y - nc(0.187324 * cb)) - nc(0.468124 * cr);
-b = y + nc(1.8556 * cb);
+r = y + 1.5748 * cr;
+g = y - 0.187324 * cb - 0.468124 * cr;
+b = y + 1.8556 * cb;
 } else if (p.matrix == 1u) {
-r = y + nc(1.402 * cr);
-g = (y - nc(0.344136286 * cb)) - nc(0.714136286 * cr);
-b = y + nc(1.772 * cb);
+r = y + 1.402 * cr;
+g = y - 0.344136286 * cb - 0.714136286 * cr;
+b = y + 1.772 * cb;
 } else if (p.matrix == 2u) {
-r = y + nc(1.4746 * cr);
-g = (y - nc(0.164553127 * cb)) - nc(0.571353127 * cr);
-b = y + nc(1.8814 * cb);
+r = y + 1.4746 * cr;
+g = y - 0.164553127 * cb - 0.571353127 * cr;
+b = y + 1.8814 * cb;
 } else if (p.matrix == 3u) {
-r = y + nc(1.576 * cr);
-g = (y - nc(0.226621969 * cb)) - nc(0.476621969 * cr);
-b = y + nc(1.826 * cb);
+r = y + 1.576 * cr;
+g = y - 0.226621969 * cb - 0.476621969 * cr;
+b = y + 1.826 * cb;
 } else {
-r = y + nc(1.40 * cr);
-g = (y - nc(0.331864407 * cb)) - nc(0.711864407 * cr);
-b = y + nc(1.78 * cb);
+r = y + 1.40 * cr;
+g = y - 0.331864407 * cb - 0.711864407 * cr;
+b = y + 1.78 * cb;
 }
-let o = clamp(vec4<f32>(r, g, b, 0.0), vec4<f32>(0.0), vec4<f32>(1.0));"
+let rgb = clamp(vec3<f32>(r, g, b), vec3<f32>(0.0), vec3<f32>(1.0));
+let luma_v = 0.25 * rgb.x + 0.5 * rgb.y + 0.25 * rgb.z;"
 }
 
-/// Colour pass from YCbCr float buffer (binding 11 -> binding 10), edge-replicated to `(pw, ph)`.
+/// Colour pass from YCbCr float buffer (`@binding(0)` -> `dst_rgb` `@binding(1)` + `rgba8unorm` `pic_out` `@binding(2)`).
 pub fn colour_wgsl() -> String {
     format!(
-        "{HEADER}@group(0) @binding(11) var<storage, read> src: array<vec4<f32>>;
-@group(0) @binding(10) var<storage, read_write> dst: array<vec4<f32>>;
-@compute @workgroup_size(8, 8, 1)
+        "{HEADER}@group(0) @binding(0) var<storage, read> src: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read_write> dst_rgb: array<vec4<f32>>;
+@group(0) @binding(2) var pic_out: texture_storage_2d<rgba8unorm, write>;
+@compute @workgroup_size(16, 16, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
 if (id.x >= p.pw || id.y >= p.ph) {{ return; }}
 let sx = min(id.x, p.w - 1u);
@@ -302,20 +301,22 @@ if (p.cam_scale == 2u) {{
  c = src[sy * p.w + sx];
 }}
 {}
-dst[id.y * p.pw + id.x] = o;
+dst_rgb[id.y * p.pw + id.x] = vec4<f32>(rgb, 0.0);
+textureStore(pic_out, vec2<i32>(id.xy), vec4<f32>(rgb, luma_v));
 }}
 ",
         ycc_to_rgb_expr()
     )
 }
 
-/// Fused Y/UV decoded image read + Colour conversion into `RGB[k]` (supports `cam_scale == 2` /2 downscale).
+/// Fused Y/UV decoded image read + Colour conversion into `TMP_RGB` (`@binding(2)`) and optimal-tiled `rgba8unorm` `pic_out` (`@binding(3)`).
 pub fn colour_yuv_wgsl() -> String {
     format!(
         "{HEADER}@group(0) @binding(0) var luma: texture_2d<f32>;
 @group(0) @binding(1) var chroma: texture_2d<f32>;
-@group(0) @binding(2) var<storage, read_write> dst: array<vec4<f32>>;
-@compute @workgroup_size(8, 8, 1)
+@group(0) @binding(2) var<storage, read_write> dst_rgb: array<vec4<f32>>;
+@group(0) @binding(3) var pic_out: texture_storage_2d<rgba8unorm, write>;
+@compute @workgroup_size(16, 16, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
 if (id.x >= p.pw || id.y >= p.ph) {{ return; }}
 let sx = min(id.x, p.w - 1u);
@@ -342,30 +343,46 @@ if (p.cam_scale == 2u) {{
 }}
 let c = vec4<f32>(round(vec3<f32>(ly, lc.x, lc.y) * p.scale) / p.unit, 0.0);
 {}
-dst[id.y * p.pw + id.x] = o;
+dst_rgb[id.y * p.pw + id.x] = vec4<f32>(rgb, 0.0);
+textureStore(pic_out, vec2<i32>(id.xy), vec4<f32>(rgb, luma_v));
 }}
 ",
         ycc_to_rgb_expr()
     )
 }
 
-/// Block `i` input pass (`0..=3`), optionally outputting packed INT8 codes (`!fp32`) or unquantised floats (`fp32`).
+/// Unscrambles `head` k2 storage buffer into optimal-tiled `rgba16f` 2D image for hardware TMU sampling.
+pub fn pack_feat_wgsl() -> String {
+    format!(
+        "{HEADER}@group(0) @binding(0) var<storage, read> feat_in: array<vec4<f32>>;
+@group(0) @binding(1) var feat_out: texture_storage_2d<rgba16float, write>;
+@compute @workgroup_size(16, 16, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
+if (id.x >= p.pw || id.y >= p.ph) {{ return; }}
+let idx = (((id.y >> 1u) + (id.y & 1u)) * (p.pw / 2u + 1u) + (id.x >> 1u) + (id.x & 1u)) * 4u + 2u * (id.y & 1u) + (id.x & 1u);
+textureStore(feat_out, vec2<i32>(id.xy), feat_in[idx]);
+}}
+"
+    )
+}
+
+/// Block `i` input pass (`0..=3`), reading `rgba16f` optimal-tiled textures via hardware bilinear sampler (`i > 0`)
+/// or `textureLoad` (`i == 0`), evaluating `upm` & `flow` once at cell center `(cx, cy)`.
 #[allow(clippy::needless_range_loop)]
 pub fn input_wgsl(i: usize, fp32: bool) -> String {
     let s = SCALES[i];
     let dst_ty = if fp32 { "vec4<f32>" } else { "u32" };
-    let mut out = String::from(HEADER) + &bindings(i, dst_ty);
-    out += "@group(0) @binding(9) var<storage, read> prm: array<vec4<f32>>;
-@group(0) @binding(2) var<storage, read> feat0s: array<vec4<f32>>;
-@group(0) @binding(3) var<storage, read> feat1s: array<vec4<f32>>;
-";
-    if i == 0 {
-        out += "@group(0) @binding(7) var<storage, read> prev_flows: array<vec4<f32>>;\n";
-    }
-    out += &planes(true);
+    let mut out = String::from(HEADER) + &input_bindings(i, dst_ty);
     if i == 0 {
         out += "fn pf_at(x: u32, y: u32) -> vec4<f32> { return prev_flows[y * (p.pw / 16u) + x] / 16.0; }\n";
-        out += &bil4("bil_pf", "pf_at", "px", "py", "(p.pw / 16u)", "(p.ph / 16u)");
+        out += &bil4(
+            "bil_pf",
+            "pf_at",
+            "px",
+            "py",
+            "(p.pw / 16u)",
+            "(p.ph / 16u)",
+        );
     } else {
         for j in 0..i {
             out += &block_planes(j, j + 1 == i, true);
@@ -373,7 +390,7 @@ pub fn input_wgsl(i: usize, fp32: bool) -> String {
     }
     if fp32 {
         out += "fn pk(v: vec4<f32>, q: u32) -> vec4<f32> {
-return nc4((nc4(v * prm[2u * q])) / prm[2u * q + 1u]);
+return (v * prm[2u * q]) / prm[2u * q + 1u];
 }
 ";
     } else {
@@ -392,7 +409,13 @@ fn main(
 ) {
 ";
     let base = s / 2 - 1;
-    let wt = "0.25";
+    let diag = i >= 2;
+    let pts: &[(u32, u32)] = if diag {
+        &[(0, 0), (1, 1)]
+    } else {
+        &[(0, 0), (0, 1), (1, 0), (1, 1)]
+    };
+    let wt = if diag { "0.5" } else { "0.25" };
     if i > 0 {
         let px_lo = format!("(wg_id.x * 8u * {s}u + {base}u)");
         let py_lo = format!("(wg_id.y * 8u * {s}u + {base}u)");
@@ -411,14 +434,23 @@ var img0 = vec4<f32>(0.0);
 var img1 = vec4<f32>(0.0);
 var wf0 = vec4<f32>(0.0);
 var wf1 = vec4<f32>(0.0);
-var mask = 0.0;
-var rig = 0.0;
-var fa = vec4<f32>(0.0);
-var fb = vec4<f32>(0.0);
-var flow = vec4<f32>(0.0);
 "
     );
-    for (n, (oy, ox)) in [(0u32, 0u32), (0, 1), (1, 0), (1, 1)].into_iter().enumerate() {
+    if i > 0 {
+        out += &format!(
+            "let inv_size = vec2<f32>(1.0 / f32(p.pw), 1.0 / f32(p.ph));
+let cx = f32(id.x * {s}u + {base}u) + 0.5;
+let cy = f32(id.y * {s}u + {base}u) + 0.5;
+let mc = upm{}(cx, cy);
+let mask = mc.m;
+let rig = mc.r;
+let fa = mc.fa;
+let fb = mc.fb;
+",
+            i - 1
+        );
+    }
+    for (n, &(oy, ox)) in pts.iter().enumerate() {
         out += &format!(
             "let x{n} = id.x * {s}u + {}u;\nlet y{n} = id.y * {s}u + {}u;\n",
             base + ox,
@@ -426,10 +458,11 @@ var flow = vec4<f32>(0.0);
         );
         if i == 0 {
             out += &format!(
-                "img0 = img0 + {wt} * pic0(x{n}, y{n});
-img1 = img1 + {wt} * pic1(x{n}, y{n});
-wf0 = wf0 + {wt} * feat0(x{n}, y{n});
-wf1 = wf1 + {wt} * feat1(x{n}, y{n});
+                "let uv{n} = vec2<i32>(i32(x{n}), i32(y{n}));
+img0 = img0 + {wt} * textureLoad(pic0_tex, uv{n}, 0);
+img1 = img1 + {wt} * textureLoad(pic1_tex, uv{n}, 0);
+wf0 = wf0 + {wt} * textureLoad(feat0_tex, uv{n}, 0);
+wf1 = wf1 + {wt} * textureLoad(feat1_tex, uv{n}, 0);
 "
             );
             continue;
@@ -437,30 +470,42 @@ wf1 = wf1 + {wt} * feat1(x{n}, y{n});
         out += &format!(
             "let px{n} = f32(x{n});\nlet py{n} = f32(y{n});\nvar fl{n} = vec4<f32>(0.0);\n"
         );
-        for j in 0..i {
-            out += &format!(
-                "fl{n} = fl{n} + upflow{j}(px{n}, py{n}) * {}.0;\n",
-                SCALES[j]
-            );
+        for (j, &sc) in SCALES[..i].iter().enumerate() {
+            out += &format!("fl{n} = fl{n} + upflow{j}(px{n}, py{n}) * {sc}.0;\n");
         }
         out += &format!(
-            "let m{n} = upm{}(px{n}, py{n});
-let ax{n} = px{n} + fl{n}.x;
-let ay{n} = py{n} + fl{n}.y;
-let bx{n} = px{n} + fl{n}.z;
-let by{n} = py{n} + fl{n}.w;
-img0 = img0 + {wt} * bil_pic0(ax{n}, ay{n});
-img1 = img1 + {wt} * bil_pic1(bx{n}, by{n});
-wf0 = wf0 + {wt} * bil_feat0(ax{n}, ay{n});
-wf1 = wf1 + {wt} * bil_feat1(bx{n}, by{n});
-mask = mask + {wt} * m{n}.m;
-rig = rig + {wt} * m{n}.r;
-fa = fa + {wt} * m{n}.fa;
-fb = fb + {wt} * m{n}.fb;
-flow = flow + {wt} * (fl{n} / {s}.0);
-",
-            i - 1
+            "let uv_a{n} = (vec2<f32>(px{n} + fl{n}.x, py{n} + fl{n}.y) + 0.5) * inv_size;
+let uv_b{n} = (vec2<f32>(px{n} + fl{n}.z, py{n} + fl{n}.w) + 0.5) * inv_size;
+"
         );
+    }
+    if i > 0 {
+        let fl_sum = if diag {
+            "fl0 + fl1"
+        } else {
+            "fl0 + fl1 + fl2 + fl3"
+        };
+        out += &format!("let flow = {wt} * ({fl_sum}) / {s}.0;\n");
+        for n in 0..pts.len() {
+            out += &format!(
+                "img0 = img0 + {wt} * textureSampleLevel(pic0_tex, lin_samp, uv_a{n}, 0.0);\n"
+            );
+        }
+        for n in 0..pts.len() {
+            out += &format!(
+                "img1 = img1 + {wt} * textureSampleLevel(pic1_tex, lin_samp, uv_b{n}, 0.0);\n"
+            );
+        }
+        for n in 0..pts.len() {
+            out += &format!(
+                "wf0 = wf0 + {wt} * textureSampleLevel(feat0_tex, lin_samp, uv_a{n}, 0.0);\n"
+            );
+        }
+        for n in 0..pts.len() {
+            out += &format!(
+                "wf1 = wf1 + {wt} * textureSampleLevel(feat1_tex, lin_samp, uv_b{n}, 0.0);\n"
+            );
+        }
     }
     if i == 0 {
         out += "var prev_flow = vec4<f32>(0.0);
@@ -468,6 +513,27 @@ var has_prev_f = 0.0;
 if (p.has_prev != 0u) {
  let pf = pf_at(id.x, id.y);
  prev_flow = bil_pf(f32(id.x) - (pf.z - pf.x), f32(id.y) - (pf.w - pf.y));
+ has_prev_f = 1.0;
+} else if (p.has_cam != 0u) {
+ let cx0 = f32(id.x * 16u + 7u);
+ let cy0 = f32(id.y * 16u + 7u);
+ let lim_i = vec2<i32>(i32(p.w) - 1, i32(p.h) - 1);
+ let cv0 = vec2<f32>(-0.5 * p.scale, -0.5 * p.unit);
+ let cv1 = vec2<f32>(0.5 * p.scale, 0.5 * p.unit);
+ var e_still = 0.0;
+ var e_cam = 0.0;
+ for (var k = 0u; k < 2u; k++) {
+  let off = select(vec2<f32>(-3.0, -3.0), vec2<f32>(4.0, 4.0), k == 1u);
+  let q = vec2<f32>(cx0, cy0) + off;
+  let qs = clamp(vec2<i32>(round(q)), vec2<i32>(0), lim_i);
+  e_still += 0.5 * dot(abs(textureLoad(pic0_tex, qs, 0).xyz - textureLoad(pic1_tex, qs, 0).xyz), vec3<f32>(0.33333334));
+  let q0 = clamp(vec2<i32>(round(q + cv0)), vec2<i32>(0), lim_i);
+  let q1 = clamp(vec2<i32>(round(q + cv1)), vec2<i32>(0), lim_i);
+  e_cam += 0.5 * dot(abs(textureLoad(pic0_tex, q0, 0).xyz - textureLoad(pic1_tex, q1, 0).xyz), vec3<f32>(0.33333334));
+ }
+ let w_still = clamp((e_cam - e_still - 0.008) / 0.020, 0.0, 1.0) * clamp((0.050 - e_still) / 0.025, 0.0, 1.0);
+ let w_seed = 1.0 - w_still;
+ prev_flow = vec4<f32>(cv0 * w_seed, cv1 * w_seed) / 16.0;
  has_prev_f = 1.0;
 }
 ";
@@ -505,7 +571,7 @@ if (p.has_prev != 0u) {
     out + "}\n"
 }
 
-/// Evaluates `flow_half`, `m_logit`, and `r_logit` on `(pw / 2, ph / 2)` at full-res centers `(2x + 0.5, 2y + 0.5)`.
+/// Evaluates `flow_half`, `m_logit`, and `r_logit` on `(pw / 2, ph / 2)` for reference parity (`run_ycc_bufs`).
 pub fn pack_half_wgsl() -> String {
     let mut out = String::from(HEADER)
         + "@group(0) @binding(4) var<storage, read> tmp0: array<vec4<f32>>;
@@ -540,7 +606,7 @@ let hh = p.ph / 2u;
 if (id.x >= hw || id.y >= hh) { return; }
 let px = f32(id.x * 2u) + 0.5;
 let py = f32(id.y * 2u) + 0.5;
-let fl = nc4(upflow0(px, py) * 16.0) + nc4(upflow1(px, py) * 8.0) + nc4(upflow2(px, py) * 4.0) + nc4(flow3(id.x, id.y) * 2.0);
+let fl = upflow0(px, py) * 16.0 + upflow1(px, py) * 8.0 + upflow2(px, py) * 4.0 + flow3(id.x, id.y) * 2.0;
 let q3 = at3(id.x, id.y);
 let idx = id.y * hw + id.x;
 out_flow[idx] = fl;
@@ -551,93 +617,126 @@ out_r[idx] = tmp3[q3.x + 5u][q3.y];
     out
 }
 
-/// Downsamples half-res `flow_half` `(pw/2, ph/2)` -> `prev_flow_s16` `(pw/16, ph/16)` by averaging
-/// the exact 2x2 center cells `(8*gx + 3 + ox, 8*gy + 3 + oy)` (matches `F.interpolate(..., align_corners=False)`).
+/// Evaluates `prev_flow_s16` `(pw/16, ph/16)` directly from `tmp0..3` at the exact 2x2 center cells `(8*gx + 3 + ox, 8*gy + 3 + oy)`.
 pub fn prev_flow_down_wgsl() -> String {
-    format!(
-        "{HEADER}@group(0) @binding(10) var<storage, read> flow_half: array<vec4<f32>>;
+    let mut out = String::from(HEADER)
+        + "@group(0) @binding(4) var<storage, read> tmp0: array<vec4<f32>>;
+@group(0) @binding(5) var<storage, read> tmp1: array<vec4<f32>>;
+@group(0) @binding(6) var<storage, read> tmp2: array<vec4<f32>>;
+@group(0) @binding(7) var<storage, read> tmp3: array<vec4<f32>>;
 @group(0) @binding(11) var<storage, read_write> next_prev: array<vec4<f32>>;
-@compute @workgroup_size(8, 8, 1)
-fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
+";
+    for j in 0..4 {
+        out += &block_planes(j, false, false);
+    }
+    out += "@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 let gw = p.pw / 16u;
 let gh = p.ph / 16u;
-if (id.x >= gw || id.y >= gh) {{ return; }}
-let hw = p.pw / 2u;
+if (id.x >= gw || id.y >= gh) { return; }
 let bx = id.x * 8u + 3u;
 let by = id.y * 8u + 3u;
-let v = 0.25 * (
-  flow_half[by * hw + bx] + flow_half[by * hw + bx + 1u] +
-  flow_half[(by + 1u) * hw + bx] + flow_half[(by + 1u) * hw + bx + 1u]
-);
-next_prev[id.y * gw + id.x] = v;
-}}
-"
-    )
+var acc = vec4<f32>(0.0);
+for (var oy = 0u; oy < 2u; oy++) {
+ for (var ox = 0u; ox < 2u; ox++) {
+  let hx = bx + ox;
+  let hy = by + oy;
+  let px = f32(hx * 2u) + 0.5;
+  let py = f32(hy * 2u) + 0.5;
+  acc += upflow0(px, py) * 16.0 + upflow1(px, py) * 8.0 + upflow2(px, py) * 4.0 + flow3(hx, hy) * 2.0;
+ }
+}
+next_prev[id.y * gw + id.x] = 0.25 * acc;
+}
+";
+    out
 }
 
-/// Packs GPU textures consumed by 165 Hz `motion.wgsl`:
-/// - `cam_flow_img` (`rgba16f`, size `(w+1)/2 x (h+1)/2`): scaled full-pixel `(v0.xy, v1.xy)`
+/// Fused half-res decode + full-res fixed-stroke + image pack (`16x16` workgroup):
+/// - `cam_flow_img` (`rgba16f`, size `(w+1)/2 x (h+1)/2`): scaled full-pixel `(v0.xy, v1.xy)` directly from `tmp0..3`
 /// - `cam_meta_img` (`rgba8unorm`, size `w x h`): `(sigmoid(m), sigmoid(r), fb_trust=1.0, fixed_stroke)`
-///   using 16x16 workgroup SMEM for radius-3 4-tap contrast + 3x3 connected stillness `fixed_stroke`.
+///   reading `pic0_tex.w` / `pic1_tex.w` precomputed luma and SMEM-cached `tmp3` logits.
 pub fn pack_img_wgsl() -> String {
     let mut out = String::from(HEADER)
-        + "@group(0) @binding(0) var<storage, read> pic0s: array<vec4<f32>>;
-@group(0) @binding(1) var<storage, read> pic1s: array<vec4<f32>>;
-@group(0) @binding(2) var<storage, read> in_m: array<f32>;
-@group(0) @binding(3) var<storage, read> in_r: array<f32>;
-@group(0) @binding(4) var<storage, read> in_flow: array<vec4<f32>>;
-@group(0) @binding(5) var cam_flow_img: texture_storage_2d<rgba16float, write>;
-@group(0) @binding(6) var cam_meta_img: texture_storage_2d<rgba8unorm, write>;
-var<workgroup> sm_luma0: array<f32, 256>;
-var<workgroup> sm_luma1: array<f32, 256>;
-var<workgroup> sm_still: array<f32, 256>;
-var<workgroup> sm_still_w: array<f32, 256>;
-var<workgroup> sm_ev: array<f32, 100>;
+        + "@group(0) @binding(0) var pic0_tex: texture_2d<f32>;
+@group(0) @binding(1) var pic1_tex: texture_2d<f32>;
+@group(0) @binding(4) var<storage, read> tmp0: array<vec4<f32>>;
+@group(0) @binding(5) var<storage, read> tmp1: array<vec4<f32>>;
+@group(0) @binding(6) var<storage, read> tmp2: array<vec4<f32>>;
+@group(0) @binding(7) var<storage, read> tmp3: array<vec4<f32>>;
+@group(0) @binding(8) var cam_flow_img: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(9) var cam_meta_img: texture_storage_2d<rgba8unorm, write>;
+@group(0) @binding(10) var lin_samp: sampler;
+var<workgroup> sm_luma0: array<f32, 576>;
+var<workgroup> sm_luma1: array<f32, 576>;
+var<workgroup> sm_still_w: array<f32, 576>;
+var<workgroup> sm_m: array<f32, 100>;
+var<workgroup> sm_r: array<f32, 100>;
+var<workgroup> sm_ev: array<f32, 324>;
+var<workgroup> sm_nr: array<f32, 64>;
 ";
-    out += "fn m_at(x: u32, y: u32) -> f32 { return in_m[y * (p.pw / 2u) + x]; }
-fn r_at(x: u32, y: u32) -> f32 { return in_r[y * (p.pw / 2u) + x]; }
-";
+    for j in 0..3 {
+        out += &block_planes(j, false, true);
+    }
+    out += &block_planes(3, false, false);
     let cx = "(f32(id.x) + 0.5) * 0.5 - 0.5";
     let cy = "(f32(id.y) + 0.5) * 0.5 - 0.5";
-    out += &format!(
-        "@compute @workgroup_size(8, 8, 1)
+    out += "@compute @workgroup_size(16, 16, 1)
 fn main(
  @builtin(global_invocation_id) id: vec3<u32>,
  @builtin(local_invocation_id) lid: vec3<u32>,
  @builtin(workgroup_id) wg: vec3<u32>,
  @builtin(local_invocation_index) li: u32,
-) {{
-// Preload 16x16 luma + stillness tile with halo of 4 pixels around this 8x8 workgroup
-for (var k = li; k < 256u; k += 64u) {{
- let lx = i32(k % 16u) - 4;
- let ly = i32(k / 16u) - 4;
- let sx = u32(clamp(i32(wg.x * 8u) + lx, 0, i32(p.w) - 1));
- let sy = u32(clamp(i32(wg.y * 8u) + ly, 0, i32(p.h) - 1));
- let a = clamp(pic0s[sy * p.pw + sx].xyz, vec3<f32>(0.0), vec3<f32>(1.0));
- let b = clamp(pic1s[sy * p.pw + sx].xyz, vec3<f32>(0.0), vec3<f32>(1.0));
- let df = max(abs(a.x - b.x), max(abs(a.y - b.y), abs(a.z - b.z)));
- sm_luma0[k] = 0.25 * a.x + 0.5 * a.y + 0.25 * a.z;
- sm_luma1[k] = 0.25 * b.x + 0.5 * b.y + 0.25 * b.z;
- sm_still[k] = select(0.0, 1.0, df < 0.025);
+) {
+let px_lo = f32(wg.x * 16u) + 0.5;
+let py_lo = f32(wg.y * 16u) + 0.5;
+let px_hi = f32(wg.x * 16u + 14u) + 0.5;
+let py_hi = f32(wg.y * 16u + 14u) + 0.5;
+";
+    for j in 0..3 {
+        out += &preload_block(j, false, "px_lo", "px_hi", "py_lo", "py_hi");
+    }
+    out += &format!(
+        "let hw = p.pw / 2u;
+let hh = p.ph / 2u;
+let base_hx = i32(wg.x * 8u) - 1;
+let base_hy = i32(wg.y * 8u) - 1;
+if (li < 100u) {{
+ let hx = u32(clamp(base_hx + i32(li % 10u), 0, i32(hw) - 1));
+ let hy = u32(clamp(base_hy + i32(li / 10u), 0, i32(hh) - 1));
+ let q3 = at3(hx, hy);
+ sm_m[li] = tmp3[q3.x + 4u][q3.y];
+ sm_r[li] = tmp3[q3.x + 5u][q3.y];
+}}
+for (var k = li; k < 576u; k += 256u) {{
+ let lx = i32(k % 24u) - 4;
+ let ly = i32(k / 24u) - 4;
+ let sx = clamp(i32(wg.x * 16u) + lx, 0, i32(p.w) - 1);
+ let sy = clamp(i32(wg.y * 16u) + ly, 0, i32(p.h) - 1);
+ let a = textureLoad(pic0_tex, vec2<i32>(sx, sy), 0);
+ let b = textureLoad(pic1_tex, vec2<i32>(sx, sy), 0);
+ let d3 = abs(a.xyz - b.xyz);
+ let df = max(d3.x, max(d3.y, d3.z));
+ sm_luma0[k] = a.w;
+ sm_luma1[k] = b.w;
  sm_still_w[k] = clamp((0.028 - df) / 0.014, 0.0, 1.0);
 }}
 workgroupBarrier();
-// Compute raw edge contrast ev across inner 10x10 region (halo 1 around 8x8 for 3x3 dilation)
-for (var k = li; k < 100u; k += 64u) {{
- let tx = k % 10u + 3u;
- let ty = k / 10u + 3u;
- let idx = ty * 16u + tx;
+for (var k = li; k < 324u; k += 256u) {{
+ let tx = k % 18u + 3u;
+ let ty = k / 18u + 3u;
+ let idx = ty * 24u + tx;
  var cnt = 0.0;
  for (var oy = 0u; oy < 3u; oy++) {{
   for (var ox = 0u; ox < 3u; ox++) {{
-   cnt += sm_still[(ty + oy - 1u) * 16u + (tx + ox - 1u)];
+   cnt += select(0.0, 1.0, sm_still_w[(ty + oy - 1u) * 24u + (tx + ox - 1u)] > 0.2142857);
   }}
  }}
  let conn = clamp((cnt - 2.5) / 1.5, 0.0, 1.0);
  let la = sm_luma0[idx];
  let lb = sm_luma1[idx];
- let va = la - 0.5 * (sm_luma0[(ty - 3u) * 16u + tx] + sm_luma0[(ty + 3u) * 16u + tx]);
- let vb = lb - 0.5 * (sm_luma1[(ty - 3u) * 16u + tx] + sm_luma1[(ty + 3u) * 16u + tx]);
+ let va = la - 0.5 * (sm_luma0[(ty - 3u) * 24u + tx] + sm_luma0[(ty + 3u) * 24u + tx]);
+ let vb = lb - 0.5 * (sm_luma1[(ty - 3u) * 24u + tx] + sm_luma1[(ty + 3u) * 24u + tx]);
  let ha = la - 0.5 * (sm_luma0[idx - 3u] + sm_luma0[idx + 3u]);
  let hb = lb - 0.5 * (sm_luma1[idx - 3u] + sm_luma1[idx + 3u]);
  let sv = select(0.0, min(abs(va), abs(vb)), va * vb > 0.0);
@@ -646,39 +745,125 @@ for (var k = li; k < 100u; k += 64u) {{
  sm_ev[k] = sm_still_w[idx] * conn * hp;
 }}
 workgroupBarrier();
-if (id.x >= p.w || id.y >= p.h) {{ return; }}
-var ev_max = 0.0;
-for (var oy = 0u; oy < 3u; oy++) {{
- for (var ox = 0u; ox < 3u; ox++) {{
-  ev_max = max(ev_max, sm_ev[(lid.y + oy) * 10u + (lid.x + ox)]);
+if (lid.x < 8u && lid.y < 8u) {{
+ let hx = wg.x * 8u + lid.x;
+ let hy = wg.y * 8u + lid.y;
+ let flow_w = (p.w + 1u) / 2u;
+ let flow_h = (p.h + 1u) / 2u;
+ var nr_scale = 1.0;
+ if (hx < flow_w && hy < flow_h) {{
+  let px = f32(hx * 2u) + 0.5;
+  let py = f32(hy * 2u) + 0.5;
+  var fl = upflow0(px, py) * 16.0 + upflow1(px, py) * 8.0 + upflow2(px, py) * 4.0 + flow3(hx, hy) * 2.0;
+  if (p.has_cam != 0u) {{
+   let cam_v0 = vec2<f32>(-0.5 * p.scale, -0.5 * p.unit);
+   let cam_v1 = vec2<f32>(0.5 * p.scale, 0.5 * p.unit);
+   let inv_sz = vec2<f32>(1.0 / f32(p.pw), 1.0 / f32(p.ph));
+   let lim = vec2<f32>(f32(p.w - 1u), f32(p.h - 1u));
+   let offs = array<vec2<f32>, 5>(
+    vec2<f32>(0.0, 0.0),
+    vec2<f32>(-3.0, 0.0),
+    vec2<f32>(3.0, 0.0),
+    vec2<f32>(0.0, -3.0),
+    vec2<f32>(0.0, 3.0),
+   );
+   var err_cam = 0.0;
+   var err_fl = 0.0;
+   var c0_center = vec4<f32>(0.0);
+   var c1_center = vec4<f32>(0.0);
+   for (var s = 0u; s < 5u; s++) {{
+    let q = vec2<f32>(px, py) + offs[s];
+    let uc0 = (clamp(q + cam_v0, vec2<f32>(0.0), lim) + 0.5) * inv_sz;
+    let uc1 = (clamp(q + cam_v1, vec2<f32>(0.0), lim) + 0.5) * inv_sz;
+    let s_c0 = textureSampleLevel(pic0_tex, lin_samp, uc0, 0.0);
+    let s_c1 = textureSampleLevel(pic1_tex, lin_samp, uc1, 0.0);
+    if (s == 0u) {{ c0_center = s_c0; c1_center = s_c1; }}
+    err_cam += dot(abs(s_c0 - s_c1), vec4<f32>(0.25));
+    let uf0 = (clamp(q + fl.xy, vec2<f32>(0.0), lim) + 0.5) * inv_sz;
+    let uf1 = (clamp(q + fl.zw, vec2<f32>(0.0), lim) + 0.5) * inv_sz;
+    err_fl += dot(abs(textureSampleLevel(pic0_tex, lin_samp, uf0, 0.0) - textureSampleLevel(pic1_tex, lin_samp, uf1, 0.0)), vec4<f32>(0.25));
+   }}
+   err_cam *= 0.2;
+   err_fl *= 0.2;
+   let d0 = length(fl.xy - cam_v0);
+   let d1 = length(fl.zw - cam_v1);
+   let d_cam = max(d0, d1);
+   let w_match = clamp((0.055 - err_cam) / 0.025, 0.0, 1.0);
+   let w_beat = clamp(((err_fl - err_cam) - 0.002) / 0.012, 0.0, 1.0);
+   let w_close = clamp((2.6 - d_cam) / 0.8, 0.0, 1.0) * clamp(((err_fl - err_cam) + 0.012) / 0.010, 0.0, 1.0);
+   let w_cam = w_match * max(w_beat, w_close);
+   fl = mix(fl, vec4<f32>(cam_v0, cam_v1), w_cam);
+   let m_h = 1.0 / (1.0 + exp(-sm_m[(lid.y + 1u) * 10u + (lid.x + 1u)]));
+   if (abs(m_h - 0.5) > 0.28) {{
+    let uc0_c = (clamp(vec2<f32>(px, py) + cam_v0, vec2<f32>(0.0), lim) + 0.5) * inv_sz;
+    let uc1_c = (clamp(vec2<f32>(px, py) + cam_v1, vec2<f32>(0.0), lim) + 0.5) * inv_sz;
+    let not_on_still = 1.0 - sm_still_w[(lid.y * 2u + 4u) * 24u + (lid.x * 2u + 4u)];
+    let occ_b_still = dot(abs(textureSampleLevel(pic0_tex, lin_samp, uc1_c, 0.0) - c1_center), vec4<f32>(0.25));
+    let occ_a_still = dot(abs(c0_center - textureSampleLevel(pic1_tex, lin_samp, uc0_c, 0.0)), vec4<f32>(0.25));
+    let w_occ_a = clamp((m_h - 0.78) / 0.10, 0.0, 1.0) * clamp((0.035 - occ_b_still) / 0.020, 0.0, 1.0) * not_on_still;
+    let w_occ_b = clamp((0.22 - m_h) / 0.10, 0.0, 1.0) * clamp((0.035 - occ_a_still) / 0.020, 0.0, 1.0) * not_on_still;
+    fl = vec4<f32>(mix(fl.xy, cam_v0, w_occ_a), mix(fl.zw, cam_v1, w_occ_b));
+   }}
+   let err_post = mix(err_fl, err_cam, w_cam);
+   let pol = clamp((abs(m_h - 0.5) - 0.28) / 0.12, 0.0, 1.0);
+   let non_rigid = clamp((err_post - 0.060) / 0.055, 0.0, 1.0) * (1.0 - pol);
+   nr_scale = 1.0 - non_rigid;
+  }}
+  textureStore(cam_flow_img, vec2<i32>(i32(hx), i32(hy)), fl * f32(p.cam_scale));
  }}
+ sm_nr[lid.y * 8u + lid.x] = nr_scale;
 }}
-let still_c = sm_still_w[(lid.y + 4u) * 16u + (lid.x + 4u)];
-let fixed_stroke = ev_max * still_c;
+workgroupBarrier();
+if (id.x < p.w && id.y < p.h) {{
+ var ev_max = 0.0;
+ for (var oy = 0u; oy < 3u; oy++) {{
+  for (var ox = 0u; ox < 3u; ox++) {{
+   ev_max = max(ev_max, sm_ev[(lid.y + oy) * 18u + (lid.x + ox)]);
+  }}
+ }}
+ let still_c = sm_still_w[(lid.y + 4u) * 24u + (lid.x + 4u)];
+ var fixed_stroke = ev_max * still_c;
+ if (p.has_cam != 0u && fixed_stroke > 1e-3) {{
+  let inv_sz = vec2<f32>(1.0 / f32(p.pw), 1.0 / f32(p.ph));
+  let lim = vec2<f32>(f32(p.w - 1u), f32(p.h - 1u));
+  let pf = vec2<f32>(f32(id.x), f32(id.y));
+  let cam_step = vec2<f32>(p.scale, p.unit);
+  let a0 = textureLoad(pic0_tex, vec2<i32>(id.xy), 0).xyz;
+  let b0 = textureLoad(pic1_tex, vec2<i32>(id.xy), 0).xyz;
+  let uf = (clamp(pf + cam_step, vec2<f32>(0.0), lim) + 0.5) * inv_sz;
+  let ub = (clamp(pf - cam_step, vec2<f32>(0.0), lim) + 0.5) * inv_sz;
+  let df_v = abs(a0 - textureSampleLevel(pic1_tex, lin_samp, uf, 0.0).xyz);
+  let db_v = abs(b0 - textureSampleLevel(pic0_tex, lin_samp, ub, 0.0).xyz);
+  let e_fwd = max(df_v.x, max(df_v.y, df_v.z));
+  let e_bwd = max(db_v.x, max(db_v.y, db_v.z));
+  let e_move = min(e_fwd, e_bwd);
+  fixed_stroke *= clamp((e_move - 0.030) / 0.030, 0.0, 1.0);
+ }}
 
-{}let m00 = m_at(x0, y0); let m01 = m_at(x1, y0); let m10 = m_at(x0, y1); let m11 = m_at(x1, y1);
-let ml = (m00 * (1.0 - tx) + m01 * tx) * (1.0 - ty) + (m10 * (1.0 - tx) + m11 * tx) * ty;
-let r00 = r_at(x0, y0); let r01 = r_at(x1, y0); let r10 = r_at(x0, y1); let r11 = r_at(x1, y1);
-let rl = (r00 * (1.0 - tx) + r01 * tx) * (1.0 - ty) + (r10 * (1.0 - tx) + r11 * tx) * ty;
-let m_sig = 1.0 / (1.0 + exp(-ml));
-let r_sig = 1.0 / (1.0 + exp(-rl));
-textureStore(cam_meta_img, vec2<i32>(id.xy), vec4<f32>(m_sig, r_sig, 1.0, fixed_stroke));
-
-let flow_w = (p.w + 1u) / 2u;
-let flow_h = (p.h + 1u) / 2u;
-if (id.x < flow_w && id.y < flow_h) {{
- let f_out = in_flow[id.y * (p.pw / 2u) + id.x] * f32(p.cam_scale);
- textureStore(cam_flow_img, vec2<i32>(id.xy), f_out);
+ {corners_str}let lx0 = u32(i32(x0) - base_hx);
+ let lx1 = u32(i32(x1) - base_hx);
+ let ly0 = u32(i32(y0) - base_hy);
+ let ly1 = u32(i32(y1) - base_hy);
+ let i00 = ly0 * 10u + lx0;
+ let i01 = ly0 * 10u + lx1;
+ let i10 = ly1 * 10u + lx0;
+ let i11 = ly1 * 10u + lx1;
+ let ml = mix(mix(sm_m[i00], sm_m[i01], tx), mix(sm_m[i10], sm_m[i11], tx), ty);
+ let rl = mix(mix(sm_r[i00], sm_r[i01], tx), mix(sm_r[i10], sm_r[i11], tx), ty);
+ let m_sig = 1.0 / (1.0 + exp(-ml));
+ let r_sig = 1.0 / (1.0 + exp(-rl));
+ let r_out = r_sig * sm_nr[(lid.y / 2u) * 8u + (lid.x / 2u)];
+ textureStore(cam_meta_img, vec2<i32>(id.xy), vec4<f32>(m_sig, r_out, 1.0, fixed_stroke));
 }}
 }}
 ",
-        corners(cx, cy, "(p.pw / 2u)", "(p.ph / 2u)")
+        corners_str = corners(cx, cy, "(p.pw / 2u)", "(p.ph / 2u)")
     );
     out
 }
 
-/// The thirteen CamFlow passes: colour, input0..3 (int8), input0..3_fp32, pack_half, prev_flow_down, pack_img, colour_yuv.
-pub fn passes() -> [(String, String); 13] {
+/// The fourteen CamFlow passes: colour, input0..3 (int8), input0..3_fp32, pack_half, prev_flow_down, pack_img, colour_yuv, pack_feat.
+pub fn passes() -> [(String, String); 14] {
     let mut v = vec![("colour".to_owned(), colour_wgsl())];
     v.extend((0..4).map(|i| (format!("input{i}"), input_wgsl(i, false))));
     v.extend((0..4).map(|i| (format!("input{i}_fp32"), input_wgsl(i, true))));
@@ -686,5 +871,6 @@ pub fn passes() -> [(String, String); 13] {
     v.push(("prev_flow_down".into(), prev_flow_down_wgsl()));
     v.push(("pack_img".into(), pack_img_wgsl()));
     v.push(("colour_yuv".into(), colour_yuv_wgsl()));
+    v.push(("pack_feat".into(), pack_feat_wgsl()));
     v.try_into().unwrap()
 }
