@@ -526,6 +526,8 @@ struct App {
     relaunch_on_exit: Option<std::path::PathBuf>,
     /// OS display/system sleep inhibition across active playback.
     keep_awake: rpv::keep_awake::KeepAwake,
+    startup_frames: u8,
+    startup_crash_escalation: Option<u8>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2594,6 +2596,7 @@ impl App {
                     self.settings.image_neural,
                     self.settings.image_grain,
                     self.settings.image_chroma_guided,
+                    None,
                 )
                 .map_err(|e| e.to_string())?,
             );
@@ -4401,10 +4404,26 @@ impl App {
         }
         match drawn {
             Ok(rows) => {
-                if !rpv::crash_win32::is_running() {
-                    rpv::crash_win32::set_stage(rpv::crash_win32::Stage::Running);
+                self.startup_frames = self.startup_frames.saturating_add(1);
+                if self.startup_frames == 1 {
                     #[cfg(windows)]
                     eprintln!("rpv: first frame rendered");
+                }
+                if !rpv::crash_win32::is_running() && self.startup_frames >= 3 {
+                    rpv::crash_win32::set_stage(rpv::crash_win32::Stage::Running);
+                    if !self.opts.automated() {
+                        rpv::crash_win32::clear_startup_sentinel();
+                        if gpu.safe_mode() > 0 && !gpu.safe_from_env() {
+                            rpv::crash_win32::write_saved_safe_mode(
+                                gpu.driver_id(),
+                                gpu.safe_mode(),
+                            );
+                        } else if gpu.safe_mode() == 0 && !gpu.safe_from_env() {
+                            rpv::crash_win32::clear_saved_safe_mode();
+                        }
+                    }
+                    #[cfg(windows)]
+                    eprintln!("rpv: startup ok (safe={})", gpu.safe_mode());
                 }
                 for r in &rows {
                     self.vrr_seen.observe(r.seq, r.actual_ns, r.refresh_ns);
@@ -5050,6 +5069,17 @@ impl ApplicationHandler for App {
             };
         }
         rpv::crash_win32::set_startup_stage(rpv::crash_win32::Stage::GpuNew);
+        if !self.opts.automated() {
+            let sentinel = rpv::crash_win32::read_startup_sentinel();
+            self.startup_crash_escalation = rpv::crash_win32::startup_crash_escalation(
+                sentinel.as_ref(),
+                env!("CARGO_PKG_VERSION"),
+            );
+            rpv::crash_win32::write_startup_sentinel(
+                env!("CARGO_PKG_VERSION"),
+                self.startup_crash_escalation.unwrap_or(0),
+            );
+        }
         match gpu::Gpu::new(
             &window,
             self.opts.log_timing.is_some(),
@@ -5063,6 +5093,7 @@ impl ApplicationHandler for App {
             self.settings.image_neural,
             self.settings.image_grain,
             self.settings.image_chroma_guided,
+            self.startup_crash_escalation,
         ) {
             Ok(mut g) => {
                 eprintln!("rpv: tempo de apresentação via {}", g.mode);
@@ -5675,6 +5706,9 @@ impl ApplicationHandler for App {
     }
 
     fn exiting(&mut self, _: &ActiveEventLoop) {
+        if self.startup_frames >= 1 && self.error.is_none() && !self.opts.automated() {
+            rpv::crash_win32::clear_startup_sentinel();
+        }
         self.keep_awake.set(rpv::keep_awake::KeepAwakeLevel::None);
         // The listener shares winit's display, which closes with the event loop.
         #[cfg(all(unix, not(target_vendor = "apple")))]
@@ -5711,6 +5745,7 @@ fn log_without_console() {
             return;
         };
         let _ = std::fs::create_dir_all(&dir);
+        rpv::crash_win32::preserve_crash_log(&dir);
         // The previous session's log stays beside it: a tester often reopens before sending it.
         let _ = std::fs::rename(dir.join("log.txt"), dir.join("log-anterior.txt"));
         let Ok(file) = File::create(dir.join("log.txt")) else {
@@ -6045,7 +6080,10 @@ fn main() -> ExitCode {
         updater: rpv::update::Updater::new(),
         relaunch_on_exit: None,
         keep_awake: Default::default(),
+        startup_frames: 0,
+        startup_crash_escalation: None,
     };
+    rpv::crash_win32::set_sentinel_tracking(!app.opts.automated());
     if !app.opts.automated() {
         rpv::update::cleanup_stale_temp();
         app.updater.maybe_check_background(app.settings.auto_update);

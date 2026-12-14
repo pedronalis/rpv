@@ -225,8 +225,18 @@ pub fn create(
     props: &vk::PhysicalDeviceProperties,
     path: Option<&Path>,
 ) -> (vk::PipelineCache, CacheKey, bool) {
+    create_with_disabled(device, props, path, false)
+}
+
+/// Like [`create`], but skips creating or loading the driver cache when `disabled` is true.
+pub fn create_with_disabled(
+    device: &ash::Device,
+    props: &vk::PhysicalDeviceProperties,
+    path: Option<&Path>,
+    disabled: bool,
+) -> (vk::PipelineCache, CacheKey, bool) {
     let key = CacheKey::from_properties(props);
-    if disabled_by_env() {
+    if disabled || disabled_by_env() {
         return (vk::PipelineCache::null(), key, false);
     }
     let initial = path.map(|p| load_bytes(p, key)).unwrap_or_default();

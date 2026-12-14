@@ -995,6 +995,7 @@ mod tests {
                         rpv::neural::NeuralKey::Off,
                         false,
                         false,
+                        None,
                     )
                     .unwrap();
                     assert_eq!(

@@ -3,7 +3,302 @@
 //! Pure formatting helpers live unconditionally here so unit tests run on every platform;
 //! `install()` hooks `SetUnhandledExceptionFilter` on Windows without heap allocation.
 
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, AtomicU8, Ordering},
+};
+
+static SENTINEL_TRACKING: AtomicBool = AtomicBool::new(false);
+
+/// Enables or disables persistent startup sentinel and per-driver safe-mode tracking.
+pub fn set_sentinel_tracking(enabled: bool) {
+    SENTINEL_TRACKING.store(enabled, Ordering::Relaxed);
+}
+
+#[inline]
+pub fn sentinel_tracking_enabled() -> bool {
+    SENTINEL_TRACKING.load(Ordering::Relaxed)
+}
+
+/// Maximum automatic safe-mode level (`0` = normal, `1` = Vulkan 1.3 minimal, `2` = compatibility).
+pub const MAX_SAFE_LEVEL: u8 = 2;
+
+/// Identifies a Vulkan GPU + driver version tuple so saved safe mode resets on driver updates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DriverId {
+    pub vendor_id: u32,
+    pub device_id: u32,
+    pub driver_version: u32,
+}
+
+/// Sentinel persisted while startup/first frames are in flight to detect native crashes on launch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StartupSentinel {
+    pub version: String,
+    pub level: u8,
+    pub stage: String,
+}
+
+impl StartupSentinel {
+    pub fn format(&self) -> String {
+        format!(
+            "version={}\nlevel={}\nstage={}\n",
+            self.version.trim(),
+            self.level.min(MAX_SAFE_LEVEL),
+            self.stage.trim(),
+        )
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        let mut version = None;
+        let mut level = None;
+        let mut stage = None;
+        for line in raw.lines() {
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
+            let v = v.trim();
+            match k.trim() {
+                "version" if !v.is_empty() => version = Some(v.to_owned()),
+                "level" => level = v.parse::<u8>().ok().map(|l| l.min(MAX_SAFE_LEVEL)),
+                "stage" if !v.is_empty() => stage = Some(v.to_owned()),
+                _ => {}
+            }
+        }
+        Some(Self {
+            version: version?,
+            level: level?,
+            stage: stage.unwrap_or_else(|| "startup".to_owned()),
+        })
+    }
+}
+
+/// Safe-mode level remembered for a specific GPU + driver version after a crash recovery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SavedSafeMode {
+    pub driver: DriverId,
+    pub level: u8,
+}
+
+fn parse_u32_auto(s: &str) -> Option<u32> {
+    let s = s.trim();
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        u32::from_str_radix(hex, 16).ok()
+    } else {
+        s.parse::<u32>().ok()
+    }
+}
+
+impl SavedSafeMode {
+    pub fn format(&self) -> String {
+        format!(
+            "vendor=0x{:x}\ndevice=0x{:x}\ndriver=0x{:x}\nlevel={}\n",
+            self.driver.vendor_id,
+            self.driver.device_id,
+            self.driver.driver_version,
+            self.level.min(MAX_SAFE_LEVEL),
+        )
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        let mut vendor_id = None;
+        let mut device_id = None;
+        let mut driver_version = None;
+        let mut level = None;
+        for line in raw.lines() {
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
+            match k.trim() {
+                "vendor" => vendor_id = parse_u32_auto(v),
+                "device" => device_id = parse_u32_auto(v),
+                "driver" => driver_version = parse_u32_auto(v),
+                "level" => level = v.trim().parse::<u8>().ok().map(|l| l.min(MAX_SAFE_LEVEL)),
+                _ => {}
+            }
+        }
+        let level = level.filter(|&l| l > 0)?;
+        Some(Self {
+            driver: DriverId {
+                vendor_id: vendor_id?,
+                device_id: device_id?,
+                driver_version: driver_version?,
+            },
+            level,
+        })
+    }
+}
+
+/// Why a Vulkan safe-mode level was chosen for the current launch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SafeReason {
+    None,
+    EnvOverride,
+    PreviousStartupCrash,
+    SavedForDriver,
+}
+
+/// Computes the escalated safe-mode level when a prior launch left a startup sentinel behind.
+pub fn startup_crash_escalation(
+    sentinel: Option<&StartupSentinel>,
+    current_version: &str,
+) -> Option<u8> {
+    let s = sentinel?;
+    if s.version == current_version.trim() {
+        Some(s.level.saturating_add(1).min(MAX_SAFE_LEVEL))
+    } else {
+        None
+    }
+}
+
+/// Resolves the effective safe-mode level and reason for `driver`.
+pub fn resolve_safe_level(
+    env_override: Option<u8>,
+    crash_escalation: Option<u8>,
+    saved: Option<&SavedSafeMode>,
+    driver: DriverId,
+) -> (u8, SafeReason) {
+    if let Some(lvl) = env_override {
+        let lvl = lvl.min(MAX_SAFE_LEVEL);
+        let reason = if lvl > 0 {
+            SafeReason::EnvOverride
+        } else {
+            SafeReason::None
+        };
+        return (lvl, reason);
+    }
+    if let Some(lvl) = crash_escalation {
+        let lvl = lvl.min(MAX_SAFE_LEVEL);
+        let reason = if lvl > 0 {
+            SafeReason::PreviousStartupCrash
+        } else {
+            SafeReason::None
+        };
+        return (lvl, reason);
+    }
+    if let Some(saved) = saved
+        && saved.driver == driver
+    {
+        let lvl = saved.level.min(MAX_SAFE_LEVEL);
+        if lvl > 0 {
+            return (lvl, SafeReason::SavedForDriver);
+        }
+    }
+    (0, SafeReason::None)
+}
+
+/// Parses `RPV_SAFE_MODE` (`0`, `1`, `2`, clamped to `MAX_SAFE_LEVEL`).
+pub fn parse_safe_mode_env() -> Option<u8> {
+    std::env::var("RPV_SAFE_MODE")
+        .ok()
+        .and_then(|v| v.trim().parse::<u8>().ok())
+        .map(|v| v.min(MAX_SAFE_LEVEL))
+}
+
+/// Copies `dir/log.txt` to `dir/last-crash.txt` if it contains a fatal native crash line.
+pub fn preserve_crash_log(dir: &Path) {
+    const MAX_LOG_BYTES: u64 = 512 * 1024;
+    let src = dir.join("log.txt");
+    let Ok(meta) = fs::metadata(&src) else {
+        return;
+    };
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_LOG_BYTES {
+        return;
+    }
+    let Ok(bytes) = fs::read(&src) else {
+        return;
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    if text.contains("rpv: FATAL native crash") {
+        let _ = fs::write(dir.join("last-crash.txt"), &bytes);
+    }
+}
+
+#[cfg(windows)]
+pub fn state_dir() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .filter(|v| !v.is_empty())
+                .map(|p| PathBuf::from(p).join(r"AppData\Local"))
+        })
+        .map(|d| d.join("rpv"))
+}
+
+#[cfg(not(windows))]
+pub fn state_dir() -> Option<PathBuf> {
+    None
+}
+
+pub fn read_startup_sentinel() -> Option<StartupSentinel> {
+    if !sentinel_tracking_enabled() {
+        return None;
+    }
+    let path = state_dir()?.join("startup-in-progress.txt");
+    let raw = fs::read_to_string(path).ok()?;
+    StartupSentinel::parse(&raw)
+}
+
+pub fn write_startup_sentinel(version: &str, level: u8) {
+    if !sentinel_tracking_enabled() {
+        return;
+    }
+    let Some(dir) = state_dir() else {
+        return;
+    };
+    let _ = fs::create_dir_all(&dir);
+    let sentinel = StartupSentinel {
+        version: version.to_owned(),
+        level: level.min(MAX_SAFE_LEVEL),
+        stage: stage_name(stage()).to_owned(),
+    };
+    let _ = fs::write(dir.join("startup-in-progress.txt"), sentinel.format());
+}
+
+pub fn clear_startup_sentinel() {
+    if !sentinel_tracking_enabled() {
+        return;
+    }
+    if let Some(dir) = state_dir() {
+        let _ = fs::remove_file(dir.join("startup-in-progress.txt"));
+    }
+}
+
+pub fn read_saved_safe_mode() -> Option<SavedSafeMode> {
+    if !sentinel_tracking_enabled() {
+        return None;
+    }
+    let path = state_dir()?.join("safe-mode.txt");
+    let raw = fs::read_to_string(path).ok()?;
+    SavedSafeMode::parse(&raw)
+}
+
+pub fn write_saved_safe_mode(driver: DriverId, level: u8) {
+    if !sentinel_tracking_enabled() {
+        return;
+    }
+    let Some(dir) = state_dir() else {
+        return;
+    };
+    let _ = fs::create_dir_all(&dir);
+    let saved = SavedSafeMode {
+        driver,
+        level: level.min(MAX_SAFE_LEVEL),
+    };
+    let _ = fs::write(dir.join("safe-mode.txt"), saved.format());
+}
+
+pub fn clear_saved_safe_mode() {
+    if !sentinel_tracking_enabled() {
+        return;
+    }
+    if let Some(dir) = state_dir() {
+        let _ = fs::remove_file(dir.join("safe-mode.txt"));
+    }
+}
 
 /// Startup and first-frame milestones recorded before entering Vulkan / UI operations.
 #[repr(u8)]
@@ -407,5 +702,115 @@ mod tests {
             std::str::from_utf8(&tiny[..m]).unwrap(),
             "rpv: FATAL native crash "
         );
+    }
+
+    #[test]
+    fn startup_sentinel_roundtrip_and_version_mismatch() {
+        let sentinel = StartupSentinel {
+            version: "2026.12.11".into(),
+            level: 1,
+            stage: "first_frame_quality_compile".into(),
+        };
+        let parsed = StartupSentinel::parse(&sentinel.format()).unwrap();
+        assert_eq!(parsed, sentinel);
+        assert_eq!(
+            startup_crash_escalation(Some(&parsed), "2026.12.11"),
+            Some(2)
+        );
+        assert_eq!(startup_crash_escalation(Some(&parsed), "2026.12.12"), None);
+        assert_eq!(startup_crash_escalation(None, "2026.12.11"), None);
+
+        let maxed = StartupSentinel {
+            version: "2026.12.11".into(),
+            level: 2,
+            stage: "present_black".into(),
+        };
+        assert_eq!(
+            startup_crash_escalation(Some(&maxed), "2026.12.11"),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn saved_safe_mode_roundtrip_and_driver_reset() {
+        let driver = DriverId {
+            vendor_id: 0x10de,
+            device_id: 0x2c05,
+            driver_version: 0x9a4a_8000,
+        };
+        let saved = SavedSafeMode { driver, level: 1 };
+        let parsed = SavedSafeMode::parse(&saved.format()).unwrap();
+        assert_eq!(parsed, saved);
+
+        let newer_driver = DriverId {
+            driver_version: 0x9b00_0000,
+            ..driver
+        };
+        assert_eq!(
+            resolve_safe_level(None, None, Some(&parsed), driver),
+            (1, SafeReason::SavedForDriver)
+        );
+        assert_eq!(
+            resolve_safe_level(None, None, Some(&parsed), newer_driver),
+            (0, SafeReason::None)
+        );
+        assert!(
+            SavedSafeMode::parse("vendor=0x10de\ndevice=0x2c05\ndriver=0x1\nlevel=0\n").is_none()
+        );
+    }
+
+    #[test]
+    fn resolve_safe_level_precedence() {
+        let driver = DriverId {
+            vendor_id: 0x10de,
+            device_id: 0x2c05,
+            driver_version: 0x9a4a_8000,
+        };
+        let saved = SavedSafeMode { driver, level: 1 };
+        assert_eq!(
+            resolve_safe_level(Some(0), Some(2), Some(&saved), driver),
+            (0, SafeReason::None)
+        );
+        assert_eq!(
+            resolve_safe_level(Some(1), Some(2), Some(&saved), driver),
+            (1, SafeReason::EnvOverride)
+        );
+        assert_eq!(
+            resolve_safe_level(Some(9), Some(1), Some(&saved), driver),
+            (2, SafeReason::EnvOverride)
+        );
+        assert_eq!(
+            resolve_safe_level(None, Some(2), Some(&saved), driver),
+            (2, SafeReason::PreviousStartupCrash)
+        );
+        assert_eq!(
+            resolve_safe_level(None, None, Some(&saved), driver),
+            (1, SafeReason::SavedForDriver)
+        );
+        assert_eq!(
+            resolve_safe_level(None, None, None, driver),
+            (0, SafeReason::None)
+        );
+    }
+
+    #[test]
+    fn preserve_crash_log_copies_only_fatal_logs() {
+        let base = std::env::temp_dir().join(format!("rpv-crash-log-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        fs::write(base.join("log.txt"), "rpv: startup ok\n").unwrap();
+        preserve_crash_log(&base);
+        assert!(!base.join("last-crash.txt").exists());
+
+        let fatal = "rpv: gpu: RTX 5060 Ti\nrpv: FATAL native crash code=0xc0000005\n";
+        fs::write(base.join("log.txt"), fatal).unwrap();
+        preserve_crash_log(&base);
+        assert_eq!(
+            fs::read_to_string(base.join("last-crash.txt")).unwrap(),
+            fatal
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

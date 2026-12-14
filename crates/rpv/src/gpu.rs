@@ -209,6 +209,9 @@ pub struct Gpu {
     /// that much earlier.
     aim_bias_ns: i64,
     pub mode: &'static str,
+    safe_mode: u8,
+    driver_id: rpv::crash_win32::DriverId,
+    safe_from_env: bool,
 }
 
 impl Gpu {
@@ -226,6 +229,7 @@ impl Gpu {
         neural: rpv::neural::NeuralKey,
         grain: bool,
         chroma_guided: bool,
+        crash_escalation: Option<u8>,
     ) -> Res<Gpu> {
         let entry = unsafe { ash::Entry::load()? };
         let display = window.display_handle()?.as_raw();
@@ -315,9 +319,42 @@ impl Gpu {
                 "a placa não tem dynamic rendering e synchronization2 do Vulkan 1.3".into(),
             );
         }
+
+        let mut controls = vk::PhysicalDeviceFloatControlsProperties::default();
+        let mut driver = vk::PhysicalDeviceDriverProperties::default();
+        let mut properties = vk::PhysicalDeviceProperties2::default()
+            .push(&mut controls)
+            .push(&mut driver);
+        unsafe {
+            instance.get_physical_device_properties2(pdev, &mut properties);
+        }
+        let device_props = properties.properties;
+        let driver_id = rpv::crash_win32::DriverId {
+            vendor_id: device_props.vendor_id,
+            device_id: device_props.device_id,
+            driver_version: device_props.driver_version,
+        };
+        let env_safe = rpv::crash_win32::parse_safe_mode_env();
+        let saved_safe = rpv::crash_win32::read_saved_safe_mode();
+        let (safe_mode, safe_reason) = rpv::crash_win32::resolve_safe_level(
+            env_safe,
+            crash_escalation,
+            saved_safe.as_ref(),
+            driver_id,
+        );
+        let safe_from_env = env_safe.is_some();
+        if safe_mode > 0 {
+            if !rpv::crash_win32::is_running() {
+                rpv::crash_win32::write_startup_sentinel(env!("CARGO_PKG_VERSION"), safe_mode);
+            }
+            eprintln!(
+                "rpv: safe-vulkan active: level={safe_mode} reason={safe_reason:?} (set RPV_SAFE_MODE=0 to force normal)"
+            );
+        }
+
         let decodes = rpv_vkvideo::probe(&entry, &instance, pdev)
-            // Test hook: a card without Vulkan Video (an old integrated Intel's case).
-            .filter(|_| std::env::var_os("RPV_TEST_NO_VULKAN_VIDEO").is_none());
+            // Test hook: a card without Vulkan Video (an old integrated Intel's case), or safe mode.
+            .filter(|_| safe_mode == 0 && std::env::var_os("RPV_TEST_NO_VULKAN_VIDEO").is_none());
         let video_decode = decodes.is_some();
         // Without Vulkan Video the context still carries the image graph and the motion engine.
         let mut video_requirements = decodes
@@ -331,9 +368,15 @@ impl Gpu {
             r.extensions.retain(|e| *e != ash::nv::optical_flow::NAME);
         }
         let no_present_timing = std::env::var_os("RPV_NO_PRESENT_TIMING").is_some();
-        let has_id2 = q_id2.present_id2 != 0;
+        let allow_present_timing = if cfg!(windows) {
+            std::env::var_os("RPV_PRESENT_TIMING").is_some() && !no_present_timing
+        } else {
+            !no_present_timing
+        };
+        let has_id2 = safe_mode == 0 && q_id2.present_id2 != 0;
         let has_wait2 = has_id2 && q_wait2.present_wait2 != 0;
-        let has_timing = !no_present_timing
+        let has_timing = safe_mode == 0
+            && allow_present_timing
             && has_id2
             && q_timing.present_timing != 0
             && has(khr::calibrated_timestamps::NAME);
@@ -342,15 +385,6 @@ impl Gpu {
             eprintln!("rpv: VK_EXT_present_timing disabled via RPV_NO_PRESENT_TIMING");
         }
 
-        let mut controls = vk::PhysicalDeviceFloatControlsProperties::default();
-        let mut driver = vk::PhysicalDeviceDriverProperties::default();
-        let mut properties = vk::PhysicalDeviceProperties2::default()
-            .push(&mut controls)
-            .push(&mut driver);
-        unsafe {
-            instance.get_physical_device_properties2(pdev, &mut properties);
-        }
-        let device_props = properties.properties;
         // The card in a tester's log: which one, which driver, and whether interpolation can run.
         eprintln!(
             "rpv: gpu: {} driver={} {} (0x{:x}) video_decode={} optical_flow={}",
@@ -384,7 +418,13 @@ impl Gpu {
         if no_fma {
             eprintln!("rpv: VK_KHR_shader_fma disabled via RPV_NO_FMA");
         }
-        let quality_fma = !no_fma
+        let allow_fma = if cfg!(windows) {
+            std::env::var_os("RPV_ALLOW_FMA").is_some() && !no_fma
+        } else {
+            !no_fma
+        };
+        let quality_fma = safe_mode == 0
+            && allow_fma
             && has(khr::shader_fma::NAME)
             && q_fma.shader_fma_float32 != 0
             && controls.shader_rounding_mode_rte_float32 != 0;
@@ -393,7 +433,7 @@ impl Gpu {
             && api_version >= vk::API_VERSION_1_3
             && q12.shader_int8 != 0
             && q13.shader_integer_dot_product != 0;
-        let quality_coop_support = if quality_int8 {
+        let quality_coop_support = if safe_mode == 0 && quality_int8 {
             unsafe { rpv_nn::probe_coop_matrix_int8(&entry, &instance, pdev) }
         } else {
             rpv_nn::CoopMatrixSupport::default()
@@ -530,12 +570,35 @@ impl Gpu {
             }
         }
         let device = unsafe { instance.create_device(pdev, &dinfo, None)? };
-        let pipeline_cache_path = rpv::pipeline_cache::cache_path();
+        let pipeline_cache_path = if safe_mode >= 1 {
+            None
+        } else {
+            rpv::pipeline_cache::cache_path()
+        };
         if rpv::pipeline_cache::disabled_by_env() {
             eprintln!("rpv: VkPipelineCache disabled via RPV_NO_PIPELINE_CACHE");
         }
         let (raw_cache, pipeline_cache_key, cache_seeded) =
-            rpv::pipeline_cache::create(&device, &device_props, pipeline_cache_path.as_deref());
+            rpv::pipeline_cache::create_with_disabled(
+                &device,
+                &device_props,
+                pipeline_cache_path.as_deref(),
+                safe_mode >= 1,
+            );
+        eprintln!(
+            "rpv: vk features: fma={} present_timing={} wait2={} coop={} unified={} cache={} safe={}",
+            u8::from(quality_fma),
+            u8::from(has_timing),
+            u8::from(has_wait2),
+            u8::from(quality_coop),
+            u8::from(
+                video_requirements
+                    .as_ref()
+                    .is_some_and(|r| r.unified_layouts)
+            ),
+            u8::from(raw_cache != vk::PipelineCache::null()),
+            safe_mode,
+        );
         let pipeline_cache = std::sync::Arc::new(std::sync::RwLock::new(raw_cache));
         let pipeline_cache_seeded =
             std::sync::Arc::new(std::sync::atomic::AtomicBool::new(cache_seeded));
@@ -595,7 +658,7 @@ impl Gpu {
             }
         }
 
-        let quality_requested = quality_enabled;
+        let quality_requested = quality_enabled && safe_mode < 2;
         let float_ok = unsafe {
             instance.get_physical_device_format_properties(pdev, vk::Format::R32G32B32A32_SFLOAT)
         }
@@ -617,7 +680,8 @@ impl Gpu {
                 | vk::FormatFeatureFlags::TRANSFER_SRC
                 | vk::FormatFeatureFlags::TRANSFER_DST,
         );
-        let quality_float16 = fp16_ok && std::env::var_os("RPV_LINEAR_FP32").is_none();
+        let quality_float16 =
+            safe_mode == 0 && fp16_ok && std::env::var_os("RPV_LINEAR_FP32").is_none();
         let quality_off =
             rpv::stats::quality_off(quality_requested, decode_context.is_some(), float_ok);
         let quality_enabled = quality_off.is_none();
@@ -757,6 +821,9 @@ impl Gpu {
             aims: Default::default(),
             aim_bias_ns: 0,
             mode: "",
+            safe_mode,
+            driver_id,
+            safe_from_env,
         };
         gpu.recreate(size.width, size.height)?;
         gpu.osd = Some(gpu.create_osd()?);
@@ -766,6 +833,18 @@ impl Gpu {
         Ok(gpu)
     }
 
+    pub fn safe_mode(&self) -> u8 {
+        self.safe_mode
+    }
+
+    pub fn driver_id(&self) -> rpv::crash_win32::DriverId {
+        self.driver_id
+    }
+
+    pub fn safe_from_env(&self) -> bool {
+        self.safe_from_env
+    }
+
     /// The image graph draws the video (the path in-between pictures are built for).
     pub fn image_quality_enabled(&self) -> bool {
         self.quality_enabled
@@ -773,7 +852,7 @@ impl Gpu {
 
     /// Whether this device can toggle the float image graph on in-place without recreating Vulkan.
     pub fn quality_supported(&self) -> bool {
-        self.decode_context.is_some() && self.quality_float_ok
+        self.safe_mode < 2 && self.decode_context.is_some() && self.quality_float_ok
     }
 
     pub(super) fn with_pipeline_cache<T>(&self, f: impl FnOnce(vk::PipelineCache) -> T) -> T {
