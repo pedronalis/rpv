@@ -1074,6 +1074,15 @@ impl Decoder {
         Ok(())
     }
 
+    /// While seeking, the first picture after a `flush` (or an error) is
+    /// output as soon as it is reconstructed instead of when the reorder
+    /// releases it; pictures that would precede it in display order (an
+    /// IDR's leading pictures, before any seek target) are dropped. The
+    /// order of every other frame is unchanged.
+    pub fn set_seeking(&mut self, seeking: bool) {
+        self.parser.set_early_first(seeking);
+    }
+
     /// Reports `result` after the errors a replay found earlier, keeping
     /// one error per call in the order of one thread.
     fn surface(&mut self, result: Result<()>) -> Result<()> {
@@ -2308,6 +2317,70 @@ mod tests {
         assert!(dec.frames.is_empty() && dec.batches.is_empty() && dec.running.is_empty());
         assert_eq!(before, one[..before.len()]);
         assert_eq!(decode_all(&mut dec, &restart), one_after);
+    }
+
+    /// While seeking, the keyframe a flush resumes at comes out as soon as
+    /// it is reconstructed, not after the reorder; every frame, and its
+    /// order, is that of one thread and of a decoder that is not seeking.
+    #[test]
+    fn a_seek_outputs_its_keyframe_without_waiting_for_the_reorder() {
+        let (info, packets) = fixture("yuv444p10le-cabac-odd.h264");
+        let key = (1..packets.len()).find(|&i| packets[i].keyframe).unwrap();
+        let run = |threads: usize, seeking: bool| {
+            let mut dec = Decoder::new(&info).unwrap();
+            dec.set_threads(threads).unwrap();
+            for packet in &packets[..key] {
+                dec.send(packet).unwrap();
+                drain_pts(&mut dec);
+            }
+            dec.flush();
+            dec.set_seeking(seeking);
+            let (mut frames, mut first) = (Vec::new(), None);
+            for (sends, packet) in packets[key..].iter().enumerate() {
+                dec.send(packet).unwrap();
+                dec.wait_workers();
+                frames.extend(drain_pts(&mut dec));
+                first = first.or((!frames.is_empty()).then_some(sends + 1));
+            }
+            dec.finish().unwrap();
+            frames.extend(drain_pts(&mut dec));
+            (first.unwrap(), frames)
+        };
+        let (sends, frames) = run(8, true);
+        assert!(sends <= 2, "keyframe out after {sends} sends");
+        assert_eq!(frames[0], packets[key].pts.unwrap());
+        assert_eq!(run(1, true), (sends, frames.clone()));
+        let (reordered, plain) = run(8, false);
+        assert!(reordered > 2, "the fixture reorders: {reordered}");
+        assert_eq!(plain, frames);
+    }
+
+    /// A picture damaged right after the keyframe a seek resumes at is still
+    /// reported, as with one thread, though the keyframe already came out.
+    #[test]
+    fn a_seek_still_reports_damage_right_after_its_keyframe() {
+        let (info, packets) = fixture("yuv444p10le-cabac-odd.h264");
+        let key = (1..packets.len()).find(|&i| packets[i].keyframe).unwrap();
+        let mut inputs = packets[key..].to_vec();
+        inputs[1] = truncated(&packets, &inputs[1]);
+        let run = |threads: usize| {
+            let mut dec = Decoder::new(&info).unwrap();
+            dec.set_threads(threads).unwrap();
+            dec.flush();
+            dec.set_seeking(true);
+            let (mut frames, mut errors) = (Vec::new(), 0);
+            for packet in &inputs {
+                errors += usize::from(dec.send(packet).is_err());
+                frames.extend(drain_pts(&mut dec));
+            }
+            errors += usize::from(dec.finish().is_err());
+            frames.extend(drain_pts(&mut dec));
+            (frames, errors)
+        };
+        let single = run(1);
+        assert!(single.1 > 0);
+        assert_eq!(single.0[0], packets[key].pts.unwrap());
+        assert_eq!(run(8), single);
     }
 
     /// What the reconstruction budget compares against in the threaded mode.

@@ -49,6 +49,7 @@ impl Native for rpv_h264sw::Decoder {
         };
         // Both counts are in range, the only failure `set_threads` has.
         let _ = self.set_threads(threads);
+        rpv_h264sw::Decoder::set_seeking(self, seeking);
     }
 }
 impl Native for rpv_vc1::Decoder {

@@ -12,7 +12,7 @@ Objetivo: levar a seta em vídeo decodificado pelo processador de ~0,24 s (4:4:4
 
 ## Etapas
 
-- [ ] 1. Frente 1: reserva do pulo vira parâmetro. Prova: teste novo (pulo no quadro-chave termina com ≤ 2 quadros além do destino) falha antes e passa depois; `cargo test -p rpv` pelo guard. Custo: ~10 min de CPU.
+- [x] 1. Frente 1: reserva do pulo vira parâmetro. Prova: teste novo (pulo no quadro-chave termina com ≤ 2 quadros além do destino) falha antes e passa depois; `cargo test -p rpv` pelo guard. Custo: ~10 min de CPU.
 - [ ] 2. Frente 2: primeira imagem do pulo sai sem esperar a fila (H.264 por processador). Prova: com 8 threads, primeiro quadro em ≤ 2 envios depois de `flush`; sequência idêntica à de 1 thread; pacote danificado logo depois do quadro-chave ainda vira erro; `cargo test -p rpv-h264sw -p rpv`. Custo: ~15 min de CPU. 🔍 /code-review high.
 - [ ] 3. Prova real 1+2 no Hyprland isolado: 4:4:4, Log Horizon S01E06 (processador), Ajin (placa); máquina inteira e 6 núcleos. Aceite: mediana `destino=` ≤ 30% da régua, direções certas, Ajin exato, sem aumento de quadros atrasados nos 2 s depois das setas, captura limpa. Custo: ~30 min, tela livre não exigida.
 - [ ] 4. Instalação 1 (cópia de volta `target/installed-before-setas-1/`), `warm-shader-cache.sh`, `handoff.md`.

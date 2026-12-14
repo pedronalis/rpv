@@ -82,6 +82,14 @@ pub struct Parser {
     seen_reorder: usize,
     /// The x264 build the latest user-data SEI named, kept across resets.
     x264_build: Option<u32>,
+    /// Seeking: the first complete picture after a reset is output as soon as it is decoded,
+    /// not when the reorder releases it.
+    early_first: bool,
+    /// The reset's first complete picture is still to come.
+    awaiting_first: bool,
+    /// Display order of that picture once output early: until the order restarts, pictures
+    /// that would precede it (an IDR's leading pictures) are dropped instead of output late.
+    first_order: Option<i32>,
 }
 impl Parser {
     pub fn new(info: &StreamInfo) -> Result<Self> {
@@ -106,6 +114,9 @@ impl Parser {
             best_effort: Default::default(),
             seen_reorder: 0,
             x264_build: None,
+            early_first: false,
+            awaiting_first: false,
+            first_order: None,
         };
         let data = &info.extradata;
         if data.first() == Some(&1) {
@@ -165,6 +176,10 @@ impl Parser {
                 .pending
                 .as_ref()
                 .is_some_and(|p| p.slice.idr || p.all_intra && p.recovery.is_some())
+    }
+    /// While on, the first picture after a reset is output when it is decoded (see `early_first`).
+    pub fn set_early_first(&mut self, on: bool) {
+        self.early_first = on;
     }
     /// Pictures held for output reordering, as observed or signalled
     /// (FFmpeg's has_b_frames); kept across resets like FFmpeg keeps it
@@ -382,6 +397,7 @@ impl Parser {
             }
             self.poc = Poc::default();
             self.last_ref = None;
+            self.first_order = None;
         }
         if self.active != Some((sps.id, p.pps.id, self.generation)) {
             self.active = Some((sps.id, p.pps.id, self.generation));
@@ -472,6 +488,7 @@ impl Parser {
         }));
         if s.mmco.iter().any(|m| m.0 == 5) {
             self.output_all(out);
+            self.first_order = None;
         }
         let long = self.mark(&s, sps, out);
         if let Some(i) = self.dpb.iter().position(|e| e.slot == slot) {
@@ -522,6 +539,23 @@ impl Parser {
                 .filter(|e| e.slot != slot && e.pending && order(e) > current)
                 .count();
             self.seen_reorder = self.seen_reorder.max(ahead);
+        }
+        if let Some(i) = self
+            .dpb
+            .iter()
+            .position(|e| e.slot == slot && e.pending && e.fields == [true; 2])
+        {
+            let current = order(&self.dpb[i]);
+            if self.awaiting_first {
+                self.awaiting_first = false;
+                if self.early_first {
+                    self.first_order = Some(current);
+                    self.output_at(i, out);
+                }
+            } else if self.first_order.is_some_and(|first| current < first) {
+                self.dpb[i].pending = false;
+                self.best_effort.output();
+            }
         }
         let hint = if let Some(v) = &sps.vui {
             v.restriction.then_some(v.reorder as usize)
@@ -695,21 +729,24 @@ impl Parser {
             .min_by_key(|(_, e)| e.poc[0].min(e.poc[1]))
             .map(|(i, _)| i)
         {
-            let e = &mut self.dpb[i];
-            e.pending = false;
-            out.push(Event::Output {
-                slot: e.slot,
-                pts: if e.timed {
-                    e.pts
-                } else {
-                    self.best_effort.stamp(0)
-                },
-            });
-            self.best_effort.output();
+            self.output_at(i, out);
             true
         } else {
             false
         }
+    }
+    fn output_at(&mut self, i: usize, out: &mut Vec<Event>) {
+        let e = &mut self.dpb[i];
+        e.pending = false;
+        out.push(Event::Output {
+            slot: e.slot,
+            pts: if e.timed {
+                e.pts
+            } else {
+                self.best_effort.stamp(0)
+            },
+        });
+        self.best_effort.output();
     }
     fn output_all(&mut self, out: &mut Vec<Event>) {
         while self.bump(out) {}
@@ -766,6 +803,8 @@ impl Parser {
         self.last_ref = None;
         self.active = None;
         self.best_effort.reset();
+        self.awaiting_first = true;
+        self.first_order = None;
     }
 }
 fn new_picture(a: &Slice, b: &Slice) -> bool {
