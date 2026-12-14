@@ -1,6 +1,9 @@
 //! Compiles `src/shaders/*.wgsl` and the generated int8 convolution variants to SPIR-V with naga, normalised
 //! as in `rpv-image-vk`. A shader that fails naga's validation fails the build.
 #[allow(dead_code)]
+#[path = "src/camflow_wgsl.rs"]
+mod camflow_wgsl;
+#[allow(dead_code)]
 #[path = "src/rife_wgsl.rs"]
 mod rife_wgsl;
 #[allow(dead_code)]
@@ -230,6 +233,27 @@ fn main() {
         let (spv, hash) = compile(&source, &label, (1, 0));
         push_hash(&mut rife_acc, &label, &hash);
         std::fs::write(out.join(&label), spv).unwrap();
+    }
+    println!("cargo:rerun-if-changed=src/camflow_wgsl.rs");
+    for (name, source) in camflow_wgsl::passes() {
+        let label = format!("nn-camflow-{name}.spv.z");
+        let (spv, hash) = compile(&source, &label, (1, 0));
+        push_hash(&mut rife_acc, &label, &hash);
+        std::fs::write(out.join(&label), spv).unwrap();
+    }
+    for file in [
+        "camflow-v1.json",
+        "cam_head.rpvnn",
+        "cam_block0.rpvnn",
+        "cam_block1.rpvnn",
+        "cam_block2.rpvnn",
+        "cam_block3.rpvnn",
+    ] {
+        let src = format!("../../lab/nn/camflow/bundle/{file}");
+        println!("cargo:rerun-if-changed={src}");
+        let raw = std::fs::read(&src).unwrap_or_else(|e| panic!("{src}: {e}"));
+        let comp = miniz_oxide::deflate::compress_to_vec(&raw, 6);
+        std::fs::write(out.join(format!("{file}.z")), comp).unwrap();
     }
     println!("cargo:rerun-if-changed=src/coop_spv.rs");
     let coop_hash = sha256::sha256(&std::fs::read("src/coop_spv.rs").unwrap());

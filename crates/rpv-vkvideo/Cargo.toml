@@ -10,6 +10,8 @@ tools = ["dep:rpv-bridge", "dep:rpv-ts"]
 
 [dependencies]
 rpv-image = { path = "../rpv-image" }
+rpv-image-vk = { path = "../rpv-image-vk" }
+rpv-nn = { path = "../rpv-nn" }
 ash.workspace = true
 rpv-core = { path = "../rpv-core" }
 rpv-h264 = { path = "../rpv-h264" }

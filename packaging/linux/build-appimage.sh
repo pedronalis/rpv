@@ -141,17 +141,20 @@ for raw_line in manifest_path.read_text(encoding="utf-8").splitlines():
         raise SystemExit(f"malformed models.sha256 line: {raw_line}")
     expected[parts[1]] = parts[0].lower()
 
-rife_path = src_dir / "rife426.json"
-if "rife426.json" not in expected or not rife_path.is_file():
-    raise SystemExit("missing rife426.json in zip models")
-if sha256_file(rife_path) != expected["rife426.json"]:
-    raise SystemExit("SHA-256 mismatch for rife426.json")
-rife_data = json.loads(rife_path.read_text(encoding="utf-8"))
-for entry in [rife_data["head"], *rife_data["blocks"]]:
-    name = entry["file"]
-    if "/" in name or "\\" in name or ".." in name:
-        raise SystemExit(f"unsafe rife426.json file name: {name}")
-    expected[name] = entry["sha256"].lower()
+for man_name in ("rife426.json", "camflow-v1.json"):
+    if man_name not in expected:
+        raise SystemExit(f"models.sha256 missing {man_name}")
+    man_path = src_dir / man_name
+    if not man_path.is_file():
+        raise SystemExit(f"missing {man_name} in zip models")
+    if sha256_file(man_path) != expected[man_name]:
+        raise SystemExit(f"SHA-256 mismatch for {man_name}")
+    man_data = json.loads(man_path.read_text(encoding="utf-8"))
+    for entry in [man_data["head"], *man_data["blocks"]]:
+        name = entry["file"]
+        if "/" in name or "\\" in name or ".." in name:
+            raise SystemExit(f"unsafe {man_name} file name: {name}")
+        expected[name] = entry["sha256"].lower()
 
 for name, want_sha in sorted(expected.items()):
     src = src_dir / name

@@ -38,6 +38,8 @@ var<immediate> pc: Params;
 @group(0) @binding(20) var target_rgb: texture_storage_2d<rgba32float, write>;
 @group(0) @binding(22) var target_flow0: texture_storage_2d<rg16sint, write>;
 @group(0) @binding(23) var target_flow1: texture_storage_2d<rg16sint, write>;
+@group(0) @binding(24) var cam_flow_tex: texture_2d<f32>;
+@group(0) @binding(25) var cam_meta_tex: texture_2d<f32>;
 const HOLD_UNIT: f32 = 64.0;
 
 const THRESHOLD: f32 = 1.5; // forward-backward agreement, flow pixels
@@ -571,6 +573,121 @@ fn fetch(frame: u32, plane: u32, c: vec2<i32>) -> vec2<f32> {
  return textureLoad(b_uv, c, 0).xy;
 }
 
+// Contrast-adaptive Lanczos-4 plane sampler: +/-0.03 grain headroom in flat regions, strict clamp on sharp edges.
+fn sample_ar(frame: u32, plane: u32, q: vec2<f32>) -> vec2<f32> {
+ var u = q - 0.5;
+ if (plane == 1u) { u = q * 0.5 - vec2<f32>(0.25, 0.5); }
+ let base = floor(u);
+ let frac = u - base;
+ var size: vec2<i32>;
+ if (plane == 0u) { size = vec2<i32>(i32(pc.w), i32(pc.h)); } else { size = vec2<i32>(i32((pc.w + 1u) / 2u), i32((pc.h + 1u) / 2u)); }
+ if (all(abs(frac) < vec2<f32>(1e-4))) {
+  let c = clamp(vec2<i32>(base), vec2<i32>(0), size - 1);
+  return fetch(frame, plane, c);
+ }
+ let wx = lanczos_weights(frac.x);
+ let wy = lanczos_weights(frac.y);
+ let b = vec2<i32>(base);
+ var acc = vec2<f32>(0.0);
+ var n0 = vec2<f32>(0.0); var n1 = vec2<f32>(0.0);
+ var n2 = vec2<f32>(0.0); var n3 = vec2<f32>(0.0);
+ for (var j = 0; j < 8; j++) {
+  let y = clamp(b.y + j - 3, 0, size.y - 1);
+  let f0 = fetch(frame, plane, vec2<i32>(clamp(b.x - 3, 0, size.x - 1), y));
+  let f1 = fetch(frame, plane, vec2<i32>(clamp(b.x - 2, 0, size.x - 1), y));
+  let f2 = fetch(frame, plane, vec2<i32>(clamp(b.x - 1, 0, size.x - 1), y));
+  let f3 = fetch(frame, plane, vec2<i32>(clamp(b.x, 0, size.x - 1), y));
+  let f4 = fetch(frame, plane, vec2<i32>(clamp(b.x + 1, 0, size.x - 1), y));
+  let f5 = fetch(frame, plane, vec2<i32>(clamp(b.x + 2, 0, size.x - 1), y));
+  let f6 = fetch(frame, plane, vec2<i32>(clamp(b.x + 3, 0, size.x - 1), y));
+  let f7 = fetch(frame, plane, vec2<i32>(clamp(b.x + 4, 0, size.x - 1), y));
+  if (j == 3) { n0 = f3; n1 = f4; }
+  if (j == 4) { n2 = f3; n3 = f4; }
+  let row = wx[0][0] * f0 + wx[0][1] * f1 + wx[0][2] * f2 + wx[0][3] * f3
+          + wx[1][0] * f4 + wx[1][1] * f5 + wx[1][2] * f6 + wx[1][3] * f7;
+  let wj = select(wy[0][j], wy[1][j - 4], j >= 4);
+  acc += wj * row;
+ }
+ let lo = min(min(n0, n1), min(n2, n3));
+ let hi = max(max(n0, n1), max(n2, n3));
+ let span = select(max(hi.x - lo.x, hi.y - lo.y), hi.x - lo.x, plane == 0u);
+ let pad = 0.03 * (1.0 - clamp((span - 0.08) / 0.12, 0.0, 1.0));
+ return clamp(acc, max(lo - pad, vec2<f32>(0.0)), min(hi + pad, vec2<f32>(1.0)));
+}
+
+struct CamSample {
+ d0: vec2<f32>,
+ d1: vec2<f32>,
+ m_pm: f32,
+ r_pm: f32,
+ fixed_stroke: f32,
+}
+
+fn camflow_uv_flow(q_src: vec2<f32>) -> vec2<f32> {
+ let inv_s = select(1.0, 0.5, (pc.flags & 32u) != 0u);
+ return (q_src * inv_s * 0.5) / vec2<f32>(textureDimensions(cam_flow_tex));
+}
+
+fn camflow_uv_meta(q_src: vec2<f32>) -> vec2<f32> {
+ let inv_s = select(1.0, 0.5, (pc.flags & 32u) != 0u);
+ return (q_src * inv_s) / vec2<f32>(textureDimensions(cam_meta_tex));
+}
+
+fn camflow_eval(p_src: vec2<f32>, t: f32) -> CamSample {
+ let la = (2.0 * t - 1.0) * (t - 1.0);
+ let lb = t * (2.0 * t - 1.0);
+ var q_src = p_src;
+ var fl = textureSampleLevel(cam_flow_tex, lin_sampler, camflow_uv_flow(q_src), 0.0);
+ if (abs(t - 0.5) > 1e-4) {
+  for (var it = 0u; it < 2u; it++) {
+   let d = la * fl.xy + lb * fl.zw;
+   q_src = p_src - d;
+   fl = textureSampleLevel(cam_flow_tex, lin_sampler, camflow_uv_flow(q_src), 0.0);
+  }
+ }
+ let delta = la * fl.xy + lb * fl.zw;
+ let shift = vec2<f32>(pc.shift_x, pc.shift_y);
+ let cm = textureSampleLevel(cam_meta_tex, lin_sampler, camflow_uv_meta(q_src), 0.0);
+ let fixed_stroke = textureSampleLevel(cam_meta_tex, lin_sampler, camflow_uv_meta(p_src), 0.0).w;
+ return CamSample(fl.xy - delta - shift, fl.zw - delta - shift, cm.x, cm.y, fixed_stroke);
+}
+
+fn camflow_synth_plane(plane: u32, p_src: vec2<f32>) -> vec2<f32> {
+ let t = clamp(pc.alpha, 0.0, 1.0);
+ let cs = camflow_eval(p_src, t);
+ let shift = vec2<f32>(pc.shift_x, pc.shift_y);
+ let near_frame = select(1u, 0u, t < 0.5);
+ let near_shift = select((1.0 - t) * camera_step() - shift, -(t * camera_step() + shift), t < 0.5);
+ var out_v: vec2<f32>;
+ if (cs.r_pm <= 0.151) {
+  out_v = sample_ar(near_frame, plane, p_src + near_shift);
+ } else {
+  let lo_t = select(0.68, 0.12, t < 0.5);
+  let u = clamp((cs.m_pm - lo_t) * 5.0, 0.0, 1.0);
+  let w_sharp = u * u * (3.0 - 2.0 * u);
+  if (w_sharp >= 1.0 - 1e-4) {
+   out_v = sample_ar(0u, plane, p_src + cs.d0);
+  } else if (w_sharp <= 1e-4) {
+   out_v = sample_ar(1u, plane, p_src + cs.d1);
+  } else {
+   let w0 = sample_ar(0u, plane, p_src + cs.d0);
+   let w1 = sample_ar(1u, plane, p_src + cs.d1);
+   out_v = mix(w1, w0, w_sharp);
+  }
+  if (cs.r_pm < 0.549) {
+   let src_near = sample_ar(near_frame, plane, p_src + near_shift);
+   let u_r = smoothstep(0.15, 0.55, cs.r_pm);
+   out_v = mix(src_near, out_v, u_r);
+  }
+ }
+ if (cs.fixed_stroke > 1e-3) {
+  let s0 = sample(0u, plane, p_src);
+  let s1 = sample(1u, plane, p_src);
+  out_v = mix(out_v, 0.5 * (s0 + s1), cs.fixed_stroke);
+ }
+ return out_v;
+}
+
 // Flow from the instant t to frame a (0) or b (1), source pixels, approximated from both pair flows.
 fn to_frame(frame: u32, p: vec2<f32>) -> vec2<f32> {
  let s = f32(pc.scale);
@@ -711,7 +828,7 @@ fn classify(
  let size = vec2<u32>(flow_size());
  let size_i = vec2<i32>(size);
  let in_bounds = id.x < size.x && id.y < size.y;
- let run_match = (pc.flags & 1u) == 0u && camera_moves();
+ let run_match = (pc.flags & 65u) == 0u && camera_moves();
  let run_alone = (pc.flags & 4u) != 0u;
  let g = camera_step();
  let side = i32(pc.grid * pc.scale);
@@ -1123,6 +1240,9 @@ fn synth_point(plane: u32, p: vec2<f32>) -> vec2<f32> {
  // Held: a exactly where the camera's even path puts it, as the pairs around it are shown; whole
  // pixels jumped up to half a pixel off that path, a visible tremor on a standing camera.
  if (held_pair()) { return sample(0u, plane, p - pc.nb[0].xy); }
+ if (pc.local == 0u && (pc.flags & 16u) != 0u) {
+  return camflow_synth_plane(plane, p);
+ }
  if (pc.local == 0u) {
   // Camera only: frame a, carried by the camera's motion times the warp's weight. What is fixed
   // on screen stays as drawn and the background bends smoothly around it. Where that leaves
@@ -1205,7 +1325,8 @@ fn synth_luma(
  let wx0 = i32(wg.x * wg_pw);
  let wy0 = i32(wg.y * 16u);
  let is_held = held_pair();
- let uniform_path = is_held || pc.local == 0u;
+ let use_camflow = !is_held && pc.local == 0u && (pc.flags & 16u) != 0u;
+ let uniform_path = !use_camflow && (is_held || pc.local == 0u);
  var delta = -pc.nb[0].xy;
  if (!is_held) { delta = -(pc.alpha * camera_step() + vec2<f32>(pc.shift_x, pc.shift_y)); }
  let fdelta = floor(delta);
@@ -1213,7 +1334,7 @@ fn synth_luma(
  let is_snap = min(frac.x, 1.0 - frac.x) < 1e-4 && min(frac.y, 1.0 - frac.y) < 1e-4;
  var all_one = is_held;
  var all_zero = false;
- if (!is_held && pc.local == 0u) {
+ if (!is_held && pc.local == 0u && !use_camflow) {
   let hold3 = atomicLoad(&hold[3]);
   if (hold3 == 0u) {
    all_one = true;
@@ -1373,7 +1494,8 @@ fn synth_chroma(
  let cx0 = i32(wg.x * wg_cw);
  let cy0 = i32(wg.y * 16u);
  let is_held = held_pair();
- let uniform_path = is_held || pc.local == 0u;
+ let use_camflow = !is_held && pc.local == 0u && (pc.flags & 16u) != 0u;
+ let uniform_path = !use_camflow && (is_held || pc.local == 0u);
  var delta = -pc.nb[0].xy;
  if (!is_held) { delta = -(pc.alpha * camera_step() + vec2<f32>(pc.shift_x, pc.shift_y)); }
  let cdelta = delta * 0.5;
@@ -1382,7 +1504,7 @@ fn synth_chroma(
  let is_snap = min(frac.x, 1.0 - frac.x) < 1e-4 && min(frac.y, 1.0 - frac.y) < 1e-4;
  var all_one = is_held;
  var all_zero = false;
- if (!is_held && pc.local == 0u) {
+ if (!is_held && pc.local == 0u && !use_camflow) {
   let hold3 = atomicLoad(&hold[3]);
   if (hold3 == 0u) {
    all_one = true;
@@ -2189,6 +2311,50 @@ fn sample_rgb(frame: u32, q: vec2<f32>, origin: vec2<i32>, size: vec2<i32>) -> v
  return clamp(acc, min(min(n0, n1), min(n2, n3)), max(max(n0, n1), max(n2, n3)));
 }
 
+fn sample_rgb_ar(frame: u32, q: vec2<f32>, origin: vec2<i32>, size: vec2<i32>) -> vec3<f32> {
+ let u = q - 0.5;
+ let r = round(u);
+ if (all(abs(u - r) < vec2<f32>(1e-4))) {
+  return fetch_rgb(frame, vec2<i32>(r), origin, size);
+ }
+ let base = floor(u);
+ let frac = u - base;
+ let wx = lanczos_weights(frac.x);
+ let wy = lanczos_weights(frac.y);
+ let b = vec2<i32>(base);
+ var acc = vec3<f32>(0.0);
+ var n0 = vec3<f32>(0.0); var n1 = vec3<f32>(0.0);
+ var n2 = vec3<f32>(0.0); var n3 = vec3<f32>(0.0);
+ for (var j = 0; j < 8; j++) {
+  let y = b.y + j - 3;
+  let f0 = fetch_rgb(frame, vec2<i32>(b.x - 3, y), origin, size);
+  let f1 = fetch_rgb(frame, vec2<i32>(b.x - 2, y), origin, size);
+  let f2 = fetch_rgb(frame, vec2<i32>(b.x - 1, y), origin, size);
+  let f3 = fetch_rgb(frame, vec2<i32>(b.x, y), origin, size);
+  let f4 = fetch_rgb(frame, vec2<i32>(b.x + 1, y), origin, size);
+  let f5 = fetch_rgb(frame, vec2<i32>(b.x + 2, y), origin, size);
+  let f6 = fetch_rgb(frame, vec2<i32>(b.x + 3, y), origin, size);
+  let f7 = fetch_rgb(frame, vec2<i32>(b.x + 4, y), origin, size);
+  if (j == 3) { n0 = f3; n1 = f4; }
+  if (j == 4) { n2 = f3; n3 = f4; }
+  let row = wx[0][0] * f0 + wx[0][1] * f1 + wx[0][2] * f2 + wx[0][3] * f3
+          + wx[1][0] * f4 + wx[1][1] * f5 + wx[1][2] * f6 + wx[1][3] * f7;
+  let wj = select(wy[0][j], wy[1][j - 4], j >= 4);
+  acc += wj * row;
+ }
+ return clamp_rgb_ar(acc, n0, n1, n2, n3);
+}
+
+fn clamp_rgb_ar(acc: vec3<f32>, n0: vec3<f32>, n1: vec3<f32>, n2: vec3<f32>, n3: vec3<f32>) -> vec3<f32> {
+ let lo = min(min(n0, n1), min(n2, n3));
+ let hi = max(max(n0, n1), max(n2, n3));
+ let ref_scale = max(max(hi.r, max(hi.g, hi.b)), 1.0);
+ let diff = hi - lo;
+ let span_n = max(diff.r, max(diff.g, diff.b)) / ref_scale;
+ let pad = 0.03 * ref_scale * (1.0 - clamp((span_n - 0.08) / 0.12, 0.0, 1.0));
+ return clamp(acc, max(lo - pad, vec3<f32>(0.0)), hi + pad);
+}
+
 var<workgroup> sc_wx: array<f32, 8>;
 var<workgroup> sc_wy: array<f32, 8>;
 // Padded 19x19 planar tile (361 = 19*19) serves 15x15 separable and dynamic <=4px bbox completes.
@@ -2569,117 +2735,24 @@ fn sample_rgb_cam_shared(lid: vec2<u32>, frame: u32, local_px: vec2<i32>, delta:
  return clamp(acc, min(min(n0, n1), min(n2, n3)), max(max(n0, n1), max(n2, n3)));
 }
 
-// Camera/Leve/Held screen-space synthesis (`local == 0`): 16x16 workgroup cuts tile halo overhead in half.
-@compute @workgroup_size(256)
-fn synth_canvas_cam(
- @builtin(local_invocation_index) li: u32,
- @builtin(workgroup_id) wg: vec3<u32>,
- @builtin(subgroup_invocation_id) sg_li: u32,
-) {
- let lid = vec2<u32>(li & 15u, li >> 4u);
- let id = vec2<u32>(wg.x * 16u + lid.x, wg.y * 16u + lid.y);
- let canvas = vec2<u32>(bitcast<u32>(pc.nb[1].x), bitcast<u32>(pc.nb[1].y));
- let origin = vec2<i32>(bitcast<i32>(pc.nb[1].z), bitcast<i32>(pc.nb[1].w));
- let out_size = vec2<i32>(bitcast<i32>(pc.nb[2].x), bitcast<i32>(pc.nb[2].y));
- let src_f = vec2<f32>(f32(pc.w), f32(pc.h));
- let out_f = vec2<f32>(out_size);
- let to_src = src_f / out_f;
- let to_out = out_f / src_f;
- let is_held = held_pair();
- let wg_local0 = vec2<i32>(wg.xy * 16u) - origin;
- let wg_overlaps = wg_local0.x + 16 > 0 && wg_local0.y + 16 > 0
-  && wg_local0.x < out_size.x && wg_local0.y < out_size.y;
- var delta = -pc.nb[0].xy * to_out;
- if (!is_held) { delta = -(pc.alpha * camera_step() + vec2<f32>(pc.shift_x, pc.shift_y)) * to_out; }
- let fdelta = floor(delta);
- let frac = delta - fdelta;
- let is_snap = min(frac.x, 1.0 - frac.x) < 1e-4 && min(frac.y, 1.0 - frac.y) < 1e-4;
- var all_one = is_held;
- var all_zero = false;
- if (!is_held && wg_overlaps) {
-  let hold3 = atomicLoad(&hold[3]);
-  if (hold3 == 0u) {
-   all_one = true;
-  } else {
-   if (li == 0u) {
-    atomicStore(&sc_cam_warp_min, 255u);
-    atomicStore(&sc_cam_warp_max, 0u);
-   }
-   workgroupBarrier();
-   let p_min_src = max(vec2<f32>(wg_local0) + 0.5, vec2<f32>(0.5)) * to_src;
-   let p_max_src = min(vec2<f32>(wg_local0) + 15.5, out_f - 0.5) * to_src;
-   let es = entry_size();
-   let fsize = flow_size();
-   let e_lo = clamp(vec2<i32>(floor(p_min_src / es - 0.5)), vec2<i32>(0), 2 * fsize - 1);
-   let e_hi = clamp(vec2<i32>(floor(p_max_src / es - 0.5)) + 1, vec2<i32>(0), 2 * fsize - 1);
-   let ew = u32(e_hi.x - e_lo.x + 1);
-   let eh = u32(e_hi.y - e_lo.y + 1);
-   let ecnt = ew * eh;
-   var smin = 255u;
-   var smax = 0u;
-   for (var idx = li; idx < ecnt; idx += 256u) {
-    let e = e_lo + vec2<i32>(i32(idx % ew), i32(idx / ew));
-    let word = warp[u32(fsize.x * fsize.y + (e.y / 2) * fsize.x + e.x / 2)];
-    let raw = (word >> u32(((e.y % 2) * 2 + e.x % 2) * 8)) & 255u;
-    smin = min(smin, raw);
-    smax = max(smax, raw);
-   }
-   let wmin = subgroupMin(smin);
-   let wmax = subgroupMax(smax);
-   if (sg_li == 0u) {
-    atomicMin(&sc_cam_warp_min, wmin);
-    atomicMax(&sc_cam_warp_max, wmax);
-   }
-   workgroupBarrier();
-   let store = bitcast<f32>(warp[u32(2 * fsize.x * fsize.y)]);
-   let over = 2.0 * length(-delta * to_src);
-   let ramp = min(max(warp_ramp_for(0.0), over), store);
-   let ratio = store / ramp;
-   all_one = f32(atomicLoad(&sc_cam_warp_min)) * ratio >= 255.0;
-   all_zero = atomicLoad(&sc_cam_warp_max) == 0u && over <= store;
-  }
+fn sample_rgb_cam_ar_shared(lid: vec2<u32>, frame: u32, local_px: vec2<i32>, delta: vec2<f32>, is_snap: bool, origin: vec2<i32>, out_size: vec2<i32>) -> vec3<f32> {
+ if (is_snap) {
+  return fetch_rgb(frame, local_px + vec2<i32>(round(delta)), origin, out_size);
  }
- let use_shared = wg_overlaps && !is_snap && !all_zero;
- if (use_shared) {
-  sc_cam_fill_shared(li, 0u, wg_local0 + vec2<i32>(fdelta), frac, origin, out_size);
- }
- if (id.x >= canvas.x || id.y >= canvas.y) { return; }
- let local_px = vec2<i32>(id.xy) - origin;
- if (local_px.x < 0 || local_px.y < 0 || local_px.x >= out_size.x || local_px.y >= out_size.y) {
-  let black = pc.nb[2].z;
-  textureStore(target_rgb, vec2<i32>(id.xy), vec4<f32>(black, black, black, 1.0));
-  return;
- }
- let p_out = vec2<f32>(local_px) + 0.5;
- let p_src = p_out * to_src;
- var rgb: vec3<f32>;
- if (is_held) {
-  rgb = sample_rgb_cam_shared(lid.xy, 0u, local_px, delta, is_snap, origin, out_size);
- } else if (all_zero) {
-  rgb = fetch_rgb(0u, local_px, origin, out_size);
- } else if (all_one) {
-  let q = p_out + delta;
-  let far = q + camera_step() * to_out;
-  if (pc.nb[2].w != 0.0 && (any(q < vec2<f32>(0.0)) || any(q > out_f))
-   && warp_weight(far * to_src, -delta * to_src) > 0.0) {
-   rgb = sample_rgb(1u, far, origin, out_size);
-  } else {
-   rgb = sample_rgb_cam_shared(lid.xy, 0u, local_px, delta, is_snap, origin, out_size);
-  }
- } else {
-  let weight = warp_weight(p_src, -delta * to_src);
-  let q = p_out + delta * weight;
-  let far = q + camera_step() * to_out;
-  if (pc.nb[2].w != 0.0 && (any(q < vec2<f32>(0.0)) || any(q > out_f))
-   && warp_weight(far * to_src, -delta * to_src) > 0.0) {
-   rgb = sample_rgb(1u, far, origin, out_size);
-  } else if (weight >= 1.0) {
-   rgb = sample_rgb_cam_shared(lid.xy, 0u, local_px, delta, is_snap, origin, out_size);
-  } else {
-   rgb = sample_rgb(0u, q, origin, out_size);
-  }
- }
- textureStore(target_rgb, vec2<i32>(id.xy), vec4<f32>(rgb, 1.0));
+ let h0 = lid.y * 16u + lid.x;
+ let r = sc_cam_wy[0] * sc_cam_hr[h0] + sc_cam_wy[1] * sc_cam_hr[h0 + 16u] + sc_cam_wy[2] * sc_cam_hr[h0 + 32u] + sc_cam_wy[3] * sc_cam_hr[h0 + 48u]
+  + sc_cam_wy[4] * sc_cam_hr[h0 + 64u] + sc_cam_wy[5] * sc_cam_hr[h0 + 80u] + sc_cam_wy[6] * sc_cam_hr[h0 + 96u] + sc_cam_wy[7] * sc_cam_hr[h0 + 112u];
+ let g = sc_cam_wy[0] * sc_cam_hg[h0] + sc_cam_wy[1] * sc_cam_hg[h0 + 16u] + sc_cam_wy[2] * sc_cam_hg[h0 + 32u] + sc_cam_wy[3] * sc_cam_hg[h0 + 48u]
+  + sc_cam_wy[4] * sc_cam_hg[h0 + 64u] + sc_cam_wy[5] * sc_cam_hg[h0 + 80u] + sc_cam_wy[6] * sc_cam_hg[h0 + 96u] + sc_cam_wy[7] * sc_cam_hg[h0 + 112u];
+ let b = sc_cam_wy[0] * sc_cam_hb[h0] + sc_cam_wy[1] * sc_cam_hb[h0 + 16u] + sc_cam_wy[2] * sc_cam_hb[h0 + 32u] + sc_cam_wy[3] * sc_cam_hb[h0 + 48u]
+  + sc_cam_wy[4] * sc_cam_hb[h0 + 64u] + sc_cam_wy[5] * sc_cam_hb[h0 + 80u] + sc_cam_wy[6] * sc_cam_hb[h0 + 96u] + sc_cam_wy[7] * sc_cam_hb[h0 + 112u];
+ let acc = vec3<f32>(r, g, b);
+ let base = (lid.y + 3u) * 25u + (lid.x + 3u);
+ let n0 = vec3<f32>(sc_cam_r[base], sc_cam_g[base], sc_cam_b[base]);
+ let n1 = vec3<f32>(sc_cam_r[base + 1u], sc_cam_g[base + 1u], sc_cam_b[base + 1u]);
+ let n2 = vec3<f32>(sc_cam_r[base + 25u], sc_cam_g[base + 25u], sc_cam_b[base + 25u]);
+ let n3 = vec3<f32>(sc_cam_r[base + 26u], sc_cam_g[base + 26u], sc_cam_b[base + 26u]);
+ return clamp_rgb_ar(acc, n0, n1, n2, n3);
 }
 
 fn sc_cam_f16_fill_shared(li: u32, frame: u32, base0: vec2<i32>, frac: vec2<f32>, origin: vec2<i32>, out_size: vec2<i32>) {
@@ -2742,6 +2815,245 @@ fn sample_rgb_cam_f16_shared(lxy: vec2<u32>, frame: u32, local_px: vec2<i32>, de
  return clamp(acc, min(min(n0, n1), min(n2, n3)), max(max(n0, n1), max(n2, n3)));
 }
 
+fn sample_rgb_cam_f16_ar_shared(lxy: vec2<u32>, frame: u32, local_px: vec2<i32>, delta: vec2<f32>, is_snap: bool, origin: vec2<i32>, out_size: vec2<i32>) -> vec3<f32> {
+ if (is_snap) {
+  return fetch_rgb(frame, local_px + vec2<i32>(round(delta)), origin, out_size);
+ }
+ let h0 = lxy.y * 32u + lxy.x;
+ var acc = sc_cam_wy[0] * vec3<f32>(sc_cam_f16_hr[h0], sc_cam_f16_hg[h0], sc_cam_f16_hb[h0]);
+ acc += sc_cam_wy[1] * vec3<f32>(sc_cam_f16_hr[h0 + 32u], sc_cam_f16_hg[h0 + 32u], sc_cam_f16_hb[h0 + 32u]);
+ acc += sc_cam_wy[2] * vec3<f32>(sc_cam_f16_hr[h0 + 64u], sc_cam_f16_hg[h0 + 64u], sc_cam_f16_hb[h0 + 64u]);
+ acc += sc_cam_wy[3] * vec3<f32>(sc_cam_f16_hr[h0 + 96u], sc_cam_f16_hg[h0 + 96u], sc_cam_f16_hb[h0 + 96u]);
+ acc += sc_cam_wy[4] * vec3<f32>(sc_cam_f16_hr[h0 + 128u], sc_cam_f16_hg[h0 + 128u], sc_cam_f16_hb[h0 + 128u]);
+ acc += sc_cam_wy[5] * vec3<f32>(sc_cam_f16_hr[h0 + 160u], sc_cam_f16_hg[h0 + 160u], sc_cam_f16_hb[h0 + 160u]);
+ acc += sc_cam_wy[6] * vec3<f32>(sc_cam_f16_hr[h0 + 192u], sc_cam_f16_hg[h0 + 192u], sc_cam_f16_hb[h0 + 192u]);
+ acc += sc_cam_wy[7] * vec3<f32>(sc_cam_f16_hr[h0 + 224u], sc_cam_f16_hg[h0 + 224u], sc_cam_f16_hb[h0 + 224u]);
+ let base = (lxy.y + 3u) * 41u + (lxy.x + 3u);
+ let n0 = vec3<f32>(unpack2x16float(sc_cam_f16_rg[base]), unpack2x16float(sc_cam_f16_b[base]).x);
+ let n1 = vec3<f32>(unpack2x16float(sc_cam_f16_rg[base + 1u]), unpack2x16float(sc_cam_f16_b[base + 1u]).x);
+ let n2 = vec3<f32>(unpack2x16float(sc_cam_f16_rg[base + 41u]), unpack2x16float(sc_cam_f16_b[base + 41u]).x);
+ let n3 = vec3<f32>(unpack2x16float(sc_cam_f16_rg[base + 42u]), unpack2x16float(sc_cam_f16_b[base + 42u]).x);
+ return clamp_rgb_ar(acc, n0, n1, n2, n3);
+}
+
+fn camflow_sample_rgb(
+ frame: u32,
+ disp_out: vec2<f32>,
+ p_out: vec2<f32>,
+ local_px: vec2<i32>,
+ lxy: vec2<u32>,
+ cam_frame: u32,
+ cam_delta: vec2<f32>,
+ cam_is_snap: bool,
+ smem_mode: u32,
+ to_out: vec2<f32>,
+ origin: vec2<i32>,
+ out_size: vec2<i32>,
+) -> vec3<f32> {
+ let tol = vec2<f32>(0.04) * max(to_out, vec2<f32>(1.0));
+ if (smem_mode != 0u && frame == cam_frame && all(abs(disp_out - cam_delta) <= tol)) {
+  if (smem_mode == 2u) {
+   return sample_rgb_cam_f16_ar_shared(lxy, cam_frame, local_px, cam_delta, cam_is_snap, origin, out_size);
+  }
+  return sample_rgb_cam_ar_shared(lxy, cam_frame, local_px, cam_delta, cam_is_snap, origin, out_size);
+ }
+ return sample_rgb_ar(frame, p_out + disp_out, origin, out_size);
+}
+
+fn camflow_synth_rgb(
+ p_src: vec2<f32>,
+ p_out: vec2<f32>,
+ local_px: vec2<i32>,
+ lxy: vec2<u32>,
+ cam_frame: u32,
+ cam_delta: vec2<f32>,
+ cam_is_snap: bool,
+ smem_mode: u32,
+ to_out: vec2<f32>,
+ origin: vec2<i32>,
+ out_size: vec2<i32>,
+ has_b: bool,
+) -> vec3<f32> {
+ let t = clamp(pc.alpha, 0.0, 1.0);
+ let cs = camflow_eval(p_src, t);
+ let shift = vec2<f32>(pc.shift_x, pc.shift_y);
+ let near_frame = select(1u, 0u, !has_b || t < 0.5);
+ let near_shift = select(((1.0 - t) * camera_step() - shift) * to_out, -(t * camera_step() + shift) * to_out, near_frame == 0u);
+ var rigid_out: vec3<f32>;
+ if (cs.r_pm <= 0.151) {
+  rigid_out = camflow_sample_rgb(near_frame, near_shift, p_out, local_px, lxy, cam_frame, cam_delta, cam_is_snap, smem_mode, to_out, origin, out_size);
+ } else {
+  if (!has_b) {
+   rigid_out = camflow_sample_rgb(0u, cs.d0 * to_out, p_out, local_px, lxy, cam_frame, cam_delta, cam_is_snap, smem_mode, to_out, origin, out_size);
+  } else {
+   let lo_t = select(0.68, 0.12, t < 0.5);
+   let u = clamp((cs.m_pm - lo_t) * 5.0, 0.0, 1.0);
+   let w_sharp = u * u * (3.0 - 2.0 * u);
+   if (w_sharp >= 1.0 - 1e-4) {
+    rigid_out = camflow_sample_rgb(0u, cs.d0 * to_out, p_out, local_px, lxy, cam_frame, cam_delta, cam_is_snap, smem_mode, to_out, origin, out_size);
+   } else if (w_sharp <= 1e-4) {
+    rigid_out = camflow_sample_rgb(1u, cs.d1 * to_out, p_out, local_px, lxy, cam_frame, cam_delta, cam_is_snap, smem_mode, to_out, origin, out_size);
+   } else {
+    let w0 = camflow_sample_rgb(0u, cs.d0 * to_out, p_out, local_px, lxy, cam_frame, cam_delta, cam_is_snap, smem_mode, to_out, origin, out_size);
+    let w1 = camflow_sample_rgb(1u, cs.d1 * to_out, p_out, local_px, lxy, cam_frame, cam_delta, cam_is_snap, smem_mode, to_out, origin, out_size);
+    rigid_out = mix(w1, w0, w_sharp);
+   }
+  }
+  if (cs.r_pm < 0.549) {
+   var src_near: vec3<f32>;
+   if (near_frame == 0u && dot(near_shift, near_shift) <= 1e-6) {
+    src_near = fetch_rgb(0u, local_px, origin, out_size);
+   } else {
+    src_near = camflow_sample_rgb(near_frame, near_shift, p_out, local_px, lxy, cam_frame, cam_delta, cam_is_snap, smem_mode, to_out, origin, out_size);
+   }
+   let u_r = smoothstep(0.15, 0.55, cs.r_pm);
+   rigid_out = mix(src_near, rigid_out, u_r);
+  }
+ }
+ if (cs.fixed_stroke > 1e-3) {
+  let src0 = fetch_rgb(0u, local_px, origin, out_size);
+  var stat = src0;
+  if (has_b) {
+   stat = 0.5 * (src0 + fetch_rgb(1u, local_px, origin, out_size));
+  }
+  rigid_out = mix(rigid_out, stat, cs.fixed_stroke);
+ }
+ return rigid_out;
+}
+
+// Camera/Leve/Held screen-space synthesis (`local == 0`): 16x16 workgroup cuts tile halo overhead in half.
+@compute @workgroup_size(256)
+fn synth_canvas_cam(
+ @builtin(local_invocation_index) li: u32,
+ @builtin(workgroup_id) wg: vec3<u32>,
+ @builtin(subgroup_invocation_id) sg_li: u32,
+) {
+ let lid = vec2<u32>(li & 15u, li >> 4u);
+ let id = vec2<u32>(wg.x * 16u + lid.x, wg.y * 16u + lid.y);
+ let canvas = vec2<u32>(bitcast<u32>(pc.nb[1].x), bitcast<u32>(pc.nb[1].y));
+ let origin = vec2<i32>(bitcast<i32>(pc.nb[1].z), bitcast<i32>(pc.nb[1].w));
+ let out_size = vec2<i32>(bitcast<i32>(pc.nb[2].x), bitcast<i32>(pc.nb[2].y));
+ let src_f = vec2<f32>(f32(pc.w), f32(pc.h));
+ let out_f = vec2<f32>(out_size);
+ let to_src = src_f / out_f;
+ let to_out = out_f / src_f;
+ let is_held = held_pair();
+ let use_camflow = !is_held && (pc.flags & 16u) != 0u;
+ let wg_local0 = vec2<i32>(wg.xy * 16u) - origin;
+ let wg_overlaps = wg_local0.x + 16 > 0 && wg_local0.y + 16 > 0
+  && wg_local0.x < out_size.x && wg_local0.y < out_size.y;
+ var delta = -pc.nb[0].xy * to_out;
+ if (!is_held) { delta = -(pc.alpha * camera_step() + vec2<f32>(pc.shift_x, pc.shift_y)) * to_out; }
+ let fdelta = floor(delta);
+ let frac = delta - fdelta;
+ let is_snap = min(frac.x, 1.0 - frac.x) < 1e-4 && min(frac.y, 1.0 - frac.y) < 1e-4;
+ var all_one = is_held;
+ var all_zero = false;
+ if (!is_held && !use_camflow && wg_overlaps) {
+  let hold3 = atomicLoad(&hold[3]);
+  if (hold3 == 0u) {
+   all_one = true;
+  } else {
+   if (li == 0u) {
+    atomicStore(&sc_cam_warp_min, 255u);
+    atomicStore(&sc_cam_warp_max, 0u);
+   }
+   workgroupBarrier();
+   let p_min_src = max(vec2<f32>(wg_local0) + 0.5, vec2<f32>(0.5)) * to_src;
+   let p_max_src = min(vec2<f32>(wg_local0) + 15.5, out_f - 0.5) * to_src;
+   let es = entry_size();
+   let fsize = flow_size();
+   let e_lo = clamp(vec2<i32>(floor(p_min_src / es - 0.5)), vec2<i32>(0), 2 * fsize - 1);
+   let e_hi = clamp(vec2<i32>(floor(p_max_src / es - 0.5)) + 1, vec2<i32>(0), 2 * fsize - 1);
+   let ew = u32(e_hi.x - e_lo.x + 1);
+   let eh = u32(e_hi.y - e_lo.y + 1);
+   let ecnt = ew * eh;
+   var smin = 255u;
+   var smax = 0u;
+   for (var idx = li; idx < ecnt; idx += 256u) {
+    let e = e_lo + vec2<i32>(i32(idx % ew), i32(idx / ew));
+    let word = warp[u32(fsize.x * fsize.y + (e.y / 2) * fsize.x + e.x / 2)];
+    let raw = (word >> u32(((e.y % 2) * 2 + e.x % 2) * 8)) & 255u;
+    smin = min(smin, raw);
+    smax = max(smax, raw);
+   }
+   let wmin = subgroupMin(smin);
+   let wmax = subgroupMax(smax);
+   if (sg_li == 0u) {
+    atomicMin(&sc_cam_warp_min, wmin);
+    atomicMax(&sc_cam_warp_max, wmax);
+   }
+   workgroupBarrier();
+   let store = bitcast<f32>(warp[u32(2 * fsize.x * fsize.y)]);
+   let over = 2.0 * length(-delta * to_src);
+   let ramp = min(max(warp_ramp_for(0.0), over), store);
+   let ratio = store / ramp;
+   all_one = f32(atomicLoad(&sc_cam_warp_min)) * ratio >= 255.0;
+   all_zero = atomicLoad(&sc_cam_warp_max) == 0u && over <= store;
+  }
+ }
+ let has_b = pc.nb[2].w != 0.0;
+ let cam_t = clamp(pc.alpha, 0.0, 1.0);
+ let cam_frame = select(1u, 0u, !has_b || cam_t < 0.5);
+ var cam_delta = delta;
+ if (use_camflow && cam_frame == 1u) {
+  cam_delta = ((1.0 - cam_t) * camera_step() - vec2<f32>(pc.shift_x, pc.shift_y)) * to_out;
+ }
+ let fcam_delta = floor(cam_delta);
+ let cam_frac = cam_delta - fcam_delta;
+ let cam_is_snap = min(cam_frac.x, 1.0 - cam_frac.x) < 1e-4 && min(cam_frac.y, 1.0 - cam_frac.y) < 1e-4;
+ let use_shared = wg_overlaps && ((!use_camflow && !is_snap && !all_zero) || (use_camflow && !cam_is_snap));
+ if (use_shared) {
+  sc_cam_fill_shared(
+   li,
+   select(0u, cam_frame, use_camflow),
+   wg_local0 + select(vec2<i32>(fdelta), vec2<i32>(fcam_delta), use_camflow),
+   select(frac, cam_frac, use_camflow),
+   origin,
+   out_size,
+  );
+ }
+ if (id.x >= canvas.x || id.y >= canvas.y) { return; }
+ let local_px = vec2<i32>(id.xy) - origin;
+ if (local_px.x < 0 || local_px.y < 0 || local_px.x >= out_size.x || local_px.y >= out_size.y) {
+  let black = pc.nb[2].z;
+  textureStore(target_rgb, vec2<i32>(id.xy), vec4<f32>(black, black, black, 1.0));
+  return;
+ }
+ let p_out = vec2<f32>(local_px) + 0.5;
+ let p_src = p_out * to_src;
+ var rgb: vec3<f32>;
+ if (is_held) {
+  rgb = sample_rgb_cam_shared(lid.xy, 0u, local_px, delta, is_snap, origin, out_size);
+ } else if (use_camflow) {
+  rgb = camflow_synth_rgb(p_src, p_out, local_px, lid.xy, cam_frame, cam_delta, cam_is_snap, select(0u, 1u, wg_overlaps), to_out, origin, out_size, has_b);
+ } else if (all_zero) {
+  rgb = fetch_rgb(0u, local_px, origin, out_size);
+ } else if (all_one) {
+  let q = p_out + delta;
+  let far = q + camera_step() * to_out;
+  if (pc.nb[2].w != 0.0 && (any(q < vec2<f32>(0.0)) || any(q > out_f))
+   && warp_weight(far * to_src, -delta * to_src) > 0.0) {
+   rgb = sample_rgb(1u, far, origin, out_size);
+  } else {
+   rgb = sample_rgb_cam_shared(lid.xy, 0u, local_px, delta, is_snap, origin, out_size);
+  }
+ } else {
+  let weight = warp_weight(p_src, -delta * to_src);
+  let q = p_out + delta * weight;
+  let far = q + camera_step() * to_out;
+  if (pc.nb[2].w != 0.0 && (any(q < vec2<f32>(0.0)) || any(q > out_f))
+   && warp_weight(far * to_src, -delta * to_src) > 0.0) {
+   rgb = sample_rgb(1u, far, origin, out_size);
+  } else if (weight >= 1.0) {
+   rgb = sample_rgb_cam_shared(lid.xy, 0u, local_px, delta, is_snap, origin, out_size);
+  } else {
+   rgb = sample_rgb(0u, q, origin, out_size);
+  }
+ }
+ textureStore(target_rgb, vec2<i32>(id.xy), vec4<f32>(rgb, 1.0));
+}
+
 // 32x32 f16-packed Camera/Leve/Held screen-space synthesis (`pipelines[27]`).
 @compute @workgroup_size(256)
 fn synth_canvas_cam_f16(
@@ -2758,6 +3070,7 @@ fn synth_canvas_cam_f16(
  let to_src = src_f / out_f;
  let to_out = out_f / src_f;
  let is_held = held_pair();
+ let use_camflow = !is_held && (pc.flags & 16u) != 0u;
  let wg_local0 = vec2<i32>(wg.xy * 32u) - origin;
  let wg_overlaps = wg_local0.x + 32 > 0 && wg_local0.y + 32 > 0
   && wg_local0.x < out_size.x && wg_local0.y < out_size.y;
@@ -2768,7 +3081,7 @@ fn synth_canvas_cam_f16(
  let is_snap = min(frac.x, 1.0 - frac.x) < 1e-4 && min(frac.y, 1.0 - frac.y) < 1e-4;
  var all_one = is_held;
  var all_zero = false;
- if (!is_held && wg_overlaps) {
+ if (!is_held && !use_camflow && wg_overlaps) {
   let hold3 = atomicLoad(&hold[3]);
   if (hold3 == 0u) {
    all_one = true;
@@ -2811,9 +3124,26 @@ fn synth_canvas_cam_f16(
    all_zero = atomicLoad(&sc_cam_warp_max) == 0u && over <= store;
   }
  }
- let use_shared = wg_overlaps && !is_snap && !all_zero;
+ let has_b = pc.nb[2].w != 0.0;
+ let cam_t = clamp(pc.alpha, 0.0, 1.0);
+ let cam_frame = select(1u, 0u, !has_b || cam_t < 0.5);
+ var cam_delta = delta;
+ if (use_camflow && cam_frame == 1u) {
+  cam_delta = ((1.0 - cam_t) * camera_step() - vec2<f32>(pc.shift_x, pc.shift_y)) * to_out;
+ }
+ let fcam_delta = floor(cam_delta);
+ let cam_frac = cam_delta - fcam_delta;
+ let cam_is_snap = min(cam_frac.x, 1.0 - cam_frac.x) < 1e-4 && min(cam_frac.y, 1.0 - cam_frac.y) < 1e-4;
+ let use_shared = wg_overlaps && ((!use_camflow && !is_snap && !all_zero) || (use_camflow && !cam_is_snap));
  if (use_shared) {
-  sc_cam_f16_fill_shared(li, 0u, wg_local0 + vec2<i32>(fdelta), frac, origin, out_size);
+  sc_cam_f16_fill_shared(
+   li,
+   select(0u, cam_frame, use_camflow),
+   wg_local0 + select(vec2<i32>(fdelta), vec2<i32>(fcam_delta), use_camflow),
+   select(frac, cam_frac, use_camflow),
+   origin,
+   out_size,
+  );
  }
  let cam_step = camera_step();
  let black = pc.nb[2].z;
@@ -2832,6 +3162,8 @@ fn synth_canvas_cam_f16(
    var rgb: vec3<f32>;
    if (is_held) {
     rgb = sample_rgb_cam_f16_shared(lxy, 0u, local_px, delta, is_snap, origin, out_size);
+   } else if (use_camflow) {
+    rgb = camflow_synth_rgb(p_src, p_out, local_px, lxy, cam_frame, cam_delta, cam_is_snap, select(0u, 2u, wg_overlaps), to_out, origin, out_size, has_b);
    } else if (all_zero) {
     rgb = fetch_rgb(0u, local_px, origin, out_size);
    } else if (all_one) {

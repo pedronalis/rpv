@@ -70,8 +70,8 @@ PY
 # `settings::packaged_path_for("<prefix>/bin/rpv.exe")` loads it automatically (never abrir.bat / LEIA.txt).
 sed 's/$/\r/' "$root/packaging/rpv.conf" > "$stage/rpv/share/rpv/rpv.conf"
 
-# Copy ONLY verified models listed in crates/rpv-nn/models.sha256 and rife426.json.
-python3 - "$root/crates/rpv-nn/models.sha256" "$models_dir" "$stage/rpv/share/rpv/models" <<'PY'
+# Copy ONLY verified models listed in crates/rpv-nn/models.sha256, rife426.json, and camflow-v1.json.
+python3 - "$root/crates/rpv-nn/models.sha256" "$models_dir" "$stage/rpv/share/rpv/models" "$root/lab/nn/camflow/bundle" <<'PY'
 import hashlib
 import json
 import shutil
@@ -81,6 +81,7 @@ from pathlib import Path
 manifest_path = Path(sys.argv[1])
 src_dir = Path(sys.argv[2])
 dst_dir = Path(sys.argv[3])
+cam_fallback = Path(sys.argv[4])
 
 def sha256_file(path: Path) -> str:
     h = hashlib.sha256()
@@ -88,6 +89,15 @@ def sha256_file(path: Path) -> str:
         for chunk in iter(lambda: f.read(65536), b""):
             h.update(chunk)
     return h.hexdigest()
+
+def locate(name: str) -> Path:
+    p = src_dir / name
+    if p.is_file():
+        return p
+    fb = cam_fallback / name
+    if fb.is_file():
+        return fb
+    return p
 
 expected: dict[str, str] = {}
 for raw_line in manifest_path.read_text(encoding="utf-8").splitlines():
@@ -99,24 +109,23 @@ for raw_line in manifest_path.read_text(encoding="utf-8").splitlines():
         raise SystemExit(f"malformed models.sha256 line: {raw_line}")
     expected[parts[1]] = parts[0].lower()
 
-if "rife426.json" not in expected:
-    raise SystemExit("models.sha256 missing rife426.json")
-
-rife_path = src_dir / "rife426.json"
-if not rife_path.is_file():
-    raise SystemExit(f"missing model file: {rife_path}")
-if sha256_file(rife_path) != expected["rife426.json"]:
-    raise SystemExit(f"SHA-256 mismatch for {rife_path}")
-
-rife_data = json.loads(rife_path.read_text(encoding="utf-8"))
-for entry in [rife_data["head"], *rife_data["blocks"]]:
-    name = entry["file"]
-    if "/" in name or "\\" in name or ".." in name:
-        raise SystemExit(f"unsafe rife426.json file name: {name}")
-    expected[name] = entry["sha256"].lower()
+for man_name in ("rife426.json", "camflow-v1.json"):
+    if man_name not in expected:
+        raise SystemExit(f"models.sha256 missing {man_name}")
+    man_path = locate(man_name)
+    if not man_path.is_file():
+        raise SystemExit(f"missing model file: {man_path}")
+    if sha256_file(man_path) != expected[man_name]:
+        raise SystemExit(f"SHA-256 mismatch for {man_path}")
+    man_data = json.loads(man_path.read_text(encoding="utf-8"))
+    for entry in [man_data["head"], *man_data["blocks"]]:
+        name = entry["file"]
+        if "/" in name or "\\" in name or ".." in name:
+            raise SystemExit(f"unsafe {man_name} file name: {name}")
+        expected[name] = entry["sha256"].lower()
 
 for name, want_sha in sorted(expected.items()):
-    src = src_dir / name
+    src = locate(name)
     if not src.is_file():
         raise SystemExit(f"missing verified model file: {src}")
     got_sha = sha256_file(src)

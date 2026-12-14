@@ -1,0 +1,32 @@
+{
+  "pan_cold": {
+    "h": 64,
+    "w": 128,
+    "has_prev": false,
+    "flow_shape": [
+      4,
+      32,
+      64
+    ]
+  },
+  "pan_warm": {
+    "h": 64,
+    "w": 128,
+    "has_prev": true,
+    "flow_shape": [
+      4,
+      32,
+      64
+    ]
+  },
+  "odd_pad": {
+    "h": 76,
+    "w": 136,
+    "has_prev": false,
+    "flow_shape": [
+      4,
+      64,
+      96
+    ]
+  }
+}
