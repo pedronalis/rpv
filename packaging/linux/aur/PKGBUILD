@@ -15,7 +15,7 @@ source=(
 )
 noextract=("rpv-${pkgver}-x86_64.AppImage")
 sha256sums=(
-  'd9db9bcec06c19135a5ada633f077b1cfb4e2c0b1276fb377e9c3bf967396eac'
+  '4c3e9aa9101a8f05d8903afeb6ad3b5820744c503bf42ae574f8b007db9fa0a4'
 )
 
 package() {
