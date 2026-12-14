@@ -31,6 +31,8 @@ pub(super) struct Profile {
     final_cost: PictureCost,
     /// Device time of `record_synth_canvas` + final step (`3 -> 5`), sampled only on synth draws.
     synth_cost: PictureCost,
+    /// Device time of every draw (`0 -> 5`) against the wall clock.
+    busy: Busy,
 }
 
 /// The timestamps the picture cost reads: the quality draw's work, from its start through the
@@ -79,6 +81,38 @@ impl PictureCost {
     /// stride too long for half a second rather than late pictures); never the average.
     fn value(&self) -> Option<u64> {
         self.ns.max(self.cold)
+    }
+}
+
+/// Device time of every warm draw against the wall clock it spans: how much of the card the
+/// draws keep busy. The network's slices, sent apart, are not in it.
+#[derive(Default)]
+struct Busy {
+    ns: u64,
+    /// Where the stretch being summed starts: once the card is warm, then at each read.
+    from: Option<std::time::Instant>,
+    last: Option<std::time::Instant>,
+}
+
+impl Busy {
+    fn sample(&mut self, now: std::time::Instant, ns: u64) {
+        // A cold card (the start, after a pause) draws slower: its draws and their time stay out.
+        if self.last.is_none_or(|l| now.duration_since(l) > IDLE) {
+            self.from = Some(now + WARM_UP);
+            self.ns = 0;
+        }
+        self.last = Some(now);
+        if self.from.is_some_and(|f| now >= f) {
+            self.ns += ns;
+        }
+    }
+    /// The busy share since the last read, then a new stretch; none while the card is cold.
+    fn take(&mut self, now: std::time::Instant) -> Option<f32> {
+        let from = self.from.filter(|&f| now > f)?;
+        let share = self.ns as f64 / now.duration_since(from).as_nanos() as f64;
+        self.from = Some(now);
+        self.ns = 0;
+        Some(share as f32)
     }
 }
 
@@ -135,6 +169,7 @@ impl Profile {
             cost: PictureCost::default(),
             final_cost: PictureCost::default(),
             synth_cost: PictureCost::default(),
+            busy: Busy::default(),
         }))
     }
 
@@ -156,40 +191,41 @@ impl Profile {
                 self.synth_cost.reset();
             }
             let Some(output) = self.output.as_mut() else {
-                // The timer alone reads COST_FROM..=COST_TO in one batched call and never stalls.
-                let mut ticks = [0u64; COST_TO + 1];
-                if unsafe {
-                    device.get_query_pool_results(
-                        self.pool,
-                        (slot * POINTS + COST_FROM) as u32,
-                        &mut ticks,
-                        vk::QueryResultFlags::TYPE_64,
-                    )
-                }
-                .is_err()
-                {
+                // The timer alone writes only points 0 and 3..=5 (see `mark`): a read over the
+                // unwritten 1 and 2 is never ready. Two reads, and it never stalls.
+                let mut start = [0u64; 1];
+                let mut tail = [0u64; COST_TO - SYNTH_FROM + 1];
+                let read = |point: usize, data: &mut [u64]| {
+                    unsafe {
+                        device.get_query_pool_results(
+                            self.pool,
+                            (slot * POINTS + point) as u32,
+                            data,
+                            vk::QueryResultFlags::TYPE_64,
+                        )
+                    }
+                    .is_ok()
+                };
+                if !read(COST_FROM, &mut start) || !read(SYNTH_FROM, &mut tail) {
                     return Ok(());
                 }
+                let mask = u64::MAX >> (64 - self.bits);
+                let span = |from: u64| {
+                    let d = tail[COST_TO - SYNTH_FROM].wrapping_sub(from) & mask;
+                    (d as f64 * self.period as f64).round() as u64
+                };
+                let whole = span(start[0]);
+                self.busy.sample(now, whole);
                 if costed {
-                    let mask = u64::MAX >> (64 - self.bits);
                     if fresh {
-                        let d = ticks[COST_TO - COST_FROM].wrapping_sub(ticks[0]) & mask;
-                        let ns = (d as f64 * self.period as f64).round() as u64;
-                        self.cost.sample(now, ns);
+                        self.cost.sample(now, whole);
                     }
                     if encoded {
-                        let d = ticks[COST_TO - COST_FROM]
-                            .wrapping_sub(ticks[FINAL_FROM - COST_FROM])
-                            & mask;
-                        let ns = (d as f64 * self.period as f64).round() as u64;
-                        self.final_cost.sample(now, ns);
+                        self.final_cost
+                            .sample(now, span(tail[FINAL_FROM - SYNTH_FROM]));
                     }
                     if synthed {
-                        let d = ticks[COST_TO - COST_FROM]
-                            .wrapping_sub(ticks[SYNTH_FROM - COST_FROM])
-                            & mask;
-                        let ns = (d as f64 * self.period as f64).round() as u64;
-                        self.synth_cost.sample(now, ns);
+                        self.synth_cost.sample(now, span(tail[0]));
                     }
                 }
                 return Ok(());
@@ -204,6 +240,7 @@ impl Profile {
                 )?;
             }
             let d = durations(ticks, self.bits, self.period);
+            self.busy.sample(now, d[COST_FROM..COST_TO].iter().sum());
             if fresh && costed {
                 self.cost.sample(now, d[COST_FROM..COST_TO].iter().sum());
             }
@@ -243,6 +280,11 @@ impl Profile {
     /// The smoothed device time of `record_synth_canvas` + final step (`3 -> 5`).
     pub(super) fn synth_ns(&self) -> Option<u64> {
         self.synth_cost.value()
+    }
+    /// The share of the wall clock since the last read the draws kept the card busy, warm draws
+    /// only; none while the card is cold.
+    pub(super) fn busy_share(&mut self, now: std::time::Instant) -> Option<f32> {
+        self.busy.take(now)
     }
     /// The image graph or the picture size changed: measure anew.
     pub(super) fn forget_cost(&mut self) {
@@ -360,6 +402,37 @@ mod tests {
         assert_eq!(final_c.value(), Some(130_000));
         final_c.reset();
         assert_eq!(final_c.value(), None);
+    }
+
+    /// Draws in the card's first half second and after a pause count neither their time nor
+    /// the wall clock; each read starts a new stretch.
+    #[test]
+    fn busy_share_sums_warm_draws_only_and_restarts_at_each_read() {
+        let ms = std::time::Duration::from_millis;
+        let t0 = std::time::Instant::now();
+        let mut b = Busy::default();
+        assert_eq!(b.take(t0), None);
+        // Cold start: 25 ms draws every 40 ms count nothing until 500 ms have passed.
+        for k in 0..12 {
+            b.sample(t0 + ms(k * 40), 25_000_000);
+        }
+        assert_eq!(b.take(t0 + ms(460)), None);
+        // Warm: 10 ms of every 40 ms, read over 400 ms.
+        for k in 13..=22 {
+            b.sample(t0 + ms(k * 40), 10_000_000);
+        }
+        let share = b.take(t0 + ms(900)).unwrap();
+        assert!((share - 0.25).abs() < 0.01, "{share}");
+        // Nothing drawn since the read: an idle card.
+        assert_eq!(b.take(t0 + ms(1_000)), Some(0.0));
+        // A pause: the stretch starts again once the card is warm.
+        for k in 0..3 {
+            b.sample(t0 + ms(5_000 + k * 200), 40_000_000);
+        }
+        assert_eq!(b.take(t0 + ms(5_450)), None);
+        b.sample(t0 + ms(5_520), 40_000_000);
+        let share = b.take(t0 + ms(5_540)).unwrap();
+        assert!((share - 1.0).abs() < 0.01, "{share}");
     }
 
     #[test]

@@ -68,6 +68,22 @@ impl Opts {
             || self.test_pattern
             || std::env::var_os("RPV_PROOF_DUMP").is_some()
     }
+    /// Whether the first video may fit the settings to the card (see [`rpv::fit`]): not in a
+    /// scripted run, nor when the command line sets the picture or the interpolation.
+    fn fits_card(&self) -> bool {
+        !self.automated()
+            && self.interp.is_none()
+            && self.image_quality.is_none()
+            && self.image_deband.is_none()
+            && self.image_clean.is_none()
+            && self.image_dering.is_none()
+            && self.image_denoise.is_none()
+            && self.image_grain_guard.is_none()
+            && self.image_edge_upscale.is_none()
+            && self.image_neural.is_none()
+            && self.image_grain.is_none()
+            && self.image_chroma_guided.is_none()
+    }
 }
 
 /// The settings a run uses: `rpv.conf` under the command line's switches. A scripted run
@@ -383,6 +399,8 @@ struct App {
     /// The open file's nominal frame step, from its first packets (none: a still image).
     frame_step_ns: Option<u64>,
     interp: rpv::interp::Interp,
+    /// The first video's fit of the settings to the card, until it ends (see [`rpv::fit`]).
+    fit: Option<rpv::fit::Fit>,
     /// Hyprland's VRR state for the window's monitor.
     #[cfg(unix)]
     vrr_watch: Option<rpv::hypr_vrr::VrrWatch>,
@@ -2741,6 +2759,10 @@ impl App {
         choice: Option<u8>,
     ) {
         use rpv::settings::{Key, Settings};
+        if rpv::fit::chosen_by_hand(key) && self.fit.is_some() {
+            eprintln!("rpv: fit: the viewer chose {}; keeping it", key.name());
+            self.fit_done();
+        }
         let before = self.settings.clone();
         match key {
             Key::AudioLang | Key::SubLang => {
@@ -2804,6 +2826,81 @@ impl App {
         }
         if key == Key::AutoUpdate && self.settings.auto_update {
             self.updater.maybe_check_background(true);
+        }
+    }
+    /// One refresh of the first video's fit (see [`rpv::fit`]): measures, steps a setting down
+    /// the way the panel does, and marks the card once the settings fit.
+    fn fit_refresh(&mut self, el: &ActiveEventLoop, playing: bool) {
+        use rpv::fit::Step;
+        use rpv::settings::Key;
+        let (Some(fit), Some(gpu)) = (self.fit.as_mut(), self.gpu.as_mut()) else {
+            return;
+        };
+        if fit.card.is_none() {
+            let card = gpu.card_id();
+            if rpv::fit::fitted(&self.settings_path, &card) {
+                self.fit = None;
+                return;
+            }
+            eprintln!("rpv: fit: card {card} not fitted yet");
+            fit.card = Some(card);
+        }
+        // In-between pictures built less than twice per file picture add nothing but judder.
+        let stride = self.interp.stride();
+        let interpolating = gpu.image_quality_enabled() && self.interp.unavailable.is_none();
+        let thin = interpolating
+            && self.interp.mode.between()
+            && stride > 1
+            && self
+                .frame_step_ns
+                .is_some_and(|step| 2 * stride * gpu.refresh_period_ns() > step);
+        let playing = playing && (self.speed - 1.0).abs() < 1e-3;
+        // Interpolation that does not run costs nothing: stepping it down would only lose the choice.
+        let interp = if interpolating {
+            self.settings.active(Key::Interp)
+        } else {
+            0
+        };
+        let image = self.settings.active(Key::ImageQuality);
+        let Some((step, reading)) =
+            fit.observe(playing, Instant::now(), thin, interp, image, || {
+                gpu.busy_share().map(|b| b * rpv::fit::test_scale())
+            })
+        else {
+            return;
+        };
+        let (key, index, from, to) = match step {
+            Step::Interp(i) => (Key::Interp, i, INTERP_NAMES[interp], INTERP_NAMES[i]),
+            Step::Image(i) => (Key::ImageQuality, i, IMAGE_NAMES[image], IMAGE_NAMES[i]),
+            Step::Done => {
+                eprintln!("rpv: fit: {reading} fits");
+                return self.fit_done();
+            }
+        };
+        eprintln!("rpv: fit: {reading} {} {from} -> {to}", key.name());
+        if let Some(card) = &fit.card
+            && let Err(e) = rpv::fit::mark_started(&self.settings_path, card)
+        {
+            eprintln!("rpv: fit: marking {card}: {e}");
+        }
+        // The panel's own path, without counting as the viewer's choice.
+        let fit = self.fit.take();
+        self.change_setting(el, key, Some(index as u8));
+        self.fit = fit;
+        if self.settings.active(key) != index {
+            // Left unmarked: the next run measures again.
+            eprintln!("rpv: fit: {} {to} did not take; stopping", key.name());
+            self.fit = None;
+        }
+    }
+    /// Ends the fit and marks the card: the settings on now are the ones it keeps.
+    fn fit_done(&mut self) {
+        let Some(fit) = self.fit.take() else { return };
+        let Some(card) = fit.card.or_else(|| self.gpu.as_ref().map(|g| g.card_id())) else {
+            return;
+        };
+        if let Err(e) = rpv::fit::mark(&self.settings_path, &card) {
+            eprintln!("rpv: fit: marking {card}: {e}");
         }
     }
     /// Opens or closes `panel`; opening the settings checks for an update, so its row is current.
@@ -3458,6 +3555,7 @@ impl App {
             None
         };
         let has_current = self.playback.as_ref().is_some_and(|m| m.current.is_some());
+        let playing = has_current && media_step.as_ref().is_some_and(|s| !s.4);
         let drawn = if has_current
             && let (Some(media), Some((target, position, audio_at, shown_at, held))) =
                 (self.playback.as_mut(), media_step)
@@ -4503,6 +4601,7 @@ impl App {
             }
             Err(e) => return self.fail(el, e),
         }
+        self.fit_refresh(el, playing);
         self.bar_x = self.bar_x.wrapping_add(step);
         if self.playback.as_ref().is_some_and(|p| {
             p.eof
@@ -4600,6 +4699,10 @@ fn interp_notice(
     let runs = quality && !unavailable;
     (asked == Mode::Off || runs).then_some(asked)
 }
+
+/// The interpolation choices and the image ladder's steps, in the panel's order, for the log.
+const INTERP_NAMES: [&str; 4] = ["off", "steady", "camera", "all"];
+const IMAGE_NAMES: [&str; 5] = ["original", "basic", "no-bands", "restored", "redrawn"];
 
 fn picked(active: usize, clicked: Option<usize>, count: usize) -> Option<usize> {
     match clicked {
@@ -5925,6 +6028,7 @@ fn main() -> ExitCode {
         opts.file = Some(newest.path.clone());
     }
     let settings_path = rpv::settings::path();
+    let fit = (opts.fits_card() && rpv::fit::may_fit(&settings_path)).then(rpv::fit::Fit::default);
     let settings = run_settings(
         rpv::settings::Settings::load_with_base(
             rpv::settings::packaged_path().as_deref(),
@@ -6062,6 +6166,7 @@ fn main() -> ExitCode {
         hdr_observer: opts.hdr.then(rpv::hdr_wayland::Observer::start),
         #[cfg(windows)]
         hdr_win32: rpv::hdr_win32::Observer::default(),
+        fit,
         opts,
         window: None,
         gpu: None,

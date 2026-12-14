@@ -421,6 +421,10 @@ impl Interp {
         self.synth_ns = synth_ns;
         self.slice_ns = slice_ns;
     }
+    /// Refreshes each built in-between picture stays on screen now (0 before the first).
+    pub fn stride(&self) -> u64 {
+        self.stride.current
+    }
     pub fn reset(&mut self) {
         self.pics.clear();
         self.links.clear();
