@@ -53,17 +53,13 @@ https://github.com/user-attachments/assets/54205dc0-38c2-45b1-9b82-9be3327b5637
 
 ## インストール
 
-**Windows：** `rpv-setup.exe` をダウンロードして開くか、Winget でインストールします。
-
-```powershell
-winget install pedronalis.rpv
-```
+**Windows：** `rpv-setup.exe` をダウンロードして開きます。
 
 インストーラーに Authenticode コード署名がないため、初回は SmartScreen の警告が出ます。**詳細情報** をクリックしてから **実行** を押してください。
 
 <p align="center"><img alt="rpv のインストーラー" src="docs/readme/setup-ja.png" width="560"></p>
 
-**Linux：** `rpv-x86_64.AppImage` をダウンロードして実行するか、Arch Linux の AUR から `rpv-bin` をインストールします（`yay -S rpv-bin`）。
+**Linux：** `rpv-x86_64.AppImage` をダウンロードして実行します。
 
 ```sh
 chmod +x rpv-x86_64.AppImage

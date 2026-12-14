@@ -17,7 +17,7 @@
 
 # rpv: player de anime para Windows e Linux que limpa a compressão na placa de vídeo
 
-O rpv toca os animes que já estão no seu disco e usa a placa de vídeo para reduzir o estrago da compressão: blocos, faixas e halos diminuem, o grão fica, e a imagem pode ser redesenhada no dobro do tamanho. O modo Câmera suaviza as panorâmicas sem deformar o desenho. É um instalador de 42,8 MiB para Windows 10/11 ou um AppImage de 35,1 MiB para Linux, sem montar shader no mpv. GPL-3.0-or-later, sem anúncio e sem telemetria. Instale com `winget install pedronalis.rpv`, `yay -S rpv-bin` ou pela [última versão](https://github.com/pedronalis/rpv/releases/latest). Comparador antes e depois: [pedronalis.github.io/rpv](https://pedronalis.github.io/rpv/).
+O rpv toca os animes que já estão no seu disco e usa a placa de vídeo para reduzir o estrago da compressão: blocos, faixas e halos diminuem, o grão fica, e a imagem pode ser redesenhada no dobro do tamanho. O modo Câmera suaviza as panorâmicas sem deformar o desenho. É um instalador de 42,8 MiB para Windows 10/11 ou um AppImage de 35,1 MiB para Linux, sem montar shader no mpv. GPL-3.0-or-later, sem anúncio e sem telemetria. Baixe pela [última versão](https://github.com/pedronalis/rpv/releases/latest). Comparador antes e depois: [pedronalis.github.io/rpv](https://pedronalis.github.io/rpv/).
 
 ## Baixar e ver funcionando
 
@@ -77,17 +77,13 @@ O rpv é um player completo, com restauração e movimento embutidos. O Anime4K 
 
 ## Instalar
 
-**Windows:** baixe o `rpv-setup.exe` (42,8 MiB) e abra, ou instale pelo Winget. Na página da versão também tem um zip portátil de 35,7 MiB.
-
-```powershell
-winget install pedronalis.rpv
-```
+**Windows:** baixe o `rpv-setup.exe` (42,8 MiB) e abra. Na página da versão também tem um zip portátil de 35,7 MiB.
 
 Como o instalador ainda não tem certificado Authenticode, o SmartScreen avisa na primeira vez: clique em **Mais informações** e depois em **Executar assim mesmo**.
 
 <p align="center"><img alt="Instalador do rpv" src="docs/readme/setup-pt.png" width="560"></p>
 
-**Linux:** baixe o `rpv-x86_64.AppImage` (35,1 MiB), ou instale o pacote `rpv-bin` do AUR no Arch Linux (`yay -S rpv-bin`):
+**Linux:** baixe o `rpv-x86_64.AppImage` (35,1 MiB):
 
 ```sh
 chmod +x rpv-x86_64.AppImage

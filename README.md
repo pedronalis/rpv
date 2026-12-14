@@ -17,7 +17,7 @@
 
 # rpv: anime video player for Windows and Linux that cleans compression damage on the GPU
 
-rpv plays anime files from your own disk and cleans compression damage on the graphics card: blocks, banding and ringing go, grain stays, and the picture can be redrawn at 2x. Camera mode smooths pans without warping the drawings. One 42.8 MiB installer for Windows 10/11 or a 35.1 MiB Linux AppImage, no mpv shader setup. GPL-3.0-or-later, no ads, no telemetry. Install with `winget install pedronalis.rpv`, `yay -S rpv-bin` or the [latest release](https://github.com/pedronalis/rpv/releases/latest). Before/after slider: [pedronalis.github.io/rpv](https://pedronalis.github.io/rpv/).
+rpv plays anime files from your own disk and cleans compression damage on the graphics card: blocks, banding and ringing go, grain stays, and the picture can be redrawn at 2x. Camera mode smooths pans without warping the drawings. One 42.8 MiB installer for Windows 10/11 or a 35.1 MiB Linux AppImage, no mpv shader setup. GPL-3.0-or-later, no ads, no telemetry. Download it from the [latest release](https://github.com/pedronalis/rpv/releases/latest). Before/after slider: [pedronalis.github.io/rpv](https://pedronalis.github.io/rpv/).
 
 ## Download and see it
 
@@ -77,17 +77,13 @@ rpv is a complete player with restoration and motion built in. Anime4K is a set 
 
 ## Install
 
-**Windows:** download `rpv-setup.exe` (42.8 MiB) and open it, or install via Winget. A portable zip (35.7 MiB) is also on the release page.
-
-```powershell
-winget install pedronalis.rpv
-```
+**Windows:** download `rpv-setup.exe` (42.8 MiB) and open it. A portable zip (35.7 MiB) is also on the release page.
 
 Because the installer isn't Authenticode-signed yet, SmartScreen warns on first launch: click **More info**, then **Run anyway**.
 
 <p align="center"><img alt="rpv's installer" src="docs/readme/setup-en.png" width="560"></p>
 
-**Linux:** download `rpv-x86_64.AppImage` (35.1 MiB), or install `rpv-bin` from the AUR on Arch Linux (`yay -S rpv-bin`):
+**Linux:** download `rpv-x86_64.AppImage` (35.1 MiB):
 
 ```sh
 chmod +x rpv-x86_64.AppImage

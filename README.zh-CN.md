@@ -53,17 +53,13 @@ https://github.com/user-attachments/assets/54205dc0-38c2-45b1-9b82-9be3327b5637
 
 ## 安装
 
-**Windows：** 下载 `rpv-setup.exe` 并打开，或通过 Winget 安装：
-
-```powershell
-winget install pedronalis.rpv
-```
+**Windows：** 下载 `rpv-setup.exe` 并打开。
 
 安装程序尚未购买 Authenticode 代码签名，因此首次运行时 SmartScreen 会弹出提示：点击 **更多信息**，再点击 **仍要运行**。
 
 <p align="center"><img alt="rpv 安装程序" src="docs/readme/setup-zh.png" width="560"></p>
 
-**Linux：** 下载 `rpv-x86_64.AppImage`，或在 Arch Linux 上通过 AUR 安装 `rpv-bin`（`yay -S rpv-bin`）：
+**Linux：** 下载 `rpv-x86_64.AppImage` 后运行：
 
 ```sh
 chmod +x rpv-x86_64.AppImage
