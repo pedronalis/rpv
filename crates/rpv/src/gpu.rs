@@ -345,7 +345,8 @@ impl Gpu {
         let safe_from_env = env_safe.is_some();
         if safe_mode > 0 {
             if !rpv::crash_win32::is_running() {
-                rpv::crash_win32::write_startup_sentinel(env!("CARGO_PKG_VERSION"), safe_mode);
+                let app_version = rpv::crash_win32::app_version();
+                rpv::crash_win32::write_startup_sentinel(&app_version, safe_mode);
             }
             eprintln!(
                 "rpv: safe-vulkan active: level={safe_mode} reason={safe_reason:?} (set RPV_SAFE_MODE=0 to force normal)"

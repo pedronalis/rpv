@@ -5070,13 +5070,12 @@ impl ApplicationHandler for App {
         }
         rpv::crash_win32::set_startup_stage(rpv::crash_win32::Stage::GpuNew);
         if !self.opts.automated() {
+            let app_version = rpv::crash_win32::app_version();
             let sentinel = rpv::crash_win32::read_startup_sentinel();
-            self.startup_crash_escalation = rpv::crash_win32::startup_crash_escalation(
-                sentinel.as_ref(),
-                env!("CARGO_PKG_VERSION"),
-            );
+            self.startup_crash_escalation =
+                rpv::crash_win32::startup_crash_escalation(sentinel.as_ref(), &app_version);
             rpv::crash_win32::write_startup_sentinel(
-                env!("CARGO_PKG_VERSION"),
+                &app_version,
                 self.startup_crash_escalation.unwrap_or(0),
             );
         }

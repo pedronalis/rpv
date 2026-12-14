@@ -24,6 +24,11 @@ pub fn sentinel_tracking_enabled() -> bool {
 /// Maximum automatic safe-mode level (`0` = normal, `1` = Vulkan 1.3 minimal, `2` = compatibility).
 pub const MAX_SAFE_LEVEL: u8 = 2;
 
+/// Embedded release version (`RPV_VERSION`), falling back to `CARGO_PKG_VERSION` for dev builds.
+pub fn app_version() -> String {
+    crate::update::current_version().unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned())
+}
+
 /// Identifies a Vulkan GPU + driver version tuple so saved safe mode resets on driver updates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DriverId {
