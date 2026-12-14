@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>rpv vs madVR: Open-Source Vulkan Anime Player for Windows and Linux</title>
+  <meta name="description" content="Compare rpv (free GPL-3.0-or-later Rust and Vulkan 1.3 anime video player for Windows and Linux) with madVR v0.92.17 (Windows DirectShow renderer).">
+  <link rel="canonical" href="https://pedronalis.github.io/rpv/vs/madvr.html">
+  <link rel="icon" type="image/svg+xml" href="../assets/favicon.svg">
+  <meta property="og:title" content="rpv vs madVR: Open-Source Vulkan Anime Player for Windows and Linux">
+  <meta property="og:description" content="Compare rpv (free GPL-3.0-or-later Rust and Vulkan 1.3 anime video player for Windows and Linux) with madVR v0.92.17 (Windows DirectShow renderer).">
+  <meta property="og:type" content="article">
+  <meta property="og:url" content="https://pedronalis.github.io/rpv/vs/madvr.html">
+  <meta property="og:image" content="https://pedronalis.github.io/rpv/assets/og-preview.png">
+  <meta property="og:image:width" content="1280">
+  <meta property="og:image:height" content="640">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="rpv vs madVR: Open-Source Vulkan Anime Player for Windows and Linux">
+  <meta name="twitter:description" content="Compare rpv (free GPL-3.0-or-later Rust and Vulkan 1.3 anime video player for Windows and Linux) with madVR v0.92.17 (Windows DirectShow renderer).">
+  <meta name="twitter:image" content="https://pedronalis.github.io/rpv/assets/og-preview.png">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "SoftwareApplication",
+        "name": "rpv",
+        "applicationCategory": "MultimediaApplication",
+        "applicationSubCategory": "VideoPlayer",
+        "operatingSystem": "Windows 10, Windows 11, Linux x86_64",
+        "softwareVersion": "2026.12.12",
+        "dateModified": "2026-12-14",
+        "fileSize": "49.0 MiB",
+        "softwareRequirements": "Vulkan 1.3 capable GPU, 64-bit Windows 10/11 or Linux with glibc 2.35+",
+        "inLanguage": ["en", "pt-BR", "zh-CN", "ja"],
+        "url": "https://pedronalis.github.io/rpv/",
+        "downloadUrl": "https://github.com/pedronalis/rpv/releases/tag/v2026.12.12",
+        "codeRepository": "https://github.com/pedronalis/rpv",
+        "license": "https://github.com/pedronalis/rpv/blob/main/LICENSE",
+        "screenshot": "https://pedronalis.github.io/rpv/assets/og-preview.png",
+        "offers": {
+          "@type": "Offer",
+          "price": "0",
+          "priceCurrency": "USD"
+        },
+        "featureList": [
+          "Real-time 2x Vulkan neural anime restoration with grain preservation",
+          "Camera-aware motion interpolation alongside Full RIFE 4.26 mode",
+          "Native Rust demuxers, software decoders, and Vulkan Video hardware decode",
+          "Built-in ASS/SSA, SRT, WebVTT, PGS, VobSub, and DVB subtitle rendering"
+        ]
+      },
+      {
+        "@type": "BreadcrumbList",
+        "itemListElement": [
+          { "@type": "ListItem", "position": 1, "name": "rpv", "item": "https://pedronalis.github.io/rpv/" },
+          { "@type": "ListItem", "position": 2, "name": "rpv vs madVR", "item": "https://pedronalis.github.io/rpv/vs/madvr.html" }
+        ]
+      }
+    ]
+  }
+  </script>
+  <style>
+    :root {
+      --bg: #0b0b0c; --surface: #131316; --surface-2: #1a1a1f;
+      --border: #26262b; --text: #f3f1ec; --muted: #a6a39d; --accent: #ecb86e;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { background: var(--bg); color: var(--text); font-family: -apple-system, BlinkMacSystemFont, "Inter", sans-serif; line-height: 1.55; }
+    .wrap { max-width: 980px; margin: 0 auto; padding: 28px 20px 56px; }
+    nav { display: flex; flex-wrap: wrap; gap: 14px; margin-bottom: 24px; font-size: 14px; }
+    nav a { color: var(--muted); text-decoration: none; }
+    nav a:hover { color: var(--accent); }
+    h1 { font-size: clamp(26px, 4vw, 34px); line-height: 1.2; margin-bottom: 12px; overflow-wrap: anywhere; }
+    .lead { color: var(--muted); font-size: 17px; max-width: 72ch; margin-bottom: 20px; }
+    .cta-row { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 28px; }
+    .btn { display: inline-flex; padding: 9px 15px; border-radius: 8px; border: 1px solid var(--border); background: var(--surface); color: var(--text); text-decoration: none; font-size: 14px; font-weight: 600; }
+    .btn.primary { background: var(--accent); border-color: var(--accent); color: #0b0b0c; }
+    section { margin-top: 26px; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 20px; }
+    h2 { font-size: 20px; margin-bottom: 10px; color: var(--text); }
+    p { color: var(--muted); margin-bottom: 12px; max-width: 74ch; overflow-wrap: anywhere; }
+    p:last-child { margin-bottom: 0; }
+    p a { color: var(--accent); }
+    .note { font-size: 13px; margin-top: 12px; }
+    .table-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; max-width: 100%; margin-top: 12px; }
+    table { width: 100%; border-collapse: collapse; font-size: 14px; }
+    th, td { border: 1px solid var(--border); padding: 9px 11px; text-align: left; overflow-wrap: anywhere; vertical-align: top; }
+    th { color: var(--accent); background: var(--surface-2); font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; }
+    td { color: var(--text); }
+    td:first-child { color: var(--muted); font-weight: 600; }
+    figure { margin: 0 0 6px; max-width: 100%; }
+    figure img { display: block; width: 100%; max-width: 100%; height: auto; border-radius: 10px; border: 1px solid var(--border); }
+    figcaption { color: var(--muted); font-size: 13px; margin-top: 8px; max-width: 74ch; overflow-wrap: anywhere; }
+    code { font-family: ui-monospace, Menlo, monospace; font-size: 12px; background: var(--surface-2); padding: 2px 5px; border-radius: 5px; border: 1px solid var(--border); color: var(--text); overflow-wrap: anywhere; }
+    pre { background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px; padding: 12px 14px; margin: 12px 0; white-space: pre-wrap; overflow-wrap: anywhere; max-width: 100%; }
+    pre code { background: none; border: 0; padding: 0; font-size: 13px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <nav aria-label="Breadcrumb">
+      <a href="../index.html">rpv Home</a>
+      <a href="../blog/psnr-and-gpu-clocks.html">Engineering Blog</a>
+      <a href="svp.html">vs SVP</a>
+      <a href="anime4k.html">vs Anime4K</a>
+      <a href="vlc-mpv.html">vs VLC &amp; mpv</a>
+      <a href="https://github.com/pedronalis/rpv">GitHub (GPL-3.0-or-later)</a>
+    </nav>
+
+    <main>
+      <h1>rpv vs madVR: an open-source Vulkan anime player for Windows and Linux</h1>
+      <p class="lead">madVR is a closed-source DirectShow video renderer for Windows, widely paired with MPC-HC for NGU upscaling and HDR tone mapping. rpv is a standalone GPL-3.0-or-later player written in Rust and Vulkan 1.3 that runs on both Windows and Linux without DirectShow filter chains.</p>
+      <div class="cta-row">
+        <a class="btn primary" href="https://github.com/pedronalis/rpv/releases/latest/download/rpv-setup.exe">Download Windows installer (49.0 MiB)</a>
+        <a class="btn" href="https://github.com/pedronalis/rpv/releases/latest/download/rpv-x86_64.AppImage">Linux AppImage (41.3 MiB)</a>
+        <a class="btn" href="../index.html">Interactive 1440p comparison</a>
+      </div>
+      <figure>
+        <img src="../assets/720p-rpv.webp" alt="720p anime frame restored 2x by rpv to 1440p keeping native grain" width="2560" height="1440">
+        <figcaption>720p compressed anime restored 2x in rpv's linear rgba16f Vulkan 1.3 pipeline, captured at 1440p.</figcaption>
+      </figure>
+
+      <section>
+        <h2>Standalone player vs DirectShow renderer</h2>
+        <p>madVR is not a standalone video player. To use it on Windows, you install a DirectShow host player (commonly MPC-HC with LAV Filters), unzip madVR, run <code>install.bat</code> with administrator rights, select madVR as the renderer, and tune upscaling, artifact removal, and display profiles across its settings dialog.</p>
+        <p>rpv is a single binary stack with zero external codecs or DirectShow registration. Its Rust demuxers, software decoders, Vulkan Video hardware decoder, linear <code>rgba16f</code> restoration shaders, motion interpolation (Camera and Full RIFE 4.26 modes), and ASS/SSA subtitle renderer all run inside one window on Windows 10/11 and Linux.</p>
+      </section>
+
+      <section>
+        <h2>License, platform, and feature comparison</h2>
+        <div class="table-wrap"><table>
+          <thead>
+            <tr><th>Feature</th><th>rpv v2026.12.12</th><th>madVR (v0.92.17 / test builds)</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>What it is</td><td>Standalone local video player</td><td>DirectShow video renderer used inside MPC-HC or compatible host players</td></tr>
+            <tr><td>License and source</td><td>GPL-3.0-or-later; source, WGSL shaders, and weights on GitHub</td><td>Freeware for personal use; closed source</td></tr>
+            <tr><td>Operating systems</td><td>Windows 10/11 64-bit, Linux x86_64 (glibc 2.35+)</td><td>Windows only (DirectShow / Direct3D 9 GPU path)</td></tr>
+            <tr><td>Setup</td><td>One Windows installer (49.0 MiB), portable zip, or Linux AppImage (41.3 MiB)</td><td>Host player + LAV Filters + unzip madVR + admin <code>install.bat</code></td></tr>
+            <tr><td>Anime restoration</td><td>2x neural redraw + block/banding/ringing cleanup with per-tile grain guard (4.3 ms on RTX 3080 Ti)</td><td>NGU scaling, reduce compression artifacts, debanding, and sharpening options</td></tr>
+            <tr><td>Motion interpolation</td><td>Built-in Camera mode (pans only, <code>CamFlow v1</code>) and Full mode (RIFE 4.26)</td><td>Smooth motion frame blending (no neural RIFE / camera-pan separation)</td></tr>
+            <tr><td>HDR and 3DLUT</td><td>Basic playback only; advanced HDR tone mapping not documented</td><td>Extensive HDR dynamic tone mapping, 3DLUT calibration, and projector profiles</td></tr>
+            <tr><td>Subtitles</td><td>Built-in ASS/SSA, SRT, WebVTT, PGS, VobSub, and DVB</td><td>Handled by the host player / XySubFilter</td></tr>
+          </tbody>
+        </table></div>
+        <p class="note">madVR details verified from madshi.net release v0.92.17 documentation on 2026-12-14. No comparative visual benchmark between madVR NGU and rpv has been run yet.</p>
+      </section>
+
+      <section>
+        <h2>When madVR still makes sense</h2>
+        <p>Stay on MPC-HC + madVR if you run a Windows home theater PC and rely on madVR's HDR dynamic tone mapping, custom 3DLUT display calibration, projector controls, or an existing DirectShow audio/video filter graph. rpv does not implement 3DLUT calibration or madVR-style HDR tone mapping.</p>
+        <p>Choose rpv if you want an open-source (GPL-3.0-or-later) player that runs identically on Linux and Windows, cleans compressed 480p and 720p anime while keeping film grain without configuring DirectShow, or smooths anime camera pans with Camera mode.</p>
+      </section>
+
+      <section>
+        <h2>Install rpv and verify the signature</h2>
+        <p>Every release on <a href="https://github.com/pedronalis/rpv/releases/latest">GitHub</a> publishes Windows and Linux binaries alongside an Ed25519-signed <code>SHA256SUMS.txt</code>:</p>
+        <pre><code>openssl pkeyutl -verify -pubin -inkey rpv-release.pub -rawin -in SHA256SUMS.txt -sigfile SHA256SUMS.txt.sig
+sha256sum -c --ignore-missing SHA256SUMS.txt</code></pre>
+        <p>Also compare rpv with <a href="anime4k.html">mpv + Anime4K</a>, <a href="svp.html">SVP</a>, and <a href="vlc-mpv.html">VLC, mpv, and MPC-HC</a>, or read the <a href="../blog/psnr-and-gpu-clocks.html">engineering post-mortem</a>.</p>
+      </section>
+    </main>
+  </div>
+</body>
+</html>
