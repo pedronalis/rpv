@@ -495,11 +495,11 @@ impl Decoder {
         self.pump(time, true, 16)
     }
     fn fill_one(&mut self, output_stalled: bool) -> Result<()> {
-        self.pump_for(self.audio.clock(), false, 1, None, output_stalled)
+        self.pump_for(self.audio.clock(), false, 1, None, output_stalled, 0.25)
             .map(drop)
     }
     fn pump(&mut self, time: f64, present: bool, limit: usize) -> Result<()> {
-        self.pump_for(time, present, limit, None, false).map(drop)
+        self.pump_for(time, present, limit, None, false, 0.25).map(drop)
     }
     fn decode_subtitle_packet(&mut self, packet: &Packet, addition: Option<&[u8]>, time: f64) {
         let Some(stream) = self
@@ -657,6 +657,7 @@ impl Decoder {
         }
     }
     /// `pump` that also returns, false, at `until` once it has read a packet; true when done.
+    /// A presenting pump is done once a picture more than `reserve` seconds past `time` is decoded.
     fn pump_for(
         &mut self,
         time: f64,
@@ -664,6 +665,7 @@ impl Decoder {
         limit: usize,
         until: Option<Instant>,
         output_stalled: bool,
+        reserve: f64,
     ) -> Result<bool> {
         let mut read = false;
         if self.still_due {
@@ -703,7 +705,7 @@ impl Decoder {
                     && self
                         .pending
                         .back()
-                        .is_some_and(|f| seconds(f.pts(), self.time_base) > time + 0.25)
+                        .is_some_and(|f| seconds(f.pts(), self.time_base) > time + reserve)
             {
                 self.maybe_recover_subtitles(time);
                 self.drain_pending_subtitles(time);
@@ -1074,9 +1076,10 @@ impl Decoder {
         Ok(time)
     }
     /// Decodes toward the target for about `slice`, at least one packet; true once it is there.
-    /// Steps until true give the same picture and state as `advance(time)` in one call.
+    /// Steps until true give the same picture as `advance(time)` in one call; they stop at the
+    /// first picture past the target, so playback resumes without a 0.25 s decode reserve.
     pub(crate) fn seek_step(&mut self, time: f64, slice: Duration) -> Result<bool> {
-        self.pump_for(time, true, 16, Some(Instant::now() + slice), false)
+        self.pump_for(time, true, 16, Some(Instant::now() + slice), false, 0.0)
     }
     /// Ends the seek begun last, landed or not: the discard stops and the pause state returns.
     pub(crate) fn seek_end(&mut self) {
@@ -1280,6 +1283,23 @@ mod seek_parity_tests {
         assert!(
             fast * 3 < slow,
             "keyframe seek {fast} packets, exact {slow}"
+        );
+    }
+
+    #[test]
+    fn a_stepped_seek_resumes_once_the_picture_after_the_target_is_decoded() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-data/controls.mkv");
+        let mut media = Decoder::open(&path).unwrap();
+        // Just past the 56.028 s keyframe, as an arrow lands.
+        let target = media.seek_begin(56.028 + 1e-6).unwrap();
+        while !media.seek_step(target, Duration::ZERO).unwrap() {}
+        media.seek_end();
+        let landed = seconds(media.current.as_ref().unwrap().pts(), media.time_base);
+        assert!((landed - 56.028).abs() < 1e-3, "{landed}");
+        assert!(
+            media.pending.len() <= 2,
+            "{} pictures decoded past the target before resuming",
+            media.pending.len()
         );
     }
 
