@@ -197,6 +197,26 @@ pub struct UiData {
     pub version: Option<String>,
     /// Live auto-update state shown on the start screen and in settings.
     pub update: UpdateUi,
+    /// The measuring screen over the first video on a card not fitted yet.
+    pub fit: Option<FitView>,
+}
+
+/// The measuring screen: the card's load as it is measured, the settings given up where they
+/// fell, and the pair that fits.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FitView {
+    /// Seconds since the screen came up, a whole number of ticks.
+    pub t: f32,
+    /// Seconds between two samples of `trace`.
+    pub tick: f32,
+    /// The load, a share of the card's time per picture: 0.8 is the limit.
+    pub trace: Vec<f32>,
+    /// The choices given up: the sample they fell at, their setting and the choice.
+    pub drops: Vec<(usize, crate::settings::Key, usize)>,
+    /// Movement and image that fit, once found.
+    pub settled: Option<(usize, usize)>,
+    /// 0 to 1 from the fit to the video's start.
+    pub hold: f32,
 }
 
 /// One file left unfinished, on the start screen.

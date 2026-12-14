@@ -5,14 +5,19 @@
 //!
 //! shortcut: fitted once, on the first video's size; a 4K file after a 1080p one can weigh more.
 //! Measure per resolution if that shows up in use.
+//! shortcut: the fit only steps down, so a new, stronger card keeps what the old one was cut
+//! to (and a hybrid laptop refits on each switch). Remember a fit per card if that shows up.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-/// Playing time before each stretch is measured: the card wakes up, a new graph settles.
-const WARM: Duration = Duration::from_secs(2);
-/// The stretch measured.
-const WINDOW: Duration = Duration::from_secs(3);
+/// Playing time before each stretch is measured: the card wakes up (0.3-0.45 s), a new graph
+/// settles.
+const WARM: Duration = Duration::from_secs(1);
+/// The stretch measured: about 120 refreshes at 60 Hz, short because the viewer waits for it.
+const WINDOW: Duration = Duration::from_secs(2);
+/// How long the screen shows the settings that fit before the video starts again.
+const HOLD: Duration = Duration::from_millis(2400);
 /// The busy share the settings fit under.
 const LIMIT: f32 = 0.8;
 /// A gap between refreshes this long (a minimised window, a stall) breaks the stretch.
@@ -22,6 +27,10 @@ const IMAGE_FLOOR: usize = 1;
 /// The interpolation choice Camera: from it up, in-between pictures are built every `stride`
 /// refreshes, so a card that cannot keep up builds them too seldom rather than late.
 const STRIDED: usize = 2;
+/// The longest the fit waits in all for engines being built before it measures anyway. A first run
+/// compiles everything cold: the motion engine alone took 22 s on a loaded i9 (14/12), longer
+/// on a laptop, and stepping it down mid-build stalls the window until the build ends.
+const SETTLE: Duration = Duration::from_secs(60);
 /// Stretches in a row with no reading (no timestamps, draws stopped inside the stretch) before
 /// the fit gives up and keeps the choices.
 const MISSES: u32 = 3;
@@ -55,9 +64,27 @@ pub struct Fit {
     thin: u32,
     /// Stretches in a row that gave no reading.
     misses: u32,
+    /// The measuring screen was put up (see [`Screen`]): once, for the first video.
+    pub screened: bool,
+    /// Time spent waiting for engines being built, across the whole fit, and since when it waits.
+    waited: Duration,
+    wait_from: Option<Instant>,
 }
 
 impl Fit {
+    /// Whether to wait, `settling` saying an engine for the choices on is still being built: its
+    /// load is not theirs, and a step now would wait for the build and hold up the window.
+    /// The wait counts only while `settling`, so a paused video adds nothing to it.
+    pub fn waits(&mut self, now: Instant, settling: bool) -> bool {
+        if let Some(from) = self.wait_from.take() {
+            self.waited += now.duration_since(from);
+        }
+        if !settling || self.waited >= SETTLE {
+            return false;
+        }
+        self.wait_from = Some(now);
+        true
+    }
     /// One refresh. `playing`: a video plays at normal speed, not held; `thin`: in-between
     /// pictures come too seldom to add to the file's own; `interp` and `image`: the choices on
     /// now, `interp` 0 when no interpolation runs; `busy` reads the card's busy share and starts a
@@ -79,7 +106,10 @@ impl Fit {
             return None;
         }
         match self.phase {
-            Phase::Idle => self.phase = Phase::Warm(now + WARM),
+            Phase::Idle => {
+                eprintln!("rpv: fit: warming up");
+                self.phase = Phase::Warm(now + WARM)
+            }
             Phase::Warm(until) if now >= until => {
                 busy();
                 self.phase = Phase::Measure(now + WINDOW);
@@ -96,6 +126,7 @@ impl Fit {
                 let share = busy();
                 self.misses = if share.is_some() { 0 } else { self.misses + 1 };
                 if share.is_none() && self.misses < MISSES {
+                    eprintln!("rpv: fit: no reading, measuring again");
                     return None;
                 }
                 let over = share.is_some_and(|b| b > LIMIT);
@@ -116,6 +147,99 @@ impl Fit {
             }
         }
         None
+    }
+}
+
+/// The screen the first video plays under while the card is measured: the video runs muted
+/// from where it opened, and starts again there once the settings fit.
+pub struct Screen {
+    pub since: Instant,
+    /// Where the video opened, in seconds: it starts again from there.
+    pub start: f64,
+    /// Whether the sound was muted before the screen muted it.
+    pub muted: bool,
+    /// When the settings fit.
+    pub settled: Option<Instant>,
+    /// The load drawn on the screen, one sample per [`TICK`].
+    trace: Vec<f32>,
+    /// The choices given up: the sample they fell at, their setting and the choice.
+    drops: Vec<(usize, crate::settings::Key, usize)>,
+    /// The last busy share read, and the tick the next is read at.
+    target: Option<f32>,
+    read_at: usize,
+}
+
+/// Seconds between two samples of the screen's line: the screen is drawn again at this pace.
+pub const TICK: Duration = Duration::from_nanos(1_000_000_000 / 30);
+/// Ticks between two reads of the card for the line: about a quarter second, several pictures.
+const READ_TICKS: usize = 8;
+
+impl Screen {
+    pub fn new(now: Instant, start: f64, muted: bool) -> Self {
+        Self {
+            since: now,
+            start,
+            muted,
+            settled: None,
+            trace: Vec::new(),
+            drops: Vec::new(),
+            target: None,
+            read_at: 0,
+        }
+    }
+    /// The line moves on once a [`TICK`] is due, eased toward the card's busy share that `load`
+    /// reads every [`READ_TICKS`] (a tick alone may hold no new picture); with no reading the
+    /// line holds.
+    pub fn sample(&mut self, now: Instant, load: impl FnOnce() -> Option<f32>) {
+        let due =
+            (now.saturating_duration_since(self.since).as_secs_f64() / TICK.as_secs_f64()) as usize;
+        if self.trace.len() > due {
+            return;
+        }
+        if due >= self.read_at {
+            self.read_at = due + READ_TICKS;
+            self.target = load().or(self.target);
+        }
+        // No reading yet: the line starts level at the first one, not climbing from zero.
+        let Some(target) = self.target else {
+            return;
+        };
+        let last = self.trace.last().copied().unwrap_or(target);
+        // A step down lands at once; the jitter between steps is eased.
+        let next = if (target - last).abs() > 0.15 {
+            target
+        } else {
+            last + (target - last) * 0.25
+        };
+        while self.trace.len() <= due {
+            self.trace.push(next);
+        }
+    }
+    /// `key` gave up its choice `from` at this point of the line.
+    pub fn dropped(&mut self, key: crate::settings::Key, from: usize) {
+        self.drops
+            .push((self.trace.len().saturating_sub(1), key, from));
+    }
+    /// What the screen draws at `now`, with `settled` the movement and image on once it fits.
+    pub fn view(&self, now: Instant, settled: (usize, usize)) -> crate::ui::FitView {
+        let tick = TICK.as_secs_f32();
+        crate::ui::FitView {
+            t: self.trace.len().saturating_sub(1) as f32 * tick,
+            tick,
+            trace: self.trace.clone(),
+            drops: self.drops.clone(),
+            settled: self.settled.map(|_| settled),
+            // In whole ticks, so the screen is drawn again no faster than its line moves.
+            hold: self.settled.map_or(0.0, |at| {
+                let steps = (HOLD.as_secs_f32() / tick).round();
+                let held = now.saturating_duration_since(at).as_secs_f32() / tick;
+                held.floor().min(steps) / steps
+            }),
+        }
+    }
+    /// Whether the settings that fit were shown long enough for the video to start.
+    pub fn over(&self, now: Instant) -> bool {
+        self.settled.is_some_and(|at| now >= at + HOLD)
     }
 }
 
@@ -140,6 +264,7 @@ pub fn chosen_by_hand(key: crate::settings::Key) -> bool {
 }
 
 /// `RPV_TEST_FIT_SCALE=<n>`: multiplies the measured share, to fit a weak card on a strong one.
+/// A strong card clocks down under a light load, so its share falls less than the load does.
 pub fn test_scale() -> f32 {
     static SCALE: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
     *SCALE.get_or_init(|| {
@@ -164,11 +289,11 @@ pub fn fitted(settings: &Path, card: &str) -> bool {
 /// or an update from before the fit), a picture or interpolation choice already saved there is
 /// the viewer's own and stays. Once a marker exists, its card decides (see [`fitted`]).
 pub fn may_fit(settings: &Path) -> bool {
-    use crate::settings::{Key, setting};
+    use crate::settings::setting;
     marker(settings).exists()
         || !std::fs::read_to_string(settings).is_ok_and(|text| {
             text.lines().any(|line| {
-                setting(line).is_some_and(|(key, _)| matches!(key, Key::Interp | Key::ImageQuality))
+                setting(line).is_some_and(|(key, _)| chosen_by_hand(key))
             })
         })
 }
@@ -193,6 +318,9 @@ mod tests {
 
     const CAMERA: usize = 2;
     const REDRAWN: usize = 4;
+
+    /// Warm-up and window, in milliseconds.
+    const WHOLE: u64 = (WARM.as_millis() + WINDOW.as_millis()) as u64;
 
     /// Feeds refreshes every 10 ms for `ms` milliseconds; the first step it returns, if any.
     fn play(
@@ -221,7 +349,7 @@ mod tests {
         let mut on = (CAMERA, REDRAWN);
         let mut steps = vec![];
         for _ in 0..8 {
-            let (step, reading) = play(&mut fit, &mut at, 6_000, false, on, 0.95).unwrap();
+            let (step, reading) = play(&mut fit, &mut at, 2 * WHOLE, false, on, 0.95).unwrap();
             assert_eq!(reading, "busy 0.95");
             match step {
                 Step::Interp(i) => on.0 = i,
@@ -248,7 +376,14 @@ mod tests {
     fn a_card_that_keeps_up_changes_nothing_after_warm_up_and_one_stretch() {
         let (mut fit, mut at) = (Fit::default(), Instant::now());
         assert_eq!(
-            play(&mut fit, &mut at, 4_900, false, (CAMERA, REDRAWN), 0.5),
+            play(
+                &mut fit,
+                &mut at,
+                WHOLE - 100,
+                false,
+                (CAMERA, REDRAWN),
+                0.5
+            ),
             None
         );
         let (step, reading) = play(&mut fit, &mut at, 200, false, (CAMERA, REDRAWN), 0.5).unwrap();
@@ -260,7 +395,14 @@ mod tests {
     fn a_pause_drops_the_stretch_and_the_warm_up_starts_over() {
         let (mut fit, mut at) = (Fit::default(), Instant::now());
         assert_eq!(
-            play(&mut fit, &mut at, 4_000, false, (CAMERA, REDRAWN), 0.95),
+            play(
+                &mut fit,
+                &mut at,
+                WHOLE - 500,
+                false,
+                (CAMERA, REDRAWN),
+                0.95
+            ),
             None
         );
         at += Duration::from_millis(10);
@@ -269,19 +411,40 @@ mod tests {
             None
         );
         assert_eq!(
-            play(&mut fit, &mut at, 4_900, false, (CAMERA, REDRAWN), 0.95),
+            play(
+                &mut fit,
+                &mut at,
+                WHOLE - 100,
+                false,
+                (CAMERA, REDRAWN),
+                0.95
+            ),
             None
         );
         assert!(play(&mut fit, &mut at, 200, false, (CAMERA, REDRAWN), 0.95).is_some());
         // A minimised window (no refreshes) breaks it the same way.
         let (mut fit, mut at) = (Fit::default(), Instant::now());
         assert_eq!(
-            play(&mut fit, &mut at, 4_000, false, (CAMERA, REDRAWN), 0.95),
+            play(
+                &mut fit,
+                &mut at,
+                WHOLE - 500,
+                false,
+                (CAMERA, REDRAWN),
+                0.95
+            ),
             None
         );
         at += Duration::from_secs(1);
         assert_eq!(
-            play(&mut fit, &mut at, 4_900, false, (CAMERA, REDRAWN), 0.95),
+            play(
+                &mut fit,
+                &mut at,
+                WHOLE - 100,
+                false,
+                (CAMERA, REDRAWN),
+                0.95
+            ),
             None
         );
     }
@@ -291,12 +454,13 @@ mod tests {
     #[test]
     fn camera_built_too_seldom_steps_down_but_steady_does_not() {
         let (mut fit, mut at) = (Fit::default(), Instant::now());
-        let (step, reading) = play(&mut fit, &mut at, 6_000, true, (CAMERA, REDRAWN), 0.6).unwrap();
+        let (step, reading) =
+            play(&mut fit, &mut at, 2 * WHOLE, true, (CAMERA, REDRAWN), 0.6).unwrap();
         assert_eq!(
             (step, reading.as_str()),
             (Step::Interp(1), "busy 0.60 thin")
         );
-        let (step, _) = play(&mut fit, &mut at, 6_000, true, (1, REDRAWN), 0.6).unwrap();
+        let (step, _) = play(&mut fit, &mut at, 2 * WHOLE, true, (1, REDRAWN), 0.6).unwrap();
         assert_eq!(step, Step::Done);
     }
 
@@ -314,6 +478,56 @@ mod tests {
         assert_eq!((step, reading.as_str()), (Step::Done, "busy ?"));
         // Three stretches, each warm-up and window long: one reading lost to a still shot does not end it.
         assert!(at.duration_since(start) >= 3 * (WARM + WINDOW));
+    }
+
+    /// The screen lets the video start a hold after the settings fit, never before.
+    #[test]
+    fn the_line_starts_level_and_a_step_down_lands_at_once() {
+        let at = Instant::now();
+        let mut screen = Screen::new(at, 0.0, false);
+        let tick = |n: u32| at + TICK * n;
+        let r = READ_TICKS as u32;
+        screen.sample(tick(0), || None);
+        assert!(screen.trace.is_empty());
+        // Between reads the card is not read again.
+        screen.sample(tick(r - 1), || unreachable!());
+        screen.sample(tick(r), || Some(1.2));
+        assert!(screen.trace.iter().all(|&l| l == 1.2));
+        screen.sample(tick(2 * r), || Some(1.22));
+        assert!((screen.trace[2 * r as usize] - 1.205).abs() < 1e-4);
+        // Eased toward the reading on the ticks between.
+        screen.sample(tick(2 * r + 1), || unreachable!());
+        assert!(screen.trace[2 * r as usize + 1] > 1.205);
+        screen.sample(tick(3 * r), || Some(0.5));
+        assert_eq!(screen.trace[3 * r as usize], 0.5);
+        // No reading: the line holds.
+        screen.sample(tick(4 * r), || None);
+        assert_eq!(screen.trace[4 * r as usize], 0.5);
+    }
+
+    #[test]
+    fn the_fit_waits_for_an_engine_being_built_but_not_forever() {
+        let at = Instant::now();
+        let mut fit = Fit::default();
+        assert!(!fit.waits(at, false));
+        assert!(fit.waits(at, true));
+        assert!(fit.waits(at + SETTLE / 2, true));
+        // A build that ended and a new one: the budget is shared, not started again.
+        assert!(!fit.waits(at + SETTLE / 2, false));
+        assert!(fit.waits(at + SETTLE * 3, true));
+        assert!(fit.waits(at + SETTLE * 3 + SETTLE / 4, true));
+        assert!(!fit.waits(at + SETTLE * 3 + SETTLE / 2, true));
+        assert!(!fit.waits(at + SETTLE * 5, true));
+    }
+
+    #[test]
+    fn the_screen_holds_the_settled_choices_before_the_video_starts() {
+        let at = Instant::now();
+        let mut screen = Screen::new(at, 12.5, false);
+        assert!(!screen.over(at + Duration::from_secs(30)));
+        screen.settled = Some(at + Duration::from_secs(3));
+        assert!(!screen.over(at + Duration::from_secs(3) + HOLD / 2));
+        assert!(screen.over(at + Duration::from_secs(3) + HOLD));
     }
 
     #[test]
@@ -351,6 +565,9 @@ mod tests {
         std::fs::write(&conf, "sub-size=large\n# interp=off\n").unwrap();
         assert!(may_fit(&conf));
         std::fs::write(&conf, "sub-size=large\ninterp=all\n").unwrap();
+        assert!(!may_fit(&conf));
+        // Any picture key the viewer saved counts, not only the ladder's own.
+        std::fs::write(&conf, "image-neural=anime\n").unwrap();
         assert!(!may_fit(&conf));
         // The fit's own steps saved before it was cut short: it resumes on the next run.
         mark_started(&conf, "8086:8a52").unwrap();

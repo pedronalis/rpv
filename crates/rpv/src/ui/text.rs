@@ -246,6 +246,8 @@ messages! {
     Audio => ["Áudio", "Audio", "音频", "音声"],
     NoAudio => ["Sem áudio", "No audio", "无音频", "音声なし"],
     NoSubtitles => ["Sem legenda", "No subtitles", "无字幕", "字幕なし"],
+    FitTitle => ["Ajustando à sua placa", "Fitting to your graphics card", "正在适配你的显卡", "グラフィックカードに合わせています"],
+    FitNote => ["Só desta vez.", "Just this once.", "仅此一次。", "今回だけです。"],
     Muted => ["Mudo", "Muted", "静音", "ミュート"],
     SeekMinutes => ["{} min", "{} min", "{} 分钟", "{} 分"],
     SeekSeconds => ["{} s", "{} s", "{} 秒", "{} 秒"],

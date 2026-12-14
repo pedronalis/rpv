@@ -3673,7 +3673,8 @@ fn build_on_threads<J: Copy + Send, T: Send>(
 
 /// Nice +5 for a build worker, which otherwise inherits the render thread's priority and
 /// competes with presentation while a cold driver cache compiles.
-fn lower_priority() {
+/// Lowers the calling thread's priority, so a compile never takes the CPU from playback.
+pub fn lower_priority() {
     #[cfg(target_os = "linux")]
     // SAFETY: get/setpriority on this thread's own id take scalars and retain no memory.
     unsafe {

@@ -408,6 +408,13 @@ impl Interp {
     pub fn preparing(&self) -> bool {
         self.building.is_some()
     }
+    /// The build itself is still running. A finished build waits for the next draw that needs
+    /// it (in "rife2x" a decoded frame may never ask), so the fit cannot wait on `preparing`.
+    pub fn building(&self) -> bool {
+        self.building
+            .as_ref()
+            .is_some_and(|(build, _, _)| !build.is_finished())
+    }
     /// What a draw of a new picture costs on the device, the image graph included, and the
     /// network slice every refresh carries: each built picture is one draw, so they are built
     /// only as often as the card can draw them beside the slices.

@@ -1525,9 +1525,33 @@ impl Motion {
                 .map(|_| std::sync::Mutex::new(None))
                 .collect();
             let workers = jobs.len().min(4);
+            // Off Windows each worker compiles into a cache of its own, merged at the end, so
+            // the workers do not wait on one another behind the shared cache's lock (about 50 s
+            // cold, 14/12). Each starts from the shared cache's data, so a warm run still finds
+            // its pipelines there; four of them keep the copies small (24 MB each, 14/12).
+            let seed = if cfg!(windows) {
+                None
+            } else {
+                ctx.pipeline_cache_write()
+                    .filter(|cache| **cache != vk::PipelineCache::null())
+                    .and_then(|cache| ctx.device.get_pipeline_cache_data(*cache).ok())
+            };
+            let temps = std::sync::Mutex::new(Vec::new());
             std::thread::scope(|scope| {
                 for _ in 0..workers {
                     scope.spawn(|| {
+                        rpv_image_vk::production::lower_priority();
+                        let temp = seed.as_ref().map_or(vk::PipelineCache::null(), |data| {
+                            ctx.device
+                                .create_pipeline_cache(
+                                    &vk::PipelineCacheCreateInfo::default().initial_data(data),
+                                    None,
+                                )
+                                .unwrap_or(vk::PipelineCache::null())
+                        });
+                        if temp != vk::PipelineCache::null() {
+                            temps.lock().unwrap_or_else(|e| e.into_inner()).push(temp);
+                        }
                         loop {
                             let i = next_job.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             if i >= jobs.len() {
@@ -1573,14 +1597,16 @@ impl Motion {
                                             .name(name),
                                     )
                                     .layout(pipeline_layout);
-                                let cache_guard = ctx.pipeline_cache_write();
-                                let cache = cache_guard
-                                    .as_deref()
-                                    .copied()
-                                    .unwrap_or(vk::PipelineCache::null());
-                                let result =
-                                    ctx.device.create_compute_pipelines(cache, &[info], None);
-                                drop(cache_guard);
+                                let result = if temp != vk::PipelineCache::null() {
+                                    ctx.device.create_compute_pipelines(temp, &[info], None)
+                                } else {
+                                    let cache_guard = ctx.pipeline_cache_write();
+                                    let cache = cache_guard
+                                        .as_deref()
+                                        .copied()
+                                        .unwrap_or(vk::PipelineCache::null());
+                                    ctx.device.create_compute_pipelines(cache, &[info], None)
+                                };
                                 ctx.device.destroy_shader_module(module, None);
                                 match result {
                                     Ok(v) => Ok(v[0]),
@@ -1597,6 +1623,17 @@ impl Motion {
                     });
                 }
             });
+            let temps = temps.into_inner().unwrap_or_else(|e| e.into_inner());
+            if !temps.is_empty() {
+                if let Some(cache) = ctx.pipeline_cache_write()
+                    && *cache != vk::PipelineCache::null()
+                {
+                    let _ = ctx.device.merge_pipeline_caches(*cache, &temps);
+                }
+                for temp in temps {
+                    ctx.device.destroy_pipeline_cache(temp, None);
+                }
+            }
             let mut first_err = None;
             for (i, slot) in slots.into_iter().enumerate() {
                 match slot.into_inner().unwrap_or_else(|e| e.into_inner()) {

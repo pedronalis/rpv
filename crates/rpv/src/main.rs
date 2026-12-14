@@ -401,6 +401,8 @@ struct App {
     interp: rpv::interp::Interp,
     /// The first video's fit of the settings to the card, until it ends (see [`rpv::fit`]).
     fit: Option<rpv::fit::Fit>,
+    /// The screen the first video plays under, muted, while the card is measured.
+    fit_screen: Option<rpv::fit::Screen>,
     /// Hyprland's VRR state for the window's monitor.
     #[cfg(unix)]
     vrr_watch: Option<rpv::hypr_vrr::VrrWatch>,
@@ -1423,6 +1425,8 @@ impl App {
         self.seek_to(el, from + delta);
     }
     fn seek_to(&mut self, el: &ActiveEventLoop, time: f64) {
+        // The viewer's own seek ends the measuring screen where they chose.
+        self.fit_screen_off(el, false);
         self.bg_click.clear_pending_pause();
         self.selection_clock.reset();
         self.pace.reset();
@@ -2179,6 +2183,12 @@ impl App {
             gpu.set_anime_shelf(false);
             gpu.neural_new_file();
         }
+        if let (Some(screen), Some(p)) = (self.fit_screen.take(), &mut self.playback)
+            && !screen.muted
+            && p.audio.level().1
+        {
+            p.audio.mute();
+        }
         let Some(p) = self.playback.take() else {
             return;
         };
@@ -2759,10 +2769,7 @@ impl App {
         choice: Option<u8>,
     ) {
         use rpv::settings::{Key, Settings};
-        if rpv::fit::chosen_by_hand(key) && self.fit.is_some() {
-            eprintln!("rpv: fit: the viewer chose {}; keeping it", key.name());
-            self.fit_done();
-        }
+        let by_hand = rpv::fit::chosen_by_hand(key) && self.fit.is_some();
         let before = self.settings.clone();
         match key {
             Key::AudioLang | Key::SubLang => {
@@ -2808,6 +2815,11 @@ impl App {
             self.ui.notify(rpv::ui::Notice::NotApplied, Instant::now());
             return;
         }
+        // Only a change that took: a click on the choice already on leaves the fit going.
+        if by_hand {
+            eprintln!("rpv: fit: the viewer chose {}; keeping it", key.name());
+            self.fit_done();
+        }
         let changes: Vec<_> = Settings::written(key)
             .into_iter()
             .map(|k| (k, self.settings.value(k)))
@@ -2833,6 +2845,21 @@ impl App {
     fn fit_refresh(&mut self, el: &ActiveEventLoop, playing: bool) {
         use rpv::fit::Step;
         use rpv::settings::Key;
+        // A pause, another speed or the viewer's own choice ends the screen early; the fit, if
+        // still on, goes on under the video.
+        if self.fit_screen.as_ref().is_some_and(|screen| {
+            screen.over(Instant::now())
+                || (self.fit.is_none() && screen.settled.is_none())
+                || self.paused
+                || (self.speed - 1.0).abs() > 1e-3
+        }) {
+            self.fit_screen_off(el, true);
+        }
+        if let (Some(screen), Some(gpu)) = (&mut self.fit_screen, &mut self.gpu) {
+            screen.sample(Instant::now(), || {
+                gpu.busy_glance().map(|b| b * rpv::fit::test_scale())
+            });
+        }
         let (Some(fit), Some(gpu)) = (self.fit.as_mut(), self.gpu.as_mut()) else {
             return;
         };
@@ -2845,6 +2872,23 @@ impl App {
             eprintln!("rpv: fit: card {card} not fitted yet");
             fit.card = Some(card);
         }
+        // The card shows before the file opens: the screen comes with the first video.
+        // Only a moving picture: an audio file or a still never measures, so it never settles.
+        if !fit.screened
+            && playing
+            && let Some(p) = &mut self.playback
+            && !self.paused
+        {
+            fit.screened = true;
+            // The resume seek may still be landing: its target is where the video starts.
+            let start = p.seeking().unwrap_or(p.audio.clock());
+            let muted = p.audio.level().1;
+            if !muted {
+                p.audio.mute();
+            }
+            self.fit_screen = Some(rpv::fit::Screen::new(Instant::now(), start, muted));
+            eprintln!("rpv: fit: screen on at {start:.3}");
+        }
         // In-between pictures built less than twice per file picture add nothing but judder.
         let stride = self.interp.stride();
         let interpolating = gpu.image_quality_enabled() && self.interp.unavailable.is_none();
@@ -2855,13 +2899,23 @@ impl App {
                 .frame_step_ns
                 .is_some_and(|step| 2 * stride * gpu.refresh_period_ns() > step);
         let playing = playing && (self.speed - 1.0).abs() < 1e-3;
+        let settling = self.interp.building() || gpu.image_settling();
+        let playing = playing && !fit.waits(Instant::now(), settling && playing);
         // Interpolation that does not run costs nothing: stepping it down would only lose the choice.
         let interp = if interpolating {
             self.settings.active(Key::Interp)
         } else {
             0
         };
-        let image = self.settings.active(Key::ImageQuality);
+        // Nor does an image graph that is off: a step would only reopen the file for nothing.
+        let image = if gpu.image_quality_enabled() {
+            self.settings.active(Key::ImageQuality)
+        } else {
+            0
+        };
+        // shortcut: the reading holds the screen's own overlay and not the subtitles it hides;
+        // both take the same overlay pass, so a file without subtitles reads a little high.
+        // Measure without the overlay step if a card lands a step lower than it should.
         let Some((step, reading)) =
             fit.observe(playing, Instant::now(), thin, interp, image, || {
                 gpu.busy_share().map(|b| b * rpv::fit::test_scale())
@@ -2874,14 +2928,23 @@ impl App {
             Step::Image(i) => (Key::ImageQuality, i, IMAGE_NAMES[image], IMAGE_NAMES[i]),
             Step::Done => {
                 eprintln!("rpv: fit: {reading} fits");
+                if let Some(screen) = &mut self.fit_screen {
+                    screen.settled = Some(Instant::now());
+                }
                 return self.fit_done();
             }
         };
         eprintln!("rpv: fit: {reading} {} {from} -> {to}", key.name());
+        // Unmarked, a step would read as the viewer's own choice on the next run.
         if let Some(card) = &fit.card
             && let Err(e) = rpv::fit::mark_started(&self.settings_path, card)
         {
-            eprintln!("rpv: fit: marking {card}: {e}");
+            eprintln!("rpv: fit: marking {card}: {e}; stopping");
+            self.fit = None;
+            return;
+        }
+        if let Some(screen) = &mut self.fit_screen {
+            screen.dropped(key, if key == Key::Interp { interp } else { image });
         }
         // The panel's own path, without counting as the viewer's choice.
         let fit = self.fit.take();
@@ -2891,6 +2954,30 @@ impl App {
             // Left unmarked: the next run measures again.
             eprintln!("rpv: fit: {} {to} did not take; stopping", key.name());
             self.fit = None;
+        }
+    }
+    /// Takes the measuring screen away and gives the sound back; `back`: the video starts again
+    /// where it opened.
+    fn fit_screen_off(&mut self, el: &ActiveEventLoop, back: bool) {
+        let Some(screen) = self.fit_screen.take() else {
+            return;
+        };
+        // The sound comes back only if the screen took it and the viewer has not since.
+        if let Some(p) = &mut self.playback
+            && !screen.muted
+            && p.audio.level().1
+        {
+            p.audio.mute();
+        }
+        eprintln!(
+            "rpv: fit: screen off at {:.1} s, muted={}",
+            screen.since.elapsed().as_secs_f64(),
+            self.playback.as_ref().is_some_and(|p| p.audio.level().1)
+        );
+        if back {
+            self.seek_to(el, screen.start);
+            // The line fell onto the seek bar: the bar stays a moment where it landed.
+            self.ui.visible_until = Some(Instant::now() + rpv::ui::data::IDLE);
         }
     }
     /// Ends the fit and marks the card: the settings on now are the ones it keeps.
@@ -3258,6 +3345,10 @@ impl App {
     }
     /// At the end of the file: count down to the next one, or close as before.
     fn at_end(&mut self, el: &ActiveEventLoop) {
+        // A file shorter than the measure ended under the screen: unseen, it starts over.
+        if self.fit_screen.is_some() {
+            return self.fit_screen_off(el, true);
+        }
         let now = Instant::now();
         if let Some(countdown) = &mut self.ui.next {
             countdown.hold(now, self.paused);
@@ -3672,7 +3763,8 @@ impl App {
                     &self.settings.sub_style,
                 );
                 let synthetic = self.opts.text_test.is_none() && media.plain_subtitles();
-                let rich = media.rich_subtitles() || synthetic;
+                // The measuring screen covers the video: no subtitles under it.
+                let rich = (media.rich_subtitles() || synthetic) && self.fit_screen.is_none();
                 let forced_look = (synthetic
                     || (self.settings.sub_style_ass
                         && rich
@@ -3693,7 +3785,11 @@ impl App {
                     t
                 } else {
                     self.opts.text_test.clone().unwrap_or_else(|| {
-                        if rich || fixture.is_some() || self.home.is_some() {
+                        if rich
+                            || fixture.is_some()
+                            || self.home.is_some()
+                            || self.fit_screen.is_some()
+                        {
                             String::new()
                         } else {
                             media.subtitle(sub_position)
@@ -3750,6 +3846,7 @@ impl App {
                         },
                     })
                 } else if visible
+                    || self.fit_screen.is_some()
                     || self.ui.panel == rpv::ui::Panel::Info
                     || self.ui.notice_at(now).is_some()
                     || self.ui.next.is_some()
@@ -3872,6 +3969,14 @@ impl App {
                     );
                     interface.data.settings = settings;
                     interface.data.next = next;
+                    interface.data.fit = self.fit_screen.as_ref().map(|screen| {
+                        use rpv::settings::Key;
+                        let settled = (
+                            self.settings.active(Key::Interp),
+                            self.settings.active(Key::ImageQuality),
+                        );
+                        screen.view(now, settled)
+                    });
                     Some(interface)
                 } else {
                     None
@@ -4946,6 +5051,7 @@ fn ui_frame(
             dragging: None,
             version,
             update,
+            fit: None,
             lang,
             scale_factor: 1.0,
         },
@@ -6167,6 +6273,7 @@ fn main() -> ExitCode {
         #[cfg(windows)]
         hdr_win32: rpv::hdr_win32::Observer::default(),
         fit,
+        fit_screen: None,
         opts,
         window: None,
         gpu: None,

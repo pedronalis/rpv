@@ -33,6 +33,8 @@ pub(super) struct Profile {
     synth_cost: PictureCost,
     /// Device time of every draw (`0 -> 5`) against the wall clock.
     busy: Busy,
+    /// The same, read apart by the fit screen's line, so the line shows what the fit decides on.
+    glance: Busy,
 }
 
 /// The timestamps the picture cost reads: the quality draw's work, from its start through the
@@ -170,6 +172,7 @@ impl Profile {
             final_cost: PictureCost::default(),
             synth_cost: PictureCost::default(),
             busy: Busy::default(),
+            glance: Busy::default(),
         }))
     }
 
@@ -215,7 +218,10 @@ impl Profile {
                     (d as f64 * self.period as f64).round() as u64
                 };
                 let whole = span(start[0]);
-                self.busy.sample(now, whole);
+                // A draw outside the image graph may hold the swapchain wait in its span: no load.
+                let load = if costed { whole } else { 0 };
+                self.busy.sample(now, load);
+                self.glance.sample(now, load);
                 if costed {
                     if fresh {
                         self.cost.sample(now, whole);
@@ -240,7 +246,9 @@ impl Profile {
                 )?;
             }
             let d = durations(ticks, self.bits, self.period);
-            self.busy.sample(now, d[COST_FROM..COST_TO].iter().sum());
+            let load = if costed { d[COST_FROM..COST_TO].iter().sum() } else { 0 };
+            self.busy.sample(now, load);
+            self.glance.sample(now, load);
             if fresh && costed {
                 self.cost.sample(now, d[COST_FROM..COST_TO].iter().sum());
             }
@@ -285,6 +293,10 @@ impl Profile {
     /// only; none while the card is cold.
     pub(super) fn busy_share(&mut self, now: std::time::Instant) -> Option<f32> {
         self.busy.take(now)
+    }
+    /// [`Profile::busy_share`] on a stretch of its own: reading it leaves the fit's stretch whole.
+    pub(super) fn busy_glance(&mut self, now: std::time::Instant) -> Option<f32> {
+        self.glance.take(now)
     }
     /// The image graph or the picture size changed: measure anew.
     pub(super) fn forget_cost(&mut self) {
