@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Why PSNR Lied on 2x Anime Restoration, and Three Vulkan Bugs a 165 Hz Wayland Display Caught</title>
+  <meta name="description" content="Engineering notes from building rpv in Rust and Vulkan 1.3 without FFmpeg: why PSNR approved oil-paint upscales, a redrawn-fur motion bug, GPU clock drops after idle, and a silent timestamp query bug.">
+  <link rel="canonical" href="https://pedronalis.github.io/rpv/blog/psnr-and-gpu-clocks.html">
+  <link rel="icon" type="image/svg+xml" href="../assets/favicon.svg">
+  <meta property="og:title" content="Why PSNR Lied on 2x Anime Restoration, and Three Vulkan Bugs a 165 Hz Wayland Display Caught">
+  <meta property="og:description" content="Engineering notes from building rpv in Rust and Vulkan 1.3 without FFmpeg: blind visual gates, fur-coat motion tears, idle GPU clock drops, and unwritten Vulkan timer queries.">
+  <meta property="og:type" content="article">
+  <meta property="og:url" content="https://pedronalis.github.io/rpv/blog/psnr-and-gpu-clocks.html">
+  <meta property="og:image" content="https://pedronalis.github.io/rpv/assets/devto-cover-1000x420.png">
+  <meta property="og:image:width" content="1000">
+  <meta property="og:image:height" content="420">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Why PSNR Lied on 2x Anime Restoration, and Three Vulkan Bugs a 165 Hz Wayland Display Caught">
+  <meta name="twitter:description" content="Engineering notes from building rpv in Rust and Vulkan 1.3 without FFmpeg: blind visual gates, fur-coat motion tears, idle GPU clock drops, and unwritten Vulkan timer queries.">
+  <meta name="twitter:image" content="https://pedronalis.github.io/rpv/assets/devto-cover-1000x420.png">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "TechArticle",
+        "headline": "Why PSNR Lied on 2x Anime Restoration, and Three Vulkan Bugs a 165 Hz Wayland Display Caught",
+        "description": "Engineering post-mortem from building rpv, a GPL-3.0-or-later Rust and Vulkan 1.3 anime video player without FFmpeg.",
+        "author": {
+          "@type": "Person",
+          "name": "Pedro Guina Saltareli"
+        },
+        "datePublished": "2026-12-14",
+        "dateModified": "2026-12-14",
+        "image": "https://pedronalis.github.io/rpv/assets/devto-cover-1000x420.png",
+        "mainEntityOfPage": "https://pedronalis.github.io/rpv/blog/psnr-and-gpu-clocks.html",
+        "url": "https://pedronalis.github.io/rpv/blog/psnr-and-gpu-clocks.html"
+      },
+      {
+        "@type": "BreadcrumbList",
+        "itemListElement": [
+          { "@type": "ListItem", "position": 1, "name": "rpv", "item": "https://pedronalis.github.io/rpv/" },
+          { "@type": "ListItem", "position": 2, "name": "Engineering Blog", "item": "https://pedronalis.github.io/rpv/blog/psnr-and-gpu-clocks.html" }
+        ]
+      }
+    ]
+  }
+  </script>
+  <style>
+    :root {
+      --bg: #0b0b0c; --surface: #131316; --surface-2: #1a1a1f;
+      --border: #26262b; --text: #f3f1ec; --muted: #a6a39d; --accent: #ecb86e;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { background: var(--bg); color: var(--text); font-family: -apple-system, BlinkMacSystemFont, "Inter", sans-serif; line-height: 1.65; }
+    .wrap { max-width: 980px; margin: 0 auto; padding: 28px 20px 64px; }
+    nav { display: flex; flex-wrap: wrap; gap: 14px; margin-bottom: 24px; font-size: 14px; }
+    nav a { color: var(--muted); text-decoration: none; }
+    nav a:hover { color: var(--accent); }
+    article { max-width: 760px; }
+    .meta { font-size: 13px; color: var(--muted); margin-bottom: 10px; }
+    h1 { font-size: clamp(26px, 4vw, 36px); line-height: 1.2; margin-bottom: 14px; overflow-wrap: anywhere; }
+    .lead { color: var(--muted); font-size: 17px; margin-bottom: 22px; }
+    figure { margin: 22px 0; max-width: 100%; }
+    figure img { display: block; width: 100%; max-width: 100%; height: auto; border-radius: 10px; border: 1px solid var(--border); }
+    figcaption { color: var(--muted); font-size: 13px; margin-top: 8px; }
+    h2 { font-size: 22px; margin: 30px 0 12px; color: var(--text); line-height: 1.3; }
+    p { color: var(--muted); margin-bottom: 14px; overflow-wrap: anywhere; }
+    p a, li a { color: var(--accent); }
+    ul { margin: 0 0 16px 20px; color: var(--muted); }
+    li { margin-bottom: 8px; }
+    code { font-family: ui-monospace, Menlo, monospace; font-size: 12.5px; background: var(--surface-2); padding: 2px 5px; border-radius: 5px; border: 1px solid var(--border); color: var(--text); overflow-wrap: anywhere; }
+    pre { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 14px 16px; margin: 14px 0 18px; overflow-x: auto; }
+    pre code { background: none; border: 0; padding: 0; font-size: 13px; line-height: 1.5; }
+    .box { margin-top: 28px; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 18px 20px; }
+    .box h2 { margin-top: 0; font-size: 18px; }
+    .cta-row { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 14px; }
+    .btn { display: inline-flex; padding: 9px 15px; border-radius: 8px; border: 1px solid var(--border); background: var(--surface-2); color: var(--text); text-decoration: none; font-size: 14px; font-weight: 600; }
+    .btn.primary { background: var(--accent); border-color: var(--accent); color: #0b0b0c; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <nav aria-label="Breadcrumb">
+      <a href="../index.html">rpv Home</a>
+      <a href="../vs/anime4k.html">vs Anime4K</a>
+      <a href="../vs/svp.html">vs SVP</a>
+      <a href="../vs/madvr.html">vs madVR</a>
+      <a href="../vs/vlc-mpv.html">vs VLC &amp; mpv</a>
+      <a href="https://github.com/pedronalis/rpv">GitHub (GPL-3.0-or-later)</a>
+    </nav>
+
+    <article>
+      <div class="meta">2026-12-14 · Pedro Guina Saltareli · rpv v2026.12.12 (GPL-3.0-or-later)</div>
+      <h1>Why PSNR Lied on 2x Anime Restoration, and Three Vulkan Bugs a 165 Hz Wayland Display Caught</h1>
+      <p class="lead">Building rpv, a local desktop anime player in Rust and Vulkan 1.3 with no FFmpeg, turned up four bugs that automated metrics and warm microbenchmarks completely missed.</p>
+
+      <figure>
+        <img src="../assets/devto-cover-1000x420.png" alt="480p original anime frame compared to rpv 2x restoration with native grain preserved" width="1000" height="420">
+        <figcaption>480p source rendered to 1440p: original macroblocks on the left, rpv 2x restoration with native grain preserved on the right.</figcaption>
+      </figure>
+
+      <h2>The problem: 480p and 720p anime on a 1440p 165 Hz monitor</h2>
+      <p>I started writing <a href="https://github.com/pedronalis/rpv">rpv</a> because watching older compressed 480p and 720p anime on a 2560x1440 165 Hz Wayland monitor forced an annoying trade. Leave the file untouched and you stare at MPEG macroblocks, banding, and ringing. Turn on most real-time upscalers and they strip out the native animation film grain along with the compression noise, leaving painted backgrounds looking like smooth plastic.</p>
+      <p>rpv runs its own Rust demuxers and software decoders paired with Vulkan Video hardware decode (H.264, HEVC, AV1, VP9), with zero FFmpeg dependency. On the GPU side, <code>ash</code> and <code>naga</code> compile WGSL compute shaders to SPIR-V 1.3 running in a linear <code>rgba16f</code> pipeline alongside native ASS/SSA, SRT, WebVTT, PGS, VobSub, and DVB subtitle overlays.</p>
+      <p>Getting the math to pass tests was the easy part. Making it look right and hold 165 Hz pacing in real playback exposed four specific failure modes.</p>
+
+      <h2>1. PSNR and 3x zoomed crops approved an oil-paint regression</h2>
+      <p>During training of our 2x neural restoration network, one checkpoint (<code>R2T2</code>) passed numeric checks and looked cleaner in isolated 3x zoomed line crops. When I watched full episodes on a 1440p monitor, though, the backgrounds had turned into smooth oil paint. At normal viewing distance, removing subtle mid-frequency grain made the frame look artificial even when edges were sharper.</p>
+      <p>Two changes fixed this at the process and shader level:</p>
+      <ul>
+        <li><strong>Two-stage blind visual gates:</strong> every network or filter change now has to pass both 3x pixel-exact line crops and blind full-frame 1440p comparisons across both 480p and 720p sources before shipping.</li>
+        <li><strong><code>image-denoise</code> stays off by default:</strong> the Restored preset cleans 8x8 luma and 4x4 chroma blocks independently of slice QP, applies a 3 px edge-weighted dering pass locked by full 3x3 median monotonicity, and runs a two-pass luma deband plus 2x2 luma-guided chroma deband protected by an <code>hf5</code> grain detector. Across 12 grainy test scenes, measured grain ratios stayed between <code>0.985</code> and <code>1.033</code>.</li>
+      </ul>
+
+      <figure>
+        <img src="../assets/720p-rpv.webp" alt="720p anime frame restored 2x by rpv to 1440p" width="2560" height="1440">
+        <figcaption>720p output captured directly from rpv's 1440p GPU pipeline. One 2x neural pass runs in 4.3 ms on an RTX 3080 Ti (1.38 ms for the 720p network stage alone).</figcaption>
+      </figure>
+
+      <h2>2. Redrawn fur on a camera pan froze like a stationary object</h2>
+      <p>Anime characters are often animated on twos or threes (8 to 12 fps) over a 24 fps camera pan. rpv's Camera mode (<code>CamFlow v1</code>, 1.19 ms at 1080p on an RTX 3080 Ti) moves only what tracks the camera between frames and leaves character drawings stepping on their authored beats.</p>
+      <p>In a vertical pan over a character wearing a white fur-lined coat, the fur was redrawn slightly every frame, boiling by 15 to 19 code levels while riding the camera. In <code>motion.wgsl</code>, <code>match_bits</code> seeded stationary-object evidence wherever frame <code>a</code> did not match frame <code>b</code> shifted by one camera step. Because the boiling fur failed that shifted match, the warp mask grew around the collar and froze the patch at frame <code>a</code>, tearing the fur tips with a local error of 36 code levels.</p>
+      <p>The fix was one geometric check: a tile counts as stationary evidence only when frame <code>a</code> differs from frame <code>b</code> in place <em>less</em> than it differs from frame <code>b</code> shifted by one camera step (<code>stayed &lt; moved</code>). A drawing that boils while moving with the camera explains neither and rides the pan; a genuinely fixed object stays put. That dropped the local error on the coat from 36 levels to 0.2 while keeping stationary thin strokes at 20 torn pixels out of 8,184 (well under the 40-pixel test ceiling).</p>
+
+      <h2>3. Warm GPU microbenchmarks hid 2-3x clock drops after idle</h2>
+      <p>Microbenchmarks keep the GPU in its P0 performance state. Real video playback does not: while paused, or on lighter scenes where decode and shaders finish well below budget, the GPU drops into low-power clocks. When a heavy 2x restoration plus interpolation scene resumes, the card runs 2 to 3x slower for 0.30 to 0.45 seconds before boosting back up.</p>
+      <p>Moving frame-pacing verification into an isolated Hyprland compositor session caught this immediately. On an RTX 3080 Ti:</p>
+      <ul>
+        <li>The 1080p full restoration pass measured <code>7.25 ms</code> warm, but <code>28.59 ms</code> cold right after idle.</li>
+        <li>The non-neural Restored pipeline measured <code>1.77 ms</code> warm at 1080p, versus <code>9.23 ms</code> after a 2-second idle pause.</li>
+      </ul>
+      <p>Warm benchmarks alone would have approved frame budgets that drop frames right after unpausing. Automated cold-idle pacing gates and adaptive quality fallback keep restoration active and step heavy interpolation down first when GPU headroom tightens.</p>
+
+      <h2>4. The silent Vulkan timestamp query bug</h2>
+      <p>To adapt automatically to weaker GPUs on first playback, rpv reads GPU timestamps from a Vulkan query pool. Between December 12 and December 14, adaptive stride scaling silently stopped reading real timings unless <code>RPV_GPU_PROFILE</code> was enabled.</p>
+      <p>The root cause was a batched <code>get_query_pool_results</code> call reading queries <code>0..=5</code> without <code>VK_QUERY_RESULT_WAIT_BIT</code>. When the optional stage profiler was off, the draw only wrote timestamps <code>0</code> and <code>3..=5</code>. Queries <code>1..=2</code> stayed unwritten and returned <code>VK_NOT_READY</code>, which <code>ash</code> turned into <code>Err</code> and caused the whole timing read to abort quietly every frame. Restricting the read range to only the timestamps written in the active mode fixed both adaptive pacing and first-video card fitting.</p>
+
+      <div class="box">
+        <h2>What shipped in v2026.12.12 and disclosure</h2>
+        <p>All of these fixes are in <a href="https://github.com/pedronalis/rpv/releases/tag/v2026.12.12">rpv v2026.12.12</a> under <code>GPL-3.0-or-later</code> (Windows 10/11 installer 49.0 MiB, portable zip 42.0 MiB, Linux x86_64 AppImage 41.3 MiB with <code>.zsync</code> delta updates, and Ed25519-signed <code>SHA256SUMS.txt</code>).</p>
+        <p>Disclosure: a large share of the Rust and WGSL code was written with AI coding agent assistance, verified against <code>VK_LAYER_KHRONOS_validation</code>, isolated Wayland compositor pacing runs, and manual blind 1440p visual gates. I read and answer all feedback and bug reports myself.</p>
+        <div class="cta-row">
+          <a class="btn primary" href="../index.html">Try the 1440p before/after slider</a>
+          <a class="btn" href="https://github.com/pedronalis/rpv">GitHub repository</a>
+          <a class="btn" href="../vs/anime4k.html">Compare with Anime4K</a>
+        </div>
+      </div>
+    </article>
+  </div>
+</body>
+</html>
