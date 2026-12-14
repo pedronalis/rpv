@@ -1649,15 +1649,15 @@ impl Rife {
     }
 }
 
-struct TempYuvPlanes {
+pub(crate) struct TempYuvPlanes {
     owner: Arc<dyn DeviceOwner>,
     images: [vk::Image; 2],
     memories: [vk::DeviceMemory; 2],
-    views: [vk::ImageView; 2],
+    pub(crate) views: [vk::ImageView; 2],
 }
 
 impl TempYuvPlanes {
-    fn new(
+    pub(crate) fn new(
         owner: &Arc<dyn DeviceOwner>,
         queue: vk::Queue,
         queue_family: u32,

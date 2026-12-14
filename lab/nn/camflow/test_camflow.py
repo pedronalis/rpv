@@ -34,14 +34,25 @@ def test_bundle_present_and_variants_compatible():
     assert (BUNDLE_DIR / "camflow-v1.json").is_file(), "CamFlow v1 bundle must be exported"
     bun = Bundle(BUNDLE_DIR)
     variants_lines = (ROOT / "crates/rpv-nn/variants.txt").read_text().splitlines()
-    # Verify every bundle conv shape has a compatible INT8 shape (cin >= 16, cout >= 16 except head.cnn0)
+    bundle_shapes: set[tuple[int, int, int, int, bool]] = set()
+    for line in variants_lines:
+        words = line.split()
+        if not words or "n" in words:
+            continue
+        cin, cout, k = int(words[0]), int(words[1]), int(words[2])
+        stride = 2 if "s2" in words else 1
+        fin = "f" in words
+        bundle_shapes.add((cin, cout, k, stride, fin))
+    # Verify every bundle conv shape is covered in variants.txt and coop_spv eligible (except head.cnn0 fin)
     for model in [bun.head] + bun.blocks:
         for op in model.header["ops"]:
             if op["op"] == "Conv2d":
-                if op["out"] != "head.cnn0":
+                fin = (op["out"] == "head.cnn0")
+                key = (op["cin"], op["cout"], op["k"], op["stride"], fin)
+                assert key in bundle_shapes, f"{op['out']} shape {key} missing from variants.txt"
+                if not fin:
                     assert op["cin"] >= 16 and op["cout"] >= 16, f"{op['out']} ineligible for coop_spv: {op}"
-                assert op["cout"] % 4 == 0 and op["cin"] % 4 == 0 or op["out"] == "head.cnn0"
-    assert len(variants_lines) >= 52
+                assert (op["cout"] % 4 == 0 and op["cin"] % 4 == 0) or fin
 
 
 def test_int8_bundle_matches_fp32_within_gate():

@@ -2281,6 +2281,53 @@ fn rife_passes_compile_and_validate() {
 }
 
 #[test]
+fn camflow_passes_compile_and_validate() {
+    use super::camflow_wgsl::{kinds, passes};
+    let dir = std::path::PathBuf::from(env!("OUT_DIR"));
+    for (name, source) in passes() {
+        let module = naga::front::wgsl::parse_str(&source).unwrap_or_else(|e| panic!("{name}: {e}"));
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        if let Some(rest) = name.strip_prefix("input") {
+            let idx: usize = rest
+                .trim_end_matches("_fp32")
+                .parse()
+                .unwrap_or_else(|_| panic!("bad input pass {name}"));
+            assert_eq!(source.matches("dst[o + ").count(), kinds(idx).len() / 4, "{name}");
+        }
+        if name != "pack_img" {
+            assert!(
+                !source.contains("mix(") && !source.contains("smoothstep") && !source.contains("fma"),
+                "{name}"
+            );
+        }
+        let compressed = std::fs::read(dir.join(format!("nn-camflow-{name}.spv.z"))).unwrap();
+        let words = crate::decode_spv(&compressed).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        assert!(!words.is_empty() && words[0] == 0x0723_0203u32, "{name}: header");
+        let spv: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        if let Ok(mut child) = std::process::Command::new("spirv-val")
+            .args(["--target-env", "vulkan1.1", "-"])
+            .stdin(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+        {
+            use std::io::Write;
+            child.stdin.take().unwrap().write_all(&spv).unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert!(
+                out.status.success(),
+                "{name}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+}
+
+#[test]
 #[ignore = "needs the RIFE bundle (lab/nn/rife/rife_export.py) and its vectors"]
 fn rife_bundle_manifest_parses_with_the_vectors_sha() {
     let (b, v) = bundle_dirs();

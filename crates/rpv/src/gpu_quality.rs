@@ -4956,7 +4956,12 @@ impl Gpu {
             return self.draw_quality(frame, None, overlay, allow_gentle_cleanup, hold);
         }
         let (raw_a, raw_b) = (synth.raw_a.identity(), synth.raw_b.identity());
-        let far = neural_slices::needs_far(synth.alpha, synth.local);
+        let slicer_active = self.quality.as_ref().is_some_and(|q| q.slicer.is_some());
+        let far = if !slicer_active {
+            synth.alpha > 0.0
+        } else {
+            neural_slices::needs_far(synth.alpha, synth.local)
+        };
         let pick_endpoint = |raw: &rpv_vkvideo::GpuFrame, pic: &rpv_vkvideo::GpuFrame| {
             let s = self.quality.as_ref().and_then(|q| q.slicer.as_ref());
             if neural_slices::as_copy(s, raw.identity(), pic.identity(), true) {

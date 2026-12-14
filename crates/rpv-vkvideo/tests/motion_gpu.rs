@@ -3151,7 +3151,7 @@ fn synth_canvas_camera_matches_direct_lanczos_and_letterbox() {
                 .unwrap();
             d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default())
                 .unwrap();
-            let _hold = motion
+            let hold = motion
                 .record_synth_canvas(
                     cmd,
                     &pair,
@@ -3223,18 +3223,31 @@ fn synth_canvas_camera_matches_direct_lanczos_and_letterbox() {
                 &vk::DependencyInfo::default().buffer_memory_barriers(&host_bar),
             );
             d.end_command_buffer(cmd).unwrap();
+            let mut waits = Vec::new();
+            if let Some((sem, val)) = hold.wait() {
+                waits.push(
+                    vk::SemaphoreSubmitInfo::default()
+                        .semaphore(sem)
+                        .value(val)
+                        .stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER),
+                );
+            }
+            let cbs = [vk::CommandBufferSubmitInfo::default().command_buffer(cmd)];
             {
                 let queue = d.get_device_queue(ctx.compute_family, 0);
                 let _lock = ctx.lock_queue(queue);
-                d.queue_submit(
+                d.queue_submit2(
                     queue,
-                    &[vk::SubmitInfo::default().command_buffers(&[cmd])],
+                    &[vk::SubmitInfo2::default()
+                        .wait_semaphore_infos(&waits)
+                        .command_buffer_infos(&cbs)],
                     fence,
                 )
                 .unwrap();
             }
             d.wait_for_fences(&[fence], true, u64::MAX).unwrap();
             d.reset_fences(&[fence]).unwrap();
+            drop(hold);
 
             let p = d
                 .map_memory(smem_dst, 0, byte_len, vk::MemoryMapFlags::empty())

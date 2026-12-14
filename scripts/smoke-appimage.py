@@ -49,14 +49,15 @@ def load_expected_models(manifest: Path, models_dir: Path) -> dict[str, str]:
             continue
         digest, name = line.split(None, 1)
         expected[name.strip()] = digest.lower()
-    rife_path = models_dir / "rife426.json"
-    if not rife_path.is_file():
-        raise RuntimeError(f"AppImage missing {rife_path.name}")
-    if sha256_file(rife_path) != expected.get("rife426.json"):
-        raise RuntimeError("AppImage rife426.json SHA-256 mismatch")
-    rife = json.loads(rife_path.read_text(encoding="utf-8"))
-    for entry in [rife["head"], *rife["blocks"]]:
-        expected[entry["file"]] = entry["sha256"].lower()
+    for man_name in ("rife426.json", "camflow-v1.json"):
+        man_path = models_dir / man_name
+        if not man_path.is_file():
+            raise RuntimeError(f"AppImage missing {man_path.name}")
+        if sha256_file(man_path) != expected.get(man_name):
+            raise RuntimeError(f"AppImage {man_name} SHA-256 mismatch")
+        man = json.loads(man_path.read_text(encoding="utf-8"))
+        for entry in [man["head"], *man["blocks"]]:
+            expected[entry["file"]] = entry["sha256"].lower()
     return expected
 
 

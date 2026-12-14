@@ -2767,6 +2767,13 @@ mod tests {
             (32, 208, 2, 1, Epi::None),
             // Non-vec4 cq test (28 -> cq=7)
             (28, 32, 3, 2, Epi::Lrelu),
+            // CamFlow v1 shapes
+            (20, 48, 3, 2, Epi::Lrelu),
+            (48, 96, 3, 2, Epi::Lrelu),
+            (96, 96, 3, 1, Epi::ResL),
+            (96, 208, 2, 1, Epi::None),
+            (32, 32, 3, 2, Epi::Lrelu),
+            (32, 96, 2, 1, Epi::None),
         ];
         for k_tile in [32u32, 16] {
             for (cin, cout, k, stride, epi) in cases {

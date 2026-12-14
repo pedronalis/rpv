@@ -2021,8 +2021,10 @@ dependencies = [
  "rpv-h264",
  "rpv-hevc",
  "rpv-image",
+ "rpv-image-vk",
  "rpv-mkv",
  "rpv-mp4",
+ "rpv-nn",
  "rpv-ts",
  "rpv-vp9",
 ]

@@ -387,7 +387,7 @@ impl Interp {
     pub fn new(mode: Mode) -> Self {
         let mut interp = Self::default();
         interp.mode = mode;
-        interp.no_blend = std::env::var_os("RPV_BLEND").is_some_and(|v| v == "0");
+        interp.no_blend = std::env::var("RPV_BLEND").ok().as_deref() != Some("1");
         interp.debug = crate::interp_debug::Debug::from_env();
         interp.encoded_dump = EncodedDump::from_env();
         interp

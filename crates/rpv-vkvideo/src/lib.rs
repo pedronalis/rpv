@@ -384,6 +384,48 @@ pub struct DeviceContext {
     fallback_lock: std::sync::Mutex<()>,
     pub pipeline_cache: Option<std::sync::Arc<std::sync::RwLock<vk::PipelineCache>>>,
     validation: Option<validation_layer::Validation>,
+    int8_enabled: bool,
+    coop_k_tile: u32,
+    coop_subgroup: bool,
+    storage16_enabled: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+struct NnCaps {
+    int8_enabled: bool,
+    coop_k_tile: u32,
+    coop_subgroup: bool,
+    storage16_enabled: bool,
+}
+
+fn probe_nn_caps(entry: &ash::Entry, instance: &ash::Instance, pdev: vk::PhysicalDevice) -> NnCaps {
+    let props = unsafe { instance.get_physical_device_properties(pdev) };
+    let base = unsafe { instance.get_physical_device_features(pdev) };
+    let mut f12 = vk::PhysicalDeviceVulkan12Features::default();
+    let mut f13 = vk::PhysicalDeviceVulkan13Features::default();
+    let mut q = vk::PhysicalDeviceFeatures2::default()
+        .push(&mut f12)
+        .push(&mut f13);
+    unsafe { instance.get_physical_device_features2(pdev, &mut q) };
+    let exts = unsafe { instance.enumerate_device_extension_properties(pdev) }.unwrap_or_default();
+    let has_coop = exts
+        .iter()
+        .any(|e| e.extension_name_as_c_str().ok() == Some(ash::khr::cooperative_matrix::NAME));
+    let int8_enabled = std::env::var_os("RPV_TEST_NO_INT8").is_none()
+        && props.api_version >= vk::API_VERSION_1_3
+        && f12.shader_int8 != 0
+        && f13.shader_integer_dot_product != 0;
+    let coop = if int8_enabled && has_coop {
+        unsafe { rpv_nn::probe_coop_matrix_int8(entry, instance, pdev) }
+    } else {
+        rpv_nn::CoopMatrixSupport::default()
+    };
+    NnCaps {
+        int8_enabled,
+        coop_k_tile: coop.k_tile,
+        coop_subgroup: coop.need_subgroup_size_control,
+        storage16_enabled: base.shader_storage_image_extended_formats != 0,
+    }
 }
 
 fn queue_indices(queue_count: u32) -> (u32, u32, usize) {
@@ -449,6 +491,7 @@ impl DeviceContext {
             tracked.push(q);
         }
         let queue_locks = build_queue_locks(&device, compute_family, &tracked);
+        let nn_caps = probe_nn_caps(&entry, &instance, pdev);
         Ok(Self {
             entry,
             instance,
@@ -464,6 +507,10 @@ impl DeviceContext {
             fallback_lock: std::sync::Mutex::new(()),
             pipeline_cache: None,
             validation,
+            int8_enabled: nn_caps.int8_enabled,
+            coop_k_tile: nn_caps.coop_k_tile,
+            coop_subgroup: nn_caps.coop_subgroup,
+            storage16_enabled: nn_caps.storage16_enabled,
         })
     }
 
@@ -668,15 +715,35 @@ impl DeviceContext {
             if optical_flow_family.is_some() {
                 req.extensions.push(ash::nv::optical_flow::NAME);
             }
-            let extensions: Vec<_> = req.extensions.iter().map(|e| e.as_ptr()).collect();
+            let nn_caps = probe_nn_caps(&entry, &instance, pdev);
+            let use_coop = nn_caps.coop_k_tile > 0;
+            let mut extensions: Vec<_> = req.extensions.iter().map(|e| e.as_ptr()).collect();
+            if use_coop {
+                extensions.push(ash::khr::cooperative_matrix::NAME.as_ptr());
+            }
+            let enabled_features = vk::PhysicalDeviceFeatures::default()
+                .shader_storage_image_extended_formats(nn_caps.storage16_enabled);
             let mut flow = vk::PhysicalDeviceOpticalFlowFeaturesNV::default().optical_flow(true);
-            let mut f12 = vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true);
-            let mut f13 = vk::PhysicalDeviceVulkan13Features::default().synchronization2(true);
+            let mut f12 = vk::PhysicalDeviceVulkan12Features::default()
+                .timeline_semaphore(true)
+                .shader_int8(nn_caps.int8_enabled)
+                .vulkan_memory_model(use_coop)
+                .vulkan_memory_model_device_scope(use_coop);
+            let mut f13 = vk::PhysicalDeviceVulkan13Features::default()
+                .synchronization2(true)
+                .shader_integer_dot_product(nn_caps.int8_enabled)
+                .subgroup_size_control(nn_caps.coop_subgroup);
+            let mut f_coop =
+                vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default().cooperative_matrix(true);
             let mut info = vk::DeviceCreateInfo::default()
                 .queue_create_infos(&queues)
                 .enabled_extension_names(&extensions)
+                .enabled_features(&enabled_features)
                 .push(&mut f12)
                 .push(&mut f13);
+            if use_coop {
+                info = info.push(&mut f_coop);
+            }
             if req.optical_flow.is_some() {
                 info = info.push(&mut flow);
             }
@@ -714,6 +781,10 @@ impl DeviceContext {
                 fallback_lock: std::sync::Mutex::new(()),
                 pipeline_cache: None,
                 validation,
+                int8_enabled: nn_caps.int8_enabled,
+                coop_k_tile: nn_caps.coop_k_tile,
+                coop_subgroup: nn_caps.coop_subgroup,
+                storage16_enabled: nn_caps.storage16_enabled,
             });
         }
         Err(Error::Unsupported(
@@ -774,10 +845,26 @@ impl DeviceContext {
                         .queue_priorities(&priority),
                 );
             }
-            let extensions: Vec<_> = requirements.extensions.iter().map(|e| e.as_ptr()).collect();
+            let nn_caps = probe_nn_caps(&entry, &instance, pdev);
+            let use_coop = nn_caps.coop_k_tile > 0;
+            let mut extensions: Vec<_> = requirements.extensions.iter().map(|e| e.as_ptr()).collect();
+            if use_coop {
+                extensions.push(ash::khr::cooperative_matrix::NAME.as_ptr());
+            }
+            let enabled_features = vk::PhysicalDeviceFeatures::default()
+                .shader_storage_image_extended_formats(nn_caps.storage16_enabled);
             let mut flow = vk::PhysicalDeviceOpticalFlowFeaturesNV::default().optical_flow(true);
-            let mut f12 = vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true);
-            let mut f13 = vk::PhysicalDeviceVulkan13Features::default().synchronization2(true);
+            let mut f12 = vk::PhysicalDeviceVulkan12Features::default()
+                .timeline_semaphore(true)
+                .shader_int8(nn_caps.int8_enabled)
+                .vulkan_memory_model(use_coop)
+                .vulkan_memory_model_device_scope(use_coop);
+            let mut f13 = vk::PhysicalDeviceVulkan13Features::default()
+                .synchronization2(true)
+                .shader_integer_dot_product(nn_caps.int8_enabled)
+                .subgroup_size_control(nn_caps.coop_subgroup);
+            let mut f_coop =
+                vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default().cooperative_matrix(true);
             let mut vp9 =
                 vk::PhysicalDeviceVideoDecodeVP9FeaturesKHR::default().video_decode_vp9(true);
             let mut unified = vk::PhysicalDeviceUnifiedImageLayoutsFeaturesKHR::default()
@@ -786,8 +873,12 @@ impl DeviceContext {
             let mut info = vk::DeviceCreateInfo::default()
                 .queue_create_infos(&queues)
                 .enabled_extension_names(&extensions)
+                .enabled_features(&enabled_features)
                 .push(&mut f12)
                 .push(&mut f13);
+            if use_coop {
+                info = info.push(&mut f_coop);
+            }
             if requirements
                 .extensions
                 .contains(&khr::video_decode_vp9::NAME)
@@ -834,6 +925,10 @@ impl DeviceContext {
                 fallback_lock: std::sync::Mutex::new(()),
                 pipeline_cache: None,
                 validation,
+                int8_enabled: nn_caps.int8_enabled,
+                coop_k_tile: nn_caps.coop_k_tile,
+                coop_subgroup: nn_caps.coop_subgroup,
+                storage16_enabled: nn_caps.storage16_enabled,
             };
             return Ok(ctx);
         }
@@ -855,6 +950,54 @@ impl Drop for DeviceContext {
             drop(self.validation.take());
             self.instance.destroy_instance(None);
         }
+    }
+}
+
+unsafe impl rpv_image_vk::production::DeviceOwner for DeviceContext {
+    fn device(&self) -> &ash::Device {
+        &self.device
+    }
+    fn memory(&self) -> vk::PhysicalDeviceMemoryProperties {
+        unsafe {
+            self.instance
+                .get_physical_device_memory_properties(self.pdev)
+        }
+    }
+    fn format(&self, format: vk::Format) -> vk::FormatProperties {
+        unsafe {
+            self.instance
+                .get_physical_device_format_properties(self.pdev, format)
+        }
+    }
+    fn limits(&self) -> vk::PhysicalDeviceLimits {
+        unsafe { self.instance.get_physical_device_properties(self.pdev) }.limits
+    }
+    fn storage16_enabled(&self) -> bool {
+        self.storage16_enabled
+    }
+    fn int8_dot_enabled(&self) -> bool {
+        self.int8_enabled
+    }
+    fn coop_matrix_int8_16x16x32(&self) -> bool {
+        self.coop_k_tile == 32
+    }
+    fn coop_matrix_k_tile(&self) -> u32 {
+        self.coop_k_tile
+    }
+    fn coop_matrix_needs_subgroup_size_control(&self) -> bool {
+        self.coop_subgroup
+    }
+    fn check(&self) -> rpv_image_vk::Result<()> {
+        Ok(())
+    }
+    fn submit_lock(&self) -> Option<&std::sync::Mutex<()>> {
+        Some(self.queue_lock(self.analysis_queue))
+    }
+    fn pipeline_cache(&self) -> Option<&std::sync::RwLock<vk::PipelineCache>> {
+        self.pipeline_cache.as_deref()
+    }
+    fn transfer_queue(&self) -> Option<(vk::Queue, u32)> {
+        Some((self.analysis_queue, self.compute_family))
     }
 }
 
