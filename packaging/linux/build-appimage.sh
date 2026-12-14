@@ -49,7 +49,7 @@ if [ "$container_rt" = "podman" ]; then
     # --cgroups=disabled keeps the container inside the guard's unit, so its CPU, memory and stop apply.
     rt_flags=(--cgroups=disabled --security-opt label=disable)
 else
-    rt_flags=(--cpus=4 --memory=12g -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)")
+    rt_flags=(--security-opt label=disable --cpus=4 --memory=12g -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)")
 fi
 
 rustup_init=$cache/rustup-init-$rustup_ver
@@ -235,7 +235,7 @@ else
     if [ "$container_rt" = "podman" ]; then
         zsync_flags=(--cgroups=disabled --security-opt label=disable)
     else
-        zsync_flags=(--cpus=2 --memory=2g -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)")
+        zsync_flags=(--security-opt label=disable --cpus=2 --memory=2g -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)")
     fi
     "$container_rt" run --rm --name "$name" "${zsync_flags[@]}" \
         -v "$out:/out" -e DEBIAN_FRONTEND=noninteractive -w /out \

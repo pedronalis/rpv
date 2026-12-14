@@ -43,7 +43,7 @@ else
             exit 1
         fi
     fi
-    "$inno_rt" run --rm --cpus=4 --memory=4g -v "$work:/work" "${INNO_IMAGE:-amake/innosetup:latest}" \
+    "$inno_rt" run --rm --security-opt label=disable --cpus=4 --memory=4g -v "$work:/work" "${INNO_IMAGE:-amake/innosetup:latest}" \
         /Q "/DAppVersion=$version" /DStage=stage rpv.iss
 fi
 test -s "$work/out/rpv-inno.exe"
