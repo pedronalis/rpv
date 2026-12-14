@@ -261,11 +261,20 @@ pub fn parse_version(raw: &str) -> Option<Vec<u32>> {
     Some(nums)
 }
 
+fn version_epoch(parts: &[u32]) -> u8 {
+    // Legacy CalVer tags used 2026+ as the major number; treat SemVer 0.x..1999.x as the newer epoch.
+    if parts[0] >= 2000 { 0 } else { 1 }
+}
+
 /// Returns `true` when `candidate` is strictly newer than `current`.
 pub fn is_newer(current: &str, candidate: &str) -> bool {
     let (Some(a), Some(b)) = (parse_version(current), parse_version(candidate)) else {
         return false;
     };
+    let (ea, eb) = (version_epoch(&a), version_epoch(&b));
+    if eb != ea {
+        return eb > ea;
+    }
     let len = a.len().max(b.len());
     for i in 0..len {
         let va = *a.get(i).unwrap_or(&0);
@@ -3266,6 +3275,14 @@ mod tests {
         assert!(!is_newer("2026.12.2", "2026.12.2"));
         assert!(!is_newer("2026.12.3", "2026.12.2"));
         assert!(!is_newer("2026.12.2", "2026.12.9-rc1"));
+
+        // CalVer 2026.x -> SemVer 0.x transition epoch.
+        assert!(is_newer("2026.12.12", "0.2.0"));
+        assert!(is_newer("2026.12.12", "v0.2.0"));
+        assert!(!is_newer("0.2.0", "2026.12.12"));
+        assert!(is_newer("0.2.0", "0.2.1"));
+        assert!(is_newer("0.2.0", "0.3.0"));
+        assert!(!is_newer("0.2.1", "0.2.0"));
     }
 
     #[test]
