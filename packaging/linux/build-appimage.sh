@@ -1,6 +1,7 @@
 #!/bin/bash
-# Builds rpv-x86_64.AppImage: the player compiled in Ubuntu 22.04 (glibc 2.35 floor) from one commit, with
-# the models and rpv.conf of the released Windows zip. Run through the CPU guard:
+# Builds rpv-x86_64.AppImage and rpv-x86_64.AppImage.zsync: the player compiled in Ubuntu 22.04
+# (glibc 2.35 floor) from one commit, with the models and rpv.conf of the released Windows zip.
+# Run through the CPU guard:
 #   python3 scripts/cpu-proof-guard.py --heavy -- packaging/linux/build-appimage.sh <rpv-windows.zip> <commit> <version>
 set -euo pipefail
 zip=$(realpath -- "${1:?released Windows zip}")
@@ -17,6 +18,7 @@ fi
 cache=${RPV_APPIMAGE_CACHE:-$HOME/.cache/rpv-appimage}
 out=$root/target/appimage
 name=rpv-appimage-build
+update_info="gh-releases-zsync|pedronalis|rpv|latest|rpv-x86_64.AppImage.zsync"
 # Pinned rustup-init binary verified by SHA-256 (never unverified curl | sh).
 rustup_ver=1.29.3
 rustup_url="https://static.rust-lang.org/rustup/archive/${rustup_ver}/x86_64-unknown-linux-gnu/rustup-init"
@@ -25,9 +27,30 @@ rustup_sha=b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55
 runtime_url=https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64
 runtime_sha=2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d
 
+container_rt=${CONTAINER_RT:-}
+if [ -z "$container_rt" ]; then
+    if command -v podman >/dev/null 2>&1; then
+        container_rt=podman
+    elif command -v docker >/dev/null 2>&1; then
+        container_rt=docker
+    else
+        echo "error: neither podman nor docker is available" >&2
+        exit 1
+    fi
+fi
+
 mkdir -p "$cache"/{cargo,rustup,target,out} "$out"
 # A yield of the guard (exit 75) kills the container but can leave its record behind.
-podman rm -f "$name" >/dev/null 2>&1 || true
+"$container_rt" rm -f "$name" >/dev/null 2>&1 || true
+trap '"$container_rt" rm -f "$name" >/dev/null 2>&1 || true' EXIT
+
+rt_flags=()
+if [ "$container_rt" = "podman" ]; then
+    # --cgroups=disabled keeps the container inside the guard's unit, so its CPU, memory and stop apply.
+    rt_flags=(--cgroups=disabled --security-opt label=disable)
+else
+    rt_flags=(--cpus=4 --memory=12g -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)")
+fi
 
 rustup_init=$cache/rustup-init-$rustup_ver
 if [ ! -f "$rustup_init" ]; then
@@ -46,14 +69,19 @@ chmod 755 "$rustup_init"
 rm -rf "$cache/src" && mkdir "$cache/src"
 git -C "$root" archive "$commit" | tar -x -C "$cache/src"
 
-# --cgroups=disabled keeps the container inside the guard's unit, so its CPU, memory and stop apply.
-podman run --rm --name "$name" --cgroups=disabled --security-opt label=disable \
+"$container_rt" run --rm --name "$name" "${rt_flags[@]}" \
     -v "$cache/src:/src:ro" -v "$cache/cargo:/cargo" -v "$cache/rustup:/rustup" \
     -v "$cache/target:/target" -v "$cache/out:/out" \
     -v "$rustup_init:/tmp/rustup-init:ro" \
     -e CARGO_HOME=/cargo -e RUSTUP_HOME=/rustup -e CARGO_TARGET_DIR=/target -e CARGO_BUILD_JOBS=4 \
     -e RPV_VERSION="$version" \
     -e DEBIAN_FRONTEND=noninteractive -w /src docker.io/library/ubuntu:22.04 bash -euc '
+        fix_owner() {
+            if [ -n "${HOST_UID:-}" ] && [ -n "${HOST_GID:-}" ]; then
+                chown -R "$HOST_UID:$HOST_GID" /out /cargo /rustup /target || true
+            fi
+        }
+        trap fix_owner EXIT
         apt-get -qq update >/dev/null
         apt-get -qq install -y --no-install-recommends ca-certificates curl build-essential pkg-config libasound2-dev >/dev/null
         [ -x /cargo/bin/rustup ] || /tmp/rustup-init -y -q --no-modify-path --profile minimal --default-toolchain 1.98.0
@@ -137,7 +165,28 @@ PY
 install -m 755 "$cache/out/rpv" "$app/usr/bin/rpv"
 install -m 644 "$cache/src/packaging/rpv.conf" "$app/usr/share/rpv/rpv.conf"
 install -m 755 "$cache/src/packaging/linux/AppRun" "$app/AppRun"
-cp "$cache/src/packaging/linux/rpv.desktop" "$app/rpv.desktop"
+python3 - "$cache/src/packaging/linux/rpv.desktop" "$app/rpv.desktop" "$version" <<'PY'
+import sys
+from pathlib import Path
+
+src, dst, version = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
+lines = [
+    line
+    for line in src.read_text(encoding="utf-8").splitlines()
+    if not line.startswith("X-AppImage-")
+]
+lines.extend([
+    "X-AppImage-Homepage=https://github.com/pedronalis/rpv",
+    "X-AppImage-Name=rpv",
+    f"X-AppImage-Version={version}",
+    "X-AppImage-Arch=x86_64",
+    "X-AppImage-UpdateURL=https://github.com/pedronalis/rpv",
+])
+dst.write_text("\n".join(lines) + "\n", encoding="utf-8")
+PY
+if command -v desktop-file-validate >/dev/null 2>&1; then
+    desktop-file-validate "$app/rpv.desktop"
+fi
 install -D -m 644 "$cache/src/packaging/linux/rpv.appdata.xml" "$app/usr/share/metainfo/rpv.appdata.xml"
 cp "$cache/src/assets/icon/rpv-256.png" "$app/rpv.png"
 cp "$cache/src/assets/icon/rpv-256.png" "$app/.DirIcon"
@@ -147,10 +196,82 @@ done
 install -D -m 644 "$cache/src/assets/icon/rpv.svg" "$app/usr/share/icons/hicolor/scalable/apps/rpv.svg"
 printf '%s\n' "$commit" > "$app/usr/share/rpv/build-info.txt"
 
+cp "$runtime" "$out/runtime-upd"
+python3 - "$out/runtime-upd" "$update_info" <<'PY'
+import re, subprocess, sys
+from pathlib import Path
+
+rt_path, info = Path(sys.argv[1]), sys.argv[2]
+sections = subprocess.check_output(["readelf", "-S", "-W", str(rt_path)], text=True)
+m = re.search(r"\.upd_info\s+\S+\s+[0-9a-fA-F]+\s+([0-9a-fA-F]+)\s+([0-9a-fA-F]+)", sections)
+if not m:
+    raise SystemExit("error: .upd_info ELF section not found in runtime")
+offset, size = int(m.group(1), 16), int(m.group(2), 16)
+payload = info.encode("ascii") + b"\x00"
+if len(payload) > size:
+    raise SystemExit(f"error: update info ({len(payload)} B) exceeds .upd_info ({size} B)")
+data = bytearray(rt_path.read_bytes())
+if any(data[offset : offset + size]):
+    raise SystemExit("error: .upd_info section in runtime is not empty")
+data[offset : offset + len(payload)] = payload
+rt_path.write_bytes(data)
+PY
+
 mksquashfs "$app" "$out/rpv.squashfs" -root-owned -noappend -comp zstd -processors 4 -quiet
-cat "$runtime" "$out/rpv.squashfs" > "$out/rpv-x86_64.AppImage.part"
+cat "$out/runtime-upd" "$out/rpv.squashfs" > "$out/rpv-x86_64.AppImage.part"
 chmod 755 "$out/rpv-x86_64.AppImage.part"
 mv "$out/rpv-x86_64.AppImage.part" "$out/rpv-x86_64.AppImage"
-rm -f "$out/rpv.squashfs"
+rm -f "$out/rpv.squashfs" "$out/runtime-upd"
+
+if ! readelf -p .upd_info "$out/rpv-x86_64.AppImage" | grep -Fq -- "$update_info"; then
+    echo "error: .upd_info verification failed on AppImage" >&2
+    exit 1
+fi
+
+if command -v zsyncmake >/dev/null 2>&1; then
+    (cd "$out" && zsyncmake -u rpv-x86_64.AppImage -o rpv-x86_64.AppImage.zsync.part rpv-x86_64.AppImage && mv rpv-x86_64.AppImage.zsync.part rpv-x86_64.AppImage.zsync)
+else
+    zsync_flags=()
+    if [ "$container_rt" = "podman" ]; then
+        zsync_flags=(--cgroups=disabled --security-opt label=disable)
+    else
+        zsync_flags=(--cpus=2 --memory=2g -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)")
+    fi
+    "$container_rt" run --rm --name "$name" "${zsync_flags[@]}" \
+        -v "$out:/out" -e DEBIAN_FRONTEND=noninteractive -w /out \
+        docker.io/library/ubuntu:22.04 bash -euc '
+            fix_owner() {
+                if [ -n "${HOST_UID:-}" ] && [ -n "${HOST_GID:-}" ]; then
+                    chown "$HOST_UID:$HOST_GID" /out/rpv-x86_64.AppImage.zsync* || true
+                fi
+            }
+            trap fix_owner EXIT
+            apt-get -qq update >/dev/null
+            apt-get -qq install -y --no-install-recommends zsync >/dev/null
+            zsyncmake -u rpv-x86_64.AppImage -o rpv-x86_64.AppImage.zsync.part rpv-x86_64.AppImage
+            mv rpv-x86_64.AppImage.zsync.part rpv-x86_64.AppImage.zsync'
+fi
+
+python3 - "$out/rpv-x86_64.AppImage.zsync" "$out/rpv-x86_64.AppImage" <<'PY'
+import sys
+from pathlib import Path
+
+zsync_path, app_path = Path(sys.argv[1]), Path(sys.argv[2])
+raw = zsync_path.read_bytes()
+sep = raw.find(b"\n\n")
+if sep < 0:
+    raise SystemExit("error: malformed .zsync file (missing header separator)")
+header = raw[:sep].decode("utf-8", errors="strict")
+lines = dict(line.split(": ", 1) for line in header.splitlines() if ": " in line)
+if not header.startswith("zsync: "):
+    raise SystemExit("error: .zsync missing zsync header line")
+if lines.get("Filename") != "rpv-x86_64.AppImage":
+    raise SystemExit(f"error: unexpected .zsync Filename: {lines.get('Filename')!r}")
+if lines.get("URL") != "rpv-x86_64.AppImage":
+    raise SystemExit(f"error: unexpected .zsync URL: {lines.get('URL')!r}")
+if lines.get("Length") != str(app_path.stat().st_size):
+    raise SystemExit(f"error: .zsync Length mismatch: {lines.get('Length')!r}")
+PY
+
 echo "commit $commit, glibc floor $glibc"
-sha256sum "$app/usr/bin/rpv" "$out/rpv-x86_64.AppImage"
+sha256sum "$app/usr/bin/rpv" "$out/rpv-x86_64.AppImage" "$out/rpv-x86_64.AppImage.zsync"

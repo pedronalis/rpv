@@ -14,7 +14,7 @@ prefix=${INNO_PREFIX:-$HOME/.cache/rpv-windows/wine-inno}
 objdump_bin=${OBJDUMP:-$(command -v x86_64-w64-mingw32-objdump || command -v objdump)}
 
 rm -rf "$work"
-mkdir -p "$work/stage" "$work/unzip"
+mkdir -p "$work/stage" "$work/unzip" "$work/out"
 unzip -q "$zip" -d "$work/unzip"
 cp "$work/unzip/rpv/bin/rpv.exe" "$work/stage/"
 if "$objdump_bin" -p "$work/stage/rpv.exe" | grep -iE 'DLL Name:.*\b(avcodec|avformat|avutil|swscale|swresample)' >/dev/null; then
@@ -27,9 +27,25 @@ cp -r "$work/unzip/rpv/share/rpv/models" "$work/stage/"
 cp "$root/assets/icon/rpv.ico" "$work/stage/"
 cp "$root/packaging/windows/rpv.iss" "$work/"
 
-# The compiler only needs its own prefix; no display, no link into the real home.
-(cd "$work" && env -u DISPLAY -u WAYLAND_DISPLAY WINEPREFIX="$prefix" WINEDEBUG=-all WINEDLLOVERRIDES=winemenubuilder.exe=d \
-  wine 'C:\Inno\ISCC.exe' /Q "/DAppVersion=$version" /DStage=stage rpv.iss)
+# The compiler only needs its own prefix or container; no display, no link into the real home.
+if command -v wine >/dev/null 2>&1 && [ -d "$prefix" ]; then
+    (cd "$work" && env -u DISPLAY -u WAYLAND_DISPLAY WINEPREFIX="$prefix" WINEDEBUG=-all WINEDLLOVERRIDES=winemenubuilder.exe=d \
+      wine 'C:\Inno\ISCC.exe' /Q "/DAppVersion=$version" /DStage=stage rpv.iss)
+else
+    inno_rt=${CONTAINER_RT:-}
+    if [ -z "$inno_rt" ]; then
+        if command -v docker >/dev/null 2>&1; then
+            inno_rt=docker
+        elif command -v podman >/dev/null 2>&1; then
+            inno_rt=podman
+        else
+            echo "error: neither wine ($prefix) nor docker/podman is available for ISCC.exe" >&2
+            exit 1
+        fi
+    fi
+    "$inno_rt" run --rm --cpus=4 --memory=4g -v "$work:/work" "${INNO_IMAGE:-amake/innosetup:latest}" \
+        /Q "/DAppVersion=$version" /DStage=stage rpv.iss
+fi
 test -s "$work/out/rpv-inno.exe"
 [ "${3:-}" = inno ] && exit 0
 
