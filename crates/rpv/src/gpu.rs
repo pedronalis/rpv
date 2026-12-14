@@ -209,6 +209,9 @@ pub struct Gpu {
     /// that much earlier.
     aim_bias_ns: i64,
     pub mode: &'static str,
+    safe_mode: u8,
+    driver_id: rpv::crash_win32::DriverId,
+    safe_from_env: bool,
 }
 
 impl Gpu {
@@ -226,6 +229,7 @@ impl Gpu {
         neural: rpv::neural::NeuralKey,
         grain: bool,
         chroma_guided: bool,
+        crash_escalation: Option<u8>,
     ) -> Res<Gpu> {
         let entry = unsafe { ash::Entry::load()? };
         let display = window.display_handle()?.as_raw();
@@ -315,9 +319,43 @@ impl Gpu {
                 "a placa não tem dynamic rendering e synchronization2 do Vulkan 1.3".into(),
             );
         }
+
+        let mut controls = vk::PhysicalDeviceFloatControlsProperties::default();
+        let mut driver = vk::PhysicalDeviceDriverProperties::default();
+        let mut properties = vk::PhysicalDeviceProperties2::default()
+            .push(&mut controls)
+            .push(&mut driver);
+        unsafe {
+            instance.get_physical_device_properties2(pdev, &mut properties);
+        }
+        let device_props = properties.properties;
+        let driver_id = rpv::crash_win32::DriverId {
+            vendor_id: device_props.vendor_id,
+            device_id: device_props.device_id,
+            driver_version: device_props.driver_version,
+        };
+        let env_safe = rpv::crash_win32::parse_safe_mode_env();
+        let saved_safe = rpv::crash_win32::read_saved_safe_mode();
+        let (safe_mode, safe_reason) = rpv::crash_win32::resolve_safe_level(
+            env_safe,
+            crash_escalation,
+            saved_safe.as_ref(),
+            driver_id,
+        );
+        let safe_from_env = env_safe.is_some();
+        if safe_mode > 0 {
+            if !rpv::crash_win32::is_running() {
+                let app_version = rpv::crash_win32::app_version();
+                rpv::crash_win32::write_startup_sentinel(&app_version, safe_mode);
+            }
+            eprintln!(
+                "rpv: safe-vulkan active: level={safe_mode} reason={safe_reason:?} (set RPV_SAFE_MODE=0 to force normal)"
+            );
+        }
+
         let decodes = rpv_vkvideo::probe(&entry, &instance, pdev)
-            // Test hook: a card without Vulkan Video (an old integrated Intel's case).
-            .filter(|_| std::env::var_os("RPV_TEST_NO_VULKAN_VIDEO").is_none());
+            // Test hook: a card without Vulkan Video (an old integrated Intel's case), or safe mode.
+            .filter(|_| safe_mode == 0 && std::env::var_os("RPV_TEST_NO_VULKAN_VIDEO").is_none());
         let video_decode = decodes.is_some();
         // Without Vulkan Video the context still carries the image graph and the motion engine.
         let mut video_requirements = decodes
@@ -330,21 +368,24 @@ impl Gpu {
             r.optical_flow = None;
             r.extensions.retain(|e| *e != ash::nv::optical_flow::NAME);
         }
-        let has_id2 = q_id2.present_id2 != 0;
+        let no_present_timing = std::env::var_os("RPV_NO_PRESENT_TIMING").is_some();
+        let allow_present_timing = if cfg!(windows) {
+            std::env::var_os("RPV_PRESENT_TIMING").is_some() && !no_present_timing
+        } else {
+            !no_present_timing
+        };
+        let has_id2 = safe_mode == 0 && q_id2.present_id2 != 0;
         let has_wait2 = has_id2 && q_wait2.present_wait2 != 0;
-        let has_timing =
-            has_id2 && q_timing.present_timing != 0 && has(khr::calibrated_timestamps::NAME);
+        let has_timing = safe_mode == 0
+            && allow_present_timing
+            && has_id2
+            && q_timing.present_timing != 0
+            && has(khr::calibrated_timestamps::NAME);
         let has_absolute = has_timing && q_timing.present_at_absolute_time != 0;
-
-        let mut controls = vk::PhysicalDeviceFloatControlsProperties::default();
-        let mut driver = vk::PhysicalDeviceDriverProperties::default();
-        let mut properties = vk::PhysicalDeviceProperties2::default()
-            .push(&mut controls)
-            .push(&mut driver);
-        unsafe {
-            instance.get_physical_device_properties2(pdev, &mut properties);
+        if no_present_timing {
+            eprintln!("rpv: VK_EXT_present_timing disabled via RPV_NO_PRESENT_TIMING");
         }
-        let device_props = properties.properties;
+
         // The card in a tester's log: which one, which driver, and whether interpolation can run.
         eprintln!(
             "rpv: gpu: {} driver={} {} (0x{:x}) video_decode={} optical_flow={}",
@@ -374,7 +415,18 @@ impl Gpu {
         let api_version = device_props.api_version;
         // Enable optional quality/neural device features whenever the hardware supports them so
         // switching between Original and Restored/Redrawn never recreates the Vulkan device.
-        let quality_fma = has(khr::shader_fma::NAME)
+        let no_fma = std::env::var_os("RPV_NO_FMA").is_some();
+        if no_fma {
+            eprintln!("rpv: VK_KHR_shader_fma disabled via RPV_NO_FMA");
+        }
+        let allow_fma = if cfg!(windows) {
+            std::env::var_os("RPV_ALLOW_FMA").is_some() && !no_fma
+        } else {
+            !no_fma
+        };
+        let quality_fma = safe_mode == 0
+            && allow_fma
+            && has(khr::shader_fma::NAME)
             && q_fma.shader_fma_float32 != 0
             && controls.shader_rounding_mode_rte_float32 != 0;
         // Test hook `RPV_TEST_NO_INT8`: a card without int8 dot products (the network's generic loop).
@@ -382,7 +434,7 @@ impl Gpu {
             && api_version >= vk::API_VERSION_1_3
             && q12.shader_int8 != 0
             && q13.shader_integer_dot_product != 0;
-        let quality_coop_support = if quality_int8 {
+        let quality_coop_support = if safe_mode == 0 && quality_int8 {
             unsafe { rpv_nn::probe_coop_matrix_int8(&entry, &instance, pdev) }
         } else {
             rpv_nn::CoopMatrixSupport::default()
@@ -519,10 +571,38 @@ impl Gpu {
             }
         }
         let device = unsafe { instance.create_device(pdev, &dinfo, None)? };
-        let pipeline_cache_path = rpv::pipeline_cache::cache_path();
-        let (raw_cache, pipeline_cache_key) =
-            rpv::pipeline_cache::create(&device, &device_props, pipeline_cache_path.as_deref());
+        let pipeline_cache_path = if safe_mode >= 1 {
+            None
+        } else {
+            rpv::pipeline_cache::cache_path()
+        };
+        if rpv::pipeline_cache::disabled_by_env() {
+            eprintln!("rpv: VkPipelineCache disabled via RPV_NO_PIPELINE_CACHE");
+        }
+        let (raw_cache, pipeline_cache_key, cache_seeded) =
+            rpv::pipeline_cache::create_with_disabled(
+                &device,
+                &device_props,
+                pipeline_cache_path.as_deref(),
+                safe_mode >= 1,
+            );
+        eprintln!(
+            "rpv: vk features: fma={} present_timing={} wait2={} coop={} unified={} cache={} safe={}",
+            u8::from(quality_fma),
+            u8::from(has_timing),
+            u8::from(has_wait2),
+            u8::from(quality_coop),
+            u8::from(
+                video_requirements
+                    .as_ref()
+                    .is_some_and(|r| r.unified_layouts)
+            ),
+            u8::from(raw_cache != vk::PipelineCache::null()),
+            safe_mode,
+        );
         let pipeline_cache = std::sync::Arc::new(std::sync::RwLock::new(raw_cache));
+        let pipeline_cache_seeded =
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(cache_seeded));
         let decode_context = match video_requirements
             .map(|r| unsafe {
                 rpv_vkvideo::DeviceContext::adopt(
@@ -535,7 +615,11 @@ impl Gpu {
                     analysis_queue_index,
                     r,
                 )
-                .map(|c| std::sync::Arc::new(c.with_pipeline_cache(pipeline_cache.clone())))
+                .map(|c| {
+                    std::sync::Arc::new(
+                        c.with_pipeline_cache(pipeline_cache.clone(), pipeline_cache_seeded),
+                    )
+                })
             })
             .transpose()
         {
@@ -575,7 +659,7 @@ impl Gpu {
             }
         }
 
-        let quality_requested = quality_enabled;
+        let quality_requested = quality_enabled && safe_mode < 2;
         let float_ok = unsafe {
             instance.get_physical_device_format_properties(pdev, vk::Format::R32G32B32A32_SFLOAT)
         }
@@ -597,7 +681,8 @@ impl Gpu {
                 | vk::FormatFeatureFlags::TRANSFER_SRC
                 | vk::FormatFeatureFlags::TRANSFER_DST,
         );
-        let quality_float16 = fp16_ok && std::env::var_os("RPV_LINEAR_FP32").is_none();
+        let quality_float16 =
+            safe_mode == 0 && fp16_ok && std::env::var_os("RPV_LINEAR_FP32").is_none();
         let quality_off =
             rpv::stats::quality_off(quality_requested, decode_context.is_some(), float_ok);
         let quality_enabled = quality_off.is_none();
@@ -737,6 +822,9 @@ impl Gpu {
             aims: Default::default(),
             aim_bias_ns: 0,
             mode: "",
+            safe_mode,
+            driver_id,
+            safe_from_env,
         };
         gpu.recreate(size.width, size.height)?;
         gpu.osd = Some(gpu.create_osd()?);
@@ -746,6 +834,18 @@ impl Gpu {
         Ok(gpu)
     }
 
+    pub fn safe_mode(&self) -> u8 {
+        self.safe_mode
+    }
+
+    pub fn driver_id(&self) -> rpv::crash_win32::DriverId {
+        self.driver_id
+    }
+
+    pub fn safe_from_env(&self) -> bool {
+        self.safe_from_env
+    }
+
     /// The image graph draws the video (the path in-between pictures are built for).
     pub fn image_quality_enabled(&self) -> bool {
         self.quality_enabled
@@ -753,13 +853,13 @@ impl Gpu {
 
     /// Whether this device can toggle the float image graph on in-place without recreating Vulkan.
     pub fn quality_supported(&self) -> bool {
-        self.decode_context.is_some() && self.quality_float_ok
+        self.safe_mode < 2 && self.decode_context.is_some() && self.quality_float_ok
     }
 
     pub(super) fn with_pipeline_cache<T>(&self, f: impl FnOnce(vk::PipelineCache) -> T) -> T {
         let guard = self
             .pipeline_cache
-            .read()
+            .write()
             .unwrap_or_else(|e| e.into_inner());
         f(*guard)
     }
@@ -1068,31 +1168,47 @@ impl Gpu {
         self.clock = match stage {
             Some(stage) if flags.contains(vk::SwapchainCreateFlagsKHR::PRESENT_TIMING_EXT) => {
                 let fp = ext::present_timing::Device::load(&self.instance, &self.device);
-                let (domain_id, domain) = unsafe { self.setup_timing(&fp, handle)? };
-                let qpc_freq = rpv_core::clock::qpc_frequency();
-                let native = is_native_host_domain(domain, qpc_freq);
-                self.mode = "present_timing";
-                self.absolute = absolute;
-                let calibrated = (!native).then(|| {
-                    khr::calibrated_timestamps::Device::load(&self.instance, &self.device)
-                });
-                let offset_ns = calibrated
-                    .as_ref()
-                    .and_then(|c| calibrate(c, handle, stage, (domain, domain_id)));
-                if !native {
-                    eprintln!("rpv: present clock {domain:?} offset {offset_ns:?} ns");
-                }
-                Clock::PresentTiming {
-                    fp,
-                    stage,
-                    domain_id,
-                    domain,
-                    monotonic: native || offset_ns.is_some(),
-                    calibrated,
-                    offset_ns: offset_ns.unwrap_or(0),
-                    since_calibration: 0,
-                    props_counter: u64::MAX,
-                    domains_counter: 0,
+                match unsafe { self.setup_timing(&fp, handle) } {
+                    Ok((domain_id, domain)) => {
+                        let qpc_freq = rpv_core::clock::qpc_frequency();
+                        let native = is_native_host_domain(domain, qpc_freq);
+                        self.mode = "present_timing";
+                        self.absolute = absolute;
+                        let calibrated = (!native).then(|| {
+                            khr::calibrated_timestamps::Device::load(&self.instance, &self.device)
+                        });
+                        let offset_ns = calibrated
+                            .as_ref()
+                            .and_then(|c| calibrate(c, handle, stage, (domain, domain_id)));
+                        if !native {
+                            eprintln!("rpv: present clock {domain:?} offset {offset_ns:?} ns");
+                        }
+                        Clock::PresentTiming {
+                            fp,
+                            stage,
+                            domain_id,
+                            domain,
+                            monotonic: native || offset_ns.is_some(),
+                            calibrated,
+                            offset_ns: offset_ns.unwrap_or(0),
+                            since_calibration: 0,
+                            props_counter: u64::MAX,
+                            domains_counter: 0,
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("rpv: present_timing setup failed ({e}), falling back");
+                        if wait2 {
+                            self.mode = "present_wait2";
+                            Clock::Wait2(khr::present_wait2::Device::load(
+                                &self.instance,
+                                &self.device,
+                            ))
+                        } else {
+                            self.mode = "cpu";
+                            Clock::Cpu
+                        }
+                    }
                 }
             }
             _ if wait2 => {
@@ -1127,13 +1243,21 @@ impl Gpu {
             (fp.fp().get_swapchain_time_domain_properties_ext)(d, sc, &mut props, &mut counter)
                 .result()?;
             let n = props.time_domain_count as usize;
+            if n == 0 {
+                return Err("o driver não informou domínio de tempo".into());
+            }
             let mut domains = vec![vk::TimeDomainKHR::default(); n];
             let mut ids = vec![0u64; n];
             props.p_time_domains = domains.as_mut_ptr();
             props.p_time_domain_ids = ids.as_mut_ptr();
             (fp.fp().get_swapchain_time_domain_properties_ext)(d, sc, &mut props, &mut counter)
                 .result()?;
-            let n = props.time_domain_count as usize;
+            let n = (props.time_domain_count as usize)
+                .min(domains.len())
+                .min(ids.len());
+            if n == 0 {
+                return Err("o driver não informou domínio de tempo".into());
+            }
             let preferred = preferred_host_time_domain();
             let pick = domains[..n]
                 .iter()
@@ -1610,13 +1734,20 @@ impl Gpu {
                 domain,
                 offset_ns,
                 ..
-            } => Some([vk::PresentTimingInfoEXT::default()
-                .present_stage_queries(*stage)
-                .time_domain_id(*domain_id)
-                .target_time(aim.map_or(0, |t| {
+            } => {
+                let target_time = aim.map_or(0, |t| {
                     monotonic_ns_to_target_time(*domain, t, *offset_ns, qpc_freq)
-                }))
-                .target_time_domain_present_stage(*stage)]),
+                });
+                Some([vk::PresentTimingInfoEXT::default()
+                    .present_stage_queries(*stage)
+                    .time_domain_id(*domain_id)
+                    .target_time(target_time)
+                    .target_time_domain_present_stage(if target_time != 0 {
+                        *stage
+                    } else {
+                        vk::PresentStageFlagsEXT::empty()
+                    })])
+            }
             _ => None,
         };
         let mut timings = vk::PresentTimingsInfoEXT::default();
@@ -1624,6 +1755,7 @@ impl Gpu {
             timings = timings.timing_infos(t);
             info = info.push(&mut timings);
         }
+        rpv::crash_win32::set_startup_stage(rpv::crash_win32::Stage::FirstFramePresent);
         let submit_ns = rpv_core::clock::monotonic_ns();
         let result = {
             let _lock = self
@@ -1640,6 +1772,15 @@ impl Gpu {
                 if let Err(err) = self.ensure_subtitle_format() {
                     eprintln!("rpv: subtitle pipeline format: {err}");
                 }
+                return Ok(vec![]);
+            }
+            Err(vk::Result::ERROR_PRESENT_TIMING_QUEUE_FULL_EXT) => {
+                use std::sync::atomic::{AtomicBool, Ordering};
+                static SAID: AtomicBool = AtomicBool::new(false);
+                if !SAID.swap(true, Ordering::Relaxed) {
+                    eprintln!("rpv: present_timing queue full, draining reports");
+                }
+                let _ = self.collect();
                 return Ok(vec![]);
             }
             Err(e) => return Err(e.into()),
@@ -1693,6 +1834,7 @@ impl Gpu {
     }
 
     fn collect(&mut self) -> Res<Vec<Row>> {
+        rpv::crash_win32::set_startup_stage(rpv::crash_win32::Stage::FirstFrameCollect);
         let row = |seq, actual_ns, refresh_ns| Row {
             seq,
             source_pts_us: -1,
@@ -1800,19 +1942,17 @@ impl Gpu {
                     } else {
                         *domains_counter = props.time_domains_counter;
                         let mut rows = Vec::new();
-                        for t in &past[..props.presentation_timing_count as usize] {
+                        let timing_count =
+                            (props.presentation_timing_count as usize).min(past.len());
+                        for (t, stage_buf) in past.iter().zip(stages.iter()).take(timing_count) {
                             if t.report_complete == 0 {
                                 continue;
                             }
-                            let st = unsafe {
-                                std::slice::from_raw_parts(
-                                    t.p_present_stages,
-                                    t.present_stage_count as usize,
-                                )
-                            };
-                            if let Some(s) = st.iter().find(|s| s.stage == *stage) {
+                            if let Some(raw_time) =
+                                find_present_stage_time(stage_buf, t.present_stage_count, *stage)
+                            {
                                 // 0: the image never reached the screen.
-                                let monotonic = match s.time {
+                                let monotonic = match raw_time {
                                     0 => 0,
                                     t => present_time_to_monotonic_ns(
                                         *domain,
@@ -2127,6 +2267,18 @@ unsafe fn create_surface(
     }
 }
 
+fn find_present_stage_time(
+    stage_buf: &[vk::PresentStageTimeEXT],
+    reported_count: u32,
+    wanted: vk::PresentStageFlagsEXT,
+) -> Option<u64> {
+    let stage_count = (reported_count as usize).min(stage_buf.len());
+    stage_buf[..stage_count]
+        .iter()
+        .find(|s| s.stage == wanted)
+        .map(|s| s.time)
+}
+
 fn pick_composite_alpha(supported: vk::CompositeAlphaFlagsKHR) -> vk::CompositeAlphaFlagsKHR {
     for mode in [
         vk::CompositeAlphaFlagsKHR::OPAQUE,
@@ -2222,6 +2374,32 @@ mod tests {
                 freq
             ),
             5_016_666_000
+        );
+    }
+
+    #[test]
+    fn find_present_stage_time_clamps_driver_stage_count() {
+        let mut buf = [vk::PresentStageTimeEXT::default(); MAX_STAGES];
+        buf[0].stage = vk::PresentStageFlagsEXT::QUEUE_OPERATIONS_END;
+        buf[0].time = 10;
+        buf[1].stage = vk::PresentStageFlagsEXT::IMAGE_FIRST_PIXEL_VISIBLE;
+        buf[1].time = 42_000;
+
+        assert_eq!(
+            find_present_stage_time(&buf, 0, vk::PresentStageFlagsEXT::IMAGE_FIRST_PIXEL_VISIBLE),
+            None
+        );
+        assert_eq!(
+            find_present_stage_time(&buf, 1, vk::PresentStageFlagsEXT::IMAGE_FIRST_PIXEL_VISIBLE),
+            None
+        );
+        assert_eq!(
+            find_present_stage_time(
+                &buf,
+                u32::MAX,
+                vk::PresentStageFlagsEXT::IMAGE_FIRST_PIXEL_VISIBLE
+            ),
+            Some(42_000)
         );
     }
 }

@@ -864,6 +864,20 @@ fn transfer_to_compute_barrier(device: &ash::Device, cmd: vk::CommandBuffer) {
         device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&b))
     };
 }
+fn transfer_write_hazard_barrier(device: &ash::Device, cmd: vk::CommandBuffer) {
+    let b = [vk::MemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::TRANSFER)
+        .src_access_mask(
+            vk::AccessFlags2::SHADER_STORAGE_READ
+                | vk::AccessFlags2::SHADER_STORAGE_WRITE
+                | vk::AccessFlags2::TRANSFER_WRITE,
+        )
+        .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+        .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)];
+    unsafe {
+        device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&b))
+    };
+}
 fn compute_to_indirect_barrier(device: &ash::Device, cmd: vk::CommandBuffer) {
     let b = [vk::MemoryBarrier2::default()
         .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
@@ -1483,7 +1497,7 @@ impl Motion {
                                             .name(name),
                                     )
                                     .layout(pipeline_layout);
-                                let cache_guard = ctx.pipeline_cache_read();
+                                let cache_guard = ctx.pipeline_cache_write();
                                 let cache = cache_guard
                                     .as_deref()
                                     .copied()
@@ -2640,6 +2654,7 @@ impl Motion {
             for (n, (level, radius, step)) in GLOBAL_SEARCH.into_iter().enumerate() {
                 let (e, at) = est.levels[level];
                 let num_cands = (2 * radius + 1).pow(2) + u32::from(n == 0);
+                transfer_write_hazard_barrier(&d, cmd);
                 d.cmd_fill_buffer(
                     cmd,
                     est.vectors.handle,
@@ -2708,6 +2723,7 @@ impl Motion {
             }
             // Blocks vote on the camera, across 64 parallel workgroups + 1-thread finish.
             {
+                transfer_write_hazard_barrier(&d, cmd);
                 d.cmd_fill_buffer(cmd, est.vectors.handle, est.sums_at() * 4, 8, 0);
                 let fill_bar = [vk::MemoryBarrier2::default()
                     .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)

@@ -938,19 +938,18 @@ impl Rife {
                         .size(PUSH_BYTES as u32)]),
                 None,
             )?;
-            let cache_guard = owner
-                .pipeline_cache()
-                .map(|c| c.read().unwrap_or_else(|e| e.into_inner()));
-            let cache = cache_guard
-                .as_deref()
-                .copied()
-                .unwrap_or(vk::PipelineCache::null());
+            let cache_lock = owner.pipeline_cache();
             let compile = |code: &[u8], layout: vk::PipelineLayout| -> Result<vk::Pipeline> {
                 let words = crate::decode_spv(code)?;
                 let module = d.create_shader_module(
                     &vk::ShaderModuleCreateInfo::default().code(&words),
                     None,
                 )?;
+                let cache_guard = cache_lock.map(|c| c.write().unwrap_or_else(|e| e.into_inner()));
+                let cache = cache_guard
+                    .as_deref()
+                    .copied()
+                    .unwrap_or(vk::PipelineCache::null());
                 let made = d.create_compute_pipelines(
                     cache,
                     &[vk::ComputePipelineCreateInfo::default()
@@ -963,6 +962,7 @@ impl Rife {
                         )],
                     None,
                 );
+                drop(cache_guard);
                 d.destroy_shader_module(module, None);
                 match made {
                     Ok(v) => Ok(v[0]),
@@ -1133,7 +1133,6 @@ impl Rife {
                 }
                 r.yuv_in = Some(yuv);
             }
-            drop(cache_guard);
         }
         Ok(r)
     }

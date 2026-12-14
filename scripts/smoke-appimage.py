@@ -27,6 +27,14 @@ from pathlib import Path
 
 FFMPEG_RE = re.compile(r"NEEDED.*\blib(avcodec|avformat|avutil|swscale|swresample)\b", re.IGNORECASE)
 HOME_LEAK_RE = re.compile(rb"/home/[A-Za-z0-9._-]+/")
+VERSION_RE = re.compile(r"^[0-9]+(?:\.[0-9]+){1,3}$")
+EXPECTED_UPD_INFO = "gh-releases-zsync|pedronalis|rpv|latest|rpv-x86_64.AppImage.zsync"
+EXPECTED_DESKTOP_KEYS = {
+    "X-AppImage-Homepage": "https://github.com/pedronalis/rpv",
+    "X-AppImage-Name": "rpv",
+    "X-AppImage-Arch": "x86_64",
+    "X-AppImage-UpdateURL": "https://github.com/pedronalis/rpv",
+}
 
 
 def sha256_file(path: Path) -> str:
@@ -92,6 +100,30 @@ def verify_extracted(appdir: Path, root: Path, expect_version: str | None) -> No
         if clean.encode("ascii") not in raw_bin:
             raise RuntimeError(f"AppImage usr/bin/rpv does not contain expected version {clean!r}")
 
+    desktop_path = appdir / "rpv.desktop"
+    desktop_text = desktop_path.read_text(encoding="utf-8")
+    desktop_kv: dict[str, str] = {}
+    for line in desktop_text.splitlines():
+        if "=" in line and not line.startswith("#"):
+            k, v = line.split("=", 1)
+            desktop_kv[k.strip()] = v.strip()
+    for key, want in EXPECTED_DESKTOP_KEYS.items():
+        if desktop_kv.get(key) != want:
+            raise RuntimeError(
+                f"AppImage rpv.desktop {key}={desktop_kv.get(key)!r} (expected {want!r})"
+            )
+    desktop_ver = desktop_kv.get("X-AppImage-Version", "")
+    if expect_version:
+        clean = expect_version.lstrip("vV")
+        if desktop_ver != clean:
+            raise RuntimeError(
+                f"AppImage rpv.desktop X-AppImage-Version={desktop_ver!r} != {clean!r}"
+            )
+    elif not VERSION_RE.match(desktop_ver):
+        raise RuntimeError(f"AppImage rpv.desktop missing valid X-AppImage-Version: {desktop_ver!r}")
+    if dfv := shutil.which("desktop-file-validate"):
+        subprocess.run([dfv, str(desktop_path)], check=True, stdout=subprocess.DEVNULL)
+
     conf_got = (appdir / "usr/share/rpv/rpv.conf").read_text(encoding="utf-8")
     conf_want = (root / "packaging/rpv.conf").read_text(encoding="utf-8")
     if conf_got != conf_want:
@@ -108,6 +140,41 @@ def verify_extracted(appdir: Path, root: Path, expect_version: str | None) -> No
         got_sha = sha256_file(models_dir / name)
         if got_sha != want_sha:
             raise RuntimeError(f"model SHA-256 mismatch for {name}: {got_sha} != {want_sha}")
+
+
+def verify_upd_info(appimage: Path) -> None:
+    readelf = shutil.which("readelf")
+    if not readelf:
+        raise RuntimeError("readelf not found in PATH")
+    out = subprocess.check_output([readelf, "-p", ".upd_info", str(appimage)], text=True)
+    if EXPECTED_UPD_INFO not in out:
+        raise RuntimeError(
+            f"AppImage .upd_info missing {EXPECTED_UPD_INFO!r}; got: {out.strip()!r}"
+        )
+
+
+def verify_zsync(zsync_path: Path, appimage: Path) -> None:
+    raw = zsync_path.read_bytes()
+    sep = raw.find(b"\n\n")
+    if sep < 0:
+        raise RuntimeError(f"malformed zsync file (missing header separator): {zsync_path}")
+    header_bytes = raw[:sep]
+    leak = HOME_LEAK_RE.search(header_bytes)
+    if leak:
+        raise RuntimeError(f".zsync header contains personal path leak: {leak.group(0)!r}")
+    header = header_bytes.decode("utf-8", errors="strict")
+    lines = dict(line.split(": ", 1) for line in header.splitlines() if ": " in line)
+    if not header.startswith("zsync: "):
+        raise RuntimeError(f".zsync missing zsync: header ({zsync_path})")
+    if lines.get("Filename") != appimage.name:
+        raise RuntimeError(
+            f".zsync Filename={lines.get('Filename')!r} (expected {appimage.name!r})"
+        )
+    if lines.get("URL") != appimage.name:
+        raise RuntimeError(f".zsync URL={lines.get('URL')!r} (expected {appimage.name!r})")
+    want_len = str(appimage.stat().st_size)
+    if lines.get("Length") != want_len:
+        raise RuntimeError(f".zsync Length={lines.get('Length')!r} (expected {want_len!r})")
 
 
 def run_playback_smoke(appimage: Path, video: Path, duration_s: int) -> None:
@@ -149,11 +216,24 @@ def main() -> int:
         action="store_true",
         help="Run only offline structural/ELF/model checks (no display or GPU)",
     )
+    parser.add_argument(
+        "--require-zsync",
+        action="store_true",
+        help="Fail if sibling <appimage>.zsync is missing",
+    )
     args = parser.parse_args()
 
     appimage = args.appimage.resolve()
     if not appimage.is_file():
         print(f"error: AppImage not found: {appimage}", file=sys.stderr)
+        return 2
+
+    verify_upd_info(appimage)
+    zsync_path = Path(f"{appimage}.zsync")
+    if zsync_path.is_file():
+        verify_zsync(zsync_path, appimage)
+    elif args.require_zsync:
+        print(f"error: .zsync file not found: {zsync_path}", file=sys.stderr)
         return 2
 
     root = repo_root()
@@ -166,7 +246,7 @@ def main() -> int:
             stderr=subprocess.PIPE,
         )
         verify_extracted(Path(tmp) / "squashfs-root", root, args.expect_version)
-    print(f"ok: AppImage structure, ELF, rpv.conf, and models verified ({appimage.name})")
+    print(f"ok: AppImage structure, metadata, .upd_info, ELF, rpv.conf, and models verified ({appimage.name})")
 
     if args.video and not args.extract_only:
         video = args.video.resolve()

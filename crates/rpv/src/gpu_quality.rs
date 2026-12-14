@@ -84,6 +84,16 @@ unsafe impl DeviceOwner for Owner {
     fn pipeline_cache(&self) -> Option<&std::sync::RwLock<vk::PipelineCache>> {
         self.ctx.pipeline_cache.as_deref()
     }
+    fn pipeline_cache_seeded(&self) -> bool {
+        self.ctx
+            .pipeline_cache_seeded
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+    fn mark_pipeline_cache_seeded(&self) {
+        self.ctx
+            .pipeline_cache_seeded
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     fn transfer_queue(&self) -> Option<(vk::Queue, u32)> {
         let q = unsafe { self.ctx.device.get_device_queue(self.ctx.compute_family, 0) };
         Some((q, self.ctx.compute_family))
@@ -1054,21 +1064,24 @@ impl Quality {
         net: Option<(Net, SlicedPlan)>,
         prepared: Option<Arc<PreparedShaders>>,
     ) -> ImageResult<Self> {
-        let mut pipeline = Pipeline::with_prepared_shaders(
-            Arc::new(Owner {
-                ctx,
-                fma: fma_enabled,
-                int8: int8_enabled,
-                coop: coop_enabled,
-                coop_k_tile,
-                coop_subgroup,
-                storage16,
-                has_memory_budget,
-            }),
-            Plan::new(key.settings.clone(), upload)?,
-            upload,
-            prepared,
-        )?;
+        let mut pipeline = {
+            rpv::crash_win32::set_startup_stage(rpv::crash_win32::Stage::FirstFrameQualityCompile);
+            Pipeline::with_prepared_shaders(
+                Arc::new(Owner {
+                    ctx,
+                    fma: fma_enabled,
+                    int8: int8_enabled,
+                    coop: coop_enabled,
+                    coop_k_tile,
+                    coop_subgroup,
+                    storage16,
+                    has_memory_budget,
+                }),
+                Plan::new(key.settings.clone(), upload)?,
+                upload,
+                prepared,
+            )?
+        };
         let (mut slicer, mut sliced) = (None, None);
         if let Some((kind, (net, cuts))) = net.filter(|_| key.settings.neural) {
             sliced = Some(net.clone());
@@ -4396,6 +4409,7 @@ impl Gpu {
         allow_gentle_cleanup: bool,
         hold: bool,
     ) -> Res<Vec<Row>> {
+        rpv::crash_win32::set_startup_stage(rpv::crash_win32::Stage::FirstFrameQualityDraw);
         self.quality_rotated = false;
         let f = self.frame;
         self.wait_slot_fence(f)?;

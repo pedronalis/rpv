@@ -250,6 +250,8 @@ def check_all(root: Path) -> list[str]:
     # 7. Desktop file sanity & no hardcoded /home/<user>/ paths in packaging/site/release scripts
     if "Exec=rpv %f" not in desktop_raw:
         errors.append("packaging/linux/rpv.desktop missing Exec=rpv %f")
+    if "X-AppImage-Version=" in desktop_raw:
+        errors.append("packaging/linux/rpv.desktop must not hardcode X-AppImage-Version")
 
     scan_files = [
         "packaging/rpv.conf",

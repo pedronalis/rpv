@@ -526,6 +526,8 @@ struct App {
     relaunch_on_exit: Option<std::path::PathBuf>,
     /// OS display/system sleep inhibition across active playback.
     keep_awake: rpv::keep_awake::KeepAwake,
+    startup_frames: u8,
+    startup_crash_escalation: Option<u8>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2594,6 +2596,7 @@ impl App {
                     self.settings.image_neural,
                     self.settings.image_grain,
                     self.settings.image_chroma_guided,
+                    None,
                 )
                 .map_err(|e| e.to_string())?,
             );
@@ -3203,6 +3206,7 @@ impl App {
         }
     }
     fn frame(&mut self, el: &ActiveEventLoop) {
+        rpv::crash_win32::set_startup_stage(rpv::crash_win32::Stage::FirstFrameStart);
         if self.is_minimized() {
             return;
         }
@@ -4400,6 +4404,27 @@ impl App {
         }
         match drawn {
             Ok(rows) => {
+                self.startup_frames = self.startup_frames.saturating_add(1);
+                if self.startup_frames == 1 {
+                    #[cfg(windows)]
+                    eprintln!("rpv: first frame rendered");
+                }
+                if !rpv::crash_win32::is_running() && self.startup_frames >= 3 {
+                    rpv::crash_win32::set_stage(rpv::crash_win32::Stage::Running);
+                    if !self.opts.automated() {
+                        rpv::crash_win32::clear_startup_sentinel();
+                        if gpu.safe_mode() > 0 && !gpu.safe_from_env() {
+                            rpv::crash_win32::write_saved_safe_mode(
+                                gpu.driver_id(),
+                                gpu.safe_mode(),
+                            );
+                        } else if gpu.safe_mode() == 0 && !gpu.safe_from_env() {
+                            rpv::crash_win32::clear_saved_safe_mode();
+                        }
+                    }
+                    #[cfg(windows)]
+                    eprintln!("rpv: startup ok (safe={})", gpu.safe_mode());
+                }
                 for r in &rows {
                     self.vrr_seen.observe(r.seq, r.actual_ns, r.refresh_ns);
                 }
@@ -5015,6 +5040,7 @@ impl ApplicationHandler for App {
             let icon = || winit::window::Icon::from_resource(1, None).ok();
             attrs.with_window_icon(icon()).with_taskbar_icon(icon())
         };
+        rpv::crash_win32::set_startup_stage(rpv::crash_win32::Stage::WindowCreate);
         let window = match el.create_window(attrs) {
             Ok(w) => w,
             Err(e) => return self.fail(el, e),
@@ -5042,6 +5068,17 @@ impl ApplicationHandler for App {
                 rpv::content_type::mark_game(display.display.as_ptr(), surface.surface.as_ptr())
             };
         }
+        rpv::crash_win32::set_startup_stage(rpv::crash_win32::Stage::GpuNew);
+        if !self.opts.automated() {
+            let app_version = rpv::crash_win32::app_version();
+            let sentinel = rpv::crash_win32::read_startup_sentinel();
+            self.startup_crash_escalation =
+                rpv::crash_win32::startup_crash_escalation(sentinel.as_ref(), &app_version);
+            rpv::crash_win32::write_startup_sentinel(
+                &app_version,
+                self.startup_crash_escalation.unwrap_or(0),
+            );
+        }
         match gpu::Gpu::new(
             &window,
             self.opts.log_timing.is_some(),
@@ -5055,11 +5092,13 @@ impl ApplicationHandler for App {
             self.settings.image_neural,
             self.settings.image_grain,
             self.settings.image_chroma_guided,
+            self.startup_crash_escalation,
         ) {
             Ok(mut g) => {
                 eprintln!("rpv: tempo de apresentação via {}", g.mode);
                 // Hyprland maps a fullscreen request tiled and sends the fullscreen size only
                 // after the first buffer: a black one, so the first picture is built at that size.
+                rpv::crash_win32::set_startup_stage(rpv::crash_win32::Stage::PresentBlack);
                 if let Err(e) = g.present_black() {
                     return self.fail(el, e);
                 }
@@ -5364,11 +5403,20 @@ impl ApplicationHandler for App {
             }
             WindowEvent::Resized(size) if size.width > 0 && size.height > 0 => {
                 #[cfg(windows)]
-                log_window_geometry(self.window.as_ref(), "resized", None);
+                log_window_geometry(self.window.as_ref(), "resized", None, Some(size));
+                #[cfg(windows)]
+                let target = self
+                    .window
+                    .as_ref()
+                    .map(|w| w.inner_size())
+                    .filter(|s| s.width > 0 && s.height > 0)
+                    .unwrap_or(size);
+                #[cfg(not(windows))]
+                let target = size;
                 let log = self.opts.log_timing.is_some();
                 let resized = self.gpu.as_mut().map(|g| {
                     let before = g.present_id;
-                    g.resize(size.width, size.height, log)
+                    g.resize(target.width, target.height, log)
                         .map(|()| (before, g.present_id))
                 });
                 match resized {
@@ -5459,14 +5507,21 @@ impl ApplicationHandler for App {
                 }
             }
             #[cfg(windows)]
-            WindowEvent::Resized(_) => log_window_geometry(self.window.as_ref(), "resized", None),
+            WindowEvent::Resized(size) => {
+                log_window_geometry(self.window.as_ref(), "resized", None, Some(size))
+            }
             WindowEvent::ScaleFactorChanged {
                 #[cfg(windows)]
                 scale_factor,
                 ..
             } => {
                 #[cfg(windows)]
-                log_window_geometry(self.window.as_ref(), "scale changed", Some(scale_factor));
+                log_window_geometry(
+                    self.window.as_ref(),
+                    "scale changed",
+                    Some(scale_factor),
+                    None,
+                );
                 if let Some(gpu) = &mut self.gpu {
                     gpu.expose();
                 }
@@ -5650,6 +5705,9 @@ impl ApplicationHandler for App {
     }
 
     fn exiting(&mut self, _: &ActiveEventLoop) {
+        if self.startup_frames >= 1 && self.error.is_none() && !self.opts.automated() {
+            rpv::crash_win32::clear_startup_sentinel();
+        }
         self.keep_awake.set(rpv::keep_awake::KeepAwakeLevel::None);
         // The listener shares winit's display, which closes with the event loop.
         #[cfg(all(unix, not(target_vendor = "apple")))]
@@ -5686,6 +5744,7 @@ fn log_without_console() {
             return;
         };
         let _ = std::fs::create_dir_all(&dir);
+        rpv::crash_win32::preserve_crash_log(&dir);
         // The previous session's log stays beside it: a tester often reopens before sending it.
         let _ = std::fs::rename(dir.join("log.txt"), dir.join("log-anterior.txt"));
         let Ok(file) = File::create(dir.join("log.txt")) else {
@@ -5701,7 +5760,12 @@ fn log_without_console() {
 /// between monitors. A drag sends a resize per mouse move, so resize lines stop after 500 per
 /// session; scale changes are always written.
 #[cfg(windows)]
-fn log_window_geometry(window: Option<&Window>, event: &str, scale: Option<f64>) {
+fn log_window_geometry(
+    window: Option<&Window>,
+    event: &str,
+    scale: Option<f64>,
+    event_size: Option<winit::dpi::PhysicalSize<u32>>,
+) {
     use std::sync::atomic::{AtomicU32, Ordering};
     const RESIZE_LINES_MAX: u32 = 500;
     static RESIZE_LINES: AtomicU32 = AtomicU32::new(0);
@@ -5718,8 +5782,10 @@ fn log_window_geometry(window: Option<&Window>, event: &str, scale: Option<f64>)
     let pos = w
         .outer_position()
         .map_or_else(|_| "unknown".to_owned(), |p| format!("{},{}", p.x, p.y));
+    let event_tag =
+        event_size.map_or_else(String::new, |s| format!(" event={}x{}", s.width, s.height));
     eprintln!(
-        "rpv: window {event}: scale={:.3} inner={}x{} outer_pos={pos}",
+        "rpv: window {event}: scale={:.3}{event_tag} inner={}x{} outer_pos={pos}",
         scale.unwrap_or_else(|| w.scale_factor()),
         size.width,
         size.height
@@ -5806,7 +5872,10 @@ fn run_bench_cli(opts: &Opts) -> ExitCode {
 
 fn main() -> ExitCode {
     #[cfg(windows)]
-    log_without_console();
+    {
+        log_without_console();
+        rpv::crash_win32::install();
+    }
     // A decoded picture stays resident in the heap of the thread that allocated it after another
     // thread frees it; mapped on its own it goes back to the system, and with few heaps the rest is
     // reused.
@@ -6010,7 +6079,10 @@ fn main() -> ExitCode {
         updater: rpv::update::Updater::new(),
         relaunch_on_exit: None,
         keep_awake: Default::default(),
+        startup_frames: 0,
+        startup_crash_escalation: None,
     };
+    rpv::crash_win32::set_sentinel_tracking(!app.opts.automated());
     if !app.opts.automated() {
         rpv::update::cleanup_stale_temp();
         app.updater.maybe_check_background(app.settings.auto_update);
