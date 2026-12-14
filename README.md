@@ -5,17 +5,21 @@
   </picture>
 </p>
 
-<p align="center">A video player for anime that cleans compression damage off the picture, on your graphics card.</p>
-
 <p align="center"><b>English</b> · <a href="README.pt-BR.md">Português</a> · <a href="README.zh-CN.md">简体中文</a> · <a href="README.ja.md">日本語</a></p>
 
 <p align="center">
   <a href="https://github.com/pedronalis/rpv/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/pedronalis/rpv?style=flat-square&logo=github&logoColor=ecb86e&label=Release&labelColor=0b0b0c&color=27272a"></a>
-  <a href="#built-from-scratch-no-ffmpeg"><img alt="Rust — no FFmpeg" src="https://img.shields.io/badge/Rust-no%20FFmpeg-27272a?style=flat-square&logo=rust&logoColor=ecb86e&labelColor=0b0b0c"></a>
+  <a href="#built-from-scratch-no-ffmpeg"><img alt="Rust, no FFmpeg" src="https://img.shields.io/badge/Rust-no%20FFmpeg-27272a?style=flat-square&logo=rust&logoColor=ecb86e&labelColor=0b0b0c"></a>
   <a href="#requirements"><img alt="Vulkan 1.3" src="https://img.shields.io/badge/Vulkan-1.3-27272a?style=flat-square&logo=vulkan&logoColor=ecb86e&labelColor=0b0b0c"></a>
   <a href="LICENSE"><img alt="GPL-3.0 license" src="https://img.shields.io/badge/License-GPLv3-27272a?style=flat-square&labelColor=0b0b0c"></a>
   <a href="https://ko-fi.com/pedronalis"><img alt="Support rpv on Ko-fi" src="https://img.shields.io/badge/Ko--fi-Support%20rpv-ecb86e?style=flat-square&logo=ko-fi&logoColor=ecb86e&labelColor=0b0b0c"></a>
 </p>
+
+# rpv: anime video player for Windows and Linux that cleans compression damage on the GPU
+
+rpv plays anime files from your own disk and cleans compression damage on the graphics card: blocks, banding and ringing go, grain stays, and the picture can be redrawn at 2x. Camera mode smooths pans without warping the drawings. One 42.8 MiB installer for Windows 10/11 or a 35.1 MiB Linux AppImage, no mpv shader setup. GPL-3.0-or-later, no ads, no telemetry. Install with `winget install pedronalis.rpv`, `yay -S rpv-bin` or the [latest release](https://github.com/pedronalis/rpv/releases/latest). Before/after slider: [pedronalis.github.io/rpv](https://pedronalis.github.io/rpv/).
+
+## Download and see it
 
 <p align="center">
   <a href="https://github.com/pedronalis/rpv/releases/latest/download/rpv-setup.exe"><img alt="Download for Windows" src="https://img.shields.io/badge/Windows-rpv--setup.exe-ecb86e?style=for-the-badge&labelColor=0b0b0c"></a>
@@ -30,19 +34,39 @@ https://github.com/user-attachments/assets/54205dc0-38c2-45b1-9b82-9be3327b5637
 
 <p align="center"><sub>Camera motion mode: Original (24 fps) vs rpv Camera mode (60 fps) on a continuous pan.</sub></p>
 
+## rpv vs mpv + Anime4K, SVP and madVR
+
+rpv is a complete player with restoration and motion built in. Anime4K is a set of GLSL shaders that you load into mpv. SVP adds frame interpolation to a player you already have, and madVR is a DirectShow renderer that runs inside MPC-HC or another player that supports it. We found no published benchmark comparing all four tools under the same conditions, so the table sticks to what each project documents. Facts about the other tools come from their official pages and release files, read on 2026-12-14.
+
+| | rpv | mpv + Anime4K | SVP 4 | madVR |
+|---|---|---|---|---|
+| What it is | Standalone player for local files, with restoration and motion interpolation inside | mpv player plus Anime4K, a set of GLSL upscaling and denoising shaders | Frame interpolation (RIFE, NVIDIA Optical Flow) that plugs into other players | DirectShow video renderer; its changelog lists NGU scaling and a "reduce compression artifacts" option |
+| Setup | One installer or AppImage, restoration on at first run | Install mpv, then add the shaders by following Anime4K's GLSL instructions | Install SVP plus a supported player (VLC or mpv on Linux; VLC, IINA or mpv on macOS) | Unzip, run `install.bat` with admin rights, select madVR as the renderer in the player |
+| Source it is tuned for | Compressed anime; the demo scenes are 480p and 720p | Native 1080p anime; Anime4K's README says it is not optimized for 720p, 480p or DVD | Frame interpolation for general video playback | Any video |
+| Platforms | Windows 10/11 64-bit; Linux x86_64 with glibc 2.35+; Vulkan 1.3 GPU | mpv: Linux, Windows 10 1607+, macOS 10.15+; mpv.io also lists Android and BSDs. Anime4K has guides for mpv, Plex and IINA | Windows 10+, macOS 13+, Linux; iOS, Android and TV apps sold separately | Windows (DirectShow); Direct3D 9 GPU |
+| Price and license | Free, GPL-3.0-or-later | Free; mpv GPLv2+, Anime4K MIT | US$ 12.99 lifetime license per Windows or macOS computer, 30-day trial | Free download from madshi.net; personal-use EULA, no source code |
+| Engine | Own Rust demuxers and decoders, no FFmpeg; Vulkan 1.3 in rgba16f | FFmpeg and libplacebo | Works next to the player you choose | Direct3D; the latest build in madVR.zip is v0.92.17 |
+
+## When mpv, SVP or madVR is the better choice
+
+- **mpv** runs on macOS, Android and BSDs, where rpv has no build. If most of your files are native 1080p, the source Anime4K is built for, mpv with Anime4K where supported is the closer fit, and mpv lets you load your own GLSL shaders with `--glsl-shaders`.
+- **SVP** fits if you want interpolation for any kind of video, not only anime, if you watch on macOS, or if you want motion smoothing on a phone or TV through its separately sold apps. It also offers NVIDIA Optical Flow and HDR support.
+- **madVR** fits if you already run MPC-HC on Windows and rely on its HDR tone mapping and display calibration settings.
+- **rpv's own limits:** it needs a Vulkan 1.3 graphics card, there is no macOS build, and the Windows installer is not Authenticode-signed yet, so SmartScreen warns on first launch. The author measured 4.3 ms per 2x restoration pass on an RTX 3080 Ti under Linux Wayland; we found no comparative test against the tools above.
+
 ## What it does
 
-- **Plays nearly everything, with no FFmpeg.** Native Rust demuxers and decoders handle modern and legacy containers, video, and audio without bundling FFmpeg.
+- **Plays local video files without FFmpeg.** Native Rust demuxers and decoders handle modern and legacy containers, video and audio, with no FFmpeg bundled.
 - **Decodes on the graphics card.** Uses Vulkan Video hardware decoding when available, falling back automatically to rpv's own software decoders.
-- **Restores anime.** Its own neural networks remove blocks, banding and ringing from compressed episodes, keep the grain, and can redraw the picture at twice the size.
-- **Smooth pans without warped drawings.** The Camera motion mode moves only what follows the camera between frames; the drawings still change at their own time.
+- **Restores anime.** Its own neural networks remove blocks, banding and ringing from compressed episodes, keep the grain, and can redraw the picture at twice the size. One 2x pass takes 4.3 ms on an RTX 3080 Ti, and a warm start takes 0.6 to 1.0 s.
+- **Smooth pans without warped drawings.** The Camera motion mode moves only what follows the camera between frames; the drawings still change at their own time. The Full mode runs RIFE 4.26 weights for scenes where you want every pixel interpolated.
 - **Subtitles drawn by rpv.** ASS/SSA with their styles, SRT, WebVTT, PGS, VobSub and DVB.
 - **Four languages.** English, Português, 简体中文 and 日本語, chosen in the installer and in the settings.
 
 ## Built from scratch, no FFmpeg
 
 - **Pure-Rust demuxers and software decoders:** MKV, WebM, MP4, AVI, TS, VOB, WMV, FLV, Ogg; H.264 (including 10-bit Hi10p), HEVC, AV1, VP9, MPEG-2, DivX/Xvid; AAC, AC-3, DTS, TrueHD, FLAC, Opus, and more.
-- **Vulkan Video hardware decode:** H.264, HEVC, AV1, and VP9 decode through `ash` / Vulkan Video, falling back seamlessly to Rust software decoders when needed.
+- **Vulkan Video hardware decode:** H.264, HEVC, AV1, and VP9 decode through `ash` / Vulkan Video, falling back automatically to Rust software decoders when needed.
 - **In-house WGSL/SPIR-V neural pipeline:** `Restore1xAnime` and `Restore2xAnime` run directly in a linear `rgba16f` Vulkan pipeline (with INT8 cooperative-matrix acceleration when supported), sharing refresh budgets cooperatively with motion interpolation.
 - **Own subtitle & UI stack:** custom ASS/SSA, SRT, WebVTT, PGS, VobSub, and DVB rendering directly into GPU overlays.
 
@@ -53,7 +77,7 @@ https://github.com/user-attachments/assets/54205dc0-38c2-45b1-9b82-9be3327b5637
 
 ## Install
 
-**Windows:** download `rpv-setup.exe` and open it, or install via Winget:
+**Windows:** download `rpv-setup.exe` (42.8 MiB) and open it, or install via Winget. A portable zip (35.7 MiB) is also on the release page.
 
 ```powershell
 winget install pedronalis.rpv
@@ -63,7 +87,7 @@ Because the installer isn't Authenticode-signed yet, SmartScreen warns on first 
 
 <p align="center"><img alt="rpv's installer" src="docs/readme/setup-en.png" width="560"></p>
 
-**Linux:** download `rpv-x86_64.AppImage`, or install `rpv-bin` from the AUR on Arch Linux (`yay -S rpv-bin`):
+**Linux:** download `rpv-x86_64.AppImage` (35.1 MiB), or install `rpv-bin` from the AUR on Arch Linux (`yay -S rpv-bin`):
 
 ```sh
 chmod +x rpv-x86_64.AppImage
@@ -124,6 +148,7 @@ Full list in [ROADMAP.md](ROADMAP.md).
 
 - The Full motion mode runs the weights of [RIFE 4.26](https://github.com/hzwer/Practical-RIFE) (MIT) on rpv's own GPU code.
 - The interface uses the [Newsreader](https://github.com/productiontype/Newsreader) typeface (SIL Open Font License).
+- mpv, Anime4K, SVP, madVR, MPC-HC, VLC and IINA are trademarks or projects of their respective owners and are named here only for comparison.
 
 ## License and contributing
 

@@ -5,17 +5,21 @@
   </picture>
 </p>
 
-<p align="center">Player de vídeo para anime que tira da imagem o estrago da compressão, na placa de vídeo.</p>
-
 <p align="center"><a href="README.md">English</a> · <b>Português</b> · <a href="README.zh-CN.md">简体中文</a> · <a href="README.ja.md">日本語</a></p>
 
 <p align="center">
   <a href="https://github.com/pedronalis/rpv/releases/latest"><img alt="Última versão" src="https://img.shields.io/github/v/release/pedronalis/rpv?style=flat-square&logo=github&logoColor=ecb86e&label=Release&labelColor=0b0b0c&color=27272a"></a>
-  <a href="#feito-do-zero-sem-ffmpeg"><img alt="Rust — sem FFmpeg" src="https://img.shields.io/badge/Rust-no%20FFmpeg-27272a?style=flat-square&logo=rust&logoColor=ecb86e&labelColor=0b0b0c"></a>
+  <a href="#feito-do-zero-sem-ffmpeg"><img alt="Rust, sem FFmpeg" src="https://img.shields.io/badge/Rust-no%20FFmpeg-27272a?style=flat-square&logo=rust&logoColor=ecb86e&labelColor=0b0b0c"></a>
   <a href="#requisitos"><img alt="Vulkan 1.3" src="https://img.shields.io/badge/Vulkan-1.3-27272a?style=flat-square&logo=vulkan&logoColor=ecb86e&labelColor=0b0b0c"></a>
   <a href="LICENSE"><img alt="Licença GPL-3.0" src="https://img.shields.io/badge/License-GPLv3-27272a?style=flat-square&labelColor=0b0b0c"></a>
   <a href="https://ko-fi.com/pedronalis"><img alt="Apoiar o rpv no Ko-fi" src="https://img.shields.io/badge/Ko--fi-Apoiar%20o%20rpv-ecb86e?style=flat-square&logo=ko-fi&logoColor=ecb86e&labelColor=0b0b0c"></a>
 </p>
+
+# rpv: player de anime para Windows e Linux que limpa a compressão na placa de vídeo
+
+O rpv toca os animes que já estão no seu disco e usa a placa de vídeo para reduzir o estrago da compressão: blocos, faixas e halos diminuem, o grão fica, e a imagem pode ser redesenhada no dobro do tamanho. O modo Câmera suaviza as panorâmicas sem deformar o desenho. É um instalador de 42,8 MiB para Windows 10/11 ou um AppImage de 35,1 MiB para Linux, sem montar shader no mpv. GPL-3.0-or-later, sem anúncio e sem telemetria. Instale com `winget install pedronalis.rpv`, `yay -S rpv-bin` ou pela [última versão](https://github.com/pedronalis/rpv/releases/latest). Comparador antes e depois: [pedronalis.github.io/rpv](https://pedronalis.github.io/rpv/).
+
+## Baixar e ver funcionando
 
 <p align="center">
   <a href="https://github.com/pedronalis/rpv/releases/latest/download/rpv-setup.exe"><img alt="Baixar para Windows" src="https://img.shields.io/badge/Windows-rpv--setup.exe-ecb86e?style=for-the-badge&labelColor=0b0b0c"></a>
@@ -30,12 +34,32 @@ https://github.com/user-attachments/assets/54205dc0-38c2-45b1-9b82-9be3327b5637
 
 <p align="center"><sub>Modo Câmera: Original (24 fps) vs rpv Câmera (60 fps) em panorâmica contínua.</sub></p>
 
+## rpv, mpv + Anime4K, SVP e madVR: qual a diferença
+
+O rpv é um player completo, com restauração e movimento embutidos. O Anime4K é um conjunto de shaders GLSL que você carrega no mpv. O SVP acrescenta interpolação de quadros a um player que você já tem, e o madVR é um renderizador DirectShow que roda dentro do MPC-HC ou de outro player compatível. Não encontramos um teste publicado dos quatro programas nas mesmas condições, então a tabela fica no que cada projeto documenta. Os dados dos outros programas vêm das páginas oficiais e dos arquivos de lançamento, lidos em 14/12/2026.
+
+| | rpv | mpv + Anime4K | SVP 4 | madVR |
+|---|---|---|---|---|
+| O que é | Player para arquivos locais, com restauração e interpolação dentro dele | Player mpv mais o Anime4K, um conjunto de shaders GLSL de ampliação e redução de ruído | Interpolação de quadros (RIFE, NVIDIA Optical Flow) que se encaixa em outros players | Renderizador DirectShow; o changelog lista escala NGU e a opção "reduce compression artifacts" |
+| Instalação | Um instalador ou AppImage, restauração ligada na primeira abertura | Instalar o mpv e depois os shaders, seguindo as instruções GLSL do Anime4K | Instalar o SVP e um player compatível (VLC ou mpv no Linux; VLC, IINA ou mpv no macOS) | Descompactar, rodar `install.bat` como administrador e escolher o madVR como renderizador no player |
+| Fonte que ele mira | Anime comprimido; as cenas de demonstração são 480p e 720p | Anime 1080p nativo; o README do Anime4K diz que ele não é otimizado para 720p, 480p nem DVD | Interpolação de quadros para vídeos em geral | Qualquer vídeo |
+| Sistemas | Windows 10/11 64 bits; Linux x86_64 com glibc 2.35+; placa com Vulkan 1.3 | mpv: Linux, Windows 10 1607+, macOS 10.15+; o mpv.io lista também Android e BSDs. O Anime4K tem guias para mpv, Plex e IINA | Windows 10+, macOS 13+, Linux; apps de iOS, Android e TV vendidos à parte | Windows (DirectShow); placa com Direct3D 9 |
+| Preço e licença | Grátis, GPL-3.0-or-later | Grátis; mpv GPLv2+, Anime4K MIT | US$ 12,99 vitalício por computador Windows ou macOS, teste de 30 dias | Download gratuito em madshi.net; EULA de uso pessoal, sem código-fonte |
+| Motor | Demuxers e decodificadores próprios em Rust, sem FFmpeg; Vulkan 1.3 em rgba16f | FFmpeg e libplacebo | Funciona ao lado do player que você escolher | Direct3D; a versão mais recente no madVR.zip é a v0.92.17 |
+
+## Quando mpv, SVP ou madVR são a melhor escolha (alternativas)
+
+- **mpv** roda no macOS, no Android e em BSDs, onde o rpv não tem versão. Se a maior parte dos seus arquivos é 1080p nativo, a fonte para a qual o Anime4K foi feito, o mpv com Anime4K, onde houver suporte, atende melhor, e o mpv deixa carregar seus próprios shaders GLSL com `--glsl-shaders`.
+- **SVP** atende melhor se você quer interpolação para qualquer vídeo, não só anime, se assiste no macOS ou se quer o movimento suavizado no celular ou na TV pelos apps vendidos à parte. Ele também oferece NVIDIA Optical Flow e suporte a HDR.
+- **madVR** atende melhor se você já usa o MPC-HC no Windows e depende dos ajustes de mapeamento de HDR e de calibração de tela dele.
+- **Limites do próprio rpv:** precisa de placa com Vulkan 1.3, não tem versão para macOS, e o instalador do Windows ainda não tem assinatura Authenticode, então o SmartScreen avisa na primeira vez. O autor mediu 4,3 ms por passada de restauração 2x numa RTX 3080 Ti no Linux Wayland; não encontramos teste comparativo contra os programas acima.
+
 ## O que ele faz
 
-- **Toca quase tudo, sem FFmpeg.** Demuxers e decodificadores próprios em Rust lidam com formatos e trilhas atuais ou antigos sem depender do FFmpeg.
+- **Toca arquivos de vídeo locais sem FFmpeg.** Demuxers e decodificadores próprios em Rust lidam com formatos e trilhas atuais ou antigos sem depender do FFmpeg.
 - **Decodifica na placa de vídeo.** Usa decodificação em hardware via Vulkan Video quando disponível, passando automaticamente para os decodificadores próprios quando necessário.
-- **Restaura anime.** Redes neurais próprias tiram blocos, faixas e halos de episódios comprimidos, mantêm o grão e podem redesenhar a imagem no dobro do tamanho.
-- **Panorâmica suave sem deformar o desenho.** O modo Câmera move entre os quadros só o que acompanha a câmera; o desenho continua trocando no tempo dele.
+- **Restaura anime.** Redes neurais próprias reduzem blocos, faixas e halos de episódios comprimidos, mantêm o grão e podem redesenhar a imagem no dobro do tamanho. Uma passada 2x leva 4,3 ms numa RTX 3080 Ti, e a abertura a quente fica entre 0,6 e 1,0 s.
+- **Panorâmica suave sem deformar o desenho.** O modo Câmera move entre os quadros só o que acompanha a câmera; o desenho continua trocando no tempo dele. O modo Completa roda os pesos do RIFE 4.26 para quando você quer tudo interpolado.
 - **Legendas desenhadas pelo rpv.** ASS/SSA com os estilos, SRT, WebVTT, PGS, VobSub e DVB.
 - **Quatro idiomas.** English, Português, 简体中文 e 日本語, escolhidos no instalador e nas configurações.
 
@@ -53,7 +77,7 @@ https://github.com/user-attachments/assets/54205dc0-38c2-45b1-9b82-9be3327b5637
 
 ## Instalar
 
-**Windows:** baixe o `rpv-setup.exe` e abra, ou instale pelo Winget:
+**Windows:** baixe o `rpv-setup.exe` (42,8 MiB) e abra, ou instale pelo Winget. Na página da versão também tem um zip portátil de 35,7 MiB.
 
 ```powershell
 winget install pedronalis.rpv
@@ -63,7 +87,7 @@ Como o instalador ainda não tem certificado Authenticode, o SmartScreen avisa n
 
 <p align="center"><img alt="Instalador do rpv" src="docs/readme/setup-pt.png" width="560"></p>
 
-**Linux:** baixe o `rpv-x86_64.AppImage`, ou instale o pacote `rpv-bin` do AUR no Arch Linux (`yay -S rpv-bin`):
+**Linux:** baixe o `rpv-x86_64.AppImage` (35,1 MiB), ou instale o pacote `rpv-bin` do AUR no Arch Linux (`yay -S rpv-bin`):
 
 ```sh
 chmod +x rpv-x86_64.AppImage
@@ -124,6 +148,7 @@ O `rpv` é gratuito e de código aberto, desenvolvido de forma independente. Se 
 
 - O modo de movimento Completa roda os pesos do [RIFE 4.26](https://github.com/hzwer/Practical-RIFE) (MIT) no código de placa do próprio rpv.
 - A interface usa a fonte [Newsreader](https://github.com/productiontype/Newsreader) (SIL Open Font License).
+- mpv, Anime4K, SVP, madVR, MPC-HC, VLC e IINA são marcas ou projetos dos respectivos donos e aparecem aqui só para comparação.
 
 ## Licença e contribuições
 
