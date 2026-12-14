@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>rpv vs SVP: Open-Source SVP Alternative Anime Player</title>
+  <meta name="description" content="rpv is a free GPL-3.0-or-later anime player for Windows and Linux whose Camera mode smooths pans only. Compare it with SVP 4.7.2.325 at US$12.99 per PC.">
+  <link rel="canonical" href="https://pedronalis.github.io/rpv/vs/svp.html">
+  <link rel="icon" type="image/svg+xml" href="../assets/favicon.svg">
+  <meta property="og:title" content="rpv vs SVP: Open-Source SVP Alternative Anime Player">
+  <meta property="og:description" content="rpv is a free GPL-3.0-or-later anime player for Windows and Linux whose Camera mode smooths pans only. Compare it with SVP 4.7.2.325 at US$12.99 per PC.">
+  <meta property="og:type" content="article">
+  <meta property="og:url" content="https://pedronalis.github.io/rpv/vs/svp.html">
+  <meta property="og:image" content="https://pedronalis.github.io/rpv/assets/og-preview.png">
+  <meta property="og:image:width" content="1280">
+  <meta property="og:image:height" content="640">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="rpv vs SVP: Open-Source SVP Alternative Anime Player">
+  <meta name="twitter:description" content="rpv is a free GPL-3.0-or-later anime player for Windows and Linux whose Camera mode smooths pans only. Compare it with SVP 4.7.2.325 at US$12.99 per PC.">
+  <meta name="twitter:image" content="https://pedronalis.github.io/rpv/assets/og-preview.png">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "SoftwareApplication",
+        "name": "rpv",
+        "applicationCategory": "MultimediaApplication",
+        "applicationSubCategory": "VideoPlayer",
+        "operatingSystem": "Windows 10, Windows 11, Linux x86_64",
+        "softwareVersion": "2026.12.10",
+        "dateModified": "2026-12-13",
+        "fileSize": "42.8 MiB",
+        "softwareRequirements": "Vulkan 1.3 capable GPU, 64-bit Windows 10/11 or Linux with glibc 2.35+",
+        "inLanguage": ["en", "pt-BR", "zh-CN", "ja"],
+        "url": "https://pedronalis.github.io/rpv/",
+        "downloadUrl": "https://github.com/pedronalis/rpv/releases/tag/v2026.12.10",
+        "codeRepository": "https://github.com/pedronalis/rpv",
+        "license": "https://github.com/pedronalis/rpv/blob/main/LICENSE",
+        "screenshot": "https://pedronalis.github.io/rpv/assets/og-preview.png",
+        "offers": {
+          "@type": "Offer",
+          "price": "0",
+          "priceCurrency": "USD"
+        },
+        "featureList": [
+          "Real-time 2x Vulkan neural anime restoration with grain preservation",
+          "Camera-aware motion interpolation alongside Full RIFE 4.26 mode",
+          "Native Rust demuxers, software decoders, and Vulkan Video hardware decode",
+          "Built-in ASS/SSA, SRT, WebVTT, PGS, VobSub, and DVB subtitle rendering"
+        ]
+      },
+      {
+        "@type": "BreadcrumbList",
+        "itemListElement": [
+          { "@type": "ListItem", "position": 1, "name": "rpv", "item": "https://pedronalis.github.io/rpv/" },
+          { "@type": "ListItem", "position": 2, "name": "rpv vs SVP", "item": "https://pedronalis.github.io/rpv/vs/svp.html" }
+        ]
+      }
+    ]
+  }
+  </script>
+  <style>
+    :root {
+      --bg: #0b0b0c; --surface: #131316; --surface-2: #1a1a1f;
+      --border: #26262b; --text: #f3f1ec; --muted: #a6a39d; --accent: #ecb86e;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { background: var(--bg); color: var(--text); font-family: -apple-system, BlinkMacSystemFont, "Inter", sans-serif; line-height: 1.55; }
+    .wrap { max-width: 980px; margin: 0 auto; padding: 28px 20px 56px; }
+    nav { display: flex; flex-wrap: wrap; gap: 14px; margin-bottom: 24px; font-size: 14px; }
+    nav a { color: var(--muted); text-decoration: none; }
+    nav a:hover { color: var(--accent); }
+    h1 { font-size: clamp(26px, 4vw, 34px); line-height: 1.2; margin-bottom: 12px; overflow-wrap: anywhere; }
+    .lead { color: var(--muted); font-size: 17px; max-width: 72ch; margin-bottom: 20px; }
+    .cta-row { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 28px; }
+    .btn { display: inline-flex; padding: 9px 15px; border-radius: 8px; border: 1px solid var(--border); background: var(--surface); color: var(--text); text-decoration: none; font-size: 14px; font-weight: 600; }
+    .btn.primary { background: var(--accent); border-color: var(--accent); color: #0b0b0c; }
+    section { margin-top: 26px; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 20px; }
+    h2 { font-size: 20px; margin-bottom: 10px; color: var(--text); }
+    p { color: var(--muted); margin-bottom: 12px; max-width: 74ch; overflow-wrap: anywhere; }
+    p:last-child { margin-bottom: 0; }
+    p a { color: var(--accent); }
+    .note { font-size: 13px; margin-top: 12px; }
+    .table-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; max-width: 100%; margin-top: 12px; }
+    table { width: 100%; border-collapse: collapse; font-size: 14px; }
+    th, td { border: 1px solid var(--border); padding: 9px 11px; text-align: left; overflow-wrap: anywhere; vertical-align: top; }
+    th { color: var(--accent); background: var(--surface-2); font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; }
+    td { color: var(--text); }
+    td:first-child { color: var(--muted); font-weight: 600; }
+    figure { margin: 0 0 6px; max-width: 100%; }
+    figure img { display: block; width: 100%; max-width: 100%; height: auto; border-radius: 10px; border: 1px solid var(--border); }
+    figcaption { color: var(--muted); font-size: 13px; margin-top: 8px; max-width: 74ch; overflow-wrap: anywhere; }
+    code { font-family: ui-monospace, Menlo, monospace; font-size: 12px; background: var(--surface-2); padding: 2px 5px; border-radius: 5px; border: 1px solid var(--border); color: var(--text); overflow-wrap: anywhere; }
+    pre { background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px; padding: 12px 14px; margin: 12px 0; white-space: pre-wrap; overflow-wrap: anywhere; max-width: 100%; }
+    pre code { background: none; border: 0; padding: 0; font-size: 13px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <nav aria-label="Breadcrumb">
+      <a href="../index.html">rpv Home</a>
+      <a href="../index.html#specs-heading">Specifications</a>
+      <a href="https://github.com/pedronalis/rpv">GitHub (GPL-3.0-or-later)</a>
+    </nav>
+
+    <main>
+      <h1>rpv vs SVP: an open-source anime player whose Camera mode smooths only the pans</h1>
+      <p class="lead">If you want an SVP alternative for anime files you already have on your PC, rpv is a free player for Windows 10/11 and Linux with its own interpolation built in. Its Camera mode smooths continuous camera pans to your display refresh rate and lets character drawings step at their authored timing. rpv is a player, not a converter: if you need to export smoothed video to a new file, it will not do that.</p>
+      <div class="cta-row">
+        <a class="btn primary" href="https://github.com/pedronalis/rpv/releases/latest/download/rpv-setup.exe">Download Windows installer (42.8 MiB)</a>
+        <a class="btn" href="https://github.com/pedronalis/rpv/releases/latest/download/rpv-x86_64.AppImage">Linux AppImage (35.1 MiB)</a>
+        <a class="btn" href="../index.html">Interactive 1440p comparison</a>
+      </div>
+      <figure>
+        <img src="../assets/720p-rpv.webp" alt="720p anime frame restored by rpv to 1440p with native grain kept" width="2560" height="1440">
+        <figcaption>A 720p source restored 2x by rpv, captured from its 1440p GPU output with native grain kept.</figcaption>
+      </figure>
+
+      <section>
+        <h2>What changes when you swap SVP for rpv?</h2>
+        <p>SVP is a frame interpolation add-on that plugs into the player you already use, while rpv is a standalone player that bundles interpolation, 2x restoration, and subtitle rendering in one 42.8 MiB Windows installer or a 35.1 MiB Linux AppImage. You run one program instead of two, and you pay nothing, because rpv is licensed GPL-3.0-or-later.</p>
+        <p>The trade is flexibility. SVP keeps the player you already use (svp-team.com names VLC, IINA, and mpv on macOS, and VLC and mpv on Linux) and adds motion on top of it. rpv replaces that player: it reads MKV, WebM, MP4, AVI, and TS with built-in Rust demuxers, decodes H.264 (including 10-bit Hi10p), HEVC, AV1, and VP9 with built-in software decoders paired with Vulkan Video hardware decoding, and renders ASS/SSA subtitles on the GPU, so nothing else has to be configured.</p>
+      </section>
+
+      <section>
+        <h2>How does Camera mode treat anime motion differently?</h2>
+        <p>Camera mode tracks continuous camera pans and smooths them to your display refresh rate, while character drawings keep stepping at the timing the animators chose. Full neural interpolation is reserved for a separate Full mode based on RIFE 4.26, so you decide per episode which of the two modes to use.</p>
+        <p>The rpv home page describes Camera mode as smoothing pans without warping character drawings, and reserves full neural interpolation for the separate Full (RIFE 4.26) mode. Keeping the two modes apart means you can leave character animation at its original timing and still get a smooth pan on your display.</p>
+        <p>SVP also offers RIFE on all three systems it supports. No side-by-side measurement of rpv and SVP exists yet, so this page does not claim that either one produces cleaner motion. Try both on the same episode and judge the pans yourself.</p>
+      </section>
+
+      <section>
+        <h2>How do price, license, and platforms compare?</h2>
+        <p>rpv costs US$0 under GPL-3.0-or-later, with no ads, telemetry, or account. SVP 4.7.2.325 costs US$12.99 for a lifetime license on one Windows or macOS computer, plus US$15 for each extra computer, after a 30-day free trial. SVP runs on Windows 10+, macOS 13+, and Linux; rpv runs on Windows 10/11 and Linux x86_64 with a Vulkan 1.3 GPU.</p>
+        <div class="table-wrap" style="overflow-x:auto;max-width:100%"><table>
+          <thead>
+            <tr><th>Feature</th><th>rpv v2026.12.10</th><th>SVP 4.7.2.325</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>What it is</td><td>Standalone local video player</td><td>Interpolation add-on for an existing player</td></tr>
+            <tr><td>Price</td><td>US$0</td><td>US$12.99 lifetime per Windows or macOS computer; extra computer US$15; 30-day trial; 15-day refund</td></tr>
+            <tr><td>License</td><td>GPL-3.0-or-later, no ads, telemetry, or account</td><td>Paid license for Windows and macOS; Linux terms not stated on svp-team.com/get/</td></tr>
+            <tr><td>Operating systems</td><td>Windows 10/11 64-bit, Linux x86_64 (glibc 2.35+)</td><td>Windows 10+, macOS 13+, Linux</td></tr>
+            <tr><td>GPU requirement</td><td>Vulkan 1.3</td><td>Not compared here</td></tr>
+            <tr><td>Interpolation modes</td><td>Camera (pans only) and Full (RIFE 4.26)</td><td>RIFE on all three systems; NVIDIA Optical Flow on Windows and Linux</td></tr>
+            <tr><td>Works inside</td><td>Its own player window</td><td>VLC, IINA, mpv on macOS; VLC, mpv on Linux; several players on Windows</td></tr>
+            <tr><td>2x restoration</td><td>Built in, 4.3 ms per pass on an RTX 3080 Ti</td><td>Not compared here</td></tr>
+            <tr><td>Subtitles</td><td>Built-in ASS/SSA, SRT, WebVTT, PGS, VobSub, DVB</td><td>Handled by the host player</td></tr>
+            <tr><td>HDR, VR, BD3D</td><td>Not documented</td><td>Windows only</td></tr>
+            <tr><td>Phones and TV</td><td>Not available</td><td>SVPlayer, sold separately</td></tr>
+            <tr><td>Download size</td><td>42.8 MiB installer, 35.7 MiB zip, 35.1 MiB AppImage</td><td>Not compared here</td></tr>
+          </tbody>
+        </table></div>
+        <p class="note">SVP prices, version, and platforms were read on <a href="https://www.svp-team.com/get/">svp-team.com/get/</a> on 2026-12-13 and may change. rpv figures come from the v2026.12.10 technical specifications on the <a href="../index.html">rpv home page</a>.</p>
+      </section>
+
+      <section>
+        <h2>Does rpv also clean up low-resolution anime?</h2>
+        <p>Yes. Besides motion, rpv runs a 2x neural restoration pass that measured 4.3 ms per pass on an RTX 3080 Ti under Linux Wayland, targeting compression blocks, banding, and ringing in 480p and 720p sources. image-denoise stays off by default, so native animation grain is kept instead of being smoothed into a plastic texture.</p>
+        <p>That 4.3 ms figure covers restoration only. rpv has not published a timing for Camera or Full interpolation, and this page does not compare upscaling quality with any setup you might pair with SVP. Warm startup, also measured on the RTX 3080 Ti, takes 0.6 to 1.0 s.</p>
+      </section>
+
+      <section>
+        <h2>When SVP still makes sense</h2>
+        <p>Stay with SVP if you watch on a Mac, a phone, or a TV: SVP 4 runs on macOS 13+ and SVPlayer covers mobile and TV, while rpv only runs on Windows 10/11 and Linux x86_64. SVP is also the better fit if you want to keep the player you already use, or if you rely on NVIDIA Optical Flow, HDR, VR, or BD3D.</p>
+        <p>The rpv site documents none of NVIDIA Optical Flow, HDR, VR, or BD3D, so if those features matter to you, rpv is the wrong replacement today. SVP interpolates video in general, not only anime, while rpv is tuned for anime. And rpv needs a GPU with Vulkan 1.3; an older card without it cannot run the pipeline at all.</p>
+        <p>If you are undecided, the 30-day SVP trial and the free rpv download cost nothing to compare on the same file.</p>
+      </section>
+
+      <section>
+        <h2>How do I install rpv and verify the download?</h2>
+        <p>On Windows, run <code>winget install pedronalis.rpv</code> or download the 42.8 MiB rpv-setup.exe; on Arch Linux, run <code>yay -S rpv-bin</code> or download the 35.1 MiB AppImage. Every release signs SHA256SUMS.txt with Ed25519, so you can verify the file before running it, even when Windows SmartScreen warns about the unsigned installer.</p>
+        <p>SmartScreen warns because the installer does not carry a paid Authenticode certificate yet. Check the signature and the hash with:</p>
+        <pre><code>openssl pkeyutl -verify -pubin -inkey rpv-release.pub -rawin -in SHA256SUMS.txt -sigfile SHA256SUMS.txt.sig
+sha256sum -c --ignore-missing SHA256SUMS.txt</code></pre>
+        <p>The pinned public key and the full specifications are on the <a href="../index.html#specs-heading">rpv home page</a>.</p>
+      </section>
+    </main>
+  </div>
+</body>
+</html>
