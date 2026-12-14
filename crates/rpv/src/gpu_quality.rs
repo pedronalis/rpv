@@ -5409,10 +5409,10 @@ impl Gpu {
                     for src in [&synth.raw_a, &synth.raw_b, &synth.pic_a, &synth.pic_b] {
                         push_ready(src.ready.0, src.ready.1);
                     }
-                    if let Some((sem, val)) =
-                        synth_hold.as_ref().and_then(rpv_vkvideo::CanvasHold::wait)
-                    {
-                        push_ready(sem, val);
+                    if let Some(hold) = synth_hold.as_ref() {
+                        for (sem, val) in hold.waits() {
+                            push_ready(sem, val);
+                        }
                     }
                 }
                 let signals = [vk::SemaphoreSubmitInfo::default()

@@ -270,14 +270,14 @@ pub struct CanvasHold(
     #[allow(dead_code)] Arc<PairFlow>,
     #[allow(dead_code)] [Lease; 4],
     #[allow(dead_code)] Option<Arc<PairFlow>>,
-    Option<(vk::Semaphore, u64)>,
+    [Option<(vk::Semaphore, u64)>; 2],
     #[allow(dead_code)] Arc<MotionPipelines>,
 );
 impl CanvasHold {
-    /// Timeline semaphore wait that ensures deterministic `classify` + `warp_*` finished before
-    /// the canvas synthesis command buffer reads `hold`/`warp`.
-    pub fn wait(&self) -> Option<(vk::Semaphore, u64)> {
-        self.3
+    /// Timeline semaphore waits ensuring `CamFlow` (`analysis_timeline`) and `classify` + `warp_*`
+    /// (`timeline`) finished before the canvas synthesis command buffer reads `cam_*`/`hold`/`warp`.
+    pub fn waits(&self) -> impl Iterator<Item = (vk::Semaphore, u64)> {
+        self.3.into_iter().flatten()
     }
 }
 
@@ -4385,20 +4385,12 @@ impl Motion {
                 )];
             d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&mem_out));
         }
-        let classify_wait = if use_camflow {
-            let cam_val = flow.camflow_ready.load(Ordering::Acquire);
-            let classify_val = flow.classify_ready.load(Ordering::Acquire);
-            if cam_val > 0 {
-                Some((self.analysis_timeline.handle, cam_val))
-            } else if classify_val > 0 {
-                Some((self.timeline.handle, classify_val))
-            } else {
-                None
-            }
-        } else {
-            let classify_val = flow.classify_ready.load(Ordering::Acquire);
-            (classify_val > 0).then_some((self.timeline.handle, classify_val))
-        };
+        let cam_wait = use_camflow
+            .then(|| flow.camflow_ready.load(Ordering::Acquire))
+            .filter(|&v| v > 0)
+            .map(|v| (self.analysis_timeline.handle, v));
+        let classify_val = flow.classify_ready.load(Ordering::Acquire);
+        let classify_wait = (classify_val > 0).then_some((self.timeline.handle, classify_val));
         Ok(CanvasHold(
             flow.clone(),
             [
@@ -4408,7 +4400,7 @@ impl Motion {
                 shown_b.lease.clone(),
             ],
             earlier,
-            classify_wait,
+            [cam_wait, classify_wait],
             self.resources.clone(),
         ))
     }

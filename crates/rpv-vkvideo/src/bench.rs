@@ -650,7 +650,7 @@ impl CanvasRig {
             }
             d.end_command_buffer(self.cmd).map_err(vk_error)?;
             let mut waits = Vec::new();
-            if let Some((sem, val)) = hold.wait() {
+            for (sem, val) in hold.waits() {
                 waits.push(
                     vk::SemaphoreSubmitInfo::default()
                         .semaphore(sem)

@@ -3227,7 +3227,7 @@ fn synth_canvas_camera_matches_direct_lanczos_and_letterbox() {
             );
             d.end_command_buffer(cmd).unwrap();
             let mut waits = Vec::new();
-            if let Some((sem, val)) = hold.wait() {
+            for (sem, val) in hold.waits() {
                 waits.push(
                     vk::SemaphoreSubmitInfo::default()
                         .semaphore(sem)
@@ -4262,7 +4262,7 @@ fn camflow_straight_scenery_lines_near_fixed_object() {
         );
         d.end_command_buffer(cmd).unwrap();
         let mut waits = Vec::new();
-        if let Some((sem, val)) = hold.wait() {
+        for (sem, val) in hold.waits() {
             waits.push(
                 vk::SemaphoreSubmitInfo::default()
                     .semaphore(sem)
