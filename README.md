@@ -67,7 +67,7 @@ rpv is a complete player with restoration and motion built in. Anime4K is a set 
 
 - **Pure-Rust demuxers and software decoders:** MKV, WebM, MP4, AVI, TS, VOB, WMV, FLV, Ogg; H.264 (including 10-bit Hi10p), HEVC, AV1, VP9, MPEG-2, DivX/Xvid; AAC, AC-3, DTS, TrueHD, FLAC, Opus, and more.
 - **Vulkan Video hardware decode:** H.264, HEVC, AV1, and VP9 decode through `ash` / Vulkan Video, falling back automatically to Rust software decoders when needed.
-- **In-house WGSL/SPIR-V neural pipeline:** `Restore1xAnime` and `Restore2xAnime` run directly in a linear `rgba16f` Vulkan pipeline (with INT8 cooperative-matrix acceleration when supported), sharing refresh budgets cooperatively with motion interpolation.
+- **Own WGSL/SPIR-V neural pipeline:** `Restore1xAnime` and `Restore2xAnime` run directly in a linear `rgba16f` Vulkan pipeline (with INT8 cooperative-matrix acceleration when supported), sharing refresh budgets cooperatively with motion interpolation.
 - **Own subtitle & UI stack:** custom ASS/SSA, SRT, WebVTT, PGS, VobSub, and DVB rendering directly into GPU overlays.
 
 ## Requirements
@@ -129,7 +129,7 @@ Detailed walkthroughs with English UI screenshots live in **[docs/guide/](docs/g
 
 - **Camera motion mode:** better tracking on fast pans and mixed camera+character scenes, fewer stutters on held pairs, and zero original-frame flashes right after opening or seeking.
 - **Anime redraw:** cleaner contour reconstruction on compressed 480p/576p DVDs and 720p encodes while keeping natural grain and avoiding over-smoothing.
-- **Film compression cleanup:** a dedicated in-house restoration model (`rpv-restore1x-film`) for live-action movies and series without scrubbing real film grain or skin detail.
+- **Film compression cleanup:** a dedicated restoration model (`rpv-restore1x-film`) for live-action movies and series without scrubbing real film grain or skin detail.
 - **Instant seek and stability:** keyframe preview while decoding long-GOP seeks, DVD and 4K HDR pacing tuning, tighter-VRAM fallback, and Windows signing/hardware validation.
 
 Full list in [ROADMAP.md](ROADMAP.md).
@@ -150,6 +150,10 @@ Full list in [ROADMAP.md](ROADMAP.md).
 ## License and contributing
 
 `rpv` (including its Rust engine, WGSL shaders, and restoration model weights distributed in releases) is free and open-source software licensed under the **GNU General Public License v3.0 or later** ([LICENSE](LICENSE), `GPL-3.0-or-later`), Copyright (c) 2026 Pedro Guina Saltareli. Third-party components listed in Credits remain under their respective licenses (`RIFE 4.26` under MIT, `Newsreader` typeface under SIL Open Font License 1.1). Bug reports and Pull Requests are governed by [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## AI-assisted development
+
+Large parts of rpv's Rust code, WGSL shaders, and tests were written with AI coding agents under human review and direction. Every shipped build is verified against Vulkan validation layers (`VK_LAYER_KHRONOS_validation`), automated CPU/GPU test suites, isolated Wayland compositor frame-pacing checks, and manual two-stage blind visual comparisons (3x zoomed line crops and full 1440p frames) before release. All code, shaders, and restoration weights in this repository are licensed under GPL-3.0-or-later and contain no third-party restoration code or models beyond the MIT-licensed RIFE 4.26 weights credited above.
 
 ## Code signing policy
 

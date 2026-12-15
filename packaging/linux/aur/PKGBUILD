@@ -1,12 +1,13 @@
 # Maintainer: Pedro Guina Saltareli <pedroguinasaltareli@gmail.com>
 pkgname=rpv-bin
-pkgver=0.2.0
+pkgver=0.2.1
 pkgrel=1
+epoch=1
 pkgdesc="Local anime video player in Rust and Vulkan — no FFmpeg, 2x neural restoration, grain preservation & frame interpolation"
 arch=('x86_64')
 url="https://github.com/pedronalis/rpv"
 license=('GPL-3.0-or-later')
-depends=('alsa-lib' 'vulkan-icd-loader' 'glibc' 'zlib' 'libxkbcommon')
+depends=('alsa-lib' 'vulkan-icd-loader' 'glibc' 'zlib' 'libxkbcommon' 'libxkbcommon-x11')
 provides=('rpv')
 conflicts=('rpv')
 options=('!strip')
@@ -15,7 +16,7 @@ source=(
 )
 noextract=("rpv-${pkgver}-x86_64.AppImage")
 sha256sums=(
-  '8b07ce0e141e5575b5dedebfbf366a2785c0e78aa905acd12d0229e408a51e46'
+  '7824b08b1a78b295345d8d736b69048de9fbe833a089e4b9d188b07780ec89ad'
 )
 
 package() {
