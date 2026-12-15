@@ -450,9 +450,15 @@ pub fn predict_chroma(
                 let (bx, by) = (if blk % 2 == 0 { 0 } else { 4 }, (blk / 2) * 4);
                 let top = |x: usize| sample(bx as isize + x as isize, -1);
                 let left = |y: usize| sample(-1, by as isize + y as isize);
-                let tops: Vec<u16> = (0..4).flat_map(top).collect();
-                let lefts: Vec<u16> = (0..4).flat_map(left).collect();
-                let (top_all, left_all) = (tops.len() == 4, lefts.len() == 4);
+                // A neighbour segment counts only when all four samples
+                // exist; the sums below are read only in that case.
+                fn gather(get: impl Fn(usize) -> Option<u16>) -> Option<[u16; 4]> {
+                    Some([get(0)?, get(1)?, get(2)?, get(3)?])
+                }
+                let (tops, lefts) = (gather(&top), gather(&left));
+                let (top_all, left_all) = (tops.is_some(), lefts.is_some());
+                let tops = tops.unwrap_or_default();
+                let lefts = lefts.unwrap_or_default();
                 let value = if bx == 0 && by == 0 || bx > 0 && by > 0 {
                     match (top_all, left_all) {
                         (true, true) => {
