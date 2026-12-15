@@ -940,6 +940,19 @@ fn wgsl_px(key: Key) -> String {
         shared <= 32768,
         "{key:?}: {shared} bytes of workgroup memory"
     );
+    // Share a spatial bounds check among the packed words of a pixel.
+    let pixel_load = tile
+        && px == 2
+        && k == 3
+        && cin == cout
+        && matches!(cin, 24 | 32)
+        && epi == Epi::Prelu;
+    let words_per_load = if cin == 24 { 2 } else { 4 };
+    let source_type = if pixel_load {
+        format!("vec{words_per_load}<u32>")
+    } else {
+        "u32".into()
+    };
     let p_fields = if key.original() {
         "struct P { w: u32, h: u32, w_off: u32, m_off: u32, b_off: u32, out_scale: f32, c0: u32, c0s: u32, c1: u32, c1s: u32 }"
     } else {
@@ -947,7 +960,7 @@ fn wgsl_px(key: Key) -> String {
     };
     let mut s = format!(
         "{p_fields}
-@group(0) @binding(0) var<storage, read> src: array<u32>;
+@group(0) @binding(0) var<storage, read> src: array<{source_type}>;
 @group(0) @binding(5) var<storage, read> wts: array<u32>;
 fn wf(i: u32) -> f32 {{ return bitcast<f32>(wts[i]); }}
 var<immediate> p: P;
@@ -979,13 +992,38 @@ var<immediate> p: P;
     if tile {
         // The input tile: rows y0 - pad .. y0 + 8 + pad, columns x0 - pad .. x0 + 8 px + pad, one plane per input
         // quad. Outside the picture the tile holds zero words (the original form's skipped terms).
-        s += &format!(
-            "var<workgroup> tile: array<u32, {}>;
-@compute @workgroup_size(8, 8, 1)
-fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) l: vec3<u32>) {{
-let xb = wg.x * {}u;
-let y = wg.y * 8u + l.y;
-for (var i = l.y * 8u + l.x; i < {}u; i += 64u) {{
+        let load = if pixel_load {
+            let loads_per_pixel = cq / words_per_load;
+            let mut stage = format!(
+                "for (var t = l.y * 8u + l.x; t < {}u; t += 64u) {{
+let tx = t % {tw}u;
+let ty = t / {tw}u;
+let gx = i32(xb + tx) - {pad};
+let gy = i32(wg.y * 8u + ty) - {pad};
+let inside = gx >= 0 && gx < i32(p.w) && gy >= 0 && gy < i32(p.h);
+let at = (u32(gy) * p.w + u32(gx)) * {loads_per_pixel}u;
+let grid = ty * {tp}u + tx;
+",
+                th * tw
+            );
+            for v in 0..loads_per_pixel {
+                stage += &format!("var v{v} = {source_type}();\n");
+            }
+            stage += "if (inside) {\n";
+            for v in 0..loads_per_pixel {
+                stage += &format!("v{v} = src[at + {v}u];\n");
+            }
+            stage += "}\n";
+            for v in 0..loads_per_pixel {
+                for lane in 0..words_per_load {
+                    let offset = (v * words_per_load + lane) * th * tp;
+                    stage += &format!("tile[grid + {offset}u] = v{v}[{lane}u];\n");
+                }
+            }
+            stage + "}\n"
+        } else {
+            format!(
+                "for (var i = l.y * 8u + l.x; i < {}u; i += 64u) {{
 let q = i % {cq}u;
 let t = i / {cq}u;
 let gx = i32(xb + t % {tw}u) - {pad};
@@ -994,12 +1032,21 @@ var v = 0u;
 if (gx >= 0 && gx < i32(p.w) && gy >= 0 && gy < i32(p.h)) {{ v = src[(u32(gy) * p.w + u32(gx)) * {cq}u + q]; }}
 tile[(q * {th}u + t / {tw}u) * {tp}u + t % {tw}u] = v;
 }}
-{wt_load}
+",
+                cq * th * tw
+            )
+        };
+        s += &format!(
+            "var<workgroup> tile: array<u32, {}>;
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) l: vec3<u32>) {{
+let xb = wg.x * {}u;
+let y = wg.y * 8u + l.y;
+{load}{wt_load}
 workgroupBarrier();
 ",
             cq * th * tp,
             8 * px,
-            cq * th * tw
         );
     } else {
         s += &format!(
@@ -1218,5 +1265,38 @@ fn add_y_stages_only_luma_weights() {
         assert!(
             colour_source.contains("wt[i] = vec4<u32>(wts[g], wts[g + 1u], wts[g + 2u], wts[g + 3u]);")
         );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn prelu_tiles_load_each_pixel_in_vector_groups() {
+    for (channels, words, loads) in [(24, 2, 3), (32, 4, 2)] {
+        let key = Key {
+            cin: channels,
+            cout: channels,
+            k: 3,
+            fin: false,
+            epi: Epi::Prelu,
+            fout: false,
+            pout: true,
+            stride: 1,
+            split: 0,
+            px: 2,
+            tile: true,
+        };
+        let source = wgsl(key);
+        naga::front::wgsl::parse_str(&source).unwrap();
+        assert!(source.contains(&format!("src: array<vec{words}<u32>>;")));
+        assert!(source.contains(&format!("* {loads}u;")));
+        assert_eq!(source.matches(" = src[at + ").count(), loads);
+        assert_eq!(source.matches("tile[grid + ").count(), channels as usize / 4);
+
+        let lrelu = wgsl(Key {
+            epi: Epi::Lrelu,
+            ..key
+        });
+        assert!(lrelu.contains("src: array<u32>;"));
+        assert!(lrelu.contains("tile[(q * "));
     }
 }
