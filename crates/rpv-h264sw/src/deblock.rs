@@ -46,7 +46,10 @@ struct Thresholds {
     max: i32,
 }
 
-fn thresholds(b_s: u8, qp_avg: i32, alpha_off: i8, beta_off: i8, max: i32) -> Thresholds {
+/// indexA, indexB and the threshold scale of an edge with averaged QP' `qp_avg` (equations
+/// 8-453..462).
+#[inline(always)]
+fn indices(qp_avg: i32, alpha_off: i8, beta_off: i8, max: i32) -> (usize, usize, i32) {
     // Macroblocks retain QP' for reconstruction. Equations 8-453..462
     // index tables with QP and scale thresholds to the coded depth.
     let depth_offset = (max + 1).trailing_zeros().saturating_sub(8);
@@ -55,6 +58,20 @@ fn thresholds(b_s: u8, qp_avg: i32, alpha_off: i8, beta_off: i8, max: i32) -> Th
     // FilterOffsetA/B are twice the parsed slice offsets (clause 7.4.3).
     let index_a = (qp_avg + 2 * alpha_off as i32).clamp(0, 51) as usize;
     let index_b = (qp_avg + 2 * beta_off as i32).clamp(0, 51) as usize;
+    (index_a, index_b, scale)
+}
+
+/// Whether an edge with averaged QP' `qp_avg` leaves every sample unchanged: alpha or beta is zero
+/// (Table 8-16 below index 16), exactly when [`filter_edge`] returns before filtering. Scaling by
+/// the bit depth keeps a zero at zero.
+#[inline(always)]
+fn inert(qp_avg: i32, alpha_off: i8, beta_off: i8, max: i32) -> bool {
+    let (index_a, index_b, _) = indices(qp_avg, alpha_off, beta_off, max);
+    ALPHA[index_a] == 0 || BETA[index_b] == 0
+}
+
+fn thresholds(b_s: u8, qp_avg: i32, alpha_off: i8, beta_off: i8, max: i32) -> Thresholds {
+    let (index_a, index_b, scale) = indices(qp_avg, alpha_off, beta_off, max);
     Thresholds {
         alpha: ALPHA[index_a] as i32 * scale,
         beta: BETA[index_b] as i32 * scale,
@@ -480,6 +497,17 @@ fn filter_luma_edges(plane: &mut [u16], stride: usize, e: &MbEdges, qps: [i32; 3
 /// changes: the caller runs it once the row below has been constructed,
 /// since intra prediction reads unfiltered samples.
 pub fn deblock_row(pic: &mut Picture, mb_y: usize, chroma_offsets: [i32; 2]) {
+    deblock_row_with::<true>(pic, mb_y, chroma_offsets);
+}
+
+/// [`deblock_row`], with `SHORTCUT` skipping macroblocks whose every filtered edge is [`inert`]
+/// (the test compares it with the full path). Returns the number of skipped macroblocks.
+fn deblock_row_with<const SHORTCUT: bool>(
+    pic: &mut Picture,
+    mb_y: usize,
+    chroma_offsets: [i32; 2],
+) -> usize {
+    let mut skipped = 0;
     let stride = pic.stride;
     let chroma_stride = pic.chroma_stride;
     for mb in mb_y * pic.width_mbs..(mb_y + 1) * pic.width_mbs {
@@ -511,6 +539,29 @@ pub fn deblock_row(pic: &mut Picture, mb_y: usize, chroma_offsets: [i32; 2]) {
         let qp_top = pic.mb[mb - if mb_y > 0 { pic.width_mbs } else { 0 }].qp as i32;
         let avg_l = (qp_left + qp + 1) >> 1;
         let avg_t = (qp_top + qp + 1) >> 1;
+        if SHORTCUT {
+            // Every edge this macroblock filters, in each plane, with the QP the filter would use:
+            // when all of them have a zero alpha or beta no sample changes, and the boundary
+            // strengths need not be derived.
+            let quiet = |l: i32, c: i32, t: i32| {
+                (!filter_left || inert(l, alpha, beta, max))
+                    && (!internal || inert(c, alpha, beta, max))
+                    && (!filter_top || inert(t, alpha, beta, max))
+            };
+            if quiet(avg_l, qp, avg_t)
+                && chroma_offsets.iter().all(|&offset| {
+                    let qp_c = chroma_qp(qp, offset, bd);
+                    quiet(
+                        (chroma_qp(qp_left, offset, bd) + qp_c + 1) >> 1,
+                        qp_c,
+                        (chroma_qp(qp_top, offset, bd) + qp_c + 1) >> 1,
+                    )
+                })
+            {
+                skipped += 1;
+                continue;
+            }
+        }
         let (x0, y0) = (mb_x * 16, mb_y * 16);
         let mut bs_left = [4u8; 4];
         let mut bs_top = [4u8; 4];
@@ -659,6 +710,7 @@ pub fn deblock_row(pic: &mut Picture, mb_y: usize, chroma_offsets: [i32; 2]) {
             }
         }
     }
+    skipped
 }
 
 #[cfg(test)]
@@ -789,6 +841,105 @@ mod tests {
         assert!(
             changed[0] == 0 && changed[1..].iter().all(|&n| n > 1000),
             "{changed:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod shortcut_tests {
+    use super::*;
+    use crate::picture::SliceParams;
+
+    /// A random picture around the inert threshold: macroblock QPs whose averaged indexA/indexB
+    /// land near 15 and 16 with either sign of the slice offsets, I_PCM-like QP 0, slices with
+    /// each disable_deblocking_filter_idc, intra and inter blocks with random coefficients and
+    /// motion, over smooth samples the filter changes when it may.
+    fn random_picture(next: &mut impl FnMut(u64) -> u64, chroma: u8, depth: u8) -> Picture {
+        let mut sps = crate::tests::test_sps();
+        (sps.chroma, sps.depth_luma, sps.depth_chroma) = (chroma.into(), depth, depth);
+        (sps.width_mbs, sps.height_map_units) = (4, 3);
+        let mut pic = Picture::new(&sps);
+        let bd = pic.qp_bd_offset();
+        let max = pic.sample_max();
+        let slices = 1 + next(3) as usize;
+        for _ in 0..slices {
+            pic.slices.push(SliceParams {
+                disable: [0, 0, 1, 2][next(4) as usize],
+                alpha: next(13) as i8 - 6,
+                beta: next(13) as i8 - 6,
+                b_slice: next(2) == 1,
+            });
+        }
+        let total = pic.mb.len();
+        let mut cuts: Vec<usize> = (1..slices).map(|_| next(total as u64) as usize).collect();
+        cuts.sort_unstable();
+        for mb in 0..total {
+            let slice = cuts.iter().filter(|&&c| c <= mb).count();
+            let off = pic.slices[slice].alpha.min(pic.slices[slice].beta) as i32;
+            let q = if next(8) == 0 {
+                0
+            } else {
+                (16 - 2 * off + next(9) as i32 - 4).clamp(0, 51)
+            };
+            let state = &mut pic.mb[mb];
+            state.slice = slice as u32;
+            state.qp = (q + bd) as u8;
+            state.intra = next(4) == 0;
+            state.transform8 = next(3) == 0;
+            state.cbp8 = next(16) as u8;
+            for n in &mut state.nnz[..16] {
+                *n = if next(3) == 0 { 1 + next(4) as u8 } else { 0 };
+            }
+            for m in &mut pic.motion[mb * 16..][..16] {
+                m.pred = [next(4) != 0, next(2) == 0];
+                m.refid = [next(2) as u16, next(2) as u16];
+                m.mv = std::array::from_fn(|_| std::array::from_fn(|_| next(9) as i16 - 4));
+            }
+        }
+        let level = next(max as u64 + 1) as i32;
+        for plane in 0..3 {
+            for v in pic.plane_mut(plane) {
+                *v = (level + next(9) as i32 - 4).clamp(0, max) as u16;
+            }
+        }
+        pic
+    }
+
+    fn rng(mut seed: u64) -> impl FnMut(u64) -> u64 {
+        move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) % n
+        }
+    }
+
+    #[test]
+    fn inert_macroblock_shortcut_matches_the_full_filter() {
+        let mut next = rng(0x9e37_79b9_7f4a_7c15);
+        let (mut skipped, mut changed, mut total) = (0, 0, 0);
+        for round in 0..4_000 {
+            let chroma = [1, 3][round % 2];
+            let depth = [8, 10][(round / 2) % 2];
+            let offsets = [next(25) as i32 - 12, next(25) as i32 - 12];
+            let seed = next(u64::MAX) | 1;
+            let mut full = random_picture(&mut rng(seed), chroma, depth);
+            let mut short = random_picture(&mut rng(seed), chroma, depth);
+            let before = [0, 1, 2].map(|p| full.plane(p).to_vec());
+            for mb_y in 0..full.height_mbs {
+                assert_eq!(deblock_row_with::<false>(&mut full, mb_y, offsets), 0);
+                skipped += deblock_row_with::<true>(&mut short, mb_y, offsets);
+            }
+            total += full.mb.len();
+            for p in 0..3 {
+                assert!(full.plane(p) == short.plane(p), "round {round} plane {p}");
+                changed += usize::from(full.plane(p) != before[p]);
+            }
+        }
+        // Both sides of the threshold are exercised: many macroblocks skipped, many planes filtered.
+        assert!(
+            skipped > total / 5 && skipped < total * 4 / 5 && changed > 4_000,
+            "skipped {skipped} of {total}, changed {changed}"
         );
     }
 }
