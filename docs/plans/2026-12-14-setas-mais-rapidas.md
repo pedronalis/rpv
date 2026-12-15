@@ -16,7 +16,7 @@ Objetivo: levar a seta em vídeo decodificado pelo processador de ~0,24 s (4:4:4
 - [x] 2. Frente 2: primeira imagem do pulo sai sem esperar a fila (H.264 por processador). Prova: com 8 threads, primeiro quadro em ≤ 2 envios depois de `flush`; sequência idêntica à de 1 thread; pacote danificado logo depois do quadro-chave ainda vira erro; `cargo test -p rpv-h264sw -p rpv`. Custo: ~15 min de CPU. 🔍 /code-review high.
 - [x] 3. Prova real 1+2 no Hyprland isolado: 4:4:4, Log Horizon S01E06 (processador), Ajin (placa); máquina inteira e 6 núcleos. Aceite: mediana `destino=` ≤ 30% da régua, direções certas, Ajin exato, sem aumento de quadros atrasados nos 2 s depois das setas, captura limpa. Custo: ~30 min, tela livre não exigida.
   - Resultado (14/12, 3 rodadas × 2 configurações, mediana `destino=` novo/régua): 4:4:4 0,39 (inteira) e 0,41 (6 núcleos); Log Horizon 0,24 e 0,21; Ajin pela placa 0,57 e 0,52, pulo exato. Direções certas, `pace_late=0` em todas, capturas limpas. O 4:4:4 fica acima dos 30%: o resto é a montagem do quadro-chave, alvo da frente 3.
-- [ ] 4. Instalação 1 (cópia de volta `target/installed-before-setas-1/`), `warm-shader-cache.sh`, `handoff.md`.
+- [x] 4. Instalação 1 (cópia de volta `target/installed-before-setas-1/`), `warm-shader-cache.sh`, `handoff.md`.
 - [ ] 5. Frente 3.1: `perf record` no `perf_decode` (1 e 4 threads, 4:4:4 e Hi10 4:2:0). Sai a tabela por etapa. Custo: ~10 min.
 - [ ] 6. Frente 3.2: `codegen-units = 1` + `lto` para `rpv-h264sw`/`rpv-h264`. Prova: A/B intercalado 10 pares, verificação quadro a quadro limpa. Custo: ~20 min.
 - [ ] 7. Frente 3.3: 3 núcleos mais quentes do perfil reescritos para vetorizar. Prova igual à 6, uma mudança por vez.
