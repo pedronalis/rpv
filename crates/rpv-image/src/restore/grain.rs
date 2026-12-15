@@ -168,7 +168,7 @@ fn detrend(r: &mut [f64; 256]) -> (f64, f64) {
     gx /= 5440.0;
     gy /= 5440.0;
     for (at, v) in r.iter_mut().enumerate() {
-        *v -= mean + gx * (at as f64 % 16.0 - 7.5) + gy * ((at / 16) as f64 - 7.5);
+        *v -= mean + gx * ((at % 16) as f64 - 7.5) + gy * ((at / 16) as f64 - 7.5);
     }
     let mut smooth = 0.0;
     for j in 0..4 {
