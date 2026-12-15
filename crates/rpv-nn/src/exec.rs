@@ -91,7 +91,7 @@ fn is_conv(pipeline: usize) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum PipelineId {
     Base(usize),
-    Variant(Key, u32, bool),
+    Variant(Key, u32, bool, bool),
     Fused2(u32, u32, bool, bool),
 }
 
@@ -244,15 +244,17 @@ impl PipelineBank {
         let need_sg32 = self.owner.coop_matrix_needs_subgroup_size_control();
         let (words, req_sg32, dispatch_base): (Vec<u32>, bool, bool) = match id {
             PipelineId::Base(idx) => (crate::decode_spv(SHADERS[idx])?, false, idx == CONV),
-            PipelineId::Variant(k, k_tile, prelu_neg1) if k_tile > 0 => {
-                (coop_spv::emit_conv(k, k_tile, prelu_neg1), need_sg32, true)
-            }
+            PipelineId::Variant(k, k_tile, prelu_neg1, small_grid) if k_tile > 0 => (
+                coop_spv::emit_conv(k, k_tile, prelu_neg1, small_grid),
+                need_sg32,
+                true,
+            ),
             PipelineId::Fused2(ch, k_tile, neg1_a, neg1_b) => (
                 coop_spv::emit_conv2_fused(ch, k_tile, neg1_a, neg1_b),
                 need_sg32,
                 true,
             ),
-            PipelineId::Variant(k, _, _) => {
+            PipelineId::Variant(k, _, _, _) => {
                 let bytes = VARIANTS
                     .iter()
                     .find(|(v, _)| *v == k)
@@ -789,6 +791,7 @@ fn build_steps(
     in_scales: &[f32],
     forms: &Forms,
     coop_k_tile: &[u32],
+    small_grid: &[bool],
     prelu_neg1: &[bool],
     used: &[PipelineId],
     weights: usize,
@@ -868,7 +871,7 @@ fn build_steps(
                 continue;
             }
             let key = forms.key(model, i);
-            let pid = PipelineId::Variant(key, coop_k_tile[i], prelu_neg1[i]);
+            let pid = PipelineId::Variant(key, coop_k_tile[i], prelu_neg1[i], small_grid[i]);
             let pipeline = SHADERS.len() + used.iter().position(|&id| id == pid).unwrap();
             let src = if key.fin { buf(a) } else { layout.packed_of[a] };
             let tail = forms.tail[i];
@@ -897,7 +900,7 @@ fn build_steps(
             ];
             let groups = if coop_k_tile[i] > 0 {
                 words.extend([ow, oh, forms.packed[a].unwrap_or(1.0).to_bits()]);
-                coop_spv::dispatch_groups(key, coop_k_tile[i], ow, oh)
+                coop_spv::dispatch_groups(key, coop_k_tile[i], ow, oh, small_grid[i])
             } else if key.original() {
                 [iw.div_ceil(8 * key.px), ih.div_ceil(8), 1]
             } else {
@@ -1281,6 +1284,12 @@ impl Plan {
             .zip(&forms.fin)
             .map(|(v, f)| *v && !f)
             .collect();
+        let small_grid: Vec<bool> = (0..model.nodes.len())
+            .map(|i| {
+                let [_, oh, ow] = layout.shapes[i + 1];
+                u64::from(oh) * u64::from(ow) <= 2150
+            })
+            .collect();
         let coop_conv: Vec<u32> = (0..model.nodes.len())
             .map(|i| {
                 if forms.variant[i] && coop_tile > 0 && coop_spv::eligible(forms.key(model, i)) {
@@ -1316,7 +1325,12 @@ impl Plan {
                 };
                 PipelineId::Fused2(ch, coop_tile, prelu_neg1[i], prelu_neg1[j])
             } else {
-                PipelineId::Variant(forms.key(model, i), coop_conv[i], prelu_neg1[i])
+                PipelineId::Variant(
+                    forms.key(model, i),
+                    coop_conv[i],
+                    prelu_neg1[i],
+                    small_grid[i],
+                )
             };
             if !used.contains(&id) {
                 used.push(id);
@@ -1329,6 +1343,7 @@ impl Plan {
             &in_scales,
             &forms,
             &coop_conv,
+            &small_grid,
             &prelu_neg1,
             &used,
             weights,
