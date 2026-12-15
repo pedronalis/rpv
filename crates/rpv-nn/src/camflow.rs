@@ -21,7 +21,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-static PASSES: [&[u8]; 15] = [
+static PASSES: [&[u8]; 16] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-camflow-colour.spv.z")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-camflow-input0.spv.z")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-camflow-input1.spv.z")),
@@ -37,6 +37,7 @@ static PASSES: [&[u8]; 15] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-camflow-colour_yuv.spv.z")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-camflow-pack_feat.spv.z")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-camflow-colour_yuv_head0.spv.z")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-camflow-head_cnn3_img.spv.z")),
 ];
 
 static EMBEDDED_MANIFEST_Z: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/camflow-v1.json.z"));
@@ -452,6 +453,8 @@ pub struct CamFlow {
     yuv_next: [usize; 2],
     feat_stage: StagePipe,
     sets_pack_feat: [vk::DescriptorSet; 2],
+    feat_cnn3_stage: StagePipe,
+    sets_feat_cnn3: [vk::DescriptorSet; 2],
     img_pack_stage: StagePipe,
     img_pack_sets: Vec<[vk::DescriptorSet; 2]>,
     img_pack_next: usize,
@@ -670,6 +673,38 @@ impl CamFlow {
         for bytes in aux_sizes {
             create_checked(bytes, &mut aux, &mut used)?;
         }
+        let cnn3_wt_words: Option<Vec<u32>> = if !fp32
+            && head_prep.generic == 0
+            && head_prep.step_count() >= 2
+            && let Some(last_node) = head_model.nodes.last()
+            && matches!(
+                last_node.op,
+                crate::Op::Conv2d {
+                    cin: 16,
+                    cout: 16,
+                    k: 2,
+                    stride: 1,
+                    pad: 1,
+                    dilation: 1,
+                    groups: 1
+                }
+            )
+            && let (Some(w_c), Some(s_act)) = (last_node.weight, last_node.int8)
+        {
+            let w = &head_model.consts[w_c].data;
+            let (q, scales) = crate::quant::quantise_weights(w, 16);
+            let mut words = crate::quant::pack_int8_conv(&q, 16, 16, 2);
+            words.extend(scales.iter().map(|&s| (s_act * s).to_bits()));
+            if let Some(b_c) = last_node.bias {
+                words.extend(head_model.consts[b_c].data[..16].iter().map(|x| x.to_bits()));
+            } else {
+                words.extend([0u32; 16]);
+            }
+            create_checked(words.len() as u64 * 4, &mut aux, &mut used)?;
+            Some(words)
+        } else {
+            None
+        };
 
         // 4 optimal-tiled 2D images: pic[0..2] (rgba8unorm, 4 B/px), feat[0..2] (rgba16f)
         let img_formats = [
@@ -784,6 +819,12 @@ impl CamFlow {
             for (i, p) in parts[1..].iter().enumerate() {
                 batch.push(aux.bufs[PRM + i].0, param_bytes(p));
             }
+            if let Some(ref w) = cnn3_wt_words {
+                aux.bufs[12].1 = allocate_for(&*owner, aux.bufs[12].0, &local)?;
+                let wb: &[u8] =
+                    unsafe { std::slice::from_raw_parts(w.as_ptr().cast::<u8>(), w.len() * 4) };
+                batch.push(aux.bufs[12].0, wb);
+            }
             batch.execute(&*owner)?;
         } else {
             owned_weights.bufs[0].1 = crate::exec::upload_initial(
@@ -801,6 +842,11 @@ impl CamFlow {
             for (i, p) in parts[1..].iter().enumerate() {
                 aux.bufs[PRM + i].1 =
                     crate::exec::upload_initial(&*owner, aux.bufs[PRM + i].0, param_bytes(p))?;
+            }
+            if let Some(ref w) = cnn3_wt_words {
+                let wb: &[u8] =
+                    unsafe { std::slice::from_raw_parts(w.as_ptr().cast::<u8>(), w.len() * 4) };
+                aux.bufs[12].1 = crate::exec::upload_initial(&*owner, aux.bufs[12].0, wb)?;
             }
         }
 
@@ -842,6 +888,16 @@ impl CamFlow {
                         && b_off.is_multiple_of(4)
                 })
                 .map(|(dst_idx, push4)| (head_bindings[dst_idx][0], push4))
+        } else {
+            None
+        };
+        let head_cnn3_src_buf = if cnn3_wt_words.is_some() {
+            head_prep
+                .step_src_buf(head_prep.step_count() - 1)
+                .filter(|&src_idx| {
+                    src_idx < head_bindings.len() && head_bindings[src_idx][0] != vk::Buffer::null()
+                })
+                .map(|src_idx| head_bindings[src_idx][0])
         } else {
             None
         };
@@ -900,6 +956,7 @@ impl CamFlow {
         let mut yuv_stage = StagePipe::empty();
         let mut yuv_head0_stage = StagePipe::empty();
         let mut feat_stage = StagePipe::empty();
+        let mut feat_cnn3_stage = StagePipe::empty();
         let mut img_pack_stage = StagePipe::empty();
 
         let compile = |code: &[u8], layout: vk::PipelineLayout| -> Result<vk::Pipeline> {
@@ -1344,6 +1401,43 @@ impl CamFlow {
                 unsafe { d.update_descriptor_sets(&w, &[]) };
             }
 
+            // 5b. fused head.cnn3 + pack_feat stage (`head_cnn3_img`: 2 sets)
+            let mut sets_feat_cnn3 = [vk::DescriptorSet::null(); 2];
+            if let Some(src_buf) = head_cnn3_src_buf {
+                (feat_cnn3_stage.set_layout, feat_cnn3_stage.layout) =
+                    make_layouts(&[(0, st_ty), (1, st_ty), (2, si_ty)])?;
+                feat_cnn3_stage.pipeline = compile(PASSES[15], feat_cnn3_stage.layout)?;
+                feat_cnn3_stage.pool = unsafe {
+                    d.create_descriptor_pool(
+                        &vk::DescriptorPoolCreateInfo::default()
+                            .max_sets(2)
+                            .pool_sizes(&[
+                                vk::DescriptorPoolSize::default()
+                                    .ty(st_ty)
+                                    .descriptor_count(4),
+                                vk::DescriptorPoolSize::default()
+                                    .ty(si_ty)
+                                    .descriptor_count(2),
+                            ]),
+                        None,
+                    )?
+                };
+                let fc = alloc_sets(feat_cnn3_stage.pool, feat_cnn3_stage.set_layout, 2)?;
+                for (k, &s) in fc.iter().enumerate() {
+                    write_bufs(s, &[(0, src_buf), (1, b(12))]);
+                    let inf = [vk::DescriptorImageInfo::default()
+                        .image_view(feat_v[k])
+                        .image_layout(vk::ImageLayout::GENERAL)];
+                    let w = [vk::WriteDescriptorSet::default()
+                        .dst_set(s)
+                        .dst_binding(2)
+                        .descriptor_type(si_ty)
+                        .image_info(&inf)];
+                    unsafe { d.update_descriptor_sets(&w, &[]) };
+                }
+                sets_feat_cnn3 = [fc[0], fc[1]];
+            }
+
             // 6. pack_img stage (`pack_img`: 2 SAMPLED_IMAGE + 4 STORAGE_BUFFER + 2 STORAGE_IMAGE + 1 SAMPLER)
             (img_pack_stage.set_layout, img_pack_stage.layout) = make_layouts(&[
                 (0, tex_ty),
@@ -1419,6 +1513,7 @@ impl CamFlow {
                 yuv_sets,
                 yuv_head0_sets,
                 [fs[0], fs[1]],
+                sets_feat_cnn3,
                 img_pack_sets,
             ))
         })();
@@ -1432,6 +1527,7 @@ impl CamFlow {
             yuv_sets,
             yuv_head0_sets,
             sets_pack_feat,
+            sets_feat_cnn3,
             img_pack_sets,
         ) = match init_res {
             Ok(v) => v,
@@ -1450,6 +1546,7 @@ impl CamFlow {
                 yuv_stage.destroy(d);
                 yuv_head0_stage.destroy(d);
                 feat_stage.destroy(d);
+                feat_cnn3_stage.destroy(d);
                 img_pack_stage.destroy(d);
                 return Err(e);
             }
@@ -1483,6 +1580,8 @@ impl CamFlow {
             yuv_next: [0; 2],
             feat_stage,
             sets_pack_feat,
+            feat_cnn3_stage,
+            sets_feat_cnn3,
             img_pack_stage,
             img_pack_sets,
             img_pack_next: 0,
@@ -1519,6 +1618,11 @@ impl CamFlow {
 
     pub fn precision(&self) -> Precision {
         self.precision
+    }
+
+    #[doc(hidden)]
+    pub fn set_unfused_head(&mut self, unfused: bool) {
+        self.unfused_head = unfused;
     }
 
     pub fn generic_steps(&self) -> usize {
@@ -1614,6 +1718,40 @@ impl CamFlow {
             );
         }
         self.imgs_ready = true;
+    }
+
+    fn dispatch_feat_cnn3(&self, cb: vk::CommandBuffer, slot: usize, push: &[u8; PUSH_BYTES]) {
+        let d = self.owner.device();
+        let [pw, ph] = self.padded;
+        unsafe {
+            barrier_compute(d, cb);
+            d.cmd_bind_pipeline(
+                cb,
+                vk::PipelineBindPoint::COMPUTE,
+                self.feat_cnn3_stage.pipeline,
+            );
+            d.cmd_bind_descriptor_sets(
+                cb,
+                vk::PipelineBindPoint::COMPUTE,
+                self.feat_cnn3_stage.layout,
+                0,
+                &[self.sets_feat_cnn3[slot]],
+                &[],
+            );
+            d.cmd_push_constants(
+                cb,
+                self.feat_cnn3_stage.layout,
+                vk::ShaderStageFlags::COMPUTE,
+                0,
+                push,
+            );
+            d.cmd_dispatch(
+                cb,
+                (pw / 2 + 1).div_ceil(16),
+                (ph / 2 + 1).div_ceil(8),
+                1,
+            );
+        }
     }
 
     fn dispatch_pack_feat(&self, cb: vk::CommandBuffer, slot: usize, push: &[u8; PUSH_BYTES]) {
@@ -1843,14 +1981,24 @@ impl CamFlow {
                         d.cmd_write_timestamp(cb, vk::PipelineStageFlags::COMPUTE_SHADER, pool, 1);
                     }
                 }
-                let head_end = self.head.steps();
+                let use_fused_cnn3 =
+                    !self.unfused_head && self.feat_cnn3_stage.pipeline != vk::Pipeline::null();
+                let head_end = if use_fused_cnn3 {
+                    self.head.steps() - 1
+                } else {
+                    self.head.steps()
+                };
                 self.record_head_range(cb, usize::from(use_fused_head0), head_end)?;
                 if let Some(pool) = ts {
                     unsafe {
                         d.cmd_write_timestamp(cb, vk::PipelineStageFlags::COMPUTE_SHADER, pool, 2);
                     }
                 }
-                self.dispatch_pack_feat(cb, slot, &push);
+                if use_fused_cnn3 {
+                    self.dispatch_feat_cnn3(cb, slot, &push);
+                } else {
+                    self.dispatch_pack_feat(cb, slot, &push);
+                }
                 if let Some(pool) = ts {
                     unsafe {
                         d.cmd_write_timestamp(cb, vk::PipelineStageFlags::COMPUTE_SHADER, pool, 3);
@@ -2563,6 +2711,7 @@ impl Drop for CamFlow {
         self.yuv_stage.destroy(d);
         self.yuv_head0_stage.destroy(d);
         self.feat_stage.destroy(d);
+        self.feat_cnn3_stage.destroy(d);
         self.img_pack_stage.destroy(d);
     }
 }

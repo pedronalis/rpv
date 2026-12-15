@@ -5233,3 +5233,69 @@ fn synth_canvas_camflow_f16_matches_reference_on_parallax() {
         assert!(p50 <= 0.40, "1440p warm_p50 exceeded 0.40 ms target: {p50:.3} ms");
     }
 }
+
+#[test]
+#[ignore = "flow accelerator; run under the GPU guard"]
+fn camflow_fused_head_matches_unfused_yuv() {
+    ensure_camflow_bundle();
+    let ctx = Arc::new(DeviceContext::headless().unwrap());
+    let (w, h) = (1280usize, 720usize);
+    let make = |idx: usize| {
+        let fidx = idx as f64;
+        picture(
+            w,
+            h,
+            false,
+            idx as i64,
+            &|x, y| {
+                let bx = (400 + idx * 4) as f64;
+                let by = 260.0;
+                if (x as f64 - bx).abs() < 60.0 && (y as f64 - by).abs() < 80.0 {
+                    220.0
+                } else {
+                    camflow_bg(x as f64 - fidx * 10.0, y as f64 + fidx * 2.0)
+                }
+            },
+            &|_, _, _| 128.0,
+        )
+    };
+    let cpu0 = make(0);
+    let cpu1 = make(1);
+    let cpu2 = make(2);
+
+    let run = |unfused: bool| -> Vec<f32> {
+        let mut m = Motion::new(&ctx, w as u32, h as u32, 41_708_333).unwrap();
+        m.set_hold_above(1.8);
+        m.set_camflow_unfused_head(unfused);
+        m.prepare(false, None).unwrap();
+        let f0 = m.upload(&cpu0).unwrap();
+        let f1 = m.upload(&cpu1).unwrap();
+        let f2 = m.upload(&cpu2).unwrap();
+        let _p01 = m
+            .analyze_with_detail(&f0, &f1, rpv_vkvideo::AnalysisDetail::CameraOnly)
+            .unwrap();
+        let p12 = m
+            .analyze_with_detail(&f1, &f2, rpv_vkvideo::AnalysisDetail::CameraOnly)
+            .unwrap();
+        assert!(m.camflow_ran(&p12), "unfused={unfused} expected camflow");
+        let out = m
+            .synth(&p12, &f1, &f2, &f1, &f2, 0.5, [0.0, 0.0], [0.0; 2], false)
+            .unwrap();
+        wait(&ctx, &out);
+        levels(&out).into_iter().next().unwrap()
+    };
+
+    let got_fused = run(false);
+    let got_unfused = run(true);
+    assert_eq!(got_fused.len(), got_unfused.len());
+    let max_diff = got_fused
+        .iter()
+        .zip(&got_unfused)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    println!("camflow_fused_head_matches_unfused_yuv max_luma_diff={max_diff}");
+    assert!(
+        max_diff <= 1.0,
+        "fused head vs unfused yuv max_luma_diff={max_diff}"
+    );
+}

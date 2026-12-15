@@ -477,6 +477,18 @@ impl PreparedPlan {
         let word = |i: usize| u32::from_le_bytes(d.push[i * 4..i * 4 + 4].try_into().unwrap());
         Some((d.buffers[1], [word(2), word(4), word(5), word(6)]))
     }
+
+    /// Returns `src` buffer index for a single-dispatch variant step.
+    pub(crate) fn step_src_buf(&self, step: usize) -> Option<usize> {
+        let [d] = self.steps.get(step)?.as_slice() else {
+            return None;
+        };
+        Some(d.buffers[0])
+    }
+
+    pub(crate) fn step_count(&self) -> usize {
+        self.steps.len()
+    }
 }
 
 pub(crate) fn memory_type(

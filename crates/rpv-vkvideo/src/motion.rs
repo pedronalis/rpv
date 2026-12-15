@@ -3822,6 +3822,12 @@ impl Motion {
             .as_ref()
             .is_some_and(|f| f.has_camflow.load(Ordering::Acquire))
     }
+    #[doc(hidden)]
+    pub fn set_camflow_unfused_head(&mut self, unfused: bool) {
+        if let Some(cf) = self.camflow.as_mut() {
+            cf.set_unfused_head(unfused);
+        }
+    }
     fn vectors(&self) -> vk::Extent2D {
         vk::Extent2D {
             width: self.flow_extent.width.div_ceil(self.grid),

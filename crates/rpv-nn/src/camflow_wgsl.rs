@@ -973,8 +973,108 @@ if (id.x < p.w && id.y < p.h) {{
     out
 }
 
-/// The fifteen CamFlow passes: colour, input0..3 (int8), input0..3_fp32, pack_half, prev_flow_down, pack_img, colour_yuv, pack_feat, colour_yuv_head0.
-pub fn passes() -> [(String, String); 15] {
+/// Fused `head.cnn3` (`16->16, k=2, s=1, pad=1`) + `pack_feat`, reading packed INT8 `head.cnn2.a`
+/// and writing directly to optimal-tiled `rgba16float` `feat_out`.
+pub fn head_cnn3_img_wgsl() -> String {
+    let mut s = format!(
+        "{HEADER}@group(0) @binding(0) var<storage, read> src: array<vec4<u32>>;
+@group(0) @binding(1) var<storage, read> wts: array<u32>;
+@group(0) @binding(2) var feat_out: texture_storage_2d<rgba16float, write>;
+var<workgroup> sm_in: array<vec4<u32>, 153>;
+var<workgroup> sm_wt: array<u32, 288>;
+@compute @workgroup_size(16, 8, 1)
+fn main(
+ @builtin(global_invocation_id) id: vec3<u32>,
+ @builtin(workgroup_id) wg: vec3<u32>,
+ @builtin(local_invocation_id) l: vec3<u32>,
+ @builtin(local_invocation_index) li: u32,
+) {{
+ let iw = p.pw / 2u;
+ let ih = p.ph / 2u;
+ for (var i = li; i < 288u; i += 128u) {{
+  sm_wt[i] = wts[i];
+ }}
+ let tx0 = i32(wg.x * 16u) - 1;
+ let ty0 = i32(wg.y * 8u) - 1;
+ for (var i = li; i < 153u; i += 128u) {{
+  let lx = i % 17u;
+  let ly = i / 17u;
+  let gx = tx0 + i32(lx);
+  let gy = ty0 + i32(ly);
+  let inside = gx >= 0 && gx < i32(iw) && gy >= 0 && gy < i32(ih);
+  sm_in[i] = select(vec4<u32>(0u), src[select(0u, u32(gy) * iw + u32(gx), inside)], inside);
+ }}
+ workgroupBarrier();
+ let ow = iw + 1u;
+ let oh = ih + 1u;
+ if (id.x >= ow || id.y >= oh) {{ return; }}
+ var a0 = vec4<i32>(0);
+ var a1 = vec4<i32>(0);
+ var a2 = vec4<i32>(0);
+ var a3 = vec4<i32>(0);
+"
+    );
+    for ky in 0..2u32 {
+        for kx in 0..2u32 {
+            let tap = ky * 2 + kx;
+            let w_tap = tap * 64;
+            s += &format!(
+                " {{\n  let v = sm_in[(l.y + {ky}u) * 17u + (l.x + {kx}u)];\n"
+            );
+            for (q, comp) in ["x", "y", "z", "w"].iter().enumerate() {
+                let wi = w_tap + (q as u32) * 16;
+                s += &format!("  let v{q} = v.{comp};\n");
+                for j in 0..4u32 {
+                    let b0 = wi + 4 * j;
+                    s += &format!(
+                        "  a{j} += vec4<i32>(dot4I8Packed(sm_wt[{b0}u], v{q}), dot4I8Packed(sm_wt[{b1}u], v{q}), dot4I8Packed(sm_wt[{b2}u], v{q}), dot4I8Packed(sm_wt[{b3}u], v{q}));\n",
+                        b1 = b0 + 1,
+                        b2 = b0 + 2,
+                        b3 = b0 + 3,
+                    );
+                }
+            }
+            s += " }\n";
+        }
+    }
+    for j in 0..4u32 {
+        let m_off = 256 + 4 * j;
+        let b_off = 272 + 4 * j;
+        s += &format!(
+            " let mult{j} = vec4<f32>(bitcast<f32>(sm_wt[{m0}u]), bitcast<f32>(sm_wt[{m1}u]), bitcast<f32>(sm_wt[{m2}u]), bitcast<f32>(sm_wt[{m3}u]));
+ let bias{j} = vec4<f32>(bitcast<f32>(sm_wt[{b0}u]), bitcast<f32>(sm_wt[{b1}u]), bitcast<f32>(sm_wt[{b2}u]), bitcast<f32>(sm_wt[{b3}u]));
+ let y{j} = vec4<f32>(a{j}) * mult{j} + bias{j};\n",
+            m0 = m_off,
+            m1 = m_off + 1,
+            m2 = m_off + 2,
+            m3 = m_off + 3,
+            b0 = b_off,
+            b1 = b_off + 1,
+            b2 = b_off + 2,
+            b3 = b_off + 3,
+        );
+    }
+    s += " let px2 = id.x * 2u;
+ let py2 = id.y * 2u;
+ if (px2 < p.pw && py2 < p.ph) {
+  textureStore(feat_out, vec2<i32>(i32(px2), i32(py2)), y0);
+ }
+ if (id.x > 0u && px2 - 1u < p.pw && py2 < p.ph) {
+  textureStore(feat_out, vec2<i32>(i32(px2 - 1u), i32(py2)), y1);
+ }
+ if (px2 < p.pw && id.y > 0u && py2 - 1u < p.ph) {
+  textureStore(feat_out, vec2<i32>(i32(px2), i32(py2 - 1u)), y2);
+ }
+ if (id.x > 0u && px2 - 1u < p.pw && id.y > 0u && py2 - 1u < p.ph) {
+  textureStore(feat_out, vec2<i32>(i32(px2 - 1u), i32(py2 - 1u)), y3);
+ }
+}
+";
+    s
+}
+
+/// The sixteen CamFlow passes: colour, input0..3 (int8), input0..3_fp32, pack_half, prev_flow_down, pack_img, colour_yuv, pack_feat, colour_yuv_head0, head_cnn3_img.
+pub fn passes() -> [(String, String); 16] {
     let mut v = vec![("colour".to_owned(), colour_wgsl())];
     v.extend((0..4).map(|i| (format!("input{i}"), input_wgsl(i, false))));
     v.extend((0..4).map(|i| (format!("input{i}_fp32"), input_wgsl(i, true))));
@@ -984,5 +1084,6 @@ pub fn passes() -> [(String, String); 15] {
     v.push(("colour_yuv".into(), colour_yuv_wgsl()));
     v.push(("pack_feat".into(), pack_feat_wgsl()));
     v.push(("colour_yuv_head0".into(), colour_yuv_head0_wgsl()));
+    v.push(("head_cnn3_img".into(), head_cnn3_img_wgsl()));
     v.try_into().unwrap()
 }

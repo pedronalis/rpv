@@ -2262,7 +2262,7 @@ fn rife_passes_compile_and_validate() {
             "{name}: header"
         );
         let spv: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let target_env = if source.contains("pack4xI8") {
+        let target_env = if source.contains("pack4xI8") || source.contains("dot4I8Packed") {
             "vulkan1.3"
         } else {
             "vulkan1.1"
@@ -2319,7 +2319,7 @@ fn camflow_passes_compile_and_validate() {
             "{name}: header"
         );
         let spv: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let target_env = if source.contains("pack4xI8") {
+        let target_env = if source.contains("pack4xI8") || source.contains("dot4I8Packed") {
             "vulkan1.3"
         } else {
             "vulkan1.1"
