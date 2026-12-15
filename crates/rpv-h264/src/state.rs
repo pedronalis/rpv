@@ -472,6 +472,8 @@ impl Parser {
         header
             .flags
             .set_complementary_field_pair(complementary.is_some() as u32);
+        // Where a seek can resume: the decoder drops what comes before such a picture.
+        let resumable = s.idr || all_intra && (keyframe || recovery.is_some());
         out.push(Event::Decode(Picture {
             hdr,
             header,
@@ -546,9 +548,11 @@ impl Parser {
             .position(|e| e.slot == slot && e.pending && e.fields == [true; 2])
         {
             let current = order(&self.dpb[i]);
-            if self.awaiting_first {
+            if self.awaiting_first && resumable {
                 self.awaiting_first = false;
-                if self.early_first {
+                // shortcut: an untimed picture's stamp needs the reorder depth of later
+                // pictures, so it waits for the reorder; early output only for timed input.
+                if self.early_first && self.dpb[i].timed {
                     self.first_order = Some(current);
                     self.output_at(i, out);
                 }

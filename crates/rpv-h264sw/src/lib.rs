@@ -974,6 +974,8 @@ const MAX_BATCHES: usize = 16;
 /// the output frames and the internal state are those of one thread.
 pub struct Decoder {
     parser: Parser,
+    /// Seeking mode (`set_seeking`), kept outside the parser snapshots replays restore.
+    seeking: bool,
     sps: BTreeMap<u8, Arc<Sps>>,
     pps: BTreeMap<u8, Arc<Pps>>,
     /// Decoded pictures per DPB slot, with the SPS needed to crop them.
@@ -1042,6 +1044,7 @@ impl Decoder {
             running: VecDeque::new(),
             replaying: false,
             rollback: false,
+            seeking: false,
             pending_errors: VecDeque::new(),
             cancel: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
@@ -1080,6 +1083,7 @@ impl Decoder {
     /// IDR's leading pictures, before any seek target) are dropped. The
     /// order of every other frame is unchanged.
     pub fn set_seeking(&mut self, seeking: bool) {
+        self.seeking = seeking;
         self.parser.set_early_first(seeking);
     }
 
@@ -1635,6 +1639,8 @@ impl Decoder {
                 suppressed,
             } = first.snapshot;
             self.parser = parser;
+            // The snapshot may predate the end of a seek: the mode is the current one.
+            self.parser.set_early_first(self.seeking);
             self.sps = sps;
             self.pps = pps;
             self.slots = slots;
@@ -2353,6 +2359,39 @@ mod tests {
         let (reordered, plain) = run(8, false);
         assert!(reordered > 2, "the fixture reorders: {reordered}");
         assert_eq!(plain, frames);
+    }
+
+    /// A failure found after a seek ended replays from a snapshot taken while
+    /// seeking; the replay keeps the mode set since, so normal playback
+    /// does not output its next keyframe early.
+    #[test]
+    fn a_replay_after_a_seek_keeps_the_mode_set_since() {
+        let (info, packets) = fixture("yuv444p10le-cabac-odd.h264");
+        let key = (1..packets.len()).find(|&i| packets[i].keyframe).unwrap();
+        let mut dec = Decoder::new(&info).unwrap();
+        dec.set_threads(8).unwrap();
+        dec.gate.set(true);
+        dec.set_seeking(true);
+        let _ = dec.send(&packets[0]);
+        let _ = dec.send(&packets[1]);
+        let _ = dec.send(&truncated(&packets, &packets[2]));
+        // The parser hands the damaged picture over once the next one starts.
+        let _ = dec.send(&packets[3]);
+        dec.set_seeking(false);
+        // The failure is found here and replayed from the seeking snapshot.
+        dec.wait_workers();
+        drain_pts(&mut dec);
+        dec.flush();
+        let mut sends = 0;
+        for packet in &packets[key..] {
+            dec.send(packet).unwrap();
+            dec.wait_workers();
+            sends += 1;
+            if !drain_pts(&mut dec).is_empty() {
+                break;
+            }
+        }
+        assert!(sends > 2, "keyframe out early after {sends} sends");
     }
 
     /// A picture damaged right after the keyframe a seek resumes at is still
