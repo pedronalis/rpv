@@ -121,9 +121,12 @@ fn main() {
         if name == "conv" {
             println!("cargo:rerun-if-changed=src/shaders/conv_same3.wgsl");
             let specialized = conv_source::same3(&source);
-            let (spv, hash) = compile(&specialized, "conv_same3", (1, 0));
-            push_hash(&mut restore_acc, "conv_same3", &hash);
-            std::fs::write(out.join("nn-conv-same3.spv.z"), spv).unwrap();
+            let single_group = conv_source::group1(&source);
+            for (name, code) in [("conv-same3", specialized), ("conv-group1", single_group)] {
+                let (spv, hash) = compile(&code, name, (1, 0));
+                push_hash(&mut restore_acc, name, &hash);
+                std::fs::write(out.join(format!("nn-{name}.spv.z")), spv).unwrap();
+            }
         }
     }
     // One variant per base shape and epilogue (the epilogue is decided per convolution by the plan). A line of

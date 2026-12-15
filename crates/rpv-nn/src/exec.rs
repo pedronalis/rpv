@@ -24,7 +24,7 @@ pub enum Precision {
 
 const PUSH_WORDS: usize = 24;
 const BINDINGS: u32 = 6;
-const SHADERS: [&[u8]; 9] = [
+const SHADERS: [&[u8]; 10] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-conv.spv.z")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-shuffle.spv.z")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-unshuffle.spv.z")),
@@ -34,6 +34,7 @@ const SHADERS: [&[u8]; 9] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-concatq.spv.z")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-bundle.spv.z")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-conv-same3.spv.z")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-conv-group1.spv.z")),
 ];
 include!(concat!(env!("OUT_DIR"), "/nn-variants.rs"));
 const CONV: usize = 0;
@@ -46,6 +47,7 @@ const CONCATQ: usize = 6;
 /// Leaky ReLU and the residual add with the int8 skip of a bundle part, outside a variant.
 const BUNDLE: usize = 7;
 const CONV_SAME3: usize = 8;
+const CONV_GROUP1: usize = 9;
 
 /// Row band grain: a step that costs more than this is recorded as bands of rows of its output.
 pub const BAND_GRAIN_MS: f64 = 0.5;
@@ -84,7 +86,7 @@ struct Dispatch {
 
 /// The pipelines that run a convolution (generic and packed variants): the ones a step is banded by.
 fn is_conv(pipeline: usize) -> bool {
-    matches!(pipeline, CONV | CONV_SAME3) || pipeline >= SHADERS.len()
+    matches!(pipeline, CONV | CONV_SAME3 | CONV_GROUP1) || pipeline >= SHADERS.len()
 }
 
 /// Shared compute pipeline bank across plans on the same device (e.g. RIFE's head + 5 blocks).
@@ -248,7 +250,7 @@ impl PipelineBank {
             PipelineId::Base(idx) => (
                 crate::decode_spv(SHADERS[idx])?,
                 false,
-                matches!(idx, CONV | CONV_SAME3),
+                matches!(idx, CONV | CONV_SAME3 | CONV_GROUP1),
             ),
             PipelineId::Variant(k, k_tile, prelu_neg1, grid_hint, pad_src_32) if k_tile > 0 => (
                 coop_spv::emit_conv(k, k_tile, prelu_neg1, grid_hint, pad_src_32),
@@ -1016,14 +1018,15 @@ fn build_steps(
                 dilation,
                 groups,
             } => vec![one(
-                if !model.bundle
-                    && (k, stride, pad, dilation, groups) == (3, 1, 1, 1, 1)
+                if model.bundle || groups != 1 {
+                    CONV
+                } else if (k, stride, pad, dilation) == (3, 1, 1, 1)
                     && cin == cout
                     && matches!(cout, 24 | 32)
                 {
                     CONV_SAME3
                 } else {
-                    CONV
+                    CONV_GROUP1
                 },
                 same,
                 &[

@@ -708,6 +708,10 @@ fn same3_composition_handles_lf_and_crlf() {
         lf_shader.replace("\r\n", "\n")
     );
     assert!(lf_shader.contains("if write_same3_interior(id) { return; }"));
+    let lf_group1 = conv_source::group1(&lf);
+    let crlf_group1 = conv_source::group1(&crlf);
+    assert_eq!(crlf_group1.replace("\r\n", "\n"), lf_group1);
+    assert!(lf_group1.contains("let v = vec4<f32>(load(pix, ci));"));
 }
 
 const SHADER_SOURCES: [(&str, &str, &[u8]); 10] = [
@@ -766,12 +770,20 @@ const SHADER_SOURCES: [(&str, &str, &[u8]); 10] = [
 #[test]
 fn every_shader_compiles_and_its_spirv_validates() {
     let source = conv_source::same3(CONV_SOURCE);
-    let specialized = (
-        "conv_same3",
-        source.as_str(),
-        &include_bytes!(concat!(env!("OUT_DIR"), "/nn-conv-same3.spv.z"))[..],
-    );
-    for (name, source, compressed) in SHADER_SOURCES.into_iter().chain([specialized]) {
+    let single_group = conv_source::group1(CONV_SOURCE);
+    let variants = [
+        (
+            "conv_same3",
+            source.as_str(),
+            &include_bytes!(concat!(env!("OUT_DIR"), "/nn-conv-same3.spv.z"))[..],
+        ),
+        (
+            "conv_group1",
+            single_group.as_str(),
+            &include_bytes!(concat!(env!("OUT_DIR"), "/nn-conv-group1.spv.z"))[..],
+        ),
+    ];
+    for (name, source, compressed) in SHADER_SOURCES.into_iter().chain(variants) {
         let module = naga::front::wgsl::parse_str(source).unwrap_or_else(|e| panic!("{name}: {e}"));
         naga::valid::Validator::new(
             naga::valid::ValidationFlags::all(),

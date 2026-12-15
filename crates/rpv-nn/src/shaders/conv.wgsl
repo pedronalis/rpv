@@ -47,9 +47,11 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
                 let tap = ky * p.k + kx;
                 let wi = p.w_off + ((tap * p.cinpg + ci) * p.out_q + oq) * 4u;
                 let w = vec4<f32>(wts[wi], wts[wi + 1u], wts[wi + 2u], wts[wi + 3u]);
+                // Grouped input load.
                 let v = vec4<f32>(
                     load(pix, base.x + ci), load(pix, base.y + ci),
                     load(pix, base.z + ci), load(pix, base.w + ci));
+                // Accumulate input lanes.
                 acc = fma(w, v, acc);
             }
         }
