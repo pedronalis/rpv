@@ -1821,6 +1821,23 @@ impl Gpu {
         // A plan of the next file's size is kept; the old file's run state is not.
         self.paired_event(neural_slices::PairedEvent::Seek);
     }
+    /// The picture is still being put together: the image graph not built yet, the network still
+    /// read or planned, or the content not known before the file's scan ends. A load measured
+    /// now is not the load of the choice on.
+    pub fn image_settling(&self) -> bool {
+        if !self.quality_enabled || self.quality_rotated {
+            return false;
+        }
+        let n = &self.quality_neural;
+        let running = self.quality.as_ref().is_some_and(|q| q.slicer.is_some());
+        match &n.off {
+            _ if self.quality.is_none() => true,
+            None => !running,
+            Some(NetOff::Loading | NetOff::Preparing) => true,
+            Some(NetOff::Unknown) => !n.scan_over,
+            Some(_) => false,
+        }
+    }
     /// The GPU side of the stats overlay: why the image graph is off, the active picture mode,
     /// the restoration network and why none runs, and the missed refreshes.
     pub fn fill_stats(&self, s: &mut rpv::stats::Stats) {

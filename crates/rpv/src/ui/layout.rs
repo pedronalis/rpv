@@ -542,6 +542,10 @@ pub fn layout(
         }
         return (p.items, p.hits);
     }
+    if let Some(fit) = &data.fit {
+        fit_screen(&mut p, fit, data, measure);
+        return (p.items, p.hits);
+    }
     if let Some(next) = &data.next {
         // Mockup 6 alone: the countdown replaces the controls; a click anywhere opens the
         // next episode, except on the line, which still seeks.
@@ -2656,6 +2660,194 @@ pub fn choice_names(key: Key, lang: UiLang) -> Vec<&'static str> {
         Key::ImageNeural => &[OffFem, KindAuto, Anime, Film],
     };
     msgs.iter().map(|m| m.text(lang)).collect()
+}
+
+/// The measuring screen over the first video on a new card (`telas/v2/variant-b`): the load
+/// drawn by a pen as it is measured, under the limit's hairline; each choice given up written
+/// struck where it fell; the pair that fits on the settled line. Then the line flattens and
+/// falls to the seek bar while the pen rewinds to the start.
+fn fit_screen(p: &mut Page, fit: &super::data::FitView, data: &UiData, measure: &mut Measure) {
+    let (w, h) = (p.width, p.height);
+    let span = |v: f32, a: f32, b: f32| ((v - a) / (b - a)).clamp(0.0, 1.0);
+    let smooth = |k: f32| k * k * (3.0 - 2.0 * k);
+    let ease = |k: f32| 1.0 - (1.0 - k).powi(3);
+    let lerp = |a: f32, b: f32, k: f32| a + (b - a) * k;
+    let shown = ease(span(fit.t, 0.0, 0.4));
+    let flat = smooth(span(fit.hold, 0.45, 0.65));
+    let fall = smooth(span(fit.hold, 0.6, 1.0));
+    let stay = 1.0 - smooth(span(fit.hold, 0.45, 0.7));
+
+    p.fill(0.0, 0.0, w, h, rgba(5, 6, 9, 0.66 * shown * (1.0 - fall)));
+    let band = p.rect(0.0, p.mid(180.0), w, p.mid(940.0));
+    let k = 0.34 * shown * (1.0 - fall);
+    p.vignette(
+        band,
+        &[(0.0, 0.0), (0.3, k), (0.7, k), (1.0, 0.0)],
+        &[(0.0, 1.0), (1.0, 1.0)],
+    );
+    corners(p);
+    episode(p, data, measure);
+
+    // The load on the 1440 page: 0 at row 1000, the 0.8 limit at row 636, a heavier load
+    // eased under the top so a struggling card still reads as a line.
+    let (floor_row, height) = (p.mid(1000.0), p.v(490.0));
+    let row = move |load: f32| floor_row - height * 1.6 * (load.max(0.0) / 1.6).tanh();
+    let limit = row(0.8);
+    let speed = p.v(520.0);
+    let pen_end = w - p.v(96.0);
+    let shift = (fit.t * speed - pen_end).max(0.0);
+    let pen = fit.t * speed - shift;
+    let per = fit.tick * speed;
+    let last = fit.trace.last().copied().unwrap_or(0.0);
+    let rest = row(last);
+    let bar = h - p.v(5.0);
+    let trace_at = |x: f32| {
+        let s = ((x + shift) / per).max(0.0);
+        let i = s.floor() as usize;
+        let at = |i: usize| fit.trace.get(i).copied().unwrap_or(last);
+        lerp(at(i), at(i + 1), s.fract())
+    };
+    let y_at = |x: f32| {
+        let y = if x <= pen { row(trace_at(x)) } else { rest };
+        lerp(lerp(y, rest, flat), bar, fall)
+    };
+
+    let hairline = ease(span(fit.t, 0.05, 0.65));
+    let half = p.v(1.0).max(0.5);
+    p.fill(
+        0.0,
+        limit - half,
+        w * hairline,
+        limit + half,
+        white(0.30 * stay),
+    );
+
+    // The line, in columns a few pixels wide, each spanning the rise from the one before.
+    let knob = lerp(pen, 0.0, fall);
+    let reach = lerp(pen, w, flat);
+    let thick = lerp(p.f(3.0, 2.0), p.v(10.0), fall);
+    let col = p.v(3.0).max(1.0);
+    if !fit.trace.is_empty() {
+        let mut x = 0.0;
+        let mut prev = y_at(0.0);
+        while x < reach {
+            let mut next = (x + col).min(reach);
+            let mut y = y_at(next);
+            // A steep stretch in single pixels, or its columns read as stairs.
+            if (y - prev).abs() > thick {
+                next = (x + 1.0).min(reach);
+                y = y_at(next);
+            }
+            let color = if fall > 0.0 && x >= knob {
+                white(lerp(1.0, 0.34, fall))
+            } else {
+                white(1.0)
+            };
+            p.fill(
+                x,
+                prev.min(y) - thick / 2.0,
+                next,
+                prev.max(y) + thick / 2.0,
+                color,
+            );
+            prev = y;
+            x = next;
+        }
+        let d = lerp(p.v(13.0), p.v(22.0), fall).max(4.0).round() as u32;
+        let ky = if fall > 0.0 { bar } else { y_at(pen) };
+        p.shape(Shape::circle(
+            knob.round() as i32,
+            ky.round() as i32,
+            d,
+            white(ease(span(fit.t, 0.4, 0.6))),
+        ));
+    }
+
+    // Each choice given up, written over the line where it fell, struck a beat later.
+    let lang = p.lang;
+    let names = move |key: Key| choice_names(key, lang);
+    for &(at, key, from) in &fit.drops {
+        let x = at as f32 * per - shift;
+        let Some(&name) = names(key).get(from) else {
+            continue;
+        };
+        let age = fit.t - at as f32 * fit.tick;
+        let a = ease(span(age, 0.0, 0.28));
+        let struck = smooth(span(age, 0.26, 0.56));
+        let style = p
+            .style(46.0, 420.0, white(a * (1.0 - 0.42 * struck) * stay))
+            .italic();
+        let width = measure(&style, name, 0.0);
+        if x + width / 2.0 < 0.0 {
+            continue;
+        }
+        let around = (at.saturating_sub(4)..=at + 4)
+            .filter_map(|i| fit.trace.get(i))
+            .map(|&l| row(l))
+            .fold(f32::MAX, f32::min);
+        let baseline = (around - p.v(64.0)).max(p.header + style.size) + (1.0 - a) * p.v(12.0);
+        let left = x - width / 2.0;
+        p.text(style, name, left, baseline, 0.0);
+        let strike = baseline - 0.22 * style.size;
+        let reach = width + p.v(12.0);
+        p.fill(
+            left - p.v(6.0),
+            strike - p.v(1.25),
+            left - p.v(6.0) + reach * struck,
+            strike + p.v(1.25),
+            white(0.78 * a * (1.0 - 0.42 * struck) * stay),
+        );
+    }
+
+    // The pair that fits, warm, on the settled line before the pen.
+    if let Some((motion, image)) = fit.settled {
+        let (Some(&motion), Some(&image)) = (
+            names(Key::Interp).get(motion),
+            names(Key::ImageQuality).get(image),
+        ) else {
+            return;
+        };
+        let a = ease(span(fit.hold, 0.0, 0.12)) * stay;
+        let style = p.style(64.0, 380.0, rgba(236, 184, 110, a)).opsz(72.0);
+        let dot = TextStyle {
+            color: rgba(236, 184, 110, 0.55 * a),
+            ..style
+        };
+        let gap = 0.32 * style.size;
+        let widths = [
+            measure(&style, motion, 0.0),
+            measure(&dot, "·", 0.0),
+            measure(&style, image, 0.0),
+        ];
+        let total = widths[0] + widths[1] + widths[2] + 2.0 * gap;
+        let left = (pen - p.v(84.0) - total).max(p.v(EDGE));
+        let baseline = rest - p.v(30.0);
+        p.text(style, motion, left, baseline, 0.0);
+        let x = left + widths[0] + gap;
+        p.text(dot, "·", x, baseline, 0.0);
+        p.text(style, image, x + widths[1] + gap, baseline, 0.0);
+    }
+
+    // `.say`: what is happening, over the bottom left corner.
+    let intro = ease(span(fit.t, 0.1, 0.55)) * stay;
+    let title = p.style(68.0, 360.0, white(intro)).opsz(72.0);
+    let note = p.style(34.0, 400.0, white(SOFT * intro)).italic();
+    let left = p.v(EDGE);
+    let lift = (1.0 - ease(span(fit.t, 0.1, 0.55))) * p.v(14.0);
+    p.text(
+        title,
+        Msg::FitTitle.text(p.lang),
+        left,
+        h - p.v(308.0) + lift,
+        0.0,
+    );
+    p.text(
+        note,
+        Msg::FitNote.text(p.lang),
+        left,
+        h - p.v(245.0) + lift,
+        0.0,
+    );
 }
 
 /// `.next` of mockup 6: the next episode's number, "Próximo" over its title, and the

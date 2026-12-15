@@ -82,6 +82,8 @@ pub(super) struct Video {
     last_pts: Option<i64>,
     discard_through: Option<i64>,
     seek_discard_before: Option<f64>,
+    /// A seek is on its way (`set_seeking`); a replacement decoder takes it over.
+    seeking: bool,
     av1_probe: Option<rpv_av1sw::SeekProbe>,
     /// Packets handed to the decoder and packets skipped by the seek discard, since last taken.
     packet_counts: (usize, usize),
@@ -228,6 +230,7 @@ impl Video {
             last_pts: None,
             discard_through: None,
             seek_discard_before: None,
+            seeking: false,
             av1_probe: (info.codec == Codec::Av1)
                 .then(|| rpv_av1sw::SeekProbe::new(&info.extradata)),
             packet_counts: (0, 0),
@@ -247,6 +250,7 @@ impl Video {
         } else {
             bridge(&self.info, reason)?
         };
+        cpu.set_seeking(self.seeking);
         let timed = !self.replay.is_empty() && self.replay_untimed == 0;
         let by_count = !timed && self.whole && !self.replay.is_empty();
         if !timed && !by_count {
@@ -273,6 +277,7 @@ impl Video {
             match replayed.result {
                 Err(Error::Unsupported(why)) if cpu.is_native() => {
                     cpu = bridge(&self.info, &why)?;
+                    cpu.set_seeking(self.seeking);
                     continue;
                 }
                 Err(Error::Invalid(_)) => {
@@ -459,6 +464,7 @@ impl Video {
     }
     /// Decoders that can spend more threads on a seek's way to its target do so until it ends.
     pub(super) fn set_seeking(&mut self, seeking: bool) {
+        self.seeking = seeking;
         if let Decoder::Cpu(d) = &mut self.inner {
             d.set_seeking(seeking);
         }

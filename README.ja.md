@@ -53,17 +53,13 @@ https://github.com/user-attachments/assets/54205dc0-38c2-45b1-9b82-9be3327b5637
 
 ## インストール
 
-**Windows：** `rpv-setup.exe` をダウンロードして開くか、Winget でインストールします。
-
-```powershell
-winget install pedronalis.rpv
-```
+**Windows：** `rpv-setup.exe` をダウンロードして開きます。
 
 インストーラーに Authenticode コード署名がないため、初回は SmartScreen の警告が出ます。**詳細情報** をクリックしてから **実行** を押してください。
 
 <p align="center"><img alt="rpv のインストーラー" src="docs/readme/setup-ja.png" width="560"></p>
 
-**Linux：** `rpv-x86_64.AppImage` をダウンロードして実行するか、Arch Linux の AUR から `rpv-bin` をインストールします（`yay -S rpv-bin`）。
+**Linux：** `rpv-x86_64.AppImage` をダウンロードして実行します。
 
 ```sh
 chmod +x rpv-x86_64.AppImage
@@ -93,7 +89,7 @@ cargo build --release -p rpv
 ./target/release/rpv video.mkv
 ```
 
-ネットワークのファイルはリポジトリに含まれていません。AppImage から `usr/share/rpv/models` を取り出し（`./rpv-x86_64.AppImage --appimage-extract`）、`RPV_MODELS_DIR` にそのフォルダーを指定してください。`scripts/install.sh` はビルドを `~/.local` にインストールし、`scripts/build-windows-zip.sh`、`packaging/windows/build.sh`、`packaging/linux/build-appimage.sh` はリリース用のファイルを作ります。
+ネットワークのファイルは `packaging/models` と `lab/nn/camflow/bundle` にあります。ソースからビルドしたものを動かすときは、両方を入れたフォルダーを `RPV_MODELS_DIR` に指定してください。`scripts/install.sh` はビルドを `~/.local` にインストールし、`scripts/build-windows-zip.sh`、`packaging/windows/build.sh`、`packaging/linux/build-appimage.sh` はリリース用のファイルを作ります。
 
 ## ガイド
 
@@ -128,3 +124,5 @@ cargo build --release -p rpv
 ## ライセンスと貢献
 
 `rpv`（Rust エンジン、WGSL シェーダー、およびリリースに含まれる独自修復モデルの重みを含む）は **GNU General Public License v3.0 以降**（[LICENSE](LICENSE)、`GPL-3.0-or-later`）の自由なオープンソースソフトウェアです（Copyright (c) 2026 Pedro Guina Saltareli）。クレジット記載のサードパーティコンポーネント（`RIFE 4.26` は MIT、`Newsreader` フォントは SIL Open Font License 1.1）はそれぞれのライセンスに従います。バグ報告や貢献手順については [CONTRIBUTING.md](CONTRIBUTING.md) をご確認ください。
+
+Windows 版のコード署名ポリシー（各リリースの承認者、ファイルのビルド方法、rpv のネットワーク接続）は [Code signing policy](README.md#code-signing-policy) をご覧ください。

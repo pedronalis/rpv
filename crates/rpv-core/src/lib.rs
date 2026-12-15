@@ -234,6 +234,11 @@ pub trait Demuxer: Send {
     fn default_frame_duration(&self, _stream: u32) -> Option<std::time::Duration> {
         None
     }
+    /// Container-clock times of the keyframes `seek` anchors on, ascending, read only from the
+    /// index already in memory (Matroska Cues, MP4 sync samples); `None` when there is none.
+    fn keyframe_times(&self) -> Option<Vec<std::time::Duration>> {
+        None
+    }
 }
 
 #[derive(Clone, Copy, Debug)]

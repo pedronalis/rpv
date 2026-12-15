@@ -91,7 +91,7 @@ fn is_conv(pipeline: usize) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum PipelineId {
     Base(usize),
-    Variant(Key, u32, bool),
+    Variant(Key, u32, bool, u8, bool),
     Fused2(u32, u32, bool, bool),
 }
 
@@ -244,15 +244,17 @@ impl PipelineBank {
         let need_sg32 = self.owner.coop_matrix_needs_subgroup_size_control();
         let (words, req_sg32, dispatch_base): (Vec<u32>, bool, bool) = match id {
             PipelineId::Base(idx) => (crate::decode_spv(SHADERS[idx])?, false, idx == CONV),
-            PipelineId::Variant(k, k_tile, prelu_neg1) if k_tile > 0 => {
-                (coop_spv::emit_conv(k, k_tile, prelu_neg1), need_sg32, true)
-            }
+            PipelineId::Variant(k, k_tile, prelu_neg1, grid_hint, pad_src_32) if k_tile > 0 => (
+                coop_spv::emit_conv(k, k_tile, prelu_neg1, grid_hint, pad_src_32),
+                need_sg32,
+                true,
+            ),
             PipelineId::Fused2(ch, k_tile, neg1_a, neg1_b) => (
                 coop_spv::emit_conv2_fused(ch, k_tile, neg1_a, neg1_b),
                 need_sg32,
                 true,
             ),
-            PipelineId::Variant(k, _, _) => {
+            PipelineId::Variant(k, _, _, _, _) => {
                 let bytes = VARIANTS
                     .iter()
                     .find(|(v, _)| *v == k)
@@ -466,6 +468,30 @@ pub(crate) struct PreparedPlan {
     pub(crate) output_idx: usize,
     #[allow(dead_code)]
     pub(crate) coop_k_tile: u32,
+    pub(crate) pad_input_32: bool,
+}
+
+impl PreparedPlan {
+    /// Returns `(dst_buf_idx, [w_off, b_off, out_scale_bits, c0_bits])` for a single-dispatch variant step.
+    pub(crate) fn step_pdst_and_conv_push(&self, step: usize) -> Option<(usize, [u32; 4])> {
+        let [d] = self.steps.get(step)?.as_slice() else {
+            return None;
+        };
+        let word = |i: usize| u32::from_le_bytes(d.push[i * 4..i * 4 + 4].try_into().unwrap());
+        Some((d.buffers[1], [word(2), word(4), word(5), word(6)]))
+    }
+
+    /// Returns `src` buffer index for a single-dispatch variant step.
+    pub(crate) fn step_src_buf(&self, step: usize) -> Option<usize> {
+        let [d] = self.steps.get(step)?.as_slice() else {
+            return None;
+        };
+        Some(d.buffers[0])
+    }
+
+    pub(crate) fn step_count(&self) -> usize {
+        self.steps.len()
+    }
 }
 
 pub(crate) fn memory_type(
@@ -766,6 +792,8 @@ fn build_steps(
     in_scales: &[f32],
     forms: &Forms,
     coop_k_tile: &[u32],
+    small_grid: &[u8],
+    pad_input_32: bool,
     prelu_neg1: &[bool],
     used: &[PipelineId],
     weights: usize,
@@ -845,7 +873,13 @@ fn build_steps(
                 continue;
             }
             let key = forms.key(model, i);
-            let pid = PipelineId::Variant(key, coop_k_tile[i], prelu_neg1[i]);
+            let pid = PipelineId::Variant(
+                key,
+                coop_k_tile[i],
+                prelu_neg1[i],
+                small_grid[i],
+                pad_input_32 && i == 0,
+            );
             let pipeline = SHADERS.len() + used.iter().position(|&id| id == pid).unwrap();
             let src = if key.fin { buf(a) } else { layout.packed_of[a] };
             let tail = forms.tail[i];
@@ -874,7 +908,7 @@ fn build_steps(
             ];
             let groups = if coop_k_tile[i] > 0 {
                 words.extend([ow, oh, forms.packed[a].unwrap_or(1.0).to_bits()]);
-                coop_spv::dispatch_groups(key, coop_k_tile[i], ow, oh)
+                coop_spv::dispatch_groups(key, coop_k_tile[i], ow, oh, small_grid[i])
             } else if key.original() {
                 [iw.div_ceil(8 * key.px), ih.div_ceil(8), 1]
             } else {
@@ -1214,9 +1248,25 @@ impl Plan {
         budget: u64,
         keep_input: bool,
     ) -> Result<PreparedPlan> {
-        Self::prepare_options(owner, model, input, precision, budget, keep_input, false)
+        Self::prepare_options(
+            owner, model, input, precision, budget, keep_input, false, false,
+        )
     }
 
+    pub(crate) fn prepare_pad32(
+        owner: &dyn DeviceOwner,
+        model: &Model,
+        input: [u32; 2],
+        precision: Precision,
+        budget: u64,
+        keep_input: bool,
+    ) -> Result<PreparedPlan> {
+        Self::prepare_options(
+            owner, model, input, precision, budget, keep_input, false, true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare_options(
         owner: &dyn DeviceOwner,
         model: &Model,
@@ -1225,6 +1275,7 @@ impl Plan {
         budget: u64,
         keep_input: bool,
         luma_only: bool,
+        allow_pad_32: bool,
     ) -> Result<PreparedPlan> {
         let int8 = precision == Precision::Int8;
         if int8 && !model.has_int8 {
@@ -1250,13 +1301,36 @@ impl Plan {
             let fuse = crate::fuse2_mode().unwrap_or(false);
             forms.fuse_pairs(model, fuse, fuse);
         }
-        let layout = model.plan_with_input_pinned(input, budget, &forms, keep_input)?;
+        let pad_input_32 = allow_pad_32
+            && coop_tile == 32
+            && int8
+            && variants
+            && forms.variant.first().copied().unwrap_or(false)
+            && !forms.fin.first().copied().unwrap_or(true)
+            && !matches!(forms.key(model, 0).epi, Epi::Res | Epi::ResL)
+            && matches!(
+                model.nodes.first().map(|n| &n.op),
+                Some(Op::Conv2d { cin, stride, k, .. })
+                    if *cin > 16
+                        && *cin < 32
+                        && coop_spv::eligible(forms.key(model, 0))
+                        && (1..=3).contains(k)
+                        && (1..=2).contains(stride)
+            );
+        let layout =
+            model.plan_with_input_pinned(input, budget, &forms, keep_input, pad_input_32)?;
         // The first convolution of a variant keeps the float layout of the weights (dequantised).
         let packed_weights: Vec<bool> = forms
             .variant
             .iter()
             .zip(&forms.fin)
             .map(|(v, f)| *v && !f)
+            .collect();
+        let small_grid: Vec<u8> = (0..model.nodes.len())
+            .map(|i| {
+                let area = u64::from(layout.shapes[i + 1][1]) * u64::from(layout.shapes[i + 1][2]);
+                if area <= 8500 { 1 } else { 3 }
+            })
             .collect();
         let coop_conv: Vec<u32> = (0..model.nodes.len())
             .map(|i| {
@@ -1293,7 +1367,13 @@ impl Plan {
                 };
                 PipelineId::Fused2(ch, coop_tile, prelu_neg1[i], prelu_neg1[j])
             } else {
-                PipelineId::Variant(forms.key(model, i), coop_conv[i], prelu_neg1[i])
+                PipelineId::Variant(
+                    forms.key(model, i),
+                    coop_conv[i],
+                    prelu_neg1[i],
+                    small_grid[i],
+                    pad_input_32 && i == 0,
+                )
             };
             if !used.contains(&id) {
                 used.push(id);
@@ -1306,6 +1386,8 @@ impl Plan {
             &in_scales,
             &forms,
             &coop_conv,
+            &small_grid,
+            pad_input_32,
             &prelu_neg1,
             &used,
             weights,
@@ -1337,6 +1419,7 @@ impl Plan {
             luma_only: out_luma_only,
             output_idx,
             coop_k_tile: coop_tile,
+            pad_input_32,
         })
     }
 
@@ -1380,7 +1463,12 @@ impl Plan {
         };
         let input_bytes = if prepared.input_packed {
             let [c, h, w] = layout.shapes[0];
-            u64::from(h) * u64::from(w) * u64::from(c.div_ceil(4)) * 4
+            let cq = if prepared.pad_input_32 {
+                8
+            } else {
+                c.div_ceil(4)
+            };
+            u64::from(h) * u64::from(w) * u64::from(cq) * 4
         } else {
             tensor_bytes(layout.shapes[0])?
         };
@@ -1551,7 +1639,7 @@ impl Plan {
         ping_pong_output: bool,
     ) -> Result<Plan> {
         let prepared = Self::prepare_options(
-            &*owner, model, input, precision, budget, keep_input, luma_only,
+            &*owner, model, input, precision, budget, keep_input, luma_only, false,
         )?;
         let d = owner.device();
         let limits = owner.limits();

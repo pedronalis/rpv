@@ -17,7 +17,7 @@
 
 # rpv: player de anime para Windows e Linux que limpa a compressão na placa de vídeo
 
-O rpv toca os animes que já estão no seu disco e usa a placa de vídeo para reduzir o estrago da compressão: blocos, faixas e halos diminuem, o grão fica, e a imagem pode ser redesenhada no dobro do tamanho. O modo Câmera suaviza as panorâmicas sem deformar o desenho. É um instalador de 42,8 MiB para Windows 10/11 ou um AppImage de 35,1 MiB para Linux, sem montar shader no mpv. GPL-3.0-or-later, sem anúncio e sem telemetria. Instale com `winget install pedronalis.rpv`, `yay -S rpv-bin` ou pela [última versão](https://github.com/pedronalis/rpv/releases/latest). Comparador antes e depois: [pedronalis.github.io/rpv](https://pedronalis.github.io/rpv/).
+O rpv toca os animes que já estão no seu disco e usa a placa de vídeo para reduzir o estrago da compressão: blocos, faixas e halos diminuem, o grão fica, e a imagem pode ser redesenhada no dobro do tamanho. O modo Câmera suaviza as panorâmicas sem deformar o desenho. É um instalador de 42,8 MiB para Windows 10/11 ou um AppImage de 35,1 MiB para Linux, sem montar shader no mpv. GPL-3.0-or-later, sem anúncio e sem telemetria. Baixe pela [última versão](https://github.com/pedronalis/rpv/releases/latest). Comparador antes e depois: [pedronalis.github.io/rpv](https://pedronalis.github.io/rpv/).
 
 ## Baixar e ver funcionando
 
@@ -77,17 +77,13 @@ O rpv é um player completo, com restauração e movimento embutidos. O Anime4K 
 
 ## Instalar
 
-**Windows:** baixe o `rpv-setup.exe` (42,8 MiB) e abra, ou instale pelo Winget. Na página da versão também tem um zip portátil de 35,7 MiB.
-
-```powershell
-winget install pedronalis.rpv
-```
+**Windows:** baixe o `rpv-setup.exe` (42,8 MiB) e abra. Na página da versão também tem um zip portátil de 35,7 MiB.
 
 Como o instalador ainda não tem certificado Authenticode, o SmartScreen avisa na primeira vez: clique em **Mais informações** e depois em **Executar assim mesmo**.
 
 <p align="center"><img alt="Instalador do rpv" src="docs/readme/setup-pt.png" width="560"></p>
 
-**Linux:** baixe o `rpv-x86_64.AppImage` (35,1 MiB), ou instale o pacote `rpv-bin` do AUR no Arch Linux (`yay -S rpv-bin`):
+**Linux:** baixe o `rpv-x86_64.AppImage` (35,1 MiB):
 
 ```sh
 chmod +x rpv-x86_64.AppImage
@@ -117,7 +113,7 @@ cargo build --release -p rpv
 ./target/release/rpv video.mkv
 ```
 
-Os arquivos das redes não estão no repositório: extraia `usr/share/rpv/models` do AppImage (`./rpv-x86_64.AppImage --appimage-extract`) e aponte `RPV_MODELS_DIR` para essa pasta. O `scripts/install.sh` instala uma build em `~/.local`; `scripts/build-windows-zip.sh`, `packaging/windows/build.sh` e `packaging/linux/build-appimage.sh` geram os arquivos da versão.
+Os arquivos das redes ficam em `packaging/models` e `lab/nn/camflow/bundle`: aponte `RPV_MODELS_DIR` para uma pasta com os dois conjuntos para rodar uma build do código. O `scripts/install.sh` instala uma build em `~/.local`; `scripts/build-windows-zip.sh`, `packaging/windows/build.sh` e `packaging/linux/build-appimage.sh` geram os arquivos da versão.
 
 ## Guia de recursos
 
@@ -153,3 +149,5 @@ O `rpv` é gratuito e de código aberto, desenvolvido de forma independente. Se 
 ## Licença e contribuições
 
 O `rpv` (incluindo o motor em Rust, os shaders WGSL e os pesos dos modelos próprios de restauração distribuídos nos lançamentos) é software livre e de código aberto sob a licença **GNU General Public License v3.0 ou posterior** ([LICENSE](LICENSE), `GPL-3.0-or-later`), Copyright (c) 2026 Pedro Guina Saltareli. Os componentes de terceiros listados em Créditos seguem suas respectivas licenças (`RIFE 4.26` sob MIT, fonte `Newsreader` sob SIL Open Font License 1.1). Relatos de erro e Pull Requests seguem [CONTRIBUTING.md](CONTRIBUTING.md#português).
+
+A política de assinatura do Windows (quem aprova cada versão, como os arquivos são montados e o que o rpv acessa na rede) está em [Code signing policy](README.md#code-signing-policy).

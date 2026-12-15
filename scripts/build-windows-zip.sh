@@ -1,6 +1,7 @@
 #!/bin/bash
 # Builds the portable Windows release zip (rpv-windows-<version>.zip) reproducibly from source,
-# packaging/rpv.conf, and SHA-256-verified models (crates/rpv-nn/models.sha256 + rife426.json).
+# packaging/rpv.conf, and SHA-256-verified models (crates/rpv-nn/models.sha256 + rife426.json) from
+# packaging/models and lab/nn/camflow/bundle.
 # Run through the CPU guard:
 #   python3 scripts/cpu-proof-guard.py --heavy -- scripts/build-windows-zip.sh <version> [models-dir] [out-zip]
 set -euo pipefail
@@ -15,7 +16,7 @@ fi
 
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(git -C "$here" rev-parse --show-toplevel)
-models_dir=${2:-${RPV_MODELS_DIR:-$HOME/.local/share/rpv/models}}
+models_dir=${2:-${RPV_MODELS_DIR:-$root/packaging/models}}
 out_zip_raw=${3:-$root/target/windows-zip/rpv-windows-$version.zip}
 mkdir -p -- "$(dirname -- "$out_zip_raw")"
 out_zip="$(cd -- "$(dirname -- "$out_zip_raw")" && pwd)/$(basename -- "$out_zip_raw")"

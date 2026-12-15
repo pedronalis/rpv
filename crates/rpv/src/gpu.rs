@@ -1653,6 +1653,24 @@ impl Gpu {
             .and_then(|p| p.synth_ns());
         (picture, synth, self.slice_peak_ns().unwrap_or(0))
     }
+    /// The share of the wall clock since the last call the draws kept the card busy (warm draws
+    /// only; the network's slices apart); none without timestamps or while the card is cold.
+    pub fn busy_share(&mut self) -> Option<f32> {
+        self.profile.as_mut()?.busy_share(std::time::Instant::now())
+    }
+    /// [`Gpu::busy_share`] on a stretch of its own, for the fit screen's line.
+    pub fn busy_glance(&mut self) -> Option<f32> {
+        self.profile
+            .as_mut()?
+            .busy_glance(std::time::Instant::now())
+    }
+    /// The card's PCI `vendor:device` ids: a change of card is a new card to fit.
+    pub fn card_id(&self) -> String {
+        format!(
+            "{:04x}:{:04x}",
+            self.driver_id.vendor_id, self.driver_id.device_id
+        )
+    }
     /// The output refresh period when the compositor or the presentation timing told it.
     pub fn known_refresh_ns(&self) -> Option<u64> {
         (self.refresh_ns > 0)

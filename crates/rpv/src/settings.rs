@@ -268,7 +268,7 @@ pub fn language_list(value: &str) -> Vec<String> {
 }
 
 /// The setting and value of one line, if it sets one of the player's keys.
-fn setting(line: &str) -> Option<(Key, &str)> {
+pub(crate) fn setting(line: &str) -> Option<(Key, &str)> {
     let code = line
         .trim_start_matches('\u{feff}')
         .split('#')

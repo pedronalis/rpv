@@ -561,6 +561,36 @@ impl Demuxer for Mp4Demuxer {
             .find(|t| t.info.index == stream)?
             .dolby_vision_profile
     }
+    /// Sync samples of the track `seek` anchors on. A fragmented file indexes them lazily, and a
+    /// track of all keyframes already seeks exactly at no cost: both answer `None`.
+    fn keyframe_times(&self) -> Option<Vec<Duration>> {
+        if self.has_mvex {
+            return None;
+        }
+        let track = [StreamKind::Video, StreamKind::Audio]
+            .iter()
+            .find_map(|kind| self.tracks.iter().find(|t| t.info.kind == *kind))?;
+        if track.all_keys {
+            return None;
+        }
+        let tb = track.info.time_base;
+        if tb.num <= 0 || tb.den <= 0 {
+            return None;
+        }
+        // Rounded up, so `seek` back to this time finds this very sample.
+        let mut times: Vec<_> = track
+            .key_indices
+            .iter()
+            .filter_map(|&i| u128::try_from(track.samples.get(i)?.pts).ok())
+            .map(|pts| {
+                let ns = (pts * tb.num as u128 * 1_000_000_000).div_ceil(tb.den as u128);
+                Duration::from_nanos(u64::try_from(ns).unwrap_or(u64::MAX))
+            })
+            .collect();
+        times.sort_unstable();
+        times.dedup();
+        (!times.is_empty()).then_some(times)
+    }
     fn streams(&self) -> &[StreamInfo] {
         &self.streams
     }
@@ -2989,6 +3019,7 @@ mod tests {
             let bytes = make_fmp4(use_sidx, use_mfra);
             let mut demux = Mp4Demuxer::from_bytes(bytes).unwrap();
             assert_eq!(demux.frag_index.len(), 3, "sidx={use_sidx} mfra={use_mfra}");
+            assert_eq!(demux.keyframe_times(), None, "fragments are indexed lazily");
             // Jump straight to fragment 2 (20 s), proving fragment 0 and 1 were NOT scanned.
             demux
                 .seek(Duration::from_secs(20), SeekMode::Keyframe)
@@ -3015,6 +3046,40 @@ mod tests {
             let p = demux.read_packet().unwrap().unwrap();
             assert_eq!((p.pts, p.data.as_slice()), (Some(10_000), &b"FRG1"[..]));
         }
+    }
+
+    #[test]
+    fn keyframe_times_list_the_video_sync_samples() {
+        let payload: Vec<u8> = (0u8..6).flat_map(|i| [i; 4]).collect();
+        let stbl = atom(
+            b"stbl",
+            &[
+                stsd_one(&video_entry(b"vp09", 64, 64, &[])),
+                stts_uniform(6, 1000),
+                stsc_one_chunk(6),
+                stsz_fixed(4, 6),
+                stco_one(8),
+                stss_list(&[1, 4]),
+            ]
+            .concat(),
+        );
+        let trak = atom(
+            b"trak",
+            &[
+                tkhd_v0(1, 6000, identity_matrix(), 64, 64),
+                atom(
+                    b"mdia",
+                    &[mdhd_v0(1000, 6000), hdlr(b"vide"), atom(b"minf", &stbl)].concat(),
+                ),
+            ]
+            .concat(),
+        );
+        let demux =
+            Mp4Demuxer::from_bytes(build_mp4(&[mvhd_v0(1000, 6000), trak], &payload)).unwrap();
+        assert_eq!(
+            demux.keyframe_times(),
+            Some(vec![Duration::ZERO, Duration::from_secs(3)])
+        );
     }
 
     #[test]
