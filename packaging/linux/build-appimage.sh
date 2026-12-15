@@ -83,14 +83,14 @@ git -C "$root" archive "$commit" | tar -x -C "$cache/src"
         }
         trap fix_owner EXIT
         apt-get -qq update >/dev/null
-        apt-get -qq install -y --no-install-recommends ca-certificates curl build-essential pkg-config libasound2-dev libxkbcommon-x11-0 >/dev/null
+        apt-get -qq install -y --no-install-recommends ca-certificates curl build-essential pkg-config libasound2-dev libxkbcommon-x11-0 libxcursor1 >/dev/null
         [ -x /cargo/bin/rustup ] || /tmp/rustup-init -y -q --no-modify-path --profile minimal --default-toolchain 1.98.0
         export PATH=/cargo/bin:$PATH
         rustup -q toolchain install --profile minimal 1.98.0
         cargo +1.98.0 build -q --release --locked -p rpv --bin rpv
         strip -o /out/rpv /target/release/rpv
         mkdir -p /out/lib
-        for lib in libxkbcommon-x11.so.0 libxkbcommon.so.0 libxcb-xkb.so.1; do
+        for lib in libxkbcommon-x11.so.0 libxkbcommon.so.0 libxcb-xkb.so.1 libXcursor.so.1; do
             cp -L "/usr/lib/x86_64-linux-gnu/$lib" "/out/lib/$lib"
         done'
 
@@ -171,7 +171,7 @@ for name, want_sha in sorted(expected.items()):
 PY
 install -m 755 "$cache/out/rpv" "$app/usr/bin/rpv"
 mkdir -p "$app/usr/lib"
-for lib in libxkbcommon-x11.so.0 libxkbcommon.so.0 libxcb-xkb.so.1; do
+for lib in libxkbcommon-x11.so.0 libxkbcommon.so.0 libxcb-xkb.so.1 libXcursor.so.1; do
     if [ ! -f "$cache/out/lib/$lib" ]; then
         echo "error: missing bundled library $lib from build container" >&2
         exit 1
@@ -184,6 +184,7 @@ for lib in libxkbcommon-x11.so.0 libxkbcommon.so.0 libxcb-xkb.so.1; do
 done
 ln -sf libxkbcommon-x11.so.0 "$app/usr/lib/libxkbcommon-x11.so"
 ln -sf libxkbcommon.so.0 "$app/usr/lib/libxkbcommon.so"
+ln -sf libXcursor.so.1 "$app/usr/lib/libXcursor.so"
 install -m 644 "$cache/src/packaging/rpv.conf" "$app/usr/share/rpv/rpv.conf"
 install -m 755 "$cache/src/packaging/linux/AppRun" "$app/AppRun"
 python3 - "$cache/src/packaging/linux/rpv.desktop" "$app/rpv.desktop" "$version" <<'PY'

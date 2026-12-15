@@ -78,6 +78,8 @@ def verify_extracted(appdir: Path, root: Path, expect_version: str | None) -> No
         appdir / "usr/lib/libxkbcommon.so.0",
         appdir / "usr/lib/libxkbcommon.so",
         appdir / "usr/lib/libxcb-xkb.so.1",
+        appdir / "usr/lib/libXcursor.so.1",
+        appdir / "usr/lib/libXcursor.so",
         appdir / "rpv.desktop",
         appdir / "usr/share/metainfo/rpv.appdata.xml",
         appdir / "usr/share/rpv/rpv.conf",
