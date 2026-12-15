@@ -6,7 +6,7 @@ use crate::cavlc::Levels64;
 use crate::entropy::{BlockNb, Entropy, Front, IntraModes, ResKind, Step};
 use crate::inter;
 use crate::intra::{self, LUMA_BLOCK_POS, luma_block_idx};
-use crate::transform::{self, LevelScale, LevelScale8};
+use crate::transform::{self, LevelScale, LevelScale8, Res};
 use rpv_core::Error;
 use rpv_core::Result;
 use rpv_h264::syntax::{Pps, Slice, Sps};
@@ -405,24 +405,6 @@ impl Picture {
         let top = (mb >= self.width_mbs && self.coeff_available(mb - self.width_mbs, mb))
             .then(|| (self.mb[mb - self.width_mbs].cbf_dc >> bit) & 1);
         (left, top)
-    }
-
-    fn write_4x4(&mut self, plane: usize, x0: usize, y0: usize, block: &[[u16; 4]; 4]) {
-        let stride = self.stride;
-        let samples = self.plane_mut(plane);
-        for (dy, row) in block.iter().enumerate() {
-            let at = (y0 + dy) * stride + x0;
-            samples[at..at + 4].copy_from_slice(&row[..]);
-        }
-    }
-
-    fn write_8x8(&mut self, plane: usize, x0: usize, y0: usize, block: &[[u16; 8]; 8]) {
-        let stride = self.stride;
-        let samples = self.plane_mut(plane);
-        for (dy, row) in block.iter().enumerate() {
-            let at = (y0 + dy) * stride + x0;
-            samples[at..at + 8].copy_from_slice(&row[..]);
-        }
     }
 
     fn write_16x16(&mut self, plane: usize, x0: usize, y0: usize, block: &[[u16; 16]; 16]) {
@@ -1044,7 +1026,7 @@ fn write_inter_plane(
             let (bx, by) = (8 * (blk & 1), 8 * (blk >> 1));
             let scale = scaling.list8(plane, true)?;
             let r = residual8(&levels.coeff, qp, scale, depth, bypass)?;
-            add_residual(&mut samples[by * stride + bx..], stride, &r, max);
+            add_res(&mut samples[by * stride + bx..], stride, &r, max);
         }
         return Ok(());
     }
@@ -1055,7 +1037,7 @@ fn write_inter_plane(
         }
         let scale = scaling.list4(plane, true);
         let r = residual4(&levels.coeff, qp, scale, false, depth, bypass)?;
-        add_residual(&mut samples[by * stride + bx..], stride, &r, max);
+        add_res(&mut samples[by * stride + bx..], stride, &r, max);
     }
     Ok(())
 }
@@ -1066,6 +1048,51 @@ fn add_residual<const W: usize>(samples: &mut [u16], stride: usize, r: &[[i32; W
         let row: &mut [u16; W] = (&mut samples[y * stride..][..W]).try_into().unwrap();
         for (v, &r) in row.iter_mut().zip(r) {
             *v = clip_sample(max, *v, r);
+        }
+    }
+}
+
+/// Adds the block residual `r` to the samples at the start of `samples`
+/// (clause 8.5.14); a flat residual adds one value to every sample.
+fn add_res<const W: usize>(samples: &mut [u16], stride: usize, r: &Res<W>, max: i32) {
+    match r {
+        Res::Flat(0) => {}
+        &Res::Flat(v) => {
+            for y in 0..W {
+                let row: &mut [u16; W] = (&mut samples[y * stride..][..W]).try_into().unwrap();
+                for s in row.iter_mut() {
+                    *s = clip_sample(max, *s, v);
+                }
+            }
+        }
+        Res::Full(m) => add_residual(samples, stride, m, max),
+    }
+}
+
+/// Writes the prediction `pred` plus the residual `r` (`None`: the
+/// prediction alone) to the samples at the start of `samples` in one
+/// pass, the reconstruction of clause 8.5.14.
+fn put_block<const W: usize>(
+    samples: &mut [u16],
+    stride: usize,
+    pred: &[[u16; W]; W],
+    r: Option<&Res<W>>,
+    max: i32,
+) {
+    for (y, p) in pred.iter().enumerate() {
+        let row: &mut [u16; W] = (&mut samples[y * stride..][..W]).try_into().unwrap();
+        match r {
+            None | Some(Res::Flat(0)) => *row = *p,
+            Some(&Res::Flat(v)) => {
+                for (s, &p) in row.iter_mut().zip(p) {
+                    *s = clip_sample(max, p, v);
+                }
+            }
+            Some(Res::Full(m)) => {
+                for ((s, &p), &r) in row.iter_mut().zip(p).zip(&m[y]) {
+                    *s = clip_sample(max, p, r);
+                }
+            }
         }
     }
 }
@@ -1121,7 +1148,7 @@ fn write_inter_chroma(
             // Inter chroma has no residual DPCM: each coded 4x4 block
             // adds to the prediction on its own, the rest stay as predicted.
             chroma_blocks(format, residual, comp, cbp_chroma, qp_c, scale, bypass, |bx, by, r| {
-                add_residual(&mut samples[by * stride + bx..], stride, r, max);
+                add_res(&mut samples[by * stride + bx..], stride, r, max);
             })?;
         }
     }
@@ -1137,11 +1164,11 @@ fn residual4(
     dc_pre_dequant: bool,
     depth: u32,
     bypass: bool,
-) -> Result<[[i32; 4]; 4]> {
+) -> Result<Res<4>> {
     if bypass {
-        transform::bypass_4x4(coeff, depth)
+        transform::bypass_4x4(coeff, depth).map(Res::Full)
     } else {
-        transform::reconstruct_4x4(coeff, qp, scale, dc_pre_dequant, depth)
+        transform::residual_4x4(coeff, qp, scale, dc_pre_dequant, depth)
     }
 }
 
@@ -1152,11 +1179,11 @@ fn residual8(
     scale: &LevelScale8,
     depth: u32,
     bypass: bool,
-) -> Result<[[i32; 8]; 8]> {
+) -> Result<Res<8>> {
     if bypass {
-        transform::bypass_8x8(coeff, depth)
+        transform::bypass_8x8(coeff, depth).map(Res::Full)
     } else {
-        transform::reconstruct_8x8(coeff, qp, scale, depth)
+        transform::residual_8x8(coeff, qp, scale, depth)
     }
 }
 
@@ -1177,7 +1204,7 @@ fn chroma_residual(
     let mut out = [[0i32; 8]; 16];
     let format = (pic.chroma_mb_height, pic.depth_chroma);
     chroma_blocks(format, residual, comp, cbp_chroma, qp_c, scale, bypass, |bx, by, r| {
-        for (y, row) in r.iter().enumerate() {
+        for (y, row) in r.matrix().iter().enumerate() {
             out[by + y][bx..bx + 4].copy_from_slice(row);
         }
     })?;
@@ -1196,7 +1223,7 @@ fn chroma_blocks(
     qp_c: u32,
     scale: &LevelScale,
     bypass: bool,
-    mut each: impl FnMut(usize, usize, &[[i32; 4]; 4]),
+    mut each: impl FnMut(usize, usize, &Res<4>),
 ) -> Result<()> {
     let dc = if bypass {
         transform::bypass_chroma_dc(
@@ -1688,9 +1715,10 @@ fn decode_intra4x4(
         let qp_p = plane_qp(pic, pps, *qp, plane);
         for blk in 0..16 {
             let (bx, by) = LUMA_BLOCK_POS[blk];
-            let mut out = intra::predict_4x4(pic, plane, mb_x, mb_y, blk, modes[blk]);
-            if cbp_luma & (1 << (blk / 4)) != 0 {
-                let mut r = residual4(
+            let pred = intra::predict_4x4(pic, plane, mb_x, mb_y, blk, modes[blk]);
+            // A block without levels has a zero residual (DPCM included).
+            let r = if cbp_luma & (1 << (blk / 4)) != 0 && levels.luma[blk].total > 0 {
+                let r = residual4(
                     &levels.luma[blk].coeff,
                     qp_p,
                     scaling.list4(plane, false),
@@ -1698,13 +1726,20 @@ fn decode_intra4x4(
                     pic.depth,
                     bypass,
                 )?;
-                if bypass && modes[blk] <= 1 {
+                Some(if bypass && modes[blk] <= 1 {
                     // Clause 8.5.1 step 3: vertical/horizontal residual DPCM.
-                    transform::bypass_dpcm(&mut r, modes[blk] == 1);
-                }
-                add_residual(out.as_flattened_mut(), 4, &r, max);
-            }
-            pic.write_4x4(plane, mb_x * 16 + bx, mb_y * 16 + by, &out);
+                    let mut m = r.matrix();
+                    transform::bypass_dpcm(&mut m, modes[blk] == 1);
+                    Res::Full(m)
+                } else {
+                    r
+                })
+            } else {
+                None
+            };
+            let stride = pic.stride;
+            let at = (mb_y * 16 + by) * stride + mb_x * 16 + bx;
+            put_block(&mut pic.plane_mut(plane)[at..], stride, &pred, r.as_ref(), max);
         }
     }
     if pic.chroma444 {
@@ -1807,26 +1842,34 @@ fn decode_intra8x8(
         for blk in 0..4usize {
             let (bx, by) = (8 * (blk & 1), 8 * (blk >> 1));
             let mode = modes[4 * blk];
-            let mut out = if bypass && mode <= 1 && pic.x264_old {
+            let pred = if bypass && mode <= 1 && pic.x264_old {
                 unfiltered_8x8(pic, plane, mb_x, mb_y, blk, mode)
             } else {
                 intra::predict_8x8(pic, plane, mb_x, mb_y, blk, mode)
             };
-            if cbp_luma & (1 << blk) != 0 {
-                let mut r = residual8(
-                    &levels.luma8[blk].coeff,
-                    qp_p,
-                    scaling.list8(plane, false)?,
-                    pic.depth,
-                    bypass,
-                )?;
-                if bypass && mode <= 1 {
-                    // Clause 8.5.3 step 3.
-                    transform::bypass_dpcm(&mut r, mode == 1);
+            // The list is checked for every coded block, as before the
+            // zero-level shortcut.
+            let r = if cbp_luma & (1 << blk) != 0 {
+                let scale = scaling.list8(plane, false)?;
+                if levels.luma8[blk].total > 0 {
+                    let r = residual8(&levels.luma8[blk].coeff, qp_p, scale, pic.depth, bypass)?;
+                    Some(if bypass && mode <= 1 {
+                        // Clause 8.5.3 step 3.
+                        let mut m = r.matrix();
+                        transform::bypass_dpcm(&mut m, mode == 1);
+                        Res::Full(m)
+                    } else {
+                        r
+                    })
+                } else {
+                    None
                 }
-                add_residual(out.as_flattened_mut(), 8, &r, max);
-            }
-            pic.write_8x8(plane, mb_x * 16 + bx, mb_y * 16 + by, &out);
+            } else {
+                None
+            };
+            let stride = pic.stride;
+            let at = (mb_y * 16 + by) * stride + mb_x * 16 + bx;
+            put_block(&mut pic.plane_mut(plane)[at..], stride, &pred, r.as_ref(), max);
         }
     }
     if pic.chroma444 {
@@ -1926,7 +1969,7 @@ fn decode_intra16x16(
         // runs the DPCM over the whole 16x16 residual; otherwise each 4x4
         // block adds to the prediction on its own.
         let depth = pic.depth;
-        let block = |blk: usize| -> Result<[[i32; 4]; 4]> {
+        let block = |blk: usize| -> Result<Res<4>> {
             let (bx, by) = LUMA_BLOCK_POS[blk];
             let mut coeff = [0i32; 16];
             coeff[0] = dc[(by / 4) * 4 + bx / 4];
@@ -1938,7 +1981,7 @@ fn decode_intra16x16(
         if bypass && mode <= 1 {
             let mut r_mb = [[0i32; 16]; 16];
             for (blk, &(bx, by)) in LUMA_BLOCK_POS.iter().enumerate() {
-                for (y, row) in block(blk)?.iter().enumerate() {
+                for (y, row) in block(blk)?.matrix().iter().enumerate() {
                     r_mb[by + y][bx..bx + 4].copy_from_slice(row);
                 }
             }
@@ -1946,7 +1989,11 @@ fn decode_intra16x16(
             add_residual(out.as_flattened_mut(), 16, &r_mb, max);
         } else {
             for (blk, &(bx, by)) in LUMA_BLOCK_POS.iter().enumerate() {
-                add_residual(&mut out.as_flattened_mut()[by * 16 + bx..], 16, &block(blk)?, max);
+                // Zero DC and no AC levels: a zero residual.
+                if dc[(by / 4) * 4 + bx / 4] == 0 && (!cbp_luma || levels.luma[blk].total == 0) {
+                    continue;
+                }
+                add_res(&mut out.as_flattened_mut()[by * 16 + bx..], 16, &block(blk)?, max);
             }
         }
         pic.write_16x16(plane, mb_x * 16, mb_y * 16, &out);
@@ -2010,7 +2057,7 @@ fn reconstruct_chroma(
             // Without the DPCM each coded 4x4 block adds on its own.
             let format = (height, pic.depth_chroma);
             chroma_blocks(format, residual, comp, cbp_chroma, qp_c, scale, bypass, |bx, by, r| {
-                add_residual(&mut block.as_flattened_mut()[by * 8 + bx..], 8, r, max);
+                add_res(&mut block.as_flattened_mut()[by * 8 + bx..], 8, r, max);
             })?;
         }
         let plane = if comp == 0 { &mut pic.cb } else { &mut pic.cr };

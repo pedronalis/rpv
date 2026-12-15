@@ -183,6 +183,85 @@ pub fn reconstruct_4x4(
     Ok(idct_4x4(&d))
 }
 
+/// A block residual: `Flat(v)` when every sample equals `v` (a block whose
+/// only non-zero level is the DC one), else the full matrix.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Res<const N: usize> {
+    Flat(i32),
+    Full([[i32; N]; N]),
+}
+
+impl<const N: usize> Res<N> {
+    /// The residual as a matrix.
+    pub fn matrix(self) -> [[i32; N]; N] {
+        match self {
+            Self::Flat(v) => [[v; N]; N],
+            Self::Full(m) => m,
+        }
+    }
+}
+
+/// `reconstruct_4x4` with the DC-only shortcut: when every AC level is
+/// zero, `d` holds only `d00` and both 1-D passes of clause 8.5.12.2 carry
+/// it unchanged to every position (`e0 = e1 = d00`, `e2 = e3 = 0`), so each
+/// sample is `(d00 + 32) >> 6`. The range checks are those of `scale_4x4`.
+pub fn residual_4x4(
+    c: &[i32; 16],
+    qp: u32,
+    scale: &LevelScale,
+    dc_pre_dequant: bool,
+    depth: u32,
+) -> Result<Res<4>> {
+    if c[1..].iter().any(|&v| v != 0) {
+        return reconstruct_4x4(c, qp, scale, dc_pre_dequant, depth).map(Res::Full);
+    }
+    let limit = coefficient_limit(depth)?;
+    if !(-limit..limit).contains(&i64::from(c[0])) {
+        return Err(invalid("coefficient level out of bit-depth range"));
+    }
+    let d00 = if dc_pre_dequant {
+        c[0]
+    } else {
+        let product = c[0] as i64 * scale.level((qp % 6) as usize, 0, 0) as i64;
+        let value = if qp >= 24 {
+            product << (qp / 6 - 4)
+        } else {
+            (product + (1i64 << (3 - qp / 6))) >> (4 - qp / 6)
+        };
+        if !(-limit..limit).contains(&value) {
+            return Err(invalid("scaled coefficient out of spec range"));
+        }
+        value as i32
+    };
+    Ok(Res::Flat((d00 + 32) >> 6))
+}
+
+/// `reconstruct_8x8` with the DC-only shortcut: a lone `d00` passes
+/// through the row and column butterflies of the 8x8 transform unchanged
+/// (`e0 = e2 = d00` and every other term zero), so each sample is
+/// `(d00 + 32) >> 6`. The range checks are those of `scale_8x8`.
+pub fn residual_8x8(c: &[i32; 64], qp: u32, scale: &LevelScale8, depth: u32) -> Result<Res<8>> {
+    if c[1..].iter().any(|&v| v != 0) {
+        return reconstruct_8x8(c, qp, scale, depth).map(Res::Full);
+    }
+    let limit = coefficient_limit(depth)?;
+    let level = i64::from(c[0]);
+    if !(-limit..limit).contains(&level) {
+        return Err(invalid("8x8 coefficient out of bit-depth range"));
+    }
+    let product = level * scale.level((qp % 6) as usize, 0, 0) as i64;
+    let q = qp / 6;
+    let d00 = if qp >= 36 {
+        product << (q - 6)
+    } else {
+        (product * (1i64 << q) + 32) >> 6
+    };
+    if !(-limit..limit).contains(&d00) {
+        return Err(invalid("scaled 8x8 coefficient out of range"));
+    }
+    Ok(Res::Flat(((d00 + 32) >> 6) as i32))
+}
+
 /// Rejects a transform-bypass level outside the coefficient range of
 /// clause 7.4.5.3 for the bit depth, as the scaling paths do.
 fn check_levels(c: &[i32], depth: u32) -> Result<()> {
@@ -806,5 +885,110 @@ mod tests {
                 assert_eq!(v, 1);
             }
         }
+    }
+
+    /// The DC-only shortcut of `residual_4x4`/`residual_8x8` against the
+    /// full scaling and inverse transform: same errors, the same residual
+    /// matrix, and the same clipped reconstruction over predictions that
+    /// include 0 and the sample maximum. DC levels cover the coefficient
+    /// range ends, their neighbours outside the range and random values;
+    /// 8 and 10 bit, every QP', flat and random scaling lists.
+    #[test]
+    fn dc_only_shortcut_matches_the_full_transform() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rand = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut cases = 0usize;
+        for depth in [8u32, 10] {
+            let limit = 1i64 << (7 + depth);
+            let max = (1i32 << depth) - 1;
+            let qp_max = 51 + 6 * (depth - 8);
+            for round in 0..2000 {
+                let list4: [u8; 16] = if round % 4 == 0 {
+                    [16; 16]
+                } else {
+                    std::array::from_fn(|_| (rand() % 255 + 1) as u8)
+                };
+                let list8: [u8; 64] = if round % 4 == 0 {
+                    [16; 64]
+                } else {
+                    std::array::from_fn(|_| (rand() % 255 + 1) as u8)
+                };
+                let (s4, s8) = (LevelScale::new(&list4), LevelScale8::new(&list8));
+                let qp = if round < 2 * (qp_max as usize + 1) {
+                    (round / 2) as u32
+                } else {
+                    (rand() % u64::from(qp_max + 1)) as u32
+                };
+                let dc = match round % 10 {
+                    0 => -limit,
+                    1 => limit - 1,
+                    2 => -limit - 1,
+                    3 => limit,
+                    4 => 0,
+                    5 => 1,
+                    6 => -1,
+                    7 => (rand() % 64) as i64 - 32,
+                    _ => (rand() % (2 * limit as u64)) as i64 - limit,
+                } as i32;
+                let pred: Vec<u16> = (0..64)
+                    .map(|k| match (k + round) % 5 {
+                        0 => 0,
+                        1 => max as u16,
+                        _ => (rand() % (max as u64 + 1)) as u16,
+                    })
+                    .collect();
+                let clip = |p: u16, r: i32| (i32::from(p) + r).clamp(0, max);
+
+                for pre in [false, true] {
+                    let mut c = [0i32; 16];
+                    c[0] = dc;
+                    let fast = residual_4x4(&c, qp, &s4, pre, depth);
+                    let full = scale_4x4(&c, qp, &s4, pre, depth).map(|d| idct_4x4(&d));
+                    assert_eq!(fast.is_err(), full.is_err(), "4x4 dc={dc} qp={qp} pre={pre}");
+                    if let (Ok(fast), Ok(full)) = (fast, full) {
+                        assert!(matches!(fast, Res::Flat(_)));
+                        let m = fast.matrix();
+                        assert_eq!(m, full, "4x4 dc={dc} qp={qp} pre={pre} depth={depth}");
+                        for i in 0..4 {
+                            for j in 0..4 {
+                                let p = pred[i * 4 + j];
+                                assert_eq!(clip(p, m[i][j]), clip(p, full[i][j]));
+                            }
+                        }
+                    }
+                    cases += 1;
+                }
+
+                let mut c = [0i32; 64];
+                c[0] = dc;
+                let fast = residual_8x8(&c, qp, &s8, depth);
+                let full = scale_8x8(&c, qp, &s8, depth).map(|d| idct_8x8(&d));
+                assert_eq!(fast.is_err(), full.is_err(), "8x8 dc={dc} qp={qp}");
+                if let (Ok(fast), Ok(full)) = (fast, full) {
+                    assert!(matches!(fast, Res::Flat(_)));
+                    let m = fast.matrix();
+                    assert_eq!(m, full, "8x8 dc={dc} qp={qp} depth={depth}");
+                    for i in 0..8 {
+                        for j in 0..8 {
+                            let p = pred[i * 8 + j];
+                            assert_eq!(clip(p, m[i][j]), clip(p, full[i][j]));
+                        }
+                    }
+                }
+                cases += 1;
+
+                // A block with one AC level takes the full transform.
+                c[1 + (rand() % 63) as usize] = 1;
+                if let Ok(r) = residual_8x8(&c, qp, &s8, depth) {
+                    assert!(matches!(r, Res::Full(_)));
+                }
+            }
+        }
+        assert_eq!(cases, 12_000);
     }
 }
