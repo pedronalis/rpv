@@ -672,6 +672,16 @@ impl Estimator {
     }
 }
 
+#[derive(Default)]
+struct CamFlowStats {
+    total: u64,
+    pre_attach: u64,
+    non_motion: u64,
+    skip_still: u64,
+    skip_held: u64,
+    ran: u64,
+}
+
 pub struct Motion {
     ctx: Arc<DeviceContext>,
     of: Option<ash::nv::optical_flow::Device>,
@@ -715,6 +725,7 @@ pub struct Motion {
     camflow_last_shot: Option<u64>,
     dummy_cam_flow: Option<Plane>,
     dummy_cam_meta: Option<Plane>,
+    camflow_stats: CamFlowStats,
     /// The pictures of the last pair analysed, unless it was a cut, and the shots counted so far:
     /// every pair passes the analysis, also those no picture is built for (a stepped pan, a
     /// repeated picture), so the shot is followed there and only a cut ends it.
@@ -1192,6 +1203,7 @@ impl Motion {
             camflow_last_shot: None,
             dummy_cam_flow: Some(dummy_cam_flow),
             dummy_cam_meta: Some(dummy_cam_meta),
+            camflow_stats: CamFlowStats::default(),
             analysed: None,
             shots: 0,
             slots: Vec::new(),
@@ -3416,9 +3428,19 @@ impl Motion {
             flow: Some(flow.clone()),
             shot: self.shot_of(a_id, b_id, &stats),
         };
+        if detail == AnalysisDetail::CameraOnly {
+            if self.camflow.is_none() {
+                self.camflow_stats.pre_attach += 1;
+            } else {
+                self.camflow_stats.total += 1;
+            }
+        }
         if stats.verdict() != PairVerdict::Motion {
             if stats.verdict() == PairVerdict::Cut {
                 self.camflow_last_shot = None;
+            }
+            if detail == AnalysisDetail::CameraOnly && self.camflow.is_some() {
+                self.camflow_stats.non_motion += 1;
             }
             return Ok(Some(pair));
         }
@@ -3429,6 +3451,11 @@ impl Motion {
                     || (h1 > 0
                         && (h0 as f32) > self.hold_above * (HOLD_UNIT as f32) * (h1 as f32)));
             if camera_still || pair_held {
+                if camera_still {
+                    self.camflow_stats.skip_still += 1;
+                } else {
+                    self.camflow_stats.skip_held += 1;
+                }
                 self.camflow_last_shot = None;
                 flow.has_camflow.store(false, Ordering::Release);
                 let _ = self.same_shot(&pair, &flow);
@@ -3442,6 +3469,9 @@ impl Motion {
             && let (Some(flow_img), Some(meta_img)) =
                 (flow.cam_flow.as_ref(), flow.cam_meta.as_ref())
         {
+            if detail == AnalysisDetail::CameraOnly {
+                self.camflow_stats.ran += 1;
+            }
             let cslot = self.camflow_slot;
             self.camflow_slot ^= 1;
             if let Some(prev) = self.camflow_in_flight[cslot].take() {
@@ -5224,6 +5254,36 @@ impl Motion {
 }
 impl Drop for Motion {
     fn drop(&mut self) {
+        if std::env::var_os("RPV_CAMFLOW_STATS").is_some()
+            && (self.camflow_stats.total > 0 || self.camflow_stats.pre_attach > 0)
+        {
+            let s = &self.camflow_stats;
+            let motion = s.ran + s.skip_still + s.skip_held;
+            let skipped = s.skip_still + s.skip_held;
+            let skip_motion_pct = if motion > 0 {
+                (skipped as f64) * 100.0 / (motion as f64)
+            } else {
+                0.0
+            };
+            let ran_total_pct = if s.total > 0 {
+                (s.ran as f64) * 100.0 / (s.total as f64)
+            } else {
+                0.0
+            };
+            eprintln!(
+                "camflow_stats: total={} pre_attach={} non_motion={} motion={} ran={} skipped={} skip_still={} skip_held={} skip_of_motion={:.1}% ran_of_total={:.1}%",
+                s.total,
+                s.pre_attach,
+                s.non_motion,
+                motion,
+                s.ran,
+                skipped,
+                s.skip_still,
+                s.skip_held,
+                skip_motion_pct,
+                ran_total_pct
+            );
+        }
         if self.uncertain
             || self.timeline.wait(self.value).is_err()
             || self.analysis_timeline.wait(self.analysis_value).is_err()

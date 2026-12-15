@@ -537,7 +537,9 @@ impl Interp {
         {
             let (handle, size) = self.camflow_building.take().unwrap();
             match handle.join() {
-                Ok(Ok(cf)) if self.size == size => {
+                Ok(Ok(cf))
+                    if self.size == size && matches!(self.mode, Mode::Camera) && !self.rife2x =>
+                {
                     if let Some(motion) = self.motion.as_mut()
                         && motion.has_flow()
                     {
