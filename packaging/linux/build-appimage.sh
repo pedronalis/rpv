@@ -83,12 +83,16 @@ git -C "$root" archive "$commit" | tar -x -C "$cache/src"
         }
         trap fix_owner EXIT
         apt-get -qq update >/dev/null
-        apt-get -qq install -y --no-install-recommends ca-certificates curl build-essential pkg-config libasound2-dev >/dev/null
+        apt-get -qq install -y --no-install-recommends ca-certificates curl build-essential pkg-config libasound2-dev libxkbcommon-x11-0 >/dev/null
         [ -x /cargo/bin/rustup ] || /tmp/rustup-init -y -q --no-modify-path --profile minimal --default-toolchain 1.98.0
         export PATH=/cargo/bin:$PATH
         rustup -q toolchain install --profile minimal 1.98.0
         cargo +1.98.0 build -q --release --locked -p rpv --bin rpv
-        strip -o /out/rpv /target/release/rpv'
+        strip -o /out/rpv /target/release/rpv
+        mkdir -p /out/lib
+        for lib in libxkbcommon-x11.so.0 libxkbcommon.so.0 libxcb-xkb.so.1; do
+            cp -L "/usr/lib/x86_64-linux-gnu/$lib" "/out/lib/$lib"
+        done'
 
 if grep -aF -- "$HOME" "$cache/out/rpv" >/dev/null; then echo "the player carries $HOME" >&2; exit 1; fi
 needed=$(readelf -d "$cache/out/rpv")
@@ -166,6 +170,20 @@ for name, want_sha in sorted(expected.items()):
     shutil.copy2(src, dst_dir / name)
 PY
 install -m 755 "$cache/out/rpv" "$app/usr/bin/rpv"
+mkdir -p "$app/usr/lib"
+for lib in libxkbcommon-x11.so.0 libxkbcommon.so.0 libxcb-xkb.so.1; do
+    if [ ! -f "$cache/out/lib/$lib" ]; then
+        echo "error: missing bundled library $lib from build container" >&2
+        exit 1
+    fi
+    if grep -aF -- "$HOME" "$cache/out/lib/$lib" >/dev/null; then
+        echo "error: bundled library $lib carries $HOME" >&2
+        exit 1
+    fi
+    install -m 644 "$cache/out/lib/$lib" "$app/usr/lib/$lib"
+done
+ln -sf libxkbcommon-x11.so.0 "$app/usr/lib/libxkbcommon-x11.so"
+ln -sf libxkbcommon.so.0 "$app/usr/lib/libxkbcommon.so"
 install -m 644 "$cache/src/packaging/rpv.conf" "$app/usr/share/rpv/rpv.conf"
 install -m 755 "$cache/src/packaging/linux/AppRun" "$app/AppRun"
 python3 - "$cache/src/packaging/linux/rpv.desktop" "$app/rpv.desktop" "$version" <<'PY'
