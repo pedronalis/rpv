@@ -169,13 +169,32 @@ pub fn tile_shape(key: Key, k_tile: u32, grid_hint: u8) -> (u32, u32, u32) {
     if grid_hint == 2 {
         return if key.cout <= 16 { (16, 4, 16) } else { (16, 4, 32) };
     }
-    if grid_hint == 3 && key.stride == 1 && !key.cout.is_multiple_of(64) && key.cout <= 32 {
-        let tn = if key.cout > 16 { 32 } else { 16 };
-        if fits_smem(32, 8, key, k_tile) {
-            return (32, 8, tn);
-        }
-        if fits_smem(16, 8, key, k_tile) {
-            return (16, 8, tn);
+    if grid_hint == 3 {
+        if key.stride == 1 {
+            if !key.cout.is_multiple_of(64) && key.cout <= 32 {
+                let tn = if key.cout > 16 { 32 } else { 16 };
+                if fits_smem(32, 8, key, k_tile) {
+                    return (32, 8, tn);
+                }
+                if fits_smem(16, 8, key, k_tile) {
+                    return (16, 8, tn);
+                }
+            } else if key.cout >= 64
+                && !key.cout.is_multiple_of(64)
+                && key.cout.is_multiple_of(32)
+            {
+                if fits_smem(32, 8, key, k_tile) {
+                    return (32, 8, 32);
+                }
+                if fits_smem(16, 8, key, k_tile) {
+                    return (16, 8, 32);
+                }
+            }
+        } else if key.stride == 2 && key.cout <= 32 {
+            let tn = if key.cout > 16 { 32 } else { 16 };
+            if fits_smem(16, 8, key, k_tile) {
+                return (16, 8, tn);
+            }
         }
     }
     let candidates: &[(u32, u32, u32)] = if key.stride == 1 {
@@ -2940,12 +2959,14 @@ mod tests {
             let spv = emit_conv(key, 32, false, 1, true);
             validate_spirv(&spv, &format!("{} pad32 k32", key.name()));
         }
-        // Validate tall tile_h=8 emission for both k_tiles.
-        for (cin, cout, k, epi) in [
-            (16, 16, 3, Epi::Lrelu),
-            (24, 24, 3, Epi::Prelu),
-            (32, 32, 3, Epi::Prelu),
-            (32, 32, 3, Epi::ResL),
+        // Validate tall tile_h=8 emission for both k_tiles (including cout=96 k2 s1 and stride=2).
+        for (cin, cout, k, stride, epi) in [
+            (16, 16, 3, 1, Epi::Lrelu),
+            (24, 24, 3, 1, Epi::Prelu),
+            (32, 32, 3, 1, Epi::Prelu),
+            (32, 32, 3, 1, Epi::ResL),
+            (32, 96, 2, 1, Epi::None),
+            (32, 32, 3, 2, Epi::Lrelu),
         ] {
             let key = Key {
                 cin,
@@ -2955,7 +2976,7 @@ mod tests {
                 epi,
                 fout: false,
                 pout: true,
-                stride: 1,
+                stride,
                 split: 0,
                 px: 1,
                 tile: false,
