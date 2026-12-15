@@ -261,9 +261,34 @@ impl Decoded {
         }
     }
 
-    /// Chroma sample rows per macroblock row.
-    pub(crate) fn chroma_mb_height(&self) -> usize {
-        self.chroma_mb_height
+    /// The published band `band` of plane `p`: `1 << shift` rows of `stride` samples each, with
+    /// `(shift, stride)` from [`Self::band_geometry`]. The caller has waited for the row.
+    #[inline]
+    pub(crate) fn band_plane(&self, p: usize, band: usize) -> &[u16] {
+        let band = self.band(band);
+        match p {
+            0 => &band.luma,
+            1 => &band.cb,
+            _ => &band.cr,
+        }
+    }
+
+    /// Log2 of the rows per band and the row stride of plane `p`.
+    #[inline]
+    pub(crate) fn band_geometry(&self, p: usize) -> (u32, usize) {
+        if p == 0 {
+            (4, self.stride)
+        } else {
+            (
+                self.chroma_mb_height.trailing_zeros(),
+                self.chroma_stride,
+            )
+        }
+    }
+
+    /// Log2 of the chroma sample rows per macroblock row.
+    pub(crate) fn chroma_mb_shift(&self) -> u32 {
+        self.chroma_mb_height.trailing_zeros()
     }
 
     /// The 16 motion entries of macroblock `mb`, which must be published.
@@ -669,7 +694,12 @@ impl Job {
                 poc: curr_poc,
                 use_weight: use_weights[index],
                 weights: slice.weights.as_deref().unwrap_or(&default_weights),
+                weight_mode: inter::WeightMode::Default,
+                implicit: Vec::new(),
             }));
+            if let Some(Some(ctx)) = ctxs.last_mut() {
+                ctx.resolve_weights();
+            }
         }
         let ctx_refs: Vec<Option<&inter::InterCtx<'_>>> = ctxs.iter().map(|c| c.as_ref()).collect();
         let offsets = [pps.chroma_qp as i32, pps.second_chroma_qp as i32];
@@ -2904,6 +2934,99 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The in-picture paths of motion compensation (rows resolved once per band of a published
+    /// picture) equal the clamping path, which gathers every sample with clamped coordinates, on
+    /// random blocks touching every edge and corner, 8 and 10 bit, 4:2:0, 4:2:2 and 4:4:4.
+    #[test]
+    fn motion_compensation_in_picture_paths_match_the_clamping_path() {
+        let mut seed = 0x9e37_79b9u32;
+        let mut rand = move |n: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed % n
+        };
+        let mut cases = 0;
+        for chroma in [1u32, 2, 3] {
+            for depth in [8u8, 10] {
+                let mut s = test_sps();
+                s.chroma = chroma;
+                (s.depth_luma, s.depth_chroma) = (depth, depth);
+                (s.width_mbs, s.height_map_units) = (4, 3);
+                (s.width, s.height) = (64, 48);
+                let (w, h) = (64usize, 48usize);
+                let (cw, ch) = match chroma {
+                    1 => (32, 24),
+                    2 => (32, 48),
+                    _ => (64, 48),
+                };
+                let max = (1u32 << depth) - 1;
+                for extremes in [false, true] {
+                    let mut plane = |n: usize| -> Vec<u16> {
+                        (0..n)
+                            .map(|_| {
+                                let r = rand(1 << 16);
+                                (if extremes { (r & 1) * max } else { r & max }) as u16
+                            })
+                            .collect()
+                    };
+                    let (luma, cb, cr) = (plane(w * h), plane(cw * ch), plane(cw * ch));
+                    let decoded = Decoded::from_planes(&s, &luma, &cb, &cr);
+                    let pic = mc::RefPic {
+                        planes: mc::Planes::Banded(&decoded),
+                        stride: w,
+                        chroma_stride: cw,
+                        width: w,
+                        height: h,
+                        chroma_width: cw,
+                        chroma_height: ch,
+                        depth: u32::from(depth),
+                    };
+                    for _ in 0..400 {
+                        let (bw, bh) = [(16, 16), (16, 8), (8, 16), (8, 8), (8, 4), (4, 8), (4, 4)]
+                            [rand(7) as usize];
+                        // Origins on the macroblock grid of the partition size, vectors reaching
+                        // up to 24 samples past every edge and corner.
+                        let x = (rand((w / bw) as u32) as usize * bw) as i32;
+                        let y = (rand((h / bh) as u32) as usize * bh) as i32;
+                        let mv = [rand(4 * 112) as i32 - 4 * 56, rand(4 * 96) as i32 - 4 * 48];
+                        let planes = if chroma == 3 { 3 } else { 1 };
+                        for plane in 0..planes {
+                            let (mut fast, mut slow) = ([0u16; 256], [0u16; 256]);
+                            mc::luma_block(&pic, plane, x, y, mv, bw, bh, &mut fast);
+                            mc::luma_block_clamped(&pic, plane, x, y, mv, bw, bh, &mut slow);
+                            assert_eq!(
+                                fast, slow,
+                                "luma plane {plane} {chroma}/{depth} {bw}x{bh} at {x},{y} mv {mv:?}"
+                            );
+                            mc::luma_block_impl(&pic, plane, x, y, mv, bw, bh, &mut fast);
+                            assert_eq!(fast, slow, "scalar luma plane {plane}");
+                            cases += 1;
+                        }
+                        if chroma != 3 {
+                            let (pw, ph) = (bw / 2, if chroma == 1 { bh / 2 } else { bh });
+                            for comp in 0..2 {
+                                let (mut fast, mut slow) = ([0u16; 256], [0u16; 256]);
+                                mc::chroma_block(&pic, comp, x, y, mv, pw, ph, &mut fast);
+                                mc::chroma_block_clamped(&pic, comp, x, y, mv, pw, ph, &mut slow);
+                                assert_eq!(
+                                    fast, slow,
+                                    "chroma {comp} {chroma}/{depth} {pw}x{ph} at {x},{y} mv {mv:?}"
+                                );
+                                mc::chroma_block_impl(&pic, comp, x, y, mv, pw, ph, &mut fast);
+                                assert_eq!(fast, slow, "scalar chroma {comp}");
+                                cases += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // 2 sample sets x 400 blocks per format and depth: 4:2:0 and 4:2:2 check luma and two
+        // chroma components, 4:4:4 three luma-geometry planes.
+        assert_eq!(cases, 2 * (2 * 800 * 3) + 2 * 800 * 3);
     }
 
     #[test]
