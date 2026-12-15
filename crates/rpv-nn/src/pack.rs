@@ -83,6 +83,7 @@ pub(crate) fn weight_blob(
                     cin,
                     cout,
                     k,
+                    stride,
                     groups,
                     ..
                 },
@@ -107,6 +108,7 @@ pub(crate) fn weight_blob(
                             cout,
                             *cin as usize,
                             k,
+                            usize::from(*stride),
                             coop_k_tile[i] as usize,
                         )
                     } else {

@@ -130,6 +130,11 @@ pub unsafe fn probe_coop_matrix_int8(
     }
 }
 
+/// Whether `cin`/`k`/`stride`/`k_tile` uses 2-tap horizontal K-packing inside `k_tile=32`.
+pub fn uses_pack2(cin: u32, k: u32, stride: u32, k_tile: u32) -> bool {
+    cin == 16 && k_tile == 32 && stride == 1 && (2..=3).contains(&k)
+}
+
 /// Whether `key` is eligible for the INT8 cooperative-matrix path.
 pub fn eligible(key: Key) -> bool {
     let min_cout = if key.epi == Epi::Shuffle2xAdd { 12 } else { 16 };
@@ -492,7 +497,12 @@ pub fn emit_conv(key: Key, k_tile: u32, prelu_neg1: bool) -> Vec<u32> {
     let oq = key.cout.div_ceil(4);
     let k_chunks = key.cin.div_ceil(k_tile);
     let n_tiles_total = key.cout.div_ceil(16);
-    let taps = key.k * key.k;
+    let pack2 = uses_pack2(key.cin, key.k, key.stride, k_tile);
+    let taps = if pack2 {
+        key.k * key.k.div_ceil(2)
+    } else {
+        key.k * key.k
+    };
     let pad = key.k / 2;
     let in_h = (tile_h - 1) * key.stride + key.k;
     let in_w = (tile_w - 1) * key.stride + key.k;
@@ -506,10 +516,10 @@ pub fn emit_conv(key: Key, k_tile: u32, prelu_neg1: bool) -> Vec<u32> {
     } else {
         1
     };
-    let vecs_per_pix = words_per_col / load_vec;
+    let vecs_per_pix = if pack2 { 1 } else { words_per_col / load_vec };
     let src_vecs_per_pix = cq / load_vec;
     let total_load_vecs = in_h * in_w * vecs_per_pix;
-    let needs_q_check = cq < k_chunks * words_per_col;
+    let needs_q_check = !pack2 && cq < k_chunks * words_per_col;
 
     let uses_sa = matches!(key.epi, Epi::Attn | Epi::ResF | Epi::Shuffle2xAdd);
     let uses_sb = key.epi == Epi::Attn;
@@ -989,7 +999,8 @@ pub fn emit_conv(key: Key, k_tile: u32, prelu_neg1: bool) -> Vec<u32> {
             OP_PHI,
             &[src_elem_ty, val_phi, loaded_src, ld_then, src_zero, ld_body],
         );
-        let c_lv = c_u(b, load_vec);
+        let wg_stride_words = if pack2 { words_per_col } else { load_vec };
+        let c_lv = c_u(b, wg_stride_words);
         let wg_a_base = b.fn_inst(OP_IMUL, t_u32, &[idx_cur, c_lv]);
         if load_vec == 1 {
             let wg_a_ptr = b.fn_inst(OP_ACCESS_CHAIN, p_wg_u32, &[v_wg_a, wg_a_base]);
@@ -1008,6 +1019,39 @@ pub fn emit_conv(key: Key, k_tile: u32, prelu_neg1: bool) -> Vec<u32> {
                 };
                 let wg_a_ptr = b.fn_inst(OP_ACCESS_CHAIN, p_wg_u32, &[v_wg_a, dst_i]);
                 b.fn_void(OP_STORE, &[wg_a_ptr, comp, MEM_ACCESS_NON_PRIVATE_POINTER]);
+            }
+            if pack2 {
+                let ok_prev = b.fn_inst(OP_ULT, t_bool, &[c_u0, lx]);
+                let p_then = b.id();
+                let p_merge = b.id();
+                b.fn_void(OP_SELECTION_MERGE, &[p_merge, 0]);
+                b.fn_void(OP_BRANCH_CONDITIONAL, &[ok_prev, p_then, p_merge]);
+                b.label(p_then);
+                for lane_i in 0..4u32 {
+                    let comp = b.fn_inst(OP_COMPOSITE_EXTRACT, t_u32, &[val_phi, lane_i]);
+                    let c_sub = c_u(b, 4 - lane_i);
+                    let dst_i = b.fn_inst(OP_ISUB, t_u32, &[wg_a_base, c_sub]);
+                    let wg_a_ptr = b.fn_inst(OP_ACCESS_CHAIN, p_wg_u32, &[v_wg_a, dst_i]);
+                    b.fn_void(OP_STORE, &[wg_a_ptr, comp, MEM_ACCESS_NON_PRIVATE_POINTER]);
+                }
+                b.fn_void(OP_BRANCH, &[p_merge]);
+                b.label(p_merge);
+
+                let c_in_w_m1 = c_u(b, in_w - 1);
+                let not_last = b.fn_inst(OP_ULT, t_bool, &[lx, c_in_w_m1]);
+                let z_then = b.id();
+                let z_merge = b.id();
+                b.fn_void(OP_SELECTION_MERGE, &[z_merge, 0]);
+                b.fn_void(OP_BRANCH_CONDITIONAL, &[not_last, z_merge, z_then]);
+                b.label(z_then);
+                for lane_i in 0..4u32 {
+                    let c_off = c_u(b, 4 + lane_i);
+                    let dst_i = b.fn_inst(OP_IADD, t_u32, &[wg_a_base, c_off]);
+                    let wg_a_ptr = b.fn_inst(OP_ACCESS_CHAIN, p_wg_u32, &[v_wg_a, dst_i]);
+                    b.fn_void(OP_STORE, &[wg_a_ptr, c_u0, MEM_ACCESS_NON_PRIVATE_POINTER]);
+                }
+                b.fn_void(OP_BRANCH, &[z_merge]);
+                b.label(z_merge);
             }
         }
         b.fn_void(OP_BRANCH, &[ld_cnt]);
@@ -1042,9 +1086,12 @@ pub fn emit_conv(key: Key, k_tile: u32, prelu_neg1: bool) -> Vec<u32> {
 
         let sg_stride_base = b.fn_inst(OP_IMUL, t_u32, &[sg_row_base, c_u_stride]);
         let mut b_tiles = [0u32; 4];
+        let kx_pairs = if pack2 { key.k.div_ceil(2) } else { key.k };
+        let kx_step = if pack2 { 2 } else { 1 };
         for ky in 0..key.k {
-            for kx in 0..key.k {
-                let tap = ky * key.k + kx;
+            for kp in 0..kx_pairs {
+                let kx = kp * kx_step;
+                let tap = ky * kx_pairs + kp;
                 let kc_tap_base = if k_chunks == 1 {
                     c_u(b, tap)
                 } else if tap == 0 {
