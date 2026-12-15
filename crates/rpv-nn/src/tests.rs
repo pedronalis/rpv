@@ -692,6 +692,24 @@ fn network_plans_fit_the_budget() {
 
 // ---- GPU executor, parts that need no GPU ----
 
+#[path = "conv_source.rs"]
+mod conv_source;
+
+const CONV_SOURCE: &str = include_str!("shaders/conv.wgsl");
+
+#[test]
+fn same3_composition_handles_lf_and_crlf() {
+    let lf = CONV_SOURCE.replace("\r\n", "\n");
+    let crlf = lf.replace('\n', "\r\n");
+    let lf_shader = conv_source::same3(&lf);
+    let crlf_shader = conv_source::same3(&crlf);
+    assert_eq!(
+        crlf_shader.replace("\r\n", "\n"),
+        lf_shader.replace("\r\n", "\n")
+    );
+    assert!(lf_shader.contains("if write_same3_interior(id) { return; }"));
+}
+
 const SHADER_SOURCES: [(&str, &str, &[u8]); 10] = [
     (
         "conv",
@@ -747,7 +765,13 @@ const SHADER_SOURCES: [(&str, &str, &[u8]); 10] = [
 
 #[test]
 fn every_shader_compiles_and_its_spirv_validates() {
-    for (name, source, compressed) in SHADER_SOURCES {
+    let source = conv_source::same3(CONV_SOURCE);
+    let specialized = (
+        "conv_same3",
+        source.as_str(),
+        &include_bytes!(concat!(env!("OUT_DIR"), "/nn-conv-same3.spv.z"))[..],
+    );
+    for (name, source, compressed) in SHADER_SOURCES.into_iter().chain([specialized]) {
         let module = naga::front::wgsl::parse_str(source).unwrap_or_else(|e| panic!("{name}: {e}"));
         naga::valid::Validator::new(
             naga::valid::ValidationFlags::all(),
