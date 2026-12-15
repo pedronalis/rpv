@@ -112,7 +112,7 @@
       <p class="lead">If you want an SVP alternative for anime files you already have on your PC, rpv is a free player for Windows 10/11 and Linux with its own interpolation built in. Its Camera mode smooths continuous camera pans to your display refresh rate and lets character drawings step at their authored timing. rpv is a player, not a converter: if you need to export smoothed video to a new file, it will not do that.</p>
       <div class="cta-row">
         <a class="btn primary" href="https://github.com/pedronalis/rpv/releases/latest/download/rpv-setup.exe">Download Windows installer (49.0 MiB)</a>
-        <a class="btn" href="https://github.com/pedronalis/rpv/releases/latest/download/rpv-x86_64.AppImage">Linux AppImage (41.3 MiB)</a>
+        <a class="btn" href="https://github.com/pedronalis/rpv/releases/latest/download/rpv-x86_64.AppImage">Linux AppImage (41.4 MiB)</a>
         <a class="btn" href="../index.html">Interactive 1440p comparison</a>
       </div>
       <figure>
@@ -122,7 +122,7 @@
 
       <section>
         <h2>What changes when you swap SVP for rpv?</h2>
-        <p>SVP is a frame interpolation add-on that plugs into the player you already use, while rpv is a standalone player that bundles interpolation, 2x restoration, and subtitle rendering in one 49.0 MiB Windows installer or a 41.3 MiB Linux AppImage. You run one program instead of two, and you pay nothing, because rpv is licensed GPL-3.0-or-later.</p>
+        <p>SVP is a frame interpolation add-on that plugs into the player you already use, while rpv is a standalone player that bundles interpolation, 2x restoration, and subtitle rendering in one 49.0 MiB Windows installer or a 41.4 MiB Linux AppImage. You run one program instead of two, and you pay nothing, because rpv is licensed GPL-3.0-or-later.</p>
         <p>The trade is flexibility. SVP keeps the player you already use (svp-team.com names VLC, IINA, and mpv on macOS, and VLC and mpv on Linux) and adds motion on top of it. rpv replaces that player: it reads MKV, WebM, MP4, AVI, and TS with built-in Rust demuxers, decodes H.264 (including 10-bit Hi10p), HEVC, AV1, and VP9 with built-in software decoders paired with Vulkan Video hardware decoding, and renders ASS/SSA subtitles on the GPU, so nothing else has to be configured.</p>
       </section>
 
@@ -152,7 +152,7 @@
             <tr><td>Subtitles</td><td>Built-in ASS/SSA, SRT, WebVTT, PGS, VobSub, DVB</td><td>Handled by the host player</td></tr>
             <tr><td>HDR, VR, BD3D</td><td>Not documented</td><td>Windows only</td></tr>
             <tr><td>Phones and TV</td><td>Not available</td><td>SVPlayer, sold separately</td></tr>
-            <tr><td>Download size</td><td>49.0 MiB installer, 42.0 MiB zip, 41.3 MiB AppImage</td><td>Not compared here</td></tr>
+            <tr><td>Download size</td><td>49.0 MiB installer, 42.1 MiB zip, 41.4 MiB AppImage</td><td>Not compared here</td></tr>
           </tbody>
         </table></div>
         <p class="note">SVP prices, version, and platforms were read on <a href="https://www.svp-team.com/get/">svp-team.com/get/</a> on 2026-12-13 and may change. rpv figures come from the v0.2.0 technical specifications on the <a href="../index.html">rpv home page</a>.</p>
@@ -173,7 +173,7 @@
 
       <section>
         <h2>How do I install rpv and verify the download?</h2>
-        <p>On Windows, run <code>winget install pedronalis.rpv</code> or download the 49.0 MiB rpv-setup.exe; on Arch Linux, run <code>yay -S rpv-bin</code> or download the 41.3 MiB AppImage. Every release signs SHA256SUMS.txt with Ed25519, so you can verify the file before running it, even when Windows SmartScreen warns about the unsigned installer.</p>
+        <p>On Windows, run <code>winget install pedronalis.rpv</code> or download the 49.0 MiB rpv-setup.exe; on Arch Linux, run <code>yay -S rpv-bin</code> or download the 41.4 MiB AppImage. Every release signs SHA256SUMS.txt with Ed25519, so you can verify the file before running it, even when Windows SmartScreen warns about the unsigned installer.</p>
         <p>SmartScreen warns because the installer does not carry a paid Authenticode certificate yet. Check the signature and the hash with:</p>
         <pre><code>openssl pkeyutl -verify -pubin -inkey rpv-release.pub -rawin -in SHA256SUMS.txt -sigfile SHA256SUMS.txt.sig
 sha256sum -c --ignore-missing SHA256SUMS.txt</code></pre>
