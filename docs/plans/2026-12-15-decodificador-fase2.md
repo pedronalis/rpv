@@ -32,7 +32,9 @@ Teto = % dos ciclos a 1 thread (4:2:0 / 4:4:4). Áreas se sobrepõem.
 ## Contratos
 
 - **Base:** instalado `d0fcd1da…cacfe` = `feat/unifica-1512` `54f5e5e2` (reinstalado idêntico às 09:46 pela sessão da release). Trabalho: worktree `/home/pedro/dev/worktrees/rpv-h264-fase2`, ramo `perf/h264-fase2` (hoje em `8edc3582`). Sem push.
-- **Papéis:** Fable planeja e confere a prova. Cada etapa vai a um subagente Opus high, que devolve as linhas da prova, não narrativa. Sonnet medium só em leitura.
+- **Papéis:** a sessão planeja e confere a prova. Cada rodada vai a um subagente Opus medium (Pedro, 15/12: "use opus medium e só revise lá no final"), que devolve as linhas da prova, não narrativa. Os 🔍 por etapa caem: uma revisão só, no fechamento (etapa 15.2).
+- **Rodadas (para andar mais rápido):** 1+14 · 2+3 · 4+5 · 6+7 · 8 · 9 · 10 · 11 · 12 · 13. Cada etapa da rodada continua com commit e medição próprios.
+- **Régua rápida por etapa:** 5 pares (melhor de 3 por lado) nos três clipes; fica se ganhar em ≥ 4 de 5 nos ciclos sem piorar nenhum clipe, ou se as instruções caírem ≥ 1% sem os ciclos piorarem. Os 15 pares ficam só para o ponta a ponta do fechamento.
 - **Régua (do pedido):** 15 pares intercalados, 300 quadros, 1 thread, `cycles:u`, resumo por `abcstat.py`. Fica se B ganhar em ≥ 12 de 15 nos dois clipes sem piorar nenhum. Qualquer ganho acima do ruído fica.
   - A = binário do teste `perf` compilado no commit anterior à etapa, guardado em `target/h264-bench2/bins/<etapa>-A`; B = o da etapa. Kernels AVX2 novos também medem contra `RPV_H264_SIMD=0` no mesmo binário.
   - **Mudança na régua que este OK cobre:** entra um terceiro clipe, `real-ep.mkv` (60 s de um episódio de verdade, onde o desbloqueio age). Etapa que só age em conteúdo real (frente 7) fica com ≥ 12 de 15 no clipe real sem piorar os outros dois.
@@ -46,7 +48,7 @@ Teto = % dos ciclos a 1 thread (4:2:0 / 4:4:4). Áreas se sobrepõem.
 
 Custo de prova por etapa: ~25 min de máquina (build 4 + testes 5 + régua 10 + trava 2), 4 núcleos em prioridade baixa, PC utilizável.
 
-- [ ] 0. Fechar a medição em curso (perfil só do quadro-chave, episódio real, o que o clique na barra faz, fração em série) e montar a régua nova: `real-ep.mkv`, `abc.sh` com três clipes e A/B por dois binários, binário-base guardado, 5 pares A contra A para o ruído. Prova: tabela das cinco respostas + A/A com mediana entre 0,995 e 1,005. Se o episódio real mostrar o desbloqueio agindo em mais de 20% dos macroblocos, a etapa 9 sobe para depois da 1.
+- [x] 0. Fechar a medição em curso (perfil só do quadro-chave, episódio real, o que o clique na barra faz, fração em série) e montar a régua nova: `real-ep.mkv`, `abc.sh` com três clipes e A/B por dois binários, binário-base guardado, 5 pares A contra A para o ruído. Prova: tabela das cinco respostas + A/A com mediana entre 0,995 e 1,005. Se o episódio real mostrar o desbloqueio agindo em mais de 20% dos macroblocos, a etapa 9 sobe para depois da 1.
 - [ ] 1. Desbloqueio: sair cedo, por macrobloco, quando o QP dele e dos vizinhos (luma e croma, com os deslocamentos da fatia) deixa o filtro sem efeito. Arquivo: `deblock.rs` (`deblock_row`). Prova: régua; teste novo que compara o atalho com o caminho completo em estados sorteados em volta do limiar (índice 15 e 16); trava.
 - [ ] 2. CABAC, motor: reservatório de bits com recarga de 2 bytes e renormalização por contagem de zeros, no lugar da leitura bit a bit. Arquivo: `cabac.rs` (`Engine`). Motor de hoje fica só em teste, como oráculo. Prova: régua; igualdade motor novo contra o de hoje em fluxos sorteados, inclusive fim de dados; trava.
 - [ ] 3. CABAC, laços de resíduo: estado em variáveis locais, decisão embutida nos laços de `residual_block` e `residual_8x8`, bypass em lote no sinal e no escape, níveis escritos no destino. Prova: régua; trava.
@@ -94,4 +96,6 @@ Investigação até aqui: ~US$ 20. Execução: 15 etapas, US$ 5 a 10 cada, total
 
 ## Registro das etapas
 
-(preenchido a cada etapa: commit, B/A por clipe, vitórias em 15, trava)
+(preenchido a cada etapa: commit, B/A por clipe, vitórias, instruções, trava)
+
+- **0** (15/12): quadro-chave fora da leitura de entropia 34% (420), 43% (444), 71% (real). Por quadro-chave, nós contra FFmpeg: 2,18× / 2,61× / 4,64×. Real-ep: 1.439 quadros idênticos ao FFmpeg; 3,16× os ciclos do FFmpeg; seta 45 ms; desbloqueio muda amostra em 19,91% dos MBs (abaixo do gatilho de 20%: etapa 9 não sobe), inerte por QP só em 0,57%; desbloqueio = 18,1% do tempo. A/A 5 pares melhor de 3: instruções 1,00000 nos três; ciclos com ruído de até 8% sob carga (medianas 1,007 / 1,003 / 1,008). Decisão usa instruções ≥ 1% com ciclos sem piora; mudança só de memória (etapa 5, 10) precisa de mais pares nos ciclos. Uma rodada de 5 pares = 637 s. Base `bins/base` SHA-256 `9a2289ee…5d48`.
