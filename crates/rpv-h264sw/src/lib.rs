@@ -1,4 +1,4 @@
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 //! H.264 software video decoding (phase 4): I macroblocks and P/B
 //! macroblocks of progressive 4:2:0 streams of 8 or 10 bit depth (High
 //! and High 10 profiles, the 8x8 transform included), with both CAVLC
@@ -25,6 +25,7 @@ mod intra;
 mod mc;
 mod picture;
 mod refs;
+mod simd;
 mod transform;
 
 use rpv_core::Result;
