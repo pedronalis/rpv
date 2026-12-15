@@ -126,11 +126,7 @@ mod chroma {
         let scratch;
         let mut rows: [&[u16]; TILE] = [&[]; TILE];
         if x0 >= 0 && x0 as usize + w < cw {
-            let x0 = x0 as usize;
-            for (i, r) in rows.iter_mut().enumerate().take(h + 1) {
-                let y = (y0 + i as i32).clamp(0, ch as i32 - 1) as usize;
-                *r = &pic.row(p, y)[x0..=x0 + w];
-            }
+            pic.rows(p, ch, (x0 as usize, w + 1), y0, h + 1, &mut rows);
         } else {
             let mut tile = [[0u16; TILE_W]; TILE];
             pic.window(p, (cw, ch), x0, y0, w + 1, h + 1, &mut tile);
@@ -336,11 +332,7 @@ mod luma {
         let scratch;
         let mut rows: [&[u16]; TILE] = [&[]; TILE];
         if xs >= 0 && xs as usize + TILE_W <= pic.width {
-            let xs = xs as usize;
-            for (i, r) in rows.iter_mut().enumerate().take(th) {
-                let y = (ys + i as i32).clamp(0, pic.height as i32 - 1) as usize;
-                *r = &pic.row(plane, y)[xs..xs + TILE_W];
-            }
+            pic.rows(plane, pic.height, (xs as usize, TILE_W), ys, th, &mut rows);
         } else {
             let mut tile = [[0u16; TILE_W]; TILE];
             pic.window(plane, (pic.width, pic.height), xs, ys, tw, th, &mut tile);
