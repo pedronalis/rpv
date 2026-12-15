@@ -5266,7 +5266,7 @@ fn camflow_fused_head_matches_unfused_yuv() {
     let run = |unfused: bool| -> Vec<f32> {
         let mut m = Motion::new(&ctx, w as u32, h as u32, 41_708_333).unwrap();
         m.set_hold_above(1.8);
-        m.set_camflow_unfused_head(unfused);
+        m.set_camflow_unfused_head(unfused).unwrap();
         m.prepare(false, None).unwrap();
         let f0 = m.upload(&cpu0).unwrap();
         let f1 = m.upload(&cpu1).unwrap();
@@ -5298,4 +5298,84 @@ fn camflow_fused_head_matches_unfused_yuv() {
         max_diff <= 1.0,
         "fused head vs unfused yuv max_luma_diff={max_diff}"
     );
+}
+
+#[test]
+#[ignore = "flow accelerator; run under the GPU guard"]
+fn motion_lazy_camflow_zero_vram_and_attach() {
+    ensure_camflow_bundle();
+    let ctx = Arc::new(DeviceContext::headless().unwrap());
+    let (w, h) = (1280usize, 720usize);
+    let bank = Arc::new(rpv_nn::PipelineBank::new(ctx.clone()).unwrap());
+    let mut m = Motion::new_with_options(
+        &ctx,
+        w as u32,
+        h as u32,
+        41_708_333,
+        false,
+        Some(bank.clone()),
+    )
+    .unwrap();
+    assert!(!m.has_camflow());
+    assert_eq!(m.camflow_allocated_bytes(), 0);
+    m.set_hold_above(1.8);
+    m.prepare(false, None).unwrap();
+
+    let make = |idx: usize| {
+        let fidx = idx as f64;
+        picture(
+            w,
+            h,
+            false,
+            idx as i64,
+            &|x, y| {
+                let bx = (400 + idx * 4) as f64;
+                if (x as f64 - bx).abs() < 60.0 && (y as f64 - 260.0).abs() < 80.0 {
+                    220.0
+                } else {
+                    camflow_bg(x as f64 - fidx * 10.0, y as f64 + fidx * 2.0)
+                }
+            },
+            &|_, _, _| 128.0,
+        )
+    };
+    let f0 = m.upload(&make(0)).unwrap();
+    let f1 = m.upload(&make(1)).unwrap();
+    let f2 = m.upload(&make(2)).unwrap();
+
+    let p01 = m
+        .analyze_with_detail(&f0, &f1, rpv_vkvideo::AnalysisDetail::SteadyOnly)
+        .unwrap();
+    assert!(!m.camflow_ran(&p01));
+    let steady_out = m
+        .synth(&p01, &f0, &f1, &f0, &f1, 0.5, [0.0, 0.0], [0.0; 2], false)
+        .unwrap();
+    wait(&ctx, &steady_out);
+
+    let cf = rpv_nn::CamFlow::new_with_bank(
+        ctx.clone(),
+        [w as u32, h as u32],
+        rpv_nn::NN_BUDGET,
+        Some(bank),
+    )
+    .unwrap();
+    let cf_bytes = cf.allocated_bytes();
+    assert!(cf_bytes > 0 && cf_bytes <= (105 << 20), "cf_bytes={cf_bytes}");
+    m.attach_camflow(cf);
+    assert!(m.has_camflow());
+    assert_eq!(m.camflow_allocated_bytes(), cf_bytes);
+
+    let p12 = m
+        .analyze_with_detail(&f1, &f2, rpv_vkvideo::AnalysisDetail::CameraOnly)
+        .unwrap();
+    assert!(m.camflow_ran(&p12), "expected camflow after attach");
+    let f3 = m.upload(&make(3)).unwrap();
+    let p23 = m
+        .analyze_with_detail(&f2, &f3, rpv_vkvideo::AnalysisDetail::CameraOnly)
+        .unwrap();
+    assert!(m.camflow_ran(&p23));
+    let cam_out = m
+        .synth(&p23, &f2, &f3, &f2, &f3, 0.5, [0.0, 0.0], [0.0; 2], false)
+        .unwrap();
+    wait(&ctx, &cam_out);
 }

@@ -943,6 +943,18 @@ impl Motion {
         height: u32,
         interval_ns: u64,
     ) -> Result<Self> {
+        Self::new_with_options(ctx, width, height, interval_ns, true, None)
+    }
+
+    /// Creates a [`Motion`] engine with explicit control over eager `CamFlow` initialization and shared [`rpv_nn::PipelineBank`].
+    pub fn new_with_options(
+        ctx: &Arc<DeviceContext>,
+        width: u32,
+        height: u32,
+        interval_ns: u64,
+        want_camflow: bool,
+        bank: Option<Arc<rpv_nn::PipelineBank>>,
+    ) -> Result<Self> {
         let scale = Self::scale_for(width, height);
         let flow_extent = Self::flow_extent(width, height, scale);
         // 4x4 vectors, bilinear between them: 6x faster than 1x1 and steadier on camera motion.
@@ -952,7 +964,7 @@ impl Motion {
             .optical_flow
             .filter(|_| std::env::var_os("RPV_TEST_NO_OPTICAL_FLOW").is_none());
         let Some((flow_family, _)) = accelerator else {
-            return Self::init(ctx, width, height, scale, grid, None, true);
+            return Self::init(ctx, width, height, scale, grid, None, true, want_camflow, bank);
         };
         // Measured 12/11 on the 3080 Ti, both directions, per million flow pixels.
         let pixels = flow_extent.width as f64 * flow_extent.height as f64 / 1e6;
@@ -995,6 +1007,8 @@ impl Motion {
             grid,
             Some((of, session, flow_commands)),
             true,
+            want_camflow,
+            bank,
         )
     }
 
@@ -1002,7 +1016,7 @@ impl Motion {
     /// flow hardware or queue and skips vector/pyramid allocations.
     pub fn new_diff_only(ctx: &Arc<DeviceContext>, width: u32, height: u32) -> Result<Self> {
         let scale = Self::scale_for(width, height);
-        Self::init(ctx, width, height, scale, 4, None, false)
+        Self::init(ctx, width, height, scale, 4, None, false, false, None)
     }
 
     fn flow_extent(width: u32, height: u32, scale: u32) -> vk::Extent2D {
@@ -1015,6 +1029,26 @@ impl Motion {
     /// Whether this engine measures motion vectors (`Motion::new` vs `new_diff_only`).
     pub fn has_flow(&self) -> bool {
         self.of.is_some() || self.estimator.is_some()
+    }
+
+    /// Whether `CamFlow` neural camera flow is loaded on this engine.
+    pub fn has_camflow(&self) -> bool {
+        self.camflow.is_some()
+    }
+
+    /// Total GPU device memory allocated by `CamFlow` (0 if not attached).
+    pub fn camflow_allocated_bytes(&self) -> u64 {
+        self.camflow
+            .as_ref()
+            .map_or(0, rpv_nn::CamFlow::allocated_bytes)
+    }
+
+    /// Attach a lazily constructed `CamFlow` runner and drop idle pre-attach `PairFlow`s lacking `cam_flow`.
+    pub fn attach_camflow(&mut self, cf: rpv_nn::CamFlow) {
+        self.camflow = Some(cf);
+        self.camflow_last_shot = None;
+        self.flows
+            .retain(|f| f.cam_flow.is_some() || Arc::strong_count(f) > 1);
     }
 
     pub fn enable_bench_probe(&mut self) -> Result<()> {
@@ -1034,6 +1068,7 @@ impl Motion {
         probe.collect()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn init(
         ctx: &Arc<DeviceContext>,
         width: u32,
@@ -1046,6 +1081,8 @@ impl Motion {
             CommandPool,
         )>,
         estimate: bool,
+        want_camflow: bool,
+        bank: Option<Arc<rpv_nn::PipelineBank>>,
     ) -> Result<Self> {
         let flow_extent = Self::flow_extent(width, height, scale);
         let compute = CommandPool::new(ctx, ctx.compute_family)?;
@@ -1066,10 +1103,11 @@ impl Motion {
         let classify_cmds = [c[2], c[3]];
         let camflow_cmds = [c[4], c[5]];
         let camflow = if estimate
+            && want_camflow
             && std::env::var_os("RPV_CAMFLOW").as_deref() != Some(std::ffi::OsStr::new("0"))
         {
             let owner: Arc<dyn rpv_image_vk::production::DeviceOwner> = ctx.clone();
-            match rpv_nn::CamFlow::new(owner, [width, height], rpv_nn::NN_BUDGET) {
+            match rpv_nn::CamFlow::new_with_bank(owner, [width, height], rpv_nn::NN_BUDGET, bank) {
                 Ok(cf) => Some(cf),
                 Err(e) => {
                     eprintln!("rpv-vkvideo: CamFlow unavailable, using legacy camera flow: {e}");
@@ -2146,11 +2184,11 @@ impl Motion {
             }
         }
         keep_two_idle(&mut self.flows);
-        let flow = match self
-            .flows
-            .iter()
-            .find(|f| f.is_nvof == want_nvof && Arc::strong_count(f) == 1)
-        {
+        let flow = match self.flows.iter().find(|f| {
+            f.is_nvof == want_nvof
+                && Arc::strong_count(f) == 1
+                && (self.camflow.is_none() || f.cam_flow.is_some())
+        }) {
             Some(f) => {
                 f.classify_ready.store(0, Ordering::Release);
                 f.camflow_ready.store(0, Ordering::Release);
@@ -3823,10 +3861,11 @@ impl Motion {
             .is_some_and(|f| f.has_camflow.load(Ordering::Acquire))
     }
     #[doc(hidden)]
-    pub fn set_camflow_unfused_head(&mut self, unfused: bool) {
+    pub fn set_camflow_unfused_head(&mut self, unfused: bool) -> Result<()> {
         if let Some(cf) = self.camflow.as_mut() {
-            cf.set_unfused_head(unfused);
+            cf.set_unfused_head(unfused).map_err(|e| crate::Error::Unsupported(e.to_string()))?;
         }
+        Ok(())
     }
     fn vectors(&self) -> vk::Extent2D {
         vk::Extent2D {

@@ -69,7 +69,7 @@ const PUSH_BYTES: usize = 64;
 const IMG_SETS: usize = 8;
 
 /// Buffer indices inside [`CamFlow::buffers`]:
-/// TMP_RGB, TMP_FEAT, PRM[0..4], PREV[0..2], HALF_FLOW, HALF_M, HALF_R, SRC_BUF, NR_BUF, [CNN3_WT].
+/// TMP_RGB, TMP_FEAT, PRM[0..4], PREV[0..2], HALF_FLOW, HALF_M, HALF_R, SRC_BUF, NR_BUF, DUMMY, [CNN3_WT].
 const TMP_RGB: usize = 0;
 const TMP_FEAT: usize = 1;
 const PRM: usize = 2;
@@ -79,7 +79,9 @@ const HALF_M: usize = 9;
 const HALF_R: usize = 10;
 const SRC_BUF: usize = 11;
 const NR_BUF: usize = 12;
-const CNN3_WT: usize = 13;
+const DUMMY: usize = 13;
+const CNN3_WT: usize = 14;
+const LAZY_DEBUG_INDICES: [usize; 6] = [TMP_RGB, TMP_FEAT, HALF_FLOW, HALF_M, HALF_R, SRC_BUF];
 
 fn listed_manifest_hash() -> Option<[u8; 32]> {
     include_str!("../models.sha256").lines().find_map(|line| {
@@ -433,12 +435,25 @@ fn load_bundle_bytes(src: &BundleSource) -> Result<(Vec<u8>, [Vec<u8>; 5])> {
     }
 }
 
+struct LazyDebugCtx {
+    bank: Arc<PipelineBank>,
+    scratch: Arc<ScratchPool>,
+    head_model: Model,
+    head_in_idx: usize,
+    head_out_idx: usize,
+    head_scratch: Vec<(usize, u64)>,
+    budget: u64,
+    sizes: [u64; 6],
+}
+
 /// GPU runner for `CamFlow v1`.
 pub struct CamFlow {
     owner: Arc<dyn DeviceOwner>,
     head: Plan,
+    head_wt: (vk::Buffer, vk::DeviceMemory),
     blocks: [Plan; 4],
     buffers: Vec<(vk::Buffer, vk::DeviceMemory)>,
+    lazy_debug: Option<LazyDebugCtx>,
     images: Vec<(vk::Image, vk::DeviceMemory, vk::ImageView)>,
     lin_sampler: vk::Sampler,
     std_stage: StagePipe,
@@ -484,12 +499,22 @@ pub struct CamFlow {
 impl CamFlow {
     /// Load default `CamFlow v1` bundle (on-disk verified manifest or embedded fallback) for source `size`.
     pub fn new(owner: Arc<dyn DeviceOwner>, size: [u32; 2], budget: u64) -> Result<Self> {
+        Self::new_with_bank(owner, size, budget, None)
+    }
+
+    /// Load default `CamFlow v1` bundle, optionally reusing a shared [`PipelineBank`].
+    pub fn new_with_bank(
+        owner: Arc<dyn DeviceOwner>,
+        size: [u32; 2],
+        budget: u64,
+        bank: Option<Arc<PipelineBank>>,
+    ) -> Result<Self> {
         let src = find_bundle_dir();
         let expected_sha = match &src {
             BundleSource::Embedded => listed_manifest_hash(),
             BundleSource::Dir(_) => listed_manifest_hash(),
         };
-        Self::build(owner, &src, expected_sha.as_ref(), size, budget, None)
+        Self::build(owner, &src, expected_sha.as_ref(), size, budget, None, bank)
     }
 
     /// Load `CamFlow v1` from an explicit directory (and optional precision override) for testing/tools.
@@ -507,6 +532,7 @@ impl CamFlow {
             size,
             budget,
             precision,
+            None,
         )
     }
 
@@ -517,6 +543,7 @@ impl CamFlow {
         size: [u32; 2],
         budget: u64,
         precision_override: Option<Precision>,
+        shared_bank: Option<Arc<PipelineBank>>,
     ) -> Result<Self> {
         let [w, h] = size;
         if w == 0 || h == 0 || w > 16384 || h > 16384 {
@@ -547,7 +574,10 @@ impl CamFlow {
             Model::parse(&blobs[4], &parts[4].sha256)?,
         ];
 
-        let bank = Arc::new(PipelineBank::new(owner.clone())?);
+        let bank = match shared_bank {
+            Some(b) => b,
+            None => Arc::new(PipelineBank::new(owner.clone())?),
+        };
         let head_prep = Plan::prepare(&*owner, &head_model, [pw, ph], precision, budget, true)?;
         let head_in_idx = head_prep.layout.buffer_of[0];
         let quads = |a: u32, b: u32| u64::from(a) * u64::from(b) * 16;
@@ -666,25 +696,6 @@ impl CamFlow {
         let feat_bytes = head_prep.layout.buffer_bytes[head_prep.output_idx];
         let half_texels = u64::from(pw / 2) * u64::from(ph / 2);
         let prev_bytes = u64::from(pw / 16) * u64::from(ph / 16) * 16;
-        let mut aux = OwnedBufs::new(owner.clone());
-        let aux_sizes: [u64; 13] = [
-            quads(pw, ph),
-            feat_bytes,
-            parts[1].params.len() as u64 * 4,
-            parts[2].params.len() as u64 * 4,
-            parts[3].params.len() as u64 * 4,
-            parts[4].params.len() as u64 * 4,
-            prev_bytes,
-            prev_bytes,
-            half_texels * 16,
-            half_texels * 4,
-            half_texels * 4,
-            quads(w, h),
-            (w.div_ceil(2) as u64) * (h.div_ceil(2) as u64) * 4,
-        ];
-        for bytes in aux_sizes {
-            create_checked(bytes, &mut aux, &mut used)?;
-        }
         let cnn3_wt_words: Option<Vec<u32>> = if !fp32
             && head_prep.generic == 0
             && head_prep.step_count() >= 2
@@ -712,11 +723,69 @@ impl CamFlow {
             } else {
                 words.extend([0u32; 16]);
             }
-            create_checked(words.len() as u64 * 4, &mut aux, &mut used)?;
             Some(words)
         } else {
             None
         };
+        let unfused_head =
+            std::env::var_os("RPV_CAMFLOW_UNFUSED_HEAD").as_deref() == Some(std::ffi::OsStr::new("1"));
+        let head_has_scratch = |idx: usize| head_scratch.iter().any(|&(s_idx, _)| s_idx == idx);
+        let can_fuse_head0 = !fp32
+            && head_prep.generic == 0
+            && matches!(
+                head_model.nodes.first().map(|n| &n.op),
+                Some(crate::Op::Conv2d {
+                    cin: 3,
+                    cout: 16,
+                    k: 3,
+                    stride: 2,
+                    pad: 1,
+                    dilation: 1,
+                    groups: 1
+                })
+            )
+            && matches!(
+                head_model.nodes.get(1).map(|n| &n.op),
+                Some(crate::Op::Act(crate::Activation::Lrelu(_)))
+            )
+            && head_prep
+                .step_pdst_and_conv_push(0)
+                .is_some_and(|(dst_idx, [w_off, b_off, _, _])| {
+                    head_has_scratch(dst_idx) && w_off.is_multiple_of(4) && b_off.is_multiple_of(4)
+                });
+        let can_fuse_cnn3 = cnn3_wt_words.is_some()
+            && head_prep
+                .step_src_buf(head_prep.step_count() - 1)
+                .is_some_and(head_has_scratch);
+        let lazy_debug = !fp32 && !unfused_head && can_fuse_head0 && can_fuse_cnn3;
+
+        let mut aux = OwnedBufs::new(owner.clone());
+        let aux_sizes: [u64; 14] = [
+            quads(pw, ph),
+            feat_bytes,
+            parts[1].params.len() as u64 * 4,
+            parts[2].params.len() as u64 * 4,
+            parts[3].params.len() as u64 * 4,
+            parts[4].params.len() as u64 * 4,
+            prev_bytes,
+            prev_bytes,
+            half_texels * 16,
+            half_texels * 4,
+            half_texels * 4,
+            quads(w, h),
+            (iw.div_ceil(2) as u64) * (ih.div_ceil(2) as u64) * 4,
+            16,
+        ];
+        for (idx, &bytes) in aux_sizes.iter().enumerate() {
+            if lazy_debug && LAZY_DEBUG_INDICES.contains(&idx) {
+                aux.bufs.push((vk::Buffer::null(), vk::DeviceMemory::null()));
+            } else {
+                create_checked(bytes, &mut aux, &mut used)?;
+            }
+        }
+        if let Some(ref words) = cnn3_wt_words {
+            create_checked(words.len() as u64 * 4, &mut aux, &mut used)?;
+        }
 
         // 4 optimal-tiled 2D images: pic[0..2] (rgba8unorm, 4 B/px), feat[0..2] (rgba16f)
         let img_formats = [
@@ -777,8 +846,11 @@ impl CamFlow {
             HALF_R,
             SRC_BUF,
             NR_BUF,
+            DUMMY,
         ] {
-            aux.bufs[i].1 = allocate_for(&*owner, aux.bufs[i].0, &local)?;
+            if aux.bufs[i].0 != vk::Buffer::null() {
+                aux.bufs[i].1 = allocate_for(&*owner, aux.bufs[i].0, &local)?;
+            }
         }
         let mem_props = owner.memory();
         for (idx, (fmt, req)) in img_reqs.into_iter().enumerate() {
@@ -864,65 +936,63 @@ impl CamFlow {
         }
 
         let scratch = Arc::new(scratch);
-        let head_wt = owned_weights.bufs.remove(0);
+        let mut head_wt_guard = OwnedBufs::new(owner.clone());
+        head_wt_guard.bufs.push(owned_weights.bufs.remove(0));
+        let head_wt_buf = head_wt_guard.bufs[0].0;
+        let buf_or_dummy = |idx: usize| {
+            if aux.bufs[idx].0 != vk::Buffer::null() {
+                aux.bufs[idx].0
+            } else {
+                aux.bufs[DUMMY].0
+            }
+        };
         let mut head_bindings =
             vec![[vk::Buffer::null(); 2]; head_prep.layout.buffer_bytes.len() + 1];
-        head_bindings[head_prep.weights] = [head_wt.0, head_wt.0];
-        head_bindings[head_in_idx] = [aux.bufs[TMP_RGB].0, aux.bufs[TMP_RGB].0];
-        head_bindings[head_prep.output_idx] = [aux.bufs[TMP_FEAT].0, aux.bufs[TMP_FEAT].0];
+        head_bindings[head_prep.weights] = [head_wt_buf, head_wt_buf];
+        head_bindings[head_in_idx] = [buf_or_dummy(TMP_RGB), buf_or_dummy(TMP_RGB)];
+        head_bindings[head_prep.output_idx] = [buf_or_dummy(TMP_FEAT), buf_or_dummy(TMP_FEAT)];
         for (slot, &(idx, _)) in head_scratch.iter().enumerate() {
             let b = scratch.buffer(slot);
             head_bindings[idx] = [b, b];
         }
-        let head0_meta = if !fp32
-            && head_prep.generic == 0
-            && matches!(
-                head_model.nodes.first().map(|n| &n.op),
-                Some(crate::Op::Conv2d {
-                    cin: 3,
-                    cout: 16,
-                    k: 3,
-                    stride: 2,
-                    pad: 1,
-                    dilation: 1,
-                    groups: 1
-                })
-            )
-            && matches!(
-                head_model.nodes.get(1).map(|n| &n.op),
-                Some(crate::Op::Act(crate::Activation::Lrelu(_)))
-            ) {
+        let head0_meta = if can_fuse_head0 {
             head_prep
                 .step_pdst_and_conv_push(0)
-                .filter(|&(dst_idx, [w_off, b_off, _, _])| {
-                    dst_idx < head_bindings.len()
-                        && head_bindings[dst_idx][0] != vk::Buffer::null()
-                        && w_off.is_multiple_of(4)
-                        && b_off.is_multiple_of(4)
-                })
                 .map(|(dst_idx, push4)| (head_bindings[dst_idx][0], push4))
         } else {
             None
         };
-        let head_cnn3_src_buf = if cnn3_wt_words.is_some() {
+        let head_cnn3_src_buf = if can_fuse_cnn3 {
             head_prep
                 .step_src_buf(head_prep.step_count() - 1)
-                .filter(|&src_idx| {
-                    src_idx < head_bindings.len() && head_bindings[src_idx][0] != vk::Buffer::null()
-                })
                 .map(|src_idx| head_bindings[src_idx][0])
         } else {
             None
         };
+        let head_out_idx = head_prep.output_idx;
         let head = Plan::finalize(
             owner.clone(),
             bank.clone(),
             Some(scratch.clone()),
             head_prep,
             head_bindings,
-            vec![head_wt],
+            Vec::new(),
             0,
         )?;
+        let lazy_ctx = if lazy_debug {
+            Some(LazyDebugCtx {
+                bank: bank.clone(),
+                scratch: scratch.clone(),
+                head_model,
+                head_in_idx,
+                head_out_idx,
+                head_scratch,
+                budget,
+                sizes: LAZY_DEBUG_INDICES.map(|idx| aux_sizes[idx]),
+            })
+        } else {
+            None
+        };
 
         let block_pad32: [bool; 4] = [
             block_preps[0].pad_input_32,
@@ -1091,7 +1161,13 @@ impl CamFlow {
                 )?
             };
             let mut sit = alloc_sets(std_stage.pool, std_stage.set_layout, 3)?.into_iter();
-            let b = |idx: usize| aux.bufs[idx].0;
+            let b = |idx: usize| {
+                if aux.bufs[idx].0 != vk::Buffer::null() {
+                    aux.bufs[idx].0
+                } else {
+                    aux.bufs[DUMMY].0
+                }
+            };
             let write_bufs = |set: vk::DescriptorSet, pairs: &[(u32, vk::Buffer)]| {
                 let infos: Vec<_> = pairs
                     .iter()
@@ -1384,7 +1460,7 @@ impl CamFlow {
                         .image_layout(vk::ImageLayout::GENERAL)];
                     for s in slot_sets.iter_mut() {
                         *s = yh_it.next().unwrap();
-                        write_bufs(*s, &[(2, head_wt.0), (3, head0_out_buf)]);
+                        write_bufs(*s, &[(2, head_wt_buf), (3, head0_out_buf)]);
                         let w = [vk::WriteDescriptorSet::default()
                             .dst_set(*s)
                             .dst_binding(4)
@@ -1636,13 +1712,13 @@ impl CamFlow {
             }
         };
 
-        let unfused_head =
-            std::env::var_os("RPV_CAMFLOW_UNFUSED_HEAD").as_deref() == Some(std::ffi::OsStr::new("1"));
         Ok(Self {
             owner,
             head,
+            head_wt: head_wt_guard.bufs.remove(0),
             blocks,
             buffers: std::mem::take(&mut aux.bufs),
+            lazy_debug: lazy_ctx,
             images: std::mem::take(&mut owned_imgs.items),
             lin_sampler,
             std_stage,
@@ -1707,8 +1783,110 @@ impl CamFlow {
     }
 
     #[doc(hidden)]
-    pub fn set_unfused_head(&mut self, unfused: bool) {
+    pub fn set_unfused_head(&mut self, unfused: bool) -> Result<()> {
+        if unfused {
+            self.ensure_debug_bufs()?;
+        }
         self.unfused_head = unfused;
+        Ok(())
+    }
+
+    fn ensure_debug_bufs(&mut self) -> Result<()> {
+        let Some(ctx) = self.lazy_debug.take() else {
+            return Ok(());
+        };
+        let d = self.owner.device();
+        let limits = self.owner.limits();
+        let local = [
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            vk::MemoryPropertyFlags::empty(),
+        ];
+        let mut owned = OwnedBufs::new(self.owner.clone());
+        let mut extra_used = 0u64;
+        for &bytes in &ctx.sizes {
+            let buf = create_buffer(d, bytes)?;
+            owned.bufs.push((buf, vk::DeviceMemory::null()));
+            let req = unsafe { d.get_buffer_memory_requirements(buf) };
+            if req.size > u64::from(limits.max_storage_buffer_range) {
+                return Err(inv("camflow debug buffer exceeds max_storage_buffer_range"));
+            }
+            extra_used = extra_used.saturating_add(req.size);
+        }
+        for pair in &mut owned.bufs {
+            pair.1 = allocate_for(&*self.owner, pair.0, &local)?;
+        }
+        let head_prep = Plan::prepare(
+            &*self.owner,
+            &ctx.head_model,
+            self.padded,
+            self.precision,
+            ctx.budget,
+            true,
+        )?;
+        let mut new_bufs = std::mem::take(&mut owned.bufs);
+        let tmp_rgb_buf = new_bufs[0].0;
+        let tmp_feat_buf = new_bufs[1].0;
+        let half_flow_buf = new_bufs[2].0;
+        let half_m_buf = new_bufs[3].0;
+        let half_r_buf = new_bufs[4].0;
+        let src_buf = new_bufs[5].0;
+        let mut head_bindings =
+            vec![[vk::Buffer::null(); 2]; head_prep.layout.buffer_bytes.len() + 1];
+        head_bindings[head_prep.weights] = [self.head_wt.0, self.head_wt.0];
+        head_bindings[ctx.head_in_idx] = [tmp_rgb_buf, tmp_rgb_buf];
+        head_bindings[ctx.head_out_idx] = [tmp_feat_buf, tmp_feat_buf];
+        for (slot, &(idx, _)) in ctx.head_scratch.iter().enumerate() {
+            let b = ctx.scratch.buffer(slot);
+            head_bindings[idx] = [b, b];
+        }
+        let head = Plan::finalize(
+            self.owner.clone(),
+            ctx.bank.clone(),
+            Some(ctx.scratch.clone()),
+            head_prep,
+            head_bindings,
+            Vec::new(),
+            0,
+        )?;
+        let write_bufs = |set: vk::DescriptorSet, pairs: &[(u32, vk::Buffer)]| {
+            let infos: Vec<_> = pairs
+                .iter()
+                .map(|&(_, buf)| {
+                    vk::DescriptorBufferInfo::default()
+                        .buffer(buf)
+                        .range(vk::WHOLE_SIZE)
+                })
+                .collect();
+            let writes: Vec<_> = pairs
+                .iter()
+                .zip(&infos)
+                .map(|(&(binding, _), info)| {
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(set)
+                        .dst_binding(binding)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .buffer_info(std::slice::from_ref(info))
+                })
+                .collect();
+            unsafe { d.update_descriptor_sets(&writes, &[]) };
+        };
+        write_bufs(
+            self.sets_pack_half,
+            &[(8, half_m_buf), (9, half_r_buf), (10, half_flow_buf)],
+        );
+        for k in 0..2 {
+            write_bufs(self.sets_colour[k], &[(0, src_buf), (1, tmp_rgb_buf)]);
+            write_bufs(self.sets_pack_feat[k], &[(0, tmp_feat_buf)]);
+            for &s in &self.yuv_sets[k] {
+                write_bufs(s, &[(2, tmp_rgb_buf)]);
+            }
+        }
+        for (idx, pair) in LAZY_DEBUG_INDICES.into_iter().zip(new_bufs.drain(..)) {
+            self.buffers[idx] = pair;
+        }
+        self.allocated = self.allocated.saturating_add(extra_used);
+        self.head = head;
+        Ok(())
     }
 
     pub fn generic_steps(&self) -> usize {
@@ -2270,6 +2448,7 @@ impl CamFlow {
         ycc1: &[f32],
         prev_flow_nchw: Option<&[f32]>,
     ) -> Result<CamDebugOutputs> {
+        self.ensure_debug_bufs()?;
         let [w, h] = self.size;
         let [pw, ph] = self.padded;
         let expected_in = 3 * w as usize * h as usize;
@@ -2793,8 +2972,10 @@ impl Drop for CamFlow {
     fn drop(&mut self) {
         let d = self.owner.device();
         unsafe {
-            for &(buf, mem) in &self.buffers {
-                d.destroy_buffer(buf, None);
+            for &(buf, mem) in self.buffers.iter().chain(std::iter::once(&self.head_wt)) {
+                if buf != vk::Buffer::null() {
+                    d.destroy_buffer(buf, None);
+                }
                 if mem != vk::DeviceMemory::null() {
                     d.free_memory(mem, None);
                 }
