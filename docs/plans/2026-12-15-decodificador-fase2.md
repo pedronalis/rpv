@@ -1,0 +1,97 @@
+# Decodificador H.264 por processador, fase 2
+
+Aprovado por Pedro em 15/12/2026. Worktree `/home/pedro/dev/worktrees/rpv-h264-fase2`, ramo `perf/h264-fase2`.
+
+## Contexto
+
+O AVX2 da compensação de movimento rendeu 6% (4:2:0) e 3,5% (4:4:4). O pedido agora é espremer o resto sem mudar um pixel. A investigação de 15/12 mediu onde o tempo vai (dados brutos em `target/h264-bench2/`):
+
+- Estamos a 3,3× (4:2:0) e 2,8× (4:4:4) do FFmpeg em ciclos a 1 thread: 53,5 e 36,1 q/s contra 174,6 e 97,7.
+- A seta custa o tempo de decodificar um quadro-chave numa thread só: 85 ms (4:2:0) e 114 ms (4:4:4), igual com 1, 4 ou 8 threads.
+- O pulo de ~720 ms não é defeito do decodificador: é pulo exato de 147 quadros quando não há quadro-chave dentro dos 5 s da seta.
+- O filtro de desbloqueio gasta 11,2% e 8,6% do tempo e não altera nenhuma amostra nestes clipes (QP baixo demais).
+
+Resultado esperado: 25 a 35% menos ciclos a 1 thread nos dois clipes (somas não se acumulam; só a medição final diz), seta proporcionalmente mais rápida, clique na barra mais rápido pelo ganho do decodificador e pelas threads do pulo. Ainda ficaremos perto de 2× do FFmpeg.
+
+## Hipóteses por ganho contra custo
+
+Teto = % dos ciclos a 1 thread (4:2:0 / 4:4:4). Áreas se sobrepõem.
+
+| # | Frente | Número que sustenta | Ganho estimado | Custo |
+|---|---|---|---|---|
+| 1 | Desbloqueio: pular macrobloco quando o QP garante filtro inerte (achado novo; cobre as hipóteses 4 e 5 nestes clipes) | 11,2 / 8,6 gastos sem efeito; FFmpeg gasta 1,4 / 1,0 | 8 a 11 / 6 a 8 | meia sessão |
+| 2 | CABAC (hip. 1) | `decision` 15,8 / 14,3; leitura bit a bit 18% dela, recarga de estado 8%, chamada 7%; distância ao FFmpeg na leitura 18 / 15 | 5 a 8 | 1 a 2 sessões |
+| 3 | Compensação: linhas da referência e espera de memória (hip. 2 e parte da 7) | `RefPic::row` 5,1 / 4,8; laço de linhas ~20% dos kernels; espera de memória 7,1 / 11,1 | 4 a 6 / 6 a 9 | 1 sessão |
+| 4 | Cópias e zeragens (hip. 3) | memmove+memset 7,7 / 9,7 (com saída 9,9 / 12,8); FFmpeg 0,4. Publicação de linhas 2,5 / 3,3; resíduo devolvido por valor 1,6 / 2,2; planos zerados 2,0 / 2,3 | 3 a 5 sem threads; +2,5 a 3,3 com a publicação sem cópia | 1 sessão; +1 a 2 |
+| 5 | Resíduo e escrita no quadro (hip. 6 e parte da 7) | IDCT+reconstrução 5,2 / 6,2 (FFmpeg 2,4); `decode_picture` próprio 5,9 / 6,7, ~35% dele em cópia e soma; média bi-pred 0,6 | 3 a 5 | 1 a 2 sessões |
+| 6 | Threads no pulo (hip. 8) | 4 threads rendem 2,67× e 2,52×; conversão de saída roda em série na thread chamadora (2,2 / 3,0); teto de 8 threads | clique na barra e pulo exato: a medir no player | 1 sessão |
+| 7 | Desbloqueio onde ele age: `edge_bs` por máscara e filtros em AVX2 (hip. 4 e 5) | 5,5 / 3,8 de `edge_bs` vira zero com a frente 1 nestes clipes; valor real depende do episódio de verdade (medição em curso) | a medir no clipe real | 1 a 2 sessões |
+| 8 | Quadro-chave em duas threads: leitura numa, reconstrução na outra | seta = 1 quadro-chave numa thread (85 / 114 ms); perfil só do quadro-chave em curso | até a fatia fora da leitura | 2 sessões, risco alto |
+| 9 | Regra da seta (hip. 9): sempre encaixar | 720 ms cai para ~145 ms | zera o pulo lento | 15 min |
+
+## Contratos
+
+- **Base:** instalado `d0fcd1da…cacfe` = `feat/unifica-1512` `54f5e5e2` (reinstalado idêntico às 09:46 pela sessão da release). Trabalho: worktree `/home/pedro/dev/worktrees/rpv-h264-fase2`, ramo `perf/h264-fase2` (hoje em `8edc3582`). Sem push.
+- **Papéis:** Fable planeja e confere a prova. Cada etapa vai a um subagente Opus high, que devolve as linhas da prova, não narrativa. Sonnet medium só em leitura.
+- **Régua (do pedido):** 15 pares intercalados, 300 quadros, 1 thread, `cycles:u`, resumo por `abcstat.py`. Fica se B ganhar em ≥ 12 de 15 nos dois clipes sem piorar nenhum. Qualquer ganho acima do ruído fica.
+  - A = binário do teste `perf` compilado no commit anterior à etapa, guardado em `target/h264-bench2/bins/<etapa>-A`; B = o da etapa. Kernels AVX2 novos também medem contra `RPV_H264_SIMD=0` no mesmo binário.
+  - **Mudança na régua que este OK cobre:** entra um terceiro clipe, `real-ep.mkv` (60 s de um episódio de verdade, onde o desbloqueio age). Etapa que só age em conteúdo real (frente 7) fica com ≥ 12 de 15 no clipe real sem piorar os outros dois.
+- **Trava de imagem (toda etapa):** `cargo test -p rpv-h264sw` + `RPV_PERF_VERIFY=1` a 4 threads nos três clipes (1.439 quadros cada, contra o FFmpeg). Código novo com caminho alternativo ganha teste de igualdade contra o caminho de hoje, com amostras só 0 e máximo e com amostras aleatórias. Kernel novo: sabotagem de 1 no arredondamento tem de derrubar o teste (feita uma vez, desfeita).
+- **Limites:** `unsafe` só em `crates/rpv-h264sw/src/simd.rs`, cada bloco com `// SAFETY:`. Sem dependência nova, sem `target-cpu`. Escolha em tempo de execução por `simd::avx2()`, caminho escalar de hoje como reserva. Sem `#[inline]` em função `#[target_feature]`: `macro_rules!` e `objdump` sem `call` interno. Nenhuma variável de ambiente nova no produto.
+- **Execução:** CPU sempre por `python3 scripts/cpu-proof-guard.py --heavy -- <cmd>` a partir da worktree; exit 75 = esperar e repetir. Tela só por `/home/pedro/dev/active/rpv/scripts/phase3-screen-guard.py` no `hypr-isolado`; nunca acordar monitor.
+- **Etapa que reprova:** tenta uma segunda rota; reprovou de novo, sai (commit revertido) e o número fica registrado aqui. A fila segue.
+- **Commit por etapa:** `perf(h264sw): <mudança> (cycles B/A 420 <x>, 444 <y>)`.
+
+## Etapas
+
+Custo de prova por etapa: ~25 min de máquina (build 4 + testes 5 + régua 10 + trava 2), 4 núcleos em prioridade baixa, PC utilizável.
+
+- [ ] 0. Fechar a medição em curso (perfil só do quadro-chave, episódio real, o que o clique na barra faz, fração em série) e montar a régua nova: `real-ep.mkv`, `abc.sh` com três clipes e A/B por dois binários, binário-base guardado, 5 pares A contra A para o ruído. Prova: tabela das cinco respostas + A/A com mediana entre 0,995 e 1,005. Se o episódio real mostrar o desbloqueio agindo em mais de 20% dos macroblocos, a etapa 9 sobe para depois da 1.
+- [ ] 1. Desbloqueio: sair cedo, por macrobloco, quando o QP dele e dos vizinhos (luma e croma, com os deslocamentos da fatia) deixa o filtro sem efeito. Arquivo: `deblock.rs` (`deblock_row`). Prova: régua; teste novo que compara o atalho com o caminho completo em estados sorteados em volta do limiar (índice 15 e 16); trava.
+- [ ] 2. CABAC, motor: reservatório de bits com recarga de 2 bytes e renormalização por contagem de zeros, no lugar da leitura bit a bit. Arquivo: `cabac.rs` (`Engine`). Motor de hoje fica só em teste, como oráculo. Prova: régua; igualdade motor novo contra o de hoje em fluxos sorteados, inclusive fim de dados; trava.
+- [ ] 3. CABAC, laços de resíduo: estado em variáveis locais, decisão embutida nos laços de `residual_block` e `residual_8x8`, bypass em lote no sinal e no escape, níveis escritos no destino. Prova: régua; trava.
+- [ ] 4. Compensação, acesso à referência: faixa e limites resolvidos uma vez por bloco em vez de por linha; divisões fora do caminho quente (`wait_chroma`, `sub_x/sub_y`); peso calculado uma vez por fatia. Arquivos: `mc.rs`, `inter.rs`, `lib.rs` (`Decoded::row`), `simd.rs`. Prova: régua; testes de igualdade existentes de `mc.rs`; trava. 🔍
+- [ ] 5. Compensação, espera de memória: prefetch das linhas de referência da partição seguinte. Arquivo: `simd.rs`. Prova: régua (alvo principal 4:4:4); trava. 🔍
+- [ ] 6. Cópias sem mexer em threads: resíduo preenchido no destino em vez de devolvido por valor, sem caixa por macrobloco no 4:4:4; matrizes de `reconstruct_*` no lugar; vetores temporários de `intra.rs` e `deblock.rs` fora do laço. Arquivos: `picture.rs`, `transform.rs`, `intra.rs`. Prova: régua; trava.
+- [ ] 7. Resíduo e escrita, escalar: atalho para bloco só com DC; predição escrita direto no quadro quando não há resíduo; soma e corte numa passada. Arquivos: `transform.rs`, `picture.rs`. Prova: régua; igualdade do atalho contra a transformada completa; trava.
+- [ ] 8. Resíduo e mistura em AVX2: IDCT 4x4 e 8x8 com soma e corte, média bi-pred e peso explícito. Arquivos: `simd.rs`, chamadas em `transform.rs` e `inter.rs`. Prova: régua; igualdade com 0/máximo e sorteio, todos os tamanhos e profundidades; sabotagem; `objdump`; trava nos dois caminhos. 🔍
+- [ ] 9. Desbloqueio onde age: força das bordas por máscara de bits por macrobloco, limiares uma vez por borda, transposição só quando há o que filtrar; depois filtros de luma e croma em AVX2 com uma transposição por macrobloco. Arquivos: `deblock.rs`, `simd.rs`. Duas medições separadas (escalar, depois AVX2). Prova: régua pelo clipe real; igualdade; sabotagem; trava. 🔍
+- [ ] 10. Quadros reaproveitados: planos de `Picture` e buffers de saída voltam para uma reserva em vez de alocar e zerar a cada quadro. Arquivos: `picture.rs`, `lib.rs`. Prova: régua; teste de que nenhum quadro reaproveitado vaza amostra antiga (reserva suja com valor sentinela); trava a 1, 4 e 8 threads. 🔍
+- [ ] 11. Threads no pulo: conversão de saída no worker; quadro descartado antes do alvo não gera saída; teto de threads do pulo de 8 para o melhor entre 8, 12 e 16 medido no player. Arquivos: `lib.rs` (`Job::run`, `set_threads`), `crates/rpv/src/playback_video_cpu.rs`. Prova: sequência idêntica à de 1 thread; trava a 8 e 16 threads; pulo exato no `hypr-isolado` antes e depois (~15 min de tela isolada). 🔍
+- [ ] 12. Publicação de linhas sem cópia: a faixa pronta é movida para a referência em vez de copiada. Arquivos: `lib.rs` (`band_of`, `Decoded`), `picture.rs`. Só em Rust seguro; se exigir `unsafe` fora de `simd.rs`, para e vira decisão do Pedro. Prova: régua a 1 e 4 threads; trava a 1, 4 e 8 threads, 3 passadas. 🔍
+- [ ] 13. Condicional: quadro-chave em duas threads (leitura numa, reconstrução uma linha atrás na outra). Só entra se o perfil da etapa 0 mostrar ≥ 35% do quadro-chave fora da leitura depois das etapas 2, 3, 7 e 8. Prova: `perf_seek_first_frame` nos três clipes; trava. 🔍
+- [ ] 14. Regra da seta: sempre encaixar no quadro-chave, sem limite de distância (decisão do Pedro, 15/12). Pulo exato só quando não existe quadro-chave naquela direção. Arquivo: `crates/rpv/src/playback_buffered.rs` (`snap` e o comentário dela). Prova: teste novo com os quadros-chave do clipe 4:4:4 (de 23,90 s para trás cai em 12,804 s; para a frente além do último quadro-chave segue exato); `cargo test -p rpv`; na prova real da etapa 15 nenhuma seta acima de 250 ms.
+- [ ] 15. Fechamento.
+  1. Ponta a ponta: base contra o último commit, régua nos três clipes; q/s a 1 e 4 threads; `perf_seek_first_frame`.
+  2. /code-review high no diff inteiro do ramo (unsafe e threads).
+  3. Conferir o instalado (SHA-256 e topo do `handoff.md`). Se outra sessão instalou algo novo, levar o ramo para cima da origem dela, recompilar e repetir a trava.
+  4. Prova real no `hypr-isolado`, cópia em bytes do instalado contra o binário novo, com o `rpv.conf` do Pedro: setas (4:4:4 e episódio) e clique na barra, 3 rodadas (~30 min de tela isolada).
+  5. Instalar: volta em `target/installed-before-h264-fase2/`, cópia e troca de nome, `scripts/warm-shader-cache.sh`, origem + SHA-256 + volta no `handoff.md`.
+  6. Relatório em pt-BR simples; limpeza do que for temporário; gasto total das rodadas.
+
+## Riscos
+
+- Ganho medido em clipe de QP baixo não vale para episódio comum: por isso o terceiro clipe entra na etapa 0.
+- Diferença de leiaute entre dois binários soma ruído de até ~1%: mudança pequena pode empatar e sair mesmo sendo real. Segunda rota: medir com interruptor no mesmo binário antes de descartar.
+- Etapas 10 a 13 mexem em dados compartilhados entre threads: erro raro não aparece numa passada. Trava repetida e revisão obrigatória.
+- A prova de threads além de 4 núcleos só existe no player (o guard prende a 4 núcleos).
+- Máquina carregada por outras sessões: par ruim invalida a rodada, não reprova a etapa; repetir uma vez.
+
+## Decisões
+
+- Base é a unificação instalada, não `perf/h264-avx2` (já contido nela).
+- Descartado antes, não volta sem fato novo: gêmeos `#[target_feature]` vetorizados pelo compilador, `codegen-units=1`, CABAC sem desvio. `crop` sem zerar volta só dentro da etapa 10 (fato novo: a zeragem mede 0,85 / 1,3% e a reserva tira também a alocação).
+- Regra da seta (Pedro, 15/12): **sempre encaixar**, como o mpv. Descartadas: limite de 2× o tamanho da seta; manter o pulo exato de 5 s.
+- Sem variável de ambiente nova no produto: A/B por dois binários.
+
+## Verificação final
+
+`abc.sh` nos três clipes (base contra final) · `RPV_PERF_VERIFY=1` a 1, 4 e 8 threads · `cargo test -p rpv-h264sw -p rpv` · prova real de setas e clique na barra no `hypr-isolado` · SHA-256 do instalado igual ao do binário provado.
+
+## Custo
+
+Investigação até aqui: ~US$ 20. Execução: 15 etapas, US$ 5 a 10 cada, total estimado US$ 80 a 140; 10 a 14 horas corridas com a fila do guard, em segundo plano.
+
+## Registro das etapas
+
+(preenchido a cada etapa: commit, B/A por clipe, vitórias em 15, trava)
