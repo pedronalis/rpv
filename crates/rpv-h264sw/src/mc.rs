@@ -519,8 +519,14 @@ mod tests {
             let max = (1u32 << depth) - 1;
             let data: Vec<_> = (0..w * h)
                 .map(|i| {
-                    let r = (i as u32).wrapping_mul(747796405u32).wrapping_add(2891336453);
-                    (if extremes { (r >> 7 & 1) * max } else { r & max }) as u16
+                    let r = (i as u32)
+                        .wrapping_mul(747796405u32)
+                        .wrapping_add(2891336453);
+                    (if extremes {
+                        (r >> 7 & 1) * max
+                    } else {
+                        r & max
+                    }) as u16
                 })
                 .collect();
             let pic = RefPic {
@@ -767,7 +773,11 @@ mod tests {
                     (0..(cw * ch) as u32)
                         .map(|i| {
                             let r = i.wrapping_mul(747796405).wrapping_add(seed);
-                            (if extremes { (r >> 7 & 1) * max } else { (r >> 16) & max }) as u16
+                            (if extremes {
+                                (r >> 7 & 1) * max
+                            } else {
+                                (r >> 16) & max
+                            }) as u16
                         })
                         .collect()
                 };

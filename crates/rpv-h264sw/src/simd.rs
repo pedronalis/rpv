@@ -92,7 +92,10 @@ mod chroma {
     macro_rules! at {
         ($w:expr, $rows:expr, $v:expr, $r:expr, $k:expr) => {
             if $w == 8 {
-                _mm256_set_m128i(ld8(&$rows[2 * $v + 1 + $r][$k..]), ld8(&$rows[2 * $v + $r][$k..]))
+                _mm256_set_m128i(
+                    ld8(&$rows[2 * $v + 1 + $r][$k..]),
+                    ld8(&$rows[2 * $v + $r][$k..]),
+                )
             } else {
                 let row = |i: usize| ld4(&$rows[4 * $v + i + $r][$k..]);
                 _mm256_set_m128i(
@@ -274,8 +277,16 @@ mod luma {
     #[target_feature(enable = "avx2")]
     #[inline]
     fn jpass<const W: usize>(sums: &[&[u16]], v: usize, max: __m256i) -> __m256i {
-        let (s0, s1, s2) = (at!(W, sums, v, 0, 0), at!(W, sums, v, 1, 0), at!(W, sums, v, 2, 0));
-        let (s3, s4, s5) = (at!(W, sums, v, 3, 0), at!(W, sums, v, 4, 0), at!(W, sums, v, 5, 0));
+        let (s0, s1, s2) = (
+            at!(W, sums, v, 0, 0),
+            at!(W, sums, v, 1, 0),
+            at!(W, sums, v, 2, 0),
+        );
+        let (s3, s4, s5) = (
+            at!(W, sums, v, 3, 0),
+            at!(W, sums, v, 4, 0),
+            at!(W, sums, v, 5, 0),
+        );
         // Pairs of i16 coefficients, the first in the low half.
         let c01 = _mm256_set1_epi32((-5i32 << 16) | 1);
         let c23 = _mm256_set1_epi32((20 << 16) | 20);
@@ -286,7 +297,10 @@ mod luma {
             ($unpack:ident) => {{
                 let t = _mm256_add_epi32(
                     _mm256_madd_epi16($unpack(s0, s1), c01),
-                    _mm256_add_epi32(_mm256_madd_epi16($unpack(s2, s3), c23), _mm256_madd_epi16($unpack(s4, s5), c45)),
+                    _mm256_add_epi32(
+                        _mm256_madd_epi16($unpack(s2, s3), c23),
+                        _mm256_madd_epi16($unpack(s4, s5), c45),
+                    ),
                 );
                 _mm256_srai_epi32::<10>(_mm256_add_epi32(t, round))
             }};
@@ -312,7 +326,10 @@ mod luma {
         let (x0, y0) = (x + (mv[0] >> 2), y + (mv[1] >> 2));
         let (fx, fy) = (mv[0] & 3, mv[1] & 3);
         let (left, top) = (if fx == 0 { 0 } else { 2 }, if fy == 0 { 0 } else { 2 });
-        let (tw, th) = (w + if fx == 0 { 0 } else { 5 }, h + if fy == 0 { 0 } else { 5 });
+        let (tw, th) = (
+            w + if fx == 0 { 0 } else { 5 },
+            h + if fy == 0 { 0 } else { 5 },
+        );
         let (xs, ys) = (x0 - left, y0 - top);
         // Rows of TILE_W samples from column xs: the picture's own rows when it has them,
         // otherwise the edge-replicated window.
@@ -340,7 +357,14 @@ mod luma {
     }
 
     #[target_feature(enable = "avx2")]
-    fn filter<const W: usize>(rows: &[&[u16]; TILE], h: usize, fx: i32, fy: i32, max: i32, out: &mut [u16]) {
+    fn filter<const W: usize>(
+        rows: &[&[u16]; TILE],
+        h: usize,
+        fx: i32,
+        fy: i32,
+        max: i32,
+        out: &mut [u16],
+    ) {
         let n = W * h / 16;
         let max = _mm256_set1_epi16(max as i16);
         let (qx, qy) = (2 + usize::from(fx == 3), 2 + usize::from(fy == 3));
@@ -376,13 +400,24 @@ mod luma {
                 (0, 0) => at!(W, rows, v, 0, 0),
                 (_, 0) => {
                     let b = half(hpass!(W, rows, v, 0), max);
-                    if fx2 { b } else { avg(b, at!(W, rows, v, 0, qx)) }
+                    if fx2 {
+                        b
+                    } else {
+                        avg(b, at!(W, rows, v, 0, qx))
+                    }
                 }
                 (0, _) => {
                     let b = half(vpass!(W, rows, v, 0), max);
-                    if fy == 2 { b } else { avg(b, at!(W, rows, v, qy, 0)) }
+                    if fy == 2 {
+                        b
+                    } else {
+                        avg(b, at!(W, rows, v, qy, 0))
+                    }
                 }
-                _ => avg(half(hpass!(W, rows, v, qy), max), half(vpass!(W, rows, v, qx), max)),
+                _ => avg(
+                    half(hpass!(W, rows, v, qy), max),
+                    half(vpass!(W, rows, v, qx), max),
+                ),
             };
             st16(&mut out[16 * v..], d);
         }
