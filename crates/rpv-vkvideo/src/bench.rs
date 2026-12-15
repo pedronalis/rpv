@@ -71,6 +71,7 @@ pub const PROFILES: &[BenchProfile] = &[
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SceneKind {
     PanSlow,
+    PanParallax,
     PanFast,
     StillAnim,
     Cut,
@@ -80,6 +81,7 @@ impl SceneKind {
     pub fn name(self) -> &'static str {
         match self {
             Self::PanSlow => "pan_slow",
+            Self::PanParallax => "pan_parallax",
             Self::PanFast => "pan_fast",
             Self::StillAnim => "still_anim",
             Self::Cut => "cut",
@@ -88,6 +90,7 @@ impl SceneKind {
     pub fn expected_shift(self) -> [f32; 2] {
         match self {
             Self::PanSlow => [3.5, -1.5],
+            Self::PanParallax => [6.0, -2.0],
             Self::PanFast => [25.0, -8.0],
             Self::StillAnim | Self::Cut => [0.0, 0.0],
         }
@@ -95,13 +98,14 @@ impl SceneKind {
     pub fn expected_verdict(self) -> &'static str {
         match self {
             Self::Cut => "Cut",
-            Self::PanSlow | Self::PanFast | Self::StillAnim => "Motion",
+            Self::PanSlow | Self::PanParallax | Self::PanFast | Self::StillAnim => "Motion",
         }
     }
 }
 
 pub const ALL_SCENES: &[SceneKind] = &[
     SceneKind::PanSlow,
+    SceneKind::PanParallax,
     SceneKind::PanFast,
     SceneKind::StillAnim,
     SceneKind::Cut,
@@ -214,7 +218,7 @@ pub fn generate_synthetic_frame(
 ) -> VideoFrame {
     let shift = scene.expected_shift();
     let (sx, sy) = match scene {
-        SceneKind::PanSlow | SceneKind::PanFast => {
+        SceneKind::PanSlow | SceneKind::PanParallax | SceneKind::PanFast => {
             (shift[0] * frame_idx as f32, shift[1] * frame_idx as f32)
         }
         SceneKind::StillAnim | SceneKind::Cut => (0.0, 0.0),
@@ -230,6 +234,10 @@ pub fn generate_synthetic_frame(
     let cut_invert = scene == SceneKind::Cut && (frame_idx % 2 == 1);
     let sprite_cx = (wi as f32 * 0.65) + (frame_idx as f32 * 18.0);
     let sprite_cy = hi as f32 * 0.55;
+    let char_cx = (wi as f32 * 0.45) + (frame_idx as f32 * 3.0);
+    let char_cy = hi as f32 * 0.42;
+    let fg_y0 = hi * 82 / 100;
+    let (fg_sx, fg_sy) = (9.5 * frame_idx as f32, -3.0 * frame_idx as f32);
     let hud_x0 = wi / 12;
     let hud_y0 = hi / 10;
     let hud_x1 = hud_x0 + wi / 7;
@@ -250,12 +258,30 @@ pub fn generate_synthetic_frame(
                 && (fx - sprite_cx).hypot(fy - sprite_cy) < (hi as f32 * 0.08)
             {
                 215.0
+            } else if scene == SceneKind::PanParallax
+                && (fx - char_cx).hypot(fy - char_cy) < (hi as f32 * 0.06)
+            {
+                // Non-rigid character region redrawing on 2s
+                let pose = if frame_idx % 2 == 0 {
+                    (fx - char_cx) * 0.8 + (fy - char_cy) * 0.6
+                } else {
+                    (fx - char_cx) * -0.6 + (fy - char_cy) * 0.8
+                };
+                if pose.rem_euclid(18.0) < 3.0 {
+                    95.0
+                } else {
+                    155.0
+                }
             } else {
-                // Textured background panning with camera (`a(p) = b(p + shift)`)
-                let wx = fx - sx;
-                let wy = fy - sy;
-                let base = 116.0
-                    + 34.0 * (wx * 0.031 + (wy * 0.017).sin()).sin()
+                // Textured background panning with camera (or distinct foreground parallax layer)
+                let (lsx, lsy, amp) = if scene == SceneKind::PanParallax && y >= fg_y0 {
+                    (fg_sx, fg_sy, 0.35f32)
+                } else {
+                    (sx, sy, 1.0f32)
+                };
+                let wx = fx - lsx;
+                let wy = fy - lsy;
+                let delta = 34.0 * (wx * 0.031 + (wy * 0.017).sin()).sin()
                     + 24.0 * (wy * 0.047).cos()
                     + 18.0 * (wx * 0.0073 - wy * 0.0051).cos();
                 // Crisp anime-style contour lines
@@ -265,7 +291,7 @@ pub fn generate_synthetic_frame(
                 let hval = (wx.round() as i32).wrapping_mul(73856093)
                     ^ (wy.round() as i32).wrapping_mul(19349663);
                 let grain = ((hval & 3) as f32 - 1.5) * 1.4;
-                base + line + grain
+                116.0 + amp * (delta + line + grain)
             };
             let clamped = val8.clamp(16.0, 235.0);
             let idx = y * wi + x;
@@ -287,11 +313,16 @@ pub fn generate_synthetic_frame(
             let (u, v) = if cut_invert {
                 (190.0f32, 70.0f32)
             } else {
-                let wx = fx - sx;
-                let wy = fy - sy;
+                let (lsx, lsy, amp) = if scene == SceneKind::PanParallax && y * 2 >= fg_y0 {
+                    (fg_sx, fg_sy, 0.35f32)
+                } else {
+                    (sx, sy, 1.0f32)
+                };
+                let wx = fx - lsx;
+                let wy = fy - lsy;
                 (
-                    128.0 + 36.0 * (wx * 0.019).sin(),
-                    128.0 + 36.0 * (wy * 0.023).cos(),
+                    128.0 + amp * 36.0 * (wx * 0.019).sin(),
+                    128.0 + amp * 36.0 * (wy * 0.023).cos(),
                 )
             };
             let idx = (y * cw + x) * 2;
@@ -958,13 +989,30 @@ pub fn run_benchmark(cfg: &BenchConfig) -> Result<BenchReport> {
             pan_frames_gpu.push(g);
         }
 
+        let pp_frames_gpu: Vec<_> = (0..3)
+            .map(|i| {
+                let cpu = generate_synthetic_frame(
+                    prof.src_w,
+                    prof.src_h,
+                    prof.ten_bit,
+                    SceneKind::PanParallax,
+                    i,
+                );
+                let g = motion.upload(&cpu)?;
+                let _ = motion.take_bench_timings()?;
+                Ok(g)
+            })
+            .collect::<Result<_>>()?;
+
         let rig = CanvasRig::new(&ctx, prof.canvas_w, prof.canvas_h)?;
         let is_4k_src = prof.src_w > 1920;
 
-        // 1. Quality capture across all 4 scenes
+        // 1. Quality capture across all 5 scenes
         for &scene in ALL_SCENES {
             let (a, b) = if scene == SceneKind::PanSlow {
                 (pan_frames_gpu[0].clone(), pan_frames_gpu[1].clone())
+            } else if scene == SceneKind::PanParallax {
+                (pp_frames_gpu[0].clone(), pp_frames_gpu[1].clone())
             } else {
                 let fa = generate_synthetic_frame(prof.src_w, prof.src_h, prof.ten_bit, scene, 0);
                 let fb = generate_synthetic_frame(prof.src_w, prof.src_h, prof.ten_bit, scene, 1);
@@ -973,7 +1021,11 @@ pub fn run_benchmark(cfg: &BenchConfig) -> Result<BenchReport> {
                 let _ = motion.take_bench_timings()?;
                 (ga, gb)
             };
-            let pair = motion.analyze(&a, &b)?;
+            let pair = if scene == SceneKind::PanParallax {
+                motion.analyze_with_detail(&a, &b, AnalysisDetail::CameraOnly)?
+            } else {
+                motion.analyze(&a, &b)?
+            };
             let _ = motion.take_bench_timings()?;
             let verdict = match pair.stats.verdict() {
                 PairVerdict::Motion => "Motion",
@@ -1000,12 +1052,16 @@ pub fn run_benchmark(cfg: &BenchConfig) -> Result<BenchReport> {
                 canvas_all_samples: Vec::new(),
             };
             if pair.stats.verdict() == PairVerdict::Motion {
-                if pair.stats.global[0].hypot(pair.stats.global[1]) >= 0.5 {
+                if scene != SceneKind::PanParallax
+                    && pair.stats.global[0].hypot(pair.stats.global[1]) >= 0.5
+                {
                     let warp = motion.debug_warp(&pair)?;
                     q.warp_checksum = fnv1a_bytes(&warp);
                 }
-                let fwd = motion.debug_flow(&pair, 0)?;
-                q.flow_samples = sample_flow_vectors(&fwd);
+                if scene != SceneKind::PanParallax {
+                    let fwd = motion.debug_flow(&pair, 0)?;
+                    q.flow_samples = sample_flow_vectors(&fwd);
+                }
 
                 if scene == SceneKind::PanSlow {
                     if !is_4k_src {
@@ -1045,6 +1101,15 @@ pub fn run_benchmark(cfg: &BenchConfig) -> Result<BenchReport> {
                     let _ = motion.take_bench_timings()?;
                     if let Some(bytes) = all_bytes {
                         (q.canvas_all_checksum, q.canvas_all_samples) =
+                            sample_canvas_fp16(&bytes, prof.canvas_w, prof.canvas_h);
+                    }
+                } else if scene == SceneKind::PanParallax {
+                    let hold = motion.debug_hold(&pair)?;
+                    assert_eq!(hold[2], 0, "PanParallax tripped global hold: {hold:?}");
+                    let (_, cam_bytes) = rig.run_canvas(&mut motion, &pair, &a, &b, false, true)?;
+                    let _ = motion.take_bench_timings()?;
+                    if let Some(bytes) = cam_bytes {
+                        (q.canvas_cam_checksum, q.canvas_cam_samples) =
                             sample_canvas_fp16(&bytes, prof.canvas_w, prof.canvas_h);
                     }
                 }
@@ -1117,6 +1182,23 @@ pub fn run_benchmark(cfg: &BenchConfig) -> Result<BenchReport> {
             let tcam = motion.take_bench_timings()?;
             drop(pair_cam);
 
+            let pair_pp = motion.analyze_with_detail(
+                &pp_frames_gpu[i0],
+                &pp_frames_gpu[i1],
+                AnalysisDetail::CameraOnly,
+            )?;
+            let _ = motion.take_bench_timings()?;
+            let (pp_cam_wall, _) = rig.run_canvas(
+                &mut motion,
+                &pair_pp,
+                &pp_frames_gpu[i0],
+                &pp_frames_gpu[i1],
+                false,
+                false,
+            )?;
+            let tc_pp = motion.take_bench_timings()?;
+            drop(pair_pp);
+
             let tall0 = Instant::now();
             let pair_all = motion.analyze_with_detail(a, b, AnalysisDetail::AllMode)?;
             let all_analysis_wall = tall0.elapsed().as_secs_f64() * 1000.0;
@@ -1185,6 +1267,12 @@ pub fn run_benchmark(cfg: &BenchConfig) -> Result<BenchReport> {
                     "synth_canvas_camera",
                     tc_cam.synth_canvas_ms,
                     cam_wall,
+                );
+                push_pass(
+                    &mut samples,
+                    "synth_canvas_cam_parallax",
+                    tc_pp.synth_canvas_ms,
+                    pp_cam_wall,
                 );
                 push_pass(
                     &mut samples,
