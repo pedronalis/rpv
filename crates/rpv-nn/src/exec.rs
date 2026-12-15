@@ -91,7 +91,7 @@ fn is_conv(pipeline: usize) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum PipelineId {
     Base(usize),
-    Variant(Key, u32, bool, bool),
+    Variant(Key, u32, bool, u8),
     Fused2(u32, u32, bool, bool),
 }
 
@@ -244,8 +244,8 @@ impl PipelineBank {
         let need_sg32 = self.owner.coop_matrix_needs_subgroup_size_control();
         let (words, req_sg32, dispatch_base): (Vec<u32>, bool, bool) = match id {
             PipelineId::Base(idx) => (crate::decode_spv(SHADERS[idx])?, false, idx == CONV),
-            PipelineId::Variant(k, k_tile, prelu_neg1, small_grid) if k_tile > 0 => (
-                coop_spv::emit_conv(k, k_tile, prelu_neg1, small_grid),
+            PipelineId::Variant(k, k_tile, prelu_neg1, grid_hint) if k_tile > 0 => (
+                coop_spv::emit_conv(k, k_tile, prelu_neg1, grid_hint),
                 need_sg32,
                 true,
             ),
@@ -791,7 +791,7 @@ fn build_steps(
     in_scales: &[f32],
     forms: &Forms,
     coop_k_tile: &[u32],
-    small_grid: &[bool],
+    small_grid: &[u8],
     prelu_neg1: &[bool],
     used: &[PipelineId],
     weights: usize,
@@ -1284,10 +1284,10 @@ impl Plan {
             .zip(&forms.fin)
             .map(|(v, f)| *v && !f)
             .collect();
-        let small_grid: Vec<bool> = (0..model.nodes.len())
+        let small_grid: Vec<u8> = (0..model.nodes.len())
             .map(|i| {
-                let [_, oh, ow] = layout.shapes[i + 1];
-                u64::from(oh) * u64::from(ow) <= 2150
+                let area = u64::from(layout.shapes[i + 1][1]) * u64::from(layout.shapes[i + 1][2]);
+                if area <= 8500 { 1 } else { 3 }
             })
             .collect();
         let coop_conv: Vec<u32> = (0..model.nodes.len())

@@ -160,11 +160,23 @@ fn fits_smem(tile_w: u32, tile_h: u32, key: Key, k_tile: u32) -> bool {
     (wg_a_words + WG_C_WORDS) * 4 <= 32768
 }
 
-/// Workgroup tile shape `(tile_w, tile_h, tile_n)` for `key`, `k_tile` (`32` or `16`), and `small_grid`.
-pub fn tile_shape(key: Key, k_tile: u32, small_grid: bool) -> (u32, u32, u32) {
+/// Workgroup tile shape `(tile_w, tile_h, tile_n)` for `key`, `k_tile` (`32` or `16`), and grid hint (`0`=default, `1`=compact `16x4x16`, `2`=mid `16x4x32`, `3`=tall `tile_h=8`).
+pub fn tile_shape(key: Key, k_tile: u32, grid_hint: u8) -> (u32, u32, u32) {
     assert!(k_tile == 32 || k_tile == 16);
-    if small_grid {
+    if grid_hint == 1 {
         return (16, 4, 16);
+    }
+    if grid_hint == 2 {
+        return if key.cout <= 16 { (16, 4, 16) } else { (16, 4, 32) };
+    }
+    if grid_hint == 3 && key.stride == 1 && !key.cout.is_multiple_of(64) && key.cout <= 32 {
+        let tn = if key.cout > 16 { 32 } else { 16 };
+        if fits_smem(32, 8, key, k_tile) {
+            return (32, 8, tn);
+        }
+        if fits_smem(16, 8, key, k_tile) {
+            return (16, 8, tn);
+        }
     }
     let candidates: &[(u32, u32, u32)] = if key.stride == 1 {
         if key.cout >= 64 {
@@ -202,9 +214,9 @@ pub fn dispatch_groups(
     k_tile: u32,
     ow: u32,
     oh: u32,
-    small_grid: bool,
+    grid_hint: u8,
 ) -> [u32; 3] {
-    let (tile_w, tile_h, tile_n) = tile_shape(key, k_tile, small_grid);
+    let (tile_w, tile_h, tile_n) = tile_shape(key, k_tile, grid_hint);
     [
         ow.div_ceil(tile_w),
         oh.div_ceil(tile_h),
@@ -501,10 +513,10 @@ impl SpvBuilder {
 /// `VK_KHR_cooperative_matrix` `16x16x{k_tile}` (`32` or `16`) subgroup MMA instructions.
 /// When `prelu_neg1` is true, PReLU's negative scale `c0` is known to be `-1.0` everywhere,
 /// replacing the `c0` weight load + multiply with exact IEEE-754 `OpFNegate`.
-pub fn emit_conv(key: Key, k_tile: u32, prelu_neg1: bool, small_grid: bool) -> Vec<u32> {
+pub fn emit_conv(key: Key, k_tile: u32, prelu_neg1: bool, grid_hint: u8) -> Vec<u32> {
     assert!(eligible(key), "{key:?} is not eligible for coop_spv");
     assert!(k_tile == 32 || k_tile == 16, "unsupported k_tile={k_tile}");
-    let (tile_w, tile_h, tile_n) = tile_shape(key, k_tile, small_grid);
+    let (tile_w, tile_h, tile_n) = tile_shape(key, k_tile, grid_hint);
     let rows_per_sg = tile_h / 4;
     let m_tiles = tile_w / 16;
     let n_tiles = tile_n / 16;
@@ -2867,7 +2879,7 @@ mod tests {
                         &[false]
                     };
                     for &neg1 in prelu_modes {
-                        let spv = emit_conv(key, k_tile, neg1, false);
+                        let spv = emit_conv(key, k_tile, neg1, 0);
                         validate_spirv(&spv, &format!("{} k{k_tile} neg1={neg1}", key.name()));
                     }
                 }
@@ -2896,8 +2908,33 @@ mod tests {
                 px: 1,
                 tile: false,
             };
-            let spv = emit_conv(key, 32, false, true);
+            let spv = emit_conv(key, 32, false, 1);
             validate_spirv(&spv, &format!("{} small k32", key.name()));
+        }
+        // Validate tall tile_h=8 emission for both k_tiles.
+        for (cin, cout, k, epi) in [
+            (16, 16, 3, Epi::Lrelu),
+            (24, 24, 3, Epi::Prelu),
+            (32, 32, 3, Epi::Prelu),
+            (32, 32, 3, Epi::ResL),
+        ] {
+            let key = Key {
+                cin,
+                cout,
+                k,
+                fin: false,
+                epi,
+                fout: false,
+                pout: true,
+                stride: 1,
+                split: 0,
+                px: 1,
+                tile: false,
+            };
+            for kt in [32u32, 16] {
+                let spv = emit_conv(key, kt, epi == Epi::Prelu, 3);
+                validate_spirv(&spv, &format!("{} tall k{kt}", key.name()));
+            }
         }
     }
 
@@ -2917,9 +2954,9 @@ mod tests {
             tile: false,
         };
         assert!(eligible(k));
-        assert_eq!(tile_shape(k, 32, false), (32, 4, 32));
-        assert_eq!(dispatch_groups(k, 32, 1920, 1080, false), [60, 270, 1]);
-        assert_eq!(tile_shape(k, 32, true), (16, 4, 16));
+        assert_eq!(tile_shape(k, 32, 0), (32, 4, 32));
+        assert_eq!(dispatch_groups(k, 32, 1920, 1080, 0), [60, 270, 1]);
+        assert_eq!(tile_shape(k, 32, 1), (16, 4, 16));
         assert_eq!(
             tile_shape(
                 Key {
@@ -2927,7 +2964,7 @@ mod tests {
                     ..k
                 },
                 32,
-                false
+                0
             ),
             (32, 4, 32)
         );
@@ -2938,7 +2975,7 @@ mod tests {
         k.fout = true;
         k.pout = false;
         assert!(eligible(k));
-        assert_eq!(tile_shape(k, 32, false), (32, 4, 16));
+        assert_eq!(tile_shape(k, 32, 0), (32, 4, 16));
 
         k.cin = 3;
         k.fin = true;
@@ -2950,8 +2987,8 @@ mod tests {
         k.cout = 16;
         k.stride = 2;
         assert!(eligible(k));
-        assert_eq!(tile_shape(k, 32, false), (16, 4, 16));
-        assert_eq!(dispatch_groups(k, 32, 1280, 720, false), [80, 180, 1]);
+        assert_eq!(tile_shape(k, 32, 0), (16, 4, 16));
+        assert_eq!(dispatch_groups(k, 32, 1280, 720, 0), [80, 180, 1]);
     }
 
     #[test]
