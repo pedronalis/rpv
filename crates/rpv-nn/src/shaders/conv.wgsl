@@ -25,6 +25,7 @@ fn load(pix: u32, ch: u32) -> f32 {
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if (id.x >= p.out_w || id.y >= p.out_h) { return; }
+    // Specialization entry.
     let oq = id.z;
     let first = oq * 4u;
     let o = vec4<u32>(first, first + 1u, first + 2u, first + 3u);
