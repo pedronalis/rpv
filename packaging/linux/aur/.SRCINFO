@@ -1,6 +1,6 @@
 pkgbase = rpv-bin
 	pkgdesc = Local anime video player in Rust and Vulkan — no FFmpeg, 2x neural restoration, grain preservation & frame interpolation
-	pkgver = 0.2.0
+	pkgver = 0.2.1
 	pkgrel = 1
 	epoch = 1
 	url = https://github.com/pedronalis/rpv
@@ -14,9 +14,9 @@ pkgbase = rpv-bin
 	depends = libxkbcommon-x11
 	provides = rpv
 	conflicts = rpv
-	noextract = rpv-0.2.0-x86_64.AppImage
+	noextract = rpv-0.2.1-x86_64.AppImage
 	options = !strip
-	source = rpv-0.2.0-x86_64.AppImage::https://github.com/pedronalis/rpv/releases/download/v0.2.0/rpv-x86_64.AppImage
+	source = rpv-0.2.1-x86_64.AppImage::https://github.com/pedronalis/rpv/releases/download/v0.2.1/rpv-x86_64.AppImage
 	sha256sums = 8b07ce0e141e5575b5dedebfbf366a2785c0e78aa905acd12d0229e408a51e46
 
 pkgname = rpv-bin
