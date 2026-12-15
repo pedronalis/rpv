@@ -2299,15 +2299,21 @@ fn camflow_passes_compile_and_validate() {
         .validate(&module)
         .unwrap_or_else(|e| panic!("{name}: {e:?}"));
         if let Some(rest) = name.strip_prefix("input") {
+            let p32 = rest.ends_with("_p32");
             let idx: usize = rest
                 .trim_end_matches("_fp32")
+                .trim_end_matches("_p32")
                 .parse()
                 .unwrap_or_else(|_| panic!("bad input pass {name}"));
-            assert_eq!(
-                source.matches("dst[o + ").count(),
-                kinds(idx).len() / 4,
-                "{name}"
-            );
+            if p32 {
+                assert_eq!(source.matches("dst[o").count(), 2, "{name}");
+            } else {
+                assert_eq!(
+                    source.matches("dst[o + ").count(),
+                    kinds(idx).len() / 4,
+                    "{name}"
+                );
+            }
         }
         if name != "pack_img" {
             assert!(!source.contains("smoothstep"), "{name}");

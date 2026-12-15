@@ -21,7 +21,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-static PASSES: [&[u8]; 16] = [
+static PASSES: [&[u8]; 20] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-camflow-colour.spv.z")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-camflow-input0.spv.z")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-camflow-input1.spv.z")),
@@ -38,6 +38,10 @@ static PASSES: [&[u8]; 16] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-camflow-pack_feat.spv.z")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-camflow-colour_yuv_head0.spv.z")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-camflow-head_cnn3_img.spv.z")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-camflow-input0_p32.spv.z")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-camflow-input1_p32.spv.z")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-camflow-input2_p32.spv.z")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-camflow-input3_p32.spv.z")),
 ];
 
 static EMBEDDED_MANIFEST_Z: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/camflow-v1.json.z"));
@@ -556,10 +560,12 @@ impl CamFlow {
         for (i, (&s, model)) in SCALES.iter().zip(&block_models).enumerate() {
             let (gw, gh) = (pw / s, ph / s);
             let expected_cout = if i == 3 { 96 } else { 208 };
-            let prep = Plan::prepare(&*owner, model, [gw, gh], precision, budget, false)?;
+            let prep = Plan::prepare_pad32(&*owner, model, [gw, gh], precision, budget, false)?;
             let cin = camflow_wgsl::kinds(i).len() as u32;
             let expected_in_bytes = if fp32 {
                 u64::from(gw) * u64::from(gh) * u64::from(cin.div_ceil(4)) * 16
+            } else if prep.pad_input_32 {
+                u64::from(gw) * u64::from(gh) * 32
             } else {
                 u64::from(gw) * u64::from(gh) * u64::from(cin)
             };
@@ -911,6 +917,12 @@ impl CamFlow {
             0,
         )?;
 
+        let block_pad32: [bool; 4] = [
+            block_preps[0].pad_input_32,
+            block_preps[1].pad_input_32,
+            block_preps[2].pad_input_32,
+            block_preps[3].pad_input_32,
+        ];
         let mut blocks_vec = Vec::with_capacity(4);
         for (i, prep) in block_preps.into_iter().enumerate() {
             let out_pair = owned_block_outs.bufs.remove(0);
@@ -1137,9 +1149,15 @@ impl CamFlow {
                 (10, st_ty),
             ];
             (in_stage.set_layout, in_stage.layout) = make_layouts(&in_spec)?;
-            let in_off = if fp32 { 5 } else { 1 };
             for i in 0..4 {
-                p_inputs[i] = compile(PASSES[in_off + i], in_stage.layout)?;
+                let pass_idx = if fp32 {
+                    5 + i
+                } else if block_pad32[i] {
+                    16 + i
+                } else {
+                    1 + i
+                };
+                p_inputs[i] = compile(PASSES[pass_idx], in_stage.layout)?;
             }
             in_stage.pool = unsafe {
                 d.create_descriptor_pool(

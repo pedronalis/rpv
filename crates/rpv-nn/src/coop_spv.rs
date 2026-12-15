@@ -513,7 +513,13 @@ impl SpvBuilder {
 /// `VK_KHR_cooperative_matrix` `16x16x{k_tile}` (`32` or `16`) subgroup MMA instructions.
 /// When `prelu_neg1` is true, PReLU's negative scale `c0` is known to be `-1.0` everywhere,
 /// replacing the `c0` weight load + multiply with exact IEEE-754 `OpFNegate`.
-pub fn emit_conv(key: Key, k_tile: u32, prelu_neg1: bool, grid_hint: u8) -> Vec<u32> {
+pub fn emit_conv(
+    key: Key,
+    k_tile: u32,
+    prelu_neg1: bool,
+    grid_hint: u8,
+    pad_src_32: bool,
+) -> Vec<u32> {
     assert!(eligible(key), "{key:?} is not eligible for coop_spv");
     assert!(k_tile == 32 || k_tile == 16, "unsupported k_tile={k_tile}");
     let (tile_w, tile_h, tile_n) = tile_shape(key, k_tile, grid_hint);
@@ -523,6 +529,11 @@ pub fn emit_conv(key: Key, k_tile: u32, prelu_neg1: bool, grid_hint: u8) -> Vec<
     let words_per_col = k_tile / 4; // 8 (k_tile=32) or 4 (k_tile=16)
     let b_tile_words = 16 * words_per_col; // 128 or 64
     let cq = key.cin.div_ceil(4);
+    let src_cq = if pad_src_32 && k_tile == 32 && cq < 8 {
+        8
+    } else {
+        cq
+    };
     let oq = key.cout.div_ceil(4);
     let k_chunks = key.cin.div_ceil(k_tile);
     let n_tiles_total = key.cout.div_ceil(16);
@@ -538,17 +549,17 @@ pub fn emit_conv(key: Key, k_tile: u32, prelu_neg1: bool, grid_hint: u8) -> Vec<
     let wg_a_words = in_h * in_w * words_per_col;
 
     // Vectorized source load width (LDG.E.128 when cq % 4 == 0, LDG.E.64 when cq % 2 == 0).
-    let load_vec: u32 = if cq.is_multiple_of(4) && words_per_col.is_multiple_of(4) {
+    let load_vec: u32 = if src_cq.is_multiple_of(4) && words_per_col.is_multiple_of(4) {
         4
-    } else if cq.is_multiple_of(2) && words_per_col.is_multiple_of(2) {
+    } else if src_cq.is_multiple_of(2) && words_per_col.is_multiple_of(2) {
         2
     } else {
         1
     };
     let vecs_per_pix = if pack2 { 1 } else { words_per_col / load_vec };
-    let src_vecs_per_pix = cq / load_vec;
+    let src_vecs_per_pix = src_cq / load_vec;
     let total_load_vecs = in_h * in_w * vecs_per_pix;
-    let needs_q_check = !pack2 && cq < k_chunks * words_per_col;
+    let needs_q_check = !pack2 && src_cq < k_chunks * words_per_col;
 
     let uses_sa = matches!(key.epi, Epi::Attn | Epi::ResF | Epi::Shuffle2xAdd);
     let uses_sb = key.epi == Epi::Attn;
@@ -2879,7 +2890,7 @@ mod tests {
                         &[false]
                     };
                     for &neg1 in prelu_modes {
-                        let spv = emit_conv(key, k_tile, neg1, 0);
+                        let spv = emit_conv(key, k_tile, neg1, 0, false);
                         validate_spirv(&spv, &format!("{} k{k_tile} neg1={neg1}", key.name()));
                     }
                 }
@@ -2908,8 +2919,26 @@ mod tests {
                 px: 1,
                 tile: false,
             };
-            let spv = emit_conv(key, 32, false, 1);
+            let spv = emit_conv(key, 32, false, 1, false);
             validate_spirv(&spv, &format!("{} small k32", key.name()));
+        }
+        // Validate 32-byte padded input emission for CamFlow block conv0.0.
+        for (cin, cout) in [(20, 48), (28, 32)] {
+            let key = Key {
+                cin,
+                cout,
+                k: 3,
+                fin: false,
+                epi: Epi::Lrelu,
+                fout: false,
+                pout: true,
+                stride: 2,
+                split: 0,
+                px: 1,
+                tile: false,
+            };
+            let spv = emit_conv(key, 32, false, 1, true);
+            validate_spirv(&spv, &format!("{} pad32 k32", key.name()));
         }
         // Validate tall tile_h=8 emission for both k_tiles.
         for (cin, cout, k, epi) in [
@@ -2932,7 +2961,7 @@ mod tests {
                 tile: false,
             };
             for kt in [32u32, 16] {
-                let spv = emit_conv(key, kt, epi == Epi::Prelu, 3);
+                let spv = emit_conv(key, kt, epi == Epi::Prelu, 3, false);
                 validate_spirv(&spv, &format!("{} tall k{kt}", key.name()));
             }
         }

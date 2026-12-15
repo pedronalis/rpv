@@ -481,10 +481,13 @@ textureStore(feat_out, vec2<i32>(id.xy), feat_in[idx]);
 
 /// Block `i` input pass (`0..=3`), reading `rgba16f` optimal-tiled textures via hardware bilinear sampler (`i > 0`)
 /// or `textureLoad` (`i == 0`), evaluating `upm` & `flow` once at cell center `(cx, cy)`.
+/// When `pad32` is true (`!fp32`), packs `8 u32` (`2 vec4<u32>`) per pixel with zero-padded tail words for `LDG.E.128`.
 #[allow(clippy::needless_range_loop)]
-pub fn input_wgsl(i: usize, fp32: bool) -> String {
+pub fn input_wgsl(i: usize, fp32: bool, pad32: bool) -> String {
+    assert!(!(fp32 && pad32));
     let s = SCALES[i];
-    let dst_ty = if fp32 { "vec4<f32>" } else { "u32" };
+    let dst_ty = if pad32 || fp32 { "vec4<u32>" } else { "u32" };
+    let dst_ty = if fp32 { "vec4<f32>" } else { dst_ty };
     let mut out = String::from(HEADER) + &input_bindings(i, dst_ty);
     if i == 0 {
         out += "fn pf_at(x: u32, y: u32) -> vec4<f32> { return prev_flows[y * (p.pw / 16u) + x] / 16.0; }\n";
@@ -672,12 +675,27 @@ if (p.has_prev != 0u) {
         })
         .collect();
     let quads = k_list.len().div_ceil(4);
-    out += &format!("let o = (id.y * gw + id.x) * {quads}u;\n");
-    for q in 0..quads {
+    if pad32 {
+        out += "let o = (id.y * gw + id.x) * 2u;\n";
+        let mut ws: [String; 8] = std::array::from_fn(|_| String::from("0u"));
+        for q in 0..quads {
+            ws[q] = format!(
+                "pk(vec4<f32>({}), {q}u)",
+                values[4 * q..4 * q + 4].join(", ")
+            );
+        }
         out += &format!(
-            "dst[o + {q}u] = pk(vec4<f32>({}), {q}u);\n",
-            values[4 * q..4 * q + 4].join(", ")
+            "dst[o] = vec4<u32>({}, {}, {}, {});\ndst[o + 1u] = vec4<u32>({}, {}, {}, {});\n",
+            ws[0], ws[1], ws[2], ws[3], ws[4], ws[5], ws[6], ws[7]
         );
+    } else {
+        out += &format!("let o = (id.y * gw + id.x) * {quads}u;\n");
+        for q in 0..quads {
+            out += &format!(
+                "dst[o + {q}u] = pk(vec4<f32>({}), {q}u);\n",
+                values[4 * q..4 * q + 4].join(", ")
+            );
+        }
     }
     out + "}\n"
 }
@@ -1073,11 +1091,11 @@ fn main(
     s
 }
 
-/// The sixteen CamFlow passes: colour, input0..3 (int8), input0..3_fp32, pack_half, prev_flow_down, pack_img, colour_yuv, pack_feat, colour_yuv_head0, head_cnn3_img.
-pub fn passes() -> [(String, String); 16] {
+/// The twenty CamFlow passes: colour, input0..3 (int8), input0..3_fp32, pack_half, prev_flow_down, pack_img, colour_yuv, pack_feat, colour_yuv_head0, head_cnn3_img, input0..3_p32.
+pub fn passes() -> [(String, String); 20] {
     let mut v = vec![("colour".to_owned(), colour_wgsl())];
-    v.extend((0..4).map(|i| (format!("input{i}"), input_wgsl(i, false))));
-    v.extend((0..4).map(|i| (format!("input{i}_fp32"), input_wgsl(i, true))));
+    v.extend((0..4).map(|i| (format!("input{i}"), input_wgsl(i, false, false))));
+    v.extend((0..4).map(|i| (format!("input{i}_fp32"), input_wgsl(i, true, false))));
     v.push(("pack_half".into(), pack_half_wgsl()));
     v.push(("prev_flow_down".into(), prev_flow_down_wgsl()));
     v.push(("pack_img".into(), pack_img_wgsl()));
@@ -1085,5 +1103,6 @@ pub fn passes() -> [(String, String); 16] {
     v.push(("pack_feat".into(), pack_feat_wgsl()));
     v.push(("colour_yuv_head0".into(), colour_yuv_head0_wgsl()));
     v.push(("head_cnn3_img".into(), head_cnn3_img_wgsl()));
+    v.extend((0..4).map(|i| (format!("input{i}_p32"), input_wgsl(i, false, true))));
     v.try_into().unwrap()
 }
