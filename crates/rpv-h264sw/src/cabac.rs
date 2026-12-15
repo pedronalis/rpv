@@ -71,6 +71,7 @@ fn load16(rbsp: &[u8], pos: usize) -> u32 {
 /// zero count of `range`; once the marker reaches bit 16 the reservoir
 /// loads 16 more bits under it. Comparing `low` with `range << 17` is
 /// the same as comparing `codIOffset` with `codIRange`.
+#[derive(Clone, Copy)]
 pub struct Engine<'a> {
     rbsp: &'a [u8],
     /// The byte the next refill loads.
@@ -176,6 +177,35 @@ impl<'a> Engine<'a> {
         } else {
             false
         }
+    }
+
+    /// Decodes `n` bypass bins (n <= 24) as one MSB-first value: up to
+    /// six bins per step take their input bits together and resolve
+    /// them by long division against the scaled range.
+    #[inline(always)]
+    fn bypass_bits(&mut self, mut n: u32) -> u32 {
+        let mut value = 0u32;
+        while n > 0 {
+            // Pending input bits above the marker; at least one.
+            let pending = CABAC_BITS.saturating_sub(self.low.trailing_zeros()).max(1);
+            let chunk = n.min(pending).min(6);
+            self.low <<= chunk;
+            let mut i = chunk;
+            while i > 0 {
+                i -= 1;
+                let scaled = self.range << (OFFSET_SHIFT + i);
+                value <<= 1;
+                if self.low >= scaled {
+                    self.low -= scaled;
+                    value |= 1;
+                }
+            }
+            if self.low & RESERVOIR_MASK == 0 {
+                self.refill();
+            }
+            n -= chunk;
+        }
+        value
     }
 
     /// Decodes a terminate bin (clause 9.3.3.2.4): `true` is the value 1
@@ -940,6 +970,15 @@ impl Entropy for Cabac<'_> {
         cur_intra: bool,
     ) -> Result<Levels64> {
         let index = BlockCat::Luma8x8.index(plane);
+        let mut out = Levels64 {
+            coeff: [0; 64],
+            total: 0,
+            seg_totals: [0; 4],
+        };
+        // The engine lives in a local for the whole block so its state
+        // stays in registers across the bins.
+        let mut e = self.engine;
+        let states = &mut *self.states;
         // Clause 7.3.5.3.3: for 64 coefficients and ChromaArrayType != 3,
         // coded_block_flag is absent and inferred to be 1. Reading it
         // would consume the first significance bin and desynchronise CABAC.
@@ -947,77 +986,26 @@ impl Entropy for Cabac<'_> {
         if coded_flag {
             let coded = |nb: Option<u8>| nb.map_or(usize::from(cur_intra), |v| usize::from(v > 0));
             let ctx = BlockCat::CBF[index] + coded(block_nb.left) + 2 * coded(block_nb.above);
-            if !self.bin(ctx) {
-                return Ok(Levels64 {
-                    coeff: [0; 64],
-                    total: 0,
-                    seg_totals: [0; 4],
-                });
+            if !e.decision(&mut states[ctx]) {
+                self.engine = e;
+                return Ok(out);
             }
         }
         // Significance map over the 64 scan positions with the 8x8
-        // context increments (clause 9.3.3.3.2, the 8x8 variant).
+        // context increments (clause 9.3.3.3.2, the 8x8 variant), then
+        // the levels with the luma 8x8 abs context base.
         let (sig, last) = (BlockCat::SIG[index], BlockCat::LAST[index]);
-        let mut positions = [0usize; 64];
-        let mut count = 0usize;
-        let mut completed = true;
-        for pos in 0..63 {
-            if self.bin(sig + SIG8[pos]) {
-                positions[count] = pos;
-                count += 1;
-                if self.bin(last + LAST8[pos]) {
-                    completed = false;
-                    break;
-                }
-            }
-        }
-        if completed {
-            positions[count] = 63;
-            count += 1;
-        }
-        // Levels with the luma 8x8 abs context base 426.
-        let abs = BlockCat::ABS[index];
-        let mut out = Levels64 {
-            coeff: [0; 64],
-            total: 0,
-            seg_totals: [0; 4],
-        };
-        let mut node = 0usize;
-        for &pos in positions[..count].iter().rev() {
-            let level = if !self.bin(abs + ABS_LEVEL1[node]) {
-                node = ABS_NEXT1[node];
-                1i32
-            } else {
-                let ctx = abs + ABS_LEVELGT1[node];
-                node = ABS_NEXTGT1[node];
-                let mut value = 2i32;
-                while value < 15 && self.bin(ctx) {
-                    value += 1;
-                }
-                if value >= 15 {
-                    let mut k = 0i32;
-                    while self.engine.bypass() {
-                        k += 1;
-                        if k > 23 {
-                            return Err(invalid("coeff_abs_level_minus1 overflow"));
-                        }
-                    }
-                    value = 1;
-                    while k > 0 {
-                        k -= 1;
-                        value = value * 2 + i32::from(self.engine.bypass());
-                    }
-                    value += 14;
-                }
-                value
-            };
-            let level = if self.engine.bypass() { -level } else { level };
-            if !(-131072..=131071).contains(&level) {
-                return Err(invalid("coefficient level out of spec range"));
-            }
-            out.coeff[pos] = level;
-        }
-        out.total = count as u8;
+        let count = decode_levels::<64>(
+            &mut e,
+            states,
+            |pos| sig + SIG8[pos],
+            |pos| last + LAST8[pos],
+            BlockCat::ABS[index],
+            9,
+            &mut out.coeff,
+        );
+        self.engine = e;
+        out.total = count? as u8;
         out.seg_totals = [out.total; 4];
         Ok(out)
     }
@@ -1038,91 +1026,134 @@ impl Entropy for Cabac<'_> {
             ResKind::ChromaAc => BlockCat::ChromaAc,
         };
         let index = cat.index(plane);
+        let mut e = self.engine;
+        let states = &mut *self.states;
         // coded_block_flag: ctxIdxInc from the neighbours' coded blocks;
         // an unavailable neighbour contributes 1 for an intra macroblock
         // and 0 for an inter macroblock.
         let coded = |nb: Option<u8>| nb.map_or(usize::from(cur_intra), |v| usize::from(v > 0));
-        if !self.bin(BlockCat::CBF[index] + coded(nb.left) + 2 * coded(nb.above)) {
-            return Ok(Levels::zero());
+        let mut out = Levels::zero();
+        if !e.decision(&mut states[BlockCat::CBF[index] + coded(nb.left) + 2 * coded(nb.above)]) {
+            self.engine = e;
+            return Ok(out);
         }
         // Significance map over the scan positions: the significant and
         // last-significant bins run to max_coeff - 2; when they run out,
         // the last position of the block is implicitly significant.
-        let max = cat.max_coeff();
-        let (sig, last) = (BlockCat::SIG[index], BlockCat::LAST[index]);
-        let mut positions = [0usize; 16];
-        let mut count = 0usize;
-        let mut completed = true;
-        for pos in 0..max - 1 {
-            let offset = if index == 3 {
-                (pos / (max / 4)).min(2)
-            } else {
-                pos
-            };
-            if self.bin(sig + offset) {
-                positions[count] = pos;
-                count += 1;
-                if self.bin(last + offset) {
-                    completed = false;
-                    break;
-                }
-            }
-        }
-        if completed {
-            positions[count] = max - 1;
-            count += 1;
-        }
-        // Levels from the last significant position down, with the
-        // coeff_abs_level_minus1 context node tracking the levels
-        // decoded so far (Table 9-43).
-        let abs = BlockCat::ABS[index];
-        let mut out = Levels::zero();
-        let mut node = 0usize;
-        for &pos in positions[..count].iter().rev() {
-            let level = if !self.bin(abs + ABS_LEVEL1[node]) {
-                node = ABS_NEXT1[node];
-                1i32
-            } else {
-                let ctx = abs
-                    + if index == 3 {
-                        ABS_LEVELGT1[node].min(8)
-                    } else {
-                        ABS_LEVELGT1[node]
-                    };
-                node = ABS_NEXTGT1[node];
-                let mut value = 2i32;
-                while value < 15 && self.bin(ctx) {
-                    value += 1;
-                }
-                if value >= 15 {
-                    // UEG0 escape: a unary bypass prefix, then the
-                    // exponent's bits.
-                    let mut k = 0i32;
-                    while self.engine.bypass() {
-                        k += 1;
-                        if k > 23 {
-                            return Err(invalid("coeff_abs_level_minus1 overflow"));
-                        }
-                    }
-                    value = 1;
-                    while k > 0 {
-                        k -= 1;
-                        value = value * 2 + i32::from(self.engine.bypass());
-                    }
-                    value += 14;
-                }
-                value
-            };
-            // The sign bin: 1 is negative.
-            let level = if self.engine.bypass() { -level } else { level };
-            if !(-131072..=131071).contains(&level) {
-                return Err(invalid("coefficient level out of spec range"));
-            }
-            out.coeff[pos] = level;
-        }
-        out.total = count as u8;
+        // Chroma DC (ctxBlockCat 3) shares its significance contexts
+        // per quarter of the block and caps the level contexts at +8.
+        let (sig, last, abs) = (
+            BlockCat::SIG[index],
+            BlockCat::LAST[index],
+            BlockCat::ABS[index],
+        );
+        let coeff = &mut out.coeff[..cat.max_coeff()];
+        let count = match cat {
+            BlockCat::ChromaDc => decode_levels::<4>(
+                &mut e,
+                states,
+                |pos| sig + pos.min(2),
+                |pos| last + pos.min(2),
+                abs,
+                8,
+                coeff,
+            ),
+            BlockCat::ChromaDc422 => decode_levels::<8>(
+                &mut e,
+                states,
+                |pos| sig + (pos / 2).min(2),
+                |pos| last + (pos / 2).min(2),
+                abs,
+                8,
+                coeff,
+            ),
+            _ => decode_levels::<16>(
+                &mut e,
+                states,
+                |pos| sig + pos,
+                |pos| last + pos,
+                abs,
+                9,
+                coeff,
+            ),
+        };
+        self.engine = e;
+        out.total = count? as u8;
         Ok(out)
     }
+}
+
+/// Decodes the significance map, then the levels and signs from the last
+/// significant position down, of one block of `coeff.len()` coefficients
+/// (at most `N`), writing each level straight into `coeff`. `sig_ctx` and
+/// `last_ctx` give the ctxIdx of a scan position; the
+/// `coeff_abs_level_minus1` context node tracks the levels decoded so
+/// far (Table 9-43), its greater-than-one increment capped at `gt1_cap`.
+/// Returns the significant coefficient count.
+#[inline(always)]
+fn decode_levels<const N: usize>(
+    e: &mut Engine<'_>,
+    states: &mut [u8; 1024],
+    sig_ctx: impl Fn(usize) -> usize,
+    last_ctx: impl Fn(usize) -> usize,
+    abs: usize,
+    gt1_cap: usize,
+    coeff: &mut [i32],
+) -> Result<usize> {
+    let max = coeff.len();
+    let mut positions = [0u8; N];
+    let mut count = 0usize;
+    let mut pos = 0usize;
+    loop {
+        if pos == max - 1 {
+            // The last position is implicitly significant.
+            positions[count] = pos as u8;
+            count += 1;
+            break;
+        }
+        if e.decision(&mut states[sig_ctx(pos)]) {
+            positions[count] = pos as u8;
+            count += 1;
+            if e.decision(&mut states[last_ctx(pos)]) {
+                break;
+            }
+        }
+        pos += 1;
+    }
+    let mut node = 0usize;
+    for &pos in positions[..count].iter().rev() {
+        let level = if !e.decision(&mut states[abs + ABS_LEVEL1[node]]) {
+            node = ABS_NEXT1[node];
+            1i32
+        } else {
+            let ctx = &mut states[abs + ABS_LEVELGT1[node].min(gt1_cap)];
+            node = ABS_NEXTGT1[node];
+            let mut value = 2i32;
+            while value < 15 && e.decision(ctx) {
+                value += 1;
+            }
+            if value >= 15 {
+                // UEG0 escape: a unary bypass prefix, then the
+                // exponent's bits in one batch.
+                let mut k = 0u32;
+                while e.bypass() {
+                    k += 1;
+                    if k > 23 {
+                        return Err(invalid("coeff_abs_level_minus1 overflow"));
+                    }
+                }
+                value = ((1i32 << k) | e.bypass_bits(k) as i32) + 14;
+            }
+            value
+        };
+        // The sign bin: 1 is negative.
+        let level = if e.bypass() { -level } else { level };
+        if !(-131072..=131071).contains(&level) {
+            return Err(invalid("coefficient level out of spec range"));
+        }
+        coeff[pos as usize] = level;
+    }
+    Ok(count)
 }
 
 #[cfg(test)]
@@ -1335,7 +1366,7 @@ mod tests {
     /// context states, range, offset and bit position as the bit-at-a-time
     /// oracle after every call: random streams (empty, short and long, so
     /// most runs read far past the end), random mixes of decision, bypass
-    /// and terminate bins over random context states, I_PCM
+    /// and terminate bins and of bypass batches over random context states, I_PCM
     /// re-initialisation after a terminate bin of 1, and the exhausted flag.
     #[test]
     fn reservoir_engine_matches_bit_serial_oracle() {
@@ -1380,8 +1411,15 @@ mod tests {
                     let r = (new.decision(&mut ctx_new[c]), old.decision(&mut ctx_old[c]));
                     assert_eq!(ctx_new[c], ctx_old[c], "case {case} op {op} ctx");
                     r
-                } else if what < 98 {
+                } else if what < 90 {
                     (new.bypass(), old.bypass())
+                } else if what < 98 {
+                    // A batch of bypass bins against as many single ones.
+                    let n = rng.below(25) as u32;
+                    let batch = new.bypass_bits(n);
+                    let single = (0..n).fold(0u32, |v, _| v << 1 | u32::from(old.bypass()));
+                    assert_eq!(batch, single, "case {case} op {op} batch of {n}");
+                    (true, true)
                 } else {
                     (new.terminate(), old.terminate())
                 };
