@@ -4482,3 +4482,204 @@ fn camflow_preserves_native_grain_variance() {
         "static thin 2px line moved/blurred over pan: {fixed_err:.2}"
     );
 }
+
+#[test]
+#[ignore = "flow accelerator; run under the GPU guard"]
+fn camflow_skips_still_camera_with_moving_character() {
+    ensure_camflow_bundle();
+    let ctx = Arc::new(DeviceContext::headless().unwrap());
+    let (w, h) = (1280usize, 720usize);
+    let mut motion = Motion::new(&ctx, w as u32, h as u32, 41_708_333).unwrap();
+    motion.set_hold_above(1.8);
+    motion.prepare(false, None).unwrap();
+
+    let make = |bx: usize, pts: i64| {
+        picture(
+            w,
+            h,
+            false,
+            pts,
+            &|x, y| {
+                if (bx..bx + 180).contains(&x) && (220..460).contains(&y) {
+                    220.0
+                } else {
+                    camflow_bg(x as f64, y as f64)
+                }
+            },
+            &|_, _, _| 128.0,
+        )
+    };
+    let a = motion.upload(&make(320, 0)).unwrap();
+    let b = motion.upload(&make(410, 1)).unwrap();
+    let pair = motion
+        .analyze_with_detail(&a, &b, rpv_vkvideo::AnalysisDetail::CameraOnly)
+        .unwrap();
+    assert_eq!(pair.stats.verdict(), rpv_vkvideo::PairVerdict::Motion);
+    assert!(
+        pair.stats.global[0].hypot(pair.stats.global[1]) < 0.3,
+        "expected still camera, got {:?}",
+        pair.stats.global
+    );
+    assert!(
+        !motion.camflow_ran(&pair),
+        "CamFlow must skip still-camera pair"
+    );
+    let hold = motion.debug_hold(&pair).unwrap();
+    assert_eq!(hold[3], 0, "CameraOnly hold[3] must be 0: {hold:?}");
+
+    let out = motion
+        .synth(&pair, &a, &b, &a, &b, 0.5, [0.0; 2], [0.0; 2], false)
+        .unwrap();
+    wait(&ctx, &out);
+    let bg_err = mean_error(
+        &levels(&out)[0],
+        w,
+        h,
+        &|x, y| camflow_bg(x as f64, y as f64),
+        &|x, y| (32..w - 32).contains(&x) && (32..200).contains(&y),
+    );
+    assert!(
+        bg_err.0 < 1.5,
+        "still background blurred when CamFlow skipped: {bg_err:?}"
+    );
+}
+
+#[test]
+#[ignore = "flow accelerator; run under the GPU guard"]
+fn camflow_skips_held_shot_pairs() {
+    ensure_camflow_bundle();
+    let ctx = Arc::new(DeviceContext::headless().unwrap());
+    let (w, h) = (1280usize, 720usize);
+    let mut motion = Motion::new(&ctx, w as u32, h as u32, 41_708_333).unwrap();
+    motion.set_hold_above(1.8);
+    motion.prepare(false, None).unwrap();
+
+    const STEP: f64 = 10.0;
+    let make_bad = |idx: usize, noisy: bool| {
+        picture(
+            w,
+            h,
+            false,
+            idx as i64,
+            &|x, y| {
+                let bg = camflow_bg(x as f64 - STEP * idx as f64, y as f64);
+                if noisy {
+                    // Uncorrelated heavy grain (~5.8 luma MAE) exceeds hold_above = 1.8 while preserving Motion pan tracking.
+                    let g = ((grain(x as i64, y as i64, 17 + idx as u32) - 127.5) / 255.0) * 24.0;
+                    (bg + g).clamp(16.0, 235.0)
+                } else {
+                    bg
+                }
+            },
+            &|_, _, _| 128.0,
+        )
+    };
+    let a = motion.upload(&make_bad(0, false)).unwrap();
+    let b = motion.upload(&make_bad(1, true)).unwrap();
+    let c = motion.upload(&make_bad(2, false)).unwrap();
+
+    let pair1 = motion
+        .analyze_with_detail(&a, &b, rpv_vkvideo::AnalysisDetail::CameraOnly)
+        .unwrap();
+    assert_eq!(pair1.stats.verdict(), rpv_vkvideo::PairVerdict::Motion);
+    assert!(
+        !motion.camflow_ran(&pair1),
+        "CamFlow must skip held pair"
+    );
+    let hold1 = motion.debug_hold(&pair1).unwrap();
+    assert!(
+        hold1[2] != 0 || (hold1[1] > 0 && (hold1[0] as f32) > 1.8 * 64.0 * hold1[1] as f32),
+        "expected pair1 to trip hold: {hold1:?}"
+    );
+    assert_eq!(hold1[3] & 1, 0, "CameraOnly warp bit hold[3] & 1 must be 0: {hold1:?}");
+
+    let out1 = motion
+        .synth(&pair1, &a, &b, &a, &b, 0.5, [0.0; 2], [0.0; 2], false)
+        .unwrap();
+    wait(&ctx, &out1);
+    let a_y = levels(&a)[0].clone();
+    let out1_err = mean_error(
+        &levels(&out1)[0],
+        w,
+        h,
+        &|x, y| a_y[y * w + x],
+        &|x, y| (64..w - 64).contains(&x) && (64..h - 64).contains(&y),
+    );
+    assert!(
+        out1_err.0 < 0.5,
+        "held pair did not hold frame a cleanly: {out1_err:?}"
+    );
+
+    // Next pair in the same shot has clean pan, so HOLD_CARRY must keep the shot held and skip CamFlow.
+    let pair2 = motion
+        .analyze_with_detail(&b, &c, rpv_vkvideo::AnalysisDetail::CameraOnly)
+        .unwrap();
+    let hold2 = motion.debug_hold(&pair2).unwrap();
+    assert_ne!(hold2[2], 0, "expected HOLD_CARRY to set hold[2]: {hold2:?}");
+    assert!(
+        !motion.camflow_ran(&pair2),
+        "CamFlow must skip carried held-shot pair"
+    );
+}
+
+#[test]
+#[ignore = "flow accelerator; run under the GPU guard"]
+fn camflow_recovers_cleanly_from_still_to_pan() {
+    ensure_camflow_bundle();
+    let ctx = Arc::new(DeviceContext::headless().unwrap());
+    let (w, h) = (1280usize, 720usize);
+    let mut motion = Motion::new(&ctx, w as u32, h as u32, 41_708_333).unwrap();
+    motion.set_hold_above(1.8);
+    motion.prepare(false, None).unwrap();
+
+    let make = |shift_x: f64, bx: usize, pts: i64| {
+        picture(
+            w,
+            h,
+            false,
+            pts,
+            &|x, y| {
+                if (bx..bx + 120).contains(&x) && (260..420).contains(&y) {
+                    220.0
+                } else {
+                    camflow_bg(x as f64 - shift_x, y as f64)
+                }
+            },
+            &|_, _, _| 128.0,
+        )
+    };
+    let f0 = motion.upload(&make(0.0, 260, 0)).unwrap();
+    let f1 = motion.upload(&make(0.0, 320, 1)).unwrap();
+    let f2 = motion.upload(&make(10.0, 330, 2)).unwrap();
+
+    let p_still = motion
+        .analyze_with_detail(&f0, &f1, rpv_vkvideo::AnalysisDetail::CameraOnly)
+        .unwrap();
+    assert_eq!(p_still.stats.verdict(), rpv_vkvideo::PairVerdict::Motion);
+    assert!(!motion.camflow_ran(&p_still), "still pair must skip CamFlow");
+
+    let p_pan = motion
+        .analyze_with_detail(&f1, &f2, rpv_vkvideo::AnalysisDetail::CameraOnly)
+        .unwrap();
+    assert_eq!(p_pan.stats.verdict(), rpv_vkvideo::PairVerdict::Motion);
+    assert!(
+        motion.camflow_ran(&p_pan),
+        "pan pair after still skip must run CamFlow cleanly"
+    );
+
+    let out = motion
+        .synth(&p_pan, &f1, &f2, &f1, &f2, 0.5, [0.0; 2], [0.0; 2], false)
+        .unwrap();
+    wait(&ctx, &out);
+    let bg_err = mean_error(
+        &levels(&out)[0],
+        w,
+        h,
+        &|x, y| camflow_bg(x as f64 - 5.0, y as f64),
+        &|x, y| (64..w - 64).contains(&x) && (40..220).contains(&y),
+    );
+    assert!(
+        bg_err.0 < 2.0,
+        "recovered pan synthesis diverged from shifted background: {bg_err:?}"
+    );
+}

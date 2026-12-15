@@ -2487,6 +2487,20 @@ impl Motion {
                     );
                     d.cmd_dispatch_indirect(cmd, self.stats_gpu.handle, indirect_offset(11));
                     compute_barrier(&d, cmd);
+                    if camflow_only {
+                        compute_to_transfer_barrier(&d, cmd);
+                        d.cmd_copy_buffer(
+                            cmd,
+                            flow.hold.handle,
+                            self.stats_readback.handle,
+                            &[vk::BufferCopy {
+                                src_offset: 0,
+                                dst_offset: 40,
+                                size: 32,
+                            }],
+                        );
+                        transfer_to_host_barrier(&d, cmd);
+                    }
                     if !camflow_only {
                         let warp_slots = [13u32, 14, 15];
                         for (idx, (&pipeline, slot_id)) in self.resources.pipelines[11..14]
@@ -3343,6 +3357,7 @@ impl Motion {
             diff_mean: word(3) as f32 / word(5).max(1) as f32 / 4.0,
             diff_max: word(4) as f32 / 4.0,
         };
+        let (h0, h1, h2) = (word(10), word(11), word(12));
         if let (Some(t0), Some(bp)) = (stats_t0, self.bench_probe.as_mut()) {
             bp.stats_read_cpu_ms += t0.elapsed().as_secs_f64() * 1000.0;
         }
@@ -3359,6 +3374,21 @@ impl Motion {
                 self.camflow_last_shot = None;
             }
             return Ok(Some(pair));
+        }
+        if detail == AnalysisDetail::CameraOnly && self.camflow.is_some() && !flow.is_nvof {
+            let camera_still = stats.global[0].hypot(stats.global[1]) < 0.3;
+            let pair_held = self.hold_above > 0.0
+                && (h2 != 0
+                    || (h1 > 0
+                        && (h0 as f32) > self.hold_above * (HOLD_UNIT as f32) * (h1 as f32)));
+            if camera_still || pair_held {
+                self.camflow_last_shot = None;
+                flow.has_camflow.store(false, Ordering::Release);
+                let _ = self.same_shot(&pair, &flow);
+                flow.classify_ready.store(0, Ordering::Release);
+                flow.classified.store(pair.a, Ordering::Release);
+                return Ok(Some(pair));
+            }
         }
         if matches!(detail, AnalysisDetail::CameraOnly | AnalysisDetail::Full)
             && self.camflow.is_some()
@@ -3784,6 +3814,13 @@ impl Motion {
         Ok(std::array::from_fn(|i| {
             u32::from_le_bytes(raw[i * 4..i * 4 + 4].try_into().unwrap())
         }))
+    }
+    /// Whether `CamFlow` produced flow/meta maps for `pair`.
+    #[doc(hidden)]
+    pub fn camflow_ran(&self, pair: &Pair) -> bool {
+        pair.flow
+            .as_ref()
+            .is_some_and(|f| f.has_camflow.load(Ordering::Acquire))
     }
     fn vectors(&self) -> vk::Extent2D {
         vk::Extent2D {

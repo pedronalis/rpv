@@ -1004,7 +1004,9 @@ fn classify(
   }
  }
  if (all(id.xy == vec2<u32>(0u))) {
-  atomicStore(&hold[3], select(0u, 1u, (pc.flags & 1u) == 0u && camera_moves()));
+  let warp_on = (pc.flags & 65u) == 0u && camera_moves();
+  let hold_on = (pc.flags & 1u) == 0u && camera_moves();
+  atomicStore(&hold[3], select(0u, 1u, warp_on) | select(0u, 2u, hold_on));
   let n = atomicLoad(&hold[5]);
   let over = n > 0u && f32(atomicLoad(&hold[4])) > pc.hold_above * HOLD_UNIT * f32(n);
   atomicStore(&hold[2], select(0u, 1u, atomicLoad(&hold[6]) != 0u || (over && atomicLoad(&hold[7]) != 0u)));
@@ -1183,7 +1185,7 @@ fn warp_cols(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_ind
 // field so path corrections never fold or drag fixed evidence; beyond `store`, the excess moves
 // evidence too as one piece so stretch stays bounded below 0.75.
 fn warp_weight(p: vec2<f32>, d: vec2<f32>) -> f32 {
- if (atomicLoad(&hold[3]) == 0u) { return 1.0; }
+ if ((atomicLoad(&hold[3]) & 1u) == 0u) { return 1.0; }
  let size = flow_size();
  let store = bitcast<f32>(warp[u32(2 * size.x * size.y)]);
  let over = 2.0 * length(d);
@@ -1335,7 +1337,7 @@ fn synth_luma(
  var all_one = is_held;
  var all_zero = false;
  if (!is_held && pc.local == 0u && !use_camflow) {
-  let hold3 = atomicLoad(&hold[3]);
+  let hold3 = atomicLoad(&hold[3]) & 1u;
   if (hold3 == 0u) {
    all_one = true;
   } else {
@@ -1505,7 +1507,7 @@ fn synth_chroma(
  var all_one = is_held;
  var all_zero = false;
  if (!is_held && pc.local == 0u && !use_camflow) {
-  let hold3 = atomicLoad(&hold[3]);
+  let hold3 = atomicLoad(&hold[3]) & 1u;
   if (hold3 == 0u) {
    all_one = true;
   } else {
@@ -2950,7 +2952,7 @@ fn synth_canvas_cam(
  var all_one = is_held;
  var all_zero = false;
  if (!is_held && !use_camflow && wg_overlaps) {
-  let hold3 = atomicLoad(&hold[3]);
+  let hold3 = atomicLoad(&hold[3]) & 1u;
   if (hold3 == 0u) {
    all_one = true;
   } else {
@@ -3082,7 +3084,7 @@ fn synth_canvas_cam_f16(
  var all_one = is_held;
  var all_zero = false;
  if (!is_held && !use_camflow && wg_overlaps) {
-  let hold3 = atomicLoad(&hold[3]);
+  let hold3 = atomicLoad(&hold[3]) & 1u;
   if (hold3 == 0u) {
    all_one = true;
   } else {
