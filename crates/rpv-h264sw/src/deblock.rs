@@ -38,6 +38,7 @@ const TC0: [[u8; 52]; 3] = [
 ];
 
 /// Thresholds for one 4-sample set across an edge (clause 8.7.2.2).
+#[cfg(test)]
 struct Thresholds {
     alpha: i32,
     beta: i32,
@@ -70,6 +71,7 @@ fn inert(qp_avg: i32, alpha_off: i8, beta_off: i8, max: i32) -> bool {
     ALPHA[index_a] == 0 || BETA[index_b] == 0
 }
 
+#[cfg(test)]
 fn thresholds(b_s: u8, qp_avg: i32, alpha_off: i8, beta_off: i8, max: i32) -> Thresholds {
     let (index_a, index_b, scale) = indices(qp_avg, alpha_off, beta_off, max);
     Thresholds {
@@ -205,8 +207,8 @@ fn transposed(mut r: [[u16; 8]; 8]) -> [[u16; 8]; 8] {
     r
 }
 
-/// Filters the `N` positions of one edge. Rows on each side of a vertical edge are gathered sample
-/// by sample, those of a horizontal one whole.
+/// Filters the `N` positions of one edge, with `tc0` per segment (negative: not filtered). Rows on
+/// each side of a vertical edge are gathered sample by sample, those of a horizontal one whole.
 #[allow(clippy::too_many_arguments)]
 fn filter_positions<const N: usize>(
     plane: &mut [u16],
@@ -214,19 +216,15 @@ fn filter_positions<const N: usize>(
     edge: usize,
     start: usize,
     vertical: bool,
-    b_s: &[u8; 4],
-    t: &[Thresholds; 3],
+    strong_edge: bool,
+    (alpha, beta, max): (i16, i16, i16),
+    segments: &[i16; 4],
     chroma: bool,
 ) {
-    let (alpha, beta, max) = (t[0].alpha as i16, t[0].beta as i16, t[0].max as i16);
     let mut tc0 = [0i16; N];
     #[allow(clippy::chunks_exact_to_as_chunks)]
-    for (c, &b) in tc0.chunks_exact_mut(N / 4).zip(b_s) {
-        c.fill(match b {
-            0 => -1,
-            1..4 => t[b as usize - 1].tc0 as i16,
-            _ => 0,
-        });
+    for (c, &t) in tc0.chunks_exact_mut(N / 4).zip(segments) {
+        c.fill(t);
     }
     let mut r = [[0i16; N]; 8];
     let (base, len) = if vertical {
@@ -236,6 +234,19 @@ fn filter_positions<const N: usize>(
     };
     let window = &mut plane[base..base + len];
     if vertical {
+        // Equation 8-460 straight from the rows first: the transposition is only worth it for an
+        // edge with something to filter.
+        let any = (0..N).any(|k| {
+            let row = &window[k * stride + 2..][..4];
+            let [p1, p0, q0, q1] = [0, 1, 2, 3].map(|i| row[i] as i16);
+            tc0[k] >= 0
+                && (p0 - q0).abs() < alpha
+                && (p1 - p0).abs() < beta
+                && (q1 - q0).abs() < beta
+        });
+        if !any {
+            return;
+        }
         for (b, rows) in window.chunks_mut(8 * stride).enumerate() {
             let t = transposed(std::array::from_fn(|k| {
                 *<&[u16; 8]>::try_from(&rows[k * stride..][..8]).unwrap()
@@ -255,7 +266,7 @@ fn filter_positions<const N: usize>(
         return;
     }
     // The boundary strength is 4 over a whole edge or over none of it: it follows the macroblocks.
-    if b_s[0] == 4 {
+    if strong_edge {
         strong(&mut r, &on, alpha, beta, chroma);
     } else {
         weak(&mut r, &on, beta, &tc0, max, chroma);
@@ -302,15 +313,57 @@ fn filter_edge(
     }
     debug_assert!(b_s.iter().all(|&b| (b == 4) == (b_s[0] == 4)));
     debug_assert!(sample_max <= 1023, "the lanes hold ten bits");
-    let t = [1, 2, 3].map(|b| thresholds(b, qp_avg, alpha_off, beta_off, sample_max));
-    if t[0].alpha == 0 || t[0].beta == 0 {
+    let Some((limits, segments)) = edge_limits(b_s, qp_avg, alpha_off, beta_off, sample_max) else {
         return;
-    }
+    };
     if per_group == 4 {
-        filter_positions::<16>(plane, stride, edge, start, vertical, b_s, &t, chroma);
+        filter_positions::<16>(
+            plane,
+            stride,
+            edge,
+            start,
+            vertical,
+            b_s[0] == 4,
+            limits,
+            &segments,
+            chroma,
+        );
     } else {
-        filter_positions::<8>(plane, stride, edge, start, vertical, b_s, &t, chroma);
+        filter_positions::<8>(
+            plane,
+            stride,
+            edge,
+            start,
+            vertical,
+            b_s[0] == 4,
+            limits,
+            &segments,
+            chroma,
+        );
     }
+}
+
+/// The thresholds of one edge, looked up once: alpha, beta and the largest sample, and tC0 per
+/// segment (-1 where the strength is 0, 0 where it is 4). None when no sample can change.
+#[inline(always)]
+fn edge_limits(
+    b_s: &[u8; 4],
+    qp_avg: i32,
+    alpha_off: i8,
+    beta_off: i8,
+    max: i32,
+) -> Option<((i16, i16, i16), [i16; 4])> {
+    let (index_a, index_b, scale) = indices(qp_avg, alpha_off, beta_off, max);
+    let (alpha, beta) = (ALPHA[index_a] as i32 * scale, BETA[index_b] as i32 * scale);
+    if alpha == 0 || beta == 0 {
+        return None;
+    }
+    let segments = b_s.map(|b| match b {
+        0 => -1,
+        1..4 => (TC0[(b - 1) as usize][index_a] as i32 * scale) as i16,
+        _ => 0,
+    });
+    Some(((alpha as i16, beta as i16, max as i16), segments))
 }
 
 /// QPC of one macroblock luma QP for a chroma component (clause 8.7.2.2
@@ -361,60 +414,112 @@ fn check_mv(m: &Motion, n: &Motion, b_slice: bool) -> bool {
 const COLUMNS: [[usize; 4]; 4] = [[0, 2, 8, 10], [1, 3, 9, 11], [4, 6, 12, 14], [5, 7, 13, 15]];
 const ROWS: [[usize; 4]; 4] = [[0, 1, 4, 5], [2, 3, 6, 7], [8, 9, 12, 13], [10, 11, 14, 15]];
 
-/// What the strength of an edge needs of the macroblock on one side of it.
-struct Side<'a> {
-    intra: bool,
-    /// The 4x4 blocks with coefficients.
-    coded: u16,
-    motion: &'a [Motion; 16],
+/// Raster position (4 * row + column) of each luma4x4BlkIdx.
+const RASTER: [u8; 16] = [0, 1, 4, 5, 2, 3, 6, 7, 8, 9, 12, 13, 10, 11, 14, 15];
+
+/// The motion fields the strength compares; equal keys give strength 0 (see [`check_mv`]).
+#[inline(always)]
+fn motion_key(m: &Motion) -> ([[i16; 2]; 2], [u16; 2], [bool; 2]) {
+    (m.mv, m.refid, m.pred)
 }
 
-impl<'a> Side<'a> {
-    fn of(pic: &'a Picture, mb: usize) -> Self {
+/// What the strength of an edge needs of the macroblock on one side of it, derived once per
+/// macroblock.
+#[derive(Clone, Copy)]
+struct Side {
+    mb: usize,
+    intra: bool,
+    /// The 4x4 blocks with coefficients, one bit per block in raster order (bit 4 * row + column).
+    coded: u16,
+    /// All sixteen blocks share one motion key: no edge inside the macroblock differs in motion.
+    uniform: bool,
+}
+
+impl Side {
+    fn of(pic: &Picture, mb: usize) -> Self {
         let state = &pic.mb[mb];
+        if state.intra {
+            return Self {
+                mb,
+                intra: true,
+                coded: 0,
+                uniform: true,
+            };
+        }
         let mut coded = 0;
         if state.transform8 {
             // Equation 8-440 tests the entire 8x8 transform block,
             // not the interleaved CAVLC segment's TotalCoeff.
-            for b in 0..4 {
-                coded |= (u16::from((state.cbp8 >> b) & 1) * 0xf) << (4 * b);
+            for (b, quadrant) in [0x0033u16, 0x00cc, 0x3300, 0xcc00].into_iter().enumerate() {
+                coded |= quadrant * u16::from((state.cbp8 >> b) & 1);
             }
         } else {
-            for (b, &n) in state.nnz[..16].iter().enumerate() {
-                coded |= u16::from(n != 0) << b;
+            for (&n, &at) in state.nnz[..16].iter().zip(&RASTER) {
+                coded |= u16::from(n != 0) << at;
             }
         }
+        let motion = &pic.motion[mb * 16..][..16];
+        let first = motion_key(&motion[0]);
         Self {
-            intra: state.intra,
+            mb,
+            intra: false,
             coded,
-            motion: pic.motion[mb * 16..][..16].try_into().unwrap(),
+            uniform: motion[1..].iter().all(|m| motion_key(m) == first),
         }
     }
 }
 
+/// The four bits of column `c` (rows top to bottom) of a raster block mask.
+#[inline(always)]
+fn column_bits(m: u16, c: u32) -> u8 {
+    let x = (m >> c) & 0x1111;
+    (x | x >> 3 | x >> 6 | x >> 9) as u8 & 0xf
+}
+
+/// The four bits of row `r` (columns left to right) of a raster block mask.
+#[inline(always)]
+fn row_bits(m: u16, r: u32) -> u8 {
+    (m >> (4 * r)) as u8 & 0xf
+}
+
 /// Boundary strengths of the four pairs of 4x4 blocks across an edge (clause
 /// 8.7.2.1, as the software oracle derives it): `intra` with intra blocks,
-/// 2 when either block has coefficients, otherwise 1 when the blocks use
-/// different reference pictures or motion vectors and 0 when they match.
-/// For B slices both lists participate, with the reference identity
-/// comparison falling back to the swapped lists before the vectors.
+/// 2 when either block has coefficients (bit k of `coded`), otherwise 1 when
+/// the blocks use different reference pictures or motion vectors and 0 when
+/// they match. `same_motion` says every pair matches. For B slices both lists
+/// participate, with the reference identity comparison falling back to the
+/// swapped lists before the vectors.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
 fn edge_bs(
+    motion: &[Motion],
     (cur, p): (&Side, [usize; 4]),
     (other, q): (&Side, [usize; 4]),
+    coded: u8,
+    same_motion: bool,
     intra: u8,
     b_slice: bool,
 ) -> [u8; 4] {
     if cur.intra || other.intra {
         return [intra; 4];
     }
+    if same_motion {
+        return std::array::from_fn(|k| 2 * ((coded >> k) & 1));
+    }
     std::array::from_fn(|k| {
-        let (p, q) = (p[k], q[k]);
-        if (cur.coded >> p | other.coded >> q) & 1 != 0 {
+        if (coded >> k) & 1 != 0 {
             2
         } else {
-            u8::from(check_mv(&cur.motion[p], &other.motion[q], b_slice))
+            let (m, n) = (&motion[cur.mb * 16 + p[k]], &motion[other.mb * 16 + q[k]]);
+            u8::from(check_mv(m, n, b_slice))
         }
     })
+}
+
+/// Whether two macroblocks on either side of an edge match in motion across all of it.
+#[inline(always)]
+fn same_motion_across(motion: &[Motion], a: &Side, b: &Side) -> bool {
+    a.uniform && b.uniform && motion_key(&motion[a.mb * 16]) == motion_key(&motion[b.mb * 16])
 }
 
 /// The edges of one macroblock in luma geometry: the boundary
@@ -491,6 +596,90 @@ fn filter_luma_edges(plane: &mut [u16], stride: usize, e: &MbEdges, qps: [i32; 3
     }
 }
 
+/// The boundary strengths of one macroblock's edges: left and top (4 where not filtered), the
+/// three internal vertical and horizontal edges (0 where no plane filters them).
+#[derive(Debug, PartialEq)]
+struct Strengths {
+    left: [u8; 4],
+    top: [u8; 4],
+    vertical: [[u8; 4]; 3],
+    horizontal: [[u8; 4]; 3],
+}
+
+/// The boundary strengths of macroblock `cur`, from its coded-block mask and motion: intra sides
+/// settle an edge at once, and a macroblock of one motion leaves only the coded blocks.
+fn strengths(
+    pic: &Picture,
+    cur: &Side,
+    left: Option<&Side>,
+    filter_top: bool,
+    internal: bool,
+    b_slice: bool,
+) -> Strengths {
+    let motion = &pic.motion[..];
+    let mb = cur.mb;
+    let mut out = Strengths {
+        left: [4; 4],
+        top: [4; 4],
+        vertical: [[0; 4]; 3],
+        horizontal: [[0; 4]; 3],
+    };
+    let c = cur.coded;
+    if let Some(left) = left {
+        let coded = column_bits(c, 0) | column_bits(left.coded, 3);
+        let same = same_motion_across(motion, cur, left);
+        out.left = edge_bs(
+            motion,
+            (cur, COLUMNS[0]),
+            (left, COLUMNS[3]),
+            coded,
+            same,
+            4,
+            b_slice,
+        );
+    }
+    if filter_top {
+        let top = Side::of(pic, mb - pic.width_mbs);
+        let coded = row_bits(c, 0) | row_bits(top.coded, 3);
+        let same = same_motion_across(motion, cur, &top);
+        out.top = edge_bs(
+            motion,
+            (cur, ROWS[0]),
+            (&top, ROWS[3]),
+            coded,
+            same,
+            4,
+            b_slice,
+        );
+    }
+    if !internal {
+        return out;
+    }
+    let transform8 = pic.mb[mb].transform8;
+    // Only the internal edges some plane filters: with the 8x8
+    // transform luma (and 4:2:0/4:4:4 chroma) uses the middle edges,
+    // while 4:2:2 chroma filters every horizontal one.
+    let chroma422 = pic.chroma_mb_height == 16 && !pic.chroma444;
+    // Coded on either side of vertical edge e: column e or e - 1; of horizontal edge e: row e or
+    // e - 1.
+    let (across_v, across_h) = (c | c << 1, c | c << 4);
+    for edge in 1..=3 {
+        if !transform8 || edge == 2 {
+            let (p, q) = (COLUMNS[edge], COLUMNS[edge - 1]);
+            let coded = column_bits(across_v, edge as u32);
+            out.vertical[edge - 1] =
+                edge_bs(motion, (cur, p), (cur, q), coded, cur.uniform, 3, b_slice);
+        }
+        if !transform8 || edge == 2 || chroma422 {
+            let (p, q) = (ROWS[edge], ROWS[edge - 1]);
+            let coded = row_bits(across_h, edge as u32);
+            out.horizontal[edge - 1] =
+                edge_bs(motion, (cur, p), (cur, q), coded, cur.uniform, 3, b_slice);
+        }
+    }
+    out
+}
+
 /// Deblocks the macroblocks of row `mb_y` in address order. Filtering
 /// the row reads and writes the three bottom sample rows of the row above
 /// (already deblocked) and must precede the construction of no sample it
@@ -510,6 +699,8 @@ fn deblock_row_with<const SHORTCUT: bool>(
     let mut skipped = 0;
     let stride = pic.stride;
     let chroma_stride = pic.chroma_stride;
+    // The previous macroblock's side, the left side of the next one.
+    let mut prev: Option<Side> = None;
     for mb in mb_y * pic.width_mbs..(mb_y + 1) * pic.width_mbs {
         let mb_x = mb % pic.width_mbs;
         let slice_idx = pic.mb[mb].slice as usize;
@@ -563,37 +754,22 @@ fn deblock_row_with<const SHORTCUT: bool>(
             }
         }
         let (x0, y0) = (mb_x * 16, mb_y * 16);
-        let mut bs_left = [4u8; 4];
-        let mut bs_top = [4u8; 4];
-        let b_slice = slice.b_slice;
-        let cur = Side::of(pic, mb);
-        if filter_left {
-            let left = Side::of(pic, mb - 1);
-            bs_left = edge_bs((&cur, COLUMNS[0]), (&left, COLUMNS[3]), 4, b_slice);
-        }
-        if filter_top {
-            let top = Side::of(pic, mb - pic.width_mbs);
-            bs_top = edge_bs((&cur, ROWS[0]), (&top, ROWS[3]), 4, b_slice);
-        }
         let transform8 = pic.mb[mb].transform8;
-        // Only the internal edges some plane filters: with the 8x8
-        // transform luma (and 4:2:0/4:4:4 chroma) uses the middle edges,
-        // while 4:2:2 chroma filters every horizontal one.
-        let chroma422 = pic.chroma_mb_height == 16 && !pic.chroma444;
-        let mut bs_v = [[0u8; 4]; 3];
-        let mut bs_h = [[0u8; 4]; 3];
-        if internal {
-            for edge in 1..=3 {
-                if !transform8 || edge == 2 {
-                    let (p, q) = (COLUMNS[edge], COLUMNS[edge - 1]);
-                    bs_v[edge - 1] = edge_bs((&cur, p), (&cur, q), 3, b_slice);
-                }
-                if !transform8 || edge == 2 || chroma422 {
-                    let (p, q) = (ROWS[edge], ROWS[edge - 1]);
-                    bs_h[edge - 1] = edge_bs((&cur, p), (&cur, q), 3, b_slice);
-                }
-            }
-        }
+        let cur = Side::of(pic, mb);
+        let left = (filter_left).then(|| match prev {
+            Some(side) if side.mb + 1 == mb => side,
+            _ => Side::of(pic, mb - 1),
+        });
+        let s = strengths(
+            pic,
+            &cur,
+            left.as_ref(),
+            filter_top,
+            internal,
+            slice.b_slice,
+        );
+        prev = Some(cur);
+        let (bs_left, bs_top, bs_v, bs_h) = (s.left, s.top, s.vertical, s.horizontal);
         let edges = MbEdges {
             x0,
             y0,
@@ -711,6 +887,69 @@ fn deblock_row_with<const SHORTCUT: bool>(
         }
     }
     skipped
+}
+
+/// The strength derivation before the per-macroblock masks, kept as the oracle of the test.
+#[cfg(test)]
+mod bs_oracle {
+    use super::check_mv;
+    use crate::picture::{Motion, Picture};
+
+    /// What the strength of an edge needs of the macroblock on one side of it.
+    pub struct Side<'a> {
+        intra: bool,
+        /// The 4x4 blocks with coefficients.
+        coded: u16,
+        motion: &'a [Motion; 16],
+    }
+
+    impl<'a> Side<'a> {
+        pub fn of(pic: &'a Picture, mb: usize) -> Self {
+            let state = &pic.mb[mb];
+            let mut coded = 0;
+            if state.transform8 {
+                // Equation 8-440 tests the entire 8x8 transform block,
+                // not the interleaved CAVLC segment's TotalCoeff.
+                for b in 0..4 {
+                    coded |= (u16::from((state.cbp8 >> b) & 1) * 0xf) << (4 * b);
+                }
+            } else {
+                for (b, &n) in state.nnz[..16].iter().enumerate() {
+                    coded |= u16::from(n != 0) << b;
+                }
+            }
+            Self {
+                intra: state.intra,
+                coded,
+                motion: pic.motion[mb * 16..][..16].try_into().unwrap(),
+            }
+        }
+    }
+
+    /// Boundary strengths of the four pairs of 4x4 blocks across an edge (clause
+    /// 8.7.2.1, as the software oracle derives it): `intra` with intra blocks,
+    /// 2 when either block has coefficients, otherwise 1 when the blocks use
+    /// different reference pictures or motion vectors and 0 when they match.
+    /// For B slices both lists participate, with the reference identity
+    /// comparison falling back to the swapped lists before the vectors.
+    pub fn edge_bs(
+        (cur, p): (&Side, [usize; 4]),
+        (other, q): (&Side, [usize; 4]),
+        intra: u8,
+        b_slice: bool,
+    ) -> [u8; 4] {
+        if cur.intra || other.intra {
+            return [intra; 4];
+        }
+        std::array::from_fn(|k| {
+            let (p, q) = (p[k], q[k]);
+            if (cur.coded >> p | other.coded >> q) & 1 != 0 {
+                2
+            } else {
+                u8::from(check_mv(&cur.motion[p], &other.motion[q], b_slice))
+            }
+        })
+    }
 }
 
 #[cfg(test)]
@@ -912,6 +1151,97 @@ mod shortcut_tests {
             seed ^= seed << 17;
             (seed >> 11) % n
         }
+    }
+
+    /// Gives about half the macroblocks one motion over all sixteen blocks, and a quarter of
+    /// those the motion of the macroblock before, so that the per-macroblock shortcuts of the
+    /// strength derivation fire.
+    fn uniform_motion(pic: &mut Picture, next: &mut impl FnMut(u64) -> u64) {
+        for mb in 0..pic.mb.len() {
+            if next(2) == 0 {
+                continue;
+            }
+            let first = if mb > 0 && next(4) == 0 {
+                pic.motion[mb * 16 - 16]
+            } else {
+                pic.motion[mb * 16]
+            };
+            pic.motion[mb * 16..][..16].fill(first);
+        }
+    }
+
+    /// The strengths as derived before the masks: every pair of blocks compared.
+    fn pairwise(pic: &Picture, mb: usize, left: bool, top: bool, internal: bool) -> Strengths {
+        use super::bs_oracle::{Side, edge_bs};
+        let b_slice = pic.slices[pic.mb[mb].slice as usize].b_slice;
+        let cur = Side::of(pic, mb);
+        let mut out = Strengths {
+            left: [4; 4],
+            top: [4; 4],
+            vertical: [[0; 4]; 3],
+            horizontal: [[0; 4]; 3],
+        };
+        if left {
+            let l = Side::of(pic, mb - 1);
+            out.left = edge_bs((&cur, COLUMNS[0]), (&l, COLUMNS[3]), 4, b_slice);
+        }
+        if top {
+            let t = Side::of(pic, mb - pic.width_mbs);
+            out.top = edge_bs((&cur, ROWS[0]), (&t, ROWS[3]), 4, b_slice);
+        }
+        let transform8 = pic.mb[mb].transform8;
+        let chroma422 = pic.chroma_mb_height == 16 && !pic.chroma444;
+        if internal {
+            for edge in 1..=3 {
+                if !transform8 || edge == 2 {
+                    let (p, q) = (COLUMNS[edge], COLUMNS[edge - 1]);
+                    out.vertical[edge - 1] = edge_bs((&cur, p), (&cur, q), 3, b_slice);
+                }
+                if !transform8 || edge == 2 || chroma422 {
+                    let (p, q) = (ROWS[edge], ROWS[edge - 1]);
+                    out.horizontal[edge - 1] = edge_bs((&cur, p), (&cur, q), 3, b_slice);
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn strength_masks_match_the_pairwise_derivation() {
+        let mut next = rng(0x2b99_2ddf_a232_49d6);
+        let mut seen = [0usize; 5];
+        let mut cases = 0;
+        for round in 0..3_000 {
+            let chroma = [1, 2, 3][round % 3];
+            let mut pic = random_picture(&mut next, chroma, [8, 10][(round / 3) % 2]);
+            uniform_motion(&mut pic, &mut next);
+            for mb in 0..pic.mb.len() {
+                let (mb_x, mb_y) = (mb % pic.width_mbs, mb / pic.width_mbs);
+                let b_slice = pic.slices[pic.mb[mb].slice as usize].b_slice;
+                for (left, top, internal) in [
+                    (mb_x > 0, mb_y > 0, true),
+                    (false, mb_y > 0, true),
+                    (mb_x > 0, false, false),
+                ] {
+                    let cur = Side::of(&pic, mb);
+                    let l = left.then(|| Side::of(&pic, mb - 1));
+                    let got = strengths(&pic, &cur, l.as_ref(), top, internal, b_slice);
+                    let expected = pairwise(&pic, mb, left, top, internal);
+                    assert_eq!(got, expected, "round {round} mb {mb}");
+                    for b in got.vertical.iter().chain(&got.horizontal).flatten() {
+                        seen[*b as usize] += 1;
+                    }
+                    for b in got.left.iter().chain(&got.top) {
+                        seen[*b as usize] += 1;
+                    }
+                    cases += 1;
+                }
+            }
+        }
+        assert!(
+            seen.iter().all(|&n| n > 10_000),
+            "{seen:?} over {cases} cases"
+        );
     }
 
     #[test]
