@@ -264,23 +264,33 @@ struct Estimate {
 }
 /// Per brightness bin, the smoothest half of the patches that are smooth enough to be
 /// texture rather than picture. Shared by the grain model and the flat-area floor.
-fn select(patches: Vec<Patch>) -> [Vec<Patch>; 8] {
-    let mut bins: [Vec<Patch>; 8] = std::array::from_fn(|_| Vec::new());
-    for p in patches {
-        bins[(p.mean as usize / 32).min(7)].push(p);
+fn select(patches: Vec<Patch>) -> Selection {
+    let mut bins: [Vec<usize>; 8] = std::array::from_fn(|_| Vec::new());
+    for (i, p) in patches.iter().enumerate() {
+        bins[(p.mean as usize / 32).min(7)].push(i);
     }
-    // Brightness-local selection preserves grain in bright areas of animation
-    // even when a dark digital fill is perfectly smooth.
+    // An input index breaks ties in the same order as the stable full-patch sort.
     for bin in &mut bins {
-        bin.sort_by(|a, b| a.smooth.total_cmp(&b.smooth));
+        bin.sort_unstable_by(|&a, &b| {
+            patches[a].smooth.total_cmp(&patches[b].smooth).then(a.cmp(&b))
+        });
         bin.truncate((bin.len() / 2).max(1));
-        bin.retain(|p| p.smooth <= 4.0);
+        bin.retain(|&p| patches[p].smooth <= 4.0);
     }
-    bins
+    Selection { patches, bins }
 }
-fn estimate(bins: &[Vec<Patch>; 8]) -> Estimate {
+struct Selection {
+    patches: Vec<Patch>,
+    bins: [Vec<usize>; 8],
+}
+impl Selection {
+    fn bin(&self, i: usize) -> impl Iterator<Item = &Patch> {
+        self.bins[i].iter().map(|&p| &self.patches[p])
+    }
+}
+fn estimate(selected: &Selection) -> Estimate {
     let mut a = [[0.0; 6]; 5];
-    for p in bins.iter().flatten() {
+    for p in (0..selected.bins.len()).flat_map(|i| selected.bin(i)) {
         for y in 1..16 {
             for x in 1..15 {
                 let v = predictors(p, y, x);
@@ -301,12 +311,12 @@ fn estimate(bins: &[Vec<Patch>; 8]) -> Estimate {
     let mut points = Vec::new();
     let mut sigma_sum = 0.0;
     let mut sigma_count = 0;
-    for (i, bin) in bins.iter().enumerate() {
+    for (i, bin) in selected.bins.iter().enumerate() {
         if bin.len() < 3 {
             continue;
         }
         let mut energies = Vec::with_capacity(bin.len());
-        for p in bin {
+        for p in selected.bin(i) {
             let mut energy = 0.0;
             for y in 1..16 {
                 for x in 1..15 {
@@ -396,7 +406,7 @@ fn best_quantizer(frames: &[Frame<'_>]) -> Option<f64> {
         .min_by(f64::total_cmp)
 }
 
-fn select_plane(frames: &[Frame<'_>], plane: usize, best: Option<f64>) -> [Vec<Patch>; 8] {
+fn select_plane(frames: &[Frame<'_>], plane: usize, best: Option<f64>) -> Selection {
     let mut samples = Vec::new();
     for f in frames {
         if best.is_some_and(|b| f.quantizer_step.is_none_or(|q| q > b * 1.25)) {
@@ -484,14 +494,14 @@ pub fn measure_with_floor(frames: &[Frame<'_>]) -> Result<(Model, [f64; 8])> {
     Ok((measure_model(frames, best, luma), floor))
 }
 
-fn floor_from_selected(bins: &[Vec<Patch>; 8]) -> [f64; 8] {
-    let measured: [Option<f64>; 8] = bins.each_ref().map(|bin| {
-        let n = bin.len();
+fn floor_from_selected(selected: &Selection) -> [f64; 8] {
+    let measured: [Option<f64>; 8] = std::array::from_fn(|i| {
+        let n = selected.bins[i].len();
         if n < 3 {
             return None;
         }
-        let mut sigmas: Vec<_> = bin
-            .iter()
+        let mut sigmas: Vec<_> = selected
+            .bin(i)
             .map(|p| (p.residual.iter().map(|v| v * v).sum::<f64>() / 256.0).sqrt())
             .collect();
         sigmas.sort_by(f64::total_cmp);
@@ -597,4 +607,26 @@ impl Ramp {
 }
 pub fn seed(picture: u64) -> u16 {
     ((picture ^ (picture >> 32)) as u16).max(1)
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+
+    #[test]
+    fn equally_smooth_patches_keep_input_order_at_the_cut() {
+        let selection = select(
+            [1.0, 2.0, 2.0, 2.0, 0.5, 5.0]
+                .into_iter()
+                .enumerate()
+                .map(|(i, smooth)| Patch {
+                    residual: [i as f64; 256],
+                    luma: None,
+                    mean: 60.0,
+                    smooth,
+                })
+                .collect(),
+        );
+        assert_eq!(selection.bins[1], [4, 0, 1]);
+    }
 }
