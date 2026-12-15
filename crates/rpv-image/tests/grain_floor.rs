@@ -98,3 +98,24 @@ fn a_bin_with_fewer_than_three_patches_is_filled_and_no_patch_gives_zeros() {
     );
     assert_eq!(grain::floor(&[]).unwrap(), [0.0; 8]);
 }
+
+#[test]
+fn joint_measurement_matches_separate_model_bytes_and_floor_bits() {
+    let (w, h) = (128, 64);
+    let luma = picture(w, h, &[(44.0, 7.0), (109.0, 12.0)]);
+    let chroma = picture(w / 2, h / 2, &[(128.0, 8.0)]);
+    let smooth = picture(w, h, &[(44.0, 0.0), (109.0, 0.0)]);
+    let mut good = frame(&luma, &chroma, w, h, 8);
+    good.quantizer_step = Some(2.0);
+    let mut worse = frame(&smooth, &chroma, w, h, 8);
+    worse.quantizer_step = Some(3.0);
+    let frames = [worse, good];
+
+    let expected_model = grain::measure(&frames).unwrap();
+    let expected_floor = grain::floor(&frames).unwrap();
+    let (model, floor) = grain::measure_with_floor(&frames).unwrap();
+    assert!(expected_model.num_y_points > 0);
+    assert!(expected_floor[3] > expected_floor[1] && expected_floor[1] > 0.0);
+    assert_eq!(grain::encode(&model), grain::encode(&expected_model));
+    assert_eq!(floor.map(f64::to_bits), expected_floor.map(f64::to_bits));
+}

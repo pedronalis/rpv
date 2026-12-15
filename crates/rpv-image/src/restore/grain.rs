@@ -278,10 +278,9 @@ fn select(patches: Vec<Patch>) -> [Vec<Patch>; 8] {
     }
     bins
 }
-fn estimate(patches: Vec<Patch>) -> Estimate {
-    let patches: Vec<Patch> = select(patches).into_iter().flatten().collect();
+fn estimate(bins: &[Vec<Patch>; 8]) -> Estimate {
     let mut a = [[0.0; 6]; 5];
-    for p in &patches {
+    for p in bins.iter().flatten() {
         for y in 1..16 {
             for x in 1..15 {
                 let v = predictors(p, y, x);
@@ -299,26 +298,26 @@ fn estimate(patches: Vec<Patch>) -> Estimate {
         ((coeff[i] * 128.0).round().clamp(-128.0, 127.0) as i32 + 128) as u8 as i8
     });
     let spatial = quantized.map(|v| (v as u8 as f64 - 128.0) / 128.0);
-    let mut bins: [Vec<f64>; 8] = std::array::from_fn(|_| Vec::new());
-    for p in &patches {
-        let mut energy = 0.0;
-        for y in 1..16 {
-            for x in 1..15 {
-                let v = predictors(p, y, x);
-                let innovation = p.residual[y * 16 + x]
-                    - v[..4].iter().zip(spatial).map(|(a, b)| a * b).sum::<f64>()
-                    - coeff[4] * v[4];
-                energy += innovation * innovation / 210.0;
-            }
-        }
-        bins[(p.mean as usize / 32).min(7)].push(energy);
-    }
     let mut points = Vec::new();
     let mut sigma_sum = 0.0;
     let mut sigma_count = 0;
-    for (i, energies) in bins.iter_mut().enumerate() {
-        if energies.len() < 3 {
+    for (i, bin) in bins.iter().enumerate() {
+        if bin.len() < 3 {
             continue;
+        }
+        let mut energies = Vec::with_capacity(bin.len());
+        for p in bin {
+            let mut energy = 0.0;
+            for y in 1..16 {
+                for x in 1..15 {
+                    let v = predictors(p, y, x);
+                    let innovation = p.residual[y * 16 + x]
+                        - v[..4].iter().zip(spatial).map(|(a, b)| a * b).sum::<f64>()
+                        - coeff[4] * v[4];
+                    energy += innovation * innovation / 210.0;
+                }
+            }
+            energies.push(energy);
         }
         energies.sort_by(f64::total_cmp);
         // A few leftover texture/ringing blocks must not set an entire band's
@@ -351,9 +350,6 @@ fn estimate(patches: Vec<Patch>) -> Estimate {
     }
 }
 
-/// Select smooth blocks from the least quantized decoded pictures, remove their
-/// fitted low-frequency plane, then fit a causal lag-one AV1 autoregression.
-/// Values are native code units; all estimation and reduction use FP64.
 fn validate_frames(frames: &[Frame<'_>]) -> Result<()> {
     if frames.len() > 16 {
         return Err(Error::Limit("grain frames"));
@@ -393,32 +389,45 @@ fn validate_frames(frames: &[Frame<'_>]) -> Result<()> {
     Ok(())
 }
 
-pub fn measure(frames: &[Frame<'_>]) -> Result<Model> {
-    validate_frames(frames)?;
-    let best = frames
+fn best_quantizer(frames: &[Frame<'_>]) -> Option<f64> {
+    frames
         .iter()
         .filter_map(|f| f.quantizer_step)
-        .min_by(f64::total_cmp);
+        .min_by(f64::total_cmp)
+}
+
+fn select_plane(frames: &[Frame<'_>], plane: usize, best: Option<f64>) -> [Vec<Patch>; 8] {
+    let mut samples = Vec::new();
+    for f in frames {
+        if best.is_some_and(|b| f.quantizer_step.is_none_or(|q| q > b * 1.25)) {
+            continue;
+        }
+        samples.extend(patches(
+            f.planes[plane],
+            f64::from(1_u32 << (f.depth - 8)),
+            (plane != 0).then_some(f.planes[0]),
+        ));
+    }
+    select(samples)
+}
+
+/// Select smooth blocks from the least quantized decoded pictures, remove their
+/// fitted low-frequency plane, then fit a causal lag-one AV1 autoregression.
+/// Values are native code units; all estimation and reduction use FP64.
+pub fn measure(frames: &[Frame<'_>]) -> Result<Model> {
+    validate_frames(frames)?;
+    let best = best_quantizer(frames);
+    let luma = estimate(&select_plane(frames, 0, best));
+    Ok(measure_model(frames, best, luma))
+}
+
+fn measure_model(frames: &[Frame<'_>], best: Option<f64>, luma: Estimate) -> Model {
     let mut g = empty();
-    let mut luma_sigma = 0.0;
+    let luma_sigma = luma.sigma;
     g.flags.set_overlap_flag(1);
     g.flags.set_update_grain(1);
-    for plane in 0..3 {
-        let mut samples = Vec::new();
-        for f in frames {
-            if best.is_some_and(|b| f.quantizer_step.is_none_or(|q| q > b * 1.25)) {
-                continue;
-            }
-            samples.extend(patches(
-                f.planes[plane],
-                f64::from(1_u32 << (f.depth - 8)),
-                (plane != 0).then_some(f.planes[0]),
-            ));
-        }
-        let estimate = estimate(samples);
-        if plane == 0 {
-            luma_sigma = estimate.sigma;
-        }
+    let chroma = (1..3).map(|plane| estimate(&select_plane(frames, plane, best)));
+    for (plane, estimate) in std::iter::once(luma).chain(chroma).enumerate() {
         let points = estimate.points;
         let (n, x, y, ar): (&mut u8, &mut [u8], &mut [u8], &mut [i8]) = match plane {
             0 => (
@@ -451,7 +460,7 @@ pub fn measure(frames: &[Frame<'_>]) -> Result<Model> {
             ar[4] = ((relation * 128.0).round().clamp(-128.0, 127.0) as i32 + 128) as u8 as i8;
         }
     }
-    Ok(g)
+    g
 }
 
 /// The file's own fine texture in flat areas, per brightness bin of 32 eight-bit codes: the
@@ -460,39 +469,41 @@ pub fn measure(frames: &[Frame<'_>]) -> Result<Model> {
 /// (the lower one on a tie); with no measured bin every value is zero.
 pub fn floor(frames: &[Frame<'_>]) -> Result<[f64; 8]> {
     validate_frames(frames)?;
-    let best = frames
-        .iter()
-        .filter_map(|f| f.quantizer_step)
-        .min_by(f64::total_cmp);
-    let mut samples = Vec::new();
-    for f in frames {
-        if best.is_some_and(|b| f.quantizer_step.is_none_or(|q| q > b * 1.25)) {
-            continue;
+    let bins = select_plane(frames, 0, best_quantizer(frames));
+    Ok(floor_from_selected(&bins))
+}
+
+/// Measures both the grain model and the flat-area texture with one luma patch selection.
+pub fn measure_with_floor(frames: &[Frame<'_>]) -> Result<(Model, [f64; 8])> {
+    validate_frames(frames)?;
+    let best = best_quantizer(frames);
+    let (luma, floor) = {
+        let bins = select_plane(frames, 0, best);
+        (estimate(&bins), floor_from_selected(&bins))
+    };
+    Ok((measure_model(frames, best, luma), floor))
+}
+
+fn floor_from_selected(bins: &[Vec<Patch>; 8]) -> [f64; 8] {
+    let measured: [Option<f64>; 8] = bins.each_ref().map(|bin| {
+        let n = bin.len();
+        if n < 3 {
+            return None;
         }
-        samples.extend(patches(
-            f.planes[0],
-            f64::from(1_u32 << (f.depth - 8)),
-            None,
-        ));
-    }
-    let sigmas: [Vec<f64>; 8] = select(samples).map(|bin| {
-        bin.iter()
+        let mut sigmas: Vec<_> = bin
+            .iter()
             .map(|p| (p.residual.iter().map(|v| v * v).sum::<f64>() / 256.0).sqrt())
-            .collect()
+            .collect();
+        sigmas.sort_by(f64::total_cmp);
+        Some((sigmas[(n - 1) / 2] + sigmas[n / 2]) / 2.0)
     });
-    let measured: [Option<f64>; 8] = std::array::from_fn(|i| {
-        let mut v = sigmas[i].clone();
-        v.sort_by(f64::total_cmp);
-        let n = v.len();
-        (n >= 3).then(|| (v[(n - 1) / 2] + v[n / 2]) / 2.0)
-    });
-    Ok(std::array::from_fn(|i| {
+    std::array::from_fn(|i| {
         (0..8)
             .filter(|&k| measured[k].is_some())
             .min_by_key(|&k| (k.abs_diff(i), k))
             .and_then(|k| measured[k])
             .unwrap_or(0.0)
-    }))
+    })
 }
 
 /// Restore only the estimated missing amplitude. Remaining = measured*(1-loss).
