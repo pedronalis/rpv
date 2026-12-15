@@ -2671,7 +2671,9 @@ fn frame_from_bytes(
         d.unmap_memory(memory);
         let pool = d
             .create_command_pool(
-                &vk::CommandPoolCreateInfo::default().queue_family_index(ctx.compute_family),
+                &vk::CommandPoolCreateInfo::default()
+                    .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER)
+                    .queue_family_index(ctx.compute_family),
                 None,
             )
             .unwrap();
@@ -2936,7 +2938,9 @@ fn synth_canvas_camera_matches_direct_lanczos_and_letterbox() {
         }
         let pool = d
             .create_command_pool(
-                &vk::CommandPoolCreateInfo::default().queue_family_index(ctx.compute_family),
+                &vk::CommandPoolCreateInfo::default()
+                    .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER)
+                    .queue_family_index(ctx.compute_family),
                 None,
             )
             .unwrap();
@@ -4682,4 +4686,550 @@ fn camflow_recovers_cleanly_from_still_to_pan() {
         bg_err.0 < 2.0,
         "recovered pan synthesis diverged from shifted background: {bg_err:?}"
     );
+}
+
+#[test]
+#[ignore = "flow accelerator; run under the GPU guard"]
+fn synth_canvas_camflow_f16_matches_reference_on_parallax() {
+    ensure_camflow_bundle();
+    use ash::vk;
+    use rpv_vkvideo::CanvasTarget;
+
+    let ctx = Arc::new(DeviceContext::headless().unwrap());
+    let (src_w, src_h) = (1920usize, 1080usize);
+    let (cw, ch) = (2560u32, 1440u32);
+    let mut motion = Motion::new(&ctx, src_w as u32, src_h as u32, 41_708_333).unwrap();
+    motion.enable_bench_probe().unwrap();
+    motion.set_hold_above(1.8);
+    motion.prepare(false, None).unwrap();
+
+    let f32_to_f16 = |v: f32| -> u16 {
+        let bits = v.to_bits();
+        let sign = ((bits >> 16) & 0x8000) as u16;
+        let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+        let mant = (bits >> 13) & 0x3ff;
+        if exp <= 0 {
+            sign
+        } else if exp >= 31 {
+            sign | 0x7c00
+        } else {
+            sign | ((exp as u16) << 10) | (mant as u16)
+        }
+    };
+    let f16_to_f32 = |h: u16| -> f32 {
+        let sign = u32::from(h & 0x8000) << 16;
+        let exp = u32::from((h >> 10) & 0x1f);
+        let mant = u32::from(h & 0x3ff);
+        let bits = if exp == 0 {
+            if mant == 0 {
+                sign
+            } else {
+                let mut m = mant;
+                let mut e = 127 - 14;
+                while (m & 0x400) == 0 {
+                    m <<= 1;
+                    e -= 1;
+                }
+                sign | (e << 23) | ((m & 0x3ff) << 13)
+            }
+        } else if exp == 31 {
+            sign | 0x7f80_0000 | (mant << 13)
+        } else {
+            sign | ((exp + 127 - 15) << 23) | (mant << 13)
+        };
+        f32::from_bits(bits)
+    };
+
+    // Subpixel pan (bg shifts +7.3, -2.5; bottom 16% foreground parallax band shifts +11.1, -3.5) +
+    // thin 2px fixed HUD line + moving character + deterministic native grain.
+    let make = |idx: usize| {
+        let fidx = idx as f64;
+        picture(
+            src_w,
+            src_h,
+            false,
+            idx as i64,
+            &|x, y| {
+                if (900..902).contains(&y) && (300..1620).contains(&x) {
+                    return 235.0;
+                }
+                let cx = 860.0 + fidx * 2.0;
+                let cy = 440.0;
+                if ((x as f64 - cx).hypot(y as f64 - cy)) < 64.0 {
+                    return if ((x + y + idx * 5) / 14) & 1 == 0 {
+                        92.0
+                    } else {
+                        162.0
+                    };
+                }
+                let (sx, sy, amp) = if y >= 910 {
+                    (11.1 * fidx, -3.5 * fidx, 0.35f64)
+                } else {
+                    (7.3 * fidx, -2.5 * fidx, 1.0f64)
+                };
+                let wx = x as f64 - sx;
+                let wy = y as f64 - sy;
+                let g = ((grain(wx.round() as i64, wy.round() as i64, 7) - 127.5) / 255.0) * 18.0;
+                (118.0 + amp * ((waves(wx, wy) - 120.0) + g) as f64).clamp(16.0, 235.0) as f32
+            },
+            &|_, _, _| 128.0,
+        )
+    };
+
+    let fa = motion.upload(&make(0)).unwrap();
+    let fb = motion.upload(&make(1)).unwrap();
+    let _ = motion.take_bench_timings().unwrap();
+    let pair = motion
+        .analyze_with_detail(&fa, &fb, rpv_vkvideo::AnalysisDetail::CameraOnly)
+        .unwrap();
+    let _ = motion.take_bench_timings().unwrap();
+    assert_eq!(pair.stats.verdict(), rpv_vkvideo::PairVerdict::Motion);
+    assert!(motion.camflow_ran(&pair), "PanParallax must run CamFlow");
+
+    let d = &ctx.device;
+    let m = unsafe { ctx.instance.get_physical_device_memory_properties(ctx.pdev) };
+    let find_mem = |req: vk::MemoryRequirements, flags: vk::MemoryPropertyFlags| -> u32 {
+        (0..m.memory_type_count)
+            .find(|&i| {
+                req.memory_type_bits & (1 << i) != 0
+                    && m.memory_types[i as usize].property_flags.contains(flags)
+            })
+            .unwrap()
+    };
+    let make_img = |fmt: vk::Format, usage: vk::ImageUsageFlags| unsafe {
+        let img = d
+            .create_image(
+                &vk::ImageCreateInfo::default()
+                    .image_type(vk::ImageType::TYPE_2D)
+                    .format(fmt)
+                    .extent(vk::Extent3D {
+                        width: cw,
+                        height: ch,
+                        depth: 1,
+                    })
+                    .mip_levels(1)
+                    .array_layers(1)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .tiling(vk::ImageTiling::OPTIMAL)
+                    .usage(usage)
+                    .initial_layout(vk::ImageLayout::UNDEFINED),
+                None,
+            )
+            .unwrap();
+        let req = d.get_image_memory_requirements(img);
+        let ty = find_mem(req, vk::MemoryPropertyFlags::DEVICE_LOCAL);
+        let mem = d
+            .allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(req.size)
+                    .memory_type_index(ty),
+                None,
+            )
+            .unwrap();
+        d.bind_image_memory(img, mem, 0).unwrap();
+        let view = d
+            .create_image_view(
+                &vk::ImageViewCreateInfo::default()
+                    .image(img)
+                    .view_type(vk::ImageViewType::TYPE_2D)
+                    .format(fmt)
+                    .subresource_range(
+                        vk::ImageSubresourceRange::default()
+                            .aspect_mask(vk::ImageAspectFlags::COLOR)
+                            .level_count(1)
+                            .layer_count(1),
+                    ),
+                None,
+            )
+            .unwrap();
+        (img, mem, view)
+    };
+    let make_stage = |size: u64, usage: vk::BufferUsageFlags| unsafe {
+        let buf = d
+            .create_buffer(&vk::BufferCreateInfo::default().size(size).usage(usage), None)
+            .unwrap();
+        let req = d.get_buffer_memory_requirements(buf);
+        let ty = find_mem(
+            req,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+        );
+        let mem = d
+            .allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(req.size)
+                    .memory_type_index(ty),
+                None,
+            )
+            .unwrap();
+        d.bind_buffer_memory(buf, mem, 0).unwrap();
+        (buf, mem)
+    };
+
+    let (img_a, mem_a, view_a) = make_img(
+        vk::Format::R16G16B16A16_SFLOAT,
+        vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+    );
+    let (img_b, mem_b, view_b) = make_img(
+        vk::Format::R16G16B16A16_SFLOAT,
+        vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+    );
+    let (img_d16, mem_d16, view_d16) = make_img(
+        vk::Format::R16G16B16A16_SFLOAT,
+        vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_SRC,
+    );
+    let (img_d32, mem_d32, view_d32) = make_img(
+        vk::Format::R32G32B32A32_SFLOAT,
+        vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_SRC,
+    );
+
+    let px_count = cw as usize * ch as usize;
+    let bytes_16 = (px_count * 8) as u64;
+    let bytes_32 = (px_count * 16) as u64;
+    let (stage_a, smem_a) = make_stage(bytes_16, vk::BufferUsageFlags::TRANSFER_SRC);
+    let (stage_b, smem_b) = make_stage(bytes_16, vk::BufferUsageFlags::TRANSFER_SRC);
+    let (stage_out16, smem_out16) = make_stage(bytes_16, vk::BufferUsageFlags::TRANSFER_DST);
+    let (stage_out32, smem_out32) = make_stage(bytes_32, vk::BufferUsageFlags::TRANSFER_DST);
+
+    let seed_bytes = |shift_x: f32, shift_y: f32| -> Vec<u16> {
+        let mut out = Vec::with_capacity(px_count * 4);
+        let one = f32_to_f16(1.0);
+        for y in 0..ch as usize {
+            for x in 0..cw as usize {
+                let wx = x as f32 * (src_w as f32 / cw as f32) - shift_x;
+                let wy = y as f32 * (src_h as f32 / ch as f32) - shift_y;
+                let base = 0.45
+                    + 0.25 * (wx * 0.031 + (wy * 0.017).sin()).sin()
+                    + 0.12 * (wy * 0.047).cos();
+                let line = if y >= 1199 && y <= 1202 && (400..2160).contains(&x) {
+                    0.92
+                } else {
+                    base
+                };
+                out.push(f32_to_f16(line.clamp(0.02, 0.96)));
+                out.push(f32_to_f16((line * 0.9 + 0.05).clamp(0.02, 0.96)));
+                out.push(f32_to_f16((line * 0.8 + 0.08).clamp(0.02, 0.96)));
+                out.push(one);
+            }
+        }
+        out
+    };
+    let data_a = seed_bytes(0.0, 0.0);
+    let data_b = seed_bytes(7.3, -2.5);
+
+    unsafe {
+        for (mem, data) in [(smem_a, &data_a), (smem_b, &data_b)] {
+            let p = d
+                .map_memory(mem, 0, bytes_16, vk::MemoryMapFlags::empty())
+                .unwrap()
+                .cast::<u16>();
+            std::ptr::copy_nonoverlapping(data.as_ptr(), p, data.len());
+            d.unmap_memory(mem);
+        }
+        let pool = d
+            .create_command_pool(
+                &vk::CommandPoolCreateInfo::default()
+                    .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER)
+                    .queue_family_index(ctx.compute_family),
+                None,
+            )
+            .unwrap();
+        let cmd = d
+            .allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(pool)
+                    .command_buffer_count(1),
+            )
+            .unwrap()[0];
+        let fence = d.create_fence(&vk::FenceCreateInfo::default(), None).unwrap();
+
+        let submit_wait = |cb: vk::CommandBuffer| {
+            let queue = d.get_device_queue(ctx.compute_family, 0);
+            let _lock = ctx.lock_queue(queue);
+            d.queue_submit(
+                queue,
+                &[vk::SubmitInfo::default().command_buffers(&[cb])],
+                fence,
+            )
+            .unwrap();
+            drop(_lock);
+            d.wait_for_fences(&[fence], true, u64::MAX).unwrap();
+            d.reset_fences(&[fence]).unwrap();
+        };
+
+        d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default())
+            .unwrap();
+        for (img, buf) in [(img_a, stage_a), (img_b, stage_b)] {
+            let bar = [vk::ImageMemoryBarrier2::default()
+                .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                .old_layout(vk::ImageLayout::UNDEFINED)
+                .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .image(img)
+                .subresource_range(
+                    vk::ImageSubresourceRange::default()
+                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .level_count(1)
+                        .layer_count(1),
+                )];
+            d.cmd_pipeline_barrier2(
+                cmd,
+                &vk::DependencyInfo::default().image_memory_barriers(&bar),
+            );
+            d.cmd_copy_buffer_to_image(
+                cmd,
+                buf,
+                img,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &[vk::BufferImageCopy::default()
+                    .image_subresource(
+                        vk::ImageSubresourceLayers::default()
+                            .aspect_mask(vk::ImageAspectFlags::COLOR)
+                            .layer_count(1),
+                    )
+                    .image_extent(vk::Extent3D {
+                        width: cw,
+                        height: ch,
+                        depth: 1,
+                    })],
+            );
+            let to_gen = [vk::ImageMemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                .dst_access_mask(vk::AccessFlags2::SHADER_READ)
+                .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .new_layout(vk::ImageLayout::GENERAL)
+                .image(img)
+                .subresource_range(
+                    vk::ImageSubresourceRange::default()
+                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .level_count(1)
+                        .layer_count(1),
+                )];
+            d.cmd_pipeline_barrier2(
+                cmd,
+                &vk::DependencyInfo::default().image_memory_barriers(&to_gen),
+            );
+        }
+        d.end_command_buffer(cmd).unwrap();
+        submit_wait(cmd);
+
+        let run_target = |m: &mut Motion, dst_img: vk::Image, dst_view: vk::ImageView, dst_fp16: bool, dst_buf: vk::Buffer| {
+            d.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())
+                .unwrap();
+            d.begin_command_buffer(
+                cmd,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )
+            .unwrap();
+            let hold = m
+                .record_synth_canvas(
+                    cmd,
+                    &pair,
+                    &fa,
+                    &fb,
+                    &fa,
+                    &fb,
+                    CanvasTarget {
+                        a_view: view_a,
+                        b_view: view_b,
+                        dst_image: dst_img,
+                        dst_view,
+                        canvas: [cw, ch],
+                        origin: [0, 20],
+                        output: [cw, ch - 40],
+                        black_nits: 0.0,
+                        dst_fp16,
+                    },
+                    0.5,
+                    [0.25, -0.15],
+                    [0.0, 0.0],
+                    false,
+                )
+                .unwrap();
+            let to_src = [vk::ImageMemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)
+                .old_layout(vk::ImageLayout::GENERAL)
+                .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                .image(dst_img)
+                .subresource_range(
+                    vk::ImageSubresourceRange::default()
+                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .level_count(1)
+                        .layer_count(1),
+                )];
+            d.cmd_pipeline_barrier2(
+                cmd,
+                &vk::DependencyInfo::default().image_memory_barriers(&to_src),
+            );
+            d.cmd_copy_image_to_buffer(
+                cmd,
+                dst_img,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                dst_buf,
+                &[vk::BufferImageCopy::default()
+                    .image_subresource(
+                        vk::ImageSubresourceLayers::default()
+                            .aspect_mask(vk::ImageAspectFlags::COLOR)
+                            .layer_count(1),
+                    )
+                    .image_extent(vk::Extent3D {
+                        width: cw,
+                        height: ch,
+                        depth: 1,
+                    })],
+            );
+            d.end_command_buffer(cmd).unwrap();
+            submit_wait(cmd);
+            drop(hold);
+        };
+
+        run_target(&mut motion, img_d16, view_d16, true, stage_out16);
+        let _ = motion.take_bench_timings().unwrap();
+        run_target(&mut motion, img_d32, view_d32, false, stage_out32);
+        let _ = motion.take_bench_timings().unwrap();
+
+        let p16 = d
+            .map_memory(smem_out16, 0, bytes_16, vk::MemoryMapFlags::empty())
+            .unwrap()
+            .cast::<u16>();
+        let p32 = d
+            .map_memory(smem_out32, 0, bytes_32, vk::MemoryMapFlags::empty())
+            .unwrap()
+            .cast::<f32>();
+        let out16 = std::slice::from_raw_parts(p16, px_count * 4);
+        let out32 = std::slice::from_raw_parts(p32, px_count * 4);
+        let mut max_abs = 0.0f32;
+        for i in 0..px_count {
+            for c in 0..3 {
+                let diff = (f16_to_f32(out16[i * 4 + c]) - out32[i * 4 + c]).abs();
+                max_abs = max_abs.max(diff);
+            }
+        }
+        // Letterbox rows y < 20 must be exact black (0.0).
+        for y in 0..20usize {
+            for x in 0..cw as usize {
+                let off = (y * cw as usize + x) * 4;
+                assert_eq!(out32[off], 0.0, "letterbox pixel ({x},{y}) non-black");
+            }
+        }
+        d.unmap_memory(smem_out16);
+        d.unmap_memory(smem_out32);
+
+        // Warm 1440p steady-state timing probe (>= 500 ms continuous GPU load to lock P0 clock).
+        let warm_deadline = std::time::Instant::now() + std::time::Duration::from_millis(550);
+        let mut warm_n = 0usize;
+        while warm_n < 16 || std::time::Instant::now() < warm_deadline {
+            d.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())
+                .unwrap();
+            d.begin_command_buffer(
+                cmd,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )
+            .unwrap();
+            let hold = motion
+                .record_synth_canvas(
+                    cmd,
+                    &pair,
+                    &fa,
+                    &fb,
+                    &fa,
+                    &fb,
+                    CanvasTarget {
+                        a_view: view_a,
+                        b_view: view_b,
+                        dst_image: img_d16,
+                        dst_view: view_d16,
+                        canvas: [cw, ch],
+                        origin: [0, 0],
+                        output: [cw, ch],
+                        black_nits: 0.0,
+                        dst_fp16: true,
+                    },
+                    0.5,
+                    [0.25, -0.15],
+                    [0.0, 0.0],
+                    false,
+                )
+                .unwrap();
+            d.end_command_buffer(cmd).unwrap();
+            submit_wait(cmd);
+            drop(hold);
+            let _ = motion.take_bench_timings().unwrap();
+            warm_n += 1;
+        }
+        let mut ms = Vec::with_capacity(20);
+        for _ in 0..20 {
+            d.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())
+                .unwrap();
+            d.begin_command_buffer(
+                cmd,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )
+            .unwrap();
+            let hold = motion
+                .record_synth_canvas(
+                    cmd,
+                    &pair,
+                    &fa,
+                    &fb,
+                    &fa,
+                    &fb,
+                    CanvasTarget {
+                        a_view: view_a,
+                        b_view: view_b,
+                        dst_image: img_d16,
+                        dst_view: view_d16,
+                        canvas: [cw, ch],
+                        origin: [0, 0],
+                        output: [cw, ch],
+                        black_nits: 0.0,
+                        dst_fp16: true,
+                    },
+                    0.5,
+                    [0.25, -0.15],
+                    [0.0, 0.0],
+                    false,
+                )
+                .unwrap();
+            d.end_command_buffer(cmd).unwrap();
+            submit_wait(cmd);
+            drop(hold);
+            let t = motion.take_bench_timings().unwrap();
+            ms.push(t.synth_canvas_ms);
+        }
+        ms.sort_by(|a, b| a.total_cmp(b));
+        let p50 = ms[ms.len() / 2];
+        println!("synth_canvas_camflow_f16 1440p (warm_n={warm_n}): max_abs_f16_vs_f32={max_abs:.6}, warm_p50={p50:.3} ms");
+
+        d.destroy_fence(fence, None);
+        d.destroy_command_pool(pool, None);
+        for (img, mem, view) in [
+            (img_a, mem_a, view_a),
+            (img_b, mem_b, view_b),
+            (img_d16, mem_d16, view_d16),
+            (img_d32, mem_d32, view_d32),
+        ] {
+            d.destroy_image_view(view, None);
+            d.destroy_image(img, None);
+            d.free_memory(mem, None);
+        }
+        for (buf, mem) in [
+            (stage_a, smem_a),
+            (stage_b, smem_b),
+            (stage_out16, smem_out16),
+            (stage_out32, smem_out32),
+        ] {
+            d.destroy_buffer(buf, None);
+            d.free_memory(mem, None);
+        }
+        assert!(max_abs <= 2e-3, "f16 vs f32 parity exceeded 2e-3: {max_abs}");
+        assert!(p50 <= 0.40, "1440p warm_p50 exceeded 0.40 ms target: {p50:.3} ms");
+    }
 }

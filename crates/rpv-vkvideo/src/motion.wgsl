@@ -648,7 +648,10 @@ fn camflow_eval(p_src: vec2<f32>, t: f32) -> CamSample {
  let delta = la * fl.xy + lb * fl.zw;
  let shift = vec2<f32>(pc.shift_x, pc.shift_y);
  let cm = textureSampleLevel(cam_meta_tex, lin_sampler, camflow_uv_meta(q_src), 0.0);
- let fixed_stroke = textureSampleLevel(cam_meta_tex, lin_sampler, camflow_uv_meta(p_src), 0.0).w;
+ var fixed_stroke = cm.w;
+ if (abs(t - 0.5) > 1e-4) {
+  fixed_stroke = textureSampleLevel(cam_meta_tex, lin_sampler, camflow_uv_meta(p_src), 0.0).w;
+ }
  return CamSample(fl.xy - delta - shift, fl.zw - delta - shift, cm.x, cm.y, fixed_stroke);
 }
 
@@ -2382,12 +2385,9 @@ var<workgroup> sc_cam_hb: array<f32, 368>;
 var<workgroup> sc_cam_warp_min: atomic<u32>;
 var<workgroup> sc_cam_warp_max: atomic<u32>;
 
-// 39x41 f16-packed input + f32 horizontal SMEM tile (27.2 KB) for 32x32 synth_canvas_cam_f16 (`pipelines[27]`).
-var<workgroup> sc_cam_f16_rg: array<u32, 1599>;
-var<workgroup> sc_cam_f16_b: array<u32, 1599>;
-var<workgroup> sc_cam_f16_hr: array<f32, 1248>;
-var<workgroup> sc_cam_f16_hg: array<f32, 1248>;
-var<workgroup> sc_cam_f16_hb: array<f32, 1248>;
+// 39x41 f16-packed input + f16-packed horizontal SMEM tile (22.8 KB) for 32x32 synth_canvas_cam_f16 (`pipelines[27]`).
+var<workgroup> sc_cam_f16_tex: array<vec2<u32>, 1599>;
+var<workgroup> sc_cam_f16_h: array<vec2<u32>, 1248>;
 
 fn sc_fill_shared(li: u32, frame: u32, base0: vec2<i32>, frac: vec2<f32>, origin: vec2<i32>, out_size: vec2<i32>) {
  if (li == 0u) {
@@ -2757,6 +2757,14 @@ fn sample_rgb_cam_ar_shared(lid: vec2<u32>, frame: u32, local_px: vec2<i32>, del
  return clamp_rgb_ar(acc, n0, n1, n2, n3);
 }
 
+fn pack_f16_tex(v: vec3<f32>) -> vec2<u32> {
+ return vec2<u32>(pack2x16float(v.rg), pack2x16float(vec2<f32>(v.b, 0.0)));
+}
+
+fn unpack_f16_tex(p: vec2<u32>) -> vec3<f32> {
+ return vec3<f32>(unpack2x16float(p.x), unpack2x16float(p.y).x);
+}
+
 fn sc_cam_f16_fill_shared(li: u32, frame: u32, base0: vec2<i32>, frac: vec2<f32>, origin: vec2<i32>, out_size: vec2<i32>) {
  if (li == 0u) {
   let wx = lanczos_weights(frac.x);
@@ -2769,10 +2777,7 @@ fn sc_cam_f16_fill_shared(li: u32, frame: u32, base0: vec2<i32>, frac: vec2<f32>
   let tx = i % 39u;
   let ty = i / 39u;
   let tap = base0 + vec2<i32>(i32(tx) - 3, i32(ty) - 3);
-  let v = fetch_rgb(frame, tap, origin, out_size);
-  let idx = ty * 41u + tx;
-  sc_cam_f16_rg[idx] = pack2x16float(v.rg);
-  sc_cam_f16_b[idx] = pack2x16float(vec2<f32>(v.b, 0.0));
+  sc_cam_f16_tex[ty * 41u + tx] = pack_f16_tex(fetch_rgb(frame, tap, origin, out_size));
  }
  workgroupBarrier();
  let w0 = sc_cam_wx[0]; let w1 = sc_cam_wx[1]; let w2 = sc_cam_wx[2]; let w3 = sc_cam_wx[3];
@@ -2781,17 +2786,15 @@ fn sc_cam_f16_fill_shared(li: u32, frame: u32, base0: vec2<i32>, frac: vec2<f32>
   let hx = i % 32u;
   let hy = i / 32u;
   let rb = hy * 41u + hx;
-  var acc = w0 * vec3<f32>(unpack2x16float(sc_cam_f16_rg[rb]), unpack2x16float(sc_cam_f16_b[rb]).x);
-  acc += w1 * vec3<f32>(unpack2x16float(sc_cam_f16_rg[rb + 1u]), unpack2x16float(sc_cam_f16_b[rb + 1u]).x);
-  acc += w2 * vec3<f32>(unpack2x16float(sc_cam_f16_rg[rb + 2u]), unpack2x16float(sc_cam_f16_b[rb + 2u]).x);
-  acc += w3 * vec3<f32>(unpack2x16float(sc_cam_f16_rg[rb + 3u]), unpack2x16float(sc_cam_f16_b[rb + 3u]).x);
-  acc += w4 * vec3<f32>(unpack2x16float(sc_cam_f16_rg[rb + 4u]), unpack2x16float(sc_cam_f16_b[rb + 4u]).x);
-  acc += w5 * vec3<f32>(unpack2x16float(sc_cam_f16_rg[rb + 5u]), unpack2x16float(sc_cam_f16_b[rb + 5u]).x);
-  acc += w6 * vec3<f32>(unpack2x16float(sc_cam_f16_rg[rb + 6u]), unpack2x16float(sc_cam_f16_b[rb + 6u]).x);
-  acc += w7 * vec3<f32>(unpack2x16float(sc_cam_f16_rg[rb + 7u]), unpack2x16float(sc_cam_f16_b[rb + 7u]).x);
-  sc_cam_f16_hr[i] = acc.r;
-  sc_cam_f16_hg[i] = acc.g;
-  sc_cam_f16_hb[i] = acc.b;
+  let acc = w0 * unpack_f16_tex(sc_cam_f16_tex[rb])
+   + w1 * unpack_f16_tex(sc_cam_f16_tex[rb + 1u])
+   + w2 * unpack_f16_tex(sc_cam_f16_tex[rb + 2u])
+   + w3 * unpack_f16_tex(sc_cam_f16_tex[rb + 3u])
+   + w4 * unpack_f16_tex(sc_cam_f16_tex[rb + 4u])
+   + w5 * unpack_f16_tex(sc_cam_f16_tex[rb + 5u])
+   + w6 * unpack_f16_tex(sc_cam_f16_tex[rb + 6u])
+   + w7 * unpack_f16_tex(sc_cam_f16_tex[rb + 7u]);
+  sc_cam_f16_h[i] = pack_f16_tex(acc);
  }
  workgroupBarrier();
 }
@@ -2801,19 +2804,19 @@ fn sample_rgb_cam_f16_shared(lxy: vec2<u32>, frame: u32, local_px: vec2<i32>, de
   return fetch_rgb(frame, local_px + vec2<i32>(round(delta)), origin, out_size);
  }
  let h0 = lxy.y * 32u + lxy.x;
- var acc = sc_cam_wy[0] * vec3<f32>(sc_cam_f16_hr[h0], sc_cam_f16_hg[h0], sc_cam_f16_hb[h0]);
- acc += sc_cam_wy[1] * vec3<f32>(sc_cam_f16_hr[h0 + 32u], sc_cam_f16_hg[h0 + 32u], sc_cam_f16_hb[h0 + 32u]);
- acc += sc_cam_wy[2] * vec3<f32>(sc_cam_f16_hr[h0 + 64u], sc_cam_f16_hg[h0 + 64u], sc_cam_f16_hb[h0 + 64u]);
- acc += sc_cam_wy[3] * vec3<f32>(sc_cam_f16_hr[h0 + 96u], sc_cam_f16_hg[h0 + 96u], sc_cam_f16_hb[h0 + 96u]);
- acc += sc_cam_wy[4] * vec3<f32>(sc_cam_f16_hr[h0 + 128u], sc_cam_f16_hg[h0 + 128u], sc_cam_f16_hb[h0 + 128u]);
- acc += sc_cam_wy[5] * vec3<f32>(sc_cam_f16_hr[h0 + 160u], sc_cam_f16_hg[h0 + 160u], sc_cam_f16_hb[h0 + 160u]);
- acc += sc_cam_wy[6] * vec3<f32>(sc_cam_f16_hr[h0 + 192u], sc_cam_f16_hg[h0 + 192u], sc_cam_f16_hb[h0 + 192u]);
- acc += sc_cam_wy[7] * vec3<f32>(sc_cam_f16_hr[h0 + 224u], sc_cam_f16_hg[h0 + 224u], sc_cam_f16_hb[h0 + 224u]);
+ let acc = sc_cam_wy[0] * unpack_f16_tex(sc_cam_f16_h[h0])
+  + sc_cam_wy[1] * unpack_f16_tex(sc_cam_f16_h[h0 + 32u])
+  + sc_cam_wy[2] * unpack_f16_tex(sc_cam_f16_h[h0 + 64u])
+  + sc_cam_wy[3] * unpack_f16_tex(sc_cam_f16_h[h0 + 96u])
+  + sc_cam_wy[4] * unpack_f16_tex(sc_cam_f16_h[h0 + 128u])
+  + sc_cam_wy[5] * unpack_f16_tex(sc_cam_f16_h[h0 + 160u])
+  + sc_cam_wy[6] * unpack_f16_tex(sc_cam_f16_h[h0 + 192u])
+  + sc_cam_wy[7] * unpack_f16_tex(sc_cam_f16_h[h0 + 224u]);
  let base = (lxy.y + 3u) * 41u + (lxy.x + 3u);
- let n0 = vec3<f32>(unpack2x16float(sc_cam_f16_rg[base]), unpack2x16float(sc_cam_f16_b[base]).x);
- let n1 = vec3<f32>(unpack2x16float(sc_cam_f16_rg[base + 1u]), unpack2x16float(sc_cam_f16_b[base + 1u]).x);
- let n2 = vec3<f32>(unpack2x16float(sc_cam_f16_rg[base + 41u]), unpack2x16float(sc_cam_f16_b[base + 41u]).x);
- let n3 = vec3<f32>(unpack2x16float(sc_cam_f16_rg[base + 42u]), unpack2x16float(sc_cam_f16_b[base + 42u]).x);
+ let n0 = unpack_f16_tex(sc_cam_f16_tex[base]);
+ let n1 = unpack_f16_tex(sc_cam_f16_tex[base + 1u]);
+ let n2 = unpack_f16_tex(sc_cam_f16_tex[base + 41u]);
+ let n3 = unpack_f16_tex(sc_cam_f16_tex[base + 42u]);
  return clamp(acc, min(min(n0, n1), min(n2, n3)), max(max(n0, n1), max(n2, n3)));
 }
 
@@ -2822,19 +2825,19 @@ fn sample_rgb_cam_f16_ar_shared(lxy: vec2<u32>, frame: u32, local_px: vec2<i32>,
   return fetch_rgb(frame, local_px + vec2<i32>(round(delta)), origin, out_size);
  }
  let h0 = lxy.y * 32u + lxy.x;
- var acc = sc_cam_wy[0] * vec3<f32>(sc_cam_f16_hr[h0], sc_cam_f16_hg[h0], sc_cam_f16_hb[h0]);
- acc += sc_cam_wy[1] * vec3<f32>(sc_cam_f16_hr[h0 + 32u], sc_cam_f16_hg[h0 + 32u], sc_cam_f16_hb[h0 + 32u]);
- acc += sc_cam_wy[2] * vec3<f32>(sc_cam_f16_hr[h0 + 64u], sc_cam_f16_hg[h0 + 64u], sc_cam_f16_hb[h0 + 64u]);
- acc += sc_cam_wy[3] * vec3<f32>(sc_cam_f16_hr[h0 + 96u], sc_cam_f16_hg[h0 + 96u], sc_cam_f16_hb[h0 + 96u]);
- acc += sc_cam_wy[4] * vec3<f32>(sc_cam_f16_hr[h0 + 128u], sc_cam_f16_hg[h0 + 128u], sc_cam_f16_hb[h0 + 128u]);
- acc += sc_cam_wy[5] * vec3<f32>(sc_cam_f16_hr[h0 + 160u], sc_cam_f16_hg[h0 + 160u], sc_cam_f16_hb[h0 + 160u]);
- acc += sc_cam_wy[6] * vec3<f32>(sc_cam_f16_hr[h0 + 192u], sc_cam_f16_hg[h0 + 192u], sc_cam_f16_hb[h0 + 192u]);
- acc += sc_cam_wy[7] * vec3<f32>(sc_cam_f16_hr[h0 + 224u], sc_cam_f16_hg[h0 + 224u], sc_cam_f16_hb[h0 + 224u]);
+ let acc = sc_cam_wy[0] * unpack_f16_tex(sc_cam_f16_h[h0])
+  + sc_cam_wy[1] * unpack_f16_tex(sc_cam_f16_h[h0 + 32u])
+  + sc_cam_wy[2] * unpack_f16_tex(sc_cam_f16_h[h0 + 64u])
+  + sc_cam_wy[3] * unpack_f16_tex(sc_cam_f16_h[h0 + 96u])
+  + sc_cam_wy[4] * unpack_f16_tex(sc_cam_f16_h[h0 + 128u])
+  + sc_cam_wy[5] * unpack_f16_tex(sc_cam_f16_h[h0 + 160u])
+  + sc_cam_wy[6] * unpack_f16_tex(sc_cam_f16_h[h0 + 192u])
+  + sc_cam_wy[7] * unpack_f16_tex(sc_cam_f16_h[h0 + 224u]);
  let base = (lxy.y + 3u) * 41u + (lxy.x + 3u);
- let n0 = vec3<f32>(unpack2x16float(sc_cam_f16_rg[base]), unpack2x16float(sc_cam_f16_b[base]).x);
- let n1 = vec3<f32>(unpack2x16float(sc_cam_f16_rg[base + 1u]), unpack2x16float(sc_cam_f16_b[base + 1u]).x);
- let n2 = vec3<f32>(unpack2x16float(sc_cam_f16_rg[base + 41u]), unpack2x16float(sc_cam_f16_b[base + 41u]).x);
- let n3 = vec3<f32>(unpack2x16float(sc_cam_f16_rg[base + 42u]), unpack2x16float(sc_cam_f16_b[base + 42u]).x);
+ let n0 = unpack_f16_tex(sc_cam_f16_tex[base]);
+ let n1 = unpack_f16_tex(sc_cam_f16_tex[base + 1u]);
+ let n2 = unpack_f16_tex(sc_cam_f16_tex[base + 41u]);
+ let n3 = unpack_f16_tex(sc_cam_f16_tex[base + 42u]);
  return clamp_rgb_ar(acc, n0, n1, n2, n3);
 }
 
