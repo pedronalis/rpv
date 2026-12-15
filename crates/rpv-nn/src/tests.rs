@@ -2315,7 +2315,7 @@ fn camflow_passes_compile_and_validate() {
                 );
             }
         }
-        if name != "pack_img" {
+        if name != "pack_flow" && name != "pack_meta" {
             assert!(!source.contains("smoothstep"), "{name}");
         }
         let compressed = std::fs::read(dir.join(format!("nn-camflow-{name}.spv.z"))).unwrap();

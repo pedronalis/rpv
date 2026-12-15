@@ -21,7 +21,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-static PASSES: [&[u8]; 20] = [
+static PASSES: [&[u8]; 21] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-camflow-colour.spv.z")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-camflow-input0.spv.z")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-camflow-input1.spv.z")),
@@ -33,7 +33,8 @@ static PASSES: [&[u8]; 20] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-camflow-input3_fp32.spv.z")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-camflow-pack_half.spv.z")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-camflow-prev_flow_down.spv.z")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/nn-camflow-pack_img.spv.z")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-camflow-pack_flow.spv.z")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nn-camflow-pack_meta.spv.z")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-camflow-colour_yuv.spv.z")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-camflow-pack_feat.spv.z")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-camflow-colour_yuv_head0.spv.z")),
@@ -68,7 +69,7 @@ const PUSH_BYTES: usize = 64;
 const IMG_SETS: usize = 8;
 
 /// Buffer indices inside [`CamFlow::buffers`]:
-/// TMP_RGB, TMP_FEAT, PRM[0..4], PREV[0..2], HALF_FLOW, HALF_M, HALF_R, SRC_BUF.
+/// TMP_RGB, TMP_FEAT, PRM[0..4], PREV[0..2], HALF_FLOW, HALF_M, HALF_R, SRC_BUF, NR_BUF, [CNN3_WT].
 const TMP_RGB: usize = 0;
 const TMP_FEAT: usize = 1;
 const PRM: usize = 2;
@@ -77,6 +78,8 @@ const HALF_FLOW: usize = 8;
 const HALF_M: usize = 9;
 const HALF_R: usize = 10;
 const SRC_BUF: usize = 11;
+const NR_BUF: usize = 12;
+const CNN3_WT: usize = 13;
 
 fn listed_manifest_hash() -> Option<[u8; 32]> {
     include_str!("../models.sha256").lines().find_map(|line| {
@@ -459,8 +462,10 @@ pub struct CamFlow {
     sets_pack_feat: [vk::DescriptorSet; 2],
     feat_cnn3_stage: StagePipe,
     sets_feat_cnn3: [vk::DescriptorSet; 2],
-    img_pack_stage: StagePipe,
-    img_pack_sets: Vec<[vk::DescriptorSet; 2]>,
+    flow_pack_stage: StagePipe,
+    flow_pack_sets: Vec<[vk::DescriptorSet; 2]>,
+    meta_pack_stage: StagePipe,
+    meta_pack_sets: Vec<[vk::DescriptorSet; 2]>,
     img_pack_next: usize,
     size: [u32; 2],
     internal: [u32; 2],
@@ -662,7 +667,7 @@ impl CamFlow {
         let half_texels = u64::from(pw / 2) * u64::from(ph / 2);
         let prev_bytes = u64::from(pw / 16) * u64::from(ph / 16) * 16;
         let mut aux = OwnedBufs::new(owner.clone());
-        let aux_sizes: [u64; 12] = [
+        let aux_sizes: [u64; 13] = [
             quads(pw, ph),
             feat_bytes,
             parts[1].params.len() as u64 * 4,
@@ -675,6 +680,7 @@ impl CamFlow {
             half_texels * 4,
             half_texels * 4,
             quads(w, h),
+            (w.div_ceil(2) as u64) * (h.div_ceil(2) as u64) * 4,
         ];
         for bytes in aux_sizes {
             create_checked(bytes, &mut aux, &mut used)?;
@@ -770,6 +776,7 @@ impl CamFlow {
             HALF_M,
             HALF_R,
             SRC_BUF,
+            NR_BUF,
         ] {
             aux.bufs[i].1 = allocate_for(&*owner, aux.bufs[i].0, &local)?;
         }
@@ -826,10 +833,10 @@ impl CamFlow {
                 batch.push(aux.bufs[PRM + i].0, param_bytes(p));
             }
             if let Some(ref w) = cnn3_wt_words {
-                aux.bufs[12].1 = allocate_for(&*owner, aux.bufs[12].0, &local)?;
+                aux.bufs[CNN3_WT].1 = allocate_for(&*owner, aux.bufs[CNN3_WT].0, &local)?;
                 let wb: &[u8] =
                     unsafe { std::slice::from_raw_parts(w.as_ptr().cast::<u8>(), w.len() * 4) };
-                batch.push(aux.bufs[12].0, wb);
+                batch.push(aux.bufs[CNN3_WT].0, wb);
             }
             batch.execute(&*owner)?;
         } else {
@@ -852,7 +859,7 @@ impl CamFlow {
             if let Some(ref w) = cnn3_wt_words {
                 let wb: &[u8] =
                     unsafe { std::slice::from_raw_parts(w.as_ptr().cast::<u8>(), w.len() * 4) };
-                aux.bufs[12].1 = crate::exec::upload_initial(&*owner, aux.bufs[12].0, wb)?;
+                aux.bufs[CNN3_WT].1 = crate::exec::upload_initial(&*owner, aux.bufs[CNN3_WT].0, wb)?;
             }
         }
 
@@ -969,7 +976,8 @@ impl CamFlow {
         let mut yuv_head0_stage = StagePipe::empty();
         let mut feat_stage = StagePipe::empty();
         let mut feat_cnn3_stage = StagePipe::empty();
-        let mut img_pack_stage = StagePipe::empty();
+        let mut flow_pack_stage = StagePipe::empty();
+        let mut meta_pack_stage = StagePipe::empty();
 
         let compile = |code: &[u8], layout: vk::PipelineLayout| -> Result<vk::Pipeline> {
             let cache_guard = owner
@@ -1153,7 +1161,7 @@ impl CamFlow {
                 let pass_idx = if fp32 {
                     5 + i
                 } else if block_pad32[i] {
-                    16 + i
+                    17 + i
                 } else {
                     1 + i
                 };
@@ -1293,7 +1301,7 @@ impl CamFlow {
             // 4. colour_yuv stage (2 SAMPLED_IMAGE + 1 STORAGE_BUFFER + 1 STORAGE_IMAGE)
             (yuv_stage.set_layout, yuv_stage.layout) =
                 make_layouts(&[(0, tex_ty), (1, tex_ty), (2, st_ty), (3, si_ty)])?;
-            yuv_stage.pipeline = compile(PASSES[12], yuv_stage.layout)?;
+            yuv_stage.pipeline = compile(PASSES[13], yuv_stage.layout)?;
             let yuv_total = (2 * FRAME_IN_SETS) as u32;
             yuv_stage.pool = unsafe {
                 d.create_descriptor_pool(
@@ -1345,7 +1353,7 @@ impl CamFlow {
                     ],
                     PUSH_BYTES + 16,
                 )?;
-                yuv_head0_stage.pipeline = compile(PASSES[14], yuv_head0_stage.layout)?;
+                yuv_head0_stage.pipeline = compile(PASSES[15], yuv_head0_stage.layout)?;
                 yuv_head0_stage.pool = unsafe {
                     d.create_descriptor_pool(
                         &vk::DescriptorPoolCreateInfo::default()
@@ -1389,7 +1397,7 @@ impl CamFlow {
 
             // 5. pack_feat stage (`pack_feat`: 2 sets)
             (feat_stage.set_layout, feat_stage.layout) = make_layouts(&[(0, st_ty), (1, si_ty)])?;
-            feat_stage.pipeline = compile(PASSES[13], feat_stage.layout)?;
+            feat_stage.pipeline = compile(PASSES[14], feat_stage.layout)?;
             feat_stage.pool = unsafe {
                 d.create_descriptor_pool(
                     &vk::DescriptorPoolCreateInfo::default()
@@ -1424,7 +1432,7 @@ impl CamFlow {
             if let Some(src_buf) = head_cnn3_src_buf {
                 (feat_cnn3_stage.set_layout, feat_cnn3_stage.layout) =
                     make_layouts(&[(0, st_ty), (1, st_ty), (2, si_ty)])?;
-                feat_cnn3_stage.pipeline = compile(PASSES[15], feat_cnn3_stage.layout)?;
+                feat_cnn3_stage.pipeline = compile(PASSES[16], feat_cnn3_stage.layout)?;
                 feat_cnn3_stage.pool = unsafe {
                     d.create_descriptor_pool(
                         &vk::DescriptorPoolCreateInfo::default()
@@ -1442,7 +1450,7 @@ impl CamFlow {
                 };
                 let fc = alloc_sets(feat_cnn3_stage.pool, feat_cnn3_stage.set_layout, 2)?;
                 for (k, &s) in fc.iter().enumerate() {
-                    write_bufs(s, &[(0, src_buf), (1, b(12))]);
+                    write_bufs(s, &[(0, src_buf), (1, b(CNN3_WT))]);
                     let inf = [vk::DescriptorImageInfo::default()
                         .image_view(feat_v[k])
                         .image_layout(vk::ImageLayout::GENERAL)];
@@ -1456,8 +1464,8 @@ impl CamFlow {
                 sets_feat_cnn3 = [fc[0], fc[1]];
             }
 
-            // 6. pack_img stage (`pack_img`: 2 SAMPLED_IMAGE + 4 STORAGE_BUFFER + 2 STORAGE_IMAGE + 1 SAMPLER)
-            (img_pack_stage.set_layout, img_pack_stage.layout) = make_layouts(&[
+            // 6a. pack_flow stage (`pack_flow`: 2 SAMPLED_IMAGE + 5 STORAGE_BUFFER + 1 STORAGE_IMAGE + 1 SAMPLER)
+            (flow_pack_stage.set_layout, flow_pack_stage.layout) = make_layouts(&[
                 (0, tex_ty),
                 (1, tex_ty),
                 (4, st_ty),
@@ -1465,12 +1473,12 @@ impl CamFlow {
                 (6, st_ty),
                 (7, st_ty),
                 (8, si_ty),
-                (9, si_ty),
+                (9, st_ty),
                 (10, smp_ty),
             ])?;
-            img_pack_stage.pipeline = compile(PASSES[11], img_pack_stage.layout)?;
+            flow_pack_stage.pipeline = compile(PASSES[11], flow_pack_stage.layout)?;
             let img_total = (2 * IMG_SETS) as u32;
-            img_pack_stage.pool = unsafe {
+            flow_pack_stage.pool = unsafe {
                 d.create_descriptor_pool(
                     &vk::DescriptorPoolCreateInfo::default()
                         .max_sets(img_total)
@@ -1480,10 +1488,10 @@ impl CamFlow {
                                 .descriptor_count(2 * img_total),
                             vk::DescriptorPoolSize::default()
                                 .ty(st_ty)
-                                .descriptor_count(4 * img_total),
+                                .descriptor_count(5 * img_total),
                             vk::DescriptorPoolSize::default()
                                 .ty(si_ty)
-                                .descriptor_count(2 * img_total),
+                                .descriptor_count(img_total),
                             vk::DescriptorPoolSize::default()
                                 .ty(smp_ty)
                                 .descriptor_count(img_total),
@@ -1491,15 +1499,15 @@ impl CamFlow {
                     None,
                 )?
             };
-            let mut iit = alloc_sets(
-                img_pack_stage.pool,
-                img_pack_stage.set_layout,
+            let mut fit = alloc_sets(
+                flow_pack_stage.pool,
+                flow_pack_stage.set_layout,
                 img_total as usize,
             )?
             .into_iter();
-            let mut img_pack_sets = Vec::with_capacity(IMG_SETS);
+            let mut flow_pack_sets = Vec::with_capacity(IMG_SETS);
             for _ in 0..IMG_SETS {
-                let pair = [iit.next().unwrap(), iit.next().unwrap()];
+                let pair = [fit.next().unwrap(), fit.next().unwrap()];
                 for (ab, &s) in pair.iter().enumerate() {
                     let (s0, s1) = (ab, 1 - ab);
                     write_texs(s, &[(0, pic_v[s0]), (1, pic_v[s1])]);
@@ -1510,6 +1518,7 @@ impl CamFlow {
                             (5, blocks[1].output().0),
                             (6, blocks[2].output().0),
                             (7, blocks[3].output().0),
+                            (9, b(NR_BUF)),
                         ],
                     );
                     let ws = [vk::WriteDescriptorSet::default()
@@ -1519,7 +1528,61 @@ impl CamFlow {
                         .image_info(&smp_inf)];
                     unsafe { d.update_descriptor_sets(&ws, &[]) };
                 }
-                img_pack_sets.push(pair);
+                flow_pack_sets.push(pair);
+            }
+
+            // 6b. pack_meta stage (`pack_meta`: 2 SAMPLED_IMAGE + 2 STORAGE_BUFFER + 1 STORAGE_IMAGE + 1 SAMPLER)
+            (meta_pack_stage.set_layout, meta_pack_stage.layout) = make_layouts(&[
+                (0, tex_ty),
+                (1, tex_ty),
+                (7, st_ty),
+                (8, st_ty),
+                (9, si_ty),
+                (10, smp_ty),
+            ])?;
+            meta_pack_stage.pipeline = compile(PASSES[12], meta_pack_stage.layout)?;
+            meta_pack_stage.pool = unsafe {
+                d.create_descriptor_pool(
+                    &vk::DescriptorPoolCreateInfo::default()
+                        .max_sets(img_total)
+                        .pool_sizes(&[
+                            vk::DescriptorPoolSize::default()
+                                .ty(tex_ty)
+                                .descriptor_count(2 * img_total),
+                            vk::DescriptorPoolSize::default()
+                                .ty(st_ty)
+                                .descriptor_count(2 * img_total),
+                            vk::DescriptorPoolSize::default()
+                                .ty(si_ty)
+                                .descriptor_count(img_total),
+                            vk::DescriptorPoolSize::default()
+                                .ty(smp_ty)
+                                .descriptor_count(img_total),
+                        ]),
+                    None,
+                )?
+            };
+            let mut mit = alloc_sets(
+                meta_pack_stage.pool,
+                meta_pack_stage.set_layout,
+                img_total as usize,
+            )?
+            .into_iter();
+            let mut meta_pack_sets = Vec::with_capacity(IMG_SETS);
+            for _ in 0..IMG_SETS {
+                let pair = [mit.next().unwrap(), mit.next().unwrap()];
+                for (ab, &s) in pair.iter().enumerate() {
+                    let (s0, s1) = (ab, 1 - ab);
+                    write_texs(s, &[(0, pic_v[s0]), (1, pic_v[s1])]);
+                    write_bufs(s, &[(7, blocks[3].output().0), (8, b(NR_BUF))]);
+                    let ws = [vk::WriteDescriptorSet::default()
+                        .dst_set(s)
+                        .dst_binding(10)
+                        .descriptor_type(smp_ty)
+                        .image_info(&smp_inf)];
+                    unsafe { d.update_descriptor_sets(&ws, &[]) };
+                }
+                meta_pack_sets.push(pair);
             }
 
             Ok((
@@ -1532,7 +1595,8 @@ impl CamFlow {
                 yuv_head0_sets,
                 [fs[0], fs[1]],
                 sets_feat_cnn3,
-                img_pack_sets,
+                flow_pack_sets,
+                meta_pack_sets,
             ))
         })();
 
@@ -1546,7 +1610,8 @@ impl CamFlow {
             yuv_head0_sets,
             sets_pack_feat,
             sets_feat_cnn3,
-            img_pack_sets,
+            flow_pack_sets,
+            meta_pack_sets,
         ) = match init_res {
             Ok(v) => v,
             Err(e) => {
@@ -1565,7 +1630,8 @@ impl CamFlow {
                 yuv_head0_stage.destroy(d);
                 feat_stage.destroy(d);
                 feat_cnn3_stage.destroy(d);
-                img_pack_stage.destroy(d);
+                flow_pack_stage.destroy(d);
+                meta_pack_stage.destroy(d);
                 return Err(e);
             }
         };
@@ -1600,8 +1666,10 @@ impl CamFlow {
             sets_pack_feat,
             feat_cnn3_stage,
             sets_feat_cnn3,
-            img_pack_stage,
-            img_pack_sets,
+            flow_pack_stage,
+            flow_pack_sets,
+            meta_pack_stage,
+            meta_pack_sets,
             img_pack_next: 0,
             size,
             internal: [iw, ih],
@@ -2057,8 +2125,10 @@ impl CamFlow {
                 )?;
             }
 
-            let pack_set = self.img_pack_sets[self.img_pack_next][ab_order];
-            self.img_pack_next = (self.img_pack_next + 1) % self.img_pack_sets.len();
+            let pack_idx = self.img_pack_next;
+            self.img_pack_next = (self.img_pack_next + 1) % self.flow_pack_sets.len();
+            let flow_set = self.flow_pack_sets[pack_idx][ab_order];
+            let meta_set = self.meta_pack_sets[pack_idx][ab_order];
             let flow_inf = [vk::DescriptorImageInfo::default()
                 .image_view(out.flow_view)
                 .image_layout(vk::ImageLayout::GENERAL)];
@@ -2067,16 +2137,18 @@ impl CamFlow {
                 .image_layout(vk::ImageLayout::GENERAL)];
             let writes = [
                 vk::WriteDescriptorSet::default()
-                    .dst_set(pack_set)
+                    .dst_set(flow_set)
                     .dst_binding(8)
                     .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
                     .image_info(&flow_inf),
                 vk::WriteDescriptorSet::default()
-                    .dst_set(pack_set)
+                    .dst_set(meta_set)
                     .dst_binding(9)
                     .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
                     .image_info(&meta_inf),
             ];
+            let flow_w = self.internal[0].div_ceil(2);
+            let flow_h = self.internal[1].div_ceil(2);
             unsafe {
                 d.update_descriptor_sets(&writes, &[]);
                 barrier_compute(&d, cb);
@@ -2101,19 +2173,43 @@ impl CamFlow {
                 d.cmd_bind_pipeline(
                     cb,
                     vk::PipelineBindPoint::COMPUTE,
-                    self.img_pack_stage.pipeline,
+                    self.flow_pack_stage.pipeline,
                 );
                 d.cmd_bind_descriptor_sets(
                     cb,
                     vk::PipelineBindPoint::COMPUTE,
-                    self.img_pack_stage.layout,
+                    self.flow_pack_stage.layout,
                     0,
-                    &[pack_set],
+                    &[flow_set],
                     &[],
                 );
                 d.cmd_push_constants(
                     cb,
-                    self.img_pack_stage.layout,
+                    self.flow_pack_stage.layout,
+                    vk::ShaderStageFlags::COMPUTE,
+                    0,
+                    &push,
+                );
+                d.cmd_dispatch(cb, flow_w.div_ceil(8), flow_h.div_ceil(8), 1);
+
+                barrier_compute(&d, cb);
+
+                d.cmd_bind_pipeline(
+                    cb,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.meta_pack_stage.pipeline,
+                );
+                d.cmd_bind_descriptor_sets(
+                    cb,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.meta_pack_stage.layout,
+                    0,
+                    &[meta_set],
+                    &[],
+                );
+                d.cmd_push_constants(
+                    cb,
+                    self.meta_pack_stage.layout,
                     vk::ShaderStageFlags::COMPUTE,
                     0,
                     &push,
@@ -2730,6 +2826,7 @@ impl Drop for CamFlow {
         self.yuv_head0_stage.destroy(d);
         self.feat_stage.destroy(d);
         self.feat_cnn3_stage.destroy(d);
-        self.img_pack_stage.destroy(d);
+        self.flow_pack_stage.destroy(d);
+        self.meta_pack_stage.destroy(d);
     }
 }
