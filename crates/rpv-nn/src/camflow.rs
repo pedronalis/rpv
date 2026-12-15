@@ -2216,7 +2216,7 @@ impl CamFlow {
                 );
                 d.cmd_dispatch(
                     cb,
-                    self.internal[0].div_ceil(16),
+                    self.internal[0].div_ceil(32),
                     self.internal[1].div_ceil(16),
                     1,
                 );

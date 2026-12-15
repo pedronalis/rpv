@@ -884,12 +884,12 @@ nr_buf[hy * flow_w + hx] = nr_scale;
     out
 }
 
-/// Full-res mask, residual, and fixed-stroke pack (`16x16` workgroup):
+/// Full-res mask, residual, and fixed-stroke pack (`16x16` workgroup covering `32x16` pixels):
 /// - `cam_meta_img` (`rgba8unorm`, size `w x h`): `(sigmoid(m), sigmoid(r) * nr, fb_trust=1.0, fixed_stroke)`
 ///   reading `pic0_tex.w` / `pic1_tex.w` precomputed luma, `tmp3` logits, and `nr_buf` from `pack_flow`.
 pub fn pack_meta_wgsl() -> String {
-    let cx = "(f32(id.x) + 0.5) * 0.5 - 0.5";
-    let cy = "(f32(id.y) + 0.5) * 0.5 - 0.5";
+    let cx = "(f32(px_x) + 0.5) * 0.5 - 0.5";
+    let cy = "(f32(py_y) + 0.5) * 0.5 - 0.5";
     format!(
         "{HEADER}@group(0) @binding(0) var pic0_tex: texture_2d<f32>;
 @group(0) @binding(1) var pic1_tex: texture_2d<f32>;
@@ -897,12 +897,12 @@ pub fn pack_meta_wgsl() -> String {
 @group(0) @binding(8) var<storage, read> nr_buf: array<f32>;
 @group(0) @binding(9) var cam_meta_img: texture_storage_2d<rgba8unorm, write>;
 @group(0) @binding(10) var lin_samp: sampler;
-var<workgroup> sm_luma0: array<f32, 576>;
-var<workgroup> sm_luma1: array<f32, 576>;
-var<workgroup> sm_still_w: array<f32, 576>;
-var<workgroup> sm_m: array<f32, 100>;
-var<workgroup> sm_r: array<f32, 100>;
-var<workgroup> sm_ev: array<f32, 324>;
+var<workgroup> sm_luma0: array<f32, 960>;
+var<workgroup> sm_luma1: array<f32, 960>;
+var<workgroup> sm_still_w: array<f32, 960>;
+var<workgroup> sm_m: array<f32, 180>;
+var<workgroup> sm_r: array<f32, 180>;
+var<workgroup> sm_ev: array<f32, 612>;
 fn at3(x: u32, y: u32) -> vec2<u32> {{
 let a = (y >> 1u) & 1u;
 let b = (x >> 1u) & 1u;
@@ -911,26 +911,25 @@ return vec2<u32>(base, 2u * (y & 1u) + (x & 1u));
 }}
 @compute @workgroup_size(16, 16, 1)
 fn main(
- @builtin(global_invocation_id) id: vec3<u32>,
  @builtin(local_invocation_id) lid: vec3<u32>,
  @builtin(workgroup_id) wg: vec3<u32>,
  @builtin(local_invocation_index) li: u32,
 ) {{
 let hw = p.pw / 2u;
 let hh = p.ph / 2u;
-let base_hx = i32(wg.x * 8u) - 1;
+let base_hx = i32(wg.x * 16u) - 1;
 let base_hy = i32(wg.y * 8u) - 1;
-if (li < 100u) {{
- let hx = u32(clamp(base_hx + i32(li % 10u), 0, i32(hw) - 1));
- let hy = u32(clamp(base_hy + i32(li / 10u), 0, i32(hh) - 1));
+if (li < 180u) {{
+ let hx = u32(clamp(base_hx + i32(li % 18u), 0, i32(hw) - 1));
+ let hy = u32(clamp(base_hy + i32(li / 18u), 0, i32(hh) - 1));
  let q3 = at3(hx, hy);
  sm_m[li] = tmp3[q3.x + 4u][q3.y];
  sm_r[li] = tmp3[q3.x + 5u][q3.y];
 }}
-for (var k = li; k < 576u; k += 256u) {{
- let lx = i32(k % 24u) - 4;
- let ly = i32(k / 24u) - 4;
- let sx = clamp(i32(wg.x * 16u) + lx, 0, i32(p.w) - 1);
+for (var k = li; k < 960u; k += 256u) {{
+ let lx = i32(k % 40u) - 4;
+ let ly = i32(k / 40u) - 4;
+ let sx = clamp(i32(wg.x * 32u) + lx, 0, i32(p.w) - 1);
  let sy = clamp(i32(wg.y * 16u) + ly, 0, i32(p.h) - 1);
  let a = textureLoad(pic0_tex, vec2<i32>(sx, sy), 0);
  let b = textureLoad(pic1_tex, vec2<i32>(sx, sy), 0);
@@ -941,21 +940,21 @@ for (var k = li; k < 576u; k += 256u) {{
  sm_still_w[k] = clamp((0.028 - df) / 0.014, 0.0, 1.0);
 }}
 workgroupBarrier();
-for (var k = li; k < 324u; k += 256u) {{
- let tx = k % 18u + 3u;
- let ty = k / 18u + 3u;
- let idx = ty * 24u + tx;
+for (var k = li; k < 612u; k += 256u) {{
+ let tx = k % 34u + 3u;
+ let ty = k / 34u + 3u;
+ let idx = ty * 40u + tx;
  var cnt = 0.0;
  for (var oy = 0u; oy < 3u; oy++) {{
   for (var ox = 0u; ox < 3u; ox++) {{
-   cnt += select(0.0, 1.0, sm_still_w[(ty + oy - 1u) * 24u + (tx + ox - 1u)] > 0.2142857);
+   cnt += select(0.0, 1.0, sm_still_w[(ty + oy - 1u) * 40u + (tx + ox - 1u)] > 0.2142857);
   }}
  }}
  let conn = clamp((cnt - 2.5) / 1.5, 0.0, 1.0);
  let la = sm_luma0[idx];
  let lb = sm_luma1[idx];
- let va = la - 0.5 * (sm_luma0[(ty - 3u) * 24u + tx] + sm_luma0[(ty + 3u) * 24u + tx]);
- let vb = lb - 0.5 * (sm_luma1[(ty - 3u) * 24u + tx] + sm_luma1[(ty + 3u) * 24u + tx]);
+ let va = la - 0.5 * (sm_luma0[(ty - 3u) * 40u + tx] + sm_luma0[(ty + 3u) * 40u + tx]);
+ let vb = lb - 0.5 * (sm_luma1[(ty - 3u) * 40u + tx] + sm_luma1[(ty + 3u) * 40u + tx]);
  let ha = la - 0.5 * (sm_luma0[idx - 3u] + sm_luma0[idx + 3u]);
  let hb = lb - 0.5 * (sm_luma1[idx - 3u] + sm_luma1[idx + 3u]);
  let sv = select(0.0, min(abs(va), abs(vb)), va * vb > 0.0);
@@ -964,46 +963,52 @@ for (var k = li; k < 324u; k += 256u) {{
  sm_ev[k] = sm_still_w[idx] * conn * hp;
 }}
 workgroupBarrier();
-if (id.x >= p.w || id.y >= p.h) {{ return; }}
-var ev_max = 0.0;
-for (var oy = 0u; oy < 3u; oy++) {{
- for (var ox = 0u; ox < 3u; ox++) {{
-  ev_max = max(ev_max, sm_ev[(lid.y + oy) * 18u + (lid.x + ox)]);
- }}
-}}
-let still_c = sm_still_w[(lid.y + 4u) * 24u + (lid.x + 4u)];
-var fixed_stroke = ev_max * still_c;
-if (p.has_cam != 0u && fixed_stroke > 1e-3) {{
- let inv_sz = vec2<f32>(1.0 / f32(p.pw), 1.0 / f32(p.ph));
- let lim = vec2<f32>(f32(p.w - 1u), f32(p.h - 1u));
- let pf = vec2<f32>(f32(id.x), f32(id.y));
- let cam_step = vec2<f32>(p.scale, p.unit);
- let a0 = textureLoad(pic0_tex, vec2<i32>(id.xy), 0).xyz;
- let b0 = textureLoad(pic1_tex, vec2<i32>(id.xy), 0).xyz;
- let uf = (clamp(pf + cam_step, vec2<f32>(0.0), lim) + 0.5) * inv_sz;
- let ub = (clamp(pf - cam_step, vec2<f32>(0.0), lim) + 0.5) * inv_sz;
- let df_v = abs(a0 - textureSampleLevel(pic1_tex, lin_samp, uf, 0.0).xyz);
- let db_v = abs(b0 - textureSampleLevel(pic0_tex, lin_samp, ub, 0.0).xyz);
- let e_fwd = max(df_v.x, max(df_v.y, df_v.z));
- let e_bwd = max(db_v.x, max(db_v.y, db_v.z));
- let e_move = min(e_fwd, e_bwd);
- fixed_stroke *= clamp((e_move - 0.030) / 0.030, 0.0, 1.0);
-}}
-{corners_str}let lx0 = u32(i32(x0) - base_hx);
-let lx1 = u32(i32(x1) - base_hx);
-let ly0 = u32(i32(y0) - base_hy);
-let ly1 = u32(i32(y1) - base_hy);
-let i00 = ly0 * 10u + lx0;
-let i01 = ly0 * 10u + lx1;
-let i10 = ly1 * 10u + lx0;
-let i11 = ly1 * 10u + lx1;
-let ml = mix(mix(sm_m[i00], sm_m[i01], tx), mix(sm_m[i10], sm_m[i11], tx), ty);
-let rl = mix(mix(sm_r[i00], sm_r[i01], tx), mix(sm_r[i10], sm_r[i11], tx), ty);
-let m_sig = 1.0 / (1.0 + exp(-ml));
-let r_sig = 1.0 / (1.0 + exp(-rl));
+let py_y = wg.y * 16u + lid.y;
+if (py_y >= p.h) {{ return; }}
 let flow_w = (p.w + 1u) / 2u;
-let r_out = r_sig * nr_buf[(id.y / 2u) * flow_w + (id.x / 2u)];
-textureStore(cam_meta_img, vec2<i32>(id.xy), vec4<f32>(m_sig, r_out, 1.0, fixed_stroke));
+let inv_sz = vec2<f32>(1.0 / f32(p.pw), 1.0 / f32(p.ph));
+let lim = vec2<f32>(f32(p.w - 1u), f32(p.h - 1u));
+let cam_step = vec2<f32>(p.scale, p.unit);
+for (var col = 0u; col < 2u; col++) {{
+ let lx_p = lid.x + col * 16u;
+ let px_x = wg.x * 32u + lx_p;
+ if (px_x >= p.w) {{ continue; }}
+ var ev_max = 0.0;
+ for (var oy = 0u; oy < 3u; oy++) {{
+  for (var ox = 0u; ox < 3u; ox++) {{
+   ev_max = max(ev_max, sm_ev[(lid.y + oy) * 34u + (lx_p + ox)]);
+  }}
+ }}
+ let still_c = sm_still_w[(lid.y + 4u) * 40u + (lx_p + 4u)];
+ var fixed_stroke = ev_max * still_c;
+ if (p.has_cam != 0u && fixed_stroke > 1e-3) {{
+  let pf = vec2<f32>(f32(px_x), f32(py_y));
+  let a0 = textureLoad(pic0_tex, vec2<i32>(i32(px_x), i32(py_y)), 0).xyz;
+  let b0 = textureLoad(pic1_tex, vec2<i32>(i32(px_x), i32(py_y)), 0).xyz;
+  let uf = (clamp(pf + cam_step, vec2<f32>(0.0), lim) + 0.5) * inv_sz;
+  let ub = (clamp(pf - cam_step, vec2<f32>(0.0), lim) + 0.5) * inv_sz;
+  let df_v = abs(a0 - textureSampleLevel(pic1_tex, lin_samp, uf, 0.0).xyz);
+  let db_v = abs(b0 - textureSampleLevel(pic0_tex, lin_samp, ub, 0.0).xyz);
+  let e_fwd = max(df_v.x, max(df_v.y, df_v.z));
+  let e_bwd = max(db_v.x, max(db_v.y, db_v.z));
+  let e_move = min(e_fwd, e_bwd);
+  fixed_stroke *= clamp((e_move - 0.030) / 0.030, 0.0, 1.0);
+ }}
+ {corners_str}let lx0 = u32(i32(x0) - base_hx);
+ let lx1 = u32(i32(x1) - base_hx);
+ let ly0 = u32(i32(y0) - base_hy);
+ let ly1 = u32(i32(y1) - base_hy);
+ let i00 = ly0 * 18u + lx0;
+ let i01 = ly0 * 18u + lx1;
+ let i10 = ly1 * 18u + lx0;
+ let i11 = ly1 * 18u + lx1;
+ let ml = mix(mix(sm_m[i00], sm_m[i01], tx), mix(sm_m[i10], sm_m[i11], tx), ty);
+ let rl = mix(mix(sm_r[i00], sm_r[i01], tx), mix(sm_r[i10], sm_r[i11], tx), ty);
+ let m_sig = 1.0 / (1.0 + exp(-ml));
+ let r_sig = 1.0 / (1.0 + exp(-rl));
+ let r_out = r_sig * nr_buf[(py_y / 2u) * flow_w + (px_x / 2u)];
+ textureStore(cam_meta_img, vec2<i32>(i32(px_x), i32(py_y)), vec4<f32>(m_sig, r_out, 1.0, fixed_stroke));
+}}
 }}
 ",
         corners_str = corners(cx, cy, "(p.pw / 2u)", "(p.ph / 2u)")
