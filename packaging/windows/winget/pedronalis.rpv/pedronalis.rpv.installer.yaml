@@ -38,6 +38,6 @@ ReleaseDate: 2026-12-15
 Installers:
   - Architecture: x64
     InstallerUrl: https://github.com/pedronalis/rpv/releases/download/v0.2.1/rpv-inno.exe
-    InstallerSha256: D1A160D2F8B0D54EF74DB992DDAA6B043B54A592471ABD348046BDF26BE6B363
+    InstallerSha256: 4B523138B01B44308D882AD223A570B45463594861E8133EEC508D6AD0EAAA89
 ManifestType: installer
 ManifestVersion: 1.28.0
