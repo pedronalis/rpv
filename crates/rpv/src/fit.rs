@@ -292,9 +292,8 @@ pub fn may_fit(settings: &Path) -> bool {
     use crate::settings::setting;
     marker(settings).exists()
         || !std::fs::read_to_string(settings).is_ok_and(|text| {
-            text.lines().any(|line| {
-                setting(line).is_some_and(|(key, _)| chosen_by_hand(key))
-            })
+            text.lines()
+                .any(|line| setting(line).is_some_and(|(key, _)| chosen_by_hand(key)))
         })
 }
 

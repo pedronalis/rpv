@@ -1249,14 +1249,7 @@ impl Plan {
         keep_input: bool,
     ) -> Result<PreparedPlan> {
         Self::prepare_options(
-            owner,
-            model,
-            input,
-            precision,
-            budget,
-            keep_input,
-            false,
-            false,
+            owner, model, input, precision, budget, keep_input, false, false,
         )
     }
 
@@ -1269,14 +1262,7 @@ impl Plan {
         keep_input: bool,
     ) -> Result<PreparedPlan> {
         Self::prepare_options(
-            owner,
-            model,
-            input,
-            precision,
-            budget,
-            keep_input,
-            false,
-            true,
+            owner, model, input, precision, budget, keep_input, false, true,
         )
     }
 
@@ -1330,7 +1316,8 @@ impl Plan {
                         && (1..=3).contains(k)
                         && (1..=2).contains(stride)
             );
-        let layout = model.plan_with_input_pinned(input, budget, &forms, keep_input, pad_input_32)?;
+        let layout =
+            model.plan_with_input_pinned(input, budget, &forms, keep_input, pad_input_32)?;
         // The first convolution of a variant keeps the float layout of the weights (dequantised).
         let packed_weights: Vec<bool> = forms
             .variant

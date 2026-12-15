@@ -964,7 +964,17 @@ impl Motion {
             .optical_flow
             .filter(|_| std::env::var_os("RPV_TEST_NO_OPTICAL_FLOW").is_none());
         let Some((flow_family, _)) = accelerator else {
-            return Self::init(ctx, width, height, scale, grid, None, true, want_camflow, bank);
+            return Self::init(
+                ctx,
+                width,
+                height,
+                scale,
+                grid,
+                None,
+                true,
+                want_camflow,
+                bank,
+            );
         };
         // Measured 12/11 on the 3080 Ti, both directions, per million flow pixels.
         let pixels = flow_extent.width as f64 * flow_extent.height as f64 / 1e6;
@@ -3863,7 +3873,8 @@ impl Motion {
     #[doc(hidden)]
     pub fn set_camflow_unfused_head(&mut self, unfused: bool) -> Result<()> {
         if let Some(cf) = self.camflow.as_mut() {
-            cf.set_unfused_head(unfused).map_err(|e| crate::Error::Unsupported(e.to_string()))?;
+            cf.set_unfused_head(unfused)
+                .map_err(|e| crate::Error::Unsupported(e.to_string()))?;
         }
         Ok(())
     }

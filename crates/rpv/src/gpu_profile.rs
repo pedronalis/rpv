@@ -246,7 +246,11 @@ impl Profile {
                 )?;
             }
             let d = durations(ticks, self.bits, self.period);
-            let load = if costed { d[COST_FROM..COST_TO].iter().sum() } else { 0 };
+            let load = if costed {
+                d[COST_FROM..COST_TO].iter().sum()
+            } else {
+                0
+            };
             self.busy.sample(now, load);
             self.glance.sample(now, load);
             if fresh && costed {

@@ -499,7 +499,8 @@ impl Decoder {
             .map(drop)
     }
     fn pump(&mut self, time: f64, present: bool, limit: usize) -> Result<()> {
-        self.pump_for(time, present, limit, None, false, false).map(drop)
+        self.pump_for(time, present, limit, None, false, false)
+            .map(drop)
     }
     fn decode_subtitle_packet(&mut self, packet: &Packet, addition: Option<&[u8]>, time: f64) {
         let Some(stream) = self

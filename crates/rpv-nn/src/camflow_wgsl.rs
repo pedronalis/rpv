@@ -1060,9 +1060,7 @@ fn main(
         for kx in 0..2u32 {
             let tap = ky * 2 + kx;
             let w_tap = tap * 64;
-            s += &format!(
-                " {{\n  let v = sm_in[(l.y + {ky}u) * 17u + (l.x + {kx}u)];\n"
-            );
+            s += &format!(" {{\n  let v = sm_in[(l.y + {ky}u) * 17u + (l.x + {kx}u)];\n");
             for (q, comp) in ["x", "y", "z", "w"].iter().enumerate() {
                 let wi = w_tap + (q as u32) * 16;
                 s += &format!("  let v{q} = v.{comp};\n");

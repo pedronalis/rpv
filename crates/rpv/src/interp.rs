@@ -1281,12 +1281,7 @@ impl Interp {
             let owner: Arc<dyn rpv_image_vk::production::DeviceOwner> = ctx.clone();
             let bank = self.ensure_nn_bank(ctx);
             let handle = std::thread::spawn(move || {
-                rpv_nn::CamFlow::new_with_bank(
-                    owner,
-                    [size.0, size.1],
-                    rpv_nn::NN_BUDGET,
-                    bank,
-                )
+                rpv_nn::CamFlow::new_with_bank(owner, [size.0, size.1], rpv_nn::NN_BUDGET, bank)
             });
             self.camflow_building = Some((handle, size));
         }

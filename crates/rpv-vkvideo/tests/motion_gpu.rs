@@ -4586,29 +4586,26 @@ fn camflow_skips_held_shot_pairs() {
         .analyze_with_detail(&a, &b, rpv_vkvideo::AnalysisDetail::CameraOnly)
         .unwrap();
     assert_eq!(pair1.stats.verdict(), rpv_vkvideo::PairVerdict::Motion);
-    assert!(
-        !motion.camflow_ran(&pair1),
-        "CamFlow must skip held pair"
-    );
+    assert!(!motion.camflow_ran(&pair1), "CamFlow must skip held pair");
     let hold1 = motion.debug_hold(&pair1).unwrap();
     assert!(
         hold1[2] != 0 || (hold1[1] > 0 && (hold1[0] as f32) > 1.8 * 64.0 * hold1[1] as f32),
         "expected pair1 to trip hold: {hold1:?}"
     );
-    assert_eq!(hold1[3] & 1, 0, "CameraOnly warp bit hold[3] & 1 must be 0: {hold1:?}");
+    assert_eq!(
+        hold1[3] & 1,
+        0,
+        "CameraOnly warp bit hold[3] & 1 must be 0: {hold1:?}"
+    );
 
     let out1 = motion
         .synth(&pair1, &a, &b, &a, &b, 0.5, [0.0; 2], [0.0; 2], false)
         .unwrap();
     wait(&ctx, &out1);
     let a_y = levels(&a)[0].clone();
-    let out1_err = mean_error(
-        &levels(&out1)[0],
-        w,
-        h,
-        &|x, y| a_y[y * w + x],
-        &|x, y| (64..w - 64).contains(&x) && (64..h - 64).contains(&y),
-    );
+    let out1_err = mean_error(&levels(&out1)[0], w, h, &|x, y| a_y[y * w + x], &|x, y| {
+        (64..w - 64).contains(&x) && (64..h - 64).contains(&y)
+    });
     assert!(
         out1_err.0 < 0.5,
         "held pair did not hold frame a cleanly: {out1_err:?}"
@@ -4660,7 +4657,10 @@ fn camflow_recovers_cleanly_from_still_to_pan() {
         .analyze_with_detail(&f0, &f1, rpv_vkvideo::AnalysisDetail::CameraOnly)
         .unwrap();
     assert_eq!(p_still.stats.verdict(), rpv_vkvideo::PairVerdict::Motion);
-    assert!(!motion.camflow_ran(&p_still), "still pair must skip CamFlow");
+    assert!(
+        !motion.camflow_ran(&p_still),
+        "still pair must skip CamFlow"
+    );
 
     let p_pan = motion
         .analyze_with_detail(&f1, &f2, rpv_vkvideo::AnalysisDetail::CameraOnly)
@@ -4846,7 +4846,10 @@ fn synth_canvas_camflow_f16_matches_reference_on_parallax() {
     };
     let make_stage = |size: u64, usage: vk::BufferUsageFlags| unsafe {
         let buf = d
-            .create_buffer(&vk::BufferCreateInfo::default().size(size).usage(usage), None)
+            .create_buffer(
+                &vk::BufferCreateInfo::default().size(size).usage(usage),
+                None,
+            )
             .unwrap();
         let req = d.get_buffer_memory_requirements(buf);
         let ty = find_mem(
@@ -4940,7 +4943,9 @@ fn synth_canvas_camflow_f16_matches_reference_on_parallax() {
                     .command_buffer_count(1),
             )
             .unwrap()[0];
-        let fence = d.create_fence(&vk::FenceCreateInfo::default(), None).unwrap();
+        let fence = d
+            .create_fence(&vk::FenceCreateInfo::default(), None)
+            .unwrap();
 
         let submit_wait = |cb: vk::CommandBuffer| {
             let queue = d.get_device_queue(ctx.compute_family, 0);
@@ -5014,7 +5019,11 @@ fn synth_canvas_camflow_f16_matches_reference_on_parallax() {
         d.end_command_buffer(cmd).unwrap();
         submit_wait(cmd);
 
-        let run_target = |m: &mut Motion, dst_img: vk::Image, dst_view: vk::ImageView, dst_fp16: bool, dst_buf: vk::Buffer| {
+        let run_target = |m: &mut Motion,
+                          dst_img: vk::Image,
+                          dst_view: vk::ImageView,
+                          dst_fp16: bool,
+                          dst_buf: vk::Buffer| {
             d.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())
                 .unwrap();
             d.begin_command_buffer(
@@ -5206,7 +5215,9 @@ fn synth_canvas_camflow_f16_matches_reference_on_parallax() {
         }
         ms.sort_by(|a, b| a.total_cmp(b));
         let p50 = ms[ms.len() / 2];
-        println!("synth_canvas_camflow_f16 1440p (warm_n={warm_n}): max_abs_f16_vs_f32={max_abs:.6}, warm_p50={p50:.3} ms");
+        println!(
+            "synth_canvas_camflow_f16 1440p (warm_n={warm_n}): max_abs_f16_vs_f32={max_abs:.6}, warm_p50={p50:.3} ms"
+        );
 
         d.destroy_fence(fence, None);
         d.destroy_command_pool(pool, None);
@@ -5229,8 +5240,14 @@ fn synth_canvas_camflow_f16_matches_reference_on_parallax() {
             d.destroy_buffer(buf, None);
             d.free_memory(mem, None);
         }
-        assert!(max_abs <= 2e-3, "f16 vs f32 parity exceeded 2e-3: {max_abs}");
-        assert!(p50 <= 0.40, "1440p warm_p50 exceeded 0.40 ms target: {p50:.3} ms");
+        assert!(
+            max_abs <= 2e-3,
+            "f16 vs f32 parity exceeded 2e-3: {max_abs}"
+        );
+        assert!(
+            p50 <= 0.40,
+            "1440p warm_p50 exceeded 0.40 ms target: {p50:.3} ms"
+        );
     }
 }
 
@@ -5360,7 +5377,10 @@ fn motion_lazy_camflow_zero_vram_and_attach() {
     )
     .unwrap();
     let cf_bytes = cf.allocated_bytes();
-    assert!(cf_bytes > 0 && cf_bytes <= (105 << 20), "cf_bytes={cf_bytes}");
+    assert!(
+        cf_bytes > 0 && cf_bytes <= (105 << 20),
+        "cf_bytes={cf_bytes}"
+    );
     m.attach_camflow(cf);
     assert!(m.has_camflow());
     assert_eq!(m.camflow_allocated_bytes(), cf_bytes);

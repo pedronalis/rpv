@@ -1660,7 +1660,9 @@ impl Gpu {
     }
     /// [`Gpu::busy_share`] on a stretch of its own, for the fit screen's line.
     pub fn busy_glance(&mut self) -> Option<f32> {
-        self.profile.as_mut()?.busy_glance(std::time::Instant::now())
+        self.profile
+            .as_mut()?
+            .busy_glance(std::time::Instant::now())
     }
     /// The card's PCI `vendor:device` ids: a change of card is a new card to fit.
     pub fn card_id(&self) -> String {

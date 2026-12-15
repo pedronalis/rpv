@@ -167,7 +167,11 @@ pub fn tile_shape(key: Key, k_tile: u32, grid_hint: u8) -> (u32, u32, u32) {
         return (16, 4, 16);
     }
     if grid_hint == 2 {
-        return if key.cout <= 16 { (16, 4, 16) } else { (16, 4, 32) };
+        return if key.cout <= 16 {
+            (16, 4, 16)
+        } else {
+            (16, 4, 32)
+        };
     }
     if grid_hint == 3 {
         if key.stride == 1 {
@@ -179,9 +183,7 @@ pub fn tile_shape(key: Key, k_tile: u32, grid_hint: u8) -> (u32, u32, u32) {
                 if fits_smem(16, 8, key, k_tile) {
                     return (16, 8, tn);
                 }
-            } else if key.cout >= 64
-                && !key.cout.is_multiple_of(64)
-                && key.cout.is_multiple_of(32)
+            } else if key.cout >= 64 && !key.cout.is_multiple_of(64) && key.cout.is_multiple_of(32)
             {
                 if fits_smem(32, 8, key, k_tile) {
                     return (32, 8, 32);
@@ -228,13 +230,7 @@ pub fn tile_shape(key: Key, k_tile: u32, grid_hint: u8) -> (u32, u32, u32) {
 }
 
 /// Dispatch workgroup counts `[gx, gy, gz]` for an output grid `ow x oh` with optional `small_grid`.
-pub fn dispatch_groups(
-    key: Key,
-    k_tile: u32,
-    ow: u32,
-    oh: u32,
-    grid_hint: u8,
-) -> [u32; 3] {
+pub fn dispatch_groups(key: Key, k_tile: u32, ow: u32, oh: u32, grid_hint: u8) -> [u32; 3] {
     let (tile_w, tile_h, tile_n) = tile_shape(key, k_tile, grid_hint);
     [
         ow.div_ceil(tile_w),
@@ -3007,17 +3003,7 @@ mod tests {
         assert_eq!(tile_shape(k, 32, 0), (32, 4, 32));
         assert_eq!(dispatch_groups(k, 32, 1920, 1080, 0), [60, 270, 1]);
         assert_eq!(tile_shape(k, 32, 1), (16, 4, 16));
-        assert_eq!(
-            tile_shape(
-                Key {
-                    cout: 96,
-                    ..k
-                },
-                32,
-                0
-            ),
-            (32, 4, 32)
-        );
+        assert_eq!(tile_shape(Key { cout: 96, ..k }, 32, 0), (32, 4, 32));
 
         k.cin = 32;
         k.cout = 12;

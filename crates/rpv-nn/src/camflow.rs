@@ -37,7 +37,10 @@ static PASSES: [&[u8]; 21] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-camflow-pack_meta.spv.z")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-camflow-colour_yuv.spv.z")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-camflow-pack_feat.spv.z")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/nn-camflow-colour_yuv_head0.spv.z")),
+    include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/nn-camflow-colour_yuv_head0.spv.z"
+    )),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-camflow-head_cnn3_img.spv.z")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-camflow-input0_p32.spv.z")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nn-camflow-input1_p32.spv.z")),
@@ -719,7 +722,11 @@ impl CamFlow {
             let mut words = crate::quant::pack_int8_conv(&q, 16, 16, 2);
             words.extend(scales.iter().map(|&s| (s_act * s).to_bits()));
             if let Some(b_c) = last_node.bias {
-                words.extend(head_model.consts[b_c].data[..16].iter().map(|x| x.to_bits()));
+                words.extend(
+                    head_model.consts[b_c].data[..16]
+                        .iter()
+                        .map(|x| x.to_bits()),
+                );
             } else {
                 words.extend([0u32; 16]);
             }
@@ -727,8 +734,8 @@ impl CamFlow {
         } else {
             None
         };
-        let unfused_head =
-            std::env::var_os("RPV_CAMFLOW_UNFUSED_HEAD").as_deref() == Some(std::ffi::OsStr::new("1"));
+        let unfused_head = std::env::var_os("RPV_CAMFLOW_UNFUSED_HEAD").as_deref()
+            == Some(std::ffi::OsStr::new("1"));
         let head_has_scratch = |idx: usize| head_scratch.iter().any(|&(s_idx, _)| s_idx == idx);
         let can_fuse_head0 = !fp32
             && head_prep.generic == 0
@@ -748,11 +755,11 @@ impl CamFlow {
                 head_model.nodes.get(1).map(|n| &n.op),
                 Some(crate::Op::Act(crate::Activation::Lrelu(_)))
             )
-            && head_prep
-                .step_pdst_and_conv_push(0)
-                .is_some_and(|(dst_idx, [w_off, b_off, _, _])| {
+            && head_prep.step_pdst_and_conv_push(0).is_some_and(
+                |(dst_idx, [w_off, b_off, _, _])| {
                     head_has_scratch(dst_idx) && w_off.is_multiple_of(4) && b_off.is_multiple_of(4)
-                });
+                },
+            );
         let can_fuse_cnn3 = cnn3_wt_words.is_some()
             && head_prep
                 .step_src_buf(head_prep.step_count() - 1)
@@ -778,7 +785,8 @@ impl CamFlow {
         ];
         for (idx, &bytes) in aux_sizes.iter().enumerate() {
             if lazy_debug && LAZY_DEBUG_INDICES.contains(&idx) {
-                aux.bufs.push((vk::Buffer::null(), vk::DeviceMemory::null()));
+                aux.bufs
+                    .push((vk::Buffer::null(), vk::DeviceMemory::null()));
             } else {
                 create_checked(bytes, &mut aux, &mut used)?;
             }
@@ -931,7 +939,8 @@ impl CamFlow {
             if let Some(ref w) = cnn3_wt_words {
                 let wb: &[u8] =
                     unsafe { std::slice::from_raw_parts(w.as_ptr().cast::<u8>(), w.len() * 4) };
-                aux.bufs[CNN3_WT].1 = crate::exec::upload_initial(&*owner, aux.bufs[CNN3_WT].0, wb)?;
+                aux.bufs[CNN3_WT].1 =
+                    crate::exec::upload_initial(&*owner, aux.bufs[CNN3_WT].0, wb)?;
             }
         }
 
@@ -1124,8 +1133,7 @@ impl CamFlow {
                 }
             }
         };
-        let make_layouts =
-            |spec: &[(u32, vk::DescriptorType)]| make_layouts_push(spec, PUSH_BYTES);
+        let make_layouts = |spec: &[(u32, vk::DescriptorType)]| make_layouts_push(spec, PUSH_BYTES);
         let alloc_sets = |pool: vk::DescriptorPool,
                           sl: vk::DescriptorSetLayout,
                           n: usize|
@@ -1420,13 +1428,7 @@ impl CamFlow {
             let mut yuv_head0_sets = [[vk::DescriptorSet::null(); FRAME_IN_SETS]; 2];
             if let Some((head0_out_buf, _)) = head0_meta {
                 (yuv_head0_stage.set_layout, yuv_head0_stage.layout) = make_layouts_push(
-                    &[
-                        (0, tex_ty),
-                        (1, tex_ty),
-                        (2, st_ty),
-                        (3, st_ty),
-                        (4, si_ty),
-                    ],
+                    &[(0, tex_ty), (1, tex_ty), (2, st_ty), (3, st_ty), (4, si_ty)],
                     PUSH_BYTES + 16,
                 )?;
                 yuv_head0_stage.pipeline = compile(PASSES[15], yuv_head0_stage.layout)?;
@@ -2009,12 +2011,7 @@ impl CamFlow {
                 0,
                 push,
             );
-            d.cmd_dispatch(
-                cb,
-                (pw / 2 + 1).div_ceil(16),
-                (ph / 2 + 1).div_ceil(8),
-                1,
-            );
+            d.cmd_dispatch(cb, (pw / 2 + 1).div_ceil(16), (ph / 2 + 1).div_ceil(8), 1);
         }
     }
 
@@ -2212,12 +2209,7 @@ impl CamFlow {
                             0,
                             &push80,
                         );
-                        d.cmd_dispatch(
-                            cb,
-                            (pw / 2).div_ceil(16),
-                            (ph / 2).div_ceil(8),
-                            1,
-                        );
+                        d.cmd_dispatch(cb, (pw / 2).div_ceil(16), (ph / 2).div_ceil(8), 1);
                     } else {
                         d.cmd_bind_pipeline(
                             cb,
