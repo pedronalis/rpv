@@ -759,7 +759,7 @@ fn every_shader_compiles_and_its_spirv_validates() {
         let spv: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         // The Vulkan rules of the reference validator, when it is installed.
         if let Ok(mut child) = std::process::Command::new("spirv-val")
-            .args(["--target-env", "vulkan1.1", "-"])
+            .args(["--target-env", "vulkan1.3", "-"])
             .stdin(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
@@ -2262,8 +2262,13 @@ fn rife_passes_compile_and_validate() {
             "{name}: header"
         );
         let spv: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let target_env = if source.contains("pack4xI8") {
+            "vulkan1.3"
+        } else {
+            "vulkan1.1"
+        };
         if let Ok(mut child) = std::process::Command::new("spirv-val")
-            .args(["--target-env", "vulkan1.1", "-"])
+            .args(["--target-env", target_env, "-"])
             .stdin(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
@@ -2314,8 +2319,13 @@ fn camflow_passes_compile_and_validate() {
             "{name}: header"
         );
         let spv: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let target_env = if source.contains("pack4xI8") {
+            "vulkan1.3"
+        } else {
+            "vulkan1.1"
+        };
         if let Ok(mut child) = std::process::Command::new("spirv-val")
-            .args(["--target-env", "vulkan1.1", "-"])
+            .args(["--target-env", target_env, "-"])
             .stdin(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()

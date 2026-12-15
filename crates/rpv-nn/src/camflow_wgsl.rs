@@ -395,9 +395,7 @@ return (v * prm[2u * q]) / prm[2u * q + 1u];
 ";
     } else {
         out += "fn pk(v: vec4<f32>, q: u32) -> u32 {
-let c = vec4<i32>(clamp(round((v * prm[2u * q]) / prm[2u * q + 1u]), vec4<f32>(-127.0), vec4<f32>(127.0)));
-return (bitcast<u32>(c.x) & 0xffu) | ((bitcast<u32>(c.y) & 0xffu) << 8u) | ((bitcast<u32>(c.z) & 0xffu) << 16u)
-  | (bitcast<u32>(c.w) << 24u);
+return pack4xI8(vec4<i32>(clamp(round((v * prm[2u * q]) / prm[2u * q + 1u]), vec4<f32>(-127.0), vec4<f32>(127.0))));
 }
 ";
     }
