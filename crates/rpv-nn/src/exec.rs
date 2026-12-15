@@ -1307,6 +1307,7 @@ impl Plan {
             && variants
             && forms.variant.first().copied().unwrap_or(false)
             && !forms.fin.first().copied().unwrap_or(true)
+            && !matches!(forms.key(model, 0).epi, Epi::Res | Epi::ResL)
             && matches!(
                 model.nodes.first().map(|n| &n.op),
                 Some(Op::Conv2d { cin, stride, k, .. })

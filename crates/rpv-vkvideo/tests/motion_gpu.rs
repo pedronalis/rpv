@@ -4903,7 +4903,7 @@ fn synth_canvas_camflow_f16_matches_reference_on_parallax() {
                 let base = 0.45
                     + 0.25 * (wx * 0.031 + (wy * 0.017).sin()).sin()
                     + 0.12 * (wy * 0.047).cos();
-                let line = if y >= 1199 && y <= 1202 && (400..2160).contains(&x) {
+                let line = if (1199..=1202).contains(&y) && (400..2160).contains(&x) {
                     0.92
                 } else {
                     base

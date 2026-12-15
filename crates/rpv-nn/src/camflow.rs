@@ -243,7 +243,9 @@ impl Drop for OwnedBufs {
         let d = self.owner.device();
         unsafe {
             for &(buf, mem) in &self.bufs {
-                d.destroy_buffer(buf, None);
+                if buf != vk::Buffer::null() {
+                    d.destroy_buffer(buf, None);
+                }
                 if mem != vk::DeviceMemory::null() {
                     d.free_memory(mem, None);
                 }
@@ -755,6 +757,8 @@ impl CamFlow {
                 head_model.nodes.get(1).map(|n| &n.op),
                 Some(crate::Op::Act(crate::Activation::Lrelu(_)))
             )
+            && head_prep.step_count() >= 3
+            && head_prep.step_src_buf(1).is_none()
             && head_prep.step_pdst_and_conv_push(0).is_some_and(
                 |(dst_idx, [w_off, b_off, _, _])| {
                     head_has_scratch(dst_idx) && w_off.is_multiple_of(4) && b_off.is_multiple_of(4)
@@ -1794,7 +1798,7 @@ impl CamFlow {
     }
 
     fn ensure_debug_bufs(&mut self) -> Result<()> {
-        let Some(ctx) = self.lazy_debug.take() else {
+        let Some(ctx) = self.lazy_debug.as_ref() else {
             return Ok(());
         };
         let d = self.owner.device();
@@ -1814,6 +1818,12 @@ impl CamFlow {
             }
             extra_used = extra_used.saturating_add(req.size);
         }
+        if self.allocated.saturating_add(extra_used) > ctx.budget {
+            return Err(Error::TooLarge {
+                needed: self.allocated.saturating_add(extra_used),
+                budget: ctx.budget,
+            });
+        }
         for pair in &mut owned.bufs {
             pair.1 = allocate_for(&*self.owner, pair.0, &local)?;
         }
@@ -1825,13 +1835,12 @@ impl CamFlow {
             ctx.budget,
             true,
         )?;
-        let mut new_bufs = std::mem::take(&mut owned.bufs);
-        let tmp_rgb_buf = new_bufs[0].0;
-        let tmp_feat_buf = new_bufs[1].0;
-        let half_flow_buf = new_bufs[2].0;
-        let half_m_buf = new_bufs[3].0;
-        let half_r_buf = new_bufs[4].0;
-        let src_buf = new_bufs[5].0;
+        let tmp_rgb_buf = owned.bufs[0].0;
+        let tmp_feat_buf = owned.bufs[1].0;
+        let half_flow_buf = owned.bufs[2].0;
+        let half_m_buf = owned.bufs[3].0;
+        let half_r_buf = owned.bufs[4].0;
+        let src_buf = owned.bufs[5].0;
         let mut head_bindings =
             vec![[vk::Buffer::null(); 2]; head_prep.layout.buffer_bytes.len() + 1];
         head_bindings[head_prep.weights] = [self.head_wt.0, self.head_wt.0];
@@ -1850,6 +1859,7 @@ impl CamFlow {
             Vec::new(),
             0,
         )?;
+        let mut new_bufs = std::mem::take(&mut owned.bufs);
         let write_bufs = |set: vk::DescriptorSet, pairs: &[(u32, vk::Buffer)]| {
             let infos: Vec<_> = pairs
                 .iter()
@@ -1888,6 +1898,7 @@ impl CamFlow {
         }
         self.allocated = self.allocated.saturating_add(extra_used);
         self.head = head;
+        self.lazy_debug = None;
         Ok(())
     }
 
@@ -2041,7 +2052,7 @@ impl CamFlow {
     }
 
     fn record_head_range(&mut self, cb: vk::CommandBuffer, start: usize, end: usize) -> Result<()> {
-        if start == 0 {
+        if start < end {
             barrier_compute(self.owner.device(), cb);
         }
         self.head.set_slot(0);

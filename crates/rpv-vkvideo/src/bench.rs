@@ -262,7 +262,7 @@ pub fn generate_synthetic_frame(
                 && (fx - char_cx).hypot(fy - char_cy) < (hi as f32 * 0.06)
             {
                 // Non-rigid character region redrawing on 2s
-                let pose = if frame_idx % 2 == 0 {
+                let pose = if frame_idx.is_multiple_of(2) {
                     (fx - char_cx) * 0.8 + (fy - char_cy) * 0.6
                 } else {
                     (fx - char_cx) * -0.6 + (fy - char_cy) * 0.8

@@ -1057,8 +1057,7 @@ impl Motion {
     pub fn attach_camflow(&mut self, cf: rpv_nn::CamFlow) {
         self.camflow = Some(cf);
         self.camflow_last_shot = None;
-        self.flows
-            .retain(|f| f.cam_flow.is_some() || Arc::strong_count(f) > 1);
+        self.flows.retain(|f| f.cam_flow.is_some());
     }
 
     pub fn enable_bench_probe(&mut self) -> Result<()> {
