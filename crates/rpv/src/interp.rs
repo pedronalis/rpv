@@ -311,9 +311,18 @@ pub struct Interp {
     /// RIFE invented, never `Motion::synth`.
     pub rife2x: bool,
     motion: Option<Motion>,
+    /// Shared neural pipeline bank reused across rebuilds and `CamFlow` mode switches.
+    nn_bank: Option<Arc<rpv_nn::PipelineBank>>,
     /// The engine being built on another thread for a size: its shaders compile while the first
     /// picture's do. Nothing is interpolated until it is in.
     building: Option<(MotionBuild, (u32, u32), bool)>,
+    /// Lazy background `CamFlow` builder spawned when switching into `Mode::Camera`.
+    #[allow(clippy::type_complexity)]
+    camflow_building: Option<(
+        std::thread::JoinHandle<rpv_nn::Result<rpv_nn::CamFlow>>,
+        (u32, u32),
+    )>,
+    camflow_failed: bool,
     /// The device `motion` (or the one being built) was built on.
     device: Option<Arc<DeviceContext>>,
     size: (u32, u32),
@@ -408,6 +417,13 @@ impl Interp {
     pub fn preparing(&self) -> bool {
         self.building.is_some()
     }
+    /// The build itself is still running. A finished build waits for the next draw that needs
+    /// it (in "rife2x" a decoded frame may never ask), so the fit cannot wait on `preparing`.
+    pub fn building(&self) -> bool {
+        self.building
+            .as_ref()
+            .is_some_and(|(build, _, _)| !build.is_finished())
+    }
     /// What a draw of a new picture costs on the device, the image graph included, and the
     /// network slice every refresh carries: each built picture is one draw, so they are built
     /// only as often as the card can draw them beside the slices.
@@ -420,6 +436,10 @@ impl Interp {
         self.picture_ns = picture_ns;
         self.synth_ns = synth_ns;
         self.slice_ns = slice_ns;
+    }
+    /// Refreshes each built in-between picture stays on screen now (0 before the first).
+    pub fn stride(&self) -> u64 {
+        self.stride.current
     }
     pub fn reset(&mut self) {
         self.pics.clear();
@@ -446,6 +466,8 @@ impl Interp {
     pub fn release(&mut self) {
         self.device = None;
         self.drop_building();
+        self.nn_bank = None;
+        self.camflow_failed = false;
         if self.motion.take().is_some() {
             self.reset();
         }
@@ -489,6 +511,54 @@ impl Interp {
         if let Some((build, _, _)) = self.building.take() {
             let _ = build.join();
         }
+        if let Some((cf_build, _)) = self.camflow_building.take() {
+            let _ = cf_build.join();
+        }
+    }
+    fn ensure_nn_bank(&mut self, ctx: &Arc<DeviceContext>) -> Option<Arc<rpv_nn::PipelineBank>> {
+        if let Some(bank) = &self.nn_bank {
+            return Some(bank.clone());
+        }
+        let owner: Arc<dyn rpv_image_vk::production::DeviceOwner> = ctx.clone();
+        match rpv_nn::PipelineBank::new(owner) {
+            Ok(bank) => {
+                let bank = Arc::new(bank);
+                self.nn_bank = Some(bank.clone());
+                Some(bank)
+            }
+            Err(_) => None,
+        }
+    }
+    fn collect_camflow(&mut self) {
+        if self
+            .camflow_building
+            .as_ref()
+            .is_some_and(|(h, _)| h.is_finished())
+        {
+            let (handle, size) = self.camflow_building.take().unwrap();
+            match handle.join() {
+                Ok(Ok(cf))
+                    if self.size == size && matches!(self.mode, Mode::Camera) && !self.rife2x =>
+                {
+                    if let Some(motion) = self.motion.as_mut()
+                        && motion.has_flow()
+                    {
+                        motion.attach_camflow(cf);
+                        self.last = None;
+                        self.last_canvas = None;
+                    }
+                }
+                Ok(Err(e)) => {
+                    eprintln!("rpv-vkvideo: CamFlow unavailable, using legacy camera flow: {e}");
+                    self.camflow_failed = true;
+                }
+                Err(_) => {
+                    eprintln!("rpv-vkvideo: CamFlow builder panicked, using legacy camera flow");
+                    self.camflow_failed = true;
+                }
+                Ok(Ok(_)) => {}
+            }
+        }
     }
     /// Takes in the engine built on another thread once it is done (`wait`: waits for it).
     fn collect(&mut self, wait: bool) -> rpv_core::Result<()> {
@@ -505,7 +575,9 @@ impl Interp {
             .map_err(|_| rpv_core::Error::Invalid("motion engine build panicked".into()))??;
         self.motion = Some(motion);
         self.size = size;
+        self.camflow_failed = false;
         self.reset();
+        self.collect_camflow();
         Ok(())
     }
     /// Non-blocking [`Interp::collect`]: collects a finished background build without stalling
@@ -1184,6 +1256,8 @@ impl Interp {
         if self.device.as_ref().is_some_and(|d| !Arc::ptr_eq(d, ctx)) {
             self.drop_building();
             self.motion = None;
+            self.nn_bank = None;
+            self.camflow_failed = false;
             self.device = None;
             self.reset();
         }
@@ -1194,6 +1268,25 @@ impl Interp {
         }
         // An engine built on another thread comes in here, before a frame is picked.
         self.collect(false)?;
+        self.collect_camflow();
+        if matches!(self.mode, Mode::Camera)
+            && !self.rife2x
+            && !self.camflow_failed
+            && self.camflow_building.is_none()
+            && self
+                .motion
+                .as_ref()
+                .is_some_and(|m| m.has_flow() && !m.has_camflow())
+            && std::env::var_os("RPV_CAMFLOW").as_deref() != Some(std::ffi::OsStr::new("0"))
+        {
+            let size = self.size;
+            let owner: Arc<dyn rpv_image_vk::production::DeviceOwner> = ctx.clone();
+            let bank = self.ensure_nn_bank(ctx);
+            let handle = std::thread::spawn(move || {
+                rpv_nn::CamFlow::new_with_bank(owner, [size.0, size.1], rpv_nn::NN_BUDGET, bank)
+            });
+            self.camflow_building = Some((handle, size));
+        }
         if let Some(motion) = self.motion.as_mut()
             && let Some(pair) = motion.poll()?
         {
@@ -1302,6 +1395,16 @@ impl Interp {
             {
                 self.drop_building();
             }
+            if self
+                .camflow_building
+                .as_ref()
+                .is_some_and(|(_, s)| *s != size)
+            {
+                if let Some((h, _)) = self.camflow_building.take() {
+                    let _ = h.join();
+                }
+                self.camflow_failed = false;
+            }
             // The flow's quality level follows the time between source pictures.
             let times: Vec<i64> = media
                 .current
@@ -1315,13 +1418,26 @@ impl Interp {
                 _ => 41_708_333,
             };
             if self.building.is_none() {
+                let want_camflow = matches!(self.mode, Mode::Camera) && !self.rife2x;
+                let bank = if want_camflow {
+                    self.ensure_nn_bank(ctx)
+                } else {
+                    None
+                };
                 let (device, decoded, diff_only) =
                     (ctx.clone(), model.map(GpuFrame::extent), self.rife2x);
                 let build = std::thread::spawn(move || {
                     let mut motion = if diff_only {
                         Motion::new_diff_only(&device, size.0, size.1)?
                     } else {
-                        Motion::new(&device, size.0, size.1, source_ns)?
+                        Motion::new_with_options(
+                            &device,
+                            size.0,
+                            size.1,
+                            source_ns,
+                            want_camflow,
+                            bank,
+                        )?
                     };
                     motion.prepare(ten, decoded)?;
                     Ok(motion)

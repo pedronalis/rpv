@@ -282,6 +282,15 @@ impl Demuxer for Rebased {
     fn default_frame_duration(&self, stream: u32) -> Option<Duration> {
         self.inner.default_frame_duration(stream)
     }
+    /// Rebased like the packets.
+    fn keyframe_times(&self) -> Option<Vec<Duration>> {
+        let mut times = self.inner.keyframe_times()?;
+        for t in &mut times {
+            *t = t.saturating_sub(self.start);
+        }
+        times.dedup();
+        Some(times)
+    }
 }
 
 /// The container format of `path` by its leading bytes, as the player names it; `None` when
@@ -349,6 +358,37 @@ mod tests {
         let source = source.unwrap();
         assert_eq!(source.backend, "ffmpeg");
         assert_eq!(source.demux.streams().len(), 1);
+    }
+    #[test]
+    fn rebased_keyframe_times_count_from_the_first_sample() {
+        struct Late;
+        impl Demuxer for Late {
+            fn streams(&self) -> &[StreamInfo] {
+                &[]
+            }
+            fn attachments(&self) -> &[Attachment] {
+                &[]
+            }
+            fn duration(&self) -> Option<Duration> {
+                None
+            }
+            fn read_packet(&mut self) -> Result<Option<Packet>> {
+                Ok(None)
+            }
+            fn seek(&mut self, _: Duration, _: SeekMode) -> Result<()> {
+                Ok(())
+            }
+            fn start_time(&self) -> Option<Duration> {
+                Some(Duration::from_millis(1500))
+            }
+            fn keyframe_times(&self) -> Option<Vec<Duration>> {
+                Some([1000, 1500, 4000].map(Duration::from_millis).to_vec())
+            }
+        }
+        assert_eq!(
+            rebase(Box::new(Late)).keyframe_times(),
+            Some(vec![Duration::ZERO, Duration::from_millis(2500)])
+        );
     }
     #[test]
     fn dvhs_and_prefixed_transport_streams_ignore_the_wrong_extension() {

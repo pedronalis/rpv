@@ -67,17 +67,46 @@ pub(crate) fn pack_int8_conv(q: &[i8], cout: usize, cin: usize, k: usize) -> Vec
 /// Int8 weights in `(k_chunk, tap, n_tile)` ColumnMajor tiles for `VK_KHR_cooperative_matrix`:
 /// per `(k_chunk, tap, n_tile)`, 16 columns x `k_tile / 4` packed `u32` words
 /// (`128` words for `k_tile=32`, `64` words for `k_tile=16`; channels/outputs past `cin`/`cout` zero-padded).
+/// When `coop_spv::uses_pack2(cin as u32, k as u32, stride as u32, k_tile as u32)` holds,
+/// consecutive horizontal tap pairs `(2*p, 2*p+1)` pack into the lower/upper 16 bytes of each `k_tile=32` column.
 pub(crate) fn pack_int8_conv_coop(
     q: &[i8],
     cout: usize,
     cin: usize,
     k: usize,
+    stride: usize,
     k_tile: usize,
 ) -> Vec<u32> {
     assert!(k_tile == 32 || k_tile == 16);
     let words_per_col = k_tile / 4;
     let tile_words = 16 * words_per_col;
-    let (k_chunks, n_tiles) = (cin.div_ceil(k_tile), cout.div_ceil(16));
+    let n_tiles = cout.div_ceil(16);
+    if crate::coop_spv::uses_pack2(cin as u32, k as u32, stride as u32, k_tile as u32) {
+        let kx_pairs = k.div_ceil(2);
+        let packed_taps = k * kx_pairs;
+        let mut out = vec![0u32; packed_taps * n_tiles * tile_words];
+        for o in 0..cout {
+            let nt = o / 16;
+            let ol = o % 16;
+            for ci in 0..cin {
+                for ky in 0..k {
+                    for kx in 0..k {
+                        let kp = kx / 2;
+                        let ci_loc = (kx % 2) * 16 + ci;
+                        let ql = ci_loc / 4;
+                        let byte = ci_loc % 4;
+                        let p_tap = ky * kx_pairs + kp;
+                        let tap = ky * k + kx;
+                        let idx = ((p_tap * n_tiles + nt) * 16 + ol) * words_per_col + ql;
+                        let v = q[(o * cin + ci) * (k * k) + tap];
+                        out[idx] |= u32::from(v as u8) << (8 * byte);
+                    }
+                }
+            }
+        }
+        return out;
+    }
+    let k_chunks = cin.div_ceil(k_tile);
     let taps = k * k;
     let mut out = vec![0u32; k_chunks * taps * n_tiles * tile_words];
     for o in 0..cout {
@@ -112,7 +141,7 @@ mod coop_pack_tests {
             let words_per_col = k_tile / 4;
             let k_chunks = cin.div_ceil(k_tile);
             let n_tiles = cout.div_ceil(16);
-            let packed = pack_int8_conv_coop(&q, cout, cin, k, k_tile);
+            let packed = pack_int8_conv_coop(&q, cout, cin, k, 1, k_tile);
             assert_eq!(
                 packed.len(),
                 k_chunks * k * k * n_tiles * 16 * words_per_col
@@ -138,6 +167,40 @@ mod coop_pack_tests {
                             got, want,
                             "k_tile={k_tile} mismatch at tap={tap} o={o} ci={ci}"
                         );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pack_int8_conv_coop_pack2_groups_horizontal_taps() {
+        for k in [2usize, 3] {
+            let (cin, cout) = (16usize, 16usize);
+            let q: Vec<i8> = (0..(cout * cin * k * k))
+                .map(|i| ((i as i32 * 11 % 241) - 120) as i8)
+                .collect();
+            let packed = pack_int8_conv_coop(&q, cout, cin, k, 1, 32);
+            let kx_pairs = k.div_ceil(2);
+            assert_eq!(packed.len(), k * kx_pairs * 16 * 8);
+            for o in 0..cout {
+                for ky in 0..k {
+                    for kp in 0..kx_pairs {
+                        let p_tap = ky * kx_pairs + kp;
+                        for half in 0..2 {
+                            let kx = kp * 2 + half;
+                            for ci in 0..cin {
+                                let ci_loc = half * 16 + ci;
+                                let idx = ((p_tap * 16) + o) * 8 + ci_loc / 4;
+                                let got = ((packed[idx] >> (8 * (ci % 4))) & 0xff) as u8 as i8;
+                                let want = if kx < k {
+                                    q[(o * cin + ci) * (k * k) + ky * k + kx]
+                                } else {
+                                    0
+                                };
+                                assert_eq!(got, want, "k={k} o={o} ky={ky} kx={kx} ci={ci}");
+                            }
+                        }
                     }
                 }
             }

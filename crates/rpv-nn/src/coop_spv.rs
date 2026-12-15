@@ -130,6 +130,11 @@ pub unsafe fn probe_coop_matrix_int8(
     }
 }
 
+/// Whether `cin`/`k`/`stride`/`k_tile` uses 2-tap horizontal K-packing inside `k_tile=32`.
+pub fn uses_pack2(cin: u32, k: u32, stride: u32, k_tile: u32) -> bool {
+    cin == 16 && k_tile == 32 && stride == 1 && (2..=3).contains(&k)
+}
+
 /// Whether `key` is eligible for the INT8 cooperative-matrix path.
 pub fn eligible(key: Key) -> bool {
     let min_cout = if key.epi == Epi::Shuffle2xAdd { 12 } else { 16 };
@@ -155,19 +160,63 @@ fn fits_smem(tile_w: u32, tile_h: u32, key: Key, k_tile: u32) -> bool {
     (wg_a_words + WG_C_WORDS) * 4 <= 32768
 }
 
-/// Workgroup tile shape `(tile_w, tile_h, tile_n)` for `key` and `k_tile` (`32` or `16`).
-pub fn tile_shape(key: Key, k_tile: u32) -> (u32, u32, u32) {
+/// Workgroup tile shape `(tile_w, tile_h, tile_n)` for `key`, `k_tile` (`32` or `16`), and grid hint (`0`=default, `1`=compact `16x4x16`, `2`=mid `16x4x32`, `3`=tall `tile_h=8`).
+pub fn tile_shape(key: Key, k_tile: u32, grid_hint: u8) -> (u32, u32, u32) {
     assert!(k_tile == 32 || k_tile == 16);
+    if grid_hint == 1 {
+        return (16, 4, 16);
+    }
+    if grid_hint == 2 {
+        return if key.cout <= 16 {
+            (16, 4, 16)
+        } else {
+            (16, 4, 32)
+        };
+    }
+    if grid_hint == 3 {
+        if key.stride == 1 {
+            if !key.cout.is_multiple_of(64) && key.cout <= 32 {
+                let tn = if key.cout > 16 { 32 } else { 16 };
+                if fits_smem(32, 8, key, k_tile) {
+                    return (32, 8, tn);
+                }
+                if fits_smem(16, 8, key, k_tile) {
+                    return (16, 8, tn);
+                }
+            } else if key.cout >= 64 && !key.cout.is_multiple_of(64) && key.cout.is_multiple_of(32)
+            {
+                if fits_smem(32, 8, key, k_tile) {
+                    return (32, 8, 32);
+                }
+                if fits_smem(16, 8, key, k_tile) {
+                    return (16, 8, 32);
+                }
+            }
+        } else if key.stride == 2 && key.cout <= 32 {
+            let tn = if key.cout > 16 { 32 } else { 16 };
+            if fits_smem(16, 8, key, k_tile) {
+                return (16, 8, tn);
+            }
+        }
+    }
     let candidates: &[(u32, u32, u32)] = if key.stride == 1 {
         if key.cout >= 64 {
-            &[(32, 4, 64), (16, 4, 64), (32, 4, 32), (16, 4, 32)]
+            if !key.cout.is_multiple_of(64) && key.cout.is_multiple_of(32) {
+                &[(32, 4, 32), (16, 4, 32)]
+            } else {
+                &[(32, 4, 64), (16, 4, 64), (32, 4, 32), (16, 4, 32)]
+            }
         } else if key.cout > 16 {
             &[(32, 4, 32), (16, 4, 32)]
         } else {
             &[(32, 4, 16), (16, 4, 16)]
         }
     } else if key.cout >= 64 {
-        &[(16, 4, 64), (16, 4, 32)]
+        if !key.cout.is_multiple_of(64) && key.cout.is_multiple_of(32) {
+            &[(16, 4, 32)]
+        } else {
+            &[(16, 4, 64), (16, 4, 32)]
+        }
     } else if key.cout > 16 {
         &[(16, 4, 32)]
     } else {
@@ -180,9 +229,9 @@ pub fn tile_shape(key: Key, k_tile: u32) -> (u32, u32, u32) {
         .unwrap_or((16, 4, 16))
 }
 
-/// Dispatch workgroup counts `[gx, gy, gz]` for an output grid `ow x oh`.
-pub fn dispatch_groups(key: Key, k_tile: u32, ow: u32, oh: u32) -> [u32; 3] {
-    let (tile_w, tile_h, tile_n) = tile_shape(key, k_tile);
+/// Dispatch workgroup counts `[gx, gy, gz]` for an output grid `ow x oh` with optional `small_grid`.
+pub fn dispatch_groups(key: Key, k_tile: u32, ow: u32, oh: u32, grid_hint: u8) -> [u32; 3] {
+    let (tile_w, tile_h, tile_n) = tile_shape(key, k_tile, grid_hint);
     [
         ow.div_ceil(tile_w),
         oh.div_ceil(tile_h),
@@ -479,37 +528,53 @@ impl SpvBuilder {
 /// `VK_KHR_cooperative_matrix` `16x16x{k_tile}` (`32` or `16`) subgroup MMA instructions.
 /// When `prelu_neg1` is true, PReLU's negative scale `c0` is known to be `-1.0` everywhere,
 /// replacing the `c0` weight load + multiply with exact IEEE-754 `OpFNegate`.
-pub fn emit_conv(key: Key, k_tile: u32, prelu_neg1: bool) -> Vec<u32> {
+pub fn emit_conv(
+    key: Key,
+    k_tile: u32,
+    prelu_neg1: bool,
+    grid_hint: u8,
+    pad_src_32: bool,
+) -> Vec<u32> {
     assert!(eligible(key), "{key:?} is not eligible for coop_spv");
     assert!(k_tile == 32 || k_tile == 16, "unsupported k_tile={k_tile}");
-    let (tile_w, tile_h, tile_n) = tile_shape(key, k_tile);
+    let (tile_w, tile_h, tile_n) = tile_shape(key, k_tile, grid_hint);
     let rows_per_sg = tile_h / 4;
     let m_tiles = tile_w / 16;
     let n_tiles = tile_n / 16;
     let words_per_col = k_tile / 4; // 8 (k_tile=32) or 4 (k_tile=16)
     let b_tile_words = 16 * words_per_col; // 128 or 64
     let cq = key.cin.div_ceil(4);
+    let src_cq = if pad_src_32 && k_tile == 32 && cq < 8 {
+        8
+    } else {
+        cq
+    };
     let oq = key.cout.div_ceil(4);
     let k_chunks = key.cin.div_ceil(k_tile);
     let n_tiles_total = key.cout.div_ceil(16);
-    let taps = key.k * key.k;
+    let pack2 = uses_pack2(key.cin, key.k, key.stride, k_tile);
+    let taps = if pack2 {
+        key.k * key.k.div_ceil(2)
+    } else {
+        key.k * key.k
+    };
     let pad = key.k / 2;
     let in_h = (tile_h - 1) * key.stride + key.k;
     let in_w = (tile_w - 1) * key.stride + key.k;
     let wg_a_words = in_h * in_w * words_per_col;
 
     // Vectorized source load width (LDG.E.128 when cq % 4 == 0, LDG.E.64 when cq % 2 == 0).
-    let load_vec: u32 = if cq.is_multiple_of(4) && words_per_col.is_multiple_of(4) {
+    let load_vec: u32 = if src_cq.is_multiple_of(4) && words_per_col.is_multiple_of(4) {
         4
-    } else if cq.is_multiple_of(2) && words_per_col.is_multiple_of(2) {
+    } else if src_cq.is_multiple_of(2) && words_per_col.is_multiple_of(2) {
         2
     } else {
         1
     };
-    let vecs_per_pix = words_per_col / load_vec;
-    let src_vecs_per_pix = cq / load_vec;
+    let vecs_per_pix = if pack2 { 1 } else { words_per_col / load_vec };
+    let src_vecs_per_pix = src_cq / load_vec;
     let total_load_vecs = in_h * in_w * vecs_per_pix;
-    let needs_q_check = cq < k_chunks * words_per_col;
+    let needs_q_check = !pack2 && src_cq < k_chunks * words_per_col;
 
     let uses_sa = matches!(key.epi, Epi::Attn | Epi::ResF | Epi::Shuffle2xAdd);
     let uses_sb = key.epi == Epi::Attn;
@@ -989,7 +1054,8 @@ pub fn emit_conv(key: Key, k_tile: u32, prelu_neg1: bool) -> Vec<u32> {
             OP_PHI,
             &[src_elem_ty, val_phi, loaded_src, ld_then, src_zero, ld_body],
         );
-        let c_lv = c_u(b, load_vec);
+        let wg_stride_words = if pack2 { words_per_col } else { load_vec };
+        let c_lv = c_u(b, wg_stride_words);
         let wg_a_base = b.fn_inst(OP_IMUL, t_u32, &[idx_cur, c_lv]);
         if load_vec == 1 {
             let wg_a_ptr = b.fn_inst(OP_ACCESS_CHAIN, p_wg_u32, &[v_wg_a, wg_a_base]);
@@ -1008,6 +1074,39 @@ pub fn emit_conv(key: Key, k_tile: u32, prelu_neg1: bool) -> Vec<u32> {
                 };
                 let wg_a_ptr = b.fn_inst(OP_ACCESS_CHAIN, p_wg_u32, &[v_wg_a, dst_i]);
                 b.fn_void(OP_STORE, &[wg_a_ptr, comp, MEM_ACCESS_NON_PRIVATE_POINTER]);
+            }
+            if pack2 {
+                let ok_prev = b.fn_inst(OP_ULT, t_bool, &[c_u0, lx]);
+                let p_then = b.id();
+                let p_merge = b.id();
+                b.fn_void(OP_SELECTION_MERGE, &[p_merge, 0]);
+                b.fn_void(OP_BRANCH_CONDITIONAL, &[ok_prev, p_then, p_merge]);
+                b.label(p_then);
+                for lane_i in 0..4u32 {
+                    let comp = b.fn_inst(OP_COMPOSITE_EXTRACT, t_u32, &[val_phi, lane_i]);
+                    let c_sub = c_u(b, 4 - lane_i);
+                    let dst_i = b.fn_inst(OP_ISUB, t_u32, &[wg_a_base, c_sub]);
+                    let wg_a_ptr = b.fn_inst(OP_ACCESS_CHAIN, p_wg_u32, &[v_wg_a, dst_i]);
+                    b.fn_void(OP_STORE, &[wg_a_ptr, comp, MEM_ACCESS_NON_PRIVATE_POINTER]);
+                }
+                b.fn_void(OP_BRANCH, &[p_merge]);
+                b.label(p_merge);
+
+                let c_in_w_m1 = c_u(b, in_w - 1);
+                let not_last = b.fn_inst(OP_ULT, t_bool, &[lx, c_in_w_m1]);
+                let z_then = b.id();
+                let z_merge = b.id();
+                b.fn_void(OP_SELECTION_MERGE, &[z_merge, 0]);
+                b.fn_void(OP_BRANCH_CONDITIONAL, &[not_last, z_merge, z_then]);
+                b.label(z_then);
+                for lane_i in 0..4u32 {
+                    let c_off = c_u(b, 4 + lane_i);
+                    let dst_i = b.fn_inst(OP_IADD, t_u32, &[wg_a_base, c_off]);
+                    let wg_a_ptr = b.fn_inst(OP_ACCESS_CHAIN, p_wg_u32, &[v_wg_a, dst_i]);
+                    b.fn_void(OP_STORE, &[wg_a_ptr, c_u0, MEM_ACCESS_NON_PRIVATE_POINTER]);
+                }
+                b.fn_void(OP_BRANCH, &[z_merge]);
+                b.label(z_merge);
             }
         }
         b.fn_void(OP_BRANCH, &[ld_cnt]);
@@ -1042,9 +1141,12 @@ pub fn emit_conv(key: Key, k_tile: u32, prelu_neg1: bool) -> Vec<u32> {
 
         let sg_stride_base = b.fn_inst(OP_IMUL, t_u32, &[sg_row_base, c_u_stride]);
         let mut b_tiles = [0u32; 4];
+        let kx_pairs = if pack2 { key.k.div_ceil(2) } else { key.k };
+        let kx_step = if pack2 { 2 } else { 1 };
         for ky in 0..key.k {
-            for kx in 0..key.k {
-                let tap = ky * key.k + kx;
+            for kp in 0..kx_pairs {
+                let kx = kp * kx_step;
+                let tap = ky * kx_pairs + kp;
                 let kc_tap_base = if k_chunks == 1 {
                     c_u(b, tap)
                 } else if tap == 0 {
@@ -2803,10 +2905,81 @@ mod tests {
                         &[false]
                     };
                     for &neg1 in prelu_modes {
-                        let spv = emit_conv(key, k_tile, neg1);
+                        let spv = emit_conv(key, k_tile, neg1, 0, false);
                         validate_spirv(&spv, &format!("{} k{k_tile} neg1={neg1}", key.name()));
                     }
                 }
+            }
+        }
+        // Validate compact (16, 4, 16) small-grid emission across CamFlow small layers.
+        for (cin, cout, k, stride, epi) in [
+            (20, 48, 3, 2, Epi::Lrelu),
+            (48, 96, 3, 2, Epi::Lrelu),
+            (96, 96, 3, 1, Epi::ResL),
+            (96, 208, 2, 1, Epi::None),
+            (32, 64, 3, 2, Epi::Lrelu),
+            (64, 64, 3, 1, Epi::ResL),
+            (64, 208, 2, 1, Epi::None),
+        ] {
+            let key = Key {
+                cin,
+                cout,
+                k,
+                fin: false,
+                epi,
+                fout: false,
+                pout: true,
+                stride,
+                split: 0,
+                px: 1,
+                tile: false,
+            };
+            let spv = emit_conv(key, 32, false, 1, false);
+            validate_spirv(&spv, &format!("{} small k32", key.name()));
+        }
+        // Validate 32-byte padded input emission for CamFlow block conv0.0.
+        for (cin, cout) in [(20, 48), (28, 32)] {
+            let key = Key {
+                cin,
+                cout,
+                k: 3,
+                fin: false,
+                epi: Epi::Lrelu,
+                fout: false,
+                pout: true,
+                stride: 2,
+                split: 0,
+                px: 1,
+                tile: false,
+            };
+            let spv = emit_conv(key, 32, false, 1, true);
+            validate_spirv(&spv, &format!("{} pad32 k32", key.name()));
+        }
+        // Validate tall tile_h=8 emission for both k_tiles (including cout=96 k2 s1 and stride=2).
+        for (cin, cout, k, stride, epi) in [
+            (16, 16, 3, 1, Epi::Lrelu),
+            (24, 24, 3, 1, Epi::Prelu),
+            (32, 32, 3, 1, Epi::Prelu),
+            (32, 32, 3, 1, Epi::ResL),
+            (32, 96, 2, 1, Epi::None),
+            (32, 32, 3, 2, Epi::Lrelu),
+        ] {
+            let key = Key {
+                cin,
+                cout,
+                k,
+                fin: false,
+                epi,
+                fout: false,
+                pout: true,
+                stride,
+                split: 0,
+                px: 1,
+                tile: false,
+            };
+            for kt in [32u32, 16] {
+                let spv = emit_conv(key, kt, epi == Epi::Prelu, 3, false);
+                validate_spirv(&spv, &format!("{} tall k{kt}", key.name()));
             }
         }
     }
@@ -2827,8 +3000,10 @@ mod tests {
             tile: false,
         };
         assert!(eligible(k));
-        assert_eq!(tile_shape(k, 32), (32, 4, 32));
-        assert_eq!(dispatch_groups(k, 32, 1920, 1080), [60, 270, 1]);
+        assert_eq!(tile_shape(k, 32, 0), (32, 4, 32));
+        assert_eq!(dispatch_groups(k, 32, 1920, 1080, 0), [60, 270, 1]);
+        assert_eq!(tile_shape(k, 32, 1), (16, 4, 16));
+        assert_eq!(tile_shape(Key { cout: 96, ..k }, 32, 0), (32, 4, 32));
 
         k.cin = 32;
         k.cout = 12;
@@ -2836,7 +3011,7 @@ mod tests {
         k.fout = true;
         k.pout = false;
         assert!(eligible(k));
-        assert_eq!(tile_shape(k, 32), (32, 4, 16));
+        assert_eq!(tile_shape(k, 32, 0), (32, 4, 16));
 
         k.cin = 3;
         k.fin = true;
@@ -2848,8 +3023,8 @@ mod tests {
         k.cout = 16;
         k.stride = 2;
         assert!(eligible(k));
-        assert_eq!(tile_shape(k, 32), (16, 4, 16));
-        assert_eq!(dispatch_groups(k, 32, 1280, 720), [80, 180, 1]);
+        assert_eq!(tile_shape(k, 32, 0), (16, 4, 16));
+        assert_eq!(dispatch_groups(k, 32, 1280, 720, 0), [80, 180, 1]);
     }
 
     #[test]

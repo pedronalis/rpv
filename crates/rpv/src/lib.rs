@@ -6,6 +6,7 @@ pub mod display_shape;
 pub mod ed25519;
 mod ffmpeg;
 pub mod file_picker;
+pub mod fit;
 pub mod grain_scan;
 pub mod hdr_output;
 pub mod hdr_win32;

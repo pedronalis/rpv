@@ -759,7 +759,7 @@ fn every_shader_compiles_and_its_spirv_validates() {
         let spv: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         // The Vulkan rules of the reference validator, when it is installed.
         if let Ok(mut child) = std::process::Command::new("spirv-val")
-            .args(["--target-env", "vulkan1.1", "-"])
+            .args(["--target-env", "vulkan1.3", "-"])
             .stdin(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
@@ -2262,8 +2262,13 @@ fn rife_passes_compile_and_validate() {
             "{name}: header"
         );
         let spv: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let target_env = if source.contains("pack4xI8") || source.contains("dot4I8Packed") {
+            "vulkan1.3"
+        } else {
+            "vulkan1.1"
+        };
         if let Ok(mut child) = std::process::Command::new("spirv-val")
-            .args(["--target-env", "vulkan1.1", "-"])
+            .args(["--target-env", target_env, "-"])
             .stdin(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
@@ -2294,17 +2299,23 @@ fn camflow_passes_compile_and_validate() {
         .validate(&module)
         .unwrap_or_else(|e| panic!("{name}: {e:?}"));
         if let Some(rest) = name.strip_prefix("input") {
+            let p32 = rest.ends_with("_p32");
             let idx: usize = rest
                 .trim_end_matches("_fp32")
+                .trim_end_matches("_p32")
                 .parse()
                 .unwrap_or_else(|_| panic!("bad input pass {name}"));
-            assert_eq!(
-                source.matches("dst[o + ").count(),
-                kinds(idx).len() / 4,
-                "{name}"
-            );
+            if p32 {
+                assert_eq!(source.matches("dst[o").count(), 2, "{name}");
+            } else {
+                assert_eq!(
+                    source.matches("dst[o + ").count(),
+                    kinds(idx).len() / 4,
+                    "{name}"
+                );
+            }
         }
-        if name != "pack_img" {
+        if name != "pack_flow" && name != "pack_meta" {
             assert!(!source.contains("smoothstep"), "{name}");
         }
         let compressed = std::fs::read(dir.join(format!("nn-camflow-{name}.spv.z"))).unwrap();
@@ -2314,8 +2325,13 @@ fn camflow_passes_compile_and_validate() {
             "{name}: header"
         );
         let spv: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let target_env = if source.contains("pack4xI8") || source.contains("dot4I8Packed") {
+            "vulkan1.3"
+        } else {
+            "vulkan1.1"
+        };
         if let Ok(mut child) = std::process::Command::new("spirv-val")
-            .args(["--target-env", "vulkan1.1", "-"])
+            .args(["--target-env", target_env, "-"])
             .stdin(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()

@@ -8,6 +8,8 @@
 //! picture and sample by sample, replicating the edges, where they do not;
 //! the filters then run row by row.
 
+pub use crate::simd::{chroma_block, luma_block};
+
 /// Where the samples of a reference picture live.
 pub enum Planes<'a> {
     /// Contiguous planes (`stride` and `chroma_stride` samples per row).
@@ -37,12 +39,27 @@ pub struct RefPic<'a> {
 }
 
 /// Largest source window: a 16 sample partition plus the six-tap halo.
-const TILE: usize = 21;
+pub(crate) const TILE: usize = 21;
 /// Row capacity of the scratch tile (window width, rounded up).
-const TILE_W: usize = 24;
+pub(crate) const TILE_W: usize = 24;
 
 impl<'a> RefPic<'a> {
-    fn sample_max(&self) -> i32 {
+    /// The chroma sample that the partition at luma `(x, y)` with luma vector `mv` starts from,
+    /// and the bilinear weights of its eighth-sample phase (equations 8-227 to 8-230, 8-270).
+    pub(crate) fn chroma_source(&self, x: i32, y: i32, mv: [i32; 2]) -> (i32, i32, [i32; 4]) {
+        // 4:2:2 chroma has full vertical resolution: its vertical vector
+        // has quarter-sample units of the half height (equation 8-230).
+        let (mv_y, cy) = if self.chroma_height == self.height {
+            (mv[1] * 2, y)
+        } else {
+            (mv[1], y / 2)
+        };
+        let (fx, fy) = (mv[0] & 7, mv_y & 7);
+        let weights = [(8 - fx) * (8 - fy), fx * (8 - fy), (8 - fx) * fy, fx * fy];
+        (x / 2 + (mv[0] >> 3), cy + (mv_y >> 3), weights)
+    }
+
+    pub(crate) fn sample_max(&self) -> i32 {
         (1i32 << self.depth) - 1
     }
 
@@ -99,7 +116,7 @@ impl<'a> RefPic<'a> {
     /// picture has them: a fixed length costs less than a variable one.
     #[allow(clippy::too_many_arguments)]
     #[inline(always)]
-    fn window(
+    pub(crate) fn window(
         &self,
         p: usize,
         (width, height): (usize, usize),
@@ -246,7 +263,7 @@ fn pred_luma(pic: &RefPic, x: i32, y: i32, fx: i32, fy: i32) -> i32 {
 /// with `w` samples per row. `plane` selects luma, or Cb/Cr of 4:4:4
 /// frames, which use the luma interpolation and geometry.
 #[allow(clippy::too_many_arguments)]
-pub fn luma_block(
+pub(crate) fn luma_block_impl(
     pic: &RefPic,
     plane: usize,
     x: i32,
@@ -428,7 +445,7 @@ fn luma_filter<const W: usize>(
 /// numerically equal to the luma one for 4:2:0 frames (equation 8-221),
 /// with eighth-sample precision (equations 8-227 to 8-230, 8-270).
 #[allow(clippy::too_many_arguments)]
-pub fn chroma_block(
+pub(crate) fn chroma_block_impl(
     pic: &RefPic,
     comp: usize,
     x: i32,
@@ -439,17 +456,8 @@ pub fn chroma_block(
     out: &mut [u16],
 ) {
     let (cw, ch) = (pic.chroma_width, pic.chroma_height);
-    // 4:2:2 chroma has full vertical resolution: its vertical vector
-    // has quarter-sample units of the half height (equation 8-230).
-    let full_height = ch == pic.height;
-    let sub_y = if full_height { 1 } else { 2 };
-    let (mv_y, cy) = if full_height {
-        (mv[1] * 2, y)
-    } else {
-        (mv[1], y / 2)
-    };
-    let (x0, y0) = (x / 2 + (mv[0] >> 3), cy + (mv_y >> 3));
-    let (fx, fy) = (mv[0] & 7, mv_y & 7);
+    let sub_y = if ch == pic.height { 1 } else { 2 };
+    let (x0, y0, weights) = pic.chroma_source(x, y, mv);
     if w > 8 || h > 16 || !w.is_power_of_two() {
         // Never reached by partitions; kept for arbitrary callers.
         for dy in 0..h {
@@ -472,7 +480,6 @@ pub fn chroma_block(
     }
     let mut scratch = [[0u16; TILE_W]; TILE];
     pic.window(1 + comp, (cw, ch), x0, y0, w + 1, h + 1, &mut scratch);
-    let weights = [(8 - fx) * (8 - fy), fx * (8 - fy), (8 - fx) * fy, fx * fy];
     match w {
         8 => chroma_filter::<8>(&scratch, h, weights, out),
         4 => chroma_filter::<4>(&scratch, h, weights, out),
@@ -507,11 +514,13 @@ mod tests {
     #[test]
     fn cached_filter_matches_scalar_for_all_phases_depths_and_edges() {
         let (w, h) = (29usize, 27usize);
-        for depth in [8, 10] {
+        // Random samples, then only 0 and the maximum: the extremes of the filter sums.
+        for (depth, extremes) in [(8, false), (10, false), (8, true), (10, true)] {
             let max = (1u32 << depth) - 1;
             let data: Vec<_> = (0..w * h)
                 .map(|i| {
-                    (((i as u32).wrapping_mul(747796405u32)).wrapping_add(2891336453) & max) as u16
+                    let r = (i as u32).wrapping_mul(747796405u32).wrapping_add(2891336453);
+                    (if extremes { (r >> 7 & 1) * max } else { r & max }) as u16
                 })
                 .collect();
             let pic = RefPic {
@@ -749,14 +758,16 @@ mod tests {
     #[test]
     fn chroma_block_matches_the_scalar_equation_for_all_phases_depths_and_edges() {
         let (w, h) = (58usize, 54usize);
-        for depth in [8, 10] {
+        // Random samples, then only 0 and the maximum: the extremes of the weighted sums.
+        for (depth, extremes) in [(8, false), (10, false), (8, true), (10, true)] {
             for full_height in [false, true] {
                 let (cw, ch) = (w / 2, if full_height { h } else { h / 2 });
                 let max = (1u32 << depth) - 1;
                 let plane = |seed: u32| -> Vec<u16> {
                     (0..(cw * ch) as u32)
                         .map(|i| {
-                            ((i.wrapping_mul(747796405).wrapping_add(seed) >> 16) & max) as u16
+                            let r = i.wrapping_mul(747796405).wrapping_add(seed);
+                            (if extremes { (r >> 7 & 1) * max } else { (r >> 16) & max }) as u16
                         })
                         .collect()
                 };

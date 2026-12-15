@@ -14,8 +14,8 @@ pub mod text;
 pub(crate) mod track_names;
 
 pub use data::{
-    Chapter, ClockTime, Countdown, HomeView, LanguageChoice, LooksPage, NameEdit, NextUp, Notice,
-    Panel, Recent, SettingsView, TrackItem, UiData, UiState, UpdateUi,
+    Chapter, ClockTime, Countdown, FitView, HomeView, LanguageChoice, LooksPage, NameEdit, NextUp,
+    Notice, Panel, Recent, SettingsView, TrackItem, UiData, UiState, UpdateUi,
 };
 pub use draw::Fonts;
 pub use episode::Episode;
@@ -68,6 +68,10 @@ pub enum Screen {
     Copia,
     /// The page of subtitle looks with the font list open.
     Fonte,
+    /// The measuring screen on a new card, once the settings fit.
+    Ajuste,
+    /// The measuring screen halfway, two choices given up.
+    AjusteMeio,
 }
 
 /// The fixtures' saved looks: the mockup's "Meu anime", and the one copied from Bokurano 18.
@@ -105,7 +109,7 @@ fn looks(copied: bool) -> Vec<crate::sub_style::SubStyle> {
 }
 
 impl Screen {
-    const NAMES: [(&str, Screen); 14] = [
+    const NAMES: [(&str, Screen); 16] = [
         ("card", Screen::Card),
         ("barra", Screen::Barra),
         ("pausa", Screen::Pausa),
@@ -120,6 +124,8 @@ impl Screen {
         ("leg", Screen::Leg),
         ("copia", Screen::Copia),
         ("fonte", Screen::Fonte),
+        ("ajuste", Screen::Ajuste),
+        ("ajuste-meio", Screen::AjusteMeio),
     ];
 
     fn settings_shown(self) -> bool {
@@ -171,9 +177,13 @@ impl Screen {
                 true,
             ),
             Screen::Volume | Screen::Info => (1004.0, ClockTime::default(), false),
-            Screen::Faixas | Screen::Config | Screen::Leg | Screen::Copia | Screen::Fonte => {
-                (312.0, ClockTime::default(), false)
-            }
+            Screen::Faixas
+            | Screen::Config
+            | Screen::Leg
+            | Screen::Copia
+            | Screen::Fonte
+            | Screen::Ajuste
+            | Screen::AjusteMeio => (312.0, ClockTime::default(), false),
             Screen::Proximo => (1385.0, ClockTime::default(), false),
             Screen::Card | Screen::Inicio | Screen::Primeira | Screen::Arraste => return None,
         };
@@ -359,6 +369,7 @@ impl Screen {
             scale_factor: 1.0,
             version: None,
             update: UpdateUi::None,
+            fit: self.fit_view(),
         };
         let mut state = UiState::default();
         // The controls show on every screen but the notice, which stands alone.
@@ -389,6 +400,8 @@ impl Screen {
                     held: None,
                 })
             }
+            // The measuring screen stands alone.
+            Screen::Ajuste | Screen::AjusteMeio => {}
             _ => state.visible_until = Some(far),
         }
         if self == Screen::Barra {
@@ -417,6 +430,43 @@ impl Screen {
 }
 
 impl Screen {
+    /// The measuring screen of `telas/v2/variant-b`: a card that gives up Câmera, Leve,
+    /// Redesenhada and Restaurada and fits at Desligada and Sem faixas.
+    fn fit_view(self) -> Option<FitView> {
+        use crate::settings::Key;
+        let samples = match self {
+            Screen::Ajuste => 143,
+            Screen::AjusteMeio => 61,
+            _ => return None,
+        };
+        // The load after each step down, and the sample it falls at.
+        let levels = [(0, 1.32), (20, 1.17), (44, 1.03), (68, 0.907), (92, 0.524)];
+        let level = |i: usize| {
+            let k = levels.iter().rposition(|&(at, _)| at <= i).unwrap_or(0);
+            let (_, load) = levels[k];
+            let rest = (i as f32 * 0.9).sin() * 0.008 + (i as f32 * 0.37).sin() * 0.01;
+            load + rest
+        };
+        let trace: Vec<f32> = (0..samples).map(level).collect();
+        let drops = [
+            (20, Key::Interp, 2),
+            (44, Key::Interp, 1),
+            (68, Key::ImageQuality, 4),
+            (92, Key::ImageQuality, 3),
+        ]
+        .into_iter()
+        .filter(|&(at, ..)| at < samples)
+        .collect();
+        let tick = crate::fit::TICK.as_secs_f32();
+        Some(FitView {
+            t: (samples - 1) as f32 * tick,
+            tick,
+            trace,
+            drops,
+            settled: (self == Screen::Ajuste).then_some((0, 2)),
+            hold: if self == Screen::Ajuste { 0.3 } else { 0.0 },
+        })
+    }
     /// The start screens' data, as the mockups of 12 Nov show them: the three files left
     /// unfinished on the player's machine, the newest first.
     fn home(self) -> Option<UiData> {

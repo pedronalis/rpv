@@ -209,3 +209,55 @@ fn perf_decode() {
         if partial { "PARTIAL" } else { "EOF" }
     );
 }
+
+/// Seek latency: for each keyframe after the first, `flush` and send from it
+/// until the first frame comes out; prints the sends and milliseconds.
+/// RPV_PERF_SEEKING turns on the decoder's seeking mode after each flush.
+#[test]
+#[ignore = "external CPU-only input; RPV_PERF_FILE and RPV_PERF_THREADS as above"]
+fn perf_seek_first_frame() {
+    let path = PathBuf::from(std::env::var("RPV_PERF_FILE").unwrap());
+    let mut demux = BridgeDemuxer::open(&path).unwrap();
+    let info = demux
+        .streams()
+        .iter()
+        .find(|s| s.kind == StreamKind::Video)
+        .unwrap()
+        .clone();
+    let mut packets = Vec::new();
+    while let Some(pkt) = demux.read_packet().unwrap() {
+        if pkt.stream == info.index {
+            packets.push(pkt);
+        }
+    }
+    let keys: Vec<usize> = (1..packets.len())
+        .filter(|&i| packets[i].keyframe)
+        .take(12)
+        .collect();
+    let threads = std::env::var("RPV_PERF_THREADS")
+        .ok()
+        .map_or(1, |v| v.parse::<usize>().unwrap());
+    let mut dec = Decoder::new(&info).unwrap();
+    dec.set_threads(threads).unwrap();
+    for &key in &keys {
+        dec.flush();
+        dec.set_seeking(std::env::var_os("RPV_PERF_SEEKING").is_some());
+        let start = Instant::now();
+        let mut sends = 0;
+        let first = 'out: {
+            for pkt in &packets[key..] {
+                dec.send(pkt).unwrap();
+                sends += 1;
+                if let Some(frame) = dec.receive().unwrap() {
+                    break 'out frame.pts;
+                }
+            }
+            panic!("no frame after keyframe {key}");
+        };
+        println!(
+            "seek key={key} pts={:?} first={first} sends={sends} ms={:.1}",
+            packets[key].pts,
+            start.elapsed().as_secs_f64() * 1000.0
+        );
+    }
+}
