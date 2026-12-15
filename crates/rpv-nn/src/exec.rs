@@ -468,6 +468,17 @@ pub(crate) struct PreparedPlan {
     pub(crate) coop_k_tile: u32,
 }
 
+impl PreparedPlan {
+    /// Returns `(dst_buf_idx, [w_off, b_off, out_scale_bits, c0_bits])` for a single-dispatch variant step.
+    pub(crate) fn step_pdst_and_conv_push(&self, step: usize) -> Option<(usize, [u32; 4])> {
+        let [d] = self.steps.get(step)?.as_slice() else {
+            return None;
+        };
+        let word = |i: usize| u32::from_le_bytes(d.push[i * 4..i * 4 + 4].try_into().unwrap());
+        Some((d.buffers[1], [word(2), word(4), word(5), word(6)]))
+    }
+}
+
 pub(crate) fn memory_type(
     memory: &vk::PhysicalDeviceMemoryProperties,
     bits: u32,
