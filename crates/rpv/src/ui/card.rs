@@ -256,13 +256,13 @@ mod tests {
             // 9 + 1 icons and every letter of the text.
             assert!(kinds(3) > 100, "glyphs: {}", kinds(3));
             assert_eq!(kinds(2) + kinds(3), count);
-            let rows = (words.len() - 2 - 8 * count) / 1024;
+            let strips = (words.len() - 2 - 8 * count) / 256;
             for w in &items {
                 let (x, y) = (w[0] as i32, w[1] as i32);
                 assert!(x >= 0 && y >= 0, "{w:?}");
                 assert!(x + w[2] as i32 <= width as i32 && y + w[3] as i32 <= height as i32);
                 if w[7] & 255 == 3 {
-                    assert!(w[4] + w[2] <= 1024 && (w[5] + w[3]) as usize <= rows);
+                    assert!(w[4] + w[2] <= 1024 && (w[5] + w[3]) as usize <= strips);
                 }
             }
         }

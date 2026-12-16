@@ -4503,12 +4503,20 @@ impl Gpu {
         // for: the next draw rewrites the parameters it reads).
         self.poll_slices(self.present_id + 1, "draw");
         self.neural_poll();
-        if self.overlay_dirty || self.subtitle_dirty {
+        let osd_linear = overlay
+            .is_some_and(|w| !self.interface_after_encode() || super::osd::has_subtitle_items(w));
+        if self.subtitle_dirty
+            || (self.overlay_dirty && (osd_linear || self.quality_had_osd_linear))
+        {
             self.quality_overlay_epoch = self.quality_overlay_epoch.wrapping_add(1);
         }
+        self.quality_had_osd_linear = osd_linear;
         self.prepare_subtitles();
+        let linear_overlay = !self.subtitle_frame.images.is_empty() || osd_linear;
+        let has_interface =
+            self.interface_after_encode() && overlay.is_some_and(super::osd::has_interface_items);
         let overlay_token =
-            self.quality_overlay_epoch.wrapping_mul(2) | u64::from(overlay.is_some());
+            self.quality_overlay_epoch.wrapping_mul(2) | u64::from(linear_overlay);
         let ahead = rpv::interp::chain_ahead() && !self.paired_engaged();
         let source_ns = self
             .metadata
@@ -4569,6 +4577,7 @@ impl Gpu {
                     && store.is_none()
                     && !need_encode
                     && !self.must_present
+                    && !self.overlay_dirty
                     && self.neural_idle()
                 {
                     self.still = true;
@@ -4657,7 +4666,7 @@ impl Gpu {
                         if let Some(p) = &self.profile {
                             p.mark(&self.device, cb, f, 5);
                         }
-                        self.blit_and_present_setup(cb, image, index, overlay.is_some())?;
+                        self.blit_and_present_setup(cb, image, index, has_interface)?;
                         if let Some(p) = &self.profile {
                             p.mark(&self.device, cb, f, 6);
                         }
@@ -4860,8 +4869,7 @@ impl Gpu {
                 adopt = ad;
                 self.uploaded_bytes += uploaded;
                 let direct_2x_eligible = allow_gentle_cleanup
-                    && overlay.is_none()
-                    && self.subtitle_frame.images.is_empty()
+                    && !linear_overlay
                     && self.lock_shift.is_none()
                     && self
                         .quality
@@ -4879,7 +4887,12 @@ impl Gpu {
             }
             self.neural_pump(&key);
             self.start_ahead();
-            if hold && !redraw && !self.must_present && self.neural_idle() {
+            if hold
+                && !redraw
+                && !self.must_present
+                && !self.overlay_dirty
+                && self.neural_idle()
+            {
                 self.still = true;
                 self.missed.hold(self.present_id + 1);
                 return Ok(vec![]);
@@ -4906,8 +4919,7 @@ impl Gpu {
                     self.record_subtitle_uploads(cb);
                     let direct_encode = redraw
                         && save_slot.is_none()
-                        && overlay.is_none()
-                        && self.subtitle_frame.images.is_empty()
+                        && !linear_overlay
                         && self.lock_shift.is_none()
                         && self
                             .quality
@@ -5319,7 +5331,13 @@ impl Gpu {
         self.quality_neural.new_picture = fresh;
         self.neural_pump(&base_a);
         self.start_ahead();
-        if hold && !fresh && !need_encode && !self.must_present && self.neural_idle() {
+        if hold
+            && !fresh
+            && !need_encode
+            && !self.must_present
+            && !self.overlay_dirty
+            && self.neural_idle()
+        {
             self.still = true;
             self.missed.hold(self.present_id + 1);
             return Ok(vec![]);
@@ -5535,7 +5553,7 @@ impl Gpu {
         cb: vk::CommandBuffer,
         image: vk::Image,
         index: u32,
-        overlay_some: bool,
+        has_interface: bool,
     ) -> Res<()> {
         unsafe {
             barrier(
@@ -5594,24 +5612,26 @@ impl Gpu {
                     vk::Filter::NEAREST,
                 );
             }
-            if overlay_some && self.interface_after_encode() {
-                self.draw_interface(cb, image, self.sc.views[index as usize])?;
+            let transitioned = has_interface
+                && self.interface_after_encode()
+                && self.draw_interface(cb, image, self.sc.views[index as usize])?;
+            if !transitioned {
+                barrier(
+                    &self.device,
+                    cb,
+                    image,
+                    (
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        vk::PipelineStageFlags2::TRANSFER,
+                        vk::AccessFlags2::TRANSFER_WRITE,
+                    ),
+                    (
+                        vk::ImageLayout::PRESENT_SRC_KHR,
+                        vk::PipelineStageFlags2::NONE,
+                        vk::AccessFlags2::NONE,
+                    ),
+                );
             }
-            barrier(
-                &self.device,
-                cb,
-                image,
-                (
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    vk::PipelineStageFlags2::TRANSFER,
-                    vk::AccessFlags2::TRANSFER_WRITE,
-                ),
-                (
-                    vk::ImageLayout::PRESENT_SRC_KHR,
-                    vk::PipelineStageFlags2::NONE,
-                    vk::AccessFlags2::NONE,
-                ),
-            );
         }
         Ok(())
     }

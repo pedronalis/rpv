@@ -582,28 +582,20 @@ mod tests {
             ] {
                 let words = render(screen, width, height, &mut fonts).unwrap();
                 let count = words[1] as usize;
-                let rows = (words.len() - 2 - 8 * count) / 1024;
-                // Each change of the picture uploads the atlases again: about 1100 rows
-                // (4.4 MB) for the controls at 1440 lines on 11 Nov, 1340 with the tracks
-                // panel's large names; a jump here costs presentation time. Glyphs grow with
-                // the square of the height, so a 2160-line screen gets a third more.
+                let strips = (words.len() - 2 - 8 * count) / 256;
+                // Each change of the picture uploads the atlases again: with 1 B/px glyph/icon
+                // packing (4x smaller than before), each strip is 256 words (1024 bytes).
                 let budget = if height > 1440 { 2048 } else { 1536 };
-                // The start screens change only when a file's length arrives, never while a
-                // file plays; their big numbers and titles may take up to half of the 32 MB
-                // the GPU keeps for the overlay.
                 let home = matches!(screen, Screen::Inicio | Screen::Primeira | Screen::Arraste);
                 let budget = if home { 4096 } else { budget };
-                // Variant C's settings draw the ladders' words at 58 px beside four smaller
-                // sizes (1596 rows at 1440 lines on 24 Nov); the panel changes only on a click
-                // or a hover, never while it only plays.
                 let budget = if screen == Screen::Config {
                     budget.max(2048)
                 } else {
                     budget
                 };
                 assert!(
-                    rows <= budget,
-                    "{screen:?} {width}x{height}: {rows} atlas rows"
+                    strips <= budget,
+                    "{screen:?} {width}x{height}: {strips} atlas strips"
                 );
                 for w in words[2..2 + 8 * count].as_chunks::<8>().0 {
                     let (x, y) = (w[0] as i32, w[1] as i32);
@@ -615,7 +607,7 @@ mod tests {
                             x + w[2] as i32 <= width as i32 && y + w[3] as i32 <= height as i32,
                             "{screen:?} {w:?}"
                         );
-                        assert!(w[4] + w[2] <= 1024 && (w[5] + w[3]) as usize <= rows);
+                        assert!(w[4] + w[2] <= 1024 && (w[5] + w[3]) as usize <= strips);
                     } else {
                         assert!(y + w[3] as i32 <= height as i32, "{screen:?} {w:?}");
                     }
@@ -640,14 +632,14 @@ mod tests {
         let below = subtitle.pack(&fonts).unwrap();
         let above = render(Screen::Pausa, 640, 360, &mut fonts).unwrap();
         let merged = draw::merge(&below, &above).unwrap();
-        let rows_below = ((below.len() - 2 - 8 * below[1] as usize) / 1024) as u32;
+        let strips_below = ((below.len() - 2 - 8 * below[1] as usize) / 256) as u32;
         assert_eq!(merged[1], below[1] + above[1]);
         assert_eq!(merged.len(), below.len() + above.len() - 2);
         let item =
             |w: &[u32], i: usize| -> [u32; 8] { w[2 + 8 * i..10 + 8 * i].try_into().unwrap() };
         for i in 0..above[1] as usize {
             let (a, m) = (item(&above, i), item(&merged, below[1] as usize + i));
-            let shift = if a[7] & 255 == 3 { rows_below } else { 0 };
+            let shift = if a[7] & 255 == 3 { strips_below } else { 0 };
             assert_eq!(m[5], a[5] + shift);
             assert_eq!((m[0], m[4], m[6], m[7]), (a[0], a[4], a[6], a[7]));
         }

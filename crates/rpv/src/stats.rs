@@ -283,6 +283,62 @@ impl Stats {
             ..Window::default()
         };
     }
+}
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct StateKey {
+    interp_setting: Mode,
+    interp: Mode,
+    rife2x: bool,
+    interp_off: Option<InterpOff>,
+    interp_preparing: bool,
+    image_mode: ImageMode,
+    image_active: bool,
+    image_restore_active: bool,
+    image_rotated: bool,
+    quality_off: Option<QualityOff>,
+    net: Option<(Net, [u32; 2])>,
+    net_off: Option<NetOff>,
+    net_skipped: Option<(Net, NetOff)>,
+    net_ms_tenths: Option<i64>,
+}
+
+impl Stats {
+    pub fn matches_state_key(&self, key: &StateKey) -> bool {
+        self.interp_setting == key.interp_setting
+            && self.interp == key.interp
+            && self.rife2x == key.rife2x
+            && self.interp_off == key.interp_off
+            && self.interp_preparing == key.interp_preparing
+            && self.image_mode == key.image_mode
+            && self.image_active == key.image_active
+            && self.image_restore_active == key.image_restore_active
+            && self.image_rotated == key.image_rotated
+            && self.quality_off == key.quality_off
+            && self.net == key.net
+            && self.net_off == key.net_off
+            && self.net_skipped == key.net_skipped
+            && self.net_ms.map(|ms| (ms * 10.0).round() as i64) == key.net_ms_tenths
+    }
+
+    pub fn state_key(&self) -> StateKey {
+        StateKey {
+            interp_setting: self.interp_setting,
+            interp: self.interp,
+            rife2x: self.rife2x,
+            interp_off: self.interp_off.clone(),
+            interp_preparing: self.interp_preparing,
+            image_mode: self.image_mode,
+            image_active: self.image_active,
+            image_restore_active: self.image_restore_active,
+            image_rotated: self.image_rotated,
+            quality_off: self.quality_off.clone(),
+            net: self.net,
+            net_off: self.net_off.clone(),
+            net_skipped: self.net_skipped.clone(),
+            net_ms_tenths: self.net_ms.map(|ms| (ms * 10.0).round() as i64),
+        }
+    }
+
     /// The snapshot without its counters, on one line: the log says it when it changes.
     pub fn state(&self) -> String {
         format!(

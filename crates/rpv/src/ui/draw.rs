@@ -27,6 +27,7 @@ pub struct Picture {
     pub width: u32,
     pub height: u32,
     pub pixels: std::sync::Arc<[u32]>,
+    scaled_cache: std::sync::Arc<std::sync::Mutex<Option<(u32, u32, std::sync::Arc<[u32]>)>>>,
 }
 
 impl Picture {
@@ -41,6 +42,7 @@ impl Picture {
                 .iter()
                 .map(|[r, g, b]| rgba(*r, *g, *b, 1.0))
                 .collect(),
+            scaled_cache: std::sync::Arc::new(std::sync::Mutex::new(None)),
         })
     }
     /// The color at `(x, y)` in picture pixels, blended from the four nearest pixels.
@@ -61,17 +63,28 @@ impl Picture {
             color | (((top * (1.0 - fy) + bottom * fy).round() as u32) << shift)
         })
     }
-    /// The picture redrawn `width` x `height`.
-    pub fn scaled(&self, width: u32, height: u32) -> Vec<u32> {
+    /// The picture redrawn `width` x `height`, cached per target dimensions.
+    pub fn scaled(&self, width: u32, height: u32) -> std::sync::Arc<[u32]> {
+        if let Ok(guard) = self.scaled_cache.lock()
+            && let Some((w, h, ref cached)) = *guard
+            && w == width
+            && h == height
+        {
+            return std::sync::Arc::clone(cached);
+        }
         let (sx, sy) = (
             self.width as f32 / width as f32,
             self.height as f32 / height as f32,
         );
-        (0..height)
+        let scaled: std::sync::Arc<[u32]> = (0..height)
             .flat_map(|y| {
                 (0..width).map(move |x| self.sample((x as f32 + 0.5) * sx, (y as f32 + 0.5) * sy))
             })
-            .collect()
+            .collect();
+        if let Ok(mut guard) = self.scaled_cache.lock() {
+            *guard = Some((width, height, std::sync::Arc::clone(&scaled)));
+        }
+        scaled
     }
 }
 
@@ -752,7 +765,8 @@ impl Canvas {
         self.picture_shelf = (sx + w, sy, row.max(h));
         Ok(())
     }
-    /// The OSD words: items in painting order, then the glyph atlases stacked vertically.
+    /// The OSD words: items in painting order, then the 4x-packed glyph/icon and RGBA atlases
+    /// stacked in 256-word (`ATLAS_WIDTH / 4`) strips.
     pub fn pack(&self, _fonts: &Fonts) -> Result<Vec<u32>, String> {
         let mut sources: Vec<Source> = self
             .items
@@ -764,23 +778,24 @@ impl Canvas {
             .collect();
         sources.sort();
         sources.dedup();
-        let height = |s: &Source| match s {
+        let strips_for = |s: &Source| match s {
             Source::Glyphs => self.glyphs.len() as u32 / ATLAS_WIDTH,
             Source::Icons => self.icons.len() as u32 / ATLAS_WIDTH,
-            Source::Pictures => self.pictures.len() as u32 / ATLAS_WIDTH,
+            Source::Pictures => (self.pictures.len() as u32 / ATLAS_WIDTH) * 4,
         };
         let mut offsets = Vec::with_capacity(sources.len());
-        let mut rows = 0;
+        let mut strips = 0;
         for source in &sources {
-            offsets.push((*source, rows));
-            rows += height(source);
+            offsets.push((*source, strips));
+            strips += strips_for(source);
         }
-        if rows > ATLAS_ROWS {
-            let heights: Vec<u32> = sources.iter().map(height).collect();
-            return Err(format!("interface atlas exceeds 4096 rows: {heights:?}"));
+        if strips > ATLAS_ROWS * 4 {
+            let strip_list: Vec<u32> = sources.iter().map(strips_for).collect();
+            return Err(format!("interface atlas exceeds strip limit: {strip_list:?}"));
         }
+        let strip_words = (ATLAS_WIDTH / 4) as usize;
         let mut words =
-            Vec::with_capacity(2 + 8 * self.items.len() + (rows * ATLAS_WIDTH) as usize);
+            Vec::with_capacity(2 + 8 * self.items.len() + strips as usize * strip_words);
         words.extend([ATLAS_WIDTH, self.items.len() as u32]);
         for item in &self.items {
             match item {
@@ -788,15 +803,23 @@ impl Canvas {
                 Item::Glyph { source, words: w } => {
                     let offset = offsets.iter().find(|(s, _)| s == source).unwrap().1;
                     let mut w = *w;
-                    w[5] += offset;
+                    w[5] = match source {
+                        Source::Pictures => offset + w[5] * 4,
+                        Source::Glyphs | Source::Icons => offset + w[5],
+                    };
                     words.extend(w);
                 }
             }
         }
+        let extend_packed = |out: &mut Vec<u32>, alpha: &[u8]| {
+            for c in alpha.chunks_exact(4) {
+                out.push(u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+            }
+        };
         for source in &sources {
             match source {
-                Source::Glyphs => words.extend(self.glyphs.iter().map(|&a| u32::from(a))),
-                Source::Icons => words.extend(self.icons.iter().map(|&a| u32::from(a))),
+                Source::Glyphs => extend_packed(&mut words, &self.glyphs),
+                Source::Icons => extend_packed(&mut words, &self.icons),
                 Source::Pictures => words.extend_from_slice(&self.pictures),
             }
         }
@@ -845,32 +868,33 @@ pub fn paint(
 
 /// One OSD word list drawing `above` over `below`: items in order, atlases stacked.
 pub fn merge(below: &[u32], above: &[u32]) -> Result<Vec<u32>, String> {
+    let strip_words = (ATLAS_WIDTH / 4) as usize;
     let parts = |w: &[u32]| -> Result<(usize, usize), String> {
         if w.len() < 2 || w[0] != ATLAS_WIDTH {
             return Err("OSD words of another atlas width".into());
         }
         let end = 2 + 8 * w[1] as usize;
-        if end > w.len() || !(w.len() - end).is_multiple_of(ATLAS_WIDTH as usize) {
+        if end > w.len() || !(w.len() - end).is_multiple_of(strip_words) {
             return Err("malformed OSD words".into());
         }
         Ok((w[1] as usize, end))
     };
     let (count_below, items_below) = parts(below)?;
     let (count_above, items_above) = parts(above)?;
-    let rows_below = ((below.len() - items_below) / ATLAS_WIDTH as usize) as u32;
-    if rows_below as usize + (above.len() - items_above) / ATLAS_WIDTH as usize
-        > ATLAS_ROWS as usize
+    let strips_below = ((below.len() - items_below) / strip_words) as u32;
+    if strips_below as usize + (above.len() - items_above) / strip_words
+        > (ATLAS_ROWS * 4) as usize
     {
-        return Err("interface atlas exceeds 4096 rows".into());
+        return Err("interface atlas exceeds strip limit".into());
     }
     let mut words = Vec::with_capacity(below.len() + above.len());
     words.extend([ATLAS_WIDTH, (count_below + count_above) as u32]);
     words.extend_from_slice(&below[2..items_below]);
     for item in above[2..items_above].as_chunks::<8>().0 {
         let mut item = *item;
-        // Glyph and picture kinds read the atlas at word 5; shapes keep their radius there.
+        // Glyph and picture kinds read the atlas at word 5 (in strips); shapes keep their radius there.
         if matches!(item[7] & 255, 0 | 3 | 4) {
-            item[5] += rows_below;
+            item[5] += strips_below;
         }
         words.extend(item);
     }
@@ -1113,7 +1137,15 @@ mod tests {
             canvas.text(fonts, style, text, 10, 100).unwrap();
             let words = canvas.pack(fonts).unwrap();
             let start = 2 + 8 * words[1] as usize;
-            words[start..].iter().map(|&a| u64::from(a)).sum::<u64>()
+            words[start..]
+                .iter()
+                .map(|&w| {
+                    w.to_le_bytes()
+                        .into_iter()
+                        .map(u64::from)
+                        .sum::<u64>()
+                })
+                .sum::<u64>()
         };
         let heavy = TextStyle::new(44.0, 700.0, white(1.0));
         assert!(ink(&mut fonts, &heavy) > ink(&mut fonts, &light) * 5 / 4);
@@ -1194,5 +1226,93 @@ mod tests {
         assert_eq!(glyphs(&canvas), 2);
         assert!(width >= fonts.width(&style, "AB").unwrap());
         canvas.pack(&fonts).unwrap();
+    }
+
+    #[test]
+    fn packed_atlas_merge_preserves_glyph_icon_and_picture_addressing() {
+        let mut fonts = Fonts::new(None);
+        let style = TextStyle::new(24.0, 400.0, white(1.0));
+        let mut sub_canvas = Canvas::new(640, 360);
+        sub_canvas.text(&mut fonts, &style, "Ab", 10, 300).unwrap();
+        let mut sub_words = sub_canvas.pack(&fonts).unwrap();
+        // Force subtitle kind 0 on the subtitle glyphs as Catalog::pack produces.
+        let sub_count = sub_words[1] as usize;
+        for q in 0..sub_count {
+            sub_words[2 + q * 8 + 7] = 0;
+        }
+
+        let mut ui_canvas = Canvas::new(640, 360);
+        ui_canvas.text(&mut fonts, &style, "Cd", 20, 100).unwrap();
+        ui_canvas
+            .icon(crate::ui::icons::PLAY, 40, 40, 24, 2.0, white(1.0))
+            .unwrap();
+        let rgb: Vec<u8> = [255u8, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0]
+            .into_iter()
+            .collect();
+        let picture = Picture::from_rgb(2, 2, &rgb).unwrap();
+        let s1 = picture.scaled(4, 4);
+        let s2 = picture.scaled(4, 4);
+        assert!(std::sync::Arc::ptr_eq(&s1, &s2));
+        ui_canvas
+            .picture(
+                &picture,
+                Rect {
+                    x: 80,
+                    y: 80,
+                    w: 4,
+                    h: 4,
+                },
+                0.0,
+            )
+            .unwrap();
+        let ui_words = ui_canvas.pack(&fonts).unwrap();
+        let merged = merge(&sub_words, &ui_words).unwrap();
+
+        let total_items = merged[1] as usize;
+        assert_eq!(total_items, sub_count + ui_words[1] as usize);
+        let atlas = &merged[2 + 8 * total_items..];
+        let strip = (merged[0] >> 2) as usize;
+        let read_coverage = |q_idx: usize, lx: usize, ly: usize| -> u8 {
+            let q = &merged[2 + q_idx * 8..10 + q_idx * 8];
+            let ax = q[4] as usize + lx;
+            let ay = q[5] as usize + ly;
+            let word = atlas[ay * strip + (ax >> 2)];
+            ((word >> ((ax & 3) * 8)) & 255) as u8
+        };
+        let read_rgba = |q_idx: usize, lx: usize, ly: usize| -> u32 {
+            let q = &merged[2 + q_idx * 8..10 + q_idx * 8];
+            atlas[q[5] as usize * strip + ly * merged[0] as usize + q[4] as usize + lx]
+        };
+
+        // Subtitle (kind 0), UI glyphs & icon (kind 3), and Picture (kind 4) all unpack cleanly.
+        let mut kind0_ink = 0u64;
+        let mut kind3_ink = 0u64;
+        let mut seen_pic = false;
+        for q_idx in 0..total_items {
+            let q = &merged[2 + q_idx * 8..10 + q_idx * 8];
+            match q[7] & 255 {
+                0 => {
+                    for ly in 0..q[3] as usize {
+                        for lx in 0..q[2] as usize {
+                            kind0_ink += u64::from(read_coverage(q_idx, lx, ly));
+                        }
+                    }
+                }
+                3 => {
+                    for ly in 0..q[3] as usize {
+                        for lx in 0..q[2] as usize {
+                            kind3_ink += u64::from(read_coverage(q_idx, lx, ly));
+                        }
+                    }
+                }
+                4 => {
+                    seen_pic = true;
+                    assert_eq!(read_rgba(q_idx, 0, 0), rgba(255, 0, 0, 1.0));
+                    assert_eq!(read_rgba(q_idx, 3, 3), rgba(255, 255, 0, 1.0));
+                }
+                other => panic!("unexpected kind {other}"),
+            }
+        }
+        assert!(kind0_ink > 0 && kind3_ink > 0 && seen_pic);
     }
 }

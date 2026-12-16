@@ -410,7 +410,7 @@ struct App {
     interp_profile: Option<std::io::BufWriter<std::fs::File>>,
     /// What the stats overlay reads, and its state line last said in the log.
     stats: rpv::stats::Stats,
-    stats_said: String,
+    stats_said: Option<rpv::stats::StateKey>,
     text_renderer: rpv::overlay::OverlayThread,
     subtitle_worker: rpv::rich_subtitle::SubtitleWorker,
     subtitle_scene: Option<std::sync::Arc<rpv::rich_subtitle::Scene>>,
@@ -3785,22 +3785,23 @@ impl App {
                 });
                 // Plain text in any look but "Default", and styled subtitles when the look is
                 // forced on them, go through the subtitle renderer.
-                let look = rpv::sub_style::find(
-                    &self.sub_styles,
-                    self.settings.sub_size,
-                    &self.settings.sub_style,
-                );
                 let synthetic = self.opts.text_test.is_none() && media.plain_subtitles();
                 // The measuring screen covers the video: no subtitles under it.
                 let rich = (media.rich_subtitles() || synthetic) && self.fit_screen.is_none();
-                let forced_look = (synthetic
+                let need_look = synthetic
                     || (self.settings.sub_style_ass
                         && rich
                         && matches!(
                             media.subtitle_codec(),
                             Some(rpv_core::Codec::Ass | rpv_core::Codec::WebVtt)
-                        )))
-                .then_some(look);
+                        ));
+                let forced_look = need_look.then(|| {
+                    rpv::sub_style::find(
+                        &self.sub_styles,
+                        self.settings.sub_size,
+                        &self.settings.sub_style,
+                    )
+                });
                 let proof_text = self.proof_dump.as_ref().map(|p| match (p.stage, p.mode) {
                     (0 | 1, _) => "Prova 2.1 antes".to_string(),
                     (_, ProofOsdMode::Flip) => "Prova 2.1 depois".to_string(),
@@ -5191,7 +5192,7 @@ fn bar_progress(position: f64, duration: Option<f64>, width: u32) -> f64 {
 /// `setting`, then the GPU side. Its state line goes to the log when it changes.
 fn fill_stats(
     stats: &mut rpv::stats::Stats,
-    said: &mut String,
+    said: &mut Option<rpv::stats::StateKey>,
     (interp, setting): (&rpv::interp::Interp, rpv::interp::Mode),
     gpu: &gpu::Gpu,
 ) {
@@ -5212,10 +5213,10 @@ fn fill_stats(
     stats.interp_off = off;
     stats.interp_preparing = interp.preparing();
     gpu.fill_stats(stats);
-    let state = stats.state();
-    if *said != state {
+    if !said.as_ref().is_some_and(|prev| stats.matches_state_key(prev)) {
+        let state = stats.state();
         eprintln!("rpv: stats {state}");
-        *said = state;
+        *said = Some(stats.state_key());
     }
 }
 
@@ -6300,7 +6301,7 @@ fn main() -> ExitCode {
         #[cfg(unix)]
         vrr_watch: rpv::hypr_vrr::VrrWatch::start(),
         stats: Default::default(),
-        stats_said: String::new(),
+        stats_said: None,
         interp_profile: std::env::var_os("RPV_INTERP_PROFILE").and_then(|path| {
             use std::io::Write;
             let mut f = std::io::BufWriter::new(std::fs::File::create(path).ok()?);

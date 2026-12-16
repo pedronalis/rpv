@@ -127,6 +127,7 @@ pub struct Gpu {
     hdr_support: rpv::hdr_output::SurfaceSupport,
     hdr_support_cache: rpv::hdr_output::SupportCache,
     quality_overlay_epoch: u64,
+    quality_had_osd_linear: bool,
     profile: Option<profile::Profile>,
     video: Option<video::VideoGpu>,
     decode_context: Option<std::sync::Arc<rpv_vkvideo::DeviceContext>>,
@@ -760,6 +761,7 @@ impl Gpu {
             hdr_support: Default::default(),
             hdr_support_cache: Default::default(),
             quality_overlay_epoch: 0,
+            quality_had_osd_linear: false,
             profile,
             video: None,
             decode_context,
@@ -1004,7 +1006,14 @@ impl Gpu {
     fn recreate(&mut self, width: u32, height: u32) -> Res<()> {
         self.must_present = true;
         self.black_drawn = false;
-        self.wait_idle()?;
+        self.wait_all_fences()?;
+        {
+            let _lock = self
+                .decode_context
+                .as_ref()
+                .map(|c| c.lock_queue(self.queue));
+            unsafe { self.device.queue_wait_idle(self.queue)? };
+        }
         let info = vk::PhysicalDeviceSurfaceInfo2KHR::default().surface(self.surface);
         let mut c_id2 = vk::SurfaceCapabilitiesPresentId2KHR::default();
         let mut c_wait2 = vk::SurfaceCapabilitiesPresentWait2KHR::default();
