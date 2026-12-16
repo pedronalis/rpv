@@ -132,12 +132,22 @@ struct Band {
     mb_slice: Box<[u16]>,
 }
 
+/// A whole reconstructed picture, moved in without a copy.
+struct Whole {
+    planes: picture::Planes,
+    motion: Vec<picture::Motion>,
+    mb_slice: Vec<u16>,
+}
+
 /// A reconstructed picture, shared between its decoding job and the
-/// pictures that reference it. Macroblock rows are published top to
-/// bottom once final (deblocked, including the bottom samples the next
-/// row's filter changes), so later pictures can predict from the top of a
-/// reference while its bottom is still being decoded. Published rows never
-/// change. B_Direct of later pictures reads the motion data and the
+/// pictures that reference it. Once another picture waits for its rows
+/// while it is being decoded, macroblock rows are published top to bottom
+/// as copied bands once final (deblocked, including the bottom samples the
+/// next row's filter changes), so later pictures can predict from the top
+/// of a reference while its bottom is still being decoded. When nothing
+/// waited before it completed (always with one thread), the finished
+/// picture moves in whole instead and no row is copied. Published rows
+/// never change. B_Direct of later pictures reads the motion data and the
 /// reference list identities as the colocated picture.
 pub(crate) struct Decoded {
     metadata: rpv_core::VideoMetadata,
@@ -151,6 +161,14 @@ pub(crate) struct Decoded {
     /// none) of its list 0 entries.
     lists: Vec<[u16; 32]>,
     bands: Vec<OnceLock<Band>>,
+    /// The complete picture when it was published whole (then `bands` stay
+    /// empty).
+    whole: OnceLock<Whole>,
+    /// A picture waited for rows of this one before it was complete: the
+    /// decoding job publishes bands from then on.
+    wanted: AtomicBool,
+    /// Takes the sample planes of a whole picture back when it is dropped.
+    pool: Option<Arc<picture::PlanePool>>,
     /// Per-macroblock (16x16) luma quantizer map captured during decode.
     block_qp: OnceLock<Arc<rpv_core::BlockQpMap>>,
     /// Number of published rows; rows are published in order.
@@ -174,6 +192,9 @@ impl Decoded {
             chroma_mb_height: if sps.chroma == 1 { 8 } else { 16 },
             lists,
             bands: (0..height_mbs).map(|_| OnceLock::new()).collect(),
+            whole: OnceLock::new(),
+            wanted: AtomicBool::new(false),
+            pool: None,
             block_qp: OnceLock::new(),
             published: AtomicUsize::new(0),
             failed: AtomicBool::new(false),
@@ -237,9 +258,9 @@ impl Decoded {
             + self.lists.capacity() * 64
     }
 
-    #[inline]
-    fn band(&self, row: usize) -> &Band {
-        self.bands[row]
+    #[cold]
+    fn whole(&self) -> &Whole {
+        self.whole
             .get()
             .expect("macroblock row read before it was published")
     }
@@ -248,28 +269,26 @@ impl Decoded {
     /// the coded width. The caller has waited for the row.
     #[inline]
     pub(crate) fn row(&self, p: usize, y: usize) -> &[u16] {
-        if p == 0 {
-            let at = (y & 15) * self.stride;
-            &self.band(y >> 4).luma[at..at + self.stride]
-        } else {
-            // 8 or 16 chroma rows per macroblock row.
-            let shift = self.chroma_mb_height.trailing_zeros();
-            let band = self.band(y >> shift);
-            let at = (y & (self.chroma_mb_height - 1)) * self.chroma_stride;
-            let plane = if p == 1 { &band.cb } else { &band.cr };
-            &plane[at..at + self.chroma_stride]
-        }
+        let (shift, stride) = self.band_geometry(p);
+        let at = (y & ((1 << shift) - 1)) * stride;
+        &self.band_plane(p, y >> shift)[at..at + stride]
     }
 
     /// The published band `band` of plane `p`: `1 << shift` rows of `stride` samples each, with
     /// `(shift, stride)` from [`Self::band_geometry`]. The caller has waited for the row.
     #[inline]
     pub(crate) fn band_plane(&self, p: usize, band: usize) -> &[u16] {
-        let band = self.band(band);
-        match p {
-            0 => &band.luma,
-            1 => &band.cb,
-            _ => &band.cr,
+        match self.bands[band].get() {
+            Some(b) => match p {
+                0 => &b.luma,
+                1 => &b.cb,
+                _ => &b.cr,
+            },
+            None => {
+                let (shift, stride) = self.band_geometry(p);
+                let len = stride << shift;
+                &self.whole().planes[p][band * len..(band + 1) * len]
+            }
         }
     }
 
@@ -293,14 +312,23 @@ impl Decoded {
 
     /// The 16 motion entries of macroblock `mb`, which must be published.
     pub(crate) fn mb_motion(&self, mb: usize) -> &[picture::Motion] {
-        let x = mb % self.width_mbs;
-        &self.band(mb / self.width_mbs).motion[x * 16..x * 16 + 16]
+        match self.bands[mb / self.width_mbs].get() {
+            Some(band) => {
+                let x = mb % self.width_mbs;
+                &band.motion[x * 16..x * 16 + 16]
+            }
+            None => &self.whole().motion[mb * 16..mb * 16 + 16],
+        }
     }
 
     /// Slice index of macroblock `mb`, `None` outside the picture.
     pub(crate) fn mb_slice(&self, mb: usize) -> Option<u16> {
-        (mb < self.width_mbs * self.height_mbs)
-            .then(|| self.band(mb / self.width_mbs).mb_slice[mb % self.width_mbs])
+        (mb < self.width_mbs * self.height_mbs).then(|| {
+            match self.bands[mb / self.width_mbs].get() {
+                Some(band) => band.mb_slice[mb % self.width_mbs],
+                None => self.whole().mb_slice[mb],
+            }
+        })
     }
 
     /// Blocks until macroblock rows `0..rows` are published; fails when the
@@ -315,6 +343,8 @@ impl Decoded {
 
     #[cold]
     fn wait_slow(&self, rows: usize) -> Result<()> {
+        // From now on the decoding job publishes rows as it finishes them.
+        self.wanted.store(true, Ordering::Relaxed);
         let mut guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if self.published.load(Ordering::Acquire) >= rows {
@@ -336,6 +366,23 @@ impl Decoded {
         self.progress.notify_all();
     }
 
+    /// Whether rows must be published as bands: one already was, or a
+    /// picture waits for rows.
+    fn wants_rows(&self) -> bool {
+        self.published.load(Ordering::Relaxed) > 0 || self.wanted.load(Ordering::Relaxed)
+    }
+
+    /// Publishes the complete picture at once, moving its storage in. No
+    /// band may have been published.
+    fn publish_whole(&self, whole: Whole) {
+        debug_assert_eq!(self.published.load(Ordering::Relaxed), 0);
+        if self.whole.set(whole).is_ok() {
+            self.published.store(self.height_mbs, Ordering::Release);
+        }
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.progress.notify_all();
+    }
+
     fn fail(&self) {
         self.failed.store(true, Ordering::Release);
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -348,6 +395,14 @@ impl Decoded {
 
     fn has_failed(&self) -> bool {
         self.failed.load(Ordering::Acquire) && !self.complete()
+    }
+}
+
+impl Drop for Decoded {
+    fn drop(&mut self) {
+        if let (Some(whole), Some(pool)) = (self.whole.take(), &self.pool) {
+            pool.put(whole.planes);
+        }
     }
 }
 
@@ -604,7 +659,10 @@ fn prepare(
         }
         lists.push(identity);
     }
-    let out = Arc::new(Decoded { lists, ..shape });
+    let mut out = shape;
+    out.lists = lists;
+    out.pool = Some(planes.clone());
+    let out = Arc::new(out);
     let job = Job {
         sps: sps.clone(),
         pps: pps.clone(),
@@ -719,8 +777,11 @@ impl Job {
             if row >= 1 {
                 deblock::deblock_row(frame, row - 1, offsets);
             }
-            if row >= 2 {
-                out.publish(row - 2, band_of(frame, row - 2));
+            if row >= 2 && out.wants_rows() {
+                // Catches up on the rows skipped while nothing waited.
+                for r in out.published.load(Ordering::Relaxed)..=row - 2 {
+                    out.publish(r, band_of(frame, r));
+                }
             }
             Ok(())
         };
@@ -748,10 +809,19 @@ impl Job {
             let _ = out.block_qp.set(Arc::new(map));
         }
         deblock::deblock_row(&mut frame, rows - 1, offsets);
-        for row in out.published.load(Ordering::Relaxed)..rows {
-            out.publish(row, band_of(&frame, row));
+        if out.published.load(Ordering::Relaxed) == 0 {
+            let mb_slice = frame.mb.iter().map(|m| m.slice as u16).collect();
+            out.publish_whole(Whole {
+                planes: [frame.luma, frame.cb, frame.cr],
+                motion: frame.motion,
+                mb_slice,
+            });
+        } else {
+            for row in out.published.load(Ordering::Relaxed)..rows {
+                out.publish(row, band_of(&frame, row));
+            }
+            planes.put([frame.luma, frame.cb, frame.cr]);
         }
-        planes.put([frame.luma, frame.cb, frame.cr]);
         Ok(())
     }
 }
@@ -2120,8 +2190,9 @@ mod tests {
                 let (clean, mut dec) = decode(&info, &packets, threads, None);
                 assert!(!clean.is_empty(), "{name}: no frames");
                 dec.wait_workers();
-                let mut set = dec
-                    .planes
+                let pool = dec.planes.clone();
+                drop(dec);
+                let mut set = pool
                     .take()
                     .unwrap_or_else(|| panic!("{name}: no plane set recycled"));
                 for plane in &mut set {
@@ -2130,8 +2201,10 @@ mod tests {
                 let (dirty, mut dec) = decode(&info, &packets, threads, Some(&set));
                 assert!(dirty == clean, "{name}, {threads} threads: output differs");
                 dec.wait_workers();
+                let pool = dec.planes.clone();
+                drop(dec);
                 let mut overwritten = 0;
-                while let Some(set) = dec.planes.take() {
+                while let Some(set) = pool.take() {
                     let old: usize = set
                         .iter()
                         .map(|p| p.iter().filter(|&&s| s == SENTINEL).count())
@@ -2981,6 +3054,57 @@ mod tests {
     /// `crop` must offset the output region by the frame cropping offsets:
     /// task 411 found CVFC1_Sony_C (crop on every side) decoded with the
     /// region taken from the coded top-left corner instead.
+    #[test]
+    fn a_picture_published_whole_reads_like_its_bands() {
+        let s = test_sps();
+        let (w, h) = (s.width_mbs as usize * 16, s.height_map_units as usize * 16);
+        let luma: Vec<u16> = (0..w * h).map(|i| (i * 7 % 1021) as u16).collect();
+        let chroma: Vec<u16> = (0..w * h / 4).map(|i| (i * 5 % 1019) as u16).collect();
+        let cr: Vec<u16> = chroma.iter().map(|v| v ^ 0x155).collect();
+        let banded = Decoded::from_planes(&s, &luma, &chroma, &cr);
+        let pool = Arc::new(picture::PlanePool::default());
+        let mut whole = Decoded::new(&s, metadata_of(&s, Default::default()), Vec::new());
+        whole.pool = Some(pool.clone());
+        let whole = Arc::new(whole);
+        let mbs = banded.width_mbs * banded.height_mbs;
+        // A reader waiting for the last row wakes once the picture moves in.
+        let waiter = {
+            let whole = whole.clone();
+            std::thread::spawn(move || whole.wait_rows(whole.height_mbs))
+        };
+        while !whole.wanted.load(Ordering::Relaxed) {
+            std::thread::yield_now();
+        }
+        whole.publish_whole(Whole {
+            planes: [luma.clone(), chroma.clone(), cr.clone()],
+            motion: vec![picture::Motion::default(); mbs * 16],
+            mb_slice: vec![0; mbs],
+        });
+        waiter.join().unwrap().unwrap();
+        assert!(whole.complete());
+        for p in 0..3 {
+            let rows = if p == 0 { h } else { h / 2 };
+            for y in 0..rows {
+                assert_eq!(whole.row(p, y), banded.row(p, y), "plane {p} row {y}");
+            }
+            for band in 0..banded.height_mbs {
+                assert_eq!(whole.band_plane(p, band), banded.band_plane(p, band));
+            }
+        }
+        for mb in 0..mbs {
+            assert!(whole.mb_motion(mb) == banded.mb_motion(mb), "motion of {mb}");
+            assert_eq!(whole.mb_slice(mb), banded.mb_slice(mb));
+        }
+        assert_eq!(whole.mb_slice(mbs), None);
+        let data = |d: &Decoded| -> Vec<Vec<u8>> {
+            crop(d, &s, 0).planes.into_iter().map(|p| p.data).collect()
+        };
+        assert!(data(&whole) == data(&banded));
+        // Dropping the picture hands its sample planes back for reuse.
+        drop(whole);
+        assert_eq!(pool.take().map(|p| p[0].len()), Some(w * h));
+    }
+
     #[test]
     fn crop_offsets_the_region_on_every_side() {
         let sps0 = test_sps();
