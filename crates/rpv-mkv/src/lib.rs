@@ -279,6 +279,10 @@ impl MkvDemuxer {
     pub fn set_cancel(&mut self, cancel: std::sync::Arc<std::sync::atomic::AtomicU64>, epoch: u64) {
         self.cancel = Some((cancel, epoch));
     }
+    /// Clears any active cancellation token before reusing the demuxer for a later pass.
+    pub fn clear_cancel(&mut self) {
+        self.cancel = None;
+    }
     fn is_cancelled(&self) -> bool {
         self.cancel
             .as_ref()

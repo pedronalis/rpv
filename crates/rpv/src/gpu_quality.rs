@@ -3350,15 +3350,32 @@ impl Gpu {
         self.quality_off = new_off;
         self.quality_options = rpv::image_quality::Options { target, ..opts };
 
-        // Drop the current graph so the next draw builds for the updated options (hitting
-        // `VkPipelineCache` and skipping inactive passes).
-        if let Some(s) = self.quality.as_ref().and_then(|q| q.slicer.as_ref()) {
-            let (done, late) = s.counts();
-            self.quality_neural.base.0 += done;
-            self.quality_neural.base.1 += late;
+        // Preserve the live graph when staying on the float path without changing neural/edge;
+        // `draw_quality` reuses it if `Settings` match and rebuilds automatically if not.
+        let keep_quality = was_enabled
+            && new_enabled
+            && old_neural == opts.neural
+            && old_edge == opts.edge_upscale
+            && self.quality_neural.paired.is_none()
+            && self.quality.is_some();
+        if let Some(q) = self.quality.as_mut().filter(|_| keep_quality) {
+            q.cache.invalidate();
+            for slot in &mut q.saved {
+                slot.invalidate();
+            }
+            q.saved_overlay = None;
+            q.encoded_id = None;
+            q.last_synth_id = None;
+            self.pending_2x.take();
+        } else {
+            if let Some(s) = self.quality.as_ref().and_then(|q| q.slicer.as_ref()) {
+                let (done, late) = s.counts();
+                self.quality_neural.base.0 += done;
+                self.quality_neural.base.1 += late;
+            }
+            self.quality.take();
+            self.pending_2x.take();
         }
-        self.quality.take();
-        self.pending_2x.take();
         self.quality_neural.set_next(None);
         self.quality_neural.next_seen = None;
         self.quality_neural.discard_prepared();

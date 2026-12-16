@@ -19,6 +19,12 @@ pub(super) fn picture_at(path: &Path, at: f64) -> Option<VideoFrame> {
         .find(|s| s.kind == StreamKind::Video && demux.attached_picture(s.index).is_none())?
         .clone();
     let mut decoder = Software::new(&info).ok()?;
+    decoder.set_seeking(true);
+    if at > 0.25 && info.time_base.num > 0 && info.time_base.den > 0 {
+        let target_ticks = ((at - 1e-3) * info.time_base.den as f64 / info.time_base.num as f64)
+            .floor() as i64;
+        decoder.set_seek_target(Some(target_ticks));
+    }
     let shape = demux.display_shape(info.index);
     let shaped = |mut f: VideoFrame| {
         f.set_display_shape(shape);

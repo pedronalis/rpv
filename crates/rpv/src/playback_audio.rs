@@ -190,6 +190,16 @@ impl Decoder {
     pub fn time_base(&self) -> Rational {
         self.info.time_base
     }
+    /// Maximum priming window (seconds) before a seek target for codecs whose state is
+    /// strictly finite-horizon without persistent PRNG or out-of-band sync headers.
+    /// `None` means decode every pre-target packet to preserve bit-exact output.
+    pub fn seek_priming_seconds(&self) -> Option<f64> {
+        match self.info.codec {
+            Codec::Pcm | Codec::Flac | Codec::Alac => Some(0.25),
+            Codec::Other(ref name) if name.starts_with("pcm_") => Some(0.25),
+            _ => None,
+        }
+    }
     fn bridge(info: &StreamInfo, coding: AudioCoding) -> Result<BridgeAudioDecoder> {
         BridgeAudioDecoder::with_coding(&Self::bridge_info(info), coding)
     }

@@ -548,6 +548,24 @@ struct App {
     keep_awake: rpv::keep_awake::KeepAwake,
     startup_frames: u8,
     startup_crash_escalation: Option<u8>,
+    thumbnail_save: ThumbnailWorker,
+}
+
+#[derive(Default)]
+struct ThumbnailWorker(Option<std::thread::JoinHandle<()>>);
+
+impl ThumbnailWorker {
+    fn join(&mut self) {
+        if let Some(h) = self.0.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for ThumbnailWorker {
+    fn drop(&mut self) {
+        self.join();
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1401,7 +1419,7 @@ impl App {
             },
         ))
     }
-    fn save_position(&self) {
+    fn save_position(&mut self) {
         let (Some(position), Some(p)) = (self.position(), &self.playback) else {
             return;
         };
@@ -1419,16 +1437,30 @@ impl App {
     }
     /// Keeps the picture on screen as the last frame seen of `video`, for its card on the
     /// start screen. Only the image-quality path has the picture in host-readable RGBA8.
-    fn keep_picture(&self, video: &std::path::Path) {
-        let picture = match self.gpu.as_ref().map(|g| g.encoded_picture()) {
-            Some(Ok(Some(picture))) => picture,
+    fn keep_picture(&mut self, video: &std::path::Path) {
+        let rgb = match self.gpu.as_ref().map(|g| g.encoded_thumbnail()) {
+            Some(Ok(Some(rgb))) => rgb,
+            Some(Ok(None)) => match self.gpu.as_ref().map(|g| g.encoded_picture()) {
+                Some(Ok(Some((rgba, [width, height])))) => {
+                    rpv::controls::picture_of(&rgba, width, height)
+                }
+                Some(Err(e)) => return eprintln!("rpv: quadro para a tela inicial: {e}"),
+                _ => return,
+            },
             Some(Err(e)) => return eprintln!("rpv: quadro para a tela inicial: {e}"),
-            _ => return,
+            None => return,
         };
-        let (rgba, [width, height]) = picture;
-        let rgb = rpv::controls::picture_of(&rgba, width, height);
-        if let Err(e) = rpv::controls::save_picture(video, &rgb) {
-            eprintln!("rpv: quadro para a tela inicial: {e}");
+        self.thumbnail_save.join();
+        let path = video.to_path_buf();
+        if let Ok(handle) = std::thread::Builder::new()
+            .name("rpv-thumb".into())
+            .spawn(move || {
+                if let Err(e) = rpv::controls::save_picture(&path, &rgb) {
+                    eprintln!("rpv: quadro para a tela inicial: {e}");
+                }
+            })
+        {
+            self.thumbnail_save.0 = Some(handle);
         }
     }
     fn seek_by(&mut self, el: &ActiveEventLoop, delta: f64) {
@@ -5959,6 +5991,7 @@ impl ApplicationHandler for App {
     }
 
     fn exiting(&mut self, _: &ActiveEventLoop) {
+        self.thumbnail_save.join();
         if self.startup_frames >= 1 && self.error.is_none() && !self.opts.automated() {
             rpv::crash_win32::clear_startup_sentinel();
         }
@@ -6337,6 +6370,7 @@ fn main() -> ExitCode {
         keep_awake: Default::default(),
         startup_frames: 0,
         startup_crash_escalation: None,
+        thumbnail_save: ThumbnailWorker::default(),
     };
     rpv::crash_win32::set_sentinel_tracking(!app.opts.automated());
     if !app.opts.automated() {

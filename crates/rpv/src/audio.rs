@@ -1048,6 +1048,10 @@ impl Audio {
     pub fn queued_duration(&self) -> f64 {
         self.control().queued_duration()
     }
+    #[cfg(test)]
+    pub(crate) fn enable_test_buffer(&mut self) {
+        self.simulated = false;
+    }
     pub fn clock(&self) -> f64 {
         self.control().clock()
     }
@@ -2120,6 +2124,16 @@ impl AudioControl {
     pub fn clock(&self) -> f64 {
         let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         self.clock_locked(&s)
+    }
+    #[cfg(test)]
+    pub(crate) fn test_queued_samples(&self) -> Vec<f32> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .samples
+            .iter()
+            .copied()
+            .collect()
     }
     pub fn speed(&self) -> f64 {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).speed
