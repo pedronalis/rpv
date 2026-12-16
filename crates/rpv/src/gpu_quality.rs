@@ -150,6 +150,7 @@ pub(super) struct NeuralState {
     /// The frame that follows the one on screen, prepared for the first slice.
     next: Option<Next>,
     next_seen: Option<u64>,
+    next_cpu_scratch: Vec<u8>,
     /// The (network, extent) the picture wants and has no plan for yet.
     want: Option<(Net, [u32; 2])>,
     /// The worker creating that plan: self-test, memory and cost of each step, off the render thread.
@@ -636,6 +637,7 @@ impl NeuralState {
             base: (0, 0),
             next: None,
             next_seen: None,
+            next_cpu_scratch: Vec::new(),
             want: None,
             job: None,
             slices: None,
@@ -676,6 +678,25 @@ impl NeuralState {
                 }
             }
         }
+    }
+    fn take_next_cpu_scratch(&mut self) -> Vec<u8> {
+        let mut buf = std::mem::take(&mut self.next_cpu_scratch);
+        buf.clear();
+        buf
+    }
+    fn recycle_next_cpu_scratch(&mut self, cpu: Option<Vec<u8>>) {
+        if let Some(mut buf) = cpu
+            && buf.capacity() >= self.next_cpu_scratch.capacity()
+        {
+            buf.clear();
+            self.next_cpu_scratch = buf;
+        }
+    }
+    fn set_next(&mut self, next: Option<Next>) {
+        if let Some(old) = self.next.take() {
+            self.recycle_next_cpu_scratch(old.cpu);
+        }
+        self.next = next;
     }
     fn discard_prepared(&mut self) {
         self.prepared = None;
@@ -1809,7 +1830,7 @@ impl Gpu {
             self.wait_slices();
             self.pending_2x.take();
         }
-        self.quality_neural.next = None;
+        self.quality_neural.set_next(None);
         self.quality_neural.next_seen = None;
         self.quality_neural.discard_prepared();
         self.quality_neural.no_room.clear();
@@ -1951,7 +1972,7 @@ impl Gpu {
     /// is also drawn and stored under its other name.
     pub fn set_next_frame(&mut self, next: Option<(&Frame, u64)>, interpolating: bool) {
         if self.restore_quality().is_none_or(|q| q.slicer.is_none()) {
-            self.quality_neural.next = None;
+            self.quality_neural.set_next(None);
             return;
         }
         // The picture held on screen goes first; what follows it stays offered.
@@ -1959,7 +1980,7 @@ impl Gpu {
             return;
         }
         let Some((f, raw)) = next else {
-            self.quality_neural.next = None;
+            self.quality_neural.set_next(None);
             self.quality_neural.next_seen = None;
             return;
         };
@@ -1974,14 +1995,22 @@ impl Gpu {
         }
         self.quality_neural.next_seen = Some(id);
         let raw = interpolating.then_some(raw);
-        self.quality_neural.next = match f {
-            Frame::Cpu(c) => image_quality::canonical(c).ok().map(|b| Next {
-                id,
-                raw,
-                cpu: Some(b),
-                gpu: None,
-                own: false,
-            }),
+        let next = match f {
+            Frame::Cpu(c) => {
+                let mut scratch = self.quality_neural.take_next_cpu_scratch();
+                if image_quality::canonical_into(c, &mut scratch).is_ok() {
+                    Some(Next {
+                        id,
+                        raw,
+                        cpu: Some(scratch),
+                        gpu: None,
+                        own: false,
+                    })
+                } else {
+                    self.quality_neural.recycle_next_cpu_scratch(Some(scratch));
+                    None
+                }
+            }
             Frame::Gpu(g) => Some(Next {
                 id,
                 raw,
@@ -1990,6 +2019,7 @@ impl Gpu {
                 own: false,
             }),
         };
+        self.quality_neural.set_next(next);
     }
     /// Polls any pending slice command buffer and completes it under its owner.
     fn poll_slices(&mut self, seq: u64, when: &str) {
@@ -3208,14 +3238,22 @@ impl Gpu {
         };
         let began = unsafe { q.pipeline.sliced_begin(input) };
         let n = self.quality_neural.next.take().unwrap();
+        let Next {
+            id,
+            raw,
+            cpu,
+            gpu,
+            own: _,
+        } = n;
+        self.quality_neural.recycle_next_cpu_scratch(cpu);
         match began {
             Ok(_) => {
-                s.begin(n.id, rpv_core::clock::monotonic_ns());
-                q.begun = match (&n.gpu, n.raw) {
+                s.begin(id, rpv_core::clock::monotonic_ns());
+                q.begun = match (&gpu, raw) {
                     (Some(Frame::Gpu(g)), Some(raw)) => Some((g.clone(), raw)),
                     _ => None,
                 };
-                q.lease = n.gpu;
+                q.lease = gpu;
                 q.lease_armed = false;
             }
             // The picture is shown classic when its turn comes.
@@ -3321,7 +3359,7 @@ impl Gpu {
         }
         self.quality.take();
         self.pending_2x.take();
-        self.quality_neural.next = None;
+        self.quality_neural.set_next(None);
         self.quality_neural.next_seen = None;
         self.quality_neural.discard_prepared();
         if old_edge != opts.edge_upscale {
@@ -3429,7 +3467,7 @@ impl Gpu {
         self.quality_neural.costs.clear();
         self.quality_neural.cuts.clear();
         self.quality_neural.cost_entry = None;
-        self.quality_neural.next = None;
+        self.quality_neural.set_next(None);
         self.quality_neural.next_seen = None;
         self.quality_neural.decided = None;
         self.quality_neural.restoration = Some(false);
@@ -3486,7 +3524,7 @@ impl Gpu {
         self.quality_neural.costs.clear();
         self.quality_neural.cuts.clear();
         self.quality_neural.cost_entry = None;
-        self.quality_neural.next = None;
+        self.quality_neural.set_next(None);
         self.quality_neural.next_seen = None;
         self.quality_neural.decided = None;
         self.quality_neural.restoration = None;
@@ -3933,7 +3971,7 @@ impl Gpu {
             self.quality_neural.base.0 += done;
             self.quality_neural.base.1 += late;
         }
-        self.quality_neural.next = None;
+        self.quality_neural.set_next(None);
         self.quality_neural.next_seen = None;
         self.wait_all_fences()
             .map_err(rpv_image_vk::Error::Vulkan)?;
@@ -4050,11 +4088,29 @@ impl Gpu {
             self.wait_all_fences()
                 .map_err(rpv_image_vk::Error::Vulkan)?;
         }
-        let cpu_uploaded = if !same_picture && let Frame::Cpu(f) = frame {
-            image_quality::canonical_into(f, &mut self.cpu_upload_scratch)?;
-            true
+        let need_cpu_upload = matches!(frame, Frame::Cpu(_))
+            && (!same_picture
+                || self
+                    .quality
+                    .as_ref()
+                    .is_some_and(|q| q.pipeline.retained_cpu_needs_slot_copy()));
+        let cpu_upload_len = if need_cpu_upload && let Frame::Cpu(f) = frame {
+            let len = image_quality::canonical_len(f)? as usize;
+            let mapped = self
+                .quality
+                .as_mut()
+                .unwrap()
+                .pipeline
+                .active_upload_slice_mut(len);
+            if let Some(dst) = mapped {
+                image_quality::write_canonical_into(f, dst)?;
+                Some((len, true))
+            } else {
+                image_quality::canonical_into(f, &mut self.cpu_upload_scratch)?;
+                Some((self.cpu_upload_scratch.len(), false))
+            }
         } else {
-            false
+            None
         };
         let now_ns = rpv_core::clock::monotonic_ns();
         let refresh_ns = match self.known_refresh_ns() {
@@ -4066,11 +4122,17 @@ impl Gpu {
             .get(&(self.present_id + 1))
             .is_some_and(|m| m.3);
         let q = self.quality.as_mut().unwrap();
-        let input = if same_picture {
+        let input = if let Some((len, mapped)) = cpu_upload_len {
+            if mapped {
+                Input::CpuMapped(len)
+            } else {
+                Input::Cpu(&self.cpu_upload_scratch)
+            }
+        } else if same_picture {
             Input::Retained
         } else {
             match frame {
-                Frame::Cpu(_) => Input::Cpu(&self.cpu_upload_scratch),
+                Frame::Cpu(_) => unreachable!("CPU frame without upload length"),
                 Frame::Gpu(f) => Input::Gpu(SourceViews {
                     views: [f.luma, f.chroma, f.chroma],
                     layout: vk::ImageLayout::GENERAL,
@@ -4167,18 +4229,22 @@ impl Gpu {
                 } else if shown == Shown::Classic && paused && s.wants_own(key.picture) {
                     let (cpu, gpu) = match frame {
                         Frame::Gpu(g) => (None, Some(Frame::Gpu(g.clone()))),
-                        Frame::Cpu(_) if cpu_uploaded => {
+                        Frame::Cpu(_) if matches!(cpu_upload_len, Some((_, false))) => {
                             (Some(self.cpu_upload_scratch.clone()), None)
                         }
-                        Frame::Cpu(f) => (Some(image_quality::canonical(f)?), None),
+                        Frame::Cpu(f) => {
+                            let mut scratch = self.quality_neural.take_next_cpu_scratch();
+                            image_quality::canonical_into(f, &mut scratch)?;
+                            (Some(scratch), None)
+                        }
                     };
-                    self.quality_neural.next = Some(Next {
+                    self.quality_neural.set_next(Some(Next {
                         id: key.picture,
                         raw: None,
                         cpu,
                         gpu,
                         own: true,
-                    });
+                    }));
                     // What follows it is offered again once its run began.
                     self.quality_neural.next_seen = None;
                 }
@@ -4256,11 +4322,7 @@ impl Gpu {
         }
         Ok((
             adopt,
-            if cpu_uploaded {
-                self.cpu_upload_scratch.len() as u64
-            } else {
-                0
-            },
+            cpu_upload_len.map_or(0, |(len, _)| len as u64),
             gpu_wait,
         ))
     }
@@ -4795,16 +4857,24 @@ impl Gpu {
                 {
                     let next = match source {
                         Frame::Gpu(g) => Some((None, Some(Frame::Gpu(g.clone())))),
-                        Frame::Cpu(f) => image_quality::canonical(f).ok().map(|b| (Some(b), None)),
+                        Frame::Cpu(f) => {
+                            let mut scratch = self.quality_neural.take_next_cpu_scratch();
+                            if image_quality::canonical_into(f, &mut scratch).is_ok() {
+                                Some((Some(scratch), None))
+                            } else {
+                                self.quality_neural.recycle_next_cpu_scratch(Some(scratch));
+                                None
+                            }
+                        }
                     };
                     if let Some((cpu, gpu)) = next {
-                        self.quality_neural.next = Some(Next {
+                        self.quality_neural.set_next(Some(Next {
                             id: key.picture,
                             raw: None,
                             cpu,
                             gpu,
                             own: true,
-                        });
+                        }));
                     }
                 }
             }

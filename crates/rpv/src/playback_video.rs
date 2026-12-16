@@ -343,6 +343,18 @@ impl Video {
         matches!(&self.inner, Decoder::Gpu(_))
             || matches!(&self.inner, Decoder::Cpu(d) if d.is_native())
     }
+    fn replay_packet_limit(&self) -> Option<usize> {
+        if cfg!(feature = "ffmpeg") || matches!(&self.inner, Decoder::Gpu(_)) {
+            Some(16384)
+        } else if let Decoder::Cpu(d) = &self.inner
+            && d.is_native()
+            && d.error_delay() > 0
+        {
+            Some(d.error_delay() + 1)
+        } else {
+            None
+        }
+    }
     /// Restarts a native decoder after a corrupt picture. Returns whether it
     /// resumed at the latest remembered keyframe instead of waiting for the
     /// next one (frame threads report a picture's failure a few packets
@@ -431,7 +443,7 @@ impl Video {
             self.untimed_seen = false;
         }
     }
-    fn remember(&mut self, p: &Packet) {
+    fn remember(&mut self, p: &Packet, max_packets: usize) {
         if p.keyframe {
             self.restarted = false;
             if self.replay_bytes == usize::MAX {
@@ -454,8 +466,23 @@ impl Video {
         }
         self.untimed_seen |= p.pts.is_none();
         let size = p.data.len() + std::mem::size_of::<Packet>();
+        if max_packets < 16384 {
+            while self.replay.len() >= max_packets
+                && let Some(old) = self.replay.pop_front()
+            {
+                self.replay_bytes -= old.data.len() + std::mem::size_of::<Packet>();
+                self.replay_untimed -= usize::from(old.pts.is_none());
+                if self.replay_previous > 0 {
+                    self.replay_previous -= 1;
+                    if self.replay_previous == 0 {
+                        self.key_pts = None;
+                    }
+                }
+                self.whole = false;
+            }
+        }
         let fits = |v: &Self| {
-            v.replay.len() < 16384 && v.replay_bytes.saturating_add(size) <= REPLAY_LIMIT
+            v.replay.len() < max_packets && v.replay_bytes.saturating_add(size) <= REPLAY_LIMIT
         };
         if !fits(self) && self.replay_previous > 0 {
             self.forget_previous(false);
@@ -540,8 +567,8 @@ impl Video {
         }
         self.ensure_cpu()?;
         self.packet_counts.0 += 1;
-        if self.can_fallback() {
-            self.remember(p);
+        if let Some(limit) = self.replay_packet_limit() {
+            self.remember(p, limit);
         }
         let result = match &mut self.inner {
             Decoder::Pending => unreachable!(),

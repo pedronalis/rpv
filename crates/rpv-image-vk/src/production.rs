@@ -269,6 +269,8 @@ pub enum Input<'a> {
     /// Reuse the prior upload/views after their previous users completed.
     Retained,
     Cpu(&'a [u8]),
+    /// Caller already wrote `len` canonical bytes directly into [`Pipeline::active_upload_slice_mut`].
+    CpuMapped(usize),
     Gpu(SourceViews),
 }
 const GUIDED_CONVERSION: usize = 18;
@@ -1359,6 +1361,15 @@ impl Pipeline {
         self.params_buffers[0] == self.params_buffers[1]
             || (cpu_upload && self.upload_buffers[0] == self.upload_buffers[1])
     }
+    /// True when the last input was uploaded on the CPU and the active slot's staging buffer is a
+    /// different buffer than the one holding those bytes (so the caller should re-upload from CPU
+    /// rather than triggering a host-side copy from write-combined VRAM).
+    pub fn retained_cpu_needs_slot_copy(&self) -> bool {
+        self.params[10] != 0
+            && self
+                .cpu_upload_slot
+                .is_some_and(|(src, len)| len > 0 && self.upload_buffers[src] != self.active_upload_buf())
+    }
     /// True when dual-endpoint cold-start slot `2` aliases either frame-in-flight slot.
     pub fn shared_dual_slot(&self, cpu_upload: bool) -> bool {
         self.params_buffers[2] == self.params_buffers[0]
@@ -1774,6 +1785,18 @@ impl Pipeline {
         }
         Ok(())
     }
+    /// Persistently mapped staging slice for the active upload slot (`len` bytes).
+    pub fn active_upload_slice_mut(&mut self, len: usize) -> Option<&mut [u8]> {
+        let buf = self.active_upload_buf();
+        let b = self.buffers.get_mut(buf)?;
+        if b.mapped.is_null() || (len as u64) > b.size {
+            return None;
+        }
+        // SAFETY: `b.mapped` is mapped for `b.size` bytes and `len <= b.size`; `&mut self`
+        // prevents aliasing and the caller guarantees prior GPU readers of this slot completed.
+        Some(unsafe { std::slice::from_raw_parts_mut(b.mapped, len) })
+    }
+
     /// The caller must complete all prior readers before updating staging/descriptors.
     /// # Safety
     /// GPU views must match the validated source format/extent and remain live until
@@ -1838,19 +1861,22 @@ impl Pipeline {
                 let words = self.cpu_upload_words(bytes.len() as u64)?;
                 self.params[20..30].copy_from_slice(&words);
                 self.write(self.active_upload_buf(), bytes)?;
-                if self
-                    .upload_buffers
-                    .iter()
-                    .any(|&b| b != self.upload_buffers[0])
-                {
-                    self.retained_cpu.clear();
-                    self.retained_cpu.extend_from_slice(bytes);
-                } else {
-                    self.retained_cpu.clear();
-                }
+                self.retained_cpu.clear();
                 self.params[10] = 1;
                 self.source = None;
                 self.cpu_upload_slot = Some((self.slot, bytes.len()));
+            }
+            Input::CpuMapped(len) => {
+                let buf = &self.buffers[self.active_upload_buf()];
+                if buf.mapped.is_null() || (len as u64) > buf.size {
+                    return Err(Error::Invalid("production upload bound"));
+                }
+                let words = self.cpu_upload_words(len as u64)?;
+                self.params[20..30].copy_from_slice(&words);
+                self.retained_cpu.clear();
+                self.params[10] = 1;
+                self.source = None;
+                self.cpu_upload_slot = Some((self.slot, len));
             }
         }
         self.prepare_compression(source_id, quantizer, delta_seconds);
@@ -2906,6 +2932,9 @@ impl Pipeline {
                     views: [dummy; 3],
                     layout: vk::ImageLayout::GENERAL,
                 }
+            }
+            Input::CpuMapped(_) => {
+                return Err(Error::Invalid("slicing uses Input::Cpu or Input::Gpu"));
             }
             Input::Retained => return Err(Error::Invalid("slicing needs the next frame")),
         };

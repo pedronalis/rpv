@@ -753,16 +753,13 @@ impl Gpu {
         }
         let cpu = if upload {
             match frame {
-                Frame::Cpu(f_cpu) => Some(rpv::planar::write_into(
-                    f_cpu,
-                    &mut self.cpu_upload_scratch,
-                )?),
+                Frame::Cpu(f_cpu) => Some(rpv::planar::layout_of(f_cpu)?),
                 _ => None,
             }
         } else {
             None
         };
-        if let Some(u) = &cpu {
+        if let (Frame::Cpu(f_cpu), Some((u, total))) = (frame, &cpu) {
             if self
                 .video
                 .as_ref()
@@ -770,14 +767,17 @@ impl Gpu {
                 .upload
                 .as_ref()
                 .is_none_or(|p| {
-                    p.widths != u.widths || p.heights != u.heights || p.depth != u.depth
+                    p.widths != u.widths
+                        || p.heights != u.heights
+                        || p.depth != u.depth
+                        || (p.staging[f].size as usize) < *total
                 })
             {
                 self.wait_all_fences()?;
                 if let Some(old) = self.video.as_mut().unwrap().upload.take() {
                     self.destroy_planes(old);
                 }
-                let p = self.create_planes(u, self.cpu_upload_scratch.len())?;
+                let p = self.create_planes(u, *total)?;
                 let v = self.video.as_mut().unwrap();
                 v.upload = Some(p);
                 v.bound_views = [None; FRAMES_IN_FLIGHT];
@@ -787,15 +787,11 @@ impl Gpu {
                 p.gbr = u.gbr;
             }
             let p = self.video.as_ref().unwrap().upload.as_ref().unwrap();
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    self.cpu_upload_scratch.as_ptr(),
-                    p.mapped[f],
-                    self.cpu_upload_scratch.len(),
-                );
-            }
-            self.uploaded_bytes += u.payload;
+            let dst = unsafe { std::slice::from_raw_parts_mut(p.mapped[f], *total) };
+            let (written_layout, _) = rpv::planar::write_into_slice(f_cpu, dst)?;
+            self.uploaded_bytes += written_layout.payload;
         }
+        let cpu = cpu.map(|(u, _)| u);
         let (cw, ch, depth, packed, crop, top, gbr) = match frame {
             Frame::Cpu(_) => {
                 let p = self
