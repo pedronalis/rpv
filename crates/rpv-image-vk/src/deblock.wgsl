@@ -116,11 +116,24 @@ fn deblock_y_axis(ox:i32,oy:i32,size:vec2<u32>,coord:u32,ortho:u32,vertical:bool
  return weight*deblock_y_seam(ox,oy,size,boundary,ortho,vertical);
 }
 
-fn restore_deblock_y(ox:i32,oy:i32,size:vec2<u32>,x:u32,y:u32)->f32 {
+fn deblock_y_horizontal_pair(ox:i32,oy:i32,size:vec2<u32>,x:u32,y:u32)->vec2<f32> {
+ // An even-indexed pair spans at most one block seam. The two lane weights
+ // select the same distances as deblock_y_axis, including the untouched lane.
+ let m=x%8u;
+ let boundary=(x+4u)&~7u;
+ var weights=vec2(0.0);
+ switch m {
+  case 0u:{weights=vec2(-0.3750,-0.1875);}
+  case 2u:{weights=vec2(-0.0625,0.0);}
+  case 4u:{weights=vec2(0.0,0.0625);}
+  default:{weights=vec2(0.1875,0.3750);}
+ }
+ return weights*deblock_y_seam(ox,oy,size,boundary,y,false);
+}
+fn restore_deblock_y(ox:i32,oy:i32,size:vec2<u32>,x:u32,y:u32,dh:f32)->f32 {
  let scale=f32(1u<<(params[8u]-8u));
  let maximum=f32((1u<<params[8u])-1u);
  let c=deblock_y_at(ox,oy,x,y)*scale;
- let dh=deblock_y_axis(ox,oy,size,x,y,false);
  let dv=deblock_y_axis(ox,oy,size,y,x,true);
  return clamp(c+(dh+dv)*scale,0.0,maximum)/maximum;
 }
@@ -206,8 +219,12 @@ fn restore_deblock_planes(at:vec2<u32>) {
  let ox=i32(wg_x*2u)-3;
  let oy=i32(wg_y)-3;
  let base=region_base(4096u);
- let a=restore_deblock_y(ox,oy,size,x,at.y);
- let b=restore_deblock_y(ox,oy,size,x2,at.y);
+ let dh=deblock_y_horizontal_pair(ox,oy,size,x,at.y);
+ let a=restore_deblock_y(ox,oy,size,x,at.y,dh.x);
+ var b=a;
+ if x2!=x {
+  b=restore_deblock_y(ox,oy,size,x2,at.y,dh.y);
+ }
  restored[base+at.y*params[40u]+at.x]=pack2x16unorm(vec2(a,b));
  let chroma=(size+vec2(1u))/2u;
  if all(at<chroma) {
