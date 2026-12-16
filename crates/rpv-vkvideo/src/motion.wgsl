@@ -40,6 +40,9 @@ var<immediate> pc: Params;
 @group(0) @binding(23) var target_flow1: texture_storage_2d<rg16sint, write>;
 @group(0) @binding(24) var cam_flow_tex: texture_2d<f32>;
 @group(0) @binding(25) var cam_meta_tex: texture_2d<f32>;
+// The band around CamFlow's fixed strokes that holds a, written once per pair by `camflow_zone`.
+@group(0) @binding(26) var cam_zone_img: texture_storage_2d<r8unorm, write>;
+@group(0) @binding(27) var cam_zone_tex: texture_2d<f32>;
 const HOLD_UNIT: f32 = 64.0;
 
 const THRESHOLD: f32 = 1.5; // forward-backward agreement, flow pixels
@@ -633,10 +636,41 @@ fn camflow_uv_meta(q_src: vec2<f32>) -> vec2<f32> {
  return (q_src * inv_s) / vec2<f32>(textureDimensions(cam_meta_tex));
 }
 
-// The gaps and rims of a fixed stroke stay with it, as the legacy camera's bend keeps them: the flow
-// there is torn between the still stroke and the moving scenery, so scenery within 2 px of a stroke
-// would drag pieces of it along. Four bilinear taps read a 2x2 mean each; two locked texels of four
-// are enough, one alone is noise.
+// The gaps, rims and shadow of a fixed stroke stay with it, as the legacy camera's bend keeps them:
+// the flow there is torn between the still stroke and the moving scenery, so the scenery around a
+// stroke would drag pieces of it along, each back in place at the next real frame. Each texel of the
+// band covers 2x2 meta texels and keeps the most stroke lock within 6 px of them, read as bilinear
+// 2x2 means in steps of 2 meta texels; two locked texels of four are enough, one alone is noise.
+// shortcut: fixed 6 px@1080 radius, so in pans faster than ~6 px/frame a stroke piece can land past it; widen with the camera step if credits flicker on a fast pan
+@compute @workgroup_size(8, 8)
+fn camflow_zone(@builtin(global_invocation_id) id: vec3<u32>) {
+ let size = textureDimensions(cam_zone_img);
+ if (id.x >= size.x || id.y >= size.y) { return; }
+ let inv_s = select(1.0, 0.5, (pc.flags & 32u) != 0u);
+ let r = i32(ceil(3.0 * f32(pc.h) / 1080.0 * inv_s));
+ let meta_size = vec2<f32>(textureDimensions(cam_meta_tex));
+ let centre = 2.0 * vec2<f32>(id.xy) + 1.0;
+ var m = 0.0;
+ for (var j = -r; j <= r; j++) {
+  for (var i = -r; i <= r; i++) {
+   let q = centre + 2.0 * vec2<f32>(f32(i), f32(j));
+   m = max(m, textureSampleLevel(cam_meta_tex, lin_sampler, q / meta_size, 0.0).w);
+  }
+ }
+ textureStore(cam_zone_img, vec2<i32>(id.xy), vec4<f32>(m, 0.0, 0.0, 0.0));
+}
+
+// How much of `camflow_zone`'s band covers source point q: the scenery there gives way to a, under
+// the still mean a stroke's lock and rim keep. Normalised by the band's own storage.
+fn stroke_zone(q: vec2<f32>) -> f32 {
+ let meta_size = vec2<f32>(textureDimensions(cam_meta_tex));
+ let uv = camflow_uv_meta(q) * meta_size / (2.0 * vec2<f32>(textureDimensions(cam_zone_tex)));
+ return clamp(2.0 * textureSampleLevel(cam_zone_tex, lin_sampler, uv, 0.0).x, 0.0, 1.0);
+}
+
+// The rim of a fixed stroke keeps its still mean: the flow there is torn between the still stroke and
+// the moving scenery. Four bilinear taps read a 2x2 mean each; two locked texels of four are enough,
+// one alone is noise. Only read inside `camflow_zone`'s band, which always covers it.
 fn stroke_halo(q: vec2<f32>) -> f32 {
  var m = 0.0;
  for (var k = 0u; k < 4u; k++) {
@@ -665,7 +699,6 @@ fn camflow_eval(p_src: vec2<f32>, t: f32) -> CamSample {
  if (abs(t - 0.5) > 1e-4) {
   fixed_stroke = textureSampleLevel(cam_meta_tex, lin_sampler, camflow_uv_meta(p_src), 0.0).w;
  }
- fixed_stroke = max(fixed_stroke, stroke_halo(p_src));
  return CamSample(fl.xy - delta - shift, fl.zw - delta - shift, cm.x, cm.y, fixed_stroke);
 }
 
@@ -705,10 +738,16 @@ fn camflow_synth_plane(plane: u32, p_src: vec2<f32>) -> vec2<f32> {
    out_v = mix(src_near, out_v, u_r);
   }
  }
- if (cs.fixed_stroke > 1e-3) {
+ let zone = stroke_zone(p_src);
+ var fixed_stroke = cs.fixed_stroke;
+ if (zone > 0.0) {
+  out_v = mix(out_v, sample(0u, plane, p_src), zone);
+  fixed_stroke = max(fixed_stroke, stroke_halo(p_src));
+ }
+ if (fixed_stroke > 1e-3) {
   let s0 = sample(0u, plane, p_src);
   let s1 = sample(1u, plane, p_src);
-  out_v = mix(out_v, 0.5 * (s0 + s1), cs.fixed_stroke);
+  out_v = mix(out_v, 0.5 * (s0 + s1), fixed_stroke);
  }
  return out_v;
 }
@@ -2938,13 +2977,19 @@ fn camflow_synth_rgb(
    rigid_out = mix(src_near, rigid_out, u_r);
   }
  }
- if (cs.fixed_stroke > 1e-3) {
+ let zone = stroke_zone(p_src);
+ var fixed_stroke = cs.fixed_stroke;
+ if (zone > 0.0) {
+  rigid_out = mix(rigid_out, fetch_rgb(0u, local_px, origin, out_size), zone);
+  fixed_stroke = max(fixed_stroke, stroke_halo(p_src));
+ }
+ if (fixed_stroke > 1e-3) {
   let src0 = fetch_rgb(0u, local_px, origin, out_size);
   var stat = src0;
   if (has_b) {
    stat = 0.5 * (src0 + fetch_rgb(1u, local_px, origin, out_size));
   }
-  rigid_out = mix(rigid_out, stat, cs.fixed_stroke);
+  rigid_out = mix(rigid_out, stat, fixed_stroke);
  }
  return rigid_out;
 }
