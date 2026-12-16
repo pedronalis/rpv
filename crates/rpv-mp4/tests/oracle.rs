@@ -2,41 +2,6 @@ use rpv_bridge::{BridgeDemuxer, md5};
 use rpv_core::{Demuxer, SeekMode};
 use rpv_mp4::Mp4Demuxer;
 use std::{path::Path, time::Duration};
-/// QuickTime PCM: the codec (byte order from `wave`/`enda`) and the sample bytes match FFmpeg.
-/// The reader hands out one packet per sample where FFmpeg groups them, so the bytes are compared
-/// as one run.
-#[test]
-fn quicktime_pcm_codec_and_bytes_match_bridge() {
-    for name in [
-        "mov-pcm-s24le.mov",
-        "mov-pcm-s24be.mov",
-        "mov-pcm-s32le.mov",
-        "mov-pcm-f32le.mov",
-    ] {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../test-data")
-            .join(name);
-        let mut own = Mp4Demuxer::open(&path).unwrap();
-        let mut oracle = BridgeDemuxer::open(&path).unwrap();
-        let info = |s: &rpv_core::StreamInfo| (s.codec.clone(), s.sample_rate, s.channels);
-        assert_eq!(
-            info(&own.streams()[0]),
-            info(&oracle.streams()[0]),
-            "{name}"
-        );
-        let bytes = |d: &mut dyn rpv_core::Demuxer| {
-            let mut all = Vec::new();
-            while let Some(p) = d.read_packet().unwrap() {
-                all.extend_from_slice(&p.data);
-            }
-            all
-        };
-        let (a, b) = (bytes(&mut own), bytes(&mut oracle));
-        assert!(!a.is_empty(), "{name}");
-        assert_eq!((a.len(), md5(&a)), (b.len(), md5(&b)), "{name}");
-    }
-}
-
 #[test]
 fn regular_and_fragmented_packets_match_bridge() {
     let names: Vec<String> = ["h264", "hevc", "av1"]
@@ -57,6 +22,10 @@ fn regular_and_fragmented_packets_match_bridge() {
                 "mp4-mp3.mp4",
                 "mp4-alac.mp4",
                 "mov-aac51.mov",
+                "mov-pcm-s24le.mov",
+                "mov-pcm-s24be.mov",
+                "mov-pcm-s32le.mov",
+                "mov-pcm-f32le.mov",
             ]
             .into_iter()
             .map(String::from),
