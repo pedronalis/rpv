@@ -4964,7 +4964,9 @@ impl Gpu {
                     }
                     if redraw && !direct_encode {
                         let (linear, view, _) = self.quality.as_ref().unwrap().pipeline.linear();
-                        self.draw_osd(cb, linear, view, overlay.is_some())?;
+                        if self.has_linear_overlay(overlay) {
+                            self.draw_osd(cb, linear, view, overlay.is_some())?;
+                        }
                         self.quality.as_ref().unwrap().pipeline.record_encode(cb)?;
                     }
                     if let Some(p) = &self.profile {
@@ -5429,7 +5431,9 @@ impl Gpu {
                     let q = self.quality.as_mut().unwrap();
                     let (linear, view, _) = q.pipeline.linear();
                     q.pipeline.record_dither_id(cb, synth.id)?;
-                    self.draw_osd(cb, linear, view, overlay.is_some())?;
+                    if self.has_linear_overlay(overlay) {
+                        self.draw_osd(cb, linear, view, overlay.is_some())?;
+                    }
                     self.quality.as_ref().unwrap().pipeline.record_encode(cb)?;
                 }
                 if let Some(p) = &self.profile {
