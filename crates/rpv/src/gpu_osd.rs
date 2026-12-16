@@ -56,6 +56,20 @@ pub(super) const SUBTITLE_KINDS: u32 = 0b0011;
 pub(super) const INTERFACE_KINDS: u32 = 0b11100;
 const ALL_KINDS: u32 = SUBTITLE_KINDS | INTERFACE_KINDS;
 
+// The shader uses words[1] as the item count and the low byte of each item's final word as its kind.
+fn has_subtitle_items(words: &[u32]) -> bool {
+    words
+        .get(1)
+        .and_then(|&count| {
+            words.get(2..2usize.saturating_add(8usize.saturating_mul(count as usize)))
+        })
+        .is_none_or(|items| {
+            items
+                .chunks_exact(8)
+                .any(|item| SUBTITLE_KINDS & (1 << (item[7] & 255).min(31)) != 0)
+        })
+}
+
 /// The other float canvas the image path can switch to: a separable 2D scale (the 2x
 /// network's plan) keeps its linear picture in fp32 where the others use fp16.
 pub(super) fn other_linear(format: vk::Format) -> Option<vk::Format> {
@@ -484,6 +498,11 @@ impl Gpu {
     /// HDR swapchain they stay on the linear canvas, converted like subtitles.
     pub(super) fn interface_after_encode(&self) -> bool {
         self.quality_enabled && self.sc.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR
+    }
+    pub(super) fn has_linear_overlay(&self, overlay: Option<&[u32]>) -> bool {
+        !self.subtitle_frame.images.is_empty()
+            || overlay
+                .is_some_and(|words| !self.interface_after_encode() || has_subtitle_items(words))
     }
     fn osd_params(&self, kinds: u32) -> [f32; 6] {
         let e = self.sc.extent;
@@ -944,6 +963,22 @@ mod tests {
                 )
             });
         }
+    }
+
+    #[test]
+    fn subtitle_detection_reads_item_kinds_and_never_atlas_pixels() {
+        let mut words = [0; 2 + 8 * 3 + 1];
+        words[1] = 3;
+        words[2 + 7] = 2;
+        words[2 + 8 + 7] = 0x1203;
+        words[2 + 16 + 7] = 4;
+        assert!(!has_subtitle_items(&words));
+        words[2 + 8 + 7] = 0x1200;
+        assert!(has_subtitle_items(&words));
+        words[2 + 8 + 7] = 1;
+        assert!(has_subtitle_items(&words));
+        assert!(has_subtitle_items(&words[..9]));
+        assert!(has_subtitle_items(&[]));
     }
 
     #[test]

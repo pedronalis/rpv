@@ -558,6 +558,21 @@ impl SliceSlots {
             .filter_map(|(&f, ok)| ok.then_some(f))
             .collect()
     }
+
+    fn wait_then_take(
+        &mut self,
+        fail_on_error: bool,
+        wait: impl FnOnce(&[vk::Fence]) -> Result<(), vk::Result>,
+    ) -> Result<Option<(usize, SliceOwner)>, vk::Result> {
+        let fences = self.waitable_fences();
+        if !fences.is_empty()
+            && let Err(error) = wait(&fences)
+            && fail_on_error
+        {
+            return Err(error);
+        }
+        Ok(self.pending.take())
+    }
 }
 const SLICE_SLOTS: usize = 3;
 // `FrameIn` rewrites one of its `FRAME_IN_SETS` descriptor sets per recording, in turn, so the set it
@@ -2036,12 +2051,14 @@ impl Gpu {
     }
     /// Waits for every slice in flight: before anything they use is replaced or destroyed.
     fn wait_slices(&mut self) {
+        let _ = self.wait_slices_with(false);
+    }
+
+    fn wait_slices_with(&mut self, fail_on_error: bool) -> Result<(), vk::Result> {
         let was = if let Some(slots) = self.quality_neural.slices.as_mut() {
-            let fences = slots.waitable_fences();
-            if !fences.is_empty() {
-                let _ = unsafe { self.device.wait_for_fences(&fences, true, u64::MAX) };
-            }
-            slots.pending.take()
+            slots.wait_then_take(fail_on_error, |fences| unsafe {
+                self.device.wait_for_fences(fences, true, u64::MAX)
+            })?
         } else {
             None
         };
@@ -2049,6 +2066,7 @@ impl Gpu {
         if matches!(was, Some((_, SliceOwner::Paired))) {
             self.finish_slice(SliceOwner::Paired, self.present_id, "wait");
         }
+        Ok(())
     }
     /// Records the refresh's slice, if the scheduler has one, in a command buffer of its own and
     /// submits it after the present submit. Nothing waits for it here.
@@ -2071,7 +2089,13 @@ impl Gpu {
         {
             waits.push(decode_wait(g));
         }
-        unsafe { self.slice_send(slot, cb, fence, &waits, SliceOwner::Restore) }
+        unsafe { self.slice_send(slot, cb, fence, &waits, SliceOwner::Restore)? };
+        if step.first
+            && let Some(q) = &mut self.pending_2x
+        {
+            q.pipeline.sliced_first_submitted();
+        }
+        Ok(())
     }
     /// A slice slot with its command buffer reset and begun (the slots are made on first use).
     unsafe fn slice_begin(&mut self) -> Res<(usize, vk::CommandBuffer, vk::Fence)> {
@@ -3239,8 +3263,8 @@ impl Gpu {
     }
 
     /// Applies image-quality and restoration options in place without tearing down the Vulkan
-    /// device, audio stream, or demuxer. Drains in-flight slices and device work before dropping
-    /// the active graph so the next frame builds only the passes needed for the new mode.
+    /// device, audio stream, or demuxer. Waits for work that uses the active graph before the
+    /// next frame builds the passes needed for the new mode.
     pub fn apply_image_options(
         &mut self,
         requested: bool,
@@ -3257,8 +3281,15 @@ impl Gpu {
         let old_neural = self.quality_options.neural;
         let old_edge = self.quality_options.edge_upscale;
 
-        self.wait_slices();
-        self.wait_idle()?;
+        if was_enabled && new_enabled && self.quality_neural.paired.is_none() {
+            // Presentation and slice slots retain the restoration graphs; the decode and
+            // motion queues and plan workers own separate resources.
+            self.wait_all_fences()?;
+            self.wait_slices_with(true)?;
+        } else {
+            self.wait_slices();
+            self.wait_idle()?;
+        }
 
         if was_enabled && !new_enabled {
             self.restore_hdr()?;
@@ -3759,6 +3790,29 @@ impl Gpu {
         if self.quality_edge_blocked == Some((key.settings.source.visible, key.settings.canvas)) {
             key.forbid_edge();
         }
+        let wanted_net = self.update_quality_key(&mut key, source_ns, reset_peak, false);
+        key.settings.linear_fp16 =
+            self.quality_float16 && !matches!(key.settings.color.transfer, 16 | 18);
+        key.grain_model = self
+            .quality_grain_model
+            .as_ref()
+            .is_some_and(|m| !rpv_image::restore::grain::is_empty(m));
+        key.grain_floor = if self.quality_options.grain_guard {
+            self.quality_grain_floor
+        } else {
+            [0.0; 8]
+        };
+        Ok((key, wanted_net, source_ns))
+    }
+    // A dual draw already checked both keys against one pipeline. Advance grain and the next
+    // neural decision without changing the pipeline selected for either endpoint.
+    fn update_quality_key(
+        &mut self,
+        key: &mut Key,
+        source_ns: Option<i64>,
+        reset_peak: bool,
+        pipeline_selected: bool,
+    ) -> Option<Net> {
         let delta = if reset_peak {
             0.0
         } else {
@@ -3777,20 +3831,9 @@ impl Gpu {
             .quality_grain_level
             .update(key.picture, key.metadata.quantizer, delta);
         key.set_grain(model, loss, ramp);
-        let wanted_net = self.neural_net(&key, loss);
-        key.set_neural(wanted_net.is_some(), wanted_net.is_some_and(Net::is_2x));
-        key.settings.linear_fp16 =
-            self.quality_float16 && !matches!(key.settings.color.transfer, 16 | 18);
-        key.grain_model = self
-            .quality_grain_model
-            .as_ref()
-            .is_some_and(|m| !rpv_image::restore::grain::is_empty(m));
-        key.grain_floor = if self.quality_options.grain_guard {
-            self.quality_grain_floor
-        } else {
-            [0.0; 8]
-        };
-        Ok((key, wanted_net, source_ns))
+        let wanted_net = self.neural_net(key, loss);
+        apply_neural_decision(key, wanted_net, pipeline_selected);
+        wanted_net
     }
     /// Starts warming up a sliced 2x `Quality` pipeline behind an active classic pipeline.
     fn try_start_pending_2x(&mut self, key: &Key, wanted_net: Option<Net>, frame: &Frame) {
@@ -3828,6 +3871,7 @@ impl Gpu {
             prepared,
         ) && q.pipeline.sliced_is_ping_pong()
         {
+            q.pipeline.sliced_start_before_first_draw();
             self.quality_neural
                 .cache_prepared_shaders(q.pipeline.prepared_shaders());
             q.pipeline.set_slot(self.frame);
@@ -4336,21 +4380,33 @@ impl Gpu {
         if !fits || !self.ensure_saved_slot(slot, key.settings.canvas) {
             return Ok(None);
         }
+        self.prepare_saved_restore(frame, raw, slot, key, source_ns, false)
+            .map(Some)
+    }
+    fn prepare_saved_restore(
+        &mut self,
+        frame: &Frame,
+        raw: u64,
+        slot: usize,
+        key: Key,
+        source_ns: Option<i64>,
+        reset_peak: bool,
+    ) -> ImageResult<Restore> {
         let (adopt, uploaded, wait) =
-            self.prepare_restore_endpoint(frame, &key, false, source_ns, false, true)?;
+            self.prepare_restore_endpoint(frame, &key, false, source_ns, reset_peak, true)?;
         self.uploaded_bytes += uploaded;
         self.quality.as_mut().unwrap().saved[slot].invalidate();
         trace_at(
             self.present_id + 1,
             format_args!("nn stored {} of {raw}", key.picture),
         );
-        Ok(Some(Restore {
+        Ok(Restore {
             slot,
             key,
             raw,
             adopt,
             wait,
-        }))
+        })
     }
     /// With the picture on screen (`on_screen`) drawn from `slot`: the finished picture that
     /// follows it goes to the other slot now, so the run of the one after it can start.
@@ -4561,7 +4617,7 @@ impl Gpu {
                             p.mark(&self.device, cb, f, 2);
                         }
                         if need_encode {
-                            if overlay.is_none() && self.subtitle_frame.images.is_empty() {
+                            if !self.has_linear_overlay(overlay) {
                                 if let Some(p) = &self.profile {
                                     p.mark(&self.device, cb, f, 3);
                                     p.mark(&self.device, cb, f, 4);
@@ -4908,7 +4964,9 @@ impl Gpu {
                     }
                     if redraw && !direct_encode {
                         let (linear, view, _) = self.quality.as_ref().unwrap().pipeline.linear();
-                        self.draw_osd(cb, linear, view, overlay.is_some())?;
+                        if self.has_linear_overlay(overlay) {
+                            self.draw_osd(cb, linear, view, overlay.is_some())?;
+                        }
                         self.quality.as_ref().unwrap().pipeline.record_encode(cb)?;
                     }
                     if let Some(p) = &self.profile {
@@ -5312,40 +5370,16 @@ impl Gpu {
                 }
                 if dual_cold {
                     self.quality.as_mut().unwrap().pipeline.set_slot(2);
-                    let (key_a, _, _) = self
-                        .prepare_quality_key(
-                            &ep_a_frame,
-                            0,
-                            allow_gentle_cleanup,
-                            source_ns,
-                            reset_peak,
-                        )
-                        .map_err(|e| format!("dual endpoint A key: {e}"))?;
-                    let (adopt_a, up_a, wait_a) = self
-                        .prepare_restore_endpoint(
-                            &ep_a_frame,
-                            &key_a,
-                            false,
-                            source_ns,
-                            reset_peak,
-                            true,
-                        )
+                    self.update_quality_key(&mut base_a, source_ns, reset_peak, true);
+                    let r_a = self
+                        .prepare_saved_restore(&ep_a_frame, raw_a, 0, base_a, source_ns, reset_peak)
                         .map_err(|e| format!("dual endpoint A prepare: {e}"))?;
-                    self.uploaded_bytes += up_a;
-                    self.quality.as_mut().unwrap().saved[0].invalidate();
-                    let r_a = Restore {
-                        slot: 0,
-                        key: key_a,
-                        raw: raw_a,
-                        adopt: adopt_a,
-                        wait: wait_a,
-                    };
                     self.record_restore(cb, &r_a)?;
                     self.quality.as_mut().unwrap().pipeline.set_slot(f);
+                    self.update_quality_key(&mut base_b, source_ns, false, true);
                     let r_b = self
-                        .prepare_store(&ep_b_frame, raw_b, 1, source_ns, allow_gentle_cleanup)
-                        .map_err(|e| format!("dual endpoint B prepare: {e}"))?
-                        .ok_or_else(|| "dual endpoint B unavailable".to_string())?;
+                        .prepare_saved_restore(&ep_b_frame, raw_b, 1, base_b, source_ns, false)
+                        .map_err(|e| format!("dual endpoint B prepare: {e}"))?;
                     self.record_restore(cb, &r_b)?;
                     dual_restored = Some((r_a, r_b));
                 } else if let Some(r) = &prepared_miss {
@@ -5397,7 +5431,9 @@ impl Gpu {
                     let q = self.quality.as_mut().unwrap();
                     let (linear, view, _) = q.pipeline.linear();
                     q.pipeline.record_dither_id(cb, synth.id)?;
-                    self.draw_osd(cb, linear, view, overlay.is_some())?;
+                    if self.has_linear_overlay(overlay) {
+                        self.draw_osd(cb, linear, view, overlay.is_some())?;
+                    }
                     self.quality.as_ref().unwrap().pipeline.record_encode(cb)?;
                 }
                 if let Some(p) = &self.profile {
@@ -5665,6 +5701,12 @@ fn paired_submit_gate(motion_failed: bool, pending: bool) -> PairedSubmitGate {
     }
 }
 
+fn apply_neural_decision(key: &mut Key, wanted: Option<Net>, pipeline_selected: bool) {
+    if !pipeline_selected {
+        key.set_neural(wanted.is_some(), wanted.is_some_and(Net::is_2x));
+    }
+}
+
 fn plan_entry_matches_decided(
     plan: Option<(Net, [u32; 2])>,
     decided: Option<(Net, [u32; 2])>,
@@ -5804,6 +5846,23 @@ mod tests {
         }));
         image_quality::request(&f, canvas, 0).unwrap()
     }
+    #[test]
+    fn dual_endpoints_keep_the_selected_pipeline_when_a_2x_plan_arrives() {
+        let a = big_key([1920, 1080], [2560, 1440]);
+        let b = big_key([1920, 1080], [2560, 1440]);
+        assert!(!a.settings.neural && !a.settings.edge);
+        let ready = Some(Net::Restore2xAnime);
+        let mut a_now = a.clone();
+        let mut b_now = b;
+        apply_neural_decision(&mut a_now, None, true);
+        apply_neural_decision(&mut b_now, ready, true);
+        assert!(!a_now.requires_pipeline(&a.settings));
+        assert!(!b_now.requires_pipeline(&a.settings));
+        apply_neural_decision(&mut b_now, ready, false);
+        assert!(b_now.settings.neural && b_now.settings.edge);
+        assert!(b_now.requires_pipeline(&a.settings));
+    }
+
     #[test]
     fn a_plan_that_cannot_keep_up_forgets_its_cached_costs() {
         // The restoration and the paired refusals on "could not keep up" share this helper.
@@ -6199,6 +6258,29 @@ mod tests {
         n.present_ns = Some(6_060_606);
         assert_eq!(Gpu::co_fits_from_state(&n), None);
         assert_eq!(Gpu::co_net(&n), Some(Net::Restore1xAnime));
+    }
+
+    #[test]
+    fn failed_slice_wait_preserves_the_graph_only_for_a_cancelled_mode_change() {
+        let pending = Some((0, SliceOwner::Restore));
+        let mut slots = SliceSlots {
+            cmds: Vec::new(),
+            fences: vec![vk::Fence::null(); SLICE_SLOTS],
+            next: 1,
+            pending,
+            waitable: [true, false, false],
+        };
+        let fail = |fences: &[vk::Fence]| {
+            assert_eq!(fences.len(), 1);
+            Err(vk::Result::ERROR_DEVICE_LOST)
+        };
+        assert_eq!(
+            slots.wait_then_take(true, fail),
+            Err(vk::Result::ERROR_DEVICE_LOST)
+        );
+        assert_eq!(slots.pending, pending);
+        assert_eq!(slots.wait_then_take(false, fail), Ok(pending));
+        assert_eq!(slots.pending, None);
     }
 
     #[test]

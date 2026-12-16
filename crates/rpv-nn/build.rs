@@ -3,6 +3,8 @@
 #[allow(dead_code)]
 #[path = "src/camflow_wgsl.rs"]
 mod camflow_wgsl;
+#[path = "src/conv_source.rs"]
+mod conv_source;
 #[allow(dead_code)]
 #[path = "src/rife_wgsl.rs"]
 mod rife_wgsl;
@@ -116,6 +118,16 @@ fn main() {
             push_hash(&mut rife_acc, name, &hash);
         }
         std::fs::write(out.join(format!("nn-{name}.spv.z")), spv).unwrap();
+        if name == "conv" {
+            println!("cargo:rerun-if-changed=src/shaders/conv_same3.wgsl");
+            let specialized = conv_source::same3(&source);
+            let single_group = conv_source::group1(&source);
+            for (name, code) in [("conv-same3", specialized), ("conv-group1", single_group)] {
+                let (spv, hash) = compile(&code, name, (1, 0));
+                push_hash(&mut restore_acc, name, &hash);
+                std::fs::write(out.join(format!("nn-{name}.spv.z")), spv).unwrap();
+            }
+        }
     }
     // One variant per base shape and epilogue (the epilogue is decided per convolution by the plan). A line of
     // `variants.txt` is `cin cout k [f] [prelu] [attn] [res] [lrelu] [add] [s2] [x1|x4]`: `f` reads float input; `res` the residual tails; `s2` stride 2;

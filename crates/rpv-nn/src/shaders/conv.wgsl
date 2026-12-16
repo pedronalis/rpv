@@ -25,6 +25,7 @@ fn load(pix: u32, ch: u32) -> f32 {
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if (id.x >= p.out_w || id.y >= p.out_h) { return; }
+    // Specialization entry.
     let oq = id.z;
     let first = oq * 4u;
     let o = vec4<u32>(first, first + 1u, first + 2u, first + 3u);
@@ -46,9 +47,11 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
                 let tap = ky * p.k + kx;
                 let wi = p.w_off + ((tap * p.cinpg + ci) * p.out_q + oq) * 4u;
                 let w = vec4<f32>(wts[wi], wts[wi + 1u], wts[wi + 2u], wts[wi + 3u]);
+                // Grouped input load.
                 let v = vec4<f32>(
                     load(pix, base.x + ci), load(pix, base.y + ci),
                     load(pix, base.z + ci), load(pix, base.w + ci));
+                // Accumulate input lanes.
                 acc = fma(w, v, acc);
             }
         }

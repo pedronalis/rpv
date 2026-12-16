@@ -1,6 +1,7 @@
-//! Stable-release auto-update against GitHub Releases (`pedronalis/rpv`), with mandatory
-//! Ed25519 signature verification (`SHA256SUMS.txt.sig`), SHA-256 verification, and native OS
-//! transport (WinHTTP on Windows, curl/wget on Linux).
+//! Stable-release auto-update against GitHub Releases (`pedronalis/rpv`), checking
+//! `releases/latest` via web redirect first (avoiding API rate limits) with REST API fallback,
+//! mandatory Ed25519 signature verification (`SHA256SUMS.txt.sig`), SHA-256 verification, and
+//! native OS transport (WinHTTP on Windows, curl/wget on Linux).
 
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -11,7 +12,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+pub const RELEASE_LATEST_URL: &str = "https://github.com/pedronalis/rpv/releases/latest";
 pub const RELEASE_API_URL: &str = "https://api.github.com/repos/pedronalis/rpv/releases/latest";
+const OFFICIAL_REPO_PATH: &str = "/pedronalis/rpv";
 /// A release published while the player is closed shows on the next open after this much time.
 pub const CHECK_INTERVAL: Duration = Duration::from_secs(3600);
 
@@ -338,11 +341,111 @@ fn signing_pubkey() -> Result<[u8; 32], String> {
     Ok(RELEASE_SIGNING_PUBKEY)
 }
 
-fn api_endpoint() -> (String, bool) {
+fn latest_endpoint() -> (String, bool) {
     match api_url_override() {
         Some(url) => (url, true),
-        None => (RELEASE_API_URL.to_owned(), false),
+        None => (RELEASE_LATEST_URL.to_owned(), false),
     }
+}
+
+fn split_scheme_authority_path(url: &str, allow_localhost: bool) -> Option<(&str, &str, &str)> {
+    if validate_url(url, allow_localhost).is_err() {
+        return None;
+    }
+    let clean = url.split(['?', '#']).next()?;
+    let (scheme, rest) = if let Some(r) = clean.strip_prefix("https://") {
+        ("https", r)
+    } else if allow_localhost && let Some(r) = clean.strip_prefix("http://") {
+        ("http", r)
+    } else {
+        return None;
+    };
+    let (authority, path_rest) = rest.split_once('/')?;
+    if !allow_localhost {
+        let host = authority.split_once(':').map_or(authority, |(h, _)| h);
+        if !host.eq_ignore_ascii_case("github.com") {
+            return None;
+        }
+    }
+    Some((scheme, authority, path_rest))
+}
+
+fn is_valid_release_tag_segment(tag: &str) -> bool {
+    !tag.is_empty()
+        && tag != "."
+        && tag != ".."
+        && tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+'))
+}
+
+fn parse_release_redirect_url(url: &str, allow_localhost: bool) -> Option<(String, String)> {
+    let (scheme, authority, path_rest) = split_scheme_authority_path(url, allow_localhost)?;
+    let (repo_prefix, tag) = if let Some((pfx, t)) = path_rest.split_once("/releases/tag/") {
+        (format!("/{pfx}"), t)
+    } else if allow_localhost && let Some(t) = path_rest.strip_prefix("releases/tag/") {
+        (String::new(), t)
+    } else {
+        return None;
+    };
+    if !is_valid_release_tag_segment(tag) {
+        return None;
+    }
+    if !allow_localhost {
+        if !repo_prefix.eq_ignore_ascii_case(OFFICIAL_REPO_PATH) {
+            return None;
+        }
+        return Some((
+            format!("https://github.com{OFFICIAL_REPO_PATH}"),
+            tag.to_owned(),
+        ));
+    }
+    Some((
+        format!("{scheme}://{authority}{repo_prefix}"),
+        tag.to_owned(),
+    ))
+}
+
+fn is_releases_index_url(url: &str, allow_localhost: bool) -> bool {
+    let Some((_scheme, _authority, path_rest)) = split_scheme_authority_path(url, allow_localhost)
+    else {
+        return false;
+    };
+    let trimmed = path_rest.trim_end_matches('/');
+    if !allow_localhost {
+        format!("/{trimmed}").eq_ignore_ascii_case(&format!("{OFFICIAL_REPO_PATH}/releases"))
+    } else {
+        trimmed == "releases" || trimmed.ends_with("/releases")
+    }
+}
+
+fn build_release_from_redirect(
+    repo_base: &str,
+    tag: &str,
+    asset_name: &str,
+    allow_localhost: bool,
+) -> Result<Release, String> {
+    if parse_version(tag).is_none() {
+        return Err(format!("unsupported version tag: {tag}"));
+    }
+    let html_url = format!("{repo_base}/releases/tag/{tag}");
+    let asset_url = format!("{repo_base}/releases/download/{tag}/{asset_name}");
+    let checksums_url = format!("{repo_base}/releases/download/{tag}/SHA256SUMS.txt");
+    let checksums_sig_url = format!("{repo_base}/releases/download/{tag}/SHA256SUMS.txt.sig");
+    validate_url(&html_url, allow_localhost)?;
+    validate_url(&asset_url, allow_localhost)?;
+    validate_url(&checksums_url, allow_localhost)?;
+    validate_url(&checksums_sig_url, allow_localhost)?;
+    Ok(Release {
+        version: strip_v(tag).to_owned(),
+        tag: tag.to_owned(),
+        html_url,
+        asset_name: asset_name.to_owned(),
+        asset_url,
+        asset_size: 0,
+        checksums_url: Some(checksums_url),
+        checksums_sig_url: Some(checksums_sig_url),
+    })
 }
 
 fn is_valid_ascii_url_chars(s: &str) -> bool {
@@ -1174,6 +1277,12 @@ fn user_agent() -> String {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RedirectAction {
+    Follow,
+    Stop,
+}
+
 #[cfg(not(windows))]
 #[derive(Debug)]
 struct HttpHead {
@@ -1192,8 +1301,17 @@ enum HopOutcome {
     Redirect(String),
 }
 
+#[cfg(not(windows))]
+#[derive(Debug, PartialEq, Eq)]
+enum UnixFetchOutcome {
+    Done { etag: Option<String> },
+    NotModified,
+    Redirected(String),
+}
+
 enum ConditionalResponse {
     NotModified,
+    Redirected(String),
     Body {
         bytes: Vec<u8>,
         etag: Option<String>,
@@ -1697,7 +1815,7 @@ fn fetch_hop_wget(
 
 #[cfg(not(windows))]
 #[allow(clippy::too_many_arguments)]
-fn http_fetch_unix(
+fn http_fetch_unix_with_redirect(
     url: &str,
     max_bytes: Option<usize>,
     max_time_secs: &str,
@@ -1705,8 +1823,9 @@ fn http_fetch_unix(
     allow_localhost: bool,
     prefer_wget_only: bool,
     cancel: &CancelToken,
+    mut on_redirect: impl FnMut(&str) -> RedirectAction,
     mut on_event: impl FnMut(HttpEvent<'_>) -> Result<(), UpdateError>,
-) -> Result<Option<Option<String>>, UpdateError> {
+) -> Result<UnixFetchOutcome, UpdateError> {
     let mut current_url = url.to_owned();
     for hop in 0..=MAX_REDIRECTS {
         if cancel.is_cancelled() {
@@ -1746,17 +1865,20 @@ fn http_fetch_unix(
             }
         };
         match outcome {
-            HopOutcome::Done { etag } => return Ok(Some(etag)),
-            HopOutcome::NotModified => return Ok(None),
+            HopOutcome::Done { etag } => return Ok(UnixFetchOutcome::Done { etag }),
+            HopOutcome::NotModified => return Ok(UnixFetchOutcome::NotModified),
             HopOutcome::Redirect(loc) => {
+                let next =
+                    resolve_redirect_url(&current_url, &loc).map_err(UpdateError::signature)?;
+                validate_url(&next, allow_localhost).map_err(UpdateError::signature)?;
+                if on_redirect(&next) == RedirectAction::Stop {
+                    return Ok(UnixFetchOutcome::Redirected(next));
+                }
                 if hop == MAX_REDIRECTS {
                     return Err(UpdateError::http_status(format!(
                         "too many redirects (limit {MAX_REDIRECTS})"
                     )));
                 }
-                let next =
-                    resolve_redirect_url(&current_url, &loc).map_err(UpdateError::signature)?;
-                validate_url(&next, allow_localhost).map_err(UpdateError::signature)?;
                 current_url = next;
             }
         }
@@ -1767,22 +1889,55 @@ fn http_fetch_unix(
 }
 
 #[cfg(not(windows))]
-fn http_get_conditional(
+#[cfg_attr(not(test), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+fn http_fetch_unix(
+    url: &str,
+    max_bytes: Option<usize>,
+    max_time_secs: &str,
+    extra_headers: &[String],
+    allow_localhost: bool,
+    prefer_wget_only: bool,
+    cancel: &CancelToken,
+    on_event: impl FnMut(HttpEvent<'_>) -> Result<(), UpdateError>,
+) -> Result<Option<Option<String>>, UpdateError> {
+    match http_fetch_unix_with_redirect(
+        url,
+        max_bytes,
+        max_time_secs,
+        extra_headers,
+        allow_localhost,
+        prefer_wget_only,
+        cancel,
+        |_| RedirectAction::Follow,
+        on_event,
+    )? {
+        UnixFetchOutcome::Done { etag } => Ok(Some(etag)),
+        UnixFetchOutcome::NotModified => Ok(None),
+        UnixFetchOutcome::Redirected(_) => Err(UpdateError::http_status("unexpected redirect")),
+    }
+}
+
+#[cfg(not(windows))]
+fn http_get_or_redirect(
     url: &str,
     max_bytes: usize,
     extra_headers: &[String],
     allow_localhost: bool,
+    prefer_wget_only: bool,
     cancel: &CancelToken,
+    on_redirect: impl FnMut(&str) -> RedirectAction,
 ) -> Result<ConditionalResponse, UpdateError> {
     let mut out = Vec::new();
-    match http_fetch_unix(
+    match http_fetch_unix_with_redirect(
         url,
         Some(max_bytes),
         "30",
         extra_headers,
         allow_localhost,
-        false,
+        prefer_wget_only,
         cancel,
+        on_redirect,
         |ev| {
             match ev {
                 HttpEvent::Start(_) => out.clear(),
@@ -1791,23 +1946,34 @@ fn http_get_conditional(
             Ok(())
         },
     )? {
-        None => Ok(ConditionalResponse::NotModified),
-        Some(etag) => Ok(ConditionalResponse::Body { bytes: out, etag }),
+        UnixFetchOutcome::NotModified => Ok(ConditionalResponse::NotModified),
+        UnixFetchOutcome::Redirected(loc) => Ok(ConditionalResponse::Redirected(loc)),
+        UnixFetchOutcome::Done { etag } => Ok(ConditionalResponse::Body { bytes: out, etag }),
     }
 }
 
 #[cfg(not(windows))]
-fn http_get_bytes(
+fn http_get_bytes_with_backend(
     url: &str,
     max_bytes: usize,
     accept: Option<&str>,
     allow_localhost: bool,
+    prefer_wget_only: bool,
     cancel: &CancelToken,
 ) -> Result<Vec<u8>, UpdateError> {
     let headers: Vec<String> = accept.into_iter().map(str::to_owned).collect();
-    match http_get_conditional(url, max_bytes, &headers, allow_localhost, cancel)? {
+    match http_get_or_redirect(
+        url,
+        max_bytes,
+        &headers,
+        allow_localhost,
+        prefer_wget_only,
+        cancel,
+        |_| RedirectAction::Follow,
+    )? {
         ConditionalResponse::Body { bytes, .. } => Ok(bytes),
         ConditionalResponse::NotModified => Err(UpdateError::http_status("unexpected HTTP 304")),
+        ConditionalResponse::Redirected(_) => Err(UpdateError::http_status("unexpected redirect")),
     }
 }
 
@@ -1876,8 +2042,8 @@ fn http_download_into_file(
 #[cfg(windows)]
 mod win_http {
     use super::{
-        CancelToken, ConditionalResponse, MAX_ASSET_BYTES, MAX_REDIRECTS, UpdateError,
-        resolve_redirect_url, sanitize_etag, validate_url,
+        CancelToken, ConditionalResponse, MAX_ASSET_BYTES, MAX_REDIRECTS, RedirectAction,
+        UpdateError, resolve_redirect_url, sanitize_etag, validate_url,
     };
     use std::ffi::c_void;
     use std::fs::File;
@@ -2081,6 +2247,7 @@ mod win_http {
 
     enum FetchOutcome {
         NotModified,
+        Redirected(String),
         Done { etag: Option<String> },
     }
 
@@ -2092,6 +2259,7 @@ mod win_http {
         receive_ms: i32,
         extra_headers: &[String],
         cancel: &CancelToken,
+        mut on_redirect: impl FnMut(&str) -> RedirectAction,
         mut on_total: impl FnMut(u64),
         mut on_chunk: impl FnMut(&[u8]) -> Result<(), UpdateError>,
     ) -> Result<FetchOutcome, UpdateError> {
@@ -2237,15 +2405,18 @@ mod win_http {
                 return Err(UpdateError::network("WinHttpQueryHeaders status failed"));
             }
             if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                let loc = query_location_header(req.raw)?;
+                let next =
+                    resolve_redirect_url(&current_url, &loc).map_err(UpdateError::signature)?;
+                validate_url(&next, allow_localhost).map_err(UpdateError::signature)?;
+                if on_redirect(&next) == RedirectAction::Stop {
+                    return Ok(FetchOutcome::Redirected(next));
+                }
                 if hop == MAX_REDIRECTS {
                     return Err(UpdateError::http_status(format!(
                         "too many redirects (limit {MAX_REDIRECTS})"
                     )));
                 }
-                let loc = query_location_header(req.raw)?;
-                let next =
-                    resolve_redirect_url(&current_url, &loc).map_err(UpdateError::signature)?;
-                validate_url(&next, allow_localhost).map_err(UpdateError::signature)?;
                 current_url = next;
                 continue;
             }
@@ -2329,12 +2500,13 @@ mod win_http {
         )))
     }
 
-    pub fn get_conditional(
+    pub fn get_or_redirect(
         url: &str,
         max_bytes: usize,
         extra_headers: &[String],
         allow_localhost: bool,
         cancel: &CancelToken,
+        on_redirect: impl FnMut(&str) -> RedirectAction,
     ) -> Result<ConditionalResponse, UpdateError> {
         let mut out = Vec::new();
         match fetch_into(
@@ -2344,6 +2516,7 @@ mod win_http {
             30_000,
             extra_headers,
             cancel,
+            on_redirect,
             |_| {},
             |chunk| {
                 out.extend_from_slice(chunk);
@@ -2351,6 +2524,7 @@ mod win_http {
             },
         )? {
             FetchOutcome::NotModified => Ok(ConditionalResponse::NotModified),
+            FetchOutcome::Redirected(loc) => Ok(ConditionalResponse::Redirected(loc)),
             FetchOutcome::Done { etag } => Ok(ConditionalResponse::Body { bytes: out, etag }),
         }
     }
@@ -2363,10 +2537,15 @@ mod win_http {
         cancel: &CancelToken,
     ) -> Result<Vec<u8>, UpdateError> {
         let headers: Vec<String> = accept.into_iter().map(str::to_owned).collect();
-        match get_conditional(url, max_bytes, &headers, allow_localhost, cancel)? {
+        match get_or_redirect(url, max_bytes, &headers, allow_localhost, cancel, |_| {
+            RedirectAction::Follow
+        })? {
             ConditionalResponse::Body { bytes, .. } => Ok(bytes),
             ConditionalResponse::NotModified => {
                 Err(UpdateError::http_status("unexpected HTTP 304"))
+            }
+            ConditionalResponse::Redirected(_) => {
+                Err(UpdateError::http_status("unexpected redirect"))
             }
         }
     }
@@ -2398,6 +2577,7 @@ mod win_http {
             30_000,
             &[],
             cancel,
+            |_| RedirectAction::Follow,
             |cl| {
                 if total.get() == 0 && cl > 0 {
                     total.set(cl);
@@ -2426,22 +2606,32 @@ mod win_http {
 }
 
 #[cfg(windows)]
-fn http_get_conditional(
+fn http_get_or_redirect(
     url: &str,
     max_bytes: usize,
     extra_headers: &[String],
     allow_localhost: bool,
+    _prefer_wget_only: bool,
     cancel: &CancelToken,
+    on_redirect: impl FnMut(&str) -> RedirectAction,
 ) -> Result<ConditionalResponse, UpdateError> {
-    win_http::get_conditional(url, max_bytes, extra_headers, allow_localhost, cancel)
+    win_http::get_or_redirect(
+        url,
+        max_bytes,
+        extra_headers,
+        allow_localhost,
+        cancel,
+        on_redirect,
+    )
 }
 
 #[cfg(windows)]
-fn http_get_bytes(
+fn http_get_bytes_with_backend(
     url: &str,
     max_bytes: usize,
     accept: Option<&str>,
     allow_localhost: bool,
+    _prefer_wget_only: bool,
     cancel: &CancelToken,
 ) -> Result<Vec<u8>, UpdateError> {
     win_http::get_bytes(url, max_bytes, accept, allow_localhost, cancel)
@@ -2478,35 +2668,253 @@ enum CheckOutcome {
     Available(Release),
 }
 
+enum DiscoveredLatest {
+    NotModified,
+    NoStableRelease,
+    RedirectTag {
+        repo_base: String,
+        tag: String,
+    },
+    JsonBody {
+        bytes: Vec<u8>,
+        etag: Option<String>,
+    },
+}
+
+fn fetch_and_verify_expected_sha(
+    release: &Release,
+    pubkey: &[u8; 32],
+    allow_localhost: bool,
+    prefer_wget_only: bool,
+    missing_as_unsupported: bool,
+    cancel: &CancelToken,
+) -> Result<String, UpdateError> {
+    let checksums_url = release
+        .checksums_url
+        .as_deref()
+        .ok_or_else(|| UpdateError::checksum("release missing SHA256SUMS.txt"))?;
+    let checksums_sig_url = release
+        .checksums_sig_url
+        .as_deref()
+        .ok_or_else(|| UpdateError::signature("release missing SHA256SUMS.txt.sig"))?;
+    let fetch_meta = |url: &str, max_bytes: usize| -> Result<Vec<u8>, UpdateError> {
+        match http_get_bytes_with_backend(
+            url,
+            max_bytes,
+            None,
+            allow_localhost,
+            prefer_wget_only,
+            cancel,
+        ) {
+            Ok(bytes) => Ok(bytes),
+            Err(e)
+                if missing_as_unsupported
+                    && e.kind == UpdateErrorKind::HttpStatus
+                    && e.detail == "HTTP 404" =>
+            {
+                Err(UpdateError::unsupported(
+                    "release checksums unavailable (HTTP 404)",
+                ))
+            }
+            Err(e) => Err(e),
+        }
+    };
+    let sums_bytes = fetch_meta(checksums_url, MAX_CHECKSUMS_BYTES)?;
+    let sig_bytes = fetch_meta(checksums_sig_url, MAX_SIGNATURE_BYTES)?;
+    let sums_text =
+        verify_signed_checksums(pubkey, &sums_bytes, &sig_bytes).map_err(UpdateError::signature)?;
+    if let Some(signed_ver) = parse_signed_checksums_version(&sums_text)
+        && strip_v(&signed_ver) != strip_v(&release.version)
+    {
+        return Err(UpdateError::signature(format!(
+            "SHA256SUMS version {signed_ver} does not match release {}",
+            release.version
+        )));
+    }
+    parse_sha256sums(&sums_text, &release.asset_name).ok_or_else(|| {
+        let msg = format!("SHA256SUMS missing entry for {}", release.asset_name);
+        if missing_as_unsupported {
+            UpdateError::unsupported(msg)
+        } else {
+            UpdateError::checksum(msg)
+        }
+    })
+}
+
+fn discover_latest_from_url(
+    url: &str,
+    if_none_match: Option<&str>,
+    allow_localhost: bool,
+    prefer_wget_only: bool,
+    cancel: &CancelToken,
+) -> Result<DiscoveredLatest, UpdateError> {
+    let mut headers = Vec::new();
+    if allow_localhost || url != RELEASE_LATEST_URL {
+        headers.push("Accept: application/vnd.github+json".to_owned());
+        if let Some(etag) = if_none_match.and_then(sanitize_etag) {
+            headers.push(format!("If-None-Match: {etag}"));
+        }
+    }
+    match http_get_or_redirect(
+        url,
+        MAX_RELEASE_JSON_BYTES,
+        &headers,
+        allow_localhost,
+        prefer_wget_only,
+        cancel,
+        |next| {
+            if parse_release_redirect_url(next, allow_localhost).is_some()
+                || is_releases_index_url(next, allow_localhost)
+            {
+                RedirectAction::Stop
+            } else {
+                RedirectAction::Follow
+            }
+        },
+    )? {
+        ConditionalResponse::NotModified => Ok(DiscoveredLatest::NotModified),
+        ConditionalResponse::Redirected(next) => {
+            if let Some((repo_base, tag)) = parse_release_redirect_url(&next, allow_localhost) {
+                Ok(DiscoveredLatest::RedirectTag { repo_base, tag })
+            } else if is_releases_index_url(&next, allow_localhost) {
+                Ok(DiscoveredLatest::NoStableRelease)
+            } else {
+                Err(UpdateError::unsupported(format!(
+                    "unexpected release redirect: {next}"
+                )))
+            }
+        }
+        ConditionalResponse::Body { bytes, etag } => {
+            let trimmed = bytes
+                .iter()
+                .position(|b| !b.is_ascii_whitespace())
+                .map(|i| &bytes[i..])
+                .unwrap_or(&[]);
+            if trimmed.starts_with(b"{") {
+                Ok(DiscoveredLatest::JsonBody { bytes, etag })
+            } else {
+                Err(UpdateError::unsupported(
+                    "unexpected non-redirect release response",
+                ))
+            }
+        }
+    }
+}
+
+fn resolve_discovered_latest(
+    discovered: DiscoveredLatest,
+    current: &str,
+    pubkey: &[u8; 32],
+    allow_localhost: bool,
+    prefer_wget_only: bool,
+    cancel: &CancelToken,
+) -> Result<CheckOutcome, UpdateError> {
+    match discovered {
+        DiscoveredLatest::NotModified => Ok(CheckOutcome::NotModified),
+        DiscoveredLatest::NoStableRelease => Ok(CheckOutcome::UpToDate { etag: None }),
+        DiscoveredLatest::RedirectTag { repo_base, tag } => {
+            let release = build_release_from_redirect(
+                &repo_base,
+                &tag,
+                platform_asset_name(),
+                allow_localhost,
+            )
+            .map_err(UpdateError::unsupported)?;
+            if !is_newer(current, &release.version) {
+                return Ok(CheckOutcome::UpToDate { etag: None });
+            }
+            fetch_and_verify_expected_sha(
+                &release,
+                pubkey,
+                allow_localhost,
+                prefer_wget_only,
+                true,
+                cancel,
+            )?;
+            Ok(CheckOutcome::Available(release))
+        }
+        DiscoveredLatest::JsonBody { bytes, etag } => {
+            let text = String::from_utf8(bytes)
+                .map_err(|_| UpdateError::unsupported("release json is not UTF-8"))?;
+            let release = parse_release_json_with(&text, platform_asset_name(), allow_localhost)
+                .map_err(UpdateError::unsupported)?;
+            if is_newer(current, &release.version) {
+                Ok(CheckOutcome::Available(release))
+            } else {
+                Ok(CheckOutcome::UpToDate { etag })
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_latest_with_endpoints(
+    primary_url: &str,
+    fallback_url: Option<&str>,
+    current: &str,
+    if_none_match: Option<&str>,
+    allow_localhost: bool,
+    prefer_wget_only: bool,
+    pubkey: &[u8; 32],
+    cancel: &CancelToken,
+) -> Result<CheckOutcome, UpdateError> {
+    let discovered = match discover_latest_from_url(
+        primary_url,
+        if_none_match,
+        allow_localhost,
+        prefer_wget_only,
+        cancel,
+    ) {
+        Ok(d) => d,
+        Err(e)
+            if matches!(
+                e.kind,
+                UpdateErrorKind::HttpStatus | UpdateErrorKind::Unsupported
+            ) =>
+        {
+            if let Some(fb) = fallback_url {
+                eprintln!("rpv: update check: web redirect failed ({e}); trying GitHub API");
+                discover_latest_from_url(
+                    fb,
+                    if_none_match,
+                    allow_localhost,
+                    prefer_wget_only,
+                    cancel,
+                )?
+            } else {
+                return Err(e);
+            }
+        }
+        Err(e) => return Err(e),
+    };
+    resolve_discovered_latest(
+        discovered,
+        current,
+        pubkey,
+        allow_localhost,
+        prefer_wget_only,
+        cancel,
+    )
+}
+
 fn check_latest_inner(
     current: &str,
     if_none_match: Option<&str>,
     cancel: &CancelToken,
 ) -> Result<CheckOutcome, UpdateError> {
-    let (url, allow_localhost) = api_endpoint();
-    let mut headers = vec!["Accept: application/vnd.github+json".to_owned()];
-    if let Some(etag) = if_none_match.and_then(sanitize_etag) {
-        headers.push(format!("If-None-Match: {etag}"));
-    }
-    let (bytes, etag) = match http_get_conditional(
+    let (url, allow_localhost) = latest_endpoint();
+    let fallback = (!allow_localhost).then_some(RELEASE_API_URL);
+    let pubkey = signing_pubkey().map_err(UpdateError::signature)?;
+    check_latest_with_endpoints(
         &url,
-        MAX_RELEASE_JSON_BYTES,
-        &headers,
+        fallback,
+        current,
+        if_none_match,
         allow_localhost,
+        false,
+        &pubkey,
         cancel,
-    )? {
-        ConditionalResponse::NotModified => return Ok(CheckOutcome::NotModified),
-        ConditionalResponse::Body { bytes, etag } => (bytes, etag),
-    };
-    let text = String::from_utf8(bytes)
-        .map_err(|_| UpdateError::unsupported("release json is not UTF-8"))?;
-    let release = parse_release_json_with(&text, platform_asset_name(), allow_localhost)
-        .map_err(UpdateError::unsupported)?;
-    if is_newer(current, &release.version) {
-        Ok(CheckOutcome::Available(release))
-    } else {
-        Ok(CheckOutcome::UpToDate { etag })
-    }
+    )
 }
 
 pub fn check_latest(current: &str) -> Result<Option<Release>, String> {
@@ -2849,45 +3257,9 @@ fn download_and_apply_inner(
         return Ok(ApplyOutcome::OpenedBrowser);
     }
 
-    let checksums_url = release
-        .checksums_url
-        .as_deref()
-        .ok_or_else(|| UpdateError::checksum("release missing SHA256SUMS.txt"))?;
-    let checksums_sig_url = release
-        .checksums_sig_url
-        .as_deref()
-        .ok_or_else(|| UpdateError::signature("release missing SHA256SUMS.txt.sig"))?;
     let pubkey = signing_pubkey().map_err(UpdateError::signature)?;
-    let sums_bytes = http_get_bytes(
-        checksums_url,
-        MAX_CHECKSUMS_BYTES,
-        None,
-        allow_localhost,
-        cancel,
-    )?;
-    let sig_bytes = http_get_bytes(
-        checksums_sig_url,
-        MAX_SIGNATURE_BYTES,
-        None,
-        allow_localhost,
-        cancel,
-    )?;
-    let sums_text = verify_signed_checksums(&pubkey, &sums_bytes, &sig_bytes)
-        .map_err(UpdateError::signature)?;
-    if let Some(signed_ver) = parse_signed_checksums_version(&sums_text)
-        && strip_v(&signed_ver) != strip_v(&release.version)
-    {
-        return Err(UpdateError::signature(format!(
-            "SHA256SUMS version {signed_ver} does not match release {}",
-            release.version
-        )));
-    }
-    let expected_sha = parse_sha256sums(&sums_text, &release.asset_name).ok_or_else(|| {
-        UpdateError::checksum(format!(
-            "SHA256SUMS missing entry for {}",
-            release.asset_name
-        ))
-    })?;
+    let expected_sha =
+        fetch_and_verify_expected_sha(release, &pubkey, allow_localhost, false, false, cancel)?;
 
     static APPLY_SEQ: AtomicU64 = AtomicU64::new(0);
     let stamp = SystemTime::now()
@@ -3917,5 +4289,487 @@ mod tests {
 
         stop.store(true, Ordering::Relaxed);
         let _ = handle.join();
+    }
+
+    #[test]
+    fn redirect_tag_parser_accepts_official_repo_and_rejects_spoofing() {
+        assert_eq!(
+            parse_release_redirect_url(
+                "https://github.com/pedronalis/rpv/releases/tag/v0.2.1",
+                false
+            ),
+            Some((
+                "https://github.com/pedronalis/rpv".to_owned(),
+                "v0.2.1".to_owned()
+            ))
+        );
+        assert_eq!(
+            parse_release_redirect_url(
+                "https://GITHUB.COM:443/pedronalis/rpv/releases/tag/v0.2.1?x=1#top",
+                false
+            ),
+            Some((
+                "https://github.com/pedronalis/rpv".to_owned(),
+                "v0.2.1".to_owned()
+            ))
+        );
+
+        // Spoofed owners, hosts, extra path segments, invalid tags, and http:// must be rejected.
+        for bad in [
+            "https://github.com/evil/rpv/releases/tag/v9.9.9",
+            "https://evil.example/pedronalis/rpv/releases/tag/v9.9.9",
+            "https://github.com/pedronalis/rpv/releases/tag/v0.2.1/extra",
+            "https://github.com/pedronalis/rpv/releases/tag/",
+            "https://github.com/pedronalis/rpv/releases/tag/.",
+            "https://github.com/pedronalis/rpv/releases/tag/..",
+            "https://github.com/pedronalis/rpv/releases/tag/v0.2.1%2fpwn",
+            "https://github.com/pedronalis/rpv/releases/tag/v0.2.1 pwn",
+            "http://github.com/pedronalis/rpv/releases/tag/v0.2.1",
+            "http://127.0.0.1:8080/releases/tag/v0.2.1",
+        ] {
+            assert_eq!(
+                parse_release_redirect_url(bad, false),
+                None,
+                "should reject {bad}"
+            );
+        }
+
+        // Localhost override URLs.
+        assert_eq!(
+            parse_release_redirect_url("http://127.0.0.1:8080/releases/tag/v0.2.1", true),
+            Some(("http://127.0.0.1:8080".to_owned(), "v0.2.1".to_owned()))
+        );
+        assert_eq!(
+            parse_release_redirect_url(
+                "http://127.0.0.1:8080/pedronalis/rpv/releases/tag/v0.2.1",
+                true
+            ),
+            Some((
+                "http://127.0.0.1:8080/pedronalis/rpv".to_owned(),
+                "v0.2.1".to_owned()
+            ))
+        );
+
+        // Releases index URLs (no stable release published yet).
+        assert!(is_releases_index_url(
+            "https://github.com/pedronalis/rpv/releases",
+            false
+        ));
+        assert!(is_releases_index_url(
+            "https://github.com/pedronalis/rpv/releases/",
+            false
+        ));
+        assert!(!is_releases_index_url(
+            "https://github.com/evil/rpv/releases",
+            false
+        ));
+        assert!(is_releases_index_url(
+            "http://127.0.0.1:8080/releases",
+            true
+        ));
+
+        // Release construction from tag.
+        assert!(
+            build_release_from_redirect(
+                "https://github.com/pedronalis/rpv",
+                "v0.2.2-rc.1",
+                "rpv-x86_64.AppImage",
+                false
+            )
+            .is_err()
+        );
+        let rel = build_release_from_redirect(
+            "https://github.com/pedronalis/rpv",
+            "v0.2.2",
+            "rpv-x86_64.AppImage",
+            false,
+        )
+        .unwrap();
+        assert_eq!(rel.version, "0.2.2");
+        assert_eq!(rel.tag, "v0.2.2");
+        assert_eq!(
+            rel.html_url,
+            "https://github.com/pedronalis/rpv/releases/tag/v0.2.2"
+        );
+        assert_eq!(
+            rel.asset_url,
+            "https://github.com/pedronalis/rpv/releases/download/v0.2.2/rpv-x86_64.AppImage"
+        );
+        assert_eq!(rel.asset_size, 0);
+        assert_eq!(
+            rel.checksums_url.as_deref(),
+            Some("https://github.com/pedronalis/rpv/releases/download/v0.2.2/SHA256SUMS.txt")
+        );
+        assert_eq!(
+            rel.checksums_sig_url.as_deref(),
+            Some("https://github.com/pedronalis/rpv/releases/download/v0.2.2/SHA256SUMS.txt.sig")
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn web_redirect_check_covers_up_to_date_signed_newer_failures_and_fallback_backends() {
+        use std::io::{BufRead, BufReader, Write as IoWrite};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        if Command::new("openssl").arg("version").output().is_err() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("rpv-redir-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let pem = dir.join("release.pem");
+        assert!(
+            Command::new("openssl")
+                .args(["genpkey", "-algorithm", "ED25519", "-out"])
+                .arg(&pem)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let pub_der = Command::new("openssl")
+            .args(["pkey", "-in"])
+            .arg(&pem)
+            .args(["-pubout", "-outform", "DER"])
+            .output()
+            .unwrap();
+        let pubkey: [u8; 32] = pub_der.stdout[12..44].try_into().unwrap();
+
+        let sign_payload = |name: &str, contents: &[u8]| -> (Vec<u8>, Vec<u8>) {
+            let p = dir.join(name);
+            let s = dir.join(format!("{name}.sig"));
+            fs::write(&p, contents).unwrap();
+            assert!(
+                Command::new("openssl")
+                    .args(["pkeyutl", "-sign", "-inkey"])
+                    .arg(&pem)
+                    .args(["-rawin", "-in"])
+                    .arg(&p)
+                    .args(["-out"])
+                    .arg(&s)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
+            (contents.to_vec(), fs::read(&s).unwrap())
+        };
+
+        let asset = platform_asset_name();
+        let valid_sums_str = format!("# rpv-version: 0.2.2\n{}  {asset}\n", "a".repeat(64));
+        let (sums_ok, sig_ok) = sign_payload("sums_ok.txt", valid_sums_str.as_bytes());
+        let mut sig_bad = sig_ok.clone();
+        sig_bad[0] ^= 0xff;
+        let (sums_no_asset, sig_no_asset) = sign_payload(
+            "sums_no_asset.txt",
+            format!("# rpv-version: 0.2.2\n{}  other-file.bin\n", "b".repeat(64)).as_bytes(),
+        );
+        let (sums_wrong_ver, sig_wrong_ver) = sign_payload(
+            "sums_wrong_ver.txt",
+            format!("# rpv-version: 0.2.0\n{}  {asset}\n", "c".repeat(64)).as_bytes(),
+        );
+        let download_payload = vec![0x42_u8; 4096];
+
+        let tag_html_hits = Arc::new(AtomicUsize::new(0));
+        let sums_hits = Arc::new(AtomicUsize::new(0));
+        let releases_index_hits = Arc::new(AtomicUsize::new(0));
+        let fallback_hits = Arc::new(AtomicUsize::new(0));
+
+        let tag_html_hits_srv = Arc::clone(&tag_html_hits);
+        let sums_hits_srv = Arc::clone(&sums_hits);
+        let releases_index_hits_srv = Arc::clone(&releases_index_hits);
+        let fallback_hits_srv = Arc::clone(&fallback_hits);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+
+        let json_body = format!(
+            r#"{{"tag_name":"v0.2.3","draft":false,"prerelease":false,"html_url":"{base}/releases/tag/v0.2.3","assets":[{{"name":"{asset}","size":1234,"browser_download_url":"{base}/releases/download/v0.2.3/{asset}"}}]}}"#
+        );
+
+        let download_payload_srv = download_payload.clone();
+        let handle = std::thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            while !stop_srv.load(Ordering::Relaxed) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).is_err() {
+                    continue;
+                }
+                loop {
+                    let mut hdr = String::new();
+                    if reader.read_line(&mut hdr).is_err() || hdr.trim().is_empty() {
+                        break;
+                    }
+                }
+                let path = req_line.split_whitespace().nth(1).unwrap_or("/");
+                let resp: Vec<u8> = match path {
+                    "/latest-same" => b"HTTP/1.1 302 Found\r\nLocation: /releases/tag/v0.2.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+                    "/latest-chain" => b"HTTP/1.1 302 Found\r\nLocation: /latest-same\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+                    "/latest-none" => b"HTTP/1.1 302 Found\r\nLocation: /releases\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+                    "/releases" => {
+                        releases_index_hits_srv.fetch_add(1, Ordering::Relaxed);
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nhtml".to_vec()
+                    }
+                    "/releases/tag/v0.2.1" | "/releases/tag/v0.2.2-rc.1" => {
+                        tag_html_hits_srv.fetch_add(1, Ordering::Relaxed);
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nhtml".to_vec()
+                    }
+                    "/latest-new" => b"HTTP/1.1 302 Found\r\nLocation: /ok-signed/releases/tag/v0.2.2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+                    "/ok-signed/releases/download/v0.2.2/SHA256SUMS.txt" => {
+                        sums_hits_srv.fetch_add(1, Ordering::Relaxed);
+                        let mut r = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", sums_ok.len()).into_bytes();
+                        r.extend_from_slice(&sums_ok);
+                        r
+                    }
+                    "/ok-signed/releases/download/v0.2.2/SHA256SUMS.txt.sig" => {
+                        let mut r = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", sig_ok.len()).into_bytes();
+                        r.extend_from_slice(&sig_ok);
+                        r
+                    }
+                    "/latest-no-asset" => b"HTTP/1.1 302 Found\r\nLocation: /no-asset/releases/tag/v0.2.2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+                    "/no-asset/releases/download/v0.2.2/SHA256SUMS.txt" => {
+                        let mut r = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", sums_no_asset.len()).into_bytes();
+                        r.extend_from_slice(&sums_no_asset);
+                        r
+                    }
+                    "/no-asset/releases/download/v0.2.2/SHA256SUMS.txt.sig" => {
+                        let mut r = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", sig_no_asset.len()).into_bytes();
+                        r.extend_from_slice(&sig_no_asset);
+                        r
+                    }
+                    "/latest-bad-sig" => b"HTTP/1.1 302 Found\r\nLocation: /bad-sig/releases/tag/v0.2.2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+                    "/bad-sig/releases/download/v0.2.2/SHA256SUMS.txt" => {
+                        let mut r = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", sums_ok.len()).into_bytes();
+                        r.extend_from_slice(&sums_ok);
+                        r
+                    }
+                    "/bad-sig/releases/download/v0.2.2/SHA256SUMS.txt.sig" => {
+                        let mut r = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", sig_bad.len()).into_bytes();
+                        r.extend_from_slice(&sig_bad);
+                        r
+                    }
+                    "/latest-wrong-ver" => b"HTTP/1.1 302 Found\r\nLocation: /wrong-ver/releases/tag/v0.2.2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+                    "/wrong-ver/releases/download/v0.2.2/SHA256SUMS.txt" => {
+                        let mut r = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", sums_wrong_ver.len()).into_bytes();
+                        r.extend_from_slice(&sums_wrong_ver);
+                        r
+                    }
+                    "/wrong-ver/releases/download/v0.2.2/SHA256SUMS.txt.sig" => {
+                        let mut r = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", sig_wrong_ver.len()).into_bytes();
+                        r.extend_from_slice(&sig_wrong_ver);
+                        r
+                    }
+                    "/latest-missing-sums" => b"HTTP/1.1 302 Found\r\nLocation: /missing-sums/releases/tag/v0.2.2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+                    "/latest-pre" => b"HTTP/1.1 302 Found\r\nLocation: /releases/tag/v0.2.2-rc.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+                    "/latest-evil" => b"HTTP/1.1 302 Found\r\nLocation: https://evil.example/releases/tag/v9.9.9\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+                    "/latest-403" => b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+                    "/latest-html" => b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\nConnection: close\r\n\r\n<html></html>".to_vec(),
+                    "/latest-json" => {
+                        fallback_hits_srv.fetch_add(1, Ordering::Relaxed);
+                        let mut r = format!("HTTP/1.1 200 OK\r\nETag: \"j1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", json_body.len()).into_bytes();
+                        r.extend_from_slice(json_body.as_bytes());
+                        r
+                    }
+                    "/dl-redir" => b"HTTP/1.1 302 Found\r\nLocation: /dl-bin\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+                    "/dl-bin" => {
+                        let mut r = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", download_payload_srv.len()).into_bytes();
+                        r.extend_from_slice(&download_payload_srv);
+                        r
+                    }
+                    _ => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+                };
+                let _ = stream.write_all(&resp);
+                let _ = stream.flush();
+            }
+        });
+
+        let cancel = CancelToken::default();
+        for prefer_wget in [false, true] {
+            if prefer_wget && Command::new("wget").arg("--version").output().is_err() {
+                continue;
+            }
+            if !prefer_wget && Command::new("curl").arg("--version").output().is_err() {
+                continue;
+            }
+
+            let run = |path: &str, current: &str| {
+                check_latest_with_endpoints(
+                    &format!("{base}{path}"),
+                    None,
+                    current,
+                    None,
+                    true,
+                    prefer_wget,
+                    &pubkey,
+                    &cancel,
+                )
+            };
+
+            let tag_hits_before = tag_html_hits.load(Ordering::Relaxed);
+            let sums_hits_before = sums_hits.load(Ordering::Relaxed);
+            assert!(matches!(
+                run("/latest-same", "0.2.1").unwrap(),
+                CheckOutcome::UpToDate { etag: None }
+            ));
+            assert!(matches!(
+                run("/latest-chain", "0.2.1").unwrap(),
+                CheckOutcome::UpToDate { etag: None }
+            ));
+            assert!(matches!(
+                run("/latest-none", "0.2.1").unwrap(),
+                CheckOutcome::UpToDate { etag: None }
+            ));
+            assert_eq!(tag_html_hits.load(Ordering::Relaxed), tag_hits_before);
+            assert_eq!(sums_hits.load(Ordering::Relaxed), sums_hits_before);
+            assert_eq!(releases_index_hits.load(Ordering::Relaxed), 0);
+
+            let CheckOutcome::Available(rel) = run("/latest-new", "0.2.1").unwrap() else {
+                panic!("expected Available for signed redirect release");
+            };
+            assert_eq!(rel.version, "0.2.2");
+            assert_eq!(rel.tag, "v0.2.2");
+            assert_eq!(rel.asset_size, 0);
+            assert_eq!(
+                rel.asset_url,
+                format!("{base}/ok-signed/releases/download/v0.2.2/{asset}")
+            );
+
+            assert_eq!(
+                run("/latest-no-asset", "0.2.1").err().map(|e| e.kind),
+                Some(UpdateErrorKind::Unsupported)
+            );
+            assert_eq!(
+                run("/latest-bad-sig", "0.2.1").err().map(|e| e.kind),
+                Some(UpdateErrorKind::Signature)
+            );
+            assert_eq!(
+                run("/latest-wrong-ver", "0.2.1").err().map(|e| e.kind),
+                Some(UpdateErrorKind::Signature)
+            );
+            assert_eq!(
+                run("/latest-missing-sums", "0.2.1").err().map(|e| e.kind),
+                Some(UpdateErrorKind::Unsupported)
+            );
+            assert_eq!(
+                run("/latest-pre", "0.2.1").err().map(|e| e.kind),
+                Some(UpdateErrorKind::Unsupported)
+            );
+            assert_eq!(tag_html_hits.load(Ordering::Relaxed), tag_hits_before);
+            assert_eq!(
+                run("/latest-evil", "0.2.1").err().map(|e| e.kind),
+                Some(UpdateErrorKind::Signature)
+            );
+
+            // JSON response compatibility (mock API).
+            let CheckOutcome::Available(rel_json) = run("/latest-json", "0.2.1").unwrap() else {
+                panic!("expected Available for JSON response");
+            };
+            assert_eq!(rel_json.version, "0.2.3");
+            assert_eq!(rel_json.asset_size, 1234);
+
+            // Fallback triggers on Phase A HttpStatus/Unsupported, never on Phase B Signature error.
+            let fb_before = fallback_hits.load(Ordering::Relaxed);
+            let CheckOutcome::Available(fb_rel) = check_latest_with_endpoints(
+                &format!("{base}/latest-403"),
+                Some(&format!("{base}/latest-json")),
+                "0.2.1",
+                None,
+                true,
+                prefer_wget,
+                &pubkey,
+                &cancel,
+            )
+            .unwrap() else {
+                panic!("expected fallback Available after 403");
+            };
+            assert_eq!(fb_rel.version, "0.2.3");
+            assert_eq!(fallback_hits.load(Ordering::Relaxed), fb_before + 1);
+
+            let CheckOutcome::Available(fb_html) = check_latest_with_endpoints(
+                &format!("{base}/latest-html"),
+                Some(&format!("{base}/latest-json")),
+                "0.2.1",
+                None,
+                true,
+                prefer_wget,
+                &pubkey,
+                &cancel,
+            )
+            .unwrap() else {
+                panic!("expected fallback Available after non-JSON 200");
+            };
+            assert_eq!(fb_html.version, "0.2.3");
+            assert_eq!(fallback_hits.load(Ordering::Relaxed), fb_before + 2);
+
+            let sig_err = check_latest_with_endpoints(
+                &format!("{base}/latest-bad-sig"),
+                Some(&format!("{base}/latest-json")),
+                "0.2.1",
+                None,
+                true,
+                prefer_wget,
+                &pubkey,
+                &cancel,
+            )
+            .err()
+            .unwrap();
+            assert_eq!(sig_err.kind, UpdateErrorKind::Signature);
+            assert_eq!(fallback_hits.load(Ordering::Relaxed), fb_before + 2);
+        }
+
+        // Download with expected_size = 0 still derives total from Content-Length and reaches 100%.
+        let dl_path = dir.join("downloaded.bin");
+        let mut dl_file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&dl_path)
+            .unwrap();
+        let mut progresses = Vec::new();
+        http_download_into_file(
+            &format!("{base}/dl-redir"),
+            &mut dl_file,
+            &dl_path,
+            0,
+            true,
+            &cancel,
+            |pct| progresses.push(pct),
+        )
+        .unwrap();
+        assert_eq!(progresses.last().copied(), Some(Some(100)));
+        assert_eq!(fs::read(&dl_path).unwrap(), download_payload);
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = handle.join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "hits live github.com/pedronalis/rpv/releases/latest"]
+    fn live_github_web_redirect_check() {
+        assert_eq!(check_latest("0.2.1").unwrap(), None);
+        let rel = check_latest("0.2.0")
+            .unwrap()
+            .expect("expected newer release than 0.2.0");
+        assert!(is_newer("0.2.0", &rel.version));
+        assert!(
+            rel.html_url
+                .starts_with("https://github.com/pedronalis/rpv/releases/tag/")
+        );
+        assert!(rel.asset_url.ends_with(platform_asset_name()));
+        assert!(rel.checksums_url.is_some());
+        assert!(rel.checksums_sig_url.is_some());
     }
 }
