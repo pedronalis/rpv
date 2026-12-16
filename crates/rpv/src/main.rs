@@ -4642,7 +4642,9 @@ impl App {
         let now_after = Instant::now();
         let loading_media = self.pending_open.is_some()
             || self.playback.as_ref().is_some_and(|p| {
-                p.seeking().is_some() || (p.current.is_none() && p.video_index != u32::MAX)
+                p.seeking().is_some()
+                    || p.subtitle_switching()
+                    || (p.current.is_none() && p.video_index != u32::MAX)
             });
         let poll_interval = if loading_media {
             Duration::from_millis(16)
@@ -5934,7 +5936,9 @@ impl ApplicationHandler for App {
         let now = Instant::now();
         let loading_media = self.pending_open.is_some()
             || self.playback.as_ref().is_some_and(|p| {
-                p.seeking().is_some() || (p.current.is_none() && p.video_index != u32::MAX)
+                p.seeking().is_some()
+                    || p.subtitle_switching()
+                    || (p.current.is_none() && p.video_index != u32::MAX)
             });
         let pending_work = loading_media
             || self.ui.notice_at(now).is_some()

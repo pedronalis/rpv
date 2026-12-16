@@ -257,6 +257,8 @@ pub struct Playback {
     cue_slot: Option<CueSlot>,
     generation: u64,
     subtitle_generation: u64,
+    subtitle_epoch: u64,
+    subtitle_switching: bool,
     /// The target of the seek still decoding (`seek_async`).
     seeking: Option<f64>,
     /// What the seek in flight has shown since the window last asked.
@@ -363,6 +365,8 @@ impl Playback {
             cues_epoch: 0,
             generation: 0,
             subtitle_generation: 0,
+            subtitle_epoch: 0,
+            subtitle_switching: false,
             seeking: None,
             jump: None,
             cue_slot: None,
@@ -516,6 +520,7 @@ impl Playback {
     fn apply(&mut self, state: Snapshot) {
         let cues_changed =
             self.cues_version != state.cues_version || self.cues.len() != state.cues.len();
+        self.subtitle_switching = false;
         self.current = state.current;
         self.duration = state.duration;
         self.eof = state.eof;
@@ -570,11 +575,13 @@ impl Playback {
         if let Some((generation, sub_gen, version, cues)) = update
             && generation == self.generation
             && sub_gen == self.subtitle_generation
-            && version != self.cues_version
         {
-            self.cues = cues;
-            self.cues_version = version;
-            self.cues_epoch = self.cues_epoch.wrapping_add(1);
+            self.subtitle_switching = false;
+            if version != self.cues_version {
+                self.cues = cues;
+                self.cues_version = version;
+                self.cues_epoch = self.cues_epoch.wrapping_add(1);
+            }
         }
     }
     fn drain_notices(&mut self) -> Result<()> {
@@ -788,6 +795,7 @@ impl Playback {
         worker.wake();
         self.generation = self.generation.wrapping_add(1);
         self.subtitle_generation = 0;
+        self.subtitle_switching = false;
         self.pending.clear();
         self.eof = false;
         self.seeking = Some(time);
@@ -797,6 +805,10 @@ impl Playback {
     /// The target of the seek still decoding.
     pub fn seeking(&self) -> Option<f64> {
         self.seeking
+    }
+    /// True while an asynchronous live subtitle switch is waiting on the worker.
+    pub fn subtitle_switching(&self) -> bool {
+        self.subtitle_switching
     }
     /// What the seek in flight showed since the last call: its first picture, or its target.
     pub fn take_jump(&mut self) -> Option<Jump> {
@@ -1020,6 +1032,8 @@ impl Playback {
                 .map_err(|_| disconnected())?;
             worker.wake();
             self.subtitle_generation = sub_gen;
+            self.subtitle_epoch = self.subtitle_epoch.wrapping_add(1);
+            self.subtitle_switching = true;
             self.subtitle_index = index;
             if !self.cues.is_empty() {
                 self.cues.clear();
@@ -1038,7 +1052,7 @@ impl Playback {
     }
     pub fn subtitle_revision(&self) -> (u64, u64, bool, Option<u32>, bool) {
         (
-            self.generation,
+            self.generation.wrapping_add(self.subtitle_epoch),
             // The embedded track decoding under the file beside the video changes nothing shown,
             // while dropping a new sidecar bumps `sidecar_version` so the scene rebuilds.
             if self.sidecar_shown {
