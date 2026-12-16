@@ -1546,6 +1546,46 @@ fn a_held_shot_stays_held_to_its_cut() {
     }
 }
 
+/// A 1080p H.264 picture lives in 1920x1088 storage. The classification measures the pan on the
+/// picture, not on the storage: sampling b by the picture's height stretched it 0.7% (8 px at the
+/// bottom), so the camera never explained a 1080p pan and Camera held every one of them.
+#[test]
+#[ignore = "flow accelerator and a local episode; run under the GPU guard"]
+fn a_clean_pan_in_padded_storage_is_not_held() {
+    let orb = "/media/SSD/Animes/Orb.On.the.Movements.of.the.Earth.S01.1080p.NF.WEB-DL.AAC2.0.\
+               H.264-OLYMPUS/Orb.On.the.Movements.of.the.Earth.S01E01.Heliocentrism.How.About.\
+               That.1080p.NF.WEB-DL.AAC2.0.H.264-OLYMPUS.mkv";
+    // Opening credits over a diagonal pan (49.8 s): the decoder's leases bound the pictures.
+    let path = excerpt("orb01-49.9-1.mkv", orb, "49.9", "1");
+    let ctx = Arc::new(DeviceContext::headless().unwrap());
+    let frames = decode(&path, &ctx);
+    assert_eq!(frames[0].extent(), [1920, 1088]);
+    let mut motion = Motion::new(&ctx, 1920, 1080, 41_708_333).unwrap();
+    motion.prepare(false, Some(frames[0].extent())).unwrap();
+    motion.set_hold_above(1.8); // the shipped limit, whatever RPV_CAMERA_HOLD says
+    let (mut pan, mut over, mut worst) = (0, 0, 0.0f64);
+    for w in frames.windows(2) {
+        let pair = motion.analyze(&w[0], &w[1]).unwrap();
+        let g = pair.stats.global;
+        if pair.stats.verdict() != PairVerdict::Motion || g[0].hypot(g[1]) < 2.0 {
+            continue;
+        }
+        motion
+            .synth(
+                &pair, &w[0], &w[1], &w[0], &w[1], 0.5, [0.0; 2], [0.0; 2], false,
+            )
+            .unwrap();
+        let hold = motion.debug_hold(&pair).unwrap();
+        let own = hold[0] as f64 / 64.0 / hold[1].max(1) as f64;
+        pan += 1;
+        over += usize::from(own >= 1.8);
+        worst = worst.max(own);
+    }
+    println!("{pan} pan pairs, {over} over the limit, worst {worst:.2}");
+    assert!(pan >= 10, "{pan} pan pairs");
+    assert_eq!(over, 0, "worst {worst:.2}");
+}
+
 /// Mean |got - want| in 8-bit levels over the pixels `pick` selects, and how many it selected.
 fn mean_error(
     got: &[f32],

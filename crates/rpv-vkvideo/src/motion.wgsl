@@ -728,9 +728,10 @@ fn moves_alone(frame: u32, qf: vec2<f32>) -> bool {
  }
  return cell_moves_alone(frame, c);
 }
-// Luma of t at source point q, hardware bilinear.
+// Luma of t at source point q, hardware bilinear. Normalised by the storage, not the picture: a
+// 1080p H.264 picture lives in 1920x1088, and the picture's height stretched b by 0.7%.
 fn bilinear(t: texture_2d<f32>, q: vec2<f32>) -> f32 {
- return textureSampleLevel(t, lin_sampler, q / vec2<f32>(f32(pc.w), f32(pc.h)), 0.0).x;
+ return textureSampleLevel(t, lin_sampler, q / vec2<f32>(textureDimensions(t)), 0.0).x;
 }
 fn hold_cell_quant(cell: vec2<u32>) -> vec2<u32> {
  let side = f32(pc.grid * pc.scale);
@@ -857,7 +858,7 @@ fn classify(
   }
   workgroupBarrier();
   if (in_bounds) {
-   let csize = vec2<f32>(f32((pc.w + 1u) / 2u), f32((pc.h + 1u) / 2u));
+   let csize = vec2<f32>(textureDimensions(n2_uv)); // the storage, as in `bilinear`
    var bits = 0u;
    if (pc.scale == 1u) {
     let base_cc = vec2<i32>(id.xy) * 2;
