@@ -1588,7 +1588,9 @@ fn a_clean_pan_in_padded_storage_is_not_held() {
 
 /// Big credits over a pan stay as drawn. CamFlow's stroke lock asked both directions to miss the
 /// camera, and inside a 5-8 px stroke one of them lands on the same stroke, so the credits of a
-/// 1080p opening rode with the pan and tore. The legacy camera path is the yardstick.
+/// 1080p opening rode with the pan and tore. The legacy camera path is the yardstick. Then the
+/// scenery around the lock dragged pieces of the strokes, their shadow and rim along, each back in
+/// place at the next real frame: the credits flickered at 24 Hz.
 #[test]
 #[ignore = "flow accelerator, CamFlow and a local episode; run under the GPU guard"]
 fn big_credits_over_a_pan_stay_whole() {
@@ -1603,12 +1605,12 @@ fn big_credits_over_a_pan_stay_whole() {
     let legacy = credit_errors(&ctx, &frames, false);
     unsafe { std::env::remove_var("RPV_CAMFLOW") };
     let camflow = credit_errors(&ctx, &frames, true);
-    let worst = |v: &[(usize, f64, f64)], k: usize| {
+    let worst = |v: &[(usize, f64, f64, usize)], k: usize| {
         v.iter()
             .map(|p| if k == 0 { p.1 } else { p.2 })
             .fold(0.0f64, f64::max)
     };
-    let mean = |v: &[(usize, f64, f64)], k: usize| {
+    let mean = |v: &[(usize, f64, f64, usize)], k: usize| {
         v.iter()
             .map(|p| if k == 0 { p.1 } else { p.2 })
             .sum::<f64>()
@@ -1635,16 +1637,29 @@ fn big_credits_over_a_pan_stay_whole() {
             "credits tore against the legacy camera (measure {k})"
         );
     }
+    let pieces = |v: &[(usize, f64, f64, usize)]| v.iter().map(|p| p.3).max().unwrap_or(0);
+    println!(
+        "stroke pieces per in-between: legacy worst {}; camflow worst {}",
+        pieces(&legacy),
+        pieces(&camflow)
+    );
+    assert!(
+        pieces(&camflow) <= 10,
+        "the scenery dragged {} pieces of the credits",
+        pieces(&camflow)
+    );
 }
 
-/// Per pan pair with credits: its index, the mean error of the credits at t = 0.5 against a, and the
-/// ghost around them: light the middle adds over both pictures within 3 px of a credit stroke.
+/// Per pan pair with credits: its index, the mean error of the credits at t = 0.5 against a, the
+/// ghost around them (light the middle adds over both pictures within 3 px of a credit stroke) and
+/// the stroke pieces: the most pixels within 8 px of a stroke that one of the in-betweens at t =
+/// 0.25, 0.5 and 0.75 lights more than 50 levels over both pictures.
 /// `RPV_TEST_DUMP=<dir>` keeps the worst pair's a, middle and stroke lock as PGM.
 fn credit_errors(
     ctx: &Arc<DeviceContext>,
     frames: &[GpuFrame],
     camflow: bool,
-) -> Vec<(usize, f64, f64)> {
+) -> Vec<(usize, f64, f64, usize)> {
     let mut motion = Motion::new(ctx, 1920, 1080, 41_708_333).unwrap();
     motion.prepare(false, Some(frames[0].extent())).unwrap();
     motion.set_hold_above(1.8);
@@ -1661,13 +1676,19 @@ fn credit_errors(
             continue;
         }
         assert_eq!(motion.camflow_ran(&pair), camflow, "pair {i}: CamFlow ran");
-        let mid = motion
-            .synth(
-                &pair, &fr[0], &fr[1], &fr[0], &fr[1], 0.5, [0.0; 2], [0.0; 2], false,
-            )
-            .unwrap();
-        wait(ctx, &mid);
-        let (a, b, m) = (&levels(&fr[0])[0], &levels(&fr[1])[0], &levels(&mid)[0]);
+        let mids: Vec<Vec<f32>> = [0.5f32, 0.25, 0.75]
+            .iter()
+            .map(|&alpha| {
+                let mid = motion
+                    .synth(
+                        &pair, &fr[0], &fr[1], &fr[0], &fr[1], alpha, [0.0; 2], [0.0; 2], false,
+                    )
+                    .unwrap();
+                wait(ctx, &mid);
+                levels(&mid)[0].clone()
+            })
+            .collect();
+        let (a, b, m) = (&levels(&fr[0])[0], &levels(&fr[1])[0], &mids[0]);
         let meta = camflow.then(|| motion.debug_cam_meta(&pair).unwrap());
         let lock = |x: usize, y: usize| {
             meta.as_ref()
@@ -1711,8 +1732,29 @@ fn credit_errors(
             }
         }
         let ghost = ghost / rn.max(1) as f64;
+        // Pieces: within 8 px of a credit stroke (a separable dilation), lit over both pictures.
+        let dilate = |src: &[bool], step: usize, len: usize, at: &dyn Fn(usize) -> usize| {
+            (0..w * h)
+                .map(|k| {
+                    let c = at(k);
+                    (c.saturating_sub(8)..=(c + 8).min(len - 1))
+                        .any(|v| src[k - c * step + v * step])
+                })
+                .collect::<Vec<bool>>()
+        };
+        let rows = dilate(&credit, 1, w, &|k| k % w);
+        let near = dilate(&rows, w, h, &|k| k / w);
+        let pieces = mids
+            .iter()
+            .map(|m| {
+                (0..w * h)
+                    .filter(|&k| near[k] && !credit[k] && m[k] - a[k].max(b[k]) > 50.0)
+                    .count()
+            })
+            .max()
+            .unwrap_or(0);
         println!(
-            "camflow {camflow} pair {i}: g ({:.1}, {:.1}), {n} credit px, error {err:.2}, locked {:.0}%, ghost {ghost:.2} over {rn} px",
+            "camflow {camflow} pair {i}: g ({:.1}, {:.1}), {n} credit px, error {err:.2}, locked {:.0}%, ghost {ghost:.2} over {rn} px, pieces {pieces}",
             g[0],
             g[1],
             100.0 * locked as f64 / n as f64
@@ -1733,7 +1775,7 @@ fn credit_errors(
             }
         }
         worst = worst.max(err);
-        out.push((i, err, ghost));
+        out.push((i, err, ghost, pieces));
     }
     out
 }
