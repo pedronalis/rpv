@@ -181,8 +181,45 @@ pub struct MbAvailability {
     pub top_right: bool,
 }
 
+/// The luma, Cb and Cr sample planes of one picture.
+pub type Planes = [Vec<u16>; 3];
+
+/// Sample planes of finished pictures, kept for the next picture so that
+/// it neither allocates nor zeroes them: reconstruction writes every
+/// sample of every macroblock before anything reads it (a picture with a
+/// macroblock outside every slice fails), so old samples never leak.
+#[derive(Default)]
+pub struct PlanePool {
+    free: std::sync::Mutex<Vec<Planes>>,
+}
+
+impl PlanePool {
+    /// At most this many idle plane sets are kept.
+    const KEEP: usize = 4;
+
+    /// An idle plane set, if any.
+    pub fn take(&self) -> Option<Planes> {
+        self.free.lock().unwrap_or_else(|e| e.into_inner()).pop()
+    }
+
+    /// Returns a plane set for reuse; dropped when the pool is full.
+    pub fn put(&self, planes: Planes) {
+        let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
+        if free.len() < Self::KEEP {
+            free.push(planes);
+        }
+    }
+}
+
 impl Picture {
+    #[cfg(test)]
     pub fn new(sps: &Sps) -> Self {
+        Self::with_planes(sps, None)
+    }
+
+    /// A picture whose sample planes reuse `recycled` when their sizes
+    /// match; their old samples are not cleared (see [`PlanePool`]).
+    pub fn with_planes(sps: &Sps, recycled: Option<Planes>) -> Self {
         let (width_mbs, height_mbs) = (sps.width_mbs as usize, sps.height_map_units as usize);
         let stride = width_mbs * 16;
         let chroma444 = sps.chroma == 3;
@@ -207,6 +244,15 @@ impl Picture {
                 cbp8: 0,
             })
             .collect();
+        let sizes = [
+            stride * height_mbs * 16,
+            chroma_stride * height_mbs * chroma_mb_height,
+            chroma_stride * height_mbs * chroma_mb_height,
+        ];
+        let [luma, cb, cr] = match recycled {
+            Some(planes) if planes.iter().zip(sizes).all(|(p, n)| p.len() == n) => planes,
+            _ => sizes.map(|n| vec![0u16; n]),
+        };
         Self {
             width_mbs,
             height_mbs,
@@ -217,9 +263,9 @@ impl Picture {
             chroma_stride,
             depth: sps.depth_luma as u32,
             depth_chroma: sps.depth_chroma as u32,
-            luma: vec![0u16; stride * height_mbs * 16],
-            cb: vec![0u16; chroma_stride * height_mbs * chroma_mb_height],
-            cr: vec![0u16; chroma_stride * height_mbs * chroma_mb_height],
+            luma,
+            cb,
+            cr,
             mb,
             slices: Vec::new(),
             motion: vec![Motion::default(); width_mbs * height_mbs * 16],
@@ -626,12 +672,13 @@ pub fn decode_picture(
     inter: &[Option<&crate::inter::InterCtx<'_>>],
     progress: &mut RowProgress,
     x264_build: Option<u32>,
+    recycled: Option<Planes>,
 ) -> Result<Picture> {
     let bounds = slice_bounds(
         slices,
         sps.width_mbs as usize * sps.height_map_units as usize,
     )?;
-    let mut pic = Picture::new(sps);
+    let mut pic = Picture::with_planes(sps, recycled);
     pic.constrained = pps.constrained_intra;
     pic.x264_old = x264_build.is_some_and(|build| build < 151);
     for (index, slice) in slices.iter().enumerate() {

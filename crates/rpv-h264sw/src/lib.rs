@@ -479,6 +479,8 @@ struct Job {
     x264_build: Option<u32>,
     out: Completion,
     cancel: Arc<AtomicBool>,
+    /// Sample planes of finished pictures, reused by later ones.
+    planes: Arc<picture::PlanePool>,
     #[cfg(test)]
     gate: Option<Arc<Gate>>,
 }
@@ -494,6 +496,7 @@ fn prepare(
     pic: ParserPicture,
     cancel: &Arc<AtomicBool>,
     x264_build: Option<u32>,
+    planes: &Arc<picture::PlanePool>,
 ) -> Result<(Arc<Decoded>, Option<Job>)> {
     check_scope(sps, pps, &pic)?;
     let retained: usize = slots.values().map(|(_, d)| d.storage_bytes()).sum();
@@ -615,6 +618,7 @@ fn prepare(
         x264_build,
         out: Completion(out.clone()),
         cancel: cancel.clone(),
+        planes: planes.clone(),
         #[cfg(test)]
         gate: None,
     };
@@ -642,6 +646,7 @@ impl Job {
             x264_build,
             out,
             cancel,
+            planes,
             ..
         } = self;
         let (sps, pps, out) = (&*sps, &*pps, &*out.0);
@@ -729,6 +734,7 @@ impl Job {
             &ctx_refs,
             &mut progress,
             x264_build,
+            planes.take(),
         )?;
         let rows = frame.height_mbs;
         let qp_bd = 6 * i32::from(sps.depth_luma.saturating_sub(8));
@@ -745,6 +751,7 @@ impl Job {
         for row in out.published.load(Ordering::Relaxed)..rows {
             out.publish(row, band_of(&frame, row));
         }
+        planes.put([frame.luma, frame.cb, frame.cr]);
         Ok(())
     }
 }
@@ -764,6 +771,7 @@ fn decode_one(
         pic.clone(),
         &Arc::new(AtomicBool::new(false)),
         None,
+        &Arc::default(),
     )?;
     if let Some(job) = job {
         job.run()?;
@@ -825,17 +833,14 @@ fn crop(decoded: &Decoded, sps: &Sps, pts: i64) -> VideoFrame {
         (1, cw, ch, chroma_x, chroma_y),
         (2, cw, ch, chroma_x, chroma_y),
     ] {
-        let mut data = vec![0u8; width * height * bytes];
-        for (row, dst) in data.chunks_exact_mut(width * bytes).enumerate() {
+        // Filled by extension: zeroing first would write every byte twice.
+        let mut data = Vec::with_capacity(width * height * bytes);
+        for row in 0..height {
             let src = &decoded.row(p, off_y + row)[off_x..off_x + width];
             if bytes == 1 {
-                for (d, &s) in dst.iter_mut().zip(src) {
-                    *d = s as u8;
-                }
+                data.extend(src.iter().map(|&s| s as u8));
             } else {
-                for (d, &s) in dst.as_chunks_mut::<2>().0.iter_mut().zip(src) {
-                    *d = s.to_le_bytes();
-                }
+                data.extend(src.iter().flat_map(|&s| s.to_le_bytes()));
             }
         }
         planes.push(Plane {
@@ -1044,6 +1049,8 @@ pub struct Decoder {
     /// the order one thread reported them.
     pending_errors: VecDeque<Error>,
     cancel: Arc<AtomicBool>,
+    /// Sample planes of finished pictures, shared with the jobs.
+    planes: Arc<picture::PlanePool>,
     #[cfg(test)]
     decoded_attempts: usize,
     #[cfg(test)]
@@ -1078,6 +1085,7 @@ impl Decoder {
             seeking: false,
             pending_errors: VecDeque::new(),
             cancel: Arc::new(AtomicBool::new(false)),
+            planes: Arc::default(),
             #[cfg(test)]
             decoded_attempts: 0,
             #[cfg(test)]
@@ -1479,7 +1487,15 @@ impl Decoder {
                     let missing = pic.missing;
                     let x264_build = pic.x264_build;
                     let (decoded, job) =
-                        prepare(&self.slots, &sps, &pps, pic, &self.cancel, x264_build)?;
+                        prepare(
+                            &self.slots,
+                            &sps,
+                            &pps,
+                            pic,
+                            &self.cancel,
+                            x264_build,
+                            &self.planes,
+                        )?;
                     if let Some(job) = job {
                         if self.parallel() {
                             self.spawn(job, bytes);
@@ -2057,6 +2073,78 @@ mod tests {
                 let _ = handle.join();
             }
         }
+    }
+
+    /// Recycled sample planes are not cleared: a pool full of sentinel
+    /// samples must never reach an output, and every reused set must come
+    /// back fully overwritten.
+    #[test]
+    fn recycled_planes_never_leak_old_samples() {
+        const SENTINEL: u16 = 0xDEAD;
+        let decode = |info: &rpv_core::StreamInfo,
+                      packets: &[rpv_core::Packet],
+                      threads: usize,
+                      dirty: Option<&picture::Planes>| {
+            let mut dec = Decoder::new(info).unwrap();
+            dec.set_threads(threads).unwrap();
+            if let Some(set) = dirty {
+                for _ in 0..4 {
+                    dec.planes.put(set.clone());
+                }
+            }
+            let mut frames = Vec::new();
+            for packet in packets {
+                dec.send(packet).unwrap();
+                while let Some(frame) = dec.receive().unwrap() {
+                    frames.push((frame.pts, frame.planes.iter().map(|p| p.data.clone()).collect::<Vec<_>>()));
+                }
+            }
+            dec.finish().unwrap();
+            while let Some(frame) = dec.receive().unwrap() {
+                frames.push((frame.pts, frame.planes.iter().map(|p| p.data.clone()).collect::<Vec<_>>()));
+            }
+            (frames, dec)
+        };
+        let mut cases = 0;
+        for name in [
+            "synth-high10-cabac.h264",
+            "high8-inter-cavlc.h264",
+            "hi10-weighted-fade.h264",
+            "yuv420p10le-cabac-lossless.h264",
+            "yuv422p10le-cabac-tools.h264",
+            "yuv444p-cabac-odd.h264",
+            "yuv444p10le-cabac-odd.h264",
+        ] {
+            let (info, packets) = fixture(name);
+            for threads in [1, 4] {
+                let (clean, mut dec) = decode(&info, &packets, threads, None);
+                assert!(!clean.is_empty(), "{name}: no frames");
+                dec.wait_workers();
+                let mut set = dec
+                    .planes
+                    .take()
+                    .unwrap_or_else(|| panic!("{name}: no plane set recycled"));
+                for plane in &mut set {
+                    plane.fill(SENTINEL);
+                }
+                let (dirty, mut dec) = decode(&info, &packets, threads, Some(&set));
+                assert!(dirty == clean, "{name}, {threads} threads: output differs");
+                dec.wait_workers();
+                let mut overwritten = 0;
+                while let Some(set) = dec.planes.take() {
+                    let old: usize = set
+                        .iter()
+                        .map(|p| p.iter().filter(|&&s| s == SENTINEL).count())
+                        .sum();
+                    let total: usize = set.iter().map(Vec::len).sum();
+                    assert!(old == 0 || old == total, "{name}: partly reused set");
+                    overwritten += usize::from(old == 0);
+                }
+                assert!(overwritten > 0, "{name}, {threads} threads: no set reused");
+                cases += 1;
+            }
+        }
+        assert_eq!(cases, 14);
     }
 
     /// A picture that completes after the caller's `receive` and before

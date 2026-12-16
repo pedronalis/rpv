@@ -366,6 +366,27 @@ fn edge_limits(
     Some(((alpha as i16, beta as i16, max as i16), segments))
 }
 
+/// One edge for the AVX2 kernels; None when it changes no sample.
+fn kernel_edge(
+    b_s: &[u8; 4],
+    qp_avg: i32,
+    alpha_off: i8,
+    beta_off: i8,
+    max: i32,
+) -> Option<crate::simd::Edge> {
+    if *b_s == [0; 4] {
+        return None;
+    }
+    let ((alpha, beta, max), tc0) = edge_limits(b_s, qp_avg, alpha_off, beta_off, max)?;
+    Some(crate::simd::Edge {
+        alpha,
+        beta,
+        max,
+        tc0,
+        strong: b_s[0] == 4,
+    })
+}
+
 /// QPC of one macroblock luma QP for a chroma component (clause 8.7.2.2
 /// with 8.5.8); I_PCM macroblocks stored QP 0 already. The 8-bit table
 /// plus the depth offset covers bit depths above 8.
@@ -544,7 +565,7 @@ struct MbEdges<'a> {
 /// bottom. `qps` are the averaged QP of the left edge, the macroblock QP
 /// for internal edges and the averaged QP of the top edge. With the 8x8
 /// transform the internal edges exist at the 8x8 block boundaries only.
-fn filter_luma_edges(plane: &mut [u16], stride: usize, e: &MbEdges, qps: [i32; 3]) {
+fn filter_luma_edges(plane: &mut [u16], stride: usize, e: &MbEdges, qps: [i32; 3], simd: bool) {
     let internal: &[usize] = if !e.internal {
         &[]
     } else if e.transform8 {
@@ -552,6 +573,28 @@ fn filter_luma_edges(plane: &mut [u16], stride: usize, e: &MbEdges, qps: [i32; 3
     } else {
         &[0, 1, 2]
     };
+    if simd {
+        let edge = |bs: &[u8; 4], qp: i32| kernel_edge(bs, qp, e.alpha, e.beta, e.max);
+        let mut vertical = [None; 4];
+        if let Some(bs) = e.left {
+            vertical[0] = edge(bs, qps[0]);
+        }
+        for &i in internal {
+            vertical[i + 1] = edge(&e.vertical[i], qps[1]);
+        }
+        if crate::simd::deblock_luma_vertical(plane, stride, e.x0, e.y0, &vertical) {
+            if let Some(t) = e.top.and_then(|bs| edge(bs, qps[2])) {
+                crate::simd::deblock_luma_horizontal(plane, stride, e.y0, e.x0, &t);
+            }
+            for &i in internal {
+                if let Some(t) = edge(&e.horizontal[i], qps[1]) {
+                    let y = e.y0 + 4 * (i + 1);
+                    crate::simd::deblock_luma_horizontal(plane, stride, y, e.x0, &t);
+                }
+            }
+            return;
+        }
+    }
     if let Some(bs) = e.left {
         filter_edge(
             plane, stride, e.x0, e.y0, true, 4, bs, qps[0], e.alpha, e.beta, e.max, false,
@@ -686,15 +729,17 @@ fn strengths(
 /// changes: the caller runs it once the row below has been constructed,
 /// since intra prediction reads unfiltered samples.
 pub fn deblock_row(pic: &mut Picture, mb_y: usize, chroma_offsets: [i32; 2]) {
-    deblock_row_with::<true>(pic, mb_y, chroma_offsets);
+    deblock_row_with::<true>(pic, mb_y, chroma_offsets, crate::simd::avx2());
 }
 
 /// [`deblock_row`], with `SHORTCUT` skipping macroblocks whose every filtered edge is [`inert`]
-/// (the test compares it with the full path). Returns the number of skipped macroblocks.
+/// (the test compares it with the full path), and `simd` taking the AVX2 filters where they
+/// exist. Returns the number of skipped macroblocks.
 fn deblock_row_with<const SHORTCUT: bool>(
     pic: &mut Picture,
     mb_y: usize,
     chroma_offsets: [i32; 2],
+    simd: bool,
 ) -> usize {
     let mut skipped = 0;
     let stride = pic.stride;
@@ -783,7 +828,7 @@ fn deblock_row_with<const SHORTCUT: bool>(
             beta,
             max,
         };
-        filter_luma_edges(&mut pic.luma, stride, &edges, [avg_l, qp, avg_t]);
+        filter_luma_edges(&mut pic.luma, stride, &edges, [avg_l, qp, avg_t], simd);
         if pic.chroma444 {
             // 4:4:4 chroma edges follow the luma edges, transform size
             // included, with the luma-style filter (equation 8-450) and
@@ -797,7 +842,7 @@ fn deblock_row_with<const SHORTCUT: bool>(
                     (chroma(qp_top, offset) + qp_c + 1) >> 1,
                 ];
                 let plane = if comp == 0 { &mut pic.cb } else { &mut pic.cr };
-                filter_luma_edges(plane, stride, &edges, qps);
+                filter_luma_edges(plane, stride, &edges, qps, simd);
             }
             continue;
         }
@@ -809,6 +854,54 @@ fn deblock_row_with<const SHORTCUT: bool>(
         let (cx, cy) = (mb_x * 8, mb_y * chroma_height);
         let bs_mid_v = bs_v[1];
         let bs_horizontal = bs_h;
+        if simd && chroma_height == 8 {
+            // 4:2:0: Cb and Cr side by side in the kernels, each with its own thresholds.
+            // Plain code on purpose: array `map` and `dyn` closures here were out-of-line calls.
+            let qp_c = [
+                chroma_qp(qp, chroma_offsets[0], bd),
+                chroma_qp(qp, chroma_offsets[1], bd),
+            ];
+            let edge = |on: bool, bs: &[u8; 4], neighbour: Option<i32>| {
+                if !on || *bs == [0; 4] {
+                    return None;
+                }
+                let qp_of = |c: usize| match neighbour {
+                    Some(q) => (chroma_qp(q, chroma_offsets[c], bd) + qp_c[c] + 1) >> 1,
+                    None => qp_c[c],
+                };
+                let cb = kernel_edge(bs, qp_of(0), alpha, beta, max);
+                let cr = kernel_edge(bs, qp_of(1), alpha, beta, max);
+                if cb.is_none() && cr.is_none() {
+                    return None;
+                }
+                let off = crate::simd::Edge::OFF;
+                Some([cb.unwrap_or(off), cr.unwrap_or(off)])
+            };
+            let vertical = [
+                edge(filter_left, &bs_left, Some(qp_left)),
+                edge(internal, &bs_mid_v, None),
+            ];
+            let top = edge(filter_top, &bs_top, Some(qp_top));
+            let middle = edge(internal, &bs_horizontal[1], None);
+            let planes = [&mut pic.cb[..], &mut pic.cr[..]];
+            if crate::simd::deblock_chroma420_vertical(planes, chroma_stride, cx, cy, &vertical) {
+                if let Some(t) = top {
+                    let planes = [&mut pic.cb[..], &mut pic.cr[..]];
+                    crate::simd::deblock_chroma420_horizontal(planes, chroma_stride, cy, cx, &t);
+                }
+                if let Some(t) = middle {
+                    let planes = [&mut pic.cb[..], &mut pic.cr[..]];
+                    crate::simd::deblock_chroma420_horizontal(
+                        planes,
+                        chroma_stride,
+                        cy + 4,
+                        cx,
+                        &t,
+                    );
+                }
+                continue;
+            }
+        }
         for (comp, &offset) in chroma_offsets.iter().enumerate() {
             let plane = if comp == 0 { &mut pic.cb } else { &mut pic.cr };
             if filter_left {
@@ -1244,6 +1337,68 @@ mod shortcut_tests {
         );
     }
 
+    /// Rewrites the samples of `pic`: 0 keeps the smooth samples of [`random_picture`], 1 takes
+    /// only 0 and the largest sample, 2 any sample, 3 runs near 0 or near the largest sample, so
+    /// that the filters clip. With `wide_qp` the macroblock QPs cover the whole range.
+    fn resample(pic: &mut Picture, mode: usize, wide_qp: bool, next: &mut impl FnMut(u64) -> u64) {
+        let (bd, max) = (pic.qp_bd_offset(), pic.sample_max());
+        if wide_qp {
+            for state in &mut pic.mb {
+                state.qp = (bd + next(52) as i32) as u8;
+            }
+        }
+        if mode == 0 {
+            return;
+        }
+        let edge = next(2) as i32 * max;
+        for plane in 0..3 {
+            for v in pic.plane_mut(plane) {
+                *v = match mode {
+                    1 => next(2) as i32 * max,
+                    2 => next(max as u64 + 1) as i32,
+                    _ => (edge + next(7) as i32 - 3).clamp(0, max),
+                } as u16;
+            }
+        }
+    }
+
+    #[test]
+    fn avx2_filters_match_the_scalar_filters() {
+        assert!(crate::simd::avx2(), "the test needs an AVX2 processor");
+        let mut next = rng(0x6a09_e667_f3bc_c909);
+        let mut changed = [[0usize; 4]; 3];
+        for round in 0..6_000 {
+            let chroma = [1, 3, 2][round % 3];
+            let depth = [8, 10][(round / 3) % 2];
+            let mode = (round / 6) % 4;
+            let wide_qp = (round / 24) % 2 == 1;
+            let offsets = [next(25) as i32 - 12, next(25) as i32 - 12];
+            let seed = next(u64::MAX) | 1;
+            let make = || {
+                let mut g = rng(seed);
+                let mut pic = random_picture(&mut g, chroma, depth);
+                uniform_motion(&mut pic, &mut g);
+                resample(&mut pic, mode, wide_qp, &mut g);
+                pic
+            };
+            let (mut scalar, mut vector) = (make(), make());
+            let before = [0, 1, 2].map(|p| scalar.plane(p).to_vec());
+            for mb_y in 0..scalar.height_mbs {
+                deblock_row_with::<true>(&mut scalar, mb_y, offsets, false);
+                deblock_row_with::<true>(&mut vector, mb_y, offsets, true);
+            }
+            for p in 0..3 {
+                assert!(
+                    scalar.plane(p) == vector.plane(p),
+                    "round {round} chroma {chroma} depth {depth} mode {mode} plane {p}"
+                );
+                changed[round % 3][mode] += usize::from(scalar.plane(p) != before[p]);
+            }
+        }
+        // Every format and sample mode had planes the filters changed.
+        assert!(changed.iter().flatten().all(|&n| n > 50), "{changed:?}");
+    }
+
     #[test]
     fn inert_macroblock_shortcut_matches_the_full_filter() {
         let mut next = rng(0x9e37_79b9_7f4a_7c15);
@@ -1257,8 +1412,11 @@ mod shortcut_tests {
             let mut short = random_picture(&mut rng(seed), chroma, depth);
             let before = [0, 1, 2].map(|p| full.plane(p).to_vec());
             for mb_y in 0..full.height_mbs {
-                assert_eq!(deblock_row_with::<false>(&mut full, mb_y, offsets), 0);
-                skipped += deblock_row_with::<true>(&mut short, mb_y, offsets);
+                assert_eq!(
+                    deblock_row_with::<false>(&mut full, mb_y, offsets, false),
+                    0
+                );
+                skipped += deblock_row_with::<true>(&mut short, mb_y, offsets, false);
             }
             total += full.mb.len();
             for p in 0..3 {
