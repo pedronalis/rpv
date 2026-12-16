@@ -363,6 +363,10 @@ pub trait AudioDecoder: Send {
     fn send(&mut self, pkt: &Packet) -> Result<()>;
     fn receive(&mut self) -> Result<Option<AudioFrame>>;
     fn flush(&mut self);
+    /// The speaker mask the stream itself states (WAVE_FORMAT_EXTENSIBLE bits), if any.
+    fn channel_mask(&self) -> Option<u64> {
+        None
+    }
 }
 
 impl From<std::io::Error> for Error {

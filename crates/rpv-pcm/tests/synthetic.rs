@@ -253,3 +253,118 @@ fn audio_frame_scales_integers() {
         "missing PTS continues from the previous sample"
     );
 }
+
+#[test]
+fn g711_expands_to_the_standard_16_bit_values() {
+    // Smallest and largest steps of each law, both signs (ITU-T G.711 tables 1a and 2a).
+    assert_eq!(
+        ints(decode("pcm_alaw", 8_000, 1, &[0xd5, 0x55, 0xaa, 0x2a])),
+        [8, -8, 32256, -32256]
+    );
+    assert_eq!(
+        ints(decode("pcm_mulaw", 8_000, 1, &[0xff, 0x7f, 0x80, 0x00])),
+        [0, 0, 32124, -32124]
+    );
+}
+
+#[test]
+fn sixty_four_bit_integers_scale_to_float() {
+    let half = (1i64 << 62).to_le_bytes();
+    let low = (-1i64 << 63).to_be_bytes();
+    assert_eq!(
+        decode("pcm_s64le", 48_000, 1, &half),
+        NativeSamples::Float(vec![0.5])
+    );
+    assert_eq!(
+        decode("pcm_s64be", 48_000, 1, &low),
+        NativeSamples::Float(vec![-1.0])
+    );
+}
+
+fn dvd_header(bits_code: u8, channels: u8) -> Vec<u8> {
+    vec![0, (bits_code << 6) | (channels - 1), 0x80]
+}
+
+#[test]
+fn dvd_16_bit_reads_its_header() {
+    let mut decoder = Decoder::new(&stream("pcm_dvd", 0, 0)).unwrap();
+    let mut packet = vec![0, 0x11, 0x80];
+    packet.extend_from_slice(&[0x80, 0x00, 0x7f, 0xff]);
+    let frame = decoder.decode_packet(&packet, Some(0)).unwrap();
+    assert_eq!(
+        (frame.sample_rate, frame.channels, frame.bits_per_sample),
+        (96_000, 2, 16)
+    );
+    assert_eq!(frame.samples, NativeSamples::Int(vec![-32768, 32767]));
+}
+
+#[test]
+fn dvd_24_bit_groups_continue_across_packets() {
+    // Stereo group: high words L0 R0 L1 R1, then their low bytes.
+    let block = [
+        0x12, 0x34, 0x80, 0x00, 0x7f, 0xff, 0x00, 0x01, 0x56, 0x00, 0xff, 0x02,
+    ];
+    let expected = vec![0x123456, -0x800000, 0x7fffff, 0x000102];
+    let mut whole = dvd_header(2, 2);
+    whole.extend_from_slice(&block);
+    let mut decoder = Decoder::new(&stream("pcm_dvd", 0, 0)).unwrap();
+    let frame = decoder.decode_packet(&whole, Some(0)).unwrap();
+    assert_eq!(frame.bits_per_sample, 24);
+    assert_eq!(frame.samples, NativeSamples::Int(expected.clone()));
+    let mut decoder = Decoder::new(&stream("pcm_dvd", 0, 0)).unwrap();
+    let mut first = dvd_header(2, 2);
+    first.extend_from_slice(&block[..5]);
+    let mut second = dvd_header(2, 2);
+    second.extend_from_slice(&block[5..]);
+    assert!(
+        decoder
+            .decode_packet(&first, Some(0))
+            .unwrap()
+            .samples
+            .is_empty()
+    );
+    let frame = decoder.decode_packet(&second, Some(1)).unwrap();
+    assert_eq!(frame.samples, NativeSamples::Int(expected));
+}
+
+#[test]
+fn dvd_20_bit_mono_uses_two_sample_groups() {
+    // Two groups of: two high words, then one byte holding both low nibbles.
+    let mut packet = dvd_header(1, 1);
+    packet.extend_from_slice(&[0x12, 0x34, 0xff, 0xff, 0xa5, 0x00, 0x01, 0x80, 0x00, 0x0f]);
+    let frame = Decoder::new(&stream("pcm_dvd", 0, 0))
+        .unwrap()
+        .decode_packet(&packet, Some(0))
+        .unwrap();
+    assert_eq!((frame.channels, frame.bits_per_sample), (1, 20));
+    assert_eq!(
+        frame.samples,
+        NativeSamples::Int(vec![0x1234a, -16 + 5, 0x10, -0x80000 + 0xf])
+    );
+}
+
+#[test]
+fn bluray_20_bit_decodes_as_24_bit_words() {
+    let source = [0x123456, -2];
+    let mut decoder = Decoder::new(&stream("pcm_bluray", 0, 0)).unwrap();
+    let frame = decoder
+        .decode_packet(&bluray_packet(3, 1, 2, &source), Some(0))
+        .unwrap();
+    assert_eq!(frame.bits_per_sample, 24);
+    assert_eq!(frame.samples, NativeSamples::Int(source.to_vec()));
+}
+
+#[test]
+fn bluray_reports_the_header_speaker_mask() {
+    let mut decoder = Decoder::new(&stream("pcm_bluray", 0, 0)).unwrap();
+    assert_eq!(AudioDecoder::channel_mask(&decoder), None);
+    for (layout, channels, mask) in [(9, 6, 0x60f), (10, 7, 0x637), (7, 4, 0x603), (5, 3, 0x103)] {
+        let packet = bluray_packet(layout, 1, 1, &vec![0; (channels + 1) & !1]);
+        decoder.decode_packet(&packet, Some(0)).unwrap();
+        assert_eq!(
+            AudioDecoder::channel_mask(&decoder),
+            Some(mask),
+            "layout {layout}"
+        );
+    }
+}
