@@ -17,6 +17,7 @@ use crate::entropy::{Entropy, Front};
 use crate::mc::{RefPic, chroma_block, luma_block};
 use crate::picture::{Motion, Picture, store_mvd, store_refidx};
 use crate::refs::RefMeta;
+use crate::simd;
 use rpv_core::{Error, Result};
 use rpv_h264::syntax::{Pps, PredWeights, Slice, Sps};
 
@@ -293,6 +294,20 @@ impl Weighting {
         dst: &mut [u16],
         row: usize,
     ) {
+        let vector = match (self, pred) {
+            (Weighting::Explicit(log2, w0, w1, o0, o1), [true, true]) => {
+                let round = ((o0 + o1 + 1) | 1) << log2;
+                simd::bi_weight::<W>(l0, l1, (w0, w1, round, log2), max, dst, row)
+            }
+            (Weighting::Explicit(log2, w0, w1, o0, o1), [first, second]) if first != second => {
+                let (s, w, o) = if first { (l0, w0, o0) } else { (l1, w1, o1) };
+                simd::weight::<W>(s, (w, o, log2), max, dst, row)
+            }
+            _ => false,
+        };
+        if vector {
+            return;
+        }
         match (self, pred) {
             (_, [false, false]) => rows::<W>(l0, l1, dst, row, |_, _, d| *d = [0; W]),
             (Weighting::Default, [true, false]) => rows::<W>(l0, l1, dst, row, |a, _, d| *d = *a),
@@ -1644,6 +1659,91 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// `blend` (AVX2 where the processor has it) against the per-sample oracle: every width
+    /// and height of a partition, 8 and 10 bit, predictions all 0, all maximum and random,
+    /// default averaging, implicit weights and explicit weights with every log2 denominator,
+    /// negative weights and offsets, list 0, list 1 and both.
+    #[test]
+    fn vector_blend_matches_the_sample_oracle() {
+        fn check<const W: usize>(
+            rand: &mut impl FnMut() -> u64,
+            weighting: Weighting,
+            pred: [bool; 2],
+            max: i32,
+            kind: usize,
+        ) -> usize {
+            const ROW: usize = 16;
+            let mut cases = 0;
+            for h in [2, 4, 8, 16] {
+                let n = W * h;
+                let l: [Vec<u16>; 2] = std::array::from_fn(|_| {
+                    (0..n)
+                        .map(|_| match kind {
+                            0 => 0,
+                            1 => max as u16,
+                            _ => (rand() % (max as u64 + 1)) as u16,
+                        })
+                        .collect()
+                });
+                let mut got = [0xaaaau16; 16 * ROW];
+                weighting.blend::<W>(pred, &l[0], &l[1], max, &mut got, ROW);
+                for (k, &v) in got.iter().enumerate() {
+                    let (x, y) = (k % ROW, k / ROW);
+                    let want = if x < W && y < h {
+                        let at = y * W + x;
+                        let (a, b) = (i32::from(l[0][at]), i32::from(l[1][at]));
+                        weighting.sample(pred, a, b, max) as u16
+                    } else {
+                        0xaaaa
+                    };
+                    assert_eq!(v, want, "{weighting:?} {pred:?} {W}x{h} max {max} at {x},{y}");
+                }
+                cases += 1;
+            }
+            cases
+        }
+        eprintln!("avx2 kernels: {}", simd::avx2());
+        let mut seed = 0x853c_49e6_748f_ea9bu64;
+        let mut rand = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut cases = 0;
+        for depth in [8, 10] {
+            let max = (1 << depth) - 1;
+            let o_max = 127 << (depth - 8);
+            let mut all = vec![Weighting::Default];
+            for w in [-64, 0, 21, 32, 64, 128] {
+                all.push(Weighting::Explicit(5, w, 64 - w, 0, 0));
+            }
+            for log2 in 0..=7 {
+                let mut pairs = vec![(1 << log2, 1 << log2), (-128, 127), (127, -128), (0, 0)];
+                for _ in 0..4 {
+                    let mut w = || (rand() % 256) as i32 - 128;
+                    pairs.push((w(), w()));
+                }
+                for (w0, w1) in pairs {
+                    for (o0, o1) in [(0, 0), (-o_max - 1, o_max), (o_max, -o_max - 1), (-3, 5)] {
+                        all.push(Weighting::Explicit(log2, w0, w1, o0, o1));
+                    }
+                }
+            }
+            for w in all {
+                for pred in [[true, false], [false, true], [true, true]] {
+                    for kind in 0..3 {
+                        cases += check::<16>(&mut rand, w, pred, max, kind);
+                        cases += check::<8>(&mut rand, w, pred, max, kind);
+                        cases += check::<4>(&mut rand, w, pred, max, kind);
+                        cases += check::<2>(&mut rand, w, pred, max, kind);
+                    }
+                }
+            }
+        }
+        eprintln!("blend cases: {cases}");
     }
 
     #[test]
