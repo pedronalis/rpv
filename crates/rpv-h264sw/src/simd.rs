@@ -648,6 +648,169 @@ mod residual {
 }
 
 
+
+/// Whether the mixing kernels take a block of `W` wide predictions of `n` samples: whole
+/// vectors of sixteen samples, at least four per row.
+#[cfg(target_arch = "x86_64")]
+fn mixes<const W: usize>(n: usize) -> bool {
+    avx2() && W >= 4 && n.is_multiple_of(16)
+}
+
+/// Equation 8-301 over the `W` wide predictions of both lists:
+/// `Clip((a * w0 + b * w1 + round) >> (log2 + 1))`, `round` folding in both offsets. Weights
+/// lie in `[-128, 128]` and samples have at most 10 bits. False when the AVX2 kernel does not take
+/// this block or processor: the caller runs the portable loop.
+pub fn bi_weight<const W: usize>(
+    l0: &[u16],
+    l1: &[u16],
+    weights: (i32, i32, i32, i32),
+    max: i32,
+    dst: &mut [u16],
+    row: usize,
+) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if l0.len() == l1.len() && mixes::<W>(l0.len()) {
+        // SAFETY: avx2() confirmed that this processor executes AVX2.
+        unsafe { mix::bi_weight::<W>(l0, l1, weights, max, dst, row) };
+        return true;
+    }
+    let _ = (l0, l1, weights, max, dst, row);
+    false
+}
+
+/// Equations 8-299 and 8-300 over one `W` wide prediction `s`:
+/// `Clip(((s * w + 2^(log2 - 1)) >> log2) + o)`, or `Clip(s * w + o)` when `log2` is 0.
+/// False as in [`bi_weight`].
+pub fn weight<const W: usize>(
+    s: &[u16],
+    weight: (i32, i32, i32),
+    max: i32,
+    dst: &mut [u16],
+    row: usize,
+) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if mixes::<W>(s.len()) {
+        // SAFETY: avx2() confirmed that this processor executes AVX2.
+        unsafe { mix::weight::<W>(s, weight, max, dst, row) };
+        return true;
+    }
+    let _ = (s, weight, max, dst, row);
+    false
+}
+
+/// Weighted mixing of the list predictions in sixteen 16-bit lanes: one row of a
+/// 16 wide block, two of an 8 wide one or four of a 4 wide one per vector. Helpers are macros
+/// so that everything inlines into the two kernels.
+#[cfg(target_arch = "x86_64")]
+mod mix {
+    use std::arch::x86_64::*;
+
+    /// Vector `v` of a prediction packed `W` wide.
+    macro_rules! load {
+        ($s:expr, $v:expr) => {{
+            let s = &$s[16 * $v..][..16];
+            // SAFETY: `s` holds the 16 samples (32 bytes) read.
+            unsafe { _mm256_loadu_si256(s.as_ptr().cast()) }
+        }};
+    }
+
+    /// Stores vector `v`, rows `16 / W * v..` of the block, into `dst`.
+    macro_rules! store {
+        ($w:expr, $dst:expr, $row:expr, $v:expr, $x:expr) => {{
+            let (x, row) = ($x, $row);
+            let at = 16 / $w * $v * row;
+            if $w == 16 {
+                let d = &mut $dst[at..][..16];
+                // SAFETY: `d` holds the 16 samples (32 bytes) written.
+                unsafe { _mm256_storeu_si256(d.as_mut_ptr().cast(), x) }
+            } else {
+                let (lo, hi) = (_mm256_castsi256_si128(x), _mm256_extracti128_si256::<1>(x));
+                if $w == 8 {
+                    let d = &mut $dst[at..][..row + 8];
+                    // SAFETY: `d` holds both rows of 8 samples (16 bytes each) written.
+                    unsafe {
+                        _mm_storeu_si128(d.as_mut_ptr().cast(), lo);
+                        _mm_storeu_si128(d[row..].as_mut_ptr().cast(), hi);
+                    }
+                } else {
+                    let d = &mut $dst[at..][..3 * row + 4];
+                    // SAFETY: `d` holds the four rows of 4 samples (8 bytes each) written.
+                    unsafe {
+                        _mm_storel_epi64(d.as_mut_ptr().cast(), lo);
+                        _mm_storel_epi64(d[row..].as_mut_ptr().cast(), _mm_unpackhi_epi64(lo, lo));
+                        _mm_storel_epi64(d[2 * row..].as_mut_ptr().cast(), hi);
+                        _mm_storel_epi64(d[3 * row..].as_mut_ptr().cast(), _mm_unpackhi_epi64(hi, hi));
+                    }
+                }
+            }
+        }};
+    }
+
+    /// The i32 results of the low and high unpack halves as sixteen samples in their original
+    /// order, clipped to `[0, max]`. The signed saturation of the pack keeps the order of
+    /// every value, so clipping after it is exact.
+    macro_rules! clip {
+        ($lo:expr, $hi:expr, $max:expr) => {{
+            let s = _mm256_packs_epi32($lo, $hi);
+            _mm256_min_epi16(_mm256_max_epi16(s, _mm256_setzero_si256()), $max)
+        }};
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) fn bi_weight<const W: usize>(
+        l0: &[u16],
+        l1: &[u16],
+        (w0, w1, round, log2): (i32, i32, i32, i32),
+        max: i32,
+        dst: &mut [u16],
+        row: usize,
+    ) {
+        // Pairs (a, b) of the unpack times (w0, w1): a * w0 + b * w1 in each i32 lane.
+        let w = _mm256_set1_epi32((w1 << 16) | (w0 & 0xffff));
+        let round = _mm256_set1_epi32(round);
+        let shift = _mm_cvtsi32_si128(log2 + 1);
+        let max = _mm256_set1_epi16(max as i16);
+        macro_rules! part {
+            ($p:expr) => {
+                _mm256_sra_epi32(_mm256_add_epi32(_mm256_madd_epi16($p, w), round), shift)
+            };
+        }
+        for v in 0..l0.len() / 16 {
+            let (a, b) = (load!(l0, v), load!(l1, v));
+            let lo = part!(_mm256_unpacklo_epi16(a, b));
+            let hi = part!(_mm256_unpackhi_epi16(a, b));
+            store!(W, dst, row, v, clip!(lo, hi, max));
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) fn weight<const W: usize>(
+        s: &[u16],
+        (w, o, log2): (i32, i32, i32),
+        max: i32,
+        dst: &mut [u16],
+        row: usize,
+    ) {
+        // Pairs (s, 1) of the unpack times (w, 2^(log2 - 1)): the product and its rounding.
+        let rounding = if log2 > 0 { 1 << (log2 - 1) } else { 0 };
+        let w = _mm256_set1_epi32((rounding << 16) | (w & 0xffff));
+        let (one, o) = (_mm256_set1_epi16(1), _mm256_set1_epi32(o));
+        let shift = _mm_cvtsi32_si128(log2);
+        let max = _mm256_set1_epi16(max as i16);
+        macro_rules! part {
+            ($p:expr) => {
+                _mm256_add_epi32(_mm256_sra_epi32(_mm256_madd_epi16($p, w), shift), o)
+            };
+        }
+        for v in 0..s.len() / 16 {
+            let x = load!(s, v);
+            let lo = part!(_mm256_unpacklo_epi16(x, one));
+            let hi = part!(_mm256_unpackhi_epi16(x, one));
+            store!(W, dst, row, v, clip!(lo, hi, max));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
