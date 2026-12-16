@@ -298,10 +298,7 @@ impl Decoded {
         if p == 0 {
             (4, self.stride)
         } else {
-            (
-                self.chroma_mb_height.trailing_zeros(),
-                self.chroma_stride,
-            )
+            (self.chroma_mb_height.trailing_zeros(), self.chroma_stride)
         }
     }
 
@@ -1614,16 +1611,15 @@ impl Decoder {
                     let slot = pic.slot;
                     let missing = pic.missing;
                     let x264_build = pic.x264_build;
-                    let (decoded, job) =
-                        prepare(
-                            &self.slots,
-                            &sps,
-                            &pps,
-                            pic,
-                            &self.cancel,
-                            x264_build,
-                            &self.planes,
-                        )?;
+                    let (decoded, job) = prepare(
+                        &self.slots,
+                        &sps,
+                        &pps,
+                        pic,
+                        &self.cancel,
+                        x264_build,
+                        &self.planes,
+                    )?;
                     if let Some(job) = job {
                         if self.parallel() {
                             self.spawn(job, bytes);
@@ -2242,12 +2238,26 @@ mod tests {
             for packet in packets {
                 dec.send(packet).unwrap();
                 while let Some(frame) = dec.receive().unwrap() {
-                    frames.push((frame.pts, frame.planes.iter().map(|p| p.data.clone()).collect::<Vec<_>>()));
+                    frames.push((
+                        frame.pts,
+                        frame
+                            .planes
+                            .iter()
+                            .map(|p| p.data.clone())
+                            .collect::<Vec<_>>(),
+                    ));
                 }
             }
             dec.finish().unwrap();
             while let Some(frame) = dec.receive().unwrap() {
-                frames.push((frame.pts, frame.planes.iter().map(|p| p.data.clone()).collect::<Vec<_>>()));
+                frames.push((
+                    frame.pts,
+                    frame
+                        .planes
+                        .iter()
+                        .map(|p| p.data.clone())
+                        .collect::<Vec<_>>(),
+                ));
             }
             (frames, dec)
         };
@@ -3215,7 +3225,10 @@ mod tests {
             }
         }
         for mb in 0..mbs {
-            assert!(whole.mb_motion(mb) == banded.mb_motion(mb), "motion of {mb}");
+            assert!(
+                whole.mb_motion(mb) == banded.mb_motion(mb),
+                "motion of {mb}"
+            );
             assert_eq!(whole.mb_slice(mb), banded.mb_slice(mb));
         }
         assert_eq!(whole.mb_slice(mbs), None);
@@ -3385,7 +3398,9 @@ mod tests {
                     sps.insert(s.id, s);
                     pps.insert(p.id, p);
                 }
-                Event::Decode(mut pic) if !pic.missing && pic.slices.iter().all(|s| s.kind % 5 == 2) => {
+                Event::Decode(mut pic)
+                    if !pic.missing && pic.slices.iter().all(|s| s.kind % 5 == 2) =>
+                {
                     pic.references.clear();
                     let s = sps[&pic.header.seq_parameter_set_id].clone();
                     let p = pps[&pic.header.pic_parameter_set_id].clone();
@@ -3399,7 +3414,12 @@ mod tests {
 
     /// Reconstructs one picture through a job, split or not: every sample
     /// row of the three planes, or the error.
-    fn run_job(sps: &Arc<Sps>, pps: &Arc<Pps>, pic: ParserPicture, split: bool) -> Result<Vec<Vec<u16>>> {
+    fn run_job(
+        sps: &Arc<Sps>,
+        pps: &Arc<Pps>,
+        pic: ParserPicture,
+        split: bool,
+    ) -> Result<Vec<Vec<u16>>> {
         let (decoded, job) = prepare(
             &HashMap::new(),
             sps,
@@ -3474,17 +3494,28 @@ mod tests {
     #[test]
     fn a_truncated_key_frame_fails_in_two_threads_like_in_one() {
         let mut cases = 0;
-        for name in ["synth-high10-cabac.h264", "high8-intra8-cavlc.h264", "yuv444p-cabac-odd.h264"] {
+        for name in [
+            "synth-high10-cabac.h264",
+            "high8-intra8-cavlc.h264",
+            "yuv444p-cabac-odd.h264",
+        ] {
             let (info, packets) = fixture(name);
             for (sps, pps, pic) in intra_pictures(&info, &packets).into_iter().take(2) {
                 let first = *pic.offsets.first().unwrap() as usize;
                 let len = pic.bitstream.len();
-                for cut in [first + 8, first + (len - first) / 8, first + (len - first) / 2, len - 4] {
+                for cut in [
+                    first + 8,
+                    first + (len - first) / 8,
+                    first + (len - first) / 2,
+                    len - 4,
+                ] {
                     let mut bad = pic.clone();
                     bad.bitstream.truncate(cut);
                     let one = format!("{:?}", run_job(&sps, &pps, bad.clone(), false).err());
                     let (s, p) = (sps.clone(), pps.clone());
-                    let two = within(60, move || format!("{:?}", run_job(&s, &p, bad, true).err()));
+                    let two = within(60, move || {
+                        format!("{:?}", run_job(&s, &p, bad, true).err())
+                    });
                     assert_eq!(two, one, "{name} cut at {cut}/{len}");
                     cases += 1;
                 }

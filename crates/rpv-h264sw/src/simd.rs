@@ -574,25 +574,13 @@ mod residual {
             let h6 = _mm256_srai_epi32::<1>($x[6]);
             let h7 = _mm256_srai_epi32::<1>($x[7]);
             let e0 = _mm256_add_epi32($x[0], $x[4]);
-            let e1 = _mm256_sub_epi32(
-                _mm256_sub_epi32(_mm256_sub_epi32($x[5], $x[3]), $x[7]),
-                h7,
-            );
+            let e1 = _mm256_sub_epi32(_mm256_sub_epi32(_mm256_sub_epi32($x[5], $x[3]), $x[7]), h7);
             let e2 = _mm256_sub_epi32($x[0], $x[4]);
-            let e3 = _mm256_sub_epi32(
-                _mm256_sub_epi32(_mm256_add_epi32($x[1], $x[7]), $x[3]),
-                h3,
-            );
+            let e3 = _mm256_sub_epi32(_mm256_sub_epi32(_mm256_add_epi32($x[1], $x[7]), $x[3]), h3);
             let e4 = _mm256_sub_epi32(h2, $x[6]);
-            let e5 = _mm256_add_epi32(
-                _mm256_add_epi32(_mm256_sub_epi32($x[7], $x[1]), $x[5]),
-                h5,
-            );
+            let e5 = _mm256_add_epi32(_mm256_add_epi32(_mm256_sub_epi32($x[7], $x[1]), $x[5]), h5);
             let e6 = _mm256_add_epi32($x[2], h6);
-            let e7 = _mm256_add_epi32(
-                _mm256_add_epi32(_mm256_add_epi32($x[3], $x[5]), $x[1]),
-                h1,
-            );
+            let e7 = _mm256_add_epi32(_mm256_add_epi32(_mm256_add_epi32($x[3], $x[5]), $x[1]), h1);
             let f0 = _mm256_add_epi32(e0, e6);
             let f1 = _mm256_add_epi32(e1, _mm256_srai_epi32::<2>(e7));
             let f2 = _mm256_add_epi32(e2, e4);
@@ -646,8 +634,6 @@ mod residual {
         }
     }
 }
-
-
 
 /// Whether the mixing kernels take a block of `W` wide predictions of `n` samples: whole
 /// vectors of sixteen samples, at least four per row.
@@ -739,7 +725,10 @@ mod mix {
                         _mm_storel_epi64(d.as_mut_ptr().cast(), lo);
                         _mm_storel_epi64(d[row..].as_mut_ptr().cast(), _mm_unpackhi_epi64(lo, lo));
                         _mm_storel_epi64(d[2 * row..].as_mut_ptr().cast(), hi);
-                        _mm_storel_epi64(d[3 * row..].as_mut_ptr().cast(), _mm_unpackhi_epi64(hi, hi));
+                        _mm_storel_epi64(
+                            d[3 * row..].as_mut_ptr().cast(),
+                            _mm_unpackhi_epi64(hi, hi),
+                        );
                     }
                 }
             }
@@ -870,8 +859,14 @@ mod tests {
             for (k, (&g, &i)) in given.iter().zip(&inplace).enumerate() {
                 let (x, y) = (k % stride, k / stride);
                 if x < W && y < W {
-                    assert_eq!(g, want[y][x], "{W} depth {depth} case {case} at {x},{y} d {d:?}");
-                    assert_eq!(i, want[y][x], "{W} in place depth {depth} case {case} at {x},{y}");
+                    assert_eq!(
+                        g, want[y][x],
+                        "{W} depth {depth} case {case} at {x},{y} d {d:?}"
+                    );
+                    assert_eq!(
+                        i, want[y][x],
+                        "{W} in place depth {depth} case {case} at {x},{y}"
+                    );
                 } else {
                     assert_eq!(g, 0xaaaa, "{W} wrote outside the block at {x},{y}");
                 }
@@ -897,7 +892,6 @@ mod tests {
         assert_eq!(cases, 12_000);
     }
 }
-
 
 /// One edge of the deblocking filter as the kernels take it: alpha, beta and the largest sample,
 /// tC0 per segment of the edge (negative where the segment is not filtered, 0 where bS is 4) and

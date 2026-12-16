@@ -992,7 +992,9 @@ fn decode_split(
         spawned.ok()?;
         #[cfg(test)]
         SPLIT_PICTURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Some(reconstruct_behind(&mut pic, pps, &scaling, rx, spare_tx, progress))
+        Some(reconstruct_behind(
+            &mut pic, pps, &scaling, rx, spare_tx, progress,
+        ))
     });
     match result {
         Some(result) => {
@@ -1003,7 +1005,15 @@ fn decode_split(
         None => {
             let planes = [pic.luma, pic.cb, pic.cr];
             decode_picture(
-                sps, pps, slices, bitstream, offsets, &[], progress, x264_build, Some(planes),
+                sps,
+                pps,
+                slices,
+                bitstream,
+                offsets,
+                &[],
+                progress,
+                x264_build,
+                Some(planes),
                 false,
             )
         }
@@ -1568,9 +1578,18 @@ fn write_inter_chroma(
         if let Some(residual) = residual {
             // Inter chroma has no residual DPCM: each coded 4x4 block
             // adds to the prediction on its own, the rest stay as predicted.
-            chroma_blocks(format, residual, comp, cbp_chroma, qp_c, scale, bypass, |bx, by, r| {
-                add_res(&mut samples[by * stride + bx..], stride, r, max);
-            })?;
+            chroma_blocks(
+                format,
+                residual,
+                comp,
+                cbp_chroma,
+                qp_c,
+                scale,
+                bypass,
+                |bx, by, r| {
+                    add_res(&mut samples[by * stride + bx..], stride, r, max);
+                },
+            )?;
         }
     }
     Ok(())
@@ -1624,11 +1643,20 @@ fn chroma_residual(
 ) -> Result<[[i32; 8]; 16]> {
     let mut out = [[0i32; 8]; 16];
     let format = (pic.chroma_mb_height, pic.depth_chroma);
-    chroma_blocks(format, residual, comp, cbp_chroma, qp_c, scale, bypass, |bx, by, r| {
-        for (y, row) in r.matrix().iter().enumerate() {
-            out[by + y][bx..bx + 4].copy_from_slice(row);
-        }
-    })?;
+    chroma_blocks(
+        format,
+        residual,
+        comp,
+        cbp_chroma,
+        qp_c,
+        scale,
+        bypass,
+        |bx, by, r| {
+            for (y, row) in r.matrix().iter().enumerate() {
+                out[by + y][bx..bx + 4].copy_from_slice(row);
+            }
+        },
+    )?;
     Ok(out)
 }
 
@@ -1647,13 +1675,14 @@ fn chroma_blocks(
     mut each: impl FnMut(usize, usize, &Res<4>),
 ) -> Result<()> {
     let dc = if bypass {
-        transform::bypass_chroma_dc(
-            &residual.chroma_dc[comp].coeff,
-            height == 16,
-            depth,
-        )?
+        transform::bypass_chroma_dc(&residual.chroma_dc[comp].coeff, height == 16, depth)?
     } else {
-        chroma_dc((height, depth), &residual.chroma_dc[comp].coeff, qp_c, scale)?
+        chroma_dc(
+            (height, depth),
+            &residual.chroma_dc[comp].coeff,
+            qp_c,
+            scale,
+        )?
     };
     for (blk, &dc_blk) in dc.iter().take(height / 2).enumerate() {
         let ac = cbp_chroma == 2 && residual.chroma[comp][blk].total > 0;
@@ -1820,7 +1849,11 @@ impl Residual {
     }
 
     fn plane(&self, plane: usize) -> &LumaResidual {
-        if plane == 0 { &self.y } else { &self.cbcr[plane - 1] }
+        if plane == 0 {
+            &self.y
+        } else {
+            &self.cbcr[plane - 1]
+        }
     }
 }
 
@@ -2187,7 +2220,13 @@ fn recon_intra4x4(
             };
             let stride = pic.stride;
             let at = (mb_y * 16 + by) * stride + mb_x * 16 + bx;
-            put_block(&mut pic.plane_mut(plane)[at..], stride, &pred, r.as_ref(), max);
+            put_block(
+                &mut pic.plane_mut(plane)[at..],
+                stride,
+                &pred,
+                r.as_ref(),
+                max,
+            );
         }
     }
     if pic.chroma444 {
@@ -2331,7 +2370,13 @@ fn recon_intra8x8(
             };
             let stride = pic.stride;
             let at = (mb_y * 16 + by) * stride + mb_x * 16 + bx;
-            put_block(&mut pic.plane_mut(plane)[at..], stride, &pred, r.as_ref(), max);
+            put_block(
+                &mut pic.plane_mut(plane)[at..],
+                stride,
+                &pred,
+                r.as_ref(),
+                max,
+            );
         }
     }
     if pic.chroma444 {
@@ -2469,7 +2514,12 @@ fn recon_intra16x16(
                 if dc[(by / 4) * 4 + bx / 4] == 0 && (!cbp_luma || levels.luma[blk].total == 0) {
                     continue;
                 }
-                add_res(&mut out.as_flattened_mut()[by * 16 + bx..], 16, &block(blk)?, max);
+                add_res(
+                    &mut out.as_flattened_mut()[by * 16 + bx..],
+                    16,
+                    &block(blk)?,
+                    max,
+                );
             }
         }
         pic.write_16x16(plane, mb_x * 16, mb_y * 16, &out);
@@ -2532,9 +2582,18 @@ fn reconstruct_chroma(
         } else if cbp_chroma > 0 {
             // Without the DPCM each coded 4x4 block adds on its own.
             let format = (height, pic.depth_chroma);
-            chroma_blocks(format, residual, comp, cbp_chroma, qp_c, scale, bypass, |bx, by, r| {
-                add_res(&mut block.as_flattened_mut()[by * 8 + bx..], 8, r, max);
-            })?;
+            chroma_blocks(
+                format,
+                residual,
+                comp,
+                cbp_chroma,
+                qp_c,
+                scale,
+                bypass,
+                |bx, by, r| {
+                    add_res(&mut block.as_flattened_mut()[by * 8 + bx..], 8, r, max);
+                },
+            )?;
         }
         let plane = if comp == 0 { &mut pic.cb } else { &mut pic.cr };
         for (y, row) in block.iter().take(height).enumerate() {
@@ -2674,7 +2733,15 @@ mod high_depth_tests {
         let mut residual = Residual::zero();
         let mode =
             parse_intra16x16(&mut pic, &mut front, 0, 0, false, &mut qp, 7, &mut residual).unwrap();
-        recon_intra16x16(&mut pic, &pps, 0, &Scaling::new(&pps, true), mode, &residual).unwrap();
+        recon_intra16x16(
+            &mut pic,
+            &pps,
+            0,
+            &Scaling::new(&pps, true),
+            mode,
+            &residual,
+        )
+        .unwrap();
         for plane in [&pic.luma, &pic.cb, &pic.cr] {
             assert!(plane.iter().all(|&v| v == 512));
         }

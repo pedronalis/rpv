@@ -327,5 +327,8 @@ fn perf_exact_seek() {
         total += ms;
         println!("exact key={key} target={target} received={received} ms={ms:.1}");
     }
-    println!("exact total_ms={total:.1} seeks={} threads={threads}", keys.len());
+    println!(
+        "exact total_ms={total:.1} seeks={} threads={threads}",
+        keys.len()
+    );
 }

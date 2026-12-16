@@ -404,7 +404,9 @@ pub struct InterCtx<'a> {
 pub enum WeightMode {
     Default,
     /// The explicit table, on list 0 of P slices or both lists of B slices.
-    Explicit { bipred: bool },
+    Explicit {
+        bipred: bool,
+    },
     /// Implicit weights on bipredicted samples of B slices.
     Implicit,
 }
@@ -1698,7 +1700,10 @@ mod tests {
                     } else {
                         0xaaaa
                     };
-                    assert_eq!(v, want, "{weighting:?} {pred:?} {W}x{h} max {max} at {x},{y}");
+                    assert_eq!(
+                        v, want,
+                        "{weighting:?} {pred:?} {W}x{h} max {max} at {x},{y}"
+                    );
                 }
                 cases += 1;
             }

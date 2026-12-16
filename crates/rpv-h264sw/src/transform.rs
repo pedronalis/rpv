@@ -971,7 +971,11 @@ mod tests {
                     c[0] = dc;
                     let fast = residual_4x4(&c, qp, &s4, pre, depth);
                     let full = scale_4x4(&c, qp, &s4, pre, depth).map(|d| idct_4x4(&d));
-                    assert_eq!(fast.is_err(), full.is_err(), "4x4 dc={dc} qp={qp} pre={pre}");
+                    assert_eq!(
+                        fast.is_err(),
+                        full.is_err(),
+                        "4x4 dc={dc} qp={qp} pre={pre}"
+                    );
                     if let (Ok(fast), Ok(full)) = (fast, full) {
                         assert!(matches!(fast, Res::Flat(_)));
                         let m = fast.matrix();

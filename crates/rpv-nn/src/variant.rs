@@ -941,12 +941,8 @@ fn wgsl_px(key: Key) -> String {
         "{key:?}: {shared} bytes of workgroup memory"
     );
     // Share a spatial bounds check among the packed words of a pixel.
-    let pixel_load = tile
-        && px == 2
-        && k == 3
-        && cin == cout
-        && matches!(cin, 24 | 32)
-        && epi == Epi::Prelu;
+    let pixel_load =
+        tile && px == 2 && k == 3 && cin == cout && matches!(cin, 24 | 32) && epi == Epi::Prelu;
     let words_per_load = if cin == 24 { 2 } else { 4 };
     let source_type = if pixel_load {
         format!("vec{words_per_load}<u32>")
@@ -1263,7 +1259,8 @@ fn add_y_stages_only_luma_weights() {
         });
         assert!(colour_source.contains("var<workgroup> wt: array<vec4<u32>, 54>;"));
         assert!(
-            colour_source.contains("wt[i] = vec4<u32>(wts[g], wts[g + 1u], wts[g + 2u], wts[g + 3u]);")
+            colour_source
+                .contains("wt[i] = vec4<u32>(wts[g], wts[g + 1u], wts[g + 2u], wts[g + 3u]);")
         );
     }
 }
@@ -1290,7 +1287,10 @@ fn prelu_tiles_load_each_pixel_in_vector_groups() {
         assert!(source.contains(&format!("src: array<vec{words}<u32>>;")));
         assert!(source.contains(&format!("* {loads}u;")));
         assert_eq!(source.matches(" = src[at + ").count(), loads);
-        assert_eq!(source.matches("tile[grid + ").count(), channels as usize / 4);
+        assert_eq!(
+            source.matches("tile[grid + ").count(),
+            channels as usize / 4
+        );
 
         let lrelu = wgsl(Key {
             epi: Epi::Lrelu,

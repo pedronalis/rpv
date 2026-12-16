@@ -574,7 +574,11 @@ pub fn emit_conv(
     // A 24-channel pixel has three vec2 loads and one padded pair. Stage the whole pixel
     // at once so the spatial check and address calculation are shared by all three loads.
     let whole_24 = k_tile == 32 && src_cq == 6;
-    let vecs_per_pix = if pack2 || whole_24 { 1 } else { words_per_col / load_vec };
+    let vecs_per_pix = if pack2 || whole_24 {
+        1
+    } else {
+        words_per_col / load_vec
+    };
     let src_vecs_per_pix = src_cq / load_vec;
     let total_load_vecs = in_h * in_w * vecs_per_pix;
     let needs_q_check = !pack2 && !whole_24 && src_cq < k_chunks * words_per_col;
@@ -1052,7 +1056,11 @@ pub fn emit_conv(
                 b.fn_inst(OP_IADD, t_u32, &[src_idx, offset])
             };
             let src_ptr = b.fn_inst(OP_ACCESS_CHAIN, src_ptr_ty, &[v_src, c_u0, at]);
-            *loaded = b.fn_inst(OP_LOAD, src_elem_ty, &[src_ptr, MEM_ACCESS_NON_PRIVATE_POINTER]);
+            *loaded = b.fn_inst(
+                OP_LOAD,
+                src_elem_ty,
+                &[src_ptr, MEM_ACCESS_NON_PRIVATE_POINTER],
+            );
         }
         b.fn_void(OP_BRANCH, &[ld_merge]);
 
@@ -1067,7 +1075,11 @@ pub fn emit_conv(
             *value = val_phi;
         }
         let val_phi = source[0];
-        let wg_stride_words = if pack2 || whole_24 { words_per_col } else { load_vec };
+        let wg_stride_words = if pack2 || whole_24 {
+            words_per_col
+        } else {
+            load_vec
+        };
         let c_lv = c_u(b, wg_stride_words);
         let wg_a_base = b.fn_inst(OP_IMUL, t_u32, &[idx_cur, c_lv]);
         if whole_24 {

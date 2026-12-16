@@ -455,7 +455,7 @@ pub fn predict_chroma(
                 fn gather(get: impl Fn(usize) -> Option<u16>) -> Option<[u16; 4]> {
                     Some([get(0)?, get(1)?, get(2)?, get(3)?])
                 }
-                let (tops, lefts) = (gather(&top), gather(&left));
+                let (tops, lefts) = (gather(top), gather(left));
                 let (top_all, left_all) = (tops.is_some(), lefts.is_some());
                 let tops = tops.unwrap_or_default();
                 let lefts = lefts.unwrap_or_default();

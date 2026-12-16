@@ -1387,12 +1387,12 @@ mod shortcut_tests {
                 deblock_row_with::<true>(&mut scalar, mb_y, offsets, false);
                 deblock_row_with::<true>(&mut vector, mb_y, offsets, true);
             }
-            for p in 0..3 {
+            for (p, orig) in before.iter().enumerate() {
                 assert!(
                     scalar.plane(p) == vector.plane(p),
                     "round {round} chroma {chroma} depth {depth} mode {mode} plane {p}"
                 );
-                changed[round % 3][mode] += usize::from(scalar.plane(p) != before[p]);
+                changed[round % 3][mode] += usize::from(scalar.plane(p) != orig.as_slice());
             }
         }
         // Every format and sample mode had planes the filters changed.
@@ -1419,9 +1419,9 @@ mod shortcut_tests {
                 skipped += deblock_row_with::<true>(&mut short, mb_y, offsets, false);
             }
             total += full.mb.len();
-            for p in 0..3 {
+            for (p, orig) in before.iter().enumerate() {
                 assert!(full.plane(p) == short.plane(p), "round {round} plane {p}");
-                changed += usize::from(full.plane(p) != before[p]);
+                changed += usize::from(full.plane(p) != orig.as_slice());
             }
         }
         // Both sides of the threshold are exercised: many macroblocks skipped, many planes filtered.

@@ -272,7 +272,10 @@ fn select(patches: Vec<Patch>) -> Selection {
     // An input index breaks ties in the same order as the stable full-patch sort.
     for bin in &mut bins {
         bin.sort_unstable_by(|&a, &b| {
-            patches[a].smooth.total_cmp(&patches[b].smooth).then(a.cmp(&b))
+            patches[a]
+                .smooth
+                .total_cmp(&patches[b].smooth)
+                .then(a.cmp(&b))
         });
         bin.truncate((bin.len() / 2).max(1));
         bin.retain(|&p| patches[p].smooth <= 4.0);

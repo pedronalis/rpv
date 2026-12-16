@@ -65,7 +65,9 @@ fn has_subtitle_items(words: &[u32]) -> bool {
         })
         .is_none_or(|items| {
             items
-                .chunks_exact(8)
+                .as_chunks::<8>()
+                .0
+                .iter()
                 .any(|item| SUBTITLE_KINDS & (1 << (item[7] & 255).min(31)) != 0)
         })
 }

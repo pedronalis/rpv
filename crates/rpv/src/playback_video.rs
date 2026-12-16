@@ -473,9 +473,11 @@ impl Video {
                 self.whole = false;
             }
             let tb = self.info.time_base;
-            d.set_seek_target(target.filter(|_| tb.num > 0 && tb.den > 0).map(|time| {
-                ((time - 1e-3) * tb.den as f64 / tb.num as f64).floor() as i64
-            }));
+            d.set_seek_target(
+                target
+                    .filter(|_| tb.num > 0 && tb.den > 0)
+                    .map(|time| ((time - 1e-3) * tb.den as f64 / tb.num as f64).floor() as i64),
+            );
         }
     }
     /// Decoders that can spend more threads on a seek's way to its target do so until it ends.
