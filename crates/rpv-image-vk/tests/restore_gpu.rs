@@ -1636,3 +1636,109 @@ fn extended_h273_matrices_and_primaries_match_cpu_reference() {
     }
     assert_eq!(ctx.errors.load(Ordering::Relaxed), 0);
 }
+
+#[test]
+#[ignore = "GPU proof; run only through phase7-offscreen-guard.py"]
+fn polar_domain_source_store_covers_sdr_aperture_and_hdr_pq() {
+    let Some(ctx) = guarded_device("polar_domain_source_store_covers_sdr_aperture_and_hdr_pq")
+    else {
+        return;
+    };
+    let check_case = |mut s: Settings, bytes: &[u8], label: &str| {
+        s.filter = Filter::PolarCubic;
+        let (_restored, actual, retained) =
+            run_quantized(ctx.clone(), s.clone(), bytes, 1, false, None);
+        assert_eq!(actual, retained, "{label}: retained mismatch");
+        assert_eq!(
+            actual.len(),
+            (s.canvas[0] * s.canvas[1] * 4) as usize,
+            "{label}: output length"
+        );
+        assert!(
+            actual.as_chunks::<4>().0.iter().all(|px| px[3] == 255),
+            "{label}: expected opaque alpha"
+        );
+        let lo = actual
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|px| px[0])
+            .min()
+            .unwrap();
+        let hi = actual
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|px| px[0])
+            .max()
+            .unwrap();
+        assert!(
+            hi > lo + 10,
+            "{label}: expected non-trivial output range, got [{lo}, {hi}]"
+        );
+    };
+
+    let mut diagonal_bytes = vec![0u8; 64 * 48 + 32 * 24 * 2];
+    for y in 0..48usize {
+        for x in 0..64usize {
+            diagonal_bytes[y * 64 + x] = if x + y > 48 { 200 } else { 40 };
+        }
+    }
+    diagonal_bytes[64 * 48..].fill(128);
+
+    // SDR BT.709 (aperture_enabled shortcut), plain & guided chroma.
+    for guided in [false, true] {
+        let mut s = settings([64, 48], 8, false);
+        s.output = [128, 96];
+        s.canvas = [128, 96];
+        s.chroma_guided = guided;
+        check_case(s, &diagonal_bytes, &format!("sdr-709-guided={guided}"));
+    }
+
+    // SDR Gamma 2.2 & sRGB fallback paths.
+    for transfer in [4u16, 13u16] {
+        let mut s = settings([64, 48], 8, false);
+        s.color.transfer = transfer;
+        s.output = [128, 96];
+        s.canvas = [128, 96];
+        check_case(s, &diagonal_bytes, &format!("sdr-transfer={transfer}"));
+    }
+
+    // Edge-directed 2x luma conversion feeding PolarCubic.
+    let mut edge_bytes = vec![0u8; 32 * 24 + 16 * 12 * 2];
+    for y in 0..24usize {
+        for x in 0..32usize {
+            edge_bytes[y * 32 + x] = if x + y > 24 { 200 } else { 40 };
+        }
+    }
+    edge_bytes[32 * 24..].fill(128);
+    let mut edge_s = settings([32, 24], 8, false);
+    edge_s.edge = true;
+    edge_s.output = [96, 72];
+    edge_s.canvas = [96, 72];
+    check_case(edge_s, &edge_bytes, "edge-polar");
+
+    // HDR PQ & HLG (Domain::Pq shortcut & HLG fallback).
+    let mut pq_bytes = Vec::with_capacity(64 * 48 * 2 + 32 * 24 * 4);
+    for y in 0..48u32 {
+        for x in 0..64u32 {
+            let luma = if x + y > 48 { 680u16 } else { 140u16 };
+            pq_bytes.extend_from_slice(&(luma << 6).to_le_bytes());
+        }
+    }
+    for _ in 0..(32 * 24 * 2) {
+        pq_bytes.extend_from_slice(&(512u16 << 6).to_le_bytes());
+    }
+    for transfer in [16u16, 18u16] {
+        let mut s = settings([64, 48], 10, false);
+        s.color.matrix = 9;
+        s.color.primaries = 9;
+        s.color.transfer = transfer;
+        s.source_peak_nits = 1000.0;
+        s.tone_domain = ToneDomain::Ipt;
+        s.output = [128, 96];
+        s.canvas = [128, 96];
+        check_case(s, &pq_bytes, &format!("hdr-transfer={transfer}"));
+    }
+    assert_eq!(ctx.errors.load(Ordering::SeqCst), 0);
+}

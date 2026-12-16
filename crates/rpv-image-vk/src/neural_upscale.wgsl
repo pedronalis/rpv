@@ -2,7 +2,7 @@
 // has the edge module and the neural module together. The network's picture (Y, Cb, Cr at twice
 // the source extent, activation layout) is converted exactly as edge_convert converts its own;
 // the measured grain goes through the edge stage's route (edge_grain) at the enlarged size.
-fn neural_convert_pixel_wide(src_at:vec2<u32>)->mat3x2<f32> {
+fn neural_convert_pixel_sig(src_at:vec2<u32>)->mat3x2<f32> {
  let size=vec2(params[0u],params[1u]);
  // The visible window of the source sits at (params[2], params[3]); twice that in the network's.
  let place=src_at+2u*vec2(params[2u],params[3u]);
@@ -17,18 +17,21 @@ fn neural_convert_pixel_wide(src_at:vec2<u32>)->mat3x2<f32> {
   }
  }
  parameter_base=128u;
- return wide_color_decode(wide_matrix(samples));
+ return wide_matrix(samples);
+}
+fn neural_convert_pixel_wide(src_at:vec2<u32>)->mat3x2<f32> {
+ return wide_color_decode(neural_convert_pixel_sig(src_at));
 }
 fn neural_convert(at:vec2<u32>) {
- let rgb=neural_convert_pixel_wide(at);
+ let sig=neural_convert_pixel_sig(at);
  var destination_at=at;
  if params[4u]==params[6u]&&params[5u]==params[7u] {
   destination_at+=vec2<u32>(params[45u],params[46u]);
-  textureStore(destination,vec2<i32>(destination_at),linear_store(rgb));
+  textureStore(destination,vec2<i32>(destination_at),linear_store(wide_color_decode(sig)));
  } else if params[16u]!=0u {
-  textureStore(destination,vec2<i32>(destination_at),vec4<f32>(rgb[0u].x,rgb[1u].x,rgb[2u].x,1.0));
+  textureStore(destination,vec2<i32>(destination_at),polar_source_store(sig));
  } else {
-  textureStore(destination,vec2<i32>(destination_at),wide_pack(rgb));
+  textureStore(destination,vec2<i32>(destination_at),wide_pack(wide_color_decode(sig)));
  }
 }
 fn neural_convert_encode(at:vec2<u32>) {

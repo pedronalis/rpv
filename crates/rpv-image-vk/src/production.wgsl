@@ -1156,7 +1156,7 @@ fn domain_forward(rgb:vec3<f32>)->vec3<f32> {
   let x=clamp(v/bitcast<f32>(params[233u]),vec3(0.0),vec3(1.0));
   return vec3(0.75)-log(vec3(1.0)/(x*0.8279062958355761+vec3(0.007577241267860811))-vec3(1.0))/6.5;
  }
- if params[232u]==2u {return sign(v)*vec3(pq_encode_wide(abs(v.x)),pq_encode_wide(abs(v.y)),pq_encode_wide(abs(v.z)));}
+ if params[232u]==2u&&(params[130u]==16u||params[130u]==18u) {return sign(v)*vec3(pq_encode_wide(abs(v.x)),pq_encode_wide(abs(v.y)),pq_encode_wide(abs(v.z)));}
  if params[232u]==3u {return sign(v)*pow(abs(v)/bitcast<f32>(params[233u]),vec3(1.0/2.4));}
  return v;
 }
@@ -1172,6 +1172,18 @@ fn domain_decode(v:vec3<f32>)->vec3<f32> {
 fn domain_inverse(v:vec3<f32>)->vec3<f32> {
  if params[232u]==0u {return v;}
  return ipt_matrix(134u)*domain_decode(v);
+}
+fn polar_source_store(sig:mat3x2<f32>)->vec4<f32> {
+ if params[232u]==3u&&(params[130u]==1u||params[130u]==6u||params[130u]==7u||params[130u]==14u||params[130u]==15u)&&params[132u]==params[233u]&&params[166u]==0u {
+  let s=vec3<f32>(sig[0u].x+sig[0u].y,sig[1u].x+sig[1u].y,sig[2u].x+sig[2u].y);
+  return vec4<f32>(max(s,vec3<f32>(0.0)),1.0);
+ }
+ if params[232u]==2u&&params[130u]==16u {
+  let s=vec3<f32>(sig[0u].x+sig[0u].y,sig[1u].x+sig[1u].y,sig[2u].x+sig[2u].y);
+  return vec4<f32>(clamp(s,vec3<f32>(0.0),vec3<f32>(1.9)),1.0);
+ }
+ let rgb=wide_color_decode(sig);
+ return vec4<f32>(domain_forward(vec3<f32>(rgb[0u].x,rgb[1u].x,rgb[2u].x)),1.0);
 }
 fn aperture_luma(rgb: vec3<f32>) -> f32 {
  let matrix=params[66u];
@@ -1312,7 +1324,7 @@ fn polar_preload_rgb(gid:vec2<u32>,local:u32) {
   let enabled=aperture_enabled();
   for(var i=local;i<POLAR_TILE_SIDE*POLAR_TILE_SIDE;i+=POLAR_WG*POLAR_WG) {
    let at=vec2<i32>(clamp(origin.x+i32(i%POLAR_TILE_SIDE),0,i32(params[4u])-1),clamp(origin.y+i32(i/POLAR_TILE_SIDE),0,i32(params[5u])-1));
-   let rgb=domain_forward(textureLoad(rgb_input,at,0).rgb);
+   let rgb=textureLoad(rgb_input,at,0).rgb;
    polar_tile[i]=vec4(rgb,select(0.0,aperture_luma(rgb),enabled));
   }
  }
@@ -1648,9 +1660,10 @@ fn main(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(local_invocation_i
      samples[plane]=wide_add(samples[plane],wide(measured_grain(plane,pos,original)));
     }
    }
-   parameter_base=128u;let rgb=wide_color_decode(wide_matrix(samples));
+   parameter_base=128u;let sig=wide_matrix(samples);
+   if params[16u]!=0u {textureStore(destination,vec2<i32>(destination_at),polar_source_store(sig));return;}
+   let rgb=wide_color_decode(sig);
    if !horizontal&&!vertical {textureStore(destination,vec2<i32>(destination_at),linear_store(rgb));return;}
-   if params[16u]!=0u {textureStore(destination,vec2<i32>(destination_at),vec4<f32>(rgb[0u].x,rgb[1u].x,rgb[2u].x,1.0));return;}
    textureStore(destination,vec2<i32>(destination_at),wide_pack(rgb));return;
   }
   case 1u:{
