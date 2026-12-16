@@ -462,6 +462,22 @@ impl Video {
     pub(super) fn set_seek_discard_before(&mut self, cutoff: Option<f64>) {
         self.seek_discard_before = cutoff;
     }
+    /// The time (seconds) an exact seek lands on: a software decoder may then skip outputting
+    /// the frames before it that a later frame at or before it replaces. 1 ms of margin keeps
+    /// the frame the seek shows on the safe side of the rounding.
+    pub(super) fn set_seek_target(&mut self, target: Option<f64>) {
+        if let Decoder::Cpu(d) = &mut self.inner {
+            if target.is_some() {
+                // Skipped frames leave `produced` short: a replay may no longer pick up by
+                // count, only by timestamp or at the next keyframe.
+                self.whole = false;
+            }
+            let tb = self.info.time_base;
+            d.set_seek_target(target.filter(|_| tb.num > 0 && tb.den > 0).map(|time| {
+                ((time - 1e-3) * tb.den as f64 / tb.num as f64).floor() as i64
+            }));
+        }
+    }
     /// Decoders that can spend more threads on a seek's way to its target do so until it ends.
     pub(super) fn set_seeking(&mut self, seeking: bool) {
         self.seeking = seeking;
@@ -586,6 +602,7 @@ impl Video {
         self.last_pts = None;
         self.discard_through = None;
         self.seek_discard_before = None;
+        self.set_seek_target(None);
         match &mut self.inner {
             Decoder::Cpu(d) => d.flush(),
             Decoder::Gpu(d) => d.flush(),
