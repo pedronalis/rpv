@@ -214,7 +214,8 @@ pub struct PairFlow {
     cam_flow: Option<Plane>,
     /// Full-internal-res metadata `rgba8unorm` (`occ_m, rigidity_r, fb_trust, fixed_stroke`).
     cam_meta: Option<Plane>,
-    /// Half of `cam_meta` per side, `r8unorm`: the band around its fixed strokes that holds a.
+    /// Half of `cam_meta` per side, `rgba8unorm`: around its fixed strokes, how still the picture
+    /// stands (held at a), the gate where the synthesis reads it and the band itself.
     cam_zone: Option<Plane>,
     /// True once `CamFlow` produced valid flow/meta for the current pair.
     has_camflow: std::sync::atomic::AtomicBool,
@@ -2191,8 +2192,8 @@ impl Motion {
                             width: mw.div_ceil(2),
                             height: mh.div_ceil(2),
                         },
-                        vk::Format::R8_UNORM,
-                        vk::Format::R8_UNORM,
+                        vk::Format::R8G8B8A8_UNORM,
+                        vk::Format::R8G8B8A8_UNORM,
                         vk::OpticalFlowUsageFlagsNV::empty(),
                         vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::SAMPLED,
                     )?;
@@ -3420,10 +3421,16 @@ impl Motion {
             } else {
                 (None, None, None)
             };
-            // `camflow_zone`: the band around the fixed strokes, once per pair from the meta.
+            // `camflow_zone`: the band around the fixed strokes, once per pair from the meta and how
+            // a and b agree, on the classify's bindings.
             self.bind(
                 self.zone_sets[cslot],
-                &[(25, meta_img.shader), (26, zone_img.native)],
+                &[
+                    (11, a.luma),
+                    (13, b.luma),
+                    (25, meta_img.shader),
+                    (26, zone_img.native),
+                ],
                 &[],
             );
             let mut p_zone = self.params(&a);
