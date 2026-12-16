@@ -2,16 +2,17 @@
 <component type="desktop-application">
   <id>io.github.pedronalis.rpv</id>
   <name>rpv</name>
-  <summary>Local anime video player in Rust and Vulkan</summary>
+  <summary>Local video player for movies, series and anime</summary>
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>GPL-3.0-or-later</project_license>
   <description>
     <p>
-      rpv is a local desktop video player built in Rust and Vulkan without FFmpeg.
-      It decodes video via Vulkan Video or native Rust software decoders, removes
-      compression blocks, banding, and ringing from anime with in-house neural
-      models while preserving native grain, and provides camera-aware frame
-      interpolation alongside native ASS/SSA, SRT, WebVTT, PGS, and VobSub subtitles.
+      rpv is a local desktop video player for movies, series and anime, built in
+      Rust and Vulkan without FFmpeg. It decodes video via Vulkan Video or native
+      Rust software decoders, cleans compression blocks, banding, and ringing from
+      any video on the GPU while preserving native grain, redraws anime at 2x with
+      in-house neural models, and provides camera-aware frame interpolation
+      alongside native ASS/SSA, SRT, WebVTT, PGS, and VobSub subtitles.
     </p>
   </description>
   <launchable type="desktop-id">rpv.desktop</launchable>

@@ -166,6 +166,9 @@ def update_winget_installer(text: str, version: str, date_str: str, inno_sha: st
     return text
 
 
+SITE_PAGES = ["site/index.html", "site/pt-BR/index.html", "site/ja/index.html", "site/zh-CN/index.html"]
+
+
 def update_site_index(text: str, version: str, date_str: str) -> str:
     text = sub_required(
         r'("softwareVersion":\s*)"[^"]+"',
@@ -186,13 +189,13 @@ def update_site_index(text: str, version: str, date_str: str) -> str:
         "site/index.html downloadUrl",
     )
     text = sub_required(
-        r"(Technical specifications \(v)[0-9.]+(\))",
+        r'(id="specs-heading">[^<(]*\(v)[0-9.]+(\))',
         rf"\g<1>{version}\g<2>",
         text,
         "site/index.html specs heading",
     )
     text = sub_required(
-        r"(<dd>v)[0-9.]+( \()[0-9]{4}-[0-9]{2}-[0-9]{2}(\) with SHA256SUMS\.txt)",
+        r"(<dd>v)[0-9.]+( \()[0-9]{4}-[0-9]{2}-[0-9]{2}(\))",
         rf"\g<1>{version}\g<2>{date_str}\g<3>",
         text,
         "site/index.html release spec",
@@ -201,12 +204,15 @@ def update_site_index(text: str, version: str, date_str: str) -> str:
 
 
 def update_sitemap(text: str, date_str: str) -> str:
-    return sub_required(
-        r"(<lastmod>)[0-9]{4}-[0-9]{2}-[0-9]{2}(</lastmod>)",
+    # The home page in every language carries the release facts.
+    text, n = re.subn(
+        r"(<loc>https://pedronalis\.github\.io/rpv/(?:pt-BR/|ja/|zh-CN/)?</loc>\s*<lastmod>)[0-9]{4}-[0-9]{2}-[0-9]{2}(</lastmod>)",
         rf"\g<1>{date_str}\g<2>",
         text,
-        "site/sitemap.xml lastmod",
     )
+    if n != len(SITE_PAGES):
+        raise ValueError(f"site/sitemap.xml lastmod: expected {len(SITE_PAGES)} home pages, found {n}")
+    return text
 
 
 def atomic_write(path: Path, content: str) -> None:
@@ -303,7 +309,7 @@ def main() -> int:
             root / "packaging/windows/winget/pedronalis.rpv/pedronalis.rpv.installer.yaml",
             lambda t: update_winget_installer(t, version, args.date, inno_sha),
         ),
-        (root / "site/index.html", lambda t: update_site_index(t, version, args.date)),
+        *((root / page, lambda t: update_site_index(t, version, args.date)) for page in SITE_PAGES),
         (root / "site/sitemap.xml", lambda t: update_sitemap(t, args.date)),
     ]
 
