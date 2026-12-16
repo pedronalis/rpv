@@ -856,20 +856,30 @@ fn open_in_background(
     prefs: rpv::tracks::Preferences,
     cadence_dedup: bool,
     resume: bool,
+    hwdec: bool,
+    video_ctx: Option<std::sync::Arc<rpv_vkvideo::DeviceContext>>,
 ) -> Result<OpenedMedia, String> {
     let path = path.canonicalize().map_err(|e| e.to_string())?;
     let e = |e: rpv_core::Error| e.to_string();
-    let mut p = rpv::playback::Playback::open_with(&path, &prefs).map_err(e)?;
     let cache = cadence_dedup.then(rpv::grain_scan::cache_dir).flatten();
     let cadence = cache
         .clone()
         .and_then(|cache| rpv::cadence::open(&path, cache));
+    let mut removal = cadence.is_some();
+    let defer_video = !removal && hwdec && video_ctx.is_none();
+    let device_ctx = (!removal && hwdec).then_some(video_ctx).flatten();
+    let mut p = rpv::playback::Playback::open_with_options(
+        &path,
+        &prefs,
+        defer_video,
+        device_ctx.as_ref(),
+    )
+    .map_err(e)?;
     let frame_step_ns = cadence
         .as_ref()
         .map(|c| (c.step * 1e9) as u64)
         .or_else(|| p.demux.default_frame_step_ns())
         .or_else(|| rpv::cadence::nominal_step(&path).map(|step| (step * 1e9) as u64));
-    let mut removal = cadence.is_some();
     if let Some(cadence) = cadence {
         p.set_cadence(cadence).map_err(e)?;
         p.audio.pause(true);
@@ -878,7 +888,13 @@ fn open_in_background(
             match cache {
                 Some(cache) if rpv::cadence::refuse(&path, &cache) => {
                     drop(p);
-                    p = rpv::playback::Playback::open_with(&path, &prefs).map_err(e)?;
+                    p = rpv::playback::Playback::open_with_options(
+                        &path,
+                        &prefs,
+                        hwdec && device_ctx.is_none(),
+                        hwdec.then_some(device_ctx).flatten().as_ref(),
+                    )
+                    .map_err(e)?;
                     removal = false;
                 }
                 _ => return Err(e(error)),
@@ -2216,12 +2232,24 @@ impl App {
         let prefs = self.settings.preferences();
         let cadence_dedup = self.settings.cadence_dedup;
         let resume = self.settings.resume;
+        let hwdec = self.settings.hwdec;
+        let video_ctx = hwdec
+            .then(|| self.gpu.as_ref().and_then(|g| g.video_context().cloned()))
+            .flatten();
         let worker_path = path.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         let spawned = std::thread::Builder::new()
             .name("rpv-open".into())
             .spawn(move || {
-                let res = open_in_background(worker_path, start, prefs, cadence_dedup, resume);
+                let res = open_in_background(
+                    worker_path,
+                    start,
+                    prefs,
+                    cadence_dedup,
+                    resume,
+                    hwdec,
+                    video_ctx,
+                );
                 let _ = tx.send(res);
             });
         if let Err(e) = spawned {
@@ -2318,6 +2346,7 @@ impl App {
         self.prefetched_file_meta = Some((file_size, container));
         if !removal
             && self.settings.hwdec
+            && !playback.has_device()
             && let Some(ctx) = self.gpu.as_ref().and_then(|g| g.video_context())
         {
             playback.use_device(ctx).map_err(e)?;
@@ -4515,16 +4544,22 @@ impl App {
             if let Some(window) = &self.window {
                 window.set_cursor_visible(true);
             }
-            let black = self.black.get_or_insert_with(black_frame);
-            gpu.lock_shift = None;
-            gpu.draw_video(
-                black,
-                self.overlay
-                    .as_deref()
-                    .filter(|o| o.size == (screen.width, screen.height))
-                    .map(|o| o.words.as_slice()),
-                false,
-            )
+            let overlay_words = self
+                .overlay
+                .as_deref()
+                .filter(|o| o.size == (screen.width, screen.height))
+                .map(|o| o.words.as_slice());
+            if !gpu.output_hdr()
+                && self.opts.dump_frame.is_none()
+                && self.proof_dump.is_none()
+            {
+                gpu.lock_shift = None;
+                gpu.draw_black_with_overlay(overlay_words)
+            } else {
+                let black = self.black.get_or_insert_with(black_frame);
+                gpu.lock_shift = None;
+                gpu.draw_video(black, overlay_words, false)
+            }
         } else if self.playback.is_some() || self.pending_open.is_some() {
             // File opening or first frame/resume decoding asynchronously: keep the window alive
             // on a clean black canvas (never test-pattern color bars).
@@ -4542,9 +4577,17 @@ impl App {
             if let Some(window) = &self.window {
                 window.set_cursor_visible(true);
             }
-            let black = self.black.get_or_insert_with(black_frame);
-            gpu.lock_shift = None;
-            gpu.draw_video(black, None, false)
+            if !gpu.output_hdr()
+                && self.opts.dump_frame.is_none()
+                && self.proof_dump.is_none()
+            {
+                gpu.lock_shift = None;
+                gpu.draw_black_with_overlay(None)
+            } else {
+                let black = self.black.get_or_insert_with(black_frame);
+                gpu.lock_shift = None;
+                gpu.draw_video(black, None, false)
+            }
         } else {
             if let Some(min) = exact {
                 // A 23,976 frames/s source on the monotonic clock: only the driver's target times.
@@ -5344,7 +5387,9 @@ impl ApplicationHandler for App {
                         self.playback = None;
                         self.opts.file = None;
                     }
-                } else if let Some(path) = self.opts.file.clone() {
+                } else if self.pending_open.is_none()
+                    && let Some(path) = self.opts.file.clone()
+                {
                     // Interactive startup: the window is already mapped and responsive while the
                     // file opens and seeks off the UI thread.
                     let start = match self
@@ -6307,6 +6352,26 @@ fn main() -> ExitCode {
     {
         eprintln!("rpv: gravando o log de tempo: {e}");
         return ExitCode::from(2);
+    }
+    if !app.opts.automated()
+        && app.playback.is_none()
+        && let Some(path) = app.opts.file.clone()
+    {
+        let start = match app
+            .home
+            .as_ref()
+            .and_then(|h| h.positions.first().cloned())
+        {
+            Some(position) => Start::At {
+                position,
+                paused: true,
+                subtitles: false,
+                sidecar: None,
+            },
+            None => Start::Saved,
+        };
+        let exit_on_error = app.home.is_none();
+        app.spawn_open(path, start, None, exit_on_error);
     }
     let result = EventLoop::new()
         .map_err(|e| e.to_string())

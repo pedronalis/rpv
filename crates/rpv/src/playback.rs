@@ -367,12 +367,38 @@ impl Decoder {
     }
     /// Opens `path` with the tracks `prefs` prefers (the player passes `rpv.conf`'s).
     pub fn open_with(path: &Path, prefs: &crate::tracks::Preferences) -> Result<Self> {
-        Self::from_source(path, crate::playback_source::open(path)?, prefs)
+        Self::open_with_options(path, prefs, false, None)
     }
+    /// Opens `path` with optional deferred software video initialization (for `use_device`) or an
+    /// already-initialized Vulkan Video device context.
+    pub fn open_with_options(
+        path: &Path,
+        prefs: &crate::tracks::Preferences,
+        defer_video: bool,
+        video_device: Option<&Arc<DeviceContext>>,
+    ) -> Result<Self> {
+        Self::from_source_with(
+            path,
+            crate::playback_source::open(path)?,
+            prefs,
+            defer_video,
+            video_device,
+        )
+    }
+    #[cfg(test)]
     pub(super) fn from_source(
         path: &Path,
         source: crate::playback_source::Source,
         prefs: &crate::tracks::Preferences,
+    ) -> Result<Self> {
+        Self::from_source_with(path, source, prefs, false, None)
+    }
+    fn from_source_with(
+        path: &Path,
+        source: crate::playback_source::Source,
+        prefs: &crate::tracks::Preferences,
+        defer_video: bool,
+        video_device: Option<&Arc<DeviceContext>>,
     ) -> Result<Self> {
         eprintln!("rpv: demux={}", source.backend);
         let subtitle_source = source.matroska.then(|| path.to_owned());
@@ -385,7 +411,11 @@ impl Decoder {
             .cloned();
         let video = info
             .as_ref()
-            .map(|info| Video::new(info, None))
+            .map(|info| match (video_device, defer_video) {
+                (Some(ctx), _) => Video::new(info, Some(ctx)),
+                (None, true) => Video::new_deferred(info),
+                (None, false) => Video::new(info, None),
+            })
             .transpose()?;
         let still = info.is_none().then(|| Still::of(demux.as_ref()));
         let audio_index = crate::tracks::choose(demux.streams(), StreamKind::Audio, &prefs.audio);
@@ -449,7 +479,7 @@ impl Decoder {
                 .as_ref()
                 .map_or(Rational { num: 1, den: 1000 }, |info| info.time_base),
             video_segment: None,
-            device: None,
+            device: video_device.cloned(),
             demux,
             video,
             still_due: still.is_some(),
@@ -471,6 +501,9 @@ impl Decoder {
     /// Starts `cadence-dedup` on the software decoder, before the first picture.
     pub fn set_cadence(&mut self, state: Arc<std::sync::atomic::AtomicU8>, step: f64) {
         self.cadence = Some(crate::cadence::Dedup::new(state, step, self.time_base));
+    }
+    pub fn has_device(&self) -> bool {
+        self.device.is_some()
     }
     /// Bind before decoding starts; the renderer and decoder must share this device.
     pub fn use_device(&mut self, ctx: &Arc<DeviceContext>) -> Result<()> {
@@ -2208,6 +2241,54 @@ mod audio_ahead_tests {
             "healthy video needs no audio extension"
         );
         assert!(!media.eof);
+    }
+
+    #[test]
+    fn deferred_video_decodes_identical_first_frame_and_reports_no_device() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-data/h264.mp4");
+        let prefs = Default::default();
+        let mut eager = Decoder::open_with_options(&path, &prefs, false, None).unwrap();
+        let mut lazy = Decoder::open_with_options(&path, &prefs, true, None).unwrap();
+        assert!(!lazy.has_device());
+        assert!(lazy.video.as_ref().is_some_and(Video::is_deferred));
+        eager.audio.pause(true);
+        lazy.audio.pause(true);
+        eager.advance(0.0).unwrap();
+        lazy.advance(0.0).unwrap();
+        assert!(lazy.video.as_ref().is_some_and(|v| !v.is_deferred()));
+        let Frame::Cpu(f1) = eager.current.take().unwrap() else {
+            panic!("expected cpu frame");
+        };
+        let Frame::Cpu(f2) = lazy.current.take().unwrap() else {
+            panic!("expected cpu frame");
+        };
+        assert_eq!(f1.width, f2.width);
+        assert_eq!(f1.height, f2.height);
+        assert_eq!(f1.planes.len(), f2.planes.len());
+        for (a, b) in f1.planes.iter().zip(f2.planes.iter()) {
+            assert_eq!(a.stride, b.stride);
+            assert_eq!(a.data, b.data);
+        }
+    }
+
+    #[test]
+    fn deferred_video_rejects_unsupported_codec_at_open() {
+        let info = StreamInfo {
+            index: 0,
+            kind: StreamKind::Video,
+            codec: Codec::Other("not-a-real-codec".into()),
+            time_base: Rational { num: 1, den: 1000 },
+            language: None,
+            title: None,
+            default: true,
+            forced: false,
+            extradata: Vec::new(),
+            width: 64,
+            height: 64,
+            sample_rate: 0,
+            channels: 0,
+        };
+        assert!(Video::new_deferred(&info).is_err());
     }
 
     #[test]

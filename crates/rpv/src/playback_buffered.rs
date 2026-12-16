@@ -263,6 +263,28 @@ impl Playback {
     pub fn open_with(path: &Path, prefs: &crate::tracks::Preferences) -> Result<Self> {
         Ok(Self::from_decoder(Decoder::open_with(path, prefs)?))
     }
+    pub fn open_with_options(
+        path: &Path,
+        prefs: &crate::tracks::Preferences,
+        defer_video: bool,
+        video_device: Option<&Arc<DeviceContext>>,
+    ) -> Result<Self> {
+        let mut this = Self::from_decoder(Decoder::open_with_options(
+            path,
+            prefs,
+            defer_video,
+            video_device,
+        )?);
+        if this
+            .direct
+            .as_ref()
+            .and_then(|m| m.video.as_ref())
+            .is_some_and(|v| v.backend() == "vulkan")
+        {
+            this.demux.keyframes = None;
+        }
+        Ok(this)
+    }
     pub(super) fn from_decoder(mut media: Decoder) -> Self {
         Self {
             grain_scan: None,
@@ -397,6 +419,9 @@ impl Playback {
     /// Arrives with the grain model too; unknown until then.
     pub fn content(&self) -> crate::neural::Content {
         self.content
+    }
+    pub fn has_device(&self) -> bool {
+        self.direct.as_ref().is_some_and(Decoder::has_device)
     }
     pub fn use_device(&mut self, ctx: &Arc<DeviceContext>) -> Result<()> {
         if self.current.is_some() {

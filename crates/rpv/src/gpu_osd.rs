@@ -54,7 +54,7 @@ pub struct Uploads {
 /// and pictures.
 pub(super) const SUBTITLE_KINDS: u32 = 0b0011;
 pub(super) const INTERFACE_KINDS: u32 = 0b11100;
-const ALL_KINDS: u32 = SUBTITLE_KINDS | INTERFACE_KINDS;
+pub(super) const ALL_KINDS: u32 = SUBTITLE_KINDS | INTERFACE_KINDS;
 
 // The shader uses words[1] as the item count and the low byte of each item's final word as its kind.
 fn has_subtitle_items(words: &[u32]) -> bool {
@@ -178,6 +178,8 @@ impl OsdGpu {
         buffers: [Buffer; FRAMES_IN_FLIGHT],
         format: vk::Format,
         quality_enabled: bool,
+        sc_format: vk::Format,
+        interface_after_encode: bool,
     ) -> Res<Self> {
         let mut owned = Self {
             device: device.clone(),
@@ -261,6 +263,12 @@ impl OsdGpu {
                     pipeline(device, cache, layout, quality_enabled, other)?,
                 )];
             }
+            if quality_enabled && interface_after_encode {
+                owned.interface = Some((
+                    sc_format,
+                    pipeline(device, cache, layout, false, sc_format)?,
+                ));
+            }
             Ok(owned)
         }
     }
@@ -305,8 +313,18 @@ impl Gpu {
         };
         let format = self.overlay_format();
         let linear = self.quality_enabled;
+        let sc_format = self.sc.format;
+        let interface_after_encode = self.interface_after_encode();
         self.with_pipeline_cache(|cache| {
-            OsdGpu::new(&self.device, cache, [buf0, buf1], format, linear)
+            OsdGpu::new(
+                &self.device,
+                cache,
+                [buf0, buf1],
+                format,
+                linear,
+                sc_format,
+                interface_after_encode,
+            )
         })
     }
     /// Points the OSD at the overlay format, reusing a kept pipeline. The previous one
@@ -526,6 +544,73 @@ impl Gpu {
             f32::from_bits(u32::from(self.quality_options.target.primaries)),
             f32::from_bits(kinds),
         ]
+    }
+    pub(super) fn draw_black_osd(&self, cb: vk::CommandBuffer) {
+        let Some(osd) = self.osd.as_ref() else {
+            return;
+        };
+        let pipeline = if let Some((_, p)) = osd.interface.filter(|(f, _)| *f == self.sc.format) {
+            p
+        } else if !osd.linear && osd.format == self.sc.format {
+            osd.pipeline
+        } else {
+            return;
+        };
+        self.draw_osd_raw(cb, pipeline, ALL_KINDS, 0);
+    }
+    pub(super) fn draw_osd_raw(
+        &self,
+        cb: vk::CommandBuffer,
+        pipeline: vk::Pipeline,
+        kinds: u32,
+        primaries: u32,
+    ) {
+        let Some(osd) = self.osd.as_ref() else {
+            return;
+        };
+        let e = self.sc.extent;
+        unsafe {
+            self.device.cmd_set_viewport(
+                cb,
+                0,
+                &[vk::Viewport {
+                    x: 0.0,
+                    y: 0.0,
+                    width: e.width as f32,
+                    height: e.height as f32,
+                    min_depth: 0.0,
+                    max_depth: 1.0,
+                }],
+            );
+            self.device.cmd_set_scissor(
+                cb,
+                0,
+                &[vk::Rect2D {
+                    offset: Default::default(),
+                    extent: e,
+                }],
+            );
+            self.device
+                .cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, pipeline);
+            self.device.cmd_bind_descriptor_sets(
+                cb,
+                vk::PipelineBindPoint::GRAPHICS,
+                osd.layout,
+                0,
+                &[osd.sets[self.frame]],
+                &[],
+            );
+            let mut params = self.osd_params(kinds);
+            params[4] = f32::from_bits(primaries);
+            self.device.cmd_push_constants(
+                cb,
+                osd.layout,
+                vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                0,
+                std::slice::from_raw_parts(params.as_ptr().cast::<u8>(), 24),
+            );
+            self.device.cmd_draw(cb, 6, osd.count, 0, 0);
+        }
     }
     /// Draws the interface items over the encoded swapchain `image` (in TRANSFER_DST_OPTIMAL,
     /// where it is left), after the quality path has blitted the picture into it.
@@ -949,6 +1034,8 @@ mod tests {
                     },
                 ],
                 vk::Format::R32G32B32A32_SFLOAT,
+                true,
+                vk::Format::B8G8R8A8_SRGB,
                 true,
             );
             if fail == 0 {

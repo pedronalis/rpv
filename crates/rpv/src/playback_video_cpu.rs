@@ -232,6 +232,30 @@ pub(super) struct Software {
     needs_initialization: bool,
 }
 impl Software {
+    /// Checks whether a heavy native codec can initialize without allocating worker thread pools
+    /// yet. Returns `Ok(false)` when native initialization refused `info` and needs `Software::new`.
+    pub fn supports_deferred(info: &StreamInfo) -> Result<bool> {
+        let supported = match &info.codec {
+            Codec::Vp9 => true,
+            Codec::H264 => match rpv_h264sw::Decoder::new(info) {
+                Ok(_) => true,
+                Err(Error::Unsupported(_)) => false,
+                Err(e) => return Err(e),
+            },
+            Codec::Hevc => match rpv_hevcsw::Decoder::with_threads(info, 1) {
+                Ok(_) => true,
+                Err(Error::Unsupported(_)) => false,
+                Err(e) => return Err(e),
+            },
+            Codec::Av1 => match rpv_av1sw::Decoder::new(info) {
+                Ok(_) => true,
+                Err(Error::Unsupported(_)) => false,
+                Err(e) => return Err(e),
+            },
+            _ => false,
+        };
+        Ok(supported)
+    }
     pub fn new(info: &StreamInfo) -> Result<Self> {
         let decoder: Box<dyn Native> = match &info.codec {
             Codec::Vp8 => Box::new(rpv_vp8::Decoder::new()),

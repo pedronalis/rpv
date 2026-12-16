@@ -54,6 +54,7 @@ pub(super) fn picture_at(path: &Path, at: f64) -> Option<VideoFrame> {
     last.map(shaped)
 }
 enum Decoder {
+    Pending,
     Cpu(Software),
     Gpu(Box<VkDecoder>),
 }
@@ -194,26 +195,24 @@ fn map_pictures(inner: &Decoder, info: &StreamInfo) {
 impl Video {
     pub fn backend(&self) -> &'static str {
         match self.inner {
+            Decoder::Pending => "native",
             Decoder::Gpu(_) => "vulkan",
             Decoder::Cpu(ref d) if d.is_native() => "native",
             Decoder::Cpu(_) => "ffmpeg",
         }
     }
-    pub fn new(info: &StreamInfo, ctx: Option<&Arc<DeviceContext>>) -> Result<Self> {
-        let inner = match ctx.map(|ctx| VkDecoder::new(ctx, info)) {
-            Some(Ok(gpu)) => {
-                eprintln!("rpv: video decoder=Vulkan");
-                Decoder::Gpu(Box::new(gpu))
-            }
-            Some(Err(Error::Unsupported(reason))) => {
-                eprintln!("rpv: video decoder=software ({reason})");
-                Decoder::Cpu(Software::new(info)?)
-            }
-            Some(Err(e)) => return Err(e),
-            None => Decoder::Cpu(Software::new(info)?),
-        };
-        map_pictures(&inner, info);
-        let video = Self {
+    #[cfg(test)]
+    pub fn is_deferred(&self) -> bool {
+        matches!(self.inner, Decoder::Pending)
+    }
+    pub fn new_deferred(info: &StreamInfo) -> Result<Self> {
+        if !Software::supports_deferred(info)? {
+            return Self::new(info, None);
+        }
+        Ok(Self::from_parts(Decoder::Pending, info))
+    }
+    fn from_parts(inner: Decoder, info: &StreamInfo) -> Self {
+        Self {
             inner,
             info: info.clone(),
             replay: VecDeque::new(),
@@ -236,7 +235,35 @@ impl Video {
             packet_counts: (0, 0),
             buffered: VecDeque::new(),
             waiting_keyframe: false,
+        }
+    }
+    fn ensure_cpu(&mut self) -> Result<()> {
+        if !matches!(self.inner, Decoder::Pending) {
+            return Ok(());
+        }
+        let mut cpu = Software::new(&self.info)?;
+        if self.seeking {
+            cpu.set_seeking(true);
+        }
+        self.inner = Decoder::Cpu(cpu);
+        map_pictures(&self.inner, &self.info);
+        Ok(())
+    }
+    pub fn new(info: &StreamInfo, ctx: Option<&Arc<DeviceContext>>) -> Result<Self> {
+        let inner = match ctx.map(|ctx| VkDecoder::new(ctx, info)) {
+            Some(Ok(gpu)) => {
+                eprintln!("rpv: video decoder=Vulkan");
+                Decoder::Gpu(Box::new(gpu))
+            }
+            Some(Err(Error::Unsupported(reason))) => {
+                eprintln!("rpv: video decoder=software ({reason})");
+                Decoder::Cpu(Software::new(info)?)
+            }
+            Some(Err(e)) => return Err(e),
+            None => Decoder::Cpu(Software::new(info)?),
         };
+        map_pictures(&inner, info);
+        let video = Self::from_parts(inner, info);
         eprintln!("rpv: video backend={}", video.backend());
         Ok(video)
     }
@@ -245,10 +272,9 @@ impl Video {
         let bridge = |info: &StreamInfo, reason: &str| {
             Software::bridge(info).map_err(|error| crate::ffmpeg::because(error, reason))
         };
-        let mut cpu = if matches!(self.inner, Decoder::Gpu(_)) {
-            Software::new(&self.info)?
-        } else {
-            bridge(&self.info, reason)?
+        let mut cpu = match self.inner {
+            Decoder::Gpu(_) | Decoder::Pending => Software::new(&self.info)?,
+            Decoder::Cpu(_) => bridge(&self.info, reason)?,
         };
         cpu.set_seeking(self.seeking);
         let timed = !self.replay.is_empty() && self.replay_untimed == 0;
@@ -466,6 +492,9 @@ impl Video {
     /// the frames before it that a later frame at or before it replaces. 1 ms of margin keeps
     /// the frame the seek shows on the safe side of the rounding.
     pub(super) fn set_seek_target(&mut self, target: Option<f64>) {
+        if target.is_some() && matches!(self.inner, Decoder::Pending) {
+            let _ = self.ensure_cpu();
+        }
         if let Decoder::Cpu(d) = &mut self.inner {
             if target.is_some() {
                 // Skipped frames leave `produced` short: a replay may no longer pick up by
@@ -509,11 +538,13 @@ impl Video {
             self.packet_counts.1 += 1;
             return Ok(());
         }
+        self.ensure_cpu()?;
         self.packet_counts.0 += 1;
         if self.can_fallback() {
             self.remember(p);
         }
         let result = match &mut self.inner {
+            Decoder::Pending => unreachable!(),
             Decoder::Cpu(d) => d.send(p),
             Decoder::Gpu(d) => d.send(p),
         };
@@ -543,6 +574,7 @@ impl Video {
                 Some(f)
             } else {
                 let result = match &mut self.inner {
+                    Decoder::Pending => return Ok(None),
                     Decoder::Cpu(d) => d.receive().map(|f| f.map(Frame::Cpu)),
                     Decoder::Gpu(d) => d.receive().map(|f| f.map(Frame::Gpu)),
                 };
@@ -578,6 +610,7 @@ impl Video {
     }
     pub fn finish(&mut self) -> Result<()> {
         let result = match &mut self.inner {
+            Decoder::Pending => return Ok(()),
             Decoder::Cpu(d) => d.finish(),
             Decoder::Gpu(d) => d.finish(),
         };
@@ -606,6 +639,7 @@ impl Video {
         self.seek_discard_before = None;
         self.set_seek_target(None);
         match &mut self.inner {
+            Decoder::Pending => {}
             Decoder::Cpu(d) => d.flush(),
             Decoder::Gpu(d) => d.flush(),
         }

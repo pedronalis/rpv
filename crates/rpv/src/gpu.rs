@@ -151,6 +151,8 @@ pub struct Gpu {
     pub still: bool,
     /// The swapchain's images may not show the current picture (a new swapchain, an expose).
     must_present: bool,
+    black_drawn: bool,
+    black_had_overlay: bool,
     /// The overlay words changed since the last upload (see [`Gpu::overlay_changed`]).
     osd_changed: bool,
     /// Overlay uploads, for `--log-timing`.
@@ -776,6 +778,8 @@ impl Gpu {
             lock_shift: None,
             still: false,
             must_present: true,
+            black_drawn: false,
+            black_had_overlay: false,
             osd_changed: true,
             osd_uploads: Default::default(),
             video_pts: None,
@@ -999,6 +1003,7 @@ impl Gpu {
     }
     fn recreate(&mut self, width: u32, height: u32) -> Res<()> {
         self.must_present = true;
+        self.black_drawn = false;
         self.wait_idle()?;
         let info = vk::PhysicalDeviceSurfaceInfo2KHR::default().surface(self.surface);
         let mut c_id2 = vk::SurfaceCapabilitiesPresentId2KHR::default();
@@ -1276,18 +1281,42 @@ impl Gpu {
     /// Draws one test-pattern frame (a white bar at `bar_x`), presents it and returns the timing rows
     /// that became available (they refer to earlier presents).
     pub fn draw_test_pattern(&mut self, bar_x: u32) -> Res<Vec<Row>> {
-        self.draw_fill(0.08, Some(bar_x))
+        self.black_drawn = false;
+        self.draw_fill_with(0.08, Some(bar_x), None)
     }
     /// Presents one black frame at the swapchain's size. Used at Hyprland startup bootstrap before
     /// the first video frame exists (until a window gets a buffer of its new size the compositor
     /// edge-clamps the old one into streaks).
     pub fn present_black(&mut self) -> Res<()> {
         let aim = self.aim.take();
-        self.draw_fill(0.0, None)?;
+        self.draw_fill_with(0.0, None, None)?;
         // Black is not the picture: the next one is presented even if unchanged.
         self.must_present = true;
+        self.black_drawn = false;
         self.aim = aim;
         Ok(())
+    }
+    /// Presents a black SDR frame and optional OSD overlay directly on the swapchain without
+    /// instantiating the float image-quality graph.
+    pub fn draw_black_with_overlay(&mut self, overlay: Option<&[u32]>) -> Res<Vec<Row>> {
+        let hold = std::mem::take(&mut self.hold_still);
+        self.still = false;
+        if hold
+            && self.black_drawn
+            && !self.must_present
+            && !self.overlay_dirty
+            && self.black_had_overlay == overlay.is_some()
+        {
+            self.still = true;
+            self.missed.hold(self.present_id + 1);
+            return Ok(vec![]);
+        }
+        let rows = self.draw_fill_with(0.0, None, overlay)?;
+        self.overlay_dirty = false;
+        self.osd_changed = false;
+        self.black_drawn = true;
+        self.black_had_overlay = overlay.is_some();
+        Ok(rows)
     }
     /// Re-presents the last rendered video canvas scaled into the new swapchain extent so live
     /// window resizing never flashes black while the next native-resolution frame renders.
@@ -1491,9 +1520,17 @@ impl Gpu {
         }
     }
 
-    fn draw_fill(&mut self, background: f32, bar_x: Option<u32>) -> Res<Vec<Row>> {
+    fn draw_fill_with(
+        &mut self,
+        background: f32,
+        bar_x: Option<u32>,
+        overlay: Option<&[u32]>,
+    ) -> Res<Vec<Row>> {
         let f = self.frame;
         self.wait_slot_fence(f)?;
+        if let Some(words) = overlay {
+            self.upload_osd(Some(words))?;
+        }
         let Some(index) = self.acquire_image(f)? else {
             return Ok(vec![]);
         };
@@ -1563,6 +1600,9 @@ impl Gpu {
                             layer_count: 1,
                         }],
                     );
+                }
+                if overlay.is_some() {
+                    self.draw_black_osd(cb);
                 }
                 self.device.cmd_end_rendering(cb);
                 barrier(

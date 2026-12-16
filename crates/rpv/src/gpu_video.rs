@@ -664,6 +664,7 @@ impl Gpu {
     ) -> Res<Vec<Row>> {
         let hold = std::mem::take(&mut self.hold_still);
         self.still = false;
+        self.black_drawn = false;
         if self.quality_enabled && frame.rotation_degrees() == 0 {
             let drawn = self.draw_quality(frame, synth, overlay, allow_gentle_cleanup, hold);
             if drawn.is_err()
