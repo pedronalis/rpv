@@ -3283,8 +3283,8 @@ impl Pipeline {
             }
             let start = self.params[32 + i] as u64 * 4;
             unsafe { self.record_update(cb, 1, start, words_as_le_bytes(&self.shift_table)) };
-            self.params[LOCK_TABLES + i] = word;
         }
+        self.params[LOCK_TABLES..LOCK_TABLES + 2].copy_from_slice(&words);
         Ok(moved)
     }
     /// The command buffer that recorded [`Self::record_shift`] was abandoned: its tables never
@@ -3922,56 +3922,56 @@ pub unsafe fn compile_compute_pipelines_cached(
                 .collect();
             let temps = std::sync::Mutex::new(Vec::new());
             let panicked = std::sync::atomic::AtomicBool::new(false);
+            let run_worker = |is_worker: bool| {
+                if is_worker && lower_worker_priority {
+                    lower_priority();
+                }
+                let temp = unsafe {
+                    d.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None)
+                }
+                .unwrap_or(vk::PipelineCache::null());
+                if temp != vk::PipelineCache::null() {
+                    temps.lock().unwrap_or_else(|e| e.into_inner()).push(temp);
+                }
+                loop {
+                    let pos = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if pos >= indices.len() {
+                        break;
+                    }
+                    let idx = indices[pos];
+                    let spec = &specs[idx];
+                    let mut sg_info = spec.required_subgroup_size.map(|sz| {
+                        vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
+                            .required_subgroup_size(sz)
+                    });
+                    let mut stage = vk::PipelineShaderStageCreateInfo::default()
+                        .stage(vk::ShaderStageFlags::COMPUTE)
+                        .module(mods[idx])
+                        .name(spec.entry);
+                    if let Some(sg) = sg_info.as_mut() {
+                        stage = stage.push(sg);
+                    }
+                    let info = vk::ComputePipelineCreateInfo::default()
+                        .flags(spec.flags)
+                        .layout(spec.layout)
+                        .stage(stage);
+                    let built = unsafe { d.create_compute_pipelines(temp, &[info], None) };
+                    let mapped = match built {
+                        Ok(p) => Ok(p[0]),
+                        Err((partial, e)) => {
+                            destroy_pipes(&partial);
+                            Err(e.into())
+                        }
+                    };
+                    *slots[pos].lock().unwrap_or_else(|e| e.into_inner()) = Some(mapped);
+                }
+            };
             std::thread::scope(|scope| {
-                let run_worker = || {
-                    if lower_worker_priority {
-                        lower_priority();
-                    }
-                    let temp = unsafe {
-                        d.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None)
-                    }
-                    .unwrap_or(vk::PipelineCache::null());
-                    if temp != vk::PipelineCache::null() {
-                        temps.lock().unwrap_or_else(|e| e.into_inner()).push(temp);
-                    }
-                    loop {
-                        let pos = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if pos >= indices.len() {
-                            break;
-                        }
-                        let idx = indices[pos];
-                        let spec = &specs[idx];
-                        let mut sg_info = spec.required_subgroup_size.map(|sz| {
-                            vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
-                                .required_subgroup_size(sz)
-                        });
-                        let mut stage = vk::PipelineShaderStageCreateInfo::default()
-                            .stage(vk::ShaderStageFlags::COMPUTE)
-                            .module(mods[idx])
-                            .name(spec.entry);
-                        if let Some(sg) = sg_info.as_mut() {
-                            stage = stage.push(sg);
-                        }
-                        let info = vk::ComputePipelineCreateInfo::default()
-                            .flags(spec.flags)
-                            .layout(spec.layout)
-                            .stage(stage);
-                        let built = unsafe { d.create_compute_pipelines(temp, &[info], None) };
-                        let mapped = match built {
-                            Ok(p) => Ok(p[0]),
-                            Err((partial, e)) => {
-                                destroy_pipes(&partial);
-                                Err(e.into())
-                            }
-                        };
-                        *slots[pos].lock().unwrap_or_else(|e| e.into_inner()) = Some(mapped);
-                    }
-                };
                 let handles: Vec<_> = (0..workers)
                     .map(|_| {
                         std::thread::Builder::new()
                             .stack_size(8 << 20)
-                            .spawn_scoped(scope, run_worker)
+                            .spawn_scoped(scope, || run_worker(true))
                     })
                     .collect();
                 for handle in handles {
@@ -3982,8 +3982,10 @@ pub unsafe fn compile_compute_pipelines_cached(
                             }
                         }
                         Err(_) => {
-                            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(run_worker))
-                                .is_err()
+                            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                run_worker(false)
+                            }))
+                            .is_err()
                             {
                                 panicked.store(true, std::sync::atomic::Ordering::Relaxed);
                             }
@@ -4091,6 +4093,7 @@ pub unsafe fn compile_compute_pipelines_cached(
             }
         }
         if misses.is_empty() {
+            destroy_modules(&mut modules);
             owner.mark_pipeline_cache_seeded();
             return Ok(out);
         }

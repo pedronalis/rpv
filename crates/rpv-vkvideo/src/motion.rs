@@ -2393,7 +2393,7 @@ impl Motion {
                 d.cmd_dispatch(cmd, 1, 1, 1);
                 compute_to_indirect_barrier(&d, cmd);
             }
-            self.record_estimated_flow_into(
+            let init_sums = self.record_estimated_flow_into(
                 cmd,
                 a.identity(),
                 b.identity(),
@@ -2523,6 +2523,9 @@ impl Motion {
             }
             match self.submit(compute_family, cmd, &waits) {
                 Ok(done) => {
+                    if init_sums && let Some(est) = self.estimator.as_mut() {
+                        est.sums_initialized = true;
+                    }
                     flow.classified.store(0, Ordering::Release);
                     self.pending = Some(Analysis {
                         a: a.clone(),
@@ -2774,7 +2777,7 @@ impl Motion {
         [luma_a, luma_b]: [vk::ImageView; 2],
         base: &Params,
         coarse_only: bool,
-    ) {
+    ) -> bool {
         let d = self.ctx.device.clone();
         let (slot_a, slot_b, rebuild_mask) =
             self.estimator.as_mut().unwrap().choose_slots(a_id, b_id);
@@ -2799,12 +2802,7 @@ impl Motion {
             p.mark(cmd, 2);
             p.mask |= BENCH_EST_MASK;
         }
-        let need_init_sums = {
-            let est = self.estimator.as_mut().unwrap();
-            let need = !est.sums_initialized;
-            est.sums_initialized = true;
-            need
-        };
+        let need_init_sums = !self.estimator.as_ref().unwrap().sums_initialized;
         let est = self.estimator.as_ref().unwrap();
         let size = |e: vk::Extent2D| [e.width as f32, e.height as f32];
         let layout = self.resources.pipeline_layout;
@@ -3080,6 +3078,7 @@ impl Motion {
                 bp.mark(cmd, 14);
             }
         }
+        need_init_sums
     }
     fn record_stats_into(
         &mut self,

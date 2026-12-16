@@ -347,7 +347,7 @@ impl VideoSession {
                 })
             },
         )?;
-        buffer.write(data)?;
+        buffer.write_padded(data, size as usize)?;
         Ok((buffer, size))
     }
     /// Submits a decode asynchronously on a 4-slot command ring and recycles finished bitstreams.

@@ -250,12 +250,15 @@ impl Buffer {
         Ok(b)
     }
     pub fn write(&self, data: &[u8]) -> Result<()> {
+        self.write_padded(data, data.len().next_multiple_of(256))
+    }
+    /// Copies `data` and zeroes trailing bytes up to `padded_len` (clamped to buffer capacity) so
+    /// pooled buffers reused with larger driver alignment ranges never expose stale payload bytes.
+    pub fn write_padded(&self, data: &[u8], padded_len: usize) -> Result<()> {
         if data.len() as u64 > self.size {
             return Err(Error::Invalid("bitstream exceeds buffer".into()));
         }
-        // Zero only the alignment tail (<= 256 B) past `data.len()` instead of clearing
-        // the entire multi-megabyte bitstream capacity on every packet.
-        let tail_end = data.len().next_multiple_of(256).min(self.size as usize);
+        let tail_end = padded_tail_end(data.len(), padded_len, self.size as usize);
         if !self.mapped.is_null() {
             unsafe {
                 std::ptr::copy_nonoverlapping(data.as_ptr(), self.mapped, data.len());
@@ -734,6 +737,10 @@ mod tests {
     }
 }
 
+fn padded_tail_end(data_len: usize, padded_len: usize, capacity: usize) -> usize {
+    padded_len.max(data_len).min(capacity)
+}
+
 pub(crate) fn planar_extent(extent: vk::Extent2D, format: vk::Format) -> Result<vk::Extent2D> {
     if extent.width == 0 || extent.height == 0 {
         return Err(Error::Invalid("zero image extent".into()));
@@ -780,5 +787,12 @@ mod planar_tests {
                 }
             );
         }
+    }
+    #[test]
+    fn padded_tail_end_covers_driver_alignment_past_256() {
+        assert_eq!(padded_tail_end(300, 512, 262_144), 512);
+        assert_eq!(padded_tail_end(300, 4096, 262_144), 4096);
+        assert_eq!(padded_tail_end(4096, 4096, 262_144), 4096);
+        assert_eq!(padded_tail_end(500, 4096, 1024), 1024);
     }
 }
