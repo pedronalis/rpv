@@ -415,3 +415,553 @@ mod luma {
         }
     }
 }
+
+/// One edge of the deblocking filter as the kernels take it: alpha, beta and the largest sample,
+/// tC0 per segment of the edge (negative where the segment is not filtered, 0 where bS is 4) and
+/// whether bS is 4.
+#[derive(Clone, Copy, Debug)]
+pub struct Edge {
+    pub alpha: i16,
+    pub beta: i16,
+    pub max: i16,
+    pub tc0: [i16; 4],
+    pub strong: bool,
+}
+
+impl Edge {
+    /// An edge that changes nothing.
+    pub const OFF: Edge = Edge {
+        alpha: 0,
+        beta: 0,
+        // The weak filter clips every lane to `max`, filtered or not: no clip for samples kept.
+        max: i16::MAX,
+        tc0: [-1; 4],
+        strong: false,
+    };
+}
+
+/// The vertical luma-style edges of one macroblock (left, then internal at 4, 8 and 12), with one
+/// transposition of the rows they touch; `None` edges are not filtered. False when AVX2 is off.
+pub fn deblock_luma_vertical(
+    plane: &mut [u16],
+    stride: usize,
+    x0: usize,
+    y0: usize,
+    edges: &[Option<Edge>; 4],
+) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if avx2() {
+        // SAFETY: avx2() confirmed that this processor executes AVX2.
+        unsafe { deblock::luma_vertical(plane, stride, x0, y0, edges) };
+        return true;
+    }
+    let _ = (plane, stride, x0, y0, edges);
+    false
+}
+
+/// One horizontal luma-style edge at row `y`, sixteen columns from `x0`. False when AVX2 is off.
+pub fn deblock_luma_horizontal(
+    plane: &mut [u16],
+    stride: usize,
+    y: usize,
+    x0: usize,
+    edge: &Edge,
+) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if avx2() {
+        // SAFETY: avx2() confirmed that this processor executes AVX2.
+        unsafe { deblock::luma_horizontal(plane, stride, y, x0, edge) };
+        return true;
+    }
+    let _ = (plane, stride, y, x0, edge);
+    false
+}
+
+/// The two vertical 4:2:0 chroma edges of one macroblock (left at `cx`, internal at `cx + 4`) in
+/// Cb and Cr at once, one edge per component (`[cb, cr]`, `None` when neither filters it). False
+/// when AVX2 is off.
+pub fn deblock_chroma420_vertical(
+    planes: [&mut [u16]; 2],
+    stride: usize,
+    cx: usize,
+    cy: usize,
+    edges: &[Option<[Edge; 2]>; 2],
+) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if avx2() {
+        // SAFETY: avx2() confirmed that this processor executes AVX2.
+        unsafe { deblock::chroma_vertical(planes, stride, cx, cy, edges) };
+        return true;
+    }
+    let _ = (planes, stride, cx, cy, edges);
+    false
+}
+
+/// One horizontal 4:2:0 chroma edge at row `y`, eight columns from `cx`, in Cb and Cr at once.
+/// False when AVX2 is off.
+pub fn deblock_chroma420_horizontal(
+    planes: [&mut [u16]; 2],
+    stride: usize,
+    y: usize,
+    cx: usize,
+    edge: &[Edge; 2],
+) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if avx2() {
+        // SAFETY: avx2() confirmed that this processor executes AVX2.
+        unsafe { deblock::chroma_horizontal(planes, stride, y, cx, edge) };
+        return true;
+    }
+    let _ = (planes, stride, y, cx, edge);
+    false
+}
+
+/// The deblocking filters of clauses 8.7.2.3 and 8.7.2.4 in sixteen 16-bit lanes, one position of
+/// an edge per lane, as `crate::deblock::filter_positions`: samples have at most 10 bits, so no
+/// term passes 2^13. The kernel and the transposition are macros so that each entry point is one
+/// function without calls.
+#[cfg(target_arch = "x86_64")]
+mod deblock {
+    use super::Edge;
+    use std::arch::x86_64::*;
+
+    /// Unsigned 8 sample load.
+    macro_rules! ld8 {
+        ($s:expr) => {{
+            let s: &[u16] = &$s[..8];
+            // SAFETY: `s` holds the 8 samples (16 bytes) read.
+            unsafe { _mm_loadu_si128(s.as_ptr().cast()) }
+        }};
+    }
+
+    macro_rules! st8 {
+        ($d:expr, $v:expr) => {{
+            let d: &mut [u16] = &mut $d[..8];
+            // SAFETY: `d` holds the 8 samples (16 bytes) written.
+            unsafe { _mm_storeu_si128(d.as_mut_ptr().cast(), $v) }
+        }};
+    }
+
+    macro_rules! ld16 {
+        ($s:expr) => {{
+            let s: &[u16] = &$s[..16];
+            // SAFETY: `s` holds the 16 samples (32 bytes) read.
+            unsafe { _mm256_loadu_si256(s.as_ptr().cast()) }
+        }};
+    }
+
+    macro_rules! st16 {
+        ($d:expr, $v:expr) => {{
+            let d: &mut [u16] = &mut $d[..16];
+            // SAFETY: `d` holds the 16 samples (32 bytes) written.
+            unsafe { _mm256_storeu_si256(d.as_mut_ptr().cast(), $v) }
+        }};
+    }
+
+    /// 8x8 transposition of 16-bit samples within each 128-bit lane: vector k of the result holds
+    /// sample k of every input vector.
+    macro_rules! transpose {
+        ($a:expr) => {{
+            let a: [__m256i; 8] = $a;
+            let t0 = _mm256_unpacklo_epi16(a[0], a[1]);
+            let t1 = _mm256_unpackhi_epi16(a[0], a[1]);
+            let t2 = _mm256_unpacklo_epi16(a[2], a[3]);
+            let t3 = _mm256_unpackhi_epi16(a[2], a[3]);
+            let t4 = _mm256_unpacklo_epi16(a[4], a[5]);
+            let t5 = _mm256_unpackhi_epi16(a[4], a[5]);
+            let t6 = _mm256_unpacklo_epi16(a[6], a[7]);
+            let t7 = _mm256_unpackhi_epi16(a[6], a[7]);
+            let u0 = _mm256_unpacklo_epi32(t0, t2);
+            let u1 = _mm256_unpackhi_epi32(t0, t2);
+            let u2 = _mm256_unpacklo_epi32(t1, t3);
+            let u3 = _mm256_unpackhi_epi32(t1, t3);
+            let u4 = _mm256_unpacklo_epi32(t4, t6);
+            let u5 = _mm256_unpackhi_epi32(t4, t6);
+            let u6 = _mm256_unpacklo_epi32(t5, t7);
+            let u7 = _mm256_unpackhi_epi32(t5, t7);
+            [
+                _mm256_unpacklo_epi64(u0, u4),
+                _mm256_unpackhi_epi64(u0, u4),
+                _mm256_unpacklo_epi64(u1, u5),
+                _mm256_unpackhi_epi64(u1, u5),
+                _mm256_unpacklo_epi64(u2, u6),
+                _mm256_unpackhi_epi64(u2, u6),
+                _mm256_unpacklo_epi64(u3, u7),
+                _mm256_unpackhi_epi64(u3, u7),
+            ]
+        }};
+    }
+
+    /// Lanes of `lo` in the low half and of `hi` in the high half, each value of `tc0` over
+    /// `per` lanes.
+    macro_rules! lanes {
+        ($lo:expr, $hi:expr) => {{
+            let (lo, hi): ([i16; 8], [i16; 8]) = ($lo, $hi);
+            _mm256_setr_epi16(
+                lo[0], lo[1], lo[2], lo[3], lo[4], lo[5], lo[6], lo[7], hi[0], hi[1], hi[2], hi[3],
+                hi[4], hi[5], hi[6], hi[7],
+            )
+        }};
+    }
+
+    macro_rules! absd {
+        ($a:expr, $b:expr) => {
+            _mm256_abs_epi16(_mm256_sub_epi16($a, $b))
+        };
+    }
+    macro_rules! below {
+        ($v:expr, $limit:expr) => {
+            _mm256_cmpgt_epi16($limit, $v)
+        };
+    }
+    macro_rules! pick {
+        ($mask:expr, $a:expr, $b:expr) => {
+            _mm256_blendv_epi8($b, $a, $mask)
+        };
+    }
+    macro_rules! add {
+        ($a:expr, $b:expr) => {
+            _mm256_add_epi16($a, $b)
+        };
+    }
+    macro_rules! bound {
+        ($v:expr, $t:expr) => {
+            _mm256_min_epi16(
+                _mm256_max_epi16($v, _mm256_sub_epi16(_mm256_setzero_si256(), $t)),
+                $t,
+            )
+        };
+    }
+
+    /// Filters the edge between rows `$r[3]` and `$r[4]` of eight vectors p3..p0, q0..q3, in
+    /// place; evaluates to whether any lane passed equation 8-460.
+    macro_rules! filter {
+        ($r:expr, $alpha:expr, $beta:expr, $tc0:expr, $max:expr, $strong:expr, $chroma:expr) => {{
+            let r: &mut [__m256i] = &mut $r[..8];
+            let (alpha, beta, tc0, max): (__m256i, __m256i, __m256i, __m256i) =
+                ($alpha, $beta, $tc0, $max);
+            let (strong, chroma): (bool, bool) = ($strong, $chroma);
+            let [p3, p2, p1, p0, q0, q1, q2, q3] = [r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]];
+            let zero = _mm256_setzero_si256();
+            let on = _mm256_and_si256(
+                _mm256_and_si256(
+                    _mm256_cmpgt_epi16(tc0, _mm256_set1_epi16(-1)),
+                    below!(absd!(p0, q0), alpha),
+                ),
+                _mm256_and_si256(below!(absd!(p1, p0), beta), below!(absd!(q1, q0), beta)),
+            );
+            let any = _mm256_testz_si256(on, on) == 0;
+            if any {
+                let c2 = _mm256_set1_epi16(2);
+                let c4 = _mm256_set1_epi16(4);
+                if strong {
+                    // Clause 8.7.2.4.
+                    let short_p =
+                        _mm256_srai_epi16::<2>(add!(add!(add!(p1, p1), add!(p0, q1)), c2));
+                    let short_q =
+                        _mm256_srai_epi16::<2>(add!(add!(add!(q1, q1), add!(q0, p1)), c2));
+                    if chroma {
+                        r[3] = pick!(on, short_p, p0);
+                        r[4] = pick!(on, short_q, q0);
+                    } else {
+                        let near = below!(absd!(p0, q0), add!(_mm256_srai_epi16::<2>(alpha), c2));
+                        let ap = _mm256_and_si256(near, below!(absd!(p2, p0), beta));
+                        let aq = _mm256_and_si256(near, below!(absd!(q2, q0), beta));
+                        let s = add!(p0, q0);
+                        let s2 = add!(s, s);
+                        let long_p = _mm256_srai_epi16::<3>(add!(
+                            add!(add!(p2, add!(p1, p1)), add!(s2, q1)),
+                            c4
+                        ));
+                        let long_q = _mm256_srai_epi16::<3>(add!(
+                            add!(add!(q2, add!(q1, q1)), add!(s2, p1)),
+                            c4
+                        ));
+                        let (onp, onq) = (_mm256_and_si256(on, ap), _mm256_and_si256(on, aq));
+                        r[3] = pick!(on, pick!(ap, long_p, short_p), p0);
+                        r[2] = pick!(
+                            onp,
+                            _mm256_srai_epi16::<2>(add!(add!(p2, p1), add!(s, c2))),
+                            p1
+                        );
+                        let p2_3 = add!(add!(p2, p2), p2);
+                        r[1] = pick!(
+                            onp,
+                            _mm256_srai_epi16::<3>(add!(
+                                add!(add!(p3, p3), p2_3),
+                                add!(add!(p1, s), c4)
+                            )),
+                            p2
+                        );
+                        r[4] = pick!(on, pick!(aq, long_q, short_q), q0);
+                        r[5] = pick!(
+                            onq,
+                            _mm256_srai_epi16::<2>(add!(add!(q2, q1), add!(s, c2))),
+                            q1
+                        );
+                        let q2_3 = add!(add!(q2, q2), q2);
+                        r[6] = pick!(
+                            onq,
+                            _mm256_srai_epi16::<3>(add!(
+                                add!(add!(q3, q3), q2_3),
+                                add!(add!(q1, s), c4)
+                            )),
+                            q2
+                        );
+                    }
+                } else {
+                    // Clause 8.7.2.3.
+                    let tc = if chroma {
+                        add!(tc0, _mm256_set1_epi16(1))
+                    } else {
+                        let middle = _mm256_avg_epu16(p0, q0);
+                        let ap = below!(absd!(p2, p0), beta);
+                        let aq = below!(absd!(q2, q0), beta);
+                        let dp = bound!(
+                            _mm256_srai_epi16::<1>(_mm256_sub_epi16(
+                                add!(p2, middle),
+                                add!(p1, p1)
+                            )),
+                            tc0
+                        );
+                        let dq = bound!(
+                            _mm256_srai_epi16::<1>(_mm256_sub_epi16(
+                                add!(q2, middle),
+                                add!(q1, q1)
+                            )),
+                            tc0
+                        );
+                        r[2] = add!(p1, _mm256_and_si256(dp, _mm256_and_si256(ap, on)));
+                        r[5] = add!(q1, _mm256_and_si256(dq, _mm256_and_si256(aq, on)));
+                        _mm256_sub_epi16(_mm256_sub_epi16(tc0, ap), aq)
+                    };
+                    let delta = _mm256_srai_epi16::<3>(add!(
+                        add!(
+                            _mm256_slli_epi16::<2>(_mm256_sub_epi16(q0, p0)),
+                            _mm256_sub_epi16(p1, q1)
+                        ),
+                        c4
+                    ));
+                    let d = _mm256_and_si256(bound!(delta, tc), on);
+                    r[3] = _mm256_min_epi16(_mm256_max_epi16(add!(p0, d), zero), max);
+                    r[4] = _mm256_min_epi16(_mm256_max_epi16(_mm256_sub_epi16(q0, d), zero), max);
+                }
+            }
+            any
+        }};
+    }
+
+    /// tC0 of each lane when lane k is position k of a 16 position edge.
+    macro_rules! tc16 {
+        ($e:expr) => {{
+            let t: [i16; 4] = $e.tc0;
+            lanes!(
+                [t[0], t[0], t[0], t[0], t[1], t[1], t[1], t[1]],
+                [t[2], t[2], t[2], t[2], t[3], t[3], t[3], t[3]]
+            )
+        }};
+    }
+
+    /// tC0 of each lane when each half holds the 8 positions of one component's edge.
+    macro_rules! tc8 {
+        ($lo:expr, $hi:expr) => {{
+            let (l, h): ([i16; 4], [i16; 4]) = ($lo.tc0, $hi.tc0);
+            lanes!(
+                [l[0], l[0], l[1], l[1], l[2], l[2], l[3], l[3]],
+                [h[0], h[0], h[1], h[1], h[2], h[2], h[3], h[3]]
+            )
+        }};
+    }
+
+    /// A per-half value of two edges.
+    macro_rules! halves {
+        ($lo:expr, $hi:expr) => {
+            _mm256_set_m128i(_mm_set1_epi16($hi), _mm_set1_epi16($lo))
+        };
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) fn luma_vertical(
+        plane: &mut [u16],
+        stride: usize,
+        x0: usize,
+        y0: usize,
+        edges: &[Option<Edge>; 4],
+    ) {
+        // Edge i covers columns x0 + 4i - 4 ..= x0 + 4i + 3: from column x0 - 8, blocks of eight
+        // (4i + 4) / 8 ..= (4i + 11) / 8.
+        let mut lo = 3;
+        let mut hi = 0;
+        for (i, e) in edges.iter().enumerate() {
+            if e.is_some() {
+                lo = lo.min((4 * i + 4) / 8);
+                hi = hi.max((4 * i + 11) / 8);
+            }
+        }
+        if lo > hi {
+            return;
+        }
+        let base = (x0 + 8 * lo) - 8;
+        // Only blocks lo..=hi are written and read; a zeroed array costs a memset call.
+        let mut blocks = [const { std::mem::MaybeUninit::<__m256i>::uninit() }; 24];
+        let window = &mut plane[y0 * stride + base..][..15 * stride + 8 * (hi - lo + 1)];
+        for b in lo..=hi {
+            let at = 8 * (b - lo);
+            let mut rows = [_mm256_setzero_si256(); 8];
+            for (k, v) in rows.iter_mut().enumerate() {
+                *v = _mm256_set_m128i(
+                    ld8!(window[(k + 8) * stride + at..]),
+                    ld8!(window[k * stride + at..]),
+                );
+            }
+            let t = transpose!(rows);
+            for (slot, v) in blocks[8 * b..][..8].iter_mut().zip(t.iter()) {
+                slot.write(*v);
+            }
+        }
+        // SAFETY: the loop above wrote blocks lo..=hi, exactly the vectors of this slice.
+        let c: &mut [__m256i] = unsafe {
+            std::slice::from_raw_parts_mut(
+                blocks.as_mut_ptr().add(8 * lo).cast(),
+                8 * (hi - lo + 1),
+            )
+        };
+        let mut changed = false;
+        for (i, e) in edges.iter().enumerate() {
+            let Some(e) = e else { continue };
+            // An edge present lies inside blocks lo..=hi: 8 * lo <= 4 * i + 4.
+            changed |= filter!(
+                c[4 * i + 4 - 8 * lo..],
+                _mm256_set1_epi16(e.alpha),
+                _mm256_set1_epi16(e.beta),
+                tc16!(e),
+                _mm256_set1_epi16(e.max),
+                e.strong,
+                false
+            );
+        }
+        if !changed {
+            return;
+        }
+        for b in lo..=hi {
+            let at = 8 * (b - lo);
+            let t = transpose!(*<&[__m256i; 8]>::try_from(&c[at..][..8]).unwrap());
+            for (k, v) in t.iter().enumerate() {
+                st8!(window[k * stride + at..], _mm256_castsi256_si128(*v));
+                st8!(
+                    window[(k + 8) * stride + at..],
+                    _mm256_extracti128_si256::<1>(*v)
+                );
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) fn luma_horizontal(plane: &mut [u16], stride: usize, y: usize, x0: usize, e: &Edge) {
+        let window = &mut plane[(y - 4) * stride + x0..][..7 * stride + 16];
+        let mut r = [_mm256_setzero_si256(); 8];
+        for (i, v) in r.iter_mut().enumerate() {
+            *v = ld16!(window[i * stride..]);
+        }
+        let any = filter!(
+            r,
+            _mm256_set1_epi16(e.alpha),
+            _mm256_set1_epi16(e.beta),
+            tc16!(e),
+            _mm256_set1_epi16(e.max),
+            e.strong,
+            false
+        );
+        if any {
+            for (i, v) in r[1..7].iter().enumerate() {
+                st16!(window[(i + 1) * stride..], *v);
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) fn chroma_vertical(
+        planes: [&mut [u16]; 2],
+        stride: usize,
+        cx: usize,
+        cy: usize,
+        edges: &[Option<[Edge; 2]>; 2],
+    ) {
+        // Edge 0 covers columns cx - 4 ..= cx + 3, edge 1 cx ..= cx + 7.
+        let lo = if edges[0].is_some() { 0 } else { 1 };
+        if edges[1].is_none() && lo == 1 {
+            return;
+        }
+        let base = cx + 8 * lo - 8;
+        let [cb, cr] = planes;
+        let cb = &mut cb[cy * stride + base..][..7 * stride + 8 * (2 - lo)];
+        let cr = &mut cr[cy * stride + base..][..7 * stride + 8 * (2 - lo)];
+        let mut c = [_mm256_setzero_si256(); 16];
+        for b in lo..2 {
+            let at = 8 * (b - lo);
+            let mut rows = [_mm256_setzero_si256(); 8];
+            for (k, v) in rows.iter_mut().enumerate() {
+                *v = _mm256_set_m128i(ld8!(cr[k * stride + at..]), ld8!(cb[k * stride + at..]));
+            }
+            let t = transpose!(rows);
+            c[8 * b..][..8].copy_from_slice(&t);
+        }
+        let mut changed = false;
+        for (i, e) in edges.iter().enumerate() {
+            let Some([b, r]) = e else { continue };
+            changed |= filter!(
+                c[4 * i + 4..],
+                halves!(b.alpha, r.alpha),
+                halves!(b.beta, r.beta),
+                tc8!(b, r),
+                halves!(b.max, r.max),
+                b.strong || r.strong,
+                true
+            );
+        }
+        if !changed {
+            return;
+        }
+        for b in lo..2 {
+            let at = 8 * (b - lo);
+            let t = transpose!(*<&[__m256i; 8]>::try_from(&c[8 * b..][..8]).unwrap());
+            for (k, v) in t.iter().enumerate() {
+                st8!(cb[k * stride + at..], _mm256_castsi256_si128(*v));
+                st8!(cr[k * stride + at..], _mm256_extracti128_si256::<1>(*v));
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) fn chroma_horizontal(
+        planes: [&mut [u16]; 2],
+        stride: usize,
+        y: usize,
+        cx: usize,
+        edge: &[Edge; 2],
+    ) {
+        let [cb, cr] = planes;
+        let cb = &mut cb[(y - 4) * stride + cx..][..7 * stride + 8];
+        let cr = &mut cr[(y - 4) * stride + cx..][..7 * stride + 8];
+        let mut r = [_mm256_setzero_si256(); 8];
+        for (i, v) in r.iter_mut().enumerate() {
+            *v = _mm256_set_m128i(ld8!(cr[i * stride..]), ld8!(cb[i * stride..]));
+        }
+        let [b, rr] = edge;
+        let any = filter!(
+            r,
+            halves!(b.alpha, rr.alpha),
+            halves!(b.beta, rr.beta),
+            tc8!(b, rr),
+            halves!(b.max, rr.max),
+            b.strong || rr.strong,
+            true
+        );
+        if any {
+            for (i, v) in r[3..5].iter().enumerate() {
+                st8!(cb[(i + 3) * stride..], _mm256_castsi256_si128(*v));
+                st8!(cr[(i + 3) * stride..], _mm256_extracti128_si256::<1>(*v));
+            }
+        }
+    }
+}
