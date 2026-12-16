@@ -3759,6 +3759,29 @@ impl Gpu {
         if self.quality_edge_blocked == Some((key.settings.source.visible, key.settings.canvas)) {
             key.forbid_edge();
         }
+        let wanted_net = self.update_quality_key(&mut key, source_ns, reset_peak, false);
+        key.settings.linear_fp16 =
+            self.quality_float16 && !matches!(key.settings.color.transfer, 16 | 18);
+        key.grain_model = self
+            .quality_grain_model
+            .as_ref()
+            .is_some_and(|m| !rpv_image::restore::grain::is_empty(m));
+        key.grain_floor = if self.quality_options.grain_guard {
+            self.quality_grain_floor
+        } else {
+            [0.0; 8]
+        };
+        Ok((key, wanted_net, source_ns))
+    }
+    // A dual draw already checked both keys against one pipeline. Advance grain and the next
+    // neural decision without changing the pipeline selected for either endpoint.
+    fn update_quality_key(
+        &mut self,
+        key: &mut Key,
+        source_ns: Option<i64>,
+        reset_peak: bool,
+        pipeline_selected: bool,
+    ) -> Option<Net> {
         let delta = if reset_peak {
             0.0
         } else {
@@ -3777,20 +3800,9 @@ impl Gpu {
             .quality_grain_level
             .update(key.picture, key.metadata.quantizer, delta);
         key.set_grain(model, loss, ramp);
-        let wanted_net = self.neural_net(&key, loss);
-        key.set_neural(wanted_net.is_some(), wanted_net.is_some_and(Net::is_2x));
-        key.settings.linear_fp16 =
-            self.quality_float16 && !matches!(key.settings.color.transfer, 16 | 18);
-        key.grain_model = self
-            .quality_grain_model
-            .as_ref()
-            .is_some_and(|m| !rpv_image::restore::grain::is_empty(m));
-        key.grain_floor = if self.quality_options.grain_guard {
-            self.quality_grain_floor
-        } else {
-            [0.0; 8]
-        };
-        Ok((key, wanted_net, source_ns))
+        let wanted_net = self.neural_net(key, loss);
+        apply_neural_decision(key, wanted_net, pipeline_selected);
+        wanted_net
     }
     /// Starts warming up a sliced 2x `Quality` pipeline behind an active classic pipeline.
     fn try_start_pending_2x(&mut self, key: &Key, wanted_net: Option<Net>, frame: &Frame) {
@@ -4336,21 +4348,33 @@ impl Gpu {
         if !fits || !self.ensure_saved_slot(slot, key.settings.canvas) {
             return Ok(None);
         }
+        self.prepare_saved_restore(frame, raw, slot, key, source_ns, false)
+            .map(Some)
+    }
+    fn prepare_saved_restore(
+        &mut self,
+        frame: &Frame,
+        raw: u64,
+        slot: usize,
+        key: Key,
+        source_ns: Option<i64>,
+        reset_peak: bool,
+    ) -> ImageResult<Restore> {
         let (adopt, uploaded, wait) =
-            self.prepare_restore_endpoint(frame, &key, false, source_ns, false, true)?;
+            self.prepare_restore_endpoint(frame, &key, false, source_ns, reset_peak, true)?;
         self.uploaded_bytes += uploaded;
         self.quality.as_mut().unwrap().saved[slot].invalidate();
         trace_at(
             self.present_id + 1,
             format_args!("nn stored {} of {raw}", key.picture),
         );
-        Ok(Some(Restore {
+        Ok(Restore {
             slot,
             key,
             raw,
             adopt,
             wait,
-        }))
+        })
     }
     /// With the picture on screen (`on_screen`) drawn from `slot`: the finished picture that
     /// follows it goes to the other slot now, so the run of the one after it can start.
@@ -5312,40 +5336,16 @@ impl Gpu {
                 }
                 if dual_cold {
                     self.quality.as_mut().unwrap().pipeline.set_slot(2);
-                    let (key_a, _, _) = self
-                        .prepare_quality_key(
-                            &ep_a_frame,
-                            0,
-                            allow_gentle_cleanup,
-                            source_ns,
-                            reset_peak,
-                        )
-                        .map_err(|e| format!("dual endpoint A key: {e}"))?;
-                    let (adopt_a, up_a, wait_a) = self
-                        .prepare_restore_endpoint(
-                            &ep_a_frame,
-                            &key_a,
-                            false,
-                            source_ns,
-                            reset_peak,
-                            true,
-                        )
+                    self.update_quality_key(&mut base_a, source_ns, reset_peak, true);
+                    let r_a = self
+                        .prepare_saved_restore(&ep_a_frame, raw_a, 0, base_a, source_ns, reset_peak)
                         .map_err(|e| format!("dual endpoint A prepare: {e}"))?;
-                    self.uploaded_bytes += up_a;
-                    self.quality.as_mut().unwrap().saved[0].invalidate();
-                    let r_a = Restore {
-                        slot: 0,
-                        key: key_a,
-                        raw: raw_a,
-                        adopt: adopt_a,
-                        wait: wait_a,
-                    };
                     self.record_restore(cb, &r_a)?;
                     self.quality.as_mut().unwrap().pipeline.set_slot(f);
+                    self.update_quality_key(&mut base_b, source_ns, false, true);
                     let r_b = self
-                        .prepare_store(&ep_b_frame, raw_b, 1, source_ns, allow_gentle_cleanup)
-                        .map_err(|e| format!("dual endpoint B prepare: {e}"))?
-                        .ok_or_else(|| "dual endpoint B unavailable".to_string())?;
+                        .prepare_saved_restore(&ep_b_frame, raw_b, 1, base_b, source_ns, false)
+                        .map_err(|e| format!("dual endpoint B prepare: {e}"))?;
                     self.record_restore(cb, &r_b)?;
                     dual_restored = Some((r_a, r_b));
                 } else if let Some(r) = &prepared_miss {
@@ -5665,6 +5665,12 @@ fn paired_submit_gate(motion_failed: bool, pending: bool) -> PairedSubmitGate {
     }
 }
 
+fn apply_neural_decision(key: &mut Key, wanted: Option<Net>, pipeline_selected: bool) {
+    if !pipeline_selected {
+        key.set_neural(wanted.is_some(), wanted.is_some_and(Net::is_2x));
+    }
+}
+
 fn plan_entry_matches_decided(
     plan: Option<(Net, [u32; 2])>,
     decided: Option<(Net, [u32; 2])>,
@@ -5804,6 +5810,23 @@ mod tests {
         }));
         image_quality::request(&f, canvas, 0).unwrap()
     }
+    #[test]
+    fn dual_endpoints_keep_the_selected_pipeline_when_a_2x_plan_arrives() {
+        let a = big_key([1920, 1080], [2560, 1440]);
+        let b = big_key([1920, 1080], [2560, 1440]);
+        assert!(!a.settings.neural && !a.settings.edge);
+        let ready = Some(Net::Restore2xAnime);
+        let mut a_now = a.clone();
+        let mut b_now = b;
+        apply_neural_decision(&mut a_now, None, true);
+        apply_neural_decision(&mut b_now, ready, true);
+        assert!(!a_now.requires_pipeline(&a.settings));
+        assert!(!b_now.requires_pipeline(&a.settings));
+        apply_neural_decision(&mut b_now, ready, false);
+        assert!(b_now.settings.neural && b_now.settings.edge);
+        assert!(b_now.requires_pipeline(&a.settings));
+    }
+
     #[test]
     fn a_plan_that_cannot_keep_up_forgets_its_cached_costs() {
         // The restoration and the paired refusals on "could not keep up" share this helper.
