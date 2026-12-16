@@ -197,6 +197,47 @@ impl<'a> RefPic<'a> {
         self.window_clamped(p, (width, height), x, y, tw, th, scratch);
     }
 
+    /// Asks the processor to start loading the `w`x`h` samples of plane `p` (of `width`x`height`)
+    /// from `(x, y)`, clamped to the plane, without waiting: rows of bands not yet published are
+    /// skipped. Only a hint; nothing is read.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub(crate) fn prefetch(
+        &self,
+        p: usize,
+        (width, height): (usize, usize),
+        x: i32,
+        y: i32,
+        w: usize,
+        h: usize,
+    ) {
+        let Planes::Banded(decoded) = self.planes else {
+            return;
+        };
+        let (shift, stride) = decoded.band_geometry(p);
+        let mask = (1usize << shift) - 1;
+        let x0 = x.clamp(0, width as i32 - 1) as usize;
+        let x1 = (x + w as i32 - 1).clamp(0, width as i32 - 1) as usize;
+        let (y0, y1) = (
+            y.clamp(0, height as i32 - 1) as usize,
+            (y + h as i32 - 1).clamp(0, height as i32 - 1) as usize,
+        );
+        let mut y = y0;
+        while y <= y1 {
+            let band = y >> shift;
+            let Some(data) = decoded.band_plane_if_published(p, band) else {
+                return;
+            };
+            let end = (((band + 1) << shift) - 1).min(y1);
+            let mut at = (y & mask) * stride;
+            for _ in y..=end {
+                crate::simd::prefetch(&data[at + x0..=at + x1]);
+                at += stride;
+            }
+            y = end + 1;
+        }
+    }
+
     /// [`Self::window`] sample by sample, clamping every coordinate.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn window_clamped(

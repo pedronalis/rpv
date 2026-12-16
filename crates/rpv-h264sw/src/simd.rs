@@ -22,6 +22,24 @@ pub fn avx2() -> bool {
     })
 }
 
+/// Hints the processor to load the cache lines of the first and last sample of `s` (a row of a
+/// motion compensation window spans at most two lines). Nothing is read.
+#[inline(always)]
+pub fn prefetch(s: &[u16]) {
+    #[cfg(target_arch = "x86_64")]
+    if let (Some(first), Some(last)) = (s.first(), s.last()) {
+        use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+        // SAFETY: SSE is part of x86_64; prefetch never faults and both addresses are samples
+        // of `s`.
+        unsafe {
+            _mm_prefetch::<_MM_HINT_T0>((first as *const u16).cast());
+            _mm_prefetch::<_MM_HINT_T0>((last as *const u16).cast());
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = s;
+}
+
 /// `crate::mc::luma_block_impl`, with the 16 and 8 sample wide partitions
 /// through the AVX2 kernel of `luma`.
 #[allow(clippy::too_many_arguments)]

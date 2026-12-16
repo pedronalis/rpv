@@ -292,6 +292,17 @@ impl Decoded {
         }
     }
 
+    /// [`Self::band_plane`] without waiting: `None` while the band is not published.
+    #[inline]
+    pub(crate) fn band_plane_if_published(&self, p: usize, band: usize) -> Option<&[u16]> {
+        let band = self.bands.get(band)?.get()?;
+        Some(match p {
+            0 => &band.luma,
+            1 => &band.cb,
+            _ => &band.cr,
+        })
+    }
+
     /// Log2 of the rows per band and the row stride of plane `p`.
     #[inline]
     pub(crate) fn band_geometry(&self, p: usize) -> (u32, usize) {
