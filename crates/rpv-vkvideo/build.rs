@@ -161,6 +161,7 @@ fn main() {
             "blend",
             "synth_canvas",
             "warp_seed",
+            "camflow_zone",
             "warp_rows",
             "warp_cols",
             "est_search",
