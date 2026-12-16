@@ -228,3 +228,30 @@ fn keyframe_before_picks_last_i_picture_and_false_sync_does_not_stall() {
     s.finish(&mut out);
     assert_eq!(out.len(), 2);
 }
+
+#[test]
+fn pes_timestamp_goes_to_the_first_frame_starting_in_it() {
+    // After a seek the first PES starts inside an AC-3 frame and later PES
+    // boundaries never line up with frame starts (DVD: 768-byte frames in
+    // ~2 KB packets). A PES timestamp belongs to the first frame that starts
+    // inside that PES, as in FFmpeg's parsers.
+    let mut frame = vec![0x55; 768];
+    frame[..5].copy_from_slice(&[0x0b, 0x77, 0x00, 0x00, 0x14]);
+    let mut data = vec![0x55; 300];
+    for _ in 0..4 {
+        data.extend_from_slice(&frame);
+    }
+    let mut s = AudioSplitter::new(parse::Kind::Ac3);
+    let mut out = Vec::new();
+    for (k, chunk) in data.chunks(1000).enumerate() {
+        let ts = 90_000 * (k as i64 + 1);
+        s.feed(chunk, Some(ts), Some(ts), &mut out);
+    }
+    s.finish(&mut out);
+    let pts: Vec<Option<i64>> = out.iter().map(|frame| frame.1).collect();
+    // Frames start at 300, 1068, 1836 and 2604: in packets 1, 2, 2 and 3.
+    assert_eq!(pts.len(), 4);
+    assert_eq!(pts[1], Some(180_000));
+    assert!(pts[2].is_some());
+    assert_eq!(pts[3], Some(270_000));
+}

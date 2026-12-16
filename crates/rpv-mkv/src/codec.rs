@@ -87,7 +87,7 @@ fn pcm(bit_depth: u64, endian: &str) -> Codec {
     match bit_depth {
         8 => Codec::Other("pcm_u8".into()),
         16 | 0 if endian == "le" => Codec::Pcm,
-        24 | 32 => Codec::Other(format!("pcm_s{bit_depth}{endian}")),
+        24 | 32 | 64 => Codec::Other(format!("pcm_s{bit_depth}{endian}")),
         _ => Codec::Other(format!("pcm_s16{endian}")),
     }
 }
@@ -161,10 +161,13 @@ fn acm(private: &[u8]) -> (Codec, Option<Vec<u8>>) {
             8 => other("pcm_u8"),
             24 => other("pcm_s24le"),
             32 => other("pcm_s32le"),
+            64 => other("pcm_s64le"),
             _ => Codec::Pcm,
         },
         0x0002 => other("adpcm_ms"),
         0x0003 => other(if bits == 64 { "pcm_f64le" } else { "pcm_f32le" }),
+        0x0006 => other("pcm_alaw"),
+        0x0007 => other("pcm_mulaw"),
         0x0011 => other("adpcm_ima_wav"),
         0x0050 => Codec::Mp2,
         0x000a => other("wmavoice"),

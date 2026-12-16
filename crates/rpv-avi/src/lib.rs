@@ -591,7 +591,7 @@ impl AviDemuxer {
                 let sub = &body[18 + 6..18 + 22];
                 let mut guid = [0u8; 16];
                 guid.copy_from_slice(sub);
-                if let Some(c) = codec::guid(&guid) {
+                if let Some(c) = codec::guid(&guid, bits) {
                     codec = c;
                 } else {
                     let tag = le16(&guid, 0);

@@ -2,7 +2,8 @@
 //!
 //! Matroska writes `A_PCM/INT/LIT`, `A_PCM/INT/BIG` and `A_PCM/FLOAT/IEEE`; MP4 and QuickTime
 //! use `sowt`, `twos`, `in24`, `in32`, `fl32`, `fl64` and the flagged `lpcm` sample entry; Blu-ray
-//! transports `pcm_bluray` in MPEG-TS. This crate turns every one of those byte layouts into the
+//! transports `pcm_bluray` in MPEG-TS and DVD `pcm_dvd` in MPEG-PS; WAVE-based containers add
+//! G.711 A-law and µ-law and 64 bit integers. This crate turns every one of those byte layouts into the
 //! signed integer (or floating point) samples the rest of the player uses.
 //!
 //! [`AudioFrame`] carries `f32` in `-1.0..=1.0`, as required by `rpv-core`. The native API
@@ -44,6 +45,14 @@ pub enum SampleFormat {
     F32Be,
     F64Le,
     F64Be,
+    /// 64 bit integers. The native API returns them as `f32` (no consumer needs 64 bit integers).
+    S64Le,
+    S64Be,
+    /// G.711 A-law and µ-law: one byte per sample, expanded to 16 bit linear.
+    ALaw,
+    MuLaw,
+    /// DVD LPCM: a three byte header in every packet selects 16/20/24 bit big-endian samples.
+    Dvd,
     /// Blu-ray LPCM: a four byte header in every packet selects 16/24 bit big-endian samples.
     BluRay,
 }
@@ -72,6 +81,11 @@ impl SampleFormat {
             "pcm_f32be" => Some(Self::F32Be),
             "pcm_f64le" => Some(Self::F64Le),
             "pcm_f64be" => Some(Self::F64Be),
+            "pcm_s64le" => Some(Self::S64Le),
+            "pcm_s64be" => Some(Self::S64Be),
+            "pcm_alaw" => Some(Self::ALaw),
+            "pcm_mulaw" => Some(Self::MuLaw),
+            "pcm_dvd" => Some(Self::Dvd),
             "pcm_bluray" => Some(Self::BluRay),
             _ => None,
         };
@@ -84,27 +98,33 @@ impl SampleFormat {
         }
     }
 
-    /// Bytes occupied by one sample, or zero for the self-describing Blu-ray stream.
+    /// DVD and Blu-ray LPCM describe their geometry in every packet.
+    pub fn self_describing(self) -> bool {
+        matches!(self, Self::BluRay | Self::Dvd)
+    }
+
+    /// Bytes occupied by one sample, or zero for the self-describing DVD and Blu-ray streams.
     pub fn bytes_per_sample(self) -> usize {
         match self {
-            Self::U8 | Self::S8 => 1,
+            Self::U8 | Self::S8 | Self::ALaw | Self::MuLaw => 1,
             Self::U16Le | Self::U16Be | Self::S16Le | Self::S16Be => 2,
             Self::U24Le | Self::U24Be | Self::S24Le | Self::S24Be => 3,
             Self::U32Le | Self::U32Be | Self::S32Le | Self::S32Be | Self::F32Le | Self::F32Be => 4,
-            Self::F64Le | Self::F64Be => 8,
-            Self::BluRay => 0,
+            Self::F64Le | Self::F64Be | Self::S64Le | Self::S64Be => 8,
+            Self::Dvd | Self::BluRay => 0,
         }
     }
 
-    /// Significant bits in one sample, or zero for the self-describing Blu-ray stream.
+    /// Significant bits in one decoded sample, or zero for the self-describing DVD and Blu-ray
+    /// streams. G.711 expands to 16 bit.
     pub fn bits_per_sample(self) -> u32 {
         match self {
             Self::U8 | Self::S8 => 8,
-            Self::U16Le | Self::U16Be | Self::S16Le | Self::S16Be => 16,
+            Self::U16Le | Self::U16Be | Self::S16Le | Self::S16Be | Self::ALaw | Self::MuLaw => 16,
             Self::U24Le | Self::U24Be | Self::S24Le | Self::S24Be => 24,
             Self::U32Le | Self::U32Be | Self::S32Le | Self::S32Be | Self::F32Le | Self::F32Be => 32,
-            Self::F64Le | Self::F64Be => 64,
-            Self::BluRay => 0,
+            Self::F64Le | Self::F64Be | Self::S64Le | Self::S64Be => 64,
+            Self::Dvd | Self::BluRay => 0,
         }
     }
 
@@ -133,6 +153,11 @@ impl SampleFormat {
             Self::F32Be => "pcm_f32be",
             Self::F64Le => "pcm_f64le",
             Self::F64Be => "pcm_f64be",
+            Self::S64Le => "pcm_s64le",
+            Self::S64Be => "pcm_s64be",
+            Self::ALaw => "pcm_alaw",
+            Self::MuLaw => "pcm_mulaw",
+            Self::Dvd => "pcm_dvd",
             Self::BluRay => "pcm_bluray",
         }
     }
@@ -167,7 +192,7 @@ pub struct NativeFrame {
     pub pts: i64,
     pub sample_rate: u32,
     pub channels: u16,
-    /// 8, 16, 24, 32 or 64; 0 is never produced.
+    /// 8, 16, 20, 24, 32 or 64; 0 is never produced.
     pub bits_per_sample: u32,
     pub samples: NativeSamples,
 }
@@ -184,6 +209,11 @@ pub struct Decoder {
     time_base: Rational,
     next_pts: Option<i64>,
     pending: VecDeque<AudioFrame>,
+    /// DVD LPCM bytes of a 20/24 bit block that started in the previous packet.
+    dvd_leftover: Vec<u8>,
+    dvd_block: usize,
+    /// Speaker mask of the last Blu-ray packet header.
+    bluray_mask: Option<u64>,
 }
 
 impl Decoder {
@@ -196,10 +226,10 @@ impl Decoder {
     /// Builds a decoder with an explicit format, useful for containers that carry the flags
     /// outside the stream description.
     pub fn with_format(stream: &CoreStreamInfo, format: SampleFormat) -> Result<Self> {
-        if format != SampleFormat::BluRay && stream.sample_rate == 0 {
+        if !format.self_describing() && stream.sample_rate == 0 {
             return Err(Error::Invalid("PCM stream without sample rate".into()));
         }
-        if format != SampleFormat::BluRay && stream.channels == 0 {
+        if !format.self_describing() && stream.channels == 0 {
             return Err(Error::Invalid("PCM stream without channels".into()));
         }
         if stream.time_base.num <= 0 || stream.time_base.den <= 0 {
@@ -212,6 +242,9 @@ impl Decoder {
             time_base: stream.time_base,
             next_pts: None,
             pending: VecDeque::new(),
+            dvd_leftover: Vec::new(),
+            dvd_block: 0,
+            bluray_mask: None,
         })
     }
 
@@ -234,9 +267,15 @@ impl Decoder {
         })
     }
 
-    fn decode(&self, data: &[u8]) -> Result<(u32, u16, u32, NativeSamples)> {
-        if self.format == SampleFormat::BluRay {
-            return decode_bluray(data);
+    fn decode(&mut self, data: &[u8]) -> Result<(u32, u16, u32, NativeSamples)> {
+        match self.format {
+            SampleFormat::BluRay => {
+                let (decoded, mask) = decode_bluray(data)?;
+                self.bluray_mask = Some(mask);
+                return Ok(decoded);
+            }
+            SampleFormat::Dvd => return self.decode_dvd(data),
+            _ => {}
         }
         let bytes = self.format.bytes_per_sample();
         let frame_bytes = bytes * self.channels as usize;
@@ -246,6 +285,29 @@ impl Decoder {
         }
         let bits = self.format.bits_per_sample();
         let total = samples * self.channels as usize;
+        if matches!(self.format, SampleFormat::S64Le | SampleFormat::S64Be) {
+            // As FFmpeg's s64 to float conversion: round to f32, then scale by 2^-63 exactly.
+            let scale = 1.0 / 9_223_372_036_854_775_808.0f32;
+            let values = data[..total * 8]
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|&chunk| {
+                    let value = if self.format == SampleFormat::S64Le {
+                        i64::from_le_bytes(chunk)
+                    } else {
+                        i64::from_be_bytes(chunk)
+                    };
+                    value as f32 * scale
+                })
+                .collect();
+            return Ok((
+                self.sample_rate,
+                self.channels,
+                bits,
+                NativeSamples::Float(values),
+            ));
+        }
         if self.format.is_float() {
             if bytes == 4 {
                 let mut values = Vec::with_capacity(total);
@@ -293,7 +355,54 @@ impl Decoder {
                 | SampleFormat::S32Le
                 | SampleFormat::F32Le
                 | SampleFormat::F64Le
+                | SampleFormat::S64Le
         )
+    }
+
+    /// DVD LPCM packet: three header bytes, then big-endian samples. 20 and 24 bit samples come
+    /// in groups (the high 16 bits of each sample, then their low bits) and a block of groups
+    /// may continue in the next packet, as FFmpeg's `pcm_dvd` decoder keeps it.
+    fn decode_dvd(&mut self, data: &[u8]) -> Result<(u32, u16, u32, NativeSamples)> {
+        if data.len() < 3 {
+            return Err(Error::Invalid("short DVD PCM packet".into()));
+        }
+        let bits = 16 + u32::from((data[1] >> 6) & 3) * 4;
+        if bits == 28 {
+            return Err(Error::Invalid("reserved DVD PCM depth".into()));
+        }
+        let sample_rate = [48_000, 96_000, 44_100, 32_000][usize::from((data[1] >> 4) & 3)];
+        let channels = 1 + usize::from(data[1] & 7);
+        // Groups hold four samples (two for mono); a block covers every channel equally often.
+        let (group, groups) = match channels {
+            _ if bits == 16 => (channels, 1),
+            1 => (2, 2),
+            2 | 4 => (4, 1),
+            8 => (4, 2),
+            _ => (4, channels),
+        };
+        let group_bytes = group * 2 + group * (bits as usize - 16) / 8;
+        let block = groups * group_bytes;
+        if self.dvd_block != block {
+            self.dvd_leftover.clear();
+            self.dvd_block = block;
+        }
+        let mut bytes = std::mem::take(&mut self.dvd_leftover);
+        bytes.extend_from_slice(&data[3..]);
+        let whole = bytes.len() / block * block;
+        self.dvd_leftover = bytes[whole..].to_vec();
+        let mut out = Vec::with_capacity(whole / block * groups * group);
+        for chunk in bytes[..whole].chunks_exact(group_bytes) {
+            let (high, low) = chunk.split_at(group * 2);
+            for (index, word) in high.as_chunks::<2>().0.iter().enumerate() {
+                let high = i32::from(i16::from_be_bytes(*word));
+                out.push(match bits {
+                    16 => high,
+                    20 => (high << 4) | i32::from((low[index / 2] >> (4 - 4 * (index % 2))) & 0x0f),
+                    _ => (high << 8) | i32::from(low[index]),
+                });
+            }
+        }
+        Ok((sample_rate, channels as u16, bits, NativeSamples::Int(out)))
     }
 
     /// Converts a sample count to the stream time base, truncating like the FFmpeg bridge.
@@ -335,6 +444,11 @@ impl AudioDecoder for Decoder {
     fn flush(&mut self) {
         self.pending.clear();
         self.next_pts = None;
+        self.dvd_leftover.clear();
+    }
+
+    fn channel_mask(&self) -> Option<u64> {
+        self.bluray_mask
     }
 }
 
@@ -360,10 +474,39 @@ fn read_int(bytes: &[u8], format: SampleFormat) -> i32 {
         }
         SampleFormat::S32Le => i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
         SampleFormat::S32Be => i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+        SampleFormat::ALaw => alaw(bytes[0]),
+        SampleFormat::MuLaw => mulaw(bytes[0]),
+        SampleFormat::S64Le | SampleFormat::S64Be => unreachable!("64 bit uses the float path"),
         SampleFormat::F32Le | SampleFormat::F32Be | SampleFormat::F64Le | SampleFormat::F64Be => {
             unreachable!("float formats use the float path")
         }
-        SampleFormat::BluRay => unreachable!("Blu-ray uses its header path"),
+        SampleFormat::Dvd | SampleFormat::BluRay => unreachable!("LPCM uses its header path"),
+    }
+}
+
+/// G.711 A-law to 16 bit linear (ITU-T G.711): even bits inverted, 3 bit segment, 4 bit step.
+fn alaw(byte: u8) -> i32 {
+    let value = byte ^ 0x55;
+    let step = i32::from(value & 0x0f) * 2 + 1;
+    let magnitude = match (value & 0x70) >> 4 {
+        0 => step << 3,
+        segment => (step + 32) << (segment + 2),
+    };
+    if value & 0x80 != 0 {
+        magnitude
+    } else {
+        -magnitude
+    }
+}
+
+/// G.711 µ-law to 16 bit linear (ITU-T G.711): all bits inverted, biased by 0x84.
+fn mulaw(byte: u8) -> i32 {
+    let value = !byte;
+    let biased = ((i32::from(value & 0x0f) << 3) + 0x84) << ((value & 0x70) >> 4);
+    if value & 0x80 != 0 {
+        0x84 - biased
+    } else {
+        biased - 0x84
     }
 }
 
@@ -405,14 +548,16 @@ fn read_f64(bytes: &[u8], big_endian: bool) -> f64 {
 }
 
 /// Blu-ray LPCM packet: four header bytes, then an even number of big-endian source channels.
-fn decode_bluray(data: &[u8]) -> Result<(u32, u16, u32, NativeSamples)> {
+/// Decodes one Blu-ray LPCM packet; also returns the header's speaker mask (FFmpeg's layouts).
+fn decode_bluray(data: &[u8]) -> Result<((u32, u16, u32, NativeSamples), u64)> {
     if data.len() < 4 {
         return Err(Error::Invalid("short Blu-ray PCM packet".into()));
     }
     let header = &data[..4];
-    let bits = [0u32, 16, 20, 24][(header[3] >> 6) as usize];
-    if bits != 16 && bits != 24 {
-        return Err(Error::Unsupported(format!("Blu-ray PCM depth {bits}")));
+    // 20 bit samples travel in 24 bit words and decode as such, as in FFmpeg.
+    let bits = [0u32, 16, 24, 24][(header[3] >> 6) as usize];
+    if bits == 0 {
+        return Err(Error::Invalid("reserved Blu-ray PCM depth".into()));
     }
     let sample_rate = match header[2] & 0x0f {
         1 => 48_000,
@@ -424,15 +569,17 @@ fn decode_bluray(data: &[u8]) -> Result<(u32, u16, u32, NativeSamples)> {
             )));
         }
     };
-    let channels = match header[2] >> 4 {
-        1 => 1,
-        3 => 2,
-        4 | 5 => 3,
-        6 | 7 => 4,
-        8 => 5,
-        9 => 6,
-        10 => 7,
-        11 => 8,
+    let (channels, mask) = match header[2] >> 4 {
+        1 => (1, 0x4),
+        3 => (2, 0x3),
+        4 => (3, 0x7),
+        5 => (3, 0x103),
+        6 => (4, 0x107),
+        7 => (4, 0x603),
+        8 => (5, 0x607),
+        9 => (6, 0x60f),
+        10 => (7, 0x637),
+        11 => (8, 0x63f),
         other => {
             return Err(Error::Invalid(format!(
                 "reserved Blu-ray PCM channel layout {other}"
@@ -464,7 +611,10 @@ fn decode_bluray(data: &[u8]) -> Result<(u32, u16, u32, NativeSamples)> {
             debug_assert!(usize::from(output) < channels);
         }
     }
-    Ok((sample_rate, channels as u16, bits, NativeSamples::Int(out)))
+    Ok((
+        (sample_rate, channels as u16, bits, NativeSamples::Int(out)),
+        mask,
+    ))
 }
 
 /// `(output channel, source slot)` pairs for each Blu-ray layout, in interleaved order.
