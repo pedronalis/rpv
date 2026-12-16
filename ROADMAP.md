@@ -4,7 +4,7 @@
 
 <a id="english"></a>
 
-This roadmap lists the next improvements planned after `v2026.12.3`. Priorities follow real playback issues seen on anime, movies, and varied hardware, rather than fixed calendar dates.
+This roadmap lists the next improvements planned after `v0.2.1`. Priorities follow real playback issues seen on anime, movies, and varied hardware, rather than fixed calendar dates.
 
 ## 1. Camera motion mode (`Câmera`)
 
@@ -28,10 +28,9 @@ This roadmap lists the next improvements planned after `v2026.12.3`. Priorities 
 - Show the nearest keyframe right away while decoding forward to the exact target timestamp on long-GOP HEVC and 10-bit H.264 (Hi10) files, instead of freezing the last picture during a long seek.
 - Silence stale audio packets during seeks and track changes so repeated audio snippets never play over transitions.
 
-## 5. DVD, 4K HDR, and tight-VRAM safety
+## 5. DVD and 4K HDR pacing
 
 - Measure and tune GPU frame budgets specifically for 480p/540p/576p (DVD) and 4K HDR playback on high-refresh monitors.
-- Step down gracefully under tight GPU memory rather than hitting `ERROR_OUT_OF_DEVICE_MEMORY` when another application shares VRAM.
 
 ## 6. Windows and Linux platform polish
 
@@ -44,7 +43,7 @@ This roadmap lists the next improvements planned after `v2026.12.3`. Priorities 
 
 <a id="português"></a>
 
-Este roadmap reúne os próximos passos planejados depois da `v2026.12.3`. A ordem segue os problemas reais encontrados em animes, filmes e placas diferentes, sem datas fixas.
+Este roadmap reúne os próximos passos planejados depois da `v0.2.1`. A ordem segue os problemas reais encontrados em animes, filmes e placas diferentes, sem datas fixas.
 
 ## 1. Melhorias no modo Câmera
 
@@ -68,10 +67,9 @@ Este roadmap reúne os próximos passos planejados depois da `v2026.12.3`. A ord
 - Exibir o quadro-chave mais próximo imediatamente enquanto decodifica até o ponto exato em HEVC de GOP longo e H.264 10-bit (Hi10), sem congelar a imagem durante buscas demoradas.
 - Cortar sobras de áudio antigo durante buscas e trocas de faixa para não repetir trechos curtos de som.
 
-## 5. DVD, 4K HDR e uso seguro em VRAM justa
+## 5. Ritmo em DVD e 4K HDR
 
 - Medir e ajustar os orçamentos de quadro para 480p/540p/576p (DVD) e 4K HDR em taxas de atualização altas.
-- Recuar modos pesados automaticamente quando a memória livre da placa estiver perto do limite, evitando falhas de alocação (`ERROR_OUT_OF_DEVICE_MEMORY`) com outros programas abertos.
 
 ## 6. Acabamento no Windows e Linux
 

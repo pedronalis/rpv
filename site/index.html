@@ -3,21 +3,21 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>rpv | Local Anime Video Player with Vulkan 2x Restoration &amp; Grain Preservation</title>
-  <meta name="description" content="rpv is a local Windows 10/11 and Linux anime video player built in Rust and Vulkan 1.3: real-time 2x neural restoration, grain preservation, and camera-aware frame interpolation with an interactive 1440p comparison.">
+  <title>rpv | Local Video Player for Movies, Series &amp; Anime with Vulkan Restoration</title>
+  <meta name="description" content="rpv is a local Windows 10/11 and Linux video player for movies, series and anime, built in Rust and Vulkan 1.3. It cleans compression damage on any video and keeps the grain, redraws anime at 2x in real time, and smooths camera pans. Interactive 1440p comparison included.">
   <link rel="canonical" href="https://pedronalis.github.io/rpv/">
   <link rel="icon" type="image/svg+xml" href="assets/favicon.svg">
   <meta name="google-site-verification" content="Rg0KQNUtUpZ5KAF1kW5YaAchc1JVBvzHSTTlW3v5wJs">
-  <meta property="og:title" content="rpv | Local Anime Video Player in Rust &amp; Vulkan">
-  <meta property="og:description" content="Clean compression artifacts and redraw 480p and 720p anime contours at 2x on your GPU while keeping native animation grain intact.">
+  <meta property="og:title" content="rpv | Local Video Player for Movies, Series &amp; Anime">
+  <meta property="og:description" content="Clean compression damage from movies, series and anime on your GPU while keeping the grain, and redraw 480p and 720p anime at 2x.">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://pedronalis.github.io/rpv/">
   <meta property="og:image" content="https://pedronalis.github.io/rpv/assets/og-preview.png">
   <meta property="og:image:width" content="1280">
   <meta property="og:image:height" content="640">
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="rpv | Local Anime Video Player in Rust &amp; Vulkan">
-  <meta name="twitter:description" content="Clean compression artifacts and redraw 480p and 720p anime contours at 2x on your GPU while keeping native animation grain intact.">
+  <meta name="twitter:title" content="rpv | Local Video Player for Movies, Series &amp; Anime">
+  <meta name="twitter:description" content="Clean compression damage from movies, series and anime on your GPU while keeping the grain, and redraw 480p and 720p anime at 2x.">
   <meta name="twitter:image" content="https://pedronalis.github.io/rpv/assets/og-preview.png">
   <script type="application/ld+json">
   {
@@ -45,6 +45,7 @@
           "priceCurrency": "USD"
         },
         "featureList": [
+          "Shader cleanup of blocks, banding and ringing on any video, with the grain kept",
           "Real-time 2x Vulkan neural anime restoration with grain preservation",
           "Camera-aware motion interpolation alongside Full RIFE 4.26 mode",
           "Native Rust demuxers, software decoders, and Vulkan Video hardware decode",
@@ -412,7 +413,7 @@
             <text x="38" y="25.5" fill="#F3F1EC" font-family="Georgia, 'Times New Roman', serif" font-size="25">rpv</text>
           </svg>
         </div>
-        <h1 class="tagline">Local anime video player for Windows and Linux with real-time Vulkan restoration.</h1>
+        <h1 class="tagline">Local video player for movies, series and anime on Windows and Linux, with real-time Vulkan restoration.</h1>
       </div>
       <div class="actions">
         <a class="btn primary" href="https://github.com/pedronalis/rpv/releases/latest/download/rpv-setup.exe">Windows installer</a>
@@ -448,8 +449,8 @@
         <p>Built-in Rust demuxers and software decoders paired with Vulkan Video hardware decoding for H.264, HEVC, AV1, and VP9, with zero external codec packs.</p>
       </div>
       <div class="card">
-        <h2>Grain-Preserving Redraw</h2>
-        <p>Custom Rust and WGSL neural models clean blocks, banding, and ringing while keeping native animation grain intact.</p>
+        <h2>Grain-Preserving Cleanup</h2>
+        <p>Shader passes clean blocks, banding, and ringing on movies, series, and anime while keeping the grain. On anime, custom Rust and WGSL neural models also redraw the picture at 2x.</p>
         <p><a href="vs/anime4k.html" style="color: var(--accent)">Compare with mpv + Anime4K</a></p>
       </div>
       <div class="card">

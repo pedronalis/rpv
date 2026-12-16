@@ -15,9 +15,11 @@
   <a href="https://ko-fi.com/pedronalis"><img alt="Apoiar o rpv no Ko-fi" src="https://img.shields.io/badge/Ko--fi-Apoiar%20o%20rpv-ecb86e?style=flat-square&logo=ko-fi&logoColor=ecb86e&labelColor=0b0b0c"></a>
 </p>
 
-# rpv: player de anime para Windows e Linux que limpa a compressão na placa de vídeo
+# rpv: player de filmes, séries e animes que limpa a compressão na placa de vídeo
 
-O rpv toca os animes que já estão no seu disco e usa a placa de vídeo para reduzir o estrago da compressão: blocos, faixas e halos diminuem, o grão fica, e a imagem pode ser redesenhada no dobro do tamanho. O modo Câmera suaviza as panorâmicas sem deformar o desenho. É um instalador de 42,8 MiB para Windows 10/11 ou um AppImage de 35,1 MiB para Linux, sem montar shader no mpv. GPL-3.0-or-later, sem anúncio e sem telemetria. Baixe pela [última versão](https://github.com/pedronalis/rpv/releases/latest). Comparador antes e depois: [pedronalis.github.io/rpv](https://pedronalis.github.io/rpv/).
+O rpv toca os vídeos que já estão no seu computador (filmes, séries, animes, rip de DVD antigo) e usa a placa de vídeo para limpar o estrago da compressão. Os blocos, as faixas e os halos diminuem, e o grão continua lá. Em anime ele vai além e pode redesenhar a imagem no dobro do tamanho com uma rede que a gente mesmo treinou. O modo Câmera suaviza as panorâmicas, e no anime o desenho continua trocando no tempo dele.
+
+É um instalador de 49,0 MiB para Windows 10/11 ou um AppImage de 41,6 MiB para Linux, sem precisar montar shader no mpv. GPL-3.0-or-later, sem anúncio e sem telemetria. Baixe pela [última versão](https://github.com/pedronalis/rpv/releases/latest) ou veja antes o [comparador antes e depois](https://pedronalis.github.io/rpv/).
 
 ## Baixar e ver funcionando
 
@@ -34,6 +36,18 @@ https://github.com/user-attachments/assets/54205dc0-38c2-45b1-9b82-9be3327b5637
 
 <p align="center"><sub>Modo Câmera: Original (24 fps) vs rpv Câmera (60 fps) em panorâmica contínua.</sub></p>
 
+## Filmes, séries e animes
+
+O rpv toca qualquer vídeo do seu computador e confere sozinho se o arquivo é anime, porque algumas partes, por enquanto, só rodam em anime.
+
+| | Filmes, séries e outros vídeos | Animes |
+|---|---|---|
+| Reprodução, legendas e decodificação na placa | Sim | Sim |
+| Limpeza por shaders (blocos, faixas e halos, com o grão mantido) | Sim | Sim |
+| Limpeza e redesenho 2x pela rede neural | Ainda não, a rede de filmes está nos [próximos passos](#próximos-passos) | Sim |
+| Movimento Leve e Câmera | Sim | Sim |
+| Movimento Completa (RIFE 4.26) | Ainda não, roda o Câmera no lugar | Sim |
+
 ## rpv, mpv + Anime4K, SVP e madVR: qual a diferença
 
 O rpv é um player completo, com restauração e movimento embutidos. O Anime4K é um conjunto de shaders GLSL que você carrega no mpv. O SVP acrescenta interpolação de quadros a um player que você já tem, e o madVR é um renderizador DirectShow que roda dentro do MPC-HC ou de outro player compatível. Não encontramos um teste publicado dos quatro programas nas mesmas condições, então a tabela fica no que cada projeto documenta. Os dados dos outros programas vêm das páginas oficiais e dos arquivos de lançamento, lidos em 14/12/2026.
@@ -42,7 +56,7 @@ O rpv é um player completo, com restauração e movimento embutidos. O Anime4K 
 |---|---|---|---|---|
 | O que é | Player para arquivos locais, com restauração e interpolação dentro dele | Player mpv mais o Anime4K, um conjunto de shaders GLSL de ampliação e redução de ruído | Interpolação de quadros (RIFE, NVIDIA Optical Flow) que se encaixa em outros players | Renderizador DirectShow; o changelog lista escala NGU e a opção "reduce compression artifacts" |
 | Instalação | Um instalador ou AppImage, restauração ligada na primeira abertura | Instalar o mpv e depois os shaders, seguindo as instruções GLSL do Anime4K | Instalar o SVP e um player compatível (VLC ou mpv no Linux; VLC, IINA ou mpv no macOS) | Descompactar, rodar `install.bat` como administrador e escolher o madVR como renderizador no player |
-| Fonte que ele mira | Anime comprimido; as cenas de demonstração são 480p e 720p | Anime 1080p nativo; o README do Anime4K diz que ele não é otimizado para 720p, 480p nem DVD | Interpolação de quadros para vídeos em geral | Qualquer vídeo |
+| Fonte que ele mira | Anime comprimido no redesenho pela rede (as cenas de demonstração são 480p e 720p); a limpeza por shaders roda em qualquer vídeo | Anime 1080p nativo; o README do Anime4K diz que ele não é otimizado para 720p, 480p nem DVD | Interpolação de quadros para vídeos em geral | Qualquer vídeo |
 | Sistemas | Windows 10/11 64 bits; Linux x86_64 com glibc 2.35+; placa com Vulkan 1.3 | mpv: Linux, Windows 10 1607+, macOS 10.15+; o mpv.io lista também Android e BSDs. O Anime4K tem guias para mpv, Plex e IINA | Windows 10+, macOS 13+, Linux; apps de iOS, Android e TV vendidos à parte | Windows (DirectShow); placa com Direct3D 9 |
 | Preço e licença | Grátis, GPL-3.0-or-later | Grátis; mpv GPLv2+, Anime4K MIT | US$ 12,99 vitalício por computador Windows ou macOS, teste de 30 dias | Download gratuito em madshi.net; EULA de uso pessoal, sem código-fonte |
 | Motor | Demuxers e decodificadores próprios em Rust, sem FFmpeg; Vulkan 1.3 em rgba16f | FFmpeg e libplacebo | Funciona ao lado do player que você escolher | Direct3D; a versão mais recente no madVR.zip é a v0.92.17 |
@@ -50,24 +64,26 @@ O rpv é um player completo, com restauração e movimento embutidos. O Anime4K 
 ## Quando mpv, SVP ou madVR são a melhor escolha (alternativas)
 
 - **mpv** roda no macOS, no Android e em BSDs, onde o rpv não tem versão. Se a maior parte dos seus arquivos é 1080p nativo, a fonte para a qual o Anime4K foi feito, o mpv com Anime4K, onde houver suporte, atende melhor, e o mpv deixa carregar seus próprios shaders GLSL com `--glsl-shaders`.
-- **SVP** atende melhor se você quer interpolação para qualquer vídeo, não só anime, se assiste no macOS ou se quer o movimento suavizado no celular ou na TV pelos apps vendidos à parte. Ele também oferece NVIDIA Optical Flow e suporte a HDR.
+- **SVP** atende melhor se você quer interpolação RIFE em filmes e live-action, onde o modo Completa do rpv ainda não roda, se assiste no macOS ou se quer o movimento suavizado no celular ou na TV pelos apps vendidos à parte. Ele também oferece NVIDIA Optical Flow e suporte a HDR.
 - **madVR** atende melhor se você já usa o MPC-HC no Windows e depende dos ajustes de mapeamento de HDR e de calibração de tela dele.
-- **Limites do próprio rpv:** precisa de placa com Vulkan 1.3, não tem versão para macOS, e o instalador do Windows ainda não tem assinatura Authenticode, então o SmartScreen avisa na primeira vez. O autor mediu 4,3 ms por passada de restauração 2x numa RTX 3080 Ti no Linux Wayland; não encontramos teste comparativo contra os programas acima.
+- **Limites do próprio rpv:** precisa de placa com Vulkan 1.3, não tem versão para macOS, e o instalador do Windows ainda não tem assinatura Authenticode, então o SmartScreen avisa na primeira vez. Medimos 4,3 ms por passada de restauração 2x numa RTX 3080 Ti no Linux Wayland; não encontramos teste comparativo contra os programas acima.
 
 ## O que ele faz
 
-- **Toca arquivos de vídeo locais sem FFmpeg.** Demuxers e decodificadores próprios em Rust lidam com formatos e trilhas atuais ou antigos sem depender do FFmpeg.
+- **Toca arquivos de vídeo locais sem FFmpeg.** Demuxers e decodificadores próprios em Rust lidam com formatos e trilhas atuais ou antigos sem depender do FFmpeg. Música também toca, com a capa do álbum.
 - **Decodifica na placa de vídeo.** Usa decodificação em hardware via Vulkan Video quando disponível, passando automaticamente para os decodificadores próprios quando necessário.
+- **Limpa qualquer vídeo.** Os shaders reduzem blocos, faixas e halos e mantêm o grão, seja filme, série ou anime.
 - **Restaura anime.** Redes neurais próprias reduzem blocos, faixas e halos de episódios comprimidos, mantêm o grão e podem redesenhar a imagem no dobro do tamanho. Uma passada 2x leva 4,3 ms numa RTX 3080 Ti, e a abertura a quente fica entre 0,6 e 1,0 s.
-- **Panorâmica suave sem deformar o desenho.** O modo Câmera move entre os quadros só o que acompanha a câmera; o desenho continua trocando no tempo dele. O modo Completa roda os pesos do RIFE 4.26 para quando você quer tudo interpolado.
+- **Panorâmica suave sem deformar o desenho.** O modo Câmera move entre os quadros só o que acompanha a câmera; o desenho continua trocando no tempo dele. O modo Completa roda os pesos do RIFE 4.26 em anime, para quando você quer tudo interpolado.
+- **Os controles de sempre.** Capítulos, velocidade de 0,25x a 4x, avanço quadro a quadro e atraso de áudio e de legenda.
 - **Legendas desenhadas pelo rpv.** ASS/SSA com os estilos, SRT, WebVTT, PGS, VobSub e DVB.
 - **Quatro idiomas.** English, Português, 简体中文 e 日本語, escolhidos no instalador e nas configurações.
 
 ## Feito do zero, sem FFmpeg
 
-- **Demuxers e decodificadores próprios em Rust:** MKV, WebM, MP4, AVI, TS, VOB, WMV, FLV, Ogg; H.264 (incluindo Hi10p 10 bits), HEVC, AV1, VP9, MPEG-2, DivX/Xvid; AAC, AC-3, DTS, TrueHD, FLAC, Opus e outros.
+- **Demuxers e decodificadores próprios em Rust:** MKV, WebM, MP4, MOV, AVI, TS/M2TS, VOB, WMV, FLV, Ogg; H.264 (incluindo Hi10p 10 bits), HEVC, AV1, VP9, VP8, MPEG-2, DivX/Xvid, VC-1, ProRes, DNxHD, Theora; AAC, AC-3, DTS, TrueHD, FLAC, Opus, MP3, Vorbis, PCM, ALAC, WMA e outros.
 - **Decodificação em hardware via Vulkan Video:** H.264, HEVC, AV1 e VP9 passam pelo Vulkan Video (`ash`), com queda automática para os decodificadores próprios em Rust quando a placa não suporta.
-- **Pipeline neural próprio em WGSL/SPIR-V:** `Restore1xAnime` e `Restore2xAnime` rodam em pipeline linear `rgba16f` no Vulkan (com aceleração INT8 por matriz cooperativa quando disponível), dividindo o orçamento de quadro com a interpolação de movimento.
+- **Pipeline neural próprio em WGSL/SPIR-V:** `Restore1xAnime`, `Restore2xAnime` e a rede de câmera CamFlow rodam em pipeline linear `rgba16f` no Vulkan (com aceleração INT8 por matriz cooperativa quando disponível), dividindo o orçamento de quadro com a interpolação de movimento.
 - **Legendas e interface próprias:** renderizador próprio de ASS/SSA, SRT, WebVTT, PGS, VobSub e DVB direto em overlays na GPU.
 
 ## Requisitos
@@ -77,20 +93,20 @@ O rpv é um player completo, com restauração e movimento embutidos. O Anime4K 
 
 ## Instalar
 
-**Windows:** baixe o `rpv-setup.exe` (42,8 MiB) e abra. Na página da versão também tem um zip portátil de 35,7 MiB.
+**Windows:** baixe o `rpv-setup.exe` (49,0 MiB) e abra. Na página da versão também tem um zip portátil de 42,1 MiB.
 
 Como o instalador ainda não tem certificado Authenticode, o SmartScreen avisa na primeira vez: clique em **Mais informações** e depois em **Executar assim mesmo**.
 
 <p align="center"><img alt="Instalador do rpv" src="docs/readme/setup-pt.png" width="560"></p>
 
-**Linux:** baixe o `rpv-x86_64.AppImage` (35,1 MiB):
+**Linux:** baixe o `rpv-x86_64.AppImage` (41,6 MiB):
 
 ```sh
 chmod +x rpv-x86_64.AppImage
 ./rpv-x86_64.AppImage
 ```
 
-A primeira abertura já vem com a restauração ligada, como no Windows. As configurações ficam em `~/.config/rpv/rpv.conf`.
+Como no Windows, o primeiro vídeo já abre com a restauração ligada. Enquanto ele toca, o rpv mede o quanto a placa está ocupada e, se ela não der conta, baixa sozinho primeiro o movimento e depois a imagem. Se você já tinha escolhido os ajustes, ele não mexe. As configurações ficam em `~/.config/rpv/rpv.conf`.
 
 **Verificar lançamentos:** cada versão traz `SHA256SUMS.txt` e a assinatura Ed25519 de 64 bytes `SHA256SUMS.txt.sig`. Salve a chave pública abaixo em `rpv-release.pub` e confira assinatura e hash:
 
@@ -130,13 +146,13 @@ Explicações detalhadas com capturas da interface em **[docs/guide/](docs/guide
 - **Interpolação Câmera:** rastreamento mais preciso em panorâmicas rápidas e cenas mistas, menos engasgos em pares segurados e fim dos quadros originais logo após abrir ou buscar.
 - **Redesenho em animes:** reconstrução mais limpa em DVDs 480p/576p e rips 720p comprimidos, mantendo o grão natural sem alisar texturas.
 - **Limpeza de compressão em filmes:** rede própria dedicada a live-action (`rpv-restore1x-film`) para remover blocos, faixas e halos preservando grão e detalhes reais.
-- **Busca instantânea e estabilidade:** imagem imediata no quadro-chave em buscas longas, ajuste fino para DVD e 4K HDR, recuo seguro em VRAM justa e assinatura/validação no Windows real.
+- **Busca instantânea e estabilidade:** imagem imediata no quadro-chave em buscas longas, ajuste fino para DVD e 4K HDR e assinatura/validação no Windows real.
 
 Lista completa em [ROADMAP.md](ROADMAP.md#português).
 
 ## Apoie
 
-O `rpv` é gratuito e de código aberto, desenvolvido de forma independente. Se ele melhorou a imagem dos seus animes, você pode apoiar o projeto no [Ko-fi](https://ko-fi.com/pedronalis).
+O `rpv` é gratuito e de código aberto, desenvolvido de forma independente. Se ele melhorou a imagem dos seus vídeos, você pode apoiar o projeto no [Ko-fi](https://ko-fi.com/pedronalis).
 
 <a href="https://ko-fi.com/pedronalis"><img alt="Apoiar o rpv no Ko-fi" src="https://img.shields.io/badge/Ko--fi-Apoiar%20o%20rpv-ecb86e?style=for-the-badge&logo=ko-fi&logoColor=ecb86e&labelColor=0b0b0c"></a>
 
@@ -144,6 +160,7 @@ O `rpv` é gratuito e de código aberto, desenvolvido de forma independente. Se 
 
 - O modo de movimento Completa roda os pesos do [RIFE 4.26](https://github.com/hzwer/Practical-RIFE) (MIT) no código de placa do próprio rpv.
 - A interface usa a fonte [Newsreader](https://github.com/productiontype/Newsreader) (SIL Open Font License).
+- O instalador do Windows é compilado com o [Inno Setup](https://jrsoftware.org/isinfo.php) (Inno Setup License).
 - mpv, Anime4K, SVP, madVR, MPC-HC, VLC e IINA são marcas ou projetos dos respectivos donos e aparecem aqui só para comparação.
 
 ## Licença e contribuições
@@ -151,3 +168,7 @@ O `rpv` é gratuito e de código aberto, desenvolvido de forma independente. Se 
 O `rpv` (incluindo o motor em Rust, os shaders WGSL e os pesos dos modelos próprios de restauração distribuídos nos lançamentos) é software livre e de código aberto sob a licença **GNU General Public License v3.0 ou posterior** ([LICENSE](LICENSE), `GPL-3.0-or-later`), Copyright (c) 2026 Pedro Guina Saltareli. Os componentes de terceiros listados em Créditos seguem suas respectivas licenças (`RIFE 4.26` sob MIT, fonte `Newsreader` sob SIL Open Font License 1.1). Relatos de erro e Pull Requests seguem [CONTRIBUTING.md](CONTRIBUTING.md#português).
 
 A política de assinatura do Windows (quem aprova cada versão, como os arquivos são montados e o que o rpv acessa na rede) está em [Code signing policy](README.md#code-signing-policy).
+
+## Desenvolvimento com IA
+
+Boa parte do código em Rust, dos shaders WGSL e dos testes do rpv foi escrita com agentes de IA, com revisão e direção humanas. Antes de sair, cada versão passa pelas camadas de validação do Vulkan (`VK_LAYER_KHRONOS_validation`), pelas suítes automáticas de teste na CPU e na placa, pela checagem de ritmo de quadros num compositor Wayland isolado e por uma comparação visual às cegas em duas etapas (recortes de traço ampliados 3x e quadros inteiros em 1440p). Todo o código, os shaders e os pesos de restauração deste repositório estão sob GPL-3.0-or-later e não trazem código nem modelo de restauração de terceiros, fora os pesos do RIFE 4.26 (MIT) citados nos créditos.
