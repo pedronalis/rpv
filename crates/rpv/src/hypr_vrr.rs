@@ -57,9 +57,16 @@ impl VrrWatch {
                     if wanted != seen {
                         (seen, quick) = (wanted.clone(), QUICK_POLLS);
                     }
+                    // VRR counts only while the player's window is on the monitor's shown
+                    // workspace: then it is the fullscreen window Hyprland turned VRR on for.
                     let vrr = wanted.as_deref().is_some_and(|m| {
-                        query(&socket, b"monitors")
-                            .is_some_and(|text| monitor_vrr(&text, m) == Some(true))
+                        query(&socket, b"monitors").is_some_and(|text| {
+                            monitor_vrr(&text, m) == Some(true)
+                                && query(&socket, b"clients").is_some_and(|clients| {
+                                    let ours = client_workspace(&clients, std::process::id());
+                                    ours.is_some() && ours == monitor_workspace(&text, m)
+                                })
+                        })
                     });
                     let Ok(current) = name.lock() else { return };
                     // A reading counts only while the window is still on the monitor read.
@@ -142,17 +149,44 @@ fn vrr_option(text: &str) -> Option<i64> {
         .and_then(|v| v.trim().parse().ok())
 }
 
-/// The `vrr:` line of `name`'s block in `hyprctl monitors` text.
-fn monitor_vrr(text: &str, name: &str) -> Option<bool> {
+/// `name`'s block in `hyprctl monitors` text.
+fn monitor_block<'a>(text: &'a str, name: &str) -> Option<&'a str> {
     let header = format!("Monitor {name} ");
-    let block = text.split("\nMonitor ").find_map(|b| {
+    text.split("\nMonitor ").find_map(|b| {
         let b = b.strip_prefix("Monitor ").unwrap_or(b);
         format!("Monitor {b}").starts_with(&header).then_some(b)
-    })?;
-    block
+    })
+}
+
+/// The `vrr:` line of `name`'s block in `hyprctl monitors` text.
+fn monitor_vrr(text: &str, name: &str) -> Option<bool> {
+    monitor_block(text, name)?
         .lines()
         .find_map(|l| l.trim().strip_prefix("vrr: "))
         .map(|v| v.trim() == "true")
+}
+
+/// The workspace id `name` shows (`active workspace: 2 (2)`).
+fn monitor_workspace(text: &str, name: &str) -> Option<i64> {
+    let value = monitor_block(text, name)?
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("active workspace: "))?;
+    value.split_whitespace().next()?.parse().ok()
+}
+
+/// The workspace id of the first window of process `pid` in `hyprctl clients` text.
+fn client_workspace(text: &str, pid: u32) -> Option<i64> {
+    let pid_line = format!("pid: {pid}");
+    text.split("\nWindow ").find_map(|w| {
+        w.lines().any(|l| l.trim() == pid_line).then(|| {
+            w.lines()
+                .find_map(|l| l.trim().strip_prefix("workspace: "))?
+                .split_whitespace()
+                .next()?
+                .parse()
+                .ok()
+        })?
+    })
 }
 
 #[cfg(test)]
@@ -171,6 +205,21 @@ mod tests {
             monitor_vrr("Monitor DP-40 (ID 2):\n\tvrr: true\n", "DP-4"),
             None
         );
+    }
+
+    #[test]
+    fn reads_the_shown_workspace_and_the_players_workspace() {
+        let monitors = "Monitor DP-3 (ID 2):\n\tvrr: true\n\tactive workspace: 2 (2)\n\n\
+                        Monitor HDMI-A-4 (ID 0):\n\tactive workspace: 6 (6)\n";
+        assert_eq!(monitor_workspace(monitors, "DP-3"), Some(2));
+        assert_eq!(monitor_workspace(monitors, "HDMI-A-4"), Some(6));
+        let clients = "Window 55aa -> chat:\n\tworkspace: 6 (6)\n\tclass: ostler\n\tpid: 10\n\n\
+                       Window 55bb -> Ep 01 · rpv:\n\tworkspace: 2 (2)\n\tclass: rpv\n\tpid: 42\n\n\
+                       Window 55cc -> other:\n\tworkspace: 3 (3)\n\tpid: 420\n";
+        assert_eq!(client_workspace(clients, 42), Some(2));
+        assert_eq!(client_workspace(clients, 10), Some(6));
+        // A pid that only starts like another one is not it.
+        assert_eq!(client_workspace(clients, 4), None);
     }
 
     #[test]

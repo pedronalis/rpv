@@ -1329,10 +1329,11 @@ fn window_is_maximized(w: &Window) -> bool {
     }
 }
 
-/// Whether a paused frame may skip presentation: under VRR a focused panel still needs
-/// refreshes so it does not drop to its floor and blink black; unfocused, it holds at once.
-fn paused_hold_still(paused: bool, vrr: bool, focused: bool) -> bool {
-    paused && (!vrr || !focused)
+/// Whether a paused frame may skip presentation: a panel under VRR still needs refreshes so it
+/// does not drop to its floor and blink black, focused or not (with the mouse on the other
+/// monitor the fullscreen player is unfocused yet shown, and Hyprland keeps VRR on).
+fn paused_hold_still(paused: bool, vrr: bool) -> bool {
+    paused && !vrr
 }
 
 /// Whether `about_to_wait` can sleep indefinitely until the next window event without requesting
@@ -4288,9 +4289,9 @@ impl App {
                 );
                 // A held picture whose overlay and subtitles are what was asked for need not be
                 // presented again while nothing changes; anything still rendering keeps drawing.
-                // A VRR monitor left without presents drops to its floor and blinks black, unless
-                // the window is unfocused (e.g. on another workspace).
-                gpu.hold_still = paused_hold_still(self.paused, caps.vrr, self.focused)
+                // A VRR monitor left without presents drops to its floor and blinks black; VRR
+                // reads off while the player's workspace is not shown, which then holds.
+                gpu.hold_still = paused_hold_still(self.paused, caps.vrr)
                     && !self.preroll
                     && self.subtitle_ready
                     && overlay_matches
@@ -4506,7 +4507,7 @@ impl App {
                 }
             }
             // As a paused picture: nothing to present again until the screen asked for changes.
-            gpu.hold_still = (!caps.vrr || !self.focused)
+            gpu.hold_still = !caps.vrr
                 && current
                 && self.opts.ui_test.is_none()
                 && self.opts.dump_frame.is_none()
@@ -4534,7 +4535,7 @@ impl App {
             {
                 self.subtitle_ready = true;
             }
-            gpu.hold_still = (!caps.vrr || !self.focused)
+            gpu.hold_still = !caps.vrr
                 && self.opts.ui_test.is_none()
                 && self.opts.dump_frame.is_none()
                 && self.proof_dump.is_none();
@@ -7036,10 +7037,10 @@ mod subtitle_clock_tests {
     fn unfocused_or_occluded_paused_window_holds_still_and_sleeps_idle() {
         use super::{paused_hold_still, should_sleep_idle};
         // Focused under VRR keeps presenting to hold panel refresh; unfocused holds immediately.
-        assert!(!paused_hold_still(true, true, true));
-        assert!(paused_hold_still(true, true, false));
-        assert!(paused_hold_still(true, false, true));
-        assert!(!paused_hold_still(false, false, false));
+        // Under VRR a shown player keeps presenting even unfocused (mouse on the other monitor).
+        assert!(!paused_hold_still(true, true));
+        assert!(paused_hold_still(true, false));
+        assert!(!paused_hold_still(false, false));
 
         // Occluded + paused sleeps regardless of woken/focus.
         assert!(should_sleep_idle(
