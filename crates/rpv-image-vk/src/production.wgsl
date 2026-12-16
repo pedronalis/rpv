@@ -105,6 +105,12 @@ fn clean_source(plane:u32,x:u32,y:u32)->f32 {
  if deblock_active() {return compact_code(plane,x,y,region_base(4096u));}
  return source_code(plane,x,y);
 }
+fn clean_source_uv(x:u32,y:u32)->vec2<f32> {
+ if deblock_active() {
+  return unpack2x16unorm(restored[region_base(4096u)+params[41u]+y*params[40u]+x])*f32((1u<<params[8u])-1u);
+ }
+ return source_code_uv(x,y);
+}
 fn clean_code(plane:u32,x:u32,y:u32,base:u32)->f32 {
  // When deblock preceded clean, the stage after clean reuses deblock's region as its output,
  // so re-reading deblock's region here would race with concurrent workgroups writing it.
@@ -124,12 +130,27 @@ fn region_base(bit:u32)->u32 {return select(0u,compact_words(),(params[838u]&bit
 fn sample_code(plane:u32,x:u32,y:u32)->f32 {
  if plane>0u&&anime_source_detail() {return source_code(plane,x,y);}
  if params[39u]==0u||((params[835u]&4u)==0u&&!clean_active()) {return source_code(plane,x,y);}
+ if plane>0u&&(params[838u]&16384u)!=0u&&(params[835u]&1u)==0u {
+  let m=(params[838u]>>15u)&3u;
+  if m==0u {return source_code(plane,x,y);}
+  if m==1u {return compact_code(plane,x,y,0u);}
+  if m==2u {return compact_code(plane,x,y,compact_words());}
+  return clean_code(plane,x,y,region_base(8u));
+ }
  if (params[835u]&4u)==0u {return clean_code(plane,x,y,0u);}
  return compact_code(plane,x,y,0u);
 }
 fn sample_code_uv(x:u32,y:u32)->vec2<f32> {
  if params[39u]==0u||((params[835u]&4u)==0u&&!clean_active())||anime_source_detail() {return source_code_uv(x,y);}
- if (params[835u]&4u)!=0u {return unpack2x16unorm(restored[params[41u]+y*params[40u]+x])*f32((1u<<params[8u])-1u);}
+ let maximum=f32((1u<<params[8u])-1u);
+ if (params[838u]&16384u)!=0u&&(params[835u]&1u)==0u {
+  let m=(params[838u]>>15u)&3u;
+  if m==0u {return source_code_uv(x,y);}
+  if m==1u {return unpack2x16unorm(restored[params[41u]+y*params[40u]+x])*maximum;}
+  if m==2u {return unpack2x16unorm(restored[compact_words()+params[41u]+y*params[40u]+x])*maximum;}
+  let cb=region_base(8u);return vec2(clean_code(1u,x,y,cb),clean_code(2u,x,y,cb));
+ }
+ if (params[835u]&4u)!=0u {return unpack2x16unorm(restored[params[41u]+y*params[40u]+x])*maximum;}
  return vec2(clean_code(1u,x,y,0u),clean_code(2u,x,y,0u));
 }
 fn dering_source(plane:u32,x:u32,y:u32)->f32 {
@@ -137,13 +158,52 @@ fn dering_source(plane:u32,x:u32,y:u32)->f32 {
  if deblock_active() {return compact_code(plane,x,y,region_base(4096u));}
  return source_code(plane,x,y);
 }
+fn dering_source_uv(x:u32,y:u32)->vec2<f32> {
+ if clean_active() {
+  if deblock_active() {
+   return unpack2x16unorm(restored[region_base(8u)+params[41u]+y*params[40u]+x])*f32((1u<<params[8u])-1u);
+  }
+  let base=region_base(8u);
+  return vec2(clean_code(1u,x,y,base),clean_code(2u,x,y,base));
+ }
+ if deblock_active() {
+  return unpack2x16unorm(restored[region_base(4096u)+params[41u]+y*params[40u]+x])*f32((1u<<params[8u])-1u);
+ }
+ return source_code_uv(x,y);
+}
 fn deband_source(plane:u32,x:u32,y:u32)->f32 {
  if dering_active() {return compact_code(plane,x,y,region_base(4u));}
  return dering_source(plane,x,y);
 }
+// Preloads luma 18x10 + chroma Cb/Cr 10x10 into dering_tile[0..380] for mode 9.
+fn clean_preload(gid:vec2<u32>,local:u32) {
+ let size=vec2(params[0u],params[1u]);
+ let lhigh=vec2<i32>(size)-vec2(1);
+ let chroma=(size+vec2(1u))/2u;
+ let chigh=vec2<i32>(chroma)-vec2(1);
+ let wg_x=(gid.x/8u)*8u;
+ let wg_y=(gid.y/8u)*8u;
+ let lox=i32(wg_x*2u)-1;
+ let loy=i32(wg_y)-1;
+ for(var i=local;i<180u;i+=64u) {
+  let pos=vec2<u32>(clamp(vec2(lox+i32(i%18u),loy+i32(i/18u)),vec2(0),lhigh));
+  dering_tile[i]=clean_source(0u,pos.x,pos.y);
+ }
+ if wg_x<chroma.x&&wg_y<chroma.y {
+  let cox=i32(wg_x)-1;
+  let coy=i32(wg_y)-1;
+  for(var i=local;i<100u;i+=64u) {
+   let pos=vec2<u32>(clamp(vec2(cox+i32(i%10u),coy+i32(i/10u)),vec2(0),chigh));
+   let uv=clean_source_uv(pos.x,pos.y);
+   dering_tile[180u+i]=uv.x;
+   dering_tile[280u+i]=uv.y;
+  }
+ }
+ workgroupBarrier();
+}
 // Radius-one bilateral in native code units, matching clean/clean_qp FP64 CPU oracles.
-fn restore_clean(plane:u32,at:vec2<u32>,size:vec2<u32>)->f32 {
- let center=clean_source(plane,at.x,at.y);
+fn restore_clean(plane:u32,at:vec2<u32>,base:u32,stride:u32,lx:u32,ly:u32)->f32 {
+ let center=dering_tile[base+(ly+1u)*stride+(lx+1u)];
  let maximum=f32((1u<<params[8u])-1u);
  let qp=clean_qp_params(plane,at);
  if qp.x<=0.0||qp.y<=0.0 {return center/maximum;}
@@ -151,9 +211,9 @@ fn restore_clean(plane:u32,at:vec2<u32>,size:vec2<u32>)->f32 {
  let strength=qp.y;
  var sum=0.0;var weights=0.0;
  for(var dy=-1;dy<=1;dy++) {
+  let row=base+u32(i32(ly)+1+dy)*stride;
   for(var dx=-1;dx<=1;dx++) {
-   let pos=vec2<u32>(clamp(vec2<i32>(at)+vec2(dx,dy),vec2(0),vec2<i32>(size)-vec2(1)));
-   let neighbor=clean_source(plane,pos.x,pos.y);let distance=(neighbor-center)/sigma;
+   let neighbor=dering_tile[row+u32(i32(lx)+1+dx)];let distance=(neighbor-center)/sigma;
    if abs(distance)>=3.0 {continue;}
    let spatial=select(0.5,1.0,dx==0)*select(0.5,1.0,dy==0);
    let weight=spatial*exp(-0.5*distance*distance);
@@ -392,23 +452,10 @@ fn restore_dering(lx:u32,ly:u32)->f32 {
  let step_scale=select(ring_w,0.5*ring_w,gentle_sd_cleanup());
  return clamp(centre+step_scale*d*f,0.0,maximum)/maximum;
 }
-fn dering_chroma_tap(plane:u32,p:vec2<i32>,chigh:vec2<i32>)->f32 {
- let q=vec2<u32>(clamp(p,vec2(0),chigh));
- return dering_source(plane,q.x,q.y);
-}
-fn dering_chroma_plane(
- plane:u32,origin:vec2<i32>,chigh:vec2<i32>,maximum:f32,cap:f32,same_side:f32,
- edge_mask:u32,step_scale:f32,
+fn dering_chroma_filter(
+ c00:f32,c01:f32,c02:f32,c10:f32,centre:f32,c12:f32,c20:f32,c21:f32,c22:f32,
+ maximum:f32,cap:f32,same_side:f32,edge_mask:u32,step_scale:f32,
 )->f32 {
- let centre=dering_chroma_tap(plane,origin,chigh);
- let c00=dering_chroma_tap(plane,origin+vec2(-1,-1),chigh);
- let c01=dering_chroma_tap(plane,origin+vec2(0,-1),chigh);
- let c02=dering_chroma_tap(plane,origin+vec2(1,-1),chigh);
- let c10=dering_chroma_tap(plane,origin+vec2(-1,0),chigh);
- let c12=dering_chroma_tap(plane,origin+vec2(1,0),chigh);
- let c20=dering_chroma_tap(plane,origin+vec2(-1,1),chigh);
- let c21=dering_chroma_tap(plane,origin+vec2(0,1),chigh);
- let c22=dering_chroma_tap(plane,origin+vec2(1,1),chigh);
  let valid_mask=u32((edge_mask&1u)==0u&&abs(c00-centre)<=same_side)
   |(u32((edge_mask&2u)==0u&&abs(c01-centre)<=same_side)<<1u)
   |(u32((edge_mask&4u)==0u&&abs(c02-centre)<=same_side)<<2u)
@@ -420,6 +467,10 @@ fn dering_chroma_plane(
  let d=dering_edge_minblur(c00,c01,c02,c10,centre,c12,c20,c21,c22,valid_mask);
  let f=clamp((2.0*cap-abs(d))/cap,0.0,1.0);
  return clamp(centre+step_scale*d*f,0.0,maximum)/maximum;
+}
+fn dering_chroma_tap_uv(p:vec2<i32>,chigh:vec2<i32>)->vec2<f32> {
+ let q=vec2<u32>(clamp(p,vec2(0),chigh));
+ return dering_source_uv(q.x,q.y);
 }
 fn restore_dering_chroma_pair(at:vec2<u32>,csize:vec2<u32>)->vec2<f32> {
  let maximum=f32((1u<<params[8u])-1u);
@@ -435,7 +486,7 @@ fn restore_dering_chroma_pair(at:vec2<u32>,csize:vec2<u32>)->vec2<f32> {
   |(dering_cedge[cr2+1u]<<6u)
   |(dering_cedge[cr2+2u]<<7u);
  if own||edge_mask==0u {
-  return vec2(dering_source(1u,at.x,at.y)/maximum,dering_source(2u,at.x,at.y)/maximum);
+  return dering_source_uv(at.x,at.y)/maximum;
  }
  let scale=f32(1u<<(params[8u]-8u));
  let chigh=vec2<i32>(csize)-vec2(1);
@@ -443,9 +494,18 @@ fn restore_dering_chroma_pair(at:vec2<u32>,csize:vec2<u32>)->vec2<f32> {
  let cap=select(12.0,6.0,((params[838u]>>1u)&1u)!=0u)*scale;
  let same_side=36.0*scale;
  let step_scale=select(1.0,0.5,gentle_sd_cleanup());
+ let centre=dering_chroma_tap_uv(origin,chigh);
+ let c00=dering_chroma_tap_uv(origin+vec2(-1,-1),chigh);
+ let c01=dering_chroma_tap_uv(origin+vec2(0,-1),chigh);
+ let c02=dering_chroma_tap_uv(origin+vec2(1,-1),chigh);
+ let c10=dering_chroma_tap_uv(origin+vec2(-1,0),chigh);
+ let c12=dering_chroma_tap_uv(origin+vec2(1,0),chigh);
+ let c20=dering_chroma_tap_uv(origin+vec2(-1,1),chigh);
+ let c21=dering_chroma_tap_uv(origin+vec2(0,1),chigh);
+ let c22=dering_chroma_tap_uv(origin+vec2(1,1),chigh);
  return vec2(
-  dering_chroma_plane(1u,origin,chigh,maximum,cap,same_side,edge_mask,step_scale),
-  dering_chroma_plane(2u,origin,chigh,maximum,cap,same_side,edge_mask,step_scale),
+  dering_chroma_filter(c00.x,c01.x,c02.x,c10.x,centre.x,c12.x,c20.x,c21.x,c22.x,maximum,cap,same_side,edge_mask,step_scale),
+  dering_chroma_filter(c00.y,c01.y,c02.y,c10.y,centre.y,c12.y,c20.y,c21.y,c22.y,maximum,cap,same_side,edge_mask,step_scale),
  );
 }
 
@@ -486,6 +546,12 @@ fn deband_raw_floor(brightness:f32)->f32 {
 }
 fn deband_source_uv(x:u32,y:u32)->vec2<f32> {
  let maximum=f32((1u<<params[8u])-1u);
+ if (params[838u]&16384u)!=0u {
+  let m=(params[838u]>>17u)&3u;
+  if m==0u {return source_code_uv(x,y);}
+  if m==1u {return unpack2x16unorm(restored[compact_words()+params[41u]+y*params[40u]+x])*maximum;}
+  let cb=region_base(8u);return vec2(clean_code(1u,x,y,cb),clean_code(2u,x,y,cb));
+ }
  if dering_active() {
   return unpack2x16unorm(restored[region_base(4u)+params[41u]+y*params[40u]+x])*maximum;
  }
@@ -576,6 +642,18 @@ fn deband_preload(gid:vec2<u32>,local:u32) {
   dering_grad[i]=vec2(abs(c-m)/scale,0.0);
  }
  workgroupBarrier();
+ let base_x=i32(wg_x*2u)-2;
+ for(var i=local;i<192u;i+=64u) {
+  let hx_out=i%16u;let hy=i/16u;
+  let px_c=i32(wg_x*2u+hx_out);
+  var hsum=0.0;
+  for(var ox=-2;ox<=2;ox++) {
+   let hx=u32(clamp(px_c+ox,0,lhigh.x)-base_x);
+   hsum+=dering_grad[hy*20u+hx].x;
+  }
+  dering_grad[hy*16u+hx_out].y=hsum;
+ }
+ workgroupBarrier();
 }
 fn deband_luma_pass(
  cur:f32,origin:vec2<i32>,high:vec2<i32>,dist:u32,dir_idx:u32,t:f32,w_mask:f32,use_mid:bool,
@@ -636,15 +714,11 @@ fn restore_deband_luma(lx:u32,ly:u32,at:vec2<u32>,size:vec2<u32>)->f32 {
   }
   let mean=vsum/25.0;
   let var5=max(vsq/25.0-mean*mean,0.0);
-  let base_x=i32((at.x/16u)*16u)-2;
   let base_y=i32((at.y/8u)*8u)-2;
   var hf_sum=0.0;
   for(var oy=-2;oy<=2;oy++) {
    let hy=u32(clamp(origin.y+oy,0,high.y)-base_y);
-   for(var ox=-2;ox<=2;ox++) {
-    let hx=u32(clamp(origin.x+ox,0,high.x)-base_x);
-    hf_sum+=dering_grad[hy*20u+hx].x;
-   }
+   hf_sum+=dering_grad[hy*16u+lx].y;
   }
   let hf5=hf_sum/25.0;
   let fl=deband_raw_floor(centre/scale+mean);
@@ -751,21 +825,18 @@ fn restore_planes(at:vec2<u32>) {
  let second=vec2(min(x+1u,size.x-1u),at.y);
  let maximum=f32((1u<<params[8u])-1u);
  var base=0u;var a=0.0;var b=0.0;
+ let lx_a=(at.x%8u)*2u;
+ let lx_b=select(lx_a+1u,lx_a,x+1u>=size.x);
+ let ly=at.y%8u;
  if dispatch.mode==10u {
   base=region_base(4u);
-  let lx_a=(at.x%8u)*2u;
-  let lx_b=select(lx_a+1u,lx_a,x+1u>=size.x);
-  let ly=at.y%8u;
   a=restore_dering(lx_a,ly);
   b=restore_dering(lx_b,ly);
  } else if dispatch.mode==9u {
   base=region_base(8u);
-  a=restore_clean(0u,vec2(x,at.y),size);
-  b=restore_clean(0u,second,size);
+  a=restore_clean(0u,vec2(x,at.y),0u,18u,lx_a,ly);
+  b=restore_clean(0u,second,0u,18u,lx_b,ly);
  } else {
-  let lx_a=(at.x%8u)*2u;
-  let lx_b=select(lx_a+1u,lx_a,x+1u>=size.x);
-  let ly=at.y%8u;
   a=restore_deband_luma(lx_a,ly,vec2(x,at.y),size);
   b=restore_deband_luma(lx_b,ly,second,size);
  }
@@ -774,7 +845,7 @@ fn restore_planes(at:vec2<u32>) {
  if all(at<chroma)&&!(dispatch.mode==8u&&anime_source_detail()) {
   var cb=0.0;var cr=0.0;
   if dispatch.mode==10u {let uv=restore_dering_chroma_pair(at,chroma);cb=uv.x;cr=uv.y;}
-  else if dispatch.mode==9u {cb=restore_clean(1u,at,chroma);cr=restore_clean(2u,at,chroma);}
+  else if dispatch.mode==9u {let cx=at.x%8u;let cy=at.y%8u;cb=restore_clean(1u,at,180u,10u,cx,cy);cr=restore_clean(2u,at,280u,10u,cx,cy);}
   else if anime_source_detail() {cb=source_code(1u,at.x,at.y)/maximum;cr=source_code(2u,at.x,at.y)/maximum;}
   else {
    let chf=dering_grad[240u+(at.y%8u)*8u+(at.x%8u)];
@@ -1570,7 +1641,23 @@ fn tone_ipt(input:vec3<f32>)->vec3<f32> {
  let lms=vec3(pq_encode_wide(l.x),pq_encode_wide(l.y),pq_encode_wide(l.z));
  let i0=dot(vec3(0.4,0.4,0.2),lms);let p=dot(vec3(4.455,-4.851,0.396),lms);let t=dot(vec3(0.8056,0.3572,-1.1628),lms);
  if !(i0>0.0) {return vec3(black);}
- current=vec3(pq_decode(i0));let i1=pq_encode_fine(tone_sample(0u));
+ var i1=0.0;
+ if params[194u]==0u {
+  let lo=pf(15u);let span=pf(16u);
+  let pq_black=lo+pf(17u)*span;
+  let pq_white=lo+pf(18u)*span;
+  if i0<=lo {
+   i1=pq_black;
+  } else if i0>=lo+span {
+   i1=pq_white;
+  } else {
+   let x=(i0-lo)/span;let knee=pf(19u);var y=x;
+   if x>=knee&&knee<1.0 {y=hermite(knee,pf(18u),1.0-knee,0.0,(x-knee)/(1.0-knee));}
+   i1=clamp(lo+(y+pf(17u)*pow(max(1.0-y,0.0),pf(20u)))*span,pq_black,pq_white);
+  }
+ } else {
+  current=vec3(pq_decode(i0));i1=pq_encode_fine(tone_sample(0u));
+ }
  if !(i1>0.0) {return vec3(black);}
  let k=min(i0/i1,hull(i1)/hull(i0));
  let q=IPT_TO_LMS*vec3(i1,p*k,t*k);
@@ -1645,18 +1732,30 @@ fn convert_source_samples(gid_xy:vec2<u32>,at:vec2<u32>)->mat3x2<f32> {
  }
  return samples;
 }
+const HIST_WG:u32=64u;
+fn hist_clear(local:u32) {
+ for(var bin=local;bin<256u;bin+=HIST_WG){atomicStore(&local_histogram[bin],0u);}
+ workgroupBarrier();
+}
+fn hist_accumulate(rgb:vec3<f32>) {
+ let n=clamp(dot(rgb,vec3(bitcast<f32>(params[47u]),bitcast<f32>(params[48u]),bitcast<f32>(params[49u]))),0.0,10000.0);
+ var low=0u;var high=255u;
+ while low<high {let mid=(low+high)/2u;if n>=bitcast<f32>(params[320u+mid]){low=mid+1u;}else{high=mid;}}
+ atomicAdd(&local_histogram[low],1u);
+}
+fn hist_flush(local:u32) {
+ workgroupBarrier();
+ for(var bin=local;bin<256u;bin+=HIST_WG){let n=atomicLoad(&local_histogram[bin]);if n>0u{atomicAdd(&histogram[bin],n);}}
+}
 @compute @workgroup_size(8,8)
 fn main(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(local_invocation_index) local:u32) {
  if dispatch.mode==7u {if all(gid==vec3(0u)){update_peak();}return;}
  if dispatch.mode==6u {
-  for(var bin=local;bin<256u;bin+=64u){atomicStore(&local_histogram[bin],0u);}workgroupBarrier();
+  hist_clear(local);
   if gid.x<dispatch.width&&gid.y<dispatch.height {
-   let n=clamp(dot(textureLoad(rgb_input,vec2<i32>(gid.xy+vec2(params[45u],params[46u])),0).rgb,vec3(bitcast<f32>(params[47u]),bitcast<f32>(params[48u]),bitcast<f32>(params[49u]))),0.0,10000.0);
-   var low=0u;var high=255u;
-   while low<high {let mid=(low+high)/2u;if n>=bitcast<f32>(params[320u+mid]){low=mid+1u;}else{high=mid;}}
-   atomicAdd(&local_histogram[low],1u);
+   hist_accumulate(textureLoad(rgb_input,vec2<i32>(gid.xy+vec2(params[45u],params[46u])),0).rgb);
   }
-  workgroupBarrier();for(var bin=local;bin<256u;bin+=64u){let n=atomicLoad(&local_histogram[bin]);if n>0u{atomicAdd(&histogram[bin],n);}}return;
+  hist_flush(local);return;
  }
  if dispatch.mode==0u {wide_preload_uv(gid.xy,local);}
  if dispatch.mode==22u {wide_preload_uv(gid.xy,local);}
@@ -1666,76 +1765,99 @@ fn main(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(local_invocation_i
  if dispatch.mode==2u {scale_preload(gid.xy,local,true);}
  if dispatch.mode==25u {scale_preload(gid.xy,local,true);}
  if dispatch.mode==8u {deband_preload(gid.xy,local);}
+ if dispatch.mode==9u {clean_preload(gid.xy,local);}
  if dispatch.mode==10u {dering_preload(gid.xy,local);}
- let at=gid.xy;if at.x>=dispatch.width||at.y>=dispatch.height{return;}
- if dispatch.mode==8u||dispatch.mode==9u||dispatch.mode==10u {restore_planes(at);return;}
- var result=vec3<f32>(0.0);var destination_at=at;
- let origin=vec2<u32>(params[45u],params[46u]);
  let horizontal=params[4u]!=params[6u];let vertical=params[5u]!=params[7u];
- if (dispatch.mode==0u&&!horizontal&&!vertical)||(dispatch.mode==1u&&(!vertical||params[16u]!=0u))||dispatch.mode==2u||dispatch.mode==3u||dispatch.mode==22u||dispatch.mode==24u||dispatch.mode==25u||dispatch.mode==26u {destination_at+=origin;}
- switch dispatch.mode {
-  case 0u:{
-   let samples=convert_source_samples(gid.xy,at);
-   parameter_base=128u;let sig=wide_matrix(samples);
-   if params[16u]!=0u {textureStore(destination,vec2<i32>(destination_at),polar_source_store(sig));return;}
-   let rgb=wide_color_decode(sig);
-   if !horizontal&&!vertical {textureStore(destination,vec2<i32>(destination_at),linear_store(rgb));return;}
-   textureStore(destination,vec2<i32>(destination_at),wide_pack(rgb));return;
-  }
-  case 22u:{
-   let samples=convert_source_samples(gid.xy,at);
-   parameter_base=128u;let sig=wide_matrix(samples);
-   if params[315u]!=0u {
-    let s=clamp(vec3<f32>(sig[0u].x,sig[1u].x,sig[2u].x),vec3<f32>(0.0),vec3<f32>(bitcast<f32>(params[318u])));
-    var out=clamp(fma(s,vec3<f32>(bitcast<f32>(params[316u])),vec3<f32>(bitcast<f32>(params[317u]))),vec3<f32>(0.0),vec3<f32>(1.0));
-    let levels=f32((1u<<params[15u])-1u);
-    var noise=0.0;
-    if params[14u]!=0u {noise=noise_lsb(noise_hash(destination_at.x,destination_at.y,dispatch.dither_lo,dispatch.dither_hi));}
-    out=clamp(floor(out*levels+noise+0.5),vec3<f32>(0.0),vec3<f32>(levels))/levels;
-    textureStore(destination,vec2<i32>(destination_at),vec4<f32>(out,1.0));return;
+ let fuse_hist=params[50u]==2u&&((dispatch.mode==0u&&!horizontal&&!vertical)||(dispatch.mode==1u&&(!vertical||params[16u]!=0u))||dispatch.mode==2u);
+ if fuse_hist {hist_clear(local);}
+ let at=gid.xy;
+ if at.x<dispatch.width&&at.y<dispatch.height {
+  if dispatch.mode==8u||dispatch.mode==9u||dispatch.mode==10u {restore_planes(at);return;}
+  var destination_at=at;
+  let origin=vec2<u32>(params[45u],params[46u]);
+  if (dispatch.mode==0u&&!horizontal&&!vertical)||(dispatch.mode==1u&&(!vertical||params[16u]!=0u))||dispatch.mode==2u||dispatch.mode==3u||dispatch.mode==22u||dispatch.mode==24u||dispatch.mode==25u||dispatch.mode==26u {destination_at+=origin;}
+  switch dispatch.mode {
+   case 0u:{
+    let samples=convert_source_samples(gid.xy,at);
+    parameter_base=128u;let sig=wide_matrix(samples);
+    if params[16u]!=0u {textureStore(destination,vec2<i32>(destination_at),polar_source_store(sig));}
+    else {
+     let rgb=wide_color_decode(sig);
+     let out=select(wide_pack(rgb),linear_store(rgb),!horizontal&&!vertical);
+     textureStore(destination,vec2<i32>(destination_at),out);
+     if fuse_hist {hist_accumulate(out.rgb);}
+    }
    }
-   let rgb=wide_color_decode(sig);
-   let clamped=clamp(vec3<f32>(rgb[0u].x,rgb[1u].x,rgb[2u].x),vec3(0.0),vec3(bitcast<f32>(params[197u])));
-   textureStore(destination,vec2<i32>(destination_at),encode_linear_pixel(clamped,destination_at));return;
-  }
-  case 1u:{
-   if params[16u]!=0u {
-    let rgb=polar_rgb(at);
-    if tone_is_clamp() {textureStore(destination,vec2<i32>(destination_at),vec4<f32>(clamp(rgb,vec3(0.0),vec3(bitcast<f32>(params[197u]))),1.0));return;}
-    textureStore(destination,vec2<i32>(destination_at),vec4<f32>(rgb,1.0));return;
+   case 22u:{
+    let samples=convert_source_samples(gid.xy,at);
+    parameter_base=128u;let sig=wide_matrix(samples);
+    if params[315u]!=0u {
+     let s=clamp(vec3<f32>(sig[0u].x,sig[1u].x,sig[2u].x),vec3<f32>(0.0),vec3<f32>(bitcast<f32>(params[318u])));
+     var out=clamp(fma(s,vec3<f32>(bitcast<f32>(params[316u])),vec3<f32>(bitcast<f32>(params[317u]))),vec3<f32>(0.0),vec3<f32>(1.0));
+     let levels=f32((1u<<params[15u])-1u);
+     var noise=0.0;
+     if params[14u]!=0u {noise=noise_lsb(noise_hash(destination_at.x,destination_at.y,dispatch.dither_lo,dispatch.dither_hi));}
+     out=clamp(floor(out*levels+noise+0.5),vec3<f32>(0.0),vec3<f32>(levels))/levels;
+     textureStore(destination,vec2<i32>(destination_at),vec4<f32>(out,1.0));
+    } else {
+     let rgb=wide_color_decode(sig);
+     let clamped=clamp(vec3<f32>(rgb[0u].x,rgb[1u].x,rgb[2u].x),vec3(0.0),vec3(bitcast<f32>(params[197u])));
+     textureStore(destination,vec2<i32>(destination_at),encode_linear_pixel(clamped,destination_at));
+    }
    }
-   let rgb=wide_scaled(at,false);
-   if !vertical {textureStore(destination,vec2<i32>(destination_at),linear_store(rgb));return;}
-   textureStore(destination,vec2<i32>(destination_at),wide_pack(rgb));return;
+   case 1u:{
+    var out=vec4<f32>(0.0);
+    if params[16u]!=0u {
+     let rgb=polar_rgb(at);
+     out=select(vec4<f32>(rgb,1.0),vec4<f32>(clamp(rgb,vec3(0.0),vec3(bitcast<f32>(params[197u]))),1.0),tone_is_clamp());
+    } else {
+     let rgb=wide_scaled(at,false);
+     out=select(wide_pack(rgb),linear_store(rgb),!vertical);
+    }
+    textureStore(destination,vec2<i32>(destination_at),out);
+    if fuse_hist {hist_accumulate(out.rgb);}
+   }
+   case 24u:{
+    let rgb=clamp(polar_rgb(at),vec3(0.0),vec3(bitcast<f32>(params[197u])));
+    textureStore(destination,vec2<i32>(destination_at),encode_linear_pixel(rgb,destination_at));
+   }
+   case 2u:{
+    let out=linear_store(wide_scaled(at,true));
+    textureStore(destination,vec2<i32>(destination_at),out);
+    if fuse_hist {hist_accumulate(out.rgb);}
+   }
+   case 25u:{
+    let rgb=wide_scaled(at,true);
+    let clamped=clamp(vec3<f32>(rgb[0u].x,rgb[1u].x,rgb[2u].x),vec3(0.0),vec3(bitcast<f32>(params[197u])));
+    textureStore(destination,vec2<i32>(destination_at),encode_linear_pixel(clamped,destination_at));
+   }
+   case 3u:{
+    current=textureLoad(rgb_input,vec2<i32>(at+origin),0).rgb;parameter_base=192u;
+    var result=vec3<f32>(0.0);
+    if params[240u]!=0u {result=tone_ipt(current);}
+    else{result=vec3<f32>(tone_sample(0u),tone_sample(1u),tone_sample(2u));}
+    textureStore(destination,vec2<i32>(destination_at),vec4<f32>(result,1.0));
+   }
+   case 26u:{
+    current=textureLoad(rgb_input,vec2<i32>(at+origin),0).rgb;parameter_base=192u;
+    var result=vec3<f32>(0.0);
+    if params[240u]!=0u {result=tone_ipt(current);}
+    else{result=vec3<f32>(tone_sample(0u),tone_sample(1u),tone_sample(2u));}
+    textureStore(destination,vec2<i32>(destination_at),encode_linear_pixel(result,destination_at));
+   }
+   case 4u:{
+    var result=output_rgb(at);
+    let levels=f32((1u<<params[15u])-1u);var noise=0.0;if params[14u]!=0u{noise=noise_lsb(noise_hash(at.x,at.y,dispatch.dither_lo,dispatch.dither_hi));}
+    result=clamp(floor(clamp(result,vec3(0.0),vec3(1.0))*levels+noise+0.5),vec3(0.0),vec3(levels))/levels;
+    textureStore(destination,vec2<i32>(destination_at),vec4<f32>(result,1.0));
+   }
+   case 5u:{
+    let overlay=vec3<f32>(bitcast<f32>(params[35u]),bitcast<f32>(params[36u]),bitcast<f32>(params[37u]));
+    let result=mix(textureLoad(rgb_input,vec2<i32>(at),0).rgb,overlay,bitcast<f32>(params[38u]));
+    textureStore(destination,vec2<i32>(destination_at),vec4<f32>(result,1.0));
+   }
+   default:{}
   }
-  case 24u:{
-   let rgb=clamp(polar_rgb(at),vec3(0.0),vec3(bitcast<f32>(params[197u])));
-   textureStore(destination,vec2<i32>(destination_at),encode_linear_pixel(rgb,destination_at));return;
-  }
-  case 2u:{textureStore(destination,vec2<i32>(destination_at),linear_store(wide_scaled(at,true)));return;}
-  case 25u:{
-   let rgb=wide_scaled(at,true);
-   let clamped=clamp(vec3<f32>(rgb[0u].x,rgb[1u].x,rgb[2u].x),vec3(0.0),vec3(bitcast<f32>(params[197u])));
-   textureStore(destination,vec2<i32>(destination_at),encode_linear_pixel(clamped,destination_at));return;
-  }
-  case 3u:{
-   current=textureLoad(rgb_input,vec2<i32>(at+origin),0).rgb;parameter_base=192u;
-   if params[240u]!=0u {result=tone_ipt(current);}
-   else{result=vec3<f32>(tone_sample(0u),tone_sample(1u),tone_sample(2u));}
-  }
-  case 26u:{
-   current=textureLoad(rgb_input,vec2<i32>(at+origin),0).rgb;parameter_base=192u;
-   if params[240u]!=0u {result=tone_ipt(current);}
-   else{result=vec3<f32>(tone_sample(0u),tone_sample(1u),tone_sample(2u));}
-   textureStore(destination,vec2<i32>(destination_at),encode_linear_pixel(result,destination_at));return;
-  }
-  case 4u:{
-   result=output_rgb(at);
-   let levels=f32((1u<<params[15u])-1u);var noise=0.0;if params[14u]!=0u{noise=noise_lsb(noise_hash(at.x,at.y,dispatch.dither_lo,dispatch.dither_hi));}
-   result=clamp(floor(clamp(result,vec3(0.0),vec3(1.0))*levels+noise+0.5),vec3(0.0),vec3(levels))/levels;
-  }
-  case 5u:{let overlay=vec3<f32>(bitcast<f32>(params[35u]),bitcast<f32>(params[36u]),bitcast<f32>(params[37u]));result=mix(textureLoad(rgb_input,vec2<i32>(at),0).rgb,overlay,bitcast<f32>(params[38u]));}
-  default:{return;}
  }
- textureStore(destination,vec2<i32>(destination_at),vec4<f32>(result,1.0));
+ if fuse_hist {hist_flush(local);}
 }

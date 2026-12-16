@@ -393,6 +393,8 @@ pub(crate) fn required_passes(settings: &crate::graph::Settings) -> [bool; PIPEL
     let direct = crate::graph::direct_encode_kind(settings);
     let can_direct_2x = direct == Some(crate::graph::DirectEncodeKind::Neural2x);
 
+    let fuses_peak = crate::graph::fuses_peak_histogram(settings);
+
     [
         !settings.edge,                                          // 0: plain conversion
         (polar_scale || horizontal) && !fuse_2x_h,               // 1: horizontal or polar scale
@@ -400,7 +402,7 @@ pub(crate) fn required_passes(settings: &crate::graph::Settings) -> [bool; PIPEL
         !tone_clamp,                                             // 3: tone map
         true,                                                    // 4: final encode
         false,                                                   // 5: lazy in set_overlay
-        settings.measure_peak,                                   // 6: peak histogram
+        settings.measure_peak && !fuses_peak,                    // 6: peak histogram
         settings.measure_peak,                                   // 7: peak reduce
         has_restore && settings.deband.enabled,                  // 8: deband
         has_restore && settings.clean,                           // 9: compression cleanup
@@ -959,6 +961,9 @@ pub struct Pipeline {
     sliced: Option<Sliced>,
     /// The compression words as the quantizer gave them, before the network's override.
     compression_words: [u32; 3],
+    /// Scratch buffers reused across `record_shift` calls so lock-shift updates never allocate.
+    shift_table: Vec<u32>,
+    shift_low: Vec<u32>,
 }
 /// The network runs in slices over several refreshes for the frame after the one on screen.
 struct Sliced {
@@ -1071,6 +1076,8 @@ impl Pipeline {
             neural_pending: None,
             sliced: None,
             compression_words: [0; 3],
+            shift_table: Vec::new(),
+            shift_low: Vec::new(),
         };
         let alias_scratch = out.plan.restored_bytes() != 0;
         let linear_fp16 = out.plan.linear_fp16();
@@ -1136,7 +1143,13 @@ impl Pipeline {
         ]);
         out.params[47..50].copy_from_slice(&out.plan.parameter_words[1][18..21]);
         out.params[320..575].copy_from_slice(&crate::Job::histogram(&[0.0], 256)?.params[3..]);
-        out.params[50] = u32::from(out.plan.settings.measure_peak);
+        out.params[50] = if !out.plan.settings.measure_peak {
+            0
+        } else if out.plan.fuses_peak_histogram() {
+            2
+        } else {
+            1
+        };
         out.params[52..57].copy_from_slice(&[
             0.0f32.to_bits(),
             0.2f32.to_bits(),
@@ -1303,9 +1316,11 @@ impl Pipeline {
                 .iter()
                 .map(|v| v.to_bits()),
         );
-        out.params[58] = tables.len() as u32;
-        out.params[59] = crate::transfer_table::INTERVALS as u32;
-        tables.extend(crate::transfer_table::pq_table());
+        if crate::graph::needs_pq_table(&out.plan.settings) {
+            out.params[58] = tables.len() as u32;
+            out.params[59] = crate::transfer_table::INTERVALS as u32;
+            tables.extend(crate::transfer_table::pq_table());
+        }
         if let Some(power) = crate::transfer_table::power_table(out.plan.settings.color.transfer) {
             out.params[60] = tables.len() as u32;
             out.params[61] = crate::transfer_table::INTERVALS as u32;
@@ -2215,6 +2230,39 @@ impl Pipeline {
         } else {
             (false, 0)
         };
+        let luma_only = self.neural.as_ref().is_some_and(|n| n.luma_only());
+        // Last active stage before denoise/guard that actually updates chroma (None = source UV).
+        let chroma_from_clean = stages[1] && !preserve_anime && !(self.neural_on() && luma_only);
+        let last_chroma_stage: Option<(u32, u32)> = if stages[2] {
+            Some((2, region(2)))
+        } else if chroma_from_clean {
+            Some((1, region(1)))
+        } else if stages[0] {
+            Some((0, region(0)))
+        } else {
+            None
+        };
+        // Skip UV copies in denoise/guard unless deband follows and `last_chroma_stage` wrote to
+        // region 0, which deband overwrites in the same pass.
+        let skip_uv_copy =
+            (stages[3] || stages[4]) && !(stages[5] && matches!(last_chroma_stage, Some((_, 0))));
+        let (sample_uv_mode, deband_uv_mode) = if !skip_uv_copy {
+            (0u32, 0u32)
+        } else {
+            let s_m = match last_chroma_stage {
+                None => 0,
+                Some((1, _)) => 3,
+                Some((_, r)) => 1 + r,
+            };
+            let d_m = match last_chroma_stage {
+                None => 0,
+                Some((1, _)) => 2,
+                Some((_, _)) => 1,
+            };
+            (s_m, d_m)
+        };
+        // Bit 14: skip UV copies in denoise/guard; bits 15..=16: sample_code_uv selector;
+        // bits 17..=18: deband_source_uv selector.
         self.params[838] = u32::from(compact_before_deband)
             | (u32::from(stages[2] && self.dering_grain) << 1)
             | (u32::from(compact_before_deband && region(last) != 0) << 2)
@@ -2228,7 +2276,10 @@ impl Pipeline {
             | (u32::from(self.plan.settings.guard && self.guard_floor) << 10)
             | (u32::from(stages[0]) << 11)
             | (u32::from(stages[0] && region(0) != 0) << 12)
-            | (u32::from(self.neural.as_ref().is_some_and(|n| n.luma_only())) << 13);
+            | (u32::from(luma_only) << 13)
+            | (u32::from(skip_uv_copy) << 14)
+            | (sample_uv_mode << 15)
+            | (deband_uv_mode << 17);
     }
     fn cpu_upload_words(&self, bytes_len: u64) -> Result<[u32; 10]> {
         let s = self.plan.settings.source;
@@ -2475,9 +2526,10 @@ impl Pipeline {
             let s = self.plan.settings.source;
             let dst = self.plan.settings.output;
             let seen = self.plan.scaler_source;
+            let fuses_peak = self.plan.fuses_peak_histogram();
             self.stamp(cb, queries, 0);
             if seen == dst {
-                self.clear_canvas(cb);
+                self.clear_canvas_and_histogram(cb, fuses_peak);
             }
             if self.plan.neural_2x() {
                 // The network's picture feeds the conversion directly; nothing at source size runs.
@@ -2504,26 +2556,26 @@ impl Pipeline {
                 self.stamp(cb, queries, 1);
                 if self.plan.polar_scale {
                     // One 2D pass; the vertical slot stays empty in the timestamps.
-                    self.clear_canvas(cb);
+                    self.clear_canvas_and_histogram(cb, fuses_peak);
                     self.stage(cb, 1, dst);
                 } else if seen[0] != dst[0] {
                     if seen[1] == dst[1] {
-                        self.clear_canvas(cb);
+                        self.clear_canvas_and_histogram(cb, fuses_peak);
                     }
                     self.stage(cb, 1, [dst[0], seen[1]]);
                 }
                 self.stamp(cb, queries, 2);
             }
             if seen[1] != dst[1] && !self.plan.polar_scale {
-                self.clear_canvas(cb);
+                self.clear_canvas_and_histogram(cb, fuses_peak);
                 self.stage(cb, 2, dst);
             }
             self.stamp(cb, queries, 3);
             if self.plan.settings.measure_peak {
-                compute_to_transfer(d, cb);
-                d.cmd_fill_buffer(cb, self.buffers[3].handle, 0, 256 * 4, 0);
-                transfer_to_compute(d, cb);
-                self.stage(cb, 6, dst);
+                if !fuses_peak {
+                    self.clear_histogram(cb);
+                    self.stage(cb, 6, dst);
+                }
                 self.stage(cb, 7, [1, 1]);
             }
             if !self.plan.tone_is_clamp() {
@@ -2681,10 +2733,14 @@ impl Pipeline {
                     self.stage(cb, SCALE_V_ENCODE as u32, dst);
                 }
                 crate::graph::DirectEncodeKind::Tone => {
+                    let fuses_peak = self.plan.fuses_peak_histogram();
                     if self.plan.neural_2x() {
                         self.record_neural_2x_setup(cb)?;
                     }
                     self.record_restore_passes(cb)?;
+                    if fuses_peak {
+                        self.clear_histogram(cb);
+                    }
                     if self.plan.fuse_2x_scale_h() {
                         self.stage(cb, NEURAL_CONVERT_SCALE_H as u32, [dst[0], seen[1]]);
                     } else {
@@ -2707,10 +2763,10 @@ impl Pipeline {
                         self.stage(cb, 2, dst);
                     }
                     if self.plan.settings.measure_peak {
-                        compute_to_transfer(d, cb);
-                        d.cmd_fill_buffer(cb, self.buffers[3].handle, 0, 256 * 4, 0);
-                        transfer_to_compute(d, cb);
-                        self.stage(cb, 6, dst);
+                        if !fuses_peak {
+                            self.clear_histogram(cb);
+                            self.stage(cb, 6, dst);
+                        }
                         self.stage(cb, 7, [1, 1]);
                     }
                     self.encoded_barrier_and_clear(cb);
@@ -3350,20 +3406,24 @@ impl Pipeline {
         {
             unsafe { self.record_words(cb, LOCK_SHIFT, words)? };
         }
-        // The separable scaler takes the move in its weights: redraw both tables when it changes.
+        // The separable scaler takes the move in its weights: redraw changed axis tables only.
         if self.plan.polar_scale() || self.params[LOCK_TABLES..LOCK_TABLES + 2] == words {
             return Ok(moved);
         }
-        let sampling = words.map(|w| f64::from(f32::from_bits(w)));
-        for (i, w) in self.plan.scale_weights(sampling)?.iter().enumerate() {
-            let table = crate::graph::filter_table(w, self.plan.settings.antiring)?;
-            if table.len() > self.plan.scale_room(i)? {
+        for (i, &word) in words.iter().enumerate() {
+            if self.params[LOCK_TABLES + i] == word {
+                continue;
+            }
+            let shift_px = f64::from(f32::from_bits(word));
+            self.plan
+                .write_scale_table(i, shift_px, &mut self.shift_table, &mut self.shift_low)?;
+            if self.shift_table.len() > self.plan.scale_room(i)? {
                 return Err(Error::Invalid("lock shift table"));
             }
             let start = self.params[32 + i] as u64 * 4;
-            unsafe { self.record_update(cb, 1, start, words_as_le_bytes(&table)) };
+            unsafe { self.record_update(cb, 1, start, words_as_le_bytes(&self.shift_table)) };
+            self.params[LOCK_TABLES + i] = word;
         }
-        self.params[LOCK_TABLES..LOCK_TABLES + 2].copy_from_slice(&words);
         Ok(moved)
     }
     /// The command buffer that recorded [`Self::record_shift`] was abandoned: its tables never
@@ -3647,26 +3707,43 @@ impl Pipeline {
         }
     }
     unsafe fn clear_canvas(&self, cb: vk::CommandBuffer) {
-        if !self.plan.has_margins() {
+        unsafe { self.clear_canvas_and_histogram(cb, false) };
+    }
+    unsafe fn clear_histogram(&self, cb: vk::CommandBuffer) {
+        unsafe {
+            let d = self.owner.device();
+            compute_to_transfer(d, cb);
+            d.cmd_fill_buffer(cb, self.buffers[3].handle, 0, 256 * 4, 0);
+            transfer_to_compute(d, cb);
+        }
+    }
+    unsafe fn clear_canvas_and_histogram(&self, cb: vk::CommandBuffer, clear_hist: bool) {
+        let margins = self.plan.has_margins();
+        if !margins && !clear_hist {
             return;
         }
         unsafe {
             let d = self.owner.device();
             compute_to_transfer(d, cb);
-            d.cmd_clear_color_image(
-                cb,
-                self.linear().0,
-                vk::ImageLayout::GENERAL,
-                &vk::ClearColorValue {
-                    float32: [
-                        self.plan.settings.target.black_nits as f32,
-                        self.plan.settings.target.black_nits as f32,
-                        self.plan.settings.target.black_nits as f32,
-                        1.0,
-                    ],
-                },
-                &[range()],
-            );
+            if margins {
+                d.cmd_clear_color_image(
+                    cb,
+                    self.linear().0,
+                    vk::ImageLayout::GENERAL,
+                    &vk::ClearColorValue {
+                        float32: [
+                            self.plan.settings.target.black_nits as f32,
+                            self.plan.settings.target.black_nits as f32,
+                            self.plan.settings.target.black_nits as f32,
+                            1.0,
+                        ],
+                    },
+                    &[range()],
+                );
+            }
+            if clear_hist {
+                d.cmd_fill_buffer(cb, self.buffers[3].handle, 0, 256 * 4, 0);
+            }
             transfer_to_compute(d, cb);
         }
     }
@@ -4159,6 +4236,8 @@ mod tests {
             neural_pending: None,
             sliced: None,
             compression_words: [0; 3],
+            shift_table: Vec::new(),
+            shift_low: Vec::new(),
         });
         (owner, pipeline)
     }
@@ -5226,12 +5305,16 @@ mod tests {
         assert!(!r[8] && !r[9] && !r[10] && !r[11] && !r[12] && !r[17]);
         assert_eq!(r.iter().filter(|&&b| b).count(), 4);
 
-        // HDR peak measurement enables passes 3, 6, 7, 26 while still keeping pass 5 lazy.
+        // HDR peak measurement fuses pass 6 when !linear_fp16 and keeps pass 7 + 26; pass 5 stays lazy.
         let mut hdr = basic.clone();
         hdr.measure_peak = true;
         hdr.source_peak_nits = 1000.0;
         let r_hdr = required_passes(&hdr);
-        assert!(r_hdr[3] && r_hdr[6] && r_hdr[7] && r_hdr[TONE_ENCODE] && !r_hdr[5]);
+        assert!(r_hdr[3] && !r_hdr[6] && r_hdr[7] && r_hdr[TONE_ENCODE] && !r_hdr[5]);
+        let mut hdr_fp16 = hdr.clone();
+        hdr_fp16.linear_fp16 = true;
+        let r_hdr_fp16 = required_passes(&hdr_fp16);
+        assert!(r_hdr_fp16[3] && r_hdr_fp16[6] && r_hdr_fp16[7] && r_hdr_fp16[TONE_ENCODE]);
 
         // 1:1 SDR enables CONVERT_ENCODE (+ GUIDED_CONVERT_ENCODE when chroma guided).
         let mut conv = basic.clone();
@@ -5628,5 +5711,94 @@ mod tests {
         assert_eq!(p.neural.as_ref().unwrap().output_slot(), 1);
         assert_eq!(p.sliced.as_ref().unwrap().hold_slot, 0);
         assert!(!p.sliced.as_ref().unwrap().bypass);
+    }
+
+    #[test]
+    fn skip_uv_copy_decouples_inert_denoise_and_guard_chroma_without_hazards() {
+        let (_, mut p) = fixture();
+        p.params = vec![0; 840];
+        for mask in 0..64_u32 {
+            let (deblock, clean, dering, denoise, guard, deband) = (
+                mask & 1 != 0,
+                mask & 2 != 0,
+                mask & 4 != 0,
+                mask & 8 != 0,
+                mask & 16 != 0,
+                mask & 32 != 0,
+            );
+            let mut s = p.plan.settings.clone();
+            s.deblock = deblock;
+            s.clean = clean;
+            s.dering = dering;
+            s.denoise = denoise;
+            s.guard = guard;
+            s.deband.enabled = deband;
+            p.plan = Plan::new(s, 0).unwrap();
+            p.set_guard_floor(&[0.5; 8]);
+            p.prepare_compression(
+                1,
+                Some(rpv_image::restore::level::Quantizer::h26x(
+                    rpv_image::restore::level::Codec::Hevc,
+                    40,
+                )),
+                0.5,
+            );
+            p.restore_flags();
+
+            let guard_ran = p.guard_active();
+            assert_eq!(
+                guard_ran,
+                guard && (deblock || clean || dering || denoise),
+                "unexpected guard_active for mask {mask:#08b}"
+            );
+            let skip = (p.params[838] & (1 << 14)) != 0;
+            let sample_m = (p.params[838] >> 15) & 3;
+            let deband_m = (p.params[838] >> 17) & 3;
+            if !denoise && !guard_ran {
+                assert!(
+                    !skip,
+                    "skip_uv set with neither denoise nor guard on mask {mask:#08b}"
+                );
+                continue;
+            }
+            let stages = [deblock, clean, dering, denoise, guard_ran, deband];
+            let count = stages.iter().filter(|&&b| b).count();
+            let region = |idx: usize| {
+                let before = stages[..idx].iter().filter(|&&b| b).count();
+                u32::from((count - before) % 2 == 0)
+            };
+            let last_chroma = if dering {
+                Some((2, region(2)))
+            } else if clean {
+                Some((1, region(1)))
+            } else if deblock {
+                Some((0, region(0)))
+            } else {
+                None
+            };
+            let hazard = deband && matches!(last_chroma, Some((_, 0)));
+            assert_eq!(
+                skip, !hazard,
+                "mask {mask:#08b}: skip={skip}, hazard={hazard}"
+            );
+            if skip {
+                if deband {
+                    let expected_dm = match last_chroma {
+                        None => 0,
+                        Some((1, 1)) => 2,
+                        Some((_, 1)) => 1,
+                        Some(_) => unreachable!(),
+                    };
+                    assert_eq!(deband_m, expected_dm, "mask {mask:#08b} deband_m");
+                } else {
+                    let expected_sm = match last_chroma {
+                        None => 0,
+                        Some((1, _)) => 3,
+                        Some((_, r)) => 1 + r,
+                    };
+                    assert_eq!(sample_m, expected_sm, "mask {mask:#08b} sample_m");
+                }
+            }
+        }
     }
 }

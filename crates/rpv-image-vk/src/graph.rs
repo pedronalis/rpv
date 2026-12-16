@@ -118,7 +118,106 @@ fn scale_room(filter: Filter, src: u32, dst: u32) -> Result<usize> {
     Ok(2 * (8 + 4 * dst as usize + 2 * taps * dst as usize))
 }
 impl Plan {
+    pub(crate) fn fuses_peak_histogram(&self) -> bool {
+        fuses_peak_histogram(&self.settings)
+    }
+    /// Builds the separable scaler parameter table (and paired FP32 residual table) directly
+    /// into caller-owned scratch buffers with zero per-row heap allocations.
+    pub(crate) fn write_scale_table(
+        &self,
+        axis: usize,
+        shift: f64,
+        table: &mut Vec<u32>,
+        low: &mut Vec<u32>,
+    ) -> Result<()> {
+        let src = self.scaler_source[axis];
+        let dst = self.settings.output[axis];
+        let antiring = self.settings.antiring;
+        if dst == 0 || dst > 32768 || !(0.0..=1.0).contains(&antiring) {
+            return Err(Error::Invalid("filter table dimensions"));
+        }
+        let header_len = 8 + 4 * dst as usize;
+        table.clear();
+        table.resize(header_len, 0);
+        low.clear();
+        low.resize(header_len, 0);
+        let mut idx = 0usize;
+        let mut block_min = u32::MAX;
+        let mut block_max = 0u32;
+        let mut antiring_enabled = false;
+        let mut valid_err: Option<Error> = None;
+        let ar = rpv_image::filter::for_each_row(
+            scale_filter(self.settings.filter, src, dst),
+            src,
+            dst,
+            shift,
+            |taps, central| {
+                if valid_err.is_some() {
+                    return;
+                }
+                if taps.is_empty()
+                    || central.iter().any(|&i| i >= src)
+                    || taps.iter().any(|t| {
+                        t.index >= src || !t.weight.is_finite() || !(t.weight as f32).is_finite()
+                    })
+                {
+                    valid_err = Some(Error::Invalid("filter indices/weights"));
+                    return;
+                }
+                let start = table.len() as u32;
+                let h = 8 + idx * 4;
+                table[h..h + 4].copy_from_slice(&[
+                    start,
+                    taps.len() as u32,
+                    central[0],
+                    central[1],
+                ]);
+                block_min = block_min.min(central[0]).min(central[1]);
+                block_max = block_max.max(central[0]).max(central[1]);
+                for tap in taps {
+                    let hi = tap.weight as f32;
+                    let lo = (tap.weight - f64::from(hi)) as f32;
+                    table.push(tap.index);
+                    table.push(hi.to_bits());
+                    low.push(0);
+                    low.push(lo.to_bits());
+                    block_min = block_min.min(tap.index);
+                    block_max = block_max.max(tap.index);
+                }
+                if idx % 16 == 15 || idx + 1 == dst as usize {
+                    let block_header = 8 + 4 * ((idx / 16) * 16);
+                    low[block_header..block_header + 2].copy_from_slice(&[block_min, block_max]);
+                    block_min = u32::MAX;
+                    block_max = 0;
+                }
+                idx += 1;
+            },
+        )
+        .map_err(|_| Error::Invalid("production filter"))?;
+        if let Some(err) = valid_err {
+            return Err(err);
+        }
+        antiring_enabled |= ar;
+        let low_offset = table.len() as u32;
+        table[..8].copy_from_slice(&[
+            0,
+            dst,
+            src,
+            dst,
+            1,
+            0,
+            if antiring_enabled {
+                antiring.to_bits()
+            } else {
+                0
+            },
+            low_offset,
+        ]);
+        table.extend_from_slice(low);
+        Ok(())
+    }
     /// The separable scaler's weights with its sampling moved by `shift` input pixels.
+    #[cfg(test)]
     pub(crate) fn scale_weights(&self, shift: [f64; 2]) -> Result<[rpv_image::filter::Weights; 2]> {
         let (v, dst) = (self.scaler_source, self.settings.output);
         let axis = |i: usize| {
@@ -434,11 +533,16 @@ impl Plan {
             scale_room(settings.filter, v[0], dst[0])? * 2,
             scale_room(settings.filter, v[1], dst[1])? * 2,
         ];
+        let pq_bytes = if needs_pq_table(&settings) {
+            crate::transfer_table::BYTES
+        } else {
+            0
+        };
         let parameter_bytes = crate::production::parameter_count(s.extent) * 4
             + 256 * 4
             + 64 * 4
             + 2 * (4 * 8 * 4 + table_bytes.iter().sum::<usize>())
-            + crate::transfer_table::BYTES
+            + pq_bytes
             + crate::transfer_table::power_bytes(settings.color.transfer)
             + (rpv_image::filter::POLAR_INTERVALS + 1) * 4;
         // A network runs in slices: the pipeline keeps the finished output in a hold buffer of
@@ -490,6 +594,35 @@ impl Plan {
         })
     }
 }
+pub(crate) fn needs_pq_table(settings: &Settings) -> bool {
+    matches!(settings.color.transfer, 16 | 18)
+        || !tone_is_clamp(settings)
+        || settings.measure_peak
+        || settings.target.transfer == rpv_image::OutputTransfer::H273(16)
+}
+
+pub(crate) fn fuses_peak_histogram(settings: &Settings) -> bool {
+    if !settings.measure_peak {
+        return false;
+    }
+    let seen = if settings.edge {
+        settings.source.visible.map(|n| n * 2)
+    } else {
+        settings.source.visible
+    };
+    let dst = settings.output;
+    let horizontal = seen[0] != dst[0];
+    let vertical = seen[1] != dst[1];
+    let polar_scale = settings.filter == Filter::PolarCubic
+        && (horizontal || vertical)
+        && dst[0] >= seen[0]
+        && dst[1] >= seen[1];
+    let fuse_2x_h = settings.neural && settings.edge && !polar_scale && horizontal;
+    let separable_2d = !polar_scale && horizontal && vertical;
+    let linear_fp16 = settings.linear_fp16 && (!separable_2d || fuse_2x_h);
+    !linear_fp16 && (polar_scale || vertical || (horizontal && !fuse_2x_h) || !settings.edge)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DirectEncodeKind {
     Neural2x,
@@ -1254,5 +1387,36 @@ pub(crate) mod tests {
         s.color.transfer = 7;
         s.color.range = rpv_image::Range::Full;
         Plan::new(s, 0).unwrap();
+    }
+    #[test]
+    fn write_scale_table_matches_filter_table_word_for_word() {
+        let mut table = Vec::new();
+        let mut low = Vec::new();
+        for filter in [Filter::Bilinear, Filter::CatmullRom, Filter::Lanczos3] {
+            for (src, dst) in [([21, 193], [33, 19]), ([1920, 1080], [2560, 1440])] {
+                let mut s = settings(src, dst);
+                s.filter = filter;
+                let plan = Plan::new(s, 0).unwrap();
+                let shifted = plan.scale_weights([-2.75, 1.375]).unwrap();
+                for (axis, (&shift, w)) in [-2.75, 1.375].iter().zip(&shifted).enumerate() {
+                    let expected = filter_table(w, plan.settings.antiring).unwrap();
+                    plan.write_scale_table(axis, shift, &mut table, &mut low)
+                        .unwrap();
+                    assert_eq!(table, expected, "{filter:?} {src:?}->{dst:?} axis={axis}");
+                }
+            }
+        }
+    }
+    #[test]
+    fn pure_sdr_skips_512kib_pq_table_in_nominal_budget() {
+        let sdr = settings([1920, 1080], [2560, 1440]);
+        assert!(!needs_pq_table(&sdr));
+        let mut hdr = sdr.clone();
+        hdr.source_peak_nits = 1000.0;
+        assert!(needs_pq_table(&hdr));
+        assert_eq!(
+            Plan::new(hdr, 0).unwrap().nominal_bytes() - Plan::new(sdr, 0).unwrap().nominal_bytes(),
+            crate::transfer_table::BYTES as u64
+        );
     }
 }

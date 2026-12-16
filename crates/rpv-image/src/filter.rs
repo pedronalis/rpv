@@ -73,10 +73,15 @@ fn reach(filter: Filter, source_len: u32, target_len: u32) -> Result<(f64, f64)>
 pub fn taps_bound(filter: Filter, source_len: u32, target_len: u32) -> Result<usize> {
     Ok((2.0 * reach(filter, source_len.max(1), target_len.max(1))?.1).ceil() as usize + 2)
 }
-/// Pixel-center coordinates: (out + .5) * source / target - .5 + offset.
-/// Offset is in SOURCE sample units; crop and chroma siting must use that unit.
-/// Clamp extension is folded into unique taps, including extreme reductions.
-pub fn weights(filter: Filter, source_len: u32, target_len: u32, offset: f64) -> Result<Weights> {
+/// Streams each row's normalized taps into `emit`, reusing one tap buffer across rows.
+/// Returns `antiring_enabled`.
+pub fn for_each_row(
+    filter: Filter,
+    source_len: u32,
+    target_len: u32,
+    offset: f64,
+    mut emit: impl FnMut(&[Tap], [u32; 2]),
+) -> Result<bool> {
     if source_len == 0 || target_len == 0 || !offset.is_finite() {
         return Err(Error::Invalid("dimensions/offset"));
     }
@@ -95,10 +100,10 @@ pub fn weights(filter: Filter, source_len: u32, target_len: u32, offset: f64) ->
         return Err(Error::Limit("filter work"));
     }
     let clamp = |x: i64| x.clamp(0, i64::from(source_len) - 1) as u32;
-    let mut rows = Vec::with_capacity(target_len as usize);
+    let mut taps: Vec<Tap> = Vec::with_capacity(work);
     for out in 0..target_len {
         let center = (out as f64 + 0.5) * source_len as f64 / target_len as f64 - 0.5 + offset;
-        let mut taps: Vec<Tap> = Vec::new();
+        taps.clear();
         let mut sum = 0.0;
         for k in (center - radius).ceil() as i64..=(center + radius).floor() as i64 {
             let w = kernel(filter, (k as f64 - center) / scale);
@@ -119,15 +124,30 @@ pub fn weights(filter: Filter, source_len: u32, target_len: u32, offset: f64) ->
         for tap in &mut taps {
             tap.weight /= sum;
         }
-        rows.push(Row {
-            taps,
-            central: [clamp(center.floor() as i64), clamp(center.ceil() as i64)],
-        });
+        emit(
+            &taps,
+            [clamp(center.floor() as i64), clamp(center.ceil() as i64)],
+        );
     }
+    Ok(target_len > source_len && filter != Filter::Bilinear)
+}
+
+/// Pixel-center coordinates: (out + .5) * source / target - .5 + offset.
+/// Offset is in SOURCE sample units; crop and chroma siting must use that unit.
+/// Clamp extension is folded into unique taps, including extreme reductions.
+pub fn weights(filter: Filter, source_len: u32, target_len: u32, offset: f64) -> Result<Weights> {
+    let mut rows = Vec::with_capacity(target_len as usize);
+    let antiring_enabled =
+        for_each_row(filter, source_len, target_len, offset, |taps, central| {
+            rows.push(Row {
+                taps: taps.to_vec(),
+                central,
+            });
+        })?;
     Ok(Weights {
         source_len,
         rows,
-        antiring_enabled: target_len > source_len && filter != Filter::Bilinear,
+        antiring_enabled,
     })
 }
 fn kernel(filter: Filter, x: f64) -> f64 {
@@ -543,5 +563,36 @@ impl EwaLanczosSharp {
             }
         }
         Ok(result * (1.0 - antiring) + result.clamp(mean - below, mean + above) * antiring)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn for_each_row_matches_weights_bit_for_bit() {
+        for filter in [Filter::Bilinear, Filter::CatmullRom, Filter::Lanczos3] {
+            for (src, dst) in [(64, 96), (1920, 1440), (33, 65)] {
+                for offset in [-1.75, 0.0, 0.375, 2.5] {
+                    let expected = weights(filter, src, dst, offset).unwrap();
+                    let mut streamed = Vec::with_capacity(dst as usize);
+                    let ar = for_each_row(filter, src, dst, offset, |taps, central| {
+                        streamed.push((taps.to_vec(), central));
+                    })
+                    .unwrap();
+                    assert_eq!(ar, expected.antiring_enabled);
+                    assert_eq!(streamed.len(), expected.rows.len());
+                    for (got, want) in streamed.iter().zip(&expected.rows) {
+                        assert_eq!(got.1, want.central);
+                        assert_eq!(got.0.len(), want.taps.len());
+                        for (a, b) in got.0.iter().zip(&want.taps) {
+                            assert_eq!(a.index, b.index);
+                            assert_eq!(a.weight.to_bits(), b.weight.to_bits());
+                        }
+                    }
+                }
+            }
+        }
     }
 }

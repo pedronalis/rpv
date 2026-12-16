@@ -161,7 +161,8 @@ fn restore_extra_planes(at:vec2<u32>) {
  }
  restored[base+at.y*params[40u]+at.x]=pack2x16unorm(vec2(a,b));
  let chroma=(size+vec2(1u))/2u;
- if all(at<chroma)&&!(dispatch.mode==17u&&anime_source_detail()) {
+ let skip_uv=(dispatch.mode==11u||dispatch.mode==17u)&&(params[838u]&16384u)!=0u;
+ if all(at<chroma)&&!skip_uv&&!(dispatch.mode==17u&&anime_source_detail()) {
   var cb=0.0;var cr=0.0;
   if dispatch.mode==17u {let uv=guard_prev_uv(at.x,at.y)/maximum;cb=uv.x;cr=uv.y;}
   else if dispatch.mode==12u {let uv=restore_dering_chroma_pair(at,chroma);cb=uv.x;cr=uv.y;}

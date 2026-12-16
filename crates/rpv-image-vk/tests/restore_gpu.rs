@@ -1974,3 +1974,249 @@ fn direct_encode_matches_unfused_across_convert_polar_scalev_and_tone() {
     }
     assert_eq!(ctx.errors.load(Ordering::SeqCst), 0);
 }
+
+pub(crate) fn restored_chroma_region(stages: [bool; 6]) -> Option<usize> {
+    let [deblock, clean, dering, denoise, guard, deband] = stages;
+    if deband || (!denoise && !guard) {
+        return Some(0);
+    }
+    let count = stages.iter().filter(|&&b| b).count();
+    let region = |idx: usize| {
+        let before = stages[..idx].iter().filter(|&&b| b).count();
+        usize::from((count - before) % 2 == 0)
+    };
+    if dering {
+        Some(region(2))
+    } else if clean {
+        Some(region(1))
+    } else if deblock {
+        Some(region(0))
+    } else {
+        None
+    }
+}
+
+#[test]
+#[ignore = "GPU proof; run only through phase7-offscreen-guard.py"]
+fn skip_uv_copy_preserves_chroma_across_multistage_restore_chains() {
+    let Some(ctx) =
+        guarded_device("skip_uv_copy_preserves_chroma_across_multistage_restore_chains")
+    else {
+        return;
+    };
+    let quant = Some(restore::level::Quantizer::h26x(
+        restore::level::Codec::Hevc,
+        40,
+    ));
+    let floor = [0.5; 8];
+    let extent = [64u32, 48u32];
+    let row_words = extent[0].div_ceil(2) as usize;
+    let uv_offset = row_words * extent[1] as usize;
+    let uv_words = row_words * extent[1].div_ceil(2) as usize;
+    let compact_words = uv_offset + uv_words;
+
+    let make_yuv = |depth: u8, flat_luma: bool| {
+        let mut bytes = Vec::new();
+        for y in 0..48u32 {
+            for x in 0..64u32 {
+                let code = if flat_luma {
+                    if depth == 8 { 128u16 } else { 512u16 }
+                } else {
+                    let base = 40 + ((x * 3 + y * 5) % 140);
+                    let stripe = if (x ^ y) & 1 == 0 { 10 } else { 0 };
+                    let v = base + stripe;
+                    if depth == 8 {
+                        v as u16
+                    } else {
+                        (v << 2) as u16
+                    }
+                };
+                if depth == 8 {
+                    bytes.push(code as u8);
+                } else {
+                    bytes.extend_from_slice(&(code << 6).to_le_bytes());
+                }
+            }
+        }
+        // Colored block steps in Cb and Cr so deblock/clean/dering/deband all act on chroma.
+        for plane in 0..2u32 {
+            for cy in 0..24u32 {
+                for cx in 0..32u32 {
+                    let block = ((cx / 8) + (cy / 8) + plane) & 1;
+                    let code8 = if block == 0 {
+                        84 + (cx % 8) * 3 + (cy % 8) * 2
+                    } else {
+                        172 - (cx % 8) * 3 - (cy % 8) * 2
+                    };
+                    if depth == 8 {
+                        bytes.push(code8 as u8);
+                    } else {
+                        bytes.extend_from_slice(&(((code8 << 2) as u16) << 6).to_le_bytes());
+                    }
+                }
+            }
+        }
+        bytes
+    };
+
+    let configure = |depth: u8, flags: [bool; 6]| {
+        let mut s = settings(extent, depth, false);
+        s.filter = Filter::CatmullRom;
+        s.deblock = flags[0];
+        s.clean = flags[1];
+        s.dering = flags[2];
+        s.denoise = flags[3];
+        s.guard = flags[4];
+        s.deband.enabled = flags[5];
+        s
+    };
+
+    for depth in [8u8, 10u8] {
+        let yuv_flat = make_yuv(depth, true);
+        let yuv_noisy = make_yuv(depth, false);
+
+        let chains: [(&str, [bool; 6], [bool; 6]); 7] = [
+            (
+                "clean_dering_denoise_guard",
+                [false, true, true, true, true, false],
+                [false, true, true, false, false, false],
+            ),
+            (
+                "clean_denoise_guard",
+                [false, true, false, true, true, false],
+                [false, true, false, false, false, false],
+            ),
+            (
+                "deblock_clean_dering_denoise_guard_deband",
+                [true, true, true, true, true, true],
+                [true, true, true, false, false, true],
+            ),
+            (
+                "clean_dering_denoise_guard_deband",
+                [false, true, true, true, true, true],
+                [false, true, true, false, false, true],
+            ),
+            (
+                "dering_denoise",
+                [false, false, true, true, false, false],
+                [false, false, true, false, false, false],
+            ),
+            (
+                "deblock_guard",
+                [true, false, false, false, true, false],
+                [true, false, false, false, false, false],
+            ),
+            (
+                "denoise_guard",
+                [false, false, false, true, true, false],
+                [false, false, false, false, false, false],
+            ),
+        ];
+
+        for (name, full_flags, base_flags) in chains {
+            let mut s_full = configure(depth, full_flags);
+            s_full.output = extent;
+            s_full.canvas = extent;
+            let mut s_base = configure(depth, base_flags);
+            s_base.output = extent;
+            s_base.canvas = extent;
+
+            // Flat luma makes denoise/guard a no-op on Y while skip_uv_copy leaves chroma untouched:
+            // full chain output must match the pre-denoise/guard baseline bit-for-bit.
+            let (full_flat_restored, full_flat_out, full_flat_ret) = run_floored(
+                ctx.clone(),
+                s_full.clone(),
+                &yuv_flat,
+                7,
+                false,
+                quant,
+                (None, false),
+                &floor,
+            );
+            assert_eq!(full_flat_out, full_flat_ret, "{name} td={depth} flat ret");
+            let (base_flat_restored, base_flat_out, base_flat_ret) = run_floored(
+                ctx.clone(),
+                s_base.clone(),
+                &yuv_flat,
+                7,
+                false,
+                quant,
+                (None, false),
+                &floor,
+            );
+            assert_eq!(base_flat_out, base_flat_ret, "{name} td={depth} base ret");
+            assert_eq!(
+                full_flat_out, base_flat_out,
+                "{name} td={depth}: skip_uv_copy diverged from baseline on encoded RGB"
+            );
+
+            // On `[clean, dering, denoise, guard]` region 0 holds dering's UV directly.
+            if name == "clean_dering_denoise_guard" {
+                let fr = full_flat_restored.as_ref().unwrap();
+                let br = base_flat_restored.as_ref().unwrap();
+                assert_eq!(
+                    &fr[uv_offset..compact_words],
+                    &br[uv_offset..compact_words],
+                    "{name} td={depth}: compact region 0 UV changed"
+                );
+            }
+
+            // Noisy luma + colored chroma exercises active denoise/guard + chroma scaling paths.
+            let (full_noisy_restored, full_noisy_out, full_noisy_ret) = run_floored(
+                ctx.clone(),
+                s_full.clone(),
+                &yuv_noisy,
+                7,
+                false,
+                quant,
+                (None, false),
+                &floor,
+            );
+            assert_eq!(
+                full_noisy_out, full_noisy_ret,
+                "{name} td={depth} noisy ret"
+            );
+            if name == "clean_dering_denoise_guard" {
+                let (base_noisy_restored, _, _) = run_floored(
+                    ctx.clone(),
+                    s_base.clone(),
+                    &yuv_noisy,
+                    7,
+                    false,
+                    quant,
+                    (None, false),
+                    &floor,
+                );
+                let fr = full_noisy_restored.as_ref().unwrap();
+                let br = base_noisy_restored.as_ref().unwrap();
+                assert_eq!(
+                    &fr[uv_offset..compact_words],
+                    &br[uv_offset..compact_words],
+                    "{name} td={depth}: noisy compact region 0 UV diverged from [clean, dering]"
+                );
+                assert_ne!(
+                    &fr[..uv_offset],
+                    &br[..uv_offset],
+                    "{name} td={depth}: expected denoise/guard to modify noisy luma"
+                );
+            }
+
+            // Also exercise non-1:1 separable scale so sample_code/sample_code_uv run on scaled path.
+            let mut s_scaled = s_full;
+            s_scaled.output = [96, 72];
+            s_scaled.canvas = [96, 72];
+            let (_, scaled_out, scaled_ret) = run_floored(
+                ctx.clone(),
+                s_scaled,
+                &yuv_noisy,
+                7,
+                false,
+                quant,
+                (None, false),
+                &floor,
+            );
+            assert_eq!(scaled_out, scaled_ret, "{name} td={depth} scaled ret");
+        }
+    }
+    assert_eq!(ctx.errors.load(Ordering::SeqCst), 0);
+}

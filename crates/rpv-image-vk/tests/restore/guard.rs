@@ -141,6 +141,16 @@ fn guard_matches_cpu_in_native_code_units_after_every_earlier_stage_with_and_wit
                         }
                         .unwrap();
                     }
+                    let Some(reg) = (if c == 0 {
+                        Some(0)
+                    } else {
+                        crate::restored_chroma_region([false, clean, dering, denoise, true, deband])
+                    }) else {
+                        continue;
+                    };
+                    let row_words = extent[0].div_ceil(2) as usize;
+                    let compact_words = row_words * (extent[1] + extent[1].div_ceil(2)) as usize;
+                    let uv_offset = row_words * extent[1] as usize;
                     let mut worst = 0.0_f64;
                     for (i, &expected) in reference.iter().enumerate() {
                         let (word, lane) = if c == 0 {
@@ -149,7 +159,7 @@ fn guard_matches_cpu_in_native_code_units_after_every_earlier_stage_with_and_wit
                                 (i % w as usize) % 2,
                             )
                         } else {
-                            ((extent[0].div_ceil(2) * extent[1]) as usize + i, c - 1)
+                            (reg * compact_words + uv_offset + i, c - 1)
                         };
                         let actual =
                             f64::from((packed[word] >> (16 * lane)) & 65535) / 65535.0 * max;

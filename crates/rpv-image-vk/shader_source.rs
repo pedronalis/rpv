@@ -506,7 +506,16 @@ pub fn specialized(source: &str, mode: u32, transfer: u32) -> String {
         .replace("params[130u]", &format!("{transfer}u"));
     // Histogram reduces fewer global atomics; conversion shares reconstructed
     // chroma over sixteen luma rows. Both keep all lanes at both barriers.
-    if mode == 0 || mode == 22 {
+    if mode == 0 {
+        source
+            .replace("@workgroup_size(8,8)", "@workgroup_size(8,16)")
+            .replace("const HIST_WG:u32=64u;", "const HIST_WG:u32=128u;")
+            .replace("(gid.y/8u)*8u", "(gid.y/16u)*16u")
+            .replace("first+7u", "first+15u")
+            .replace("tile_u:array<vec2<f32>,128>", "tile_u:array<vec2<f32>,256>")
+            .replace("tile_v:array<vec2<f32>,128>", "tile_v:array<vec2<f32>,256>")
+            .replace("i+=64u", "i+=128u")
+    } else if mode == 22 {
         source
             .replace("@workgroup_size(8,8)", "@workgroup_size(8,16)")
             .replace("(gid.y/8u)*8u", "(gid.y/16u)*16u")
@@ -517,7 +526,7 @@ pub fn specialized(source: &str, mode: u32, transfer: u32) -> String {
     } else if mode == 6 {
         source
             .replace("@workgroup_size(8,8)", "@workgroup_size(8,16)")
-            .replace("bin+=64u", "bin+=128u")
+            .replace("const HIST_WG:u32=64u;", "const HIST_WG:u32=128u;")
     } else if mode == 21 {
         source.replace("@workgroup_size(8,8)", "@workgroup_size(16,8)")
     } else {
@@ -529,6 +538,7 @@ pub fn specialized_pass1_polar(production: &str) -> String {
     specialized(production, 1, 1)
         .replace("params[16u]", "1u")
         .replace("@workgroup_size(8,8)", "@workgroup_size(16,16)")
+        .replace("const HIST_WG:u32=64u;", "const HIST_WG:u32=256u;")
         .replace("const POLAR_WG:u32=8u;", "const POLAR_WG:u32=16u;")
         .replace(
             "const POLAR_TILE_SIDE:u32=16u;",
@@ -572,6 +582,7 @@ pub fn specialized_pass1_sep(production: &str) -> String {
             "fn scale_tiled()->bool {return true;}",
         )
         .replace("@workgroup_size(8,8)", "@workgroup_size(16,8)")
+        .replace("const HIST_WG:u32=64u;", "const HIST_WG:u32=128u;")
 }
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn specialized_pass2(production: &str) -> String {
@@ -581,6 +592,7 @@ pub fn specialized_pass2(production: &str) -> String {
             "fn scale_tiled()->bool {return true;}",
         )
         .replace("@workgroup_size(8,8)", "@workgroup_size(8,16)")
+        .replace("const HIST_WG:u32=64u;", "const HIST_WG:u32=128u;")
 }
 #[allow(dead_code)]
 pub fn specialized_pass2_encode(production: &str) -> String {
