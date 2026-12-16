@@ -1616,6 +1616,35 @@ fn output_rgb(at:vec2<u32>)->vec3<f32> {
  let rgb=textureLoad(rgb_input,vec2<i32>(at),0).rgb;parameter_base=256u;
  return clamp(color_encode_rgb_precomputed(rgb,bitcast<f32>(params[313u]),bitcast<f32>(params[314u])),vec3<f32>(0.0),vec3<f32>(1.0));
 }
+fn encode_linear_pixel(rgb:vec3<f32>,canvas_at:vec2<u32>)->vec4<f32> {
+ parameter_base=256u;
+ var out=clamp(color_encode_rgb_precomputed(rgb,bitcast<f32>(params[313u]),bitcast<f32>(params[314u])),vec3<f32>(0.0),vec3<f32>(1.0));
+ let levels=f32((1u<<params[15u])-1u);
+ var noise=0.0;
+ if params[14u]!=0u {noise=noise_lsb(noise_hash(canvas_at.x,canvas_at.y,dispatch.dither_lo,dispatch.dither_hi));}
+ out=clamp(floor(out*levels+noise+0.5),vec3<f32>(0.0),vec3<f32>(levels))/levels;
+ return vec4<f32>(out,1.0);
+}
+fn convert_source_samples(gid_xy:vec2<u32>,at:vec2<u32>)->mat3x2<f32> {
+ let pos=at+vec2<u32>(params[2u],params[3u]);var samples=mat3x2<f32>();
+ if params[9u]==3u {samples=mat3x2(wide(sample_code(2u,pos.x,pos.y)),wide(sample_code(0u,pos.x,pos.y)),wide(sample_code(1u,pos.x,pos.y)));}
+ else if params[837u]!=0u {let uv=chroma_guided(gid_xy,pos);samples=mat3x2(wide(sample_code(0u,pos.x,pos.y)),wide(uv.x),wide(uv.y));}
+ else if params[17u]!=0u {let uv=polar_uv(gid_xy,pos);samples=mat3x2(wide(sample_code(0u,pos.x,pos.y)),wide(uv.x),wide(uv.y));}
+ else{samples=mat3x2(wide(sample_code(0u,pos.x,pos.y)),wide_uv(1u,pos.x,pos.y),wide_uv(2u,pos.x,pos.y));}
+ let grain_planes=select(3,1,anime_source_detail());
+ if params[837u]!=0u&&(params[835u]&1u)!=0u&&bitcast<f32>(params[42u])>0.0 {
+  // Luma only: synthetic chroma dither produces visible 2x2 color blotches.
+  let original=samples[0].x+samples[0].y;
+  samples[0]=wide_add(samples[0],wide(deferred_deband_grain(pos,original)));
+ }
+ if params[836u]!=0u {
+  for(var plane=0;plane<grain_planes;plane++) {
+   let original=samples[plane].x+samples[plane].y;
+   samples[plane]=wide_add(samples[plane],wide(measured_grain(plane,pos,original)));
+  }
+ }
+ return samples;
+}
 @compute @workgroup_size(8,8)
 fn main(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(local_invocation_index) local:u32) {
  if dispatch.mode==7u {if all(gid==vec3(0u)){update_peak();}return;}
@@ -1630,9 +1659,12 @@ fn main(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(local_invocation_i
   workgroupBarrier();for(var bin=local;bin<256u;bin+=64u){let n=atomicLoad(&local_histogram[bin]);if n>0u{atomicAdd(&histogram[bin],n);}}return;
  }
  if dispatch.mode==0u {wide_preload_uv(gid.xy,local);}
+ if dispatch.mode==22u {wide_preload_uv(gid.xy,local);}
  if dispatch.mode==1u {polar_preload_rgb(gid.xy,local);}
+ if dispatch.mode==24u {polar_preload_rgb(gid.xy,local);}
  if dispatch.mode==1u&&scale_tiled() {scale_preload(gid.xy,local,false);}
  if dispatch.mode==2u {scale_preload(gid.xy,local,true);}
+ if dispatch.mode==25u {scale_preload(gid.xy,local,true);}
  if dispatch.mode==8u {deband_preload(gid.xy,local);}
  if dispatch.mode==10u {dering_preload(gid.xy,local);}
  let at=gid.xy;if at.x>=dispatch.width||at.y>=dispatch.height{return;}
@@ -1640,31 +1672,31 @@ fn main(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(local_invocation_i
  var result=vec3<f32>(0.0);var destination_at=at;
  let origin=vec2<u32>(params[45u],params[46u]);
  let horizontal=params[4u]!=params[6u];let vertical=params[5u]!=params[7u];
- if (dispatch.mode==0u&&!horizontal&&!vertical)||(dispatch.mode==1u&&(!vertical||params[16u]!=0u))||dispatch.mode==2u||dispatch.mode==3u {destination_at+=origin;}
+ if (dispatch.mode==0u&&!horizontal&&!vertical)||(dispatch.mode==1u&&(!vertical||params[16u]!=0u))||dispatch.mode==2u||dispatch.mode==3u||dispatch.mode==22u||dispatch.mode==24u||dispatch.mode==25u||dispatch.mode==26u {destination_at+=origin;}
  switch dispatch.mode {
   case 0u:{
-   let pos=at+vec2<u32>(params[2u],params[3u]);var samples=mat3x2<f32>();
-   if params[9u]==3u {samples=mat3x2(wide(sample_code(2u,pos.x,pos.y)),wide(sample_code(0u,pos.x,pos.y)),wide(sample_code(1u,pos.x,pos.y)));}
-   else if params[837u]!=0u {let uv=chroma_guided(gid.xy,pos);samples=mat3x2(wide(sample_code(0u,pos.x,pos.y)),wide(uv.x),wide(uv.y));}
-   else if params[17u]!=0u {let uv=polar_uv(gid.xy,pos);samples=mat3x2(wide(sample_code(0u,pos.x,pos.y)),wide(uv.x),wide(uv.y));}
-   else{samples=mat3x2(wide(sample_code(0u,pos.x,pos.y)),wide_uv(1u,pos.x,pos.y),wide_uv(2u,pos.x,pos.y));}
-   let grain_planes=select(3,1,anime_source_detail());
-   if params[837u]!=0u&&(params[835u]&1u)!=0u&&bitcast<f32>(params[42u])>0.0 {
-    // Luma only: synthetic chroma dither produces visible 2x2 color blotches.
-    let original=samples[0].x+samples[0].y;
-    samples[0]=wide_add(samples[0],wide(deferred_deband_grain(pos,original)));
-   }
-   if params[836u]!=0u {
-    for(var plane=0;plane<grain_planes;plane++) {
-     let original=samples[plane].x+samples[plane].y;
-     samples[plane]=wide_add(samples[plane],wide(measured_grain(plane,pos,original)));
-    }
-   }
+   let samples=convert_source_samples(gid.xy,at);
    parameter_base=128u;let sig=wide_matrix(samples);
    if params[16u]!=0u {textureStore(destination,vec2<i32>(destination_at),polar_source_store(sig));return;}
    let rgb=wide_color_decode(sig);
    if !horizontal&&!vertical {textureStore(destination,vec2<i32>(destination_at),linear_store(rgb));return;}
    textureStore(destination,vec2<i32>(destination_at),wide_pack(rgb));return;
+  }
+  case 22u:{
+   let samples=convert_source_samples(gid.xy,at);
+   parameter_base=128u;let sig=wide_matrix(samples);
+   if params[315u]!=0u {
+    let s=clamp(vec3<f32>(sig[0u].x,sig[1u].x,sig[2u].x),vec3<f32>(0.0),vec3<f32>(bitcast<f32>(params[318u])));
+    var out=clamp(fma(s,vec3<f32>(bitcast<f32>(params[316u])),vec3<f32>(bitcast<f32>(params[317u]))),vec3<f32>(0.0),vec3<f32>(1.0));
+    let levels=f32((1u<<params[15u])-1u);
+    var noise=0.0;
+    if params[14u]!=0u {noise=noise_lsb(noise_hash(destination_at.x,destination_at.y,dispatch.dither_lo,dispatch.dither_hi));}
+    out=clamp(floor(out*levels+noise+0.5),vec3<f32>(0.0),vec3<f32>(levels))/levels;
+    textureStore(destination,vec2<i32>(destination_at),vec4<f32>(out,1.0));return;
+   }
+   let rgb=wide_color_decode(sig);
+   let clamped=clamp(vec3<f32>(rgb[0u].x,rgb[1u].x,rgb[2u].x),vec3(0.0),vec3(bitcast<f32>(params[197u])));
+   textureStore(destination,vec2<i32>(destination_at),encode_linear_pixel(clamped,destination_at));return;
   }
   case 1u:{
    if params[16u]!=0u {
@@ -1676,11 +1708,26 @@ fn main(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(local_invocation_i
    if !vertical {textureStore(destination,vec2<i32>(destination_at),linear_store(rgb));return;}
    textureStore(destination,vec2<i32>(destination_at),wide_pack(rgb));return;
   }
+  case 24u:{
+   let rgb=clamp(polar_rgb(at),vec3(0.0),vec3(bitcast<f32>(params[197u])));
+   textureStore(destination,vec2<i32>(destination_at),encode_linear_pixel(rgb,destination_at));return;
+  }
   case 2u:{textureStore(destination,vec2<i32>(destination_at),linear_store(wide_scaled(at,true)));return;}
+  case 25u:{
+   let rgb=wide_scaled(at,true);
+   let clamped=clamp(vec3<f32>(rgb[0u].x,rgb[1u].x,rgb[2u].x),vec3(0.0),vec3(bitcast<f32>(params[197u])));
+   textureStore(destination,vec2<i32>(destination_at),encode_linear_pixel(clamped,destination_at));return;
+  }
   case 3u:{
    current=textureLoad(rgb_input,vec2<i32>(at+origin),0).rgb;parameter_base=192u;
    if params[240u]!=0u {result=tone_ipt(current);}
    else{result=vec3<f32>(tone_sample(0u),tone_sample(1u),tone_sample(2u));}
+  }
+  case 26u:{
+   current=textureLoad(rgb_input,vec2<i32>(at+origin),0).rgb;parameter_base=192u;
+   if params[240u]!=0u {result=tone_ipt(current);}
+   else{result=vec3<f32>(tone_sample(0u),tone_sample(1u),tone_sample(2u));}
+   textureStore(destination,vec2<i32>(destination_at),encode_linear_pixel(result,destination_at));return;
   }
   case 4u:{
    result=output_rgb(at);

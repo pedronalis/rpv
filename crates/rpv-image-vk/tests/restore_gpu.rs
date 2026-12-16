@@ -88,6 +88,7 @@ struct Device {
     errors: Arc<AtomicUsize>,
     /// shaderInt8 and shaderIntegerDotProduct were enabled (the network's int8 path).
     int8: bool,
+    storage16: bool,
 }
 // This oracle owns the device until every pipeline and submission is retired.
 unsafe impl DeviceOwner for Device {
@@ -115,6 +116,9 @@ unsafe impl DeviceOwner for Device {
     }
     fn int8_dot_enabled(&self) -> bool {
         self.int8
+    }
+    fn storage16_enabled(&self) -> bool {
+        self.storage16
     }
     fn check(&self) -> rpv_image_vk::Result<()> {
         if self.errors.load(Ordering::SeqCst) == 0 {
@@ -187,6 +191,12 @@ impl Device {
                 .iter()
                 .position(|q| q.queue_flags.contains(vk::QueueFlags::COMPUTE))
                 .unwrap() as u32;
+            let storage16 = instance
+                .get_physical_device_features(physical)
+                .shader_storage_image_extended_formats
+                != 0;
+            let enabled_features = vk::PhysicalDeviceFeatures::default()
+                .shader_storage_image_extended_formats(storage16);
             let mut have12 = vk::PhysicalDeviceVulkan12Features::default();
             let mut have13 = vk::PhysicalDeviceVulkan13Features::default();
             instance.get_physical_device_features2(
@@ -207,6 +217,7 @@ impl Device {
                         .queue_create_infos(&[vk::DeviceQueueCreateInfo::default()
                             .queue_family_index(family)
                             .queue_priorities(&[1.0])])
+                        .enabled_features(&enabled_features)
                         .push(&mut features)
                         .push(&mut features12),
                     None,
@@ -222,6 +233,7 @@ impl Device {
                 messenger,
                 errors,
                 int8,
+                storage16,
             })
         }
     }
@@ -1739,6 +1751,226 @@ fn polar_domain_source_store_covers_sdr_aperture_and_hdr_pq() {
         s.output = [128, 96];
         s.canvas = [128, 96];
         check_case(s, &pq_bytes, &format!("hdr-transfer={transfer}"));
+    }
+    assert_eq!(ctx.errors.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+#[ignore = "GPU proof; run only through phase7-offscreen-guard.py"]
+fn direct_encode_matches_unfused_across_convert_polar_scalev_and_tone() {
+    let Some(ctx) =
+        guarded_device("direct_encode_matches_unfused_across_convert_polar_scalev_and_tone")
+    else {
+        return;
+    };
+    let run_pair = |s: Settings, bytes: &[u8], label: &str| {
+        let mut unfused_s = s.clone();
+        unfused_s.linear_fp16 = false;
+        let bpp = if s.target.bit_depth <= 8 { 4u64 } else { 8u64 };
+        let byte_len = u64::from(s.canvas[0]) * u64::from(s.canvas[1]) * bpp;
+        let q = Some(restore::level::Quantizer::h26x(
+            restore::level::Codec::Hevc,
+            36,
+        ));
+        let run_one = |plan_s: Settings,
+                       direct: bool|
+         -> (Vec<u8>, Option<[f32; 2]>, Option<[u32; 256]>) {
+            let mut p = Pipeline::new(
+                ctx.clone(),
+                Plan::new(plan_s.clone(), bytes.len() as u64).unwrap(),
+                bytes.len() as u64,
+            )
+            .unwrap();
+            let out = Buffer::new(ctx.clone(), byte_len);
+            unsafe {
+                p.prepare_frame(Input::Cpu(bytes), 0x1234_5678, q, 1.0 / 24.0, false)
+                    .unwrap();
+                p.set_timing(1.0 / 24.0, true).unwrap();
+            }
+            if direct {
+                assert!(p.can_direct_encode(), "{label}: expected direct encode");
+            }
+            submit(&ctx, |cb| unsafe {
+                if direct {
+                    p.record_video_direct_encode(cb).unwrap();
+                } else {
+                    p.record_video(cb).unwrap();
+                    p.record_encode(cb).unwrap();
+                }
+                ctx.device.cmd_copy_image_to_buffer(
+                    cb,
+                    p.encoded().0,
+                    vk::ImageLayout::GENERAL,
+                    out.handle,
+                    &[vk::BufferImageCopy::default()
+                        .image_subresource(
+                            vk::ImageSubresourceLayers::default()
+                                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                                .layer_count(1),
+                        )
+                        .image_extent(vk::Extent3D {
+                            width: plan_s.canvas[0],
+                            height: plan_s.canvas[1],
+                            depth: 1,
+                        })],
+                );
+                ctx.device.cmd_pipeline_barrier2(
+                    cb,
+                    &vk::DependencyInfo::default().memory_barriers(&[vk::MemoryBarrier2::default(
+                    )
+                    .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                    .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+                    .dst_access_mask(vk::AccessFlags2::HOST_READ)]),
+                );
+            });
+            let (peak, hist) = if plan_s.measure_peak {
+                unsafe { (Some(p.peak().unwrap()), Some(p.histogram().unwrap())) }
+            } else {
+                (None, None)
+            };
+            (out.bytes(), peak, hist)
+        };
+        let (want, want_peak, want_hist) = run_one(unfused_s, false);
+        let (got, got_peak, got_hist) = run_one(s, true);
+        assert_eq!(got, want, "{label}: fused direct encode mismatch");
+        assert_eq!(got_peak, want_peak, "{label}: peak mismatch");
+        assert_eq!(got_hist, want_hist, "{label}: histogram mismatch");
+    };
+
+    // Varied luma/chroma test pattern covering shadows, midtones, saturated regions and edges.
+    let make_yuv = |[w, h]: [u32; 2], depth: u8| -> Vec<u8> {
+        let mut bytes = vec![];
+        let shift = depth - 8;
+        let mut put = |v: u16| {
+            if depth == 8 {
+                bytes.push(v as u8);
+            } else {
+                bytes.extend_from_slice(&(v << 6).to_le_bytes());
+            }
+        };
+        for y in 0..h {
+            for x in 0..w {
+                let code = 20 + (((x * 13 + y * 29) % 210) as u16);
+                put(code << shift);
+            }
+        }
+        for cy in 0..h.div_ceil(2) {
+            for cx in 0..w.div_ceil(2) {
+                let cb = 48 + (((cx * 17 + cy * 7) % 160) as u16);
+                let cr = 48 + (((cx * 11 + cy * 23) % 160) as u16);
+                put(cb << shift);
+                put(cr << shift);
+            }
+        }
+        bytes
+    };
+
+    let yuv_64x48_8 = make_yuv([64, 48], 8);
+    let yuv_192x108_10 = make_yuv([192, 108], 10);
+
+    // 1. Convert (1:1 SDR): 8-bit & 10-bit target, plain & guided, dither, margins, and sRGB (non-fma).
+    for target_depth in [8u8, 10u8] {
+        for guided in [false, true] {
+            for dither in [false, true] {
+                for (origin, canvas) in [([0u32, 0u32], [64u32, 48u32]), ([7, 5], [80, 60])] {
+                    let mut s = settings([64, 48], 8, true);
+                    s.target.bit_depth = target_depth;
+                    s.chroma_guided = guided;
+                    s.dither = dither;
+                    s.origin = origin;
+                    s.canvas = canvas;
+                    run_pair(
+                        s,
+                        &yuv_64x48_8,
+                        &format!("convert td={target_depth} g={guided} d={dither} o={origin:?}"),
+                    );
+                }
+            }
+        }
+    }
+    {
+        let mut s = settings([64, 48], 8, false);
+        s.color.transfer = 13;
+        s.target.bit_depth = 10;
+        s.dither = true;
+        s.origin = [7, 5];
+        s.canvas = [80, 60];
+        run_pair(s, &yuv_64x48_8, "convert srgb non-fma td=10");
+    }
+
+    // 2. Polar (PolarCubic upscale): 64x48 -> 128x96, 8/10-bit, dither, odd margins.
+    for target_depth in [8u8, 10u8] {
+        for dither in [false, true] {
+            let mut s = settings([64, 48], 8, false);
+            s.filter = Filter::PolarCubic;
+            s.output = [128, 96];
+            s.origin = [7, 5];
+            s.canvas = [144, 108];
+            s.target.bit_depth = target_depth;
+            s.dither = dither;
+            run_pair(
+                s,
+                &yuv_64x48_8,
+                &format!("polar td={target_depth} d={dither}"),
+            );
+        }
+    }
+
+    // 3. ScaleV (separable CatmullRom downscale 192x108 -> 128x72) with restore, margins, dither.
+    for target_depth in [8u8, 10u8] {
+        let mut s = settings([192, 108], 10, true);
+        s.dering = true;
+        s.filter = Filter::CatmullRom;
+        s.output = [128, 72];
+        s.origin = [8, 6];
+        s.canvas = [144, 84];
+        s.target.bit_depth = target_depth;
+        s.dither = true;
+        run_pair(s, &yuv_192x108_10, &format!("scalev td={target_depth}"));
+    }
+
+    // 4. Tone (HDR PQ -> SDR BT.2390 IPT), separable and PolarCubic, with & without measure_peak.
+    for target_depth in [8u8, 10u8] {
+        for measure_peak in [false, true] {
+            let mut sep = settings([192, 108], 10, false);
+            sep.color.matrix = 9;
+            sep.color.primaries = 9;
+            sep.color.transfer = 16;
+            sep.source_peak_nits = 1000.0;
+            sep.tone_domain = ToneDomain::Ipt;
+            sep.filter = Filter::CatmullRom;
+            sep.output = [128, 72];
+            sep.origin = [8, 6];
+            sep.canvas = [144, 84];
+            sep.target.bit_depth = target_depth;
+            sep.dither = true;
+            sep.measure_peak = measure_peak;
+            run_pair(
+                sep,
+                &yuv_192x108_10,
+                &format!("tone-sep td={target_depth} peak={measure_peak}"),
+            );
+
+            let mut pol = settings([64, 48], 8, false);
+            pol.color.matrix = 9;
+            pol.color.primaries = 9;
+            pol.color.transfer = 16;
+            pol.source_peak_nits = 1000.0;
+            pol.tone_domain = ToneDomain::Ipt;
+            pol.filter = Filter::PolarCubic;
+            pol.output = [128, 96];
+            pol.origin = [7, 5];
+            pol.canvas = [144, 108];
+            pol.target.bit_depth = target_depth;
+            pol.dither = true;
+            pol.measure_peak = measure_peak;
+            run_pair(
+                pol,
+                &yuv_64x48_8,
+                &format!("tone-polar td={target_depth} peak={measure_peak}"),
+            );
+        }
     }
     assert_eq!(ctx.errors.load(Ordering::SeqCst), 0);
 }

@@ -277,7 +277,12 @@ const GUIDED_CONVERSION: usize = 18;
 const DIRECT_ENCODE_2X: usize = 19;
 const DEBLOCK_PASS: usize = 20;
 const NEURAL_CONVERT_SCALE_H: usize = 21;
-const PIPELINE_COUNT: usize = 22;
+const CONVERT_ENCODE: usize = 22;
+const GUIDED_CONVERT_ENCODE: usize = 23;
+const POLAR_ENCODE: usize = 24;
+const SCALE_V_ENCODE: usize = 25;
+const TONE_ENCODE: usize = 26;
+const PIPELINE_COUNT: usize = 27;
 const FRAME_SLOTS: usize = 2;
 const PIPELINE_SLOTS: usize = FRAME_SLOTS + 1;
 const NN_HOLD1_MODES: [usize; 4] = [14, 16, DIRECT_ENCODE_2X, NEURAL_CONVERT_SCALE_H];
@@ -295,8 +300,9 @@ fn neural_hold1_index(mode: usize) -> Option<usize> {
 /// Mode 16 (`neural_output`) reads source luma/chroma for anime detail preservation and chroma;
 /// mode 17 (`guard`) reads source luma to restore texture below the grain floor;
 /// mode 20 (`deblock`) reads source luma/chroma for block-boundary deblocking;
-/// mode 21 (`neural_convert_scale_h`) reads grain/chroma for 2x neural conversion + H scale.
-const SOURCE_MODES: [usize; 14] = [
+/// mode 21 (`neural_convert_scale_h`) reads grain/chroma for 2x neural conversion + H scale;
+/// mode 22 (`convert_encode`) reads source planes directly for fused 1:1 SDR encode.
+const SOURCE_MODES: [usize; 15] = [
     0,
     8,
     9,
@@ -311,6 +317,7 @@ const SOURCE_MODES: [usize; 14] = [
     DIRECT_ENCODE_2X,
     DEBLOCK_PASS,
     NEURAL_CONVERT_SCALE_H,
+    CONVERT_ENCODE,
 ];
 
 fn linear_fp16_for(settings: &crate::graph::Settings) -> bool {
@@ -383,31 +390,37 @@ pub(crate) fn required_passes(settings: &crate::graph::Settings) -> [bool; PIPEL
     // can follow. When `guard` is enabled, `guard_floor` can turn on mid-file, so keep both.
     let dering_plain = dering && !(settings.denoise && !settings.guard && !settings.neural);
     let dering_handoff = dering && (settings.denoise || settings.guard);
-    let can_direct_2x = settings.edge && settings.neural && seen == dst && tone_clamp;
+    let direct = crate::graph::direct_encode_kind(settings);
+    let can_direct_2x = direct == Some(crate::graph::DirectEncodeKind::Neural2x);
 
     [
-        !settings.edge,                                      // 0: plain conversion
-        (polar_scale || horizontal) && !fuse_2x_h,           // 1: horizontal or polar scale
-        !polar_scale && vertical,                            // 2: vertical scale
-        !tone_clamp,                                         // 3: tone map
-        true,                                                // 4: final encode
-        false,                                               // 5: lazy in set_overlay
-        settings.measure_peak,                               // 6: peak histogram
-        settings.measure_peak,                               // 7: peak reduce
-        has_restore && settings.deband.enabled,              // 8: deband
-        has_restore && settings.clean,                       // 9: compression cleanup
-        dering_plain,                                        // 10: dering (terminal)
-        has_restore && settings.denoise,                     // 11: light denoise
-        dering_handoff,                                      // 12: dering (handoff)
-        settings.edge && !settings.neural,                   // 13: edge-directed 2x luma
-        settings.edge && !fuse_2x_h,                         // 14: 2x conversion
-        settings.neural,                                     // 15: neural input prepare
-        settings.neural && !settings.edge,                   // 16: neural 1x integrate
-        has_restore && settings.guard,                       // 17: grain guard
-        !settings.edge && settings.guides_chroma(),          // 18: guided chroma conversion
-        can_direct_2x,                                       // 19: fused 2x direct encode
-        has_restore && settings.deblock && !settings.neural, // 20: deblock
-        fuse_2x_h,                                           // 21: fused 2x convert + H scale
+        !settings.edge,                                          // 0: plain conversion
+        (polar_scale || horizontal) && !fuse_2x_h,               // 1: horizontal or polar scale
+        !polar_scale && vertical,                                // 2: vertical scale
+        !tone_clamp,                                             // 3: tone map
+        true,                                                    // 4: final encode
+        false,                                                   // 5: lazy in set_overlay
+        settings.measure_peak,                                   // 6: peak histogram
+        settings.measure_peak,                                   // 7: peak reduce
+        has_restore && settings.deband.enabled,                  // 8: deband
+        has_restore && settings.clean,                           // 9: compression cleanup
+        dering_plain,                                            // 10: dering (terminal)
+        has_restore && settings.denoise,                         // 11: light denoise
+        dering_handoff,                                          // 12: dering (handoff)
+        settings.edge && !settings.neural,                       // 13: edge-directed 2x luma
+        settings.edge && !fuse_2x_h,                             // 14: 2x conversion
+        settings.neural,                                         // 15: neural input prepare
+        settings.neural && !settings.edge,                       // 16: neural 1x integrate
+        has_restore && settings.guard,                           // 17: grain guard
+        !settings.edge && settings.guides_chroma(),              // 18: guided chroma conversion
+        can_direct_2x,                                           // 19: fused 2x direct encode
+        has_restore && settings.deblock && !settings.neural,     // 20: deblock
+        fuse_2x_h,                                               // 21: fused 2x convert + H scale
+        direct == Some(crate::graph::DirectEncodeKind::Convert), // 22: fused 1:1 convert encode
+        direct == Some(crate::graph::DirectEncodeKind::Convert) && settings.guides_chroma(), // 23: fused 1:1 guided convert encode
+        direct == Some(crate::graph::DirectEncodeKind::Polar), // 24: fused polar direct encode
+        direct == Some(crate::graph::DirectEncodeKind::ScaleV), // 25: fused vertical scale encode
+        direct == Some(crate::graph::DirectEncodeKind::Tone),  // 26: fused tone encode
     ]
 }
 
@@ -508,6 +521,27 @@ impl PreparedShaders {
             } else {
                 None
             };
+            macro_rules! convert_encode {
+                ($kind:literal; $($t:literal),*) => {
+                    match transfer {
+                        $($t => shader!(concat!("production-convert-encode-", $kind, "-", $t)),)*
+                        _ => return Err(Error::Invalid("unsupported transfer")),
+                    }
+                };
+            }
+            let convert_encode = if req[CONVERT_ENCODE] {
+                Some(convert_encode!("plain"; 1, 4, 5, 6, 8, 13, 14, 15, 16, 18))
+            } else {
+                None
+            };
+            let guided_convert_encode = if req[GUIDED_CONVERT_ENCODE] {
+                Some(convert_encode!("guided"; 1, 4, 5, 6, 8, 13, 14, 15, 16, 18))
+            } else {
+                None
+            };
+            let polar_encode = req[POLAR_ENCODE].then(|| shader!("production-pass-1-polar-encode"));
+            let scale_v_encode = req[SCALE_V_ENCODE].then(|| shader!("production-pass-2-encode"));
+            let tone_encode = req[TONE_ENCODE].then(|| shader!("production-pass-3-encode"));
             let encode = if self.settings.target.bit_depth <= 8 {
                 shader!("production-encode-8")
             } else {
@@ -617,6 +651,11 @@ impl PreparedShaders {
                     direct_encode_2x,
                     deblock,
                     neural_scale_h,
+                    convert_encode,
+                    guided_convert_encode,
+                    polar_encode,
+                    scale_v_encode,
+                    tone_encode,
                 ])
                 .enumerate()
                 .filter_map(|(index, bytes)| Some((index, bytes?)))
@@ -633,6 +672,11 @@ impl PreparedShaders {
                     let mut words = crate::decompress_spv(bytes)?;
                     if fp16_linear && pipeline_targets_linear(settings, index) {
                         crate::patch_storage_format_rgba16f(&mut words);
+                    }
+                    if (CONVERT_ENCODE..=TONE_ENCODE).contains(&index)
+                        && settings.target.bit_depth > 8
+                    {
+                        crate::patch_storage_format_rgba16(&mut words);
                     }
                     let shader = d.create_shader_module(
                         &vk::ShaderModuleCreateInfo::default().code(&words),
@@ -1407,6 +1451,9 @@ impl Pipeline {
     }
     pub fn linear_format(&self) -> vk::Format {
         self.images[self.plan.linear_index].format
+    }
+    pub fn can_direct_encode(&self) -> bool {
+        self.plan.can_direct_encode()
     }
     pub fn can_direct_encode_2x(&self) -> bool {
         self.plan.can_direct_encode_2x()
@@ -2231,6 +2278,13 @@ impl Pipeline {
         if !self.slot_initialized[slot] {
             let params_buf = self.params_buffers[slot];
             let upload_buf = self.upload_buffers[slot];
+            let direct_mode = match self.plan.direct_encode_kind() {
+                Some(crate::graph::DirectEncodeKind::Convert) => Some(CONVERT_ENCODE),
+                Some(crate::graph::DirectEncodeKind::Polar) => Some(POLAR_ENCODE),
+                Some(crate::graph::DirectEncodeKind::ScaleV) => Some(SCALE_V_ENCODE),
+                Some(crate::graph::DirectEncodeKind::Tone) => Some(TONE_ENCODE),
+                _ => None,
+            };
             for mode in (0..if self.plan.neural() { 17 } else { 15 })
                 .chain([17, DEBLOCK_PASS])
                 .chain(self.plan.neural_2x().then_some(DIRECT_ENCODE_2X))
@@ -2239,6 +2293,7 @@ impl Pipeline {
                         .fuse_2x_scale_h()
                         .then_some(NEURAL_CONVERT_SCALE_H),
                 )
+                .chain(direct_mode)
             {
                 self.write_set(mode, self.sets[slot][mode], source, upload_buf, params_buf);
             }
@@ -2301,6 +2356,11 @@ impl Pipeline {
                 continue;
             }
             if mode == NEURAL_CONVERT_SCALE_H && !self.plan.fuse_2x_scale_h() {
+                continue;
+            }
+            if mode == CONVERT_ENCODE
+                && self.plan.direct_encode_kind() != Some(crate::graph::DirectEncodeKind::Convert)
+            {
                 continue;
             }
             push_writes(self.sets[slot][mode]);
@@ -2421,48 +2481,9 @@ impl Pipeline {
             }
             if self.plan.neural_2x() {
                 // The network's picture feeds the conversion directly; nothing at source size runs.
-                match &self.sliced {
-                    None => self.record_full_neural(cb, true)?,
-                    // Sliced: the picture is in the hold buffer; a stale one is shown again. Only
-                    // when nothing was ever held (an open or a seek) it is made whole, here.
-                    Some(s) if s.hold_id.is_none() => {
-                        let id = self.source_id();
-                        self.neural_valid = None;
-                        self.record_full_neural(cb, false)?;
-                        self.sliced_adopt(cb, id)?;
-                    }
-                    Some(_) => {}
-                }
+                self.record_neural_2x_setup(cb)?;
             }
-            if self.plan.restore_bytes() != 0 {
-                let extent = [s.extent[0].div_ceil(2), s.extent[1]];
-                if self.neural_on() {
-                    if self.sliced.is_none() {
-                        self.record_full_neural(cb, true)?;
-                    }
-                    self.neural_output(cb);
-                }
-                if self.deblock_active() {
-                    self.stage(cb, DEBLOCK_PASS as u32, extent);
-                }
-                if self.clean_active() {
-                    self.stage(cb, 9, extent);
-                }
-                if self.dering_active() {
-                    // Handing over to a later stage needs the contour's own output region.
-                    let follows = self.denoise_active() || self.guard_active();
-                    self.stage(cb, if follows { 12 } else { 10 }, extent);
-                }
-                if self.denoise_active() {
-                    self.stage(cb, 11, extent);
-                }
-                if self.guard_active() {
-                    self.stage(cb, 17, extent);
-                }
-                if self.deband_active() {
-                    self.stage(cb, 8, extent);
-                }
-            }
+            self.record_restore_passes(cb)?;
             if self.plan.fuse_2x_scale_h() {
                 if seen[1] == dst[1] {
                     self.clear_canvas(cb);
@@ -2479,24 +2500,7 @@ impl Pipeline {
                 } else {
                     self.stage(cb, 0, s.visible);
                 }
-                if self.buffers.get(5).is_some_and(|b| !b.owns_memory) {
-                    // A buffer write invalidates the aliased optimal image's contents
-                    // and layout. Restore is now consumed; reinitialize the image
-                    // before scaling uses it (Vulkan resource memory aliasing rules).
-                    image_barrier(
-                        d,
-                        cb,
-                        self.images[1].handle,
-                        vk::ImageLayout::UNDEFINED,
-                        vk::ImageLayout::GENERAL,
-                        vk::PipelineStageFlags2::COMPUTE_SHADER,
-                        vk::AccessFlags2::SHADER_WRITE,
-                        vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::TRANSFER,
-                        vk::AccessFlags2::SHADER_READ
-                            | vk::AccessFlags2::SHADER_WRITE
-                            | vk::AccessFlags2::TRANSFER_WRITE,
-                    );
-                }
+                self.record_restore_alias_barrier(cb);
                 self.stamp(cb, queries, 1);
                 if self.plan.polar_scale {
                     // One 2D pass; the vertical slot stays empty in the timestamps.
@@ -2533,32 +2537,190 @@ impl Pipeline {
         }
         Ok(())
     }
-    /// Fused 2x neural conversion directly into the encoded swapchain-ready image when there are
-    /// no margins, no active overlays, and tone is pure white clamping.
-    /// # Safety
-    /// Same contract as [`Self::record_video`].
-    pub unsafe fn record_video_direct_encode(&mut self, cb: vk::CommandBuffer) -> Result<()> {
-        if !self.plan.can_direct_encode_2x() {
-            return Err(Error::Invalid("direct 2x encode unsupported for plan"));
-        }
-        self.owner.check()?;
-        let owner = self.owner.clone();
-        unsafe {
-            let d = owner.device();
-            self.entry_barrier(cb);
-            match &self.sliced {
-                None => self.record_full_neural(cb, true)?,
-                Some(s) if s.hold_id.is_none() => {
-                    let id = self.source_id();
-                    self.neural_valid = None;
+    unsafe fn record_neural_2x_setup(&mut self, cb: vk::CommandBuffer) -> Result<()> {
+        match &self.sliced {
+            None => unsafe { self.record_full_neural(cb, true)? },
+            // Sliced: the picture is in the hold buffer; a stale one is shown again. Only
+            // when nothing was ever held (an open or a seek) it is made whole, here.
+            Some(s) if s.hold_id.is_none() => {
+                let id = self.source_id();
+                self.neural_valid = None;
+                unsafe {
                     self.record_full_neural(cb, false)?;
                     self.sliced_adopt(cb, id)?;
                 }
-                Some(_) => {}
             }
-            self.encoded_barrier(cb);
-            self.stage(cb, DIRECT_ENCODE_2X as u32, self.plan.settings.canvas);
+            Some(_) => {}
+        }
+        Ok(())
+    }
+    unsafe fn record_restore_passes(&mut self, cb: vk::CommandBuffer) -> Result<()> {
+        if self.plan.restore_bytes() == 0 {
+            return Ok(());
+        }
+        let s = self.plan.settings.source;
+        let extent = [s.extent[0].div_ceil(2), s.extent[1]];
+        unsafe {
+            if self.neural_on() {
+                if self.sliced.is_none() {
+                    self.record_full_neural(cb, true)?;
+                }
+                self.neural_output(cb);
+            }
+            if self.deblock_active() {
+                self.stage(cb, DEBLOCK_PASS as u32, extent);
+            }
+            if self.clean_active() {
+                self.stage(cb, 9, extent);
+            }
+            if self.dering_active() {
+                // Handing over to a later stage needs the contour's own output region.
+                let follows = self.denoise_active() || self.guard_active();
+                self.stage(cb, if follows { 12 } else { 10 }, extent);
+            }
+            if self.denoise_active() {
+                self.stage(cb, 11, extent);
+            }
+            if self.guard_active() {
+                self.stage(cb, 17, extent);
+            }
+            if self.deband_active() {
+                self.stage(cb, 8, extent);
+            }
+        }
+        Ok(())
+    }
+    unsafe fn record_restore_alias_barrier(&self, cb: vk::CommandBuffer) {
+        if self.buffers.get(5).is_some_and(|b| !b.owns_memory) {
+            // A buffer write invalidates the aliased optimal image's contents
+            // and layout. Restore is now consumed; reinitialize the image
+            // before scaling uses it (Vulkan resource memory aliasing rules).
+            unsafe {
+                image_barrier(
+                    self.owner.device(),
+                    cb,
+                    self.images[1].handle,
+                    vk::ImageLayout::UNDEFINED,
+                    vk::ImageLayout::GENERAL,
+                    vk::PipelineStageFlags2::COMPUTE_SHADER,
+                    vk::AccessFlags2::SHADER_WRITE,
+                    vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::TRANSFER,
+                    vk::AccessFlags2::SHADER_READ
+                        | vk::AccessFlags2::SHADER_WRITE
+                        | vk::AccessFlags2::TRANSFER_WRITE,
+                );
+            }
+        }
+    }
+    /// Fused conversion/scale/tone directly into the encoded swapchain-ready image when no active
+    /// overlays need the intermediate linear target.
+    /// # Safety
+    /// Same contract as [`Self::record_video`].
+    pub unsafe fn record_video_direct_encode(&mut self, cb: vk::CommandBuffer) -> Result<()> {
+        let Some(kind) = self.plan.direct_encode_kind() else {
+            return Err(Error::Invalid("direct encode unsupported for plan"));
+        };
+        self.owner.check()?;
+        let owner = self.owner.clone();
+        let s = self.plan.settings.source;
+        let dst = self.plan.settings.output;
+        let seen = self.plan.scaler_source;
+        unsafe {
+            let d = owner.device();
+            self.entry_barrier(cb);
+            match kind {
+                crate::graph::DirectEncodeKind::Neural2x => {
+                    self.record_neural_2x_setup(cb)?;
+                    self.encoded_barrier(cb);
+                    self.stage(cb, DIRECT_ENCODE_2X as u32, self.plan.settings.canvas);
+                }
+                crate::graph::DirectEncodeKind::Convert => {
+                    self.record_restore_passes(cb)?;
+                    self.encoded_barrier_and_clear(cb);
+                    self.stage(cb, CONVERT_ENCODE as u32, dst);
+                }
+                crate::graph::DirectEncodeKind::Polar => {
+                    if self.plan.neural_2x() {
+                        self.record_neural_2x_setup(cb)?;
+                    }
+                    self.record_restore_passes(cb)?;
+                    if self.plan.edge() {
+                        if !self.plan.neural() {
+                            self.stage(cb, 13, s.visible);
+                        }
+                        self.stage(cb, 14, seen);
+                    } else {
+                        self.stage(cb, 0, s.visible);
+                    }
+                    self.record_restore_alias_barrier(cb);
+                    self.encoded_barrier_and_clear(cb);
+                    self.stage(cb, POLAR_ENCODE as u32, dst);
+                }
+                crate::graph::DirectEncodeKind::ScaleV => {
+                    if self.plan.neural_2x() {
+                        self.record_neural_2x_setup(cb)?;
+                    }
+                    self.record_restore_passes(cb)?;
+                    if self.plan.fuse_2x_scale_h() {
+                        self.stage(cb, NEURAL_CONVERT_SCALE_H as u32, [dst[0], seen[1]]);
+                    } else {
+                        if self.plan.edge() {
+                            if !self.plan.neural() {
+                                self.stage(cb, 13, s.visible);
+                            }
+                            self.stage(cb, 14, seen);
+                        } else {
+                            self.stage(cb, 0, s.visible);
+                        }
+                        self.record_restore_alias_barrier(cb);
+                        if seen[0] != dst[0] {
+                            self.stage(cb, 1, [dst[0], seen[1]]);
+                        }
+                    }
+                    self.encoded_barrier_and_clear(cb);
+                    self.stage(cb, SCALE_V_ENCODE as u32, dst);
+                }
+                crate::graph::DirectEncodeKind::Tone => {
+                    if self.plan.neural_2x() {
+                        self.record_neural_2x_setup(cb)?;
+                    }
+                    self.record_restore_passes(cb)?;
+                    if self.plan.fuse_2x_scale_h() {
+                        self.stage(cb, NEURAL_CONVERT_SCALE_H as u32, [dst[0], seen[1]]);
+                    } else {
+                        if self.plan.edge() {
+                            if !self.plan.neural() {
+                                self.stage(cb, 13, s.visible);
+                            }
+                            self.stage(cb, 14, seen);
+                        } else {
+                            self.stage(cb, 0, s.visible);
+                        }
+                        self.record_restore_alias_barrier(cb);
+                        if self.plan.polar_scale {
+                            self.stage(cb, 1, dst);
+                        } else if seen[0] != dst[0] {
+                            self.stage(cb, 1, [dst[0], seen[1]]);
+                        }
+                    }
+                    if seen[1] != dst[1] && !self.plan.polar_scale {
+                        self.stage(cb, 2, dst);
+                    }
+                    if self.plan.settings.measure_peak {
+                        compute_to_transfer(d, cb);
+                        d.cmd_fill_buffer(cb, self.buffers[3].handle, 0, 256 * 4, 0);
+                        transfer_to_compute(d, cb);
+                        self.stage(cb, 6, dst);
+                        self.stage(cb, 7, [1, 1]);
+                    }
+                    self.encoded_barrier_and_clear(cb);
+                    self.stage(cb, TONE_ENCODE as u32, dst);
+                }
+            }
             compute_to_external(d, cb);
+            if kind == crate::graph::DirectEncodeKind::Tone && self.plan.settings.measure_peak {
+                host_read_barrier(d, cb);
+            }
         }
         Ok(())
     }
@@ -3183,7 +3345,11 @@ impl Pipeline {
         let output = self.plan.settings().output;
         let moved =
             self.plan.polar_scale() || (0..2).all(|i| scaler[i] != output[i] || shift[i] == 0.0);
-        unsafe { self.record_words(cb, LOCK_SHIFT, words)? };
+        if !(self.params[LOCK_SHIFT..LOCK_SHIFT + 2] == words
+            && self.slot_params_shadow[self.slot].get(LOCK_SHIFT..LOCK_SHIFT + 2) == Some(&words))
+        {
+            unsafe { self.record_words(cb, LOCK_SHIFT, words)? };
+        }
         // The separable scaler takes the move in its weights: redraw both tables when it changes.
         if self.plan.polar_scale() || self.params[LOCK_TABLES..LOCK_TABLES + 2] == words {
             return Ok(moved);
@@ -3205,6 +3371,11 @@ impl Pipeline {
     pub fn forget_shift(&mut self) {
         // NaN bits: never the words of a finite shift.
         self.params[LOCK_TABLES..LOCK_TABLES + 2].fill(u32::MAX);
+        for shadow in &mut self.slot_params_shadow {
+            if shadow.len() >= LOCK_SHIFT + 2 {
+                shadow[LOCK_SHIFT..LOCK_SHIFT + 2].fill(u32::MAX);
+            }
+        }
     }
     unsafe fn record_words(
         &mut self,
@@ -3378,6 +3549,36 @@ impl Pipeline {
             );
         }
     }
+    unsafe fn encoded_barrier_and_clear(&self, cb: vk::CommandBuffer) {
+        if !self.plan.has_margins() {
+            unsafe { self.encoded_barrier(cb) };
+            return;
+        }
+        let d = self.owner.device();
+        unsafe {
+            image_barrier(
+                d,
+                cb,
+                self.encoded().0,
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::GENERAL,
+                vk::PipelineStageFlags2::TRANSFER | vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_WRITE | vk::AccessFlags2::TRANSFER_WRITE,
+                vk::PipelineStageFlags2::TRANSFER,
+                vk::AccessFlags2::TRANSFER_WRITE,
+            );
+            d.cmd_clear_color_image(
+                cb,
+                self.encoded().0,
+                vk::ImageLayout::GENERAL,
+                &vk::ClearColorValue {
+                    float32: [0.0, 0.0, 0.0, 1.0],
+                },
+                &[range()],
+            );
+            transfer_to_compute(d, cb);
+        }
+    }
     unsafe fn entry_barrier(&self, cb: vk::CommandBuffer) {
         // Every full redraw discards intermediate working images while leaving `encoded` untouched
         // until an encode pass writes it, preserving valid swapchain-ready contents when skipped.
@@ -3504,15 +3705,16 @@ impl Pipeline {
         unsafe {
             let d = self.owner.device();
             compute_barrier(d, cb);
-            let guided = mode == 0 && self.params.get(837).is_some_and(|v| *v != 0);
+            let guided = self.params.get(837).is_some_and(|v| *v != 0);
+            let pipeline_index = match (mode, guided) {
+                (0, true) => GUIDED_CONVERSION,
+                (22, true) => GUIDED_CONVERT_ENCODE,
+                _ => mode as usize,
+            };
             d.cmd_bind_pipeline(
                 cb,
                 vk::PipelineBindPoint::COMPUTE,
-                self.shaders.pipeline_for(if guided {
-                    GUIDED_CONVERSION
-                } else {
-                    mode as usize
-                }),
+                self.shaders.pipeline_for(pipeline_index),
             );
             d.cmd_bind_descriptor_sets(
                 cb,
@@ -3538,10 +3740,10 @@ impl Pipeline {
                 words_as_le_bytes(&push),
             );
             let (group_w, group_h) = match mode {
-                0 | 2 | 6 => (8, 16),
+                0 | 2 | 6 | 22 | 25 => (8, 16),
                 1 if self.plan.polar_scale => (16, 16),
                 1 | 21 => (16, 8),
-                15 => (16, 16),
+                15 | 24 => (16, 16),
                 _ => (8, 8),
             };
             d.cmd_dispatch(
@@ -5019,17 +5221,33 @@ mod tests {
         basic.chroma_guided = false;
         basic.measure_peak = false;
         let r = required_passes(&basic);
-        assert!(r[0] && r[1] && r[4]);
+        assert!(r[0] && r[1] && r[4] && r[POLAR_ENCODE]);
         assert!(!r[2] && !r[3] && !r[5] && !r[6] && !r[7]);
         assert!(!r[8] && !r[9] && !r[10] && !r[11] && !r[12] && !r[17]);
-        assert_eq!(r.iter().filter(|&&b| b).count(), 3);
+        assert_eq!(r.iter().filter(|&&b| b).count(), 4);
 
-        // HDR peak measurement enables passes 3, 6, 7 while still keeping pass 5 lazy.
+        // HDR peak measurement enables passes 3, 6, 7, 26 while still keeping pass 5 lazy.
         let mut hdr = basic.clone();
         hdr.measure_peak = true;
         hdr.source_peak_nits = 1000.0;
         let r_hdr = required_passes(&hdr);
-        assert!(r_hdr[3] && r_hdr[6] && r_hdr[7] && !r_hdr[5]);
+        assert!(r_hdr[3] && r_hdr[6] && r_hdr[7] && r_hdr[TONE_ENCODE] && !r_hdr[5]);
+
+        // 1:1 SDR enables CONVERT_ENCODE (+ GUIDED_CONVERT_ENCODE when chroma guided).
+        let mut conv = basic.clone();
+        conv.output = [1920, 1080];
+        conv.canvas = [1920, 1080];
+        conv.chroma_guided = true;
+        let r_conv = required_passes(&conv);
+        assert!(r_conv[CONVERT_ENCODE] && r_conv[GUIDED_CONVERT_ENCODE]);
+
+        // Separable downscale enables SCALE_V_ENCODE.
+        let mut down = basic.clone();
+        down.filter = rpv_image::Filter::CatmullRom;
+        down.output = [1280, 720];
+        down.canvas = [1280, 720];
+        let r_down = required_passes(&down);
+        assert!(r_down[SCALE_V_ENCODE] && !r_down[POLAR_ENCODE]);
 
         // Restored without denoise skips pass 11, keeps 8, 9, 10, 12, 17, 18, 20.
         let mut restored = basic.clone();
@@ -5169,14 +5387,15 @@ mod tests {
             DIRECT_ENCODE_2X,
             DEBLOCK_PASS,
             NEURAL_CONVERT_SCALE_H,
+            CONVERT_ENCODE,
         ] {
             assert!(
                 SOURCE_MODES.contains(&mode),
                 "mode {mode} samples bindings 1..=3 and must be updated on Input::Gpu switches"
             );
         }
-        // Modes 1..=7 only read internal rgb_input/buffers and must not be in SOURCE_MODES.
-        for mode in 1..=7 {
+        // Modes 1..=7 and 24..=26 only read internal rgb_input/buffers and must not be in SOURCE_MODES.
+        for mode in (1..=7).chain(POLAR_ENCODE..=TONE_ENCODE) {
             assert!(
                 !SOURCE_MODES.contains(&mode),
                 "mode {mode} does not sample source views"

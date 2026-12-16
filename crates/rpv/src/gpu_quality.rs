@@ -4954,14 +4954,14 @@ impl Gpu {
                 };
                 adopt = ad;
                 self.uploaded_bytes += uploaded;
-                let direct_2x_eligible = allow_gentle_cleanup
+                let direct_eligible = allow_gentle_cleanup
                     && !linear_overlay
                     && self.lock_shift.is_none()
                     && self
                         .quality
                         .as_ref()
-                        .is_some_and(|q| q.pipeline.can_direct_encode_2x());
-                if ahead && !direct_2x_eligible {
+                        .is_some_and(|q| q.pipeline.can_direct_encode());
+                if ahead && !direct_eligible {
                     let q = self.quality.as_mut().unwrap();
                     q.drop_unshown();
                     let pick = neural_slices::slot_for(q.kept(), raw);
@@ -5005,7 +5005,7 @@ impl Gpu {
                         && self
                             .quality
                             .as_ref()
-                            .is_some_and(|q| q.pipeline.can_direct_encode_2x());
+                            .is_some_and(|q| q.pipeline.can_direct_encode());
                     if let Some(p) = &mut self.profile {
                         p.begin(
                             &self.device,
@@ -5026,10 +5026,10 @@ impl Gpu {
                         if let Some(id) = adopt {
                             p.sliced_adopt(cb, id)?;
                         }
+                        lock_moved(key.shift, p.record_shift(cb, key.shift)?);
                         if direct_encode {
                             p.record_video_direct_encode(cb)?;
                         } else {
-                            lock_moved(key.shift, p.record_shift(cb, key.shift)?);
                             p.record_video(cb)?;
                         }
                         if let Some(slot) = save_slot {

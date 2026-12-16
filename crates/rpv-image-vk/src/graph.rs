@@ -210,8 +210,14 @@ impl Plan {
     pub fn has_margins(&self) -> bool {
         self.settings.origin != [0, 0] || self.settings.output != self.settings.canvas
     }
+    pub(crate) fn direct_encode_kind(&self) -> Option<DirectEncodeKind> {
+        direct_encode_kind(&self.settings)
+    }
+    pub fn can_direct_encode(&self) -> bool {
+        self.direct_encode_kind().is_some()
+    }
     pub fn can_direct_encode_2x(&self) -> bool {
-        self.neural_2x() && self.scaler_source == self.settings.output && self.tone_is_clamp()
+        self.direct_encode_kind() == Some(DirectEncodeKind::Neural2x)
     }
 
     pub(crate) fn bindings(&self, mode: usize) -> (usize, usize) {
@@ -228,7 +234,12 @@ impl Plan {
                 }
             }
             3 | 5 | 6 | 7 => (self.linear_index, self.linear_index),
-            19 => (0, self.float_extents.len()),
+            19 | 22..=24 => (0, self.float_extents.len()),
+            25 => (
+                usize::from(horizontal && !fuse_2x_h),
+                self.float_extents.len(),
+            ),
+            26 => (self.linear_index, self.float_extents.len()),
             _ => (self.linear_index, self.float_extents.len()),
         }
     }
@@ -479,6 +490,50 @@ impl Plan {
         })
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DirectEncodeKind {
+    Neural2x,
+    Convert,
+    Polar,
+    ScaleV,
+    Tone,
+}
+
+pub(crate) fn direct_encode_kind(settings: &Settings) -> Option<DirectEncodeKind> {
+    let has_margins = settings.origin != [0, 0] || settings.output != settings.canvas;
+    if has_margins
+        && settings.target.black_nits != 0.0
+        && settings.target.transfer != rpv_image::OutputTransfer::Bt1886
+    {
+        return None;
+    }
+    let seen = if settings.edge {
+        settings.source.visible.map(|n| n * 2)
+    } else {
+        settings.source.visible
+    };
+    let dst = settings.output;
+    let horizontal = seen[0] != dst[0];
+    let vertical = seen[1] != dst[1];
+    let polar_scale = settings.filter == Filter::PolarCubic
+        && (horizontal || vertical)
+        && dst[0] >= seen[0]
+        && dst[1] >= seen[1];
+    if !tone_is_clamp(settings) {
+        Some(DirectEncodeKind::Tone)
+    } else if settings.neural && settings.edge && seen == dst {
+        Some(DirectEncodeKind::Neural2x)
+    } else if !settings.edge && seen == dst {
+        Some(DirectEncodeKind::Convert)
+    } else if polar_scale {
+        Some(DirectEncodeKind::Polar)
+    } else if !polar_scale && vertical {
+        Some(DirectEncodeKind::ScaleV)
+    } else {
+        None
+    }
+}
+
 /// Output of the edge stage: the 2x2 block of every visible source pixel, two words each.
 fn edge_plane_bytes(settings: &Settings) -> u64 {
     if settings.edge && !settings.neural {

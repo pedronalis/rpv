@@ -499,14 +499,14 @@ pub fn without_dead_branches(module: &mut naga::Module) {
 }
 /// Freeze immutable pass/transfer selectors before the driver allocates registers.
 pub fn specialized(source: &str, mode: u32, transfer: u32) -> String {
-    assert!(mode < 18 || mode == 20 || mode == 21);
+    assert!(mode < 18 || matches!(mode, 20 | 21 | 22 | 24 | 25 | 26));
     assert!([1, 4, 5, 6, 8, 13, 14, 15, 16, 18].contains(&transfer));
     let source = source
         .replace("dispatch.mode", &format!("{mode}u"))
         .replace("params[130u]", &format!("{transfer}u"));
     // Histogram reduces fewer global atomics; conversion shares reconstructed
     // chroma over sixteen luma rows. Both keep all lanes at both barriers.
-    if mode == 0 {
+    if mode == 0 || mode == 22 {
         source
             .replace("@workgroup_size(8,8)", "@workgroup_size(8,16)")
             .replace("(gid.y/8u)*8u", "(gid.y/16u)*16u")
@@ -527,6 +527,21 @@ pub fn specialized(source: &str, mode: u32, transfer: u32) -> String {
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn specialized_pass1_polar(production: &str) -> String {
     specialized(production, 1, 1)
+        .replace("params[16u]", "1u")
+        .replace("@workgroup_size(8,8)", "@workgroup_size(16,16)")
+        .replace("const POLAR_WG:u32=8u;", "const POLAR_WG:u32=16u;")
+        .replace(
+            "const POLAR_TILE_SIDE:u32=16u;",
+            "const POLAR_TILE_SIDE:u32=24u;",
+        )
+        .replace(
+            "polar_tile:array<vec4<f32>,256>",
+            "polar_tile:array<vec4<f32>,576>",
+        )
+}
+#[allow(dead_code)]
+pub fn specialized_pass1_polar_encode(production: &str) -> String {
+    specialized(production, 24, 1)
         .replace("params[16u]", "1u")
         .replace("@workgroup_size(8,8)", "@workgroup_size(16,16)")
         .replace("const POLAR_WG:u32=8u;", "const POLAR_WG:u32=16u;")
@@ -561,6 +576,15 @@ pub fn specialized_pass1_sep(production: &str) -> String {
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn specialized_pass2(production: &str) -> String {
     specialized(&precomputed_scale_tile(production), 2, 1)
+        .replace(
+            "fn scale_tiled()->bool {return false;}",
+            "fn scale_tiled()->bool {return true;}",
+        )
+        .replace("@workgroup_size(8,8)", "@workgroup_size(8,16)")
+}
+#[allow(dead_code)]
+pub fn specialized_pass2_encode(production: &str) -> String {
+    specialized(&precomputed_scale_tile(production), 25, 1)
         .replace(
             "fn scale_tiled()->bool {return false;}",
             "fn scale_tiled()->bool {return true;}",
@@ -848,6 +872,28 @@ fn built_shaders() -> Vec<Vec<u8>> {
             "/production-neural-convert-encode-16-15.spv.z"
         ))
         .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-convert-encode-plain-1.spv.z"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-convert-encode-guided-1.spv.z"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-convert-encode-plain-13.spv.z"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-pass-1-polar-encode.spv.z"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-2-encode.spv.z")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/production-pass-3-encode.spv.z")).as_slice(),
     ]
     .into_iter()
     .map(|b| crate::decompress_spv_bytes(b).unwrap())
@@ -1059,6 +1105,36 @@ fn built_fused_shaders() -> Vec<Vec<u8>> {
         include_bytes!(concat!(
             env!("OUT_DIR"),
             "/production-neural-convert-encode-16-15-fma.spv.z"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-convert-encode-plain-1-fma.spv.z"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-convert-encode-guided-1-fma.spv.z"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-convert-encode-plain-13-fma.spv.z"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-pass-1-polar-encode-fma.spv.z"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-pass-2-encode-fma.spv.z"
+        ))
+        .as_slice(),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/production-pass-3-encode-fma.spv.z"
         ))
         .as_slice(),
     ]
