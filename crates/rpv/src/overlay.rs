@@ -34,17 +34,25 @@ impl Placement {
 
 pub struct TextRenderer {
     catalog: Option<rpv_text::catalog::Catalog>,
-    attachments: Vec<(String, Vec<u8>)>,
+    attachments: std::sync::Arc<[(String, std::sync::Arc<[u8]>)]>,
     override_font: Option<std::path::PathBuf>,
     ui_fonts: Option<crate::ui::Fonts>,
     pub placement: Placement,
 }
 impl TextRenderer {
     pub fn new(attachments: &[Attachment], override_font: Option<&std::path::Path>) -> Self {
-        let attachments: Vec<_> = attachments
-            .iter()
-            .map(|a| (a.name.clone(), a.data.clone()))
-            .collect();
+        let attachments: std::sync::Arc<[(String, std::sync::Arc<[u8]>)]> = std::sync::Arc::from(
+            attachments
+                .iter()
+                .map(|a| (a.name.clone(), std::sync::Arc::<[u8]>::from(a.data.as_slice())))
+                .collect::<Vec<_>>(),
+        );
+        Self::new_shared(attachments, override_font)
+    }
+    pub fn new_shared(
+        attachments: std::sync::Arc<[(String, std::sync::Arc<[u8]>)]>,
+        override_font: Option<&std::path::Path>,
+    ) -> Self {
         Self {
             catalog: None,
             attachments,
@@ -52,6 +60,20 @@ impl TextRenderer {
             ui_fonts: None,
             placement: Placement::default(),
         }
+    }
+    pub fn set_attachments(
+        &mut self,
+        attachments: std::sync::Arc<[(String, std::sync::Arc<[u8]>)]>,
+        override_font: Option<&std::path::Path>,
+    ) {
+        let same_attachments = std::sync::Arc::ptr_eq(&self.attachments, &attachments)
+            || (self.attachments.is_empty() && attachments.is_empty());
+        if same_attachments && self.override_font.as_deref() == override_font {
+            return;
+        }
+        self.attachments = attachments;
+        self.override_font = override_font.map(Into::into);
+        self.catalog = None;
     }
     pub fn pack(
         &mut self,
@@ -80,7 +102,7 @@ impl TextRenderer {
                 }
             };
             let catalog = self.catalog.get_or_insert_with(|| {
-                rpv_text::catalog::Catalog::discover(
+                rpv_text::catalog::Catalog::discover_shared(
                     &self.attachments,
                     self.override_font.as_deref(),
                 )
@@ -116,8 +138,9 @@ impl TextRenderer {
 }
 
 use std::{
+    path::PathBuf,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
         mpsc,
     },
@@ -303,6 +326,7 @@ impl OverlayKey {
 }
 
 struct Job {
+    generation: u64,
     key: OverlayKey,
     text: String,
     width: u32,
@@ -311,7 +335,9 @@ struct Job {
     ui: Option<Box<UiFrame>>,
     placement: Placement,
 }
-type Reply = (OverlayKey, Result<Arc<Overlay>, String>);
+type Reply = (u64, OverlayKey, Result<Arc<Overlay>, String>);
+type SharedAttachments = Arc<[(String, Arc<[u8]>)]>;
+type PendingAttachments = (u64, SharedAttachments, Option<PathBuf>);
 
 /// Overlay packs done by the worker: how many and the time they took, for `--log-timing`.
 #[derive(Default)]
@@ -346,21 +372,44 @@ pub struct OverlayThread {
     thread: Option<thread::JoinHandle<()>>,
     cache: Vec<(OverlayKey, Result<Arc<Overlay>, String>)>,
     in_flight: Vec<OverlayKey>,
+    generation: u64,
+    latest_attachments: Arc<Mutex<PendingAttachments>>,
     /// Where the next requests set plain-text subtitles; the request key must name it.
     pub placement: Placement,
     pub times: Arc<PackTimes>,
 }
 impl OverlayThread {
     pub fn new(attachments: &[Attachment], font: Option<&std::path::Path>) -> Self {
-        let owned_attachments = attachments.to_vec();
+        let shared: SharedAttachments = Arc::from(
+            attachments
+                .iter()
+                .map(|a| (a.name.clone(), Arc::<[u8]>::from(a.data.as_slice())))
+                .collect::<Vec<_>>(),
+        );
+        Self::new_shared(shared, font)
+    }
+
+    pub fn new_shared(attachments: SharedAttachments, font: Option<&std::path::Path>) -> Self {
         let owned_font = font.map(std::path::Path::to_path_buf);
+        let latest_attachments = Arc::new(Mutex::new((0u64, Arc::clone(&attachments), owned_font.clone())));
+        let worker_attachments = Arc::clone(&latest_attachments);
         let (jobs, input) = mpsc::sync_channel::<Job>(1);
         let (output, replies) = mpsc::channel();
         let times = Arc::new(PackTimes::default());
         let worker_times = times.clone();
         let thread = thread::spawn(move || {
-            let mut renderer = TextRenderer::new(&owned_attachments, owned_font.as_deref());
+            let mut renderer = TextRenderer::new_shared(attachments, owned_font.as_deref());
+            let mut current_generation = 0u64;
             while let Ok(job) = input.recv() {
+                if let Ok(guard) = worker_attachments.lock()
+                    && guard.0 != current_generation
+                {
+                    let (gen_id, next_attachments, next_font) =
+                        (guard.0, Arc::clone(&guard.1), guard.2.clone());
+                    drop(guard);
+                    renderer.set_attachments(next_attachments, next_font.as_deref());
+                    current_generation = gen_id;
+                }
                 renderer.placement = job.placement;
                 let started = std::time::Instant::now();
                 let result = renderer
@@ -373,7 +422,7 @@ impl OverlayThread {
                     )
                     .map(Arc::from);
                 worker_times.add(started.elapsed());
-                if output.send((job.key, result)).is_err() {
+                if output.send((job.generation, job.key, result)).is_err() {
                     break;
                 }
             }
@@ -384,9 +433,29 @@ impl OverlayThread {
             thread: Some(thread),
             cache: Vec::with_capacity(4),
             in_flight: Vec::with_capacity(2),
+            generation: 0,
+            latest_attachments,
             placement: Placement::default(),
             times,
         }
+    }
+
+    pub fn set_attachments(
+        &mut self,
+        attachments: SharedAttachments,
+        font: Option<&std::path::Path>,
+    ) {
+        self.generation = self.generation.wrapping_add(1);
+        if let Ok(mut guard) = self.latest_attachments.lock() {
+            *guard = (
+                self.generation,
+                attachments,
+                font.map(std::path::Path::to_path_buf),
+            );
+        }
+        self.cache.clear();
+        self.in_flight.clear();
+        while self.replies.try_recv().is_ok() {}
     }
 
     pub fn request_key(
@@ -398,7 +467,10 @@ impl OverlayThread {
         video_height: u32,
         ui: Option<&UiFrame>,
     ) -> Option<Result<Arc<Overlay>, String>> {
-        while let Ok((done_key, result)) = self.replies.try_recv() {
+        while let Ok((reply_gen, done_key, result)) = self.replies.try_recv() {
+            if reply_gen != self.generation {
+                continue;
+            }
             if let Some(pos) = self.in_flight.iter().position(|k| k == &done_key) {
                 self.in_flight.swap_remove(pos);
             }
@@ -416,6 +488,7 @@ impl OverlayThread {
         }
         if !self.in_flight.iter().any(|k| k == key) {
             let job = Job {
+                generation: self.generation,
                 key: key.clone(),
                 text: text.into(),
                 width,
@@ -610,5 +683,36 @@ mod interface_tests {
         }
         assert_eq!(rebuilds, 0);
         assert_eq!(worker.times.read().0, 1);
+    }
+
+    #[test]
+    fn set_attachments_clears_cache_and_bumps_generation() {
+        let mut worker = OverlayThread::new(&[], None);
+        let key = OverlayKey::Label("ep".into());
+        let started = std::time::Instant::now();
+        loop {
+            if let Some(res) = worker.request_key(&key, "Ep 1", 640, 360, 360, None) {
+                assert!(res.is_ok());
+                break;
+            }
+            assert!(started.elapsed() < std::time::Duration::from_secs(10));
+            thread::yield_now();
+        }
+        assert_eq!(worker.times.read().0, 1);
+        assert!(worker.request_key(&key, "Ep 1", 640, 360, 360, None).is_some());
+
+        worker.set_attachments(Arc::default(), None);
+        assert_eq!(worker.generation, 1);
+        // Cache was cleared, so requesting the same key returns None until re-packed.
+        assert!(worker.request_key(&key, "Ep 2", 640, 360, 360, None).is_none());
+        loop {
+            if let Some(res) = worker.request_key(&key, "Ep 2", 640, 360, 360, None) {
+                assert!(res.is_ok());
+                break;
+            }
+            assert!(started.elapsed() < std::time::Duration::from_secs(10));
+            thread::yield_now();
+        }
+        assert_eq!(worker.times.read().0, 2);
     }
 }

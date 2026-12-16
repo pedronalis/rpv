@@ -423,7 +423,7 @@ struct App {
     /// The dialogue style of the subtitle track, for a look forced over ASS.
     main_style: rpv::sub_style::MainStyle,
     subtitle_revision: Option<SubtitleRevision>,
-    subtitle_attachments: std::sync::Arc<Vec<rpv_core::Attachment>>,
+    subtitle_attachments: std::sync::Arc<[(String, std::sync::Arc<[u8]>)]>,
     subtitle_ready: bool,
     overlay: Option<std::sync::Arc<rpv::overlay::Overlay>>,
     overlay_key: rpv::overlay::OverlayKey,
@@ -1637,12 +1637,9 @@ impl App {
                         .name("rpv-font-scan".into())
                         .spawn(move || {
                             let started = Instant::now();
-                            let attached: Vec<_> = attachments
-                                .iter()
-                                .map(|a| (a.name.clone(), a.data.clone()))
-                                .collect();
                             let families =
-                                rpv_text::catalog::Catalog::discover(&attached, None).families();
+                                rpv_text::catalog::Catalog::discover_shared(&attachments, None)
+                                    .families();
                             eprintln!(
                                 "rpv: {} fontes lidas em {:.0} ms",
                                 families.len(),
@@ -2387,20 +2384,18 @@ impl App {
         if sidecar == Some(false) && playback.sidecar_shown {
             playback.sidecar_shown = false;
         }
-        self.text_renderer = rpv::overlay::OverlayThread::new(
-            playback.demux.attachments(),
-            self.opts.text_font.as_deref(),
-        );
-        self.subtitle_worker = Default::default();
+        let attachments = playback.demux.shared_attachments();
+        self.text_renderer
+            .set_attachments(attachments.clone(), self.opts.text_font.as_deref());
+        self.subtitle_worker.reset();
         self.subtitle_scene = None;
-        self.subtitle_scene_id = 0;
         self.subtitle_source = None;
-        self.subtitle_source_gen = 0;
+        self.subtitle_source_gen = self.subtitle_source_gen.wrapping_add(1).max(1);
         self.main_style = Default::default();
         self.bg_click.clear_pending_pause();
         self.subtitle_revision = None;
         self.subtitle_ready = false;
-        self.subtitle_attachments = std::sync::Arc::new(playback.demux.attachments().to_vec());
+        self.subtitle_attachments = attachments;
         self.font_families = None;
         self.font_scan = None;
         self.overlay_key = rpv::overlay::OverlayKey::Empty;
@@ -2561,18 +2556,18 @@ impl App {
             // The viewer had left the file beside the video for a track or for none.
             p.sidecar_shown = false;
         }
-        self.text_renderer =
-            rpv::overlay::OverlayThread::new(p.demux.attachments(), self.opts.text_font.as_deref());
-        self.subtitle_worker = Default::default();
+        let attachments = p.demux.shared_attachments();
+        self.text_renderer
+            .set_attachments(attachments.clone(), self.opts.text_font.as_deref());
+        self.subtitle_worker.reset();
         self.subtitle_scene = None;
-        self.subtitle_scene_id = 0;
         self.subtitle_source = None;
-        self.subtitle_source_gen = 0;
+        self.subtitle_source_gen = self.subtitle_source_gen.wrapping_add(1).max(1);
         self.main_style = Default::default();
         self.bg_click.clear_pending_pause();
         self.subtitle_revision = None;
         self.subtitle_ready = false;
-        self.subtitle_attachments = std::sync::Arc::new(p.demux.attachments().to_vec());
+        self.subtitle_attachments = attachments;
         self.font_families = None;
         self.font_scan = None;
         self.overlay_key = rpv::overlay::OverlayKey::Empty;
@@ -6225,9 +6220,12 @@ fn main() -> ExitCode {
     };
     let interp_mode = settings.interp;
     rpv::motion_path::set_lock(settings.still_lock);
+    let initial_attachments = playback
+        .as_ref()
+        .map_or_else(std::sync::Arc::default, |p| p.demux.shared_attachments());
     let mut app = App {
-        text_renderer: rpv::overlay::OverlayThread::new(
-            playback.as_ref().map_or(&[], |p| p.demux.attachments()),
+        text_renderer: rpv::overlay::OverlayThread::new_shared(
+            initial_attachments.clone(),
             opts.text_font.as_deref(),
         ),
         subtitle_worker: Default::default(),
@@ -6237,11 +6235,7 @@ fn main() -> ExitCode {
         subtitle_source_gen: 0,
         main_style: Default::default(),
         subtitle_revision: None,
-        subtitle_attachments: std::sync::Arc::new(
-            playback
-                .as_ref()
-                .map_or(vec![], |p| p.demux.attachments().to_vec()),
-        ),
+        subtitle_attachments: initial_attachments,
         subtitle_ready: false,
         overlay: None,
         overlay_key: rpv::overlay::OverlayKey::Empty,

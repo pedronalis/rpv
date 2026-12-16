@@ -14,6 +14,7 @@ const READY: usize = 6;
 
 pub struct Metadata {
     attachments: Vec<Attachment>,
+    shared_attachments: Arc<[(String, Arc<[u8]>)]>,
     streams: Vec<StreamInfo>,
     chapters: Vec<Chapter>,
     dolby_vision_profiles: Vec<(u32, u8)>,
@@ -33,6 +34,9 @@ impl Metadata {
     }
     pub fn attachments(&self) -> &[Attachment] {
         &self.attachments
+    }
+    pub fn shared_attachments(&self) -> Arc<[(String, Arc<[u8]>)]> {
+        Arc::clone(&self.shared_attachments)
     }
     pub fn chapters(&self) -> &[Chapter] {
         &self.chapters
@@ -296,6 +300,14 @@ impl Playback {
             content: crate::neural::Content::Unknown,
             anime_shelf: false,
             demux: Metadata {
+                shared_attachments: Arc::from(
+                    media
+                        .demux
+                        .attachments()
+                        .iter()
+                        .map(|a| (a.name.clone(), Arc::<[u8]>::from(a.data.as_slice())))
+                        .collect::<Vec<_>>(),
+                ),
                 attachments: media.demux.attachments().to_vec(),
                 streams: media.demux.streams().to_vec(),
                 chapters: media.demux.chapters().to_vec(),

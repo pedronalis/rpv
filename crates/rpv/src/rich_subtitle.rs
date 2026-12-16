@@ -12,7 +12,7 @@ pub struct Scene {
     pub header: String,
     /// A subtitle look put on one style of `header` before drawing.
     pub forced: Option<crate::sub_style::Forced>,
-    pub attachments: Arc<Vec<rpv_core::Attachment>>,
+    pub attachments: Arc<[(String, Arc<[u8]>)]>,
     pub cues: Vec<crate::subtitle::Cue>,
     pub screen: [u32; 2],
     pub video: [u32; 2],
@@ -156,6 +156,15 @@ impl SubtitleWorker {
             frames: BTreeMap::new(),
         }
     }
+    /// Clear the current scene and pre-rendered frames on episode switch without dropping
+    /// the worker thread or its font catalog cache.
+    pub fn reset(&mut self) {
+        self.scene = None;
+        self.current = None;
+        self.frames.clear();
+        while self.ready.try_recv().is_ok() {}
+    }
+
     /// Never waits for fonts, rasterization, a lock or channel capacity.
     pub fn request(&mut self, scene: Arc<Scene>, time: i64, step: i64) -> Option<Frame> {
         if self.scene.as_ref().is_none_or(|old| old.id != scene.id) {
@@ -347,10 +356,10 @@ fn render(input: mpsc::Receiver<Job>, output: mpsc::SyncSender<Ready>) {
     let mut config: Option<(
         String,
         Option<crate::sub_style::Forced>,
-        Arc<Vec<rpv_core::Attachment>>,
+        Arc<[(String, Arc<[u8]>)]>,
     )> = None;
     let mut cached_fonts: Option<(
-        Arc<Vec<rpv_core::Attachment>>,
+        Arc<[(String, Arc<[u8]>)]>,
         Vec<rpv_ass::Font>,
         rpv_assrender::FontSelector,
     )> = None;
@@ -378,7 +387,8 @@ fn render(input: mpsc::Receiver<Job>, output: mpsc::SyncSender<Ready>) {
                     selector.clone()
                 }
                 _ => {
-                    let selector = rpv_assrender::FontSelector::new(&s.attachments, &script.fonts);
+                    let selector =
+                        rpv_assrender::FontSelector::new_shared(&s.attachments, &script.fonts);
                     cached_fonts = Some((
                         s.attachments.clone(),
                         script.fonts.clone(),
@@ -734,7 +744,7 @@ mod boundary_tests {
             generation: 1,
             header: String::new(),
             forced: None,
-            attachments: Arc::new(vec![]),
+            attachments: Arc::default(),
             screen: [100, 100],
             video: [100, 100],
             shape: None,
@@ -1184,5 +1194,65 @@ mod packing_tests {
             920,
             "bottom dialogue lifts above the bar"
         );
+    }
+
+    #[test]
+    fn reset_clears_cached_frames_and_switches_scene_without_leaking() {
+        let mut worker = SubtitleWorker::new();
+        let make_scene = |id: u64, generation: u64, text: &str| {
+            let cues = if text.is_empty() {
+                vec![]
+            } else {
+                vec![
+                    crate::subtitle::ass_packet(
+                        &rpv_core::Packet {
+                            stream: 0,
+                            pts: Some(1000),
+                            dts: None,
+                            duration: Some(4000),
+                            keyframe: true,
+                            data: format!("1,0,Default,,0,0,0,,{text}").into_bytes(),
+                        },
+                        rpv_core::Rational { num: 1, den: 1000 },
+                    )
+                    .unwrap(),
+                ]
+            };
+            Arc::new(Scene {
+                id,
+                generation,
+                header: "[Script Info]\nPlayResX: 640\nPlayResY: 360\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,DejaVu Sans,28,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,0,2,10,10,10,1\n[Events]\n".into(),
+                forced: None,
+                attachments: Arc::default(),
+                cues,
+                screen: [640, 360],
+                video: [640, 360],
+                shape: None,
+            })
+        };
+        let scene1 = make_scene(1, 1, "First episode line");
+        let started = std::time::Instant::now();
+        let first = loop {
+            if let Some(frame) = worker.request(scene1.clone(), 1500, 16)
+                && !frame.images.is_empty()
+            {
+                break frame;
+            }
+            assert!(started.elapsed() < std::time::Duration::from_secs(10));
+            thread::yield_now();
+        };
+        assert!(!first.images.is_empty());
+
+        worker.reset();
+        let scene2 = make_scene(2, 2, "");
+        assert!(worker.request(scene2.clone(), 1500, 16).is_none());
+        let cleared = loop {
+            if let Some(frame) = worker.request(scene2.clone(), 1500, 16) {
+                break frame;
+            }
+            assert!(started.elapsed() < std::time::Duration::from_secs(10));
+            thread::yield_now();
+        };
+        assert!(cleared.images.is_empty());
     }
 }
