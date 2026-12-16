@@ -389,6 +389,7 @@ pub struct DeviceContext {
     coop_k_tile: u32,
     coop_subgroup: bool,
     storage16_enabled: bool,
+    pub(crate) limits: vk::PhysicalDeviceLimits,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -493,6 +494,7 @@ impl DeviceContext {
         }
         let queue_locks = build_queue_locks(&device, compute_family, &tracked);
         let nn_caps = probe_nn_caps(&entry, &instance, pdev);
+        let limits = unsafe { instance.get_physical_device_properties(pdev) }.limits;
         Ok(Self {
             entry,
             instance,
@@ -513,6 +515,7 @@ impl DeviceContext {
             coop_k_tile: nn_caps.coop_k_tile,
             coop_subgroup: nn_caps.coop_subgroup,
             storage16_enabled: nn_caps.storage16_enabled,
+            limits,
         })
     }
 
@@ -570,9 +573,7 @@ impl DeviceContext {
     }
 
     pub fn timestamp_period(&self) -> f32 {
-        unsafe { self.instance.get_physical_device_properties(self.pdev) }
-            .limits
-            .timestamp_period
+        self.limits.timestamp_period
     }
 
     pub fn queue_timestamp_valid_bits(&self, family: u32) -> u32 {
@@ -770,6 +771,7 @@ impl DeviceContext {
                 tracked.push(q);
             }
             let queue_locks = build_queue_locks(&device, compute_family as u32, &tracked);
+            let limits = unsafe { instance.get_physical_device_properties(pdev) }.limits;
             return Ok(Self {
                 entry,
                 instance,
@@ -792,6 +794,7 @@ impl DeviceContext {
                 coop_k_tile: nn_caps.coop_k_tile,
                 coop_subgroup: nn_caps.coop_subgroup,
                 storage16_enabled: nn_caps.storage16_enabled,
+                limits,
             });
         }
         Err(Error::Unsupported(
@@ -918,6 +921,7 @@ impl DeviceContext {
                 tracked.push(q);
             }
             let queue_locks = build_queue_locks(&device, compute_family as u32, &tracked);
+            let limits = unsafe { instance.get_physical_device_properties(pdev) }.limits;
             let ctx = Self {
                 entry,
                 instance,
@@ -940,6 +944,7 @@ impl DeviceContext {
                 coop_k_tile: nn_caps.coop_k_tile,
                 coop_subgroup: nn_caps.coop_subgroup,
                 storage16_enabled: nn_caps.storage16_enabled,
+                limits,
             };
             return Ok(ctx);
         }

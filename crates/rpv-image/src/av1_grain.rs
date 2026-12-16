@@ -25,9 +25,9 @@ fn coeff(v: i8) -> i32 {
 }
 
 pub struct Templates {
-    luma: Vec<[i32; 82]>,
-    cb: Vec<Vec<i32>>,
-    cr: Vec<Vec<i32>>,
+    luma: [[i32; 82]; 73],
+    cb: [[i32; 82]; 73],
+    cr: [[i32; 82]; 73],
     lut: [[i32; 256]; 3],
 }
 impl Templates {
@@ -47,7 +47,7 @@ impl Templates {
         // 7.18.3.3 generate grain.
         let shift = 12 - bd + g.grain_scale_shift as u32;
         let mut rng = Rng(seed);
-        let mut luma = vec![[0i32; 82]; 73];
+        let mut luma = [[0i32; 82]; 73];
         for row in luma.iter_mut() {
             for v in row.iter_mut() {
                 let gv = if ny > 0 {
@@ -79,13 +79,13 @@ impl Templates {
         }
         let cw = if sx != 0 { 44 } else { 82 };
         let ch = if sy != 0 { 38 } else { 73 };
-        let mut cb = vec![vec![0i32; cw]; ch];
-        let mut cr = vec![vec![0i32; cw]; ch];
+        let mut cb = [[0i32; 82]; 73];
+        let mut cr = [[0i32; 82]; 73];
         if num_planes > 1 {
             for (arr, xor, n) in [(&mut cb, 0xb524, ncb), (&mut cr, 0x49d8, ncr)] {
                 let mut rng = Rng(seed ^ xor);
-                for row in arr.iter_mut() {
-                    for v in row.iter_mut() {
+                for row in arr[..ch].iter_mut() {
+                    for v in row[..cw].iter_mut() {
                         let gv = if n > 0 || from_luma {
                             GAUSSIAN_SEQUENCE[rng.bits(11) as usize] as i32
                         } else {
@@ -158,11 +158,16 @@ impl Templates {
         }
         Self { luma, cb, cr, lut }
     }
-    /// The existing compute shader's template/LUT/block-offset layout, in 4:2:0.
-    pub fn words420(&self, g: &Model, width: usize, height: usize) -> Vec<u32> {
+    /// Number of `u32` words needed by [`Self::words420_into`].
+    pub fn words420_len(width: usize, height: usize) -> usize {
+        10200 + width.div_ceil(32) * height.div_ceil(32)
+    }
+    /// Writes the compute shader's 4:2:0 template/LUT/block-offset layout directly into `s`.
+    pub fn words420_into(&self, g: &Model, width: usize, height: usize, s: &mut [u32]) {
         let cols = width.div_ceil(32);
         let rows = height.div_ceil(32);
-        let mut s = vec![0u32; 10200 + cols * rows];
+        let total = Self::words420_len(width, height);
+        assert!(s.len() >= total, "av1 grain scratch buffer too small");
         for (p, base) in [(0, 0), (1, 6000), (2, 7680)] {
             if p == 0 {
                 for (y, row) in self.luma.iter().enumerate() {
@@ -172,8 +177,8 @@ impl Templates {
                 }
             } else {
                 let plane = if p == 1 { &self.cb } else { &self.cr };
-                for (y, row) in plane.iter().enumerate() {
-                    for (x, v) in row.iter().enumerate() {
+                for (y, row) in plane[..38].iter().enumerate() {
+                    for (x, v) in row[..44].iter().enumerate() {
                         s[base + y * 44 + x] = *v as u32;
                     }
                 }
@@ -182,6 +187,10 @@ impl Templates {
                 s[9400 + p * 256 + x] = *v as u32;
             }
         }
+        s[73 * 82..6000].fill(0);
+        s[6000 + 38 * 44..7680].fill(0);
+        s[7680 + 38 * 44..9400].fill(0);
+        s[9400 + 3 * 256..10200].fill(0);
         for row in 0..rows {
             let row = row as u32;
             let mut rng = Rng(u32::from(g.grain_seed)
@@ -191,6 +200,11 @@ impl Templates {
                 s[10200 + row as usize * cols + col] = rng.bits(8) as u32;
             }
         }
+    }
+    /// The existing compute shader's template/LUT/block-offset layout, in 4:2:0.
+    pub fn words420(&self, g: &Model, width: usize, height: usize) -> Vec<u32> {
+        let mut s = vec![0u32; Self::words420_len(width, height)];
+        self.words420_into(g, width, height, &mut s);
         s
     }
 }
@@ -392,7 +406,7 @@ pub fn apply(
     out
 }
 
-pub fn parameters(width: u32, height: u32, depth: u8, matrix: u8, g: &Model) -> Vec<u32> {
+pub fn parameters_array(width: u32, height: u32, depth: u8, matrix: u8, g: &Model) -> [u32; 180] {
     let mut p = [0i32; 180];
     let bytes = if depth == 8 { 1 } else { 2 };
     let uv = (width * height * bytes).next_multiple_of(4);
@@ -454,7 +468,11 @@ pub fn parameters(width: u32, height: u32, depth: u8, matrix: u8, g: &Model) -> 
             p[start + i * 2 + 1] = y as i32;
         }
     }
-    p.map(|v| v as u32).to_vec()
+    p.map(|v| v as u32)
+}
+
+pub fn parameters(width: u32, height: u32, depth: u8, matrix: u8, g: &Model) -> Vec<u32> {
+    parameters_array(width, height, depth, matrix, g).to_vec()
 }
 
 #[cfg(test)]
@@ -467,5 +485,58 @@ mod tests {
         // bit = 1, r = 0x8000, top 8 bits = 0x80.
         assert_eq!(r.bits(8), 0x80);
         assert_eq!(r.0, 0x8000);
+    }
+
+    #[test]
+    fn stack_templates_and_words420_into_match_reference_layout() {
+        let mut g = crate::restore::grain::empty();
+        g.grain_seed = 0x1234;
+        g.ar_coeff_lag = 3;
+        g.ar_coeff_shift_minus_6 = 2;
+        g.grain_scale_shift = 1;
+        g.grain_scaling_minus_8 = 1;
+        g.num_y_points = 3;
+        g.point_y_value[..3].copy_from_slice(&[0, 128, 255]);
+        g.point_y_scaling[..3].copy_from_slice(&[20, 40, 10]);
+        g.num_cb_points = 2;
+        g.point_cb_value[..2].copy_from_slice(&[0, 255]);
+        g.point_cb_scaling[..2].copy_from_slice(&[15, 25]);
+        g.num_cr_points = 2;
+        g.point_cr_value[..2].copy_from_slice(&[0, 255]);
+        g.point_cr_scaling[..2].copy_from_slice(&[18, 12]);
+        for (i, c) in g.ar_coeffs_y_plus_128.iter_mut().enumerate() {
+            *c = (120 + (i % 17) as u8) as i8;
+        }
+        for (i, c) in g.ar_coeffs_cb_plus_128.iter_mut().enumerate() {
+            *c = (122 + (i % 13) as u8) as i8;
+        }
+        for (i, c) in g.ar_coeffs_cr_plus_128.iter_mut().enumerate() {
+            *c = (124 + (i % 11) as u8) as i8;
+        }
+        for depth in [8u32, 10] {
+            for from_luma in [false, true] {
+                let mut m = g;
+                m.flags.set_chroma_scaling_from_luma(u32::from(from_luma));
+                m.flags.set_overlap_flag(1);
+                let t = Templates::new(&m, depth, [1, 1], 3);
+                let vec_words = t.words420(&m, 65, 37);
+                let mut buf = vec![0xDEAD_BEEFu32; Templates::words420_len(65, 37)];
+                t.words420_into(&m, 65, 37, &mut buf);
+                assert_eq!(buf, vec_words);
+                let params_arr = parameters_array(65, 37, depth as u8, 1, &m);
+                let params_vec = parameters(65, 37, depth as u8, 1, &m);
+                assert_eq!(params_arr.as_slice(), params_vec.as_slice());
+            }
+            for sub in [[1, 1], [1, 0], [0, 0]] {
+                let out = apply(&g, depth, [33, 25], sub, 3, false, |p, x, y| {
+                    ((p * 17 + x * 3 + y * 5) % 200) as u16 + 16
+                });
+                assert_eq!(out[0].len(), 33 * 25);
+                assert_eq!(
+                    out[1].len(),
+                    (33usize.div_ceil(1 << sub[0])) * (25usize.div_ceil(1 << sub[1]))
+                );
+            }
+        }
     }
 }

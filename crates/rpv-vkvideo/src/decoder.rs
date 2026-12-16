@@ -59,12 +59,15 @@ impl H264Decoder {
     // Validate the whole event batch before any command from this packet reaches the queue.
     fn events(&mut self, events: Vec<Event>) -> Result<()> {
         let mut live = self.live;
-        let mut caps = self.session.as_ref().map(|s| s.caps.clone());
-        let mut params = self.session.as_ref().map(|s| s.params.clone());
+        let mut updated_caps: Option<crate::CodecCaps> = None;
+        let mut updated_params: Option<rpv_h264::Params> = None;
         for e in &events {
             match e {
                 Event::Params(p) => {
-                    if params.as_ref().is_some_and(|old| {
+                    let cur_params = updated_params
+                        .as_ref()
+                        .or_else(|| self.session.as_ref().map(|s| &s.params));
+                    if cur_params.is_some_and(|old| {
                         session::extent(old) != session::extent(p)
                             || old.sps.profile != p.sps.profile
                     }) && live.iter().any(|&v| v)
@@ -73,12 +76,17 @@ impl H264Decoder {
                             "H.264 coded format changed with live DPB slots".into(),
                         ));
                     }
-                    caps = Some(session::capabilities(&self.ctx, p)?);
-                    params = Some(p.clone());
+                    updated_caps = Some(session::capabilities(&self.ctx, p)?);
+                    updated_params = Some(p.clone());
                 }
                 Event::Decode(p) => {
-                    let c = caps
+                    let c = updated_caps
                         .as_ref()
+                        .or_else(|| self.session.as_ref().map(|s| &s.caps))
+                        .ok_or_else(|| Error::Invalid("picture before parameters".into()))?;
+                    let cur_params = updated_params
+                        .as_ref()
+                        .or_else(|| self.session.as_ref().map(|s| &s.params))
                         .ok_or_else(|| Error::Invalid("picture before parameters".into()))?;
                     validate::h264_picture(
                         p,
@@ -88,14 +96,10 @@ impl H264Decoder {
                             refs: c.max_active_refs,
                         },
                         &live,
-                        params
-                            .as_ref()
-                            .ok_or_else(|| Error::Invalid("picture before parameters".into()))?,
+                        cur_params,
                     )?;
                     if p.missing {
-                        let mut temporary = params.clone().ok_or_else(|| {
-                            Error::Invalid("missing reference before parameters".into())
-                        })?;
+                        let mut temporary = cur_params.clone();
                         Arc::make_mut(&mut temporary.pps).entropy = false;
                         let generated = crate::missing::materialize(&temporary, p)?;
                         validate::h264_picture(
@@ -106,9 +110,7 @@ impl H264Decoder {
                                 refs: c.max_active_refs,
                             },
                             &live,
-                            params.as_ref().ok_or_else(|| {
-                                Error::Invalid("picture before parameters".into())
-                            })?,
+                            cur_params,
                         )?;
                     }
                     live[p.slot as usize] = true;
@@ -162,7 +164,7 @@ impl H264Decoder {
                                 self.recovery_floor = Some(p.pts);
                             }
                         }
-                        let success = session.picture(&p)?;
+                        let success = session.picture(&p, !was_concealing && !p.missing)?;
                         self.recovery.status(success);
                         let poc = *p.header.PicOrderCnt.iter().min().unwrap();
                         self.pocs[p.slot as usize] = Some(poc);
@@ -225,43 +227,49 @@ impl H264Decoder {
                 "H.264 packet exceeds bitstream limit".into(),
             ));
         }
-        let nals = rpv_h264::nal_units(&pkt.data, self.length_size)?;
-        let mut random = nals
-            .iter()
-            .any(|nal| nal.first().is_some_and(|b| b & 31 == 5));
-        for nal in &nals {
-            if nal[0] & 31 == 6 && rpv_h264::sei::recovery_point(nal)?.is_some() {
-                random = true;
+        let concealing = self.recovery.concealing();
+        let random = if concealing || self.recovery_floor.is_some() {
+            let nals = rpv_h264::nal_units(&pkt.data, self.length_size)?;
+            let mut random = nals
+                .iter()
+                .any(|nal| nal.first().is_some_and(|b| b & 31 == 5));
+            for nal in &nals {
+                if nal[0] & 31 == 6 && rpv_h264::sei::recovery_point(nal)?.is_some() {
+                    random = true;
+                }
             }
-        }
-        if !random
-            && self
-                .recovery_floor
-                .is_some_and(|floor| pkt.pts.is_some_and(|pts| pts < floor))
-        {
-            if let Some(mut f) = self.previous.clone() {
-                f.pts = pkt.pts.or(pkt.dts).unwrap_or(f.pts);
-                self.output.push_back(f);
-            }
-            return Ok(());
-        }
-        if self.recovery.concealing() && !random && !self.parser.pending_random_access() {
-            let mut candidate = self.parser.clone();
-            if candidate.push(pkt).is_ok() {
-                self.parser = candidate;
-            } else {
-                self.parser.reset();
-            }
-            if nals.iter().any(|nal| matches!(nal[0] & 31, 1 | 2 | 5))
-                && let Some(mut f) = self.previous.clone()
+            if !random
+                && self
+                    .recovery_floor
+                    .is_some_and(|floor| pkt.pts.is_some_and(|pts| pts < floor))
             {
-                f.pts = pkt.pts.or(pkt.dts).unwrap_or(f.pts);
-                self.output.push_back(f);
+                if let Some(mut f) = self.previous.clone() {
+                    f.pts = pkt.pts.or(pkt.dts).unwrap_or(f.pts);
+                    self.output.push_back(f);
+                }
+                return Ok(());
             }
-            return Ok(());
-        }
+            if concealing && !random && !self.parser.pending_random_access() {
+                let mut candidate = self.parser.clone();
+                if candidate.push(pkt).is_ok() {
+                    self.parser = candidate;
+                } else {
+                    self.parser.reset();
+                }
+                if nals.iter().any(|nal| matches!(nal[0] & 31, 1 | 2 | 5))
+                    && let Some(mut f) = self.previous.clone()
+                {
+                    f.pts = pkt.pts.or(pkt.dts).unwrap_or(f.pts);
+                    self.output.push_back(f);
+                }
+                return Ok(());
+            }
+            random
+        } else {
+            false
+        };
         let mut candidate = self.parser.clone();
-        if self.recovery.concealing() && random {
+        if concealing && random {
             candidate.reset();
         }
         let result = candidate.push(pkt).and_then(|mut events| {

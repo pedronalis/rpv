@@ -2,7 +2,7 @@
 use crate::{
     CodecCaps, DeviceContext, GpuFrame, Lease,
     frame::Pool,
-    resource::{Buffer, CommandPool, Image, Timeline, memory_type},
+    resource::{Buffer, CommandPool, Image, SizedPool, Timeline, memory_type},
     vk_error,
 };
 use ash::vk::TaggedStructure;
@@ -91,6 +91,7 @@ pub(crate) struct VideoSession {
     uncertain: bool,
     ring: Vec<RingSlot>,
     next_slot: usize,
+    bitstreams: SizedPool<Buffer>,
     query: vk::QueryPool,
     initialized: bool,
     pub slots: Vec<Option<GpuFrame>>,
@@ -162,6 +163,7 @@ impl VideoSession {
             uncertain: false,
             ring,
             next_slot: 0,
+            bitstreams: SizedPool::new(RING_LEN),
             query: vk::QueryPool::null(),
             initialized: false,
             slots: vec![None; caps.max_dpb_slots as usize],
@@ -253,6 +255,9 @@ impl VideoSession {
                     ok &= read_query_result(device, query, slot.query_idx)?;
                     slot.checked = true;
                 }
+                if let Some(buf) = slot.bitstream.take() {
+                    self.bitstreams.recycle(buf, |b| b.size);
+                }
                 slot.kept_images.clear();
             }
         }
@@ -317,6 +322,35 @@ impl VideoSession {
     pub fn wait(&self) -> Result<()> {
         self.timeline.wait(self.value)
     }
+    /// Allocates or reuses a power-of-2 bitstream staging buffer aligned to `caps`.
+    pub fn prepare_bitstream(&mut self, data: &[u8]) -> Result<(Buffer, u64)> {
+        let align = self.caps.bitstream_size_alignment.max(1);
+        let size = (data.len() as u64).next_multiple_of(align);
+        let alloc_size = size
+            .max(256 * 1024)
+            .checked_next_power_of_two()
+            .unwrap_or(size)
+            .next_multiple_of(align);
+        let caps = &self.caps;
+        let ctx = &self.ctx;
+        let buffer = self.bitstreams.take_or_create(
+            size,
+            |b| b.size,
+            || {
+                profile(caps, |pr| {
+                    Buffer::new(
+                        ctx,
+                        alloc_size,
+                        vk::BufferUsageFlags::VIDEO_DECODE_SRC_KHR,
+                        Some(pr),
+                    )
+                })
+            },
+        )?;
+        buffer.write(data)?;
+        Ok((buffer, size))
+    }
+    /// Submits a decode asynchronously on a 4-slot command ring and recycles finished bitstreams.
     pub fn submit(
         &mut self,
         info: &vk::VideoDecodeInfoKHR<'_>,
@@ -324,18 +358,6 @@ impl VideoSession {
         image: &Arc<Image>,
         buffer: Buffer,
     ) -> Result<bool> {
-        self.submit_reusing(info, bound, image, buffer)
-            .map(|(successful, _buffer)| successful)
-    }
-    /// Submits a decode asynchronously on a 4-slot command ring and returns an old bitstream
-    /// buffer once its slot has finished on the GPU.
-    pub fn submit_reusing(
-        &mut self,
-        info: &vk::VideoDecodeInfoKHR<'_>,
-        bound: &[vk::VideoReferenceSlotInfoKHR<'_>],
-        image: &Arc<Image>,
-        buffer: Buffer,
-    ) -> Result<(bool, Option<Buffer>)> {
         let mut successful = self.reclaim_completed()?;
         let idx = self.next_slot;
         self.next_slot = (idx + 1) % RING_LEN;
@@ -346,7 +368,9 @@ impl VideoSession {
             successful &= read_query_result(&self.ctx.device, self.query, idx as u32)?;
             self.ring[idx].checked = true;
         }
-        let old_buf = self.ring[idx].bitstream.take();
+        if let Some(old_buf) = self.ring[idx].bitstream.take() {
+            self.bitstreams.recycle(old_buf, |b| b.size);
+        }
         self.ring[idx].kept_images.clear();
         let cmd = self.ring[idx].cmd;
         let query_idx = self.ring[idx].query_idx;
@@ -459,14 +483,15 @@ impl VideoSession {
         self.ring[idx].value = next;
         self.ring[idx].checked = false;
         self.ring[idx].bitstream = Some(buffer);
-        self.ring[idx].kept_images = std::iter::once(image.clone())
-            .chain(self.slots.iter().flatten().map(|f| f.lease.image.clone()))
-            .collect();
+        let kept = &mut self.ring[idx].kept_images;
+        kept.clear();
+        kept.push(image.clone());
+        kept.extend(self.slots.iter().flatten().map(|f| f.lease.image.clone()));
         #[cfg(test)]
         {
             successful &= !FAILED_QUERY.take();
         }
-        Ok((successful, old_buf))
+        Ok(successful)
     }
     pub fn frame(
         &self,
@@ -521,7 +546,9 @@ impl VideoSession {
         for slot in &mut self.ring {
             slot.value = 0;
             slot.checked = true;
-            slot.bitstream = None;
+            if let Some(buf) = slot.bitstream.take() {
+                self.bitstreams.recycle(buf, |b| b.size);
+            }
             slot.kept_images.clear();
         }
         self.slots.fill(None);

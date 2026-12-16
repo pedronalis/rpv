@@ -1,8 +1,6 @@
 //! Owned H.264 video session. Submission lifetimes end only after timeline completion.
-use crate::video_session::profile;
 use crate::{
     CodecCaps, DeviceContext,
-    resource::Buffer,
     validate::{self, Limits},
     vk_error,
 };
@@ -140,18 +138,25 @@ impl Session {
         self.params = params;
         Ok(())
     }
-    pub fn picture(&mut self, p: &Picture) -> Result<bool> {
-        let live: Vec<_> = self.slots.iter().map(Option::is_some).collect();
-        validate::h264_picture(
-            p,
-            &Limits {
-                bytes: MAX_BITSTREAM,
-                slots: self.caps.max_dpb_slots,
-                refs: self.caps.max_active_refs,
-            },
-            &live,
-            &self.params,
-        )?;
+    pub fn picture(&mut self, p: &Picture, validated: bool) -> Result<bool> {
+        const MAX_REFS: usize = 16;
+        if !validated {
+            let mut live = [false; 64];
+            let live_len = self.slots.len().min(live.len());
+            for (dst, src) in live[..live_len].iter_mut().zip(&self.slots) {
+                *dst = src.is_some();
+            }
+            validate::h264_picture(
+                p,
+                &Limits {
+                    bytes: MAX_BITSTREAM,
+                    slots: self.caps.max_dpb_slots,
+                    refs: self.caps.max_active_refs,
+                },
+                &live[..live_len],
+                &self.params,
+            )?;
+        }
         if p.missing {
             let original = self.params.clone();
             let mut temporary = original.clone();
@@ -160,13 +165,18 @@ impl Session {
             if original.pps.entropy {
                 self.set_params(temporary)?;
             }
-            let result = self.picture(&generated);
+            let result = self.picture(&generated, false);
             if original.pps.entropy {
                 self.set_params(original)?;
             }
             return result;
         }
-        let ctx = self.ctx.clone();
+        let n = p.references.len();
+        if n > MAX_REFS {
+            return Err(Error::Invalid(
+                "H.264 reference count exceeds session limit".into(),
+            ));
+        }
         let image = if p.header.flags.field_pic_flag() != 0
             && p.header.flags.complementary_field_pair() != 0
         {
@@ -181,56 +191,43 @@ impl Session {
             self.acquire()?
         };
         let dst = image.resource();
-        let size =
-            (p.bitstream.len() as u64).next_multiple_of(self.caps.bitstream_size_alignment.max(1));
-        let buffer = profile(&self.caps, |pr| {
-            Buffer::new(
-                &ctx,
-                size,
-                vk::BufferUsageFlags::VIDEO_DECODE_SRC_KHR,
-                Some(pr),
-            )
-        })?;
-        buffer.write(&p.bitstream)?;
-        let resources: Vec<_> = p
+        let (buffer, size) = self.gpu.prepare_bitstream(&p.bitstream)?;
+        let mut resources = [vk::VideoPictureResourceInfoKHR::default(); MAX_REFS];
+        let mut infos = [vk::VideoDecodeH264DpbSlotInfoKHR::default(); MAX_REFS];
+        for (idx, (i, r)) in p.references.iter().enumerate() {
+            let frame = self
+                .slots
+                .get(*i as usize)
+                .and_then(Option::as_ref)
+                .ok_or_else(|| Error::Invalid("inactive H.264 reference slot".into()))?;
+            resources[idx] = frame.lease.image.resource();
+            infos[idx] = vk::VideoDecodeH264DpbSlotInfoKHR::default().std_reference_info(r);
+        }
+        let mut references = [vk::VideoReferenceSlotInfoKHR::default(); MAX_REFS];
+        let mut bound = [vk::VideoReferenceSlotInfoKHR::default(); MAX_REFS + 1];
+        for (idx, (((i, _), res), info)) in p
             .references
             .iter()
-            .map(|(i, _)| {
-                self.slots[*i as usize]
-                    .as_ref()
-                    .unwrap()
-                    .lease
-                    .image
-                    .resource()
-            })
-            .collect();
-        let mut infos: Vec<_> = p
-            .references
-            .iter()
-            .map(|(_, r)| vk::VideoDecodeH264DpbSlotInfoKHR::default().std_reference_info(r))
-            .collect();
-        let references: Vec<_> = p
-            .references
-            .iter()
-            .zip(&resources)
-            .zip(&mut infos)
-            .map(|(((i, _), r), n)| {
-                vk::VideoReferenceSlotInfoKHR::default()
-                    .slot_index(*i as i32)
-                    .picture_resource(r)
-                    .push(n)
-            })
-            .collect();
-        let mut bound = references.clone();
-        if !resources
+            .zip(&resources[..n])
+            .zip(&mut infos[..n])
+            .enumerate()
+        {
+            let slot_ref = vk::VideoReferenceSlotInfoKHR::default()
+                .slot_index(*i as i32)
+                .picture_resource(res)
+                .push(info);
+            references[idx] = slot_ref;
+            bound[idx] = slot_ref;
+        }
+        let mut bound_len = n;
+        if !resources[..n]
             .iter()
             .any(|r| r.image_view_binding == dst.image_view_binding)
         {
-            bound.push(
-                vk::VideoReferenceSlotInfoKHR::default()
-                    .slot_index(-1)
-                    .picture_resource(&dst),
-            );
+            bound[bound_len] = vk::VideoReferenceSlotInfoKHR::default()
+                .slot_index(-1)
+                .picture_resource(&dst);
+            bound_len += 1;
         }
         let mut flags = vk::native::StdVideoDecodeH264ReferenceInfoFlags {
             _bitfield_align_1: [],
@@ -261,9 +258,11 @@ impl Session {
             .src_buffer_range(size)
             .dst_picture_resource(dst)
             .setup_reference_slot(&setup)
-            .reference_slots(&references)
+            .reference_slots(&references[..n])
             .push(&mut h264);
-        let successful = self.gpu.submit(&info, &bound, &image, buffer)?;
+        let successful = self
+            .gpu
+            .submit(&info, &bound[..bound_len], &image, buffer)?;
         let a = &self.params.sps;
         let color = a.vui.as_ref().map_or(
             ColorInfo {
