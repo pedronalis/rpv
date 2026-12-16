@@ -1065,6 +1065,7 @@ fn add_res<const W: usize>(samples: &mut [u16], stride: usize, r: &Res<W>, max: 
                 }
             }
         }
+        Res::Coef(d) => crate::simd::put_idct(d, None, samples, stride, max),
         Res::Full(m) => add_residual(samples, stride, m, max),
     }
 }
@@ -1079,10 +1080,14 @@ fn put_block<const W: usize>(
     r: Option<&Res<W>>,
     max: i32,
 ) {
+    if let Some(Res::Coef(d)) = r {
+        return crate::simd::put_idct(d, Some(pred), samples, stride, max);
+    }
     for (y, p) in pred.iter().enumerate() {
         let row: &mut [u16; W] = (&mut samples[y * stride..][..W]).try_into().unwrap();
         match r {
             None | Some(Res::Flat(0)) => *row = *p,
+            Some(Res::Coef(_)) => unreachable!("transformed above"),
             Some(&Res::Flat(v)) => {
                 for (s, &p) in row.iter_mut().zip(p) {
                     *s = clip_sample(max, p, v);

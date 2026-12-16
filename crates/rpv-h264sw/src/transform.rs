@@ -172,6 +172,7 @@ pub fn idct_4x4(d: &[[i32; 4]; 4]) -> [[i32; 4]; 4] {
 
 /// Scales and inverse-transforms a residual 4x4 block in one step. See
 /// `scale_4x4` for `dc_pre_dequant`.
+#[cfg(test)]
 pub fn reconstruct_4x4(
     c: &[i32; 16],
     qp: u32,
@@ -184,10 +185,13 @@ pub fn reconstruct_4x4(
 }
 
 /// A block residual: `Flat(v)` when every sample equals `v` (a block whose
-/// only non-zero level is the DC one), else the full matrix.
+/// only non-zero level is the DC one), `Coef(d)` for the scaled
+/// coefficients whose inverse transform is the residual (run together with
+/// the reconstruction by `simd::put_idct`), else the full matrix.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Res<const N: usize> {
     Flat(i32),
+    Coef([[i32; N]; N]),
     Full([[i32; N]; N]),
 }
 
@@ -196,12 +200,28 @@ impl<const N: usize> Res<N> {
     pub fn matrix(self) -> [[i32; N]; N] {
         match self {
             Self::Flat(v) => [[v; N]; N],
+            Self::Coef(d) => inverse(&d),
             Self::Full(m) => m,
         }
     }
 }
 
-/// `reconstruct_4x4` with the DC-only shortcut: when every AC level is
+/// The inverse transform of a 4x4 or 8x8 block: `idct_4x4` or `idct_8x8`.
+pub fn inverse<const N: usize>(d: &[[i32; N]; N]) -> [[i32; N]; N] {
+    let mut out = [[0; N]; N];
+    let flat = d.as_flattened();
+    if N == 4 {
+        let r = idct_4x4(flat.as_chunks::<4>().0.try_into().unwrap());
+        out.as_flattened_mut().copy_from_slice(r.as_flattened());
+    } else {
+        let r = idct_8x8(flat.as_chunks::<8>().0.try_into().unwrap());
+        out.as_flattened_mut().copy_from_slice(r.as_flattened());
+    }
+    out
+}
+
+/// The scaled block of `scale_4x4` (`Res::Coef`, transformed at the
+/// reconstruction), with the DC-only shortcut: when every AC level is
 /// zero, `d` holds only `d00` and both 1-D passes of clause 8.5.12.2 carry
 /// it unchanged to every position (`e0 = e1 = d00`, `e2 = e3 = 0`), so each
 /// sample is `(d00 + 32) >> 6`. The range checks are those of `scale_4x4`.
@@ -213,7 +233,7 @@ pub fn residual_4x4(
     depth: u32,
 ) -> Result<Res<4>> {
     if c[1..].iter().any(|&v| v != 0) {
-        return reconstruct_4x4(c, qp, scale, dc_pre_dequant, depth).map(Res::Full);
+        return scale_4x4(c, qp, scale, dc_pre_dequant, depth).map(Res::Coef);
     }
     let limit = coefficient_limit(depth)?;
     if !(-limit..limit).contains(&i64::from(c[0])) {
@@ -236,13 +256,14 @@ pub fn residual_4x4(
     Ok(Res::Flat((d00 + 32) >> 6))
 }
 
-/// `reconstruct_8x8` with the DC-only shortcut: a lone `d00` passes
+/// The scaled block of `scale_8x8` (`Res::Coef`), with the DC-only
+/// shortcut: a lone `d00` passes
 /// through the row and column butterflies of the 8x8 transform unchanged
 /// (`e0 = e2 = d00` and every other term zero), so each sample is
 /// `(d00 + 32) >> 6`. The range checks are those of `scale_8x8`.
 pub fn residual_8x8(c: &[i32; 64], qp: u32, scale: &LevelScale8, depth: u32) -> Result<Res<8>> {
     if c[1..].iter().any(|&v| v != 0) {
-        return reconstruct_8x8(c, qp, scale, depth).map(Res::Full);
+        return scale_8x8(c, qp, scale, depth).map(Res::Coef);
     }
     let limit = coefficient_limit(depth)?;
     let level = i64::from(c[0]);
@@ -674,6 +695,7 @@ pub fn idct_8x8(d: &[[i32; 8]; 8]) -> [[i32; 8]; 8] {
     result
 }
 /// Scales and inverse-transforms one 8x8 residual block.
+#[cfg(test)]
 pub fn reconstruct_8x8(
     c: &[i32; 64],
     qp: u32,
@@ -985,7 +1007,7 @@ mod tests {
                 // A block with one AC level takes the full transform.
                 c[1 + (rand() % 63) as usize] = 1;
                 if let Ok(r) = residual_8x8(&c, qp, &s8, depth) {
-                    assert!(matches!(r, Res::Full(_)));
+                    assert!(matches!(r, Res::Coef(_)));
                 }
             }
         }
