@@ -316,15 +316,15 @@ fn threaded_reconstruction_error_replays_to_single_thread_output() {
     }
 }
 
-/// Thread counts are limited to 1..=4, with 0 picking one automatically.
+/// Thread counts are limited to 1..=16, with 0 picking one automatically.
 #[test]
 fn thread_count_is_bounded() {
     let (info, _) = input();
     let mut dec = Decoder::new(&info).unwrap();
-    for threads in 0..=8 {
+    for threads in 0..=16 {
         dec.set_threads(threads).unwrap();
     }
-    assert!(matches!(dec.set_threads(9), Err(Error::Unsupported(_))));
+    assert!(matches!(dec.set_threads(17), Err(Error::Unsupported(_))));
 }
 
 /// BA1_Sony_D: one IDR, then only I pictures that the demuxer flags as

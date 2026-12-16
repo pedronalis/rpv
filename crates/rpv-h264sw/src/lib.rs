@@ -970,6 +970,12 @@ impl QueuedFrame {
             }
         }
     }
+    fn pts(&self) -> i64 {
+        match self {
+            Self::Ready(frame) => frame.pts,
+            Self::Pending((_, _, pts)) | Self::Held((_, _, pts)) => *pts,
+        }
+    }
 }
 
 /// An output queue entry and the batch (`send`/`finish` call) that
@@ -1069,6 +1075,9 @@ pub const LATER_ERRORS: &str = " | later: ";
 /// pictures finish, bounding the retained inputs and snapshots.
 const MAX_BATCHES: usize = 16;
 
+/// Most pictures decoded concurrently (`set_threads`).
+pub const MAX_THREADS: usize = 16;
+
 /// Software H.264 `VideoDecoder` on top of the `rpv-h264` parser.
 ///
 /// With more than one thread, pictures are reconstructed on worker
@@ -1121,6 +1130,12 @@ pub struct Decoder {
     cancel: Arc<AtomicBool>,
     /// Sample planes of finished pictures, shared with the jobs.
     planes: Arc<picture::PlanePool>,
+    /// The time an exact seek lands on (`set_seek_target`).
+    seek_target: Option<i64>,
+    /// A frame was received since the last flush.
+    shown: bool,
+    /// `finish` was the last call: no further frame will be queued.
+    ended: bool,
     #[cfg(test)]
     decoded_attempts: usize,
     #[cfg(test)]
@@ -1156,6 +1171,9 @@ impl Decoder {
             pending_errors: VecDeque::new(),
             cancel: Arc::new(AtomicBool::new(false)),
             planes: Arc::default(),
+            seek_target: None,
+            shown: false,
+            ended: false,
             #[cfg(test)]
             decoded_attempts: 0,
             #[cfg(test)]
@@ -1163,15 +1181,15 @@ impl Decoder {
         })
     }
 
-    /// Sets the number of pictures decoded concurrently: 1 to 8, or 0 for
+    /// Sets the number of pictures decoded concurrently: 1 to 16, or 0 for
     /// automatic (the available parallelism, at most 4). The output is
     /// identical for every count. Takes effect for the following calls;
     /// only an invalid count fails, and then nothing changes.
     pub fn set_threads(&mut self, threads: usize) -> Result<()> {
         let threads = match threads {
             0 => std::thread::available_parallelism().map_or(1, |n| n.get().min(4)),
-            1..=8 => threads,
-            _ => return Err(unsupported("thread count above 8")),
+            1..=MAX_THREADS => threads,
+            _ => return Err(unsupported("thread count above 16")),
         };
         if threads == 1 {
             // Pending pictures must not wait for a replay that the
@@ -1194,6 +1212,39 @@ impl Decoder {
     pub fn set_seeking(&mut self, seeking: bool) {
         self.seeking = seeking;
         self.parser.set_early_first(seeking);
+    }
+
+    /// The presentation time an exact seek lands on, or `None`. While set,
+    /// a frame before `target` that a later frame at or before `target`
+    /// replaces is never output nor converted (nobody sees it: the picture
+    /// shown at `target` is the last one at or before it). The first frame
+    /// after a flush, the seek's preview, is still output, and so is the
+    /// last frame before the target. A frame before `target` waits in the
+    /// queue until the next frame shows whether it is replaced, or until
+    /// `finish`.
+    pub fn set_seek_target(&mut self, target: Option<i64>) {
+        self.seek_target = target;
+    }
+
+    /// Whether the front frame is one a seek never shows: before the
+    /// target, not the first frame after a flush, and replaced by the next
+    /// queued frame, itself confirmed and at or before the target. `None`
+    /// when that is not known yet (the next frame is not queued or not
+    /// confirmed, and `finish` was not the last call).
+    fn front_replaced(&self) -> Option<bool> {
+        let Some(target) = self.seek_target else {
+            return Some(false);
+        };
+        let front = self.frames.front()?;
+        if !self.shown || front.frame.pts() >= target {
+            return Some(false);
+        }
+        let confirmed = |q: &Queued| self.batches.front().is_none_or(|b| q.batch < b.seq);
+        match self.frames.get(1) {
+            Some(next) if confirmed(next) => Some(next.frame.pts() <= target),
+            _ if self.ended => Some(false),
+            _ => None,
+        }
     }
 
     /// Reports `result` after the errors a replay found earlier, keeping
@@ -1219,6 +1270,7 @@ impl Decoder {
     /// one, with the later ones appended to its message after
     /// `LATER_ERRORS`. Nothing is left for a further call.
     pub fn finish(&mut self) -> Result<()> {
+        self.ended = true;
         let result = self.finish_step();
         match self.surface(result) {
             Err(mut first) => {
@@ -1601,7 +1653,10 @@ impl Decoder {
                     {
                         return Err(unsupported("decoded output queue budget exceeded"));
                     }
-                    let frame = if decoded.complete() {
+                    // A frame before a seek target is converted only if it
+                    // is received: a later frame may replace it unseen.
+                    let early = self.seek_target.is_some_and(|target| pts < target);
+                    let frame = if decoded.complete() && !early {
                         QueuedFrame::Ready(crop(decoded, sps, pts))
                     } else {
                         QueuedFrame::Pending((sps.clone(), decoded.clone(), pts))
@@ -1919,6 +1974,7 @@ impl Drop for Decoder {
 
 impl VideoDecoder for Decoder {
     fn send(&mut self, pkt: &rpv_core::Packet) -> Result<()> {
+        self.ended = false;
         let result = self.send_step(pkt);
         self.surface(result)
     }
@@ -1941,23 +1997,34 @@ impl VideoDecoder for Decoder {
                 self.replay(None);
             }
         }
-        // Frames of unconfirmed batches wait: a failure there replays them.
-        if self.frames.is_empty() || self.front_held() {
-            self.offer_all();
-            if let Some(batch) = self.batches.back_mut() {
-                batch.drained |= batch.seq == self.seq;
+        loop {
+            // Frames of unconfirmed batches wait: a failure there replays
+            // them. So does a frame a seek may never show until the next
+            // frame tells.
+            let replaced = self.front_replaced();
+            if self.frames.is_empty() || self.front_held() || replaced.is_none() {
+                self.offer_all();
+                if let Some(batch) = self.batches.back_mut() {
+                    batch.drained |= batch.seq == self.seq;
+                }
+                return Ok(None);
             }
-            return Ok(None);
-        }
-        Ok(self.frames.pop_front().map(|queued| {
+            let Some(queued) = self.frames.pop_front() else {
+                return Ok(None);
+            };
             let bytes = queued.frame.bytes();
             self.queued_bytes -= bytes;
             if self.offered > 0 {
                 self.offered -= 1;
                 self.offered_bytes -= bytes;
             }
-            queued.frame.materialize()
-        }))
+            if replaced == Some(true) {
+                // Dropped unconverted, as if received and discarded.
+                continue;
+            }
+            self.shown = true;
+            return Ok(Some(queued.frame.materialize()));
+        }
     }
 
     /// Discards everything before the flush: queued frames, frames held
@@ -1980,6 +2047,8 @@ impl VideoDecoder for Decoder {
         self.after_seek = true;
         self.seek_resume = None;
         self.suppressed.clear();
+        self.shown = false;
+        self.ended = false;
     }
 }
 
@@ -2551,6 +2620,53 @@ mod tests {
         let (reordered, plain) = run(8, false);
         assert!(reordered > 2, "the fixture reorders: {reordered}");
         assert_eq!(plain, frames);
+    }
+
+    /// With a seek target, a frame before it that a later frame at or before
+    /// it replaces never reaches the output; the preview, the frame shown at
+    /// the target and everything after keep the samples of a plain decode.
+    #[test]
+    fn a_seek_target_never_outputs_a_replaced_frame() {
+        let (info, packets) = fixture("yuv444p10le-cabac-odd.h264");
+        let run = |threads: usize, target: Option<i64>| {
+            let mut dec = Decoder::new(&info).unwrap();
+            dec.set_threads(threads).unwrap();
+            dec.set_seeking(target.is_some());
+            dec.set_seek_target(target);
+            let mut frames = Vec::new();
+            let mut take = |dec: &mut Decoder| {
+                while let Some(frame) = dec.receive().unwrap() {
+                    let planes: Vec<Vec<u8>> =
+                        frame.planes.iter().map(|p| p.data.clone()).collect();
+                    frames.push((frame.pts, planes));
+                }
+            };
+            for packet in &packets {
+                dec.send(packet).unwrap();
+                take(&mut dec);
+            }
+            dec.finish().unwrap();
+            take(&mut dec);
+            frames
+        };
+        let plain = run(1, None);
+        let pts: Vec<i64> = plain.iter().map(|f| f.0).collect();
+        // Between two frames, so the one before it is the one shown.
+        let target = (pts[pts.len() / 2] + pts[pts.len() / 2 + 1]) / 2;
+        let expected: Vec<_> = plain
+            .iter()
+            .enumerate()
+            .filter(|(i, f)| *i == 0 || f.0 >= target || pts.get(i + 1).is_none_or(|&n| n > target))
+            .map(|(_, f)| f.clone())
+            .collect();
+        assert!(expected.len() + 4 < plain.len(), "nothing replaced");
+        for threads in [1, 4, 8, 16] {
+            let got = run(threads, Some(target));
+            let got_pts: Vec<i64> = got.iter().map(|f| f.0).collect();
+            let want_pts: Vec<i64> = expected.iter().map(|f| f.0).collect();
+            assert_eq!(got_pts, want_pts, "{threads} threads");
+            assert!(got == expected, "{threads} threads: samples differ");
+        }
     }
 
     /// A failure found after a seek ended replays from a snapshot taken while
