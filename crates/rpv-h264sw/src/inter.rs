@@ -770,6 +770,8 @@ impl Partition {
             ..
         } = out;
         let weightings = weightings(ctx, self.pred, idx);
+        // Luma is read right away; chroma loads while luma is filtered.
+        self.prefetch_chroma(ctx, mb_x, mb_y);
         for comp in 0..3 {
             let (pw, ph) = if comp == 0 { (w, h) } else { (cw, ch) };
             let weighting = weightings[comp];
@@ -829,6 +831,40 @@ impl Partition {
             }
         }
         Ok(())
+    }
+
+    /// Starts loading the chroma reference samples the partition reads, so they arrive while its
+    /// luma is filtered. Only published rows are touched; nothing waits.
+    fn prefetch_chroma(&self, ctx: &InterCtx, mb_x: i32, mb_y: i32) {
+        let full = [mb_x + self.x, mb_y + self.y];
+        let (w, h) = (self.w as usize, self.h as usize);
+        for list in 0..2 {
+            if !self.pred[list] {
+                continue;
+            }
+            let Ok(entry) = Self::entry(ctx, list, self.refidx[list]) else {
+                continue;
+            };
+            let Some(pic) = ctx.refs.get(entry) else {
+                continue;
+            };
+            let mv = self.mv[list];
+            if ctx.sps.chroma == 3 {
+                // The six-tap window: two samples before, three after.
+                let (lx, ly) = (full[0] + (mv[0] >> 2) - 2, full[1] + (mv[1] >> 2) - 2);
+                let dims = (pic.width, pic.height);
+                for p in 1..3 {
+                    pic.prefetch(p, dims, lx, ly, w + 5, h + 5);
+                }
+            } else {
+                let (cx, cy, _) = pic.chroma_source(full[0], full[1], mv);
+                let ch = if ctx.sps.chroma == 1 { h >> 1 } else { h };
+                let dims = (pic.chroma_width, pic.chroma_height);
+                for p in 1..3 {
+                    pic.prefetch(p, dims, cx, cy, (w >> 1) + 1, ch + 1);
+                }
+            }
+        }
     }
 
     fn entry(ctx: &InterCtx, list: usize, refidx: u8) -> Result<usize> {
