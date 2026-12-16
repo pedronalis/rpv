@@ -132,6 +132,7 @@ pub struct Context {
     pub(crate) device: Option<ash::Device>,
     pub(crate) family: u32,
     pub(crate) fma32_enabled: bool,
+    pub(crate) pipeline_creation_cache_control: bool,
     debug: ash::ext::debug_utils::Instance,
     messenger: vk::DebugUtilsMessengerEXT,
     errors: Arc<AtomicUsize>,
@@ -176,6 +177,7 @@ impl Context {
             device: None,
             family: 0,
             fma32_enabled: false,
+            pipeline_creation_cache_control: false,
             debug,
             messenger: vk::DebugUtilsMessengerEXT::null(),
             errors: Arc::new(AtomicUsize::new(0)),
@@ -257,12 +259,15 @@ impl Context {
         ctx.fma32_enabled = advertised
             && fma.shader_fma_float32 != 0
             && controls.shader_rounding_mode_rte_float32 != 0;
+        ctx.pipeline_creation_cache_control = supported13.pipeline_creation_cache_control != 0;
         let extensions = if ctx.fma32_enabled {
             vec![ash::khr::shader_fma::NAME.as_ptr()]
         } else {
             vec![]
         };
-        let mut enabled13 = vk::PhysicalDeviceVulkan13Features::default().synchronization2(true);
+        let mut enabled13 = vk::PhysicalDeviceVulkan13Features::default()
+            .synchronization2(true)
+            .pipeline_creation_cache_control(ctx.pipeline_creation_cache_control);
         let mut enabled_fma =
             vk::PhysicalDeviceShaderFmaFeaturesKHR::default().shader_fma_float32(true);
         let queues = [queue];

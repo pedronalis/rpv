@@ -3,7 +3,7 @@ use crate::{
     Error, Result,
     graph::{Packing, Plan},
 };
-use ash::vk;
+use ash::vk::{self, TaggedStructure as _};
 use std::sync::Arc;
 // Append after the 256-word PQ table; the existing parameter ABI stays intact.
 const COMPRESSION_WORD: usize = 832;
@@ -149,6 +149,11 @@ pub unsafe trait DeviceOwner: Send + Sync {
     }
     /// Records that the shared `VkPipelineCache` is now populated.
     fn mark_pipeline_cache_seeded(&self) {}
+    /// Whether Vulkan 1.3 `pipelineCreationCacheControl` (`FAIL_ON_PIPELINE_COMPILE_REQUIRED`)
+    /// is enabled on this logical device.
+    fn pipeline_creation_cache_control(&self) -> bool {
+        false
+    }
     /// Optional `(queue, queue_family)` for one-shot staging-to-`DEVICE_LOCAL` uploads during
     /// initialization (weights/constants). Submissions take `submit_lock()` when present.
     fn transfer_queue(&self) -> Option<(vk::Queue, u32)> {
@@ -181,6 +186,9 @@ unsafe impl DeviceOwner for crate::Context {
         unsafe { self.instance.get_physical_device_features(self.physical) }
             .shader_storage_image_extended_formats
             != 0
+    }
+    fn pipeline_creation_cache_control(&self) -> bool {
+        self.pipeline_creation_cache_control
     }
     fn check(&self) -> Result<()> {
         self.check()
@@ -662,170 +670,23 @@ impl PreparedShaders {
                 .enumerate()
                 .filter_map(|(index, bytes)| Some((index, bytes?)))
                 .collect();
-            let fp16_linear = linear_fp16_for(&self.settings);
             let settings = &self.settings;
             let layout = self.layout;
-            let cache_lock = self.owner.pipeline_cache();
-            let has_cache = cache_lock.is_some_and(|c| {
-                *c.write().unwrap_or_else(|e| e.into_inner()) != vk::PipelineCache::null()
-            });
-            let build_one =
-                |index: usize, bytes: &[u8], cache: vk::PipelineCache| -> Result<vk::Pipeline> {
-                    let mut words = crate::decompress_spv(bytes)?;
-                    if fp16_linear && pipeline_targets_linear(settings, index) {
-                        crate::patch_storage_format_rgba16f(&mut words);
-                    }
-                    if (CONVERT_ENCODE..=TONE_ENCODE).contains(&index)
-                        && settings.target.bit_depth > 8
-                    {
-                        crate::patch_storage_format_rgba16(&mut words);
-                    }
-                    let shader = d.create_shader_module(
-                        &vk::ShaderModuleCreateInfo::default().code(&words),
-                        None,
-                    )?;
-                    let result = d.create_compute_pipelines(
-                        cache,
-                        &[vk::ComputePipelineCreateInfo::default()
-                            .layout(layout)
-                            .stage(
-                                vk::PipelineShaderStageCreateInfo::default()
-                                    .stage(vk::ShaderStageFlags::COMPUTE)
-                                    .module(shader)
-                                    .name(c"main"),
-                            )],
-                        None,
-                    );
-                    d.destroy_shader_module(shader, None);
-                    match result {
-                        Ok(p) => Ok(p[0]),
-                        Err((partial, e)) => {
-                            for p in partial {
-                                d.destroy_pipeline(p, None);
-                            }
-                            Err(e.into())
-                        }
-                    }
-                };
-            let built = if cfg!(windows) {
-                // Compile compute pipelines serially on the caller's 8 MiB stack on Windows
-                // so the driver never compiles or merges VkPipelineCache across threads.
-                let mut pipelines = Vec::with_capacity(jobs.len());
-                for &(index, bytes) in &jobs {
-                    let cache_guard =
-                        cache_lock.map(|c| c.write().unwrap_or_else(|e| e.into_inner()));
-                    let cache = cache_guard
-                        .as_deref()
-                        .copied()
-                        .unwrap_or(vk::PipelineCache::null());
-                    let res = build_one(index, bytes, cache);
-                    drop(cache_guard);
-                    match res {
-                        Ok(p) => pipelines.push(p),
-                        Err(e) => {
-                            for p in pipelines {
-                                d.destroy_pipeline(p, None);
-                            }
-                            return Err(e);
-                        }
-                    }
-                }
-                if has_cache {
-                    self.owner.mark_pipeline_cache_seeded();
-                }
-                pipelines
-            } else if has_cache && jobs.len() > 1 && !self.owner.pipeline_cache_seeded() {
-                // On a cold cache, give each parallel compiler thread its own temporary cache
-                // so the driver never mutates one shared VkPipelineCache concurrently, then merge.
-                let pairs = build_concurrently(
-                    &jobs,
-                    |(index, bytes)| {
-                        let temp = d
-                            .create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None)
-                            .unwrap_or(vk::PipelineCache::null());
-                        match build_one(index, bytes, temp) {
-                            Ok(pipeline) => Ok((pipeline, temp)),
-                            Err(e) => {
-                                if temp != vk::PipelineCache::null() {
-                                    d.destroy_pipeline_cache(temp, None);
-                                }
-                                Err(e)
-                            }
-                        }
-                    },
-                    |(pipeline, temp)| {
-                        d.destroy_pipeline(pipeline, None);
-                        if temp != vk::PipelineCache::null() {
-                            d.destroy_pipeline_cache(temp, None);
-                        }
-                    },
-                )?;
-                let mut pipelines = Vec::with_capacity(pairs.len());
-                let mut temps = Vec::with_capacity(pairs.len());
-                for (pipeline, temp) in pairs {
-                    pipelines.push(pipeline);
-                    if temp != vk::PipelineCache::null() {
-                        temps.push(temp);
-                    }
-                }
-                if !temps.is_empty() {
-                    if let Some(lock) = cache_lock {
-                        let guard = lock.write().unwrap_or_else(|e| e.into_inner());
-                        if *guard != vk::PipelineCache::null() {
-                            let _ = d.merge_pipeline_caches(*guard, &temps);
-                        }
-                    }
-                    for temp in temps {
-                        d.destroy_pipeline_cache(temp, None);
-                    }
-                }
-                self.owner.mark_pipeline_cache_seeded();
-                pipelines
-            } else {
-                build_concurrently(
-                    &jobs,
-                    |(index, bytes)| {
-                        let mut words = crate::decompress_spv(bytes)?;
-                        if fp16_linear && pipeline_targets_linear(settings, index) {
-                            crate::patch_storage_format_rgba16f(&mut words);
-                        }
-                        let shader = d.create_shader_module(
-                            &vk::ShaderModuleCreateInfo::default().code(&words),
-                            None,
-                        )?;
-                        let cache_guard =
-                            cache_lock.map(|c| c.write().unwrap_or_else(|e| e.into_inner()));
-                        let cache = cache_guard
-                            .as_deref()
-                            .copied()
-                            .unwrap_or(vk::PipelineCache::null());
-                        let result = d.create_compute_pipelines(
-                            cache,
-                            &[vk::ComputePipelineCreateInfo::default()
-                                .layout(layout)
-                                .stage(
-                                    vk::PipelineShaderStageCreateInfo::default()
-                                        .stage(vk::ShaderStageFlags::COMPUTE)
-                                        .module(shader)
-                                        .name(c"main"),
-                                )],
-                            None,
-                        );
-                        drop(cache_guard);
-                        d.destroy_shader_module(shader, None);
-                        match result {
-                            Ok(p) => Ok(p[0]),
-                            Err((partial, e)) => {
-                                for p in partial {
-                                    d.destroy_pipeline(p, None);
-                                }
-                                Err(e.into())
-                            }
-                        }
-                    },
-                    |pipeline| d.destroy_pipeline(pipeline, None),
-                )?
-            };
+            let mut patched_words = Vec::with_capacity(jobs.len());
+            for &(index, bytes) in &jobs {
+                patched_words.push(prepare_production_spv(settings, index, bytes)?);
+            }
+            let specs: Vec<ComputePipelineSpec<'_>> = patched_words
+                .iter()
+                .map(|words| ComputePipelineSpec {
+                    layout,
+                    words,
+                    entry: c"main",
+                    flags: vk::PipelineCreateFlags::empty(),
+                    required_subgroup_size: None,
+                })
+                .collect();
+            let built = compile_compute_pipelines_cached(&*self.owner, &specs, false)?;
             for (&(index, _), pipeline) in jobs.iter().zip(built) {
                 self.pipelines[index] = pipeline;
             }
@@ -3951,10 +3812,442 @@ unsafe fn image_barrier(
         );
     }
 }
+/// Input descriptor for compiling one compute pipeline through [`compile_compute_pipelines_cached`].
+pub struct ComputePipelineSpec<'a> {
+    pub layout: vk::PipelineLayout,
+    pub words: &'a [u32],
+    pub entry: &'a std::ffi::CStr,
+    pub flags: vk::PipelineCreateFlags,
+    pub required_subgroup_size: Option<u32>,
+}
+
+fn prepare_production_spv(
+    settings: &crate::graph::Settings,
+    index: usize,
+    bytes: &[u8],
+) -> Result<Vec<u32>> {
+    let mut words = crate::decompress_spv(bytes)?;
+    if linear_fp16_for(settings) && pipeline_targets_linear(settings, index) {
+        crate::patch_storage_format_rgba16f(&mut words);
+    }
+    if (CONVERT_ENCODE..=TONE_ENCODE).contains(&index) && settings.target.bit_depth > 8 {
+        crate::patch_storage_format_rgba16(&mut words);
+    }
+    Ok(words)
+}
+
+pub(crate) type PipelineProbePartition =
+    std::result::Result<(Vec<vk::Pipeline>, Vec<usize>), (Vec<vk::Pipeline>, vk::Result)>;
+
+pub(crate) fn partition_probe_results(
+    result: std::result::Result<Vec<vk::Pipeline>, (Vec<vk::Pipeline>, vk::Result)>,
+    len: usize,
+) -> PipelineProbePartition {
+    match result {
+        Ok(pipes) => Ok((pipes, Vec::new())),
+        Err((pipes, vk::Result::PIPELINE_COMPILE_REQUIRED)) => {
+            let mut out = vec![vk::Pipeline::null(); len];
+            let mut misses = Vec::new();
+            for (i, p) in pipes.into_iter().take(len).enumerate() {
+                if p == vk::Pipeline::null() {
+                    misses.push(i);
+                } else {
+                    out[i] = p;
+                }
+            }
+            for (i, &pipe) in out.iter().enumerate() {
+                if pipe == vk::Pipeline::null() && !misses.contains(&i) {
+                    misses.push(i);
+                }
+            }
+            Ok((out, misses))
+        }
+        Err(other) => Err(other),
+    }
+}
+
+/// Compiles a batch of compute pipelines using Vulkan 1.3 two-phase cache lookup when enabled
+/// (`FAIL_ON_PIPELINE_COMPILE_REQUIRED` batch hit probe followed by parallel miss compilation into
+/// per-worker temporary caches + single merge), keeping Windows serial and falling back cleanly
+/// on devices without `pipelineCreationCacheControl`.
+/// # Safety
+/// Every `layout` and `DeviceOwner` resource must stay valid until this call returns.
+pub unsafe fn compile_compute_pipelines_cached(
+    owner: &dyn DeviceOwner,
+    specs: &[ComputePipelineSpec<'_>],
+    lower_worker_priority: bool,
+) -> Result<Vec<vk::Pipeline>> {
+    if specs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let d = owner.device();
+    let destroy_modules = |mods: &mut [vk::ShaderModule]| unsafe {
+        for m in mods {
+            let handle = std::mem::replace(m, vk::ShaderModule::null());
+            if handle != vk::ShaderModule::null() {
+                d.destroy_shader_module(handle, None);
+            }
+        }
+    };
+    let destroy_pipes = |pipes: &[vk::Pipeline]| unsafe {
+        for &p in pipes {
+            if p != vk::Pipeline::null() {
+                d.destroy_pipeline(p, None);
+            }
+        }
+    };
+    let mut modules = Vec::with_capacity(specs.len());
+    for spec in specs {
+        let info = vk::ShaderModuleCreateInfo::default().code(spec.words);
+        match unsafe { d.create_shader_module(&info, None) } {
+            Ok(m) => modules.push(m),
+            Err(e) => {
+                destroy_modules(&mut modules);
+                return Err(e.into());
+            }
+        }
+    }
+    let cache_lock = owner.pipeline_cache();
+    let has_cache = cache_lock.is_some_and(|c| {
+        *c.write().unwrap_or_else(|e| e.into_inner()) != vk::PipelineCache::null()
+    });
+
+    // Parallel compilation of `indices` into per-worker temporary caches, merged into `shared`.
+    let compile_parallel_temps =
+        |indices: &[usize], out: &mut [vk::Pipeline], mods: &[vk::ShaderModule]| -> Result<()> {
+            let workers = indices.len().min(4);
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let slots: Vec<std::sync::Mutex<Option<Result<vk::Pipeline>>>> = (0..indices.len())
+                .map(|_| std::sync::Mutex::new(None))
+                .collect();
+            let temps = std::sync::Mutex::new(Vec::new());
+            let panicked = std::sync::atomic::AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                let run_worker = || {
+                    if lower_worker_priority {
+                        lower_priority();
+                    }
+                    let temp = unsafe {
+                        d.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None)
+                    }
+                    .unwrap_or(vk::PipelineCache::null());
+                    if temp != vk::PipelineCache::null() {
+                        temps.lock().unwrap_or_else(|e| e.into_inner()).push(temp);
+                    }
+                    loop {
+                        let pos = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if pos >= indices.len() {
+                            break;
+                        }
+                        let idx = indices[pos];
+                        let spec = &specs[idx];
+                        let mut sg_info = spec.required_subgroup_size.map(|sz| {
+                            vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
+                                .required_subgroup_size(sz)
+                        });
+                        let mut stage = vk::PipelineShaderStageCreateInfo::default()
+                            .stage(vk::ShaderStageFlags::COMPUTE)
+                            .module(mods[idx])
+                            .name(spec.entry);
+                        if let Some(sg) = sg_info.as_mut() {
+                            stage = stage.push(sg);
+                        }
+                        let info = vk::ComputePipelineCreateInfo::default()
+                            .flags(spec.flags)
+                            .layout(spec.layout)
+                            .stage(stage);
+                        let built = unsafe { d.create_compute_pipelines(temp, &[info], None) };
+                        let mapped = match built {
+                            Ok(p) => Ok(p[0]),
+                            Err((partial, e)) => {
+                                destroy_pipes(&partial);
+                                Err(e.into())
+                            }
+                        };
+                        *slots[pos].lock().unwrap_or_else(|e| e.into_inner()) = Some(mapped);
+                    }
+                };
+                let handles: Vec<_> = (0..workers)
+                    .map(|_| {
+                        std::thread::Builder::new()
+                            .stack_size(8 << 20)
+                            .spawn_scoped(scope, run_worker)
+                    })
+                    .collect();
+                for handle in handles {
+                    match handle {
+                        Ok(h) => {
+                            if h.join().is_err() {
+                                panicked.store(true, std::sync::atomic::Ordering::Relaxed);
+                            }
+                        }
+                        Err(_) => {
+                            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(run_worker))
+                                .is_err()
+                            {
+                                panicked.store(true, std::sync::atomic::Ordering::Relaxed);
+                            }
+                        }
+                    }
+                }
+            });
+            let temps = temps.into_inner().unwrap_or_else(|e| e.into_inner());
+            let mut first_err: Option<Error> = None;
+            for (pos, slot) in slots.into_iter().enumerate() {
+                match slot.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                    Some(Ok(pipe)) => {
+                        if first_err.is_none() {
+                            out[indices[pos]] = pipe;
+                        } else if pipe != vk::Pipeline::null() {
+                            unsafe { d.destroy_pipeline(pipe, None) };
+                        }
+                    }
+                    Some(Err(e)) => {
+                        first_err.get_or_insert(e);
+                    }
+                    None => {
+                        first_err.get_or_insert(Error::Invalid("pipeline worker incomplete"));
+                    }
+                }
+            }
+            if panicked.load(std::sync::atomic::Ordering::Relaxed) {
+                first_err.get_or_insert(Error::Invalid("pipeline build panicked"));
+            }
+            if let Some(err) = first_err {
+                for &t in &temps {
+                    unsafe { d.destroy_pipeline_cache(t, None) };
+                }
+                return Err(err);
+            }
+            if !temps.is_empty() {
+                if let Some(lock) = cache_lock {
+                    let guard = lock.write().unwrap_or_else(|e| e.into_inner());
+                    if *guard != vk::PipelineCache::null() {
+                        let _ = unsafe { d.merge_pipeline_caches(*guard, &temps) };
+                    }
+                }
+                for t in temps {
+                    unsafe { d.destroy_pipeline_cache(t, None) };
+                }
+            }
+            Ok(())
+        };
+
+    if !cfg!(windows) && has_cache && owner.pipeline_creation_cache_control() && specs.len() > 1 {
+        let mut sg_infos: Vec<_> = specs
+            .iter()
+            .map(|s| {
+                vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
+                    .required_subgroup_size(s.required_subgroup_size.unwrap_or(0))
+            })
+            .collect();
+        let probe_infos: Vec<_> = specs
+            .iter()
+            .zip(&modules)
+            .zip(&mut sg_infos)
+            .map(|((spec, &module), sg)| {
+                let mut stage = vk::PipelineShaderStageCreateInfo::default()
+                    .stage(vk::ShaderStageFlags::COMPUTE)
+                    .module(module)
+                    .name(spec.entry);
+                if spec.required_subgroup_size.is_some() {
+                    stage = stage.push(sg);
+                }
+                vk::ComputePipelineCreateInfo::default()
+                    .flags(spec.flags | vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED)
+                    .layout(spec.layout)
+                    .stage(stage)
+            })
+            .collect();
+        let probe_res = {
+            let guard = cache_lock
+                .expect("has_cache requires pipeline_cache")
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if *guard == vk::PipelineCache::null() {
+                Err((
+                    vec![vk::Pipeline::null(); specs.len()],
+                    vk::Result::PIPELINE_COMPILE_REQUIRED,
+                ))
+            } else {
+                unsafe { d.create_compute_pipelines(*guard, &probe_infos, None) }
+            }
+        };
+        let (mut out, misses) = match partition_probe_results(probe_res, specs.len()) {
+            Ok(pair) => pair,
+            Err((partial, err)) => {
+                destroy_pipes(&partial);
+                destroy_modules(&mut modules);
+                return Err(err.into());
+            }
+        };
+        // Destroy hit shader modules immediately.
+        for (i, &pipe) in out.iter().enumerate() {
+            if pipe != vk::Pipeline::null() {
+                let m = std::mem::replace(&mut modules[i], vk::ShaderModule::null());
+                if m != vk::ShaderModule::null() {
+                    unsafe { d.destroy_shader_module(m, None) };
+                }
+            }
+        }
+        if misses.is_empty() {
+            owner.mark_pipeline_cache_seeded();
+            return Ok(out);
+        }
+        if misses.len() == 1 {
+            let idx = misses[0];
+            let spec = &specs[idx];
+            let mut sg_info = spec.required_subgroup_size.map(|sz| {
+                vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
+                    .required_subgroup_size(sz)
+            });
+            let mut stage = vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::COMPUTE)
+                .module(modules[idx])
+                .name(spec.entry);
+            if let Some(sg) = sg_info.as_mut() {
+                stage = stage.push(sg);
+            }
+            let info = vk::ComputePipelineCreateInfo::default()
+                .flags(spec.flags)
+                .layout(spec.layout)
+                .stage(stage);
+            let built = {
+                let guard = cache_lock
+                    .expect("has_cache requires pipeline_cache")
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                unsafe { d.create_compute_pipelines(*guard, &[info], None) }
+            };
+            destroy_modules(&mut modules);
+            match built {
+                Ok(p) => {
+                    out[idx] = p[0];
+                    owner.mark_pipeline_cache_seeded();
+                    return Ok(out);
+                }
+                Err((partial, err)) => {
+                    destroy_pipes(&partial);
+                    destroy_pipes(&out);
+                    return Err(err.into());
+                }
+            }
+        }
+        let par_res = compile_parallel_temps(&misses, &mut out, &modules);
+        destroy_modules(&mut modules);
+        if let Err(e) = par_res {
+            destroy_pipes(&out);
+            return Err(e);
+        }
+        owner.mark_pipeline_cache_seeded();
+        return Ok(out);
+    }
+
+    if !cfg!(windows) && specs.len() > 1 && (!has_cache || !owner.pipeline_cache_seeded()) {
+        let mut out = vec![vk::Pipeline::null(); specs.len()];
+        let indices: Vec<usize> = (0..specs.len()).collect();
+        let par_res = compile_parallel_temps(&indices, &mut out, &modules);
+        destroy_modules(&mut modules);
+        if let Err(e) = par_res {
+            destroy_pipes(&out);
+            return Err(e);
+        }
+        if has_cache {
+            owner.mark_pipeline_cache_seeded();
+        }
+        return Ok(out);
+    }
+
+    if !cfg!(windows) && has_cache && specs.len() > 1 {
+        let mut sg_infos: Vec<_> = specs
+            .iter()
+            .map(|s| {
+                vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
+                    .required_subgroup_size(s.required_subgroup_size.unwrap_or(0))
+            })
+            .collect();
+        let infos: Vec<_> = specs
+            .iter()
+            .zip(&modules)
+            .zip(&mut sg_infos)
+            .map(|((spec, &module), sg)| {
+                let mut stage = vk::PipelineShaderStageCreateInfo::default()
+                    .stage(vk::ShaderStageFlags::COMPUTE)
+                    .module(module)
+                    .name(spec.entry);
+                if spec.required_subgroup_size.is_some() {
+                    stage = stage.push(sg);
+                }
+                vk::ComputePipelineCreateInfo::default()
+                    .flags(spec.flags)
+                    .layout(spec.layout)
+                    .stage(stage)
+            })
+            .collect();
+        let built = {
+            let guard = cache_lock
+                .expect("has_cache requires pipeline_cache")
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            unsafe { d.create_compute_pipelines(*guard, &infos, None) }
+        };
+        destroy_modules(&mut modules);
+        return match built {
+            Ok(p) => Ok(p),
+            Err((partial, err)) => {
+                destroy_pipes(&partial);
+                Err(err.into())
+            }
+        };
+    }
+
+    // Serial fallback (Windows, single pipeline, or fallback paths).
+    let mut out = Vec::with_capacity(specs.len());
+    for (spec, &module) in specs.iter().zip(&modules) {
+        let mut sg_info = spec.required_subgroup_size.map(|sz| {
+            vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
+                .required_subgroup_size(sz)
+        });
+        let mut stage = vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::COMPUTE)
+            .module(module)
+            .name(spec.entry);
+        if let Some(sg) = sg_info.as_mut() {
+            stage = stage.push(sg);
+        }
+        let info = vk::ComputePipelineCreateInfo::default()
+            .flags(spec.flags)
+            .layout(spec.layout)
+            .stage(stage);
+        let cache_guard = cache_lock.map(|c| c.write().unwrap_or_else(|e| e.into_inner()));
+        let cache = cache_guard
+            .as_deref()
+            .copied()
+            .unwrap_or(vk::PipelineCache::null());
+        let res = unsafe { d.create_compute_pipelines(cache, &[info], None) };
+        drop(cache_guard);
+        match res {
+            Ok(p) => out.push(p[0]),
+            Err((partial, e)) => {
+                destroy_pipes(&partial);
+                destroy_pipes(&out);
+                destroy_modules(&mut modules);
+                return Err(e.into());
+            }
+        }
+    }
+    destroy_modules(&mut modules);
+    if has_cache {
+        owner.mark_pipeline_cache_seeded();
+    }
+    Ok(out)
+}
+
 /// Runs `build` for every job on a scoped thread of its own and returns the values in job
 /// order; a job whose thread could not start is built on the calling thread instead. On any
 /// failure (an error or a panic) every value built is passed to `destroy` and the first
 /// failure in job order is returned.
+#[cfg(test)]
 fn build_concurrently<J: Copy + Send, T: Send>(
     jobs: &[J],
     build: impl Fn(J) -> Result<T> + Sync,
@@ -3963,6 +4256,7 @@ fn build_concurrently<J: Copy + Send, T: Send>(
     // The driver's shader compiler runs on these threads: give them a main-thread stack.
     build_on_threads(jobs, 8 << 20, build, destroy)
 }
+#[cfg(test)]
 fn build_on_threads<J: Copy + Send, T: Send>(
     jobs: &[J],
     stack: usize,
@@ -5711,6 +6005,50 @@ mod tests {
         assert_eq!(p.neural.as_ref().unwrap().output_slot(), 1);
         assert_eq!(p.sliced.as_ref().unwrap().hold_slot, 0);
         assert!(!p.sliced.as_ref().unwrap().bypass);
+    }
+
+    #[test]
+    fn probe_partition_handles_hits_partial_misses_full_misses_and_errors() {
+        use ash::vk::Handle as _;
+        let p1 = vk::Pipeline::from_raw(101);
+        let p3 = vk::Pipeline::from_raw(303);
+
+        let (hits, misses) = partition_probe_results(Ok(vec![p1, p3]), 2).unwrap();
+        assert_eq!(hits, vec![p1, p3]);
+        assert!(misses.is_empty());
+
+        let (hits, misses) = partition_probe_results(
+            Err((
+                vec![p1, vk::Pipeline::null(), p3],
+                vk::Result::PIPELINE_COMPILE_REQUIRED,
+            )),
+            3,
+        )
+        .unwrap();
+        assert_eq!(hits, vec![p1, vk::Pipeline::null(), p3]);
+        assert_eq!(misses, vec![1]);
+
+        let (hits, misses) = partition_probe_results(
+            Err((
+                vec![vk::Pipeline::null(), vk::Pipeline::null()],
+                vk::Result::PIPELINE_COMPILE_REQUIRED,
+            )),
+            2,
+        )
+        .unwrap();
+        assert_eq!(hits, vec![vk::Pipeline::null(), vk::Pipeline::null()]);
+        assert_eq!(misses, vec![0, 1]);
+
+        let err = partition_probe_results(
+            Err((
+                vec![p1, vk::Pipeline::null()],
+                vk::Result::ERROR_OUT_OF_HOST_MEMORY,
+            )),
+            2,
+        )
+        .unwrap_err();
+        assert_eq!(err.0, vec![p1, vk::Pipeline::null()]);
+        assert_eq!(err.1, vk::Result::ERROR_OUT_OF_HOST_MEMORY);
     }
 
     #[test]

@@ -389,6 +389,7 @@ pub struct DeviceContext {
     coop_k_tile: u32,
     coop_subgroup: bool,
     storage16_enabled: bool,
+    pub pipeline_creation_cache_control: bool,
     pub(crate) limits: vk::PhysicalDeviceLimits,
 }
 
@@ -398,6 +399,7 @@ struct NnCaps {
     coop_k_tile: u32,
     coop_subgroup: bool,
     storage16_enabled: bool,
+    pipeline_creation_cache_control: bool,
 }
 
 fn probe_nn_caps(entry: &ash::Entry, instance: &ash::Instance, pdev: vk::PhysicalDevice) -> NnCaps {
@@ -427,6 +429,8 @@ fn probe_nn_caps(entry: &ash::Entry, instance: &ash::Instance, pdev: vk::Physica
         coop_k_tile: coop.k_tile,
         coop_subgroup: coop.need_subgroup_size_control,
         storage16_enabled: base.shader_storage_image_extended_formats != 0,
+        pipeline_creation_cache_control: props.api_version >= vk::API_VERSION_1_3
+            && f13.pipeline_creation_cache_control != 0,
     }
 }
 
@@ -515,6 +519,7 @@ impl DeviceContext {
             coop_k_tile: nn_caps.coop_k_tile,
             coop_subgroup: nn_caps.coop_subgroup,
             storage16_enabled: nn_caps.storage16_enabled,
+            pipeline_creation_cache_control: nn_caps.pipeline_creation_cache_control,
             limits,
         })
     }
@@ -736,6 +741,7 @@ impl DeviceContext {
                 .vulkan_memory_model_device_scope(use_coop);
             let mut f13 = vk::PhysicalDeviceVulkan13Features::default()
                 .synchronization2(true)
+                .pipeline_creation_cache_control(nn_caps.pipeline_creation_cache_control)
                 .shader_integer_dot_product(nn_caps.int8_enabled)
                 .subgroup_size_control(nn_caps.coop_subgroup);
             let mut f_coop =
@@ -794,6 +800,7 @@ impl DeviceContext {
                 coop_k_tile: nn_caps.coop_k_tile,
                 coop_subgroup: nn_caps.coop_subgroup,
                 storage16_enabled: nn_caps.storage16_enabled,
+                pipeline_creation_cache_control: nn_caps.pipeline_creation_cache_control,
                 limits,
             });
         }
@@ -872,6 +879,7 @@ impl DeviceContext {
                 .vulkan_memory_model_device_scope(use_coop);
             let mut f13 = vk::PhysicalDeviceVulkan13Features::default()
                 .synchronization2(true)
+                .pipeline_creation_cache_control(nn_caps.pipeline_creation_cache_control)
                 .shader_integer_dot_product(nn_caps.int8_enabled)
                 .subgroup_size_control(nn_caps.coop_subgroup);
             let mut f_coop =
@@ -944,6 +952,7 @@ impl DeviceContext {
                 coop_k_tile: nn_caps.coop_k_tile,
                 coop_subgroup: nn_caps.coop_subgroup,
                 storage16_enabled: nn_caps.storage16_enabled,
+                pipeline_creation_cache_control: nn_caps.pipeline_creation_cache_control,
                 limits,
             };
             return Ok(ctx);
@@ -991,6 +1000,9 @@ unsafe impl rpv_image_vk::production::DeviceOwner for DeviceContext {
     fn storage16_enabled(&self) -> bool {
         self.storage16_enabled
     }
+    fn pipeline_creation_cache_control(&self) -> bool {
+        self.pipeline_creation_cache_control
+    }
     fn int8_dot_enabled(&self) -> bool {
         self.int8_enabled
     }
@@ -1011,6 +1023,14 @@ unsafe impl rpv_image_vk::production::DeviceOwner for DeviceContext {
     }
     fn pipeline_cache(&self) -> Option<&std::sync::RwLock<vk::PipelineCache>> {
         self.pipeline_cache.as_deref()
+    }
+    fn pipeline_cache_seeded(&self) -> bool {
+        self.pipeline_cache_seeded
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+    fn mark_pipeline_cache_seeded(&self) {
+        self.pipeline_cache_seeded
+            .store(true, std::sync::atomic::Ordering::Relaxed);
     }
     fn transfer_queue(&self) -> Option<(vk::Queue, u32)> {
         Some((self.analysis_queue, self.compute_family))

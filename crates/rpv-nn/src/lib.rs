@@ -99,6 +99,14 @@ impl From<ash::vk::Result> for Error {
         Self::Vulkan(e)
     }
 }
+impl From<rpv_image_vk::Error> for Error {
+    fn from(e: rpv_image_vk::Error) -> Self {
+        match e {
+            rpv_image_vk::Error::Vulkan(r) => Self::Vulkan(r),
+            other => Self::Invalid(other.to_string()),
+        }
+    }
+}
 pub type Result<T> = std::result::Result<T, Error>;
 
 fn inv(m: impl Into<String>) -> Error {

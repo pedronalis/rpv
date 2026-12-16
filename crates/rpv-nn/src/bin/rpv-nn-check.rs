@@ -57,6 +57,7 @@ struct Gpu {
     int8: bool,
     coop_k_tile: u32,
     coop_subgroup: bool,
+    pipeline_creation_cache_control: bool,
     timestamps: bool,
     ms_per_tick: f64,
     tick_mask: u64,
@@ -97,6 +98,9 @@ unsafe impl DeviceOwner for Gpu {
     }
     fn pipeline_cache(&self) -> Option<&std::sync::RwLock<vk::PipelineCache>> {
         Some(&self.pipeline_cache)
+    }
+    fn pipeline_creation_cache_control(&self) -> bool {
+        self.pipeline_creation_cache_control
     }
     fn transfer_queue(&self) -> Option<(vk::Queue, u32)> {
         Some((self.queue, self.family))
@@ -179,6 +183,8 @@ fn open_gpu() -> Res<Arc<Gpu>> {
             && properties.api_version >= vk::API_VERSION_1_3
             && have12.shader_int8 == vk::TRUE
             && have13.shader_integer_dot_product == vk::TRUE;
+        let cache_control = properties.api_version >= vk::API_VERSION_1_3
+            && have13.pipeline_creation_cache_control == vk::TRUE;
         let coop = if int8 {
             rpv_nn::probe_coop_matrix_int8(&entry, &instance, physical)
         } else {
@@ -193,6 +199,7 @@ fn open_gpu() -> Res<Arc<Gpu>> {
             .vulkan_memory_model(coop.enabled())
             .vulkan_memory_model_device_scope(coop.enabled());
         let mut on13 = vk::PhysicalDeviceVulkan13Features::default()
+            .pipeline_creation_cache_control(cache_control)
             .shader_integer_dot_product(int8)
             .subgroup_size_control(coop.need_subgroup_size_control);
         let mut on_coop =
@@ -204,7 +211,10 @@ fn open_gpu() -> Res<Arc<Gpu>> {
             .queue_create_infos(&queues)
             .enabled_extension_names(&dev_exts);
         if int8 {
-            create = create.push(&mut on12).push(&mut on13);
+            create = create.push(&mut on12);
+        }
+        if int8 || cache_control {
+            create = create.push(&mut on13);
         }
         if coop.enabled() {
             create = create.push(&mut on_coop);
@@ -254,6 +264,7 @@ fn open_gpu() -> Res<Arc<Gpu>> {
             int8,
             coop_k_tile: coop.k_tile,
             coop_subgroup: coop.need_subgroup_size_control,
+            pipeline_creation_cache_control: cache_control,
             timestamps: bits > 0,
             ms_per_tick: f64::from(properties.limits.timestamp_period) / 1e6,
             tick_mask: if bits >= 64 {

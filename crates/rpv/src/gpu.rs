@@ -317,6 +317,7 @@ impl Gpu {
         }
         unsafe { instance.get_physical_device_features2(pdev, &mut feats) };
         let has_storage16 = feats.features.shader_storage_image_extended_formats != 0;
+        let has_cache_control = q13.pipeline_creation_cache_control != 0;
         if q13.dynamic_rendering == 0 || q13.synchronization2 == 0 {
             return Err(
                 "a placa não tem dynamic rendering e synchronization2 do Vulkan 1.3".into(),
@@ -529,6 +530,7 @@ impl Gpu {
         let mut f13 = vk::PhysicalDeviceVulkan13Features::default()
             .dynamic_rendering(true)
             .synchronization2(true)
+            .pipeline_creation_cache_control(has_cache_control)
             .shader_integer_dot_product(quality_int8)
             .subgroup_size_control(quality_coop_subgroup);
         let mut f_coop =

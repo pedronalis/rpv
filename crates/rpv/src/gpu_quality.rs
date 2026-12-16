@@ -71,6 +71,9 @@ unsafe impl DeviceOwner for Owner {
     fn storage16_enabled(&self) -> bool {
         self.storage16
     }
+    fn pipeline_creation_cache_control(&self) -> bool {
+        self.ctx.pipeline_creation_cache_control
+    }
     fn available_vram_bytes(&self) -> Option<u64> {
         super::output::query_vram(&self.ctx.instance, self.ctx.pdev, self.has_memory_budget).0
     }
@@ -442,6 +445,7 @@ fn build_paired(
     hash: &[u8; 32],
     size: [u32; 2],
     costs: Option<(plan_cost::Cache, plan_cost::Key)>,
+    shared_bank: Option<Arc<rpv_nn::PipelineBank>>,
     stop: &std::sync::atomic::AtomicBool,
 ) -> Result<PairedParts, String> {
     use std::sync::atomic::Ordering::Relaxed;
@@ -468,7 +472,7 @@ fn build_paired(
         fused_frame_in: fused_in,
         fused_frame_out: fused_out,
     };
-    let rife = rpv_nn::Rife::new_with_options(
+    let rife = rpv_nn::Rife::new_with_options_and_bank(
         owner.clone(),
         manifest,
         hash,
@@ -476,6 +480,7 @@ fn build_paired(
         frame_in.as_ref().map(rpv_nn::FrameIn::buffer),
         vram_budget,
         options,
+        shared_bank,
     )
     .map_err(e)?;
     closing()?;
@@ -2427,6 +2432,11 @@ impl Gpu {
         }
         let bits = self.timestamp_bits();
         let costs = self.cost_key(Some(hash), size, true, [0; 32]);
+        let shared_bank = if self.quality_int8 {
+            self.ensure_nn_bank().ok()
+        } else {
+            None
+        };
         let (
             fma,
             int8,
@@ -2465,7 +2475,16 @@ impl Gpu {
                     has_memory_budget,
                 });
                 let _ = tx.send(build_paired(
-                    owner, queue, family, bits, &manifest, &hash, size, costs, &flag,
+                    owner,
+                    queue,
+                    family,
+                    bits,
+                    &manifest,
+                    &hash,
+                    size,
+                    costs,
+                    shared_bank,
+                    &flag,
                 ));
             }) {
             Ok(thread) => {

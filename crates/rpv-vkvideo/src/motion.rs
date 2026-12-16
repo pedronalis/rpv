@@ -600,6 +600,8 @@ struct Estimator {
     levels: [(vk::Extent2D, u64); LEVELS],
     /// Vectors per direction, all levels.
     per_direction: u64,
+    /// True after the one-shot initial clear of `est.vectors` candidate `sums` slots.
+    sums_initialized: bool,
 }
 impl Estimator {
     fn new(ctx: &Arc<DeviceContext>, extent: vk::Extent2D, set: vk::DescriptorSet) -> Result<Self> {
@@ -625,6 +627,7 @@ impl Estimator {
             vectors: Buffer::device_local(ctx, 4, storage)?,
             levels,
             per_direction: 0,
+            sums_initialized: false,
         };
         est.per_direction = est.vectors_at(0, LEVELS);
         est.vectors = Buffer::device_local(
@@ -891,20 +894,6 @@ fn transfer_to_compute_barrier(device: &ash::Device, cmd: vk::CommandBuffer) {
                 | vk::AccessFlags2::SHADER_STORAGE_WRITE
                 | vk::AccessFlags2::SHADER_SAMPLED_READ,
         )];
-    unsafe {
-        device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&b))
-    };
-}
-fn transfer_write_hazard_barrier(device: &ash::Device, cmd: vk::CommandBuffer) {
-    let b = [vk::MemoryBarrier2::default()
-        .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::TRANSFER)
-        .src_access_mask(
-            vk::AccessFlags2::SHADER_STORAGE_READ
-                | vk::AccessFlags2::SHADER_STORAGE_WRITE
-                | vk::AccessFlags2::TRANSFER_WRITE,
-        )
-        .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
-        .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)];
     unsafe {
         device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&b))
     };
@@ -1442,13 +1431,16 @@ impl Motion {
                     c"pair_diff",
                 ),
             ];
-            let synth_canvas_spv =
-                include_bytes!(concat!(env!("OUT_DIR"), "/motion-synth_canvas.spv")).as_slice();
             let jobs: Vec<(&[u8], &std::ffi::CStr, bool)> = pipelines_src
                 .iter()
                 .map(|(b, n)| (*b, *n, false))
                 .chain([
-                    (synth_canvas_spv, c"synth_canvas", true),
+                    (
+                        include_bytes!(concat!(env!("OUT_DIR"), "/motion-synth_canvas.spv"))
+                            .as_slice(),
+                        c"synth_canvas",
+                        true,
+                    ),
                     (
                         include_bytes!(concat!(env!("OUT_DIR"), "/motion-warp_seed.spv"))
                             .as_slice(),
@@ -1594,131 +1586,40 @@ impl Motion {
                     ),
                 ])
                 .collect();
-            let pipeline_layout = res.pipeline_layout;
-            let next_job = std::sync::atomic::AtomicUsize::new(0);
-            let slots: Vec<std::sync::Mutex<Option<Result<vk::Pipeline>>>> = (0..jobs.len())
-                .map(|_| std::sync::Mutex::new(None))
+            let mut decoded_words = Vec::with_capacity(jobs.len());
+            for &(bytes, _, patch_fp16) in &jobs {
+                let mut words: Vec<u32> = bytes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|x| u32::from_le_bytes(*x))
+                    .collect();
+                if patch_fp16 {
+                    rpv_image_vk::patch_storage_format_rgba16f(&mut words);
+                }
+                decoded_words.push(words);
+            }
+            let specs: Vec<rpv_image_vk::production::ComputePipelineSpec<'_>> = jobs
+                .iter()
+                .zip(&decoded_words)
+                .map(
+                    |(&(_, name, _), words)| rpv_image_vk::production::ComputePipelineSpec {
+                        layout: res.pipeline_layout,
+                        words,
+                        entry: name,
+                        flags: vk::PipelineCreateFlags::empty(),
+                        required_subgroup_size: None,
+                    },
+                )
                 .collect();
-            let workers = jobs.len().min(4);
-            // Off Windows each worker compiles into a cache of its own, merged at the end, so
-            // the workers do not wait on one another behind the shared cache's lock (about 50 s
-            // cold, 14/12). Each starts from the shared cache's data, so a warm run still finds
-            // its pipelines there; four of them keep the copies small (24 MB each, 14/12).
-            let seed = if cfg!(windows) {
-                None
-            } else {
-                ctx.pipeline_cache_write()
-                    .filter(|cache| **cache != vk::PipelineCache::null())
-                    .and_then(|cache| ctx.device.get_pipeline_cache_data(*cache).ok())
-            };
-            let temps = std::sync::Mutex::new(Vec::new());
-            std::thread::scope(|scope| {
-                for _ in 0..workers {
-                    scope.spawn(|| {
-                        rpv_image_vk::production::lower_priority();
-                        let temp = seed.as_ref().map_or(vk::PipelineCache::null(), |data| {
-                            ctx.device
-                                .create_pipeline_cache(
-                                    &vk::PipelineCacheCreateInfo::default().initial_data(data),
-                                    None,
-                                )
-                                .unwrap_or(vk::PipelineCache::null())
-                        });
-                        if temp != vk::PipelineCache::null() {
-                            temps.lock().unwrap_or_else(|e| e.into_inner()).push(temp);
-                        }
-                        loop {
-                            let i = next_job.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            if i >= jobs.len() {
-                                break;
-                            }
-                            let (bytes, name, patch_fp16) = jobs[i];
-                            let built = (|| -> Result<vk::Pipeline> {
-                                let mut words: Vec<_> = bytes
-                                    .as_chunks::<4>()
-                                    .0
-                                    .iter()
-                                    .map(|x| u32::from_le_bytes(*x))
-                                    .collect();
-                                if patch_fp16 {
-                                    let mut at = 5;
-                                    while at < words.len() {
-                                        let wc = (words[at] >> 16) as usize;
-                                        if wc == 0 || at + wc > words.len() {
-                                            break;
-                                        }
-                                        if (words[at] & 0xffff) == 25
-                                            && wc >= 9
-                                            && words[at + 7] == 2
-                                            && words[at + 8] == 1
-                                        {
-                                            words[at + 8] = 2; // ImageFormat::Rgba16f
-                                        }
-                                        at += wc;
-                                    }
-                                }
-                                let module = ctx
-                                    .device
-                                    .create_shader_module(
-                                        &vk::ShaderModuleCreateInfo::default().code(&words),
-                                        None,
-                                    )
-                                    .map_err(vk_error)?;
-                                let info = vk::ComputePipelineCreateInfo::default()
-                                    .stage(
-                                        vk::PipelineShaderStageCreateInfo::default()
-                                            .stage(vk::ShaderStageFlags::COMPUTE)
-                                            .module(module)
-                                            .name(name),
-                                    )
-                                    .layout(pipeline_layout);
-                                let result = if temp != vk::PipelineCache::null() {
-                                    ctx.device.create_compute_pipelines(temp, &[info], None)
-                                } else {
-                                    let cache_guard = ctx.pipeline_cache_write();
-                                    let cache = cache_guard
-                                        .as_deref()
-                                        .copied()
-                                        .unwrap_or(vk::PipelineCache::null());
-                                    ctx.device.create_compute_pipelines(cache, &[info], None)
-                                };
-                                ctx.device.destroy_shader_module(module, None);
-                                match result {
-                                    Ok(v) => Ok(v[0]),
-                                    Err((v, e)) => {
-                                        for p in v {
-                                            ctx.device.destroy_pipeline(p, None);
-                                        }
-                                        Err(vk_error(e))
-                                    }
-                                }
-                            })();
-                            *slots[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(built);
-                        }
-                    });
-                }
-            });
-            let temps = temps.into_inner().unwrap_or_else(|e| e.into_inner());
-            if !temps.is_empty() {
-                if let Some(cache) = ctx.pipeline_cache_write()
-                    && *cache != vk::PipelineCache::null()
-                {
-                    let _ = ctx.device.merge_pipeline_caches(*cache, &temps);
-                }
-                for temp in temps {
-                    ctx.device.destroy_pipeline_cache(temp, None);
-                }
-            }
-            let mut first_err = None;
-            for (i, slot) in slots.into_iter().enumerate() {
-                match slot.into_inner().unwrap_or_else(|e| e.into_inner()) {
-                    Some(Ok(p)) => res.pipelines[i] = p,
-                    Some(Err(e)) if first_err.is_none() => first_err = Some(e),
-                    Some(Err(_)) | None => {}
-                }
-            }
-            if let Some(err) = first_err {
-                return Err(err);
+            let built = rpv_image_vk::production::compile_compute_pipelines_cached(
+                ctx.as_ref(),
+                &specs,
+                true,
+            )
+            .map_err(|e| Error::Invalid(format!("motion pipeline build: {e}")))?;
+            for (i, p) in built.into_iter().enumerate() {
+                res.pipelines[i] = p;
             }
         }
         Ok(Arc::new(res))
@@ -2898,6 +2799,12 @@ impl Motion {
             p.mark(cmd, 2);
             p.mask |= BENCH_EST_MASK;
         }
+        let need_init_sums = {
+            let est = self.estimator.as_mut().unwrap();
+            let need = !est.sums_initialized;
+            est.sums_initialized = true;
+            need
+        };
         let est = self.estimator.as_ref().unwrap();
         let size = |e: vk::Extent2D| [e.width as f32, e.height as f32];
         let layout = self.resources.pipeline_layout;
@@ -2929,29 +2836,19 @@ impl Motion {
                 p.mark(cmd, 3);
                 p.mark(cmd, 4);
             }
-            for (n, (level, radius, step)) in GLOBAL_SEARCH.into_iter().enumerate() {
-                let (e, at) = est.levels[level];
-                let num_cands = (2 * radius + 1).pow(2) + u32::from(n == 0);
-                transfer_write_hazard_barrier(&d, cmd);
+            if need_init_sums {
                 d.cmd_fill_buffer(
                     cmd,
                     est.vectors.handle,
                     est.sums_at() * 4,
-                    u64::from(num_cands) * 4,
+                    GLOBAL_CANDIDATES * 4,
                     0,
                 );
-                let fill_bar = [vk::MemoryBarrier2::default()
-                    .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
-                    .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-                    .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
-                    .dst_access_mask(
-                        vk::AccessFlags2::SHADER_STORAGE_READ
-                            | vk::AccessFlags2::SHADER_STORAGE_WRITE,
-                    )];
-                d.cmd_pipeline_barrier2(
-                    cmd,
-                    &vk::DependencyInfo::default().memory_barriers(&fill_bar),
-                );
+                transfer_to_compute_barrier(&d, cmd);
+            }
+            for (n, (level, radius, step)) in GLOBAL_SEARCH.into_iter().enumerate() {
+                let (e, at) = est.levels[level];
+                let num_cands = (2 * radius + 1).pow(2) + u32::from(n == 0);
                 let mut p = *base;
                 p.count = level as u32;
                 let [w, h] = size(e);
@@ -3001,20 +2898,6 @@ impl Motion {
             }
             // Blocks vote on the camera, across 64 parallel workgroups + 1-thread finish.
             {
-                transfer_write_hazard_barrier(&d, cmd);
-                d.cmd_fill_buffer(cmd, est.vectors.handle, est.sums_at() * 4, 8, 0);
-                let fill_bar = [vk::MemoryBarrier2::default()
-                    .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
-                    .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-                    .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
-                    .dst_access_mask(
-                        vk::AccessFlags2::SHADER_STORAGE_READ
-                            | vk::AccessFlags2::SHADER_STORAGE_WRITE,
-                    )];
-                d.cmd_pipeline_barrier2(
-                    cmd,
-                    &vk::DependencyInfo::default().memory_barriers(&fill_bar),
-                );
                 let mut p = *base;
                 p.count = 0;
                 let grid = Estimator::grid(est.levels[0].0);
@@ -3191,8 +3074,6 @@ impl Motion {
                 ];
                 push(&p);
                 d.cmd_dispatch_indirect(cmd, self.stats_gpu.handle, indirect_offset(9));
-                compute_barrier(&d, cmd);
-            } else {
                 compute_barrier(&d, cmd);
             }
             if let Some(bp) = self.bench_probe.as_ref() {

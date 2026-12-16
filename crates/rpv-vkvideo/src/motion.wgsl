@@ -4342,28 +4342,34 @@ fn est_pick(@builtin(local_invocation_index) li: u32) {
   }
   workgroupBarrier();
  }
- if (li != 0u) { return; }
- let best_i = i32(ep_idx[0]);
- let best = vec2<i32>(best_i % side, best_i / side);
- let lowest = f32(ep_val[0]) / (4096.0 * n);
- var f = vec2<f32>(best - r);
- if (best.x > 0 && best.x < side - 1) {
-  f.x += est_fit(est_mean(sums, side, best - vec2<i32>(1, 0), n), lowest, est_mean(sums, side, best + vec2<i32>(1, 0), n));
+ if (li == 0u) {
+  let best_i = i32(ep_idx[0]);
+  let best = vec2<i32>(best_i % side, best_i / side);
+  let lowest = f32(ep_val[0]) / (4096.0 * n);
+  var f = vec2<f32>(best - r);
+  if (best.x > 0 && best.x < side - 1) {
+   f.x += est_fit(est_mean(sums, side, best - vec2<i32>(1, 0), n), lowest, est_mean(sums, side, best + vec2<i32>(1, 0), n));
+  }
+  if (best.y > 0 && best.y < side - 1) {
+   f.y += est_fit(est_mean(sums, side, best - vec2<i32>(0, 1), n), lowest, est_mean(sums, side, best + vec2<i32>(0, 1), n));
+  }
+  var camera = (vec2<f32>(est_centre(pc.count)) + f) * f32(1u << pc.count);
+  // Drawings animated over a still camera leave a shallow best match elsewhere: on the first,
+  // coarsest search (grain smoothed away there, so a real pan wins by far) a camera off standing
+  // still must beat it by a clear margin.
+  let moved = any(est_centre(pc.count) + best - r != vec2<i32>(0));
+  if (pc.nb[2].z > 0.5 && moved && lowest > EST_STILL_GAIN * est_mean(sums, side, vec2<i32>(0, side), n)) {
+   camera = vec2<f32>(0.0);
+  }
+  let word = vec2<i32>(round(camera * 32.0));
+  atomicStore(&out[u32(pc.nb[1].y)], est_pack(word));
+  atomicStore(&out[u32(pc.nb[1].y) + 1u], est_pack(-word));
  }
- if (best.y > 0 && best.y < side - 1) {
-  f.y += est_fit(est_mean(sums, side, best - vec2<i32>(0, 1), n), lowest, est_mean(sums, side, best + vec2<i32>(0, 1), n));
+ workgroupBarrier();
+ let clear_count = total + select(0u, 1u, pc.nb[2].z > 0.5);
+ for (var i = li; i < clear_count; i += 64u) {
+  atomicStore(&out[sums + i], 0u);
  }
- var camera = (vec2<f32>(est_centre(pc.count)) + f) * f32(1u << pc.count);
- // Drawings animated over a still camera leave a shallow best match elsewhere: on the first,
- // coarsest search (grain smoothed away there, so a real pan wins by far) a camera off standing
- // still must beat it by a clear margin.
- let moved = any(est_centre(pc.count) + best - r != vec2<i32>(0));
- if (pc.nb[2].z > 0.5 && moved && lowest > EST_STILL_GAIN * est_mean(sums, side, vec2<i32>(0, side), n)) {
-  camera = vec2<f32>(0.0);
- }
- let word = vec2<i32>(round(camera * 32.0));
- atomicStore(&out[u32(pc.nb[1].y)], est_pack(word));
- atomicStore(&out[u32(pc.nb[1].y) + 1u], est_pack(-word));
 }
 const EST_STILL_GAIN: f32 = 0.9;
 // After the camera search: 64 parallel workgroups vote on standing still vs camera-moved.
@@ -4403,16 +4409,19 @@ fn est_settle(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_in
 }
 @compute @workgroup_size(1)
 fn est_settle_finish() {
+ let sums = u32(pc.nb[1].z);
  let at = u32(pc.nb[1].y);
  let camera = vec2<i32>(round(vec2<f32>(est_unpack(atomicLoad(&out[at]))) / 32.0));
- if (all(camera == vec2<i32>(0))) { return; }
- let sums = u32(pc.nb[1].z);
- let follow = atomicLoad(&out[sums]);
- let still = atomicLoad(&out[sums + 1u]);
- if (still > 2u * follow) {
-  atomicStore(&out[at], 0u);
-  atomicStore(&out[at + 1u], 0u);
+ if (any(camera != vec2<i32>(0))) {
+  let follow = atomicLoad(&out[sums]);
+  let still = atomicLoad(&out[sums + 1u]);
+  if (still > 2u * follow) {
+   atomicStore(&out[at], 0u);
+   atomicStore(&out[at + 1u], 0u);
+  }
  }
+ atomicStore(&out[sums], 0u);
+ atomicStore(&out[sums + 1u], 0u);
 }
 fn est_mean(sums: u32, side: i32, q: vec2<i32>, n: f32) -> f32 {
  return f32(atomicLoad(&out[sums + u32(q.y * side + q.x)])) / (4096.0 * n);

@@ -587,6 +587,31 @@ impl Rife {
         budget: u64,
         options: RifeOptions,
     ) -> Result<Rife> {
+        Self::new_with_options_and_bank(
+            owner,
+            manifest,
+            manifest_sha256,
+            size,
+            source,
+            budget,
+            options,
+            None,
+        )
+    }
+
+    /// Same as [`Rife::new_with_options`], optionally reusing a caller-supplied [`PipelineBank`]
+    /// so shared neural shaders stay deduplicated and avoid re-probing the pipeline cache.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_options_and_bank(
+        owner: Arc<dyn DeviceOwner>,
+        manifest: &Path,
+        manifest_sha256: &[u8; 32],
+        size: [u32; 2],
+        source: Option<(vk::Buffer, u64)>,
+        budget: u64,
+        options: RifeOptions,
+        shared_bank: Option<Arc<PipelineBank>>,
+    ) -> Result<Rife> {
         let [w, h] = size;
         if w == 0 || h == 0 || w > 16384 || h > 16384 {
             return Err(inv("picture size"));
@@ -622,7 +647,10 @@ impl Rife {
         let (pw, ph) = (w.div_ceil(64) * 64, h.div_ceil(64) * 64);
         // The generic loop is 80-300 times slower than the packed variants: no int8, no RIFE.
         Plan::probe(&*owner)?;
-        let bank = Arc::new(PipelineBank::new(owner.clone())?);
+        let bank = match shared_bank {
+            Some(b) => b,
+            None => Arc::new(PipelineBank::new(owner.clone())?),
+        };
 
         let head_model = load(&parts[0])?;
         let head_prep = Plan::prepare(
@@ -938,51 +966,36 @@ impl Rife {
                         .size(PUSH_BYTES as u32)]),
                 None,
             )?;
-            let cache_lock = owner.pipeline_cache();
-            let compile = |code: &[u8], layout: vk::PipelineLayout| -> Result<vk::Pipeline> {
-                let words = crate::decode_spv(code)?;
-                let module = d.create_shader_module(
-                    &vk::ShaderModuleCreateInfo::default().code(&words),
-                    None,
-                )?;
-                let cache_guard = cache_lock.map(|c| c.write().unwrap_or_else(|e| e.into_inner()));
-                let cache = cache_guard
-                    .as_deref()
-                    .copied()
-                    .unwrap_or(vk::PipelineCache::null());
-                let made = d.create_compute_pipelines(
-                    cache,
-                    &[vk::ComputePipelineCreateInfo::default()
-                        .layout(layout)
-                        .stage(
-                            vk::PipelineShaderStageCreateInfo::default()
-                                .stage(vk::ShaderStageFlags::COMPUTE)
-                                .module(module)
-                                .name(c"main"),
-                        )],
-                    None,
-                );
-                drop(cache_guard);
-                d.destroy_shader_module(module, None);
-                match made {
-                    Ok(v) => Ok(v[0]),
-                    Err((partial, e)) => {
-                        for p in partial {
-                            d.destroy_pipeline(p, None);
-                        }
-                        Err(e.into())
-                    }
-                }
-            };
-
+            let mut batch_passes = Vec::with_capacity(9);
+            let mut batch_words = Vec::with_capacity(9);
             for (pass, &code) in PASSES.iter().enumerate().take(9usize) {
-                let pipeline = match pass {
-                    0 if options.fused_frame_in => vk::Pipeline::null(),
-                    6 if fused_frame_out => compile(PASSES[10], r.layout)?,
-                    8 if !options.hold => vk::Pipeline::null(),
-                    _ => compile(code, r.layout)?,
+                let selected = match pass {
+                    0 if options.fused_frame_in => None,
+                    6 if fused_frame_out => Some(PASSES[10]),
+                    8 if !options.hold => None,
+                    _ => Some(code),
                 };
-                r.pipelines.push(pipeline);
+                if let Some(spv) = selected {
+                    batch_passes.push(pass);
+                    batch_words.push(crate::decode_spv(spv)?);
+                }
+            }
+            let specs: Vec<rpv_image_vk::production::ComputePipelineSpec<'_>> = batch_words
+                .iter()
+                .map(|words| rpv_image_vk::production::ComputePipelineSpec {
+                    layout: r.layout,
+                    words,
+                    entry: c"main",
+                    flags: vk::PipelineCreateFlags::empty(),
+                    required_subgroup_size: None,
+                })
+                .collect();
+            let compiled = rpv_image_vk::production::compile_compute_pipelines_cached(
+                &*r.owner, &specs, false,
+            )?;
+            r.pipelines.resize(9, vk::Pipeline::null());
+            for (pass, pipe) in batch_passes.into_iter().zip(compiled) {
+                r.pipelines[pass] = pipe;
             }
 
             let active_std_passes = (0..9usize)
@@ -1096,7 +1109,18 @@ impl Rife {
                             .size(PUSH_BYTES_YUV as u32)]),
                     None,
                 )?;
-                yuv.pipeline = compile(PASSES[9], yuv.layout)?;
+                let yuv_words = crate::decode_spv(PASSES[9])?;
+                yuv.pipeline = rpv_image_vk::production::compile_compute_pipelines_cached(
+                    &*r.owner,
+                    &[rpv_image_vk::production::ComputePipelineSpec {
+                        layout: yuv.layout,
+                        words: &yuv_words,
+                        entry: c"main",
+                        flags: vk::PipelineCreateFlags::empty(),
+                        required_subgroup_size: None,
+                    }],
+                    false,
+                )?[0];
                 let yuv_sets = 2 * FRAME_IN_SETS as u32;
                 yuv.pool = d.create_descriptor_pool(
                     &vk::DescriptorPoolCreateInfo::default()
