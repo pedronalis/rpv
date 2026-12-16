@@ -20,6 +20,8 @@
 - After every install, run `scripts/warm-shader-cache.sh` (about 1 min, off screen): the first open after an update compiled shaders for 5-7 s on a cold driver cache, 0.6-1.0 s after it (01/12). Exit 75 means his player or an isolated Hyprland is up: rerun when free, never force it.
 - A paused player shows the original picture, so a paused screenshot proves nothing about interpolation. Capture interpolated pictures from an engine dump.
 - The GPU is 2-3 times slower for 0.3-0.45 s after an idle stretch (low power state). A cost gate measured on a warm card does not cover that case.
+- Releases, versions and the updater never make someone on an older rpv reinstall or downgrade by hand: every published version must still update itself to the newest one, through a bridge release when a change breaks the path (14/12: "pq precisa reinstalação manual?"; 15/12: "fazer elas rebaixarem o aplicativo é um tiro no pé").
+- The player must open every kind of video and has no FFmpeg fallback: a demuxer or decoder bug fixed in one format is checked across its whole class (the other containers, codecs and sample formats on the same path) before it is called fixed (16/12: "o player precisa funcionar com todo o tipo de vídeo").
 
 ## Regras do observa
 
