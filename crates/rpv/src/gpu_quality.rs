@@ -4561,7 +4561,7 @@ impl Gpu {
                             p.mark(&self.device, cb, f, 2);
                         }
                         if need_encode {
-                            if overlay.is_none() && self.subtitle_frame.images.is_empty() {
+                            if !self.has_linear_overlay(overlay) {
                                 if let Some(p) = &self.profile {
                                     p.mark(&self.device, cb, f, 3);
                                     p.mark(&self.device, cb, f, 4);
