@@ -50,18 +50,17 @@ impl Metadata {
 }
 
 /// Like mpv's keyframe seeks: forward takes the first keyframe at or past `target`, backward the
-/// last one at or before it, so each arrow moves at least its own length; accepted when it is no
-/// farther from `target` than that length.
+/// last one at or before it, so each arrow moves at least its own length, however far that
+/// keyframe is. None (an exact seek) only when no keyframe lies that way.
 fn snap(keyframes: &[f64], from: f64, target: f64) -> Option<f64> {
-    let at = keyframes.partition_point(|&k| k < target);
-    let k = if target > from {
-        keyframes.get(at)
+    if target > from {
+        keyframes.get(keyframes.partition_point(|&k| k < target))
     } else if target < from {
         keyframes[..keyframes.partition_point(|&k| k <= target)].last()
     } else {
         None
-    }?;
-    ((k - target).abs() <= (target - from).abs()).then_some(*k)
+    }
+    .copied()
 }
 
 /// The longest rest of a decoder with nowhere to put more. A command, a frame taken and a presenter
@@ -1266,13 +1265,18 @@ fn decode(
 mod snap_tests {
     use super::snap;
     const KEYS: [f64; 6] = [0.0, 3.5, 7.0, 10.2, 12.0, 30.0];
+    /// Keyframes of the 4:4:4 bench clip `target/h264-bench2/lh-444p10.mkv` (ffprobe
+    /// `-skip_frame nokey`).
+    const LH444_KEYS: [f64; 12] = [
+        0.0, 3.17, 6.882, 12.804, 22.689, 24.107, 27.611, 33.116, 38.121, 44.127, 52.177, 59.393,
+    ];
     #[test]
     fn forward_takes_the_first_keyframe_at_or_past_the_target() {
         assert_eq!(snap(&KEYS, 3.0, 8.0), Some(10.2));
         assert_eq!(snap(&KEYS, 6.0, 11.0), Some(12.0));
         assert_eq!(snap(&KEYS, 2.0, 7.0), Some(7.0));
-        // Only 30.0 lies past 17, 13 s beyond a 5 s arrow's target.
-        assert_eq!(snap(&KEYS, 12.0, 17.0), None);
+        // Only 30.0 lies past 17, 13 s beyond a 5 s arrow's target: it is still taken.
+        assert_eq!(snap(&KEYS, 12.0, 17.0), Some(30.0));
     }
     #[test]
     fn backward_takes_the_last_keyframe_at_or_before_the_target() {
@@ -1294,11 +1298,21 @@ mod snap_tests {
         }
     }
     #[test]
-    fn the_keyframe_must_be_within_the_arrow_length_of_the_target() {
+    fn any_keyframe_that_way_is_taken_however_far() {
         assert_eq!(snap(&KEYS, 20.0, 25.0), Some(30.0));
-        assert_eq!(snap(&KEYS, 18.0, 23.0), None);
+        assert_eq!(snap(&KEYS, 18.0, 23.0), Some(30.0));
+        assert_eq!(snap(&KEYS, 31.0, 36.0), None);
         assert_eq!(snap(&[], 5.0, 10.0), None);
         assert_eq!(snap(&KEYS, 5.0, 5.0), None);
+    }
+    #[test]
+    fn arrows_on_the_444_bench_clip_snap_without_a_distance_limit() {
+        let keys = LH444_KEYS;
+        // Back from 23.90: the last keyframe at or before 18.90 is 12.804, 6.1 s short of it.
+        assert_eq!(snap(&keys, 23.90, 18.90), Some(12.804));
+        // Forward past the last keyframe stays an exact seek.
+        let last = *keys.last().unwrap();
+        assert_eq!(snap(&keys, last + 0.5, last + 5.5), None);
     }
 }
 

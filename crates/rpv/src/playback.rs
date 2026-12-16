@@ -1013,6 +1013,7 @@ impl Decoder {
         let held = self.seek_paused;
         if let Some(video) = self.video.as_mut() {
             video.set_seek_discard_before(None);
+            video.set_seek_target(None);
         }
         self.seek_stats = None;
         self.demux
@@ -1076,6 +1077,7 @@ impl Decoder {
             && let Some(video) = self.video.as_mut()
         {
             video.set_seek_discard_before(Some(time - 0.25));
+            video.set_seek_target(Some(time));
         }
         // Set last, after every step that can fail: only a begun seek ever ends it.
         if let Some(video) = self.video.as_mut() {
@@ -1106,6 +1108,7 @@ impl Decoder {
     fn finish_seek_video(&mut self) {
         if let Some(video) = self.video.as_mut() {
             video.set_seek_discard_before(None);
+            video.set_seek_target(None);
             video.set_seeking(false);
             if let Some(stats) = &mut self.seek_stats {
                 (stats.packets, stats.discarded) = video.take_packet_counts();

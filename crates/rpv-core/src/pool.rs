@@ -2,7 +2,7 @@
 //! Persistent bounded worker pool for software video decoders.
 //!
 //! Replaces per-frame and per-row `std::thread::spawn` / `std::thread::scope` calls with a
-//! reusable pool capped at [`MAX_WORKERS`] threads, catching worker panics cleanly instead of
+//! reusable pool capped at [`MAX_POOL_WORKERS`] threads, catching worker panics cleanly instead of
 //! unwinding across decoder boundaries.
 
 use std::collections::VecDeque;
@@ -12,8 +12,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 
-/// Hard ceiling on persistent worker threads per pool.
+/// Default ceiling decoders apply to their own thread counts.
 pub const MAX_WORKERS: usize = 8;
+
+/// Hard ceiling on persistent worker threads per pool.
+pub const MAX_POOL_WORKERS: usize = 16;
 
 type Task = Box<dyn FnOnce() + Send + 'static>;
 
@@ -52,9 +55,9 @@ pub struct WorkerPool {
 }
 
 impl WorkerPool {
-    /// Creates a new pool with `count.clamp(1, MAX_WORKERS)` persistent worker threads.
+    /// Creates a new pool with `count.clamp(1, MAX_POOL_WORKERS)` persistent worker threads.
     pub fn new(name: impl Into<String>, count: usize) -> io::Result<Self> {
-        let count = count.clamp(1, MAX_WORKERS);
+        let count = count.clamp(1, MAX_POOL_WORKERS);
         let name = name.into();
         let shared = Arc::new((
             Mutex::new(Queue {
@@ -74,7 +77,7 @@ impl WorkerPool {
         Ok(pool)
     }
 
-    /// Number of live worker threads in the pool (`1..=MAX_WORKERS`).
+    /// Number of live worker threads in the pool (`1..=MAX_POOL_WORKERS`).
     pub fn len(&self) -> usize {
         self.workers.len()
     }
@@ -83,11 +86,11 @@ impl WorkerPool {
         self.workers.is_empty()
     }
 
-    /// Resizes the pool to `count.clamp(1, MAX_WORKERS)` workers.
+    /// Resizes the pool to `count.clamp(1, MAX_POOL_WORKERS)` workers.
     /// Growing spawns only the delta; shrinking signals and joins only the excess workers.
     /// On spawn failure the existing workers remain intact and usable.
     pub fn resize(&mut self, count: usize) -> io::Result<()> {
-        let target = count.clamp(1, MAX_WORKERS);
+        let target = count.clamp(1, MAX_POOL_WORKERS);
         let current = self.workers.len();
         if target == current {
             return Ok(());
@@ -218,8 +221,8 @@ mod tests {
         assert_eq!(pool.len(), 8);
         pool.resize(2).unwrap();
         assert_eq!(pool.len(), 2);
-        pool.resize(16).unwrap();
-        assert_eq!(pool.len(), MAX_WORKERS);
+        pool.resize(32).unwrap();
+        assert_eq!(pool.len(), MAX_POOL_WORKERS);
 
         let h = pool.submit(|| 42usize);
         assert_eq!(h.join().unwrap(), 42);
