@@ -1378,8 +1378,8 @@ fn polar_rgb(gid:vec2<u32>)->vec3<f32> {
  let change=min(inside*(linear_gain-1.0),room/high);
  return original*(1.0+change);
 }
-// 4:2:0 chroma codes for a conversion group (8 luma columns, 8 or 16 rows
-// after specialization) fit 16x16 chroma samples; stored as (u,v) in tile_u.
+// Eight luma columns move the chroma base by at most four samples. The polar
+// footprint adds eight columns, so load twelve and keep the 16-sample stride.
 fn polar_uv_origin(gid:vec2<u32>)->vec2<i32> {
  let x=(gid.x/8u)*8u+params[2u];let y=(gid.y/8u)*8u+params[3u];
  return vec2(i32(floor((f32(x)-bitcast<f32>(params[18u]))*0.5))-3,i32(floor((f32(y)-bitcast<f32>(params[19u]))*0.5))-3);
@@ -1387,18 +1387,20 @@ fn polar_uv_origin(gid:vec2<u32>)->vec2<i32> {
 fn guided_tiled()->bool {return false;}
 fn polar_preload_uv(gid:vec2<u32>,local:u32) {
  let origin=polar_uv_origin(gid);let w=i32((params[0u]+1u)/2u);let h=i32((params[1u]+1u)/2u);
- for(var i=local;i<256u;i+=64u) {
-  let x=u32(clamp(origin.x+i32(i%16u),0,w-1));let y=u32(clamp(origin.y+i32(i/16u),0,h-1));
-  tile_u[i]=sample_code_uv(x,y);
+ for(var i=local;i<192u;i+=64u) {
+  let tx=i%12u;let ty=i/12u;
+  let x=u32(clamp(origin.x+i32(tx),0,w-1));let y=u32(clamp(origin.y+i32(ty),0,h-1));
+  tile_u[ty*16u+tx]=sample_code_uv(x,y);
  }
 }
 fn guided_preload_uv(gid:vec2<u32>,local:u32) {
  if params[9u]!=3u {
   let origin=polar_uv_origin(gid);let w=i32((params[0u]+1u)/2u);let h=i32((params[1u]+1u)/2u);
   let offset=vec2(bitcast<f32>(params[18u]),bitcast<f32>(params[19u]));
-  for(var i=local;i<256u;i+=64u) {
-   let x=u32(clamp(origin.x+i32(i%16u),0,w-1));let y=u32(clamp(origin.y+i32(i/16u),0,h-1));
-   tile_u[i]=sample_code_uv(x,y);
+  for(var i=local;i<192u;i+=64u) {
+   let tx=i%12u;let ty=i/12u;
+   let x=u32(clamp(origin.x+i32(tx),0,w-1));let y=u32(clamp(origin.y+i32(ty),0,h-1));
+   tile_u[ty*16u+tx]=sample_code_uv(x,y);
   }
   for(var i=local;i<96u;i+=64u) {
    let tx=2u+i%8u;let ty=2u+i/8u;
