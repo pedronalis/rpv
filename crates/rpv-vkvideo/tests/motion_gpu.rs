@@ -1586,6 +1586,158 @@ fn a_clean_pan_in_padded_storage_is_not_held() {
     assert_eq!(over, 0, "worst {worst:.2}");
 }
 
+/// Big credits over a pan stay as drawn. CamFlow's stroke lock asked both directions to miss the
+/// camera, and inside a 5-8 px stroke one of them lands on the same stroke, so the credits of a
+/// 1080p opening rode with the pan and tore. The legacy camera path is the yardstick.
+#[test]
+#[ignore = "flow accelerator, CamFlow and a local episode; run under the GPU guard"]
+fn big_credits_over_a_pan_stay_whole() {
+    ensure_camflow_bundle();
+    let orb = "/media/SSD/Animes/Orb.On.the.Movements.of.the.Earth.S01.1080p.NF.WEB-DL.AAC2.0.\
+               H.264-OLYMPUS/Orb.On.the.Movements.of.the.Earth.S01E01.Heliocentrism.How.About.\
+               That.1080p.NF.WEB-DL.AAC2.0.H.264-OLYMPUS.mkv";
+    let path = excerpt("orb01-49.9-1.mkv", orb, "49.9", "1");
+    let ctx = Arc::new(DeviceContext::headless().unwrap());
+    let frames = decode(&path, &ctx);
+    unsafe { std::env::set_var("RPV_CAMFLOW", "0") };
+    let legacy = credit_errors(&ctx, &frames, false);
+    unsafe { std::env::remove_var("RPV_CAMFLOW") };
+    let camflow = credit_errors(&ctx, &frames, true);
+    let worst = |v: &[(usize, f64, f64)], k: usize| {
+        v.iter()
+            .map(|p| if k == 0 { p.1 } else { p.2 })
+            .fold(0.0f64, f64::max)
+    };
+    let mean = |v: &[(usize, f64, f64)], k: usize| {
+        v.iter()
+            .map(|p| if k == 0 { p.1 } else { p.2 })
+            .sum::<f64>()
+            / v.len().max(1) as f64
+    };
+    for (k, what) in ["stroke error", "ghost around"].iter().enumerate() {
+        println!(
+            "{what}: legacy mean {:.2} worst {:.2}; camflow mean {:.2} worst {:.2}",
+            mean(&legacy, k),
+            worst(&legacy, k),
+            mean(&camflow, k),
+            worst(&camflow, k)
+        );
+    }
+    assert!(
+        camflow.len() >= 5,
+        "{} pan pairs with credits",
+        camflow.len()
+    );
+    for k in 0..2 {
+        assert!(
+            mean(&camflow, k) <= mean(&legacy, k) + 1.5
+                && worst(&camflow, k) <= worst(&legacy, k) + 2.5,
+            "credits tore against the legacy camera (measure {k})"
+        );
+    }
+}
+
+/// Per pan pair with credits: its index, the mean error of the credits at t = 0.5 against a, and the
+/// ghost around them: light the middle adds over both pictures within 3 px of a credit stroke.
+/// `RPV_TEST_DUMP=<dir>` keeps the worst pair's a, middle and stroke lock as PGM.
+fn credit_errors(
+    ctx: &Arc<DeviceContext>,
+    frames: &[GpuFrame],
+    camflow: bool,
+) -> Vec<(usize, f64, f64)> {
+    let mut motion = Motion::new(ctx, 1920, 1080, 41_708_333).unwrap();
+    motion.prepare(false, Some(frames[0].extent())).unwrap();
+    motion.set_hold_above(1.8);
+    let dump = std::env::var_os("RPV_TEST_DUMP").map(std::path::PathBuf::from);
+    let w = 1920usize;
+    let mut out = Vec::new();
+    let mut worst = 0.0f64;
+    for (i, fr) in frames.windows(2).enumerate() {
+        let pair = motion
+            .analyze_with_detail(&fr[0], &fr[1], rpv_vkvideo::AnalysisDetail::CameraOnly)
+            .unwrap();
+        let g = pair.stats.global;
+        if pair.stats.verdict() != PairVerdict::Motion || g[0].hypot(g[1]) < 2.0 {
+            continue;
+        }
+        assert_eq!(motion.camflow_ran(&pair), camflow, "pair {i}: CamFlow ran");
+        let mid = motion
+            .synth(
+                &pair, &fr[0], &fr[1], &fr[0], &fr[1], 0.5, [0.0; 2], [0.0; 2], false,
+            )
+            .unwrap();
+        wait(ctx, &mid);
+        let (a, b, m) = (&levels(&fr[0])[0], &levels(&fr[1])[0], &levels(&mid)[0]);
+        let meta = camflow.then(|| motion.debug_cam_meta(&pair).unwrap());
+        let lock = |x: usize, y: usize| {
+            meta.as_ref()
+                .map_or(0, |(t, mw)| t[y * *mw as usize + x][3])
+        };
+        let h = (m.len() / w).min(a.len() / w).min(1080);
+        let (gx, gy) = (g[0].round() as isize, g[1].round() as isize);
+        // Credits: bright and still in both pictures, where the camera does not carry a onto b.
+        let mut credit = vec![false; w * h];
+        let (mut n, mut err, mut locked) = (0usize, 0.0f64, 0usize);
+        for y in 16..h - 16 {
+            for x in 16..w - 16 {
+                let at = y * w + x;
+                let moved = ((y as isize + gy) as usize) * w + (x as isize + gx) as usize;
+                if a[at] > 200.0
+                    && b[at] > 200.0
+                    && (a[at] - b[at]).abs() < 10.0
+                    && (a[at] - b[moved]).abs() > 40.0
+                {
+                    credit[at] = true;
+                    n += 1;
+                    err += f64::from((m[at] - a[at]).abs());
+                    locked += usize::from(lock(x, y) > 127);
+                }
+            }
+        }
+        if n < 2000 {
+            continue;
+        }
+        let err = err / n as f64;
+        // Ghost: dark pixels next to a credit stroke that the middle lights over both pictures.
+        let (mut rn, mut ghost) = (0usize, 0.0f64);
+        for y in 19..h - 19 {
+            for x in 19..w - 19 {
+                let at = y * w + x;
+                let near = (y - 3..=y + 3).any(|v| (x - 3..=x + 3).any(|u| credit[v * w + u]));
+                if near && a[at] < 160.0 && b[at] < 160.0 {
+                    rn += 1;
+                    ghost += f64::from((m[at] - a[at].max(b[at])).max(0.0));
+                }
+            }
+        }
+        let ghost = ghost / rn.max(1) as f64;
+        println!(
+            "camflow {camflow} pair {i}: g ({:.1}, {:.1}), {n} credit px, error {err:.2}, locked {:.0}%, ghost {ghost:.2} over {rn} px",
+            g[0],
+            g[1],
+            100.0 * locked as f64 / n as f64
+        );
+        if let Some(dir) = dump.as_ref().filter(|_| err > worst) {
+            let pgm = |name: &str, v: &dyn Fn(usize) -> u8| {
+                let mut bytes = format!("P5 {w} {h} 255\n").into_bytes();
+                bytes.extend((0..w * h).map(v));
+                std::fs::write(dir.join(format!("{name}-{camflow}.pgm")), bytes).unwrap();
+            };
+            pgm("a", &|k| a[k] as u8);
+            pgm("b", &|k| b[k] as u8);
+            pgm("mid", &|k| m[k] as u8);
+            pgm("stroke", &|k| lock(k % w, k / w));
+            if let Some((t, mw)) = meta.as_ref() {
+                pgm("occ", &|k| t[(k / w) * *mw as usize + k % w][0]);
+                pgm("rigid", &|k| t[(k / w) * *mw as usize + k % w][1]);
+            }
+        }
+        worst = worst.max(err);
+        out.push((i, err, ghost));
+    }
+    out
+}
+
 /// Mean |got - want| in 8-bit levels over the pixels `pick` selects, and how many it selected.
 fn mean_error(
     got: &[f32],

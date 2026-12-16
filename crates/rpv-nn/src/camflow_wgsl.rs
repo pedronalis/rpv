@@ -981,7 +981,7 @@ for (var col = 0u; col < 2u; col++) {{
  }}
  let still_c = sm_still_w[(lid.y + 4u) * 40u + (lx_p + 4u)];
  var fixed_stroke = ev_max * still_c;
- if (p.has_cam != 0u && fixed_stroke > 1e-3) {{
+ if (p.has_cam != 0u && ev_max > 1e-3) {{
   let pf = vec2<f32>(f32(px_x), f32(py_y));
   let a0 = textureLoad(pic0_tex, vec2<i32>(i32(px_x), i32(py_y)), 0).xyz;
   let b0 = textureLoad(pic1_tex, vec2<i32>(i32(px_x), i32(py_y)), 0).xyz;
@@ -991,8 +991,14 @@ for (var col = 0u; col < 2u; col++) {{
   let db_v = abs(b0 - textureSampleLevel(pic0_tex, lin_samp, ub, 0.0).xyz);
   let e_fwd = max(df_v.x, max(df_v.y, df_v.z));
   let e_bwd = max(db_v.x, max(db_v.y, db_v.z));
-  let e_move = min(e_fwd, e_bwd);
-  fixed_stroke *= clamp((e_move - 0.030) / 0.030, 0.0, 1.0);
+  // Either direction the camera fails to explain marks the stroke: inside a stroke wider than the
+  // step one of the two lands on the same stroke, so `min` missed 5-8 px credits.
+  let e_move = max(e_fwd, e_bwd);
+  // Stillness is judged against what the camera would cost: white credits shimmer 6-10 levels
+  // with compression, past the fixed 7-level ramp, while the pan misses them by 150 and more.
+  let d_c = abs(a0 - b0);
+  let still_rel = clamp((0.25 * e_move - max(d_c.x, max(d_c.y, d_c.z))) / (0.125 * e_move + 1e-6), 0.0, 1.0);
+  fixed_stroke = ev_max * max(still_c, still_rel) * clamp((e_move - 0.030) / 0.030, 0.0, 1.0);
  }}
  {corners_str}let lx0 = u32(i32(x0) - base_hx);
  let lx1 = u32(i32(x1) - base_hx);

@@ -3836,6 +3836,57 @@ impl Motion {
             })
             .collect())
     }
+    /// Test aid: CamFlow's meta picture of a pair (occlusion, rigidity, trust, fixed stroke), its
+    /// width, read back after a synthesis has waited on it.
+    #[doc(hidden)]
+    pub fn debug_cam_meta(&mut self, pair: &Pair) -> Result<(Vec<[u8; 4]>, u32)> {
+        let flow = pair
+            .flow
+            .as_ref()
+            .ok_or_else(|| Error::Invalid("pair built without optical flow".into()))?;
+        let (meta, cf) = flow
+            .cam_meta
+            .as_ref()
+            .zip(self.camflow.as_ref())
+            .ok_or_else(|| Error::Invalid("pair has no CamFlow meta".into()))?;
+        let [width, height] = cf.meta_extent();
+        let image = meta.image;
+        let buffer = Buffer::new(
+            &self.ctx,
+            width as u64 * height as u64 * 4,
+            vk::BufferUsageFlags::TRANSFER_DST,
+            None,
+        )?;
+        let cmd = self.analysis[0];
+        self.record(cmd)?;
+        unsafe {
+            compute_barrier(&self.ctx.device, cmd);
+            self.ctx.device.cmd_copy_image_to_buffer(
+                cmd,
+                image,
+                vk::ImageLayout::GENERAL,
+                buffer.handle,
+                &[vk::BufferImageCopy::default()
+                    .image_subresource(
+                        vk::ImageSubresourceLayers::default()
+                            .aspect_mask(vk::ImageAspectFlags::COLOR)
+                            .layer_count(1),
+                    )
+                    .image_extent(vk::Extent3D {
+                        width,
+                        height,
+                        depth: 1,
+                    })],
+            );
+            compute_barrier(&self.ctx.device, cmd);
+            self.ctx.device.end_command_buffer(cmd).map_err(vk_error)?;
+        }
+        let family = self.ctx.compute_family;
+        let done = self.submit(family, cmd, &[])?;
+        self.timeline.wait(done)?;
+        let texels = buffer.read()?.as_chunks::<4>().0.to_vec();
+        Ok((texels, width))
+    }
     #[doc(hidden)]
     pub fn debug_warp(&mut self, pair: &Pair) -> Result<Vec<u8>> {
         let flow = pair
