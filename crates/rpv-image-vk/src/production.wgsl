@@ -618,40 +618,43 @@ fn restore_deband_luma(lx:u32,ly:u32,at:vec2<u32>,size:vec2<u32>)->f32 {
  // Stable taps avoid introducing motion in an otherwise stationary flat area.
  var state=position^select(frame,0u,source_detail);
  let maximum=f32((1u<<params[8u])-1u);
- let scale=f32(1u<<(params[8u]-8u));
  let high=vec2<i32>(size)-vec2(1);
  let origin=vec2<i32>(at);
  let centre=dering_tile[(ly+3u)*22u+(lx+3u)];
  let own_hf=dering_grad[(ly+2u)*20u+(lx+2u)].x;
  var res=centre;
- var vsum=0.0;var vsq=0.0;
- for(var oy=1u;oy<=5u;oy++) {
-  let row=(ly+oy)*22u+lx;
-  for(var ox=1u;ox<=5u;ox++) {
-   let d=(dering_tile[row+ox]-centre)/scale;
-   vsum+=d;vsq+=d*d;
+ var w_mask=0.0;
+ if !(own_hf>=1.1) {
+  let scale=f32(1u<<(params[8u]-8u));
+  var vsum=0.0;var vsq=0.0;
+  for(var oy=1u;oy<=5u;oy++) {
+   let row=(ly+oy)*22u+lx;
+   for(var ox=1u;ox<=5u;ox++) {
+    let d=(dering_tile[row+ox]-centre)/scale;
+    vsum+=d;vsq+=d*d;
+   }
   }
- }
- let mean=vsum/25.0;
- let var5=max(vsq/25.0-mean*mean,0.0);
- let base_x=i32((at.x/16u)*16u)-2;
- let base_y=i32((at.y/8u)*8u)-2;
- var hf_sum=0.0;
- for(var oy=-2;oy<=2;oy++) {
-  let hy=u32(clamp(origin.y+oy,0,high.y)-base_y);
-  for(var ox=-2;ox<=2;ox++) {
-   let hx=u32(clamp(origin.x+ox,0,high.x)-base_x);
-   hf_sum+=dering_grad[hy*20u+hx].x;
+  let mean=vsum/25.0;
+  let var5=max(vsq/25.0-mean*mean,0.0);
+  let base_x=i32((at.x/16u)*16u)-2;
+  let base_y=i32((at.y/8u)*8u)-2;
+  var hf_sum=0.0;
+  for(var oy=-2;oy<=2;oy++) {
+   let hy=u32(clamp(origin.y+oy,0,high.y)-base_y);
+   for(var ox=-2;ox<=2;ox++) {
+    let hx=u32(clamp(origin.x+ox,0,high.x)-base_x);
+    hf_sum+=dering_grad[hy*20u+hx].x;
+   }
   }
+  let hf5=hf_sum/25.0;
+  let fl=deband_raw_floor(centre/scale+mean);
+  let hf_hi=clamp(0.28-0.10*max(fl-0.4,0.0),0.14,0.28);
+  let hf_lo=0.45*hf_hi;
+  let w_grain=clamp((hf_hi-hf5)/(hf_hi-hf_lo),0.0,1.0);
+  let w_var=clamp((3.5-var5)/1.5,0.0,1.0);
+  let w_iso=clamp((1.1-own_hf)/0.6,0.0,1.0);
+  w_mask=w_grain*w_var*w_iso*select(1.0,0.25,source_detail);
  }
- let hf5=hf_sum/25.0;
- let fl=deband_raw_floor(centre/scale+mean);
- let hf_hi=clamp(0.28-0.10*max(fl-0.4,0.0),0.14,0.28);
- let hf_lo=0.45*hf_hi;
- let w_grain=clamp((hf_hi-hf5)/(hf_hi-hf_lo),0.0,1.0);
- let w_var=clamp((3.5-var5)/1.5,0.0,1.0);
- let w_iso=clamp((1.1-own_hf)/0.6,0.0,1.0);
- let w_mask=w_grain*w_var*w_iso*select(1.0,0.25,source_detail);
  // Always advance pass-1 PRNG twice so synthetic grain matches deferred_deband_grain.
  let r1a=restore_random(&state);
  let r1b=restore_random(&state);
