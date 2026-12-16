@@ -154,7 +154,9 @@ fn copy_plane(src: &[u8], stride: usize, row: usize, height: usize, dst: &mut [u
 pub fn write_into_slice(frame: &VideoFrame, dst: &mut [u8]) -> Result<(UploadLayout, usize)> {
     let (layout, total) = layout_of(frame)?;
     if dst.len() < total {
-        return Err(Error::Invalid("planar staging destination too small".into()));
+        return Err(Error::Invalid(
+            "planar staging destination too small".into(),
+        ));
     }
     let comp = if layout.depth == 8 { 1 } else { 2 };
     let packed = matches!(frame.format, PixelFormat::Nv12 | PixelFormat::P010);
@@ -163,7 +165,13 @@ pub fn write_into_slice(frame: &VideoFrame, dst: &mut [u8]) -> Result<(UploadLay
         let y_row = layout.widths[0] as usize * comp;
         let y_h = layout.heights[0] as usize;
         let y_bytes = y_row * y_h;
-        copy_plane(&y_plane.data, y_plane.stride, y_row, y_h, &mut dst[..y_bytes]);
+        copy_plane(
+            &y_plane.data,
+            y_plane.stride,
+            y_row,
+            y_h,
+            &mut dst[..y_bytes],
+        );
         dst[y_bytes..layout.offsets[1] as usize].fill(0);
         let uv_plane = &frame.planes[1];
         let cw = layout.widths[1] as usize;

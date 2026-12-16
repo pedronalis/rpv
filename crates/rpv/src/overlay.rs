@@ -44,7 +44,12 @@ impl TextRenderer {
         let attachments: std::sync::Arc<[(String, std::sync::Arc<[u8]>)]> = std::sync::Arc::from(
             attachments
                 .iter()
-                .map(|a| (a.name.clone(), std::sync::Arc::<[u8]>::from(a.data.as_slice())))
+                .map(|a| {
+                    (
+                        a.name.clone(),
+                        std::sync::Arc::<[u8]>::from(a.data.as_slice()),
+                    )
+                })
                 .collect::<Vec<_>>(),
         );
         Self::new_shared(attachments, override_font)
@@ -391,7 +396,11 @@ impl OverlayThread {
 
     pub fn new_shared(attachments: SharedAttachments, font: Option<&std::path::Path>) -> Self {
         let owned_font = font.map(std::path::Path::to_path_buf);
-        let latest_attachments = Arc::new(Mutex::new((0u64, Arc::clone(&attachments), owned_font.clone())));
+        let latest_attachments = Arc::new(Mutex::new((
+            0u64,
+            Arc::clone(&attachments),
+            owned_font.clone(),
+        )));
         let worker_attachments = Arc::clone(&latest_attachments);
         let (jobs, input) = mpsc::sync_channel::<Job>(1);
         let (output, replies) = mpsc::channel();
@@ -699,12 +708,20 @@ mod interface_tests {
             thread::yield_now();
         }
         assert_eq!(worker.times.read().0, 1);
-        assert!(worker.request_key(&key, "Ep 1", 640, 360, 360, None).is_some());
+        assert!(
+            worker
+                .request_key(&key, "Ep 1", 640, 360, 360, None)
+                .is_some()
+        );
 
         worker.set_attachments(Arc::default(), None);
         assert_eq!(worker.generation, 1);
         // Cache was cleared, so requesting the same key returns None until re-packed.
-        assert!(worker.request_key(&key, "Ep 2", 640, 360, 360, None).is_none());
+        assert!(
+            worker
+                .request_key(&key, "Ep 2", 640, 360, 360, None)
+                .is_none()
+        );
         loop {
             if let Some(res) = worker.request_key(&key, "Ep 2", 640, 360, 360, None) {
                 assert!(res.is_ok());

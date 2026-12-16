@@ -886,13 +886,8 @@ fn open_in_background(
     let mut removal = cadence.is_some();
     let defer_video = !removal && hwdec && video_ctx.is_none();
     let device_ctx = (!removal && hwdec).then_some(video_ctx.as_ref()).flatten();
-    let mut p = rpv::playback::Playback::open_with_options(
-        &path,
-        &prefs,
-        defer_video,
-        device_ctx,
-    )
-    .map_err(e)?;
+    let mut p = rpv::playback::Playback::open_with_options(&path, &prefs, defer_video, device_ctx)
+        .map_err(e)?;
     let frame_step_ns = cadence
         .as_ref()
         .map(|c| (c.step * 1e9) as u64)
@@ -4578,10 +4573,7 @@ impl App {
                 .as_deref()
                 .filter(|o| o.size == (screen.width, screen.height))
                 .map(|o| o.words.as_slice());
-            if !gpu.output_hdr()
-                && self.opts.dump_frame.is_none()
-                && self.proof_dump.is_none()
-            {
+            if !gpu.output_hdr() && self.opts.dump_frame.is_none() && self.proof_dump.is_none() {
                 gpu.lock_shift = None;
                 gpu.draw_black_with_overlay(overlay_words)
             } else {
@@ -4606,10 +4598,7 @@ impl App {
             if let Some(window) = &self.window {
                 window.set_cursor_visible(true);
             }
-            if !gpu.output_hdr()
-                && self.opts.dump_frame.is_none()
-                && self.proof_dump.is_none()
-            {
+            if !gpu.output_hdr() && self.opts.dump_frame.is_none() && self.proof_dump.is_none() {
                 gpu.lock_shift = None;
                 gpu.draw_black_with_overlay(None)
             } else {
@@ -5245,7 +5234,10 @@ fn fill_stats(
     stats.interp_off = off;
     stats.interp_preparing = interp.preparing();
     gpu.fill_stats(stats);
-    if !said.as_ref().is_some_and(|prev| stats.matches_state_key(prev)) {
+    if !said
+        .as_ref()
+        .is_some_and(|prev| stats.matches_state_key(prev))
+    {
         let state = stats.state();
         eprintln!("rpv: stats {state}");
         *said = Some(stats.state_key());
@@ -6387,11 +6379,7 @@ fn main() -> ExitCode {
         && app.playback.is_none()
         && let Some(path) = app.opts.file.clone()
     {
-        let start = match app
-            .home
-            .as_ref()
-            .and_then(|h| h.positions.first().cloned())
-        {
+        let start = match app.home.as_ref().and_then(|h| h.positions.first().cloned()) {
             Some(position) => Start::At {
                 position,
                 paused: true,

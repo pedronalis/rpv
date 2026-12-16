@@ -1417,8 +1417,8 @@ impl Gpu {
             let dst_props = self
                 .instance
                 .get_physical_device_format_properties(self.pdev, dst_fmt);
-            let need_src =
-                vk::FormatFeatureFlags::BLIT_SRC | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR;
+            let need_src = vk::FormatFeatureFlags::BLIT_SRC
+                | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR;
             if !src_props.optimal_tiling_features.contains(need_src)
                 || !dst_props
                     .optimal_tiling_features
@@ -1463,8 +1463,10 @@ impl Gpu {
                     .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
                     .image(dst_img)
                     .subresource_range(COLOR_RANGE);
-                self.device
-                    .cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(&[to_dst]));
+                self.device.cmd_pipeline_barrier2(
+                    cb,
+                    &vk::DependencyInfo::default().image_memory_barriers(&[to_dst]),
+                );
                 let layers = vk::ImageSubresourceLayers::default()
                     .aspect_mask(vk::ImageAspectFlags::COLOR)
                     .layer_count(1);
@@ -1509,8 +1511,10 @@ impl Gpu {
                     .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
                     .image(dst_img)
                     .subresource_range(COLOR_RANGE);
-                self.device
-                    .cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(&[to_src]));
+                self.device.cmd_pipeline_barrier2(
+                    cb,
+                    &vk::DependencyInfo::default().image_memory_barriers(&[to_src]),
+                );
                 self.device.cmd_copy_image_to_buffer(
                     cb,
                     dst_img,
@@ -1526,11 +1530,12 @@ impl Gpu {
                 );
                 self.device.cmd_pipeline_barrier2(
                     cb,
-                    &vk::DependencyInfo::default().memory_barriers(&[vk::MemoryBarrier2::default()
-                        .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
-                        .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-                        .dst_stage_mask(vk::PipelineStageFlags2::HOST)
-                        .dst_access_mask(vk::AccessFlags2::HOST_READ)]),
+                    &vk::DependencyInfo::default().memory_barriers(&[vk::MemoryBarrier2::default(
+                    )
+                    .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                    .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+                    .dst_access_mask(vk::AccessFlags2::HOST_READ)]),
                 );
                 self.device.end_command_buffer(cb)?;
                 self.reset_and_submit_slot(
@@ -1550,7 +1555,7 @@ impl Gpu {
                 )?;
                 let bgra = std::slice::from_raw_parts(mapped.cast::<u8>(), byte_size as usize);
                 let mut rgb = Vec::with_capacity((pw * ph * 3) as usize);
-                for px in bgra.chunks_exact(4) {
+                for px in bgra.as_chunks::<4>().0 {
                     rgb.extend_from_slice(&[px[2], px[1], px[0]]);
                 }
                 self.device.unmap_memory(readback.memory);

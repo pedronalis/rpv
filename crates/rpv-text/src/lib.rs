@@ -433,8 +433,8 @@ impl Atlas {
         }
         let packed_words = self.alpha.len() / 4;
         words.reserve(packed_words);
-        for chunk in self.alpha.chunks_exact(4) {
-            words.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        for chunk in self.alpha.as_chunks::<4>().0 {
+            words.push(u32::from_le_bytes(*chunk));
         }
         words
     }

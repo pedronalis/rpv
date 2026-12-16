@@ -534,7 +534,9 @@ impl Playback {
                 self.eof = true;
                 self.duration = duration;
             }
-            Output::Tracks(generation, sub_gen, audio, subtitle) if generation == self.generation => {
+            Output::Tracks(generation, sub_gen, audio, subtitle)
+                if generation == self.generation =>
+            {
                 self.audio_index = audio;
                 if sub_gen == self.subtitle_generation {
                     self.subtitle_index = subtitle;
@@ -1614,7 +1616,10 @@ mod scan_over_tests {
             playback.advance(0.0).unwrap();
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        assert!(!playback.pending.is_empty(), "expected buffered video frames");
+        assert!(
+            !playback.pending.is_empty(),
+            "expected buffered video frames"
+        );
         let clock_before = playback.audio.clock();
         let gen_before = playback.generation;
         playback.select_subtitle(Some(sub_idx)).unwrap();
@@ -1631,7 +1636,10 @@ mod scan_over_tests {
         playback.select_subtitle(None).unwrap();
         assert!(playback.seeking().is_none(), "live disable must not seek");
         assert_eq!(playback.generation, gen_before);
-        assert!(playback.cues.is_empty(), "live disable must clear cues at once");
+        assert!(
+            playback.cues.is_empty(),
+            "live disable must clear cues at once"
+        );
         assert_eq!(playback.pending.len(), queued_before_off);
         assert!((playback.audio.clock() - clock_before).abs() < 1e-6);
     }

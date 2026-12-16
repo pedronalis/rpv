@@ -4594,8 +4594,7 @@ impl Gpu {
         let linear_overlay = !self.subtitle_frame.images.is_empty() || osd_linear;
         let has_interface =
             self.interface_after_encode() && overlay.is_some_and(super::osd::has_interface_items);
-        let overlay_token =
-            self.quality_overlay_epoch.wrapping_mul(2) | u64::from(linear_overlay);
+        let overlay_token = self.quality_overlay_epoch.wrapping_mul(2) | u64::from(linear_overlay);
         let ahead = rpv::interp::chain_ahead() && !self.paired_engaged();
         let source_ns = self
             .metadata
@@ -4974,12 +4973,7 @@ impl Gpu {
             }
             self.neural_pump(&key);
             self.start_ahead();
-            if hold
-                && !redraw
-                && !self.must_present
-                && !self.overlay_dirty
-                && self.neural_idle()
-            {
+            if hold && !redraw && !self.must_present && !self.overlay_dirty && self.neural_idle() {
                 self.still = true;
                 self.missed.hold(self.present_id + 1);
                 return Ok(vec![]);

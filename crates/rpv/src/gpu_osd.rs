@@ -644,86 +644,86 @@ impl Gpu {
             return Ok(false);
         };
         let e = self.sc.extent;
-            let attachment = (
-                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-                vk::AccessFlags2::COLOR_ATTACHMENT_READ | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-            );
-            let transfer = (
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                vk::PipelineStageFlags2::TRANSFER,
-                vk::AccessFlags2::TRANSFER_WRITE,
-            );
-            unsafe {
-                barrier(&self.device, cb, image, transfer, attachment);
-                let att = [vk::RenderingAttachmentInfo::default()
-                    .image_view(view)
-                    .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                    .load_op(vk::AttachmentLoadOp::LOAD)
-                    .store_op(vk::AttachmentStoreOp::STORE)];
-                self.device.cmd_begin_rendering(
-                    cb,
-                    &vk::RenderingInfo::default()
-                        .render_area(vk::Rect2D {
-                            offset: Default::default(),
-                            extent: e,
-                        })
-                        .layer_count(1)
-                        .color_attachments(&att),
-                );
-                self.device.cmd_set_viewport(
-                    cb,
-                    0,
-                    &[vk::Viewport {
-                        x: 0.0,
-                        y: 0.0,
-                        width: e.width as f32,
-                        height: e.height as f32,
-                        min_depth: 0.0,
-                        max_depth: 1.0,
-                    }],
-                );
-                self.device.cmd_set_scissor(
-                    cb,
-                    0,
-                    &[vk::Rect2D {
+        let attachment = (
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+            vk::AccessFlags2::COLOR_ATTACHMENT_READ | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+        );
+        let transfer = (
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            vk::PipelineStageFlags2::TRANSFER,
+            vk::AccessFlags2::TRANSFER_WRITE,
+        );
+        unsafe {
+            barrier(&self.device, cb, image, transfer, attachment);
+            let att = [vk::RenderingAttachmentInfo::default()
+                .image_view(view)
+                .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .load_op(vk::AttachmentLoadOp::LOAD)
+                .store_op(vk::AttachmentStoreOp::STORE)];
+            self.device.cmd_begin_rendering(
+                cb,
+                &vk::RenderingInfo::default()
+                    .render_area(vk::Rect2D {
                         offset: Default::default(),
                         extent: e,
-                    }],
-                );
-                self.device
-                    .cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, pipeline);
-                self.device.cmd_bind_descriptor_sets(
-                    cb,
-                    vk::PipelineBindPoint::GRAPHICS,
-                    osd.layout,
-                    0,
-                    &[osd.sets[self.frame]],
-                    &[],
-                );
-                let params = self.osd_params(INTERFACE_KINDS);
-                self.device.cmd_push_constants(
-                    cb,
-                    osd.layout,
-                    vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
-                    0,
-                    std::slice::from_raw_parts(params.as_ptr().cast::<u8>(), 24),
-                );
-                self.device.cmd_draw(cb, 6, osd.count, 0, 0);
-                self.device.cmd_end_rendering(cb);
-                barrier(
-                    &self.device,
-                    cb,
-                    image,
-                    attachment,
-                    (
-                        vk::ImageLayout::PRESENT_SRC_KHR,
-                        vk::PipelineStageFlags2::NONE,
-                        vk::AccessFlags2::NONE,
-                    ),
-                );
-            }
-            Ok(true)
+                    })
+                    .layer_count(1)
+                    .color_attachments(&att),
+            );
+            self.device.cmd_set_viewport(
+                cb,
+                0,
+                &[vk::Viewport {
+                    x: 0.0,
+                    y: 0.0,
+                    width: e.width as f32,
+                    height: e.height as f32,
+                    min_depth: 0.0,
+                    max_depth: 1.0,
+                }],
+            );
+            self.device.cmd_set_scissor(
+                cb,
+                0,
+                &[vk::Rect2D {
+                    offset: Default::default(),
+                    extent: e,
+                }],
+            );
+            self.device
+                .cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, pipeline);
+            self.device.cmd_bind_descriptor_sets(
+                cb,
+                vk::PipelineBindPoint::GRAPHICS,
+                osd.layout,
+                0,
+                &[osd.sets[self.frame]],
+                &[],
+            );
+            let params = self.osd_params(INTERFACE_KINDS);
+            self.device.cmd_push_constants(
+                cb,
+                osd.layout,
+                vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                0,
+                std::slice::from_raw_parts(params.as_ptr().cast::<u8>(), 24),
+            );
+            self.device.cmd_draw(cb, 6, osd.count, 0, 0);
+            self.device.cmd_end_rendering(cb);
+            barrier(
+                &self.device,
+                cb,
+                image,
+                attachment,
+                (
+                    vk::ImageLayout::PRESENT_SRC_KHR,
+                    vk::PipelineStageFlags2::NONE,
+                    vk::AccessFlags2::NONE,
+                ),
+            );
+        }
+        Ok(true)
     }
     pub(super) fn draw_osd(
         &self,

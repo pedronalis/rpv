@@ -20,6 +20,9 @@ const KIND_SHAPE: u32 = 2;
 const KIND_GLYPH: u32 = 3;
 const KIND_PICTURE: u32 = 4;
 
+type ScaledPictureCache =
+    std::sync::Arc<std::sync::Mutex<Option<(u32, u32, std::sync::Arc<[u32]>)>>>;
+
 /// A small picture the interface shows, like the last frame seen of a recent file: `width` x
 /// `height` straight-alpha colors in the OSD packing ([`rgba`]), row by row.
 #[derive(Clone)]
@@ -27,7 +30,7 @@ pub struct Picture {
     pub width: u32,
     pub height: u32,
     pub pixels: std::sync::Arc<[u32]>,
-    scaled_cache: std::sync::Arc<std::sync::Mutex<Option<(u32, u32, std::sync::Arc<[u32]>)>>>,
+    scaled_cache: ScaledPictureCache,
 }
 
 impl Picture {
@@ -791,7 +794,9 @@ impl Canvas {
         }
         if strips > ATLAS_ROWS * 4 {
             let strip_list: Vec<u32> = sources.iter().map(strips_for).collect();
-            return Err(format!("interface atlas exceeds strip limit: {strip_list:?}"));
+            return Err(format!(
+                "interface atlas exceeds strip limit: {strip_list:?}"
+            ));
         }
         let strip_words = (ATLAS_WIDTH / 4) as usize;
         let mut words =
@@ -812,8 +817,8 @@ impl Canvas {
             }
         }
         let extend_packed = |out: &mut Vec<u32>, alpha: &[u8]| {
-            for c in alpha.chunks_exact(4) {
-                out.push(u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+            for c in alpha.as_chunks::<4>().0 {
+                out.push(u32::from_le_bytes(*c));
             }
         };
         for source in &sources {
@@ -882,8 +887,7 @@ pub fn merge(below: &[u32], above: &[u32]) -> Result<Vec<u32>, String> {
     let (count_below, items_below) = parts(below)?;
     let (count_above, items_above) = parts(above)?;
     let strips_below = ((below.len() - items_below) / strip_words) as u32;
-    if strips_below as usize + (above.len() - items_above) / strip_words
-        > (ATLAS_ROWS * 4) as usize
+    if strips_below as usize + (above.len() - items_above) / strip_words > (ATLAS_ROWS * 4) as usize
     {
         return Err("interface atlas exceeds strip limit".into());
     }
@@ -1139,12 +1143,7 @@ mod tests {
             let start = 2 + 8 * words[1] as usize;
             words[start..]
                 .iter()
-                .map(|&w| {
-                    w.to_le_bytes()
-                        .into_iter()
-                        .map(u64::from)
-                        .sum::<u64>()
-                })
+                .map(|&w| w.to_le_bytes().into_iter().map(u64::from).sum::<u64>())
                 .sum::<u64>()
         };
         let heavy = TextStyle::new(44.0, 700.0, white(1.0));

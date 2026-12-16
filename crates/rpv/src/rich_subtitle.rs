@@ -353,16 +353,15 @@ fn render(input: mpsc::Receiver<Job>, output: mpsc::SyncSender<Ready>) {
     }
     let Ok(mut job) = input.recv() else { return };
     let mut renderer: Option<rpv_assrender::Renderer> = None;
-    let mut config: Option<(
-        String,
-        Option<crate::sub_style::Forced>,
-        Arc<[(String, Arc<[u8]>)]>,
-    )> = None;
-    let mut cached_fonts: Option<(
-        Arc<[(String, Arc<[u8]>)]>,
+    type SharedAttachments = Arc<[(String, Arc<[u8]>)]>;
+    type SubtitleConfig = (String, Option<crate::sub_style::Forced>, SharedAttachments);
+    type CachedFonts = (
+        SharedAttachments,
         Vec<rpv_ass::Font>,
         rpv_assrender::FontSelector,
-    )> = None;
+    );
+    let mut config: Option<SubtitleConfig> = None;
+    let mut cached_fonts: Option<CachedFonts> = None;
     let mut frame_size = None;
     let mut generation = None;
     let mut scene = None;

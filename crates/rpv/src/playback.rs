@@ -1491,11 +1491,31 @@ mod seek_parity_tests {
     #[test]
     fn skipping_pre_target_audio_during_seek_preserves_exact_samples() {
         for (rel, times, expect_skip_eligible) in [
-            ("../../test-data/matrix-av1-aac.mkv", [1.5].as_slice(), false),
-            ("../../test-data/matrix-h264-ac3.mkv", [1.5].as_slice(), false),
-            ("../../test-data/matrix-h264-eac3.mkv", [1.5].as_slice(), false),
-            ("../../test-data/matrix-h264-flac.mkv", [1.5].as_slice(), true),
-            ("../../test-data/matrix-h264-libopus.mkv", [1.5].as_slice(), false),
+            (
+                "../../test-data/matrix-av1-aac.mkv",
+                [1.5].as_slice(),
+                false,
+            ),
+            (
+                "../../test-data/matrix-h264-ac3.mkv",
+                [1.5].as_slice(),
+                false,
+            ),
+            (
+                "../../test-data/matrix-h264-eac3.mkv",
+                [1.5].as_slice(),
+                false,
+            ),
+            (
+                "../../test-data/matrix-h264-flac.mkv",
+                [1.5].as_slice(),
+                true,
+            ),
+            (
+                "../../test-data/matrix-h264-libopus.mkv",
+                [1.5].as_slice(),
+                false,
+            ),
             ("../../test-data/mp4-mp3.mp4", [1.0].as_slice(), false),
             ("../../test-data/mp4-alac.mp4", [1.0].as_slice(), true),
             ("../../test-data/pcm16be.mka", [1.0].as_slice(), true),
@@ -1528,11 +1548,7 @@ mod seek_parity_tests {
                 let b = full.audio.control().test_queued_samples();
                 let n = a.len().min(b.len());
                 assert!(n >= 9_600, "{rel} at {t}s produced only {n} shared samples");
-                assert_eq!(
-                    a[..n],
-                    b[..n],
-                    "{rel} at {t}s audio sample parity mismatch"
-                );
+                assert_eq!(a[..n], b[..n], "{rel} at {t}s audio sample parity mismatch");
             }
         }
     }

@@ -1366,9 +1366,9 @@ impl Pipeline {
     /// rather than triggering a host-side copy from write-combined VRAM).
     pub fn retained_cpu_needs_slot_copy(&self) -> bool {
         self.params[10] != 0
-            && self
-                .cpu_upload_slot
-                .is_some_and(|(src, len)| len > 0 && self.upload_buffers[src] != self.active_upload_buf())
+            && self.cpu_upload_slot.is_some_and(|(src, len)| {
+                len > 0 && self.upload_buffers[src] != self.active_upload_buf()
+            })
     }
     /// True when dual-endpoint cold-start slot `2` aliases either frame-in-flight slot.
     pub fn shared_dual_slot(&self, cpu_upload: bool) -> bool {

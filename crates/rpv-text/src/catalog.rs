@@ -705,7 +705,8 @@ fn save_disk_cache(cache_path: &FilePath, files: &BTreeMap<PathBuf, FontFile>) {
                 }
                 None => write_u8(&mut w, 0)?,
             }
-            let nfaces = u32::try_from(faces.len()).map_err(|_| std::io::ErrorKind::InvalidInput)?;
+            let nfaces =
+                u32::try_from(faces.len()).map_err(|_| std::io::ErrorKind::InvalidInput)?;
             write_u32(&mut w, nfaces)?;
             let mut prev: Option<(u32, &Arc<[u32]>)> = None;
             for face in faces {
@@ -846,9 +847,7 @@ fn load_disk_cache(cache_path: &FilePath) -> BTreeMap<PathBuf, FontFile> {
                         };
                         let cnt_usize = cnt as usize;
                         total = total.saturating_add(cnt_usize);
-                        if total > 1_200_000
-                            || (cnt > 0 && start.checked_add(cnt - 1).is_none())
-                        {
+                        if total > 1_200_000 || (cnt > 0 && start.checked_add(cnt - 1).is_none()) {
                             return BTreeMap::new();
                         }
                         expanded.reserve(cnt_usize);
@@ -860,20 +859,13 @@ fn load_disk_cache(cache_path: &FilePath) -> BTreeMap<PathBuf, FontFile> {
                 }
                 _ => return BTreeMap::new(),
             };
-            let (
-                Ok(name),
-                Ok(families),
-                Ok(fullnames),
-                Ok(postscript_names),
-                Ok(has_ps),
-            ) = (
+            let (Ok(name), Ok(families), Ok(fullnames), Ok(postscript_names), Ok(has_ps)) = (
                 read_str(&mut r),
                 read_str_list(&mut r),
                 read_str_list(&mut r),
                 read_str_list(&mut r),
                 read_u8(&mut r),
-            )
-            else {
+            ) else {
                 return BTreeMap::new();
             };
             let postscript = if has_ps == 1 {
@@ -1106,16 +1098,19 @@ impl Catalog {
                     (0..misses.len()).map(|_| Mutex::new(None)).collect();
                 std::thread::scope(|scope| {
                     for _ in 0..threads {
-                        scope.spawn(|| loop {
-                            let idx = next.fetch_add(1, Ordering::Relaxed);
-                            if idx >= misses.len() {
-                                break;
-                            }
-                            let (ref path, len, _) = misses[idx];
-                            if let Some(parsed_faces) = file_faces(path, len) {
-                                let shared: Vec<Arc<Face>> =
-                                    parsed_faces.into_iter().map(Arc::new).collect();
-                                *out[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(shared);
+                        scope.spawn(|| {
+                            loop {
+                                let idx = next.fetch_add(1, Ordering::Relaxed);
+                                if idx >= misses.len() {
+                                    break;
+                                }
+                                let (ref path, len, _) = misses[idx];
+                                if let Some(parsed_faces) = file_faces(path, len) {
+                                    let shared: Vec<Arc<Face>> =
+                                        parsed_faces.into_iter().map(Arc::new).collect();
+                                    *out[idx].lock().unwrap_or_else(|e| e.into_inner()) =
+                                        Some(shared);
+                                }
                             }
                         });
                     }
