@@ -922,6 +922,8 @@ struct Sliced {
     hold: usize,
     upload: usize,
     params: usize,
+    /// The pending pipeline's first prepass must transition its work image.
+    needs_work_image_layout: bool,
     hold_id: Option<u64>,
     /// The frame on screen is drawn without the network (1x only: the classic stages run).
     bypass: bool,
@@ -2829,6 +2831,7 @@ impl Pipeline {
             hold,
             upload,
             params: slice_params,
+            needs_work_image_layout: false,
             hold_id: None,
             bypass: false,
             ping_pong,
@@ -2910,14 +2913,24 @@ impl Pipeline {
         self.write_set(15, self.sliced_set, source, upload, params_buf);
         Ok(())
     }
+    /// Schedules the work-image transition for the first slice of a new pipeline.
+    /// Call after enabling slicing when the slice will be submitted before the first video draw.
+    pub fn sliced_start_before_first_draw(&mut self) {
+        if let Some(s) = &mut self.sliced {
+            s.needs_work_image_layout = true;
+        }
+    }
     /// Records one slice of the network for the next frame; the first also converts its planes
     /// into the network input. Record it after the frame's own stages, or in a command buffer of
     /// its own submitted after theirs (the barriers here order it against everything submitted
     /// before, in the same queue): it reads and writes only the network's own buffers and, with
     /// the first slice, the parameters and the next frame's planes, never the held output. The
-    /// parameters must not be rewritten until the first slice has completed.
+    /// parameters must not be rewritten until the first slice has completed. A first slice scheduled
+    /// by [`Self::sliced_start_before_first_draw`] transitions the work image in this command buffer.
+    /// Call [`Self::sliced_first_submitted`] after the queue accepts that command buffer.
     /// # Safety
-    /// As `record_video`.
+    /// As `record_video`. When recording the transition scheduled by
+    /// [`Self::sliced_start_before_first_draw`], the work image must have no earlier submitted use.
     pub unsafe fn sliced_record(
         &mut self,
         cb: vk::CommandBuffer,
@@ -2932,6 +2945,22 @@ impl Pipeline {
             s.dup_check_pending = skip;
             s.dup_reused = false;
             self.nn_in_matches_held = false;
+            if s.needs_work_image_layout {
+                // Pass 15's descriptors include image 0 even when the source planes are GPU images.
+                unsafe {
+                    image_barrier(
+                        self.owner.device(),
+                        cb,
+                        self.images[0].handle,
+                        vk::ImageLayout::UNDEFINED,
+                        vk::ImageLayout::GENERAL,
+                        vk::PipelineStageFlags2::NONE,
+                        vk::AccessFlags2::NONE,
+                        vk::PipelineStageFlags2::COMPUTE_SHADER,
+                        vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
+                    );
+                }
+            }
             skip
         } else {
             self.sliced.as_ref().is_some_and(|s| s.dup_check_pending)
@@ -2962,6 +2991,12 @@ impl Pipeline {
             Ok(())
         } else {
             unsafe { net.record(cb, steps) }
+        }
+    }
+    /// Commits the work-image transition after the queue has accepted the first slice.
+    pub fn sliced_first_submitted(&mut self) {
+        if let Some(s) = &mut self.sliced {
+            s.needs_work_image_layout = false;
         }
     }
     /// Checks after the first slice's fence completes whether the input tensor was 100%
@@ -5258,6 +5293,7 @@ mod tests {
             hold: 0,
             upload: 0,
             params: 0,
+            needs_work_image_layout: false,
             hold_id: None,
             bypass: true,
             ping_pong: false,
@@ -5324,6 +5360,7 @@ mod tests {
             hold: 0,
             upload: 0,
             params: 0,
+            needs_work_image_layout: false,
             hold_id: None,
             bypass: true,
             ping_pong: false,

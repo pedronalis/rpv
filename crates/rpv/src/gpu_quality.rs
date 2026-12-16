@@ -2071,7 +2071,13 @@ impl Gpu {
         {
             waits.push(decode_wait(g));
         }
-        unsafe { self.slice_send(slot, cb, fence, &waits, SliceOwner::Restore) }
+        unsafe { self.slice_send(slot, cb, fence, &waits, SliceOwner::Restore)? };
+        if step.first
+            && let Some(q) = &mut self.pending_2x
+        {
+            q.pipeline.sliced_first_submitted();
+        }
+        Ok(())
     }
     /// A slice slot with its command buffer reset and begun (the slots are made on first use).
     unsafe fn slice_begin(&mut self) -> Res<(usize, vk::CommandBuffer, vk::Fence)> {
@@ -3840,6 +3846,7 @@ impl Gpu {
             prepared,
         ) && q.pipeline.sliced_is_ping_pong()
         {
+            q.pipeline.sliced_start_before_first_draw();
             self.quality_neural
                 .cache_prepared_shaders(q.pipeline.prepared_shaders());
             q.pipeline.set_slot(self.frame);
