@@ -1487,6 +1487,21 @@ fn parse_description(
                         info.codec = codec;
                         info.extradata = extra;
                     }
+                    // `enda` with a low byte of 1 marks little-endian samples (FFmpeg's
+                    // mov_read_enda): what FFmpeg itself writes for `in24`/`in32`/`fl32`/`fl64`.
+                    if &nested.kind == b"enda"
+                        && be(nested.data, 0, 2).is_ok_and(|v| v & 0xff == 1)
+                        && let Codec::Other(name) = &mut info.codec
+                        && let Some(le) = match name.as_str() {
+                            "pcm_s24be" => Some("pcm_s24le"),
+                            "pcm_s32be" => Some("pcm_s32le"),
+                            "pcm_f32be" => Some("pcm_f32le"),
+                            "pcm_f64be" => Some("pcm_f64le"),
+                            _ => None,
+                        }
+                    {
+                        *name = le.into();
+                    }
                 }
             }
             b"dOps" => {
@@ -2537,6 +2552,52 @@ mod tests {
         parse_description(&stsd[8..], 90000, &mut info, &mut meta, &mut dv, &mut shape).unwrap();
         assert_eq!(info.codec, Codec::Hevc);
         assert_eq!(dv, Some(5));
+    }
+
+    #[test]
+    fn quicktime_pcm_follows_the_enda_byte_order() {
+        // The v1 `in24` sound description FFmpeg writes for pcm_s24le, `wave`/`enda` included.
+        const IN24_LE: &str = "00000072696e3234000000000000000100010000000000000002001000000000\
+            bb8000000000000100000003000000060000000200000026776176650000000c66726d61696e3234\
+            0000000a656e646100010000000800000000000000186368616e0000000000650002000000000000\
+            0000";
+        let entry: Vec<u8> = (0..IN24_LE.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&IN24_LE[i..i + 2], 16).unwrap())
+            .collect();
+        let enda = entry.windows(4).position(|w| w == b"enda").unwrap() + 5;
+        let codec = |entry: &[u8]| {
+            let stsd = stsd_one(entry);
+            let mut info = StreamInfo {
+                index: 0,
+                kind: StreamKind::Audio,
+                codec: Codec::Other(String::new()),
+                time_base: Rational { num: 1, den: 48000 },
+                language: None,
+                title: None,
+                default: true,
+                forced: false,
+                extradata: vec![],
+                width: 0,
+                height: 0,
+                sample_rate: 0,
+                channels: 0,
+            };
+            let (mut meta, mut dv, mut shape) = (None, None, None);
+            parse_description(&stsd[8..], 48000, &mut info, &mut meta, &mut dv, &mut shape)
+                .unwrap();
+            assert_eq!((info.sample_rate, info.channels), (48000, 2));
+            info.codec
+        };
+        assert_eq!(codec(&entry), Codec::Other("pcm_s24le".into()));
+        // `enda` 0 (FFmpeg's pcm_s24be) and a camera's `in24` without `wave` stay big-endian.
+        let mut big = entry.clone();
+        big[enda] = 0;
+        assert_eq!(codec(&big), Codec::Other("pcm_s24be".into()));
+        assert_eq!(
+            codec(&audio_entry_v0(b"in24", 2, 48000, &[])),
+            Codec::Other("pcm_s24be".into())
+        );
     }
 
     #[test]
