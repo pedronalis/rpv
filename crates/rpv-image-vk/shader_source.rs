@@ -173,8 +173,7 @@ pub fn native_fma(words: &[u32]) -> Vec<u32> {
 #[allow(dead_code)]
 pub fn with_deblock(production: &str) -> String {
     let preload = "if dispatch.mode==1u {polar_preload_rgb(gid.xy,local);}";
-    let entry =
-        "if dispatch.mode==8u||dispatch.mode==9u||dispatch.mode==10u {restore_planes(at);return;}";
+    let entry = "if dispatch.mode==8u {restore_planes(at);return;}";
     assert_eq!(production.matches(preload).count(), 1);
     assert_eq!(production.matches(entry).count(), 1);
     format!(
@@ -193,8 +192,7 @@ pub fn with_deblock(production: &str) -> String {
 }
 pub fn with_denoise(production: &str) -> String {
     let preload = "if dispatch.mode==1u {polar_preload_rgb(gid.xy,local);}";
-    let entry =
-        "if dispatch.mode==8u||dispatch.mode==9u||dispatch.mode==10u {restore_planes(at);return;}";
+    let entry = "if dispatch.mode==8u {restore_planes(at);return;}";
     assert_eq!(production.matches(preload).count(), 1);
     assert_eq!(production.matches(entry).count(), 1);
     format!(
@@ -218,8 +216,7 @@ pub fn with_denoise(production: &str) -> String {
 /// text, so its code is byte-for-byte what it was.
 pub fn with_neural(production: &str) -> String {
     let preload = "if dispatch.mode==1u {polar_preload_rgb(gid.xy,local);}";
-    let entry =
-        "if dispatch.mode==8u||dispatch.mode==9u||dispatch.mode==10u {restore_planes(at);return;}";
+    let entry = "if dispatch.mode==8u {restore_planes(at);return;}";
     assert_eq!(production.matches(preload).count(), 1);
     assert_eq!(production.matches(entry).count(), 1);
     format!(
@@ -267,8 +264,7 @@ pub fn with_neural_upscale(neural_and_edge: &str) -> String {
 /// unmodified text, so its code is byte-for-byte what it was.
 pub fn with_edge(production: &str) -> String {
     let preload = "if dispatch.mode==1u {polar_preload_rgb(gid.xy,local);}";
-    let entry =
-        "if dispatch.mode==8u||dispatch.mode==9u||dispatch.mode==10u {restore_planes(at);return;}";
+    let entry = "if dispatch.mode==8u {restore_planes(at);return;}";
     assert_eq!(production.matches(preload).count(), 1);
     assert_eq!(production.matches(entry).count(), 1);
     format!(
@@ -317,37 +313,38 @@ pub fn without_dead_branches(module: &mut naga::Module) {
     use std::collections::HashSet;
     type Dead = HashSet<Handle<Expression>>;
     // Expressions a removed block defines: none of them can be used outside it.
+    fn defined_stmt(statement: &Statement, dead: &mut Dead) {
+        match statement {
+            Statement::Emit(range) => dead.extend(range.clone()),
+            Statement::Call {
+                result: Some(r), ..
+            }
+            | Statement::Atomic {
+                result: Some(r), ..
+            } => {
+                dead.insert(*r);
+            }
+            Statement::WorkGroupUniformLoad { result, .. } => {
+                dead.insert(*result);
+            }
+            Statement::If { accept, reject, .. } => {
+                defined(accept, dead);
+                defined(reject, dead);
+            }
+            Statement::Switch { cases, .. } => cases.iter().for_each(|c| defined(&c.body, dead)),
+            Statement::Block(inner) => defined(inner, dead),
+            Statement::Loop {
+                body, continuing, ..
+            } => {
+                defined(body, dead);
+                defined(continuing, dead);
+            }
+            _ => {}
+        }
+    }
     fn defined(b: &Block, dead: &mut Dead) {
         for statement in b.iter() {
-            match statement {
-                Statement::Emit(range) => dead.extend(range.clone()),
-                Statement::Call {
-                    result: Some(r), ..
-                }
-                | Statement::Atomic {
-                    result: Some(r), ..
-                } => {
-                    dead.insert(*r);
-                }
-                Statement::WorkGroupUniformLoad { result, .. } => {
-                    dead.insert(*result);
-                }
-                Statement::If { accept, reject, .. } => {
-                    defined(accept, dead);
-                    defined(reject, dead);
-                }
-                Statement::Switch { cases, .. } => {
-                    cases.iter().for_each(|c| defined(&c.body, dead))
-                }
-                Statement::Block(inner) => defined(inner, dead),
-                Statement::Loop {
-                    body, continuing, ..
-                } => {
-                    defined(body, dead);
-                    defined(continuing, dead);
-                }
-                _ => {}
-            }
+            defined_stmt(statement, dead);
         }
     }
     fn remove(b: &mut Block, dead: &mut Dead) {
@@ -437,22 +434,47 @@ pub fn without_dead_branches(module: &mut naga::Module) {
             _ => None,
         }
     }
+    fn block_returns(b: &Block) -> bool {
+        b.iter().any(stmt_returns)
+    }
+    fn stmt_returns(statement: &Statement) -> bool {
+        match statement {
+            Statement::Return { .. } => true,
+            Statement::Block(inner) => block_returns(inner),
+            Statement::If { accept, reject, .. } => block_returns(accept) && block_returns(reject),
+            Statement::Switch { cases, .. } => {
+                !cases.is_empty()
+                    && cases
+                        .iter()
+                        .all(|c| c.fall_through || block_returns(&c.body))
+            }
+            _ => false,
+        }
+    }
     fn block(b: &mut Block, expressions: &naga::Arena<Expression>, dead: &mut Dead) {
-        for (statement, _) in b.span_iter_mut() {
+        let mut cut_after = None;
+        for (idx, (statement, _)) in b.span_iter_mut().enumerate() {
             match statement {
                 Statement::If {
                     condition,
                     accept,
                     reject,
-                } => {
-                    match eval_const_bool(*condition, expressions) {
-                        Some(true) => remove(reject, dead),
-                        Some(false) => remove(accept, dead),
-                        None => {}
+                } => match eval_const_bool(*condition, expressions) {
+                    Some(true) => {
+                        remove(reject, dead);
+                        block(accept, expressions, dead);
+                        *statement = Statement::Block(std::mem::take(accept));
                     }
-                    block(accept, expressions, dead);
-                    block(reject, expressions, dead);
-                }
+                    Some(false) => {
+                        remove(accept, dead);
+                        block(reject, expressions, dead);
+                        *statement = Statement::Block(std::mem::take(reject));
+                    }
+                    None => {
+                        block(accept, expressions, dead);
+                        block(reject, expressions, dead);
+                    }
+                },
                 Statement::Switch { selector, cases } => {
                     let value = match expressions[*selector] {
                         Expression::Literal(Literal::U32(v)) => Some(SwitchValue::U32(v)),
@@ -487,6 +509,18 @@ pub fn without_dead_branches(module: &mut naga::Module) {
                 }
                 _ => {}
             }
+            if stmt_returns(statement) {
+                cut_after = Some(idx);
+                break;
+            }
+        }
+        if let Some(idx) = cut_after
+            && idx + 1 < b.len()
+        {
+            for statement in &b[idx + 1..] {
+                defined_stmt(statement, dead);
+            }
+            b.cull(idx + 1..);
         }
     }
     let functions = module.functions.iter_mut().map(|(_, f)| f);
@@ -499,11 +533,19 @@ pub fn without_dead_branches(module: &mut naga::Module) {
 }
 /// Freeze immutable pass/transfer selectors before the driver allocates registers.
 pub fn specialized(source: &str, mode: u32, transfer: u32) -> String {
-    assert!(mode < 18 || matches!(mode, 20 | 21 | 22 | 24 | 25 | 26));
+    assert!(mode < 18 || matches!(mode, 19 | 20 | 21 | 22 | 24 | 25 | 26));
     assert!([1, 4, 5, 6, 8, 13, 14, 15, 16, 18].contains(&transfer));
     let source = source
         .replace("dispatch.mode", &format!("{mode}u"))
-        .replace("params[130u]", &format!("{transfer}u"));
+        .replace("params[130u]", &format!("{transfer}u"))
+        .replace(
+            "if MODE_FUSES_HIST",
+            if matches!(mode, 0..=2) {
+                "if true"
+            } else {
+                "if false"
+            },
+        );
     // Histogram reduces fewer global atomics; conversion shares reconstructed
     // chroma over sixteen luma rows. Both keep all lanes at both barriers.
     if mode == 0 {
@@ -1995,5 +2037,126 @@ mod precise_tests {
             stages_checked > 0,
             "no stage module kept a precise helper to check"
         );
+    }
+    #[test]
+    fn pruned_passes_strip_dead_workgroup_memory_and_histogram() {
+        let base = production(
+            include_str!("src/kernels.wgsl"),
+            include_str!("src/production.wgsl"),
+        );
+        let deblock = with_deblock(&base);
+        let denoise = with_denoise(&base);
+        let edge = with_edge(&base);
+        let wg_names = |wgsl: &str| -> Vec<String> {
+            let mut module = naga::front::wgsl::parse_str(wgsl).unwrap();
+            without_dead_branches(&mut module);
+            naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::all(),
+            )
+            .validate(&module)
+            .unwrap();
+            module
+                .global_variables
+                .iter()
+                .filter(|(_, v)| v.space == naga::AddressSpace::WorkGroup)
+                .filter_map(|(_, v)| v.name.clone())
+                .collect()
+        };
+        for (mode, format) in [
+            (3, "rgba32float"),
+            (4, "rgba8unorm"),
+            (5, "rgba32float"),
+            (7, "rgba32float"),
+            (26, "rgba8unorm"),
+        ] {
+            let names = wg_names(&specialized(&base, mode, 1).replace("FORMAT", format));
+            assert!(
+                names.is_empty(),
+                "mode {mode} leaked workgroup globals: {names:?}"
+            );
+        }
+        let pass8 = wg_names(&specialized(&base, 8, 1).replace("FORMAT", "rgba32float"));
+        assert!(
+            !pass8
+                .iter()
+                .any(|n| n == "local_histogram" || n == "scale_tile")
+        );
+        let pass9 = wg_names(&specialized(&base, 9, 1).replace("FORMAT", "rgba32float"));
+        assert!(
+            !pass9
+                .iter()
+                .any(|n| matches!(n.as_str(), "local_histogram" | "scale_tile" | "dering_grad"))
+        );
+        assert!(pass9.iter().any(|n| n == "dering_tile"));
+        let pass10 = wg_names(&specialized(&base, 10, 1).replace("FORMAT", "rgba32float"));
+        assert!(
+            !pass10
+                .iter()
+                .any(|n| matches!(n.as_str(), "local_histogram" | "scale_tile"))
+        );
+        let pass11 = wg_names(&specialized(&denoise, 11, 1).replace("FORMAT", "rgba32float"));
+        assert_eq!(pass11, ["denoise_tile"]);
+        let pass12 = wg_names(&specialized(&denoise, 12, 1).replace("FORMAT", "rgba32float"));
+        assert!(!pass12.iter().any(|n| matches!(
+            n.as_str(),
+            "local_histogram" | "scale_tile" | "denoise_tile" | "guard_diff"
+        )));
+        let pass17 = wg_names(&specialized(&denoise, 17, 1).replace("FORMAT", "rgba32float"));
+        for forbidden in [
+            "local_histogram",
+            "scale_tile",
+            "dering_tile",
+            "dering_grad",
+        ] {
+            assert!(
+                !pass17.iter().any(|n| n == forbidden),
+                "pass-17 kept {forbidden}: {pass17:?}"
+            );
+        }
+        let pass13 = wg_names(&specialized(&edge, 13, 1).replace("FORMAT", "rgba32float"));
+        for forbidden in [
+            "local_histogram",
+            "scale_tile",
+            "dering_tile",
+            "dering_grad",
+        ] {
+            assert!(
+                !pass13.iter().any(|n| n == forbidden),
+                "pass-13 kept {forbidden}: {pass13:?}"
+            );
+        }
+        let pass20 = wg_names(&specialized(&deblock, 20, 1).replace("FORMAT", "rgba32float"));
+        for forbidden in [
+            "local_histogram",
+            "scale_tile",
+            "dering_tile",
+            "dering_grad",
+        ] {
+            assert!(
+                !pass20.iter().any(|n| n == forbidden),
+                "pass-20 kept {forbidden}: {pass20:?}"
+            );
+        }
+        let polar_enc =
+            wg_names(&specialized_pass1_polar_encode(&base).replace("FORMAT", "rgba8unorm"));
+        assert_eq!(polar_enc, ["polar_tile"]);
+        let scale_v_enc =
+            wg_names(&specialized_pass2_encode(&base).replace("FORMAT", "rgba8unorm"));
+        assert_eq!(scale_v_enc, ["scale_tile"]);
+        let convert_enc = wg_names(
+            &with_guided_chroma(&specialized(&base, 22, 1), false).replace("FORMAT", "rgba8unorm"),
+        );
+        for forbidden in [
+            "local_histogram",
+            "scale_tile",
+            "dering_tile",
+            "dering_grad",
+        ] {
+            assert!(
+                !convert_enc.iter().any(|n| n == forbidden),
+                "convert-encode kept {forbidden}: {convert_enc:?}"
+            );
+        }
     }
 }

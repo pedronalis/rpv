@@ -836,7 +836,7 @@ fn restore_planes(at:vec2<u32>) {
   base=region_base(8u);
   a=restore_clean(0u,vec2(x,at.y),0u,18u,lx_a,ly);
   b=restore_clean(0u,second,0u,18u,lx_b,ly);
- } else {
+ } else if dispatch.mode==8u {
   a=restore_deband_luma(lx_a,ly,vec2(x,at.y),size);
   b=restore_deband_luma(lx_b,ly,second,size);
  }
@@ -846,12 +846,14 @@ fn restore_planes(at:vec2<u32>) {
   var cb=0.0;var cr=0.0;
   if dispatch.mode==10u {let uv=restore_dering_chroma_pair(at,chroma);cb=uv.x;cr=uv.y;}
   else if dispatch.mode==9u {let cx=at.x%8u;let cy=at.y%8u;cb=restore_clean(1u,at,180u,10u,cx,cy);cr=restore_clean(2u,at,280u,10u,cx,cy);}
-  else if anime_source_detail() {cb=source_code(1u,at.x,at.y)/maximum;cr=source_code(2u,at.x,at.y)/maximum;}
-  else {
-   let chf=dering_grad[240u+(at.y%8u)*8u+(at.x%8u)];
-   let uv=restore_deband_chroma_pair(at,chroma,size,chf);
-   cb=uv.x;
-   cr=uv.y;
+  else if dispatch.mode==8u {
+   if anime_source_detail() {cb=source_code(1u,at.x,at.y)/maximum;cr=source_code(2u,at.x,at.y)/maximum;}
+   else {
+    let chf=dering_grad[240u+(at.y%8u)*8u+(at.x%8u)];
+    let uv=restore_deband_chroma_pair(at,chroma,size,chf);
+    cb=uv.x;
+    cr=uv.y;
+   }
   }
   restored[base+params[41u]+at.y*params[40u]+at.x]=pack2x16unorm(vec2(cb,cr));
  }
@@ -1732,6 +1734,7 @@ fn convert_source_samples(gid_xy:vec2<u32>,at:vec2<u32>)->mat3x2<f32> {
  }
  return samples;
 }
+const MODE_FUSES_HIST:bool=true;
 const HIST_WG:u32=64u;
 fn hist_clear(local:u32) {
  for(var bin=local;bin<256u;bin+=HIST_WG){atomicStore(&local_histogram[bin],0u);}
@@ -1761,18 +1764,23 @@ fn main(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(local_invocation_i
  if dispatch.mode==22u {wide_preload_uv(gid.xy,local);}
  if dispatch.mode==1u {polar_preload_rgb(gid.xy,local);}
  if dispatch.mode==24u {polar_preload_rgb(gid.xy,local);}
- if dispatch.mode==1u&&scale_tiled() {scale_preload(gid.xy,local,false);}
+ if dispatch.mode==1u {if params[16u]==0u {if scale_tiled() {scale_preload(gid.xy,local,false);}}}
  if dispatch.mode==2u {scale_preload(gid.xy,local,true);}
  if dispatch.mode==25u {scale_preload(gid.xy,local,true);}
  if dispatch.mode==8u {deband_preload(gid.xy,local);}
  if dispatch.mode==9u {clean_preload(gid.xy,local);}
  if dispatch.mode==10u {dering_preload(gid.xy,local);}
  let horizontal=params[4u]!=params[6u];let vertical=params[5u]!=params[7u];
- let fuse_hist=params[50u]==2u&&((dispatch.mode==0u&&!horizontal&&!vertical)||(dispatch.mode==1u&&(!vertical||params[16u]!=0u))||dispatch.mode==2u);
- if fuse_hist {hist_clear(local);}
+ var fuse_hist=false;
+ if MODE_FUSES_HIST {
+  fuse_hist=params[50u]==2u&&((dispatch.mode==0u&&!horizontal&&!vertical)||(dispatch.mode==1u&&(!vertical||params[16u]!=0u))||dispatch.mode==2u);
+  if fuse_hist {hist_clear(local);}
+ }
  let at=gid.xy;
  if at.x<dispatch.width&&at.y<dispatch.height {
-  if dispatch.mode==8u||dispatch.mode==9u||dispatch.mode==10u {restore_planes(at);return;}
+  if dispatch.mode==8u {restore_planes(at);return;}
+  if dispatch.mode==9u {restore_planes(at);return;}
+  if dispatch.mode==10u {restore_planes(at);return;}
   var destination_at=at;
   let origin=vec2<u32>(params[45u],params[46u]);
   if (dispatch.mode==0u&&!horizontal&&!vertical)||(dispatch.mode==1u&&(!vertical||params[16u]!=0u))||dispatch.mode==2u||dispatch.mode==3u||dispatch.mode==22u||dispatch.mode==24u||dispatch.mode==25u||dispatch.mode==26u {destination_at+=origin;}
@@ -1785,7 +1793,7 @@ fn main(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(local_invocation_i
      let rgb=wide_color_decode(sig);
      let out=select(wide_pack(rgb),linear_store(rgb),!horizontal&&!vertical);
      textureStore(destination,vec2<i32>(destination_at),out);
-     if fuse_hist {hist_accumulate(out.rgb);}
+     if MODE_FUSES_HIST {if fuse_hist {hist_accumulate(out.rgb);}}
     }
    }
    case 22u:{
@@ -1815,7 +1823,7 @@ fn main(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(local_invocation_i
      out=select(wide_pack(rgb),linear_store(rgb),!vertical);
     }
     textureStore(destination,vec2<i32>(destination_at),out);
-    if fuse_hist {hist_accumulate(out.rgb);}
+    if MODE_FUSES_HIST {if fuse_hist {hist_accumulate(out.rgb);}}
    }
    case 24u:{
     let rgb=clamp(polar_rgb(at),vec3(0.0),vec3(bitcast<f32>(params[197u])));
@@ -1824,7 +1832,7 @@ fn main(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(local_invocation_i
    case 2u:{
     let out=linear_store(wide_scaled(at,true));
     textureStore(destination,vec2<i32>(destination_at),out);
-    if fuse_hist {hist_accumulate(out.rgb);}
+    if MODE_FUSES_HIST {if fuse_hist {hist_accumulate(out.rgb);}}
    }
    case 25u:{
     let rgb=wide_scaled(at,true);
@@ -1859,5 +1867,5 @@ fn main(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(local_invocation_i
    default:{}
   }
  }
- if fuse_hist {hist_flush(local);}
+ if MODE_FUSES_HIST {if fuse_hist {hist_flush(local);}}
 }

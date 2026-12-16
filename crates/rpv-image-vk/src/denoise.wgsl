@@ -151,7 +151,7 @@ fn restore_extra_planes(at:vec2<u32>) {
   let ly=at.y%8u;
   a=restore_dering(lx_a,ly);
   b=restore_dering(lx_b,ly);
- } else {
+ } else if dispatch.mode==11u {
   base=region_base(64u);
   let lx_a=(at.x%8u)*2u;
   let lx_b=select(lx_a+1u,lx_a,x+1u>=size.x);
@@ -166,7 +166,7 @@ fn restore_extra_planes(at:vec2<u32>) {
   var cb=0.0;var cr=0.0;
   if dispatch.mode==17u {let uv=guard_prev_uv(at.x,at.y)/maximum;cb=uv.x;cr=uv.y;}
   else if dispatch.mode==12u {let uv=restore_dering_chroma_pair(at,chroma);cb=uv.x;cr=uv.y;}
-  else {cb=denoise_source(1u,at.x,at.y)/maximum;cr=denoise_source(2u,at.x,at.y)/maximum;}
+  else if dispatch.mode==11u {cb=denoise_source(1u,at.x,at.y)/maximum;cr=denoise_source(2u,at.x,at.y)/maximum;}
   restored[base+params[41u]+at.y*params[40u]+at.x]=pack2x16unorm(vec2(cb,cr));
  }
 }

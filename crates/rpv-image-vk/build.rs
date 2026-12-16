@@ -218,10 +218,7 @@ fn main() {
     for (depth, format) in [(8, "rgba8unorm"), (16, "rgba16unorm")] {
         for transfer in [1, 4, 5, 6, 8, 13, 14, 15] {
             compile(
-                &upscale
-                    .replace("dispatch.mode", "19u")
-                    .replace("params[130u]", &format!("{transfer}u"))
-                    .replace("FORMAT", format),
+                &shader_source::specialized(&upscale, 19, transfer).replace("FORMAT", format),
                 &format!("production-neural-convert-encode-{depth}-{transfer}"),
             );
         }
